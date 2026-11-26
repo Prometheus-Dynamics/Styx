@@ -317,6 +317,7 @@ pub fn bayer_luma_u8_row(
 
 /// The leaves of [`bayer_luma_u8_row`] over `dst`'s interior columns from `base`: the backend
 /// and the outputs done.
+#[allow(unused_variables)]
 fn bayer_luma_u8_leaves(rows: [&[u8]; 3], base: usize, dst: &mut [u16]) -> (SimdBackend, usize) {
     #[allow(unused_mut, unused_assignments)]
     let mut outcome: Option<(SimdBackend, usize)> = None;
