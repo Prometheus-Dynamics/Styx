@@ -154,6 +154,8 @@ pub const MAPPINGS: &[DrmMapping] = &[
     kernel(b"XB24", b"XB24"),
     kernel(b"RG48", b"BG48"),
     kernel(b"BG48", b"RG48"),
+    // 16-bit packed RGB565: V4L2 `RGBP` (little-endian) is DRM `RG16` (`DRM_FORMAT_RGB565`).
+    kernel(b"RGBP", b"RG16"),
     // Packed YUV 4:2:2.
     kernel(b"YUYV", b"YUYV"),
     kernel(b"YVYU", b"YVYU"),
@@ -225,6 +227,7 @@ pub const ALIASES: &[(FourCc, FourCc)] = &[
 /// Styx codes that have no DRM format: [`to_drm`] is `None` for them (as for any code not in
 /// [`MAPPINGS`] or [`ALIASES`]).
 pub const UNMAPPED: &[FourCc] = &[
+    FourCc::RGBR,
     FourCc::MJPG,
     FourCc::JPEG,
     FourCc::H264,

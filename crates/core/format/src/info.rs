@@ -47,6 +47,10 @@ pub enum PackedChannelOrder {
     Rgbx,
     /// Bytes B, G, R, x (`XR24`).
     Bgrx,
+    /// 16-bit 5:6:5 RGB (`[15:0] R:G:B`), little-endian word (`RGBP`, V4L2 `RGB565`).
+    Rgb565Le,
+    /// 16-bit 5:6:5 RGB (`[15:0] R:G:B`), big-endian word (`RGBR`, V4L2 `RGB565X`).
+    Rgb565Be,
     Yuyv,
     Uyvy,
     Yvyu,
@@ -63,7 +67,7 @@ impl PackedChannelOrder {
         use Channel::*;
         match self {
             Self::Luma => &[Luma],
-            Self::Rgb => &[Red, Green, Blue],
+            Self::Rgb | Self::Rgb565Le | Self::Rgb565Be => &[Red, Green, Blue],
             Self::Bgr => &[Blue, Green, Red],
             Self::Rgba => &[Red, Green, Blue, Alpha],
             Self::Bgra => &[Blue, Green, Red, Alpha],
@@ -89,6 +93,8 @@ pub enum BitDepth {
     U8x3,
     U8x4,
     U16x3,
+    /// 16-bit 5:6:5 packed RGB (`RGBP` little-endian, `RGBR` big-endian).
+    Rgb565,
     /// Samples packed across bytes (MIPI CSI-2 RAW10 / RAW12).
     Packed,
     /// A compressed packet.
@@ -196,6 +202,10 @@ const fn rgb(code: &[u8; 4], bytes: u8, order: PackedChannelOrder, depth: BitDep
     packed(code, bytes, order, depth, bits, color)
 }
 
+const fn rgb565(code: &[u8; 4], order: PackedChannelOrder) -> FormatInfo {
+    packed(code, 2, order, BitDepth::Rgb565, 6, Some(ColorSpace::Srgb))
+}
+
 const fn grey(code: &[u8; 4], bytes: u8, bits: u8) -> FormatInfo {
     let depth = if bytes == 1 {
         BitDepth::U8
@@ -291,6 +301,9 @@ pub const FORMATS: &[FormatInfo] = {
         rgb(b"RG48", 6, O::Rgb, U16x3),
         rgb(b"RGB6", 6, O::Rgb, U16x3),
         rgb(b"BG48", 6, O::Bgr, U16x3),
+        // 16-bit packed RGB565 (V4L2 RGB565 little-endian, RGB565X big-endian).
+        rgb565(b"RGBP", O::Rgb565Le),
+        rgb565(b"RGBR", O::Rgb565Be),
         // Packed YUV 4:2:2.
         yuv422(b"YUYV", O::Yuyv),
         yuv422(b"UYVY", O::Uyvy),

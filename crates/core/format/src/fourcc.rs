@@ -53,6 +53,9 @@ impl FourCc {
     pub const RG48: Self = Self::new(*b"RG48");
     pub const RGB6: Self = Self::new(*b"RGB6");
     pub const BG48: Self = Self::new(*b"BG48");
+    // 16-bit packed RGB565: V4L2 RGB565 (little-endian) and RGB565X (big-endian).
+    pub const RGBP: Self = Self::new(*b"RGBP");
+    pub const RGBR: Self = Self::new(*b"RGBR");
     // Packed YUV 4:2:2.
     pub const YUYV: Self = Self::new(*b"YUYV");
     pub const UYVY: Self = Self::new(*b"UYVY");

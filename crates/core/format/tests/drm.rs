@@ -74,6 +74,8 @@ fn every_styx_format_is_mapped_or_listed_as_unmapped() {
         FourCc::XB24,
         FourCc::RG48,
         FourCc::BG48,
+        FourCc::RGBP,
+        FourCc::RGBR,
         FourCc::MJPG,
         FourCc::JPEG,
         FourCc::H264,
@@ -119,6 +121,9 @@ fn spot_checks_against_drm_fourcc_h() {
     assert_eq!(to_drm(FourCc::RGBA), linear(b"AB24"));
     assert_eq!(to_drm(FourCc::BGRA), linear(b"AR24"));
     assert_eq!(to_drm(FourCc::XR24), linear(b"XR24"));
+    assert_eq!(to_drm(FourCc::RGBP), linear(b"RG16"));
+    assert_eq!(from_drm(drm_fourcc(b"RG16"), 0), Some(FourCc::RGBP));
+    assert_eq!(to_drm(FourCc::RGBR), None);
     assert_eq!(to_drm(FourCc::GREY), linear(b"GREY"));
     assert_eq!(to_drm(code(b"Y10 ")), linear(b"R10 "));
     assert_eq!(to_drm(code(b"Y16 ")), linear(b"R16 "));
@@ -166,7 +171,6 @@ fn no_drm_format_for_compressed_unknown_or_inexact() {
     );
     assert_eq!(from_drm(DRM_FORMAT_INVALID, 0), None);
     // DRM formats Styx has no code for.
-    assert_eq!(from_drm(drm_fourcc(b"RG16"), 0), None); // RGB565
     assert_eq!(from_drm(drm_fourcc(b"P010"), 0), None);
 }
 

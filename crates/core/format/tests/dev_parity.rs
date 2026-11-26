@@ -73,17 +73,20 @@ fn every_dev_format_round_trips() {
     }
 }
 
+/// Formats added after `dev` (not present in `dev-golden.tsv`).
+const POST_DEV: &[FourCc] = &[FourCc::RGBP, FourCc::RGBR];
+
 #[test]
 fn every_format_known_here_is_one_dev_knew() {
     let dev = dev_codes();
     for f in FORMATS {
         assert!(
-            dev.contains(&f.fourcc),
-            "{} is not one of dev's codes",
+            dev.contains(&f.fourcc) || POST_DEV.contains(&f.fourcc),
+            "{} is not one of dev's codes or POST_DEV",
             f.fourcc
         );
     }
-    assert_eq!(FORMATS.len(), dev.len());
+    assert_eq!(FORMATS.len(), dev.len() + POST_DEV.len());
 }
 
 #[test]
