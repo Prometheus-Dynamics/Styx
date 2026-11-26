@@ -1,0 +1,404 @@
+//! Codec, chunking, and `FrameReceiver` tests.
+
+use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
+use styx_wire::{
+    ChunkHeader, FrameChunks, FrameDescriptor, HEADER_LEN, MAX_CHUNKS, VERSION, WireError,
+};
+
+#[cfg(feature = "frame")]
+use styx_frame::{AcquireError, BufferSize, FramePool};
+#[cfg(feature = "frame")]
+use styx_wire::{COPY_WIRE_IN, FrameReceiver, ReceiveError, copy_counters};
+
+#[test]
+fn header_round_trips_all_fields() {
+    let fmt = MediaFormat::new(
+        FourCc::RGBR,
+        Resolution::new(172, 320).unwrap(),
+        ColorSpace::Srgb,
+        ColorRange::Full,
+    );
+    let desc = FrameDescriptor::new(fmt, 344, 172 * 320 * 2).unwrap();
+    let header = ChunkHeader {
+        seq: 0x0123_4567_89ab_cdef,
+        chunk_index: 3,
+        chunk_count: 14,
+        chunk_offset: 24_000,
+        frame: desc,
+    };
+    let payload = [0xaa_u8; 64];
+    let mut packet = [0_u8; HEADER_LEN + 64];
+    let written = header.encode_packet(&payload, &mut packet).unwrap();
+    assert_eq!(written, HEADER_LEN + 64);
+
+    let (decoded, decoded_payload) = ChunkHeader::decode(&packet[..written]).unwrap();
+    assert_eq!(decoded, header);
+    assert_eq!(decoded_payload, &payload);
+}
+
+#[test]
+fn decoder_rejects_malformed_packets() {
+    assert_eq!(
+        ChunkHeader::decode(&[0_u8; HEADER_LEN - 1]),
+        Err(WireError::Truncated)
+    );
+
+    let desc = FrameDescriptor::packed(FourCc::R8, 16, 8).unwrap();
+    let header = ChunkHeader::single(1, desc);
+    let mut packet = [0_u8; HEADER_LEN + 128];
+    header.encode_packet(&[7_u8; 128], &mut packet).unwrap();
+
+    // Bad version.
+    let mut bad = packet;
+    bad[0] = VERSION + 1;
+    assert_eq!(ChunkHeader::decode(&bad), Err(WireError::Version(2)));
+
+    // Unknown flags.
+    let mut bad = packet;
+    bad[1] = 0x04;
+    assert_eq!(ChunkHeader::decode(&bad), Err(WireError::UnknownFlags(4)));
+
+    // Empty payload.
+    assert_eq!(
+        ChunkHeader::decode(&packet[..HEADER_LEN]),
+        Err(WireError::EmptyPayload)
+    );
+
+    // Zero width.
+    let mut bad = packet;
+    bad[12..16].copy_from_slice(&0_u32.to_le_bytes());
+    assert_eq!(ChunkHeader::decode(&bad), Err(WireError::Zero));
+
+    // Zero chunk_count.
+    let mut bad = packet;
+    bad[6..8].copy_from_slice(&0_u16.to_le_bytes());
+    assert_eq!(ChunkHeader::decode(&bad), Err(WireError::InvalidChunk));
+
+    // chunk_index >= chunk_count.
+    let mut bad = packet;
+    bad[4..6].copy_from_slice(&1_u16.to_le_bytes());
+    assert_eq!(ChunkHeader::decode(&bad), Err(WireError::InvalidChunk));
+
+    // chunk_count > MAX_CHUNKS.
+    let mut bad = packet;
+    bad[6..8].copy_from_slice(&(MAX_CHUNKS + 1).to_le_bytes());
+    assert_eq!(ChunkHeader::decode(&bad), Err(WireError::InvalidChunk));
+
+    // Single-chunk packet with shortened payload.
+    assert_eq!(
+        ChunkHeader::decode(&packet[..HEADER_LEN + 64]),
+        Err(WireError::InvalidChunk)
+    );
+
+    // Offset + payload past total_len.
+    let mut bad = packet;
+    bad[6..8].copy_from_slice(&2_u16.to_le_bytes());
+    bad[28..32].copy_from_slice(&64_u32.to_le_bytes());
+    assert_eq!(ChunkHeader::decode(&bad), Err(WireError::OutOfBounds));
+}
+
+#[test]
+fn chunker_splits_rgb565_frame_for_serial_mtu() {
+    // 172x320 RGB565 big-endian = 110,080 bytes; over 8192-byte Orion serial packets.
+    let desc = FrameDescriptor::packed(FourCc::RGBR, 172, 320).unwrap();
+    assert_eq!(desc.stride, 344);
+    assert_eq!(desc.total_len, 110_080);
+
+    let frame_bytes: Vec<u8> = (0..desc.total_len as usize)
+        .map(|i| ((i * 31) ^ (i >> 8)) as u8)
+        .collect();
+    let mut chunks = FrameChunks::new(42, desc, &frame_bytes, 8192).unwrap();
+    assert_eq!(chunks.max_payload_len(), 8192 - HEADER_LEN);
+    assert_eq!(chunks.chunk_count(), 14);
+    assert_eq!(chunks.len(), 14);
+
+    let mut tx_buf = [0_u8; 8192];
+    let mut reassembled = vec![0_u8; frame_bytes.len()];
+    let mut seen = 0u16;
+
+    while let Some(res) = chunks.next_into(&mut tx_buf) {
+        let len = res.unwrap();
+        assert!(len <= 8192);
+        let (hdr, payload) = ChunkHeader::decode(&tx_buf[..len]).unwrap();
+        assert_eq!(hdr.seq, 42);
+        assert_eq!(hdr.chunk_index, seen);
+        assert_eq!(hdr.chunk_count, 14);
+        let start = hdr.chunk_offset as usize;
+        reassembled[start..start + payload.len()].copy_from_slice(payload);
+        seen += 1;
+    }
+
+    assert_eq!(seen, 14);
+    assert_eq!(reassembled, frame_bytes);
+}
+
+#[test]
+fn chunker_rejects_bad_mtu_or_too_many_chunks() {
+    let desc = FrameDescriptor::packed(FourCc::R8, 64, 64).unwrap();
+    let data = vec![0_u8; desc.total_len as usize];
+
+    assert_eq!(
+        FrameChunks::new(1, desc, &data, HEADER_LEN).unwrap_err(),
+        WireError::PacketTooSmall
+    );
+    assert_eq!(
+        FrameChunks::new(1, desc, &data[..100], 256).unwrap_err(),
+        WireError::LengthMismatch {
+            expected: 4096,
+            actual: 100
+        }
+    );
+    // 4096 bytes at 1 byte per packet needs 4096 > MAX_CHUNKS (1024).
+    assert_eq!(
+        FrameChunks::new(1, desc, &data, HEADER_LEN + 1).unwrap_err(),
+        WireError::TooManyChunks
+    );
+}
+
+#[cfg(feature = "frame")]
+#[test]
+fn receiver_reassembles_chunked_rgb565_into_ordinary_frame_lease() {
+    let desc = FrameDescriptor::packed(FourCc::RGBR, 172, 320).unwrap();
+    let pool: FramePool = FramePool::host(2, BufferSize::new(desc.total_len as usize, 64)).unwrap();
+    let mut receiver = FrameReceiver::new(pool);
+
+    let frame_bytes: Vec<u8> = (0..desc.total_len as usize)
+        .map(|i| (i.wrapping_mul(17) ^ (i >> 7)) as u8)
+        .collect();
+    let mut chunks = FrameChunks::new(7, desc, &frame_bytes, 8192).unwrap();
+    let mut tx_buf = [0_u8; 8192];
+    let copies_before = COPY_WIRE_IN.bytes();
+    assert_eq!(copy_counters().len(), 1);
+
+    let mut completed = None;
+    while let Some(res) = chunks.next_into(&mut tx_buf) {
+        let len = res.unwrap();
+        let out = receiver.push(&tx_buf[..len], 9_876_543).unwrap();
+        if out.is_some() {
+            assert!(completed.is_none());
+            completed = out;
+        }
+    }
+
+    let lease = completed.expect("frame completed on last chunk");
+    assert_eq!(lease.id(), 7);
+    assert_eq!(lease.timestamp_ns(), 9_876_543);
+    assert_eq!(lease.format().code, FourCc::RGBR);
+    assert_eq!(lease.format().resolution.width.get(), 172);
+    assert_eq!(lease.format().resolution.height.get(), 320);
+    assert_eq!(lease.layouts().len(), 1);
+    assert_eq!(lease.layouts()[0].stride, 344);
+    assert_eq!(lease.layouts()[0].len, 110_080);
+
+    // Ordinary FrameLease sharing works read-only with zero extra copy.
+    let shared = lease.share();
+    assert_eq!(shared.holders(), 2);
+    let read = shared.read().unwrap();
+    assert_eq!(read.plane(0).unwrap().data, frame_bytes.as_slice());
+
+    assert_eq!(COPY_WIRE_IN.bytes() - copies_before, frame_bytes.len());
+    assert_eq!(receiver.stats().frames_completed, 1);
+    assert_eq!(receiver.stats().chunks_received, 14);
+}
+
+#[cfg(feature = "frame")]
+#[test]
+fn receiver_handles_single_chunk_compressed_and_multiplane_aligned_nv12() {
+    // 1. Compressed single-chunk JPEG packet.
+    let jpeg_bytes = [0xff, 0xd8, 0x01, 0x02, 0x03, 0xff, 0xd9];
+    let jpeg_desc =
+        FrameDescriptor::compressed(FourCc::MJPG, 640, 480, jpeg_bytes.len() as u32).unwrap();
+    let pool: FramePool = FramePool::host(2, BufferSize::new(65_536, 0)).unwrap();
+    let mut receiver = FrameReceiver::new(pool);
+
+    let mut pkt = [0_u8; HEADER_LEN + 16];
+    let len = ChunkHeader::single(10, jpeg_desc)
+        .encode_packet(&jpeg_bytes, &mut pkt)
+        .unwrap();
+    let lease = receiver.push(&pkt[..len], 1_000).unwrap().unwrap();
+    assert_eq!(lease.id(), 10);
+    assert_eq!(lease.format().code, FourCc::MJPG);
+    assert_eq!(lease.layouts()[0].stride, 0);
+    assert_eq!(lease.layouts()[0].len, jpeg_bytes.len());
+    assert_eq!(lease.read().unwrap().plane(0).unwrap().data, &jpeg_bytes);
+    drop(lease);
+
+    // 2. Stride-aligned NV12 (100x60 aligned to 64 -> stride 128, Y=7680, UV=3840, total=11520).
+    let nv12_desc =
+        FrameDescriptor::with_stride_alignment(FourCc::NV12, 100, 60, Some(64)).unwrap();
+    assert_eq!(nv12_desc.stride, 128);
+    assert_eq!(nv12_desc.total_len, 128 * 60 + 128 * 30);
+
+    let nv12_bytes: Vec<u8> = (0..nv12_desc.total_len as usize)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let mut chunks = FrameChunks::new(11, nv12_desc, &nv12_bytes, 2048).unwrap();
+    let mut tx = [0_u8; 2048];
+    let mut lease = None;
+    while let Some(res) = chunks.next_into(&mut tx) {
+        let n = res.unwrap();
+        if let Some(f) = receiver.push(&tx[..n], 2_000).unwrap() {
+            lease = Some(f);
+        }
+    }
+    let lease = lease.unwrap();
+    assert_eq!(lease.layouts().len(), 2);
+    assert_eq!(lease.layouts()[0].stride, 128);
+    assert_eq!(lease.layouts()[0].len, 128 * 60);
+    assert_eq!(lease.layouts()[1].offset, 128 * 60);
+    assert_eq!(lease.layouts()[1].stride, 128);
+    assert_eq!(lease.layouts()[1].len, 128 * 30);
+    let read = lease.read().unwrap();
+    assert_eq!(read.plane(0).unwrap().data, &nv12_bytes[..128 * 60]);
+    assert_eq!(read.plane(1).unwrap().data, &nv12_bytes[128 * 60..]);
+}
+
+#[cfg(feature = "frame")]
+#[test]
+fn receiver_handles_out_of_order_duplicates_drops_stale_and_reboot() {
+    let desc = FrameDescriptor::packed(FourCc::R8, 32, 32).unwrap(); // 1024 bytes
+    let pool: FramePool = FramePool::host(2, BufferSize::new(1024, 0)).unwrap();
+    let mut receiver = FrameReceiver::new(pool);
+
+    let make_packets = |seq: u64, fill: u8| -> Vec<Vec<u8>> {
+        let data = vec![fill; 1024];
+        FrameChunks::new(seq, desc, &data, HEADER_LEN + 256)
+            .unwrap()
+            .map(|(hdr, payload)| {
+                let mut out = vec![0_u8; HEADER_LEN + payload.len()];
+                let n = hdr.encode_packet(payload, &mut out).unwrap();
+                out.truncate(n);
+                out
+            })
+            .collect()
+    };
+
+    // Out-of-order arrival + duplicate chunk for seq 100.
+    let p100 = make_packets(100, 0x11);
+    assert_eq!(p100.len(), 4);
+    assert!(receiver.push(&p100[2], 10).unwrap().is_none());
+    assert!(receiver.push(&p100[2], 11).unwrap().is_none()); // duplicate
+    assert!(receiver.push(&p100[0], 12).unwrap().is_none());
+    assert!(receiver.push(&p100[3], 13).unwrap().is_none());
+    let f100 = receiver
+        .push(&p100[1], 14)
+        .unwrap()
+        .expect("completes seq 100");
+    assert_eq!(f100.id(), 100);
+    assert_eq!(f100.read().unwrap().plane(0).unwrap().data, &[0x11; 1024]);
+    // Duplicate trailing chunk of just-completed seq 100 is ignored.
+    assert!(receiver.push(&p100[0], 15).unwrap().is_none());
+    assert_eq!(receiver.stats().duplicate_chunks, 2);
+    drop(f100);
+
+    // Partial seq 101 interrupted by seq 102, followed by stale chunk of seq 101.
+    let p101 = make_packets(101, 0x22);
+    let p102 = make_packets(102, 0x33);
+    assert!(receiver.push(&p101[0], 20).unwrap().is_none());
+    assert!(receiver.push(&p102[0], 21).unwrap().is_none());
+    assert_eq!(receiver.stats().incomplete_dropped, 1);
+    // Late chunk from seq 101 is treated as stale and ignored.
+    assert!(receiver.push(&p101[1], 22).unwrap().is_none());
+    assert_eq!(receiver.stats().stale_chunks, 1);
+    for pkt in &p102[1..3] {
+        assert!(receiver.push(pkt, 23).unwrap().is_none());
+    }
+    let f102 = receiver
+        .push(&p102[3], 24)
+        .unwrap()
+        .expect("completes seq 102");
+    assert_eq!(f102.id(), 102);
+    drop(f102);
+
+    // Simulate MCU reboot: seq jumps from 5000 back to 1 mid-flight.
+    let p5000 = make_packets(5000, 0x44);
+    let p1 = make_packets(1, 0x55);
+    assert!(receiver.push(&p5000[0], 30).unwrap().is_none());
+    for pkt in &p1[..3] {
+        assert!(receiver.push(pkt, 31).unwrap().is_none());
+    }
+    let f1 = receiver
+        .push(&p1[3], 32)
+        .unwrap()
+        .expect("reboot seq 1 accepted");
+    assert_eq!(f1.id(), 1);
+    assert_eq!(f1.read().unwrap().plane(0).unwrap().data, &[0x55; 1024]);
+}
+
+#[cfg(feature = "frame")]
+#[test]
+fn receiver_reports_pool_exhaustion_and_recovers() {
+    let desc = FrameDescriptor::packed(FourCc::R8, 16, 16).unwrap();
+    let pool: FramePool = FramePool::host(1, BufferSize::new(256, 0)).unwrap();
+    let mut receiver = FrameReceiver::new(pool);
+
+    let mut pkt = [0_u8; HEADER_LEN + 256];
+    let n = ChunkHeader::single(1, desc)
+        .encode_packet(&[0xaa; 256], &mut pkt)
+        .unwrap();
+    let held = receiver.push(&pkt[..n], 100).unwrap().unwrap();
+
+    let n2 = ChunkHeader::single(2, desc)
+        .encode_packet(&[0xbb; 256], &mut pkt)
+        .unwrap();
+    assert_eq!(
+        receiver.push(&pkt[..n2], 200).unwrap_err(),
+        ReceiveError::Acquire(AcquireError::Exhausted)
+    );
+    assert_eq!(receiver.stats().pool_exhausted, 1);
+
+    drop(held);
+    let recovered = receiver.push(&pkt[..n2], 300).unwrap().unwrap();
+    assert_eq!(recovered.id(), 2);
+}
+
+#[cfg(feature = "frame")]
+#[test]
+fn receiver_rejects_header_mismatch_and_gapped_chunks() {
+    let desc_a = FrameDescriptor::packed(FourCc::R8, 16, 16).unwrap();
+    let desc_b = FrameDescriptor::packed(FourCc::GREY, 16, 16).unwrap();
+    let pool: FramePool = FramePool::host(2, BufferSize::new(256, 0)).unwrap();
+    let mut receiver = FrameReceiver::new(pool);
+
+    let mut pkt = [0_u8; HEADER_LEN + 128];
+    let h0 = ChunkHeader {
+        seq: 1,
+        chunk_index: 0,
+        chunk_count: 2,
+        chunk_offset: 0,
+        frame: desc_a,
+    };
+    let n0 = h0.encode_packet(&[1; 128], &mut pkt).unwrap();
+    assert!(receiver.push(&pkt[..n0], 1).unwrap().is_none());
+
+    // Mismatched descriptor on same seq.
+    let h1_bad = ChunkHeader {
+        seq: 1,
+        chunk_index: 1,
+        chunk_count: 2,
+        chunk_offset: 128,
+        frame: desc_b,
+    };
+    let n1 = h1_bad.encode_packet(&[2; 128], &mut pkt).unwrap();
+    assert_eq!(
+        receiver.push(&pkt[..n1], 2).unwrap_err(),
+        ReceiveError::HeaderMismatch
+    );
+
+    // Gapped chunk (only 64 bytes in chunk 1 -> 192 != 256).
+    let h1_gap = ChunkHeader {
+        seq: 1,
+        chunk_index: 1,
+        chunk_count: 2,
+        chunk_offset: 192,
+        frame: desc_a,
+    };
+    let n_gap = h1_gap.encode_packet(&[2; 64], &mut pkt).unwrap();
+    assert_eq!(
+        receiver.push(&pkt[..n_gap], 3).unwrap_err(),
+        ReceiveError::IncompletePayload {
+            received: 192,
+            expected: 256,
+        }
+    );
+}

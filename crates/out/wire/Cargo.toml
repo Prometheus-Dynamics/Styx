@@ -1,0 +1,39 @@
+[package]
+autotests = false
+name = "styx-wire"
+description = "Compact no_std frame wire header and chunk codec for opaque byte topics (such as Orion Bytes), plus a FramePool receiver producing ordinary FrameLeases with zero steady-state allocations."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[package.metadata.styx]
+no_std = true
+
+[features]
+default = ["std"]
+# FramePool reassembling receiver (`no_std` + `alloc` via `styx-frame`).
+frame = ["dep:styx-frame"]
+# `std::error::Error` impls and the `FramePool` receiver.
+std = ["styx-format/std", "frame", "styx-frame/std"]
+# A target with no compare-and-swap (riscv32imc): forwards `critical-section` to `styx-frame`.
+critical-section = ["styx-frame?/critical-section"]
+
+[dependencies]
+styx-format = { path = "../../core/format", default-features = false }
+styx-frame = { path = "../../core/frame", default-features = false, optional = true }
+
+[lints]
+workspace = true
+
+# Own binary: installs a `#[global_allocator]` counting allocator to prove zero steady-state allocations.
+[[test]]
+name = "steady_state"
+path = "tests/steady_state.rs"
+required-features = ["frame"]
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
