@@ -11,18 +11,27 @@ use alloc::boxed::Box;
 #[cfg(test)]
 use std::vec::Vec;
 
+pub mod ae_awb;
 pub mod bayer8;
 pub mod f16;
 pub mod half;
 pub mod poly;
 pub mod scalar;
 
+pub use ae_awb::{
+    BayerStats, apply_luma_lut_r8_band, apply_luma_lut_r8_in_place_band,
+    apply_luma_lut_r8_in_place_row, apply_luma_lut_r8_row, bayer8_stats_band, build_gain_lut_q8,
+    compute_ae_exposure_step, compute_gray_world_gains_q8,
+};
 pub use bayer8::{
-    bayer8_quad_luma_band, bayer8_quad_luma_row, bayer8_quad_rgb565_be_band,
-    bayer8_quad_rgb565_be_row, bayer8_quad_rgb565_le_band, bayer8_quad_rgb565_le_row,
-    box2_downscale_band, raw10_quad_luma_band, raw10_quad_luma_u8_row, raw10_quad_rgb565_be_band,
-    raw10_quad_rgb565_be_row, raw10_quad_rgb565_le_band, raw10_quad_rgb565_le_row,
-    unpack_raw10_u8_row,
+    Rgb565WbLut, bayer8_full_luma_band, bayer8_full_luma_row, bayer8_full_rgb565_be_band,
+    bayer8_full_rgb565_be_row, bayer8_full_rgb565_be_wb_band, bayer8_full_rgb565_be_wb_row,
+    bayer8_full_rgb565_le_band, bayer8_full_rgb565_le_row, bayer8_full_rgb565_le_wb_band,
+    bayer8_full_rgb565_le_wb_row, bayer8_quad_luma_band, bayer8_quad_luma_row,
+    bayer8_quad_rgb565_be_band, bayer8_quad_rgb565_be_row, bayer8_quad_rgb565_le_band,
+    bayer8_quad_rgb565_le_row, box2_downscale_band, raw10_quad_luma_band, raw10_quad_luma_u8_row,
+    raw10_quad_rgb565_be_band, raw10_quad_rgb565_be_row, raw10_quad_rgb565_le_band,
+    raw10_quad_rgb565_le_row, unpack_raw10_u8_row,
 };
 
 pub use crate::{SimdBackend, X86FeatureSet, strongest_backend};

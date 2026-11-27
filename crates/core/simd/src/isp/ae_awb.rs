@@ -1,0 +1,963 @@
+//! Pure `#![no_std]`, zero-float, zero-allocation, zero-`unsafe` integer AE/AWB metering and
+//! 8-bit luma/gain LUT helpers for MCU camera pipelines.
+//!
+//! - [`bayer8_stats_band`]: single-pass 32-bit SWAR RAW8 Bayer channel sums, highlight clipping
+//!   counter, and luma min/max into [`BayerStats`], with [`BayerStats::merge`] for N-core band
+//!   reduction.
+//! - [`compute_ae_exposure_step`]: damped proportional integer exposure controller with deadband
+//!   and clamping.
+//! - [`compute_gray_world_gains_q8`]: pure-integer gray-world white-balance Q8 gains (`256 == 1.0×`).
+//! - [`build_gain_lut_q8`] and [`apply_luma_lut_r8_row`] / [`apply_luma_lut_r8_band`] (plus
+//!   in-place variants): fast 256-entry `R8` LUT application.
+
+use core::ops::Range;
+
+use styx_format::CfaOrder;
+
+use super::bayer8::gain_q8_u8;
+
+/// Integer AE and AWB metering statistics accumulated from RAW8 Bayer quads.
+///
+/// Band workers accumulate independent [`BayerStats`] slices and combine them with
+/// [`BayerStats::merge`] (exact associative/commutative reduction, zero allocation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BayerStats {
+    pub sum_r: u64,
+    pub sum_g: u64,
+    pub sum_b: u64,
+    pub count_r: u32,
+    pub count_g: u32,
+    pub count_b: u32,
+    /// Number of sampled raw Bayer pixels `>= clip_threshold`.
+    pub clipped_high: u32,
+    /// Minimum quad luma `((R + G1 + G2 + B + 2) >> 2)` observed (`u8::MAX` when empty).
+    pub min_luma: u8,
+    /// Maximum quad luma `((R + G1 + G2 + B + 2) >> 2)` observed (`0` when empty).
+    pub max_luma: u8,
+}
+
+impl Default for BayerStats {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl BayerStats {
+    /// Identity element for [`Self::merge`].
+    pub const fn empty() -> Self {
+        Self {
+            sum_r: 0,
+            sum_g: 0,
+            sum_b: 0,
+            count_r: 0,
+            count_g: 0,
+            count_b: 0,
+            clipped_high: 0,
+            min_luma: u8::MAX,
+            max_luma: 0,
+        }
+    }
+
+    /// Returns `true` if no samples were accumulated.
+    pub const fn is_empty(&self) -> bool {
+        self.count_r == 0 && self.count_g == 0 && self.count_b == 0
+    }
+
+    /// Merges `other` into `self` in place (for N-core band reduction).
+    pub fn merge(&mut self, other: &Self) {
+        *self = self.merged(*other);
+    }
+
+    /// Returns the combined statistics of `self` and `other`.
+    pub const fn merged(self, other: Self) -> Self {
+        Self {
+            sum_r: self.sum_r + other.sum_r,
+            sum_g: self.sum_g + other.sum_g,
+            sum_b: self.sum_b + other.sum_b,
+            count_r: self.count_r + other.count_r,
+            count_g: self.count_g + other.count_g,
+            count_b: self.count_b + other.count_b,
+            clipped_high: self.clipped_high + other.clipped_high,
+            min_luma: if other.min_luma < self.min_luma {
+                other.min_luma
+            } else {
+                self.min_luma
+            },
+            max_luma: if other.max_luma > self.max_luma {
+                other.max_luma
+            } else {
+                self.max_luma
+            },
+        }
+    }
+
+    /// Rounded integer mean of the red channel (`0` when `count_r == 0`).
+    pub const fn mean_r(&self) -> u8 {
+        if self.count_r == 0 {
+            0
+        } else {
+            let c = self.count_r as u64;
+            ((self.sum_r + (c >> 1)) / c) as u8
+        }
+    }
+
+    /// Rounded integer mean of the green channel (`0` when `count_g == 0`).
+    pub const fn mean_g(&self) -> u8 {
+        if self.count_g == 0 {
+            0
+        } else {
+            let c = self.count_g as u64;
+            ((self.sum_g + (c >> 1)) / c) as u8
+        }
+    }
+
+    /// Rounded integer mean of the blue channel (`0` when `count_b == 0`).
+    pub const fn mean_b(&self) -> u8 {
+        if self.count_b == 0 {
+            0
+        } else {
+            let c = self.count_b as u64;
+            ((self.sum_b + (c >> 1)) / c) as u8
+        }
+    }
+
+    /// Rounded integer mean Bayer quad luma (`(sum_r + sum_g + sum_b) / total_count`, equal to
+    /// `0.25*R + 0.50*G + 0.25*B` over balanced Bayer quads; `0` when empty).
+    pub const fn mean_luma(&self) -> u8 {
+        let total_count = self.count_r as u64 + self.count_g as u64 + self.count_b as u64;
+        let total_sum = self.sum_r + self.sum_g + self.sum_b;
+        match (total_sum + (total_count >> 1)).checked_div(total_count) {
+            Some(v) => v as u8,
+            None => 0,
+        }
+    }
+}
+
+#[inline(always)]
+const fn fold_u16_lanes(acc: u32) -> u64 {
+    ((acc & 0xFFFF) + (acc >> 16)) as u64
+}
+
+/// Accumulates two 2×2 Bayer quads packed in `tw = [t0, t1, t2, t3]` and `bw = [b0, b1, b2, b3]`
+/// into 16-bit-lane SWAR accumulators (safe for up to 128 calls before folding).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accum_two_quads_swar(
+    tw: u32,
+    bw: u32,
+    clip_bias: u32,
+    acc_te: &mut u32,
+    acc_to: &mut u32,
+    acc_be: &mut u32,
+    acc_bo: &mut u32,
+    acc_clip: &mut u32,
+    min_luma: &mut u8,
+    max_luma: &mut u8,
+) {
+    const MASK: u32 = 0x00FF_00FF;
+    const ROUND_LUMA: u32 = 0x0002_0002;
+    const CLIP_BIT: u32 = 0x0100_0100;
+
+    let t_lo = tw & MASK;
+    let t_hi = (tw >> 8) & MASK;
+    let b_lo = bw & MASK;
+    let b_hi = (bw >> 8) & MASK;
+
+    *acc_te = acc_te.wrapping_add(t_lo);
+    *acc_to = acc_to.wrapping_add(t_hi);
+    *acc_be = acc_be.wrapping_add(b_lo);
+    *acc_bo = acc_bo.wrapping_add(b_hi);
+
+    let c4 = (t_lo.wrapping_add(clip_bias) & CLIP_BIT)
+        .wrapping_add(t_hi.wrapping_add(clip_bias) & CLIP_BIT)
+        .wrapping_add(b_lo.wrapping_add(clip_bias) & CLIP_BIT)
+        .wrapping_add(b_hi.wrapping_add(clip_bias) & CLIP_BIT);
+    *acc_clip = acc_clip.wrapping_add(c4 >> 8);
+
+    let luma = t_lo
+        .wrapping_add(t_hi)
+        .wrapping_add(b_lo)
+        .wrapping_add(b_hi)
+        .wrapping_add(ROUND_LUMA);
+    let l0 = ((luma >> 2) & 0xFF) as u8;
+    let l1 = (luma >> 18) as u8;
+    if l0 < *min_luma {
+        *min_luma = l0;
+    }
+    if l1 < *min_luma {
+        *min_luma = l1;
+    }
+    if l0 > *max_luma {
+        *max_luma = l0;
+    }
+    if l1 > *max_luma {
+        *max_luma = l1;
+    }
+}
+
+/// Single-pass `#![no_std]` integer AE/AWB statistics over full-resolution pixel rows `y_range`
+/// of a `width × height` RAW8 Bayer frame.
+///
+/// Visits every complete 2×2 Bayer quad whose top row `y` is in `y_range`, even (`y & 1 == 0`),
+/// has a bottom partner (`y + 1 < height`), and satisfies `(y / 2) % step == 0` where
+/// `step = quad_step.max(1)`. Horizontally visits quad columns `qx = 0, step, 2 * step, ...`
+/// with `2 * qx + 1 < width`.
+///
+/// Because quad-row ownership is tied to the even top row `y`, partitioning `0..height` at **any**
+/// split points (even odd ones) and reducing with [`BayerStats::merge`] produces bit-exact
+/// identical results to calling `bayer8_stats_band` on `0..height`.
+///
+/// Uses 32-bit SWAR accumulation (8 raw samples / 2 quads per iteration, branchless clip check)
+/// for `quad_step <= 1` and `quad_step == 2`, and direct quad striding for larger steps. Zero
+/// floating point, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_stats_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    pattern: CfaOrder,
+    y_range: Range<usize>,
+    quad_step: usize,
+    clip_threshold: u8,
+) -> BayerStats {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    let quads_x = width / 2;
+    if quads_x == 0 || height < 2 || y_range.is_empty() {
+        return BayerStats::empty();
+    }
+
+    let step = quad_step.max(1);
+    let row_stride_y = 2 * step;
+    // First row >= y_range.start that is a multiple of `2 * step`.
+    let first_y = y_range.start.div_ceil(row_stride_y) * row_stride_y;
+    let last_y_excl = y_range.end.min(height - 1);
+    if first_y >= last_y_excl {
+        return BayerStats::empty();
+    }
+
+    let mut sum_te = 0u64;
+    let mut sum_to = 0u64;
+    let mut sum_be = 0u64;
+    let mut sum_bo = 0u64;
+    let mut clipped_high = 0u32;
+    let mut total_quads = 0u32;
+    let mut min_luma = u8::MAX;
+    let mut max_luma = 0u8;
+
+    let row_bytes = quads_x * 2;
+    // For any x in 0..=255 and clip_threshold in 0..=255, bias = 256 - clip_threshold in 1..=256;
+    // x + bias fits in 0..=511 (no carry into bit 16) and bit 8 is 1 iff x >= clip_threshold.
+    let bias = 256u32 - clip_threshold as u32;
+    let clip_bias = bias | (bias << 16);
+
+    if step == 1 {
+        let mut y = first_y;
+        while y < last_y_excl {
+            let top = &src[y * src_stride..y * src_stride + row_bytes];
+            let bot = &src[(y + 1) * src_stride..(y + 1) * src_stride + row_bytes];
+            let (top_words, top_tail) = top.as_chunks::<4>();
+            let (bot_words, bot_tail) = bot.as_chunks::<4>();
+
+            // Process in blocks of at most 128 word pairs (256 quads): each 16-bit lane sums at
+            // most 128 * 255 = 32640 < 65535 (and clip lane at most 128 * 4 = 512).
+            for (t_blk, b_blk) in top_words.chunks(128).zip(bot_words.chunks(128)) {
+                let mut acc_te = 0u32;
+                let mut acc_to = 0u32;
+                let mut acc_be = 0u32;
+                let mut acc_bo = 0u32;
+                let mut acc_clip = 0u32;
+
+                for (tw_b, bw_b) in t_blk.iter().zip(b_blk) {
+                    accum_two_quads_swar(
+                        u32::from_le_bytes(*tw_b),
+                        u32::from_le_bytes(*bw_b),
+                        clip_bias,
+                        &mut acc_te,
+                        &mut acc_to,
+                        &mut acc_be,
+                        &mut acc_bo,
+                        &mut acc_clip,
+                        &mut min_luma,
+                        &mut max_luma,
+                    );
+                }
+
+                sum_te += fold_u16_lanes(acc_te);
+                sum_to += fold_u16_lanes(acc_to);
+                sum_be += fold_u16_lanes(acc_be);
+                sum_bo += fold_u16_lanes(acc_bo);
+                clipped_high += fold_u16_lanes(acc_clip) as u32;
+            }
+
+            if !top_tail.is_empty() {
+                let (t0, t1, b0, b1) = (top_tail[0], top_tail[1], bot_tail[0], bot_tail[1]);
+                sum_te += t0 as u64;
+                sum_to += t1 as u64;
+                sum_be += b0 as u64;
+                sum_bo += b1 as u64;
+                clipped_high += u32::from(t0 >= clip_threshold)
+                    + u32::from(t1 >= clip_threshold)
+                    + u32::from(b0 >= clip_threshold)
+                    + u32::from(b1 >= clip_threshold);
+                let luma = ((t0 as u16 + t1 as u16 + b0 as u16 + b1 as u16 + 2) >> 2) as u8;
+                if luma < min_luma {
+                    min_luma = luma;
+                }
+                if luma > max_luma {
+                    max_luma = luma;
+                }
+            }
+
+            total_quads += quads_x as u32;
+            y += 2;
+        }
+    } else if step == 2 {
+        let quads_per_row = quads_x.div_ceil(2) as u32;
+        let mut y = first_y;
+        while y < last_y_excl {
+            let top = &src[y * src_stride..y * src_stride + row_bytes];
+            let bot = &src[(y + 1) * src_stride..(y + 1) * src_stride + row_bytes];
+            let (top_octs, top_tail) = top.as_chunks::<8>();
+            let (bot_octs, bot_tail) = bot.as_chunks::<8>();
+
+            for (t_blk, b_blk) in top_octs.chunks(128).zip(bot_octs.chunks(128)) {
+                let mut acc_te = 0u32;
+                let mut acc_to = 0u32;
+                let mut acc_be = 0u32;
+                let mut acc_bo = 0u32;
+                let mut acc_clip = 0u32;
+
+                for (t8, b8) in t_blk.iter().zip(b_blk) {
+                    let tp = t8.as_chunks::<2>().0;
+                    let bp = b8.as_chunks::<2>().0;
+                    let tw = u16::from_le_bytes(tp[0]) as u32
+                        | ((u16::from_le_bytes(tp[2]) as u32) << 16);
+                    let bw = u16::from_le_bytes(bp[0]) as u32
+                        | ((u16::from_le_bytes(bp[2]) as u32) << 16);
+                    accum_two_quads_swar(
+                        tw,
+                        bw,
+                        clip_bias,
+                        &mut acc_te,
+                        &mut acc_to,
+                        &mut acc_be,
+                        &mut acc_bo,
+                        &mut acc_clip,
+                        &mut min_luma,
+                        &mut max_luma,
+                    );
+                }
+
+                sum_te += fold_u16_lanes(acc_te);
+                sum_to += fold_u16_lanes(acc_to);
+                sum_be += fold_u16_lanes(acc_be);
+                sum_bo += fold_u16_lanes(acc_bo);
+                clipped_high += fold_u16_lanes(acc_clip) as u32;
+            }
+
+            let mut tx = 0usize;
+            while tx < top_tail.len() {
+                let (t0, t1, b0, b1) = (
+                    top_tail[tx],
+                    top_tail[tx + 1],
+                    bot_tail[tx],
+                    bot_tail[tx + 1],
+                );
+                sum_te += t0 as u64;
+                sum_to += t1 as u64;
+                sum_be += b0 as u64;
+                sum_bo += b1 as u64;
+                clipped_high += u32::from(t0 >= clip_threshold)
+                    + u32::from(t1 >= clip_threshold)
+                    + u32::from(b0 >= clip_threshold)
+                    + u32::from(b1 >= clip_threshold);
+                let luma = ((t0 as u16 + t1 as u16 + b0 as u16 + b1 as u16 + 2) >> 2) as u8;
+                if luma < min_luma {
+                    min_luma = luma;
+                }
+                if luma > max_luma {
+                    max_luma = luma;
+                }
+                tx += 4;
+            }
+
+            total_quads += quads_per_row;
+            y += row_stride_y;
+        }
+    } else {
+        let step_bytes = step * 2;
+        let quads_per_row = quads_x.div_ceil(step) as u32;
+        let mut y = first_y;
+        while y < last_y_excl {
+            let top = &src[y * src_stride..y * src_stride + row_bytes];
+            let bot = &src[(y + 1) * src_stride..(y + 1) * src_stride + row_bytes];
+            let mut x = 0usize;
+            while x < row_bytes {
+                let (t0, t1, b0, b1) = (top[x], top[x + 1], bot[x], bot[x + 1]);
+                sum_te += t0 as u64;
+                sum_to += t1 as u64;
+                sum_be += b0 as u64;
+                sum_bo += b1 as u64;
+                clipped_high += u32::from(t0 >= clip_threshold)
+                    + u32::from(t1 >= clip_threshold)
+                    + u32::from(b0 >= clip_threshold)
+                    + u32::from(b1 >= clip_threshold);
+                let luma = ((t0 as u16 + t1 as u16 + b0 as u16 + b1 as u16 + 2) >> 2) as u8;
+                if luma < min_luma {
+                    min_luma = luma;
+                }
+                if luma > max_luma {
+                    max_luma = luma;
+                }
+                x += step_bytes;
+            }
+            total_quads += quads_per_row;
+            y += row_stride_y;
+        }
+    }
+
+    let (sum_r, sum_g, sum_b) = match pattern {
+        CfaOrder::Rggb => (sum_te, sum_to + sum_be, sum_bo),
+        CfaOrder::Bggr => (sum_bo, sum_to + sum_be, sum_te),
+        CfaOrder::Grbg => (sum_to, sum_te + sum_bo, sum_be),
+        CfaOrder::Gbrg => (sum_be, sum_te + sum_bo, sum_to),
+    };
+
+    BayerStats {
+        sum_r,
+        sum_g,
+        sum_b,
+        count_r: total_quads,
+        count_g: total_quads * 2,
+        count_b: total_quads,
+        clipped_high,
+        min_luma,
+        max_luma,
+    }
+}
+
+#[inline(always)]
+const fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+const fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+const fn clamp_u16(v: u16, lo: u16, hi: u16) -> u16 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Computes the next integer exposure value (e.g., sensor exposure lines or microseconds) using
+/// pure-integer damped proportional control with deadband and clamping.
+///
+/// - When `|mean_luma - target_luma| <= deadband`, returns `current_exposure` clamped to
+///   `[min_exposure, max_exposure]`.
+/// - When `mean_luma == 0` and `target_luma > deadband`, targets `2 * current_exposure` (at least
+///   `current_exposure + 1`) so exposure ramps out of pitch black smoothly.
+/// - Otherwise computes the proportional target `desired = round(current * target / mean)` in
+///   `u64`, moves toward it by `max(1, |desired - current| >> damp_shift)`, and clamps to
+///   `[min_exposure, max_exposure]`.
+///
+/// Pure `#![no_std]`, zero floating point, overflow-safe for all `u32` inputs.
+pub const fn compute_ae_exposure_step(
+    current_exposure: u32,
+    mean_luma: u8,
+    target_luma: u8,
+    deadband: u8,
+    min_exposure: u32,
+    max_exposure: u32,
+    damp_shift: u32,
+) -> u32 {
+    let hi = if max_exposure < min_exposure {
+        min_exposure
+    } else {
+        max_exposure
+    };
+    let cur = clamp_u32(current_exposure, min_exposure, hi);
+    let diff = mean_luma.abs_diff(target_luma);
+    if diff <= deadband {
+        return cur;
+    }
+
+    let cur64 = cur as u64;
+    let lo64 = min_exposure as u64;
+    let hi64 = hi as u64;
+
+    let mut desired = if mean_luma == 0 {
+        let doubled = cur64.saturating_mul(2);
+        let bumped = cur64 + 1;
+        let raw = if doubled > bumped { doubled } else { bumped };
+        clamp_u64(raw, lo64, hi64)
+    } else {
+        let m = mean_luma as u64;
+        let t = target_luma as u64;
+        let raw = (cur64 * t + (m >> 1)) / m;
+        clamp_u64(raw, lo64, hi64)
+    };
+
+    // Guarantee progress when cur == 0 or integer rounding lands on cur outside the deadband.
+    if target_luma > mean_luma && desired <= cur64 {
+        desired = clamp_u64(cur64 + 1, lo64, hi64);
+    } else if target_luma < mean_luma && desired >= cur64 {
+        desired = clamp_u64(cur64.saturating_sub(1), lo64, hi64);
+    }
+
+    let shift = if damp_shift > 16 { 16 } else { damp_shift };
+    if desired > cur64 {
+        let delta = desired - cur64;
+        let step = delta >> shift;
+        let step = if step == 0 { 1 } else { step };
+        clamp_u64(cur64 + step, lo64, hi64) as u32
+    } else if desired < cur64 {
+        let delta = cur64 - desired;
+        let step = delta >> shift;
+        let step = if step == 0 { 1 } else { step };
+        clamp_u64(cur64.saturating_sub(step), lo64, hi64) as u32
+    } else {
+        cur
+    }
+}
+
+/// Computes pure-integer gray-world white-balance gains `[r_gain_q8, g_gain_q8, b_gain_q8]` in Q8
+/// fixed point (`256 == 1.0×`), zero floating point.
+///
+/// Equalizes all three channels toward the brightness-preserving gray mean
+/// `(mean_r + mean_g + mean_b) / 3` using exact 64-bit sums from [`BayerStats`] (accounting for
+/// `count_g == 2 * count_r`), then clamps each gain to `[min_gain_q8, max_gain_q8]`.
+///
+/// Returns `[unity, unity, unity]` (where `unity = clamp(256, min_gain_q8, max_gain_q8)`) when
+/// `stats` is empty or completely dark (`sum_r == 0 && sum_g == 0 && sum_b == 0`).
+pub const fn compute_gray_world_gains_q8(
+    stats: &BayerStats,
+    min_gain_q8: u16,
+    max_gain_q8: u16,
+) -> [u16; 3] {
+    let hi = if max_gain_q8 < min_gain_q8 {
+        min_gain_q8
+    } else {
+        max_gain_q8
+    };
+    let unity = clamp_u16(256, min_gain_q8, hi);
+    if stats.count_r == 0 || stats.count_g == 0 || stats.count_b == 0 {
+        return [unity, unity, unity];
+    }
+
+    // Channel means in Q8 (range 0..=65280).
+    let mean_r_q8 = (stats.sum_r << 8) / stats.count_r as u64;
+    let mean_g_q8 = (stats.sum_g << 8) / stats.count_g as u64;
+    let mean_b_q8 = (stats.sum_b << 8) / stats.count_b as u64;
+    let gray_q8 = (mean_r_q8 + mean_g_q8 + mean_b_q8 + 1) / 3;
+    if gray_q8 == 0 {
+        return [unity, unity, unity];
+    }
+
+    const fn channel_gain(gray_q8: u64, mean_q8: u64, lo: u16, hi: u16) -> u16 {
+        if mean_q8 == 0 {
+            return hi;
+        }
+        let raw = ((gray_q8 << 8) + (mean_q8 >> 1)) / mean_q8;
+        clamp_u64(raw, lo as u64, hi as u64) as u16
+    }
+
+    [
+        channel_gain(gray_q8, mean_r_q8, min_gain_q8, hi),
+        channel_gain(gray_q8, mean_g_q8, min_gain_q8, hi),
+        channel_gain(gray_q8, mean_b_q8, min_gain_q8, hi),
+    ]
+}
+
+/// Builds a 256-entry 8-bit gain lookup table from a Q8 fixed-point gain (`256 == 1.0×`), pure
+/// integer with rounding and saturation (`0..=255`).
+pub const fn build_gain_lut_q8(gain_q8: u16) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = gain_q8_u8(i as u8, gain_q8);
+        i += 1;
+    }
+    lut
+}
+
+/// Applies a 256-entry 8-bit LUT to one `R8` luma row (`dst[x] = lut[src[x]]`), 4 pixels per
+/// 32-bit store, zero `unsafe`. `src` and `dst` must hold at least `width` bytes.
+pub fn apply_luma_lut_r8_row(src: &[u8], dst: &mut [u8], width: usize, lut: &[u8; 256]) {
+    let src = &src[..width];
+    let dst = &mut dst[..width];
+
+    let (src_quads, src_tail) = src.as_chunks::<4>();
+    let (dst_quads, dst_tail) = dst.as_chunks_mut::<4>();
+
+    for (d, s) in dst_quads.iter_mut().zip(src_quads) {
+        *d = [
+            lut[s[0] as usize],
+            lut[s[1] as usize],
+            lut[s[2] as usize],
+            lut[s[3] as usize],
+        ];
+    }
+    for (d, &s) in dst_tail.iter_mut().zip(src_tail) {
+        *d = lut[s as usize];
+    }
+}
+
+/// Applies a 256-entry 8-bit LUT in place to one `R8` luma row (`row[x] = lut[row[x]]`), 4 pixels
+/// per step, zero `unsafe`. `row` must hold at least `width` bytes.
+pub fn apply_luma_lut_r8_in_place_row(row: &mut [u8], width: usize, lut: &[u8; 256]) {
+    let row = &mut row[..width];
+    let (quads, tail) = row.as_chunks_mut::<4>();
+    for q in quads {
+        *q = [
+            lut[q[0] as usize],
+            lut[q[1] as usize],
+            lut[q[2] as usize],
+            lut[q[3] as usize],
+        ];
+    }
+    for px in tail {
+        *px = lut[*px as usize];
+    }
+}
+
+/// Row-band helper: applies a 256-entry 8-bit LUT to `R8` rows `y_range` (`src` → `dst_band`).
+/// `dst_band` covers only rows `y_range` (row `y` written at `(y - y_range.start) * dst_stride`).
+pub fn apply_luma_lut_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    lut: &[u8; 256],
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let s = &src[y * src_stride..];
+        let d = &mut dst_band[(y - start) * dst_stride..];
+        apply_luma_lut_r8_row(s, d, width, lut);
+    }
+}
+
+/// Row-band helper: applies a 256-entry 8-bit LUT in place to `R8` band `band` covering `rows`
+/// rows with stride `stride`.
+pub fn apply_luma_lut_r8_in_place_band(
+    band: &mut [u8],
+    stride: usize,
+    width: usize,
+    lut: &[u8; 256],
+    rows: usize,
+) {
+    for y in 0..rows {
+        let row = &mut band[y * stride..];
+        apply_luma_lut_r8_in_place_row(row, width, lut);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec;
+
+    const PATTERNS: [CfaOrder; 4] = [
+        CfaOrder::Rggb,
+        CfaOrder::Bggr,
+        CfaOrder::Grbg,
+        CfaOrder::Gbrg,
+    ];
+
+    #[allow(clippy::too_many_arguments)]
+    fn naive_bayer8_stats(
+        src: &[u8],
+        src_stride: usize,
+        width: usize,
+        height: usize,
+        pattern: CfaOrder,
+        y_range: Range<usize>,
+        quad_step: usize,
+        clip_threshold: u8,
+    ) -> BayerStats {
+        let step = quad_step.max(1);
+        let quads_x = width / 2;
+        let mut s = BayerStats::empty();
+        for y in y_range {
+            if (y & 1) != 0 || y + 1 >= height || (y / 2) % step != 0 {
+                continue;
+            }
+            for qx in (0..quads_x).step_by(step) {
+                let x = qx * 2;
+                let t0 = src[y * src_stride + x];
+                let t1 = src[y * src_stride + x + 1];
+                let b0 = src[(y + 1) * src_stride + x];
+                let b1 = src[(y + 1) * src_stride + x + 1];
+                let (r, g1, g2, b) = match pattern {
+                    CfaOrder::Rggb => (t0, t1, b0, b1),
+                    CfaOrder::Bggr => (b1, t1, b0, t0),
+                    CfaOrder::Grbg => (t1, t0, b1, b0),
+                    CfaOrder::Gbrg => (b0, t0, b1, t1),
+                };
+                s.sum_r += r as u64;
+                s.sum_g += g1 as u64 + g2 as u64;
+                s.sum_b += b as u64;
+                s.count_r += 1;
+                s.count_g += 2;
+                s.count_b += 1;
+                for px in [t0, t1, b0, b1] {
+                    if px >= clip_threshold {
+                        s.clipped_high += 1;
+                    }
+                }
+                let luma = ((t0 as u16 + t1 as u16 + b0 as u16 + b1 as u16 + 2) >> 2) as u8;
+                s.min_luma = s.min_luma.min(luma);
+                s.max_luma = s.max_luma.max(luma);
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn bayer8_stats_band_matches_naive_oracle_and_merges_across_arbitrary_splits() {
+        // Test widths including odd, small, > 512 (multi-block SWAR > 128 word pairs), and padded stride.
+        for (w, h, stride_pad) in [
+            (0, 4, 0),
+            (1, 4, 0),
+            (2, 2, 0),
+            (6, 4, 2),
+            (10, 6, 1),
+            (35, 19, 7),
+            (640, 24, 16),
+        ] {
+            let stride = w + stride_pad;
+            let mut raw = vec![0xAAu8; stride * h];
+            for y in 0..h {
+                for x in 0..w {
+                    raw[y * stride + x] = ((y * 37 + x * 19 + 5) & 0xFF) as u8;
+                }
+            }
+            for pattern in PATTERNS {
+                for step in [1usize, 2, 3, 4] {
+                    for clip_thresh in [0u8, 1, 128, 250, 255] {
+                        let want = naive_bayer8_stats(
+                            &raw,
+                            stride,
+                            w,
+                            h,
+                            pattern,
+                            0..h,
+                            step,
+                            clip_thresh,
+                        );
+                        let got =
+                            bayer8_stats_band(&raw, stride, w, h, pattern, 0..h, step, clip_thresh);
+                        assert_eq!(
+                            got, want,
+                            "stats {w}x{h} {pattern:?} step={step} clip={clip_thresh}"
+                        );
+
+                        // Split into 3 uneven bands (including odd boundaries) and merge.
+                        if h >= 6 {
+                            let s1 = 3usize.min(h);
+                            let s2 = (h / 2 + 1).min(h);
+                            let mut merged = bayer8_stats_band(
+                                &raw,
+                                stride,
+                                w,
+                                h,
+                                pattern,
+                                0..s1,
+                                step,
+                                clip_thresh,
+                            );
+                            let b1 = bayer8_stats_band(
+                                &raw,
+                                stride,
+                                w,
+                                h,
+                                pattern,
+                                s1..s2,
+                                step,
+                                clip_thresh,
+                            );
+                            let b2 = bayer8_stats_band(
+                                &raw,
+                                stride,
+                                w,
+                                h,
+                                pattern,
+                                s2..h,
+                                step,
+                                clip_thresh,
+                            );
+                            merged.merge(&b1);
+                            merged.merge(&b2);
+                            assert_eq!(
+                                merged, want,
+                                "merged stats {w}x{h} {pattern:?} step={step} clip={clip_thresh}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ae_exposure_step_behavior_and_edges() {
+        // Inside deadband -> unchanged (clamped).
+        assert_eq!(compute_ae_exposure_step(100, 123, 120, 5, 10, 1000, 1), 100);
+        assert_eq!(compute_ae_exposure_step(5, 120, 120, 5, 10, 1000, 1), 10);
+        // Dark frame (half target) with damp_shift = 1 -> moves halfway from 100 toward 200 = 150.
+        assert_eq!(compute_ae_exposure_step(100, 60, 120, 5, 10, 1000, 1), 150);
+        // Bright frame (double target) with damp_shift = 1 -> moves halfway from 100 toward 50 = 75.
+        assert_eq!(compute_ae_exposure_step(100, 240, 120, 5, 10, 1000, 1), 75);
+        // Undamped (damp_shift = 0) -> direct proportional jump.
+        assert_eq!(compute_ae_exposure_step(100, 60, 120, 5, 10, 1000, 0), 200);
+        // Pitch black (mean_luma = 0) -> doubles toward max, damped.
+        assert_eq!(compute_ae_exposure_step(100, 0, 120, 5, 10, 1000, 1), 150);
+        // Zero current exposure with dark image -> steps up by at least 1.
+        assert_eq!(compute_ae_exposure_step(0, 10, 120, 5, 0, 1000, 2), 1);
+        // Clamping at min and max.
+        assert_eq!(compute_ae_exposure_step(900, 20, 120, 5, 10, 1000, 0), 1000);
+        assert_eq!(compute_ae_exposure_step(20, 250, 10, 5, 10, 1000, 0), 10);
+        // Huge damp_shift does not overflow shift.
+        assert_eq!(compute_ae_exposure_step(100, 60, 120, 5, 10, 1000, 64), 101);
+    }
+
+    #[test]
+    fn gray_world_gains_q8_neutral_tinted_and_edges() {
+        // Empty stats -> unity [256, 256, 256].
+        assert_eq!(
+            compute_gray_world_gains_q8(&BayerStats::empty(), 128, 1024),
+            [256, 256, 256]
+        );
+        // Neutral gray -> [256, 256, 256].
+        let neutral = BayerStats {
+            sum_r: 10_000,
+            sum_g: 20_000,
+            sum_b: 10_000,
+            count_r: 100,
+            count_g: 200,
+            count_b: 100,
+            clipped_high: 0,
+            min_luma: 100,
+            max_luma: 100,
+        };
+        assert_eq!(neutral.mean_r(), 100);
+        assert_eq!(neutral.mean_g(), 100);
+        assert_eq!(neutral.mean_b(), 100);
+        assert_eq!(neutral.mean_luma(), 100);
+        assert_eq!(
+            compute_gray_world_gains_q8(&neutral, 128, 1024),
+            [256, 256, 256]
+        );
+
+        // Green-dominant raw sensor: R=64, G=128, B=64 -> gray = 85.33 -> R=341, G=171, B=341.
+        let green_cast = BayerStats {
+            sum_r: 6400,
+            sum_g: 25600,
+            sum_b: 6400,
+            count_r: 100,
+            count_g: 200,
+            count_b: 100,
+            clipped_high: 0,
+            min_luma: 96,
+            max_luma: 96,
+        };
+        let gains = compute_gray_world_gains_q8(&green_cast, 128, 1024);
+        assert_eq!(gains, [341, 171, 341]);
+        // Applying the gains equalizes all three channels to ~85.
+        assert_eq!(gain_q8_u8(64, gains[0]), 85);
+        assert_eq!(gain_q8_u8(128, gains[1]), 86);
+        assert_eq!(gain_q8_u8(64, gains[2]), 85);
+
+        // Clamping when one channel is zero.
+        let zero_blue = BayerStats {
+            sum_r: 12000,
+            sum_g: 24000,
+            sum_b: 0,
+            count_r: 100,
+            count_g: 200,
+            count_b: 100,
+            clipped_high: 0,
+            min_luma: 90,
+            max_luma: 90,
+        };
+        let clamped = compute_gray_world_gains_q8(&zero_blue, 192, 512);
+        assert_eq!(clamped[2], 512);
+        assert!(clamped[0] >= 192 && clamped[0] <= 256);
+    }
+
+    #[test]
+    fn apply_luma_lut_r8_row_in_place_and_band_match_reference() {
+        let lut = build_gain_lut_q8(384); // 1.5x gain
+        assert_eq!(lut[0], 0);
+        assert_eq!(lut[100], 150);
+        assert_eq!(lut[200], 255);
+
+        for width in [0, 1, 2, 3, 4, 5, 7, 8, 15, 63, 64] {
+            let src: std::vec::Vec<u8> = (0..width).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let want: std::vec::Vec<u8> = src.iter().map(|&v| lut[v as usize]).collect();
+
+            let mut dst = vec![0xCC; width];
+            apply_luma_lut_r8_row(&src, &mut dst, width, &lut);
+            assert_eq!(dst, want, "lut row w={width}");
+
+            let mut in_place = src.clone();
+            apply_luma_lut_r8_in_place_row(&mut in_place, width, &lut);
+            assert_eq!(in_place, want, "lut in_place w={width}");
+        }
+
+        // Band split parity with padded strides.
+        let (w, h, s_stride, d_stride) = (19usize, 11usize, 24usize, 23usize);
+        let mut src = vec![0x55; s_stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                src[y * s_stride + x] = ((y * 17 + x * 13) & 0xFF) as u8;
+            }
+        }
+        let mut full = vec![0xEE; d_stride * h];
+        apply_luma_lut_r8_band(&src, s_stride, &mut full, d_stride, w, &lut, 0..h);
+
+        let mut split = vec![0xEE; d_stride * h];
+        let (b0, b1) = split.split_at_mut(5 * d_stride);
+        apply_luma_lut_r8_band(&src, s_stride, b0, d_stride, w, &lut, 0..5);
+        apply_luma_lut_r8_band(&src, s_stride, b1, d_stride, w, &lut, 5..h);
+        assert_eq!(split, full);
+
+        // In-place band matches out-of-place band inside active columns.
+        let mut ip = src.clone();
+        apply_luma_lut_r8_in_place_band(&mut ip, s_stride, w, &lut, h);
+        for y in 0..h {
+            assert_eq!(
+                &ip[y * s_stride..y * s_stride + w],
+                &full[y * d_stride..y * d_stride + w]
+            );
+        }
+    }
+}
