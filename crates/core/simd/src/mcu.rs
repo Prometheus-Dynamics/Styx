@@ -8926,6 +8926,525 @@ pub fn draw_horizon_rgb565(
     }
 }
 
+/// Branchless 3-element sort returning `(min, mid, max)`.
+#[inline(always)]
+const fn sort3_u8(a: u8, b: u8, c: u8) -> (u8, u8, u8) {
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    let (b, c) = if b <= c { (b, c) } else { (c, b) };
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    (a, b, c)
+}
+
+/// Branchless median of 3 bytes (`min(max(a, b), max(min(a, b), c))`).
+#[inline(always)]
+const fn median3_u8(a: u8, b: u8, c: u8) -> u8 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let t = if lo >= c { lo } else { c };
+    if hi <= t { hi } else { t }
+}
+
+/// Exact 9-element median from 3 already-sorted vertical columns `(lo, md, hi)` using only 10
+/// comparisons (`median3(max(lo), median3(md), min(hi))`).
+#[inline(always)]
+const fn median_from_3_sorted_cols(c0: (u8, u8, u8), c1: (u8, u8, u8), c2: (u8, u8, u8)) -> u8 {
+    let max_lo = {
+        let t = if c0.0 >= c1.0 { c0.0 } else { c1.0 };
+        if t >= c2.0 { t } else { c2.0 }
+    };
+    let med_md = median3_u8(c0.1, c1.1, c2.1);
+    let min_hi = {
+        let t = if c0.2 <= c1.2 { c0.2 } else { c1.2 };
+        if t <= c2.2 { t } else { c2.2 }
+    };
+    median3_u8(max_lo, med_md, min_hi)
+}
+
+/// Pure-integer 3×3 median filter row kernel on `R8` luma for salt-and-pepper / hot-pixel camera
+/// denoise.
+///
+/// Uses sliding-column sorted triples (13 comparisons per output pixel instead of 19, 4 pixels
+/// unrolled per step, clamped borders, zero line buffer, zero allocation, zero floats, zero
+/// `unsafe`).
+pub fn median_3x3_r8_row(top: &[u8], mid: &[u8], bot: &[u8], dst: &mut [u8], width: usize) {
+    if width == 0 {
+        return;
+    }
+    let top = &top[..width];
+    let mid = &mid[..width];
+    let bot = &bot[..width];
+    let dst = &mut dst[..width];
+
+    if width == 1 {
+        let c0 = sort3_u8(top[0], mid[0], bot[0]);
+        dst[0] = c0.1;
+        return;
+    }
+
+    let mut c0 = sort3_u8(top[0], mid[0], bot[0]);
+    let mut c1 = sort3_u8(top[1], mid[1], bot[1]);
+    dst[0] = median_from_3_sorted_cols(c0, c0, c1);
+
+    let rem_in = width - 2;
+    let bulk_quads = rem_in / 4;
+    let bulk_in_end = 2 + bulk_quads * 4;
+
+    let (t_quads, _) = top[2..bulk_in_end].as_chunks::<4>();
+    let (m_quads, _) = mid[2..bulk_in_end].as_chunks::<4>();
+    let (b_quads, _) = bot[2..bulk_in_end].as_chunks::<4>();
+    let (d_quads, _) = dst[1..1 + bulk_quads * 4].as_chunks_mut::<4>();
+
+    for (((out, t), m), b) in d_quads.iter_mut().zip(t_quads).zip(m_quads).zip(b_quads) {
+        let c2 = sort3_u8(t[0], m[0], b[0]);
+        let c3 = sort3_u8(t[1], m[1], b[1]);
+        let c4 = sort3_u8(t[2], m[2], b[2]);
+        let c5 = sort3_u8(t[3], m[3], b[3]);
+
+        let o0 = median_from_3_sorted_cols(c0, c1, c2);
+        let o1 = median_from_3_sorted_cols(c1, c2, c3);
+        let o2 = median_from_3_sorted_cols(c2, c3, c4);
+        let o3 = median_from_3_sorted_cols(c3, c4, c5);
+        *out = [o0, o1, o2, o3];
+
+        c0 = c4;
+        c1 = c5;
+    }
+
+    for x in bulk_in_end..width {
+        let c2 = sort3_u8(top[x], mid[x], bot[x]);
+        dst[x - 1] = median_from_3_sorted_cols(c0, c1, c2);
+        c0 = c1;
+        c1 = c2;
+    }
+
+    dst[width - 1] = median_from_3_sorted_cols(c0, c1, c1);
+}
+
+/// Row-band helper: pure-integer 3×3 median filter (`R8` salt-and-pepper / hot-pixel denoise)
+/// over rows `y_range` with clamped borders and exact N-core split parity.
+///
+/// `dst_band` covers only rows `y_range` (row `y` at `(y - y_range.start) * dst_stride`).
+/// Zero allocation, zero floats, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn median_3x3_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let max_y = height - 1;
+    let start = y_range.start;
+    for y in y_range {
+        let y_top = y.saturating_sub(1);
+        let y_mid = y.min(max_y);
+        let y_bot = (y + 1).min(max_y);
+        median_3x3_r8_row(
+            &src[y_top * src_stride..],
+            &src[y_mid * src_stride..],
+            &src[y_bot * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// 32-bit SWAR inclusive horizontal prefix-sum row kernel on `R8` luma:
+/// `dst[x] = sum_{i=0..=x} src[i]` (4 pixels per aligned `u32` load, zero allocation, zero
+/// `unsafe`).
+///
+/// `src` must hold at least `width` bytes; `dst` at least `width` `u32` elements.
+pub fn prefix_sum_r8_row(src: &[u8], dst: &mut [u32], width: usize) {
+    if width == 0 {
+        return;
+    }
+    let src = &src[..width];
+    let dst = &mut dst[..width];
+    let mut acc = 0u32;
+
+    let (src_quads, src_tail) = src.as_chunks::<4>();
+    let (dst_quads, dst_tail) = dst.as_chunks_mut::<4>();
+    for (d4, s4) in dst_quads.iter_mut().zip(src_quads) {
+        let w = u32::from_le_bytes(*s4);
+        let p0 = acc + (w & 0xFF);
+        let p1 = p0 + ((w >> 8) & 0xFF);
+        let p2 = p1 + ((w >> 16) & 0xFF);
+        let p3 = p2 + (w >> 24);
+        *d4 = [p0, p1, p2, p3];
+        acc = p3;
+    }
+    for (d, &s) in dst_tail.iter_mut().zip(src_tail) {
+        acc += s as u32;
+        *d = acc;
+    }
+}
+
+/// Single-pass 32-bit SWAR 2D integral image (summed-area table) builder over an `R8` plane
+/// (`width × height`), writing inclusive prefix sums `sat[y * sat_stride + x] = sum_{0..=x, 0..=y}
+/// src` directly into `sat`.
+///
+/// Overflow-free in `u32` up to `16.7` megapixels (`4096 × 4096 × 255 < u32::MAX`). Pair with
+/// [`integral_rect_r8`] and [`integral_rect_mean_r8`] for `O(1)` region brightness / contrast
+/// queries. Zero heap allocation, zero floats, zero `unsafe`.
+pub fn integral_image_r8(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    sat: &mut [u32],
+    sat_stride: usize,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    prefix_sum_r8_row(&src[..width], &mut sat[..width], width);
+
+    for y in 1..height {
+        let src_row = &src[y * src_stride..][..width];
+        let (prev_part, curr_part) = sat.split_at_mut(y * sat_stride);
+        let prev_row = &prev_part[(y - 1) * sat_stride..][..width];
+        let curr_row = &mut curr_part[..width];
+
+        let mut acc = 0u32;
+        let (src_quads, src_tail) = src_row.as_chunks::<4>();
+        let (prev_quads, prev_tail) = prev_row.as_chunks::<4>();
+        let (curr_quads, curr_tail) = curr_row.as_chunks_mut::<4>();
+
+        for ((c4, p4), s4) in curr_quads.iter_mut().zip(prev_quads).zip(src_quads) {
+            let w = u32::from_le_bytes(*s4);
+            let r0 = acc + (w & 0xFF);
+            let r1 = r0 + ((w >> 8) & 0xFF);
+            let r2 = r1 + ((w >> 16) & 0xFF);
+            let r3 = r2 + (w >> 24);
+            acc = r3;
+            *c4 = [r0 + p4[0], r1 + p4[1], r2 + p4[2], r3 + p4[3]];
+        }
+        for ((c, &p), &s) in curr_tail.iter_mut().zip(prev_tail).zip(src_tail) {
+            acc += s as u32;
+            *c = acc + p;
+        }
+    }
+}
+
+/// `O(1)` rectangular region sum query over a 2D `R8` integral image built by
+/// [`integral_image_r8`].
+///
+/// Clips `rect` cleanly to `(width, height)` and returns `0` when the clipped region is empty.
+#[inline(always)]
+pub fn integral_rect_r8(
+    sat: &[u32],
+    sat_stride: usize,
+    width: usize,
+    height: usize,
+    rect: CanvasRect,
+) -> u32 {
+    let x0 = rect.x.min(width);
+    let y0 = rect.y.min(height);
+    let x1 = rect.x.saturating_add(rect.w).min(width);
+    let y1 = rect.y.saturating_add(rect.h).min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return 0;
+    }
+    let rx = x1 - 1;
+    let ry = y1 - 1;
+    let mut sum = sat[ry * sat_stride + rx];
+    if x0 > 0 {
+        sum = sum.wrapping_sub(sat[ry * sat_stride + (x0 - 1)]);
+    }
+    if y0 > 0 {
+        sum = sum.wrapping_sub(sat[(y0 - 1) * sat_stride + rx]);
+    }
+    if x0 > 0 && y0 > 0 {
+        sum = sum.wrapping_add(sat[(y0 - 1) * sat_stride + (x0 - 1)]);
+    }
+    sum
+}
+
+/// `O(1)` rounded mean `R8` brightness query (`0..=255`) over a 2D integral image built by
+/// [`integral_image_r8`], using pure 32-bit integer division (zero floats, zero `__udivdi3`).
+#[inline(always)]
+pub fn integral_rect_mean_r8(
+    sat: &[u32],
+    sat_stride: usize,
+    width: usize,
+    height: usize,
+    rect: CanvasRect,
+) -> u8 {
+    let x0 = rect.x.min(width);
+    let y0 = rect.y.min(height);
+    let x1 = rect.x.saturating_add(rect.w).min(width);
+    let y1 = rect.y.saturating_add(rect.h).min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return 0;
+    }
+    let area = ((x1 - x0) * (y1 - y0)) as u32;
+    let sum = integral_rect_r8(sat, sat_stride, width, height, rect);
+    ((sum.saturating_add(area >> 1)) / area).min(255) as u8
+}
+
+/// Styling options for [`draw_heading_tape_rgb565`] and [`Rgb565Canvas::heading_tape`] — a
+/// compact 2D scrolling compass / heading tape HUD widget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadingTapeStyle {
+    /// Background strip fill (`RGB565` in framebuffer byte order).
+    pub bg: [u8; 2],
+    /// Optional 1-pixel outer border (`None` = borderless).
+    pub border: Option<[u8; 2]>,
+    /// Minor (`5°`) and intermediate (`15°`/`30°`) tick/label color.
+    pub tick_fg: [u8; 2],
+    /// Cardinal (`N`/`E`/`S`/`W`) tick and label color.
+    pub cardinal_fg: [u8; 2],
+    /// Intercardinal (`NE`/`SE`/`SW`/`NW`) tick and label color.
+    pub intercardinal_fg: [u8; 2],
+    /// Center lubber caret color.
+    pub caret_fg: [u8; 2],
+    /// Center numeric degree pill fill color.
+    pub pill_bg: [u8; 2],
+    /// Optional 1-pixel outline around the center numeric degree pill.
+    pub pill_border: Option<[u8; 2]>,
+    /// Center numeric degree text color.
+    pub pill_fg: [u8; 2],
+    /// Integer 8×8 text scale (`>= 1`).
+    pub scale: usize,
+    /// Horizontal field of view spanned by the tape in degrees (clamped `30..=180`, default `90`).
+    pub fov_deg: u16,
+    /// When `true`, draws a centered opaque numeric `000°–359°` pill above the lubber caret.
+    pub show_degree_pill: bool,
+}
+
+impl HeadingTapeStyle {
+    /// Clean high-contrast dark instrument tape default palette for `order` and text `scale`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order, scale: usize) -> Self {
+        Self {
+            bg: order.rgb(16, 22, 32),
+            border: Some(order.rgb(72, 88, 112)),
+            tick_fg: order.rgb(160, 176, 196),
+            cardinal_fg: order.rgb(252, 212, 32),
+            intercardinal_fg: order.rgb(112, 212, 248),
+            caret_fg: order.rgb(252, 212, 32),
+            pill_bg: order.rgb(8, 12, 18),
+            pill_border: Some(order.rgb(252, 212, 32)),
+            pill_fg: order.rgb(248, 252, 255),
+            scale: if scale == 0 { 1 } else { scale },
+            fov_deg: 90,
+            show_degree_pill: true,
+        }
+    }
+}
+
+/// Compact 2D scrolling compass / heading tape widget for `RGB565` framebuffers.
+///
+/// Takes `heading_cdeg` in hundredths of a degree (normalized modulo `36000` → `0.00°..359.99°`,
+/// matching fixed-point magnetometer / CORDIC heading filters), renders a scrolling
+/// `N`/`NE`/`E`/`SE`/`S`/`SW`/`W`/`NW` + `5°`/`15°`/`30°` tick tape, center triangular lubber
+/// caret, and optional centered numeric `000°–359°` degree pill — designed to sit directly above
+/// [`draw_horizon_rgb565`].
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`,
+/// endianness-agnostic, clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_heading_tape_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    heading_cdeg: i32,
+    style: HeadingTapeStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+    let sc = style.scale.max(1);
+    let h_cdeg = heading_cdeg.rem_euclid(36000);
+
+    // 1. Background fill.
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, style.bg);
+
+    // Borrow tight sub-slice so ticks, labels, caret, and pill clip strictly inside `(x, y, ww, wh)`.
+    let sub_start = y * stride + x * 2;
+    let sub_end = (y_end - 1) * stride + x_end * 2;
+    let sub = &mut dst[sub_start..sub_end];
+
+    let inset = usize::from(style.border.is_some());
+    let base_y = wh.saturating_sub(inset + 1);
+    let major_h = (wh / 4).max(4).min(wh.saturating_sub(inset * 2));
+    let mid_h = ((major_h * 3) / 4).clamp(3.min(major_h), major_h);
+    let minor_h = (major_h / 2).clamp(2.min(mid_h), mid_h);
+    let label_h = 8 * sc;
+    let label_y = base_y.saturating_sub(major_h + label_h + 1).max(inset + 1);
+    let can_draw_labels = base_y > major_h + label_h + inset;
+
+    let fov_deg = (style.fov_deg.clamp(30, 180)) as i32;
+    let half_fov_cdeg = (fov_deg * 100) / 2;
+    let cx = (ww / 2) as i32;
+    let half_w = (ww / 2).clamp(1, 2048) as i32;
+
+    // 2. Scrolling 5° tick marks and cardinal / intercardinal / 30° labels.
+    let min_deg_off = -(fov_deg / 2) - 5;
+    let max_deg_off = (fov_deg / 2) + 5;
+    let center_deg_floor = (h_cdeg / 500) * 5;
+    let px_per_15deg = (1500 * half_w) / half_fov_cdeg;
+    let show_num_30 = px_per_15deg >= (14 * sc as i32);
+
+    let mut d_off = min_deg_off;
+    while d_off <= max_deg_off {
+        let tick_deg = (center_deg_floor + d_off).rem_euclid(360);
+        let tick_cdeg = tick_deg * 100;
+        let mut delta_cdeg = tick_cdeg - h_cdeg;
+        if delta_cdeg > 18000 {
+            delta_cdeg -= 36000;
+        } else if delta_cdeg < -18000 {
+            delta_cdeg += 36000;
+        }
+
+        let tx = cx + (delta_cdeg * half_w) / half_fov_cdeg;
+        if tx >= inset as i32 && tx < (ww.saturating_sub(inset)) as i32 {
+            let tx_u = tx as usize;
+            let (th, tcol, label_opt): (usize, [u8; 2], Option<&str>) = match tick_deg {
+                0 => (major_h, style.cardinal_fg, Some("N")),
+                45 => (mid_h, style.intercardinal_fg, Some("NE")),
+                90 => (major_h, style.cardinal_fg, Some("E")),
+                135 => (mid_h, style.intercardinal_fg, Some("SE")),
+                180 => (major_h, style.cardinal_fg, Some("S")),
+                225 => (mid_h, style.intercardinal_fg, Some("SW")),
+                270 => (major_h, style.cardinal_fg, Some("W")),
+                315 => (mid_h, style.intercardinal_fg, Some("NW")),
+                d if d % 15 == 0 => (mid_h, style.tick_fg, None),
+                _ => (minor_h, style.tick_fg, None),
+            };
+
+            let ty0 = base_y.saturating_sub(th);
+            draw_vline_rgb565(sub, stride, ww, wh, tx_u, ty0, th, tcol);
+
+            if can_draw_labels {
+                if let Some(lbl) = label_opt {
+                    let (lw, _) = measure_text_px(lbl, sc);
+                    let lx = tx - (lw as i32) / 2;
+                    if lx >= inset as i32 && (lx as usize) + lw <= ww.saturating_sub(inset) {
+                        draw_text_rgb565(
+                            sub,
+                            stride,
+                            ww,
+                            wh,
+                            lx as usize,
+                            label_y,
+                            lbl,
+                            sc,
+                            tcol,
+                            None,
+                        );
+                    }
+                } else if show_num_30 && tick_deg % 30 == 0 {
+                    let d2 = tick_deg / 10;
+                    let buf = [b'0' + (d2 / 10) as u8, b'0' + (d2 % 10) as u8];
+                    if let Ok(lbl) = core::str::from_utf8(&buf) {
+                        let (lw, _) = measure_text_px(lbl, sc);
+                        let lx = tx - (lw as i32) / 2;
+                        if lx >= inset as i32 && (lx as usize) + lw <= ww.saturating_sub(inset) {
+                            draw_text_rgb565(
+                                sub,
+                                stride,
+                                ww,
+                                wh,
+                                lx as usize,
+                                label_y,
+                                lbl,
+                                sc,
+                                style.tick_fg,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        d_off += 5;
+    }
+
+    // 3. Center lubber caret pointing at current heading (symmetric upright triangle).
+    let caret_h = (major_h.min(6) + sc.saturating_sub(1)).max(3);
+    let tip_y = base_y.saturating_sub(caret_h);
+    let cx_u = ww / 2;
+    for r in 0..=caret_h {
+        let sx = cx_u.saturating_sub(r);
+        let sw = (r * 2 + 1).min(ww.saturating_sub(sx));
+        if sw > 0 {
+            fill_rect_rgb565(sub, stride, ww, wh, sx, tip_y + r, sw, 1, style.caret_fg);
+        }
+    }
+
+    // 4. Optional centered numeric 000°-359° degree pill above the caret.
+    if style.show_degree_pill && ww >= 30 * sc && wh >= label_h + 4 {
+        let deg_round = ((h_cdeg + 50) / 100) % 360;
+        let digits = [
+            b'0' + (deg_round / 100) as u8,
+            b'0' + ((deg_round / 10) % 10) as u8,
+            b'0' + (deg_round % 10) as u8,
+        ];
+        if let Ok(deg_str) = core::str::from_utf8(&digits) {
+            let (tw, th) = measure_text_px(deg_str, sc);
+            let deg_ring = (3 * sc).min(6);
+            let deg_gap = sc;
+            let pad_x = 4 * sc;
+            let pad_y = 2 * sc;
+            let pw = (tw + deg_gap + deg_ring + pad_x * 2).min(ww.saturating_sub(inset * 2));
+            let ph = (th + pad_y * 2).min(wh.saturating_sub(inset * 2));
+            let px = (ww.saturating_sub(pw)) / 2;
+            let py = inset + 1;
+            fill_rect_rgb565(sub, stride, ww, wh, px, py, pw, ph, style.pill_bg);
+            if let Some(pb) = style.pill_border {
+                draw_rect_outline_rgb565(sub, stride, ww, wh, px, py, pw, ph, 1, pb);
+            }
+            let text_x = px + pad_x;
+            let text_y = py + (ph.saturating_sub(th)) / 2;
+            draw_text_rgb565(
+                sub,
+                stride,
+                ww,
+                wh,
+                text_x,
+                text_y,
+                deg_str,
+                sc,
+                style.pill_fg,
+                None,
+            );
+            let ring_x = text_x + tw + deg_gap;
+            if ring_x + deg_ring < px + pw {
+                draw_hollow_box_rgb565(
+                    sub,
+                    stride,
+                    ww,
+                    wh,
+                    ring_x,
+                    text_y,
+                    deg_ring,
+                    1,
+                    style.pill_fg,
+                );
+            }
+        }
+    }
+
+    // 5. Optional outer tape border.
+    if let Some(bcol) = style.border {
+        draw_rect_outline_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, 1, bcol);
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -11730,6 +12249,24 @@ impl<'a> Rgb565Canvas<'a> {
             rect.h,
             roll_cdeg,
             pitch_cdeg,
+            style,
+        );
+    }
+
+    /// Draws a compact 2D scrolling compass / heading tape inside `rect` for `heading_cdeg`
+    /// (`0..36000` hundredths of a degree).
+    #[inline(always)]
+    pub fn heading_tape(&mut self, rect: CanvasRect, heading_cdeg: i32, style: HeadingTapeStyle) {
+        draw_heading_tape_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            heading_cdeg,
             style,
         );
     }
@@ -16177,5 +16714,190 @@ mod tests {
         draw_horizon_rgb565(
             &mut fb1, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, -18000, -9000, style,
         );
+    }
+
+    #[test]
+    fn median_3x3_r8_matches_sort9_oracle_removes_hot_pixels_and_splits() {
+        let median_oracle = |src: &[u8], ss: usize, w: usize, h: usize, x: usize, y: usize| -> u8 {
+            let xl = x.saturating_sub(1);
+            let xr = (x + 1).min(w - 1);
+            let yt = y.saturating_sub(1);
+            let yb = (y + 1).min(h - 1);
+            let mut win = [
+                src[yt * ss + xl],
+                src[yt * ss + x],
+                src[yt * ss + xr],
+                src[y * ss + xl],
+                src[y * ss + x],
+                src[y * ss + xr],
+                src[yb * ss + xl],
+                src[yb * ss + x],
+                src[yb * ss + xr],
+            ];
+            win.sort_unstable();
+            win[4]
+        };
+
+        for w in [1usize, 2, 3, 4, 5, 6, 7, 11, 17] {
+            for h in [1usize, 2, 5, 9] {
+                let ss = w + 3;
+                let ds = w + 5;
+                let mut src = vec![0u8; ss * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        src[y * ss + x] = ((x * 53 + y * 97 + (x * y * 7)) & 255) as u8;
+                    }
+                }
+                let mut oracle = vec![0x99u8; ds * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        oracle[y * ds + x] = median_oracle(&src, ss, w, h, x, y);
+                    }
+                }
+
+                let mut got = vec![0x99u8; ds * h];
+                let mut split = vec![0x99u8; ds * h];
+                median_3x3_r8_band(&src, ss, w, h, &mut got, ds, 0..h);
+                let mid = h / 2;
+                for r in [0..mid, mid..h] {
+                    if !r.is_empty() {
+                        let off = r.start * ds;
+                        median_3x3_r8_band(&src, ss, w, h, &mut split[off..], ds, r);
+                    }
+                }
+                assert_eq!(got, oracle, "median_3x3 mismatch {w}x{h}");
+                assert_eq!(got, split, "median_3x3 split mismatch {w}x{h}");
+            }
+        }
+
+        // Isolated hot/dead pixels vanish cleanly while a crisp vertical step edge stays sharp.
+        let (w, h) = (16usize, 12usize);
+        let mut img = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                img[y * w + x] = if x < 8 { 40 } else { 200 };
+            }
+        }
+        img[5 * w + 3] = 255; // hot pixel in dark half
+        img[6 * w + 12] = 0; // dead pixel in bright half
+        let mut out = vec![0u8; w * h];
+        median_3x3_r8_band(&img, w, w, h, &mut out, w, 0..h);
+        assert_eq!(out[5 * w + 3], 40);
+        assert_eq!(out[6 * w + 12], 200);
+        // Step edge preserved sharply (no blurring across x=7..8).
+        assert_eq!(out[5 * w + 7], 40);
+        assert_eq!(out[5 * w + 8], 200);
+    }
+
+    #[test]
+    fn prefix_sum_and_integral_image_r8_match_exact_rect_sums_and_means() {
+        for w in [1usize, 2, 3, 4, 5, 7, 13, 19] {
+            for h in [1usize, 2, 5, 11] {
+                let ss = w + 3;
+                let sat_s = w + 4;
+                let mut src = vec![0u8; ss * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        src[y * ss + x] = ((x * 29 + y * 61 + 13) & 255) as u8;
+                    }
+                }
+                let mut sat = vec![0xDEAD_BEEFu32; sat_s * h];
+                integral_image_r8(&src, ss, w, h, &mut sat, sat_s);
+
+                // Query corners, edges, interior, full frame, clipped overflow, and empty rects.
+                let rects = [
+                    CanvasRect::new(0, 0, w, h),
+                    CanvasRect::new(0, 0, 1, 1),
+                    CanvasRect::new(w - 1, h - 1, 1, 1),
+                    CanvasRect::new(0, h / 2, w / 2 + 1, h - h / 2),
+                    CanvasRect::new(w / 3, 0, w - w / 3, h / 2 + 1),
+                    CanvasRect::new(w / 4, h / 4, (w / 2).max(1), (h / 2).max(1)),
+                    CanvasRect::new(w / 2, h / 2, w + 10, h + 10),
+                    CanvasRect::new(w, h, 4, 4),
+                    CanvasRect::new(0, 0, 0, 5),
+                ];
+                for r in rects {
+                    let x0 = r.x.min(w);
+                    let y0 = r.y.min(h);
+                    let x1 = r.x.saturating_add(r.w).min(w);
+                    let y1 = r.y.saturating_add(r.h).min(h);
+                    let mut exp_sum = 0u32;
+                    let mut count = 0u32;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            exp_sum += src[y * ss + x] as u32;
+                            count += 1;
+                        }
+                    }
+                    let exp_mean = (exp_sum + (count >> 1)).checked_div(count).unwrap_or(0) as u8;
+                    assert_eq!(
+                        integral_rect_r8(&sat, sat_s, w, h, r),
+                        exp_sum,
+                        "sum mismatch {w}x{h} {r:?}"
+                    );
+                    assert_eq!(
+                        integral_rect_mean_r8(&sat, sat_s, w, h, r),
+                        exp_mean,
+                        "mean mismatch {w}x{h} {r:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn heading_tape_rgb565_wraparound_alignment_and_canvas_parity() {
+        let style = HeadingTapeStyle::default_for_order(Rgb565Order::Le, 1);
+        let sentinel = rgb565_le(255, 0, 255);
+        let (fw, fh) = (240usize, 80usize);
+        let fs = fw * 2 + 4;
+        let rect = CanvasRect::new(12, 10, 216, 28);
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 2] {
+            [buf[y * fs + x * 2], buf[y * fs + x * 2 + 1]]
+        };
+
+        // 1. Exact wrap-around equivalence (0 == 36000 == -36000; -1500 == 34500).
+        let mut fb_a = vec![0u8; fs * fh];
+        let mut fb_b = vec![0u8; fs * fh];
+        fill_rect_rgb565(&mut fb_a, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        fill_rect_rgb565(&mut fb_b, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        draw_heading_tape_rgb565(
+            &mut fb_a, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, 0, style,
+        );
+        draw_heading_tape_rgb565(
+            &mut fb_b, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, -36000, style,
+        );
+        assert_eq!(fb_a, fb_b);
+        draw_heading_tape_rgb565(
+            &mut fb_a, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, -1500, style,
+        );
+        draw_heading_tape_rgb565(
+            &mut fb_b, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, 34500, style,
+        );
+        assert_eq!(fb_a, fb_b);
+
+        // 2. Outside rect stayed untouched sentinel; center caret painted at center baseline.
+        assert_eq!(px_at(&fb_a, rect.x - 1, rect.y), sentinel);
+        assert_eq!(px_at(&fb_a, rect.x, rect.y - 1), sentinel);
+        assert_eq!(px_at(&fb_a, rect.x, rect.bottom()), sentinel);
+        assert_eq!(
+            px_at(&fb_a, rect.x + rect.w / 2, rect.bottom() - 2),
+            style.caret_fg
+        );
+
+        // 3. Heading 35975 (359.75° -> rounds to 000°) renders cleanly & matches Canvas::heading_tape
+        //    on sub_canvas.
+        let mut fb1 = vec![0u8; fs * fh];
+        fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        let mut fb2 = fb1.clone();
+        draw_heading_tape_rgb565(
+            &mut fb1, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, 35975, style,
+        );
+        {
+            let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+            let mut sub = root.sub_canvas(rect);
+            sub.heading_tape(CanvasRect::new(0, 0, rect.w, rect.h), 35975, style);
+        }
+        assert_eq!(fb1, fb2);
     }
 }
