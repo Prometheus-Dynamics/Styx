@@ -13700,6 +13700,920 @@ pub fn r8_undistort_grid_band(
     }
 }
 
+/// Neighborhood connectivity mode for [`r8_find_blobs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobConnectivity {
+    /// 4-connected (orthogonal neighbors only: up/down/left/right).
+    Four,
+    /// 8-connected (orthogonal and diagonal neighbors).
+    Eight,
+}
+
+/// Connected-component blob summary emitted by [`r8_find_blobs`].
+///
+/// Bounding box `(x0, y0)..=(x1, y1)` is inclusive pixel coordinates; `(cx_q4, cy_q4)` is the
+/// exact centroid in Q4 fixed point (`16 == 1.0` px, rounded to nearest `1/16` px).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Blob {
+    /// Leftmost pixel column (inclusive).
+    pub x0: u16,
+    /// Topmost pixel row (inclusive).
+    pub y0: u16,
+    /// Rightmost pixel column (inclusive).
+    pub x1: u16,
+    /// Bottommost pixel row (inclusive).
+    pub y1: u16,
+    /// Centroid X coordinate in Q4 fixed point (`pixel * 16`).
+    pub cx_q4: u16,
+    /// Centroid Y coordinate in Q4 fixed point (`pixel * 16`).
+    pub cy_q4: u16,
+    /// Total foreground pixel count in the connected component.
+    pub area: u32,
+}
+
+#[derive(Clone, Copy)]
+struct BlobRun {
+    x0: u16,
+    x1: u16,
+    label: u8,
+}
+
+#[derive(Clone, Copy)]
+struct BlobComp {
+    x0: u16,
+    y0: u16,
+    x1: u16,
+    y1: u16,
+    area: u32,
+    sum_x: u32,
+    sum_y: u32,
+}
+
+const BLOB_MAX_ROW_RUNS: usize = 126;
+const BLOB_MAX_ACTIVE: usize = 254;
+const BLOB_LABEL_NONE: u8 = 0xFF;
+
+#[inline(always)]
+fn blob_find_root(parent: &mut [u8; BLOB_MAX_ACTIVE], mut x: u8) -> u8 {
+    let mut r = x;
+    while parent[r as usize] != r {
+        r = parent[r as usize];
+    }
+    while parent[x as usize] != r {
+        let next = parent[x as usize];
+        parent[x as usize] = r;
+        x = next;
+    }
+    r
+}
+
+/// Exact Q4 centroid `round(sum * 16 / area)` using pure 32-bit `u32` division (zero `__udivdi3`).
+#[inline(always)]
+fn blob_centroid_q4_u32(sum: u32, area: u32) -> u16 {
+    let q = sum / area;
+    let r = sum % area;
+    let frac = (r * 16 + (area >> 1)) / area;
+    (q * 16 + frac).min(u16::MAX as u32) as u16
+}
+
+#[inline(always)]
+fn blob_ranks_before(a: &Blob, b: &Blob) -> bool {
+    a.area > b.area || (a.area == b.area && (a.y0 < b.y0 || (a.y0 == b.y0 && a.x0 < b.x0)))
+}
+
+#[inline(never)]
+fn retire_blob_comp(comp: &BlobComp, min_area: u32, out: &mut [Blob], out_count: &mut usize) {
+    if comp.area < min_area || out.is_empty() {
+        return;
+    }
+    let blob = Blob {
+        x0: comp.x0,
+        y0: comp.y0,
+        x1: comp.x1,
+        y1: comp.y1,
+        cx_q4: blob_centroid_q4_u32(comp.sum_x, comp.area),
+        cy_q4: blob_centroid_q4_u32(comp.sum_y, comp.area),
+        area: comp.area,
+    };
+
+    let cap = out.len();
+    let count = *out_count;
+    if count == cap && !blob_ranks_before(&blob, &out[cap - 1]) {
+        return;
+    }
+    let mut pos = count.min(cap - 1);
+    if count < cap {
+        *out_count = count + 1;
+    }
+    while pos > 0 && blob_ranks_before(&blob, &out[pos - 1]) {
+        out[pos] = out[pos - 1];
+        pos -= 1;
+    }
+    out[pos] = blob;
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn compact_blob_labels(
+    parent: &mut [u8; BLOB_MAX_ACTIVE],
+    comps: &mut [BlobComp; BLOB_MAX_ACTIVE],
+    active_count: usize,
+    prev_runs: &mut [BlobRun],
+    curr_runs: &mut [BlobRun],
+    min_area: u32,
+    out: &mut [Blob],
+    out_count: &mut usize,
+) -> usize {
+    let mut remap = [BLOB_LABEL_NONE; BLOB_MAX_ACTIVE];
+
+    for r in prev_runs.iter_mut() {
+        let root = blob_find_root(parent, r.label);
+        r.label = root;
+        remap[root as usize] = 1;
+    }
+    for r in curr_runs.iter_mut() {
+        let root = blob_find_root(parent, r.label);
+        r.label = root;
+        remap[root as usize] = 1;
+    }
+
+    // Retire all closed roots (not touching prev_runs or curr_runs).
+    for i in 0..active_count {
+        if parent[i] as usize == i && remap[i] == BLOB_LABEL_NONE {
+            retire_blob_comp(&comps[i], min_area, out, out_count);
+        }
+    }
+
+    // Pack live roots densely into 0..new_active.
+    let mut new_active = 0usize;
+    for i in 0..active_count {
+        if remap[i] == 1 {
+            remap[i] = new_active as u8;
+            if new_active != i {
+                comps[new_active] = comps[i];
+            }
+            parent[new_active] = new_active as u8;
+            new_active += 1;
+        }
+    }
+
+    for r in prev_runs.iter_mut() {
+        r.label = remap[r.label as usize];
+    }
+    for r in curr_runs.iter_mut() {
+        r.label = remap[r.label as usize];
+    }
+    new_active
+}
+
+/// Zero-allocation, single-pass run-length connected-component blob finder on an `R8` image
+/// thresholded at `pixel >= min_luma`.
+///
+/// Uses streaming row-by-row RLE union-find in fixed stack scratch (~6.8 KiB) with automatic
+/// closed-component retirement so arbitrarily many blobs across a frame are handled without heap
+/// allocation or label exhaustion (up to 126 disjoint runs per scanline).
+///
+/// Emits at most `out.len()` blobs with `area >= min_area`, sorted by `area` descending
+/// (tie-broken by `y0` ascending, `x0` ascending), and returns the number of blobs written.
+/// Exact `u32` moment sums hold for full-foreground frames up to `2048×2047`, and Q4 centroids
+/// fit `u16` up to `4095` pixels.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_find_blobs(
+    src: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    min_luma: u8,
+    min_area: u32,
+    connectivity: BlobConnectivity,
+    out: &mut [Blob],
+) -> usize {
+    if width == 0 || height == 0 || out.is_empty() {
+        return 0;
+    }
+    assert!(
+        width <= u16::MAX as usize && height <= u16::MAX as usize,
+        "image dimensions {width}x{height} exceed u16 bounds"
+    );
+    assert!(
+        stride >= width,
+        "stride {stride} smaller than width {width}"
+    );
+    assert!(
+        src.len() >= (height - 1) * stride + width,
+        "src len {} too small for {}x{} stride {}",
+        src.len(),
+        width,
+        height,
+        stride
+    );
+
+    let pad: u32 = match connectivity {
+        BlobConnectivity::Four => 0,
+        BlobConnectivity::Eight => 1,
+    };
+
+    let empty_run = BlobRun {
+        x0: 0,
+        x1: 0,
+        label: BLOB_LABEL_NONE,
+    };
+    let empty_comp = BlobComp {
+        x0: 0,
+        y0: 0,
+        x1: 0,
+        y1: 0,
+        area: 0,
+        sum_x: 0,
+        sum_y: 0,
+    };
+
+    let mut prev_runs = [empty_run; BLOB_MAX_ROW_RUNS];
+    let mut curr_runs = [empty_run; BLOB_MAX_ROW_RUNS];
+    let mut prev_len = 0usize;
+
+    let mut parent = [0u8; BLOB_MAX_ACTIVE];
+    let mut comps = [empty_comp; BLOB_MAX_ACTIVE];
+    let mut active_count = 0usize;
+    let mut out_count = 0usize;
+
+    for y in 0..height {
+        let row = &src[y * stride..y * stride + width];
+        let mut curr_len = 0usize;
+
+        if min_luma == 0 {
+            curr_runs[0] = BlobRun {
+                x0: 0,
+                x1: (width - 1) as u16,
+                label: BLOB_LABEL_NONE,
+            };
+            curr_len = 1;
+        } else {
+            let mut x = 0usize;
+            while x < width && curr_len < BLOB_MAX_ROW_RUNS {
+                // Fast 4-byte zero-word skip for sparse binary/IR masks.
+                while x + 4 <= width
+                    && u32::from_ne_bytes([row[x], row[x + 1], row[x + 2], row[x + 3]]) == 0
+                {
+                    x += 4;
+                }
+                while x < width && row[x] < min_luma {
+                    x += 1;
+                }
+                if x >= width {
+                    break;
+                }
+                let x0 = x;
+                x += 1;
+                while x < width && row[x] >= min_luma {
+                    x += 1;
+                }
+                curr_runs[curr_len] = BlobRun {
+                    x0: x0 as u16,
+                    x1: (x - 1) as u16,
+                    label: BLOB_LABEL_NONE,
+                };
+                curr_len += 1;
+            }
+        }
+
+        // Two-pointer union-find overlap against previous scanline's runs.
+        let mut p_idx = 0usize;
+        let y_u16 = y as u16;
+        let y_u32 = y as u32;
+
+        for c_idx in 0..curr_len {
+            let cx0 = curr_runs[c_idx].x0;
+            let cx1 = curr_runs[c_idx].x1;
+            let cx0_u32 = cx0 as u32;
+            let cx1_pad = (cx1 as u32) + pad;
+
+            while p_idx < prev_len && (prev_runs[p_idx].x1 as u32) + pad < cx0_u32 {
+                p_idx += 1;
+            }
+
+            let run_len = (cx1 - cx0) as u32 + 1;
+            let run_sum_x = (run_len * (cx0_u32 + cx1 as u32)) >> 1;
+            let run_sum_y = run_len * y_u32;
+
+            let mut assigned = BLOB_LABEL_NONE;
+            let mut j = p_idx;
+            while j < prev_len && (prev_runs[j].x0 as u32) <= cx1_pad {
+                let root_j = blob_find_root(&mut parent, prev_runs[j].label) as usize;
+                if assigned == BLOB_LABEL_NONE {
+                    assigned = root_j as u8;
+                    let c = &mut comps[root_j];
+                    if cx0 < c.x0 {
+                        c.x0 = cx0;
+                    }
+                    if cx1 > c.x1 {
+                        c.x1 = cx1;
+                    }
+                    if y_u16 > c.y1 {
+                        c.y1 = y_u16;
+                    }
+                    c.area = c.area.saturating_add(run_len);
+                    c.sum_x = c.sum_x.saturating_add(run_sum_x);
+                    c.sum_y = c.sum_y.saturating_add(run_sum_y);
+                } else {
+                    let root_a = blob_find_root(&mut parent, assigned) as usize;
+                    if root_j != root_a {
+                        let (keep, drop_idx) = if root_a < root_j {
+                            (root_a, root_j)
+                        } else {
+                            (root_j, root_a)
+                        };
+                        let d = comps[drop_idx];
+                        let k = &mut comps[keep];
+                        if d.x0 < k.x0 {
+                            k.x0 = d.x0;
+                        }
+                        if d.y0 < k.y0 {
+                            k.y0 = d.y0;
+                        }
+                        if d.x1 > k.x1 {
+                            k.x1 = d.x1;
+                        }
+                        if d.y1 > k.y1 {
+                            k.y1 = d.y1;
+                        }
+                        k.area = k.area.saturating_add(d.area);
+                        k.sum_x = k.sum_x.saturating_add(d.sum_x);
+                        k.sum_y = k.sum_y.saturating_add(d.sum_y);
+                        parent[drop_idx] = keep as u8;
+                        assigned = keep as u8;
+                    }
+                }
+                j += 1;
+            }
+            if j > p_idx {
+                p_idx = j - 1;
+            }
+
+            if assigned == BLOB_LABEL_NONE {
+                if active_count == BLOB_MAX_ACTIVE {
+                    active_count = compact_blob_labels(
+                        &mut parent,
+                        &mut comps,
+                        active_count,
+                        &mut prev_runs[..prev_len],
+                        &mut curr_runs[..c_idx],
+                        min_area,
+                        out,
+                        &mut out_count,
+                    );
+                }
+                let lbl = active_count;
+                active_count += 1;
+                parent[lbl] = lbl as u8;
+                comps[lbl] = BlobComp {
+                    x0: cx0,
+                    y0: y_u16,
+                    x1: cx1,
+                    y1: y_u16,
+                    area: run_len,
+                    sum_x: run_sum_x,
+                    sum_y: run_sum_y,
+                };
+                assigned = lbl as u8;
+            }
+
+            curr_runs[c_idx].label = assigned;
+        }
+
+        prev_runs[..curr_len].copy_from_slice(&curr_runs[..curr_len]);
+        prev_len = curr_len;
+    }
+
+    // Retire all remaining root components.
+    for i in 0..active_count {
+        if parent[i] as usize == i {
+            retire_blob_comp(&comps[i], min_area, out, &mut out_count);
+        }
+    }
+
+    out_count
+}
+
+/// Target dominant color channel for [`rgb565_chroma_mask_le_band`] and
+/// [`rgb565_chroma_mask_be_band`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChromaChannel {
+    /// Red dominance: `R8 - max(G8, B8) >= thresh`.
+    Red,
+    /// Green dominance: `G8 - max(R8, B8) >= thresh`.
+    Green,
+    /// Blue dominance: `B8 - max(R8, G8) >= thresh`.
+    Blue,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn rgb565_chroma_mask_band_impl<const BE: bool>(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    channel: ChromaChannel,
+    thresh: u8,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_stride >= width * 2,
+        "src_stride {src_stride} smaller than width * 2 ({})",
+        width * 2
+    );
+    assert!(
+        dst_stride >= width,
+        "dst_stride {dst_stride} smaller than width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride + width * 2,
+        "src len {} too small for y_range {:?}",
+        src.len(),
+        y_range
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride + width,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    let thresh_pair = (thresh as u32) * 0x0001_0001;
+    let thresh_i = thresh as i32;
+    let pairs = width / 2;
+    let has_tail = (width & 1) != 0;
+    let start_y = y_range.start;
+
+    for y in y_range {
+        let srow = &src[y * src_stride..y * src_stride + width * 2];
+        let drow = &mut dst_band[(y - start_y) * dst_stride..(y - start_y) * dst_stride + width];
+
+        // 2-pixel 32-bit SWAR pipeline: exact 8-bit expanded channels in 16-bit lanes,
+        // borrow-guarded `(primary | 0x0200_0200) - thresh - other` with zero branches/muls.
+        for p in 0..pairs {
+            let so = p * 4;
+            let raw = u32::from_le_bytes([srow[so], srow[so + 1], srow[so + 2], srow[so + 3]]);
+            let w = if BE {
+                ((raw & 0x00FF_00FF) << 8) | ((raw >> 8) & 0x00FF_00FF)
+            } else {
+                raw
+            };
+            let r = ((w >> 8) & 0x00F8_00F8) | ((w >> 13) & 0x0007_0007);
+            let g = ((w >> 3) & 0x00FC_00FC) | ((w >> 9) & 0x0003_0003);
+            let b = ((w << 3) & 0x00F8_00F8) | ((w >> 2) & 0x0007_0007);
+            let (pri, o1, o2) = match channel {
+                ChromaChannel::Red => (r, g, b),
+                ChromaChannel::Green => (g, r, b),
+                ChromaChannel::Blue => (b, r, g),
+            };
+            let p_bias = (pri | 0x0200_0200) - thresh_pair;
+            let pass = (p_bias - o1) & (p_bias - o2) & 0x0200_0200;
+            let m = (pass >> 1) - (pass >> 9);
+            let dx = p * 2;
+            drow[dx] = m as u8;
+            drow[dx + 1] = (m >> 16) as u8;
+        }
+
+        if has_tail {
+            let x = pairs * 2;
+            let so = x * 2;
+            let px = if BE {
+                u16::from_be_bytes([srow[so], srow[so + 1]])
+            } else {
+                u16::from_le_bytes([srow[so], srow[so + 1]])
+            };
+            let r5 = (px >> 11) & 0x1F;
+            let g6 = (px >> 5) & 0x3F;
+            let b5 = px & 0x1F;
+            let r8 = ((r5 << 3) | (r5 >> 2)) as i32;
+            let g8 = ((g6 << 2) | (g6 >> 4)) as i32;
+            let b8 = ((b5 << 3) | (b5 >> 2)) as i32;
+            let (pri, other) = match channel {
+                ChromaChannel::Red => (r8, g8.max(b8)),
+                ChromaChannel::Green => (g8, r8.max(b8)),
+                ChromaChannel::Blue => (b8, r8.max(g8)),
+            };
+            drow[x] = if pri - other >= thresh_i { 0xFF } else { 0x00 };
+        }
+    }
+}
+
+/// Pure-integer 32-bit SWAR `RGB565`-LE chroma-dominance mask over rows `y_range`, writing
+/// `0xFF` where `channel - max(others) >= thresh` (on 8-bit expanded `[0..=255]` channels) and
+/// `0x00` otherwise. Feeds directly into [`r8_find_blobs`] with exact N-core band split parity.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_chroma_mask_le_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    channel: ChromaChannel,
+    thresh: u8,
+    y_range: Range<usize>,
+) {
+    rgb565_chroma_mask_band_impl::<false>(
+        src, src_stride, dst_band, dst_stride, width, channel, thresh, y_range,
+    );
+}
+
+/// Pure-integer 32-bit SWAR `RGB565`-BE chroma-dominance mask over rows `y_range`, writing
+/// `0xFF` where `channel - max(others) >= thresh` (on 8-bit expanded `[0..=255]` channels) and
+/// `0x00` otherwise. Feeds directly into [`r8_find_blobs`] with exact N-core band split parity.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_chroma_mask_be_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    channel: ChromaChannel,
+    thresh: u8,
+    y_range: Range<usize>,
+) {
+    rgb565_chroma_mask_band_impl::<true>(
+        src, src_stride, dst_band, dst_stride, width, channel, thresh, y_range,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn rgb565_undistort_grid_band_impl(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    dst_height: usize,
+    grid: &UndistortGrid<'_>,
+    border: [u8; 2],
+    y_range: Range<usize>,
+) {
+    assert!(
+        grid.grid_w >= 2 && grid.grid_h >= 2,
+        "UndistortGrid requires grid_w >= 2 and grid_h >= 2"
+    );
+    assert!(
+        grid.points.len() >= grid.grid_w * grid.grid_h,
+        "UndistortGrid points len {} smaller than grid_w * grid_h {}",
+        grid.points.len(),
+        grid.grid_w * grid.grid_h
+    );
+    assert!(
+        y_range.end <= dst_height,
+        "y_range end {} exceeds dst_height {}",
+        y_range.end,
+        dst_height
+    );
+    if dst_width == 0 || dst_height == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(
+        dst_stride >= dst_width * 2,
+        "dst_stride {dst_stride} smaller than dst_width * 2 ({})",
+        dst_width * 2
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride + dst_width * 2,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+    if src_width > 0 && src_height > 0 {
+        assert!(
+            src_stride >= src_width * 2,
+            "src_stride {src_stride} smaller than src_width * 2 ({})",
+            src_width * 2
+        );
+        assert!(
+            src.len() >= (src_height - 1) * src_stride + src_width * 2,
+            "src len {} too small for {}x{} RGB565",
+            src.len(),
+            src_width,
+            src_height
+        );
+    }
+
+    let cells_x = grid.grid_w - 1;
+    let cells_y = grid.grid_h - 1;
+    let max_dx = (dst_width - 1).max(1);
+    let max_dy = (dst_height - 1).max(1);
+    let max_dx_i = max_dx as i32;
+    let cells_x_i = cells_x as i32;
+    let start_y = y_range.start;
+    let src_w_u32 = src_width as u32;
+    let src_h_u32 = src_height as u32;
+
+    for y in y_range {
+        let pos_y_q12 = if dst_height == 1 {
+            0usize
+        } else {
+            (y * cells_y * 4096 + (max_dy >> 1)) / max_dy
+        };
+        let gy = (pos_y_q12 >> 12).min(cells_y - 1);
+        let wy = (pos_y_q12 - (gy << 12)) as i32;
+        let inv_wy = 4096 - wy;
+
+        let row0_idx = gy * grid.grid_w;
+        let row1_idx = (gy + 1) * grid.grid_w;
+        let dst_row =
+            &mut dst_band[(y - start_y) * dst_stride..(y - start_y) * dst_stride + dst_width * 2];
+
+        for gx in 0..cells_x {
+            let x_start = if gx == 0 {
+                0
+            } else {
+                (gx * max_dx).div_ceil(cells_x).min(dst_width)
+            };
+            let x_end = if gx + 1 == cells_x {
+                dst_width
+            } else {
+                ((gx + 1) * max_dx).div_ceil(cells_x).min(dst_width)
+            };
+            if x_start >= x_end {
+                continue;
+            }
+
+            let p00 = grid.points[row0_idx + gx];
+            let p10 = grid.points[row0_idx + gx + 1];
+            let p01 = grid.points[row1_idx + gx];
+            let p11 = grid.points[row1_idx + gx + 1];
+
+            let lx_q12 = (p00.0 as i32 * inv_wy + p01.0 as i32 * wy + 8) >> 4;
+            let ly_q12 = (p00.1 as i32 * inv_wy + p01.1 as i32 * wy + 8) >> 4;
+            let rx_q12 = (p10.0 as i32 * inv_wy + p11.0 as i32 * wy + 8) >> 4;
+            let ry_q12 = (p10.1 as i32 * inv_wy + p11.1 as i32 * wy + 8) >> 4;
+
+            let dx_cell = rx_q12 - lx_q12;
+            let dy_cell = ry_q12 - ly_q12;
+
+            let u0_q12 = if dst_width == 1 {
+                0i32
+            } else {
+                ((x_start * cells_x * 4096 + (max_dx >> 1)) / max_dx) as i32 - (gx as i32) * 4096
+            };
+            let mut cur_x_q12 = lx_q12 + (((dx_cell as i64) * (u0_q12 as i64) + 2048) >> 12) as i32;
+            let mut cur_y_q12 = ly_q12 + (((dy_cell as i64) * (u0_q12 as i64) + 2048) >> 12) as i32;
+
+            let step_x_q12 = if dst_width == 1 {
+                0
+            } else {
+                let num = dx_cell * cells_x_i;
+                if num >= 0 {
+                    (num + (max_dx_i >> 1)) / max_dx_i
+                } else {
+                    (num - (max_dx_i >> 1)) / max_dx_i
+                }
+            };
+            let step_y_q12 = if dst_width == 1 {
+                0
+            } else {
+                let num = dy_cell * cells_x_i;
+                if num >= 0 {
+                    (num + (max_dx_i >> 1)) / max_dx_i
+                } else {
+                    (num - (max_dx_i >> 1)) / max_dx_i
+                }
+            };
+
+            for x in x_start..x_end {
+                let sx = (cur_x_q12 + 2048) >> 12;
+                let sy = (cur_y_q12 + 2048) >> 12;
+                cur_x_q12 += step_x_q12;
+                cur_y_q12 += step_y_q12;
+
+                let doff = x * 2;
+                if (sx as u32) < src_w_u32 && (sy as u32) < src_h_u32 {
+                    let off = (sy as usize) * src_stride + (sx as usize) * 2;
+                    dst_row[doff] = src[off];
+                    dst_row[doff + 1] = src[off + 1];
+                } else {
+                    dst_row[doff] = border[0];
+                    dst_row[doff + 1] = border[1];
+                }
+            }
+        }
+    }
+}
+
+/// Pure-integer, zero-allocation coarse-grid Q4 nearest-neighbor lens undistortion on `RGB565`-LE
+/// over destination rows `y_range`, with **zero per-pixel division** and **exact N-core band split
+/// parity**. Out-of-bounds source samples fill with `border_rgb565` (encoded little-endian).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_undistort_grid_le_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    dst_height: usize,
+    grid: &UndistortGrid<'_>,
+    border_rgb565: u16,
+    y_range: Range<usize>,
+) {
+    rgb565_undistort_grid_band_impl(
+        src,
+        src_stride,
+        src_width,
+        src_height,
+        dst_band,
+        dst_stride,
+        dst_width,
+        dst_height,
+        grid,
+        border_rgb565.to_le_bytes(),
+        y_range,
+    );
+}
+
+/// Pure-integer, zero-allocation coarse-grid Q4 nearest-neighbor lens undistortion on `RGB565`-BE
+/// over destination rows `y_range`, with **zero per-pixel division** and **exact N-core band split
+/// parity**. Out-of-bounds source samples fill with `border_rgb565` (encoded big-endian).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_undistort_grid_be_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    dst_height: usize,
+    grid: &UndistortGrid<'_>,
+    border_rgb565: u16,
+    y_range: Range<usize>,
+) {
+    rgb565_undistort_grid_band_impl(
+        src,
+        src_stride,
+        src_width,
+        src_height,
+        dst_band,
+        dst_stride,
+        dst_width,
+        dst_height,
+        grid,
+        border_rgb565.to_be_bytes(),
+        y_range,
+    );
+}
+
+/// Styling options for [`draw_blobs_rgb565`] and [`Rgb565Canvas::draw_blobs_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlobOverlayStyle {
+    /// Bounding-box outline color.
+    pub box_fg: [u8; 2],
+    /// Bounding-box border thickness in pixels (clamped to `>= 1`).
+    pub box_thickness: usize,
+    /// Q4 centroid crosshair color.
+    pub centroid_fg: [u8; 2],
+    /// Crosshair arm radius in pixels (`0` = 1×1 pixel, default `3`).
+    pub centroid_radius: usize,
+    /// Optional area readout foreground color (`None` disables area labels).
+    pub label_fg: Option<[u8; 2]>,
+    /// Optional solid background color behind each area label.
+    pub label_bg: Option<[u8; 2]>,
+}
+
+impl BlobOverlayStyle {
+    /// High-contrast telemetry default style for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            box_fg: order.rgb(56, 240, 128),
+            box_thickness: 1,
+            centroid_fg: order.rgb(255, 80, 64),
+            centroid_radius: 3,
+            label_fg: Some(order.rgb(255, 255, 255)),
+            label_bg: Some(order.rgb(16, 24, 32)),
+        }
+    }
+}
+
+/// Renders [`Blob`] bounding boxes, Q4 centroid crosshairs, and optional decimal area labels onto
+/// an `RGB565` framebuffer.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`,
+/// endianness-agnostic, clips cleanly to `(fb_width, fb_height)`.
+pub fn draw_blobs_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    blobs: &[Blob],
+    style: BlobOverlayStyle,
+) {
+    if fb_width == 0 || fb_height == 0 || blobs.is_empty() {
+        return;
+    }
+
+    let thickness = style.box_thickness.max(1);
+    let cr = style.centroid_radius;
+    let mut fmt_buf = [0u8; 16];
+
+    for b in blobs {
+        let bx0 = b.x0 as usize;
+        let by0 = b.y0 as usize;
+        if bx0 < fb_width && by0 < fb_height {
+            let bx1 = (b.x1 as usize).min(fb_width - 1);
+            let by1 = (b.y1 as usize).min(fb_height - 1);
+            if bx1 >= bx0 && by1 >= by0 {
+                let bw = bx1 - bx0 + 1;
+                let bh = by1 - by0 + 1;
+                draw_rect_outline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    bx0,
+                    by0,
+                    bw,
+                    bh,
+                    thickness,
+                    style.box_fg,
+                );
+            }
+        }
+
+        // Q4 centroid crosshair (rounded to nearest integer pixel).
+        let cx = ((b.cx_q4 as usize) + 8) >> 4;
+        let cy = ((b.cy_q4 as usize) + 8) >> 4;
+        if cx < fb_width && cy < fb_height {
+            if cr == 0 {
+                let off = cy * stride + cx * 2;
+                dst[off] = style.centroid_fg[0];
+                dst[off + 1] = style.centroid_fg[1];
+            } else {
+                let hx0 = cx.saturating_sub(cr);
+                let hx1 = (cx + cr).min(fb_width - 1);
+                draw_hline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    hx0,
+                    cy,
+                    hx1 - hx0 + 1,
+                    style.centroid_fg,
+                );
+                let vy0 = cy.saturating_sub(cr);
+                let vy1 = (cy + cr).min(fb_height - 1);
+                draw_vline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    cx,
+                    vy0,
+                    vy1 - vy0 + 1,
+                    style.centroid_fg,
+                );
+            }
+        }
+
+        // Optional decimal area label above the bounding box (or tucked inside top edge).
+        if let Some(lfg) = style.label_fg
+            && fb_height >= 8
+            && fb_width >= 8
+        {
+            let text = format_u32_suffix(b.area, "", &mut fmt_buf);
+            let tw = text.len() * 8;
+            let tx = bx0.min(fb_width.saturating_sub(tw));
+            let ty = if by0 >= 9 {
+                by0 - 9
+            } else {
+                (by0 + 1).min(fb_height - 8)
+            };
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                tx,
+                ty,
+                text,
+                1,
+                lfg,
+                style.label_bg,
+            );
+        }
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17109,6 +18023,13 @@ impl<'a> Rgb565Canvas<'a> {
             tracks,
             style,
         );
+    }
+
+    /// Renders [`Blob`] bounding boxes, Q4 centroid crosshairs, and optional area labels directly
+    /// onto this canvas (clipped strictly to canvas bounds).
+    #[inline(always)]
+    pub fn draw_blobs_rgb565(&mut self, blobs: &[Blob], style: BlobOverlayStyle) {
+        draw_blobs_rgb565(self.buf, self.stride, self.width, self.height, blobs, style);
     }
 }
 
@@ -24044,5 +24965,568 @@ mod tests {
             r8_undistort_grid_band(&src, src_s, w, h, b2, dst_s, w, h, &grid_rad, 0, 83..h);
         }
         assert_eq!(split, full);
+    }
+
+    #[test]
+    fn r8_find_blobs_u_shape_4_vs_8_connectivity_compaction_and_area_sort() {
+        // Naive BFS oracle for exact connected-component verification.
+        let bfs_oracle = |img: &[u8],
+                          stride: usize,
+                          w: usize,
+                          h: usize,
+                          min_luma: u8,
+                          min_area: u32,
+                          eight: bool|
+         -> std::vec::Vec<Blob> {
+            let mut vis = vec![false; w * h];
+            let mut blobs = std::vec::Vec::new();
+            let mut q = std::vec::Vec::new();
+            let dirs4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+            let dirs8: [(isize, isize); 8] = [
+                (-1, -1),
+                (0, -1),
+                (1, -1),
+                (-1, 0),
+                (1, 0),
+                (-1, 1),
+                (0, 1),
+                (1, 1),
+            ];
+            for sy in 0..h {
+                for sx in 0..w {
+                    if vis[sy * w + sx] || img[sy * stride + sx] < min_luma {
+                        continue;
+                    }
+                    vis[sy * w + sx] = true;
+                    q.clear();
+                    q.push((sx, sy));
+                    let mut head = 0usize;
+                    let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx, sy);
+                    let (mut area, mut sum_x, mut sum_y) = (0u64, 0u64, 0u64);
+                    while head < q.len() {
+                        let (cx, cy) = q[head];
+                        head += 1;
+                        x0 = x0.min(cx);
+                        y0 = y0.min(cy);
+                        x1 = x1.max(cx);
+                        y1 = y1.max(cy);
+                        area += 1;
+                        sum_x += cx as u64;
+                        sum_y += cy as u64;
+                        let dirs: &[(isize, isize)] = if eight { &dirs8 } else { &dirs4 };
+                        for &(dx, dy) in dirs {
+                            let nx = cx as isize + dx;
+                            let ny = cy as isize + dy;
+                            if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                                let (nx, ny) = (nx as usize, ny as usize);
+                                if !vis[ny * w + nx] && img[ny * stride + nx] >= min_luma {
+                                    vis[ny * w + nx] = true;
+                                    q.push((nx, ny));
+                                }
+                            }
+                        }
+                    }
+                    if area as u32 >= min_area {
+                        blobs.push(Blob {
+                            x0: x0 as u16,
+                            y0: y0 as u16,
+                            x1: x1 as u16,
+                            y1: y1 as u16,
+                            cx_q4: ((sum_x * 16 + area / 2) / area) as u16,
+                            cy_q4: ((sum_y * 16 + area / 2) / area) as u16,
+                            area: area as u32,
+                        });
+                    }
+                }
+            }
+            blobs.sort_by(|a, b| {
+                b.area
+                    .cmp(&a.area)
+                    .then(a.y0.cmp(&b.y0))
+                    .then(a.x0.cmp(&b.x0))
+            });
+            blobs
+        };
+
+        // 1. U-shape merge + diagonal-touching pair + small noise dot (padded stride).
+        let (w, h, stride) = (48usize, 40usize, 55usize);
+        let mut img = vec![0u8; stride * h];
+        // U-shape: left leg x=4..=6 y=3..=15, right leg x=14..=16 y=3..=15, bottom bridge x=4..=16 y=14..=15
+        for y in 3..=15 {
+            for x in 4..=6 {
+                img[y * stride + x] = 220;
+            }
+            for x in 14..=16 {
+                img[y * stride + x] = 210;
+            }
+        }
+        for y in 14..=15 {
+            for x in 4..=16 {
+                img[y * stride + x] = 200;
+            }
+        }
+        // Diagonal pair: 2x2 at (28..=29, 20..=21) and 2x2 at (30..=31, 22..=23)
+        for y in 20..=21 {
+            for x in 28..=29 {
+                img[y * stride + x] = 180;
+            }
+        }
+        for y in 22..=23 {
+            for x in 30..=31 {
+                img[y * stride + x] = 180;
+            }
+        }
+        // Tiny 2-pixel noise below min_area=4.
+        img[35 * stride + 10] = 255;
+        img[35 * stride + 11] = 255;
+
+        let mut out4 = [Blob::default(); 8];
+        let n4 = r8_find_blobs(
+            &img,
+            stride,
+            w,
+            h,
+            128,
+            4,
+            BlobConnectivity::Four,
+            &mut out4,
+        );
+        let want4 = bfs_oracle(&img, stride, w, h, 128, 4, false);
+        assert_eq!(n4, 3);
+        assert_eq!(&out4[..n4], &want4[..]);
+
+        let mut out8 = [Blob::default(); 8];
+        let n8 = r8_find_blobs(
+            &img,
+            stride,
+            w,
+            h,
+            128,
+            4,
+            BlobConnectivity::Eight,
+            &mut out8,
+        );
+        let want8 = bfs_oracle(&img, stride, w, h, 128, 4, true);
+        assert_eq!(n8, 2);
+        assert_eq!(&out8[..n8], &want8[..]);
+
+        // 2. Label-compaction stress: >350 distinct components (> BLOB_MAX_ACTIVE=254) + 2 big targets.
+        let (sw, sh) = (128usize, 128usize);
+        let mut stress = vec![0u8; sw * sh];
+        // Scatter 20x20 = 400 isolated 2x2 dots (area=4) across the frame.
+        for gy in 0..20 {
+            for gx in 0..20 {
+                let bx = 2 + gx * 6;
+                let by = 2 + gy * 6;
+                if bx + 1 < sw && by + 1 < sh {
+                    stress[by * sw + bx] = 200;
+                    stress[by * sw + bx + 1] = 200;
+                    stress[(by + 1) * sw + bx] = 200;
+                    stress[(by + 1) * sw + bx + 1] = 200;
+                }
+            }
+        }
+        // Two large target rectangles near top and bottom (area 64 and area 100).
+        for y in 1..9 {
+            for x in 100..108 {
+                stress[y * sw + x] = 250;
+            }
+        }
+        for y in 110..120 {
+            for x in 90..100 {
+                stress[y * sw + x] = 250;
+            }
+        }
+        let mut top5 = [Blob::default(); 5];
+        let nt = r8_find_blobs(
+            &stress,
+            sw,
+            sw,
+            sh,
+            128,
+            4,
+            BlobConnectivity::Four,
+            &mut top5,
+        );
+        let want_all = bfs_oracle(&stress, sw, sw, sh, 128, 4, false);
+        assert_eq!(nt, 5);
+        assert_eq!(&top5[..5], &want_all[..5]);
+
+        // 3. min_luma == 0 produces one full-frame blob.
+        let mut single = [Blob::default(); 2];
+        let ns = r8_find_blobs(
+            &img,
+            stride,
+            w,
+            h,
+            0,
+            1,
+            BlobConnectivity::Four,
+            &mut single,
+        );
+        assert_eq!(ns, 1);
+        assert_eq!(single[0].area, (w * h) as u32);
+        assert_eq!(single[0].x0, 0);
+        assert_eq!(single[0].y0, 0);
+        assert_eq!(single[0].x1, (w - 1) as u16);
+        assert_eq!(single[0].y1, (h - 1) as u16);
+    }
+
+    #[test]
+    fn rgb565_chroma_mask_le_be_matches_exact_oracle_and_split_bands() {
+        let oracle_px = |px: u16, ch: ChromaChannel, thresh: u8| -> u8 {
+            let r5 = (px >> 11) & 0x1F;
+            let g6 = (px >> 5) & 0x3F;
+            let b5 = px & 0x1F;
+            let r8 = ((r5 << 3) | (r5 >> 2)) as i32;
+            let g8 = ((g6 << 2) | (g6 >> 4)) as i32;
+            let b8 = ((b5 << 3) | (b5 >> 2)) as i32;
+            let (pri, other) = match ch {
+                ChromaChannel::Red => (r8, g8.max(b8)),
+                ChromaChannel::Green => (g8, r8.max(b8)),
+                ChromaChannel::Blue => (b8, r8.max(g8)),
+            };
+            if pri - other >= thresh as i32 {
+                0xFF
+            } else {
+                0x00
+            }
+        };
+
+        // Odd width + padded strides to exercise both 2-px SWAR and 1-px scalar tail.
+        let (w, h) = (37usize, 29usize);
+        let src_s = w * 2 + 10;
+        let dst_s = w + 7;
+        let mut src_le = vec![0u8; src_s * h];
+        let mut src_be = vec![0u8; src_s * h];
+        for y in 0..h {
+            for x in 0..w {
+                // Sweep rich colors + pure grays + pure primaries.
+                let px: u16 = if x == 0 {
+                    0xFFFF // white
+                } else if x == 1 {
+                    0x0000 // black
+                } else if x == 2 {
+                    0xF800 // pure red
+                } else if x == 3 {
+                    0x07E0 // pure green
+                } else if x == 4 {
+                    0x001F // pure blue
+                } else {
+                    (((x * 277 + y * 541) ^ (x * y * 19)) & 0xFFFF) as u16
+                };
+                let le = px.to_le_bytes();
+                let be = px.to_be_bytes();
+                src_le[y * src_s + x * 2..y * src_s + x * 2 + 2].copy_from_slice(&le);
+                src_be[y * src_s + x * 2..y * src_s + x * 2 + 2].copy_from_slice(&be);
+            }
+        }
+
+        for ch in [
+            ChromaChannel::Red,
+            ChromaChannel::Green,
+            ChromaChannel::Blue,
+        ] {
+            for thresh in [0u8, 1, 48, 128, 255] {
+                let mut got_le = vec![0xAAu8; dst_s * h];
+                let mut got_be = vec![0xAAu8; dst_s * h];
+                rgb565_chroma_mask_le_band(&src_le, src_s, &mut got_le, dst_s, w, ch, thresh, 0..h);
+                rgb565_chroma_mask_be_band(&src_be, src_s, &mut got_be, dst_s, w, ch, thresh, 0..h);
+                assert_eq!(
+                    got_le, got_be,
+                    "LE vs BE mismatch ch={ch:?} thresh={thresh}"
+                );
+
+                for y in 0..h {
+                    for x in 0..w {
+                        let px = u16::from_le_bytes([
+                            src_le[y * src_s + x * 2],
+                            src_le[y * src_s + x * 2 + 1],
+                        ]);
+                        let want = oracle_px(px, ch, thresh);
+                        assert_eq!(
+                            got_le[y * dst_s + x],
+                            want,
+                            "mismatch at ({x},{y}) ch={ch:?} thresh={thresh} px={px:#06x}"
+                        );
+                    }
+                }
+
+                // Exact 3-way N-core band split parity.
+                let mut split = vec![0xAAu8; dst_s * h];
+                {
+                    let (b0, rest) = split.split_at_mut(9 * dst_s);
+                    let (b1, b2) = rest.split_at_mut(11 * dst_s);
+                    rgb565_chroma_mask_le_band(&src_le, src_s, b0, dst_s, w, ch, thresh, 0..9);
+                    rgb565_chroma_mask_le_band(&src_le, src_s, b1, dst_s, w, ch, thresh, 9..20);
+                    rgb565_chroma_mask_le_band(&src_le, src_s, b2, dst_s, w, ch, thresh, 20..h);
+                }
+                assert_eq!(split, got_le);
+            }
+        }
+
+        // End-to-end color-blob tracking: bright green square on gray background.
+        let (cw, ch_h) = (64usize, 48usize);
+        let mut fb = vec![0u8; cw * ch_h * 2];
+        let gray = Rgb565Order::Le.rgb(120, 120, 120);
+        let green = Rgb565Order::Le.rgb(20, 230, 30);
+        for y in 0..ch_h {
+            for x in 0..cw {
+                let c = if (20..30).contains(&x) && (12..24).contains(&y) {
+                    green
+                } else {
+                    gray
+                };
+                fb[y * cw * 2 + x * 2] = c[0];
+                fb[y * cw * 2 + x * 2 + 1] = c[1];
+            }
+        }
+        let mut mask = vec![0u8; cw * ch_h];
+        rgb565_chroma_mask_le_band(
+            &fb,
+            cw * 2,
+            &mut mask,
+            cw,
+            cw,
+            ChromaChannel::Green,
+            80,
+            0..ch_h,
+        );
+        let mut blobs = [Blob::default(); 4];
+        let nb = r8_find_blobs(
+            &mask,
+            cw,
+            cw,
+            ch_h,
+            128,
+            10,
+            BlobConnectivity::Four,
+            &mut blobs,
+        );
+        assert_eq!(nb, 1);
+        assert_eq!(blobs[0].x0, 20);
+        assert_eq!(blobs[0].x1, 29);
+        assert_eq!(blobs[0].y0, 12);
+        assert_eq!(blobs[0].y1, 23);
+        assert_eq!(blobs[0].area, 120);
+    }
+
+    #[test]
+    fn rgb565_undistort_grid_le_be_identity_radial_and_split_bands() {
+        let (w, h) = (96usize, 72usize);
+        let src_s = w * 2 + 12;
+        let dst_s = w * 2 + 8;
+        let mut src_le = vec![0u8; src_s * h];
+        let mut src_be = vec![0u8; src_s * h];
+        for y in 0..h {
+            for x in 0..w {
+                let px = (((x * 31 + y * 57) << 5) ^ (x * 7 + y * 13)) as u16;
+                src_le[y * src_s + x * 2..y * src_s + x * 2 + 2].copy_from_slice(&px.to_le_bytes());
+                src_be[y * src_s + x * 2..y * src_s + x * 2 + 2].copy_from_slice(&px.to_be_bytes());
+            }
+        }
+
+        // 1. Identity grid (k1=0, k2=0) reproduces src pixels bit-for-bit on LE and BE.
+        let (gw, gh) = (17usize, 13usize);
+        let mut pts = [(0i16, 0i16); 17 * 13];
+        fill_undistort_grid_radial_q12(w, h, w, h, gw, gh, 0, 0, &mut pts);
+        let grid_id = UndistortGrid::new(&pts, gw, gh);
+        let mut out_le = vec![0x33u8; dst_s * h];
+        let mut out_be = vec![0x33u8; dst_s * h];
+        rgb565_undistort_grid_le_band(
+            &src_le,
+            src_s,
+            w,
+            h,
+            &mut out_le,
+            dst_s,
+            w,
+            h,
+            &grid_id,
+            0x1234,
+            0..h,
+        );
+        rgb565_undistort_grid_be_band(
+            &src_be,
+            src_s,
+            w,
+            h,
+            &mut out_be,
+            dst_s,
+            w,
+            h,
+            &grid_id,
+            0x1234,
+            0..h,
+        );
+        for y in 0..h {
+            assert_eq!(
+                &out_le[y * dst_s..y * dst_s + w * 2],
+                &src_le[y * src_s..y * src_s + w * 2]
+            );
+            assert_eq!(
+                &out_be[y * dst_s..y * dst_s + w * 2],
+                &src_be[y * src_s..y * src_s + w * 2]
+            );
+        }
+
+        // 2. Out-of-bounds border fill honors LE vs BE byte order.
+        let oob_pts = [(-64i16, -64i16); 4];
+        let g_oob = UndistortGrid::new(&oob_pts, 2, 2);
+        let mut b_le = vec![0u8; 8 * 4];
+        let mut b_be = vec![0u8; 8 * 4];
+        rgb565_undistort_grid_le_band(
+            &src_le,
+            src_s,
+            w,
+            h,
+            &mut b_le,
+            8,
+            4,
+            4,
+            &g_oob,
+            0xABCD,
+            0..4,
+        );
+        rgb565_undistort_grid_be_band(
+            &src_be,
+            src_s,
+            w,
+            h,
+            &mut b_be,
+            8,
+            4,
+            4,
+            &g_oob,
+            0xABCD,
+            0..4,
+        );
+        for i in 0..16 {
+            assert_eq!(&b_le[i * 2..i * 2 + 2], &0xABCDu16.to_le_bytes());
+            assert_eq!(&b_be[i * 2..i * 2 + 2], &0xABCDu16.to_be_bytes());
+        }
+
+        // 3. Radial barrel undistortion + exact 3-way N-core band split parity.
+        fill_undistort_grid_radial_q12(w, h, w, h, gw, gh, -550, 100, &mut pts);
+        let grid_rad = UndistortGrid::new(&pts, gw, gh);
+        let mut full = vec![0x77u8; dst_s * h];
+        rgb565_undistort_grid_le_band(
+            &src_le,
+            src_s,
+            w,
+            h,
+            &mut full,
+            dst_s,
+            w,
+            h,
+            &grid_rad,
+            0x001F,
+            0..h,
+        );
+        let mut split = vec![0x77u8; dst_s * h];
+        {
+            let (b0, rest) = split.split_at_mut(23 * dst_s);
+            let (b1, b2) = rest.split_at_mut(27 * dst_s);
+            rgb565_undistort_grid_le_band(
+                &src_le,
+                src_s,
+                w,
+                h,
+                b0,
+                dst_s,
+                w,
+                h,
+                &grid_rad,
+                0x001F,
+                0..23,
+            );
+            rgb565_undistort_grid_le_band(
+                &src_le,
+                src_s,
+                w,
+                h,
+                b1,
+                dst_s,
+                w,
+                h,
+                &grid_rad,
+                0x001F,
+                23..50,
+            );
+            rgb565_undistort_grid_le_band(
+                &src_le,
+                src_s,
+                w,
+                h,
+                b2,
+                dst_s,
+                w,
+                h,
+                &grid_rad,
+                0x001F,
+                50..h,
+            );
+        }
+        assert_eq!(split, full);
+    }
+
+    #[test]
+    fn draw_blobs_rgb565_and_canvas_renders_boxes_centroids_labels_and_clips() {
+        let (w, h) = (96usize, 64usize);
+        let stride = w * 2;
+        let style = BlobOverlayStyle::default_for_order(Rgb565Order::Le);
+        let blobs = [
+            Blob {
+                x0: 16,
+                y0: 18,
+                x1: 40,
+                y1: 42,
+                cx_q4: 28 * 16 + 4,
+                cy_q4: 30 * 16 - 4,
+                area: 625,
+            },
+            // Near top-right edge to test tucked label and border clipping.
+            Blob {
+                x0: 82,
+                y0: 2,
+                x1: 110,
+                y1: 18,
+                cx_q4: 90 * 16,
+                cy_q4: 10 * 16,
+                area: 99,
+            },
+        ];
+
+        let mut fb_free = vec![0u8; stride * h];
+        draw_blobs_rgb565(&mut fb_free, stride, w, h, &blobs, style);
+
+        let mut fb_canvas = vec![0u8; stride * h];
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
+            canvas.draw_blobs_rgb565(&blobs, style);
+        }
+        assert_eq!(fb_canvas, fb_free);
+
+        // Box top-left corner has box_fg.
+        assert_eq!(
+            &fb_free[18 * stride + 16 * 2..18 * stride + 16 * 2 + 2],
+            &style.box_fg
+        );
+        // Centroid pixel (28, 30) has centroid_fg.
+        assert_eq!(
+            &fb_free[30 * stride + 28 * 2..30 * stride + 28 * 2 + 2],
+            &style.centroid_fg
+        );
+        // Label "625" rendered above box (y = 9..17, x = 16..40) has at least one label_fg pixel.
+        let lfg = style.label_fg.unwrap();
+        let mut found_label_px = false;
+        for y in 9..17 {
+            for x in 16..40 {
+                if fb_free[y * stride + x * 2..y * stride + x * 2 + 2] == lfg {
+                    found_label_px = true;
+                }
+            }
+        }
+        assert!(found_label_px, "expected area label foreground pixels");
     }
 }
