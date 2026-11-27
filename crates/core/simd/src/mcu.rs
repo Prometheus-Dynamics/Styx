@@ -11447,7 +11447,7 @@ impl Btc4x4 {
     }
 
     #[inline(always)]
-    const fn encode_words(w0: u32, w1: u32, w2: u32, w3: u32) -> [u8; 4] {
+    pub(crate) const fn encode_words(w0: u32, w1: u32, w2: u32, w3: u32) -> [u8; 4] {
         const MASK: u32 = 0x00FF_00FF;
         let se = (w0 & MASK) + (w1 & MASK) + (w2 & MASK) + (w3 & MASK);
         let so = ((w0 >> 8) & MASK) + ((w1 >> 8) & MASK) + ((w2 >> 8) & MASK) + ((w3 >> 8) & MASK);
@@ -11706,6 +11706,149 @@ pub fn decode_r8_btc4x4_band(
             }
         }
     }
+}
+
+/// Wire size in bytes of one sparse inter-frame `Btc4x4` delta record:
+/// `[block_idx_lo, block_idx_hi, lo, hi, mask_lo, mask_hi]`.
+pub const BTC4X4_DELTA_RECORD_BYTES: usize = 6;
+
+/// One changed 4×4 block record in a sparse inter-frame `Btc4x4` delta stream (`6` bytes packed
+/// little-endian: `block_idx: u16` + [`Btc4x4Block`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Btc4x4DeltaRecord {
+    pub block_idx: u16,
+    pub block: Btc4x4Block,
+}
+
+impl Btc4x4DeltaRecord {
+    #[inline(always)]
+    pub const fn to_bytes(self) -> [u8; BTC4X4_DELTA_RECORD_BYTES] {
+        let idx = self.block_idx.to_le_bytes();
+        let blk = self.block.to_bytes();
+        [idx[0], idx[1], blk[0], blk[1], blk[2], blk[3]]
+    }
+
+    #[inline(always)]
+    pub const fn from_bytes(bytes: [u8; BTC4X4_DELTA_RECORD_BYTES]) -> Self {
+        Self {
+            block_idx: u16::from_le_bytes([bytes[0], bytes[1]]),
+            block: Btc4x4Block::from_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]),
+        }
+    }
+}
+
+/// Exact `max_{i=0..16} |decode(curr)[i] - decode(prev)[i]| > threshold` check directly on the
+/// 4-byte encoded `Btc4x4` headers without decoding the 16 pixels (zero division, zero loops).
+#[inline(always)]
+const fn btc4x4_block_exceeds_threshold(prev: [u8; 4], curr: [u8; 4], threshold: u8) -> bool {
+    let pw = u32::from_le_bytes(prev);
+    let cw = u32::from_le_bytes(curr);
+    if pw == cw {
+        return false;
+    }
+    if threshold == 0 {
+        return true;
+    }
+    let p_lo = prev[0];
+    let p_hi = prev[1];
+    let p_mask = u16::from_le_bytes([prev[2], prev[3]]);
+    let c_lo = curr[0];
+    let c_hi = curr[1];
+    let c_mask = u16::from_le_bytes([curr[2], curr[3]]);
+
+    let same0 = !p_mask & !c_mask;
+    let same1 = p_mask & c_mask;
+    let rose = !p_mask & c_mask;
+    let fell = p_mask & !c_mask;
+
+    (same0 != 0 && c_lo.abs_diff(p_lo) > threshold)
+        || (same1 != 0 && c_hi.abs_diff(p_hi) > threshold)
+        || (rose != 0 && c_hi.abs_diff(p_lo) > threshold)
+        || (fell != 0 && c_lo.abs_diff(p_hi) > threshold)
+}
+
+/// Encodes sparse inter-frame changes between two flat [`Btc4x4`] frame buffers (`prev_blocks`
+/// and `curr_blocks`, `4` bytes per block, up to `65_536` blocks) into packed 6-byte
+/// [`Btc4x4DeltaRecord`] entries in `dst_delta`.
+///
+/// A block is emitted iff its maximum decoded pixel difference strictly exceeds `threshold`
+/// (with `threshold == 0` emitting any byte-level change for bit-exact lossless deltas).
+///
+/// Returns `Some(bytes_written)` (always a multiple of [`BTC4X4_DELTA_RECORD_BYTES`]) on success,
+/// or `None` if `dst_delta` does not have space for all changed blocks (signaling the caller to
+/// fall back to sending a full `Btc4x4` keyframe). Pure `#![no_std]`, zero floats, zero
+/// division, zero allocation, zero `unsafe`.
+pub fn encode_btc4x4_delta(
+    prev_blocks: &[u8],
+    curr_blocks: &[u8],
+    dst_delta: &mut [u8],
+    threshold: u8,
+) -> Option<usize> {
+    let n_blocks = (prev_blocks.len().min(curr_blocks.len()) / 4).min(u16::MAX as usize + 1);
+    let (p_chunks, _) = prev_blocks[..n_blocks * 4].as_chunks::<4>();
+    let (c_chunks, _) = curr_blocks[..n_blocks * 4].as_chunks::<4>();
+
+    let mut out_pos = 0usize;
+    for (idx, (&p, &c)) in p_chunks.iter().zip(c_chunks).enumerate() {
+        if !btc4x4_block_exceeds_threshold(p, c, threshold) {
+            continue;
+        }
+        if out_pos + BTC4X4_DELTA_RECORD_BYTES > dst_delta.len() {
+            return None;
+        }
+        let ib = (idx as u16).to_le_bytes();
+        dst_delta[out_pos] = ib[0];
+        dst_delta[out_pos + 1] = ib[1];
+        dst_delta[out_pos + 2] = c[0];
+        dst_delta[out_pos + 3] = c[1];
+        dst_delta[out_pos + 4] = c[2];
+        dst_delta[out_pos + 5] = c[3];
+        out_pos += BTC4X4_DELTA_RECORD_BYTES;
+    }
+    Some(out_pos)
+}
+
+/// Like [`encode_btc4x4_delta`], and also updates `ref_blocks` in place for every emitted block
+/// when encoding succeeds (`Some(bytes_written)`), keeping the encoder's reference buffer
+/// bit-synchronized with the receiver across arbitrarily many `threshold > 0` delta frames with
+/// zero drift.
+///
+/// If `dst_delta` overflows, returns `None` and leaves `ref_blocks` untouched (the caller can
+/// copy `curr_blocks` into `ref_blocks` when transmitting a keyframe).
+pub fn encode_btc4x4_delta_in_place_ref(
+    ref_blocks: &mut [u8],
+    curr_blocks: &[u8],
+    dst_delta: &mut [u8],
+    threshold: u8,
+) -> Option<usize> {
+    let written = encode_btc4x4_delta(ref_blocks, curr_blocks, dst_delta, threshold)?;
+    decode_btc4x4_delta(ref_blocks, &dst_delta[..written]);
+    Some(written)
+}
+
+/// Applies packed 6-byte [`Btc4x4DeltaRecord`] entries from `delta` in place onto `dst_blocks`
+/// (the receiver's previous [`Btc4x4`] frame buffer), returning the number of valid blocks
+/// updated.
+///
+/// Trailing partial bytes (`< 6`) and out-of-range `block_idx` entries are ignored safely
+/// without panicking. Pure `#![no_std]`, zero floats, zero division, zero allocation, zero
+/// `unsafe`.
+pub fn decode_btc4x4_delta(dst_blocks: &mut [u8], delta: &[u8]) -> usize {
+    let max_blocks = dst_blocks.len() / 4;
+    let (records, _) = delta.as_chunks::<BTC4X4_DELTA_RECORD_BYTES>();
+    let mut applied = 0usize;
+    for rec in records {
+        let idx = u16::from_le_bytes([rec[0], rec[1]]) as usize;
+        if idx < max_blocks {
+            let off = idx * 4;
+            dst_blocks[off] = rec[2];
+            dst_blocks[off + 1] = rec[3];
+            dst_blocks[off + 2] = rec[4];
+            dst_blocks[off + 3] = rec[5];
+            applied += 1;
+        }
+    }
+    applied
 }
 
 /// Compact latency distribution summary for [`draw_latency_bars_rgb565`] and
@@ -20628,5 +20771,113 @@ mod tests {
             LatencyStats::new(0, 0, 0, 0, 0),
             be_style,
         );
+    }
+
+    #[test]
+    fn btc4x4_delta_codec_matches_pixel_diff_oracle_and_prevents_drift() {
+        // 1. Verify btc4x4_block_exceeds_threshold matches exact max_i |dec(c)[i] - dec(p)[i]| > thr
+        //    across hundreds of diverse synthetic block pairs and thresholds.
+        let mut seed = 0x1234_5678u32;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for _ in 0..400 {
+            let p = next_u32().to_le_bytes();
+            let c = if (next_u32() & 7) == 0 {
+                p
+            } else {
+                next_u32().to_le_bytes()
+            };
+            let dp = Btc4x4::decode_block(p);
+            let dc = Btc4x4::decode_block(c);
+            let max_diff = dp
+                .iter()
+                .zip(&dc)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            for thr in [1u8, 4, 12, 32, 100, 255] {
+                assert_eq!(
+                    btc4x4_block_exceeds_threshold(p, c, thr),
+                    max_diff > thr,
+                    "p={p:?} c={c:?} max_diff={max_diff} thr={thr}"
+                );
+            }
+            assert_eq!(btc4x4_block_exceeds_threshold(p, c, 0), p != c);
+        }
+
+        // 2. Static-background scene with sensor noise (±3) + moving bright box:
+        //    threshold=4 rejects noisy static background while capturing 100% of moving object.
+        let (w, h) = (64usize, 48usize);
+        let row_b = Btc4x4::row_bytes(w);
+        let by = Btc4x4::blocks_y(h);
+        let sz = Btc4x4::encoded_size(w, h);
+
+        let make_frame = |box_x: usize, noise_phase: u8| -> std::vec::Vec<u8> {
+            let mut img = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let noise =
+                        ((x.wrapping_mul(7) + y.wrapping_mul(13) + noise_phase as usize) & 3) as u8;
+                    let in_box = (box_x..box_x + 8).contains(&x) && (16..24).contains(&y);
+                    img[y * w + x] = if in_box { 230 } else { 40 + noise };
+                }
+            }
+            let mut enc = vec![0u8; sz];
+            encode_r8_btc4x4_band(&img, w, w, h, &mut enc, row_b, 0..by);
+            enc
+        };
+
+        let f0 = make_frame(8, 0);
+        let f1 = make_frame(8, 2); // static scene, ±3 sensor noise only
+        let f2 = make_frame(24, 3); // 8x8 box moved -> only 8 blocks (old 4 + new 4) changed!
+
+        let mut delta = vec![0u8; (sz / 4) * BTC4X4_DELTA_RECORD_BYTES];
+        // Lossless threshold=0 round-trips f0 -> f2 bit-identically.
+        let n0 = crate::isp::encode_btc4x4_delta(&f0, &f2, &mut delta, 0).unwrap();
+        let mut rx = f0.clone();
+        let applied0 = crate::isp::decode_btc4x4_delta(&mut rx, &delta[..n0]);
+        assert_eq!(applied0, n0 / BTC4X4_DELTA_RECORD_BYTES);
+        assert_eq!(rx, f2);
+
+        // With threshold=4, static noisy frame emits ZERO bytes!
+        let n_static = encode_btc4x4_delta(&f0, &f1, &mut delta, 4).unwrap();
+        assert_eq!(n_static, 0);
+
+        // Moving 8x8 box emits strictly the 8 changed blocks (48 B vs 768 B = 16x smaller!).
+        let mut enc_ref = f0.clone();
+        let mut dec_ref = f0.clone();
+        let n_move =
+            crate::isp::encode_btc4x4_delta_in_place_ref(&mut enc_ref, &f2, &mut delta, 4).unwrap();
+        assert_eq!(n_move, 8 * BTC4X4_DELTA_RECORD_BYTES);
+        let applied = decode_btc4x4_delta(&mut dec_ref, &delta[..n_move]);
+        assert_eq!(applied, 8);
+        assert_eq!(enc_ref, dec_ref, "encoder and decoder references diverged");
+
+        // Record round-trip + overflow returns None cleanly + truncated/oob decode is safe.
+        let rec = Btc4x4DeltaRecord::from_bytes(delta[..6].try_into().unwrap());
+        assert_eq!(rec.to_bytes(), delta[..6]);
+        let mut too_small = [0u8; 10];
+        let ref_before = enc_ref.clone();
+        assert_eq!(
+            encode_btc4x4_delta_in_place_ref(&mut enc_ref, &f0, &mut too_small, 0),
+            None
+        );
+        assert_eq!(enc_ref, ref_before, "ref must stay untouched on overflow");
+
+        let mut oob = [0u8; 11]; // 1 out-of-range record + 5 trailing partial bytes
+        oob[..6].copy_from_slice(
+            &Btc4x4DeltaRecord {
+                block_idx: 60_000,
+                block: Btc4x4Block {
+                    lo: 1,
+                    hi: 2,
+                    mask: 3,
+                },
+            }
+            .to_bytes(),
+        );
+        assert_eq!(decode_btc4x4_delta(&mut dec_ref, &oob), 0);
     }
 }

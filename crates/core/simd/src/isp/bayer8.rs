@@ -10,6 +10,7 @@ use core::ops::Range;
 use styx_format::CfaOrder;
 
 use super::ae_awb::{GammaCurve, GammaLut};
+use crate::mcu::Btc4x4;
 
 /// Effective CFA order of a 2×2 window shifted vertically by 1 row (`y` odd).
 #[inline(always)]
@@ -2547,6 +2548,410 @@ pub fn bayer8_full_luma_and_half_rgb565_be_wb_band(
             bayer8_full_luma_row(row1, row2, out_luma_odd, width);
         } else {
             out_luma_odd[..width].copy_from_slice(&out_luma_even[..width]);
+        }
+    }
+}
+
+/// Single-pass L1-hot RAW8 Bayer row pair → BOTH full-resolution `R8` luma (`width` bytes) AND
+/// full-resolution WB+gamma little-endian `RGB565` (`FourCc::RGBP`, `width * 2` bytes).
+///
+/// Keeps `(top, bottom)` strictly L1-resident across both tight register-clean SWAR passes
+/// (1.28 KB @ 640px, 2.56 KB @ 1280px), avoiding PSRAM re-fetches and RV32 register spills.
+/// Bit-exact with calling [`bayer8_full_luma_row`] and [`bayer8_full_rgb565_le_wb_row`]
+/// separately. Zero floats, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_full_luma_and_rgb565_le_wb_row(
+    top: &[u8],
+    bottom: &[u8],
+    dst_luma: &mut [u8],
+    dst_rgb: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    row_odd: bool,
+    lut: &Rgb565WbLut,
+) {
+    bayer8_full_luma_row(top, bottom, dst_luma, width);
+    bayer8_full_rgb565_le_wb_row(top, bottom, dst_rgb, width, pattern, row_odd, lut);
+}
+
+/// Single-pass L1-hot RAW8 Bayer row pair → BOTH full-resolution `R8` luma (`width` bytes) AND
+/// full-resolution WB+gamma big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order, `width * 2`
+/// bytes).
+///
+/// Keeps `(top, bottom)` strictly L1-resident across both tight register-clean SWAR passes,
+/// avoiding PSRAM re-fetches and RV32 register spills. Bit-exact with calling
+/// [`bayer8_full_luma_row`] and [`bayer8_full_rgb565_be_wb_row`] separately. Zero floats, zero
+/// allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_full_luma_and_rgb565_be_wb_row(
+    top: &[u8],
+    bottom: &[u8],
+    dst_luma: &mut [u8],
+    dst_rgb: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    row_odd: bool,
+    lut: &Rgb565WbLut,
+) {
+    bayer8_full_luma_row(top, bottom, dst_luma, width);
+    bayer8_full_rgb565_be_wb_row(top, bottom, dst_rgb, width, pattern, row_odd, lut);
+}
+
+/// Row-band helper: single-pass fused RAW8 Bayer (`width × height`) → BOTH full-resolution `R8`
+/// luma AND full-resolution WB+gamma little-endian `RGB565` (`FourCc::RGBP`) over rows `y_range`.
+///
+/// Bit-exact with [`bayer8_full_luma_band`] + [`bayer8_full_rgb565_le_wb_band`] in a single
+/// L1-hot source pass, with exact N-core band split parity. Zero floats, zero allocation, zero
+/// `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_full_luma_and_rgb565_le_wb_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_luma_band: &mut [u8],
+    dst_luma_stride: usize,
+    dst_rgb_band: &mut [u8],
+    dst_rgb_stride: usize,
+    width: usize,
+    height: usize,
+    pattern: CfaOrder,
+    lut: &Rgb565WbLut,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if y_range.is_empty() || width == 0 || height == 0 {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        let (y0, y1) = if y + 1 < height {
+            (y, y + 1)
+        } else if height >= 2 {
+            (height - 2, height - 1)
+        } else {
+            (0, 0)
+        };
+        let top = &src[y0 * src_stride..];
+        let bot = &src[y1 * src_stride..];
+        let out_luma = &mut dst_luma_band[(y - start) * dst_luma_stride..];
+        let out_rgb = &mut dst_rgb_band[(y - start) * dst_rgb_stride..];
+        bayer8_full_luma_and_rgb565_le_wb_row(
+            top,
+            bot,
+            out_luma,
+            out_rgb,
+            width,
+            pattern,
+            (y0 & 1) != 0,
+            lut,
+        );
+    }
+}
+
+/// Row-band helper: single-pass fused RAW8 Bayer (`width × height`) → BOTH full-resolution `R8`
+/// luma AND full-resolution WB+gamma big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order)
+/// over rows `y_range`.
+///
+/// Bit-exact with [`bayer8_full_luma_band`] + [`bayer8_full_rgb565_be_wb_band`] in a single
+/// L1-hot source pass, with exact N-core band split parity. Zero floats, zero allocation, zero
+/// `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_full_luma_and_rgb565_be_wb_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_luma_band: &mut [u8],
+    dst_luma_stride: usize,
+    dst_rgb_band: &mut [u8],
+    dst_rgb_stride: usize,
+    width: usize,
+    height: usize,
+    pattern: CfaOrder,
+    lut: &Rgb565WbLut,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if y_range.is_empty() || width == 0 || height == 0 {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        let (y0, y1) = if y + 1 < height {
+            (y, y + 1)
+        } else if height >= 2 {
+            (height - 2, height - 1)
+        } else {
+            (0, 0)
+        };
+        let top = &src[y0 * src_stride..];
+        let bot = &src[y1 * src_stride..];
+        let out_luma = &mut dst_luma_band[(y - start) * dst_luma_stride..];
+        let out_rgb = &mut dst_rgb_band[(y - start) * dst_rgb_stride..];
+        bayer8_full_luma_and_rgb565_be_wb_row(
+            top,
+            bot,
+            out_luma,
+            out_rgb,
+            width,
+            pattern,
+            (y0 & 1) != 0,
+            lut,
+        );
+    }
+}
+
+/// Packs 4 half-resolution (`2×2` Bayer quad) luma samples from `8` bytes of `top` and `8` bytes
+/// of `bot` into one little-endian `u32` word `[l0, l1, l2, l3]`.
+#[inline(always)]
+const fn half_luma_quad_word(t8: [u8; 8], b8: [u8; 8]) -> u32 {
+    let t0 = u32::from_le_bytes([t8[0], t8[1], t8[2], t8[3]]);
+    let b0 = u32::from_le_bytes([b8[0], b8[1], b8[2], b8[3]]);
+    let t1 = u32::from_le_bytes([t8[4], t8[5], t8[6], t8[7]]);
+    let b1 = u32::from_le_bytes([b8[4], b8[5], b8[6], b8[7]]);
+    let l01 = quad_luma_pair_u32(t0, b0) & 0xFFFF;
+    let l23 = quad_luma_pair_u32(t1, b1) & 0xFFFF;
+    l01 | (l23 << 16)
+}
+
+/// Fused single-pass RAW8 Bayer (`out_width * 2 × out_height * 2`) → half-resolution `Btc4x4`
+/// compressed luma (`out_width × out_height`, `4` bytes per 4×4 luma block = 2 bpp, e.g.
+/// `640×480` RAW8 → `320×240` in `19.2 KB`) over block rows `block_y_range` with **zero
+/// intermediate `R8` buffer**.
+///
+/// Bit-exact with [`bayer8_to_r8_half_band`] followed by [`crate::mcu::encode_r8_btc4x4_band`],
+/// CFA-invariant across all four `CfaOrder`s, with exact N-core band split parity. Zero floats,
+/// zero division, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_to_btc4x4_half_band(
+    src: &[u8],
+    src_stride: usize,
+    out_width: usize,
+    out_height: usize,
+    dst_band: &mut [u8],
+    dst_block_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    if out_width == 0 || out_height == 0 || block_y_range.is_empty() {
+        return;
+    }
+    let total_by = Btc4x4::blocks_y(out_height);
+    assert!(
+        block_y_range.end <= total_by,
+        "block_y_range end {} exceeds blocks_y {}",
+        block_y_range.end,
+        total_by
+    );
+    let full_bx = out_width / 4;
+    let rem_w = out_width & 3;
+    let max_ly = out_height - 1;
+    let max_lx = out_width - 1;
+    let start_by = block_y_range.start;
+
+    for by in block_y_range {
+        let ly0 = (by * 4).min(max_ly);
+        let ly1 = (by * 4 + 1).min(max_ly);
+        let ly2 = (by * 4 + 2).min(max_ly);
+        let ly3 = (by * 4 + 3).min(max_ly);
+
+        let raw_w = out_width * 2;
+        let t0 = &src[(ly0 * 2) * src_stride..(ly0 * 2) * src_stride + raw_w];
+        let b0 = &src[(ly0 * 2 + 1) * src_stride..(ly0 * 2 + 1) * src_stride + raw_w];
+        let t1 = &src[(ly1 * 2) * src_stride..(ly1 * 2) * src_stride + raw_w];
+        let b1 = &src[(ly1 * 2 + 1) * src_stride..(ly1 * 2 + 1) * src_stride + raw_w];
+        let t2 = &src[(ly2 * 2) * src_stride..(ly2 * 2) * src_stride + raw_w];
+        let b2 = &src[(ly2 * 2 + 1) * src_stride..(ly2 * 2 + 1) * src_stride + raw_w];
+        let t3 = &src[(ly3 * 2) * src_stride..(ly3 * 2) * src_stride + raw_w];
+        let b3 = &src[(ly3 * 2 + 1) * src_stride..(ly3 * 2 + 1) * src_stride + raw_w];
+
+        let out_row = &mut dst_band[(by - start_by) * dst_block_stride..];
+        let bulk_raw = full_bx * 8;
+        let (t0c, _) = t0[..bulk_raw].as_chunks::<8>();
+        let (b0c, _) = b0[..bulk_raw].as_chunks::<8>();
+        let (t1c, _) = t1[..bulk_raw].as_chunks::<8>();
+        let (b1c, _) = b1[..bulk_raw].as_chunks::<8>();
+        let (t2c, _) = t2[..bulk_raw].as_chunks::<8>();
+        let (b2c, _) = b2[..bulk_raw].as_chunks::<8>();
+        let (t3c, _) = t3[..bulk_raw].as_chunks::<8>();
+        let (b3c, _) = b3[..bulk_raw].as_chunks::<8>();
+        let (dout, _) = out_row[..full_bx * 4].as_chunks_mut::<4>();
+
+        for (bx, d) in dout.iter_mut().enumerate() {
+            let w0 = half_luma_quad_word(t0c[bx], b0c[bx]);
+            let w1 = half_luma_quad_word(t1c[bx], b1c[bx]);
+            let w2 = half_luma_quad_word(t2c[bx], b2c[bx]);
+            let w3 = half_luma_quad_word(t3c[bx], b3c[bx]);
+            *d = Btc4x4::encode_words(w0, w1, w2, w3);
+        }
+
+        if rem_w != 0 {
+            let lx_base = full_bx * 4;
+            let cell = |tr: &[u8], br: &[u8], lx: usize| -> u8 {
+                let rx = lx.min(max_lx) * 2;
+                let s = tr[rx] as u16 + tr[rx + 1] as u16 + br[rx] as u16 + br[rx + 1] as u16;
+                ((s + 2) >> 2) as u8
+            };
+            let row_word = |tr: &[u8], br: &[u8]| -> u32 {
+                u32::from_le_bytes([
+                    cell(tr, br, lx_base),
+                    cell(tr, br, lx_base + 1),
+                    cell(tr, br, lx_base + 2),
+                    cell(tr, br, lx_base + 3),
+                ])
+            };
+            let blk = Btc4x4::encode_words(
+                row_word(t0, b0),
+                row_word(t1, b1),
+                row_word(t2, b2),
+                row_word(t3, b3),
+            );
+            let off = full_bx * 4;
+            out_row[off..off + 4].copy_from_slice(&blk);
+        }
+    }
+}
+
+/// Packs 4 quarter-resolution (`4×4` Bayer box average) luma samples from `16` bytes across 4
+/// consecutive raw rows into one little-endian `u32` word `[l0, l1, l2, l3]`.
+#[inline(always)]
+fn quarter_luma_quad_word(r0: &[u8; 16], r1: &[u8; 16], r2: &[u8; 16], r3: &[u8; 16]) -> u32 {
+    let c0 = r0.as_chunks::<4>().0;
+    let c1 = r1.as_chunks::<4>().0;
+    let c2 = r2.as_chunks::<4>().0;
+    let c3 = r3.as_chunks::<4>().0;
+    let p0 = bayer8_quarter_one_u32(
+        u32::from_le_bytes(c0[0]),
+        u32::from_le_bytes(c1[0]),
+        u32::from_le_bytes(c2[0]),
+        u32::from_le_bytes(c3[0]),
+    );
+    let p1 = bayer8_quarter_one_u32(
+        u32::from_le_bytes(c0[1]),
+        u32::from_le_bytes(c1[1]),
+        u32::from_le_bytes(c2[1]),
+        u32::from_le_bytes(c3[1]),
+    );
+    let p2 = bayer8_quarter_one_u32(
+        u32::from_le_bytes(c0[2]),
+        u32::from_le_bytes(c1[2]),
+        u32::from_le_bytes(c2[2]),
+        u32::from_le_bytes(c3[2]),
+    );
+    let p3 = bayer8_quarter_one_u32(
+        u32::from_le_bytes(c0[3]),
+        u32::from_le_bytes(c1[3]),
+        u32::from_le_bytes(c2[3]),
+        u32::from_le_bytes(c3[3]),
+    );
+    u32::from_le_bytes([p0, p1, p2, p3])
+}
+
+/// Fused single-pass RAW8 Bayer (`out_width * 4 × out_height * 4`) → quarter-resolution `Btc4x4`
+/// compressed luma (`out_width × out_height`, `4` bytes per 4×4 luma block = 2 bpp, e.g.
+/// `640×480` RAW8 → `160×120` in `4.8 KB`) over block rows `block_y_range` with **zero
+/// intermediate `R8` buffer**.
+///
+/// Bit-exact with [`bayer8_to_r8_quarter_band`] followed by
+/// [`crate::mcu::encode_r8_btc4x4_band`], CFA-invariant across all four `CfaOrder`s, with exact
+/// N-core band split parity. Zero floats, zero division, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_to_btc4x4_quarter_band(
+    src: &[u8],
+    src_stride: usize,
+    out_width: usize,
+    out_height: usize,
+    dst_band: &mut [u8],
+    dst_block_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    if out_width == 0 || out_height == 0 || block_y_range.is_empty() {
+        return;
+    }
+    let total_by = Btc4x4::blocks_y(out_height);
+    assert!(
+        block_y_range.end <= total_by,
+        "block_y_range end {} exceeds blocks_y {}",
+        block_y_range.end,
+        total_by
+    );
+    let full_bx = out_width / 4;
+    let rem_w = out_width & 3;
+    let max_ly = out_height - 1;
+    let max_lx = out_width - 1;
+    let start_by = block_y_range.start;
+    let raw_w = out_width * 4;
+    let bulk_raw = full_bx * 16;
+
+    for by in block_y_range {
+        let lys = [
+            (by * 4).min(max_ly),
+            (by * 4 + 1).min(max_ly),
+            (by * 4 + 2).min(max_ly),
+            (by * 4 + 3).min(max_ly),
+        ];
+
+        let row_quad = |ly: usize| -> [&[u8]; 4] {
+            let y0 = ly * 4;
+            [
+                &src[y0 * src_stride..y0 * src_stride + raw_w],
+                &src[(y0 + 1) * src_stride..(y0 + 1) * src_stride + raw_w],
+                &src[(y0 + 2) * src_stride..(y0 + 2) * src_stride + raw_w],
+                &src[(y0 + 3) * src_stride..(y0 + 3) * src_stride + raw_w],
+            ]
+        };
+
+        let rq = [
+            row_quad(lys[0]),
+            row_quad(lys[1]),
+            row_quad(lys[2]),
+            row_quad(lys[3]),
+        ];
+
+        let out_row = &mut dst_band[(by - start_by) * dst_block_stride..];
+        let (dout, _) = out_row[..full_bx * 4].as_chunks_mut::<4>();
+
+        for (bx, d) in dout.iter_mut().enumerate() {
+            let mut words = [0u32; 4];
+            for (wi, q) in words.iter_mut().zip(&rq) {
+                let c0 = q[0][..bulk_raw].as_chunks::<16>().0;
+                let c1 = q[1][..bulk_raw].as_chunks::<16>().0;
+                let c2 = q[2][..bulk_raw].as_chunks::<16>().0;
+                let c3 = q[3][..bulk_raw].as_chunks::<16>().0;
+                *wi = quarter_luma_quad_word(&c0[bx], &c1[bx], &c2[bx], &c3[bx]);
+            }
+            *d = Btc4x4::encode_words(words[0], words[1], words[2], words[3]);
+        }
+
+        if rem_w != 0 {
+            let lx_base = full_bx * 4;
+            let cell = |q: &[&[u8]; 4], lx: usize| -> u8 {
+                let rx = lx.min(max_lx) * 4;
+                bayer8_quarter_one_u32(
+                    u32::from_le_bytes([q[0][rx], q[0][rx + 1], q[0][rx + 2], q[0][rx + 3]]),
+                    u32::from_le_bytes([q[1][rx], q[1][rx + 1], q[1][rx + 2], q[1][rx + 3]]),
+                    u32::from_le_bytes([q[2][rx], q[2][rx + 1], q[2][rx + 2], q[2][rx + 3]]),
+                    u32::from_le_bytes([q[3][rx], q[3][rx + 1], q[3][rx + 2], q[3][rx + 3]]),
+                )
+            };
+            let mut words = [0u32; 4];
+            for (wi, q) in words.iter_mut().zip(&rq) {
+                *wi = u32::from_le_bytes([
+                    cell(q, lx_base),
+                    cell(q, lx_base + 1),
+                    cell(q, lx_base + 2),
+                    cell(q, lx_base + 3),
+                ]);
+            }
+            let blk = Btc4x4::encode_words(words[0], words[1], words[2], words[3]);
+            let off = full_bx * 4;
+            out_row[off..off + 4].copy_from_slice(&blk);
         }
     }
 }
@@ -5139,6 +5544,232 @@ mod tests {
                     crop[ry * roi_s + rw..(ry + 1) * roi_s]
                         .iter()
                         .all(|&b| b == 0x5A)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bayer8_full_luma_and_rgb565_wb_matches_separate_kernels_and_splits() {
+        let lut =
+            Rgb565WbLut::from_gains_black_level_and_gamma_q8([332, 256, 412], 8, GammaCurve::Srgb);
+
+        for pattern in [
+            CfaOrder::Rggb,
+            CfaOrder::Bggr,
+            CfaOrder::Grbg,
+            CfaOrder::Gbrg,
+        ] {
+            for &(w, h) in &[(1usize, 1usize), (2, 2), (5, 7), (16, 12), (21, 15)] {
+                let raw_s = w + 5;
+                let luma_s = w + 3;
+                let rgb_s = w * 2 + 4;
+                let mut raw = vec![0u8; raw_s * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        raw[y * raw_s + x] = ((x * 53 + y * 89 + (x ^ y) * 17) & 255) as u8;
+                    }
+                }
+
+                let mut want_luma = vec![0xAAu8; luma_s * h];
+                let mut want_le = vec![0xBBu8; rgb_s * h];
+                let mut want_be = vec![0xCCu8; rgb_s * h];
+                bayer8_full_luma_band(&raw, raw_s, &mut want_luma, luma_s, w, h, 0..h);
+                bayer8_full_rgb565_le_wb_band(
+                    &raw,
+                    raw_s,
+                    &mut want_le,
+                    rgb_s,
+                    w,
+                    h,
+                    pattern,
+                    &lut,
+                    0..h,
+                );
+                bayer8_full_rgb565_be_wb_band(
+                    &raw,
+                    raw_s,
+                    &mut want_be,
+                    rgb_s,
+                    w,
+                    h,
+                    pattern,
+                    &lut,
+                    0..h,
+                );
+
+                let mut got_luma_le = vec![0xAAu8; luma_s * h];
+                let mut got_le = vec![0xBBu8; rgb_s * h];
+                bayer8_full_luma_and_rgb565_le_wb_band(
+                    &raw,
+                    raw_s,
+                    &mut got_luma_le,
+                    luma_s,
+                    &mut got_le,
+                    rgb_s,
+                    w,
+                    h,
+                    pattern,
+                    &lut,
+                    0..h,
+                );
+                assert_eq!(got_luma_le, want_luma, "fused LE luma {pattern:?} {w}x{h}");
+                assert_eq!(got_le, want_le, "fused LE rgb {pattern:?} {w}x{h}");
+
+                let mut got_luma_be = vec![0xAAu8; luma_s * h];
+                let mut got_be = vec![0xCCu8; rgb_s * h];
+                bayer8_full_luma_and_rgb565_be_wb_band(
+                    &raw,
+                    raw_s,
+                    &mut got_luma_be,
+                    luma_s,
+                    &mut got_be,
+                    rgb_s,
+                    w,
+                    h,
+                    pattern,
+                    &lut,
+                    0..h,
+                );
+                assert_eq!(got_luma_be, want_luma, "fused BE luma {pattern:?} {w}x{h}");
+                assert_eq!(got_be, want_be, "fused BE rgb {pattern:?} {w}x{h}");
+
+                // 3-way N-core band split parity on odd split points.
+                if h >= 7 {
+                    let (s1, s2) = (2usize, h / 2 + 1);
+                    let mut sp_l = vec![0xAAu8; luma_s * h];
+                    let mut sp_r = vec![0xBBu8; rgb_s * h];
+                    let (l0, lrest) = sp_l.split_at_mut(s1 * luma_s);
+                    let (l1, l2) = lrest.split_at_mut((s2 - s1) * luma_s);
+                    let (r0, rrest) = sp_r.split_at_mut(s1 * rgb_s);
+                    let (r1, r2) = rrest.split_at_mut((s2 - s1) * rgb_s);
+                    bayer8_full_luma_and_rgb565_le_wb_band(
+                        &raw,
+                        raw_s,
+                        l0,
+                        luma_s,
+                        r0,
+                        rgb_s,
+                        w,
+                        h,
+                        pattern,
+                        &lut,
+                        0..s1,
+                    );
+                    bayer8_full_luma_and_rgb565_le_wb_band(
+                        &raw,
+                        raw_s,
+                        l1,
+                        luma_s,
+                        r1,
+                        rgb_s,
+                        w,
+                        h,
+                        pattern,
+                        &lut,
+                        s1..s2,
+                    );
+                    bayer8_full_luma_and_rgb565_le_wb_band(
+                        &raw,
+                        raw_s,
+                        l2,
+                        luma_s,
+                        r2,
+                        rgb_s,
+                        w,
+                        h,
+                        pattern,
+                        &lut,
+                        s2..h,
+                    );
+                    assert_eq!(sp_l, want_luma);
+                    assert_eq!(sp_r, want_le);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bayer8_to_btc4x4_half_and_quarter_match_two_pass_and_splits() {
+        for &(out_w, out_h) in &[(1usize, 1usize), (3, 5), (8, 8), (13, 9), (16, 12)] {
+            let bx = Btc4x4::blocks_x(out_w);
+            let by = Btc4x4::blocks_y(out_h);
+            let blk_s = bx * 4 + 4;
+
+            // --- Half-res: 2x2 Bayer -> 1 luma -> 4x4 Btc4x4 ---
+            let raw_hw = out_w * 2;
+            let raw_hh = out_h * 2;
+            let raw_hs = raw_hw + 5;
+            let mut raw_h = vec![0u8; raw_hs * raw_hh];
+            for y in 0..raw_hh {
+                for x in 0..raw_hw {
+                    raw_h[y * raw_hs + x] = ((x * 43 + y * 71 + (x ^ y) * 11) & 255) as u8;
+                }
+            }
+            let mut tmp_r8_h = vec![0u8; out_w * out_h];
+            bayer8_to_r8_half_band(&raw_h, raw_hs, &mut tmp_r8_h, out_w, out_w, 0..out_h);
+            let mut want_h = vec![0x99u8; blk_s * by];
+            crate::mcu::encode_r8_btc4x4_band(
+                &tmp_r8_h,
+                out_w,
+                out_w,
+                out_h,
+                &mut want_h,
+                blk_s,
+                0..by,
+            );
+
+            let mut got_h = vec![0x99u8; blk_s * by];
+            bayer8_to_btc4x4_half_band(&raw_h, raw_hs, out_w, out_h, &mut got_h, blk_s, 0..by);
+            assert_eq!(got_h, want_h, "bayer8_to_btc4x4_half {out_w}x{out_h}");
+
+            if by >= 3 {
+                let mut sp_h = vec![0x99u8; blk_s * by];
+                let (b0, rest) = sp_h.split_at_mut(blk_s);
+                let (b1, b2) = rest.split_at_mut(blk_s);
+                bayer8_to_btc4x4_half_band(&raw_h, raw_hs, out_w, out_h, b0, blk_s, 0..1);
+                bayer8_to_btc4x4_half_band(&raw_h, raw_hs, out_w, out_h, b1, blk_s, 1..2);
+                bayer8_to_btc4x4_half_band(&raw_h, raw_hs, out_w, out_h, b2, blk_s, 2..by);
+                assert_eq!(sp_h, want_h, "bayer8_to_btc4x4_half split {out_w}x{out_h}");
+            }
+
+            // --- Quarter-res: 4x4 Bayer -> 1 luma -> 4x4 Btc4x4 ---
+            let raw_qw = out_w * 4;
+            let raw_qh = out_h * 4;
+            let raw_qs = raw_qw + 7;
+            let mut raw_q = vec![0u8; raw_qs * raw_qh];
+            for y in 0..raw_qh {
+                for x in 0..raw_qw {
+                    raw_q[y * raw_qs + x] = ((x * 29 + y * 53 + (x ^ y) * 19) & 255) as u8;
+                }
+            }
+            let mut tmp_r8_q = vec![0u8; out_w * out_h];
+            bayer8_to_r8_quarter_band(&raw_q, raw_qs, &mut tmp_r8_q, out_w, out_w, 0..out_h);
+            let mut want_q = vec![0x77u8; blk_s * by];
+            crate::mcu::encode_r8_btc4x4_band(
+                &tmp_r8_q,
+                out_w,
+                out_w,
+                out_h,
+                &mut want_q,
+                blk_s,
+                0..by,
+            );
+
+            let mut got_q = vec![0x77u8; blk_s * by];
+            bayer8_to_btc4x4_quarter_band(&raw_q, raw_qs, out_w, out_h, &mut got_q, blk_s, 0..by);
+            assert_eq!(got_q, want_q, "bayer8_to_btc4x4_quarter {out_w}x{out_h}");
+
+            if by >= 3 {
+                let mut sp_q = vec![0x77u8; blk_s * by];
+                let (b0, rest) = sp_q.split_at_mut(blk_s);
+                let (b1, b2) = rest.split_at_mut(blk_s);
+                bayer8_to_btc4x4_quarter_band(&raw_q, raw_qs, out_w, out_h, b0, blk_s, 0..1);
+                bayer8_to_btc4x4_quarter_band(&raw_q, raw_qs, out_w, out_h, b1, blk_s, 1..2);
+                bayer8_to_btc4x4_quarter_band(&raw_q, raw_qs, out_w, out_h, b2, blk_s, 2..by);
+                assert_eq!(
+                    sp_q, want_q,
+                    "bayer8_to_btc4x4_quarter split {out_w}x{out_h}"
                 );
             }
         }
