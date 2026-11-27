@@ -5477,6 +5477,156 @@ pub fn bayer8_3a_stats_band(
     }
 }
 
+#[inline(always)]
+const fn fix_spike_4n(c: u8, n0: u8, n1: u8, n2: u8, n3: u8, thresh: u16) -> (u8, bool) {
+    let min01 = if n0 <= n1 { n0 } else { n1 };
+    let max01 = if n0 >= n1 { n0 } else { n1 };
+    let min23 = if n2 <= n3 { n2 } else { n3 };
+    let max23 = if n2 >= n3 { n2 } else { n3 };
+    let n_min = (if min01 <= min23 { min01 } else { min23 }) as u16;
+    let n_max = (if max01 >= max23 { max01 } else { max23 }) as u16;
+    let cu = c as u16;
+    if cu > n_max + thresh || cu + thresh < n_min {
+        let sum = (n0 as u16) + (n1 as u16) + (n2 as u16) + (n3 as u16);
+        let med = ((sum - n_min - n_max + 1) >> 1) as u8;
+        (med, true)
+    } else {
+        (c, false)
+    }
+}
+
+/// Edge-preserving same-CFA hot- & dead-pixel suppressor for raw Bayer8 (`Rggb`, `Bggr`, `Grbg`,
+/// `Gbrg`) over frame rows `y_range`, with **exact N-core band split parity**.
+///
+/// For each pixel `(x, y)`:
+/// - On green sites (`Gr`/`Gb`), inspects the 4 closest diagonal same-CFA green neighbors
+///   `(x ± 1, y ± 1)` (distance `sqrt(2)`).
+/// - On red/blue sites (`R`/`B`), inspects the 4 cardinal same-CFA neighbors `(x ± 2, y)` and
+///   `(x, y ± 2)`.
+/// - Replaces `c` with the exact 4-neighbor median only when `c > max(neighbors) + spike_thresh`
+///   (isolated hot defect) or `c + spike_thresh < min(neighbors)` (isolated dead defect), leaving
+///   real high-contrast edges and corners untouched.
+///
+/// Returns the count of suppressed defect pixels in `y_range` (associatively summable across
+/// N-core bands). Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero
+/// `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_hot_pixel_fix_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    pattern: CfaOrder,
+    spike_thresh: u8,
+    y_range: Range<usize>,
+) -> u32 {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return 0;
+    }
+    assert!(
+        src_stride >= width && dst_stride >= width,
+        "strides ({src_stride}, {dst_stride}) smaller than width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (height - 1) * src_stride + width
+            && dst_band.len() >= (rows - 1) * dst_stride + width,
+        "buffer lengths too small for {width}x{height} y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    // Green pixels satisfy `(x ^ y) & 1 == green_xor`: 1 for Rggb/Bggr, 0 for Grbg/Gbrg.
+    let green_xor = match pattern {
+        CfaOrder::Rggb | CfaOrder::Bggr => 1usize,
+        CfaOrder::Grbg | CfaOrder::Gbrg => 0usize,
+    };
+    let thresh = spike_thresh as u16;
+    let mut fixed = 0u32;
+
+    for y in y_range {
+        let r_cur = &src[y * src_stride..y * src_stride + width];
+        let drow = &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
+
+        // If the image is smaller than 3x3, copy row directly (no 4-neighbor same-CFA ring).
+        if width < 3 || height < 3 {
+            drow.copy_from_slice(r_cur);
+            continue;
+        }
+
+        let y_m2 = if y >= 2 { y - 2 } else { y + 2 };
+        let y_p2 = if y + 2 < height { y + 2 } else { y - 2 };
+        let y_m1 = if y >= 1 { y - 1 } else { 1 };
+        let y_p1 = if y + 1 < height { y + 1 } else { height - 2 };
+
+        let rm2 = &src[y_m2 * src_stride..y_m2 * src_stride + width];
+        let rp2 = &src[y_p2 * src_stride..y_p2 * src_stride + width];
+        let rm1 = &src[y_m1 * src_stride..y_m1 * src_stride + width];
+        let rp1 = &src[y_p1 * src_stride..y_p1 * src_stride + width];
+
+        let green_parity_x = (y & 1) ^ green_xor;
+
+        // Left border (x = 0, 1).
+        for x in 0..2usize {
+            let c = r_cur[x];
+            let (out_px, hit) = if (x & 1) == green_parity_x {
+                let xm1 = if x >= 1 { x - 1 } else { 1 };
+                let xp1 = x + 1;
+                fix_spike_4n(c, rm1[xm1], rm1[xp1], rp1[xm1], rp1[xp1], thresh)
+            } else {
+                let xp2 = if x + 2 < width { x + 2 } else { x };
+                fix_spike_4n(c, r_cur[xp2], r_cur[xp2], rm2[x], rp2[x], thresh)
+            };
+            drow[x] = out_px;
+            if hit {
+                fixed += 1;
+            }
+        }
+
+        // Fast branchless-parity interior (x = 2..width-2), stepping by pairs (G/RB or RB/G).
+        let int_end = width - 2;
+        for x in 2..int_end {
+            let c = r_cur[x];
+            let (out_px, hit) = if (x & 1) == green_parity_x {
+                fix_spike_4n(c, rm1[x - 1], rm1[x + 1], rp1[x - 1], rp1[x + 1], thresh)
+            } else {
+                fix_spike_4n(c, r_cur[x - 2], r_cur[x + 2], rm2[x], rp2[x], thresh)
+            };
+            drow[x] = out_px;
+            if hit {
+                fixed += 1;
+            }
+        }
+
+        // Right border (x = width-2, width-1).
+        for x in int_end.max(2)..width {
+            let c = r_cur[x];
+            let (out_px, hit) = if (x & 1) == green_parity_x {
+                let xm1 = x - 1;
+                let xp1 = if x + 1 < width { x + 1 } else { x - 1 };
+                fix_spike_4n(c, rm1[xm1], rm1[xp1], rp1[xm1], rp1[xp1], thresh)
+            } else {
+                let xm2 = x - 2;
+                fix_spike_4n(c, r_cur[xm2], r_cur[xm2], rm2[x], rp2[x], thresh)
+            };
+            drow[x] = out_px;
+            if hit {
+                fixed += 1;
+            }
+        }
+    }
+
+    fixed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9029,6 +9179,109 @@ mod tests {
                 st_sharp.mean_focus_score(),
                 st_blur.mean_focus_score()
             );
+        }
+    }
+
+    #[test]
+    fn bayer8_hot_pixel_fix_removes_defects_preserves_edges_and_splits() {
+        let (w, h) = (32usize, 24usize);
+        let src_s = w + 4;
+        let dst_s = w + 3;
+
+        for pattern in PATTERNS {
+            // Sharp vertical step edge (left half 40, right half 200) — must stay 100% untouched!
+            let mut clean = vec![0u8; h * src_s];
+            for y in 0..h {
+                for x in 0..w {
+                    clean[y * src_s + x] = if x < w / 2 { 40 } else { 200 };
+                }
+            }
+            let mut clean_out = vec![0u8; h * dst_s];
+            let fixed_clean = bayer8_hot_pixel_fix_band(
+                &clean,
+                src_s,
+                &mut clean_out,
+                dst_s,
+                w,
+                h,
+                pattern,
+                32,
+                0..h,
+            );
+            assert_eq!(fixed_clean, 0, "clean step edge must not be altered");
+            for y in 0..h {
+                assert_eq!(
+                    &clean_out[y * dst_s..y * dst_s + w],
+                    &clean[y * src_s..y * src_s + w]
+                );
+            }
+
+            // Inject 2 hot pixels (1 on R/B site, 1 on G site) + 2 dead pixels (1 on R/B, 1 on G).
+            let mut noisy = clean.clone();
+            noisy[6 * src_s + 6] = 255; // hot on (even, even)
+            noisy[8 * src_s + 7] = 252; // hot on (odd, even)
+            noisy[10 * src_s + 22] = 0; // dead on (even, even)
+            noisy[12 * src_s + 23] = 2; // dead on (odd, even)
+
+            let mut fixed_out = vec![0xAAu8; h * dst_s];
+            let fixed_cnt = bayer8_hot_pixel_fix_band(
+                &noisy,
+                src_s,
+                &mut fixed_out,
+                dst_s,
+                w,
+                h,
+                pattern,
+                32,
+                0..h,
+            );
+            assert_eq!(fixed_cnt, 4, "pattern={pattern:?}");
+            // All 4 defects restored to exact background (40 on left, 200 on right) and step edge intact!
+            for y in 0..h {
+                assert_eq!(
+                    &fixed_out[y * dst_s..y * dst_s + w],
+                    &clean[y * src_s..y * src_s + w],
+                    "pattern={pattern:?} row={y}"
+                );
+            }
+
+            // 3-band N-core split parity.
+            let mut split_out = vec![0xAAu8; h * dst_s];
+            let c0 = bayer8_hot_pixel_fix_band(
+                &noisy,
+                src_s,
+                &mut split_out,
+                dst_s,
+                w,
+                h,
+                pattern,
+                32,
+                0..7,
+            );
+            let c1 = bayer8_hot_pixel_fix_band(
+                &noisy,
+                src_s,
+                &mut split_out[7 * dst_s..],
+                dst_s,
+                w,
+                h,
+                pattern,
+                32,
+                7..15,
+            );
+            let c2 = bayer8_hot_pixel_fix_band(
+                &noisy,
+                src_s,
+                &mut split_out[15 * dst_s..],
+                dst_s,
+                w,
+                h,
+                pattern,
+                32,
+                15..h,
+            );
+            assert_eq!(c0 + c1 + c2, fixed_cnt);
+            assert_eq!(split_out, fixed_out);
         }
     }
 }

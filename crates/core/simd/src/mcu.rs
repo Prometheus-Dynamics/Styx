@@ -20873,6 +20873,570 @@ pub fn draw_exposure_histogram_rgb565(
     }
 }
 
+#[inline(always)]
+const fn gauss3_col_v(t: u8, m: u8, b: u8) -> u32 {
+    (t as u32) + ((m as u32) << 1) + (b as u32)
+}
+
+#[inline(always)]
+const fn gauss3_horiz(c0: u32, c1: u32, c2: u32) -> u32 {
+    (c0 + (c1 << 1) + c2 + 8) >> 4
+}
+
+/// Separable shift-only 3×3 Gaussian blur (`[1, 2, 1; 2, 4, 2; 1, 2, 1]` rounded `(+ 8) >> 4`)
+/// over rows `y_range` with **`sb = 0` aligned-`u32` 4px-SWAR output stores**, clamped borders,
+/// and **exact N-core band split parity**.
+///
+/// Packs 4 little-endian output pixels per aligned `u32` store (matching [`gaussian_3x3_r8_band`]
+/// bit-for-bit). `width` must be a multiple of 4.
+///
+/// Pure `#![no_std]`, zero floats, zero multiplies, zero division, zero heap allocation, zero
+/// `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_gaussian_3x3_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 Gaussian output"
+    );
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let words = width / 4;
+    assert!(
+        src_stride >= width && dst_stride_u32 >= words,
+        "strides ({src_stride}, {dst_stride_u32}) too small for width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (height - 1) * src_stride + width
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
+        "buffer lengths too small for {width}x{height} y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    let last_y = height - 1;
+
+    for y in y_range {
+        let y0 = y.saturating_sub(1);
+        let y2 = (y + 1).min(last_y);
+        let r0 = &src[y0 * src_stride..y0 * src_stride + width];
+        let r1 = &src[y * src_stride..y * src_stride + width];
+        let r2 = &src[y2 * src_stride..y2 * src_stride + width];
+        let out =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+
+        let mut v_prev = gauss3_col_v(r0[0], r1[0], r2[0]);
+        let mut v0 = v_prev;
+
+        for (wx, dst_word) in out.iter_mut().enumerate() {
+            let x = wx * 4;
+            let v1 = gauss3_col_v(r0[x + 1], r1[x + 1], r2[x + 1]);
+            let v2 = gauss3_col_v(r0[x + 2], r1[x + 2], r2[x + 2]);
+            let v3 = gauss3_col_v(r0[x + 3], r1[x + 3], r2[x + 3]);
+            let v4 = if x + 4 < width {
+                gauss3_col_v(r0[x + 4], r1[x + 4], r2[x + 4])
+            } else {
+                v3
+            };
+
+            let g0 = gauss3_horiz(v_prev, v0, v1);
+            let g1 = gauss3_horiz(v0, v1, v2);
+            let g2 = gauss3_horiz(v1, v2, v3);
+            let g3 = gauss3_horiz(v2, v3, v4);
+            *dst_word = g0 | (g1 << 8) | (g2 << 16) | (g3 << 24);
+
+            v_prev = v3;
+            v0 = v4;
+        }
+    }
+}
+
+/// Pure-32-bit signed `atan2(y, x)` in centidegrees (`-18000..=18000`, `< 0.05°` max error) using
+/// [`ATAN_OCTANT_TENTHS`], overflow-proof for full `i32` inputs (zero float, zero libm, zero
+/// `u64`).
+#[inline(always)]
+const fn atan2_signed_cdeg(y: i32, x: i32) -> i32 {
+    let ax = x.unsigned_abs();
+    let ay = y.unsigned_abs();
+    if ax == 0 && ay == 0 {
+        return 0;
+    }
+    let (mut major, mut minor) = if ax >= ay { (ax, ay) } else { (ay, ax) };
+    while minor > (u32::MAX >> 11) {
+        minor >>= 1;
+        major >>= 1;
+    }
+    let q = match (minor << 10).checked_div(major) {
+        Some(v) => v,
+        None => 0,
+    };
+    let idx = (q >> 3) as usize;
+    let frac = q & 7;
+    let oct_cdeg = if idx >= 128 {
+        4500i32
+    } else {
+        let a0 = (ATAN_OCTANT_TENTHS[idx] as u32) * 10;
+        let a1 = (ATAN_OCTANT_TENTHS[idx + 1] as u32) * 10;
+        (a0 + (((a1 - a0) * frac + 4) >> 3)) as i32
+    };
+    let q1 = if ax >= ay { oct_cdeg } else { 9000 - oct_cdeg };
+    let mag = if x >= 0 { q1 } else { 18000 - q1 };
+    if y < 0 { -mag } else { mag }
+}
+
+/// Pure-32-bit 0th/1st/2nd central moments, principal-axis orientation, and elongation ratio for a
+/// binary blob, computed by [`r8_blob_moments_in_bbox`] (pairing directly with [`r8_find_blobs`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlobMoments {
+    /// Foreground pixel count inside the queried bounding box.
+    pub area: u32,
+    /// Sub-pixel centroid X in Q4 fixed-point pixels (`16 == 1.0` px).
+    pub cx_q4: u16,
+    /// Sub-pixel centroid Y in Q4 fixed-point pixels (`16 == 1.0` px).
+    pub cy_q4: u16,
+    /// Central second moment `mu20 = sum((x - cx)^2)` (pure 32-bit).
+    pub mu20: i32,
+    /// Central cross-moment `mu11 = sum((x - cx) * (y - cy))` (pure 32-bit).
+    pub mu11: i32,
+    /// Central second moment `mu02 = sum((y - cy)^2)` (pure 32-bit).
+    pub mu02: i32,
+    /// Principal-axis orientation in centidegrees (`-9000..=9000`, i.e. `-90.00°..=+90.00°`;
+    /// `0°` = horizontal major axis, `+4500` = `+45°` down-right, `±9000` = vertical).
+    pub angle_cdeg: i16,
+    /// Major/minor principal-axis ratio in Q8 (`256 == 1.0×` circle/square, `u16::MAX` for a 1-px
+    /// line).
+    pub elongation_q8: u16,
+}
+
+/// Computes pure-32-bit 0th/1st/2nd central moments, principal-axis orientation (`-9000..=9000`
+/// centidegrees via [`ATAN_OCTANT_TENTHS`]), and Q8 elongation over foreground pixels
+/// (`mask[y * stride + x] >= thresh`) inside inclusive bounding box `(x0..=x1, y0..=y1)`.
+///
+/// Pairs directly with [`Blob`] bounding boxes produced by [`r8_find_blobs`].
+/// Pure `#![no_std]`, zero floats, zero libm, zero 64-bit math, zero heap allocation, zero
+/// `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_blob_moments_in_bbox(
+    mask: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    thresh: u8,
+) -> BlobMoments {
+    if width == 0 || height == 0 || x0 >= width || y0 >= height || x0 > x1 || y0 > y1 {
+        return BlobMoments::default();
+    }
+    assert!(
+        stride >= width,
+        "stride {stride} smaller than width {width}"
+    );
+    assert!(
+        mask.len() >= (height - 1) * stride + width,
+        "mask len {} too small for {width}x{height} stride {stride}",
+        mask.len()
+    );
+    let rx1 = x1.min(width - 1);
+    let ry1 = y1.min(height - 1);
+    let bw = rx1 - x0 + 1;
+    let bh = ry1 - y0 + 1;
+
+    // Pass 1: 0th & 1st moments relative to (x0, y0).
+    let mut area = 0u32;
+    let mut sum_dx = 0u32;
+    let mut sum_dy = 0u32;
+    for y in y0..=ry1 {
+        let dy = (y - y0) as u32;
+        let row = &mask[y * stride + x0..y * stride + rx1 + 1];
+        for (dx, &v) in row.iter().enumerate() {
+            if v >= thresh {
+                area += 1;
+                sum_dx += dx as u32;
+                sum_dy += dy;
+            }
+        }
+    }
+    if area == 0 {
+        return BlobMoments::default();
+    }
+
+    let q4_div = |num: u32, den: u32| -> u32 {
+        if num <= (u32::MAX >> 5) {
+            ((num << 4) + (den >> 1)).checked_div(den).unwrap_or(0)
+        } else {
+            let d = (den >> 4).max(1);
+            (num + (d >> 1)) / d
+        }
+    };
+    let cx_off_q4 = q4_div(sum_dx, area);
+    let cy_off_q4 = q4_div(sum_dy, area);
+    let cx_q4 = (((x0 as u32) << 4).saturating_add(cx_off_q4)).min(u16::MAX as u32) as u16;
+    let cy_q4 = (((y0 as u32) << 4).saturating_add(cy_off_q4)).min(u16::MAX as u32) as u16;
+
+    // Pass 2: pure-32-bit central 2nd moments using Q1 (half-pixel exact) when small enough,
+    // or dynamically shifted coordinates for huge bounding boxes (overflow-proof in i32).
+    let max_dim = bw.max(bh) as u32;
+    let use_q1 =
+        max_dim <= 180 && area.saturating_mul(max_dim).saturating_mul(max_dim) <= 500_000_000;
+
+    let (mu20, mu11, mu02) = if use_q1 {
+        let cx_q1 = (((sum_dx << 1) + (area >> 1)).checked_div(area).unwrap_or(0)) as i32;
+        let cy_q1 = (((sum_dy << 1) + (area >> 1)).checked_div(area).unwrap_or(0)) as i32;
+        let mut s20 = 0i32;
+        let mut s11 = 0i32;
+        let mut s02 = 0i32;
+        for y in y0..=ry1 {
+            let uy = (((y - y0) as i32) << 1) - cy_q1;
+            let uy2 = uy * uy;
+            let row = &mask[y * stride + x0..y * stride + rx1 + 1];
+            for (dx, &v) in row.iter().enumerate() {
+                if v >= thresh {
+                    let ux = ((dx as i32) << 1) - cx_q1;
+                    s20 += ux * ux;
+                    s11 += ux * uy;
+                    s02 += uy2;
+                }
+            }
+        }
+        (
+            (s20 + 2) >> 2,
+            (s11 + if s11 >= 0 { 2 } else { -2 }) / 4,
+            (s02 + 2) >> 2,
+        )
+    } else {
+        let mx = ((sum_dx + (area >> 1)).checked_div(area).unwrap_or(0)) as i32;
+        let my = ((sum_dy + (area >> 1)).checked_div(area).unwrap_or(0)) as i32;
+        let mut sh = 0u32;
+        while area
+            .saturating_mul(max_dim >> sh)
+            .saturating_mul(max_dim >> sh)
+            > 1_000_000_000
+            && sh < 8
+        {
+            sh += 1;
+        }
+        let mut s20 = 0i32;
+        let mut s11 = 0i32;
+        let mut s02 = 0i32;
+        for y in y0..=ry1 {
+            let uy = (((y - y0) as i32) - my) >> sh;
+            let uy2 = uy * uy;
+            let row = &mask[y * stride + x0..y * stride + rx1 + 1];
+            for (dx, &v) in row.iter().enumerate() {
+                if v >= thresh {
+                    let ux = ((dx as i32) - mx) >> sh;
+                    s20 = s20.saturating_add(ux * ux);
+                    s11 = s11.saturating_add(ux * uy);
+                    s02 = s02.saturating_add(uy2);
+                }
+            }
+        }
+        (s20, s11, s02)
+    };
+
+    // Principal-axis orientation: theta = 0.5 * atan2(2 * mu11, mu20 - mu02).
+    let angle_cdeg = if mu11 == 0 && mu20 == mu02 {
+        0i16
+    } else {
+        let (ay, ax) = if mu11.unsigned_abs() > (i32::MAX as u32) >> 2 {
+            (mu11, (mu20 - mu02) >> 1)
+        } else {
+            (mu11 << 1, mu20 - mu02)
+        };
+        (atan2_signed_cdeg(ay, ax) / 2).clamp(-9000, 9000) as i16
+    };
+
+    // Pure-32-bit elongation ratio sqrt(lambda_max / lambda_min) in Q8 (256 == 1.0x).
+    let trace = (mu20.max(0) as u32).saturating_add(mu02.max(0) as u32);
+    let elongation_q8 = if trace == 0 {
+        256u16
+    } else {
+        let diff_u = mu20.abs_diff(mu02);
+        let two_m11_u = mu11.unsigned_abs().saturating_mul(2);
+        let mut sh = 0u32;
+        let max_v = diff_u.max(two_m11_u);
+        while (max_v >> sh) > 32767 && sh < 16 {
+            sh += 1;
+        }
+        let ds = diff_u >> sh;
+        let ms = two_m11_u >> sh;
+        let disc = isqrt_u32(ds * ds + ms * ms).saturating_mul(1u32 << sh);
+        let lmax = (trace.saturating_add(disc)) >> 1;
+        let lmin = (trace.saturating_sub(disc)) >> 1;
+        if lmin == 0 {
+            u16::MAX
+        } else {
+            let mut a = lmax;
+            let mut b = lmin;
+            while a > (u32::MAX >> 16) {
+                a >>= 1;
+                b >>= 1;
+            }
+            match (a << 16).checked_div(b) {
+                Some(ratio_q16) => isqrt_u32(ratio_q16).clamp(256, u16::MAX as u32) as u16,
+                None => u16::MAX,
+            }
+        }
+    };
+
+    BlobMoments {
+        area,
+        cx_q4,
+        cy_q4,
+        mu20,
+        mu11,
+        mu02,
+        angle_cdeg,
+        elongation_q8,
+    }
+}
+
+/// Styling options for [`draw_compass_heading_rgb565`] and
+/// [`Rgb565Canvas::draw_compass_heading_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompassHeadingStyle {
+    /// Background fill color.
+    pub bg: [u8; 2],
+    /// Optional 1-px outer frame border color.
+    pub border: Option<[u8; 2]>,
+    /// Tick mark color (`15°` minor, `45°` intercardinal, `90°` cardinal).
+    pub tick_fg: [u8; 2],
+    /// Cardinal / intercardinal label color (`N/NE/E/SE/S/SW/W/NW`).
+    pub label_fg: [u8; 2],
+    /// Center lubber indicator color.
+    pub lubber_fg: [u8; 2],
+    /// Optional target bearing bug `(target_bearing_cdeg: 0..36000, color)`.
+    pub target_bug: Option<(u16, [u8; 2])>,
+    /// Visible horizontal field-of-view span in degrees (clamped to `30..=180`, default `90`).
+    pub fov_deg: u16,
+}
+
+impl CompassHeadingStyle {
+    /// High-contrast dark avionics heading tape default palette for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(12, 18, 26),
+            border: Some(order.rgb(72, 98, 120)),
+            tick_fg: order.rgb(148, 184, 208),
+            label_fg: order.rgb(232, 244, 255),
+            lubber_fg: order.rgb(252, 208, 32),
+            target_bug: None,
+            fov_deg: 90,
+        }
+    }
+}
+
+/// Renders a live pure-integer scrolling horizontal compass heading tape `(x, y, w, h)` for
+/// `heading_cdeg` (`0..36000`, hundredths of a degree clockwise from North).
+///
+/// Draws `15°` ticks, cardinal & intercardinal labels (`N`, `NE`, `E`, `SE`, `S`, `SW`, `W`,
+/// `NW`), a fixed center lubber marker, and an optional target bearing bug (`style.target_bug`,
+/// clamping cleanly to the left/right tape edge when outside the visible FOV).
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`,
+/// endianness-agnostic, strictly clipped to `(x, y, w, h)` and `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_compass_heading_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    heading_cdeg: u16,
+    style: CompassHeadingStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+
+    // 1. Background and optional 1-px outer border.
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, style.bg);
+    if let Some(bcol) = style.border {
+        draw_rect_outline_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, 1, bcol);
+    }
+
+    let pad = usize::from(style.border.is_some());
+    let ix = x + pad;
+    let iy = y + pad;
+    let iw = ww.saturating_sub(pad * 2);
+    let ih = wh.saturating_sub(pad * 2);
+    if iw < 4 || ih < 4 {
+        return;
+    }
+
+    let ix_end = ix + iw;
+    let iy_end = iy + ih;
+    let cx = (ix + iw / 2) as i32;
+    let head = (heading_cdeg as i32) % 36000;
+    let fov_cdeg = (style.fov_deg.clamp(30, 180) as i32) * 100;
+    let iw_i = iw as i32;
+
+    let wrap_diff = |target_cdeg: i32| -> i32 {
+        let mut d = (target_cdeg - head).rem_euclid(36000);
+        if d > 18000 {
+            d -= 36000;
+        }
+        d
+    };
+
+    // 2. 15-degree tick marks and cardinal / intercardinal labels (N/NE/E/SE/S/SW/W/NW).
+    const CARDINALS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let tick_bot = iy_end;
+    let can_label = ih >= 15;
+    let label_y = iy + 2;
+
+    for k in 0..24i32 {
+        let tick_cdeg = k * 1500;
+        let diff = wrap_diff(tick_cdeg);
+        let px = cx + (diff * iw_i) / fov_cdeg;
+        if px < ix as i32 || px >= ix_end as i32 {
+            continue;
+        }
+        let ux = px as usize;
+        let is_cardinal = (k % 6) == 0;
+        let is_inter = (k % 3) == 0;
+        let th = if is_cardinal {
+            6usize.min(ih)
+        } else if is_inter {
+            5usize.min(ih)
+        } else {
+            3usize.min(ih)
+        };
+        draw_vline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            ux,
+            tick_bot - th,
+            th,
+            style.tick_fg,
+        );
+
+        if is_inter && can_label {
+            let lbl = CARDINALS[(k / 3) as usize];
+            let lw = lbl.len() * 8;
+            let half_lw = lw / 2;
+            if ux >= ix + half_lw && ux - half_lw + lw <= ix_end {
+                draw_text_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ux - half_lw,
+                    label_y,
+                    lbl,
+                    1,
+                    style.label_fg,
+                    None,
+                );
+            }
+        }
+    }
+
+    // 3. Optional target bearing bug (3-row top chevron, clamped to tape edge if off-FOV).
+    if let Some((bug_cdeg, bug_col)) = style.target_bug {
+        let diff = wrap_diff((bug_cdeg as i32) % 36000);
+        let raw_bx = cx + (diff * iw_i) / fov_cdeg;
+        let bx = raw_bx.clamp(ix as i32 + 1, ix_end as i32 - 2) as usize;
+        // 3-row downward-pointing chevron at top of tape.
+        let r0_x = bx.saturating_sub(2).max(ix);
+        let r0_e = (bx + 3).min(ix_end);
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            r0_x,
+            iy,
+            r0_e - r0_x,
+            bug_col,
+        );
+        if iy + 1 < iy_end {
+            let r1_x = bx.saturating_sub(1).max(ix);
+            let r1_e = (bx + 2).min(ix_end);
+            draw_hline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                r1_x,
+                iy + 1,
+                r1_e - r1_x,
+                bug_col,
+            );
+        }
+        if iy + 2 < iy_end {
+            draw_hline_rgb565(dst, stride, fb_width, fb_height, bx, iy + 2, 1, bug_col);
+        }
+    }
+
+    // 4. Fixed center lubber marker (bottom upward-pointing caret + vertical center stem).
+    let ux = cx as usize;
+    draw_vline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        ux,
+        iy_end.saturating_sub(6.min(ih)),
+        6.min(ih),
+        style.lubber_fg,
+    );
+    if iy_end >= iy + 2 {
+        let c1_x = ux.saturating_sub(1).max(ix);
+        let c1_e = (ux + 2).min(ix_end);
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            c1_x,
+            iy_end - 2,
+            c1_e - c1_x,
+            style.lubber_fg,
+        );
+    }
+    let c0_x = ux.saturating_sub(2).max(ix);
+    let c0_e = (ux + 3).min(ix_end);
+    draw_hline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        c0_x,
+        iy_end - 1,
+        c0_e - c0_x,
+        style.lubber_fg,
+    );
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24573,6 +25137,33 @@ impl<'a> Rgb565Canvas<'a> {
             w,
             h,
             bins,
+            style,
+        );
+    }
+
+    /// Renders a live pure-integer scrolling compass heading tape (`heading_cdeg: 0..36000`,
+    /// `N/NE/E/SE/S/SW/W/NW` labels, `15°` ticks, center lubber marker, optional target bearing
+    /// bug).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_compass_heading_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        heading_cdeg: u16,
+        style: CompassHeadingStyle,
+    ) {
+        draw_compass_heading_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            heading_cdeg,
             style,
         );
     }
@@ -34216,6 +34807,223 @@ mod tests {
             assert!(
                 has_sh && has_hi && has_bar && has_ae && has_mk,
                 "missing elements for nbins={nbins}: sh={has_sh} hi={has_hi} bar={has_bar} ae={has_ae} mk={has_mk}"
+            );
+        }
+    }
+
+    #[test]
+    fn r8_gaussian_3x3_aligned_matches_byte_oracle_and_splits() {
+        for &w in &[4usize, 8, 16, 44] {
+            let h = 15usize;
+            let words = w / 4;
+            let src_stride = w + 3;
+            let dst_stride_u32 = words + 2;
+            let mut src = vec![0u8; h * src_stride];
+            let mut st = 0x3366_99CCu32 ^ (w as u32);
+            for y in 0..h {
+                for x in 0..w {
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    src[y * src_stride + x] = (st >> 24) as u8;
+                }
+            }
+
+            let mut got = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+            r8_gaussian_3x3_band(&src, src_stride, &mut got, dst_stride_u32, w, h, 0..h);
+
+            let mut want = vec![0u8; h * w];
+            gaussian_3x3_r8_band(&src, src_stride, w, h, &mut want, w, 0..h);
+            for y in 0..h {
+                for wx in 0..words {
+                    let g = got[y * dst_stride_u32 + wx].to_le_bytes();
+                    assert_eq!(&g, &want[y * w + wx * 4..y * w + wx * 4 + 4], "w={w} y={y}");
+                }
+            }
+
+            // 3-band split parity.
+            let mut split = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+            for band in [0..4, 4..10, 10..h] {
+                r8_gaussian_3x3_band(
+                    &src,
+                    src_stride,
+                    &mut split[band.start * dst_stride_u32..],
+                    dst_stride_u32,
+                    w,
+                    h,
+                    band,
+                );
+            }
+            assert_eq!(split, got);
+        }
+    }
+
+    #[test]
+    fn r8_blob_moments_in_bbox_recovers_centroid_moments_orientation_and_elongation() {
+        // 1. Octant atan2_signed_cdeg checks.
+        assert_eq!(atan2_signed_cdeg(0, 100), 0);
+        assert_eq!(atan2_signed_cdeg(100, 100), 4500);
+        assert_eq!(atan2_signed_cdeg(100, 0), 9000);
+        assert_eq!(atan2_signed_cdeg(100, -100), 13500);
+        assert_eq!(atan2_signed_cdeg(0, -100), 18000);
+        assert_eq!(atan2_signed_cdeg(-100, 100), -4500);
+        assert_eq!(atan2_signed_cdeg(-100, 0), -9000);
+        assert_eq!(atan2_signed_cdeg(-100, -100), -13500);
+
+        let (w, h) = (64usize, 64usize);
+
+        // 2. Isotropic 10x10 square -> elongation == 256 (1.0x), exact centroid & moments.
+        let mut sq = vec![0u8; w * h];
+        for y in 10..20 {
+            for x in 14..24 {
+                sq[y * w + x] = 255;
+            }
+        }
+        let m_sq = r8_blob_moments_in_bbox(&sq, w, w, h, 14, 10, 23, 19, 128);
+        assert_eq!(m_sq.area, 100);
+        assert_eq!(m_sq.cx_q4, 18 * 16 + 8); // 18.5
+        assert_eq!(m_sq.cy_q4, 14 * 16 + 8); // 14.5
+        assert_eq!(m_sq.mu20, m_sq.mu02);
+        assert_eq!(m_sq.mu11, 0);
+        assert_eq!(m_sq.elongation_q8, 256);
+
+        // 3. Horizontal 24x4 bar -> angle == 0 deg, strong elongation (> 4x -> > 1024 Q8).
+        let mut hbar = vec![0u8; w * h];
+        for y in 20..24 {
+            for x in 10..34 {
+                hbar[y * w + x] = 255;
+            }
+        }
+        let m_h = r8_blob_moments_in_bbox(&hbar, w, w, h, 10, 20, 33, 23, 128);
+        assert_eq!(m_h.area, 96);
+        assert_eq!(m_h.angle_cdeg, 0);
+        assert!(m_h.elongation_q8 > 1200, "elong={}", m_h.elongation_q8);
+
+        // 4. Vertical 4x24 bar -> angle == +-90 deg.
+        let mut vbar = vec![0u8; w * h];
+        for y in 10..34 {
+            for x in 20..24 {
+                vbar[y * w + x] = 255;
+            }
+        }
+        let m_v = r8_blob_moments_in_bbox(&vbar, w, w, h, 20, 10, 23, 33, 128);
+        assert_eq!(m_v.angle_cdeg.abs(), 9000);
+        assert_eq!(m_v.elongation_q8, m_h.elongation_q8);
+
+        // 5. +45 deg & -45 deg diagonal bars paired directly with r8_find_blobs.
+        let mut dpos = vec![0u8; w * h];
+        let mut dneg = vec![0u8; w * h];
+        for t in 0..20usize {
+            for o in 0..3usize {
+                dpos[(10 + t) * w + (10 + t + o)] = 255;
+                dneg[(10 + t) * w + (40 - t + o)] = 255;
+            }
+        }
+        let mut blobs = [Blob::default(); 4];
+        assert_eq!(
+            r8_find_blobs(&dpos, w, w, h, 128, 4, BlobConnectivity::Eight, &mut blobs),
+            1
+        );
+        let m_pos = r8_blob_moments_in_bbox(
+            &dpos,
+            w,
+            w,
+            h,
+            blobs[0].x0 as usize,
+            blobs[0].y0 as usize,
+            blobs[0].x1 as usize,
+            blobs[0].y1 as usize,
+            128,
+        );
+        assert!(
+            (m_pos.angle_cdeg - 4500).abs() <= 150,
+            "expected +45 deg, got {}",
+            m_pos.angle_cdeg
+        );
+        assert_eq!(
+            r8_find_blobs(&dneg, w, w, h, 128, 4, BlobConnectivity::Eight, &mut blobs),
+            1
+        );
+        let m_neg = r8_blob_moments_in_bbox(
+            &dneg,
+            w,
+            w,
+            h,
+            blobs[0].x0 as usize,
+            blobs[0].y0 as usize,
+            blobs[0].x1 as usize,
+            blobs[0].y1 as usize,
+            128,
+        );
+        assert!(
+            (m_neg.angle_cdeg + 4500).abs() <= 150,
+            "expected -45 deg, got {}",
+            m_neg.angle_cdeg
+        );
+    }
+
+    #[test]
+    fn draw_compass_heading_rgb565_wraparound_bug_clipping_and_canvas_parity() {
+        let (fb_w, fb_h) = (200usize, 50usize);
+        let stride = fb_w * 2;
+        let order = Rgb565Order::Le;
+        let sentinel = [0x5Au8, 0xA5u8];
+        let (rx, ry, rw, rh) = (10usize, 8usize, 180usize, 26usize);
+
+        for &(heading, bug) in &[
+            (35500u16, 1500u16),
+            (0, 34500),
+            (9000, 27000),
+            (22500, 21000),
+        ] {
+            let mut style = CompassHeadingStyle::default_for_order(order);
+            style.target_bug = Some((bug, order.rgb(248, 64, 64)));
+
+            let mut fb_free = vec![0u8; stride * fb_h];
+            for px in fb_free.as_chunks_mut::<2>().0 {
+                *px = sentinel;
+            }
+            let mut fb_canvas = fb_free.clone();
+
+            draw_compass_heading_rgb565(
+                &mut fb_free,
+                stride,
+                fb_w,
+                fb_h,
+                rx,
+                ry,
+                rw,
+                rh,
+                heading,
+                style,
+            );
+            {
+                let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                canvas.draw_compass_heading_rgb565(rx, ry, rw, rh, heading, style);
+            }
+            assert_eq!(fb_free, fb_canvas);
+
+            let bug_col = style.target_bug.unwrap().1;
+            let (mut has_tick, mut has_lbl, mut has_lub, mut has_bug) =
+                (false, false, false, false);
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let px = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                    let inside = x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+                    if !inside {
+                        assert_eq!(px, sentinel, "wrote outside rect at ({x},{y})");
+                    } else if px == style.tick_fg {
+                        has_tick = true;
+                    } else if px == style.label_fg {
+                        has_lbl = true;
+                    } else if px == style.lubber_fg {
+                        has_lub = true;
+                    } else if px == bug_col {
+                        has_bug = true;
+                    }
+                }
+            }
+            assert!(
+                has_tick && has_lbl && has_lub && has_bug,
+                "missing compass elements for heading={heading} bug={bug}: tick={has_tick} lbl={has_lbl} lub={has_lub} bug={has_bug}"
             );
         }
     }
