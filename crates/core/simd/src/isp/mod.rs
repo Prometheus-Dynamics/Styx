@@ -19,7 +19,9 @@ pub mod poly;
 pub mod scalar;
 
 pub use crate::mcu::{
-    rgb565_be_to_r8_band, rgb565_be_to_r8_row, rgb565_le_to_r8_band, rgb565_le_to_r8_row,
+    rgb565_be_to_r8_band, rgb565_be_to_r8_row, rgb565_be_to_rgb888_band, rgb565_be_to_rgb888_row,
+    rgb565_le_to_r8_band, rgb565_le_to_r8_row, rgb565_le_to_rgb888_band, rgb565_le_to_rgb888_row,
+    rgb888_to_r8_band, rgb888_to_r8_row,
 };
 pub use ae_awb::{
     BayerStats, GammaCurve, GammaLut, Histogram256, LumaStats, MotionDiff, apply_luma_lut_r8_band,
@@ -45,10 +47,11 @@ pub use bayer8::{
     bayer8_quad_rgb565_be_band, bayer8_quad_rgb565_be_row, bayer8_quad_rgb565_be_wb_band,
     bayer8_quad_rgb565_be_wb_row, bayer8_quad_rgb565_le_band, bayer8_quad_rgb565_le_row,
     bayer8_quad_rgb565_le_wb_band, bayer8_quad_rgb565_le_wb_row, box2_downscale_band,
-    raw10_full_luma_band, raw10_full_luma_row, raw10_quad_luma_band, raw10_quad_luma_u8_row,
-    raw10_quad_rgb565_be_band, raw10_quad_rgb565_be_row, raw10_quad_rgb565_be_wb_band,
-    raw10_quad_rgb565_be_wb_row, raw10_quad_rgb565_le_band, raw10_quad_rgb565_le_row,
-    raw10_quad_rgb565_le_wb_band, raw10_quad_rgb565_le_wb_row, unpack_raw10_u8_row,
+    fill_bayer8_bars_band, fill_bayer8_bars_row, raw10_full_luma_band, raw10_full_luma_row,
+    raw10_quad_luma_band, raw10_quad_luma_u8_row, raw10_quad_rgb565_be_band,
+    raw10_quad_rgb565_be_row, raw10_quad_rgb565_be_wb_band, raw10_quad_rgb565_be_wb_row,
+    raw10_quad_rgb565_le_band, raw10_quad_rgb565_le_row, raw10_quad_rgb565_le_wb_band,
+    raw10_quad_rgb565_le_wb_row, unpack_raw10_u8_row,
 };
 
 pub use crate::{SimdBackend, X86FeatureSet, strongest_backend};

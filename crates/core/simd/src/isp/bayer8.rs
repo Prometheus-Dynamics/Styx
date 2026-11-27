@@ -2603,6 +2603,96 @@ pub fn raw10_quad_rgb565_be_wb_band(
     }
 }
 
+/// 8-bar full-range synthetic test pattern palette `[White, Yellow, Cyan, Green, Magenta, Red,
+/// Blue, Black]` used by [`fill_bayer8_bars_row`] / [`fill_bayer8_bars_band`].
+const BAYER8_BARS_RGB: [[u8; 3]; 8] = [
+    [255, 255, 255],
+    [255, 255, 0],
+    [0, 255, 255],
+    [0, 255, 0],
+    [255, 0, 255],
+    [255, 0, 0],
+    [0, 0, 255],
+    [0, 0, 0],
+];
+
+/// Returns `[even_col_sample, odd_col_sample]` for an `(r, g, b)` bar color on row `row_y` under
+/// CFA mosaic `pattern`.
+#[inline(always)]
+const fn cfa_row_pair(rgb: [u8; 3], pattern: CfaOrder, odd_row: bool) -> [u8; 2] {
+    let (r, g, b) = (rgb[0], rgb[1], rgb[2]);
+    match (pattern, odd_row) {
+        (CfaOrder::Rggb, false) | (CfaOrder::Gbrg, true) => [r, g],
+        (CfaOrder::Rggb, true) | (CfaOrder::Gbrg, false) => [g, b],
+        (CfaOrder::Bggr, false) | (CfaOrder::Grbg, true) => [b, g],
+        (CfaOrder::Bggr, true) | (CfaOrder::Grbg, false) => [g, r],
+    }
+}
+
+#[inline(always)]
+fn fill_bayer_span_swar(span: &mut [u8], even_odd: [u8; 2], start_odd: bool) {
+    let [a, b] = if start_odd {
+        [even_odd[1], even_odd[0]]
+    } else {
+        even_odd
+    };
+    let oct = [a, b, a, b, a, b, a, b];
+    let (octs, rest) = span.as_chunks_mut::<8>();
+    for d in octs {
+        *d = oct;
+    }
+    let quad = [a, b, a, b];
+    let (quads, tail) = rest.as_chunks_mut::<4>();
+    for d in quads {
+        *d = quad;
+    }
+    for (i, d) in tail.iter_mut().enumerate() {
+        *d = if (i & 1) == 0 { a } else { b };
+    }
+}
+
+/// Generates one synthetic 8-bar `RAW8` Bayer test-pattern row (`[White, Yellow, Cyan, Green,
+/// Magenta, Red, Blue, Black]`) for CFA mosaic `pattern` at frame row index `row_y`, using 32-bit
+/// / 64-bit SWAR pattern fills (zero division, zero floats, zero `unsafe`).
+pub fn fill_bayer8_bars_row(dst: &mut [u8], width: usize, pattern: CfaOrder, row_y: usize) {
+    if width == 0 {
+        return;
+    }
+    let dst = &mut dst[..width];
+    let odd_row = (row_y & 1) != 0;
+    for (bar, &rgb) in BAYER8_BARS_RGB.iter().enumerate() {
+        let x0 = (bar * width) >> 3;
+        let x1 = ((bar + 1) * width) >> 3;
+        if x0 < x1 {
+            let pair = cfa_row_pair(rgb, pattern, odd_row);
+            fill_bayer_span_swar(&mut dst[x0..x1], pair, (x0 & 1) != 0);
+        }
+    }
+}
+
+/// Row-band helper: generates a synthetic 8-bar `RAW8` Bayer test-pattern band (`[White, Yellow,
+/// Cyan, Green, Magenta, Red, Blue, Black]`) over frame rows `y_range` for any `CfaOrder`
+/// (`Rggb`, `Bggr`, `Grbg`, `Gbrg`), so any MCU or host can self-test ISP demosaic, AE/AWB, and
+/// gamma pipelines with zero external assets.
+///
+/// `dst_band` covers only rows `y_range` (row `y` written at `(y - y_range.start) * dst_stride`)
+/// with exact N-core split parity. Zero floats, zero division, zero `unsafe`, zero allocation.
+pub fn fill_bayer8_bars_band(
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    pattern: CfaOrder,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        fill_bayer8_bars_row(&mut dst_band[(y - start) * dst_stride..], width, pattern, y);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4387,5 +4477,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fill_bayer8_bars_demosaics_to_exact_8_colors_for_all_cfa_orders_and_splits() {
+        let w = 64usize;
+        let h = 16usize;
+        let raw_s = w + 4;
+        let dst_w = w / 2;
+        let dst_h = h / 2;
+        let rgb_s = dst_w * 2 + 4;
+
+        for pattern in PATTERNS {
+            let mut raw = vec![0xAAu8; raw_s * h];
+            fill_bayer8_bars_band(&mut raw, raw_s, w, pattern, 0..h);
+
+            // 3-way odd-boundary split parity.
+            let mut raw_sp = vec![0xAAu8; raw_s * h];
+            {
+                let (b0, rest) = raw_sp.split_at_mut(3 * raw_s);
+                let (b1, b2) = rest.split_at_mut(6 * raw_s);
+                fill_bayer8_bars_band(b0, raw_s, w, pattern, 0..3);
+                fill_bayer8_bars_band(b1, raw_s, w, pattern, 3..9);
+                fill_bayer8_bars_band(b2, raw_s, w, pattern, 9..h);
+            }
+            assert_eq!(raw_sp, raw, "split parity failed for {pattern:?}");
+
+            // Demosaic through bayer8_quad_rgb565_le_band: every bar (width 8 px raw = 4 px half)
+            // must demosaic to the EXACT expected primary/secondary RGB565 color!
+            let mut rgb = vec![0u8; rgb_s * dst_h];
+            bayer8_quad_rgb565_le_band(&raw, raw_s, &mut rgb, rgb_s, dst_w, pattern, 0..dst_h);
+            for y in 0..dst_h {
+                for (bar, &[r, g, b]) in BAYER8_BARS_RGB.iter().enumerate() {
+                    let want = pack_rgb565(r, g, b).to_le_bytes();
+                    for dx in 0..4 {
+                        let x = bar * 4 + dx;
+                        let off = y * rgb_s + x * 2;
+                        assert_eq!(
+                            [rgb[off], rgb[off + 1]],
+                            want,
+                            "bar {bar} mismatch for {pattern:?} at ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Odd/unaligned width safety (width=27 -> bars have odd start columns).
+        let mut odd_raw = vec![0u8; 27 * 4];
+        fill_bayer8_bars_band(&mut odd_raw, 27, 27, CfaOrder::Grbg, 0..4);
     }
 }
