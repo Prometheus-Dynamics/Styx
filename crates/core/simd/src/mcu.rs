@@ -2761,18 +2761,59 @@ const fn scale_u32_to_range(val: u32, min_val: u32, max_val: u32, max_out: u32) 
     num.saturating_mul(max_out) / den
 }
 
-/// Draws a framed scrolling telemetry sparkline chart `(x, y, w, h)` from a circular ring buffer
-/// of `u32` samples (`samples`, oldest sample at `head % samples.len()`, newest at
-/// `(head + samples.len() - 1) % samples.len()`).
+/// One scrolling data series for [`draw_multi_sparkline_rgb565`] (supports circular ring buffers
+/// via `head`, zero copy, zero allocation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparklineSeries<'a> {
+    pub samples: &'a [u32],
+    /// Index of the oldest sample in the ring buffer (`0` for chronological slices).
+    pub head: usize,
+    pub line: [u8; 2],
+    /// Optional area fill beneath this series (drawn before the reference line and all curve
+    /// strokes so overlaid series stay crisp and readable).
+    pub fill: Option<[u8; 2]>,
+}
+
+impl<'a> SparklineSeries<'a> {
+    #[inline(always)]
+    pub const fn new(samples: &'a [u32], head: usize, line: [u8; 2]) -> Self {
+        Self {
+            samples,
+            head,
+            line,
+            fill: None,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn with_fill(mut self, fill: [u8; 2]) -> Self {
+        self.fill = Some(fill);
+        self
+    }
+}
+
+/// Shared frame, background, and reference-line styling for [`draw_multi_sparkline_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultiSparklineStyle {
+    pub border: [u8; 2],
+    pub bg: [u8; 2],
+    /// Optional 4px dashed horizontal target-budget reference line at `(target_value, color)`.
+    pub reference: Option<(u32, [u8; 2])>,
+}
+
+/// Draws a framed scrolling telemetry sparkline chart `(x, y, w, h)` overlaying `N` series
+/// (`series`, each supporting an in-place circular ring buffer via `head`) on a shared `[min_val,
+/// max_val]` Y axis.
 ///
-/// - Pass `head = 0` for a chronological slice, or `head = ring_write_idx` for an in-place ring
-///   buffer with zero copying and zero heap allocation.
-/// - Renders 1px `style.border`, interior `style.bg`, optional area `style.fill` beneath the
-///   curve, optional 4px dashed horizontal target-budget `style.reference` line, and crisp
-///   pre-clipped `style.line` segments on top.
-/// - Pure `#![no_std]`, zero floats, zero 64-bit division, zero `unsafe`, zero allocation.
+/// Rendering layers (back to front):
+/// 1. 1px `style.border` and interior `style.bg`
+/// 2. Optional per-series area `fill`s in slice order
+/// 3. Optional 4px-on / 4px-off dashed horizontal `style.reference` line
+/// 4. Crisp pre-clipped per-series `line` traces in slice order
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero `unsafe`, zero allocation.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_sparkline_rgb565(
+pub fn draw_multi_sparkline_rgb565(
     dst: &mut [u8],
     stride: usize,
     fb_width: usize,
@@ -2781,11 +2822,10 @@ pub fn draw_sparkline_rgb565(
     y: usize,
     w: usize,
     h: usize,
-    samples: &[u32],
-    head: usize,
+    series: &[SparklineSeries<'_>],
     min_val: u32,
     max_val: u32,
-    style: SparklineStyle,
+    style: MultiSparklineStyle,
 ) {
     if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
         return;
@@ -2819,15 +2859,20 @@ pub fn draw_sparkline_rgb565(
         y_bot - scaled
     };
 
-    let n = samples.len();
-    let head_mod = if n > 0 { head % n } else { 0 };
-    let sample_at = |idx: usize| -> u32 {
-        let pos = head_mod + idx;
-        samples[if pos >= n { pos - n } else { pos }]
-    };
-
-    // 1. Optional area fill under the curve (drawn before dashed reference line and curve stroke).
-    if let Some(fill_col) = style.fill {
+    // 1. Optional area fills beneath curves (drawn before reference line and all curve strokes).
+    for s in series {
+        let Some(fill_col) = s.fill else {
+            continue;
+        };
+        let n = s.samples.len();
+        if n == 0 {
+            continue;
+        }
+        let head_mod = s.head % n;
+        let sample_at = |idx: usize| -> u32 {
+            let pos = head_mod + idx;
+            s.samples[if pos >= n { pos - n } else { pos }]
+        };
         if n == 1 {
             let py = sample_y(sample_at(0));
             draw_vline_rgb565(
@@ -2840,7 +2885,7 @@ pub fn draw_sparkline_rgb565(
                 y_bot - py + 1,
                 fill_col,
             );
-        } else if n >= 2 && iw >= 2 {
+        } else if iw >= 2 {
             let max_col = iw - 1;
             if n <= iw {
                 let mut prev_x = ix;
@@ -2913,7 +2958,7 @@ pub fn draw_sparkline_rgb565(
                     );
                 }
             }
-        } else if n >= 2 && iw == 1 {
+        } else {
             let cy = sample_y(sample_at(n - 1));
             draw_vline_rgb565(
                 dst,
@@ -2951,42 +2996,303 @@ pub fn draw_sparkline_rgb565(
         }
     }
 
-    // 3. Crisp sparkline curve stroke on top.
-    if n == 1 {
-        let py = sample_y(sample_at(0));
-        draw_hline_rgb565(dst, stride, fb_width, fb_height, ix, py, 1, style.line);
-    } else if n >= 2 && iw >= 2 {
-        let max_col = iw - 1;
-        if n <= iw {
-            let mut prev_x = ix as i32;
-            let mut prev_y = sample_y(sample_at(0)) as i32;
-            for i in 1..n {
-                let cur_x =
-                    (ix + (((i as u32) * (max_col as u32)) / ((n - 1) as u32)) as usize) as i32;
-                let cur_y = sample_y(sample_at(i)) as i32;
-                draw_line_rgb565(
-                    dst, stride, fb_width, fb_height, prev_x, prev_y, cur_x, cur_y, style.line,
-                );
-                prev_x = cur_x;
-                prev_y = cur_y;
+    // 3. Crisp sparkline curve strokes on top in series order.
+    for s in series {
+        let n = s.samples.len();
+        if n == 0 {
+            continue;
+        }
+        let head_mod = s.head % n;
+        let sample_at = |idx: usize| -> u32 {
+            let pos = head_mod + idx;
+            s.samples[if pos >= n { pos - n } else { pos }]
+        };
+        if n == 1 {
+            let py = sample_y(sample_at(0));
+            draw_hline_rgb565(dst, stride, fb_width, fb_height, ix, py, 1, s.line);
+        } else if iw >= 2 {
+            let max_col = iw - 1;
+            if n <= iw {
+                let mut prev_x = ix as i32;
+                let mut prev_y = sample_y(sample_at(0)) as i32;
+                for i in 1..n {
+                    let cur_x =
+                        (ix + (((i as u32) * (max_col as u32)) / ((n - 1) as u32)) as usize) as i32;
+                    let cur_y = sample_y(sample_at(i)) as i32;
+                    draw_line_rgb565(
+                        dst, stride, fb_width, fb_height, prev_x, prev_y, cur_x, cur_y, s.line,
+                    );
+                    prev_x = cur_x;
+                    prev_y = cur_y;
+                }
+            } else {
+                let mut prev_x = ix as i32;
+                let mut prev_y = sample_y(sample_at(0)) as i32;
+                for col in 1..iw {
+                    let idx = (((col as u32) * ((n - 1) as u32)) / (max_col as u32)) as usize;
+                    let cur_x = (ix + col) as i32;
+                    let cur_y = sample_y(sample_at(idx)) as i32;
+                    draw_line_rgb565(
+                        dst, stride, fb_width, fb_height, prev_x, prev_y, cur_x, cur_y, s.line,
+                    );
+                    prev_x = cur_x;
+                    prev_y = cur_y;
+                }
             }
         } else {
-            let mut prev_x = ix as i32;
-            let mut prev_y = sample_y(sample_at(0)) as i32;
-            for col in 1..iw {
-                let idx = (((col as u32) * ((n - 1) as u32)) / (max_col as u32)) as usize;
-                let cur_x = (ix + col) as i32;
-                let cur_y = sample_y(sample_at(idx)) as i32;
-                draw_line_rgb565(
-                    dst, stride, fb_width, fb_height, prev_x, prev_y, cur_x, cur_y, style.line,
+            let py = sample_y(sample_at(n - 1));
+            draw_hline_rgb565(dst, stride, fb_width, fb_height, ix, py, 1, s.line);
+        }
+    }
+}
+
+/// Draws a framed scrolling telemetry sparkline chart `(x, y, w, h)` from a circular ring buffer
+/// of `u32` samples (`samples`, oldest sample at `head % samples.len()`, newest at
+/// `(head + samples.len() - 1) % samples.len()`).
+///
+/// Delegates to [`draw_multi_sparkline_rgb565`] with a single series.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sparkline_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    samples: &[u32],
+    head: usize,
+    min_val: u32,
+    max_val: u32,
+    style: SparklineStyle,
+) {
+    let single = [SparklineSeries {
+        samples,
+        head,
+        line: style.line,
+        fill: style.fill,
+    }];
+    draw_multi_sparkline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        &single,
+        min_val,
+        max_val,
+        MultiSparklineStyle {
+            border: style.border,
+            bg: style.bg,
+            reference: style.reference,
+        },
+    );
+}
+
+/// Symmetric midpoint-circle horizontal inset for corner row `py in 0..r` of a rounded rectangle
+/// with corner radius `r >= 1`: pixel `(px, py)` is inside iff
+/// `(r - px)^2 + (r - py)^2 <= r^2 + r - 1` (algebraically symmetric in `px` and `py`, zero
+/// floats, zero divisions).
+#[inline(always)]
+const fn rounded_corner_inset(r: usize, py: usize) -> usize {
+    let r64 = r as u64;
+    let oy = (r - py) as u64;
+    let thresh = r64 * r64 + r64 - 1;
+    let dx = isqrt_u64_nodiv(thresh.saturating_sub(oy * oy)) as usize;
+    r.saturating_sub(dx)
+}
+
+/// Fills a rounded rectangle `(x, y, w, h)` with corner radius `radius` in an `RGB565`
+/// framebuffer using pure-integer symmetric midpoint corners and 32-bit SWAR horizontal spans
+/// (zero overdraw, zero floats, zero divisions, zero `unsafe`, zero allocation).
+///
+/// Automatically clamps `radius` to `min((w - 1) / 2, (h - 1) / 2)` and delegates `radius == 0`
+/// directly to [`fill_rect_rgb565`].
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rounded_rect_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    radius: usize,
+    color: [u8; 2],
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    let r = radius.min((w - 1) / 2).min((h - 1) / 2);
+    if r == 0 {
+        fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, w, h, color);
+        return;
+    }
+
+    // Top and bottom rounded corner rows (zero overdraw, symmetric).
+    for py in 0..r {
+        let inset = rounded_corner_inset(r, py);
+        let span = w - 2 * inset;
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x + inset,
+            y + py,
+            span,
+            color,
+        );
+        if let Some(bot_y) = y.checked_add(h - 1 - py) {
+            draw_hline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x + inset,
+                bot_y,
+                span,
+                color,
+            );
+        }
+    }
+
+    // Middle rectangular body in one SWAR rect fill.
+    let mid_h = h - 2 * r;
+    if mid_h > 0
+        && let Some(mid_y) = y.checked_add(r)
+    {
+        fill_rect_rgb565(dst, stride, fb_width, fb_height, x, mid_y, w, mid_h, color);
+    }
+}
+
+/// Draws a 1-pixel crisp rounded rectangle outline `(x, y, w, h)` with corner radius `radius` in
+/// an `RGB565` framebuffer, matching the exact outer boundary of [`fill_rounded_rect_rgb565`]
+/// with 4-way symmetry, gap-free corner arcs, and zero overdraw.
+///
+/// Pure integer (`isqrt_u64_nodiv`), zero floats, zero divisions, zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rounded_rect_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    radius: usize,
+    color: [u8; 2],
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    let r = radius.min((w - 1) / 2).min((h - 1) / 2);
+    if r == 0 {
+        draw_rect_outline_rgb565(dst, stride, fb_width, fb_height, x, y, w, h, 1, color);
+        return;
+    }
+
+    // Top and bottom horizontal straight bars (`py == 0`).
+    let mut prev_inset = rounded_corner_inset(r, 0);
+    let top_span = w - 2 * prev_inset;
+    draw_hline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x + prev_inset,
+        y,
+        top_span,
+        color,
+    );
+    if let Some(bot_y) = y.checked_add(h - 1) {
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x + prev_inset,
+            bot_y,
+            top_span,
+            color,
+        );
+    }
+
+    // Corner arc rows `py in 1..r` (4-way symmetric, 8-connected step spans, zero overdraw).
+    for py in 1..r {
+        let cur = rounded_corner_inset(r, py);
+        let span = prev_inset.saturating_sub(cur).max(1);
+        let left_end = cur + span;
+        let right_start = (w - cur - span).max(left_end);
+        let right_span = (w - cur).saturating_sub(right_start);
+
+        let top_y = y + py;
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x + cur,
+            top_y,
+            span,
+            color,
+        );
+        if right_span > 0 {
+            draw_hline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x + right_start,
+                top_y,
+                right_span,
+                color,
+            );
+        }
+        if let Some(bot_y) = y.checked_add(h - 1 - py) {
+            draw_hline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x + cur,
+                bot_y,
+                span,
+                color,
+            );
+            if right_span > 0 {
+                draw_hline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    x + right_start,
+                    bot_y,
+                    right_span,
+                    color,
                 );
-                prev_x = cur_x;
-                prev_y = cur_y;
             }
         }
-    } else if n >= 2 && iw == 1 {
-        let py = sample_y(sample_at(n - 1));
-        draw_hline_rgb565(dst, stride, fb_width, fb_height, ix, py, 1, style.line);
+        prev_inset = cur;
+    }
+
+    // Left and right vertical straight edges for middle rows `y + r .. y + h - r`.
+    let mid_h = h - 2 * r;
+    if mid_h > 0
+        && let Some(mid_y) = y.checked_add(r)
+    {
+        draw_vline_rgb565(dst, stride, fb_width, fb_height, x, mid_y, mid_h, color);
+        if let Some(right_x) = x.checked_add(w - 1) {
+            draw_vline_rgb565(
+                dst, stride, fb_width, fb_height, right_x, mid_y, mid_h, color,
+            );
+        }
     }
 }
 
@@ -5140,6 +5446,83 @@ impl<'a> Rgb565Canvas<'a> {
             buckets,
             max_value,
             style,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn multi_sparkline(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        series: &[SparklineSeries<'_>],
+        min_val: u32,
+        max_val: u32,
+        style: MultiSparklineStyle,
+    ) {
+        draw_multi_sparkline_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            series,
+            min_val,
+            max_val,
+            style,
+        );
+    }
+
+    #[inline(always)]
+    pub fn fill_rounded_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        radius: usize,
+        color: [u8; 2],
+    ) {
+        fill_rounded_rect_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn rounded_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        radius: usize,
+        color: [u8; 2],
+    ) {
+        draw_rounded_rect_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            color,
         );
     }
 }
@@ -7338,5 +7721,192 @@ mod tests {
         // Empty & all-zero buckets fill interior with bg cleanly.
         draw_bar_chart_rgb565(&mut fb, stride, w, h, 70, 30, 20, 20, &[], 0, style);
         draw_bar_chart_rgb565(&mut fb, stride, w, h, 70, 30, 20, 20, &[0, 0, 0], 0, style);
+    }
+
+    #[test]
+    fn multi_sparkline_and_rounded_rect_match_invariants_and_canvas() {
+        let w = 96usize;
+        let h = 64usize;
+        let stride = w * 2 + 6;
+        let border = rgb565_le(200, 200, 210);
+        let bg = rgb565_le(16, 20, 28);
+        let cyan = rgb565_le(0, 224, 255);
+        let fill_c = rgb565_le(12, 48, 64);
+        let amber = rgb565_le(255, 180, 0);
+        let green = rgb565_le(32, 232, 96);
+
+        // 1. Multi-sparkline: 2 overlaid series with ring-buffer heads + fill + dashed ref line.
+        let s0 = [20u32, 40, 60, 80, 100, 60, 40, 20];
+        let s1 = [90u32, 70, 50, 30, 10, 30, 50, 70];
+        let series = [
+            SparklineSeries::new(&s0, 2, cyan).with_fill(fill_c),
+            SparklineSeries::new(&s1, 5, green),
+        ];
+        let mstyle = MultiSparklineStyle {
+            border,
+            bg,
+            reference: Some((50, amber)),
+        };
+
+        let mut fb_direct = vec![0x22u8; stride * h];
+        let mut fb_canvas = vec![0x22u8; stride * h];
+        draw_multi_sparkline_rgb565(
+            &mut fb_direct,
+            stride,
+            w,
+            h,
+            4,
+            4,
+            84,
+            42,
+            &series,
+            0,
+            100,
+            mstyle,
+        );
+        {
+            let mut c = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
+            c.multi_sparkline(4, 4, 84, 42, &series, 0, 100, mstyle);
+        }
+        assert_eq!(fb_direct, fb_canvas);
+
+        // Both series colors and the fill color must be present in the chart interior.
+        let mut count_cyan = 0usize;
+        let mut count_green = 0usize;
+        let mut count_fill = 0usize;
+        for y in 5..45 {
+            for x in 5..87 {
+                let o = y * stride + x * 2;
+                let px = [fb_direct[o], fb_direct[o + 1]];
+                if px == cyan {
+                    count_cyan += 1;
+                } else if px == green {
+                    count_green += 1;
+                } else if px == fill_c {
+                    count_fill += 1;
+                }
+            }
+        }
+        assert!(
+            count_cyan >= 60,
+            "expected series 0 line pixels, got {count_cyan}"
+        );
+        assert!(
+            count_green >= 60,
+            "expected series 1 line pixels, got {count_green}"
+        );
+        assert!(count_fill > 0, "expected area fill pixels under series 0");
+
+        // 2. Rounded rect fill + outline: 4-way symmetry, exact outer-boundary inclusion,
+        // radius == 0 parity with rect, clipping, and Rgb565Canvas parity.
+        for radius in [0usize, 1, 2, 3, 4, 6, 8, 12, 30] {
+            let rx = 7usize;
+            let ry = 5usize;
+            let rw = 37usize;
+            let rh = 27usize;
+            let mut fill_fb = vec![0x00u8; stride * h];
+            let mut out_fb = vec![0x00u8; stride * h];
+            fill_rounded_rect_rgb565(&mut fill_fb, stride, w, h, rx, ry, rw, rh, radius, cyan);
+            draw_rounded_rect_rgb565(&mut out_fb, stride, w, h, rx, ry, rw, rh, radius, border);
+
+            let get = |buf: &[u8], x: usize, y: usize| -> [u8; 2] {
+                let o = y * stride + x * 2;
+                [buf[o], buf[o + 1]]
+            };
+
+            if radius == 0 {
+                let mut ref_fill = vec![0x00u8; stride * h];
+                let mut ref_out = vec![0x00u8; stride * h];
+                fill_rect_rgb565(&mut ref_fill, stride, w, h, rx, ry, rw, rh, cyan);
+                draw_rect_outline_rgb565(&mut ref_out, stride, w, h, rx, ry, rw, rh, 1, border);
+                assert_eq!(fill_fb, ref_fill);
+                assert_eq!(out_fb, ref_out);
+            } else {
+                // Outer 4 corner pixels must be trimmed off.
+                assert_eq!(
+                    get(&fill_fb, rx, ry),
+                    [0, 0],
+                    "top-left corner not trimmed for r={radius}"
+                );
+                assert_eq!(get(&fill_fb, rx + rw - 1, ry), [0, 0]);
+                assert_eq!(get(&fill_fb, rx, ry + rh - 1), [0, 0]);
+                assert_eq!(get(&fill_fb, rx + rw - 1, ry + rh - 1), [0, 0]);
+            }
+
+            // Exact 4-way symmetry for both fill and outline, AND every outline pixel must lie
+            // strictly inside the filled shape and on its boundary (having >= 1 unfilled 4-neighbor).
+            let mut outline_count = 0usize;
+            for dy in 0..rh {
+                for dx in 0..rw {
+                    let x = rx + dx;
+                    let y = ry + dy;
+                    let mx = rx + rw - 1 - dx;
+                    let my = ry + rh - 1 - dy;
+                    let f = get(&fill_fb, x, y);
+                    assert_eq!(
+                        f,
+                        get(&fill_fb, mx, y),
+                        "fill H-sym failed r={radius} ({dx},{dy})"
+                    );
+                    assert_eq!(
+                        f,
+                        get(&fill_fb, x, my),
+                        "fill V-sym failed r={radius} ({dx},{dy})"
+                    );
+
+                    let o = get(&out_fb, x, y);
+                    assert_eq!(
+                        o,
+                        get(&out_fb, mx, y),
+                        "out H-sym failed r={radius} ({dx},{dy})"
+                    );
+                    assert_eq!(
+                        o,
+                        get(&out_fb, x, my),
+                        "out V-sym failed r={radius} ({dx},{dy})"
+                    );
+
+                    if o == border {
+                        outline_count += 1;
+                        assert_eq!(
+                            f, cyan,
+                            "outline pixel ({dx},{dy}) outside fill for r={radius}"
+                        );
+                        let is_boundary = dx == 0
+                            || dx + 1 == rw
+                            || dy == 0
+                            || dy + 1 == rh
+                            || get(&fill_fb, x - 1, y) != cyan
+                            || get(&fill_fb, x + 1, y) != cyan
+                            || get(&fill_fb, x, y - 1) != cyan
+                            || get(&fill_fb, x, y + 1) != cyan;
+                        assert!(
+                            is_boundary,
+                            "outline pixel ({dx},{dy}) is strictly interior for r={radius}"
+                        );
+                    }
+                }
+            }
+            assert!(outline_count >= 2 * (rw + rh - 2) / 2);
+
+            // Rgb565Canvas parity.
+            let mut c_fill = vec![0x00u8; stride * h];
+            let mut c_out = vec![0x00u8; stride * h];
+            {
+                let mut c1 = Rgb565Canvas::new(&mut c_fill, stride, w, h, Rgb565Order::Le);
+                c1.fill_rounded_rect(rx, ry, rw, rh, radius, cyan);
+                let mut c2 = Rgb565Canvas::new(&mut c_out, stride, w, h, Rgb565Order::Le);
+                c2.rounded_rect(rx, ry, rw, rh, radius, border);
+            }
+            assert_eq!(c_fill, fill_fb);
+            assert_eq!(c_out, out_fb);
+        }
+
+        // Edge clipping (partially off-screen & tiny sizes).
+        let mut clip_fb = vec![0x00u8; stride * h];
+        fill_rounded_rect_rgb565(&mut clip_fb, stride, w, h, w - 5, h - 5, 20, 20, 6, cyan);
+        draw_rounded_rect_rgb565(&mut clip_fb, stride, w, h, w - 5, h - 5, 20, 20, 6, border);
+        fill_rounded_rect_rgb565(&mut clip_fb, stride, w, h, 0, 0, 1, 1, 5, cyan);
+        draw_rounded_rect_rgb565(&mut clip_fb, stride, w, h, 0, 0, 1, 1, 5, border);
     }
 }
