@@ -21437,6 +21437,785 @@ pub fn draw_compass_heading_rgb565(
     );
 }
 
+/// Byte packing order of 4:2:2 interleaved YUV camera streams (`YUYV` vs `UYVY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Yuv422Order {
+    /// `[Y0, U, Y1, V]` (`FourCc::YUYV`).
+    Yuyv,
+    /// `[U, Y0, V, Y1]` (`FourCc::UYVY`).
+    Uyvy,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn yuyv_to_r8_band_impl<const UYVY: bool>(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 YUV422->R8 extraction"
+    );
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let out_words = width / 4;
+    let in_words = width / 2;
+    assert!(
+        src_stride_u32 >= in_words && dst_stride_u32 >= out_words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride_u32 + in_words
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + out_words,
+        "buffer lengths too small for y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let srow = &src[y * src_stride_u32..y * src_stride_u32 + in_words];
+        let drow = &mut dst_band
+            [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + out_words];
+        for (wx, d) in drow.iter_mut().enumerate() {
+            let w0 = srow[wx * 2];
+            let w1 = srow[wx * 2 + 1];
+            *d = if UYVY {
+                ((w0 >> 8) & 0x0000_00FF)
+                    | ((w0 >> 16) & 0x0000_FF00)
+                    | ((w1 & 0x0000_FF00) << 8)
+                    | (w1 & 0xFF00_0000)
+            } else {
+                (w0 & 0x0000_00FF)
+                    | ((w0 >> 8) & 0x0000_FF00)
+                    | ((w1 & 0x0000_00FF) << 16)
+                    | ((w1 << 8) & 0xFF00_0000)
+            };
+        }
+    }
+}
+
+/// Aligned-`u32` `sb = 0` 4px-SWAR `YUV422` (`Yuyv` or `Uyvy`) → `R8` luma extractor over rows
+/// `y_range`, with **exact N-core band split parity**.
+///
+/// Reads 2 aligned `u32` words (4 interleaved YUV pixels) and writes 1 aligned `u32` (4 packed
+/// luma bytes, `sb = 0` on RV32). `width` must be a multiple of 4. Matches [`yuyv_to_luma_band`] /
+/// [`uyvy_to_luma_band`] bit-for-bit.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_to_r8_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    order: Yuv422Order,
+    y_range: Range<usize>,
+) {
+    match order {
+        Yuv422Order::Yuyv => yuyv_to_r8_band_impl::<false>(
+            src,
+            src_stride_u32,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+        Yuv422Order::Uyvy => yuyv_to_r8_band_impl::<true>(
+            src,
+            src_stride_u32,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn yuyv_to_rgb565_band_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 1) == 0,
+        "width {width} must be even for aligned u32 YUV422->RGB565 conversion"
+    );
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let pairs = width / 2;
+    assert!(
+        src_stride_u32 >= pairs && dst_stride_u32 >= pairs,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than width/2 ({pairs})"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride_u32 + pairs
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + pairs,
+        "buffer lengths too small for y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let srow = &src[y * src_stride_u32..y * src_stride_u32 + pairs];
+        let drow =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + pairs];
+        for (d, &w) in drow.iter_mut().zip(srow) {
+            let (y0, u, y1, v) = if UYVY {
+                (
+                    ((w >> 8) & 0xFF) as u8,
+                    (w & 0xFF) as u8,
+                    (w >> 24) as u8,
+                    ((w >> 16) & 0xFF) as u8,
+                )
+            } else {
+                (
+                    (w & 0xFF) as u8,
+                    ((w >> 8) & 0xFF) as u8,
+                    ((w >> 16) & 0xFF) as u8,
+                    (w >> 24) as u8,
+                )
+            };
+            let (dr, dg, db) = bt601_chroma_deltas(u, v);
+            let p0 = bt601_rgb565_one(y0, dr, dg, db) as u32;
+            let p1 = bt601_rgb565_one(y1, dr, dg, db) as u32;
+            let pair_le = p0 | (p1 << 16);
+            *d = if BIG_ENDIAN {
+                swap_u16_pair(pair_le)
+            } else {
+                pair_le
+            };
+        }
+    }
+}
+
+/// Pure-integer aligned-`u32` `sb = 0` 2px-SWAR full-range BT.601 `YUV422` (`Yuyv` or `Uyvy`) →
+/// `RGB565` (LE or BE via [`Rgb565Order`]) over rows `y_range`, with **exact N-core band split
+/// parity**.
+///
+/// Reads 1 aligned `u32` (2 YUV422 pixels) and stores 1 aligned `u32` (2 packed RGB565 pixels,
+/// `sb = 0` on RV32). `width` must be even. Matches [`yuyv_to_rgb565_le_band`] /
+/// [`uyvy_to_rgb565_be_band`] bit-for-bit.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_to_rgb565_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    yuv_order: Yuv422Order,
+    rgb_order: Rgb565Order,
+    y_range: Range<usize>,
+) {
+    match (yuv_order, rgb_order) {
+        (Yuv422Order::Yuyv, Rgb565Order::Le) => yuyv_to_rgb565_band_impl::<false, false>(
+            src,
+            src_stride_u32,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+        (Yuv422Order::Yuyv, Rgb565Order::Be) => yuyv_to_rgb565_band_impl::<false, true>(
+            src,
+            src_stride_u32,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+        (Yuv422Order::Uyvy, Rgb565Order::Le) => yuyv_to_rgb565_band_impl::<true, false>(
+            src,
+            src_stride_u32,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+        (Yuv422Order::Uyvy, Rgb565Order::Be) => yuyv_to_rgb565_band_impl::<true, true>(
+            src,
+            src_stride_u32,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn nv12_to_rgb565_band_u32_impl<const BIG_ENDIAN: bool>(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 1) == 0,
+        "width {width} must be even for aligned u32 NV12->RGB565 conversion"
+    );
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let pairs = width / 2;
+    assert!(
+        y_stride >= width && uv_stride >= width && dst_stride_u32 >= pairs,
+        "strides ({y_stride}, {uv_stride}, {dst_stride_u32}) too small for width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    let last_uv_row = (y_range.end - 1) >> 1;
+    assert!(
+        y_plane.len() >= (y_range.end - 1) * y_stride + width
+            && uv_plane.len() >= last_uv_row * uv_stride + width
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + pairs,
+        "buffer lengths too small for y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let yrow = &y_plane[y * y_stride..y * y_stride + width];
+        let uvrow = &uv_plane[(y >> 1) * uv_stride..(y >> 1) * uv_stride + width];
+        let drow =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + pairs];
+
+        let (y_pairs, _) = yrow.as_chunks::<2>();
+        let (uv_pairs, _) = uvrow.as_chunks::<2>();
+        for ((d, yp), uvp) in drow.iter_mut().zip(y_pairs).zip(uv_pairs) {
+            let (dr, dg, db) = bt601_chroma_deltas(uvp[0], uvp[1]);
+            let p0 = bt601_rgb565_one(yp[0], dr, dg, db) as u32;
+            let p1 = bt601_rgb565_one(yp[1], dr, dg, db) as u32;
+            let pair_le = p0 | (p1 << 16);
+            *d = if BIG_ENDIAN {
+                swap_u16_pair(pair_le)
+            } else {
+                pair_le
+            };
+        }
+    }
+}
+
+/// Pure-integer aligned-`u32` `sb = 0` 2px-SWAR full-range BT.601 `NV12` (`Y` plane + interleaved
+/// `UV` plane) → `RGB565` (LE or BE via [`Rgb565Order`]) over rows `y_range`, with **exact N-core
+/// band split parity** (including odd `y_range` boundaries).
+///
+/// Writes 1 aligned `u32` per 2 output pixels (`sb = 0` on RV32). `width` must be even. Matches
+/// [`nv12_to_rgb565_le_band`] / [`nv12_to_rgb565_be_band`] bit-for-bit.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn nv12_to_rgb565_band(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    rgb_order: Rgb565Order,
+    y_range: Range<usize>,
+) {
+    match rgb_order {
+        Rgb565Order::Le => nv12_to_rgb565_band_u32_impl::<false>(
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+        Rgb565Order::Be => nv12_to_rgb565_band_u32_impl::<true>(
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+    }
+}
+
+#[inline(always)]
+const fn unsharp_px(orig: u8, blur: u32, amt_q4: i32) -> u32 {
+    let o = orig as i32;
+    let diff = o - (blur as i32);
+    let sharp = o + ((diff * amt_q4) >> 4);
+    if sharp < 0 {
+        0
+    } else if sharp > 255 {
+        255
+    } else {
+        sharp as u32
+    }
+}
+
+/// Pure-integer Q4 3×3 unsharp mask (`clamp(orig + (((orig - blur3x3) * amount_q4) >> 4), 0, 255)`)
+/// over rows `y_range` with **`sb = 0` aligned-`u32` 4px-SWAR output stores**, clamped borders,
+/// and **exact N-core band split parity**.
+///
+/// Uses separable sliding-column `[1, 2, 1; 2, 4, 2; 1, 2, 1]` `(+ 8) >> 4` Gaussian blur in a
+/// single pass with zero intermediate blur buffer. `amount_q4` is in Q4 fixed point (`0` =
+/// identity, `16 == 1.0×`, `24 == 1.5×`, clamped to `<= 256`). `width` must be a multiple of 4.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_unsharp_mask_3x3_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    height: usize,
+    amount_q4: u16,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 unsharp mask output"
+    );
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let words = width / 4;
+    assert!(
+        src_stride >= width && dst_stride_u32 >= words,
+        "strides ({src_stride}, {dst_stride_u32}) too small for width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (height - 1) * src_stride + width
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
+        "buffer lengths too small for {width}x{height} y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    let last_y = height - 1;
+    let amt = amount_q4.min(256) as i32;
+
+    for y in y_range {
+        let y0 = y.saturating_sub(1);
+        let y2 = (y + 1).min(last_y);
+        let r0 = &src[y0 * src_stride..y0 * src_stride + width];
+        let r1 = &src[y * src_stride..y * src_stride + width];
+        let r2 = &src[y2 * src_stride..y2 * src_stride + width];
+        let out =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+
+        let mut v_prev = gauss3_col_v(r0[0], r1[0], r2[0]);
+        let mut v0 = v_prev;
+
+        for (wx, dst_word) in out.iter_mut().enumerate() {
+            let x = wx * 4;
+            let v1 = gauss3_col_v(r0[x + 1], r1[x + 1], r2[x + 1]);
+            let v2 = gauss3_col_v(r0[x + 2], r1[x + 2], r2[x + 2]);
+            let v3 = gauss3_col_v(r0[x + 3], r1[x + 3], r2[x + 3]);
+            let v4 = if x + 4 < width {
+                gauss3_col_v(r0[x + 4], r1[x + 4], r2[x + 4])
+            } else {
+                v3
+            };
+
+            let b0 = gauss3_horiz(v_prev, v0, v1);
+            let b1 = gauss3_horiz(v0, v1, v2);
+            let b2 = gauss3_horiz(v1, v2, v3);
+            let b3 = gauss3_horiz(v2, v3, v4);
+
+            let s0 = unsharp_px(r1[x], b0, amt);
+            let s1 = unsharp_px(r1[x + 1], b1, amt);
+            let s2 = unsharp_px(r1[x + 2], b2, amt);
+            let s3 = unsharp_px(r1[x + 3], b3, amt);
+            *dst_word = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+
+            v_prev = v3;
+            v0 = v4;
+        }
+    }
+}
+
+/// Fill orientation for [`draw_gauge_bar_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GaugeBarOrientation {
+    /// Fills left-to-right from `0` to `max_value`.
+    Horizontal,
+    /// Fills bottom-to-top from `0` to `max_value`.
+    Vertical,
+}
+
+/// Styling options for [`draw_gauge_bar_rgb565`] and [`Rgb565Canvas::draw_gauge_bar_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GaugeBarStyle {
+    /// Horizontal (left-to-right) or vertical (bottom-to-top) fill direction.
+    pub orientation: GaugeBarOrientation,
+    /// Track background fill color.
+    pub bg: [u8; 2],
+    /// Optional 1-px outer frame border color.
+    pub border: Option<[u8; 2]>,
+    /// Optional dim fill color for unlit segments (`segments > 0`).
+    pub empty_seg_fg: Option<[u8; 2]>,
+    /// Normal-zone active color (`val < warn_thresh`).
+    pub normal_fg: [u8; 2],
+    /// Warning-zone active color (`warn_thresh <= val < crit_thresh`).
+    pub warn_fg: [u8; 2],
+    /// Critical-zone active color (`val >= crit_thresh`).
+    pub crit_fg: [u8; 2],
+    /// Threshold switching from `normal_fg` to `warn_fg`.
+    pub warn_thresh: u32,
+    /// Threshold switching from `warn_fg` to `crit_fg`.
+    pub crit_thresh: u32,
+    /// Number of discrete LED/VU segments (`0` = smooth continuous bar, `1..=64` = segmented).
+    pub segments: u8,
+    /// Pixel gap between adjacent segments when `segments > 0`.
+    pub seg_gap: usize,
+    /// Optional tick mark divisions (`(divisions, color)`, drawing ticks at `k / divisions` for
+    /// `k in 1..divisions`).
+    pub ticks: Option<(u8, [u8; 2])>,
+    /// When `true`, each lit segment/band takes its own position's zone color (VU-meter style);
+    /// when `false`, the entire lit bar takes the current value's zone color.
+    pub per_zone_color: bool,
+}
+
+impl GaugeBarStyle {
+    /// High-contrast dark emerald/amber/red segmented horizontal default style for `order`
+    /// (`warn = 70`, `crit = 90` for a `0..=100` percentage meter).
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order, orientation: GaugeBarOrientation) -> Self {
+        Self {
+            orientation,
+            bg: order.rgb(14, 20, 28),
+            border: Some(order.rgb(72, 96, 118)),
+            empty_seg_fg: Some(order.rgb(26, 36, 48)),
+            normal_fg: order.rgb(44, 216, 120),
+            warn_fg: order.rgb(252, 192, 32),
+            crit_fg: order.rgb(248, 64, 64),
+            warn_thresh: 70,
+            crit_thresh: 90,
+            segments: 10,
+            seg_gap: 1,
+            ticks: Some((4, order.rgb(120, 148, 172))),
+            per_zone_color: true,
+        }
+    }
+
+    #[inline(always)]
+    const fn zone_color(self, val: u32) -> [u8; 2] {
+        if val >= self.crit_thresh {
+            self.crit_fg
+        } else if val >= self.warn_thresh {
+            self.warn_fg
+        } else {
+            self.normal_fg
+        }
+    }
+}
+
+/// Pure-32-bit overflow-proof proportional scale `round(val * span / max_val)` clamped to `0..=span`.
+#[inline(always)]
+const fn scale_u32_to_span(mut val: u32, mut max_val: u32, span: usize) -> usize {
+    if max_val == 0 || span == 0 {
+        return 0;
+    }
+    if val >= max_val {
+        return span;
+    }
+    let sp = span as u32;
+    let limit = u32::MAX / sp;
+    while val > limit {
+        val >>= 1;
+        max_val >>= 1;
+    }
+    if max_val == 0 {
+        return span;
+    }
+    let px = (val * sp + (max_val >> 1)) / max_val;
+    if px as usize > span {
+        span
+    } else {
+        px as usize
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn fill_gauge_span_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    ix: usize,
+    iy: usize,
+    iw: usize,
+    ih: usize,
+    is_horiz: bool,
+    s0: usize,
+    s1: usize,
+    col: [u8; 2],
+) {
+    if s1 <= s0 {
+        return;
+    }
+    let len = s1 - s0;
+    if is_horiz {
+        fill_rect_rgb565(dst, stride, fb_width, fb_height, ix + s0, iy, len, ih, col);
+    } else {
+        let top_y = iy + ih - s1;
+        fill_rect_rgb565(dst, stride, fb_width, fb_height, ix, top_y, iw, len, col);
+    }
+}
+
+/// Renders a compact pure-integer horizontal or vertical telemetry gauge bar `(x, y, w, h)`
+/// (CPU%, battery%, thermal, FPS) with configurable normal/warn/crit threshold bands, discrete
+/// segmented or continuous fill modes, optional tick marks, strict rectangle clipping, and
+/// **`sb = 0` on RV32**.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_gauge_bar_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    value: u32,
+    max_value: u32,
+    style: GaugeBarStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+
+    // 1. Track background and optional 1-px frame border.
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, style.bg);
+    if let Some(bcol) = style.border {
+        draw_rect_outline_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, 1, bcol);
+    }
+
+    let pad = usize::from(style.border.is_some());
+    let ix = x + pad;
+    let iy = y + pad;
+    let iw = ww.saturating_sub(pad * 2);
+    let ih = wh.saturating_sub(pad * 2);
+    if iw == 0 || ih == 0 {
+        return;
+    }
+
+    let max_v = max_value.max(1);
+    let clamped_v = value.min(max_v);
+    let uniform_col = style.zone_color(clamped_v);
+
+    let is_horiz = matches!(style.orientation, GaugeBarOrientation::Horizontal);
+    let span = if is_horiz { iw } else { ih };
+
+    if style.segments > 0 {
+        // 2a. Discrete LED/VU segmented meter mode.
+        let n = (style.segments.min(64) as usize).min(span);
+        let lit_px = scale_u32_to_span(clamped_v, max_v, span);
+        for s in 0..n {
+            let p0 = (s * span) / n;
+            let p1 = ((s + 1) * span) / n;
+            let raw_len = p1.saturating_sub(p0);
+            if raw_len == 0 {
+                continue;
+            }
+            let seg_len = if style.seg_gap > 0 && raw_len > style.seg_gap && s + 1 < n {
+                raw_len - style.seg_gap
+            } else {
+                raw_len
+            };
+            let is_lit = clamped_v > 0 && p0 < lit_px;
+            if is_lit {
+                let col = if style.per_zone_color {
+                    let seg_hi_val =
+                        scale_u32_to_span((s + 1) as u32, n as u32, max_v as usize) as u32;
+                    style.zone_color(seg_hi_val)
+                } else {
+                    uniform_col
+                };
+                fill_gauge_span_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix,
+                    iy,
+                    iw,
+                    ih,
+                    is_horiz,
+                    p0,
+                    p0 + seg_len,
+                    col,
+                );
+            } else if let Some(ecol) = style.empty_seg_fg {
+                fill_gauge_span_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix,
+                    iy,
+                    iw,
+                    ih,
+                    is_horiz,
+                    p0,
+                    p0 + seg_len,
+                    ecol,
+                );
+            }
+        }
+    } else {
+        // 2b. Continuous proportional bar mode.
+        let fill_len = scale_u32_to_span(clamped_v, max_v, span);
+        if fill_len > 0 {
+            if style.per_zone_color {
+                let warn_px = scale_u32_to_span(style.warn_thresh.min(max_v), max_v, span);
+                let crit_px = scale_u32_to_span(
+                    style.crit_thresh.max(style.warn_thresh).min(max_v),
+                    max_v,
+                    span,
+                );
+                let n_end = fill_len.min(warn_px);
+                fill_gauge_span_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix,
+                    iy,
+                    iw,
+                    ih,
+                    is_horiz,
+                    0,
+                    n_end,
+                    style.normal_fg,
+                );
+                if fill_len > warn_px {
+                    let w_end = fill_len.min(crit_px);
+                    fill_gauge_span_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        ix,
+                        iy,
+                        iw,
+                        ih,
+                        is_horiz,
+                        warn_px,
+                        w_end,
+                        style.warn_fg,
+                    );
+                }
+                if fill_len > crit_px {
+                    fill_gauge_span_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        ix,
+                        iy,
+                        iw,
+                        ih,
+                        is_horiz,
+                        crit_px,
+                        fill_len,
+                        style.crit_fg,
+                    );
+                }
+            } else {
+                fill_gauge_span_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix,
+                    iy,
+                    iw,
+                    ih,
+                    is_horiz,
+                    0,
+                    fill_len,
+                    uniform_col,
+                );
+            }
+        }
+    }
+
+    // 3. Optional tick marks at `k / divisions` for `k in 1..divisions`.
+    if let Some((divs, tcol)) = style.ticks
+        && divs >= 2
+    {
+        let d = divs as usize;
+        for k in 1..d {
+            let pos = (k * span) / d;
+            if pos >= span {
+                continue;
+            }
+            if is_horiz {
+                let th = 3usize.min(ih);
+                draw_vline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix + pos,
+                    iy + ih - th,
+                    th,
+                    tcol,
+                );
+            } else {
+                let tw = 3usize.min(iw);
+                draw_hline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix + iw - tw,
+                    iy + ih - 1 - pos,
+                    tw,
+                    tcol,
+                );
+            }
+        }
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25164,6 +25943,35 @@ impl<'a> Rgb565Canvas<'a> {
             w,
             h,
             heading_cdeg,
+            style,
+        );
+    }
+
+    /// Renders a compact pure-integer horizontal or vertical telemetry gauge bar `(x, y, w, h)`
+    /// with configurable normal/warn/crit threshold bands, discrete segments or continuous fill,
+    /// and optional tick marks (`sb = 0` on RV32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_gauge_bar_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        value: u32,
+        max_value: u32,
+        style: GaugeBarStyle,
+    ) {
+        draw_gauge_bar_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            value,
+            max_value,
             style,
         );
     }
@@ -35025,6 +35833,361 @@ mod tests {
                 has_tick && has_lbl && has_lub && has_bug,
                 "missing compass elements for heading={heading} bug={bug}: tick={has_tick} lbl={has_lbl} lub={has_lub} bug={has_bug}"
             );
+        }
+    }
+
+    #[test]
+    fn yuv422_and_nv12_aligned_u32_bands_match_bt601_oracles_and_splits() {
+        // 1. yuyv_to_r8_band (YUYV & UYVY) vs byte-slice oracles + 3-band splits.
+        for &w in &[4usize, 8, 16, 44] {
+            let h = 13usize;
+            let in_words = w / 2;
+            let out_words = w / 4;
+            let s_in = in_words + 2;
+            let s_out = out_words + 1;
+            let mut src_u32 = vec![0u32; h * s_in];
+            let mut src_u8 = vec![0u8; h * w * 2];
+            let mut st = 0x1122_3344u32 ^ (w as u32);
+            for y in 0..h {
+                for i in 0..(w * 2) {
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    src_u8[y * w * 2 + i] = (st >> 24) as u8;
+                }
+                for wx in 0..in_words {
+                    let b = &src_u8[y * w * 2 + wx * 4..y * w * 2 + wx * 4 + 4];
+                    src_u32[y * s_in + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            for order in [Yuv422Order::Yuyv, Yuv422Order::Uyvy] {
+                let mut got = vec![0xDEAD_BEEFu32; h * s_out];
+                yuyv_to_r8_band(&src_u32, s_in, &mut got, s_out, w, order, 0..h);
+                let mut want = vec![0u8; h * w];
+                match order {
+                    Yuv422Order::Yuyv => yuyv_to_luma_band(&src_u8, w * 2, &mut want, w, w, 0..h),
+                    Yuv422Order::Uyvy => uyvy_to_luma_band(&src_u8, w * 2, &mut want, w, w, 0..h),
+                }
+                for y in 0..h {
+                    for wx in 0..out_words {
+                        let g = got[y * s_out + wx].to_le_bytes();
+                        assert_eq!(
+                            &g,
+                            &want[y * w + wx * 4..y * w + wx * 4 + 4],
+                            "r8 {order:?}"
+                        );
+                    }
+                }
+                let mut split = vec![0xDEAD_BEEFu32; h * s_out];
+                for band in [0..3, 3..9, 9..h] {
+                    yuyv_to_r8_band(
+                        &src_u32,
+                        s_in,
+                        &mut split[band.start * s_out..],
+                        s_out,
+                        w,
+                        order,
+                        band,
+                    );
+                }
+                assert_eq!(split, got);
+            }
+        }
+
+        // 2. yuyv_to_rgb565_band (all 4 YUV/RGB orders) & nv12_to_rgb565_band (LE/BE + odd splits).
+        for &w in &[2usize, 6, 16, 38] {
+            let h = 13usize;
+            let pairs = w / 2;
+            let s_in = pairs + 2;
+            let s_out = pairs + 3;
+            let mut src_u32 = vec![0u32; h * s_in];
+            let mut src_u8 = vec![0u8; h * w * 2];
+            let mut st = 0x5566_7788u32 ^ (w as u32);
+            for y in 0..h {
+                for i in 0..(w * 2) {
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    src_u8[y * w * 2 + i] = (st >> 24) as u8;
+                }
+                for wx in 0..pairs {
+                    let b = &src_u8[y * w * 2 + wx * 4..y * w * 2 + wx * 4 + 4];
+                    src_u32[y * s_in + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            for yuv_o in [Yuv422Order::Yuyv, Yuv422Order::Uyvy] {
+                for rgb_o in [Rgb565Order::Le, Rgb565Order::Be] {
+                    let mut got = vec![0xCAFE_BABEu32; h * s_out];
+                    yuyv_to_rgb565_band(&src_u32, s_in, &mut got, s_out, w, yuv_o, rgb_o, 0..h);
+                    let mut want = vec![0u8; h * w * 2];
+                    match (yuv_o, rgb_o) {
+                        (Yuv422Order::Yuyv, Rgb565Order::Le) => {
+                            yuyv_to_rgb565_le_band(&src_u8, w * 2, &mut want, w * 2, w, 0..h)
+                        }
+                        (Yuv422Order::Yuyv, Rgb565Order::Be) => {
+                            yuyv_to_rgb565_be_band(&src_u8, w * 2, &mut want, w * 2, w, 0..h)
+                        }
+                        (Yuv422Order::Uyvy, Rgb565Order::Le) => {
+                            uyvy_to_rgb565_le_band(&src_u8, w * 2, &mut want, w * 2, w, 0..h)
+                        }
+                        (Yuv422Order::Uyvy, Rgb565Order::Be) => {
+                            uyvy_to_rgb565_be_band(&src_u8, w * 2, &mut want, w * 2, w, 0..h)
+                        }
+                    }
+                    for y in 0..h {
+                        for wx in 0..pairs {
+                            let g = got[y * s_out + wx].to_le_bytes();
+                            assert_eq!(
+                                &g,
+                                &want[y * w * 2 + wx * 4..y * w * 2 + wx * 4 + 4],
+                                "yuv422->rgb565 {yuv_o:?} {rgb_o:?}"
+                            );
+                        }
+                    }
+                    let mut split = vec![0xCAFE_BABEu32; h * s_out];
+                    for band in [0..3, 3..9, 9..h] {
+                        yuyv_to_rgb565_band(
+                            &src_u32,
+                            s_in,
+                            &mut split[band.start * s_out..],
+                            s_out,
+                            w,
+                            yuv_o,
+                            rgb_o,
+                            band,
+                        );
+                    }
+                    assert_eq!(split, got);
+                }
+            }
+
+            // NV12 plane buffers with padded strides + odd y_range splits.
+            let y_stride = w + 5;
+            let uv_stride = w + 4;
+            let uv_h = h.div_ceil(2);
+            let mut y_plane = vec![0u8; h * y_stride];
+            let mut uv_plane = vec![0u8; uv_h * uv_stride];
+            for p in &mut y_plane {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                *p = (st >> 24) as u8;
+            }
+            for p in &mut uv_plane {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                *p = (st >> 24) as u8;
+            }
+            for rgb_o in [Rgb565Order::Le, Rgb565Order::Be] {
+                let mut got = vec![0x9999_9999u32; h * s_out];
+                nv12_to_rgb565_band(
+                    &y_plane,
+                    y_stride,
+                    &uv_plane,
+                    uv_stride,
+                    &mut got,
+                    s_out,
+                    w,
+                    rgb_o,
+                    0..h,
+                );
+                let mut want = vec![0u8; h * w * 2];
+                match rgb_o {
+                    Rgb565Order::Le => nv12_to_rgb565_le_band(
+                        &y_plane,
+                        y_stride,
+                        &uv_plane,
+                        uv_stride,
+                        &mut want,
+                        w * 2,
+                        w,
+                        0..h,
+                    ),
+                    Rgb565Order::Be => nv12_to_rgb565_be_band(
+                        &y_plane,
+                        y_stride,
+                        &uv_plane,
+                        uv_stride,
+                        &mut want,
+                        w * 2,
+                        w,
+                        0..h,
+                    ),
+                }
+                for y in 0..h {
+                    for wx in 0..pairs {
+                        let g = got[y * s_out + wx].to_le_bytes();
+                        assert_eq!(
+                            &g,
+                            &want[y * w * 2 + wx * 4..y * w * 2 + wx * 4 + 4],
+                            "nv12 {rgb_o:?} w={w} y={y}"
+                        );
+                    }
+                }
+                let mut split = vec![0x9999_9999u32; h * s_out];
+                for band in [0..3, 3..8, 8..h] {
+                    nv12_to_rgb565_band(
+                        &y_plane,
+                        y_stride,
+                        &uv_plane,
+                        uv_stride,
+                        &mut split[band.start * s_out..],
+                        s_out,
+                        w,
+                        rgb_o,
+                        band,
+                    );
+                }
+                assert_eq!(split, got);
+            }
+        }
+    }
+
+    #[test]
+    fn r8_unsharp_mask_3x3_band_matches_oracle_boosts_edges_and_splits() {
+        for &w in &[4usize, 8, 16, 36] {
+            let h = 14usize;
+            let words = w / 4;
+            let src_stride = w + 3;
+            let dst_stride_u32 = words + 2;
+            let mut src = vec![0u8; h * src_stride];
+            let mut st = 0xABCD_EF01u32 ^ (w as u32);
+            for y in 0..h {
+                for x in 0..w {
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    src[y * src_stride + x] = (st >> 24) as u8;
+                }
+            }
+
+            let mut blur = vec![0u8; h * w];
+            gaussian_3x3_r8_band(&src, src_stride, w, h, &mut blur, w, 0..h);
+
+            for &amt in &[0u16, 8, 16, 32] {
+                let mut got = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+                r8_unsharp_mask_3x3_band(
+                    &src,
+                    src_stride,
+                    &mut got,
+                    dst_stride_u32,
+                    w,
+                    h,
+                    amt,
+                    0..h,
+                );
+                for y in 0..h {
+                    for x in 0..w {
+                        let o = src[y * src_stride + x] as i32;
+                        let b = blur[y * w + x] as i32;
+                        let want = (o + (((o - b) * (amt as i32)) >> 4)).clamp(0, 255) as u8;
+                        let got_px = got[y * dst_stride_u32 + (x / 4)].to_le_bytes()[x & 3];
+                        assert_eq!(got_px, want, "unsharp w={w} amt={amt} ({x},{y})");
+                        if amt == 0 {
+                            assert_eq!(got_px, src[y * src_stride + x]);
+                        }
+                    }
+                }
+
+                let mut split = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+                for band in [0..4, 4..9, 9..h] {
+                    r8_unsharp_mask_3x3_band(
+                        &src,
+                        src_stride,
+                        &mut split[band.start * dst_stride_u32..],
+                        dst_stride_u32,
+                        w,
+                        h,
+                        amt,
+                        band,
+                    );
+                }
+                assert_eq!(split, got);
+            }
+        }
+    }
+
+    #[test]
+    fn draw_gauge_bar_rgb565_horizontal_vertical_segmented_continuous_and_canvas_parity() {
+        let (fb_w, fb_h) = (160usize, 120usize);
+        let stride = fb_w * 2;
+        let order = Rgb565Order::Le;
+        let sentinel = [0x6Bu8, 0xB6u8];
+
+        for orientation in [
+            GaugeBarOrientation::Horizontal,
+            GaugeBarOrientation::Vertical,
+        ] {
+            let (rx, ry, rw, rh) = match orientation {
+                GaugeBarOrientation::Horizontal => (12usize, 16usize, 120usize, 18usize),
+                GaugeBarOrientation::Vertical => (16usize, 12usize, 18usize, 96usize),
+            };
+            for segments in [0u8, 10u8] {
+                let mut style = GaugeBarStyle::default_for_order(order, orientation);
+                style.segments = segments;
+                style.per_zone_color = true;
+
+                // High value (96/100) lights all 3 zones (normal, warn, crit) + ticks.
+                let mut fb_free = vec![0u8; stride * fb_h];
+                for px in fb_free.as_chunks_mut::<2>().0 {
+                    *px = sentinel;
+                }
+                let mut fb_canvas = fb_free.clone();
+                draw_gauge_bar_rgb565(
+                    &mut fb_free,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    96,
+                    100,
+                    style,
+                );
+                {
+                    let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                    canvas.draw_gauge_bar_rgb565(rx, ry, rw, rh, 96, 100, style);
+                }
+                assert_eq!(fb_free, fb_canvas);
+
+                let tick_col = style.ticks.unwrap().1;
+                let (mut has_n, mut has_w, mut has_c, mut has_t) = (false, false, false, false);
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let px = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                        let inside = x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+                        if !inside {
+                            assert_eq!(px, sentinel, "wrote outside rect at ({x},{y})");
+                        } else if px == style.normal_fg {
+                            has_n = true;
+                        } else if px == style.warn_fg {
+                            has_w = true;
+                        } else if px == style.crit_fg {
+                            has_c = true;
+                        } else if px == tick_col {
+                            has_t = true;
+                        }
+                    }
+                }
+                assert!(
+                    has_n && has_w && has_c && has_t,
+                    "missing gauge elements {orientation:?} seg={segments}: n={has_n} w={has_w} c={has_c} t={has_t}"
+                );
+
+                // Value 0 lights zero active segments (no normal/warn/crit pixels).
+                let mut fb_zero = vec![0u8; stride * fb_h];
+                draw_gauge_bar_rgb565(
+                    &mut fb_zero,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    0,
+                    100,
+                    style,
+                );
+                assert!(!fb_zero.as_chunks::<2>().0.contains(&style.normal_fg));
+                assert!(!fb_zero.as_chunks::<2>().0.contains(&style.warn_fg));
+                assert!(!fb_zero.as_chunks::<2>().0.contains(&style.crit_fg));
+            }
         }
     }
 }
