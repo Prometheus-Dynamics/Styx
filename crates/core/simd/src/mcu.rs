@@ -23038,6 +23038,753 @@ pub fn draw_mini_map_rgb565(
     }
 }
 
+/// Pure-32-bit exact Bresenham accumulator initialization at step `idx`: returns `(acc, err)`
+/// matching `idx` iterations of `acc += q; err += r; if err >= den { err -= den; acc += 1; }`,
+/// with zero `u64` math and zero overflow.
+#[inline(always)]
+const fn bresenham_init_u32(idx: u32, q: u32, r: u32, den: u32) -> (u32, u32) {
+    if idx == 0 || den == 0 {
+        return (0, 0);
+    }
+    if let Some(prod) = idx.checked_mul(r) {
+        let Some(extra) = prod.checked_div(den) else {
+            return (0, 0);
+        };
+        let rem = prod - extra * den;
+        (idx.wrapping_mul(q).wrapping_add(extra), rem)
+    } else {
+        let mut acc = 0u32;
+        let mut err = 0u32;
+        let mut i = 0u32;
+        while i < idx {
+            acc += q;
+            err += r;
+            if err >= den {
+                err -= den;
+                acc += 1;
+            }
+            i += 1;
+        }
+        (acc, err)
+    }
+}
+
+/// Advances a pure-32-bit Bresenham `(acc, err)` accumulator by one step.
+#[inline(always)]
+const fn bresenham_step_u32(acc: u32, err: u32, q: u32, r: u32, den: u32) -> (u32, u32) {
+    let mut next_acc = acc + q;
+    let mut next_err = err + r;
+    if next_err >= den {
+        next_err -= den;
+        next_acc += 1;
+    }
+    (next_acc, next_err)
+}
+
+/// Pure-32-bit Q8×Q8 bilinear sample from two `R8` source rows at horizontal position `u_q8`.
+#[inline(always)]
+fn sample_bilinear_r8_q8(
+    row0: &[u8],
+    row1: &[u8],
+    last_sx: usize,
+    u_q8: u32,
+    iy: u32,
+    fy: u32,
+) -> u32 {
+    let x0 = (u_q8 >> 8) as usize;
+    let fx = u_q8 & 0xFF;
+    let ix = 256 - fx;
+    let x1 = if x0 < last_sx { x0 + 1 } else { last_sx };
+    let top = (row0[x0] as u32) * ix + (row0[x1] as u32) * fx;
+    let bot = (row1[x0] as u32) * ix + (row1[x1] as u32) * fx;
+    (top * iy + bot * fy + 32_768) >> 16
+}
+
+/// Pure-32-bit Q8 Bresenham fixed-point arbitrary-ratio `src_w × src_h` → `dst_w × dst_h` bilinear
+/// `R8` resizer over output rows `dst_y_range`, with **`sb = 0` aligned-`u32` stores** (4 pixels
+/// per `u32`) and **exact N-core band split parity**.
+///
+/// Maps corners exactly (`dx = 0 → sx = 0`, `dx = dst_w - 1 → sx = src_w - 1`) with zero
+/// per-pixel division, zero floats, zero 64-bit math, zero heap allocation, and zero `unsafe`.
+/// `dst_w` must be a multiple of 4.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_resize_bilinear_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (dst_w & 3) == 0,
+        "dst_w {dst_w} must be a multiple of 4 for aligned u32 R8 bilinear resize"
+    );
+    assert!(
+        dst_y_range.end <= dst_h,
+        "dst_y_range {:?} exceeds dst_h {dst_h}",
+        dst_y_range
+    );
+    if dst_w == 0 || dst_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_w > 0 && src_h > 0,
+        "src dimensions ({src_w}x{src_h}) must be non-zero"
+    );
+    let dst_words = dst_w / 4;
+    assert!(
+        src_stride >= src_w && dst_stride_u32 >= dst_words,
+        "strides ({src_stride}, {dst_stride_u32}) too small for ({src_w}, {dst_words})"
+    );
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        src.len() >= (src_h - 1) * src_stride + src_w
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
+        "buffer lengths too small for {src_w}x{src_h} -> {dst_w}x{dst_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    let last_sx = src_w - 1;
+    let last_sy = src_h - 1;
+
+    // Exact Q8 corner-aligned horizontal step: span_x / (dst_w - 1).
+    let span_x = (last_sx as u32) << 8;
+    let den_x = (dst_w - 1) as u32;
+    let q_x = span_x / den_x;
+    let r_x = span_x - q_x * den_x;
+
+    // Exact Q8 corner-aligned vertical step: span_y / (dst_h - 1).
+    let span_y = (last_sy as u32) << 8;
+    let den_y = (dst_h - 1) as u32;
+    let (q_y, r_y) = match span_y.checked_div(den_y) {
+        Some(q) => (q, span_y - q * den_y),
+        None => (0, 0),
+    };
+
+    let y_start = dst_y_range.start;
+    let (mut v_q8, mut err_y) = bresenham_init_u32(y_start as u32, q_y, r_y, den_y);
+
+    for y in y_range_bounds(dst_y_range) {
+        let y0 = (v_q8 >> 8) as usize;
+        let fy = v_q8 & 0xFF;
+        let iy = 256 - fy;
+        let y1 = if y0 < last_sy { y0 + 1 } else { last_sy };
+        let row0 = &src[y0 * src_stride..y0 * src_stride + src_w];
+        let row1 = &src[y1 * src_stride..y1 * src_stride + src_w];
+        let drow = &mut dst_band
+            [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + dst_words];
+
+        let mut u_q8 = 0u32;
+        let mut err_x = 0u32;
+        for d in drow.iter_mut() {
+            let p0 = sample_bilinear_r8_q8(row0, row1, last_sx, u_q8, iy, fy);
+            (u_q8, err_x) = bresenham_step_u32(u_q8, err_x, q_x, r_x, den_x);
+            let p1 = sample_bilinear_r8_q8(row0, row1, last_sx, u_q8, iy, fy);
+            (u_q8, err_x) = bresenham_step_u32(u_q8, err_x, q_x, r_x, den_x);
+            let p2 = sample_bilinear_r8_q8(row0, row1, last_sx, u_q8, iy, fy);
+            (u_q8, err_x) = bresenham_step_u32(u_q8, err_x, q_x, r_x, den_x);
+            let p3 = sample_bilinear_r8_q8(row0, row1, last_sx, u_q8, iy, fy);
+            (u_q8, err_x) = bresenham_step_u32(u_q8, err_x, q_x, r_x, den_x);
+            *d = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+        }
+
+        if den_y != 0 {
+            (v_q8, err_y) = bresenham_step_u32(v_q8, err_y, q_y, r_y, den_y);
+        }
+    }
+}
+
+#[inline(always)]
+fn y_range_bounds(r: Range<usize>) -> Range<usize> {
+    r
+}
+
+/// Pure-32-bit arbitrary-ratio `src_w × src_h` → `dst_w × dst_h` nearest-neighbor `RGB565` scaler
+/// over output rows `dst_y_range` with **2px-SWAR `sb = 0` aligned-`u32` stores** (endianness-
+/// agnostic) and **exact N-core band split parity**.
+///
+/// Maps output `(dx, dy)` to source `(floor(dx * src_w / dst_w), floor(dy * src_h / dst_h))` using
+/// pure-32-bit Bresenham stepping (zero per-pixel division) and fast word-wise row reuse when
+/// upscaling repeats a source row. Both `src_w` and `dst_w` must be even.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_resize_nearest_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (src_w & 1) == 0 && (dst_w & 1) == 0,
+        "src_w ({src_w}) and dst_w ({dst_w}) must be even for aligned u32 RGB565 resize"
+    );
+    assert!(
+        dst_y_range.end <= dst_h,
+        "dst_y_range {:?} exceeds dst_h {dst_h}",
+        dst_y_range
+    );
+    if dst_w == 0 || dst_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_w > 0 && src_h > 0,
+        "src dimensions ({src_w}x{src_h}) must be non-zero"
+    );
+    let src_words = src_w / 2;
+    let dst_words = dst_w / 2;
+    assert!(
+        src_stride_u32 >= src_words && dst_stride_u32 >= dst_words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for ({src_words}, {dst_words})"
+    );
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        src.len() >= (src_h - 1) * src_stride_u32 + src_words
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
+        "buffer lengths too small for {src_w}x{src_h} -> {dst_w}x{dst_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    let den_x = dst_w as u32;
+    let q_x = (src_w as u32) / den_x;
+    let r_x = (src_w as u32) - q_x * den_x;
+
+    let den_y = dst_h as u32;
+    let q_y = (src_h as u32) / den_y;
+    let r_y = (src_h as u32) - q_y * den_y;
+
+    let y_start = dst_y_range.start;
+    let (mut sy, mut err_y) = bresenham_init_u32(y_start as u32, q_y, r_y, den_y);
+    let mut has_prev = false;
+    let mut prev_sy = 0u32;
+
+    for y in dst_y_range {
+        let out_y = y - y_start;
+        if has_prev && sy == prev_sy {
+            let prev_off = (out_y - 1) * dst_stride_u32;
+            let cur_off = out_y * dst_stride_u32;
+            let (head, tail) = dst_band.split_at_mut(cur_off);
+            let prev_row = &head[prev_off..prev_off + dst_words];
+            let cur_row = &mut tail[..dst_words];
+            for (d, &p) in cur_row.iter_mut().zip(prev_row) {
+                *d = p;
+            }
+        } else {
+            let srow_off = (sy as usize) * src_stride_u32;
+            let srow = &src[srow_off..srow_off + src_words];
+            let drow = &mut dst_band[out_y * dst_stride_u32..out_y * dst_stride_u32 + dst_words];
+
+            let mut sx = 0u32;
+            let mut err_x = 0u32;
+            for d in drow.iter_mut() {
+                let i0 = sx as usize;
+                let p0 = (srow[i0 >> 1] >> ((i0 & 1) << 4)) & 0xFFFF;
+                (sx, err_x) = bresenham_step_u32(sx, err_x, q_x, r_x, den_x);
+                let i1 = sx as usize;
+                let p1 = (srow[i1 >> 1] >> ((i1 & 1) << 4)) & 0xFFFF;
+                (sx, err_x) = bresenham_step_u32(sx, err_x, q_x, r_x, den_x);
+                *d = p0 | (p1 << 16);
+            }
+            has_prev = true;
+            prev_sy = sy;
+        }
+        (sy, err_y) = bresenham_step_u32(sy, err_y, q_y, r_y, den_y);
+    }
+}
+
+/// Packs 4 grayscale bytes into one little-endian `u32` word.
+#[inline(always)]
+const fn pack4_r8_u32(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24)
+}
+
+/// General full-range (`0..=255`) 3×3 salt-and-pepper edge-preserving median filter on `R8` images
+/// over rows `y_range`, using a **branchless 10-comparator sliding-column sorting network**,
+/// **`sb = 0` aligned-`u32` output stores** (4 pixels per `u32`), and **exact N-core band split
+/// parity**.
+///
+/// Borders clamp to edge pixels, matching [`median_3x3_r8_band`] bit-for-bit. `width` must be a
+/// multiple of 4. Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero
+/// `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_median_3x3_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 R8 3x3 median"
+    );
+    assert!(
+        y_range.end <= height,
+        "y_range {:?} exceeds height {height}",
+        y_range
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let words = width / 4;
+    assert!(
+        src_stride >= width && dst_stride_u32 >= words,
+        "strides ({src_stride}, {dst_stride_u32}) too small for width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (height - 1) * src_stride + width
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
+        "buffer lengths too small for {width}x{height} y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    let last_y = height - 1;
+
+    for y in y_range {
+        let y0 = y.saturating_sub(1);
+        let y2 = if y < last_y { y + 1 } else { last_y };
+        let r0 = &src[y0 * src_stride..y0 * src_stride + width];
+        let r1 = &src[y * src_stride..y * src_stride + width];
+        let r2 = &src[y2 * src_stride..y2 * src_stride + width];
+        let drow =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+
+        let c0 = sort3_u8(r0[0], r1[0], r2[0]);
+        let c1 = sort3_u8(r0[1], r1[1], r2[1]);
+        let c2 = sort3_u8(r0[2], r1[2], r2[2]);
+        let c3 = sort3_u8(r0[3], r1[3], r2[3]);
+
+        if words == 1 {
+            let m0 = median_from_3_sorted_cols(c0, c0, c1);
+            let m1 = median_from_3_sorted_cols(c0, c1, c2);
+            let m2 = median_from_3_sorted_cols(c1, c2, c3);
+            let m3 = median_from_3_sorted_cols(c2, c3, c3);
+            drow[0] = pack4_r8_u32(m0, m1, m2, m3);
+            continue;
+        }
+
+        let c4 = sort3_u8(r0[4], r1[4], r2[4]);
+        let m0 = median_from_3_sorted_cols(c0, c0, c1);
+        let m1 = median_from_3_sorted_cols(c0, c1, c2);
+        let m2 = median_from_3_sorted_cols(c1, c2, c3);
+        let m3 = median_from_3_sorted_cols(c2, c3, c4);
+        drow[0] = pack4_r8_u32(m0, m1, m2, m3);
+
+        let mut prev0 = c3;
+        let mut prev1 = c4;
+        let mut w = 1usize;
+        while w + 1 < words {
+            let base = w * 4;
+            let n2 = sort3_u8(r0[base + 1], r1[base + 1], r2[base + 1]);
+            let n3 = sort3_u8(r0[base + 2], r1[base + 2], r2[base + 2]);
+            let n4 = sort3_u8(r0[base + 3], r1[base + 3], r2[base + 3]);
+            let n5 = sort3_u8(r0[base + 4], r1[base + 4], r2[base + 4]);
+            let o0 = median_from_3_sorted_cols(prev0, prev1, n2);
+            let o1 = median_from_3_sorted_cols(prev1, n2, n3);
+            let o2 = median_from_3_sorted_cols(n2, n3, n4);
+            let o3 = median_from_3_sorted_cols(n3, n4, n5);
+            drow[w] = pack4_r8_u32(o0, o1, o2, o3);
+            prev0 = n4;
+            prev1 = n5;
+            w += 1;
+        }
+
+        let last_base = width - 4;
+        let e2 = sort3_u8(r0[last_base + 1], r1[last_base + 1], r2[last_base + 1]);
+        let e3 = sort3_u8(r0[last_base + 2], r1[last_base + 2], r2[last_base + 2]);
+        let e4 = sort3_u8(r0[last_base + 3], r1[last_base + 3], r2[last_base + 3]);
+        let o0 = median_from_3_sorted_cols(prev0, prev1, e2);
+        let o1 = median_from_3_sorted_cols(prev1, e2, e3);
+        let o2 = median_from_3_sorted_cols(e2, e3, e4);
+        let o3 = median_from_3_sorted_cols(e3, e4, e4);
+        drow[words - 1] = pack4_r8_u32(o0, o1, o2, o3);
+    }
+}
+
+/// Styling configuration for the 1px-rounded dark-mode status pill badge
+/// ([`draw_status_pill_rgb565`] / [`Rgb565Canvas::draw_status_pill_rgb565`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusPillStyle {
+    /// Interior background fill color (`RGB565` in framebuffer byte order).
+    pub fill: [u8; 2],
+    /// Optional 1-px rounded outer border color.
+    pub border: Option<[u8; 2]>,
+    /// Foreground ASCII label text color.
+    pub fg: [u8; 2],
+    /// Integer bitmap font scale (`1` = 8×8 glyph cell, `2` = 16×16).
+    pub scale: usize,
+    /// Horizontal padding in pixels when `w == 0` (auto-size).
+    pub pad_x: usize,
+    /// Vertical padding in pixels when `h == 0` (auto-size).
+    pub pad_y: usize,
+}
+
+impl StatusPillStyle {
+    /// Neutral dark-slate status pill preset for `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            fill: order.rgb(20, 30, 42),
+            border: Some(order.rgb(84, 114, 140)),
+            fg: order.rgb(232, 240, 248),
+            scale: 1,
+            pad_x: 6,
+            pad_y: 3,
+        }
+    }
+
+    /// Dark-emerald `PASS` / `LOCK` status pill preset for `order`.
+    #[inline(always)]
+    pub const fn ok_for_order(order: Rgb565Order) -> Self {
+        Self {
+            fill: order.rgb(14, 46, 30),
+            border: Some(order.rgb(48, 212, 128)),
+            fg: order.rgb(180, 252, 212),
+            scale: 1,
+            pad_x: 6,
+            pad_y: 3,
+        }
+    }
+
+    /// Dark-amber warning status pill preset for `order`.
+    #[inline(always)]
+    pub const fn warn_for_order(order: Rgb565Order) -> Self {
+        Self {
+            fill: order.rgb(54, 38, 10),
+            border: Some(order.rgb(248, 188, 44)),
+            fg: order.rgb(252, 232, 168),
+            scale: 1,
+            pad_x: 6,
+            pad_y: 3,
+        }
+    }
+
+    /// Dark-crimson `LIVE` / alert status pill preset for `order`.
+    #[inline(always)]
+    pub const fn alert_for_order(order: Rgb565Order) -> Self {
+        Self {
+            fill: order.rgb(58, 16, 22),
+            border: Some(order.rgb(240, 68, 84)),
+            fg: order.rgb(252, 200, 208),
+            scale: 1,
+            pad_x: 6,
+            pad_y: 3,
+        }
+    }
+}
+
+/// Renders 8×8 bitmap ASCII text via horizontal-run [`fill_rect_rgb565`] calls (`sb = 0` on RV32)
+/// strictly clipped to `[clip_x0..clip_x1) × [clip_y0..clip_y1)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_text_clipped_sb0_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+    start_x: i32,
+    start_y: i32,
+    text: &str,
+    scale: usize,
+    fg: [u8; 2],
+) {
+    if text.is_empty() || scale == 0 || clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+        return;
+    }
+    let cell = (8usize.saturating_mul(scale)) as i32;
+    let mut cur_x = start_x;
+    let mut cur_y = start_y;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            cur_x = start_x;
+            cur_y = cur_y.saturating_add(cell);
+            if cur_y >= clip_y1 {
+                break;
+            }
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if cur_x < clip_x1
+            && cur_x.saturating_add(cell) > clip_x0
+            && cur_y.saturating_add(cell) > clip_y0
+        {
+            let code = if ch.is_ascii() { ch as u8 } else { 0x7F };
+            let glyph = glyph_8x8(code);
+            let mut gy = 0usize;
+            while gy < 8 {
+                let bits = glyph[gy];
+                if bits != 0 {
+                    let row_y0 = cur_y.saturating_add((gy * scale) as i32);
+                    let row_y1 = row_y0.saturating_add(scale as i32);
+                    let vis_y0 = if row_y0 > clip_y0 { row_y0 } else { clip_y0 };
+                    let vis_y1 = if row_y1 < clip_y1 { row_y1 } else { clip_y1 };
+                    if vis_y0 < vis_y1 {
+                        let mut bit = 0usize;
+                        while bit < 8 {
+                            if (bits & (0x80u8 >> bit)) != 0 {
+                                let run_start = bit;
+                                bit += 1;
+                                while bit < 8 && (bits & (0x80u8 >> bit)) != 0 {
+                                    bit += 1;
+                                }
+                                let px0 = cur_x.saturating_add((run_start * scale) as i32);
+                                let px1 = cur_x.saturating_add((bit * scale) as i32);
+                                let vx0 = if px0 > clip_x0 { px0 } else { clip_x0 };
+                                let vx1 = if px1 < clip_x1 { px1 } else { clip_x1 };
+                                if vx0 < vx1 {
+                                    fill_rect_rgb565(
+                                        dst,
+                                        stride,
+                                        fb_width,
+                                        fb_height,
+                                        vx0 as usize,
+                                        vis_y0 as usize,
+                                        (vx1 - vx0) as usize,
+                                        (vis_y1 - vis_y0) as usize,
+                                        fg,
+                                    );
+                                }
+                            } else {
+                                bit += 1;
+                            }
+                        }
+                    }
+                }
+                gy += 1;
+            }
+        }
+        cur_x = cur_x.saturating_add(cell);
+    }
+}
+
+/// Draws a crisp 1px-rounded dark-mode status pill `(x, y, w, h)` with interior fill, optional
+/// 1-px rounded border, and strictly clipped centered ASCII label (e.g. `"PASS"`, `"LOCK"`,
+/// `"LIVE"`).
+///
+/// Pass `w == 0` and/or `h == 0` to auto-size from `label` plus `style.pad_x`/`style.pad_y`, or
+/// pass explicit dimensions for a fixed-size badge. Returns the computed `(pill_w, pill_h)`.
+///
+/// The four outer corner pixels `(x, y)`, `(x + w - 1, y)`, `(x, y + h - 1)`, and
+/// `(x + w - 1, y + h - 1)` are left untouched for `pill_w >= 3 && pill_h >= 3`, and every draw
+/// call is strictly clipped to `(x, y, pill_w, pill_h)` and `(fb_width, fb_height)` with
+/// **`sb = 0` on RV32**. Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation,
+/// zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_status_pill_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    label: &str,
+    style: StatusPillStyle,
+) -> (usize, usize) {
+    let (tw, th) = measure_text_px(label, style.scale);
+    let pill_w = if w > 0 {
+        w
+    } else {
+        tw.saturating_add(style.pad_x.saturating_mul(2))
+    };
+    let pill_h = if h > 0 {
+        h
+    } else {
+        th.saturating_add(style.pad_y.saturating_mul(2))
+    };
+    if pill_w == 0 || pill_h == 0 || x >= fb_width || y >= fb_height {
+        return (pill_w, pill_h);
+    }
+
+    let x_end = x.saturating_add(pill_w).min(fb_width);
+    let y_end = y.saturating_add(pill_h).min(fb_height);
+
+    if pill_w >= 3 && pill_h >= 3 {
+        let top_span_x = x.saturating_add(1);
+        let top_span_end = x.saturating_add(pill_w - 1).min(x_end);
+        let top_span_len = top_span_end.saturating_sub(top_span_x);
+        let bot_y = y.saturating_add(pill_h - 1);
+
+        if let Some(bcol) = style.border {
+            // 1px-rounded outer border: top & bottom inset by 1 px, left & right on middle rows.
+            if top_span_len > 0 {
+                draw_hline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    top_span_x,
+                    y,
+                    top_span_len,
+                    bcol,
+                );
+                if bot_y < y_end {
+                    draw_hline_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        top_span_x,
+                        bot_y,
+                        top_span_len,
+                        bcol,
+                    );
+                }
+            }
+            let mid_y_start = y.saturating_add(1);
+            let mid_y_end = bot_y.min(y_end);
+            if mid_y_start < mid_y_end {
+                let mid_h = mid_y_end - mid_y_start;
+                if top_span_len > 0 {
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        top_span_x,
+                        mid_y_start,
+                        top_span_len,
+                        mid_h,
+                        style.fill,
+                    );
+                }
+                let right_x = x.saturating_add(pill_w - 1);
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    x,
+                    mid_y_start,
+                    1,
+                    mid_h,
+                    bcol,
+                );
+                if right_x < x_end {
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        right_x,
+                        mid_y_start,
+                        1,
+                        mid_h,
+                        bcol,
+                    );
+                }
+            }
+        } else {
+            // Borderless 1px-rounded solid pill.
+            if top_span_len > 0 {
+                draw_hline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    top_span_x,
+                    y,
+                    top_span_len,
+                    style.fill,
+                );
+                if bot_y < y_end {
+                    draw_hline_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        top_span_x,
+                        bot_y,
+                        top_span_len,
+                        style.fill,
+                    );
+                }
+            }
+            let mid_y_start = y.saturating_add(1);
+            let mid_y_end = bot_y.min(y_end);
+            if mid_y_start < mid_y_end {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    x,
+                    mid_y_start,
+                    x_end - x,
+                    mid_y_end - mid_y_start,
+                    style.fill,
+                );
+            }
+        }
+    } else {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x,
+            y,
+            x_end - x,
+            y_end - y,
+            style.fill,
+        );
+    }
+
+    if !label.is_empty() && style.scale > 0 {
+        let (clip_x0, clip_y0, clip_x1, clip_y1) =
+            if style.border.is_some() && pill_w >= 3 && pill_h >= 3 {
+                (
+                    x.saturating_add(1).min(x_end) as i32,
+                    y.saturating_add(1).min(y_end) as i32,
+                    x.saturating_add(pill_w - 1).min(x_end) as i32,
+                    y.saturating_add(pill_h - 1).min(y_end) as i32,
+                )
+            } else {
+                (x as i32, y as i32, x_end as i32, y_end as i32)
+            };
+        let tx = (x as i32).saturating_add(((pill_w as i32) - (tw as i32)) / 2);
+        let ty = (y as i32).saturating_add(((pill_h as i32) - (th as i32)) / 2);
+        draw_text_clipped_sb0_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            tx,
+            ty,
+            label,
+            style.scale,
+            style.fg,
+        );
+    }
+
+    (pill_w, pill_h)
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26831,6 +27578,33 @@ impl<'a> Rgb565Canvas<'a> {
             yaw_cdeg,
             style,
         );
+    }
+
+    /// Draws a crisp 1px-rounded dark-mode status pill `(x, y, w, h)` with interior fill, optional
+    /// 1-px rounded border, and strictly clipped centered ASCII label (`sb = 0` on RV32). Returns
+    /// the computed `(pill_w, pill_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_status_pill_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        label: &str,
+        style: StatusPillStyle,
+    ) -> (usize, usize) {
+        draw_status_pill_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            label,
+            style,
+        )
     }
 }
 
@@ -37378,6 +38152,366 @@ mod tests {
                     has_grid && has_lm && has_tr && has_rob && has_arr,
                     "missing mini-map elements y_up={y_up} yaw={yaw}: grid={has_grid} lm={has_lm} tr={has_tr} rob={has_rob} arr={has_arr}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn r8_resize_bilinear_band_matches_oracle_identity_constants_and_splits() {
+        // Test arbitrary downscale, upscale, identity, non-square aspect ratios, and TinyML sizes.
+        for &(sw, sh, dw, dh) in &[
+            (16usize, 12usize, 16usize, 12usize),
+            (160, 120, 96, 96),
+            (37, 29, 24, 19),
+            (13, 9, 28, 21),
+            (1, 1, 8, 5),
+            (19, 1, 12, 1),
+        ] {
+            let s_stride = sw + 5;
+            let d_words = dw / 4;
+            let d_stride = d_words + 2;
+            let mut src = vec![0xAAu8; sh * s_stride];
+            for y in 0..sh {
+                for x in 0..sw {
+                    src[y * s_stride + x] = ((x * 23 + y * 41 + ((x ^ y) * 7)) & 0xFF) as u8;
+                }
+            }
+
+            let mut dst = vec![0x5555_5555u32; dh * d_stride];
+            r8_resize_bilinear_band(&src, s_stride, sw, sh, &mut dst, d_stride, dw, dh, 0..dh);
+
+            // Exact reference oracle using u64 math.
+            for dy in 0..dh {
+                let v_q8: u64 = if dh > 1 {
+                    ((dy as u64) * (((sh - 1) as u64) << 8)) / ((dh - 1) as u64)
+                } else {
+                    0
+                };
+                let y0 = (v_q8 >> 8) as usize;
+                let fy = v_q8 & 0xFF;
+                let iy = 256 - fy;
+                let y1 = (y0 + 1).min(sh - 1);
+                for dx in 0..dw {
+                    let u_q8: u64 = ((dx as u64) * (((sw - 1) as u64) << 8)) / ((dw - 1) as u64);
+                    let x0 = (u_q8 >> 8) as usize;
+                    let fx = u_q8 & 0xFF;
+                    let ix = 256 - fx;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let top = (src[y0 * s_stride + x0] as u64) * ix
+                        + (src[y0 * s_stride + x1] as u64) * fx;
+                    let bot = (src[y1 * s_stride + x0] as u64) * ix
+                        + (src[y1 * s_stride + x1] as u64) * fx;
+                    let want = ((top * iy + bot * fy + 32_768) >> 16) as u8;
+                    let got = dst[dy * d_stride + (dx / 4)].to_le_bytes()[dx & 3];
+                    assert_eq!(
+                        got, want,
+                        "bilinear mismatch at ({dx},{dy}) for {sw}x{sh}->{dw}x{dh}"
+                    );
+                }
+                // Stride padding untouched.
+                for p in d_words..d_stride {
+                    assert_eq!(dst[dy * d_stride + p], 0x5555_5555);
+                }
+            }
+
+            // Identity must be bit-for-bit exact copy.
+            if sw == dw && sh == dh {
+                for y in 0..dh {
+                    for x in 0..dw {
+                        let got = dst[y * d_stride + (x / 4)].to_le_bytes()[x & 3];
+                        assert_eq!(got, src[y * s_stride + x]);
+                    }
+                }
+            }
+
+            // Exact N-core split parity across arbitrary bands.
+            for splits in [2usize, 3, 5] {
+                let mut sp = vec![0x5555_5555u32; dh * d_stride];
+                for k in 0..splits {
+                    let y0 = (k * dh) / splits;
+                    let y1 = ((k + 1) * dh) / splits;
+                    r8_resize_bilinear_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        &mut sp[y0 * d_stride..],
+                        d_stride,
+                        dw,
+                        dh,
+                        y0..y1,
+                    );
+                }
+                assert_eq!(sp, dst, "split={splits} mismatch for {sw}x{sh}->{dw}x{dh}");
+            }
+        }
+
+        // Constant image preservation across all 256 gray levels (sample).
+        for val in [0u8, 1, 73, 128, 254, 255] {
+            let src = vec![val; 23 * 17];
+            let mut dst = vec![0u32; (16 / 4) * 19];
+            r8_resize_bilinear_band(&src, 23, 23, 17, &mut dst, 4, 16, 19, 0..19);
+            let expected = u32::from_le_bytes([val, val, val, val]);
+            assert!(dst.iter().all(|&w| w == expected));
+        }
+    }
+
+    #[test]
+    fn rgb565_resize_nearest_band_matches_oracle_identity_upscale_downscale_and_splits() {
+        for &(sw, sh, dw, dh) in &[
+            (16usize, 12usize, 16usize, 12usize),
+            (160, 120, 240, 240),
+            (160, 120, 96, 96),
+            (30, 19, 22, 31),
+            (10, 7, 26, 23),
+            (2, 1, 8, 5),
+        ] {
+            let s_words = sw / 2;
+            let s_stride = s_words + 2;
+            let d_words = dw / 2;
+            let d_stride = d_words + 3;
+            let mut src = vec![0xAAAA_AAAAu32; sh * s_stride];
+            for y in 0..sh {
+                for wx in 0..s_words {
+                    let p0 = (((y * 97 + wx * 2 * 19 + 3) & 0xFFFF) as u32) & 0xFFFF;
+                    let p1 = (((y * 97 + (wx * 2 + 1) * 19 + 3) & 0xFFFF) as u32) & 0xFFFF;
+                    src[y * s_stride + wx] = p0 | (p1 << 16);
+                }
+            }
+
+            let mut dst = vec![0x5555_5555u32; dh * d_stride];
+            rgb565_resize_nearest_band(&src, s_stride, sw, sh, &mut dst, d_stride, dw, dh, 0..dh);
+
+            for dy in 0..dh {
+                let sy = (dy * sh) / dh;
+                for dx in 0..dw {
+                    let sx = (dx * sw) / dw;
+                    let want = ((src[sy * s_stride + (sx / 2)] >> ((sx & 1) * 16)) & 0xFFFF) as u16;
+                    let got = ((dst[dy * d_stride + (dx / 2)] >> ((dx & 1) * 16)) & 0xFFFF) as u16;
+                    assert_eq!(
+                        got, want,
+                        "rgb565 nearest mismatch at ({dx},{dy}) for {sw}x{sh}->{dw}x{dh}"
+                    );
+                }
+                for p in d_words..d_stride {
+                    assert_eq!(dst[dy * d_stride + p], 0x5555_5555);
+                }
+            }
+
+            // Exact N-core split parity.
+            for splits in [2usize, 3, 5] {
+                let mut sp = vec![0x5555_5555u32; dh * d_stride];
+                for k in 0..splits {
+                    let y0 = (k * dh) / splits;
+                    let y1 = ((k + 1) * dh) / splits;
+                    rgb565_resize_nearest_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        &mut sp[y0 * d_stride..],
+                        d_stride,
+                        dw,
+                        dh,
+                        y0..y1,
+                    );
+                }
+                assert_eq!(sp, dst, "split={splits} mismatch for {sw}x{sh}->{dw}x{dh}");
+            }
+        }
+    }
+
+    #[test]
+    fn r8_median_3x3_band_matches_sort9_oracle_removes_impulses_preserves_edges_and_splits() {
+        for &(w, h) in &[(4usize, 1usize), (4, 5), (8, 6), (20, 13), (36, 17)] {
+            let s_stride = w + 3;
+            let d_words = w / 4;
+            let d_stride = d_words + 2;
+            let mut src = vec![0xEEu8; h * s_stride];
+            let mut rng = 0x1234_5678u32;
+            for y in 0..h {
+                for x in 0..w {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    src[y * s_stride + x] = (rng & 0xFF) as u8;
+                }
+            }
+
+            let mut dst = vec![0x5555_5555u32; h * d_stride];
+            r8_median_3x3_band(&src, s_stride, &mut dst, d_stride, w, h, 0..h);
+
+            // Bit-for-bit oracle via explicit 9-element sort AND parity with median_3x3_r8_band.
+            let mut legacy = vec![0u8; h * w];
+            median_3x3_r8_band(&src, s_stride, w, h, &mut legacy, w, 0..h);
+            for y in 0..h {
+                for x in 0..w {
+                    let mut win = [0u8; 9];
+                    let mut k = 0;
+                    for dy in [-1i32, 0, 1] {
+                        let sy = (y as i32 + dy).clamp(0, (h - 1) as i32) as usize;
+                        for dx in [-1i32, 0, 1] {
+                            let sx = (x as i32 + dx).clamp(0, (w - 1) as i32) as usize;
+                            win[k] = src[sy * s_stride + sx];
+                            k += 1;
+                        }
+                    }
+                    win.sort_unstable();
+                    let want = win[4];
+                    let got = dst[y * d_stride + (x / 4)].to_le_bytes()[x & 3];
+                    assert_eq!(got, want, "median mismatch at ({x},{y}) for {w}x{h}");
+                    assert_eq!(got, legacy[y * w + x]);
+                }
+                for p in d_words..d_stride {
+                    assert_eq!(dst[y * d_stride + p], 0x5555_5555);
+                }
+            }
+
+            // Exact N-core split parity.
+            for splits in [2usize, 3, 4] {
+                let mut sp = vec![0x5555_5555u32; h * d_stride];
+                for k in 0..splits {
+                    let y0 = (k * h) / splits;
+                    let y1 = ((k + 1) * h) / splits;
+                    r8_median_3x3_band(
+                        &src,
+                        s_stride,
+                        &mut sp[y0 * d_stride..],
+                        d_stride,
+                        w,
+                        h,
+                        y0..y1,
+                    );
+                }
+                assert_eq!(sp, dst, "split={splits} mismatch for {w}x{h}");
+            }
+        }
+
+        // Sharp vertical step edge + isolated salt-and-pepper impulses: edge preserved, spikes gone.
+        let (w, h) = (16usize, 12usize);
+        let mut clean = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                clean[y * w + x] = if x < 8 { 20 } else { 220 };
+            }
+        }
+        let mut noisy = clean.clone();
+        noisy[3 * w + 3] = 255; // salt impulse in dark half
+        noisy[5 * w + 11] = 0; // pepper impulse in bright half
+        noisy[7 * w + 6] = 255; // salt near edge
+        noisy[7 * w + 10] = 0; // pepper near edge
+        let mut out = vec![0u32; (w / 4) * h];
+        r8_median_3x3_band(&noisy, w, &mut out, w / 4, w, h, 0..h);
+        for y in 0..h {
+            for x in 0..w {
+                let got = out[y * (w / 4) + (x / 4)].to_le_bytes()[x & 3];
+                assert_eq!(
+                    got,
+                    clean[y * w + x],
+                    "step edge / impulse denoise mismatch at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn draw_status_pill_rgb565_renders_1px_rounded_border_fill_text_clips_and_matches_canvas() {
+        let (fb_w, fb_h) = (160usize, 80usize);
+        let stride = fb_w * 2;
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let sentinel = order.rgb(120, 40, 200);
+            for style in [
+                StatusPillStyle::default_for_order(order),
+                StatusPillStyle::ok_for_order(order),
+                StatusPillStyle::warn_for_order(order),
+                StatusPillStyle::alert_for_order(order),
+            ] {
+                let mut fb_free = vec![0u8; fb_h * stride];
+                let mut fb_canvas = vec![0u8; fb_h * stride];
+                for chunk in fb_free.as_chunks_mut::<2>().0 {
+                    *chunk = sentinel;
+                }
+                fb_canvas.copy_from_slice(&fb_free);
+
+                // Auto-sized pill ("PASS" = 32x8 + 2*6 x 2*3 = 44x14).
+                let (px, py) = (12usize, 10usize);
+                let (pw, ph) = draw_status_pill_rgb565(
+                    &mut fb_free,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    px,
+                    py,
+                    0,
+                    0,
+                    "PASS",
+                    style,
+                );
+                assert_eq!((pw, ph), (44, 14));
+                let dims_canvas = {
+                    let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                    canvas.draw_status_pill_rgb565(px, py, 0, 0, "PASS", style)
+                };
+                assert_eq!(dims_canvas, (pw, ph));
+                assert_eq!(fb_free, fb_canvas);
+
+                // Verify 4 outer corners are untouched (1px rounded!), border, fill, and fg text.
+                let bcol = style.border.unwrap();
+                let (mut has_fill, mut has_border, mut has_fg) = (false, false, false);
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let p = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                        let in_rect = x >= px && x < px + pw && y >= py && y < py + ph;
+                        let is_corner =
+                            (x == px || x == px + pw - 1) && (y == py || y == py + ph - 1);
+                        if !in_rect || is_corner {
+                            assert_eq!(
+                                p, sentinel,
+                                "corner/outside pixel overwritten at ({x},{y})"
+                            );
+                        } else if p == style.fill {
+                            has_fill = true;
+                        } else if p == bcol {
+                            has_border = true;
+                        } else if p == style.fg {
+                            has_fg = true;
+                        } else {
+                            panic!("unexpected pixel {p:?} inside pill at ({x},{y})");
+                        }
+                    }
+                }
+                assert!(has_fill && has_border && has_fg);
+
+                // Strict clipping: long label inside tiny pill AND pill straddling right/bottom edge.
+                let mut fb_clip = vec![0u8; fb_h * stride];
+                for chunk in fb_clip.as_chunks_mut::<2>().0 {
+                    *chunk = sentinel;
+                }
+                let (cx, cy, cw, ch) = (140usize, 70usize, 32usize, 16usize);
+                draw_status_pill_rgb565(
+                    &mut fb_clip,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    "LONG_LABEL_CLIPPED",
+                    style,
+                );
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let p = [fb_clip[y * stride + x * 2], fb_clip[y * stride + x * 2 + 1]];
+                        let in_vis = x >= cx
+                            && x < (cx + cw).min(fb_w)
+                            && y >= cy
+                            && y < (cy + ch).min(fb_h);
+                        if !in_vis {
+                            assert_eq!(p, sentinel, "clipped pill leaked at ({x},{y})");
+                        }
+                    }
+                }
             }
         }
     }
