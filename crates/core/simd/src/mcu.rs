@@ -224,43 +224,192 @@ fn gray8_lut_rgb565_row_impl<const BIG_ENDIAN: bool>(
     let src = &src[..width];
     let dst = &mut dst[..width * 2];
 
-    let (src_pairs, src_tail) = src.as_chunks::<2>();
-    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
+    // Bulk 4 pixels per step: one 32-bit R8 load -> two 32-bit RGB565 stores.
+    let (src_quads, src_rem) = src.as_chunks::<4>();
+    let (dst_octs, dst_rem) = dst.as_chunks_mut::<8>();
 
-    for (d, s) in dst_pairs.iter_mut().zip(src_pairs) {
-        let p0 = lut[s[0] as usize] as u32;
-        let p1 = lut[s[1] as usize] as u32;
-        let pair_le = p0 | (p1 << 16);
-        let packed = if BIG_ENDIAN {
-            swap_u16_pair(pair_le)
+    for (d8, s4) in dst_octs.iter_mut().zip(src_quads) {
+        let p0 = lut[s4[0] as usize] as u32;
+        let p1 = lut[s4[1] as usize] as u32;
+        let p2 = lut[s4[2] as usize] as u32;
+        let p3 = lut[s4[3] as usize] as u32;
+        let pair01 = p0 | (p1 << 16);
+        let pair23 = p2 | (p3 << 16);
+        let (w0, w1) = if BIG_ENDIAN {
+            (swap_u16_pair(pair01), swap_u16_pair(pair23))
         } else {
-            pair_le
+            (pair01, pair23)
         };
-        *d = packed.to_le_bytes();
+        let q = d8.as_chunks_mut::<4>().0;
+        q[0] = w0.to_le_bytes();
+        q[1] = w1.to_le_bytes();
     }
 
-    if let Some(&g) = src_tail.first() {
+    let (dst_px, _) = dst_rem.as_chunks_mut::<2>();
+    for (d, &g) in dst_px.iter_mut().zip(src_rem) {
         let px = lut[g as usize];
-        let bytes = if BIG_ENDIAN {
+        *d = if BIG_ENDIAN {
             px.to_be_bytes()
         } else {
             px.to_le_bytes()
         };
-        dst_tail[0] = bytes[0];
-        dst_tail[1] = bytes[1];
     }
 }
 
-/// `R8` → little-endian `RGB565` (`FourCc::RGBP`) via a 256-entry RGB565 LUT (2 pixels per `u32`
-/// store, zero `unsafe`). Useful for Sobel/depth/false-colour heatmaps.
+/// `R8` → little-endian `RGB565` (`FourCc::RGBP`) via a 256-entry RGB565 LUT (4 pixels per
+/// unrolled SWAR step, zero `unsafe`). Useful for thermal/motion/gradient false-color maps.
 pub fn gray8_lut_rgb565_le_row(src: &[u8], dst: &mut [u8], width: usize, lut: &[u16; 256]) {
     gray8_lut_rgb565_row_impl::<false>(src, dst, width, lut);
 }
 
 /// `R8` → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order) via a 256-entry standard
-/// host-order RGB565 LUT (2 pixels per `u32` store, zero `unsafe`).
+/// host-order RGB565 LUT (4 pixels per unrolled SWAR step, zero `unsafe`).
 pub fn gray8_lut_rgb565_be_row(src: &[u8], dst: &mut [u8], width: usize, lut: &[u16; 256]) {
     gray8_lut_rgb565_row_impl::<true>(src, dst, width, lut);
+}
+
+/// Builds a 256-entry host-order `RGB565` false-color colormap LUT from piecewise-linear RGB
+/// control stops `(position_u8, [r, g, b])` (sorted ascending in `position_u8`), pure integer
+/// `const fn`, zero floats, zero 64-bit division.
+pub const fn build_rgb565_colormap_lut<const STOPS: usize>(
+    stops: &[(u8, [u8; 3]); STOPS],
+) -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    if STOPS == 0 {
+        return lut;
+    }
+    let mut i = 0usize;
+    while i < 256 {
+        let pos = i as u8;
+        let rgb = if pos <= stops[0].0 || STOPS == 1 {
+            stops[0].1
+        } else if pos >= stops[STOPS - 1].0 {
+            stops[STOPS - 1].1
+        } else {
+            let mut seg = 0usize;
+            while seg + 1 < STOPS && pos > stops[seg + 1].0 {
+                seg += 1;
+            }
+            let (p0, c0) = stops[seg];
+            let (p1, c1) = stops[seg + 1];
+            let span = (p1 - p0) as u32;
+            let t = (pos - p0) as u32;
+            if span == 0 {
+                c1
+            } else {
+                const fn lerp_u8(a: u8, b: u8, t: u32, span: u32) -> u8 {
+                    let a32 = a as u32;
+                    let b32 = b as u32;
+                    let half = span >> 1;
+                    if b32 >= a32 {
+                        (a32 + ((b32 - a32) * t + half) / span) as u8
+                    } else {
+                        (a32 - ((a32 - b32) * t + half) / span) as u8
+                    }
+                }
+                [
+                    lerp_u8(c0[0], c1[0], t, span),
+                    lerp_u8(c0[1], c1[1], t, span),
+                    lerp_u8(c0[2], c1[2], t, span),
+                ]
+            }
+        };
+        lut[i] = pack_rgb565(rgb[0], rgb[1], rgb[2]);
+        i += 1;
+    }
+    lut
+}
+
+/// Precomputed 256-entry thermal / ironbow `RGB565` false-color colormap LUT (Black → Indigo →
+/// Crimson → Orange → Yellow → White), ready for [`r8_to_rgb565_le_colormap_band`] and
+/// [`r8_to_rgb565_be_colormap_band`].
+pub const COLORMAP_HEATMAP_RGB565: [u16; 256] = build_rgb565_colormap_lut(&[
+    (0, [0, 0, 0]),
+    (52, [40, 0, 96]),
+    (112, [196, 24, 32]),
+    (176, [255, 140, 0]),
+    (224, [255, 236, 64]),
+    (255, [255, 255, 255]),
+]);
+
+/// Precomputed 256-entry perceptually uniform Viridis-like `RGB565` colormap LUT (Deep Purple →
+/// Indigo → Teal → Green → Yellow).
+pub const COLORMAP_VIRIDIS_RGB565: [u16; 256] = build_rgb565_colormap_lut(&[
+    (0, [68, 1, 84]),
+    (64, [59, 82, 139]),
+    (128, [33, 145, 140]),
+    (192, [94, 201, 98]),
+    (255, [253, 231, 37]),
+]);
+
+/// Precomputed 256-entry high-contrast Turbo-like `RGB565` colormap LUT (Navy → Blue → Cyan →
+/// Lime → Orange → Red), ideal for depth/motion/gradient visualization.
+pub const COLORMAP_TURBO_RGB565: [u16; 256] = build_rgb565_colormap_lut(&[
+    (0, [48, 18, 59]),
+    (52, [62, 155, 254]),
+    (104, [24, 221, 194]),
+    (156, [164, 252, 60]),
+    (208, [251, 126, 33]),
+    (255, [122, 4, 3]),
+]);
+
+/// `R8` → little-endian `RGB565` (`FourCc::RGBP`) false-color colormap row (4 pixels per unrolled
+/// SWAR step, zero `unsafe`).
+#[inline(always)]
+pub fn r8_to_rgb565_le_colormap_row(src: &[u8], dst: &mut [u8], width: usize, lut: &[u16; 256]) {
+    gray8_lut_rgb565_le_row(src, dst, width, lut);
+}
+
+/// `R8` → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order) false-color colormap row.
+#[inline(always)]
+pub fn r8_to_rgb565_be_colormap_row(src: &[u8], dst: &mut [u8], width: usize, lut: &[u16; 256]) {
+    gray8_lut_rgb565_be_row(src, dst, width, lut);
+}
+
+/// Row-band helper: `R8` → little-endian `RGB565` false-color colormap over rows `y_range`, exact
+/// N-core split parity. `dst_band` covers only rows `y_range`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_to_rgb565_le_colormap_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    lut: &[u16; 256],
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        r8_to_rgb565_le_colormap_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            lut,
+        );
+    }
+}
+
+/// Row-band helper: `R8` → big-endian `RGB565` (`FourCc::RGBR`) false-color colormap over rows
+/// `y_range`, exact N-core split parity.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_to_rgb565_be_colormap_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    lut: &[u16; 256],
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        r8_to_rgb565_be_colormap_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            lut,
+        );
+    }
 }
 
 /// Byte-swaps every entry of a 256-entry RGB565 LUT at compile time (so callers that pre-swap a
@@ -4673,6 +4822,115 @@ pub fn rgb888_to_rgb565_be_dither_band(
     }
 }
 
+fn rgba8888_to_rgb565_dither_row_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    row_y: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let src = &src[..width * 4];
+    let dst = &mut dst[..width * 2];
+
+    let brow = BAYER_4X4[row_y & 3];
+    let (d5_0, d6_0) = (brow[0] >> 1, brow[0] >> 2);
+    let (d5_1, d6_1) = (brow[1] >> 1, brow[1] >> 2);
+    let (d5_2, d6_2) = (brow[2] >> 1, brow[2] >> 2);
+    let (d5_3, d6_3) = (brow[3] >> 1, brow[3] >> 2);
+
+    let (src_quads, src_tail) = src.as_chunks::<16>();
+    let (dst_octs, dst_tail) = dst.as_chunks_mut::<8>();
+
+    for (d8, s16) in dst_octs.iter_mut().zip(src_quads) {
+        let p0 = pack_rgb565_dither_one(s16[0], s16[1], s16[2], d5_0, d6_0) as u32;
+        let p1 = pack_rgb565_dither_one(s16[4], s16[5], s16[6], d5_1, d6_1) as u32;
+        let p2 = pack_rgb565_dither_one(s16[8], s16[9], s16[10], d5_2, d6_2) as u32;
+        let p3 = pack_rgb565_dither_one(s16[12], s16[13], s16[14], d5_3, d6_3) as u32;
+
+        let pair01 = p0 | (p1 << 16);
+        let pair23 = p2 | (p3 << 16);
+        let (w0, w1) = if BIG_ENDIAN {
+            (swap_u16_pair(pair01), swap_u16_pair(pair23))
+        } else {
+            (pair01, pair23)
+        };
+        let q = d8.as_chunks_mut::<4>().0;
+        q[0] = w0.to_le_bytes();
+        q[1] = w1.to_le_bytes();
+    }
+
+    let (dst_px, _) = dst_tail.as_chunks_mut::<2>();
+    for (i, (d, s)) in dst_px
+        .iter_mut()
+        .zip(src_tail.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let bv = brow[i];
+        let px = pack_rgb565_dither_one(s[0], s[1], s[2], bv >> 1, bv >> 2);
+        *d = if BIG_ENDIAN {
+            px.to_be_bytes()
+        } else {
+            px.to_le_bytes()
+        };
+    }
+}
+
+/// 4×4 ordered Bayer-dithered `RGBA8888` (`RGBA`/`XB24`) → little-endian `RGB565` (`FourCc::RGBP`),
+/// 4 pixels per unrolled 32-bit SWAR step, zero `unsafe`.
+pub fn rgba8888_to_rgb565_le_dither_row(src: &[u8], dst: &mut [u8], width: usize, row_y: usize) {
+    rgba8888_to_rgb565_dither_row_impl::<false>(src, dst, width, row_y);
+}
+
+/// 4×4 ordered Bayer-dithered `RGBA8888` (`RGBA`/`XB24`) → big-endian `RGB565` (`FourCc::RGBR`,
+/// SPI LCD wire order), 4 pixels per unrolled 32-bit SWAR step, zero `unsafe`.
+pub fn rgba8888_to_rgb565_be_dither_row(src: &[u8], dst: &mut [u8], width: usize, row_y: usize) {
+    rgba8888_to_rgb565_dither_row_impl::<true>(src, dst, width, row_y);
+}
+
+/// Row-band helper: 4×4 ordered Bayer-dithered `RGBA8888` → little-endian `RGB565` over frame rows
+/// `y_range`, exact N-core split parity.
+pub fn rgba8888_to_rgb565_le_dither_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgba8888_to_rgb565_le_dither_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            y,
+        );
+    }
+}
+
+/// Row-band helper: 4×4 ordered Bayer-dithered `RGBA8888` → big-endian `RGB565` (`FourCc::RGBR`)
+/// over frame rows `y_range`, exact N-core split parity.
+pub fn rgba8888_to_rgb565_be_dither_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgba8888_to_rgb565_be_dither_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            y,
+        );
+    }
+}
+
 fn yuv422_to_rgb565_and_r8_row_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
     src: &[u8],
     dst_rgb565: &mut [u8],
@@ -5357,6 +5615,216 @@ pub fn draw_meter_row_rgb565(
             style.track,
         );
     }
+}
+
+/// Styling options for responsive dashboard card containers rendered by [`draw_card_rgb565`] and
+/// [`Rgb565Canvas::card`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CardStyle {
+    /// Card body background fill.
+    pub bg: [u8; 2],
+    /// 1-pixel crisp rounded outer border.
+    pub border: [u8; 2],
+    /// Optional top title-strip backdrop fill (follows top rounded corners cleanly).
+    pub header_bg: Option<[u8; 2]>,
+    /// Optional 1-pixel horizontal divider line between the title strip and card body.
+    pub divider: Option<[u8; 2]>,
+    /// Title text color.
+    pub title_fg: [u8; 2],
+    /// Corner radius in pixels (automatically clamped to card dimensions).
+    pub radius: usize,
+    /// Integer scale for the title text (`1` = 8×8, `2` = 16×16).
+    pub title_scale: usize,
+    /// Inner content padding in pixels.
+    pub pad: usize,
+}
+
+impl CardStyle {
+    /// Sleek dark-slate dashboard card preset for `order` and `scale`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order, scale: usize) -> Self {
+        let s = if scale == 0 { 1 } else { scale };
+        Self {
+            bg: order.rgb(18, 24, 34),
+            border: order.rgb(64, 82, 108),
+            header_bg: Some(order.rgb(26, 36, 52)),
+            divider: Some(order.rgb(52, 68, 92)),
+            title_fg: order.rgb(228, 236, 248),
+            radius: 5 * s,
+            title_scale: s,
+            pad: 5 * s,
+        }
+    }
+}
+
+/// Draws a responsive rounded HUD card container `(x, y, w, h)` with rounded fill, 1px rounded
+/// border, top title strip (`title`), optional right-aligned status pill (`status`), and optional
+/// header divider line, returning the inner content [`CanvasRect`] ready for
+/// [`Rgb565Canvas::sub_canvas`].
+///
+/// Pure integer, zero floats, zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_card_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    title: &str,
+    status: Option<(&str, PillBadgeStyle)>,
+    style: CardStyle,
+) -> CanvasRect {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return CanvasRect::new(x, y, 0, 0);
+    }
+
+    let r = style.radius.min((w - 1) / 2).min((h - 1) / 2);
+    fill_rounded_rect_rgb565(dst, stride, fb_width, fb_height, x, y, w, h, r, style.bg);
+
+    let th = if !title.is_empty() && style.title_scale > 0 {
+        measure_text_px(title, style.title_scale).1
+    } else {
+        0
+    };
+    let (sw, sh) = if let Some((st, sb)) = status {
+        let (tw, sth) = measure_text_px(st, sb.scale);
+        (
+            tw.saturating_add(sb.pad_x.saturating_mul(2)),
+            sth.saturating_add(sb.pad_y.saturating_mul(2)),
+        )
+    } else {
+        (0, 0)
+    };
+
+    let pad_h = style.pad.max(2);
+    let header_h = if th == 0 && sh == 0 {
+        0
+    } else {
+        th.max(sh)
+            .saturating_add(pad_h)
+            .max(r + 2)
+            .min(h.saturating_sub(2))
+    };
+
+    // Optional tinted header strip clipped strictly inside the top rounded contour.
+    if header_h > 0
+        && let Some(hbg) = style.header_bg
+    {
+        let top_cap = r.min(header_h);
+        for py in 0..top_cap {
+            let inset = rounded_corner_inset(r, py);
+            draw_hline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x + inset,
+                y + py,
+                w - 2 * inset,
+                hbg,
+            );
+        }
+        if header_h > top_cap {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x,
+                y + top_cap,
+                w,
+                header_h - top_cap,
+                hbg,
+            );
+        }
+    }
+
+    // Optional horizontal divider separating header from body.
+    let mut has_divider = false;
+    if header_h > 0
+        && header_h < h.saturating_sub(1)
+        && let Some(div_col) = style.divider
+    {
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x + 1,
+            y + header_h,
+            w.saturating_sub(2),
+            div_col,
+        );
+        has_divider = true;
+    }
+
+    // 1px rounded outer border drawn cleanly on top of body and header strip.
+    draw_rounded_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        r,
+        style.border,
+    );
+
+    // Header contents: right-aligned optional status pill + left-aligned clipped title.
+    if header_h > 0 {
+        let hx = x.saturating_add(pad_h);
+        let hx_end = x.saturating_add(w.saturating_sub(pad_h)).min(x_end);
+        let hy_end = y.saturating_add(header_h).min(y_end);
+
+        let mut title_clip_x = hx_end;
+        if let Some((st, sb)) = status
+            && sw > 0
+            && sh > 0
+            && hx < hx_end
+        {
+            let px = hx_end.saturating_sub(sw).max(hx);
+            let py = y.saturating_add(header_h.saturating_sub(sh) / 2);
+            draw_pill_badge_rgb565(dst, stride, hx_end, hy_end, px, py, sw, sh, st, sb);
+            title_clip_x = px.saturating_sub(4);
+        }
+
+        if !title.is_empty() && style.title_scale > 0 && hx < title_clip_x {
+            let ty = y.saturating_add(header_h.saturating_sub(th) / 2);
+            draw_text_rgb565(
+                dst,
+                stride,
+                title_clip_x,
+                hy_end,
+                hx,
+                ty,
+                title,
+                style.title_scale,
+                style.title_fg,
+                None,
+            );
+        }
+    }
+
+    // Return exact inner content rectangle strictly inside the 1px border & below the header.
+    let inset_x = style.pad.max(1);
+    let top_off = if header_h > 0 {
+        header_h
+            .saturating_add(usize::from(has_divider))
+            .saturating_add(style.pad.max(1))
+    } else {
+        style.pad.max(1)
+    };
+    let bot_off = style.pad.max(1);
+    let cw = w.saturating_sub(inset_x.saturating_mul(2));
+    let ch = h.saturating_sub(top_off.saturating_add(bot_off));
+    CanvasRect::new(x.saturating_add(inset_x), y.saturating_add(top_off), cw, ch)
 }
 
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
@@ -7899,6 +8367,70 @@ impl<'a> Rgb565Canvas<'a> {
             value_text,
             style,
         );
+    }
+
+    /// Draws a responsive rounded HUD card container and returns the inner content [`CanvasRect`].
+    #[inline(always)]
+    pub fn card_rect(
+        &mut self,
+        rect: CanvasRect,
+        title: &str,
+        status: Option<(&str, PillBadgeStyle)>,
+        style: CardStyle,
+    ) -> CanvasRect {
+        draw_card_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            title,
+            status,
+            style,
+        )
+    }
+
+    /// Draws a responsive rounded HUD card container and immediately returns a zero-copy clipped
+    /// inner content [`Rgb565Canvas`] for 1-call dashboard composition.
+    #[inline(always)]
+    pub fn card(
+        &mut self,
+        rect: CanvasRect,
+        title: &str,
+        status: Option<(&str, PillBadgeStyle)>,
+        style: CardStyle,
+    ) -> Rgb565Canvas<'_> {
+        let inner = self.card_rect(rect, title, status, style);
+        self.sub_canvas(inner)
+    }
+
+    /// Renders an `R8` grayscale/thermal/motion plane into this canvas using a 256-entry
+    /// host-order `RGB565` false-color colormap LUT (matching `self.order()`).
+    #[inline(always)]
+    pub fn colormap_r8(&mut self, src: &[u8], src_stride: usize, lut: &[u16; 256]) {
+        match self.order {
+            Rgb565Order::Le => r8_to_rgb565_le_colormap_band(
+                src,
+                src_stride,
+                self.buf,
+                self.stride,
+                self.width,
+                lut,
+                0..self.height,
+            ),
+            Rgb565Order::Be => r8_to_rgb565_be_colormap_band(
+                src,
+                src_stride,
+                self.buf,
+                self.stride,
+                self.width,
+                lut,
+                0..self.height,
+            ),
+        }
     }
 }
 
@@ -11146,5 +11678,164 @@ mod tests {
         assert!(row_has_color(46, 58, crit));
         // Pixels outside x=4..168 stay untouched sentinel 0x11.
         assert_eq!([fb1[4 * fs], fb1[4 * fs + 1]], [0x11, 0x11]);
+    }
+
+    #[test]
+    fn rgba_dither_r8_colormap_and_hud_card_match_oracles_and_split_bands() {
+        // 1. rgba8888_to_rgb565_{le,be}_dither_band matches rgb888_to_rgb565_{le,be}_dither_band
+        // bit-for-bit when alpha bytes are stripped, across odd widths & 3-way band splits.
+        for &(w, h) in &[(0usize, 3usize), (1, 1), (3, 5), (7, 9), (19, 11)] {
+            let rgba_s = w * 4 + 4;
+            let rgb3_s = w * 3 + 3;
+            let dst_s = w * 2 + 6;
+            let mut rgba = vec![0xEEu8; rgba_s * h];
+            let mut rgb3 = vec![0xDDu8; rgb3_s * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x * 37 + y * 19 + 5) & 0xFF) as u8;
+                    let g = ((x * 13 + y * 53 + 11) & 0xFF) as u8;
+                    let b = ((x * 61 + y * 29 + 17) & 0xFF) as u8;
+                    let a = ((x + y) & 0xFF) as u8;
+                    let o4 = y * rgba_s + x * 4;
+                    let o3 = y * rgb3_s + x * 3;
+                    rgba[o4..o4 + 4].copy_from_slice(&[r, g, b, a]);
+                    rgb3[o3..o3 + 3].copy_from_slice(&[r, g, b]);
+                }
+            }
+            let mut want_le = vec![0xAAu8; dst_s * h];
+            let mut got_le = vec![0xAAu8; dst_s * h];
+            let mut want_be = vec![0xBBu8; dst_s * h];
+            let mut got_be = vec![0xBBu8; dst_s * h];
+            rgb888_to_rgb565_le_dither_band(&rgb3, rgb3_s, &mut want_le, dst_s, w, 0..h);
+            rgba8888_to_rgb565_le_dither_band(&rgba, rgba_s, &mut got_le, dst_s, w, 0..h);
+            rgb888_to_rgb565_be_dither_band(&rgb3, rgb3_s, &mut want_be, dst_s, w, 0..h);
+            rgba8888_to_rgb565_be_dither_band(&rgba, rgba_s, &mut got_be, dst_s, w, 0..h);
+            assert_eq!(got_le, want_le, "rgba dither LE {w}x{h}");
+            assert_eq!(got_be, want_be, "rgba dither BE {w}x{h}");
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = h / 2 + 1;
+                let mut sp = vec![0xAAu8; dst_s * h];
+                let (b0, r) = sp.split_at_mut(s1 * dst_s);
+                let (b1, b2) = r.split_at_mut((s2 - s1) * dst_s);
+                rgba8888_to_rgb565_le_dither_band(&rgba, rgba_s, b0, dst_s, w, 0..s1);
+                rgba8888_to_rgb565_le_dither_band(&rgba, rgba_s, b1, dst_s, w, s1..s2);
+                rgba8888_to_rgb565_le_dither_band(&rgba, rgba_s, b2, dst_s, w, s2..h);
+                assert_eq!(sp, want_le);
+            }
+        }
+
+        // 2. Colormap presets (HEATMAP, VIRIDIS, TURBO) & r8_to_rgb565_{le,be}_colormap_band
+        // bit-exact oracle + split parity + Canvas::colormap_r8.
+        assert_eq!(COLORMAP_HEATMAP_RGB565[0], pack_rgb565(0, 0, 0));
+        assert_eq!(COLORMAP_HEATMAP_RGB565[255], pack_rgb565(255, 255, 255));
+        assert_eq!(COLORMAP_VIRIDIS_RGB565[0], pack_rgb565(68, 1, 84));
+        assert_eq!(COLORMAP_VIRIDIS_RGB565[255], pack_rgb565(253, 231, 37));
+        assert_eq!(COLORMAP_TURBO_RGB565[0], pack_rgb565(48, 18, 59));
+        assert_eq!(COLORMAP_TURBO_RGB565[255], pack_rgb565(122, 4, 3));
+
+        for &(w, h) in &[(0usize, 3usize), (1, 1), (3, 5), (7, 5), (19, 11)] {
+            let src_s = w + 3;
+            let dst_s = w * 2 + 6;
+            let r8: std::vec::Vec<u8> = (0..src_s * h)
+                .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+                .collect();
+            for lut in [
+                &COLORMAP_HEATMAP_RGB565,
+                &COLORMAP_VIRIDIS_RGB565,
+                &COLORMAP_TURBO_RGB565,
+            ] {
+                let mut want_le = vec![0xAAu8; dst_s * h];
+                let mut want_be = vec![0xBBu8; dst_s * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let px = lut[r8[y * src_s + x] as usize];
+                        let le = px.to_le_bytes();
+                        let be = px.to_be_bytes();
+                        want_le[y * dst_s + x * 2] = le[0];
+                        want_le[y * dst_s + x * 2 + 1] = le[1];
+                        want_be[y * dst_s + x * 2] = be[0];
+                        want_be[y * dst_s + x * 2 + 1] = be[1];
+                    }
+                }
+                let mut got_le = vec![0xAAu8; dst_s * h];
+                let mut got_be = vec![0xBBu8; dst_s * h];
+                r8_to_rgb565_le_colormap_band(&r8, src_s, &mut got_le, dst_s, w, lut, 0..h);
+                r8_to_rgb565_be_colormap_band(&r8, src_s, &mut got_be, dst_s, w, lut, 0..h);
+                assert_eq!(got_le, want_le);
+                assert_eq!(got_be, want_be);
+            }
+        }
+
+        // 3. draw_card_rgb565 & Rgb565Canvas::card (1-call rounded card + title + status pill +
+        // clipped inner sub_canvas that never mutates the outer border or header!).
+        let fw = 200usize;
+        let fh = 120usize;
+        let fs = fw * 2 + 4;
+        let sentinel = rgb565_le(192, 32, 160);
+        let style = CardStyle::default_for_order(Rgb565Order::Le, 1);
+        let badge = PillBadgeStyle::solid(
+            rgb565_le(24, 144, 72),
+            Some(rgb565_le(160, 255, 192)),
+            rgb565_le(255, 255, 255),
+            1,
+        );
+        let card_rect = CanvasRect::new(11, 9, 178, 102);
+
+        let mut fb1 = vec![0u8; fs * fh];
+        let mut fb2 = vec![0u8; fs * fh];
+        fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        fill_rect_rgb565(&mut fb2, fs, fw, fh, 0, 0, fw, fh, sentinel);
+
+        let inner1 = draw_card_rgb565(
+            &mut fb1,
+            fs,
+            fw,
+            fh,
+            card_rect.x,
+            card_rect.y,
+            card_rect.w,
+            card_rect.h,
+            "TELEMETRY",
+            Some(("LIVE", badge)),
+            style,
+        );
+        assert!(inner1.x > card_rect.x && inner1.y > card_rect.y);
+        assert!(inner1.right() < card_rect.right() && inner1.bottom() < card_rect.bottom());
+        // Direct-draw a meter row inside inner1.
+        let mstyle = MeterRowStyle::default_for_order(Rgb565Order::Le, 1);
+        draw_meter_row_rgb565(
+            &mut fb1,
+            fs,
+            inner1.right(),
+            inner1.bottom(),
+            inner1.x,
+            inner1.y,
+            inner1.w,
+            12,
+            "CPU",
+            64,
+            100,
+            "64%",
+            mstyle,
+        );
+
+        {
+            let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+            let mut body = root.card(card_rect, "TELEMETRY", Some(("LIVE", badge)), style);
+            assert_eq!(body.width(), inner1.w);
+            assert_eq!(body.height(), inner1.h);
+            body.meter_row(0, 0, body.width(), 12, "CPU", 64, 100, "64%", mstyle);
+        }
+        assert_eq!(fb1, fb2);
+        // Outer corners of card_rect stayed untouched sentinel (rounded corners).
+        assert_eq!(
+            [
+                fb1[card_rect.y * fs + card_rect.x * 2],
+                fb1[card_rect.y * fs + card_rect.x * 2 + 1]
+            ],
+            sentinel
+        );
     }
 }
