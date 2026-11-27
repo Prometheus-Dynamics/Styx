@@ -11,10 +11,17 @@ use alloc::boxed::Box;
 #[cfg(test)]
 use std::vec::Vec;
 
+pub mod bayer8;
 pub mod f16;
 pub mod half;
 pub mod poly;
 pub mod scalar;
+
+pub use bayer8::{
+    bayer8_quad_luma_row, bayer8_quad_rgb565_be_row, bayer8_quad_rgb565_le_row,
+    raw10_quad_luma_u8_row, raw10_quad_rgb565_be_row, raw10_quad_rgb565_le_row,
+    unpack_raw10_u8_row,
+};
 
 pub use crate::{SimdBackend, X86FeatureSet, strongest_backend};
 
