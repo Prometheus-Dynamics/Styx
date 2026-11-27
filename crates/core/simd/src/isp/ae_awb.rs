@@ -680,6 +680,287 @@ pub fn apply_luma_lut_r8_in_place_band(
     }
 }
 
+/// Integer AE metering statistics accumulated from an 8-bit `R8` luma/grayscale image.
+///
+/// Band workers accumulate independent [`LumaStats`] values and combine them with
+/// [`LumaStats::merge`] (exact associative/commutative reduction, zero allocation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LumaStats {
+    pub sum: u64,
+    pub count: u32,
+    /// Number of sampled pixels `>= clip_threshold`.
+    pub clipped_high: u32,
+    /// Minimum pixel value observed (`u8::MAX` when empty).
+    pub min: u8,
+    /// Maximum pixel value observed (`0` when empty).
+    pub max: u8,
+}
+
+impl Default for LumaStats {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl LumaStats {
+    /// Identity element for [`Self::merge`].
+    pub const fn empty() -> Self {
+        Self {
+            sum: 0,
+            count: 0,
+            clipped_high: 0,
+            min: u8::MAX,
+            max: 0,
+        }
+    }
+
+    /// Returns `true` if no samples were accumulated.
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Merges `other` into `self` in place (for N-core band reduction).
+    pub fn merge(&mut self, other: &Self) {
+        *self = self.merged(*other);
+    }
+
+    /// Returns the combined statistics of `self` and `other`.
+    pub const fn merged(self, other: Self) -> Self {
+        Self {
+            sum: self.sum + other.sum,
+            count: self.count + other.count,
+            clipped_high: self.clipped_high + other.clipped_high,
+            min: if other.min < self.min {
+                other.min
+            } else {
+                self.min
+            },
+            max: if other.max > self.max {
+                other.max
+            } else {
+                self.max
+            },
+        }
+    }
+
+    /// Rounded integer mean luma (`0` when empty), ready to feed [`compute_ae_exposure_step`].
+    pub const fn mean(&self) -> u8 {
+        let c = self.count as u64;
+        match (self.sum + (c >> 1)).checked_div(c) {
+            Some(v) => v as u8,
+            None => 0,
+        }
+    }
+}
+
+/// Accumulates four `R8` samples packed in `w = [p0, p1, p2, p3]` into 16-bit-lane SWAR
+/// accumulators (safe for up to 128 calls before folding).
+#[inline(always)]
+fn accum_four_luma_swar(
+    bytes: [u8; 4],
+    clip_bias: u32,
+    acc_lo: &mut u32,
+    acc_hi: &mut u32,
+    acc_clip: &mut u32,
+    min_v: &mut u8,
+    max_v: &mut u8,
+) {
+    const MASK: u32 = 0x00FF_00FF;
+    const CLIP_BIT: u32 = 0x0100_0100;
+
+    let w = u32::from_le_bytes(bytes);
+    let lo = w & MASK;
+    let hi = (w >> 8) & MASK;
+    *acc_lo = acc_lo.wrapping_add(lo);
+    *acc_hi = acc_hi.wrapping_add(hi);
+
+    let c2 =
+        (lo.wrapping_add(clip_bias) & CLIP_BIT).wrapping_add(hi.wrapping_add(clip_bias) & CLIP_BIT);
+    *acc_clip = acc_clip.wrapping_add(c2 >> 8);
+
+    let mn01 = bytes[0].min(bytes[1]);
+    let mn23 = bytes[2].min(bytes[3]);
+    let mx01 = bytes[0].max(bytes[1]);
+    let mx23 = bytes[2].max(bytes[3]);
+    *min_v = (*min_v).min(mn01.min(mn23));
+    *max_v = (*max_v).max(mx01.max(mx23));
+}
+
+/// Single-pass `#![no_std]` 32-bit SWAR AE statistics over `R8` luma rows `y_range`.
+///
+/// Samples rows `y` in `y_range` with `y % step_y == 0` (`step_y = row_step.max(1)`) and columns
+/// `x = 0, step_x, 2 * step_x, ... < width` (`step_x = col_step.max(1)`).
+///
+/// Because row selection aligns to `y % step_y == 0`, partitioning `0..height` at **any** split
+/// points (even odd ones) and reducing with [`LumaStats::merge`] produces bit-exact identical
+/// results to running over `0..height`. Uses 32-bit SWAR 4-pixel-per-step accumulation for
+/// `col_step <= 1`, `col_step == 2`, and `col_step == 4`. Zero floating point, zero allocation,
+/// zero `unsafe`.
+pub fn luma_stats_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step: usize,
+    clip_threshold: u8,
+) -> LumaStats {
+    if width == 0 || y_range.is_empty() {
+        return LumaStats::empty();
+    }
+    let step_y = row_step.max(1);
+    let step_x = col_step.max(1);
+    let first_y = y_range.start.div_ceil(step_y) * step_y;
+    if first_y >= y_range.end {
+        return LumaStats::empty();
+    }
+
+    let mut sum = 0u64;
+    let mut clipped_high = 0u32;
+    let mut count = 0u32;
+    let mut min_v = u8::MAX;
+    let mut max_v = 0u8;
+
+    let bias = 256u32 - clip_threshold as u32;
+    let clip_bias = bias | (bias << 16);
+    let per_row = width.div_ceil(step_x) as u32;
+
+    let mut y = first_y;
+    while y < y_range.end {
+        let row = &src[y * src_stride..y * src_stride + width];
+        match step_x {
+            1 => {
+                let (words, tail) = row.as_chunks::<4>();
+                for blk in words.chunks(128) {
+                    let mut acc_lo = 0u32;
+                    let mut acc_hi = 0u32;
+                    let mut acc_clip = 0u32;
+                    let mut b_min = min_v;
+                    let mut b_max = max_v;
+                    for &w in blk {
+                        accum_four_luma_swar(
+                            w,
+                            clip_bias,
+                            &mut acc_lo,
+                            &mut acc_hi,
+                            &mut acc_clip,
+                            &mut b_min,
+                            &mut b_max,
+                        );
+                    }
+                    min_v = b_min;
+                    max_v = b_max;
+                    sum += fold_u16_lanes(acc_lo) + fold_u16_lanes(acc_hi);
+                    clipped_high += fold_u16_lanes(acc_clip) as u32;
+                }
+                for &px in tail {
+                    sum += px as u64;
+                    clipped_high += u32::from(px >= clip_threshold);
+                    if px < min_v {
+                        min_v = px;
+                    }
+                    if px > max_v {
+                        max_v = px;
+                    }
+                }
+            }
+            2 => {
+                let (octs, tail) = row.as_chunks::<8>();
+                for blk in octs.chunks(128) {
+                    let mut acc_lo = 0u32;
+                    let mut acc_hi = 0u32;
+                    let mut acc_clip = 0u32;
+                    for o in blk {
+                        accum_four_luma_swar(
+                            [o[0], o[2], o[4], o[6]],
+                            clip_bias,
+                            &mut acc_lo,
+                            &mut acc_hi,
+                            &mut acc_clip,
+                            &mut min_v,
+                            &mut max_v,
+                        );
+                    }
+                    sum += fold_u16_lanes(acc_lo) + fold_u16_lanes(acc_hi);
+                    clipped_high += fold_u16_lanes(acc_clip) as u32;
+                }
+                let mut tx = 0usize;
+                while tx < tail.len() {
+                    let px = tail[tx];
+                    sum += px as u64;
+                    clipped_high += u32::from(px >= clip_threshold);
+                    if px < min_v {
+                        min_v = px;
+                    }
+                    if px > max_v {
+                        max_v = px;
+                    }
+                    tx += 2;
+                }
+            }
+            4 => {
+                let (chunks16, tail) = row.as_chunks::<16>();
+                for blk in chunks16.chunks(128) {
+                    let mut acc_lo = 0u32;
+                    let mut acc_hi = 0u32;
+                    let mut acc_clip = 0u32;
+                    for c in blk {
+                        accum_four_luma_swar(
+                            [c[0], c[4], c[8], c[12]],
+                            clip_bias,
+                            &mut acc_lo,
+                            &mut acc_hi,
+                            &mut acc_clip,
+                            &mut min_v,
+                            &mut max_v,
+                        );
+                    }
+                    sum += fold_u16_lanes(acc_lo) + fold_u16_lanes(acc_hi);
+                    clipped_high += fold_u16_lanes(acc_clip) as u32;
+                }
+                let mut tx = 0usize;
+                while tx < tail.len() {
+                    let px = tail[tx];
+                    sum += px as u64;
+                    clipped_high += u32::from(px >= clip_threshold);
+                    if px < min_v {
+                        min_v = px;
+                    }
+                    if px > max_v {
+                        max_v = px;
+                    }
+                    tx += 4;
+                }
+            }
+            _ => {
+                let mut x = 0usize;
+                while x < width {
+                    let px = row[x];
+                    sum += px as u64;
+                    clipped_high += u32::from(px >= clip_threshold);
+                    if px < min_v {
+                        min_v = px;
+                    }
+                    if px > max_v {
+                        max_v = px;
+                    }
+                    x += step_x;
+                }
+            }
+        }
+        count += per_row;
+        y += step_y;
+    }
+
+    LumaStats {
+        sum,
+        count,
+        clipped_high,
+        min: min_v,
+        max: max_v,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,6 +1239,125 @@ mod tests {
                 &ip[y * s_stride..y * s_stride + w],
                 &full[y * d_stride..y * d_stride + w]
             );
+        }
+    }
+
+    fn naive_luma_stats_r8(
+        src: &[u8],
+        src_stride: usize,
+        width: usize,
+        y_range: Range<usize>,
+        row_step: usize,
+        col_step: usize,
+        clip_threshold: u8,
+    ) -> LumaStats {
+        let sy = row_step.max(1);
+        let sx = col_step.max(1);
+        let mut s = LumaStats::empty();
+        for y in y_range {
+            if y % sy != 0 {
+                continue;
+            }
+            for x in (0..width).step_by(sx) {
+                let px = src[y * src_stride + x];
+                s.sum += px as u64;
+                s.count += 1;
+                if px >= clip_threshold {
+                    s.clipped_high += 1;
+                }
+                s.min = s.min.min(px);
+                s.max = s.max.max(px);
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn luma_stats_r8_band_matches_naive_oracle_and_merges_across_arbitrary_splits() {
+        assert!(LumaStats::empty().is_empty());
+        assert_eq!(LumaStats::empty().mean(), 0);
+
+        for (w, h, pad) in [
+            (0, 4, 0),
+            (1, 3, 0),
+            (5, 5, 3),
+            (17, 13, 7),
+            (35, 19, 5),
+            (640, 20, 16),
+        ] {
+            let stride = w + pad;
+            let mut img = vec![0xAAu8; stride * h];
+            for y in 0..h {
+                for x in 0..w {
+                    img[y * stride + x] = ((y * 43 + x * 23 + 9) & 0xFF) as u8;
+                }
+            }
+            for row_step in [1usize, 2, 3] {
+                for col_step in [1usize, 2, 3, 4] {
+                    for clip_thresh in [0u8, 1, 128, 250, 255] {
+                        let want = naive_luma_stats_r8(
+                            &img,
+                            stride,
+                            w,
+                            0..h,
+                            row_step,
+                            col_step,
+                            clip_thresh,
+                        );
+                        let got = luma_stats_r8_band(
+                            &img,
+                            stride,
+                            w,
+                            0..h,
+                            row_step,
+                            col_step,
+                            clip_thresh,
+                        );
+                        assert_eq!(
+                            got, want,
+                            "luma stats {w}x{h} rs={row_step} cs={col_step} clip={clip_thresh}"
+                        );
+
+                        if h >= 5 {
+                            let s1 = 2usize;
+                            let s2 = h / 2 + 1;
+                            let mut merged = luma_stats_r8_band(
+                                &img,
+                                stride,
+                                w,
+                                0..s1,
+                                row_step,
+                                col_step,
+                                clip_thresh,
+                            );
+                            let b1 = luma_stats_r8_band(
+                                &img,
+                                stride,
+                                w,
+                                s1..s2,
+                                row_step,
+                                col_step,
+                                clip_thresh,
+                            );
+                            let b2 = luma_stats_r8_band(
+                                &img,
+                                stride,
+                                w,
+                                s2..h,
+                                row_step,
+                                col_step,
+                                clip_thresh,
+                            );
+                            merged.merge(&b1);
+                            merged.merge(&b2);
+                            assert_eq!(
+                                merged, want,
+                                "merged luma stats {w}x{h} rs={row_step} cs={col_step} clip={clip_thresh}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
