@@ -565,6 +565,348 @@ pub const fn compute_ae_exposure_step(
     }
 }
 
+/// Priority policy for splitting total auto-exposure demand (`ev_units`) across sensor shutter
+/// time (`exposure_us`), analog gain (`gain_q8`), and zero-cost LUT display boost
+/// (`disp_boost_q8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AePriority {
+    /// Hard-clamps shutter to `max_exposure_us` (so live streaming FPS never slows down) and
+    /// favors keeping shutter crisp by engaging gentle analog gain (up to `2.0×`) at half of
+    /// `max_exposure_us` before extending shutter all the way to `max_exposure_us`, then
+    /// smoothly spilling remaining brightness demand into analog gain (`max_gain_q8`) and
+    /// zero-cost LUT display boost (`max_disp_boost_q8`).
+    FpsFirst,
+    /// Minimizes sensor noise by keeping analog gain at unity (`256 = 1.0×`) while spending the
+    /// full shutter budget (`min_exposure_us..=max_exposure_us`), then ramping analog gain
+    /// (`256..=max_gain_q8`), and finally LUT display boost (`256..=max_disp_boost_q8`).
+    /// Strictly respects `max_exposure_us` as an upper ceiling.
+    LowNoiseFirst,
+}
+
+/// Configurable pure-integer auto-exposure policy with a hard shutter ceiling so camera
+/// pipelines can guarantee 60/120 FPS live streaming while smoothly cascading remaining
+/// brightness demand into analog gain and zero-cost LUT display boost.
+///
+/// Alias [`AePolicy`] refers to this same configuration struct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AeConfig {
+    /// Minimum sensor exposure time in microseconds (`>= 1`).
+    pub min_exposure_us: u32,
+    /// Hard maximum sensor exposure time in microseconds (e.g. `15_500` for 60 FPS, `8_000` for
+    /// 120 FPS). AE **never** returns an `exposure_us` exceeding this ceiling.
+    pub max_exposure_us: u32,
+    /// Maximum sensor analog gain in Q8 fixed point (`256 == 1.0×`, e.g. `2048 == 8.0×`).
+    pub max_gain_q8: u16,
+    /// Maximum zero-cost LUT display boost in Q8 fixed point (`256 == 1.0×`, e.g. `512 == 2.0×`).
+    pub max_disp_boost_q8: u16,
+    /// Target scene mean luma (`0..=255`, typically `104..=128`).
+    pub target_luma: u8,
+    /// Deadband around `target_luma` within which AE holds steady without stepping.
+    pub deadband: u8,
+    /// Right-shift damping factor (`0` = full proportional step, `2` = 1/4 step per frame).
+    pub step_shift: u32,
+    /// Trade-off policy between crisp high-FPS shutter and minimum analog noise.
+    pub priority: AePriority,
+}
+
+/// Alias for [`AeConfig`] for pipelines naming this policy type `AePolicy`.
+pub type AePolicy = AeConfig;
+
+/// Output of one pure-integer AE step or EV split under an [`AeConfig`] / [`AePolicy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AeDecision {
+    /// Unified effective exposure-value units (`exposure_us * gain_q8/256 * disp_boost_q8/256`).
+    /// Pass this value back as `current_ev_units` on the next frame for glitch-free transitions
+    /// across exposure, analog gain, and display boost handoffs.
+    pub ev_units: u32,
+    /// Sensor shutter time in microseconds, always clamped to `[min_exposure_us, max_exposure_us]`.
+    pub exposure_us: u32,
+    /// Sensor analog gain in Q8 fixed point (`256 == 1.0×`, clamped to `[256, max_gain_q8]`).
+    pub gain_q8: u16,
+    /// Zero-cost display LUT boost in Q8 fixed point (`256 == 1.0×`, clamped to
+    /// `[256, max_disp_boost_q8]`).
+    pub disp_boost_q8: u16,
+}
+
+#[inline(always)]
+const fn mul_q8_round_u32(val: u32, q8: u16) -> u32 {
+    let prod = ((val as u64) * (q8 as u64) + 128) >> 8;
+    if prod > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        prod as u32
+    }
+}
+
+#[inline(always)]
+const fn mul_div_round_u32(a: u32, b: u32, den: u32) -> u32 {
+    if den == 0 {
+        return u32::MAX;
+    }
+    let num = (a as u64) * (b as u64) + ((den as u64) >> 1);
+    div_u64_32bit(num, den as u64)
+}
+
+impl AeDecision {
+    /// Constructs an [`AeDecision`] from explicit `(exposure_us, gain_q8, disp_boost_q8)` parts
+    /// and computes the corresponding unified `ev_units`.
+    pub const fn from_parts(exposure_us: u32, gain_q8: u16, disp_boost_q8: u16) -> Self {
+        let g = if gain_q8 < 256 { 256 } else { gain_q8 };
+        let d = if disp_boost_q8 < 256 {
+            256
+        } else {
+            disp_boost_q8
+        };
+        let sensor_ev = mul_q8_round_u32(exposure_us, g);
+        let ev_units = mul_q8_round_u32(sensor_ev, d);
+        Self {
+            ev_units,
+            exposure_us,
+            gain_q8: g,
+            disp_boost_q8: d,
+        }
+    }
+
+    /// Returns `true` when shutter has reached the hard `max_exposure_us` FPS ceiling.
+    #[inline(always)]
+    pub const fn is_fps_clamped(&self, config: &AeConfig) -> bool {
+        self.exposure_us >= config.max_exposure_us
+    }
+}
+
+impl Default for AeConfig {
+    fn default() -> Self {
+        Self::fps_60()
+    }
+}
+
+impl AeConfig {
+    /// Preset for locked 60 FPS streaming (`max_exposure_us = 15_500`, `FpsFirst`, up to `8×`
+    /// analog gain and `2×` LUT display boost).
+    pub const fn fps_60() -> Self {
+        Self {
+            min_exposure_us: 100,
+            max_exposure_us: 15_500,
+            max_gain_q8: 2048,
+            max_disp_boost_q8: 512,
+            target_luma: 112,
+            deadband: 6,
+            step_shift: 2,
+            priority: AePriority::FpsFirst,
+        }
+    }
+
+    /// Preset for locked 120 FPS streaming (`max_exposure_us = 8_000`, `FpsFirst`, up to `8×`
+    /// analog gain and `2×` LUT display boost).
+    pub const fn fps_120() -> Self {
+        Self {
+            min_exposure_us: 100,
+            max_exposure_us: 8_000,
+            max_gain_q8: 2048,
+            max_disp_boost_q8: 512,
+            target_luma: 112,
+            deadband: 6,
+            step_shift: 2,
+            priority: AePriority::FpsFirst,
+        }
+    }
+
+    /// Preset for minimum-noise 30 FPS capture (`max_exposure_us = 32_000`, `LowNoiseFirst`, up
+    /// to `8×` analog gain and `2×` LUT display boost).
+    pub const fn low_noise_30fps() -> Self {
+        Self {
+            min_exposure_us: 100,
+            max_exposure_us: 32_000,
+            max_gain_q8: 2048,
+            max_disp_boost_q8: 512,
+            target_luma: 112,
+            deadband: 6,
+            step_shift: 2,
+            priority: AePriority::LowNoiseFirst,
+        }
+    }
+
+    /// Builds an [`AePriority::FpsFirst`] policy whose hard shutter ceiling leaves ~6.25%
+    /// frame-blanking headroom below `1_000_000 / target_fps` microseconds.
+    pub const fn for_fps(target_fps: u32) -> Self {
+        let fps = if target_fps == 0 { 1 } else { target_fps };
+        let frame_us = 1_000_000 / fps;
+        let max_exp = (frame_us * 15) >> 4;
+        let max_exposure_us = if max_exp < 100 { 100 } else { max_exp };
+        Self {
+            min_exposure_us: 100,
+            max_exposure_us,
+            max_gain_q8: 2048,
+            max_disp_boost_q8: 512,
+            target_luma: 112,
+            deadband: 6,
+            step_shift: 2,
+            priority: AePriority::FpsFirst,
+        }
+    }
+
+    #[inline(always)]
+    const fn normalized_bounds(&self) -> (u32, u32, u16, u16) {
+        let min_exp = if self.min_exposure_us == 0 {
+            1
+        } else {
+            self.min_exposure_us
+        };
+        let max_exp = if self.max_exposure_us < min_exp {
+            min_exp
+        } else {
+            self.max_exposure_us
+        };
+        let max_gain = if self.max_gain_q8 < 256 {
+            256
+        } else {
+            self.max_gain_q8
+        };
+        let max_disp = if self.max_disp_boost_q8 < 256 {
+            256
+        } else {
+            self.max_disp_boost_q8
+        };
+        (min_exp, max_exp, max_gain, max_disp)
+    }
+
+    /// Minimum effective EV units (`min_exposure_us` at `1.0×` gain and `1.0×` display boost).
+    pub const fn min_ev_units(&self) -> u32 {
+        self.normalized_bounds().0
+    }
+
+    /// Maximum effective EV units (`max_exposure_us * max_gain_q8/256 * max_disp_boost_q8/256`).
+    pub const fn max_ev_units(&self) -> u32 {
+        let (_, max_exp, max_gain, max_disp) = self.normalized_bounds();
+        let max_sensor_ev = mul_q8_round_u32(max_exp, max_gain);
+        mul_q8_round_u32(max_sensor_ev, max_disp)
+    }
+
+    /// Splits a unified `ev_units` target into `(exposure_us, gain_q8, disp_boost_q8)` according
+    /// to `self.priority` while strictly honoring `min_exposure_us..=max_exposure_us`,
+    /// `256..=max_gain_q8`, and `256..=max_disp_boost_q8`.
+    ///
+    /// Monotonic across every transition boundary; pure `#![no_std]`, zero floats, zero 64-bit
+    /// division, zero allocation, zero `unsafe`.
+    pub const fn split_ev(&self, ev_units: u32) -> AeDecision {
+        let (min_exp, max_exp, max_gain, max_disp) = self.normalized_bounds();
+        let max_sensor_ev = mul_q8_round_u32(max_exp, max_gain);
+        let max_ev = mul_q8_round_u32(max_sensor_ev, max_disp);
+        let ev = clamp_u32(ev_units, min_exp, max_ev);
+
+        let (exposure_us, gain_q8, disp_boost_q8) = match self.priority {
+            AePriority::LowNoiseFirst => {
+                if ev <= max_exp {
+                    (ev, 256, 256)
+                } else if ev <= max_sensor_ev {
+                    let g =
+                        clamp_u32(mul_div_round_u32(ev, 256, max_exp), 256, max_gain as u32) as u16;
+                    (max_exp, g, 256)
+                } else {
+                    let d = clamp_u32(
+                        mul_div_round_u32(ev, 256, max_sensor_ev),
+                        256,
+                        max_disp as u32,
+                    ) as u16;
+                    (max_exp, max_gain, d)
+                }
+            }
+            AePriority::FpsFirst => {
+                let knee_exp = clamp_u32(max_exp >> 1, min_exp, max_exp);
+                let early_gain = clamp_u16(512, 256, max_gain);
+                let ev_knee_gain = mul_q8_round_u32(knee_exp, early_gain);
+                let ev_max_exp_early_gain = mul_q8_round_u32(max_exp, early_gain);
+
+                if ev <= knee_exp {
+                    (ev, 256, 256)
+                } else if ev <= ev_knee_gain {
+                    let g = clamp_u32(mul_div_round_u32(ev, 256, knee_exp), 256, early_gain as u32)
+                        as u16;
+                    (knee_exp, g, 256)
+                } else if ev <= ev_max_exp_early_gain {
+                    let exp = clamp_u32(
+                        mul_div_round_u32(ev, 256, early_gain as u32),
+                        knee_exp,
+                        max_exp,
+                    );
+                    (exp, early_gain, 256)
+                } else if ev <= max_sensor_ev {
+                    let g = clamp_u32(
+                        mul_div_round_u32(ev, 256, max_exp),
+                        early_gain as u32,
+                        max_gain as u32,
+                    ) as u16;
+                    (max_exp, g, 256)
+                } else {
+                    let d = clamp_u32(
+                        mul_div_round_u32(ev, 256, max_sensor_ev),
+                        256,
+                        max_disp as u32,
+                    ) as u16;
+                    (max_exp, max_gain, d)
+                }
+            }
+        };
+
+        AeDecision {
+            ev_units: ev,
+            exposure_us,
+            gain_q8,
+            disp_boost_q8,
+        }
+    }
+
+    /// Runs one damped proportional AE control step from `current_ev_units` and observed
+    /// `mean_luma`, returning the next [`AeDecision`].
+    pub const fn step(&self, current_ev_units: u32, mean_luma: u8) -> AeDecision {
+        let min_ev = self.min_ev_units();
+        let max_ev = self.max_ev_units();
+        let next_ev = compute_ae_exposure_step(
+            current_ev_units,
+            mean_luma,
+            self.target_luma,
+            self.deadband,
+            min_ev,
+            max_ev,
+            self.step_shift,
+        );
+        self.split_ev(next_ev)
+    }
+
+    /// Convenience wrapper stepping directly from the previous [`AeDecision`].
+    #[inline(always)]
+    pub const fn step_from_decision(&self, current: AeDecision, mean_luma: u8) -> AeDecision {
+        self.step(current.ev_units, mean_luma)
+    }
+
+    /// Convenience wrapper stepping directly from [`BayerStats`].
+    #[inline(always)]
+    pub const fn step_from_stats(&self, current_ev_units: u32, stats: &BayerStats) -> AeDecision {
+        self.step(current_ev_units, stats.mean_luma())
+    }
+
+    /// Convenience wrapper stepping directly from [`LumaStats`].
+    #[inline(always)]
+    pub const fn step_from_luma_stats(
+        &self,
+        current_ev_units: u32,
+        stats: &LumaStats,
+    ) -> AeDecision {
+        self.step(current_ev_units, stats.mean())
+    }
+}
+
+/// Free-function equivalent of [`AeConfig::step`]: advances auto-exposure by one damped
+/// proportional step under `config` and returns [`AeDecision`].
+#[inline(always)]
+pub const fn compute_ae_decision(
+    current_ev_units: u32,
+    mean_luma: u8,
+    config: &AeConfig,
+) -> AeDecision {
+    config.step(current_ev_units, mean_luma)
+}
+
 /// Computes pure-integer gray-world white-balance gains `[r_gain_q8, g_gain_q8, b_gain_q8]` in Q8
 /// fixed point (`256 == 1.0×`), zero floating point.
 ///
@@ -2988,5 +3330,150 @@ mod tests {
             got_var >= best_f64 * 0.9995,
             "Otsu variance drift: t_int={t_int} got={got_var} best={best_f64}"
         );
+    }
+
+    #[test]
+    fn ae_config_fps_ceiling_priorities_monotonicity_and_closed_loop() {
+        // 1. Presets enforce hard shutter ceilings for 60 FPS (15.5 ms), 120 FPS (8 ms), and custom FPS.
+        let p60: AePolicy = AeConfig::fps_60();
+        let p120 = AeConfig::fps_120();
+        let p30_ln = AeConfig::low_noise_30fps();
+        let p90 = AeConfig::for_fps(90);
+        assert_eq!(p60.max_exposure_us, 15_500);
+        assert_eq!(p60.priority, AePriority::FpsFirst);
+        assert_eq!(p120.max_exposure_us, 8_000);
+        assert_eq!(p30_ln.priority, AePriority::LowNoiseFirst);
+        assert!(p90.max_exposure_us < 1_000_000 / 90);
+
+        // 2. Monotonicity, hard ceiling, and smooth EV reconstruction across all breakpoints
+        //    for both FpsFirst and LowNoiseFirst.
+        for cfg in [p60, p120, p30_ln] {
+            let min_ev = cfg.min_ev_units();
+            let max_ev = cfg.max_ev_units();
+            assert_eq!(min_ev, cfg.min_exposure_us);
+            assert!(max_ev > cfg.max_exposure_us);
+
+            let mut prev = cfg.split_ev(0);
+            assert_eq!(prev.ev_units, min_ev);
+            assert_eq!(prev.exposure_us, cfg.min_exposure_us);
+            assert_eq!(prev.gain_q8, 256);
+            assert_eq!(prev.disp_boost_q8, 256);
+
+            let samples = 2000u32;
+            for i in 1..=samples {
+                let ev = min_ev + (((max_ev - min_ev) as u64 * i as u64) / samples as u64) as u32;
+                let d = cfg.split_ev(ev);
+                // Hard shutter ceiling NEVER violated.
+                assert!(
+                    d.exposure_us >= cfg.min_exposure_us && d.exposure_us <= cfg.max_exposure_us,
+                    "exposure out of bounds: {d:?} cfg={cfg:?}"
+                );
+                assert!(d.gain_q8 >= 256 && d.gain_q8 <= cfg.max_gain_q8);
+                assert!(d.disp_boost_q8 >= 256 && d.disp_boost_q8 <= cfg.max_disp_boost_q8);
+                // Every axis is monotonically non-decreasing with ev_units.
+                assert!(d.ev_units >= prev.ev_units);
+                assert!(d.exposure_us >= prev.exposure_us);
+                assert!(d.gain_q8 >= prev.gain_q8);
+                assert!(d.disp_boost_q8 >= prev.disp_boost_q8);
+                // Effective EV product matches target ev_units within <1.5% (rounding tolerance).
+                let recon = AeDecision::from_parts(d.exposure_us, d.gain_q8, d.disp_boost_q8);
+                let err = recon.ev_units.abs_diff(d.ev_units);
+                assert!(
+                    err <= (d.ev_units / 64).max(4),
+                    "EV reconstruction drift: target={} recon={} d={d:?}",
+                    d.ev_units,
+                    recon.ev_units
+                );
+                prev = d;
+            }
+            // At max_ev, all three stages are maxed cleanly and FPS is flagged clamped.
+            let top = cfg.split_ev(u32::MAX);
+            assert_eq!(top.ev_units, max_ev);
+            assert_eq!(top.exposure_us, cfg.max_exposure_us);
+            assert_eq!(top.gain_q8, cfg.max_gain_q8);
+            assert_eq!(top.disp_boost_q8, cfg.max_disp_boost_q8);
+            assert!(top.is_fps_clamped(&cfg));
+        }
+
+        // 3. FpsFirst vs LowNoiseFirst midrange difference on identical bounds:
+        //    at ev = 12_000 (with max_exposure_us = 15_500), LowNoiseFirst keeps 1.0x gain while
+        //    FpsFirst holds a shorter shutter (7_750 us) with gentle analog gain (< 2.0x).
+        let mut ln_same = p60;
+        ln_same.priority = AePriority::LowNoiseFirst;
+        let d_fps = p60.split_ev(12_000);
+        let d_ln = ln_same.split_ev(12_000);
+        assert_eq!(d_ln.exposure_us, 12_000);
+        assert_eq!(d_ln.gain_q8, 256);
+        assert!(d_fps.exposure_us < d_ln.exposure_us);
+        assert!(d_fps.gain_q8 > 256 && d_fps.gain_q8 <= 512);
+        assert_eq!(d_fps.disp_boost_q8, 256);
+
+        // 4. Closed-loop convergence across bright, dim (analog gain), and very dark (LUT boost)
+        //    scenes at 120 FPS (8_000 us hard cap): never slows FPS and settles inside deadband.
+        for &(scene_flux_num, scene_flux_den, expect_gain, expect_disp) in &[
+            (112u64, 2_000u64, false, false), // bright: exposure only (~2_000 us)
+            (112u64, 32_000u64, true, false), // dim: 8_000 us clamped + ~4x analog gain
+            (112u64, 96_000u64, true, true),  // very dark: 8_000 us + 8x gain + ~1.5x LUT boost
+        ] {
+            let mut dec = p120.split_ev(4_000);
+            for _ in 0..40 {
+                let eff_ev = AeDecision::from_parts(dec.exposure_us, dec.gain_q8, dec.disp_boost_q8)
+                    .ev_units as u64;
+                let luma = ((eff_ev * scene_flux_num) / scene_flux_den).min(255) as u8;
+                dec = compute_ae_decision(dec.ev_units, luma, &p120);
+                assert!(dec.exposure_us <= p120.max_exposure_us);
+            }
+            let eff_ev = AeDecision::from_parts(dec.exposure_us, dec.gain_q8, dec.disp_boost_q8)
+                .ev_units as u64;
+            let final_luma = ((eff_ev * scene_flux_num) / scene_flux_den).min(255) as u8;
+            assert!(
+                final_luma.abs_diff(p120.target_luma) <= p120.deadband,
+                "did not converge: luma={final_luma} dec={dec:?}"
+            );
+            // Deadband stability: next step is bit-identical.
+            assert_eq!(p120.step_from_decision(dec, final_luma), dec);
+            if expect_gain {
+                assert!(dec.is_fps_clamped(&p120));
+                assert!(dec.gain_q8 > 256);
+            }
+            if expect_disp {
+                assert_eq!(dec.gain_q8, p120.max_gain_q8);
+                assert!(dec.disp_boost_q8 > 256);
+            } else {
+                assert_eq!(dec.disp_boost_q8, 256);
+            }
+        }
+
+        // 5. Degenerate / edge configs never divide by zero or panic.
+        let degen = AeConfig {
+            min_exposure_us: 0,
+            max_exposure_us: 0,
+            max_gain_q8: 0,
+            max_disp_boost_q8: 0,
+            target_luma: 128,
+            deadband: 0,
+            step_shift: 0,
+            priority: AePriority::FpsFirst,
+        };
+        let d0 = degen.step(0, 0);
+        assert_eq!(d0.exposure_us, 1);
+        assert_eq!(d0.gain_q8, 256);
+        assert_eq!(d0.disp_boost_q8, 256);
+        let d_fps0 = AeConfig::for_fps(0).step(0, 0);
+        assert!(d_fps0.exposure_us >= 100);
+
+        // Stats wrappers smoke check.
+        let stats = BayerStats {
+            sum_r: 4000,
+            sum_g: 8000,
+            sum_b: 4000,
+            count_r: 100,
+            count_g: 200,
+            count_b: 100,
+            clipped_high: 0,
+            min_luma: 40,
+            max_luma: 40,
+        };
+        assert_eq!(p60.step_from_stats(2000, &stats), p60.step(2000, 40));
     }
 }

@@ -49,12 +49,13 @@ pub use crate::mcu::{
     yuyv_to_rgb565_le_and_r8_band, yuyv_to_rgb565_le_and_r8_row,
 };
 pub use ae_awb::{
-    BayerStats, GammaCurve, GammaLut, Histogram256, LumaStats, MotionDiff, apply_luma_lut_r8_band,
-    apply_luma_lut_r8_in_place_band, apply_luma_lut_r8_in_place_row, apply_luma_lut_r8_row,
-    bayer8_stats_band, box_blur_3x3_r8_band, box_blur_3x3_r8_row, build_contrast_stretch_lut_r8,
-    build_gain_lut_q8, build_gamma_lut_u8, build_srgb_lut_u8, compute_ae_exposure_step,
-    compute_gray_world_gains_q8, histogram_r8_band, luma_stats_r8_band, motion_diff_r8_band,
-    r8_histogram_256, r8_otsu_threshold, sharpen_3x3_r8_band, sharpen_3x3_r8_row,
+    AeConfig, AeDecision, AePolicy, AePriority, BayerStats, GammaCurve, GammaLut, Histogram256,
+    LumaStats, MotionDiff, apply_luma_lut_r8_band, apply_luma_lut_r8_in_place_band,
+    apply_luma_lut_r8_in_place_row, apply_luma_lut_r8_row, bayer8_stats_band, box_blur_3x3_r8_band,
+    box_blur_3x3_r8_row, build_contrast_stretch_lut_r8, build_gain_lut_q8, build_gamma_lut_u8,
+    build_srgb_lut_u8, compute_ae_decision, compute_ae_exposure_step, compute_gray_world_gains_q8,
+    histogram_r8_band, luma_stats_r8_band, motion_diff_r8_band, r8_histogram_256,
+    r8_otsu_threshold, sharpen_3x3_r8_band, sharpen_3x3_r8_row,
 };
 pub use bayer8::{
     Rgb565WbLut, bayer8_crop_rgb565_be_wb_band, bayer8_crop_rgb565_le_wb_band,
