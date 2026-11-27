@@ -16412,6 +16412,252 @@ pub fn draw_3d_wireframe_cube_rgb565(
     }
 }
 
+/// Aligned-`u32` 2× integer pixel-doubling `RGB565` blitter over source rows `src_y_range` (e.g.
+/// `320×240 → 640×480` or `480×270 → 960×540`).
+///
+/// Endianness-agnostic (works identically on both LE and BE `RGB565` framebuffers): reads 2 source
+/// pixels per aligned `u32` load and writes 2 replicated packed `u32` words to BOTH even and odd
+/// destination rows with **100% aligned 32-bit loads and stores** (`sb = 0`, zero framebuffer
+/// readback, zero `unsafe`, exact N-core `src_y_range` band split parity).
+///
+/// - `src_width`: source pixel width (must be even; `src_stride_u32 >= src_width / 2`).
+/// - `dst_band`: destination slice covering `2 * src_y_range.len()` output rows with
+///   `dst_stride_u32 >= src_width` (`2 * src_width` pixels = `src_width` `u32` words per row).
+pub fn rgb565_scale2x_aligned_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    src_width: usize,
+    src_y_range: Range<usize>,
+) {
+    assert!(
+        (src_width & 1) == 0,
+        "src_width {src_width} must be even for aligned u32 2x RGB565 blitter"
+    );
+    if src_width == 0 || src_y_range.is_empty() {
+        return;
+    }
+    let src_words = src_width / 2;
+    let dst_words = src_width;
+    assert!(
+        src_stride_u32 >= src_words && dst_stride_u32 >= dst_words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for src_width {src_width}"
+    );
+    let src_rows = src_y_range.end - src_y_range.start;
+    assert!(
+        src.len() >= (src_y_range.end - 1) * src_stride_u32 + src_words,
+        "src len {} too small for src_y_range {:?}",
+        src.len(),
+        src_y_range
+    );
+    assert!(
+        dst_band.len() >= (src_rows * 2 - 1) * dst_stride_u32 + dst_words,
+        "dst_band len {} too small for {} output rows",
+        dst_band.len(),
+        src_rows * 2
+    );
+
+    let start = src_y_range.start;
+    for sy in src_y_range {
+        let srow = &src[sy * src_stride_u32..sy * src_stride_u32 + src_words];
+        let out_off = (sy - start) * 2 * dst_stride_u32;
+        let pair_slice = &mut dst_band[out_off..out_off + dst_stride_u32 + dst_words];
+        let (dst_even, dst_odd) = pair_slice.split_at_mut(dst_stride_u32);
+        let dst_even = &mut dst_even[..dst_words];
+        let dst_odd = &mut dst_odd[..dst_words];
+
+        for (i, &w) in srow.iter().enumerate() {
+            let lo = w & 0xFFFF;
+            let hi = w >> 16;
+            let w0 = lo | (lo << 16);
+            let w1 = hi | (hi << 16);
+            let d0 = i * 2;
+            let d1 = d0 + 1;
+            dst_even[d0] = w0;
+            dst_even[d1] = w1;
+            dst_odd[d0] = w0;
+            dst_odd[d1] = w1;
+        }
+    }
+}
+
+/// Styling options for [`draw_tag_card_rgb565`] and [`Rgb565Canvas::draw_tag_card_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TagCardStyle {
+    /// Pill card background fill color.
+    pub bg: [u8; 2],
+    /// Optional 1px rounded outline around the card.
+    pub border: Option<[u8; 2]>,
+    /// Tag ID header text color (line 1: `"ID <id>"`).
+    pub id_fg: [u8; 2],
+    /// Pose readout text color (line 2: distance + yaw).
+    pub detail_fg: [u8; 2],
+    /// Corner radius in pixels.
+    pub radius: usize,
+    /// Integer bitmap font scale (`1` = 8×8, `2` = 16×16).
+    pub text_scale: usize,
+}
+
+impl TagCardStyle {
+    /// High-contrast dark-slate / gold-ID / cyan-pose default card style for byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(16, 24, 36),
+            border: Some(order.rgb(64, 188, 244)),
+            id_fg: order.rgb(252, 212, 48),
+            detail_fg: order.rgb(220, 236, 248),
+            radius: 6,
+            text_scale: 1,
+        }
+    }
+
+    /// Returns a copy with integer font scale `text_scale`.
+    #[inline(always)]
+    pub const fn with_scale(mut self, text_scale: usize) -> Self {
+        self.text_scale = text_scale;
+        self
+    }
+}
+
+#[inline(always)]
+fn push_u32_decimal(mut v: u32, buf: &mut [u8], pos: &mut usize) {
+    let mut tmp = [0u8; 10];
+    let mut n = 0usize;
+    if v == 0 {
+        tmp[0] = b'0';
+        n = 1;
+    } else {
+        while v > 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+    }
+    while n > 0 && *pos < buf.len() {
+        n -= 1;
+        buf[*pos] = tmp[n];
+        *pos += 1;
+    }
+}
+
+#[inline(always)]
+fn push_bytes(src: &[u8], buf: &mut [u8], pos: &mut usize) {
+    for &b in src {
+        if *pos < buf.len() {
+            buf[*pos] = b;
+            *pos += 1;
+        }
+    }
+}
+
+/// Renders a compact, zero-allocation 2-line fiducial-marker pose pill card (`ID <tag_id>` on line
+/// 1, `<dist> <yaw>d` on line 2) onto an `RGB565` framebuffer near `(anchor_x, anchor_y)`,
+/// auto-clamping inside `(fb_width, fb_height)` so edge markers stay fully legible.
+///
+/// Formats `distance_mm >= 1000` as rounded tenths of a meter (e.g. `1450 → "1.5m"`) and `< 1000`
+/// in millimeters (e.g. `640 → "640mm"`), followed by signed yaw in degrees (e.g. `"+12d"`,
+/// `"-8d"`, `"0d"`). Returns the rendered `(card_w, card_h)` in pixels.
+///
+/// Pure `#![no_std]`, zero floats, zero `core::fmt`, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tag_card_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    anchor_x: usize,
+    anchor_y: usize,
+    tag_id: u16,
+    distance_mm: u32,
+    yaw_deg: i16,
+    style: TagCardStyle,
+) -> (usize, usize) {
+    let scale = style.text_scale.max(1);
+    let mut line1_buf = [0u8; 16];
+    let mut n1 = 0usize;
+    push_bytes(b"ID ", &mut line1_buf, &mut n1);
+    push_u32_decimal(tag_id as u32, &mut line1_buf, &mut n1);
+    let line1 = core::str::from_utf8(&line1_buf[..n1]).unwrap_or("");
+
+    let mut line2_buf = [0u8; 24];
+    let mut n2 = 0usize;
+    if distance_mm >= 1000 {
+        let dm = distance_mm.saturating_add(50) / 100;
+        push_u32_decimal(dm / 10, &mut line2_buf, &mut n2);
+        push_bytes(b".", &mut line2_buf, &mut n2);
+        push_u32_decimal(dm % 10, &mut line2_buf, &mut n2);
+        push_bytes(b"m ", &mut line2_buf, &mut n2);
+    } else {
+        push_u32_decimal(distance_mm, &mut line2_buf, &mut n2);
+        push_bytes(b"mm ", &mut line2_buf, &mut n2);
+    }
+    if yaw_deg > 0 {
+        push_bytes(b"+", &mut line2_buf, &mut n2);
+        push_u32_decimal(yaw_deg as u32, &mut line2_buf, &mut n2);
+    } else if yaw_deg < 0 {
+        push_bytes(b"-", &mut line2_buf, &mut n2);
+        push_u32_decimal(yaw_deg.unsigned_abs() as u32, &mut line2_buf, &mut n2);
+    } else {
+        push_bytes(b"0", &mut line2_buf, &mut n2);
+    }
+    push_bytes(b"d", &mut line2_buf, &mut n2);
+    let line2 = core::str::from_utf8(&line2_buf[..n2]).unwrap_or("");
+
+    let (w1, h1) = measure_text_px(line1, scale);
+    let (w2, h2) = measure_text_px(line2, scale);
+    let pad_x = 4 * scale;
+    let pad_y = 3 * scale;
+    let line_gap = 2 * scale;
+    let card_w = w1.max(w2) + pad_x * 2;
+    let card_h = h1 + line_gap + h2 + pad_y * 2;
+
+    if fb_width == 0 || fb_height == 0 {
+        return (card_w, card_h);
+    }
+
+    let x = anchor_x.min(fb_width.saturating_sub(card_w));
+    let y = anchor_y.min(fb_height.saturating_sub(card_h));
+    let radius = style.radius.min(card_w / 2).min(card_h / 2);
+
+    fill_rounded_rect_rgb565(
+        dst, stride, fb_width, fb_height, x, y, card_w, card_h, radius, style.bg,
+    );
+    if let Some(bcol) = style.border {
+        draw_rounded_rect_rgb565(
+            dst, stride, fb_width, fb_height, x, y, card_w, card_h, radius, bcol,
+        );
+    }
+
+    draw_text_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x + pad_x,
+        y + pad_y,
+        line1,
+        scale,
+        style.id_fg,
+        None,
+    );
+    draw_text_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x + pad_x,
+        y + pad_y + h1 + line_gap,
+        line2,
+        scale,
+        style.detail_fg,
+        None,
+    );
+
+    (card_w, card_h)
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19920,6 +20166,33 @@ impl<'a> Rgb565Canvas<'a> {
             pillar_color,
             thickness,
         );
+    }
+
+    /// Renders a compact zero-allocation tag-ID + 6-DOF distance + yaw pill card near
+    /// `(anchor_x, anchor_y)`, auto-clamping inside canvas bounds. Returns `(card_w, card_h)`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn draw_tag_card_rgb565(
+        &mut self,
+        anchor_x: usize,
+        anchor_y: usize,
+        tag_id: u16,
+        distance_mm: u32,
+        yaw_deg: i16,
+        style: TagCardStyle,
+    ) -> (usize, usize) {
+        draw_tag_card_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            anchor_x,
+            anchor_y,
+            tag_id,
+            distance_mm,
+            yaw_deg,
+            style,
+        )
     }
 }
 
@@ -27990,5 +28263,99 @@ mod tests {
         ];
         let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
         canvas.draw_3d_wireframe_cube_rgb565(&oob_verts, base_c, top_c, pillar_c, 2);
+    }
+
+    #[test]
+    fn rgb565_scale2x_aligned_band_doubles_pixels_and_splits() {
+        let (sw, sh) = (36usize, 18usize);
+        let src_s = sw / 2 + 2;
+        let dst_s = sw + 3;
+        let mut src = vec![0u32; src_s * sh];
+        for y in 0..sh {
+            for wi in 0..sw / 2 {
+                let p0 = ((y * 67 + wi * 31 + 5) & 0xFFFF) as u32;
+                let p1 = ((y * 67 + wi * 31 + 19) & 0xFFFF) as u32;
+                src[y * src_s + wi] = p0 | (p1 << 16);
+            }
+        }
+
+        let mut full = vec![0x9999_9999u32; dst_s * sh * 2];
+        rgb565_scale2x_aligned_band(&src, src_s, &mut full, dst_s, sw, 0..sh);
+
+        for sy in 0..sh {
+            let ye = sy * 2;
+            let yo = ye + 1;
+            assert_eq!(
+                &full[ye * dst_s..ye * dst_s + sw],
+                &full[yo * dst_s..yo * dst_s + sw]
+            );
+            for wi in 0..sw / 2 {
+                let w = src[sy * src_s + wi];
+                let lo = w & 0xFFFF;
+                let hi = w >> 16;
+                assert_eq!(full[ye * dst_s + wi * 2], lo | (lo << 16));
+                assert_eq!(full[ye * dst_s + wi * 2 + 1], hi | (hi << 16));
+            }
+        }
+
+        // Exact 3-way N-core band split parity.
+        let mut split = vec![0x9999_9999u32; dst_s * sh * 2];
+        {
+            let (b0, rest) = split.split_at_mut(5 * 2 * dst_s);
+            let (b1, b2) = rest.split_at_mut(7 * 2 * dst_s);
+            rgb565_scale2x_aligned_band(&src, src_s, b0, dst_s, sw, 0..5);
+            rgb565_scale2x_aligned_band(&src, src_s, b1, dst_s, sw, 5..12);
+            rgb565_scale2x_aligned_band(&src, src_s, b2, dst_s, sw, 12..sh);
+        }
+        assert_eq!(split, full);
+    }
+
+    #[test]
+    fn draw_tag_card_rgb565_formats_pose_clamps_edges_and_matches_canvas() {
+        let (w, h) = (160usize, 96usize);
+        let stride = w * 2;
+        let style = TagCardStyle::default_for_order(Rgb565Order::Le);
+
+        let mut fb_free = vec![0u8; stride * h];
+        let (cw1, ch1) =
+            draw_tag_card_rgb565(&mut fb_free, stride, w, h, 10, 10, 42, 1450, 12, style);
+        // Near bottom-right corner -> must auto-clamp inside framebuffer without panic.
+        let (cw2, ch2) =
+            draw_tag_card_rgb565(&mut fb_free, stride, w, h, 150, 88, 7, 640, -18, style);
+        assert!(cw1 >= 64 && ch1 >= 24);
+        assert!(cw2 >= 64 && ch2 >= 24);
+
+        let mut fb_canvas = vec![0u8; stride * h];
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
+            assert_eq!(
+                canvas.draw_tag_card_rgb565(10, 10, 42, 1450, 12, style),
+                (cw1, ch1)
+            );
+            assert_eq!(
+                canvas.draw_tag_card_rgb565(150, 88, 7, 640, -18, style),
+                (cw2, ch2)
+            );
+        }
+        assert_eq!(fb_canvas, fb_free);
+
+        // Verify ID header pixels and pose detail pixels both rendered inside the first card.
+        let mut has_id = false;
+        let mut has_detail = false;
+        for y in 10..10 + ch1 {
+            for x in 10..10 + cw1 {
+                let px = &fb_free[y * stride + x * 2..y * stride + x * 2 + 2];
+                if px == style.id_fg {
+                    has_id = true;
+                }
+                if px == style.detail_fg {
+                    has_detail = true;
+                }
+            }
+        }
+        assert!(
+            has_id && has_detail,
+            "expected both id_fg and detail_fg pixels in tag card"
+        );
     }
 }
