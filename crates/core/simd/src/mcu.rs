@@ -17161,6 +17161,508 @@ pub fn draw_depth_legend_rgb565(
     }
 }
 
+/// Pure-integer, zero-allocation Left-Right Consistency (LRC) stereo occlusion check over rows
+/// `y_range`, with **exact N-core band split parity**.
+///
+/// For each pixel `(x, y)`:
+/// - If `left_disp[x] == 0`, emits `0`.
+/// - Converts `d_l` to pixel offset `dx`: when `disp_scale_max == 0` or `255`, `dx = d_l` (raw
+///   integer pixel disparity); otherwise `dx = round(d_l * disp_scale_max / 255)` (for `0..=255`
+///   scaled maps from [`census_stereo_disparity_band`] where `disp_scale_max = max_disp - 1`,
+///   computed with exact division-free bit arithmetic).
+/// - If `dx > x`, `right_disp[x - dx] == 0`, or `|d_l - right_disp[x - dx]| > max_diff`,
+///   invalidates the occluded/mismatched pixel to `0`; otherwise preserves `d_l`.
+///
+/// Pure `#![no_std]`, zero floats, zero per-pixel division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_disparity_lrc_check_band(
+    left_disp: &[u8],
+    left_stride: usize,
+    right_disp: &[u8],
+    right_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    disp_scale_max: usize,
+    max_diff: u8,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(
+        left_stride >= width && right_stride >= width && dst_stride >= width,
+        "strides ({left_stride}, {right_stride}, {dst_stride}) smaller than width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        left_disp.len() >= (y_range.end - 1) * left_stride + width
+            && right_disp.len() >= (y_range.end - 1) * right_stride + width,
+        "disparity buffers too small for y_range {:?}",
+        y_range
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride + width,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    let y_start = y_range.start;
+    let use_raw = disp_scale_max == 0 || disp_scale_max == 255;
+    let scale_u32 = disp_scale_max.min(255) as u32;
+
+    for y in y_range {
+        let lrow = &left_disp[y * left_stride..y * left_stride + width];
+        let rrow = &right_disp[y * right_stride..y * right_stride + width];
+        let drow = &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
+
+        for x in 0..width {
+            let dl = lrow[x];
+            if dl == 0 {
+                drow[x] = 0;
+                continue;
+            }
+            let dx = if use_raw {
+                dl as usize
+            } else {
+                // Exact round(dl * scale / 255) for dl <= 255, scale <= 255 with zero division.
+                let n = (dl as u32) * scale_u32 + 127;
+                ((n + 1 + (n >> 8)) >> 8) as usize
+            };
+            if dx > x {
+                drow[x] = 0;
+                continue;
+            }
+            let dr = rrow[x - dx];
+            drow[x] = if dr != 0 && dl.abs_diff(dr) <= max_diff {
+                dl
+            } else {
+                0
+            };
+        }
+    }
+}
+
+#[cold]
+fn median_valid_u8(vals: &mut [u8; 9], n: usize) -> u8 {
+    for i in 1..n {
+        let key = vals[i];
+        let mut j = i;
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1];
+            j -= 1;
+        }
+        vals[j] = key;
+    }
+    if (n & 1) == 1 {
+        vals[n >> 1]
+    } else {
+        ((vals[(n >> 1) - 1] as u16 + vals[n >> 1] as u16) >> 1) as u8
+    }
+}
+
+#[inline(always)]
+fn median_valid_from_sorted_cols(
+    c0: (u8, u8, u8),
+    c1: (u8, u8, u8),
+    c2: (u8, u8, u8),
+    center: u8,
+    min_v: usize,
+) -> u8 {
+    if center == 0 {
+        return 0;
+    }
+    if c0.0 != 0 && c1.0 != 0 && c2.0 != 0 {
+        return median_from_3_sorted_cols(c0, c1, c2);
+    }
+    let samples = [c0.0, c0.1, c0.2, c1.0, c1.1, c1.2, c2.0, c2.1, c2.2];
+    let mut vals = [0u8; 9];
+    let mut n = 0usize;
+    for &s in &samples {
+        if s != 0 {
+            vals[n] = s;
+            n += 1;
+        }
+    }
+    if n < min_v {
+        0
+    } else {
+        median_valid_u8(&mut vals, n)
+    }
+}
+
+/// Pure-integer, zero-allocation zero-ignoring 3×3 median filter over valid (non-zero) neighbors
+/// of an `R8` disparity map across rows `y_range`, with **exact N-core band split parity**.
+///
+/// - Invalid (`0`) center pixels remain `0` so occluded holes and depth discontinuities never
+///   bleed outward.
+/// - Valid (`> 0`) center pixels collect all non-zero values in their clamped 3×3 neighborhood:
+///   if fewer than `min_valid_neighbors.max(1)` valid pixels exist (isolated speckle), the pixel
+///   is pruned to `0`; otherwise the exact median of the valid values is written.
+/// - Uses sliding-column sorted triples so valid interior windows (`9/9` non-zero) take the
+///   branchless 10-comparator fast path.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_disparity_median_3x3_valid_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    min_valid_neighbors: u8,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_stride >= width && dst_stride >= width,
+        "strides ({src_stride}, {dst_stride}) smaller than width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (height - 1) * src_stride + width,
+        "src len {} too small for {}x{} stride {}",
+        src.len(),
+        width,
+        height,
+        src_stride
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride + width,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    let y_start = y_range.start;
+    let min_v = min_valid_neighbors.clamp(1, 9) as usize;
+    let last_y = height - 1;
+
+    for y in y_range {
+        let y0 = y.saturating_sub(1);
+        let y2 = (y + 1).min(last_y);
+        let r0 = &src[y0 * src_stride..y0 * src_stride + width];
+        let r1 = &src[y * src_stride..y * src_stride + width];
+        let r2 = &src[y2 * src_stride..y2 * src_stride + width];
+        let drow = &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
+
+        if width == 1 {
+            let c0 = sort3_u8(r0[0], r1[0], r2[0]);
+            drow[0] = median_valid_from_sorted_cols(c0, c0, c0, r1[0], min_v);
+            continue;
+        }
+
+        let mut c0 = sort3_u8(r0[0], r1[0], r2[0]);
+        let mut c1 = sort3_u8(r0[1], r1[1], r2[1]);
+        drow[0] = median_valid_from_sorted_cols(c0, c0, c1, r1[0], min_v);
+
+        for x in 1..(width - 1) {
+            let c2 = sort3_u8(r0[x + 1], r1[x + 1], r2[x + 1]);
+            drow[x] = median_valid_from_sorted_cols(c0, c1, c2, r1[x], min_v);
+            c0 = c1;
+            c1 = c2;
+        }
+
+        drow[width - 1] = median_valid_from_sorted_cols(c0, c1, c1, r1[width - 1], min_v);
+    }
+}
+
+/// Zero-allocation, pure-integer obstacle-avoidance sector profiler reducing a disparity map
+/// `disp` over vertical horizon band `y_range` into `out_sectors.len()` vertical azimuth sectors.
+///
+/// For each azimuth sector, computes the exact `percentile` (e.g. `90` = 90th percentile closest
+/// obstacle, ignoring zero/invalid pixels and rejecting top-10% stray speckles) using a 1 KiB
+/// stack histogram. Sectors with fewer than `min_valid_pixels.max(1)` non-zero disparity pixels
+/// emit `0` (clear / unknown).
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn disparity_to_obstacle_sectors(
+    disp: &[u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+    percentile: u8,
+    min_valid_pixels: u32,
+    out_sectors: &mut [u8],
+) {
+    let n_sec = out_sectors.len();
+    if n_sec == 0 {
+        return;
+    }
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        out_sectors.fill(0);
+        return;
+    }
+    assert!(
+        stride >= width,
+        "stride {stride} smaller than width {width}"
+    );
+    assert!(
+        disp.len() >= (y_range.end - 1) * stride + width,
+        "disp len {} too small for y_range {:?}",
+        disp.len(),
+        y_range
+    );
+
+    let pct = percentile.clamp(1, 100) as u32;
+    let min_valid = min_valid_pixels.max(1);
+    let mut hist = [0u32; 256];
+
+    for (s, out_slot) in out_sectors.iter_mut().enumerate() {
+        let x0 = (s * width) / n_sec;
+        let x1 = ((s + 1) * width) / n_sec;
+        if x0 >= x1 {
+            *out_slot = 0;
+            continue;
+        }
+        hist.fill(0);
+        let mut valid = 0u32;
+        for y in y_range.start..y_range.end {
+            let row = &disp[y * stride + x0..y * stride + x1];
+            for &v in row {
+                if v != 0 {
+                    hist[v as usize] += 1;
+                    valid += 1;
+                }
+            }
+        }
+        if valid < min_valid {
+            *out_slot = 0;
+            continue;
+        }
+        let vm1 = valid - 1;
+        let target = (vm1 / 100) * pct + ((vm1 % 100) * pct) / 100;
+        let tail = vm1 - target;
+        let mut acc = 0u32;
+        let mut result = 0u8;
+        let mut v = 255usize;
+        while v >= 1 {
+            acc += hist[v];
+            if acc > tail {
+                result = v as u8;
+                break;
+            }
+            v -= 1;
+        }
+        *out_slot = result;
+    }
+}
+
+/// Styling options for [`draw_radar_arc_rgb565`] and [`Rgb565Canvas::draw_radar_arc_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadarArcStyle {
+    /// Open clear-space fill color inside the forward radar fan.
+    pub bg: [u8; 2],
+    /// Concentric range-ring and outer fan frame color.
+    pub grid_fg: [u8; 2],
+    /// Low-disparity (far) obstacle wedge color (green).
+    pub safe_fg: [u8; 2],
+    /// Medium-disparity obstacle wedge color (amber).
+    pub caution_fg: [u8; 2],
+    /// High-disparity (near danger) obstacle wedge color (red).
+    pub danger_fg: [u8; 2],
+    /// Disparity threshold (`1..=255`) switching from `safe_fg` to `caution_fg` (default `96`).
+    pub caution_thresh: u8,
+    /// Disparity threshold (`1..=255`) switching from `caution_fg` to `danger_fg` (default `176`).
+    pub danger_thresh: u8,
+    /// Tangent of half-FOV in Q8 (`256 == ±45°` = 90° fan, `192 == ±37°`, `320 == ±51°`).
+    pub half_fov_tan_q8: u16,
+}
+
+impl RadarArcStyle {
+    /// High-contrast dark-radar / green-amber-red proximity default style for byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(14, 24, 34),
+            grid_fg: order.rgb(72, 112, 136),
+            safe_fg: order.rgb(40, 212, 120),
+            caution_fg: order.rgb(252, 192, 32),
+            danger_fg: order.rgb(248, 64, 64),
+            caution_thresh: 96,
+            danger_thresh: 176,
+            half_fov_tan_q8: 256,
+        }
+    }
+}
+
+/// Renders a compact top-down polar obstacle-avoidance radar fan/arc centered at bottom-apex
+/// `(cx, cy)` with outer `radius` from azimuth sector disparities `sectors` (as produced by
+/// [`disparity_to_obstacle_sectors`]).
+///
+/// Each sector displays clear space (`style.bg`) from the apex outward to the detected obstacle
+/// proximity distance, then shades the obstacle wedge in green / amber / red according to
+/// `style.caution_thresh` / `style.danger_thresh`, overlaid with 3 concentric range rings
+/// (`R/3`, `2R/3`, `R`) and outer fan rays.
+///
+/// Pure `#![no_std]`, zero floats, zero `atan2`/`sin`/`cos`, zero 64-bit math, zero `unsafe`,
+/// clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_radar_arc_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    cx: usize,
+    cy: usize,
+    radius: usize,
+    sectors: &[u8],
+    style: RadarArcStyle,
+) {
+    if radius == 0 || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    let r = radius.min(4096);
+    let r2 = (r * r) as u32;
+    let r_min = r / 8;
+    let r_span = r - r_min;
+    let tan_q8 = (style.half_fov_tan_q8 as usize).clamp(32, 1024);
+
+    // Precompute 3 concentric 1-px range rings (rk^2 - rk < dist2 <= rk^2 + rk).
+    let r1 = (r / 3) as u32;
+    let r2_ring = ((2 * r) / 3) as u32;
+    let r3 = r as u32;
+    let ring1_lo = r1.saturating_mul(r1.saturating_sub(1));
+    let ring1_hi = r1.saturating_mul(r1 + 1);
+    let ring2_lo = r2_ring.saturating_mul(r2_ring.saturating_sub(1));
+    let ring2_hi = r2_ring.saturating_mul(r2_ring + 1);
+    let ring3_lo = r3.saturating_mul(r3.saturating_sub(1));
+
+    let n_sec = sectors.len();
+    let max_x = (fb_width - 1) as isize;
+    let cx_i = cx as isize;
+
+    for dy in 1..=r {
+        if dy > cy {
+            break;
+        }
+        let py = cy - dy;
+        if py >= fb_height {
+            continue;
+        }
+        let dy2 = (dy * dy) as u32;
+        let r_dx = isqrt_u32(r2.saturating_sub(dy2)) as isize;
+        let half_w = ((dy * tan_q8) >> 8) as isize;
+        let clip_x0 = (cx_i - r_dx).max(cx_i - half_w).max(0);
+        let clip_x1 = (cx_i + r_dx).min(cx_i + half_w).min(max_x);
+        if clip_x0 > clip_x1 {
+            continue;
+        }
+        let row_off = py * stride;
+
+        if n_sec == 0 || half_w == 0 {
+            for px in clip_x0..=clip_x1 {
+                let dx = (px - cx_i).unsigned_abs() as u32;
+                let dist2 = dx * dx + dy2;
+                let is_ring = dist2 > ring3_lo
+                    || (dist2 > ring2_lo && dist2 <= ring2_hi)
+                    || (dist2 > ring1_lo && dist2 <= ring1_hi);
+                let col = if is_ring { style.grid_fg } else { style.bg };
+                let off = row_off + (px as usize) * 2;
+                dst[off] = col[0];
+                dst[off + 1] = col[1];
+            }
+            continue;
+        }
+
+        let fan_x0 = cx_i - half_w;
+        let span_w = (half_w * 2 + 1) as usize;
+
+        for (s, &d) in sectors.iter().enumerate() {
+            let sx0 = fan_x0 + ((s * span_w) / n_sec) as isize;
+            let sx1 = fan_x0 + (((s + 1) * span_w) / n_sec) as isize - 1;
+            let lx = sx0.max(clip_x0);
+            let rx = sx1.min(clip_x1);
+            if lx > rx {
+                continue;
+            }
+
+            let (obs_r2, obs_col) = if d == 0 {
+                (u32::MAX, style.bg)
+            } else {
+                // Exact round(r_span * d / 255) without division.
+                let n = (r_span as u32) * (d as u32) + 127;
+                let shrink = ((n + 1 + (n >> 8)) >> 8) as usize;
+                let r_obs = r.saturating_sub(shrink) as u32;
+                let col = if d >= style.danger_thresh {
+                    style.danger_fg
+                } else if d >= style.caution_thresh {
+                    style.caution_fg
+                } else {
+                    style.safe_fg
+                };
+                (r_obs * r_obs, col)
+            };
+
+            for px in lx..=rx {
+                let dx = (px - cx_i).unsigned_abs() as u32;
+                let dist2 = dx * dx + dy2;
+                let is_ring = dist2 > ring3_lo
+                    || (dist2 > ring2_lo && dist2 <= ring2_hi)
+                    || (dist2 > ring1_lo && dist2 <= ring1_hi);
+                let col = if is_ring {
+                    style.grid_fg
+                } else if dist2 >= obs_r2 {
+                    obs_col
+                } else {
+                    style.bg
+                };
+                let off = row_off + (px as usize) * 2;
+                dst[off] = col[0];
+                dst[off + 1] = col[1];
+            }
+        }
+    }
+
+    // Crisp left/right outer fan boundary rays from apex (cx, cy).
+    // Ray endpoint at radius R: dy_edge = R * 256 / sqrt(256^2 + tan_q8^2).
+    let norm = isqrt_u32(65536 + (tan_q8 as u32) * (tan_q8 as u32)).max(1);
+    let dy_edge = (((r as u32) * 256 + (norm >> 1)) / norm) as i32;
+    let dx_edge = (((r as u32) * (tan_q8 as u32) + (norm >> 1)) / norm) as i32;
+    let cx32 = cx as i32;
+    let cy32 = cy as i32;
+    draw_line_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        cx32,
+        cy32,
+        cx32 - dx_edge,
+        cy32 - dy_edge,
+        style.grid_fg,
+    );
+    draw_line_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        cx32,
+        cy32,
+        cx32 + dx_edge,
+        cy32 - dy_edge,
+        style.grid_fg,
+    );
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20727,6 +21229,30 @@ impl<'a> Rgb565Canvas<'a> {
             near_label,
             mid_label,
             far_label,
+            style,
+        );
+    }
+
+    /// Renders a top-down polar obstacle-avoidance radar fan/arc centered at bottom-apex
+    /// `(cx, cy)` with outer `radius` and color-coded green/amber/red proximity bands.
+    #[inline(always)]
+    pub fn draw_radar_arc_rgb565(
+        &mut self,
+        cx: usize,
+        cy: usize,
+        radius: usize,
+        sectors: &[u8],
+        style: RadarArcStyle,
+    ) {
+        draw_radar_arc_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            cx,
+            cy,
+            radius,
+            sectors,
             style,
         );
     }
@@ -29092,5 +29618,146 @@ mod tests {
             &fb_free[9 * stride + 184 * 2..9 * stride + 184 * 2 + 2],
             &COLORMAP_TURBO_RGB565[0].to_le_bytes()
         );
+    }
+
+    #[test]
+    fn disparity_lrc_check_and_valid_median_3x3_denoise_and_split() {
+        // 1. LRC check (scaled disp_scale_max = 31) invalidates occlusions/mismatches & splits.
+        let (w, h) = (48usize, 24usize);
+        let ls = w + 5;
+        let rs = w + 7;
+        let ds = w + 3;
+        let mut left_d = vec![0u8; ls * h];
+        let mut right_d = vec![0u8; rs * h];
+        // Disparity ~8 px -> scaled = round(8 * 255 / 31) = 66.
+        let d_val = 66u8;
+        for y in 0..h {
+            for x in 10..w {
+                left_d[y * ls + x] = d_val;
+                right_d[y * rs + (x - 8)] = d_val;
+            }
+            // Inject mismatched right pixel at x_r = 12 (corresponds to x_l = 20) & occluded left edge x=4.
+            left_d[y * ls + 4] = d_val; // dx = 8 > 4 -> OOB -> must become 0!
+            right_d[y * rs + 12] = 180; // |66 - 180| > 8 -> must become 0!
+            right_d[y * rs + 15] = 70; // |66 - 70| = 4 <= 8 -> must remain 66!
+        }
+
+        let mut lrc_full = vec![0xAAu8; ds * h];
+        r8_disparity_lrc_check_band(&left_d, ls, &right_d, rs, &mut lrc_full, ds, w, 31, 8, 0..h);
+        for y in 0..h {
+            assert_eq!(lrc_full[y * ds + 4], 0, "left-border occlusion must zero");
+            assert_eq!(lrc_full[y * ds + 20], 0, "mismatched pixel must zero");
+            assert_eq!(lrc_full[y * ds + 23], d_val, "within max_diff must keep");
+            assert_eq!(lrc_full[y * ds + 30], d_val, "consistent pixel must keep");
+        }
+        let mut lrc_split = vec![0xAAu8; ds * h];
+        {
+            let (b0, rest) = lrc_split.split_at_mut(7 * ds);
+            let (b1, b2) = rest.split_at_mut(9 * ds);
+            r8_disparity_lrc_check_band(&left_d, ls, &right_d, rs, b0, ds, w, 31, 8, 0..7);
+            r8_disparity_lrc_check_band(&left_d, ls, &right_d, rs, b1, ds, w, 31, 8, 7..16);
+            r8_disparity_lrc_check_band(&left_d, ls, &right_d, rs, b2, ds, w, 31, 8, 16..h);
+        }
+        assert_eq!(lrc_split, lrc_full);
+
+        // 2. Zero-ignoring valid 3x3 median: removes spike, preserves edges next to 0, prunes isolated speck!
+        let mut noisy = vec![0u8; ls * h];
+        // Valid foreground block x=12..28, y=4..20 at disparity 120, surrounded by 0 invalid region.
+        for y in 4..20 {
+            for x in 12..28 {
+                noisy[y * ls + x] = 120;
+            }
+        }
+        noisy[10 * ls + 20] = 250; // salt spike inside block -> median must pull back to 120!
+        noisy[2 * ls + 3] = 200; // isolated 1-px speckle -> pruned to 0 when min_valid=3!
+
+        let mut med_full = vec![0x55u8; ds * h];
+        r8_disparity_median_3x3_valid_band(&noisy, ls, &mut med_full, ds, w, h, 3, 0..h);
+        assert_eq!(med_full[10 * ds + 20], 120, "salt spike denoised");
+        assert_eq!(
+            med_full[4 * ds + 12],
+            120,
+            "corner next to zeros kept cleanly"
+        );
+        assert_eq!(
+            med_full[3 * ds + 12],
+            0,
+            "invalid neighbor outside block not smeared"
+        );
+        assert_eq!(med_full[2 * ds + 3], 0, "isolated speckle pruned");
+
+        let mut med_split = vec![0x55u8; ds * h];
+        {
+            let (b0, rest) = med_split.split_at_mut(8 * ds);
+            let (b1, b2) = rest.split_at_mut(8 * ds);
+            r8_disparity_median_3x3_valid_band(&noisy, ls, b0, ds, w, h, 3, 0..8);
+            r8_disparity_median_3x3_valid_band(&noisy, ls, b1, ds, w, h, 3, 8..16);
+            r8_disparity_median_3x3_valid_band(&noisy, ls, b2, ds, w, h, 3, 16..h);
+        }
+        assert_eq!(med_split, med_full);
+    }
+
+    #[test]
+    fn disparity_to_obstacle_sectors_and_radar_arc_match_oracles_and_canvas() {
+        let (w, h) = (160usize, 80usize);
+        let stride = w + 4;
+        let mut disp = vec![0u8; stride * h];
+        // 8 sectors of 20 cols each over horizon y=20..60:
+        // Sector 0: clear (0)
+        // Sector 1: far obstacle (50) + 1 stray hot pixel (255) -> 90th pct ignores speckle = 50!
+        // Sector 3: mid obstacle (130)
+        // Sector 5: near danger obstacle (220)
+        for y in 20..60 {
+            for x in 20..40 {
+                disp[y * stride + x] = 50;
+            }
+            for x in 60..80 {
+                disp[y * stride + x] = 130;
+            }
+            for x in 100..120 {
+                disp[y * stride + x] = 220;
+            }
+        }
+        disp[25 * stride + 25] = 255; // single stray outlier in sector 1
+
+        let mut sectors = [0u8; 8];
+        disparity_to_obstacle_sectors(&disp, stride, w, h, 20..60, 90, 16, &mut sectors);
+        assert_eq!(sectors[0], 0);
+        assert_eq!(sectors[1], 50);
+        assert_eq!(sectors[2], 0);
+        assert_eq!(sectors[3], 130);
+        assert_eq!(sectors[5], 220);
+
+        // Render top-down radar arc + verify canvas parity & color-coded proximity bands.
+        let (cw, ch) = (160usize, 100usize);
+        let fb_s = cw * 2;
+        let style = RadarArcStyle::default_for_order(Rgb565Order::Le);
+        let mut fb_free = vec![0u8; fb_s * ch];
+        draw_radar_arc_rgb565(&mut fb_free, fb_s, cw, ch, 80, 92, 80, &sectors, style);
+
+        let mut fb_canvas = vec![0u8; fb_s * ch];
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_canvas, fb_s, cw, ch, Rgb565Order::Le);
+            canvas.draw_radar_arc_rgb565(80, 92, 80, &sectors, style);
+        }
+        assert_eq!(fb_canvas, fb_free);
+
+        // Confirm all 3 proximity band colors (safe/caution/danger) + grid rings appeared.
+        let (mut has_safe, mut has_caut, mut has_dang, mut has_grid) = (false, false, false, false);
+        for y in 0..ch {
+            for x in 0..cw {
+                let px = &fb_free[y * fb_s + x * 2..y * fb_s + x * 2 + 2];
+                if px == style.safe_fg {
+                    has_safe = true;
+                } else if px == style.caution_fg {
+                    has_caut = true;
+                } else if px == style.danger_fg {
+                    has_dang = true;
+                } else if px == style.grid_fg {
+                    has_grid = true;
+                }
+            }
+        }
+        assert!(has_safe && has_caut && has_dang && has_grid);
     }
 }
