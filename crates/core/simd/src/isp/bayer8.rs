@@ -5832,6 +5832,197 @@ pub fn bayer8_resize_to_rgb_i8_wb_band(
     }
 }
 
+/// Pure-integer radial lens-shading / vignette correction model evaluated per 2×2 Bayer cell:
+/// `gain_q8(r²) = (256 + ((k2_q8 * r2_q8 + 128) >> 8) + ((k4_q8 * r4_q8 + 128) >> 8)).clamp(256, max_gain_q8)`
+/// where `r² = ((x - cx)² + (y - cy)²) / R_max²` in Q8 (`256 == 1.0` at the farthest corner).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VignetteModelQ8 {
+    /// Optical center X in full-resolution Bayer pixels.
+    pub cx: i16,
+    /// Optical center Y in full-resolution Bayer pixels.
+    pub cy: i16,
+    /// Quadratic radial gain term in Q8 (`256 == +1.0×` at corner `r = 1.0`).
+    pub k2_q8: u16,
+    /// Quartic radial gain term in Q8 (`256 == +1.0×` at corner `r = 1.0`).
+    pub k4_q8: u16,
+    /// Maximum clamped gain in Q8 (`256 == 1.0×`, e.g. `768 == 3.0×`, `1024 == 4.0×`).
+    pub max_gain_q8: u16,
+}
+
+impl VignetteModelQ8 {
+    /// Unity (no-op) radial gain model centered at `(width / 2, height / 2)`.
+    #[inline(always)]
+    pub const fn identity(width: usize, height: usize) -> Self {
+        Self {
+            cx: (width / 2) as i16,
+            cy: (height / 2) as i16,
+            k2_q8: 0,
+            k4_q8: 0,
+            max_gain_q8: 256,
+        }
+    }
+}
+
+#[inline(always)]
+const fn scale_byte_q8_u32(b: u32, gain_q8: u32) -> u32 {
+    let v = (b * gain_q8 + 128) >> 8;
+    if v > 255 { 255 } else { v }
+}
+
+#[inline(always)]
+const fn vignette_eval_gain_q8(
+    dx_abs: u32,
+    dy_abs: u32,
+    r_shift: u32,
+    inv_rmax2_q28: u32,
+    k2: u32,
+    k4: u32,
+    max_gain: u32,
+) -> u32 {
+    let dxs = dx_abs >> r_shift;
+    let dys = dy_abs >> r_shift;
+    let r_sq_s = dxs * dxs + dys * dys;
+    let r2_q8 = (r_sq_s.saturating_mul(inv_rmax2_q28) + (1u32 << 19)) >> 20;
+    let r2_clamped = if r2_q8 > 256 { 256 } else { r2_q8 };
+    let r4_q8 = (r2_clamped * r2_clamped + 128) >> 8;
+    let g = 256u32 + ((k2 * r2_clamped + 128) >> 8) + ((k4 * r4_q8 + 128) >> 8);
+    if g > max_gain { max_gain } else { g }
+}
+
+/// Pure-32-bit radial lens-shading / vignette correction on raw `Bayer8` images over 2×2 cell rows
+/// `cell_y_range` (`0..height / 2`), with **`sb = 0` aligned-`u32` stores** and **exact N-core
+/// band split parity**.
+///
+/// Applies the exact same Q8 radial gain `(1 + k2*r² + k4*r⁴)` uniformly to all four CFA pixels
+/// `(R, Gr, Gb, B)` of each 2×2 Bayer cell — preserving exact chromaticity / color ratios while
+/// recovering dim wide-angle lens corners — with zero per-pixel division, zero floats, zero 64-bit
+/// math, zero heap allocation, and zero `unsafe`.
+///
+/// `width` must be a multiple of 4 (`src_stride_u32 >= width / 4`, `dst_stride_u32 >= width / 4`),
+/// `height` must be even, and `dst_band` holds `2 * (cell_y_range.end - cell_y_range.start)` full
+/// Bayer rows starting at `cell_y_range.start * 2`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_vignette_gain_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    height: usize,
+    model: VignetteModelQ8,
+    cell_y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0 && (height & 1) == 0,
+        "Bayer8 dimensions ({width}x{height}) must have width%4==0 and height%2==0"
+    );
+    let cell_h = height / 2;
+    assert!(
+        cell_y_range.end <= cell_h,
+        "cell_y_range {:?} exceeds height/2 ({cell_h})",
+        cell_y_range
+    );
+    if width == 0 || height == 0 || cell_y_range.is_empty() {
+        return;
+    }
+    let words = width / 4;
+    let out_rows = (cell_y_range.end - cell_y_range.start) * 2;
+    assert!(
+        src_stride_u32 >= words && dst_stride_u32 >= words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than width/4 ({words})"
+    );
+    assert!(
+        src.len() >= (height - 1) * src_stride_u32 + words
+            && dst_band.len() >= (out_rows - 1) * dst_stride_u32 + words,
+        "buffer lengths too small for {width}x{height} cell_y_range {:?}",
+        cell_y_range
+    );
+
+    let cx = model.cx as i32;
+    let cy = model.cy as i32;
+    let dx_max = cx
+        .unsigned_abs()
+        .max(((width as i32) - 1 - cx).unsigned_abs());
+    let dy_max = cy
+        .unsigned_abs()
+        .max(((height as i32) - 1 - cy).unsigned_abs());
+
+    // Choose dynamic right-shift so shifted r_max^2 <= 65_535 (zero u32 overflow in reciprocal).
+    let mut r_shift = 0u32;
+    while r_shift < 15 {
+        let dxs = dx_max >> r_shift;
+        let dys = dy_max >> r_shift;
+        if dxs
+            .saturating_mul(dxs)
+            .saturating_add(dys.saturating_mul(dys))
+            <= 65_535
+        {
+            break;
+        }
+        r_shift += 1;
+    }
+    let r_max_sq_s =
+        (dx_max >> r_shift) * (dx_max >> r_shift) + (dy_max >> r_shift) * (dy_max >> r_shift);
+    let inv_rmax2_q28 = ((1u32 << 28) + (r_max_sq_s >> 1))
+        .checked_div(r_max_sq_s)
+        .unwrap_or_default();
+
+    let k2 = model.k2_q8 as u32;
+    let k4 = model.k4_q8 as u32;
+    let max_gain = (model.max_gain_q8 as u32).max(256);
+    let cy_start = cell_y_range.start;
+
+    for cell_y in cell_y_range {
+        let sy0 = cell_y * 2;
+        let dy0 = (cell_y - cy_start) * 2;
+        let dy_abs = ((sy0 as i32 + 1) - cy).unsigned_abs();
+
+        let s_top = &src[sy0 * src_stride_u32..sy0 * src_stride_u32 + words];
+        let s_bot = &src[(sy0 + 1) * src_stride_u32..(sy0 + 1) * src_stride_u32 + words];
+
+        let (d_top, rest) = dst_band[dy0 * dst_stride_u32..].split_at_mut(dst_stride_u32);
+        let d_top = &mut d_top[..words];
+        let d_bot = &mut rest[..words];
+
+        for wx in 0..words {
+            let x_c0 = (wx * 4 + 1) as i32;
+            let x_c1 = x_c0 + 2;
+            let g0 = vignette_eval_gain_q8(
+                (x_c0 - cx).unsigned_abs(),
+                dy_abs,
+                r_shift,
+                inv_rmax2_q28,
+                k2,
+                k4,
+                max_gain,
+            );
+            let g1 = vignette_eval_gain_q8(
+                (x_c1 - cx).unsigned_abs(),
+                dy_abs,
+                r_shift,
+                inv_rmax2_q28,
+                k2,
+                k4,
+                max_gain,
+            );
+
+            let tw = s_top[wx];
+            let bw = s_bot[wx];
+            let t0 = scale_byte_q8_u32(tw & 0xFF, g0);
+            let t1 = scale_byte_q8_u32((tw >> 8) & 0xFF, g0);
+            let t2 = scale_byte_q8_u32((tw >> 16) & 0xFF, g1);
+            let t3 = scale_byte_q8_u32(tw >> 24, g1);
+            d_top[wx] = t0 | (t1 << 8) | (t2 << 16) | (t3 << 24);
+
+            let b0 = scale_byte_q8_u32(bw & 0xFF, g0);
+            let b1 = scale_byte_q8_u32((bw >> 8) & 0xFF, g0);
+            let b2 = scale_byte_q8_u32((bw >> 16) & 0xFF, g1);
+            let b3 = scale_byte_q8_u32(bw >> 24, g1);
+            d_bot[wx] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9606,6 +9797,103 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bayer8_vignette_gain_band_preserves_center_recovers_corners_keeps_cfa_ratio_and_splits() {
+        let (w, h) = (64usize, 48usize);
+        let words = w / 4;
+        let s_stride = words + 2;
+        let d_stride = words + 3;
+
+        // Uniform Bayer pattern where every 2x2 cell has distinct CFA values (R=40, Gr=60, Gb=60, B=80).
+        let mut src = vec![0xAAAA_AAAAu32; h * s_stride];
+        for cy in 0..(h / 2) {
+            for wx in 0..words {
+                src[(cy * 2) * s_stride + wx] = u32::from_le_bytes([40, 60, 40, 60]);
+                src[(cy * 2 + 1) * s_stride + wx] = u32::from_le_bytes([60, 80, 60, 80]);
+            }
+        }
+
+        // 1. Identity model must be bit-for-bit no-op.
+        let mut id_out = vec![0x5555_5555u32; h * d_stride];
+        bayer8_vignette_gain_band(
+            &src,
+            s_stride,
+            &mut id_out,
+            d_stride,
+            w,
+            h,
+            VignetteModelQ8::identity(w, h),
+            0..(h / 2),
+        );
+        for y in 0..h {
+            assert_eq!(
+                &id_out[y * d_stride..y * d_stride + words],
+                &src[y * s_stride..y * s_stride + words]
+            );
+            for p in words..d_stride {
+                assert_eq!(id_out[y * d_stride + p], 0x5555_5555);
+            }
+        }
+
+        // 2. Strong radial lens-shading boost (+1.0x k2, +0.5x k4, max 2.5x).
+        let model = VignetteModelQ8 {
+            cx: (w / 2) as i16,
+            cy: (h / 2) as i16,
+            k2_q8: 256,
+            k4_q8: 128,
+            max_gain_q8: 640,
+        };
+        let mut out = vec![0x5555_5555u32; h * d_stride];
+        bayer8_vignette_gain_band(&src, s_stride, &mut out, d_stride, w, h, model, 0..(h / 2));
+
+        // Center cell (cx=32, cy=24) must have ~1.0x gain (values unchanged: 40, 60, 60, 80).
+        let c_top = out[24 * d_stride + 8].to_le_bytes();
+        let c_bot = out[25 * d_stride + 8].to_le_bytes();
+        assert!((c_top[0] as i32 - 40).abs() <= 1);
+        assert!((c_top[1] as i32 - 60).abs() <= 1);
+        assert!((c_bot[0] as i32 - 60).abs() <= 1);
+        assert!((c_bot[1] as i32 - 80).abs() <= 1);
+
+        // Corner cell (0, 0) must be strongly boosted (~2.3x..2.5x) while keeping B/R == 2.0 and Gr == Gb!
+        let k_top = out[0].to_le_bytes();
+        let k_bot = out[d_stride].to_le_bytes();
+        assert!(k_top[0] >= 90 && k_top[0] <= 104, "corner R={}", k_top[0]);
+        assert_eq!(k_top[1], k_bot[0], "Gr != Gb in corner cell!");
+        assert!(
+            (k_bot[1] as i32 - 2 * k_top[0] as i32).abs() <= 1,
+            "B/R ratio drifted!"
+        );
+
+        // Radial monotonicity along center row from center (x=32) to left edge (x=0).
+        let mut prev = 0u8;
+        for cell_x in (0..(w / 4)).rev() {
+            let v = out[24 * d_stride + (cell_x / 2)].to_le_bytes()[(cell_x & 1) * 2];
+            assert!(v >= prev, "radial gain not monotone at cell_x={cell_x}");
+            prev = v;
+        }
+
+        // Exact N-core cell_y_range split parity.
+        for splits in [2usize, 3, 5] {
+            let mut sp = vec![0x5555_5555u32; h * d_stride];
+            let cell_h = h / 2;
+            for k in 0..splits {
+                let c0 = (k * cell_h) / splits;
+                let c1 = ((k + 1) * cell_h) / splits;
+                bayer8_vignette_gain_band(
+                    &src,
+                    s_stride,
+                    &mut sp[(c0 * 2) * d_stride..],
+                    d_stride,
+                    w,
+                    h,
+                    model,
+                    c0..c1,
+                );
+            }
+            assert_eq!(sp, out, "split={splits} mismatch");
         }
     }
 }

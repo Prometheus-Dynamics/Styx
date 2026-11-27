@@ -24852,6 +24852,376 @@ pub fn r8_colormap_to_rgb565_band(
     }
 }
 
+/// One sub-pixel bright spot / IR-beacon / laser-dot peak detected by [`r8_find_bright_spots_q4`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BrightSpotQ4 {
+    /// Intensity-weighted 3×3 sub-pixel centroid X in Q4 fixed-point pixels (`16 == 1.0` px).
+    pub cx_q4: u16,
+    /// Intensity-weighted 3×3 sub-pixel centroid Y in Q4 fixed-point pixels (`16 == 1.0` px).
+    pub cy_q4: u16,
+    /// Peak center intensity (`0..=255`, `>= thresh`).
+    pub peak: u8,
+    /// Sum of local-pedestal-subtracted intensities over the 3×3 neighborhood around the peak.
+    pub mass: u32,
+}
+
+#[inline(always)]
+const fn spot_outranks(a: BrightSpotQ4, b: BrightSpotQ4) -> bool {
+    if a.peak != b.peak {
+        return a.peak > b.peak;
+    }
+    if a.mass != b.mass {
+        return a.mass > b.mass;
+    }
+    if a.cy_q4 != b.cy_q4 {
+        return a.cy_q4 < b.cy_q4;
+    }
+    a.cx_q4 < b.cx_q4
+}
+
+/// Zero-allocation single-pass 3×3 local-maximum bright-spot / IR-beacon / laser-dot detector with
+/// pure-32-bit 3×3 intensity-weighted sub-pixel Q4 centroid refinement.
+///
+/// Scans interior pixels `(1..width-1) × (1..height-1)` for 3×3 local maxima with `center >= thresh`
+/// (strictly greater than the 4 previously scanned neighbors and `>=` the 4 upcoming neighbors,
+/// preventing duplicate detections on saturated flat plateaus). For each peak, subtracts the local
+/// 3×3 minimum pedestal to cancel uniform ambient light and computes exact Q4 sub-pixel `(cx_q4,
+/// cy_q4)` and 3×3 `mass`.
+///
+/// Writes up to `out_spots.len()` strongest peaks sorted descending by `(peak, mass)` and returns
+/// the number of spots written. Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap
+/// allocation, zero `unsafe`.
+pub fn r8_find_bright_spots_q4(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    thresh: u8,
+    out_spots: &mut [BrightSpotQ4],
+) -> usize {
+    let max_k = out_spots.len();
+    if max_k == 0 || width < 3 || height < 3 {
+        return 0;
+    }
+    assert!(
+        src_stride >= width && src.len() >= (height - 1) * src_stride + width,
+        "src len {} / stride {src_stride} too small for {width}x{height}",
+        src.len()
+    );
+
+    let min_peak = thresh.max(1);
+    let mut count = 0usize;
+
+    for y in 1..(height - 1) {
+        let r0 = &src[(y - 1) * src_stride..(y - 1) * src_stride + width];
+        let r1 = &src[y * src_stride..y * src_stride + width];
+        let r2 = &src[(y + 1) * src_stride..(y + 1) * src_stride + width];
+
+        for x in 1..(width - 1) {
+            let c = r1[x];
+            if c < min_peak {
+                continue;
+            }
+            let p00 = r0[x - 1];
+            let p01 = r0[x];
+            let p02 = r0[x + 1];
+            let p10 = r1[x - 1];
+            if c <= p00 || c <= p01 || c <= p02 || c <= p10 {
+                continue;
+            }
+            let p12 = r1[x + 1];
+            let p20 = r2[x - 1];
+            let p21 = r2[x];
+            let p22 = r2[x + 1];
+            if c < p12 || c < p20 || c < p21 || c < p22 {
+                continue;
+            }
+
+            // Local 3x3 minimum pedestal cancels uniform ambient background for sharper sub-pixel
+            // centroid estimation; since c > p00, mass >= c - bg >= 1 always.
+            let bg = p00
+                .min(p01)
+                .min(p02)
+                .min(p10)
+                .min(p12)
+                .min(p20)
+                .min(p21)
+                .min(p22);
+
+            let w00 = (p00 - bg) as u32;
+            let w01 = (p01 - bg) as u32;
+            let w02 = (p02 - bg) as u32;
+            let w10 = (p10 - bg) as u32;
+            let w11 = (c - bg) as u32;
+            let w12 = (p12 - bg) as u32;
+            let w20 = (p20 - bg) as u32;
+            let w21 = (p21 - bg) as u32;
+            let w22 = (p22 - bg) as u32;
+
+            let mass = w00 + w01 + w02 + w10 + w11 + w12 + w20 + w21 + w22;
+            let mass_i = mass as i32;
+            let half = mass_i >> 1;
+
+            let sum_dx = ((w02 + w12 + w22) as i32) - ((w00 + w10 + w20) as i32);
+            let sum_dy = ((w20 + w21 + w22) as i32) - ((w00 + w01 + w02) as i32);
+
+            let dx_q4 = if sum_dx >= 0 {
+                (sum_dx * 16 + half) / mass_i
+            } else {
+                (sum_dx * 16 - half) / mass_i
+            };
+            let dy_q4 = if sum_dy >= 0 {
+                (sum_dy * 16 + half) / mass_i
+            } else {
+                (sum_dy * 16 - half) / mass_i
+            };
+
+            let cx_q4 = ((x as i32) * 16 + dx_q4).clamp(0, u16::MAX as i32) as u16;
+            let cy_q4 = ((y as i32) * 16 + dy_q4).clamp(0, u16::MAX as i32) as u16;
+            let spot = BrightSpotQ4 {
+                cx_q4,
+                cy_q4,
+                peak: c,
+                mass,
+            };
+
+            if count < max_k {
+                let mut pos = count;
+                while pos > 0 && spot_outranks(spot, out_spots[pos - 1]) {
+                    out_spots[pos] = out_spots[pos - 1];
+                    pos -= 1;
+                }
+                out_spots[pos] = spot;
+                count += 1;
+            } else if spot_outranks(spot, out_spots[max_k - 1]) {
+                let mut pos = max_k - 1;
+                while pos > 0 && spot_outranks(spot, out_spots[pos - 1]) {
+                    out_spots[pos] = out_spots[pos - 1];
+                    pos -= 1;
+                }
+                out_spots[pos] = spot;
+            }
+        }
+    }
+
+    count
+}
+
+/// Styling configuration for the dark-mode key-value telemetry inspector card
+/// ([`draw_key_value_table_rgb565`] / [`Rgb565Canvas::draw_key_value_table_rgb565`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyValueTableStyle {
+    /// Card body background fill color (`RGB565` in framebuffer byte order).
+    pub bg: [u8; 2],
+    /// Optional alternating row tint applied to odd data rows (`None` = uniform `bg`).
+    pub alt_row_bg: Option<[u8; 2]>,
+    /// Optional 1-px outer border color.
+    pub border: Option<[u8; 2]>,
+    /// Title header bar background fill color (used when `title` is `Some(...)`).
+    pub header_bg: [u8; 2],
+    /// Title header text color.
+    pub header_fg: [u8; 2],
+    /// Left-aligned dim key label text color.
+    pub key_fg: [u8; 2],
+    /// Right-aligned bright value text color.
+    pub value_fg: [u8; 2],
+    /// Optional 1-px divider color separating the title header bar from data rows.
+    pub divider: Option<[u8; 2]>,
+    /// Integer bitmap font scale (`1` = 8×8 glyph cell, `2` = 16×16).
+    pub scale: usize,
+    /// Horizontal inner margin in pixels (default `6`).
+    pub pad_x: usize,
+    /// Vertical padding per row in pixels (default `3`, so row height = `8 * scale + 2 * pad_y`).
+    pub pad_y: usize,
+}
+
+impl KeyValueTableStyle {
+    /// Crisp dark-mode telemetry inspector palette for `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(14, 20, 28),
+            alt_row_bg: Some(order.rgb(20, 28, 38)),
+            border: Some(order.rgb(72, 98, 122)),
+            header_bg: order.rgb(26, 40, 56),
+            header_fg: order.rgb(156, 212, 252),
+            key_fg: order.rgb(132, 152, 172),
+            value_fg: order.rgb(236, 244, 252),
+            divider: Some(order.rgb(40, 56, 72)),
+            scale: 1,
+            pad_x: 6,
+            pad_y: 3,
+        }
+    }
+}
+
+/// Draws a dark-mode bordered key-value telemetry inspector card inside `(x, y, w, h)` with an
+/// optional title header bar and `&[(&str, &str)]` rows (left-aligned dim key, right-aligned
+/// bright value).
+///
+/// Strictly clips header, alternating row fills, keys, values, and border inside `(x, y, w, h)`
+/// and `(fb_width, fb_height)` with **`sb = 0` on RV32**. Pure `#![no_std]`, zero floats, zero
+/// 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_key_value_table_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    title: Option<&str>,
+    rows: &[(&str, &str)],
+    style: KeyValueTableStyle,
+) {
+    let clip_x1 = x.saturating_add(w).min(fb_width);
+    let clip_y1 = y.saturating_add(h).min(fb_height);
+    if w == 0 || h == 0 || x >= clip_x1 || y >= clip_y1 {
+        return;
+    }
+
+    // 1. Card background fill.
+    fill_rect_rgb565(dst, stride, clip_x1, clip_y1, x, y, w, h, style.bg);
+
+    // Compute interior rectangle inset by 1 px when bordered.
+    let (ix0, iy0, ix1, iy1) = if style.border.is_some() && w >= 3 && h >= 3 {
+        (
+            x.saturating_add(1).min(clip_x1),
+            y.saturating_add(1).min(clip_y1),
+            x.saturating_add(w - 1).min(clip_x1),
+            y.saturating_add(h - 1).min(clip_y1),
+        )
+    } else {
+        (x, y, clip_x1, clip_y1)
+    };
+
+    let scale = style.scale.max(1);
+    let glyph_h = 8usize.saturating_mul(scale);
+    let row_h = glyph_h.saturating_add(style.pad_y.saturating_mul(2));
+    let mut cur_y = iy0;
+
+    // 2. Optional title header bar + 1px divider.
+    if let Some(title_text) = title
+        && cur_y < iy1
+        && ix0 < ix1
+    {
+        let hdr_y1 = cur_y.saturating_add(row_h).min(iy1);
+        fill_rect_rgb565(
+            dst,
+            stride,
+            ix1,
+            hdr_y1,
+            ix0,
+            cur_y,
+            ix1 - ix0,
+            hdr_y1 - cur_y,
+            style.header_bg,
+        );
+        if !title_text.is_empty() {
+            draw_text_clipped_sb0_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                ix0 as i32,
+                cur_y as i32,
+                ix1 as i32,
+                hdr_y1 as i32,
+                ix0.saturating_add(style.pad_x) as i32,
+                cur_y.saturating_add(style.pad_y) as i32,
+                title_text,
+                scale,
+                style.header_fg,
+            );
+        }
+        cur_y = cur_y.saturating_add(row_h);
+        if let Some(div_col) = style.divider
+            && cur_y < iy1
+        {
+            fill_rect_rgb565(dst, stride, ix1, iy1, ix0, cur_y, ix1 - ix0, 1, div_col);
+            cur_y = cur_y.saturating_add(1);
+        }
+    }
+
+    // 3. Key-value rows: alternating tint, left-aligned dim key, right-aligned bright value.
+    if ix0 < ix1 {
+        let key_x = ix0.saturating_add(style.pad_x) as i32;
+        let inner_right_edge = (ix1 as i32) - (style.pad_x as i32);
+        for (idx, &(key, val)) in rows.iter().enumerate() {
+            if cur_y >= iy1 {
+                break;
+            }
+            let row_y1 = cur_y.saturating_add(row_h).min(iy1);
+            if (idx & 1) == 1
+                && let Some(alt_bg) = style.alt_row_bg
+            {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    ix1,
+                    row_y1,
+                    ix0,
+                    cur_y,
+                    ix1 - ix0,
+                    row_y1 - cur_y,
+                    alt_bg,
+                );
+            }
+            let (val_w, _) = measure_text_px(val, scale);
+            let val_x = inner_right_edge - (val_w as i32);
+            let text_y = cur_y.saturating_add(style.pad_y) as i32;
+
+            let key_clip_x1 = if !val.is_empty() {
+                val_x.saturating_sub(4).clamp(ix0 as i32, ix1 as i32)
+            } else {
+                ix1 as i32
+            };
+            if !key.is_empty() && key_clip_x1 > ix0 as i32 {
+                draw_text_clipped_sb0_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix0 as i32,
+                    cur_y as i32,
+                    key_clip_x1,
+                    row_y1 as i32,
+                    key_x,
+                    text_y,
+                    key,
+                    scale,
+                    style.key_fg,
+                );
+            }
+            if !val.is_empty() {
+                draw_text_clipped_sb0_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix0 as i32,
+                    cur_y as i32,
+                    ix1 as i32,
+                    row_y1 as i32,
+                    val_x,
+                    text_y,
+                    val,
+                    scale,
+                    style.value_fg,
+                );
+            }
+            cur_y = cur_y.saturating_add(row_h);
+        }
+    }
+
+    // 4. Outer 1-px card border.
+    if let Some(bcol) = style.border {
+        draw_rect_outline_rgb565(dst, stride, clip_x1, clip_y1, x, y, w, h, 1, bcol);
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28724,6 +29094,34 @@ impl<'a> Rgb565Canvas<'a> {
             w,
             h,
             level,
+            style,
+        );
+    }
+
+    /// Draws a dark-mode bordered key-value telemetry inspector card inside `(x, y, w, h)` with
+    /// optional title header bar and `&[(&str, &str)]` rows (`sb = 0` on RV32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_key_value_table_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        title: Option<&str>,
+        rows: &[(&str, &str)],
+        style: KeyValueTableStyle,
+    ) {
+        draw_key_value_table_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            title,
+            rows,
             style,
         );
     }
@@ -40264,6 +40662,208 @@ mod tests {
                             sp, dst,
                             "split={splits} mismatch preset={preset:?} order={order:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r8_find_bright_spots_q4_recovers_subpixel_centroids_plateau_dedup_and_top_k_sort() {
+        let (w, h) = (64usize, 48usize);
+        let stride = w + 5;
+        // Uniform ambient background = 30 to verify pedestal subtraction cancels ambient offset.
+        let mut img = vec![30u8; h * stride];
+
+        // Spot A (strongest): exact sub-pixel centroid shifted (+0.25, -0.25) from (20, 15).
+        // With bg=30, weights: left=20, center=200, right=100 -> dx = +80/320 = +0.25 px (+4 Q4);
+        // top=100, center=200, bot=20 -> dy = -80/320 = -0.25 px (-4 Q4).
+        img[15 * stride + 20] = 230; // center (w=200)
+        img[15 * stride + 19] = 50; // left (w=20)
+        img[15 * stride + 21] = 130; // right (w=100)
+        img[14 * stride + 20] = 130; // top (w=100)
+        img[16 * stride + 20] = 50; // bottom (w=20)
+        // Expected: mass = 200+20+100+100+20 = 440, sum_dx = +80 -> (80*16+220)/440 = 3 Q4,
+        // sum_dy = -80 -> -3 Q4.
+
+        // Spot B (saturated 2x2 plateau at (40..=41, 30..=31)): must yield ONE single peak (not 4!)
+        // with peak=255 and higher mass than a single hot pixel!
+        img[30 * stride + 40] = 255;
+        img[30 * stride + 41] = 255;
+        img[31 * stride + 40] = 255;
+        img[31 * stride + 41] = 255;
+
+        // Spot C (single isolated saturated hot pixel at (10, 40)): peak=255, smaller mass (225)
+        // so Spot B (peak=255, mass=900) must rank strictly ABOVE Spot C!
+        img[40 * stride + 10] = 255;
+
+        // Spot D (dimmer symmetric peak at (50, 10)): peak=180.
+        img[10 * stride + 50] = 180;
+        img[10 * stride + 49] = 100;
+        img[10 * stride + 51] = 100;
+        img[9 * stride + 50] = 100;
+        img[11 * stride + 50] = 100;
+
+        // Sub-threshold noise (peak=110 < thresh=120) must be ignored.
+        img[25 * stride + 30] = 110;
+
+        let mut all = [BrightSpotQ4::default(); 8];
+        let n = r8_find_bright_spots_q4(&img, stride, w, h, 120, &mut all);
+        assert_eq!(
+            n,
+            4,
+            "expected 4 spots (plateau deduplicated, noise rejected): {:?}",
+            &all[..n]
+        );
+
+        // Sorted descending by (peak, mass): B (255, mass=900), C (255, mass=225), A (230, mass=440), D (180).
+        assert_eq!(all[0].peak, 255);
+        assert_eq!(all[0].mass, 4 * 225);
+        assert_eq!(all[0].cx_q4, 40 * 16 + 8); // exact center of 2x2 plateau (40.5, 30.5)!
+        assert_eq!(all[0].cy_q4, 30 * 16 + 8);
+
+        assert_eq!(all[1].peak, 255);
+        assert_eq!(all[1].mass, 225);
+        assert_eq!(all[1].cx_q4, 10 * 16);
+        assert_eq!(all[1].cy_q4, 40 * 16);
+
+        assert_eq!(all[2].peak, 230);
+        assert_eq!(all[2].mass, 440);
+        assert_eq!(all[2].cx_q4, 20 * 16 + 3);
+        assert_eq!(all[2].cy_q4, 15 * 16 - 3);
+
+        assert_eq!(all[3].peak, 180);
+        assert_eq!(all[3].cx_q4, 50 * 16);
+        assert_eq!(all[3].cy_q4, 10 * 16);
+
+        // Top-2 truncation must match first 2 entries exactly.
+        let mut top2 = [BrightSpotQ4::default(); 2];
+        assert_eq!(
+            r8_find_bright_spots_q4(&img, stride, w, h, 120, &mut top2),
+            2
+        );
+        assert_eq!(top2, all[..2]);
+    }
+
+    #[test]
+    fn draw_key_value_table_rgb565_renders_title_rows_alignment_clips_and_matches_canvas() {
+        let (fb_w, fb_h) = (180usize, 120usize);
+        let stride = fb_w * 2;
+        let rows = [
+            ("FPS", "60.0"),
+            ("EXP", "4.2ms"),
+            ("GAIN", "2.5x"),
+            ("TAGS", "3"),
+        ];
+
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let sentinel = order.rgb(120, 40, 200);
+            let style = KeyValueTableStyle::default_for_order(order);
+            let mut fb_free = vec![0u8; fb_h * stride];
+            let mut fb_canvas = vec![0u8; fb_h * stride];
+            for chunk in fb_free.as_chunks_mut::<2>().0 {
+                *chunk = sentinel;
+            }
+            fb_canvas.copy_from_slice(&fb_free);
+
+            let (rx, ry, rw, rh) = (12usize, 10usize, 136usize, 82usize);
+            draw_key_value_table_rgb565(
+                &mut fb_free,
+                stride,
+                fb_w,
+                fb_h,
+                rx,
+                ry,
+                rw,
+                rh,
+                Some("CAMERA"),
+                &rows,
+                style,
+            );
+            {
+                let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                canvas.draw_key_value_table_rgb565(rx, ry, rw, rh, Some("CAMERA"), &rows, style);
+            }
+            assert_eq!(fb_free, fb_canvas);
+
+            let bcol = style.border.unwrap();
+            let alt_bg = style.alt_row_bg.unwrap();
+            let div_col = style.divider.unwrap();
+            let (
+                mut has_bg,
+                mut has_alt,
+                mut has_hdr,
+                mut has_hfg,
+                mut has_kfg,
+                mut has_vfg,
+                mut has_b,
+                mut has_d,
+            ) = (false, false, false, false, false, false, false, false);
+            let mut max_key_x = 0usize;
+            let mut min_val_x = usize::MAX;
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let p = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                    let inside = x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+                    if !inside {
+                        assert_eq!(p, sentinel, "kv table leaked at ({x},{y})");
+                    } else if p == style.bg {
+                        has_bg = true;
+                    } else if p == alt_bg {
+                        has_alt = true;
+                    } else if p == style.header_bg {
+                        has_hdr = true;
+                    } else if p == style.header_fg {
+                        has_hfg = true;
+                    } else if p == style.key_fg {
+                        has_kfg = true;
+                        max_key_x = max_key_x.max(x);
+                    } else if p == style.value_fg {
+                        has_vfg = true;
+                        min_val_x = min_val_x.min(x);
+                    } else if p == bcol {
+                        has_b = true;
+                    } else if p == div_col {
+                        has_d = true;
+                    }
+                }
+            }
+            assert!(
+                has_bg && has_alt && has_hdr && has_hfg && has_kfg && has_vfg && has_b && has_d,
+                "missing kv table colors"
+            );
+            // Keys must stay left of right-aligned values.
+            assert!(
+                max_key_x < min_val_x,
+                "key ({max_key_x}) overlapped value ({min_val_x})"
+            );
+
+            // Strict clipping when card is tiny / straddles bottom-right edge with long strings.
+            let mut fb_clip = vec![0u8; fb_h * stride];
+            for chunk in fb_clip.as_chunks_mut::<2>().0 {
+                *chunk = sentinel;
+            }
+            let (cx, cy, cw, ch) = (130usize, 88usize, 70usize, 48usize);
+            draw_key_value_table_rgb565(
+                &mut fb_clip,
+                stride,
+                fb_w,
+                fb_h,
+                cx,
+                cy,
+                cw,
+                ch,
+                Some("VERY_LONG_HEADER_TITLE"),
+                &[("VERY_LONG_KEY_NAME", "VERY_LONG_VALUE_12345"), ("B", "2")],
+                style,
+            );
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let p = [fb_clip[y * stride + x * 2], fb_clip[y * stride + x * 2 + 1]];
+                    let in_vis =
+                        x >= cx && x < (cx + cw).min(fb_w) && y >= cy && y < (cy + ch).min(fb_h);
+                    if !in_vis {
+                        assert_eq!(p, sentinel, "clipped kv table leaked at ({x},{y})");
                     }
                 }
             }
