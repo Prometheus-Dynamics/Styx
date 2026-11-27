@@ -532,6 +532,693 @@ pub fn rgb565_swap_endian_band(
     }
 }
 
+/// 2× horizontal integer nearest upscale of an `R8` row (`src_width` → `src_width * 2` bytes),
+/// 2 input bytes → 4 output bytes per 32-bit SWAR step, zero `unsafe`.
+pub fn upscale2x_r8_row(src: &[u8], dst: &mut [u8], src_width: usize) {
+    let src = &src[..src_width];
+    let dst = &mut dst[..src_width * 2];
+
+    let (src_pairs, src_tail) = src.as_chunks::<2>();
+    let (dst_quads, dst_tail) = dst.as_chunks_mut::<4>();
+
+    for (d, s) in dst_quads.iter_mut().zip(src_pairs) {
+        let w = u16::from_le_bytes(*s) as u32;
+        let lo = w & 0x00FF;
+        let hi = w & 0xFF00;
+        let out = lo | (lo << 8) | (hi << 8) | (hi << 16);
+        *d = out.to_le_bytes();
+    }
+
+    if let Some(&v) = src_tail.first() {
+        dst_tail[0] = v;
+        dst_tail[1] = v;
+    }
+}
+
+/// 4× horizontal integer nearest upscale of an `R8` row (`src_width` → `src_width * 4` bytes),
+/// 1 input byte → 4 output bytes via `u32` SWAR splat, zero `unsafe`.
+pub fn upscale4x_r8_row(src: &[u8], dst: &mut [u8], src_width: usize) {
+    let src = &src[..src_width];
+    let dst = &mut dst[..src_width * 4];
+
+    for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+        *d = (u32::from(v) * 0x0101_0101).to_le_bytes();
+    }
+}
+
+fn upscale2x_r8_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    src_width: usize,
+) {
+    let src = &src[..src_width];
+    let dst = &mut dst[..src_width * 4];
+
+    for (d, &g) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+        let px = pack_rgb565(g, g, g);
+        let word = if BIG_ENDIAN {
+            px.swap_bytes() as u32
+        } else {
+            px as u32
+        };
+        *d = (word | (word << 16)).to_le_bytes();
+    }
+}
+
+/// 2× horizontal integer nearest upscale `R8` → little-endian `RGB565` (`FourCc::RGBP`),
+/// `src_width` input bytes → `src_width * 4` output bytes, 1 `u32` store per input pixel.
+pub fn upscale2x_r8_to_rgb565_le_row(src: &[u8], dst: &mut [u8], src_width: usize) {
+    upscale2x_r8_to_rgb565_row_impl::<false>(src, dst, src_width);
+}
+
+/// 2× horizontal integer nearest upscale `R8` → big-endian `RGB565` (`FourCc::RGBR`),
+/// `src_width` input bytes → `src_width * 4` output bytes, 1 `u32` store per input pixel.
+pub fn upscale2x_r8_to_rgb565_be_row(src: &[u8], dst: &mut [u8], src_width: usize) {
+    upscale2x_r8_to_rgb565_row_impl::<true>(src, dst, src_width);
+}
+
+fn upscale4x_r8_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    src_width: usize,
+) {
+    let src = &src[..src_width];
+    let dst = &mut dst[..src_width * 8];
+
+    for (d, &g) in dst.as_chunks_mut::<8>().0.iter_mut().zip(src) {
+        let px = pack_rgb565(g, g, g);
+        let word = if BIG_ENDIAN {
+            px.swap_bytes() as u32
+        } else {
+            px as u32
+        };
+        let pair = (word | (word << 16)).to_le_bytes();
+        d[0..4].copy_from_slice(&pair);
+        d[4..8].copy_from_slice(&pair);
+    }
+}
+
+/// 4× horizontal integer nearest upscale `R8` → little-endian `RGB565` (`FourCc::RGBP`),
+/// `src_width` input bytes → `src_width * 8` output bytes, zero `unsafe`.
+pub fn upscale4x_r8_to_rgb565_le_row(src: &[u8], dst: &mut [u8], src_width: usize) {
+    upscale4x_r8_to_rgb565_row_impl::<false>(src, dst, src_width);
+}
+
+/// 4× horizontal integer nearest upscale `R8` → big-endian `RGB565` (`FourCc::RGBR`),
+/// `src_width` input bytes → `src_width * 8` output bytes, zero `unsafe`.
+pub fn upscale4x_r8_to_rgb565_be_row(src: &[u8], dst: &mut [u8], src_width: usize) {
+    upscale4x_r8_to_rgb565_row_impl::<true>(src, dst, src_width);
+}
+
+/// 2× horizontal integer nearest upscale `RGB565` → `RGB565` (endian-agnostic: works on both
+/// `RGBP` LE and `RGBR` BE). `src_width` is in input pixels (`src_width * 2` → `src_width * 4`
+/// bytes), 2 input pixels → 4 output pixels per 32-bit SWAR step, zero `unsafe`.
+pub fn upscale2x_rgb565_row(src: &[u8], dst: &mut [u8], src_width: usize) {
+    let src = &src[..src_width * 2];
+    let dst = &mut dst[..src_width * 4];
+
+    let (src_pairs, src_tail) = src.as_chunks::<4>();
+    let (dst_quads, dst_tail) = dst.as_chunks_mut::<8>();
+
+    for (d, s) in dst_quads.iter_mut().zip(src_pairs) {
+        let w = u32::from_le_bytes(*s);
+        let lo = w & 0x0000_FFFF;
+        let hi = w & 0xFFFF_0000;
+        let p0 = (lo | (lo << 16)).to_le_bytes();
+        let p1 = (hi | (hi >> 16)).to_le_bytes();
+        d[0..4].copy_from_slice(&p0);
+        d[4..8].copy_from_slice(&p1);
+    }
+
+    if !src_tail.is_empty() {
+        let p = u16::from_le_bytes([src_tail[0], src_tail[1]]) as u32;
+        dst_tail[..4].copy_from_slice(&(p | (p << 16)).to_le_bytes());
+    }
+}
+
+/// 4× horizontal integer nearest upscale `RGB565` → `RGB565` (endian-agnostic: works on both
+/// `RGBP` LE and `RGBR` BE). `src_width` is in input pixels (`src_width * 2` → `src_width * 8`
+/// bytes), zero `unsafe`.
+pub fn upscale4x_rgb565_row(src: &[u8], dst: &mut [u8], src_width: usize) {
+    let src = &src[..src_width * 2];
+    let dst = &mut dst[..src_width * 8];
+
+    for (d, s) in dst
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<2>().0)
+    {
+        let p = u16::from_le_bytes(*s) as u32;
+        let pair = (p | (p << 16)).to_le_bytes();
+        d[0..4].copy_from_slice(&pair);
+        d[4..8].copy_from_slice(&pair);
+    }
+}
+
+/// Generic vertical-repeating row-band upscale driver: computes each distinct source row once
+/// into `dst_band` and reuses it via `copy_within` for adjacent repeated output rows in `y_range`.
+#[allow(clippy::too_many_arguments)]
+fn upscale_band_driver<const SHIFT: usize>(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    src_width: usize,
+    dst_row_bytes: usize,
+    y_range: Range<usize>,
+    row_fn: impl Fn(&[u8], &mut [u8], usize),
+) {
+    let start = y_range.start;
+    let mut last_sy: Option<usize> = None;
+    let mut last_dst_off = 0usize;
+
+    for y in y_range {
+        let sy = y >> SHIFT;
+        let dst_off = (y - start) * dst_stride;
+        if last_sy == Some(sy) {
+            dst_band.copy_within(last_dst_off..last_dst_off + dst_row_bytes, dst_off);
+        } else {
+            row_fn(&src[sy * src_stride..], &mut dst_band[dst_off..], src_width);
+            last_sy = Some(sy);
+            last_dst_off = dst_off;
+        }
+    }
+}
+
+/// Row-band helper: 2× nearest upscale `R8` → `R8` over **output** rows `y_range` (`dst_band`
+/// covers only `y_range`, `dst_stride >= src_width * 2`).
+pub fn upscale2x_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    src_width: usize,
+    y_range: Range<usize>,
+) {
+    upscale_band_driver::<1>(
+        src,
+        src_stride,
+        dst_band,
+        dst_stride,
+        src_width,
+        src_width * 2,
+        y_range,
+        upscale2x_r8_row,
+    );
+}
+
+/// Row-band helper: 4× nearest upscale `R8` → `R8` over **output** rows `y_range` (`dst_band`
+/// covers only `y_range`, `dst_stride >= src_width * 4`).
+pub fn upscale4x_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    src_width: usize,
+    y_range: Range<usize>,
+) {
+    upscale_band_driver::<2>(
+        src,
+        src_stride,
+        dst_band,
+        dst_stride,
+        src_width,
+        src_width * 4,
+        y_range,
+        upscale4x_r8_row,
+    );
+}
+
+/// Row-band helper: 2× nearest upscale `R8` → `RGB565` LE over **output** rows `y_range`.
+pub fn upscale2x_r8_to_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    src_width: usize,
+    y_range: Range<usize>,
+) {
+    upscale_band_driver::<1>(
+        src,
+        src_stride,
+        dst_band,
+        dst_stride,
+        src_width,
+        src_width * 4,
+        y_range,
+        upscale2x_r8_to_rgb565_le_row,
+    );
+}
+
+/// Row-band helper: 2× nearest upscale `R8` → `RGB565` BE over **output** rows `y_range`.
+pub fn upscale2x_r8_to_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    src_width: usize,
+    y_range: Range<usize>,
+) {
+    upscale_band_driver::<1>(
+        src,
+        src_stride,
+        dst_band,
+        dst_stride,
+        src_width,
+        src_width * 4,
+        y_range,
+        upscale2x_r8_to_rgb565_be_row,
+    );
+}
+
+/// Row-band helper: 4× nearest upscale `R8` → `RGB565` LE over **output** rows `y_range`.
+pub fn upscale4x_r8_to_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    src_width: usize,
+    y_range: Range<usize>,
+) {
+    upscale_band_driver::<2>(
+        src,
+        src_stride,
+        dst_band,
+        dst_stride,
+        src_width,
+        src_width * 8,
+        y_range,
+        upscale4x_r8_to_rgb565_le_row,
+    );
+}
+
+/// Row-band helper: 4× nearest upscale `R8` → `RGB565` BE over **output** rows `y_range`.
+pub fn upscale4x_r8_to_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    src_width: usize,
+    y_range: Range<usize>,
+) {
+    upscale_band_driver::<2>(
+        src,
+        src_stride,
+        dst_band,
+        dst_stride,
+        src_width,
+        src_width * 8,
+        y_range,
+        upscale4x_r8_to_rgb565_be_row,
+    );
+}
+
+/// Row-band helper: 2× nearest upscale `RGB565` → `RGB565` (endian-agnostic) over **output** rows
+/// `y_range`.
+pub fn upscale2x_rgb565_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    src_width: usize,
+    y_range: Range<usize>,
+) {
+    upscale_band_driver::<1>(
+        src,
+        src_stride,
+        dst_band,
+        dst_stride,
+        src_width,
+        src_width * 4,
+        y_range,
+        upscale2x_rgb565_row,
+    );
+}
+
+/// Row-band helper: 4× nearest upscale `RGB565` → `RGB565` (endian-agnostic) over **output** rows
+/// `y_range`.
+pub fn upscale4x_rgb565_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    src_width: usize,
+    y_range: Range<usize>,
+) {
+    upscale_band_driver::<2>(
+        src,
+        src_stride,
+        dst_band,
+        dst_stride,
+        src_width,
+        src_width * 8,
+        y_range,
+        upscale4x_rgb565_row,
+    );
+}
+
+/// Writes `tile[0..tile_h][0..tile_w]` sequentially into `dst_band` starting at `(dx0, dy0 - start)`
+/// using 32-bit paired writes for full pairs.
+#[inline(always)]
+fn flush_rgb565_tile(
+    tile: &[[u16; 8]; 8],
+    tile_w: usize,
+    tile_h: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dx0: usize,
+    local_dy0: usize,
+) {
+    let pairs = tile_w / 2;
+    let has_tail = (tile_w & 1) != 0;
+    for r in 0..tile_h {
+        let row = &tile[r];
+        let dst_row = &mut dst_band[(local_dy0 + r) * dst_stride + dx0 * 2..];
+        let (dst_pairs, _) = dst_row[..pairs * 4].as_chunks_mut::<4>();
+        for (p, d) in dst_pairs.iter_mut().enumerate() {
+            let w = (row[p * 2] as u32) | ((row[p * 2 + 1] as u32) << 16);
+            *d = w.to_le_bytes();
+        }
+        if has_tail {
+            let bytes = row[tile_w - 1].to_le_bytes();
+            let off = pairs * 4;
+            dst_row[off] = bytes[0];
+            dst_row[off + 1] = bytes[1];
+        }
+    }
+}
+
+/// Cache-tiled (8×8 stack tile = 128 B, zero heap, zero `unsafe`) 90° clockwise `RGB565` rotation
+/// over **output** rows `y_range` (`0..src_w`).
+///
+/// Maps source `(sx, sy)` of a `src_w × src_h` image (`src_stride >= src_w * 2`) to destination
+/// `(dx, dy) = (src_h - 1 - sy, sx)` in an output image of dimensions `src_h × src_w`
+/// (`dst_stride >= src_h * 2`). `dst_band` covers only rows `y_range` (`y_range.end <= src_w`),
+/// so N cores can rotate horizontal bands of the output in parallel via `split_at_mut`.
+/// Works identically for `RGBP` (LE) and `RGBR` (BE).
+#[allow(clippy::too_many_arguments)]
+pub fn rotate90_cw_rgb565_band(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if src_w == 0 || src_h == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    let end = y_range.end;
+    let mut tile = [[0u16; 8]; 8];
+
+    let mut dy0 = start;
+    while dy0 < end {
+        let tile_h = (end - dy0).min(8); // spans sx in dy0 .. dy0 + tile_h
+        let mut dx0 = 0;
+        while dx0 < src_h {
+            let tile_w = (src_h - dx0).min(8);
+            // dx = src_h - 1 - sy  =>  sy = src_h - 1 - (dx0 + c)
+            // Read each source row `sy` sequentially across `sx = dy0 .. dy0 + tile_h`.
+            #[allow(clippy::needless_range_loop)]
+            for c in 0..tile_w {
+                let sy = src_h - 1 - (dx0 + c);
+                let src_row = &src[sy * src_stride + dy0 * 2..];
+                for (r, px) in src_row[..tile_h * 2].as_chunks::<2>().0.iter().enumerate() {
+                    tile[r][c] = u16::from_le_bytes(*px);
+                }
+            }
+            flush_rgb565_tile(
+                &tile,
+                tile_w,
+                tile_h,
+                dst_band,
+                dst_stride,
+                dx0,
+                dy0 - start,
+            );
+            dx0 += 8;
+        }
+        dy0 += 8;
+    }
+}
+
+/// Whole-frame cache-tiled 90° clockwise `RGB565` rotation (`src_w × src_h` → `src_h × src_w`),
+/// zero heap, zero `unsafe`.
+pub fn rotate90_cw_rgb565(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    rotate90_cw_rgb565_band(src, src_w, src_h, src_stride, dst, dst_stride, 0..src_w);
+}
+
+/// Cache-tiled (8×8 stack tile = 128 B, zero heap, zero `unsafe`) 270° clockwise (90° CCW)
+/// `RGB565` rotation over **output** rows `y_range` (`0..src_w`).
+///
+/// Maps source `(sx, sy)` of a `src_w × src_h` image (`src_stride >= src_w * 2`) to destination
+/// `(dx, dy) = (sy, src_w - 1 - sx)` in an output image of dimensions `src_h × src_w`
+/// (`dst_stride >= src_h * 2`). `dst_band` covers only rows `y_range` (`y_range.end <= src_w`).
+/// Works identically for `RGBP` (LE) and `RGBR` (BE).
+#[allow(clippy::too_many_arguments)]
+pub fn rotate270_ccw_rgb565_band(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if src_w == 0 || src_h == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    let end = y_range.end;
+    let mut tile = [[0u16; 8]; 8];
+
+    let mut dy0 = start;
+    while dy0 < end {
+        let tile_h = (end - dy0).min(8);
+        // dy = src_w - 1 - sx  =>  sx ranges from sx_lo = src_w - (dy0 + tile_h) to sx_lo + tile_h
+        let sx_lo = src_w - (dy0 + tile_h);
+        let mut dx0 = 0;
+        while dx0 < src_h {
+            let tile_w = (src_h - dx0).min(8);
+            // dx = sy = dx0 + c; read each source row sequentially across sx_lo .. sx_lo + tile_h.
+            #[allow(clippy::needless_range_loop)]
+            for c in 0..tile_w {
+                let sy = dx0 + c;
+                let src_row = &src[sy * src_stride + sx_lo * 2..];
+                for (k, px) in src_row[..tile_h * 2].as_chunks::<2>().0.iter().enumerate() {
+                    let r = tile_h - 1 - k;
+                    tile[r][c] = u16::from_le_bytes(*px);
+                }
+            }
+            flush_rgb565_tile(
+                &tile,
+                tile_w,
+                tile_h,
+                dst_band,
+                dst_stride,
+                dx0,
+                dy0 - start,
+            );
+            dx0 += 8;
+        }
+        dy0 += 8;
+    }
+}
+
+/// Whole-frame cache-tiled 270° clockwise (90° CCW) `RGB565` rotation (`src_w × src_h` →
+/// `src_h × src_w`), zero heap, zero `unsafe`.
+pub fn rotate270_ccw_rgb565(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    rotate270_ccw_rgb565_band(src, src_w, src_h, src_stride, dst, dst_stride, 0..src_w);
+}
+
+fn rgb888_to_rgb565_row_impl<const BIG_ENDIAN: bool>(src: &[u8], dst: &mut [u8], width: usize) {
+    let src = &src[..width * 3];
+    let dst = &mut dst[..width * 2];
+
+    let (src_pairs, src_tail) = src.as_chunks::<6>();
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
+
+    for (d, s) in dst_pairs.iter_mut().zip(src_pairs) {
+        let r = (s[0] as u32) | ((s[3] as u32) << 16);
+        let g = (s[1] as u32) | ((s[4] as u32) << 16);
+        let b = (s[2] as u32) | ((s[5] as u32) << 16);
+        let pair_le =
+            ((r & 0x00F8_00F8) << 8) | ((g & 0x00FC_00FC) << 3) | ((b >> 3) & 0x001F_001F);
+        let packed = if BIG_ENDIAN {
+            swap_u16_pair(pair_le)
+        } else {
+            pair_le
+        };
+        *d = packed.to_le_bytes();
+    }
+
+    if !dst_tail.is_empty() {
+        let px = pack_rgb565(src_tail[0], src_tail[1], src_tail[2]);
+        let bytes = if BIG_ENDIAN {
+            px.to_be_bytes()
+        } else {
+            px.to_le_bytes()
+        };
+        dst_tail[0] = bytes[0];
+        dst_tail[1] = bytes[1];
+    }
+}
+
+/// `RGB888` (`RG24` / `RGB3`) → little-endian `RGB565` (`FourCc::RGBP`), 2 pixels per 32-bit SWAR
+/// step, zero `unsafe`.
+pub fn rgb888_to_rgb565_le_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgb888_to_rgb565_row_impl::<false>(src, dst, width);
+}
+
+/// `RGB888` (`RG24` / `RGB3`) → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD order), 2 pixels per
+/// 32-bit SWAR step, zero `unsafe`.
+pub fn rgb888_to_rgb565_be_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgb888_to_rgb565_row_impl::<true>(src, dst, width);
+}
+
+#[inline(always)]
+const fn pack_rgba_u32_to_rgb565(w: u32) -> u32 {
+    // `[R, G, B, A]` in LE `u32`: R in bits 0..8, G in 8..16, B in 16..24.
+    ((w & 0x0000_00F8) << 8) | ((w & 0x0000_FC00) >> 5) | ((w & 0x00F8_0000) >> 19)
+}
+
+fn rgba8888_to_rgb565_row_impl<const BIG_ENDIAN: bool>(src: &[u8], dst: &mut [u8], width: usize) {
+    let src = &src[..width * 4];
+    let dst = &mut dst[..width * 2];
+
+    let (src_pairs, src_tail) = src.as_chunks::<8>();
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
+
+    for (d, s) in dst_pairs.iter_mut().zip(src_pairs) {
+        let (s_lo, s_hi) = s.as_chunks::<4>().0.split_at(1);
+        let p0 = pack_rgba_u32_to_rgb565(u32::from_le_bytes(s_lo[0]));
+        let p1 = pack_rgba_u32_to_rgb565(u32::from_le_bytes(s_hi[0]));
+        let pair_le = p0 | (p1 << 16);
+        let packed = if BIG_ENDIAN {
+            swap_u16_pair(pair_le)
+        } else {
+            pair_le
+        };
+        *d = packed.to_le_bytes();
+    }
+
+    if !dst_tail.is_empty() {
+        let px = pack_rgb565(src_tail[0], src_tail[1], src_tail[2]);
+        let bytes = if BIG_ENDIAN {
+            px.to_be_bytes()
+        } else {
+            px.to_le_bytes()
+        };
+        dst_tail[0] = bytes[0];
+        dst_tail[1] = bytes[1];
+    }
+}
+
+/// `RGBA8888` (`RGBA` / `XB24`) → little-endian `RGB565` (`FourCc::RGBP`), 2 pixels per 32-bit
+/// SWAR step, zero `unsafe`.
+pub fn rgba8888_to_rgb565_le_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgba8888_to_rgb565_row_impl::<false>(src, dst, width);
+}
+
+/// `RGBA8888` (`RGBA` / `XB24`) → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD order), 2 pixels
+/// per 32-bit SWAR step, zero `unsafe`.
+pub fn rgba8888_to_rgb565_be_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgba8888_to_rgb565_row_impl::<true>(src, dst, width);
+}
+
+/// Row-band helper: `RGB888` → `RGB565` LE over rows `y_range`.
+pub fn rgb888_to_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgb888_to_rgb565_le_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: `RGB888` → `RGB565` BE over rows `y_range`.
+pub fn rgb888_to_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgb888_to_rgb565_be_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: `RGBA8888` → `RGB565` LE over rows `y_range`.
+pub fn rgba8888_to_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgba8888_to_rgb565_le_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: `RGBA8888` → `RGB565` BE over rows `y_range`.
+pub fn rgba8888_to_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgba8888_to_rgb565_be_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +1411,180 @@ mod tests {
             rgb565_swap_endian_band(&full_lut, rgb_stride, b1, rgb_stride, w, 3..h);
         }
         assert_eq!(split_swap, full_swap);
+    }
+
+    #[test]
+    fn upscale_2x_and_4x_rows_and_split_bands_match_oracle() {
+        for src_w in [0usize, 1, 2, 3, 4, 5, 7, 15, 64] {
+            let r8: std::vec::Vec<u8> = (0..src_w).map(|i| ((i * 59 + 13) & 0xFF) as u8).collect();
+            let rgb565: std::vec::Vec<u8> = (0..src_w * 2)
+                .map(|i| ((i * 83 + 5) & 0xFF) as u8)
+                .collect();
+
+            // 2x & 4x R8 -> R8
+            let mut got2 = vec![0xAA; src_w * 2];
+            let mut got4 = vec![0xAA; src_w * 4];
+            upscale2x_r8_row(&r8, &mut got2, src_w);
+            upscale4x_r8_row(&r8, &mut got4, src_w);
+            for i in 0..src_w {
+                assert_eq!(&got2[i * 2..i * 2 + 2], &[r8[i]; 2]);
+                assert_eq!(&got4[i * 4..i * 4 + 4], &[r8[i]; 4]);
+            }
+
+            // 2x & 4x R8 -> RGB565 LE & BE
+            let mut g2_le = vec![0xBB; src_w * 4];
+            let mut g2_be = vec![0xBB; src_w * 4];
+            let mut g4_le = vec![0xBB; src_w * 8];
+            let mut g4_be = vec![0xBB; src_w * 8];
+            upscale2x_r8_to_rgb565_le_row(&r8, &mut g2_le, src_w);
+            upscale2x_r8_to_rgb565_be_row(&r8, &mut g2_be, src_w);
+            upscale4x_r8_to_rgb565_le_row(&r8, &mut g4_le, src_w);
+            upscale4x_r8_to_rgb565_be_row(&r8, &mut g4_be, src_w);
+            for i in 0..src_w {
+                let px = pack_rgb565(r8[i], r8[i], r8[i]);
+                let le = px.to_le_bytes();
+                let be = px.to_be_bytes();
+                assert_eq!(&g2_le[i * 4..i * 4 + 4], &[le[0], le[1], le[0], le[1]]);
+                assert_eq!(&g2_be[i * 4..i * 4 + 4], &[be[0], be[1], be[0], be[1]]);
+                assert_eq!(
+                    &g4_le[i * 8..i * 8 + 8],
+                    &[le[0], le[1], le[0], le[1], le[0], le[1], le[0], le[1]]
+                );
+                assert_eq!(
+                    &g4_be[i * 8..i * 8 + 8],
+                    &[be[0], be[1], be[0], be[1], be[0], be[1], be[0], be[1]]
+                );
+            }
+
+            // 2x & 4x RGB565 -> RGB565
+            let mut p2 = vec![0xCC; src_w * 4];
+            let mut p4 = vec![0xCC; src_w * 8];
+            upscale2x_rgb565_row(&rgb565, &mut p2, src_w);
+            upscale4x_rgb565_row(&rgb565, &mut p4, src_w);
+            for i in 0..src_w {
+                let a = rgb565[i * 2];
+                let b = rgb565[i * 2 + 1];
+                assert_eq!(&p2[i * 4..i * 4 + 4], &[a, b, a, b]);
+                assert_eq!(&p4[i * 8..i * 8 + 8], &[a, b, a, b, a, b, a, b]);
+            }
+        }
+
+        // Band split at odd output rows (e.g., splitting a 4x upscale inside a repeated 4-row block!).
+        let (sw, sh) = (11usize, 7usize);
+        let s_stride = sw + 5;
+        let d4_stride = sw * 8 + 4;
+        let src: std::vec::Vec<u8> = (0..s_stride * sh).map(|i| (i * 31) as u8).collect();
+        let out_h = sh * 4;
+        let mut full = vec![0xDD; d4_stride * out_h];
+        upscale4x_r8_to_rgb565_be_band(&src, s_stride, &mut full, d4_stride, sw, 0..out_h);
+        let mut split = vec![0xDD; d4_stride * out_h];
+        {
+            // Split at y = 5 (mid-block of sy = 1) and y = 19 (mid-block of sy = 4).
+            let (b0, rest) = split.split_at_mut(5 * d4_stride);
+            let (b1, b2) = rest.split_at_mut(14 * d4_stride);
+            upscale4x_r8_to_rgb565_be_band(&src, s_stride, b0, d4_stride, sw, 0..5);
+            upscale4x_r8_to_rgb565_be_band(&src, s_stride, b1, d4_stride, sw, 5..19);
+            upscale4x_r8_to_rgb565_be_band(&src, s_stride, b2, d4_stride, sw, 19..out_h);
+        }
+        assert_eq!(split, full);
+    }
+
+    #[test]
+    fn rotate90_cw_and_270_ccw_rgb565_match_oracle_and_invert() {
+        for (w, h) in [(1usize, 1usize), (7, 9), (8, 8), (17, 25), (32, 24)] {
+            let src_stride = w * 2 + 6;
+            let dst_stride = h * 2 + 4;
+            let mut src = vec![0xAA; src_stride * h];
+            for sy in 0..h {
+                for sx in 0..w {
+                    let px = (((sy * 31 + sx) & 0xFFFF) as u16).to_le_bytes();
+                    src[sy * src_stride + sx * 2] = px[0];
+                    src[sy * src_stride + sx * 2 + 1] = px[1];
+                }
+            }
+
+            let mut cw = vec![0xBB; dst_stride * w];
+            let mut ccw = vec![0xBB; dst_stride * w];
+            rotate90_cw_rgb565(&src, w, h, src_stride, &mut cw, dst_stride);
+            rotate270_ccw_rgb565(&src, w, h, src_stride, &mut ccw, dst_stride);
+
+            // Check exact coordinate mapping against naive oracle.
+            for sy in 0..h {
+                for sx in 0..w {
+                    let s_off = sy * src_stride + sx * 2;
+                    let want = &src[s_off..s_off + 2];
+
+                    let (dx_cw, dy_cw) = (h - 1 - sy, sx);
+                    let cw_off = dy_cw * dst_stride + dx_cw * 2;
+                    assert_eq!(&cw[cw_off..cw_off + 2], want, "CW ({w}x{h}) at ({sx},{sy})");
+
+                    let (dx_ccw, dy_ccw) = (sy, w - 1 - sx);
+                    let ccw_off = dy_ccw * dst_stride + dx_ccw * 2;
+                    assert_eq!(
+                        &ccw[ccw_off..ccw_off + 2],
+                        want,
+                        "CCW ({w}x{h}) at ({sx},{sy})"
+                    );
+                }
+            }
+
+            // CW followed by CCW restores original image exactly.
+            let mut roundtrip = vec![0xCC; src_stride * h];
+            rotate270_ccw_rgb565(&cw, h, w, dst_stride, &mut roundtrip, src_stride);
+            for sy in 0..h {
+                assert_eq!(
+                    &roundtrip[sy * src_stride..sy * src_stride + w * 2],
+                    &src[sy * src_stride..sy * src_stride + w * 2]
+                );
+            }
+
+            // Multi-band split parity (split output rows at non-8-multiple boundary).
+            if w >= 5 {
+                let mid = w / 2 + 1;
+                let mut cw_split = vec![0xBB; dst_stride * w];
+                let mut ccw_split = vec![0xBB; dst_stride * w];
+                {
+                    let (b0, b1) = cw_split.split_at_mut(mid * dst_stride);
+                    rotate90_cw_rgb565_band(&src, w, h, src_stride, b0, dst_stride, 0..mid);
+                    rotate90_cw_rgb565_band(&src, w, h, src_stride, b1, dst_stride, mid..w);
+                }
+                {
+                    let (b0, b1) = ccw_split.split_at_mut(mid * dst_stride);
+                    rotate270_ccw_rgb565_band(&src, w, h, src_stride, b0, dst_stride, 0..mid);
+                    rotate270_ccw_rgb565_band(&src, w, h, src_stride, b1, dst_stride, mid..w);
+                }
+                assert_eq!(cw_split, cw);
+                assert_eq!(ccw_split, ccw);
+            }
+        }
+    }
+
+    #[test]
+    fn rgb888_and_rgba8888_to_rgb565_match_oracle() {
+        for width in [0usize, 1, 2, 3, 4, 5, 7, 15, 64, 172] {
+            let rgb888: std::vec::Vec<u8> = (0..width * 3)
+                .map(|i| ((i * 73 + 11) & 0xFF) as u8)
+                .collect();
+            let mut rgba8888 = std::vec::Vec::with_capacity(width * 4);
+            let mut want_le = std::vec::Vec::with_capacity(width * 2);
+            let mut want_be = std::vec::Vec::with_capacity(width * 2);
+            for i in 0..width {
+                let (r, g, b) = (rgb888[i * 3], rgb888[i * 3 + 1], rgb888[i * 3 + 2]);
+                rgba8888.extend_from_slice(&[r, g, b, (i * 19) as u8]);
+                let px = pack_rgb565(r, g, b);
+                want_le.extend_from_slice(&px.to_le_bytes());
+                want_be.extend_from_slice(&px.to_be_bytes());
+            }
+
+            let mut got = vec![0xEE; width * 2];
+            rgb888_to_rgb565_le_row(&rgb888, &mut got, width);
+            assert_eq!(got, want_le, "rgb888 LE width={width}");
+            rgb888_to_rgb565_be_row(&rgb888, &mut got, width);
+            assert_eq!(got, want_be, "rgb888 BE width={width}");
+            rgba8888_to_rgb565_le_row(&rgba8888, &mut got, width);
+            assert_eq!(got, want_le, "rgba8888 LE width={width}");
+            rgba8888_to_rgb565_be_row(&rgba8888, &mut got, width);
+            assert_eq!(got, want_be, "rgba8888 BE width={width}");
+        }
     }
 }
