@@ -7033,6 +7033,872 @@ pub fn draw_big_digits_rgb565(
     (total_w, total_h)
 }
 
+/// Exact channel-isolated `(3 * a + b + 2) >> 2` for two packed LE `RGB565` pixels in `u32`
+/// (zero unpack-to-RGB888, zero multiplies, bit-exact on all `R5:G6:B5` channel values).
+#[inline(always)]
+const fn blend_3_1_rgb565_u32(a: u32, b: u32) -> u32 {
+    avg2_ceil_rgb565_u32(a, avg2_floor_rgb565_u32(a, b))
+}
+
+#[inline(always)]
+fn expand_2_to_4_bilinear_rgb565<const BIG_ENDIAN: bool>(
+    v_cur: u32,
+    v_prev: u16,
+    v_next: u16,
+    dst8: &mut [u8; 8],
+) {
+    let v_left = (v_cur << 16) | (v_prev as u32);
+    let v_right = (v_cur >> 16) | ((v_next as u32) << 16);
+    let even = blend_3_1_rgb565_u32(v_cur, v_left);
+    let odd = blend_3_1_rgb565_u32(v_cur, v_right);
+    let out0_le = (even & 0x0000_FFFF) | (odd << 16);
+    let out1_le = (even >> 16) | (odd & 0xFFFF_0000);
+    let (w0, w1) = if BIG_ENDIAN {
+        (swap_u16_pair(out0_le), swap_u16_pair(out1_le))
+    } else {
+        (out0_le, out1_le)
+    };
+    let q = dst8.as_chunks_mut::<4>().0;
+    q[0] = w0.to_le_bytes();
+    q[1] = w1.to_le_bytes();
+}
+
+#[inline(always)]
+fn load_rgb565_pair_le<const BIG_ENDIAN: bool>(bytes: &[u8; 4]) -> u32 {
+    let raw = u32::from_le_bytes(*bytes);
+    if BIG_ENDIAN { swap_u16_pair(raw) } else { raw }
+}
+
+#[inline(always)]
+fn load_rgb565_one_le<const BIG_ENDIAN: bool>(b0: u8, b1: u8) -> u16 {
+    if BIG_ENDIAN {
+        u16::from_be_bytes([b0, b1])
+    } else {
+        u16::from_le_bytes([b0, b1])
+    }
+}
+
+fn bilinear_upscale_2x_rgb565_row_impl<const BIG_ENDIAN: bool>(
+    major_row: &[u8],
+    minor_row: &[u8],
+    dst: &mut [u8],
+    src_width: usize,
+) {
+    if src_width == 0 {
+        return;
+    }
+    let major = &major_row[..src_width * 2];
+    let minor = &minor_row[..src_width * 2];
+    let dst = &mut dst[..src_width * 4];
+
+    if src_width == 1 {
+        let a = load_rgb565_one_le::<BIG_ENDIAN>(major[0], major[1]) as u32;
+        let b = load_rgb565_one_le::<BIG_ENDIAN>(minor[0], minor[1]) as u32;
+        let v0 = blend_3_1_rgb565_u32(a, b) & 0xFFFF;
+        let pair_le = v0 | (v0 << 16);
+        let out = if BIG_ENDIAN {
+            swap_u16_pair(pair_le)
+        } else {
+            pair_le
+        };
+        dst[..4].copy_from_slice(&out.to_le_bytes());
+        return;
+    }
+
+    let (maj_pairs, maj_rem) = major.as_chunks::<4>();
+    let (min_pairs, min_rem) = minor.as_chunks::<4>();
+    let (dst_octs, dst_rem) = dst.as_chunks_mut::<8>();
+
+    let mut v_cur = blend_3_1_rgb565_u32(
+        load_rgb565_pair_le::<BIG_ENDIAN>(&maj_pairs[0]),
+        load_rgb565_pair_le::<BIG_ENDIAN>(&min_pairs[0]),
+    );
+    let mut v_prev = (v_cur & 0xFFFF) as u16;
+    let last_pair = maj_pairs.len() - 1;
+
+    for i in 0..last_pair {
+        let v_nxt = blend_3_1_rgb565_u32(
+            load_rgb565_pair_le::<BIG_ENDIAN>(&maj_pairs[i + 1]),
+            load_rgb565_pair_le::<BIG_ENDIAN>(&min_pairs[i + 1]),
+        );
+        expand_2_to_4_bilinear_rgb565::<BIG_ENDIAN>(
+            v_cur,
+            v_prev,
+            (v_nxt & 0xFFFF) as u16,
+            &mut dst_octs[i],
+        );
+        v_prev = (v_cur >> 16) as u16;
+        v_cur = v_nxt;
+    }
+
+    if maj_rem.is_empty() {
+        let v_last = (v_cur >> 16) as u16;
+        expand_2_to_4_bilinear_rgb565::<BIG_ENDIAN>(
+            v_cur,
+            v_prev,
+            v_last,
+            &mut dst_octs[last_pair],
+        );
+    } else {
+        let a = load_rgb565_one_le::<BIG_ENDIAN>(maj_rem[0], maj_rem[1]) as u32;
+        let b = load_rgb565_one_le::<BIG_ENDIAN>(min_rem[0], min_rem[1]) as u32;
+        let v_tail = (blend_3_1_rgb565_u32(a, b) & 0xFFFF) as u16;
+        expand_2_to_4_bilinear_rgb565::<BIG_ENDIAN>(
+            v_cur,
+            v_prev,
+            v_tail,
+            &mut dst_octs[last_pair],
+        );
+        let tail_prev = (v_cur >> 16) as u16;
+        let e = blend_3_1_rgb565_u32(v_tail as u32, tail_prev as u32) & 0xFFFF;
+        let pair_le = e | ((v_tail as u32) << 16);
+        let out = if BIG_ENDIAN {
+            swap_u16_pair(pair_le)
+        } else {
+            pair_le
+        };
+        dst_rem[..4].copy_from_slice(&out.to_le_bytes());
+    }
+}
+
+/// Smooth 2× bit-masked SWAR little-endian `RGB565` (`FourCc::RGBP`) bilinear upscaler for one
+/// output row (2 input pixels → 4 output pixels per 32-bit SWAR step, zero unpack-to-`RGB888`,
+/// zero multiplies, zero floats, zero `unsafe`).
+///
+/// `major_row` (weight `3/4`) and `minor_row` (weight `1/4`) must hold at least `src_width * 2`
+/// bytes; `dst` at least `src_width * 4` bytes.
+pub fn bilinear_upscale_2x_rgb565_le_row(
+    major_row: &[u8],
+    minor_row: &[u8],
+    dst: &mut [u8],
+    src_width: usize,
+) {
+    bilinear_upscale_2x_rgb565_row_impl::<false>(major_row, minor_row, dst, src_width);
+}
+
+/// Smooth 2× bit-masked SWAR big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order) bilinear
+/// upscaler for one output row (zero unpack-to-`RGB888`, zero floats, zero `unsafe`).
+pub fn bilinear_upscale_2x_rgb565_be_row(
+    major_row: &[u8],
+    minor_row: &[u8],
+    dst: &mut [u8],
+    src_width: usize,
+) {
+    bilinear_upscale_2x_rgb565_row_impl::<true>(major_row, minor_row, dst, src_width);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bilinear_upscale_2x_rgb565_band_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if src_width == 0 || src_height == 0 || y_range.is_empty() {
+        return;
+    }
+    let max_sy = src_height - 1;
+    let start = y_range.start;
+    for dy in y_range {
+        let sy = (dy >> 1).min(max_sy);
+        let minor_sy = if (dy & 1) == 0 {
+            sy.saturating_sub(1)
+        } else {
+            (sy + 1).min(max_sy)
+        };
+        bilinear_upscale_2x_rgb565_row_impl::<BIG_ENDIAN>(
+            &src[sy * src_stride..],
+            &src[minor_sy * src_stride..],
+            &mut dst_band[(dy - start) * dst_stride..],
+            src_width,
+        );
+    }
+}
+
+/// Row-band helper: smooth 2× bit-masked SWAR little-endian `RGB565` (`FourCc::RGBP`) bilinear
+/// upscaler over output rows `y_range` (`0..(2 * src_height)`) with exact N-core split parity,
+/// zero floats, zero unpack-to-`RGB888`, and zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bilinear_upscale_2x_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    bilinear_upscale_2x_rgb565_band_impl::<false>(
+        src, src_stride, src_width, src_height, dst_band, dst_stride, y_range,
+    );
+}
+
+/// Row-band helper: smooth 2× bit-masked SWAR big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire
+/// order) bilinear upscaler over output rows `y_range` (`0..(2 * src_height)`) with exact N-core
+/// split parity, zero floats, zero unpack-to-`RGB888`, and zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bilinear_upscale_2x_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    bilinear_upscale_2x_rgb565_band_impl::<true>(
+        src, src_stride, src_width, src_height, dst_band, dst_stride, y_range,
+    );
+}
+
+/// Exact division-free Porter-Duff source-over composite of one straight-alpha `RGBA8888` pixel
+/// `[r_s, g_s, b_s, a]` (`1 <= a <= 254`) over an `RGB565` destination pixel using RB-pair SWAR
+/// `(x + 128 + ((x + 128) >> 8)) >> 8` (bit-exact round-to-nearest `/ 255`, zero div, zero float).
+#[inline(always)]
+fn porter_duff_over_one_rgb565<const BIG_ENDIAN: bool>(
+    r_s: u8,
+    g_s: u8,
+    b_s: u8,
+    a: u8,
+    dst_px: &mut [u8],
+) {
+    let bg = load_rgb565_one_le::<BIG_ENDIAN>(dst_px[0], dst_px[1]) as u32;
+    let r5 = (bg >> 11) & 0x1F;
+    let g6 = (bg >> 5) & 0x3F;
+    let b5 = bg & 0x1F;
+    let r_d = (r5 << 3) | (r5 >> 2);
+    let g_d = (g6 << 2) | (g6 >> 4);
+    let b_d = (b5 << 3) | (b5 >> 2);
+
+    let a32 = a as u32;
+    let inv_a = 255 - a32;
+
+    // RB-pair SWAR: max lane = 255 * 255 + 128 + 254 = 65407 <= 65535 (zero cross-lane carry).
+    let src_rb = ((r_s as u32) << 16) | (b_s as u32);
+    let dst_rb = (r_d << 16) | b_d;
+    let t_rb = src_rb * a32 + dst_rb * inv_a;
+    let x_rb = t_rb + 0x0080_0080;
+    let rb_out = (x_rb + ((x_rb >> 8) & 0x00FF_00FF)) >> 8;
+
+    let t_g = (g_s as u32) * a32 + g_d * inv_a;
+    let x_g = t_g + 128;
+    let g_out = (x_g + (x_g >> 8)) >> 8;
+
+    let packed =
+        (((rb_out & 0x00F8_0000) >> 8) | ((g_out & 0xFC) << 3) | ((rb_out & 0xF8) >> 3)) as u16;
+    let bytes = if BIG_ENDIAN {
+        packed.to_be_bytes()
+    } else {
+        packed.to_le_bytes()
+    };
+    dst_px[0] = bytes[0];
+    dst_px[1] = bytes[1];
+}
+
+#[inline(always)]
+fn rgba_over_one_rgb565<const BIG_ENDIAN: bool>(s: &[u8], d: &mut [u8]) {
+    let a = s[3];
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        let px = pack_rgb565(s[0], s[1], s[2]);
+        let bytes = if BIG_ENDIAN {
+            px.to_be_bytes()
+        } else {
+            px.to_le_bytes()
+        };
+        d[0] = bytes[0];
+        d[1] = bytes[1];
+        return;
+    }
+    porter_duff_over_one_rgb565::<BIG_ENDIAN>(s[0], s[1], s[2], a, d);
+}
+
+fn rgba8888_alpha_over_rgb565_row_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let src = &src[..width * 4];
+    let dst = &mut dst[..width * 2];
+
+    let (src_pairs, src_tail) = src.as_chunks::<8>();
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
+
+    for (d4, s8) in dst_pairs.iter_mut().zip(src_pairs) {
+        let a0 = s8[3];
+        let a1 = s8[7];
+        if (a0 | a1) == 0 {
+            continue;
+        }
+        if (a0 & a1) == 255 {
+            let p0 = pack_rgb565(s8[0], s8[1], s8[2]) as u32;
+            let p1 = pack_rgb565(s8[4], s8[5], s8[6]) as u32;
+            let pair_le = p0 | (p1 << 16);
+            let out = if BIG_ENDIAN {
+                swap_u16_pair(pair_le)
+            } else {
+                pair_le
+            };
+            *d4 = out.to_le_bytes();
+            continue;
+        }
+        rgba_over_one_rgb565::<BIG_ENDIAN>(&s8[0..4], &mut d4[0..2]);
+        rgba_over_one_rgb565::<BIG_ENDIAN>(&s8[4..8], &mut d4[2..4]);
+    }
+
+    if src_tail.len() >= 4 {
+        rgba_over_one_rgb565::<BIG_ENDIAN>(src_tail, dst_tail);
+    }
+}
+
+/// True 8-bit Porter-Duff source-over compositing of straight-alpha `RGBA8888` sprites/overlays
+/// onto little-endian `RGB565` (`FourCc::RGBP`), with 2-pixel `alpha == 0` fast-skip,
+/// `alpha == 255` opaque `u32` store fast path, RB-pair SWAR exact round-to-nearest `/ 255`,
+/// zero floats, zero divisions, and zero `unsafe`.
+///
+/// `src` must hold at least `width * 4` bytes; `dst` at least `width * 2` bytes.
+pub fn rgba8888_alpha_over_rgb565_le_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgba8888_alpha_over_rgb565_row_impl::<false>(src, dst, width);
+}
+
+/// True 8-bit Porter-Duff source-over compositing of straight-alpha `RGBA8888` sprites/overlays
+/// onto big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order), with `alpha == 0` fast-skip,
+/// `alpha == 255` opaque fast path, zero floats, zero divisions, and zero `unsafe`.
+pub fn rgba8888_alpha_over_rgb565_be_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgba8888_alpha_over_rgb565_row_impl::<true>(src, dst, width);
+}
+
+/// Row-band helper: true 8-bit Porter-Duff `RGBA8888` source-over compositing onto little-endian
+/// `RGB565` (`FourCc::RGBP`) over rows `y_range` with exact N-core split parity.
+///
+/// `src` is the full `RGBA8888` sprite buffer (`src_stride >= width * 4`); `dst_band` starts at
+/// the destination origin for `y_range.start` (row `y` at `(y - y_range.start) * dst_stride`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgba8888_alpha_over_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        rgba8888_alpha_over_rgb565_row_impl::<false>(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: true 8-bit Porter-Duff `RGBA8888` source-over compositing onto big-endian
+/// `RGB565` (`FourCc::RGBR`, SPI LCD wire order) over rows `y_range` with exact N-core split
+/// parity.
+#[allow(clippy::too_many_arguments)]
+pub fn rgba8888_alpha_over_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        rgba8888_alpha_over_rgb565_row_impl::<true>(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// First-octant `round(atan(i / 128) * 1800 / pi)` in tenths of a degree (`0..=450`), 258 bytes.
+const ATAN_OCTANT_TENTHS: [u16; 129] = [
+    0, 4, 9, 13, 18, 22, 27, 31, 36, 40, 45, 49, 54, 58, 62, 67, 71, 76, 80, 84, 89, 93, 98, 102,
+    106, 111, 115, 119, 123, 128, 132, 136, 140, 145, 149, 153, 157, 161, 165, 169, 174, 178, 182,
+    186, 190, 194, 198, 202, 206, 209, 213, 217, 221, 225, 229, 233, 236, 240, 244, 247, 251, 255,
+    258, 262, 266, 269, 273, 276, 280, 283, 287, 290, 294, 297, 300, 304, 307, 310, 314, 317, 320,
+    323, 326, 330, 333, 336, 339, 342, 345, 348, 351, 354, 357, 360, 363, 366, 369, 372, 374, 377,
+    380, 383, 386, 388, 391, 394, 396, 399, 402, 404, 407, 409, 412, 414, 417, 419, 422, 424, 427,
+    429, 432, 434, 436, 439, 441, 443, 445, 448, 450,
+];
+
+/// First-quadrant `round(sin(deg * pi / 180) * 32767)` for `deg in 0..=90`, 182 bytes.
+const SIN_Q15_DEG: [i16; 91] = [
+    0, 572, 1144, 1715, 2286, 2856, 3425, 3993, 4560, 5126, 5690, 6252, 6813, 7371, 7927, 8481,
+    9032, 9580, 10126, 10668, 11207, 11743, 12275, 12803, 13328, 13848, 14364, 14876, 15383, 15886,
+    16383, 16876, 17364, 17846, 18323, 18794, 19260, 19720, 20173, 20621, 21062, 21497, 21925,
+    22347, 22762, 23170, 23571, 23964, 24351, 24730, 25101, 25465, 25821, 26169, 26509, 26841,
+    27165, 27481, 27788, 28087, 28377, 28659, 28932, 29196, 29451, 29697, 29934, 30162, 30381,
+    30591, 30791, 30982, 31163, 31335, 31498, 31650, 31794, 31927, 32051, 32165, 32269, 32364,
+    32448, 32523, 32587, 32642, 32687, 32722, 32747, 32762, 32767,
+];
+
+/// Pure 32-bit integer square root (`floor(sqrt(n))`), zero divisions, zero `u64`.
+#[inline(always)]
+const fn isqrt_u32(n: u32) -> u32 {
+    let mut res = 0u32;
+    let mut bit = 1u32 << 30;
+    let mut rem = n;
+    while bit > rem {
+        bit >>= 2;
+    }
+    while bit != 0 {
+        if rem >= res + bit {
+            rem -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    res
+}
+
+/// Pure 32-bit integer octant `atan2` in clockwise tenths of a degree (`0..3600`, where
+/// `+x` right = `0`, `+y` down = `900`, `-x` left = `1800`, `-y` up = `2700`), `< 0.05°` max error.
+#[inline(always)]
+const fn atan2_tenths_cw(dx: i32, dy: i32) -> u32 {
+    let ax = dx.unsigned_abs();
+    let ay = dy.unsigned_abs();
+    if ax == 0 && ay == 0 {
+        return 0;
+    }
+    let (major, minor) = if ax >= ay { (ax, ay) } else { (ay, ax) };
+    let q = (minor * 1024) / major;
+    let idx = (q >> 3) as usize;
+    let frac = q & 7;
+    let a = if idx >= 128 {
+        450
+    } else {
+        let a0 = ATAN_OCTANT_TENTHS[idx] as u32;
+        let a1 = ATAN_OCTANT_TENTHS[idx + 1] as u32;
+        a0 + (((a1 - a0) * frac + 4) >> 3)
+    };
+    match (dx >= 0, dy >= 0, ax >= ay) {
+        (true, true, true) => a,
+        (true, true, false) => 900 - a,
+        (false, true, false) => 900 + a,
+        (false, true, true) => 1800 - a,
+        (false, false, true) => 1800 + a,
+        (false, false, false) => 2700 - a,
+        (true, false, false) => 2700 + a,
+        (true, false, true) => {
+            if a == 0 {
+                0
+            } else {
+                3600 - a
+            }
+        }
+    }
+}
+
+#[inline(always)]
+const fn sin_q15_first_quad(tenths_0_to_900: u32) -> i32 {
+    if tenths_0_to_900 >= 900 {
+        return 32767;
+    }
+    let deg = (tenths_0_to_900 / 10) as usize;
+    let rem = (tenths_0_to_900 % 10) as i32;
+    let s0 = SIN_Q15_DEG[deg] as i32;
+    let s1 = SIN_Q15_DEG[deg + 1] as i32;
+    s0 + ((s1 - s0) * rem + 5) / 10
+}
+
+/// Pure integer Q15 `(cos, sin)` for clockwise screen angle `ang_tenths` (`0..3600`).
+#[inline(always)]
+const fn cos_sin_tenths_q15(ang_tenths: u32) -> (i32, i32) {
+    let a = ang_tenths % 3600;
+    if a < 900 {
+        (sin_q15_first_quad(900 - a), sin_q15_first_quad(a))
+    } else if a < 1800 {
+        let b = a - 900;
+        (-sin_q15_first_quad(b), sin_q15_first_quad(900 - b))
+    } else if a < 2700 {
+        let b = a - 1800;
+        (-sin_q15_first_quad(900 - b), -sin_q15_first_quad(b))
+    } else {
+        let b = a - 2700;
+        (sin_q15_first_quad(b), -sin_q15_first_quad(900 - b))
+    }
+}
+
+/// Overflow-safe pure 32-bit proportional scaling `round(val * sweep / max_val)` (zero `u64` div).
+#[inline(always)]
+const fn scale_u32_tenths(mut val: u32, mut max_val: u32, sweep: u32) -> u32 {
+    if max_val == 0 {
+        return 0;
+    }
+    if val >= max_val {
+        return sweep;
+    }
+    while max_val > 1_000_000 {
+        val >>= 1;
+        max_val >>= 1;
+    }
+    (val * sweep + (max_val >> 1)) / max_val
+}
+
+/// Arc sweep geometry for [`draw_radial_gauge_rgb565`] and [`Rgb565Canvas::radial_gauge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GaugeSweep {
+    /// 180° top semicircle arch (9 o'clock → 12 o'clock → 3 o'clock).
+    Semicircle180,
+    /// 270° instrument arc dial (7:30 → 12 o'clock → 4:30, with open bottom readout cutout).
+    Arc270,
+}
+
+/// Styling options for [`draw_radial_gauge_rgb565`] and [`Rgb565Canvas::radial_gauge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RadialGaugeStyle {
+    /// 180° semicircle or 270° instrument arc dial.
+    pub sweep: GaugeSweep,
+    /// Ring thickness in pixels (`0` = auto-derived `max(4, radius / 5)`).
+    pub thickness: usize,
+    /// Inactive background track color (`RGB565` in framebuffer byte order).
+    pub track_bg: [u8; 2],
+    /// Normal active arc color below warning/critical thresholds.
+    pub active_fg: [u8; 2],
+    /// Optional warning zone `(threshold_value, color)`.
+    pub warn: Option<(u32, [u8; 2])>,
+    /// Optional critical zone `(threshold_value, color)`.
+    pub crit: Option<(u32, [u8; 2])>,
+    /// When `true`, renders a crisp thin outer zone band along the inactive track for `warn`/`crit`.
+    pub show_zones_on_track: bool,
+    /// Optional needle color (`Some(color)` draws a pointer needle + center pivot hub).
+    pub needle: Option<[u8; 2]>,
+    /// Needle stroke thickness in pixels (`0` = auto-derived `max(2, thickness / 4)`).
+    pub needle_width: usize,
+    /// Center KPI value color.
+    pub value_fg: [u8; 2],
+    /// Height in pixels for center big-KPI digits when `use_big_digits` is `true` (`0` = auto-fit).
+    pub value_height: usize,
+    /// `true` = render `center_value` with [`draw_big_digits_rgb565`]; `false` = 8×8 text font.
+    pub use_big_digits: bool,
+    /// Secondary caption / unit text color (8×8 font).
+    pub caption_fg: [u8; 2],
+}
+
+impl RadialGaugeStyle {
+    /// Clean high-contrast default radial gauge style for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order, sweep: GaugeSweep) -> Self {
+        Self {
+            sweep,
+            thickness: 0,
+            track_bg: order.rgb(34, 42, 54),
+            active_fg: order.rgb(56, 208, 136),
+            warn: None,
+            crit: None,
+            show_zones_on_track: true,
+            needle: None,
+            needle_width: 0,
+            value_fg: order.rgb(248, 252, 255),
+            value_height: 0,
+            use_big_digits: true,
+            caption_fg: order.rgb(160, 176, 196),
+        }
+    }
+}
+
+/// Pure-integer, zero-allocation, zero-float, zero-`unsafe` radial gauge widget for `RGB565`
+/// framebuffers (180° semicircle or 270° instrument arc dial).
+///
+/// Uses tight annular span scanning (zero overdraw, zero interior waste, zero holes) with integer
+/// octant-LUT `atan2` and Q15 `sin`/`cos` trig:
+/// - Draws inactive background track + optional outer warning/critical zone markers
+/// - Draws colored active arc (`active_fg` / `warn` / `crit`) proportional to `value / max_value`
+/// - Draws optional pointer needle + center pivot hub
+/// - Draws optional centered KPI readout (`center_value`, rendered via scalable
+///   [`draw_big_digits_rgb565`] or 8×8 text) and optional `caption` (e.g. `"FPS"`, `"°C"`, `"CPU"`)
+///
+/// Endianness-agnostic (pass `RGB565` colors matching the framebuffer order); clips cleanly to
+/// `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_radial_gauge_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    cx: i32,
+    cy: i32,
+    radius: usize,
+    value: u32,
+    max_value: u32,
+    center_value: Option<&str>,
+    caption: Option<&str>,
+    style: RadialGaugeStyle,
+) {
+    if fb_width == 0 || fb_height == 0 || radius < 4 {
+        return;
+    }
+    let r_out = radius.min(4096) as i32;
+    let thick = (if style.thickness == 0 {
+        (radius / 5).max(4)
+    } else {
+        style.thickness
+    })
+    .clamp(1, radius) as i32;
+    let r_in = (r_out - thick).max(0);
+    let r_out_sq = (r_out as u32) * (r_out as u32);
+    let r_in_sq = (r_in as u32) * (r_in as u32);
+
+    let zone_rim = (thick / 4).max(2).min(thick);
+    let r_zone = (r_out - zone_rim).max(r_in);
+    let r_zone_sq = (r_zone as u32) * (r_zone as u32);
+
+    let (start_ang, sweep_ang, y_max_rel) = match style.sweep {
+        GaugeSweep::Semicircle180 => (1800u32, 1800u32, 0i32),
+        GaugeSweep::Arc270 => (1350u32, 2700u32, r_out),
+    };
+    let rel_offset = 3600u32 - start_ang;
+    let has_active = value > 0 && max_value > 0;
+    let active_ang = if has_active {
+        scale_u32_tenths(value, max_value, sweep_ang)
+    } else {
+        0
+    };
+    let warn_zone = style
+        .warn
+        .map(|(thr, col)| (scale_u32_tenths(thr, max_value, sweep_ang), col));
+    let crit_zone = style
+        .crit
+        .map(|(thr, col)| (scale_u32_tenths(thr, max_value, sweep_ang), col));
+
+    let y_start = (cy - r_out).max(0);
+    let y_end = (cy + y_max_rel).min(fb_height as i32 - 1);
+
+    for y in y_start..=y_end {
+        let dy = y - cy;
+        let dy_sq = (dy as u32).wrapping_mul(dy as u32);
+        if dy_sq > r_out_sq {
+            continue;
+        }
+        let dx_out = isqrt_u32(r_out_sq - dy_sq) as i32;
+        let spans: [(i32, i32); 2] = if dy_sq < r_in_sq {
+            let dx_in = isqrt_u32(r_in_sq - 1 - dy_sq) as i32 + 1;
+            [(-dx_out, -dx_in), (dx_in, dx_out)]
+        } else {
+            [(-dx_out, dx_out), (1, 0)]
+        };
+
+        let row_off = (y as usize) * stride;
+        for &(sx0, sx1) in &spans {
+            if sx0 > sx1 {
+                continue;
+            }
+            let x0 = (cx + sx0).max(0);
+            let x1 = (cx + sx1).min(fb_width as i32 - 1);
+            if x0 > x1 {
+                continue;
+            }
+            for x in x0..=x1 {
+                let dx = x - cx;
+                let ang = atan2_tenths_cw(dx, dy);
+                let rel = (ang + rel_offset) % 3600;
+                if rel > sweep_ang {
+                    continue;
+                }
+                let color = if has_active && rel <= active_ang {
+                    if let Some((ca, ccol)) = crit_zone
+                        && rel >= ca
+                    {
+                        ccol
+                    } else if let Some((wa, wcol)) = warn_zone
+                        && rel >= wa
+                    {
+                        wcol
+                    } else {
+                        style.active_fg
+                    }
+                } else if style.show_zones_on_track {
+                    let r2 = (dx as u32).wrapping_mul(dx as u32) + dy_sq;
+                    if r2 >= r_zone_sq {
+                        if let Some((ca, ccol)) = crit_zone
+                            && rel >= ca
+                        {
+                            ccol
+                        } else if let Some((wa, wcol)) = warn_zone
+                            && rel >= wa
+                        {
+                            wcol
+                        } else {
+                            style.track_bg
+                        }
+                    } else {
+                        style.track_bg
+                    }
+                } else {
+                    style.track_bg
+                };
+                let off = row_off + (x as usize) * 2;
+                dst[off] = color[0];
+                dst[off + 1] = color[1];
+            }
+        }
+    }
+
+    // Optional dial needle + center pivot hub.
+    let hub_r = if let Some(needle_col) = style.needle {
+        let needle_ang = (start_ang + active_ang) % 3600;
+        let (cos_q15, sin_q15) = cos_sin_tenths_q15(needle_ang);
+        let tip_len = (r_out - thick / 3).max(2);
+        let tail_len = (r_in / 5).min(8);
+        let x1 = cx + (tip_len * cos_q15) / 32768;
+        let y1 = cy + (tip_len * sin_q15) / 32768;
+        let x0 = cx - (tail_len * cos_q15) / 32768;
+        let y0 = cy - (tail_len * sin_q15) / 32768;
+        let nw = if style.needle_width == 0 {
+            ((thick as usize) / 4).max(2)
+        } else {
+            style.needle_width
+        };
+        draw_thick_line_rgb565(
+            dst, stride, fb_width, fb_height, x0, y0, x1, y1, nw, needle_col,
+        );
+        let hr = (nw + 2).min((r_in as usize).max(2));
+        draw_filled_disc_rgb565(dst, stride, fb_width, fb_height, cx, cy, hr, needle_col);
+        hr as i32
+    } else {
+        0
+    };
+
+    // Optional center KPI readout and secondary caption.
+    if center_value.is_none() && caption.is_none() {
+        return;
+    }
+    let inner_d = (r_in.max(0) as usize) * 2;
+    let cap_scale = if inner_d >= 160 { 2 } else { 1 };
+    let (cap_w, cap_h) = match caption {
+        Some(c) if !c.is_empty() => measure_text_px(c, cap_scale),
+        _ => (0, 0),
+    };
+
+    let (val_w, val_h, big_style_opt, text_scale) = match center_value {
+        Some(v) if !v.is_empty() => {
+            if style.use_big_digits {
+                let target_h = if style.value_height > 0 {
+                    style.value_height
+                } else {
+                    let base_h = match style.sweep {
+                        GaugeSweep::Semicircle180 => (r_in.max(0) as usize * 2) / 5,
+                        GaugeSweep::Arc270 => (r_in.max(0) as usize * 3) / 5,
+                    };
+                    base_h.clamp(12, 64)
+                };
+                // Shrink digit height smoothly if the text would overflow the inner opening.
+                let max_text_w = ((r_in.max(0) as usize) * 7) / 4;
+                let mut h_try = target_h.max(9);
+                let mut bst = BigDigitStyle::from_height(h_try, style.value_fg);
+                let mut dims = measure_big_digits_rgb565(v, bst);
+                while max_text_w > 0 && dims.0 > max_text_w && h_try > 9 {
+                    h_try = ((h_try * 3) / 4).max(9);
+                    bst = BigDigitStyle::from_height(h_try, style.value_fg);
+                    dims = measure_big_digits_rgb565(v, bst);
+                }
+                (dims.0, dims.1, Some(bst), 1usize)
+            } else {
+                let mut sc = if style.value_height >= 24 {
+                    3
+                } else if style.value_height >= 16 || inner_d >= 96 {
+                    2
+                } else {
+                    1
+                };
+                let max_text_w = ((r_in.max(0) as usize) * 7) / 4;
+                let mut dims = measure_text_px(v, sc);
+                while sc > 1 && max_text_w > 0 && dims.0 > max_text_w {
+                    sc -= 1;
+                    dims = measure_text_px(v, sc);
+                }
+                (dims.0, dims.1, None, sc)
+            }
+        }
+        _ => (0, 0, None, 1),
+    };
+
+    let gap_y = if val_h > 0 && cap_h > 0 { 4 } else { 0 };
+    let block_h = val_h + gap_y + cap_h;
+    let block_top: i32 = match (style.sweep, style.needle.is_some()) {
+        (GaugeSweep::Arc270, true) => cy + hub_r + 4,
+        (GaugeSweep::Arc270, false) => cy - (block_h as i32) / 2,
+        (GaugeSweep::Semicircle180, true) => cy - hub_r - (block_h as i32) - 4,
+        (GaugeSweep::Semicircle180, false) => cy - (block_h as i32) - 2,
+    };
+
+    if let Some(v) = center_value
+        && val_w > 0
+        && val_h > 0
+    {
+        let vx = cx - (val_w as i32) / 2;
+        if vx >= 0 && block_top >= 0 {
+            if let Some(bst) = big_style_opt {
+                draw_big_digits_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    vx as usize,
+                    block_top as usize,
+                    v,
+                    bst,
+                );
+            } else {
+                draw_text_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    vx as usize,
+                    block_top as usize,
+                    v,
+                    text_scale,
+                    style.value_fg,
+                    None,
+                );
+            }
+        }
+    }
+
+    if let Some(c) = caption
+        && cap_w > 0
+        && cap_h > 0
+    {
+        let cap_x = cx - (cap_w as i32) / 2;
+        let cap_y = block_top + (val_h + gap_y) as i32;
+        if cap_x >= 0 && cap_y >= 0 {
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                cap_x as usize,
+                cap_y as usize,
+                c,
+                cap_scale,
+                style.caption_fg,
+                None,
+            );
+        }
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -9720,6 +10586,77 @@ impl<'a> Rgb565Canvas<'a> {
             text,
             style,
         )
+    }
+
+    /// True 8-bit Porter-Duff source-over composite of a straight-alpha `RGBA8888` sprite at
+    /// `(dst_x, dst_y)`, automatically matching `self.order()` and clipping cleanly to canvas bounds.
+    #[inline(always)]
+    pub fn blit_rgba8888(
+        &mut self,
+        src: &[u8],
+        src_stride: usize,
+        dst_x: usize,
+        dst_y: usize,
+        w: usize,
+        h: usize,
+    ) {
+        let x_end = dst_x.saturating_add(w).min(self.width);
+        let y_end = dst_y.saturating_add(h).min(self.height);
+        if dst_x >= x_end || dst_y >= y_end {
+            return;
+        }
+        let copy_w = x_end - dst_x;
+        let copy_h = y_end - dst_y;
+        let dst_off = dst_y * self.stride + dst_x * 2;
+        match self.order {
+            Rgb565Order::Le => rgba8888_alpha_over_rgb565_le_band(
+                src,
+                src_stride,
+                &mut self.buf[dst_off..],
+                self.stride,
+                copy_w,
+                0..copy_h,
+            ),
+            Rgb565Order::Be => rgba8888_alpha_over_rgb565_be_band(
+                src,
+                src_stride,
+                &mut self.buf[dst_off..],
+                self.stride,
+                copy_w,
+                0..copy_h,
+            ),
+        }
+    }
+
+    /// Draws a pure-integer radial gauge (180° semicircle or 270° instrument arc) with track,
+    /// active arc, optional warning/critical zones, optional needle, and optional center KPI readout.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn radial_gauge(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        radius: usize,
+        value: u32,
+        max_value: u32,
+        center_value: Option<&str>,
+        caption: Option<&str>,
+        style: RadialGaugeStyle,
+    ) {
+        draw_radial_gauge_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            cx,
+            cy,
+            radius,
+            value,
+            max_value,
+            center_value,
+            caption,
+            style,
+        );
     }
 }
 
@@ -13522,5 +14459,412 @@ mod tests {
             draw_big_digits_rgb565(&mut tiny, 80, 40, 20, 0, 0, "", style),
             (0, 0)
         );
+    }
+
+    #[test]
+    fn bilinear_upscale_2x_rgb565_le_be_match_per_channel_oracle_and_splits() {
+        let blend_ch = |a: u16, b: u16| -> u16 { (3 * a + b + 2) >> 2 };
+        let blend_px = |a: u16, b: u16| -> u16 {
+            let r = blend_ch((a >> 11) & 31, (b >> 11) & 31);
+            let g = blend_ch((a >> 5) & 63, (b >> 5) & 63);
+            let bl = blend_ch(a & 31, b & 31);
+            (r << 11) | (g << 5) | bl
+        };
+
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            for sw in [1usize, 2, 3, 4, 5, 7, 8, 13] {
+                for sh in [1usize, 2, 5, 7] {
+                    let ss = sw * 2 + 4;
+                    let ds = sw * 4 + 6;
+                    let mut src = vec![0u8; ss * sh];
+                    for y in 0..sh {
+                        for x in 0..sw {
+                            let px = order.rgb(
+                                ((x * 41 + y * 17) & 255) as u8,
+                                ((x * 23 + y * 53) & 255) as u8,
+                                ((x * 11 + y * 89) & 255) as u8,
+                            );
+                            src[y * ss + x * 2..y * ss + x * 2 + 2].copy_from_slice(&px);
+                        }
+                    }
+
+                    let read_u16 = |buf: &[u8], off: usize| -> u16 {
+                        match order {
+                            Rgb565Order::Le => u16::from_le_bytes([buf[off], buf[off + 1]]),
+                            Rgb565Order::Be => u16::from_be_bytes([buf[off], buf[off + 1]]),
+                        }
+                    };
+                    let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+                        let b = match order {
+                            Rgb565Order::Le => v.to_le_bytes(),
+                            Rgb565Order::Be => v.to_be_bytes(),
+                        };
+                        buf[off] = b[0];
+                        buf[off + 1] = b[1];
+                    };
+
+                    let mut oracle = vec![0x5Au8; ds * (sh * 2)];
+                    for dy in 0..sh * 2 {
+                        let sy = dy / 2;
+                        let minor_sy = if dy % 2 == 0 {
+                            sy.saturating_sub(1)
+                        } else {
+                            (sy + 1).min(sh - 1)
+                        };
+                        let mut v = vec![0u16; sw];
+                        for (x, slot) in v.iter_mut().enumerate() {
+                            let maj = read_u16(&src, sy * ss + x * 2);
+                            let min = read_u16(&src, minor_sy * ss + x * 2);
+                            *slot = blend_px(maj, min);
+                        }
+                        for x in 0..sw {
+                            let left = v[x.saturating_sub(1)];
+                            let right = v[(x + 1).min(sw - 1)];
+                            write_u16(&mut oracle, dy * ds + (2 * x) * 2, blend_px(v[x], left));
+                            write_u16(
+                                &mut oracle,
+                                dy * ds + (2 * x + 1) * 2,
+                                blend_px(v[x], right),
+                            );
+                        }
+                    }
+
+                    let mut got = vec![0x5Au8; ds * (sh * 2)];
+                    let mut split = vec![0x5Au8; ds * (sh * 2)];
+                    let mid1 = (sh * 2) / 3;
+                    let mid2 = (sh * 4) / 3;
+                    match order {
+                        Rgb565Order::Le => {
+                            bilinear_upscale_2x_rgb565_le_band(
+                                &src,
+                                ss,
+                                sw,
+                                sh,
+                                &mut got,
+                                ds,
+                                0..sh * 2,
+                            );
+                            for r in [0..mid1, mid1..mid2, mid2..sh * 2] {
+                                if !r.is_empty() {
+                                    let off = r.start * ds;
+                                    bilinear_upscale_2x_rgb565_le_band(
+                                        &src,
+                                        ss,
+                                        sw,
+                                        sh,
+                                        &mut split[off..],
+                                        ds,
+                                        r,
+                                    );
+                                }
+                            }
+                        }
+                        Rgb565Order::Be => {
+                            bilinear_upscale_2x_rgb565_be_band(
+                                &src,
+                                ss,
+                                sw,
+                                sh,
+                                &mut got,
+                                ds,
+                                0..sh * 2,
+                            );
+                            for r in [0..mid1, mid1..mid2, mid2..sh * 2] {
+                                if !r.is_empty() {
+                                    let off = r.start * ds;
+                                    bilinear_upscale_2x_rgb565_be_band(
+                                        &src,
+                                        ss,
+                                        sw,
+                                        sh,
+                                        &mut split[off..],
+                                        ds,
+                                        r,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        got, oracle,
+                        "rgb565 bilinear 2x mismatch {order:?} {sw}x{sh}"
+                    );
+                    assert_eq!(
+                        got, split,
+                        "rgb565 bilinear 2x split mismatch {order:?} {sw}x{sh}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgba8888_alpha_over_rgb565_le_be_match_exact_porter_duff_and_splits() {
+        // Exhaustively verify division-free round-to-nearest /255 across all 0..=65025.
+        for t in 0u32..=65025 {
+            let x = t + 128;
+            let swar = (x + (x >> 8)) >> 8;
+            let exact = (t + 127) / 255;
+            assert_eq!(swar, exact, "div255 mismatch at t={t}");
+        }
+
+        let oracle_over = |s: [u8; 4], bg_u16: u16| -> u16 {
+            let a = s[3] as u32;
+            if a == 0 {
+                return bg_u16;
+            }
+            if a == 255 {
+                return pack_rgb565(s[0], s[1], s[2]);
+            }
+            let r5 = ((bg_u16 >> 11) & 31) as u32;
+            let g6 = ((bg_u16 >> 5) & 63) as u32;
+            let b5 = (bg_u16 & 31) as u32;
+            let rd = (r5 << 3) | (r5 >> 2);
+            let gd = (g6 << 2) | (g6 >> 4);
+            let bd = (b5 << 3) | (b5 >> 2);
+            let inv = 255 - a;
+            let ro = ((s[0] as u32 * a + rd * inv + 127) / 255) as u8;
+            let go = ((s[1] as u32 * a + gd * inv + 127) / 255) as u8;
+            let bo = ((s[2] as u32 * a + bd * inv + 127) / 255) as u8;
+            pack_rgb565(ro, go, bo)
+        };
+
+        let alphas = [0u8, 0, 255, 255, 1, 64, 127, 128, 191, 254, 0, 255, 37];
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            for w in 0..=17 {
+                let mut src = vec![0u8; w * 4];
+                let mut dst = vec![0u8; w * 2];
+                let mut oracle = vec![0u8; w * 2];
+                for x in 0..w {
+                    let s = [
+                        ((x * 53 + 17) & 255) as u8,
+                        ((x * 29 + 91) & 255) as u8,
+                        ((x * 71 + 5) & 255) as u8,
+                        alphas[x % alphas.len()],
+                    ];
+                    src[x * 4..x * 4 + 4].copy_from_slice(&s);
+                    let bg_bytes = order.rgb(
+                        ((x * 19 + 40) & 255) as u8,
+                        ((x * 61 + 10) & 255) as u8,
+                        ((x * 37 + 120) & 255) as u8,
+                    );
+                    dst[x * 2..x * 2 + 2].copy_from_slice(&bg_bytes);
+                    let bg_u16 = match order {
+                        Rgb565Order::Le => u16::from_le_bytes(bg_bytes),
+                        Rgb565Order::Be => u16::from_be_bytes(bg_bytes),
+                    };
+                    let out_u16 = oracle_over(s, bg_u16);
+                    let out_bytes = match order {
+                        Rgb565Order::Le => out_u16.to_le_bytes(),
+                        Rgb565Order::Be => out_u16.to_be_bytes(),
+                    };
+                    oracle[x * 2..x * 2 + 2].copy_from_slice(&out_bytes);
+                }
+                match order {
+                    Rgb565Order::Le => rgba8888_alpha_over_rgb565_le_row(&src, &mut dst, w),
+                    Rgb565Order::Be => rgba8888_alpha_over_rgb565_be_row(&src, &mut dst, w),
+                }
+                assert_eq!(dst, oracle, "rgba8888 alpha over mismatch {order:?} w={w}");
+            }
+
+            // Band split parity + Rgb565Canvas::blit_rgba8888 clipping on sub_canvas.
+            let (sw, sh) = (13usize, 11usize);
+            let ss = sw * 4 + 8;
+            let ds = sw * 2 + 6;
+            let mut sprite = vec![0u8; ss * sh];
+            for y in 0..sh {
+                for x in 0..sw {
+                    let s = [
+                        ((x * 21 + y * 13) & 255) as u8,
+                        ((x * 9 + y * 31) & 255) as u8,
+                        ((x * 43 + y * 7) & 255) as u8,
+                        alphas[(x + y * 3) % alphas.len()],
+                    ];
+                    sprite[y * ss + x * 4..y * ss + x * 4 + 4].copy_from_slice(&s);
+                }
+            }
+            let mut full = vec![0x6Bu8; ds * sh];
+            let mut split = full.clone();
+            match order {
+                Rgb565Order::Le => {
+                    rgba8888_alpha_over_rgb565_le_band(&sprite, ss, &mut full, ds, sw, 0..sh);
+                    for r in [0..3, 3..7, 7..sh] {
+                        let off = r.start * ds;
+                        rgba8888_alpha_over_rgb565_le_band(
+                            &sprite,
+                            ss,
+                            &mut split[off..],
+                            ds,
+                            sw,
+                            r,
+                        );
+                    }
+                }
+                Rgb565Order::Be => {
+                    rgba8888_alpha_over_rgb565_be_band(&sprite, ss, &mut full, ds, sw, 0..sh);
+                    for r in [0..3, 3..7, 7..sh] {
+                        let off = r.start * ds;
+                        rgba8888_alpha_over_rgb565_be_band(
+                            &sprite,
+                            ss,
+                            &mut split[off..],
+                            ds,
+                            sw,
+                            r,
+                        );
+                    }
+                }
+            }
+            assert_eq!(full, split);
+
+            let (fw, fh) = (20usize, 16usize);
+            let fs = fw * 2 + 4;
+            let mut fb1 = vec![0x33u8; fs * fh];
+            let mut fb2 = fb1.clone();
+            let (ox, oy) = (10usize, 7usize);
+            let cw = sw.min(fw - ox);
+            let ch = sh.min(fh - oy);
+            let dst_off = oy * fs + ox * 2;
+            match order {
+                Rgb565Order::Le => rgba8888_alpha_over_rgb565_le_band(
+                    &sprite,
+                    ss,
+                    &mut fb1[dst_off..],
+                    fs,
+                    cw,
+                    0..ch,
+                ),
+                Rgb565Order::Be => rgba8888_alpha_over_rgb565_be_band(
+                    &sprite,
+                    ss,
+                    &mut fb1[dst_off..],
+                    fs,
+                    cw,
+                    0..ch,
+                ),
+            }
+            {
+                let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, order);
+                let mut sub = root.sub_canvas(CanvasRect::new(ox, oy, fw - ox, fh - oy));
+                sub.blit_rgba8888(&sprite, ss, 0, 0, sw, sh);
+            }
+            assert_eq!(fb1, fb2);
+        }
+    }
+
+    #[test]
+    fn radial_gauge_trig_invariants_sweeps_zones_and_canvas_parity() {
+        // 1. Verify exact cardinal & diagonal integer atan2 + Q15 sin/cos unit-circle norm.
+        assert_eq!(atan2_tenths_cw(100, 0), 0);
+        assert_eq!(atan2_tenths_cw(100, 100), 450);
+        assert_eq!(atan2_tenths_cw(0, 100), 900);
+        assert_eq!(atan2_tenths_cw(-100, 100), 1350);
+        assert_eq!(atan2_tenths_cw(-100, 0), 1800);
+        assert_eq!(atan2_tenths_cw(-100, -100), 2250);
+        assert_eq!(atan2_tenths_cw(0, -100), 2700);
+        assert_eq!(atan2_tenths_cw(100, -100), 3150);
+
+        let target_norm = 32767i64 * 32767i64;
+        for ang in (0u32..3600).step_by(7) {
+            let (c, s) = cos_sin_tenths_q15(ang);
+            let norm = (c as i64) * (c as i64) + (s as i64) * (s as i64);
+            assert!(
+                (norm - target_norm).abs() <= 400_000,
+                "Q15 unit norm drift at ang={ang}: c={c} s={s}"
+            );
+        }
+
+        // 2. Verify overflow-safe scaling for large u32 values.
+        assert_eq!(scale_u32_tenths(u32::MAX / 2, u32::MAX, 2700), 1350);
+        assert_eq!(scale_u32_tenths(u32::MAX, u32::MAX, 2700), 2700);
+
+        let sentinel = rgb565_le(12, 16, 24);
+        let active = rgb565_le(40, 220, 120);
+        let warn_col = rgb565_le(248, 188, 32);
+        let crit_col = rgb565_le(240, 48, 48);
+        let track = rgb565_le(48, 56, 72);
+        let needle = rgb565_le(255, 255, 255);
+
+        // 3. Semicircle180 leaves y > cy completely untouched and renders active + track.
+        let (fw, fh) = (160usize, 140usize);
+        let fs = fw * 2 + 4;
+        let mut fb_semi = vec![0u8; fs * fh];
+        fill_rect_rgb565(&mut fb_semi, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        let mut st_semi =
+            RadialGaugeStyle::default_for_order(Rgb565Order::Le, GaugeSweep::Semicircle180);
+        st_semi.thickness = 12;
+        st_semi.track_bg = track;
+        st_semi.active_fg = active;
+        st_semi.warn = Some((70, warn_col));
+        st_semi.crit = Some((90, crit_col));
+        draw_radial_gauge_rgb565(
+            &mut fb_semi,
+            fs,
+            fw,
+            fh,
+            80,
+            100,
+            60,
+            50,
+            100,
+            Some("50%"),
+            Some("LOAD"),
+            st_semi,
+        );
+        // Every row below cy (y > 100) must remain sentinel.
+        for y in 101..fh {
+            for x in 0..fw {
+                assert_eq!(
+                    &fb_semi[y * fs + x * 2..y * fs + x * 2 + 2],
+                    &sentinel,
+                    "semicircle leaked below baseline at ({x},{y})"
+                );
+            }
+        }
+        // Left-mid arc (10:30, 25% of semicircle) must be active; right-mid (1:30, 75%) inactive/warn rim.
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 2] {
+            [buf[y * fs + x * 2], buf[y * fs + x * 2 + 1]]
+        };
+        assert_eq!(px_at(&fb_semi, 80 - 38, 100 - 38), active);
+        assert_eq!(px_at(&fb_semi, 80 + 36, 100 - 36), track);
+
+        // 4. Arc270 with warn/crit zones + needle + center KPI + Rgb565Canvas::radial_gauge parity.
+        let mut st_270 = RadialGaugeStyle::default_for_order(Rgb565Order::Le, GaugeSweep::Arc270);
+        st_270.thickness = 14;
+        st_270.track_bg = track;
+        st_270.active_fg = active;
+        st_270.warn = Some((65, warn_col));
+        st_270.crit = Some((85, crit_col));
+        st_270.needle = Some(needle);
+        let mut fb1 = vec![0u8; fs * fh];
+        fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        let mut fb2 = fb1.clone();
+        draw_radial_gauge_rgb565(
+            &mut fb1,
+            fs,
+            fw,
+            fh,
+            80,
+            70,
+            56,
+            92,
+            100,
+            Some("92°C"),
+            Some("TEMP"),
+            st_270,
+        );
+        {
+            let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+            let mut sub = root.sub_canvas(CanvasRect::new(10, 6, 140, 128));
+            sub.radial_gauge(70, 64, 56, 92, 100, Some("92°C"), Some("TEMP"), st_270);
+        }
+        assert_eq!(fb1, fb2);
+        // Check active normal (9:00 = 16.7%), warn (2:30 ~ 78%), crit (3:30 ~ 89%), and needle hub.
+        assert_eq!(px_at(&fb1, 80 - 50, 70), active);
+        assert_eq!(px_at(&fb1, 80 + 48, 70 - 15), warn_col);
+        assert_eq!(px_at(&fb1, 80 + 48, 70 + 15), crit_col);
+        assert_eq!(px_at(&fb1, 80, 70), needle);
+        // Bottom cutout (6:00, outside text) at y = 70 + 50 must remain sentinel.
+        assert_eq!(px_at(&fb1, 80, 70 + 52), sentinel);
     }
 }
