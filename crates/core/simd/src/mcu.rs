@@ -15383,6 +15383,342 @@ pub fn r8_template_match_sad(
     }
 }
 
+/// Interactive touch button descriptor for [`draw_touch_button_rgb565`] and
+/// [`Rgb565Canvas::draw_touch_button_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchButton<'a> {
+    /// Top-left X coordinate in framebuffer pixels.
+    pub x: usize,
+    /// Top-left Y coordinate in framebuffer pixels.
+    pub y: usize,
+    /// Button width in pixels.
+    pub w: usize,
+    /// Button height in pixels.
+    pub h: usize,
+    /// Centered ASCII label text.
+    pub label: &'a str,
+    /// Whether the button is currently active / toggled on.
+    pub active: bool,
+}
+
+impl<'a> TouchButton<'a> {
+    #[inline(always)]
+    pub const fn new(x: usize, y: usize, w: usize, h: usize, label: &'a str, active: bool) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            label,
+            active,
+        }
+    }
+
+    /// Returns `true` iff touch point `(tx, ty)` falls inside `[x..x + w) × [y..y + h)`.
+    #[inline(always)]
+    pub const fn hit_test(&self, tx: i32, ty: i32) -> bool {
+        if tx < 0 || ty < 0 || self.w == 0 || self.h == 0 {
+            return false;
+        }
+        let ux = tx as usize;
+        let uy = ty as usize;
+        ux >= self.x
+            && uy >= self.y
+            && ux < self.x.saturating_add(self.w)
+            && uy < self.y.saturating_add(self.h)
+    }
+}
+
+/// Styling options for [`draw_touch_button_rgb565`] and [`Rgb565Canvas::draw_touch_button_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchButtonStyle {
+    /// Fill color when `active == false`.
+    pub bg: [u8; 2],
+    /// Fill color when `active == true`.
+    pub active_bg: [u8; 2],
+    /// Optional 1px rounded outline when `active == false`.
+    pub border: Option<[u8; 2]>,
+    /// Optional 1px rounded outline when `active == true`.
+    pub active_border: Option<[u8; 2]>,
+    /// Label foreground color when `active == false`.
+    pub fg: [u8; 2],
+    /// Label foreground color when `active == true`.
+    pub active_fg: [u8; 2],
+    /// Corner radius in pixels (clamped to `min(w, h) / 2`).
+    pub radius: usize,
+    /// Integer bitmap font scale (`1` = 8×8, `2` = 16×16).
+    pub text_scale: usize,
+}
+
+impl TouchButtonStyle {
+    /// High-contrast dark-slate / cyan toggle-pill default style for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(28, 36, 48),
+            active_bg: order.rgb(24, 152, 212),
+            border: Some(order.rgb(72, 92, 116)),
+            active_border: Some(order.rgb(120, 232, 255)),
+            fg: order.rgb(212, 224, 236),
+            active_fg: order.rgb(255, 255, 255),
+            radius: 10,
+            text_scale: 1,
+        }
+    }
+
+    /// Returns a copy with integer font scale `text_scale` (e.g. `2` for 16×16 large-display labels).
+    #[inline(always)]
+    pub const fn with_scale(mut self, text_scale: usize) -> Self {
+        self.text_scale = text_scale;
+        self
+    }
+}
+
+/// Renders a rounded [`TouchButton`] toggle pill with centered text onto an `RGB565` framebuffer.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`,
+/// endianness-agnostic, clips cleanly to `(fb_width, fb_height)`.
+pub fn draw_touch_button_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    button: &TouchButton<'_>,
+    style: TouchButtonStyle,
+) {
+    if button.w == 0 || button.h == 0 || button.x >= fb_width || button.y >= fb_height {
+        return;
+    }
+    let radius = style.radius.min(button.w / 2).min(button.h / 2);
+    let (bg, border, fg) = if button.active {
+        (style.active_bg, style.active_border, style.active_fg)
+    } else {
+        (style.bg, style.border, style.fg)
+    };
+    fill_rounded_rect_rgb565(
+        dst, stride, fb_width, fb_height, button.x, button.y, button.w, button.h, radius, bg,
+    );
+    if let Some(bcol) = border {
+        draw_rounded_rect_rgb565(
+            dst, stride, fb_width, fb_height, button.x, button.y, button.w, button.h, radius, bcol,
+        );
+    }
+    if !button.label.is_empty() && style.text_scale > 0 {
+        let (tw, th) = measure_text_px(button.label, style.text_scale);
+        let tx = button.x.saturating_add(button.w.saturating_sub(tw) / 2);
+        let ty = button.y.saturating_add(button.h.saturating_sub(th) / 2);
+        draw_text_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            tx,
+            ty,
+            button.label,
+            style.text_scale,
+            fg,
+            None,
+        );
+    }
+}
+
+/// Styling options for [`draw_tab_bar_rgb565`] and [`Rgb565Canvas::draw_tab_bar_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabBarStyle {
+    /// Outer tab-bar container fill color.
+    pub bar_bg: [u8; 2],
+    /// Optional 1px rounded outer border on the tab-bar container.
+    pub bar_border: Option<[u8; 2]>,
+    /// Fill color for the active tab pill.
+    pub active_bg: [u8; 2],
+    /// Optional 1px rounded outline on the active tab pill.
+    pub active_border: Option<[u8; 2]>,
+    /// Optional fill color for inactive tab pills (`None` = blends into `bar_bg`).
+    pub inactive_bg: Option<[u8; 2]>,
+    /// Label foreground color for inactive tabs.
+    pub fg: [u8; 2],
+    /// Label foreground color for the active tab.
+    pub active_fg: [u8; 2],
+    /// Outer container corner radius in pixels (clamped to `min(w, h) / 2`).
+    pub radius: usize,
+    /// Inner margin between container edge and tab pills in pixels.
+    pub pad: usize,
+    /// Horizontal gap between adjacent tab pills in pixels.
+    pub gap: usize,
+    /// Integer bitmap font scale (`1` = 8×8, `2` = 16×16).
+    pub text_scale: usize,
+}
+
+impl TabBarStyle {
+    /// High-contrast dark-tray / emerald-cyan active pill default style for byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bar_bg: order.rgb(18, 24, 34),
+            bar_border: Some(order.rgb(60, 76, 98)),
+            active_bg: order.rgb(32, 168, 128),
+            active_border: Some(order.rgb(128, 248, 200)),
+            inactive_bg: Some(order.rgb(28, 36, 48)),
+            fg: order.rgb(196, 208, 224),
+            active_fg: order.rgb(255, 255, 255),
+            radius: 12,
+            pad: 3,
+            gap: 4,
+            text_scale: 1,
+        }
+    }
+
+    /// Returns a copy with integer font scale `text_scale`.
+    #[inline(always)]
+    pub const fn with_scale(mut self, text_scale: usize) -> Self {
+        self.text_scale = text_scale;
+        self
+    }
+}
+
+/// Pure-integer O(1) touch hit test for a horizontal tab bar spanning `[x..x + w) × [y..y + h)`
+/// with `tab_count` evenly spaced tabs.
+///
+/// Returns `Some(tab_idx)` (`0..tab_count`) when `(tx, ty)` lands inside the bar (including the
+/// narrow inter-tab gap so taps never drop on dead zones), or `None` outside / when empty.
+#[inline(always)]
+pub const fn hit_test_tab_bar(
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    tab_count: usize,
+    tx: i32,
+    ty: i32,
+) -> Option<usize> {
+    if tx < 0 || ty < 0 || w == 0 || h == 0 || tab_count == 0 {
+        return None;
+    }
+    let ux = tx as usize;
+    let uy = ty as usize;
+    if ux < x || uy < y || ux >= x.saturating_add(w) || uy >= y.saturating_add(h) {
+        return None;
+    }
+    let idx = ((ux - x) * tab_count) / w;
+    if idx < tab_count {
+        Some(idx)
+    } else {
+        Some(tab_count - 1)
+    }
+}
+
+/// Renders a zero-allocation horizontal rounded tab bar inside `(x, y, w, h)` with `labels.len()`
+/// evenly spaced mode-switching pills and `active_idx` highlighted.
+///
+/// Pair directly with [`hit_test_tab_bar`] for responsive touchscreen mode switching.
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tab_bar_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    labels: &[&str],
+    active_idx: usize,
+    style: TabBarStyle,
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    let bar_r = style.radius.min(w / 2).min(h / 2);
+    fill_rounded_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        bar_r,
+        style.bar_bg,
+    );
+    if let Some(bcol) = style.bar_border {
+        draw_rounded_rect_rgb565(dst, stride, fb_width, fb_height, x, y, w, h, bar_r, bcol);
+    }
+
+    let count = labels.len();
+    if count == 0 {
+        return;
+    }
+    let pad = style.pad;
+    let pad2 = pad.saturating_mul(2);
+    if w <= pad2 || h <= pad2 {
+        return;
+    }
+    let ix = x + pad;
+    let iy = y + pad;
+    let iw = w - pad2;
+    let ih = h - pad2;
+    let total_gaps = style.gap.saturating_mul(count - 1);
+    if iw <= total_gaps {
+        return;
+    }
+    let avail = iw - total_gaps;
+    let pill_r_max = bar_r.saturating_sub(pad);
+
+    for (idx, &label) in labels.iter().enumerate() {
+        let left = ix + (idx * avail) / count + idx * style.gap;
+        let right = ix + ((idx + 1) * avail) / count + idx * style.gap;
+        let tw = right.saturating_sub(left);
+        if tw == 0 {
+            continue;
+        }
+        let is_active = idx == active_idx;
+        let pill_r = pill_r_max.min(tw / 2).min(ih / 2);
+        if is_active {
+            fill_rounded_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                left,
+                iy,
+                tw,
+                ih,
+                pill_r,
+                style.active_bg,
+            );
+            if let Some(ab) = style.active_border {
+                draw_rounded_rect_rgb565(
+                    dst, stride, fb_width, fb_height, left, iy, tw, ih, pill_r, ab,
+                );
+            }
+        } else if let Some(ibg) = style.inactive_bg {
+            fill_rounded_rect_rgb565(
+                dst, stride, fb_width, fb_height, left, iy, tw, ih, pill_r, ibg,
+            );
+        }
+
+        if !label.is_empty() && style.text_scale > 0 {
+            let (lw, lh) = measure_text_px(label, style.text_scale);
+            let tx = left.saturating_add(tw.saturating_sub(lw) / 2);
+            let ty = iy.saturating_add(ih.saturating_sub(lh) / 2);
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                tx,
+                ty,
+                label,
+                style.text_scale,
+                if is_active { style.active_fg } else { style.fg },
+                None,
+            );
+        }
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18799,6 +19135,47 @@ impl<'a> Rgb565Canvas<'a> {
     #[inline(always)]
     pub fn draw_blobs_rgb565(&mut self, blobs: &[Blob], style: BlobOverlayStyle) {
         draw_blobs_rgb565(self.buf, self.stride, self.width, self.height, blobs, style);
+    }
+
+    /// Renders a rounded [`TouchButton`] toggle pill onto this canvas.
+    #[inline(always)]
+    pub fn draw_touch_button_rgb565(&mut self, button: &TouchButton<'_>, style: TouchButtonStyle) {
+        draw_touch_button_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            button,
+            style,
+        );
+    }
+
+    /// Renders a zero-allocation horizontal rounded tab bar onto this canvas.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn draw_tab_bar_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        labels: &[&str],
+        active_idx: usize,
+        style: TabBarStyle,
+    ) {
+        draw_tab_bar_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            labels,
+            active_idx,
+            style,
+        );
     }
 }
 
@@ -26569,5 +26946,75 @@ mod tests {
         assert!(!rej.ok);
         let empty = r8_template_match_sad(&img, img_s, w, h, &tpl8, 8, 8, w..w + 5, 0..10, 10_000);
         assert!(!empty.ok);
+    }
+
+    #[test]
+    fn touch_button_and_tab_bar_hit_test_render_and_canvas_parity() {
+        let btn_off = TouchButton::new(12, 20, 80, 32, "OFF", false);
+        let btn_on = TouchButton::new(104, 20, 80, 32, "ON", true);
+
+        // Exact half-open hit testing [x..x+w) x [y..y+h) and negative-coord safety.
+        assert!(btn_off.hit_test(12, 20));
+        assert!(btn_off.hit_test(91, 51));
+        assert!(!btn_off.hit_test(11, 20));
+        assert!(!btn_off.hit_test(92, 20));
+        assert!(!btn_off.hit_test(50, 52));
+        assert!(!btn_off.hit_test(-1, 25));
+
+        // Tab bar hit testing across 4 evenly spaced tabs.
+        assert_eq!(hit_test_tab_bar(10, 70, 200, 36, 4, 10, 70), Some(0));
+        assert_eq!(hit_test_tab_bar(10, 70, 200, 36, 4, 59, 88), Some(0));
+        assert_eq!(hit_test_tab_bar(10, 70, 200, 36, 4, 60, 88), Some(1));
+        assert_eq!(hit_test_tab_bar(10, 70, 200, 36, 4, 159, 88), Some(2));
+        assert_eq!(hit_test_tab_bar(10, 70, 200, 36, 4, 209, 105), Some(3));
+        assert_eq!(hit_test_tab_bar(10, 70, 200, 36, 4, 210, 88), None);
+        assert_eq!(hit_test_tab_bar(10, 70, 200, 36, 4, 100, 106), None);
+        assert_eq!(hit_test_tab_bar(10, 70, 200, 36, 0, 100, 88), None);
+        assert_eq!(hit_test_tab_bar(10, 70, 200, 36, 4, -5, 88), None);
+
+        // Render parity between free functions and Rgb565Canvas + active vs inactive styling.
+        let (w, h) = (240usize, 128usize);
+        let stride = w * 2;
+        let btn_style = TouchButtonStyle::default_for_order(Rgb565Order::Le).with_scale(2);
+        let tab_style = TabBarStyle::default_for_order(Rgb565Order::Le);
+        let tabs = ["LIVE", "BLOB", "FLOW", "EDGE"];
+
+        let mut fb_free = vec![0u8; stride * h];
+        draw_touch_button_rgb565(&mut fb_free, stride, w, h, &btn_off, btn_style);
+        draw_touch_button_rgb565(&mut fb_free, stride, w, h, &btn_on, btn_style);
+        draw_tab_bar_rgb565(
+            &mut fb_free,
+            stride,
+            w,
+            h,
+            10,
+            70,
+            200,
+            36,
+            &tabs,
+            2,
+            tab_style,
+        );
+
+        let mut fb_canvas = vec![0u8; stride * h];
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
+            canvas.draw_touch_button_rgb565(&btn_off, btn_style);
+            canvas.draw_touch_button_rgb565(&btn_on, btn_style);
+            canvas.draw_tab_bar_rgb565(10, 70, 200, 36, &tabs, 2, tab_style);
+        }
+        assert_eq!(fb_canvas, fb_free);
+
+        // Verify inactive vs active button fills differ at interior background pixels.
+        let px_off = &fb_free[23 * stride + 20 * 2..23 * stride + 20 * 2 + 2];
+        let px_on = &fb_free[23 * stride + 112 * 2..23 * stride + 112 * 2 + 2];
+        assert_eq!(px_off, &btn_style.bg);
+        assert_eq!(px_on, &btn_style.active_bg);
+
+        // Verify active tab (index 2, around x=135) has active_bg fill while tab 0 (x=35) has inactive_bg.
+        let tab0_px = &fb_free[76 * stride + 35 * 2..76 * stride + 35 * 2 + 2];
+        let tab2_px = &fb_free[76 * stride + 135 * 2..76 * stride + 135 * 2 + 2];
+        assert_eq!(tab0_px, &tab_style.inactive_bg.unwrap());
+        assert_eq!(tab2_px, &tab_style.active_bg);
     }
 }
