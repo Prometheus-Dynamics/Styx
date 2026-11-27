@@ -5115,6 +5115,368 @@ pub fn bayer8_half_color_mask_wb_band(
     }
 }
 
+/// Overflow-proof pure-32-bit `round(num * scale / den)` clamped to `[min_out, max_out]` (zero
+/// `u64` division on RV32).
+#[inline(always)]
+const fn ratio_scaled_u32(
+    mut num: u32,
+    mut den: u32,
+    scale_shift: u32,
+    min_out: u16,
+    max_out: u16,
+    default_out: u16,
+) -> u16 {
+    if num == 0 || den == 0 {
+        return default_out;
+    }
+    let limit = u32::MAX >> (scale_shift + 1);
+    while num > limit {
+        num >>= 1;
+        den >>= 1;
+    }
+    if den == 0 {
+        return max_out;
+    }
+    let q = ((num << scale_shift) + (den >> 1)) / den;
+    if q < min_out as u32 {
+        min_out
+    } else if q > max_out as u32 {
+        max_out
+    } else {
+        q as u16
+    }
+}
+
+/// Pure-32-bit single-pass raw Bayer8 3A (AE + AWB + Autofocus) statistics produced by
+/// [`bayer8_3a_stats_band`].
+///
+/// All accumulators are `u32` (overflow-free without 64-bit math) and combine associatively across
+/// N-core `cell_y_range` bands via [`Self::merge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bayer3aStats {
+    /// Number of 2×2 Bayer cells accumulated.
+    pub cell_count: u32,
+    /// Sum of 8-bit luma `(R + 2*G + B) >> 2` across all sampled cells.
+    pub luma_sum: u32,
+    /// Center-weighted luma sum (`2×` weight inside the central 50%×50% ROI, `1×` outside).
+    pub weighted_luma_sum: u32,
+    /// Sum of AE weights corresponding to [`Self::weighted_luma_sum`].
+    pub weight_sum: u32,
+    /// Count of sampled cells with luma `<= shadow_clip_max`.
+    pub shadow_clipped: u32,
+    /// Count of sampled cells with `max(R, G, B) >= highlight_clip_min`.
+    pub highlight_clipped: u32,
+    /// Sum of 8-bit R samples across all sampled cells (for gray-world AWB).
+    pub r_sum: u32,
+    /// Sum of 8-bit averaged G samples (`(G0 + G1) >> 1`) across all sampled cells.
+    pub g_sum: u32,
+    /// Sum of 8-bit B samples across all sampled cells (for gray-world AWB).
+    pub b_sum: u32,
+    /// 32-bin luma histogram (`luma >> 3`, covering `0..=255` in 8-level bins).
+    pub hist: [u32; 32],
+    /// Brenner horizontal + vertical focus-sharpness gradient score (saturated `u32`, peaks at
+    /// optimal lens focus for voice-coil autofocus sweeps).
+    pub focus_score: u32,
+    /// Number of Brenner gradient samples accumulated into [`Self::focus_score`].
+    pub focus_samples: u32,
+}
+
+impl Bayer3aStats {
+    /// Empty zeroed 3A statistics accumulator.
+    pub const EMPTY: Self = Self {
+        cell_count: 0,
+        luma_sum: 0,
+        weighted_luma_sum: 0,
+        weight_sum: 0,
+        shadow_clipped: 0,
+        highlight_clipped: 0,
+        r_sum: 0,
+        g_sum: 0,
+        b_sum: 0,
+        hist: [0u32; 32],
+        focus_score: 0,
+        focus_samples: 0,
+    };
+
+    /// Associatively merges two [`Bayer3aStats`] bands into a single combined frame statistic.
+    #[inline]
+    pub const fn merge(&self, other: &Self) -> Self {
+        let mut hist = [0u32; 32];
+        let mut i = 0usize;
+        while i < 32 {
+            hist[i] = self.hist[i].saturating_add(other.hist[i]);
+            i += 1;
+        }
+        Self {
+            cell_count: self.cell_count.saturating_add(other.cell_count),
+            luma_sum: self.luma_sum.saturating_add(other.luma_sum),
+            weighted_luma_sum: self
+                .weighted_luma_sum
+                .saturating_add(other.weighted_luma_sum),
+            weight_sum: self.weight_sum.saturating_add(other.weight_sum),
+            shadow_clipped: self.shadow_clipped.saturating_add(other.shadow_clipped),
+            highlight_clipped: self
+                .highlight_clipped
+                .saturating_add(other.highlight_clipped),
+            r_sum: self.r_sum.saturating_add(other.r_sum),
+            g_sum: self.g_sum.saturating_add(other.g_sum),
+            b_sum: self.b_sum.saturating_add(other.b_sum),
+            hist,
+            focus_score: self.focus_score.saturating_add(other.focus_score),
+            focus_samples: self.focus_samples.saturating_add(other.focus_samples),
+        }
+    }
+
+    /// Pure-32-bit unweighted mean luma (`0..=255`).
+    #[inline(always)]
+    pub const fn mean_luma(&self) -> u8 {
+        if self.cell_count == 0 {
+            return 0;
+        }
+        let m = self.luma_sum.saturating_add(self.cell_count >> 1) / self.cell_count;
+        if m > 255 { 255 } else { m as u8 }
+    }
+
+    /// Pure-32-bit center-weighted mean luma (`0..=255`) for AE control loops.
+    #[inline(always)]
+    pub const fn weighted_mean_luma(&self) -> u8 {
+        if self.weight_sum == 0 {
+            return 0;
+        }
+        let m = self.weighted_luma_sum.saturating_add(self.weight_sum >> 1) / self.weight_sum;
+        if m > 255 { 255 } else { m as u8 }
+    }
+
+    /// Pure-32-bit mean Brenner focus sharpness per gradient sample (scale-invariant across ROI
+    /// sizes and cell strides).
+    #[inline(always)]
+    pub const fn mean_focus_score(&self) -> u32 {
+        match self.focus_score.checked_div(self.focus_samples) {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    /// Derives pure-32-bit gray-world Q8 white-balance gains `[r_gain_q8, g_gain_q8, b_gain_q8]`
+    /// (`g_gain_q8 == 256` = 1.0× reference, `r` and `b` clamped to `[128, max_gain_q8.max(256)]`)
+    /// without 64-bit division.
+    #[inline(always)]
+    pub const fn gray_world_gains_q8(&self, max_gain_q8: u16) -> [u16; 3] {
+        let cap = if max_gain_q8 < 256 { 256 } else { max_gain_q8 };
+        let r_gain = ratio_scaled_u32(self.g_sum, self.r_sum, 8, 128, cap, 256);
+        let b_gain = ratio_scaled_u32(self.g_sum, self.b_sum, 8, 128, cap, 256);
+        [r_gain, 256, b_gain]
+    }
+}
+
+impl Default for Bayer3aStats {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bayer8_3a_stats_band_impl<const PATTERN: u8>(
+    src: &[u8],
+    src_stride: usize,
+    half_w: usize,
+    half_h: usize,
+    step: usize,
+    shadow_clip_max: u8,
+    highlight_clip_min: u8,
+    cell_y_range: Range<usize>,
+) -> Bayer3aStats {
+    let mut stats = Bayer3aStats::EMPTY;
+    let roi_x0 = half_w / 4;
+    let roi_x1 = (3 * half_w) / 4;
+    let roi_y0 = half_h / 4;
+    let roi_y1 = (3 * half_h) / 4;
+    let shadow_u = shadow_clip_max as u32;
+    let hi_u = highlight_clip_min as u32;
+
+    for cy in cell_y_range {
+        if cy % step != 0 {
+            continue;
+        }
+        let top = &src[(2 * cy) * src_stride..(2 * cy) * src_stride + half_w * 2];
+        let bot = &src[(2 * cy + 1) * src_stride..(2 * cy + 1) * src_stride + half_w * 2];
+        let has_v_brenner = cy + 2 * step < half_h;
+        let (vtop, vbot) = if has_v_brenner {
+            let vy = cy + 2 * step;
+            (
+                &src[(2 * vy) * src_stride..(2 * vy) * src_stride + half_w * 2],
+                &src[(2 * vy + 1) * src_stride..(2 * vy + 1) * src_stride + half_w * 2],
+            )
+        } else {
+            (top, bot)
+        };
+        let in_roi_y = cy >= roi_y0 && cy < roi_y1;
+
+        let mut g_prev2 = 0u32;
+        let mut g_prev1 = 0u32;
+        let mut col_idx = 0usize;
+        let mut cx = 0usize;
+        while cx < half_w {
+            let x2 = cx * 2;
+            let tl = top[x2] as u32;
+            let tr = top[x2 + 1] as u32;
+            let bl = bot[x2] as u32;
+            let br = bot[x2 + 1] as u32;
+
+            let (r, g0, g1, b) = match PATTERN {
+                0 => (tl, tr, bl, br), // Rggb
+                1 => (br, tr, bl, tl), // Bggr
+                2 => (tr, tl, br, bl), // Grbg
+                _ => (bl, tl, br, tr), // Gbrg
+            };
+            let g = (g0 + g1) >> 1;
+            let luma = (r + (g << 1) + b) >> 2;
+
+            stats.cell_count += 1;
+            stats.luma_sum += luma;
+            let w = if in_roi_y && cx >= roi_x0 && cx < roi_x1 {
+                2u32
+            } else {
+                1u32
+            };
+            stats.weighted_luma_sum += luma * w;
+            stats.weight_sum += w;
+
+            if luma <= shadow_u {
+                stats.shadow_clipped += 1;
+            }
+            if r >= hi_u || g >= hi_u || b >= hi_u {
+                stats.highlight_clipped += 1;
+            }
+            stats.r_sum += r;
+            stats.g_sum += g;
+            stats.b_sum += b;
+            stats.hist[(luma >> 3) as usize] += 1;
+
+            // Horizontal 2-step Brenner sharpness on averaged green (zero extra loads).
+            if col_idx >= 2 {
+                let dg = g.abs_diff(g_prev2);
+                stats.focus_score = stats.focus_score.saturating_add((dg * dg) >> 4);
+                stats.focus_samples += 1;
+            }
+            g_prev2 = g_prev1;
+            g_prev1 = g;
+
+            // Vertical 2-step Brenner sharpness on averaged green (band-split invariant).
+            if has_v_brenner {
+                let (vg0, vg1) = match PATTERN {
+                    0 | 1 => (vtop[x2 + 1] as u32, vbot[x2] as u32),
+                    _ => (vtop[x2] as u32, vbot[x2 + 1] as u32),
+                };
+                let vg = (vg0 + vg1) >> 1;
+                let dg = vg.abs_diff(g);
+                stats.focus_score = stats.focus_score.saturating_add((dg * dg) >> 4);
+                stats.focus_samples += 1;
+            }
+
+            col_idx += 1;
+            cx += step;
+        }
+    }
+
+    stats
+}
+
+/// Single-pass raw Bayer8 3A metering (AE + AWB + Brenner autofocus sharpness) over half-resolution
+/// 2×2 cell rows `cell_y_range`, supporting all four CFA orders (`Rggb`, `Bggr`, `Grbg`, `Gbrg`)
+/// and **exact N-core band split parity** via [`Bayer3aStats::merge`].
+///
+/// - `step_cells`: sampling stride in 2×2 Bayer cells (`1` = every cell, `2` = every 2nd cell in
+///   X and Y; rows are sampled when `cy % step == 0` so arbitrary `cell_y_range` splits merge
+///   bit-for-bit identically to a single full-frame pass).
+/// - Computes unweighted and center-weighted luma sums, shadow/highlight clipped counts, a 32-bin
+///   luma histogram (directly renderable via [`crate::mcu::draw_exposure_histogram_rgb565`]),
+///   gray-world R/G/B sums, and horizontal + vertical Brenner focus sharpness.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_3a_stats_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    pattern: CfaOrder,
+    step_cells: usize,
+    shadow_clip_max: u8,
+    highlight_clip_min: u8,
+    cell_y_range: Range<usize>,
+) -> Bayer3aStats {
+    let half_w = src_width / 2;
+    let half_h = src_height / 2;
+    assert!(
+        cell_y_range.end <= half_h,
+        "cell_y_range end {} exceeds half_height {}",
+        cell_y_range.end,
+        half_h
+    );
+    if half_w == 0 || half_h == 0 || cell_y_range.is_empty() {
+        return Bayer3aStats::EMPTY;
+    }
+    assert!(
+        src_stride >= half_w * 2,
+        "src_stride {src_stride} smaller than usable Bayer width {}",
+        half_w * 2
+    );
+    assert!(
+        src.len() >= (2 * half_h - 1) * src_stride + half_w * 2,
+        "src len {} too small for {}x{} stride {}",
+        src.len(),
+        src_width,
+        src_height,
+        src_stride
+    );
+    let step = step_cells.max(1);
+    match pattern {
+        CfaOrder::Rggb => bayer8_3a_stats_band_impl::<0>(
+            src,
+            src_stride,
+            half_w,
+            half_h,
+            step,
+            shadow_clip_max,
+            highlight_clip_min,
+            cell_y_range,
+        ),
+        CfaOrder::Bggr => bayer8_3a_stats_band_impl::<1>(
+            src,
+            src_stride,
+            half_w,
+            half_h,
+            step,
+            shadow_clip_max,
+            highlight_clip_min,
+            cell_y_range,
+        ),
+        CfaOrder::Grbg => bayer8_3a_stats_band_impl::<2>(
+            src,
+            src_stride,
+            half_w,
+            half_h,
+            step,
+            shadow_clip_max,
+            highlight_clip_min,
+            cell_y_range,
+        ),
+        CfaOrder::Gbrg => bayer8_3a_stats_band_impl::<3>(
+            src,
+            src_stride,
+            half_w,
+            half_h,
+            step,
+            shadow_clip_max,
+            highlight_clip_min,
+            cell_y_range,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8556,6 +8918,116 @@ mod tests {
             assert_eq!(
                 (blobs[0].x0, blobs[0].y0, blobs[0].x1, blobs[0].y1),
                 (6, 4, 11, 9)
+            );
+        }
+    }
+
+    #[test]
+    fn bayer8_3a_stats_band_all_cfa_wb_focus_and_merge_parity() {
+        let (src_w, src_h) = (64usize, 48usize);
+        let (half_w, half_h) = (src_w / 2, src_h / 2);
+        let stride = src_w + 6;
+
+        for pattern in PATTERNS {
+            // 1. Tinted uniform-ish scene + shadow/highlight regions -> exact oracle + WB + merge.
+            let mut raw = vec![0u8; src_h * stride];
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    let hx = x / 2;
+                    let hy = y / 2;
+                    let (r, g, b) = if hx < 4 {
+                        (4u8, 4u8, 4u8) // shadow clipped
+                    } else if hx >= half_w - 4 {
+                        (252u8, 240u8, 230u8) // highlight clipped
+                    } else {
+                        // Green-heavy scene (R=64, G=128, B=96) -> r_gain ~ 512, b_gain ~ 341
+                        let stripe = if ((hx + hy) & 1) == 0 { 20u8 } else { 0u8 };
+                        (64 + stripe, 128 + stripe, 96 + stripe)
+                    };
+                    raw[y * stride + x] = match (pattern, y & 1, x & 1) {
+                        (CfaOrder::Rggb, 0, 0)
+                        | (CfaOrder::Bggr, 1, 1)
+                        | (CfaOrder::Grbg, 0, 1)
+                        | (CfaOrder::Gbrg, 1, 0) => r,
+                        (CfaOrder::Rggb, 1, 1)
+                        | (CfaOrder::Bggr, 0, 0)
+                        | (CfaOrder::Grbg, 1, 0)
+                        | (CfaOrder::Gbrg, 0, 1) => b,
+                        _ => g,
+                    };
+                }
+            }
+
+            for &step in &[1usize, 2, 3] {
+                let full = bayer8_3a_stats_band(
+                    &raw,
+                    stride,
+                    src_w,
+                    src_h,
+                    pattern,
+                    step,
+                    8,
+                    250,
+                    0..half_h,
+                );
+                let s0 =
+                    bayer8_3a_stats_band(&raw, stride, src_w, src_h, pattern, step, 8, 250, 0..7);
+                let s1 =
+                    bayer8_3a_stats_band(&raw, stride, src_w, src_h, pattern, step, 8, 250, 7..17);
+                let s2 = bayer8_3a_stats_band(
+                    &raw,
+                    stride,
+                    src_w,
+                    src_h,
+                    pattern,
+                    step,
+                    8,
+                    250,
+                    17..half_h,
+                );
+                assert_eq!(
+                    s0.merge(&s1).merge(&s2),
+                    full,
+                    "merge parity failed pattern={pattern:?} step={step}"
+                );
+                assert_eq!(full.hist.iter().sum::<u32>(), full.cell_count);
+                assert!(full.shadow_clipped > 0 && full.highlight_clipped > 0);
+                let [rg, gg, bg] = full.gray_world_gains_q8(1024);
+                assert_eq!(gg, 256);
+                assert!(
+                    rg > bg && bg > 256,
+                    "expected rg > bg > 256, got {rg}, {bg}"
+                );
+            }
+
+            // 2. Focus sharpness: sharp high-contrast edge beats blurred low-contrast edge.
+            let mut sharp = vec![0u8; src_h * src_w];
+            let mut blurry = vec![0u8; src_h * src_w];
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    let hx = x / 2;
+                    let hy = y / 2;
+                    sharp[y * src_w + x] = if ((hx / 2) ^ (hy / 2)) & 1 == 0 {
+                        220
+                    } else {
+                        30
+                    };
+                    blurry[y * src_w + x] = if ((hx / 2) ^ (hy / 2)) & 1 == 0 {
+                        135
+                    } else {
+                        115
+                    };
+                }
+            }
+            let st_sharp =
+                bayer8_3a_stats_band(&sharp, src_w, src_w, src_h, pattern, 1, 8, 250, 0..half_h);
+            let st_blur =
+                bayer8_3a_stats_band(&blurry, src_w, src_w, src_h, pattern, 1, 8, 250, 0..half_h);
+            assert!(
+                st_sharp.mean_focus_score() > st_blur.mean_focus_score() * 20,
+                "sharp={} blur={}",
+                st_sharp.mean_focus_score(),
+                st_blur.mean_focus_score()
             );
         }
     }

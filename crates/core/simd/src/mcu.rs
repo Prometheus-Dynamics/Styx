@@ -20440,6 +20440,439 @@ pub fn estimate_rigid_2d_ransac_q12(
     }
 }
 
+/// Motion detection summary returned by [`r8_frame_diff_thresh_band`], associatively mergeable
+/// across N-core `y_range` bands via [`Self::merge`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MotionBandStats {
+    /// Total count of changed pixels where `|a - b| >= thresh`.
+    pub changed_pixels: u32,
+    /// Leftmost changed pixel X coordinate (inclusive; `0` when `changed_pixels == 0`).
+    pub x0: u16,
+    /// Topmost changed pixel Y coordinate (inclusive; `0` when `changed_pixels == 0`).
+    pub y0: u16,
+    /// Rightmost changed pixel X coordinate (inclusive; `0` when `changed_pixels == 0`).
+    pub x1: u16,
+    /// Bottommost changed pixel Y coordinate (inclusive; `0` when `changed_pixels == 0`).
+    pub y1: u16,
+}
+
+impl MotionBandStats {
+    /// Empty motion summary (zero changed pixels).
+    pub const EMPTY: Self = Self {
+        changed_pixels: 0,
+        x0: 0,
+        y0: 0,
+        x1: 0,
+        y1: 0,
+    };
+
+    /// Associatively merges two [`MotionBandStats`] bands into a combined frame summary.
+    #[inline(always)]
+    pub const fn merge(&self, other: &Self) -> Self {
+        if self.changed_pixels == 0 {
+            return *other;
+        }
+        if other.changed_pixels == 0 {
+            return *self;
+        }
+        Self {
+            changed_pixels: self.changed_pixels.saturating_add(other.changed_pixels),
+            x0: if self.x0 <= other.x0 {
+                self.x0
+            } else {
+                other.x0
+            },
+            y0: if self.y0 <= other.y0 {
+                self.y0
+            } else {
+                other.y0
+            },
+            x1: if self.x1 >= other.x1 {
+                self.x1
+            } else {
+                other.x1
+            },
+            y1: if self.y1 >= other.y1 {
+                self.y1
+            } else {
+                other.y1
+            },
+        }
+    }
+}
+
+/// Pure bitwise 4px-SWAR `|a_i - b_i| >= thresh` returning packed `[0x00/0xFF; 4]` in one `u32`
+/// (exact for all `a, b in 0..=255` and `thresh in 1..=255`, zero branches, zero byte unpacking).
+#[inline(always)]
+const fn swar_abs_diff_ge_u32(a: u32, b: u32, bias: u32) -> u32 {
+    let a_lo = a & 0x00FF_00FF;
+    let b_lo = b & 0x00FF_00FF;
+    let hit_lo = (((a_lo + bias - b_lo) | (b_lo + bias - a_lo)) & 0x0200_0200) >> 1;
+    let mask_lo = hit_lo - (hit_lo >> 8);
+
+    let a_hi = (a >> 8) & 0x00FF_00FF;
+    let b_hi = (b >> 8) & 0x00FF_00FF;
+    let hit_hi = (((a_hi + bias - b_hi) | (b_hi + bias - a_hi)) & 0x0200_0200) >> 1;
+    let mask_hi = (hit_hi - (hit_hi >> 8)) << 8;
+
+    mask_lo | mask_hi
+}
+
+#[inline(always)]
+const fn first_set_byte_u32(mask: u32) -> usize {
+    if (mask & 0x0000_00FF) != 0 {
+        0
+    } else if (mask & 0x0000_FF00) != 0 {
+        1
+    } else if (mask & 0x00FF_0000) != 0 {
+        2
+    } else {
+        3
+    }
+}
+
+#[inline(always)]
+const fn last_set_byte_u32(mask: u32) -> usize {
+    if (mask & 0xFF00_0000) != 0 {
+        3
+    } else if (mask & 0x00FF_0000) != 0 {
+        2
+    } else if (mask & 0x0000_FF00) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Zero-allocation aligned-`u32` 4px-SWAR frame-difference motion detector (`|a - b| >= thresh`)
+/// over rows `y_range`, writing a `0x00`/`0xFF` binary motion mask (`sb = 0` on RV32, ready for
+/// [`r8_erode_3x3_band`] / [`r8_dilate_3x3_band`] and [`r8_find_blobs`]) and returning
+/// [`MotionBandStats`] (`changed_pixels` + tight bounding box, associatively mergeable across
+/// N-core bands).
+///
+/// `width` must be a multiple of 4. Pure `#![no_std]`, zero floats, zero division, zero heap
+/// allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_frame_diff_thresh_band(
+    a: &[u32],
+    a_stride_u32: usize,
+    b: &[u32],
+    b_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    thresh: u8,
+    y_range: Range<usize>,
+) -> MotionBandStats {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 SWAR frame diff"
+    );
+    if width == 0 || y_range.is_empty() {
+        return MotionBandStats::EMPTY;
+    }
+    let words = width / 4;
+    assert!(
+        a_stride_u32 >= words && b_stride_u32 >= words && dst_stride_u32 >= words,
+        "u32 strides ({a_stride_u32}, {b_stride_u32}, {dst_stride_u32}) smaller than width/4 ({words})"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        a.len() >= (y_range.end - 1) * a_stride_u32 + words
+            && b.len() >= (y_range.end - 1) * b_stride_u32 + words
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
+        "buffer lengths too small for y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    if thresh == 0 {
+        for y in y_range.clone() {
+            let out = &mut dst_band
+                [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+            out.fill(u32::MAX);
+        }
+        return MotionBandStats {
+            changed_pixels: (width as u32).saturating_mul(rows as u32),
+            x0: 0,
+            y0: y_start.min(u16::MAX as usize) as u16,
+            x1: (width - 1).min(u16::MAX as usize) as u16,
+            y1: (y_range.end - 1).min(u16::MAX as usize) as u16,
+        };
+    }
+
+    let bias = (512u32 - (thresh as u32)) * 0x0001_0001;
+    let mut changed = 0u32;
+    let mut min_x = usize::MAX;
+    let mut max_x = 0usize;
+    let mut min_y = usize::MAX;
+    let mut max_y = 0usize;
+
+    for y in y_range {
+        let arow = &a[y * a_stride_u32..y * a_stride_u32 + words];
+        let brow = &b[y * b_stride_u32..y * b_stride_u32 + words];
+        let out =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+
+        let mut row_first_wx = usize::MAX;
+        let mut row_first_mask = 0u32;
+        let mut row_last_wx = 0usize;
+        let mut row_last_mask = 0u32;
+
+        for (wx, ((d, &aw), &bw)) in out.iter_mut().zip(arow).zip(brow).enumerate() {
+            let mask = swar_abs_diff_ge_u32(aw, bw, bias);
+            *d = mask;
+            if mask != 0 {
+                // Exact 1..=4 count of 0xFF bytes without __popcountsi2.
+                changed += ((mask & 0x0101_0101).wrapping_mul(0x0101_0101)) >> 24;
+                if row_first_wx == usize::MAX {
+                    row_first_wx = wx;
+                    row_first_mask = mask;
+                }
+                row_last_wx = wx;
+                row_last_mask = mask;
+            }
+        }
+
+        if row_first_wx != usize::MAX {
+            let rx0 = row_first_wx * 4 + first_set_byte_u32(row_first_mask);
+            let rx1 = row_last_wx * 4 + last_set_byte_u32(row_last_mask);
+            if rx0 < min_x {
+                min_x = rx0;
+            }
+            if rx1 > max_x {
+                max_x = rx1;
+            }
+            if min_y == usize::MAX {
+                min_y = y;
+            }
+            max_y = y;
+        }
+    }
+
+    if changed == 0 {
+        MotionBandStats::EMPTY
+    } else {
+        MotionBandStats {
+            changed_pixels: changed,
+            x0: min_x.min(u16::MAX as usize) as u16,
+            y0: min_y.min(u16::MAX as usize) as u16,
+            x1: max_x.min(u16::MAX as usize) as u16,
+            y1: max_y.min(u16::MAX as usize) as u16,
+        }
+    }
+}
+
+/// Styling options for [`draw_exposure_histogram_rgb565`] and
+/// [`Rgb565Canvas::draw_exposure_histogram_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExposureHistogramStyle {
+    /// Interior background color.
+    pub bg: [u8; 2],
+    /// Optional 1-px outer frame border color.
+    pub border: Option<[u8; 2]>,
+    /// Normal midtone histogram bar color.
+    pub bar_fg: [u8; 2],
+    /// Highlighted bar color for shadow-clipped leftmost bins (`0..shadow_bins`).
+    pub shadow_clip_fg: [u8; 2],
+    /// Highlighted bar color for highlight-clipped rightmost bins (`n - highlight_bins..n`).
+    pub highlight_clip_fg: [u8; 2],
+    /// Number of leftmost bins highlighted as shadow-clipped (default `1`, `0` disables).
+    pub shadow_bins: u8,
+    /// Number of rightmost bins highlighted as highlight-clipped (default `1`, `0` disables).
+    pub highlight_bins: u8,
+    /// Optional shaded target AE luma window `(lo_luma, hi_luma, band_bg)` in `0..=255`, drawn
+    /// behind the histogram bars.
+    pub ae_target_band: Option<(u8, u8, [u8; 2])>,
+    /// Optional 1-px vertical exposure marker `(luma_0_to_255, color)` (e.g. current weighted mean
+    /// luma from [`crate::isp::bayer8::Bayer3aStats::weighted_mean_luma`]).
+    pub mean_marker: Option<(u8, [u8; 2])>,
+    /// Optional 1-px bottom baseline color.
+    pub baseline: Option<[u8; 2]>,
+    /// Horizontal gap between adjacent bars in pixels (`0` = solid, `1` = separated).
+    pub bar_gap: usize,
+}
+
+impl ExposureHistogramStyle {
+    /// High-contrast dark exposure-meter palette (blue shadow clip, red highlight clip, emerald
+    /// target AE zone, gold mean marker) for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(12, 16, 24),
+            border: Some(order.rgb(72, 92, 114)),
+            bar_fg: order.rgb(176, 212, 240),
+            shadow_clip_fg: order.rgb(56, 132, 248),
+            highlight_clip_fg: order.rgb(248, 72, 64),
+            shadow_bins: 1,
+            highlight_bins: 1,
+            ae_target_band: Some((104, 148, order.rgb(18, 48, 36))),
+            mean_marker: None,
+            baseline: Some(order.rgb(96, 116, 136)),
+            bar_gap: 0,
+        }
+    }
+}
+
+/// Renders a live pure-integer exposure histogram bar graph directly from any 16-, 32-, or 64-bin
+/// `u32` histogram slice `bins` (such as [`crate::isp::bayer8::Bayer3aStats::hist`]) into an
+/// `RGB565` framebuffer rectangle `(x, y, w, h)`.
+///
+/// Supports shadow/highlight clip-bar highlighting (`style.shadow_clip_fg` /
+/// `style.highlight_clip_fg`), an optional shaded target AE luma window (`style.ae_target_band`),
+/// and an optional vertical mean/target marker (`style.mean_marker`).
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`,
+/// endianness-agnostic, clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_exposure_histogram_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    bins: &[u32],
+    style: ExposureHistogramStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+
+    // 1. Background and optional 1-px frame border.
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, style.bg);
+    if let Some(bcol) = style.border {
+        draw_rect_outline_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, 1, bcol);
+    }
+
+    let pad = usize::from(style.border.is_some());
+    let ix = x + pad;
+    let iy = y + pad;
+    let iw = ww.saturating_sub(pad * 2);
+    let ih = wh.saturating_sub(pad * 2);
+    if iw == 0 || ih == 0 {
+        return;
+    }
+
+    let plot_h = ih.saturating_sub(usize::from(style.baseline.is_some()));
+    if plot_h == 0 {
+        return;
+    }
+
+    // 2. Optional shaded target AE luma band drawn behind histogram bars.
+    if let Some((lo_luma, hi_luma, band_col)) = style.ae_target_band {
+        let lo = lo_luma.min(hi_luma) as usize;
+        let hi = lo_luma.max(hi_luma) as usize;
+        let bx0 = ix + (lo * iw) / 256;
+        let bx1 = ix + (((hi + 1) * iw) / 256).min(iw);
+        if bx1 > bx0 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                bx0,
+                iy,
+                bx1 - bx0,
+                plot_h,
+                band_col,
+            );
+        }
+    }
+
+    // 3. Optional 1-px bottom baseline.
+    if let Some(base_col) = style.baseline {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            ix,
+            iy + ih - 1,
+            iw,
+            1,
+            base_col,
+        );
+    }
+
+    // 4. Proportional SWAR bars with shadow/highlight clip-bar highlighting (pure 32-bit).
+    let n = bins.len();
+    if !bins.is_empty() {
+        let mut peak = 0u32;
+        for &c in bins {
+            if c > peak {
+                peak = c;
+            }
+        }
+        if peak > 0 {
+            let mut sh = 0u32;
+            let plot_h_u32 = plot_h.min(4096) as u32;
+            while (peak >> sh) > (u32::MAX / plot_h_u32.max(1)) && sh < 24 {
+                sh += 1;
+            }
+            let p_scaled = (peak >> sh).max(1);
+            let half_p = p_scaled >> 1;
+            let shadow_n = style.shadow_bins as usize;
+            let hi_n = style.highlight_bins as usize;
+            let plot_bot = iy + plot_h;
+            let n_den = n.max(1);
+
+            for (bi, &val) in bins.iter().enumerate() {
+                if val == 0 {
+                    continue;
+                }
+                let bx0 = ix + (bi * iw) / n_den;
+                let bx1 = ix + ((bi + 1) * iw) / n_den;
+                let raw_bw = bx1.saturating_sub(bx0);
+                if raw_bw == 0 {
+                    continue;
+                }
+                let bw = if style.bar_gap > 0 && raw_bw > style.bar_gap {
+                    raw_bw - style.bar_gap
+                } else {
+                    raw_bw
+                };
+                let v_scaled = val >> sh;
+                let bh = (((v_scaled * plot_h_u32 + half_p) / p_scaled) as usize).clamp(1, plot_h);
+                let col = if bi < shadow_n {
+                    style.shadow_clip_fg
+                } else if hi_n > 0 && bi + hi_n >= n {
+                    style.highlight_clip_fg
+                } else {
+                    style.bar_fg
+                };
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    bx0,
+                    plot_bot - bh,
+                    bw,
+                    bh,
+                    col,
+                );
+            }
+        }
+    }
+
+    // 5. Optional crisp 1-px vertical mean/target exposure marker on top of bars.
+    if let Some((luma, mcol)) = style.mean_marker {
+        let mx = if iw > 1 {
+            ix + ((luma as usize) * (iw - 1)) / 255
+        } else {
+            ix
+        };
+        draw_vline_rgb565(dst, stride, fb_width, fb_height, mx, iy, plot_h, mcol);
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24114,6 +24547,32 @@ impl<'a> Rgb565Canvas<'a> {
             h,
             roll_cdeg,
             pitch_cdeg,
+            style,
+        );
+    }
+
+    /// Renders a live pure-integer exposure histogram bar graph from any 16/32/64-bin `u32`
+    /// histogram slice with shadow/highlight clip-bar highlighting and target AE band marker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_exposure_histogram_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        bins: &[u32],
+        style: ExposureHistogramStyle,
+    ) {
+        draw_exposure_histogram_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            bins,
             style,
         );
     }
@@ -33548,5 +34007,216 @@ mod tests {
         assert_eq!(est, est2);
         // Edge case: < 2 points.
         assert!(!estimate_rigid_2d_ransac_q12(&src_pts[..1], &dst_pts[..1], 24, 16, 1).ok);
+    }
+
+    #[test]
+    fn r8_frame_diff_thresh_band_exhaustive_swar_oracle_bbox_and_splits() {
+        // 1. Exhaustive 65,536-pair verification of swar_abs_diff_ge_u32 across key thresholds.
+        for &t in &[1u8, 2, 16, 127, 128, 254, 255] {
+            let bias = (512u32 - (t as u32)) * 0x0001_0001;
+            for a0 in 0u8..=255 {
+                let mut b0 = 0u16;
+                while b0 < 256 {
+                    let b = [b0 as u8, (b0 + 1) as u8, (b0 + 2) as u8, (b0 + 3) as u8];
+                    let aw = u32::from_le_bytes([a0, a0.wrapping_add(73), a0 ^ 0x5A, 255 - a0]);
+                    let bw = u32::from_le_bytes(b);
+                    let got = swar_abs_diff_ge_u32(aw, bw, bias).to_le_bytes();
+                    let ab = aw.to_le_bytes();
+                    for lane in 0..4 {
+                        let want = if ab[lane].abs_diff(b[lane]) >= t {
+                            0xFFu8
+                        } else {
+                            0x00u8
+                        };
+                        assert_eq!(
+                            got[lane], want,
+                            "swar_abs_diff_ge_u32 t={t} a={} b={} lane={lane}",
+                            ab[lane], b[lane]
+                        );
+                    }
+                    b0 += 4;
+                }
+            }
+        }
+
+        // 2. Band oracle, tight bbox, empty-motion, thresh=0, and 3-band merge parity.
+        for &w in &[4usize, 8, 16, 36] {
+            let h = 14usize;
+            let words = w / 4;
+            let s_a = words + 2;
+            let s_b = words + 1;
+            let s_d = words + 3;
+            let mut a = vec![0x8080_8080u32; h * s_a];
+            let mut b = vec![0x8080_8080u32; h * s_b];
+
+            // Zero motion frame -> EMPTY stats and zero mask.
+            let mut dst_zero = vec![0xAAAA_AAAAu32; h * s_d];
+            let st_zero =
+                r8_frame_diff_thresh_band(&a, s_a, &b, s_b, &mut dst_zero, s_d, w, 12, 0..h);
+            assert_eq!(st_zero, MotionBandStats::EMPTY);
+            for y in 0..h {
+                for wx in 0..words {
+                    assert_eq!(dst_zero[y * s_d + wx], 0);
+                }
+            }
+
+            // Inject motion pixels in interior + exact corner bytes.
+            let mut a_u8 = vec![128u8; h * w];
+            let mut b_u8 = vec![128u8; h * w];
+            let mut st = 0xBEEF_1234u32 ^ (w as u32);
+            for y in 2..(h - 2) {
+                for x in 1..(w - 1) {
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if ((st >> 24) & 7) == 0 {
+                        a_u8[y * w + x] = ((st >> 16) & 0xFF) as u8;
+                        b_u8[y * w + x] = ((st >> 8) & 0xFF) as u8;
+                    }
+                }
+            }
+            for y in 0..h {
+                for wx in 0..words {
+                    let pa = &a_u8[y * w + wx * 4..y * w + wx * 4 + 4];
+                    let pb = &b_u8[y * w + wx * 4..y * w + wx * 4 + 4];
+                    a[y * s_a + wx] = u32::from_le_bytes([pa[0], pa[1], pa[2], pa[3]]);
+                    b[y * s_b + wx] = u32::from_le_bytes([pb[0], pb[1], pb[2], pb[3]]);
+                }
+            }
+
+            let thresh = 24u8;
+            let mut full = vec![0x5555_5555u32; h * s_d];
+            let full_stats =
+                r8_frame_diff_thresh_band(&a, s_a, &b, s_b, &mut full, s_d, w, thresh, 0..h);
+
+            // Scalar oracle.
+            let mut want_cnt = 0u32;
+            let mut wx0 = u16::MAX;
+            let mut wy0 = u16::MAX;
+            let mut wx1 = 0u16;
+            let mut wy1 = 0u16;
+            for y in 0..h {
+                for x in 0..w {
+                    let hit = a_u8[y * w + x].abs_diff(b_u8[y * w + x]) >= thresh;
+                    let got = full[y * s_d + (x / 4)].to_le_bytes()[x & 3];
+                    assert_eq!(got, if hit { 0xFF } else { 0x00 });
+                    if hit {
+                        want_cnt += 1;
+                        wx0 = wx0.min(x as u16);
+                        wy0 = wy0.min(y as u16);
+                        wx1 = wx1.max(x as u16);
+                        wy1 = wy1.max(y as u16);
+                    }
+                }
+            }
+            let want_stats = if want_cnt == 0 {
+                MotionBandStats::EMPTY
+            } else {
+                MotionBandStats {
+                    changed_pixels: want_cnt,
+                    x0: wx0,
+                    y0: wy0,
+                    x1: wx1,
+                    y1: wy1,
+                }
+            };
+            assert_eq!(full_stats, want_stats);
+
+            // 3-band split + merge parity.
+            let mut split = vec![0x5555_5555u32; h * s_d];
+            let s0 = r8_frame_diff_thresh_band(&a, s_a, &b, s_b, &mut split, s_d, w, thresh, 0..4);
+            let s1 = r8_frame_diff_thresh_band(
+                &a,
+                s_a,
+                &b,
+                s_b,
+                &mut split[4 * s_d..],
+                s_d,
+                w,
+                thresh,
+                4..10,
+            );
+            let s2 = r8_frame_diff_thresh_band(
+                &a,
+                s_a,
+                &b,
+                s_b,
+                &mut split[10 * s_d..],
+                s_d,
+                w,
+                thresh,
+                10..h,
+            );
+            assert_eq!(split, full);
+            assert_eq!(s0.merge(&s1).merge(&s2), full_stats);
+        }
+    }
+
+    #[test]
+    fn draw_exposure_histogram_rgb565_bins_clips_ae_band_and_canvas_parity() {
+        let (fb_w, fb_h) = (180usize, 80usize);
+        let stride = fb_w * 2;
+        let order = Rgb565Order::Le;
+        let mut style = ExposureHistogramStyle::default_for_order(order);
+        style.mean_marker = Some((128, order.rgb(252, 224, 32)));
+        let sentinel = [0x3Cu8, 0xC3u8];
+
+        for &nbins in &[16usize, 32, 64] {
+            let mut bins = vec![0u32; nbins];
+            bins[0] = 900_000_000; // shadow clip + large value overflow check
+            bins[nbins / 2] = 1_200_000_000; // midtone peak
+            bins[nbins - 1] = 600_000_000; // highlight clip
+            bins[nbins / 4] = 400_000_000;
+
+            let mut fb_free = vec![0u8; stride * fb_h];
+            for px in fb_free.as_chunks_mut::<2>().0 {
+                *px = sentinel;
+            }
+            let mut fb_canvas = fb_free.clone();
+            let (rx, ry, rw, rh) = (12usize, 10usize, 130usize, 56usize);
+            draw_exposure_histogram_rgb565(
+                &mut fb_free,
+                stride,
+                fb_w,
+                fb_h,
+                rx,
+                ry,
+                rw,
+                rh,
+                &bins,
+                style,
+            );
+            {
+                let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                canvas.draw_exposure_histogram_rgb565(rx, ry, rw, rh, &bins, style);
+            }
+            assert_eq!(fb_free, fb_canvas);
+
+            let (mut has_sh, mut has_hi, mut has_bar, mut has_ae, mut has_mk) =
+                (false, false, false, false, false);
+            let ae_col = style.ae_target_band.unwrap().2;
+            let mk_col = style.mean_marker.unwrap().1;
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let px = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                    let inside = x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+                    if !inside {
+                        assert_eq!(px, sentinel, "wrote outside rect at ({x},{y})");
+                    } else if px == style.shadow_clip_fg {
+                        has_sh = true;
+                    } else if px == style.highlight_clip_fg {
+                        has_hi = true;
+                    } else if px == style.bar_fg {
+                        has_bar = true;
+                    } else if px == ae_col {
+                        has_ae = true;
+                    } else if px == mk_col {
+                        has_mk = true;
+                    }
+                }
+            }
+            assert!(
+                has_sh && has_hi && has_bar && has_ae && has_mk,
+                "missing elements for nbins={nbins}: sh={has_sh} hi={has_hi} bar={has_bar} ae={has_ae} mk={has_mk}"
+            );
+        }
     }
 }
