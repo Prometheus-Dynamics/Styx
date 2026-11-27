@@ -1219,6 +1219,470 @@ pub fn rgba8888_to_rgb565_be_band(
     }
 }
 
+/// Encodes an 8-bit `(r, g, b)` color as a 2-byte little-endian `RGB565` pixel (`FourCc::RGBP`).
+#[inline(always)]
+pub const fn rgb565_le(r: u8, g: u8, b: u8) -> [u8; 2] {
+    pack_rgb565(r, g, b).to_le_bytes()
+}
+
+/// Encodes an 8-bit `(r, g, b)` color as a 2-byte big-endian `RGB565` pixel (`FourCc::RGBR`,
+/// SPI LCD wire order).
+#[inline(always)]
+pub const fn rgb565_be(r: u8, g: u8, b: u8) -> [u8; 2] {
+    pack_rgb565(r, g, b).to_be_bytes()
+}
+
+/// Fills a contiguous `RGB565` pixel span (`span.len()` even) using 32-bit aligned SWAR stores
+/// (2 pixels per 32-bit store, unrolled 4 pixels per iteration), zero `unsafe`.
+///
+/// Set `odd_start = true` when the span starts at an odd pixel column (2-byte aligned offset) so
+/// one leading pixel is written before entering the 4-byte-aligned bulk loop.
+#[inline(always)]
+fn fill_span_rgb565(mut span: &mut [u8], color: [u8; 2], odd_start: bool) {
+    if span.len() < 2 {
+        return;
+    }
+    if odd_start {
+        span[0] = color[0];
+        span[1] = color[1];
+        span = &mut span[2..];
+    }
+    let quad = [
+        color[0], color[1], color[0], color[1], color[0], color[1], color[0], color[1],
+    ];
+    let (octs, rest) = span.as_chunks_mut::<8>();
+    for d in octs {
+        *d = quad;
+    }
+    let pair = [color[0], color[1], color[0], color[1]];
+    let (quads, tail) = rest.as_chunks_mut::<4>();
+    for d in quads {
+        *d = pair;
+    }
+    if tail.len() >= 2 {
+        tail[0] = color[0];
+        tail[1] = color[1];
+    }
+}
+
+/// Fills an axis-aligned rectangle `(x, y, w, h)` in an `RGB565` framebuffer (`fb_width ×
+/// fb_height`, row stride `stride` bytes) with wire-order pixel `color` (see [`rgb565_le`] /
+/// [`rgb565_be`]).
+///
+/// Clips cleanly against `(fb_width, fb_height)` (no-op if empty or off-screen). Uses 32-bit
+/// aligned SWAR fills (2 pixels per 32-bit store) with a single contiguous fill when covering the
+/// full tight-strided framebuffer width. Zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_rect_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color: [u8; 2],
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+
+    if x == 0 && x_end == fb_width && stride == fb_width * 2 {
+        fill_span_rgb565(&mut dst[y * stride..y_end * stride], color, false);
+        return;
+    }
+
+    let x_byte = x * 2;
+    let x_end_byte = x_end * 2;
+    let odd_start = (x & 1) != 0;
+    for row in dst[y * stride..y_end * stride].chunks_mut(stride) {
+        fill_span_rgb565(&mut row[x_byte..x_end_byte], color, odd_start);
+    }
+}
+
+/// Draws a horizontal `RGB565` line starting at `(x, y)` of length `len` pixels, clipped to
+/// `(fb_width, fb_height)`, using 32-bit aligned SWAR stores. Zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_hline_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    len: usize,
+    color: [u8; 2],
+) {
+    if y >= fb_height {
+        return;
+    }
+    let x_end = x.saturating_add(len).min(fb_width);
+    if x >= x_end {
+        return;
+    }
+    let row_off = y * stride;
+    fill_span_rgb565(
+        &mut dst[row_off + x * 2..row_off + x_end * 2],
+        color,
+        (x & 1) != 0,
+    );
+}
+
+/// Draws a vertical `RGB565` line starting at `(x, y)` of length `len` pixels, clipped to
+/// `(fb_width, fb_height)`, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_vline_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    len: usize,
+    color: [u8; 2],
+) {
+    if x >= fb_width {
+        return;
+    }
+    let y_end = y.saturating_add(len).min(fb_height);
+    if y >= y_end {
+        return;
+    }
+    let x_byte = x * 2;
+    for row in dst[y * stride..y_end * stride].chunks_mut(stride) {
+        row[x_byte] = color[0];
+        row[x_byte + 1] = color[1];
+    }
+}
+
+/// Draws a rectangle outline `(x, y, w, h)` with stroke width `thickness` pixels inside an
+/// `RGB565` framebuffer, clipped cleanly to `(fb_width, fb_height)` with zero corner overdraw.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_rect_outline_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    thickness: usize,
+    color: [u8; 2],
+) {
+    if thickness == 0 || w == 0 || h == 0 {
+        return;
+    }
+    if thickness.saturating_mul(2) >= w || thickness.saturating_mul(2) >= h {
+        fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, w, h, color);
+        return;
+    }
+    // Top & bottom bars span full width.
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, w, thickness, color);
+    if let Some(bot_y) = y.checked_add(h - thickness) {
+        fill_rect_rgb565(
+            dst, stride, fb_width, fb_height, x, bot_y, w, thickness, color,
+        );
+    }
+    // Left & right bars cover only interior rows (zero corner overdraw).
+    let inner_h = h - 2 * thickness;
+    if let Some(inner_y) = y.checked_add(thickness) {
+        fill_rect_rgb565(
+            dst, stride, fb_width, fb_height, x, inner_y, thickness, inner_h, color,
+        );
+        if let Some(right_x) = x.checked_add(w - thickness) {
+            fill_rect_rgb565(
+                dst, stride, fb_width, fb_height, right_x, inner_y, thickness, inner_h, color,
+            );
+        }
+    }
+}
+
+/// Copies a `w × h` `RGB565` rectangle from `src` (row stride `src_stride` bytes) into `dst`
+/// (`fb_width × fb_height`, row stride `dst_stride` bytes) at `(dst_x, dst_y)`, clipped cleanly to
+/// `(fb_width, fb_height)`.
+///
+/// To blit from a non-zero source origin `(src_x, src_y)`, slice `src` at
+/// `&src[src_y * src_stride + src_x * 2..]`. Works identically for `RGBP` (LE) and `RGBR` (BE).
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgb565_rect(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    dst_x: usize,
+    dst_y: usize,
+    w: usize,
+    h: usize,
+) {
+    let x_end = dst_x.saturating_add(w).min(fb_width);
+    let y_end = dst_y.saturating_add(h).min(fb_height);
+    if dst_x >= x_end || dst_y >= y_end {
+        return;
+    }
+    let copy_w = x_end - dst_x;
+    let copy_h = y_end - dst_y;
+    let copy_bytes = copy_w * 2;
+
+    if dst_x == 0 && copy_w == fb_width && src_stride == dst_stride && dst_stride == copy_bytes {
+        let total = copy_h * dst_stride;
+        dst[dst_y * dst_stride..dst_y * dst_stride + total].copy_from_slice(&src[..total]);
+        return;
+    }
+
+    let dx_byte = dst_x * 2;
+    for ry in 0..copy_h {
+        let s = &src[ry * src_stride..ry * src_stride + copy_bytes];
+        let d_off = (dst_y + ry) * dst_stride + dx_byte;
+        dst[d_off..d_off + copy_bytes].copy_from_slice(s);
+    }
+}
+
+/// Writes one opaque glyph row at `scale == 1` (unclipped, `dst_row.len() == glyph_w * 2`) using a
+/// 4-entry branchless 2-bit-per-store LUT (`u32` stores).
+#[inline(always)]
+fn blit_glyph_row_opaque_s1(
+    glyph_row: &[u8],
+    glyph_w: usize,
+    dst_row: &mut [u8],
+    fg: [u8; 2],
+    bg: [u8; 2],
+) {
+    let pair_lut: [[u8; 4]; 4] = [
+        [bg[0], bg[1], bg[0], bg[1]],
+        [bg[0], bg[1], fg[0], fg[1]],
+        [fg[0], fg[1], bg[0], bg[1]],
+        [fg[0], fg[1], fg[0], fg[1]],
+    ];
+    let full_bytes = glyph_w / 8;
+    let (dst_16, dst_rem) = dst_row.as_chunks_mut::<16>();
+    for (d16, &b) in dst_16.iter_mut().zip(&glyph_row[..full_bytes]) {
+        let quads = d16.as_chunks_mut::<4>().0;
+        quads[0] = pair_lut[((b >> 6) & 3) as usize];
+        quads[1] = pair_lut[((b >> 4) & 3) as usize];
+        quads[2] = pair_lut[((b >> 2) & 3) as usize];
+        quads[3] = pair_lut[(b & 3) as usize];
+    }
+    let rem = glyph_w & 7;
+    if rem > 0 {
+        let b = glyph_row[full_bytes];
+        let (rem_quads, rem_tail) = dst_rem.as_chunks_mut::<4>();
+        for (p, q) in rem_quads.iter_mut().enumerate() {
+            *q = pair_lut[((b >> (6 - 2 * p)) & 3) as usize];
+        }
+        if rem_tail.len() >= 2 {
+            let px = if (b & (0x80 >> (rem - 1))) != 0 {
+                fg
+            } else {
+                bg
+            };
+            rem_tail[0] = px[0];
+            rem_tail[1] = px[1];
+        }
+    }
+}
+
+/// Writes one opaque glyph row at `scale == N` (`N` in `{2, 3, 4}`, unclipped,
+/// `dst_row.len() == glyph_w * N * 2`) with branchless `[u8; N*2]` stores.
+#[inline(always)]
+fn blit_glyph_row_opaque_scaled<const CHUNK_BYTES: usize>(
+    glyph_row: &[u8],
+    glyph_w: usize,
+    dst_row: &mut [u8],
+    lut: &[[u8; CHUNK_BYTES]; 2],
+) {
+    let (chunks, _) = dst_row.as_chunks_mut::<CHUNK_BYTES>();
+    let (full_8, tail) = chunks.as_chunks_mut::<8>();
+    let full_bytes = glyph_w / 8;
+    for (d8, &b) in full_8.iter_mut().zip(&glyph_row[..full_bytes]) {
+        d8[0] = lut[((b >> 7) & 1) as usize];
+        d8[1] = lut[((b >> 6) & 1) as usize];
+        d8[2] = lut[((b >> 5) & 1) as usize];
+        d8[3] = lut[((b >> 4) & 1) as usize];
+        d8[4] = lut[((b >> 3) & 1) as usize];
+        d8[5] = lut[((b >> 2) & 1) as usize];
+        d8[6] = lut[((b >> 1) & 1) as usize];
+        d8[7] = lut[(b & 1) as usize];
+    }
+    if !tail.is_empty() {
+        let b = glyph_row[full_bytes];
+        for (i, d) in tail.iter_mut().enumerate() {
+            *d = lut[((b >> (7 - i)) & 1) as usize];
+        }
+    }
+}
+
+/// Blits a 1-bpp monochrome bitmap glyph (MSB-first within each byte, row-major with
+/// `glyph_stride = glyph_w.div_ceil(8)` bytes per row) into an `RGB565` framebuffer at
+/// `(dst_x, dst_y)` with integer scale (`scale = 1, 2, 3, 4` fast paths; supports any
+/// `scale >= 1`, no-op when `scale == 0`).
+///
+/// - Set bits (`1`) draw `fg`; clear bits (`0`) draw `bg` when `bg` is `Some(bg)` (opaque, fastest
+///   for updating live HUD readouts without pre-clearing) or remain untouched when `bg` is `None`
+///   (transparent overlay).
+/// - Clips the glyph bounding box up front against `(fb_width, fb_height)` so the hot interior
+///   loop has zero per-pixel bounds checks. Opaque `scale > 1` decodes each glyph row once and
+///   replicates vertical scanlines via `copy_from_slice`. Zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_1bpp_glyph_rgb565(
+    glyph: &[u8],
+    glyph_w: usize,
+    glyph_h: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    dst_x: usize,
+    dst_y: usize,
+    scale: usize,
+    fg: [u8; 2],
+    bg: Option<[u8; 2]>,
+) {
+    if glyph_w == 0 || glyph_h == 0 || scale == 0 || dst_x >= fb_width || dst_y >= fb_height {
+        return;
+    }
+
+    let glyph_stride = glyph_w.div_ceil(8);
+    let scaled_w = glyph_w.saturating_mul(scale);
+    let scaled_h = glyph_h.saturating_mul(scale);
+    let vis_w = scaled_w.min(fb_width - dst_x);
+    let vis_h = scaled_h.min(fb_height - dst_y);
+    let vis_glyph_rows = vis_h.div_ceil(scale);
+    let x_byte = dst_x * 2;
+    let vis_bytes = vis_w * 2;
+
+    if let Some(bg) = bg {
+        // Fast unclipped horizontal path (branchless LUT + scanline copy).
+        if vis_w == scaled_w {
+            let lut2: [[u8; 4]; 2] = [[bg[0], bg[1], bg[0], bg[1]], [fg[0], fg[1], fg[0], fg[1]]];
+            let lut3: [[u8; 6]; 2] = [
+                [bg[0], bg[1], bg[0], bg[1], bg[0], bg[1]],
+                [fg[0], fg[1], fg[0], fg[1], fg[0], fg[1]],
+            ];
+            let lut4: [[u8; 8]; 2] = [
+                [bg[0], bg[1], bg[0], bg[1], bg[0], bg[1], bg[0], bg[1]],
+                [fg[0], fg[1], fg[0], fg[1], fg[0], fg[1], fg[0], fg[1]],
+            ];
+
+            for gy in 0..vis_glyph_rows {
+                let y0 = dst_y + gy * scale;
+                let rep_rows = scale.min(dst_y + vis_h - y0);
+                let g_row = &glyph[gy * glyph_stride..gy * glyph_stride + glyph_stride];
+
+                let (head, tail) = dst.split_at_mut((y0 + 1) * dst_stride);
+                let row0 =
+                    &mut head[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes];
+                match scale {
+                    1 => blit_glyph_row_opaque_s1(g_row, glyph_w, row0, fg, bg),
+                    2 => blit_glyph_row_opaque_scaled::<4>(g_row, glyph_w, row0, &lut2),
+                    3 => blit_glyph_row_opaque_scaled::<6>(g_row, glyph_w, row0, &lut3),
+                    4 => blit_glyph_row_opaque_scaled::<8>(g_row, glyph_w, row0, &lut4),
+                    _ => {
+                        for gx in 0..glyph_w {
+                            let set = (g_row[gx >> 3] & (0x80 >> (gx & 7))) != 0;
+                            let px = if set { fg } else { bg };
+                            let off = gx * scale * 2;
+                            fill_span_rgb565(
+                                &mut row0[off..off + scale * 2],
+                                px,
+                                ((dst_x + gx * scale) & 1) != 0,
+                            );
+                        }
+                    }
+                }
+                for r in 1..rep_rows {
+                    let dst_off = (r - 1) * dst_stride + x_byte;
+                    tail[dst_off..dst_off + vis_bytes].copy_from_slice(row0);
+                }
+            }
+            return;
+        }
+
+        // Right-edge clipped opaque path: decode clipped `vis_w` pixels once per glyph row, then
+        // copy scanlines.
+        for gy in 0..vis_glyph_rows {
+            let y0 = dst_y + gy * scale;
+            let rep_rows = scale.min(dst_y + vis_h - y0);
+            let g_row = &glyph[gy * glyph_stride..gy * glyph_stride + glyph_stride];
+
+            let (head, tail) = dst.split_at_mut((y0 + 1) * dst_stride);
+            let row0 = &mut head[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes];
+            let mut sx = 0usize;
+            for gx in 0..glyph_w {
+                if sx >= vis_w {
+                    break;
+                }
+                let set = (g_row[gx >> 3] & (0x80 >> (gx & 7))) != 0;
+                let px = if set { fg } else { bg };
+                let run = scale.min(vis_w - sx);
+                for k in 0..run {
+                    let o = (sx + k) * 2;
+                    row0[o] = px[0];
+                    row0[o + 1] = px[1];
+                }
+                sx += run;
+            }
+            for r in 1..rep_rows {
+                let dst_off = (r - 1) * dst_stride + x_byte;
+                tail[dst_off..dst_off + vis_bytes].copy_from_slice(row0);
+            }
+        }
+    } else {
+        // Transparent overlay (`bg == None`): skip zero bytes in one check and write contiguous
+        // `scale`-pixel runs for set bits.
+        let fg2 = [fg[0], fg[1], fg[0], fg[1]];
+        let fg3 = [fg[0], fg[1], fg[0], fg[1], fg[0], fg[1]];
+        let fg4 = [fg[0], fg[1], fg[0], fg[1], fg[0], fg[1], fg[0], fg[1]];
+
+        for gy in 0..vis_glyph_rows {
+            let y0 = dst_y + gy * scale;
+            let rep_rows = scale.min(dst_y + vis_h - y0);
+            let g_row = &glyph[gy * glyph_stride..gy * glyph_stride + glyph_stride];
+
+            for (bx, &byte) in g_row.iter().enumerate() {
+                if byte == 0 {
+                    continue;
+                }
+                let gx_base = bx * 8;
+                let bits_in_byte = (glyph_w - gx_base).min(8);
+                for bit in 0..bits_in_byte {
+                    if (byte & (0x80 >> bit)) == 0 {
+                        continue;
+                    }
+                    let sx = (gx_base + bit) * scale;
+                    if sx >= vis_w {
+                        break;
+                    }
+                    let run = scale.min(vis_w - sx);
+                    let off_x = x_byte + sx * 2;
+                    for r in 0..rep_rows {
+                        let o = (y0 + r) * dst_stride + off_x;
+                        match run {
+                            1 => {
+                                dst[o] = fg[0];
+                                dst[o + 1] = fg[1];
+                            }
+                            2 => dst[o..o + 4].copy_from_slice(&fg2),
+                            3 => dst[o..o + 6].copy_from_slice(&fg3),
+                            4 => dst[o..o + 8].copy_from_slice(&fg4),
+                            _ => fill_span_rgb565(
+                                &mut dst[o..o + run * 2],
+                                fg,
+                                ((dst_x + sx) & 1) != 0,
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1585,6 +2049,196 @@ mod tests {
             assert_eq!(got, want_le, "rgba8888 LE width={width}");
             rgba8888_to_rgb565_be_row(&rgba8888, &mut got, width);
             assert_eq!(got, want_be, "rgba8888 BE width={width}");
+        }
+    }
+
+    #[test]
+    fn rgb565_2d_fill_lines_outline_and_blit_match_naive_oracle() {
+        let fg = rgb565_le(248, 128, 32);
+        let fg_be = rgb565_be(248, 128, 32);
+        assert_eq!(fg[0], fg_be[1]);
+        assert_eq!(fg[1], fg_be[0]);
+        let bg = rgb565_le(16, 32, 64);
+
+        for (fb_w, fb_h, pad) in [(32usize, 24usize, 0usize), (35, 21, 6)] {
+            let stride = fb_w * 2 + pad;
+
+            // 1. fill_rect_rgb565: even/odd x, widths 0..9, full-screen fast path, and edge clipping.
+            for (x, y, w, h) in [
+                (0, 0, fb_w, fb_h),
+                (0, 0, 0, 5),
+                (1, 2, 1, 3),
+                (1, 3, 7, 5),
+                (2, 4, 11, 6),
+                (fb_w - 3, fb_h - 2, 10, 10),
+                (fb_w + 5, 0, 4, 4),
+            ] {
+                let mut got = vec![0xAA; stride * fb_h];
+                let mut want = got.clone();
+                fill_rect_rgb565(&mut got, stride, fb_w, fb_h, x, y, w, h, fg);
+                for py in y..y.saturating_add(h).min(fb_h) {
+                    for px in x..x.saturating_add(w).min(fb_w) {
+                        want[py * stride + px * 2] = fg[0];
+                        want[py * stride + px * 2 + 1] = fg[1];
+                    }
+                }
+                assert_eq!(
+                    got, want,
+                    "fill_rect {fb_w}x{fb_h} pad={pad} ({x},{y},{w},{h})"
+                );
+            }
+
+            // 2. draw_hline_rgb565 & draw_vline_rgb565
+            let mut got = vec![0x55; stride * fb_h];
+            let mut want = got.clone();
+            for (x, y, len) in [(0, 0, fb_w), (3, 5, 9), (fb_w - 2, 7, 10), (1, fb_h, 5)] {
+                draw_hline_rgb565(&mut got, stride, fb_w, fb_h, x, y, len, fg);
+                if y < fb_h {
+                    for px in x..x.saturating_add(len).min(fb_w) {
+                        want[y * stride + px * 2] = fg[0];
+                        want[y * stride + px * 2 + 1] = fg[1];
+                    }
+                }
+            }
+            for (x, y, len) in [
+                (0, 0, fb_h),
+                (5, 3, 7),
+                (fb_w - 1, fb_h - 3, 10),
+                (fb_w, 0, 5),
+            ] {
+                draw_vline_rgb565(&mut got, stride, fb_w, fb_h, x, y, len, bg);
+                if x < fb_w {
+                    for py in y..y.saturating_add(len).min(fb_h) {
+                        want[py * stride + x * 2] = bg[0];
+                        want[py * stride + x * 2 + 1] = bg[1];
+                    }
+                }
+            }
+            assert_eq!(got, want, "hline/vline {fb_w}x{fb_h} pad={pad}");
+
+            // 3. draw_rect_outline_rgb565 (thickness 0, 1, 2, degenerate >= w/2, clipped)
+            for (x, y, w, h, t) in [
+                (2, 3, 12, 9, 1),
+                (3, 2, 13, 10, 2),
+                (5, 5, 4, 4, 3),
+                (fb_w - 4, fb_h - 4, 10, 10, 2),
+                (1, 1, 8, 8, 0),
+            ] {
+                let mut got = vec![0x33; stride * fb_h];
+                let mut want = got.clone();
+                draw_rect_outline_rgb565(&mut got, stride, fb_w, fb_h, x, y, w, h, t, fg_be);
+                if t > 0 && w > 0 && h > 0 {
+                    for py in y..y.saturating_add(h).min(fb_h) {
+                        for px in x..x.saturating_add(w).min(fb_w) {
+                            let on_edge =
+                                px < x + t || px + t >= x + w || py < y + t || py + t >= y + h;
+                            if on_edge {
+                                want[py * stride + px * 2] = fg_be[0];
+                                want[py * stride + px * 2 + 1] = fg_be[1];
+                            }
+                        }
+                    }
+                }
+                assert_eq!(got, want, "outline ({x},{y},{w},{h}) t={t}");
+            }
+
+            // 4. blit_rgb565_rect (full-width fast path, padded src, clipped right/bottom)
+            for (sw, sh, src_pad, dx, dy) in [
+                (fb_w, fb_h, pad, 0, 0),
+                (11, 7, 4, 5, 3),
+                (10, 9, 2, fb_w - 4, fb_h - 3),
+            ] {
+                let src_stride = sw * 2 + src_pad;
+                let src: std::vec::Vec<u8> = (0..src_stride * sh)
+                    .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+                    .collect();
+                let mut got = vec![0xCC; stride * fb_h];
+                let mut want = got.clone();
+                blit_rgb565_rect(
+                    &src, src_stride, &mut got, stride, fb_w, fb_h, dx, dy, sw, sh,
+                );
+                for ry in 0..sh {
+                    let py = dy + ry;
+                    if py >= fb_h {
+                        break;
+                    }
+                    for rx in 0..sw {
+                        let px = dx + rx;
+                        if px >= fb_w {
+                            break;
+                        }
+                        want[py * stride + px * 2] = src[ry * src_stride + rx * 2];
+                        want[py * stride + px * 2 + 1] = src[ry * src_stride + rx * 2 + 1];
+                    }
+                }
+                assert_eq!(got, want, "blit_rect {sw}x{sh} -> ({dx},{dy})");
+            }
+        }
+    }
+
+    #[test]
+    fn blit_1bpp_glyph_rgb565_matches_naive_oracle_all_scales_and_clipping() {
+        let fg = rgb565_le(255, 255, 0);
+        let bg = rgb565_le(0, 0, 128);
+
+        // Test 5x7, 8x8, and 12x6 glyphs (multi-byte rows & non-byte-multiple widths).
+        let glyphs: &[(usize, usize, &[u8])] = &[
+            (5, 7, &[0x70, 0x88, 0x88, 0xF8, 0x88, 0x88, 0x88]),
+            (8, 8, &[0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C, 0x00]),
+            (
+                12,
+                6,
+                &[
+                    0xAA, 0xF0, 0x55, 0x00, 0xFF, 0xF0, 0x00, 0x00, 0x81, 0x90, 0xC3, 0x60,
+                ],
+            ),
+        ];
+
+        let (fb_w, fb_h, stride) = (45usize, 37usize, 96usize);
+
+        for &(gw, gh, bitmap) in glyphs {
+            let g_stride = gw.div_ceil(8);
+            for scale in [0usize, 1, 2, 3, 4, 5] {
+                for &(dx, dy) in &[(0usize, 0usize), (3, 2), (fb_w - 5, fb_h - 4), (fb_w, 0)] {
+                    for bg_opt in [Some(bg), None] {
+                        let mut got = vec![0x42; stride * fb_h];
+                        let mut want = got.clone();
+                        blit_1bpp_glyph_rgb565(
+                            bitmap, gw, gh, &mut got, stride, fb_w, fb_h, dx, dy, scale, fg, bg_opt,
+                        );
+                        if scale > 0 {
+                            for gy in 0..gh {
+                                for gx in 0..gw {
+                                    let bit = (bitmap[gy * g_stride + (gx >> 3)]
+                                        & (0x80 >> (gx & 7)))
+                                        != 0;
+                                    let px_opt = if bit { Some(fg) } else { bg_opt };
+                                    if let Some(px) = px_opt {
+                                        for sy in 0..scale {
+                                            let py = dy + gy * scale + sy;
+                                            if py >= fb_h {
+                                                continue;
+                                            }
+                                            for sx in 0..scale {
+                                                let px_x = dx + gx * scale + sx;
+                                                if px_x >= fb_w {
+                                                    continue;
+                                                }
+                                                want[py * stride + px_x * 2] = px[0];
+                                                want[py * stride + px_x * 2 + 1] = px[1];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            got, want,
+                            "glyph {gw}x{gh} scale={scale} at ({dx},{dy}) bg={bg_opt:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
