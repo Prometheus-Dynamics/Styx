@@ -15719,6 +15719,495 @@ pub fn draw_tab_bar_rgb565(
     }
 }
 
+/// Interactive horizontal touch slider descriptor for [`draw_touch_slider_rgb565`] and
+/// [`Rgb565Canvas::draw_touch_slider_rgb565`] (e.g. live exposure, gain, or threshold controls).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchSlider<'a> {
+    /// Top-left X coordinate of the slider widget bounding box in pixels.
+    pub x: usize,
+    /// Top-left Y coordinate of the slider widget bounding box in pixels.
+    pub y: usize,
+    /// Total widget width in pixels.
+    pub w: usize,
+    /// Total widget height in pixels.
+    pub h: usize,
+    /// Minimum value (inclusive).
+    pub min_val: i32,
+    /// Maximum value (inclusive; if `<= min_val`, value clamps to `min_val`).
+    pub max_val: i32,
+    /// Current slider value (clamped to `[min_val, max_val]`).
+    pub value: i32,
+    /// Optional short ASCII label rendered above/left of the track.
+    pub label: &'a str,
+}
+
+impl<'a> TouchSlider<'a> {
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub const fn new(
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        min_val: i32,
+        max_val: i32,
+        value: i32,
+        label: &'a str,
+    ) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            min_val,
+            max_val,
+            value,
+            label,
+        }
+    }
+
+    #[inline(always)]
+    const fn track_inset(&self) -> usize {
+        let half_h = self.h / 2;
+        let quarter_w = self.w / 4;
+        if half_h < quarter_w {
+            half_h
+        } else {
+            quarter_w
+        }
+    }
+
+    /// Pure-integer touch hit test mapping `(tx, ty)` inside `[x..x + w) × [y..y + h)` to a
+    /// slider value in `[min_val, max_val]` (returns `None` outside the slider box).
+    ///
+    /// Exact across the full `i32` range with zero floats and zero 64-bit division.
+    #[inline(always)]
+    pub const fn hit_test_value(&self, tx: i32, ty: i32) -> Option<i32> {
+        if tx < 0 || ty < 0 || self.w == 0 || self.h == 0 {
+            return None;
+        }
+        let ux = tx as usize;
+        let uy = ty as usize;
+        if ux < self.x
+            || uy < self.y
+            || ux >= self.x.saturating_add(self.w)
+            || uy >= self.y.saturating_add(self.h)
+        {
+            return None;
+        }
+        if self.max_val <= self.min_val {
+            return Some(self.min_val);
+        }
+        let inset = self.track_inset();
+        let x0 = self.x + inset;
+        let x1 = self.x + self.w - inset - 1;
+        if ux <= x0 {
+            return Some(self.min_val);
+        }
+        if ux >= x1 {
+            return Some(self.max_val);
+        }
+        let pos = (ux - x0) as u32;
+        let span = (x1 - x0) as u32;
+        let range = self.max_val.abs_diff(self.min_val);
+        // Exact overflow-free 32-bit scaled rounding: round(pos * range / span).
+        let q = range / span;
+        let r = range % span;
+        let delta = pos * q + (pos * r + (span >> 1)) / span;
+        let v = self.min_val.wrapping_add(delta as i32);
+        if v > self.max_val {
+            Some(self.max_val)
+        } else {
+            Some(v)
+        }
+    }
+}
+
+/// Styling options for [`draw_touch_slider_rgb565`] and [`Rgb565Canvas::draw_touch_slider_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchSliderStyle {
+    /// Inactive track background color.
+    pub track_bg: [u8; 2],
+    /// Active filled track color from left edge to knob center.
+    pub fill_fg: [u8; 2],
+    /// Circular knob fill color.
+    pub knob_fg: [u8; 2],
+    /// Optional 1px rounded outline around the knob.
+    pub knob_border: Option<[u8; 2]>,
+    /// Optional label and numeric readout color (`None` hides both text strings).
+    pub label_fg: Option<[u8; 2]>,
+    /// Whether to draw the decimal `value` readout on the right (when `label_fg.is_some()`).
+    pub show_value: bool,
+    /// Integer bitmap font scale (`1` = 8×8, `2` = 16×16).
+    pub text_scale: usize,
+}
+
+impl TouchSliderStyle {
+    /// High-contrast dark-track / cyan-fill / bright-knob default style for byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            track_bg: order.rgb(36, 46, 60),
+            fill_fg: order.rgb(32, 176, 232),
+            knob_fg: order.rgb(248, 252, 255),
+            knob_border: Some(order.rgb(20, 96, 136)),
+            label_fg: Some(order.rgb(220, 232, 244)),
+            show_value: true,
+            text_scale: 1,
+        }
+    }
+
+    /// Returns a copy with integer font scale `text_scale`.
+    #[inline(always)]
+    pub const fn with_scale(mut self, text_scale: usize) -> Self {
+        self.text_scale = text_scale;
+        self
+    }
+}
+
+#[inline(always)]
+fn format_i32_decimal(v: i32, buf: &mut [u8; 16]) -> &str {
+    let neg = v < 0;
+    let mut mag = v.unsigned_abs();
+    let mut pos = buf.len();
+    if mag == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    core::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+/// Renders a rounded [`TouchSlider`] with active fill, circular thumb knob, and optional header
+/// label + numeric readout onto an `RGB565` framebuffer.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+pub fn draw_touch_slider_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    slider: &TouchSlider<'_>,
+    style: TouchSliderStyle,
+) {
+    if slider.w == 0 || slider.h == 0 || slider.x >= fb_width || slider.y >= fb_height {
+        return;
+    }
+
+    let text_h = if style.label_fg.is_some()
+        && style.text_scale > 0
+        && (!slider.label.is_empty() || style.show_value)
+    {
+        let th = 8 * style.text_scale;
+        if slider.h >= th + 12 { th + 2 } else { 0 }
+    } else {
+        0
+    };
+
+    // Optional top header row (left-aligned label, right-aligned decimal value).
+    if let Some(lfg) = style.label_fg
+        && text_h > 0
+    {
+        if !slider.label.is_empty() {
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                slider.x,
+                slider.y,
+                slider.label,
+                style.text_scale,
+                lfg,
+                None,
+            );
+        }
+        if style.show_value {
+            let mut fmt_buf = [0u8; 16];
+            let clamped = if slider.max_val <= slider.min_val {
+                slider.min_val
+            } else {
+                slider.value.clamp(slider.min_val, slider.max_val)
+            };
+            let s = format_i32_decimal(clamped, &mut fmt_buf);
+            let (vw, _) = measure_text_px(s, style.text_scale);
+            let vx = slider.x.saturating_add(slider.w.saturating_sub(vw));
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                vx,
+                slider.y,
+                s,
+                style.text_scale,
+                lfg,
+                None,
+            );
+        }
+    }
+
+    let track_band_y = slider.y + text_h;
+    let track_band_h = slider.h - text_h;
+    if track_band_h < 2 {
+        return;
+    }
+
+    let inset = slider.track_inset();
+    let x0 = slider.x + inset;
+    let x1 = slider.x + slider.w - inset - 1;
+    let span = x1.saturating_sub(x0);
+
+    let track_h = (track_band_h / 3).clamp(4, 16).min(track_band_h);
+    let track_y = track_band_y + (track_band_h - track_h) / 2;
+    let track_r = track_h / 2;
+    let track_w = span + 1;
+
+    fill_rounded_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x0,
+        track_y,
+        track_w,
+        track_h,
+        track_r,
+        style.track_bg,
+    );
+
+    let knob_cx = if slider.max_val <= slider.min_val || span == 0 {
+        x0
+    } else {
+        let clamped = slider.value.clamp(slider.min_val, slider.max_val);
+        let mut off = clamped.abs_diff(slider.min_val);
+        let mut range = slider.max_val.abs_diff(slider.min_val);
+        while range > 0x000F_FFFF {
+            off >>= 1;
+            range >>= 1;
+        }
+        let px_off = (off * span as u32 + (range >> 1))
+            .checked_div(range)
+            .unwrap_or(0) as usize;
+        x0 + px_off.min(span)
+    };
+
+    let fill_w = (knob_cx - x0 + 1).min(track_w);
+    if fill_w > 0 {
+        fill_rounded_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x0,
+            track_y,
+            fill_w,
+            track_h,
+            track_r,
+            style.fill_fg,
+        );
+    }
+
+    // Circular knob drawn via filled rounded square (pure 32-bit math, zero 64-bit mul).
+    let knob_d = (track_band_h.saturating_sub(2)).min(inset.saturating_mul(2).max(track_h + 2));
+    let knob_d = knob_d.clamp(4, slider.w.min(track_band_h));
+    let knob_r = knob_d / 2;
+    let kx = knob_cx
+        .saturating_sub(knob_r)
+        .min(slider.x + slider.w - knob_d);
+    let ky = track_band_y + (track_band_h - knob_d) / 2;
+    fill_rounded_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        kx,
+        ky,
+        knob_d,
+        knob_d,
+        knob_r,
+        style.knob_fg,
+    );
+    if let Some(kb) = style.knob_border {
+        draw_rounded_rect_rgb565(
+            dst, stride, fb_width, fb_height, kx, ky, knob_d, knob_d, knob_r, kb,
+        );
+    }
+}
+
+/// Interactive boolean touch toggle switch descriptor for [`draw_touch_toggle_rgb565`] and
+/// [`Rgb565Canvas::draw_touch_toggle_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchToggle<'a> {
+    /// Top-left X coordinate of the toggle hit/draw bounding box in pixels.
+    pub x: usize,
+    /// Top-left Y coordinate of the toggle hit/draw bounding box in pixels.
+    pub y: usize,
+    /// Total widget width in pixels.
+    pub w: usize,
+    /// Total widget height in pixels.
+    pub h: usize,
+    /// Current boolean toggle state (`true` = switch thumb on right, `false` = on left).
+    pub on: bool,
+    /// Optional left-aligned ASCII label (`""` renders a full-width switch pill).
+    pub label: &'a str,
+}
+
+impl<'a> TouchToggle<'a> {
+    #[inline(always)]
+    pub const fn new(x: usize, y: usize, w: usize, h: usize, on: bool, label: &'a str) -> Self {
+        Self {
+            x,
+            y,
+            w,
+            h,
+            on,
+            label,
+        }
+    }
+
+    /// Returns `true` iff touch point `(tx, ty)` falls inside `[x..x + w) × [y..y + h)`.
+    #[inline(always)]
+    pub const fn hit_test(&self, tx: i32, ty: i32) -> bool {
+        if tx < 0 || ty < 0 || self.w == 0 || self.h == 0 {
+            return false;
+        }
+        let ux = tx as usize;
+        let uy = ty as usize;
+        ux >= self.x
+            && uy >= self.y
+            && ux < self.x.saturating_add(self.w)
+            && uy < self.y.saturating_add(self.h)
+    }
+}
+
+/// Styling options for [`draw_touch_toggle_rgb565`] and [`Rgb565Canvas::draw_touch_toggle_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchToggleStyle {
+    /// Switch pill fill color when `on == false`.
+    pub off_bg: [u8; 2],
+    /// Switch pill fill color when `on == true`.
+    pub on_bg: [u8; 2],
+    /// Optional 1px rounded outline around the switch pill.
+    pub border: Option<[u8; 2]>,
+    /// Sliding thumb knob fill color.
+    pub knob_fg: [u8; 2],
+    /// Label foreground color.
+    pub label_fg: [u8; 2],
+    /// Integer bitmap font scale (`1` = 8×8, `2` = 16×16).
+    pub text_scale: usize,
+}
+
+impl TouchToggleStyle {
+    /// High-contrast slate-off / emerald-on toggle switch default style for byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            off_bg: order.rgb(48, 58, 72),
+            on_bg: order.rgb(36, 196, 128),
+            border: Some(order.rgb(92, 112, 136)),
+            knob_fg: order.rgb(252, 252, 255),
+            label_fg: order.rgb(228, 236, 244),
+            text_scale: 1,
+        }
+    }
+
+    /// Returns a copy with integer font scale `text_scale`.
+    #[inline(always)]
+    pub const fn with_scale(mut self, text_scale: usize) -> Self {
+        self.text_scale = text_scale;
+        self
+    }
+}
+
+/// Renders a rounded sliding [`TouchToggle`] switch with optional left-aligned label onto an
+/// `RGB565` framebuffer.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+pub fn draw_touch_toggle_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    toggle: &TouchToggle<'_>,
+    style: TouchToggleStyle,
+) {
+    if toggle.w == 0 || toggle.h == 0 || toggle.x >= fb_width || toggle.y >= fb_height {
+        return;
+    }
+
+    let (sx, sw) = if toggle.label.is_empty() {
+        (toggle.x, toggle.w)
+    } else {
+        let pill_w = toggle.h.saturating_mul(2).min(toggle.w);
+        (toggle.x + toggle.w - pill_w, pill_w)
+    };
+    let sh = toggle.h;
+    let pill_r = (sh / 2).min(sw / 2);
+    let bg = if toggle.on { style.on_bg } else { style.off_bg };
+
+    fill_rounded_rect_rgb565(
+        dst, stride, fb_width, fb_height, sx, toggle.y, sw, sh, pill_r, bg,
+    );
+    if let Some(bcol) = style.border {
+        draw_rounded_rect_rgb565(
+            dst, stride, fb_width, fb_height, sx, toggle.y, sw, sh, pill_r, bcol,
+        );
+    }
+
+    // Sliding circular thumb knob inside the pill.
+    let pad = if sh >= 12 { 3 } else { 1 };
+    let knob_d = sh.saturating_sub(pad * 2).max(2).min(sw);
+    let knob_r = knob_d / 2;
+    let ky = toggle.y + (sh - knob_d) / 2;
+    let kx = if toggle.on {
+        sx + sw.saturating_sub(pad + knob_d)
+    } else {
+        sx + pad.min(sw.saturating_sub(knob_d))
+    };
+    fill_rounded_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        kx,
+        ky,
+        knob_d,
+        knob_d,
+        knob_r,
+        style.knob_fg,
+    );
+
+    if !toggle.label.is_empty() && style.text_scale > 0 {
+        let (_, th) = measure_text_px(toggle.label, style.text_scale);
+        let ty = toggle.y.saturating_add(toggle.h.saturating_sub(th) / 2);
+        let label_limit = sx.saturating_sub(4);
+        if toggle.x < label_limit {
+            draw_text_rgb565(
+                dst,
+                stride,
+                label_limit.min(fb_width),
+                fb_height,
+                toggle.x,
+                ty,
+                toggle.label,
+                style.text_scale,
+                style.label_fg,
+                None,
+            );
+        }
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19174,6 +19663,33 @@ impl<'a> Rgb565Canvas<'a> {
             h,
             labels,
             active_idx,
+            style,
+        );
+    }
+
+    /// Renders an interactive [`TouchSlider`] with active track fill, circular thumb knob, and
+    /// optional label/value header onto this canvas.
+    #[inline(always)]
+    pub fn draw_touch_slider_rgb565(&mut self, slider: &TouchSlider<'_>, style: TouchSliderStyle) {
+        draw_touch_slider_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            slider,
+            style,
+        );
+    }
+
+    /// Renders a sliding [`TouchToggle`] switch with optional left-aligned label onto this canvas.
+    #[inline(always)]
+    pub fn draw_touch_toggle_rgb565(&mut self, toggle: &TouchToggle<'_>, style: TouchToggleStyle) {
+        draw_touch_toggle_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            toggle,
             style,
         );
     }
@@ -27016,5 +27532,78 @@ mod tests {
         let tab2_px = &fb_free[76 * stride + 135 * 2..76 * stride + 135 * 2 + 2];
         assert_eq!(tab0_px, &tab_style.inactive_bg.unwrap());
         assert_eq!(tab2_px, &tab_style.active_bg);
+    }
+
+    #[test]
+    fn touch_slider_and_toggle_hit_test_render_and_canvas_parity() {
+        // 1. TouchSlider hit_test_value: edges, midpoint, negative range, huge i32 range, outside.
+        let sl = TouchSlider::new(20, 16, 200, 40, -100, 300, 100, "EXP");
+        assert_eq!(sl.hit_test_value(19, 30), None);
+        assert_eq!(sl.hit_test_value(220, 30), None);
+        assert_eq!(sl.hit_test_value(100, 15), None);
+        assert_eq!(sl.hit_test_value(100, 56), None);
+        assert_eq!(sl.hit_test_value(20, 30), Some(-100)); // left margin clamps to min
+        assert_eq!(sl.hit_test_value(219, 30), Some(300)); // right margin clamps to max
+        let mid = sl.hit_test_value(120, 36).unwrap();
+        assert!((mid - 100).abs() <= 2, "midpoint got {mid}, want ~100");
+
+        // Large signed range must not overflow 32-bit math.
+        let big = TouchSlider::new(0, 0, 200, 40, -1_000_000, 1_000_000, 0, "");
+        assert_eq!(big.hit_test_value(0, 20), Some(-1_000_000));
+        assert_eq!(big.hit_test_value(199, 20), Some(1_000_000));
+        let bmid = big.hit_test_value(100, 20).unwrap();
+        assert!(bmid.abs() <= 15_000, "large-range midpoint got {bmid}");
+
+        // 2. TouchToggle hit_test + off/on states.
+        let tog_off = TouchToggle::new(20, 72, 180, 32, false, "AWB");
+        let tog_on = TouchToggle::new(20, 112, 180, 32, true, "AE");
+        assert!(tog_off.hit_test(20, 72));
+        assert!(tog_off.hit_test(199, 103));
+        assert!(!tog_off.hit_test(200, 80));
+        assert!(!tog_off.hit_test(-1, 80));
+
+        // 3. Render parity between free functions and Rgb565Canvas + visual markers.
+        let (w, h) = (256usize, 160usize);
+        let stride = w * 2;
+        let sl_style = TouchSliderStyle::default_for_order(Rgb565Order::Le);
+        let tog_style = TouchToggleStyle::default_for_order(Rgb565Order::Le);
+
+        let mut fb_free = vec![0u8; stride * h];
+        draw_touch_slider_rgb565(&mut fb_free, stride, w, h, &sl, sl_style);
+        draw_touch_toggle_rgb565(&mut fb_free, stride, w, h, &tog_off, tog_style);
+        draw_touch_toggle_rgb565(&mut fb_free, stride, w, h, &tog_on, tog_style);
+
+        let mut fb_canvas = vec![0u8; stride * h];
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
+            canvas.draw_touch_slider_rgb565(&sl, sl_style);
+            canvas.draw_touch_toggle_rgb565(&tog_off, tog_style);
+            canvas.draw_touch_toggle_rgb565(&tog_on, tog_style);
+        }
+        assert_eq!(fb_canvas, fb_free);
+
+        // Slider midpoint knob (x=120, y=41) should carry knob_fg.
+        assert_eq!(
+            &fb_free[41 * stride + 120 * 2..41 * stride + 120 * 2 + 2],
+            &sl_style.knob_fg
+        );
+        // Toggle off has knob on left of switch pill (x ~ 152, y = 88) and off_bg on right (x ~ 184).
+        assert_eq!(
+            &fb_free[88 * stride + 152 * 2..88 * stride + 152 * 2 + 2],
+            &tog_style.knob_fg
+        );
+        assert_eq!(
+            &fb_free[88 * stride + 184 * 2..88 * stride + 184 * 2 + 2],
+            &tog_style.off_bg
+        );
+        // Toggle on has on_bg on left of switch pill (x ~ 152, y = 128) and knob on right (x ~ 184).
+        assert_eq!(
+            &fb_free[128 * stride + 152 * 2..128 * stride + 152 * 2 + 2],
+            &tog_style.on_bg
+        );
+        assert_eq!(
+            &fb_free[128 * stride + 184 * 2..128 * stride + 184 * 2 + 2],
+            &tog_style.knob_fg
+        );
     }
 }
