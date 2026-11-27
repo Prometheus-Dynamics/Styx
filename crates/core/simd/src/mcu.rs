@@ -2969,6 +2969,676 @@ pub fn draw_sparkline_rgb565(
     }
 }
 
+fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
+    y_row: &[u8],
+    uv_row: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let y_row = &y_row[..width];
+    let uv_row = &uv_row[..width.div_ceil(2) * 2];
+    let dst = &mut dst[..width * 2];
+
+    let (y_pairs, y_tail) = y_row.as_chunks::<2>();
+    let (uv_pairs, _) = uv_row.as_chunks::<2>();
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
+
+    for ((d, yp), uv) in dst_pairs.iter_mut().zip(y_pairs).zip(uv_pairs) {
+        let (dr, dg, db) = bt601_chroma_deltas(uv[0], uv[1]);
+        let p0 = bt601_rgb565_one(yp[0], dr, dg, db) as u32;
+        let p1 = bt601_rgb565_one(yp[1], dr, dg, db) as u32;
+        let pair_le = p0 | (p1 << 16);
+        let packed = if BIG_ENDIAN {
+            swap_u16_pair(pair_le)
+        } else {
+            pair_le
+        };
+        *d = packed.to_le_bytes();
+    }
+
+    if let Some(&y_last) = y_tail.first() {
+        let uv = uv_pairs[y_pairs.len()];
+        let (dr, dg, db) = bt601_chroma_deltas(uv[0], uv[1]);
+        let px = bt601_rgb565_one(y_last, dr, dg, db);
+        let bytes = if BIG_ENDIAN {
+            px.to_be_bytes()
+        } else {
+            px.to_le_bytes()
+        };
+        dst_tail[0] = bytes[0];
+        dst_tail[1] = bytes[1];
+    }
+}
+
+/// Fused 2-row NV12 → `RGB565`: shares each 2×2 `(U, V)` pair and its BT.601 chroma deltas across
+/// four output pixels (two rows × two columns), halving chroma reads and chroma math.
+fn nv12_to_rgb565_pair_rows_impl<const BIG_ENDIAN: bool>(
+    y_top: &[u8],
+    y_bot: &[u8],
+    uv_row: &[u8],
+    dst_top: &mut [u8],
+    dst_bot: &mut [u8],
+    width: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let y_top = &y_top[..width];
+    let y_bot = &y_bot[..width];
+    let uv_row = &uv_row[..width.div_ceil(2) * 2];
+    let dst_top = &mut dst_top[..width * 2];
+    let dst_bot = &mut dst_bot[..width * 2];
+
+    let (yt_pairs, yt_tail) = y_top.as_chunks::<2>();
+    let (yb_pairs, yb_tail) = y_bot.as_chunks::<2>();
+    let (uv_pairs, _) = uv_row.as_chunks::<2>();
+    let (dt_pairs, dt_tail) = dst_top.as_chunks_mut::<4>();
+    let (db_pairs, db_tail) = dst_bot.as_chunks_mut::<4>();
+
+    for ((((dt, db_row), yt), yb), uv) in dt_pairs
+        .iter_mut()
+        .zip(db_pairs)
+        .zip(yt_pairs)
+        .zip(yb_pairs)
+        .zip(uv_pairs)
+    {
+        let (dr, dg, db) = bt601_chroma_deltas(uv[0], uv[1]);
+        let t0 = bt601_rgb565_one(yt[0], dr, dg, db) as u32;
+        let t1 = bt601_rgb565_one(yt[1], dr, dg, db) as u32;
+        let b0 = bt601_rgb565_one(yb[0], dr, dg, db) as u32;
+        let b1 = bt601_rgb565_one(yb[1], dr, dg, db) as u32;
+        let pt = t0 | (t1 << 16);
+        let pb = b0 | (b1 << 16);
+        let (pt, pb) = if BIG_ENDIAN {
+            (swap_u16_pair(pt), swap_u16_pair(pb))
+        } else {
+            (pt, pb)
+        };
+        *dt = pt.to_le_bytes();
+        *db_row = pb.to_le_bytes();
+    }
+
+    if let (Some(&yt_last), Some(&yb_last)) = (yt_tail.first(), yb_tail.first()) {
+        let uv = uv_pairs[yt_pairs.len()];
+        let (dr, dg, db) = bt601_chroma_deltas(uv[0], uv[1]);
+        let pt = bt601_rgb565_one(yt_last, dr, dg, db);
+        let pb = bt601_rgb565_one(yb_last, dr, dg, db);
+        let (bt, bb) = if BIG_ENDIAN {
+            (pt.to_be_bytes(), pb.to_be_bytes())
+        } else {
+            (pt.to_le_bytes(), pb.to_le_bytes())
+        };
+        dt_tail[0] = bt[0];
+        dt_tail[1] = bt[1];
+        db_tail[0] = bb[0];
+        db_tail[1] = bb[1];
+    }
+}
+
+/// Semi-planar 4:2:0 `NV12` (`Y` + interleaved `UV`) row → little-endian `RGB565` (`FourCc::RGBP`),
+/// fixed-point integer BT.601 (`YuvMatrix::BT601_FULL`), 2 pixels per `u32` store, zero floats,
+/// zero `unsafe`.
+pub fn nv12_to_rgb565_le_row(y_row: &[u8], uv_row: &[u8], dst: &mut [u8], width: usize) {
+    nv12_to_rgb565_row_impl::<false>(y_row, uv_row, dst, width);
+}
+
+/// Semi-planar 4:2:0 `NV12` (`Y` + interleaved `UV`) row → big-endian `RGB565` (`FourCc::RGBR`,
+/// SPI LCD wire order), fixed-point integer BT.601, 2 pixels per `u32` store, zero `unsafe`.
+pub fn nv12_to_rgb565_be_row(y_row: &[u8], uv_row: &[u8], dst: &mut [u8], width: usize) {
+    nv12_to_rgb565_row_impl::<true>(y_row, uv_row, dst, width);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nv12_to_rgb565_band_impl<const BIG_ENDIAN: bool>(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    let end = y_range.end;
+    let mut y = start;
+
+    // If the band starts on an odd row, finish that single row so subsequent pairs share UV.
+    if (y & 1) == 1 {
+        nv12_to_rgb565_row_impl::<BIG_ENDIAN>(
+            &y_plane[y * y_stride..],
+            &uv_plane[(y / 2) * uv_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+        y += 1;
+    }
+
+    while y + 1 < end {
+        let rel = y - start;
+        let (pair_dst, _) = dst_band[rel * dst_stride..].split_at_mut(dst_stride + width * 2);
+        let (d_top, d_bot) = pair_dst.split_at_mut(dst_stride);
+        nv12_to_rgb565_pair_rows_impl::<BIG_ENDIAN>(
+            &y_plane[y * y_stride..],
+            &y_plane[(y + 1) * y_stride..],
+            &uv_plane[(y / 2) * uv_stride..],
+            d_top,
+            d_bot,
+            width,
+        );
+        y += 2;
+    }
+
+    if y < end {
+        nv12_to_rgb565_row_impl::<BIG_ENDIAN>(
+            &y_plane[y * y_stride..],
+            &uv_plane[(y / 2) * uv_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: semi-planar 4:2:0 `NV12` → little-endian `RGB565` (`FourCc::RGBP`) over
+/// output rows `y_range`, fusing even/odd row pairs to share chroma reads and BT.601 deltas across
+/// 2×2 quads. `dst_band` covers only rows `y_range` (safe N-core `split_at_mut` parity even on odd
+/// split boundaries).
+#[allow(clippy::too_many_arguments)]
+pub fn nv12_to_rgb565_le_band(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    nv12_to_rgb565_band_impl::<false>(
+        y_plane, y_stride, uv_plane, uv_stride, dst_band, dst_stride, width, y_range,
+    );
+}
+
+/// Row-band helper: semi-planar 4:2:0 `NV12` → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire
+/// order) over output rows `y_range`, fusing even/odd row pairs to share chroma.
+#[allow(clippy::too_many_arguments)]
+pub fn nv12_to_rgb565_be_band(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    nv12_to_rgb565_band_impl::<true>(
+        y_plane, y_stride, uv_plane, uv_stride, dst_band, dst_stride, width, y_range,
+    );
+}
+
+fn i420_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let chroma_w = width.div_ceil(2);
+    let y_row = &y_row[..width];
+    let u_row = &u_row[..chroma_w];
+    let v_row = &v_row[..chroma_w];
+    let dst = &mut dst[..width * 2];
+
+    let (y_pairs, y_tail) = y_row.as_chunks::<2>();
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
+
+    for (((d, yp), &u), &v) in dst_pairs.iter_mut().zip(y_pairs).zip(u_row).zip(v_row) {
+        let (dr, dg, db) = bt601_chroma_deltas(u, v);
+        let p0 = bt601_rgb565_one(yp[0], dr, dg, db) as u32;
+        let p1 = bt601_rgb565_one(yp[1], dr, dg, db) as u32;
+        let pair_le = p0 | (p1 << 16);
+        let packed = if BIG_ENDIAN {
+            swap_u16_pair(pair_le)
+        } else {
+            pair_le
+        };
+        *d = packed.to_le_bytes();
+    }
+
+    if let Some(&y_last) = y_tail.first() {
+        let c = y_pairs.len();
+        let (dr, dg, db) = bt601_chroma_deltas(u_row[c], v_row[c]);
+        let px = bt601_rgb565_one(y_last, dr, dg, db);
+        let bytes = if BIG_ENDIAN {
+            px.to_be_bytes()
+        } else {
+            px.to_le_bytes()
+        };
+        dst_tail[0] = bytes[0];
+        dst_tail[1] = bytes[1];
+    }
+}
+
+fn i420_to_rgb565_pair_rows_impl<const BIG_ENDIAN: bool>(
+    y_top: &[u8],
+    y_bot: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    dst_top: &mut [u8],
+    dst_bot: &mut [u8],
+    width: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let chroma_w = width.div_ceil(2);
+    let y_top = &y_top[..width];
+    let y_bot = &y_bot[..width];
+    let u_row = &u_row[..chroma_w];
+    let v_row = &v_row[..chroma_w];
+    let dst_top = &mut dst_top[..width * 2];
+    let dst_bot = &mut dst_bot[..width * 2];
+
+    let (yt_pairs, yt_tail) = y_top.as_chunks::<2>();
+    let (yb_pairs, yb_tail) = y_bot.as_chunks::<2>();
+    let (dt_pairs, dt_tail) = dst_top.as_chunks_mut::<4>();
+    let (db_pairs, db_tail) = dst_bot.as_chunks_mut::<4>();
+
+    for (((((dt, db_row), yt), yb), &u), &v) in dt_pairs
+        .iter_mut()
+        .zip(db_pairs)
+        .zip(yt_pairs)
+        .zip(yb_pairs)
+        .zip(u_row)
+        .zip(v_row)
+    {
+        let (dr, dg, db) = bt601_chroma_deltas(u, v);
+        let t0 = bt601_rgb565_one(yt[0], dr, dg, db) as u32;
+        let t1 = bt601_rgb565_one(yt[1], dr, dg, db) as u32;
+        let b0 = bt601_rgb565_one(yb[0], dr, dg, db) as u32;
+        let b1 = bt601_rgb565_one(yb[1], dr, dg, db) as u32;
+        let pt = t0 | (t1 << 16);
+        let pb = b0 | (b1 << 16);
+        let (pt, pb) = if BIG_ENDIAN {
+            (swap_u16_pair(pt), swap_u16_pair(pb))
+        } else {
+            (pt, pb)
+        };
+        *dt = pt.to_le_bytes();
+        *db_row = pb.to_le_bytes();
+    }
+
+    if let (Some(&yt_last), Some(&yb_last)) = (yt_tail.first(), yb_tail.first()) {
+        let c = yt_pairs.len();
+        let (dr, dg, db) = bt601_chroma_deltas(u_row[c], v_row[c]);
+        let pt = bt601_rgb565_one(yt_last, dr, dg, db);
+        let pb = bt601_rgb565_one(yb_last, dr, dg, db);
+        let (bt, bb) = if BIG_ENDIAN {
+            (pt.to_be_bytes(), pb.to_be_bytes())
+        } else {
+            (pt.to_le_bytes(), pb.to_le_bytes())
+        };
+        dt_tail[0] = bt[0];
+        dt_tail[1] = bt[1];
+        db_tail[0] = bb[0];
+        db_tail[1] = bb[1];
+    }
+}
+
+/// Planar 4:2:0 `I420` (`Y` + `U` + `V`) row → little-endian `RGB565` (`FourCc::RGBP`),
+/// fixed-point integer BT.601 (`YuvMatrix::BT601_FULL`), 2 pixels per `u32` store, zero floats,
+/// zero `unsafe`.
+pub fn i420_to_rgb565_le_row(
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) {
+    i420_to_rgb565_row_impl::<false>(y_row, u_row, v_row, dst, width);
+}
+
+/// Planar 4:2:0 `I420` (`Y` + `U` + `V`) row → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire
+/// order), fixed-point integer BT.601, 2 pixels per `u32` store, zero `unsafe`.
+pub fn i420_to_rgb565_be_row(
+    y_row: &[u8],
+    u_row: &[u8],
+    v_row: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) {
+    i420_to_rgb565_row_impl::<true>(y_row, u_row, v_row, dst, width);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn i420_to_rgb565_band_impl<const BIG_ENDIAN: bool>(
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    u_stride: usize,
+    v_plane: &[u8],
+    v_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    let end = y_range.end;
+    let mut y = start;
+
+    if (y & 1) == 1 {
+        let cy = y / 2;
+        i420_to_rgb565_row_impl::<BIG_ENDIAN>(
+            &y_plane[y * y_stride..],
+            &u_plane[cy * u_stride..],
+            &v_plane[cy * v_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+        y += 1;
+    }
+
+    while y + 1 < end {
+        let rel = y - start;
+        let cy = y / 2;
+        let (pair_dst, _) = dst_band[rel * dst_stride..].split_at_mut(dst_stride + width * 2);
+        let (d_top, d_bot) = pair_dst.split_at_mut(dst_stride);
+        i420_to_rgb565_pair_rows_impl::<BIG_ENDIAN>(
+            &y_plane[y * y_stride..],
+            &y_plane[(y + 1) * y_stride..],
+            &u_plane[cy * u_stride..],
+            &v_plane[cy * v_stride..],
+            d_top,
+            d_bot,
+            width,
+        );
+        y += 2;
+    }
+
+    if y < end {
+        let cy = y / 2;
+        i420_to_rgb565_row_impl::<BIG_ENDIAN>(
+            &y_plane[y * y_stride..],
+            &u_plane[cy * u_stride..],
+            &v_plane[cy * v_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: planar 4:2:0 `I420` (`Y`, `U`, `V`) → little-endian `RGB565` (`FourCc::RGBP`)
+/// over output rows `y_range`, fusing even/odd row pairs to share chroma across 2×2 quads.
+#[allow(clippy::too_many_arguments)]
+pub fn i420_to_rgb565_le_band(
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    u_stride: usize,
+    v_plane: &[u8],
+    v_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    i420_to_rgb565_band_impl::<false>(
+        y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, dst_band, dst_stride, width,
+        y_range,
+    );
+}
+
+/// Row-band helper: planar 4:2:0 `I420` (`Y`, `U`, `V`) → big-endian `RGB565` (`FourCc::RGBR`,
+/// SPI LCD wire order) over output rows `y_range`, fusing even/odd row pairs to share chroma.
+#[allow(clippy::too_many_arguments)]
+pub fn i420_to_rgb565_be_band(
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    u_stride: usize,
+    v_plane: &[u8],
+    v_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    i420_to_rgb565_band_impl::<true>(
+        y_plane, y_stride, u_plane, u_stride, v_plane, v_stride, dst_band, dst_stride, width,
+        y_range,
+    );
+}
+
+/// Converts two packed LE `RGB565` pixels in `w` (`[px0, px1]`) into two full-range BT.601 8-bit
+/// luma bytes `[y0, y1]` in parallel using 16-bit SWAR lanes:
+/// `Y = (633 * R5 + 608 * G6 + 238 * B5 + 128) >> 8`.
+///
+/// Max per 16-bit lane is `633*31 + 608*63 + 238*31 + 128 = 65433 <= 65535` (zero cross-lane
+/// carry); maps `[Black, Red, Green, Blue, White]` to exact BT.601 `[0, 77, 150, 29, 255]`.
+#[inline(always)]
+const fn rgb565_pair_to_luma_u32(w: u32) -> [u8; 2] {
+    let r = (w >> 11) & 0x001F_001F;
+    let g = (w >> 5) & 0x003F_003F;
+    let b = w & 0x001F_001F;
+    let sum = r
+        .wrapping_mul(633)
+        .wrapping_add(g.wrapping_mul(608))
+        .wrapping_add(b.wrapping_mul(238))
+        .wrapping_add(0x0080_0080);
+    [(sum >> 8) as u8, (sum >> 24) as u8]
+}
+
+fn rgb565_to_luma_row_impl<const BIG_ENDIAN: bool>(src: &[u8], dst: &mut [u8], width: usize) {
+    let src = &src[..width * 2];
+    let dst = &mut dst[..width];
+
+    let (src_pairs, src_tail) = src.as_chunks::<4>();
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<2>();
+
+    for (d, s) in dst_pairs.iter_mut().zip(src_pairs) {
+        let w = u32::from_le_bytes(*s);
+        let w_le = if BIG_ENDIAN { swap_u16_pair(w) } else { w };
+        *d = rgb565_pair_to_luma_u32(w_le);
+    }
+
+    if let Some(d_last) = dst_tail.first_mut() {
+        let px = if BIG_ENDIAN {
+            u16::from_be_bytes([src_tail[0], src_tail[1]])
+        } else {
+            u16::from_le_bytes([src_tail[0], src_tail[1]])
+        };
+        let r = ((px >> 11) & 0x1F) as u32;
+        let g = ((px >> 5) & 0x3F) as u32;
+        let b = (px & 0x1F) as u32;
+        *d_last = ((r * 633 + g * 608 + b * 238 + 128) >> 8) as u8;
+    }
+}
+
+/// Little-endian `RGB565` (`FourCc::RGBP`) → full-range BT.601 `R8` luma, 2 pixels per 32-bit
+/// SWAR step (`(633 * R5 + 608 * G6 + 238 * B5 + 128) >> 8`), zero floats, zero `unsafe`.
+pub fn rgb565_le_to_luma_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgb565_to_luma_row_impl::<false>(src, dst, width);
+}
+
+/// Big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order) → full-range BT.601 `R8` luma, 2
+/// pixels per 32-bit SWAR step, zero floats, zero `unsafe`.
+pub fn rgb565_be_to_luma_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgb565_to_luma_row_impl::<true>(src, dst, width);
+}
+
+/// Row-band helper: little-endian `RGB565` (`FourCc::RGBP`) → `R8` luma over rows `y_range`.
+pub fn rgb565_le_to_luma_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgb565_le_to_luma_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: big-endian `RGB565` (`FourCc::RGBR`) → `R8` luma over rows `y_range`.
+pub fn rgb565_be_to_luma_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgb565_be_to_luma_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Cache-tiled (8×8 stack tile = 64 B, zero heap, zero `unsafe`) 90° clockwise `R8` luma rotation
+/// over **output** rows `y_range` (`0..src_w`).
+///
+/// Maps source `(sx, sy)` of a `src_w × src_h` image (`src_stride >= src_w`) to destination
+/// `(dx, dy) = (src_h - 1 - sy, sx)` in an output image of dimensions `src_h × src_w`
+/// (`dst_stride >= src_h`). `dst_band` covers only rows `y_range` (`y_range.end <= src_w`).
+#[allow(clippy::too_many_arguments)]
+pub fn rotate90_cw_r8_band(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if src_w == 0 || src_h == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    let end = y_range.end;
+    let mut tile = [[0u8; 8]; 8];
+
+    let mut dy0 = start;
+    while dy0 < end {
+        let tile_h = (end - dy0).min(8);
+        let mut dx0 = 0usize;
+        while dx0 < src_h {
+            let tile_w = (src_h - dx0).min(8);
+            #[allow(clippy::needless_range_loop)]
+            for c in 0..tile_w {
+                let sy = src_h - 1 - (dx0 + c);
+                let s_row = &src[sy * src_stride + dy0..sy * src_stride + dy0 + tile_h];
+                for r in 0..tile_h {
+                    tile[r][c] = s_row[r];
+                }
+            }
+            for (r, tile_row) in tile[..tile_h].iter().enumerate() {
+                let d_off = (dy0 + r - start) * dst_stride + dx0;
+                dst_band[d_off..d_off + tile_w].copy_from_slice(&tile_row[..tile_w]);
+            }
+            dx0 += 8;
+        }
+        dy0 += 8;
+    }
+}
+
+/// Whole-frame 90° clockwise `R8` luma rotation (`src_w × src_h` → `src_h × src_w`) using 8×8
+/// 64-byte stack cache tiling, zero heap, zero `unsafe`.
+pub fn rotate90_cw_r8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    rotate90_cw_r8_band(src, src_w, src_h, src_stride, dst, dst_stride, 0..src_w);
+}
+
+/// Cache-tiled (8×8 stack tile = 64 B, zero heap, zero `unsafe`) 270° clockwise (90° CCW) `R8`
+/// luma rotation over **output** rows `y_range` (`0..src_w`).
+///
+/// Maps source `(sx, sy)` of a `src_w × src_h` image (`src_stride >= src_w`) to destination
+/// `(dx, dy) = (sy, src_w - 1 - sx)` in an output image of dimensions `src_h × src_w`
+/// (`dst_stride >= src_h`). `dst_band` covers only rows `y_range` (`y_range.end <= src_w`).
+#[allow(clippy::too_many_arguments)]
+pub fn rotate270_ccw_r8_band(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if src_w == 0 || src_h == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    let end = y_range.end;
+    let mut tile = [[0u8; 8]; 8];
+
+    let mut dy0 = start;
+    while dy0 < end {
+        let tile_h = (end - dy0).min(8);
+        let sx_lo = src_w - (dy0 + tile_h);
+        let mut dx0 = 0usize;
+        while dx0 < src_h {
+            let tile_w = (src_h - dx0).min(8);
+            #[allow(clippy::needless_range_loop)]
+            for c in 0..tile_w {
+                let sy = dx0 + c;
+                let s_row = &src[sy * src_stride + sx_lo..sy * src_stride + sx_lo + tile_h];
+                for r in 0..tile_h {
+                    tile[r][c] = s_row[tile_h - 1 - r];
+                }
+            }
+            for (r, tile_row) in tile[..tile_h].iter().enumerate() {
+                let d_off = (dy0 + r - start) * dst_stride + dx0;
+                dst_band[d_off..d_off + tile_w].copy_from_slice(&tile_row[..tile_w]);
+            }
+            dx0 += 8;
+        }
+        dy0 += 8;
+    }
+}
+
+/// Whole-frame 270° clockwise (90° CCW) `R8` luma rotation (`src_w × src_h` → `src_h × src_w`)
+/// using 8×8 64-byte stack cache tiling, zero heap, zero `unsafe`.
+pub fn rotate270_ccw_r8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    rotate270_ccw_r8_band(src, src_w, src_h, src_stride, dst, dst_stride, 0..src_w);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4173,5 +4843,272 @@ mod tests {
             100,
             style,
         );
+    }
+
+    #[test]
+    fn nv12_and_i420_to_rgb565_match_bt601_oracle_and_odd_split_bands() {
+        fn bt601_oracle(y: u8, u: u8, v: u8) -> u16 {
+            let m = YuvMatrix::BT601_FULL;
+            let c = (y as i32 - m.y_offset as i32) * m.y_scale as i32;
+            let d = u as i32 - 128;
+            let e = v as i32 - 128;
+            let r = ((c + m.r_v as i32 * e + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((c - m.g_u as i32 * d - m.g_v as i32 * e + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((c + m.b_u as i32 * d + 128) >> 8).clamp(0, 255) as u8;
+            pack_rgb565(r, g, b)
+        }
+
+        // Row tests across even & odd widths.
+        for width in [0usize, 1, 2, 3, 4, 5, 7, 15, 64] {
+            let cw = width.div_ceil(2);
+            let y_row: std::vec::Vec<u8> =
+                (0..width).map(|i| ((i * 53 + 17) & 0xFF) as u8).collect();
+            let u_row: std::vec::Vec<u8> = (0..cw).map(|i| ((i * 71 + 41) & 0xFF) as u8).collect();
+            let v_row: std::vec::Vec<u8> = (0..cw).map(|i| ((i * 97 + 193) & 0xFF) as u8).collect();
+            let mut uv_row = std::vec::Vec::with_capacity(cw * 2);
+            for i in 0..cw {
+                uv_row.push(u_row[i]);
+                uv_row.push(v_row[i]);
+            }
+
+            let mut want_le = std::vec::Vec::with_capacity(width * 2);
+            let mut want_be = std::vec::Vec::with_capacity(width * 2);
+            for x in 0..width {
+                let px = bt601_oracle(y_row[x], u_row[x / 2], v_row[x / 2]);
+                want_le.extend_from_slice(&px.to_le_bytes());
+                want_be.extend_from_slice(&px.to_be_bytes());
+            }
+
+            let mut got = vec![0xEE; width * 2];
+            nv12_to_rgb565_le_row(&y_row, &uv_row, &mut got, width);
+            assert_eq!(got, want_le, "nv12 LE row w={width}");
+            nv12_to_rgb565_be_row(&y_row, &uv_row, &mut got, width);
+            assert_eq!(got, want_be, "nv12 BE row w={width}");
+            i420_to_rgb565_le_row(&y_row, &u_row, &v_row, &mut got, width);
+            assert_eq!(got, want_le, "i420 LE row w={width}");
+            i420_to_rgb565_be_row(&y_row, &u_row, &v_row, &mut got, width);
+            assert_eq!(got, want_be, "i420 BE row w={width}");
+        }
+
+        // Band tests with odd width, odd height, padded strides, and odd split boundaries!
+        let (w, h) = (35usize, 19usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let (y_s, uv_s, u_s, v_s, d_s) = (w + 7, cw * 2 + 4, cw + 3, cw + 5, w * 2 + 6);
+        let mut y_pl = vec![0x55; y_s * h];
+        let mut uv_pl = vec![0x55; uv_s * ch];
+        let mut u_pl = vec![0x55; u_s * ch];
+        let mut v_pl = vec![0x55; v_s * ch];
+        for y in 0..h {
+            for x in 0..w {
+                y_pl[y * y_s + x] = ((y * 41 + x * 29 + 7) & 0xFF) as u8;
+            }
+        }
+        for cy in 0..ch {
+            for cx in 0..cw {
+                let u = ((cy * 67 + cx * 37 + 19) & 0xFF) as u8;
+                let v = ((cy * 83 + cx * 59 + 113) & 0xFF) as u8;
+                u_pl[cy * u_s + cx] = u;
+                v_pl[cy * v_s + cx] = v;
+                uv_pl[cy * uv_s + cx * 2] = u;
+                uv_pl[cy * uv_s + cx * 2 + 1] = v;
+            }
+        }
+
+        let mut want_le = vec![0xDD; d_s * h];
+        let mut want_be = vec![0xDD; d_s * h];
+        for y in 0..h {
+            for x in 0..w {
+                let px = bt601_oracle(
+                    y_pl[y * y_s + x],
+                    u_pl[(y / 2) * u_s + x / 2],
+                    v_pl[(y / 2) * v_s + x / 2],
+                );
+                let off = y * d_s + x * 2;
+                want_le[off..off + 2].copy_from_slice(&px.to_le_bytes());
+                want_be[off..off + 2].copy_from_slice(&px.to_be_bytes());
+            }
+        }
+
+        // Split across 3 bands with odd boundaries: 0..5, 5..12, 12..19.
+        let splits = [0usize, 5, 12, h];
+        for (is_be, want) in [(false, &want_le), (true, &want_be)] {
+            let mut got_nv12 = vec![0xDD; d_s * h];
+            let mut got_i420 = vec![0xDD; d_s * h];
+            {
+                let (b0, rest) = got_nv12.split_at_mut(splits[1] * d_s);
+                let (b1, b2) = rest.split_at_mut((splits[2] - splits[1]) * d_s);
+                let f = if is_be {
+                    nv12_to_rgb565_be_band
+                } else {
+                    nv12_to_rgb565_le_band
+                };
+                f(&y_pl, y_s, &uv_pl, uv_s, b0, d_s, w, splits[0]..splits[1]);
+                f(&y_pl, y_s, &uv_pl, uv_s, b1, d_s, w, splits[1]..splits[2]);
+                f(&y_pl, y_s, &uv_pl, uv_s, b2, d_s, w, splits[2]..splits[3]);
+            }
+            {
+                let (b0, rest) = got_i420.split_at_mut(splits[1] * d_s);
+                let (b1, b2) = rest.split_at_mut((splits[2] - splits[1]) * d_s);
+                let f = if is_be {
+                    i420_to_rgb565_be_band
+                } else {
+                    i420_to_rgb565_le_band
+                };
+                f(
+                    &y_pl,
+                    y_s,
+                    &u_pl,
+                    u_s,
+                    &v_pl,
+                    v_s,
+                    b0,
+                    d_s,
+                    w,
+                    splits[0]..splits[1],
+                );
+                f(
+                    &y_pl,
+                    y_s,
+                    &u_pl,
+                    u_s,
+                    &v_pl,
+                    v_s,
+                    b1,
+                    d_s,
+                    w,
+                    splits[1]..splits[2],
+                );
+                f(
+                    &y_pl,
+                    y_s,
+                    &u_pl,
+                    u_s,
+                    &v_pl,
+                    v_s,
+                    b2,
+                    d_s,
+                    w,
+                    splits[2]..splits[3],
+                );
+            }
+            assert_eq!(&got_nv12, want, "nv12 band be={is_be}");
+            assert_eq!(&got_i420, want, "i420 band be={is_be}");
+        }
+    }
+
+    #[test]
+    fn rgb565_to_luma_le_and_be_exhaustive_65536_and_split_bands() {
+        // Pure channel spot checks: Black=0, Red=77, Green=150, Blue=29, White=255.
+        let spots = [0x0000u16, 0xF800, 0x07E0, 0x001F, 0xFFFF];
+        let mut spots_le = std::vec::Vec::new();
+        let mut spots_be = std::vec::Vec::new();
+        for p in spots {
+            spots_le.extend_from_slice(&p.to_le_bytes());
+            spots_be.extend_from_slice(&p.to_be_bytes());
+        }
+        let mut out_le = [0u8; 5];
+        let mut out_be = [0u8; 5];
+        rgb565_le_to_luma_row(&spots_le, &mut out_le, 5);
+        rgb565_be_to_luma_row(&spots_be, &mut out_be, 5);
+        assert_eq!(out_le, [0, 77, 150, 29, 255]);
+        assert_eq!(out_be, [0, 77, 150, 29, 255]);
+
+        // Exhaustive check across ALL 65,536 RGB565 codes!
+        let mut all_le = std::vec::Vec::with_capacity(65536 * 2);
+        let mut all_be = std::vec::Vec::with_capacity(65536 * 2);
+        let mut want = std::vec::Vec::with_capacity(65536);
+        for v in 0u32..65536 {
+            let px = v as u16;
+            all_le.extend_from_slice(&px.to_le_bytes());
+            all_be.extend_from_slice(&px.to_be_bytes());
+            let r = (v >> 11) & 0x1F;
+            let g = (v >> 5) & 0x3F;
+            let b = v & 0x1F;
+            want.push(((r * 633 + g * 608 + b * 238 + 128) >> 8) as u8);
+        }
+        let mut got_le = vec![0u8; 65536];
+        let mut got_be = vec![0u8; 65536];
+        rgb565_le_to_luma_row(&all_le, &mut got_le, 65536);
+        rgb565_be_to_luma_row(&all_be, &mut got_be, 65536);
+        assert_eq!(got_le, want);
+        assert_eq!(got_be, want);
+
+        // Multi-band split parity with odd width & padded strides.
+        let (w, h, s_s, d_s) = (19usize, 13usize, 44usize, 23usize);
+        let src: std::vec::Vec<u8> = (0..s_s * h).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        for is_be in [false, true] {
+            let f = if is_be {
+                rgb565_be_to_luma_band
+            } else {
+                rgb565_le_to_luma_band
+            };
+            let mut full = vec![0xCC; d_s * h];
+            f(&src, s_s, &mut full, d_s, w, 0..h);
+            let mut split = vec![0xCC; d_s * h];
+            let (b0, b1) = split.split_at_mut(5 * d_s);
+            f(&src, s_s, b0, d_s, w, 0..5);
+            f(&src, s_s, b1, d_s, w, 5..h);
+            assert_eq!(split, full);
+        }
+    }
+
+    #[test]
+    fn rotate90_cw_and_270_ccw_r8_match_oracle_invert_and_split_bands() {
+        for &(w, h) in &[(1usize, 1usize), (7, 5), (13, 9), (19, 17), (32, 24)] {
+            let s_stride = w + 5;
+            let d_stride = h + 3;
+            let mut src = vec![0xAA; s_stride * h];
+            for y in 0..h {
+                for x in 0..w {
+                    src[y * s_stride + x] = ((y * 53 + x * 19 + 7) & 0xFF) as u8;
+                }
+            }
+
+            let mut want_cw = vec![0xCC; d_stride * w];
+            let mut want_ccw = vec![0xCC; d_stride * w];
+            for sy in 0..h {
+                for sx in 0..w {
+                    let v = src[sy * s_stride + sx];
+                    want_cw[sx * d_stride + (h - 1 - sy)] = v;
+                    want_ccw[(w - 1 - sx) * d_stride + sy] = v;
+                }
+            }
+
+            let mut got_cw = vec![0xCC; d_stride * w];
+            let mut got_ccw = vec![0xCC; d_stride * w];
+            rotate90_cw_r8(&src, w, h, s_stride, &mut got_cw, d_stride);
+            rotate270_ccw_r8(&src, w, h, s_stride, &mut got_ccw, d_stride);
+            assert_eq!(got_cw, want_cw, "rotate90_cw_r8 {w}x{h}");
+            assert_eq!(got_ccw, want_ccw, "rotate270_ccw_r8 {w}x{h}");
+
+            // Round-trip inversion: rotate270_ccw(rotate90_cw(img)) == img inside active pixels.
+            let mut back = vec![0xAA; s_stride * h];
+            rotate270_ccw_r8(&got_cw, h, w, d_stride, &mut back, s_stride);
+            assert_eq!(back, src, "r8 rotate round-trip {w}x{h}");
+
+            // Multi-band split parity across odd splits.
+            if w >= 6 {
+                let s1 = 3usize;
+                let s2 = w / 2 + 1;
+                let mut sp_cw = vec![0xCC; d_stride * w];
+                let mut sp_ccw = vec![0xCC; d_stride * w];
+                {
+                    let (b0, r) = sp_cw.split_at_mut(s1 * d_stride);
+                    let (b1, b2) = r.split_at_mut((s2 - s1) * d_stride);
+                    rotate90_cw_r8_band(&src, w, h, s_stride, b0, d_stride, 0..s1);
+                    rotate90_cw_r8_band(&src, w, h, s_stride, b1, d_stride, s1..s2);
+                    rotate90_cw_r8_band(&src, w, h, s_stride, b2, d_stride, s2..w);
+                }
+                {
+                    let (b0, r) = sp_ccw.split_at_mut(s1 * d_stride);
+                    let (b1, b2) = r.split_at_mut((s2 - s1) * d_stride);
+                    rotate270_ccw_r8_band(&src, w, h, s_stride, b0, d_stride, 0..s1);
+                    rotate270_ccw_r8_band(&src, w, h, s_stride, b1, d_stride, s1..s2);
+                    rotate270_ccw_r8_band(&src, w, h, s_stride, b2, d_stride, s2..w);
+                }
+                assert_eq!(sp_cw, want_cw);
+                assert_eq!(sp_ccw, want_ccw);
+            }
+        }
     }
 }
