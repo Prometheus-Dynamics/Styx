@@ -16658,6 +16658,509 @@ pub fn draw_tag_card_rgb565(
     (card_w, card_h)
 }
 
+/// Pure-integer, zero-allocation 3×3 illumination-invariant Census transform on `R8` luma over
+/// rows `y_range` (`0..height`), with **exact N-core band split parity**.
+///
+/// For each interior pixel `(x, y)`, packs an 8-bit signature whose bits `0..8` record whether
+/// each of the 8 surrounding 3×3 neighbors (in row-major order skipping the center) is
+/// `>= center`. Border pixels (`x == 0`, `x == width - 1`, `y == 0`, `y == height - 1`) emit `0`.
+/// Invariant to any strictly monotonic brightness/contrast gain change across stereo camera pairs.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_census_3x3_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_stride >= width && dst_stride >= width,
+        "strides ({src_stride}, {dst_stride}) smaller than width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (height - 1) * src_stride + width,
+        "src len {} too small for {}x{} stride {}",
+        src.len(),
+        width,
+        height,
+        src_stride
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride + width,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let drow = &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
+        if width < 3 || y == 0 || y + 1 >= height {
+            drow.fill(0);
+            continue;
+        }
+        let r0 = &src[(y - 1) * src_stride..(y - 1) * src_stride + width];
+        let r1 = &src[y * src_stride..y * src_stride + width];
+        let r2 = &src[(y + 1) * src_stride..(y + 1) * src_stride + width];
+        drow[0] = 0;
+        drow[width - 1] = 0;
+        for x in 1..width - 1 {
+            let c = r1[x];
+            drow[x] = u8::from(r0[x - 1] >= c)
+                | (u8::from(r0[x] >= c) << 1)
+                | (u8::from(r0[x + 1] >= c) << 2)
+                | (u8::from(r1[x - 1] >= c) << 3)
+                | (u8::from(r1[x + 1] >= c) << 4)
+                | (u8::from(r2[x - 1] >= c) << 5)
+                | (u8::from(r2[x] >= c) << 6)
+                | (u8::from(r2[x + 1] >= c) << 7);
+        }
+    }
+}
+
+const fn build_popcount_u8_lut() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut i = 1usize;
+    while i < 256 {
+        lut[i] = lut[i >> 1] + (i & 1) as u8;
+        i += 1;
+    }
+    lut
+}
+
+const POPCOUNT_U8_LUT: [u8; 256] = build_popcount_u8_lut();
+
+const STEREO_TILE_W: usize = 64;
+const STEREO_TILE_H: usize = 4;
+const STEREO_TILE_PX: usize = STEREO_TILE_W * STEREO_TILE_H;
+
+/// Zero-allocation, pure-integer 5×5 Hamming-cost Census stereo block matcher over rows `y_range`
+/// (`0..height`) and disparities `0..max_disp`, with **exact N-core band split parity**.
+///
+/// Uses a `< 3 KiB` stack `4 × 64` tiled 2D sliding-window box filter (`O(1)` per pixel per
+/// disparity), a 256-byte LUT popcount (zero `__popcountsi2` compiler helpers on RV32), exact
+/// non-adjacent (`|d - best_d| >= 2`) uniqueness-ratio rejection (`uniqueness_pct`, `0` disables),
+/// and 1D parabolic Q4 subpixel disparity refinement. Outputs `u8` scaled disparity (`0..=255`,
+/// where `0` = invalid / infinity and `255` = `max_disp - 1`), ready to feed directly into
+/// [`r8_to_rgb565_le_colormap_band`] with [`COLORMAP_TURBO_RGB565`] or [`COLORMAP_VIRIDIS_RGB565`].
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn census_stereo_disparity_band(
+    left_census: &[u8],
+    left_stride: usize,
+    right_census: &[u8],
+    right_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    max_disp: usize,
+    uniqueness_pct: u8,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(
+        left_stride >= width && right_stride >= width && dst_stride >= width,
+        "strides ({left_stride}, {right_stride}, {dst_stride}) smaller than width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        left_census.len() >= (height - 1) * left_stride + width
+            && right_census.len() >= (height - 1) * right_stride + width,
+        "census buffers too small for {}x{}",
+        width,
+        height
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride + width,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    let y_start = y_range.start;
+    if width < 5 || height < 5 || max_disp == 0 {
+        for r in 0..rows {
+            dst_band[r * dst_stride..r * dst_stride + width].fill(0);
+        }
+        return;
+    }
+
+    // Zero any border rows inside y_range (y < 2 or y >= height - 2).
+    for y in y_range.start..y_range.end {
+        if y < 2 || y + 2 >= height {
+            dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width].fill(0);
+        } else {
+            let drow =
+                &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
+            drow[0] = 0;
+            drow[1] = 0;
+            drow[width - 2] = 0;
+            drow[width - 1] = 0;
+        }
+    }
+
+    let max_d = max_disp.min(255).min(width - 4);
+    let max_q4 = ((max_disp.saturating_sub(1)).max(1) as i32) * 16;
+    let uniq_scale = 100u32 + uniqueness_pct as u32;
+
+    let mut top4_c = [[255u8; 4]; STEREO_TILE_PX];
+    let mut top4_d = [[0u8; 4]; STEREO_TILE_PX];
+    let mut cost_prev = [255u8; STEREO_TILE_PX];
+    let mut cost_m = [255u8; STEREO_TILE_PX];
+    let mut cost_p = [255u8; STEREO_TILE_PX];
+    let mut col_sum = [0u8; STEREO_TILE_W + 4];
+
+    let iy_start = y_range.start.max(2);
+    let iy_end = y_range.end.min(height - 2);
+    if iy_start >= iy_end {
+        return;
+    }
+
+    let mut ty0 = iy_start;
+    while ty0 < iy_end {
+        let ty1 = (ty0 + STEREO_TILE_H).min(iy_end);
+        let th = ty1 - ty0;
+
+        let mut tx0 = 2usize;
+        while tx0 < width - 2 {
+            let tx1 = (tx0 + STEREO_TILE_W).min(width - 2);
+            let tw = tx1 - tx0;
+
+            // Reset tile accumulators.
+            for tr in 0..th {
+                let base = tr * STEREO_TILE_W;
+                for tc in 0..tw {
+                    let p = base + tc;
+                    top4_c[p] = [255; 4];
+                    top4_d[p] = [0; 4];
+                    cost_prev[p] = 255;
+                    cost_m[p] = 255;
+                    cost_p[p] = 255;
+                }
+            }
+
+            for d in 0..max_d {
+                let vx0 = tx0.max(d + 2);
+                if vx0 >= tx1 {
+                    break;
+                }
+                let col_base = vx0 - 2;
+                let n_cols = (tx1 + 2) - col_base;
+                let tc0 = vx0 - tx0;
+                let valid_w = tx1 - vx0;
+
+                // Prime 5-row vertical Hamming sums for row ty0.
+                col_sum[..n_cols].fill(0);
+                for ry in (ty0 - 2)..=(ty0 + 2) {
+                    let lr = &left_census
+                        [ry * left_stride + col_base..ry * left_stride + col_base + n_cols];
+                    let rr = &right_census[ry * right_stride + (col_base - d)
+                        ..ry * right_stride + (col_base - d) + n_cols];
+                    for k in 0..n_cols {
+                        col_sum[k] += POPCOUNT_U8_LUT[(lr[k] ^ rr[k]) as usize];
+                    }
+                }
+
+                for tr in 0..th {
+                    let y = ty0 + tr;
+                    if tr > 0 {
+                        let lo = &left_census[(y - 3) * left_stride + col_base
+                            ..(y - 3) * left_stride + col_base + n_cols];
+                        let ro = &right_census[(y - 3) * right_stride + (col_base - d)
+                            ..(y - 3) * right_stride + (col_base - d) + n_cols];
+                        let ln = &left_census[(y + 2) * left_stride + col_base
+                            ..(y + 2) * left_stride + col_base + n_cols];
+                        let rn = &right_census[(y + 2) * right_stride + (col_base - d)
+                            ..(y + 2) * right_stride + (col_base - d) + n_cols];
+                        for k in 0..n_cols {
+                            col_sum[k] = col_sum[k] + POPCOUNT_U8_LUT[(ln[k] ^ rn[k]) as usize]
+                                - POPCOUNT_U8_LUT[(lo[k] ^ ro[k]) as usize];
+                        }
+                    }
+
+                    // 5-column horizontal running sum across valid columns vx0..tx1.
+                    let mut win = col_sum[0] + col_sum[1] + col_sum[2] + col_sum[3] + col_sum[4];
+                    let row_p_base = tr * STEREO_TILE_W + tc0;
+                    for sx in 0..valid_w {
+                        if sx > 0 {
+                            win = win + col_sum[sx + 4] - col_sum[sx - 1];
+                        }
+                        let p = row_p_base + sx;
+                        let tc = &mut top4_c[p];
+                        let td = &mut top4_d[p];
+                        if tc[0] < 255 && d == (td[0] as usize) + 1 {
+                            cost_p[p] = win;
+                        }
+                        if win < tc[3] {
+                            if win < tc[0] {
+                                cost_m[p] = if d > 0 { cost_prev[p] } else { 255 };
+                                cost_p[p] = 255;
+                            }
+                            // Insert (win, d) in ascending cost order (smaller d wins ties).
+                            let mut pos = 3usize;
+                            while pos > 0 && win < tc[pos - 1] {
+                                tc[pos] = tc[pos - 1];
+                                td[pos] = td[pos - 1];
+                                pos -= 1;
+                            }
+                            tc[pos] = win;
+                            td[pos] = d as u8;
+                        }
+                        cost_prev[p] = win;
+                    }
+                }
+            }
+
+            // Finalize tile: uniqueness ratio + parabolic Q4 subpixel + 0..=255 scaling.
+            for tr in 0..th {
+                let y = ty0 + tr;
+                let drow = &mut dst_band
+                    [(y - y_start) * dst_stride + tx0..(y - y_start) * dst_stride + tx1];
+                let base = tr * STEREO_TILE_W;
+                for (tc, out_px) in drow.iter_mut().enumerate() {
+                    let p = base + tc;
+                    let best_c = top4_c[p][0];
+                    if best_c == 255 {
+                        *out_px = 0;
+                        continue;
+                    }
+                    let best_d = top4_d[p][0];
+
+                    if uniqueness_pct > 0 {
+                        let mut second_c = 255u8;
+                        for k in 1..4 {
+                            if top4_c[p][k] < 255 && top4_d[p][k].abs_diff(best_d) >= 2 {
+                                second_c = top4_c[p][k];
+                                break;
+                            }
+                        }
+                        if second_c < 255
+                            && (second_c <= best_c
+                                || (second_c as u32) * 100 < (best_c as u32) * uniq_scale)
+                        {
+                            *out_px = 0;
+                            continue;
+                        }
+                    }
+
+                    let mut sub_q4 = 0i32;
+                    let cm = cost_m[p];
+                    let cp = cost_p[p];
+                    if best_c > 0 && cm < 255 && cp < 255 {
+                        let denom = (cm as i32) + (cp as i32) - 2 * (best_c as i32);
+                        if denom > 0 {
+                            let num = ((cm as i32) - (cp as i32)) * 8;
+                            sub_q4 = if num >= 0 {
+                                (num + (denom >> 1)) / denom
+                            } else {
+                                (num - (denom >> 1)) / denom
+                            }
+                            .clamp(-8, 8);
+                        }
+                    }
+
+                    let disp_q4 = ((best_d as i32) * 16 + sub_q4).clamp(0, max_q4);
+                    *out_px = ((disp_q4 * 255 + (max_q4 >> 1)) / max_q4) as u8;
+                }
+            }
+
+            tx0 = tx1;
+        }
+        ty0 = ty1;
+    }
+}
+
+/// Styling options for [`draw_depth_legend_rgb565`] and [`Rgb565Canvas::draw_depth_legend_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthLegendStyle {
+    /// Legend tray background fill color.
+    pub bg: [u8; 2],
+    /// Optional 1px rounded outline around the legend tray.
+    pub border: Option<[u8; 2]>,
+    /// Label text color (`near_label`, `mid_label`, `far_label`).
+    pub label_fg: [u8; 2],
+    /// Target framebuffer byte order for colormap LUT entries.
+    pub order: Rgb565Order,
+    /// Integer bitmap font scale (`1` = 8×8, `2` = 16×16).
+    pub text_scale: usize,
+    /// When `true` (default for disparity maps), index `255` (near/high disparity) sits on the
+    /// left and index `0` (far/low disparity) sits on the right. Set `false` for `0 → 255`.
+    pub high_on_left: bool,
+}
+
+impl DepthLegendStyle {
+    /// High-contrast dark-tray default legend style for byte `order` (high/near on left).
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(16, 22, 32),
+            border: Some(order.rgb(68, 86, 108)),
+            label_fg: order.rgb(228, 236, 244),
+            order,
+            text_scale: 1,
+            high_on_left: true,
+        }
+    }
+
+    /// Returns a copy with integer font scale `text_scale`.
+    #[inline(always)]
+    pub const fn with_scale(mut self, text_scale: usize) -> Self {
+        self.text_scale = text_scale;
+        self
+    }
+}
+
+/// Renders a compact horizontal false-color depth/disparity legend bar sampled from a 256-entry
+/// `RGB565` `colormap` (e.g. [`COLORMAP_TURBO_RGB565`] or [`COLORMAP_VIRIDIS_RGB565`]) with
+/// `near_label`, `mid_label`, and `far_label` aligned under the left, center, and right ends.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_depth_legend_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    colormap: &[u16; 256],
+    near_label: &str,
+    mid_label: &str,
+    far_label: &str,
+    style: DepthLegendStyle,
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    let radius = 4usize.min(w / 2).min(h / 2);
+    fill_rounded_rect_rgb565(
+        dst, stride, fb_width, fb_height, x, y, w, h, radius, style.bg,
+    );
+    if let Some(bcol) = style.border {
+        draw_rounded_rect_rgb565(dst, stride, fb_width, fb_height, x, y, w, h, radius, bcol);
+    }
+
+    let pad = 3usize;
+    if w <= pad * 2 || h <= pad * 2 + 2 {
+        return;
+    }
+    let inner_x = x + pad;
+    let inner_y = y + pad;
+    let inner_w = w - pad * 2;
+    let inner_h = h - pad * 2;
+
+    let scale = style.text_scale.max(1);
+    let text_h = 8 * scale;
+    let show_labels = (!near_label.is_empty() || !mid_label.is_empty() || !far_label.is_empty())
+        && inner_h >= text_h + 6;
+    let bar_h = if show_labels {
+        inner_h - text_h - 2
+    } else {
+        inner_h
+    };
+    if bar_h == 0 {
+        return;
+    }
+
+    // Draw smooth horizontal gradient bar column-by-column using the 256-entry RGB565 colormap.
+    let x_end = (inner_x + inner_w).min(fb_width);
+    let y_end = (inner_y + bar_h).min(fb_height);
+    let denom = (inner_w - 1).max(1);
+    for col in 0..x_end.saturating_sub(inner_x) {
+        let mut idx = (col * 255 + (denom >> 1)) / denom;
+        if style.high_on_left {
+            idx = 255 - idx;
+        }
+        let px16 = colormap[idx];
+        let bytes = match style.order {
+            Rgb565Order::Le => px16.to_le_bytes(),
+            Rgb565Order::Be => px16.to_be_bytes(),
+        };
+        let gx = inner_x + col;
+        for gy in inner_y..y_end {
+            let off = gy * stride + gx * 2;
+            dst[off] = bytes[0];
+            dst[off + 1] = bytes[1];
+        }
+    }
+
+    if show_labels {
+        let ly = inner_y + bar_h + 2;
+        if !near_label.is_empty() {
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                inner_x,
+                ly,
+                near_label,
+                scale,
+                style.label_fg,
+                None,
+            );
+        }
+        if !mid_label.is_empty() {
+            let (mw, _) = measure_text_px(mid_label, scale);
+            let mx = inner_x + inner_w.saturating_sub(mw) / 2;
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                mx,
+                ly,
+                mid_label,
+                scale,
+                style.label_fg,
+                None,
+            );
+        }
+        if !far_label.is_empty() {
+            let (fw, _) = measure_text_px(far_label, scale);
+            let fx = inner_x + inner_w.saturating_sub(fw);
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                fx,
+                ly,
+                far_label,
+                scale,
+                style.label_fg,
+                None,
+            );
+        }
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20193,6 +20696,39 @@ impl<'a> Rgb565Canvas<'a> {
             yaw_deg,
             style,
         )
+    }
+
+    /// Renders a compact horizontal false-color depth/disparity legend bar with near/mid/far
+    /// labels directly onto this canvas.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn draw_depth_legend_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        colormap: &[u16; 256],
+        near_label: &str,
+        mid_label: &str,
+        far_label: &str,
+        style: DepthLegendStyle,
+    ) {
+        draw_depth_legend_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            colormap,
+            near_label,
+            mid_label,
+            far_label,
+            style,
+        );
     }
 }
 
@@ -28356,6 +28892,205 @@ mod tests {
         assert!(
             has_id && has_detail,
             "expected both id_fg and detail_fg pixels in tag card"
+        );
+    }
+
+    #[test]
+    fn r8_census_3x3_and_stereo_disparity_match_oracle_illumination_and_splits() {
+        // 1. Illumination-invariant 3x3 Census transform + 3-way split parity.
+        let (w, h) = (96usize, 40usize);
+        let src_s = w + 7;
+        let cen_s = w + 5;
+        let mut left = vec![0u8; src_s * h];
+        let mut right = vec![0u8; src_s * h];
+        let true_disp = 7usize;
+        // Rich textured stereo scene with global gain/offset illumination shift on right camera!
+        let tex = |x: usize, y: usize| -> u8 {
+            let v = ((x * 37 + y * 53) ^ ((x >> 1) * 19) ^ ((y >> 1) * 29) ^ (x * y * 7)) & 0x7F;
+            (20 + v) as u8
+        };
+        for y in 0..h {
+            for x in 0..w {
+                left[y * src_s + x] = tex(x, y);
+                // Right camera sees scene shifted left by true_disp AND 1.4x brighter + 12 offset!
+                let rx = (x + true_disp).min(w - 1);
+                let rv = ((tex(rx, y) as u32 * 14) / 10 + 12).min(255) as u8;
+                right[y * src_s + x] = rv;
+            }
+        }
+
+        let mut cen_l = vec![0xAAu8; cen_s * h];
+        let mut cen_r = vec![0xAAu8; cen_s * h];
+        r8_census_3x3_band(&left, src_s, &mut cen_l, cen_s, w, h, 0..h);
+        r8_census_3x3_band(&right, src_s, &mut cen_r, cen_s, w, h, 0..h);
+
+        // Verify illumination invariance: cen_l(x, y) == cen_r(x - true_disp, y) across interior!
+        for y in 1..h - 1 {
+            for x in (true_disp + 1)..(w - true_disp - 1) {
+                assert_eq!(
+                    cen_l[y * cen_s + x],
+                    cen_r[y * cen_s + (x - true_disp)],
+                    "census not illumination-invariant at ({x},{y})"
+                );
+            }
+        }
+
+        // Exact 3-way N-core split parity on r8_census_3x3_band.
+        let mut cen_split = vec![0xAAu8; cen_s * h];
+        {
+            let (b0, rest) = cen_split.split_at_mut(11 * cen_s);
+            let (b1, b2) = rest.split_at_mut(15 * cen_s);
+            r8_census_3x3_band(&left, src_s, b0, cen_s, w, h, 0..11);
+            r8_census_3x3_band(&left, src_s, b1, cen_s, w, h, 11..26);
+            r8_census_3x3_band(&left, src_s, b2, cen_s, w, h, 26..h);
+        }
+        assert_eq!(cen_split, cen_l);
+
+        // 2. Stereo disparity recovers exact scaled true_disp across interior & rejects flat texture!
+        let max_disp = 16usize;
+        let dst_s = w + 9;
+        let mut disp = vec![0x77u8; dst_s * h];
+        census_stereo_disparity_band(
+            &cen_l,
+            cen_s,
+            &cen_r,
+            cen_s,
+            &mut disp,
+            dst_s,
+            w,
+            h,
+            max_disp,
+            15,
+            0..h,
+        );
+        let expected_scaled = ((true_disp * 16 * 255 + 120) / (15 * 16)) as u8; // 7/15 * 255 = 119
+        for y in 4..h - 4 {
+            for x in (max_disp + 4)..(w - true_disp - 4) {
+                assert_eq!(
+                    disp[y * dst_s + x],
+                    expected_scaled,
+                    "disparity mismatch at ({x},{y})"
+                );
+            }
+        }
+
+        // Exact 3-way N-core split parity on census_stereo_disparity_band.
+        let mut disp_split = vec![0x77u8; dst_s * h];
+        {
+            let (b0, rest) = disp_split.split_at_mut(13 * dst_s);
+            let (b1, b2) = rest.split_at_mut(14 * dst_s);
+            census_stereo_disparity_band(
+                &cen_l,
+                cen_s,
+                &cen_r,
+                cen_s,
+                b0,
+                dst_s,
+                w,
+                h,
+                max_disp,
+                15,
+                0..13,
+            );
+            census_stereo_disparity_band(
+                &cen_l,
+                cen_s,
+                &cen_r,
+                cen_s,
+                b1,
+                dst_s,
+                w,
+                h,
+                max_disp,
+                15,
+                13..27,
+            );
+            census_stereo_disparity_band(
+                &cen_l,
+                cen_s,
+                &cen_r,
+                cen_s,
+                b2,
+                dst_s,
+                w,
+                h,
+                max_disp,
+                15,
+                27..h,
+            );
+        }
+        assert_eq!(disp_split, disp);
+
+        // Flat zero-texture frame must be rejected cleanly by uniqueness ratio (all zeros).
+        let flat = vec![0u8; cen_s * h];
+        let mut flat_disp = vec![0xFFu8; dst_s * h];
+        census_stereo_disparity_band(
+            &flat,
+            cen_s,
+            &flat,
+            cen_s,
+            &mut flat_disp,
+            dst_s,
+            w,
+            h,
+            max_disp,
+            15,
+            0..h,
+        );
+        for y in 0..h {
+            assert!(flat_disp[y * dst_s..y * dst_s + w].iter().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn draw_depth_legend_rgb565_renders_gradient_labels_and_matches_canvas() {
+        let (w, h) = (200usize, 48usize);
+        let stride = w * 2;
+        let style = DepthLegendStyle::default_for_order(Rgb565Order::Le);
+
+        let mut fb_free = vec![0u8; stride * h];
+        draw_depth_legend_rgb565(
+            &mut fb_free,
+            stride,
+            w,
+            h,
+            8,
+            6,
+            180,
+            32,
+            &COLORMAP_TURBO_RGB565,
+            "0.5m",
+            "2.0m",
+            "5.0m",
+            style,
+        );
+
+        let mut fb_canvas = vec![0u8; stride * h];
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
+            canvas.draw_depth_legend_rgb565(
+                8,
+                6,
+                180,
+                32,
+                &COLORMAP_TURBO_RGB565,
+                "0.5m",
+                "2.0m",
+                "5.0m",
+                style,
+            );
+        }
+        assert_eq!(fb_canvas, fb_free);
+
+        // Left end of bar (x = 8 + 3 = 11, y = 6 + 3 = 9) has TURBO[255] (high_on_left=true);
+        // right end (x = 8 + 180 - 4 = 184, y = 9) has TURBO[0].
+        assert_eq!(
+            &fb_free[9 * stride + 11 * 2..9 * stride + 11 * 2 + 2],
+            &COLORMAP_TURBO_RGB565[255].to_le_bytes()
+        );
+        assert_eq!(
+            &fb_free[9 * stride + 184 * 2..9 * stride + 184 * 2 + 2],
+            &COLORMAP_TURBO_RGB565[0].to_le_bytes()
         );
     }
 }
