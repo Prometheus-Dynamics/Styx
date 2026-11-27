@@ -22216,6 +22216,828 @@ pub fn draw_gauge_bar_rgb565(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn rgb565_rotate90_tiled_u32_impl<const CCW: bool>(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (src_w & 1) == 0 && (src_h & 1) == 0,
+        "src_w ({src_w}) and src_h ({src_h}) must be even for aligned u32 RGB565 rotation"
+    );
+    assert!(
+        (dst_y_range.start & 1) == 0 && (dst_y_range.end & 1) == 0 && dst_y_range.end <= src_w,
+        "dst_y_range {:?} must have even bounds <= src_w ({src_w})",
+        dst_y_range
+    );
+    if src_w == 0 || src_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    let src_words = src_w / 2;
+    let dst_words = src_h / 2;
+    assert!(
+        src_stride_u32 >= src_words && dst_stride_u32 >= dst_words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for ({src_words}, {dst_words})"
+    );
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        src.len() >= (src_h - 1) * src_stride_u32 + src_words
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
+        "buffer lengths too small for {src_w}x{src_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    let y_start = dst_y_range.start;
+    let y_end = dst_y_range.end;
+    let mut tile = [[0u16; 8]; 8];
+
+    let mut dy0 = y_start;
+    while dy0 < y_end {
+        let tile_h = (y_end - dy0).min(8); // even: 2, 4, 6, or 8 output rows
+        let sx_base = if CCW { src_w - dy0 - tile_h } else { dy0 };
+        let sx_word0 = sx_base / 2;
+        let sx_words = tile_h / 2;
+
+        let mut dx0 = 0usize;
+        while dx0 < src_h {
+            let tile_w = (src_h - dx0).min(8); // even: 2, 4, 6, or 8 output cols
+            let dx_word0 = dx0 / 2;
+            let dx_words = tile_w / 2;
+
+            // Load 8x8 tile sequentially from source rows (aligned u32 reads).
+            let mut c = 0usize;
+            while c < tile_w {
+                let sy = if CCW { dx0 + c } else { src_h - 1 - (dx0 + c) };
+                let srow =
+                    &src[sy * src_stride_u32 + sx_word0..sy * src_stride_u32 + sx_word0 + sx_words];
+                for (sw, &word) in srow.iter().enumerate() {
+                    let c0 = sw * 2;
+                    let c1 = c0 + 1;
+                    if CCW {
+                        tile[tile_h - 1 - c0][c] = (word & 0xFFFF) as u16;
+                        tile[tile_h - 1 - c1][c] = (word >> 16) as u16;
+                    } else {
+                        tile[c0][c] = (word & 0xFFFF) as u16;
+                        tile[c1][c] = (word >> 16) as u16;
+                    }
+                }
+                c += 1;
+            }
+
+            // Flush 8x8 tile sequentially to destination rows (aligned u32 stores, sb = 0).
+            for (r, trow) in tile.iter().take(tile_h).enumerate() {
+                let out_y = (dy0 - y_start) + r;
+                let drow = &mut dst_band[out_y * dst_stride_u32 + dx_word0
+                    ..out_y * dst_stride_u32 + dx_word0 + dx_words];
+                for (dw, d) in drow.iter_mut().enumerate() {
+                    let p0 = trow[dw * 2] as u32;
+                    let p1 = trow[dw * 2 + 1] as u32;
+                    *d = p0 | (p1 << 16);
+                }
+            }
+
+            dx0 += 8;
+        }
+        dy0 += 8;
+    }
+}
+
+/// Cache-friendly 8×8 stack-tiled 90° **clockwise** `RGB565` rotation (`src_w × src_h` →
+/// `src_h × src_w`) over output rows `dst_y_range` (pass `0..src_w` for whole frame), with
+/// **`sb = 0` aligned-`u32` stores** (2 pixels per `u32`, endianness-agnostic) and exact N-core
+/// band split parity.
+///
+/// Maps source `(sx, sy)` to destination `(dx, dy) = (src_h - 1 - sy, sx)`. `src_w`, `src_h`, and
+/// `dst_y_range` bounds must be even. Pure `#![no_std]`, zero floats, zero division, zero heap
+/// allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_rotate90_cw_tiled(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    rgb565_rotate90_tiled_u32_impl::<false>(
+        src,
+        src_stride_u32,
+        src_w,
+        src_h,
+        dst_band,
+        dst_stride_u32,
+        dst_y_range,
+    );
+}
+
+/// Cache-friendly 8×8 stack-tiled 90° **counter-clockwise** (270° CW) `RGB565` rotation
+/// (`src_w × src_h` → `src_h × src_w`) over output rows `dst_y_range` (pass `0..src_w` for whole
+/// frame), with **`sb = 0` aligned-`u32` stores** (2 pixels per `u32`, endianness-agnostic) and
+/// exact N-core band split parity.
+///
+/// Maps source `(sx, sy)` to destination `(dx, dy) = (sy, src_w - 1 - sx)`. `src_w`, `src_h`, and
+/// `dst_y_range` bounds must be even. Pure `#![no_std]`, zero floats, zero division, zero heap
+/// allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_rotate90_ccw_tiled(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    rgb565_rotate90_tiled_u32_impl::<true>(
+        src,
+        src_stride_u32,
+        src_w,
+        src_h,
+        dst_band,
+        dst_stride_u32,
+        dst_y_range,
+    );
+}
+
+/// Pure-register 4×4 byte matrix 90° CW transpose (`[r0, r1, r2, r3]` -> 4 output `u32` rows,
+/// zero stack `sb`, zero `lbu`).
+#[inline(always)]
+const fn transpose4x4_cw_u32(r0: u32, r1: u32, r2: u32, r3: u32) -> [u32; 4] {
+    [
+        (r3 & 0x0000_00FF)
+            | ((r2 & 0x0000_00FF) << 8)
+            | ((r1 & 0x0000_00FF) << 16)
+            | ((r0 & 0x0000_00FF) << 24),
+        ((r3 >> 8) & 0x0000_00FF)
+            | (r2 & 0x0000_FF00)
+            | ((r1 & 0x0000_FF00) << 8)
+            | ((r0 & 0x0000_FF00) << 16),
+        ((r3 >> 16) & 0x0000_00FF)
+            | ((r2 >> 8) & 0x0000_FF00)
+            | (r1 & 0x00FF_0000)
+            | ((r0 & 0x00FF_0000) << 8),
+        (r3 >> 24) | ((r2 >> 16) & 0x0000_FF00) | ((r1 >> 8) & 0x00FF_0000) | (r0 & 0xFF00_0000),
+    ]
+}
+
+/// Cache-friendly 8×8-tiled 90° **clockwise** `R8` rotation (`src_w × src_h` → `src_h × src_w`)
+/// over output rows `dst_y_range` (pass `0..src_w` for whole frame), using pure-register 4×4 SWAR
+/// transposes inside each 8×8 tile for **`sb = 0` aligned-`u32` loads and stores** and exact
+/// N-core band split parity.
+///
+/// Maps source `(sx, sy)` to destination `(dx, dy) = (src_h - 1 - sy, sx)`. `src_w`, `src_h`, and
+/// `dst_y_range` bounds must be multiples of 4. Pure `#![no_std]`, zero floats, zero division,
+/// zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_rotate90_cw_tiled(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (src_w & 3) == 0 && (src_h & 3) == 0,
+        "src_w ({src_w}) and src_h ({src_h}) must be multiples of 4 for aligned u32 R8 rotation"
+    );
+    assert!(
+        (dst_y_range.start & 3) == 0 && (dst_y_range.end & 3) == 0 && dst_y_range.end <= src_w,
+        "dst_y_range {:?} must have multiple-of-4 bounds <= src_w ({src_w})",
+        dst_y_range
+    );
+    if src_w == 0 || src_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    let src_words = src_w / 4;
+    let dst_words = src_h / 4;
+    assert!(
+        src_stride_u32 >= src_words && dst_stride_u32 >= dst_words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for ({src_words}, {dst_words})"
+    );
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        src.len() >= (src_h - 1) * src_stride_u32 + src_words
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
+        "buffer lengths too small for {src_w}x{src_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    let y_start = dst_y_range.start;
+    let y_end = dst_y_range.end;
+
+    // 8x8 tiles decomposed into up to four pure-register 4x4 SWAR transposes (zero sb/lbu).
+    let mut dy0 = y_start;
+    while dy0 < y_end {
+        let tile_h = (y_end - dy0).min(8); // 4 or 8
+        let mut dx0 = 0usize;
+        while dx0 < src_h {
+            let tile_w = (src_h - dx0).min(8); // 4 or 8
+            let mut sub_y = 0usize;
+            while sub_y < tile_h {
+                let sw_x = (dy0 + sub_y) / 4;
+                let mut sub_x = 0usize;
+                while sub_x < tile_w {
+                    // Destination cols [dx0+sub_x .. dx0+sub_x+4] come from source rows
+                    // [sy_top .. sy_top+4] reversed (sy_top + 3 maps to dx0 + sub_x).
+                    let sy_top = src_h - (dx0 + sub_x) - 4;
+                    let r0 = src[sy_top * src_stride_u32 + sw_x];
+                    let r1 = src[(sy_top + 1) * src_stride_u32 + sw_x];
+                    let r2 = src[(sy_top + 2) * src_stride_u32 + sw_x];
+                    let r3 = src[(sy_top + 3) * src_stride_u32 + sw_x];
+                    let out4 = transpose4x4_cw_u32(r0, r1, r2, r3);
+                    let dw_x = (dx0 + sub_x) / 4;
+                    let base_y = (dy0 - y_start) + sub_y;
+                    dst_band[base_y * dst_stride_u32 + dw_x] = out4[0];
+                    dst_band[(base_y + 1) * dst_stride_u32 + dw_x] = out4[1];
+                    dst_band[(base_y + 2) * dst_stride_u32 + dw_x] = out4[2];
+                    dst_band[(base_y + 3) * dst_stride_u32 + dw_x] = out4[3];
+                    sub_x += 4;
+                }
+                sub_y += 4;
+            }
+            dx0 += 8;
+        }
+        dy0 += 8;
+    }
+}
+
+/// Aligned-`u32` `sb = 0` 4px-SWAR horizontal mirror on `R8` images over rows `y_range`, with
+/// **exact N-core band split parity**.
+///
+/// Reverses word order across each row and byte-swaps each `u32` (`u32::swap_bytes`) for 1 aligned
+/// `lw` + 1 aligned `sw` per 4 pixels (`sb = 0` on RV32). `width` must be a multiple of 4. Matches
+/// [`flip_h_r8_band`] bit-for-bit.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_flip_h_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 R8 horizontal mirror"
+    );
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let words = width / 4;
+    assert!(
+        src_stride_u32 >= words && dst_stride_u32 >= words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than width/4 ({words})"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride_u32 + words
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
+        "buffer lengths too small for y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let srow = &src[y * src_stride_u32..y * src_stride_u32 + words];
+        let drow =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+        for (d, &s) in drow.iter_mut().zip(srow.iter().rev()) {
+            *d = s.swap_bytes();
+        }
+    }
+}
+
+/// Channel byte order of packed 24-bit color buffers (`RGB888` vs `BGR888`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rgb888Order {
+    /// `[R, G, B]` byte order.
+    Rgb,
+    /// `[B, G, R]` byte order.
+    Bgr,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn rgb888_to_rgb565_band_u32_impl<const BGR: bool, const BIG_ENDIAN: bool>(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 1) == 0,
+        "width {width} must be even for aligned u32 RGB888->RGB565 conversion"
+    );
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let pairs = width / 2;
+    let src_row_bytes = width * 3;
+    assert!(
+        src_stride >= src_row_bytes && dst_stride_u32 >= pairs,
+        "strides ({src_stride}, {dst_stride_u32}) too small for width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride + src_row_bytes
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + pairs,
+        "buffer lengths too small for y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let srow = &src[y * src_stride..y * src_stride + src_row_bytes];
+        let drow =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + pairs];
+        let (s_pairs, _) = srow.as_chunks::<6>();
+        for (d, sp) in drow.iter_mut().zip(s_pairs) {
+            let (p0, p1) = if BGR {
+                (
+                    pack_rgb565(sp[2], sp[1], sp[0]) as u32,
+                    pack_rgb565(sp[5], sp[4], sp[3]) as u32,
+                )
+            } else {
+                (
+                    pack_rgb565(sp[0], sp[1], sp[2]) as u32,
+                    pack_rgb565(sp[3], sp[4], sp[5]) as u32,
+                )
+            };
+            let pair_le = p0 | (p1 << 16);
+            *d = if BIG_ENDIAN {
+                swap_u16_pair(pair_le)
+            } else {
+                pair_le
+            };
+        }
+    }
+}
+
+/// Pure-integer aligned-`u32` `sb = 0` 2px-SWAR `RGB888`/`BGR888` → `RGB565` (LE or BE via
+/// [`Rgb565Order`]) converter over rows `y_range`, with **exact N-core band split parity**.
+///
+/// Writes 1 aligned `u32` per 2 output pixels (`sb = 0` on RV32). `width` must be even. Matches
+/// [`rgb888_to_rgb565_le_band`] / [`rgb888_to_rgb565_be_band`] bit-for-bit.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb888_to_rgb565_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    src_order: Rgb888Order,
+    dst_order: Rgb565Order,
+    y_range: Range<usize>,
+) {
+    match (src_order, dst_order) {
+        (Rgb888Order::Rgb, Rgb565Order::Le) => rgb888_to_rgb565_band_u32_impl::<false, false>(
+            src,
+            src_stride,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+        (Rgb888Order::Rgb, Rgb565Order::Be) => rgb888_to_rgb565_band_u32_impl::<false, true>(
+            src,
+            src_stride,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+        (Rgb888Order::Bgr, Rgb565Order::Le) => rgb888_to_rgb565_band_u32_impl::<true, false>(
+            src,
+            src_stride,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+        (Rgb888Order::Bgr, Rgb565Order::Be) => rgb888_to_rgb565_band_u32_impl::<true, true>(
+            src,
+            src_stride,
+            dst_band,
+            dst_stride_u32,
+            width,
+            y_range,
+        ),
+    }
+}
+
+/// One 2D landmark / fiducial marker plotted on [`draw_mini_map_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MiniMapLandmark {
+    /// World X coordinate in caller-defined integer units (e.g. millimeters).
+    pub x: i32,
+    /// World Y coordinate in caller-defined integer units (e.g. millimeters).
+    pub y: i32,
+    /// Marker color (`RGB565` in framebuffer byte order).
+    pub color: [u8; 2],
+    /// Half-size in pixels (`0` = 1×1 dot, `1` = 3×3 square, `2` = 5×5 square).
+    pub radius: u8,
+}
+
+/// Styling and field-bounds configuration for [`draw_mini_map_rgb565`] and
+/// [`Rgb565Canvas::draw_mini_map_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MiniMapStyle {
+    /// Field background fill color.
+    pub bg: [u8; 2],
+    /// Optional 1-px outer frame border color.
+    pub border: Option<[u8; 2]>,
+    /// Optional interior grid `(cols, rows, color)` (e.g. `(4, 4, col)`).
+    pub grid: Option<(u8, u8, [u8; 2])>,
+    /// Robot body marker color.
+    pub robot_fg: [u8; 2],
+    /// Heading arrow color.
+    pub arrow_fg: [u8; 2],
+    /// Optional breadcrumb trail color (`None` disables trail rendering).
+    pub trail_fg: Option<[u8; 2]>,
+    /// World field minimum X (left edge).
+    pub field_min_x: i32,
+    /// World field maximum X (right edge).
+    pub field_max_x: i32,
+    /// World field minimum Y (bottom edge when `y_up == true`, top edge otherwise).
+    pub field_min_y: i32,
+    /// World field maximum Y (top edge when `y_up == true`, bottom edge otherwise).
+    pub field_max_y: i32,
+    /// Robot body marker half-size in pixels (`2` -> 5×5 square, `3` -> 7×7 square).
+    pub robot_radius: u8,
+    /// Heading arrow shaft length in pixels (default `12`).
+    pub arrow_len: u8,
+    /// When `true` (default), `+Y` points up on screen (`yaw_cdeg = 0` points `+X` right,
+    /// `+9000` points `+Y` up). When `false`, `+Y` points down.
+    pub y_up: bool,
+}
+
+impl MiniMapStyle {
+    /// High-contrast dark tactical field mini-map default palette for `order` over field bounds
+    /// `[min_x..=max_x] × [min_y..=max_y]`.
+    #[inline(always)]
+    pub const fn default_for_order(
+        order: Rgb565Order,
+        field_min_x: i32,
+        field_max_x: i32,
+        field_min_y: i32,
+        field_max_y: i32,
+    ) -> Self {
+        Self {
+            bg: order.rgb(12, 20, 28),
+            border: Some(order.rgb(88, 120, 144)),
+            grid: Some((4, 4, order.rgb(28, 44, 58))),
+            robot_fg: order.rgb(44, 224, 140),
+            arrow_fg: order.rgb(252, 212, 40),
+            trail_fg: Some(order.rgb(56, 160, 232)),
+            field_min_x,
+            field_max_x,
+            field_min_y,
+            field_max_y,
+            robot_radius: 3,
+            arrow_len: 12,
+            y_up: true,
+        }
+    }
+}
+
+/// Pure-32-bit overflow-proof linear map of `v` in `[lo..=hi]` onto pixel span `0..=span_max`.
+#[inline(always)]
+const fn map_world_axis_i32(v: i32, lo: i32, hi: i32, span_max: i32) -> i32 {
+    if span_max <= 0 || hi <= lo {
+        return 0;
+    }
+    let mut num = v.saturating_sub(lo);
+    let mut den = hi.saturating_sub(lo);
+    let limit = i32::MAX / (span_max + 1);
+    while num.unsigned_abs() > (limit as u32) && den > 1 {
+        num >>= 1;
+        den >>= 1;
+    }
+    if den <= 0 {
+        return 0;
+    }
+    (num * span_max) / den
+}
+
+/// Pure-32-bit `sb = 0` Bresenham segment renderer strictly clipped to `[rx0..rx1) × [ry0..ry1)`,
+/// coalescing same-row pixels into [`draw_hline_rgb565`] calls (zero `sb`, zero `i64`, zero div).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_segment_in_rect_sb0_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    rx0: i32,
+    ry0: i32,
+    rx1: i32,
+    ry1: i32,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 2],
+) {
+    if (x0 < rx0 && x1 < rx0)
+        || (x0 >= rx1 && x1 >= rx1)
+        || (y0 < ry0 && y1 < ry0)
+        || (y0 >= ry1 && y1 >= ry1)
+    {
+        return;
+    }
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+
+    let mut run_active = false;
+    let mut run_y = 0i32;
+    let mut run_min_x = 0i32;
+    let mut run_max_x = 0i32;
+
+    loop {
+        if x0 >= rx0 && x0 < rx1 && y0 >= ry0 && y0 < ry1 {
+            if run_active && y0 == run_y && x0 >= run_min_x - 1 && x0 <= run_max_x + 1 {
+                if x0 < run_min_x {
+                    run_min_x = x0;
+                }
+                if x0 > run_max_x {
+                    run_max_x = x0;
+                }
+            } else {
+                if run_active {
+                    draw_hline_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        run_min_x as usize,
+                        run_y as usize,
+                        (run_max_x - run_min_x + 1) as usize,
+                        color,
+                    );
+                }
+                run_active = true;
+                run_y = y0;
+                run_min_x = x0;
+                run_max_x = x0;
+            }
+        } else if run_active {
+            draw_hline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                run_min_x as usize,
+                run_y as usize,
+                (run_max_x - run_min_x + 1) as usize,
+                color,
+            );
+            run_active = false;
+        }
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = err << 1;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+    if run_active {
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            run_min_x as usize,
+            run_y as usize,
+            (run_max_x - run_min_x + 1) as usize,
+            color,
+        );
+    }
+}
+
+/// Renders a pure-integer top-down 2D field & robot-pose mini-map `(x, y, w, h)` on an `RGB565`
+/// framebuffer with optional interior grid, landmark dots/squares, breadcrumb trail, robot pose
+/// marker, and quarter-wave `SIN_Q15_DEG` heading arrow (`yaw_cdeg` in hundredths of a degree).
+///
+/// Strictly clips all elements inside `(x, y, w, h)` and `(fb_width, fb_height)`, emits
+/// **`sb = 0` on RV32**, and uses zero floats, zero libm, zero 64-bit math, zero heap allocation,
+/// and zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mini_map_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    landmarks: &[MiniMapLandmark],
+    trail: &[(i32, i32)],
+    robot_x: i32,
+    robot_y: i32,
+    yaw_cdeg: i16,
+    style: MiniMapStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+
+    // 1. Background and optional 1-px outer frame border.
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, style.bg);
+    if let Some(bcol) = style.border {
+        draw_rect_outline_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, 1, bcol);
+    }
+
+    let pad = usize::from(style.border.is_some());
+    let ix = x + pad;
+    let iy = y + pad;
+    let iw = ww.saturating_sub(pad * 2);
+    let ih = wh.saturating_sub(pad * 2);
+    if iw == 0 || ih == 0 {
+        return;
+    }
+    let rx0 = ix as i32;
+    let ry0 = iy as i32;
+    let rx1 = (ix + iw) as i32;
+    let ry1 = (iy + ih) as i32;
+    let span_x = (iw - 1).min(4096) as i32;
+    let span_y = (ih - 1).min(4096) as i32;
+
+    let world_to_px = |wx: i32, wy: i32| -> (i32, i32) {
+        let ox = map_world_axis_i32(wx, style.field_min_x, style.field_max_x, span_x);
+        let oy = map_world_axis_i32(wy, style.field_min_y, style.field_max_y, span_y);
+        let px = (rx0 + ox).clamp(rx0 - 1024, rx1 + 1024);
+        let py = if style.y_up {
+            (ry1 - 1 - oy).clamp(ry0 - 1024, ry1 + 1024)
+        } else {
+            (ry0 + oy).clamp(ry0 - 1024, ry1 + 1024)
+        };
+        (px, py)
+    };
+
+    // 2. Optional interior grid.
+    if let Some((cols, rows, gcol)) = style.grid {
+        if cols >= 2 {
+            let c = cols as usize;
+            for k in 1..c {
+                let gx = ix + (k * iw) / c;
+                if gx < ix + iw {
+                    draw_vline_rgb565(dst, stride, fb_width, fb_height, gx, iy, ih, gcol);
+                }
+            }
+        }
+        if rows >= 2 {
+            let r = rows as usize;
+            for k in 1..r {
+                let gy = iy + (k * ih) / r;
+                if gy < iy + ih {
+                    draw_hline_rgb565(dst, stride, fb_width, fb_height, ix, gy, iw, gcol);
+                }
+            }
+        }
+    }
+
+    // 3. Optional breadcrumb trail.
+    if let Some(tcol) = style.trail_fg
+        && trail.len() >= 2
+    {
+        let mut prev = world_to_px(trail[0].0, trail[0].1);
+        for &(tx, ty) in &trail[1..] {
+            let cur = world_to_px(tx, ty);
+            draw_segment_in_rect_sb0_rgb565(
+                dst, stride, fb_width, fb_height, rx0, ry0, rx1, ry1, prev.0, prev.1, cur.0, cur.1,
+                tcol,
+            );
+            prev = cur;
+        }
+    }
+
+    // 4. Landmark dots / squares (strictly clipped inside interior rect).
+    for lm in landmarks {
+        let (lx, ly) = world_to_px(lm.x, lm.y);
+        let r = lm.radius as i32;
+        let x0 = (lx - r).max(rx0);
+        let y0 = (ly - r).max(ry0);
+        let x1 = (lx + r + 1).min(rx1);
+        let y1 = (ly + r + 1).min(ry1);
+        if x0 < x1 && y0 < y1 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x0 as usize,
+                y0 as usize,
+                (x1 - x0) as usize,
+                (y1 - y0) as usize,
+                lm.color,
+            );
+        }
+    }
+
+    // 5. Robot pose square marker + quarter-wave SIN_Q15_DEG heading arrow + arrowhead fins.
+    let (px, py) = world_to_px(robot_x, robot_y);
+    let rr = style.robot_radius as i32;
+    let bx0 = (px - rr).max(rx0);
+    let by0 = (py - rr).max(ry0);
+    let bx1 = (px + rr + 1).min(rx1);
+    let by1 = (py + rr + 1).min(ry1);
+    if bx0 < bx1 && by0 < by1 {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            bx0 as usize,
+            by0 as usize,
+            (bx1 - bx0) as usize,
+            (by1 - by0) as usize,
+            style.robot_fg,
+        );
+    }
+
+    let alen = style.arrow_len as i32;
+    if alen > 0 {
+        let yaw = yaw_cdeg as i32;
+        let (c0, s0) = cos_sin_cdeg_q15(yaw);
+        let tip_x = px + ((c0 * alen) >> 15);
+        let tip_y = if style.y_up {
+            py - ((s0 * alen) >> 15)
+        } else {
+            py + ((s0 * alen) >> 15)
+        };
+        draw_segment_in_rect_sb0_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            rx0,
+            ry0,
+            rx1,
+            ry1,
+            px,
+            py,
+            tip_x,
+            tip_y,
+            style.arrow_fg,
+        );
+
+        let barb = (alen / 3).max(3);
+        for wing_off in [-14500i32, 14500i32] {
+            let (cw, sw) = cos_sin_cdeg_q15(yaw + wing_off);
+            let wx = tip_x + ((cw * barb) >> 15);
+            let wy = if style.y_up {
+                tip_y - ((sw * barb) >> 15)
+            } else {
+                tip_y + ((sw * barb) >> 15)
+            };
+            draw_segment_in_rect_sb0_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                rx0,
+                ry0,
+                rx1,
+                ry1,
+                tip_x,
+                tip_y,
+                wx,
+                wy,
+                style.arrow_fg,
+            );
+        }
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25972,6 +26794,41 @@ impl<'a> Rgb565Canvas<'a> {
             h,
             value,
             max_value,
+            style,
+        );
+    }
+
+    /// Renders a pure-integer top-down 2D field & robot-pose mini-map `(x, y, w, h)` with
+    /// optional grid, landmarks, breadcrumb trail, robot pose marker, and heading arrow
+    /// (`sb = 0` on RV32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_mini_map_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        landmarks: &[MiniMapLandmark],
+        trail: &[(i32, i32)],
+        robot_x: i32,
+        robot_y: i32,
+        yaw_cdeg: i16,
+        style: MiniMapStyle,
+    ) {
+        draw_mini_map_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            landmarks,
+            trail,
+            robot_x,
+            robot_y,
+            yaw_cdeg,
             style,
         );
     }
@@ -36187,6 +37044,340 @@ mod tests {
                 assert!(!fb_zero.as_chunks::<2>().0.contains(&style.normal_fg));
                 assert!(!fb_zero.as_chunks::<2>().0.contains(&style.warn_fg));
                 assert!(!fb_zero.as_chunks::<2>().0.contains(&style.crit_fg));
+            }
+        }
+    }
+
+    #[test]
+    fn rgb565_and_r8_tiled_rotations_and_r8_flip_h_match_oracles_involution_and_splits() {
+        // 1. rgb565_rotate90_cw_tiled & ccw_tiled across even non-multiple-of-8 sizes + splits + involution.
+        for &(sw, sh) in &[(2usize, 2usize), (6, 10), (18, 14), (32, 24)] {
+            let s_in = sw / 2 + 2;
+            let s_out = sh / 2 + 3;
+            let mut src_u32 = vec![0u32; sh * s_in];
+            let mut src_u8 = vec![0u8; sh * sw * 2];
+            let mut st = 0x1234_ABCDu32 ^ ((sw as u32) << 8) ^ (sh as u32);
+            for y in 0..sh {
+                for x in 0..sw {
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let px = (st >> 16) as u16;
+                    let b = px.to_le_bytes();
+                    src_u8[y * sw * 2 + x * 2] = b[0];
+                    src_u8[y * sw * 2 + x * 2 + 1] = b[1];
+                }
+                for wx in 0..(sw / 2) {
+                    let b = &src_u8[y * sw * 2 + wx * 4..y * sw * 2 + wx * 4 + 4];
+                    src_u32[y * s_in + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            let mut cw = vec![0xDEAD_BEEFu32; sw * s_out];
+            let mut ccw = vec![0xDEAD_BEEFu32; sw * s_out];
+            rgb565_rotate90_cw_tiled(&src_u32, s_in, sw, sh, &mut cw, s_out, 0..sw);
+            rgb565_rotate90_ccw_tiled(&src_u32, s_in, sw, sh, &mut ccw, s_out, 0..sw);
+
+            let mut want_cw = vec![0u8; sw * sh * 2];
+            rotate90_cw_rgb565(&src_u8, sw, sh, sw * 2, &mut want_cw, sh * 2);
+            for dy in 0..sw {
+                for dx in 0..sh {
+                    let got_cw = cw[dy * s_out + (dx / 2)].to_le_bytes();
+                    let off_cw = (dx & 1) * 2;
+                    assert_eq!(
+                        &got_cw[off_cw..off_cw + 2],
+                        &want_cw[dy * sh * 2 + dx * 2..dy * sh * 2 + dx * 2 + 2],
+                        "cw {sw}x{sh} ({dx},{dy})"
+                    );
+                    // Direct CCW oracle: (sx, sy) -> (dx = sy, dy = sw - 1 - sx) => sx = sw - 1 - dy, sy = dx
+                    let sx = sw - 1 - dy;
+                    let sy = dx;
+                    let got_ccw = ccw[dy * s_out + (dx / 2)].to_le_bytes();
+                    assert_eq!(
+                        &got_ccw[off_cw..off_cw + 2],
+                        &src_u8[sy * sw * 2 + sx * 2..sy * sw * 2 + sx * 2 + 2],
+                        "ccw {sw}x{sh} ({dx},{dy})"
+                    );
+                }
+            }
+
+            // Round-trip involution: CCW(CW(src)) == src.
+            let mut back = vec![0u32; sh * s_in];
+            rgb565_rotate90_ccw_tiled(&cw, s_out, sh, sw, &mut back, s_in, 0..sh);
+            for y in 0..sh {
+                assert_eq!(
+                    &back[y * s_in..y * s_in + sw / 2],
+                    &src_u32[y * s_in..y * s_in + sw / 2]
+                );
+            }
+
+            // Band split parity on even dst_y_range.
+            if sw >= 6 {
+                let b0 = 2usize;
+                let b1 = (sw / 2) & !1;
+                let mut sp_cw = vec![0xDEAD_BEEFu32; sw * s_out];
+                let mut sp_ccw = vec![0xDEAD_BEEFu32; sw * s_out];
+                for band in [0..b0, b0..b1, b1..sw] {
+                    rgb565_rotate90_cw_tiled(
+                        &src_u32,
+                        s_in,
+                        sw,
+                        sh,
+                        &mut sp_cw[band.start * s_out..],
+                        s_out,
+                        band.clone(),
+                    );
+                    rgb565_rotate90_ccw_tiled(
+                        &src_u32,
+                        s_in,
+                        sw,
+                        sh,
+                        &mut sp_ccw[band.start * s_out..],
+                        s_out,
+                        band,
+                    );
+                }
+                assert_eq!(sp_cw, cw);
+                assert_eq!(sp_ccw, ccw);
+            }
+        }
+
+        // 2. r8_rotate90_cw_tiled & r8_flip_h_band across multiple-of-4 sizes + splits.
+        for &(sw, sh) in &[(4usize, 4usize), (12, 8), (20, 12), (32, 24)] {
+            let s_in = sw / 4 + 2;
+            let s_out = sh / 4 + 3;
+            let mut src_u32 = vec![0u32; sh * s_in];
+            let mut src_u8 = vec![0u8; sh * sw];
+            let mut st = 0x7654_3210u32 ^ ((sw as u32) << 6) ^ (sh as u32);
+            for y in 0..sh {
+                for x in 0..sw {
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    src_u8[y * sw + x] = (st >> 24) as u8;
+                }
+                for wx in 0..(sw / 4) {
+                    let b = &src_u8[y * sw + wx * 4..y * sw + wx * 4 + 4];
+                    src_u32[y * s_in + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            let mut rot = vec![0xCAFE_BABEu32; sw * s_out];
+            r8_rotate90_cw_tiled(&src_u32, s_in, sw, sh, &mut rot, s_out, 0..sw);
+            let mut want_rot = vec![0u8; sw * sh];
+            rotate90_cw_r8(&src_u8, sw, sh, sw, &mut want_rot, sh);
+            for dy in 0..sw {
+                for wx in 0..(sh / 4) {
+                    assert_eq!(
+                        &rot[dy * s_out + wx].to_le_bytes(),
+                        &want_rot[dy * sh + wx * 4..dy * sh + wx * 4 + 4],
+                        "r8 rot {sw}x{sh} dy={dy}"
+                    );
+                }
+            }
+            if sw >= 12 {
+                let mut sp = vec![0xCAFE_BABEu32; sw * s_out];
+                for band in [0..4, 4..8, 8..sw] {
+                    r8_rotate90_cw_tiled(
+                        &src_u32,
+                        s_in,
+                        sw,
+                        sh,
+                        &mut sp[band.start * s_out..],
+                        s_out,
+                        band,
+                    );
+                }
+                assert_eq!(sp, rot);
+            }
+
+            // r8_flip_h_band oracle + involution + splits.
+            let mut flp = vec![0x5555_5555u32; sh * s_in];
+            r8_flip_h_band(&src_u32, s_in, &mut flp, s_in, sw, 0..sh);
+            let mut want_flp = vec![0u8; sh * sw];
+            flip_h_r8_band(&src_u8, sw, &mut want_flp, sw, sw, 0..sh);
+            for y in 0..sh {
+                for wx in 0..(sw / 4) {
+                    assert_eq!(
+                        &flp[y * s_in + wx].to_le_bytes(),
+                        &want_flp[y * sw + wx * 4..y * sw + wx * 4 + 4]
+                    );
+                }
+            }
+            let mut flp_back = vec![0u32; sh * s_in];
+            r8_flip_h_band(&flp, s_in, &mut flp_back, s_in, sw, 0..sh);
+            for y in 0..sh {
+                assert_eq!(
+                    &flp_back[y * s_in..y * s_in + sw / 4],
+                    &src_u32[y * s_in..y * s_in + sw / 4]
+                );
+            }
+            let mut sp_flp = vec![0x5555_5555u32; sh * s_in];
+            for band in [0..1, 1..(sh / 2), (sh / 2)..sh] {
+                r8_flip_h_band(
+                    &src_u32,
+                    s_in,
+                    &mut sp_flp[band.start * s_in..],
+                    s_in,
+                    sw,
+                    band,
+                );
+            }
+            assert_eq!(sp_flp, flp);
+        }
+    }
+
+    #[test]
+    fn rgb888_to_rgb565_aligned_band_matches_all_orders_and_splits() {
+        for &w in &[2usize, 6, 16, 38] {
+            let h = 13usize;
+            let pairs = w / 2;
+            let s_in = w * 3 + 5;
+            let s_out = pairs + 2;
+            let mut src = vec![0u8; h * s_in];
+            let mut st = 0x2468_1357u32 ^ (w as u32);
+            for p in &mut src {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                *p = (st >> 24) as u8;
+            }
+
+            for src_o in [Rgb888Order::Rgb, Rgb888Order::Bgr] {
+                for dst_o in [Rgb565Order::Le, Rgb565Order::Be] {
+                    let mut got = vec![0xDEAD_BEEFu32; h * s_out];
+                    rgb888_to_rgb565_band(&src, s_in, &mut got, s_out, w, src_o, dst_o, 0..h);
+
+                    for y in 0..h {
+                        for x in 0..w {
+                            let off = y * s_in + x * 3;
+                            let (r, g, b) = match src_o {
+                                Rgb888Order::Rgb => (src[off], src[off + 1], src[off + 2]),
+                                Rgb888Order::Bgr => (src[off + 2], src[off + 1], src[off]),
+                            };
+                            let want = dst_o.rgb(r, g, b);
+                            let word = got[y * s_out + (x / 2)].to_le_bytes();
+                            let boff = (x & 1) * 2;
+                            assert_eq!(
+                                &word[boff..boff + 2],
+                                &want,
+                                "{src_o:?}->{dst_o:?} w={w} ({x},{y})"
+                            );
+                        }
+                    }
+
+                    let mut split = vec![0xDEAD_BEEFu32; h * s_out];
+                    for band in [0..3, 3..8, 8..h] {
+                        rgb888_to_rgb565_band(
+                            &src,
+                            s_in,
+                            &mut split[band.start * s_out..],
+                            s_out,
+                            w,
+                            src_o,
+                            dst_o,
+                            band,
+                        );
+                    }
+                    assert_eq!(split, got);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draw_mini_map_rgb565_renders_grid_landmarks_trail_robot_arrow_clips_and_matches_canvas() {
+        let (fb_w, fb_h) = (180usize, 120usize);
+        let stride = fb_w * 2;
+        let order = Rgb565Order::Le;
+        let sentinel = [0x3Au8, 0xA3u8];
+        let (rx, ry, rw, rh) = (14usize, 12usize, 140usize, 92usize);
+
+        let landmarks = [
+            MiniMapLandmark {
+                x: 2000,
+                y: 2000,
+                color: order.rgb(248, 80, 80),
+                radius: 2,
+            },
+            MiniMapLandmark {
+                x: 14000,
+                y: 6500,
+                color: order.rgb(80, 180, 255),
+                radius: 1,
+            },
+            MiniMapLandmark {
+                // Intentionally out of bounds to test strict clipping.
+                x: 25000,
+                y: -3000,
+                color: order.rgb(255, 0, 255),
+                radius: 2,
+            },
+        ];
+        let trail = [
+            (1500, 1500),
+            (4500, 2800),
+            (7500, 4200),
+            (10500, 5000),
+            (22000, 12000), // out-of-bounds segment endpoint for clip test
+        ];
+
+        for &y_up in &[true, false] {
+            for &yaw in &[0i16, 4500, 9000, -13500] {
+                let mut style = MiniMapStyle::default_for_order(order, 0, 16500, 0, 8200);
+                style.y_up = y_up;
+
+                let mut fb_free = vec![0u8; stride * fb_h];
+                for px in fb_free.as_chunks_mut::<2>().0 {
+                    *px = sentinel;
+                }
+                let mut fb_canvas = fb_free.clone();
+
+                draw_mini_map_rgb565(
+                    &mut fb_free,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    &landmarks,
+                    &trail,
+                    8200,
+                    4100,
+                    yaw,
+                    style,
+                );
+                {
+                    let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                    canvas.draw_mini_map_rgb565(
+                        rx, ry, rw, rh, &landmarks, &trail, 8200, 4100, yaw, style,
+                    );
+                }
+                assert_eq!(fb_free, fb_canvas);
+
+                let grid_col = style.grid.unwrap().2;
+                let trail_col = style.trail_fg.unwrap();
+                let (mut has_grid, mut has_lm, mut has_tr, mut has_rob, mut has_arr) =
+                    (false, false, false, false, false);
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let px = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                        let inside = x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+                        if !inside {
+                            assert_eq!(px, sentinel, "wrote outside mini-map at ({x},{y})");
+                        } else if px == grid_col {
+                            has_grid = true;
+                        } else if px == landmarks[0].color {
+                            has_lm = true;
+                        } else if px == trail_col {
+                            has_tr = true;
+                        } else if px == style.robot_fg {
+                            has_rob = true;
+                        } else if px == style.arrow_fg {
+                            has_arr = true;
+                        }
+                    }
+                }
+                assert!(
+                    has_grid && has_lm && has_tr && has_rob && has_arr,
+                    "missing mini-map elements y_up={y_up} yaw={yaw}: grid={has_grid} lm={has_lm} tr={has_tr} rob={has_rob} arr={has_arr}"
+                );
             }
         }
     }
