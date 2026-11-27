@@ -31,6 +31,7 @@ use std::{boxed::Box, vec::Vec};
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+mod font8x8;
 pub mod h264;
 pub mod isp;
 pub mod jpeg;

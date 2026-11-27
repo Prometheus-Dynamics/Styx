@@ -14,6 +14,8 @@
 
 use core::ops::Range;
 
+pub use crate::font8x8::{FONT_8X8_ASCII, glyph_8x8};
+
 /// Packs one 8-bit `(r, g, b)` pixel into 16-bit RGB565 (`[15:0] R:G:B 5:6:5`).
 #[inline(always)]
 const fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
@@ -1683,6 +1685,90 @@ pub fn blit_1bpp_glyph_rgb565(
     }
 }
 
+/// Measures the `(width_px, height_px)` bounding box of `text` rendered with [`FONT_8X8_ASCII`] at
+/// integer scale `scale` (supporting multi-line `\n` strings; `\r` is ignored).
+///
+/// Returns `(0, 0)` when `text` is empty or `scale == 0`. Pure `const fn`, zero allocation.
+pub const fn measure_text_px(text: &str, scale: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || scale == 0 {
+        return (0, 0);
+    }
+    let mut max_cols = 0usize;
+    let mut cur_cols = 0usize;
+    let mut lines = 1usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            if cur_cols > max_cols {
+                max_cols = cur_cols;
+            }
+            cur_cols = 0;
+            lines += 1;
+        } else if b != b'\r' && (b & 0xC0) != 0x80 {
+            cur_cols += 1;
+        }
+        i += 1;
+    }
+    if cur_cols > max_cols {
+        max_cols = cur_cols;
+    }
+    let cell = 8usize.saturating_mul(scale);
+    (max_cols.saturating_mul(cell), lines.saturating_mul(cell))
+}
+
+/// Draws ASCII/UTF-8 text into an `RGB565` framebuffer (`fb_width × fb_height`, stride `stride`
+/// bytes) at `(x, y)` using the built-in 768-byte [`FONT_8X8_ASCII`] bitmap font and
+/// [`blit_1bpp_glyph_rgb565`] (`scale = 1, 2, 3, 4` fast paths; opaque `Some(bg)` or transparent
+/// `None`).
+///
+/// Supports multi-line `\n` (ignoring `\r`), maps non-printable/non-ASCII characters to the `0x7F`
+/// box glyph, and stops early when clipped past `fb_width` or `fb_height`. Zero `unsafe`, zero
+/// allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    text: &str,
+    scale: usize,
+    fg: [u8; 2],
+    bg: Option<[u8; 2]>,
+) {
+    if text.is_empty() || scale == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    let cell = 8usize.saturating_mul(scale);
+    let mut cur_x = x;
+    let mut cur_y = y;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            cur_x = x;
+            cur_y = cur_y.saturating_add(cell);
+            if cur_y >= fb_height {
+                break;
+            }
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if cur_x < fb_width {
+            let code = if ch.is_ascii() { ch as u8 } else { 0x7F };
+            let glyph = glyph_8x8(code);
+            blit_1bpp_glyph_rgb565(
+                glyph, 8, 8, dst, stride, fb_width, fb_height, cur_x, cur_y, scale, fg, bg,
+            );
+            cur_x = cur_x.saturating_add(cell);
+        }
+    }
+}
+
 /// Cohen-Sutherland integer line clipping to `[0, fb_width - 1] × [0, fb_height - 1]`.
 /// Overflow-safe for all `i32` endpoints, zero floating point.
 fn clip_line_i32(
@@ -3132,6 +3218,67 @@ mod tests {
             f(&src, src_stride, b1, dst_stride, dst_w, 4..9);
             f(&src, src_stride, b2, dst_stride, dst_w, 9..dst_h);
             assert_eq!(split, full, "box2_rgb565 band be={is_be}");
+        }
+    }
+
+    #[test]
+    fn font_8x8_measure_and_draw_text_rgb565_match_glyph_oracle() {
+        // Table size is strictly 768 bytes (96 glyphs * 8 bytes).
+        assert_eq!(core::mem::size_of_val(&FONT_8X8_ASCII), 768);
+        // Space is blank; every printable non-space glyph 0x21..=0x7F has at least one lit pixel.
+        assert_eq!(*glyph_8x8(b' '), [0u8; 8]);
+        for ch in 0x21u8..=0x7Fu8 {
+            assert!(
+                glyph_8x8(ch).iter().any(|&row| row != 0),
+                "empty glyph for 0x{ch:02x}"
+            );
+        }
+        // Control & non-ASCII map to the 0x7F replacement box glyph.
+        assert_eq!(glyph_8x8(0x00), &FONT_8X8_ASCII[95]);
+        assert_eq!(glyph_8x8(0xFF), &FONT_8X8_ASCII[95]);
+
+        // measure_text_px
+        assert_eq!(measure_text_px("", 2), (0, 0));
+        assert_eq!(measure_text_px("FPS: 60", 0), (0, 0));
+        assert_eq!(measure_text_px("FPS: 60", 1), (56, 8));
+        assert_eq!(measure_text_px("FPS: 60", 2), (112, 16));
+        assert_eq!(measure_text_px("FPS: 60\r\nHEAP: 98%", 2), (144, 32));
+        // Multi-byte UTF-8 counts as 1 glyph cell (rendered as replacement box).
+        assert_eq!(measure_text_px("AµB", 1), (24, 8));
+
+        // draw_text_rgb565 matches per-glyph blit_1bpp_glyph_rgb565 across scales, multiline, and clipping.
+        let fg = rgb565_le(255, 255, 255);
+        let bg = rgb565_le(0, 32, 64);
+        let (fb_w, fb_h, stride) = (100usize, 50usize, 208usize);
+        let sample = "FPS:60\r\nOK µ!";
+
+        for scale in [1usize, 2, 3, 4] {
+            for bg_opt in [Some(bg), None] {
+                let mut got = vec![0x22; stride * fb_h];
+                let mut want = got.clone();
+                draw_text_rgb565(
+                    &mut got, stride, fb_w, fb_h, 4, 3, sample, scale, fg, bg_opt,
+                );
+                let cell = 8 * scale;
+                let mut cx = 4usize;
+                let mut cy = 3usize;
+                for ch in sample.chars() {
+                    if ch == '\n' {
+                        cx = 4;
+                        cy += cell;
+                        continue;
+                    }
+                    if ch == '\r' {
+                        continue;
+                    }
+                    let g = glyph_8x8(if ch.is_ascii() { ch as u8 } else { 0x7F });
+                    blit_1bpp_glyph_rgb565(
+                        g, 8, 8, &mut want, stride, fb_w, fb_h, cx, cy, scale, fg, bg_opt,
+                    );
+                    cx += cell;
+                }
+                assert_eq!(got, want, "draw_text scale={scale} bg={bg_opt:?}");
+            }
         }
     }
 }
