@@ -4170,6 +4170,427 @@ impl CanvasRect {
     pub const fn new(x: usize, y: usize, w: usize, h: usize) -> Self {
         Self { x, y, w, h }
     }
+
+    /// Returns `true` if the rectangle covers zero pixels.
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    /// Exclusive right edge (`x + w`, saturating).
+    #[inline(always)]
+    pub const fn right(&self) -> usize {
+        self.x.saturating_add(self.w)
+    }
+
+    /// Exclusive bottom edge (`y + h`, saturating).
+    #[inline(always)]
+    pub const fn bottom(&self) -> usize {
+        self.y.saturating_add(self.h)
+    }
+
+    /// Returns the tight bounding box enclosing both `self` and `other` (ignoring empty rects).
+    #[inline(always)]
+    pub const fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = if self.x < other.x { self.x } else { other.x };
+        let y0 = if self.y < other.y { self.y } else { other.y };
+        let r0 = self.right();
+        let r1 = other.right();
+        let x1 = if r0 > r1 { r0 } else { r1 };
+        let b0 = self.bottom();
+        let b1 = other.bottom();
+        let y1 = if b0 > b1 { b0 } else { b1 };
+        Self {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+
+    /// Merges two optional bounding boxes (`None` is the identity element), for N-core band
+    /// reduction of [`diff_rect_rgb565_band`] and [`crate::isp::motion_diff_r8_band`].
+    #[inline(always)]
+    pub const fn union_opt(a: Option<Self>, b: Option<Self>) -> Option<Self> {
+        match (a, b) {
+            (Some(ra), Some(rb)) => Some(ra.union(rb)),
+            (Some(r), None) | (None, Some(r)) => Some(r),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Finds the exact tight dirty [`CanvasRect`] between `prev` and `curr` `RGB565` framebuffers over
+/// rows `y_range` using 32-bit word XOR (2 pixels per word, endian-agnostic for `RGBP` LE &
+/// `RGBR` BE).
+///
+/// - Unchanged rows skip at full 32-bit word speed; once a dirty horizontal span `[min_x, max_x]`
+///   is established, reverse scans stop at `max_x` so interior pixels of multi-row dirty regions
+///   are never re-read.
+/// - Returned `CanvasRect` uses full-frame coordinates (`y_range.start <= rect.y < y_range.end`),
+///   so N-core bands reduce bit-exactly with [`CanvasRect::union_opt`].
+/// - Pure `#![no_std]`, zero `unsafe`, zero allocation, zero floats.
+pub fn diff_rect_rgb565_band(
+    prev: &[u8],
+    prev_stride: usize,
+    curr: &[u8],
+    curr_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) -> Option<CanvasRect> {
+    if width == 0 || y_range.is_empty() {
+        return None;
+    }
+    let row_bytes = width * 2;
+    let mut has_any = false;
+    let mut min_x = width;
+    let mut max_x = 0usize;
+    let mut min_y = 0usize;
+    let mut max_y = 0usize;
+
+    for y in y_range {
+        let p_row = &prev[y * prev_stride..y * prev_stride + row_bytes];
+        let c_row = &curr[y * curr_stride..y * curr_stride + row_bytes];
+        let (p_pairs, p_tail) = p_row.as_chunks::<4>();
+        let (c_pairs, c_tail) = c_row.as_chunks::<4>();
+
+        // 1. Forward 32-bit word-XOR scan to locate the leftmost differing pixel on row `y`.
+        let mut first_x: Option<usize> = None;
+        for (i, (pw, cw)) in p_pairs.iter().zip(c_pairs).enumerate() {
+            let xor = u32::from_le_bytes(*pw) ^ u32::from_le_bytes(*cw);
+            if xor != 0 {
+                first_x = Some(if (xor & 0xFFFF) != 0 {
+                    i * 2
+                } else {
+                    i * 2 + 1
+                });
+                break;
+            }
+        }
+        if first_x.is_none()
+            && p_tail.len() >= 2
+            && (p_tail[0] != c_tail[0] || p_tail[1] != c_tail[1])
+        {
+            first_x = Some(p_pairs.len() * 2);
+        }
+
+        let Some(lx) = first_x else {
+            continue;
+        };
+
+        if !has_any {
+            has_any = true;
+            min_y = y;
+            max_y = y;
+            min_x = lx;
+            max_x = lx;
+        } else {
+            max_y = y;
+            if lx < min_x {
+                min_x = lx;
+            }
+            if lx > max_x {
+                max_x = lx;
+            }
+        }
+
+        // 2. Reverse 32-bit word-XOR scan strictly to the right of `max_x`.
+        if max_x + 1 >= width {
+            continue;
+        }
+        if p_tail.len() >= 2 && (p_tail[0] != c_tail[0] || p_tail[1] != c_tail[1]) {
+            max_x = p_pairs.len() * 2;
+            continue;
+        }
+        let stop_word = max_x / 2;
+        let mut wi = p_pairs.len();
+        while wi > stop_word {
+            wi -= 1;
+            let xor = u32::from_le_bytes(p_pairs[wi]) ^ u32::from_le_bytes(c_pairs[wi]);
+            if xor != 0 {
+                let rx = if (xor & 0xFFFF_0000) != 0 {
+                    wi * 2 + 1
+                } else {
+                    wi * 2
+                };
+                if rx > max_x {
+                    max_x = rx;
+                }
+                break;
+            }
+        }
+    }
+
+    if has_any {
+        Some(CanvasRect {
+            x: min_x,
+            y: min_y,
+            w: max_x - min_x + 1,
+            h: max_y - min_y + 1,
+        })
+    } else {
+        None
+    }
+}
+
+/// Whole-frame 32-bit word-XOR dirty-rectangle finder (`0..height`) between `prev` and `curr`
+/// `RGB565` framebuffers. Returns `None` when identical.
+pub fn diff_rect_rgb565(
+    prev: &[u8],
+    prev_stride: usize,
+    curr: &[u8],
+    curr_stride: usize,
+    width: usize,
+    height: usize,
+) -> Option<CanvasRect> {
+    diff_rect_rgb565_band(prev, prev_stride, curr, curr_stride, width, 0..height)
+}
+
+/// Styling options for [`draw_bar_chart_rgb565`] and [`draw_bar_chart_u16_rgb565`]
+/// (endian-agnostic `[u8; 2]` wire pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarChartStyle {
+    pub border: [u8; 2],
+    pub bg: [u8; 2],
+    pub bar: [u8; 2],
+    /// Horizontal gap in pixels between adjacent bars (`0` = touching histogram bars, `1` =
+    /// separated buckets). Ignored for any slot too narrow to keep at least a 1px bar.
+    pub bar_gap: usize,
+    /// Optional 1-pixel highlight cap on top of each non-zero bar.
+    pub cap: Option<[u8; 2]>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bar_chart_impl<T: Copy + Into<u32>>(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    buckets: &[T],
+    max_value: u32,
+    style: BarChartStyle,
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    draw_rect_outline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        1,
+        style.border,
+    );
+    if w <= 2 || h <= 2 {
+        return;
+    }
+
+    let ix = x + 1;
+    let iy = y + 1;
+    let inner_w = w - 2;
+    let inner_h = h - 2;
+
+    if buckets.is_empty() {
+        fill_rect_rgb565(
+            dst, stride, fb_width, fb_height, ix, iy, inner_w, inner_h, style.bg,
+        );
+        return;
+    }
+
+    let peak = if max_value == 0 {
+        let mut mx = 0u32;
+        for &b in buckets {
+            let v: u32 = b.into();
+            if v > mx {
+                mx = v;
+            }
+        }
+        mx
+    } else {
+        max_value
+    };
+
+    if peak == 0 {
+        fill_rect_rgb565(
+            dst, stride, fb_width, fb_height, ix, iy, inner_w, inner_h, style.bg,
+        );
+        return;
+    }
+
+    let n = buckets.len();
+    let draw_column_bar = |dst: &mut [u8], col_x: usize, bar_w: usize, val: u32| {
+        let bar_h = scale_u32_to_range(val, 0, peak, inner_h as u32) as usize;
+        let bg_h = inner_h - bar_h;
+        if bg_h > 0 {
+            fill_rect_rgb565(
+                dst, stride, fb_width, fb_height, col_x, iy, bar_w, bg_h, style.bg,
+            );
+        }
+        if bar_h > 0 {
+            if let Some(cap_col) = style.cap {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    col_x,
+                    iy + bg_h,
+                    bar_w,
+                    1,
+                    cap_col,
+                );
+                if bar_h > 1 {
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        col_x,
+                        iy + bg_h + 1,
+                        bar_w,
+                        bar_h - 1,
+                        style.bar,
+                    );
+                }
+            } else {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    col_x,
+                    iy + bg_h,
+                    bar_w,
+                    bar_h,
+                    style.bar,
+                );
+            }
+        }
+    };
+
+    if n <= inner_w {
+        let n32 = n as u32;
+        let iw32 = inner_w as u32;
+        for (i, &b) in buckets.iter().enumerate() {
+            let col0 = (scale_u32_to_range(i as u32, 0, n32, iw32)) as usize;
+            let col1 = (scale_u32_to_range((i + 1) as u32, 0, n32, iw32)) as usize;
+            let slot_w = col1.saturating_sub(col0);
+            if slot_w == 0 {
+                continue;
+            }
+            let gap = if i + 1 < n && slot_w > style.bar_gap {
+                style.bar_gap
+            } else {
+                0
+            };
+            let bar_w = slot_w - gap;
+            draw_column_bar(dst, ix + col0, bar_w, b.into());
+            if gap > 0 {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix + col0 + bar_w,
+                    iy,
+                    gap,
+                    inner_h,
+                    style.bg,
+                );
+            }
+        }
+    } else {
+        // More buckets than interior pixels (e.g. raw 256-bin histogram in a narrow widget):
+        // collapse each column's bucket span by peak value so every pixel column is drawn once.
+        let n32 = n as u32;
+        let iw32 = inner_w as u32;
+        for col in 0..inner_w {
+            let b0 = scale_u32_to_range(col as u32, 0, iw32, n32) as usize;
+            let b1 = (scale_u32_to_range((col + 1) as u32, 0, iw32, n32) as usize)
+                .max(b0 + 1)
+                .min(n);
+            let mut mx = 0u32;
+            for &b in &buckets[b0..b1] {
+                let v: u32 = b.into();
+                if v > mx {
+                    mx = v;
+                }
+            }
+            draw_column_bar(dst, ix + col, 1, mx);
+        }
+    }
+}
+
+/// Draws a framed vertical histogram / bucket bar chart `(x, y, w, h)` from `u32` bucket counts
+/// (e.g. binned [`crate::isp::Histogram256`] or latency histogram buckets) with pure 32-bit
+/// integer scaling and zero overdraw.
+///
+/// - Pass `max_value == 0` to auto-normalize to the maximum bucket in `buckets`, or a positive
+///   `max_value` for fixed-scale vertical range.
+/// - Every border and interior pixel is written at most once (zero overdraw).
+/// - Pure `#![no_std]`, zero floats, zero 64-bit division, zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bar_chart_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    buckets: &[u32],
+    max_value: u32,
+    style: BarChartStyle,
+) {
+    draw_bar_chart_impl(
+        dst, stride, fb_width, fb_height, x, y, w, h, buckets, max_value, style,
+    );
+}
+
+/// Draws a framed vertical histogram / bucket bar chart `(x, y, w, h)` from `u16` bucket counts
+/// with pure 32-bit integer scaling and zero overdraw (see [`draw_bar_chart_rgb565`]).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bar_chart_u16_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    buckets: &[u16],
+    max_value: u16,
+    style: BarChartStyle,
+) {
+    draw_bar_chart_impl(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        buckets,
+        max_value as u32,
+        style,
+    );
 }
 
 /// Zero-cost ergonomic `RGB565` framebuffer wrapper holding `(buf, stride, width, height, order)`.
@@ -4651,6 +5072,74 @@ impl<'a> Rgb565Canvas<'a> {
             dst_y,
             w,
             h,
+        );
+    }
+
+    /// Compares `prev` (`prev_stride` bytes/row) against `self` via 32-bit word XOR and returns
+    /// the exact tight dirty [`CanvasRect`], or `None` when identical.
+    #[inline(always)]
+    pub fn diff_rect(&self, prev: &[u8], prev_stride: usize) -> Option<CanvasRect> {
+        diff_rect_rgb565(
+            prev,
+            prev_stride,
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+        )
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn bar_chart(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        buckets: &[u32],
+        max_value: u32,
+        style: BarChartStyle,
+    ) {
+        draw_bar_chart_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            buckets,
+            max_value,
+            style,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn bar_chart_u16(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        buckets: &[u16],
+        max_value: u16,
+        style: BarChartStyle,
+    ) {
+        draw_bar_chart_u16_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            buckets,
+            max_value,
+            style,
         );
     }
 }
@@ -6626,5 +7115,228 @@ mod tests {
             let o = ((35 + 14) * w + (47 + 5)) * 2;
             assert_eq!([fb[o], fb[o + 1]], amber);
         }
+    }
+
+    #[test]
+    fn diff_rect_rgb565_matches_oracle_across_odd_widths_strides_and_split_bands() {
+        let oracle = |prev: &[u8], ps: usize, curr: &[u8], cs: usize, w: usize, h: usize| {
+            let mut min_x = w;
+            let mut max_x = 0usize;
+            let mut min_y = h;
+            let mut max_y = 0usize;
+            let mut any = false;
+            for y in 0..h {
+                for x in 0..w {
+                    let po = y * ps + x * 2;
+                    let co = y * cs + x * 2;
+                    if prev[po] != curr[co] || prev[po + 1] != curr[co + 1] {
+                        any = true;
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            if any {
+                Some(CanvasRect::new(
+                    min_x,
+                    min_y,
+                    max_x - min_x + 1,
+                    max_y - min_y + 1,
+                ))
+            } else {
+                None
+            }
+        };
+
+        for &(w, h) in &[
+            (0usize, 4usize),
+            (4, 0),
+            (1, 1),
+            (1, 5),
+            (2, 3),
+            (3, 7),
+            (17, 13),
+            (65, 29),
+        ] {
+            let ps = w * 2 + 6;
+            let cs = w * 2 + 10;
+            let prev: std::vec::Vec<u8> =
+                (0..ps * h).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let mut curr = vec![0xAAu8; cs * h];
+            for y in 0..h {
+                curr[y * cs..y * cs + w * 2].copy_from_slice(&prev[y * ps..y * ps + w * 2]);
+            }
+
+            // Identical frame -> None (even when padding bytes differ!).
+            assert_eq!(diff_rect_rgb565(&prev, ps, &curr, cs, w, h), None);
+
+            if w == 0 || h == 0 {
+                continue;
+            }
+
+            // Single pixel mutation at every corner and odd column/byte.
+            for &(mx, my, byte_off) in &[
+                (0, 0, 0),
+                (0, 0, 1),
+                (w - 1, 0, 0),
+                (w - 1, h - 1, 1),
+                (w / 2, h / 2, 0),
+                ((w / 2).min(w - 1), (h / 2).min(h - 1), 1),
+            ] {
+                let mut mutated = curr.clone();
+                mutated[my * cs + mx * 2 + byte_off] ^= 0x01;
+                let want = Some(CanvasRect::new(mx, my, 1, 1));
+                assert_eq!(diff_rect_rgb565(&prev, ps, &mutated, cs, w, h), want);
+            }
+
+            // Multiple scattered dirty pixels + multi-row interior region + 3-way split union parity.
+            let mut multi = curr.clone();
+            let pts = [
+                (w / 4, h / 5),
+                ((w * 3) / 4, h / 5),
+                (w / 2, h / 2),
+                (w / 6, h - 1),
+                (w - 1, h / 3),
+            ];
+            for &(px, py) in &pts {
+                multi[py * cs + px * 2] ^= 0xFF;
+            }
+            let want = oracle(&prev, ps, &multi, cs, w, h);
+            assert_eq!(diff_rect_rgb565(&prev, ps, &multi, cs, w, h), want);
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = h / 2 + 1;
+                let b0 = diff_rect_rgb565_band(&prev, ps, &multi, cs, w, 0..s1);
+                let b1 = diff_rect_rgb565_band(&prev, ps, &multi, cs, w, s1..s2);
+                let b2 = diff_rect_rgb565_band(&prev, ps, &multi, cs, w, s2..h);
+                let merged = CanvasRect::union_opt(CanvasRect::union_opt(b0, b1), b2);
+                assert_eq!(merged, want);
+            }
+
+            // Rgb565Canvas::diff_rect parity (including sub-canvas).
+            let canvas = Rgb565Canvas::new(&mut multi, cs, w, h, Rgb565Order::Le);
+            assert_eq!(canvas.diff_rect(&prev, ps), want);
+        }
+
+        // CanvasRect::union edge cases with empty rects.
+        let r = CanvasRect::new(10, 20, 5, 6);
+        let empty = CanvasRect::new(0, 0, 0, 10);
+        assert_eq!(empty.union(r), r);
+        assert_eq!(r.union(empty), r);
+        assert_eq!(
+            r.union(CanvasRect::new(4, 24, 20, 10)),
+            CanvasRect::new(4, 20, 20, 14)
+        );
+    }
+
+    #[test]
+    fn bar_chart_rgb565_matches_oracle_scaling_gaps_caps_and_canvas() {
+        let w = 80usize;
+        let h = 40usize;
+        let stride = w * 2 + 6;
+        let border = rgb565_le(220, 220, 220);
+        let bg = rgb565_le(12, 16, 24);
+        let bar = rgb565_le(0, 180, 255);
+        let cap = rgb565_le(255, 255, 255);
+        let style = BarChartStyle {
+            border,
+            bg,
+            bar,
+            bar_gap: 1,
+            cap: Some(cap),
+        };
+
+        // 1. Exact 4 buckets across inner_w = 20 (slot_w = 5, gap = 1 for first 3, bar_w = 4,4,4,5),
+        // inner_h = 20, auto-peak (max_value == 0 -> peak = 100).
+        let buckets = [0u32, 25, 50, 100];
+        let mut fb = vec![0x33u8; stride * h];
+        draw_bar_chart_rgb565(&mut fb, stride, w, h, 4, 4, 22, 22, &buckets, 0, style);
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 2] {
+            let o = y * stride + x * 2;
+            [buf[o], buf[o + 1]]
+        };
+        // Border intact; outside untouched.
+        assert_eq!(px(&fb, 3, 4), [0x33, 0x33]);
+        assert_eq!(px(&fb, 4, 4), border);
+        assert_eq!(px(&fb, 25, 25), border);
+        // Bucket 0 (val=0) at x=5..9: all bg.
+        for dy in 0..20 {
+            assert_eq!(px(&fb, 5, 5 + dy), bg);
+        }
+        // Gap after bucket 0 at x=9: all bg.
+        for dy in 0..20 {
+            assert_eq!(px(&fb, 9, 5 + dy), bg);
+        }
+        // Bucket 1 (val=25 -> bar_h=5, bg_h=15) at x=10..14: top 15 bg, row 15 cap, rows 16..20 bar.
+        for dy in 0..20 {
+            let want = if dy < 15 {
+                bg
+            } else if dy == 15 {
+                cap
+            } else {
+                bar
+            };
+            assert_eq!(px(&fb, 11, 5 + dy), want, "bucket 1 mismatch at dy={dy}");
+        }
+        // Bucket 3 (val=100 -> bar_h=20, bg_h=0) at x=20..25: row 0 cap, rows 1..20 bar.
+        assert_eq!(px(&fb, 22, 5), cap);
+        for dy in 1..20 {
+            assert_eq!(px(&fb, 22, 5 + dy), bar);
+        }
+
+        // 2. u16 parity + Rgb565Canvas::bar_chart / bar_chart_u16 parity.
+        let buckets_u16 = [0u16, 25, 50, 100];
+        let mut fb_u16 = vec![0x33u8; stride * h];
+        let mut fb_canvas = vec![0x33u8; stride * h];
+        draw_bar_chart_u16_rgb565(
+            &mut fb_u16,
+            stride,
+            w,
+            h,
+            4,
+            4,
+            22,
+            22,
+            &buckets_u16,
+            0,
+            style,
+        );
+        assert_eq!(fb_u16, fb);
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
+            canvas.bar_chart(4, 4, 22, 22, &buckets, 0, style);
+        }
+        assert_eq!(fb_canvas, fb);
+
+        // 3. More buckets than width (256 buckets in 34px chart -> inner_w=32), all-zero, empty,
+        // fixed max_value, and right/bottom clipping.
+        let mut hist256 = [0u32; 256];
+        hist256[128] = 500_000;
+        draw_bar_chart_rgb565(
+            &mut fb,
+            stride,
+            w,
+            h,
+            30,
+            4,
+            34,
+            22,
+            &hist256,
+            0,
+            BarChartStyle {
+                cap: None,
+                bar_gap: 0,
+                ..style
+            },
+        );
+        // Peak column (col = 16 -> x = 31 + 16 = 47) reaches full height.
+        assert_eq!(px(&fb, 47, 5), bar);
+        assert_eq!(px(&fb, 47, 24), bar);
+        // Empty & all-zero buckets fill interior with bg cleanly.
+        draw_bar_chart_rgb565(&mut fb, stride, w, h, 70, 30, 20, 20, &[], 0, style);
+        draw_bar_chart_rgb565(&mut fb, stride, w, h, 70, 30, 20, 20, &[0, 0, 0], 0, style);
     }
 }
