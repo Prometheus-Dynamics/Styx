@@ -1595,6 +1595,68 @@ pub fn bayer8_crop_rgb565_be_wb_band(
     );
 }
 
+/// Row-band helper: even-aligned ROI crop directly from a larger `src_width × src_height` RAW8
+/// Bayer frame into full-resolution `R8` luma (CFA-invariant across all four `CfaOrder`s), over
+/// ROI-local output rows `y_range` (`0..roi_height`).
+///
+/// Aligns `(crop_x, crop_y)` down to even CFA coordinates (`x0 = crop_x & !1`, `y0 = crop_y & !1`)
+/// and uses real right/bottom source neighbors whenever available, so output is bit-identical to
+/// cropping a full-frame [`bayer8_full_luma_band`] demosaic without touching unused borders (ideal
+/// for cropping an AprilTag/ArUco or CV ROI directly from a 720p/1080p CSI frame).
+///
+/// Exact N-core band split parity, zero floats, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_crop_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    crop_x: usize,
+    crop_y: usize,
+    roi_width: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    let x0 = crop_x & !1;
+    let y0 = crop_y & !1;
+    let eff_w = roi_width.min(src_width.saturating_sub(x0));
+    let max_roi_h = src_height.saturating_sub(y0);
+    assert!(
+        y_range.end <= max_roi_h,
+        "y_range end {} exceeds cropped ROI height {}",
+        y_range.end,
+        max_roi_h
+    );
+    if y_range.is_empty() || eff_w == 0 || src_height == 0 {
+        return;
+    }
+    let has_right_neighbor = x0 + eff_w < src_width;
+    let start = y_range.start;
+    for ry in y_range {
+        let sy = y0 + ry;
+        let (sy0, sy1) = if sy + 1 < src_height {
+            (sy, sy + 1)
+        } else if src_height >= 2 {
+            (src_height - 2, src_height - 1)
+        } else {
+            (0, 0)
+        };
+        let top = &src[sy0 * src_stride + x0..];
+        let bot = &src[sy1 * src_stride + x0..];
+        let out = &mut dst_band[(ry - start) * dst_stride..];
+        bayer8_full_luma_row(top, bot, out, eff_w);
+        // When the ROI sits strictly left of the full frame's right edge, demosaic the rightmost
+        // ROI column with its real neighbor `top[eff_w]`/`bot[eff_w]` so interior ROI crops match
+        // full-frame `bayer8_full_luma_band` bit-for-bit.
+        if has_right_neighbor {
+            let last = eff_w - 1;
+            let sum = top[last] as u16 + top[eff_w] as u16 + bot[last] as u16 + bot[eff_w] as u16;
+            out[last] = ((sum + 2) >> 2) as u8;
+        }
+    }
+}
+
 /// Fused 2×2 quad luma + RGB565 for two adjacent quads in `t = [t0, t1, t2, t3]` and
 /// `b = [b0, b1, b2, b3]`, sharing byte-lane splits and green-channel sums.
 ///
@@ -5010,6 +5072,74 @@ mod tests {
                 }
                 assert_eq!(got_q, oracle_q, "quarter mismatch {raw_w}x{raw_h}");
                 assert_eq!(got_q, split_q, "quarter split mismatch {raw_w}x{raw_h}");
+            }
+        }
+    }
+
+    #[test]
+    fn bayer8_crop_r8_band_matches_full_frame_crop_and_splits() {
+        let (fw, fh) = (36usize, 26usize);
+        let raw_s = fw + 5;
+        let full_s = fw + 3;
+        let mut raw = vec![0u8; raw_s * fh];
+        for y in 0..fh {
+            for x in 0..fw {
+                raw[y * raw_s + x] = ((x * 41 + y * 67 + (x ^ y) * 19) & 255) as u8;
+            }
+        }
+
+        let mut full = vec![0xA5u8; full_s * fh];
+        bayer8_full_luma_band(&raw, raw_s, &mut full, full_s, fw, fh, 0..fh);
+
+        for &(cx, cy, rw, rh) in &[
+            (0usize, 0usize, 17usize, 13usize), // top-left interior
+            (7, 5, 19, 11),                     // odd crop coords (aligned down to 6, 4)
+            (18, 12, 18, 14),                   // hits right & bottom frame borders
+            (4, 2, 1, 9),                       // 1-px wide interior strip
+            (34, 24, 2, 2),                     // bottom-right 2x2 corner
+        ] {
+            let x0 = cx & !1;
+            let y0 = cy & !1;
+            let roi_s = rw + 4;
+            let mut crop = vec![0x5Au8; roi_s * rh];
+            let mut split = vec![0x5Au8; roi_s * rh];
+
+            bayer8_crop_r8_band(&raw, raw_s, fw, fh, cx, cy, rw, &mut crop, roi_s, 0..rh);
+            let mid = rh / 2;
+            for r in [0..mid, mid..rh] {
+                if !r.is_empty() {
+                    let off = r.start * roi_s;
+                    bayer8_crop_r8_band(
+                        &raw,
+                        raw_s,
+                        fw,
+                        fh,
+                        cx,
+                        cy,
+                        rw,
+                        &mut split[off..],
+                        roi_s,
+                        r,
+                    );
+                }
+            }
+            assert_eq!(
+                crop, split,
+                "bayer8_crop_r8 split mismatch ({cx},{cy},{rw},{rh})"
+            );
+
+            for ry in 0..rh {
+                let sy = y0 + ry;
+                assert_eq!(
+                    &crop[ry * roi_s..ry * roi_s + rw],
+                    &full[sy * full_s + x0..sy * full_s + x0 + rw],
+                    "bayer8_crop_r8 mismatch ({cx},{cy},{rw},{rh}) ry={ry}"
+                );
+                assert!(
+                    crop[ry * roi_s + rw..(ry + 1) * roi_s]
+                        .iter()
+                        .all(|&b| b == 0x5A)
+                );
             }
         }
     }

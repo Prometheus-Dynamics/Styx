@@ -11335,6 +11335,705 @@ pub fn draw_scatter_plot_rgb565(
     }
 }
 
+/// Q18 reciprocal table (`round(2^18 / n)` for `n = 1..=16`) so 4×4 BTC cluster means compile to
+/// a single 32-bit multiply + shift with zero hardware division.
+const BTC_RECIP_Q18: [u32; 17] = [
+    0, 262_144, // / 1
+    131_072, // / 2
+    87_381,  // round(262144 / 3)
+    65_536,  // / 4
+    52_429,  // round(262144 / 5)
+    43_691,  // round(262144 / 6)
+    37_449,  // round(262144 / 7)
+    32_768,  // / 8
+    29_127,  // round(262144 / 9)
+    26_214,  // round(262144 / 10)
+    23_831,  // round(262144 / 11)
+    21_845,  // round(262144 / 12)
+    20_165,  // round(262144 / 13)
+    18_725,  // round(262144 / 14)
+    17_476,  // round(262144 / 15)
+    16_384,  // / 16
+];
+
+/// Expands a 4-bit row bitmask (`0..16`) into 4 little-endian byte masks (`0x00` or `0xFF`) for
+/// branchless 32-bit SWAR BTC decoding (64 B `.rodata`).
+const BTC_NIBBLE_MASK: [u32; 16] = [
+    0x0000_0000,
+    0x0000_00FF,
+    0x0000_FF00,
+    0x0000_FFFF,
+    0x00FF_0000,
+    0x00FF_00FF,
+    0x00FF_FF00,
+    0x00FF_FFFF,
+    0xFF00_0000,
+    0xFF00_00FF,
+    0xFF00_FF00,
+    0xFF00_FFFF,
+    0xFFFF_0000,
+    0xFFFF_00FF,
+    0xFFFF_FF00,
+    0xFFFF_FFFF,
+];
+
+#[inline(always)]
+const fn btc_mean_u8(sum: u32, count: u32) -> u8 {
+    ((sum * BTC_RECIP_Q18[count as usize] + (1 << 17)) >> 18) as u8
+}
+
+/// Decoded header of one 4-byte 4×4 Block Truncation Coding (`Btc4x4`) block:
+/// `lo: u8`, `hi: u8`, and 16-bit little-endian pixel selector `mask: u16` (bit `r * 4 + c`
+/// selects `hi` when `1` and `lo` when `0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Btc4x4Block {
+    pub lo: u8,
+    pub hi: u8,
+    pub mask: u16,
+}
+
+impl Btc4x4Block {
+    #[inline(always)]
+    pub const fn to_bytes(self) -> [u8; 4] {
+        let mb = self.mask.to_le_bytes();
+        [self.lo, self.hi, mb[0], mb[1]]
+    }
+
+    #[inline(always)]
+    pub const fn from_bytes(bytes: [u8; 4]) -> Self {
+        Self {
+            lo: bytes[0],
+            hi: bytes[1],
+            mask: u16::from_le_bytes([bytes[2], bytes[3]]),
+        }
+    }
+}
+
+/// Edge-preserving 4× compression (2 bpp) `R8` 4×4 Block Truncation Codec (`[lo, hi, mask_le]`).
+///
+/// Each 4×4 block of 16 luma bytes encodes to exactly 4 bytes (e.g. `320×240` → `19.2 KB`,
+/// `640×480` → `76.8 KB`), preserving sharp binary/two-tone edges losslessly (ideal for fiducial
+/// tag / marker detection and high-FPS low-bandwidth streaming). Pure `#![no_std]`, zero division,
+/// zero floats, zero allocation, zero `unsafe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Btc4x4;
+
+impl Btc4x4 {
+    /// Fixed encoded size of one 4×4 block in bytes (2 bits per pixel = 4× compression).
+    pub const BYTES_PER_BLOCK: usize = 4;
+
+    /// Number of 4×4 block columns for an image of width `width` pixels.
+    #[inline(always)]
+    pub const fn blocks_x(width: usize) -> usize {
+        width.div_ceil(4)
+    }
+
+    /// Number of 4×4 block rows for an image of height `height` pixels.
+    #[inline(always)]
+    pub const fn blocks_y(height: usize) -> usize {
+        height.div_ceil(4)
+    }
+
+    /// Encoded byte stride for one row of 4×4 blocks (`blocks_x(width) * 4`).
+    #[inline(always)]
+    pub const fn row_bytes(width: usize) -> usize {
+        Self::blocks_x(width) * Self::BYTES_PER_BLOCK
+    }
+
+    /// Total encoded byte size for a `width × height` `R8` frame.
+    #[inline(always)]
+    pub const fn encoded_size(width: usize, height: usize) -> usize {
+        Self::row_bytes(width) * Self::blocks_y(height)
+    }
+
+    #[inline(always)]
+    const fn encode_words(w0: u32, w1: u32, w2: u32, w3: u32) -> [u8; 4] {
+        const MASK: u32 = 0x00FF_00FF;
+        let se = (w0 & MASK) + (w1 & MASK) + (w2 & MASK) + (w3 & MASK);
+        let so = ((w0 >> 8) & MASK) + ((w1 >> 8) & MASK) + ((w2 >> 8) & MASK) + ((w3 >> 8) & MASK);
+        let sum16 = (se & 0xFFFF) + (se >> 16) + (so & 0xFFFF) + (so >> 16);
+        let mean = ((sum16 + 8) >> 4) as u8;
+
+        let mut mask = 0u32;
+        let mut sum_hi = 0u32;
+        let mut cnt_hi = 0u32;
+
+        let words = [w0, w1, w2, w3];
+        let mut r = 0usize;
+        while r < 4 {
+            let w = words[r];
+            let base = r * 4;
+            let p0 = (w & 0xFF) as u8;
+            let p1 = ((w >> 8) & 0xFF) as u8;
+            let p2 = ((w >> 16) & 0xFF) as u8;
+            let p3 = (w >> 24) as u8;
+            if p0 >= mean {
+                mask |= 1 << base;
+                sum_hi += p0 as u32;
+                cnt_hi += 1;
+            }
+            if p1 >= mean {
+                mask |= 1 << (base + 1);
+                sum_hi += p1 as u32;
+                cnt_hi += 1;
+            }
+            if p2 >= mean {
+                mask |= 1 << (base + 2);
+                sum_hi += p2 as u32;
+                cnt_hi += 1;
+            }
+            if p3 >= mean {
+                mask |= 1 << (base + 3);
+                sum_hi += p3 as u32;
+                cnt_hi += 1;
+            }
+            r += 1;
+        }
+
+        let (lo, hi, mask_u16) = if cnt_hi == 0 || cnt_hi == 16 {
+            (mean, mean, 0u16)
+        } else {
+            let cnt_lo = 16 - cnt_hi;
+            let sum_lo = sum16 - sum_hi;
+            (
+                btc_mean_u8(sum_lo, cnt_lo),
+                btc_mean_u8(sum_hi, cnt_hi),
+                mask as u16,
+            )
+        };
+        let mb = mask_u16.to_le_bytes();
+        [lo, hi, mb[0], mb[1]]
+    }
+
+    /// Encodes a single row-major 4×4 `R8` pixel block (`16` bytes) into `4` `Btc4x4` bytes.
+    #[inline(always)]
+    pub const fn encode_block(pixels: &[u8; 16]) -> [u8; 4] {
+        let w0 = u32::from_le_bytes([pixels[0], pixels[1], pixels[2], pixels[3]]);
+        let w1 = u32::from_le_bytes([pixels[4], pixels[5], pixels[6], pixels[7]]);
+        let w2 = u32::from_le_bytes([pixels[8], pixels[9], pixels[10], pixels[11]]);
+        let w3 = u32::from_le_bytes([pixels[12], pixels[13], pixels[14], pixels[15]]);
+        Self::encode_words(w0, w1, w2, w3)
+    }
+
+    /// Decodes a single 4-byte `Btc4x4` block into a row-major 4×4 `R8` pixel block (`16` bytes)
+    /// using branchless 32-bit SWAR nibble expansion.
+    #[inline(always)]
+    pub const fn decode_block(block: [u8; 4]) -> [u8; 16] {
+        let lo = block[0];
+        let hi = block[1];
+        let mask = u16::from_le_bytes([block[2], block[3]]) as usize;
+        let lo4 = (lo as u32).wrapping_mul(0x0101_0101);
+        let xor4 = ((lo ^ hi) as u32).wrapping_mul(0x0101_0101);
+
+        let r0 = (lo4 ^ (xor4 & BTC_NIBBLE_MASK[mask & 0xF])).to_le_bytes();
+        let r1 = (lo4 ^ (xor4 & BTC_NIBBLE_MASK[(mask >> 4) & 0xF])).to_le_bytes();
+        let r2 = (lo4 ^ (xor4 & BTC_NIBBLE_MASK[(mask >> 8) & 0xF])).to_le_bytes();
+        let r3 = (lo4 ^ (xor4 & BTC_NIBBLE_MASK[(mask >> 12) & 0xF])).to_le_bytes();
+        [
+            r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3],
+            r3[0], r3[1], r3[2], r3[3],
+        ]
+    }
+}
+
+/// Row-band helper: encodes an `R8` luma frame into 4-byte-per-4×4-block [`Btc4x4`] stream over
+/// block rows `block_y_range` (`0..Btc4x4::blocks_y(height)`), with exact N-core band split
+/// parity.
+///
+/// Partial right/bottom blocks when `width % 4 != 0` or `height % 4 != 0` clamp edge pixels to
+/// the last valid pixel in the frame. Zero division, zero floats, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_r8_btc4x4_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_block_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || block_y_range.is_empty() {
+        return;
+    }
+    let total_by = Btc4x4::blocks_y(height);
+    assert!(
+        block_y_range.end <= total_by,
+        "block_y_range end {} exceeds blocks_y {}",
+        block_y_range.end,
+        total_by
+    );
+    let full_bx = width / 4;
+    let rem_w = width & 3;
+    let max_y = height - 1;
+    let start_by = block_y_range.start;
+
+    for by in block_y_range {
+        let y0 = by * 4;
+        let r0 = &src[y0.min(max_y) * src_stride..y0.min(max_y) * src_stride + width];
+        let r1 = &src[(y0 + 1).min(max_y) * src_stride..(y0 + 1).min(max_y) * src_stride + width];
+        let r2 = &src[(y0 + 2).min(max_y) * src_stride..(y0 + 2).min(max_y) * src_stride + width];
+        let r3 = &src[(y0 + 3).min(max_y) * src_stride..(y0 + 3).min(max_y) * src_stride + width];
+        let out_row = &mut dst_band[(by - start_by) * dst_block_stride..];
+
+        let (c0, _) = r0[..full_bx * 4].as_chunks::<4>();
+        let (c1, _) = r1[..full_bx * 4].as_chunks::<4>();
+        let (c2, _) = r2[..full_bx * 4].as_chunks::<4>();
+        let (c3, _) = r3[..full_bx * 4].as_chunks::<4>();
+        let (dout, _) = out_row[..full_bx * 4].as_chunks_mut::<4>();
+
+        for ((((d, b0), b1), b2), b3) in dout.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
+            *d = Btc4x4::encode_words(
+                u32::from_le_bytes(*b0),
+                u32::from_le_bytes(*b1),
+                u32::from_le_bytes(*b2),
+                u32::from_le_bytes(*b3),
+            );
+        }
+
+        if rem_w != 0 {
+            let x0 = full_bx * 4;
+            let last_x = width - 1;
+            let load_clamped = |row: &[u8]| -> u32 {
+                u32::from_le_bytes([
+                    row[x0],
+                    row[(x0 + 1).min(last_x)],
+                    row[(x0 + 2).min(last_x)],
+                    row[(x0 + 3).min(last_x)],
+                ])
+            };
+            let blk = Btc4x4::encode_words(
+                load_clamped(r0),
+                load_clamped(r1),
+                load_clamped(r2),
+                load_clamped(r3),
+            );
+            let off = full_bx * 4;
+            out_row[off..off + 4].copy_from_slice(&blk);
+        }
+    }
+}
+
+/// Row-band helper: decodes a [`Btc4x4`] compressed block stream back into an `R8` luma frame
+/// over block rows `block_y_range` (`0..Btc4x4::blocks_y(height)`), writing pixel rows
+/// `(4 * block_y_range.start) .. (4 * block_y_range.end).min(height)` starting at row 0 of
+/// `dst_band`.
+///
+/// Uses branchless 32-bit SWAR 4-pixel row expansion for full interior blocks and exact clipping
+/// on partial right/bottom blocks. Exact N-core band split parity, zero division, zero floats,
+/// zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_r8_btc4x4_band(
+    src_blocks: &[u8],
+    src_block_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || block_y_range.is_empty() {
+        return;
+    }
+    let total_by = Btc4x4::blocks_y(height);
+    assert!(
+        block_y_range.end <= total_by,
+        "block_y_range end {} exceeds blocks_y {}",
+        block_y_range.end,
+        total_by
+    );
+    let full_bx = width / 4;
+    let rem_w = width & 3;
+    let start_y = block_y_range.start * 4;
+
+    for by in block_y_range {
+        let y0 = by * 4;
+        let local_y0 = y0 - start_y;
+        let rem_h = (height - y0).min(4);
+        let blk_row = &src_blocks[by * src_block_stride..];
+
+        if rem_h == 4 {
+            let (in_blks, _) = blk_row[..full_bx * 4].as_chunks::<4>();
+            let (d0_all, rest) = dst_band[local_y0 * dst_stride..].split_at_mut(dst_stride);
+            let (d1_all, rest) = rest.split_at_mut(dst_stride);
+            let (d2_all, d3_all) = rest.split_at_mut(dst_stride);
+
+            let (q0, _) = d0_all[..full_bx * 4].as_chunks_mut::<4>();
+            let (q1, _) = d1_all[..full_bx * 4].as_chunks_mut::<4>();
+            let (q2, _) = d2_all[..full_bx * 4].as_chunks_mut::<4>();
+            let (q3, _) = d3_all[..full_bx * 4].as_chunks_mut::<4>();
+
+            for ((((blk, o0), o1), o2), o3) in in_blks.iter().zip(q0).zip(q1).zip(q2).zip(q3) {
+                let lo = blk[0];
+                let hi = blk[1];
+                let mask = u16::from_le_bytes([blk[2], blk[3]]) as usize;
+                let lo4 = (lo as u32).wrapping_mul(0x0101_0101);
+                let xor4 = ((lo ^ hi) as u32).wrapping_mul(0x0101_0101);
+                *o0 = (lo4 ^ (xor4 & BTC_NIBBLE_MASK[mask & 0xF])).to_le_bytes();
+                *o1 = (lo4 ^ (xor4 & BTC_NIBBLE_MASK[(mask >> 4) & 0xF])).to_le_bytes();
+                *o2 = (lo4 ^ (xor4 & BTC_NIBBLE_MASK[(mask >> 8) & 0xF])).to_le_bytes();
+                *o3 = (lo4 ^ (xor4 & BTC_NIBBLE_MASK[(mask >> 12) & 0xF])).to_le_bytes();
+            }
+
+            if rem_w != 0 {
+                let off = full_bx * 4;
+                let px = Btc4x4::decode_block([
+                    blk_row[off],
+                    blk_row[off + 1],
+                    blk_row[off + 2],
+                    blk_row[off + 3],
+                ]);
+                d0_all[off..off + rem_w].copy_from_slice(&px[0..rem_w]);
+                d1_all[off..off + rem_w].copy_from_slice(&px[4..4 + rem_w]);
+                d2_all[off..off + rem_w].copy_from_slice(&px[8..8 + rem_w]);
+                d3_all[off..off + rem_w].copy_from_slice(&px[12..12 + rem_w]);
+            }
+        } else {
+            let total_bx = Btc4x4::blocks_x(width);
+            for bx in 0..total_bx {
+                let boff = bx * 4;
+                let px = Btc4x4::decode_block([
+                    blk_row[boff],
+                    blk_row[boff + 1],
+                    blk_row[boff + 2],
+                    blk_row[boff + 3],
+                ]);
+                let x0 = bx * 4;
+                let cw = (width - x0).min(4);
+                for r in 0..rem_h {
+                    let dst_off = (local_y0 + r) * dst_stride + x0;
+                    dst_band[dst_off..dst_off + cw].copy_from_slice(&px[r * 4..r * 4 + cw]);
+                }
+            }
+        }
+    }
+}
+
+/// Compact latency distribution summary for [`draw_latency_bars_rgb565`] and
+/// [`Rgb565Canvas::draw_latency_bars_rgb565`]: strictly `AVG / P50 / P90 / P99 / MAX` (omitting
+/// `min`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatencyStats {
+    pub avg: u32,
+    pub p50: u32,
+    pub p90: u32,
+    pub p99: u32,
+    pub max: u32,
+}
+
+#[inline(always)]
+const fn div_u64_u32_32bit(mut num: u64, mut den: u64) -> u32 {
+    if den == 0 {
+        return 0;
+    }
+    while num > u32::MAX as u64 || den > u32::MAX as u64 {
+        num >>= 1;
+        den >>= 1;
+    }
+    if den == 0 {
+        return u32::MAX;
+    }
+    (num as u32) / (den as u32)
+}
+
+impl LatencyStats {
+    #[inline(always)]
+    pub const fn new(avg: u32, p50: u32, p90: u32, p99: u32, max: u32) -> Self {
+        Self {
+            avg,
+            p50,
+            p90,
+            p99,
+            max,
+        }
+    }
+
+    /// Computes exact rounded `avg`, nearest-rank `p50`/`p90`/`p99`, and `max` from a slice of
+    /// latency samples sorted in ascending order (strictly omitting `min`, zero heap allocation,
+    /// zero floats, zero 64-bit division).
+    pub fn from_sorted_samples(sorted: &[u32]) -> Self {
+        let n = sorted.len();
+        if n == 0 {
+            return Self::new(0, 0, 0, 0, 0);
+        }
+        let mut sum = 0u64;
+        for &v in sorted {
+            sum += v as u64;
+        }
+        let n64 = n as u64;
+        let avg = div_u64_u32_32bit(sum + (n64 >> 1), n64);
+        let last = n - 1;
+        let idx = |pct: usize| -> usize { ((last * pct + 50) / 100).min(last) };
+        Self {
+            avg,
+            p50: sorted[idx(50)],
+            p90: sorted[idx(90)],
+            p99: sorted[idx(99)],
+            max: sorted[last],
+        }
+    }
+}
+
+/// Styling options for [`draw_latency_bars_rgb565`] and
+/// [`Rgb565Canvas::draw_latency_bars_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LatencyBarsStyle {
+    /// Widget background fill (`RGB565` in framebuffer byte order).
+    pub bg: [u8; 2],
+    /// Optional 1-pixel outer border (`None` = borderless).
+    pub border: Option<[u8; 2]>,
+    /// Unfilled horizontal bar track color.
+    pub track_bg: [u8; 2],
+    /// Text color for `AVG`/`P50`/`P90`/`P99`/`MAX` labels and numeric readouts.
+    pub label_fg: [u8; 2],
+    /// Bar fill color for `AVG`.
+    pub avg_fg: [u8; 2],
+    /// Bar fill color for `P50`.
+    pub p50_fg: [u8; 2],
+    /// Bar fill color for `P90`.
+    pub p90_fg: [u8; 2],
+    /// Bar fill color for `P99`.
+    pub p99_fg: [u8; 2],
+    /// Bar fill color for `MAX`.
+    pub max_fg: [u8; 2],
+    /// Optional vertical deadline / frame-budget reference line `(budget_value, color)`.
+    pub budget_marker: Option<(u32, [u8; 2])>,
+    /// Full-scale bar ceiling (`0` = auto-scale to `max(avg, p50, p90, p99, max, budget)`).
+    pub scale_max: u32,
+    /// When `true`, prints right-aligned integer values beside each bar when width permits.
+    pub show_values: bool,
+    /// Short unit suffix appended to numeric readouts (e.g. `"us"`, `"ms"`, or `""`).
+    pub unit_suffix: &'static str,
+}
+
+impl LatencyBarsStyle {
+    /// High-contrast dark telemetry default style for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(12, 16, 24),
+            border: Some(order.rgb(64, 78, 98)),
+            track_bg: order.rgb(28, 36, 48),
+            label_fg: order.rgb(220, 228, 240),
+            avg_fg: order.rgb(72, 196, 248),
+            p50_fg: order.rgb(56, 224, 144),
+            p90_fg: order.rgb(252, 204, 48),
+            p99_fg: order.rgb(252, 128, 40),
+            max_fg: order.rgb(244, 68, 88),
+            budget_marker: None,
+            scale_max: 0,
+            show_values: true,
+            unit_suffix: "us",
+        }
+    }
+}
+
+fn format_u32_suffix<'a>(mut val: u32, suffix: &str, out: &'a mut [u8; 16]) -> &'a str {
+    let mut digits = [0u8; 10];
+    let mut dlen = 0usize;
+    if val == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while val > 0 {
+            digits[dlen] = b'0' + (val % 10) as u8;
+            val /= 10;
+            dlen += 1;
+        }
+    }
+    let mut len = 0usize;
+    for i in (0..dlen).rev() {
+        out[len] = digits[i];
+        len += 1;
+    }
+    for &b in suffix.as_bytes() {
+        if len >= out.len() {
+            break;
+        }
+        out[len] = b;
+        len += 1;
+    }
+    core::str::from_utf8(&out[..len]).unwrap_or("")
+}
+
+/// Renders compact horizontal `AVG / P50 / P90 / P99 / MAX` latency distribution bars (strictly
+/// omitting `min`) into an `RGB565` framebuffer, with optional deadline budget marker and
+/// right-aligned pure-integer readouts.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`,
+/// endianness-agnostic, clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_latency_bars_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    stats: LatencyStats,
+    style: LatencyBarsStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+
+    // 1. Background & optional outer border.
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, style.bg);
+    if let Some(bcol) = style.border {
+        draw_rect_outline_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, 1, bcol);
+    }
+
+    let pad = usize::from(style.border.is_some()) + 2;
+    if ww <= pad * 2 || wh <= pad * 2 + 4 {
+        return;
+    }
+    let sub_start = y * stride + x * 2;
+    let sub_end = (y_end - 1) * stride + x_end * 2;
+    let sub = &mut dst[sub_start..sub_end];
+
+    let inner_x = pad;
+    let inner_y = pad;
+    let inner_w = ww - pad * 2;
+    let inner_h = wh - pad * 2;
+
+    let rows: [(&str, u32, [u8; 2]); 5] = [
+        ("AVG", stats.avg, style.avg_fg),
+        ("P50", stats.p50, style.p50_fg),
+        ("P90", stats.p90, style.p90_fg),
+        ("P99", stats.p99, style.p99_fg),
+        ("MAX", stats.max, style.max_fg),
+    ];
+
+    let mut ceiling = if style.scale_max > 0 {
+        style.scale_max
+    } else {
+        let mut m = stats
+            .avg
+            .max(stats.p50)
+            .max(stats.p90)
+            .max(stats.p99)
+            .max(stats.max);
+        if let Some((b, _)) = style.budget_marker {
+            m = m.max(b);
+        }
+        m
+    };
+    if ceiling == 0 {
+        ceiling = 1;
+    }
+
+    let row_h = inner_h / 5;
+    if row_h == 0 {
+        return;
+    }
+    let show_labels = row_h >= 8 && inner_w >= 48;
+    let label_col_w = if show_labels { 28 } else { 0 }; // "P99" = 24 px + 4 px gap
+
+    // Precompute widest formatted numeric readout so all 5 bars share identical alignment.
+    let mut max_val_px = 0usize;
+    if style.show_values && row_h >= 8 {
+        let mut buf = [0u8; 16];
+        for &(_, val, _) in &rows {
+            let s = format_u32_suffix(val, style.unit_suffix, &mut buf);
+            let px_w = s.len() * 8;
+            if px_w > max_val_px {
+                max_val_px = px_w;
+            }
+        }
+    }
+    let show_values = style.show_values
+        && row_h >= 8
+        && max_val_px > 0
+        && inner_w >= label_col_w + max_val_px + 20;
+    let val_col_w = if show_values { max_val_px + 4 } else { 0 };
+
+    let bar_x = inner_x + label_col_w;
+    let bar_track_w = inner_w.saturating_sub(label_col_w + val_col_w);
+    if bar_track_w == 0 {
+        return;
+    }
+
+    let bar_h = if row_h >= 10 {
+        (row_h - 4).min(10)
+    } else if row_h >= 4 {
+        row_h - 2
+    } else {
+        row_h
+    };
+    let bar_y_off = (row_h - bar_h) / 2;
+    let txt_y_off = row_h.saturating_sub(8) / 2;
+
+    let mut fmt_buf = [0u8; 16];
+    for (idx, &(label, val, col)) in rows.iter().enumerate() {
+        let ry = inner_y + idx * row_h;
+        if show_labels {
+            draw_text_rgb565(
+                sub,
+                stride,
+                ww,
+                wh,
+                inner_x,
+                ry + txt_y_off,
+                label,
+                1,
+                style.label_fg,
+                None,
+            );
+        }
+
+        let by = ry + bar_y_off;
+        fill_rect_rgb565(
+            sub,
+            stride,
+            ww,
+            wh,
+            bar_x,
+            by,
+            bar_track_w,
+            bar_h,
+            style.track_bg,
+        );
+        let fill_w = if val == 0 {
+            0
+        } else {
+            (scale_u32_tenths(val, ceiling, bar_track_w as u32) as usize).clamp(1, bar_track_w)
+        };
+        if fill_w > 0 {
+            fill_rect_rgb565(sub, stride, ww, wh, bar_x, by, fill_w, bar_h, col);
+        }
+
+        if show_values {
+            let text = format_u32_suffix(val, style.unit_suffix, &mut fmt_buf);
+            let tw = text.len() * 8;
+            let tx = inner_x + inner_w - tw;
+            draw_text_rgb565(
+                sub,
+                stride,
+                ww,
+                wh,
+                tx,
+                ry + txt_y_off,
+                text,
+                1,
+                style.label_fg,
+                None,
+            );
+        }
+    }
+
+    if let Some((budget, mcol)) = style.budget_marker {
+        let mx = bar_x
+            + (scale_u32_tenths(budget, ceiling, bar_track_w.saturating_sub(1) as u32) as usize)
+                .min(bar_track_w.saturating_sub(1));
+        draw_vline_rgb565(sub, stride, ww, wh, mx, inner_y, row_h * 5, mcol);
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -14214,6 +14913,30 @@ impl<'a> Rgb565Canvas<'a> {
             rect.w,
             rect.h,
             points,
+            style,
+        );
+    }
+
+    /// Renders compact horizontal `AVG / P50 / P90 / P99 / MAX` latency distribution bars
+    /// (strictly omitting `min`) inside `rect`, with optional deadline budget marker and
+    /// right-aligned pure-integer readouts.
+    #[inline(always)]
+    pub fn draw_latency_bars_rgb565(
+        &mut self,
+        rect: CanvasRect,
+        stats: LatencyStats,
+        style: LatencyBarsStyle,
+    ) {
+        draw_latency_bars_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            stats,
             style,
         );
     }
@@ -19654,6 +20377,256 @@ mod tests {
                 ScatterPoint::new(i32::MAX, i32::MAX),
             ],
             style,
+        );
+    }
+
+    #[test]
+    fn btc4x4_codec_exact_two_tone_edges_q18_recip_and_split_bands() {
+        // 1. Exact 4x compression sizing: 320x240 -> 80x60 blocks * 4 B = 19,200 B.
+        assert_eq!(Btc4x4::blocks_x(320), 80);
+        assert_eq!(Btc4x4::blocks_y(240), 60);
+        assert_eq!(Btc4x4::row_bytes(320), 320);
+        assert_eq!(Btc4x4::encoded_size(320, 240), 19_200);
+
+        // 2. Exhaustive Q18 reciprocal table verification across all n=1..=16, sum=0..=255*n.
+        for n in 1u32..=16 {
+            for sum in 0..=255 * n {
+                let got = btc_mean_u8(sum, n);
+                let exact_round = ((sum + (n >> 1)) / n) as u8;
+                let exact_floor = (sum / n) as u8;
+                if sum % n == 0 {
+                    assert_eq!(got, exact_floor, "exact multiple n={n} sum={sum}");
+                } else {
+                    // Exact match on every non-tie; exact half-ties (2*rem == n) may round either way.
+                    let rem = sum % n;
+                    if rem * 2 != n {
+                        assert_eq!(got, exact_round, "non-tie n={n} sum={sum}");
+                    } else {
+                        assert!(got == exact_floor || got == exact_floor + 1);
+                    }
+                }
+            }
+        }
+
+        // 3. Uniform blocks (0..=255) and sharp 2-tone fiducial-tag blocks round-trip bit-exactly!
+        for v in 0u8..=255 {
+            let blk = [v; 16];
+            let enc = Btc4x4::encode_block(&blk);
+            assert_eq!(enc, [v, v, 0, 0]);
+            assert_eq!(Btc4x4::decode_block(enc), blk);
+        }
+        for &(lo, hi, mask) in &[
+            (16u8, 240u8, 0x00FFu16), // sharp horizontal edge
+            (22, 232, 0x3333u16),     // sharp vertical edge
+            (10, 250, 0x5A5Au16),     // checkerboard
+            (30, 210, 0x0137u16),     // diagonal corner
+            (40, 200, 0x0001u16),     // single bright pixel
+            (40, 200, 0xFFFEu16),     // single dark pixel
+        ] {
+            let mut blk = [0u8; 16];
+            for (i, slot) in blk.iter_mut().enumerate() {
+                *slot = if ((mask >> i) & 1) != 0 { hi } else { lo };
+            }
+            let enc = Btc4x4::encode_block(&blk);
+            let parsed = Btc4x4Block::from_bytes(enc);
+            assert_eq!(parsed.to_bytes(), enc);
+            assert_eq!(parsed.lo, lo);
+            assert_eq!(parsed.hi, hi);
+            assert_eq!(parsed.mask, mask);
+            assert_eq!(Btc4x4::decode_block(enc), blk);
+        }
+
+        // 4. Band encode/decode across odd & aligned sizes, padded strides, and 3-way band splits.
+        for &(w, h) in &[(1usize, 1usize), (3, 5), (13, 9), (16, 12), (37, 25)] {
+            let src_s = w + 5;
+            let dst_s = w + 7;
+            let bx = Btc4x4::blocks_x(w);
+            let by = Btc4x4::blocks_y(h);
+            let blk_s = bx * 4 + 4;
+
+            let mut src = vec![0u8; src_s * h];
+            for y in 0..h {
+                for x in 0..w {
+                    // Mix two-tone tag squares and smooth gradient.
+                    src[y * src_s + x] = if (x ^ y) & 4 != 0 {
+                        220 - ((x * 3) & 31) as u8
+                    } else {
+                        28 + ((y * 5) & 31) as u8
+                    };
+                }
+            }
+
+            // Naive per-block reference oracle.
+            let mut want_enc = vec![0xAAu8; blk_s * by];
+            let mut want_dec = vec![0x55u8; dst_s * h];
+            for row_b in 0..by {
+                for col_b in 0..bx {
+                    let mut p = [0u8; 16];
+                    for r in 0..4 {
+                        let sy = (row_b * 4 + r).min(h - 1);
+                        for c in 0..4 {
+                            let sx = (col_b * 4 + c).min(w - 1);
+                            p[r * 4 + c] = src[sy * src_s + sx];
+                        }
+                    }
+                    let enc = Btc4x4::encode_block(&p);
+                    let off = row_b * blk_s + col_b * 4;
+                    want_enc[off..off + 4].copy_from_slice(&enc);
+
+                    let dec = Btc4x4::decode_block(enc);
+                    for r in 0..4 {
+                        let dy = row_b * 4 + r;
+                        if dy >= h {
+                            break;
+                        }
+                        for c in 0..4 {
+                            let dx = col_b * 4 + c;
+                            if dx >= w {
+                                break;
+                            }
+                            want_dec[dy * dst_s + dx] = dec[r * 4 + c];
+                        }
+                    }
+                }
+            }
+
+            let mut got_enc = vec![0xAAu8; blk_s * by];
+            crate::isp::encode_r8_btc4x4_band(&src, src_s, w, h, &mut got_enc, blk_s, 0..by);
+            assert_eq!(got_enc, want_enc, "btc4x4 encode {w}x{h}");
+
+            let mut got_dec = vec![0x55u8; dst_s * h];
+            crate::isp::decode_r8_btc4x4_band(&got_enc, blk_s, w, h, &mut got_dec, dst_s, 0..by);
+            assert_eq!(got_dec, want_dec, "btc4x4 decode {w}x{h}");
+
+            // 3-way N-core band split parity on both encode and decode.
+            if by >= 3 {
+                let s1 = 1usize;
+                let s2 = by / 2 + 1;
+                let mut sp_enc = vec![0xAAu8; blk_s * by];
+                {
+                    let (b0, rest) = sp_enc.split_at_mut(s1 * blk_s);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * blk_s);
+                    encode_r8_btc4x4_band(&src, src_s, w, h, b0, blk_s, 0..s1);
+                    encode_r8_btc4x4_band(&src, src_s, w, h, b1, blk_s, s1..s2);
+                    encode_r8_btc4x4_band(&src, src_s, w, h, b2, blk_s, s2..by);
+                }
+                assert_eq!(sp_enc, want_enc, "btc4x4 split encode {w}x{h}");
+
+                let mut sp_dec = vec![0x55u8; dst_s * h];
+                {
+                    let (b0, rest) = sp_dec.split_at_mut((s1 * 4) * dst_s);
+                    let (b1, b2) = rest.split_at_mut(((s2 - s1) * 4) * dst_s);
+                    decode_r8_btc4x4_band(&got_enc, blk_s, w, h, b0, dst_s, 0..s1);
+                    decode_r8_btc4x4_band(&got_enc, blk_s, w, h, b1, dst_s, s1..s2);
+                    decode_r8_btc4x4_band(&got_enc, blk_s, w, h, b2, dst_s, s2..by);
+                }
+                assert_eq!(sp_dec, want_dec, "btc4x4 split decode {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn latency_bars_rgb565_renders_five_bars_budget_and_matches_canvas() {
+        // 1. LatencyStats::from_sorted_samples accuracy & empty edge case.
+        assert_eq!(
+            LatencyStats::from_sorted_samples(&[]),
+            LatencyStats::new(0, 0, 0, 0, 0)
+        );
+        let mut samples = std::vec::Vec::new();
+        for i in 1u32..=100 {
+            samples.push(i * 100);
+        }
+        let s = LatencyStats::from_sorted_samples(&samples);
+        assert_eq!(s.avg, 5_050);
+        assert_eq!(s.p50, 5_100);
+        assert_eq!(s.p90, 9_000);
+        assert_eq!(s.p99, 9_900);
+        assert_eq!(s.max, 10_000);
+
+        // 2. Canvas parity, zero bleed outside rect, all 5 bars + budget marker + labels present.
+        let sentinel = rgb565_le(255, 0, 255);
+        let (fw, fh) = (220usize, 110usize);
+        let fs = fw * 2 + 4;
+        let rect = CanvasRect::new(10, 8, 196, 86);
+        let stats = LatencyStats::new(6_200, 5_800, 9_400, 14_200, 18_500);
+        let budget_col = rgb565_le(255, 255, 255);
+
+        let mut style = LatencyBarsStyle::default_for_order(Rgb565Order::Le);
+        style.budget_marker = Some((16_667, budget_col));
+
+        let mut fb1 = vec![0u8; fs * fh];
+        fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        let mut fb2 = fb1.clone();
+
+        draw_latency_bars_rgb565(
+            &mut fb1, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, stats, style,
+        );
+        {
+            let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+            let mut sub = root.sub_canvas(rect);
+            sub.draw_latency_bars_rgb565(CanvasRect::new(0, 0, rect.w, rect.h), stats, style);
+        }
+        assert_eq!(fb1, fb2, "latency_bars canvas parity mismatch");
+
+        // Sentinel untouched outside rect.
+        assert_eq!(
+            &fb1[rect.y * fs + (rect.x - 1) * 2..rect.y * fs + rect.x * 2],
+            &sentinel
+        );
+        assert_eq!(
+            &fb1[(rect.y - 1) * fs + rect.x * 2..(rect.y - 1) * fs + (rect.x + 1) * 2],
+            &sentinel
+        );
+
+        let mut counts = [0usize; 5];
+        let bar_cols = [
+            style.avg_fg,
+            style.p50_fg,
+            style.p90_fg,
+            style.p99_fg,
+            style.max_fg,
+        ];
+        let (mut seen_track, mut seen_label, mut seen_budget) = (false, false, false);
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
+                let px = [fb1[y * fs + x * 2], fb1[y * fs + x * 2 + 1]];
+                for (i, &c) in bar_cols.iter().enumerate() {
+                    if px == c {
+                        counts[i] += 1;
+                    }
+                }
+                if px == style.track_bg {
+                    seen_track = true;
+                } else if px == style.label_fg {
+                    seen_label = true;
+                } else if px == budget_col {
+                    seen_budget = true;
+                }
+            }
+        }
+        assert!(seen_track && seen_label && seen_budget);
+        // Every one of AVG/P50/P90/P99/MAX is rendered and pixel areas follow value ordering.
+        assert!(counts.iter().all(|&c| c > 0), "counts={counts:?}");
+        assert!(counts[1] < counts[0]); // p50 (5800) < avg (6200)
+        assert!(counts[0] < counts[2]); // avg (6200) < p90 (9400)
+        assert!(counts[2] < counts[3]); // p90 (9400) < p99 (14200)
+        assert!(counts[3] < counts[4]); // p99 (14200) < max (18500)
+
+        // Compact / tiny widget, zero stats, BE byte order, fixed scale_max: no panic.
+        let mut tiny_fb = vec![0u8; fs * fh];
+        let mut be_style = LatencyBarsStyle::default_for_order(Rgb565Order::Be);
+        be_style.scale_max = 20_000;
+        draw_latency_bars_rgb565(
+            &mut tiny_fb,
+            fs,
+            fw,
+            fh,
+            4,
+            4,
+            36,
+            24,
+            LatencyStats::new(0, 0, 0, 0, 0),
+            be_style,
         );
     }
 }
