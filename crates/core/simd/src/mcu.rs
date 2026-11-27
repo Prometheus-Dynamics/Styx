@@ -14614,6 +14614,775 @@ pub fn draw_blobs_rgb565(
     }
 }
 
+/// Compact coarse control-point grid for pure-integer bilinear flat-field / lens-vignette shading
+/// correction via [`r8_flatfield_correct_band`].
+///
+/// Stores `grid_w × grid_h` multiplicative gains in Q8 fixed point (`256 == 1.0×`, `512 == 2.0×`)
+/// uniformly spanning `[0..=width - 1] × [0..=height - 1]` (`grid_w >= 2`, `grid_h >= 2`; e.g.
+/// `9×7` = `63` `u16` entries = `126` bytes).
+#[derive(Clone, Copy, Debug)]
+pub struct FlatFieldGrid<'a> {
+    /// Row-major `grid_w * grid_h` Q8 multiplicative gains (`256 == 1.0×`).
+    pub gains_q8: &'a [u16],
+    /// Number of grid columns (`>= 2`).
+    pub grid_w: usize,
+    /// Number of grid rows (`>= 2`).
+    pub grid_h: usize,
+}
+
+impl<'a> FlatFieldGrid<'a> {
+    #[inline(always)]
+    pub const fn new(gains_q8: &'a [u16], grid_w: usize, grid_h: usize) -> Self {
+        Self {
+            gains_q8,
+            grid_w,
+            grid_h,
+        }
+    }
+}
+
+/// Pure-integer helper: populates a `grid_w × grid_h` [`FlatFieldGrid`] gain table using a radial
+/// shading compensation polynomial `gain_q8 = 256 + k1_q8 * r² + k2_q8 * r⁴` where normalized
+/// coordinates span `[-1, +1]` (`r² = 0` at optical center, `r² = 1` at edge midpoints, `r² = 2`
+/// at frame corners). `k1_q8 = 0, k2_q8 = 0` yields an exact unity `256` grid everywhere.
+///
+/// Zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+pub fn fill_flatfield_grid_radial_q8(
+    grid_w: usize,
+    grid_h: usize,
+    k1_q8: i32,
+    k2_q8: i32,
+    out: &mut [u16],
+) {
+    assert!(
+        grid_w >= 2 && grid_h >= 2,
+        "FlatFieldGrid requires grid_w >= 2 and grid_h >= 2"
+    );
+    assert!(
+        out.len() >= grid_w * grid_h,
+        "out len {} smaller than grid_w * grid_h {}",
+        out.len(),
+        grid_w * grid_h
+    );
+
+    let cells_x = (grid_w - 1) as i32;
+    let cells_y = (grid_h - 1) as i32;
+
+    for gy in 0..grid_h {
+        let yn = ((gy as i32) * 8192 - cells_y * 4096) / cells_y;
+        let yn2 = (yn * yn + 2048) >> 12;
+        for gx in 0..grid_w {
+            let xn = ((gx as i32) * 8192 - cells_x * 4096) / cells_x;
+            let r2 = ((xn * xn + 2048) >> 12) + yn2;
+            let r4 = (r2 * r2 + 2048) >> 12;
+            let t1 = (((k1_q8 as i64) * (r2 as i64) + 2048) >> 12) as i32;
+            let t2 = (((k2_q8 as i64) * (r4 as i64) + 2048) >> 12) as i32;
+            let g = (256 + t1 + t2).clamp(0, u16::MAX as i32) as u16;
+            out[gy * grid_w + gx] = g;
+        }
+    }
+}
+
+/// Pure-integer, zero-allocation coarse-tile Q8 flat-field / lens-vignette shading corrector on
+/// `R8` luma over rows `y_range` (`0..height`), with **zero per-pixel division** and **exact
+/// N-core band split parity**.
+///
+/// Bilinearly interpolates the Q8 gain across each cell of `grid` in Q16 fixed point via an
+/// incremental per-pixel DDA (`cur_g_q16 += step_g_q16`), multiplying each input pixel by
+/// `(g_q8 / 256)` rounded to nearest and saturated to `255`.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_flatfield_correct_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    grid: &FlatFieldGrid<'_>,
+    y_range: Range<usize>,
+) {
+    assert!(
+        grid.grid_w >= 2 && grid.grid_h >= 2,
+        "FlatFieldGrid requires grid_w >= 2 and grid_h >= 2"
+    );
+    assert!(
+        grid.gains_q8.len() >= grid.grid_w * grid.grid_h,
+        "FlatFieldGrid gains len {} smaller than grid_w * grid_h {}",
+        grid.gains_q8.len(),
+        grid.grid_w * grid.grid_h
+    );
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_stride >= width && dst_stride >= width,
+        "strides ({src_stride}, {dst_stride}) smaller than width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride + width,
+        "src len {} too small for y_range {:?}",
+        src.len(),
+        y_range
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride + width,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    let cells_x = grid.grid_w - 1;
+    let cells_y = grid.grid_h - 1;
+    let max_dx = (width - 1).max(1);
+    let max_dy = (height - 1).max(1);
+    let max_dx_i = max_dx as i32;
+    let cells_x_i = cells_x as i32;
+    let start_y = y_range.start;
+
+    for y in y_range {
+        let pos_y_q12 = if height == 1 {
+            0usize
+        } else {
+            (y * cells_y * 4096 + (max_dy >> 1)) / max_dy
+        };
+        let gy = (pos_y_q12 >> 12).min(cells_y - 1);
+        let wy = (pos_y_q12 - (gy << 12)) as i32;
+        let inv_wy = 4096 - wy;
+
+        let row0_idx = gy * grid.grid_w;
+        let row1_idx = (gy + 1) * grid.grid_w;
+        let srow = &src[y * src_stride..y * src_stride + width];
+        let drow = &mut dst_band[(y - start_y) * dst_stride..(y - start_y) * dst_stride + width];
+
+        for gx in 0..cells_x {
+            let x_start = if gx == 0 {
+                0
+            } else {
+                (gx * max_dx).div_ceil(cells_x).min(width)
+            };
+            let x_end = if gx + 1 == cells_x {
+                width
+            } else {
+                ((gx + 1) * max_dx).div_ceil(cells_x).min(width)
+            };
+            if x_start >= x_end {
+                continue;
+            }
+
+            let g00 = grid.gains_q8[row0_idx + gx] as i32;
+            let g10 = grid.gains_q8[row0_idx + gx + 1] as i32;
+            let g01 = grid.gains_q8[row1_idx + gx] as i32;
+            let g11 = grid.gains_q8[row1_idx + gx + 1] as i32;
+
+            // Vertical cell-edge interpolation: Q8 * Q12 >> 4 -> Q16 (`65536 == 1.0×`).
+            let lg_q16 = (g00 * inv_wy + g01 * wy + 8) >> 4;
+            let rg_q16 = (g10 * inv_wy + g11 * wy + 8) >> 4;
+            let dg_cell = rg_q16 - lg_q16;
+
+            let u0_q12 = if width == 1 {
+                0i32
+            } else {
+                ((x_start * cells_x * 4096 + (max_dx >> 1)) / max_dx) as i32 - (gx as i32) * 4096
+            };
+            let mut cur_g_q16 = lg_q16 + (((dg_cell as i64) * (u0_q12 as i64) + 2048) >> 12) as i32;
+
+            let step_g_q16 = if width == 1 {
+                0
+            } else {
+                let num = dg_cell * cells_x_i;
+                if num >= 0 {
+                    (num + (max_dx_i >> 1)) / max_dx_i
+                } else {
+                    (num - (max_dx_i >> 1)) / max_dx_i
+                }
+            };
+
+            for (d, &s) in drow[x_start..x_end].iter_mut().zip(&srow[x_start..x_end]) {
+                let g_q8 = ((cur_g_q16 + 128) >> 8).max(0) as u32;
+                cur_g_q16 += step_g_q16;
+                let v = ((s as u32) * g_q8 + 128) >> 8;
+                *d = v.min(255) as u8;
+            }
+        }
+    }
+}
+
+const CANNY_TILE_W: usize = 64;
+const CANNY_SOBEL_W: usize = CANNY_TILE_W + 4;
+const CANNY_NMS_W: usize = CANNY_TILE_W + 2;
+
+#[allow(clippy::too_many_arguments)]
+fn canny_sobel_strip_row(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    tx0: usize,
+    strip_w: usize,
+    iy: isize,
+    dst: &mut [u16; CANNY_SOBEL_W],
+) {
+    let cols = strip_w + 4;
+    if iy <= 0 || iy + 1 >= height as isize {
+        dst[..cols].fill(0);
+        return;
+    }
+    let y = iy as usize;
+    let base_x = tx0 as isize - 2;
+    let ix_start = base_x.max(1) as usize;
+    let ix_end = (base_x + cols as isize).min(width as isize - 1).max(1) as usize;
+    let k_start = (ix_start as isize - base_x) as usize;
+    let k_end = (ix_end as isize - base_x) as usize;
+
+    dst[..k_start].fill(0);
+    dst[k_end..cols].fill(0);
+    if ix_start >= ix_end {
+        return;
+    }
+
+    let n = ix_end - ix_start;
+    let x0 = ix_start - 1;
+    let r0 = &src[(y - 1) * src_stride + x0..(y - 1) * src_stride + x0 + n + 2];
+    let r1 = &src[y * src_stride + x0..y * src_stride + x0 + n + 2];
+    let r2 = &src[(y + 1) * src_stride + x0..(y + 1) * src_stride + x0 + n + 2];
+    let out = &mut dst[k_start..k_end];
+
+    for i in 0..n {
+        let t0 = r0[i] as i32;
+        let t1 = r0[i + 1] as i32;
+        let t2 = r0[i + 2] as i32;
+        let m0 = r1[i] as i32;
+        let m2 = r1[i + 2] as i32;
+        let b0 = r2[i] as i32;
+        let b1 = r2[i + 1] as i32;
+        let b2 = r2[i + 2] as i32;
+
+        let gx = (t2 + (m2 << 1) + b2) - (t0 + (m0 << 1) + b0);
+        let gy = (b0 + (b1 << 1) + b2) - (t0 + (t1 << 1) + t2);
+        if (gx | gy) == 0 {
+            out[i] = 0;
+            continue;
+        }
+        let ax = gx.abs();
+        let ay = gy.abs();
+        let mag = (ax + ay) as u16;
+        // Exact integer octant quantization using tan(22.5°) ≈ 53/128 and tan(67.5°) ≈ 309/128.
+        let ay128 = ay << 7;
+        let dir: u16 = if ay128 < ax * 53 {
+            0 // 0° horizontal gradient -> compare left/right
+        } else if ay128 > ax * 309 {
+            1 // 90° vertical gradient -> compare top/bottom
+        } else if (gx ^ gy) >= 0 {
+            2 // 45° diagonal gradient -> compare TL/BR
+        } else {
+            3 // 135° anti-diagonal gradient -> compare TR/BL
+        };
+        out[i] = (mag << 2) | dir;
+    }
+}
+
+fn canny_nms_strip_row(
+    s_top: &[u16; CANNY_SOBEL_W],
+    s_mid: &[u16; CANNY_SOBEL_W],
+    s_bot: &[u16; CANNY_SOBEL_W],
+    strip_w: usize,
+    low: u16,
+    high: u16,
+    dst_nms: &mut [u8; CANNY_NMS_W],
+) {
+    let nms_cols = strip_w + 2;
+    for (m, out_cell) in dst_nms[..nms_cols].iter_mut().enumerate() {
+        let k = m + 1;
+        let packed = s_mid[k];
+        let mag = packed >> 2;
+        if mag == 0 || mag < low {
+            *out_cell = 0;
+            continue;
+        }
+        let (n1, n2) = match packed & 3 {
+            0 => (s_mid[k - 1] >> 2, s_mid[k + 1] >> 2),
+            1 => (s_top[k] >> 2, s_bot[k] >> 2),
+            2 => (s_top[k - 1] >> 2, s_bot[k + 1] >> 2),
+            _ => (s_top[k + 1] >> 2, s_bot[k - 1] >> 2),
+        };
+        if mag >= n1 && mag > n2 {
+            *out_cell = if mag >= high { 2 } else { 1 };
+        } else {
+            *out_cell = 0;
+        }
+    }
+}
+
+/// Pure-integer, zero-allocation 3×3 Sobel non-maximum suppression (NMS) + dual-threshold Canny
+/// edge detector over rows `y_range` (`0..height`), outputting `0` or `255` into `dst_band` with
+/// **exact N-core band split parity**.
+///
+/// Uses L1 Sobel magnitude `|gx| + |gy|` (`0..=2040`), integer octant-quantized gradient direction
+/// (`tan(22.5°) ≈ 53/128`, `tan(67.5°) ≈ 309/128` — zero `atan2`, zero float, zero division),
+/// 3×3 ridge thinning, and 8-connected strong/weak hysteresis in a `< 1 KiB` tiled rolling ring
+/// buffer for arbitrary frame widths. Image borders (`x == 0`, `x == width - 1`, `y == 0`,
+/// `y == height - 1`) emit `0`.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_canny_edges_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    low_thresh: u16,
+    high_thresh: u16,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_stride >= width && dst_stride >= width,
+        "strides ({src_stride}, {dst_stride}) smaller than width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (height - 1) * src_stride + width,
+        "src len {} too small for {}x{} stride {}",
+        src.len(),
+        width,
+        height,
+        src_stride
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride + width,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    if width < 3 || height < 3 {
+        for r in 0..rows {
+            dst_band[r * dst_stride..r * dst_stride + width].fill(0);
+        }
+        return;
+    }
+
+    let low = low_thresh.min(high_thresh);
+    let high = high_thresh;
+    let y_start = y_range.start;
+    let y_start_i = y_start as isize;
+
+    let mut sobel_ring = [[0u16; CANNY_SOBEL_W]; 5];
+    let mut nms_ring = [[0u8; CANNY_NMS_W]; 3];
+
+    let mut tx0 = 0usize;
+    while tx0 < width {
+        let tx1 = (tx0 + CANNY_TILE_W).min(width);
+        let strip_w = tx1 - tx0;
+
+        // Prime 4 Sobel rows (y_start - 2 ..= y_start + 1) and 2 NMS rows (y_start - 1, y_start).
+        for (slot, ring_row) in sobel_ring[..4].iter_mut().enumerate() {
+            canny_sobel_strip_row(
+                src,
+                src_stride,
+                width,
+                height,
+                tx0,
+                strip_w,
+                y_start_i - 2 + slot as isize,
+                ring_row,
+            );
+        }
+
+        canny_nms_strip_row(
+            &sobel_ring[0],
+            &sobel_ring[1],
+            &sobel_ring[2],
+            strip_w,
+            low,
+            high,
+            &mut nms_ring[0],
+        );
+        canny_nms_strip_row(
+            &sobel_ring[1],
+            &sobel_ring[2],
+            &sobel_ring[3],
+            strip_w,
+            low,
+            high,
+            &mut nms_ring[1],
+        );
+
+        for step in 0..rows {
+            let s_new = (step + 4) % 5;
+            let s_mid = (step + 3) % 5;
+            let s_top = (step + 2) % 5;
+            canny_sobel_strip_row(
+                src,
+                src_stride,
+                width,
+                height,
+                tx0,
+                strip_w,
+                y_start_i + step as isize + 2,
+                &mut sobel_ring[s_new],
+            );
+
+            let n_bot = (step + 2) % 3;
+            let n_mid = (step + 1) % 3;
+            let n_top = step % 3;
+            canny_nms_strip_row(
+                &sobel_ring[s_top],
+                &sobel_ring[s_mid],
+                &sobel_ring[s_new],
+                strip_w,
+                low,
+                high,
+                &mut nms_ring[n_bot],
+            );
+
+            let top = &nms_ring[n_top];
+            let mid = &nms_ring[n_mid];
+            let bot = &nms_ring[n_bot];
+            let drow = &mut dst_band[step * dst_stride + tx0..step * dst_stride + tx1];
+
+            for (c, out_px) in drow.iter_mut().enumerate() {
+                let m = c + 1;
+                let v = mid[m];
+                *out_px = if v == 2 {
+                    255
+                } else if v == 1 {
+                    let strong_nb = (top[m - 1]
+                        | top[m]
+                        | top[m + 1]
+                        | mid[m - 1]
+                        | mid[m + 1]
+                        | bot[m - 1]
+                        | bot[m]
+                        | bot[m + 1])
+                        & 2;
+                    if strong_nb != 0 { 255 } else { 0 }
+                } else {
+                    0
+                };
+            }
+        }
+
+        tx0 = tx1;
+    }
+}
+
+/// Template matching result returned by [`r8_template_match_sad`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TemplateMatch {
+    /// Best matched top-left X coordinate in Q4 fixed point (`16 == 1.0` px).
+    pub x_q4: i16,
+    /// Best matched top-left Y coordinate in Q4 fixed point (`16 == 1.0` px).
+    pub y_q4: i16,
+    /// Minimum Sum of Absolute Differences (`0` = exact match; `u32::MAX` if no valid ROI).
+    pub sad: u32,
+    /// `true` iff a valid candidate existed in the ROI and `sad <= max_sad`.
+    pub ok: bool,
+}
+
+#[inline(always)]
+fn sad_block_8x8_pruned(
+    img: &[u8],
+    img_stride: usize,
+    tpl: &[u8],
+    tpl_stride: usize,
+    x: usize,
+    y: usize,
+    limit: u32,
+) -> u32 {
+    let mut sad = 0u32;
+    for r in 0..8 {
+        let ir = &img[(y + r) * img_stride + x..(y + r) * img_stride + x + 8];
+        let tr = &tpl[r * tpl_stride..r * tpl_stride + 8];
+        sad += ir[0].abs_diff(tr[0]) as u32
+            + ir[1].abs_diff(tr[1]) as u32
+            + ir[2].abs_diff(tr[2]) as u32
+            + ir[3].abs_diff(tr[3]) as u32
+            + ir[4].abs_diff(tr[4]) as u32
+            + ir[5].abs_diff(tr[5]) as u32
+            + ir[6].abs_diff(tr[6]) as u32
+            + ir[7].abs_diff(tr[7]) as u32;
+        if sad >= limit {
+            return sad;
+        }
+    }
+    sad
+}
+
+#[inline(always)]
+fn sad_block_16x16_pruned(
+    img: &[u8],
+    img_stride: usize,
+    tpl: &[u8],
+    tpl_stride: usize,
+    x: usize,
+    y: usize,
+    limit: u32,
+) -> u32 {
+    let mut sad = 0u32;
+    for r in 0..16 {
+        let ir = &img[(y + r) * img_stride + x..(y + r) * img_stride + x + 16];
+        let tr = &tpl[r * tpl_stride..r * tpl_stride + 16];
+        sad += ir[0].abs_diff(tr[0]) as u32
+            + ir[1].abs_diff(tr[1]) as u32
+            + ir[2].abs_diff(tr[2]) as u32
+            + ir[3].abs_diff(tr[3]) as u32
+            + ir[4].abs_diff(tr[4]) as u32
+            + ir[5].abs_diff(tr[5]) as u32
+            + ir[6].abs_diff(tr[6]) as u32
+            + ir[7].abs_diff(tr[7]) as u32
+            + ir[8].abs_diff(tr[8]) as u32
+            + ir[9].abs_diff(tr[9]) as u32
+            + ir[10].abs_diff(tr[10]) as u32
+            + ir[11].abs_diff(tr[11]) as u32
+            + ir[12].abs_diff(tr[12]) as u32
+            + ir[13].abs_diff(tr[13]) as u32
+            + ir[14].abs_diff(tr[14]) as u32
+            + ir[15].abs_diff(tr[15]) as u32;
+        if sad >= limit {
+            return sad;
+        }
+    }
+    sad
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn sad_block_generic_pruned(
+    img: &[u8],
+    img_stride: usize,
+    tpl: &[u8],
+    tpl_stride: usize,
+    tpl_size: usize,
+    x: usize,
+    y: usize,
+    limit: u32,
+) -> u32 {
+    let mut sad = 0u32;
+    for r in 0..tpl_size {
+        let ir = &img[(y + r) * img_stride + x..(y + r) * img_stride + x + tpl_size];
+        let tr = &tpl[r * tpl_stride..r * tpl_stride + tpl_size];
+        for c in 0..tpl_size {
+            sad += ir[c].abs_diff(tr[c]) as u32;
+        }
+        if sad >= limit {
+            return sad;
+        }
+    }
+    sad
+}
+
+/// Pure-integer, zero-allocation small-template SAD matcher over an `R8` ROI (`roi_x × roi_y`)
+/// with fast unrolled `8×8` and `16×16` kernels (plus general `tpl_size >= 1` fallback),
+/// row-level early-exit SAD pruning, and 1D parabolic Q4 subpixel refinement.
+///
+/// Valid top-left candidate positions satisfy `x ∈ roi_x`, `y ∈ roi_y`, `x + tpl_size <= img_width`,
+/// and `y + tpl_size <= img_height`. Returns `ok = false` if no valid candidate fits or the best
+/// SAD exceeds `max_sad`.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_template_match_sad(
+    img: &[u8],
+    img_stride: usize,
+    img_width: usize,
+    img_height: usize,
+    template: &[u8],
+    tpl_stride: usize,
+    tpl_size: usize,
+    roi_x: Range<usize>,
+    roi_y: Range<usize>,
+    max_sad: u32,
+) -> TemplateMatch {
+    let fail = TemplateMatch {
+        x_q4: 0,
+        y_q4: 0,
+        sad: u32::MAX,
+        ok: false,
+    };
+    if tpl_size == 0 || img_width < tpl_size || img_height < tpl_size {
+        return fail;
+    }
+    assert!(
+        img_stride >= img_width,
+        "img_stride {img_stride} smaller than img_width {img_width}"
+    );
+    assert!(
+        tpl_stride >= tpl_size,
+        "tpl_stride {tpl_stride} smaller than tpl_size {tpl_size}"
+    );
+    assert!(
+        img.len() >= (img_height - 1) * img_stride + img_width,
+        "img len {} too small for {}x{} stride {}",
+        img.len(),
+        img_width,
+        img_height,
+        img_stride
+    );
+    assert!(
+        template.len() >= (tpl_size - 1) * tpl_stride + tpl_size,
+        "template len {} too small for {}x{} stride {}",
+        template.len(),
+        tpl_size,
+        tpl_size,
+        tpl_stride
+    );
+
+    let max_valid_x = img_width - tpl_size + 1;
+    let max_valid_y = img_height - tpl_size + 1;
+    let x_min = roi_x.start;
+    let x_max = roi_x.end.min(max_valid_x);
+    let y_min = roi_y.start;
+    let y_max = roi_y.end.min(max_valid_y);
+    if x_min >= x_max || y_min >= y_max {
+        return fail;
+    }
+
+    let mut best_sad = u32::MAX;
+    let mut best_x = x_min;
+    let mut best_y = y_min;
+    let mut found = false;
+    let initial_limit = max_sad.saturating_add(1);
+
+    match tpl_size {
+        8 => {
+            'outer8: for y in y_min..y_max {
+                for x in x_min..x_max {
+                    let limit = if found { best_sad } else { initial_limit };
+                    let sad =
+                        sad_block_8x8_pruned(img, img_stride, template, tpl_stride, x, y, limit);
+                    if sad <= max_sad && (!found || sad < best_sad) {
+                        best_sad = sad;
+                        best_x = x;
+                        best_y = y;
+                        found = true;
+                        if best_sad == 0 {
+                            break 'outer8;
+                        }
+                    }
+                }
+            }
+        }
+        16 => {
+            'outer16: for y in y_min..y_max {
+                for x in x_min..x_max {
+                    let limit = if found { best_sad } else { initial_limit };
+                    let sad =
+                        sad_block_16x16_pruned(img, img_stride, template, tpl_stride, x, y, limit);
+                    if sad <= max_sad && (!found || sad < best_sad) {
+                        best_sad = sad;
+                        best_x = x;
+                        best_y = y;
+                        found = true;
+                        if best_sad == 0 {
+                            break 'outer16;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            'outer_gen: for y in y_min..y_max {
+                for x in x_min..x_max {
+                    let limit = if found { best_sad } else { initial_limit };
+                    let sad = sad_block_generic_pruned(
+                        img, img_stride, template, tpl_stride, tpl_size, x, y, limit,
+                    );
+                    if sad <= max_sad && (!found || sad < best_sad) {
+                        best_sad = sad;
+                        best_x = x;
+                        best_y = y;
+                        found = true;
+                        if best_sad == 0 {
+                            break 'outer_gen;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !found {
+        return fail;
+    }
+
+    let eval_sad = |cx: usize, cy: usize| -> u32 {
+        match tpl_size {
+            8 => sad_block_8x8_pruned(img, img_stride, template, tpl_stride, cx, cy, u32::MAX),
+            16 => sad_block_16x16_pruned(img, img_stride, template, tpl_stride, cx, cy, u32::MAX),
+            _ => sad_block_generic_pruned(
+                img,
+                img_stride,
+                template,
+                tpl_stride,
+                tpl_size,
+                cx,
+                cy,
+                u32::MAX,
+            ),
+        }
+    };
+
+    let mut sub_x = 0i32;
+    let mut sub_y = 0i32;
+    if best_sad > 0 {
+        if best_x > x_min && best_x + 1 < x_max {
+            let sm = eval_sad(best_x - 1, best_y) as i32;
+            let sp = eval_sad(best_x + 1, best_y) as i32;
+            let denom = sm + sp - 2 * (best_sad as i32);
+            if denom > 0 {
+                let num = (sm - sp) * 8;
+                sub_x = if num >= 0 {
+                    (num + (denom >> 1)) / denom
+                } else {
+                    (num - (denom >> 1)) / denom
+                }
+                .clamp(-8, 8);
+            }
+        }
+        if best_y > y_min && best_y + 1 < y_max {
+            let sm = eval_sad(best_x, best_y - 1) as i32;
+            let sp = eval_sad(best_x, best_y + 1) as i32;
+            let denom = sm + sp - 2 * (best_sad as i32);
+            if denom > 0 {
+                let num = (sm - sp) * 8;
+                sub_y = if num >= 0 {
+                    (num + (denom >> 1)) / denom
+                } else {
+                    (num - (denom >> 1)) / denom
+                }
+                .clamp(-8, 8);
+            }
+        }
+    }
+
+    TemplateMatch {
+        x_q4: clamp_i16((best_x as i32) * 16 + sub_x),
+        y_q4: clamp_i16((best_y as i32) * 16 + sub_y),
+        sad: best_sad,
+        ok: true,
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25528,5 +26297,277 @@ mod tests {
             }
         }
         assert!(found_label_px, "expected area label foreground pixels");
+    }
+
+    #[test]
+    fn r8_flatfield_correct_band_identity_vignette_saturation_and_splits() {
+        let (w, h) = (113usize, 89usize);
+        let src_s = w + 11;
+        let dst_s = w + 7;
+        let mut src = vec![0u8; src_s * h];
+        for y in 0..h {
+            for x in 0..w {
+                src[y * src_s + x] = ((x * 29 + y * 43 + 17) & 0xFF) as u8;
+            }
+        }
+
+        // 1. Unity 9x7 grid (126 B) reproduces src bit-for-bit.
+        let mut gains = [0u16; 9 * 7];
+        fill_flatfield_grid_radial_q8(9, 7, 0, 0, &mut gains);
+        assert!(gains.iter().all(|&g| g == 256));
+        let grid_id = FlatFieldGrid::new(&gains, 9, 7);
+        let mut out_id = vec![0xAAu8; dst_s * h];
+        r8_flatfield_correct_band(&src, src_s, &mut out_id, dst_s, w, h, &grid_id, 0..h);
+        for y in 0..h {
+            assert_eq!(
+                &out_id[y * dst_s..y * dst_s + w],
+                &src[y * src_s..y * src_s + w]
+            );
+        }
+
+        // 2. Radial shading boost: center stays 1.0x, corners boost >1.5x and saturate cleanly at 255.
+        fill_flatfield_grid_radial_q8(9, 7, 160, 48, &mut gains);
+        assert_eq!(gains[3 * 9 + 4], 256); // center vertex exact 1.0x
+        assert!(gains[0] > 512); // corner > 2.0x
+        let grid_rad = FlatFieldGrid::new(&gains, 9, 7);
+        let flat100 = vec![100u8; src_s * h];
+        let mut boosted = vec![0u8; dst_s * h];
+        r8_flatfield_correct_band(&flat100, src_s, &mut boosted, dst_s, w, h, &grid_rad, 0..h);
+        assert_eq!(boosted[(h / 2) * dst_s + (w / 2)], 100);
+        assert!(boosted[0] >= 200);
+
+        let bright = vec![200u8; src_s * h];
+        let mut sat = vec![0u8; dst_s * h];
+        r8_flatfield_correct_band(&bright, src_s, &mut sat, dst_s, w, h, &grid_rad, 0..h);
+        assert_eq!(sat[0], 255); // saturated cleanly
+
+        // 3. Exact 3-way N-core band split parity.
+        let mut full = vec![0x55u8; dst_s * h];
+        r8_flatfield_correct_band(&src, src_s, &mut full, dst_s, w, h, &grid_rad, 0..h);
+        let mut split = vec![0x55u8; dst_s * h];
+        {
+            let (b0, rest) = split.split_at_mut(29 * dst_s);
+            let (b1, b2) = rest.split_at_mut(32 * dst_s);
+            r8_flatfield_correct_band(&src, src_s, b0, dst_s, w, h, &grid_rad, 0..29);
+            r8_flatfield_correct_band(&src, src_s, b1, dst_s, w, h, &grid_rad, 29..61);
+            r8_flatfield_correct_band(&src, src_s, b2, dst_s, w, h, &grid_rad, 61..h);
+        }
+        assert_eq!(split, full);
+    }
+
+    #[test]
+    fn r8_canny_edges_band_matches_oracle_thinning_hysteresis_and_splits() {
+        // Multi-tile width (149 -> tiles 0..64, 64..128, 128..149) with padded strides.
+        let (w, h) = (149usize, 83usize);
+        let src_s = w + 13;
+        let dst_s = w + 9;
+        let mut src = vec![20u8; src_s * h];
+
+        // Strong crisp bright rectangle (tests horizontal + vertical edges & thinning).
+        for y in 12..40 {
+            for x in 18..90 {
+                src[y * src_s + x] = 220;
+            }
+        }
+        // Diagonal bright triangle (tests 45° and 135° octant NMS across tile seam x=64).
+        for y in 48..76 {
+            for x in 45..110 {
+                if (x - 45) + (y - 48) < 36 {
+                    src[y * src_s + x] = 210;
+                }
+            }
+        }
+        // Weak-gradient bridge touching right side of rectangle (mag ~ 160, between low=100 & high=300)
+        // plus an isolated weak patch far away (must be suppressed!).
+        for y in 20..30 {
+            for x in 90..98 {
+                src[y * src_s + x] = 60;
+            }
+            for x in 120..135 {
+                src[y * src_s + x] = 60;
+            }
+        }
+
+        let (low, high) = (100u16, 300u16);
+
+        // Whole-frame naive oracle for Sobel L1 + octant NMS + 8-connected strong/weak hysteresis.
+        let mut mag = vec![0u16; w * h];
+        let mut dir = vec![0u8; w * h];
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let p = |xx: usize, yy: usize| src[yy * src_s + xx] as i32;
+                let gx = (p(x + 1, y - 1) + 2 * p(x + 1, y) + p(x + 1, y + 1))
+                    - (p(x - 1, y - 1) + 2 * p(x - 1, y) + p(x - 1, y + 1));
+                let gy = (p(x - 1, y + 1) + 2 * p(x, y + 1) + p(x + 1, y + 1))
+                    - (p(x - 1, y - 1) + 2 * p(x, y - 1) + p(x + 1, y - 1));
+                let ax = gx.abs();
+                let ay = gy.abs();
+                mag[y * w + x] = (ax + ay) as u16;
+                dir[y * w + x] = if ay * 128 < ax * 53 {
+                    0
+                } else if ay * 128 > ax * 309 {
+                    1
+                } else if (gx ^ gy) >= 0 {
+                    2
+                } else {
+                    3
+                };
+            }
+        }
+        let mut nms = vec![0u8; w * h];
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let m = mag[y * w + x];
+                if m == 0 || m < low {
+                    continue;
+                }
+                let (n1, n2) = match dir[y * w + x] {
+                    0 => (mag[y * w + x - 1], mag[y * w + x + 1]),
+                    1 => (mag[(y - 1) * w + x], mag[(y + 1) * w + x]),
+                    2 => (mag[(y - 1) * w + x - 1], mag[(y + 1) * w + x + 1]),
+                    _ => (mag[(y - 1) * w + x + 1], mag[(y + 1) * w + x - 1]),
+                };
+                if m >= n1 && m > n2 {
+                    nms[y * w + x] = if m >= high { 2 } else { 1 };
+                }
+            }
+        }
+        let mut want = vec![0u8; w * h];
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let v = nms[y * w + x];
+                if v == 2 {
+                    want[y * w + x] = 255;
+                } else if v == 1 {
+                    let mut has_strong = false;
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            if nms[(y as isize + dy) as usize * w + (x as isize + dx) as usize] == 2
+                            {
+                                has_strong = true;
+                            }
+                        }
+                    }
+                    if has_strong {
+                        want[y * w + x] = 255;
+                    }
+                }
+            }
+        }
+
+        let mut got = vec![0x77u8; dst_s * h];
+        r8_canny_edges_band(&src, src_s, &mut got, dst_s, w, h, low, high, 0..h);
+        for y in 0..h {
+            assert_eq!(
+                &got[y * dst_s..y * dst_s + w],
+                &want[y * w..y * w + w],
+                "Canny oracle mismatch on row {y}"
+            );
+        }
+        // Isolated weak box at x=120..135 must be fully suppressed.
+        for y in 18..32 {
+            for x in 118..137 {
+                assert_eq!(
+                    got[y * dst_s + x],
+                    0,
+                    "isolated weak edge leaked at ({x},{y})"
+                );
+            }
+        }
+        // Strong rectangle edge pixels must fire.
+        let edge_count: usize = want.iter().filter(|&&v| v == 255).count();
+        assert!(
+            edge_count > 200,
+            "expected rich Canny edges, got {edge_count}"
+        );
+
+        // Exact 3-way N-core band split parity.
+        let mut split = vec![0x77u8; dst_s * h];
+        {
+            let (b0, rest) = split.split_at_mut(23 * dst_s);
+            let (b1, b2) = rest.split_at_mut(34 * dst_s);
+            r8_canny_edges_band(&src, src_s, b0, dst_s, w, h, low, high, 0..23);
+            r8_canny_edges_band(&src, src_s, b1, dst_s, w, h, low, high, 23..57);
+            r8_canny_edges_band(&src, src_s, b2, dst_s, w, h, low, high, 57..h);
+        }
+        assert_eq!(split, got);
+    }
+
+    #[test]
+    fn r8_template_match_sad_8x8_16x16_subpixel_roi_and_rejection() {
+        let (w, h) = (96usize, 80usize);
+        let img_s = w + 12;
+        let mut img = vec![0u8; img_s * h];
+        for y in 0..h {
+            for x in 0..w {
+                img[y * img_s + x] =
+                    (((x * 37 + y * 53) ^ ((x >> 1) * 19) ^ ((y >> 1) * 29)) & 0xFF) as u8;
+            }
+        }
+
+        // 1. Exact matches for 8x8, 16x16, and generic 10x10 with padded template strides.
+        for &(sz, tx, ty) in &[(8usize, 43usize, 29usize), (16, 52, 41), (10, 27, 50)] {
+            let tpl_s = sz + 5;
+            let mut tpl = vec![0xAAu8; tpl_s * sz];
+            for r in 0..sz {
+                for c in 0..sz {
+                    tpl[r * tpl_s + c] = img[(ty + r) * img_s + (tx + c)];
+                }
+            }
+            let m = r8_template_match_sad(
+                &img,
+                img_s,
+                w,
+                h,
+                &tpl,
+                tpl_s,
+                sz,
+                (tx - 12)..(tx + 12),
+                (ty - 10)..(ty + 10),
+                500,
+            );
+            assert!(m.ok, "expected match for sz={sz}");
+            assert_eq!(m.sad, 0);
+            assert_eq!(m.x_q4, (tx as i16) * 16);
+            assert_eq!(m.y_q4, (ty as i16) * 16);
+        }
+
+        // 2. Subpixel Q4 parabolic refinement on a smooth 2D bowl shifted by (+0.5, +0.5) px.
+        let mut smooth = vec![0u8; w * h];
+        let eval_bowl = |x2: i32, y2: i32| -> u8 {
+            // Centered at (40.0, 32.0) in half-pixel units (80, 64).
+            let dx = x2 - 80;
+            let dy = y2 - 64;
+            let d2 = (dx * dx + dy * dy) / 6;
+            240i32.saturating_sub(d2).clamp(10, 240) as u8
+        };
+        for y in 0..h {
+            for x in 0..w {
+                smooth[y * w + x] = eval_bowl((x as i32) * 2, (y as i32) * 2);
+            }
+        }
+        // Extract 8x8 template sampled at (36.5, 28.5) -> top-left in half-px is (73, 57).
+        let mut tpl8 = [0u8; 64];
+        for r in 0..8 {
+            for c in 0..8 {
+                tpl8[r * 8 + c] = eval_bowl(73 + (c as i32) * 2, 57 + (r as i32) * 2);
+            }
+        }
+        let sub = r8_template_match_sad(&smooth, w, w, h, &tpl8, 8, 8, 28..46, 20..38, 2000);
+        assert!(sub.ok);
+        // True top-left is (36.5, 28.5) -> (584, 456) in Q4.
+        assert!(
+            (sub.x_q4 - 584).abs() <= 2 && (sub.y_q4 - 456).abs() <= 2,
+            "subpixel template match off: got ({}, {}), want ~(584, 456)",
+            sub.x_q4,
+            sub.y_q4
+        );
+
+        // 3. Rejection via tight max_sad and empty ROI.
+        let bad_tpl = [255u8; 64];
+        let rej = r8_template_match_sad(&img, img_s, w, h, &bad_tpl, 8, 8, 10..30, 10..30, 10);
+        assert!(!rej.ok);
+        let empty = r8_template_match_sad(&img, img_s, w, h, &tpl8, 8, 8, w..w + 5, 0..10, 10_000);
+        assert!(!empty.ok);
     }
 }
