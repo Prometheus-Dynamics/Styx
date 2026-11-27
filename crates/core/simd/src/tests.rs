@@ -235,6 +235,51 @@ fn dispatchers_match_the_oracle() {
     }
 }
 
+#[test]
+fn scalar_box2_swar_matches_naive_oracle() {
+    fn naive(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usize) {
+        for i in 0..width {
+            let sum = top[i * 2] as u16
+                + top[i * 2 + 1] as u16
+                + bottom[i * 2] as u16
+                + bottom[i * 2 + 1] as u16;
+            dst[i] = ((sum + 2) >> 2) as u8;
+        }
+    }
+
+    // Rounding edge cases packed into aligned quads (including 0, 1, 2, 254, 255 combinations).
+    let edge_top: [u8; 16] = [0, 0, 1, 0, 1, 1, 2, 0, 255, 255, 254, 255, 255, 0, 0, 255];
+    let edge_bot: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 254, 255, 255, 0, 255, 0];
+    let mut got = [0u8; 8];
+    let mut want = [0u8; 8];
+    scalar::box2_row(&edge_top, &edge_bot, &mut got, 8);
+    naive(&edge_top, &edge_bot, &mut want, 8);
+    assert_eq!(got, want);
+    assert_eq!(got, [0, 0, 1, 1, 255, 255, 128, 128]);
+
+    // Exhaustive widths and all 4-byte alignment combinations.
+    let top_buf = bytes(200, 11);
+    let bot_buf = bytes(200, 29);
+    let mut got_buf = [0u8; 100];
+    let mut want_buf = [0u8; 100];
+    for width in 0..=67 {
+        for off_t in 0..4 {
+            for off_b in 0..4 {
+                for off_d in 0..4 {
+                    let t = &top_buf[off_t..off_t + width * 2];
+                    let b = &bot_buf[off_b..off_b + width * 2];
+                    let g = &mut got_buf[off_d..off_d + width];
+                    let w = &mut want_buf[off_d..off_d + width];
+                    g.fill(0xaa);
+                    scalar::box2_row(t, b, g, width);
+                    naive(t, b, w, width);
+                    assert_eq!(g, w, "width={width} off=({off_t},{off_b},{off_d})");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
 mod x86_leaves {
     use super::super::x86::rows;

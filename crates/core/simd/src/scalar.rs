@@ -155,12 +155,66 @@ pub fn yuyv_chroma_row(a: &[u8], b: &[u8], dst: &mut [u8], width: usize) {
     }
 }
 
+/// Averages one 32-bit little-endian word from `top` (`[a0, a1, a2, a3]`) and `bottom`
+/// (`[c0, c1, c2, c3]`) into two output bytes `[out0, out1]` in bits `0..16` (bits `16..32`
+/// are unspecified; mask with `0xFFFF` or shift left by 16). Bit-exact with
+/// `((t0 + t1 + b0 + b1 + 2) >> 2)` because each 16-bit lane sum is at most `4 * 255 + 2 = 1022`.
+#[inline(always)]
+const fn box2_pair_u32(t: u32, b: u32) -> u32 {
+    const MASK: u32 = 0x00FF_00FF;
+    const ROUND: u32 = 0x0002_0002;
+    let sum = (t & MASK)
+        .wrapping_add(b & MASK)
+        .wrapping_add((t >> 8) & MASK)
+        .wrapping_add((b >> 8) & MASK)
+        .wrapping_add(ROUND);
+    let avg = (sum >> 2) & MASK;
+    // `avg` is `[out0, 0, out1, 0]` (LE); `avg >> 8` puts `out1` at byte 1 and `0` at byte 0.
+    avg | (avg >> 8)
+}
+
 /// 2x2 box average of two rows into `width` outputs, rounding half up.
+///
+/// Uses a 32-bit SWAR path (4 output pixels per iteration: 4 word loads + 1 word store instead of
+/// 16 byte loads + 4 byte stores) with an aligned word fast path for 32-bit MCUs (RV32 / Xtensa)
+/// and an unaligned + tail fallback.
 pub fn box2_row(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usize) {
-    for ((d, t), b) in dst[..width]
+    let top = &top[..width * 2];
+    let bottom = &bottom[..width * 2];
+    let dst = &mut dst[..width];
+
+    let quads = width / 4;
+    let mut done = 0;
+    if quads > 0
+        && (top.as_ptr() as usize | bottom.as_ptr() as usize | dst.as_ptr() as usize) & 3 == 0
+    {
+        // SAFETY: all three pointers were verified 4-byte aligned above, slice lengths are at least
+        // `quads * 8` (`top`/`bottom`) and `quads * 4` (`dst`), and every bit pattern is a valid
+        // `u32`.
+        let t_words = unsafe { core::slice::from_raw_parts(top.as_ptr().cast::<u32>(), quads * 2) };
+        // SAFETY: same alignment, length, and validity invariants as `t_words`.
+        let b_words =
+            unsafe { core::slice::from_raw_parts(bottom.as_ptr().cast::<u32>(), quads * 2) };
+        // SAFETY: same alignment, length, and validity invariants, and `dst` is uniquely borrowed.
+        let d_words =
+            unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u32>(), quads) };
+
+        for ((d, t), b) in d_words
+            .iter_mut()
+            .zip(t_words.as_chunks::<2>().0)
+            .zip(b_words.as_chunks::<2>().0)
+        {
+            let p01 = box2_pair_u32(u32::from_le(t[0]), u32::from_le(b[0])) & 0xFFFF;
+            let p23 = box2_pair_u32(u32::from_le(t[1]), u32::from_le(b[1]));
+            *d = (p01 | (p23 << 16)).to_le();
+        }
+        done = quads * 4;
+    }
+
+    for ((d, t), b) in dst[done..]
         .iter_mut()
-        .zip(top[..width * 2].as_chunks::<2>().0)
-        .zip(bottom[..width * 2].as_chunks::<2>().0)
+        .zip(top[done * 2..].as_chunks::<2>().0)
+        .zip(bottom[done * 2..].as_chunks::<2>().0)
     {
         let sum = t[0] as u16 + t[1] as u16 + b[0] as u16 + b[1] as u16;
         *d = ((sum + 2) >> 2) as u8;
