@@ -25762,6 +25762,667 @@ pub fn draw_modal_toast_rgb565(
     (toast_w, toast_h)
 }
 
+/// Pure-integer Q12 (`4096 == 1.0`) 3×3 inverse homography `m = [h0..h8]` (row-major) mapping
+/// destination pixel `(dx, dy)` to homogeneous source coordinates `(X, Y, W)`:
+/// - `X = m[0] * dx + m[1] * dy + m[2]`
+/// - `Y = m[3] * dx + m[4] * dy + m[5]`
+/// - `W = m[6] * dx + m[7] * dy + m[8]`
+/// - Source pixel `(sx, sy) = (X / W, Y / W)` whenever `W > 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Homography3x3Q12 {
+    /// Row-major 3×3 Q12 projective matrix `[h00, h01, h02, h10, h11, h12, h20, h21, h22]`.
+    pub m: [i32; 9],
+}
+
+impl Homography3x3Q12 {
+    /// Identity 3×3 homography (`sx = dx, sy = dy`).
+    #[inline(always)]
+    pub const fn identity() -> Self {
+        Self {
+            m: [4096, 0, 0, 0, 4096, 0, 0, 0, 4096],
+        }
+    }
+
+    /// Lifts a 2×3 [`Affine2x3Q12`] into an exact 3×3 projective matrix (`W = 4096`).
+    #[inline(always)]
+    pub const fn from_affine(aff: Affine2x3Q12) -> Self {
+        Self {
+            m: [
+                aff.a_q12, aff.b_q12, aff.tx_q12, aff.c_q12, aff.d_q12, aff.ty_q12, 0, 0, 4096,
+            ],
+        }
+    }
+}
+
+/// Pure-32-bit bilinear projective sample at homogeneous `(hx, hy, hw)` with safe `hw <= 0` and
+/// out-of-bounds rejection returning `border`, zero `u64`/`i64` math, zero overflow.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn sample_perspective_r8_q12(
+    src: &[u8],
+    src_stride: usize,
+    last_sx: usize,
+    last_sy: usize,
+    hx: i32,
+    hy: i32,
+    hw: i32,
+    border: u32,
+) -> u32 {
+    if hw <= 0 || hx < 0 || hy < 0 {
+        return border;
+    }
+    let wu = hw as u32;
+    let xu = hx as u32;
+    let yu = hy as u32;
+
+    let x0 = (xu / wu) as usize;
+    let xrem = xu - (x0 as u32) * wu;
+    if x0 > last_sx || (x0 == last_sx && xrem != 0) {
+        return border;
+    }
+    let y0 = (yu / wu) as usize;
+    let yrem = yu - (y0 as u32) * wu;
+    if y0 > last_sy || (y0 == last_sy && yrem != 0) {
+        return border;
+    }
+
+    let fx = if let Some(s) = xrem.checked_mul(256) {
+        s / wu
+    } else {
+        xrem / (wu >> 8).max(1)
+    };
+    let fy = if let Some(s) = yrem.checked_mul(256) {
+        s / wu
+    } else {
+        yrem / (wu >> 8).max(1)
+    };
+    let ix = 256 - fx;
+    let iy = 256 - fy;
+    let x1 = if x0 < last_sx { x0 + 1 } else { last_sx };
+    let y1 = if y0 < last_sy { y0 + 1 } else { last_sy };
+    let r0 = y0 * src_stride;
+    let r1 = y1 * src_stride;
+    let top = (src[r0 + x0] as u32) * ix + (src[r0 + x1] as u32) * fx;
+    let bot = (src[r1 + x0] as u32) * ix + (src[r1 + x1] as u32) * fx;
+    (top * iy + bot * fy + 32_768) >> 16
+}
+
+/// Pure-32-bit bilinear 3×3 perspective / bird's-eye-view (BEV) homography warp on `R8` images
+/// over output rows `dst_y_range` with safe `W <= 0` horizon/border rejection, **`sb = 0`
+/// aligned-`u32` 4px stores**, and **exact N-core band split parity**.
+///
+/// Steps `(X, Y, W)` incrementally along each scanline (zero multiplies per pixel) and evaluates
+/// exact pure-32-bit projective quotients `(X / W, Y / W)` with zero `u64`/`i64` division, zero
+/// floats, zero heap allocation, and zero `unsafe`. `dst_w` must be a multiple of 4.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_perspective_warp_q12_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_w: usize,
+    dst_h: usize,
+    homography: Homography3x3Q12,
+    border_value: u8,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (dst_w & 3) == 0,
+        "dst_w {dst_w} must be a multiple of 4 for aligned u32 R8 perspective warp"
+    );
+    assert!(
+        dst_y_range.end <= dst_h,
+        "dst_y_range {:?} exceeds dst_h {dst_h}",
+        dst_y_range
+    );
+    if dst_w == 0 || dst_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_words = dst_w / 4;
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        dst_stride_u32 >= dst_words && dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
+        "dst_band len/stride too small for {dst_w}x{dst_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    if src_w == 0 || src_h == 0 {
+        let fill_word = pack4_r8_u32(border_value, border_value, border_value, border_value);
+        for row_idx in 0..rows {
+            let drow =
+                &mut dst_band[row_idx * dst_stride_u32..row_idx * dst_stride_u32 + dst_words];
+            for d in drow.iter_mut() {
+                *d = fill_word;
+            }
+        }
+        return;
+    }
+    assert!(
+        src_stride >= src_w && src.len() >= (src_h - 1) * src_stride + src_w,
+        "src len/stride too small for {src_w}x{src_h}"
+    );
+
+    let m = homography.m;
+    let last_sx = src_w - 1;
+    let last_sy = src_h - 1;
+    let border = border_value as u32;
+    let y_start = dst_y_range.start;
+
+    for y in dst_y_range {
+        let yi = y as i32;
+        let mut hx = m[1].wrapping_mul(yi).wrapping_add(m[2]);
+        let mut hy = m[4].wrapping_mul(yi).wrapping_add(m[5]);
+        let mut hw = m[7].wrapping_mul(yi).wrapping_add(m[8]);
+        let drow = &mut dst_band
+            [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + dst_words];
+
+        for d in drow.iter_mut() {
+            let p0 =
+                sample_perspective_r8_q12(src, src_stride, last_sx, last_sy, hx, hy, hw, border);
+            hx = hx.wrapping_add(m[0]);
+            hy = hy.wrapping_add(m[3]);
+            hw = hw.wrapping_add(m[6]);
+
+            let p1 =
+                sample_perspective_r8_q12(src, src_stride, last_sx, last_sy, hx, hy, hw, border);
+            hx = hx.wrapping_add(m[0]);
+            hy = hy.wrapping_add(m[3]);
+            hw = hw.wrapping_add(m[6]);
+
+            let p2 =
+                sample_perspective_r8_q12(src, src_stride, last_sx, last_sy, hx, hy, hw, border);
+            hx = hx.wrapping_add(m[0]);
+            hy = hy.wrapping_add(m[3]);
+            hw = hw.wrapping_add(m[6]);
+
+            let p3 =
+                sample_perspective_r8_q12(src, src_stride, last_sx, last_sy, hx, hy, hw, border);
+            hx = hx.wrapping_add(m[0]);
+            hy = hy.wrapping_add(m[3]);
+            hw = hw.wrapping_add(m[6]);
+
+            *d = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+        }
+    }
+}
+
+/// Pure-32-bit exact `floor(total * pct / 100)` with zero `u64` math and zero overflow for all
+/// `total <= u32::MAX` and `pct <= 100`.
+#[inline(always)]
+const fn mul_div_100_u32(total: u32, pct: u32) -> u32 {
+    let q = total / 100;
+    let r = total - q * 100;
+    q * pct + (r * pct) / 100
+}
+
+/// Pure-32-bit robust percentile auto-contrast LUT builder directly on an `R8` image (or strided
+/// ROI) using a 1 KiB `[u32; 256]` stack histogram.
+///
+/// Finds the `low_pct` and `high_pct` clip percentiles (e.g. `1` and `99` for 1%/99% robust
+/// outlier-clipped stretch) and builds a monotonic `[u8; 256]` remap LUT mapping `<= lo → 0`,
+/// `>= hi → 255`, and linearly stretching `[lo..=hi] → [0..=255]`. Returns the identity LUT when
+/// the image is empty or uniform (`hi <= lo`).
+///
+/// Pairs with [`r8_apply_lut_band`] for `sb = 0` 4px-SWAR remapping. Pure `#![no_std]`, zero
+/// floats, zero 64-bit math/div, zero heap allocation, zero `unsafe`.
+pub fn r8_auto_contrast_build_lut(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    low_pct: u8,
+    high_pct: u8,
+) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    if width == 0 || height == 0 {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        return lut;
+    }
+    assert!(
+        src_stride >= width && src.len() >= (height - 1) * src_stride + width,
+        "src len {} / stride {src_stride} too small for {width}x{height}",
+        src.len()
+    );
+
+    let mut bins = [0u32; 256];
+    for y in 0..height {
+        let row = &src[y * src_stride..y * src_stride + width];
+        let (quads, tail) = row.as_chunks::<4>();
+        for q in quads {
+            bins[q[0] as usize] += 1;
+            bins[q[1] as usize] += 1;
+            bins[q[2] as usize] += 1;
+            bins[q[3] as usize] += 1;
+        }
+        for &b in tail {
+            bins[b as usize] += 1;
+        }
+    }
+
+    let total = (width as u32).saturating_mul(height as u32);
+    let lp = low_pct.min(99) as u32;
+    let hp = high_pct.clamp(lp as u8, 100) as u32;
+    let lo_target = mul_div_100_u32(total, lp);
+    let hi_target = mul_div_100_u32(total, hp).max(1);
+
+    let mut cdf = 0u32;
+    let mut lo = 0u8;
+    let mut lo_found = false;
+    let mut hi = 255u8;
+    for (i, &c) in bins.iter().enumerate() {
+        cdf = cdf.saturating_add(c);
+        if !lo_found && cdf > lo_target {
+            lo = i as u8;
+            lo_found = true;
+        }
+        if cdf >= hi_target {
+            hi = i as u8;
+            break;
+        }
+    }
+
+    if hi <= lo {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        return lut;
+    }
+
+    let span = (hi - lo) as u32;
+    let half = span >> 1;
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let v = i as u8;
+        *slot = if v <= lo {
+            0
+        } else if v >= hi {
+            255
+        } else {
+            ((((v - lo) as u32) * 255 + half) / span) as u8
+        };
+    }
+    lut
+}
+
+/// Aligned-`u32` **`sb = 0`** 4px-SWAR `R8` 256-entry LUT remap over rows `y_range`, with **exact
+/// N-core band split parity**.
+///
+/// Pairs with [`r8_auto_contrast_build_lut`], gamma LUTs, or arbitrary monotone/non-monotone tone
+/// maps: 1 aligned `u32` load + 4 byte LUT lookups + 1 aligned `u32` store per 4 pixels (`sb = 0`
+/// on RV32). `width` must be a multiple of 4. Pure `#![no_std]`, zero floats, zero division, zero
+/// heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_apply_lut_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    lut: &[u8; 256],
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 R8 LUT remap"
+    );
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let words = width / 4;
+    assert!(
+        src_stride_u32 >= words && dst_stride_u32 >= words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than width/4 ({words})"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride_u32 + words
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
+        "buffer lengths too small for y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let srow = &src[y * src_stride_u32..y * src_stride_u32 + words];
+        let drow =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+        for (d, &s) in drow.iter_mut().zip(srow) {
+            let b0 = lut[(s & 0xFF) as usize] as u32;
+            let b1 = lut[((s >> 8) & 0xFF) as usize] as u32;
+            let b2 = lut[((s >> 16) & 0xFF) as usize] as u32;
+            let b3 = lut[(s >> 24) as usize] as u32;
+            *d = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        }
+    }
+}
+
+/// Static `.rodata` `"0%"`..`"100%"` labels avoiding stack byte writes (`sb = 0` on RV32).
+const PCT_LABELS_0_100: [&str; 101] = [
+    "0%", "1%", "2%", "3%", "4%", "5%", "6%", "7%", "8%", "9%", "10%", "11%", "12%", "13%", "14%",
+    "15%", "16%", "17%", "18%", "19%", "20%", "21%", "22%", "23%", "24%", "25%", "26%", "27%",
+    "28%", "29%", "30%", "31%", "32%", "33%", "34%", "35%", "36%", "37%", "38%", "39%", "40%",
+    "41%", "42%", "43%", "44%", "45%", "46%", "47%", "48%", "49%", "50%", "51%", "52%", "53%",
+    "54%", "55%", "56%", "57%", "58%", "59%", "60%", "61%", "62%", "63%", "64%", "65%", "66%",
+    "67%", "68%", "69%", "70%", "71%", "72%", "73%", "74%", "75%", "76%", "77%", "78%", "79%",
+    "80%", "81%", "82%", "83%", "84%", "85%", "86%", "87%", "88%", "89%", "90%", "91%", "92%",
+    "93%", "94%", "95%", "96%", "97%", "98%", "99%", "100%",
+];
+
+/// Styling configuration for the circular progress / confidence ring HUD widget
+/// ([`draw_progress_ring_rgb565`] / [`Rgb565Canvas::draw_progress_ring_rgb565`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgressRingStyle {
+    /// Optional interior disc fill inside `inner_radius` (`None` = transparent).
+    pub bg: Option<[u8; 2]>,
+    /// Unfilled circular track ring color (`RGB565` in framebuffer byte order).
+    pub track_fg: [u8; 2],
+    /// Active filled progress arc color (sweeps clockwise from 12 o'clock).
+    pub active_fg: [u8; 2],
+    /// Centered label / percentage text color.
+    pub text_fg: [u8; 2],
+    /// Integer bitmap font scale for centered label (`1` = 8×8 glyph cell).
+    pub text_scale: usize,
+    /// When `true` and `label` is `None`, displays centered `"{pct}%"` inside the ring.
+    pub show_pct: bool,
+}
+
+impl ProgressRingStyle {
+    /// Crisp dark-mode confidence / progress ring palette for `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: Some(order.rgb(14, 20, 28)),
+            track_fg: order.rgb(36, 50, 66),
+            active_fg: order.rgb(48, 220, 132),
+            text_fg: order.rgb(232, 240, 248),
+            text_scale: 1,
+            show_pct: true,
+        }
+    }
+}
+
+#[inline(always)]
+const fn ring_pixel_active(dx: i32, dy: i32, pct: u8, ex: i32, ey: i32) -> bool {
+    if pct == 0 {
+        false
+    } else if pct >= 100 {
+        true
+    } else if pct == 50 {
+        dx >= 0
+    } else {
+        let before_end = dx * ey - dy * ex >= 0;
+        if pct < 50 {
+            dx >= 0 && before_end
+        } else {
+            dx >= 0 || before_end
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_ring_span_sb0_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    cx: i32,
+    py: usize,
+    dy: i32,
+    sx0: i32,
+    sx1: i32,
+    clip_x0: i32,
+    clip_x1: i32,
+    pct: u8,
+    ex: i32,
+    ey: i32,
+    active_fg: [u8; 2],
+    track_fg: [u8; 2],
+) {
+    let x0 = (cx + sx0).max(clip_x0);
+    let x1 = (cx + sx1 + 1).min(clip_x1);
+    if x0 >= x1 {
+        return;
+    }
+    if pct == 0 {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x0 as usize,
+            py,
+            (x1 - x0) as usize,
+            1,
+            track_fg,
+        );
+        return;
+    }
+    if pct >= 100 {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x0 as usize,
+            py,
+            (x1 - x0) as usize,
+            1,
+            active_fg,
+        );
+        return;
+    }
+
+    let mut run_start = x0;
+    let mut run_active = ring_pixel_active(x0 - cx, dy, pct, ex, ey);
+    let mut px = x0 + 1;
+    while px < x1 {
+        let act = ring_pixel_active(px - cx, dy, pct, ex, ey);
+        if act != run_active {
+            let col = if run_active { active_fg } else { track_fg };
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                run_start as usize,
+                py,
+                (px - run_start) as usize,
+                1,
+                col,
+            );
+            run_start = px;
+            run_active = act;
+        }
+        px += 1;
+    }
+    let col = if run_active { active_fg } else { track_fg };
+    fill_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        run_start as usize,
+        py,
+        (x1 - run_start) as usize,
+        1,
+        col,
+    );
+}
+
+/// Draws a pure-integer circular progress / confidence ring centered at `(cx, cy)` with
+/// `outer_radius`, `inner_radius`, progress `pct` (`0..=100`, sweeping clockwise from 12 o'clock),
+/// and optional centered text label (or auto `"{pct}%"` when `label` is `None` and
+/// `style.show_pct == true`).
+///
+/// Strictly clips all ring spans and centered text to `[cx - outer_radius ..= cx + outer_radius] ×
+/// [cy - outer_radius ..= cy + outer_radius]` intersected with `(fb_width, fb_height)`, emitting
+/// **`sb = 0` on RV32** with zero floats, zero libm, zero `atan2`, zero 64-bit math, zero heap
+/// allocation, and zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_progress_ring_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    cx: usize,
+    cy: usize,
+    outer_radius: usize,
+    inner_radius: usize,
+    pct: u8,
+    label: Option<&str>,
+    style: ProgressRingStyle,
+) {
+    if outer_radius == 0 || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    let r_out = outer_radius.min(2048) as i32;
+    let r_in = inner_radius.min(outer_radius.saturating_sub(1)) as i32;
+    let cx_i = cx as i32;
+    let cy_i = cy as i32;
+
+    let clip_x0 = (cx_i - r_out).max(0);
+    let clip_y0 = (cy_i - r_out).max(0);
+    let clip_x1 = (cx_i + r_out + 1).min(fb_width as i32);
+    let clip_y1 = (cy_i + r_out + 1).min(fb_height as i32);
+    if clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+        return;
+    }
+
+    let pct_c = pct.min(100);
+    let (ex, ey) = if pct_c > 0 && pct_c < 100 && pct_c != 50 {
+        let (c15, s15) = cos_sin_cdeg_q15((pct_c as i32) * 360);
+        (s15, -c15)
+    } else {
+        (0, -32_767)
+    };
+
+    let r_out_sq = (r_out * r_out) as u32;
+    let r_in_sq = (r_in * r_in) as u32;
+
+    let mut py_i = clip_y0;
+    while py_i < clip_y1 {
+        let py = py_i as usize;
+        let dy = py_i - cy_i;
+        let dy_sq = (dy * dy) as u32;
+        if dy_sq <= r_out_sq {
+            let x_out = isqrt_u32(r_out_sq - dy_sq) as i32;
+            if r_in > 0 && dy_sq < r_in_sq {
+                let x_in = isqrt_u32(r_in_sq - dy_sq) as i32;
+                if let Some(bg) = style.bg {
+                    let bx0 = (cx_i - x_in).max(clip_x0);
+                    let bx1 = (cx_i + x_in + 1).min(clip_x1);
+                    if bx0 < bx1 {
+                        fill_rect_rgb565(
+                            dst,
+                            stride,
+                            fb_width,
+                            fb_height,
+                            bx0 as usize,
+                            py,
+                            (bx1 - bx0) as usize,
+                            1,
+                            bg,
+                        );
+                    }
+                }
+                if -x_out < -x_in {
+                    draw_ring_span_sb0_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        cx_i,
+                        py,
+                        dy,
+                        -x_out,
+                        -x_in - 1,
+                        clip_x0,
+                        clip_x1,
+                        pct_c,
+                        ex,
+                        ey,
+                        style.active_fg,
+                        style.track_fg,
+                    );
+                }
+                if x_in < x_out {
+                    draw_ring_span_sb0_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        cx_i,
+                        py,
+                        dy,
+                        x_in + 1,
+                        x_out,
+                        clip_x0,
+                        clip_x1,
+                        pct_c,
+                        ex,
+                        ey,
+                        style.active_fg,
+                        style.track_fg,
+                    );
+                }
+            } else {
+                draw_ring_span_sb0_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    cx_i,
+                    py,
+                    dy,
+                    -x_out,
+                    x_out,
+                    clip_x0,
+                    clip_x1,
+                    pct_c,
+                    ex,
+                    ey,
+                    style.active_fg,
+                    style.track_fg,
+                );
+            }
+        }
+        py_i += 1;
+    }
+
+    let text_opt = match label {
+        Some(s) => Some(s),
+        None if style.show_pct => Some(PCT_LABELS_0_100[pct_c as usize]),
+        None => None,
+    };
+    if let Some(txt) = text_opt
+        && !txt.is_empty()
+        && style.text_scale > 0
+    {
+        let (tw, th) = measure_text_px(txt, style.text_scale);
+        let tx = cx_i - (tw as i32) / 2;
+        let ty = cy_i - (th as i32) / 2;
+        draw_text_clipped_sb0_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            clip_x0,
+            clip_y0,
+            clip_x1,
+            clip_y1,
+            tx,
+            ty,
+            txt,
+            style.text_scale,
+            style.text_fg,
+        );
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29691,6 +30352,35 @@ impl<'a> Rgb565Canvas<'a> {
             message,
             style,
         )
+    }
+
+    /// Draws a pure-integer circular progress / confidence ring centered at `(cx, cy)` with
+    /// `outer_radius`, `inner_radius`, progress `pct` (`0..=100`), and optional centered label
+    /// (`sb = 0` on RV32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_progress_ring_rgb565(
+        &mut self,
+        cx: usize,
+        cy: usize,
+        outer_radius: usize,
+        inner_radius: usize,
+        pct: u8,
+        label: Option<&str>,
+        style: ProgressRingStyle,
+    ) {
+        draw_progress_ring_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            cx,
+            cy,
+            outer_radius,
+            inner_radius,
+            pct,
+            label,
+            style,
+        );
     }
 }
 
@@ -41672,6 +42362,365 @@ mod tests {
                             assert_eq!(p, sentinel, "clipped toast leaked at ({x},{y})");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r8_perspective_warp_q12_band_matches_affine_projective_oracle_horizon_and_splits() {
+        let (sw, sh) = (32usize, 24usize);
+        let s_stride = sw + 5;
+        let mut src = vec![0xAAu8; sh * s_stride];
+        for y in 0..sh {
+            for x in 0..sw {
+                src[y * s_stride + x] = ((x * 7 + y * 9 + ((x ^ y) * 3)) & 0xFF) as u8;
+            }
+        }
+
+        let (dw, dh) = (32usize, 24usize);
+        let d_words = dw / 4;
+        let d_stride = d_words + 2;
+
+        // 1. Identity must be bit-for-bit exact copy.
+        let mut id_dst = vec![0x5555_5555u32; dh * d_stride];
+        r8_perspective_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut id_dst,
+            d_stride,
+            dw,
+            dh,
+            Homography3x3Q12::identity(),
+            77,
+            0..dh,
+        );
+        for y in 0..dh {
+            for x in 0..dw {
+                assert_eq!(
+                    id_dst[y * d_stride + (x / 4)].to_le_bytes()[x & 3],
+                    src[y * s_stride + x]
+                );
+            }
+            for p in d_words..d_stride {
+                assert_eq!(id_dst[y * d_stride + p], 0x5555_5555);
+            }
+        }
+
+        // 2. Lifted affine homography must match r8_affine_warp_q12_band within <= 1 LSB.
+        let aff = Affine2x3Q12::from_rotation_cdeg(16, 12, 1850, 8, -4);
+        let mut aff_out = vec![0x5555_5555u32; dh * d_stride];
+        let mut hom_out = vec![0x5555_5555u32; dh * d_stride];
+        r8_affine_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut aff_out,
+            d_stride,
+            dw,
+            dh,
+            aff,
+            42,
+            0..dh,
+        );
+        r8_perspective_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut hom_out,
+            d_stride,
+            dw,
+            dh,
+            Homography3x3Q12::from_affine(aff),
+            42,
+            0..dh,
+        );
+        for y in 0..dh {
+            for x in 0..dw {
+                let a = aff_out[y * d_stride + (x / 4)].to_le_bytes()[x & 3] as i32;
+                let h = hom_out[y * d_stride + (x / 4)].to_le_bytes()[x & 3] as i32;
+                assert!(
+                    (a - h).abs() <= 1,
+                    "affine vs homography at ({x},{y}): {a} vs {h}"
+                );
+            }
+        }
+
+        // 3. True projective BEV trapezoid with non-zero perspective terms AND W <= 0 horizon rows.
+        let bev = Homography3x3Q12 {
+            m: [
+                4096, 256, 8192, // X = 4096*dx + 256*dy + 8192
+                -128, 4608, 4096, // Y = -128*dx + 4608*dy + 4096
+                32, 320,
+                -1024, // W <= 0 for small (dx, dy) -> tests safe horizon border rejection!
+            ],
+        };
+        let mut bev_full = vec![0x5555_5555u32; dh * d_stride];
+        r8_perspective_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut bev_full,
+            d_stride,
+            dw,
+            dh,
+            bev,
+            99,
+            0..dh,
+        );
+        // Verify row 0, col 0 has W = -1024 <= 0 -> border_value 99.
+        assert_eq!(bev_full[0].to_le_bytes()[0], 99);
+
+        // Exact reference oracle using i64 math.
+        for y in 0..dh {
+            for x in 0..dw {
+                let hx = bev.m[0] as i64 * x as i64 + bev.m[1] as i64 * y as i64 + bev.m[2] as i64;
+                let hy = bev.m[3] as i64 * x as i64 + bev.m[4] as i64 * y as i64 + bev.m[5] as i64;
+                let hw = bev.m[6] as i64 * x as i64 + bev.m[7] as i64 * y as i64 + bev.m[8] as i64;
+                let want = if hw <= 0 || hx < 0 || hy < 0 {
+                    99u8
+                } else {
+                    let x0 = (hx / hw) as usize;
+                    let xrem = hx % hw;
+                    let y0 = (hy / hw) as usize;
+                    let yrem = hy % hw;
+                    if x0 > sw - 1
+                        || (x0 == sw - 1 && xrem != 0)
+                        || y0 > sh - 1
+                        || (y0 == sh - 1 && yrem != 0)
+                    {
+                        99u8
+                    } else {
+                        let fx = ((xrem * 256) / hw) as u64;
+                        let fy = ((yrem * 256) / hw) as u64;
+                        let ix = 256 - fx;
+                        let iy = 256 - fy;
+                        let x1 = (x0 + 1).min(sw - 1);
+                        let y1 = (y0 + 1).min(sh - 1);
+                        let top = src[y0 * s_stride + x0] as u64 * ix
+                            + src[y0 * s_stride + x1] as u64 * fx;
+                        let bot = src[y1 * s_stride + x0] as u64 * ix
+                            + src[y1 * s_stride + x1] as u64 * fx;
+                        ((top * iy + bot * fy + 32_768) >> 16) as u8
+                    }
+                };
+                let got = bev_full[y * d_stride + (x / 4)].to_le_bytes()[x & 3];
+                assert_eq!(got, want, "BEV oracle mismatch at ({x},{y})");
+            }
+        }
+
+        // Exact N-core split parity.
+        for splits in [2usize, 3, 5] {
+            let mut sp = vec![0x5555_5555u32; dh * d_stride];
+            for k in 0..splits {
+                let y0 = (k * dh) / splits;
+                let y1 = ((k + 1) * dh) / splits;
+                r8_perspective_warp_q12_band(
+                    &src,
+                    s_stride,
+                    sw,
+                    sh,
+                    &mut sp[y0 * d_stride..],
+                    d_stride,
+                    dw,
+                    dh,
+                    bev,
+                    99,
+                    y0..y1,
+                );
+            }
+            assert_eq!(sp, bev_full, "split={splits} mismatch");
+        }
+    }
+
+    #[test]
+    fn r8_auto_contrast_build_lut_and_r8_apply_lut_band_stretch_clip_and_split() {
+        // Empty and flat images -> identity LUT.
+        let id_empty = r8_auto_contrast_build_lut(&[], 0, 0, 0, 1, 99);
+        for (i, &v) in id_empty.iter().enumerate() {
+            assert_eq!(v, i as u8);
+        }
+        let flat = vec![80u8; 20 * 16];
+        assert_eq!(
+            r8_auto_contrast_build_lut(&flat, 20, 20, 16, 1, 99),
+            id_empty
+        );
+
+        // Low-contrast image in [60..=140] with 2 extreme outlier pixels (0 and 255):
+        // 1%/99% percentile stretch must ignore the 2 outliers and stretch [60..=140] -> [0..=255]!
+        let (w, h) = (40usize, 25usize); // 1000 pixels (1% = 10 px, 99% = 990 px)
+        let stride = w + 4;
+        let mut img = vec![0xEEu8; h * stride];
+        for y in 0..h {
+            for x in 0..w {
+                img[y * stride + x] = 60 + (((y * w + x) * 80) / (w * h - 1)) as u8;
+            }
+        }
+        img[0] = 0; // single black outlier
+        img[(h - 1) * stride + (w - 1)] = 255; // single white outlier
+
+        let lut = r8_auto_contrast_build_lut(&img, stride, w, h, 1, 99);
+        // Must be monotonically non-decreasing.
+        for i in 0..255 {
+            assert!(lut[i] <= lut[i + 1], "LUT not monotonic at {i}");
+        }
+        assert_eq!(lut[0], 0);
+        assert_eq!(lut[60], 0);
+        assert_eq!(lut[140], 255);
+        assert_eq!(lut[255], 255);
+        // Midpoint ~100 should map near 128.
+        assert!(
+            (lut[100] as i32 - 128).abs() <= 6,
+            "midpoint lut[100]={}",
+            lut[100]
+        );
+
+        // Test r8_apply_lut_band aligned-u32 oracle & exact N-core split parity.
+        let words = w / 4;
+        let u32_stride = words + 2;
+        let mut src_u32 = vec![0xAAAA_AAAAu32; h * u32_stride];
+        for y in 0..h {
+            for wx in 0..words {
+                let b = &img[y * stride + wx * 4..y * stride + wx * 4 + 4];
+                src_u32[y * u32_stride + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        }
+        let mut dst = vec![0x5555_5555u32; h * u32_stride];
+        r8_apply_lut_band(&src_u32, u32_stride, &mut dst, u32_stride, w, &lut, 0..h);
+        for y in 0..h {
+            for wx in 0..words {
+                let sb = src_u32[y * u32_stride + wx].to_le_bytes();
+                let db = dst[y * u32_stride + wx].to_le_bytes();
+                for lane in 0..4 {
+                    assert_eq!(db[lane], lut[sb[lane] as usize]);
+                }
+            }
+            for p in words..u32_stride {
+                assert_eq!(dst[y * u32_stride + p], 0x5555_5555);
+            }
+        }
+        for splits in [2usize, 3, 5] {
+            let mut sp = vec![0x5555_5555u32; h * u32_stride];
+            for k in 0..splits {
+                let y0 = (k * h) / splits;
+                let y1 = ((k + 1) * h) / splits;
+                r8_apply_lut_band(
+                    &src_u32,
+                    u32_stride,
+                    &mut sp[y0 * u32_stride..],
+                    u32_stride,
+                    w,
+                    &lut,
+                    y0..y1,
+                );
+            }
+            assert_eq!(sp, dst, "split={splits} mismatch");
+        }
+    }
+
+    #[test]
+    fn draw_progress_ring_rgb565_sweeps_monotonically_renders_text_clips_and_matches_canvas() {
+        let (fb_w, fb_h) = (120usize, 100usize);
+        let stride = fb_w * 2;
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let sentinel = order.rgb(120, 40, 200);
+            let style = ProgressRingStyle::default_for_order(order);
+            let bg_col = style.bg.unwrap();
+            let (cx, cy, r_out, r_in) = (56usize, 48usize, 26usize, 18usize);
+
+            let mut prev_active = 0usize;
+            for pct in [0u8, 25, 50, 75, 100] {
+                let mut fb_free = vec![0u8; fb_h * stride];
+                let mut fb_canvas = vec![0u8; fb_h * stride];
+                for chunk in fb_free.as_chunks_mut::<2>().0 {
+                    *chunk = sentinel;
+                }
+                fb_canvas.copy_from_slice(&fb_free);
+
+                draw_progress_ring_rgb565(
+                    &mut fb_free,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    cx,
+                    cy,
+                    r_out,
+                    r_in,
+                    pct,
+                    None,
+                    style,
+                );
+                {
+                    let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                    canvas.draw_progress_ring_rgb565(cx, cy, r_out, r_in, pct, None, style);
+                }
+                assert_eq!(fb_free, fb_canvas);
+
+                let (mut act_cnt, mut trk_cnt, mut bg_cnt, mut txt_cnt) =
+                    (0usize, 0usize, 0usize, 0usize);
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let p = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                        let in_box = x >= cx - r_out
+                            && x <= cx + r_out
+                            && y >= cy - r_out
+                            && y <= cy + r_out;
+                        if !in_box {
+                            assert_eq!(p, sentinel, "ring leaked outside bbox at ({x},{y})");
+                        } else if p == style.active_fg {
+                            act_cnt += 1;
+                        } else if p == style.track_fg {
+                            trk_cnt += 1;
+                        } else if p == bg_col {
+                            bg_cnt += 1;
+                        } else if p == style.text_fg {
+                            txt_cnt += 1;
+                        }
+                    }
+                }
+                assert!(bg_cnt > 0 && txt_cnt > 0, "missing bg/text at pct={pct}");
+                if pct == 0 {
+                    assert_eq!(act_cnt, 0);
+                    assert!(trk_cnt > 0);
+                } else {
+                    assert!(
+                        act_cnt > prev_active,
+                        "active pixels did not grow at pct={pct}"
+                    );
+                    if pct == 100 {
+                        assert_eq!(trk_cnt, 0);
+                    }
+                }
+                prev_active = act_cnt;
+            }
+
+            // Strict edge clipping when ring is centered near corner (6, 6).
+            let mut fb_clip = vec![0u8; fb_h * stride];
+            for chunk in fb_clip.as_chunks_mut::<2>().0 {
+                *chunk = sentinel;
+            }
+            draw_progress_ring_rgb565(
+                &mut fb_clip,
+                stride,
+                fb_w,
+                fb_h,
+                6,
+                6,
+                16,
+                10,
+                65,
+                Some("OK"),
+                style,
+            );
+            for y in 23..fb_h {
+                for x in 0..fb_w {
+                    let p = [fb_clip[y * stride + x * 2], fb_clip[y * stride + x * 2 + 1]];
+                    assert_eq!(p, sentinel, "clipped ring leaked below y=22 at ({x},{y})");
                 }
             }
         }
