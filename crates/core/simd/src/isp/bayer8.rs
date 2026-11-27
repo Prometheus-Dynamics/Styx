@@ -9,6 +9,8 @@ use core::ops::Range;
 
 use styx_format::CfaOrder;
 
+use super::ae_awb::{GammaCurve, GammaLut};
+
 /// Effective CFA order of a 2×2 window shifted vertically by 1 row (`y` odd).
 #[inline(always)]
 pub(crate) const fn cfa_flip_v(pattern: CfaOrder) -> CfaOrder {
@@ -965,20 +967,56 @@ impl Rgb565WbLut {
     /// Builds a white-balance LUT from Q8 channel gains `[r_gain_q8, g_gain_q8, b_gain_q8]`
     /// (`256 == 1.0×`), pure integer with zero floating point.
     pub const fn from_gains_q8(gains_q8: [u16; 3]) -> Self {
+        Self::from_gains_black_level_and_lut_q8(gains_q8, 0, &GammaLut::LINEAR.table)
+    }
+
+    /// Builds a fused 1-pass white-balance + arbitrary 8-bit tone/gamma/contrast LUT
+    /// (`sample -> gain_q8 -> tone_lut -> RGB565`), sharing the exact same 1536-byte stack table
+    /// across all WB RAW8/RAW10 demosaic kernels with zero extra memory pass or per-pixel cost.
+    pub const fn from_gains_and_lut_q8(gains_q8: [u16; 3], tone_lut: &[u8; 256]) -> Self {
+        Self::from_gains_black_level_and_lut_q8(gains_q8, 0, tone_lut)
+    }
+
+    /// Builds a fused 1-pass white-balance + sRGB/gamma LUT (`sample -> gain_q8 -> gamma ->
+    /// RGB565`), pure `const fn`, zero floating point, zero 64-bit division.
+    pub const fn from_gains_and_gamma_q8(gains_q8: [u16; 3], curve: GammaCurve) -> Self {
+        let gamma = GammaLut::from_curve(curve);
+        Self::from_gains_black_level_and_lut_q8(gains_q8, 0, &gamma.table)
+    }
+
+    /// Builds a fused 1-pass sensor black-level subtraction + white-balance + 8-bit tone LUT
+    /// (`sample.saturating_sub(black_level) -> gain_q8 -> tone_lut -> RGB565`), pure integer.
+    pub const fn from_gains_black_level_and_lut_q8(
+        gains_q8: [u16; 3],
+        black_level: u8,
+        tone_lut: &[u8; 256],
+    ) -> Self {
         let mut r = [0u16; 256];
         let mut g = [0u16; 256];
         let mut b = [0u16; 256];
         let mut i = 0usize;
         while i < 256 {
-            let rv = gain_q8_u8(i as u8, gains_q8[0]);
-            let gv = gain_q8_u8(i as u8, gains_q8[1]);
-            let bv = gain_q8_u8(i as u8, gains_q8[2]);
+            let s = (i as u8).saturating_sub(black_level);
+            let rv = tone_lut[gain_q8_u8(s, gains_q8[0]) as usize];
+            let gv = tone_lut[gain_q8_u8(s, gains_q8[1]) as usize];
+            let bv = tone_lut[gain_q8_u8(s, gains_q8[2]) as usize];
             r[i] = (rv as u16 & 0xF8) << 8;
             g[i] = (gv as u16 & 0xFC) << 3;
             b[i] = (bv as u16) >> 3;
             i += 1;
         }
         Self { r, g, b }
+    }
+
+    /// Builds a fused 1-pass black-level subtraction + white-balance + sRGB/gamma LUT, pure
+    /// `const fn`, zero floating point, zero 64-bit division.
+    pub const fn from_gains_black_level_and_gamma_q8(
+        gains_q8: [u16; 3],
+        black_level: u8,
+        curve: GammaCurve,
+    ) -> Self {
+        let gamma = GammaLut::from_curve(curve);
+        Self::from_gains_black_level_and_lut_q8(gains_q8, black_level, &gamma.table)
     }
 
     /// Packs one 8-bit `(r, g, b)` triplet through the pre-gained LUT into one `RGB565` pixel.
@@ -4278,6 +4316,75 @@ mod tests {
                     splits[2]..splits[3],
                 );
                 assert_eq!(sp10, full8);
+            }
+        }
+    }
+
+    #[test]
+    fn fused_wb_gamma_and_black_level_lut_matches_per_pixel_oracle() {
+        let gains = [340u16, 256, 390];
+        let black_level = 16u8;
+        let wb_srgb =
+            Rgb565WbLut::from_gains_black_level_and_gamma_q8(gains, black_level, GammaCurve::Srgb);
+        let wb_linear = Rgb565WbLut::from_gains_and_gamma_q8(gains, GammaCurve::Linear);
+        assert_eq!(wb_linear, Rgb565WbLut::from_gains_q8(gains));
+
+        let dst_w = 19usize;
+        let dst_h = 11usize;
+        let src_w = dst_w * 2;
+        let src_h = dst_h * 2;
+        let raw_s = src_w + 5;
+        let rgb_s = dst_w * 2 + 4;
+        let raw: std::vec::Vec<u8> = (0..raw_s * src_h)
+            .map(|i| ((i * 37 + 19) & 0xFF) as u8)
+            .collect();
+
+        for pattern in PATTERNS {
+            let mut got_le = vec![0xAAu8; rgb_s * dst_h];
+            let mut got_be = vec![0xAAu8; rgb_s * dst_h];
+            bayer8_quad_rgb565_le_wb_band(
+                &raw,
+                raw_s,
+                &mut got_le,
+                rgb_s,
+                dst_w,
+                pattern,
+                &wb_srgb,
+                0..dst_h,
+            );
+            bayer8_quad_rgb565_be_wb_band(
+                &raw,
+                raw_s,
+                &mut got_be,
+                rgb_s,
+                dst_w,
+                pattern,
+                &wb_srgb,
+                0..dst_h,
+            );
+
+            for y in 0..dst_h {
+                for x in 0..dst_w {
+                    let t0 = raw[(2 * y) * raw_s + 2 * x];
+                    let t1 = raw[(2 * y) * raw_s + 2 * x + 1];
+                    let b0 = raw[(2 * y + 1) * raw_s + 2 * x];
+                    let b1 = raw[(2 * y + 1) * raw_s + 2 * x + 1];
+                    let (r, g1, g2, b) = match pattern {
+                        CfaOrder::Rggb => (t0, t1, b0, b1),
+                        CfaOrder::Bggr => (b1, t1, b0, t0),
+                        CfaOrder::Grbg => (t1, t0, b1, b0),
+                        CfaOrder::Gbrg => (b0, t0, b1, t1),
+                    };
+                    let g = ((g1 as u16 + g2 as u16 + 1) >> 1) as u8;
+                    let map = |s: u8, gain: u16| -> u8 {
+                        let sub = s.saturating_sub(black_level);
+                        GammaLut::SRGB.apply(gain_q8_u8(sub, gain))
+                    };
+                    let want = pack_rgb565(map(r, gains[0]), map(g, gains[1]), map(b, gains[2]));
+                    let off = y * rgb_s + x * 2;
+                    assert_eq!([got_le[off], got_le[off + 1]], want.to_le_bytes());
+                    assert_eq!([got_be[off], got_be[off + 1]], want.to_be_bytes());
+                }
             }
         }
     }

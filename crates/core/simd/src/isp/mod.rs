@@ -19,10 +19,11 @@ pub mod poly;
 pub mod scalar;
 
 pub use ae_awb::{
-    BayerStats, Histogram256, LumaStats, MotionDiff, apply_luma_lut_r8_band,
+    BayerStats, GammaCurve, GammaLut, Histogram256, LumaStats, MotionDiff, apply_luma_lut_r8_band,
     apply_luma_lut_r8_in_place_band, apply_luma_lut_r8_in_place_row, apply_luma_lut_r8_row,
-    bayer8_stats_band, build_contrast_stretch_lut_r8, build_gain_lut_q8, compute_ae_exposure_step,
-    compute_gray_world_gains_q8, histogram_r8_band, luma_stats_r8_band, motion_diff_r8_band,
+    bayer8_stats_band, build_contrast_stretch_lut_r8, build_gain_lut_q8, build_gamma_lut_u8,
+    build_srgb_lut_u8, compute_ae_exposure_step, compute_gray_world_gains_q8, histogram_r8_band,
+    luma_stats_r8_band, motion_diff_r8_band,
 };
 pub use bayer8::{
     Rgb565WbLut, bayer8_full_luma_and_half_rgb565_be_band, bayer8_full_luma_and_half_rgb565_be_row,

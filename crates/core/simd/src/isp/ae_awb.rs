@@ -1452,6 +1452,296 @@ pub fn motion_diff_r8_band(
     }
 }
 
+/// Exact bit-by-bit restoring integer square root (zero divisions, zero `__udivdi3`).
+#[inline(always)]
+const fn isqrt_u64_nodiv(n: u64) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let shift = (63 - n.leading_zeros()) & !1;
+    let mut bit = 1u64 << shift;
+    let mut rem = n;
+    let mut res = 0u64;
+    while bit != 0 {
+        if rem >= res + bit {
+            rem -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    res as u32
+}
+
+/// Exact precomputed IEC 61966-2-1 sRGB OETF table (`round(255 * srgb_oetf(i / 255))`).
+const SRGB_ENCODE_LUT: [u8; 256] = [
+    0, 13, 22, 28, 34, 38, 42, 46, 50, 53, 56, 59, 61, 64, 66, 69, 71, 73, 75, 77, 79, 81, 83, 85,
+    86, 88, 90, 92, 93, 95, 96, 98, 99, 101, 102, 104, 105, 106, 108, 109, 110, 112, 113, 114, 115,
+    117, 118, 119, 120, 121, 122, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
+    137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 148, 149, 150, 151, 152, 153, 154,
+    155, 155, 156, 157, 158, 159, 159, 160, 161, 162, 163, 163, 164, 165, 166, 167, 167, 168, 169,
+    170, 170, 171, 172, 173, 173, 174, 175, 175, 176, 177, 178, 178, 179, 180, 180, 181, 182, 182,
+    183, 184, 185, 185, 186, 187, 187, 188, 189, 189, 190, 190, 191, 192, 192, 193, 194, 194, 195,
+    196, 196, 197, 197, 198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205, 206, 206,
+    207, 208, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215, 215, 216, 216, 217,
+    218, 218, 219, 219, 220, 220, 221, 221, 222, 222, 223, 223, 224, 224, 225, 226, 226, 227, 227,
+    228, 228, 229, 229, 230, 230, 231, 231, 232, 232, 233, 233, 234, 234, 235, 235, 236, 236, 237,
+    237, 238, 238, 238, 239, 239, 240, 240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246,
+    246, 246, 247, 247, 248, 248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254,
+    255, 255,
+];
+
+/// Exact precomputed display gamma `γ = 2.2` encoding table (`round(255 * (i / 255)^(1 / 2.2))`).
+const GAMMA_22_LUT: [u8; 256] = [
+    0, 21, 28, 34, 39, 43, 46, 50, 53, 56, 59, 61, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 85,
+    87, 89, 90, 92, 93, 95, 96, 98, 99, 101, 102, 103, 105, 106, 107, 109, 110, 111, 112, 114, 115,
+    116, 117, 118, 119, 120, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
+    136, 137, 138, 139, 140, 141, 142, 143, 144, 144, 145, 146, 147, 148, 149, 150, 151, 151, 152,
+    153, 154, 155, 156, 156, 157, 158, 159, 160, 160, 161, 162, 163, 164, 164, 165, 166, 167, 167,
+    168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 175, 176, 177, 178, 178, 179, 180, 180, 181,
+    182, 182, 183, 184, 184, 185, 186, 186, 187, 188, 188, 189, 190, 190, 191, 192, 192, 193, 194,
+    194, 195, 195, 196, 197, 197, 198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205,
+    206, 206, 207, 207, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215, 215, 216,
+    217, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 223, 223, 224, 224, 225, 225, 226, 226,
+    227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232, 232, 233, 233, 234, 234, 235, 235, 236,
+    236, 237, 237, 238, 238, 239, 239, 240, 240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245,
+    246, 246, 247, 247, 248, 248, 249, 249, 249, 250, 250, 251, 251, 252, 252, 253, 253, 254, 254,
+    255, 255,
+];
+
+/// Exact `γ = 2.0` display encoding table (`round(255 * sqrt(i / 255)) == round(sqrt(255 * i))`),
+/// computed at compile time with zero floats (`(isqrt(4 * 255 * i) + 1) >> 1` is 0-LSB exact).
+const fn gamma_20_lut_u8() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = ((isqrt_u64_nodiv((4 * 255 * i) as u64) + 1) >> 1) as u8;
+        i += 1;
+    }
+    lut
+}
+
+const GAMMA_20_LUT: [u8; 256] = gamma_20_lut_u8();
+
+/// Identity 256-entry table (`[0, 1, ..., 255]`).
+const fn identity_lut_u8() -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = i as u8;
+        i += 1;
+    }
+    lut
+}
+
+/// Pure-integer display tone-mapping curve selection for [`GammaLut`] and fused 1-pass
+/// [`crate::isp::Rgb565WbLut`] construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GammaCurve {
+    /// Identity linear mapping (`out = in`).
+    Linear,
+    /// Exact IEC 61966-2-1 sRGB OETF (linear sensor → sRGB LCD display).
+    Srgb,
+    /// Exact `γ = 2.0` square-root encoding (`out = round(255 * sqrt(in / 255))`).
+    Gamma20,
+    /// Exact `γ = 2.2` display encoding (`out = round(255 * (in / 255)^(1 / 2.2))`).
+    Gamma22,
+    /// Custom pure-integer display gamma in Q8 (`256 == 1.0`, `512 == 2.0`, `563 == 2.2`; applies
+    /// `out = round(255 * (in / 255)^(256 / gamma_q8))`, accurate within `<= 1 LSB` with zero
+    /// floating point and zero 64-bit division).
+    CustomQ8(u16),
+}
+
+/// Returns the exact precomputed 256-entry IEC 61966-2-1 sRGB encoding LUT (`linear → sRGB`).
+pub const fn build_srgb_lut_u8() -> [u8; 256] {
+    SRGB_ENCODE_LUT
+}
+
+/// Builds a 256-entry pure-integer display gamma LUT (`out = round(255 * (in / 255)^(256 /
+/// gamma_q8))`, where `gamma_q8 == 256` is linear `1.0`, `512` is `2.0`, `563` is `2.2`).
+///
+/// Uses Q24 fixed-point binary exponentiation + bit-by-bit restoring `isqrt` (`<= 1 LSB` error
+/// across all positive Q8 gammas, 0 LSB on `128`, `256`, `512`), pure `const fn`, zero floats,
+/// zero 64-bit division, zero allocation.
+pub const fn build_gamma_lut_u8(gamma_q8: u16) -> [u8; 256] {
+    if gamma_q8 == 256 {
+        return identity_lut_u8();
+    }
+    if gamma_q8 == 512 {
+        return GAMMA_20_LUT;
+    }
+    if gamma_q8 == 0 {
+        let mut lut = [255u8; 256];
+        lut[0] = 0;
+        return lut;
+    }
+
+    // Exponent e = 256 / gamma_q8 represented in Q12 (4096 == 1.0), pure 32-bit `divu`.
+    let g32 = gamma_q8 as u32;
+    let exp_q12 = ((4096u32 * 256u32) + (g32 >> 1)) / g32;
+    let int_p = exp_q12 >> 12;
+    let frac = exp_q12 & 0x0FFF;
+
+    let mut lut = [0u8; 256];
+    lut[255] = 255;
+
+    const ONE_Q24: u64 = 1u64 << 24;
+    const HALF_Q24: u64 = 1u64 << 23;
+
+    let mut i = 1usize;
+    while i < 255 {
+        // 255 * (1 << 24) + 127 = 4_278_190_207 <= u32::MAX (pure 32-bit `divu`).
+        let x_q24 = ((((i as u32) << 24) + 127) / 255) as u64;
+        let mut acc = ONE_Q24;
+
+        // Integer part via O(log int_p) binary exponentiation in Q24.
+        let mut p = int_p;
+        let mut base = x_q24;
+        while p > 0 {
+            if (p & 1) != 0 {
+                acc = (acc * base + HALF_Q24) >> 24;
+            }
+            p >>= 1;
+            if p > 0 {
+                base = (base * base + HALF_Q24) >> 24;
+            }
+        }
+
+        // 12 fractional exponent bits (1/2, 1/4, ..., 1/4096) via exact division-free isqrt.
+        let mut root = x_q24;
+        let mut bit = 1u32 << 11;
+        while bit != 0 {
+            root = isqrt_u64_nodiv(root << 24) as u64;
+            if (frac & bit) != 0 {
+                acc = (acc * root + HALF_Q24) >> 24;
+            }
+            bit >>= 1;
+        }
+
+        let v = (acc * 255 + HALF_Q24) >> 24;
+        lut[i] = if v > 255 { 255 } else { v as u8 };
+        i += 1;
+    }
+    lut
+}
+
+/// 256-byte pure-integer tone-mapping / gamma LUT for `R8` frames and fused 1-pass
+/// [`crate::isp::Rgb565WbLut`] Bayer demosaic (zero heap, zero float, zero `unsafe`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GammaLut {
+    pub table: [u8; 256],
+}
+
+impl GammaLut {
+    /// Identity linear LUT (`out = in`).
+    pub const LINEAR: Self = Self {
+        table: identity_lut_u8(),
+    };
+    /// Exact IEC 61966-2-1 sRGB OETF LUT (`linear → sRGB`).
+    pub const SRGB: Self = Self {
+        table: SRGB_ENCODE_LUT,
+    };
+    /// Exact `γ = 2.0` (`sqrt`) LUT.
+    pub const GAMMA_20: Self = Self {
+        table: GAMMA_20_LUT,
+    };
+    /// Exact `γ = 2.2` display gamma LUT.
+    pub const GAMMA_22: Self = Self {
+        table: GAMMA_22_LUT,
+    };
+
+    /// Builds a [`GammaLut`] from a [`GammaCurve`] preset or custom Q8 gamma (`const fn`).
+    pub const fn from_curve(curve: GammaCurve) -> Self {
+        match curve {
+            GammaCurve::Linear => Self::LINEAR,
+            GammaCurve::Srgb => Self::SRGB,
+            GammaCurve::Gamma20 => Self::GAMMA_20,
+            GammaCurve::Gamma22 => Self::GAMMA_22,
+            GammaCurve::CustomQ8(g) => Self {
+                table: build_gamma_lut_u8(g),
+            },
+        }
+    }
+
+    /// Builds a [`GammaLut`] from a Q8 display gamma (`256 == 1.0`, `563 == 2.2`).
+    pub const fn from_gamma_q8(gamma_q8: u16) -> Self {
+        Self {
+            table: build_gamma_lut_u8(gamma_q8),
+        }
+    }
+
+    /// Wraps an arbitrary 256-entry 8-bit tone/contrast LUT (e.g. from
+    /// [`Histogram256::build_contrast_stretch_lut_r8`]).
+    pub const fn from_table(table: [u8; 256]) -> Self {
+        Self { table }
+    }
+
+    /// Maps one 8-bit sample through this LUT.
+    #[inline(always)]
+    pub const fn apply(&self, v: u8) -> u8 {
+        self.table[v as usize]
+    }
+
+    /// Composes `self` followed by `second` (`out[i] = second[self[i]]`) into a single 256-byte
+    /// LUT (e.g. contrast stretch + sRGB gamma with zero extra memory pass).
+    pub const fn compose(&self, second: &Self) -> Self {
+        let mut out = [0u8; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            out[i] = second.table[self.table[i] as usize];
+            i += 1;
+        }
+        Self { table: out }
+    }
+
+    /// Applies this LUT to one `R8` row (`src` → `dst`, 4 px/step).
+    #[inline(always)]
+    pub fn apply_r8_row(&self, src: &[u8], dst: &mut [u8], width: usize) {
+        apply_luma_lut_r8_row(src, dst, width, &self.table);
+    }
+
+    /// Applies this LUT in place to one `R8` row (4 px/step).
+    #[inline(always)]
+    pub fn apply_r8_in_place_row(&self, row: &mut [u8], width: usize) {
+        apply_luma_lut_r8_in_place_row(row, width, &self.table);
+    }
+
+    /// Applies this LUT over `R8` rows `y_range` (`src` → `dst_band`, N-core band friendly).
+    #[inline(always)]
+    pub fn apply_r8_band(
+        &self,
+        src: &[u8],
+        src_stride: usize,
+        dst_band: &mut [u8],
+        dst_stride: usize,
+        width: usize,
+        y_range: Range<usize>,
+    ) {
+        apply_luma_lut_r8_band(
+            src,
+            src_stride,
+            dst_band,
+            dst_stride,
+            width,
+            &self.table,
+            y_range,
+        );
+    }
+
+    /// Applies this LUT in place over `rows` rows of an `R8` band.
+    #[inline(always)]
+    pub fn apply_r8_in_place_band(
+        &self,
+        band: &mut [u8],
+        stride: usize,
+        width: usize,
+        rows: usize,
+    ) {
+        apply_luma_lut_r8_in_place_band(band, stride, width, &self.table, rows);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2111,5 +2401,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn gamma_lut_srgb_and_custom_q8_match_float_oracle_and_compose() {
+        // 1. Exact 0-LSB match for IEC 61966-2-1 sRGB, gamma 2.2, gamma 2.0, linear.
+        let srgb = build_srgb_lut_u8();
+        assert_eq!(srgb, GammaLut::SRGB.table);
+        assert_eq!(GammaLut::from_curve(GammaCurve::Srgb), GammaLut::SRGB);
+        for (i, &srgb_v) in srgb.iter().enumerate() {
+            let u = i as f64 / 255.0;
+            let srgb_f = if u <= 0.003_130_8 {
+                12.92 * u
+            } else {
+                1.055 * u.powf(1.0 / 2.4) - 0.055
+            };
+            assert_eq!(
+                srgb_v,
+                (255.0 * srgb_f).round() as u8,
+                "sRGB mismatch at {i}"
+            );
+            assert_eq!(
+                GammaLut::GAMMA_22.table[i],
+                (255.0 * u.powf(1.0 / 2.2)).round() as u8,
+                "gamma 2.2 mismatch at {i}"
+            );
+            assert_eq!(
+                GammaLut::GAMMA_20.table[i],
+                (255.0 * u.sqrt()).round() as u8,
+                "gamma 2.0 mismatch at {i}"
+            );
+            assert_eq!(GammaLut::LINEAR.table[i], i as u8);
+        }
+
+        // 2. Arbitrary Q8 gamma curves match f64 powf within <= 1 LSB (0 LSB on 128/256/512).
+        for gamma_q8 in [16u16, 64, 128, 256, 384, 461, 512, 563, 768, 1024] {
+            let lut = build_gamma_lut_u8(gamma_q8);
+            assert_eq!(lut, GammaLut::from_gamma_q8(gamma_q8).table);
+            assert_eq!(lut[0], 0);
+            assert_eq!(lut[255], 255);
+            let e = 256.0 / gamma_q8 as f64;
+            for (i, &got) in lut.iter().enumerate() {
+                let want = (255.0 * (i as f64 / 255.0).powf(e)).round() as u8;
+                let tol = if matches!(gamma_q8, 128 | 256 | 512) {
+                    0
+                } else {
+                    1
+                };
+                assert!(
+                    got.abs_diff(want) <= tol,
+                    "gamma_q8={gamma_q8} at i={i}: got={got} want={want}"
+                );
+                if i > 0 {
+                    assert!(
+                        got >= lut[i - 1],
+                        "non-monotonic gamma_q8={gamma_q8} at i={i}"
+                    );
+                }
+            }
+        }
+        // Edge: gamma_q8 == 0 maps 0->0 and 1..=255->255 without panicking.
+        let g0 = build_gamma_lut_u8(0);
+        assert_eq!(g0[0], 0);
+        assert_eq!(g0[1], 255);
+
+        // 3. Compose + R8 band application match sequential application bit-for-bit.
+        let gain_lut = GammaLut::from_table(build_gain_lut_q8(320));
+        let composed = gain_lut.compose(&GammaLut::SRGB);
+        let src: std::vec::Vec<u8> = (0..64 * 8).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+        let mut seq = vec![0u8; src.len()];
+        let mut fused = vec![0u8; src.len()];
+        gain_lut.apply_r8_band(&src, 64, &mut seq, 64, 64, 0..8);
+        GammaLut::SRGB.apply_r8_in_place_band(&mut seq, 64, 64, 8);
+        composed.apply_r8_band(&src, 64, &mut fused, 64, 64, 0..8);
+        assert_eq!(fused, seq);
     }
 }
