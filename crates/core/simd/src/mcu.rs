@@ -13006,6 +13006,700 @@ pub fn r8_track_corners_sad_band(
     }
 }
 
+/// Borrowed single-plane `R8` image view representing one level of a grayscale image pyramid
+/// (level `0` = full resolution, level `1` = 1/2× via [`r8_box_downscale_2x_band`], level `2` =
+/// 1/4×, etc.) for [`r8_track_corners_pyramidal_sad_band`].
+#[derive(Clone, Copy, Debug)]
+pub struct R8Level<'a> {
+    pub data: &'a [u8],
+    pub stride: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl<'a> R8Level<'a> {
+    #[inline(always)]
+    pub const fn new(data: &'a [u8], stride: usize, width: usize, height: usize) -> Self {
+        Self {
+            data,
+            stride,
+            width,
+            height,
+        }
+    }
+}
+
+/// Pure-integer, zero-allocation multi-scale pyramidal 7×7 block-SAD optical-flow tracker across
+/// 1-, 2-, or 3-level (or deeper) `2×` [`r8_box_downscale_2x_band`] pyramids over corner range
+/// `point_range`, writing `point_range.len()` [`FlowTrack`] results starting at `out_band[0]`.
+///
+/// `prev_levels` and `curr_levels` are ordered fine-to-coarse (`[L0, L1]` or `[L0, L1, L2]`).
+/// Coarse-to-fine displacement propagation extends tracking range from `±8` px (single-level) to
+/// `±32+` px/frame while retaining Q4 (`16 == 1.0` px) parabolic subpixel refinement at level `0`
+/// and **exact N-core `point_range` split parity**. Zero floats, zero 64-bit division, zero heap
+/// allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_track_corners_pyramidal_sad_band(
+    prev_levels: &[R8Level<'_>],
+    curr_levels: &[R8Level<'_>],
+    corners: &[FastCorner],
+    search_radius: usize,
+    max_sad: u16,
+    point_range: Range<usize>,
+    out_band: &mut [FlowTrack],
+) {
+    assert!(
+        point_range.end <= corners.len(),
+        "point_range end {} exceeds corners len {}",
+        point_range.end,
+        corners.len()
+    );
+    let len = point_range.len();
+    assert!(
+        out_band.len() >= len,
+        "out_band len {} smaller than point_range len {}",
+        out_band.len(),
+        len
+    );
+    let n_levels = prev_levels.len().min(curr_levels.len());
+    if len == 0 || n_levels == 0 {
+        return;
+    }
+
+    let r = search_radius.clamp(1, 8) as isize;
+    let mut tpl = [0u8; 49];
+
+    for (idx, corner) in corners[point_range].iter().enumerate() {
+        let cx0 = corner.x as usize;
+        let cy0 = corner.y as usize;
+        let base_x_q4 = (cx0 as i32) * 16;
+        let base_y_q4 = (cy0 as i32) * 16;
+
+        let p0 = prev_levels[0];
+        let c0 = curr_levels[0];
+        if p0.width < 7
+            || p0.height < 7
+            || c0.width < 7
+            || c0.height < 7
+            || cx0 < 3
+            || cx0 + 3 >= p0.width
+            || cy0 < 3
+            || cy0 + 3 >= p0.height
+        {
+            out_band[idx] = FlowTrack {
+                x_q4: clamp_i16(base_x_q4),
+                y_q4: clamp_i16(base_y_q4),
+                dx_q4: 0,
+                dy_q4: 0,
+                sad: u16::MAX,
+                ok: false,
+            };
+            continue;
+        }
+
+        let mut guess_dx = 0isize;
+        let mut guess_dy = 0isize;
+        let mut final_best_x = cx0;
+        let mut final_best_y = cy0;
+        let mut final_sad = u32::MAX;
+
+        for lvl in (0..n_levels).rev() {
+            let pl = prev_levels[lvl];
+            let cl = curr_levels[lvl];
+            let cx = cx0 >> lvl;
+            let cy = cy0 >> lvl;
+            if pl.width < 7
+                || pl.height < 7
+                || cl.width < 7
+                || cl.height < 7
+                || cx < 3
+                || cx + 3 >= pl.width
+                || cy < 3
+                || cy + 3 >= pl.height
+            {
+                if lvl > 0 {
+                    guess_dx *= 2;
+                    guess_dy *= 2;
+                }
+                continue;
+            }
+
+            let max_cx = cl.width - 4;
+            let max_cy = cl.height - 4;
+
+            let x0 = cx - 3;
+            let y0 = cy - 3;
+            for row in 0..7 {
+                let src_off = (y0 + row) * pl.stride + x0;
+                tpl[row * 7..row * 7 + 7].copy_from_slice(&pl.data[src_off..src_off + 7]);
+            }
+
+            let seed_x = (cx as isize + guess_dx).clamp(3, max_cx as isize) as usize;
+            let seed_y = (cy as isize + guess_dy).clamp(3, max_cy as isize) as usize;
+
+            let mut best_x = seed_x;
+            let mut best_y = seed_y;
+            let mut best_sad = sad_7x7_pruned(&tpl, cl.data, cl.stride, seed_x, seed_y, u32::MAX);
+
+            let min_sx = (seed_x as isize - r).max(3) as usize;
+            let max_sx = (seed_x as isize + r).min(max_cx as isize) as usize;
+            let min_sy = (seed_y as isize - r).max(3) as usize;
+            let max_sy = (seed_y as isize + r).min(max_cy as isize) as usize;
+
+            if best_sad > 0 {
+                for sy in min_sy..=max_sy {
+                    for sx in min_sx..=max_sx {
+                        if sx == seed_x && sy == seed_y {
+                            continue;
+                        }
+                        let s = sad_7x7_pruned(&tpl, cl.data, cl.stride, sx, sy, best_sad);
+                        if s < best_sad {
+                            best_sad = s;
+                            best_x = sx;
+                            best_y = sy;
+                            if best_sad == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    if best_sad == 0 {
+                        break;
+                    }
+                }
+            }
+
+            if lvl > 0 {
+                guess_dx = (best_x as isize - cx as isize) * 2;
+                guess_dy = (best_y as isize - cy as isize) * 2;
+            } else {
+                final_best_x = best_x;
+                final_best_y = best_y;
+                final_sad = best_sad;
+            }
+        }
+
+        let max_cx0 = c0.width - 4;
+        let max_cy0 = c0.height - 4;
+        let ok = final_sad <= max_sad as u32;
+        let (sub_x, sub_y) = if ok && final_sad > 0 {
+            let sx = if final_best_x > 3 && final_best_x < max_cx0 {
+                let sl = sad_7x7_pruned(
+                    &tpl,
+                    c0.data,
+                    c0.stride,
+                    final_best_x - 1,
+                    final_best_y,
+                    u32::MAX,
+                );
+                let sr = sad_7x7_pruned(
+                    &tpl,
+                    c0.data,
+                    c0.stride,
+                    final_best_x + 1,
+                    final_best_y,
+                    u32::MAX,
+                );
+                parabolic_sub_q4(sl, final_sad, sr)
+            } else {
+                0
+            };
+            let sy = if final_best_y > 3 && final_best_y < max_cy0 {
+                let su = sad_7x7_pruned(
+                    &tpl,
+                    c0.data,
+                    c0.stride,
+                    final_best_x,
+                    final_best_y - 1,
+                    u32::MAX,
+                );
+                let sd = sad_7x7_pruned(
+                    &tpl,
+                    c0.data,
+                    c0.stride,
+                    final_best_x,
+                    final_best_y + 1,
+                    u32::MAX,
+                );
+                parabolic_sub_q4(su, final_sad, sd)
+            } else {
+                0
+            };
+            (sx, sy)
+        } else {
+            (0, 0)
+        };
+
+        let x_q4 = (final_best_x as i32) * 16 + sub_x;
+        let y_q4 = (final_best_y as i32) * 16 + sub_y;
+        out_band[idx] = FlowTrack {
+            x_q4: clamp_i16(x_q4),
+            y_q4: clamp_i16(y_q4),
+            dx_q4: clamp_i16(x_q4 - base_x_q4),
+            dy_q4: clamp_i16(y_q4 - base_y_q4),
+            sad: final_sad.min(u16::MAX as u32) as u16,
+            ok,
+        };
+    }
+}
+
+/// Robust pure-integer ego-motion & outlier-rejection summary estimated from a slice of
+/// [`FlowTrack`] optical-flow tracks by [`flow_estimate_motion_q4`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowMotion {
+    /// Robust median horizontal displacement in Q4 (`16 == 1.0` px).
+    pub dx_q4: i16,
+    /// Robust median vertical displacement in Q4 (`16 == 1.0` px).
+    pub dy_q4: i16,
+    /// Median Absolute Deviation (MAD) of `dx_q4` across valid tracks in Q4.
+    pub mad_x_q4: u16,
+    /// Median Absolute Deviation (MAD) of `dy_q4` across valid tracks in Q4.
+    pub mad_y_q4: u16,
+    /// Number of valid (`ok == true`) tracks within the inlier gate around `(dx_q4, dy_q4)`.
+    pub inliers: u16,
+    /// Total number of valid (`ok == true`) tracks considered.
+    pub valid_tracks: u16,
+}
+
+fn shell_sort_i16(slice: &mut [i16]) {
+    let n = slice.len();
+    let mut gap = n >> 1;
+    while gap > 0 {
+        for i in gap..n {
+            let v = slice[i];
+            let mut j = i;
+            while j >= gap && slice[j - gap] > v {
+                slice[j] = slice[j - gap];
+                j -= gap;
+            }
+            slice[j] = v;
+        }
+        gap >>= 1;
+    }
+}
+
+fn shell_sort_u16(slice: &mut [u16]) {
+    let n = slice.len();
+    let mut gap = n >> 1;
+    while gap > 0 {
+        for i in gap..n {
+            let v = slice[i];
+            let mut j = i;
+            while j >= gap && slice[j - gap] > v {
+                slice[j] = slice[j - gap];
+                j -= gap;
+            }
+            slice[j] = v;
+        }
+        gap >>= 1;
+    }
+}
+
+/// Exact lower-median (order statistic `k = (n - 1) / 2`) over `i16` values via 16-step
+/// value-domain binary search: zero heap allocation and O(1) stack for arbitrarily large slices.
+fn exact_median_i16_tracks(tracks: &[FlowTrack], valid_n: usize, is_x: bool) -> i16 {
+    let target = (valid_n - 1) / 2;
+    let mut lo = i16::MIN as i32;
+    let mut hi = i16::MAX as i32;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let mut count_le = 0usize;
+        for t in tracks {
+            if t.ok {
+                let v = if is_x { t.dx_q4 } else { t.dy_q4 } as i32;
+                if v <= mid {
+                    count_le += 1;
+                }
+            }
+        }
+        if count_le > target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo as i16
+}
+
+/// Exact lower-median absolute deviation (`|v - med|`) over `u16` via 16-step value-domain binary
+/// search (zero heap allocation, O(1) stack).
+fn exact_mad_u16_tracks(tracks: &[FlowTrack], valid_n: usize, med: i16, is_x: bool) -> u16 {
+    let target = (valid_n - 1) / 2;
+    let mut lo = 0u32;
+    let mut hi = u16::MAX as u32;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let mut count_le = 0usize;
+        for t in tracks {
+            if t.ok {
+                let v = if is_x { t.dx_q4 } else { t.dy_q4 };
+                if (v.abs_diff(med) as u32) <= mid {
+                    count_le += 1;
+                }
+            }
+        }
+        if count_le > target {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo as u16
+}
+
+/// Computes robust pure-integer ego-motion translation `(dx_q4, dy_q4)`, per-axis MAD spread
+/// `(mad_x_q4, mad_y_q4)`, and outlier-rejected inlier count from a slice of [`FlowTrack`]s.
+///
+/// - Uses a fast L1-hot stack sort for `<= 256` valid tracks and falls back to exact 16-step
+///   value-domain binary search for `> 256` tracks (zero heap allocation at any size).
+/// - When `inlier_thresh_q4 > 0`, a valid track is counted as an inlier iff
+///   `|dx_q4 - med_x| <= inlier_thresh_q4 && |dy_q4 - med_y| <= inlier_thresh_q4`.
+/// - When `inlier_thresh_q4 == 0`, uses an automatic adaptive gate `max(8, 3 * mad)` per axis
+///   (`8` Q4 = `0.5` px floor).
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+pub fn flow_estimate_motion_q4(tracks: &[FlowTrack], inlier_thresh_q4: u16) -> FlowMotion {
+    let mut valid_n = 0usize;
+    for t in tracks {
+        if t.ok {
+            valid_n += 1;
+        }
+    }
+    if valid_n == 0 {
+        return FlowMotion::default();
+    }
+
+    const STACK_CAP: usize = 256;
+    let (med_x, med_y, mad_x, mad_y) = if valid_n <= STACK_CAP {
+        let mut xs = [0i16; STACK_CAP];
+        let mut ys = [0i16; STACK_CAP];
+        let mut k = 0usize;
+        for t in tracks {
+            if t.ok {
+                xs[k] = t.dx_q4;
+                ys[k] = t.dy_q4;
+                k += 1;
+            }
+        }
+        let xs = &mut xs[..valid_n];
+        let ys = &mut ys[..valid_n];
+        shell_sort_i16(xs);
+        shell_sort_i16(ys);
+        let mid = (valid_n - 1) / 2;
+        let mx = if (valid_n & 1) == 1 {
+            xs[mid]
+        } else {
+            ((xs[mid] as i32 + xs[mid + 1] as i32) >> 1) as i16
+        };
+        let my = if (valid_n & 1) == 1 {
+            ys[mid]
+        } else {
+            ((ys[mid] as i32 + ys[mid + 1] as i32) >> 1) as i16
+        };
+
+        let mut dxs = [0u16; STACK_CAP];
+        let mut dys = [0u16; STACK_CAP];
+        for i in 0..valid_n {
+            dxs[i] = xs[i].abs_diff(mx);
+            dys[i] = ys[i].abs_diff(my);
+        }
+        let dxs = &mut dxs[..valid_n];
+        let dys = &mut dys[..valid_n];
+        shell_sort_u16(dxs);
+        shell_sort_u16(dys);
+        (mx, my, dxs[mid], dys[mid])
+    } else {
+        let mx = exact_median_i16_tracks(tracks, valid_n, true);
+        let my = exact_median_i16_tracks(tracks, valid_n, false);
+        let mdx = exact_mad_u16_tracks(tracks, valid_n, mx, true);
+        let mdy = exact_mad_u16_tracks(tracks, valid_n, my, false);
+        (mx, my, mdx, mdy)
+    };
+
+    let (gate_x, gate_y) = if inlier_thresh_q4 > 0 {
+        (inlier_thresh_q4, inlier_thresh_q4)
+    } else {
+        (
+            mad_x.saturating_mul(3).max(8),
+            mad_y.saturating_mul(3).max(8),
+        )
+    };
+
+    let mut inliers = 0usize;
+    for t in tracks {
+        if t.ok && t.dx_q4.abs_diff(med_x) <= gate_x && t.dy_q4.abs_diff(med_y) <= gate_y {
+            inliers += 1;
+        }
+    }
+
+    FlowMotion {
+        dx_q4: med_x,
+        dy_q4: med_y,
+        mad_x_q4: mad_x,
+        mad_y_q4: mad_y,
+        inliers: inliers.min(u16::MAX as usize) as u16,
+        valid_tracks: valid_n.min(u16::MAX as usize) as u16,
+    }
+}
+
+/// Compact coarse control-point grid for pure-integer bilinear lens undistortion via
+/// [`r8_undistort_grid_band`].
+///
+/// Stores `grid_w × grid_h` source sampling coordinates `(src_x_q4, src_y_q4)` in Q4 fixed point
+/// (`16 == 1.0` source pixel) uniformly spanning `[0..=dst_width - 1] × [0..=dst_height - 1]`
+/// (`grid_w >= 2`, `grid_h >= 2`; e.g. `17×13` = `221` points = `884` bytes instead of a `1.2 MB`
+/// per-pixel remap table).
+#[derive(Clone, Copy, Debug)]
+pub struct UndistortGrid<'a> {
+    /// Row-major `grid_w * grid_h` control points `(src_x_q4, src_y_q4)` in Q4 (`16 == 1.0` px).
+    pub points: &'a [(i16, i16)],
+    /// Number of grid columns (`>= 2`).
+    pub grid_w: usize,
+    /// Number of grid rows (`>= 2`).
+    pub grid_h: usize,
+}
+
+impl<'a> UndistortGrid<'a> {
+    #[inline(always)]
+    pub const fn new(points: &'a [(i16, i16)], grid_w: usize, grid_h: usize) -> Self {
+        Self {
+            points,
+            grid_w,
+            grid_h,
+        }
+    }
+}
+
+/// Pure-integer helper: populates a `grid_w × grid_h` [`UndistortGrid`] control-point array using
+/// a radial Brown-Conrady distortion model `scale = 1 + k1 * r² + k2 * r⁴` with `k1_q12` /
+/// `k2_q12` in Q12 fixed point (`4096 == 1.0`, negative `k1` corrects barrel distortion, `0` / `0`
+/// produces an exact identity remap).
+///
+/// Zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_undistort_grid_radial_q12(
+    src_width: usize,
+    src_height: usize,
+    dst_width: usize,
+    dst_height: usize,
+    grid_w: usize,
+    grid_h: usize,
+    k1_q12: i32,
+    k2_q12: i32,
+    out: &mut [(i16, i16)],
+) {
+    assert!(
+        grid_w >= 2 && grid_h >= 2,
+        "UndistortGrid requires grid_w >= 2 and grid_h >= 2"
+    );
+    assert!(
+        out.len() >= grid_w * grid_h,
+        "out len {} smaller than grid_w * grid_h {}",
+        out.len(),
+        grid_w * grid_h
+    );
+    if src_width == 0 || src_height == 0 || dst_width == 0 || dst_height == 0 {
+        return;
+    }
+    let cells_x = (grid_w - 1) as i32;
+    let cells_y = (grid_h - 1) as i32;
+    let max_sx_q4 = ((src_width - 1) as i32) * 16;
+    let max_sy_q4 = ((src_height - 1) as i32) * 16;
+    let cx_q4 = max_sx_q4 / 2;
+    let cy_q4 = max_sy_q4 / 2;
+    let half_w_q4 = max_sx_q4 - cx_q4;
+    let half_h_q4 = max_sy_q4 - cy_q4;
+    let _ = (dst_width, dst_height);
+
+    for gy in 0..grid_h {
+        // Normalized coordinate yn in [-4096, +4096] (Q12).
+        let yn = ((gy as i32) * 8192 - cells_y * 4096) / cells_y;
+        let yn2 = (yn * yn + 2048) >> 12;
+        for gx in 0..grid_w {
+            let xn = ((gx as i32) * 8192 - cells_x * 4096) / cells_x;
+            let r2 = ((xn * xn + 2048) >> 12) + yn2;
+            let r4 = (r2 * r2 + 2048) >> 12;
+            let scale_q12 = 4096 + ((k1_q12 * r2 + 2048) >> 12) + ((k2_q12 * r4 + 2048) >> 12);
+
+            let scaled_x_q12 = (((xn as i64) * (scale_q12 as i64) + 2048) >> 12) as i32;
+            let scaled_y_q12 = (((yn as i64) * (scale_q12 as i64) + 2048) >> 12) as i32;
+            let dx_q4 = (((scaled_x_q12 as i64) * (half_w_q4 as i64) + 2048) >> 12) as i32;
+            let dy_q4 = (((scaled_y_q12 as i64) * (half_h_q4 as i64) + 2048) >> 12) as i32;
+            out[gy * grid_w + gx] = (clamp_i16(cx_q4 + dx_q4), clamp_i16(cy_q4 + dy_q4));
+        }
+    }
+}
+
+/// Pure-integer, zero-allocation coarse-grid Q4 bilinear lens undistortion remapper on `R8` luma
+/// over destination rows `y_range` (`0..dst_height`), with **zero per-pixel division** and **exact
+/// N-core band split parity**.
+///
+/// For each destination row, bilinearly interpolates `(src_x, src_y)` across each cell of `grid`
+/// in Q12 fixed point via an incremental per-pixel DDA (`+step_x`, `+step_y`) and samples `src`
+/// with exact Q4 (`16 × 16` → `>> 8`) bilinear interpolation. Out-of-bounds source samples fill
+/// with `border_value`. Zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_undistort_grid_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    dst_height: usize,
+    grid: &UndistortGrid<'_>,
+    border_value: u8,
+    y_range: Range<usize>,
+) {
+    assert!(
+        grid.grid_w >= 2 && grid.grid_h >= 2,
+        "UndistortGrid requires grid_w >= 2 and grid_h >= 2"
+    );
+    assert!(
+        grid.points.len() >= grid.grid_w * grid.grid_h,
+        "UndistortGrid points len {} smaller than grid_w * grid_h {}",
+        grid.points.len(),
+        grid.grid_w * grid.grid_h
+    );
+    assert!(
+        y_range.end <= dst_height,
+        "y_range end {} exceeds dst_height {}",
+        y_range.end,
+        dst_height
+    );
+    if dst_width == 0 || dst_height == 0 || y_range.is_empty() {
+        return;
+    }
+
+    let cells_x = grid.grid_w - 1;
+    let cells_y = grid.grid_h - 1;
+    let max_dx = (dst_width - 1).max(1);
+    let max_dy = (dst_height - 1).max(1);
+    let max_dx_i = max_dx as i32;
+    let cells_x_i = cells_x as i32;
+    let start_y = y_range.start;
+
+    for y in y_range {
+        let pos_y_q12 = if dst_height == 1 {
+            0usize
+        } else {
+            (y * cells_y * 4096 + (max_dy >> 1)) / max_dy
+        };
+        let gy = (pos_y_q12 >> 12).min(cells_y - 1);
+        let wy = (pos_y_q12 - (gy << 12)) as i32; // 0..=4096
+        let inv_wy = 4096 - wy;
+
+        let row0_idx = gy * grid.grid_w;
+        let row1_idx = (gy + 1) * grid.grid_w;
+        let dst_row =
+            &mut dst_band[(y - start_y) * dst_stride..(y - start_y) * dst_stride + dst_width];
+
+        for gx in 0..cells_x {
+            let x_start = if gx == 0 {
+                0
+            } else {
+                (gx * max_dx).div_ceil(cells_x).min(dst_width)
+            };
+            let x_end = if gx + 1 == cells_x {
+                dst_width
+            } else {
+                ((gx + 1) * max_dx).div_ceil(cells_x).min(dst_width)
+            };
+            if x_start >= x_end {
+                continue;
+            }
+
+            let p00 = grid.points[row0_idx + gx];
+            let p10 = grid.points[row0_idx + gx + 1];
+            let p01 = grid.points[row1_idx + gx];
+            let p11 = grid.points[row1_idx + gx + 1];
+
+            // Vertical cell-edge interpolation from Q4 * Q12 -> Q12 (`>> 4`).
+            let lx_q12 = (p00.0 as i32 * inv_wy + p01.0 as i32 * wy + 8) >> 4;
+            let ly_q12 = (p00.1 as i32 * inv_wy + p01.1 as i32 * wy + 8) >> 4;
+            let rx_q12 = (p10.0 as i32 * inv_wy + p11.0 as i32 * wy + 8) >> 4;
+            let ry_q12 = (p10.1 as i32 * inv_wy + p11.1 as i32 * wy + 8) >> 4;
+
+            let dx_cell = rx_q12 - lx_q12;
+            let dy_cell = ry_q12 - ly_q12;
+
+            let u0_q12 = if dst_width == 1 {
+                0i32
+            } else {
+                ((x_start * cells_x * 4096 + (max_dx >> 1)) / max_dx) as i32 - (gx as i32) * 4096
+            };
+            let mut cur_x_q12 = lx_q12 + (((dx_cell as i64) * (u0_q12 as i64) + 2048) >> 12) as i32;
+            let mut cur_y_q12 = ly_q12 + (((dy_cell as i64) * (u0_q12 as i64) + 2048) >> 12) as i32;
+
+            // Exact cell derivative per destination pixel in Q12 (computed once per cell).
+            let step_x_q12 = if dst_width == 1 {
+                0
+            } else {
+                let num = dx_cell * cells_x_i;
+                if num >= 0 {
+                    (num + (max_dx_i >> 1)) / max_dx_i
+                } else {
+                    (num - (max_dx_i >> 1)) / max_dx_i
+                }
+            };
+            let step_y_q12 = if dst_width == 1 {
+                0
+            } else {
+                let num = dy_cell * cells_x_i;
+                if num >= 0 {
+                    (num + (max_dx_i >> 1)) / max_dx_i
+                } else {
+                    (num - (max_dx_i >> 1)) / max_dx_i
+                }
+            };
+
+            for px in &mut dst_row[x_start..x_end] {
+                let sx_q4 = (cur_x_q12 + 128) >> 8;
+                let sy_q4 = (cur_y_q12 + 128) >> 8;
+                cur_x_q12 += step_x_q12;
+                cur_y_q12 += step_y_q12;
+
+                if sx_q4 < 0 || sy_q4 < 0 {
+                    *px = border_value;
+                    continue;
+                }
+                let ix = (sx_q4 >> 4) as usize;
+                let iy = (sy_q4 >> 4) as usize;
+                let fx = sx_q4 & 15;
+                let fy = sy_q4 & 15;
+
+                if ix + 1 < src_width && iy + 1 < src_height {
+                    let off0 = iy * src_stride + ix;
+                    let off1 = off0 + src_stride;
+                    let a = src[off0] as i32;
+                    let b = src[off0 + 1] as i32;
+                    let c = src[off1] as i32;
+                    let d = src[off1 + 1] as i32;
+                    let top = (a << 4) + (b - a) * fx;
+                    let bot = (c << 4) + (d - c) * fx;
+                    *px = (((top << 4) + (bot - top) * fy + 128) >> 8) as u8;
+                } else if ix < src_width && iy < src_height {
+                    let ix1 = (ix + 1).min(src_width - 1);
+                    let iy1 = (iy + 1).min(src_height - 1);
+                    if (ix + 1 >= src_width && fx > 0) || (iy + 1 >= src_height && fy > 0) {
+                        *px = border_value;
+                    } else {
+                        let a = src[iy * src_stride + ix] as i32;
+                        let b = src[iy * src_stride + ix1] as i32;
+                        let c = src[iy1 * src_stride + ix] as i32;
+                        let d = src[iy1 * src_stride + ix1] as i32;
+                        let top = (a << 4) + (b - a) * fx;
+                        let bot = (c << 4) + (d - c) * fx;
+                        *px = (((top << 4) + (bot - top) * fy + 128) >> 8) as u8;
+                    }
+                } else {
+                    *px = border_value;
+                }
+            }
+        }
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22974,5 +23668,381 @@ mod tests {
             seen_c && seen_s && seen_f && seen_t,
             "missing colors: c={seen_c} s={seen_s} f={seen_f} t={seen_t}"
         );
+    }
+
+    #[test]
+    fn r8_track_corners_pyramidal_sad_tracks_large_24px_motion_and_splits() {
+        let (w0, h0) = (160usize, 120usize);
+        let (w1, h1) = (w0 / 2, h0 / 2);
+        let (w2, h2) = (w1 / 2, h1 / 2);
+
+        // Multi-scale rich textured scene with distinct landmarks visible across all 3 pyramid levels.
+        let sample = |gx: i32, gy: i32| -> u8 {
+            let blob = |cx: i32, cy: i32, rad2: i32| -> i32 {
+                let dx = gx - cx;
+                let dy = gy - cy;
+                ((rad2 - (dx * dx + dy * dy)).max(0) * 180) / rad2
+            };
+            let v = 35
+                + blob(56, 62, 400)
+                + blob(98, 72, 484)
+                + blob(72, 48, 324)
+                + blob(108, 52, 361)
+                + ((((gx >> 2) * 19 + (gy >> 2) * 31) ^ ((gx >> 3) * 13)) & 31);
+            v.clamp(10, 245) as u8
+        };
+
+        // Shift by (+22, -18) px: far beyond single-level r=4 (±4) or even r=8 (±8)!
+        let (shift_x, shift_y) = (22i32, -18i32);
+        let mut prev0 = vec![0u8; w0 * h0];
+        let mut curr0 = vec![0u8; w0 * h0];
+        for y in 0..h0 {
+            for x in 0..w0 {
+                prev0[y * w0 + x] = sample(x as i32, y as i32);
+                curr0[y * w0 + x] = sample(x as i32 - shift_x, y as i32 - shift_y);
+            }
+        }
+
+        let mut prev1 = vec![0u8; w1 * h1];
+        let mut curr1 = vec![0u8; w1 * h1];
+        let mut prev2 = vec![0u8; w2 * h2];
+        let mut curr2 = vec![0u8; w2 * h2];
+        r8_box_downscale_2x_band(&prev0, w0, &mut prev1, w1, w1, 0..h1);
+        r8_box_downscale_2x_band(&curr0, w0, &mut curr1, w1, w1, 0..h1);
+        r8_box_downscale_2x_band(&prev1, w1, &mut prev2, w2, w2, 0..h2);
+        r8_box_downscale_2x_band(&curr1, w1, &mut curr2, w2, w2, 0..h2);
+
+        let p_lvls = [
+            R8Level::new(&prev0, w0, w0, h0),
+            R8Level::new(&prev1, w1, w1, h1),
+            R8Level::new(&prev2, w2, w2, h2),
+        ];
+        let c_lvls = [
+            R8Level::new(&curr0, w0, w0, h0),
+            R8Level::new(&curr1, w1, w1, h1),
+            R8Level::new(&curr2, w2, w2, h2),
+        ];
+
+        let corners = [
+            FastCorner {
+                x: 56,
+                y: 62,
+                score: 90,
+            },
+            FastCorner {
+                x: 98,
+                y: 72,
+                score: 85,
+            },
+            FastCorner {
+                x: 72,
+                y: 48,
+                score: 80,
+            },
+            FastCorner {
+                x: 108,
+                y: 52,
+                score: 75,
+            },
+            FastCorner {
+                x: 2,
+                y: 2,
+                score: 50,
+            }, // out of 7x7 margin
+        ];
+
+        // 3-level pyramidal tracker with r=6 tracks (+22, -18) px with exact SAD=0!
+        let mut pyr = [FlowTrack::default(); 5];
+        crate::isp::r8_track_corners_pyramidal_sad_band(
+            &p_lvls,
+            &c_lvls,
+            &corners,
+            6,
+            500,
+            0..corners.len(),
+            &mut pyr,
+        );
+        for (i, t) in pyr[..4].iter().enumerate() {
+            assert!(t.ok, "pyramidal corner {i} failed: {t:?}");
+            assert_eq!(t.sad, 0, "pyramidal corner {i} sad: {t:?}");
+            assert_eq!(t.dx_q4, (shift_x * 16) as i16, "corner {i} dx_q4: {t:?}");
+            assert_eq!(t.dy_q4, (shift_y * 16) as i16, "corner {i} dy_q4: {t:?}");
+        }
+        assert!(!pyr[4].ok);
+
+        // 1-level pyramidal tracker matches single-level r8_track_corners_sad_band bit-for-bit.
+        let mut single = [FlowTrack::default(); 5];
+        let mut pyr1 = [FlowTrack::default(); 5];
+        r8_track_corners_sad_band(
+            &prev0,
+            w0,
+            &curr0,
+            w0,
+            w0,
+            h0,
+            &corners,
+            6,
+            2000,
+            0..5,
+            &mut single,
+        );
+        r8_track_corners_pyramidal_sad_band(
+            &p_lvls[..1],
+            &c_lvls[..1],
+            &corners,
+            6,
+            2000,
+            0..5,
+            &mut pyr1,
+        );
+        assert_eq!(pyr1, single);
+
+        // Exact 3-way N-core point_range split parity.
+        let mut split = [FlowTrack::default(); 5];
+        r8_track_corners_pyramidal_sad_band(
+            &p_lvls,
+            &c_lvls,
+            &corners,
+            6,
+            500,
+            0..2,
+            &mut split[0..2],
+        );
+        r8_track_corners_pyramidal_sad_band(
+            &p_lvls,
+            &c_lvls,
+            &corners,
+            6,
+            500,
+            2..4,
+            &mut split[2..4],
+        );
+        r8_track_corners_pyramidal_sad_band(
+            &p_lvls,
+            &c_lvls,
+            &corners,
+            6,
+            500,
+            4..5,
+            &mut split[4..5],
+        );
+        assert_eq!(split, pyr);
+    }
+
+    #[test]
+    fn flow_estimate_motion_q4_rejects_outliers_and_matches_large_slice_fallback() {
+        // 1. Empty & single-track edge cases.
+        assert_eq!(flow_estimate_motion_q4(&[], 16), FlowMotion::default());
+        let one = [FlowTrack {
+            x_q4: 100,
+            y_q4: 200,
+            dx_q4: 32,
+            dy_q4: -16,
+            sad: 10,
+            ok: true,
+        }];
+        assert_eq!(
+            flow_estimate_motion_q4(&one, 0),
+            FlowMotion {
+                dx_q4: 32,
+                dy_q4: -16,
+                mad_x_q4: 0,
+                mad_y_q4: 0,
+                inliers: 1,
+                valid_tracks: 1,
+            }
+        );
+
+        // 2. 20 inliers around (+48, -32) ± 2 Q4 + 12 wild outliers + 5 ok=false tracks.
+        let mut tracks = std::vec::Vec::new();
+        for i in 0..20i16 {
+            let jx = (i % 5) - 2;
+            let jy = ((i * 3) % 5) - 2;
+            tracks.push(FlowTrack {
+                x_q4: 500,
+                y_q4: 500,
+                dx_q4: 48 + jx,
+                dy_q4: -32 + jy,
+                sad: 40,
+                ok: true,
+            });
+        }
+        for i in 0..12i16 {
+            tracks.push(FlowTrack {
+                x_q4: 500,
+                y_q4: 500,
+                dx_q4: if i % 2 == 0 { 420 } else { -380 },
+                dy_q4: if i % 2 == 0 { -300 } else { 350 },
+                sad: 150,
+                ok: true,
+            });
+        }
+        for _ in 0..5 {
+            tracks.push(FlowTrack {
+                x_q4: 0,
+                y_q4: 0,
+                dx_q4: 999,
+                dy_q4: -999,
+                sad: u16::MAX,
+                ok: false,
+            });
+        }
+
+        let m = crate::isp::flow_estimate_motion_q4(&tracks, 8);
+        assert_eq!(m.valid_tracks, 32);
+        assert!(m.dx_q4.abs_diff(48) <= 1, "dx_q4={}", m.dx_q4);
+        assert!(m.dy_q4.abs_diff(-32) <= 1, "dy_q4={}", m.dy_q4);
+        assert!(m.mad_x_q4 <= 3, "mad_x_q4={}", m.mad_x_q4);
+        assert!(m.mad_y_q4 <= 3, "mad_y_q4={}", m.mad_y_q4);
+        assert_eq!(m.inliers, 20);
+
+        let m_auto = flow_estimate_motion_q4(&tracks, 0);
+        assert_eq!(m_auto.inliers, 20);
+
+        // 3. >256 valid tracks triggers exact 16-step binary-search path (zero heap alloc!).
+        let mut big = std::vec::Vec::new();
+        for i in 0..301i16 {
+            let (dx, dy) = if i < 201 {
+                (-64 + (i % 5) - 2, 80 + ((i * 7) % 5) - 2)
+            } else {
+                (500 + i, -500 - i)
+            };
+            big.push(FlowTrack {
+                x_q4: 0,
+                y_q4: 0,
+                dx_q4: dx,
+                dy_q4: dy,
+                sad: 20,
+                ok: true,
+            });
+        }
+        let mut xs: std::vec::Vec<i16> = big.iter().map(|t| t.dx_q4).collect();
+        let mut ys: std::vec::Vec<i16> = big.iter().map(|t| t.dy_q4).collect();
+        xs.sort();
+        ys.sort();
+        let want_mx = xs[150];
+        let want_my = ys[150];
+        let mut dxs: std::vec::Vec<u16> = xs.iter().map(|&v| v.abs_diff(want_mx)).collect();
+        let mut dys: std::vec::Vec<u16> = ys.iter().map(|&v| v.abs_diff(want_my)).collect();
+        dxs.sort();
+        dys.sort();
+
+        let mb = flow_estimate_motion_q4(&big, 8);
+        assert_eq!(mb.valid_tracks, 301);
+        assert_eq!(mb.dx_q4, want_mx);
+        assert_eq!(mb.dy_q4, want_my);
+        assert_eq!(mb.mad_x_q4, dxs[150]);
+        assert_eq!(mb.mad_y_q4, dys[150]);
+        assert_eq!(mb.inliers, 201);
+    }
+
+    #[test]
+    fn r8_undistort_grid_band_identity_shift_radial_and_split_bands() {
+        let (w, h) = (160usize, 120usize);
+        let src_s = w + 5;
+        let dst_s = w + 7;
+        let (gw, gh) = (17usize, 13usize); // 221 pts = 884 B!
+        let mut pts = [(0i16, 0i16); 17 * 13];
+
+        // 1. Identity radial grid (k1=0, k2=0) reproduces linear gradient and interior within <=1.
+        let mut src = vec![0u8; src_s * h];
+        for y in 0..h {
+            for x in 0..w {
+                src[y * src_s + x] = ((x + y) & 255) as u8;
+            }
+        }
+        crate::isp::fill_undistort_grid_radial_q12(w, h, w, h, gw, gh, 0, 0, &mut pts);
+        let grid_id = UndistortGrid::new(&pts, gw, gh);
+        let mut dst_id = vec![0xAAu8; dst_s * h];
+        crate::isp::r8_undistort_grid_band(
+            &src,
+            src_s,
+            w,
+            h,
+            &mut dst_id,
+            dst_s,
+            w,
+            h,
+            &grid_id,
+            0,
+            0..h,
+        );
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let diff = dst_id[y * dst_s + x].abs_diff(src[y * src_s + x]);
+                assert!(diff <= 1, "identity drift at ({x},{y}): diff={diff}");
+            }
+            assert!(
+                dst_id[y * dst_s + w..(y + 1) * dst_s]
+                    .iter()
+                    .all(|&b| b == 0xAA)
+            );
+        }
+
+        // 2. Exact (+0.5, +0.5) shift grid matches exact 2x2 bilinear average ((a+b+c+d+2)>>2).
+        let (sw, sh) = (33usize, 25usize); // divisible by cells_x=16, cells_y=12 -> exact coords!
+        let mut shift_pts = [(0i16, 0i16); 17 * 13];
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let sx_q4 = ((gx * (sw - 1) / (gw - 1)) * 16 + 8) as i16;
+                let sy_q4 = ((gy * (sh - 1) / (gh - 1)) * 16 + 8) as i16;
+                shift_pts[gy * gw + gx] = (sx_q4, sy_q4);
+            }
+        }
+        let mut s2 = vec![0u8; sw * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                s2[y * sw + x] = ((x * 37 + y * 53 + (x ^ y) * 11) & 255) as u8;
+            }
+        }
+        let mut d2 = vec![0u8; sw * sh];
+        let g_shift = UndistortGrid::new(&shift_pts, gw, gh);
+        r8_undistort_grid_band(&s2, sw, sw, sh, &mut d2, sw, sw, sh, &g_shift, 77, 0..sh);
+        for y in 0..sh - 1 {
+            for x in 0..sw - 1 {
+                let want = ((s2[y * sw + x] as u32
+                    + s2[y * sw + x + 1] as u32
+                    + s2[(y + 1) * sw + x] as u32
+                    + s2[(y + 1) * sw + x + 1] as u32
+                    + 2)
+                    >> 2) as u8;
+                assert_eq!(d2[y * sw + x], want, "half-px shift at ({x},{y})");
+            }
+            // Right edge maps to sw - 0.5 (out of bounds) -> border_value = 77.
+            assert_eq!(d2[y * sw + sw - 1], 77);
+        }
+
+        // 3. Barrel undistortion (k1=-600, k2=120) + exact 3-way N-core band split parity.
+        fill_undistort_grid_radial_q12(w, h, w, h, gw, gh, -600, 120, &mut pts);
+        let grid_rad = UndistortGrid::new(&pts, gw, gh);
+        let mut full = vec![0x55u8; dst_s * h];
+        r8_undistort_grid_band(
+            &src,
+            src_s,
+            w,
+            h,
+            &mut full,
+            dst_s,
+            w,
+            h,
+            &grid_rad,
+            0,
+            0..h,
+        );
+        // Center pixel maps right onto itself.
+        assert_eq!(
+            full[(h / 2) * dst_s + (w / 2)],
+            src[(h / 2) * src_s + (w / 2)]
+        );
+
+        let mut split = vec![0x55u8; dst_s * h];
+        {
+            let (b0, rest) = split.split_at_mut(37 * dst_s);
+            let (b1, b2) = rest.split_at_mut(46 * dst_s);
+            r8_undistort_grid_band(&src, src_s, w, h, b0, dst_s, w, h, &grid_rad, 0, 0..37);
+            r8_undistort_grid_band(&src, src_s, w, h, b1, dst_s, w, h, &grid_rad, 0, 37..83);
+            r8_undistort_grid_band(&src, src_s, w, h, b2, dst_s, w, h, &grid_rad, 0, 83..h);
+        }
+        assert_eq!(split, full);
     }
 }
