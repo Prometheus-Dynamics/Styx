@@ -19,15 +19,21 @@ std = ["styx-format/std"]
 # memfd and dma-buf memory on Linux: mapped through Lemnos's library crate, dma-buf CPU access
 # bracketed with its `DMA_BUF_IOCTL_SYNC` wrapper. Styx carries no ioctl of its own.
 linux = ["std", "dep:lemnos-linux-sys"]
-# A target with no compare-and-swap (riscv32imc, thumbv6m): there, the atomics and the pool's `Arc`
-# come from portable-atomic, each read-modify-write inside the critical section the final image
-# supplies (`critical_section::set_impl!`). On a target with compare-and-swap the feature changes
-# nothing and links nothing (the dependencies below are for no-CAS targets only), so a workspace
-# build with every feature is the same build. `--cfg styx_portable_atomic` puts a host on the
-# portable path, for the tests (scripts/gate.sh, lane bare:riscv32imc).
-critical-section = [
+# A target with no compare-and-swap (riscv32imc, thumbv6m): uses portable-atomic and
+# portable-atomic-util without selecting a portable-atomic backend, so images whose HAL already
+# enables `portable-atomic/unsafe-assume-single-core` (e.g. `esp-hal` on `esp32c3`, which conflicts
+# with `portable-atomic/critical-section`) can build cleanly. On a target with compare-and-swap the
+# feature changes nothing and links nothing (the dependencies below are for no-CAS targets only), so
+# a workspace build with every feature is the same build. `--cfg styx_portable_atomic` puts a host
+# on the portable path, for the tests (scripts/gate.sh, lane bare:riscv32imc).
+portable-atomic = [
   "dep:portable-atomic",
   "dep:portable-atomic-util",
+]
+# Same as `portable-atomic`, plus `portable-atomic/critical-section` for images that supply
+# `critical_section::set_impl!`.
+critical-section = [
+  "portable-atomic",
   "portable-atomic/critical-section",
 ]
 

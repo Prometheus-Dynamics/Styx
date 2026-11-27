@@ -20,13 +20,19 @@ styx-frame = { path = "../frame", default-features = false }
 
 [features]
 # A target with no compare-and-swap (riscv32imc): styx-frame's counts and the smoke image's bump
-# allocator from portable-atomic, inside a critical section. Linking the image then needs one
-# (`critical_section::set_impl!`, from the board's runtime crate); the gate only checks it.
-critical-section = ["styx-frame/critical-section", "dep:portable-atomic"]
+# allocator from portable-atomic without selecting a portable-atomic backend.
+portable-atomic = ["styx-frame/portable-atomic", "dep:portable-atomic"]
+# Same as `portable-atomic`, plus `portable-atomic/critical-section` for images supplying
+# `critical_section::set_impl!`.
+critical-section = [
+  "portable-atomic",
+  "styx-frame/critical-section",
+  "portable-atomic?/critical-section",
+]
 
 # rustc sets `target_has_atomic` only where compare-and-swap exists.
 [target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
-portable-atomic = { version = "1.15", default-features = false, features = ["critical-section"], optional = true }
+portable-atomic = { version = "1.15", default-features = false, optional = true }
 
 [lints]
 workspace = true

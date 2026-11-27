@@ -13,14 +13,14 @@
 
 pub(crate) use core::sync::atomic::Ordering;
 
-#[cfg(all(not(target_has_atomic = "ptr"), not(feature = "critical-section")))]
+#[cfg(all(not(target_has_atomic = "ptr"), not(feature = "portable-atomic")))]
 compile_error!(
-    "styx-frame: this target has no compare-and-swap; build with the `critical-section` feature \
-     (and supply the image's critical section)"
+    "styx-frame: this target has no compare-and-swap; build with the `portable-atomic` or \
+     `critical-section` feature"
 );
 
 #[cfg(not(all(
-    feature = "critical-section",
+    feature = "portable-atomic",
     any(not(target_has_atomic = "ptr"), styx_portable_atomic)
 )))]
 mod imp {
@@ -37,7 +37,7 @@ mod imp {
 }
 
 #[cfg(all(
-    feature = "critical-section",
+    feature = "portable-atomic",
     any(not(target_has_atomic = "ptr"), styx_portable_atomic)
 ))]
 mod imp {
