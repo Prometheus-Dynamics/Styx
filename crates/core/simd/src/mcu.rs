@@ -4310,88 +4310,366 @@ pub fn draw_tag_overlay_rgb565(
     }
 }
 
-/// Pure-integer scanline triangle fill (SWAR horizontal spans, pre-clipped to
-/// `[0..fb_width, 0..fb_height]`, zero floats, zero 64-bit division, zero `unsafe`).
+/// Pure-32-bit overflow-proof `(a * b) / den` for signed `i32` with `den > 0` (zero `i64`).
+const fn mul_div_i32_32bit(a: i32, b: i32, den: i32) -> i32 {
+    if a == 0 || b == 0 || den <= 0 {
+        return 0;
+    }
+    let neg = (a < 0) ^ (b < 0);
+    let mut ua = a.unsigned_abs();
+    let mut ub = b.unsigned_abs();
+    let mut ud = den as u32;
+    while (ua > 0xFFFF || ub > 0xFFFF) && ud > 1 {
+        if ua >= ub {
+            ua >>= 1;
+        } else {
+            ub >>= 1;
+        }
+        ud >>= 1;
+    }
+    let Some(q) = ua.saturating_mul(ub).checked_div(ud) else {
+        return 0;
+    };
+    let qi = if q > i32::MAX as u32 {
+        i32::MAX
+    } else {
+        q as i32
+    };
+    if neg { -qi } else { qi }
+}
+
+/// Pure-32-bit Cohen-Sutherland segment clipper against `[0..fb_width) × [0..fb_height)`.
+fn clip_segment_i32_32bit(
+    mut x0: i32,
+    mut y0: i32,
+    mut x1: i32,
+    mut y1: i32,
+    fb_width: usize,
+    fb_height: usize,
+) -> Option<(i32, i32, i32, i32)> {
+    if fb_width == 0 || fb_height == 0 {
+        return None;
+    }
+    let max_x = (fb_width - 1) as i32;
+    let max_y = (fb_height - 1) as i32;
+    let code = |x: i32, y: i32| -> u8 {
+        let mut c = 0u8;
+        if x < 0 {
+            c |= 1;
+        } else if x > max_x {
+            c |= 2;
+        }
+        if y < 0 {
+            c |= 4;
+        } else if y > max_y {
+            c |= 8;
+        }
+        c
+    };
+
+    let mut c0 = code(x0, y0);
+    let mut c1 = code(x1, y1);
+    let mut iter = 0u8;
+    while iter < 16 {
+        if (c0 | c1) == 0 {
+            return Some((x0, y0, x1, y1));
+        }
+        if (c0 & c1) != 0 {
+            return None;
+        }
+        let c_out = if c0 != 0 { c0 } else { c1 };
+        let dx = x1.saturating_sub(x0);
+        let dy = y1.saturating_sub(y0);
+        let (nx, ny) = if (c_out & 8) != 0 {
+            // y > max_y
+            let den = dy.unsigned_abs() as i32;
+            let step = if dy >= 0 {
+                mul_div_i32_32bit(dx, max_y - y0, den)
+            } else {
+                mul_div_i32_32bit(-dx, max_y - y0, den)
+            };
+            (x0.saturating_add(step), max_y)
+        } else if (c_out & 4) != 0 {
+            // y < 0
+            let den = dy.unsigned_abs() as i32;
+            let step = if dy >= 0 {
+                mul_div_i32_32bit(dx, -y0, den)
+            } else {
+                mul_div_i32_32bit(-dx, -y0, den)
+            };
+            (x0.saturating_add(step), 0)
+        } else if (c_out & 2) != 0 {
+            // x > max_x
+            let den = dx.unsigned_abs() as i32;
+            let step = if dx >= 0 {
+                mul_div_i32_32bit(dy, max_x - x0, den)
+            } else {
+                mul_div_i32_32bit(-dy, max_x - x0, den)
+            };
+            (max_x, y0.saturating_add(step))
+        } else {
+            // x < 0
+            let den = dx.unsigned_abs() as i32;
+            let step = if dx >= 0 {
+                mul_div_i32_32bit(dy, -x0, den)
+            } else {
+                mul_div_i32_32bit(-dy, -x0, den)
+            };
+            (0, y0.saturating_add(step))
+        };
+        if c_out == c0 {
+            x0 = nx;
+            y0 = ny;
+            c0 = code(x0, y0);
+        } else {
+            x1 = nx;
+            y1 = ny;
+            c1 = code(x1, y1);
+        }
+        iter += 1;
+    }
+    if (c0 | c1) == 0 {
+        Some((x0, y0, x1, y1))
+    } else {
+        None
+    }
+}
+
+/// Pure-32-bit `sb = 0` clipped Bresenham segment coalescing same-row pixels into
+/// [`fill_rect_rgb565`] spans (zero `sb`, zero `i64`, zero float).
 #[allow(clippy::too_many_arguments)]
-fn fill_triangle_rgb565(
+fn draw_segment_fill_sb0_rgb565(
     dst: &mut [u8],
     stride: usize,
     fb_width: usize,
     fb_height: usize,
-    p0: (i64, i64),
-    p1: (i64, i64),
-    p2: (i64, i64),
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
     color: [u8; 2],
 ) {
-    if fb_width == 0 || fb_height == 0 {
+    let Some((mut cx, mut cy, tx, ty)) =
+        clip_segment_i32_32bit(x0, y0, x1, y1, fb_width, fb_height)
+    else {
         return;
-    }
-    let mut v = [p0, p1, p2];
-    if v[1].1 < v[0].1 {
-        v.swap(0, 1);
-    }
-    if v[2].1 < v[1].1 {
-        v.swap(1, 2);
-    }
-    if v[1].1 < v[0].1 {
-        v.swap(0, 1);
-    }
-    let (v0, v1, v2) = (v[0], v[1], v[2]);
-    let w_max = fb_width as i64 - 1;
-    let h_max = fb_height as i64 - 1;
-    if v2.1 < 0 || v0.1 > h_max {
-        return;
-    }
+    };
+    let dx = (tx - cx).abs();
+    let sx = if cx < tx { 1 } else { -1 };
+    let dy = -(ty - cy).abs();
+    let sy = if cy < ty { 1 } else { -1 };
+    let mut err = dx + dy;
 
-    let draw_scan = |dst: &mut [u8], y: i64, xa: i64, xb: i64| {
-        if y < 0 || y > h_max {
-            return;
-        }
-        let lo = xa.min(xb).max(0);
-        let hi = xa.max(xb).min(w_max);
-        if lo <= hi {
-            let x0 = lo as usize;
-            let row_off = (y as usize) * stride;
-            fill_span_rgb565(
-                &mut dst[row_off + x0 * 2..row_off + (hi as usize + 1) * 2],
+    let mut run_y = cy;
+    let mut run_min_x = cx;
+    let mut run_max_x = cx;
+
+    loop {
+        if cy == run_y && cx >= run_min_x - 1 && cx <= run_max_x + 1 {
+            if cx < run_min_x {
+                run_min_x = cx;
+            }
+            if cx > run_max_x {
+                run_max_x = cx;
+            }
+        } else {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                run_min_x as usize,
+                run_y as usize,
+                (run_max_x - run_min_x + 1) as usize,
+                1,
                 color,
-                (x0 & 1) != 0,
+            );
+            run_y = cy;
+            run_min_x = cx;
+            run_max_x = cx;
+        }
+        if cx == tx && cy == ty {
+            break;
+        }
+        let e2 = err << 1;
+        if e2 >= dy {
+            err += dy;
+            cx += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            cy += sy;
+        }
+    }
+    fill_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        run_min_x as usize,
+        run_y as usize,
+        (run_max_x - run_min_x + 1) as usize,
+        1,
+        color,
+    );
+}
+
+/// Pure-32-bit `sb = 0` clipped thick segment using [`fill_rect_rgb565`] stamps.
+#[allow(clippy::too_many_arguments)]
+fn draw_thick_segment_sb0_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: usize,
+    color: [u8; 2],
+) {
+    if thickness <= 1 {
+        draw_segment_fill_sb0_rgb565(dst, stride, fb_width, fb_height, x0, y0, x1, y1, color);
+        return;
+    }
+    let Some((mut cx, mut cy, tx, ty)) =
+        clip_segment_i32_32bit(x0, y0, x1, y1, fb_width, fb_height)
+    else {
+        return;
+    };
+    let half = (thickness / 2) as i32;
+    let dx = (tx - cx).abs();
+    let sx = if cx < tx { 1 } else { -1 };
+    let dy = -(ty - cy).abs();
+    let sy = if cy < ty { 1 } else { -1 };
+    let mut err = dx + dy;
+
+    loop {
+        let rx0 = (cx - half).max(0);
+        let ry0 = (cy - half).max(0);
+        let rx1 = (cx - half + thickness as i32).min(fb_width as i32);
+        let ry1 = (cy - half + thickness as i32).min(fb_height as i32);
+        if rx0 < rx1 && ry0 < ry1 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                rx0 as usize,
+                ry0 as usize,
+                (rx1 - rx0) as usize,
+                (ry1 - ry0) as usize,
+                color,
             );
         }
-    };
+        if cx == tx && cy == ty {
+            break;
+        }
+        let e2 = err << 1;
+        if e2 >= dy {
+            err += dy;
+            cx += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            cy += sy;
+        }
+    }
+}
 
-    let dy_total = v2.1 - v0.1;
-    if dy_total == 0 {
-        let min_x = v0.0.min(v1.0).min(v2.0);
-        let max_x = v0.0.max(v1.0).max(v2.0);
-        draw_scan(dst, v0.1, min_x, max_x);
+/// Pure-32-bit `sb = 0` scanline-filled triangle using [`fill_rect_rgb565`].
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn fill_triangle_sb0_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    mut v0: (i32, i32),
+    mut v1: (i32, i32),
+    mut v2: (i32, i32),
+    color: [u8; 2],
+) {
+    if v1.1 < v0.1 {
+        core::mem::swap(&mut v0, &mut v1);
+    }
+    if v2.1 < v1.1 {
+        core::mem::swap(&mut v1, &mut v2);
+    }
+    if v1.1 < v0.1 {
+        core::mem::swap(&mut v0, &mut v1);
+    }
+    if v0.1 == v2.1 {
+        let x_min = v0.0.min(v1.0).min(v2.0).max(0);
+        let x_max = v0.0.max(v1.0).max(v2.0).min(fb_width as i32 - 1);
+        if v0.1 >= 0 && v0.1 < fb_height as i32 && x_min <= x_max {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x_min as usize,
+                v0.1 as usize,
+                (x_max - x_min + 1) as usize,
+                1,
+                color,
+            );
+        }
         return;
     }
 
     let y_start = v0.1.max(0);
-    let y_end = v2.1.min(h_max);
-    let dy_top = v1.1 - v0.1;
-    let dy_bot = v2.1 - v1.1;
+    let y_end = v2.1.min(fb_height as i32 - 1);
+    if y_start > y_end {
+        return;
+    }
+    let dy_long = v2.1 - v0.1;
+    let dx_long = v2.0 - v0.0;
 
-    for y in y_start..=y_end {
-        let x_long = v0.0 + mul_div_i64_32bit(v2.0 - v0.0, y - v0.1, dy_total);
-        let x_short = if y < v1.1 && dy_top > 0 {
-            v0.0 + mul_div_i64_32bit(v1.0 - v0.0, y - v0.1, dy_top)
-        } else if dy_bot > 0 {
-            v1.0 + mul_div_i64_32bit(v2.0 - v1.0, y - v1.1, dy_bot)
+    let mut y = y_start;
+    while y <= y_end {
+        let xa = v0.0 + mul_div_i32_32bit(dx_long, y - v0.1, dy_long);
+        let xb = if y < v1.1 {
+            let dy_top = v1.1 - v0.1;
+            if dy_top > 0 {
+                v0.0 + mul_div_i32_32bit(v1.0 - v0.0, y - v0.1, dy_top)
+            } else {
+                v1.0
+            }
         } else {
-            v1.0
+            let dy_bot = v2.1 - v1.1;
+            if dy_bot > 0 {
+                v1.0 + mul_div_i32_32bit(v2.0 - v1.0, y - v1.1, dy_bot)
+            } else {
+                v1.0
+            }
         };
-        draw_scan(dst, y, x_long, x_short);
+        let lx = xa.min(xb).max(0);
+        let rx = xa.max(xb).min(fb_width as i32 - 1);
+        if lx <= rx {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                lx as usize,
+                y as usize,
+                (rx - lx + 1) as usize,
+                1,
+                color,
+            );
+        }
+        y += 1;
     }
 }
 
-/// Draws a pre-clipped pure-integer arrow from signed `(x0, y0)` to `(x1, y1)` with shaft stroke
-/// `thickness` (`>= 1`) and a filled triangular arrowhead of length `head_len` pixels.
+/// Draws a clipped motion / velocity vector arrow from `(x0, y0)` to `(x1, y1)` with shaft stroke
+/// `thickness` (`>= 1`) and a filled perpendicular triangular arrowhead of length `head_len`
+/// pixels.
 ///
-/// Uses division-free [`isqrt_u64_nodiv`] and 32-bit [`mul_div_i64_32bit`] for direction vectors
-/// and scanline arrowhead rasterization — zero floats, zero 64-bit division, zero `unsafe`, zero
-/// allocation.
+/// Uses pure 32-bit integer arithmetic (`isqrt_u32` + perpendicular vector offsets — zero trig,
+/// zero floats, zero libm, zero 64-bit math, zero `unsafe`, zero allocation) and emits
+/// **`sb = 0` on RV32**.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_arrow_rgb565(
     dst: &mut [u8],
@@ -4409,50 +4687,51 @@ pub fn draw_arrow_rgb565(
     if thickness == 0 || fb_width == 0 || fb_height == 0 {
         return;
     }
-    let dx = x1 as i64 - x0 as i64;
-    let dy = y1 as i64 - y0 as i64;
-    let ax = dx.unsigned_abs();
-    let ay = dy.unsigned_abs();
-    let len = isqrt_u64_nodiv(ax.saturating_mul(ax).saturating_add(ay.saturating_mul(ay)));
+    let dx = x1.saturating_sub(x0);
+    let dy = y1.saturating_sub(y0);
+    let mut ax = dx.unsigned_abs();
+    let mut ay = dy.unsigned_abs();
+    let mut shift = 0u32;
+    while ax > 32_767 || ay > 32_767 {
+        ax >>= 1;
+        ay >>= 1;
+        shift += 1;
+    }
+    let len = isqrt_u32(ax * ax + ay * ay) << shift;
     if len == 0 || head_len == 0 {
-        draw_thick_line_rgb565(
+        draw_thick_segment_sb0_rgb565(
             dst, stride, fb_width, fb_height, x0, y0, x1, y1, thickness, color,
         );
         return;
     }
 
-    let len64 = len as i64;
-    let hl = (head_len as u32).min(len) as i64;
-    // Half-width of arrowhead base (~0.5 * head_len, at least half shaft thickness + 1).
-    let min_hw = ((thickness / 2) + 1) as i64;
+    let len_i = (len.min(i32::MAX as u32)) as i32;
+    let hl = (head_len as u32).min(len).min(i32::MAX as u32) as i32;
+    let min_hw = ((thickness / 2) + 1) as i32;
     let hw = ((hl + 1) / 2).max(min_hw);
 
-    let bx = x1 as i64 - mul_div_i64_32bit(dx, hl, len64);
-    let by = y1 as i64 - mul_div_i64_32bit(dy, hl, len64);
-    let px = mul_div_i64_32bit(-dy, hw, len64);
-    let py = mul_div_i64_32bit(dx, hw, len64);
+    let bx = x1.saturating_sub(mul_div_i32_32bit(dx, hl, len_i));
+    let by = y1.saturating_sub(mul_div_i32_32bit(dy, hl, len_i));
+    let px = mul_div_i32_32bit(-dy, hw, len_i);
+    let py = mul_div_i32_32bit(dx, hw, len_i);
 
-    let tip = (x1 as i64, y1 as i64);
-    let left = (bx + px, by + py);
-    let right = (bx - px, by - py);
+    let tip = (x1, y1);
+    let left = (bx.saturating_add(px), by.saturating_add(py));
+    let right = (bx.saturating_sub(px), by.saturating_sub(py));
 
-    // Shaft stops at arrowhead base so thick strokes never protrude past the tip.
-    let bx_i32 = bx.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    let by_i32 = by.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     if len > hl as u32 {
-        draw_thick_line_rgb565(
-            dst, stride, fb_width, fb_height, x0, y0, bx_i32, by_i32, thickness, color,
+        draw_thick_segment_sb0_rgb565(
+            dst, stride, fb_width, fb_height, x0, y0, bx, by, thickness, color,
         );
     }
 
-    // Filled triangular arrowhead + crisp barb edges so tip pixels never drop.
-    fill_triangle_rgb565(dst, stride, fb_width, fb_height, tip, left, right, color);
-    let lx = left.0.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    let ly = left.1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    let rx = right.0.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    let ry = right.1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    draw_line_rgb565(dst, stride, fb_width, fb_height, x1, y1, lx, ly, color);
-    draw_line_rgb565(dst, stride, fb_width, fb_height, x1, y1, rx, ry, color);
+    fill_triangle_sb0_rgb565(dst, stride, fb_width, fb_height, tip, left, right, color);
+    draw_segment_fill_sb0_rgb565(
+        dst, stride, fb_width, fb_height, x1, y1, left.0, left.1, color,
+    );
+    draw_segment_fill_sb0_rgb565(
+        dst, stride, fb_width, fb_height, x1, y1, right.0, right.1, color,
+    );
 }
 
 /// Styling options for 6-DOF projected coordinate triad overlays via [`draw_axes_2d_rgb565`] and
@@ -26423,6 +26702,373 @@ pub fn draw_progress_ring_rgb565(
     }
 }
 
+/// Pure-32-bit nearest-neighbor projective sample from aligned-`u32` `RGB565` source with safe
+/// `hw <= 0` and out-of-bounds border rejection (endianness-agnostic, zero `u64`/`i64`).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn sample_perspective_rgb565_nn(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    hx: i32,
+    hy: i32,
+    hw: i32,
+    border_px: u32,
+) -> u32 {
+    if hw <= 0 || hx < 0 || hy < 0 {
+        return border_px;
+    }
+    let wu = hw as u32;
+    let half_w = (wu + 1) >> 1;
+    let xu = hx as u32;
+    let x0 = xu / wu;
+    let xrem = xu - x0 * wu;
+    let sx = (x0 + u32::from(xrem >= half_w)) as usize;
+    if sx >= src_w {
+        return border_px;
+    }
+    let yu = hy as u32;
+    let y0 = yu / wu;
+    let yrem = yu - y0 * wu;
+    let sy = (y0 + u32::from(yrem >= half_w)) as usize;
+    if sy >= src_h {
+        return border_px;
+    }
+    let word = src[sy * src_stride_u32 + (sx >> 1)];
+    (word >> ((sx & 1) << 4)) & 0xFFFF
+}
+
+/// Pure-32-bit [`Homography3x3Q12`] nearest-neighbor projective / bird's-eye-view (BEV) warp
+/// over `RGB565` (endianness-agnostic) for output rows `dst_y_range`, with safe `W <= 0` horizon
+/// rejection, **`sb = 0` 2px-SWAR aligned-`u32` stores**, and **exact N-core band split parity**.
+///
+/// Renders live color top-down BEV camera views directly onto an `RGB565` display framebuffer with
+/// zero per-pixel multiplies (incremental `(X, Y, W)` stepping along each scanline), zero floats,
+/// zero 64-bit math, zero heap allocation, and zero `unsafe`. Both `src_w` and `dst_w` must be
+/// even.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_perspective_warp_q12_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_w: usize,
+    dst_h: usize,
+    homography: Homography3x3Q12,
+    border_pixel: [u8; 2],
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (src_w & 1) == 0 && (dst_w & 1) == 0,
+        "src_w ({src_w}) and dst_w ({dst_w}) must be even for aligned u32 RGB565 perspective warp"
+    );
+    assert!(
+        dst_y_range.end <= dst_h,
+        "dst_y_range {:?} exceeds dst_h {dst_h}",
+        dst_y_range
+    );
+    if dst_w == 0 || dst_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_words = dst_w / 2;
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        dst_stride_u32 >= dst_words && dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
+        "dst_band len/stride too small for {dst_w}x{dst_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    let border_px = (border_pixel[0] as u32) | ((border_pixel[1] as u32) << 8);
+    if src_w == 0 || src_h == 0 {
+        let fill_word = border_px | (border_px << 16);
+        for row_idx in 0..rows {
+            let drow =
+                &mut dst_band[row_idx * dst_stride_u32..row_idx * dst_stride_u32 + dst_words];
+            for d in drow.iter_mut() {
+                *d = fill_word;
+            }
+        }
+        return;
+    }
+    let src_words = src_w / 2;
+    assert!(
+        src_stride_u32 >= src_words && src.len() >= (src_h - 1) * src_stride_u32 + src_words,
+        "src len/stride too small for {src_w}x{src_h}"
+    );
+
+    let m = homography.m;
+    let y_start = dst_y_range.start;
+
+    for y in dst_y_range {
+        let yi = y as i32;
+        let mut hx = m[1].wrapping_mul(yi).wrapping_add(m[2]);
+        let mut hy = m[4].wrapping_mul(yi).wrapping_add(m[5]);
+        let mut hw = m[7].wrapping_mul(yi).wrapping_add(m[8]);
+        let drow = &mut dst_band
+            [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + dst_words];
+
+        for d in drow.iter_mut() {
+            let p0 = sample_perspective_rgb565_nn(
+                src,
+                src_stride_u32,
+                src_w,
+                src_h,
+                hx,
+                hy,
+                hw,
+                border_px,
+            );
+            hx = hx.wrapping_add(m[0]);
+            hy = hy.wrapping_add(m[3]);
+            hw = hw.wrapping_add(m[6]);
+
+            let p1 = sample_perspective_rgb565_nn(
+                src,
+                src_stride_u32,
+                src_w,
+                src_h,
+                hx,
+                hy,
+                hw,
+                border_px,
+            );
+            hx = hx.wrapping_add(m[0]);
+            hy = hy.wrapping_add(m[3]);
+            hw = hw.wrapping_add(m[6]);
+
+            *d = p0 | (p1 << 16);
+        }
+    }
+}
+
+/// Anti-aliased separable `[1, 2, 1] / 4` Gaussian 2× pyramid downscaler on `R8` images
+/// (`src_w × src_h` → `(src_w / 2) × (src_h / 2)`) over output rows `dst_y_range`, with
+/// **`sb = 0` aligned-`u32` 4px stores** and **exact N-core band split parity**.
+///
+/// Computes the exact 3×3 binomial filter `[[1, 2, 1], [2, 4, 2], [1, 2, 1]] / 16` centered on
+/// even source samples `(2 * dx, 2 * dy)` with clamp-to-edge borders and sliding vertical column
+/// sums (eliminating aliasing shimmer in optical flow & stereo pyramids). `src_w` must be a
+/// multiple of 8 (`dst_w = src_w / 2` multiple of 4) and `src_h` must be even.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_pyr_down_2x_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (src_w & 7) == 0 && (src_h & 1) == 0,
+        "src dimensions ({src_w}x{src_h}) must have src_w%8==0 and src_h%2==0 for r8_pyr_down_2x_band"
+    );
+    let dst_h = src_h / 2;
+    assert!(
+        dst_y_range.end <= dst_h,
+        "dst_y_range {:?} exceeds dst_h {dst_h}",
+        dst_y_range
+    );
+    if src_w == 0 || src_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_w = src_w / 2;
+    let dst_words = dst_w / 4;
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        src_stride >= src_w && dst_stride_u32 >= dst_words,
+        "strides ({src_stride}, {dst_stride_u32}) too small for ({src_w}, {dst_words})"
+    );
+    assert!(
+        src.len() >= (src_h - 1) * src_stride + src_w
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
+        "buffer lengths too small for {src_w}x{src_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    let y_start = dst_y_range.start;
+    let last_sy = src_h - 1;
+
+    for dy in dst_y_range {
+        let sy = dy << 1;
+        let y0 = sy.saturating_sub(1);
+        let y2 = if sy < last_sy { sy + 1 } else { last_sy };
+        let r0 = &src[y0 * src_stride..y0 * src_stride + src_w];
+        let r1 = &src[sy * src_stride..sy * src_stride + src_w];
+        let r2 = &src[y2 * src_stride..y2 * src_stride + src_w];
+        let drow = &mut dst_band
+            [(dy - y_start) * dst_stride_u32..(dy - y_start) * dst_stride_u32 + dst_words];
+
+        let vsum = |x: usize| -> u32 { (r0[x] as u32) + ((r1[x] as u32) << 1) + (r2[x] as u32) };
+
+        // Carry column sum at sx - 1 across each 8-src-col -> 4-dst-px (1 u32 word) step.
+        let mut prev = vsum(0);
+        for (wx, d) in drow.iter_mut().enumerate() {
+            let base = wx << 3;
+            let c0 = vsum(base);
+            let c1 = vsum(base + 1);
+            let c2 = vsum(base + 2);
+            let c3 = vsum(base + 3);
+            let c4 = vsum(base + 4);
+            let c5 = vsum(base + 5);
+            let c6 = vsum(base + 6);
+            let c7 = vsum(base + 7);
+
+            let p0 = (prev + (c0 << 1) + c1 + 8) >> 4;
+            let p1 = (c1 + (c2 << 1) + c3 + 8) >> 4;
+            let p2 = (c3 + (c4 << 1) + c5 + 8) >> 4;
+            let p3 = (c5 + (c6 << 1) + c7 + 8) >> 4;
+            *d = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+            prev = c7;
+        }
+    }
+}
+
+/// Pure-integer quarter-pixel symmetric `[9, 3; 3, 1] / 16` bilinear 2× pyramid upscaler on `R8`
+/// images (`src_w × src_h` → `(2 * src_w) × (2 * src_h)`) over output rows `dst_y_range`, with
+/// **`sb = 0` aligned-`u32` 4px stores** and **exact N-core band split parity** (including odd
+/// `dst_y_range` splits).
+///
+/// `src_w` must be even (`dst_w = 2 * src_w` multiple of 4). Pure `#![no_std]`, zero floats, zero
+/// division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_pyr_up_2x_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (src_w & 1) == 0,
+        "src_w {src_w} must be even for aligned u32 r8_pyr_up_2x_band"
+    );
+    let dst_h = src_h * 2;
+    assert!(
+        dst_y_range.end <= dst_h,
+        "dst_y_range {:?} exceeds dst_h {dst_h}",
+        dst_y_range
+    );
+    if src_w == 0 || src_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_words = src_w / 2;
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        src_stride >= src_w && dst_stride_u32 >= dst_words,
+        "strides ({src_stride}, {dst_stride_u32}) too small for ({src_w}, {dst_words})"
+    );
+    assert!(
+        src.len() >= (src_h - 1) * src_stride + src_w
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
+        "buffer lengths too small for {src_w}x{src_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    let y_start = dst_y_range.start;
+    let last_sy = src_h - 1;
+    let last_sx = src_w - 1;
+
+    for dy in dst_y_range {
+        let sy = dy >> 1;
+        let minor_y = if (dy & 1) == 0 {
+            sy.saturating_sub(1)
+        } else if sy < last_sy {
+            sy + 1
+        } else {
+            last_sy
+        };
+        let maj = &src[sy * src_stride..sy * src_stride + src_w];
+        let min = &src[minor_y * src_stride..minor_y * src_stride + src_w];
+        let drow = &mut dst_band
+            [(dy - y_start) * dst_stride_u32..(dy - y_start) * dst_stride_u32 + dst_words];
+
+        let vblend = |x: usize| -> u32 { (maj[x] as u32) * 3 + (min[x] as u32) };
+
+        let mut prev = vblend(0);
+        let mut cur = prev;
+        for (wx, d) in drow.iter_mut().enumerate() {
+            let sx = wx << 1;
+            let mid = vblend(sx + 1);
+            let next = if sx + 1 < last_sx {
+                vblend(sx + 2)
+            } else {
+                mid
+            };
+
+            let p0 = (cur * 3 + prev + 8) >> 4;
+            let p1 = (cur * 3 + mid + 8) >> 4;
+            let p2 = (mid * 3 + cur + 8) >> 4;
+            let p3 = (mid * 3 + next + 8) >> 4;
+            *d = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+
+            prev = mid;
+            cur = next;
+        }
+    }
+}
+
+/// Draws a clipped multi-segment trajectory polyline over `points` (`&[(i32, i32)]`) on an `RGB565`
+/// framebuffer with optional centered waypoint markers (`waypoint_color` + `waypoint_radius`).
+///
+/// Strictly clips every segment and waypoint marker to `[0..fb_width) × [0..fb_height)` using
+/// pure-32-bit Cohen-Sutherland clipping and horizontal-run [`fill_rect_rgb565`] spans, emitting
+/// **`sb = 0` on RV32** with zero floats, zero 64-bit math, zero heap allocation, and zero
+/// `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_polyline_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    points: &[(i32, i32)],
+    color: [u8; 2],
+    waypoint_radius: usize,
+    waypoint_color: Option<[u8; 2]>,
+) {
+    if points.is_empty() || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+
+    for seg in points.windows(2) {
+        let (x0, y0) = seg[0];
+        let (x1, y1) = seg[1];
+        draw_segment_fill_sb0_rgb565(dst, stride, fb_width, fb_height, x0, y0, x1, y1, color);
+    }
+
+    if let Some(wcol) = waypoint_color {
+        let r = waypoint_radius.min(64) as i32;
+        let fw = fb_width as i32;
+        let fh = fb_height as i32;
+        for &(px, py) in points {
+            let rx0 = px.saturating_sub(r).max(0);
+            let ry0 = py.saturating_sub(r).max(0);
+            let rx1 = px.saturating_add(r).saturating_add(1).min(fw);
+            let ry1 = py.saturating_add(r).saturating_add(1).min(fh);
+            if rx0 < rx1 && ry0 < ry1 {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    rx0 as usize,
+                    ry0 as usize,
+                    (rx1 - rx0) as usize,
+                    (ry1 - ry0) as usize,
+                    wcol,
+                );
+            }
+        }
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30380,6 +31026,56 @@ impl<'a> Rgb565Canvas<'a> {
             pct,
             label,
             style,
+        );
+    }
+
+    /// Draws a clipped multi-segment trajectory polyline over `points` with optional waypoint dots
+    /// (`sb = 0` on RV32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_polyline_rgb565(
+        &mut self,
+        points: &[(i32, i32)],
+        color: [u8; 2],
+        waypoint_radius: usize,
+        waypoint_color: Option<[u8; 2]>,
+    ) {
+        draw_polyline_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            points,
+            color,
+            waypoint_radius,
+            waypoint_color,
+        );
+    }
+
+    /// Draws a clipped motion / velocity vector arrow from `(x0, y0)` to `(x1, y1)` with pure-32-bit
+    /// perpendicular filled arrowhead (`sb = 0` on RV32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arrow_rgb565(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: usize,
+        head_len: usize,
+        color: [u8; 2],
+    ) {
+        draw_arrow_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x0,
+            y0,
+            x1,
+            y1,
+            thickness,
+            head_len,
+            color,
         );
     }
 }
@@ -42723,6 +43419,322 @@ mod tests {
                     assert_eq!(p, sentinel, "clipped ring leaked below y=22 at ({x},{y})");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rgb565_perspective_warp_q12_band_matches_identity_bev_oracle_horizon_and_splits() {
+        let (sw, sh) = (32usize, 24usize);
+        let s_words = sw / 2;
+        let s_stride = s_words + 2;
+        let mut src = vec![0xAAAA_AAAAu32; sh * s_stride];
+        for y in 0..sh {
+            for wx in 0..s_words {
+                let p0 = ((y * 131 + (wx * 2) * 19 + 5) & 0xFFFF) as u32;
+                let p1 = ((y * 131 + (wx * 2 + 1) * 19 + 5) & 0xFFFF) as u32;
+                src[y * s_stride + wx] = p0 | (p1 << 16);
+            }
+        }
+
+        let (dw, dh) = (32usize, 24usize);
+        let d_words = dw / 2;
+        let d_stride = d_words + 3;
+        let border = [0x34u8, 0x12u8];
+        let border_u16 = u16::from_le_bytes(border);
+
+        // 1. Identity must be bit-for-bit exact copy.
+        let mut id_out = vec![0x5555_5555u32; dh * d_stride];
+        rgb565_perspective_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut id_out,
+            d_stride,
+            dw,
+            dh,
+            Homography3x3Q12::identity(),
+            border,
+            0..dh,
+        );
+        for y in 0..dh {
+            assert_eq!(
+                &id_out[y * d_stride..y * d_stride + d_words],
+                &src[y * s_stride..y * s_stride + s_words]
+            );
+            for p in d_words..d_stride {
+                assert_eq!(id_out[y * d_stride + p], 0x5555_5555);
+            }
+        }
+
+        // 2. Projective BEV homography with W <= 0 horizon rows + exact i64 oracle + N-core splits.
+        let bev = Homography3x3Q12 {
+            m: [4096, 256, 8192, -128, 4608, 4096, 32, 320, -1024],
+        };
+        let mut bev_full = vec![0x5555_5555u32; dh * d_stride];
+        rgb565_perspective_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut bev_full,
+            d_stride,
+            dw,
+            dh,
+            bev,
+            border,
+            0..dh,
+        );
+        assert_eq!((bev_full[0] & 0xFFFF) as u16, border_u16);
+
+        for y in 0..dh {
+            for x in 0..dw {
+                let hx = bev.m[0] as i64 * x as i64 + bev.m[1] as i64 * y as i64 + bev.m[2] as i64;
+                let hy = bev.m[3] as i64 * x as i64 + bev.m[4] as i64 * y as i64 + bev.m[5] as i64;
+                let hw = bev.m[6] as i64 * x as i64 + bev.m[7] as i64 * y as i64 + bev.m[8] as i64;
+                let want = if hw <= 0 || hx < 0 || hy < 0 {
+                    border_u16
+                } else {
+                    let sx = ((hx + (hw / 2)) / hw) as usize;
+                    let sy = ((hy + (hw / 2)) / hw) as usize;
+                    if sx >= sw || sy >= sh {
+                        border_u16
+                    } else {
+                        ((src[sy * s_stride + (sx / 2)] >> ((sx & 1) * 16)) & 0xFFFF) as u16
+                    }
+                };
+                let got = ((bev_full[y * d_stride + (x / 2)] >> ((x & 1) * 16)) & 0xFFFF) as u16;
+                assert_eq!(got, want, "rgb565 BEV mismatch at ({x},{y})");
+            }
+        }
+
+        for splits in [2usize, 3, 5] {
+            let mut sp = vec![0x5555_5555u32; dh * d_stride];
+            for k in 0..splits {
+                let y0 = (k * dh) / splits;
+                let y1 = ((k + 1) * dh) / splits;
+                rgb565_perspective_warp_q12_band(
+                    &src,
+                    s_stride,
+                    sw,
+                    sh,
+                    &mut sp[y0 * d_stride..],
+                    d_stride,
+                    dw,
+                    dh,
+                    bev,
+                    border,
+                    y0..y1,
+                );
+            }
+            assert_eq!(sp, bev_full, "split={splits} mismatch");
+        }
+    }
+
+    #[test]
+    fn r8_pyr_down_and_pyr_up_2x_bands_match_oracles_preserve_constants_and_split() {
+        for &(sw, sh) in &[(8usize, 2usize), (16, 12), (40, 26)] {
+            let s_stride = sw + 5;
+            let mut src = vec![0xEEu8; sh * s_stride];
+            for y in 0..sh {
+                for x in 0..sw {
+                    src[y * s_stride + x] = ((x * 29 + y * 43 + ((x ^ y) * 7)) & 0xFF) as u8;
+                }
+            }
+
+            // 1. r8_pyr_down_2x_band vs exact 3x3 binomial [[1,2,1],[2,4,2],[1,2,1]]/16 oracle.
+            let dw = sw / 2;
+            let dh = sh / 2;
+            let d_words = dw / 4;
+            let d_stride = d_words + 2;
+            let mut down = vec![0x5555_5555u32; dh * d_stride];
+            r8_pyr_down_2x_band(&src, s_stride, sw, sh, &mut down, d_stride, 0..dh);
+
+            for dy in 0..dh {
+                let sy = dy * 2;
+                let y0 = sy.saturating_sub(1);
+                let y2 = (sy + 1).min(sh - 1);
+                for dx in 0..dw {
+                    let sx = dx * 2;
+                    let x0 = sx.saturating_sub(1);
+                    let x2 = (sx + 1).min(sw - 1);
+                    let h0 = src[y0 * s_stride + x0] as u32
+                        + 2 * src[y0 * s_stride + sx] as u32
+                        + src[y0 * s_stride + x2] as u32;
+                    let h1 = src[sy * s_stride + x0] as u32
+                        + 2 * src[sy * s_stride + sx] as u32
+                        + src[sy * s_stride + x2] as u32;
+                    let h2 = src[y2 * s_stride + x0] as u32
+                        + 2 * src[y2 * s_stride + sx] as u32
+                        + src[y2 * s_stride + x2] as u32;
+                    let want = ((h0 + 2 * h1 + h2 + 8) >> 4) as u8;
+                    let got = down[dy * d_stride + (dx / 4)].to_le_bytes()[dx & 3];
+                    assert_eq!(got, want, "pyr_down mismatch at ({dx},{dy}) for {sw}x{sh}");
+                }
+                for p in d_words..d_stride {
+                    assert_eq!(down[dy * d_stride + p], 0x5555_5555);
+                }
+            }
+
+            // N-core split parity for pyr_down.
+            for splits in [2usize, 3] {
+                let mut sp = vec![0x5555_5555u32; dh * d_stride];
+                for k in 0..splits {
+                    let y0 = (k * dh) / splits;
+                    let y1 = ((k + 1) * dh) / splits;
+                    r8_pyr_down_2x_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        &mut sp[y0 * d_stride..],
+                        d_stride,
+                        y0..y1,
+                    );
+                }
+                assert_eq!(sp, down, "pyr_down split={splits} mismatch");
+            }
+
+            // 2. r8_pyr_up_2x_band vs exact [9,3;3,1]/16 quarter-pixel bilinear oracle + odd splits!
+            let uw = sw * 2;
+            let uh = sh * 2;
+            let u_words = uw / 4;
+            let u_stride = u_words + 2;
+            let mut up = vec![0x5555_5555u32; uh * u_stride];
+            r8_pyr_up_2x_band(&src, s_stride, sw, sh, &mut up, u_stride, 0..uh);
+
+            for dy in 0..uh {
+                let sy = dy / 2;
+                let sy_min = if (dy & 1) == 0 {
+                    sy.saturating_sub(1)
+                } else {
+                    (sy + 1).min(sh - 1)
+                };
+                for dx in 0..uw {
+                    let sx = dx / 2;
+                    let sx_min = if (dx & 1) == 0 {
+                        sx.saturating_sub(1)
+                    } else {
+                        (sx + 1).min(sw - 1)
+                    };
+                    let v00 = src[sy * s_stride + sx] as u32;
+                    let v01 = src[sy * s_stride + sx_min] as u32;
+                    let v10 = src[sy_min * s_stride + sx] as u32;
+                    let v11 = src[sy_min * s_stride + sx_min] as u32;
+                    let want = ((9 * v00 + 3 * v01 + 3 * v10 + v11 + 8) >> 4) as u8;
+                    let got = up[dy * u_stride + (dx / 4)].to_le_bytes()[dx & 3];
+                    assert_eq!(got, want, "pyr_up mismatch at ({dx},{dy}) for {sw}x{sh}");
+                }
+                for p in u_words..u_stride {
+                    assert_eq!(up[dy * u_stride + p], 0x5555_5555);
+                }
+            }
+
+            // N-core split parity for pyr_up (including odd row splits!).
+            for splits in [2usize, 3, 5] {
+                let mut sp = vec![0x5555_5555u32; uh * u_stride];
+                for k in 0..splits {
+                    let y0 = (k * uh) / splits;
+                    let y1 = ((k + 1) * uh) / splits;
+                    r8_pyr_up_2x_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        &mut sp[y0 * u_stride..],
+                        u_stride,
+                        y0..y1,
+                    );
+                }
+                assert_eq!(sp, up, "pyr_up split={splits} mismatch");
+            }
+        }
+
+        // Constant image preservation across pyr_down and pyr_up.
+        for val in [0u8, 42, 128, 255] {
+            let src = vec![val; 16 * 12];
+            let mut down = vec![0u32; (8 / 4) * 6];
+            let mut up = vec![0u32; (32 / 4) * 24];
+            r8_pyr_down_2x_band(&src, 16, 16, 12, &mut down, 2, 0..6);
+            r8_pyr_up_2x_band(&src, 16, 16, 12, &mut up, 8, 0..24);
+            let exp = u32::from_le_bytes([val, val, val, val]);
+            assert!(down.iter().all(|&w| w == exp));
+            assert!(up.iter().all(|&w| w == exp));
+        }
+    }
+
+    #[test]
+    fn draw_polyline_and_draw_arrow_rgb565_clip_render_waypoints_and_match_canvas() {
+        let (fb_w, fb_h) = (128usize, 96usize);
+        let stride = fb_w * 2;
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let bg = order.rgb(12, 16, 24);
+            let line_col = order.rgb(48, 224, 140);
+            let wp_col = order.rgb(252, 212, 40);
+            let arr_col = order.rgb(240, 80, 96);
+
+            let pts = [(-20, 10), (16, 20), (64, 30), (92, 68), (150, 110)];
+            let mut fb_free = vec![0u8; fb_h * stride];
+            let mut fb_canvas = vec![0u8; fb_h * stride];
+            for chunk in fb_free.as_chunks_mut::<2>().0 {
+                *chunk = bg;
+            }
+            fb_canvas.copy_from_slice(&fb_free);
+
+            draw_polyline_rgb565(
+                &mut fb_free,
+                stride,
+                fb_w,
+                fb_h,
+                &pts,
+                line_col,
+                2,
+                Some(wp_col),
+            );
+            draw_arrow_rgb565(
+                &mut fb_free,
+                stride,
+                fb_w,
+                fb_h,
+                20,
+                75,
+                58,
+                45,
+                2,
+                9,
+                arr_col,
+            );
+            // Off-screen & huge-coordinate clipping safety (must not hang or panic!).
+            draw_arrow_rgb565(
+                &mut fb_free,
+                stride,
+                fb_w,
+                fb_h,
+                -50_000,
+                -50_000,
+                10,
+                10,
+                1,
+                6,
+                arr_col,
+            );
+
+            {
+                let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                canvas.draw_polyline_rgb565(&pts, line_col, 2, Some(wp_col));
+                canvas.draw_arrow_rgb565(20, 75, 58, 45, 2, 9, arr_col);
+                canvas.draw_arrow_rgb565(-50_000, -50_000, 10, 10, 1, 6, arr_col);
+            }
+            assert_eq!(fb_free, fb_canvas);
+
+            let px =
+                |x: usize, y: usize| [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+            // Waypoints and arrow tip must be lit.
+            assert_eq!(px(16, 20), wp_col);
+            assert_eq!(px(64, 30), wp_col);
+            assert_eq!(px(92, 68), wp_col);
+            assert_eq!(px(58, 45), arr_col);
+            assert!(fb_free.as_chunks::<2>().0.contains(&line_col));
         }
     }
 }
