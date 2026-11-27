@@ -19,12 +19,15 @@ pub mod poly;
 pub mod scalar;
 
 pub use crate::mcu::{
-    rgb565_be_to_r8_band, rgb565_be_to_r8_row, rgb565_be_to_rgb888_band, rgb565_be_to_rgb888_row,
-    rgb565_le_to_r8_band, rgb565_le_to_r8_row, rgb565_le_to_rgb888_band, rgb565_le_to_rgb888_row,
-    rgb888_to_r8_band, rgb888_to_r8_row, rgb888_to_rgb565_be_dither_band,
-    rgb888_to_rgb565_be_dither_row, rgb888_to_rgb565_le_dither_band,
-    rgb888_to_rgb565_le_dither_row, yuyv_to_rgb565_be_and_r8_band, yuyv_to_rgb565_be_and_r8_row,
-    yuyv_to_rgb565_le_and_r8_band, yuyv_to_rgb565_le_and_r8_row,
+    box_downscale_rgb565_be_2x_band, box_downscale_rgb565_be_2x_row,
+    box_downscale_rgb565_le_2x_band, box_downscale_rgb565_le_2x_row, rgb565_be_to_r8_band,
+    rgb565_be_to_r8_row, rgb565_be_to_rgb888_band, rgb565_be_to_rgb888_row, rgb565_le_to_r8_band,
+    rgb565_le_to_r8_row, rgb565_le_to_rgb888_band, rgb565_le_to_rgb888_row, rgb888_to_r8_band,
+    rgb888_to_r8_row, rgb888_to_rgb565_be_dither_band, rgb888_to_rgb565_be_dither_row,
+    rgb888_to_rgb565_le_dither_band, rgb888_to_rgb565_le_dither_row, uyvy_to_rgb565_be_and_r8_band,
+    uyvy_to_rgb565_be_and_r8_row, uyvy_to_rgb565_le_and_r8_band, uyvy_to_rgb565_le_and_r8_row,
+    yuyv_to_rgb565_be_and_r8_band, yuyv_to_rgb565_be_and_r8_row, yuyv_to_rgb565_le_and_r8_band,
+    yuyv_to_rgb565_le_and_r8_row,
 };
 pub use ae_awb::{
     BayerStats, GammaCurve, GammaLut, Histogram256, LumaStats, MotionDiff, apply_luma_lut_r8_band,

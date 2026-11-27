@@ -2470,6 +2470,47 @@ pub fn box2_rgb565_be_band(
     }
 }
 
+/// Alias for [`box2_rgb565_le_row`]: 2×2 bit-masked SWAR `RGB565` LE average downscale row
+/// (zero unpack-to-RGB888, 2 output pixels per 32-bit SWAR step, zero `unsafe`).
+#[inline(always)]
+pub fn box_downscale_rgb565_le_2x_row(top: &[u8], bottom: &[u8], dst: &mut [u8], dst_width: usize) {
+    box2_rgb565_le_row(top, bottom, dst, dst_width);
+}
+
+/// Alias for [`box2_rgb565_be_row`]: 2×2 bit-masked SWAR `RGB565` BE average downscale row.
+#[inline(always)]
+pub fn box_downscale_rgb565_be_2x_row(top: &[u8], bottom: &[u8], dst: &mut [u8], dst_width: usize) {
+    box2_rgb565_be_row(top, bottom, dst, dst_width);
+}
+
+/// Alias for [`box2_rgb565_le_band`]: 2×2 bit-masked SWAR `RGB565` LE average downscale band
+/// with exact N-core split parity.
+#[inline(always)]
+pub fn box_downscale_rgb565_le_2x_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    box2_rgb565_le_band(src, src_stride, dst_band, dst_stride, dst_width, y_range);
+}
+
+/// Alias for [`box2_rgb565_be_band`]: 2×2 bit-masked SWAR `RGB565` BE average downscale band
+/// with exact N-core split parity.
+#[inline(always)]
+pub fn box_downscale_rgb565_be_2x_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    box2_rgb565_be_band(src, src_stride, dst_band, dst_stride, dst_width, y_range);
+}
+
 /// Computes the 16.16 fixed-point DDA `(init_q16, step_q16)` for mapping `0..dst_len` onto
 /// `0..src_len` with centered nearest sampling (`init_q16 = step_q16 >> 1`), using pure 32-bit
 /// division (zero `__udivdi3`, zero floats).
@@ -4632,7 +4673,7 @@ pub fn rgb888_to_rgb565_be_dither_band(
     }
 }
 
-fn yuyv_to_rgb565_and_r8_row_impl<const BIG_ENDIAN: bool>(
+fn yuv422_to_rgb565_and_r8_row_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
     src: &[u8],
     dst_rgb565: &mut [u8],
     dst_r8: &mut [u8],
@@ -4646,7 +4687,7 @@ fn yuyv_to_rgb565_and_r8_row_impl<const BIG_ENDIAN: bool>(
     let dst_rgb565 = &mut dst_rgb565[..width * 2];
     let dst_r8 = &mut dst_r8[..width];
 
-    // Unrolled 4 pixels (2 YUYV macropixels = 8 source bytes) -> two u32 RGB565 stores + one u32
+    // Unrolled 4 pixels (2 YUV422 macropixels = 8 source bytes) -> two u32 RGB565 stores + one u32
     // R8 luma store, zero extra read pass.
     let quads = width / 4;
     let (src_octs, _) = src[..quads * 8].as_chunks::<8>();
@@ -4654,8 +4695,11 @@ fn yuyv_to_rgb565_and_r8_row_impl<const BIG_ENDIAN: bool>(
     let (r8_quads, _) = dst_r8[..quads * 4].as_chunks_mut::<4>();
 
     for ((d_rgb, d_y), s) in rgb_octs.iter_mut().zip(r8_quads).zip(src_octs) {
-        let (y0, u0, y1, v0) = (s[0], s[1], s[2], s[3]);
-        let (y2, u1, y3, v1) = (s[4], s[5], s[6], s[7]);
+        let (y0, u0, y1, v0, y2, u1, y3, v1) = if UYVY {
+            (s[1], s[0], s[3], s[2], s[5], s[4], s[7], s[6])
+        } else {
+            (s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7])
+        };
         *d_y = [y0, y1, y2, y3];
 
         let (dr0, dg0, db0) = bt601_chroma_deltas(u0, v0);
@@ -4681,7 +4725,11 @@ fn yuyv_to_rgb565_and_r8_row_impl<const BIG_ENDIAN: bool>(
     let mut x = quads * 4;
     let mut soff = quads * 8;
     if width - x >= 2 {
-        let (y0, u, y1, v) = (src[soff], src[soff + 1], src[soff + 2], src[soff + 3]);
+        let (y0, u, y1, v) = if UYVY {
+            (src[soff + 1], src[soff], src[soff + 3], src[soff + 2])
+        } else {
+            (src[soff], src[soff + 1], src[soff + 2], src[soff + 3])
+        };
         dst_r8[x] = y0;
         dst_r8[x + 1] = y1;
         let (dr, dg, db) = bt601_chroma_deltas(u, v);
@@ -4698,7 +4746,11 @@ fn yuyv_to_rgb565_and_r8_row_impl<const BIG_ENDIAN: bool>(
         soff += 4;
     }
     if x < width {
-        let (y0, u, v) = (src[soff], src[soff + 1], src[soff + 3]);
+        let (y0, u, v) = if UYVY {
+            (src[soff + 1], src[soff], src[soff + 2])
+        } else {
+            (src[soff], src[soff + 1], src[soff + 3])
+        };
         dst_r8[x] = y0;
         let (dr, dg, db) = bt601_chroma_deltas(u, v);
         let p0 = bt601_rgb565_one(y0, dr, dg, db);
@@ -4721,7 +4773,7 @@ pub fn yuyv_to_rgb565_le_and_r8_row(
     dst_r8: &mut [u8],
     width: usize,
 ) {
-    yuyv_to_rgb565_and_r8_row_impl::<false>(src, dst_rgb565, dst_r8, width);
+    yuv422_to_rgb565_and_r8_row_impl::<false, false>(src, dst_rgb565, dst_r8, width);
 }
 
 /// Fused 1-pass dual-output `YUYV` → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD order) + `R8`
@@ -4732,7 +4784,30 @@ pub fn yuyv_to_rgb565_be_and_r8_row(
     dst_r8: &mut [u8],
     width: usize,
 ) {
-    yuyv_to_rgb565_and_r8_row_impl::<true>(src, dst_rgb565, dst_r8, width);
+    yuv422_to_rgb565_and_r8_row_impl::<false, true>(src, dst_rgb565, dst_r8, width);
+}
+
+/// Fused 1-pass dual-output `UYVY` → little-endian `RGB565` (`FourCc::RGBP`) + `R8` luma row,
+/// bit-exact with running [`uyvy_to_rgb565_le_row`] and [`uyvy_to_luma_row`] separately while
+/// reading the source UYVY buffer only once. Pure integer, zero floats, zero `unsafe`.
+pub fn uyvy_to_rgb565_le_and_r8_row(
+    src: &[u8],
+    dst_rgb565: &mut [u8],
+    dst_r8: &mut [u8],
+    width: usize,
+) {
+    yuv422_to_rgb565_and_r8_row_impl::<true, false>(src, dst_rgb565, dst_r8, width);
+}
+
+/// Fused 1-pass dual-output `UYVY` → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD order) + `R8`
+/// luma row, bit-exact with separate passes, zero extra source read, zero `unsafe`.
+pub fn uyvy_to_rgb565_be_and_r8_row(
+    src: &[u8],
+    dst_rgb565: &mut [u8],
+    dst_r8: &mut [u8],
+    width: usize,
+) {
+    yuv422_to_rgb565_and_r8_row_impl::<true, true>(src, dst_rgb565, dst_r8, width);
 }
 
 /// Row-band helper: fused 1-pass dual-output `YUYV` → little-endian `RGB565` + `R8` luma over
@@ -4777,6 +4852,56 @@ pub fn yuyv_to_rgb565_be_and_r8_band(
     for y in y_range {
         let rel = y - start;
         yuyv_to_rgb565_be_and_r8_row(
+            &src[y * src_stride..],
+            &mut dst_rgb565_band[rel * dst_rgb565_stride..],
+            &mut dst_r8_band[rel * dst_r8_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: fused 1-pass dual-output `UYVY` → little-endian `RGB565` + `R8` luma over
+/// rows `y_range`, exact N-core split parity. Both destination bands cover only rows `y_range`.
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_rgb565_le_and_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_rgb565_band: &mut [u8],
+    dst_rgb565_stride: usize,
+    dst_r8_band: &mut [u8],
+    dst_r8_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let rel = y - start;
+        uyvy_to_rgb565_le_and_r8_row(
+            &src[y * src_stride..],
+            &mut dst_rgb565_band[rel * dst_rgb565_stride..],
+            &mut dst_r8_band[rel * dst_r8_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: fused 1-pass dual-output `UYVY` → big-endian `RGB565` (`FourCc::RGBR`) + `R8`
+/// luma over rows `y_range`, exact N-core split parity.
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_rgb565_be_and_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_rgb565_band: &mut [u8],
+    dst_rgb565_stride: usize,
+    dst_r8_band: &mut [u8],
+    dst_r8_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let rel = y - start;
+        uyvy_to_rgb565_be_and_r8_row(
             &src[y * src_stride..],
             &mut dst_rgb565_band[rel * dst_rgb565_stride..],
             &mut dst_r8_band[rel * dst_r8_stride..],
@@ -4932,6 +5057,305 @@ pub fn draw_grid_rgb565(
                 }
             }
         }
+    }
+}
+
+/// Styling options for key-value telemetry rows rendered by [`draw_kv_row_rgb565`] and
+/// [`Rgb565Canvas::kv_row`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvRowStyle {
+    /// Optional row background fill (cleared before drawing label and value).
+    pub bg: Option<[u8; 2]>,
+    pub label_fg: [u8; 2],
+    pub value_fg: [u8; 2],
+    /// Integer scale for both label and value text (`1` = 8×8, `2` = 16×16).
+    pub scale: usize,
+    /// Horizontal inner padding on left and right edges of the row rect.
+    pub pad_x: usize,
+}
+
+impl KvRowStyle {
+    /// Clean dashboard default palette (muted slate label, crisp white value) for `order` and
+    /// `scale`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order, scale: usize) -> Self {
+        let s = if scale == 0 { 1 } else { scale };
+        Self {
+            bg: None,
+            label_fg: order.rgb(160, 176, 196),
+            value_fg: order.rgb(255, 255, 255),
+            scale: s,
+            pad_x: 2 * s,
+        }
+    }
+}
+
+/// Draws a unified-dashboard key-value row inside `(x, y, w, h)`: left-aligned `label` and
+/// right-aligned `value`, vertically centered and strictly clipped inside the row rectangle
+/// (long labels never collide with or overwrite the right-aligned value).
+///
+/// Pure integer, zero floats, zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_kv_row_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    label: &str,
+    value: &str,
+    style: KvRowStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    if let Some(bg) = style.bg {
+        fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, w, h, bg);
+    }
+    if style.scale == 0 {
+        return;
+    }
+
+    let inner_x = x.saturating_add(style.pad_x);
+    let inner_x_end = x.saturating_add(w.saturating_sub(style.pad_x)).min(x_end);
+    if inner_x >= inner_x_end {
+        return;
+    }
+    let inner_w = inner_x_end - inner_x;
+
+    let (vw, vh) = measure_text_px(value, style.scale);
+    let (_, lh) = measure_text_px(label, style.scale);
+    let val_x = if vw <= inner_w {
+        inner_x_end - vw
+    } else {
+        inner_x
+    };
+
+    if !label.is_empty() {
+        let label_limit_x = if value.is_empty() {
+            inner_x_end
+        } else {
+            val_x.saturating_sub(2)
+        };
+        if inner_x < label_limit_x {
+            let ly = y.saturating_add(h.saturating_sub(lh) / 2);
+            draw_text_rgb565(
+                dst,
+                stride,
+                label_limit_x,
+                y_end,
+                inner_x,
+                ly,
+                label,
+                style.scale,
+                style.label_fg,
+                None,
+            );
+        }
+    }
+
+    if !value.is_empty() {
+        let vy = y.saturating_add(h.saturating_sub(vh) / 2);
+        draw_text_rgb565(
+            dst,
+            stride,
+            inner_x_end,
+            y_end,
+            val_x,
+            vy,
+            value,
+            style.scale,
+            style.value_fg,
+            None,
+        );
+    }
+}
+
+/// Styling options for 1-line dashboard meter rows rendered by [`draw_meter_row_rgb565`] and
+/// [`Rgb565Canvas::meter_row`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeterRowStyle {
+    /// Optional row background fill.
+    pub bg: Option<[u8; 2]>,
+    pub label_fg: [u8; 2],
+    pub value_fg: [u8; 2],
+    pub border: [u8; 2],
+    /// Default bar fill color when below `warn_threshold` / `crit_threshold`.
+    pub fill: [u8; 2],
+    pub track: [u8; 2],
+    /// Optional warning threshold `(threshold_value, color)` applied when `value >= threshold`.
+    pub warn_threshold: Option<(u32, [u8; 2])>,
+    /// Optional critical threshold `(threshold_value, color)` taking precedence over warning.
+    pub crit_threshold: Option<(u32, [u8; 2])>,
+    /// Integer text scale (`1` = 8×8, `2` = 16×16).
+    pub scale: usize,
+    /// Reserved pixel width for `label` (`0` = auto-measure from `label`). Pass a fixed width
+    /// across stacked rows so all horizontal bars align cleanly.
+    pub label_w: usize,
+    /// Reserved pixel width for `value_text` (`0` = auto-measure from `value_text`).
+    pub value_w: usize,
+    /// Pixel gap between label, bar, and value columns.
+    pub col_gap: usize,
+}
+
+impl MeterRowStyle {
+    /// Crisp dashboard default palette (green fill, slate track, white value) for `order` and
+    /// `scale`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order, scale: usize) -> Self {
+        let s = if scale == 0 { 1 } else { scale };
+        Self {
+            bg: None,
+            label_fg: order.rgb(160, 176, 196),
+            value_fg: order.rgb(255, 255, 255),
+            border: order.rgb(88, 102, 120),
+            fill: order.rgb(32, 224, 112),
+            track: order.rgb(24, 30, 40),
+            warn_threshold: None,
+            crit_threshold: None,
+            scale: s,
+            label_w: 0,
+            value_w: 0,
+            col_gap: 4 * s,
+        }
+    }
+}
+
+/// Draws a 1-line dashboard telemetry meter row inside `(x, y, w, h)`:
+/// `[ left label | proportional horizontal progress bar w/ threshold coloring | right value text ]`
+///
+/// - Automatically switches bar color to `crit_threshold` or `warn_threshold` when `value` meets
+///   or exceeds the threshold.
+/// - Zero floats, zero 64-bit division, zero `unsafe`, zero allocation, cleanly clipped to the row
+///   and framebuffer bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_meter_row_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    label: &str,
+    value: u32,
+    max_value: u32,
+    value_text: &str,
+    style: MeterRowStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    if let Some(bg) = style.bg {
+        fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, w, h, bg);
+    }
+
+    let (lw_meas, lh) = measure_text_px(label, style.scale);
+    let (vw_meas, vh) = measure_text_px(value_text, style.scale);
+    let label_col = if style.label_w > 0 {
+        style.label_w
+    } else {
+        lw_meas
+    };
+    let value_col = if style.value_w > 0 {
+        style.value_w
+    } else {
+        vw_meas
+    };
+
+    // 1. Left-aligned label.
+    if !label.is_empty() && style.scale > 0 && label_col > 0 {
+        let clip_x = x.saturating_add(label_col).min(x_end);
+        let ly = y.saturating_add(h.saturating_sub(lh) / 2);
+        draw_text_rgb565(
+            dst,
+            stride,
+            clip_x,
+            y_end,
+            x,
+            ly,
+            label,
+            style.scale,
+            style.label_fg,
+            None,
+        );
+    }
+
+    // 2. Right-aligned value text.
+    let val_start = x.saturating_add(w.saturating_sub(value_col));
+    if !value_text.is_empty() && style.scale > 0 && value_col > 0 {
+        let vx = if vw_meas <= value_col {
+            x.saturating_add(w).saturating_sub(vw_meas)
+        } else {
+            val_start
+        };
+        let vy = y.saturating_add(h.saturating_sub(vh) / 2);
+        draw_text_rgb565(
+            dst,
+            stride,
+            x_end,
+            y_end,
+            vx,
+            vy,
+            value_text,
+            style.scale,
+            style.value_fg,
+            None,
+        );
+    }
+
+    // 3. Proportional middle bar with optional warn/crit threshold coloring.
+    let bar_x = if label_col > 0 {
+        x.saturating_add(label_col).saturating_add(style.col_gap)
+    } else {
+        x
+    };
+    let bar_right = if value_col > 0 {
+        val_start.saturating_sub(style.col_gap)
+    } else {
+        x.saturating_add(w)
+    };
+    if bar_right > bar_x {
+        let bar_w = bar_right - bar_x;
+        let text_h = lh.max(vh).max(6);
+        let bar_h = h.min(text_h);
+        let bar_y = y.saturating_add(h.saturating_sub(bar_h) / 2);
+
+        let mut bar_fill = style.fill;
+        if let Some((wt, wc)) = style.warn_threshold
+            && value >= wt
+        {
+            bar_fill = wc;
+        }
+        if let Some((ct, cc)) = style.crit_threshold
+            && value >= ct
+        {
+            bar_fill = cc;
+        }
+
+        draw_progress_bar_rgb565(
+            dst,
+            stride,
+            x_end,
+            y_end,
+            bar_x,
+            bar_y,
+            bar_w,
+            bar_h,
+            value,
+            max_value,
+            style.border,
+            bar_fill,
+            style.track,
+        );
     }
 }
 
@@ -7415,6 +7839,64 @@ impl<'a> Rgb565Canvas<'a> {
             y,
             w,
             h,
+            style,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_row(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        label: &str,
+        value: &str,
+        style: KvRowStyle,
+    ) {
+        draw_kv_row_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            label,
+            value,
+            style,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn meter_row(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        label: &str,
+        value: u32,
+        max_value: u32,
+        value_text: &str,
+        style: MeterRowStyle,
+    ) {
+        draw_meter_row_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            label,
+            value,
+            max_value,
+            value_text,
             style,
         );
     }
@@ -10480,5 +10962,189 @@ mod tests {
             40,
             GridStyle::dotted(grid_col, 4, 4),
         );
+    }
+
+    #[test]
+    fn box_downscale_2x_uyvy_dual_output_and_kv_meter_rows_match_oracles() {
+        // 1. box_downscale_rgb565_{le,be}_2x_band aliases match box2_rgb565_{le,be}_band & split bands.
+        let (dw, dh) = (17usize, 9usize);
+        let (sw, sh) = (dw * 2, dh * 2);
+        let src_s = sw * 2 + 4;
+        let dst_s = dw * 2 + 6;
+        let src: std::vec::Vec<u8> = (0..src_s * sh)
+            .map(|i| ((i * 53 + 17) & 0xFF) as u8)
+            .collect();
+        let mut ref_le = vec![0xAAu8; dst_s * dh];
+        let mut got_le = vec![0xAAu8; dst_s * dh];
+        let mut ref_be = vec![0xBBu8; dst_s * dh];
+        let mut got_be = vec![0xBBu8; dst_s * dh];
+        box2_rgb565_le_band(&src, src_s, &mut ref_le, dst_s, dw, 0..dh);
+        box_downscale_rgb565_le_2x_band(&src, src_s, &mut got_le, dst_s, dw, 0..dh);
+        box2_rgb565_be_band(&src, src_s, &mut ref_be, dst_s, dw, 0..dh);
+        box_downscale_rgb565_be_2x_band(&src, src_s, &mut got_be, dst_s, dw, 0..dh);
+        assert_eq!(got_le, ref_le);
+        assert_eq!(got_be, ref_be);
+
+        // 2. 1-pass dual-output uyvy_to_rgb565_{le,be}_and_r8_band: bit-exact with separate
+        // uyvy_to_rgb565 + uyvy_to_luma across odd widths and 3-way band splits.
+        for &(w, h) in &[(0usize, 3usize), (1, 1), (2, 3), (3, 5), (7, 5), (19, 11)] {
+            let ss = w.div_ceil(2) * 4 + 4;
+            let rgb_s = w * 2 + 6;
+            let r8_s = w + 5;
+            let uyvy: std::vec::Vec<u8> =
+                (0..ss * h).map(|i| ((i * 43 + 11) & 0xFF) as u8).collect();
+
+            let mut want_le = vec![0xAAu8; rgb_s * h];
+            let mut want_be = vec![0xBBu8; rgb_s * h];
+            let mut want_y = vec![0xCCu8; r8_s * h];
+            for y in 0..h {
+                uyvy_to_rgb565_le_row(&uyvy[y * ss..], &mut want_le[y * rgb_s..], w);
+                uyvy_to_rgb565_be_row(&uyvy[y * ss..], &mut want_be[y * rgb_s..], w);
+                uyvy_to_luma_row(&uyvy[y * ss..], &mut want_y[y * r8_s..], w);
+            }
+
+            let mut out_le = vec![0xAAu8; rgb_s * h];
+            let mut out_y_le = vec![0xCCu8; r8_s * h];
+            uyvy_to_rgb565_le_and_r8_band(
+                &uyvy,
+                ss,
+                &mut out_le,
+                rgb_s,
+                &mut out_y_le,
+                r8_s,
+                w,
+                0..h,
+            );
+            assert_eq!(out_le, want_le);
+            assert_eq!(out_y_le, want_y);
+
+            let mut out_be = vec![0xBBu8; rgb_s * h];
+            let mut out_y_be = vec![0xCCu8; r8_s * h];
+            uyvy_to_rgb565_be_and_r8_band(
+                &uyvy,
+                ss,
+                &mut out_be,
+                rgb_s,
+                &mut out_y_be,
+                r8_s,
+                w,
+                0..h,
+            );
+            assert_eq!(out_be, want_be);
+            assert_eq!(out_y_be, want_y);
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = h / 2 + 1;
+                let mut sp_rgb = vec![0xBBu8; rgb_s * h];
+                let mut sp_y = vec![0xCCu8; r8_s * h];
+                let (r0, rr) = sp_rgb.split_at_mut(s1 * rgb_s);
+                let (r1, r2) = rr.split_at_mut((s2 - s1) * rgb_s);
+                let (y0, yr) = sp_y.split_at_mut(s1 * r8_s);
+                let (y1, y2) = yr.split_at_mut((s2 - s1) * r8_s);
+                uyvy_to_rgb565_be_and_r8_band(&uyvy, ss, r0, rgb_s, y0, r8_s, w, 0..s1);
+                uyvy_to_rgb565_be_and_r8_band(&uyvy, ss, r1, rgb_s, y1, r8_s, w, s1..s2);
+                uyvy_to_rgb565_be_and_r8_band(&uyvy, ss, r2, rgb_s, y2, r8_s, w, s2..h);
+                assert_eq!(sp_rgb, want_be);
+                assert_eq!(sp_y, want_y);
+            }
+        }
+
+        // 3. draw_kv_row_rgb565 & draw_meter_row_rgb565 + Rgb565Canvas parity + threshold colors
+        // + narrow-screen label clipping without colliding with right-aligned value.
+        let fw = 172usize;
+        let fh = 64usize;
+        let fs = fw * 2 + 4;
+        let bg = rgb565_le(12, 16, 24);
+        let warn = rgb565_le(255, 192, 0);
+        let crit = rgb565_le(248, 48, 48);
+
+        let kv_style = KvRowStyle {
+            bg: Some(bg),
+            ..KvRowStyle::default_for_order(Rgb565Order::Le, 1)
+        };
+        let meter_style = MeterRowStyle {
+            bg: Some(bg),
+            warn_threshold: Some((70, warn)),
+            crit_threshold: Some((90, crit)),
+            label_w: 36,
+            value_w: 36,
+            ..MeterRowStyle::default_for_order(Rgb565Order::Le, 1)
+        };
+
+        let mut fb1 = vec![0x11u8; fs * fh];
+        let mut fb2 = vec![0x11u8; fs * fh];
+        draw_kv_row_rgb565(&mut fb1, fs, fw, fh, 4, 4, 164, 12, "FPS", "60.0", kv_style);
+        draw_meter_row_rgb565(
+            &mut fb1,
+            fs,
+            fw,
+            fh,
+            4,
+            18,
+            164,
+            12,
+            "CPU",
+            50,
+            100,
+            "50%",
+            meter_style,
+        );
+        draw_meter_row_rgb565(
+            &mut fb1,
+            fs,
+            fw,
+            fh,
+            4,
+            32,
+            164,
+            12,
+            "TMP",
+            78,
+            100,
+            "78C",
+            meter_style,
+        );
+        draw_meter_row_rgb565(
+            &mut fb1,
+            fs,
+            fw,
+            fh,
+            4,
+            46,
+            164,
+            12,
+            "RAM",
+            95,
+            100,
+            "95%",
+            meter_style,
+        );
+
+        {
+            let mut c = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+            c.kv_row(4, 4, 164, 12, "FPS", "60.0", kv_style);
+            c.meter_row(4, 18, 164, 12, "CPU", 50, 100, "50%", meter_style);
+            c.meter_row(4, 32, 164, 12, "TMP", 78, 100, "78C", meter_style);
+            c.meter_row(4, 46, 164, 12, "RAM", 95, 100, "95%", meter_style);
+        }
+        assert_eq!(fb1, fb2);
+
+        // Verify each meter row picked its exact tier color (normal green, warn amber, crit red).
+        let row_has_color = |y0: usize, y1: usize, col: [u8; 2]| -> bool {
+            for y in y0..y1 {
+                for x in 40..130 {
+                    if [fb1[y * fs + x * 2], fb1[y * fs + x * 2 + 1]] == col {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        assert!(row_has_color(18, 30, meter_style.fill));
+        assert!(row_has_color(32, 44, warn));
+        assert!(row_has_color(46, 58, crit));
+        // Pixels outside x=4..168 stay untouched sentinel 0x11.
+        assert_eq!([fb1[4 * fs], fb1[4 * fs + 1]], [0x11, 0x11]);
     }
 }
