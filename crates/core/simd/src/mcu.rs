@@ -9445,6 +9445,763 @@ pub fn draw_heading_tape_rgb565(
     }
 }
 
+#[inline(always)]
+const fn morph_op2<const DILATE: bool>(a: u8, b: u8) -> u8 {
+    if DILATE {
+        if a >= b { a } else { b }
+    } else if a <= b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline(always)]
+const fn morph_op3<const DILATE: bool>(a: u8, b: u8, c: u8) -> u8 {
+    morph_op2::<DILATE>(morph_op2::<DILATE>(a, b), c)
+}
+
+fn morph_3x3_r8_row_impl<const DILATE: bool>(
+    top: &[u8],
+    mid: &[u8],
+    bot: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let top = &top[..width];
+    let mid = &mid[..width];
+    let bot = &bot[..width];
+    let dst = &mut dst[..width];
+
+    if width == 1 {
+        dst[0] = morph_op3::<DILATE>(top[0], mid[0], bot[0]);
+        return;
+    }
+
+    let mut c0 = morph_op3::<DILATE>(top[0], mid[0], bot[0]);
+    let mut c1 = morph_op3::<DILATE>(top[1], mid[1], bot[1]);
+    dst[0] = morph_op2::<DILATE>(c0, c1);
+
+    let rem_in = width - 2;
+    let bulk_quads = rem_in / 4;
+    let bulk_in_end = 2 + bulk_quads * 4;
+
+    let (t_quads, _) = top[2..bulk_in_end].as_chunks::<4>();
+    let (m_quads, _) = mid[2..bulk_in_end].as_chunks::<4>();
+    let (b_quads, _) = bot[2..bulk_in_end].as_chunks::<4>();
+    let (d_quads, _) = dst[1..1 + bulk_quads * 4].as_chunks_mut::<4>();
+
+    for (((out, t), m), b) in d_quads.iter_mut().zip(t_quads).zip(m_quads).zip(b_quads) {
+        let c2 = morph_op3::<DILATE>(t[0], m[0], b[0]);
+        let c3 = morph_op3::<DILATE>(t[1], m[1], b[1]);
+        let c4 = morph_op3::<DILATE>(t[2], m[2], b[2]);
+        let c5 = morph_op3::<DILATE>(t[3], m[3], b[3]);
+
+        // Share overlapping horizontal pairs (p12, p34) -> 3.5 compares/px total.
+        let p12 = morph_op2::<DILATE>(c1, c2);
+        let p34 = morph_op2::<DILATE>(c3, c4);
+        let o0 = morph_op2::<DILATE>(c0, p12);
+        let o1 = morph_op2::<DILATE>(p12, c3);
+        let o2 = morph_op2::<DILATE>(c2, p34);
+        let o3 = morph_op2::<DILATE>(p34, c5);
+        *out = [o0, o1, o2, o3];
+
+        c0 = c4;
+        c1 = c5;
+    }
+
+    for x in bulk_in_end..width {
+        let c2 = morph_op3::<DILATE>(top[x], mid[x], bot[x]);
+        dst[x - 1] = morph_op3::<DILATE>(c0, c1, c2);
+        c0 = c1;
+        c1 = c2;
+    }
+
+    dst[width - 1] = morph_op2::<DILATE>(c0, c1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn morph_3x3_r8_band_impl<const DILATE: bool>(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let max_y = height - 1;
+    let start = y_range.start;
+    for y in y_range {
+        let y_top = y.saturating_sub(1);
+        let y_mid = y.min(max_y);
+        let y_bot = (y + 1).min(max_y);
+        morph_3x3_r8_row_impl::<DILATE>(
+            &src[y_top * src_stride..],
+            &src[y_mid * src_stride..],
+            &src[y_bot * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Separable 3×3 morphological erosion (`min`) row kernel on `R8` luma/masks (3.5 compares/px via
+/// sliding column minima + shared horizontal pairs, clamped borders, zero line buffer, zero
+/// allocation, zero `unsafe`).
+pub fn erode_3x3_r8_row(top: &[u8], mid: &[u8], bot: &[u8], dst: &mut [u8], width: usize) {
+    morph_3x3_r8_row_impl::<false>(top, mid, bot, dst, width);
+}
+
+/// Separable 3×3 morphological dilation (`max`) row kernel on `R8` luma/masks (3.5 compares/px
+/// via sliding column maxima + shared horizontal pairs, clamped borders, zero line buffer, zero
+/// allocation, zero `unsafe`).
+pub fn dilate_3x3_r8_row(top: &[u8], mid: &[u8], bot: &[u8], dst: &mut [u8], width: usize) {
+    morph_3x3_r8_row_impl::<true>(top, mid, bot, dst, width);
+}
+
+/// Row-band helper: separable 3×3 morphological erosion (`min`) on `R8` over rows `y_range` with
+/// clamped borders and exact N-core split parity.
+#[allow(clippy::too_many_arguments)]
+pub fn erode_3x3_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    morph_3x3_r8_band_impl::<false>(
+        src, src_stride, width, height, dst_band, dst_stride, y_range,
+    );
+}
+
+/// Row-band helper: separable 3×3 morphological dilation (`max`) on `R8` over rows `y_range` with
+/// clamped borders and exact N-core split parity.
+#[allow(clippy::too_many_arguments)]
+pub fn dilate_3x3_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    morph_3x3_r8_band_impl::<true>(
+        src, src_stride, width, height, dst_band, dst_stride, y_range,
+    );
+}
+
+#[inline(always)]
+const fn contrast_stretch_scale_q16(lo: u8, hi: u8) -> u32 {
+    let span = (hi - lo) as u32;
+    ((255u32 << 16) + (span >> 1)) / span
+}
+
+#[inline(always)]
+const fn contrast_stretch_one(v: u8, lo: u8, span_u8: u8, scale_q16: u32) -> u8 {
+    let clamped = v.saturating_sub(lo);
+    let d = if clamped < span_u8 { clamped } else { span_u8 } as u32;
+    let y = (d * scale_q16 + 0x8000) >> 16;
+    if y > 255 { 255 } else { y as u8 }
+}
+
+/// Pure-integer linear contrast stretch row kernel on `R8` remapping `[lo, hi] → [0, 255]` via a
+/// single Q16 reciprocal multiply (`(d * scale_q16 + 0x8000) >> 16`, 4-pixel unrolled branchless
+/// inner loop, zero per-pixel division, zero floats, zero allocation, zero `unsafe`).
+///
+/// When `hi <= lo` or `(lo, hi) == (0, 255)`, copies `src[..width]` unchanged into `dst[..width]`.
+pub fn contrast_stretch_r8_row(src: &[u8], dst: &mut [u8], width: usize, lo: u8, hi: u8) {
+    if width == 0 {
+        return;
+    }
+    let src = &src[..width];
+    let dst = &mut dst[..width];
+    if hi <= lo || (lo == 0 && hi == 255) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let span_u8 = hi - lo;
+    let scale_q16 = contrast_stretch_scale_q16(lo, hi);
+
+    let (src_quads, src_tail) = src.as_chunks::<4>();
+    let (dst_quads, dst_tail) = dst.as_chunks_mut::<4>();
+    for (d4, s4) in dst_quads.iter_mut().zip(src_quads) {
+        *d4 = [
+            contrast_stretch_one(s4[0], lo, span_u8, scale_q16),
+            contrast_stretch_one(s4[1], lo, span_u8, scale_q16),
+            contrast_stretch_one(s4[2], lo, span_u8, scale_q16),
+            contrast_stretch_one(s4[3], lo, span_u8, scale_q16),
+        ];
+    }
+    for (d, &s) in dst_tail.iter_mut().zip(src_tail) {
+        *d = contrast_stretch_one(s, lo, span_u8, scale_q16);
+    }
+}
+
+/// Row-band helper: pure-integer linear contrast stretch `[lo, hi] → [0, 255]` over `R8` rows
+/// `y_range` via Q16 reciprocal multiply (one 32-bit reciprocal computed per band, zero per-pixel
+/// division, zero floats, zero allocation, zero `unsafe`, exact N-core split parity).
+#[allow(clippy::too_many_arguments)]
+pub fn contrast_stretch_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    lo: u8,
+    hi: u8,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    if hi <= lo || (lo == 0 && hi == 255) {
+        for y in y_range {
+            dst_band[(y - start) * dst_stride..(y - start) * dst_stride + width]
+                .copy_from_slice(&src[y * src_stride..y * src_stride + width]);
+        }
+        return;
+    }
+    let span_u8 = hi - lo;
+    let scale_q16 = contrast_stretch_scale_q16(lo, hi);
+    for y in y_range {
+        let srow = &src[y * src_stride..y * src_stride + width];
+        let drow = &mut dst_band[(y - start) * dst_stride..(y - start) * dst_stride + width];
+        let (src_quads, src_tail) = srow.as_chunks::<4>();
+        let (dst_quads, dst_tail) = drow.as_chunks_mut::<4>();
+        for (d4, s4) in dst_quads.iter_mut().zip(src_quads) {
+            *d4 = [
+                contrast_stretch_one(s4[0], lo, span_u8, scale_q16),
+                contrast_stretch_one(s4[1], lo, span_u8, scale_q16),
+                contrast_stretch_one(s4[2], lo, span_u8, scale_q16),
+                contrast_stretch_one(s4[3], lo, span_u8, scale_q16),
+            ];
+        }
+        for (d, &s) in dst_tail.iter_mut().zip(src_tail) {
+            *d = contrast_stretch_one(s, lo, span_u8, scale_q16);
+        }
+    }
+}
+
+/// Pixel operation for the 1-bpp page-addressed monochrome canvas [`Mono1Canvas`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonoColor {
+    /// Clear pixel bit (`0`).
+    Off,
+    /// Set pixel bit (`1`).
+    On,
+    /// Toggle pixel bit (`^= 1`, ideal for inverted selection bars and cursors).
+    Invert,
+}
+
+#[inline(always)]
+fn apply_mono_mask(byte: &mut u8, mask: u8, color: MonoColor) {
+    match color {
+        MonoColor::Off => *byte &= !mask,
+        MonoColor::On => *byte |= mask,
+        MonoColor::Invert => *byte ^= mask,
+    }
+}
+
+/// Transposes an 8×8 row-major MSB-left glyph into 8 vertical page-addressed column bytes
+/// (bit `0` = top row, bit `7` = bottom row).
+#[inline(always)]
+const fn transpose_8x8_to_page_cols(rows: &[u8; 8]) -> [u8; 8] {
+    let mut cols = [0u8; 8];
+    let mut c = 0usize;
+    while c < 8 {
+        let bit_src = 7 - c;
+        let mut col_byte = 0u8;
+        let mut r = 0usize;
+        while r < 8 {
+            col_byte |= ((rows[r] >> bit_src) & 1) << r;
+            r += 1;
+        }
+        cols[c] = col_byte;
+        c += 1;
+    }
+    cols
+}
+
+/// Zero-allocation, pure-integer `#![no_std]` 1-bpp monochrome HUD canvas using vertical
+/// 8-pixel-per-byte page addressing (LSB = top pixel of each 8-row page, matching standard I2C/SPI
+/// monochrome OLED controllers directly without a conversion pass).
+///
+/// Buffer layout: `pages = height.div_ceil(8)` pages of `stride` bytes (`stride >= width`), where
+/// pixel `(x, y)` lives at `buf[(y >> 3) * stride + x]` bit `(y & 7)`.
+pub struct Mono1Canvas<'a> {
+    buf: &'a mut [u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+}
+
+impl core::fmt::Debug for Mono1Canvas<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Mono1Canvas")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .field("pages", &self.pages())
+            .field("buf_len", &self.buf.len())
+            .finish()
+    }
+}
+
+impl<'a> Mono1Canvas<'a> {
+    /// Creates a page-addressed 1-bpp monochrome canvas over `buf` (`stride >= width`,
+    /// `buf.len() >= height.div_ceil(8) * stride`).
+    pub fn new(buf: &'a mut [u8], stride: usize, width: usize, height: usize) -> Self {
+        let pages = height.div_ceil(8);
+        assert!(stride >= width, "Mono1Canvas stride must be >= width");
+        assert!(
+            buf.len() >= pages.saturating_mul(stride),
+            "Mono1Canvas buffer too small for pages * stride"
+        );
+        Self {
+            buf,
+            stride,
+            width,
+            height,
+        }
+    }
+
+    /// Creates a tightly packed (`stride == width`) page-addressed 1-bpp canvas (e.g. 1024 bytes
+    /// for `128 × 64`, 512 bytes for `128 × 32`).
+    #[inline(always)]
+    pub fn new_packed(buf: &'a mut [u8], width: usize, height: usize) -> Self {
+        Self::new(buf, width, width, height)
+    }
+
+    #[inline(always)]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline(always)]
+    pub const fn height(&self) -> usize {
+        self.height
+    }
+
+    #[inline(always)]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline(always)]
+    pub const fn pages(&self) -> usize {
+        self.height.div_ceil(8)
+    }
+
+    #[inline(always)]
+    pub fn buffer(&self) -> &[u8] {
+        self.buf
+    }
+
+    #[inline(always)]
+    pub fn buffer_mut(&mut self) -> &mut [u8] {
+        self.buf
+    }
+
+    /// Clears the entire canvas to `color` using full-page byte operations.
+    #[inline(always)]
+    pub fn clear(&mut self, color: MonoColor) {
+        self.fill_rect(0, 0, self.width, self.height, color);
+    }
+
+    /// Sets a single pixel `(x, y)` (cleanly clipped to `(0..width, 0..height)`).
+    #[inline(always)]
+    pub fn set_pixel(&mut self, x: i32, y: i32, color: MonoColor) {
+        if x < 0 || y < 0 {
+            return;
+        }
+        let (xu, yu) = (x as usize, y as usize);
+        if xu >= self.width || yu >= self.height {
+            return;
+        }
+        let off = (yu >> 3) * self.stride + xu;
+        apply_mono_mask(&mut self.buf[off], 1u8 << (yu & 7), color);
+    }
+
+    /// Reads pixel `(x, y)` (`false` when out of bounds).
+    #[inline(always)]
+    pub fn get_pixel(&self, x: usize, y: usize) -> bool {
+        if x >= self.width || y >= self.height {
+            return false;
+        }
+        let off = (y >> 3) * self.stride + x;
+        ((self.buf[off] >> (y & 7)) & 1) != 0
+    }
+
+    /// Fills rectangle `(x, y, w, h)` using fast page-masked byte spans (up to 8 vertical pixels
+    /// per byte operation, clipped cleanly to canvas bounds).
+    pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: MonoColor) {
+        let x_end = x.saturating_add(w).min(self.width);
+        let y_end = y.saturating_add(h).min(self.height);
+        if x >= x_end || y >= y_end {
+            return;
+        }
+        let first_page = y >> 3;
+        let last_page = (y_end - 1) >> 3;
+        for p in first_page..=last_page {
+            let lo_bit = if p == first_page { y & 7 } else { 0 };
+            let hi_bit = if p == last_page { (y_end - 1) & 7 } else { 7 };
+            let mask = ((0xFFu16 << lo_bit) & (0xFFu16 >> (7 - hi_bit))) as u8;
+            let row = &mut self.buf[p * self.stride + x..p * self.stride + x_end];
+            if mask == 0xFF {
+                match color {
+                    MonoColor::Off => row.fill(0x00),
+                    MonoColor::On => row.fill(0xFF),
+                    MonoColor::Invert => {
+                        for b in row {
+                            *b ^= 0xFF;
+                        }
+                    }
+                }
+            } else {
+                match color {
+                    MonoColor::Off => {
+                        let inv = !mask;
+                        for b in row {
+                            *b &= inv;
+                        }
+                    }
+                    MonoColor::On => {
+                        for b in row {
+                            *b |= mask;
+                        }
+                    }
+                    MonoColor::Invert => {
+                        for b in row {
+                            *b ^= mask;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws a horizontal line of `len` pixels starting at `(x, y)`.
+    #[inline(always)]
+    pub fn draw_hline(&mut self, x: usize, y: usize, len: usize, color: MonoColor) {
+        self.fill_rect(x, y, len, 1, color);
+    }
+
+    /// Draws a vertical line of `len` pixels starting at `(x, y)`.
+    #[inline(always)]
+    pub fn draw_vline(&mut self, x: usize, y: usize, len: usize, color: MonoColor) {
+        self.fill_rect(x, y, 1, len, color);
+    }
+
+    /// Draws an axis-aligned rectangle outline `(x, y, w, h)` with stroke `thickness`.
+    pub fn draw_rect_outline(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        thickness: usize,
+        color: MonoColor,
+    ) {
+        if w == 0 || h == 0 || thickness == 0 {
+            return;
+        }
+        let t = thickness.min(w).min(h);
+        if t * 2 >= w || t * 2 >= h {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        self.fill_rect(x, y, w, t, color);
+        self.fill_rect(x, y + h - t, w, t, color);
+        let mid_h = h - t * 2;
+        self.fill_rect(x, y + t, t, mid_h, color);
+        self.fill_rect(x + w - t, y + t, t, mid_h, color);
+    }
+
+    /// Draws an integer Bresenham line from `(x0, y0)` to `(x1, y1)` (clipped cleanly to canvas).
+    pub fn draw_line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: MonoColor) {
+        if y0 == y1 {
+            if y0 < 0 || y0 as usize >= self.height {
+                return;
+            }
+            let lx = x0.min(x1).max(0);
+            let rx = x0.max(x1).min(self.width as i32 - 1);
+            if lx <= rx {
+                self.fill_rect(lx as usize, y0 as usize, (rx - lx + 1) as usize, 1, color);
+            }
+            return;
+        }
+        if x0 == x1 {
+            if x0 < 0 || x0 as usize >= self.width {
+                return;
+            }
+            let ty = y0.min(y1).max(0);
+            let by = y0.max(y1).min(self.height as i32 - 1);
+            if ty <= by {
+                self.fill_rect(x0 as usize, ty as usize, 1, (by - ty + 1) as usize, color);
+            }
+            return;
+        }
+
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        loop {
+            self.set_pixel(x0, y0, color);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = err * 2;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    /// Renders ASCII text using the built-in 768-byte 8×8 bitmap font (`FONT_8X8_ASCII`) at
+    /// `(x, y)` with integer `scale` (`>= 1`), returning `(width, height)`.
+    ///
+    /// At `scale == 1`, transposes each 8×8 glyph directly into vertical page column bytes for
+    /// fast 8–16 byte writes per character (both page-aligned and arbitrary `y`).
+    pub fn draw_text_8x8(
+        &mut self,
+        x: usize,
+        y: usize,
+        text: &str,
+        scale: usize,
+        fg: MonoColor,
+        bg: Option<MonoColor>,
+    ) -> (usize, usize) {
+        let sc = scale.max(1);
+        let (tw, th) = measure_text_px(text, sc);
+        if tw == 0 || th == 0 {
+            return (0, 0);
+        }
+        if let Some(bg_col) = bg {
+            self.fill_rect(x, y, tw, th, bg_col);
+        }
+        let step = 8 * sc;
+        let pages = self.pages();
+        let last_page_mask: u8 = {
+            let rem = self.height & 7;
+            if rem == 0 {
+                0xFF
+            } else {
+                ((1u16 << rem) - 1) as u8
+            }
+        };
+
+        let mut cx = x;
+        for &b in text.as_bytes() {
+            if cx >= self.width {
+                break;
+            }
+            let rows = glyph_8x8(b);
+            if sc == 1 {
+                if y < self.height {
+                    let cols = transpose_8x8_to_page_cols(rows);
+                    let page = y >> 3;
+                    let y_bit = y & 7;
+                    let max_c = 8.min(self.width - cx);
+                    if y_bit == 0 {
+                        let p_mask = if page + 1 == pages {
+                            last_page_mask
+                        } else {
+                            0xFF
+                        };
+                        let base = page * self.stride + cx;
+                        for (c, &col_bits) in cols.iter().take(max_c).enumerate() {
+                            let m = col_bits & p_mask;
+                            if m != 0 {
+                                apply_mono_mask(&mut self.buf[base + c], m, fg);
+                            }
+                        }
+                    } else {
+                        let lo_page_mask = if page + 1 == pages {
+                            last_page_mask
+                        } else {
+                            0xFF
+                        };
+                        let base0 = page * self.stride + cx;
+                        let has_hi = page + 1 < pages;
+                        let hi_page_mask = if page + 2 == pages {
+                            last_page_mask
+                        } else {
+                            0xFF
+                        };
+                        let base1 = (page + 1) * self.stride + cx;
+                        let hi_shift = 8 - y_bit;
+                        for (c, &col_bits) in cols.iter().take(max_c).enumerate() {
+                            let m0 = (col_bits << y_bit) & lo_page_mask;
+                            if m0 != 0 {
+                                apply_mono_mask(&mut self.buf[base0 + c], m0, fg);
+                            }
+                            if has_hi {
+                                let m1 = (col_bits >> hi_shift) & hi_page_mask;
+                                if m1 != 0 {
+                                    apply_mono_mask(&mut self.buf[base1 + c], m1, fg);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (r, &row_bits) in rows.iter().enumerate() {
+                    if row_bits == 0 {
+                        continue;
+                    }
+                    let py = y + r * sc;
+                    if py >= self.height {
+                        break;
+                    }
+                    // Coalesce contiguous horizontal lit runs for fewer fill_rect calls.
+                    let mut c = 0usize;
+                    while c < 8 {
+                        if ((row_bits >> (7 - c)) & 1) == 0 {
+                            c += 1;
+                            continue;
+                        }
+                        let start = c;
+                        while c < 8 && ((row_bits >> (7 - c)) & 1) != 0 {
+                            c += 1;
+                        }
+                        self.fill_rect(cx + start * sc, py, (c - start) * sc, sc, fg);
+                    }
+                }
+            }
+            cx = cx.saturating_add(step);
+        }
+
+        (tw, th)
+    }
+
+    /// Draws a crisp 1-bpp framed horizontal progress bar `(x, y, w, h)` with 1-pixel border and
+    /// proportional inner fill (`value / max_value`), zero floats, zero 64-bit division.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_progress_bar(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        value: u32,
+        max_value: u32,
+        fg: MonoColor,
+        bg: MonoColor,
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        self.fill_rect(x, y, w, h, bg);
+        self.draw_rect_outline(x, y, w, h, 1, fg);
+        if w <= 2 || h <= 2 || value == 0 || max_value == 0 {
+            return;
+        }
+        let inner_w = (w - 2) as u32;
+        let fill_w = scale_u32_tenths(value, max_value, inner_w) as usize;
+        if fill_w > 0 {
+            self.fill_rect(x + 1, y + 1, fill_w, h - 2, fg);
+        }
+    }
+
+    /// Draws a 1-bpp monochrome scrolling sparkline chart over `samples` inside `(x, y, w, h)`
+    /// mapped across `[min_val, max_val]`, with optional `bg` clear and optional `fill_under`
+    /// area shading down to the baseline. Pure integer, zero floats, zero allocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sparkline(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        samples: &[u16],
+        min_val: u16,
+        max_val: u16,
+        fg: MonoColor,
+        bg: Option<MonoColor>,
+        fill_under: bool,
+    ) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        if let Some(bcol) = bg {
+            self.fill_rect(x, y, w, h, bcol);
+        }
+        if samples.is_empty() {
+            return;
+        }
+        let span = max_val.saturating_sub(min_val) as u32;
+        let max_y_off = (h - 1) as u32;
+        let base_y = y + h - 1;
+
+        let map_y = |s: u16| -> usize {
+            if span == 0 || h == 1 {
+                return y + h / 2;
+            }
+            let clamped = s.clamp(min_val, max_val);
+            let rel = (clamped - min_val) as u32;
+            let up = ((rel * max_y_off) + (span >> 1)) / span;
+            base_y.saturating_sub(up as usize)
+        };
+
+        let n = samples.len();
+        if n == 1 {
+            let py = map_y(samples[0]);
+            if fill_under {
+                self.fill_rect(x, py, w, base_y - py + 1, fg);
+            } else {
+                self.draw_hline(x, py, w, fg);
+            }
+            return;
+        }
+
+        let x_span = (w - 1) as u32;
+        let n_den = (n - 1) as u32;
+        let mut prev_x = x as i32;
+        let mut prev_y = map_y(samples[0]) as i32;
+        if fill_under {
+            self.fill_rect(x, prev_y as usize, 1, base_y - prev_y as usize + 1, fg);
+        } else {
+            self.set_pixel(prev_x, prev_y, fg);
+        }
+
+        for (i, &s) in samples.iter().enumerate().skip(1) {
+            let cur_x = (x + (((i as u32) * x_span + (n_den >> 1)) / n_den) as usize) as i32;
+            let cur_y = map_y(s) as i32;
+            if fill_under {
+                let dx_total = (cur_x - prev_x).max(1);
+                for px in prev_x..=cur_x {
+                    let t = px - prev_x;
+                    let interp_y = prev_y + ((cur_y - prev_y) * t) / dx_total;
+                    let py_u = interp_y.clamp(y as i32, base_y as i32) as usize;
+                    self.fill_rect(px as usize, py_u, 1, base_y - py_u + 1, fg);
+                }
+            } else {
+                self.draw_line(prev_x, prev_y, cur_x, cur_y, fg);
+            }
+            prev_x = cur_x;
+            prev_y = cur_y;
+        }
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -16899,5 +17656,214 @@ mod tests {
             sub.heading_tape(CanvasRect::new(0, 0, rect.w, rect.h), 35975, style);
         }
         assert_eq!(fb1, fb2);
+    }
+
+    #[test]
+    fn erode_and_dilate_3x3_r8_match_oracle_open_close_and_splits() {
+        for w in [1usize, 2, 3, 4, 5, 6, 7, 11, 17] {
+            for h in [1usize, 2, 5, 9] {
+                let ss = w + 3;
+                let ds = w + 5;
+                let mut src = vec![0u8; ss * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        src[y * ss + x] = ((x * 47 + y * 83 + (x ^ y) * 13) & 255) as u8;
+                    }
+                }
+                let mut oracle_e = vec![0x77u8; ds * h];
+                let mut oracle_d = vec![0x77u8; ds * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let xl = x.saturating_sub(1);
+                        let xr = (x + 1).min(w - 1);
+                        let yt = y.saturating_sub(1);
+                        let yb = (y + 1).min(h - 1);
+                        let mut mn = 255u8;
+                        let mut mx = 0u8;
+                        for yy in [yt, y, yb] {
+                            for xx in [xl, x, xr] {
+                                let v = src[yy * ss + xx];
+                                mn = mn.min(v);
+                                mx = mx.max(v);
+                            }
+                        }
+                        oracle_e[y * ds + x] = mn;
+                        oracle_d[y * ds + x] = mx;
+                    }
+                }
+
+                let mut got_e = vec![0x77u8; ds * h];
+                let mut split_e = vec![0x77u8; ds * h];
+                let mut got_d = vec![0x77u8; ds * h];
+                let mut split_d = vec![0x77u8; ds * h];
+                erode_3x3_r8_band(&src, ss, w, h, &mut got_e, ds, 0..h);
+                dilate_3x3_r8_band(&src, ss, w, h, &mut got_d, ds, 0..h);
+                let mid = h / 2;
+                for r in [0..mid, mid..h] {
+                    if !r.is_empty() {
+                        let off = r.start * ds;
+                        erode_3x3_r8_band(&src, ss, w, h, &mut split_e[off..], ds, r.clone());
+                        dilate_3x3_r8_band(&src, ss, w, h, &mut split_d[off..], ds, r);
+                    }
+                }
+                assert_eq!(got_e, oracle_e, "erode mismatch {w}x{h}");
+                assert_eq!(got_e, split_e, "erode split mismatch {w}x{h}");
+                assert_eq!(got_d, oracle_d, "dilate mismatch {w}x{h}");
+                assert_eq!(got_d, split_d, "dilate split mismatch {w}x{h}");
+            }
+        }
+
+        // Opening removes an isolated bright speckle; closing fills an isolated dark pinhole.
+        let (w, h) = (12usize, 12usize);
+        let mut speckle = vec![0u8; w * h];
+        speckle[6 * w + 6] = 255;
+        let mut tmp = vec![0u8; w * h];
+        let mut opened = vec![0u8; w * h];
+        erode_3x3_r8_band(&speckle, w, w, h, &mut tmp, w, 0..h);
+        dilate_3x3_r8_band(&tmp, w, w, h, &mut opened, w, 0..h);
+        assert!(opened.iter().all(|&p| p == 0));
+
+        let mut pinhole = vec![255u8; w * h];
+        pinhole[5 * w + 5] = 0;
+        let mut closed = vec![0u8; w * h];
+        dilate_3x3_r8_band(&pinhole, w, w, h, &mut tmp, w, 0..h);
+        erode_3x3_r8_band(&tmp, w, w, h, &mut closed, w, 0..h);
+        assert!(closed.iter().all(|&p| p == 255));
+    }
+
+    #[test]
+    fn contrast_stretch_r8_matches_q16_bounds_monotonic_and_splits() {
+        let ramp: std::vec::Vec<u8> = (0u8..=255).collect();
+        for (lo, hi) in [
+            (0u8, 255u8),
+            (16, 235),
+            (50, 51),
+            (80, 180),
+            (100, 100),
+            (200, 40),
+        ] {
+            let mut out = vec![0u8; 256];
+            contrast_stretch_r8_row(&ramp, &mut out, 256, lo, hi);
+            if hi <= lo {
+                assert_eq!(out, ramp);
+            } else {
+                assert_eq!(out[lo as usize], 0);
+                assert_eq!(out[hi as usize], 255);
+                let span = (hi - lo) as u32;
+                for i in 0..256usize {
+                    if i > 0 {
+                        assert!(out[i] >= out[i - 1], "non-monotonic at {i} for ({lo},{hi})");
+                    }
+                    let exact = if (i as u8) <= lo {
+                        0
+                    } else if (i as u8) >= hi {
+                        255
+                    } else {
+                        (((i as u32 - lo as u32) * 255 + (span >> 1)) / span) as u8
+                    };
+                    assert!(
+                        out[i].abs_diff(exact) <= 1,
+                        "err > 1 at {i} for ({lo},{hi}): got={} exact={exact}",
+                        out[i]
+                    );
+                }
+            }
+        }
+
+        // Band split parity across odd widths & padded strides.
+        let (w, h) = (19usize, 11usize);
+        let (ss, ds) = (w + 3, w + 5);
+        let mut src = vec![0u8; ss * h];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 255) as u8;
+        }
+        let mut full = vec![0xCCu8; ds * h];
+        let mut split = full.clone();
+        contrast_stretch_r8_band(&src, ss, &mut full, ds, w, 30, 210, 0..h);
+        for r in [0..3, 3..7, 7..h] {
+            let off = r.start * ds;
+            contrast_stretch_r8_band(&src, ss, &mut split[off..], ds, w, 30, 210, r);
+        }
+        assert_eq!(full, split);
+    }
+
+    #[test]
+    fn mono1_canvas_page_layout_primitives_text_and_widgets() {
+        // 1. Page-addressed fill_rect matches pixel-by-pixel set_pixel oracle on non-8-aligned height.
+        let (w, h) = (64usize, 20usize); // 3 pages (rows 0..7, 8..15, 16..19; bits 4..7 of page 2 unused)
+        let mut buf_fast = vec![0u8; w * h.div_ceil(8)];
+        let mut buf_ref = vec![0u8; w * h.div_ceil(8)];
+        let ops = [
+            (3usize, 2usize, 25usize, 14usize, MonoColor::On),
+            (10, 6, 30, 12, MonoColor::Invert),
+            (15, 0, 12, 25, MonoColor::Off),
+            (50, 14, 20, 10, MonoColor::On),
+        ];
+        {
+            let mut c_fast = Mono1Canvas::new_packed(&mut buf_fast, w, h);
+            let mut c_ref = Mono1Canvas::new_packed(&mut buf_ref, w, h);
+            for &(x, y, rw, rh, col) in &ops {
+                c_fast.fill_rect(x, y, rw, rh, col);
+                for yy in y..y.saturating_add(rh).min(h) {
+                    for xx in x..x.saturating_add(rw).min(w) {
+                        c_ref.set_pixel(xx as i32, yy as i32, col);
+                    }
+                }
+            }
+        }
+        assert_eq!(buf_fast, buf_ref);
+        // Verify unused bits 4..7 on partial last page (page 2) stayed 0.
+        for &b in &buf_fast[2 * w..3 * w] {
+            assert_eq!(b & 0xF0, 0, "leaked into unused partial-page bits");
+        }
+
+        // 2. draw_text_8x8 at scale=1 (page-aligned & unaligned) and scale=2 matches glyph_8x8 oracle.
+        let (ow, oh) = (128usize, 64usize);
+        for (ty, sc) in [(8usize, 1usize), (3, 1), (19, 2)] {
+            let mut fb_fast = vec![0u8; ow * (oh / 8)];
+            let mut fb_ref = vec![0u8; ow * (oh / 8)];
+            let text = "Styx 42%";
+            {
+                let mut cf = Mono1Canvas::new_packed(&mut fb_fast, ow, oh);
+                let mut cr = Mono1Canvas::new_packed(&mut fb_ref, ow, oh);
+                let dims = cf.draw_text_8x8(5, ty, text, sc, MonoColor::On, Some(MonoColor::Off));
+                assert_eq!(dims, measure_text_px(text, sc));
+                for (ci, &ch) in text.as_bytes().iter().enumerate() {
+                    let g = glyph_8x8(ch);
+                    for (r, &bits) in g.iter().enumerate() {
+                        for c in 0..8usize {
+                            if ((bits >> (7 - c)) & 1) != 0 {
+                                for sy in 0..sc {
+                                    for sx in 0..sc {
+                                        cr.set_pixel(
+                                            (5 + ci * 8 * sc + c * sc + sx) as i32,
+                                            (ty + r * sc + sy) as i32,
+                                            MonoColor::On,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(fb_fast, fb_ref, "Mono1Canvas text mismatch ty={ty} sc={sc}");
+        }
+
+        // 3. Progress bar, outline, Bresenham line, and sparkline (trace & fill_under) on 128x64.
+        let mut oled = vec![0u8; ow * (oh / 8)];
+        let mut c = Mono1Canvas::new_packed(&mut oled, ow, oh);
+        c.clear(MonoColor::Off);
+        c.draw_progress_bar(4, 4, 102, 10, 50, 100, MonoColor::On, MonoColor::Off);
+        assert!(c.get_pixel(4, 4)); // border
+        assert!(c.get_pixel(5 + 25, 8)); // inside 50% fill
+        assert!(!c.get_pixel(5 + 75, 8)); // outside 50% fill
+        c.draw_line(0, 20, 15, 35, MonoColor::On);
+        assert!(c.get_pixel(0, 20) && c.get_pixel(7, 27) && c.get_pixel(15, 35));
+        let samples = [10u16, 40, 20, 90, 60, 100, 30];
+        c.draw_sparkline(4, 40, 120, 20, &samples, 0, 100, MonoColor::On, None, true);
+        // Bottom baseline at peak sample x must be lit; top at min sample must be off.
+        assert!(c.get_pixel(4, 59));
+        assert!(!c.get_pixel(4, 40));
     }
 }
