@@ -975,6 +975,278 @@ pub fn luma_stats_r8_band(
     }
 }
 
+/// 256-bin integer `R8` luma histogram (`1 KiB` stack footprint, zero heap, zero `unsafe`).
+///
+/// Band workers accumulate independent [`Histogram256`] instances with [`histogram_r8_band`] and
+/// combine them with [`Histogram256::merge`] (exact associative/commutative N-core reduction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Histogram256 {
+    pub bins: [u32; 256],
+    pub total: u32,
+}
+
+impl Default for Histogram256 {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Histogram256 {
+    /// Identity element for [`Self::merge`].
+    pub const fn empty() -> Self {
+        Self {
+            bins: [0u32; 256],
+            total: 0,
+        }
+    }
+
+    /// Returns `true` if no pixels were accumulated.
+    pub const fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    /// Merges `other` into `self` in place (for N-core band reduction).
+    pub fn merge(&mut self, other: &Self) {
+        for (d, &s) in self.bins.iter_mut().zip(&other.bins) {
+            *d = d.saturating_add(s);
+        }
+        self.total = self.total.saturating_add(other.total);
+    }
+
+    /// Returns the combined histogram of `self` and `other`.
+    pub const fn merged(mut self, other: &Self) -> Self {
+        let mut i = 0usize;
+        while i < 256 {
+            self.bins[i] = self.bins[i].saturating_add(other.bins[i]);
+            i += 1;
+        }
+        self.total = self.total.saturating_add(other.total);
+        self
+    }
+
+    /// Lowest luma value with non-zero count (`u8::MAX` when empty).
+    pub const fn min_luma(&self) -> u8 {
+        if self.total == 0 {
+            return u8::MAX;
+        }
+        let mut i = 0usize;
+        while i < 256 {
+            if self.bins[i] > 0 {
+                return i as u8;
+            }
+            i += 1;
+        }
+        u8::MAX
+    }
+
+    /// Highest luma value with non-zero count (`0` when empty).
+    pub const fn max_luma(&self) -> u8 {
+        if self.total == 0 {
+            return 0;
+        }
+        let mut i = 255usize;
+        loop {
+            if self.bins[i] > 0 {
+                return i as u8;
+            }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+        }
+        0
+    }
+
+    /// Exact rounded integer mean luma (`0` when empty), zero 64-bit division.
+    pub const fn mean_luma(&self) -> u8 {
+        if self.total == 0 {
+            return 0;
+        }
+        let mut sum = 0u64;
+        let mut i = 0usize;
+        while i < 256 {
+            sum += (i as u64) * (self.bins[i] as u64);
+            i += 1;
+        }
+        mean_u8_32bit(sum, self.total as u64)
+    }
+
+    /// Pure-integer `pct`-th percentile luma (`pct` clamped to `0..=100`, `0` when empty).
+    ///
+    /// - `pct == 0` returns [`Self::min_luma`].
+    /// - `pct >= 100` returns [`Self::max_luma`].
+    /// - `1 <= pct <= 99` returns the smallest luma `v` whose cumulative count `>= ceil(total *
+    ///   pct / 100)`, computed with pure 32-bit arithmetic (overflow-safe for all `u32` `total`,
+    ///   zero `__udivdi3`, zero floats).
+    pub const fn percentile_luma(&self, pct: u8) -> u8 {
+        if self.total == 0 {
+            return 0;
+        }
+        if pct == 0 {
+            return self.min_luma();
+        }
+        if pct >= 100 {
+            return self.max_luma();
+        }
+        let p = pct as u32;
+        // Exact ceil(total * p / 100) using pure 32-bit arithmetic (zero overflow for all u32).
+        let q = self.total / 100;
+        let r = self.total % 100;
+        let target = q * p + (r * p).div_ceil(100);
+        let target = if target == 0 { 1 } else { target };
+
+        let mut cum = 0u32;
+        let mut i = 0usize;
+        while i < 256 {
+            cum = cum.saturating_add(self.bins[i]);
+            if cum >= target {
+                return i as u8;
+            }
+            i += 1;
+        }
+        255
+    }
+
+    /// Builds a 256-entry contrast-stretch `R8` LUT mapping `[p(lo_pct), p(hi_pct)]` linearly to
+    /// `[0, 255]` (with saturation outside the percentile window and pure 32-bit rounded integer
+    /// division), ready to feed [`apply_luma_lut_r8_band`] / [`apply_luma_lut_r8_in_place_band`].
+    ///
+    /// Returns the identity LUT `[0, 1, ..., 255]` when the histogram is empty or `p(hi_pct) <=
+    /// p(lo_pct)` (flat scene or invalid percentile window).
+    pub const fn build_contrast_stretch_lut_r8(&self, lo_pct: u8, hi_pct: u8) -> [u8; 256] {
+        let mut lut = [0u8; 256];
+        if self.total == 0 || lo_pct >= hi_pct {
+            let mut i = 0usize;
+            while i < 256 {
+                lut[i] = i as u8;
+                i += 1;
+            }
+            return lut;
+        }
+        let lo = self.percentile_luma(lo_pct);
+        let hi = self.percentile_luma(hi_pct);
+        if hi <= lo {
+            let mut i = 0usize;
+            while i < 256 {
+                lut[i] = i as u8;
+                i += 1;
+            }
+            return lut;
+        }
+        let span = (hi - lo) as u32;
+        let half = span >> 1;
+        let mut i = 0usize;
+        while i < 256 {
+            let v = i as u8;
+            lut[i] = if v <= lo {
+                0
+            } else if v >= hi {
+                255
+            } else {
+                (((v - lo) as u32 * 255 + half) / span) as u8
+            };
+            i += 1;
+        }
+        lut
+    }
+}
+
+/// Convenience wrapper for [`Histogram256::build_contrast_stretch_lut_r8`]: builds a 256-entry
+/// pure-integer contrast-stretch `R8` LUT from `hist` percentiles `(lo_pct, hi_pct)`.
+pub const fn build_contrast_stretch_lut_r8(
+    hist: &Histogram256,
+    lo_pct: u8,
+    hi_pct: u8,
+) -> [u8; 256] {
+    hist.build_contrast_stretch_lut_r8(lo_pct, hi_pct)
+}
+
+/// Single-pass `#![no_std]` 4-pixel-aligned 32-bit SWAR 256-bin `R8` histogram over rows `y_range`.
+///
+/// Samples rows `y` in `y_range` with `y % step_y == 0` (`step_y = row_step.max(1)`) and columns
+/// `x = 0, step_x, 2 * step_x, ... < width` (`step_x = col_step.max(1)`).
+///
+/// Partitioning `0..height` at **any** split points (including odd ones) and reducing with
+/// [`Histogram256::merge`] produces bit-exact identical bins and totals to running over
+/// `0..height`. Uses 4-pixel 32-bit word loads with masked bin indices (zero bounds checks in the
+/// inner loop) for `col_step <= 1`, `col_step == 2`, and `col_step == 4`. Zero floats, zero
+/// allocation, zero `unsafe`.
+pub fn histogram_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step: usize,
+) -> Histogram256 {
+    if width == 0 || y_range.is_empty() {
+        return Histogram256::empty();
+    }
+    let step_y = row_step.max(1);
+    let step_x = col_step.max(1);
+    let first_y = y_range.start.div_ceil(step_y) * step_y;
+    if first_y >= y_range.end {
+        return Histogram256::empty();
+    }
+
+    let mut bins = [0u32; 256];
+    let mut total = 0u32;
+    let per_row = width.div_ceil(step_x) as u32;
+
+    let mut y = first_y;
+    while y < y_range.end {
+        let row = &src[y * src_stride..y * src_stride + width];
+        match step_x {
+            1 => {
+                let (words, tail) = row.as_chunks::<4>();
+                for chunk in words {
+                    let w = u32::from_le_bytes(*chunk);
+                    bins[(w & 0xFF) as usize] += 1;
+                    bins[((w >> 8) & 0xFF) as usize] += 1;
+                    bins[((w >> 16) & 0xFF) as usize] += 1;
+                    bins[(w >> 24) as usize] += 1;
+                }
+                for &px in tail {
+                    bins[px as usize] += 1;
+                }
+            }
+            2 => {
+                let (words, tail) = row.as_chunks::<4>();
+                for chunk in words {
+                    let w = u32::from_le_bytes(*chunk);
+                    bins[(w & 0xFF) as usize] += 1;
+                    bins[((w >> 16) & 0xFF) as usize] += 1;
+                }
+                let mut tx = 0usize;
+                while tx < tail.len() {
+                    bins[tail[tx] as usize] += 1;
+                    tx += 2;
+                }
+            }
+            4 => {
+                let (words, tail) = row.as_chunks::<4>();
+                for chunk in words {
+                    bins[chunk[0] as usize] += 1;
+                }
+                if let Some(&px) = tail.first() {
+                    bins[px as usize] += 1;
+                }
+            }
+            _ => {
+                let mut x = 0usize;
+                while x < width {
+                    bins[row[x] as usize] += 1;
+                    x += step_x;
+                }
+            }
+        }
+        total = total.saturating_add(per_row);
+        y += step_y;
+    }
+
+    Histogram256 { bins, total }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1373,5 +1645,166 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn histogram_r8_band_matches_oracle_luma_stats_and_merges_across_splits() {
+        for &(w, h) in &[
+            (0usize, 4usize),
+            (4, 0),
+            (1, 1),
+            (3, 5),
+            (15, 7),
+            (16, 8),
+            (17, 13),
+            (65, 19),
+        ] {
+            let stride = w + 7;
+            let mut img = vec![0xEEu8; stride * h];
+            for y in 0..h {
+                for x in 0..w {
+                    img[y * stride + x] = ((x * 29 + y * 53 + (x ^ y) * 7) & 0xFF) as u8;
+                }
+            }
+
+            for row_step in [0usize, 1, 2, 3] {
+                for col_step in [0usize, 1, 2, 3, 4, 5] {
+                    let sy = row_step.max(1);
+                    let sx = col_step.max(1);
+                    let mut want = Histogram256::empty();
+                    let mut y = 0usize;
+                    while y < h {
+                        let mut x = 0usize;
+                        while x < w {
+                            want.bins[img[y * stride + x] as usize] += 1;
+                            want.total += 1;
+                            x += sx;
+                        }
+                        y += sy;
+                    }
+
+                    let got = histogram_r8_band(&img, stride, w, 0..h, row_step, col_step);
+                    assert_eq!(got, want, "hist {w}x{h} rs={row_step} cs={col_step}");
+
+                    // Min/max/mean must match LumaStats exactly.
+                    let stats = luma_stats_r8_band(&img, stride, w, 0..h, row_step, col_step, 240);
+                    assert_eq!(got.total, stats.count);
+                    assert_eq!(got.min_luma(), stats.min);
+                    assert_eq!(got.max_luma(), stats.max);
+                    assert_eq!(got.mean_luma(), stats.mean());
+
+                    // 3-way split across odd boundaries must merge bit-exact.
+                    if h >= 5 {
+                        let s1 = 1usize;
+                        let s2 = h / 2 + 1;
+                        let mut merged =
+                            histogram_r8_band(&img, stride, w, 0..s1, row_step, col_step);
+                        let b1 = histogram_r8_band(&img, stride, w, s1..s2, row_step, col_step);
+                        let b2 = histogram_r8_band(&img, stride, w, s2..h, row_step, col_step);
+                        merged.merge(&b1);
+                        let via_val = merged.merged(&b2);
+                        assert_eq!(
+                            via_val, want,
+                            "merged hist {w}x{h} rs={row_step} cs={col_step}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn histogram_percentiles_and_contrast_stretch_lut_match_oracle_and_edges() {
+        // Empty histogram: 0 percentile and identity contrast LUT.
+        let empty = Histogram256::empty();
+        assert!(empty.is_empty());
+        assert_eq!(empty.percentile_luma(0), 0);
+        assert_eq!(empty.percentile_luma(50), 0);
+        assert_eq!(empty.percentile_luma(100), 0);
+        let id = build_contrast_stretch_lut_r8(&empty, 2, 98);
+        for (i, &v) in id.iter().enumerate() {
+            assert_eq!(v, i as u8);
+        }
+
+        // Flat constant image -> identity LUT (no divide-by-zero).
+        let flat = vec![112u8; 32 * 16];
+        let flat_hist = histogram_r8_band(&flat, 32, 32, 0..16, 1, 1);
+        assert_eq!(flat_hist.percentile_luma(0), 112);
+        assert_eq!(flat_hist.percentile_luma(50), 112);
+        assert_eq!(flat_hist.percentile_luma(100), 112);
+        assert_eq!(flat_hist.build_contrast_stretch_lut_r8(2, 98), id);
+
+        // Low-contrast indoor frame: 98% of pixels in [50..=150], 1% dark outlier at 8,
+        // 1% bright outlier at 248.
+        let mut h = Histogram256::empty();
+        h.bins[8] = 100;
+        for v in 50..=150 {
+            h.bins[v] = 97;
+        }
+        h.bins[248] = 103;
+        h.total = h.bins.iter().sum();
+
+        // Oracle percentile check across every 0..=100%.
+        let mut prev = 0u8;
+        for pct in 0..=100u8 {
+            let got = h.percentile_luma(pct);
+            let want = if pct == 0 {
+                8u8
+            } else if pct == 100 {
+                248u8
+            } else {
+                let target = ((h.total as u64) * (pct as u64)).div_ceil(100);
+                let mut cum = 0u64;
+                let mut found = 255u8;
+                for (i, &c) in h.bins.iter().enumerate() {
+                    cum += c as u64;
+                    if cum >= target {
+                        found = i as u8;
+                        break;
+                    }
+                }
+                found
+            };
+            assert_eq!(got, want, "percentile mismatch at pct={pct}");
+            assert!(got >= prev, "non-monotonic percentile at pct={pct}");
+            prev = got;
+        }
+
+        // (2, 98) contrast stretch ignores the 1% outliers and expands [lo..hi] to [0..255].
+        let lo = h.percentile_luma(2);
+        let hi = h.percentile_luma(98);
+        assert!(lo >= 50 && hi <= 150 && hi > lo);
+        let lut = build_contrast_stretch_lut_r8(&h, 2, 98);
+        assert_eq!(lut[0], 0);
+        assert_eq!(lut[lo as usize], 0);
+        assert_eq!(lut[hi as usize], 255);
+        assert_eq!(lut[255], 255);
+        // Monotonic non-decreasing and matches exact rounded integer mapping.
+        let span = (hi - lo) as u32;
+        for v in 0..=255u8 {
+            if v > 0 {
+                assert!(lut[v as usize] >= lut[(v - 1) as usize]);
+            }
+            let want = if v <= lo {
+                0
+            } else if v >= hi {
+                255
+            } else {
+                (((v - lo) as u32 * 255 + (span >> 1)) / span) as u8
+            };
+            assert_eq!(lut[v as usize], want, "LUT mismatch at v={v}");
+        }
+
+        // Inverted percentile window returns identity LUT.
+        assert_eq!(h.build_contrast_stretch_lut_r8(80, 20), id);
+        assert_eq!(h.build_contrast_stretch_lut_r8(50, 50), id);
+
+        // Near-u32::MAX total overflow safety in percentile_luma.
+        let mut huge = Histogram256::empty();
+        huge.bins[40] = 2_000_000_000;
+        huge.bins[180] = 2_000_000_000;
+        huge.total = 4_000_000_000;
+        assert_eq!(huge.percentile_luma(50), 40);
+        assert_eq!(huge.percentile_luma(51), 180);
     }
 }
