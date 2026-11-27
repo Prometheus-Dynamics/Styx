@@ -4510,6 +4510,431 @@ pub fn rgb565_be_to_rgb888_band(
     }
 }
 
+/// Standard 4×4 ordered Bayer dither threshold matrix (`0..=15`).
+const BAYER_4X4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+#[inline(always)]
+const fn pack_rgb565_dither_one(r: u8, g: u8, b: u8, d5: u8, d6: u8) -> u16 {
+    let rq = r.saturating_add(d5) as u16;
+    let gq = g.saturating_add(d6) as u16;
+    let bq = b.saturating_add(d5) as u16;
+    ((rq & 0xF8) << 8) | ((gq & 0xFC) << 3) | (bq >> 3)
+}
+
+fn rgb888_to_rgb565_dither_row_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    row_y: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let src = &src[..width * 3];
+    let dst = &mut dst[..width * 2];
+
+    // Hoist the 4-column Bayer row offsets into registers (repeats every 4 pixels).
+    let brow = BAYER_4X4[row_y & 3];
+    let (d5_0, d6_0) = (brow[0] >> 1, brow[0] >> 2);
+    let (d5_1, d6_1) = (brow[1] >> 1, brow[1] >> 2);
+    let (d5_2, d6_2) = (brow[2] >> 1, brow[2] >> 2);
+    let (d5_3, d6_3) = (brow[3] >> 1, brow[3] >> 2);
+
+    let (src_quads, src_tail) = src.as_chunks::<12>();
+    let (dst_octs, dst_tail) = dst.as_chunks_mut::<8>();
+
+    for (d8, s12) in dst_octs.iter_mut().zip(src_quads) {
+        let p0 = pack_rgb565_dither_one(s12[0], s12[1], s12[2], d5_0, d6_0) as u32;
+        let p1 = pack_rgb565_dither_one(s12[3], s12[4], s12[5], d5_1, d6_1) as u32;
+        let p2 = pack_rgb565_dither_one(s12[6], s12[7], s12[8], d5_2, d6_2) as u32;
+        let p3 = pack_rgb565_dither_one(s12[9], s12[10], s12[11], d5_3, d6_3) as u32;
+
+        let pair01 = p0 | (p1 << 16);
+        let pair23 = p2 | (p3 << 16);
+        let (w0, w1) = if BIG_ENDIAN {
+            (swap_u16_pair(pair01), swap_u16_pair(pair23))
+        } else {
+            (pair01, pair23)
+        };
+        let q = d8.as_chunks_mut::<4>().0;
+        q[0] = w0.to_le_bytes();
+        q[1] = w1.to_le_bytes();
+    }
+
+    let (dst_px, _) = dst_tail.as_chunks_mut::<2>();
+    for (i, (d, s)) in dst_px
+        .iter_mut()
+        .zip(src_tail.as_chunks::<3>().0)
+        .enumerate()
+    {
+        let bv = brow[i];
+        let px = pack_rgb565_dither_one(s[0], s[1], s[2], bv >> 1, bv >> 2);
+        *d = if BIG_ENDIAN {
+            px.to_be_bytes()
+        } else {
+            px.to_le_bytes()
+        };
+    }
+}
+
+/// 4×4 ordered Bayer-dithered `RGB888` → little-endian `RGB565` (`FourCc::RGBP`), 4 pixels per
+/// unrolled 32-bit SWAR step, eliminating 5-6-5 gradient banding with pure integer bit-ops
+/// (0 noise at pure black/white, unbiased across all intermediate tones, zero `unsafe`).
+pub fn rgb888_to_rgb565_le_dither_row(src: &[u8], dst: &mut [u8], width: usize, row_y: usize) {
+    rgb888_to_rgb565_dither_row_impl::<false>(src, dst, width, row_y);
+}
+
+/// 4×4 ordered Bayer-dithered `RGB888` → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order),
+/// 4 pixels per unrolled 32-bit SWAR step, zero `unsafe`.
+pub fn rgb888_to_rgb565_be_dither_row(src: &[u8], dst: &mut [u8], width: usize, row_y: usize) {
+    rgb888_to_rgb565_dither_row_impl::<true>(src, dst, width, row_y);
+}
+
+/// Row-band helper: 4×4 ordered Bayer-dithered `RGB888` → little-endian `RGB565` over frame rows
+/// `y_range`, with exact N-core split parity (`dst_band` covers only rows `y_range`).
+pub fn rgb888_to_rgb565_le_dither_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgb888_to_rgb565_le_dither_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            y,
+        );
+    }
+}
+
+/// Row-band helper: 4×4 ordered Bayer-dithered `RGB888` → big-endian `RGB565` (`FourCc::RGBR`)
+/// over frame rows `y_range`, with exact N-core split parity.
+pub fn rgb888_to_rgb565_be_dither_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgb888_to_rgb565_be_dither_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            y,
+        );
+    }
+}
+
+fn yuyv_to_rgb565_and_r8_row_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    dst_rgb565: &mut [u8],
+    dst_r8: &mut [u8],
+    width: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let src_needed = width.div_ceil(2) * 4;
+    let src = &src[..src_needed];
+    let dst_rgb565 = &mut dst_rgb565[..width * 2];
+    let dst_r8 = &mut dst_r8[..width];
+
+    // Unrolled 4 pixels (2 YUYV macropixels = 8 source bytes) -> two u32 RGB565 stores + one u32
+    // R8 luma store, zero extra read pass.
+    let quads = width / 4;
+    let (src_octs, _) = src[..quads * 8].as_chunks::<8>();
+    let (rgb_octs, _) = dst_rgb565[..quads * 8].as_chunks_mut::<8>();
+    let (r8_quads, _) = dst_r8[..quads * 4].as_chunks_mut::<4>();
+
+    for ((d_rgb, d_y), s) in rgb_octs.iter_mut().zip(r8_quads).zip(src_octs) {
+        let (y0, u0, y1, v0) = (s[0], s[1], s[2], s[3]);
+        let (y2, u1, y3, v1) = (s[4], s[5], s[6], s[7]);
+        *d_y = [y0, y1, y2, y3];
+
+        let (dr0, dg0, db0) = bt601_chroma_deltas(u0, v0);
+        let p0 = bt601_rgb565_one(y0, dr0, dg0, db0) as u32;
+        let p1 = bt601_rgb565_one(y1, dr0, dg0, db0) as u32;
+        let pair01 = p0 | (p1 << 16);
+
+        let (dr1, dg1, db1) = bt601_chroma_deltas(u1, v1);
+        let p2 = bt601_rgb565_one(y2, dr1, dg1, db1) as u32;
+        let p3 = bt601_rgb565_one(y3, dr1, dg1, db1) as u32;
+        let pair23 = p2 | (p3 << 16);
+
+        let (w0, w1) = if BIG_ENDIAN {
+            (swap_u16_pair(pair01), swap_u16_pair(pair23))
+        } else {
+            (pair01, pair23)
+        };
+        let q = d_rgb.as_chunks_mut::<4>().0;
+        q[0] = w0.to_le_bytes();
+        q[1] = w1.to_le_bytes();
+    }
+
+    let mut x = quads * 4;
+    let mut soff = quads * 8;
+    if width - x >= 2 {
+        let (y0, u, y1, v) = (src[soff], src[soff + 1], src[soff + 2], src[soff + 3]);
+        dst_r8[x] = y0;
+        dst_r8[x + 1] = y1;
+        let (dr, dg, db) = bt601_chroma_deltas(u, v);
+        let p0 = bt601_rgb565_one(y0, dr, dg, db) as u32;
+        let p1 = bt601_rgb565_one(y1, dr, dg, db) as u32;
+        let pair = p0 | (p1 << 16);
+        let packed = if BIG_ENDIAN {
+            swap_u16_pair(pair)
+        } else {
+            pair
+        };
+        dst_rgb565[x * 2..x * 2 + 4].copy_from_slice(&packed.to_le_bytes());
+        x += 2;
+        soff += 4;
+    }
+    if x < width {
+        let (y0, u, v) = (src[soff], src[soff + 1], src[soff + 3]);
+        dst_r8[x] = y0;
+        let (dr, dg, db) = bt601_chroma_deltas(u, v);
+        let p0 = bt601_rgb565_one(y0, dr, dg, db);
+        let bytes = if BIG_ENDIAN {
+            p0.to_be_bytes()
+        } else {
+            p0.to_le_bytes()
+        };
+        dst_rgb565[x * 2] = bytes[0];
+        dst_rgb565[x * 2 + 1] = bytes[1];
+    }
+}
+
+/// Fused 1-pass dual-output `YUYV` → little-endian `RGB565` (`FourCc::RGBP`) + `R8` luma row,
+/// bit-exact with running [`yuyv_to_rgb565_le_row`] and [`yuyv_to_luma_row`] separately while
+/// reading the source YUYV buffer only once. Pure integer, zero floats, zero `unsafe`.
+pub fn yuyv_to_rgb565_le_and_r8_row(
+    src: &[u8],
+    dst_rgb565: &mut [u8],
+    dst_r8: &mut [u8],
+    width: usize,
+) {
+    yuyv_to_rgb565_and_r8_row_impl::<false>(src, dst_rgb565, dst_r8, width);
+}
+
+/// Fused 1-pass dual-output `YUYV` → big-endian `RGB565` (`FourCc::RGBR`, SPI LCD order) + `R8`
+/// luma row, bit-exact with separate passes, zero extra source read, zero `unsafe`.
+pub fn yuyv_to_rgb565_be_and_r8_row(
+    src: &[u8],
+    dst_rgb565: &mut [u8],
+    dst_r8: &mut [u8],
+    width: usize,
+) {
+    yuyv_to_rgb565_and_r8_row_impl::<true>(src, dst_rgb565, dst_r8, width);
+}
+
+/// Row-band helper: fused 1-pass dual-output `YUYV` → little-endian `RGB565` + `R8` luma over
+/// rows `y_range`, exact N-core split parity. Both destination bands cover only rows `y_range`.
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_to_rgb565_le_and_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_rgb565_band: &mut [u8],
+    dst_rgb565_stride: usize,
+    dst_r8_band: &mut [u8],
+    dst_r8_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let rel = y - start;
+        yuyv_to_rgb565_le_and_r8_row(
+            &src[y * src_stride..],
+            &mut dst_rgb565_band[rel * dst_rgb565_stride..],
+            &mut dst_r8_band[rel * dst_r8_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: fused 1-pass dual-output `YUYV` → big-endian `RGB565` (`FourCc::RGBR`) + `R8`
+/// luma over rows `y_range`, exact N-core split parity.
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_to_rgb565_be_and_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_rgb565_band: &mut [u8],
+    dst_rgb565_stride: usize,
+    dst_r8_band: &mut [u8],
+    dst_r8_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let rel = y - start;
+        yuyv_to_rgb565_be_and_r8_row(
+            &src[y * src_stride..],
+            &mut dst_rgb565_band[rel * dst_rgb565_stride..],
+            &mut dst_r8_band[rel * dst_r8_stride..],
+            width,
+        );
+    }
+}
+
+/// Styling options for chart gridlines rendered by [`draw_grid_rgb565`] and
+/// [`Rgb565Canvas::grid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridStyle {
+    pub color: [u8; 2],
+    /// Number of horizontal divisions (draws `h_divisions - 1` evenly spaced interior horizontal
+    /// gridlines; `<= 1` draws none).
+    pub h_divisions: usize,
+    /// Number of vertical divisions (draws `v_divisions - 1` evenly spaced interior vertical
+    /// gridlines; `<= 1` draws none).
+    pub v_divisions: usize,
+    /// Lit dash/dot length in pixels (`1` = dotted, `2..=4` = dashed, `0` = no-op).
+    pub dash_on: usize,
+    /// Gap length in pixels between dashes (`0` = solid continuous gridlines).
+    pub dash_off: usize,
+}
+
+impl GridStyle {
+    /// Subtle dotted gridline preset (`1px` on, `2px` off).
+    #[inline(always)]
+    pub const fn dotted(color: [u8; 2], h_divisions: usize, v_divisions: usize) -> Self {
+        Self {
+            color,
+            h_divisions,
+            v_divisions,
+            dash_on: 1,
+            dash_off: 2,
+        }
+    }
+
+    /// Clean dashed gridline preset (`3px` on, `3px` off).
+    #[inline(always)]
+    pub const fn dashed(color: [u8; 2], h_divisions: usize, v_divisions: usize) -> Self {
+        Self {
+            color,
+            h_divisions,
+            v_divisions,
+            dash_on: 3,
+            dash_off: 3,
+        }
+    }
+}
+
+/// Draws pre-clipped dotted, dashed, or solid interior horizontal and vertical chart gridlines
+/// inside rectangle `(x, y, w, h)` for sparklines, histograms, and bar charts.
+///
+/// Pure 32-bit integer arithmetic (`scale_u32_to_range`), zero floats, zero 64-bit division,
+/// zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_grid_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    style: GridStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end || style.dash_on == 0 {
+        return;
+    }
+    let vis_w = x_end - x;
+    let vis_h = y_end - y;
+    let period = style.dash_on.saturating_add(style.dash_off);
+
+    // Interior horizontal gridlines.
+    if style.h_divisions > 1 {
+        let div = style.h_divisions as u32;
+        let h32 = h as u32;
+        for i in 1..style.h_divisions {
+            let gy = y.saturating_add(scale_u32_to_range(i as u32, 0, div, h32) as usize);
+            if gy >= y_end {
+                break;
+            }
+            if style.dash_off == 0 {
+                draw_hline_rgb565(dst, stride, fb_width, fb_height, x, gy, vis_w, style.color);
+            } else if style.dash_on == 1 {
+                let row_off = gy * stride;
+                let mut dx = 0usize;
+                while dx < vis_w {
+                    let o = row_off + (x + dx) * 2;
+                    dst[o] = style.color[0];
+                    dst[o + 1] = style.color[1];
+                    dx = dx.saturating_add(period);
+                }
+            } else {
+                let mut dx = 0usize;
+                while dx < vis_w {
+                    let len = style.dash_on.min(vis_w - dx);
+                    draw_hline_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        x + dx,
+                        gy,
+                        len,
+                        style.color,
+                    );
+                    dx = dx.saturating_add(period);
+                }
+            }
+        }
+    }
+
+    // Interior vertical gridlines.
+    if style.v_divisions > 1 {
+        let div = style.v_divisions as u32;
+        let w32 = w as u32;
+        for i in 1..style.v_divisions {
+            let gx = x.saturating_add(scale_u32_to_range(i as u32, 0, div, w32) as usize);
+            if gx >= x_end {
+                break;
+            }
+            if style.dash_off == 0 {
+                draw_vline_rgb565(dst, stride, fb_width, fb_height, gx, y, vis_h, style.color);
+            } else if style.dash_on == 1 {
+                let x_byte = gx * 2;
+                let mut dy = 0usize;
+                while dy < vis_h {
+                    let o = (y + dy) * stride + x_byte;
+                    dst[o] = style.color[0];
+                    dst[o + 1] = style.color[1];
+                    dy = dy.saturating_add(period);
+                }
+            } else {
+                let mut dy = 0usize;
+                while dy < vis_h {
+                    let len = style.dash_on.min(vis_h - dy);
+                    draw_vline_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        gx,
+                        y + dy,
+                        len,
+                        style.color,
+                    );
+                    dy = dy.saturating_add(period);
+                }
+            }
+        }
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -6975,6 +7400,21 @@ impl<'a> Rgb565Canvas<'a> {
             x_tip,
             y_tip,
             z_tip,
+            style,
+        );
+    }
+
+    #[inline(always)]
+    pub fn grid(&mut self, x: usize, y: usize, w: usize, h: usize, style: GridStyle) {
+        draw_grid_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
             style,
         );
     }
@@ -9846,5 +10286,199 @@ mod tests {
         let mut b_out = vec![0u8; ow * 3 * oh];
         rgb565_le_to_rgb888_band(&all_le, ow * 2, &mut b_out, ow * 3, ow, 0..oh);
         assert_eq!(&b_out[..ow * 3 * oh], &want_888[..ow * 3 * oh]);
+    }
+
+    #[test]
+    fn bayer_dither_yuyv_dual_output_and_grid_match_oracles_and_split_bands() {
+        // 1. 4x4 ordered Bayer dithering RGB888 -> RGB565 LE/BE: exact oracle, 0-noise black/white,
+        // unbiased intermediate mean over 4x4 block, and 3-way split parity.
+        for &(w, h) in &[(0usize, 4usize), (1, 1), (3, 5), (7, 9), (19, 13)] {
+            let src_s = w * 3 + 5;
+            let dst_s = w * 2 + 6;
+            let src: std::vec::Vec<u8> = (0..src_s * h)
+                .map(|i| ((i * 59 + 17) & 0xFF) as u8)
+                .collect();
+            let mut want_le = vec![0xAAu8; dst_s * h];
+            let mut want_be = vec![0xBBu8; dst_s * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let b = BAYER_4X4[y & 3][x & 3];
+                    let o = y * src_s + x * 3;
+                    let px = pack_rgb565_dither_one(src[o], src[o + 1], src[o + 2], b >> 1, b >> 2);
+                    let le = px.to_le_bytes();
+                    let be = px.to_be_bytes();
+                    want_le[y * dst_s + x * 2] = le[0];
+                    want_le[y * dst_s + x * 2 + 1] = le[1];
+                    want_be[y * dst_s + x * 2] = be[0];
+                    want_be[y * dst_s + x * 2 + 1] = be[1];
+                }
+            }
+            let mut got_le = vec![0xAAu8; dst_s * h];
+            let mut got_be = vec![0xBBu8; dst_s * h];
+            rgb888_to_rgb565_le_dither_band(&src, src_s, &mut got_le, dst_s, w, 0..h);
+            rgb888_to_rgb565_be_dither_band(&src, src_s, &mut got_be, dst_s, w, 0..h);
+            assert_eq!(got_le, want_le, "dither LE {w}x{h}");
+            assert_eq!(got_be, want_be, "dither BE {w}x{h}");
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = h / 2 + 1;
+                let mut sp_le = vec![0xAAu8; dst_s * h];
+                let mut sp_be = vec![0xBBu8; dst_s * h];
+                {
+                    let (b0, r) = sp_le.split_at_mut(s1 * dst_s);
+                    let (b1, b2) = r.split_at_mut((s2 - s1) * dst_s);
+                    rgb888_to_rgb565_le_dither_band(&src, src_s, b0, dst_s, w, 0..s1);
+                    rgb888_to_rgb565_le_dither_band(&src, src_s, b1, dst_s, w, s1..s2);
+                    rgb888_to_rgb565_le_dither_band(&src, src_s, b2, dst_s, w, s2..h);
+                }
+                {
+                    let (b0, r) = sp_be.split_at_mut(s1 * dst_s);
+                    let (b1, b2) = r.split_at_mut((s2 - s1) * dst_s);
+                    rgb888_to_rgb565_be_dither_band(&src, src_s, b0, dst_s, w, 0..s1);
+                    rgb888_to_rgb565_be_dither_band(&src, src_s, b1, dst_s, w, s1..s2);
+                    rgb888_to_rgb565_be_dither_band(&src, src_s, b2, dst_s, w, s2..h);
+                }
+                assert_eq!(sp_le, want_le);
+                assert_eq!(sp_be, want_be);
+            }
+        }
+        // Check pure black & pure white have 0 dither noise, and mid-step (R=4, G=2, B=4) rounds up
+        // on exactly 8 of 16 pixels in a 4x4 block (exact 50% duty cycle!).
+        let mid_4x4 = [4u8, 2, 4].repeat(16);
+        let mut mid_out = vec![0u8; 16 * 2];
+        rgb888_to_rgb565_le_dither_band(&mid_4x4, 12, &mut mid_out, 8, 4, 0..4);
+        let mut r_hi = 0usize;
+        let mut g_hi = 0usize;
+        let mut b_hi = 0usize;
+        for px in mid_out.as_chunks::<2>().0 {
+            let v = u16::from_le_bytes(*px);
+            r_hi += usize::from((v >> 11) > 0);
+            g_hi += usize::from(((v >> 5) & 0x3F) > 0);
+            b_hi += usize::from((v & 0x1F) > 0);
+        }
+        assert_eq!((r_hi, g_hi, b_hi), (8, 8, 8));
+
+        // 2. 1-pass dual-output yuyv_to_rgb565_{le,be}_and_r8_band: bit-exact match with running
+        // yuyv_to_rgb565_{le,be}_row + yuyv_to_luma_row separately, plus 3-way split parity.
+        for &(w, h) in &[(0usize, 3usize), (1, 1), (2, 3), (3, 5), (7, 5), (19, 11)] {
+            let src_s = w.div_ceil(2) * 4 + 4;
+            let rgb_s = w * 2 + 6;
+            let r8_s = w + 5;
+            let src: std::vec::Vec<u8> = (0..src_s * h)
+                .map(|i| ((i * 41 + 9) & 0xFF) as u8)
+                .collect();
+
+            let mut ref_le = vec![0xAAu8; rgb_s * h];
+            let mut ref_be = vec![0xBBu8; rgb_s * h];
+            let mut ref_y = vec![0xCCu8; r8_s * h];
+            for y in 0..h {
+                yuyv_to_rgb565_le_row(&src[y * src_s..], &mut ref_le[y * rgb_s..], w);
+                yuyv_to_rgb565_be_row(&src[y * src_s..], &mut ref_be[y * rgb_s..], w);
+                yuyv_to_luma_row(&src[y * src_s..], &mut ref_y[y * r8_s..], w);
+            }
+
+            let mut got_le = vec![0xAAu8; rgb_s * h];
+            let mut got_y_le = vec![0xCCu8; r8_s * h];
+            yuyv_to_rgb565_le_and_r8_band(
+                &src,
+                src_s,
+                &mut got_le,
+                rgb_s,
+                &mut got_y_le,
+                r8_s,
+                w,
+                0..h,
+            );
+            assert_eq!(got_le, ref_le);
+            assert_eq!(got_y_le, ref_y);
+
+            let mut got_be = vec![0xBBu8; rgb_s * h];
+            let mut got_y_be = vec![0xCCu8; r8_s * h];
+            yuyv_to_rgb565_be_and_r8_band(
+                &src,
+                src_s,
+                &mut got_be,
+                rgb_s,
+                &mut got_y_be,
+                r8_s,
+                w,
+                0..h,
+            );
+            assert_eq!(got_be, ref_be);
+            assert_eq!(got_y_be, ref_y);
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = h / 2 + 1;
+                let mut sp_rgb = vec![0xAAu8; rgb_s * h];
+                let mut sp_y = vec![0xCCu8; r8_s * h];
+                let (r0, rr) = sp_rgb.split_at_mut(s1 * rgb_s);
+                let (r1, r2) = rr.split_at_mut((s2 - s1) * rgb_s);
+                let (y0, yr) = sp_y.split_at_mut(s1 * r8_s);
+                let (y1, y2) = yr.split_at_mut((s2 - s1) * r8_s);
+                yuyv_to_rgb565_le_and_r8_band(&src, src_s, r0, rgb_s, y0, r8_s, w, 0..s1);
+                yuyv_to_rgb565_le_and_r8_band(&src, src_s, r1, rgb_s, y1, r8_s, w, s1..s2);
+                yuyv_to_rgb565_le_and_r8_band(&src, src_s, r2, rgb_s, y2, r8_s, w, s2..h);
+                assert_eq!(sp_rgb, ref_le);
+                assert_eq!(sp_y, ref_y);
+            }
+        }
+
+        // 3. draw_grid_rgb565 & Rgb565Canvas::grid: dotted, dashed, solid, clipping, zero outside bleed.
+        let fw = 96usize;
+        let fh = 64usize;
+        let fs = fw * 2 + 4;
+        let bg = rgb565_le(12, 16, 24);
+        let grid_col = rgb565_le(56, 68, 84);
+        for style in [
+            GridStyle::dotted(grid_col, 4, 4),
+            GridStyle::dashed(grid_col, 4, 3),
+            GridStyle {
+                color: grid_col,
+                h_divisions: 2,
+                v_divisions: 2,
+                dash_on: 4,
+                dash_off: 0,
+            },
+        ] {
+            let mut fb1 = vec![0u8; fs * fh];
+            let mut fb2 = vec![0u8; fs * fh];
+            fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, bg);
+            fill_rect_rgb565(&mut fb2, fs, fw, fh, 0, 0, fw, fh, bg);
+            draw_grid_rgb565(&mut fb1, fs, fw, fh, 8, 6, 80, 48, style);
+            {
+                let mut c = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+                c.grid(8, 6, 80, 48, style);
+            }
+            assert_eq!(fb1, fb2);
+
+            // Confirm pixels outside (8..88, 6..54) are untouched bg and interior gridlines exist.
+            let mut lit = 0usize;
+            for y in 0..fh {
+                for x in 0..fw {
+                    let px = [fb1[y * fs + x * 2], fb1[y * fs + x * 2 + 1]];
+                    if !(8..88).contains(&x) || !(6..54).contains(&y) {
+                        assert_eq!(px, bg, "grid leaked at ({x},{y})");
+                    } else if px == grid_col {
+                        lit += 1;
+                    }
+                }
+            }
+            assert!(lit > 30, "expected lit gridline pixels, got {lit}");
+        }
+        // Partially off-screen clipping safety.
+        let mut clip_fb = vec![0u8; fs * fh];
+        draw_grid_rgb565(
+            &mut clip_fb,
+            fs,
+            fw,
+            fh,
+            fw - 10,
+            fh - 10,
+            40,
+            40,
+            GridStyle::dotted(grid_col, 4, 4),
+        );
     }
 }
