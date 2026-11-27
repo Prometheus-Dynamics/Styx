@@ -7899,6 +7899,1033 @@ pub fn draw_radial_gauge_rgb565(
     }
 }
 
+/// Computes `(|Gx| + |Gy|) >> 2` (clamped to `0..=255`, where a full-contrast `0 → 255` step edge
+/// produces `255`) from separable vertical `[1, 2, 1]` sums `(s_l, s_r)` and biased `[-1, 0, +1]`
+/// diffs `(d_l, d_m, d_r)`.
+#[inline(always)]
+const fn sobel_mag_from_cols(s_l: u32, s_r: u32, d_l: u32, d_m: u32, d_r: u32) -> u8 {
+    let gx = (s_r as i32) - (s_l as i32);
+    let gy = (d_l + (d_m << 1) + d_r) as i32 - 1024;
+    let mag = (gx.unsigned_abs() + gy.unsigned_abs()) >> 2;
+    if mag > 255 { 255 } else { mag as u8 }
+}
+
+/// Separable 3×3 integer Sobel edge magnitude row kernel (`((|Gx| + |Gy|) >> 2).min(255)`) on `R8`
+/// luma, using 32-bit SWAR vertical `[1, 2, 1]` / `[-1, 0, +1]` column steps (4 pixels per step,
+/// clamped borders, zero line buffer, zero floats, zero `unsafe`).
+pub fn sobel_mag_r8_row(top: &[u8], mid: &[u8], bot: &[u8], dst: &mut [u8], width: usize) {
+    if width == 0 {
+        return;
+    }
+    let top = &top[..width];
+    let mid = &mid[..width];
+    let bot = &bot[..width];
+    let dst = &mut dst[..width];
+
+    #[inline(always)]
+    const fn col_sd(t: u8, m: u8, b: u8) -> (u32, u32) {
+        (
+            t as u32 + ((m as u32) << 1) + b as u32,
+            (b as u32 + 256) - t as u32,
+        )
+    }
+
+    if width == 1 {
+        let (s0, d0) = col_sd(top[0], mid[0], bot[0]);
+        dst[0] = sobel_mag_from_cols(s0, s0, d0, d0, d0);
+        return;
+    }
+
+    let (mut s0, mut d0) = col_sd(top[0], mid[0], bot[0]);
+    let (mut s1, mut d1) = col_sd(top[1], mid[1], bot[1]);
+    dst[0] = sobel_mag_from_cols(s0, s1, d0, d0, d1);
+
+    const MASK: u32 = 0x00FF_00FF;
+    const BIAS: u32 = 0x0100_0100;
+    let rem_in = width - 2;
+    let bulk_quads = rem_in / 4;
+    let bulk_in_end = 2 + bulk_quads * 4;
+
+    let (t_quads, _) = top[2..bulk_in_end].as_chunks::<4>();
+    let (m_quads, _) = mid[2..bulk_in_end].as_chunks::<4>();
+    let (b_quads, _) = bot[2..bulk_in_end].as_chunks::<4>();
+    let (d_quads, _) = dst[1..1 + bulk_quads * 4].as_chunks_mut::<4>();
+
+    for (((out, t), m), b) in d_quads.iter_mut().zip(t_quads).zip(m_quads).zip(b_quads) {
+        let tw = u32::from_le_bytes(*t);
+        let mw = u32::from_le_bytes(*m);
+        let bw = u32::from_le_bytes(*b);
+
+        let te = tw & MASK;
+        let me = mw & MASK;
+        let be = bw & MASK;
+        let to = (tw >> 8) & MASK;
+        let mo = (mw >> 8) & MASK;
+        let bo = (bw >> 8) & MASK;
+
+        let se = te + (me << 1) + be;
+        let so = to + (mo << 1) + bo;
+        let de = (be + BIAS) - te;
+        let d_o = (bo + BIAS) - to;
+
+        let s2 = se & 0xFFFF;
+        let s3 = so & 0xFFFF;
+        let s4 = se >> 16;
+        let s5 = so >> 16;
+
+        let d2 = de & 0xFFFF;
+        let d3 = d_o & 0xFFFF;
+        let d4 = de >> 16;
+        let d5 = d_o >> 16;
+
+        let o0 = sobel_mag_from_cols(s0, s2, d0, d1, d2);
+        let o1 = sobel_mag_from_cols(s1, s3, d1, d2, d3);
+        let o2 = sobel_mag_from_cols(s2, s4, d2, d3, d4);
+        let o3 = sobel_mag_from_cols(s3, s5, d3, d4, d5);
+        *out = [o0, o1, o2, o3];
+
+        s0 = s4;
+        s1 = s5;
+        d0 = d4;
+        d1 = d5;
+    }
+
+    for x in bulk_in_end..width {
+        let (s2, d2) = col_sd(top[x], mid[x], bot[x]);
+        dst[x - 1] = sobel_mag_from_cols(s0, s2, d0, d1, d2);
+        s0 = s1;
+        s1 = s2;
+        d0 = d1;
+        d1 = d2;
+    }
+
+    dst[width - 1] = sobel_mag_from_cols(s0, s1, d0, d1, d1);
+}
+
+/// Row-band helper: separable 3×3 integer Sobel edge magnitude (`((|Gx| + |Gy|) >> 2).min(255)`)
+/// on `R8` luma over rows `y_range` with clamped borders and exact N-core split parity.
+///
+/// `dst_band` covers only rows `y_range` (row `y` at `(y - y_range.start) * dst_stride`).
+#[allow(clippy::too_many_arguments)]
+pub fn sobel_mag_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let max_y = height - 1;
+    let start = y_range.start;
+    for y in y_range {
+        let y_top = y.saturating_sub(1);
+        let y_mid = y.min(max_y);
+        let y_bot = (y + 1).min(max_y);
+        sobel_mag_r8_row(
+            &src[y_top * src_stride..],
+            &src[y_mid * src_stride..],
+            &src[y_bot * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Single-pass 3×3 SWAR focus-peaking row kernel: computes integer Sobel edge magnitude
+/// `((|Gx| + |Gy|) >> 2).min(255)` from three `R8` luma rows in registers and paints `highlight`
+/// directly onto `dst_rgb565` wherever `mag >= threshold`.
+///
+/// Non-edge 4-pixel spans perform zero destination reads and zero destination writes.
+/// Endianness-agnostic (works identically for LE `RGBP` and BE `RGBR`). Zero floats, zero alloc,
+/// zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn focus_peaking_rgb565_row(
+    top: &[u8],
+    mid: &[u8],
+    bot: &[u8],
+    dst_rgb565: &mut [u8],
+    width: usize,
+    threshold: u8,
+    highlight: [u8; 2],
+) {
+    if width == 0 {
+        return;
+    }
+    let top = &top[..width];
+    let mid = &mid[..width];
+    let bot = &bot[..width];
+    let dst = &mut dst_rgb565[..width * 2];
+
+    #[inline(always)]
+    const fn col_sd(t: u8, m: u8, b: u8) -> (u32, u32) {
+        (
+            t as u32 + ((m as u32) << 1) + b as u32,
+            (b as u32 + 256) - t as u32,
+        )
+    }
+
+    if width == 1 {
+        let (s0, d0) = col_sd(top[0], mid[0], bot[0]);
+        if sobel_mag_from_cols(s0, s0, d0, d0, d0) >= threshold {
+            dst[0] = highlight[0];
+            dst[1] = highlight[1];
+        }
+        return;
+    }
+
+    let (mut s0, mut d0) = col_sd(top[0], mid[0], bot[0]);
+    let (mut s1, mut d1) = col_sd(top[1], mid[1], bot[1]);
+    if sobel_mag_from_cols(s0, s1, d0, d0, d1) >= threshold {
+        dst[0] = highlight[0];
+        dst[1] = highlight[1];
+    }
+
+    const MASK: u32 = 0x00FF_00FF;
+    const BIAS: u32 = 0x0100_0100;
+    let rem_in = width - 2;
+    let bulk_quads = rem_in / 4;
+    let bulk_in_end = 2 + bulk_quads * 4;
+
+    let (t_quads, _) = top[2..bulk_in_end].as_chunks::<4>();
+    let (m_quads, _) = mid[2..bulk_in_end].as_chunks::<4>();
+    let (b_quads, _) = bot[2..bulk_in_end].as_chunks::<4>();
+    let (d_octs, _) = dst[2..2 + bulk_quads * 8].as_chunks_mut::<8>();
+
+    for (((out8, t), m), b) in d_octs.iter_mut().zip(t_quads).zip(m_quads).zip(b_quads) {
+        let tw = u32::from_le_bytes(*t);
+        let mw = u32::from_le_bytes(*m);
+        let bw = u32::from_le_bytes(*b);
+
+        let te = tw & MASK;
+        let me = mw & MASK;
+        let be = bw & MASK;
+        let to = (tw >> 8) & MASK;
+        let mo = (mw >> 8) & MASK;
+        let bo = (bw >> 8) & MASK;
+
+        let se = te + (me << 1) + be;
+        let so = to + (mo << 1) + bo;
+        let de = (be + BIAS) - te;
+        let d_o = (bo + BIAS) - to;
+
+        let s2 = se & 0xFFFF;
+        let s3 = so & 0xFFFF;
+        let s4 = se >> 16;
+        let s5 = so >> 16;
+
+        let d2 = de & 0xFFFF;
+        let d3 = d_o & 0xFFFF;
+        let d4 = de >> 16;
+        let d5 = d_o >> 16;
+
+        let m0 = sobel_mag_from_cols(s0, s2, d0, d1, d2);
+        let m1 = sobel_mag_from_cols(s1, s3, d1, d2, d3);
+        let m2 = sobel_mag_from_cols(s2, s4, d2, d3, d4);
+        let m3 = sobel_mag_from_cols(s3, s5, d3, d4, d5);
+
+        if m0 >= threshold || m1 >= threshold || m2 >= threshold || m3 >= threshold {
+            if m0 >= threshold {
+                out8[0] = highlight[0];
+                out8[1] = highlight[1];
+            }
+            if m1 >= threshold {
+                out8[2] = highlight[0];
+                out8[3] = highlight[1];
+            }
+            if m2 >= threshold {
+                out8[4] = highlight[0];
+                out8[5] = highlight[1];
+            }
+            if m3 >= threshold {
+                out8[6] = highlight[0];
+                out8[7] = highlight[1];
+            }
+        }
+
+        s0 = s4;
+        s1 = s5;
+        d0 = d4;
+        d1 = d5;
+    }
+
+    for x in bulk_in_end..width {
+        let (s2, d2) = col_sd(top[x], mid[x], bot[x]);
+        if sobel_mag_from_cols(s0, s2, d0, d1, d2) >= threshold {
+            let off = (x - 1) * 2;
+            dst[off] = highlight[0];
+            dst[off + 1] = highlight[1];
+        }
+        s0 = s1;
+        s1 = s2;
+        d0 = d1;
+        d1 = d2;
+    }
+
+    if sobel_mag_from_cols(s0, s1, d0, d1, d1) >= threshold {
+        let off = (width - 1) * 2;
+        dst[off] = highlight[0];
+        dst[off + 1] = highlight[1];
+    }
+}
+
+/// Row-band helper: live camera focus-peaking overlay directly onto an `RGB565` preview band from
+/// an `R8` luma plane over rows `y_range` with exact N-core split parity.
+///
+/// Zero intermediate Sobel buffer, zero floats, zero allocation, zero `unsafe`, endianness-agnostic.
+#[allow(clippy::too_many_arguments)]
+pub fn focus_peaking_rgb565_band(
+    luma: &[u8],
+    luma_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    threshold: u8,
+    highlight: [u8; 2],
+    y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let max_y = height - 1;
+    let start = y_range.start;
+    for y in y_range {
+        let y_top = y.saturating_sub(1);
+        let y_mid = y.min(max_y);
+        let y_bot = (y + 1).min(max_y);
+        focus_peaking_rgb565_row(
+            &luma[y_top * luma_stride..],
+            &luma[y_mid * luma_stride..],
+            &luma[y_bot * luma_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            threshold,
+            highlight,
+        );
+    }
+}
+
+/// Pure-integer Tenengrad (`Gx^2 + Gy^2`) & L1 Sobel sharpness summary accumulated by
+/// [`focus_sharpness_r8_band`].
+///
+/// Band workers accumulate independent [`FocusSharpness`] summaries and combine them bit-exactly
+/// with [`FocusSharpness::merge`] (exact associative/commutative N-core reduction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusSharpness {
+    /// Sum of squared Sobel gradients `Gx^2 + Gy^2` (Tenengrad energy) over all ROI pixels.
+    pub energy_sum: u64,
+    /// Sum of L1 Sobel gradient magnitudes `|Gx| + |Gy|` over all ROI pixels.
+    pub grad_sum: u64,
+    /// Peak normalized Sobel magnitude `((|Gx| + |Gy|) >> 2).min(255)` observed in the ROI.
+    pub max_mag: u8,
+    /// Number of ROI pixels accumulated.
+    pub pixel_count: u32,
+}
+
+impl Default for FocusSharpness {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl FocusSharpness {
+    /// Identity element for [`Self::merge`].
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            energy_sum: 0,
+            grad_sum: 0,
+            max_mag: 0,
+            pixel_count: 0,
+        }
+    }
+
+    /// Returns `true` when zero pixels were accumulated.
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.pixel_count == 0
+    }
+
+    /// Merges `other` into `self` in place (exact N-core band reduction).
+    #[inline(always)]
+    pub fn merge(&mut self, other: &Self) {
+        *self = self.merged(*other);
+    }
+
+    /// Returns the exact associative combination of `self` and `other`.
+    #[inline(always)]
+    pub const fn merged(self, other: Self) -> Self {
+        Self {
+            energy_sum: self.energy_sum.saturating_add(other.energy_sum),
+            grad_sum: self.grad_sum.saturating_add(other.grad_sum),
+            max_mag: if self.max_mag >= other.max_mag {
+                self.max_mag
+            } else {
+                other.max_mag
+            },
+            pixel_count: self.pixel_count.saturating_add(other.pixel_count),
+        }
+    }
+
+    /// Mean Tenengrad gradient energy `Gx^2 + Gy^2` per pixel (`0..=2_080_800`), computed using
+    /// pure 32-bit shift-and-divide (zero `__udivdi3`, zero floats).
+    #[inline(always)]
+    pub const fn mean_energy(&self) -> u32 {
+        if self.pixel_count == 0 {
+            return 0;
+        }
+        let mut num = self.energy_sum;
+        let mut den = self.pixel_count;
+        while num > u32::MAX as u64 && den > 1 {
+            num >>= 1;
+            den >>= 1;
+        }
+        if num > u32::MAX as u64 {
+            return u32::MAX;
+        }
+        (num as u32) / den
+    }
+
+    /// Mean normalized Sobel magnitude `((|Gx| + |Gy|) >> 2)` per pixel (`0..=510`), computed
+    /// using pure 32-bit shift-and-divide (zero `__udivdi3`, zero floats).
+    #[inline(always)]
+    pub const fn mean_mag(&self) -> u32 {
+        if self.pixel_count == 0 {
+            return 0;
+        }
+        let mut num = self.grad_sum >> 2;
+        let mut den = self.pixel_count;
+        while num > u32::MAX as u64 && den > 1 {
+            num >>= 1;
+            den >>= 1;
+        }
+        if num > u32::MAX as u64 {
+            return u32::MAX;
+        }
+        (num as u32) / den
+    }
+}
+
+#[inline(always)]
+const fn sobel_energy_grad(s_l: u32, s_r: u32, d_l: u32, d_m: u32, d_r: u32) -> (u32, u32, u8) {
+    let gx = (s_r as i32) - (s_l as i32);
+    let gy = (d_l + (d_m << 1) + d_r) as i32 - 1024;
+    let ax = gx.unsigned_abs();
+    let ay = gy.unsigned_abs();
+    let e = ax * ax + ay * ay;
+    let g = ax + ay;
+    let m = g >> 2;
+    (e, g, if m > 255 { 255 } else { m as u8 })
+}
+
+/// Pure-integer Tenengrad (`Gx^2 + Gy^2`) & L1 Sobel sharpness score over an `R8` luma ROI
+/// (`x_range` × `y_range`, clamped cleanly to `0..width` × `0..height`) with 4-pixel 32-bit SWAR
+/// column sums and exact N-core associative reduction via [`FocusSharpness::merge`].
+///
+/// Uses clamped-edge 3×3 Sobel gradients matching [`sobel_mag_r8_band`]. Partitioning `y_range`
+/// at any split points and merging produces bit-identical results. Zero floats, zero 64-bit
+/// division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn focus_sharpness_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    x_range: Range<usize>,
+    y_range: Range<usize>,
+) -> FocusSharpness {
+    if width == 0 || height == 0 {
+        return FocusSharpness::empty();
+    }
+    let x0 = x_range.start.min(width);
+    let x1 = x_range.end.min(width);
+    let y0 = y_range.start.min(height);
+    let y1 = y_range.end.min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return FocusSharpness::empty();
+    }
+
+    #[inline(always)]
+    const fn col_sd(t: u8, m: u8, b: u8) -> (u32, u32) {
+        (
+            t as u32 + ((m as u32) << 1) + b as u32,
+            (b as u32 + 256) - t as u32,
+        )
+    }
+
+    let max_x = width - 1;
+    let max_y = height - 1;
+    let mut energy_sum = 0u64;
+    let mut grad_sum = 0u64;
+    let mut max_mag = 0u8;
+    let mut pixel_count = 0u32;
+
+    const MASK: u32 = 0x00FF_00FF;
+    const BIAS: u32 = 0x0100_0100;
+
+    for y in y0..y1 {
+        let top = &src[y.saturating_sub(1) * src_stride..][..width];
+        let mid = &src[y * src_stride..][..width];
+        let bot = &src[(y + 1).min(max_y) * src_stride..][..width];
+
+        let mut s_prev = col_sd(
+            top[x0.saturating_sub(1)],
+            mid[x0.saturating_sub(1)],
+            bot[x0.saturating_sub(1)],
+        );
+        let mut s_cur = col_sd(top[x0], mid[x0], bot[x0]);
+
+        // Bulk 4-pixel interior SWAR loop where x + 1 is strictly inside `0..width`.
+        let bulk_end_x = x1.min(max_x);
+        let bulk_count = bulk_end_x.saturating_sub(x0);
+        let bulk_quads = bulk_count / 4;
+        let bulk_stop = x0 + bulk_quads * 4;
+
+        let (t_quads, _) = top[x0 + 1..bulk_stop + 1].as_chunks::<4>();
+        let (m_quads, _) = mid[x0 + 1..bulk_stop + 1].as_chunks::<4>();
+        let (b_quads, _) = bot[x0 + 1..bulk_stop + 1].as_chunks::<4>();
+
+        for ((t, m), b) in t_quads.iter().zip(m_quads).zip(b_quads) {
+            let tw = u32::from_le_bytes(*t);
+            let mw = u32::from_le_bytes(*m);
+            let bw = u32::from_le_bytes(*b);
+
+            let te = tw & MASK;
+            let me = mw & MASK;
+            let be = bw & MASK;
+            let to = (tw >> 8) & MASK;
+            let mo = (mw >> 8) & MASK;
+            let bo = (bw >> 8) & MASK;
+
+            let se = te + (me << 1) + be;
+            let so = to + (mo << 1) + bo;
+            let de = (be + BIAS) - te;
+            let d_o = (bo + BIAS) - to;
+
+            let c0 = (se & 0xFFFF, de & 0xFFFF);
+            let c1 = (so & 0xFFFF, d_o & 0xFFFF);
+            let c2 = (se >> 16, de >> 16);
+            let c3 = (so >> 16, d_o >> 16);
+
+            let (e0, g0, m0) = sobel_energy_grad(s_prev.0, c0.0, s_prev.1, s_cur.1, c0.1);
+            let (e1, g1, m1) = sobel_energy_grad(s_cur.0, c1.0, s_cur.1, c0.1, c1.1);
+            let (e2, g2, m2) = sobel_energy_grad(c0.0, c2.0, c0.1, c1.1, c2.1);
+            let (e3, g3, m3) = sobel_energy_grad(c1.0, c3.0, c1.1, c2.1, c3.1);
+
+            energy_sum += (e0 + e1 + e2 + e3) as u64;
+            grad_sum += (g0 + g1 + g2 + g3) as u64;
+            let mm = m0.max(m1).max(m2).max(m3);
+            if mm > max_mag {
+                max_mag = mm;
+            }
+
+            s_prev = c2;
+            s_cur = c3;
+        }
+
+        for x in bulk_stop..x1 {
+            let xr = (x + 1).min(max_x);
+            let s_next = col_sd(top[xr], mid[xr], bot[xr]);
+            let (e, g, m) = sobel_energy_grad(s_prev.0, s_next.0, s_prev.1, s_cur.1, s_next.1);
+            energy_sum += e as u64;
+            grad_sum += g as u64;
+            if m > max_mag {
+                max_mag = m;
+            }
+            s_prev = s_cur;
+            s_cur = s_next;
+        }
+
+        pixel_count = pixel_count.saturating_add((x1 - x0) as u32);
+    }
+
+    FocusSharpness {
+        energy_sum,
+        grad_sum,
+        max_mag,
+        pixel_count,
+    }
+}
+
+/// Styling options for [`draw_horizon_rgb565`] and [`Rgb565Canvas::horizon`] — a pure-integer
+/// artificial-horizon / IMU attitude indicator widget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HorizonStyle {
+    /// Upper sky fill color (`RGB565` in framebuffer byte order).
+    pub sky_bg: [u8; 2],
+    /// Lower ground fill color (`RGB565` in framebuffer byte order).
+    pub ground_bg: [u8; 2],
+    /// Horizon dividing line color.
+    pub horizon_fg: [u8; 2],
+    /// Rotated pitch ladder rung color (`±5°`..`±30°`).
+    pub ladder_fg: [u8; 2],
+    /// Fixed center aircraft / level reticle color.
+    pub reticle_fg: [u8; 2],
+    /// Optional 1-pixel contrast outline behind the fixed reticle (`None` = no outline).
+    pub reticle_outline: Option<[u8; 2]>,
+    /// Optional 1-pixel outer bezel/frame border (`None` = borderless).
+    pub border: Option<[u8; 2]>,
+    /// Half-height pitch range in degrees (clamped to `15..=90`, default `45` → `±45°`).
+    pub pitch_range_deg: u16,
+    /// When `true`, renders rotated pitch ladder rungs at `5°` intervals.
+    pub show_pitch_ladder: bool,
+    /// When `true`, clips the horizon dial to an inscribed circle (for round instrument dials).
+    pub circular: bool,
+}
+
+impl HorizonStyle {
+    /// Aviation-style blue-sky / warm-earth / amber-reticle default palette for `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            sky_bg: order.rgb(28, 108, 196),
+            ground_bg: order.rgb(124, 76, 36),
+            horizon_fg: order.rgb(248, 252, 255),
+            ladder_fg: order.rgb(224, 236, 248),
+            reticle_fg: order.rgb(252, 212, 32),
+            reticle_outline: Some(order.rgb(12, 16, 24)),
+            border: Some(order.rgb(180, 192, 208)),
+            pitch_range_deg: 45,
+            show_pitch_ladder: true,
+            circular: false,
+        }
+    }
+}
+
+/// Pure-integer, zero-allocation, zero-float, zero-`unsafe` IMU artificial-horizon / attitude
+/// widget for `RGB565` framebuffers.
+///
+/// Takes `roll_cdeg` and `pitch_cdeg` in hundredths of a degree (positive `roll_cdeg` = banking
+/// right, positive `pitch_cdeg` = nose up, matching fixed-point complementary IMU filters).
+/// Uses our Q15 `sin`/`cos` LUT + analytical per-scanline sky/ground SWAR span splitting (at most
+/// 2 SWAR row fills per scanline, zero per-pixel trig), rotated pitch ladder rungs (`±5°..±30°`),
+/// fixed center aircraft reticle, and optional inscribed circular bezel mask.
+///
+/// Endianness-agnostic; clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_horizon_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    roll_cdeg: i32,
+    pitch_cdeg: i32,
+    style: HorizonStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+    let cx_rel = (ww / 2) as i32;
+    let cy_rel = (wh / 2) as i32;
+    let cx = x as i32 + cx_rel;
+    let cy = y as i32 + cy_rel;
+
+    // Positive roll_cdeg (bank right) rotates the horizon counter-clockwise on screen.
+    let roll_tenths = (-roll_cdeg).div_euclid(10).rem_euclid(3600) as u32;
+    let (tx, ty) = cos_sin_tenths_q15(roll_tenths);
+    // Ground-side normal (clockwise 90° from horizon tangent t): (0, +32767) at roll = 0.
+    let nx = -ty;
+    let ny = tx;
+
+    let pitch_span_deg = (style.pitch_range_deg.clamp(15, 90)) as i32;
+    let half_h = (wh / 2).clamp(1, 1024) as i32;
+    let pitch_clamped = pitch_cdeg.clamp(-9000, 9000);
+    // 1/128-pixel sub-pixel pitch shift in Q15 (pure 32-bit, zero i64 division).
+    let pitch_q7 = (pitch_clamped * half_h * 128) / (pitch_span_deg * 100);
+    let pitch_q15 = pitch_q7 << 8;
+
+    let min_dim = ww.min(wh);
+    let rad = (min_dim / 2) as i32;
+    let rad_sq = (rad as u32) * (rad as u32);
+
+    // 1. Sky/ground split fill via analytical per-scanline crossing + 32-bit SWAR row fills.
+    for py in y..y_end {
+        let dy = py as i32 - cy;
+        let (row_x0, row_x1) = if style.circular {
+            let dy_sq = (dy as u32).wrapping_mul(dy as u32);
+            if dy_sq > rad_sq {
+                continue;
+            }
+            let dx_max = isqrt_u32(rad_sq - dy_sq) as i32;
+            let lx = (cx - dx_max).max(x as i32);
+            let rx = (cx + dx_max).min(x_end as i32 - 1);
+            if lx > rx {
+                continue;
+            }
+            (lx, rx)
+        } else {
+            (x as i32, x_end as i32 - 1)
+        };
+
+        let dx_lo = row_x0 - cx;
+        let dx_hi = row_x1 - cx;
+        let c = dy.saturating_mul(ny).saturating_sub(pitch_q15);
+
+        if nx == 0 {
+            let col = if c < 0 { style.sky_bg } else { style.ground_bg };
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                row_x0 as usize,
+                py,
+                (row_x1 - row_x0 + 1) as usize,
+                1,
+                col,
+            );
+        } else if nx > 0 {
+            let sky_end_dx = c.saturating_neg().saturating_sub(1).div_euclid(nx);
+            if sky_end_dx >= dx_hi {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    row_x0 as usize,
+                    py,
+                    (row_x1 - row_x0 + 1) as usize,
+                    1,
+                    style.sky_bg,
+                );
+            } else if sky_end_dx < dx_lo {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    row_x0 as usize,
+                    py,
+                    (row_x1 - row_x0 + 1) as usize,
+                    1,
+                    style.ground_bg,
+                );
+            } else {
+                let split_x = cx + sky_end_dx;
+                let sky_w = (split_x - row_x0 + 1) as usize;
+                let gnd_x = (split_x + 1) as usize;
+                let gnd_w = (row_x1 - split_x) as usize;
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    row_x0 as usize,
+                    py,
+                    sky_w,
+                    1,
+                    style.sky_bg,
+                );
+                if gnd_w > 0 {
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        gnd_x,
+                        py,
+                        gnd_w,
+                        1,
+                        style.ground_bg,
+                    );
+                }
+            }
+        } else {
+            let p = -nx;
+            let gnd_end_dx = c.div_euclid(p);
+            if gnd_end_dx >= dx_hi {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    row_x0 as usize,
+                    py,
+                    (row_x1 - row_x0 + 1) as usize,
+                    1,
+                    style.ground_bg,
+                );
+            } else if gnd_end_dx < dx_lo {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    row_x0 as usize,
+                    py,
+                    (row_x1 - row_x0 + 1) as usize,
+                    1,
+                    style.sky_bg,
+                );
+            } else {
+                let split_x = cx + gnd_end_dx;
+                let gnd_w = (split_x - row_x0 + 1) as usize;
+                let sky_x = (split_x + 1) as usize;
+                let sky_w = (row_x1 - split_x) as usize;
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    row_x0 as usize,
+                    py,
+                    gnd_w,
+                    1,
+                    style.ground_bg,
+                );
+                if sky_w > 0 {
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        sky_x,
+                        py,
+                        sky_w,
+                        1,
+                        style.sky_bg,
+                    );
+                }
+            }
+        }
+    }
+
+    // Borrow the tight widget sub-slice so all line/ladder/reticle draws clip strictly inside
+    // `(x, y, ww, wh)` with zero bleed and respect minimal `sub_canvas` slice lengths.
+    let sub_start = y * stride + x * 2;
+    let sub_end = (y_end - 1) * stride + x_end * 2;
+    let sub = &mut dst[sub_start..sub_end];
+
+    let pitch_px = pitch_q7 >> 7;
+    let line_clip_r = if style.circular {
+        (rad * 4) / 5
+    } else {
+        (ww + wh) as i32
+    };
+
+    // 2. Crisp horizon dividing line.
+    let h_half = if style.circular {
+        let p_abs = pitch_px.unsigned_abs();
+        if p_abs < rad as u32 {
+            isqrt_u32(rad_sq - p_abs * p_abs) as i32
+        } else {
+            0
+        }
+    } else {
+        (ww + wh) as i32
+    };
+    if h_half > 0 {
+        let hx = cx_rel + (pitch_px * nx) / 32768;
+        let hy = cy_rel + (pitch_px * ny) / 32768;
+        let dx_h = (h_half * tx) / 32768;
+        let dy_h = (h_half * ty) / 32768;
+        draw_line_rgb565(
+            sub,
+            stride,
+            ww,
+            wh,
+            hx - dx_h,
+            hy - dy_h,
+            hx + dx_h,
+            hy + dy_h,
+            style.horizon_fg,
+        );
+    }
+
+    // 3. Rotated pitch ladder rungs at ±5°, ±10°, ±15°, ±20°, ±25°, ±30°.
+    if style.show_pitch_ladder && min_dim >= 32 {
+        let major_half = ((min_dim * 3) / 20).max(4) as i32;
+        let minor_half = ((min_dim * 3) / 40).max(2) as i32;
+        let max_off = if style.circular {
+            (rad * 3) / 4
+        } else {
+            ((wh * 2) / 5) as i32
+        };
+
+        for deg in [-30i32, -25, -20, -15, -10, -5, 5, 10, 15, 20, 25, 30] {
+            let deg_px = (deg * half_h) / pitch_span_deg;
+            let off_n = pitch_px - deg_px;
+            if off_n.abs() > max_off || off_n.abs() > line_clip_r {
+                continue;
+            }
+            let rung_half = if deg % 10 == 0 {
+                major_half
+            } else {
+                minor_half
+            };
+            let rx = cx_rel + (off_n * nx) / 32768;
+            let ry = cy_rel + (off_n * ny) / 32768;
+            let dx_r = (rung_half * tx) / 32768;
+            let dy_r = (rung_half * ty) / 32768;
+            draw_line_rgb565(
+                sub,
+                stride,
+                ww,
+                wh,
+                rx - dx_r,
+                ry - dy_r,
+                rx + dx_r,
+                ry + dy_r,
+                style.ladder_fg,
+            );
+        }
+    }
+
+    // 4. Fixed center aircraft / level reticle (wings + downward tips + center dot).
+    let wing_outer = ((min_dim * 7) / 32).max(6).min(ww / 2);
+    let wing_inner = ((min_dim * 2) / 32)
+        .max(3)
+        .min(wing_outer.saturating_sub(2));
+    let bar_h = if min_dim >= 96 { 3 } else { 2 };
+    let tick_h = (bar_h + 2).min(wh / 6);
+    let cy_u = cy_rel as usize;
+    let cx_u = cx_rel as usize;
+    let bar_y = cy_u.saturating_sub(bar_h / 2);
+
+    let draw_reticle = |buf: &mut [u8], pad: usize, col: [u8; 2]| {
+        let lw_x = cx_u.saturating_sub(wing_outer + pad);
+        let lw_end = cx_u.saturating_sub(wing_inner.saturating_sub(pad));
+        if lw_end > lw_x {
+            fill_rect_rgb565(
+                buf,
+                stride,
+                ww,
+                wh,
+                lw_x,
+                bar_y.saturating_sub(pad),
+                lw_end - lw_x,
+                bar_h + pad * 2,
+                col,
+            );
+        }
+        // Left inner downward tick
+        let lt_x = cx_u.saturating_sub(wing_inner + bar_h / 2 + pad);
+        fill_rect_rgb565(
+            buf,
+            stride,
+            ww,
+            wh,
+            lt_x,
+            bar_y.saturating_sub(pad),
+            bar_h + pad * 2,
+            tick_h + pad * 2,
+            col,
+        );
+        // Right wing
+        let rw_x = cx_u + wing_inner.saturating_sub(pad);
+        let rw_end = (cx_u + wing_outer + pad).min(ww);
+        if rw_end > rw_x {
+            fill_rect_rgb565(
+                buf,
+                stride,
+                ww,
+                wh,
+                rw_x,
+                bar_y.saturating_sub(pad),
+                rw_end - rw_x,
+                bar_h + pad * 2,
+                col,
+            );
+        }
+        // Right inner downward tick
+        let rt_x = cx_u + wing_inner.saturating_sub(bar_h / 2 + pad);
+        fill_rect_rgb565(
+            buf,
+            stride,
+            ww,
+            wh,
+            rt_x,
+            bar_y.saturating_sub(pad),
+            bar_h + pad * 2,
+            tick_h + pad * 2,
+            col,
+        );
+        // Center dot
+        let dot_s = bar_h + pad * 2;
+        fill_rect_rgb565(
+            buf,
+            stride,
+            ww,
+            wh,
+            cx_u.saturating_sub(dot_s / 2),
+            cy_u.saturating_sub(dot_s / 2),
+            dot_s,
+            dot_s,
+            col,
+        );
+    };
+
+    if let Some(ol) = style.reticle_outline {
+        draw_reticle(sub, 1, ol);
+    }
+    draw_reticle(sub, 0, style.reticle_fg);
+
+    // 5. Optional outer border / circular bezel ring.
+    if let Some(border_col) = style.border {
+        if style.circular && rad >= 3 {
+            let r_in_b = (rad - 1) as u32;
+            let r_in_sq = r_in_b * r_in_b;
+            for py in y..y_end {
+                let dy = py as i32 - cy;
+                let dy_sq = (dy as u32).wrapping_mul(dy as u32);
+                if dy_sq > rad_sq {
+                    continue;
+                }
+                let dx_out = isqrt_u32(rad_sq - dy_sq) as i32;
+                let dx_in = if dy_sq < r_in_sq {
+                    isqrt_u32(r_in_sq - 1 - dy_sq) as i32 + 1
+                } else {
+                    0
+                };
+                let row_off = py * stride;
+                if dx_in == 0 {
+                    let lx = (cx - dx_out).max(x as i32) as usize;
+                    let rx = (cx + dx_out).min(x_end as i32 - 1) as usize;
+                    if rx >= lx {
+                        fill_rect_rgb565(
+                            dst,
+                            stride,
+                            fb_width,
+                            fb_height,
+                            lx,
+                            py,
+                            rx - lx + 1,
+                            1,
+                            border_col,
+                        );
+                    }
+                } else {
+                    for &(a, b) in &[(-dx_out, -dx_in), (dx_in, dx_out)] {
+                        let lx = (cx + a).max(x as i32);
+                        let rx = (cx + b).min(x_end as i32 - 1);
+                        for px in lx..=rx {
+                            let off = row_off + (px as usize) * 2;
+                            dst[off] = border_col[0];
+                            dst[off + 1] = border_col[1];
+                        }
+                    }
+                }
+            }
+        } else {
+            draw_rect_outline_rgb565(
+                dst, stride, fb_width, fb_height, x, y, ww, wh, 1, border_col,
+            );
+        }
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -10655,6 +11682,54 @@ impl<'a> Rgb565Canvas<'a> {
             max_value,
             center_value,
             caption,
+            style,
+        );
+    }
+
+    /// Overlays live focus-peaking edge highlights onto this canvas from an `R8` luma plane
+    /// wherever integer Sobel magnitude `((|Gx| + |Gy|) >> 2).min(255) >= threshold`.
+    #[inline(always)]
+    pub fn focus_peaking_r8(
+        &mut self,
+        luma: &[u8],
+        luma_stride: usize,
+        threshold: u8,
+        highlight: [u8; 2],
+    ) {
+        focus_peaking_rgb565_band(
+            luma,
+            luma_stride,
+            self.width,
+            self.height,
+            self.buf,
+            self.stride,
+            threshold,
+            highlight,
+            0..self.height,
+        );
+    }
+
+    /// Draws a pure-integer IMU artificial-horizon / attitude indicator inside `rect` using
+    /// `roll_cdeg` and `pitch_cdeg` in hundredths of a degree.
+    #[inline(always)]
+    pub fn horizon(
+        &mut self,
+        rect: CanvasRect,
+        roll_cdeg: i32,
+        pitch_cdeg: i32,
+        style: HorizonStyle,
+    ) {
+        draw_horizon_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            roll_cdeg,
+            pitch_cdeg,
             style,
         );
     }
@@ -14866,5 +15941,241 @@ mod tests {
         assert_eq!(px_at(&fb1, 80, 70), needle);
         // Bottom cutout (6:00, outside text) at y = 70 + 50 must remain sentinel.
         assert_eq!(px_at(&fb1, 80, 70 + 52), sentinel);
+    }
+
+    #[test]
+    fn sobel_mag_focus_peaking_and_sharpness_match_oracle_and_splits() {
+        let sobel_oracle =
+            |src: &[u8], ss: usize, w: usize, h: usize, x: usize, y: usize| -> (i32, i32) {
+                let at = |ix: usize, iy: usize| src[iy * ss + ix] as i32;
+                let xl = x.saturating_sub(1);
+                let xr = (x + 1).min(w - 1);
+                let yt = y.saturating_sub(1);
+                let yb = (y + 1).min(h - 1);
+                let gx = -at(xl, yt) + at(xr, yt) - 2 * at(xl, y) + 2 * at(xr, y) - at(xl, yb)
+                    + at(xr, yb);
+                let gy = -at(xl, yt) - 2 * at(x, yt) - at(xr, yt)
+                    + at(xl, yb)
+                    + 2 * at(x, yb)
+                    + at(xr, yb);
+                (gx, gy)
+            };
+
+        let highlight = rgb565_le(255, 48, 48);
+        for w in [1usize, 2, 3, 4, 5, 6, 7, 11, 17] {
+            for h in [1usize, 2, 5, 9] {
+                let ss = w + 3;
+                let ds = w + 5;
+                let mut src = vec![0u8; ss * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        src[y * ss + x] = ((x * 43 + y * 67 + (x ^ y) * 19) & 255) as u8;
+                    }
+                }
+                let mut oracle_mag = vec![0xA5u8; ds * h];
+                let mut exp_energy = 0u64;
+                let mut exp_grad = 0u64;
+                let mut exp_max = 0u8;
+                for y in 0..h {
+                    for x in 0..w {
+                        let (gx, gy) = sobel_oracle(&src, ss, w, h, x, y);
+                        let ax = gx.unsigned_abs();
+                        let ay = gy.unsigned_abs();
+                        let g = ax + ay;
+                        let m = (g >> 2).min(255) as u8;
+                        oracle_mag[y * ds + x] = m;
+                        exp_energy += (ax * ax + ay * ay) as u64;
+                        exp_grad += g as u64;
+                        exp_max = exp_max.max(m);
+                    }
+                }
+
+                let mut got = vec![0xA5u8; ds * h];
+                let mut split = vec![0xA5u8; ds * h];
+                sobel_mag_r8_band(&src, ss, w, h, &mut got, ds, 0..h);
+                let mid = h / 2;
+                for r in [0..mid, mid..h] {
+                    if !r.is_empty() {
+                        let off = r.start * ds;
+                        sobel_mag_r8_band(&src, ss, w, h, &mut split[off..], ds, r);
+                    }
+                }
+                assert_eq!(got, oracle_mag, "sobel_mag mismatch {w}x{h}");
+                assert_eq!(got, split, "sobel_mag split mismatch {w}x{h}");
+
+                // Focus peaking overlay matches oracle_mag >= threshold exactly.
+                let rgb_s = w * 2 + 4;
+                let bg = vec![0x3Cu8; rgb_s * h];
+                let mut fp_full = bg.clone();
+                let mut fp_split = bg.clone();
+                let thr = 60u8;
+                focus_peaking_rgb565_band(
+                    &src,
+                    ss,
+                    w,
+                    h,
+                    &mut fp_full,
+                    rgb_s,
+                    thr,
+                    highlight,
+                    0..h,
+                );
+                for r in [0..mid, mid..h] {
+                    if !r.is_empty() {
+                        let off = r.start * rgb_s;
+                        focus_peaking_rgb565_band(
+                            &src,
+                            ss,
+                            w,
+                            h,
+                            &mut fp_split[off..],
+                            rgb_s,
+                            thr,
+                            highlight,
+                            r,
+                        );
+                    }
+                }
+                assert_eq!(fp_full, fp_split);
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = y * rgb_s + x * 2;
+                        let px = [fp_full[off], fp_full[off + 1]];
+                        if oracle_mag[y * ds + x] >= thr {
+                            assert_eq!(px, highlight);
+                        } else {
+                            assert_eq!(px, [0x3C, 0x3C]);
+                        }
+                    }
+                }
+
+                // FocusSharpness full-frame & split-band merge parity.
+                let sh_full = focus_sharpness_r8_band(&src, ss, w, h, 0..w, 0..h);
+                assert_eq!(sh_full.energy_sum, exp_energy);
+                assert_eq!(sh_full.grad_sum, exp_grad);
+                assert_eq!(sh_full.max_mag, exp_max);
+                assert_eq!(sh_full.pixel_count, (w * h) as u32);
+                let mut sh_merged = FocusSharpness::empty();
+                for r in [0..mid, mid..h] {
+                    sh_merged.merge(&focus_sharpness_r8_band(&src, ss, w, h, 0..w, r));
+                }
+                assert_eq!(sh_full, sh_merged);
+            }
+        }
+
+        // Cropped ROI sharpness + Canvas::focus_peaking_r8 + sharp vs flat ordering.
+        let (w, h) = (32usize, 24usize);
+        let mut sharp = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                sharp[y * w + x] = if x >= 16 { 240 } else { 16 };
+            }
+        }
+        let flat = vec![128u8; w * h];
+        let s_sharp = focus_sharpness_r8_band(&sharp, w, w, h, 8..24, 4..20);
+        let s_flat = focus_sharpness_r8_band(&flat, w, w, h, 8..24, 4..20);
+        assert_eq!(s_flat.energy_sum, 0);
+        assert_eq!(s_flat.mean_energy(), 0);
+        assert_eq!(s_flat.mean_mag(), 0);
+        assert!(s_sharp.mean_energy() > 10_000);
+        assert!(s_sharp.mean_mag() > 10);
+
+        let mut fb1 = vec![0x22u8; w * 2 * h];
+        let mut fb2 = fb1.clone();
+        focus_peaking_rgb565_band(&sharp, w, w, h, &mut fb1, w * 2, 80, highlight, 0..h);
+        {
+            let mut c = Rgb565Canvas::new_packed(&mut fb2, w, h, Rgb565Order::Le);
+            c.focus_peaking_r8(&sharp, w, 80, highlight);
+        }
+        assert_eq!(fb1, fb2);
+    }
+
+    #[test]
+    fn horizon_rgb565_attitude_geometry_circular_and_canvas_parity() {
+        let style = HorizonStyle::default_for_order(Rgb565Order::Le);
+        let sentinel = rgb565_le(255, 0, 255);
+        let (fw, fh) = (160usize, 140usize);
+        let fs = fw * 2 + 6;
+        let rect = CanvasRect::new(20, 10, 120, 120);
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 2] {
+            [buf[y * fs + x * 2], buf[y * fs + x * 2 + 1]]
+        };
+
+        // 1. Level flight (roll=0, pitch=0): top-left interior = sky, bottom-left = ground, center = reticle.
+        let mut fb = vec![0u8; fs * fh];
+        fill_rect_rgb565(&mut fb, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        draw_horizon_rgb565(
+            &mut fb, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, 0, 0, style,
+        );
+        assert_eq!(px_at(&fb, rect.x + 8, rect.y + 8), style.sky_bg);
+        assert_eq!(px_at(&fb, rect.x + 8, rect.bottom() - 8), style.ground_bg);
+        assert_eq!(
+            px_at(&fb, rect.x + rect.w / 2, rect.y + rect.h / 2),
+            style.reticle_fg
+        );
+        // Outside rect untouched.
+        assert_eq!(px_at(&fb, rect.x - 1, rect.y), sentinel);
+
+        // 2. Pitch up (+25 deg) pushes horizon down; pitch down (-25 deg) pulls horizon up.
+        let mut st_clean = style;
+        st_clean.show_pitch_ladder = false;
+        draw_horizon_rgb565(
+            &mut fb, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, 0, 2500, st_clean,
+        );
+        assert_eq!(
+            px_at(&fb, rect.x + 8, rect.y + rect.h / 2 + 12),
+            style.sky_bg
+        );
+        draw_horizon_rgb565(
+            &mut fb, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, 0, -2500, st_clean,
+        );
+        assert_eq!(
+            px_at(&fb, rect.x + 8, rect.y + rect.h / 2 - 12),
+            style.ground_bg
+        );
+
+        // 3. Bank right (+30 deg): left-center is sky, right-center is ground; bank left flips.
+        draw_horizon_rgb565(
+            &mut fb, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, 3000, 0, st_clean,
+        );
+        assert_eq!(px_at(&fb, rect.x + 8, rect.y + rect.h / 2), style.sky_bg);
+        assert_eq!(
+            px_at(&fb, rect.right() - 8, rect.y + rect.h / 2),
+            style.ground_bg
+        );
+        draw_horizon_rgb565(
+            &mut fb, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, -3000, 0, st_clean,
+        );
+        assert_eq!(px_at(&fb, rect.x + 8, rect.y + rect.h / 2), style.ground_bg);
+        assert_eq!(
+            px_at(&fb, rect.right() - 8, rect.y + rect.h / 2),
+            style.sky_bg
+        );
+
+        // 4. Circular mode leaves outer corners untouched & matches Rgb565Canvas::horizon on sub_canvas.
+        let mut st_circ = style;
+        st_circ.circular = true;
+        let mut fb1 = vec![0u8; fs * fh];
+        fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        let mut fb2 = fb1.clone();
+        draw_horizon_rgb565(
+            &mut fb1, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, 2250, -1250, st_circ,
+        );
+        {
+            let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+            let mut sub = root.sub_canvas(rect);
+            sub.horizon(CanvasRect::new(0, 0, rect.w, rect.h), 2250, -1250, st_circ);
+        }
+        assert_eq!(fb1, fb2);
+        assert_eq!(px_at(&fb1, rect.x, rect.y), sentinel);
+        assert_eq!(px_at(&fb1, rect.right() - 1, rect.bottom() - 1), sentinel);
+
+        // 5. Inverted / extreme attitudes never panic.
+        draw_horizon_rgb565(
+            &mut fb1, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, 18000, 9000, st_circ,
+        );
+        draw_horizon_rgb565(
+            &mut fb1, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, -18000, -9000, style,
+        );
     }
 }
