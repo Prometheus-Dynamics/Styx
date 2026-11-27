@@ -17,9 +17,15 @@ extern crate std;
 mod codec;
 #[cfg(feature = "frame")]
 mod receiver;
+#[cfg(all(feature = "socket", target_os = "linux"))]
+mod socket;
 
 pub use codec::{
     ChunkHeader, FrameChunks, FrameDescriptor, HEADER_LEN, MAX_CHUNKS, VERSION, WireError,
 };
 #[cfg(feature = "frame")]
-pub use receiver::{COPY_WIRE_IN, FrameReceiver, ReceiveError, ReceiverStats, copy_counters};
+pub use receiver::{
+    COPY_WIRE_IN, FrameReceiver, ReceiveError, ReceiverStats, WireAssembler, copy_counters,
+};
+#[cfg(all(feature = "socket", target_os = "linux"))]
+pub use socket::{BridgeError, SocketBridge};

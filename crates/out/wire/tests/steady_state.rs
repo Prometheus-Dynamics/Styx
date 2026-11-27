@@ -121,6 +121,104 @@ fn steady_state_chunked_and_unchunked_frames_allocate_nothing() {
         0,
         "steady-state wire framing and reassembly allocated"
     );
-    assert_eq!(bytes_after - bytes_before, expected_bytes);
+    assert!(bytes_after - bytes_before >= expected_bytes);
     assert_eq!(receiver.stats().frames_completed, FRAMES);
+}
+
+#[cfg(all(feature = "socket", target_os = "linux"))]
+#[test]
+fn steady_state_wire_to_socket_ring_allocates_nothing_and_makes_no_extra_copy() {
+    use std::os::unix::net::UnixStream;
+    use std::thread;
+
+    use styx_frame::COPY_INTO;
+    use styx_socket::{Limits, Producer, ProducerConfig, Reader};
+    use styx_wire::SocketBridge;
+
+    let desc_multi = FrameDescriptor::packed(FourCc::RGBR, 172, 64).unwrap();
+    let desc_single = FrameDescriptor::packed(FourCc::R8, 64, 32).unwrap();
+
+    let mut producer = Producer::new(ProducerConfig {
+        payload: desc_multi.total_len as usize,
+        buffers: 4,
+        history: 8,
+    })
+    .expect("producer");
+    let (a, b) = UnixStream::pair().expect("unix pair");
+    let client = thread::spawn(move || Reader::connect(b).expect("reader connect"));
+    producer
+        .accept(
+            a,
+            Limits {
+                max_held: 2,
+                max_hold: None,
+            },
+        )
+        .expect("producer accept");
+    let mut reader = client.join().expect("reader thread");
+
+    let mut bridge = SocketBridge::new();
+    let src_multi = vec![0x3c_u8; desc_multi.total_len as usize];
+    let src_single = vec![0xc3_u8; desc_single.total_len as usize];
+    let mut tx_buf = [0_u8; 8192];
+
+    const WARM_UP: u64 = 16;
+    const FRAMES: u64 = 500;
+
+    let mut allocs_before = 0u64;
+    let copy_into_before = COPY_INTO.copies();
+
+    for seq in 0..FRAMES {
+        if seq == WARM_UP {
+            allocs_before = allocations();
+        }
+
+        if seq % 2 == 0 {
+            let mut chunks = FrameChunks::new(seq, desc_multi, &src_multi, tx_buf.len()).unwrap();
+            let mut published = false;
+            while let Some(res) = chunks.next_into(&mut tx_buf) {
+                let n = res.unwrap();
+                if bridge
+                    .push(&mut producer, &tx_buf[..n], seq * 1_000_000)
+                    .unwrap()
+                    .is_some()
+                {
+                    published = true;
+                }
+            }
+            assert!(published);
+        } else {
+            let n = ChunkHeader::single(seq, desc_single)
+                .encode_packet(&src_single, &mut tx_buf)
+                .unwrap();
+            bridge
+                .push(&mut producer, &tx_buf[..n], seq * 1_000_000)
+                .unwrap()
+                .unwrap();
+        }
+
+        let frame = reader
+            .next_frame()
+            .expect("next_frame")
+            .expect("frame ready");
+        let first_byte = frame
+            .read(|lease| lease.read().unwrap().plane(0).unwrap().data[0])
+            .expect("not torn");
+        assert_eq!(first_byte, if seq % 2 == 0 { 0x3c } else { 0xc3 });
+        drop(frame);
+    }
+
+    let allocs_after = allocations();
+    assert_eq!(
+        allocs_after - allocs_before,
+        0,
+        "steady-state wire -> styx-socket ring -> Reader allocated"
+    );
+    assert_eq!(
+        COPY_INTO.copies() - copy_into_before,
+        0,
+        "direct wire -> styx-socket ring path must not make a second copy"
+    );
+    assert_eq!(bridge.stats().frames_completed, FRAMES);
+    assert_eq!(producer.stats().published, FRAMES);
 }

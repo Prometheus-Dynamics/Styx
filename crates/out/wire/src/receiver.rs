@@ -148,38 +148,47 @@ struct InFlight<M> {
     lease: FrameLease<M>,
 }
 
-/// Receives wire-encoded frame packets (single-chunk or multi-chunk) into a pre-allocated
-/// [`FramePool`] and emits ordinary [`FrameLease`]s with zero steady-state allocations.
-pub struct FrameReceiver<M = ()> {
-    pool: FramePool<M>,
+/// Reassembly state machine independent of where [`FrameLease`] buffers come from.
+///
+/// Use [`FrameReceiver`] when acquiring from a standalone [`FramePool`], or drive
+/// [`WireAssembler::push_with`] directly when acquiring from a [`styx_socket::Producer`] ring so
+/// incoming wire bytes land in the shared-memory buffer in one counted copy.
+pub struct WireAssembler<M = ()> {
     in_flight: Option<InFlight<M>>,
     last_completed_multi_seq: Option<u64>,
     stats: ReceiverStats,
 }
 
-impl<M> fmt::Debug for FrameReceiver<M> {
+impl<M> Default for WireAssembler<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<M> fmt::Debug for WireAssembler<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FrameReceiver")
+        f.debug_struct("WireAssembler")
             .field("has_in_flight", &self.in_flight.is_some())
             .field("stats", &self.stats)
             .finish()
     }
 }
 
-impl<M> FrameReceiver<M> {
-    /// Creates a receiver backed by `pool`. No buffers are allocated beyond those already in `pool`.
-    pub fn new(pool: FramePool<M>) -> Self {
+impl<M> WireAssembler<M> {
+    /// Creates an empty assembler with zero heap allocations.
+    pub const fn new() -> Self {
         Self {
-            pool,
             in_flight: None,
             last_completed_multi_seq: None,
-            stats: ReceiverStats::default(),
+            stats: ReceiverStats {
+                frames_completed: 0,
+                chunks_received: 0,
+                duplicate_chunks: 0,
+                stale_chunks: 0,
+                incomplete_dropped: 0,
+                pool_exhausted: 0,
+            },
         }
-    }
-
-    /// The pool backing emitted [`FrameLease`]s.
-    pub fn pool(&self) -> &FramePool<M> {
-        &self.pool
     }
 
     /// Cumulative receiver counters.
@@ -187,32 +196,28 @@ impl<M> FrameReceiver<M> {
         self.stats
     }
 
-    /// Drops any incomplete in-flight frame, immediately returning its buffer to the pool.
+    /// Drops any incomplete in-flight frame, immediately returning its buffer to its pool.
     pub fn reset(&mut self) {
         if self.in_flight.take().is_some() {
             self.stats.incomplete_dropped += 1;
         }
     }
 
-    /// Feeds one opaque wire packet (such as an Orion `Bytes` topic payload) stamped with arrival
-    /// time `timestamp_ns` (`CLOCK_MONOTONIC` nanoseconds).
-    ///
-    /// Returns:
-    /// - `Ok(Some(lease))` when the packet completes a frame (always on `chunk_count == 1`, or on
-    ///   the final chunk of a multi-chunk frame).
-    /// - `Ok(None)` when the packet was accepted into an in-flight multi-chunk frame, or ignored as
-    ///   a duplicate/stale chunk.
-    /// - `Err(_)` when the packet is malformed, incompatible with the pool's buffer size, or the
-    ///   pool has no free buffers.
-    pub fn push(
+    /// Feeds one opaque wire packet stamped with `timestamp_ns` (`CLOCK_MONOTONIC` nanoseconds),
+    /// calling `acquire` only when starting a new frame.
+    pub fn push_with<F>(
         &mut self,
         packet: &[u8],
         timestamp_ns: u64,
-    ) -> Result<Option<FrameLease<M>>, ReceiveError> {
+        acquire: F,
+    ) -> Result<Option<FrameLease<M>>, ReceiveError>
+    where
+        F: FnOnce(FrameEntry) -> Result<FrameLease<M>, AcquireError>,
+    {
         let (header, payload) = ChunkHeader::decode(packet)?;
 
         if header.chunk_count == 1 {
-            return self.push_single(header, payload, timestamp_ns);
+            return self.push_single(header, payload, timestamp_ns, acquire);
         }
 
         // Ignore duplicate trailing chunks of the frame we just completed.
@@ -236,7 +241,7 @@ impl<M> FrameReceiver<M> {
 
         if self.in_flight.is_none() {
             let entry = entry_for(header.seq, timestamp_ns, header.frame)?;
-            let lease = self.acquire(entry)?;
+            let lease = self.acquire_with(entry, acquire)?;
             self.in_flight = Some(InFlight {
                 seq: header.seq,
                 frame: header.frame,
@@ -284,12 +289,16 @@ impl<M> FrameReceiver<M> {
         Ok(Some(finished.lease))
     }
 
-    fn push_single(
+    fn push_single<F>(
         &mut self,
         header: ChunkHeader,
         payload: &[u8],
         timestamp_ns: u64,
-    ) -> Result<Option<FrameLease<M>>, ReceiveError> {
+        acquire: F,
+    ) -> Result<Option<FrameLease<M>>, ReceiveError>
+    where
+        F: FnOnce(FrameEntry) -> Result<FrameLease<M>, AcquireError>,
+    {
         if let Some(current) = self.in_flight.as_ref() {
             if is_stale(header.seq, current.seq) {
                 self.stats.stale_chunks += 1;
@@ -300,7 +309,7 @@ impl<M> FrameReceiver<M> {
         }
 
         let entry = entry_for(header.seq, timestamp_ns, header.frame)?;
-        let mut lease = self.acquire(entry)?;
+        let mut lease = self.acquire_with(entry, acquire)?;
         write_chunk(&mut lease, 0, payload)?;
         self.last_completed_multi_seq = None;
         self.stats.chunks_received += 1;
@@ -308,8 +317,15 @@ impl<M> FrameReceiver<M> {
         Ok(Some(lease))
     }
 
-    fn acquire(&mut self, entry: FrameEntry) -> Result<FrameLease<M>, ReceiveError> {
-        match self.pool.acquire(entry) {
+    fn acquire_with<F>(
+        &mut self,
+        entry: FrameEntry,
+        acquire: F,
+    ) -> Result<FrameLease<M>, ReceiveError>
+    where
+        F: FnOnce(FrameEntry) -> Result<FrameLease<M>, AcquireError>,
+    {
+        match acquire(entry) {
             Ok(lease) => Ok(lease),
             Err(AcquireError::Exhausted) => {
                 self.stats.pool_exhausted += 1;
@@ -317,6 +333,67 @@ impl<M> FrameReceiver<M> {
             }
             Err(err) => Err(ReceiveError::Acquire(err)),
         }
+    }
+}
+
+/// Receives wire-encoded frame packets (single-chunk or multi-chunk) into a pre-allocated
+/// [`FramePool`] and emits ordinary [`FrameLease`]s with zero steady-state allocations.
+pub struct FrameReceiver<M = ()> {
+    pool: FramePool<M>,
+    assembler: WireAssembler<M>,
+}
+
+impl<M> fmt::Debug for FrameReceiver<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameReceiver")
+            .field("has_in_flight", &self.assembler.in_flight.is_some())
+            .field("stats", &self.assembler.stats)
+            .finish()
+    }
+}
+
+impl<M> FrameReceiver<M> {
+    /// Creates a receiver backed by `pool`. No buffers are allocated beyond those already in `pool`.
+    pub fn new(pool: FramePool<M>) -> Self {
+        Self {
+            pool,
+            assembler: WireAssembler::new(),
+        }
+    }
+
+    /// The pool backing emitted [`FrameLease`]s.
+    pub fn pool(&self) -> &FramePool<M> {
+        &self.pool
+    }
+
+    /// Cumulative receiver counters.
+    pub const fn stats(&self) -> ReceiverStats {
+        self.assembler.stats()
+    }
+
+    /// Drops any incomplete in-flight frame, immediately returning its buffer to the pool.
+    pub fn reset(&mut self) {
+        self.assembler.reset();
+    }
+
+    /// Feeds one opaque wire packet (such as an Orion `Bytes` topic payload) stamped with arrival
+    /// time `timestamp_ns` (`CLOCK_MONOTONIC` nanoseconds).
+    ///
+    /// Returns:
+    /// - `Ok(Some(lease))` when the packet completes a frame (always on `chunk_count == 1`, or on
+    ///   the final chunk of a multi-chunk frame).
+    /// - `Ok(None)` when the packet was accepted into an in-flight multi-chunk frame, or ignored as
+    ///   a duplicate/stale chunk.
+    /// - `Err(_)` when the packet is malformed, incompatible with the pool's buffer size, or the
+    ///   pool has no free buffers.
+    pub fn push(
+        &mut self,
+        packet: &[u8],
+        timestamp_ns: u64,
+    ) -> Result<Option<FrameLease<M>>, ReceiveError> {
+        let pool = &self.pool;
+        self.assembler
+            .push_with(packet, timestamp_ns, |entry| pool.acquire(entry))
     }
 }
 
