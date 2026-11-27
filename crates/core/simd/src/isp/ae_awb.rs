@@ -1742,6 +1742,233 @@ impl GammaLut {
     }
 }
 
+/// Exact rounded division `(s + 4) / 9` for any 3×3 8-bit sum `s in 0..=2295` using 1 multiply +
+/// shift (zero `divu` instruction): `7282 * 9 = 65538`, error term `<= 58766 < 65536`.
+#[inline(always)]
+const fn div9_round_u8(sum9: u32) -> u8 {
+    (((sum9 + 4) * 7282) >> 16) as u8
+}
+
+/// Sign-symmetric pure-integer unsharp mask: `clamp(orig + round((orig - blur) * strength_q8 /
+/// 256), 0, 255)`. `strength_q8 == 256` gives classic `2 * orig - blur`; `0` is identity.
+#[inline(always)]
+const fn sharpen_pixel_q8(orig: u8, blur: u8, strength_q8: u16) -> u8 {
+    let diff = orig as i32 - blur as i32;
+    let prod = diff * strength_q8 as i32;
+    let delta = if prod >= 0 {
+        (prod + 128) >> 8
+    } else {
+        -((-prod + 128) >> 8)
+    };
+    let v = orig as i32 + delta;
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+/// Separable single-pass 3×3 R8 filter row kernel (`SHARPEN == false` → rounded 3×3 box blur;
+/// `SHARPEN == true` → fused 3×3 unsharp mask with Q8 `strength_q8`).
+///
+/// Uses 16-bit-lane 32-bit SWAR vertical column sums (4 columns per 3 `u32` loads), sliding
+/// horizontal 3-tap accumulation in registers (zero line buffer, zero heap, zero division, zero
+/// `unsafe`), and clamped-edge border replication.
+#[inline(always)]
+fn filter_3x3_r8_row_impl<const SHARPEN: bool>(
+    top: &[u8],
+    mid: &[u8],
+    bot: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    strength_q8: u16,
+) {
+    if width == 0 {
+        return;
+    }
+    let top = &top[..width];
+    let mid = &mid[..width];
+    let bot = &bot[..width];
+    let dst = &mut dst[..width];
+
+    #[inline(always)]
+    const fn col_sum(t: u8, m: u8, b: u8) -> u32 {
+        t as u32 + m as u32 + b as u32
+    }
+
+    #[inline(always)]
+    const fn emit<const SHARPEN: bool>(sum9: u32, orig: u8, strength_q8: u16) -> u8 {
+        let blur = div9_round_u8(sum9);
+        if SHARPEN {
+            sharpen_pixel_q8(orig, blur, strength_q8)
+        } else {
+            blur
+        }
+    }
+
+    if width == 1 {
+        let c0 = col_sum(top[0], mid[0], bot[0]);
+        dst[0] = emit::<SHARPEN>(c0 * 3, mid[0], strength_q8);
+        return;
+    }
+
+    let mut p0 = col_sum(top[0], mid[0], bot[0]);
+    let mut p1 = col_sum(top[1], mid[1], bot[1]);
+    dst[0] = emit::<SHARPEN>(p0 + p0 + p1, mid[0], strength_q8);
+
+    const MASK: u32 = 0x00FF_00FF;
+    let rem_in = width - 2;
+    let bulk_quads = rem_in / 4;
+    let bulk_in_end = 2 + bulk_quads * 4;
+
+    let (t_quads, _) = top[2..bulk_in_end].as_chunks::<4>();
+    let (m_quads, _) = mid[2..bulk_in_end].as_chunks::<4>();
+    let (b_quads, _) = bot[2..bulk_in_end].as_chunks::<4>();
+    let (d_quads, _) = dst[1..1 + bulk_quads * 4].as_chunks_mut::<4>();
+
+    for (qi, (((d, t), m), b)) in d_quads
+        .iter_mut()
+        .zip(t_quads)
+        .zip(m_quads)
+        .zip(b_quads)
+        .enumerate()
+    {
+        let tw = u32::from_le_bytes(*t);
+        let mw = u32::from_le_bytes(*m);
+        let bw = u32::from_le_bytes(*b);
+
+        let v_even = (tw & MASK).wrapping_add(mw & MASK).wrapping_add(bw & MASK);
+        let v_odd = ((tw >> 8) & MASK)
+            .wrapping_add((mw >> 8) & MASK)
+            .wrapping_add((bw >> 8) & MASK);
+
+        let c2 = v_even & 0xFFFF;
+        let c3 = v_odd & 0xFFFF;
+        let c4 = v_even >> 16;
+        let c5 = v_odd >> 16;
+
+        let out_x = 1 + qi * 4;
+        let o0 = emit::<SHARPEN>(p0 + p1 + c2, mid[out_x], strength_q8);
+        let o1 = emit::<SHARPEN>(p1 + c2 + c3, mid[out_x + 1], strength_q8);
+        let o2 = emit::<SHARPEN>(c2 + c3 + c4, mid[out_x + 2], strength_q8);
+        let o3 = emit::<SHARPEN>(c3 + c4 + c5, mid[out_x + 3], strength_q8);
+        *d = [o0, o1, o2, o3];
+
+        p0 = c4;
+        p1 = c5;
+    }
+
+    for x in bulk_in_end..width {
+        let c2 = col_sum(top[x], mid[x], bot[x]);
+        dst[x - 1] = emit::<SHARPEN>(p0 + p1 + c2, mid[x - 1], strength_q8);
+        p0 = p1;
+        p1 = c2;
+    }
+
+    dst[width - 1] = emit::<SHARPEN>(p0 + p1 + p1, mid[width - 1], strength_q8);
+}
+
+/// Separable 3×3 rounded integer box-blur row kernel on `R8` luma (`(sum_9 + 4) / 9`), using
+/// 32-bit SWAR column sums and division-free reciprocal multiply, zero heap, zero `unsafe`.
+pub fn box_blur_3x3_r8_row(top: &[u8], mid: &[u8], bot: &[u8], dst: &mut [u8], width: usize) {
+    filter_3x3_r8_row_impl::<false>(top, mid, bot, dst, width, 0);
+}
+
+/// Row-band helper: separable 3×3 integer box-blur on an `R8` luma frame (`width × height`) over
+/// output rows `y_range`, with clamped-edge border replication and exact N-core `y_range` split
+/// parity. `dst_band` covers only rows `y_range` (row `y` at `(y - y_range.start) * dst_stride`).
+#[allow(clippy::too_many_arguments)]
+pub fn box_blur_3x3_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    let last_y = height - 1;
+    for y in y_range {
+        let y_top = y.saturating_sub(1);
+        let y_bot = if y < last_y { y + 1 } else { last_y };
+        box_blur_3x3_r8_row(
+            &src[y_top * src_stride..],
+            &src[y * src_stride..],
+            &src[y_bot * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Fused 1-pass separable 3×3 unsharp-mask / sharpen row kernel on `R8` luma:
+/// `clamp(orig + round((orig - box3x3(orig)) * strength_q8 / 256), 0, 255)` (`strength_q8 == 256`
+/// is `1.0×` classic sharpen, `128` is `0.5×`, `512` is `2.0×`, `0` is identity).
+///
+/// Zero intermediate blur buffer, zero division, zero floats, zero `unsafe`.
+pub fn sharpen_3x3_r8_row(
+    top: &[u8],
+    mid: &[u8],
+    bot: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    strength_q8: u16,
+) {
+    filter_3x3_r8_row_impl::<true>(top, mid, bot, dst, width, strength_q8);
+}
+
+/// Row-band helper: fused 1-pass 3×3 unsharp-mask / sharpen on an `R8` luma frame (`width ×
+/// height`) over output rows `y_range`, with clamped-edge border replication and exact N-core
+/// `y_range` split parity. `dst_band` covers only rows `y_range` (row `y` at
+/// `(y - y_range.start) * dst_stride`).
+#[allow(clippy::too_many_arguments)]
+pub fn sharpen_3x3_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    strength_q8: u16,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    let last_y = height - 1;
+    for y in y_range {
+        let y_top = y.saturating_sub(1);
+        let y_bot = if y < last_y { y + 1 } else { last_y };
+        sharpen_3x3_r8_row(
+            &src[y_top * src_stride..],
+            &src[y * src_stride..],
+            &src[y_bot * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            strength_q8,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2475,5 +2702,113 @@ mod tests {
         GammaLut::SRGB.apply_r8_in_place_band(&mut seq, 64, 64, 8);
         composed.apply_r8_band(&src, 64, &mut fused, 64, 64, 0..8);
         assert_eq!(fused, seq);
+    }
+
+    #[test]
+    fn box_blur_and_sharpen_3x3_r8_match_oracle_borders_and_split_bands() {
+        // Exhaustive check of reciprocal division `div9_round_u8` across every possible 3x3 sum.
+        for s in 0..=2295u32 {
+            assert_eq!(
+                div9_round_u8(s),
+                ((s + 4) / 9) as u8,
+                "div9 mismatch at {s}"
+            );
+        }
+
+        for &(w, h) in &[
+            (0usize, 4usize),
+            (4, 0),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (5, 4),
+            (6, 5),
+            (7, 5),
+            (17, 13),
+            (65, 19),
+        ] {
+            let src_s = w + 5;
+            let dst_s = w + 7;
+            let mut src = vec![0xEEu8; src_s * h];
+            for y in 0..h {
+                for x in 0..w {
+                    src[y * src_s + x] = ((x * 41 + y * 67 + (x ^ y) * 13) & 0xFF) as u8;
+                }
+            }
+
+            let mut want_blur = vec![0xAAu8; dst_s * h];
+            let mut want_sharp = vec![0xBBu8; dst_s * h];
+            let strength = 384u16; // 1.5x
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = 0u32;
+                    for dy in -1isize..=1 {
+                        let sy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                        for dx in -1isize..=1 {
+                            let sx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                            sum += src[sy * src_s + sx] as u32;
+                        }
+                    }
+                    let blur = ((sum + 4) / 9) as u8;
+                    want_blur[y * dst_s + x] = blur;
+                    want_sharp[y * dst_s + x] =
+                        sharpen_pixel_q8(src[y * src_s + x], blur, strength);
+                }
+            }
+
+            let mut got_blur = vec![0xAAu8; dst_s * h];
+            let mut got_sharp = vec![0xBBu8; dst_s * h];
+            box_blur_3x3_r8_band(&src, src_s, w, h, &mut got_blur, dst_s, 0..h);
+            sharpen_3x3_r8_band(&src, src_s, w, h, &mut got_sharp, dst_s, strength, 0..h);
+            assert_eq!(got_blur, want_blur, "box_blur_3x3 {w}x{h}");
+            assert_eq!(got_sharp, want_sharp, "sharpen_3x3 {w}x{h}");
+
+            // strength_q8 == 0 is bit-exact identity on the active width.
+            let mut got_id = vec![0xCCu8; dst_s * h];
+            sharpen_3x3_r8_band(&src, src_s, w, h, &mut got_id, dst_s, 0, 0..h);
+            for y in 0..h {
+                assert_eq!(
+                    &got_id[y * dst_s..y * dst_s + w],
+                    &src[y * src_s..y * src_s + w]
+                );
+            }
+
+            // Flat constant image stays flat on both blur and sharpen (no border darkening).
+            if w > 0 && h > 0 {
+                let flat = vec![137u8; src_s * h];
+                let mut fb = vec![0u8; dst_s * h];
+                let mut fs = vec![0u8; dst_s * h];
+                box_blur_3x3_r8_band(&flat, src_s, w, h, &mut fb, dst_s, 0..h);
+                sharpen_3x3_r8_band(&flat, src_s, w, h, &mut fs, dst_s, 512, 0..h);
+                for y in 0..h {
+                    assert!(fb[y * dst_s..y * dst_s + w].iter().all(|&p| p == 137));
+                    assert!(fs[y * dst_s..y * dst_s + w].iter().all(|&p| p == 137));
+                }
+            }
+
+            // 3-way split band parity.
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = h / 2 + 1;
+                let mut sp_blur = vec![0xAAu8; dst_s * h];
+                let mut sp_sharp = vec![0xBBu8; dst_s * h];
+                {
+                    let (b0, rest) = sp_blur.split_at_mut(s1 * dst_s);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_s);
+                    box_blur_3x3_r8_band(&src, src_s, w, h, b0, dst_s, 0..s1);
+                    box_blur_3x3_r8_band(&src, src_s, w, h, b1, dst_s, s1..s2);
+                    box_blur_3x3_r8_band(&src, src_s, w, h, b2, dst_s, s2..h);
+                }
+                {
+                    let (b0, rest) = sp_sharp.split_at_mut(s1 * dst_s);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_s);
+                    sharpen_3x3_r8_band(&src, src_s, w, h, b0, dst_s, strength, 0..s1);
+                    sharpen_3x3_r8_band(&src, src_s, w, h, b1, dst_s, strength, s1..s2);
+                    sharpen_3x3_r8_band(&src, src_s, w, h, b2, dst_s, strength, s2..h);
+                }
+                assert_eq!(sp_blur, want_blur);
+                assert_eq!(sp_sharp, want_sharp);
+            }
+        }
     }
 }
