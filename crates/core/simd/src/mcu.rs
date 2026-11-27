@@ -1683,6 +1683,639 @@ pub fn blit_1bpp_glyph_rgb565(
     }
 }
 
+/// Cohen-Sutherland integer line clipping to `[0, fb_width - 1] × [0, fb_height - 1]`.
+/// Overflow-safe for all `i32` endpoints, zero floating point.
+fn clip_line_i32(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    fb_width: usize,
+    fb_height: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if fb_width == 0 || fb_height == 0 {
+        return None;
+    }
+    const LEFT: u8 = 1;
+    const RIGHT: u8 = 2;
+    const TOP: u8 = 4;
+    const BOTTOM: u8 = 8;
+
+    let x_max = fb_width as i64 - 1;
+    let y_max = fb_height as i64 - 1;
+
+    let outcode = |x: i64, y: i64| -> u8 {
+        let mut c = 0u8;
+        if x < 0 {
+            c |= LEFT;
+        } else if x > x_max {
+            c |= RIGHT;
+        }
+        if y < 0 {
+            c |= TOP;
+        } else if y > y_max {
+            c |= BOTTOM;
+        }
+        c
+    };
+
+    let mut ax = x0 as i64;
+    let mut ay = y0 as i64;
+    let mut bx = x1 as i64;
+    let mut by = y1 as i64;
+    let mut c0 = outcode(ax, ay);
+    let mut c1 = outcode(bx, by);
+
+    for _ in 0..8 {
+        if (c0 | c1) == 0 {
+            return Some((ax as usize, ay as usize, bx as usize, by as usize));
+        }
+        if (c0 & c1) != 0 {
+            return None;
+        }
+        let out = if c0 != 0 { c0 } else { c1 };
+        let dx = (bx - ax) as i128;
+        let dy = (by - ay) as i128;
+        let (nx, ny) = if (out & TOP) != 0 {
+            (ax + ((dx * (-ay as i128)) / dy) as i64, 0)
+        } else if (out & BOTTOM) != 0 {
+            (ax + ((dx * ((y_max - ay) as i128)) / dy) as i64, y_max)
+        } else if (out & RIGHT) != 0 {
+            (x_max, ay + ((dy * ((x_max - ax) as i128)) / dx) as i64)
+        } else {
+            (0, ay + ((dy * (-ax as i128)) / dx) as i64)
+        };
+        if out == c0 {
+            ax = nx;
+            ay = ny;
+            c0 = outcode(ax, ay);
+        } else {
+            bx = nx;
+            by = ny;
+            c1 = outcode(bx, by);
+        }
+    }
+    None
+}
+
+/// Pre-clipped integer Bresenham line in an `RGB565` framebuffer (`fb_width × fb_height`, stride
+/// `stride` bytes) with endian-agnostic wire pixel `color`.
+///
+/// Accepts signed `i32` endpoints (safe for partially off-screen overlays), delegates axis-aligned
+/// lines to [`draw_hline_rgb565`] / [`draw_vline_rgb565`], and runs a bounds-check-free inner loop
+/// on the clipped segment. Zero floats, zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_line_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 2],
+) {
+    let Some((cx0, cy0, cx1, cy1)) = clip_line_i32(x0, y0, x1, y1, fb_width, fb_height) else {
+        return;
+    };
+    if cy0 == cy1 {
+        let (lo, hi) = if cx0 <= cx1 { (cx0, cx1) } else { (cx1, cx0) };
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            lo,
+            cy0,
+            hi - lo + 1,
+            color,
+        );
+        return;
+    }
+    if cx0 == cx1 {
+        let (lo, hi) = if cy0 <= cy1 { (cy0, cy1) } else { (cy1, cy0) };
+        draw_vline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx0,
+            lo,
+            hi - lo + 1,
+            color,
+        );
+        return;
+    }
+
+    let dx = cx0.abs_diff(cx1) as i32;
+    let dy = -(cy0.abs_diff(cy1) as i32);
+    let sx: isize = if cx0 < cx1 { 1 } else { -1 };
+    let sy: isize = if cy0 < cy1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let mut x = cx0 as isize;
+    let mut y = cy0 as isize;
+    let tx = cx1 as isize;
+    let ty = cy1 as isize;
+
+    loop {
+        let off = (y as usize) * stride + (x as usize) * 2;
+        dst[off] = color[0];
+        dst[off + 1] = color[1];
+        if x == tx && y == ty {
+            break;
+        }
+        let e2 = err * 2;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
+/// Pre-clipped integer thick line (`thickness` pixels, optimized for `1..=5`, no-op for `0`) in an
+/// `RGB565` framebuffer. Uses [`fill_rect_rgb565`] for axis-aligned strokes and gap-free parallel
+/// pre-clipped Bresenham strokes perpendicular to the dominant axis for diagonals.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_thick_line_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: usize,
+    color: [u8; 2],
+) {
+    if thickness == 0 || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    if thickness == 1 {
+        draw_line_rgb565(dst, stride, fb_width, fb_height, x0, y0, x1, y1, color);
+        return;
+    }
+
+    let t = thickness.min(i32::MAX as usize) as i32;
+    let half_lo = -((t - 1) / 2);
+    let half_hi = t / 2;
+
+    if y0 == y1 {
+        let x_lo = (x0.min(x1) as i64).max(0);
+        let x_hi = (x0.max(x1) as i64).min(fb_width as i64 - 1);
+        let y_lo = (y0 as i64 + half_lo as i64).max(0);
+        let y_hi = (y0 as i64 + half_hi as i64).min(fb_height as i64 - 1);
+        if x_lo <= x_hi && y_lo <= y_hi {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x_lo as usize,
+                y_lo as usize,
+                (x_hi - x_lo + 1) as usize,
+                (y_hi - y_lo + 1) as usize,
+                color,
+            );
+        }
+        return;
+    }
+    if x0 == x1 {
+        let x_lo = (x0 as i64 + half_lo as i64).max(0);
+        let x_hi = (x0 as i64 + half_hi as i64).min(fb_width as i64 - 1);
+        let y_lo = (y0.min(y1) as i64).max(0);
+        let y_hi = (y0.max(y1) as i64).min(fb_height as i64 - 1);
+        if x_lo <= x_hi && y_lo <= y_hi {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x_lo as usize,
+                y_lo as usize,
+                (x_hi - x_lo + 1) as usize,
+                (y_hi - y_lo + 1) as usize,
+                color,
+            );
+        }
+        return;
+    }
+
+    let dx = (x1 as i64 - x0 as i64).unsigned_abs();
+    let dy = (y1 as i64 - y0 as i64).unsigned_abs();
+    if dx >= dy {
+        for off in half_lo..=half_hi {
+            draw_line_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x0,
+                y0.saturating_add(off),
+                x1,
+                y1.saturating_add(off),
+                color,
+            );
+        }
+    } else {
+        for off in half_lo..=half_hi {
+            draw_line_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x0.saturating_add(off),
+                y0,
+                x1.saturating_add(off),
+                y1,
+                color,
+            );
+        }
+    }
+}
+
+/// Draws a closed 4-corner quadrilateral outline (e.g., rotated fiducial/marker overlay) with
+/// stroke width `thickness` pixels, gracefully clipping off-screen corners.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_quad_outline_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    corners: [(i32, i32); 4],
+    thickness: usize,
+    color: [u8; 2],
+) {
+    for i in 0..4 {
+        let (x0, y0) = corners[i];
+        let (x1, y1) = corners[(i + 1) & 3];
+        draw_thick_line_rgb565(
+            dst, stride, fb_width, fb_height, x0, y0, x1, y1, thickness, color,
+        );
+    }
+}
+
+/// Draws a solid filled disc of radius `radius` centered at `(cx, cy)` (`dx² + dy² <= r²`) using
+/// pre-clipped horizontal 32-bit SWAR spans (zero pixel overdraw, zero floats, zero `unsafe`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_filled_disc_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    cx: i32,
+    cy: i32,
+    radius: usize,
+    color: [u8; 2],
+) {
+    if fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    let cx64 = cx as i64;
+    let cy64 = cy as i64;
+    let r64 = radius as i64;
+    let w_max = fb_width as i64 - 1;
+    let h_max = fb_height as i64 - 1;
+
+    if cx64 + r64 < 0 || cx64 - r64 > w_max || cy64 + r64 < 0 || cy64 - r64 > h_max {
+        return;
+    }
+
+    if radius == 0 {
+        let off = (cy64 as usize) * stride + (cx64 as usize) * 2;
+        dst[off] = color[0];
+        dst[off + 1] = color[1];
+        return;
+    }
+
+    let y_min = (cy64 - r64).max(0);
+    let y_max = (cy64 + r64).min(h_max);
+    let r2 = (radius as u64).saturating_mul(radius as u64);
+
+    for y in y_min..=y_max {
+        let dy = (y - cy64).unsigned_abs();
+        let dx_max = r2.saturating_sub(dy * dy).isqrt() as i64;
+        let x0 = (cx64 - dx_max).max(0);
+        let x1 = (cx64 + dx_max).min(w_max);
+        if x0 <= x1 {
+            let x0_u = x0 as usize;
+            let row_off = (y as usize) * stride;
+            fill_span_rgb565(
+                &mut dst[row_off + x0_u * 2..row_off + (x1 as usize + 1) * 2],
+                color,
+                (x0_u & 1) != 0,
+            );
+        }
+    }
+}
+
+/// Draws a framed horizontal HUD progress bar `(x, y, w, h)` with 1-pixel `border_color`,
+/// filled portion `fill_color` proportional to `value / max_value` (clamped to `0..=max_value`,
+/// empty when `max_value == 0`), and remaining interior `track_color`. Zero floats, zero overdraw,
+/// 32-bit SWAR fills.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_progress_bar_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    value: u32,
+    max_value: u32,
+    border_color: [u8; 2],
+    fill_color: [u8; 2],
+    track_color: [u8; 2],
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    draw_rect_outline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        1,
+        border_color,
+    );
+    if w <= 2 || h <= 2 {
+        return;
+    }
+    let inner_w = w - 2;
+    let inner_h = h - 2;
+    let fill_w = if max_value == 0 {
+        0
+    } else {
+        let clamped = value.min(max_value) as u64;
+        ((clamped * inner_w as u64) / max_value as u64) as usize
+    };
+    if fill_w > 0 {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x + 1,
+            y + 1,
+            fill_w,
+            inner_h,
+            fill_color,
+        );
+    }
+    let rem_w = inner_w - fill_w;
+    if rem_w > 0 {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x + 1 + fill_w,
+            y + 1,
+            rem_w,
+            inner_h,
+            track_color,
+        );
+    }
+}
+
+/// Sums 16 bytes across four 32-bit words (`w0..w3`, one 4-pixel word per row) into one rounded
+/// 4×4 box-averaged `R8` pixel `((sum + 8) >> 4)`.
+#[inline(always)]
+const fn box4_luma_one_u32(w0: u32, w1: u32, w2: u32, w3: u32) -> u8 {
+    const MASK: u32 = 0x00FF_00FF;
+    let s = (w0 & MASK)
+        .wrapping_add((w0 >> 8) & MASK)
+        .wrapping_add(w1 & MASK)
+        .wrapping_add((w1 >> 8) & MASK)
+        .wrapping_add(w2 & MASK)
+        .wrapping_add((w2 >> 8) & MASK)
+        .wrapping_add(w3 & MASK)
+        .wrapping_add((w3 >> 8) & MASK);
+    (((s & 0xFFFF) + (s >> 16) + 8) >> 4) as u8
+}
+
+/// Single-pass fused 4×4 box-average downscale (`R8` → quarter-res `R8`), 16 input pixels (four
+/// aligned 32-bit loads) per output pixel, zero intermediate buffer, zero `unsafe`.
+///
+/// `rows` holds four consecutive source rows of at least `4 * dst_width` bytes each; `dst` holds
+/// at least `dst_width` bytes. Bit-exact with `((sum_16_pixels + 8) >> 4)`.
+pub fn box4_luma_row(rows: [&[u8]; 4], dst: &mut [u8], dst_width: usize) {
+    let src_bytes = dst_width * 4;
+    let r0 = &rows[0][..src_bytes];
+    let r1 = &rows[1][..src_bytes];
+    let r2 = &rows[2][..src_bytes];
+    let r3 = &rows[3][..src_bytes];
+    let dst = &mut dst[..dst_width];
+
+    for ((((d, s0), s1), s2), s3) in dst
+        .iter_mut()
+        .zip(r0.as_chunks::<4>().0)
+        .zip(r1.as_chunks::<4>().0)
+        .zip(r2.as_chunks::<4>().0)
+        .zip(r3.as_chunks::<4>().0)
+    {
+        *d = box4_luma_one_u32(
+            u32::from_le_bytes(*s0),
+            u32::from_le_bytes(*s1),
+            u32::from_le_bytes(*s2),
+            u32::from_le_bytes(*s3),
+        );
+    }
+}
+
+/// Row-band helper: single-pass fused 4×4 box-average downscale (`R8` → quarter-res `R8`, e.g.
+/// `1920×1080 → 480×270` or `1280×720 → 320×180`) over quarter-res output rows `y_range`.
+///
+/// `dst_band` covers only rows `y_range` (row `y` written at `(y - y_range.start) * dst_stride`).
+pub fn box4_luma_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let base = (4 * y) * src_stride;
+        let rows = [
+            &src[base..],
+            &src[base + src_stride..],
+            &src[base + 2 * src_stride..],
+            &src[base + 3 * src_stride..],
+        ];
+        box4_luma_row(rows, &mut dst_band[(y - start) * dst_stride..], dst_width);
+    }
+}
+
+/// Exact channel-safe floor average `(a + b) >> 1` for two packed LE `RGB565` pixels in `u32`
+/// (`0xF7DE_F7DE` masks out R/G/B LSBs before shifting so channels never bleed).
+#[inline(always)]
+const fn avg2_floor_rgb565_u32(a: u32, b: u32) -> u32 {
+    const MASK_NO_LSB: u32 = 0xF7DE_F7DE;
+    (a & b).wrapping_add(((a ^ b) & MASK_NO_LSB) >> 1)
+}
+
+/// Exact channel-safe rounded average `(a + b + 1) >> 1` for two packed LE `RGB565` pixels in
+/// `u32` (never borrows across channels; paired with [`avg2_floor_rgb565_u32`] for unbiased 2×2
+/// downscaling).
+#[inline(always)]
+const fn avg2_ceil_rgb565_u32(a: u32, b: u32) -> u32 {
+    const MASK_NO_LSB: u32 = 0xF7DE_F7DE;
+    (a | b).wrapping_sub(((a ^ b) & MASK_NO_LSB) >> 1)
+}
+
+#[inline(always)]
+const fn box2_rgb565_one(t0: u16, t1: u16, b0: u16, b1: u16) -> u16 {
+    let v0 = avg2_floor_rgb565_u32(t0 as u32, b0 as u32);
+    let v1 = avg2_floor_rgb565_u32(t1 as u32, b1 as u32);
+    avg2_ceil_rgb565_u32(v0, v1) as u16
+}
+
+fn box2_rgb565_row_impl<const BIG_ENDIAN: bool>(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    dst_width: usize,
+) {
+    let top = &top[..dst_width * 4];
+    let bottom = &bottom[..dst_width * 4];
+    let dst = &mut dst[..dst_width * 2];
+
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
+    let (top_octs, top_tail) = top.as_chunks::<8>();
+    let (bot_octs, bot_tail) = bottom.as_chunks::<8>();
+
+    for ((d, t), b) in dst_pairs.iter_mut().zip(top_octs).zip(bot_octs) {
+        let tc = t.as_chunks::<4>().0;
+        let bc = b.as_chunks::<4>().0;
+        let (t0, t1, b0, b1) = if BIG_ENDIAN {
+            (
+                swap_u16_pair(u32::from_le_bytes(tc[0])),
+                swap_u16_pair(u32::from_le_bytes(tc[1])),
+                swap_u16_pair(u32::from_le_bytes(bc[0])),
+                swap_u16_pair(u32::from_le_bytes(bc[1])),
+            )
+        } else {
+            (
+                u32::from_le_bytes(tc[0]),
+                u32::from_le_bytes(tc[1]),
+                u32::from_le_bytes(bc[0]),
+                u32::from_le_bytes(bc[1]),
+            )
+        };
+        let v01 = avg2_floor_rgb565_u32(t0, b0);
+        let v23 = avg2_floor_rgb565_u32(t1, b1);
+        let evens = (v01 & 0xFFFF) | (v23 << 16);
+        let odds = (v01 >> 16) | (v23 & 0xFFFF_0000);
+        let out_le = avg2_ceil_rgb565_u32(evens, odds);
+        let packed = if BIG_ENDIAN {
+            swap_u16_pair(out_le)
+        } else {
+            out_le
+        };
+        *d = packed.to_le_bytes();
+    }
+
+    if !dst_tail.is_empty() {
+        let tc = top_tail.as_chunks::<2>().0;
+        let bc = bot_tail.as_chunks::<2>().0;
+        let px = if BIG_ENDIAN {
+            box2_rgb565_one(
+                u16::from_be_bytes(tc[0]),
+                u16::from_be_bytes(tc[1]),
+                u16::from_be_bytes(bc[0]),
+                u16::from_be_bytes(bc[1]),
+            )
+            .to_be_bytes()
+        } else {
+            box2_rgb565_one(
+                u16::from_le_bytes(tc[0]),
+                u16::from_le_bytes(tc[1]),
+                u16::from_le_bytes(bc[0]),
+                u16::from_le_bytes(bc[1]),
+            )
+            .to_le_bytes()
+        };
+        dst_tail[0] = px[0];
+        dst_tail[1] = px[1];
+    }
+}
+
+/// 2×2 SWAR `RGB565` little-endian (`FourCc::RGBP`) average downscale using masked bit-parallel
+/// channel averaging (zero unpack-to-u8 overhead, 2 output pixels per 32-bit SWAR iteration,
+/// zero `unsafe`).
+///
+/// Per channel (`R5`, `G6`, `B5`), computes `(((t0 + b0) >> 1) + ((t1 + b1) >> 1) + 1) >> 1`
+/// (unbiased, lossless on uniform colors). `top` and `bottom` hold at least `dst_width * 4` bytes;
+/// `dst` at least `dst_width * 2` bytes.
+pub fn box2_rgb565_le_row(top: &[u8], bottom: &[u8], dst: &mut [u8], dst_width: usize) {
+    box2_rgb565_row_impl::<false>(top, bottom, dst, dst_width);
+}
+
+/// 2×2 SWAR `RGB565` big-endian (`FourCc::RGBR`, SPI LCD wire order) average downscale using
+/// masked bit-parallel channel averaging (2 output pixels per 32-bit SWAR iteration, zero `unsafe`).
+pub fn box2_rgb565_be_row(top: &[u8], bottom: &[u8], dst: &mut [u8], dst_width: usize) {
+    box2_rgb565_row_impl::<true>(top, bottom, dst, dst_width);
+}
+
+/// Row-band helper: 2×2 SWAR `RGB565` LE (`FourCc::RGBP`) average downscale over half-res output
+/// rows `y_range`. `dst_band` covers only rows `y_range` (`dst_stride >= dst_width * 2`).
+pub fn box2_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride..];
+        let bot = &src[(2 * y + 1) * src_stride..];
+        box2_rgb565_le_row(
+            top,
+            bot,
+            &mut dst_band[(y - start) * dst_stride..],
+            dst_width,
+        );
+    }
+}
+
+/// Row-band helper: 2×2 SWAR `RGB565` BE (`FourCc::RGBR`) average downscale over half-res output
+/// rows `y_range`. `dst_band` covers only rows `y_range` (`dst_stride >= dst_width * 2`).
+pub fn box2_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride..];
+        let bot = &src[(2 * y + 1) * src_stride..];
+        box2_rgb565_be_row(
+            top,
+            bot,
+            &mut dst_band[(y - start) * dst_stride..],
+            dst_width,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2239,6 +2872,266 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn draw_line_thick_line_quad_disc_and_progress_bar_match_oracle() {
+        let fg = rgb565_le(0, 252, 0);
+        let border = rgb565_be(248, 252, 248);
+        let track = rgb565_be(32, 32, 32);
+        let (fb_w, fb_h, stride) = (41usize, 33usize, 88usize);
+
+        // 1. draw_line_rgb565: endpoints, symmetry, axis-aligned, and extreme off-screen clipping.
+        let mut fb = vec![0x00; stride * fb_h];
+        // Completely off-screen lines -> no pixels touched.
+        draw_line_rgb565(&mut fb, stride, fb_w, fb_h, -50, -10, -1, 100, fg);
+        draw_line_rgb565(&mut fb, stride, fb_w, fb_h, 0, -5, 100, -5, fg);
+        draw_line_rgb565(
+            &mut fb,
+            stride,
+            fb_w,
+            fb_h,
+            i32::MIN / 2,
+            -100,
+            i32::MAX / 2,
+            -50,
+            fg,
+        );
+        assert!(fb.iter().all(|&b| b == 0));
+
+        // Diagonal clipped from negative coordinates through framebuffer center.
+        draw_line_rgb565(&mut fb, stride, fb_w, fb_h, -10, -10, 60, 60, fg);
+        for i in 0..fb_h {
+            assert_eq!(&fb[i * stride + i * 2..i * stride + i * 2 + 2], &fg);
+        }
+
+        // All 8 octants + thick lines (1..=5) never panic and touch both endpoints.
+        for t in 0usize..=5 {
+            let mut buf = vec![0u8; stride * fb_h];
+            for &(x0, y0, x1, y1) in &[
+                (2, 2, 38, 12),
+                (38, 12, 2, 2),
+                (5, 3, 14, 30),
+                (14, 30, 5, 3),
+                (4, 16, 36, 16),
+                (20, 4, 20, 29),
+                (-8, 10, 48, 22),
+            ] {
+                draw_thick_line_rgb565(&mut buf, stride, fb_w, fb_h, x0, y0, x1, y1, t, fg);
+            }
+            if t == 0 {
+                assert!(buf.iter().all(|&b| b == 0));
+            } else {
+                // Both endpoints of interior diagonal (2,2)-(38,12) are drawn.
+                assert_eq!(&buf[2 * stride + 2 * 2..2 * stride + 2 * 2 + 2], &fg);
+                assert_eq!(&buf[12 * stride + 38 * 2..12 * stride + 38 * 2 + 2], &fg);
+            }
+        }
+
+        // 2. draw_quad_outline_rgb565: rotated diamond partially off-screen.
+        let mut qbuf = vec![0u8; stride * fb_h];
+        let corners = [(20, -4), (44, 16), (20, 36), (-4, 16)];
+        draw_quad_outline_rgb565(&mut qbuf, stride, fb_w, fb_h, corners, 2, fg);
+        assert!(qbuf.iter().any(|&b| b != 0));
+        // Center of diamond must remain untouched.
+        assert_eq!(
+            &qbuf[16 * stride + 20 * 2..16 * stride + 20 * 2 + 2],
+            &[0, 0]
+        );
+
+        // 3. draw_filled_disc_rgb565: exact dx^2 + dy^2 <= r^2 oracle (interior & clipped).
+        for &(cx, cy, r) in &[
+            (20i32, 16i32, 0usize),
+            (20, 16, 1),
+            (19, 15, 7),
+            (2, 2, 6),
+            (40, 32, 5),
+            (-10, -10, 3),
+        ] {
+            let mut got = vec![0x55; stride * fb_h];
+            let mut want = got.clone();
+            draw_filled_disc_rgb565(&mut got, stride, fb_w, fb_h, cx, cy, r, fg);
+            let r2 = (r as i64) * (r as i64);
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let dx = x as i64 - cx as i64;
+                    let dy = y as i64 - cy as i64;
+                    if dx * dx + dy * dy <= r2 {
+                        want[y * stride + x * 2] = fg[0];
+                        want[y * stride + x * 2 + 1] = fg[1];
+                    }
+                }
+            }
+            assert_eq!(got, want, "disc ({cx},{cy}) r={r}");
+        }
+
+        // 4. draw_progress_bar_rgb565: 0%, 50%, 100%, >100% clamp, max=0.
+        for &(val, max_v, want_fill_w) in &[
+            (0u32, 100u32, 0usize),
+            (50, 100, 10),
+            (100, 100, 20),
+            (250, 100, 20),
+            (10, 0, 0),
+        ] {
+            let mut got = vec![0x11; stride * fb_h];
+            draw_progress_bar_rgb565(
+                &mut got, stride, fb_w, fb_h, 5, 6, 22, 8, val, max_v, border, fg, track,
+            );
+            for y in 6..14 {
+                for x in 5..27 {
+                    let px = &got[y * stride + x * 2..y * stride + x * 2 + 2];
+                    if y == 6 || y == 13 || x == 5 || x == 26 {
+                        assert_eq!(px, &border, "border ({x},{y})");
+                    } else if x < 6 + want_fill_w {
+                        assert_eq!(px, &fg, "fill ({x},{y}) val={val}");
+                    } else {
+                        assert_eq!(px, &track, "track ({x},{y}) val={val}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn box4_luma_row_and_split_band_match_naive_oracle() {
+        for dst_w in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 65] {
+            let src_w = dst_w * 4;
+            let rows_v: [std::vec::Vec<u8>; 4] = core::array::from_fn(|r| {
+                (0..src_w)
+                    .map(|x| ((r * 71 + x * 37 + 13) & 0xFF) as u8)
+                    .collect()
+            });
+            let want: std::vec::Vec<u8> = (0..dst_w)
+                .map(|x| {
+                    let mut s = 0u32;
+                    for row in &rows_v {
+                        for dx in 0..4 {
+                            s += row[x * 4 + dx] as u32;
+                        }
+                    }
+                    ((s + 8) >> 4) as u8
+                })
+                .collect();
+            let mut got = vec![0xCC; dst_w];
+            box4_luma_row(
+                [&rows_v[0], &rows_v[1], &rows_v[2], &rows_v[3]],
+                &mut got,
+                dst_w,
+            );
+            assert_eq!(got, want, "box4_luma_row dst_w={dst_w}");
+        }
+
+        // Rounding extremes: 0, 7 -> 0, 8 -> 1, 255 -> 255.
+        let r0 = [0, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0, 255, 255, 255, 255];
+        let r1 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255];
+        let mut got = [0u8; 4];
+        box4_luma_row([&r0, &r1, &r1, &r1], &mut got, 4);
+        assert_eq!(got, [0, 0, 1, 255]);
+
+        // Multi-band split_at_mut parity with padded strides.
+        let (dst_w, dst_h) = (19usize, 11usize);
+        let (src_w, src_h) = (dst_w * 4, dst_h * 4);
+        let src_stride = src_w + 9;
+        let dst_stride = dst_w + 5;
+        let mut src = vec![0xAA; src_stride * src_h];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                src[y * src_stride + x] = ((y * 29 + x * 43 + 7) & 0xFF) as u8;
+            }
+        }
+        let mut full = vec![0xDD; dst_stride * dst_h];
+        box4_luma_band(&src, src_stride, &mut full, dst_stride, dst_w, 0..dst_h);
+
+        let mut split = vec![0xDD; dst_stride * dst_h];
+        let (b0, rest) = split.split_at_mut(3 * dst_stride);
+        let (b1, b2) = rest.split_at_mut(4 * dst_stride);
+        box4_luma_band(&src, src_stride, b0, dst_stride, dst_w, 0..3);
+        box4_luma_band(&src, src_stride, b1, dst_stride, dst_w, 3..7);
+        box4_luma_band(&src, src_stride, b2, dst_stride, dst_w, 7..dst_h);
+        assert_eq!(split, full);
+    }
+
+    #[test]
+    fn box2_rgb565_le_and_be_match_per_channel_oracle_and_split_bands() {
+        fn oracle_px(t0: u16, t1: u16, b0: u16, b1: u16) -> u16 {
+            let avg_ch = |shift: u32, mask: u16| -> u16 {
+                let v0 = (((t0 >> shift) & mask) + ((b0 >> shift) & mask)) >> 1;
+                let v1 = (((t1 >> shift) & mask) + ((b1 >> shift) & mask)) >> 1;
+                ((v0 + v1 + 1) >> 1) << shift
+            };
+            avg_ch(11, 0x1F) | avg_ch(5, 0x3F) | avg_ch(0, 0x1F)
+        }
+
+        // Channel-isolation & lossless uniform-color spot checks (no carry/borrow between R/G/B).
+        for &c in &[0x0000u16, 0xF800, 0x07E0, 0x001F, 0xFFFF, 0xA55A, 0x5AA5] {
+            assert_eq!(box2_rgb565_one(c, c, c, c), c);
+            assert_eq!(box2_rgb565_one(c, 0, 0, c), oracle_px(c, 0, 0, c));
+            assert_eq!(box2_rgb565_one(c, 0xFFFF, 0, c), oracle_px(c, 0xFFFF, 0, c));
+        }
+
+        for dst_w in [0usize, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 65] {
+            let top_u16: std::vec::Vec<u16> = (0..dst_w * 2)
+                .map(|i| ((i * 2579 + 131) & 0xFFFF) as u16)
+                .collect();
+            let bot_u16: std::vec::Vec<u16> = (0..dst_w * 2)
+                .map(|i| ((i * 4093 + 911) & 0xFFFF) as u16)
+                .collect();
+            let mut top_le = std::vec::Vec::with_capacity(dst_w * 4);
+            let mut bot_le = std::vec::Vec::with_capacity(dst_w * 4);
+            let mut top_be = std::vec::Vec::with_capacity(dst_w * 4);
+            let mut bot_be = std::vec::Vec::with_capacity(dst_w * 4);
+            for (&t, &b) in top_u16.iter().zip(&bot_u16) {
+                top_le.extend_from_slice(&t.to_le_bytes());
+                bot_le.extend_from_slice(&b.to_le_bytes());
+                top_be.extend_from_slice(&t.to_be_bytes());
+                bot_be.extend_from_slice(&b.to_be_bytes());
+            }
+            let mut want_le = std::vec::Vec::with_capacity(dst_w * 2);
+            let mut want_be = std::vec::Vec::with_capacity(dst_w * 2);
+            for x in 0..dst_w {
+                let px = oracle_px(
+                    top_u16[2 * x],
+                    top_u16[2 * x + 1],
+                    bot_u16[2 * x],
+                    bot_u16[2 * x + 1],
+                );
+                want_le.extend_from_slice(&px.to_le_bytes());
+                want_be.extend_from_slice(&px.to_be_bytes());
+            }
+
+            let mut got_le = vec![0xEE; dst_w * 2];
+            let mut got_be = vec![0xEE; dst_w * 2];
+            box2_rgb565_le_row(&top_le, &bot_le, &mut got_le, dst_w);
+            box2_rgb565_be_row(&top_be, &bot_be, &mut got_be, dst_w);
+            assert_eq!(got_le, want_le, "box2_rgb565_le_row dst_w={dst_w}");
+            assert_eq!(got_be, want_be, "box2_rgb565_be_row dst_w={dst_w}");
+        }
+
+        // Band split parity with padded strides.
+        let (dst_w, dst_h) = (17usize, 13usize);
+        let src_stride = dst_w * 4 + 6;
+        let dst_stride = dst_w * 2 + 4;
+        let src: std::vec::Vec<u8> = (0..src_stride * (dst_h * 2))
+            .map(|i| ((i * 53 + 17) & 0xFF) as u8)
+            .collect();
+
+        for is_be in [false, true] {
+            let f = if is_be {
+                box2_rgb565_be_band
+            } else {
+                box2_rgb565_le_band
+            };
+            let mut full = vec![0xCC; dst_stride * dst_h];
+            f(&src, src_stride, &mut full, dst_stride, dst_w, 0..dst_h);
+
+            let mut split = vec![0xCC; dst_stride * dst_h];
+            let (b0, rest) = split.split_at_mut(4 * dst_stride);
+            let (b1, b2) = rest.split_at_mut(5 * dst_stride);
+            f(&src, src_stride, b0, dst_stride, dst_w, 0..4);
+            f(&src, src_stride, b1, dst_stride, dst_w, 4..9);
+            f(&src, src_stride, b2, dst_stride, dst_w, 9..dst_h);
+            assert_eq!(split, full, "box2_rgb565 band be={is_be}");
         }
     }
 }
