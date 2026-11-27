@@ -454,6 +454,150 @@ pub fn bayer8_quad_luma_band(
     box2_downscale_band(src, src_stride, dst_band, dst_stride, dst_width, y_range);
 }
 
+/// Sums the 4 bytes of a little-endian `u32` word via 16-bit lane SWAR (`0..=1020`).
+#[inline(always)]
+const fn sum4_u8_in_u32(w: u32) -> u32 {
+    let s = (w & 0x00FF_00FF) + ((w >> 8) & 0x00FF_00FF);
+    (s & 0xFFFF) + (s >> 16)
+}
+
+/// Fused 4×4 RAW8 Bayer → 1 quarter-res `R8` luminance pixel `(sum_16 + 8) >> 4`.
+///
+/// Every 4×4 Bayer block contains exactly `4 R + 8 G + 4 B` pixels regardless of CFA order
+/// (`RGGB`, `BGGR`, `GRBG`, `GBRG`), so `(sum_16 + 8) >> 4` yields exact pattern-invariant
+/// `0.25·R + 0.50·G + 0.25·B` coarse luminance with zero intermediate half-res buffer.
+#[inline(always)]
+const fn bayer8_quarter_one_u32(w0: u32, w1: u32, w2: u32, w3: u32) -> u8 {
+    const MASK: u32 = 0x00FF_00FF;
+    let even = (w0 & MASK) + (w1 & MASK) + (w2 & MASK) + (w3 & MASK);
+    let odd = ((w0 >> 8) & MASK) + ((w1 >> 8) & MASK) + ((w2 >> 8) & MASK) + ((w3 >> 8) & MASK);
+    let pair = even + odd;
+    let sum16 = (pair & 0xFFFF) + (pair >> 16);
+    ((sum16 + 8) >> 4) as u8
+}
+
+/// Direct 2×2 RAW8 Bayer → half-res `R8` luminance row kernel (`(R + G1 + G2 + B + 2) >> 2`,
+/// pattern-invariant across `RGGB`/`BGGR`/`GRBG`/`GBRG`, 4 output pixels per 32-bit SWAR step).
+#[inline(always)]
+pub fn bayer8_to_r8_half_row(top: &[u8], bottom: &[u8], dst: &mut [u8], dst_width: usize) {
+    bayer8_quad_luma_row(top, bottom, dst, dst_width);
+}
+
+/// Row-band helper: direct 2×2 RAW8 Bayer → half-res `R8` luminance downscaler over half-res
+/// output rows `y_range` (CFA-invariant across `RGGB`/`BGGR`/`GRBG`/`GBRG`, exact N-core band
+/// parity, zero RGB565 demosaic, zero floats, zero allocation, zero `unsafe`).
+#[inline(always)]
+pub fn bayer8_to_r8_half_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    bayer8_quad_luma_band(src, src_stride, dst_band, dst_stride, dst_width, y_range);
+}
+
+/// Direct fused 1-pass 4×4 RAW8 Bayer → quarter-res `R8` luminance row kernel (`(sum_16 + 8) >> 4`,
+/// exact `0.25·R + 0.50·G + 0.25·B` across `RGGB`/`BGGR`/`GRBG`/`GBRG`, 4 output pixels = 64 raw
+/// pixels per 32-bit SWAR step, zero intermediate buffer, zero floats, zero `unsafe`).
+///
+/// Each of the 4 input rows must hold at least `dst_width * 4` bytes; `dst` at least `dst_width`.
+pub fn bayer8_to_r8_quarter_row(rows: [&[u8]; 4], dst: &mut [u8], dst_width: usize) {
+    if dst_width == 0 {
+        return;
+    }
+    let src_bytes = dst_width * 4;
+    let r0 = &rows[0][..src_bytes];
+    let r1 = &rows[1][..src_bytes];
+    let r2 = &rows[2][..src_bytes];
+    let r3 = &rows[3][..src_bytes];
+    let dst = &mut dst[..dst_width];
+
+    // Bulk 4 output pixels (16 input bytes per row = 64 raw bytes -> one 32-bit output store).
+    let (r0_q, r0_t) = r0.as_chunks::<16>();
+    let (r1_q, r1_t) = r1.as_chunks::<16>();
+    let (r2_q, r2_t) = r2.as_chunks::<16>();
+    let (r3_q, r3_t) = r3.as_chunks::<16>();
+    let (dst_q, dst_t) = dst.as_chunks_mut::<4>();
+
+    for ((((d4, s0), s1), s2), s3) in dst_q.iter_mut().zip(r0_q).zip(r1_q).zip(r2_q).zip(r3_q) {
+        let c0 = s0.as_chunks::<4>().0;
+        let c1 = s1.as_chunks::<4>().0;
+        let c2 = s2.as_chunks::<4>().0;
+        let c3 = s3.as_chunks::<4>().0;
+        let p0 = bayer8_quarter_one_u32(
+            u32::from_le_bytes(c0[0]),
+            u32::from_le_bytes(c1[0]),
+            u32::from_le_bytes(c2[0]),
+            u32::from_le_bytes(c3[0]),
+        );
+        let p1 = bayer8_quarter_one_u32(
+            u32::from_le_bytes(c0[1]),
+            u32::from_le_bytes(c1[1]),
+            u32::from_le_bytes(c2[1]),
+            u32::from_le_bytes(c3[1]),
+        );
+        let p2 = bayer8_quarter_one_u32(
+            u32::from_le_bytes(c0[2]),
+            u32::from_le_bytes(c1[2]),
+            u32::from_le_bytes(c2[2]),
+            u32::from_le_bytes(c3[2]),
+        );
+        let p3 = bayer8_quarter_one_u32(
+            u32::from_le_bytes(c0[3]),
+            u32::from_le_bytes(c1[3]),
+            u32::from_le_bytes(c2[3]),
+            u32::from_le_bytes(c3[3]),
+        );
+        *d4 = [p0, p1, p2, p3];
+    }
+
+    for ((((d, s0), s1), s2), s3) in dst_t
+        .iter_mut()
+        .zip(r0_t.as_chunks::<4>().0)
+        .zip(r1_t.as_chunks::<4>().0)
+        .zip(r2_t.as_chunks::<4>().0)
+        .zip(r3_t.as_chunks::<4>().0)
+    {
+        let sum = sum4_u8_in_u32(u32::from_le_bytes(*s0))
+            + sum4_u8_in_u32(u32::from_le_bytes(*s1))
+            + sum4_u8_in_u32(u32::from_le_bytes(*s2))
+            + sum4_u8_in_u32(u32::from_le_bytes(*s3));
+        *d = ((sum + 8) >> 4) as u8;
+    }
+}
+
+/// Row-band helper: direct fused 4×4 RAW8 Bayer → quarter-res `R8` luminance downscaler over
+/// quarter-res output rows `y_range` (e.g. `1280×720 → 320×180` or `640×480 → 160×120` coarse
+/// vision pyramid directly from raw CSI frames without RGB565 demosaic).
+///
+/// Exact N-core band split parity, CFA-invariant across `RGGB`/`BGGR`/`GRBG`/`GBRG`, zero
+/// floats, zero allocation, zero `unsafe`.
+pub fn bayer8_to_r8_quarter_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    if dst_width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        let base = (4 * y) * src_stride;
+        let rows = [
+            &src[base..],
+            &src[base + src_stride..],
+            &src[base + 2 * src_stride..],
+            &src[base + 3 * src_stride..],
+        ];
+        bayer8_to_r8_quarter_row(rows, &mut dst_band[(y - start) * dst_stride..], dst_width);
+    }
+}
+
 /// Row-band helper: fused 2×2 RAW8 Bayer → half-res little-endian RGB565 (`FourCc::RGBP`) over
 /// output rows `y_range`. `dst_band` covers only `y_range` (`dst_stride >= dst_width * 2`).
 pub fn bayer8_quad_rgb565_le_band(
@@ -4794,6 +4938,78 @@ mod tests {
                         "crop BE mismatch {pattern:?} roi=({cx},{cy},{rw},{rh}) ry={ry}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bayer8_to_r8_half_and_quarter_match_oracle_and_splits() {
+        for q_w in [1usize, 2, 3, 4, 5, 7, 9] {
+            for q_h in [1usize, 2, 3, 5] {
+                let raw_w = q_w * 4;
+                let raw_h = q_h * 4;
+                let half_w = q_w * 2;
+                let half_h = q_h * 2;
+                let raw_s = raw_w + 5;
+                let half_s = half_w + 3;
+                let q_s = q_w + 4;
+
+                let mut raw = vec![0u8; raw_s * raw_h];
+                for y in 0..raw_h {
+                    for x in 0..raw_w {
+                        raw[y * raw_s + x] = ((x * 37 + y * 59 + (x ^ y) * 13) & 255) as u8;
+                    }
+                }
+
+                // Half-res oracle: (t0 + t1 + b0 + b1 + 2) >> 2
+                let mut oracle_h = vec![0x99u8; half_s * half_h];
+                for y in 0..half_h {
+                    for x in 0..half_w {
+                        let s = raw[(2 * y) * raw_s + 2 * x] as u32
+                            + raw[(2 * y) * raw_s + 2 * x + 1] as u32
+                            + raw[(2 * y + 1) * raw_s + 2 * x] as u32
+                            + raw[(2 * y + 1) * raw_s + 2 * x + 1] as u32;
+                        oracle_h[y * half_s + x] = ((s + 2) >> 2) as u8;
+                    }
+                }
+                let mut got_h = vec![0x99u8; half_s * half_h];
+                let mut split_h = vec![0x99u8; half_s * half_h];
+                bayer8_to_r8_half_band(&raw, raw_s, &mut got_h, half_s, half_w, 0..half_h);
+                let mh = half_h / 2;
+                for r in [0..mh, mh..half_h] {
+                    if !r.is_empty() {
+                        let off = r.start * half_s;
+                        bayer8_to_r8_half_band(&raw, raw_s, &mut split_h[off..], half_s, half_w, r);
+                    }
+                }
+                assert_eq!(got_h, oracle_h, "half mismatch {raw_w}x{raw_h}");
+                assert_eq!(got_h, split_h, "half split mismatch {raw_w}x{raw_h}");
+
+                // Quarter-res oracle: exact 4x4 (sum_16 + 8) >> 4
+                let mut oracle_q = vec![0x77u8; q_s * q_h];
+                for y in 0..q_h {
+                    for x in 0..q_w {
+                        let mut s = 0u32;
+                        for dy in 0..4 {
+                            for dx in 0..4 {
+                                s += raw[(4 * y + dy) * raw_s + (4 * x + dx)] as u32;
+                            }
+                        }
+                        oracle_q[y * q_s + x] = ((s + 8) >> 4) as u8;
+                    }
+                }
+                let mut got_q = vec![0x77u8; q_s * q_h];
+                let mut split_q = vec![0x77u8; q_s * q_h];
+                bayer8_to_r8_quarter_band(&raw, raw_s, &mut got_q, q_s, q_w, 0..q_h);
+                let mq = q_h / 2;
+                for r in [0..mq, mq..q_h] {
+                    if !r.is_empty() {
+                        let off = r.start * q_s;
+                        bayer8_to_r8_quarter_band(&raw, raw_s, &mut split_q[off..], q_s, q_w, r);
+                    }
+                }
+                assert_eq!(got_q, oracle_q, "quarter mismatch {raw_w}x{raw_h}");
+                assert_eq!(got_q, split_q, "quarter split mismatch {raw_w}x{raw_h}");
             }
         }
     }

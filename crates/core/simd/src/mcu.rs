@@ -10459,6 +10459,190 @@ pub fn r8_to_mono1_dither(
     r8_to_mono1_dither_page_band(src, src_stride, width, height, dst, dst_stride, 0..pages);
 }
 
+/// Bin resolution for [`draw_histogram_rgb565`] and [`Rgb565Canvas::draw_histogram_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistogramBins {
+    /// 16 coarse luma bins (`16` gray levels per bar — compact HUDs).
+    Bins16,
+    /// 32 medium luma bins (`8` gray levels per bar — balanced AE/Otsu monitor).
+    Bins32,
+    /// 64 fine luma bins (`4` gray levels per bar — high-detail distribution).
+    Bins64,
+}
+
+impl HistogramBins {
+    #[inline(always)]
+    pub const fn count(self) -> usize {
+        match self {
+            Self::Bins16 => 16,
+            Self::Bins32 => 32,
+            Self::Bins64 => 64,
+        }
+    }
+}
+
+/// Styling options for [`draw_histogram_rgb565`] and [`Rgb565Canvas::draw_histogram_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistogramStyle {
+    /// Downsampled bin count (`16`, `32`, or `64`).
+    pub bins: HistogramBins,
+    /// Background fill behind the histogram plot (`RGB565` in framebuffer byte order).
+    pub bg: [u8; 2],
+    /// Optional 1-pixel outer border (`None` = borderless).
+    pub border: Option<[u8; 2]>,
+    /// Histogram bar fill color (below `marker` when `high_fg` is set).
+    pub bar_fg: [u8; 2],
+    /// Optional distinct bar fill color for bins at/above `marker.0` (e.g. Otsu foreground class).
+    pub high_fg: Option<[u8; 2]>,
+    /// Optional 1-pixel vertical threshold marker `(luma_0_to_255, color)` — pairs directly with
+    /// [`crate::isp::r8_otsu_threshold`].
+    pub marker: Option<(u8, [u8; 2])>,
+    /// Horizontal gap between bars in pixels (`0` = solid filled distribution, `1` = separated).
+    pub bar_gap: usize,
+    /// Optional 1-pixel horizontal baseline at the bottom of the plot (`None` = omit).
+    pub baseline: Option<[u8; 2]>,
+}
+
+impl HistogramStyle {
+    /// Clean high-contrast dark instrument default palette for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order, bins: HistogramBins) -> Self {
+        Self {
+            bins,
+            bg: order.rgb(12, 16, 24),
+            border: Some(order.rgb(64, 78, 98)),
+            bar_fg: order.rgb(72, 188, 248),
+            high_fg: None,
+            marker: None,
+            bar_gap: 0,
+            baseline: Some(order.rgb(96, 112, 132)),
+        }
+    }
+}
+
+/// Renders a compact 16-, 32-, or 64-bin luminance distribution histogram directly from a 256-bin
+/// `R8` histogram (`&[u32; 256]`) into an `RGB565` framebuffer using zero heap allocation (stack
+/// `[u32; 64]` reduction) and fast 32-bit SWAR rectangle fills.
+///
+/// Supports an optional vertical Otsu/AE threshold marker (`style.marker`) and split-class bar
+/// coloring (`style.high_fg`). Pure `#![no_std]`, zero floats, zero 64-bit division, zero
+/// `unsafe`, endianness-agnostic, clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_histogram_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    bins_256: &[u32; 256],
+    style: HistogramStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+
+    // 1. Background & optional 1-pixel frame border.
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, style.bg);
+    if let Some(bcol) = style.border {
+        draw_rect_outline_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, 1, bcol);
+    }
+
+    let pad = usize::from(style.border.is_some());
+    let inner_x = x + pad;
+    let inner_y = y + pad;
+    let inner_w = ww.saturating_sub(pad * 2);
+    let inner_h = wh.saturating_sub(pad * 2);
+    if inner_w == 0 || inner_h == 0 {
+        return;
+    }
+
+    if let Some(base_col) = style.baseline {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            inner_x,
+            inner_y + inner_h - 1,
+            inner_w,
+            1,
+            base_col,
+        );
+    }
+    let plot_h = inner_h.saturating_sub(usize::from(style.baseline.is_some()));
+    if plot_h == 0 {
+        return;
+    }
+
+    // 2. Stack-only downsampling of 256 bins -> 16/32/64 bins + peak detection.
+    let n = style.bins.count();
+    let group = 256 / n;
+    let mut reduced = [0u32; 64];
+    let mut peak = 0u32;
+    for (bi, slot) in reduced.iter_mut().take(n).enumerate() {
+        let base = bi * group;
+        let mut sum = 0u32;
+        for &c in &bins_256[base..base + group] {
+            sum = sum.saturating_add(c);
+        }
+        *slot = sum;
+        if sum > peak {
+            peak = sum;
+        }
+    }
+
+    // 3. Proportional SWAR vertical bars mapped cleanly across `inner_w`.
+    if peak > 0 {
+        let plot_bottom = inner_y + plot_h;
+        let marker_bin = style.marker.map(|(thr, _)| (thr as usize) / group);
+        for (bi, &val) in reduced.iter().take(n).enumerate() {
+            if val == 0 {
+                continue;
+            }
+            let bx0 = inner_x + (bi * inner_w) / n;
+            let bx1 = inner_x + ((bi + 1) * inner_w) / n;
+            let raw_bw = bx1.saturating_sub(bx0);
+            if raw_bw == 0 {
+                continue;
+            }
+            let bw = if style.bar_gap > 0 && raw_bw > style.bar_gap {
+                raw_bw - style.bar_gap
+            } else {
+                raw_bw
+            };
+            let bh = (scale_u32_tenths(val, peak, plot_h as u32) as usize).max(1);
+            let col = match (marker_bin, style.high_fg) {
+                (Some(mb), Some(hf)) if bi >= mb => hf,
+                _ => style.bar_fg,
+            };
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                bx0,
+                plot_bottom - bh,
+                bw,
+                bh,
+                col,
+            );
+        }
+    }
+
+    // 4. Optional vertical threshold marker (e.g. Otsu threshold).
+    if let Some((thr, mcol)) = style.marker {
+        let mx = inner_x + ((thr as usize) * inner_w.saturating_sub(1)) / 255;
+        draw_vline_rgb565(dst, stride, fb_width, fb_height, mx, inner_y, plot_h, mcol);
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -13294,6 +13478,29 @@ impl<'a> Rgb565Canvas<'a> {
             Rgb565Order::Le => Rgb565Order::Be,
             Rgb565Order::Be => Rgb565Order::Le,
         };
+    }
+
+    /// Renders a compact 16/32/64-bin luminance distribution histogram directly from a 256-bin
+    /// `R8` histogram inside `rect` (with optional Otsu/threshold marker).
+    #[inline(always)]
+    pub fn draw_histogram_rgb565(
+        &mut self,
+        rect: CanvasRect,
+        bins_256: &[u32; 256],
+        style: HistogramStyle,
+    ) {
+        draw_histogram_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            bins_256,
+            style,
+        );
     }
 }
 
@@ -18242,5 +18449,95 @@ mod tests {
         // Double swap returns exact original.
         rgb565_swap_endian_in_place_band(&mut ip, stride, sw, 0..sh);
         assert_eq!(ip, orig);
+    }
+
+    #[test]
+    fn draw_histogram_rgb565_16_32_64_bins_marker_and_canvas_parity() {
+        let sentinel = rgb565_le(255, 0, 255);
+        let (fw, fh) = (160usize, 80usize);
+        let fs = fw * 2 + 4;
+        let rect = CanvasRect::new(12, 8, 130, 52);
+
+        let mut bins = [0u32; 256];
+        for (i, slot) in bins.iter_mut().enumerate() {
+            let d1 = i.abs_diff(48);
+            let d2 = i.abs_diff(204);
+            *slot = if d1 < 16 {
+                (16 - d1) as u32 * 50
+            } else if d2 < 20 {
+                (20 - d2) as u32 * 80
+            } else {
+                0
+            };
+        }
+        let otsu = crate::isp::r8_otsu_threshold(&bins);
+        let marker_col = rgb565_le(252, 212, 32);
+        let high_col = rgb565_le(56, 224, 144);
+
+        for bin_mode in [
+            HistogramBins::Bins16,
+            HistogramBins::Bins32,
+            HistogramBins::Bins64,
+        ] {
+            let mut style = HistogramStyle::default_for_order(Rgb565Order::Le, bin_mode);
+            style.marker = Some((otsu, marker_col));
+            style.high_fg = Some(high_col);
+            style.bar_gap = 1;
+
+            let mut fb1 = vec![0u8; fs * fh];
+            fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, sentinel);
+            let mut fb2 = fb1.clone();
+
+            draw_histogram_rgb565(
+                &mut fb1, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, &bins, style,
+            );
+            {
+                let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+                let mut sub = root.sub_canvas(rect);
+                sub.draw_histogram_rgb565(CanvasRect::new(0, 0, rect.w, rect.h), &bins, style);
+            }
+            assert_eq!(fb1, fb2, "histogram canvas parity failed for {bin_mode:?}");
+
+            // Outside rect untouched sentinel; marker line & both bar colors present inside rect.
+            assert_eq!(
+                &fb1[rect.y * fs + (rect.x - 1) * 2..rect.y * fs + rect.x * 2],
+                &sentinel
+            );
+            let mut seen_low = false;
+            let mut seen_high = false;
+            let mut seen_marker = false;
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    let px = [fb1[y * fs + x * 2], fb1[y * fs + x * 2 + 1]];
+                    if px == style.bar_fg {
+                        seen_low = true;
+                    } else if px == high_col {
+                        seen_high = true;
+                    } else if px == marker_col {
+                        seen_marker = true;
+                    }
+                }
+            }
+            assert!(
+                seen_low && seen_high && seen_marker,
+                "missing histogram regions for {bin_mode:?}: low={seen_low} high={seen_high} marker={seen_marker}"
+            );
+        }
+
+        // Empty histogram renders background + border cleanly without panic.
+        let mut empty_fb = vec![0u8; fs * fh];
+        let style = HistogramStyle::default_for_order(Rgb565Order::Le, HistogramBins::Bins32);
+        draw_histogram_rgb565(
+            &mut empty_fb,
+            fs,
+            fw,
+            fh,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            &[0u32; 256],
+            style,
+        );
     }
 }

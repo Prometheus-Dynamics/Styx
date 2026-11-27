@@ -52,7 +52,7 @@ pub use ae_awb::{
     bayer8_stats_band, box_blur_3x3_r8_band, box_blur_3x3_r8_row, build_contrast_stretch_lut_r8,
     build_gain_lut_q8, build_gamma_lut_u8, build_srgb_lut_u8, compute_ae_exposure_step,
     compute_gray_world_gains_q8, histogram_r8_band, luma_stats_r8_band, motion_diff_r8_band,
-    sharpen_3x3_r8_band, sharpen_3x3_r8_row,
+    r8_histogram_256, r8_otsu_threshold, sharpen_3x3_r8_band, sharpen_3x3_r8_row,
 };
 pub use bayer8::{
     Rgb565WbLut, bayer8_crop_rgb565_be_wb_band, bayer8_crop_rgb565_le_wb_band,
@@ -70,9 +70,10 @@ pub use bayer8::{
     bayer8_quad_luma_and_rgb565_le_wb_row, bayer8_quad_luma_band, bayer8_quad_luma_row,
     bayer8_quad_rgb565_be_band, bayer8_quad_rgb565_be_row, bayer8_quad_rgb565_be_wb_band,
     bayer8_quad_rgb565_be_wb_row, bayer8_quad_rgb565_le_band, bayer8_quad_rgb565_le_row,
-    bayer8_quad_rgb565_le_wb_band, bayer8_quad_rgb565_le_wb_row, box2_downscale_band,
-    fill_bayer8_bars_band, fill_bayer8_bars_row, raw10_full_luma_band, raw10_full_luma_row,
-    raw10_quad_luma_band, raw10_quad_luma_u8_row, raw10_quad_rgb565_be_band,
+    bayer8_quad_rgb565_le_wb_band, bayer8_quad_rgb565_le_wb_row, bayer8_to_r8_half_band,
+    bayer8_to_r8_half_row, bayer8_to_r8_quarter_band, bayer8_to_r8_quarter_row,
+    box2_downscale_band, fill_bayer8_bars_band, fill_bayer8_bars_row, raw10_full_luma_band,
+    raw10_full_luma_row, raw10_quad_luma_band, raw10_quad_luma_u8_row, raw10_quad_rgb565_be_band,
     raw10_quad_rgb565_be_row, raw10_quad_rgb565_be_wb_band, raw10_quad_rgb565_be_wb_row,
     raw10_quad_rgb565_le_band, raw10_quad_rgb565_le_row, raw10_quad_rgb565_le_wb_band,
     raw10_quad_rgb565_le_wb_row, unpack_raw10_u8_row,
