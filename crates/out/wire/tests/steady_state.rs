@@ -10,7 +10,9 @@ use styx_format::FourCc;
 use styx_frame::{BufferSize, FramePool};
 #[cfg(feature = "frame")]
 use styx_wire::{COPY_WIRE_IN, FrameReceiver};
-use styx_wire::{ChunkHeader, FrameChunks, FrameDescriptor, HEADER_LEN, StaticFrameAssembler};
+use styx_wire::{
+    ChunkHeader, FrameChunks, FrameDescriptor, HEADER_LEN, StaticFrameAssembler, StridedFrameChunks,
+};
 
 struct Counting;
 
@@ -99,6 +101,43 @@ fn static_frame_assembler_allocates_zero_from_construction_through_steady_state(
         "StaticFrameAssembler allocated during construction or frame assembly"
     );
     assert_eq!(asm.stats().frames_completed, FRAMES);
+
+    // Also verify StridedFrameChunks::roi + next_parts allocates zero bytes.
+    let roi_src = vec![0x42_u8; 640 * 480];
+    let mut roi_dst = vec![0_u8; 160 * 120];
+    let allocs_before = allocations();
+    let mut roi_asm = StaticFrameAssembler::new();
+    for seq in 0..200u64 {
+        let mut chunks = StridedFrameChunks::roi(
+            seq,
+            FourCc::R8,
+            &roi_src,
+            640,
+            480,
+            640,
+            100,
+            80,
+            160,
+            120,
+            4096,
+        )
+        .unwrap();
+        let mut done = None;
+        while let Some((hdr, rows)) = chunks.next_parts() {
+            let pkt_len = HEADER_LEN + rows.payload_len();
+            tx_buf[..HEADER_LEN].copy_from_slice(&hdr);
+            rows.copy_into(&mut tx_buf[HEADER_LEN..pkt_len]).unwrap();
+            if let Some(c) = roi_asm.push(&tx_buf[..pkt_len], &mut roi_dst).unwrap() {
+                done = Some(c);
+            }
+        }
+        assert_eq!(done.unwrap().seq, seq);
+    }
+    assert_eq!(
+        allocations() - allocs_before,
+        0,
+        "StridedFrameChunks::roi allocated"
+    );
 }
 
 #[cfg(feature = "frame")]

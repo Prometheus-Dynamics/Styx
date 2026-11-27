@@ -3,7 +3,7 @@
 use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
 use styx_wire::{
     AssembleError, ChunkHeader, FrameChunks, FrameDescriptor, HEADER_LEN, MAX_CHUNKS,
-    StaticFrameAssembler, VERSION, WireError,
+    StaticFrameAssembler, StridedFrameChunks, VERSION, WireError,
 };
 
 #[cfg(feature = "frame")]
@@ -177,6 +177,149 @@ fn chunker_next_parts_is_zero_copy_and_matches_next_into() {
     let done = completed.expect("frame completed");
     assert_eq!(done.seq, 99);
     assert_eq!(dst_fb, frame_bytes);
+}
+
+#[test]
+fn strided_frame_chunks_crops_roi_zero_copy_from_1280x720_and_reassembles() {
+    // 1280x720 RGB565 BE framebuffer with 64-byte padded stride (2560 + 64 = 2624 bytes/row).
+    let (src_w, src_h) = (1280u32, 720u32);
+    let src_stride = (src_w as usize) * 2 + 64;
+    let mut fb = vec![0u8; src_stride * src_h as usize];
+    for y in 0..src_h as usize {
+        for x in 0..src_w as usize {
+            let off = y * src_stride + x * 2;
+            fb[off] = (x ^ y) as u8;
+            fb[off + 1] = ((x * 3 + y * 5) & 0xFF) as u8;
+        }
+    }
+
+    // Crop a 172x320 ROI at (400, 200) directly out of the 1280x720 framebuffer over 8192 B MTU.
+    let (rx, ry, rw, rh) = (400u32, 200u32, 172u32, 320u32);
+    let mut roi_parts = StridedFrameChunks::roi(
+        55,
+        FourCc::RGBR,
+        &fb,
+        src_w,
+        src_h,
+        src_stride,
+        rx,
+        ry,
+        rw,
+        rh,
+        8192,
+    )
+    .unwrap();
+    let mut roi_into = StridedFrameChunks::roi(
+        55,
+        FourCc::RGBR,
+        &fb,
+        src_w,
+        src_h,
+        src_stride,
+        rx,
+        ry,
+        rw,
+        rh,
+        8192,
+    )
+    .unwrap();
+    assert_eq!(roi_parts.descriptor().stride, rw * 2);
+    assert_eq!(roi_parts.descriptor().total_len, rw * 2 * rh);
+    assert_eq!(roi_parts.chunk_count(), 14); // 23 rows/chunk -> ceil(320/23) = 14 chunks
+
+    // Build expected tightly packed ROI ground truth.
+    let mut expected = Vec::with_capacity((rw * 2 * rh) as usize);
+    for y in ry as usize..(ry + rh) as usize {
+        let start = y * src_stride + (rx as usize) * 2;
+        expected.extend_from_slice(&fb[start..start + (rw as usize) * 2]);
+    }
+
+    let fb_base = fb.as_ptr() as usize;
+    let fb_end = fb_base + fb.len();
+    let mut tx_parts = [0u8; 8192];
+    let mut tx_into = [0u8; 8192];
+    let mut out_fb = vec![0u8; expected.len()];
+    let mut asm = StaticFrameAssembler::new();
+    let mut done = None;
+
+    while let Some((hdr_bytes, rows)) = roi_parts.next_parts() {
+        let pkt_len = HEADER_LEN + rows.payload_len();
+        tx_parts[..HEADER_LEN].copy_from_slice(&hdr_bytes);
+        let mut pos = HEADER_LEN;
+        for slice in rows {
+            // Every yielded row slice borrows directly from `fb` (zero packed scratch buffer).
+            let p = slice.as_ptr() as usize;
+            assert!(p >= fb_base && p + slice.len() <= fb_end);
+            tx_parts[pos..pos + slice.len()].copy_from_slice(slice);
+            pos += slice.len();
+        }
+        assert_eq!(pos, pkt_len);
+
+        // Matches `next_into` byte-for-byte.
+        let n_into = roi_into.next_into(&mut tx_into).unwrap().unwrap();
+        assert_eq!(n_into, pkt_len);
+        assert_eq!(&tx_parts[..pkt_len], &tx_into[..n_into]);
+
+        if let Some(c) = asm.push(&tx_parts[..pkt_len], &mut out_fb).unwrap() {
+            done = Some(c);
+        }
+    }
+    assert!(roi_into.next_into(&mut tx_into).is_none());
+    let done = done.expect("ROI completed");
+    assert_eq!(done.seq, 55);
+    assert_eq!(done.frame.format.code, FourCc::RGBR);
+    assert_eq!(done.frame.format.resolution.width.get(), rw);
+    assert_eq!(done.frame.format.resolution.height.get(), rh);
+    assert_eq!(out_fb, expected);
+}
+
+#[test]
+fn strided_frame_chunks_splits_wide_rows_and_validates_errors() {
+    // Wide row (640 R8 bytes) over tiny 300-byte MTU (max_payload = 260 -> 3 chunks/row).
+    let (w, h) = (640u32, 10u32);
+    let stride = 704usize;
+    let src: Vec<u8> = (0..stride * h as usize).map(|i| (i * 17) as u8).collect();
+    let mut chunks = StridedFrameChunks::new(7, FourCc::R8, w, h, &src, stride, 300).unwrap();
+    assert_eq!(chunks.chunk_count(), 30);
+
+    let mut tx = [0u8; 300];
+    let mut out = vec![0u8; (w * h) as usize];
+    let mut asm = StaticFrameAssembler::new();
+    let mut done = None;
+    while let Some((hdr, rows)) = chunks.next_parts() {
+        assert_eq!(rows.len(), 1); // each row fragment is 1 contiguous slice
+        let total = HEADER_LEN + rows.payload_len();
+        tx[..HEADER_LEN].copy_from_slice(&hdr);
+        rows.copy_into(&mut tx[HEADER_LEN..total]).unwrap();
+        if let Some(c) = asm.push(&tx[..total], &mut out).unwrap() {
+            done = Some(c);
+        }
+    }
+    assert_eq!(done.unwrap().seq, 7);
+    for y in 0..h as usize {
+        assert_eq!(
+            &out[y * w as usize..(y + 1) * w as usize],
+            &src[y * stride..y * stride + w as usize]
+        );
+    }
+
+    // Error checks: invalid ROI, stride < row_bytes, multi-plane NV12 refused.
+    assert_eq!(
+        StridedFrameChunks::roi(1, FourCc::R8, &src, 640, 10, stride, 600, 0, 50, 5, 1024)
+            .unwrap_err(),
+        WireError::InvalidRoi
+    );
+    assert_eq!(
+        StridedFrameChunks::new(1, FourCc::R8, 640, 10, &src, 600, 1024).unwrap_err(),
+        WireError::InvalidStride {
+            stride: 600,
+            row_bytes: 640,
+        }
+    );
+    assert_eq!(
+        StridedFrameChunks::new(1, FourCc::NV12, 64, 64, &src, 64, 1024).unwrap_err(),
+        WireError::UnsupportedFormat(FourCc::NV12)
+    );
 }
 
 #[test]

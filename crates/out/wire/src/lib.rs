@@ -24,7 +24,8 @@ mod socket;
 
 pub use assembler::{AssembleError, AssemblerStats, CompletedFrame, StaticFrameAssembler};
 pub use codec::{
-    ChunkHeader, FrameChunks, FrameDescriptor, HEADER_LEN, MAX_CHUNKS, VERSION, WireError,
+    ChunkHeader, FrameChunks, FrameDescriptor, HEADER_LEN, MAX_CHUNKS, RowSlices,
+    StridedFrameChunks, VERSION, WireError,
 };
 #[cfg(feature = "frame")]
 pub use receiver::{
