@@ -1617,6 +1617,39 @@ pub fn r8_histogram_256(
     histogram_r8_band(src, src_stride, width, 0..height, 1, 1)
 }
 
+/// Pure-integer Otsu automatic global thresholding directly on an `R8` image (or strided ROI)
+/// using a 1 KiB `[u32; 256]` stack histogram and [`r8_otsu_threshold`] (`0..=254`, `0` when
+/// empty or uniform).
+///
+/// Accumulates the 256-bin histogram in 4-pixel unrolled steps with zero byte stores (`sb = 0` on
+/// RV32), zero floats, zero 64-bit division, zero heap allocation, and zero `unsafe`.
+pub fn r8_otsu_threshold_image(src: &[u8], src_stride: usize, width: usize, height: usize) -> u8 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    assert!(
+        src_stride >= width && src.len() >= (height - 1) * src_stride + width,
+        "src len {} / stride {src_stride} too small for {width}x{height}",
+        src.len()
+    );
+
+    let mut bins = [0u32; 256];
+    for y in 0..height {
+        let row = &src[y * src_stride..y * src_stride + width];
+        let (quads, tail) = row.as_chunks::<4>();
+        for q in quads {
+            bins[q[0] as usize] += 1;
+            bins[q[1] as usize] += 1;
+            bins[q[2] as usize] += 1;
+            bins[q[3] as usize] += 1;
+        }
+        for &b in tail {
+            bins[b as usize] += 1;
+        }
+    }
+    r8_otsu_threshold(&bins)
+}
+
 /// Convenience wrapper for [`Histogram256::build_contrast_stretch_lut_r8`]: builds a 256-entry
 /// pure-integer contrast-stretch `R8` LUT from `hist` percentiles `(lo_pct, hi_pct)`.
 pub const fn build_contrast_stretch_lut_r8(
@@ -3475,5 +3508,32 @@ mod tests {
             max_luma: 40,
         };
         assert_eq!(p60.step_from_stats(2000, &stats), p60.step(2000, 40));
+    }
+
+    #[test]
+    fn r8_otsu_threshold_image_matches_histogram_and_bimodal_oracle() {
+        // Empty and flat images -> 0.
+        assert_eq!(r8_otsu_threshold_image(&[], 0, 0, 0), 0);
+        let flat = vec![120u8; 20 * 15];
+        assert_eq!(r8_otsu_threshold_image(&flat, 20, 20, 15), 0);
+
+        // Bimodal synthetic barcode/tag image with padded stride & odd width (43x29).
+        let (w, h) = (43usize, 29usize);
+        let stride = w + 7;
+        let mut img = vec![0xEEu8; h * stride];
+        for y in 0..h {
+            for x in 0..w {
+                let dark = ((x / 5) ^ (y / 4)) & 1 == 0;
+                let jitter = ((x * 13 + y * 7) & 15) as u8;
+                img[y * stride + x] = if dark { 32 + jitter } else { 200 + jitter };
+            }
+        }
+        let thr = r8_otsu_threshold_image(&img, stride, w, h);
+        let hist = r8_histogram_256(&img, stride, w, h);
+        assert_eq!(thr, r8_otsu_threshold(&hist.bins));
+        assert!(
+            (47..=200).contains(&thr),
+            "expected threshold separating dark (~40) and bright (~208) modes, got {thr}"
+        );
     }
 }

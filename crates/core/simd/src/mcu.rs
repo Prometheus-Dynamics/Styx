@@ -25222,6 +25222,546 @@ pub fn draw_key_value_table_rgb565(
     }
 }
 
+/// Pure-integer Q12 (`4096 == 1.0`) 2×3 inverse affine transform mapping destination pixel
+/// `(dx, dy)` to source pixel coordinates `(sx_q12, sy_q12)`:
+/// `sx_q12 = a_q12 * dx + b_q12 * dy + tx_q12`,
+/// `sy_q12 = c_q12 * dx + d_q12 * dy + ty_q12`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Affine2x3Q12 {
+    /// `d(sx)/d(dx)` in Q12 (`4096 == 1.0`).
+    pub a_q12: i32,
+    /// `d(sx)/d(dy)` in Q12.
+    pub b_q12: i32,
+    /// Source X coordinate at `(dx = 0, dy = 0)` in Q12 (`4096 == 1.0` px).
+    pub tx_q12: i32,
+    /// `d(sy)/d(dx)` in Q12.
+    pub c_q12: i32,
+    /// `d(sy)/d(dy)` in Q12 (`4096 == 1.0`).
+    pub d_q12: i32,
+    /// Source Y coordinate at `(dx = 0, dy = 0)` in Q12 (`4096 == 1.0` px).
+    pub ty_q12: i32,
+}
+
+impl Affine2x3Q12 {
+    /// Identity 2×3 transform (`sx = dx, sy = dy`).
+    #[inline(always)]
+    pub const fn identity() -> Self {
+        Self {
+            a_q12: 4096,
+            b_q12: 0,
+            tx_q12: 0,
+            c_q12: 0,
+            d_q12: 4096,
+            ty_q12: 0,
+        }
+    }
+
+    /// Pure sub-pixel translation in Q4 pixels (`16 == 1.0` px): maps `(dx, dy)` to
+    /// `(dx + shift_x_q4 / 16, dy + shift_y_q4 / 16)`.
+    #[inline(always)]
+    pub const fn translation_q4(shift_x_q4: i32, shift_y_q4: i32) -> Self {
+        Self {
+            a_q12: 4096,
+            b_q12: 0,
+            tx_q12: shift_x_q4 << 8,
+            c_q12: 0,
+            d_q12: 4096,
+            ty_q12: shift_y_q4 << 8,
+        }
+    }
+
+    /// Pure-integer rigid rotation by `angle_cdeg` (hundredths of a degree, via quarter-wave
+    /// `SIN_Q15_DEG`) around `(cx_px, cy_px)` plus Q4 translation `(shift_x_q4, shift_y_q4)`.
+    ///
+    /// Computes the inverse map `(dx, dy) -> (sx, sy)` directly for [`r8_affine_warp_q12_band`]
+    /// (zero floats, zero libm).
+    #[inline(always)]
+    pub const fn from_rotation_cdeg(
+        cx_px: i32,
+        cy_px: i32,
+        angle_cdeg: i32,
+        shift_x_q4: i32,
+        shift_y_q4: i32,
+    ) -> Self {
+        let (c15, s15) = cos_sin_cdeg_q15(angle_cdeg);
+        let a_q12 = (c15 + 4) >> 3;
+        let b_q12 = (s15 + 4) >> 3;
+        let c_q12 = -b_q12;
+        let d_q12 = a_q12;
+        let tx_q12 = (cx_px << 12) - a_q12 * cx_px - b_q12 * cy_px + (shift_x_q4 << 8);
+        let ty_q12 = (cy_px << 12) - c_q12 * cx_px - d_q12 * cy_px + (shift_y_q4 << 8);
+        Self {
+            a_q12,
+            b_q12,
+            tx_q12,
+            c_q12,
+            d_q12,
+            ty_q12,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn sample_affine_r8_q12(
+    src: &[u8],
+    src_stride: usize,
+    last_sx: usize,
+    last_sy: usize,
+    max_u_q12: i32,
+    max_v_q12: i32,
+    u_q12: i32,
+    v_q12: i32,
+    border: u32,
+) -> u32 {
+    if u_q12 < 0 || u_q12 > max_u_q12 || v_q12 < 0 || v_q12 > max_v_q12 {
+        return border;
+    }
+    let x0 = (u_q12 >> 12) as usize;
+    let y0 = (v_q12 >> 12) as usize;
+    let x1 = if x0 < last_sx { x0 + 1 } else { last_sx };
+    let y1 = if y0 < last_sy { y0 + 1 } else { last_sy };
+    let fx = (((u_q12 & 0xFFF) + 8) >> 4) as u32;
+    let fy = (((v_q12 & 0xFFF) + 8) >> 4) as u32;
+    let ix = 256 - fx;
+    let iy = 256 - fy;
+    let r0 = y0 * src_stride;
+    let r1 = y1 * src_stride;
+    let top = (src[r0 + x0] as u32) * ix + (src[r0 + x1] as u32) * fx;
+    let bot = (src[r1 + x0] as u32) * ix + (src[r1 + x1] as u32) * fx;
+    (top * iy + bot * fy + 32_768) >> 16
+}
+
+/// Pure-32-bit bilinear Q12 inverse-mapped 2×3 affine `R8` image warp over output rows
+/// `dst_y_range` with configurable `border_value`, **`sb = 0` aligned-`u32` 4px stores**, and
+/// **exact N-core band split parity**.
+///
+/// Designed for electronic image stabilization, de-rotation, and patch alignment with zero
+/// per-pixel division, zero per-pixel multiplies (incremental Q12 stepping along each scanline),
+/// zero floats, zero 64-bit math, zero heap allocation, and zero `unsafe`. `dst_w` must be a
+/// multiple of 4.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_affine_warp_q12_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_w: usize,
+    dst_h: usize,
+    affine: Affine2x3Q12,
+    border_value: u8,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (dst_w & 3) == 0,
+        "dst_w {dst_w} must be a multiple of 4 for aligned u32 R8 affine warp"
+    );
+    assert!(
+        dst_y_range.end <= dst_h,
+        "dst_y_range {:?} exceeds dst_h {dst_h}",
+        dst_y_range
+    );
+    if dst_w == 0 || dst_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_words = dst_w / 4;
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        dst_stride_u32 >= dst_words && dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
+        "dst_band len/stride too small for {dst_w}x{dst_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    if src_w == 0 || src_h == 0 {
+        let fill_word = pack4_r8_u32(border_value, border_value, border_value, border_value);
+        for row_idx in 0..rows {
+            let drow =
+                &mut dst_band[row_idx * dst_stride_u32..row_idx * dst_stride_u32 + dst_words];
+            for d in drow.iter_mut() {
+                *d = fill_word;
+            }
+        }
+        return;
+    }
+    assert!(
+        src_stride >= src_w && src.len() >= (src_h - 1) * src_stride + src_w,
+        "src len/stride too small for {src_w}x{src_h}"
+    );
+
+    let last_sx = src_w - 1;
+    let last_sy = src_h - 1;
+    let max_u_q12 = (last_sx as i32) << 12;
+    let max_v_q12 = (last_sy as i32) << 12;
+    let border = border_value as u32;
+    let y_start = dst_y_range.start;
+
+    for y in dst_y_range {
+        let yi = y as i32;
+        let mut u_q12 = affine.b_q12.wrapping_mul(yi).wrapping_add(affine.tx_q12);
+        let mut v_q12 = affine.d_q12.wrapping_mul(yi).wrapping_add(affine.ty_q12);
+        let drow = &mut dst_band
+            [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + dst_words];
+
+        for d in drow.iter_mut() {
+            let p0 = sample_affine_r8_q12(
+                src, src_stride, last_sx, last_sy, max_u_q12, max_v_q12, u_q12, v_q12, border,
+            );
+            u_q12 = u_q12.wrapping_add(affine.a_q12);
+            v_q12 = v_q12.wrapping_add(affine.c_q12);
+
+            let p1 = sample_affine_r8_q12(
+                src, src_stride, last_sx, last_sy, max_u_q12, max_v_q12, u_q12, v_q12, border,
+            );
+            u_q12 = u_q12.wrapping_add(affine.a_q12);
+            v_q12 = v_q12.wrapping_add(affine.c_q12);
+
+            let p2 = sample_affine_r8_q12(
+                src, src_stride, last_sx, last_sy, max_u_q12, max_v_q12, u_q12, v_q12, border,
+            );
+            u_q12 = u_q12.wrapping_add(affine.a_q12);
+            v_q12 = v_q12.wrapping_add(affine.c_q12);
+
+            let p3 = sample_affine_r8_q12(
+                src, src_stride, last_sx, last_sy, max_u_q12, max_v_q12, u_q12, v_q12, border,
+            );
+            u_q12 = u_q12.wrapping_add(affine.a_q12);
+            v_q12 = v_q12.wrapping_add(affine.c_q12);
+
+            *d = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+        }
+    }
+}
+
+/// Styling configuration for the rounded dark-mode notification toast banner
+/// ([`draw_modal_toast_rgb565`] / [`Rgb565Canvas::draw_modal_toast_rgb565`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModalToastStyle {
+    /// Toast interior background fill color (`RGB565` in framebuffer byte order).
+    pub bg: [u8; 2],
+    /// Optional 1-px rounded outer border color.
+    pub border: Option<[u8; 2]>,
+    /// Left vertical accent / status indicator bar color.
+    pub accent_fg: [u8; 2],
+    /// Centered ASCII notification text color.
+    pub fg: [u8; 2],
+    /// Width of the left vertical accent bar in pixels (`0` disables accent bar, default `4`).
+    pub accent_w: usize,
+    /// Integer bitmap font scale (`1` = 8×8 glyph cell, `2` = 16×16).
+    pub scale: usize,
+    /// Horizontal inner padding in pixels when `w == 0` (auto-size, default `8`).
+    pub pad_x: usize,
+    /// Vertical inner padding in pixels when `h == 0` (auto-size, default `5`).
+    pub pad_y: usize,
+}
+
+impl ModalToastStyle {
+    /// Dark-slate info notification toast preset with cyan-blue accent for `order`.
+    #[inline(always)]
+    pub const fn info_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(18, 26, 36),
+            border: Some(order.rgb(72, 102, 130)),
+            accent_fg: order.rgb(56, 176, 248),
+            fg: order.rgb(236, 244, 252),
+            accent_w: 4,
+            scale: 1,
+            pad_x: 8,
+            pad_y: 5,
+        }
+    }
+
+    /// Default notification toast preset (alias for [`Self::info_for_order`]).
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self::info_for_order(order)
+    }
+
+    /// Dark-slate confirmation toast preset with emerald accent (e.g. `"RE-LOCKED"` /
+    /// `"AE LOCKED"`) for `order`.
+    #[inline(always)]
+    pub const fn ok_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(16, 32, 26),
+            border: Some(order.rgb(56, 148, 102)),
+            accent_fg: order.rgb(48, 224, 132),
+            fg: order.rgb(220, 252, 232),
+            accent_w: 4,
+            scale: 1,
+            pad_x: 8,
+            pad_y: 5,
+        }
+    }
+
+    /// Dark-slate warning toast preset with amber accent for `order`.
+    #[inline(always)]
+    pub const fn warn_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(38, 28, 12),
+            border: Some(order.rgb(172, 132, 44)),
+            accent_fg: order.rgb(248, 188, 44),
+            fg: order.rgb(252, 236, 184),
+            accent_w: 4,
+            scale: 1,
+            pad_x: 8,
+            pad_y: 5,
+        }
+    }
+
+    /// Dark-slate fault / alert toast preset with crimson accent for `order`.
+    #[inline(always)]
+    pub const fn alert_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(42, 16, 20),
+            border: Some(order.rgb(172, 56, 68)),
+            accent_fg: order.rgb(240, 68, 84),
+            fg: order.rgb(252, 212, 218),
+            accent_w: 4,
+            scale: 1,
+            pad_x: 8,
+            pad_y: 5,
+        }
+    }
+}
+
+/// Draws a crisp 1px-rounded dark-mode notification toast banner `(x, y, w, h)` with an optional
+/// outer border, left vertical status accent bar, and strictly clipped centered ASCII message
+/// (e.g. `"RE-LOCKED"` / `"AE LOCKED"`).
+///
+/// Pass `w == 0` and/or `h == 0` to auto-size around `message` plus `style.accent_w`,
+/// `style.pad_x`, and `style.pad_y`. Returns the computed `(toast_w, toast_h)`.
+///
+/// The four outer corner pixels are left untouched for `toast_w >= 3 && toast_h >= 3`, and every
+/// draw call is strictly clipped to `(x, y, toast_w, toast_h)` and `(fb_width, fb_height)` with
+/// **`sb = 0` on RV32**. Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation,
+/// zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_modal_toast_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    message: &str,
+    style: ModalToastStyle,
+) -> (usize, usize) {
+    let (tw, th) = measure_text_px(message, style.scale);
+    let accent_slot = if style.accent_w > 0 {
+        style.accent_w.saturating_add(4)
+    } else {
+        0
+    };
+    let toast_w = if w > 0 {
+        w
+    } else {
+        tw.saturating_add(style.pad_x.saturating_mul(2))
+            .saturating_add(accent_slot)
+    };
+    let toast_h = if h > 0 {
+        h
+    } else {
+        th.saturating_add(style.pad_y.saturating_mul(2))
+    };
+    if toast_w == 0 || toast_h == 0 || x >= fb_width || y >= fb_height {
+        return (toast_w, toast_h);
+    }
+
+    let x_end = x.saturating_add(toast_w).min(fb_width);
+    let y_end = y.saturating_add(toast_h).min(fb_height);
+
+    // 1. 1px-rounded dark-mode body fill and optional 1px outer border (sb = 0).
+    if toast_w >= 3 && toast_h >= 3 {
+        let top_span_x = x.saturating_add(1);
+        let top_span_end = x.saturating_add(toast_w - 1).min(x_end);
+        let top_span_len = top_span_end.saturating_sub(top_span_x);
+        let bot_y = y.saturating_add(toast_h - 1);
+        let mid_y_start = y.saturating_add(1);
+        let mid_y_end = bot_y.min(y_end);
+
+        if let Some(bcol) = style.border {
+            if top_span_len > 0 {
+                draw_hline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    top_span_x,
+                    y,
+                    top_span_len,
+                    bcol,
+                );
+                if bot_y < y_end {
+                    draw_hline_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        top_span_x,
+                        bot_y,
+                        top_span_len,
+                        bcol,
+                    );
+                }
+            }
+            if mid_y_start < mid_y_end {
+                let mid_h = mid_y_end - mid_y_start;
+                if top_span_len > 0 {
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        top_span_x,
+                        mid_y_start,
+                        top_span_len,
+                        mid_h,
+                        style.bg,
+                    );
+                }
+                let right_x = x.saturating_add(toast_w - 1);
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    x,
+                    mid_y_start,
+                    1,
+                    mid_h,
+                    bcol,
+                );
+                if right_x < x_end {
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        right_x,
+                        mid_y_start,
+                        1,
+                        mid_h,
+                        bcol,
+                    );
+                }
+            }
+        } else {
+            if top_span_len > 0 {
+                draw_hline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    top_span_x,
+                    y,
+                    top_span_len,
+                    style.bg,
+                );
+                if bot_y < y_end {
+                    draw_hline_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        top_span_x,
+                        bot_y,
+                        top_span_len,
+                        style.bg,
+                    );
+                }
+            }
+            if mid_y_start < mid_y_end {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    x,
+                    mid_y_start,
+                    x_end - x,
+                    mid_y_end - mid_y_start,
+                    style.bg,
+                );
+            }
+        }
+    } else {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x,
+            y,
+            x_end - x,
+            y_end - y,
+            style.bg,
+        );
+    }
+
+    // Compute interior rectangle inset by 1 px when bordered.
+    let (ix0, iy0, ix1, iy1) = if style.border.is_some() && toast_w >= 3 && toast_h >= 3 {
+        (
+            x.saturating_add(1).min(x_end),
+            y.saturating_add(1).min(y_end),
+            x.saturating_add(toast_w - 1).min(x_end),
+            y.saturating_add(toast_h - 1).min(y_end),
+        )
+    } else {
+        (x, y, x_end, y_end)
+    };
+
+    // 2. Left vertical icon accent bar inside the toast interior.
+    let mut text_region_x0 = ix0;
+    if style.accent_w > 0 && ix0 < ix1 && iy0 < iy1 {
+        let ax = ix0.saturating_add(2);
+        let ay = iy0.saturating_add(2).min(iy1);
+        let ah = iy1.saturating_sub(iy0).saturating_sub(4);
+        let ax_end = ax.saturating_add(style.accent_w).min(ix1);
+        if ax < ax_end && ah > 0 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                ix1,
+                iy1,
+                ax,
+                ay,
+                ax_end - ax,
+                ah,
+                style.accent_fg,
+            );
+            text_region_x0 = ax_end.saturating_add(2).min(ix1);
+        }
+    }
+
+    // 3. Strictly clipped centered ASCII message in the remaining interior region.
+    if !message.is_empty() && style.scale > 0 && text_region_x0 < ix1 && iy0 < iy1 {
+        let avail_w = ix1 - text_region_x0;
+        let avail_h = iy1 - iy0;
+        let tx = (text_region_x0 as i32).saturating_add(((avail_w as i32) - (tw as i32)) / 2);
+        let ty = (iy0 as i32).saturating_add(((avail_h as i32) - (th as i32)) / 2);
+        draw_text_clipped_sb0_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            text_region_x0 as i32,
+            iy0 as i32,
+            ix1 as i32,
+            iy1 as i32,
+            tx,
+            ty,
+            message,
+            style.scale,
+            style.fg,
+        );
+    }
+
+    (toast_w, toast_h)
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29124,6 +29664,33 @@ impl<'a> Rgb565Canvas<'a> {
             rows,
             style,
         );
+    }
+
+    /// Draws a crisp 1px-rounded dark-mode notification toast banner `(x, y, w, h)` with left
+    /// accent bar and strictly clipped centered ASCII message (`sb = 0` on RV32). Returns the
+    /// computed `(toast_w, toast_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_modal_toast_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        message: &str,
+        style: ModalToastStyle,
+    ) -> (usize, usize) {
+        draw_modal_toast_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            message,
+            style,
+        )
     }
 }
 
@@ -40864,6 +41431,246 @@ mod tests {
                         x >= cx && x < (cx + cw).min(fb_w) && y >= cy && y < (cy + ch).min(fb_h);
                     if !in_vis {
                         assert_eq!(p, sentinel, "clipped kv table leaked at ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r8_affine_warp_q12_band_matches_identity_shift_rotation_subpixel_border_and_splits() {
+        let (sw, sh) = (32usize, 24usize);
+        let s_stride = sw + 5;
+        let mut src = vec![0xAAu8; sh * s_stride];
+        for y in 0..sh {
+            for x in 0..sw {
+                src[y * s_stride + x] = ((x * 7 + y * 9) & 0xFF) as u8;
+            }
+        }
+
+        // 1. Identity must be bit-for-bit exact copy.
+        let dw = 32usize;
+        let dh = 24usize;
+        let d_words = dw / 4;
+        let d_stride = d_words + 2;
+        let mut id_dst = vec![0x5555_5555u32; dh * d_stride];
+        r8_affine_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut id_dst,
+            d_stride,
+            dw,
+            dh,
+            Affine2x3Q12::identity(),
+            77,
+            0..dh,
+        );
+        for y in 0..dh {
+            for x in 0..dw {
+                let got = id_dst[y * d_stride + (x / 4)].to_le_bytes()[x & 3];
+                assert_eq!(got, src[y * s_stride + x]);
+            }
+            for p in d_words..d_stride {
+                assert_eq!(id_dst[y * d_stride + p], 0x5555_5555);
+            }
+        }
+
+        // 2. Integer shift (+3 px, -2 px) with border_value = 99.
+        let shift = Affine2x3Q12::translation_q4(3 * 16, -2 * 16);
+        let mut sh_dst = vec![0x5555_5555u32; dh * d_stride];
+        r8_affine_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut sh_dst,
+            d_stride,
+            dw,
+            dh,
+            shift,
+            99,
+            0..dh,
+        );
+        for y in 0..dh {
+            for x in 0..dw {
+                let sx = x as i32 + 3;
+                let sy = y as i32 - 2;
+                let want = if sx >= 0 && sx < sw as i32 && sy >= 0 && sy < sh as i32 {
+                    src[sy as usize * s_stride + sx as usize]
+                } else {
+                    99
+                };
+                let got = sh_dst[y * d_stride + (x / 4)].to_le_bytes()[x & 3];
+                assert_eq!(got, want, "shift mismatch at ({x},{y})");
+            }
+        }
+
+        // 3. Half-pixel (+0.5, +0.5) bilinear average verification on linear ramp.
+        let half = Affine2x3Q12::translation_q4(8, 8);
+        let mut hf_dst = vec![0u32; dh * d_stride];
+        r8_affine_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut hf_dst,
+            d_stride,
+            dw,
+            dh,
+            half,
+            0,
+            0..dh,
+        );
+        for y in 0..(dh - 1) {
+            for x in 0..(dw - 1) {
+                let a = src[y * s_stride + x] as u32;
+                let b = src[y * s_stride + x + 1] as u32;
+                let c = src[(y + 1) * s_stride + x] as u32;
+                let d = src[(y + 1) * s_stride + x + 1] as u32;
+                let want = ((a + b + c + d + 2) >> 2) as u8;
+                let got = hf_dst[y * d_stride + (x / 4)].to_le_bytes()[x & 3];
+                assert!(
+                    (got as i32 - want as i32).abs() <= 1,
+                    "half-px at ({x},{y}): {got} vs {want}"
+                );
+            }
+        }
+
+        // 4. Rotation (+23.5 deg around center) + exact N-core split parity.
+        let rot = Affine2x3Q12::from_rotation_cdeg(16, 12, 2350, 4, -8);
+        let mut full = vec![0x5555_5555u32; dh * d_stride];
+        r8_affine_warp_q12_band(
+            &src,
+            s_stride,
+            sw,
+            sh,
+            &mut full,
+            d_stride,
+            dw,
+            dh,
+            rot,
+            42,
+            0..dh,
+        );
+        for splits in [2usize, 3, 5] {
+            let mut sp = vec![0x5555_5555u32; dh * d_stride];
+            for k in 0..splits {
+                let y0 = (k * dh) / splits;
+                let y1 = ((k + 1) * dh) / splits;
+                r8_affine_warp_q12_band(
+                    &src,
+                    s_stride,
+                    sw,
+                    sh,
+                    &mut sp[y0 * d_stride..],
+                    d_stride,
+                    dw,
+                    dh,
+                    rot,
+                    42,
+                    y0..y1,
+                );
+            }
+            assert_eq!(sp, full, "split={splits} mismatch");
+        }
+    }
+
+    #[test]
+    fn draw_modal_toast_rgb565_renders_rounded_accent_message_clips_and_matches_canvas() {
+        let (fb_w, fb_h) = (200usize, 80usize);
+        let stride = fb_w * 2;
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let sentinel = order.rgb(120, 40, 200);
+            for style in [
+                ModalToastStyle::info_for_order(order),
+                ModalToastStyle::ok_for_order(order),
+                ModalToastStyle::warn_for_order(order),
+                ModalToastStyle::alert_for_order(order),
+            ] {
+                let mut fb_free = vec![0u8; fb_h * stride];
+                let mut fb_canvas = vec![0u8; fb_h * stride];
+                for chunk in fb_free.as_chunks_mut::<2>().0 {
+                    *chunk = sentinel;
+                }
+                fb_canvas.copy_from_slice(&fb_free);
+
+                let (tx, ty) = (20usize, 14usize);
+                let (tw, th) = draw_modal_toast_rgb565(
+                    &mut fb_free,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    tx,
+                    ty,
+                    0,
+                    0,
+                    "AE LOCKED",
+                    style,
+                );
+                // 9 chars * 8 + 2*8 pad_x + (4 + 4) accent = 96; 8 + 2*5 pad_y = 18.
+                assert_eq!((tw, th), (96, 18));
+                let dims_c = {
+                    let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                    canvas.draw_modal_toast_rgb565(tx, ty, 0, 0, "AE LOCKED", style)
+                };
+                assert_eq!(dims_c, (tw, th));
+                assert_eq!(fb_free, fb_canvas);
+
+                let bcol = style.border.unwrap();
+                let (mut has_bg, mut has_b, mut has_acc, mut has_fg) = (false, false, false, false);
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let p = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                        let in_rect = x >= tx && x < tx + tw && y >= ty && y < ty + th;
+                        let is_corner =
+                            (x == tx || x == tx + tw - 1) && (y == ty || y == ty + th - 1);
+                        if !in_rect || is_corner {
+                            assert_eq!(p, sentinel, "toast corner/outside leaked at ({x},{y})");
+                        } else if p == style.bg {
+                            has_bg = true;
+                        } else if p == bcol {
+                            has_b = true;
+                        } else if p == style.accent_fg {
+                            has_acc = true;
+                        } else if p == style.fg {
+                            has_fg = true;
+                        } else {
+                            panic!("unexpected pixel {p:?} inside toast at ({x},{y})");
+                        }
+                    }
+                }
+                assert!(has_bg && has_b && has_acc && has_fg);
+
+                // Strict clipping at right/bottom framebuffer edge.
+                let mut fb_clip = vec![0u8; fb_h * stride];
+                for chunk in fb_clip.as_chunks_mut::<2>().0 {
+                    *chunk = sentinel;
+                }
+                let (cx, cy, cw, ch) = (160usize, 68usize, 80usize, 20usize);
+                draw_modal_toast_rgb565(
+                    &mut fb_clip,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    "RE-LOCKED_EXTRA_LONG",
+                    style,
+                );
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let p = [fb_clip[y * stride + x * 2], fb_clip[y * stride + x * 2 + 1]];
+                        let in_vis = x >= cx
+                            && x < (cx + cw).min(fb_w)
+                            && y >= cy
+                            && y < (cy + ch).min(fb_h);
+                        if !in_vis {
+                            assert_eq!(p, sentinel, "clipped toast leaked at ({x},{y})");
+                        }
                     }
                 }
             }
