@@ -17663,6 +17663,1195 @@ pub fn draw_radar_arc_rgb565(
     );
 }
 
+/// Pure-integer BT.601 full-range `RGB888 -> (Y, Cb, Cr)` conversion (`0..=255`, neutral gray
+/// `Cb = Cr = 128`), using only 32-bit shifts and multiplies (zero division, zero float).
+#[inline(always)]
+pub const fn rgb888_to_ycbcr_bt601(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let ri = r as i32;
+    let gi = g as i32;
+    let bi = b as i32;
+    let y = ((77 * ri + 150 * gi + 29 * bi + 128) >> 8) as u8;
+    let cb_raw = (32896 - 43 * ri - 85 * gi + 128 * bi) >> 8;
+    let cb = if cb_raw > 255 { 255 } else { cb_raw as u8 };
+    let cr_raw = (32896 + 128 * ri - 107 * gi - 21 * bi) >> 8;
+    let cr = if cr_raw > 255 { 255 } else { cr_raw as u8 };
+    (y, cb, cr)
+}
+
+/// Pure-integer YCbCr + optional chroma-span saturation-floor range descriptor for robotics
+/// color-target segmentation (feeding [`rgb565_color_mask_band`] and
+/// [`crate::isp::bayer8::bayer8_half_color_mask_wb_band`]).
+///
+/// Uses BT.601 full-range `(Y, Cb, Cr)` in `[0..=255]` (`Cb = Cr = 128` at neutral gray) plus an
+/// optional division-free saturation floor `max(R, G, B) - min(R, G, B) >= sat_min` that rejects
+/// desaturated specular highlights and gray/white backgrounds early before computing chroma.
+///
+/// Pure `#![no_std]`, zero division, zero floats, zero heap allocation, zero `unsafe`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorGate {
+    /// Minimum BT.601 luma `Y` (`0..=255`).
+    pub y_min: u8,
+    /// Maximum BT.601 luma `Y` (`0..=255`).
+    pub y_max: u8,
+    /// Minimum blue-difference chroma `Cb` (`0..=255`, neutral gray = `128`).
+    pub cb_min: u8,
+    /// Maximum blue-difference chroma `Cb` (`0..=255`, neutral gray = `128`).
+    pub cb_max: u8,
+    /// Minimum red-difference chroma `Cr` (`0..=255`, neutral gray = `128`).
+    pub cr_min: u8,
+    /// Maximum red-difference chroma `Cr` (`0..=255`, neutral gray = `128`).
+    pub cr_max: u8,
+    /// Minimum RGB chroma span `max(R, G, B) - min(R, G, B)` (`0` disables the saturation floor).
+    pub sat_min: u8,
+}
+
+impl ColorGate {
+    /// Constructs a [`ColorGate`] from explicit YCbCr bounds and optional `sat_min` floor.
+    #[inline(always)]
+    pub const fn new(
+        y_min: u8,
+        y_max: u8,
+        cb_min: u8,
+        cb_max: u8,
+        cr_min: u8,
+        cr_max: u8,
+        sat_min: u8,
+    ) -> Self {
+        Self {
+            y_min,
+            y_max,
+            cb_min,
+            cb_max,
+            cr_min,
+            cr_max,
+            sat_min,
+        }
+    }
+
+    /// Builds a [`ColorGate`] centered on a sampled `RGB888` target color with saturating
+    /// `±(y_tol, cb_tol, cr_tol)` windows and minimum chroma span `sat_min`.
+    #[inline(always)]
+    pub const fn from_rgb_tolerance(
+        r: u8,
+        g: u8,
+        b: u8,
+        y_tol: u8,
+        cb_tol: u8,
+        cr_tol: u8,
+        sat_min: u8,
+    ) -> Self {
+        let (y, cb, cr) = rgb888_to_ycbcr_bt601(r, g, b);
+        Self {
+            y_min: y.saturating_sub(y_tol),
+            y_max: y.saturating_add(y_tol),
+            cb_min: cb.saturating_sub(cb_tol),
+            cb_max: cb.saturating_add(cb_tol),
+            cr_min: cr.saturating_sub(cr_tol),
+            cr_max: cr.saturating_add(cr_tol),
+            sat_min,
+        }
+    }
+
+    /// Preset gate for saturated red targets.
+    #[inline(always)]
+    pub const fn red() -> Self {
+        Self::new(32, 235, 64, 132, 168, 255, 48)
+    }
+
+    /// Preset gate for saturated orange targets (e.g. cones / game pieces).
+    #[inline(always)]
+    pub const fn orange() -> Self {
+        Self::new(64, 245, 24, 104, 160, 236, 64)
+    }
+
+    /// Preset gate for saturated yellow targets.
+    #[inline(always)]
+    pub const fn yellow() -> Self {
+        Self::new(100, 255, 0, 96, 116, 176, 64)
+    }
+
+    /// Preset gate for saturated green targets.
+    #[inline(always)]
+    pub const fn green() -> Self {
+        Self::new(32, 240, 20, 116, 20, 112, 48)
+    }
+
+    /// Preset gate for saturated blue targets.
+    #[inline(always)]
+    pub const fn blue() -> Self {
+        Self::new(24, 224, 160, 255, 64, 136, 48)
+    }
+
+    /// Evaluates whether an 8-bit `(r, g, b)` pixel passes the saturation floor and YCbCr gate.
+    #[inline(always)]
+    pub const fn matches_rgb8(self, r: u8, g: u8, b: u8) -> bool {
+        if self.sat_min != 0 {
+            let max_rg = if r >= g { r } else { g };
+            let max_c = if max_rg >= b { max_rg } else { b };
+            let min_rg = if r <= g { r } else { g };
+            let min_c = if min_rg <= b { min_rg } else { b };
+            if max_c - min_c < self.sat_min {
+                return false;
+            }
+        }
+        let ri = r as i32;
+        let gi = g as i32;
+        let bi = b as i32;
+        let y = ((77 * ri + 150 * gi + 29 * bi + 128) >> 8) as u8;
+        if y < self.y_min || y > self.y_max {
+            return false;
+        }
+        let cb_raw = (32896 - 43 * ri - 85 * gi + 128 * bi) >> 8;
+        let cb = if cb_raw > 255 { 255 } else { cb_raw as u8 };
+        if cb < self.cb_min || cb > self.cb_max {
+            return false;
+        }
+        let cr_raw = (32896 + 128 * ri - 107 * gi - 21 * bi) >> 8;
+        let cr = if cr_raw > 255 { 255 } else { cr_raw as u8 };
+        cr >= self.cr_min && cr <= self.cr_max
+    }
+}
+
+#[inline(always)]
+const fn rgb565_matches_gate(px: u16, gate: ColorGate) -> u8 {
+    let r5 = (px >> 11) & 0x1F;
+    let g6 = (px >> 5) & 0x3F;
+    let b5 = px & 0x1F;
+    let r8 = ((r5 << 3) | (r5 >> 2)) as u8;
+    let g8 = ((g6 << 2) | (g6 >> 4)) as u8;
+    let b8 = ((b5 << 3) | (b5 >> 2)) as u8;
+    if gate.matches_rgb8(r8, g8, b8) {
+        0xFF
+    } else {
+        0x00
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn rgb565_color_mask_band_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    gate: ColorGate,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let src_row_bytes = width * 2;
+    assert!(
+        src_stride >= src_row_bytes && dst_stride >= width,
+        "strides ({src_stride}, {dst_stride}) smaller than row sizes ({src_row_bytes}, {width})"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride + src_row_bytes,
+        "src len {} too small for y_range {:?}",
+        src.len(),
+        y_range
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride + width,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    let y_start = y_range.start;
+    let pairs = width / 2;
+
+    for y in y_range {
+        let srow = &src[y * src_stride..y * src_stride + src_row_bytes];
+        let drow = &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
+
+        let mut i = 0usize;
+        while i < pairs {
+            let si = i * 4;
+            let (p0, p1) = if BIG_ENDIAN {
+                (
+                    u16::from_be_bytes([srow[si], srow[si + 1]]),
+                    u16::from_be_bytes([srow[si + 2], srow[si + 3]]),
+                )
+            } else {
+                (
+                    u16::from_le_bytes([srow[si], srow[si + 1]]),
+                    u16::from_le_bytes([srow[si + 2], srow[si + 3]]),
+                )
+            };
+            let di = i * 2;
+            drow[di] = rgb565_matches_gate(p0, gate);
+            drow[di + 1] = rgb565_matches_gate(p1, gate);
+            i += 1;
+        }
+        if (width & 1) != 0 {
+            let si = pairs * 4;
+            let px = if BIG_ENDIAN {
+                u16::from_be_bytes([srow[si], srow[si + 1]])
+            } else {
+                u16::from_le_bytes([srow[si], srow[si + 1]])
+            };
+            drow[width - 1] = rgb565_matches_gate(px, gate);
+        }
+    }
+}
+
+/// Pure-integer `RGB565` (LE or BE) → binary `R8` (`0x00`/`0xFF`) target segmentation mask over
+/// rows `y_range` using [`ColorGate`], with **exact N-core band split parity**.
+///
+/// Feeds directly into [`r8_erode_3x3_band`] / [`r8_dilate_3x3_band`] and [`r8_find_blobs`].
+/// Pure `#![no_std]`, zero division, zero floats, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_color_mask_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    order: Rgb565Order,
+    gate: ColorGate,
+    y_range: Range<usize>,
+) {
+    match order {
+        Rgb565Order::Le => rgb565_color_mask_band_impl::<false>(
+            src, src_stride, dst_band, dst_stride, width, gate, y_range,
+        ),
+        Rgb565Order::Be => rgb565_color_mask_band_impl::<true>(
+            src, src_stride, dst_band, dst_stride, width, gate, y_range,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn r8_binary_morph_3x3_band_impl<const DILATE: bool>(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 SWAR binary morphology"
+    );
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let words = width / 4;
+    assert!(
+        src_stride_u32 >= words && dst_stride_u32 >= words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than width / 4 ({words})"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (height - 1) * src_stride_u32 + words,
+        "src len {} too small for {}x{} stride {}",
+        src.len(),
+        width,
+        height,
+        src_stride_u32
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    let y_start = y_range.start;
+    let last_y = height - 1;
+
+    for y in y_range {
+        let y0 = y.saturating_sub(1);
+        let y2 = (y + 1).min(last_y);
+        let r0 = &src[y0 * src_stride_u32..y0 * src_stride_u32 + words];
+        let r1 = &src[y * src_stride_u32..y * src_stride_u32 + words];
+        let r2 = &src[y2 * src_stride_u32..y2 * src_stride_u32 + words];
+        let out =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+
+        let mut v_cur = if DILATE {
+            r0[0] | r1[0] | r2[0]
+        } else {
+            r0[0] & r1[0] & r2[0]
+        };
+        // Clamped left border: byte -1 equals byte 0 of word 0.
+        let mut v_prev = (v_cur & 0xFF) << 24;
+
+        for wx in 0..(words - 1) {
+            let v_next = if DILATE {
+                r0[wx + 1] | r1[wx + 1] | r2[wx + 1]
+            } else {
+                r0[wx + 1] & r1[wx + 1] & r2[wx + 1]
+            };
+            let left = (v_cur << 8) | (v_prev >> 24);
+            let right = (v_cur >> 8) | (v_next << 24);
+            out[wx] = if DILATE {
+                left | v_cur | right
+            } else {
+                left & v_cur & right
+            };
+            v_prev = v_cur;
+            v_cur = v_next;
+        }
+
+        // Clamped right border: byte +4 equals byte 3 of the last word.
+        let left = (v_cur << 8) | (v_prev >> 24);
+        let right = (v_cur >> 8) | (v_cur & 0xFF00_0000);
+        out[words - 1] = if DILATE {
+            left | v_cur | right
+        } else {
+            left & v_cur & right
+        };
+    }
+}
+
+/// Zero-allocation aligned-`u32` 4px-SWAR 3×3 binary **erosion** (`&`) over `0x00`/`0xFF` masks
+/// across rows `y_range`, with clamped borders and **exact N-core band split parity**.
+///
+/// Each `u32` packs 4 little-endian binary mask pixels (`0x00` or `0xFF`). Processes 4 pixels per
+/// word using pure bitwise shifts and `&` (100% aligned `lw`/`sw`, `sb = 0` on RV32), matching
+/// scalar 3×3 clamped-border binary erosion bit-for-bit.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_erode_3x3_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    r8_binary_morph_3x3_band_impl::<false>(
+        src,
+        src_stride_u32,
+        dst_band,
+        dst_stride_u32,
+        width,
+        height,
+        y_range,
+    );
+}
+
+/// Zero-allocation aligned-`u32` 4px-SWAR 3×3 binary **dilation** (`|`) over `0x00`/`0xFF` masks
+/// across rows `y_range`, with clamped borders and **exact N-core band split parity**.
+///
+/// Each `u32` packs 4 little-endian binary mask pixels (`0x00` or `0xFF`). Processes 4 pixels per
+/// word using pure bitwise shifts and `|` (100% aligned `lw`/`sw`, `sb = 0` on RV32), matching
+/// scalar 3×3 clamped-border binary dilation bit-for-bit.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_dilate_3x3_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    r8_binary_morph_3x3_band_impl::<true>(
+        src,
+        src_stride_u32,
+        dst_band,
+        dst_stride_u32,
+        width,
+        height,
+        y_range,
+    );
+}
+
+/// Pure 32-bit Bresenham segment renderer for coordinates already inside `[0..fb_width) ×
+/// [0..fb_height)` (zero `i64`, zero division).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_segment_u32_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 2],
+) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        if x0 >= 0 && y0 >= 0 {
+            let ux = x0 as usize;
+            let uy = y0 as usize;
+            if ux < fb_width && uy < fb_height {
+                let off = uy * stride + ux * 2;
+                dst[off] = color[0];
+                dst[off + 1] = color[1];
+            }
+        }
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = err << 1;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+/// Formats `v: u16` into `buf` (returns the written ASCII slice, zero alloc, pure 32-bit).
+#[inline(always)]
+fn fmt_u16_ascii(mut v: u16, buf: &mut [u8; 5]) -> usize {
+    if v == 0 {
+        buf[4] = b'0';
+        return 4;
+    }
+    let mut pos = 5usize;
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    pos
+}
+
+/// Styling options for [`draw_sparkline_u16_rgb565`] and
+/// [`Rgb565Canvas::draw_sparkline_u16_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparklineU16Style {
+    /// Outer 1-px frame border color.
+    pub border: [u8; 2],
+    /// Interior background fill color.
+    pub bg: [u8; 2],
+    /// Waveform stroke color.
+    pub stroke: [u8; 2],
+    /// Optional area fill color under the waveform curve.
+    pub fill: Option<[u8; 2]>,
+    /// Optional dashed horizontal target threshold line `(value, color)`.
+    pub target_line: Option<(u16, [u8; 2])>,
+    /// Fixed Y-axis ceiling (`> 0`). When `0`, auto-scales to `max(samples, target).max(1)`.
+    /// The plot baseline is always `0` (strictly omitting `min` from scaling and readouts).
+    pub ceiling: u16,
+    /// Header title and `cur/max` readout text color (when `title` is non-empty).
+    pub text_fg: [u8; 2],
+}
+
+impl SparklineU16Style {
+    /// High-contrast dark oscilloscope cyan/amber default style for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            border: order.rgb(72, 104, 128),
+            bg: order.rgb(12, 20, 28),
+            stroke: order.rgb(48, 224, 248),
+            fill: Some(order.rgb(18, 68, 86)),
+            target_line: None,
+            ceiling: 0,
+            text_fg: order.rgb(224, 240, 248),
+        }
+    }
+}
+
+/// Renders a live pure-integer oscilloscope sparkline graph `(x, y, w, h)` over a circular ring
+/// or plain slice of `u16` samples (oldest at `head % samples.len()`, pass `head = 0` for a plain
+/// chronological slice).
+///
+/// - Baseline is always `0`; Y-axis ceiling is `style.ceiling` when `> 0` or auto-scaled to the
+///   maximum sample / target value when `0` (strictly omitting `min` from scaling and readouts).
+/// - When `title` is non-empty and interior height `>= 12`, draws a compact top strip with `title`
+///   on the left and `<latest>/<peak>` on the right (no `min`).
+/// - Supports optional area fill (`style.fill`), optional dashed horizontal target threshold line
+///   (`style.target_line`), and crisp 1-px waveform stroke (`style.stroke`).
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sparkline_u16_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    samples: &[u16],
+    head: usize,
+    title: &str,
+    style: SparklineU16Style,
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    draw_rect_outline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        1,
+        style.border,
+    );
+    if w <= 2 || h <= 2 {
+        return;
+    }
+
+    let ix = x + 1;
+    let iy = y + 1;
+    let iw = w - 2;
+    let ih = h - 2;
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, ix, iy, iw, ih, style.bg);
+
+    let n = samples.len();
+    let mut peak = 0u16;
+    for &s in samples {
+        if s > peak {
+            peak = s;
+        }
+    }
+    let head_mod = if n > 0 { head % n } else { 0 };
+    let sample_at = |idx: usize| -> u16 {
+        let pos = head_mod + idx;
+        samples[if pos >= n { pos - n } else { pos }]
+    };
+
+    // Optional compact header strip (title + latest/peak, strictly omitting min).
+    let header_h = if !title.is_empty() && ih >= 14 {
+        draw_text_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            ix + 2,
+            iy + 1,
+            title,
+            1,
+            style.text_fg,
+            None,
+        );
+        if n > 0 {
+            let latest = sample_at(n - 1);
+            let mut lbuf = [0u8; 5];
+            let lstart = fmt_u16_ascii(latest, &mut lbuf);
+            let mut pbuf = [0u8; 5];
+            let pstart = fmt_u16_ascii(peak, &mut pbuf);
+            let mut stat = [0u8; 12];
+            let mut slen = 0usize;
+            for &b in &lbuf[lstart..] {
+                stat[slen] = b;
+                slen += 1;
+            }
+            stat[slen] = b'/';
+            slen += 1;
+            for &b in &pbuf[pstart..] {
+                stat[slen] = b;
+                slen += 1;
+            }
+            let stat_w = slen * 8;
+            let title_end = ix + 2 + title.len() * 8 + 4;
+            if ix + iw >= stat_w + 2
+                && ix + iw - stat_w > title_end
+                && let Ok(stat_str) = core::str::from_utf8(&stat[..slen])
+            {
+                draw_text_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix + iw - stat_w - 1,
+                    iy + 1,
+                    stat_str,
+                    1,
+                    style.text_fg,
+                    None,
+                );
+            }
+        }
+        10usize
+    } else {
+        0usize
+    };
+
+    let py_top = iy + header_h;
+    let plot_h = ih.saturating_sub(header_h);
+    if plot_h == 0 || iw == 0 {
+        return;
+    }
+    let y_bot = py_top + plot_h - 1;
+    let max_y_off = (plot_h - 1) as u32;
+
+    let ceil_u32 = if style.ceiling > 0 {
+        style.ceiling as u32
+    } else {
+        let target_v = match style.target_line {
+            Some((tv, _)) => tv,
+            None => 0,
+        };
+        peak.max(target_v).max(1) as u32
+    };
+
+    let sample_y = |v: u16| -> usize {
+        let clamped = (v as u32).min(ceil_u32);
+        let off = (clamped * max_y_off + (ceil_u32 >> 1)) / ceil_u32;
+        y_bot - off as usize
+    };
+
+    // 1. Optional area fill beneath the waveform curve.
+    if let Some(fill_col) = style.fill {
+        if n == 1 {
+            let py = sample_y(sample_at(0));
+            draw_vline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                ix,
+                py,
+                y_bot - py + 1,
+                fill_col,
+            );
+        } else if n >= 2 && iw >= 2 {
+            let max_col = iw - 1;
+            if n <= iw {
+                let mut prev_x = ix;
+                let mut prev_y = sample_y(sample_at(0));
+                draw_vline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    prev_x,
+                    prev_y,
+                    y_bot - prev_y + 1,
+                    fill_col,
+                );
+                let denom = (n - 1) as u32;
+                for i in 1..n {
+                    let cur_x = ix + (((i as u32) * (max_col as u32)) / denom) as usize;
+                    let cur_y = sample_y(sample_at(i));
+                    let span_x = cur_x.saturating_sub(prev_x);
+                    if span_x == 0 {
+                        draw_vline_rgb565(
+                            dst,
+                            stride,
+                            fb_width,
+                            fb_height,
+                            cur_x,
+                            cur_y,
+                            y_bot - cur_y + 1,
+                            fill_col,
+                        );
+                    } else {
+                        let span_u32 = span_x as u32;
+                        for step in 1..=span_x {
+                            let cx = prev_x + step;
+                            let cy = if cur_y >= prev_y {
+                                prev_y
+                                    + (((cur_y - prev_y) as u32 * step as u32) / span_u32) as usize
+                            } else {
+                                prev_y
+                                    - (((prev_y - cur_y) as u32 * step as u32) / span_u32) as usize
+                            };
+                            draw_vline_rgb565(
+                                dst,
+                                stride,
+                                fb_width,
+                                fb_height,
+                                cx,
+                                cy,
+                                y_bot - cy + 1,
+                                fill_col,
+                            );
+                        }
+                    }
+                    prev_x = cur_x;
+                    prev_y = cur_y;
+                }
+            } else {
+                let denom = max_col as u32;
+                for col in 0..iw {
+                    let idx = (((col as u32) * ((n - 1) as u32)) / denom) as usize;
+                    let cy = sample_y(sample_at(idx));
+                    draw_vline_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        ix + col,
+                        cy,
+                        y_bot - cy + 1,
+                        fill_col,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Optional dashed horizontal target threshold line (3-px dash, 2-px gap).
+    if let Some((target_val, target_col)) = style.target_line
+        && (target_val as u32) <= ceil_u32
+    {
+        let ty = sample_y(target_val);
+        if ty < fb_height {
+            let mut col = 0usize;
+            while col < iw {
+                let dash = 3usize.min(iw - col);
+                draw_hline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    ix + col,
+                    ty,
+                    dash,
+                    target_col,
+                );
+                col += 5;
+            }
+        }
+    }
+
+    // 3. Crisp 1-px waveform stroke (pure 32-bit Bresenham, zero i64).
+    if n == 1 {
+        let py = sample_y(sample_at(0));
+        if ix < fb_width && py < fb_height {
+            let off = py * stride + ix * 2;
+            dst[off] = style.stroke[0];
+            dst[off + 1] = style.stroke[1];
+        }
+    } else if n >= 2 && iw >= 2 {
+        let max_col = iw - 1;
+        if n <= iw {
+            let mut prev_x = ix as i32;
+            let mut prev_y = sample_y(sample_at(0)) as i32;
+            let denom = (n - 1) as u32;
+            for i in 1..n {
+                let cur_x = (ix + (((i as u32) * (max_col as u32)) / denom) as usize) as i32;
+                let cur_y = sample_y(sample_at(i)) as i32;
+                draw_segment_u32_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    prev_x,
+                    prev_y,
+                    cur_x,
+                    cur_y,
+                    style.stroke,
+                );
+                prev_x = cur_x;
+                prev_y = cur_y;
+            }
+        } else {
+            let denom = max_col as u32;
+            let mut prev_y = sample_y(sample_at(0)) as i32;
+            for col in 1..iw {
+                let idx = (((col as u32) * ((n - 1) as u32)) / denom) as usize;
+                let cur_y = sample_y(sample_at(idx)) as i32;
+                draw_segment_u32_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    (ix + col - 1) as i32,
+                    prev_y,
+                    (ix + col) as i32,
+                    cur_y,
+                    style.stroke,
+                );
+                prev_y = cur_y;
+            }
+        }
+    }
+}
+
+/// Styling options for [`draw_crosshair_target_rgb565`] and
+/// [`Rgb565Canvas::draw_crosshair_target_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetReticleStyle {
+    /// Corner bracket and crosshair foreground color.
+    pub fg: [u8; 2],
+    /// Optional 1-px shadow/halo color drawn offset by `(+1, +1)` behind brackets for bright video.
+    pub shadow: Option<[u8; 2]>,
+    /// Badge fill color when `label` is non-empty.
+    pub badge_bg: [u8; 2],
+    /// Badge text color when `label` is non-empty.
+    pub badge_fg: [u8; 2],
+    /// Corner bracket arm length in pixels (clamped to `half_w` / `half_h`).
+    pub corner_len: usize,
+    /// Crosshair arm length from the inner gap outward (`0` hides center crosshair arms).
+    pub arm_len: usize,
+    /// Open center gap radius around `(cx, cy)` in pixels.
+    pub center_gap: usize,
+    /// Stroke thickness in pixels (`1` or `2` typical).
+    pub thickness: usize,
+    /// Whether to draw a 1-px center lock dot at `(cx, cy)`.
+    pub center_dot: bool,
+}
+
+impl TargetReticleStyle {
+    /// High-contrast tactical lime-emerald lock reticle default style for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            fg: order.rgb(56, 248, 128),
+            shadow: Some(order.rgb(10, 16, 20)),
+            badge_bg: order.rgb(12, 24, 32),
+            badge_fg: order.rgb(240, 252, 244),
+            corner_len: 10,
+            arm_len: 7,
+            center_gap: 4,
+            thickness: 2,
+            center_dot: true,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_clipped_rect_i32_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    color: [u8; 2],
+) {
+    if w <= 0 || h <= 0 || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    let x1 = x0.saturating_add(w);
+    let y1 = y0.saturating_add(h);
+    let cx0 = x0.max(0);
+    let cy0 = y0.max(0);
+    let cx1 = x1.min(fb_width as i32);
+    let cy1 = y1.min(fb_height as i32);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
+    fill_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        cx0 as usize,
+        cy0 as usize,
+        (cx1 - cx0) as usize,
+        (cy1 - cy0) as usize,
+        color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_reticle_geometry_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    cx: i32,
+    cy: i32,
+    hw: i32,
+    hh: i32,
+    clx: i32,
+    cly: i32,
+    arm: i32,
+    gap: i32,
+    t: i32,
+    center_dot: bool,
+    color: [u8; 2],
+) {
+    let left = cx.saturating_sub(hw);
+    let right = cx.saturating_add(hw);
+    let top = cy.saturating_sub(hh);
+    let bot = cy.saturating_add(hh);
+
+    // 4 L-shaped corner brackets.
+    if clx > 0 && cly > 0 {
+        // Top-left
+        draw_clipped_rect_i32_rgb565(dst, stride, fb_width, fb_height, left, top, clx, t, color);
+        draw_clipped_rect_i32_rgb565(dst, stride, fb_width, fb_height, left, top, t, cly, color);
+        // Top-right
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            right - clx + 1,
+            top,
+            clx,
+            t,
+            color,
+        );
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            right - t + 1,
+            top,
+            t,
+            cly,
+            color,
+        );
+        // Bottom-left
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            left,
+            bot - t + 1,
+            clx,
+            t,
+            color,
+        );
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            left,
+            bot - cly + 1,
+            t,
+            cly,
+            color,
+        );
+        // Bottom-right
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            right - clx + 1,
+            bot - t + 1,
+            clx,
+            t,
+            color,
+        );
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            right - t + 1,
+            bot - cly + 1,
+            t,
+            cly,
+            color,
+        );
+    }
+
+    // Center-gap 4-arm crosshair.
+    let half_t = (t - 1) / 2;
+    if arm > 0 {
+        // Left & right arms
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx - gap - arm,
+            cy - half_t,
+            arm,
+            t,
+            color,
+        );
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx + gap + 1,
+            cy - half_t,
+            arm,
+            t,
+            color,
+        );
+        // Top & bottom arms
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx - half_t,
+            cy - gap - arm,
+            t,
+            arm,
+            color,
+        );
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx - half_t,
+            cy + gap + 1,
+            t,
+            arm,
+            color,
+        );
+    }
+
+    if center_dot && cx >= 0 && cy >= 0 {
+        let ux = cx as usize;
+        let uy = cy as usize;
+        if ux < fb_width && uy < fb_height {
+            let off = uy * stride + ux * 2;
+            dst[off] = color[0];
+            dst[off + 1] = color[1];
+        }
+    }
+}
+
+/// Renders a tactical target lock reticle centered at `(cx, cy)` with bounding half-extents
+/// `(half_w, half_h)` — ideal for locked fiducial markers or tracked color blobs.
+///
+/// Draws:
+/// 1. 4 L-shaped corner brackets around `(cx ± half_w, cy ± half_h)` with optional 1-px shadow
+/// 2. Center-gap 4-arm crosshair with optional 1-px center lock dot
+/// 3. Optional ID / distance badge (`label`) anchored cleanly above the top bracket (flipping
+///    below the bottom bracket when near the top of the frame, clamped horizontally).
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_crosshair_target_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    cx: i32,
+    cy: i32,
+    half_w: usize,
+    half_h: usize,
+    label: &str,
+    style: TargetReticleStyle,
+) {
+    if fb_width == 0 || fb_height == 0 || style.thickness == 0 {
+        return;
+    }
+    let hw = half_w.min(4096) as i32;
+    let hh = half_h.min(4096) as i32;
+    let clx = style.corner_len.min(half_w.saturating_add(1)).min(4096) as i32;
+    let cly = style.corner_len.min(half_h.saturating_add(1)).min(4096) as i32;
+    let arm = style.arm_len.min(4096) as i32;
+    let gap = style.center_gap.min(4096) as i32;
+    let t = style.thickness.min(16) as i32;
+
+    if let Some(sh) = style.shadow {
+        draw_reticle_geometry_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx.saturating_add(1),
+            cy.saturating_add(1),
+            hw,
+            hh,
+            clx,
+            cly,
+            arm,
+            gap,
+            t,
+            style.center_dot,
+            sh,
+        );
+    }
+    draw_reticle_geometry_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        cx,
+        cy,
+        hw,
+        hh,
+        clx,
+        cly,
+        arm,
+        gap,
+        t,
+        style.center_dot,
+        style.fg,
+    );
+
+    if !label.is_empty() {
+        let badge_w = label.len() * 8 + 6;
+        let badge_h = 12usize;
+        if badge_w <= fb_width && badge_h <= fb_height {
+            let ideal_x = cx.saturating_sub((badge_w / 2) as i32);
+            let max_bx = (fb_width - badge_w) as i32;
+            let bx = ideal_x.clamp(0, max_bx) as usize;
+
+            let top_y = cy.saturating_sub(hh);
+            let bot_y = cy.saturating_add(hh);
+            let above_y = top_y - (badge_h as i32) - 2;
+            let below_y = bot_y + 3;
+            let max_by = (fb_height - badge_h) as i32;
+            let by = if above_y >= 0 && above_y <= max_by {
+                above_y as usize
+            } else if below_y >= 0 && below_y <= max_by {
+                below_y as usize
+            } else {
+                above_y.clamp(0, max_by) as usize
+            };
+
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                bx,
+                by,
+                badge_w,
+                badge_h,
+                style.badge_bg,
+            );
+            draw_rect_outline_rgb565(
+                dst, stride, fb_width, fb_height, bx, by, badge_w, badge_h, 1, style.fg,
+            );
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                bx + 3,
+                by + 2,
+                label,
+                1,
+                style.badge_fg,
+                None,
+            );
+        }
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21253,6 +22442,62 @@ impl<'a> Rgb565Canvas<'a> {
             cy,
             radius,
             sectors,
+            style,
+        );
+    }
+
+    /// Renders a live pure-integer oscilloscope sparkline graph over a `u16` sample ring/slice
+    /// (zero-baseline, fixed/auto ceiling strictly omitting min, optional dashed target line).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sparkline_u16_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        samples: &[u16],
+        head: usize,
+        title: &str,
+        style: SparklineU16Style,
+    ) {
+        draw_sparkline_u16_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            samples,
+            head,
+            title,
+            style,
+        );
+    }
+
+    /// Renders a tactical target lock reticle (corner brackets + center-gap crosshair + optional
+    /// ID/distance badge) centered at `(cx, cy)` with half-extents `(half_w, half_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_crosshair_target_rgb565(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        half_w: usize,
+        half_h: usize,
+        label: &str,
+        style: TargetReticleStyle,
+    ) {
+        draw_crosshair_target_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            cx,
+            cy,
+            half_w,
+            half_h,
+            label,
             style,
         );
     }
@@ -29759,5 +31004,368 @@ mod tests {
             }
         }
         assert!(has_safe && has_caut && has_dang && has_grid);
+    }
+
+    #[test]
+    fn color_gate_and_rgb565_color_mask_and_swar_morphology_match_oracles_and_splits() {
+        // 1. Neutral gray invariance and primary preset checks.
+        for g in 0u8..=255 {
+            let (y, cb, cr) = rgb888_to_ycbcr_bt601(g, g, g);
+            assert_eq!(y, g);
+            assert_eq!(cb, 128);
+            assert_eq!(cr, 128);
+            assert!(!ColorGate::red().matches_rgb8(g, g, g));
+            assert!(!ColorGate::green().matches_rgb8(g, g, g));
+            assert!(!ColorGate::blue().matches_rgb8(g, g, g));
+        }
+        assert!(ColorGate::red().matches_rgb8(220, 30, 30));
+        assert!(ColorGate::orange().matches_rgb8(240, 120, 20));
+        assert!(ColorGate::yellow().matches_rgb8(230, 220, 20));
+        assert!(ColorGate::green().matches_rgb8(30, 210, 40));
+        assert!(ColorGate::blue().matches_rgb8(25, 45, 220));
+        let custom = ColorGate::from_rgb_tolerance(235, 115, 25, 32, 24, 24, 60);
+        assert!(custom.matches_rgb8(235, 115, 25));
+        assert!(!custom.matches_rgb8(120, 120, 120));
+
+        // 2. rgb565_color_mask_band LE & BE oracle + odd widths + split parity.
+        for &order in &[Rgb565Order::Le, Rgb565Order::Be] {
+            for &w in &[1usize, 7, 31, 37] {
+                let h = 15usize;
+                let src_stride = w * 2 + 6;
+                let dst_stride = w + 5;
+                let mut src = vec![0u8; h * src_stride];
+                let mut state = 0x1357_9BDFu32;
+                let mut next = || -> u8 {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 24) as u8
+                };
+                for y in 0..h {
+                    for x in 0..w {
+                        let px = order.rgb(next(), next(), next());
+                        let off = y * src_stride + x * 2;
+                        src[off] = px[0];
+                        src[off + 1] = px[1];
+                    }
+                }
+                let gate = ColorGate::orange();
+                let mut full = vec![0x55u8; h * dst_stride];
+                rgb565_color_mask_band(
+                    &src,
+                    src_stride,
+                    &mut full,
+                    dst_stride,
+                    w,
+                    order,
+                    gate,
+                    0..h,
+                );
+
+                // Independent scalar oracle.
+                for y in 0..h {
+                    for x in 0..w {
+                        let off = y * src_stride + x * 2;
+                        let px = match order {
+                            Rgb565Order::Le => u16::from_le_bytes([src[off], src[off + 1]]),
+                            Rgb565Order::Be => u16::from_be_bytes([src[off], src[off + 1]]),
+                        };
+                        let r5 = (px >> 11) & 0x1F;
+                        let g6 = (px >> 5) & 0x3F;
+                        let b5 = px & 0x1F;
+                        let r8 = ((r5 << 3) | (r5 >> 2)) as u8;
+                        let g8 = ((g6 << 2) | (g6 >> 4)) as u8;
+                        let b8 = ((b5 << 3) | (b5 >> 2)) as u8;
+                        let want = if gate.matches_rgb8(r8, g8, b8) {
+                            0xFF
+                        } else {
+                            0x00
+                        };
+                        assert_eq!(
+                            full[y * dst_stride + x],
+                            want,
+                            "order={order:?} w={w} ({x},{y})"
+                        );
+                    }
+                }
+
+                // 3-band split parity.
+                let mut split = vec![0x55u8; h * dst_stride];
+                for band in [0..4, 4..11, 11..h] {
+                    rgb565_color_mask_band(
+                        &src,
+                        src_stride,
+                        &mut split[band.start * dst_stride..],
+                        dst_stride,
+                        w,
+                        order,
+                        gate,
+                        band,
+                    );
+                }
+                assert_eq!(split, full);
+            }
+        }
+
+        // 3. Aligned-u32 SWAR r8_erode_3x3_band & r8_dilate_3x3_band oracle + opening + splits.
+        for &w in &[4usize, 8, 12, 36] {
+            let h = 14usize;
+            let words = w / 4;
+            let src_stride_u32 = words + 2;
+            let dst_stride_u32 = words + 1;
+            let mut src_u32 = vec![0u32; h * src_stride_u32];
+            let mut src_u8 = vec![0u8; h * w];
+            let mut state = 0xCAFE_1234u32;
+            for y in 0..h {
+                for x in 0..w {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let bit = if ((state >> 24) & 3) != 0 {
+                        0xFFu8
+                    } else {
+                        0x00u8
+                    };
+                    src_u8[y * w + x] = bit;
+                }
+                for wx in 0..words {
+                    let b = &src_u8[y * w + wx * 4..y * w + wx * 4 + 4];
+                    src_u32[y * src_stride_u32 + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            let mut erode_u32 = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+            let mut dilate_u32 = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+            r8_erode_3x3_band(
+                &src_u32,
+                src_stride_u32,
+                &mut erode_u32,
+                dst_stride_u32,
+                w,
+                h,
+                0..h,
+            );
+            r8_dilate_3x3_band(
+                &src_u32,
+                src_stride_u32,
+                &mut dilate_u32,
+                dst_stride_u32,
+                w,
+                h,
+                0..h,
+            );
+
+            let mut want_erode = vec![0u8; h * w];
+            let mut want_dilate = vec![0u8; h * w];
+            erode_3x3_r8_band(&src_u8, w, w, h, &mut want_erode, w, 0..h);
+            dilate_3x3_r8_band(&src_u8, w, w, h, &mut want_dilate, w, 0..h);
+
+            for y in 0..h {
+                for wx in 0..words {
+                    let ge = erode_u32[y * dst_stride_u32 + wx].to_le_bytes();
+                    let gd = dilate_u32[y * dst_stride_u32 + wx].to_le_bytes();
+                    assert_eq!(
+                        &ge,
+                        &want_erode[y * w + wx * 4..y * w + wx * 4 + 4],
+                        "erode w={w}"
+                    );
+                    assert_eq!(
+                        &gd,
+                        &want_dilate[y * w + wx * 4..y * w + wx * 4 + 4],
+                        "dilate w={w}"
+                    );
+                }
+            }
+
+            // Split-band parity across 3 bands.
+            let mut erode_split = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+            let mut dilate_split = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+            for band in [0..3, 3..9, 9..h] {
+                r8_erode_3x3_band(
+                    &src_u32,
+                    src_stride_u32,
+                    &mut erode_split[band.start * dst_stride_u32..],
+                    dst_stride_u32,
+                    w,
+                    h,
+                    band.clone(),
+                );
+                r8_dilate_3x3_band(
+                    &src_u32,
+                    src_stride_u32,
+                    &mut dilate_split[band.start * dst_stride_u32..],
+                    dst_stride_u32,
+                    w,
+                    h,
+                    band,
+                );
+            }
+            assert_eq!(erode_split, erode_u32);
+            assert_eq!(dilate_split, dilate_u32);
+        }
+
+        // Morphological opening removes isolated 1-px speckle while preserving 5x5 solid block.
+        let (w, h) = (16usize, 16usize);
+        let words = w / 4;
+        let mut mask = vec![0u32; h * words];
+        // Isolated 1-px speckle at (2, 2)
+        mask[2 * words] |= 0xFF << 16;
+        // Solid 5x5 block at x=8..13, y=6..11
+        for y in 6..11 {
+            mask[y * words + 2] = 0xFFFF_FFFF; // x=8..12
+            mask[y * words + 3] = 0x0000_00FF; // x=12
+        }
+        let mut eroded = vec![0u32; h * words];
+        let mut opened = vec![0u32; h * words];
+        r8_erode_3x3_band(&mask, words, &mut eroded, words, w, h, 0..h);
+        r8_dilate_3x3_band(&eroded, words, &mut opened, words, w, h, 0..h);
+        // Speckle at (2, 2) eliminated
+        assert_eq!(opened[2 * words], 0);
+        // Center of 5x5 block at (10, 8) preserved
+        assert_eq!((opened[8 * words + 2] >> 16) & 0xFF, 0xFF);
+    }
+
+    #[test]
+    fn sparkline_u16_and_crosshair_target_match_invariants_and_canvas() {
+        let (fb_w, fb_h) = (180usize, 100usize);
+        let stride = fb_w * 2;
+        let order = Rgb565Order::Le;
+
+        // 1. draw_sparkline_u16_rgb565: ring rotation parity, fixed/auto ceiling, target line, canvas parity.
+        let ring: [u16; 12] = [18, 22, 30, 28, 35, 42, 31, 29, 25, 33, 38, 27];
+        let head = 5usize;
+        let mut rotated = [0u16; 12];
+        for i in 0..12 {
+            rotated[i] = ring[(head + i) % 12];
+        }
+        let mut style = SparklineU16Style::default_for_order(order);
+        style.target_line = Some((30, order.rgb(252, 192, 32)));
+        style.ceiling = 60;
+
+        let mut fb_ring = vec![0u8; stride * fb_h];
+        let mut fb_rot = vec![0u8; stride * fb_h];
+        let mut fb_canvas = vec![0u8; stride * fb_h];
+        draw_sparkline_u16_rgb565(
+            &mut fb_ring,
+            stride,
+            fb_w,
+            fb_h,
+            8,
+            6,
+            120,
+            44,
+            &ring,
+            head,
+            "FPS",
+            style,
+        );
+        draw_sparkline_u16_rgb565(
+            &mut fb_rot,
+            stride,
+            fb_w,
+            fb_h,
+            8,
+            6,
+            120,
+            44,
+            &rotated,
+            0,
+            "FPS",
+            style,
+        );
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+            canvas.draw_sparkline_u16_rgb565(8, 6, 120, 44, &ring, head, "FPS", style);
+        }
+        assert_eq!(fb_ring, fb_rot);
+        assert_eq!(fb_ring, fb_canvas);
+
+        // Confirm border, fill, stroke, dashed target line, and header text all rendered.
+        let (mut has_stroke, mut has_fill, mut has_target, mut has_text) =
+            (false, false, false, false);
+        let target_col = style.target_line.unwrap().1;
+        for y in 6..50 {
+            for x in 8..128 {
+                let px = &fb_ring[y * stride + x * 2..y * stride + x * 2 + 2];
+                if px == style.stroke {
+                    has_stroke = true;
+                } else if Some([px[0], px[1]]) == style.fill {
+                    has_fill = true;
+                } else if px == target_col {
+                    has_target = true;
+                } else if px == style.text_fg {
+                    has_text = true;
+                }
+            }
+        }
+        assert!(has_stroke && has_fill && has_target && has_text);
+
+        // Auto-ceiling & dense downsampling (> width samples) do not panic and render stroke.
+        let dense: std::vec::Vec<u16> = (0..150).map(|i| ((i * 17) % 90) as u16).collect();
+        let mut auto_style = SparklineU16Style::default_for_order(order);
+        auto_style.ceiling = 0;
+        let mut fb_dense = vec![0u8; stride * fb_h];
+        draw_sparkline_u16_rgb565(
+            &mut fb_dense,
+            stride,
+            fb_w,
+            fb_h,
+            10,
+            52,
+            80,
+            40,
+            &dense,
+            37,
+            "",
+            auto_style,
+        );
+        assert!(fb_dense.as_chunks::<2>().0.contains(&auto_style.stroke));
+
+        // 2. draw_crosshair_target_rgb565: brackets, center gap, badge above & below flip, canvas parity.
+        let rstyle = TargetReticleStyle::default_for_order(order);
+        let mut fb_ret_free = vec![0u8; stride * fb_h];
+        let mut fb_ret_canvas = vec![0u8; stride * fb_h];
+        draw_crosshair_target_rgb565(
+            &mut fb_ret_free,
+            stride,
+            fb_w,
+            fb_h,
+            90,
+            52,
+            22,
+            18,
+            "#4 1.2m",
+            rstyle,
+        );
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_ret_canvas, stride, fb_w, fb_h, order);
+            canvas.draw_crosshair_target_rgb565(90, 52, 22, 18, "#4 1.2m", rstyle);
+        }
+        assert_eq!(fb_ret_free, fb_ret_canvas);
+
+        // Center dot at (90, 52) is fg, while open center gap at (92, 52) stays background (0).
+        let center_off = 52 * stride + 90 * 2;
+        assert_eq!(&fb_ret_free[center_off..center_off + 2], &rstyle.fg);
+        let gap_off = 52 * stride + 92 * 2;
+        assert_eq!(&fb_ret_free[gap_off..gap_off + 2], &[0u8, 0u8]);
+        // Badge text rendered above top bracket (y < 52 - 18 = 34).
+        let mut badge_above = false;
+        for y in 18..34 {
+            for x in 50..130 {
+                if fb_ret_free[y * stride + x * 2..y * stride + x * 2 + 2] == rstyle.badge_fg {
+                    badge_above = true;
+                }
+            }
+        }
+        assert!(badge_above);
+
+        // Near top edge (cy=12, hh=10): badge flips below bottom bracket (y > 22) and clips cleanly.
+        let mut fb_top = vec![0u8; stride * fb_h];
+        draw_crosshair_target_rgb565(&mut fb_top, stride, fb_w, fb_h, 6, 12, 12, 10, "B0", rstyle);
+        let mut badge_below = false;
+        for y in 23..40 {
+            for x in 0..40 {
+                if fb_top[y * stride + x * 2..y * stride + x * 2 + 2] == rstyle.badge_fg {
+                    badge_below = true;
+                }
+            }
+        }
+        assert!(badge_below);
     }
 }

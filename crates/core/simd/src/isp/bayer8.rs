@@ -10,7 +10,7 @@ use core::ops::Range;
 use styx_format::CfaOrder;
 
 use super::ae_awb::{GammaCurve, GammaLut};
-use crate::mcu::Btc4x4;
+use crate::mcu::{Btc4x4, ColorGate};
 
 /// Effective CFA order of a 2×2 window shifted vertically by 1 row (`y` odd).
 #[inline(always)]
@@ -4924,6 +4924,197 @@ pub fn fill_bayer8_bars_band(
     }
 }
 
+#[inline(always)]
+fn build_wb_u8_lut(gain_q8: u16) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let g = gain_q8 as u32;
+    let mut i = 0usize;
+    while i < 256 {
+        let v = ((i as u32) * g + 128) >> 8;
+        lut[i] = if v > 255 { 255 } else { v as u8 };
+        i += 1;
+    }
+    lut
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bayer_cell_matches_gate<const PATTERN: u8>(
+    tl: u8,
+    tr: u8,
+    bl: u8,
+    br: u8,
+    r_lut: &[u8; 256],
+    g_lut: &[u8; 256],
+    b_lut: &[u8; 256],
+    gate: ColorGate,
+) -> bool {
+    let (r_raw, g0, g1, b_raw) = match PATTERN {
+        0 => (tl, tr, bl, br), // Rggb
+        1 => (br, tr, bl, tl), // Bggr
+        2 => (tr, tl, br, bl), // Grbg
+        _ => (bl, tl, br, tr), // Gbrg
+    };
+    let g_avg = ((g0 as usize) + (g1 as usize)) >> 1;
+    gate.matches_rgb8(r_lut[r_raw as usize], g_lut[g_avg], b_lut[b_raw as usize])
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bayer8_half_color_mask_wb_row_u32_impl<const PATTERN: u8>(
+    top: &[u32],
+    bot: &[u32],
+    dst: &mut [u32],
+    out_words: usize,
+    r_lut: &[u8; 256],
+    g_lut: &[u8; 256],
+    b_lut: &[u8; 256],
+    gate: ColorGate,
+) {
+    for (wx, d) in dst[..out_words].iter_mut().enumerate() {
+        let ti = wx * 2;
+        let t0 = top[ti];
+        let b0 = bot[ti];
+        let t1 = top[ti + 1];
+        let b1 = bot[ti + 1];
+
+        let m0 = if bayer_cell_matches_gate::<PATTERN>(
+            (t0 & 0xFF) as u8,
+            ((t0 >> 8) & 0xFF) as u8,
+            (b0 & 0xFF) as u8,
+            ((b0 >> 8) & 0xFF) as u8,
+            r_lut,
+            g_lut,
+            b_lut,
+            gate,
+        ) {
+            0x0000_00FFu32
+        } else {
+            0
+        };
+        let m1 = if bayer_cell_matches_gate::<PATTERN>(
+            ((t0 >> 16) & 0xFF) as u8,
+            (t0 >> 24) as u8,
+            ((b0 >> 16) & 0xFF) as u8,
+            (b0 >> 24) as u8,
+            r_lut,
+            g_lut,
+            b_lut,
+            gate,
+        ) {
+            0x0000_FF00u32
+        } else {
+            0
+        };
+        let m2 = if bayer_cell_matches_gate::<PATTERN>(
+            (t1 & 0xFF) as u8,
+            ((t1 >> 8) & 0xFF) as u8,
+            (b1 & 0xFF) as u8,
+            ((b1 >> 8) & 0xFF) as u8,
+            r_lut,
+            g_lut,
+            b_lut,
+            gate,
+        ) {
+            0x00FF_0000u32
+        } else {
+            0
+        };
+        let m3 = if bayer_cell_matches_gate::<PATTERN>(
+            ((t1 >> 16) & 0xFF) as u8,
+            (t1 >> 24) as u8,
+            ((b1 >> 16) & 0xFF) as u8,
+            (b1 >> 24) as u8,
+            r_lut,
+            g_lut,
+            b_lut,
+            gate,
+        ) {
+            0xFF00_0000u32
+        } else {
+            0
+        };
+        *d = m0 | m1 | m2 | m3;
+    }
+}
+
+/// Aligned-`u32` half-resolution (2×2 cell → 1 mask byte) RAW8 Bayer (`Rggb`/`Bggr`/`Grbg`/`Gbrg`)
+/// → white-balanced binary `R8` (`0x00`/`0xFF`) color-target mask over half-res output rows
+/// `y_range`, with **zero intermediate RGB buffer** and **exact N-core band split parity**.
+///
+/// Precomputes three 256-byte WB gain tables on the stack (768 B total) from `gains_q8`
+/// (`[r_gain_q8, g_gain_q8, b_gain_q8]`, `256 == 1.0×`), reads 4 aligned `u32` words (two 2-row
+/// Bayer quads) per 4 output pixels, evaluates [`ColorGate::matches_rgb8`], and writes 1 aligned
+/// `u32` (`sb = 0` on RV32) ready to feed directly into [`crate::mcu::r8_erode_3x3_band`],
+/// [`crate::mcu::r8_dilate_3x3_band`], and [`crate::mcu::r8_find_blobs`].
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_half_color_mask_wb_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_width: usize,
+    pattern: CfaOrder,
+    gains_q8: [u16; 3],
+    gate: ColorGate,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (dst_width & 3) == 0,
+        "dst_width {dst_width} must be a multiple of 4 for aligned u32 half-res Bayer8 color mask"
+    );
+    if y_range.is_empty() || dst_width == 0 {
+        return;
+    }
+    let out_words = dst_width / 4;
+    let in_words = dst_width / 2;
+    assert!(
+        src_stride_u32 >= in_words && dst_stride_u32 >= out_words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than ({in_words}, {out_words})"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (2 * y_range.end - 1) * src_stride_u32 + in_words,
+        "src len {} too small for half-res y_range {:?}",
+        src.len(),
+        y_range
+    );
+    assert!(
+        dst_band.len() >= (rows - 1) * dst_stride_u32 + out_words,
+        "dst_band len {} too small for {} rows",
+        dst_band.len(),
+        rows
+    );
+
+    let r_lut = build_wb_u8_lut(gains_q8[0]);
+    let g_lut = build_wb_u8_lut(gains_q8[1]);
+    let b_lut = build_wb_u8_lut(gains_q8[2]);
+    let start = y_range.start;
+
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride_u32..(2 * y) * src_stride_u32 + in_words];
+        let bot = &src[(2 * y + 1) * src_stride_u32..(2 * y + 1) * src_stride_u32 + in_words];
+        let out =
+            &mut dst_band[(y - start) * dst_stride_u32..(y - start) * dst_stride_u32 + out_words];
+        match pattern {
+            CfaOrder::Rggb => bayer8_half_color_mask_wb_row_u32_impl::<0>(
+                top, bot, out, out_words, &r_lut, &g_lut, &b_lut, gate,
+            ),
+            CfaOrder::Bggr => bayer8_half_color_mask_wb_row_u32_impl::<1>(
+                top, bot, out, out_words, &r_lut, &g_lut, &b_lut, gate,
+            ),
+            CfaOrder::Grbg => bayer8_half_color_mask_wb_row_u32_impl::<2>(
+                top, bot, out, out_words, &r_lut, &g_lut, &b_lut, gate,
+            ),
+            CfaOrder::Gbrg => bayer8_half_color_mask_wb_row_u32_impl::<3>(
+                top, bot, out, out_words, &r_lut, &g_lut, &b_lut, gate,
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8220,6 +8411,152 @@ mod tests {
             }
             assert_eq!(sp_l, got_l_le);
             assert_eq!(sp_r, got_r_le);
+        }
+    }
+
+    #[test]
+    fn bayer8_half_color_mask_wb_matches_naive_oracle_all_cfa_and_splits() {
+        use crate::mcu::{
+            Blob, BlobConnectivity, r8_dilate_3x3_band, r8_erode_3x3_band, r8_find_blobs,
+        };
+
+        let (dst_w, dst_h) = (24usize, 14usize);
+        let (src_w, src_h) = (dst_w * 2, dst_h * 2);
+        let src_s = src_w / 4 + 2;
+        let dst_s = dst_w / 4 + 1;
+        let gains_q8 = [320u16, 256, 288];
+        let gate = ColorGate::red();
+
+        for pattern in PATTERNS {
+            // Generate a Bayer frame with a red block + 1-px noise speckle + random background.
+            let mut raw = vec![0u8; src_h * src_w];
+            let mut state = 0x9E37_79B9u32 ^ (pattern as u32);
+            for y in 0..src_h {
+                for x in 0..src_w {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let hx = x / 2;
+                    let hy = y / 2;
+                    let (r, g, b) = if (6..12).contains(&hx) && (4..10).contains(&hy) {
+                        (185u8, 22u8, 20u8) // after R gain 320/256 -> ~231 -> strong red target
+                    } else if hx == 2 && hy == 2 {
+                        (190u8, 15u8, 15u8) // isolated 1-px speckle
+                    } else {
+                        let v = ((state >> 24) & 0x7F) as u8;
+                        (v, v, v) // desaturated background
+                    };
+                    let px = match (pattern, y & 1, x & 1) {
+                        (CfaOrder::Rggb, 0, 0)
+                        | (CfaOrder::Bggr, 1, 1)
+                        | (CfaOrder::Grbg, 0, 1)
+                        | (CfaOrder::Gbrg, 1, 0) => r,
+                        (CfaOrder::Rggb, 1, 1)
+                        | (CfaOrder::Bggr, 0, 0)
+                        | (CfaOrder::Grbg, 1, 0)
+                        | (CfaOrder::Gbrg, 0, 1) => b,
+                        _ => g,
+                    };
+                    raw[y * src_w + x] = px;
+                }
+            }
+
+            let mut src_u32 = vec![0u32; src_h * src_s];
+            for y in 0..src_h {
+                for wx in 0..(src_w / 4) {
+                    let b = &raw[y * src_w + wx * 4..y * src_w + wx * 4 + 4];
+                    src_u32[y * src_s + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            let mut got = vec![0x5555_5555u32; dst_h * dst_s];
+            bayer8_half_color_mask_wb_band(
+                &src_u32,
+                src_s,
+                &mut got,
+                dst_s,
+                dst_w,
+                pattern,
+                gains_q8,
+                gate,
+                0..dst_h,
+            );
+
+            // Independent naive byte oracle.
+            let apply_gain =
+                |v: u8, g: u16| -> u8 { (((v as u32) * (g as u32) + 128) >> 8).min(255) as u8 };
+            for hy in 0..dst_h {
+                for hx in 0..dst_w {
+                    let tl = raw[(2 * hy) * src_w + (2 * hx)];
+                    let tr = raw[(2 * hy) * src_w + (2 * hx + 1)];
+                    let bl = raw[(2 * hy + 1) * src_w + (2 * hx)];
+                    let br = raw[(2 * hy + 1) * src_w + (2 * hx + 1)];
+                    let (r0, g0, g1, b0) = match pattern {
+                        CfaOrder::Rggb => (tl, tr, bl, br),
+                        CfaOrder::Bggr => (br, tr, bl, tl),
+                        CfaOrder::Grbg => (tr, tl, br, bl),
+                        CfaOrder::Gbrg => (bl, tl, br, tr),
+                    };
+                    let r8 = apply_gain(r0, gains_q8[0]);
+                    let g8 = apply_gain(((g0 as u16 + g1 as u16) >> 1) as u8, gains_q8[1]);
+                    let b8 = apply_gain(b0, gains_q8[2]);
+                    let want = if gate.matches_rgb8(r8, g8, b8) {
+                        0xFFu8
+                    } else {
+                        0x00u8
+                    };
+                    let got_b = got[hy * dst_s + (hx / 4)].to_le_bytes()[hx & 3];
+                    assert_eq!(got_b, want, "pattern={pattern:?} ({hx},{hy})");
+                }
+            }
+
+            // 3-band split parity.
+            let mut split = vec![0x5555_5555u32; dst_h * dst_s];
+            for band in [0..4, 4..10, 10..dst_h] {
+                bayer8_half_color_mask_wb_band(
+                    &src_u32,
+                    src_s,
+                    &mut split[band.start * dst_s..],
+                    dst_s,
+                    dst_w,
+                    pattern,
+                    gains_q8,
+                    gate,
+                    band,
+                );
+            }
+            assert_eq!(split, got);
+
+            // End-to-end robotics pipeline: Bayer8 -> color mask -> SWAR erode -> SWAR dilate -> r8_find_blobs.
+            let mut eroded = vec![0u32; dst_h * dst_s];
+            let mut opened = vec![0u32; dst_h * dst_s];
+            r8_erode_3x3_band(&got, dst_s, &mut eroded, dst_s, dst_w, dst_h, 0..dst_h);
+            r8_dilate_3x3_band(&eroded, dst_s, &mut opened, dst_s, dst_w, dst_h, 0..dst_h);
+            let mut mask_u8 = vec![0u8; dst_h * dst_w];
+            for y in 0..dst_h {
+                for wx in 0..(dst_w / 4) {
+                    let b = opened[y * dst_s + wx].to_le_bytes();
+                    mask_u8[y * dst_w + wx * 4..y * dst_w + wx * 4 + 4].copy_from_slice(&b);
+                }
+            }
+            let mut blobs = [Blob::default(); 8];
+            let count = r8_find_blobs(
+                &mask_u8,
+                dst_w,
+                dst_w,
+                dst_h,
+                1,
+                4,
+                BlobConnectivity::Four,
+                &mut blobs,
+            );
+            assert_eq!(
+                count, 1,
+                "speckle should be removed leaving 1 clean target blob"
+            );
+            assert_eq!(blobs[0].area, 36);
+            assert_eq!(
+                (blobs[0].x0, blobs[0].y0, blobs[0].x1, blobs[0].y1),
+                (6, 4, 11, 9)
+            );
         }
     }
 }
