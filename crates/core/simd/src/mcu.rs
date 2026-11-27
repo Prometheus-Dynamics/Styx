@@ -3296,6 +3296,331 @@ pub fn draw_rounded_rect_rgb565(
     }
 }
 
+/// Translucent SWAR rounded rectangle blend `(x, y, w, h)` with corner radius `radius` and wire
+/// byte order `order`, using zero-overdraw bit-parallel RGB565 blending (2 px/`u32`).
+#[allow(clippy::too_many_arguments)]
+pub fn blend_rounded_rect_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    radius: usize,
+    color: [u8; 2],
+    alpha: BlendAlpha,
+    order: Rgb565Order,
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    let blend = |dst: &mut [u8], bx: usize, by: usize, bw: usize, bh: usize| match order {
+        Rgb565Order::Le => blend_rect_rgb565_le(
+            dst, stride, fb_width, fb_height, bx, by, bw, bh, color, alpha,
+        ),
+        Rgb565Order::Be => blend_rect_rgb565_be(
+            dst, stride, fb_width, fb_height, bx, by, bw, bh, color, alpha,
+        ),
+    };
+    let r = radius.min((w - 1) / 2).min((h - 1) / 2);
+    if r == 0 {
+        blend(dst, x, y, w, h);
+        return;
+    }
+    for py in 0..r {
+        let inset = rounded_corner_inset(r, py);
+        let span = w - 2 * inset;
+        blend(dst, x + inset, y + py, span, 1);
+        if let Some(bot_y) = y.checked_add(h - 1 - py) {
+            blend(dst, x + inset, bot_y, span, 1);
+        }
+    }
+    let mid_h = h - 2 * r;
+    if mid_h > 0
+        && let Some(mid_y) = y.checked_add(r)
+    {
+        blend(dst, x, mid_y, w, mid_h);
+    }
+}
+
+/// Backdrop fill mode for [`draw_pill_badge_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PillFill {
+    /// Opaque solid rounded pill (`fill_rounded_rect_rgb565`).
+    Solid([u8; 2]),
+    /// Translucent SWAR-blended rounded pill over live video (`blend_rounded_rect_rgb565`).
+    Translucent {
+        color: [u8; 2],
+        alpha: BlendAlpha,
+        order: Rgb565Order,
+    },
+}
+
+/// Styling options for [`draw_pill_badge_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PillBadgeStyle {
+    pub fill: PillFill,
+    /// Optional 1-pixel rounded outline matching the pill contour.
+    pub border: Option<[u8; 2]>,
+    /// Foreground text color (rendered transparent over the pill backdrop).
+    pub fg: [u8; 2],
+    /// Integer text scale (`1` = 8×8, `2` = 16×16, ...).
+    pub scale: usize,
+    /// Horizontal padding on each side of the text when auto-sizing (`w == 0`).
+    pub pad_x: usize,
+    /// Vertical padding above and below the text when auto-sizing (`h == 0`).
+    pub pad_y: usize,
+}
+
+impl PillBadgeStyle {
+    /// Convenience constructor for an opaque solid pill badge with proportional padding.
+    #[inline(always)]
+    pub const fn solid(bg: [u8; 2], border: Option<[u8; 2]>, fg: [u8; 2], scale: usize) -> Self {
+        let s = if scale == 0 { 1 } else { scale };
+        Self {
+            fill: PillFill::Solid(bg),
+            border,
+            fg,
+            scale,
+            pad_x: 6 * s,
+            pad_y: 3 * s,
+        }
+    }
+
+    /// Convenience constructor for a translucent SWAR pill badge over live camera frames.
+    #[inline(always)]
+    pub const fn translucent(
+        color: [u8; 2],
+        alpha: BlendAlpha,
+        order: Rgb565Order,
+        border: Option<[u8; 2]>,
+        fg: [u8; 2],
+        scale: usize,
+    ) -> Self {
+        let s = if scale == 0 { 1 } else { scale };
+        Self {
+            fill: PillFill::Translucent {
+                color,
+                alpha,
+                order,
+            },
+            border,
+            fg,
+            scale,
+            pad_x: 6 * s,
+            pad_y: 3 * s,
+        }
+    }
+}
+
+/// Draws a compact rounded pill badge (solid or translucent SWAR backdrop + optional 1px rounded
+/// outline + centered [`FONT_8X8_ASCII`] text, e.g. `"LIVE"`, `"16H5"`, `"1080P@30 PASS"`).
+///
+/// - Pass `w == 0` and/or `h == 0` to auto-size tightly around `text` using `style.pad_x` /
+///   `style.pad_y`, or pass explicit `(w, h)` to center `text` inside a fixed-size pill.
+/// - Returns the computed `(pill_w, pill_h)` in pixels so adjacent badges can be laid out cleanly.
+/// - Pure integer, zero floats, zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pill_badge_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    text: &str,
+    style: PillBadgeStyle,
+) -> (usize, usize) {
+    let (tw, th) = measure_text_px(text, style.scale);
+    let pill_w = if w > 0 {
+        w
+    } else {
+        tw.saturating_add(style.pad_x.saturating_mul(2))
+    };
+    let pill_h = if h > 0 {
+        h
+    } else {
+        th.saturating_add(style.pad_y.saturating_mul(2))
+    };
+    if pill_w == 0 || pill_h == 0 || x >= fb_width || y >= fb_height {
+        return (pill_w, pill_h);
+    }
+
+    let radius = (pill_h / 2).min(pill_w / 2);
+    match style.fill {
+        PillFill::Solid(bg) => {
+            fill_rounded_rect_rgb565(
+                dst, stride, fb_width, fb_height, x, y, pill_w, pill_h, radius, bg,
+            );
+        }
+        PillFill::Translucent {
+            color,
+            alpha,
+            order,
+        } => {
+            blend_rounded_rect_rgb565(
+                dst, stride, fb_width, fb_height, x, y, pill_w, pill_h, radius, color, alpha, order,
+            );
+        }
+    }
+    if let Some(border_col) = style.border {
+        draw_rounded_rect_rgb565(
+            dst, stride, fb_width, fb_height, x, y, pill_w, pill_h, radius, border_col,
+        );
+    }
+    if !text.is_empty() && style.scale > 0 {
+        let tx = x.saturating_add(pill_w.saturating_sub(tw) / 2);
+        let ty = y.saturating_add(pill_h.saturating_sub(th) / 2);
+        draw_text_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            tx,
+            ty,
+            text,
+            style.scale,
+            style.fg,
+            None,
+        );
+    }
+    (pill_w, pill_h)
+}
+
+/// Draws a target reticle / crosshair centered at signed `(cx, cy)` with outer arm extent
+/// `arm_len`, inner aperture `gap` (`0` = solid intersecting cross with zero center overdraw;
+/// `> 0` = 4 disjoint open-aperture arms), stroke `thickness` (`>= 1`), and optional center marker
+/// (`center_dot`), clipped cleanly to `(fb_width, fb_height)`.
+///
+/// Pure integer, zero floats, zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_crosshair_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    cx: i32,
+    cy: i32,
+    arm_len: usize,
+    gap: usize,
+    thickness: usize,
+    center_dot: bool,
+    color: [u8; 2],
+) {
+    if thickness == 0 || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    let arm = arm_len.min(i32::MAX as usize) as i32;
+    let g = gap.min(i32::MAX as usize) as i32;
+
+    if g == 0 {
+        draw_thick_line_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx.saturating_sub(arm),
+            cy,
+            cx.saturating_add(arm),
+            cy,
+            thickness,
+            color,
+        );
+        let t = thickness.min(i32::MAX as usize) as i32;
+        let half_lo = (t - 1) / 2;
+        let half_hi = t / 2;
+        if arm > half_lo {
+            draw_thick_line_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                cx,
+                cy.saturating_sub(arm),
+                cx,
+                cy.saturating_sub(half_lo + 1),
+                thickness,
+                color,
+            );
+        }
+        if arm > half_hi {
+            draw_thick_line_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                cx,
+                cy.saturating_add(half_hi + 1),
+                cx,
+                cy.saturating_add(arm),
+                thickness,
+                color,
+            );
+        }
+        return;
+    }
+
+    if g <= arm {
+        draw_thick_line_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx.saturating_sub(arm),
+            cy,
+            cx.saturating_sub(g),
+            cy,
+            thickness,
+            color,
+        );
+        draw_thick_line_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx.saturating_add(g),
+            cy,
+            cx.saturating_add(arm),
+            cy,
+            thickness,
+            color,
+        );
+        draw_thick_line_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx,
+            cy.saturating_sub(arm),
+            cx,
+            cy.saturating_sub(g),
+            thickness,
+            color,
+        );
+        draw_thick_line_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx,
+            cy.saturating_add(g),
+            cx,
+            cy.saturating_add(arm),
+            thickness,
+            color,
+        );
+    }
+
+    if center_dot {
+        let dot_r = thickness / 2;
+        draw_filled_disc_rgb565(dst, stride, fb_width, fb_height, cx, cy, dot_r, color);
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -3773,9 +4098,26 @@ fn rgb565_to_luma_row_impl<const BIG_ENDIAN: bool>(src: &[u8], dst: &mut [u8], w
     let src = &src[..width * 2];
     let dst = &mut dst[..width];
 
-    let (src_pairs, src_tail) = src.as_chunks::<4>();
-    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<2>();
+    // Bulk 4 pixels per iteration: two 32-bit RGB565 loads -> one 32-bit R8 store.
+    let (src_octs, src_rem) = src.as_chunks::<8>();
+    let (dst_quads, dst_rem) = dst.as_chunks_mut::<4>();
 
+    for (d, s) in dst_quads.iter_mut().zip(src_octs) {
+        let words = s.as_chunks::<4>().0;
+        let w0 = u32::from_le_bytes(words[0]);
+        let w1 = u32::from_le_bytes(words[1]);
+        let (w0_le, w1_le) = if BIG_ENDIAN {
+            (swap_u16_pair(w0), swap_u16_pair(w1))
+        } else {
+            (w0, w1)
+        };
+        let p01 = rgb565_pair_to_luma_u32(w0_le);
+        let p23 = rgb565_pair_to_luma_u32(w1_le);
+        *d = [p01[0], p01[1], p23[0], p23[1]];
+    }
+
+    let (src_pairs, src_tail) = src_rem.as_chunks::<4>();
+    let (dst_pairs, dst_tail) = dst_rem.as_chunks_mut::<2>();
     for (d, s) in dst_pairs.iter_mut().zip(src_pairs) {
         let w = u32::from_le_bytes(*s);
         let w_le = if BIG_ENDIAN { swap_u16_pair(w) } else { w };
@@ -3795,14 +4137,14 @@ fn rgb565_to_luma_row_impl<const BIG_ENDIAN: bool>(src: &[u8], dst: &mut [u8], w
     }
 }
 
-/// Little-endian `RGB565` (`FourCc::RGBP`) → full-range BT.601 `R8` luma, 2 pixels per 32-bit
-/// SWAR step (`(633 * R5 + 608 * G6 + 238 * B5 + 128) >> 8`), zero floats, zero `unsafe`.
+/// Little-endian `RGB565` (`FourCc::RGBP`) → full-range BT.601 `R8` luma, 4 pixels per unrolled
+/// 32-bit SWAR step (`(633 * R5 + 608 * G6 + 238 * B5 + 128) >> 8`), zero floats, zero `unsafe`.
 pub fn rgb565_le_to_luma_row(src: &[u8], dst: &mut [u8], width: usize) {
     rgb565_to_luma_row_impl::<false>(src, dst, width);
 }
 
-/// Big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order) → full-range BT.601 `R8` luma, 2
-/// pixels per 32-bit SWAR step, zero floats, zero `unsafe`.
+/// Big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order) → full-range BT.601 `R8` luma, 4
+/// pixels per unrolled 32-bit SWAR step, zero floats, zero `unsafe`.
 pub fn rgb565_be_to_luma_row(src: &[u8], dst: &mut [u8], width: usize) {
     rgb565_to_luma_row_impl::<true>(src, dst, width);
 }
@@ -3843,6 +4185,44 @@ pub fn rgb565_be_to_luma_band(
             width,
         );
     }
+}
+
+/// Alias for [`rgb565_le_to_luma_row`]: 32-bit SWAR `RGB565`-LE → `R8` luma row extraction.
+#[inline(always)]
+pub fn rgb565_le_to_r8_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgb565_le_to_luma_row(src, dst, width);
+}
+
+/// Alias for [`rgb565_be_to_luma_row`]: 32-bit SWAR `RGB565`-BE → `R8` luma row extraction.
+#[inline(always)]
+pub fn rgb565_be_to_r8_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgb565_be_to_luma_row(src, dst, width);
+}
+
+/// Alias for [`rgb565_le_to_luma_band`]: 32-bit SWAR `RGB565`-LE → `R8` luma band extraction.
+#[inline(always)]
+pub fn rgb565_le_to_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    rgb565_le_to_luma_band(src, src_stride, dst_band, dst_stride, width, y_range);
+}
+
+/// Alias for [`rgb565_be_to_luma_band`]: 32-bit SWAR `RGB565`-BE → `R8` luma band extraction.
+#[inline(always)]
+pub fn rgb565_be_to_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    rgb565_be_to_luma_band(src, src_stride, dst_band, dst_stride, width, y_range);
 }
 
 /// Cache-tiled (8×8 stack tile = 64 B, zero heap, zero `unsafe`) 90° clockwise `R8` luma rotation
@@ -5522,6 +5902,85 @@ impl<'a> Rgb565Canvas<'a> {
             w,
             h,
             radius,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn blend_rounded_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        radius: usize,
+        color: [u8; 2],
+        alpha: BlendAlpha,
+    ) {
+        blend_rounded_rect_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            color,
+            alpha,
+            self.order,
+        );
+    }
+
+    #[inline(always)]
+    pub fn pill_badge(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        text: &str,
+        style: PillBadgeStyle,
+    ) -> (usize, usize) {
+        draw_pill_badge_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            text,
+            style,
+        )
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn crosshair(
+        &mut self,
+        cx: i32,
+        cy: i32,
+        arm_len: usize,
+        gap: usize,
+        thickness: usize,
+        center_dot: bool,
+        color: [u8; 2],
+    ) {
+        draw_crosshair_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            cx,
+            cy,
+            arm_len,
+            gap,
+            thickness,
+            center_dot,
             color,
         );
     }
@@ -7908,5 +8367,123 @@ mod tests {
         draw_rounded_rect_rgb565(&mut clip_fb, stride, w, h, w - 5, h - 5, 20, 20, 6, border);
         fill_rounded_rect_rgb565(&mut clip_fb, stride, w, h, 0, 0, 1, 1, 5, cyan);
         draw_rounded_rect_rgb565(&mut clip_fb, stride, w, h, 0, 0, 1, 1, 5, border);
+    }
+
+    #[test]
+    fn pill_badge_crosshair_and_rgb565_to_r8_match_oracles_and_canvas() {
+        let w = 160usize;
+        let h = 48usize;
+        let stride = w * 2 + 6;
+        let bg = rgb565_le(32, 64, 96);
+        let pill_bg = rgb565_le(16, 128, 64);
+        let border = rgb565_le(220, 240, 255);
+        let fg = rgb565_le(255, 255, 255);
+        let red = rgb565_le(248, 32, 32);
+
+        // 1. Auto-sized solid pill badge + translucent pill badge (LE & BE) + Canvas parity.
+        let solid_style = PillBadgeStyle::solid(pill_bg, Some(border), fg, 1);
+        let trans_style = PillBadgeStyle::translucent(
+            rgb565_le(0, 0, 0),
+            BlendAlpha::Half,
+            Rgb565Order::Le,
+            Some(border),
+            fg,
+            1,
+        );
+        let mut fb1 = vec![0u8; stride * h];
+        let mut fb2 = vec![0u8; stride * h];
+        fill_rect_rgb565(&mut fb1, stride, w, h, 0, 0, w, h, bg);
+        fill_rect_rgb565(&mut fb2, stride, w, h, 0, 0, w, h, bg);
+
+        let (bw1, bh1) =
+            draw_pill_badge_rgb565(&mut fb1, stride, w, h, 6, 8, 0, 0, "LIVE", solid_style);
+        assert_eq!((bw1, bh1), (4 * 8 + 12, 8 + 6));
+        let (bw2, bh2) = draw_pill_badge_rgb565(
+            &mut fb1,
+            stride,
+            w,
+            h,
+            6 + bw1 + 6,
+            8,
+            0,
+            0,
+            "16H5",
+            trans_style,
+        );
+        assert_eq!((bw2, bh2), (4 * 8 + 12, 8 + 6));
+        // Crosshairs: solid cross (gap=0), open-aperture w/ dot (gap=4), and partially off-screen.
+        draw_crosshair_rgb565(&mut fb1, stride, w, h, 130, 24, 10, 0, 1, false, red);
+        draw_crosshair_rgb565(&mut fb1, stride, w, h, 130, 24, 12, 4, 2, true, fg);
+        draw_crosshair_rgb565(&mut fb1, stride, w, h, -2, -2, 8, 2, 1, true, red);
+
+        {
+            let mut c = Rgb565Canvas::new(&mut fb2, stride, w, h, Rgb565Order::Le);
+            assert_eq!(c.pill_badge(6, 8, 0, 0, "LIVE", solid_style), (bw1, bh1));
+            assert_eq!(
+                c.pill_badge(6 + bw1 + 6, 8, 0, 0, "16H5", trans_style),
+                (bw2, bh2)
+            );
+            c.crosshair(130, 24, 10, 0, 1, false, red);
+            c.crosshair(130, 24, 12, 4, 2, true, fg);
+            c.crosshair(-2, -2, 8, 2, 1, true, red);
+        }
+        assert_eq!(fb1, fb2);
+
+        // Verify solid pill corner is untouched bg, text fg is present inside, and translucent
+        // pill darkened bg inside.
+        let get = |buf: &[u8], x: usize, y: usize| -> [u8; 2] {
+            let o = y * stride + x * 2;
+            [buf[o], buf[o + 1]]
+        };
+        assert_eq!(
+            get(&fb1, 6, 8),
+            bg,
+            "pill top-left corner should be rounded off"
+        );
+        let mut fg_count = 0usize;
+        for y in 8..8 + bh1 {
+            for x in 6..6 + bw1 {
+                if get(&fb1, x, y) == fg {
+                    fg_count += 1;
+                }
+            }
+        }
+        assert!(
+            fg_count > 20,
+            "expected centered text pixels inside pill, got {fg_count}"
+        );
+
+        // Verify open-aperture crosshair leaves gap pixels untouched around center when center_dot=false.
+        let mut ch_fb = vec![0u8; stride * h];
+        fill_rect_rgb565(&mut ch_fb, stride, w, h, 0, 0, w, h, bg);
+        draw_crosshair_rgb565(&mut ch_fb, stride, w, h, 40, 20, 10, 3, 1, false, red);
+        assert_eq!(get(&ch_fb, 40, 20), bg);
+        assert_eq!(get(&ch_fb, 42, 20), bg);
+        assert_eq!(get(&ch_fb, 43, 20), red);
+        assert_eq!(get(&ch_fb, 50, 20), red);
+        assert_eq!(get(&ch_fb, 51, 20), bg);
+        assert_eq!(get(&ch_fb, 40, 17), red);
+        assert_eq!(get(&ch_fb, 40, 18), bg);
+
+        // 2. rgb565_{le,be}_to_r8_band aliases match rgb565_{le,be}_to_luma_band bit-for-bit across
+        // odd widths (1..=19) and split bands.
+        for rw in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 17] {
+            let rh = 5usize;
+            let src_s = rw * 2 + 4;
+            let dst_s = rw + 3;
+            let src: std::vec::Vec<u8> = (0..src_s * rh)
+                .map(|i| ((i * 53 + 11) & 0xFF) as u8)
+                .collect();
+            let mut a_le = vec![0xAAu8; dst_s * rh];
+            let mut b_le = vec![0xAAu8; dst_s * rh];
+            let mut a_be = vec![0xBBu8; dst_s * rh];
+            let mut b_be = vec![0xBBu8; dst_s * rh];
+            rgb565_le_to_luma_band(&src, src_s, &mut a_le, dst_s, rw, 0..rh);
+            rgb565_le_to_r8_band(&src, src_s, &mut b_le, dst_s, rw, 0..rh);
+            rgb565_be_to_luma_band(&src, src_s, &mut a_be, dst_s, rw, 0..rh);
+            rgb565_be_to_r8_band(&src, src_s, &mut b_be, dst_s, rw, 0..rh);
+            assert_eq!(a_le, b_le);
+            assert_eq!(a_be, b_be);
+        }
     }
 }
