@@ -16208,6 +16208,210 @@ pub fn draw_touch_toggle_rgb565(
     }
 }
 
+/// Pure-integer, zero-allocation bilinear quadrilateral rectifier warping an arbitrary skewed quad
+/// from an `R8` luma frame into a flat `dst_width × dst_height` `R8` patch (e.g. zoomed fiducial
+/// tag or 2D barcode inspection thumbnails on embedded HUDs).
+///
+/// - `corners_q4`: 4 source corner coordinates `(x_q4, y_q4)` in Q4 fixed point (`16 == 1.0` px)
+///   in clockwise order `[top_left, top_right, bottom_right, bottom_left]`.
+/// - Interpolates vertical quad edges in Q12 (`wy ∈ 0..=4096`), advances each scanline with a
+///   zero-division Q16 incremental DDA (`cur_x_q16 += step_x_q16`), and samples `src` with exact
+///   Q4 (`16 × 16 → >> 8`) bilinear filtering. Out-of-bounds samples fill with `border_value`.
+/// - Pure `#![no_std]`, zero floats, zero per-pixel division, zero 64-bit math, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_rectify_quad_q12(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    dst_height: usize,
+    corners_q4: [(i16, i16); 4],
+    border_value: u8,
+) {
+    if dst_width == 0 || dst_height == 0 {
+        return;
+    }
+    assert!(
+        dst_stride >= dst_width,
+        "dst_stride {dst_stride} smaller than dst_width {dst_width}"
+    );
+    assert!(
+        dst.len() >= (dst_height - 1) * dst_stride + dst_width,
+        "dst len {} too small for {}x{} stride {}",
+        dst.len(),
+        dst_width,
+        dst_height,
+        dst_stride
+    );
+    if src_width > 0 && src_height > 0 {
+        assert!(
+            src_stride >= src_width,
+            "src_stride {src_stride} smaller than src_width {src_width}"
+        );
+        assert!(
+            src.len() >= (src_height - 1) * src_stride + src_width,
+            "src len {} too small for {}x{} stride {}",
+            src.len(),
+            src_width,
+            src_height,
+            src_stride
+        );
+    }
+
+    let p00 = corners_q4[0]; // top-left
+    let p10 = corners_q4[1]; // top-right
+    let p11 = corners_q4[2]; // bottom-right
+    let p01 = corners_q4[3]; // bottom-left
+
+    let max_dx = (dst_width - 1).max(1) as i32;
+    let max_dy = (dst_height - 1).max(1);
+
+    for y in 0..dst_height {
+        let wy = if dst_height == 1 {
+            0i32
+        } else {
+            ((y * 4096 + (max_dy >> 1)) / max_dy) as i32
+        };
+        let inv_wy = 4096 - wy;
+
+        // Exact Q16 edge endpoints (Q4 * Q12 = Q16, max magnitude <= 1.34e8 << i32::MAX).
+        let lx_q16 = (p00.0 as i32) * inv_wy + (p01.0 as i32) * wy;
+        let ly_q16 = (p00.1 as i32) * inv_wy + (p01.1 as i32) * wy;
+        let rx_q16 = (p10.0 as i32) * inv_wy + (p11.0 as i32) * wy;
+        let ry_q16 = (p10.1 as i32) * inv_wy + (p11.1 as i32) * wy;
+
+        let step_x_q16 = if dst_width == 1 {
+            0
+        } else {
+            let num = rx_q16 - lx_q16;
+            if num >= 0 {
+                (num + (max_dx >> 1)) / max_dx
+            } else {
+                (num - (max_dx >> 1)) / max_dx
+            }
+        };
+        let step_y_q16 = if dst_width == 1 {
+            0
+        } else {
+            let num = ry_q16 - ly_q16;
+            if num >= 0 {
+                (num + (max_dx >> 1)) / max_dx
+            } else {
+                (num - (max_dx >> 1)) / max_dx
+            }
+        };
+
+        let mut cur_x_q16 = lx_q16;
+        let mut cur_y_q16 = ly_q16;
+        let drow = &mut dst[y * dst_stride..y * dst_stride + dst_width];
+
+        for px in drow.iter_mut() {
+            let sx_q4 = (cur_x_q16 + 2048) >> 12;
+            let sy_q4 = (cur_y_q16 + 2048) >> 12;
+            cur_x_q16 += step_x_q16;
+            cur_y_q16 += step_y_q16;
+
+            if sx_q4 < 0 || sy_q4 < 0 {
+                *px = border_value;
+                continue;
+            }
+            let ix = (sx_q4 >> 4) as usize;
+            let iy = (sy_q4 >> 4) as usize;
+            let fx = sx_q4 & 15;
+            let fy = sy_q4 & 15;
+
+            if ix + 1 < src_width && iy + 1 < src_height {
+                let off0 = iy * src_stride + ix;
+                let off1 = off0 + src_stride;
+                let a = src[off0] as i32;
+                let b = src[off0 + 1] as i32;
+                let c = src[off1] as i32;
+                let d = src[off1 + 1] as i32;
+                let top = (a << 4) + (b - a) * fx;
+                let bot = (c << 4) + (d - c) * fx;
+                *px = (((top << 4) + (bot - top) * fy + 128) >> 8) as u8;
+            } else if ix < src_width && iy < src_height {
+                if (ix + 1 >= src_width && fx > 0) || (iy + 1 >= src_height && fy > 0) {
+                    *px = border_value;
+                } else {
+                    let ix1 = (ix + 1).min(src_width - 1);
+                    let iy1 = (iy + 1).min(src_height - 1);
+                    let a = src[iy * src_stride + ix] as i32;
+                    let b = src[iy * src_stride + ix1] as i32;
+                    let c = src[iy1 * src_stride + ix] as i32;
+                    let d = src[iy1 * src_stride + ix1] as i32;
+                    let top = (a << 4) + (b - a) * fx;
+                    let bot = (c << 4) + (d - c) * fx;
+                    *px = (((top << 4) + (bot - top) * fy + 128) >> 8) as u8;
+                }
+            } else {
+                *px = border_value;
+            }
+        }
+    }
+}
+
+/// Renders a 12-edge projected 3D AR wireframe cube onto an `RGB565` framebuffer from 8 screen-space
+/// vertices `verts` (e.g. projected from a 6-DOF fiducial marker pose).
+///
+/// Vertex layout:
+/// - `verts[0..4]`: base face quad in cyclic order (`0→1→2→3→0`), drawn first in `base_color`.
+/// - `verts[4..8]`: raised top face quad in matching cyclic order (`4→5→6→7→4`), drawn last in
+///   `top_color` so it cleanly overlays the base and pillars.
+/// - Vertical pillars `(0→4, 1→5, 2→6, 3→7)` drawn in `pillar_color`.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`,
+/// endianness-agnostic, clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_3d_wireframe_cube_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    verts: &[(i32, i32); 8],
+    base_color: [u8; 2],
+    top_color: [u8; 2],
+    pillar_color: [u8; 2],
+    thickness: usize,
+) {
+    if thickness == 0 || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    const BASE_EDGES: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (3, 0)];
+    const PILLAR_EDGES: [(usize, usize); 4] = [(0, 4), (1, 5), (2, 6), (3, 7)];
+    const TOP_EDGES: [(usize, usize); 4] = [(4, 5), (5, 6), (6, 7), (7, 4)];
+
+    for &(a, b) in &BASE_EDGES {
+        draw_thick_line_rgb565(
+            dst, stride, fb_width, fb_height, verts[a].0, verts[a].1, verts[b].0, verts[b].1,
+            thickness, base_color,
+        );
+    }
+    for &(a, b) in &PILLAR_EDGES {
+        draw_thick_line_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            verts[a].0,
+            verts[a].1,
+            verts[b].0,
+            verts[b].1,
+            thickness,
+            pillar_color,
+        );
+    }
+    for &(a, b) in &TOP_EDGES {
+        draw_thick_line_rgb565(
+            dst, stride, fb_width, fb_height, verts[a].0, verts[a].1, verts[b].0, verts[b].1,
+            thickness, top_color,
+        );
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19691,6 +19895,30 @@ impl<'a> Rgb565Canvas<'a> {
             self.height,
             toggle,
             style,
+        );
+    }
+
+    /// Renders a 12-edge projected 3D AR wireframe cube (`verts[0..4]` base, `verts[4..8]` top,
+    /// `0..4 → 4..8` pillars) directly onto this canvas, clipped cleanly to canvas bounds.
+    #[inline(always)]
+    pub fn draw_3d_wireframe_cube_rgb565(
+        &mut self,
+        verts: &[(i32, i32); 8],
+        base_color: [u8; 2],
+        top_color: [u8; 2],
+        pillar_color: [u8; 2],
+        thickness: usize,
+    ) {
+        draw_3d_wireframe_cube_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            verts,
+            base_color,
+            top_color,
+            pillar_color,
+            thickness,
         );
     }
 }
@@ -27605,5 +27833,162 @@ mod tests {
             &fb_free[128 * stride + 184 * 2..128 * stride + 184 * 2 + 2],
             &tog_style.knob_fg
         );
+    }
+
+    #[test]
+    fn r8_rectify_quad_q12_identity_rotated_skewed_and_border() {
+        let (sw, sh) = (64usize, 48usize);
+        let src_s = sw + 7;
+        let mut src = vec![0u8; src_s * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                src[y * src_s + x] = ((x * 3 + y * 5 + 10) & 255) as u8;
+            }
+        }
+
+        // 1. Axis-aligned sub-rect copy (exact identity).
+        let (dw, dh, dst_s) = (16usize, 12usize, 21usize);
+        let corners_id = [
+            (10 * 16, 8 * 16),
+            (25 * 16, 8 * 16),
+            (25 * 16, 19 * 16),
+            (10 * 16, 19 * 16),
+        ];
+        let mut out_id = vec![0xAAu8; dst_s * dh];
+        r8_rectify_quad_q12(
+            &src,
+            src_s,
+            sw,
+            sh,
+            &mut out_id,
+            dst_s,
+            dw,
+            dh,
+            corners_id,
+            99,
+        );
+        for y in 0..dh {
+            for x in 0..dw {
+                assert_eq!(out_id[y * dst_s + x], src[(8 + y) * src_s + (10 + x)]);
+            }
+        }
+
+        // 2. 90-degree clockwise rotated quad maps columns to rows accurately.
+        let corners_rot90 = [
+            (25 * 16, 8 * 16),  // TL -> top-right of src rect
+            (25 * 16, 23 * 16), // TR -> bottom-right of src rect
+            (10 * 16, 23 * 16), // BR -> bottom-left of src rect
+            (10 * 16, 8 * 16),  // BL -> top-left of src rect
+        ];
+        let mut out_rot = vec![0u8; 16 * 16];
+        r8_rectify_quad_q12(
+            &src,
+            src_s,
+            sw,
+            sh,
+            &mut out_rot,
+            16,
+            16,
+            16,
+            corners_rot90,
+            99,
+        );
+        assert_eq!(out_rot[0], src[8 * src_s + 25]);
+        assert_eq!(out_rot[15], src[23 * src_s + 25]);
+        assert_eq!(out_rot[15 * 16 + 15], src[23 * src_s + 10]);
+        assert_eq!(out_rot[15 * 16], src[8 * src_s + 10]);
+
+        // 3. Skewed quad with out-of-bounds top-left corner fills OOB with border_value = 77.
+        let corners_skew = [
+            (-4 * 16, -2 * 16),
+            (40 * 16, 4 * 16),
+            (36 * 16, 38 * 16),
+            (6 * 16, 34 * 16),
+        ];
+        let mut out_sk = vec![0u8; 32 * 32];
+        r8_rectify_quad_q12(
+            &src,
+            src_s,
+            sw,
+            sh,
+            &mut out_sk,
+            32,
+            32,
+            32,
+            corners_skew,
+            77,
+        );
+        assert_eq!(out_sk[0], 77); // (-4, -2) is out of bounds
+        assert_eq!(out_sk[31 * 32 + 31], src[38 * src_s + 36]); // BR corner exact
+    }
+
+    #[test]
+    fn draw_3d_wireframe_cube_rgb565_renders_12_edges_clips_and_matches_canvas() {
+        let (w, h) = (128usize, 96usize);
+        let stride = w * 2;
+        let base_c = Rgb565Order::Le.rgb(40, 220, 120);
+        let pillar_c = Rgb565Order::Le.rgb(252, 200, 40);
+        let top_c = Rgb565Order::Le.rgb(56, 184, 255);
+        let verts: [(i32, i32); 8] = [
+            (24, 56),
+            (72, 56),
+            (84, 80),
+            (36, 80),
+            (24, 24),
+            (72, 24),
+            (84, 48),
+            (36, 48),
+        ];
+
+        let mut fb_free = vec![0u8; stride * h];
+        draw_3d_wireframe_cube_rgb565(
+            &mut fb_free,
+            stride,
+            w,
+            h,
+            &verts,
+            base_c,
+            top_c,
+            pillar_c,
+            2,
+        );
+
+        let mut fb_canvas = vec![0u8; stride * h];
+        {
+            let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
+            canvas.draw_3d_wireframe_cube_rgb565(&verts, base_c, top_c, pillar_c, 2);
+        }
+        assert_eq!(fb_canvas, fb_free);
+
+        // Verify distinct base, pillar, and top edge colors land on their respective segments.
+        // Base bottom edge midpoint (60, 80) -> base_c.
+        assert_eq!(
+            &fb_free[80 * stride + 60 * 2..80 * stride + 60 * 2 + 2],
+            &base_c
+        );
+        // Vertical left pillar midpoint (24, 40) -> pillar_c.
+        assert_eq!(
+            &fb_free[40 * stride + 24 * 2..40 * stride + 24 * 2 + 2],
+            &pillar_c
+        );
+        // Top upper edge midpoint (48, 24) -> top_c.
+        assert_eq!(
+            &fb_free[24 * stride + 48 * 2..24 * stride + 48 * 2 + 2],
+            &top_c
+        );
+
+        // Off-screen vertices clip safely without panicking.
+        let oob_verts: [(i32, i32); 8] = [
+            (-20, 10),
+            (150, 10),
+            (150, 120),
+            (-20, 120),
+            (-10, -30),
+            (160, -30),
+            (160, 80),
+            (-10, 80),
+        ];
+        let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, w, h, Rgb565Order::Le);
+        canvas.draw_3d_wireframe_cube_rgb565(&oob_verts, base_c, top_c, pillar_c, 2);
     }
 }
