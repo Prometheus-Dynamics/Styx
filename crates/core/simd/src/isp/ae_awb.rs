@@ -15,6 +15,7 @@ use core::ops::Range;
 use styx_format::CfaOrder;
 
 use super::bayer8::gain_q8_u8;
+use crate::mcu::CanvasRect;
 
 /// Integer AE and AWB metering statistics accumulated from RAW8 Bayer quads.
 ///
@@ -1149,6 +1150,22 @@ impl Histogram256 {
         }
         lut
     }
+
+    /// Downsamples the 256 histogram bins into `N` contiguous summed buckets (e.g. `N = 16` or
+    /// `N = 32` for [`crate::mcu::draw_bar_chart_rgb565`]), pure `const fn`, zero allocation.
+    pub const fn downsample_bins<const N: usize>(&self) -> [u32; N] {
+        let mut out = [0u32; N];
+        if N == 0 {
+            return out;
+        }
+        let mut i = 0usize;
+        while i < 256 {
+            let bucket = (i * N) >> 8;
+            out[bucket] = out[bucket].saturating_add(self.bins[i]);
+            i += 1;
+        }
+        out
+    }
 }
 
 /// Convenience wrapper for [`Histogram256::build_contrast_stretch_lut_r8`]: builds a 256-entry
@@ -1245,6 +1262,194 @@ pub fn histogram_r8_band(
     }
 
     Histogram256 { bins, total }
+}
+
+/// Frame-difference motion detection summary accumulated by [`motion_diff_r8_band`].
+///
+/// Band workers accumulate independent [`MotionDiff`] values and combine them bit-exactly with
+/// [`MotionDiff::merge`] (exact associative/commutative N-core reduction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionDiff {
+    /// Count of pixels where `|curr - prev| > threshold`.
+    pub changed_pixels: u32,
+    /// Sum of `|curr - prev|` over all changed pixels (`|curr - prev| > threshold`).
+    /// When `threshold == 0`, equals the exact full-frame sum of absolute differences (SAD).
+    pub sum_abs_diff: u32,
+    /// Tight full-frame bounding box of all changed pixels (`None` when `changed_pixels == 0`).
+    pub bbox: Option<CanvasRect>,
+}
+
+impl Default for MotionDiff {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl MotionDiff {
+    /// Identity element for [`Self::merge`].
+    pub const fn empty() -> Self {
+        Self {
+            changed_pixels: 0,
+            sum_abs_diff: 0,
+            bbox: None,
+        }
+    }
+
+    /// Returns `true` if no pixels exceeded the motion threshold.
+    pub const fn is_empty(&self) -> bool {
+        self.changed_pixels == 0
+    }
+
+    /// Merges `other` into `self` in place (for N-core band reduction).
+    pub fn merge(&mut self, other: &Self) {
+        *self = self.merged(*other);
+    }
+
+    /// Returns the combined motion summary of `self` and `other`.
+    pub const fn merged(self, other: Self) -> Self {
+        Self {
+            changed_pixels: self.changed_pixels.saturating_add(other.changed_pixels),
+            sum_abs_diff: self.sum_abs_diff.saturating_add(other.sum_abs_diff),
+            bbox: CanvasRect::union_opt(self.bbox, other.bbox),
+        }
+    }
+}
+
+/// Single-pass `#![no_std]` 32-bit SWAR frame-difference motion detector over `R8` luma rows
+/// `y_range`.
+///
+/// Loads 4 pixels per aligned `u32` word, skips identical 4-pixel words in 1 compare, rejects
+/// sub-threshold noise across all 4 lanes simultaneously via branchless 16-bit-lane SWAR
+/// (`|a - b| <= threshold`), and accumulates `changed_pixels`, `sum_abs_diff` (over changed
+/// pixels), and the tight full-frame `bbox: Option<CanvasRect>`.
+///
+/// Partitioning `0..height` at any split points and combining with [`MotionDiff::merge`] produces
+/// bit-exact identical results to running over `0..height`. Zero floats, zero allocation, zero
+/// `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn motion_diff_r8_band(
+    prev: &[u8],
+    prev_stride: usize,
+    curr: &[u8],
+    curr_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+    threshold: u8,
+) -> MotionDiff {
+    if width == 0 || y_range.is_empty() {
+        return MotionDiff::empty();
+    }
+
+    // For lanes a, b in 0..=255 and t in 0..=255:
+    //   v = a + (512 + t) - b  is in [257, 1022] (fits in 10 bits, zero cross-lane borrow/carry).
+    //   bit 9 (0x0200) is 1 iff v >= 512 iff b - a <= t.
+    // Checking both (a + bias - b) & (b + bias - a) against 0x0200_0200 tests |a - b| <= t for
+    // two 16-bit lanes in parallel with zero branches.
+    const MASK_EVEN: u32 = 0x00FF_00FF;
+    const BIT9_PAIR: u32 = 0x0200_0200;
+    let bias_lane = 512u32 + threshold as u32;
+    let bias = bias_lane | (bias_lane << 16);
+
+    let mut changed_pixels = 0u32;
+    let mut sum_abs_diff = 0u32;
+    let mut has_any = false;
+    let mut min_x = width;
+    let mut max_x = 0usize;
+    let mut min_y = 0usize;
+    let mut max_y = 0usize;
+
+    for y in y_range {
+        let p_row = &prev[y * prev_stride..y * prev_stride + width];
+        let c_row = &curr[y * curr_stride..y * curr_stride + width];
+        let (p_words, p_tail) = p_row.as_chunks::<4>();
+        let (c_words, c_tail) = c_row.as_chunks::<4>();
+
+        let mut row_any = false;
+        let mut row_min_x = width;
+        let mut row_max_x = 0usize;
+
+        for (wi, (pw_b, cw_b)) in p_words.iter().zip(c_words).enumerate() {
+            let pw = u32::from_le_bytes(*pw_b);
+            let cw = u32::from_le_bytes(*cw_b);
+            if pw == cw {
+                continue;
+            }
+            let ea = pw & MASK_EVEN;
+            let eb = cw & MASK_EVEN;
+            let oa = (pw >> 8) & MASK_EVEN;
+            let ob = (cw >> 8) & MASK_EVEN;
+            let ok_e =
+                (ea.wrapping_add(bias).wrapping_sub(eb)) & (eb.wrapping_add(bias).wrapping_sub(ea));
+            let ok_o =
+                (oa.wrapping_add(bias).wrapping_sub(ob)) & (ob.wrapping_add(bias).wrapping_sub(oa));
+            if ((ok_e & ok_o) & BIT9_PAIR) == BIT9_PAIR {
+                continue;
+            }
+
+            let base_x = wi * 4;
+            for k in 0..4 {
+                let d = pw_b[k].abs_diff(cw_b[k]);
+                if d > threshold {
+                    changed_pixels = changed_pixels.saturating_add(1);
+                    sum_abs_diff = sum_abs_diff.saturating_add(d as u32);
+                    let px = base_x + k;
+                    if !row_any {
+                        row_any = true;
+                        row_min_x = px;
+                    }
+                    row_max_x = px;
+                }
+            }
+        }
+
+        let tail_base = p_words.len() * 4;
+        for (k, (&p, &c)) in p_tail.iter().zip(c_tail).enumerate() {
+            let d = p.abs_diff(c);
+            if d > threshold {
+                changed_pixels = changed_pixels.saturating_add(1);
+                sum_abs_diff = sum_abs_diff.saturating_add(d as u32);
+                let px = tail_base + k;
+                if !row_any {
+                    row_any = true;
+                    row_min_x = px;
+                }
+                row_max_x = px;
+            }
+        }
+
+        if row_any {
+            if !has_any {
+                has_any = true;
+                min_y = y;
+                max_y = y;
+                min_x = row_min_x;
+                max_x = row_max_x;
+            } else {
+                max_y = y;
+                if row_min_x < min_x {
+                    min_x = row_min_x;
+                }
+                if row_max_x > max_x {
+                    max_x = row_max_x;
+                }
+            }
+        }
+    }
+
+    MotionDiff {
+        changed_pixels,
+        sum_abs_diff,
+        bbox: if has_any {
+            Some(CanvasRect::new(
+                min_x,
+                min_y,
+                max_x - min_x + 1,
+                max_y - min_y + 1,
+            ))
+        } else {
+            None
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1806,5 +2011,105 @@ mod tests {
         huge.total = 4_000_000_000;
         assert_eq!(huge.percentile_luma(50), 40);
         assert_eq!(huge.percentile_luma(51), 180);
+
+        // Downsample 256 bins into 16/32 buckets preserves total count exactly.
+        let b16 = h.downsample_bins::<16>();
+        let b32 = h.downsample_bins::<32>();
+        assert_eq!(b16.iter().sum::<u32>(), h.total);
+        assert_eq!(b32.iter().sum::<u32>(), h.total);
+        assert_eq!(b16[0], h.bins[8]);
+        assert_eq!(b16[15], h.bins[248]);
+    }
+
+    #[test]
+    fn motion_diff_r8_band_matches_oracle_across_thresholds_noise_and_split_bands() {
+        let oracle =
+            |prev: &[u8], ps: usize, curr: &[u8], cs: usize, w: usize, h: usize, thr: u8| {
+                let mut changed = 0u32;
+                let mut sad = 0u32;
+                let mut min_x = w;
+                let mut max_x = 0usize;
+                let mut min_y = h;
+                let mut max_y = 0usize;
+                for y in 0..h {
+                    for x in 0..w {
+                        let d = prev[y * ps + x].abs_diff(curr[y * cs + x]);
+                        if d > thr {
+                            changed += 1;
+                            sad += d as u32;
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x);
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                MotionDiff {
+                    changed_pixels: changed,
+                    sum_abs_diff: sad,
+                    bbox: if changed > 0 {
+                        Some(CanvasRect::new(
+                            min_x,
+                            min_y,
+                            max_x - min_x + 1,
+                            max_y - min_y + 1,
+                        ))
+                    } else {
+                        None
+                    },
+                }
+            };
+
+        for &(w, h) in &[
+            (0usize, 4usize),
+            (4, 0),
+            (1, 1),
+            (3, 5),
+            (15, 7),
+            (17, 13),
+            (65, 23),
+        ] {
+            let ps = w + 5;
+            let cs = w + 9;
+            let mut prev = vec![0xEEu8; ps * h];
+            let mut curr = vec![0xDDu8; cs * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let base = ((x * 19 + y * 37 + 11) & 0xFF) as u8;
+                    prev[y * ps + x] = base;
+                    // Inject +/- 3 noise across the frame and a moving patch in the center.
+                    let noise = ((x + y) % 7) as i16 - 3;
+                    let mut val = (base as i16 + noise).clamp(0, 255) as u8;
+                    if x >= w / 3 && x < (w * 2) / 3 && y >= h / 3 && y < (h * 2) / 3 {
+                        val = val.wrapping_add(48);
+                    }
+                    curr[y * cs + x] = val;
+                }
+            }
+
+            // Identical frame is always empty even at threshold 0.
+            let mut same = vec![0xBBu8; cs * h];
+            for y in 0..h {
+                same[y * cs..y * cs + w].copy_from_slice(&prev[y * ps..y * ps + w]);
+            }
+            assert!(motion_diff_r8_band(&prev, ps, &same, cs, w, 0..h, 0).is_empty());
+
+            for thr in [0u8, 1, 3, 4, 16, 64, 254, 255] {
+                let want = oracle(&prev, ps, &curr, cs, w, h, thr);
+                let got = motion_diff_r8_band(&prev, ps, &curr, cs, w, 0..h, thr);
+                assert_eq!(got, want, "motion_diff {w}x{h} thr={thr}");
+
+                if h >= 3 {
+                    let s1 = 1usize;
+                    let s2 = h / 2 + 1;
+                    let mut merged = motion_diff_r8_band(&prev, ps, &curr, cs, w, 0..s1, thr);
+                    let b1 = motion_diff_r8_band(&prev, ps, &curr, cs, w, s1..s2, thr);
+                    let b2 = motion_diff_r8_band(&prev, ps, &curr, cs, w, s2..h, thr);
+                    merged.merge(&b1);
+                    merged.merge(&b2);
+                    assert_eq!(merged, want, "merged motion_diff {w}x{h} thr={thr}");
+                }
+            }
+        }
     }
 }
