@@ -5827,6 +5827,1212 @@ pub fn draw_card_rgb565(
     CanvasRect::new(x.saturating_add(inset_x), y.saturating_add(top_off), cw, ch)
 }
 
+#[inline(always)]
+fn blit_colorkey_pair(s: &[u8; 4], d: &mut [u8; 4], diff: u32) {
+    if diff == 0 {
+        return;
+    }
+    let p0_nz = (diff & 0xFFFF) != 0;
+    let p1_nz = (diff >> 16) != 0;
+    if p0_nz && p1_nz {
+        *d = *s;
+    } else if p0_nz {
+        d[0] = s[0];
+        d[1] = s[1];
+    } else {
+        d[2] = s[2];
+        d[3] = s[3];
+    }
+}
+
+/// SWAR transparent color-key `RGB565` row blitter (4 pixels per step fast-skip / 2 pixels per
+/// 32-bit write, zero destination reads, zero `unsafe`).
+///
+/// Copies every pixel in `src[..width * 2]` whose 2-byte value != `key` into `dst[..width * 2]`.
+/// Endianness-agnostic: works identically for LE (`RGBP`) and BE (`RGBR`) buffers.
+pub fn blit_rgb565_colorkey_row(src: &[u8], dst: &mut [u8], width: usize, key: [u8; 2]) {
+    if width == 0 {
+        return;
+    }
+    let bytes = width * 2;
+    let src = &src[..bytes];
+    let dst = &mut dst[..bytes];
+    let key_pair = u32::from_le_bytes([key[0], key[1], key[0], key[1]]);
+
+    let (src_octs, src_rem) = src.as_chunks::<8>();
+    let (dst_octs, dst_rem) = dst.as_chunks_mut::<8>();
+    for (d8, s8) in dst_octs.iter_mut().zip(src_octs) {
+        let sq = s8.as_chunks::<4>().0;
+        let d0 = u32::from_le_bytes(sq[0]) ^ key_pair;
+        let d1 = u32::from_le_bytes(sq[1]) ^ key_pair;
+        if (d0 | d1) == 0 {
+            continue;
+        }
+        let dq = d8.as_chunks_mut::<4>().0;
+        blit_colorkey_pair(&sq[0], &mut dq[0], d0);
+        blit_colorkey_pair(&sq[1], &mut dq[1], d1);
+    }
+
+    let (src_pairs, src_tail) = src_rem.as_chunks::<4>();
+    let (dst_pairs, dst_tail) = dst_rem.as_chunks_mut::<4>();
+    for (d4, s4) in dst_pairs.iter_mut().zip(src_pairs) {
+        let diff = u32::from_le_bytes(*s4) ^ key_pair;
+        blit_colorkey_pair(s4, d4, diff);
+    }
+
+    if src_tail.len() >= 2 && (src_tail[0] != key[0] || src_tail[1] != key[1]) {
+        dst_tail[0] = src_tail[0];
+        dst_tail[1] = src_tail[1];
+    }
+}
+
+/// Row-band helper: SWAR transparent color-key `RGB565` sprite/icon blitter over rows `y_range`
+/// with exact N-core split parity.
+///
+/// `src` is the full sprite buffer (`src_stride >= width * 2`); `dst_band` starts at the target
+/// origin for `y_range.start` (row `y` at `(y - y_range.start) * dst_stride`, requiring only
+/// `(y_range.len() - 1) * dst_stride + width * 2` bytes). Endianness-agnostic.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgb565_colorkey_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    key: [u8; 2],
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        blit_rgb565_colorkey_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            key,
+        );
+    }
+}
+
+/// Clipped SWAR transparent color-key `RGB565` sprite/icon blitter into a framebuffer at
+/// `(dst_x, dst_y)`, clipped cleanly to `(fb_width, fb_height)`. Endianness-agnostic.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgb565_colorkey_rect(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    dst_x: usize,
+    dst_y: usize,
+    w: usize,
+    h: usize,
+    key: [u8; 2],
+) {
+    let x_end = dst_x.saturating_add(w).min(fb_width);
+    let y_end = dst_y.saturating_add(h).min(fb_height);
+    if dst_x >= x_end || dst_y >= y_end {
+        return;
+    }
+    let copy_w = x_end - dst_x;
+    let copy_h = y_end - dst_y;
+    let dx_byte = dst_x * 2;
+    blit_rgb565_colorkey_band(
+        src,
+        src_stride,
+        &mut dst[dst_y * dst_stride + dx_byte..],
+        dst_stride,
+        copy_w,
+        key,
+        0..copy_h,
+    );
+}
+
+#[inline(always)]
+fn blend_one_rgb565<const BIG_ENDIAN: bool, const ALPHA: u8>(
+    src_px: [u8; 2],
+    dst_px: [u8; 2],
+) -> [u8; 2] {
+    let fg = if BIG_ENDIAN {
+        u16::from_be_bytes(src_px)
+    } else {
+        u16::from_le_bytes(src_px)
+    };
+    let bg = if BIG_ENDIAN {
+        u16::from_be_bytes(dst_px)
+    } else {
+        u16::from_le_bytes(dst_px)
+    };
+    let out = blend_pair_rgb565_u32::<ALPHA>(bg as u32, fg as u32) as u16;
+    if BIG_ENDIAN {
+        out.to_be_bytes()
+    } else {
+        out.to_le_bytes()
+    }
+}
+
+#[inline(always)]
+fn blend_pair_bytes_rgb565<const BIG_ENDIAN: bool, const ALPHA: u8>(s: &[u8; 4], d: &mut [u8; 4]) {
+    let s_raw = u32::from_le_bytes(*s);
+    let d_raw = u32::from_le_bytes(*d);
+    let fg_le = if BIG_ENDIAN {
+        swap_u16_pair(s_raw)
+    } else {
+        s_raw
+    };
+    let bg_le = if BIG_ENDIAN {
+        swap_u16_pair(d_raw)
+    } else {
+        d_raw
+    };
+    let out_le = blend_pair_rgb565_u32::<ALPHA>(bg_le, fg_le);
+    let out = if BIG_ENDIAN {
+        swap_u16_pair(out_le)
+    } else {
+        out_le
+    };
+    *d = out.to_le_bytes();
+}
+
+fn blit_rgb565_alpha_row_solid_impl<const BIG_ENDIAN: bool, const ALPHA: u8>(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    let bytes = width * 2;
+    let src = &src[..bytes];
+    let dst = &mut dst[..bytes];
+
+    // 4 pixels per step: two 32-bit SWAR channel-masked RGB565 blends.
+    let (src_octs, src_rem) = src.as_chunks::<8>();
+    let (dst_octs, dst_rem) = dst.as_chunks_mut::<8>();
+    for (d8, s8) in dst_octs.iter_mut().zip(src_octs) {
+        let sq = s8.as_chunks::<4>().0;
+        let dq = d8.as_chunks_mut::<4>().0;
+        blend_pair_bytes_rgb565::<BIG_ENDIAN, ALPHA>(&sq[0], &mut dq[0]);
+        blend_pair_bytes_rgb565::<BIG_ENDIAN, ALPHA>(&sq[1], &mut dq[1]);
+    }
+
+    let (src_pairs, src_tail) = src_rem.as_chunks::<4>();
+    let (dst_pairs, dst_tail) = dst_rem.as_chunks_mut::<4>();
+    for (d4, s4) in dst_pairs.iter_mut().zip(src_pairs) {
+        blend_pair_bytes_rgb565::<BIG_ENDIAN, ALPHA>(s4, d4);
+    }
+
+    if src_tail.len() >= 2 {
+        let out = blend_one_rgb565::<BIG_ENDIAN, ALPHA>(
+            [src_tail[0], src_tail[1]],
+            [dst_tail[0], dst_tail[1]],
+        );
+        dst_tail[0] = out[0];
+        dst_tail[1] = out[1];
+    }
+}
+
+#[inline(always)]
+fn blend_key_pair_rgb565<const BIG_ENDIAN: bool, const ALPHA: u8>(
+    s: &[u8; 4],
+    d: &mut [u8; 4],
+    diff: u32,
+) {
+    if diff == 0 {
+        return;
+    }
+    let p0_nz = (diff & 0xFFFF) != 0;
+    let p1_nz = (diff >> 16) != 0;
+    if p0_nz && p1_nz {
+        blend_pair_bytes_rgb565::<BIG_ENDIAN, ALPHA>(s, d);
+    } else if p0_nz {
+        let out = blend_one_rgb565::<BIG_ENDIAN, ALPHA>([s[0], s[1]], [d[0], d[1]]);
+        d[0] = out[0];
+        d[1] = out[1];
+    } else {
+        let out = blend_one_rgb565::<BIG_ENDIAN, ALPHA>([s[2], s[3]], [d[2], d[3]]);
+        d[2] = out[0];
+        d[3] = out[1];
+    }
+}
+
+fn blit_rgb565_alpha_row_key_impl<const BIG_ENDIAN: bool, const ALPHA: u8>(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    key: [u8; 2],
+) {
+    if width == 0 {
+        return;
+    }
+    let bytes = width * 2;
+    let src = &src[..bytes];
+    let dst = &mut dst[..bytes];
+    let key_pair = u32::from_le_bytes([key[0], key[1], key[0], key[1]]);
+
+    let (src_octs, src_rem) = src.as_chunks::<8>();
+    let (dst_octs, dst_rem) = dst.as_chunks_mut::<8>();
+    for (d8, s8) in dst_octs.iter_mut().zip(src_octs) {
+        let sq = s8.as_chunks::<4>().0;
+        let d0 = u32::from_le_bytes(sq[0]) ^ key_pair;
+        let d1 = u32::from_le_bytes(sq[1]) ^ key_pair;
+        if (d0 | d1) == 0 {
+            continue;
+        }
+        let dq = d8.as_chunks_mut::<4>().0;
+        blend_key_pair_rgb565::<BIG_ENDIAN, ALPHA>(&sq[0], &mut dq[0], d0);
+        blend_key_pair_rgb565::<BIG_ENDIAN, ALPHA>(&sq[1], &mut dq[1], d1);
+    }
+
+    let (src_pairs, src_tail) = src_rem.as_chunks::<4>();
+    let (dst_pairs, dst_tail) = dst_rem.as_chunks_mut::<4>();
+    for (d4, s4) in dst_pairs.iter_mut().zip(src_pairs) {
+        let diff = u32::from_le_bytes(*s4) ^ key_pair;
+        blend_key_pair_rgb565::<BIG_ENDIAN, ALPHA>(s4, d4, diff);
+    }
+
+    if src_tail.len() >= 2 && (src_tail[0] != key[0] || src_tail[1] != key[1]) {
+        let out = blend_one_rgb565::<BIG_ENDIAN, ALPHA>(
+            [src_tail[0], src_tail[1]],
+            [dst_tail[0], dst_tail[1]],
+        );
+        dst_tail[0] = out[0];
+        dst_tail[1] = out[1];
+    }
+}
+
+/// Bit-parallel SWAR translucent (`25%` / `50%` / `75%`) `RGB565` sprite/icon row blitter
+/// (4 pixels per step, zero unpack-to-`u8`, zero multiplies, zero `unsafe`).
+///
+/// When `key` is `Some(k)`, source pixels matching `k` are skipped (zero destination reads/writes
+/// for transparent spans); when `key` is `None`, all `width` pixels are blended branchlessly.
+pub fn blit_rgb565_alpha_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    alpha: BlendAlpha,
+    order: Rgb565Order,
+    key: Option<[u8; 2]>,
+) {
+    match (key, order, alpha) {
+        (None, Rgb565Order::Le, BlendAlpha::Quarter) => {
+            blit_rgb565_alpha_row_solid_impl::<false, 0>(src, dst, width)
+        }
+        (None, Rgb565Order::Le, BlendAlpha::Half) => {
+            blit_rgb565_alpha_row_solid_impl::<false, 1>(src, dst, width)
+        }
+        (None, Rgb565Order::Le, BlendAlpha::ThreeQuarters) => {
+            blit_rgb565_alpha_row_solid_impl::<false, 2>(src, dst, width)
+        }
+        (None, Rgb565Order::Be, BlendAlpha::Quarter) => {
+            blit_rgb565_alpha_row_solid_impl::<true, 0>(src, dst, width)
+        }
+        (None, Rgb565Order::Be, BlendAlpha::Half) => {
+            blit_rgb565_alpha_row_solid_impl::<true, 1>(src, dst, width)
+        }
+        (None, Rgb565Order::Be, BlendAlpha::ThreeQuarters) => {
+            blit_rgb565_alpha_row_solid_impl::<true, 2>(src, dst, width)
+        }
+        (Some(k), Rgb565Order::Le, BlendAlpha::Quarter) => {
+            blit_rgb565_alpha_row_key_impl::<false, 0>(src, dst, width, k)
+        }
+        (Some(k), Rgb565Order::Le, BlendAlpha::Half) => {
+            blit_rgb565_alpha_row_key_impl::<false, 1>(src, dst, width, k)
+        }
+        (Some(k), Rgb565Order::Le, BlendAlpha::ThreeQuarters) => {
+            blit_rgb565_alpha_row_key_impl::<false, 2>(src, dst, width, k)
+        }
+        (Some(k), Rgb565Order::Be, BlendAlpha::Quarter) => {
+            blit_rgb565_alpha_row_key_impl::<true, 0>(src, dst, width, k)
+        }
+        (Some(k), Rgb565Order::Be, BlendAlpha::Half) => {
+            blit_rgb565_alpha_row_key_impl::<true, 1>(src, dst, width, k)
+        }
+        (Some(k), Rgb565Order::Be, BlendAlpha::ThreeQuarters) => {
+            blit_rgb565_alpha_row_key_impl::<true, 2>(src, dst, width, k)
+        }
+    }
+}
+
+/// Row-band helper: bit-parallel SWAR translucent (`25%` / `50%` / `75%`) `RGB565` sprite/icon
+/// blitter over rows `y_range` with optional transparent `key` and exact N-core split parity.
+///
+/// `src` is the full sprite buffer (`src_stride >= width * 2`); `dst_band` starts at the target
+/// origin for `y_range.start` (row `y` at `(y - y_range.start) * dst_stride`).
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgb565_alpha_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    alpha: BlendAlpha,
+    order: Rgb565Order,
+    key: Option<[u8; 2]>,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        blit_rgb565_alpha_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            alpha,
+            order,
+            key,
+        );
+    }
+}
+
+/// Clipped bit-parallel SWAR translucent (`25%` / `50%` / `75%`) `RGB565` sprite/icon blitter
+/// with optional transparent `key`, clipped cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_rgb565_alpha_rect(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    dst_x: usize,
+    dst_y: usize,
+    w: usize,
+    h: usize,
+    alpha: BlendAlpha,
+    order: Rgb565Order,
+    key: Option<[u8; 2]>,
+) {
+    let x_end = dst_x.saturating_add(w).min(fb_width);
+    let y_end = dst_y.saturating_add(h).min(fb_height);
+    if dst_x >= x_end || dst_y >= y_end {
+        return;
+    }
+    let copy_w = x_end - dst_x;
+    let copy_h = y_end - dst_y;
+    let dx_byte = dst_x * 2;
+    blit_rgb565_alpha_band(
+        src,
+        src_stride,
+        &mut dst[dst_y * dst_stride + dx_byte..],
+        dst_stride,
+        copy_w,
+        alpha,
+        order,
+        key,
+        0..copy_h,
+    );
+}
+
+/// Exact lane-wise floor average `(a + b) >> 1` for four `u8` pixels packed in a `u32`.
+#[inline(always)]
+const fn avg2_floor_u8x4(a: u32, b: u32) -> u32 {
+    (a & b).wrapping_add(((a ^ b) & 0xFEFE_FEFE) >> 1)
+}
+
+/// Exact lane-wise rounded average `(a + b + 1) >> 1` for four `u8` pixels packed in a `u32`.
+#[inline(always)]
+const fn avg2_ceil_u8x4(a: u32, b: u32) -> u32 {
+    (a | b).wrapping_sub(((a ^ b) & 0xFEFE_FEFE) >> 1)
+}
+
+/// Bit-exact lane-wise `(3 * a + b + 2) >> 2` for four `u8` pixels packed in a `u32` (zero unpack,
+/// zero multiplies, zero cross-lane carry across all `65,536` `(a, b)` byte pairs).
+#[inline(always)]
+const fn blend_3_1_u8x4(a: u32, b: u32) -> u32 {
+    avg2_ceil_u8x4(a, avg2_floor_u8x4(a, b))
+}
+
+#[inline(always)]
+const fn blend_3_1_u8(a: u8, b: u8) -> u8 {
+    ((3 * a as u16 + b as u16 + 2) >> 2) as u8
+}
+
+#[inline(always)]
+fn expand_4_to_8_bilinear_r8(v_cur: u32, v_prev: u8, v_next: u8, dst8: &mut [u8; 8]) {
+    let v_left = (v_cur << 8) | (v_prev as u32);
+    let v_right = (v_cur >> 8) | ((v_next as u32) << 24);
+    let even = blend_3_1_u8x4(v_cur, v_left);
+    let odd = blend_3_1_u8x4(v_cur, v_right);
+    let out0 = (even & 0x0000_00FF)
+        | ((odd << 8) & 0x0000_FF00)
+        | ((even << 8) & 0x00FF_0000)
+        | ((odd << 16) & 0xFF00_0000);
+    let out1 = ((even >> 16) & 0x0000_00FF)
+        | ((odd >> 8) & 0x0000_FF00)
+        | ((even >> 8) & 0x00FF_0000)
+        | (odd & 0xFF00_0000);
+    let q = dst8.as_chunks_mut::<4>().0;
+    q[0] = out0.to_le_bytes();
+    q[1] = out1.to_le_bytes();
+}
+
+/// Smooth 2× integer bilinear `R8` upscaler for one output row (4 input pixels → 8 output pixels
+/// per 32-bit SWAR step, zero scratch buffer, zero floats, zero multiplies, zero `unsafe`).
+///
+/// Uses pixel-center aligned `(3/4, 1/4)` separable bilinear taps: vertically blends `major_row`
+/// (weight `3/4`) with `minor_row` (weight `1/4`), then horizontally expands each pixel `x` into
+/// `(3/4 * v[x] + 1/4 * v[x-1], 3/4 * v[x] + 1/4 * v[x+1])` with edge clamping.
+///
+/// `major_row` and `minor_row` must hold at least `src_width` bytes; `dst` at least
+/// `src_width * 2` bytes.
+pub fn bilinear_upscale_2x_r8_row(
+    major_row: &[u8],
+    minor_row: &[u8],
+    dst: &mut [u8],
+    src_width: usize,
+) {
+    if src_width == 0 {
+        return;
+    }
+    let major = &major_row[..src_width];
+    let minor = &minor_row[..src_width];
+    let dst = &mut dst[..src_width * 2];
+
+    if src_width == 1 {
+        let v0 = blend_3_1_u8(major[0], minor[0]);
+        dst[0] = v0;
+        dst[1] = v0;
+        return;
+    }
+
+    let (maj_quads, maj_rem) = major.as_chunks::<4>();
+    let (min_quads, min_rem) = minor.as_chunks::<4>();
+    let (dst_octs, dst_rem) = dst.as_chunks_mut::<8>();
+
+    if maj_quads.is_empty() {
+        let mut cur = blend_3_1_u8(major[0], minor[0]);
+        let mut prev = cur;
+        for x in 0..src_width {
+            let next = if x + 1 < src_width {
+                blend_3_1_u8(major[x + 1], minor[x + 1])
+            } else {
+                cur
+            };
+            dst[2 * x] = blend_3_1_u8(cur, prev);
+            dst[2 * x + 1] = blend_3_1_u8(cur, next);
+            prev = cur;
+            cur = next;
+        }
+        return;
+    }
+
+    let mut v_cur = blend_3_1_u8x4(
+        u32::from_le_bytes(maj_quads[0]),
+        u32::from_le_bytes(min_quads[0]),
+    );
+    let mut v_prev = (v_cur & 0xFF) as u8;
+    let last_quad = maj_quads.len() - 1;
+
+    for i in 0..last_quad {
+        let v_nxt = blend_3_1_u8x4(
+            u32::from_le_bytes(maj_quads[i + 1]),
+            u32::from_le_bytes(min_quads[i + 1]),
+        );
+        expand_4_to_8_bilinear_r8(v_cur, v_prev, (v_nxt & 0xFF) as u8, &mut dst_octs[i]);
+        v_prev = (v_cur >> 24) as u8;
+        v_cur = v_nxt;
+    }
+
+    if maj_rem.is_empty() {
+        let v_last = (v_cur >> 24) as u8;
+        expand_4_to_8_bilinear_r8(v_cur, v_prev, v_last, &mut dst_octs[last_quad]);
+    } else {
+        let mut cur = blend_3_1_u8(maj_rem[0], min_rem[0]);
+        expand_4_to_8_bilinear_r8(v_cur, v_prev, cur, &mut dst_octs[last_quad]);
+        let mut prev = (v_cur >> 24) as u8;
+        let rem_len = maj_rem.len();
+        for k in 0..rem_len {
+            let next = if k + 1 < rem_len {
+                blend_3_1_u8(maj_rem[k + 1], min_rem[k + 1])
+            } else {
+                cur
+            };
+            dst_rem[2 * k] = blend_3_1_u8(cur, prev);
+            dst_rem[2 * k + 1] = blend_3_1_u8(cur, next);
+            prev = cur;
+            cur = next;
+        }
+    }
+}
+
+/// Row-band helper: smooth 2× integer bilinear `R8` upscaler (`src_width × src_height` →
+/// `(2 * src_width) × (2 * src_height)`) over output rows `y_range` with exact N-core split
+/// parity, zero floats, zero heap allocation, and zero `unsafe`.
+///
+/// `dst_band` covers only output rows `y_range` (row `dy` at `(dy - y_range.start) * dst_stride`,
+/// `dst_stride >= src_width * 2`). Any partition of `0..(2 * src_height)` produces bit-identical
+/// results to a full-frame pass.
+#[allow(clippy::too_many_arguments)]
+pub fn bilinear_upscale_2x_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if src_width == 0 || src_height == 0 || y_range.is_empty() {
+        return;
+    }
+    let max_sy = src_height - 1;
+    let start = y_range.start;
+    for dy in y_range {
+        let sy = (dy >> 1).min(max_sy);
+        let minor_sy = if (dy & 1) == 0 {
+            sy.saturating_sub(1)
+        } else {
+            (sy + 1).min(max_sy)
+        };
+        let major_row = &src[sy * src_stride..];
+        let minor_row = &src[minor_sy * src_stride..];
+        bilinear_upscale_2x_r8_row(
+            major_row,
+            minor_row,
+            &mut dst_band[(dy - start) * dst_stride..],
+            src_width,
+        );
+    }
+}
+
+/// Styling options for [`draw_big_digits_rgb565`] and [`Rgb565Canvas::big_digits`] — a pure-integer,
+/// zero-allocation, zero-ROM-font scalable 7-segment / bold-block big-KPI digit renderer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BigDigitStyle {
+    /// Active (lit) segment foreground color (`RGB565` in framebuffer byte order).
+    pub fg: [u8; 2],
+    /// Optional dim/inactive ("ghost") 7-segment color for digits `'0'..='9'` (`None` = omit
+    /// inactive segments for crisp transparent HUD readouts over video or card backgrounds).
+    pub ghost_fg: Option<[u8; 2]>,
+    /// Optional solid background fill behind the rendered string bounding box (`None` = transparent).
+    pub bg: Option<[u8; 2]>,
+    /// Full digit cell width in pixels (clamped internally to `>= 5`).
+    pub digit_w: usize,
+    /// Full digit cell height in pixels (clamped internally to `>= 9`).
+    pub digit_h: usize,
+    /// Segment stroke thickness in pixels (`0` = auto-derived from `digit_w`/`digit_h`).
+    pub stroke: usize,
+    /// Horizontal gap between adjacent glyphs in pixels (`0` = auto-derived from `stroke`).
+    pub gap: usize,
+    /// `true` = classic 45°-mitered 7-segment chamfered bars; `false` = bold rectangular block bars.
+    pub chamfer: bool,
+}
+
+impl BigDigitStyle {
+    /// Derives a clean chamfered 7-segment style from target `digit_h` (e.g. `24`–`120` px) and
+    /// foreground color `fg`.
+    #[inline(always)]
+    pub const fn from_height(digit_h: usize, fg: [u8; 2]) -> Self {
+        let h = if digit_h < 9 { 9 } else { digit_h };
+        let w = (h * 5) / 9;
+        Self {
+            fg,
+            ghost_fg: None,
+            bg: None,
+            digit_w: if w < 5 { 5 } else { w },
+            digit_h: h,
+            stroke: 0,
+            gap: 0,
+            chamfer: true,
+        }
+    }
+
+    /// Derives a bold rectangular block-segment style (`chamfer: false`) from `digit_h` and `fg`.
+    #[inline(always)]
+    pub const fn bold_block(digit_h: usize, fg: [u8; 2]) -> Self {
+        let mut s = Self::from_height(digit_h, fg);
+        s.chamfer = false;
+        s
+    }
+
+    /// High-contrast white-on-transparent default style for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order, digit_h: usize) -> Self {
+        Self::from_height(digit_h, order.rgb(248, 252, 255))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BigDigitMetrics {
+    w: usize,
+    h: usize,
+    t: usize,
+    gap: usize,
+    mid_y: usize,
+    sep: usize,
+}
+
+#[inline(always)]
+const fn resolve_big_digit_metrics(style: BigDigitStyle) -> BigDigitMetrics {
+    let w = if style.digit_w < 5 { 5 } else { style.digit_w };
+    let h = if style.digit_h < 9 { 9 } else { style.digit_h };
+    let auto_t = {
+        let a = w / 4;
+        let b = h / 7;
+        let m = if a < b { a } else { b };
+        if m < 2 { 2 } else { m }
+    };
+    let raw_t = if style.stroke == 0 {
+        auto_t
+    } else {
+        style.stroke
+    };
+    let max_tw = (w - 1) / 2;
+    let max_th = (h - 1) / 3;
+    let max_t = if max_tw < max_th { max_tw } else { max_th };
+    let t = if raw_t > max_t {
+        if max_t == 0 { 1 } else { max_t }
+    } else {
+        raw_t
+    };
+    let gap = if style.gap == 0 {
+        if t < 2 { 2 } else { t }
+    } else {
+        style.gap
+    };
+    let mid_y = (h - t) / 2;
+    let sep = if t >= 3 { 1 } else { 0 };
+    BigDigitMetrics {
+        w,
+        h,
+        t,
+        gap,
+        mid_y,
+        sep,
+    }
+}
+
+/// 7-segment bitmasks: bit0=A(top), bit1=B(top-R), bit2=C(bot-R), bit3=D(bot), bit4=E(bot-L),
+/// bit5=F(top-L), bit6=G(mid).
+const SEG7_DIGITS: [u8; 10] = [
+    0x3F, // 0: A B C D E F
+    0x06, // 1: B C
+    0x5B, // 2: A B D E G
+    0x4F, // 3: A B C D G
+    0x66, // 4: B C F G
+    0x6D, // 5: A C D F G
+    0x7D, // 6: A C D E F G
+    0x07, // 7: A B C
+    0x7F, // 8: A B C D E F G
+    0x6F, // 9: A B C D F G
+];
+
+#[inline(always)]
+const fn big_digit_glyph_width(ch: char, m: BigDigitMetrics) -> Option<usize> {
+    match ch {
+        '0'..='9' | '-' | '+' | '%' | 'C' | 'c' | 'F' | 'f' => Some(m.w),
+        '.' | ':' => Some(m.t),
+        '\u{00B0}' => {
+            let dw = (m.w * 2) / 5;
+            let min_dw = if m.t * 2 > 3 { m.t * 2 } else { 3 };
+            Some(if dw > min_dw { dw } else { min_dw })
+        }
+        ' ' => {
+            let sw = m.w / 2;
+            Some(if sw > m.t { sw } else { m.t })
+        }
+        _ => None,
+    }
+}
+
+/// Returns `(width, height)` in pixels of `text` rendered with [`draw_big_digits_rgb565`] and
+/// `style` (pure integer, zero allocation). Useful for right-aligning or centering big KPI
+/// numbers inside HUD cards.
+pub fn measure_big_digits_rgb565(text: &str, style: BigDigitStyle) -> (usize, usize) {
+    let m = resolve_big_digit_metrics(style);
+    let mut total_w = 0usize;
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if let Some(gw) = big_digit_glyph_width(ch, m) {
+            if count > 0 {
+                total_w = total_w.saturating_add(m.gap);
+            }
+            total_w = total_w.saturating_add(gw);
+            count += 1;
+        }
+    }
+    if count == 0 { (0, 0) } else { (total_w, m.h) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_seg7_mask_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    gx: usize,
+    gy: usize,
+    m: BigDigitMetrics,
+    mask: u8,
+    chamfer: bool,
+    color: [u8; 2],
+) {
+    if mask == 0 {
+        return;
+    }
+    let (w, h, t, mid_y, sep) = (m.w, m.h, m.t, m.mid_y, m.sep);
+    if !chamfer {
+        // Bold rectangular block segments with solid joined corners.
+        if (mask & 0x01) != 0 {
+            fill_rect_rgb565(dst, stride, fb_width, fb_height, gx, gy, w, t, color);
+        }
+        if (mask & 0x02) != 0 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                gx + w - t,
+                gy,
+                t,
+                mid_y + t,
+                color,
+            );
+        }
+        if (mask & 0x04) != 0 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                gx + w - t,
+                gy + mid_y,
+                t,
+                h - mid_y,
+                color,
+            );
+        }
+        if (mask & 0x08) != 0 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                gx,
+                gy + h - t,
+                w,
+                t,
+                color,
+            );
+        }
+        if (mask & 0x10) != 0 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                gx,
+                gy + mid_y,
+                t,
+                h - mid_y,
+                color,
+            );
+        }
+        if (mask & 0x20) != 0 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                gx,
+                gy,
+                t,
+                mid_y + t,
+                color,
+            );
+        }
+        if (mask & 0x40) != 0 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                gx,
+                gy + mid_y,
+                w,
+                t,
+                color,
+            );
+        }
+        return;
+    }
+
+    // Classic 45°-mitered 7-segment geometry (zero overlap between adjacent segments).
+    // A: top horizontal
+    if (mask & 0x01) != 0 {
+        for r in 0..t {
+            let inset = r + sep;
+            let span = w.saturating_sub(inset * 2);
+            if span > 0 {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    gx + inset,
+                    gy + r,
+                    span,
+                    1,
+                    color,
+                );
+            }
+        }
+    }
+    // D: bottom horizontal
+    if (mask & 0x08) != 0 {
+        let base_y = gy + h - t;
+        for r in 0..t {
+            let inset = (t - 1 - r) + sep;
+            let span = w.saturating_sub(inset * 2);
+            if span > 0 {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    gx + inset,
+                    base_y + r,
+                    span,
+                    1,
+                    color,
+                );
+            }
+        }
+    }
+    // G: middle hexagonal horizontal
+    if (mask & 0x40) != 0 {
+        let half_t = t / 2;
+        for r in 0..t {
+            let edge = r.min(t - 1 - r);
+            let inset = sep + half_t.saturating_sub(edge);
+            let span = w.saturating_sub(inset * 2);
+            if span > 0 {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    gx + inset,
+                    gy + mid_y + r,
+                    span,
+                    1,
+                    color,
+                );
+            }
+        }
+    }
+    // Upper verticals: F (left) and B (right)
+    let up_end_base = gy + mid_y + t / 2;
+    if (mask & 0x20) != 0 {
+        for c in 0..t {
+            let y0 = gy + sep + c;
+            let y1 = up_end_base.saturating_sub(c);
+            if y0 < y1 {
+                draw_vline_rgb565(dst, stride, fb_width, fb_height, gx + c, y0, y1 - y0, color);
+            }
+        }
+    }
+    if (mask & 0x02) != 0 {
+        for c in 0..t {
+            let d = t - 1 - c;
+            let y0 = gy + sep + d;
+            let y1 = up_end_base.saturating_sub(d);
+            if y0 < y1 {
+                draw_vline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    gx + w - t + c,
+                    y0,
+                    y1 - y0,
+                    color,
+                );
+            }
+        }
+    }
+    // Lower verticals: E (left) and C (right)
+    let lo_start_base = gy + mid_y + t.div_ceil(2);
+    let lo_end_base = gy + h - sep;
+    if (mask & 0x10) != 0 {
+        for c in 0..t {
+            let y0 = lo_start_base + c;
+            let y1 = lo_end_base.saturating_sub(c);
+            if y0 < y1 {
+                draw_vline_rgb565(dst, stride, fb_width, fb_height, gx + c, y0, y1 - y0, color);
+            }
+        }
+    }
+    if (mask & 0x04) != 0 {
+        for c in 0..t {
+            let d = t - 1 - c;
+            let y0 = lo_start_base + d;
+            let y1 = lo_end_base.saturating_sub(d);
+            if y0 < y1 {
+                draw_vline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    gx + w - t + c,
+                    y0,
+                    y1 - y0,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hollow_box_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    size: usize,
+    thick: usize,
+    color: [u8; 2],
+) {
+    if size == 0 {
+        return;
+    }
+    if size <= thick * 2 {
+        fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, size, size, color);
+        return;
+    }
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, size, thick, color);
+    fill_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y + size - thick,
+        size,
+        thick,
+        color,
+    );
+    let inner_h = size - thick * 2;
+    fill_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y + thick,
+        thick,
+        inner_h,
+        color,
+    );
+    fill_rect_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x + size - thick,
+        y + thick,
+        thick,
+        inner_h,
+        color,
+    );
+}
+
+/// Renders crisp scalable pure-integer 7-segment / bold-block big-KPI digits (`'0'..='9'`,
+/// `'.'`, `'-'`, `'+'`, `'%'`, `'C'`, `'F'`, `'°'`, `':'`, `' '`) into an `RGB565` framebuffer
+/// (endianness-agnostic, zero bitmap font ROM, zero floats, zero heap allocation, zero `unsafe`).
+///
+/// Designed for large high-contrast FPS, latency, battery, and temperature readouts on compact
+/// `172×320` up to `800×1280` dashboards. Returns the rendered `(width, height)` in pixels and
+/// clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_big_digits_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    text: &str,
+    style: BigDigitStyle,
+) -> (usize, usize) {
+    let (total_w, total_h) = measure_big_digits_rgb565(text, style);
+    if total_w == 0 || total_h == 0 {
+        return (0, 0);
+    }
+    if let Some(bg) = style.bg {
+        fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, total_w, total_h, bg);
+    }
+    let m = resolve_big_digit_metrics(style);
+    let mut cx = x;
+
+    for ch in text.chars() {
+        let Some(gw) = big_digit_glyph_width(ch, m) else {
+            continue;
+        };
+        match ch {
+            '0'..='9' => {
+                let mask = SEG7_DIGITS[(ch as u8 - b'0') as usize];
+                if let Some(ghost) = style.ghost_fg {
+                    draw_seg7_mask_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        cx,
+                        y,
+                        m,
+                        0x7F & !mask,
+                        style.chamfer,
+                        ghost,
+                    );
+                }
+                draw_seg7_mask_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    cx,
+                    y,
+                    m,
+                    mask,
+                    style.chamfer,
+                    style.fg,
+                );
+            }
+            '-' => {
+                draw_seg7_mask_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    cx,
+                    y,
+                    m,
+                    0x40,
+                    style.chamfer,
+                    style.fg,
+                );
+            }
+            '+' => {
+                draw_seg7_mask_rgb565(
+                    dst, stride, fb_width, fb_height, cx, y, m, 0x40, false, style.fg,
+                );
+                let arm_h = m.w.min(m.h);
+                let vy = y + (m.h - arm_h) / 2;
+                let vx = cx + (m.w - m.t) / 2;
+                fill_rect_rgb565(
+                    dst, stride, fb_width, fb_height, vx, vy, m.t, arm_h, style.fg,
+                );
+            }
+            'C' | 'c' => {
+                draw_seg7_mask_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    cx,
+                    y,
+                    m,
+                    0x39,
+                    style.chamfer,
+                    style.fg,
+                );
+            }
+            'F' | 'f' => {
+                draw_seg7_mask_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    cx,
+                    y,
+                    m,
+                    0x71,
+                    style.chamfer,
+                    style.fg,
+                );
+            }
+            '.' => {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    cx,
+                    y + m.h - m.t,
+                    m.t,
+                    m.t,
+                    style.fg,
+                );
+            }
+            ':' => {
+                let top_y = y + (m.h / 3).saturating_sub(m.t / 2);
+                let bot_y = y + ((m.h * 2) / 3).saturating_sub(m.t / 2);
+                fill_rect_rgb565(
+                    dst, stride, fb_width, fb_height, cx, top_y, m.t, m.t, style.fg,
+                );
+                fill_rect_rgb565(
+                    dst, stride, fb_width, fb_height, cx, bot_y, m.t, m.t, style.fg,
+                );
+            }
+            '\u{00B0}' => {
+                let ring_t = (m.t / 2).max(1);
+                draw_hollow_box_rgb565(
+                    dst, stride, fb_width, fb_height, cx, y, gw, ring_t, style.fg,
+                );
+            }
+            '%' => {
+                let ring_s = ((m.w * 2) / 5).max(m.t).min(m.h / 3);
+                let ring_t = (m.t / 2).max(1);
+                draw_hollow_box_rgb565(
+                    dst, stride, fb_width, fb_height, cx, y, ring_s, ring_t, style.fg,
+                );
+                draw_hollow_box_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    cx + m.w - ring_s,
+                    y + m.h - ring_s,
+                    ring_s,
+                    ring_t,
+                    style.fg,
+                );
+                let x_span = m.w.saturating_sub(m.t);
+                let y_den = (m.h - 1).max(1);
+                for ry in 0..m.h {
+                    let sx = cx + ((m.h - 1 - ry) * x_span) / y_den;
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        sx,
+                        y + ry,
+                        m.t,
+                        1,
+                        style.fg,
+                    );
+                }
+            }
+            ' ' => {}
+            _ => {}
+        }
+        cx = cx.saturating_add(gw).saturating_add(m.gap);
+    }
+
+    (total_w, total_h)
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -8431,6 +9637,89 @@ impl<'a> Rgb565Canvas<'a> {
                 0..self.height,
             ),
         }
+    }
+
+    /// Transparent color-key `RGB565` sprite/icon blit at `(dst_x, dst_y)`, clipped cleanly to
+    /// the canvas bounds. Source pixels equal to `key` leave the canvas untouched.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_colorkey(
+        &mut self,
+        src: &[u8],
+        src_stride: usize,
+        dst_x: usize,
+        dst_y: usize,
+        w: usize,
+        h: usize,
+        key: [u8; 2],
+    ) {
+        blit_rgb565_colorkey_rect(
+            src,
+            src_stride,
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            dst_x,
+            dst_y,
+            w,
+            h,
+            key,
+        );
+    }
+
+    /// SWAR translucent (`25%` / `50%` / `75%`) `RGB565` sprite/icon blit at `(dst_x, dst_y)`
+    /// with optional transparent `key`, automatically matching `self.order()` and clipping cleanly.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_alpha(
+        &mut self,
+        src: &[u8],
+        src_stride: usize,
+        dst_x: usize,
+        dst_y: usize,
+        w: usize,
+        h: usize,
+        alpha: BlendAlpha,
+        key: Option<[u8; 2]>,
+    ) {
+        blit_rgb565_alpha_rect(
+            src,
+            src_stride,
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            dst_x,
+            dst_y,
+            w,
+            h,
+            alpha,
+            self.order,
+            key,
+        );
+    }
+
+    /// Renders crisp scalable 7-segment / bold-block big-KPI digits (`'0'..='9'`, `'.'`, `'-'`,
+    /// `'+'`, `'%'`, `'C'`, `'F'`, `'°'`, `':'`, `' '`) at `(x, y)` and returns `(width, height)`.
+    #[inline(always)]
+    pub fn big_digits(
+        &mut self,
+        x: usize,
+        y: usize,
+        text: &str,
+        style: BigDigitStyle,
+    ) -> (usize, usize) {
+        draw_big_digits_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            text,
+            style,
+        )
     }
 }
 
@@ -11836,6 +13125,402 @@ mod tests {
                 fb1[card_rect.y * fs + card_rect.x * 2 + 1]
             ],
             sentinel
+        );
+    }
+
+    #[test]
+    fn blit_rgb565_colorkey_matches_scalar_and_band_split() {
+        let key = rgb565_le(255, 0, 255);
+        for w in 0..=19 {
+            let mut src = vec![0u8; w * 2];
+            let mut dst = vec![0u8; w * 2];
+            let mut oracle = vec![0u8; w * 2];
+            for x in 0..w {
+                let dpx = rgb565_le(((x * 19) & 255) as u8, ((x * 37) & 255) as u8, 80);
+                dst[x * 2..x * 2 + 2].copy_from_slice(&dpx);
+                oracle[x * 2..x * 2 + 2].copy_from_slice(&dpx);
+                // Mix all-key, mixed-pair, and opaque spans.
+                let spx = if x % 5 == 0 || (4..8).contains(&x) {
+                    key
+                } else {
+                    rgb565_le(((x * 53 + 11) & 255) as u8, 180, ((x * 29) & 255) as u8)
+                };
+                src[x * 2..x * 2 + 2].copy_from_slice(&spx);
+                if spx != key {
+                    oracle[x * 2..x * 2 + 2].copy_from_slice(&spx);
+                }
+            }
+            blit_rgb565_colorkey_row(&src, &mut dst, w, key);
+            assert_eq!(dst, oracle, "colorkey row mismatch for width={w}");
+        }
+
+        // Band split parity + padded strides + Rgb565Canvas::blit_colorkey clipping on sub_canvas.
+        let (sw, sh) = (17usize, 13usize);
+        let ss = sw * 2 + 6;
+        let ds = sw * 2 + 10;
+        let mut sprite = vec![0u8; ss * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                let px = if (x + y) % 3 == 0 {
+                    key
+                } else {
+                    rgb565_le((x * 13) as u8, (y * 19) as u8, 220)
+                };
+                sprite[y * ss + x * 2..y * ss + x * 2 + 2].copy_from_slice(&px);
+            }
+        }
+        let mut full = vec![0x5Au8; ds * sh];
+        let mut split = full.clone();
+        blit_rgb565_colorkey_band(&sprite, ss, &mut full, ds, sw, key, 0..sh);
+        for range in [0..3, 3..8, 8..sh] {
+            let off = range.start * ds;
+            blit_rgb565_colorkey_band(&sprite, ss, &mut split[off..], ds, sw, key, range);
+        }
+        assert_eq!(full, split);
+
+        // Canvas clipping + sub_canvas minimal-slice test.
+        let (fw, fh) = (24usize, 20usize);
+        let fs = fw * 2 + 4;
+        let mut fb1 = vec![0x3Cu8; fs * fh];
+        let mut fb2 = fb1.clone();
+        blit_rgb565_colorkey_rect(&sprite, ss, &mut fb1, fs, fw, fh, 12, 10, sw, sh, key);
+        {
+            let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+            let mut sub = root.sub_canvas(CanvasRect::new(12, 10, fw - 12, fh - 10));
+            sub.blit_colorkey(&sprite, ss, 0, 0, sw, sh, key);
+        }
+        assert_eq!(fb1, fb2);
+    }
+
+    #[test]
+    fn blit_rgb565_alpha_matches_blend_rect_and_band_split() {
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let key = order.rgb(255, 0, 255);
+            let solid = order.rgb(40, 200, 120);
+            for alpha in [
+                BlendAlpha::Quarter,
+                BlendAlpha::Half,
+                BlendAlpha::ThreeQuarters,
+            ] {
+                // Uniform solid sprite with key=None must match blend_rect_rgb565_{le,be} bit-for-bit.
+                for w in 0..=19 {
+                    let mut src = vec![0u8; w * 2];
+                    let mut dst = vec![0u8; w * 2];
+                    for x in 0..w {
+                        src[x * 2..x * 2 + 2].copy_from_slice(&solid);
+                        let bg = order.rgb(
+                            ((x * 23 + 7) & 255) as u8,
+                            ((x * 41 + 3) & 255) as u8,
+                            ((x * 17 + 99) & 255) as u8,
+                        );
+                        dst[x * 2..x * 2 + 2].copy_from_slice(&bg);
+                    }
+                    let mut oracle = dst.clone();
+                    if w > 0 {
+                        match order {
+                            Rgb565Order::Le => blend_rect_rgb565_le(
+                                &mut oracle,
+                                w * 2,
+                                w,
+                                1,
+                                0,
+                                0,
+                                w,
+                                1,
+                                solid,
+                                alpha,
+                            ),
+                            Rgb565Order::Be => blend_rect_rgb565_be(
+                                &mut oracle,
+                                w * 2,
+                                w,
+                                1,
+                                0,
+                                0,
+                                w,
+                                1,
+                                solid,
+                                alpha,
+                            ),
+                        }
+                    }
+                    blit_rgb565_alpha_row(&src, &mut dst, w, alpha, order, None);
+                    assert_eq!(
+                        dst, oracle,
+                        "alpha solid mismatch w={w} {order:?} {alpha:?}"
+                    );
+                }
+
+                // Keyed sprite: key pixels untouched, non-key pixels equal solid-alpha result.
+                let (sw, sh) = (15usize, 11usize);
+                let ss = sw * 2 + 4;
+                let ds = sw * 2 + 8;
+                let mut sprite = vec![0u8; ss * sh];
+                for y in 0..sh {
+                    for x in 0..sw {
+                        let px = if (x + y * 2) % 4 == 0 || (y == 2 && x < 4) {
+                            key
+                        } else {
+                            order.rgb((x * 16) as u8, (y * 22) as u8, 200)
+                        };
+                        sprite[y * ss + x * 2..y * ss + x * 2 + 2].copy_from_slice(&px);
+                    }
+                }
+                let mut bg = vec![0u8; ds * sh];
+                for (i, b) in bg.iter_mut().enumerate() {
+                    *b = ((i * 37 + 13) & 255) as u8;
+                }
+                let mut full = bg.clone();
+                let mut split = bg.clone();
+                blit_rgb565_alpha_band(
+                    &sprite,
+                    ss,
+                    &mut full,
+                    ds,
+                    sw,
+                    alpha,
+                    order,
+                    Some(key),
+                    0..sh,
+                );
+                for range in [0..3, 3..7, 7..sh] {
+                    let off = range.start * ds;
+                    blit_rgb565_alpha_band(
+                        &sprite,
+                        ss,
+                        &mut split[off..],
+                        ds,
+                        sw,
+                        alpha,
+                        order,
+                        Some(key),
+                        range,
+                    );
+                }
+                assert_eq!(full, split);
+                // Verify every key pixel stayed bit-identical to bg.
+                for y in 0..sh {
+                    for x in 0..sw {
+                        let spx = [sprite[y * ss + x * 2], sprite[y * ss + x * 2 + 1]];
+                        if spx == key {
+                            assert_eq!(
+                                &full[y * ds + x * 2..y * ds + x * 2 + 2],
+                                &bg[y * ds + x * 2..y * ds + x * 2 + 2]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Canvas::blit_alpha clipping parity on sub_canvas.
+        let (fw, fh) = (26usize, 18usize);
+        let fs = fw * 2 + 6;
+        let (sw, sh) = (15usize, 11usize);
+        let ss = sw * 2 + 2;
+        let key = rgb565_be(255, 0, 255);
+        let mut sprite = vec![0u8; ss * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                let px = if (x ^ y) & 1 == 0 {
+                    key
+                } else {
+                    rgb565_be(240, 120, 40)
+                };
+                sprite[y * ss + x * 2..y * ss + x * 2 + 2].copy_from_slice(&px);
+            }
+        }
+        let mut fb1 = vec![0x42u8; fs * fh];
+        let mut fb2 = fb1.clone();
+        blit_rgb565_alpha_rect(
+            &sprite,
+            ss,
+            &mut fb1,
+            fs,
+            fw,
+            fh,
+            14,
+            9,
+            sw,
+            sh,
+            BlendAlpha::Half,
+            Rgb565Order::Be,
+            Some(key),
+        );
+        {
+            let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Be);
+            let mut sub = root.sub_canvas(CanvasRect::new(14, 9, fw - 14, fh - 9));
+            sub.blit_alpha(&sprite, ss, 0, 0, sw, sh, BlendAlpha::Half, Some(key));
+        }
+        assert_eq!(fb1, fb2);
+    }
+
+    #[test]
+    fn bilinear_upscale_2x_r8_exhaustive_swar_and_band_parity() {
+        // Exhaustively verify blend_3_1_u8x4 == ((3*a + b + 2) >> 2) across all 65,536 byte pairs.
+        for a in 0u16..=255 {
+            for b in (0u16..=255).step_by(4) {
+                let aw = u32::from_le_bytes([a as u8; 4]);
+                let bw = u32::from_le_bytes([b as u8, (b + 1) as u8, (b + 2) as u8, (b + 3) as u8]);
+                let got = blend_3_1_u8x4(aw, bw).to_le_bytes();
+                for (lane, &got_px) in got.iter().enumerate() {
+                    let expected = ((3 * a + (b + lane as u16) + 2) >> 2) as u8;
+                    assert_eq!(got_px, expected, "a={a} b={}", b + lane as u16);
+                }
+            }
+        }
+
+        // Compare SWAR band output against naive 2D scalar separable oracle across odd/even sizes.
+        for sw in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 13, 19] {
+            for sh in [1usize, 2, 5, 9] {
+                let ss = sw + 3;
+                let ds = sw * 2 + 5;
+                let mut src = vec![0u8; ss * sh];
+                for y in 0..sh {
+                    for x in 0..sw {
+                        src[y * ss + x] = ((x * 37 + y * 71 + x * y * 3) & 255) as u8;
+                    }
+                }
+                let mut oracle = vec![0xAAu8; ds * (sh * 2)];
+                for dy in 0..sh * 2 {
+                    let sy = dy / 2;
+                    let minor_sy = if dy % 2 == 0 {
+                        sy.saturating_sub(1)
+                    } else {
+                        (sy + 1).min(sh - 1)
+                    };
+                    let mut v = vec![0u8; sw];
+                    for x in 0..sw {
+                        v[x] = blend_3_1_u8(src[sy * ss + x], src[minor_sy * ss + x]);
+                    }
+                    for x in 0..sw {
+                        let left = v[x.saturating_sub(1)];
+                        let right = v[(x + 1).min(sw - 1)];
+                        oracle[dy * ds + 2 * x] = blend_3_1_u8(v[x], left);
+                        oracle[dy * ds + 2 * x + 1] = blend_3_1_u8(v[x], right);
+                    }
+                }
+                let mut got = vec![0xAAu8; ds * (sh * 2)];
+                bilinear_upscale_2x_r8_band(&src, ss, sw, sh, &mut got, ds, 0..sh * 2);
+                assert_eq!(got, oracle, "bilinear 2x mismatch for {sw}x{sh}");
+
+                // Exact N-core band split parity including odd split boundaries.
+                let mut split = vec![0xAAu8; ds * (sh * 2)];
+                let mid1 = (sh * 2) / 3;
+                let mid2 = (sh * 4) / 3;
+                for range in [0..mid1, mid1..mid2, mid2..sh * 2] {
+                    if !range.is_empty() {
+                        let off = range.start * ds;
+                        bilinear_upscale_2x_r8_band(&src, ss, sw, sh, &mut split[off..], ds, range);
+                    }
+                }
+                assert_eq!(got, split, "band split mismatch for {sw}x{sh}");
+            }
+        }
+
+        // Constant plane stays bit-exact constant.
+        let src = vec![173u8; 11 * 7];
+        let mut dst = vec![0u8; 22 * 14];
+        bilinear_upscale_2x_r8_band(&src, 11, 11, 7, &mut dst, 22, 0..14);
+        assert!(dst.iter().all(|&p| p == 173));
+    }
+
+    #[test]
+    fn big_digits_rgb565_distinct_disjoint_and_canvas_parity() {
+        let fg = rgb565_le(248, 252, 255);
+        let ghost = rgb565_le(32, 40, 48);
+        let bg = rgb565_le(8, 12, 16);
+        let sentinel = rgb565_le(255, 0, 255);
+
+        // 1. All 10 chamfered digits '0'..'9' produce distinct non-empty bitmaps inside their cell.
+        let style = BigDigitStyle::from_height(36, fg);
+        let (cw, ch) = measure_big_digits_rgb565("8", style);
+        assert_eq!(ch, 36);
+        let mut digit_bufs = std::vec::Vec::new();
+        for d in '0'..='9' {
+            let mut tmp = [0u8; 4];
+            let s = d.encode_utf8(&mut tmp);
+            let mut buf = vec![0u8; cw * ch * 2];
+            let dims = draw_big_digits_rgb565(&mut buf, cw * 2, cw, ch, 0, 0, s, style);
+            assert_eq!(dims, (cw, ch));
+            assert!(buf.iter().any(|&b| b != 0), "digit {d} rendered empty");
+            digit_bufs.push(buf);
+        }
+        for i in 0..10 {
+            for j in (i + 1)..10 {
+                assert_ne!(digit_bufs[i], digit_bufs[j], "digits {i} and {j} collided");
+            }
+        }
+
+        // 2. Chamfered 7-segment bars are pairwise disjoint (zero pixel overlap on all 7 segments).
+        let m = resolve_big_digit_metrics(style);
+        let mut seg_maps = std::vec::Vec::new();
+        for bit in 0..7u8 {
+            let mut buf = vec![0u8; cw * ch * 2];
+            draw_seg7_mask_rgb565(&mut buf, cw * 2, cw, ch, 0, 0, m, 1 << bit, true, fg);
+            assert!(buf.iter().any(|&b| b != 0), "segment {bit} rendered empty");
+            seg_maps.push(buf);
+        }
+        for a in 0..7 {
+            for b in (a + 1)..7 {
+                for px in 0..(cw * ch) {
+                    let pa = &seg_maps[a][px * 2..px * 2 + 2];
+                    let pb = &seg_maps[b][px * 2..px * 2 + 2];
+                    assert!(
+                        !(pa == fg && pb == fg),
+                        "chamfered segments {a} and {b} overlapped at px {px}"
+                    );
+                }
+            }
+        }
+
+        // 3. Full KPI character set ("-42.5°C 98% +12:34F") renders strictly within bounding box
+        //    for both chamfered+ghost and bold_block styles, at tiny (9px) and large (64px) sizes.
+        for (h, chamfer, use_ghost) in [(9, false, false), (28, true, true), (64, false, true)] {
+            let mut st = if chamfer {
+                BigDigitStyle::from_height(h, fg)
+            } else {
+                BigDigitStyle::bold_block(h, fg)
+            };
+            st.bg = Some(bg);
+            st.ghost_fg = if use_ghost { Some(ghost) } else { None };
+            let text = "-42.5°C 98% +12:34F";
+            let (tw, th) = measure_big_digits_rgb565(text, st);
+            assert!(tw > 0 && th == h);
+            let fw = tw + 10;
+            let fh = th + 10;
+            let fs = fw * 2 + 4;
+            let mut fb1 = vec![0u8; fs * fh];
+            fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, sentinel);
+            let mut fb2 = fb1.clone();
+            let got_dims = draw_big_digits_rgb565(&mut fb1, fs, fw, fh, 5, 5, text, st);
+            assert_eq!(got_dims, (tw, th));
+            {
+                let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+                let mut sub = root.sub_canvas(CanvasRect::new(5, 5, tw, th));
+                let got_dims2 = sub.big_digits(0, 0, text, st);
+                assert_eq!(got_dims2, (tw, th));
+            }
+            assert_eq!(fb1, fb2);
+            // Verify 1px border outside (5, 5, tw, th) stayed untouched sentinel.
+            for x in 0..fw {
+                assert_eq!(&fb1[4 * fs + x * 2..4 * fs + x * 2 + 2], &sentinel);
+                assert_eq!(
+                    &fb1[(5 + th) * fs + x * 2..(5 + th) * fs + x * 2 + 2],
+                    &sentinel
+                );
+            }
+        }
+
+        // 4. Clean clipping when overflowing right/bottom edge and empty/unknown strings.
+        let mut tiny = vec![0u8; 40 * 20 * 2];
+        assert_eq!(
+            draw_big_digits_rgb565(&mut tiny, 80, 40, 20, 30, 12, "59.8", style),
+            measure_big_digits_rgb565("59.8", style)
+        );
+        assert_eq!(
+            draw_big_digits_rgb565(&mut tiny, 80, 40, 20, 0, 0, "", style),
+            (0, 0)
         );
     }
 }
