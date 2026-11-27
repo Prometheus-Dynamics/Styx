@@ -42,7 +42,6 @@ workspace = true
 [[test]]
 name = "steady_state"
 path = "tests/steady_state.rs"
-required-features = ["frame"]
 
 [[test]]
 name = "all"

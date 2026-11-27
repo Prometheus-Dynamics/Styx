@@ -5,7 +5,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 
 use styx_format::FourCc;
-use styx_frame::{BufferSize, COPY_INTO, FramePool};
+use styx_frame::{BufferSize, FramePool};
 use styx_socket::{Limits, Producer, ProducerConfig, Reader};
 use styx_wire::{
     COPY_WIRE_IN, ChunkHeader, FrameChunks, FrameDescriptor, FrameReceiver, HEADER_LEN,
@@ -57,7 +57,6 @@ fn wire_chunks_bridge_directly_onto_socket_ring_for_ordinary_frame_lease_reader(
     let mut tx_buf = [0_u8; 8192];
 
     let wire_before = COPY_WIRE_IN.bytes();
-    let copy_into_before = COPY_INTO.copies();
 
     // Publish multi-chunk RGBR frame directly into the socket ring's memfd buffer.
     let mut chunks = FrameChunks::new(101, desc_rgb, &rgb_bytes, tx_buf.len()).unwrap();
@@ -115,8 +114,7 @@ fn wire_chunks_bridge_directly_onto_socket_ring_for_ordinary_frame_lease_reader(
         .expect("not torn");
     assert_eq!(received_r8, r8_bytes);
 
-    // Direct wire -> ring path made zero FrameLease::copy_into copies, and counted all wire bytes.
-    assert_eq!(COPY_INTO.copies() - copy_into_before, 0);
+    // All incoming wire bytes were counted (zero-extra-copy `COPY_INTO == 0` is proved in `steady_state`).
     assert!(COPY_WIRE_IN.bytes() - wire_before >= rgb_bytes.len() + r8_bytes.len());
     assert_eq!(bridge.stats().frames_completed, 2);
     assert_eq!(producer.stats().published, 2);

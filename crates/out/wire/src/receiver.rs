@@ -12,7 +12,8 @@ use styx_frame::{
     packed_layouts,
 };
 
-use crate::codec::{ChunkHeader, FrameDescriptor, MAX_CHUNKS, WireError};
+use crate::assembler::{ChunkBitset, is_stale};
+use crate::codec::{ChunkHeader, FrameDescriptor, WireError};
 
 /// Every byte copied from incoming wire packets into a [`FramePool`] buffer.
 pub static COPY_WIRE_IN: CopyCounter = CopyCounter::new("styx-wire: FrameReceiver::push");
@@ -22,10 +23,6 @@ pub fn copy_counters() -> &'static [&'static CopyCounter] {
     static ALL: [&CopyCounter; 1] = [&COPY_WIRE_IN];
     &ALL
 }
-
-/// How far behind an in-flight sequence number a chunk must be to be treated as stale rather than
-/// a sender reboot / sequence reset.
-const STALE_WINDOW: u64 = 16;
 
 /// Counters maintained by [`FrameReceiver`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -112,29 +109,6 @@ impl From<WireError> for ReceiveError {
 impl From<LayoutError> for ReceiveError {
     fn from(err: LayoutError) -> Self {
         Self::Layout(err)
-    }
-}
-
-/// Inline 1024-bit chunk mask (`MAX_CHUNKS == 1024`), zero heap allocation.
-#[derive(Debug, Clone, Copy, Default)]
-struct ChunkBitset {
-    words: [u64; 16],
-}
-
-const _: () = assert!(16 * 64 == MAX_CHUNKS as usize);
-
-impl ChunkBitset {
-    /// Marks `index` as seen; returns `true` if it was not yet set.
-    fn insert(&mut self, index: u16) -> bool {
-        let bit = usize::from(index);
-        let word = bit / 64;
-        let mask = 1u64 << (bit % 64);
-        let entry = &mut self.words[word];
-        if (*entry & mask) != 0 {
-            return false;
-        }
-        *entry |= mask;
-        true
     }
 }
 
@@ -395,10 +369,6 @@ impl<M> FrameReceiver<M> {
         self.assembler
             .push_with(packet, timestamp_ns, |entry| pool.acquire(entry))
     }
-}
-
-fn is_stale(incoming: u64, current: u64) -> bool {
-    incoming < current && (current - incoming) <= STALE_WINDOW
 }
 
 fn write_chunk<M>(

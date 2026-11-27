@@ -6,10 +6,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use styx_format::FourCc;
+#[cfg(feature = "frame")]
 use styx_frame::{BufferSize, FramePool};
-use styx_wire::{
-    COPY_WIRE_IN, ChunkHeader, FrameChunks, FrameDescriptor, FrameReceiver, HEADER_LEN,
-};
+#[cfg(feature = "frame")]
+use styx_wire::{COPY_WIRE_IN, FrameReceiver};
+use styx_wire::{ChunkHeader, FrameChunks, FrameDescriptor, HEADER_LEN, StaticFrameAssembler};
 
 struct Counting;
 
@@ -50,6 +51,57 @@ fn allocations() -> u64 {
     ALLOCATIONS.with(Cell::get)
 }
 
+#[test]
+fn static_frame_assembler_allocates_zero_from_construction_through_steady_state() {
+    // 172x64 RGB565 BE = 22,016 bytes -> 3 chunks at 8192-byte serial MTU.
+    let desc_multi = FrameDescriptor::packed(FourCc::RGBR, 172, 64).unwrap();
+    // 64x32 R8 = 2,048 bytes -> 1 chunk.
+    let desc_single = FrameDescriptor::packed(FourCc::R8, 64, 32).unwrap();
+
+    // Pre-allocate test buffers outside the measured window (on an MCU these live in static SRAM/PSRAM).
+    let src_multi = vec![0x6d_u8; desc_multi.total_len as usize];
+    let src_single = vec![0xd6_u8; desc_single.total_len as usize];
+    let mut dst_fb = vec![0_u8; desc_multi.total_len as usize];
+    let mut tx_buf = [0_u8; 8192];
+
+    const FRAMES: u64 = 1_000;
+
+    let allocs_before = allocations();
+    let mut asm = StaticFrameAssembler::new();
+
+    for seq in 0..FRAMES {
+        let completed = if seq % 2 == 0 {
+            let mut chunks = FrameChunks::new(seq, desc_multi, &src_multi, tx_buf.len()).unwrap();
+            let mut out = None;
+            while let Some(res) = chunks.next_into(&mut tx_buf) {
+                let n = res.unwrap();
+                if let Some(frame) = asm.push(&tx_buf[..n], &mut dst_fb).unwrap() {
+                    out = Some(frame);
+                }
+            }
+            out.unwrap()
+        } else {
+            let n = ChunkHeader::single(seq, desc_single)
+                .encode_packet(&src_single, &mut tx_buf)
+                .unwrap();
+            assert_eq!(n, HEADER_LEN + src_single.len());
+            asm.push(&tx_buf[..n], &mut dst_fb).unwrap().unwrap()
+        };
+
+        assert_eq!(completed.seq, seq);
+        assert_eq!(dst_fb[0], if seq % 2 == 0 { 0x6d } else { 0xd6 });
+    }
+
+    let allocs_after = allocations();
+    assert_eq!(
+        allocs_after - allocs_before,
+        0,
+        "StaticFrameAssembler allocated during construction or frame assembly"
+    );
+    assert_eq!(asm.stats().frames_completed, FRAMES);
+}
+
+#[cfg(feature = "frame")]
 #[test]
 fn steady_state_chunked_and_unchunked_frames_allocate_nothing() {
     // 172x64 RGB565 BE = 22,016 bytes -> 3 chunks at 8192-byte serial MTU.
