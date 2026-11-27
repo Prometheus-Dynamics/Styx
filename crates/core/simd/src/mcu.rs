@@ -1769,8 +1769,38 @@ pub fn draw_text_rgb565(
     }
 }
 
+/// Overflow-safe `(a * b) / den` using pure 32-bit `divu` (zero `__divdi3`/`__udivti3`).
+/// Exact for all coordinates within `[-32767, 32767]`; scales down gracefully for extreme `i32`.
+#[inline(always)]
+const fn mul_div_i64_32bit(a: i64, b: i64, den: i64) -> i64 {
+    if a == 0 || b == 0 || den == 0 {
+        return 0;
+    }
+    let neg = (a < 0) ^ (b < 0) ^ (den < 0);
+    let mut ua = a.unsigned_abs();
+    let mut ub = b.unsigned_abs();
+    let mut ud = den.unsigned_abs();
+    while (ua > 0xFFFF || ub > 0xFFFF) && ud > 1 {
+        if ua >= ub {
+            ua >>= 1;
+        } else {
+            ub >>= 1;
+        }
+        ud >>= 1;
+    }
+    let q = if ud <= 1 {
+        ua.saturating_mul(ub)
+    } else if ua <= 0xFFFF && ub <= 0xFFFF && ud <= u32::MAX as u64 {
+        ((ua as u32 * ub as u32) / ud as u32) as u64
+    } else {
+        // Only reachable when |den| was tiny and |a*b| huge; saturate safely.
+        u32::MAX as u64
+    };
+    if neg { -(q as i64) } else { q as i64 }
+}
+
 /// Cohen-Sutherland integer line clipping to `[0, fb_width - 1] × [0, fb_height - 1]`.
-/// Overflow-safe for all `i32` endpoints, zero floating point.
+/// Overflow-safe for all `i32` endpoints, zero floating point, zero 64-bit/128-bit division.
 fn clip_line_i32(
     x0: i32,
     y0: i32,
@@ -1820,16 +1850,16 @@ fn clip_line_i32(
             return None;
         }
         let out = if c0 != 0 { c0 } else { c1 };
-        let dx = (bx - ax) as i128;
-        let dy = (by - ay) as i128;
+        let dx = bx - ax;
+        let dy = by - ay;
         let (nx, ny) = if (out & TOP) != 0 {
-            (ax + ((dx * (-ay as i128)) / dy) as i64, 0)
+            (ax + mul_div_i64_32bit(dx, -ay, dy), 0)
         } else if (out & BOTTOM) != 0 {
-            (ax + ((dx * ((y_max - ay) as i128)) / dy) as i64, y_max)
+            (ax + mul_div_i64_32bit(dx, y_max - ay, dy), y_max)
         } else if (out & RIGHT) != 0 {
-            (x_max, ay + ((dy * ((x_max - ax) as i128)) / dx) as i64)
+            (x_max, ay + mul_div_i64_32bit(dy, x_max - ax, dx))
         } else {
-            (0, ay + ((dy * (-ax as i128)) / dx) as i64)
+            (0, ay + mul_div_i64_32bit(dy, -ax, dx))
         };
         if out == c0 {
             ax = nx;
@@ -2046,6 +2076,28 @@ pub fn draw_quad_outline_rgb565(
     }
 }
 
+/// Exact bit-by-bit restoring integer square root (zero divisions, zero `__udivdi3`).
+#[inline(always)]
+const fn isqrt_u64_nodiv(n: u64) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let shift = (63 - n.leading_zeros()) & !1;
+    let mut bit = 1u64 << shift;
+    let mut rem = n;
+    let mut res = 0u64;
+    while bit != 0 {
+        if rem >= res + bit {
+            rem -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    res as u32
+}
+
 /// Draws a solid filled disc of radius `radius` centered at `(cx, cy)` (`dx² + dy² <= r²`) using
 /// pre-clipped horizontal 32-bit SWAR spans (zero pixel overdraw, zero floats, zero `unsafe`).
 #[allow(clippy::too_many_arguments)]
@@ -2085,7 +2137,7 @@ pub fn draw_filled_disc_rgb565(
 
     for y in y_min..=y_max {
         let dy = (y - cy64).unsigned_abs();
-        let dx_max = r2.saturating_sub(dy * dy).isqrt() as i64;
+        let dx_max = isqrt_u64_nodiv(r2.saturating_sub(dy * dy)) as i64;
         let x0 = (cx64 - dx_max).max(0);
         let x1 = (cx64 + dx_max).min(w_max);
         if x0 <= x1 {
@@ -2140,12 +2192,7 @@ pub fn draw_progress_bar_rgb565(
     }
     let inner_w = w - 2;
     let inner_h = h - 2;
-    let fill_w = if max_value == 0 {
-        0
-    } else {
-        let clamped = value.min(max_value) as u64;
-        ((clamped * inner_w as u64) / max_value as u64) as usize
-    };
+    let fill_w = scale_u32_to_range(value, 0, max_value, inner_w as u32) as usize;
     if fill_w > 0 {
         fill_rect_rgb565(
             dst,
@@ -2399,6 +2446,526 @@ pub fn box2_rgb565_be_band(
             &mut dst_band[(y - start) * dst_stride..],
             dst_width,
         );
+    }
+}
+
+/// Computes the 16.16 fixed-point DDA `(init_q16, step_q16)` for mapping `0..dst_len` onto
+/// `0..src_len` with centered nearest sampling (`init_q16 = step_q16 >> 1`), using pure 32-bit
+/// division (zero `__udivdi3`, zero floats).
+///
+/// For any `1 <= src_len <= 65535` and `1 <= dst_len <= 65535`, every sample index
+/// `(init_q16 + i * step_q16) >> 16` is provably `< src_len`.
+#[inline(always)]
+const fn dda_q16_params(src_len: usize, dst_len: usize) -> (u32, u32) {
+    debug_assert!(src_len > 0 && dst_len > 0);
+    debug_assert!(src_len <= 65535 && dst_len <= 65535);
+    let step = ((src_len as u32) << 16) / (dst_len as u32);
+    (step >> 1, step)
+}
+
+/// Fixed-point 16.16 DDA horizontal resize row kernel for `RGB565` (endian-agnostic: works for
+/// both `FourCc::RGBP` LE and `FourCc::RGBR` BE), packing 2 output pixels per 32-bit store, zero
+/// floats, zero `unsafe`.
+pub fn blit_scale_rgb565_row(
+    src_row: &[u8],
+    src_w: usize,
+    dst_row: &mut [u8],
+    dst_w: usize,
+    x_init_q16: u32,
+    x_step_q16: u32,
+) {
+    if src_w == 0 || dst_w == 0 {
+        return;
+    }
+    let (src_px, _) = src_row[..src_w * 2].as_chunks::<2>();
+    let (dst_pairs, dst_tail) = dst_row[..dst_w * 2].as_chunks_mut::<4>();
+    let mut x_acc = x_init_q16;
+
+    for d in dst_pairs {
+        let p0 = src_px[(x_acc >> 16) as usize];
+        x_acc = x_acc.wrapping_add(x_step_q16);
+        let p1 = src_px[(x_acc >> 16) as usize];
+        x_acc = x_acc.wrapping_add(x_step_q16);
+        *d = [p0[0], p0[1], p1[0], p1[1]];
+    }
+    if dst_tail.len() >= 2 {
+        let p = src_px[(x_acc >> 16) as usize];
+        dst_tail[0] = p[0];
+        dst_tail[1] = p[1];
+    }
+}
+
+/// Row-band helper: fixed-point 16.16 DDA arbitrary-ratio `RGB565` resize/crop-blitter over
+/// **output** rows `y_range` (`0..dst_h`), with a `copy_from_slice` row-duplication fast path
+/// whenever consecutive output rows map to the same source row.
+///
+/// - To crop from source `(src_x, src_y)`, pass `&src[src_y * src_stride + src_x * 2..]` with
+///   `src_w = crop_w, src_h = crop_h`.
+/// - To write into a destination viewport at `(dst_x, dst_y)`, pass
+///   `&mut dst_band[(dst_y_rel) * dst_stride + dst_x * 2..]` with `dst_w = vp_w, dst_h = vp_h`.
+/// - `dst_band` covers only output rows `y_range` (row `y` at `(y - y_range.start) * dst_stride`).
+///   Works identically for `RGBP` (LE) and `RGBR` (BE). Zero float, zero `unsafe`, zero alloc.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_scale_rgb565_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= dst_h,
+        "y_range end {} exceeds dst_h {}",
+        y_range.end,
+        dst_h
+    );
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(src_w <= 65535 && src_h <= 65535 && dst_w <= 65535 && dst_h <= 65535);
+    let (x_init, x_step) = dda_q16_params(src_w, dst_w);
+    let (y_init, y_step) = dda_q16_params(src_h, dst_h);
+    let start = y_range.start;
+    let row_bytes = dst_w * 2;
+    let mut prev_sy: Option<usize> = None;
+
+    for dy in y_range {
+        let rel = dy - start;
+        let sy = (y_init.wrapping_add((dy as u32).wrapping_mul(y_step)) >> 16) as usize;
+        if prev_sy == Some(sy) && rel > 0 {
+            let (prev_part, cur_part) = dst_band.split_at_mut(rel * dst_stride);
+            let prev_off = (rel - 1) * dst_stride;
+            cur_part[..row_bytes].copy_from_slice(&prev_part[prev_off..prev_off + row_bytes]);
+        } else {
+            let s_row = &src[sy * src_stride..];
+            let d_row = &mut dst_band[rel * dst_stride..];
+            blit_scale_rgb565_row(s_row, src_w, d_row, dst_w, x_init, x_step);
+            prev_sy = Some(sy);
+        }
+    }
+}
+
+fn blit_scale_r8_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
+    src_row: &[u8],
+    src_w: usize,
+    dst_row: &mut [u8],
+    dst_w: usize,
+    x_init_q16: u32,
+    x_step_q16: u32,
+) {
+    if src_w == 0 || dst_w == 0 {
+        return;
+    }
+    let src_px = &src_row[..src_w];
+    let (dst_pairs, dst_tail) = dst_row[..dst_w * 2].as_chunks_mut::<4>();
+    let mut x_acc = x_init_q16;
+
+    for d in dst_pairs {
+        let g0 = src_px[(x_acc >> 16) as usize] as u16;
+        x_acc = x_acc.wrapping_add(x_step_q16);
+        let g1 = src_px[(x_acc >> 16) as usize] as u16;
+        x_acc = x_acc.wrapping_add(x_step_q16);
+        *d = gray8_pair_rgb565_u32::<BIG_ENDIAN>(g0 | (g1 << 8)).to_le_bytes();
+    }
+    if dst_tail.len() >= 2 {
+        let g = src_px[(x_acc >> 16) as usize];
+        let px = pack_rgb565(g, g, g);
+        let bytes = if BIG_ENDIAN {
+            px.to_be_bytes()
+        } else {
+            px.to_le_bytes()
+        };
+        dst_tail[0] = bytes[0];
+        dst_tail[1] = bytes[1];
+    }
+}
+
+/// Fixed-point 16.16 DDA horizontal resize row kernel: `R8` grayscale → little-endian `RGB565`
+/// (`FourCc::RGBP`), 2 pixels per 32-bit SWAR store, zero floats, zero `unsafe`.
+pub fn blit_scale_r8_to_rgb565_le_row(
+    src_row: &[u8],
+    src_w: usize,
+    dst_row: &mut [u8],
+    dst_w: usize,
+    x_init_q16: u32,
+    x_step_q16: u32,
+) {
+    blit_scale_r8_to_rgb565_row_impl::<false>(
+        src_row, src_w, dst_row, dst_w, x_init_q16, x_step_q16,
+    );
+}
+
+/// Fixed-point 16.16 DDA horizontal resize row kernel: `R8` grayscale → big-endian `RGB565`
+/// (`FourCc::RGBR`, SPI LCD wire order), 2 pixels per 32-bit SWAR store, zero floats, zero `unsafe`.
+pub fn blit_scale_r8_to_rgb565_be_row(
+    src_row: &[u8],
+    src_w: usize,
+    dst_row: &mut [u8],
+    dst_w: usize,
+    x_init_q16: u32,
+    x_step_q16: u32,
+) {
+    blit_scale_r8_to_rgb565_row_impl::<true>(
+        src_row, src_w, dst_row, dst_w, x_init_q16, x_step_q16,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_scale_r8_to_rgb565_band_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= dst_h,
+        "y_range end {} exceeds dst_h {}",
+        y_range.end,
+        dst_h
+    );
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(src_w <= 65535 && src_h <= 65535 && dst_w <= 65535 && dst_h <= 65535);
+    let (x_init, x_step) = dda_q16_params(src_w, dst_w);
+    let (y_init, y_step) = dda_q16_params(src_h, dst_h);
+    let start = y_range.start;
+    let row_bytes = dst_w * 2;
+    let mut prev_sy: Option<usize> = None;
+
+    for dy in y_range {
+        let rel = dy - start;
+        let sy = (y_init.wrapping_add((dy as u32).wrapping_mul(y_step)) >> 16) as usize;
+        if prev_sy == Some(sy) && rel > 0 {
+            let (prev_part, cur_part) = dst_band.split_at_mut(rel * dst_stride);
+            let prev_off = (rel - 1) * dst_stride;
+            cur_part[..row_bytes].copy_from_slice(&prev_part[prev_off..prev_off + row_bytes]);
+        } else {
+            let s_row = &src[sy * src_stride..];
+            let d_row = &mut dst_band[rel * dst_stride..];
+            blit_scale_r8_to_rgb565_row_impl::<BIG_ENDIAN>(
+                s_row, src_w, d_row, dst_w, x_init, x_step,
+            );
+            prev_sy = Some(sy);
+        }
+    }
+}
+
+/// Row-band helper: fixed-point 16.16 DDA arbitrary-ratio `R8` → little-endian `RGB565`
+/// (`FourCc::RGBP`) resize/crop-blitter over **output** rows `y_range`, with row-duplication fast
+/// path when `src_y` repeats. Zero float, zero `unsafe`, zero alloc.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_scale_r8_to_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    y_range: Range<usize>,
+) {
+    blit_scale_r8_to_rgb565_band_impl::<false>(
+        src, src_stride, src_w, src_h, dst_band, dst_stride, dst_w, dst_h, y_range,
+    );
+}
+
+/// Row-band helper: fixed-point 16.16 DDA arbitrary-ratio `R8` → big-endian `RGB565`
+/// (`FourCc::RGBR`, SPI LCD wire order) resize/crop-blitter over **output** rows `y_range`, with
+/// row-duplication fast path when `src_y` repeats. Zero float, zero `unsafe`, zero alloc.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_scale_r8_to_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    y_range: Range<usize>,
+) {
+    blit_scale_r8_to_rgb565_band_impl::<true>(
+        src, src_stride, src_w, src_h, dst_band, dst_stride, dst_w, dst_h, y_range,
+    );
+}
+
+/// Styling options for [`draw_sparkline_rgb565`] (endian-agnostic `[u8; 2]` wire pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparklineStyle {
+    pub border: [u8; 2],
+    pub bg: [u8; 2],
+    pub line: [u8; 2],
+    /// Optional vertical area fill beneath the sparkline curve.
+    pub fill: Option<[u8; 2]>,
+    /// Optional dashed horizontal reference line at `(target_value, color)` (e.g. target
+    /// frame-time budget in microseconds).
+    pub reference: Option<(u32, [u8; 2])>,
+}
+
+/// Maps `val` clamped to `[min_val, max_val]` linearly into `0..=max_out` using pure 32-bit
+/// division (zero floats, zero 64-bit `__udivdi3`).
+#[inline(always)]
+const fn scale_u32_to_range(val: u32, min_val: u32, max_val: u32, max_out: u32) -> u32 {
+    if max_val <= min_val || max_out == 0 {
+        return 0;
+    }
+    let clamped = if val < min_val {
+        min_val
+    } else if val > max_val {
+        max_val
+    } else {
+        val
+    };
+    let mut num = clamped - min_val;
+    let mut den = max_val - min_val;
+    // Keep `num * max_out` within u32 (exact for all spans up to 131_071 on screens <= 32767 px).
+    while den > 0x0001_FFFF && max_out > 1 {
+        num >>= 1;
+        den >>= 1;
+    }
+    if den == 0 {
+        return 0;
+    }
+    num.saturating_mul(max_out) / den
+}
+
+/// Draws a framed scrolling telemetry sparkline chart `(x, y, w, h)` from a circular ring buffer
+/// of `u32` samples (`samples`, oldest sample at `head % samples.len()`, newest at
+/// `(head + samples.len() - 1) % samples.len()`).
+///
+/// - Pass `head = 0` for a chronological slice, or `head = ring_write_idx` for an in-place ring
+///   buffer with zero copying and zero heap allocation.
+/// - Renders 1px `style.border`, interior `style.bg`, optional area `style.fill` beneath the
+///   curve, optional 4px dashed horizontal target-budget `style.reference` line, and crisp
+///   pre-clipped `style.line` segments on top.
+/// - Pure `#![no_std]`, zero floats, zero 64-bit division, zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sparkline_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    samples: &[u32],
+    head: usize,
+    min_val: u32,
+    max_val: u32,
+    style: SparklineStyle,
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    draw_rect_outline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        1,
+        style.border,
+    );
+    if w <= 2 || h <= 2 {
+        return;
+    }
+
+    let ix = x + 1;
+    let iy = y + 1;
+    let iw = w - 2;
+    let ih = h - 2;
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, ix, iy, iw, ih, style.bg);
+
+    let y_bot = iy + ih - 1;
+    let max_y_off = (ih - 1) as u32;
+    let sample_y = |v: u32| -> usize {
+        let scaled = scale_u32_to_range(v, min_val, max_val, max_y_off) as usize;
+        y_bot - scaled
+    };
+
+    let n = samples.len();
+    let head_mod = if n > 0 { head % n } else { 0 };
+    let sample_at = |idx: usize| -> u32 {
+        let pos = head_mod + idx;
+        samples[if pos >= n { pos - n } else { pos }]
+    };
+
+    // 1. Optional area fill under the curve (drawn before dashed reference line and curve stroke).
+    if let Some(fill_col) = style.fill {
+        if n == 1 {
+            let py = sample_y(sample_at(0));
+            draw_vline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                ix,
+                py,
+                y_bot - py + 1,
+                fill_col,
+            );
+        } else if n >= 2 && iw >= 2 {
+            let max_col = iw - 1;
+            if n <= iw {
+                let mut prev_x = ix;
+                let mut prev_y = sample_y(sample_at(0));
+                draw_vline_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    prev_x,
+                    prev_y,
+                    y_bot - prev_y + 1,
+                    fill_col,
+                );
+                for i in 1..n {
+                    let cur_x = ix + (((i as u32) * (max_col as u32)) / ((n - 1) as u32)) as usize;
+                    let cur_y = sample_y(sample_at(i));
+                    let span_x = cur_x.saturating_sub(prev_x);
+                    if span_x == 0 {
+                        draw_vline_rgb565(
+                            dst,
+                            stride,
+                            fb_width,
+                            fb_height,
+                            cur_x,
+                            cur_y,
+                            y_bot - cur_y + 1,
+                            fill_col,
+                        );
+                    } else {
+                        for step in 1..=span_x {
+                            let cx = prev_x + step;
+                            let cy = if cur_y >= prev_y {
+                                prev_y
+                                    + (((cur_y - prev_y) as u32 * step as u32) / span_x as u32)
+                                        as usize
+                            } else {
+                                prev_y
+                                    - (((prev_y - cur_y) as u32 * step as u32) / span_x as u32)
+                                        as usize
+                            };
+                            draw_vline_rgb565(
+                                dst,
+                                stride,
+                                fb_width,
+                                fb_height,
+                                cx,
+                                cy,
+                                y_bot - cy + 1,
+                                fill_col,
+                            );
+                        }
+                    }
+                    prev_x = cur_x;
+                    prev_y = cur_y;
+                }
+            } else {
+                for col in 0..iw {
+                    let idx = (((col as u32) * ((n - 1) as u32)) / (max_col as u32)) as usize;
+                    let cy = sample_y(sample_at(idx));
+                    draw_vline_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        ix + col,
+                        cy,
+                        y_bot - cy + 1,
+                        fill_col,
+                    );
+                }
+            }
+        } else if n >= 2 && iw == 1 {
+            let cy = sample_y(sample_at(n - 1));
+            draw_vline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                ix,
+                cy,
+                y_bot - cy + 1,
+                fill_col,
+            );
+        }
+    }
+
+    // 2. Optional dashed horizontal target-budget reference line (4px on, 4px off).
+    if let Some((ref_val, ref_col)) = style.reference
+        && ref_val >= min_val
+        && ref_val <= max_val
+    {
+        let ref_y = sample_y(ref_val);
+        let mut dx = 0usize;
+        while dx < iw {
+            let dash_len = 4usize.min(iw - dx);
+            draw_hline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                ix + dx,
+                ref_y,
+                dash_len,
+                ref_col,
+            );
+            dx += 8;
+        }
+    }
+
+    // 3. Crisp sparkline curve stroke on top.
+    if n == 1 {
+        let py = sample_y(sample_at(0));
+        draw_hline_rgb565(dst, stride, fb_width, fb_height, ix, py, 1, style.line);
+    } else if n >= 2 && iw >= 2 {
+        let max_col = iw - 1;
+        if n <= iw {
+            let mut prev_x = ix as i32;
+            let mut prev_y = sample_y(sample_at(0)) as i32;
+            for i in 1..n {
+                let cur_x =
+                    (ix + (((i as u32) * (max_col as u32)) / ((n - 1) as u32)) as usize) as i32;
+                let cur_y = sample_y(sample_at(i)) as i32;
+                draw_line_rgb565(
+                    dst, stride, fb_width, fb_height, prev_x, prev_y, cur_x, cur_y, style.line,
+                );
+                prev_x = cur_x;
+                prev_y = cur_y;
+            }
+        } else {
+            let mut prev_x = ix as i32;
+            let mut prev_y = sample_y(sample_at(0)) as i32;
+            for col in 1..iw {
+                let idx = (((col as u32) * ((n - 1) as u32)) / (max_col as u32)) as usize;
+                let cur_x = (ix + col) as i32;
+                let cur_y = sample_y(sample_at(idx)) as i32;
+                draw_line_rgb565(
+                    dst, stride, fb_width, fb_height, prev_x, prev_y, cur_x, cur_y, style.line,
+                );
+                prev_x = cur_x;
+                prev_y = cur_y;
+            }
+        }
+    } else if n >= 2 && iw == 1 {
+        let py = sample_y(sample_at(n - 1));
+        draw_hline_rgb565(dst, stride, fb_width, fb_height, ix, py, 1, style.line);
     }
 }
 
@@ -3280,5 +3847,331 @@ mod tests {
                 assert_eq!(got, want, "draw_text scale={scale} bg={bg_opt:?}");
             }
         }
+    }
+
+    #[test]
+    fn blit_scale_rgb565_and_r8_match_dda_oracle_and_split_bands() {
+        // Test upscaling (triggers row-duplication fast path), downscaling, 1:1, and odd ratios.
+        for &(sw, sh, dw, dh) in &[
+            (1usize, 1usize, 5usize, 5usize),
+            (13, 9, 13, 9),
+            (17, 11, 29, 23), // upscale (1.71x, 2.09x) -> hits row duplication!
+            (37, 25, 19, 13), // downscale (0.51x, 0.52x)
+            (64, 48, 80, 60), // 1.25x (640x480 -> 800x600 ratio)
+            (64, 48, 17, 13), // small display aspect ratio
+        ] {
+            let src_rgb_stride = sw * 2 + 6;
+            let src_r8_stride = sw + 5;
+            let dst_stride = dw * 2 + 4;
+            let src_rgb: std::vec::Vec<u8> = (0..src_rgb_stride * sh)
+                .map(|i| ((i * 53 + 17) & 0xFF) as u8)
+                .collect();
+            let src_r8: std::vec::Vec<u8> = (0..src_r8_stride * sh)
+                .map(|i| ((i * 71 + 13) & 0xFF) as u8)
+                .collect();
+
+            let (x_init, x_step) = dda_q16_params(sw, dw);
+            let (y_init, y_step) = dda_q16_params(sh, dh);
+
+            // Naive pixel-by-pixel DDA oracle.
+            let mut want_rgb = vec![0xDD; dst_stride * dh];
+            let mut want_r8_le = vec![0xDD; dst_stride * dh];
+            let mut want_r8_be = vec![0xDD; dst_stride * dh];
+            for dy in 0..dh {
+                let sy = ((y_init + (dy as u32) * y_step) >> 16) as usize;
+                for dx in 0..dw {
+                    let sx = ((x_init + (dx as u32) * x_step) >> 16) as usize;
+                    let d_off = dy * dst_stride + dx * 2;
+                    let s_off = sy * src_rgb_stride + sx * 2;
+                    want_rgb[d_off] = src_rgb[s_off];
+                    want_rgb[d_off + 1] = src_rgb[s_off + 1];
+
+                    let g = src_r8[sy * src_r8_stride + sx];
+                    let px = pack_rgb565(g, g, g);
+                    want_r8_le[d_off..d_off + 2].copy_from_slice(&px.to_le_bytes());
+                    want_r8_be[d_off..d_off + 2].copy_from_slice(&px.to_be_bytes());
+                }
+            }
+
+            let mut got_rgb = vec![0xDD; dst_stride * dh];
+            let mut got_le = vec![0xDD; dst_stride * dh];
+            let mut got_be = vec![0xDD; dst_stride * dh];
+            blit_scale_rgb565_band(
+                &src_rgb,
+                src_rgb_stride,
+                sw,
+                sh,
+                &mut got_rgb,
+                dst_stride,
+                dw,
+                dh,
+                0..dh,
+            );
+            blit_scale_r8_to_rgb565_le_band(
+                &src_r8,
+                src_r8_stride,
+                sw,
+                sh,
+                &mut got_le,
+                dst_stride,
+                dw,
+                dh,
+                0..dh,
+            );
+            blit_scale_r8_to_rgb565_be_band(
+                &src_r8,
+                src_r8_stride,
+                sw,
+                sh,
+                &mut got_be,
+                dst_stride,
+                dw,
+                dh,
+                0..dh,
+            );
+            assert_eq!(got_rgb, want_rgb, "scale rgb565 {sw}x{sh}->{dw}x{dh}");
+            assert_eq!(got_le, want_r8_le, "scale r8 LE {sw}x{sh}->{dw}x{dh}");
+            assert_eq!(got_be, want_r8_be, "scale r8 BE {sw}x{sh}->{dw}x{dh}");
+
+            // Multi-band split parity (split right through duplicated rows!).
+            if dh >= 6 {
+                let s1 = 2usize;
+                let s2 = dh / 2 + 1;
+                let mut sp_rgb = vec![0xDD; dst_stride * dh];
+                let mut sp_le = vec![0xDD; dst_stride * dh];
+                let mut sp_be = vec![0xDD; dst_stride * dh];
+                {
+                    let (b0, r) = sp_rgb.split_at_mut(s1 * dst_stride);
+                    let (b1, b2) = r.split_at_mut((s2 - s1) * dst_stride);
+                    blit_scale_rgb565_band(
+                        &src_rgb,
+                        src_rgb_stride,
+                        sw,
+                        sh,
+                        b0,
+                        dst_stride,
+                        dw,
+                        dh,
+                        0..s1,
+                    );
+                    blit_scale_rgb565_band(
+                        &src_rgb,
+                        src_rgb_stride,
+                        sw,
+                        sh,
+                        b1,
+                        dst_stride,
+                        dw,
+                        dh,
+                        s1..s2,
+                    );
+                    blit_scale_rgb565_band(
+                        &src_rgb,
+                        src_rgb_stride,
+                        sw,
+                        sh,
+                        b2,
+                        dst_stride,
+                        dw,
+                        dh,
+                        s2..dh,
+                    );
+                }
+                {
+                    let (b0, r) = sp_le.split_at_mut(s1 * dst_stride);
+                    let (b1, b2) = r.split_at_mut((s2 - s1) * dst_stride);
+                    blit_scale_r8_to_rgb565_le_band(
+                        &src_r8,
+                        src_r8_stride,
+                        sw,
+                        sh,
+                        b0,
+                        dst_stride,
+                        dw,
+                        dh,
+                        0..s1,
+                    );
+                    blit_scale_r8_to_rgb565_le_band(
+                        &src_r8,
+                        src_r8_stride,
+                        sw,
+                        sh,
+                        b1,
+                        dst_stride,
+                        dw,
+                        dh,
+                        s1..s2,
+                    );
+                    blit_scale_r8_to_rgb565_le_band(
+                        &src_r8,
+                        src_r8_stride,
+                        sw,
+                        sh,
+                        b2,
+                        dst_stride,
+                        dw,
+                        dh,
+                        s2..dh,
+                    );
+                }
+                {
+                    let (b0, r) = sp_be.split_at_mut(s1 * dst_stride);
+                    let (b1, b2) = r.split_at_mut((s2 - s1) * dst_stride);
+                    blit_scale_r8_to_rgb565_be_band(
+                        &src_r8,
+                        src_r8_stride,
+                        sw,
+                        sh,
+                        b0,
+                        dst_stride,
+                        dw,
+                        dh,
+                        0..s1,
+                    );
+                    blit_scale_r8_to_rgb565_be_band(
+                        &src_r8,
+                        src_r8_stride,
+                        sw,
+                        sh,
+                        b1,
+                        dst_stride,
+                        dw,
+                        dh,
+                        s1..s2,
+                    );
+                    blit_scale_r8_to_rgb565_be_band(
+                        &src_r8,
+                        src_r8_stride,
+                        sw,
+                        sh,
+                        b2,
+                        dst_stride,
+                        dw,
+                        dh,
+                        s2..dh,
+                    );
+                }
+                assert_eq!(sp_rgb, want_rgb);
+                assert_eq!(sp_le, want_r8_le);
+                assert_eq!(sp_be, want_r8_be);
+            }
+        }
+    }
+
+    #[test]
+    fn draw_sparkline_rgb565_ring_rotation_reference_fill_and_edges() {
+        let style = SparklineStyle {
+            border: rgb565_le(240, 240, 240),
+            bg: rgb565_le(8, 12, 16),
+            line: rgb565_le(0, 252, 64),
+            fill: Some(rgb565_le(0, 64, 24)),
+            reference: Some((16_667, rgb565_le(248, 64, 0))),
+        };
+        let (fb_w, fb_h, stride) = (120usize, 50usize, 248usize);
+
+        // 1. Ring-buffer head rotation must match a flat rotated slice bit-for-bit.
+        let flat = [
+            8_000u32, 12_000, 16_667, 25_000, 33_333, 14_000, 9_500, 20_000,
+        ];
+        let mut rotated = [0u32; 8];
+        let head = 5usize;
+        for i in 0..flat.len() {
+            rotated[(head + i) % flat.len()] = flat[i];
+        }
+
+        let mut fb_flat = vec![0x11; stride * fb_h];
+        let mut fb_ring = vec![0x11; stride * fb_h];
+        draw_sparkline_rgb565(
+            &mut fb_flat,
+            stride,
+            fb_w,
+            fb_h,
+            4,
+            4,
+            80,
+            34,
+            &flat,
+            0,
+            0,
+            40_000,
+            style,
+        );
+        draw_sparkline_rgb565(
+            &mut fb_ring,
+            stride,
+            fb_w,
+            fb_h,
+            4,
+            4,
+            80,
+            34,
+            &rotated,
+            head,
+            0,
+            40_000,
+            style,
+        );
+        assert_eq!(fb_ring, fb_flat);
+
+        // Border corner is drawn, reference dash color appears inside chart, curve color appears.
+        assert_eq!(
+            &fb_flat[4 * stride + 4 * 2..4 * stride + 4 * 2 + 2],
+            &style.border
+        );
+        let has_px = |buf: &[u8], col: [u8; 2]| buf.as_chunks::<2>().0.contains(&col);
+        assert!(has_px(&fb_flat, style.line));
+        assert!(has_px(&fb_flat, style.fill.unwrap()));
+        assert!(has_px(&fb_flat, style.reference.unwrap().1));
+
+        // 2. Dense samples (n > inner_w), empty, single sample, large span, and right/bottom clipping.
+        let dense: std::vec::Vec<u32> = (0..200).map(|i| (i * 5_000_000) % 400_000_000).collect();
+        let mut fb = vec![0x22; stride * fb_h];
+        draw_sparkline_rgb565(
+            &mut fb,
+            stride,
+            fb_w,
+            fb_h,
+            10,
+            8,
+            60,
+            28,
+            &dense,
+            37,
+            0,
+            400_000_000,
+            style,
+        );
+        assert!(has_px(&fb, style.line));
+
+        draw_sparkline_rgb565(
+            &mut fb,
+            stride,
+            fb_w,
+            fb_h,
+            100,
+            35,
+            40,
+            30,
+            &[],
+            0,
+            0,
+            100,
+            style,
+        );
+        draw_sparkline_rgb565(
+            &mut fb,
+            stride,
+            fb_w,
+            fb_h,
+            100,
+            35,
+            40,
+            30,
+            &[50],
+            0,
+            0,
+            100,
+            style,
+        );
     }
 }

@@ -93,32 +93,17 @@ impl BayerStats {
 
     /// Rounded integer mean of the red channel (`0` when `count_r == 0`).
     pub const fn mean_r(&self) -> u8 {
-        if self.count_r == 0 {
-            0
-        } else {
-            let c = self.count_r as u64;
-            ((self.sum_r + (c >> 1)) / c) as u8
-        }
+        mean_u8_32bit(self.sum_r, self.count_r as u64)
     }
 
     /// Rounded integer mean of the green channel (`0` when `count_g == 0`).
     pub const fn mean_g(&self) -> u8 {
-        if self.count_g == 0 {
-            0
-        } else {
-            let c = self.count_g as u64;
-            ((self.sum_g + (c >> 1)) / c) as u8
-        }
+        mean_u8_32bit(self.sum_g, self.count_g as u64)
     }
 
     /// Rounded integer mean of the blue channel (`0` when `count_b == 0`).
     pub const fn mean_b(&self) -> u8 {
-        if self.count_b == 0 {
-            0
-        } else {
-            let c = self.count_b as u64;
-            ((self.sum_b + (c >> 1)) / c) as u8
-        }
+        mean_u8_32bit(self.sum_b, self.count_b as u64)
     }
 
     /// Rounded integer mean Bayer quad luma (`(sum_r + sum_g + sum_b) / total_count`, equal to
@@ -126,11 +111,35 @@ impl BayerStats {
     pub const fn mean_luma(&self) -> u8 {
         let total_count = self.count_r as u64 + self.count_g as u64 + self.count_b as u64;
         let total_sum = self.sum_r + self.sum_g + self.sum_b;
-        match (total_sum + (total_count >> 1)).checked_div(total_count) {
-            Some(v) => v as u8,
-            None => 0,
-        }
+        mean_u8_32bit(total_sum, total_count)
     }
+}
+
+/// Computes `num / den` using pure 32-bit `divu` (zero `__udivdi3`), shifting both down together
+/// only when either operand exceeds `u32::MAX`.
+#[inline(always)]
+const fn div_u64_32bit(mut num: u64, mut den: u64) -> u32 {
+    if den == 0 {
+        return 0;
+    }
+    while num > u32::MAX as u64 || den > u32::MAX as u64 {
+        num >>= 1;
+        den >>= 1;
+    }
+    if den == 0 {
+        return u32::MAX;
+    }
+    (num as u32) / (den as u32)
+}
+
+/// Rounded integer mean `((sum + count/2) / count) as u8` using pure 32-bit `divu`.
+#[inline(always)]
+const fn mean_u8_32bit(sum: u64, count: u64) -> u8 {
+    if count == 0 {
+        return 0;
+    }
+    let v = div_u64_32bit(sum + (count >> 1), count);
+    if v > 255 { 255 } else { v as u8 }
 }
 
 #[inline(always)]
@@ -517,9 +526,18 @@ pub const fn compute_ae_exposure_step(
         let raw = if doubled > bumped { doubled } else { bumped };
         clamp_u64(raw, lo64, hi64)
     } else {
-        let m = mean_luma as u64;
-        let t = target_luma as u64;
-        let raw = (cur64 * t + (m >> 1)) / m;
+        // Exact `(cur * target_luma + (mean_luma >> 1)) / mean_luma` using only 32-bit
+        // `divu`/`remu` (zero `__udivdi3`): split `cur` into 16-bit halves.
+        let cur_hi = cur >> 16;
+        let cur_lo = cur & 0xFFFF;
+        let t32 = target_luma as u32;
+        let m32 = mean_luma as u32;
+        let p_hi = cur_hi * t32;
+        let q_hi = p_hi / m32;
+        let r_hi = p_hi % m32;
+        let p_lo = (r_hi << 16) + cur_lo * t32 + (m32 >> 1);
+        let q_lo = p_lo / m32;
+        let raw = ((q_hi as u64) << 16) + (q_lo as u64);
         clamp_u64(raw, lo64, hi64)
     };
 
@@ -570,21 +588,21 @@ pub const fn compute_gray_world_gains_q8(
         return [unity, unity, unity];
     }
 
-    // Channel means in Q8 (range 0..=65280).
-    let mean_r_q8 = (stats.sum_r << 8) / stats.count_r as u64;
-    let mean_g_q8 = (stats.sum_g << 8) / stats.count_g as u64;
-    let mean_b_q8 = (stats.sum_b << 8) / stats.count_b as u64;
+    // Channel means in Q8 (range 0..=65280), computed with pure 32-bit `divu` (zero `__udivdi3`).
+    let mean_r_q8 = div_u64_32bit(stats.sum_r << 8, stats.count_r as u64);
+    let mean_g_q8 = div_u64_32bit(stats.sum_g << 8, stats.count_g as u64);
+    let mean_b_q8 = div_u64_32bit(stats.sum_b << 8, stats.count_b as u64);
     let gray_q8 = (mean_r_q8 + mean_g_q8 + mean_b_q8 + 1) / 3;
     if gray_q8 == 0 {
         return [unity, unity, unity];
     }
 
-    const fn channel_gain(gray_q8: u64, mean_q8: u64, lo: u16, hi: u16) -> u16 {
+    const fn channel_gain(gray_q8: u32, mean_q8: u32, lo: u16, hi: u16) -> u16 {
         if mean_q8 == 0 {
             return hi;
         }
         let raw = ((gray_q8 << 8) + (mean_q8 >> 1)) / mean_q8;
-        clamp_u64(raw, lo as u64, hi as u64) as u16
+        clamp_u32(raw, lo as u32, hi as u32) as u16
     }
 
     [
@@ -745,11 +763,7 @@ impl LumaStats {
 
     /// Rounded integer mean luma (`0` when empty), ready to feed [`compute_ae_exposure_step`].
     pub const fn mean(&self) -> u8 {
-        let c = self.count as u64;
-        match (self.sum + (c >> 1)).checked_div(c) {
-            Some(v) => v as u8,
-            None => 0,
-        }
+        mean_u8_32bit(self.sum, self.count as u64)
     }
 }
 
