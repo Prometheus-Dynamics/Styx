@@ -19775,6 +19775,671 @@ pub fn draw_horizon_pitch_roll_rgb565(
     }
 }
 
+/// Caller-owned 4×4-tile CLAHE lookup table set (`16 × 256 = 4,096` bytes), built by
+/// [`r8_clahe_4x4_build_luts`] and applied with bilinear interpolation by
+/// [`r8_clahe_4x4_apply_band`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clahe4x4Luts {
+    /// Row-major `4 × 4` per-tile `R8` remap tables (`luts[ty * 4 + tx][luma]`).
+    pub luts: [[u8; 256]; 16],
+}
+
+impl Clahe4x4Luts {
+    /// Identity 4×4 CLAHE tables mapping every luma value `v -> v`.
+    pub const IDENTITY: Self = {
+        let mut row = [0u8; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            row[i] = i as u8;
+            i += 1;
+        }
+        Self { luts: [row; 16] }
+    };
+}
+
+impl Default for Clahe4x4Luts {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// Builds 4×4-tile Contrast-Limited Adaptive Histogram Equalization (CLAHE) lookup tables in pure
+/// 32-bit integer arithmetic into caller-owned [`Clahe4x4Luts`] (`4 KiB`, zero heap allocation).
+///
+/// - `clip_limit_q4`: per-bin histogram clip height in Q4 multiples of the uniform tile bin mean
+///   (`16 == 1.0×` uniform/identity, `32 == 2.0×`, `48 == 3.0×`, `64 == 4.0×`; `0` disables
+///   clipping for full tile histogram equalization).
+/// - Excess clipped counts are redistributed uniformly across all 256 bins (including even
+///   Bresenham distribution of the `< 256` remainder), followed by pure-32-bit monotonic CDF
+///   scaling to `0..=255`.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+pub fn r8_clahe_4x4_build_luts(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    clip_limit_q4: u16,
+    out_luts: &mut Clahe4x4Luts,
+) {
+    if width == 0 || height == 0 {
+        *out_luts = Clahe4x4Luts::IDENTITY;
+        return;
+    }
+    assert!(
+        src_stride >= width,
+        "src_stride {src_stride} smaller than width {width}"
+    );
+    assert!(
+        src.len() >= (height - 1) * src_stride + width,
+        "src len {} too small for {width}x{height} stride {src_stride}",
+        src.len()
+    );
+
+    let mut hist = [0u32; 256];
+    let clip_q4 = clip_limit_q4 as u32;
+
+    for ty in 0..4usize {
+        let mut y0 = (ty * height) / 4;
+        let mut y1 = ((ty + 1) * height) / 4;
+        if y0 == y1 {
+            y0 = y0.min(height - 1);
+            y1 = y0 + 1;
+        }
+        for tx in 0..4usize {
+            let mut x0 = (tx * width) / 4;
+            let mut x1 = ((tx + 1) * width) / 4;
+            if x0 == x1 {
+                x0 = x0.min(width - 1);
+                x1 = x0 + 1;
+            }
+            hist.fill(0);
+            for y in y0..y1 {
+                let row = &src[y * src_stride + x0..y * src_stride + x1];
+                for &v in row {
+                    hist[v as usize] += 1;
+                }
+            }
+
+            let tile_n = ((x1 - x0) * (y1 - y0)) as u32;
+            if clip_q4 > 0 {
+                // Mean bin height = tile_n / 256; clip = round(tile_n * clip_q4 / (256 * 16)).
+                let clip = ((tile_n.saturating_mul(clip_q4) + 2048) >> 12).max(1);
+                let mut excess = 0u32;
+                for bin in &mut hist {
+                    if *bin > clip {
+                        excess += *bin - clip;
+                        *bin = clip;
+                    }
+                }
+                let avg_inc = excess >> 8;
+                let rem = (excess & 255) as usize;
+                if avg_inc > 0 {
+                    for bin in &mut hist {
+                        *bin += avg_inc;
+                    }
+                }
+                if rem > 0 {
+                    // Spread the `< 256` remainder uniformly across all 256 bins.
+                    let mut k = 0usize;
+                    while k < rem {
+                        let idx = (k * 256) / rem;
+                        hist[idx] += 1;
+                        k += 1;
+                    }
+                }
+            }
+
+            let lut = &mut out_luts.luts[ty * 4 + tx];
+            let c0 = hist[0];
+            let denom = tile_n.saturating_sub(c0);
+            if denom == 0 {
+                for (i, slot) in lut.iter_mut().enumerate() {
+                    *slot = i as u8;
+                }
+            } else {
+                let mut cdf = 0u32;
+                let half_d = denom >> 1;
+                for (i, slot) in lut.iter_mut().enumerate() {
+                    cdf += hist[i];
+                    let num = cdf.saturating_sub(c0);
+                    let mapped = if num <= (u32::MAX / 255) {
+                        (num * 255 + half_d) / denom
+                    } else {
+                        ((num >> 8) * 255) / (denom >> 8).max(1)
+                    };
+                    *slot = mapped.min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Applies precomputed 4×4-tile CLAHE lookup tables ([`Clahe4x4Luts`]) over rows `y_range` using
+/// exact pure-integer Q8 bilinear interpolation across adjacent tile centers, with **exact N-core
+/// band split parity**.
+///
+/// Uses a division-free Bresenham horizontal tile-weight stepper (zero per-pixel division, zero
+/// floats, zero 64-bit math, zero heap allocation, zero `unsafe`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_clahe_4x4_apply_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    luts: &Clahe4x4Luts,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_stride >= width && dst_stride >= width,
+        "strides ({src_stride}, {dst_stride}) smaller than width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride + width
+            && dst_band.len() >= (rows - 1) * dst_stride + width,
+        "buffer lengths too small for {width}x{height} y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    let w_u32 = width as u32;
+    let h_u32 = height as u32;
+    // Exact Bresenham stepper for floor(((2 * x + 1) * 512) / width) with zero per-pixel div.
+    let init_qx = 512 / w_u32;
+    let init_rx = 512 % w_u32;
+    let step_qx = 1024 / w_u32;
+    let step_rx = 1024 % w_u32;
+
+    for y in y_range {
+        let pos_y = (((2 * (y as u32) + 1) * 512) / h_u32)
+            .saturating_sub(128)
+            .min(768);
+        let ty0 = ((pos_y >> 8) as usize).min(2);
+        let ty1 = ty0 + 1;
+        let wy1 = pos_y - ((ty0 as u32) << 8);
+        let wy0 = 256 - wy1;
+
+        let srow = &src[y * src_stride..y * src_stride + width];
+        let drow = &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
+
+        let mut qx = init_qx;
+        let mut rx = init_rx;
+        for (dst_px, &src_px) in drow.iter_mut().zip(srow) {
+            let pos_x = qx.saturating_sub(128).min(768);
+            let tx0 = ((pos_x >> 8) as usize).min(2);
+            let tx1 = tx0 + 1;
+            let wx1 = pos_x - ((tx0 as u32) << 8);
+            let wx0 = 256 - wx1;
+
+            let idx = src_px as usize;
+            let v00 = luts.luts[ty0 * 4 + tx0][idx] as u32;
+            let v01 = luts.luts[ty0 * 4 + tx1][idx] as u32;
+            let v10 = luts.luts[ty1 * 4 + tx0][idx] as u32;
+            let v11 = luts.luts[ty1 * 4 + tx1][idx] as u32;
+
+            let top = v00 * wx0 + v01 * wx1;
+            let bot = v10 * wx0 + v11 * wx1;
+            *dst_px = ((top * wy0 + bot * wy1 + 32768) >> 16) as u8;
+
+            qx += step_qx;
+            rx += step_rx;
+            if rx >= w_u32 {
+                rx -= w_u32;
+                qx += 1;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+const fn popcount_nibbles_u32(x: u32) -> u32 {
+    let a = x - ((x >> 1) & 0x5555_5555);
+    (a & 0x3333_3333) + ((a >> 2) & 0x3333_3333)
+}
+
+/// Branchless 8-word parallel SWAR 256-bit Hamming distance (`0..=256`), emitting zero
+/// `__popcountsi2` helper calls and zero multiplies on RV32IMC.
+#[inline(always)]
+const fn brief256_hamming_swar(a: &Brief256, b: &Brief256) -> u16 {
+    let s01 = popcount_nibbles_u32(a.0[0] ^ b.0[0]) + popcount_nibbles_u32(a.0[1] ^ b.0[1]);
+    let s23 = popcount_nibbles_u32(a.0[2] ^ b.0[2]) + popcount_nibbles_u32(a.0[3] ^ b.0[3]);
+    let s45 = popcount_nibbles_u32(a.0[4] ^ b.0[4]) + popcount_nibbles_u32(a.0[5] ^ b.0[5]);
+    let s67 = popcount_nibbles_u32(a.0[6] ^ b.0[6]) + popcount_nibbles_u32(a.0[7] ^ b.0[7]);
+    let bytes = (s01 & 0x0F0F_0F0F)
+        + ((s01 >> 4) & 0x0F0F_0F0F)
+        + (s23 & 0x0F0F_0F0F)
+        + ((s23 >> 4) & 0x0F0F_0F0F)
+        + (s45 & 0x0F0F_0F0F)
+        + ((s45 >> 4) & 0x0F0F_0F0F)
+        + (s67 & 0x0F0F_0F0F)
+        + ((s67 >> 4) & 0x0F0F_0F0F);
+    let h = (bytes & 0x00FF_00FF) + ((bytes >> 8) & 0x00FF_00FF);
+    ((h & 0xFFFF) + (h >> 16)) as u16
+}
+
+/// Zero-allocation pure-integer [`Brief256`] 2-nearest-neighbor descriptor matcher using branchless
+/// 8-word parallel SWAR popcount (zero `__popcountsi2` on RV32IMC), with `max_hamming` gate,
+/// integer Lowe's ratio test (`d1 * ratio_den <= d2 * ratio_num`, e.g. `3 / 4`), and optional
+/// 1-to-1 mutual cross-check (`mutual_check`).
+///
+/// Writes up to `out.len()` accepted [`BriefMatch`] entries into `out` and returns the count
+/// written. When `mutual_check == true`, verifies that `train[best_ti]`'s best match back in
+/// `query` is `query_idx` (with earliest-index tie-breaking) using zero auxiliary memory.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn brief256_match_knn2(
+    query: &[Brief256],
+    train: &[Brief256],
+    max_hamming: u16,
+    ratio_num: u16,
+    ratio_den: u16,
+    mutual_check: bool,
+    out: &mut [BriefMatch],
+) -> usize {
+    if query.is_empty() || train.is_empty() || out.is_empty() {
+        return 0;
+    }
+    let q_len = query.len().min(u16::MAX as usize + 1);
+    let t_len = train.len().min(u16::MAX as usize + 1);
+    let cap = out.len();
+    let check_ratio = t_len >= 2 && ratio_den > 0 && ratio_num < ratio_den;
+    let rn = ratio_num as u32;
+    let rd = ratio_den as u32;
+
+    let mut count = 0usize;
+    for (qi, q) in query[..q_len].iter().enumerate() {
+        let mut best_d = u16::MAX;
+        let mut second_d = u16::MAX;
+        let mut best_ti = 0usize;
+
+        for (ti, t) in train[..t_len].iter().enumerate() {
+            let d = brief256_hamming_swar(q, t);
+            if d < best_d {
+                second_d = best_d;
+                best_d = d;
+                best_ti = ti;
+            } else if d < second_d {
+                second_d = d;
+            }
+        }
+
+        if best_d > max_hamming {
+            continue;
+        }
+        if check_ratio && (best_d as u32) * rd > (second_d as u32) * rn {
+            continue;
+        }
+        if mutual_check {
+            let best_t = &train[best_ti];
+            let mut is_mutual = true;
+            for (qj, q2) in query[..q_len].iter().enumerate() {
+                if qj == qi {
+                    continue;
+                }
+                let rev_d = brief256_hamming_swar(best_t, q2);
+                if rev_d < best_d || (rev_d == best_d && qj < qi) {
+                    is_mutual = false;
+                    break;
+                }
+            }
+            if !is_mutual {
+                continue;
+            }
+        }
+
+        out[count] = BriefMatch {
+            query_idx: qi as u16,
+            train_idx: best_ti as u16,
+            distance: best_d,
+        };
+        count += 1;
+        if count == cap {
+            return count;
+        }
+    }
+    count
+}
+
+/// 2D similarity transform estimate returned by [`estimate_rigid_2d_ransac_q12`], mapping source
+/// Q4 points `(px, py)` to destination Q4 points `(qx, qy)` via:
+/// `qx = ((scale_q12 * cos_q12 >> 12) * px - (scale_q12 * sin_q12 >> 12) * py) >> 12 + dx_q4`,
+/// `qy = ((scale_q12 * sin_q12 >> 12) * px + (scale_q12 * cos_q12 >> 12) * py) >> 12 + dy_q4`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rigid2dEstimate {
+    /// Translation X in Q4 fixed-point pixels (`16 == 1.0` px).
+    pub dx_q4: i32,
+    /// Translation Y in Q4 fixed-point pixels (`16 == 1.0` px).
+    pub dy_q4: i32,
+    /// Unit rotation cosine in Q12 (`4096 == 1.0`, range `-4096..=4096`).
+    pub cos_q12: i16,
+    /// Unit rotation sine in Q12 (`4096 == 1.0`, range `-4096..=4096`).
+    pub sin_q12: i16,
+    /// Uniform isotropic scale in Q12 (`4096 == 1.0×`).
+    pub scale_q12: u16,
+    /// Total number of consensus inliers across all matched pairs.
+    pub inlier_count: u16,
+    /// 128-bit inlier bitmask (`inlier_mask[i >> 5] & (1 << (i & 31)) != 0` for match `i < 128`),
+    /// stored as 4×`u32` (zero 64-bit shift helpers on RV32).
+    pub inlier_mask: [u32; 4],
+    /// `true` when a non-degenerate consensus estimate with `>= 2` inliers was found.
+    pub ok: bool,
+}
+
+impl Rigid2dEstimate {
+    /// Returns `true` if correspondence `idx` (`< 128`) was classified as a RANSAC inlier.
+    #[inline(always)]
+    pub const fn is_inlier(&self, idx: usize) -> bool {
+        idx < 128 && ((self.inlier_mask[idx >> 5] >> (idx & 31)) & 1) != 0
+    }
+}
+
+#[inline(always)]
+fn xorshift32_next(state: &mut u32) -> u32 {
+    let mut x = *state;
+    if x == 0 {
+        x = 0x9E37_79B9;
+    }
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    x
+}
+
+#[inline(always)]
+fn solve_similarity_2pt_q12(
+    p0: (i16, i16),
+    p1: (i16, i16),
+    q0: (i16, i16),
+    q1: (i16, i16),
+) -> Option<(i32, i32, i32, i32)> {
+    let mut ux = (p1.0 as i32) - (p0.0 as i32);
+    let mut uy = (p1.1 as i32) - (p0.1 as i32);
+    let mut vx = (q1.0 as i32) - (q0.0 as i32);
+    let mut vy = (q1.1 as i32) - (q0.1 as i32);
+    // Reject near-coincident baseline pairs (< 0.5 px apart in Q4).
+    if ux.abs() < 8 && uy.abs() < 8 {
+        return None;
+    }
+    // Dynamically shift all 4 deltas identically so |u|, |v| <= 480 (overflow-proof * 4096 in i32).
+    let mut max_abs = ux.abs().max(uy.abs()).max(vx.abs()).max(vy.abs());
+    while max_abs > 480 {
+        ux >>= 1;
+        uy >>= 1;
+        vx >>= 1;
+        vy >>= 1;
+        max_abs >>= 1;
+    }
+    let den = ux * ux + uy * uy;
+    if den <= 0 {
+        return None;
+    }
+    let num_a = ux * vx + uy * vy;
+    let num_b = ux * vy - uy * vx;
+    let a_q12 = ((num_a * 4096) / den).clamp(-16384, 16384);
+    let b_q12 = ((num_b * 4096) / den).clamp(-16384, 16384);
+    if a_q12 == 0 && b_q12 == 0 {
+        return None;
+    }
+    let dx_q4 = (q0.0 as i32) - ((a_q12 * (p0.0 as i32) - b_q12 * (p0.1 as i32) + 2048) >> 12);
+    let dy_q4 = (q0.1 as i32) - ((b_q12 * (p0.0 as i32) + a_q12 * (p0.1 as i32) + 2048) >> 12);
+    Some((a_q12, b_q12, dx_q4, dy_q4))
+}
+
+#[inline(always)]
+fn eval_similarity_inliers(
+    src_pts: &[(i16, i16)],
+    dst_pts: &[(i16, i16)],
+    a_q12: i32,
+    b_q12: i32,
+    dx_q4: i32,
+    dy_q4: i32,
+    thresh_sq: u32,
+) -> (usize, u32) {
+    let mut count = 0usize;
+    let mut err_sum = 0u32;
+    for (&p, &q) in src_pts.iter().zip(dst_pts) {
+        let px = p.0 as i32;
+        let py = p.1 as i32;
+        let hat_x = ((a_q12 * px - b_q12 * py + 2048) >> 12) + dx_q4;
+        let hat_y = ((b_q12 * px + a_q12 * py + 2048) >> 12) + dy_q4;
+        let ex = (hat_x - (q.0 as i32)).unsigned_abs().min(16384);
+        let ey = (hat_y - (q.1 as i32)).unsigned_abs().min(16384);
+        let e2 = ex * ex + ey * ey;
+        if e2 <= thresh_sq {
+            count += 1;
+            err_sum = err_sum.saturating_add(e2);
+        }
+    }
+    (count, err_sum)
+}
+
+/// Zero-allocation deterministic `xorshift32` RANSAC 2D similarity estimator (`dx_q4, dy_q4,
+/// cos_q12, sin_q12, scale_q12, inlier_count, inlier_mask`) over matched Q4 keypoint pairs,
+/// followed by closed-form pure-32-bit least-squares Procrustes refinement over the winning
+/// consensus inliers.
+///
+/// - `src_pts_q4`, `dst_pts_q4`: corresponding keypoint coordinates in Q4 fixed-point pixels
+///   (`16 == 1.0` px); pairs beyond `src_pts_q4.len().min(dst_pts_q4.len())` are ignored.
+/// - `inlier_thresh_q4`: Euclidean reprojection threshold in Q4 pixels (e.g. `32 == 2.0` px).
+/// - `iterations`: number of deterministic 2-point RANSAC hypotheses (e.g. `64`).
+/// - `seed`: deterministic `xorshift32` seed (`0` uses a fixed non-zero default seed).
+///
+/// Pure `#![no_std]`, zero floats, zero libm `sqrt`, zero 64-bit math, zero heap allocation,
+/// zero `unsafe`.
+pub fn estimate_rigid_2d_ransac_q12(
+    src_pts_q4: &[(i16, i16)],
+    dst_pts_q4: &[(i16, i16)],
+    inlier_thresh_q4: u16,
+    iterations: usize,
+    seed: u32,
+) -> Rigid2dEstimate {
+    let n = src_pts_q4.len().min(dst_pts_q4.len());
+    if n < 2 {
+        return Rigid2dEstimate::default();
+    }
+    let src = &src_pts_q4[..n];
+    let dst = &dst_pts_q4[..n];
+    let t_u32 = (inlier_thresh_q4 as u32).min(16384);
+    let thresh_sq = t_u32 * t_u32;
+
+    let mut best_a = 4096i32;
+    let mut best_b = 0i32;
+    let mut best_dx = 0i32;
+    let mut best_dy = 0i32;
+    let mut best_inliers = 0usize;
+    let mut best_err = u32::MAX;
+
+    if n == 2 {
+        if let Some((a, b, dx, dy)) = solve_similarity_2pt_q12(src[0], src[1], dst[0], dst[1]) {
+            let (cnt, err) = eval_similarity_inliers(src, dst, a, b, dx, dy, thresh_sq);
+            best_a = a;
+            best_b = b;
+            best_dx = dx;
+            best_dy = dy;
+            best_inliers = cnt;
+            best_err = err;
+        }
+    } else {
+        let mut rng = if seed == 0 { 0x9E37_79B9 } else { seed };
+        let n_u32 = n as u32;
+        let nm1_u32 = (n - 1) as u32;
+        let iters = iterations.max(1);
+
+        for _ in 0..iters {
+            let i0 = (xorshift32_next(&mut rng) % n_u32) as usize;
+            let r1 = (xorshift32_next(&mut rng) % nm1_u32) as usize;
+            let i1 = if r1 >= i0 { r1 + 1 } else { r1 };
+            let Some((a, b, dx, dy)) = solve_similarity_2pt_q12(src[i0], src[i1], dst[i0], dst[i1])
+            else {
+                continue;
+            };
+            let (cnt, err) = eval_similarity_inliers(src, dst, a, b, dx, dy, thresh_sq);
+            if cnt > best_inliers || (cnt == best_inliers && err < best_err) {
+                best_inliers = cnt;
+                best_err = err;
+                best_a = a;
+                best_b = b;
+                best_dx = dx;
+                best_dy = dy;
+                if best_inliers == n && best_err == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if best_inliers < 2 {
+        return Rigid2dEstimate::default();
+    }
+
+    // Closed-form pure-32-bit least-squares Procrustes refinement over all consensus inliers.
+    let mut sum_px = 0i32;
+    let mut sum_py = 0i32;
+    let mut sum_qx = 0i32;
+    let mut sum_qy = 0i32;
+    let mut ref_cnt = 0i32;
+    for (&p, &q) in src.iter().zip(dst) {
+        let px = p.0 as i32;
+        let py = p.1 as i32;
+        let hat_x = ((best_a * px - best_b * py + 2048) >> 12) + best_dx;
+        let hat_y = ((best_b * px + best_a * py + 2048) >> 12) + best_dy;
+        let ex = (hat_x - (q.0 as i32)).unsigned_abs().min(16384);
+        let ey = (hat_y - (q.1 as i32)).unsigned_abs().min(16384);
+        if ex * ex + ey * ey <= thresh_sq {
+            sum_px = sum_px.saturating_add(px);
+            sum_py = sum_py.saturating_add(py);
+            sum_qx = sum_qx.saturating_add(q.0 as i32);
+            sum_qy = sum_qy.saturating_add(q.1 as i32);
+            ref_cnt += 1;
+        }
+    }
+
+    let (mut fin_a, mut fin_b, mut fin_dx, mut fin_dy) = (best_a, best_b, best_dx, best_dy);
+    if ref_cnt >= 2 {
+        let mean_px = sum_px / ref_cnt;
+        let mean_py = sum_py / ref_cnt;
+        let mean_qx = sum_qx / ref_cnt;
+        let mean_qy = sum_qy / ref_cnt;
+
+        let mut max_c = 1u32;
+        for (&p, &q) in src.iter().zip(dst) {
+            let px = p.0 as i32;
+            let py = p.1 as i32;
+            let hat_x = ((best_a * px - best_b * py + 2048) >> 12) + best_dx;
+            let hat_y = ((best_b * px + best_a * py + 2048) >> 12) + best_dy;
+            let ex = (hat_x - (q.0 as i32)).unsigned_abs().min(16384);
+            let ey = (hat_y - (q.1 as i32)).unsigned_abs().min(16384);
+            if ex * ex + ey * ey <= thresh_sq {
+                max_c = max_c
+                    .max((px - mean_px).unsigned_abs())
+                    .max((py - mean_py).unsigned_abs())
+                    .max(((q.0 as i32) - mean_qx).unsigned_abs())
+                    .max(((q.1 as i32) - mean_qy).unsigned_abs());
+            }
+        }
+        let mut sh = 0u32;
+        let rc_u32 = ref_cnt as u32;
+        while rc_u32
+            .saturating_mul(max_c >> sh)
+            .saturating_mul(max_c >> sh)
+            > 225_000
+            && sh < 12
+        {
+            sh += 1;
+        }
+
+        let mut num_a = 0i32;
+        let mut num_b = 0i32;
+        let mut den = 0i32;
+        for (&p, &q) in src.iter().zip(dst) {
+            let px = p.0 as i32;
+            let py = p.1 as i32;
+            let hat_x = ((best_a * px - best_b * py + 2048) >> 12) + best_dx;
+            let hat_y = ((best_b * px + best_a * py + 2048) >> 12) + best_dy;
+            let ex = (hat_x - (q.0 as i32)).unsigned_abs().min(16384);
+            let ey = (hat_y - (q.1 as i32)).unsigned_abs().min(16384);
+            if ex * ex + ey * ey <= thresh_sq {
+                let ux = (px - mean_px) >> sh;
+                let uy = (py - mean_py) >> sh;
+                let vx = ((q.0 as i32) - mean_qx) >> sh;
+                let vy = ((q.1 as i32) - mean_qy) >> sh;
+                num_a += ux * vx + uy * vy;
+                num_b += ux * vy - uy * vx;
+                den += ux * ux + uy * uy;
+            }
+        }
+        if den > 0 {
+            let cand_a = ((num_a * 4096) / den).clamp(-16384, 16384);
+            let cand_b = ((num_b * 4096) / den).clamp(-16384, 16384);
+            if cand_a != 0 || cand_b != 0 {
+                let cand_dx = mean_qx - ((cand_a * mean_px - cand_b * mean_py + 2048) >> 12);
+                let cand_dy = mean_qy - ((cand_b * mean_px + cand_a * mean_py + 2048) >> 12);
+                let (cnt, err) =
+                    eval_similarity_inliers(src, dst, cand_a, cand_b, cand_dx, cand_dy, thresh_sq);
+                if cnt > best_inliers || (cnt == best_inliers && err <= best_err) {
+                    fin_a = cand_a;
+                    fin_b = cand_b;
+                    fin_dx = cand_dx;
+                    fin_dy = cand_dy;
+                }
+            }
+        }
+    }
+
+    // Final inlier mask & pure-32-bit decomposition into (scale_q12, cos_q12, sin_q12).
+    let mut mask = [0u32; 4];
+    let mut fin_count = 0usize;
+    for (i, (&p, &q)) in src.iter().zip(dst).enumerate() {
+        let px = p.0 as i32;
+        let py = p.1 as i32;
+        let hat_x = ((fin_a * px - fin_b * py + 2048) >> 12) + fin_dx;
+        let hat_y = ((fin_b * px + fin_a * py + 2048) >> 12) + fin_dy;
+        let ex = (hat_x - (q.0 as i32)).unsigned_abs().min(16384);
+        let ey = (hat_y - (q.1 as i32)).unsigned_abs().min(16384);
+        if ex * ex + ey * ey <= thresh_sq {
+            fin_count += 1;
+            if i < 128 {
+                mask[i >> 5] |= 1u32 << (i & 31);
+            }
+        }
+    }
+
+    let mag_sq = ((fin_a * fin_a) + (fin_b * fin_b)) as u32;
+    let scale_u32 = isqrt_u32(mag_sq);
+    if scale_u32 == 0 || fin_count < 2 {
+        return Rigid2dEstimate::default();
+    }
+    let s_i32 = scale_u32 as i32;
+    let cos_q12 = ((fin_a * 4096) / s_i32).clamp(-4096, 4096) as i16;
+    let sin_q12 = ((fin_b * 4096) / s_i32).clamp(-4096, 4096) as i16;
+
+    Rigid2dEstimate {
+        dx_q4: fin_dx,
+        dy_q4: fin_dy,
+        cos_q12,
+        sin_q12,
+        scale_q12: scale_u32.min(u16::MAX as u32) as u16,
+        inlier_count: fin_count.min(u16::MAX as usize) as u16,
+        inlier_mask: mask,
+        ok: true,
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32635,5 +33300,253 @@ mod tests {
                 "missing elements at roll={roll} pitch={pitch}"
             );
         }
+    }
+
+    #[test]
+    fn clahe_4x4_build_and_apply_band_recovers_backlit_contrast_and_splits() {
+        // 1. Identity LUTs preserve arbitrary images bit-for-bit.
+        let (w, h) = (37usize, 29usize);
+        let mut img = vec![0u8; w * h];
+        for (i, p) in img.iter_mut().enumerate() {
+            *p = ((i * 73 + 19) & 0xFF) as u8;
+        }
+        let mut id_out = vec![0u8; w * h];
+        r8_clahe_4x4_apply_band(&img, w, &mut id_out, w, w, h, &Clahe4x4Luts::IDENTITY, 0..h);
+        assert_eq!(id_out, img);
+
+        // 2. Backlit scene: left half dark shadow (10..42), right half bright highlight (210..242).
+        let (bw, bh) = (64usize, 48usize);
+        let mut backlit = vec![0u8; bw * bh];
+        for y in 0..bh {
+            for x in 0..bw {
+                let tex = ((x * 3 + y * 5) & 31) as u8;
+                backlit[y * bw + x] = if x < bw / 2 { 10 + tex } else { 210 + tex };
+            }
+        }
+        let mut luts = Clahe4x4Luts::default();
+        r8_clahe_4x4_build_luts(&backlit, bw, bw, bh, 48, &mut luts);
+        // Every tile LUT must be monotonically non-decreasing.
+        for tile in &luts.luts {
+            for i in 0..255 {
+                assert!(tile[i] <= tile[i + 1], "non-monotonic CLAHE LUT at {i}");
+            }
+        }
+        let mut enhanced = vec![0u8; bw * bh];
+        r8_clahe_4x4_apply_band(&backlit, bw, &mut enhanced, bw, bw, bh, &luts, 0..bh);
+        let mut left_min = 255u8;
+        let mut left_max = 0u8;
+        let mut right_min = 255u8;
+        let mut right_max = 0u8;
+        for y in 4..(bh - 4) {
+            for x in 4..(bw / 2 - 4) {
+                let v = enhanced[y * bw + x];
+                left_min = left_min.min(v);
+                left_max = left_max.max(v);
+            }
+            for x in (bw / 2 + 4)..(bw - 4) {
+                let v = enhanced[y * bw + x];
+                right_min = right_min.min(v);
+                right_max = right_max.max(v);
+            }
+        }
+        assert!(
+            left_max - left_min > 80,
+            "CLAHE should expand dark shadow contrast (got {left_min}..{left_max})"
+        );
+        assert!(
+            right_max - right_min > 80,
+            "CLAHE should expand bright highlight contrast (got {right_min}..{right_max})"
+        );
+
+        // 3. Exact bilinear oracle + padded strides + 3-band split parity across odd widths.
+        for &tw in &[3usize, 17, 65] {
+            let th = 19usize;
+            let src_stride = tw + 3;
+            let dst_stride = tw + 5;
+            let mut src = vec![0u8; th * src_stride];
+            let mut st = 0xCAFE_BABEu32 ^ (tw as u32);
+            for y in 0..th {
+                for x in 0..tw {
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    src[y * src_stride + x] = (st >> 24) as u8;
+                }
+            }
+            let mut tluts = Clahe4x4Luts::default();
+            r8_clahe_4x4_build_luts(&src, src_stride, tw, th, 32, &mut tluts);
+
+            let mut full = vec![0x99u8; th * dst_stride];
+            r8_clahe_4x4_apply_band(
+                &src,
+                src_stride,
+                &mut full,
+                dst_stride,
+                tw,
+                th,
+                &tluts,
+                0..th,
+            );
+
+            // Independent exact division oracle.
+            for y in 0..th {
+                let pos_y = (((2 * y as u32 + 1) * 512) / (th as u32))
+                    .saturating_sub(128)
+                    .min(768);
+                let ty0 = ((pos_y >> 8) as usize).min(2);
+                let ty1 = ty0 + 1;
+                let wy1 = pos_y - ((ty0 as u32) << 8);
+                let wy0 = 256 - wy1;
+                for x in 0..tw {
+                    let pos_x = (((2 * x as u32 + 1) * 512) / (tw as u32))
+                        .saturating_sub(128)
+                        .min(768);
+                    let tx0 = ((pos_x >> 8) as usize).min(2);
+                    let tx1 = tx0 + 1;
+                    let wx1 = pos_x - ((tx0 as u32) << 8);
+                    let wx0 = 256 - wx1;
+                    let p = src[y * src_stride + x] as usize;
+                    let v00 = tluts.luts[ty0 * 4 + tx0][p] as u32;
+                    let v01 = tluts.luts[ty0 * 4 + tx1][p] as u32;
+                    let v10 = tluts.luts[ty1 * 4 + tx0][p] as u32;
+                    let v11 = tluts.luts[ty1 * 4 + tx1][p] as u32;
+                    let want =
+                        (((v00 * wx0 + v01 * wx1) * wy0 + (v10 * wx0 + v11 * wx1) * wy1 + 32768)
+                            >> 16) as u8;
+                    assert_eq!(full[y * dst_stride + x], want, "tw={tw} ({x},{y})");
+                }
+            }
+
+            let mut split = vec![0x99u8; th * dst_stride];
+            for band in [0..5, 5..13, 13..th] {
+                r8_clahe_4x4_apply_band(
+                    &src,
+                    src_stride,
+                    &mut split[band.start * dst_stride..],
+                    dst_stride,
+                    tw,
+                    th,
+                    &tluts,
+                    band,
+                );
+            }
+            assert_eq!(split, full);
+        }
+    }
+
+    #[test]
+    fn brief256_match_knn2_and_estimate_rigid_2d_ransac_q12_end_to_end() {
+        // 1. SWAR 256-bit Hamming distance matches count_ones oracle exhaustively on extremes + random.
+        let zero = Brief256([0u32; 8]);
+        let ones = Brief256([u32::MAX; 8]);
+        assert_eq!(brief256_hamming_swar(&zero, &zero), 0);
+        assert_eq!(brief256_hamming_swar(&zero, &ones), 256);
+        assert_eq!(brief256_hamming_swar(&ones, &ones), 0);
+        let mut st = 0x1234_5678u32;
+        let mut next_u32 = || -> u32 {
+            st ^= st << 13;
+            st ^= st >> 17;
+            st ^= st << 5;
+            st
+        };
+        for _ in 0..200 {
+            let a = Brief256(core::array::from_fn(|_| next_u32()));
+            let b = Brief256(core::array::from_fn(|_| next_u32()));
+            assert_eq!(brief256_hamming_swar(&a, &b), brief256_hamming(&a, &b));
+        }
+
+        // 2. brief256_match_knn2: ratio test + mutual cross-check rejects asymmetric collisions.
+        let train = [
+            Brief256([0x0000_0000; 8]),
+            Brief256([0xFFFF_FFFF, 0, 0, 0, 0, 0, 0, 0]),
+            Brief256([0, 0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0, 0, 0, 0]),
+        ];
+        let query = [
+            Brief256([0x0000_0001, 0, 0, 0, 0, 0, 0, 0]), // dist 1 to train[0] (mutual winner)
+            Brief256([0x0000_000F, 0, 0, 0, 0, 0, 0, 0]), // dist 4 to train[0] (loses mutual check!)
+            Brief256([0xFFFF_FFFE, 0, 0, 0, 0, 0, 0, 0]), // dist 1 to train[1] (mutual winner)
+        ];
+        let mut out_no_mut = [BriefMatch::default(); 8];
+        let n_no_mut = brief256_match_knn2(&query, &train, 16, 3, 4, false, &mut out_no_mut);
+        assert_eq!(n_no_mut, 3);
+        let mut out_mut = [BriefMatch::default(); 8];
+        let n_mut = brief256_match_knn2(&query, &train, 16, 3, 4, true, &mut out_mut);
+        assert_eq!(n_mut, 2);
+        assert_eq!(
+            (
+                out_mut[0].query_idx,
+                out_mut[0].train_idx,
+                out_mut[0].distance
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(
+            (
+                out_mut[1].query_idx,
+                out_mut[1].train_idx,
+                out_mut[1].distance
+            ),
+            (2, 1, 1)
+        );
+
+        // 3. estimate_rigid_2d_ransac_q12: recovers 2D similarity (rot + scale + shift) with 30% gross outliers.
+        // True transform: 15 deg rotation (cos~3956, sin~1060 in Q12), scale 1.15x (~4710 in Q12),
+        // dx = +14.5 px (+232 Q4), dy = -9.25 px (-148 Q4).
+        let true_cos = 3956i32;
+        let true_sin = 1060i32;
+        let true_scale = 4710i32;
+        let true_a = (true_cos * true_scale + 2048) >> 12; // 4549
+        let true_b = (true_sin * true_scale + 2048) >> 12; // 1219
+        let true_dx = 232i32;
+        let true_dy = -148i32;
+
+        let mut src_pts = std::vec::Vec::new();
+        let mut dst_pts = std::vec::Vec::new();
+        // 28 clean inliers
+        for i in 0..28 {
+            let px = ((i % 7) * 36 + 20) * 16;
+            let py = ((i / 7) * 44 + 24) * 16;
+            let qx = ((true_a * px - true_b * py + 2048) >> 12) + true_dx;
+            let qy = ((true_b * px + true_a * py + 2048) >> 12) + true_dy;
+            src_pts.push((px as i16, py as i16));
+            dst_pts.push((qx as i16, qy as i16));
+        }
+        // 12 gross outliers (30% contamination)
+        for i in 0..12 {
+            let px = (30 + i * 20) * 16;
+            let py = (25 + (i % 4) * 40) * 16;
+            src_pts.push((px as i16, py as i16));
+            dst_pts.push((((280 - i * 17) * 16) as i16, ((210 - i * 13) * 16) as i16));
+        }
+
+        let est = estimate_rigid_2d_ransac_q12(&src_pts, &dst_pts, 24, 96, 0xA5A5_1234);
+        assert!(est.ok);
+        assert_eq!(est.inlier_count, 28);
+        assert!((est.dx_q4 - true_dx).abs() <= 4, "dx_q4={}", est.dx_q4);
+        assert!((est.dy_q4 - true_dy).abs() <= 4, "dy_q4={}", est.dy_q4);
+        assert!(
+            (est.cos_q12 as i32 - true_cos).abs() <= 16,
+            "cos_q12={}",
+            est.cos_q12
+        );
+        assert!(
+            (est.sin_q12 as i32 - true_sin).abs() <= 16,
+            "sin_q12={}",
+            est.sin_q12
+        );
+        assert!(
+            (est.scale_q12 as i32 - true_scale).abs() <= 16,
+            "scale_q12={}",
+            est.scale_q12
+        );
+        for i in 0..28 {
+            assert!(est.is_inlier(i), "inlier {i} missed");
+        }
+        for i in 28..40 {
+            assert!(!est.is_inlier(i), "outlier {i} wrongly accepted");
+        }
+        // Determinism check.
+        let est2 = estimate_rigid_2d_ransac_q12(&src_pts, &dst_pts, 24, 96, 0xA5A5_1234);
+        assert_eq!(est, est2);
+        // Edge case: < 2 points.
+        assert!(!estimate_rigid_2d_ransac_q12(&src_pts[..1], &dst_pts[..1], 24, 16, 1).ok);
     }
 }
