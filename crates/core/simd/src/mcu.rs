@@ -10643,6 +10643,698 @@ pub fn draw_histogram_rgb565(
     }
 }
 
+/// Separable shift-only 3×3 Gaussian blur row kernel on `R8` luma
+/// (`[1, 2, 1]/4 × [1, 2, 1]/4`, rounded `(sum + 8) >> 4`), using 4-pixel 32-bit SWAR vertical
+/// column sums (zero multiplies, zero divides, zero line buffer, zero allocation, zero `unsafe`).
+pub fn gaussian_3x3_r8_row(top: &[u8], mid: &[u8], bot: &[u8], dst: &mut [u8], width: usize) {
+    if width == 0 {
+        return;
+    }
+    let top = &top[..width];
+    let mid = &mid[..width];
+    let bot = &bot[..width];
+    let dst = &mut dst[..width];
+
+    #[inline(always)]
+    const fn col_v(t: u8, m: u8, b: u8) -> u32 {
+        t as u32 + ((m as u32) << 1) + b as u32
+    }
+
+    #[inline(always)]
+    const fn horiz(c0: u32, c1: u32, c2: u32) -> u8 {
+        ((c0 + (c1 << 1) + c2 + 8) >> 4) as u8
+    }
+
+    if width == 1 {
+        let c0 = col_v(top[0], mid[0], bot[0]);
+        dst[0] = horiz(c0, c0, c0);
+        return;
+    }
+
+    let mut c0 = col_v(top[0], mid[0], bot[0]);
+    let mut c1 = col_v(top[1], mid[1], bot[1]);
+    dst[0] = horiz(c0, c0, c1);
+
+    const MASK: u32 = 0x00FF_00FF;
+    let rem_in = width - 2;
+    let bulk_quads = rem_in / 4;
+    let bulk_in_end = 2 + bulk_quads * 4;
+
+    let (t_quads, _) = top[2..bulk_in_end].as_chunks::<4>();
+    let (m_quads, _) = mid[2..bulk_in_end].as_chunks::<4>();
+    let (b_quads, _) = bot[2..bulk_in_end].as_chunks::<4>();
+    let (d_quads, _) = dst[1..1 + bulk_quads * 4].as_chunks_mut::<4>();
+
+    for (((out, t), m), b) in d_quads.iter_mut().zip(t_quads).zip(m_quads).zip(b_quads) {
+        let tw = u32::from_le_bytes(*t);
+        let mw = u32::from_le_bytes(*m);
+        let bw = u32::from_le_bytes(*b);
+
+        let se = (tw & MASK) + ((mw & MASK) << 1) + (bw & MASK);
+        let so = ((tw >> 8) & MASK) + (((mw >> 8) & MASK) << 1) + ((bw >> 8) & MASK);
+
+        let c2 = se & 0xFFFF;
+        let c3 = so & 0xFFFF;
+        let c4 = se >> 16;
+        let c5 = so >> 16;
+
+        *out = [
+            horiz(c0, c1, c2),
+            horiz(c1, c2, c3),
+            horiz(c2, c3, c4),
+            horiz(c3, c4, c5),
+        ];
+
+        c0 = c4;
+        c1 = c5;
+    }
+
+    for x in bulk_in_end..width {
+        let c2 = col_v(top[x], mid[x], bot[x]);
+        dst[x - 1] = horiz(c0, c1, c2);
+        c0 = c1;
+        c1 = c2;
+    }
+
+    dst[width - 1] = horiz(c0, c1, c1);
+}
+
+/// Row-band helper: separable shift-only 3×3 Gaussian blur (`[1, 2, 1]/4 × [1, 2, 1]/4`, `>> 4`)
+/// on `R8` luma over rows `y_range` with clamped borders and exact N-core split parity.
+///
+/// Zero multiplies, zero divides, zero floats, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn gaussian_3x3_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let max_y = height - 1;
+    let start = y_range.start;
+    for y in y_range {
+        let yt = y.saturating_sub(1);
+        let ym = y.min(max_y);
+        let yb = (y + 1).min(max_y);
+        gaussian_3x3_r8_row(
+            &src[yt * src_stride..],
+            &src[ym * src_stride..],
+            &src[yb * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Separable shift-only 5×5 Gaussian blur row kernel on `R8` luma
+/// (`[1, 4, 6, 4, 1]/16 × [1, 4, 6, 4, 1]/16`, rounded `(sum + 128) >> 8`), using 4-pixel 32-bit
+/// SWAR vertical column sums (zero multiplies, zero divides, zero line buffer, zero allocation,
+/// zero `unsafe`).
+pub fn gaussian_5x5_r8_row(rows: [&[u8]; 5], dst: &mut [u8], width: usize) {
+    if width == 0 {
+        return;
+    }
+    let r0 = &rows[0][..width];
+    let r1 = &rows[1][..width];
+    let r2 = &rows[2][..width];
+    let r3 = &rows[3][..width];
+    let r4 = &rows[4][..width];
+    let dst = &mut dst[..width];
+
+    #[inline(always)]
+    const fn col_v5(a: u8, b: u8, c: u8, d: u8, e: u8) -> u32 {
+        let m13 = b as u32 + d as u32;
+        let m2 = c as u32;
+        a as u32 + e as u32 + ((m13 + m2) << 2) + (m2 << 1)
+    }
+
+    #[inline(always)]
+    const fn horiz5(c0: u32, c1: u32, c2: u32, c3: u32, c4: u32) -> u8 {
+        ((c0 + c4 + ((c1 + c2 + c3) << 2) + (c2 << 1) + 128) >> 8) as u8
+    }
+
+    if width < 4 {
+        let mut cols = [0u32; 3];
+        for (x, slot) in cols.iter_mut().take(width).enumerate() {
+            *slot = col_v5(r0[x], r1[x], r2[x], r3[x], r4[x]);
+        }
+        let mx = width - 1;
+        for (x, d) in dst.iter_mut().enumerate() {
+            let v0 = cols[x.saturating_sub(2)];
+            let v1 = cols[x.saturating_sub(1)];
+            let v2 = cols[x];
+            let v3 = cols[(x + 1).min(mx)];
+            let v4 = cols[(x + 2).min(mx)];
+            *d = horiz5(v0, v1, v2, v3, v4);
+        }
+        return;
+    }
+
+    let mut c0 = col_v5(r0[0], r1[0], r2[0], r3[0], r4[0]);
+    let mut c1 = col_v5(r0[1], r1[1], r2[1], r3[1], r4[1]);
+    let mut c2 = col_v5(r0[2], r1[2], r2[2], r3[2], r4[2]);
+    let mut c3 = col_v5(r0[3], r1[3], r2[3], r3[3], r4[3]);
+
+    // x = 0 uses clamped (c0, c0, c0, c1, c2); x = 1 uses (c0, c0, c1, c2, c3).
+    dst[0] = horiz5(c0, c0, c0, c1, c2);
+    dst[1] = horiz5(c0, c0, c1, c2, c3);
+
+    const MASK: u32 = 0x00FF_00FF;
+    let rem_in = width - 4;
+    let bulk_quads = rem_in / 4;
+    let bulk_in_end = 4 + bulk_quads * 4;
+
+    let (q0, _) = r0[4..bulk_in_end].as_chunks::<4>();
+    let (q1, _) = r1[4..bulk_in_end].as_chunks::<4>();
+    let (q2, _) = r2[4..bulk_in_end].as_chunks::<4>();
+    let (q3, _) = r3[4..bulk_in_end].as_chunks::<4>();
+    let (q4, _) = r4[4..bulk_in_end].as_chunks::<4>();
+    let (dq, _) = dst[2..2 + bulk_quads * 4].as_chunks_mut::<4>();
+
+    for (((((out, s0), s1), s2), s3), s4) in dq.iter_mut().zip(q0).zip(q1).zip(q2).zip(q3).zip(q4) {
+        let w0 = u32::from_le_bytes(*s0);
+        let w1 = u32::from_le_bytes(*s1);
+        let w2 = u32::from_le_bytes(*s2);
+        let w3 = u32::from_le_bytes(*s3);
+        let w4 = u32::from_le_bytes(*s4);
+
+        let m13_e = (w1 & MASK) + (w3 & MASK);
+        let m2_e = w2 & MASK;
+        let se = (w0 & MASK) + (w4 & MASK) + ((m13_e + m2_e) << 2) + (m2_e << 1);
+
+        let m13_o = ((w1 >> 8) & MASK) + ((w3 >> 8) & MASK);
+        let m2_o = (w2 >> 8) & MASK;
+        let so = ((w0 >> 8) & MASK) + ((w4 >> 8) & MASK) + ((m13_o + m2_o) << 2) + (m2_o << 1);
+
+        let c4 = se & 0xFFFF;
+        let c5 = so & 0xFFFF;
+        let c6 = se >> 16;
+        let c7 = so >> 16;
+
+        *out = [
+            horiz5(c0, c1, c2, c3, c4),
+            horiz5(c1, c2, c3, c4, c5),
+            horiz5(c2, c3, c4, c5, c6),
+            horiz5(c3, c4, c5, c6, c7),
+        ];
+
+        c0 = c4;
+        c1 = c5;
+        c2 = c6;
+        c3 = c7;
+    }
+
+    for x in bulk_in_end..width {
+        let c4 = col_v5(r0[x], r1[x], r2[x], r3[x], r4[x]);
+        dst[x - 2] = horiz5(c0, c1, c2, c3, c4);
+        c0 = c1;
+        c1 = c2;
+        c2 = c3;
+        c3 = c4;
+    }
+
+    // Last two output pixels (width - 2 and width - 1) clamp right neighbor to c3.
+    dst[width - 2] = horiz5(c0, c1, c2, c3, c3);
+    dst[width - 1] = horiz5(c1, c2, c3, c3, c3);
+}
+
+/// Row-band helper: separable shift-only 5×5 Gaussian blur
+/// (`[1, 4, 6, 4, 1]/16 × [1, 4, 6, 4, 1]/16`, `>> 8`) on `R8` luma over rows `y_range` with
+/// clamped borders and exact N-core split parity.
+///
+/// Zero multiplies, zero divides, zero floats, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn gaussian_5x5_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let max_y = height - 1;
+    let start = y_range.start;
+    for y in y_range {
+        let rows = [
+            &src[y.saturating_sub(2) * src_stride..],
+            &src[y.saturating_sub(1) * src_stride..],
+            &src[y.min(max_y) * src_stride..],
+            &src[(y + 1).min(max_y) * src_stride..],
+            &src[(y + 2).min(max_y) * src_stride..],
+        ];
+        gaussian_5x5_r8_row(rows, &mut dst_band[(y - start) * dst_stride..], width);
+    }
+}
+
+/// Pure-integer `O(1)`-per-pixel running-box local adaptive threshold on `R8` luma over rows
+/// `y_range`, outputting a binary `0`/`255` `R8` mask with exact N-core band parity.
+///
+/// Uses a `(2 * r + 1) × (2 * r + 1)` clamped-border mean box (`r = radius.clamp(1, 15)`, i.e.
+/// `3×3` up to `31×31`) tiled in 64-column stack strips (188 B stack, zero heap allocation, zero
+/// floats, zero divisions, zero `unsafe`).
+///
+/// Output pixel `(x, y)` is `255` iff `src(x, y) * area > box_sum(x, y) - c_offset * area`
+/// (equivalent to `src(x, y) > local_mean(x, y) - c_offset`), separating dark/bright features
+/// cleanly under uneven lighting.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_adaptive_threshold_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    radius: usize,
+    c_offset: i16,
+    y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    const TILE_W: usize = 64;
+    const MAX_R: usize = 15;
+    let r = radius.clamp(1, MAX_R);
+    let k = 2 * r + 1;
+    let area = (k * k) as i32;
+    let bias = (c_offset as i32) * area;
+    let max_x = width - 1;
+    let max_y = height - 1;
+    let start_y = y_range.start;
+    let end_y = y_range.end.min(height);
+    if start_y >= end_y {
+        return;
+    }
+
+    let mut col_sum = [0u16; TILE_W + 2 * MAX_R];
+    let mut tx = 0usize;
+    while tx < width {
+        let tile_w = (width - tx).min(TILE_W);
+        let num_cols = tile_w + 2 * r;
+        let interior = tx >= r && tx + tile_w + r <= width;
+
+        col_sum[..num_cols].fill(0);
+        for dy_i in 0..k {
+            let sy = (start_y + dy_i).saturating_sub(r).min(max_y);
+            let srow = &src[sy * src_stride..sy * src_stride + width];
+            if interior {
+                let slice = &srow[tx - r..tx - r + num_cols];
+                for (cs, &px) in col_sum[..num_cols].iter_mut().zip(slice) {
+                    *cs += px as u16;
+                }
+            } else {
+                for (j, cs) in col_sum[..num_cols].iter_mut().enumerate() {
+                    let sx = (tx + j).saturating_sub(r).min(max_x);
+                    *cs += srow[sx] as u16;
+                }
+            }
+        }
+
+        for y in start_y..end_y {
+            let mut box_sum = 0i32;
+            for &cs in &col_sum[..k] {
+                box_sum += cs as i32;
+            }
+            let srow = &src[y * src_stride + tx..y * src_stride + tx + tile_w];
+            let drow = &mut dst_band
+                [(y - start_y) * dst_stride + tx..(y - start_y) * dst_stride + tx + tile_w];
+            for j in 0..tile_w {
+                drow[j] = if (srow[j] as i32) * area > box_sum - bias {
+                    255
+                } else {
+                    0
+                };
+                if j + 1 < tile_w {
+                    box_sum += col_sum[j + k] as i32 - col_sum[j] as i32;
+                }
+            }
+
+            if y + 1 < end_y {
+                let y_out = y.saturating_sub(r);
+                let y_in = (y + r + 1).min(max_y);
+                if y_out != y_in {
+                    let row_out = &src[y_out * src_stride..y_out * src_stride + width];
+                    let row_in = &src[y_in * src_stride..y_in * src_stride + width];
+                    if interior {
+                        let so = &row_out[tx - r..tx - r + num_cols];
+                        let si = &row_in[tx - r..tx - r + num_cols];
+                        for ((cs, &pi), &po) in col_sum[..num_cols].iter_mut().zip(si).zip(so) {
+                            *cs = (*cs + pi as u16) - po as u16;
+                        }
+                    } else {
+                        for (j, cs) in col_sum[..num_cols].iter_mut().enumerate() {
+                            let sx = (tx + j).saturating_sub(r).min(max_x);
+                            *cs = (*cs + row_in[sx] as u16) - row_out[sx] as u16;
+                        }
+                    }
+                }
+            }
+        }
+
+        tx += TILE_W;
+    }
+}
+
+/// One 2D data sample for [`draw_scatter_plot_rgb565`] and
+/// [`Rgb565Canvas::draw_scatter_plot_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScatterPoint {
+    pub x: i32,
+    pub y: i32,
+    /// Optional per-point color override (`None` = use `style.point_fg`).
+    pub color: Option<[u8; 2]>,
+}
+
+impl ScatterPoint {
+    #[inline(always)]
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y, color: None }
+    }
+
+    #[inline(always)]
+    pub const fn colored(x: i32, y: i32, color: [u8; 2]) -> Self {
+        Self {
+            x,
+            y,
+            color: Some(color),
+        }
+    }
+}
+
+/// Axis coordinate range mode for [`draw_scatter_plot_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScatterRange {
+    /// Fixed `(min, max)` axis bounds (ideal for calibrated IMU bubble levels or X/Z maps).
+    Fixed { min: i32, max: i32 },
+    /// Auto-scales to fit all plotted points (padded ~10%, optionally symmetric around `0`).
+    Auto { symmetric: bool },
+}
+
+/// Styling options for [`draw_scatter_plot_rgb565`] and
+/// [`Rgb565Canvas::draw_scatter_plot_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScatterPlotStyle {
+    /// Plot background fill (`RGB565` in framebuffer byte order).
+    pub bg: [u8; 2],
+    /// Optional 1-pixel outer border (`None` = borderless).
+    pub border: Option<[u8; 2]>,
+    /// Optional crosshair axes through `(0, 0)` (or plot center when `0` lies outside range).
+    pub axis_fg: Option<[u8; 2]>,
+    /// When `true`, renders a subtle center target ring at 50% of plot radius (ideal for IMU
+    /// bubble levels and centering targets).
+    pub show_target_ring: bool,
+    /// Default marker color when [`ScatterPoint::color`] is `None`.
+    pub point_fg: [u8; 2],
+    /// Optional highlight color for the final (most-recent) sample (`None` = normal).
+    pub head_fg: Option<[u8; 2]>,
+    /// Optional polyline trail connecting consecutive points in slice order (`None` = dots only).
+    pub trail_fg: Option<[u8; 2]>,
+    /// Marker radius in pixels (`0` = 1×1, `1` = 3×3, `>= 2` = filled disc).
+    pub marker_radius: usize,
+    /// Horizontal axis range.
+    pub x_range: ScatterRange,
+    /// Vertical axis range (`+y` maps upward on screen).
+    pub y_range: ScatterRange,
+}
+
+impl ScatterPlotStyle {
+    /// Clean high-contrast dark instrument default style for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(12, 16, 24),
+            border: Some(order.rgb(64, 78, 98)),
+            axis_fg: Some(order.rgb(52, 64, 82)),
+            show_target_ring: true,
+            point_fg: order.rgb(72, 196, 248),
+            head_fg: Some(order.rgb(252, 212, 32)),
+            trail_fg: Some(order.rgb(44, 112, 148)),
+            marker_radius: 2,
+            x_range: ScatterRange::Auto { symmetric: true },
+            y_range: ScatterRange::Auto { symmetric: true },
+        }
+    }
+}
+
+#[inline(always)]
+fn resolve_scatter_bounds(points: &[ScatterPoint], range: ScatterRange, is_x: bool) -> (i32, i32) {
+    match range {
+        ScatterRange::Fixed { min, max } => {
+            if min < max {
+                (min, max)
+            } else if min > max {
+                (max, min)
+            } else {
+                (min.saturating_sub(1), max.saturating_add(1))
+            }
+        }
+        ScatterRange::Auto { symmetric } => {
+            if points.is_empty() {
+                return (-100, 100);
+            }
+            let mut lo = i32::MAX;
+            let mut hi = i32::MIN;
+            for p in points {
+                let v = if is_x { p.x } else { p.y };
+                if v < lo {
+                    lo = v;
+                }
+                if v > hi {
+                    hi = v;
+                }
+            }
+            if symmetric {
+                let abs_max = lo.unsigned_abs().max(hi.unsigned_abs()).max(1);
+                let pad = (abs_max / 10).max(1);
+                let lim = abs_max.saturating_add(pad).min(i32::MAX as u32) as i32;
+                (-lim, lim)
+            } else {
+                let span = hi.abs_diff(lo);
+                if span == 0 {
+                    (lo.saturating_sub(10), hi.saturating_add(10))
+                } else {
+                    let pad = (span / 10).max(1).min(i32::MAX as u32) as i32;
+                    (lo.saturating_sub(pad), hi.saturating_add(pad))
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+const fn map_scatter_coord(v: i32, lo: i32, hi: i32, span_px: u32) -> usize {
+    if span_px == 0 || hi <= lo {
+        return 0;
+    }
+    let range = hi.abs_diff(lo);
+    let clamped = if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    };
+    let off = clamped.abs_diff(lo);
+    scale_u32_tenths(off, range, span_px) as usize
+}
+
+/// Renders a compact 2D scatter / target / bird's-eye plot widget into an `RGB565` framebuffer
+/// with crosshair axes, optional center target ring, fixed or auto-scaled ranges, optional
+/// trajectory trail, and colored point markers.
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`,
+/// endianness-agnostic, clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_scatter_plot_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    points: &[ScatterPoint],
+    style: ScatterPlotStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+
+    // 1. Background & optional outer border.
+    fill_rect_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, style.bg);
+    if let Some(bcol) = style.border {
+        draw_rect_outline_rgb565(dst, stride, fb_width, fb_height, x, y, ww, wh, 1, bcol);
+    }
+
+    let pad = usize::from(style.border.is_some()) + 2;
+    if ww <= pad * 2 || wh <= pad * 2 {
+        return;
+    }
+    let sub_start = y * stride + x * 2;
+    let sub_end = (y_end - 1) * stride + x_end * 2;
+    let sub = &mut dst[sub_start..sub_end];
+
+    let inner_x0 = pad;
+    let inner_y0 = pad;
+    let inner_w = ww - pad * 2;
+    let inner_h = wh - pad * 2;
+    let span_x = (inner_w - 1) as u32;
+    let span_y = (inner_h - 1) as u32;
+
+    let (x_lo, x_hi) = resolve_scatter_bounds(points, style.x_range, true);
+    let (y_lo, y_hi) = resolve_scatter_bounds(points, style.y_range, false);
+
+    let map_px = |pt_x: i32, pt_y: i32| -> (i32, i32) {
+        let px = inner_x0 + map_scatter_coord(pt_x, x_lo, x_hi, span_x);
+        let py_up = map_scatter_coord(pt_y, y_lo, y_hi, span_y);
+        let py = inner_y0 + (inner_h - 1).saturating_sub(py_up);
+        (px as i32, py as i32)
+    };
+
+    // 2. Crosshair axes & optional 50%-radius target ring.
+    if let Some(acol) = style.axis_fg {
+        let (ax, ay) = if (x_lo..=x_hi).contains(&0) && (y_lo..=y_hi).contains(&0) {
+            map_px(0, 0)
+        } else {
+            ((ww / 2) as i32, (wh / 2) as i32)
+        };
+        let inset = usize::from(style.border.is_some());
+        draw_hline_rgb565(
+            sub,
+            stride,
+            ww,
+            wh,
+            inset,
+            ay as usize,
+            ww - inset * 2,
+            acol,
+        );
+        draw_vline_rgb565(
+            sub,
+            stride,
+            ww,
+            wh,
+            ax as usize,
+            inset,
+            wh - inset * 2,
+            acol,
+        );
+
+        if style.show_target_ring {
+            let r_ring = (inner_w.min(inner_h) / 4) as i32;
+            if r_ring >= 3 {
+                let r_sq = (r_ring as u32) * (r_ring as u32);
+                let r_in = (r_ring - 1) as u32;
+                let r_in_sq = r_in * r_in;
+                let y0 = (ay - r_ring).max(inset as i32);
+                let y1 = (ay + r_ring).min((wh - inset) as i32 - 1);
+                for py in y0..=y1 {
+                    let dy = py - ay;
+                    let dy_sq = (dy as u32).wrapping_mul(dy as u32);
+                    if dy_sq > r_sq {
+                        continue;
+                    }
+                    let dx_out = isqrt_u32(r_sq - dy_sq) as i32;
+                    let dx_in = if dy_sq < r_in_sq {
+                        isqrt_u32(r_in_sq - 1 - dy_sq) as i32 + 1
+                    } else {
+                        0
+                    };
+                    let row_off = (py as usize) * stride;
+                    if dx_in == 0 {
+                        let lx = (ax - dx_out).max(inset as i32) as usize;
+                        let rx = (ax + dx_out).min((ww - inset) as i32 - 1) as usize;
+                        if rx >= lx {
+                            fill_rect_rgb565(
+                                sub,
+                                stride,
+                                ww,
+                                wh,
+                                lx,
+                                py as usize,
+                                rx - lx + 1,
+                                1,
+                                acol,
+                            );
+                        }
+                    } else {
+                        for &(a, b) in &[(-dx_out, -dx_in), (dx_in, dx_out)] {
+                            let lx = (ax + a).max(inset as i32);
+                            let rx = (ax + b).min((ww - inset) as i32 - 1);
+                            for px in lx..=rx {
+                                let off = row_off + (px as usize) * 2;
+                                sub[off] = acol[0];
+                                sub[off + 1] = acol[1];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if points.is_empty() {
+        return;
+    }
+
+    // 3. Optional polyline trail connecting consecutive points.
+    if let Some(tcol) = style.trail_fg
+        && points.len() >= 2
+    {
+        let (mut prev_x, mut prev_y) = map_px(points[0].x, points[0].y);
+        for p in &points[1..] {
+            let (nx, ny) = map_px(p.x, p.y);
+            draw_line_rgb565(sub, stride, ww, wh, prev_x, prev_y, nx, ny, tcol);
+            prev_x = nx;
+            prev_y = ny;
+        }
+    }
+
+    // 4. Colored markers (drawing final point with optional head highlight).
+    let last_idx = points.len() - 1;
+    for (idx, p) in points.iter().enumerate() {
+        let (px, py) = map_px(p.x, p.y);
+        let is_head = idx == last_idx && style.head_fg.is_some();
+        let col = if is_head {
+            style.head_fg.unwrap_or(style.point_fg)
+        } else {
+            p.color.unwrap_or(style.point_fg)
+        };
+        let mr = if is_head {
+            style.marker_radius.saturating_add(1)
+        } else {
+            style.marker_radius
+        };
+        if mr == 0 {
+            if px >= 0 && py >= 0 && (px as usize) < ww && (py as usize) < wh {
+                let off = (py as usize) * stride + (px as usize) * 2;
+                sub[off] = col[0];
+                sub[off + 1] = col[1];
+            }
+        } else if mr == 1 {
+            let rx = (px - 1).max(0) as usize;
+            let ry = (py - 1).max(0) as usize;
+            fill_rect_rgb565(sub, stride, ww, wh, rx, ry, 3, 3, col);
+        } else {
+            draw_filled_disc_rgb565(sub, stride, ww, wh, px, py, mr, col);
+        }
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -13499,6 +14191,29 @@ impl<'a> Rgb565Canvas<'a> {
             rect.w,
             rect.h,
             bins_256,
+            style,
+        );
+    }
+
+    /// Renders a compact 2D scatter / target / bird's-eye plot widget inside `rect` with
+    /// crosshair axes, fixed or auto-scaled ranges, optional trail, and colored point markers.
+    #[inline(always)]
+    pub fn draw_scatter_plot_rgb565(
+        &mut self,
+        rect: CanvasRect,
+        points: &[ScatterPoint],
+        style: ScatterPlotStyle,
+    ) {
+        draw_scatter_plot_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            points,
             style,
         );
     }
@@ -18537,6 +19252,407 @@ mod tests {
             rect.w,
             rect.h,
             &[0u32; 256],
+            style,
+        );
+    }
+
+    #[test]
+    fn gaussian_3x3_and_5x5_r8_match_2d_oracle_and_split_bands() {
+        let oracle_3x3 =
+            |src: &[u8], stride: usize, w: usize, h: usize, x: usize, y: usize| -> u8 {
+                const K: [u32; 3] = [1, 2, 1];
+                let mut sum = 0u32;
+                for (ky, &wy) in K.iter().enumerate() {
+                    let sy = (y + ky).saturating_sub(1).min(h - 1);
+                    for (kx, &wx) in K.iter().enumerate() {
+                        let sx = (x + kx).saturating_sub(1).min(w - 1);
+                        sum += src[sy * stride + sx] as u32 * wy * wx;
+                    }
+                }
+                ((sum + 8) >> 4) as u8
+            };
+
+        let oracle_5x5 =
+            |src: &[u8], stride: usize, w: usize, h: usize, x: usize, y: usize| -> u8 {
+                const K: [u32; 5] = [1, 4, 6, 4, 1];
+                let mut sum = 0u32;
+                for (ky, &wy) in K.iter().enumerate() {
+                    let sy = (y + ky).saturating_sub(2).min(h - 1);
+                    for (kx, &wx) in K.iter().enumerate() {
+                        let sx = (x + kx).saturating_sub(2).min(w - 1);
+                        sum += src[sy * stride + sx] as u32 * wy * wx;
+                    }
+                }
+                ((sum + 128) >> 8) as u8
+            };
+
+        // Zero-width no-op smoke check.
+        gaussian_3x3_r8_row(&[], &[], &[], &mut [], 0);
+        gaussian_5x5_r8_row([&[], &[], &[], &[], &[]], &mut [], 0);
+
+        for &w in &[1usize, 2, 3, 4, 5, 6, 7, 8, 9, 13, 19] {
+            for &h in &[1usize, 2, 3, 5, 11] {
+                let src_stride = w + 5;
+                let dst_stride = w + 3;
+                let src: std::vec::Vec<u8> = (0..src_stride * h)
+                    .map(|i| ((i * 73 + 29) & 0xFF) as u8)
+                    .collect();
+
+                let mut want3 = vec![0xA5; dst_stride * h];
+                let mut want5 = vec![0xA5; dst_stride * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        want3[y * dst_stride + x] = oracle_3x3(&src, src_stride, w, h, x, y);
+                        want5[y * dst_stride + x] = oracle_5x5(&src, src_stride, w, h, x, y);
+                    }
+                }
+
+                let mut got3 = vec![0xA5; dst_stride * h];
+                let mut got5 = vec![0xA5; dst_stride * h];
+                crate::isp::gaussian_3x3_r8_band(
+                    &src,
+                    src_stride,
+                    w,
+                    h,
+                    &mut got3,
+                    dst_stride,
+                    0..h,
+                );
+                crate::isp::gaussian_5x5_r8_band(
+                    &src,
+                    src_stride,
+                    w,
+                    h,
+                    &mut got5,
+                    dst_stride,
+                    0..h,
+                );
+                assert_eq!(got3, want3, "gaussian_3x3 {w}x{h}");
+                assert_eq!(got5, want5, "gaussian_5x5 {w}x{h}");
+            }
+        }
+
+        // Constant-image preservation and 3-way N-core band split parity.
+        let (w, h) = (19usize, 11usize);
+        let src_stride = w + 4;
+        let dst_stride = w + 6;
+        for &val in &[0u8, 127, 255] {
+            let src = vec![val; src_stride * h];
+            let mut d3 = vec![0x55; dst_stride * h];
+            let mut d5 = vec![0x55; dst_stride * h];
+            gaussian_3x3_r8_band(&src, src_stride, w, h, &mut d3, dst_stride, 0..h);
+            gaussian_5x5_r8_band(&src, src_stride, w, h, &mut d5, dst_stride, 0..h);
+            for y in 0..h {
+                assert!(
+                    d3[y * dst_stride..y * dst_stride + w]
+                        .iter()
+                        .all(|&p| p == val)
+                );
+                assert!(
+                    d5[y * dst_stride..y * dst_stride + w]
+                        .iter()
+                        .all(|&p| p == val)
+                );
+            }
+        }
+
+        let src: std::vec::Vec<u8> = (0..src_stride * h)
+            .map(|i| ((i * 101 + 17) & 0xFF) as u8)
+            .collect();
+        let mut full3 = vec![0x77; dst_stride * h];
+        let mut full5 = vec![0x77; dst_stride * h];
+        gaussian_3x3_r8_band(&src, src_stride, w, h, &mut full3, dst_stride, 0..h);
+        gaussian_5x5_r8_band(&src, src_stride, w, h, &mut full5, dst_stride, 0..h);
+
+        let mut split3 = vec![0x77; dst_stride * h];
+        let mut split5 = vec![0x77; dst_stride * h];
+        {
+            let (b0, rest) = split3.split_at_mut(3 * dst_stride);
+            let (b1, b2) = rest.split_at_mut(4 * dst_stride);
+            gaussian_3x3_r8_band(&src, src_stride, w, h, b0, dst_stride, 0..3);
+            gaussian_3x3_r8_band(&src, src_stride, w, h, b1, dst_stride, 3..7);
+            gaussian_3x3_r8_band(&src, src_stride, w, h, b2, dst_stride, 7..h);
+        }
+        {
+            let (b0, rest) = split5.split_at_mut(3 * dst_stride);
+            let (b1, b2) = rest.split_at_mut(4 * dst_stride);
+            gaussian_5x5_r8_band(&src, src_stride, w, h, b0, dst_stride, 0..3);
+            gaussian_5x5_r8_band(&src, src_stride, w, h, b1, dst_stride, 3..7);
+            gaussian_5x5_r8_band(&src, src_stride, w, h, b2, dst_stride, 7..h);
+        }
+        assert_eq!(split3, full3);
+        assert_eq!(split5, full5);
+    }
+
+    #[test]
+    fn r8_adaptive_threshold_band_matches_oracle_tiles_and_gradient() {
+        let oracle = |src: &[u8],
+                      src_stride: usize,
+                      w: usize,
+                      h: usize,
+                      r: usize,
+                      c_offset: i16|
+         -> std::vec::Vec<u8> {
+            let r = r.clamp(1, 15);
+            let k = 2 * r + 1;
+            let area = (k * k) as i32;
+            let bias = (c_offset as i32) * area;
+            let mut out = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let mut sum = 0i32;
+                    for dy in 0..k {
+                        let sy = (y + dy).saturating_sub(r).min(h - 1);
+                        for dx in 0..k {
+                            let sx = (x + dx).saturating_sub(r).min(w - 1);
+                            sum += src[sy * src_stride + sx] as i32;
+                        }
+                    }
+                    let px = src[y * src_stride + x] as i32;
+                    out[y * w + x] = if px * area > sum - bias { 255 } else { 0 };
+                }
+            }
+            out
+        };
+
+        // Cover narrow, tile-exact (64), tile+1 (65), and multi-tile interior + edge (133).
+        for &(w, h) in &[
+            (1usize, 1usize),
+            (5, 5),
+            (19, 11),
+            (64, 9),
+            (65, 9),
+            (133, 17),
+        ] {
+            let src_stride = w + 7;
+            let dst_stride = w + 5;
+            let src: std::vec::Vec<u8> = (0..src_stride * h)
+                .map(|i| ((i * 67 + 41) & 0xFF) as u8)
+                .collect();
+
+            for &radius in &[1usize, 3, 7, 15] {
+                for &c_offset in &[-10i16, 0, 12] {
+                    let want = oracle(&src, src_stride, w, h, radius, c_offset);
+                    let mut got = vec![0xCC; dst_stride * h];
+                    crate::isp::r8_adaptive_threshold_band(
+                        &src,
+                        src_stride,
+                        w,
+                        h,
+                        &mut got,
+                        dst_stride,
+                        radius,
+                        c_offset,
+                        0..h,
+                    );
+                    for y in 0..h {
+                        assert_eq!(
+                            &got[y * dst_stride..y * dst_stride + w],
+                            &want[y * w..(y + 1) * w],
+                            "adaptive_threshold {w}x{h} r={radius} c={c_offset} row={y}"
+                        );
+                        // Padding bytes untouched.
+                        assert!(
+                            got[y * dst_stride + w..(y + 1) * dst_stride]
+                                .iter()
+                                .all(|&b| b == 0xCC)
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3-way N-core band split parity on a multi-tile frame (133x17, r=7).
+        let (w, h) = (133usize, 17usize);
+        let src_stride = w + 3;
+        let dst_stride = w + 4;
+        let src: std::vec::Vec<u8> = (0..src_stride * h)
+            .map(|i| ((i * 97 + 13) & 0xFF) as u8)
+            .collect();
+        let mut full = vec![0x99; dst_stride * h];
+        r8_adaptive_threshold_band(&src, src_stride, w, h, &mut full, dst_stride, 7, 6, 0..h);
+
+        let mut split = vec![0x99; dst_stride * h];
+        let (b0, rest) = split.split_at_mut(4 * dst_stride);
+        let (b1, b2) = rest.split_at_mut(7 * dst_stride);
+        r8_adaptive_threshold_band(&src, src_stride, w, h, b0, dst_stride, 7, 6, 0..4);
+        r8_adaptive_threshold_band(&src, src_stride, w, h, b1, dst_stride, 7, 6, 4..11);
+        r8_adaptive_threshold_band(&src, src_stride, w, h, b2, dst_stride, 7, 6, 11..h);
+        assert_eq!(split, full);
+
+        // Uneven-lighting gradient: dark vertical bars on a 40..220 ramp are detected as 0
+        // regardless of whether they sit in the dark left or bright right side.
+        let (gw, gh) = (96usize, 24usize);
+        let mut grad = vec![0u8; gw * gh];
+        for y in 0..gh {
+            for x in 0..gw {
+                let ramp = (40 + (x * 180) / (gw - 1)) as u8;
+                let on_bar = (18..=20).contains(&x) || (72..=74).contains(&x);
+                grad[y * gw + x] = if on_bar { ramp - 35 } else { ramp };
+            }
+        }
+        let mut mask = vec![0u8; gw * gh];
+        r8_adaptive_threshold_band(&grad, gw, gw, gh, &mut mask, gw, 5, 10, 0..gh);
+        // Both dark bars become 0, while uniform ramp pixels away from bars stay 255.
+        assert_eq!(mask[12 * gw + 19], 0);
+        assert_eq!(mask[12 * gw + 73], 0);
+        assert_eq!(mask[12 * gw + 5], 255);
+        assert_eq!(mask[12 * gw + 45], 255);
+        assert_eq!(mask[12 * gw + 90], 255);
+    }
+
+    #[test]
+    fn scatter_plot_rgb565_renders_fixed_auto_trail_and_matches_canvas() {
+        let sentinel = rgb565_le(255, 0, 255);
+        let (fw, fh) = (180usize, 140usize);
+        let fs = fw * 2 + 4;
+        let rect = CanvasRect::new(14, 12, 120, 100);
+
+        let override_col = rgb565_le(248, 64, 96);
+        let pts = [
+            ScatterPoint::new(-80, -40),
+            ScatterPoint::colored(-20, 30, override_col),
+            ScatterPoint::new(40, -10),
+            ScatterPoint::new(75, 60),
+        ];
+
+        for (x_range, y_range, mr) in [
+            (
+                ScatterRange::Fixed {
+                    min: -100,
+                    max: 100,
+                },
+                ScatterRange::Fixed {
+                    min: -100,
+                    max: 100,
+                },
+                2usize,
+            ),
+            (
+                ScatterRange::Auto { symmetric: true },
+                ScatterRange::Auto { symmetric: true },
+                1usize,
+            ),
+            (
+                ScatterRange::Auto { symmetric: false },
+                ScatterRange::Auto { symmetric: false },
+                0usize,
+            ),
+            (
+                ScatterRange::Fixed {
+                    min: 100,
+                    max: -100,
+                },
+                ScatterRange::Fixed { min: 50, max: 50 },
+                3usize,
+            ),
+        ] {
+            let mut style = ScatterPlotStyle::default_for_order(Rgb565Order::Le);
+            style.x_range = x_range;
+            style.y_range = y_range;
+            style.marker_radius = mr;
+
+            let mut fb1 = vec![0u8; fs * fh];
+            fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, sentinel);
+            let mut fb2 = fb1.clone();
+
+            draw_scatter_plot_rgb565(
+                &mut fb1, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, &pts, style,
+            );
+            {
+                let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+                let mut sub = root.sub_canvas(rect);
+                sub.draw_scatter_plot_rgb565(CanvasRect::new(0, 0, rect.w, rect.h), &pts, style);
+            }
+            assert_eq!(fb1, fb2, "scatter canvas parity failed for mr={mr}");
+
+            // Sentinel outside rect untouched on all 4 borders.
+            assert_eq!(
+                &fb1[rect.y * fs + (rect.x - 1) * 2..rect.y * fs + rect.x * 2],
+                &sentinel
+            );
+            assert_eq!(
+                &fb1[(rect.y - 1) * fs + rect.x * 2..(rect.y - 1) * fs + (rect.x + 1) * 2],
+                &sentinel
+            );
+
+            // Key visual components appear inside rect.
+            let border_col = style.border.unwrap();
+            let axis_col = style.axis_fg.unwrap();
+            let trail_col = style.trail_fg.unwrap();
+            let head_col = style.head_fg.unwrap();
+            let (
+                mut seen_border,
+                mut seen_axis,
+                mut seen_trail,
+                mut seen_pt,
+                mut seen_ov,
+                mut seen_hd,
+            ) = (false, false, false, false, false, false);
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    let px = [fb1[y * fs + x * 2], fb1[y * fs + x * 2 + 1]];
+                    if px == border_col {
+                        seen_border = true;
+                    } else if px == axis_col {
+                        seen_axis = true;
+                    } else if px == trail_col {
+                        seen_trail = true;
+                    } else if px == style.point_fg {
+                        seen_pt = true;
+                    } else if px == override_col {
+                        seen_ov = true;
+                    } else if px == head_col {
+                        seen_hd = true;
+                    }
+                }
+            }
+            assert!(
+                seen_border && seen_axis && seen_trail && seen_pt && seen_ov && seen_hd,
+                "missing scatter elements for mr={mr}: border={seen_border} axis={seen_axis} trail={seen_trail} pt={seen_pt} ov={seen_ov} hd={seen_hd}"
+            );
+        }
+
+        // Degenerate / extreme cases: empty points, single point, and i32::MIN/MAX bounds.
+        let mut fb = vec![0u8; fs * fh];
+        let style = ScatterPlotStyle::default_for_order(Rgb565Order::Be);
+        draw_scatter_plot_rgb565(
+            &mut fb,
+            fs,
+            fw,
+            fh,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            &[],
+            style,
+        );
+        draw_scatter_plot_rgb565(
+            &mut fb,
+            fs,
+            fw,
+            fh,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            &[ScatterPoint::new(0, 0)],
+            style,
+        );
+        draw_scatter_plot_rgb565(
+            &mut fb,
+            fs,
+            fw,
+            fh,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            &[
+                ScatterPoint::new(i32::MIN, i32::MIN),
+                ScatterPoint::new(i32::MAX, i32::MAX),
+            ],
             style,
         );
     }
