@@ -3621,6 +3621,487 @@ pub fn draw_crosshair_rgb565(
     }
 }
 
+/// Visualization mode for [`r8_threshold_to_rgb565_row`] and [`r8_threshold_to_rgb565_band`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThresholdMode {
+    /// Two-color opaque binary mask: `r8 >= threshold` writes `fg`, `< threshold` writes `bg`.
+    Binary { fg: [u8; 2], bg: [u8; 2] },
+    /// Translucent SWAR overlay on top of existing `RGB565` pixels: `r8 >= threshold` blends
+    /// `color` at `alpha` (in wire `order`), while `< threshold` leaves `dst` untouched.
+    Overlay {
+        color: [u8; 2],
+        alpha: BlendAlpha,
+        order: Rgb565Order,
+    },
+}
+
+fn r8_threshold_overlay_row_impl<const BIG_ENDIAN: bool, const ALPHA: u8>(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    threshold: u8,
+    color: [u8; 2],
+) {
+    let src = &src[..width];
+    let dst = &mut dst[..width * 2];
+    let fg_u16 = if BIG_ENDIAN {
+        u16::from_be_bytes(color)
+    } else {
+        u16::from_le_bytes(color)
+    };
+    let fg_pair = (fg_u16 as u32) | ((fg_u16 as u32) << 16);
+
+    let (src_pairs, src_tail) = src.as_chunks::<2>();
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
+
+    for (d, s) in dst_pairs.iter_mut().zip(src_pairs) {
+        let b0 = s[0] >= threshold;
+        let b1 = s[1] >= threshold;
+        if !b0 && !b1 {
+            continue;
+        }
+        if b0 && b1 {
+            let raw = u32::from_le_bytes(*d);
+            let bg_le = if BIG_ENDIAN { swap_u16_pair(raw) } else { raw };
+            let out_le = blend_pair_rgb565_u32::<ALPHA>(bg_le, fg_pair);
+            let out = if BIG_ENDIAN {
+                swap_u16_pair(out_le)
+            } else {
+                out_le
+            };
+            *d = out.to_le_bytes();
+        } else if b0 {
+            let bg = if BIG_ENDIAN {
+                u16::from_be_bytes([d[0], d[1]])
+            } else {
+                u16::from_le_bytes([d[0], d[1]])
+            };
+            let blended = blend_pair_rgb565_u32::<ALPHA>(bg as u32, fg_u16 as u32) as u16;
+            let bytes = if BIG_ENDIAN {
+                blended.to_be_bytes()
+            } else {
+                blended.to_le_bytes()
+            };
+            d[0] = bytes[0];
+            d[1] = bytes[1];
+        } else {
+            let bg = if BIG_ENDIAN {
+                u16::from_be_bytes([d[2], d[3]])
+            } else {
+                u16::from_le_bytes([d[2], d[3]])
+            };
+            let blended = blend_pair_rgb565_u32::<ALPHA>(bg as u32, fg_u16 as u32) as u16;
+            let bytes = if BIG_ENDIAN {
+                blended.to_be_bytes()
+            } else {
+                blended.to_le_bytes()
+            };
+            d[2] = bytes[0];
+            d[3] = bytes[1];
+        }
+    }
+
+    if let Some(&last_s) = src_tail.first()
+        && last_s >= threshold
+    {
+        let bg = if BIG_ENDIAN {
+            u16::from_be_bytes([dst_tail[0], dst_tail[1]])
+        } else {
+            u16::from_le_bytes([dst_tail[0], dst_tail[1]])
+        };
+        let blended = blend_pair_rgb565_u32::<ALPHA>(bg as u32, fg_u16 as u32) as u16;
+        let bytes = if BIG_ENDIAN {
+            blended.to_be_bytes()
+        } else {
+            blended.to_le_bytes()
+        };
+        dst_tail[0] = bytes[0];
+        dst_tail[1] = bytes[1];
+    }
+}
+
+/// Renders one `R8` row thresholded at `src[x] >= threshold` into an `RGB565` row as either a
+/// branchless 2-color binary mask (`ThresholdMode::Binary`, 4 pixels per step via 4-entry pair
+/// LUT) or a translucent SWAR overlay (`ThresholdMode::Overlay`, skipping background pairs with
+/// zero writes). Pure `#![no_std]`, zero floats, zero `unsafe`, zero allocation.
+pub fn r8_threshold_to_rgb565_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    threshold: u8,
+    mode: ThresholdMode,
+) {
+    if width == 0 {
+        return;
+    }
+    match mode {
+        ThresholdMode::Binary { fg, bg } => {
+            let pair_lut: [[u8; 4]; 4] = [
+                [bg[0], bg[1], bg[0], bg[1]],
+                [bg[0], bg[1], fg[0], fg[1]],
+                [fg[0], fg[1], bg[0], bg[1]],
+                [fg[0], fg[1], fg[0], fg[1]],
+            ];
+            let src = &src[..width];
+            let dst = &mut dst[..width * 2];
+            let (src_quads, src_rem) = src.as_chunks::<4>();
+            let (dst_octs, dst_rem) = dst.as_chunks_mut::<8>();
+
+            for (d8, s4) in dst_octs.iter_mut().zip(src_quads) {
+                let m01 = (usize::from(s4[0] >= threshold) << 1) | usize::from(s4[1] >= threshold);
+                let m23 = (usize::from(s4[2] >= threshold) << 1) | usize::from(s4[3] >= threshold);
+                let q = d8.as_chunks_mut::<4>().0;
+                q[0] = pair_lut[m01];
+                q[1] = pair_lut[m23];
+            }
+
+            let (dst_px, _) = dst_rem.as_chunks_mut::<2>();
+            for (d, &s) in dst_px.iter_mut().zip(src_rem) {
+                *d = if s >= threshold { fg } else { bg };
+            }
+        }
+        ThresholdMode::Overlay {
+            color,
+            alpha,
+            order,
+        } => match (order, alpha) {
+            (Rgb565Order::Le, BlendAlpha::Quarter) => {
+                r8_threshold_overlay_row_impl::<false, 0>(src, dst, width, threshold, color)
+            }
+            (Rgb565Order::Le, BlendAlpha::Half) => {
+                r8_threshold_overlay_row_impl::<false, 1>(src, dst, width, threshold, color)
+            }
+            (Rgb565Order::Le, BlendAlpha::ThreeQuarters) => {
+                r8_threshold_overlay_row_impl::<false, 2>(src, dst, width, threshold, color)
+            }
+            (Rgb565Order::Be, BlendAlpha::Quarter) => {
+                r8_threshold_overlay_row_impl::<true, 0>(src, dst, width, threshold, color)
+            }
+            (Rgb565Order::Be, BlendAlpha::Half) => {
+                r8_threshold_overlay_row_impl::<true, 1>(src, dst, width, threshold, color)
+            }
+            (Rgb565Order::Be, BlendAlpha::ThreeQuarters) => {
+                r8_threshold_overlay_row_impl::<true, 2>(src, dst, width, threshold, color)
+            }
+        },
+    }
+}
+
+/// Row-band helper: renders `R8 >= threshold` into an `RGB565` band (`ThresholdMode::Binary` or
+/// `ThresholdMode::Overlay`) over rows `y_range` with exact N-core split parity. `dst_band` covers
+/// only rows `y_range` (row `y` at `(y - y_range.start) * dst_stride`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_threshold_to_rgb565_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    threshold: u8,
+    mode: ThresholdMode,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        r8_threshold_to_rgb565_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+            threshold,
+            mode,
+        );
+    }
+}
+
+/// Fixed-point 16.16 DDA horizontal resize row kernel for `R8` grayscale (`src_w -> dst_w`),
+/// packing 4 output pixels per 32-bit store, zero floats, zero `unsafe`.
+pub fn crop_scale_r8_row(
+    src_row: &[u8],
+    src_w: usize,
+    dst_row: &mut [u8],
+    dst_w: usize,
+    x_init_q16: u32,
+    x_step_q16: u32,
+) {
+    if src_w == 0 || dst_w == 0 {
+        return;
+    }
+    let src_px = &src_row[..src_w];
+    let (dst_quads, dst_tail) = dst_row[..dst_w].as_chunks_mut::<4>();
+    let mut x_acc = x_init_q16;
+
+    for d in dst_quads {
+        let p0 = src_px[(x_acc >> 16) as usize];
+        x_acc = x_acc.wrapping_add(x_step_q16);
+        let p1 = src_px[(x_acc >> 16) as usize];
+        x_acc = x_acc.wrapping_add(x_step_q16);
+        let p2 = src_px[(x_acc >> 16) as usize];
+        x_acc = x_acc.wrapping_add(x_step_q16);
+        let p3 = src_px[(x_acc >> 16) as usize];
+        x_acc = x_acc.wrapping_add(x_step_q16);
+        *d = [p0, p1, p2, p3];
+    }
+    for d in dst_tail {
+        *d = src_px[(x_acc >> 16) as usize];
+        x_acc = x_acc.wrapping_add(x_step_q16);
+    }
+}
+
+/// Row-band helper: 16.16 fixed-point DDA crop + zoom of an arbitrary [`CanvasRect`] `roi` from an
+/// `R8` source (`src_w × src_h`, stride `src_stride`) into output `dst_w × dst_h` over **output**
+/// rows `y_range`, with `copy_from_slice` row-duplication fast path on vertical zoom-in.
+///
+/// Clips `roi` cleanly against `(src_w, src_h)` (no-op if empty). Pure 32-bit integer arithmetic,
+/// zero floats, zero 64-bit division, zero `unsafe`, zero allocation, exact N-core split parity.
+#[allow(clippy::too_many_arguments)]
+pub fn crop_scale_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    roi: CanvasRect,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= dst_h,
+        "y_range end {} exceeds dst_h {}",
+        y_range.end,
+        dst_h
+    );
+    let rx0 = roi.x.min(src_w);
+    let ry0 = roi.y.min(src_h);
+    let rx1 = roi.right().min(src_w);
+    let ry1 = roi.bottom().min(src_h);
+    let crop_w = rx1.saturating_sub(rx0);
+    let crop_h = ry1.saturating_sub(ry0);
+    if crop_w == 0 || crop_h == 0 || dst_w == 0 || dst_h == 0 || y_range.is_empty() {
+        return;
+    }
+    assert!(crop_w <= 65535 && crop_h <= 65535 && dst_w <= 65535 && dst_h <= 65535);
+
+    let (x_init, x_step) = dda_q16_params(crop_w, dst_w);
+    let (y_init, y_step) = dda_q16_params(crop_h, dst_h);
+    let start = y_range.start;
+    let mut prev_sy: Option<usize> = None;
+
+    for dy in y_range {
+        let rel = dy - start;
+        let sy = ry0 + (y_init.wrapping_add((dy as u32).wrapping_mul(y_step)) >> 16) as usize;
+        if prev_sy == Some(sy) && rel > 0 {
+            let (prev_part, cur_part) = dst_band.split_at_mut(rel * dst_stride);
+            let prev_off = (rel - 1) * dst_stride;
+            cur_part[..dst_w].copy_from_slice(&prev_part[prev_off..prev_off + dst_w]);
+        } else {
+            let s_row = &src[sy * src_stride + rx0..];
+            let d_row = &mut dst_band[rel * dst_stride..];
+            crop_scale_r8_row(s_row, crop_w, d_row, dst_w, x_init, x_step);
+            prev_sy = Some(sy);
+        }
+    }
+}
+
+/// Row-band helper: 16.16 fixed-point DDA crop + zoom of an arbitrary [`CanvasRect`] `roi` from an
+/// `RGB565` source (`src_w × src_h`, endian-agnostic for `RGBP` LE & `RGBR` BE) into output
+/// `dst_w × dst_h` over **output** rows `y_range`, with `copy_from_slice` row-duplication fast
+/// path and 2-pixel 32-bit SWAR stores.
+///
+/// Clips `roi` cleanly against `(src_w, src_h)` (no-op if empty). Zero floats, zero 64-bit
+/// division, zero `unsafe`, zero allocation, exact N-core split parity.
+#[allow(clippy::too_many_arguments)]
+pub fn crop_scale_rgb565_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    roi: CanvasRect,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= dst_h,
+        "y_range end {} exceeds dst_h {}",
+        y_range.end,
+        dst_h
+    );
+    let rx0 = roi.x.min(src_w);
+    let ry0 = roi.y.min(src_h);
+    let rx1 = roi.right().min(src_w);
+    let ry1 = roi.bottom().min(src_h);
+    let crop_w = rx1.saturating_sub(rx0);
+    let crop_h = ry1.saturating_sub(ry0);
+    if crop_w == 0 || crop_h == 0 || dst_w == 0 || dst_h == 0 || y_range.is_empty() {
+        return;
+    }
+    let src_roi = &src[ry0 * src_stride + rx0 * 2..];
+    blit_scale_rgb565_band(
+        src_roi, src_stride, crop_w, crop_h, dst_band, dst_stride, dst_w, dst_h, y_range,
+    );
+}
+
+/// Styling options for composite fiducial overlays via [`draw_tag_overlay_rgb565`] and
+/// [`Rgb565Canvas::tag_overlay`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TagOverlayStyle {
+    /// Quad border stroke color and thickness (pixels, `>= 1`).
+    pub quad_color: [u8; 2],
+    pub quad_thickness: usize,
+    /// Optional corner marker disc color and radius (drawn at all 4 corners).
+    pub corner_color: Option<[u8; 2]>,
+    pub corner_radius: usize,
+    /// Optional distinct accent color for corner `0` (orientation indicator).
+    pub corner0_color: Option<[u8; 2]>,
+    /// Optional center reticle crosshair `(arm_len, gap, thickness, color)`.
+    pub crosshair: Option<(usize, usize, usize, [u8; 2])>,
+    /// Label pill badge styling (skipped when `label` is empty).
+    pub badge: PillBadgeStyle,
+}
+
+impl TagOverlayStyle {
+    /// High-contrast default fiducial overlay palette for `order` and text `scale`: bright green
+    /// quad outline, cyan corner-0 orientation disc + white corners, amber center crosshair, and a
+    /// translucent dark pill badge with white text.
+    pub const fn default_for_order(order: Rgb565Order, scale: usize) -> Self {
+        let s = if scale == 0 { 1 } else { scale };
+        let green = order.rgb(32, 232, 96);
+        let cyan = order.rgb(0, 224, 255);
+        let amber = order.rgb(255, 192, 0);
+        let white = order.rgb(255, 255, 255);
+        let dark = order.rgb(12, 16, 24);
+        Self {
+            quad_color: green,
+            quad_thickness: if s > 1 { 3 } else { 2 },
+            corner_color: Some(white),
+            corner_radius: if s > 1 { 4 } else { 3 },
+            corner0_color: Some(cyan),
+            crosshair: Some((6 * s, 2 * s, 1, amber)),
+            badge: PillBadgeStyle::translucent(
+                dark,
+                BlendAlpha::ThreeQuarters,
+                order,
+                Some(green),
+                white,
+                s,
+            ),
+        }
+    }
+}
+
+/// Draws a composite fiducial detection overlay on an `RGB565` framebuffer:
+/// 1. Thick pre-clipped 4-corner quad outline (`draw_quad_outline_rgb565`)
+/// 2. 4 corner marker discs (with optional distinct corner-0 orientation highlight)
+/// 3. Optional center reticle crosshair at the integer quad centroid (`(sum + 2) >> 2`)
+/// 4. Translucent/solid rounded pill badge for `label`, automatically positioned above (or below
+///    if near the top edge) and clamped completely inside `(fb_width, fb_height)`
+///
+/// Pure integer, zero floats, zero 64-bit division, zero `unsafe`, zero allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tag_overlay_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    corners: [(i32, i32); 4],
+    label: &str,
+    style: TagOverlayStyle,
+) {
+    if fb_width == 0 || fb_height == 0 {
+        return;
+    }
+
+    // 1. Quad outline.
+    draw_quad_outline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        corners,
+        style.quad_thickness,
+        style.quad_color,
+    );
+
+    // 2. Corner marker discs (with optional orientation accent on corner 0).
+    for (i, &(x, y)) in corners.iter().enumerate() {
+        let col = if i == 0 {
+            style.corner0_color.or(style.corner_color)
+        } else {
+            style.corner_color
+        };
+        if let Some(c) = col {
+            draw_filled_disc_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                x,
+                y,
+                style.corner_radius,
+                c,
+            );
+        }
+    }
+
+    // 3. Centroid and optional center crosshair.
+    let cx64 =
+        (corners[0].0 as i64 + corners[1].0 as i64 + corners[2].0 as i64 + corners[3].0 as i64 + 2)
+            >> 2;
+    let cy64 =
+        (corners[0].1 as i64 + corners[1].1 as i64 + corners[2].1 as i64 + corners[3].1 as i64 + 2)
+            >> 2;
+    let cx = cx64.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let cy = cy64.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+
+    if let Some((arm_len, gap, thickness, color)) = style.crosshair {
+        draw_crosshair_rgb565(
+            dst, stride, fb_width, fb_height, cx, cy, arm_len, gap, thickness, true, color,
+        );
+    }
+
+    // 4. Smartly clamped label pill badge (above quad if room, else below, clamped inside canvas).
+    if !label.is_empty() && style.badge.scale > 0 {
+        let (tw, th) = measure_text_px(label, style.badge.scale);
+        let pill_w = tw.saturating_add(style.badge.pad_x.saturating_mul(2));
+        let pill_h = th.saturating_add(style.badge.pad_y.saturating_mul(2));
+        if pill_w > 0 && pill_h > 0 {
+            let mut min_y = corners[0].1 as i64;
+            let mut max_y = corners[0].1 as i64;
+            for &(_, y) in &corners[1..] {
+                let y64 = y as i64;
+                if y64 < min_y {
+                    min_y = y64;
+                }
+                if y64 > max_y {
+                    max_y = y64;
+                }
+            }
+            let max_bx = fb_width.saturating_sub(pill_w) as i64;
+            let max_by = fb_height.saturating_sub(pill_h) as i64;
+            let bx = (cx64 - (pill_w as i64) / 2).clamp(0, max_bx) as usize;
+            let above_y = min_y - pill_h as i64 - 4;
+            let by_raw = if above_y >= 0 { above_y } else { max_y + 4 };
+            let by = by_raw.clamp(0, max_by) as usize;
+            draw_pill_badge_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                bx,
+                by,
+                pill_w,
+                pill_h,
+                label,
+                style.badge,
+            );
+        }
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -5982,6 +6463,62 @@ impl<'a> Rgb565Canvas<'a> {
             thickness,
             center_dot,
             color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn tag_overlay(&mut self, corners: [(i32, i32); 4], label: &str, style: TagOverlayStyle) {
+        draw_tag_overlay_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            corners,
+            label,
+            style,
+        );
+    }
+
+    #[inline(always)]
+    pub fn threshold_r8(
+        &mut self,
+        src: &[u8],
+        src_stride: usize,
+        threshold: u8,
+        mode: ThresholdMode,
+    ) {
+        r8_threshold_to_rgb565_band(
+            src,
+            src_stride,
+            self.buf,
+            self.stride,
+            self.width,
+            threshold,
+            mode,
+            0..self.height,
+        );
+    }
+
+    #[inline(always)]
+    pub fn crop_scale_rgb565(
+        &mut self,
+        src: &[u8],
+        src_stride: usize,
+        src_w: usize,
+        src_h: usize,
+        roi: CanvasRect,
+    ) {
+        crop_scale_rgb565_band(
+            src,
+            src_stride,
+            src_w,
+            src_h,
+            roi,
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            0..self.height,
         );
     }
 }
@@ -8484,6 +9021,259 @@ mod tests {
             rgb565_be_to_r8_band(&src, src_s, &mut b_be, dst_s, rw, 0..rh);
             assert_eq!(a_le, b_le);
             assert_eq!(a_be, b_be);
+        }
+    }
+
+    #[test]
+    fn r8_threshold_crop_scale_and_tag_overlay_match_oracles_and_split_bands() {
+        // 1. r8_threshold_to_rgb565_band: Binary & Overlay (LE + BE, all BlendAlpha) + split bands.
+        for &(w, h) in &[(0usize, 3usize), (1, 1), (3, 5), (7, 5), (19, 11)] {
+            let src_s = w + 3;
+            let dst_s = w * 2 + 6;
+            let src: std::vec::Vec<u8> = (0..src_s * h)
+                .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+                .collect();
+            let base_fb: std::vec::Vec<u8> = (0..dst_s * h)
+                .map(|i| ((i * 29 + 5) & 0xFF) as u8)
+                .collect();
+            let thr = 120u8;
+
+            // Binary mode oracle.
+            let fg = rgb565_le(0, 255, 128);
+            let bg = rgb565_le(16, 16, 24);
+            let mut want_bin = base_fb.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    let px = if src[y * src_s + x] >= thr { fg } else { bg };
+                    want_bin[y * dst_s + x * 2] = px[0];
+                    want_bin[y * dst_s + x * 2 + 1] = px[1];
+                }
+            }
+            let mut got_bin = base_fb.clone();
+            r8_threshold_to_rgb565_band(
+                &src,
+                src_s,
+                &mut got_bin,
+                dst_s,
+                w,
+                thr,
+                ThresholdMode::Binary { fg, bg },
+                0..h,
+            );
+            assert_eq!(got_bin, want_bin, "binary threshold {w}x{h}");
+
+            // Overlay mode oracle across LE/BE and all alphas.
+            for order in [Rgb565Order::Le, Rgb565Order::Be] {
+                let ov_col = order.rgb(255, 64, 0);
+                for alpha in [
+                    BlendAlpha::Quarter,
+                    BlendAlpha::Half,
+                    BlendAlpha::ThreeQuarters,
+                ] {
+                    let mut want_ov = base_fb.clone();
+                    for y in 0..h {
+                        for x in 0..w {
+                            if src[y * src_s + x] >= thr {
+                                match order {
+                                    Rgb565Order::Le => blend_rect_rgb565_le(
+                                        &mut want_ov,
+                                        dst_s,
+                                        w,
+                                        h,
+                                        x,
+                                        y,
+                                        1,
+                                        1,
+                                        ov_col,
+                                        alpha,
+                                    ),
+                                    Rgb565Order::Be => blend_rect_rgb565_be(
+                                        &mut want_ov,
+                                        dst_s,
+                                        w,
+                                        h,
+                                        x,
+                                        y,
+                                        1,
+                                        1,
+                                        ov_col,
+                                        alpha,
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                    let mut got_ov = base_fb.clone();
+                    let mode = ThresholdMode::Overlay {
+                        color: ov_col,
+                        alpha,
+                        order,
+                    };
+                    r8_threshold_to_rgb565_band(
+                        &src,
+                        src_s,
+                        &mut got_ov,
+                        dst_s,
+                        w,
+                        thr,
+                        mode,
+                        0..h,
+                    );
+                    assert_eq!(got_ov, want_ov, "overlay {w}x{h} {order:?} {alpha:?}");
+
+                    if h >= 3 {
+                        let s1 = 1usize;
+                        let s2 = h / 2 + 1;
+                        let mut sp = base_fb.clone();
+                        let (b0, rest) = sp.split_at_mut(s1 * dst_s);
+                        let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_s);
+                        r8_threshold_to_rgb565_band(&src, src_s, b0, dst_s, w, thr, mode, 0..s1);
+                        r8_threshold_to_rgb565_band(&src, src_s, b1, dst_s, w, thr, mode, s1..s2);
+                        r8_threshold_to_rgb565_band(&src, src_s, b2, dst_s, w, thr, mode, s2..h);
+                        assert_eq!(sp, want_ov);
+                    }
+                }
+            }
+        }
+
+        // 2. crop_scale_r8_band & crop_scale_rgb565_band: DDA oracle, ROI clipping, zoom-in &
+        // zoom-out, and 3-way split band parity.
+        let sw = 33usize;
+        let sh = 25usize;
+        let r8_ss = sw + 5;
+        let rgb_ss = sw * 2 + 6;
+        let r8_src: std::vec::Vec<u8> = (0..r8_ss * sh)
+            .map(|i| ((i * 43 + 7) & 0xFF) as u8)
+            .collect();
+        let rgb_src: std::vec::Vec<u8> = (0..rgb_ss * sh)
+            .map(|i| ((i * 31 + 19) & 0xFF) as u8)
+            .collect();
+
+        for &(roi, dw, dh) in &[
+            (CanvasRect::new(5, 3, 17, 13), 29usize, 21usize), // zoom-in odd ROI
+            (CanvasRect::new(2, 4, 29, 19), 11, 7),            // zoom-out
+            (CanvasRect::new(25, 18, 20, 20), 16, 12),         // ROI clipped at bottom-right edge
+        ] {
+            let rx0 = roi.x.min(sw);
+            let ry0 = roi.y.min(sh);
+            let cw = roi.right().min(sw) - rx0;
+            let ch = roi.bottom().min(sh) - ry0;
+            let (xi, xs) = dda_q16_params(cw, dw);
+            let (yi, ys) = dda_q16_params(ch, dh);
+
+            let r8_ds = dw + 3;
+            let rgb_ds = dw * 2 + 4;
+            let mut want_r8 = vec![0xAAu8; r8_ds * dh];
+            let mut want_rgb = vec![0xBBu8; rgb_ds * dh];
+            for dy in 0..dh {
+                let sy = ry0 + ((yi + dy as u32 * ys) >> 16) as usize;
+                for dx in 0..dw {
+                    let sx = rx0 + ((xi + dx as u32 * xs) >> 16) as usize;
+                    want_r8[dy * r8_ds + dx] = r8_src[sy * r8_ss + sx];
+                    let so = sy * rgb_ss + sx * 2;
+                    let do_ = dy * rgb_ds + dx * 2;
+                    want_rgb[do_] = rgb_src[so];
+                    want_rgb[do_ + 1] = rgb_src[so + 1];
+                }
+            }
+
+            let mut got_r8 = vec![0xAAu8; r8_ds * dh];
+            let mut got_rgb = vec![0xBBu8; rgb_ds * dh];
+            crop_scale_r8_band(
+                &r8_src,
+                r8_ss,
+                sw,
+                sh,
+                roi,
+                &mut got_r8,
+                r8_ds,
+                dw,
+                dh,
+                0..dh,
+            );
+            crop_scale_rgb565_band(
+                &rgb_src,
+                rgb_ss,
+                sw,
+                sh,
+                roi,
+                &mut got_rgb,
+                rgb_ds,
+                dw,
+                dh,
+                0..dh,
+            );
+            assert_eq!(got_r8, want_r8);
+            assert_eq!(got_rgb, want_rgb);
+
+            // 3-way split parity.
+            let s1 = 2usize;
+            let s2 = dh / 2 + 1;
+            let mut sp_r8 = vec![0xAAu8; r8_ds * dh];
+            let mut sp_rgb = vec![0xBBu8; rgb_ds * dh];
+            {
+                let (b0, r) = sp_r8.split_at_mut(s1 * r8_ds);
+                let (b1, b2) = r.split_at_mut((s2 - s1) * r8_ds);
+                crop_scale_r8_band(&r8_src, r8_ss, sw, sh, roi, b0, r8_ds, dw, dh, 0..s1);
+                crop_scale_r8_band(&r8_src, r8_ss, sw, sh, roi, b1, r8_ds, dw, dh, s1..s2);
+                crop_scale_r8_band(&r8_src, r8_ss, sw, sh, roi, b2, r8_ds, dw, dh, s2..dh);
+            }
+            {
+                let (b0, r) = sp_rgb.split_at_mut(s1 * rgb_ds);
+                let (b1, b2) = r.split_at_mut((s2 - s1) * rgb_ds);
+                crop_scale_rgb565_band(&rgb_src, rgb_ss, sw, sh, roi, b0, rgb_ds, dw, dh, 0..s1);
+                crop_scale_rgb565_band(&rgb_src, rgb_ss, sw, sh, roi, b1, rgb_ds, dw, dh, s1..s2);
+                crop_scale_rgb565_band(&rgb_src, rgb_ss, sw, sh, roi, b2, rgb_ds, dw, dh, s2..dh);
+            }
+            assert_eq!(sp_r8, want_r8);
+            assert_eq!(sp_rgb, want_rgb);
+        }
+
+        // 3. draw_tag_overlay_rgb565 & Rgb565Canvas::tag_overlay (interior + top-edge flip +
+        // off-screen corner clipping).
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let fw = 128usize;
+            let fh = 96usize;
+            let fs = fw * 2 + 4;
+            let bg = order.rgb(24, 32, 48);
+            let style = TagOverlayStyle::default_for_order(order, 1);
+
+            let mut fb1 = vec![0u8; fs * fh];
+            let mut fb2 = vec![0u8; fs * fh];
+            fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, bg);
+            fill_rect_rgb565(&mut fb2, fs, fw, fh, 0, 0, fw, fh, bg);
+
+            // Centered tag + top-right clipped tag (forces badge flip below quad & right-edge X clamping).
+            let q_center = [(40, 34), (84, 30), (88, 70), (36, 74)];
+            let q_top = [(102, 2), (130, 0), (132, 20), (104, 22)];
+            draw_tag_overlay_rgb565(&mut fb1, fs, fw, fh, q_center, "ID:42", style);
+            draw_tag_overlay_rgb565(&mut fb1, fs, fw, fh, q_top, "EDGE", style);
+
+            {
+                let mut c = Rgb565Canvas::new(&mut fb2, fs, fw, fh, order);
+                c.tag_overlay(q_center, "ID:42", style);
+                c.tag_overlay(q_top, "EDGE", style);
+            }
+            assert_eq!(fb1, fb2, "tag_overlay Canvas parity failed for {order:?}");
+
+            // Confirm corner 0 accent, quad green, and crosshair amber were all rendered.
+            let c0_off = 34 * fs + 40 * 2;
+            assert_eq!([fb1[c0_off], fb1[c0_off + 1]], style.corner0_color.unwrap());
+            let mut seen_green = false;
+            let mut seen_amber = false;
+            let amber = style.crosshair.unwrap().3;
+            for y in 0..fh {
+                for x in 0..fw {
+                    let px = [fb1[y * fs + x * 2], fb1[y * fs + x * 2 + 1]];
+                    if px == style.quad_color {
+                        seen_green = true;
+                    }
+                    if px == amber {
+                        seen_amber = true;
+                    }
+                }
+            }
+            assert!(seen_green && seen_amber);
         }
     }
 }
