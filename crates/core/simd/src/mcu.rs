@@ -4102,6 +4102,414 @@ pub fn draw_tag_overlay_rgb565(
     }
 }
 
+/// Pure-integer scanline triangle fill (SWAR horizontal spans, pre-clipped to
+/// `[0..fb_width, 0..fb_height]`, zero floats, zero 64-bit division, zero `unsafe`).
+#[allow(clippy::too_many_arguments)]
+fn fill_triangle_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    p0: (i64, i64),
+    p1: (i64, i64),
+    p2: (i64, i64),
+    color: [u8; 2],
+) {
+    if fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    let mut v = [p0, p1, p2];
+    if v[1].1 < v[0].1 {
+        v.swap(0, 1);
+    }
+    if v[2].1 < v[1].1 {
+        v.swap(1, 2);
+    }
+    if v[1].1 < v[0].1 {
+        v.swap(0, 1);
+    }
+    let (v0, v1, v2) = (v[0], v[1], v[2]);
+    let w_max = fb_width as i64 - 1;
+    let h_max = fb_height as i64 - 1;
+    if v2.1 < 0 || v0.1 > h_max {
+        return;
+    }
+
+    let draw_scan = |dst: &mut [u8], y: i64, xa: i64, xb: i64| {
+        if y < 0 || y > h_max {
+            return;
+        }
+        let lo = xa.min(xb).max(0);
+        let hi = xa.max(xb).min(w_max);
+        if lo <= hi {
+            let x0 = lo as usize;
+            let row_off = (y as usize) * stride;
+            fill_span_rgb565(
+                &mut dst[row_off + x0 * 2..row_off + (hi as usize + 1) * 2],
+                color,
+                (x0 & 1) != 0,
+            );
+        }
+    };
+
+    let dy_total = v2.1 - v0.1;
+    if dy_total == 0 {
+        let min_x = v0.0.min(v1.0).min(v2.0);
+        let max_x = v0.0.max(v1.0).max(v2.0);
+        draw_scan(dst, v0.1, min_x, max_x);
+        return;
+    }
+
+    let y_start = v0.1.max(0);
+    let y_end = v2.1.min(h_max);
+    let dy_top = v1.1 - v0.1;
+    let dy_bot = v2.1 - v1.1;
+
+    for y in y_start..=y_end {
+        let x_long = v0.0 + mul_div_i64_32bit(v2.0 - v0.0, y - v0.1, dy_total);
+        let x_short = if y < v1.1 && dy_top > 0 {
+            v0.0 + mul_div_i64_32bit(v1.0 - v0.0, y - v0.1, dy_top)
+        } else if dy_bot > 0 {
+            v1.0 + mul_div_i64_32bit(v2.0 - v1.0, y - v1.1, dy_bot)
+        } else {
+            v1.0
+        };
+        draw_scan(dst, y, x_long, x_short);
+    }
+}
+
+/// Draws a pre-clipped pure-integer arrow from signed `(x0, y0)` to `(x1, y1)` with shaft stroke
+/// `thickness` (`>= 1`) and a filled triangular arrowhead of length `head_len` pixels.
+///
+/// Uses division-free [`isqrt_u64_nodiv`] and 32-bit [`mul_div_i64_32bit`] for direction vectors
+/// and scanline arrowhead rasterization — zero floats, zero 64-bit division, zero `unsafe`, zero
+/// allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_arrow_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: usize,
+    head_len: usize,
+    color: [u8; 2],
+) {
+    if thickness == 0 || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    let dx = x1 as i64 - x0 as i64;
+    let dy = y1 as i64 - y0 as i64;
+    let ax = dx.unsigned_abs();
+    let ay = dy.unsigned_abs();
+    let len = isqrt_u64_nodiv(ax.saturating_mul(ax).saturating_add(ay.saturating_mul(ay)));
+    if len == 0 || head_len == 0 {
+        draw_thick_line_rgb565(
+            dst, stride, fb_width, fb_height, x0, y0, x1, y1, thickness, color,
+        );
+        return;
+    }
+
+    let len64 = len as i64;
+    let hl = (head_len as u32).min(len) as i64;
+    // Half-width of arrowhead base (~0.5 * head_len, at least half shaft thickness + 1).
+    let min_hw = ((thickness / 2) + 1) as i64;
+    let hw = ((hl + 1) / 2).max(min_hw);
+
+    let bx = x1 as i64 - mul_div_i64_32bit(dx, hl, len64);
+    let by = y1 as i64 - mul_div_i64_32bit(dy, hl, len64);
+    let px = mul_div_i64_32bit(-dy, hw, len64);
+    let py = mul_div_i64_32bit(dx, hw, len64);
+
+    let tip = (x1 as i64, y1 as i64);
+    let left = (bx + px, by + py);
+    let right = (bx - px, by - py);
+
+    // Shaft stops at arrowhead base so thick strokes never protrude past the tip.
+    let bx_i32 = bx.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let by_i32 = by.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    if len > hl as u32 {
+        draw_thick_line_rgb565(
+            dst, stride, fb_width, fb_height, x0, y0, bx_i32, by_i32, thickness, color,
+        );
+    }
+
+    // Filled triangular arrowhead + crisp barb edges so tip pixels never drop.
+    fill_triangle_rgb565(dst, stride, fb_width, fb_height, tip, left, right, color);
+    let lx = left.0.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let ly = left.1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let rx = right.0.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let ry = right.1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    draw_line_rgb565(dst, stride, fb_width, fb_height, x1, y1, lx, ly, color);
+    draw_line_rgb565(dst, stride, fb_width, fb_height, x1, y1, rx, ry, color);
+}
+
+/// Styling options for 6-DOF projected coordinate triad overlays via [`draw_axes_2d_rgb565`] and
+/// [`Rgb565Canvas::axes_2d`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Axes2dStyle {
+    pub x_color: [u8; 2],
+    pub y_color: [u8; 2],
+    pub z_color: [u8; 2],
+    /// Optional origin pivot disc color.
+    pub origin_color: Option<[u8; 2]>,
+    /// Axis shaft thickness (`>= 1`).
+    pub thickness: usize,
+    /// Arrowhead length in pixels (`0` for plain lines).
+    pub head_len: usize,
+    /// Draws `"X"`, `"Y"`, `"Z"` glyphs beside each on-screen axis tip when `true`.
+    pub show_labels: bool,
+    /// Integer scale for `"X"`, `"Y"`, `"Z"` labels (`1` = 8×8).
+    pub label_scale: usize,
+}
+
+impl Axes2dStyle {
+    /// Standard RGB triad palette (`+X` red, `+Y` green, `+Z` blue, white origin dot) for `order`
+    /// and label `scale`.
+    pub const fn default_for_order(order: Rgb565Order, scale: usize) -> Self {
+        let s = if scale == 0 { 1 } else { scale };
+        Self {
+            x_color: order.rgb(255, 64, 64),
+            y_color: order.rgb(48, 240, 96),
+            z_color: order.rgb(64, 160, 255),
+            origin_color: Some(order.rgb(255, 255, 255)),
+            thickness: if s > 1 { 3 } else { 2 },
+            head_len: 6 * s,
+            show_labels: true,
+            label_scale: s,
+        }
+    }
+}
+
+/// Draws a projected 2D RGB coordinate triad (`+X`, `+Y`, `+Z` arrows + optional origin dot and
+/// `"X"`/`"Y"`/`"Z"` tip labels) for 6-DOF fiducial/pose visualization, cleanly clipped to
+/// `(fb_width, fb_height)`. Pure integer, zero floats, zero 64-bit division, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_axes_2d_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    origin: (i32, i32),
+    x_tip: (i32, i32),
+    y_tip: (i32, i32),
+    z_tip: (i32, i32),
+    style: Axes2dStyle,
+) {
+    if fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    let axes = [
+        (x_tip, style.x_color, "X"),
+        (y_tip, style.y_color, "Y"),
+        (z_tip, style.z_color, "Z"),
+    ];
+    for &(tip, color, _) in &axes {
+        draw_arrow_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            origin.0,
+            origin.1,
+            tip.0,
+            tip.1,
+            style.thickness,
+            style.head_len,
+            color,
+        );
+    }
+    if let Some(oc) = style.origin_color {
+        let r = (style.thickness / 2) + 1;
+        draw_filled_disc_rgb565(dst, stride, fb_width, fb_height, origin.0, origin.1, r, oc);
+    }
+    if style.show_labels && style.label_scale > 0 {
+        let cell = 8usize.saturating_mul(style.label_scale) as i64;
+        let max_lx = fb_width.saturating_sub(cell as usize) as i64;
+        let max_ly = fb_height.saturating_sub(cell as usize) as i64;
+        for &(tip, color, tag) in &axes {
+            if tip.0 < 0 || tip.1 < 0 || tip.0 >= fb_width as i32 || tip.1 >= fb_height as i32 {
+                continue;
+            }
+            let off_x = if tip.0 >= origin.0 { 3i64 } else { -(cell + 3) };
+            let off_y = if tip.1 >= origin.1 { 3i64 } else { -(cell + 3) };
+            let lx = (tip.0 as i64 + off_x).clamp(0, max_lx) as usize;
+            let ly = (tip.1 as i64 + off_y).clamp(0, max_ly) as usize;
+            draw_text_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                lx,
+                ly,
+                tag,
+                style.label_scale,
+                color,
+                None,
+            );
+        }
+    }
+}
+
+/// 32-bit SWAR `RGB888` (`[R, G, B]` packed) → full-range BT.601 `R8` luma
+/// (`(77 * R + 150 * G + 29 * B + 128) >> 8`), 4 output pixels per 32-bit store, zero floats,
+/// zero `unsafe`.
+pub fn rgb888_to_r8_row(src: &[u8], dst: &mut [u8], width: usize) {
+    let src = &src[..width * 3];
+    let dst = &mut dst[..width];
+
+    let (src_quads, src_tail) = src.as_chunks::<12>();
+    let (dst_quads, dst_tail) = dst.as_chunks_mut::<4>();
+
+    for (d, s) in dst_quads.iter_mut().zip(src_quads) {
+        let r01 = (s[0] as u32) | ((s[3] as u32) << 16);
+        let g01 = (s[1] as u32) | ((s[4] as u32) << 16);
+        let b01 = (s[2] as u32) | ((s[5] as u32) << 16);
+        let y01 = r01
+            .wrapping_mul(77)
+            .wrapping_add(g01.wrapping_mul(150))
+            .wrapping_add(b01.wrapping_mul(29))
+            .wrapping_add(0x0080_0080);
+
+        let r23 = (s[6] as u32) | ((s[9] as u32) << 16);
+        let g23 = (s[7] as u32) | ((s[10] as u32) << 16);
+        let b23 = (s[8] as u32) | ((s[11] as u32) << 16);
+        let y23 = r23
+            .wrapping_mul(77)
+            .wrapping_add(g23.wrapping_mul(150))
+            .wrapping_add(b23.wrapping_mul(29))
+            .wrapping_add(0x0080_0080);
+
+        *d = [
+            (y01 >> 8) as u8,
+            (y01 >> 24) as u8,
+            (y23 >> 8) as u8,
+            (y23 >> 24) as u8,
+        ];
+    }
+
+    for (d, s) in dst_tail.iter_mut().zip(src_tail.as_chunks::<3>().0) {
+        let y = (s[0] as u32 * 77 + s[1] as u32 * 150 + s[2] as u32 * 29 + 128) >> 8;
+        *d = y as u8;
+    }
+}
+
+/// Row-band helper: 32-bit SWAR `RGB888` → full-range BT.601 `R8` luma over rows `y_range`, exact
+/// N-core split parity. `dst_band` covers only rows `y_range`.
+pub fn rgb888_to_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgb888_to_r8_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+fn rgb565_to_rgb888_row_impl<const BIG_ENDIAN: bool>(src: &[u8], dst: &mut [u8], width: usize) {
+    let src = &src[..width * 2];
+    let dst = &mut dst[..width * 3];
+
+    let (src_pairs, src_tail) = src.as_chunks::<4>();
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<6>();
+
+    for (d, s) in dst_pairs.iter_mut().zip(src_pairs) {
+        let raw = u32::from_le_bytes(*s);
+        let w = if BIG_ENDIAN { swap_u16_pair(raw) } else { raw };
+        let r_hi = (w >> 8) & 0x00F8_00F8;
+        let r = r_hi | (r_hi >> 5);
+        let g_hi = (w >> 3) & 0x00FC_00FC;
+        let g = g_hi | (g_hi >> 6);
+        let b_hi = (w << 3) & 0x00F8_00F8;
+        let b = b_hi | (b_hi >> 5);
+        *d = [
+            r as u8,
+            g as u8,
+            b as u8,
+            (r >> 16) as u8,
+            (g >> 16) as u8,
+            (b >> 16) as u8,
+        ];
+    }
+
+    if dst_tail.len() >= 3 {
+        let px = if BIG_ENDIAN {
+            u16::from_be_bytes([src_tail[0], src_tail[1]])
+        } else {
+            u16::from_le_bytes([src_tail[0], src_tail[1]])
+        };
+        let r5 = ((px >> 11) & 0x1F) as u8;
+        let g6 = ((px >> 5) & 0x3F) as u8;
+        let b5 = (px & 0x1F) as u8;
+        dst_tail[0] = (r5 << 3) | (r5 >> 2);
+        dst_tail[1] = (g6 << 2) | (g6 >> 4);
+        dst_tail[2] = (b5 << 3) | (b5 >> 2);
+    }
+}
+
+/// 32-bit SWAR little-endian `RGB565` (`FourCc::RGBP`) → `RGB888` (`[R, G, B]`), 2 pixels per
+/// `u32` load with exact bit-replicated 5→8 / 6→8 channel expansion (`0 → 0`, `max → 255`), zero
+/// `unsafe`.
+pub fn rgb565_le_to_rgb888_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgb565_to_rgb888_row_impl::<false>(src, dst, width);
+}
+
+/// 32-bit SWAR big-endian `RGB565` (`FourCc::RGBR`, SPI LCD order) → `RGB888` (`[R, G, B]`), 2
+/// pixels per `u32` load with exact bit-replicated 5→8 / 6→8 expansion, zero `unsafe`.
+pub fn rgb565_be_to_rgb888_row(src: &[u8], dst: &mut [u8], width: usize) {
+    rgb565_to_rgb888_row_impl::<true>(src, dst, width);
+}
+
+/// Row-band helper: little-endian `RGB565` → `RGB888` over rows `y_range`, exact N-core split
+/// parity.
+pub fn rgb565_le_to_rgb888_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgb565_le_to_rgb888_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: big-endian `RGB565` → `RGB888` over rows `y_range`, exact N-core split parity.
+pub fn rgb565_be_to_rgb888_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        rgb565_be_to_rgb888_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     y_row: &[u8],
     uv_row: &[u8],
@@ -6519,6 +6927,55 @@ impl<'a> Rgb565Canvas<'a> {
             self.width,
             self.height,
             0..self.height,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn arrow(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: usize,
+        head_len: usize,
+        color: [u8; 2],
+    ) {
+        draw_arrow_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x0,
+            y0,
+            x1,
+            y1,
+            thickness,
+            head_len,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn axes_2d(
+        &mut self,
+        origin: (i32, i32),
+        x_tip: (i32, i32),
+        y_tip: (i32, i32),
+        z_tip: (i32, i32),
+        style: Axes2dStyle,
+    ) {
+        draw_axes_2d_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            origin,
+            x_tip,
+            y_tip,
+            z_tip,
+            style,
         );
     }
 }
@@ -9275,5 +9732,119 @@ mod tests {
             }
             assert!(seen_green && seen_amber);
         }
+    }
+
+    #[test]
+    fn arrow_axes_2d_rgb888_to_r8_and_rgb565_to_rgb888_match_oracles() {
+        // 1. draw_arrow_rgb565 & draw_axes_2d_rgb565 + Rgb565Canvas parity + off-screen clip.
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let fw = 128usize;
+            let fh = 96usize;
+            let fs = fw * 2 + 4;
+            let bg = order.rgb(16, 20, 28);
+            let style = Axes2dStyle::default_for_order(order, 1);
+
+            let mut fb1 = vec![0u8; fs * fh];
+            let mut fb2 = vec![0u8; fs * fh];
+            fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, bg);
+            fill_rect_rgb565(&mut fb2, fs, fw, fh, 0, 0, fw, fh, bg);
+
+            let origin = (64, 52);
+            let x_tip = (100, 48);
+            let y_tip = (58, 16);
+            let z_tip = (38, 72);
+            draw_axes_2d_rgb565(&mut fb1, fs, fw, fh, origin, x_tip, y_tip, z_tip, style);
+            // Edge-clipped & degenerate zero-length arrow safety.
+            draw_arrow_rgb565(&mut fb1, fs, fw, fh, -10, -10, 20, 12, 2, 6, style.x_color);
+            draw_arrow_rgb565(&mut fb1, fs, fw, fh, 10, 10, 10, 10, 2, 6, style.y_color);
+
+            {
+                let mut c = Rgb565Canvas::new(&mut fb2, fs, fw, fh, order);
+                c.axes_2d(origin, x_tip, y_tip, z_tip, style);
+                c.arrow(-10, -10, 20, 12, 2, 6, style.x_color);
+                c.arrow(10, 10, 10, 10, 2, 6, style.y_color);
+            }
+            assert_eq!(fb1, fb2, "axes_2d Canvas parity failed for {order:?}");
+
+            // Confirm X/Y/Z colors and origin pivot pixel are all rendered.
+            let get = |x: usize, y: usize| [fb1[y * fs + x * 2], fb1[y * fs + x * 2 + 1]];
+            assert_eq!(get(64, 52), style.origin_color.unwrap());
+            assert_eq!(get(100, 48), style.x_color);
+            assert_eq!(get(58, 16), style.y_color);
+            assert_eq!(get(38, 72), style.z_color);
+        }
+
+        // 2. rgb888_to_r8_band: exact BT.601 full-range oracle across odd widths & split bands.
+        for &(w, h) in &[(0usize, 3usize), (1, 1), (3, 5), (7, 5), (19, 11)] {
+            let src_s = w * 3 + 5;
+            let dst_s = w + 3;
+            let src: std::vec::Vec<u8> = (0..src_s * h)
+                .map(|i| ((i * 47 + 13) & 0xFF) as u8)
+                .collect();
+            let mut want = vec![0xAAu8; dst_s * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let o = y * src_s + x * 3;
+                    want[y * dst_s + x] = ((src[o] as u32 * 77
+                        + src[o + 1] as u32 * 150
+                        + src[o + 2] as u32 * 29
+                        + 128)
+                        >> 8) as u8;
+                }
+            }
+            let mut got = vec![0xAAu8; dst_s * h];
+            rgb888_to_r8_band(&src, src_s, &mut got, dst_s, w, 0..h);
+            assert_eq!(got, want, "rgb888_to_r8 {w}x{h}");
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = h / 2 + 1;
+                let mut sp = vec![0xAAu8; dst_s * h];
+                let (b0, r) = sp.split_at_mut(s1 * dst_s);
+                let (b1, b2) = r.split_at_mut((s2 - s1) * dst_s);
+                rgb888_to_r8_band(&src, src_s, b0, dst_s, w, 0..s1);
+                rgb888_to_r8_band(&src, src_s, b1, dst_s, w, s1..s2);
+                rgb888_to_r8_band(&src, src_s, b2, dst_s, w, s2..h);
+                assert_eq!(sp, want);
+            }
+        }
+
+        // 3. Exhaustive 65,536-code check of rgb565_{le,be}_to_rgb888_row + exact round-trip back
+        // to RGB565 + odd-width band check!
+        let mut all_le = vec![0u8; 65536 * 2];
+        let mut all_be = vec![0u8; 65536 * 2];
+        let mut want_888 = vec![0u8; 65536 * 3];
+        for code in 0..65536usize {
+            let px = code as u16;
+            let le = px.to_le_bytes();
+            let be = px.to_be_bytes();
+            all_le[code * 2] = le[0];
+            all_le[code * 2 + 1] = le[1];
+            all_be[code * 2] = be[0];
+            all_be[code * 2 + 1] = be[1];
+            let r5 = ((px >> 11) & 0x1F) as u8;
+            let g6 = ((px >> 5) & 0x3F) as u8;
+            let b5 = (px & 0x1F) as u8;
+            want_888[code * 3] = (r5 << 3) | (r5 >> 2);
+            want_888[code * 3 + 1] = (g6 << 2) | (g6 >> 4);
+            want_888[code * 3 + 2] = (b5 << 3) | (b5 >> 2);
+        }
+        let mut got_le = vec![0u8; 65536 * 3];
+        let mut got_be = vec![0u8; 65536 * 3];
+        rgb565_le_to_rgb888_row(&all_le, &mut got_le, 65536);
+        rgb565_be_to_rgb888_row(&all_be, &mut got_be, 65536);
+        assert_eq!(got_le, want_888);
+        assert_eq!(got_be, want_888);
+
+        // Lossless round-trip RGB565 -> RGB888 -> RGB565 across all 65,536 codes!
+        let mut rt_le = vec![0u8; 65536 * 2];
+        rgb888_to_rgb565_le_row(&got_le, &mut rt_le, 65536);
+        assert_eq!(rt_le, all_le);
+
+        // Odd width (17x5) band check.
+        let (ow, oh) = (17usize, 5usize);
+        let mut b_out = vec![0u8; ow * 3 * oh];
+        rgb565_le_to_rgb888_band(&all_le, ow * 2, &mut b_out, ow * 3, ow, 0..oh);
+        assert_eq!(&b_out[..ow * 3 * oh], &want_888[..ow * 3 * oh]);
     }
 }
