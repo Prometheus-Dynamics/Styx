@@ -34,6 +34,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 pub mod h264;
 pub mod isp;
 pub mod jpeg;
+pub mod mcu;
 pub mod scalar;
 
 pub use scalar::{ColorLayout, YuvMatrix};
