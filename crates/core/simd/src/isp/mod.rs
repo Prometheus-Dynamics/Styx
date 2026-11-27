@@ -18,8 +18,10 @@ pub mod poly;
 pub mod scalar;
 
 pub use bayer8::{
-    bayer8_quad_luma_row, bayer8_quad_rgb565_be_row, bayer8_quad_rgb565_le_row,
-    raw10_quad_luma_u8_row, raw10_quad_rgb565_be_row, raw10_quad_rgb565_le_row,
+    bayer8_quad_luma_band, bayer8_quad_luma_row, bayer8_quad_rgb565_be_band,
+    bayer8_quad_rgb565_be_row, bayer8_quad_rgb565_le_band, bayer8_quad_rgb565_le_row,
+    box2_downscale_band, raw10_quad_luma_band, raw10_quad_luma_u8_row, raw10_quad_rgb565_be_band,
+    raw10_quad_rgb565_be_row, raw10_quad_rgb565_le_band, raw10_quad_rgb565_le_row,
     unpack_raw10_u8_row,
 };
 

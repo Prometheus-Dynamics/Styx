@@ -5,6 +5,8 @@
 //! 32-bit RV32 / Xtensa boards) feeding Eidos `R8` detectors and `RGB565` (`FourCc::RGBP` LE /
 //! `FourCc::RGBR` BE) LCD previews directly from raw Bayer rows with zero intermediate framebuffers.
 
+use core::ops::Range;
+
 use styx_format::CfaOrder;
 
 /// Averages one 32-bit little-endian word from `top` (`[a0, a1, a2, a3]`) and `bottom`
@@ -378,6 +380,144 @@ pub fn raw10_quad_rgb565_be_row(
     }
 }
 
+/// Row-band helper: 2×2 box downscale (`R8` → half-res `R8`) over output rows `y_range`.
+///
+/// `src` is the full read-only input frame (indexed by absolute source rows `2 * y` and `2 * y + 1`
+/// with stride `src_stride`), while `dst_band` is the caller's exclusive mutable slice covering
+/// only rows `y_range` (length at least `y_range.len() * dst_stride`, row `y` written at
+/// `(y - y_range.start) * dst_stride`). This lets an N-core executor split `dst` via `split_at_mut`
+/// / `chunks_mut` and run bands in parallel with zero `unsafe` and zero allocation.
+pub fn box2_downscale_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride..];
+        let bot = &src[(2 * y + 1) * src_stride..];
+        let out = &mut dst_band[(y - start) * dst_stride..];
+        bayer8_quad_luma_row(top, bot, out, dst_width);
+    }
+}
+
+/// Row-band helper: fused 2×2 RAW8 Bayer → half-res `R8` luma over output rows `y_range`
+/// (CFA-invariant across all four `CfaOrder`s). `dst_band` covers only `y_range`.
+pub fn bayer8_quad_luma_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    box2_downscale_band(src, src_stride, dst_band, dst_stride, dst_width, y_range);
+}
+
+/// Row-band helper: fused 2×2 RAW8 Bayer → half-res little-endian RGB565 (`FourCc::RGBP`) over
+/// output rows `y_range`. `dst_band` covers only `y_range` (`dst_stride >= dst_width * 2`).
+pub fn bayer8_quad_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    pattern: CfaOrder,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride..];
+        let bot = &src[(2 * y + 1) * src_stride..];
+        let out = &mut dst_band[(y - start) * dst_stride..];
+        bayer8_quad_rgb565_le_row(top, bot, out, dst_width, pattern);
+    }
+}
+
+/// Row-band helper: fused 2×2 RAW8 Bayer → half-res big-endian RGB565 (`FourCc::RGBR`, SPI LCD
+/// wire order) over output rows `y_range`. `dst_band` covers only `y_range`
+/// (`dst_stride >= dst_width * 2`).
+pub fn bayer8_quad_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    pattern: CfaOrder,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride..];
+        let bot = &src[(2 * y + 1) * src_stride..];
+        let out = &mut dst_band[(y - start) * dst_stride..];
+        bayer8_quad_rgb565_be_row(top, bot, out, dst_width, pattern);
+    }
+}
+
+/// Row-band helper: fused 2×2 MIPI CSI-2 RAW10 → half-res `R8` luma over output rows `y_range`.
+/// `dst_band` covers only `y_range` (`dst_stride >= dst_width`).
+pub fn raw10_quad_luma_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride..];
+        let bot = &src[(2 * y + 1) * src_stride..];
+        let out = &mut dst_band[(y - start) * dst_stride..];
+        raw10_quad_luma_u8_row(top, bot, out, dst_width);
+    }
+}
+
+/// Row-band helper: fused 2×2 MIPI CSI-2 RAW10 → half-res little-endian RGB565 (`FourCc::RGBP`)
+/// over output rows `y_range`. `dst_band` covers only `y_range` (`dst_stride >= dst_width * 2`).
+pub fn raw10_quad_rgb565_le_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    pattern: CfaOrder,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride..];
+        let bot = &src[(2 * y + 1) * src_stride..];
+        let out = &mut dst_band[(y - start) * dst_stride..];
+        raw10_quad_rgb565_le_row(top, bot, out, dst_width, pattern);
+    }
+}
+
+/// Row-band helper: fused 2×2 MIPI CSI-2 RAW10 → half-res big-endian RGB565 (`FourCc::RGBR`, SPI
+/// LCD wire order) over output rows `y_range`. `dst_band` covers only `y_range`
+/// (`dst_stride >= dst_width * 2`).
+pub fn raw10_quad_rgb565_be_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    pattern: CfaOrder,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride..];
+        let bot = &src[(2 * y + 1) * src_stride..];
+        let out = &mut dst_band[(y - start) * dst_stride..];
+        raw10_quad_rgb565_be_row(top, bot, out, dst_width, pattern);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +673,227 @@ mod tests {
         bayer8_quad_rgb565_be_row(&top, &bot, &mut be, 4, CfaOrder::Rggb);
         assert_eq!(le, [0x00, 0xF8, 0xE0, 0x07, 0x1F, 0x00, 0xFF, 0xFF]);
         assert_eq!(be, [0xF8, 0x00, 0x07, 0xE0, 0x00, 0x1F, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn row_band_helpers_match_whole_frame_when_split_across_bands_with_stride() {
+        let src_w = 34usize;
+        let dst_w = src_w / 2; // 17 (odd width to exercise tails too)
+        let dst_h = 15usize;
+        let src_h = dst_h * 2;
+        let raw8_stride = src_w + 6; // padded stride
+        let raw10_stride = src_w.div_ceil(4) * 5 + 3;
+        let luma_stride = dst_w + 5;
+        let rgb_stride = dst_w * 2 + 4;
+
+        let mut raw8 = vec![0u8; raw8_stride * src_h];
+        let mut raw10 = vec![0u8; raw10_stride * src_h];
+        for y in 0..src_h {
+            let row10: std::vec::Vec<u16> = (0..src_w)
+                .map(|x| ((y * 131 + x * 47 + 19) & 0x3FF) as u16)
+                .collect();
+            let packed = pack_raw10(&row10);
+            raw10[y * raw10_stride..y * raw10_stride + packed.len()].copy_from_slice(&packed);
+            for (x, &s) in row10.iter().enumerate() {
+                raw8[y * raw8_stride + x] = (s >> 2) as u8;
+            }
+        }
+
+        // Split across 3 uneven bands (0..4, 4..11, 11..15) via split_at_mut (safe N-core pattern).
+        let splits = [0usize, 4, 11, dst_h];
+
+        // 1. box2_downscale_band & bayer8_quad_luma_band
+        let mut full_luma = vec![0xCC; luma_stride * dst_h];
+        box2_downscale_band(
+            &raw8,
+            raw8_stride,
+            &mut full_luma,
+            luma_stride,
+            dst_w,
+            0..dst_h,
+        );
+        let mut split_luma = vec![0xCC; luma_stride * dst_h];
+        {
+            let (b0, rest) = split_luma.split_at_mut(splits[1] * luma_stride);
+            let (b1, b2) = rest.split_at_mut((splits[2] - splits[1]) * luma_stride);
+            bayer8_quad_luma_band(
+                &raw8,
+                raw8_stride,
+                b0,
+                luma_stride,
+                dst_w,
+                splits[0]..splits[1],
+            );
+            bayer8_quad_luma_band(
+                &raw8,
+                raw8_stride,
+                b1,
+                luma_stride,
+                dst_w,
+                splits[1]..splits[2],
+            );
+            bayer8_quad_luma_band(
+                &raw8,
+                raw8_stride,
+                b2,
+                luma_stride,
+                dst_w,
+                splits[2]..splits[3],
+            );
+        }
+        assert_eq!(split_luma, full_luma);
+
+        // 2. raw10_quad_luma_band matches bayer8_quad_luma_band
+        let mut raw10_luma = vec![0xCC; luma_stride * dst_h];
+        {
+            let (b0, rest) = raw10_luma.split_at_mut(splits[1] * luma_stride);
+            let (b1, b2) = rest.split_at_mut((splits[2] - splits[1]) * luma_stride);
+            raw10_quad_luma_band(
+                &raw10,
+                raw10_stride,
+                b0,
+                luma_stride,
+                dst_w,
+                splits[0]..splits[1],
+            );
+            raw10_quad_luma_band(
+                &raw10,
+                raw10_stride,
+                b1,
+                luma_stride,
+                dst_w,
+                splits[1]..splits[2],
+            );
+            raw10_quad_luma_band(
+                &raw10,
+                raw10_stride,
+                b2,
+                luma_stride,
+                dst_w,
+                splits[2]..splits[3],
+            );
+        }
+        assert_eq!(raw10_luma, full_luma);
+
+        // 3. RGB565 LE & BE bands (both RAW8 and RAW10, all 4 patterns).
+        for pattern in PATTERNS {
+            let mut full_le = vec![0xDD; rgb_stride * dst_h];
+            let mut full_be = vec![0xDD; rgb_stride * dst_h];
+            bayer8_quad_rgb565_le_band(
+                &raw8,
+                raw8_stride,
+                &mut full_le,
+                rgb_stride,
+                dst_w,
+                pattern,
+                0..dst_h,
+            );
+            bayer8_quad_rgb565_be_band(
+                &raw8,
+                raw8_stride,
+                &mut full_be,
+                rgb_stride,
+                dst_w,
+                pattern,
+                0..dst_h,
+            );
+
+            let mut split_le = vec![0xDD; rgb_stride * dst_h];
+            let mut split_be = vec![0xDD; rgb_stride * dst_h];
+            let mut r10_le = vec![0xDD; rgb_stride * dst_h];
+            let mut r10_be = vec![0xDD; rgb_stride * dst_h];
+
+            for ((band_dst, f), (r10_dst, r10_f)) in [
+                (
+                    (
+                        &mut split_le,
+                        bayer8_quad_rgb565_le_band
+                            as fn(&[u8], usize, &mut [u8], usize, usize, CfaOrder, Range<usize>),
+                    ),
+                    (
+                        &mut r10_le,
+                        raw10_quad_rgb565_le_band
+                            as fn(&[u8], usize, &mut [u8], usize, usize, CfaOrder, Range<usize>),
+                    ),
+                ),
+                (
+                    (
+                        &mut split_be,
+                        bayer8_quad_rgb565_be_band
+                            as fn(&[u8], usize, &mut [u8], usize, usize, CfaOrder, Range<usize>),
+                    ),
+                    (
+                        &mut r10_be,
+                        raw10_quad_rgb565_be_band
+                            as fn(&[u8], usize, &mut [u8], usize, usize, CfaOrder, Range<usize>),
+                    ),
+                ),
+            ] {
+                let (b0, rest) = band_dst.split_at_mut(splits[1] * rgb_stride);
+                let (b1, b2) = rest.split_at_mut((splits[2] - splits[1]) * rgb_stride);
+                f(
+                    &raw8,
+                    raw8_stride,
+                    b0,
+                    rgb_stride,
+                    dst_w,
+                    pattern,
+                    splits[0]..splits[1],
+                );
+                f(
+                    &raw8,
+                    raw8_stride,
+                    b1,
+                    rgb_stride,
+                    dst_w,
+                    pattern,
+                    splits[1]..splits[2],
+                );
+                f(
+                    &raw8,
+                    raw8_stride,
+                    b2,
+                    rgb_stride,
+                    dst_w,
+                    pattern,
+                    splits[2]..splits[3],
+                );
+
+                let (r0, rrest) = r10_dst.split_at_mut(splits[1] * rgb_stride);
+                let (r1, r2) = rrest.split_at_mut((splits[2] - splits[1]) * rgb_stride);
+                r10_f(
+                    &raw10,
+                    raw10_stride,
+                    r0,
+                    rgb_stride,
+                    dst_w,
+                    pattern,
+                    splits[0]..splits[1],
+                );
+                r10_f(
+                    &raw10,
+                    raw10_stride,
+                    r1,
+                    rgb_stride,
+                    dst_w,
+                    pattern,
+                    splits[1]..splits[2],
+                );
+                r10_f(
+                    &raw10,
+                    raw10_stride,
+                    r2,
+                    rgb_stride,
+                    dst_w,
+                    pattern,
+                    splits[2]..splits[3],
+                );
+            }
+
+            assert_eq!(split_le, full_le, "bayer8 LE band {pattern:?}");
+            assert_eq!(split_be, full_be, "bayer8 BE band {pattern:?}");
+            assert_eq!(r10_le, full_le, "raw10 LE band {pattern:?}");
+            assert_eq!(r10_be, full_be, "raw10 BE band {pattern:?}");
+        }
     }
 }
