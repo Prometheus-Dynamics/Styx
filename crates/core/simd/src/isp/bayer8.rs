@@ -1319,6 +1319,138 @@ pub fn bayer8_full_rgb565_be_wb_band(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bayer8_crop_rgb565_wb_band_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    crop_x: usize,
+    crop_y: usize,
+    roi_width: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    pattern: CfaOrder,
+    lut: &Rgb565WbLut,
+    y_range: Range<usize>,
+) {
+    let x0 = crop_x & !1;
+    let y0 = crop_y & !1;
+    let eff_w = roi_width.min(src_width.saturating_sub(x0));
+    let max_roi_h = src_height.saturating_sub(y0);
+    assert!(
+        y_range.end <= max_roi_h,
+        "y_range end {} exceeds cropped ROI height {}",
+        y_range.end,
+        max_roi_h
+    );
+    if y_range.is_empty() || eff_w == 0 || src_height == 0 {
+        return;
+    }
+    let has_right_neighbor = x0 + eff_w < src_width;
+    let start = y_range.start;
+    for ry in y_range {
+        let sy = y0 + ry;
+        let (sy0, sy1) = if sy + 1 < src_height {
+            (sy, sy + 1)
+        } else if src_height >= 2 {
+            (src_height - 2, src_height - 1)
+        } else {
+            (0, 0)
+        };
+        let top = &src[sy0 * src_stride + x0..];
+        let bot = &src[sy1 * src_stride + x0..];
+        let out = &mut dst_band[(ry - start) * dst_stride..];
+        let row_odd = (sy0 & 1) != 0;
+        if BIG_ENDIAN {
+            bayer8_full_rgb565_be_wb_row(top, bot, out, eff_w, pattern, row_odd, lut);
+        } else {
+            bayer8_full_rgb565_le_wb_row(top, bot, out, eff_w, pattern, row_odd, lut);
+        }
+        // When the ROI sits strictly left of the full frame's right edge, demosaic the rightmost
+        // ROI column with its real neighbor `top[eff_w]`/`bot[eff_w]` so interior ROI crops match
+        // full-frame demosaic bit-for-bit.
+        if has_right_neighbor {
+            let row_pat = if row_odd {
+                cfa_flip_v(pattern)
+            } else {
+                pattern
+            };
+            let last = eff_w - 1;
+            let col_pat = if (last & 1) != 0 {
+                cfa_flip_h(row_pat)
+            } else {
+                row_pat
+            };
+            let px = quad_rgb565_wb_one(top[last], top[eff_w], bot[last], bot[eff_w], col_pat, lut);
+            let bytes = if BIG_ENDIAN {
+                px.to_be_bytes()
+            } else {
+                px.to_le_bytes()
+            };
+            out[last * 2] = bytes[0];
+            out[last * 2 + 1] = bytes[1];
+        }
+    }
+}
+
+/// Row-band helper: even-aligned ROI crop + fused WB/gamma demosaic directly from a larger
+/// `src_width × src_height` RAW8 Bayer frame into little-endian `RGB565` (`FourCc::RGBP`),
+/// over ROI-local output rows `y_range` (`0..roi_height`).
+///
+/// Aligns `(crop_x, crop_y)` down to even CFA coordinates (`x0 = crop_x & !1`, `y0 = crop_y & !1`)
+/// and uses real right/bottom source neighbors whenever available, so output is bit-identical to
+/// cropping a full-frame [`bayer8_full_rgb565_le_wb_band`] demosaic without touching unused
+/// borders. Exact N-core band split parity, zero floats, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_crop_rgb565_le_wb_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    crop_x: usize,
+    crop_y: usize,
+    roi_width: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    pattern: CfaOrder,
+    lut: &Rgb565WbLut,
+    y_range: Range<usize>,
+) {
+    bayer8_crop_rgb565_wb_band_impl::<false>(
+        src, src_stride, src_width, src_height, crop_x, crop_y, roi_width, dst_band, dst_stride,
+        pattern, lut, y_range,
+    );
+}
+
+/// Row-band helper: even-aligned ROI crop + fused WB/gamma demosaic directly from a larger
+/// `src_width × src_height` RAW8 Bayer frame into big-endian `RGB565` (`FourCc::RGBR`, SPI LCD
+/// wire order), over ROI-local output rows `y_range` (`0..roi_height`).
+///
+/// Bit-identical to cropping a full-frame [`bayer8_full_rgb565_be_wb_band`] demosaic without
+/// demosaicing unused borders. Exact N-core band split parity, zero floats, zero allocation, zero
+/// `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_crop_rgb565_be_wb_band(
+    src: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    crop_x: usize,
+    crop_y: usize,
+    roi_width: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    pattern: CfaOrder,
+    lut: &Rgb565WbLut,
+    y_range: Range<usize>,
+) {
+    bayer8_crop_rgb565_wb_band_impl::<true>(
+        src, src_stride, src_width, src_height, crop_x, crop_y, roi_width, dst_band, dst_stride,
+        pattern, lut, y_range,
+    );
+}
+
 /// Fused 2×2 quad luma + RGB565 for two adjacent quads in `t = [t0, t1, t2, t3]` and
 /// `b = [b0, b1, b2, b3]`, sharing byte-lane splits and green-channel sums.
 ///
@@ -4526,5 +4658,143 @@ mod tests {
         // Odd/unaligned width safety (width=27 -> bars have odd start columns).
         let mut odd_raw = vec![0u8; 27 * 4];
         fill_bayer8_bars_band(&mut odd_raw, 27, 27, CfaOrder::Grbg, 0..4);
+    }
+
+    #[test]
+    fn bayer8_crop_rgb565_le_and_be_wb_match_full_frame_crop_and_splits() {
+        let (w, h) = (24usize, 18usize);
+        let src_s = w + 4;
+        let mut raw = vec![0u8; src_s * h];
+        for y in 0..h {
+            for x in 0..w {
+                raw[y * src_s + x] = ((x * 23 + y * 41 + (x ^ y) * 11) & 255) as u8;
+            }
+        }
+        let lut = Rgb565WbLut::from_gains_black_level_and_gamma_q8(
+            [320, 256, 384],
+            8,
+            crate::isp::GammaCurve::Srgb,
+        );
+
+        let rois = [
+            (4usize, 6usize, 13usize, 9usize), // interior odd width/height
+            (5, 7, 13, 9),                     // odd crop_x/crop_y align down to (4, 6)
+            (12, 0, 12, 18),                   // flush with right & bottom borders
+            (0, 10, 1, 8),                     // 1-px wide ROI
+            (10, 8, 10, 10),                   // flush with bottom border
+        ];
+
+        for pattern in [
+            CfaOrder::Rggb,
+            CfaOrder::Bggr,
+            CfaOrder::Grbg,
+            CfaOrder::Gbrg,
+        ] {
+            let full_s = w * 2 + 6;
+            let mut full_le = vec![0u8; full_s * h];
+            let mut full_be = vec![0u8; full_s * h];
+            bayer8_full_rgb565_le_wb_band(
+                &raw,
+                src_s,
+                &mut full_le,
+                full_s,
+                w,
+                h,
+                pattern,
+                &lut,
+                0..h,
+            );
+            bayer8_full_rgb565_be_wb_band(
+                &raw,
+                src_s,
+                &mut full_be,
+                full_s,
+                w,
+                h,
+                pattern,
+                &lut,
+                0..h,
+            );
+
+            for &(cx, cy, rw, rh) in &rois {
+                let x0 = cx & !1;
+                let y0 = cy & !1;
+                let roi_s = rw * 2 + 4;
+                let mut crop_le = vec![0xA5u8; roi_s * rh];
+                let mut crop_be = vec![0xA5u8; roi_s * rh];
+                let mut split_le = vec![0xA5u8; roi_s * rh];
+
+                bayer8_crop_rgb565_le_wb_band(
+                    &raw,
+                    src_s,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    rw,
+                    &mut crop_le,
+                    roi_s,
+                    pattern,
+                    &lut,
+                    0..rh,
+                );
+                bayer8_crop_rgb565_be_wb_band(
+                    &raw,
+                    src_s,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    rw,
+                    &mut crop_be,
+                    roi_s,
+                    pattern,
+                    &lut,
+                    0..rh,
+                );
+
+                // Split-band parity across arbitrary ROI row partitions.
+                let mid = rh / 2;
+                for r in [0..mid, mid..rh] {
+                    if !r.is_empty() {
+                        let off = r.start * roi_s;
+                        bayer8_crop_rgb565_le_wb_band(
+                            &raw,
+                            src_s,
+                            w,
+                            h,
+                            cx,
+                            cy,
+                            rw,
+                            &mut split_le[off..],
+                            roi_s,
+                            pattern,
+                            &lut,
+                            r,
+                        );
+                    }
+                }
+                assert_eq!(
+                    crop_le, split_le,
+                    "crop split mismatch {pattern:?} {cx},{cy}"
+                );
+
+                for ry in 0..rh {
+                    let sy = y0 + ry;
+                    let f_off = sy * full_s + x0 * 2;
+                    let r_off = ry * roi_s;
+                    assert_eq!(
+                        &crop_le[r_off..r_off + rw * 2],
+                        &full_le[f_off..f_off + rw * 2],
+                        "crop LE mismatch {pattern:?} roi=({cx},{cy},{rw},{rh}) ry={ry}"
+                    );
+                    assert_eq!(
+                        &crop_be[r_off..r_off + rw * 2],
+                        &full_be[f_off..f_off + rw * 2],
+                        "crop BE mismatch {pattern:?} roi=({cx},{cy},{rw},{rh}) ry={ry}"
+                    );
+                }
+            }
+        }
     }
 }

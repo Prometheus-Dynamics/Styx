@@ -683,6 +683,24 @@ pub fn rgb565_swap_endian_band(
     }
 }
 
+/// Row-band helper: in-place 32-bit SWAR `RGB565` LE ↔ BE byte-swap over rows `y_range`
+/// (`buf_band` covers only rows `y_range`, row `y` at `(y - y_range.start) * stride`), with exact
+/// N-core split parity. Zero allocation, zero `unsafe`.
+pub fn rgb565_swap_endian_in_place_band(
+    buf_band: &mut [u8],
+    stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        rgb565_swap_endian_in_place(&mut buf_band[(y - start) * stride..], width);
+    }
+}
+
 /// 2× horizontal integer nearest upscale of an `R8` row (`src_width` → `src_width * 2` bytes),
 /// 2 input bytes → 4 output bytes per 32-bit SWAR step, zero `unsafe`.
 pub fn upscale2x_r8_row(src: &[u8], dst: &mut [u8], src_width: usize) {
@@ -10200,6 +10218,245 @@ impl<'a> Mono1Canvas<'a> {
             prev_y = cur_y;
         }
     }
+
+    /// Compares `prev` (matching `self.stride()`) against `self` via 32-bit word XOR and returns
+    /// a dirty-page bitmask (`bit p == 1` iff vertical 8-row page `p` changed, up to 32 pages /
+    /// 256 px height). Pairs directly with partial-page I2C/SPI monochrome display flushes.
+    #[inline(always)]
+    pub fn diff_pages_mask(&self, prev: &[u8]) -> u32 {
+        mono1_diff_pages_mask(
+            prev,
+            self.stride,
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+        )
+    }
+
+    /// Same as [`Self::diff_pages_mask`] when `prev` has a different row `prev_stride`.
+    #[inline(always)]
+    pub fn diff_pages_mask_strided(&self, prev: &[u8], prev_stride: usize) -> u32 {
+        mono1_diff_pages_mask(
+            prev,
+            prev_stride,
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+        )
+    }
+
+    /// Renders an `R8` grayscale camera/image plane (`self.width() × self.height()`, stride
+    /// `src_stride`) directly into this 1-bpp page-addressed canvas using 4×4 ordered Bayer
+    /// dithering.
+    #[inline(always)]
+    pub fn dither_r8(&mut self, src: &[u8], src_stride: usize) {
+        r8_to_mono1_dither(
+            src,
+            src_stride,
+            self.width,
+            self.height,
+            self.buf,
+            self.stride,
+        );
+    }
+}
+
+/// 32-bit word-XOR dirty-page bitmask comparing two vertical 8-pixel-per-byte page-addressed
+/// 1-bpp monochrome framebuffers (`width × height`).
+///
+/// Bit `p` (`0..pages.min(32)`) is set iff any visible pixel in page `p` differs between `prev`
+/// and `curr` (unused high bits in a partial last page when `height % 8 != 0` are masked out).
+/// Early-exits each page on the first differing 32-bit word. Zero allocation, zero `unsafe`.
+pub fn mono1_diff_pages_mask(
+    prev: &[u8],
+    prev_stride: usize,
+    curr: &[u8],
+    curr_stride: usize,
+    width: usize,
+    height: usize,
+) -> u32 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    let pages = height.div_ceil(8);
+    let check_pages = pages.min(32);
+    let rem_bits = height & 7;
+    let last_mask: u8 = if rem_bits == 0 {
+        0xFF
+    } else {
+        ((1u16 << rem_bits) - 1) as u8
+    };
+    let last_mask_u32 = u32::from_le_bytes([last_mask; 4]);
+
+    let mut dirty = 0u32;
+    for p in 0..check_pages {
+        let a = &prev[p * prev_stride..p * prev_stride + width];
+        let b = &curr[p * curr_stride..p * curr_stride + width];
+        let is_partial = p + 1 == pages && rem_bits != 0;
+        let (a_quads, a_tail) = a.as_chunks::<4>();
+        let (b_quads, b_tail) = b.as_chunks::<4>();
+        let mut changed = false;
+
+        if is_partial {
+            for (qa, qb) in a_quads.iter().zip(b_quads) {
+                let diff = (u32::from_le_bytes(*qa) ^ u32::from_le_bytes(*qb)) & last_mask_u32;
+                if diff != 0 {
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                for (&ba, &bb) in a_tail.iter().zip(b_tail) {
+                    if ((ba ^ bb) & last_mask) != 0 {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (qa, qb) in a_quads.iter().zip(b_quads) {
+                if u32::from_le_bytes(*qa) != u32::from_le_bytes(*qb) {
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed && a_tail != b_tail {
+                changed = true;
+            }
+        }
+
+        if changed {
+            dirty |= 1u32 << p;
+        }
+    }
+    dirty
+}
+
+/// 4×4 ordered Bayer dither thresholds (`B[y&3][x&3] * 16 + 8` in `8..=248`) for unbiased 1-bpp
+/// `R8 -> Mono1` quantization (`0` -> 0% lit, `255` -> 100% lit, `128` -> exact 50% checkerboard).
+const BAYER_4X4_MONO1_THR: [[u8; 4]; 4] = [
+    [8, 136, 40, 168],
+    [200, 72, 232, 104],
+    [56, 184, 24, 152],
+    [248, 120, 216, 88],
+];
+
+/// Page-band helper: 4×4 ordered Bayer dithered `R8` grayscale → vertical 8-pixel-per-byte
+/// page-addressed 1-bpp monochrome buffer over vertical pages `page_range` (`0..height.div_ceil(8)`),
+/// with exact N-core split parity.
+///
+/// Packs 4 columns × 8 rows (32 dithered pixels) per 32-bit store on full pages using constant
+/// Bayer thresholds, zero floats, zero allocation, zero `unsafe`. Unused high bits on a partial
+/// last page (`height % 8 != 0`) are always cleared to `0`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_to_mono1_dither_page_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst_pages: &mut [u8],
+    dst_stride: usize,
+    page_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || page_range.is_empty() {
+        return;
+    }
+    let start_p = page_range.start;
+    for p in page_range {
+        let row_base = p * 8;
+        if row_base >= height {
+            break;
+        }
+        let rows_in_page = (height - row_base).min(8);
+        let dpage = &mut dst_pages[(p - start_p) * dst_stride..(p - start_p) * dst_stride + width];
+
+        if rows_in_page == 8 {
+            let r0 = &src[row_base * src_stride..row_base * src_stride + width];
+            let r1 = &src[(row_base + 1) * src_stride..(row_base + 1) * src_stride + width];
+            let r2 = &src[(row_base + 2) * src_stride..(row_base + 2) * src_stride + width];
+            let r3 = &src[(row_base + 3) * src_stride..(row_base + 3) * src_stride + width];
+            let r4 = &src[(row_base + 4) * src_stride..(row_base + 4) * src_stride + width];
+            let r5 = &src[(row_base + 5) * src_stride..(row_base + 5) * src_stride + width];
+            let r6 = &src[(row_base + 6) * src_stride..(row_base + 6) * src_stride + width];
+            let r7 = &src[(row_base + 7) * src_stride..(row_base + 7) * src_stride + width];
+
+            let (q0, t0) = r0.as_chunks::<4>();
+            let (q1, t1) = r1.as_chunks::<4>();
+            let (q2, t2) = r2.as_chunks::<4>();
+            let (q3, t3) = r3.as_chunks::<4>();
+            let (q4, t4) = r4.as_chunks::<4>();
+            let (q5, t5) = r5.as_chunks::<4>();
+            let (q6, t6) = r6.as_chunks::<4>();
+            let (q7, t7) = r7.as_chunks::<4>();
+            let (dq, dt) = dpage.as_chunks_mut::<4>();
+
+            for (i, d4) in dq.iter_mut().enumerate() {
+                let mut out = [0u8; 4];
+                let rows = [q0[i], q1[i], q2[i], q3[i], q4[i], q5[i], q6[i], q7[i]];
+                for (r, row4) in rows.iter().enumerate() {
+                    let thr = BAYER_4X4_MONO1_THR[r & 3];
+                    let bit = 1u8 << r;
+                    if row4[0] >= thr[0] {
+                        out[0] |= bit;
+                    }
+                    if row4[1] >= thr[1] {
+                        out[1] |= bit;
+                    }
+                    if row4[2] >= thr[2] {
+                        out[2] |= bit;
+                    }
+                    if row4[3] >= thr[3] {
+                        out[3] |= bit;
+                    }
+                }
+                *d4 = out;
+            }
+
+            let tail_rows = [t0, t1, t2, t3, t4, t5, t6, t7];
+            for (c, d) in dt.iter_mut().enumerate() {
+                let mut b = 0u8;
+                for (r, tr) in tail_rows.iter().enumerate() {
+                    if tr[c] >= BAYER_4X4_MONO1_THR[r & 3][c] {
+                        b |= 1u8 << r;
+                    }
+                }
+                *d = b;
+            }
+        } else {
+            dpage.fill(0);
+            for r in 0..rows_in_page {
+                let srow = &src[(row_base + r) * src_stride..(row_base + r) * src_stride + width];
+                let thr = BAYER_4X4_MONO1_THR[r & 3];
+                let bit = 1u8 << r;
+                for (x, (&s, d)) in srow.iter().zip(dpage.iter_mut()).enumerate() {
+                    if s >= thr[x & 3] {
+                        *d |= bit;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 4×4 ordered Bayer dithered `R8` grayscale → 1-bpp vertical page-addressed monochrome buffer
+/// (`width × height`), ideal for live camera previews on compact I2C/SPI monochrome displays.
+///
+/// Pure `#![no_std]`, zero floats, zero allocation, zero `unsafe`.
+pub fn r8_to_mono1_dither(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let pages = height.div_ceil(8);
+    r8_to_mono1_dither_page_band(src, src_stride, width, height, dst, dst_stride, 0..pages);
 }
 
 fn nv12_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
@@ -13026,6 +13283,17 @@ impl<'a> Rgb565Canvas<'a> {
             heading_cdeg,
             style,
         );
+    }
+
+    /// Byte-swaps every pixel in this canvas between LE (`RGBP`) and BE (`RGBR`) in place via
+    /// 32-bit SWAR and flips `self.order()` accordingly.
+    #[inline(always)]
+    pub fn swap_endian_in_place(&mut self) {
+        rgb565_swap_endian_in_place_band(self.buf, self.stride, self.width, 0..self.height);
+        self.order = match self.order {
+            Rgb565Order::Le => Rgb565Order::Be,
+            Rgb565Order::Be => Rgb565Order::Le,
+        };
     }
 }
 
@@ -17865,5 +18133,114 @@ mod tests {
         // Bottom baseline at peak sample x must be lit; top at min sample must be off.
         assert!(c.get_pixel(4, 59));
         assert!(!c.get_pixel(4, 40));
+    }
+
+    #[test]
+    fn mono1_diff_pages_dither_and_rgb565_swap_in_place_match_oracles() {
+        // 1. diff_pages_mask on 128x64 and partial-page 64x20 (masks unused high bits).
+        let (ow, oh) = (128usize, 64usize);
+        let prev = vec![0u8; ow * 8];
+        let mut curr = prev.clone();
+        {
+            let mut c = Mono1Canvas::new_packed(&mut curr, ow, oh);
+            assert_eq!(c.diff_pages_mask(&prev), 0);
+            c.set_pixel(0, 0, MonoColor::On); // page 0
+            c.set_pixel(127, 27, MonoColor::On); // page 3
+            c.set_pixel(63, 63, MonoColor::On); // page 7
+            assert_eq!(c.diff_pages_mask(&prev), (1 << 0) | (1 << 3) | (1 << 7));
+        }
+
+        let (pw, ph) = (19usize, 20usize); // 3 pages; page 2 uses only bits 0..3
+        let mut prev_p = vec![0u8; pw * 3];
+        let mut curr_p = prev_p.clone();
+        // Flip unused high bits (4..7) on page 2 -> must NOT trigger dirty bit!
+        curr_p[2 * pw + 5] = 0xF0;
+        curr_p[2 * pw + 18] = 0x80;
+        assert_eq!(mono1_diff_pages_mask(&prev_p, pw, &curr_p, pw, pw, ph), 0);
+        // Flip visible bit 3 on page 2 -> must set bit 2!
+        curr_p[2 * pw + 18] |= 0x08;
+        assert_eq!(
+            mono1_diff_pages_mask(&prev_p, pw, &curr_p, pw, pw, ph),
+            1 << 2
+        );
+        prev_p[pw] = 1;
+        assert_eq!(
+            mono1_diff_pages_mask(&prev_p, pw, &curr_p, pw, pw, ph),
+            (1 << 1) | (1 << 2)
+        );
+
+        // 2. r8_to_mono1_dither matches per-pixel 4x4 Bayer oracle + page-band split parity.
+        for w in [1usize, 3, 4, 5, 13, 19] {
+            for h in [1usize, 7, 8, 12, 20] {
+                let ss = w + 3;
+                let ds = w + 2;
+                let pages = h.div_ceil(8);
+                let mut src = vec![0u8; ss * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        src[y * ss + x] = ((x * 29 + y * 53 + (x ^ y) * 7) & 255) as u8;
+                    }
+                }
+                let mut oracle = vec![0u8; ds * pages];
+                {
+                    let mut c = Mono1Canvas::new(&mut oracle, ds, w, h);
+                    for y in 0..h {
+                        for x in 0..w {
+                            if src[y * ss + x] >= BAYER_4X4_MONO1_THR[y & 3][x & 3] {
+                                c.set_pixel(x as i32, y as i32, MonoColor::On);
+                            }
+                        }
+                    }
+                }
+                let mut got = vec![0u8; ds * pages];
+                {
+                    let mut c = Mono1Canvas::new(&mut got, ds, w, h);
+                    c.dither_r8(&src, ss);
+                }
+                assert_eq!(got, oracle, "mono1 dither mismatch {w}x{h}");
+
+                let mut split = vec![0u8; ds * pages];
+                let mid = pages / 2;
+                for pr in [0..mid, mid..pages] {
+                    if !pr.is_empty() {
+                        let off = pr.start * ds;
+                        r8_to_mono1_dither_page_band(&src, ss, w, h, &mut split[off..], ds, pr);
+                    }
+                }
+                assert_eq!(got, split, "mono1 dither split mismatch {w}x{h}");
+            }
+        }
+        // Endpoints: 0 -> all off, 255 -> all on, 128 -> exact 50% lit on 16x16.
+        let black = vec![0u8; 16 * 16];
+        let white = vec![255u8; 16 * 16];
+        let mid_gray = vec![128u8; 16 * 16];
+        let mut out = vec![0u8; 16 * 2];
+        r8_to_mono1_dither(&black, 16, 16, 16, &mut out, 16);
+        assert!(out.iter().all(|&b| b == 0x00));
+        r8_to_mono1_dither(&white, 16, 16, 16, &mut out, 16);
+        assert!(out.iter().all(|&b| b == 0xFF));
+        r8_to_mono1_dither(&mid_gray, 16, 16, 16, &mut out, 16);
+        let lit_bits: u32 = out.iter().map(|b| b.count_ones()).sum();
+        assert_eq!(lit_bits, 128);
+
+        // 3. rgb565_swap_endian_in_place_band & Rgb565Canvas::swap_endian_in_place.
+        let (sw, sh) = (17usize, 9usize);
+        let stride = sw * 2 + 6;
+        let mut orig = vec![0u8; stride * sh];
+        for (i, b) in orig.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 255) as u8;
+        }
+        let mut oop = orig.clone();
+        rgb565_swap_endian_band(&orig, stride, &mut oop, stride, sw, 0..sh);
+        let mut ip = orig.clone();
+        {
+            let mut c = Rgb565Canvas::new(&mut ip, stride, sw, sh, Rgb565Order::Le);
+            c.swap_endian_in_place();
+            assert_eq!(c.order(), Rgb565Order::Be);
+        }
+        assert_eq!(ip, oop);
+        // Double swap returns exact original.
+        rgb565_swap_endian_in_place_band(&mut ip, stride, sw, 0..sh);
+        assert_eq!(ip, orig);
     }
 }
