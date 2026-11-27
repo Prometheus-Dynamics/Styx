@@ -11851,6 +11851,739 @@ pub fn decode_btc4x4_delta(dst_blocks: &mut [u8], delta: &[u8]) -> usize {
     applied
 }
 
+/// Expands a 2-bit selector (`0..4`) into two 16-bit lane masks (`0x0000` or `0xFFFF`) for
+/// branchless 32-bit SWAR `Btc4x4 -> RGB565` decoding.
+const BTC_PAIR_MASK_U32: [u32; 4] = [0x0000_0000, 0x0000_FFFF, 0xFFFF_0000, 0xFFFF_FFFF];
+
+/// Expands a 1-bit selector (`0..2`) into a duplicated 32-bit lane mask for 2× `Btc4x4 -> RGB565`
+/// decoding.
+const BTC_BIT_MASK_U32: [u32; 2] = [0x0000_0000, 0xFFFF_FFFF];
+
+#[inline(always)]
+const fn pack_gray_rgb565_wire<const BIG_ENDIAN: bool>(g: u8) -> u16 {
+    let px = (((g & 0xF8) as u16) << 8) | (((g & 0xFC) as u16) << 3) | ((g as u16) >> 3);
+    if BIG_ENDIAN { px.swap_bytes() } else { px }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_btc4x4_to_rgb565_band_impl<const BIG_ENDIAN: bool>(
+    src_blocks: &[u8],
+    src_block_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    if width == 0 || height == 0 || block_y_range.is_empty() {
+        return;
+    }
+    let total_by = Btc4x4::blocks_y(height);
+    assert!(
+        block_y_range.end <= total_by,
+        "block_y_range end {} exceeds blocks_y {}",
+        block_y_range.end,
+        total_by
+    );
+    let full_bx = width / 4;
+    let rem_w = width & 3;
+    let start_y = block_y_range.start * 4;
+
+    for by in block_y_range {
+        let y0 = by * 4;
+        let local_y0 = y0 - start_y;
+        let rem_h = (height - y0).min(4);
+        let blk_row = &src_blocks[by * src_block_stride..];
+
+        if rem_h == 4 {
+            let (in_blks, _) = blk_row[..full_bx * 4].as_chunks::<4>();
+            let (d0_all, rest) = dst_band[local_y0 * dst_stride..].split_at_mut(dst_stride);
+            let (d1_all, rest) = rest.split_at_mut(dst_stride);
+            let (d2_all, d3_all) = rest.split_at_mut(dst_stride);
+
+            let (o0, _) = d0_all[..full_bx * 8].as_chunks_mut::<8>();
+            let (o1, _) = d1_all[..full_bx * 8].as_chunks_mut::<8>();
+            let (o2, _) = d2_all[..full_bx * 8].as_chunks_mut::<8>();
+            let (o3, _) = d3_all[..full_bx * 8].as_chunks_mut::<8>();
+
+            for ((((blk, r0), r1), r2), r3) in in_blks.iter().zip(o0).zip(o1).zip(o2).zip(o3) {
+                let lo_px = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk[0]);
+                let hi_px = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk[1]);
+                let mask = u16::from_le_bytes([blk[2], blk[3]]) as usize;
+                let lo2 = (lo_px as u32) | ((lo_px as u32) << 16);
+                let diff = (lo_px ^ hi_px) as u32;
+                let xor2 = diff | (diff << 16);
+
+                let emit = |nib: usize| -> [u8; 8] {
+                    let w0 = lo2 ^ (xor2 & BTC_PAIR_MASK_U32[nib & 3]);
+                    let w1 = lo2 ^ (xor2 & BTC_PAIR_MASK_U32[(nib >> 2) & 3]);
+                    ((w0 as u64) | ((w1 as u64) << 32)).to_le_bytes()
+                };
+                *r0 = emit(mask & 0xF);
+                *r1 = emit((mask >> 4) & 0xF);
+                *r2 = emit((mask >> 8) & 0xF);
+                *r3 = emit((mask >> 12) & 0xF);
+            }
+
+            if rem_w != 0 {
+                let boff = full_bx * 4;
+                let lo_b = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk_row[boff]).to_le_bytes();
+                let hi_b = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk_row[boff + 1]).to_le_bytes();
+                let mask = u16::from_le_bytes([blk_row[boff + 2], blk_row[boff + 3]]);
+                let x_byte = full_bx * 8;
+                for (r, row_dst) in [d0_all, d1_all, d2_all, d3_all].into_iter().enumerate() {
+                    let nib = (mask >> (r * 4)) & 0xF;
+                    for c in 0..rem_w {
+                        let px = if ((nib >> c) & 1) != 0 { hi_b } else { lo_b };
+                        let off = x_byte + c * 2;
+                        row_dst[off] = px[0];
+                        row_dst[off + 1] = px[1];
+                    }
+                }
+            }
+        } else {
+            let total_bx = Btc4x4::blocks_x(width);
+            for bx in 0..total_bx {
+                let boff = bx * 4;
+                let lo_b = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk_row[boff]).to_le_bytes();
+                let hi_b = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk_row[boff + 1]).to_le_bytes();
+                let mask = u16::from_le_bytes([blk_row[boff + 2], blk_row[boff + 3]]);
+                let x0 = bx * 4;
+                let cw = (width - x0).min(4);
+                for r in 0..rem_h {
+                    let nib = (mask >> (r * 4)) & 0xF;
+                    let row_off = (local_y0 + r) * dst_stride + x0 * 2;
+                    for c in 0..cw {
+                        let px = if ((nib >> c) & 1) != 0 { hi_b } else { lo_b };
+                        dst_band[row_off + c * 2] = px[0];
+                        dst_band[row_off + c * 2 + 1] = px[1];
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Row-band helper: decodes a [`Btc4x4`] stream directly into little-endian `RGB565`
+/// (`FourCc::RGBP`) over block rows `block_y_range` with **zero intermediate `R8` buffer**.
+///
+/// Bit-exact with [`decode_r8_btc4x4_band`] followed by [`gray8_to_rgb565_le_row`]. Exact N-core
+/// band split parity, zero floats, zero division, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_btc4x4_to_rgb565_le_band(
+    src_blocks: &[u8],
+    src_block_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    decode_btc4x4_to_rgb565_band_impl::<false>(
+        src_blocks,
+        src_block_stride,
+        width,
+        height,
+        dst_band,
+        dst_stride,
+        block_y_range,
+    );
+}
+
+/// Row-band helper: decodes a [`Btc4x4`] stream directly into big-endian `RGB565`
+/// (`FourCc::RGBR`, SPI LCD wire order) over block rows `block_y_range` with **zero intermediate
+/// `R8` buffer**.
+///
+/// Bit-exact with [`decode_r8_btc4x4_band`] followed by [`gray8_to_rgb565_be_row`]. Exact N-core
+/// band split parity, zero floats, zero division, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_btc4x4_to_rgb565_be_band(
+    src_blocks: &[u8],
+    src_block_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    decode_btc4x4_to_rgb565_band_impl::<true>(
+        src_blocks,
+        src_block_stride,
+        width,
+        height,
+        dst_band,
+        dst_stride,
+        block_y_range,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_btc4x4_to_rgb565_scale2x_band_impl<const BIG_ENDIAN: bool>(
+    src_blocks: &[u8],
+    src_block_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    if src_width == 0 || src_height == 0 || block_y_range.is_empty() {
+        return;
+    }
+    let total_by = Btc4x4::blocks_y(src_height);
+    assert!(
+        block_y_range.end <= total_by,
+        "block_y_range end {} exceeds blocks_y {}",
+        block_y_range.end,
+        total_by
+    );
+    let full_bx = src_width / 4;
+    let rem_w = src_width & 3;
+    let start_dst_y = block_y_range.start * 8;
+
+    for by in block_y_range {
+        let sy0 = by * 4;
+        let rem_h = (src_height - sy0).min(4);
+        let local_dy0 = by * 8 - start_dst_y;
+        let blk_row = &src_blocks[by * src_block_stride..];
+
+        if rem_h == 4 {
+            let (in_blks, _) = blk_row[..full_bx * 4].as_chunks::<4>();
+            let (d0, rest) = dst_band[local_dy0 * dst_stride..].split_at_mut(dst_stride);
+            let (d1, rest) = rest.split_at_mut(dst_stride);
+            let (d2, rest) = rest.split_at_mut(dst_stride);
+            let (d3, rest) = rest.split_at_mut(dst_stride);
+            let (d4, rest) = rest.split_at_mut(dst_stride);
+            let (d5, rest) = rest.split_at_mut(dst_stride);
+            let (d6, d7) = rest.split_at_mut(dst_stride);
+
+            let bulk_bytes = full_bx * 16;
+            let (q0, _) = d0[..bulk_bytes].as_chunks_mut::<16>();
+            let (q1, _) = d1[..bulk_bytes].as_chunks_mut::<16>();
+            let (q2, _) = d2[..bulk_bytes].as_chunks_mut::<16>();
+            let (q3, _) = d3[..bulk_bytes].as_chunks_mut::<16>();
+            let (q4, _) = d4[..bulk_bytes].as_chunks_mut::<16>();
+            let (q5, _) = d5[..bulk_bytes].as_chunks_mut::<16>();
+            let (q6, _) = d6[..bulk_bytes].as_chunks_mut::<16>();
+            let (q7, _) = d7[..bulk_bytes].as_chunks_mut::<16>();
+
+            for (bx, blk) in in_blks.iter().enumerate() {
+                let lo_px = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk[0]);
+                let hi_px = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk[1]);
+                let mask = u16::from_le_bytes([blk[2], blk[3]]) as usize;
+                let lo2 = (lo_px as u32) | ((lo_px as u32) << 16);
+                let diff = (lo_px ^ hi_px) as u32;
+                let xor2 = diff | (diff << 16);
+
+                let expand_row = |nib: usize| -> [u8; 16] {
+                    let w0 = (lo2 ^ (xor2 & BTC_BIT_MASK_U32[nib & 1])).to_le_bytes();
+                    let w1 = (lo2 ^ (xor2 & BTC_BIT_MASK_U32[(nib >> 1) & 1])).to_le_bytes();
+                    let w2 = (lo2 ^ (xor2 & BTC_BIT_MASK_U32[(nib >> 2) & 1])).to_le_bytes();
+                    let w3 = (lo2 ^ (xor2 & BTC_BIT_MASK_U32[(nib >> 3) & 1])).to_le_bytes();
+                    [
+                        w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3], w2[0], w2[1],
+                        w2[2], w2[3], w3[0], w3[1], w3[2], w3[3],
+                    ]
+                };
+
+                let r0 = expand_row(mask & 0xF);
+                let r1 = expand_row((mask >> 4) & 0xF);
+                let r2 = expand_row((mask >> 8) & 0xF);
+                let r3 = expand_row((mask >> 12) & 0xF);
+                q0[bx] = r0;
+                q1[bx] = r0;
+                q2[bx] = r1;
+                q3[bx] = r1;
+                q4[bx] = r2;
+                q5[bx] = r2;
+                q6[bx] = r3;
+                q7[bx] = r3;
+            }
+
+            if rem_w != 0 {
+                let boff = full_bx * 4;
+                let lo_px = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk_row[boff]);
+                let hi_px = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk_row[boff + 1]);
+                let lo2 = ((lo_px as u32) | ((lo_px as u32) << 16)).to_le_bytes();
+                let hi2 = ((hi_px as u32) | ((hi_px as u32) << 16)).to_le_bytes();
+                let mask = u16::from_le_bytes([blk_row[boff + 2], blk_row[boff + 3]]);
+                let x_byte = full_bx * 16;
+                let row_pairs = [(d0, d1), (d2, d3), (d4, d5), (d6, d7)];
+                for (r, (re, ro)) in row_pairs.into_iter().enumerate() {
+                    let nib = (mask >> (r * 4)) & 0xF;
+                    for c in 0..rem_w {
+                        let pair = if ((nib >> c) & 1) != 0 { hi2 } else { lo2 };
+                        let off = x_byte + c * 4;
+                        re[off..off + 4].copy_from_slice(&pair);
+                        ro[off..off + 4].copy_from_slice(&pair);
+                    }
+                }
+            }
+        } else {
+            let total_bx = Btc4x4::blocks_x(src_width);
+            for bx in 0..total_bx {
+                let boff = bx * 4;
+                let lo_px = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk_row[boff]);
+                let hi_px = pack_gray_rgb565_wire::<BIG_ENDIAN>(blk_row[boff + 1]);
+                let lo2 = ((lo_px as u32) | ((lo_px as u32) << 16)).to_le_bytes();
+                let hi2 = ((hi_px as u32) | ((hi_px as u32) << 16)).to_le_bytes();
+                let mask = u16::from_le_bytes([blk_row[boff + 2], blk_row[boff + 3]]);
+                let x0 = bx * 4;
+                let cw = (src_width - x0).min(4);
+                for r in 0..rem_h {
+                    let nib = (mask >> (r * 4)) & 0xF;
+                    let off_e = (local_dy0 + r * 2) * dst_stride + x0 * 4;
+                    let off_o = (local_dy0 + r * 2 + 1) * dst_stride + x0 * 4;
+                    for c in 0..cw {
+                        let pair = if ((nib >> c) & 1) != 0 { hi2 } else { lo2 };
+                        dst_band[off_e + c * 4..off_e + c * 4 + 4].copy_from_slice(&pair);
+                        dst_band[off_o + c * 4..off_o + c * 4 + 4].copy_from_slice(&pair);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Row-band helper: decodes a `src_width × src_height` [`Btc4x4`] stream directly into a 2×
+/// nearest-upscaled (`2*src_width × 2*src_height`) little-endian `RGB565` (`FourCc::RGBP`)
+/// display buffer over block rows `block_y_range` with **zero intermediate `R8` buffer**.
+///
+/// Each 4×4 `Btc4x4` block expands directly into an 8×8 `RGB565` tile (e.g. `160×120` 4.8 KB
+/// stream → `320×240` display, or `320×240` 19.2 KB stream → `640×480` display). `dst_band`
+/// starts at destination row `block_y_range.start * 8`. Exact N-core band split parity, zero
+/// floats, zero division, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_btc4x4_to_rgb565_scale2x_le_band(
+    src_blocks: &[u8],
+    src_block_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    decode_btc4x4_to_rgb565_scale2x_band_impl::<false>(
+        src_blocks,
+        src_block_stride,
+        src_width,
+        src_height,
+        dst_band,
+        dst_stride,
+        block_y_range,
+    );
+}
+
+/// Row-band helper: decodes a `src_width × src_height` [`Btc4x4`] stream directly into a 2×
+/// nearest-upscaled (`2*src_width × 2*src_height`) big-endian `RGB565` (`FourCc::RGBR`, SPI LCD
+/// wire order) display buffer over block rows `block_y_range` with **zero intermediate `R8`
+/// buffer**.
+///
+/// `dst_band` starts at destination row `block_y_range.start * 8`. Exact N-core band split
+/// parity, zero floats, zero division, zero allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_btc4x4_to_rgb565_scale2x_be_band(
+    src_blocks: &[u8],
+    src_block_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    block_y_range: Range<usize>,
+) {
+    decode_btc4x4_to_rgb565_scale2x_band_impl::<true>(
+        src_blocks,
+        src_block_stride,
+        src_width,
+        src_height,
+        dst_band,
+        dst_stride,
+        block_y_range,
+    );
+}
+
+#[inline(always)]
+const fn box2_r8_pair_u32(t: u32, b: u32) -> u32 {
+    const MASK: u32 = 0x00FF_00FF;
+    const ROUND: u32 = 0x0002_0002;
+    let sum = (t & MASK)
+        .wrapping_add(b & MASK)
+        .wrapping_add((t >> 8) & MASK)
+        .wrapping_add((b >> 8) & MASK)
+        .wrapping_add(ROUND);
+    let avg = (sum >> 2) & MASK;
+    (avg & 0xFF) | ((avg >> 8) & 0xFF00)
+}
+
+/// 4-pixel 32-bit SWAR 2×2 box-average grayscale pyramid downscaler (`R8` → half-res `R8`, exact
+/// `(a + b + c + d + 2) >> 2`), reading 8+8 source bytes per 4 output bytes (zero division, zero
+/// floats, zero allocation, zero `unsafe`).
+pub fn r8_box_downscale_2x_row(top: &[u8], bottom: &[u8], dst: &mut [u8], dst_width: usize) {
+    if dst_width == 0 {
+        return;
+    }
+    let src_bytes = dst_width * 2;
+    let top = &top[..src_bytes];
+    let bottom = &bottom[..src_bytes];
+    let dst = &mut dst[..dst_width];
+
+    let (t_octs, t_tail) = top.as_chunks::<8>();
+    let (b_octs, b_tail) = bottom.as_chunks::<8>();
+    let (d_quads, d_tail) = dst.as_chunks_mut::<4>();
+
+    for ((d, t), b) in d_quads.iter_mut().zip(t_octs).zip(b_octs) {
+        let t0 = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+        let b0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let t1 = u32::from_le_bytes([t[4], t[5], t[6], t[7]]);
+        let b1 = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let p01 = box2_r8_pair_u32(t0, b0);
+        let p23 = box2_r8_pair_u32(t1, b1);
+        *d = (p01 | (p23 << 16)).to_le_bytes();
+    }
+
+    for (i, d) in d_tail.iter_mut().enumerate() {
+        let x = i * 2;
+        let s = t_tail[x] as u16 + t_tail[x + 1] as u16 + b_tail[x] as u16 + b_tail[x + 1] as u16;
+        *d = ((s + 2) >> 2) as u8;
+    }
+}
+
+/// Row-band helper: 4-pixel SWAR 2×2 box-average grayscale pyramid downscaler (`R8` → half-res
+/// `R8`, e.g. `1920×1080 → 960×540` or `1280×720 → 640×360`) over half-res output rows `y_range`,
+/// with exact N-core band split parity. Zero division, zero floats, zero allocation, zero `unsafe`.
+pub fn r8_box_downscale_2x_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    if dst_width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        let top = &src[(2 * y) * src_stride..];
+        let bot = &src[(2 * y + 1) * src_stride..];
+        r8_box_downscale_2x_row(
+            top,
+            bot,
+            &mut dst_band[(y - start) * dst_stride..],
+            dst_width,
+        );
+    }
+}
+
+/// 4-pixel 32-bit SWAR 4×4 box-average grayscale pyramid downscaler (`R8` → quarter-res `R8`,
+/// exact `(sum_16 + 8) >> 4`), reading 16 bytes × 4 rows (64 source bytes) per 4-byte output
+/// store (zero division, zero floats, zero allocation, zero `unsafe`).
+pub fn r8_box_downscale_4x_row(rows: [&[u8]; 4], dst: &mut [u8], dst_width: usize) {
+    if dst_width == 0 {
+        return;
+    }
+    let src_bytes = dst_width * 4;
+    let r0 = &rows[0][..src_bytes];
+    let r1 = &rows[1][..src_bytes];
+    let r2 = &rows[2][..src_bytes];
+    let r3 = &rows[3][..src_bytes];
+    let dst = &mut dst[..dst_width];
+
+    let (r0_q, r0_t) = r0.as_chunks::<16>();
+    let (r1_q, r1_t) = r1.as_chunks::<16>();
+    let (r2_q, r2_t) = r2.as_chunks::<16>();
+    let (r3_q, r3_t) = r3.as_chunks::<16>();
+    let (d_q, d_t) = dst.as_chunks_mut::<4>();
+
+    for ((((d, s0), s1), s2), s3) in d_q.iter_mut().zip(r0_q).zip(r1_q).zip(r2_q).zip(r3_q) {
+        let c0 = s0.as_chunks::<4>().0;
+        let c1 = s1.as_chunks::<4>().0;
+        let c2 = s2.as_chunks::<4>().0;
+        let c3 = s3.as_chunks::<4>().0;
+        let p0 = box4_luma_one_u32(
+            u32::from_le_bytes(c0[0]),
+            u32::from_le_bytes(c1[0]),
+            u32::from_le_bytes(c2[0]),
+            u32::from_le_bytes(c3[0]),
+        );
+        let p1 = box4_luma_one_u32(
+            u32::from_le_bytes(c0[1]),
+            u32::from_le_bytes(c1[1]),
+            u32::from_le_bytes(c2[1]),
+            u32::from_le_bytes(c3[1]),
+        );
+        let p2 = box4_luma_one_u32(
+            u32::from_le_bytes(c0[2]),
+            u32::from_le_bytes(c1[2]),
+            u32::from_le_bytes(c2[2]),
+            u32::from_le_bytes(c3[2]),
+        );
+        let p3 = box4_luma_one_u32(
+            u32::from_le_bytes(c0[3]),
+            u32::from_le_bytes(c1[3]),
+            u32::from_le_bytes(c2[3]),
+            u32::from_le_bytes(c3[3]),
+        );
+        *d = [p0, p1, p2, p3];
+    }
+
+    for ((((d, s0), s1), s2), s3) in d_t
+        .iter_mut()
+        .zip(r0_t.as_chunks::<4>().0)
+        .zip(r1_t.as_chunks::<4>().0)
+        .zip(r2_t.as_chunks::<4>().0)
+        .zip(r3_t.as_chunks::<4>().0)
+    {
+        *d = box4_luma_one_u32(
+            u32::from_le_bytes(*s0),
+            u32::from_le_bytes(*s1),
+            u32::from_le_bytes(*s2),
+            u32::from_le_bytes(*s3),
+        );
+    }
+}
+
+/// Row-band helper: 4-pixel SWAR 4×4 box-average grayscale pyramid downscaler (`R8` → quarter-res
+/// `R8`, e.g. `1920×1080 → 480×270` or `1280×720 → 320×180`) over quarter-res output rows
+/// `y_range`, with exact N-core band split parity. Zero division, zero floats, zero allocation,
+/// zero `unsafe`.
+pub fn r8_box_downscale_4x_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    dst_width: usize,
+    y_range: Range<usize>,
+) {
+    if dst_width == 0 || y_range.is_empty() {
+        return;
+    }
+    let start = y_range.start;
+    for y in y_range {
+        let base = (4 * y) * src_stride;
+        let rows = [
+            &src[base..],
+            &src[base + src_stride..],
+            &src[base + 2 * src_stride..],
+            &src[base + 3 * src_stride..],
+        ];
+        r8_box_downscale_4x_row(rows, &mut dst_band[(y - start) * dst_stride..], dst_width);
+    }
+}
+
+/// Detected FAST-9 keypoint corner returned by [`r8_fast9_corners_band`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FastCorner {
+    pub x: u16,
+    pub y: u16,
+    /// Maximum FAST-9 contiguous-arc contrast (`1..=255`, strictly `> threshold`).
+    pub score: u8,
+}
+
+#[inline(always)]
+const fn fast9_has_contiguous_9(mask16: u32) -> bool {
+    let m = mask16 | (mask16 << 16);
+    let m2 = m & (m >> 1);
+    let m4 = m2 & (m2 >> 2);
+    let m8 = m4 & (m4 >> 4);
+    (m8 & (m >> 8)) != 0
+}
+
+/// Evaluates FAST-9 corner response at interior pixel `(x, y)` (`3 <= x < width - 3`,
+/// `3 <= y < height - 3`), returning `0` if not a corner at `threshold` or its contrast score
+/// (`1..=255`, strictly `> threshold`) when detected.
+#[inline(always)]
+fn fast9_score_at(src: &[u8], stride: usize, x: usize, y: usize, threshold: u8) -> u8 {
+    let row0 = y * stride;
+    let c = src[row0 + x] as i16;
+    let t = threshold as i16;
+    let hi = c + t;
+    let lo = c - t;
+
+    // 1. Fast 2-cardinal (N/S) then 4-cardinal (N/S/E/W) prefilter:
+    //    Any 9-contiguous arc on the 16-px Bresenham ring MUST include >= 1 of {N, S}
+    //    AND >= 1 of {E, W} (zero false negatives for FAST-9, rejects >95% of pixels).
+    let r_m3 = (y - 3) * stride;
+    let r_p3 = (y + 3) * stride;
+    let p0 = src[r_m3 + x] as i16;
+    let p8 = src[r_p3 + x] as i16;
+    let b_ns = (p0 > hi) || (p8 > hi);
+    let d_ns = (p0 < lo) || (p8 < lo);
+    if !b_ns && !d_ns {
+        return 0;
+    }
+
+    let p4 = src[row0 + x + 3] as i16;
+    let p12 = src[row0 + x - 3] as i16;
+    let can_bright = b_ns && ((p4 > hi) || (p12 > hi));
+    let can_dark = d_ns && ((p4 < lo) || (p12 < lo));
+    if !can_bright && !can_dark {
+        return 0;
+    }
+
+    // 2. Load the remaining 12 ring pixels and build 16-bit bright/dark masks.
+    let r_m2 = (y - 2) * stride;
+    let r_m1 = (y - 1) * stride;
+    let r_p1 = (y + 1) * stride;
+    let r_p2 = (y + 2) * stride;
+    let ring: [i16; 16] = [
+        p0,
+        src[r_m3 + x + 1] as i16,
+        src[r_m2 + x + 2] as i16,
+        src[r_m1 + x + 3] as i16,
+        p4,
+        src[r_p1 + x + 3] as i16,
+        src[r_p2 + x + 2] as i16,
+        src[r_p3 + x + 1] as i16,
+        p8,
+        src[r_p3 + x - 1] as i16,
+        src[r_p2 + x - 2] as i16,
+        src[r_p1 + x - 3] as i16,
+        p12,
+        src[r_m1 + x - 3] as i16,
+        src[r_m2 + x - 2] as i16,
+        src[r_m3 + x - 1] as i16,
+    ];
+
+    let mut b_mask = 0u32;
+    let mut d_mask = 0u32;
+    for (k, &p) in ring.iter().enumerate() {
+        b_mask |= u32::from(p > hi) << k;
+        d_mask |= u32::from(p < lo) << k;
+    }
+
+    let is_bright = can_bright && fast9_has_contiguous_9(b_mask);
+    let is_dark = can_dark && fast9_has_contiguous_9(d_mask);
+    if !is_bright && !is_dark {
+        return 0;
+    }
+
+    // 3. Exact FAST-9 contrast score: max over 16 starting positions of min(9-arc contrast).
+    let mut best = 0i16;
+    if is_bright {
+        for s in 0..16 {
+            let mut m = 255i16;
+            for k in 0..9 {
+                let d = ring[(s + k) & 15] - c;
+                if d < m {
+                    m = d;
+                }
+            }
+            if m > best {
+                best = m;
+            }
+        }
+    }
+    if is_dark {
+        for s in 0..16 {
+            let mut m = 255i16;
+            for k in 0..9 {
+                let d = c - ring[(s + k) & 15];
+                if d < m {
+                    m = d;
+                }
+            }
+            if m > best {
+                best = m;
+            }
+        }
+    }
+    best.clamp(1, 255) as u8
+}
+
+/// Pure-integer, zero-allocation FAST-9 corner detector on `R8` luma over rows `y_range`, writing
+/// up to `out.len()` detected corners into `out` and returning the number of corners written.
+///
+/// Uses the standard 16-pixel Bresenham circle (radius `3`) with a 2-cardinal / 4-cardinal fast
+/// rejection prefilter and branchless 16-bit wraparound contiguous-9 test.
+///
+/// When `nms` is `true`, performs exact 3×3 non-maximum suppression directly against `src` with
+/// deterministic raster tie-breaking (`s > prev_nb && s >= next_nb`) — zero scratch buffers, zero
+/// heap allocation, and **exact N-core band split parity** even right across `y_range` boundaries.
+/// Zero floats, zero division, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_fast9_corners_band(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    threshold: u8,
+    nms: bool,
+    y_range: Range<usize>,
+    out: &mut [FastCorner],
+) -> usize {
+    if width < 7 || height < 7 || out.is_empty() || y_range.is_empty() {
+        return 0;
+    }
+    let y_start = y_range.start.max(3);
+    let y_end = y_range.end.min(height - 3).min(u16::MAX as usize + 1);
+    let x_end = (width - 3).min(u16::MAX as usize + 1);
+    if y_start >= y_end || x_end <= 3 {
+        return 0;
+    }
+    let max_y_in = height - 3;
+    let max_x_in = width - 3;
+
+    let mut count = 0usize;
+    let cap = out.len();
+
+    for y in y_start..y_end {
+        for x in 3..x_end {
+            let s = fast9_score_at(src, src_stride, x, y, threshold);
+            if s == 0 {
+                continue;
+            }
+            if nms {
+                // Check 4 raster-preceding neighbors with strict `>`, and 4 raster-following
+                // neighbors with `>=` so adjacent equal-score plateaus deterministically keep
+                // their first pixel regardless of N-core band split boundaries.
+                let mut suppressed = false;
+                let prev_nbs = [(x - 1, y - 1), (x, y - 1), (x + 1, y - 1), (x - 1, y)];
+                for (nx, ny) in prev_nbs {
+                    if nx >= 3
+                        && nx < max_x_in
+                        && ny >= 3
+                        && ny < max_y_in
+                        && fast9_score_at(src, src_stride, nx, ny, threshold) >= s
+                    {
+                        suppressed = true;
+                        break;
+                    }
+                }
+                if suppressed {
+                    continue;
+                }
+                let next_nbs = [(x + 1, y), (x - 1, y + 1), (x, y + 1), (x + 1, y + 1)];
+                for (nx, ny) in next_nbs {
+                    if nx >= 3
+                        && nx < max_x_in
+                        && ny >= 3
+                        && ny < max_y_in
+                        && fast9_score_at(src, src_stride, nx, ny, threshold) > s
+                    {
+                        suppressed = true;
+                        break;
+                    }
+                }
+                if suppressed {
+                    continue;
+                }
+            }
+
+            out[count] = FastCorner {
+                x: x as u16,
+                y: y as u16,
+                score: s,
+            };
+            count += 1;
+            if count == cap {
+                return count;
+            }
+        }
+    }
+    count
+}
+
 /// Compact latency distribution summary for [`draw_latency_bars_rgb565`] and
 /// [`Rgb565Canvas::draw_latency_bars_rgb565`]: strictly `AVG / P50 / P90 / P99 / MAX` (omitting
 /// `min`).
@@ -20879,5 +21612,380 @@ mod tests {
             .to_bytes(),
         );
         assert_eq!(decode_btc4x4_delta(&mut dec_ref, &oob), 0);
+    }
+
+    #[test]
+    fn decode_btc4x4_to_rgb565_1x_and_2x_le_be_match_oracles_and_splits() {
+        for &(w, h) in &[(1usize, 1usize), (3, 5), (13, 9), (16, 12), (21, 17)] {
+            let bx = Btc4x4::blocks_x(w);
+            let by = Btc4x4::blocks_y(h);
+            let blk_s = bx * 4 + 4;
+            let src_s = w + 3;
+            let src: std::vec::Vec<u8> = (0..src_s * h)
+                .map(|i| ((i * 61 + 23) & 0xFF) as u8)
+                .collect();
+
+            let mut blks = vec![0u8; blk_s * by];
+            encode_r8_btc4x4_band(&src, src_s, w, h, &mut blks, blk_s, 0..by);
+
+            let mut r8 = vec![0u8; w * h];
+            decode_r8_btc4x4_band(&blks, blk_s, w, h, &mut r8, w, 0..by);
+
+            // 1x LE & BE oracle via gray8_to_rgb565_{le,be}_row.
+            let dst1_s = w * 2 + 6;
+            let mut want1_le = vec![0xAAu8; dst1_s * h];
+            let mut want1_be = vec![0xBBu8; dst1_s * h];
+            for y in 0..h {
+                gray8_to_rgb565_le_row(
+                    &r8[y * w..(y + 1) * w],
+                    &mut want1_le[y * dst1_s..y * dst1_s + w * 2],
+                    w,
+                );
+                gray8_to_rgb565_be_row(
+                    &r8[y * w..(y + 1) * w],
+                    &mut want1_be[y * dst1_s..y * dst1_s + w * 2],
+                    w,
+                );
+            }
+
+            let mut got1_le = vec![0xAAu8; dst1_s * h];
+            let mut got1_be = vec![0xBBu8; dst1_s * h];
+            crate::isp::decode_btc4x4_to_rgb565_le_band(
+                &blks,
+                blk_s,
+                w,
+                h,
+                &mut got1_le,
+                dst1_s,
+                0..by,
+            );
+            crate::isp::decode_btc4x4_to_rgb565_be_band(
+                &blks,
+                blk_s,
+                w,
+                h,
+                &mut got1_be,
+                dst1_s,
+                0..by,
+            );
+            assert_eq!(got1_le, want1_le, "btc->rgb565 1x LE {w}x{h}");
+            assert_eq!(got1_be, want1_be, "btc->rgb565 1x BE {w}x{h}");
+
+            // 2x LE & BE oracle: each pixel duplicated 2x2.
+            let (w2, h2) = (w * 2, h * 2);
+            let dst2_s = w2 * 2 + 4;
+            let mut want2_le = vec![0xCCu8; dst2_s * h2];
+            let mut want2_be = vec![0xDDu8; dst2_s * h2];
+            for sy in 0..h {
+                for sx in 0..w {
+                    let g = r8[sy * w + sx];
+                    let le = rgb565_le(g, g, g);
+                    let be = rgb565_be(g, g, g);
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let off = (sy * 2 + dy) * dst2_s + (sx * 2 + dx) * 2;
+                            want2_le[off..off + 2].copy_from_slice(&le);
+                            want2_be[off..off + 2].copy_from_slice(&be);
+                        }
+                    }
+                }
+            }
+
+            let mut got2_le = vec![0xCCu8; dst2_s * h2];
+            let mut got2_be = vec![0xDDu8; dst2_s * h2];
+            crate::isp::decode_btc4x4_to_rgb565_scale2x_le_band(
+                &blks,
+                blk_s,
+                w,
+                h,
+                &mut got2_le,
+                dst2_s,
+                0..by,
+            );
+            crate::isp::decode_btc4x4_to_rgb565_scale2x_be_band(
+                &blks,
+                blk_s,
+                w,
+                h,
+                &mut got2_be,
+                dst2_s,
+                0..by,
+            );
+            assert_eq!(got2_le, want2_le, "btc->rgb565 2x LE {w}x{h}");
+            assert_eq!(got2_be, want2_be, "btc->rgb565 2x BE {w}x{h}");
+
+            // 3-way N-core band split parity on both 1x and 2x.
+            if by >= 3 {
+                let (s1, s2) = (1usize, by / 2 + 1);
+                let mut sp1 = vec![0xAAu8; dst1_s * h];
+                {
+                    let (b0, rest) = sp1.split_at_mut((s1 * 4) * dst1_s);
+                    let (b1, b2) = rest.split_at_mut(((s2 - s1) * 4) * dst1_s);
+                    decode_btc4x4_to_rgb565_le_band(&blks, blk_s, w, h, b0, dst1_s, 0..s1);
+                    decode_btc4x4_to_rgb565_le_band(&blks, blk_s, w, h, b1, dst1_s, s1..s2);
+                    decode_btc4x4_to_rgb565_le_band(&blks, blk_s, w, h, b2, dst1_s, s2..by);
+                }
+                assert_eq!(sp1, want1_le, "btc->rgb565 1x split {w}x{h}");
+
+                let mut sp2 = vec![0xDDu8; dst2_s * h2];
+                {
+                    let (b0, rest) = sp2.split_at_mut((s1 * 8) * dst2_s);
+                    let (b1, b2) = rest.split_at_mut(((s2 - s1) * 8) * dst2_s);
+                    decode_btc4x4_to_rgb565_scale2x_be_band(&blks, blk_s, w, h, b0, dst2_s, 0..s1);
+                    decode_btc4x4_to_rgb565_scale2x_be_band(&blks, blk_s, w, h, b1, dst2_s, s1..s2);
+                    decode_btc4x4_to_rgb565_scale2x_be_band(&blks, blk_s, w, h, b2, dst2_s, s2..by);
+                }
+                assert_eq!(sp2, want2_be, "btc->rgb565 2x split {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn r8_box_downscale_2x_and_4x_match_oracles_and_split_bands() {
+        for &dw in &[1usize, 2, 3, 4, 5, 7, 8, 13, 19] {
+            for &dh in &[1usize, 2, 5, 11] {
+                let dst_s = dw + 3;
+
+                // 2x box downscale
+                let (sw2, sh2) = (dw * 2, dh * 2);
+                let src2_s = sw2 + 5;
+                let src2: std::vec::Vec<u8> = (0..src2_s * sh2)
+                    .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+                    .collect();
+                let mut want2 = vec![0x55u8; dst_s * dh];
+                for y in 0..dh {
+                    for x in 0..dw {
+                        let s = src2[(2 * y) * src2_s + 2 * x] as u32
+                            + src2[(2 * y) * src2_s + 2 * x + 1] as u32
+                            + src2[(2 * y + 1) * src2_s + 2 * x] as u32
+                            + src2[(2 * y + 1) * src2_s + 2 * x + 1] as u32;
+                        want2[y * dst_s + x] = ((s + 2) >> 2) as u8;
+                    }
+                }
+                let mut got2 = vec![0x55u8; dst_s * dh];
+                crate::isp::r8_box_downscale_2x_band(&src2, src2_s, &mut got2, dst_s, dw, 0..dh);
+                assert_eq!(got2, want2, "r8_box_downscale_2x {dw}x{dh}");
+
+                // 4x box downscale
+                let (sw4, sh4) = (dw * 4, dh * 4);
+                let src4_s = sw4 + 7;
+                let src4: std::vec::Vec<u8> = (0..src4_s * sh4)
+                    .map(|i| ((i * 97 + 31) & 0xFF) as u8)
+                    .collect();
+                let mut want4 = vec![0x77u8; dst_s * dh];
+                for y in 0..dh {
+                    for x in 0..dw {
+                        let mut s = 0u32;
+                        for dy in 0..4 {
+                            for dx in 0..4 {
+                                s += src4[(4 * y + dy) * src4_s + 4 * x + dx] as u32;
+                            }
+                        }
+                        want4[y * dst_s + x] = ((s + 8) >> 4) as u8;
+                    }
+                }
+                let mut got4 = vec![0x77u8; dst_s * dh];
+                crate::isp::r8_box_downscale_4x_band(&src4, src4_s, &mut got4, dst_s, dw, 0..dh);
+                assert_eq!(got4, want4, "r8_box_downscale_4x {dw}x{dh}");
+
+                if dh >= 5 {
+                    let (s1, s2) = (2usize, dh / 2 + 1);
+                    let mut sp2 = vec![0x55u8; dst_s * dh];
+                    let mut sp4 = vec![0x77u8; dst_s * dh];
+                    {
+                        let (b0, r) = sp2.split_at_mut(s1 * dst_s);
+                        let (b1, b2) = r.split_at_mut((s2 - s1) * dst_s);
+                        r8_box_downscale_2x_band(&src2, src2_s, b0, dst_s, dw, 0..s1);
+                        r8_box_downscale_2x_band(&src2, src2_s, b1, dst_s, dw, s1..s2);
+                        r8_box_downscale_2x_band(&src2, src2_s, b2, dst_s, dw, s2..dh);
+                    }
+                    {
+                        let (b0, r) = sp4.split_at_mut(s1 * dst_s);
+                        let (b1, b2) = r.split_at_mut((s2 - s1) * dst_s);
+                        r8_box_downscale_4x_band(&src4, src4_s, b0, dst_s, dw, 0..s1);
+                        r8_box_downscale_4x_band(&src4, src4_s, b1, dst_s, dw, s1..s2);
+                        r8_box_downscale_4x_band(&src4, src4_s, b2, dst_s, dw, s2..dh);
+                    }
+                    assert_eq!(sp2, want2);
+                    assert_eq!(sp4, want4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r8_fast9_corners_matches_naive_oracle_nms_and_split_bands() {
+        // 1. Exhaustive verification of fast9_has_contiguous_9 across all 65,536 16-bit masks.
+        for mask in 0u32..=0xFFFF {
+            let mut naive = false;
+            for start in 0..16 {
+                let mut ok = true;
+                for k in 0..9 {
+                    if ((mask >> ((start + k) & 15)) & 1) == 0 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    naive = true;
+                    break;
+                }
+            }
+            assert_eq!(fast9_has_contiguous_9(mask), naive, "mask=0x{mask:04x}");
+        }
+
+        // 2. Synthetic scene: flat background, straight edge (0 corners), bright square, dark
+        //    square, checkerboard, and mild texture, with padded stride.
+        const OFF: [(isize, isize); 16] = [
+            (0, -3),
+            (1, -3),
+            (2, -2),
+            (3, -1),
+            (3, 0),
+            (3, 1),
+            (2, 2),
+            (1, 3),
+            (0, 3),
+            (-1, 3),
+            (-2, 2),
+            (-3, 1),
+            (-3, 0),
+            (-3, -1),
+            (-2, -2),
+            (-1, -3),
+        ];
+
+        let (w, h) = (40usize, 32usize);
+        let stride = w + 5;
+        let mut img = vec![120u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (8..16).contains(&x) && (7..15).contains(&y) {
+                    235 // bright square -> 4 sharp corners
+                } else if (22..31).contains(&x) && (6..14).contains(&y) {
+                    15 // dark square -> 4 sharp corners
+                } else if (10..30).contains(&x) && (19..27).contains(&y) {
+                    if ((x / 4) ^ (y / 4)) & 1 != 0 {
+                        210
+                    } else {
+                        40
+                    }
+                } else {
+                    120 + (((x * 3 + y * 5) & 7) as u8)
+                };
+                img[y * stride + x] = v;
+            }
+        }
+
+        // Independent naive FAST-9 oracle (no cardinal prefilter, no bitmask tricks).
+        let naive_score = |x: usize, y: usize, thr: u8| -> u8 {
+            let c = img[y * stride + x] as i16;
+            let t = thr as i16;
+            let mut ring = [0i16; 16];
+            for (k, &(dx, dy)) in OFF.iter().enumerate() {
+                ring[k] =
+                    img[((y as isize + dy) as usize) * stride + (x as isize + dx) as usize] as i16;
+            }
+            let mut best = 0i16;
+            for start in 0..16 {
+                let mut min_b = 255i16;
+                let mut min_d = 255i16;
+                for k in 0..9 {
+                    let p = ring[(start + k) & 15];
+                    min_b = min_b.min(p - c);
+                    min_d = min_d.min(c - p);
+                }
+                if min_b > t {
+                    best = best.max(min_b);
+                }
+                if min_d > t {
+                    best = best.max(min_d);
+                }
+            }
+            best.clamp(0, 255) as u8
+        };
+
+        for thr in [15u8, 40, 80] {
+            let mut want_raw = std::vec::Vec::new();
+            let mut scores = vec![0u8; w * h];
+            for y in 3..h - 3 {
+                for x in 3..w - 3 {
+                    let s = naive_score(x, y, thr);
+                    scores[y * w + x] = s;
+                    if s > 0 {
+                        want_raw.push(FastCorner {
+                            x: x as u16,
+                            y: y as u16,
+                            score: s,
+                        });
+                    }
+                }
+            }
+            assert!(!want_raw.is_empty());
+
+            let mut want_nms = std::vec::Vec::new();
+            for c in &want_raw {
+                let (x, y, s) = (c.x as usize, c.y as usize, c.score);
+                let mut keep = true;
+                for dy in -1isize..=1 {
+                    for dx in -1isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let ns =
+                            scores[(y as isize + dy) as usize * w + (x as isize + dx) as usize];
+                        let is_prev = dy < 0 || (dy == 0 && dx < 0);
+                        if (is_prev && ns >= s) || (!is_prev && ns > s) {
+                            keep = false;
+                            break;
+                        }
+                    }
+                    if !keep {
+                        break;
+                    }
+                }
+                if keep {
+                    want_nms.push(*c);
+                }
+            }
+
+            let mut buf = vec![FastCorner::default(); 512];
+            let n_raw =
+                crate::isp::r8_fast9_corners_band(&img, stride, w, h, thr, false, 0..h, &mut buf);
+            assert_eq!(&buf[..n_raw], want_raw.as_slice(), "FAST-9 raw thr={thr}");
+
+            let n_nms =
+                crate::isp::r8_fast9_corners_band(&img, stride, w, h, thr, true, 0..h, &mut buf);
+            assert_eq!(&buf[..n_nms], want_nms.as_slice(), "FAST-9 NMS thr={thr}");
+            assert!(n_nms < n_raw, "NMS should thin clusters");
+
+            // 3-way N-core band split parity right through the corners (y=11, y=21)!
+            for nms in [false, true] {
+                let mut split_all = std::vec::Vec::new();
+                for r in [0..11, 11..21, 21..h] {
+                    let mut sub = vec![FastCorner::default(); 512];
+                    let n = r8_fast9_corners_band(&img, stride, w, h, thr, nms, r, &mut sub);
+                    split_all.extend_from_slice(&sub[..n]);
+                }
+                let want = if nms { &want_nms } else { &want_raw };
+                assert_eq!(split_all, *want, "FAST-9 split parity thr={thr} nms={nms}");
+            }
+        }
+
+        // Fixed-capacity truncation, flat image (0 corners), and tiny image (<7x7 -> 0 corners).
+        let mut small_out = [FastCorner::default(); 5];
+        assert_eq!(
+            r8_fast9_corners_band(&img, stride, w, h, 20, true, 0..h, &mut small_out),
+            5
+        );
+        let flat = vec![100u8; 32 * 32];
+        assert_eq!(
+            r8_fast9_corners_band(&flat, 32, 32, 32, 10, true, 0..32, &mut small_out),
+            0
+        );
+        assert_eq!(
+            r8_fast9_corners_band(&flat, 6, 6, 6, 10, true, 0..6, &mut small_out),
+            0
+        );
     }
 }
