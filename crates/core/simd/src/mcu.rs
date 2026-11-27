@@ -12584,6 +12584,586 @@ pub fn r8_fast9_corners_band(
     count
 }
 
+/// Patch half-size (`15` px → `31×31` patch) sampled by [`r8_brief256_extract`].
+pub const BRIEF256_PATCH_RADIUS: usize = 15;
+
+/// Compile-time deterministic isotropic Gaussian-like 256-pair sampling pattern inside `[-15, 15]`
+/// (`sigma ≈ 5.5` via sum of 3 uniform `[-5, 5]` draws, rejecting degenerate `(x1, y1) == (x2, y2)`
+/// pairs). Stored as a 1024-byte `.rodata` table with zero runtime initialization cost.
+const fn build_brief256_pairs() -> [(i8, i8, i8, i8); 256] {
+    let mut pairs = [(0i8, 0i8, 0i8, 0i8); 256];
+    let mut state = 0x9E37_79B9u32;
+
+    const fn next_gauss(s: u32) -> (i8, u32) {
+        let s1 = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let u1 = (((s1 >> 16) % 11) as i8) - 5;
+        let s2 = s1.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let u2 = (((s2 >> 16) % 11) as i8) - 5;
+        let s3 = s2.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let u3 = (((s3 >> 16) % 11) as i8) - 5;
+        (u1 + u2 + u3, s3)
+    }
+
+    let mut i = 0usize;
+    while i < 256 {
+        let (x1, s1) = next_gauss(state);
+        let (y1, s2) = next_gauss(s1);
+        let (x2, s3) = next_gauss(s2);
+        let (y2, s4) = next_gauss(s3);
+        state = s4;
+        if x1 == x2 && y1 == y2 {
+            continue;
+        }
+        pairs[i] = (x1, y1, x2, y2);
+        i += 1;
+    }
+    pairs
+}
+
+const BRIEF256_PAIRS: [(i8, i8, i8, i8); 256] = build_brief256_pairs();
+
+/// 256-bit binary feature descriptor (`[u32; 8]` = 32 bytes) extracted around a [`FastCorner`] via
+/// [`r8_brief256_extract`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Brief256(pub [u32; 8]);
+
+impl Brief256 {
+    /// Hamming distance (`0..=256`) between `self` and `other`.
+    #[inline(always)]
+    pub const fn hamming(&self, other: &Self) -> u16 {
+        brief256_hamming(self, other)
+    }
+}
+
+/// Exact Hamming distance (`0..=256`) between two [`Brief256`] binary descriptors using
+/// `u32::count_ones` (pure `#![no_std]`, zero floats, zero allocation, zero `unsafe`).
+#[inline(always)]
+pub const fn brief256_hamming(a: &Brief256, b: &Brief256) -> u16 {
+    ((a.0[0] ^ b.0[0]).count_ones()
+        + (a.0[1] ^ b.0[1]).count_ones()
+        + (a.0[2] ^ b.0[2]).count_ones()
+        + (a.0[3] ^ b.0[3]).count_ones()
+        + (a.0[4] ^ b.0[4]).count_ones()
+        + (a.0[5] ^ b.0[5]).count_ones()
+        + (a.0[6] ^ b.0[6]).count_ones()
+        + (a.0[7] ^ b.0[7]).count_ones()) as u16
+}
+
+/// Extracts [`Brief256`] 256-bit binary descriptors from an `R8` luma image for a slice of
+/// [`FastCorner`] keypoints (1:1 aligned with `corners[..n]` where `n = corners.len().min(out.len())`),
+/// returning the number of descriptors written.
+///
+/// Interior keypoints (`15 <= x < width - 15`, `15 <= y < height - 15`) run the direct unchecked
+/// fast path; keypoints near the image border clamp patch coordinates safely to `[0, width - 1] ×
+/// [0, height - 1]`. Pure `#![no_std]`, zero floats, zero division, zero allocation, zero `unsafe`.
+pub fn r8_brief256_extract(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    corners: &[FastCorner],
+    out: &mut [Brief256],
+) -> usize {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    let n = corners.len().min(out.len());
+    let max_x = (width - 1) as isize;
+    let max_y = (height - 1) as isize;
+    let r = BRIEF256_PATCH_RADIUS;
+
+    for (corner, dst) in corners[..n].iter().zip(out[..n].iter_mut()) {
+        let cx = (corner.x as usize).min(width - 1);
+        let cy = (corner.y as usize).min(height - 1);
+        let interior = cx >= r && cx + r < width && cy >= r && cy + r < height;
+        let mut words = [0u32; 8];
+
+        if interior {
+            let cx_i = cx as isize;
+            let cy_i = cy as isize;
+            for (wi, chunk) in BRIEF256_PAIRS.as_chunks::<32>().0.iter().enumerate() {
+                let mut w = 0u32;
+                for (bit, &(x1, y1, x2, y2)) in chunk.iter().enumerate() {
+                    let p1 = src[((cy_i + y1 as isize) as usize) * src_stride
+                        + (cx_i + x1 as isize) as usize];
+                    let p2 = src[((cy_i + y2 as isize) as usize) * src_stride
+                        + (cx_i + x2 as isize) as usize];
+                    w |= u32::from(p1 < p2) << bit;
+                }
+                words[wi] = w;
+            }
+        } else {
+            let cx_i = cx as isize;
+            let cy_i = cy as isize;
+            for (wi, chunk) in BRIEF256_PAIRS.as_chunks::<32>().0.iter().enumerate() {
+                let mut w = 0u32;
+                for (bit, &(x1, y1, x2, y2)) in chunk.iter().enumerate() {
+                    let sx1 = (cx_i + x1 as isize).clamp(0, max_x) as usize;
+                    let sy1 = (cy_i + y1 as isize).clamp(0, max_y) as usize;
+                    let sx2 = (cx_i + x2 as isize).clamp(0, max_x) as usize;
+                    let sy2 = (cy_i + y2 as isize).clamp(0, max_y) as usize;
+                    w |=
+                        u32::from(src[sy1 * src_stride + sx1] < src[sy2 * src_stride + sx2]) << bit;
+                }
+                words[wi] = w;
+            }
+        }
+        *dst = Brief256(words);
+    }
+    n
+}
+
+/// One matched BRIEF-256 descriptor pair returned by [`brief256_match_ratio`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BriefMatch {
+    pub query_idx: u16,
+    pub train_idx: u16,
+    /// Hamming distance (`0..=256`) between `query[query_idx]` and `train[train_idx]`.
+    pub distance: u16,
+}
+
+/// Pure-integer brute-force [`Brief256`] matcher with maximum Hamming distance threshold and
+/// Lowe's second-best ratio test (`best_dist * ratio_den <= second_best_dist * ratio_num`, e.g.
+/// `ratio_num = 3, ratio_den = 4` for `0.75×`).
+///
+/// Writes up to `out.len()` accepted [`BriefMatch`] pairs into `out` and returns the count
+/// written. When `train.len() == 1` or `ratio_den == 0`, skips the ratio test and accepts iff
+/// `best_dist <= max_hamming`. Pure `#![no_std]`, zero floats, zero division, zero allocation,
+/// zero `unsafe`.
+pub fn brief256_match_ratio(
+    query: &[Brief256],
+    train: &[Brief256],
+    max_hamming: u16,
+    ratio_num: u16,
+    ratio_den: u16,
+    out: &mut [BriefMatch],
+) -> usize {
+    if query.is_empty() || train.is_empty() || out.is_empty() {
+        return 0;
+    }
+    let q_len = query.len().min(u16::MAX as usize + 1);
+    let t_len = train.len().min(u16::MAX as usize + 1);
+    let cap = out.len();
+    let check_ratio = t_len >= 2 && ratio_den > 0 && ratio_num < ratio_den;
+    let rn = ratio_num as u32;
+    let rd = ratio_den as u32;
+
+    let mut count = 0usize;
+    for (qi, q) in query[..q_len].iter().enumerate() {
+        let mut best_d = u16::MAX;
+        let mut second_d = u16::MAX;
+        let mut best_ti = 0usize;
+
+        for (ti, t) in train[..t_len].iter().enumerate() {
+            let d = brief256_hamming(q, t);
+            if d < best_d {
+                second_d = best_d;
+                best_d = d;
+                best_ti = ti;
+            } else if d < second_d {
+                second_d = d;
+            }
+        }
+
+        if best_d <= max_hamming && (!check_ratio || (best_d as u32) * rd <= (second_d as u32) * rn)
+        {
+            out[count] = BriefMatch {
+                query_idx: qi as u16,
+                train_idx: best_ti as u16,
+                distance: best_d,
+            };
+            count += 1;
+            if count == cap {
+                return count;
+            }
+        }
+    }
+    count
+}
+
+/// Sparse optical-flow track result for one keypoint in Q4 fixed-point pixel coordinates
+/// (`16 == 1.0` pixel), produced by [`r8_track_corners_sad_band`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowTrack {
+    /// Refined tracked X position in Q4 (`x * 16 + sub_x`, saturating `i16`).
+    pub x_q4: i16,
+    /// Refined tracked Y position in Q4 (`y * 16 + sub_y`, saturating `i16`).
+    pub y_q4: i16,
+    /// Horizontal displacement from the input corner in Q4 (`x_q4 - corner.x * 16`).
+    pub dx_q4: i16,
+    /// Vertical displacement from the input corner in Q4 (`y_q4 - corner.y * 16`).
+    pub dy_q4: i16,
+    /// Minimum 7×7 patch SAD (`0..=12_495`, or `u16::MAX` when out of bounds).
+    pub sad: u16,
+    /// `true` when the keypoint stayed inside the 7×7 valid margin and achieved `sad <= max_sad`.
+    pub ok: bool,
+}
+
+#[inline(always)]
+fn sad_7x7_pruned(
+    tpl: &[u8; 49],
+    curr: &[u8],
+    curr_stride: usize,
+    cx: usize,
+    cy: usize,
+    limit: u32,
+) -> u32 {
+    let mut acc = 0u32;
+    let x0 = cx - 3;
+    let y0 = cy - 3;
+    for r in 0..7 {
+        let crow = &curr[(y0 + r) * curr_stride + x0..(y0 + r) * curr_stride + x0 + 7];
+        let trow = &tpl[r * 7..r * 7 + 7];
+        acc += crow[0].abs_diff(trow[0]) as u32
+            + crow[1].abs_diff(trow[1]) as u32
+            + crow[2].abs_diff(trow[2]) as u32
+            + crow[3].abs_diff(trow[3]) as u32
+            + crow[4].abs_diff(trow[4]) as u32
+            + crow[5].abs_diff(trow[5]) as u32
+            + crow[6].abs_diff(trow[6]) as u32;
+        if acc >= limit {
+            return acc;
+        }
+    }
+    acc
+}
+
+/// 1D parabolic subpixel vertex offset in Q4 (`[-8, +8]` == `[-0.5, +0.5]` px) around an integer
+/// SAD minimum `(sm, s0, sp)` using pure 32-bit integer arithmetic (zero floats, zero 64-bit div).
+#[inline(always)]
+const fn parabolic_sub_q4(sm: u32, s0: u32, sp: u32) -> i32 {
+    if s0 > sm || s0 > sp {
+        return 0;
+    }
+    let den = (sm + sp).saturating_sub(2 * s0) as i32;
+    if den <= 0 {
+        return 0;
+    }
+    let num = (sm as i32 - sp as i32) * 8;
+    let rounded = if num >= 0 {
+        (num + (den >> 1)) / den
+    } else {
+        (num - (den >> 1)) / den
+    };
+    if rounded < -8 {
+        -8
+    } else if rounded > 8 {
+        8
+    } else {
+        rounded
+    }
+}
+
+#[inline(always)]
+const fn clamp_i16(v: i32) -> i16 {
+    if v < i16::MIN as i32 {
+        i16::MIN
+    } else if v > i16::MAX as i32 {
+        i16::MAX
+    } else {
+        v as i16
+    }
+}
+
+/// Pure-integer, zero-allocation sparse 7×7 block-SAD optical-flow tracker with 1D parabolic Q4
+/// (`16 == 1.0` px) subpixel refinement over corner slice range `point_range` (`0..corners.len()`),
+/// writing `point_range.len()` [`FlowTrack`] results starting at `out_band[0]`.
+///
+/// - Clamps `search_radius` to `1..=8` (`3×3` up to `17×17` search window).
+/// - Copies each 7×7 template into a 49-byte stack buffer and seeds the search at `(0, 0)` for
+///   fast early-exit SAD pruning and stationary tie-breaking.
+/// - Guarantees **exact N-core point-range split parity** (`0..mid`, `mid..n` matches `0..n`
+///   bit-for-bit). Zero floats, zero 64-bit division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_track_corners_sad_band(
+    prev: &[u8],
+    prev_stride: usize,
+    curr: &[u8],
+    curr_stride: usize,
+    width: usize,
+    height: usize,
+    corners: &[FastCorner],
+    search_radius: usize,
+    max_sad: u16,
+    point_range: Range<usize>,
+    out_band: &mut [FlowTrack],
+) {
+    assert!(
+        point_range.end <= corners.len(),
+        "point_range end {} exceeds corners len {}",
+        point_range.end,
+        corners.len()
+    );
+    let len = point_range.len();
+    assert!(
+        out_band.len() >= len,
+        "out_band len {} smaller than point_range len {}",
+        out_band.len(),
+        len
+    );
+    if len == 0 {
+        return;
+    }
+
+    let r = search_radius.clamp(1, 8) as isize;
+    let valid_frame = width >= 7 && height >= 7;
+    let max_cx = width.saturating_sub(4);
+    let max_cy = height.saturating_sub(4);
+
+    let mut tpl = [0u8; 49];
+    let start = point_range.start;
+
+    for (idx, corner) in corners[point_range].iter().enumerate() {
+        let cx = corner.x as usize;
+        let cy = corner.y as usize;
+        let base_x_q4 = (cx as i32) * 16;
+        let base_y_q4 = (cy as i32) * 16;
+
+        if !valid_frame || cx < 3 || cx > max_cx || cy < 3 || cy > max_cy {
+            out_band[idx] = FlowTrack {
+                x_q4: clamp_i16(base_x_q4),
+                y_q4: clamp_i16(base_y_q4),
+                dx_q4: 0,
+                dy_q4: 0,
+                sad: u16::MAX,
+                ok: false,
+            };
+            continue;
+        }
+
+        // Load 7x7 template once into a 49-byte stack cache line.
+        let x0 = cx - 3;
+        let y0 = cy - 3;
+        for row in 0..7 {
+            let src_off = (y0 + row) * prev_stride + x0;
+            tpl[row * 7..row * 7 + 7].copy_from_slice(&prev[src_off..src_off + 7]);
+        }
+
+        // Seed at (0, 0) first for tight early-exit pruning and stationary tie-breaking.
+        let mut best_x = cx;
+        let mut best_y = cy;
+        let mut best_sad = sad_7x7_pruned(&tpl, curr, curr_stride, cx, cy, u32::MAX);
+
+        let min_sx = (cx as isize - r).max(3) as usize;
+        let max_sx = (cx as isize + r).min(max_cx as isize) as usize;
+        let min_sy = (cy as isize - r).max(3) as usize;
+        let max_sy = (cy as isize + r).min(max_cy as isize) as usize;
+
+        if best_sad > 0 {
+            for sy in min_sy..=max_sy {
+                for sx in min_sx..=max_sx {
+                    if sx == cx && sy == cy {
+                        continue;
+                    }
+                    let s = sad_7x7_pruned(&tpl, curr, curr_stride, sx, sy, best_sad);
+                    if s < best_sad {
+                        best_sad = s;
+                        best_x = sx;
+                        best_y = sy;
+                        if best_sad == 0 {
+                            break;
+                        }
+                    }
+                }
+                if best_sad == 0 {
+                    break;
+                }
+            }
+        }
+
+        let ok = best_sad <= max_sad as u32;
+        let (sub_x, sub_y) = if ok && best_sad > 0 {
+            let sx = if best_x > 3 && best_x < max_cx {
+                let sl = sad_7x7_pruned(&tpl, curr, curr_stride, best_x - 1, best_y, u32::MAX);
+                let sr = sad_7x7_pruned(&tpl, curr, curr_stride, best_x + 1, best_y, u32::MAX);
+                parabolic_sub_q4(sl, best_sad, sr)
+            } else {
+                0
+            };
+            let sy = if best_y > 3 && best_y < max_cy {
+                let su = sad_7x7_pruned(&tpl, curr, curr_stride, best_x, best_y - 1, u32::MAX);
+                let sd = sad_7x7_pruned(&tpl, curr, curr_stride, best_x, best_y + 1, u32::MAX);
+                parabolic_sub_q4(su, best_sad, sd)
+            } else {
+                0
+            };
+            (sx, sy)
+        } else {
+            (0, 0)
+        };
+
+        let x_q4 = (best_x as i32) * 16 + sub_x;
+        let y_q4 = (best_y as i32) * 16 + sub_y;
+        let _ = start;
+        out_band[idx] = FlowTrack {
+            x_q4: clamp_i16(x_q4),
+            y_q4: clamp_i16(y_q4),
+            dx_q4: clamp_i16(x_q4 - base_x_q4),
+            dy_q4: clamp_i16(y_q4 - base_y_q4),
+            sad: best_sad.min(u16::MAX as u32) as u16,
+            ok,
+        };
+    }
+}
+
+/// Styling options for [`draw_corners_and_flow_rgb565`] and
+/// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CornerFlowStyle {
+    /// Marker color for detected [`FastCorner`] keypoints.
+    pub corner_fg: [u8; 2],
+    /// Optional highlight color for strong keypoints (`score >= strong_score_threshold`).
+    pub strong_corner_fg: Option<[u8; 2]>,
+    /// Minimum FAST-9 score for [`Self::strong_corner_fg`] (default `80`).
+    pub strong_score_threshold: u8,
+    /// Motion vector line color for valid [`FlowTrack`] entries (`ok == true`).
+    pub flow_fg: [u8; 2],
+    /// Endpoint dot color at the tracked destination (`None` = reuse `flow_fg`).
+    pub flow_tip_fg: Option<[u8; 2]>,
+    /// Visual vector length scale in Q4 (`16 == 1.0×`, `32 == 2.0×`).
+    pub vector_scale_q4: u16,
+    /// Crosshair arm radius in pixels for each corner marker (`0` = 1×1, `1` = 3×3 `+` cross).
+    pub marker_radius: usize,
+}
+
+impl CornerFlowStyle {
+    /// High-contrast cyan/gold/emerald telemetry default style for framebuffer byte `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            corner_fg: order.rgb(56, 212, 248),
+            strong_corner_fg: Some(order.rgb(252, 212, 32)),
+            strong_score_threshold: 80,
+            flow_fg: order.rgb(48, 232, 128),
+            flow_tip_fg: Some(order.rgb(255, 96, 80)),
+            vector_scale_q4: 16,
+            marker_radius: 1,
+        }
+    }
+}
+
+#[inline(always)]
+const fn round_div16(v: i32) -> i32 {
+    if v >= 0 {
+        (v + 8) >> 4
+    } else {
+        -((-v + 8) >> 4)
+    }
+}
+
+#[inline(always)]
+const fn round_div256(v: i32) -> i32 {
+    if v >= 0 {
+        (v + 128) >> 8
+    } else {
+        -((-v + 128) >> 8)
+    }
+}
+
+/// Renders [`FastCorner`] keypoint markers and [`FlowTrack`] optical-flow motion vectors onto an
+/// `RGB565` framebuffer (either slice may be empty).
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`,
+/// endianness-agnostic, clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_corners_and_flow_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    corners: &[FastCorner],
+    tracks: &[FlowTrack],
+    style: CornerFlowStyle,
+) {
+    if fb_width == 0 || fb_height == 0 {
+        return;
+    }
+
+    // 1. Keypoint markers (clamped crosshair arms).
+    let mr = style.marker_radius;
+    for c in corners {
+        let cx = c.x as usize;
+        let cy = c.y as usize;
+        if cx >= fb_width || cy >= fb_height {
+            continue;
+        }
+        let col = if let Some(scol) = style.strong_corner_fg
+            && c.score >= style.strong_score_threshold
+        {
+            scol
+        } else {
+            style.corner_fg
+        };
+        if mr == 0 {
+            let off = cy * stride + cx * 2;
+            dst[off] = col[0];
+            dst[off + 1] = col[1];
+        } else {
+            let hx0 = cx.saturating_sub(mr);
+            let hx1 = (cx + mr).min(fb_width - 1);
+            draw_hline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                hx0,
+                cy,
+                hx1 - hx0 + 1,
+                col,
+            );
+            let vy0 = cy.saturating_sub(mr);
+            let vy1 = (cy + mr).min(fb_height - 1);
+            draw_vline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                cx,
+                vy0,
+                vy1 - vy0 + 1,
+                col,
+            );
+        }
+    }
+
+    // 2. Optical-flow motion vectors + tracked destination tip dots.
+    let scale = style.vector_scale_q4 as i32;
+    let tip_col = style.flow_tip_fg.unwrap_or(style.flow_fg);
+    for t in tracks {
+        if !t.ok {
+            continue;
+        }
+        let x0_q4 = t.x_q4 as i32 - t.dx_q4 as i32;
+        let y0_q4 = t.y_q4 as i32 - t.dy_q4 as i32;
+        let x0 = round_div16(x0_q4);
+        let y0 = round_div16(y0_q4);
+        let dx_px = round_div256((t.dx_q4 as i32) * scale);
+        let dy_px = round_div256((t.dy_q4 as i32) * scale);
+        let x1 = x0 + dx_px;
+        let y1 = y0 + dy_px;
+
+        draw_line_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            style.flow_fg,
+        );
+
+        if x1 >= 0 && y1 >= 0 && (x1 as usize) < fb_width && (y1 as usize) < fb_height {
+            let tx = x1 as usize;
+            let ty = y1 as usize;
+            let off = ty * stride + tx * 2;
+            dst[off] = tip_col[0];
+            dst[off + 1] = tip_col[1];
+        }
+    }
+}
+
 /// Compact latency distribution summary for [`draw_latency_bars_rgb565`] and
 /// [`Rgb565Canvas::draw_latency_bars_rgb565`]: strictly `AVG / P50 / P90 / P99 / MAX` (omitting
 /// `min`).
@@ -15813,6 +16393,26 @@ impl<'a> Rgb565Canvas<'a> {
             rect.w,
             rect.h,
             stats,
+            style,
+        );
+    }
+
+    /// Renders [`FastCorner`] keypoint markers and [`FlowTrack`] optical-flow motion vectors
+    /// directly onto this canvas (clipped strictly to canvas bounds).
+    #[inline(always)]
+    pub fn draw_corners_and_flow_rgb565(
+        &mut self,
+        corners: &[FastCorner],
+        tracks: &[FlowTrack],
+        style: CornerFlowStyle,
+    ) {
+        draw_corners_and_flow_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            corners,
+            tracks,
             style,
         );
     }
@@ -21986,6 +22586,393 @@ mod tests {
         assert_eq!(
             r8_fast9_corners_band(&flat, 6, 6, 6, 10, true, 0..6, &mut small_out),
             0
+        );
+    }
+
+    #[test]
+    fn brief256_extract_hamming_and_ratio_matcher_find_shifted_corners() {
+        // 1. Validate compile-time BRIEF-256 pair table bounds and non-degeneracy.
+        for &(x1, y1, x2, y2) in &BRIEF256_PAIRS {
+            assert!((-15..=15).contains(&x1) && (-15..=15).contains(&y1));
+            assert!((-15..=15).contains(&x2) && (-15..=15).contains(&y2));
+            assert!(!(x1 == x2 && y1 == y2));
+        }
+
+        // 2. Exact Hamming distance properties.
+        let zero = Brief256([0; 8]);
+        let ones = Brief256([u32::MAX; 8]);
+        assert_eq!(brief256_hamming(&zero, &zero), 0);
+        assert_eq!(brief256_hamming(&zero, &ones), 256);
+        assert_eq!(ones.hamming(&zero), 256);
+        let a = Brief256([0xF0F0_00FF, 1, 2, 4, 8, 16, 32, 64]);
+        let b = Brief256([0x0F0F_00FF, 0, 2, 0, 8, 0, 32, 0]);
+        assert_eq!(brief256_hamming(&a, &b), 16 + 4);
+
+        // 3. Textured image + (+5, -3) shifted copy: FAST-9 + BRIEF-256 + Lowe 3/4 ratio match.
+        let (w, h) = (96usize, 80usize);
+        let stride = w + 5;
+        let sample_tex = |gx: i32, gy: i32| -> u8 {
+            // Distinct multi-frequency pseudo-random texture + crisp feature squares.
+            let h1 = (gx.wrapping_mul(374_761_393) ^ gy.wrapping_mul(668_265_263)) as u32;
+            let h2 = h1.wrapping_mul(2_246_822_519) >> 24;
+            let sq = if ((gx - 30).abs() <= 4 && (gy - 30).abs() <= 4)
+                || ((gx - 62).abs() <= 5 && (gy - 28).abs() <= 5)
+                || ((gx - 46).abs() <= 4 && (gy - 52).abs() <= 4)
+            {
+                235u32
+            } else {
+                (h2 >> 1) + 20
+            };
+            sq as u8
+        };
+
+        let mut img0 = vec![0u8; stride * h];
+        let mut img1 = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                img0[y * stride + x] = sample_tex(x as i32, y as i32);
+                img1[y * stride + x] = sample_tex(x as i32 - 5, y as i32 + 3);
+            }
+        }
+
+        // Smooth slightly before BRIEF (standard BRIEF workflow).
+        let mut s0 = vec![0u8; stride * h];
+        let mut s1 = vec![0u8; stride * h];
+        gaussian_3x3_r8_band(&img0, stride, w, h, &mut s0, stride, 0..h);
+        gaussian_3x3_r8_band(&img1, stride, w, h, &mut s1, stride, 0..h);
+
+        let mut c0 = [FastCorner::default(); 64];
+        let mut c1 = [FastCorner::default(); 64];
+        let n0 = r8_fast9_corners_band(&img0, stride, w, h, 45, true, 0..h, &mut c0);
+        let n1 = r8_fast9_corners_band(&img1, stride, w, h, 45, true, 0..h, &mut c1);
+        assert!(n0 >= 8 && n1 >= 8, "n0={n0} n1={n1}");
+
+        let mut d0 = [Brief256::default(); 64];
+        let mut d1 = [Brief256::default(); 64];
+        assert_eq!(
+            crate::isp::r8_brief256_extract(&s0, stride, w, h, &c0[..n0], &mut d0),
+            n0
+        );
+        assert_eq!(
+            crate::isp::r8_brief256_extract(&s1, stride, w, h, &c1[..n1], &mut d1),
+            n1
+        );
+
+        let mut matches = [BriefMatch::default(); 64];
+        let nm = crate::isp::brief256_match_ratio(&d0[..n0], &d1[..n1], 32, 3, 4, &mut matches);
+        assert!(nm >= 6, "expected >=6 clean matches, got {nm}");
+        for m in &matches[..nm] {
+            let p0 = c0[m.query_idx as usize];
+            let p1 = c1[m.train_idx as usize];
+            assert_eq!(
+                (p1.x as i32 - p0.x as i32, p1.y as i32 - p0.y as i32),
+                (5, -3),
+                "wrong match {m:?}: {p0:?} -> {p1:?}"
+            );
+            assert!(m.distance <= 32);
+        }
+
+        // 4. Lowe ratio test rejects ambiguous duplicate train descriptors.
+        let q = [Brief256([0xAAAA_5555; 8])];
+        let t_dup = [Brief256([0xAAAA_5555; 8]), Brief256([0xAAAA_5554; 8])];
+        let mut m_out = [BriefMatch::default(); 4];
+        // best=0, second=1 => 0 * 4 <= 1 * 3 passes! Now make best=10, second=11 => 10*4 > 11*3 rejects!
+        let q_amb = [Brief256([0x0000_03FF, 0, 0, 0, 0, 0, 0, 0])];
+        let t_amb = [
+            Brief256([0; 8]),                             // dist = 10
+            Brief256([0x0000_0400, 0, 0, 0, 0, 0, 0, 0]), // dist = 11
+        ];
+        assert_eq!(brief256_match_ratio(&q, &t_dup, 32, 3, 4, &mut m_out), 1);
+        assert_eq!(
+            brief256_match_ratio(&q_amb, &t_amb, 32, 3, 4, &mut m_out),
+            0
+        );
+
+        // Border clamping smoke test: corner at (0, 0) and (w-1, h-1) never panics.
+        let edge_c = [
+            FastCorner {
+                x: 0,
+                y: 0,
+                score: 50,
+            },
+            FastCorner {
+                x: (w - 1) as u16,
+                y: (h - 1) as u16,
+                score: 50,
+            },
+        ];
+        let mut edge_d = [Brief256::default(); 2];
+        assert_eq!(
+            r8_brief256_extract(&s0, stride, w, h, &edge_c, &mut edge_d),
+            2
+        );
+    }
+
+    #[test]
+    fn r8_track_corners_sad_band_recovers_integer_and_subpixel_shifts_and_splits() {
+        // 1. Parabolic Q4 subpixel formula checks.
+        assert_eq!(parabolic_sub_q4(100, 20, 100), 0);
+        assert_eq!(parabolic_sub_q4(100, 20, 20), 8);
+        assert_eq!(parabolic_sub_q4(20, 20, 100), -8);
+        assert_eq!(parabolic_sub_q4(50, 50, 50), 0); // flat floor
+        assert_eq!(parabolic_sub_q4(10, 50, 10), 0); // non-convex
+
+        // 2. Build rich smooth+textured scene at 2x resolution so we can sample exact integer AND
+        //    half-pixel shifts cleanly.
+        let (w, h) = (64usize, 48usize);
+        let prev_s = w + 5;
+        let curr_s = w + 7;
+        let eval_2x = |x2: i32, y2: i32| -> u8 {
+            // Clean well-separated 2D bowls (no overlap/aliasing) for exact integer & subpixel tests.
+            let bowl = |cx2: i32, cy2: i32| -> i32 {
+                let dx = x2 - cx2;
+                let dy = y2 - cy2;
+                (400 - (dx * dx + dy * dy)).max(0) / 2
+            };
+            let v = 30 + bowl(44, 36) + bowl(84, 58) + bowl(60, 72) + bowl(36, 68) + bowl(92, 32);
+            v.clamp(10, 245) as u8
+        };
+
+        let mut prev = vec![0u8; prev_s * h];
+        let mut curr_int = vec![0u8; curr_s * h];
+        let mut curr_sub = vec![0u8; curr_s * h];
+        for y in 0..h {
+            for x in 0..w {
+                prev[y * prev_s + x] = eval_2x(x as i32 * 2, y as i32 * 2);
+                // Integer shift (+4, -3) px => curr(x, y) = prev(x - 4, y + 3)
+                curr_int[y * curr_s + x] = eval_2x((x as i32 - 4) * 2, (y as i32 + 3) * 2);
+                // Half-pixel shift (+2.5, +1.5) px => 2x coords shifted by (-5, -3)
+                curr_sub[y * curr_s + x] = eval_2x(x as i32 * 2 - 5, y as i32 * 2 - 3);
+            }
+        }
+
+        let corners = [
+            FastCorner {
+                x: 22,
+                y: 18,
+                score: 90,
+            },
+            FastCorner {
+                x: 42,
+                y: 29,
+                score: 85,
+            },
+            FastCorner {
+                x: 30,
+                y: 36,
+                score: 70,
+            },
+            FastCorner {
+                x: 18,
+                y: 34,
+                score: 65,
+            },
+            FastCorner {
+                x: 46,
+                y: 16,
+                score: 60,
+            },
+            FastCorner {
+                x: 1,
+                y: 1,
+                score: 50,
+            }, // out of 7x7 margin -> ok=false
+        ];
+
+        // Integer shift (+4, -3) recovers exact dx_q4 = +64, dy_q4 = -48, sad = 0.
+        let mut tracks_int = [FlowTrack::default(); 6];
+        crate::isp::r8_track_corners_sad_band(
+            &prev,
+            prev_s,
+            &curr_int,
+            curr_s,
+            w,
+            h,
+            &corners,
+            6,
+            500,
+            0..corners.len(),
+            &mut tracks_int,
+        );
+        for (i, t) in tracks_int[..5].iter().enumerate() {
+            assert!(t.ok, "corner {i} failed: {t:?}");
+            assert_eq!(t.sad, 0, "corner {i} sad: {t:?}");
+            assert_eq!(t.dx_q4, 64, "corner {i} dx_q4: {t:?}");
+            assert_eq!(t.dy_q4, -48, "corner {i} dy_q4: {t:?}");
+        }
+        assert!(!tracks_int[5].ok);
+        assert_eq!(tracks_int[5].sad, u16::MAX);
+
+        // Subpixel shift (+2.5, +1.5) px => target dx_q4 = +40, dy_q4 = +24.
+        let mut tracks_sub = [FlowTrack::default(); 6];
+        r8_track_corners_sad_band(
+            &prev,
+            prev_s,
+            &curr_sub,
+            curr_s,
+            w,
+            h,
+            &corners,
+            6,
+            1200,
+            0..corners.len(),
+            &mut tracks_sub,
+        );
+        for (i, t) in tracks_sub[..2].iter().enumerate() {
+            assert!(t.ok, "subpixel corner {i} failed: {t:?}");
+            assert!(
+                t.dx_q4.abs_diff(40) <= 3,
+                "subpixel corner {i} dx_q4={} expected ~40",
+                t.dx_q4
+            );
+            assert!(
+                t.dy_q4.abs_diff(24) <= 3,
+                "subpixel corner {i} dy_q4={} expected ~24",
+                t.dy_q4
+            );
+        }
+
+        // Exact 3-way N-core point_range split parity.
+        let mut split = [FlowTrack::default(); 6];
+        r8_track_corners_sad_band(
+            &prev,
+            prev_s,
+            &curr_sub,
+            curr_s,
+            w,
+            h,
+            &corners,
+            6,
+            1200,
+            0..2,
+            &mut split[0..2],
+        );
+        r8_track_corners_sad_band(
+            &prev,
+            prev_s,
+            &curr_sub,
+            curr_s,
+            w,
+            h,
+            &corners,
+            6,
+            1200,
+            2..4,
+            &mut split[2..4],
+        );
+        r8_track_corners_sad_band(
+            &prev,
+            prev_s,
+            &curr_sub,
+            curr_s,
+            w,
+            h,
+            &corners,
+            6,
+            1200,
+            4..6,
+            &mut split[4..6],
+        );
+        assert_eq!(split, tracks_sub);
+    }
+
+    #[test]
+    fn draw_corners_and_flow_rgb565_renders_markers_vectors_and_matches_canvas() {
+        let sentinel = rgb565_le(255, 0, 255);
+        let bg = rgb565_le(12, 16, 24);
+        let (fw, fh) = (120usize, 90usize);
+        let fs = fw * 2 + 4;
+        let rect = CanvasRect::new(10, 8, 96, 72);
+
+        let corners = [
+            FastCorner {
+                x: 20,
+                y: 20,
+                score: 40,
+            }, // normal corner_fg
+            FastCorner {
+                x: 50,
+                y: 36,
+                score: 110,
+            }, // strong_corner_fg
+            FastCorner {
+                x: 200,
+                y: 200,
+                score: 90,
+            }, // out-of-bounds -> clipped safely
+        ];
+        let tracks = [
+            FlowTrack {
+                x_q4: 36 * 16,
+                y_q4: 28 * 16,
+                dx_q4: 16 * 16,
+                dy_q4: 8 * 16,
+                sad: 120,
+                ok: true,
+            },
+            FlowTrack {
+                x_q4: 70 * 16,
+                y_q4: 50 * 16,
+                dx_q4: -12 * 16,
+                dy_q4: 10 * 16,
+                sad: 9000,
+                ok: false, // skipped!
+            },
+        ];
+
+        let style = CornerFlowStyle::default_for_order(Rgb565Order::Le);
+        let mut fb1 = vec![0u8; fs * fh];
+        fill_rect_rgb565(&mut fb1, fs, fw, fh, 0, 0, fw, fh, sentinel);
+        fill_rect_rgb565(&mut fb1, fs, fw, fh, rect.x, rect.y, rect.w, rect.h, bg);
+        let mut fb2 = fb1.clone();
+
+        // Direct draw onto sub-slice vs Rgb565Canvas::sub_canvas::draw_corners_and_flow_rgb565.
+        {
+            let sub_start = rect.y * fs + rect.x * 2;
+            let sub_end = (rect.bottom() - 1) * fs + rect.right() * 2;
+            draw_corners_and_flow_rgb565(
+                &mut fb1[sub_start..sub_end],
+                fs,
+                rect.w,
+                rect.h,
+                &corners,
+                &tracks,
+                style,
+            );
+        }
+        {
+            let mut root = Rgb565Canvas::new(&mut fb2, fs, fw, fh, Rgb565Order::Le);
+            let mut sub = root.sub_canvas(rect);
+            sub.draw_corners_and_flow_rgb565(&corners, &tracks, style);
+        }
+        assert_eq!(fb1, fb2, "corners_and_flow canvas parity mismatch");
+
+        // Sentinel outside rect untouched.
+        assert_eq!(
+            &fb1[rect.y * fs + (rect.x - 1) * 2..rect.y * fs + rect.x * 2],
+            &sentinel
+        );
+
+        let strong_col = style.strong_corner_fg.unwrap();
+        let tip_col = style.flow_tip_fg.unwrap();
+        let (mut seen_c, mut seen_s, mut seen_f, mut seen_t) = (false, false, false, false);
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
+                let px = [fb1[y * fs + x * 2], fb1[y * fs + x * 2 + 1]];
+                if px == style.corner_fg {
+                    seen_c = true;
+                } else if px == strong_col {
+                    seen_s = true;
+                } else if px == style.flow_fg {
+                    seen_f = true;
+                } else if px == tip_col {
+                    seen_t = true;
+                }
+            }
+        }
+        assert!(
+            seen_c && seen_s && seen_f && seen_t,
+            "missing colors: c={seen_c} s={seen_s} f={seen_f} t={seen_t}"
         );
     }
 }
