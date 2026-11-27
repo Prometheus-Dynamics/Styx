@@ -10,7 +10,9 @@ use core::ops::Range;
 use styx_format::CfaOrder;
 
 use super::ae_awb::{GammaCurve, GammaLut};
-use crate::mcu::{Btc4x4, ColorGate};
+use crate::mcu::{
+    Btc4x4, ColorGate, RgbI8NormMode, bresenham_init_u32, bresenham_step_u32, quant_affine_q8_byte,
+};
 
 /// Effective CFA order of a 2×2 window shifted vertically by 1 row (`y` odd).
 #[inline(always)]
@@ -5627,6 +5629,209 @@ pub fn bayer8_hot_pixel_fix_band(
     fixed
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bayer8_resize_to_rgb_i8_wb_impl<const CFA: u8>(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    wb_gains_q8: [u16; 3],
+    dst_band: &mut [i8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    mode: RgbI8NormMode,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (src_w & 1) == 0 && (src_h & 1) == 0,
+        "Bayer8 src dimensions ({src_w}x{src_h}) must be even"
+    );
+    assert!(
+        dst_y_range.end <= dst_h,
+        "dst_y_range {:?} exceeds dst_h {dst_h}",
+        dst_y_range
+    );
+    if dst_w == 0 || dst_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_w > 0 && src_h > 0,
+        "Bayer8 src dimensions ({src_w}x{src_h}) must be non-zero"
+    );
+    let dst_row_elems = dst_w * 3;
+    assert!(
+        src_stride >= src_w && dst_stride >= dst_row_elems,
+        "strides ({src_stride}, {dst_stride}) too small for ({src_w}, {dst_row_elems})"
+    );
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        src.len() >= (src_h - 1) * src_stride + src_w
+            && dst_band.len() >= (rows - 1) * dst_stride + dst_row_elems,
+        "buffer lengths too small for {src_w}x{src_h} -> {dst_w}x{dst_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    // Precompute 3 compact 256-byte LUTs fusing Q8 white-balance gain + i8 quantization:
+    // zero multiplies, zero clamps, and zero intermediate RGB buffers in the inner pixel loop.
+    let (means, scales) = match mode {
+        RgbI8NormMode::Symmetric => ([128i32; 3], [256i32; 3]),
+        RgbI8NormMode::AffineQ8 { mean, scale_q8 } => (
+            [mean[0] as i32, mean[1] as i32, mean[2] as i32],
+            [scale_q8[0] as i32, scale_q8[1] as i32, scale_q8[2] as i32],
+        ),
+    };
+    let mut r_lut = [0i8; 256];
+    let mut g_lut = [0i8; 256];
+    let mut b_lut = [0i8; 256];
+    for i in 0..256usize {
+        let s = i as u8;
+        let rw = gain_q8_u8(s, wb_gains_q8[0]) as u32;
+        let gw = gain_q8_u8(s, wb_gains_q8[1]) as u32;
+        let bw = gain_q8_u8(s, wb_gains_q8[2]) as u32;
+        r_lut[i] = quant_affine_q8_byte(rw, means[0], scales[0]) as i8;
+        g_lut[i] = quant_affine_q8_byte(gw, means[1], scales[1]) as i8;
+        b_lut[i] = quant_affine_q8_byte(bw, means[2], scales[2]) as i8;
+    }
+
+    let cell_w = (src_w / 2) as u32;
+    let cell_h = (src_h / 2) as u32;
+
+    let den_x = dst_w as u32;
+    let q_x = cell_w / den_x;
+    let r_x = cell_w - q_x * den_x;
+
+    let den_y = dst_h as u32;
+    let q_y = cell_h / den_y;
+    let r_y = cell_h - q_y * den_y;
+
+    let y_start = dst_y_range.start;
+    let (mut sy_cell, mut err_y) = bresenham_init_u32(y_start as u32, q_y, r_y, den_y);
+    let mut has_prev = false;
+    let mut prev_sy_cell = 0u32;
+
+    for y in dst_y_range {
+        let out_y = y - y_start;
+        if has_prev && sy_cell == prev_sy_cell {
+            let prev_off = (out_y - 1) * dst_stride;
+            let cur_off = out_y * dst_stride;
+            let (head, tail) = dst_band.split_at_mut(cur_off);
+            let prev_row = &head[prev_off..prev_off + dst_row_elems];
+            let cur_row = &mut tail[..dst_row_elems];
+            cur_row.copy_from_slice(prev_row);
+        } else {
+            let sy0 = (sy_cell as usize) << 1;
+            let top = &src[sy0 * src_stride..sy0 * src_stride + src_w];
+            let bot = &src[(sy0 + 1) * src_stride..(sy0 + 1) * src_stride + src_w];
+            let drow = &mut dst_band[out_y * dst_stride..out_y * dst_stride + dst_row_elems];
+            let (d_pix, _) = drow.as_chunks_mut::<3>();
+
+            let mut sx_cell = 0u32;
+            let mut err_x = 0u32;
+            for dst_rgb in d_pix {
+                let x2 = (sx_cell as usize) << 1;
+                let t0 = top[x2] as usize;
+                let t1 = top[x2 + 1] as usize;
+                let b0 = bot[x2] as usize;
+                let b1 = bot[x2 + 1] as usize;
+                let (r_raw, g1, g2, b_raw) = match CFA {
+                    0 => (t0, t1, b0, b1), // Rggb
+                    1 => (b1, t1, b0, t0), // Bggr
+                    2 => (t1, t0, b1, b0), // Grbg
+                    _ => (b0, t0, b1, t1), // Gbrg
+                };
+                let g_raw = (g1 + g2 + 1) >> 1;
+                *dst_rgb = [r_lut[r_raw], g_lut[g_raw], b_lut[b_raw]];
+                (sx_cell, err_x) = bresenham_step_u32(sx_cell, err_x, q_x, r_x, den_x);
+            }
+            has_prev = true;
+            prev_sy_cell = sy_cell;
+        }
+        (sy_cell, err_y) = bresenham_step_u32(sy_cell, err_y, q_y, r_y, den_y);
+    }
+}
+
+/// Fused single-pass direct raw `Bayer8` (`RGGB`/`BGGR`/`GRBG`/`GBRG`) 2×2-cell demosaic +
+/// Q8 white-balance + arbitrary-ratio Bresenham resize → packed `dst_w × dst_h × 3` quantized `i8`
+/// inference tensor over output rows `dst_y_range`, with **zero intermediate `RGB565`/`RGB888`
+/// buffer** and **exact N-core band split parity**.
+///
+/// Uses three stack-resident 256-byte channel LUTs fusing `wb_gains_q8` (`[r, g, b]`,
+/// `256 == 1.0×`) and [`RgbI8NormMode`] (`Symmetric` or per-channel `AffineQ8`), with zero
+/// per-pixel division, zero floats, zero 64-bit math, zero heap allocation, and zero `unsafe`.
+/// `src_w` and `src_h` must be even; `dst_w` and `dst_h` may be any dimensions.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_resize_to_rgb_i8_wb_band(
+    src: &[u8],
+    src_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    pattern: CfaOrder,
+    wb_gains_q8: [u16; 3],
+    dst_band: &mut [i8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    mode: RgbI8NormMode,
+    dst_y_range: Range<usize>,
+) {
+    match pattern {
+        CfaOrder::Rggb => bayer8_resize_to_rgb_i8_wb_impl::<0>(
+            src,
+            src_stride,
+            src_w,
+            src_h,
+            wb_gains_q8,
+            dst_band,
+            dst_stride,
+            dst_w,
+            dst_h,
+            mode,
+            dst_y_range,
+        ),
+        CfaOrder::Bggr => bayer8_resize_to_rgb_i8_wb_impl::<1>(
+            src,
+            src_stride,
+            src_w,
+            src_h,
+            wb_gains_q8,
+            dst_band,
+            dst_stride,
+            dst_w,
+            dst_h,
+            mode,
+            dst_y_range,
+        ),
+        CfaOrder::Grbg => bayer8_resize_to_rgb_i8_wb_impl::<2>(
+            src,
+            src_stride,
+            src_w,
+            src_h,
+            wb_gains_q8,
+            dst_band,
+            dst_stride,
+            dst_w,
+            dst_h,
+            mode,
+            dst_y_range,
+        ),
+        CfaOrder::Gbrg => bayer8_resize_to_rgb_i8_wb_impl::<3>(
+            src,
+            src_stride,
+            src_w,
+            src_h,
+            wb_gains_q8,
+            dst_band,
+            dst_stride,
+            dst_w,
+            dst_h,
+            mode,
+            dst_y_range,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9282,6 +9487,125 @@ mod tests {
             );
             assert_eq!(c0 + c1 + c2, fixed_cnt);
             assert_eq!(split_out, fixed_out);
+        }
+    }
+
+    #[test]
+    fn bayer8_resize_to_rgb_i8_wb_band_matches_oracle_all_cfa_modes_and_splits() {
+        let modes = [
+            RgbI8NormMode::Symmetric,
+            RgbI8NormMode::AffineQ8 {
+                mean: [123, 117, 104],
+                scale_q8: [320, 290, 270],
+            },
+        ];
+        let gains = [330u16, 256u16, 390u16];
+
+        for &(sw, sh, dw, dh) in &[
+            (32usize, 24usize, 16usize, 12usize), // exact 2x2 half-res
+            (64, 48, 21, 17),                     // arbitrary downscale, odd dst_w
+            (24, 16, 20, 22),                     // upscale with row reuse
+        ] {
+            let s_stride = sw + 5;
+            let d_stride = dw * 3 + 4;
+            let mut src = vec![0xEEu8; sh * s_stride];
+            for y in 0..sh {
+                for x in 0..sw {
+                    src[y * s_stride + x] = ((x * 29 + y * 43 + ((x ^ y) * 5)) & 0xFF) as u8;
+                }
+            }
+
+            for pattern in PATTERNS {
+                for mode in modes {
+                    let mut dst = vec![0x55i8; dh * d_stride];
+                    bayer8_resize_to_rgb_i8_wb_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        pattern,
+                        gains,
+                        &mut dst,
+                        d_stride,
+                        dw,
+                        dh,
+                        mode,
+                        0..dh,
+                    );
+
+                    let cell_w = sw / 2;
+                    let cell_h = sh / 2;
+                    let (means, scales) = match mode {
+                        RgbI8NormMode::Symmetric => ([128i32; 3], [256i32; 3]),
+                        RgbI8NormMode::AffineQ8 { mean, scale_q8 } => (
+                            [mean[0] as i32, mean[1] as i32, mean[2] as i32],
+                            [scale_q8[0] as i32, scale_q8[1] as i32, scale_q8[2] as i32],
+                        ),
+                    };
+
+                    for dy in 0..dh {
+                        let sy_cell = (dy * cell_h) / dh;
+                        let sy0 = sy_cell * 2;
+                        for dx in 0..dw {
+                            let sx_cell = (dx * cell_w) / dw;
+                            let sx0 = sx_cell * 2;
+                            let t0 = src[sy0 * s_stride + sx0];
+                            let t1 = src[sy0 * s_stride + sx0 + 1];
+                            let b0 = src[(sy0 + 1) * s_stride + sx0];
+                            let b1 = src[(sy0 + 1) * s_stride + sx0 + 1];
+                            let (r0, g1, g2, b_0) = match pattern {
+                                CfaOrder::Rggb => (t0, t1, b0, b1),
+                                CfaOrder::Bggr => (b1, t1, b0, t0),
+                                CfaOrder::Grbg => (t1, t0, b1, b0),
+                                CfaOrder::Gbrg => (b0, t0, b1, t1),
+                            };
+                            let g0 = ((g1 as u16 + g2 as u16 + 1) >> 1) as u8;
+                            let rgb = [
+                                gain_q8_u8(r0, gains[0]) as i32,
+                                gain_q8_u8(g0, gains[1]) as i32,
+                                gain_q8_u8(b_0, gains[2]) as i32,
+                            ];
+                            let base = dy * d_stride + dx * 3;
+                            for c in 0..3 {
+                                let want =
+                                    (((rgb[c] - means[c]) * scales[c]) >> 8).clamp(-128, 127) as i8;
+                                assert_eq!(
+                                    dst[base + c],
+                                    want,
+                                    "bayer8->i8 mismatch cfa={pattern:?} mode={mode:?} at ({dx},{dy}) c={c}"
+                                );
+                            }
+                        }
+                        for p in (dw * 3)..d_stride {
+                            assert_eq!(dst[dy * d_stride + p], 0x55i8);
+                        }
+                    }
+
+                    // Exact N-core split parity.
+                    for splits in [2usize, 3, 5] {
+                        let mut sp = vec![0x55i8; dh * d_stride];
+                        for k in 0..splits {
+                            let y0 = (k * dh) / splits;
+                            let y1 = ((k + 1) * dh) / splits;
+                            bayer8_resize_to_rgb_i8_wb_band(
+                                &src,
+                                s_stride,
+                                sw,
+                                sh,
+                                pattern,
+                                gains,
+                                &mut sp[y0 * d_stride..],
+                                d_stride,
+                                dw,
+                                dh,
+                                mode,
+                                y0..y1,
+                            );
+                        }
+                        assert_eq!(sp, dst, "split={splits} mismatch cfa={pattern:?}");
+                    }
+                }
+            }
         }
     }
 }

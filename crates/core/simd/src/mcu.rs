@@ -23042,7 +23042,7 @@ pub fn draw_mini_map_rgb565(
 /// matching `idx` iterations of `acc += q; err += r; if err >= den { err -= den; acc += 1; }`,
 /// with zero `u64` math and zero overflow.
 #[inline(always)]
-const fn bresenham_init_u32(idx: u32, q: u32, r: u32, den: u32) -> (u32, u32) {
+pub(crate) const fn bresenham_init_u32(idx: u32, q: u32, r: u32, den: u32) -> (u32, u32) {
     if idx == 0 || den == 0 {
         return (0, 0);
     }
@@ -23071,7 +23071,7 @@ const fn bresenham_init_u32(idx: u32, q: u32, r: u32, den: u32) -> (u32, u32) {
 
 /// Advances a pure-32-bit Bresenham `(acc, err)` accumulator by one step.
 #[inline(always)]
-const fn bresenham_step_u32(acc: u32, err: u32, q: u32, r: u32, den: u32) -> (u32, u32) {
+pub(crate) const fn bresenham_step_u32(acc: u32, err: u32, q: u32, r: u32, den: u32) -> (u32, u32) {
     let mut next_acc = acc + q;
     let mut next_err = err + r;
     if next_err >= den {
@@ -23804,7 +23804,7 @@ pub enum I8NormMode {
 
 /// Pure-32-bit `u8` → `i8` Q8 affine quantizer returning the low 8 two's-complement bits in `u32`.
 #[inline(always)]
-const fn quant_affine_q8_byte(px: u32, mean: i32, scale_q8: i32) -> u32 {
+pub(crate) const fn quant_affine_q8_byte(px: u32, mean: i32, scale_q8: i32) -> u32 {
     let v = (((px as i32) - mean) * scale_q8) >> 8;
     let clamped = if v < -128 {
         -128i32
@@ -24430,6 +24430,425 @@ pub fn draw_signal_bars_rgb565(
         };
         fill_rect_rgb565(dst, stride, clip_x1, clip_y1, bx, by, bar_w, bar_h, col);
         i += 1;
+    }
+}
+
+/// 2D line estimate in Hesse normal form `nx_q12 * x + ny_q12 * y = rho_q4 * 4096` returned by
+/// [`fit_line_2d_ransac_q12`].
+///
+/// The unit normal `(nx_q12, ny_q12)` is canonicalized so `ny_q12 > 0` (or
+/// `ny_q12 == 0 && nx_q12 >= 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Line2dFitQ12 {
+    /// Unit normal X component in Q12 (`4096 == 1.0`, range `-4096..=4096`).
+    pub nx_q12: i16,
+    /// Unit normal Y component in Q12 (`4096 == 1.0`, range `-4096..=4096`).
+    pub ny_q12: i16,
+    /// Signed perpendicular distance from origin in Q4 fixed-point pixels (`16 == 1.0` px).
+    pub rho_q4: i32,
+    /// Total number of consensus inliers.
+    pub inlier_count: u16,
+    /// 128-bit inlier bitmask (`inlier_mask[i >> 5] & (1 << (i & 31)) != 0` for point `i < 128`),
+    /// stored as 4×`u32` (zero 64-bit shift helpers on RV32).
+    pub inlier_mask: [u32; 4],
+    /// `true` when a non-degenerate consensus line with `>= 2` inliers was found.
+    pub ok: bool,
+}
+
+impl Line2dFitQ12 {
+    /// Returns `true` if point `idx` (`< 128`) was classified as a RANSAC inlier.
+    #[inline(always)]
+    pub const fn is_inlier(&self, idx: usize) -> bool {
+        idx < 128 && ((self.inlier_mask[idx >> 5] >> (idx & 31)) & 1) != 0
+    }
+
+    /// Signed orthogonal residual of point `(x_q4, y_q4)` in Q4 fixed-point pixels.
+    #[inline(always)]
+    pub const fn signed_dist_q4(&self, x_q4: i16, y_q4: i16) -> i32 {
+        (((self.nx_q12 as i32) * (x_q4 as i32) + (self.ny_q12 as i32) * (y_q4 as i32) + 2048) >> 12)
+            - self.rho_q4
+    }
+}
+
+/// Pure-32-bit overflow-proof normalization of `(vx, vy)` to canonical Q12 unit vector `(nx, ny)`
+/// with `ny > 0 || (ny == 0 && nx >= 0)`.
+#[inline(always)]
+fn normalize_normal_q12(mut vx: i32, mut vy: i32) -> Option<(i32, i32)> {
+    if vx == 0 && vy == 0 {
+        return None;
+    }
+    while vx.unsigned_abs() > 32_767 || vy.unsigned_abs() > 32_767 {
+        vx >>= 1;
+        vy >>= 1;
+    }
+    while vx.unsigned_abs() < 16_384 && vy.unsigned_abs() < 16_384 {
+        vx <<= 1;
+        vy <<= 1;
+    }
+    let len_sq = ((vx * vx) as u32).wrapping_add((vy * vy) as u32);
+    if len_sq == 0 {
+        return None;
+    }
+    let len = isqrt_u32(len_sq).max(1) as i32;
+    let half = len >> 1;
+    let mut nx = if vx >= 0 {
+        (vx * 4096 + half) / len
+    } else {
+        (vx * 4096 - half) / len
+    };
+    let mut ny = if vy >= 0 {
+        (vy * 4096 + half) / len
+    } else {
+        (vy * 4096 - half) / len
+    };
+    if ny < 0 || (ny == 0 && nx < 0) {
+        nx = -nx;
+        ny = -ny;
+    }
+    Some((nx.clamp(-4096, 4096), ny.clamp(-4096, 4096)))
+}
+
+#[inline(always)]
+fn line_from_2pt_q12(p0: (i16, i16), p1: (i16, i16)) -> Option<(i32, i32, i32)> {
+    let dx = (p1.0 as i32) - (p0.0 as i32);
+    let dy = (p1.1 as i32) - (p0.1 as i32);
+    let (nx, ny) = normalize_normal_q12(-dy, dx)?;
+    let rho = (nx * (p0.0 as i32) + ny * (p0.1 as i32) + 2048) >> 12;
+    Some((nx, ny, rho))
+}
+
+#[inline(always)]
+fn eval_line_inliers_q12(
+    pts: &[(i16, i16)],
+    nx: i32,
+    ny: i32,
+    rho: i32,
+    thresh_q4: u32,
+) -> (usize, u32) {
+    let mut count = 0usize;
+    let mut err_sum = 0u32;
+    for &(px, py) in pts {
+        let res = ((nx * (px as i32) + ny * (py as i32) + 2048) >> 12) - rho;
+        let ad = res.unsigned_abs();
+        if ad <= thresh_q4 {
+            count += 1;
+            err_sum = err_sum.saturating_add(ad);
+        }
+    }
+    (count, err_sum)
+}
+
+/// Closed-form pure-32-bit orthogonal Total Least Squares (2×2 PCA minimum-eigenvalue eigenvector)
+/// over all points within `thresh_q4` of the seed line `(seed_nx, seed_ny, seed_rho)`.
+fn refine_line_tls_q12(
+    pts: &[(i16, i16)],
+    seed_nx: i32,
+    seed_ny: i32,
+    seed_rho: i32,
+    thresh_q4: u32,
+) -> Option<(i32, i32, i32)> {
+    let mut k = 0i32;
+    let mut sum_x = 0i32;
+    let mut sum_y = 0i32;
+    for &(px, py) in pts {
+        let res = ((seed_nx * (px as i32) + seed_ny * (py as i32) + 2048) >> 12) - seed_rho;
+        if res.unsigned_abs() <= thresh_q4 {
+            sum_x = sum_x.saturating_add(px as i32);
+            sum_y = sum_y.saturating_add(py as i32);
+            k += 1;
+        }
+    }
+    if k < 2 {
+        return None;
+    }
+    let half_k = k >> 1;
+    let mx = if sum_x >= 0 {
+        (sum_x + half_k) / k
+    } else {
+        (sum_x - half_k) / k
+    };
+    let my = if sum_y >= 0 {
+        (sum_y + half_k) / k
+    } else {
+        (sum_y - half_k) / k
+    };
+
+    // Determine dynamic right-shift so centered covariance sums never overflow signed i32.
+    let mut max_abs = 0u32;
+    for &(px, py) in pts {
+        let res = ((seed_nx * (px as i32) + seed_ny * (py as i32) + 2048) >> 12) - seed_rho;
+        if res.unsigned_abs() <= thresh_q4 {
+            let ax = (px as i32 - mx).unsigned_abs();
+            let ay = (py as i32 - my).unsigned_abs();
+            if ax > max_abs {
+                max_abs = ax;
+            }
+            if ay > max_abs {
+                max_abs = ay;
+            }
+        }
+    }
+    let mut shift = 0u32;
+    let k_u32 = k as u32;
+    while shift < 15 {
+        let d = max_abs >> shift;
+        if d == 0 || d.saturating_mul(d).saturating_mul(k_u32) <= (1u32 << 27) {
+            break;
+        }
+        shift += 1;
+    }
+
+    let mut sxx = 0i32;
+    let mut syy = 0i32;
+    let mut sxy = 0i32;
+    for &(px, py) in pts {
+        let res = ((seed_nx * (px as i32) + seed_ny * (py as i32) + 2048) >> 12) - seed_rho;
+        if res.unsigned_abs() <= thresh_q4 {
+            let dx = (px as i32 - mx) >> shift;
+            let dy = (py as i32 - my) >> shift;
+            sxx = sxx.saturating_add(dx * dx);
+            syy = syy.saturating_add(dy * dy);
+            sxy = sxy.saturating_add(dx * dy);
+        }
+    }
+
+    // Closed-form minimum-eigenvalue eigenvector of [[sxx, sxy], [sxy, syy]] without cancellation:
+    //   d = sxx - syy, c = 2*sxy, r = sqrt(d^2 + c^2)
+    //   d >= 0 => normal ~ (-c, d + r); d < 0 => normal ~ (r - d, -c).
+    let mut d = sxx - syy;
+    let mut c = sxy.saturating_mul(2);
+    while d.unsigned_abs() > 30_000 || c.unsigned_abs() > 30_000 {
+        d >>= 1;
+        c >>= 1;
+    }
+    let r_sq = ((d * d) as u32).wrapping_add((c * c) as u32);
+    if r_sq == 0 {
+        return None;
+    }
+    let r = isqrt_u32(r_sq) as i32;
+    let (vx, vy) = if d >= 0 { (-c, d + r) } else { (r - d, -c) };
+    let (nx, ny) = normalize_normal_q12(vx, vy)?;
+    let rho = (nx * mx + ny * my + 2048) >> 12;
+    Some((nx, ny, rho))
+}
+
+/// Zero-allocation deterministic `xorshift32` 2-point RANSAC 2D line fitter followed by
+/// closed-form pure-32-bit orthogonal Total Least Squares (TLS) refinement over consensus inliers.
+///
+/// Pairs directly with [`r8_find_stripe_centers_q4`] and edge detectors for sub-pixel lane, wall,
+/// and docking-target tracking under heavy outlier contamination (`>= 30%` outliers).
+///
+/// - `pts_q4`: 2D points `(x_q4, y_q4)` in Q4 fixed-point pixels (`16 == 1.0` px).
+/// - `inlier_thresh_q4`: orthogonal distance threshold in Q4 pixels (e.g. `24 == 1.5` px).
+/// - `iterations`: number of deterministic 2-point RANSAC trials (e.g. `48`–`64`).
+/// - `seed`: deterministic `xorshift32` seed (`0` uses a fixed non-zero default seed).
+///
+/// Pure `#![no_std]`, zero floats, zero libm, zero 64-bit math, zero heap allocation, zero
+/// `unsafe`.
+pub fn fit_line_2d_ransac_q12(
+    pts_q4: &[(i16, i16)],
+    inlier_thresh_q4: u16,
+    iterations: usize,
+    seed: u32,
+) -> Line2dFitQ12 {
+    let n = pts_q4.len();
+    if n < 2 {
+        return Line2dFitQ12::default();
+    }
+    let thresh = inlier_thresh_q4 as u32;
+
+    let mut best_nx = 0i32;
+    let mut best_ny = 4096i32;
+    let mut best_rho = 0i32;
+    let mut best_inliers = 0usize;
+    let mut best_err = u32::MAX;
+
+    if n == 2 {
+        if let Some((nx, ny, rho)) = line_from_2pt_q12(pts_q4[0], pts_q4[1]) {
+            let (cnt, err) = eval_line_inliers_q12(pts_q4, nx, ny, rho, thresh);
+            best_nx = nx;
+            best_ny = ny;
+            best_rho = rho;
+            best_inliers = cnt;
+            best_err = err;
+        }
+    } else {
+        let mut rng = if seed == 0 { 0x9E37_79B9 } else { seed };
+        let n_u32 = n as u32;
+        let nm1_u32 = (n - 1) as u32;
+        let iters = iterations.max(1);
+
+        for _ in 0..iters {
+            let i0 = (xorshift32_next(&mut rng) % n_u32) as usize;
+            let r1 = (xorshift32_next(&mut rng) % nm1_u32) as usize;
+            let i1 = if r1 >= i0 { r1 + 1 } else { r1 };
+            let Some((nx, ny, rho)) = line_from_2pt_q12(pts_q4[i0], pts_q4[i1]) else {
+                continue;
+            };
+            let (cnt, err) = eval_line_inliers_q12(pts_q4, nx, ny, rho, thresh);
+            if cnt > best_inliers || (cnt == best_inliers && err < best_err) {
+                best_inliers = cnt;
+                best_err = err;
+                best_nx = nx;
+                best_ny = ny;
+                best_rho = rho;
+                if best_inliers == n && best_err == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if best_inliers < 2 {
+        return Line2dFitQ12::default();
+    }
+
+    // Closed-form orthogonal TLS refinement over the consensus inlier set.
+    if let Some((r_nx, r_ny, r_rho)) =
+        refine_line_tls_q12(pts_q4, best_nx, best_ny, best_rho, thresh)
+    {
+        let (r_cnt, r_err) = eval_line_inliers_q12(pts_q4, r_nx, r_ny, r_rho, thresh);
+        if r_cnt > best_inliers || (r_cnt == best_inliers && r_err <= best_err) {
+            best_nx = r_nx;
+            best_ny = r_ny;
+            best_rho = r_rho;
+        }
+    }
+
+    let mut mask = [0u32; 4];
+    let mut final_cnt = 0usize;
+    for (idx, &(px, py)) in pts_q4.iter().enumerate() {
+        let res = ((best_nx * (px as i32) + best_ny * (py as i32) + 2048) >> 12) - best_rho;
+        if res.unsigned_abs() <= thresh {
+            final_cnt += 1;
+            if idx < 128 {
+                mask[idx >> 5] |= 1u32 << (idx & 31);
+            }
+        }
+    }
+
+    Line2dFitQ12 {
+        nx_q12: best_nx.clamp(-4096, 4096) as i16,
+        ny_q12: best_ny.clamp(-4096, 4096) as i16,
+        rho_q4: best_rho,
+        inlier_count: final_cnt.min(u16::MAX as usize) as u16,
+        inlier_mask: mask,
+        ok: final_cnt >= 2,
+    }
+}
+
+/// Precomputed scientific / depth / thermal false-color `RGB565` colormap presets for
+/// [`r8_colormap_to_rgb565_band`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColormapPreset {
+    /// Thermal ironbow palette (`Black → Indigo → Crimson → Orange → Yellow → White`).
+    Ironbow,
+    /// High-contrast Turbo palette (`Navy → Blue → Cyan → Lime → Orange → Red`).
+    Turbo,
+    /// Perceptually uniform Viridis palette (`Deep Purple → Indigo → Teal → Green → Yellow`).
+    Viridis,
+}
+
+impl ColormapPreset {
+    /// Returns the 256-entry little-endian `RGB565` lookup table (`[u16; 256]`) for this preset.
+    #[inline(always)]
+    pub const fn lut_rgb565(self) -> &'static [u16; 256] {
+        match self {
+            Self::Ironbow => &COLORMAP_HEATMAP_RGB565,
+            Self::Turbo => &COLORMAP_TURBO_RGB565,
+            Self::Viridis => &COLORMAP_VIRIDIS_RGB565,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn r8_colormap_to_rgb565_band_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    lut: &[u16; 256],
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 1) == 0,
+        "width {width} must be even for aligned u32 R8 colormap blitter"
+    );
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let pairs = width / 2;
+    assert!(
+        src_stride >= width && dst_stride_u32 >= pairs,
+        "strides ({src_stride}, {dst_stride_u32}) too small for width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride + width
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + pairs,
+        "buffer lengths too small for y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let srow = &src[y * src_stride..y * src_stride + width];
+        let drow =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + pairs];
+        let (s_pairs, _) = srow.as_chunks::<2>();
+        for (d, sp) in drow.iter_mut().zip(s_pairs) {
+            let p0 = lut[sp[0] as usize] as u32;
+            let p1 = lut[sp[1] as usize] as u32;
+            let pair_le = p0 | (p1 << 16);
+            *d = if BIG_ENDIAN {
+                swap_u16_pair(pair_le)
+            } else {
+                pair_le
+            };
+        }
+    }
+}
+
+/// Aligned-`u32` **`sb = 0`** 2px-SWAR `R8` → false-color `RGB565` (LE or BE via [`Rgb565Order`])
+/// colormap blitter over rows `y_range`, using precomputed 256-entry const LUTs
+/// ([`ColormapPreset`]) with **exact N-core band split parity**.
+///
+/// Converts disparity maps, Chamfer L1 clearance maps, or thermal images into vivid `RGB565`
+/// frames with 1 aligned `u32` store per 2 pixels (`sb = 0` on RV32). `width` must be even.
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_colormap_to_rgb565_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    preset: ColormapPreset,
+    dst_order: Rgb565Order,
+    y_range: Range<usize>,
+) {
+    let lut = preset.lut_rgb565();
+    match dst_order {
+        Rgb565Order::Le => r8_colormap_to_rgb565_band_impl::<false>(
+            src,
+            src_stride,
+            dst_band,
+            dst_stride_u32,
+            width,
+            lut,
+            y_range,
+        ),
+        Rgb565Order::Be => r8_colormap_to_rgb565_band_impl::<true>(
+            src,
+            src_stride,
+            dst_band,
+            dst_stride_u32,
+            width,
+            lut,
+            y_range,
+        ),
     }
 }
 
@@ -39672,6 +40091,180 @@ mod tests {
                 for x in 0..fb_w {
                     let p = [fb_clip[y * stride + x * 2], fb_clip[y * stride + x * 2 + 1]];
                     assert_eq!(p, sentinel, "clipped icon leaked above clip at ({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_line_2d_ransac_q12_recovers_lines_under_40pct_outliers_all_angles_and_edges() {
+        // Degenerate / small inputs.
+        assert!(!fit_line_2d_ransac_q12(&[], 16, 32, 1).ok);
+        assert!(!fit_line_2d_ransac_q12(&[(100, 200)], 16, 32, 1).ok);
+        assert!(!fit_line_2d_ransac_q12(&[(100, 200), (100, 200)], 16, 32, 1).ok);
+
+        // Test horizontal, vertical, diagonal, and oblique lines with 40% heavy outliers
+        // (30 true inliers + 20 gross outliers = 50 points).
+        // Each line is specified as (dx_dir, dy_dir, x0_q4, y0_q4).
+        for &(dx, dy, x0, y0) in &[
+            (16i32, 0i32, 160i32, 800i32), // horizontal y = 50 px
+            (0, 16, 1280, 160),            // vertical x = 80 px
+            (16, 16, 320, 320),            // 45° diagonal y = x
+            (16, -16, 320, 2400),          // -45° diagonal
+            (20, 9, 240, 480),             // oblique shallow slope
+            (7, -19, 1600, 2240),          // oblique steep slope
+        ] {
+            let mut pts = std::vec::Vec::new();
+            let mut rng = (dx.unsigned_abs() * 97 + dy.unsigned_abs() * 31 + 17) | 1;
+            // 30 inliers with small +/- 4 Q4 (+/- 0.25 px) jitter.
+            for k in 0..30i32 {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let jx = ((rng & 7) as i32) - 3;
+                let jy = (((rng >> 4) & 7) as i32) - 3;
+                pts.push(((x0 + k * dx + jx) as i16, (y0 + k * dy + jy) as i16));
+            }
+            // 20 gross outliers (40% contamination!) far from the line.
+            for k in 0..20i32 {
+                let ox = (x0 + k * dx - dy * 25) as i16;
+                let oy = (y0 + k * dy + dx * 25) as i16;
+                pts.push((ox, oy));
+            }
+
+            let fit = fit_line_2d_ransac_q12(&pts, 24, 64, 0xA5A5_1357);
+            assert!(fit.ok, "line fit failed for dir=({dx},{dy})");
+            assert_eq!(
+                fit.inlier_count, 30,
+                "expected all 30 inliers for dir=({dx},{dy})"
+            );
+            for (i, &(px, py)) in pts.iter().enumerate().take(30) {
+                assert!(fit.is_inlier(i), "missed true inlier {i}");
+                assert!(
+                    fit.signed_dist_q4(px, py).abs() <= 24,
+                    "inlier {i} residual too large"
+                );
+            }
+            for i in 30..50 {
+                assert!(!fit.is_inlier(i), "outlier {i} accepted as inlier");
+            }
+
+            // Unit normal check: nx^2 + ny^2 ≈ 4096^2 and orthogonal to direction (dx, dy).
+            let norm_sq = (fit.nx_q12 as i32) * (fit.nx_q12 as i32)
+                + (fit.ny_q12 as i32) * (fit.ny_q12 as i32);
+            assert!(
+                (norm_sq - 4096 * 4096).abs() < 40_000,
+                "normal not unit length: ({}, {})",
+                fit.nx_q12,
+                fit.ny_q12
+            );
+            assert!(
+                fit.ny_q12 > 0 || (fit.ny_q12 == 0 && fit.nx_q12 >= 0),
+                "normal sign not canonicalized"
+            );
+            let dir_len = isqrt_u32((dx * dx + dy * dy) as u32) as i32;
+            let dot_q12 = ((fit.nx_q12 as i32) * dx + (fit.ny_q12 as i32) * dy).abs() / dir_len;
+            assert!(
+                dot_q12 < 80,
+                "normal not orthogonal to true direction ({dx},{dy}): dot_q12={dot_q12}"
+            );
+        }
+    }
+
+    #[test]
+    fn r8_colormap_to_rgb565_band_matches_all_presets_le_be_and_splits() {
+        for &(w, h) in &[(2usize, 1usize), (16, 8), (64, 5)] {
+            let s_stride = w + 3;
+            let pairs = w / 2;
+            let d_stride = pairs + 2;
+            let mut src = vec![0xEEu8; h * s_stride];
+            for y in 0..h {
+                for x in 0..w {
+                    src[y * s_stride + x] = ((y * 59 + x * 17) & 0xFF) as u8;
+                }
+            }
+
+            for preset in [
+                ColormapPreset::Ironbow,
+                ColormapPreset::Turbo,
+                ColormapPreset::Viridis,
+            ] {
+                let lut = preset.lut_rgb565();
+                for order in [Rgb565Order::Le, Rgb565Order::Be] {
+                    let mut dst = vec![0x5555_5555u32; h * d_stride];
+                    r8_colormap_to_rgb565_band(
+                        &src,
+                        s_stride,
+                        &mut dst,
+                        d_stride,
+                        w,
+                        preset,
+                        order,
+                        0..h,
+                    );
+
+                    // Bit-for-bit parity with legacy byte-oriented colormap bands.
+                    let mut want = vec![0u8; h * w * 2];
+                    match order {
+                        Rgb565Order::Le => {
+                            r8_to_rgb565_le_colormap_band(
+                                &src,
+                                s_stride,
+                                &mut want,
+                                w * 2,
+                                w,
+                                lut,
+                                0..h,
+                            );
+                        }
+                        Rgb565Order::Be => {
+                            r8_to_rgb565_be_colormap_band(
+                                &src,
+                                s_stride,
+                                &mut want,
+                                w * 2,
+                                w,
+                                lut,
+                                0..h,
+                            );
+                        }
+                    }
+
+                    for y in 0..h {
+                        for p in 0..pairs {
+                            assert_eq!(
+                                &dst[y * d_stride + p].to_le_bytes(),
+                                &want[y * w * 2 + p * 4..y * w * 2 + p * 4 + 4],
+                                "colormap mismatch preset={preset:?} order={order:?} at ({p},{y})"
+                            );
+                        }
+                        for pad in pairs..d_stride {
+                            assert_eq!(dst[y * d_stride + pad], 0x5555_5555);
+                        }
+                    }
+
+                    // Exact N-core split parity.
+                    for splits in [2usize, 3] {
+                        let mut sp = vec![0x5555_5555u32; h * d_stride];
+                        for k in 0..splits {
+                            let y0 = (k * h) / splits;
+                            let y1 = ((k + 1) * h) / splits;
+                            r8_colormap_to_rgb565_band(
+                                &src,
+                                s_stride,
+                                &mut sp[y0 * d_stride..],
+                                d_stride,
+                                w,
+                                preset,
+                                order,
+                                y0..y1,
+                            );
+                        }
+                        assert_eq!(
+                            sp, dst,
+                            "split={splits} mismatch preset={preset:?} order={order:?}"
+                        );
+                    }
                 }
             }
         }
