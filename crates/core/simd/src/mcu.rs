@@ -23785,6 +23785,654 @@ pub fn draw_status_pill_rgb565(
     (pill_w, pill_h)
 }
 
+/// Pure-integer `u8` → `i8` quantization transform for quantized neural-network input tensors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum I8NormMode {
+    /// Zero-cost symmetric centering: `out = (px as i32 - 128) as i8` (`px ^ 0x80`, 1 SWAR XOR
+    /// per 4 pixels).
+    Symmetric,
+    /// General Q8 affine quantization:
+    /// `out = (((px as i32 - mean as i32) * (scale_q8 as i32)) >> 8).clamp(-128, 127) as i8`.
+    /// Note that `mean = 128, scale_q8 = 256` matches [`Self::Symmetric`] bit-for-bit.
+    AffineQ8 {
+        /// Zero-point / channel mean in `0..=255`.
+        mean: u8,
+        /// Signed Q8 gain multiplier (`256 == 1.0×`).
+        scale_q8: i16,
+    },
+}
+
+/// Pure-32-bit `u8` → `i8` Q8 affine quantizer returning the low 8 two's-complement bits in `u32`.
+#[inline(always)]
+const fn quant_affine_q8_byte(px: u32, mean: i32, scale_q8: i32) -> u32 {
+    let v = (((px as i32) - mean) * scale_q8) >> 8;
+    let clamped = if v < -128 {
+        -128i32
+    } else if v > 127 {
+        127i32
+    } else {
+        v
+    };
+    (clamped as u32) & 0xFF
+}
+
+/// Aligned-`u32` **`sb = 0`** 4px-SWAR `R8` (`u8`) → quantized `i8` tensor normalizer over rows
+/// `y_range`, with **exact N-core band split parity**.
+///
+/// Each input `u32` holds 4 grayscale `u8` pixels `[p0, p1, p2, p3]` in little-endian lane order
+/// and each output `u32` holds 4 packed two's-complement `i8` bytes `[q0, q1, q2, q3]`.
+/// - [`I8NormMode::Symmetric`] (and `AffineQ8 { mean: 128, scale_q8: 256 }`) runs a single
+///   `word ^ 0x8080_8080` per 4 pixels.
+/// - General [`I8NormMode::AffineQ8`] computes `((px - mean) * scale_q8) >> 8` clamped to
+///   `-128..=127` in pure 32-bit integer arithmetic with zero stack LUT and `sb = 0` on RV32.
+///
+/// `width` must be a multiple of 4. Pure `#![no_std]`, zero floats, zero division, zero heap
+/// allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_normalize_to_i8_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    mode: I8NormMode,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 R8->i8 normalization"
+    );
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let words = width / 4;
+    assert!(
+        src_stride_u32 >= words && dst_stride_u32 >= words,
+        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than width/4 ({words})"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride_u32 + words
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
+        "buffer lengths too small for y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    match mode {
+        I8NormMode::Symmetric
+        | I8NormMode::AffineQ8 {
+            mean: 128,
+            scale_q8: 256,
+        } => {
+            for y in y_range {
+                let srow = &src[y * src_stride_u32..y * src_stride_u32 + words];
+                let drow = &mut dst_band
+                    [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+                for (d, &s) in drow.iter_mut().zip(srow) {
+                    *d = s ^ 0x8080_8080;
+                }
+            }
+        }
+        I8NormMode::AffineQ8 { mean, scale_q8 } => {
+            let mean_i = mean as i32;
+            let scale_i = scale_q8 as i32;
+            for y in y_range {
+                let srow = &src[y * src_stride_u32..y * src_stride_u32 + words];
+                let drow = &mut dst_band
+                    [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+                for (d, &s) in drow.iter_mut().zip(srow) {
+                    let b0 = quant_affine_q8_byte(s & 0xFF, mean_i, scale_i);
+                    let b1 = quant_affine_q8_byte((s >> 8) & 0xFF, mean_i, scale_i);
+                    let b2 = quant_affine_q8_byte((s >> 16) & 0xFF, mean_i, scale_i);
+                    let b3 = quant_affine_q8_byte(s >> 24, mean_i, scale_i);
+                    *d = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                }
+            }
+        }
+    }
+}
+
+/// Per-channel `RGB` → `i8` quantization transform for packed `H × W × 3` quantized inference
+/// input tensors ([`rgb565_resize_to_rgb_i8_band`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgbI8NormMode {
+    /// Zero-cost symmetric centering: `out[c] = (c8 as i32 - 128) as i8` on all 3 channels.
+    Symmetric,
+    /// Per-channel Q8 affine quantization:
+    /// `out[c] = (((c8 as i32 - mean[c] as i32) * (scale_q8[c] as i32)) >> 8).clamp(-128, 127) as i8`.
+    AffineQ8 {
+        /// Per-channel `[R, G, B]` zero-point / mean in `0..=255`.
+        mean: [u8; 3],
+        /// Per-channel `[R, G, B]` signed Q8 gain multiplier (`256 == 1.0×`).
+        scale_q8: [i16; 3],
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn rgb565_resize_to_rgb_i8_impl<const BIG_ENDIAN: bool>(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [i8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    mode: RgbI8NormMode,
+    dst_y_range: Range<usize>,
+) {
+    assert!(
+        (src_w & 1) == 0,
+        "src_w ({src_w}) must be even for aligned u32 RGB565 source"
+    );
+    assert!(
+        dst_y_range.end <= dst_h,
+        "dst_y_range {:?} exceeds dst_h {dst_h}",
+        dst_y_range
+    );
+    if dst_w == 0 || dst_h == 0 || dst_y_range.is_empty() {
+        return;
+    }
+    assert!(
+        src_w > 0 && src_h > 0,
+        "src dimensions ({src_w}x{src_h}) must be non-zero"
+    );
+    let src_words = src_w / 2;
+    let dst_row_elems = dst_w * 3;
+    assert!(
+        src_stride_u32 >= src_words && dst_stride >= dst_row_elems,
+        "strides ({src_stride_u32}, {dst_stride}) too small for ({src_words}, {dst_row_elems})"
+    );
+    let rows = dst_y_range.end - dst_y_range.start;
+    assert!(
+        src.len() >= (src_h - 1) * src_stride_u32 + src_words
+            && dst_band.len() >= (rows - 1) * dst_stride + dst_row_elems,
+        "buffer lengths too small for {src_w}x{src_h} -> {dst_w}x{dst_h} dst_y_range {:?}",
+        dst_y_range
+    );
+
+    // Precompute tiny 32/64/32-entry channel LUTs fusing exact 5->8/6->8 bit replication and
+    // per-channel i8 quantization: zero multiplies or clamps in the inner pixel loop.
+    let (means, scales) = match mode {
+        RgbI8NormMode::Symmetric => ([128i32; 3], [256i32; 3]),
+        RgbI8NormMode::AffineQ8 { mean, scale_q8 } => (
+            [mean[0] as i32, mean[1] as i32, mean[2] as i32],
+            [scale_q8[0] as i32, scale_q8[1] as i32, scale_q8[2] as i32],
+        ),
+    };
+    let mut r_lut = [0i8; 32];
+    let mut g_lut = [0i8; 64];
+    let mut b_lut = [0i8; 32];
+    for (i, slot) in r_lut.iter_mut().enumerate() {
+        let c8 = ((i as u32) << 3) | ((i as u32) >> 2);
+        *slot = quant_affine_q8_byte(c8, means[0], scales[0]) as i8;
+    }
+    for (i, slot) in g_lut.iter_mut().enumerate() {
+        let c8 = ((i as u32) << 2) | ((i as u32) >> 4);
+        *slot = quant_affine_q8_byte(c8, means[1], scales[1]) as i8;
+    }
+    for (i, slot) in b_lut.iter_mut().enumerate() {
+        let c8 = ((i as u32) << 3) | ((i as u32) >> 2);
+        *slot = quant_affine_q8_byte(c8, means[2], scales[2]) as i8;
+    }
+
+    let den_x = dst_w as u32;
+    let q_x = (src_w as u32) / den_x;
+    let r_x = (src_w as u32) - q_x * den_x;
+
+    let den_y = dst_h as u32;
+    let q_y = (src_h as u32) / den_y;
+    let r_y = (src_h as u32) - q_y * den_y;
+
+    let y_start = dst_y_range.start;
+    let (mut sy, mut err_y) = bresenham_init_u32(y_start as u32, q_y, r_y, den_y);
+    let mut has_prev = false;
+    let mut prev_sy = 0u32;
+
+    for y in dst_y_range {
+        let out_y = y - y_start;
+        if has_prev && sy == prev_sy {
+            let prev_off = (out_y - 1) * dst_stride;
+            let cur_off = out_y * dst_stride;
+            let (head, tail) = dst_band.split_at_mut(cur_off);
+            let prev_row = &head[prev_off..prev_off + dst_row_elems];
+            let cur_row = &mut tail[..dst_row_elems];
+            cur_row.copy_from_slice(prev_row);
+        } else {
+            let srow_off = (sy as usize) * src_stride_u32;
+            let srow = &src[srow_off..srow_off + src_words];
+            let drow = &mut dst_band[out_y * dst_stride..out_y * dst_stride + dst_row_elems];
+            let (d_pix, _) = drow.as_chunks_mut::<3>();
+
+            let mut sx = 0u32;
+            let mut err_x = 0u32;
+            for dst_rgb in d_pix {
+                let ix = sx as usize;
+                let raw_px = (srow[ix >> 1] >> ((ix & 1) << 4)) & 0xFFFF;
+                let px = if BIG_ENDIAN {
+                    ((raw_px & 0xFF) << 8) | (raw_px >> 8)
+                } else {
+                    raw_px
+                };
+                *dst_rgb = [
+                    r_lut[((px >> 11) & 0x1F) as usize],
+                    g_lut[((px >> 5) & 0x3F) as usize],
+                    b_lut[(px & 0x1F) as usize],
+                ];
+                (sx, err_x) = bresenham_step_u32(sx, err_x, q_x, r_x, den_x);
+            }
+            has_prev = true;
+            prev_sy = sy;
+        }
+        (sy, err_y) = bresenham_step_u32(sy, err_y, q_y, r_y, den_y);
+    }
+}
+
+/// Fused single-pass arbitrary-ratio Bresenham `RGB565` (LE or BE) → packed `dst_w × dst_h × 3`
+/// `i8` tensor preprocessor over output rows `dst_y_range`, with **zero intermediate `RGB888`
+/// buffer** and **exact N-core band split parity**.
+///
+/// Uses tiny stack-resident 32/64/32-entry channel LUTs fusing exact 5→8 / 6→8 bit replication and
+/// symmetric or per-channel Q8 affine quantization (`[-128..=127]`), with zero per-pixel division,
+/// zero floats, zero 64-bit math, zero heap allocation, and zero `unsafe`. `src_w` must be even;
+/// `dst_w` may be any width.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_resize_to_rgb_i8_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    src_order: Rgb565Order,
+    dst_band: &mut [i8],
+    dst_stride: usize,
+    dst_w: usize,
+    dst_h: usize,
+    mode: RgbI8NormMode,
+    dst_y_range: Range<usize>,
+) {
+    match src_order {
+        Rgb565Order::Le => rgb565_resize_to_rgb_i8_impl::<false>(
+            src,
+            src_stride_u32,
+            src_w,
+            src_h,
+            dst_band,
+            dst_stride,
+            dst_w,
+            dst_h,
+            mode,
+            dst_y_range,
+        ),
+        Rgb565Order::Be => rgb565_resize_to_rgb_i8_impl::<true>(
+            src,
+            src_stride_u32,
+            src_w,
+            src_h,
+            dst_band,
+            dst_stride,
+            dst_w,
+            dst_h,
+            mode,
+            dst_y_range,
+        ),
+    }
+}
+
+/// Zero-allocation pure-integer 2-pass Chamfer L1 (Manhattan) distance transform on a binary
+/// obstacle mask (`width × height`).
+///
+/// Every non-zero pixel in `obstacle_mask` is treated as an obstacle / seed pixel (`dst = 0`);
+/// every zero (free-space) pixel receives its exact 4-connected L1 Manhattan distance
+/// `min(|x - ox| + |y - oy|)` to the nearest obstacle, saturated to `0..=255` (all `255` when no
+/// obstacle is present). Mathematically identical to exact multi-source 4-connected BFS.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero 64-bit math, zero heap allocation, zero
+/// `unsafe`.
+pub fn r8_chamfer_l1_dist(
+    obstacle_mask: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    assert!(
+        src_stride >= width && dst_stride >= width,
+        "strides ({src_stride}, {dst_stride}) smaller than width {width}"
+    );
+    assert!(
+        obstacle_mask.len() >= (height - 1) * src_stride + width
+            && dst.len() >= (height - 1) * dst_stride + width,
+        "buffer lengths too small for {width}x{height} chamfer L1 distance transform"
+    );
+
+    // Pass 1 (forward: top-to-bottom, left-to-right).
+    {
+        let srow0 = &obstacle_mask[..width];
+        let drow0 = &mut dst[..width];
+        let mut left = 255u8;
+        for (d, &m) in drow0.iter_mut().zip(srow0) {
+            let v = if m != 0 { 0 } else { left.saturating_add(1) };
+            *d = v;
+            left = v;
+        }
+    }
+    for y in 1..height {
+        let srow = &obstacle_mask[y * src_stride..y * src_stride + width];
+        let (head, tail) = dst.split_at_mut(y * dst_stride);
+        let prev = &head[(y - 1) * dst_stride..(y - 1) * dst_stride + width];
+        let curr = &mut tail[..width];
+        let mut left = 255u8;
+        for ((d, &m), &up) in curr.iter_mut().zip(srow).zip(prev) {
+            let v = if m != 0 {
+                0
+            } else {
+                let cand = if up < left { up } else { left };
+                cand.saturating_add(1)
+            };
+            *d = v;
+            left = v;
+        }
+    }
+
+    // Pass 2 (backward: bottom-to-top, right-to-left).
+    {
+        let last = (height - 1) * dst_stride;
+        let drow = &mut dst[last..last + width];
+        let mut right = 255u8;
+        for d in drow.iter_mut().rev() {
+            let cur = *d;
+            let cand = right.saturating_add(1);
+            let v = if cur < cand { cur } else { cand };
+            *d = v;
+            right = v;
+        }
+    }
+    let mut y = height - 1;
+    while y > 0 {
+        y -= 1;
+        let (head, tail) = dst.split_at_mut((y + 1) * dst_stride);
+        let curr = &mut head[y * dst_stride..y * dst_stride + width];
+        let next = &tail[..width];
+        let mut right = 255u8;
+        for (d, &down) in curr.iter_mut().rev().zip(next.iter().rev()) {
+            let cur = *d;
+            let best_nb = if down < right { down } else { right };
+            let cand = best_nb.saturating_add(1);
+            let v = if cur < cand { cur } else { cand };
+            *d = v;
+            right = v;
+        }
+    }
+}
+
+/// Styling configuration for the battery status-bar icon ([`draw_battery_icon_rgb565`] /
+/// [`Rgb565Canvas::draw_battery_icon_rgb565`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatteryIconStyle {
+    /// Interior empty background fill color (`RGB565` in framebuffer byte order).
+    pub bg: [u8; 2],
+    /// Shell outline and positive-terminal nub color.
+    pub border: [u8; 2],
+    /// Charge bar fill color when `charge_pct > warn_pct`.
+    pub normal_fg: [u8; 2],
+    /// Charge bar fill color when `crit_pct < charge_pct <= warn_pct`.
+    pub warn_fg: [u8; 2],
+    /// Charge bar fill color when `charge_pct <= crit_pct`.
+    pub crit_fg: [u8; 2],
+    /// Charging bolt overlay color (drawn when `charging == true`).
+    pub charging_fg: [u8; 2],
+    /// Warning charge threshold in `0..=100` (default `35`).
+    pub warn_pct: u8,
+    /// Critical charge threshold in `0..=100` (default `15`).
+    pub crit_pct: u8,
+}
+
+impl BatteryIconStyle {
+    /// Crisp dark-mode battery icon palette for `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: order.rgb(16, 22, 30),
+            border: order.rgb(184, 200, 216),
+            normal_fg: order.rgb(48, 220, 128),
+            warn_fg: order.rgb(248, 188, 44),
+            crit_fg: order.rgb(240, 68, 84),
+            charging_fg: order.rgb(252, 236, 96),
+            warn_pct: 35,
+            crit_pct: 15,
+        }
+    }
+}
+
+/// Draws a crisp status-bar battery icon inside `(x, y, w, h)` with `charge_pct` (`0..=100`),
+/// threshold-selected fill color (`normal_fg` / `warn_fg` / `crit_fg`), positive-terminal nub, and
+/// optional charging bolt glyph (`charging == true`).
+///
+/// Strictly clipped to `(x, y, w, h)` and `(fb_width, fb_height)` with **`sb = 0` on RV32**.
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_battery_icon_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    charge_pct: u8,
+    charging: bool,
+    style: BatteryIconStyle,
+) {
+    let clip_x1 = x.saturating_add(w).min(fb_width);
+    let clip_y1 = y.saturating_add(h).min(fb_height);
+    if w == 0 || h == 0 || x >= clip_x1 || y >= clip_y1 {
+        return;
+    }
+
+    let nub_w = if w >= 10 {
+        (w / 10).clamp(1, 3)
+    } else if w >= 6 {
+        1
+    } else {
+        0
+    };
+    let body_w = w - nub_w;
+
+    // 1. Battery body background + 1px shell outline.
+    fill_rect_rgb565(dst, stride, clip_x1, clip_y1, x, y, body_w, h, style.bg);
+    draw_rect_outline_rgb565(
+        dst,
+        stride,
+        clip_x1,
+        clip_y1,
+        x,
+        y,
+        body_w,
+        h,
+        1,
+        style.border,
+    );
+
+    // 2. Positive-terminal nub centered on the right edge.
+    if nub_w > 0 {
+        let nub_h = (h / 2).max(2).min(h);
+        let nub_y = y + (h - nub_h) / 2;
+        fill_rect_rgb565(
+            dst,
+            stride,
+            clip_x1,
+            clip_y1,
+            x + body_w,
+            nub_y,
+            nub_w,
+            nub_h,
+            style.border,
+        );
+    }
+
+    // 3. Proportional charge bar with 1px breathing gap when size allows.
+    let pad = if body_w >= 6 && h >= 6 {
+        2usize
+    } else if body_w >= 4 && h >= 4 {
+        1usize
+    } else {
+        0usize
+    };
+    if pad > 0 {
+        let inner_w = body_w - pad * 2;
+        let inner_h = h - pad * 2;
+        let pct = charge_pct.min(100) as usize;
+        let fill_w = if pct == 0 {
+            0
+        } else if pct >= 100 {
+            inner_w
+        } else {
+            ((inner_w * pct + 50) / 100).clamp(1, inner_w)
+        };
+        if fill_w > 0 {
+            let fill_col = if charge_pct <= style.crit_pct {
+                style.crit_fg
+            } else if charge_pct <= style.warn_pct {
+                style.warn_fg
+            } else {
+                style.normal_fg
+            };
+            fill_rect_rgb565(
+                dst,
+                stride,
+                clip_x1,
+                clip_y1,
+                x + pad,
+                y + pad,
+                fill_w,
+                inner_h,
+                fill_col,
+            );
+        }
+    }
+
+    // 4. Optional charging bolt glyph centered inside body interior.
+    if charging && body_w >= 8 && h >= 7 {
+        let bx1 = x.saturating_add(body_w - 1).min(clip_x1);
+        let by1 = y.saturating_add(h - 1).min(clip_y1);
+        let cx = x + body_w / 2;
+        let cy = y + h / 2;
+        let half_h = (h.saturating_sub(4) / 2).clamp(2, 6);
+        let mut i = 0usize;
+        while i < half_h {
+            let sx = cx + (half_h - 1 - i) / 2;
+            let sy = cy - half_h + i;
+            if sx > x && sy > y {
+                fill_rect_rgb565(dst, stride, bx1, by1, sx, sy, 2, 1, style.charging_fg);
+            }
+            i += 1;
+        }
+        let bar_x = cx.saturating_sub(2).max(x + 1);
+        fill_rect_rgb565(dst, stride, bx1, by1, bar_x, cy, 5, 1, style.charging_fg);
+        let mut j = 1usize;
+        while j <= half_h {
+            let sx = cx.saturating_sub(1 + j / 2).max(x + 1);
+            let sy = cy + j;
+            if sy < by1 {
+                fill_rect_rgb565(dst, stride, bx1, by1, sx, sy, 2, 1, style.charging_fg);
+            }
+            j += 1;
+        }
+    }
+}
+
+/// Styling configuration for the 4-bar wireless/link signal strength icon
+/// ([`draw_signal_bars_rgb565`] / [`Rgb565Canvas::draw_signal_bars_rgb565`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignalBarsStyle {
+    /// Optional background fill behind `(x, y, w, h)` (`None` = transparent).
+    pub bg: Option<[u8; 2]>,
+    /// Active (lit) bar fill color (`RGB565` in framebuffer byte order).
+    pub active_fg: [u8; 2],
+    /// Inactive (unlit) bar fill color.
+    pub inactive_fg: [u8; 2],
+    /// Horizontal gap in pixels between adjacent bars (default `2`).
+    pub gap: usize,
+}
+
+impl SignalBarsStyle {
+    /// Crisp dark-mode signal-bars palette for `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            bg: None,
+            active_fg: order.rgb(48, 220, 128),
+            inactive_fg: order.rgb(42, 54, 68),
+            gap: 2,
+        }
+    }
+}
+
+/// Draws a crisp 4-bar ascending signal-strength icon inside `(x, y, w, h)` with `level` in
+/// `0..=4` lit bars (`active_fg`) and remaining unlit bars (`inactive_fg`).
+///
+/// Strictly clipped to `(x, y, w, h)` and `(fb_width, fb_height)` with **`sb = 0` on RV32**.
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_signal_bars_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    level: u8,
+    style: SignalBarsStyle,
+) {
+    let clip_x1 = x.saturating_add(w).min(fb_width);
+    let clip_y1 = y.saturating_add(h).min(fb_height);
+    if w == 0 || h == 0 || x >= clip_x1 || y >= clip_y1 {
+        return;
+    }
+
+    if let Some(bg) = style.bg {
+        fill_rect_rgb565(dst, stride, clip_x1, clip_y1, x, y, w, h, bg);
+    }
+
+    let gap = if w >= 4usize.saturating_add(style.gap.saturating_mul(3)) {
+        style.gap
+    } else if w >= 7 {
+        1
+    } else {
+        0
+    };
+    let bar_w = w.saturating_sub(gap * 3) / 4;
+    if bar_w == 0 {
+        return;
+    }
+    let total_w = bar_w * 4 + gap * 3;
+    let x0 = x + (w - total_w) / 2;
+    let lit = level.min(4) as usize;
+
+    let mut i = 0usize;
+    while i < 4 {
+        let bar_h = ((h * (i + 1) + 2) / 4).clamp(1, h);
+        let bx = x0 + i * (bar_w + gap);
+        let by = y + h - bar_h;
+        let col = if i < lit {
+            style.active_fg
+        } else {
+            style.inactive_fg
+        };
+        fill_rect_rgb565(dst, stride, clip_x1, clip_y1, bx, by, bar_w, bar_h, col);
+        i += 1;
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27605,6 +28253,60 @@ impl<'a> Rgb565Canvas<'a> {
             label,
             style,
         )
+    }
+
+    /// Draws a crisp status-bar battery icon inside `(x, y, w, h)` with `charge_pct` (`0..=100`)
+    /// and optional charging bolt (`sb = 0` on RV32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_battery_icon_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        charge_pct: u8,
+        charging: bool,
+        style: BatteryIconStyle,
+    ) {
+        draw_battery_icon_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            charge_pct,
+            charging,
+            style,
+        );
+    }
+
+    /// Draws a crisp 4-bar ascending signal-strength icon inside `(x, y, w, h)` with `level` in
+    /// `0..=4` lit bars (`sb = 0` on RV32).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_signal_bars_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        level: u8,
+        style: SignalBarsStyle,
+    ) {
+        draw_signal_bars_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            level,
+            style,
+        );
     }
 }
 
@@ -38511,6 +39213,465 @@ mod tests {
                             assert_eq!(p, sentinel, "clipped pill leaked at ({x},{y})");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r8_normalize_to_i8_band_matches_symmetric_and_affine_oracles_and_splits() {
+        let modes = [
+            I8NormMode::Symmetric,
+            I8NormMode::AffineQ8 {
+                mean: 128,
+                scale_q8: 256,
+            },
+            I8NormMode::AffineQ8 {
+                mean: 100,
+                scale_q8: 384, // 1.5x -> tests clamping both ends
+            },
+            I8NormMode::AffineQ8 {
+                mean: 127,
+                scale_q8: -512, // negative gain
+            },
+            I8NormMode::AffineQ8 {
+                mean: 0,
+                scale_q8: 128, // 0.5x
+            },
+        ];
+
+        for &(w, h) in &[(4usize, 1usize), (16, 8), (64, 4)] {
+            let words = w / 4;
+            let s_stride = words + 2;
+            let d_stride = words + 3;
+            let mut src = vec![0xAAAA_AAAAu32; h * s_stride];
+            for y in 0..h {
+                for wx in 0..words {
+                    let base = (y * w + wx * 4) as u32;
+                    let bytes = [
+                        (base & 0xFF) as u8,
+                        ((base + 1) & 0xFF) as u8,
+                        ((base + 2) & 0xFF) as u8,
+                        ((base + 3) & 0xFF) as u8,
+                    ];
+                    src[y * s_stride + wx] = u32::from_le_bytes(bytes);
+                }
+            }
+
+            for mode in modes {
+                let mut dst = vec![0x5555_5555u32; h * d_stride];
+                r8_normalize_to_i8_band(&src, s_stride, &mut dst, d_stride, w, mode, 0..h);
+
+                for y in 0..h {
+                    for wx in 0..words {
+                        let sb = src[y * s_stride + wx].to_le_bytes();
+                        let db = dst[y * d_stride + wx].to_le_bytes();
+                        for lane in 0..4 {
+                            let want: i8 = match mode {
+                                I8NormMode::Symmetric => (sb[lane] as i32 - 128) as i8,
+                                I8NormMode::AffineQ8 { mean, scale_q8 } => {
+                                    (((sb[lane] as i32 - mean as i32) * (scale_q8 as i32)) >> 8)
+                                        .clamp(-128, 127) as i8
+                                }
+                            };
+                            assert_eq!(
+                                db[lane] as i8,
+                                want,
+                                "norm mismatch mode={mode:?} at ({},{y})",
+                                wx * 4 + lane
+                            );
+                        }
+                    }
+                    for p in words..d_stride {
+                        assert_eq!(dst[y * d_stride + p], 0x5555_5555);
+                    }
+                }
+
+                // Exact N-core split parity.
+                for splits in [2usize, 3] {
+                    let mut sp = vec![0x5555_5555u32; h * d_stride];
+                    for k in 0..splits {
+                        let y0 = (k * h) / splits;
+                        let y1 = ((k + 1) * h) / splits;
+                        r8_normalize_to_i8_band(
+                            &src,
+                            s_stride,
+                            &mut sp[y0 * d_stride..],
+                            d_stride,
+                            w,
+                            mode,
+                            y0..y1,
+                        );
+                    }
+                    assert_eq!(sp, dst, "split={splits} mismatch mode={mode:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgb565_resize_to_rgb_i8_band_matches_two_pass_oracle_le_be_and_splits() {
+        let modes = [
+            RgbI8NormMode::Symmetric,
+            RgbI8NormMode::AffineQ8 {
+                mean: [123, 117, 104],
+                scale_q8: [320, 290, 270],
+            },
+            RgbI8NormMode::AffineQ8 {
+                mean: [128, 128, 128],
+                scale_q8: [-256, 512, 128],
+            },
+        ];
+
+        for &(sw, sh, dw, dh) in &[
+            (16usize, 12usize, 16usize, 12usize),
+            (32, 24, 19, 15), // odd dst_w!
+            (14, 10, 24, 21), // upscale with row reuse!
+        ] {
+            let s_words = sw / 2;
+            let s_stride = s_words + 2;
+            let d_stride = dw * 3 + 5;
+            let mut src = vec![0xAAAA_AAAAu32; sh * s_stride];
+            for y in 0..sh {
+                for wx in 0..s_words {
+                    let p0 = (((y * 211 + wx * 2 * 37 + 11) & 0xFFFF) as u32) & 0xFFFF;
+                    let p1 = (((y * 211 + (wx * 2 + 1) * 37 + 11) & 0xFFFF) as u32) & 0xFFFF;
+                    src[y * s_stride + wx] = p0 | (p1 << 16);
+                }
+            }
+
+            for order in [Rgb565Order::Le, Rgb565Order::Be] {
+                for mode in modes {
+                    let mut dst = vec![0x55i8; dh * d_stride];
+                    rgb565_resize_to_rgb_i8_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        order,
+                        &mut dst,
+                        d_stride,
+                        dw,
+                        dh,
+                        mode,
+                        0..dh,
+                    );
+
+                    for dy in 0..dh {
+                        let sy = (dy * sh) / dh;
+                        for dx in 0..dw {
+                            let sx = (dx * sw) / dw;
+                            let raw = (src[sy * s_stride + (sx / 2)] >> ((sx & 1) * 16)) & 0xFFFF;
+                            let px = if order == Rgb565Order::Be {
+                                ((raw & 0xFF) << 8) | (raw >> 8)
+                            } else {
+                                raw
+                            };
+                            let r5 = (px >> 11) & 0x1F;
+                            let g6 = (px >> 5) & 0x3F;
+                            let b5 = px & 0x1F;
+                            let rgb8 = [
+                                ((r5 << 3) | (r5 >> 2)) as i32,
+                                ((g6 << 2) | (g6 >> 4)) as i32,
+                                ((b5 << 3) | (b5 >> 2)) as i32,
+                            ];
+                            let (means, scales) = match mode {
+                                RgbI8NormMode::Symmetric => ([128, 128, 128], [256, 256, 256]),
+                                RgbI8NormMode::AffineQ8 { mean, scale_q8 } => (
+                                    [mean[0] as i32, mean[1] as i32, mean[2] as i32],
+                                    [scale_q8[0] as i32, scale_q8[1] as i32, scale_q8[2] as i32],
+                                ),
+                            };
+                            let base = dy * d_stride + dx * 3;
+                            for c in 0..3 {
+                                let want = (((rgb8[c] - means[c]) * scales[c]) >> 8)
+                                    .clamp(-128, 127)
+                                    as i8;
+                                assert_eq!(
+                                    dst[base + c],
+                                    want,
+                                    "rgb_i8 mismatch order={order:?} mode={mode:?} at ({dx},{dy}) c={c}"
+                                );
+                            }
+                        }
+                        for p in (dw * 3)..d_stride {
+                            assert_eq!(dst[dy * d_stride + p], 0x55i8);
+                        }
+                    }
+
+                    // Exact N-core split parity.
+                    for splits in [2usize, 3, 5] {
+                        let mut sp = vec![0x55i8; dh * d_stride];
+                        for k in 0..splits {
+                            let y0 = (k * dh) / splits;
+                            let y1 = ((k + 1) * dh) / splits;
+                            rgb565_resize_to_rgb_i8_band(
+                                &src,
+                                s_stride,
+                                sw,
+                                sh,
+                                order,
+                                &mut sp[y0 * d_stride..],
+                                d_stride,
+                                dw,
+                                dh,
+                                mode,
+                                y0..y1,
+                            );
+                        }
+                        assert_eq!(sp, dst, "split={splits} mismatch order={order:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r8_chamfer_l1_dist_matches_exact_bfs_oracle_across_obstacles_and_edges() {
+        // Empty mask (no obstacles) -> all 255.
+        {
+            let mask = vec![0u8; 10 * 8];
+            let mut dist = vec![0u8; 10 * 8];
+            r8_chamfer_l1_dist(&mask, 10, &mut dist, 10, 10, 8);
+            assert!(dist.iter().all(|&v| v == 255));
+        }
+
+        // All obstacles -> all 0.
+        {
+            let mask = vec![255u8; 7 * 5];
+            let mut dist = vec![99u8; 7 * 5];
+            r8_chamfer_l1_dist(&mask, 7, &mut dist, 7, 7, 5);
+            assert!(dist.iter().all(|&v| v == 0));
+        }
+
+        // Long 1D strip testing 255 saturation.
+        {
+            let w = 300usize;
+            let mut mask = vec![0u8; w];
+            mask[0] = 1;
+            let mut dist = vec![0u8; w];
+            r8_chamfer_l1_dist(&mask, w, &mut dist, w, w, 1);
+            for (x, &v) in dist.iter().enumerate() {
+                assert_eq!(v, x.min(255) as u8);
+            }
+        }
+
+        // Verify exact match against multi-source 4-connected BFS on diverse obstacle maps
+        // (single corners in all 4 quadrants, scattered random obstacles, walls, padded strides).
+        for &(w, h, seed) in &[
+            (1usize, 1usize, 1u32),
+            (1, 17, 2),
+            (17, 1, 3),
+            (23, 19, 0xCAFE_BABEu32),
+            (40, 31, 0xDEAD_BEEFu32),
+            (19, 25, 0x1357_9BDFu32),
+        ] {
+            let s_stride = w + 3;
+            let d_stride = w + 5;
+            let mut mask = vec![0x77u8; h * s_stride];
+            let mut rng = seed;
+            let mut queue = std::collections::VecDeque::new();
+            let mut bfs = vec![u16::MAX; w * h];
+
+            for y in 0..h {
+                for x in 0..w {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    let is_obs = (rng & 31) == 0 || (x == w - 1 && y == 0 && (seed & 1) == 0);
+                    mask[y * s_stride + x] = if is_obs { 255 } else { 0 };
+                    if is_obs {
+                        bfs[y * w + x] = 0;
+                        queue.push_back((x, y));
+                    }
+                }
+            }
+
+            while let Some((cx, cy)) = queue.pop_front() {
+                let nd = bfs[cy * w + cx] + 1;
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx < w && ny < h && bfs[ny * w + nx] > nd {
+                        bfs[ny * w + nx] = nd;
+                        queue.push_back((nx, ny));
+                    }
+                }
+            }
+
+            let mut dst = vec![0xAAu8; h * d_stride];
+            r8_chamfer_l1_dist(&mask, s_stride, &mut dst, d_stride, w, h);
+
+            for y in 0..h {
+                for x in 0..w {
+                    let want = bfs[y * w + x].min(255) as u8;
+                    assert_eq!(
+                        dst[y * d_stride + x],
+                        want,
+                        "chamfer L1 vs BFS mismatch at ({x},{y}) for {w}x{h} seed={seed:#x}"
+                    );
+                }
+                for p in w..d_stride {
+                    assert_eq!(dst[y * d_stride + p], 0xAA);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draw_battery_icon_and_signal_bars_rgb565_render_states_clip_and_match_canvas() {
+        let (fb_w, fb_h) = (120usize, 60usize);
+        let stride = fb_w * 2;
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let sentinel = order.rgb(120, 40, 200);
+            let bstyle = BatteryIconStyle::default_for_order(order);
+            let sstyle = SignalBarsStyle::default_for_order(order);
+
+            // 1. Battery icon across normal, warn, crit, empty, full, charging, and canvas parity.
+            for &(pct, charging, want_fill) in &[
+                (85u8, false, Some(bstyle.normal_fg)),
+                (25u8, false, Some(bstyle.warn_fg)),
+                (10u8, false, Some(bstyle.crit_fg)),
+                (0u8, false, None),
+                (100u8, true, Some(bstyle.normal_fg)),
+            ] {
+                let mut fb_free = vec![0u8; fb_h * stride];
+                let mut fb_canvas = vec![0u8; fb_h * stride];
+                for chunk in fb_free.as_chunks_mut::<2>().0 {
+                    *chunk = sentinel;
+                }
+                fb_canvas.copy_from_slice(&fb_free);
+
+                let (rx, ry, rw, rh) = (10usize, 8usize, 28usize, 14usize);
+                draw_battery_icon_rgb565(
+                    &mut fb_free,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    pct,
+                    charging,
+                    bstyle,
+                );
+                {
+                    let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                    canvas.draw_battery_icon_rgb565(rx, ry, rw, rh, pct, charging, bstyle);
+                }
+                assert_eq!(fb_free, fb_canvas);
+
+                let (mut has_border, mut has_fill, mut has_bolt) = (false, false, false);
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let p = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                        let inside = x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+                        if !inside {
+                            assert_eq!(p, sentinel, "battery icon leaked at ({x},{y})");
+                        } else {
+                            if p == bstyle.border {
+                                has_border = true;
+                            }
+                            if let Some(fc) = want_fill
+                                && p == fc
+                            {
+                                has_fill = true;
+                            }
+                            if p == bstyle.charging_fg {
+                                has_bolt = true;
+                            }
+                        }
+                    }
+                }
+                assert!(has_border);
+                assert_eq!(has_fill, want_fill.is_some());
+                assert_eq!(has_bolt, charging);
+            }
+
+            // 2. Signal bars across levels 0..=4 (monotonically increasing active pixel count) +
+            //    canvas parity + strict clipping.
+            let mut prev_active = 0usize;
+            for level in 0u8..=4 {
+                let mut fb_free = vec![0u8; fb_h * stride];
+                let mut fb_canvas = vec![0u8; fb_h * stride];
+                for chunk in fb_free.as_chunks_mut::<2>().0 {
+                    *chunk = sentinel;
+                }
+                fb_canvas.copy_from_slice(&fb_free);
+
+                let (rx, ry, rw, rh) = (50usize, 10usize, 22usize, 16usize);
+                draw_signal_bars_rgb565(
+                    &mut fb_free,
+                    stride,
+                    fb_w,
+                    fb_h,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    level,
+                    sstyle,
+                );
+                {
+                    let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                    canvas.draw_signal_bars_rgb565(rx, ry, rw, rh, level, sstyle);
+                }
+                assert_eq!(fb_free, fb_canvas);
+
+                let mut active_px = 0usize;
+                let mut inactive_px = 0usize;
+                for y in 0..fb_h {
+                    for x in 0..fb_w {
+                        let p = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                        let inside = x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+                        if !inside {
+                            assert_eq!(p, sentinel, "signal bars leaked at ({x},{y})");
+                        } else if p == sstyle.active_fg {
+                            active_px += 1;
+                        } else if p == sstyle.inactive_fg {
+                            inactive_px += 1;
+                        }
+                    }
+                }
+                if level == 0 {
+                    assert_eq!(active_px, 0);
+                    assert!(inactive_px > 0);
+                } else {
+                    assert!(active_px > prev_active);
+                    if level == 4 {
+                        assert_eq!(inactive_px, 0);
+                    }
+                }
+                prev_active = active_px;
+            }
+
+            // 3. Edge clipping for both icons partially off right/bottom edges.
+            let mut fb_clip = vec![0u8; fb_h * stride];
+            for chunk in fb_clip.as_chunks_mut::<2>().0 {
+                *chunk = sentinel;
+            }
+            draw_battery_icon_rgb565(
+                &mut fb_clip,
+                stride,
+                fb_w,
+                fb_h,
+                110,
+                52,
+                24,
+                14,
+                70,
+                true,
+                bstyle,
+            );
+            draw_signal_bars_rgb565(&mut fb_clip, stride, fb_w, fb_h, 108, 48, 20, 16, 3, sstyle);
+            for y in 0..48 {
+                for x in 0..fb_w {
+                    let p = [fb_clip[y * stride + x * 2], fb_clip[y * stride + x * 2 + 1]];
+                    assert_eq!(p, sentinel, "clipped icon leaked above clip at ({x},{y})");
                 }
             }
         }
