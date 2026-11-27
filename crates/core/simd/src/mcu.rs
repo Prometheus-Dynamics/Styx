@@ -3639,6 +3639,357 @@ pub fn rotate270_ccw_r8(
     rotate270_ccw_r8_band(src, src_w, src_h, src_stride, dst, dst_stride, 0..src_w);
 }
 
+/// Fixed translucent blend ratios for channel-masked bit-parallel SWAR `RGB565` blending
+/// (zero unpack-to-`u8`, zero multiplies, exact `R5:G6:B5` channel isolation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlendAlpha {
+    /// `25%` foreground + `75%` background (`avg_ceil(bg, avg_floor(bg, fg))`).
+    Quarter,
+    /// `50%` foreground + `50%` background (`avg_ceil(bg, fg)`).
+    Half,
+    /// `75%` foreground + `25%` background (`avg_ceil(fg, avg_floor(bg, fg))`).
+    ThreeQuarters,
+}
+
+/// Bit-parallel SWAR blend of two packed LE `RGB565` pixels in `bg_pair` with constant `fg_pair`.
+/// `ALPHA`: `0 => Quarter (25% fg)`, `1 => Half (50% fg)`, `2 => ThreeQuarters (75% fg)`.
+#[inline(always)]
+const fn blend_pair_rgb565_u32<const ALPHA: u8>(bg_pair: u32, fg_pair: u32) -> u32 {
+    match ALPHA {
+        0 => {
+            let mid = avg2_floor_rgb565_u32(bg_pair, fg_pair);
+            avg2_ceil_rgb565_u32(bg_pair, mid)
+        }
+        1 => avg2_ceil_rgb565_u32(bg_pair, fg_pair),
+        _ => {
+            let mid = avg2_floor_rgb565_u32(bg_pair, fg_pair);
+            avg2_ceil_rgb565_u32(fg_pair, mid)
+        }
+    }
+}
+
+#[inline(always)]
+fn blend_span_rgb565<const BIG_ENDIAN: bool, const ALPHA: u8>(
+    mut span: &mut [u8],
+    fg_u16: u16,
+    fg_pair: u32,
+    odd_start: bool,
+) {
+    if span.len() < 2 {
+        return;
+    }
+    if odd_start {
+        let bg = if BIG_ENDIAN {
+            u16::from_be_bytes([span[0], span[1]])
+        } else {
+            u16::from_le_bytes([span[0], span[1]])
+        };
+        let blended = blend_pair_rgb565_u32::<ALPHA>(bg as u32, fg_u16 as u32) as u16;
+        let bytes = if BIG_ENDIAN {
+            blended.to_be_bytes()
+        } else {
+            blended.to_le_bytes()
+        };
+        span[0] = bytes[0];
+        span[1] = bytes[1];
+        span = &mut span[2..];
+    }
+
+    let (pairs, tail) = span.as_chunks_mut::<4>();
+    for d in pairs {
+        let raw = u32::from_le_bytes(*d);
+        let bg_le = if BIG_ENDIAN { swap_u16_pair(raw) } else { raw };
+        let out_le = blend_pair_rgb565_u32::<ALPHA>(bg_le, fg_pair);
+        let out = if BIG_ENDIAN {
+            swap_u16_pair(out_le)
+        } else {
+            out_le
+        };
+        *d = out.to_le_bytes();
+    }
+
+    if tail.len() >= 2 {
+        let bg = if BIG_ENDIAN {
+            u16::from_be_bytes([tail[0], tail[1]])
+        } else {
+            u16::from_le_bytes([tail[0], tail[1]])
+        };
+        let blended = blend_pair_rgb565_u32::<ALPHA>(bg as u32, fg_u16 as u32) as u16;
+        let bytes = if BIG_ENDIAN {
+            blended.to_be_bytes()
+        } else {
+            blended.to_le_bytes()
+        };
+        tail[0] = bytes[0];
+        tail[1] = bytes[1];
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_rect_rgb565_impl<const BIG_ENDIAN: bool, const ALPHA: u8>(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color: [u8; 2],
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+
+    let fg_u16 = if BIG_ENDIAN {
+        u16::from_be_bytes(color)
+    } else {
+        u16::from_le_bytes(color)
+    };
+    let fg_pair = (fg_u16 as u32) | ((fg_u16 as u32) << 16);
+
+    if x == 0 && x_end == fb_width && stride == fb_width * 2 {
+        blend_span_rgb565::<BIG_ENDIAN, ALPHA>(
+            &mut dst[y * stride..y_end * stride],
+            fg_u16,
+            fg_pair,
+            false,
+        );
+        return;
+    }
+
+    let x_byte = x * 2;
+    let x_end_byte = x_end * 2;
+    let odd_start = (x & 1) != 0;
+    for row in dst[y * stride..y_end * stride].chunks_mut(stride) {
+        blend_span_rgb565::<BIG_ENDIAN, ALPHA>(
+            &mut row[x_byte..x_end_byte],
+            fg_u16,
+            fg_pair,
+            odd_start,
+        );
+    }
+}
+
+/// Bit-parallel SWAR translucent rectangle blend over a little-endian `RGB565` (`FourCc::RGBP`)
+/// framebuffer (2 pixels per aligned 32-bit store, zero unpack-to-`u8`, zero multiplies, zero
+/// `unsafe`). Ideal for semi-transparent HUD backdrop pills over live camera video.
+///
+/// `color` is a little-endian `RGB565` pixel (see [`rgb565_le`]). Clips cleanly to
+/// `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn blend_rect_rgb565_le(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color: [u8; 2],
+    alpha: BlendAlpha,
+) {
+    match alpha {
+        BlendAlpha::Quarter => {
+            blend_rect_rgb565_impl::<false, 0>(dst, stride, fb_width, fb_height, x, y, w, h, color)
+        }
+        BlendAlpha::Half => {
+            blend_rect_rgb565_impl::<false, 1>(dst, stride, fb_width, fb_height, x, y, w, h, color)
+        }
+        BlendAlpha::ThreeQuarters => {
+            blend_rect_rgb565_impl::<false, 2>(dst, stride, fb_width, fb_height, x, y, w, h, color)
+        }
+    }
+}
+
+/// Bit-parallel SWAR translucent rectangle blend over a big-endian `RGB565` (`FourCc::RGBR`, SPI
+/// LCD wire order) framebuffer (2 pixels per aligned 32-bit store, zero unpack-to-`u8`, zero
+/// `unsafe`). `color` is a big-endian `RGB565` pixel (see [`rgb565_be`]).
+#[allow(clippy::too_many_arguments)]
+pub fn blend_rect_rgb565_be(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color: [u8; 2],
+    alpha: BlendAlpha,
+) {
+    match alpha {
+        BlendAlpha::Quarter => {
+            blend_rect_rgb565_impl::<true, 0>(dst, stride, fb_width, fb_height, x, y, w, h, color)
+        }
+        BlendAlpha::Half => {
+            blend_rect_rgb565_impl::<true, 1>(dst, stride, fb_width, fb_height, x, y, w, h, color)
+        }
+        BlendAlpha::ThreeQuarters => {
+            blend_rect_rgb565_impl::<true, 2>(dst, stride, fb_width, fb_height, x, y, w, h, color)
+        }
+    }
+}
+
+/// Horizontal mirror of one `R8` row (`dst[x] = src[width - 1 - x]`), 4 pixels per 32-bit SWAR
+/// `swap_bytes()` step, zero `unsafe`.
+pub fn flip_h_r8_row(src: &[u8], dst: &mut [u8], width: usize) {
+    let src = &src[..width];
+    let dst = &mut dst[..width];
+    let head_rem = width & 3;
+    let (dst_quads, dst_tail) = dst.as_chunks_mut::<4>();
+    let (src_quads, _) = src[head_rem..].as_chunks::<4>();
+
+    for (d, s) in dst_quads.iter_mut().zip(src_quads.iter().rev()) {
+        *d = u32::from_le_bytes(*s).swap_bytes().to_le_bytes();
+    }
+    for (i, d) in dst_tail.iter_mut().enumerate() {
+        *d = src[head_rem - 1 - i];
+    }
+}
+
+/// Row-band helper: horizontal mirror of `R8` rows `y_range` (`src` → `dst_band`).
+/// `dst_band` covers only rows `y_range` (row `y` written at `(y - y_range.start) * dst_stride`).
+pub fn flip_h_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        flip_h_r8_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: 180° rotation of an `R8` frame (`width × height`) over **output** rows
+/// `y_range`, using 32-bit SWAR 4 px/step reversal (`dst(x, y) = src(width - 1 - x, height - 1 - y)`).
+pub fn rotate180_r8_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    let start = y_range.start;
+    for y in y_range {
+        let sy = height - 1 - y;
+        flip_h_r8_row(
+            &src[sy * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Whole-frame 180° `R8` rotation (`width × height`) using 32-bit SWAR, zero `unsafe`.
+pub fn rotate180_r8(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+) {
+    rotate180_r8_band(src, src_stride, dst, dst_stride, width, height, 0..height);
+}
+
+/// Horizontal mirror of one `RGB565` row (endian-agnostic: works for both `RGBP` LE and `RGBR`
+/// BE), 2 pixels per 32-bit SWAR `rotate_right(16)` step, zero `unsafe`.
+pub fn flip_h_rgb565_row(src: &[u8], dst: &mut [u8], width: usize) {
+    let bytes = width * 2;
+    let src = &src[..bytes];
+    let dst = &mut dst[..bytes];
+    let head_rem_bytes = (width & 1) * 2;
+    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
+    let (src_pairs, _) = src[head_rem_bytes..].as_chunks::<4>();
+
+    for (d, s) in dst_pairs.iter_mut().zip(src_pairs.iter().rev()) {
+        *d = u32::from_le_bytes(*s).rotate_right(16).to_le_bytes();
+    }
+    if head_rem_bytes == 2 {
+        dst_tail[0] = src[0];
+        dst_tail[1] = src[1];
+    }
+}
+
+/// Row-band helper: horizontal mirror of `RGB565` rows `y_range` (`src` → `dst_band`,
+/// endian-agnostic for `RGBP` LE & `RGBR` BE).
+pub fn flip_h_rgb565_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    y_range: Range<usize>,
+) {
+    let start = y_range.start;
+    for y in y_range {
+        flip_h_rgb565_row(
+            &src[y * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Row-band helper: 180° rotation of an `RGB565` frame (`width × height`, endian-agnostic for
+/// `RGBP` LE & `RGBR` BE) over **output** rows `y_range`, 2 pixels per 32-bit SWAR step.
+pub fn rotate180_rgb565_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    let start = y_range.start;
+    for y in y_range {
+        let sy = height - 1 - y;
+        flip_h_rgb565_row(
+            &src[sy * src_stride..],
+            &mut dst_band[(y - start) * dst_stride..],
+            width,
+        );
+    }
+}
+
+/// Whole-frame 180° `RGB565` rotation (`width × height`, endian-agnostic) using 32-bit SWAR.
+pub fn rotate180_rgb565(
+    src: &[u8],
+    src_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+) {
+    rotate180_rgb565_band(src, src_stride, dst, dst_stride, width, height, 0..height);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5110,5 +5461,191 @@ mod tests {
                 assert_eq!(sp_ccw, want_ccw);
             }
         }
+    }
+
+    #[test]
+    fn blend_rect_rgb565_le_and_be_match_per_channel_oracle() {
+        fn oracle_blend(bg: u16, fg: u16, alpha: BlendAlpha) -> u16 {
+            let blend_ch = |shift: u32, mask: u16| -> u16 {
+                let b = (bg >> shift) & mask;
+                let f = (fg >> shift) & mask;
+                let out = match alpha {
+                    BlendAlpha::Quarter => (b + ((b + f) >> 1) + 1) >> 1,
+                    BlendAlpha::Half => (b + f + 1) >> 1,
+                    BlendAlpha::ThreeQuarters => (f + ((b + f) >> 1) + 1) >> 1,
+                };
+                out << shift
+            };
+            blend_ch(11, 0x1F) | blend_ch(5, 0x3F) | blend_ch(0, 0x1F)
+        }
+
+        // Lossless same-color & saturated primary isolation checks.
+        for alpha in [
+            BlendAlpha::Quarter,
+            BlendAlpha::Half,
+            BlendAlpha::ThreeQuarters,
+        ] {
+            for &c in &[0x0000u16, 0xF800, 0x07E0, 0x001F, 0xFFFF, 0xA55A] {
+                assert_eq!(
+                    match alpha {
+                        BlendAlpha::Quarter =>
+                            blend_pair_rgb565_u32::<0>(c as u32, c as u32) as u16,
+                        BlendAlpha::Half => blend_pair_rgb565_u32::<1>(c as u32, c as u32) as u16,
+                        BlendAlpha::ThreeQuarters => {
+                            blend_pair_rgb565_u32::<2>(c as u32, c as u32) as u16
+                        }
+                    },
+                    c
+                );
+            }
+        }
+
+        let fg_u16 = pack_rgb565(24, 48, 80);
+        let fg_le = fg_u16.to_le_bytes();
+        let fg_be = fg_u16.to_be_bytes();
+
+        for (fb_w, fb_h, pad) in [(32usize, 20usize, 0usize), (35, 19, 6)] {
+            let stride = fb_w * 2 + pad;
+            for alpha in [
+                BlendAlpha::Quarter,
+                BlendAlpha::Half,
+                BlendAlpha::ThreeQuarters,
+            ] {
+                for &(x, y, w, h) in &[
+                    (0, 0, fb_w, fb_h),
+                    (1, 2, 1, 3),
+                    (1, 3, 7, 5),
+                    (2, 4, 11, 6),
+                    (fb_w - 3, fb_h - 2, 10, 10),
+                ] {
+                    let base: std::vec::Vec<u8> = (0..stride * fb_h)
+                        .map(|i| ((i * 53 + 17) & 0xFF) as u8)
+                        .collect();
+
+                    let mut got_le = base.clone();
+                    let mut want_le = base.clone();
+                    blend_rect_rgb565_le(&mut got_le, stride, fb_w, fb_h, x, y, w, h, fg_le, alpha);
+                    for py in y..y.saturating_add(h).min(fb_h) {
+                        for px in x..x.saturating_add(w).min(fb_w) {
+                            let o = py * stride + px * 2;
+                            let bg = u16::from_le_bytes([want_le[o], want_le[o + 1]]);
+                            let b = oracle_blend(bg, fg_u16, alpha).to_le_bytes();
+                            want_le[o] = b[0];
+                            want_le[o + 1] = b[1];
+                        }
+                    }
+                    assert_eq!(got_le, want_le, "blend LE {alpha:?} ({x},{y},{w},{h})");
+
+                    let mut got_be = base.clone();
+                    let mut want_be = base.clone();
+                    blend_rect_rgb565_be(&mut got_be, stride, fb_w, fb_h, x, y, w, h, fg_be, alpha);
+                    for py in y..y.saturating_add(h).min(fb_h) {
+                        for px in x..x.saturating_add(w).min(fb_w) {
+                            let o = py * stride + px * 2;
+                            let bg = u16::from_be_bytes([want_be[o], want_be[o + 1]]);
+                            let b = oracle_blend(bg, fg_u16, alpha).to_be_bytes();
+                            want_be[o] = b[0];
+                            want_be[o + 1] = b[1];
+                        }
+                    }
+                    assert_eq!(got_be, want_be, "blend BE {alpha:?} ({x},{y},{w},{h})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flip_h_and_rotate180_r8_and_rgb565_match_oracle_involution_and_split_bands() {
+        // Row tests across widths 0..=65.
+        for width in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 65] {
+            let r8: std::vec::Vec<u8> = (0..width).map(|i| ((i * 41 + 13) & 0xFF) as u8).collect();
+            let mut want_r8 = r8.clone();
+            want_r8.reverse();
+            let mut got_r8 = vec![0xCC; width];
+            flip_h_r8_row(&r8, &mut got_r8, width);
+            assert_eq!(got_r8, want_r8, "flip_h_r8_row w={width}");
+
+            let rgb: std::vec::Vec<u8> = (0..width * 2)
+                .map(|i| ((i * 59 + 7) & 0xFF) as u8)
+                .collect();
+            let mut want_rgb = std::vec::Vec::with_capacity(width * 2);
+            for x in (0..width).rev() {
+                want_rgb.push(rgb[x * 2]);
+                want_rgb.push(rgb[x * 2 + 1]);
+            }
+            let mut got_rgb = vec![0xDD; width * 2];
+            flip_h_rgb565_row(&rgb, &mut got_rgb, width);
+            assert_eq!(got_rgb, want_rgb, "flip_h_rgb565_row w={width}");
+        }
+
+        // Band + involution + padded stride tests for R8 & RGB565.
+        let (w, h) = (35usize, 19usize);
+        let (r8_s, rgb_s) = (w + 7, w * 2 + 6);
+        let mut r8_src = vec![0xAA; r8_s * h];
+        let mut rgb_src = vec![0xBB; rgb_s * h];
+        for y in 0..h {
+            for x in 0..w {
+                r8_src[y * r8_s + x] = ((y * 53 + x * 29 + 11) & 0xFF) as u8;
+                rgb_src[y * rgb_s + x * 2] = ((y * 37 + x * 19 + 3) & 0xFF) as u8;
+                rgb_src[y * rgb_s + x * 2 + 1] = ((y * 71 + x * 13 + 5) & 0xFF) as u8;
+            }
+        }
+        let splits = [0usize, 5, 12, h];
+
+        // flip_h_r8_band & rotate180_r8_band
+        let mut fh_r8_full = vec![0xCC; r8_s * h];
+        let mut r180_r8_full = vec![0xCC; r8_s * h];
+        flip_h_r8_band(&r8_src, r8_s, &mut fh_r8_full, r8_s, w, 0..h);
+        rotate180_r8(&r8_src, r8_s, &mut r180_r8_full, r8_s, w, h);
+
+        let mut fh_r8_sp = vec![0xCC; r8_s * h];
+        let mut r180_r8_sp = vec![0xCC; r8_s * h];
+        {
+            let (b0, r) = fh_r8_sp.split_at_mut(splits[1] * r8_s);
+            let (b1, b2) = r.split_at_mut((splits[2] - splits[1]) * r8_s);
+            flip_h_r8_band(&r8_src, r8_s, b0, r8_s, w, splits[0]..splits[1]);
+            flip_h_r8_band(&r8_src, r8_s, b1, r8_s, w, splits[1]..splits[2]);
+            flip_h_r8_band(&r8_src, r8_s, b2, r8_s, w, splits[2]..splits[3]);
+        }
+        {
+            let (b0, r) = r180_r8_sp.split_at_mut(splits[1] * r8_s);
+            let (b1, b2) = r.split_at_mut((splits[2] - splits[1]) * r8_s);
+            rotate180_r8_band(&r8_src, r8_s, b0, r8_s, w, h, splits[0]..splits[1]);
+            rotate180_r8_band(&r8_src, r8_s, b1, r8_s, w, h, splits[1]..splits[2]);
+            rotate180_r8_band(&r8_src, r8_s, b2, r8_s, w, h, splits[2]..splits[3]);
+        }
+        assert_eq!(fh_r8_sp, fh_r8_full);
+        assert_eq!(r180_r8_sp, r180_r8_full);
+        let mut back_r8 = vec![0xAA; r8_s * h];
+        rotate180_r8(&r180_r8_full, r8_s, &mut back_r8, r8_s, w, h);
+        assert_eq!(back_r8, r8_src);
+
+        // flip_h_rgb565_band & rotate180_rgb565_band
+        let mut fh_rgb_full = vec![0xDD; rgb_s * h];
+        let mut r180_rgb_full = vec![0xDD; rgb_s * h];
+        flip_h_rgb565_band(&rgb_src, rgb_s, &mut fh_rgb_full, rgb_s, w, 0..h);
+        rotate180_rgb565(&rgb_src, rgb_s, &mut r180_rgb_full, rgb_s, w, h);
+
+        let mut fh_rgb_sp = vec![0xDD; rgb_s * h];
+        let mut r180_rgb_sp = vec![0xDD; rgb_s * h];
+        {
+            let (b0, r) = fh_rgb_sp.split_at_mut(splits[1] * rgb_s);
+            let (b1, b2) = r.split_at_mut((splits[2] - splits[1]) * rgb_s);
+            flip_h_rgb565_band(&rgb_src, rgb_s, b0, rgb_s, w, splits[0]..splits[1]);
+            flip_h_rgb565_band(&rgb_src, rgb_s, b1, rgb_s, w, splits[1]..splits[2]);
+            flip_h_rgb565_band(&rgb_src, rgb_s, b2, rgb_s, w, splits[2]..splits[3]);
+        }
+        {
+            let (b0, r) = r180_rgb_sp.split_at_mut(splits[1] * rgb_s);
+            let (b1, b2) = r.split_at_mut((splits[2] - splits[1]) * rgb_s);
+            rotate180_rgb565_band(&rgb_src, rgb_s, b0, rgb_s, w, h, splits[0]..splits[1]);
+            rotate180_rgb565_band(&rgb_src, rgb_s, b1, rgb_s, w, h, splits[1]..splits[2]);
+            rotate180_rgb565_band(&rgb_src, rgb_s, b2, rgb_s, w, h, splits[2]..splits[3]);
+        }
+        assert_eq!(fh_rgb_sp, fh_rgb_full);
+        assert_eq!(r180_rgb_sp, r180_rgb_full);
+        let mut back_rgb = vec![0xBB; rgb_s * h];
+        rotate180_rgb565(&r180_rgb_full, rgb_s, &mut back_rgb, rgb_s, w, h);
+        assert_eq!(back_rgb, rgb_src);
     }
 }
