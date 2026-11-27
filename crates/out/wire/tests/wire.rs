@@ -134,6 +134,52 @@ fn chunker_splits_rgb565_frame_for_serial_mtu() {
 }
 
 #[test]
+fn chunker_next_parts_is_zero_copy_and_matches_next_into() {
+    let desc = FrameDescriptor::packed(FourCc::RGBP, 172, 320).unwrap();
+    let frame_bytes: Vec<u8> = (0..desc.total_len as usize)
+        .map(|i| ((i * 53) ^ (i >> 6)) as u8)
+        .collect();
+
+    let mut via_parts = FrameChunks::new(99, desc, &frame_bytes, 4096).unwrap();
+    let mut via_into = FrameChunks::new(99, desc, &frame_bytes, 4096).unwrap();
+    let mut tx_buf = [0_u8; 4096];
+    let mut scatter_buf = [0_u8; 4096];
+    let mut dst_fb = vec![0_u8; frame_bytes.len()];
+    let mut asm = StaticFrameAssembler::new();
+
+    let base_ptr = frame_bytes.as_ptr() as usize;
+    let end_ptr = base_ptr + frame_bytes.len();
+    let mut chunks_seen = 0u16;
+    let mut completed = None;
+
+    while let Some((hdr_bytes, payload)) = via_parts.next_parts() {
+        // Zero-copy check: payload slice borrows directly from `frame_bytes`.
+        let p = payload.as_ptr() as usize;
+        assert!(p >= base_ptr && p + payload.len() <= end_ptr);
+
+        // Matches `next_into` byte-for-byte.
+        let n = via_into.next_into(&mut tx_buf).unwrap().unwrap();
+        assert_eq!(n, HEADER_LEN + payload.len());
+        assert_eq!(&tx_buf[..HEADER_LEN], &hdr_bytes);
+        assert_eq!(&tx_buf[HEADER_LEN..n], payload);
+
+        // Scatter-written packet decodes and reassembles cleanly.
+        scatter_buf[..HEADER_LEN].copy_from_slice(&hdr_bytes);
+        scatter_buf[HEADER_LEN..n].copy_from_slice(payload);
+        if let Some(done) = asm.push(&scatter_buf[..n], &mut dst_fb).unwrap() {
+            completed = Some(done);
+        }
+        chunks_seen += 1;
+    }
+
+    assert!(via_into.next_into(&mut tx_buf).is_none());
+    assert_eq!(chunks_seen, via_parts.chunk_count());
+    let done = completed.expect("frame completed");
+    assert_eq!(done.seq, 99);
+    assert_eq!(dst_fb, frame_bytes);
+}
+
+#[test]
 fn chunker_rejects_bad_mtu_or_too_many_chunks() {
     let desc = FrameDescriptor::packed(FourCc::R8, 64, 64).unwrap();
     let data = vec![0_u8; desc.total_len as usize];

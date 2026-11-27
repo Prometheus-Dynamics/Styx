@@ -243,12 +243,27 @@ impl ChunkHeader {
     /// Encodes the 40-byte header into `out[..HEADER_LEN]`.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
         self.validate()?;
-        if out.len() < HEADER_LEN {
-            return Err(WireError::BufferTooSmall {
+        let available = out.len();
+        let dst: &mut [u8; HEADER_LEN] = out
+            .get_mut(..HEADER_LEN)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(WireError::BufferTooSmall {
                 needed: HEADER_LEN,
-                available: out.len(),
-            });
-        }
+                available,
+            })?;
+        self.write_bytes(dst);
+        Ok(HEADER_LEN)
+    }
+
+    /// Encodes the 40-byte header into a fixed array on the stack.
+    pub fn to_bytes(&self) -> Result<[u8; HEADER_LEN], WireError> {
+        self.validate()?;
+        let mut out = [0_u8; HEADER_LEN];
+        self.write_bytes(&mut out);
+        Ok(out)
+    }
+
+    pub(crate) fn write_bytes(&self, out: &mut [u8; HEADER_LEN]) {
         out[0] = VERSION;
         out[1] = 0;
         out[2] = self.frame.format.color.code();
@@ -262,7 +277,6 @@ impl ChunkHeader {
         out[24..28].copy_from_slice(&self.frame.total_len.to_le_bytes());
         out[28..32].copy_from_slice(&self.chunk_offset.to_le_bytes());
         out[32..40].copy_from_slice(&self.seq.to_le_bytes());
-        Ok(HEADER_LEN)
     }
 
     /// Encodes the header followed by `payload` into `out`, returning the total packet length.
@@ -411,6 +425,18 @@ impl<'a> FrameChunks<'a> {
     pub fn next_into(&mut self, out: &mut [u8]) -> Option<Result<usize, WireError>> {
         let (header, payload) = self.next()?;
         Some(header.encode_packet(payload, out))
+    }
+
+    /// Returns the encoded 40-byte header and a zero-copy slice of the next chunk payload, or
+    /// `None` when done.
+    ///
+    /// Use this to scatter-write `[header][payload]` directly into a transport TX buffer (such as
+    /// Orion's framing buffer) without copying the payload through an intermediate bounce buffer.
+    pub fn next_parts(&mut self) -> Option<([u8; HEADER_LEN], &'a [u8])> {
+        let (header, payload) = self.next()?;
+        let mut bytes = [0_u8; HEADER_LEN];
+        header.write_bytes(&mut bytes);
+        Some((bytes, payload))
     }
 }
 
