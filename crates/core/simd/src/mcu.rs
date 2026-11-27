@@ -18852,6 +18852,929 @@ pub fn draw_crosshair_target_rgb565(
     }
 }
 
+/// Single-pass pure-32-bit 2D summed-area table (`(width + 1) × (height + 1)`) over an `R8` image
+/// for branchless `O(1)` box-sum queries and [`r8_adaptive_thresh_integral_band`].
+///
+/// Row `0` and column `0` of `sat` are filled with `0u32`; entry
+/// `sat[(y + 1) * sat_stride + (x + 1)]` holds `sum_{yy=0..=y, xx=0..=x} src[yy * src_stride + xx]`.
+/// Overflow-free in `u32` up to `4096 × 4096` (`4096 * 4096 * 255 < u32::MAX`).
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+pub fn r8_integral_u32(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    sat: &mut [u32],
+    sat_stride: usize,
+) {
+    let sat_w = width + 1;
+    assert!(
+        sat_stride >= sat_w,
+        "sat_stride {sat_stride} smaller than width + 1 ({sat_w})"
+    );
+    assert!(
+        sat.len() >= height * sat_stride + sat_w,
+        "sat len {} too small for ({width}+1)x({height}+1) stride {sat_stride}",
+        sat.len()
+    );
+    if width == 0 || height == 0 {
+        for y in 0..=height {
+            sat[y * sat_stride..y * sat_stride + sat_w].fill(0);
+        }
+        return;
+    }
+    assert!(
+        src_stride >= width,
+        "src_stride {src_stride} smaller than width {width}"
+    );
+    assert!(
+        src.len() >= (height - 1) * src_stride + width,
+        "src len {} too small for {width}x{height} stride {src_stride}",
+        src.len()
+    );
+
+    // Leading zero row (y = 0).
+    sat[..sat_w].fill(0);
+
+    for y in 0..height {
+        let srow = &src[y * src_stride..y * src_stride + width];
+        let (prev_part, curr_part) = sat.split_at_mut((y + 1) * sat_stride);
+        let prev_row = &prev_part[y * sat_stride + 1..y * sat_stride + sat_w];
+        let curr_full = &mut curr_part[..sat_w];
+        curr_full[0] = 0;
+        let curr_row = &mut curr_full[1..];
+
+        let mut acc = 0u32;
+        let (s_quads, s_tail) = srow.as_chunks::<4>();
+        let (p_quads, p_tail) = prev_row.as_chunks::<4>();
+        let (c_quads, c_tail) = curr_row.as_chunks_mut::<4>();
+
+        for ((c4, p4), s4) in c_quads.iter_mut().zip(p_quads).zip(s_quads) {
+            let w = u32::from_le_bytes(*s4);
+            let r0 = acc + (w & 0xFF);
+            let r1 = r0 + ((w >> 8) & 0xFF);
+            let r2 = r1 + ((w >> 16) & 0xFF);
+            let r3 = r2 + (w >> 24);
+            acc = r3;
+            *c4 = [r0 + p4[0], r1 + p4[1], r2 + p4[2], r3 + p4[3]];
+        }
+        for ((c, &p), &s) in c_tail.iter_mut().zip(p_tail).zip(s_tail) {
+            acc += s as u32;
+            *c = acc + p;
+        }
+    }
+}
+
+/// Branchless `O(1)` rectangular region sum `[x0..x1) × [y0..y1)` over a `(w + 1) × (h + 1)`
+/// integral table built by [`r8_integral_u32`].
+#[inline(always)]
+pub fn r8_integral_rect_u32(
+    sat: &[u32],
+    sat_stride: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> u32 {
+    if x0 >= x1 || y0 >= y1 {
+        return 0;
+    }
+    let top = y0 * sat_stride;
+    let bot = y1 * sat_stride;
+    (sat[bot + x1] - sat[top + x1]) - (sat[bot + x0] - sat[top + x0])
+}
+
+/// `O(1)`-per-pixel division-free local mean adaptive binarization over rows `y_range` using a
+/// `(width + 1) × (height + 1)` integral image built by [`r8_integral_u32`], with **exact N-core
+/// band split parity**.
+///
+/// Supports box radius `r = radius.clamp(1, 32)` (up to `65 × 65` window, shadow-immune for
+/// fiducial markers, barcodes, and track lines). Output pixel `(x, y)` is `0xFF` iff
+/// `(src(x, y) as i32 + delta as i32) * area > box_sum` (exact division-free cross-multiplication
+/// equivalent to `src(x, y) > local_mean(x, y) - delta`) and `0x00` otherwise.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_adaptive_thresh_integral_band(
+    src: &[u8],
+    src_stride: usize,
+    sat: &[u32],
+    sat_stride: usize,
+    width: usize,
+    height: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    radius: usize,
+    delta: i16,
+    y_range: Range<usize>,
+) {
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let sat_w = width + 1;
+    assert!(
+        src_stride >= width && dst_stride >= width && sat_stride >= sat_w,
+        "strides ({src_stride}, {dst_stride}, {sat_stride}) too small for width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (y_range.end - 1) * src_stride + width
+            && sat.len() >= height * sat_stride + sat_w
+            && dst_band.len() >= (rows - 1) * dst_stride + width,
+        "buffer lengths too small for {width}x{height} y_range {:?}",
+        y_range
+    );
+
+    let r = radius.clamp(1, 32);
+    let y_start = y_range.start;
+    let delta_i = delta as i32;
+    let left_end = r.min(width);
+    let right_start = width.saturating_sub(r).max(left_end);
+    let full_bw = (2 * r + 1) as i32;
+
+    for y in y_range {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r + 1).min(height);
+        let box_h = (y1 - y0) as i32;
+
+        let srow = &src[y * src_stride..y * src_stride + width];
+        let sat_top = &sat[y0 * sat_stride..y0 * sat_stride + sat_w];
+        let sat_bot = &sat[y1 * sat_stride..y1 * sat_stride + sat_w];
+        let drow = &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
+
+        // Left clamped border.
+        for x in 0..left_end {
+            let x1 = (x + r + 1).min(width);
+            let sum = (sat_bot[x1] - sat_top[x1]) as i32;
+            let area = (x1 as i32) * box_h;
+            drow[x] = if (srow[x] as i32 + delta_i) * area > sum {
+                0xFF
+            } else {
+                0x00
+            };
+        }
+
+        // Branchless interior: constant box area and constant delta*area.
+        if left_end < right_start {
+            let area = full_bw * box_h;
+            let delta_area = delta_i * area;
+            for x in left_end..right_start {
+                let x0 = x - r;
+                let x1 = x + r + 1;
+                let sum = ((sat_bot[x1] - sat_top[x1]) - (sat_bot[x0] - sat_top[x0])) as i32;
+                drow[x] = if (srow[x] as i32) * area + delta_area > sum {
+                    0xFF
+                } else {
+                    0x00
+                };
+            }
+        }
+
+        // Right clamped border.
+        for x in right_start..width {
+            let x0 = x.saturating_sub(r);
+            let sum = ((sat_bot[width] - sat_top[width]) - (sat_bot[x0] - sat_top[x0])) as i32;
+            let area = ((width - x0) as i32) * box_h;
+            drow[x] = if (srow[x] as i32 + delta_i) * area > sum {
+                0xFF
+            } else {
+                0x00
+            };
+        }
+    }
+}
+
+#[inline(always)]
+const fn sobel_col_sd_i32(t: u8, m: u8, b: u8) -> (i32, i32) {
+    (
+        (t as i32) + ((m as i32) << 1) + (b as i32),
+        (b as i32) - (t as i32),
+    )
+}
+
+#[inline(always)]
+const fn sobel_l1_u8(s0: i32, s2: i32, d0: i32, d1: i32, d2: i32) -> u32 {
+    let gx = (s2 - s0).unsigned_abs();
+    let gy = (d0 + (d1 << 1) + d2).unsigned_abs();
+    let mag = gx + gy;
+    if mag > 255 { 255 } else { mag }
+}
+
+/// Fast pure-integer 3×3 Sobel edge magnitude (`(|Gx| + |Gy|).min(255)`) over rows `y_range`
+/// with **`sb = 0` aligned-`u32` output stores** (4 little-endian magnitude bytes per `u32`),
+/// clamped borders, and **exact N-core band split parity**.
+///
+/// Uses separable sliding-column `[1, 2, 1]` / `[-1, 0, +1]` sums and packs 4 pixels into one
+/// aligned `sw` store per word. `width` must be a multiple of 4.
+///
+/// Pure `#![no_std]`, zero floats, zero division, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_sobel_mag_band(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    width: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    assert!(
+        (width & 3) == 0,
+        "width {width} must be a multiple of 4 for aligned u32 Sobel output"
+    );
+    assert!(
+        y_range.end <= height,
+        "y_range end {} exceeds height {}",
+        y_range.end,
+        height
+    );
+    if width == 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let words = width / 4;
+    assert!(
+        src_stride >= width && dst_stride_u32 >= words,
+        "strides ({src_stride}, {dst_stride_u32}) too small for width {width}"
+    );
+    let rows = y_range.end - y_range.start;
+    assert!(
+        src.len() >= (height - 1) * src_stride + width
+            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
+        "buffer lengths too small for {width}x{height} y_range {:?}",
+        y_range
+    );
+
+    let y_start = y_range.start;
+    let last_y = height - 1;
+
+    for y in y_range {
+        let y0 = y.saturating_sub(1);
+        let y2 = (y + 1).min(last_y);
+        let r0 = &src[y0 * src_stride..y0 * src_stride + width];
+        let r1 = &src[y * src_stride..y * src_stride + width];
+        let r2 = &src[y2 * src_stride..y2 * src_stride + width];
+        let out =
+            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+
+        let mut c_prev = sobel_col_sd_i32(r0[0], r1[0], r2[0]);
+        let mut c0 = c_prev;
+
+        for (wx, dst_word) in out.iter_mut().enumerate() {
+            let x = wx * 4;
+            let c1 = sobel_col_sd_i32(r0[x + 1], r1[x + 1], r2[x + 1]);
+            let c2 = sobel_col_sd_i32(r0[x + 2], r1[x + 2], r2[x + 2]);
+            let c3 = sobel_col_sd_i32(r0[x + 3], r1[x + 3], r2[x + 3]);
+            let c4 = if x + 4 < width {
+                sobel_col_sd_i32(r0[x + 4], r1[x + 4], r2[x + 4])
+            } else {
+                c3
+            };
+
+            let m0 = sobel_l1_u8(c_prev.0, c1.0, c_prev.1, c0.1, c1.1);
+            let m1 = sobel_l1_u8(c0.0, c2.0, c0.1, c1.1, c2.1);
+            let m2 = sobel_l1_u8(c1.0, c3.0, c1.1, c2.1, c3.1);
+            let m3 = sobel_l1_u8(c2.0, c4.0, c2.1, c3.1, c4.1);
+            *dst_word = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+
+            c_prev = c3;
+            c0 = c4;
+        }
+    }
+}
+
+/// Sub-pixel row-scanline stripe measurement returned by [`r8_find_stripe_centers_q4`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StripeSample {
+    /// Image row `y` scanned.
+    pub y: u16,
+    /// Contrast-weighted sub-pixel stripe centroid X in Q4 fixed point (`x * 16`).
+    pub center_x_q4: u16,
+    /// Contiguous stripe width in pixels (`0` when no qualifying stripe was found).
+    pub width: u16,
+    /// Peak contrast relative to `threshold` inside the winning stripe (`0..=255`).
+    pub peak_contrast: u8,
+    /// `true` when a qualifying stripe was found on row `y`.
+    pub found: bool,
+}
+
+/// Zero-allocation row-scanline dark/bright stripe centroid extractor for high-FPS robotics
+/// line/lane tracking.
+///
+/// Scans only the rows listed in `sample_rows` (up to `out_samples.len()`), finds contiguous runs
+/// darker (`dark_stripe == true`, `v < threshold`) or brighter (`dark_stripe == false`,
+/// `v > threshold`) than `threshold` whose pixel span lies in `min_width.max(1)..=max_width`
+/// (`max_width == 0` allows up to `width`), selects the strongest integrated-contrast stripe on
+/// each row, and writes its exact contrast-weighted sub-pixel Q4 X centroid (`x * 16`) and width.
+///
+/// Returns the number of sampled rows where a qualifying stripe was found.
+/// Pure `#![no_std]`, zero floats, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_find_stripe_centers_q4(
+    src: &[u8],
+    src_stride: usize,
+    width: usize,
+    height: usize,
+    sample_rows: &[usize],
+    threshold: u8,
+    dark_stripe: bool,
+    min_width: u16,
+    max_width: u16,
+    out_samples: &mut [StripeSample],
+) -> usize {
+    let n = sample_rows.len().min(out_samples.len());
+    if n == 0 {
+        return 0;
+    }
+    if width == 0 || height == 0 {
+        for (slot, &y) in out_samples[..n].iter_mut().zip(&sample_rows[..n]) {
+            *slot = StripeSample {
+                y: y.min(u16::MAX as usize) as u16,
+                ..StripeSample::default()
+            };
+        }
+        return 0;
+    }
+    assert!(
+        src_stride >= width,
+        "src_stride {src_stride} smaller than width {width}"
+    );
+    assert!(
+        src.len() >= (height - 1) * src_stride + width,
+        "src len {} too small for {width}x{height} stride {src_stride}",
+        src.len()
+    );
+
+    let min_w = (min_width.max(1) as usize).min(width);
+    let max_w = if max_width == 0 {
+        width
+    } else {
+        (max_width as usize).max(min_w)
+    };
+    let mut found_count = 0usize;
+
+    for (slot, &y) in out_samples[..n].iter_mut().zip(&sample_rows[..n]) {
+        let y_u16 = y.min(u16::MAX as usize) as u16;
+        if y >= height {
+            *slot = StripeSample {
+                y: y_u16,
+                ..StripeSample::default()
+            };
+            continue;
+        }
+        let row = &src[y * src_stride..y * src_stride + width];
+        let mut best_mass = 0u32;
+        let mut best_start = 0usize;
+        let mut best_len = 0usize;
+        let mut best_wdx = 0u32;
+        let mut best_peak = 0u8;
+
+        let mut in_run = false;
+        let mut run_start = 0usize;
+        let mut run_mass = 0u32;
+        let mut run_wdx = 0u32;
+        let mut run_peak = 0u8;
+
+        for (x, &v) in row.iter().enumerate() {
+            let w = if dark_stripe {
+                if v < threshold {
+                    (threshold - v) as u32
+                } else {
+                    0
+                }
+            } else if v > threshold {
+                (v - threshold) as u32
+            } else {
+                0
+            };
+
+            if w != 0 {
+                if !in_run {
+                    in_run = true;
+                    run_start = x;
+                    run_mass = w;
+                    run_wdx = 0;
+                    run_peak = w as u8;
+                } else {
+                    run_mass += w;
+                    run_wdx += w * ((x - run_start) as u32);
+                    if (w as u8) > run_peak {
+                        run_peak = w as u8;
+                    }
+                }
+            } else if in_run {
+                let run_len = x - run_start;
+                if run_len >= min_w && run_len <= max_w && run_mass > best_mass {
+                    best_mass = run_mass;
+                    best_start = run_start;
+                    best_len = run_len;
+                    best_wdx = run_wdx;
+                    best_peak = run_peak;
+                }
+                in_run = false;
+            }
+        }
+        if in_run {
+            let run_len = width - run_start;
+            if run_len >= min_w && run_len <= max_w && run_mass > best_mass {
+                best_mass = run_mass;
+                best_start = run_start;
+                best_len = run_len;
+                best_wdx = run_wdx;
+                best_peak = run_peak;
+            }
+        }
+
+        if best_mass > 0 {
+            // Overflow-proof pure 32-bit Q4 sub-pixel centroid relative to best_start.
+            let q4_off = if best_wdx <= (u32::MAX >> 5) {
+                ((best_wdx << 4) + (best_mass >> 1))
+                    .checked_div(best_mass)
+                    .unwrap_or(0)
+            } else {
+                let m = (best_mass >> 4).max(1);
+                (best_wdx + (m >> 1)) / m
+            };
+            let cx_q4 = ((best_start as u32) << 4).saturating_add(q4_off);
+            *slot = StripeSample {
+                y: y_u16,
+                center_x_q4: cx_q4.min(u16::MAX as u32) as u16,
+                width: best_len.min(u16::MAX as usize) as u16,
+                peak_contrast: best_peak,
+                found: true,
+            };
+            found_count += 1;
+        } else {
+            *slot = StripeSample {
+                y: y_u16,
+                ..StripeSample::default()
+            };
+        }
+    }
+
+    found_count
+}
+
+#[inline(always)]
+const fn sin_q15_cdeg_first_quad(cdeg_0_to_9000: u32) -> i32 {
+    if cdeg_0_to_9000 >= 9000 {
+        return 32767;
+    }
+    let deg = (cdeg_0_to_9000 / 100) as usize;
+    let rem = (cdeg_0_to_9000 % 100) as i32;
+    let s0 = SIN_Q15_DEG[deg] as i32;
+    let s1 = SIN_Q15_DEG[deg + 1] as i32;
+    s0 + ((s1 - s0) * rem + 50) / 100
+}
+
+/// Pure 32-bit integer Q15 `(cos, sin)` for angle in centidegrees (`0.01°` units), using
+/// [`SIN_Q15_DEG`] quarter-wave symmetry (zero float, zero libm, zero 64-bit math).
+#[inline(always)]
+const fn cos_sin_cdeg_q15(ang_cdeg: i32) -> (i32, i32) {
+    let a = ang_cdeg.rem_euclid(36000) as u32;
+    if a < 9000 {
+        (
+            sin_q15_cdeg_first_quad(9000 - a),
+            sin_q15_cdeg_first_quad(a),
+        )
+    } else if a < 18000 {
+        let b = a - 9000;
+        (
+            -sin_q15_cdeg_first_quad(b),
+            sin_q15_cdeg_first_quad(9000 - b),
+        )
+    } else if a < 27000 {
+        let b = a - 18000;
+        (
+            -sin_q15_cdeg_first_quad(9000 - b),
+            -sin_q15_cdeg_first_quad(b),
+        )
+    } else {
+        let b = a - 27000;
+        (
+            sin_q15_cdeg_first_quad(b),
+            -sin_q15_cdeg_first_quad(9000 - b),
+        )
+    }
+}
+
+/// Pure 32-bit Bresenham line renderer strictly clipped to `[rx0..rx1) × [ry0..ry1)` (zero `i64`,
+/// zero division).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_segment_in_rect_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    rx0: i32,
+    ry0: i32,
+    rx1: i32,
+    ry1: i32,
+    mut x0: i32,
+    mut y0: i32,
+    x1: i32,
+    y1: i32,
+    color: [u8; 2],
+) {
+    // Trivial bounding-box reject before stepping.
+    if (x0 < rx0 && x1 < rx0)
+        || (x0 >= rx1 && x1 >= rx1)
+        || (y0 < ry0 && y1 < ry0)
+        || (y0 >= ry1 && y1 >= ry1)
+    {
+        return;
+    }
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        if x0 >= rx0 && x0 < rx1 && y0 >= ry0 && y0 < ry1 {
+            let off = (y0 as usize) * stride + (x0 as usize) * 2;
+            dst[off] = color[0];
+            dst[off + 1] = color[1];
+        }
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = err << 1;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+/// Styling options for [`draw_horizon_pitch_roll_rgb565`] and
+/// [`Rgb565Canvas::draw_horizon_pitch_roll_rgb565`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HorizonPitchRollStyle {
+    /// Upper sky fill color.
+    pub sky_bg: [u8; 2],
+    /// Lower ground fill color.
+    pub ground_bg: [u8; 2],
+    /// Main horizon line color.
+    pub horizon_fg: [u8; 2],
+    /// Rotated pitch ladder tick color (`±5°..±30°`).
+    pub ladder_fg: [u8; 2],
+    /// Fixed center aircraft datum color.
+    pub datum_fg: [u8; 2],
+    /// Optional 1-px dark contrast halo behind the center datum.
+    pub datum_outline: Option<[u8; 2]>,
+    /// Optional 1-px outer frame border color.
+    pub border: Option<[u8; 2]>,
+    /// Half-height pitch range in degrees (clamped to `15..=90`, default `45`).
+    pub pitch_range_deg: u16,
+    /// When `true`, renders rotated pitch ladder ticks at `5°` intervals.
+    pub show_pitch_ladder: bool,
+}
+
+impl HorizonPitchRollStyle {
+    /// Aviation blue-sky / earth / crisp white horizon / amber datum default palette for `order`.
+    #[inline(always)]
+    pub const fn default_for_order(order: Rgb565Order) -> Self {
+        Self {
+            sky_bg: order.rgb(24, 96, 184),
+            ground_bg: order.rgb(116, 72, 34),
+            horizon_fg: order.rgb(248, 252, 255),
+            ladder_fg: order.rgb(216, 232, 248),
+            datum_fg: order.rgb(252, 208, 32),
+            datum_outline: Some(order.rgb(10, 14, 20)),
+            border: Some(order.rgb(148, 176, 200)),
+            pitch_range_deg: 45,
+            show_pitch_ladder: true,
+        }
+    }
+}
+
+/// Pure-integer IMU Artificial Horizon HUD widget rendered inside rectangle `(x, y, w, h)` on an
+/// `RGB565` framebuffer from `roll_cdeg: i16` and `pitch_cdeg: i16` (hundredths of a degree;
+/// positive `roll_cdeg` = bank right, positive `pitch_cdeg` = nose up).
+///
+/// Uses the quarter-wave `SIN_Q15_DEG` LUT (`cos_sin_cdeg_q15`), analytical per-scanline sky/ground
+/// span splitting, pure-32-bit rectangle-clipped horizon line and pitch ladder ticks (`±5°..±30°`),
+/// fixed center aircraft datum, and optional 1-px frame border.
+///
+/// Pure `#![no_std]`, zero floats, zero libm, zero 64-bit math, zero heap allocation, zero `unsafe`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_horizon_pitch_roll_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    roll_cdeg: i16,
+    pitch_cdeg: i16,
+    style: HorizonPitchRollStyle,
+) {
+    let x_end = x.saturating_add(w).min(fb_width);
+    let y_end = y.saturating_add(h).min(fb_height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let ww = x_end - x;
+    let wh = y_end - y;
+    let cx = (x + ww / 2) as i32;
+    let cy = (y + wh / 2) as i32;
+    let rx0 = x as i32;
+    let ry0 = y as i32;
+    let rx1 = x_end as i32;
+    let ry1 = y_end as i32;
+
+    // Positive roll_cdeg (bank right) rotates horizon CCW on screen.
+    let (tx, ty) = cos_sin_cdeg_q15(-(roll_cdeg as i32));
+    // Ground-side normal (clockwise 90° from tangent): (0, +32767) at roll = 0.
+    let nx = -ty;
+    let ny = tx;
+
+    let pitch_span_deg = style.pitch_range_deg.clamp(15, 90) as i32;
+    let half_h = (wh / 2).clamp(1, 1024) as i32;
+    let pitch_clamped = (pitch_cdeg as i32).clamp(-9000, 9000);
+    let pitch_q7 = (pitch_clamped * half_h * 128) / (pitch_span_deg * 100);
+    let pitch_q15 = pitch_q7 << 8;
+
+    // 1. Analytical per-scanline sky / ground SWAR split fill.
+    let dx_lo = rx0 - cx;
+    let dx_hi = (rx1 - 1) - cx;
+    for py in y..y_end {
+        let dy = py as i32 - cy;
+        let c = dy.saturating_mul(ny).saturating_sub(pitch_q15);
+        if nx == 0 {
+            let col = if c < 0 { style.sky_bg } else { style.ground_bg };
+            fill_rect_rgb565(dst, stride, fb_width, fb_height, x, py, ww, 1, col);
+        } else if nx > 0 {
+            let sky_end_dx = c.saturating_neg().saturating_sub(1).div_euclid(nx);
+            if sky_end_dx >= dx_hi {
+                fill_rect_rgb565(dst, stride, fb_width, fb_height, x, py, ww, 1, style.sky_bg);
+            } else if sky_end_dx < dx_lo {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    x,
+                    py,
+                    ww,
+                    1,
+                    style.ground_bg,
+                );
+            } else {
+                let split_x = cx + sky_end_dx;
+                let sky_w = (split_x - rx0 + 1) as usize;
+                let gnd_w = (rx1 - 1 - split_x) as usize;
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    x,
+                    py,
+                    sky_w,
+                    1,
+                    style.sky_bg,
+                );
+                if gnd_w > 0 {
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        (split_x + 1) as usize,
+                        py,
+                        gnd_w,
+                        1,
+                        style.ground_bg,
+                    );
+                }
+            }
+        } else {
+            // nx < 0: ground on left (dx <= gnd_end_dx), sky on right.
+            let gnd_end_dx = c.div_euclid(-nx);
+            if gnd_end_dx >= dx_hi {
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    x,
+                    py,
+                    ww,
+                    1,
+                    style.ground_bg,
+                );
+            } else if gnd_end_dx < dx_lo {
+                fill_rect_rgb565(dst, stride, fb_width, fb_height, x, py, ww, 1, style.sky_bg);
+            } else {
+                let split_x = cx + gnd_end_dx;
+                let gnd_w = (split_x - rx0 + 1) as usize;
+                let sky_w = (rx1 - 1 - split_x) as usize;
+                fill_rect_rgb565(
+                    dst,
+                    stride,
+                    fb_width,
+                    fb_height,
+                    x,
+                    py,
+                    gnd_w,
+                    1,
+                    style.ground_bg,
+                );
+                if sky_w > 0 {
+                    fill_rect_rgb565(
+                        dst,
+                        stride,
+                        fb_width,
+                        fb_height,
+                        (split_x + 1) as usize,
+                        py,
+                        sky_w,
+                        1,
+                        style.sky_bg,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Crisp rotated horizon dividing line strictly clipped to the interior rectangle.
+    let diag = ((ww + wh) as i32).min(2048);
+    let h_cx = cx + ((nx * pitch_q7) >> 22);
+    let h_cy = cy + ((ny * pitch_q7) >> 22);
+    let h_dx = (tx * diag) >> 15;
+    let h_dy = (ty * diag) >> 15;
+    draw_segment_in_rect_rgb565(
+        dst,
+        stride,
+        rx0,
+        ry0,
+        rx1,
+        ry1,
+        h_cx - h_dx,
+        h_cy - h_dy,
+        h_cx + h_dx,
+        h_cy + h_dy,
+        style.horizon_fg,
+    );
+
+    // 3. Rotated pitch ladder ticks (±5°..±30°), strictly clipped to the interior rectangle.
+    if style.show_pitch_ladder && ww >= 24 && wh >= 24 {
+        let minor_half = (ww / 10).clamp(4, 14) as i32;
+        let major_half = (ww / 5).clamp(8, 28) as i32;
+        let tick_len = 3i32;
+        for deg in [-30i32, -25, -20, -15, -10, -5, 5, 10, 15, 20, 25, 30] {
+            let eff_cdeg = pitch_clamped - deg * 100;
+            let off_q7 = (eff_cdeg * half_h * 128) / (pitch_span_deg * 100);
+            if off_q7.abs() > ((half_h - 4) << 7) {
+                continue;
+            }
+            let r_cx = cx + ((nx * off_q7) >> 22);
+            let r_cy = cy + ((ny * off_q7) >> 22);
+            let is_major = (deg % 10) == 0;
+            let rung_h = if is_major { major_half } else { minor_half };
+            let r_dx = (tx * rung_h) >> 15;
+            let r_dy = (ty * rung_h) >> 15;
+            let lx = r_cx - r_dx;
+            let ly = r_cy - r_dy;
+            let rx = r_cx + r_dx;
+            let ry = r_cy + r_dy;
+            draw_segment_in_rect_rgb565(
+                dst,
+                stride,
+                rx0,
+                ry0,
+                rx1,
+                ry1,
+                lx,
+                ly,
+                rx,
+                ry,
+                style.ladder_fg,
+            );
+            if is_major {
+                // Short end-ticks pointing toward the horizon line.
+                let dir = if deg > 0 { 1 } else { -1 };
+                let t_dx = (nx * tick_len * dir) >> 15;
+                let t_dy = (ny * tick_len * dir) >> 15;
+                draw_segment_in_rect_rgb565(
+                    dst,
+                    stride,
+                    rx0,
+                    ry0,
+                    rx1,
+                    ry1,
+                    lx,
+                    ly,
+                    lx + t_dx,
+                    ly + t_dy,
+                    style.ladder_fg,
+                );
+                draw_segment_in_rect_rgb565(
+                    dst,
+                    stride,
+                    rx0,
+                    ry0,
+                    rx1,
+                    ry1,
+                    rx,
+                    ry,
+                    rx + t_dx,
+                    ry + t_dy,
+                    style.ladder_fg,
+                );
+            }
+        }
+    }
+
+    // 4. Fixed center aircraft datum (left wing + down-hook, center dot, right wing + down-hook).
+    let wing_w = (ww / 6).clamp(6, 22) as i32;
+    let wing_gap = 4i32;
+    let hook_h = 4i32;
+    let draw_datum = |dst: &mut [u8], col: [u8; 2], ox: i32, oy: i32| {
+        // Left wing bar + down-hook
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx - wing_gap - wing_w + ox,
+            cy - 1 + oy,
+            wing_w,
+            2,
+            col,
+        );
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx - wing_gap - 2 + ox,
+            cy + oy,
+            2,
+            hook_h,
+            col,
+        );
+        // Right wing bar + down-hook
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx + wing_gap + 1 + ox,
+            cy - 1 + oy,
+            wing_w,
+            2,
+            col,
+        );
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx + wing_gap + 1 + ox,
+            cy + oy,
+            2,
+            hook_h,
+            col,
+        );
+        // Center datum dot (2x2)
+        draw_clipped_rect_i32_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            cx - 1 + ox,
+            cy - 1 + oy,
+            2,
+            2,
+            col,
+        );
+    };
+    if let Some(ol) = style.datum_outline {
+        draw_datum(dst, ol, 1, 1);
+    }
+    draw_datum(dst, style.datum_fg, 0, 0);
+
+    // 5. Optional outer 1-px bezel border.
+    if let Some(border_col) = style.border {
+        draw_rect_outline_rgb565(
+            dst, stride, fb_width, fb_height, x, y, ww, wh, 1, border_col,
+        );
+    }
+}
+
 /// Styling options for [`draw_corners_and_flow_rgb565`] and
 /// [`Rgb565Canvas::draw_corners_and_flow_rgb565`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22498,6 +23421,34 @@ impl<'a> Rgb565Canvas<'a> {
             half_w,
             half_h,
             label,
+            style,
+        );
+    }
+
+    /// Renders a pure-integer IMU artificial horizon (clipped sky/ground split, rotated horizon
+    /// line, pitch ladder ticks, and center datum) inside rectangle `(x, y, w, h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_horizon_pitch_roll_rgb565(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        roll_cdeg: i16,
+        pitch_cdeg: i16,
+        style: HorizonPitchRollStyle,
+    ) {
+        draw_horizon_pitch_roll_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            roll_cdeg,
+            pitch_cdeg,
             style,
         );
     }
@@ -31367,5 +32318,322 @@ mod tests {
             }
         }
         assert!(badge_below);
+    }
+
+    #[test]
+    fn r8_integral_u32_and_adaptive_thresh_integral_match_oracles_shadows_and_splits() {
+        for &w in &[1usize, 5, 19, 43] {
+            let h = 17usize;
+            let src_stride = w + 3;
+            let sat_stride = w + 5;
+            let dst_stride = w + 4;
+            let mut src = vec![0u8; h * src_stride];
+            let mut state = 0x2468_ACE1u32 ^ (w as u32);
+            for y in 0..h {
+                for x in 0..w {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    src[y * src_stride + x] = (state >> 24) as u8;
+                }
+            }
+
+            let mut sat = vec![0xDEAD_BEEFu32; (h + 1) * sat_stride];
+            r8_integral_u32(&src, src_stride, w, h, &mut sat, sat_stride);
+
+            // Verify zero row/col and exact box sums against naive oracle.
+            for &v in &sat[..=w] {
+                assert_eq!(v, 0);
+            }
+            for y in 0..=h {
+                assert_eq!(sat[y * sat_stride], 0);
+            }
+            for y0 in [0, 3, h - 1] {
+                for y1 in [y0 + 1, (y0 + 5).min(h), h] {
+                    for x0 in [0, (w / 2).min(w - 1)] {
+                        for x1 in [(x0 + 1).min(w), w] {
+                            let mut want = 0u32;
+                            for yy in y0..y1 {
+                                for xx in x0..x1 {
+                                    want += src[yy * src_stride + xx] as u32;
+                                }
+                            }
+                            assert_eq!(
+                                r8_integral_rect_u32(&sat, sat_stride, x0, y0, x1, y1),
+                                want
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Adaptive threshold oracle + 3-band split across multiple radii & deltas.
+            for &(radius, delta) in &[(1usize, 5i16), (4, -3), (16, 10), (32, 0)] {
+                let mut full = vec![0x77u8; h * dst_stride];
+                r8_adaptive_thresh_integral_band(
+                    &src,
+                    src_stride,
+                    &sat,
+                    sat_stride,
+                    w,
+                    h,
+                    &mut full,
+                    dst_stride,
+                    radius,
+                    delta,
+                    0..h,
+                );
+                let r = radius.clamp(1, 32);
+                for y in 0..h {
+                    let y0 = y.saturating_sub(r);
+                    let y1 = (y + r + 1).min(h);
+                    for x in 0..w {
+                        let x0 = x.saturating_sub(r);
+                        let x1 = (x + r + 1).min(w);
+                        let mut sum = 0i32;
+                        for yy in y0..y1 {
+                            for xx in x0..x1 {
+                                sum += src[yy * src_stride + xx] as i32;
+                            }
+                        }
+                        let area = ((x1 - x0) * (y1 - y0)) as i32;
+                        let want = if (src[y * src_stride + x] as i32 + delta as i32) * area > sum {
+                            0xFF
+                        } else {
+                            0x00
+                        };
+                        assert_eq!(
+                            full[y * dst_stride + x],
+                            want,
+                            "w={w} r={radius} delta={delta} ({x},{y})"
+                        );
+                    }
+                }
+
+                let mut split = vec![0x77u8; h * dst_stride];
+                for band in [0..5, 5..12, 12..h] {
+                    r8_adaptive_thresh_integral_band(
+                        &src,
+                        src_stride,
+                        &sat,
+                        sat_stride,
+                        w,
+                        h,
+                        &mut split[band.start * dst_stride..],
+                        dst_stride,
+                        radius,
+                        delta,
+                        band,
+                    );
+                }
+                assert_eq!(split, full);
+            }
+        }
+
+        // Shadow immunity: dark 4-px stripe survives steep 160-level horizontal illumination ramp.
+        let (w, h) = (64usize, 24usize);
+        let mut img = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let bg = 60 + ((x * 160) / w) as u8;
+                img[y * w + x] = if (28..32).contains(&x) { bg - 45 } else { bg };
+            }
+        }
+        let mut sat = vec![0u32; (w + 1) * (h + 1)];
+        r8_integral_u32(&img, w, w, h, &mut sat, w + 1);
+        let mut bin = vec![0u8; w * h];
+        r8_adaptive_thresh_integral_band(&img, w, &sat, w + 1, w, h, &mut bin, w, 8, 12, 0..h);
+        for x in 28..32 {
+            assert_eq!(
+                bin[12 * w + x],
+                0x00,
+                "dark stripe pixel x={x} should binarize dark"
+            );
+        }
+        assert_eq!(bin[12 * w + 4], 0xFF);
+        assert_eq!(bin[12 * w + 58], 0xFF);
+    }
+
+    #[test]
+    fn r8_sobel_mag_aligned_and_stripe_centers_q4_match_oracles_and_splits() {
+        // 1. r8_sobel_mag_band: exact |Gx|+|Gy| clamped u8 oracle + aligned u32 + 3-band splits.
+        for &w in &[4usize, 8, 16, 44] {
+            let h = 15usize;
+            let words = w / 4;
+            let src_stride = w + 3;
+            let dst_stride_u32 = words + 2;
+            let mut src = vec![0u8; h * src_stride];
+            let mut state = 0x55AA_1234u32 ^ (w as u32);
+            for y in 0..h {
+                for x in 0..w {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    src[y * src_stride + x] = (state >> 24) as u8;
+                }
+            }
+            let mut full = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+            r8_sobel_mag_band(&src, src_stride, &mut full, dst_stride_u32, w, h, 0..h);
+
+            let at = |x: isize, y: isize| -> i32 {
+                let cx = x.clamp(0, (w - 1) as isize) as usize;
+                let cy = y.clamp(0, (h - 1) as isize) as usize;
+                src[cy * src_stride + cx] as i32
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let xi = x as isize;
+                    let yi = y as isize;
+                    let gx = (at(xi + 1, yi - 1) + 2 * at(xi + 1, yi) + at(xi + 1, yi + 1))
+                        - (at(xi - 1, yi - 1) + 2 * at(xi - 1, yi) + at(xi - 1, yi + 1));
+                    let gy = (at(xi - 1, yi + 1) + 2 * at(xi, yi + 1) + at(xi + 1, yi + 1))
+                        - (at(xi - 1, yi - 1) + 2 * at(xi, yi - 1) + at(xi + 1, yi - 1));
+                    let want = (gx.unsigned_abs() + gy.unsigned_abs()).min(255) as u8;
+                    let got = full[y * dst_stride_u32 + (x / 4)].to_le_bytes()[x & 3];
+                    assert_eq!(got, want, "sobel w={w} ({x},{y})");
+                }
+            }
+
+            let mut split = vec![0xDEAD_BEEFu32; h * dst_stride_u32];
+            for band in [0..4, 4..10, 10..h] {
+                r8_sobel_mag_band(
+                    &src,
+                    src_stride,
+                    &mut split[band.start * dst_stride_u32..],
+                    dst_stride_u32,
+                    w,
+                    h,
+                    band,
+                );
+            }
+            assert_eq!(split, full);
+        }
+
+        // 2. r8_find_stripe_centers_q4: sub-pixel dark & bright stripes, width filter, strongest pick.
+        let (w, h) = (64usize, 10usize);
+        let mut img = vec![200u8; w * h];
+        // Row 2: 1-px noise blip at x=5 (rejected by min_width=2) + asymmetric dark stripe at x=20..=23.
+        img[2 * w + 5] = 20;
+        // Weights relative to threshold 120: [30, 90, 90, 30] -> exact center = 21.5 -> 344 in Q4
+        img[2 * w + 20] = 90;
+        img[2 * w + 21] = 30;
+        img[2 * w + 22] = 30;
+        img[2 * w + 23] = 90;
+        // Row 4: asymmetric dark stripe at x=40,41 with weights [20, 60] -> 40.75 -> 652 in Q4
+        img[4 * w + 40] = 100;
+        img[4 * w + 41] = 60;
+        // Row 6: weak dark stripe at x=10..13 (mass 40) + strong dark stripe at x=50..53 (mass 300)
+        for x in 10..13 {
+            img[6 * w + x] = 110;
+        }
+        for x in 50..53 {
+            img[6 * w + x] = 20;
+        }
+        // Row 8: huge dark block width 20 (rejected by max_width=10)
+        for x in 10..30 {
+            img[8 * w + x] = 10;
+        }
+
+        let rows = [2usize, 4, 6, 8, 99];
+        let mut out = [StripeSample::default(); 5];
+        let found = r8_find_stripe_centers_q4(&img, w, w, h, &rows, 120, true, 2, 10, &mut out);
+        assert_eq!(found, 3);
+        assert!(out[0].found);
+        assert_eq!(out[0].center_x_q4, 344); // 21.5 * 16
+        assert_eq!(out[0].width, 4);
+        assert_eq!(out[0].peak_contrast, 90);
+        assert!(out[1].found);
+        assert_eq!(out[1].center_x_q4, 652); // 40.75 * 16
+        assert_eq!(out[1].width, 2);
+        assert!(out[2].found);
+        assert_eq!(out[2].center_x_q4, 51 * 16);
+        assert!(!out[3].found); // rejected by max_width
+        assert!(!out[4].found); // out-of-bounds row handled cleanly
+
+        // Bright stripe mode (dark_stripe = false).
+        let mut bright = vec![30u8; w * 4];
+        bright[w + 30] = 180;
+        bright[w + 31] = 220;
+        bright[w + 32] = 180;
+        let mut bout = [StripeSample::default(); 1];
+        let bfound = r8_find_stripe_centers_q4(&bright, w, w, 4, &[1], 120, false, 2, 8, &mut bout);
+        assert_eq!(bfound, 1);
+        assert_eq!(bout[0].center_x_q4, 31 * 16);
+        assert_eq!(bout[0].width, 3);
+    }
+
+    #[test]
+    fn draw_horizon_pitch_roll_rgb565_geometry_clipping_and_canvas_parity() {
+        // Quadrant trig invariants.
+        assert_eq!(cos_sin_cdeg_q15(0), (32767, 0));
+        assert_eq!(cos_sin_cdeg_q15(9000), (0, 32767));
+        assert_eq!(cos_sin_cdeg_q15(18000), (-32767, 0));
+        assert_eq!(cos_sin_cdeg_q15(27000), (0, -32767));
+        let (c45, s45) = cos_sin_cdeg_q15(4500);
+        assert!((c45 - 23170).abs() <= 2 && (s45 - 23170).abs() <= 2);
+
+        let (fb_w, fb_h) = (160usize, 120usize);
+        let stride = fb_w * 2;
+        let order = Rgb565Order::Le;
+        let style = HorizonPitchRollStyle::default_for_order(order);
+        let (rx, ry, rw, rh) = (20usize, 16usize, 100usize, 80usize);
+        let sentinel = [0xA5u8, 0x5Au8];
+
+        for &(roll, pitch) in &[
+            (0i16, 0i16),
+            (0, 1500),
+            (0, -1500),
+            (2250, 500),
+            (-2250, -500),
+            (18000, 0),
+        ] {
+            let mut fb_free = vec![0u8; stride * fb_h];
+            for px in fb_free.as_chunks_mut::<2>().0 {
+                *px = sentinel;
+            }
+            let mut fb_canvas = fb_free.clone();
+
+            draw_horizon_pitch_roll_rgb565(
+                &mut fb_free,
+                stride,
+                fb_w,
+                fb_h,
+                rx,
+                ry,
+                rw,
+                rh,
+                roll,
+                pitch,
+                style,
+            );
+            {
+                let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fb_w, fb_h, order);
+                canvas.draw_horizon_pitch_roll_rgb565(rx, ry, rw, rh, roll, pitch, style);
+            }
+            assert_eq!(
+                fb_free, fb_canvas,
+                "canvas parity roll={roll} pitch={pitch}"
+            );
+
+            // Strict rectangle clipping: ZERO writes outside [rx..rx+rw) x [ry..ry+rh).
+            let (mut has_sky, mut has_gnd, mut has_hor, mut has_dat) = (false, false, false, false);
+            for y in 0..fb_h {
+                for x in 0..fb_w {
+                    let px = [fb_free[y * stride + x * 2], fb_free[y * stride + x * 2 + 1]];
+                    let inside = x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+                    if !inside {
+                        assert_eq!(px, sentinel, "wrote outside rect at ({x},{y})");
+                    } else if px == style.sky_bg {
+                        has_sky = true;
+                    } else if px == style.ground_bg {
+                        has_gnd = true;
+                    } else if px == style.horizon_fg {
+                        has_hor = true;
+                    } else if px == style.datum_fg {
+                        has_dat = true;
+                    }
+                }
+            }
+            assert!(
+                has_sky && has_gnd && has_hor && has_dat,
+                "missing elements at roll={roll} pitch={pitch}"
+            );
+        }
     }
 }
