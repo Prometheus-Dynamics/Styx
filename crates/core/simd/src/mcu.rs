@@ -1300,7 +1300,8 @@ pub fn fill_rect_rgb565(
     let x_byte = x * 2;
     let x_end_byte = x_end * 2;
     let odd_start = (x & 1) != 0;
-    for row in dst[y * stride..y_end * stride].chunks_mut(stride) {
+    let end_byte = (y_end - 1) * stride + x_end_byte;
+    for row in dst[y * stride..end_byte].chunks_mut(stride) {
         fill_span_rgb565(&mut row[x_byte..x_end_byte], color, odd_start);
     }
 }
@@ -1354,7 +1355,8 @@ pub fn draw_vline_rgb565(
         return;
     }
     let x_byte = x * 2;
-    for row in dst[y * stride..y_end * stride].chunks_mut(stride) {
+    let end_byte = (y_end - 1) * stride + x_byte + 2;
+    for row in dst[y * stride..end_byte].chunks_mut(stride) {
         row[x_byte] = color[0];
         row[x_byte + 1] = color[1];
     }
@@ -1576,9 +1578,18 @@ pub fn blit_1bpp_glyph_rgb565(
                 let rep_rows = scale.min(dst_y + vis_h - y0);
                 let g_row = &glyph[gy * glyph_stride..gy * glyph_stride + glyph_stride];
 
-                let (head, tail) = dst.split_at_mut((y0 + 1) * dst_stride);
-                let row0 =
-                    &mut head[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes];
+                let (row0, tail) = if rep_rows > 1 {
+                    let (head, tail) = dst.split_at_mut((y0 + 1) * dst_stride);
+                    (
+                        &mut head[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes],
+                        tail,
+                    )
+                } else {
+                    (
+                        &mut dst[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes],
+                        &mut [][..],
+                    )
+                };
                 match scale {
                     1 => blit_glyph_row_opaque_s1(g_row, glyph_w, row0, fg, bg),
                     2 => blit_glyph_row_opaque_scaled::<4>(g_row, glyph_w, row0, &lut2),
@@ -1612,8 +1623,18 @@ pub fn blit_1bpp_glyph_rgb565(
             let rep_rows = scale.min(dst_y + vis_h - y0);
             let g_row = &glyph[gy * glyph_stride..gy * glyph_stride + glyph_stride];
 
-            let (head, tail) = dst.split_at_mut((y0 + 1) * dst_stride);
-            let row0 = &mut head[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes];
+            let (row0, tail) = if rep_rows > 1 {
+                let (head, tail) = dst.split_at_mut((y0 + 1) * dst_stride);
+                (
+                    &mut head[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes],
+                    tail,
+                )
+            } else {
+                (
+                    &mut dst[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes],
+                    &mut [][..],
+                )
+            };
             let mut sx = 0usize;
             for gx in 0..glyph_w {
                 if sx >= vis_w {
@@ -3763,7 +3784,8 @@ fn blend_rect_rgb565_impl<const BIG_ENDIAN: bool, const ALPHA: u8>(
     let x_byte = x * 2;
     let x_end_byte = x_end * 2;
     let odd_start = (x & 1) != 0;
-    for row in dst[y * stride..y_end * stride].chunks_mut(stride) {
+    let end_byte = (y_end - 1) * stride + x_end_byte;
+    for row in dst[y * stride..end_byte].chunks_mut(stride) {
         blend_span_rgb565::<BIG_ENDIAN, ALPHA>(
             &mut row[x_byte..x_end_byte],
             fg_u16,
@@ -3988,6 +4010,649 @@ pub fn rotate180_rgb565(
     height: usize,
 ) {
     rotate180_rgb565_band(src, src_stride, dst, dst_stride, width, height, 0..height);
+}
+
+/// One proportional color-coded segment of a stacked horizontal breakdown bar (see
+/// [`draw_stacked_bar_rgb565`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarSegment {
+    pub value: u32,
+    pub color: [u8; 2],
+}
+
+impl BarSegment {
+    #[inline(always)]
+    pub const fn new(value: u32, color: [u8; 2]) -> Self {
+        Self { value, color }
+    }
+}
+
+/// Draws a framed horizontal multi-segment stacked breakdown bar `(x, y, w, h)` with 1-pixel
+/// `border_color`, `N` color-coded proportional `segments` scaled cumulatively against `total`,
+/// and any unused remainder filled with `track_color`.
+///
+/// - Cumulative boundary mapping guarantees zero rounding-drift gaps when `sum(segments) >= total`
+///   and matches [`draw_progress_bar_rgb565`] bit-for-bit for a single segment.
+/// - Every border and interior pixel is written at most once (zero overdraw).
+/// - Pure 32-bit integer arithmetic (`scale_u32_to_range`), zero floats, zero 64-bit division,
+///   zero `unsafe`, zero allocation, clips cleanly to `(fb_width, fb_height)`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_stacked_bar_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    segments: &[BarSegment],
+    total: u32,
+    border_color: [u8; 2],
+    track_color: [u8; 2],
+) {
+    if w == 0 || h == 0 || x >= fb_width || y >= fb_height {
+        return;
+    }
+    draw_rect_outline_rgb565(
+        dst,
+        stride,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        1,
+        border_color,
+    );
+    if w <= 2 || h <= 2 {
+        return;
+    }
+
+    let ix = x + 1;
+    let iy = y + 1;
+    let inner_w = w - 2;
+    let inner_h = h - 2;
+
+    if total == 0 {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            ix,
+            iy,
+            inner_w,
+            inner_h,
+            track_color,
+        );
+        return;
+    }
+
+    let mut cum = 0u32;
+    let mut prev_px = 0usize;
+    for seg in segments {
+        if prev_px >= inner_w {
+            break;
+        }
+        if seg.value == 0 {
+            continue;
+        }
+        cum = cum.saturating_add(seg.value).min(total);
+        let next_px = (scale_u32_to_range(cum, 0, total, inner_w as u32) as usize)
+            .max(prev_px)
+            .min(inner_w);
+        let seg_w = next_px - prev_px;
+        if seg_w > 0 {
+            fill_rect_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                ix + prev_px,
+                iy,
+                seg_w,
+                inner_h,
+                seg.color,
+            );
+            prev_px = next_px;
+        }
+    }
+
+    if prev_px < inner_w {
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            ix + prev_px,
+            iy,
+            inner_w - prev_px,
+            inner_h,
+            track_color,
+        );
+    }
+}
+
+/// Wire byte order of pixels in an [`Rgb565Canvas`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rgb565Order {
+    /// Little-endian `RGB565` (`FourCc::RGBP`).
+    Le,
+    /// Big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire order).
+    Be,
+}
+
+impl Rgb565Order {
+    /// Encodes 8-bit `(r, g, b)` into wire-order `RGB565` bytes for this byte order.
+    #[inline(always)]
+    pub const fn rgb(self, r: u8, g: u8, b: u8) -> [u8; 2] {
+        match self {
+            Self::Le => rgb565_le(r, g, b),
+            Self::Be => rgb565_be(r, g, b),
+        }
+    }
+}
+
+/// Axis-aligned pixel rectangle used to create clipped viewports with
+/// [`Rgb565Canvas::sub_canvas`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanvasRect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl CanvasRect {
+    #[inline(always)]
+    pub const fn new(x: usize, y: usize, w: usize, h: usize) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
+/// Zero-cost ergonomic `RGB565` framebuffer wrapper holding `(buf, stride, width, height, order)`.
+///
+/// Every drawing method is an `#[inline(always)]` zero-overhead forwarder to the pure `#![no_std]`
+/// zero-`unsafe` 2D and HUD primitives in `styx_simd::mcu`, and [`Self::sub_canvas`] borrows a
+/// clipped sub-rectangle with zero copying and zero heap allocation.
+pub struct Rgb565Canvas<'a> {
+    buf: &'a mut [u8],
+    stride: usize,
+    width: usize,
+    height: usize,
+    order: Rgb565Order,
+}
+
+impl core::fmt::Debug for Rgb565Canvas<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Rgb565Canvas")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .field("order", &self.order)
+            .field("buf_len", &self.buf.len())
+            .finish()
+    }
+}
+
+impl<'a> Rgb565Canvas<'a> {
+    /// Wraps a mutable `RGB565` framebuffer with explicit byte `stride` (`stride >= width * 2`).
+    #[inline(always)]
+    pub fn new(
+        buf: &'a mut [u8],
+        stride: usize,
+        width: usize,
+        height: usize,
+        order: Rgb565Order,
+    ) -> Self {
+        assert!(
+            width == 0 || stride >= width * 2,
+            "stride {stride} is smaller than width * 2 ({})",
+            width * 2
+        );
+        if width > 0 && height > 0 {
+            let min_bytes = (height - 1) * stride + width * 2;
+            assert!(
+                buf.len() >= min_bytes,
+                "buffer len {} is smaller than required {min_bytes} bytes",
+                buf.len()
+            );
+        }
+        Self {
+            buf,
+            stride,
+            width,
+            height,
+            order,
+        }
+    }
+
+    /// Wraps a tightly packed (`stride == width * 2`) mutable `RGB565` framebuffer.
+    #[inline(always)]
+    pub fn new_packed(buf: &'a mut [u8], width: usize, height: usize, order: Rgb565Order) -> Self {
+        Self::new(buf, width * 2, width, height, order)
+    }
+
+    #[inline(always)]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    #[inline(always)]
+    pub const fn height(&self) -> usize {
+        self.height
+    }
+
+    #[inline(always)]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline(always)]
+    pub const fn order(&self) -> Rgb565Order {
+        self.order
+    }
+
+    /// Encodes 8-bit `(r, g, b)` into wire-order `RGB565` bytes matching `self.order()`.
+    #[inline(always)]
+    pub const fn rgb(&self, r: u8, g: u8, b: u8) -> [u8; 2] {
+        self.order.rgb(r, g, b)
+    }
+
+    #[inline(always)]
+    pub fn buffer(&self) -> &[u8] {
+        self.buf
+    }
+
+    #[inline(always)]
+    pub fn buffer_mut(&mut self) -> &mut [u8] {
+        self.buf
+    }
+
+    /// Borrows a zero-copy clipped sub-viewport `rect` inside this canvas. Drawing on the returned
+    /// canvas uses coordinates local to `rect` and cannot write outside `rect`.
+    #[inline(always)]
+    pub fn sub_canvas(&mut self, rect: CanvasRect) -> Rgb565Canvas<'_> {
+        let x_end = rect.x.saturating_add(rect.w).min(self.width);
+        let y_end = rect.y.saturating_add(rect.h).min(self.height);
+        if rect.x >= x_end || rect.y >= y_end {
+            return Rgb565Canvas {
+                buf: &mut [],
+                stride: self.stride,
+                width: 0,
+                height: 0,
+                order: self.order,
+            };
+        }
+        let sub_w = x_end - rect.x;
+        let sub_h = y_end - rect.y;
+        let start = rect.y * self.stride + rect.x * 2;
+        let end = (y_end - 1) * self.stride + x_end * 2;
+        Rgb565Canvas {
+            buf: &mut self.buf[start..end],
+            stride: self.stride,
+            width: sub_w,
+            height: sub_h,
+            order: self.order,
+        }
+    }
+
+    /// Fills the entire canvas with wire-order `color`.
+    #[inline(always)]
+    pub fn clear(&mut self, color: [u8; 2]) {
+        fill_rect_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            0,
+            0,
+            self.width,
+            self.height,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: [u8; 2]) {
+        fill_rect_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn blend_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        color: [u8; 2],
+        alpha: BlendAlpha,
+    ) {
+        match self.order {
+            Rgb565Order::Le => blend_rect_rgb565_le(
+                self.buf,
+                self.stride,
+                self.width,
+                self.height,
+                x,
+                y,
+                w,
+                h,
+                color,
+                alpha,
+            ),
+            Rgb565Order::Be => blend_rect_rgb565_be(
+                self.buf,
+                self.stride,
+                self.width,
+                self.height,
+                x,
+                y,
+                w,
+                h,
+                color,
+                alpha,
+            ),
+        }
+    }
+
+    #[inline(always)]
+    pub fn hline(&mut self, x: usize, y: usize, len: usize, color: [u8; 2]) {
+        draw_hline_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            len,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn vline(&mut self, x: usize, y: usize, len: usize, color: [u8; 2]) {
+        draw_vline_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            len,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn outline_rect(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        thickness: usize,
+        color: [u8; 2],
+    ) {
+        draw_rect_outline_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            thickness,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 2]) {
+        draw_line_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x0,
+            y0,
+            x1,
+            y1,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn thick_line(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: usize,
+        color: [u8; 2],
+    ) {
+        draw_thick_line_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x0,
+            y0,
+            x1,
+            y1,
+            thickness,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn quad(&mut self, corners: [(i32, i32); 4], thickness: usize, color: [u8; 2]) {
+        draw_quad_outline_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            corners,
+            thickness,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    pub fn disc(&mut self, cx: i32, cy: i32, radius: usize, color: [u8; 2]) {
+        draw_filled_disc_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            cx,
+            cy,
+            radius,
+            color,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn progress_bar(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        value: u32,
+        max_value: u32,
+        border_color: [u8; 2],
+        fill_color: [u8; 2],
+        track_color: [u8; 2],
+    ) {
+        draw_progress_bar_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            value,
+            max_value,
+            border_color,
+            fill_color,
+            track_color,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn stacked_bar(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        segments: &[BarSegment],
+        total: u32,
+        border_color: [u8; 2],
+        track_color: [u8; 2],
+    ) {
+        draw_stacked_bar_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            segments,
+            total,
+            border_color,
+            track_color,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparkline(
+        &mut self,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        samples: &[u32],
+        head: usize,
+        min_val: u32,
+        max_val: u32,
+        style: SparklineStyle,
+    ) {
+        draw_sparkline_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            w,
+            h,
+            samples,
+            head,
+            min_val,
+            max_val,
+            style,
+        );
+    }
+
+    #[inline(always)]
+    pub fn text(
+        &mut self,
+        x: usize,
+        y: usize,
+        text: &str,
+        scale: usize,
+        fg: [u8; 2],
+        bg: Option<[u8; 2]>,
+    ) {
+        draw_text_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            x,
+            y,
+            text,
+            scale,
+            fg,
+            bg,
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn glyph_1bpp(
+        &mut self,
+        glyph: &[u8],
+        glyph_w: usize,
+        glyph_h: usize,
+        dst_x: usize,
+        dst_y: usize,
+        scale: usize,
+        fg: [u8; 2],
+        bg: Option<[u8; 2]>,
+    ) {
+        blit_1bpp_glyph_rgb565(
+            glyph,
+            glyph_w,
+            glyph_h,
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            dst_x,
+            dst_y,
+            scale,
+            fg,
+            bg,
+        );
+    }
+
+    #[inline(always)]
+    pub fn blit_rect(
+        &mut self,
+        src: &[u8],
+        src_stride: usize,
+        dst_x: usize,
+        dst_y: usize,
+        w: usize,
+        h: usize,
+    ) {
+        blit_rgb565_rect(
+            src,
+            src_stride,
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            dst_x,
+            dst_y,
+            w,
+            h,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5647,5 +6312,319 @@ mod tests {
         let mut back_rgb = vec![0xBB; rgb_s * h];
         rotate180_rgb565(&r180_rgb_full, rgb_s, &mut back_rgb, rgb_s, w, h);
         assert_eq!(back_rgb, rgb_src);
+    }
+
+    #[test]
+    fn stacked_bar_matches_progress_bar_and_proportional_oracle() {
+        let fb_w = 128usize;
+        let fb_h = 36usize;
+        let stride = fb_w * 2 + 10;
+        let border = rgb565_le(220, 220, 220);
+        let track = rgb565_le(30, 34, 42);
+        let cyan = rgb565_le(0, 220, 255);
+        let blue = rgb565_le(40, 120, 255);
+        let green = rgb565_le(32, 220, 96);
+        let amber = rgb565_le(255, 180, 0);
+
+        // 1. Single segment must match draw_progress_bar_rgb565 bit-for-bit across edge cases.
+        for &(val, max_v) in &[
+            (0, 100),
+            (37, 100),
+            (100, 100),
+            (150, 100),
+            (50, 0),
+            (250_000, 1_000_000),
+        ] {
+            let mut a = vec![0x11; stride * fb_h];
+            let mut b = vec![0x11; stride * fb_h];
+            draw_progress_bar_rgb565(
+                &mut a, stride, fb_w, fb_h, 7, 5, 102, 14, val, max_v, border, cyan, track,
+            );
+            let segs = [BarSegment::new(val, cyan)];
+            draw_stacked_bar_rgb565(
+                &mut b, stride, fb_w, fb_h, 7, 5, 102, 14, &segs, max_v, border, track,
+            );
+            assert_eq!(a, b, "1-segment parity failed for val={val} max={max_v}");
+        }
+
+        // 2. Multi-segment pipeline breakdown with zero-value segment and remainder track.
+        let mut fb = vec![0x55; stride * fb_h];
+        let segs = [
+            BarSegment::new(20, cyan),
+            BarSegment::new(0, blue),
+            BarSegment::new(30, blue),
+            BarSegment::new(15, green),
+            BarSegment::new(10, amber),
+        ];
+        // x=5, y=4, w=102 (inner_w=100), h=10 (inner_h=8), total=100 -> exact pixel counts: 20, 30, 15, 10, 25 track.
+        draw_stacked_bar_rgb565(
+            &mut fb, stride, fb_w, fb_h, 5, 4, 102, 10, &segs, 100, border, track,
+        );
+        let px = |x: usize, y: usize| -> [u8; 2] {
+            let o = y * stride + x * 2;
+            [fb[o], fb[o + 1]]
+        };
+        // Border untouched outside.
+        assert_eq!(px(4, 4), [0x55, 0x55]);
+        assert_eq!(px(107, 4), [0x55, 0x55]);
+        // Exact segment boundaries across every interior row.
+        for y in 5..13 {
+            assert_eq!(px(5, y), border);
+            assert_eq!(px(106, y), border);
+            for dx in 0..100 {
+                let want = if dx < 20 {
+                    cyan
+                } else if dx < 50 {
+                    blue
+                } else if dx < 65 {
+                    green
+                } else if dx < 75 {
+                    amber
+                } else {
+                    track
+                };
+                assert_eq!(px(6 + dx, y), want, "mismatch at dx={dx} y={y}");
+            }
+        }
+
+        // 3. Sum == total (even with indivisible 3-way split 1+1+1 = 3 across inner_w=100):
+        // cumulative boundaries must leave ZERO track pixels (no rounding-drift gap).
+        let mut fb_full = vec![0x00; stride * fb_h];
+        let thirds = [
+            BarSegment::new(1, cyan),
+            BarSegment::new(1, blue),
+            BarSegment::new(1, green),
+        ];
+        draw_stacked_bar_rgb565(
+            &mut fb_full,
+            stride,
+            fb_w,
+            fb_h,
+            2,
+            2,
+            102,
+            8,
+            &thirds,
+            3,
+            border,
+            track,
+        );
+        for dx in 0..100 {
+            let o = 4 * stride + (3 + dx) * 2;
+            let got = [fb_full[o], fb_full[o + 1]];
+            assert_ne!(got, track, "rounding gap left track pixel at dx={dx}");
+        }
+
+        // 4. Overflow sum > total, large u32 totals (> 131_071), tiny w/h, and off-screen clipping.
+        let overflow_segs = [
+            BarSegment::new(u32::MAX, cyan),
+            BarSegment::new(u32::MAX, amber),
+        ];
+        draw_stacked_bar_rgb565(
+            &mut fb_full,
+            stride,
+            fb_w,
+            fb_h,
+            120,
+            30,
+            20,
+            12,
+            &overflow_segs,
+            500_000,
+            border,
+            track,
+        );
+        draw_stacked_bar_rgb565(
+            &mut fb_full,
+            stride,
+            fb_w,
+            fb_h,
+            0,
+            0,
+            2,
+            2,
+            &segs,
+            100,
+            border,
+            track,
+        );
+        draw_stacked_bar_rgb565(
+            &mut fb_full,
+            stride,
+            fb_w,
+            fb_h,
+            fb_w,
+            0,
+            10,
+            10,
+            &segs,
+            100,
+            border,
+            track,
+        );
+    }
+
+    #[test]
+    fn rgb565_canvas_matches_direct_primitives_and_clips_sub_canvas_cleanly() {
+        for order in [Rgb565Order::Le, Rgb565Order::Be] {
+            let w = 96usize;
+            let h = 64usize;
+            let stride = w * 2 + 8;
+
+            let bg = order.rgb(12, 18, 28);
+            let panel = order.rgb(32, 48, 72);
+            let accent = order.rgb(0, 224, 255);
+            let green = order.rgb(32, 232, 96);
+            let amber = order.rgb(255, 192, 0);
+            let white = order.rgb(255, 255, 255);
+            let track = order.rgb(24, 28, 36);
+
+            let samples = [12u32, 40, 28, 75, 62, 90, 50, 82];
+            let style = SparklineStyle {
+                border: white,
+                bg: track,
+                line: accent,
+                fill: Some(panel),
+                reference: Some((60, amber)),
+            };
+            let segs = [
+                BarSegment::new(30, accent),
+                BarSegment::new(40, green),
+                BarSegment::new(10, amber),
+            ];
+            let sprite = vec![0x5Au8; 6 * 4 * 2];
+
+            // Reference using direct free functions.
+            let mut want = vec![0x00u8; stride * h];
+            fill_rect_rgb565(&mut want, stride, w, h, 0, 0, w, h, bg);
+            fill_rect_rgb565(&mut want, stride, w, h, 4, 4, 30, 12, panel);
+            match order {
+                Rgb565Order::Le => blend_rect_rgb565_le(
+                    &mut want,
+                    stride,
+                    w,
+                    h,
+                    7,
+                    6,
+                    20,
+                    10,
+                    accent,
+                    BlendAlpha::Half,
+                ),
+                Rgb565Order::Be => blend_rect_rgb565_be(
+                    &mut want,
+                    stride,
+                    w,
+                    h,
+                    7,
+                    6,
+                    20,
+                    10,
+                    accent,
+                    BlendAlpha::Half,
+                ),
+            }
+            draw_rect_outline_rgb565(&mut want, stride, w, h, 2, 2, 40, 20, 1, white);
+            draw_line_rgb565(&mut want, stride, w, h, 3, 25, 45, 35, green);
+            draw_thick_line_rgb565(&mut want, stride, w, h, 5, 40, 35, 55, 2, amber);
+            draw_quad_outline_rgb565(
+                &mut want,
+                stride,
+                w,
+                h,
+                [(50, 4), (72, 6), (70, 22), (48, 20)],
+                1,
+                accent,
+            );
+            draw_filled_disc_rgb565(&mut want, stride, w, h, 82, 14, 6, green);
+            draw_progress_bar_rgb565(
+                &mut want, stride, w, h, 4, 24, 42, 8, 27, 40, white, green, track,
+            );
+            draw_stacked_bar_rgb565(
+                &mut want, stride, w, h, 4, 34, 42, 8, &segs, 100, white, track,
+            );
+            draw_sparkline_rgb565(
+                &mut want, stride, w, h, 48, 28, 44, 24, &samples, 3, 0, 100, style,
+            );
+            draw_text_rgb565(&mut want, stride, w, h, 6, 46, "OK", 1, white, Some(bg));
+            blit_rgb565_rect(&sprite, 12, &mut want, stride, w, h, 80, 54, 6, 4);
+
+            // Canvas wrapper must produce bit-exact identical framebuffer.
+            let mut got = vec![0x00u8; stride * h];
+            {
+                let mut canvas = Rgb565Canvas::new(&mut got, stride, w, h, order);
+                assert_eq!(canvas.width(), w);
+                assert_eq!(canvas.height(), h);
+                assert_eq!(canvas.stride(), stride);
+                assert_eq!(canvas.order(), order);
+                assert_eq!(canvas.rgb(0, 224, 255), accent);
+
+                canvas.clear(bg);
+                canvas.fill_rect(4, 4, 30, 12, panel);
+                canvas.blend_rect(7, 6, 20, 10, accent, BlendAlpha::Half);
+                canvas.outline_rect(2, 2, 40, 20, 1, white);
+                canvas.line(3, 25, 45, 35, green);
+                canvas.thick_line(5, 40, 35, 55, 2, amber);
+                canvas.quad([(50, 4), (72, 6), (70, 22), (48, 20)], 1, accent);
+                canvas.disc(82, 14, 6, green);
+                canvas.progress_bar(4, 24, 42, 8, 27, 40, white, green, track);
+                canvas.stacked_bar(4, 34, 42, 8, &segs, 100, white, track);
+                canvas.sparkline(48, 28, 44, 24, &samples, 3, 0, 100, style);
+                canvas.text(6, 46, "OK", 1, white, Some(bg));
+                canvas.blit_rect(&sprite, 12, 80, 54, 6, 4);
+            }
+            assert_eq!(got, want, "Rgb565Canvas parity failed for {order:?}");
+
+            // Sub-canvas touching the exact bottom-right corner with odd x (tests minimal slice
+            // length across fill_rect, blend_rect, vline, text opaque/clipped, stacked_bar, etc.)
+            // and strict viewport clipping (zero pixels mutated outside sub_rect).
+            let sentinel = order.rgb(200, 40, 160);
+            let mut fb = vec![0u8; w * 2 * h];
+            {
+                let mut root = Rgb565Canvas::new_packed(&mut fb, w, h, order);
+                root.clear(sentinel);
+
+                // Off-screen / empty sub_canvas is a safe no-op.
+                let mut empty = root.sub_canvas(CanvasRect::new(w + 5, 0, 10, 10));
+                assert_eq!(empty.width(), 0);
+                assert_eq!(empty.height(), 0);
+                empty.fill_rect(0, 0, 10, 10, white);
+                empty.blend_rect(0, 0, 10, 10, white, BlendAlpha::Half);
+                empty.text(0, 0, "NOOP", 1, white, Some(bg));
+
+                // Bottom-right sub-canvas starting at odd x=47, y=35 covering to exact (w, h).
+                let rect = CanvasRect::new(47, 35, w - 47, h - 35);
+                let mut sub = root.sub_canvas(rect);
+                assert_eq!(sub.width(), rect.w);
+                assert_eq!(sub.height(), rect.h);
+                sub.clear(bg);
+                sub.blend_rect(0, 0, rect.w + 10, rect.h + 10, accent, BlendAlpha::Quarter);
+                sub.vline(rect.w - 1, 0, rect.h + 5, white);
+                sub.hline(0, rect.h - 1, rect.w + 5, green);
+                sub.outline_rect(0, 0, rect.w, rect.h, 1, white);
+                // Opaque text touching the very bottom row (tests single-row rep_rows == 1 path).
+                sub.text(1, rect.h - 1, "EDGE", 1, white, Some(panel));
+                sub.text(rect.w - 4, rect.h - 8, "CLIP", 1, amber, Some(bg));
+                sub.stacked_bar(2, 2, rect.w - 4, 8, &segs, 100, white, track);
+
+                // Nested sub-canvas inside sub.
+                let mut nested = sub.sub_canvas(CanvasRect::new(3, 12, 16, 10));
+                nested.fill_rect(0, 0, 20, 20, amber);
+            }
+
+            // Verify ZERO pixels outside rect (x=47..w, y=35..h) were modified.
+            for y in 0..h {
+                for x in 0..w {
+                    let o = (y * w + x) * 2;
+                    let px = [fb[o], fb[o + 1]];
+                    if x < 47 || y < 35 {
+                        assert_eq!(px, sentinel, "sub_canvas leaked at ({x}, {y})");
+                    }
+                }
+            }
+            // Verify nested sub_canvas painted inside (47+3..47+19, 35+12..35+22).
+            let o = ((35 + 14) * w + (47 + 5)) * 2;
+            assert_eq!([fb[o], fb[o + 1]], amber);
+        }
     }
 }
