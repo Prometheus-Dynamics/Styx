@@ -16428,6 +16428,663 @@ pub fn rgb565_blend_rect_u32(
     cw * ch
 }
 
+#[inline(never)]
+fn set_rgb565_edge_px_u32(dst_u32: &mut [u32], px: usize, color: u32) {
+    let wi = px >> 1;
+    let shift = (px & 1) << 4;
+    let mask = 0xFFFFu32 << shift;
+    let cur = dst_u32[wi];
+    dst_u32[wi] = cur ^ ((cur ^ (color << shift)) & mask);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rect_u32_sh0(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let c32 = color as u32;
+    let pair = c32 | (c32 << 16);
+
+    let mut row_px = y * dst_stride_px + x;
+    let mut dy = 0usize;
+    while dy < ch {
+        let mut px = row_px;
+        let mut rem = cw;
+
+        if (px & 1) != 0 {
+            set_rgb565_edge_px_u32(dst_u32, px, c32);
+            px += 1;
+            rem -= 1;
+        }
+
+        let dw = px >> 1;
+        let pairs = rem >> 1;
+        if pairs != 0 {
+            let (chunks, tail) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+            for blk in chunks {
+                blk[0] = pair;
+                blk[1] = pair;
+                blk[2] = pair;
+                blk[3] = pair;
+            }
+            for slot in tail {
+                *slot = pair;
+            }
+        }
+
+        if (rem & 1) != 0 {
+            set_rgb565_edge_px_u32(dst_u32, px + (pairs << 1), c32);
+        }
+
+        row_px += dst_stride_px;
+        dy += 1;
+    }
+
+    cw * ch
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_clipped_i32_rect_u32_sh0(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x0: i64,
+    y0: i64,
+    x1_incl: i64,
+    y1_incl: i64,
+    color: u16,
+) -> usize {
+    if x0 > x1_incl || y0 > y1_incl {
+        return 0;
+    }
+    let w_lim = (dst_width_px as i64) - 1;
+    let h_lim = (dst_height as i64) - 1;
+    if x1_incl < 0 || y1_incl < 0 || x0 > w_lim || y0 > h_lim {
+        return 0;
+    }
+    let cx0 = if x0 < 0 { 0usize } else { x0 as usize };
+    let cy0 = if y0 < 0 { 0usize } else { y0 as usize };
+    let cx1 = if x1_incl > w_lim {
+        dst_width_px - 1
+    } else {
+        x1_incl as usize
+    };
+    let cy1 = if y1_incl > h_lim {
+        dst_height - 1
+    } else {
+        y1_incl as usize
+    };
+    fill_rect_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        cx0,
+        cy0,
+        cx1 - cx0 + 1,
+        cy1 - cy0 + 1,
+        color,
+    )
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) `RGB565` rectangular border outline with
+/// configurable `thickness`, returning the exact number of pixels written.
+///
+/// Partitions the border into strictly disjoint top/bottom horizontal spans (4x-unrolled 32-bit
+/// stores) and left/right middle vertical edges with zero overlap double-writes. Border edges are
+/// computed in unclipped box coordinates and clipped individually against `(dst_width_px,
+/// dst_height)` so off-screen sides stay off-screen. When `2 * thickness >= rect_w` or
+/// `2 * thickness >= rect_h`, fills the solid interior once without overlap. Returns `0` without
+/// writing on empty, out-of-bounds, or truncated buffers (zero floats, zero 64-bit helpers, zero
+/// `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_rect_outline_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    thickness: usize,
+    color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || thickness == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    // Validate buffer upfront against clipped outer box so truncated buffers never partially write.
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let twice_t = thickness.saturating_mul(2);
+    if twice_t >= rect_w || twice_t >= rect_h {
+        return fill_rect_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            y,
+            rect_w,
+            rect_h,
+            color,
+        );
+    }
+
+    let mut written = 0usize;
+    // Top span.
+    written += fill_rect_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        thickness,
+        color,
+    );
+    // Bottom span (only if on screen).
+    if let Some(bot_y) = y
+        .checked_add(rect_h - thickness)
+        .filter(|&v| v < dst_height)
+    {
+        written += fill_rect_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            bot_y,
+            rect_w,
+            thickness,
+            color,
+        );
+    }
+
+    let mid_h = rect_h - twice_t;
+    if let Some(mid_y) = y.checked_add(thickness).filter(|&v| v < dst_height) {
+        // Left vertical edge.
+        written += fill_rect_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            mid_y,
+            thickness,
+            mid_h,
+            color,
+        );
+        // Right vertical edge (only if on screen).
+        if let Some(right_x) = x
+            .checked_add(rect_w - thickness)
+            .filter(|&v| v < dst_width_px)
+        {
+            written += fill_rect_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                right_x,
+                mid_y,
+                thickness,
+                mid_h,
+                color,
+            );
+        }
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) centered `RGB565` reticle/crosshair
+/// renderer with configurable `arm_len`, center `gap`, and `thickness`, returning the exact
+/// number of pixels written.
+///
+/// Accepts signed `(cx, cy)` so off-screen target centers clip cleanly to `(dst_width_px,
+/// dst_height)`. When `gap == 0`, draws a continuous horizontal bar and disjoint upper/lower
+/// vertical arms with zero center double-writes; when `0 < gap <= arm_len`, draws four symmetric
+/// open-center arms spanning `[c - arm_len ..= c - gap]` and `[c + gap ..= c + arm_len]`.
+/// Returns `0` without writing on empty, degenerate (`gap > arm_len`), or truncated buffers
+/// (zero floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_crosshair_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    cx: i32,
+    cy: i32,
+    arm_len: usize,
+    gap: usize,
+    thickness: usize,
+    color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || arm_len == 0
+        || thickness == 0
+    {
+        return 0;
+    }
+    let Some(last_fb_px) = (dst_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_width_px - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_fb_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let cx64 = cx as i64;
+    let cy64 = cy as i64;
+    let arm = arm_len as i64;
+    let half_lo = ((thickness - 1) / 2) as i64;
+    let half_hi = (thickness / 2) as i64;
+    let mut written = 0usize;
+
+    if gap == 0 {
+        // Full horizontal bar.
+        written += fill_clipped_i32_rect_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            cx64 - arm,
+            cy64 - half_lo,
+            cx64 + arm,
+            cy64 + half_hi,
+            color,
+        );
+        // Upper vertical arm (disjoint above horizontal bar).
+        if arm > half_lo {
+            written += fill_clipped_i32_rect_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                cx64 - half_lo,
+                cy64 - arm,
+                cx64 + half_hi,
+                cy64 - half_lo - 1,
+                color,
+            );
+        }
+        // Lower vertical arm (disjoint below horizontal bar).
+        if arm > half_hi {
+            written += fill_clipped_i32_rect_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                cx64 - half_lo,
+                cy64 + half_hi + 1,
+                cx64 + half_hi,
+                cy64 + arm,
+                color,
+            );
+        }
+        return written;
+    }
+
+    if gap > arm_len {
+        return 0;
+    }
+    let g = gap as i64;
+    // Left arm.
+    written += fill_clipped_i32_rect_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        cx64 - arm,
+        cy64 - half_lo,
+        cx64 - g,
+        cy64 + half_hi,
+        color,
+    );
+    // Right arm.
+    written += fill_clipped_i32_rect_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        cx64 + g,
+        cy64 - half_lo,
+        cx64 + arm,
+        cy64 + half_hi,
+        color,
+    );
+    // Top arm.
+    written += fill_clipped_i32_rect_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        cx64 - half_lo,
+        cy64 - arm,
+        cx64 + half_hi,
+        cy64 - g,
+        color,
+    );
+    // Bottom arm.
+    written += fill_clipped_i32_rect_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        cx64 - half_lo,
+        cy64 + g,
+        cx64 + half_hi,
+        cy64 + arm,
+        color,
+    );
+
+    written
+}
+
+#[inline(always)]
+const fn sparkline_bar_h(
+    raw: u32,
+    scale_max: u32,
+    shift: u32,
+    scale_s: u32,
+    half_s: u32,
+    ch_u32: u32,
+) -> usize {
+    let clamped = if raw > scale_max { scale_max } else { raw };
+    (((clamped >> shift) * ch_u32 + half_s) / scale_s) as usize
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) `RGB565` sparkline bar/step renderer
+/// mapping `samples: &[u32]` against `scale_max` into `(x, y, rect_w, rect_h)` with an optional
+/// horizontal `budget_mark` threshold line, returning the clipped rectangle pixel area written.
+///
+/// Clears the clipped region with `bg_color` via 4x-unrolled 32-bit stores, maps each visible
+/// column `dx in 0..cw` proportionally to `samples[(dx * samples.len()) / cw]` using a zero-div
+/// Bresenham index stepper, scales heights `round(clamped * ch / scale_max)` in pure 32-bit math
+/// (exact with `shift == 0` for `scale_max <= 65_535`, overflow-safe up to `u32::MAX`), and
+/// writes paired interior bar columns with zero destination reads on even-stride framebuffers.
+/// When `scale_max == 0` or `samples.is_empty()`, leaves the background cleared cleanly without
+/// division. Returns `0` without writing on empty, out-of-bounds, or truncated buffers (zero
+/// floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_sparkline_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    samples: &[u32],
+    scale_max: u32,
+    budget_mark: Option<u32>,
+    bg_color: u16,
+    bar_color: u16,
+    budget_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    // 1. Clear clipped chart background with 4x-unrolled aligned 32-bit stores.
+    let area = fill_rect_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        cw,
+        ch,
+        bg_color,
+    );
+    if scale_max == 0 {
+        return area;
+    }
+
+    let ch_u32 = if ch > u16::MAX as usize {
+        u16::MAX as u32
+    } else {
+        ch as u32
+    };
+    let mut shift = 0u32;
+    let mut scale_s = scale_max;
+    while scale_s > 65_535 {
+        scale_s >>= 1;
+        shift += 1;
+    }
+    let half_s = scale_s >> 1;
+
+    // 2. Draw vertical sample bars.
+    let n = samples.len();
+    if n != 0 {
+        let bg_c = bg_color as u32;
+        let bar_c = bar_color as u32;
+        let bar_pair = bar_c | (bar_c << 16);
+        let left_only_word = bar_c | (bg_c << 16);
+        let right_only_word = bg_c | (bar_c << 16);
+
+        let q_step = n / cw;
+        let r_step = n - q_step * cw;
+        let mut si = 0usize;
+        let mut err = 0usize;
+
+        if (dst_stride_px & 1) == 0 {
+            let stride_words = dst_stride_px >> 1;
+            let mut dx = 0usize;
+
+            // Optional leading odd column when `x` is odd.
+            if (x & 1) != 0 {
+                let h0 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                let mut r = ch - h0;
+                while r < ch {
+                    set_rgb565_edge_px_u32(dst_u32, (y + r) * dst_stride_px + x, bar_c);
+                    r += 1;
+                }
+                si += q_step;
+                err += r_step;
+                if err >= cw {
+                    err -= cw;
+                    si += 1;
+                }
+                dx = 1;
+            }
+
+            // Paired interior columns: pure `sw` writes, zero destination reads!
+            while dx + 1 < cw {
+                let h0 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                si += q_step;
+                err += r_step;
+                if err >= cw {
+                    err -= cw;
+                    si += 1;
+                }
+                let h1 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                si += q_step;
+                err += r_step;
+                if err >= cw {
+                    err -= cw;
+                    si += 1;
+                }
+
+                let wx = (x + dx) >> 1;
+                let h_lo = if h0 < h1 { h0 } else { h1 };
+                let h_hi = if h0 > h1 { h0 } else { h1 };
+                if h_hi > h_lo {
+                    let single_w = if h0 > h1 {
+                        left_only_word
+                    } else {
+                        right_only_word
+                    };
+                    let mut r = ch - h_hi;
+                    let r_end = ch - h_lo;
+                    let mut wi = (y + r) * stride_words + wx;
+                    while r < r_end {
+                        dst_u32[wi] = single_w;
+                        wi += stride_words;
+                        r += 1;
+                    }
+                }
+                if h_lo != 0 {
+                    let mut r = ch - h_lo;
+                    let mut wi = (y + r) * stride_words + wx;
+                    while r < ch {
+                        dst_u32[wi] = bar_pair;
+                        wi += stride_words;
+                        r += 1;
+                    }
+                }
+                dx += 2;
+            }
+
+            // Optional trailing odd column.
+            if dx < cw {
+                let h0 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                let mut r = ch - h0;
+                while r < ch {
+                    set_rgb565_edge_px_u32(dst_u32, (y + r) * dst_stride_px + (x + dx), bar_c);
+                    r += 1;
+                }
+            }
+        } else {
+            // Odd framebuffer stride fallback: strictly aligned `lw`/`sw` (`sb = 0`, `sh = 0`).
+            let mut dx = 0usize;
+            while dx < cw {
+                let h0 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                let mut r = ch - h0;
+                while r < ch {
+                    set_rgb565_edge_px_u32(dst_u32, (y + r) * dst_stride_px + (x + dx), bar_c);
+                    r += 1;
+                }
+                si += q_step;
+                err += r_step;
+                if err >= cw {
+                    err -= cw;
+                    si += 1;
+                }
+                dx += 1;
+            }
+        }
+    }
+
+    // 3. Optional horizontal budget reference line drawn cleanly on top.
+    if let Some(mark) = budget_mark {
+        let clamped_m = if mark > scale_max { scale_max } else { mark };
+        let mark_h = (((clamped_m >> shift) * ch_u32 + half_s) / scale_s) as usize;
+        let mark_y = if mark_h == 0 {
+            y + ch - 1
+        } else {
+            y + ch - mark_h
+        };
+        fill_rect_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            mark_y,
+            cw,
+            1,
+            budget_color,
+        );
+    }
+
+    area
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29635,6 +30292,256 @@ mod tests {
         );
         assert_eq!(
             rgb565_blend_rect_u32(&src_ok[..1], 8, 0, 0, &mut dst, 8, 8, 2, 0, 0, 8, 2, 16),
+            0
+        );
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_outline_crosshair_and_sparkline_u32_match_scalar_oracles_and_edges() {
+        let set_px = |buf: &mut [u32], idx: usize, val: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (val as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((val as u32) << 16);
+            }
+        };
+
+        // 1. rgb565_draw_rect_outline_u32: parity, zero overlap double-writes, clipping, odd strides.
+        let bg_word = 0x1082_1082u32;
+        let fg: u16 = 0xFFE0;
+        for &(dw, dh, stride) in &[(32usize, 20usize, 32usize), (31, 19, 33)] {
+            let words = (stride * dh).div_ceil(2) + 2;
+            let base = vec![bg_word; words];
+            for &(x, y, rw, rh, t) in &[
+                (0usize, 0usize, 16usize, 10usize, 1usize),
+                (1, 2, 15, 9, 1),
+                (3, 1, 18, 11, 2),
+                (2, 3, 13, 10, 3),
+                (4, 4, 8, 6, 4),             // 2*t >= rh -> solid fill
+                (5, 5, 5, 11, 3),            // 2*t >= rw -> solid fill
+                (dw - 6, dh - 5, 12, 10, 2), // partial right+bottom clip (off-screen edges omitted)
+                (dw - 1, dh - 1, 5, 5, 1),   // single visible corner pixel
+            ] {
+                let mut got = base.clone();
+                let got_n =
+                    rgb565_draw_rect_outline_u32(&mut got, stride, dw, dh, x, y, rw, rh, t, fg);
+                let mut want = base.clone();
+                let mut want_n = 0usize;
+                for py in 0..dh {
+                    for px in 0..dw {
+                        if px >= x && px < x + rw && py >= y && py < y + rh {
+                            let dx = px - x;
+                            let dy = py - y;
+                            let on_border = dx < t || dx >= rw - t || dy < t || dy >= rh - t;
+                            if on_border {
+                                set_px(&mut want, py * stride + px, fg);
+                                want_n += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    got_n, want_n,
+                    "outline count {dw}x{dh} s={stride} ({x},{y}) {rw}x{rh} t={t}"
+                );
+                assert_eq!(
+                    got, want,
+                    "outline pixels {dw}x{dh} s={stride} ({x},{y}) {rw}x{rh} t={t}"
+                );
+            }
+        }
+
+        // 2. rgb565_draw_crosshair_u32: gap=0 & gap>0, thickness 1..3, signed off-screen clipping.
+        let ch_col: u16 = 0x07E0;
+        for &(dw, dh, stride) in &[(32usize, 20usize, 32usize), (31, 19, 33)] {
+            let words = (stride * dh).div_ceil(2) + 2;
+            let base = vec![bg_word; words];
+            for &(cx, cy, arm, gap, t) in &[
+                (16i32, 10i32, 8usize, 0usize, 1usize),
+                (15, 9, 7, 0, 2),
+                (14, 10, 9, 0, 3),
+                (16, 10, 10, 3, 1),
+                (15, 9, 9, 3, 2),
+                (16, 10, 10, 4, 3),
+                (-2, -2, 8, 2, 1),
+                (0, 0, 6, 0, 2),
+                (dw as i32 - 1, dh as i32 - 1, 7, 2, 2),
+                (-30, -30, 5, 0, 1),
+                (16, 10, 4, 6, 1), // gap > arm -> 0
+            ] {
+                let mut got = base.clone();
+                let got_n = rgb565_draw_crosshair_u32(
+                    &mut got, stride, dw, dh, cx, cy, arm, gap, t, ch_col,
+                );
+                let mut want = base.clone();
+                let mut want_n = 0usize;
+                if gap <= arm {
+                    let half_lo = ((t - 1) / 2) as i32;
+                    let half_hi = (t / 2) as i32;
+                    let a = arm as i32;
+                    let g = gap as i32;
+                    for py in 0..dh {
+                        let y = py as i32;
+                        for px in 0..dw {
+                            let x = px as i32;
+                            let in_h = if g == 0 {
+                                x >= cx - a && x <= cx + a && y >= cy - half_lo && y <= cy + half_hi
+                            } else {
+                                ((x >= cx - a && x <= cx - g) || (x >= cx + g && x <= cx + a))
+                                    && y >= cy - half_lo
+                                    && y <= cy + half_hi
+                            };
+                            let in_v = if g == 0 {
+                                y >= cy - a && y <= cy + a && x >= cx - half_lo && x <= cx + half_hi
+                            } else {
+                                ((y >= cy - a && y <= cy - g) || (y >= cy + g && y <= cy + a))
+                                    && x >= cx - half_lo
+                                    && x <= cx + half_hi
+                            };
+                            if in_h || in_v {
+                                set_px(&mut want, py * stride + px, ch_col);
+                                want_n += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    got, want,
+                    "crosshair pixels {dw}x{dh} s={stride} ({cx},{cy}) arm={arm} gap={gap} t={t}"
+                );
+                // When arms are strictly disjoint (gap == 0 or gap > half_hi), written == distinct pixels.
+                if gap == 0 || gap > (t / 2) {
+                    assert_eq!(
+                        got_n, want_n,
+                        "crosshair zero-overlap count ({cx},{cy}) arm={arm} gap={gap} t={t}"
+                    );
+                }
+            }
+        }
+
+        // 3. rgb565_draw_sparkline_u32: exact scalar parity across <cw, ==cw, >cw, empty,
+        //    scale_max==0, huge scale_max (>65535 & u32::MAX), budget_mark, odd x/w/stride & clip.
+        let sp_bg: u16 = 0x0841;
+        let sp_bar: u16 = 0x07E0;
+        let sp_budget: u16 = 0xF800;
+
+        let samples_short: [u32; 5] = [0, 8_000, 16_666, 33_333, 50_000];
+        let samples_med: [u32; 17] = [
+            1_000, 3_000, 5_000, 10_000, 15_000, 20_000, 25_000, 33_333, 40_000, 30_000, 22_000,
+            18_000, 12_000, 6_000, 0, 33_333, 16_666,
+        ];
+        let samples_long: [u32; 45] = core::array::from_fn(|i| (i as u32) * 1_100);
+        let samples_huge: [u32; 6] = [u32::MAX, 0, 16_666_666, 33_333_333, 50_000_000, u32::MAX];
+
+        for &(dw, dh, stride) in &[(36usize, 24usize, 36usize), (35, 23, 37)] {
+            let words = (stride * dh).div_ceil(2) + 2;
+            let base = vec![bg_word; words];
+
+            type SparkCfg<'a> = (&'a [u32], u32, Option<u32>, usize, usize, usize, usize);
+            let configs: &[SparkCfg<'_>] = &[
+                (&samples_short, 33_333, Some(16_666), 2, 2, 16, 12),
+                (&samples_med, 33_333, Some(25_000), 3, 1, 17, 15),
+                (&samples_long, 33_333, Some(0), 1, 3, 21, 14),
+                (&samples_long, 33_333, Some(33_333), 4, 2, 20, 16),
+                (&samples_long, 33_333, None, dw - 7, dh - 6, 15, 12), // clipped
+                (&[], 33_333, Some(16_666), 2, 2, 14, 10),             // empty samples + budget
+                (&samples_med, 0, Some(16_666), 2, 2, 14, 10),         // scale_max == 0
+                (&samples_huge, 33_333_333, Some(16_666_666), 3, 2, 19, 13), // >65535 scale
+                (&samples_huge, u32::MAX, Some(u32::MAX / 2), 2, 2, 18, 12), // u32::MAX scale
+            ];
+
+            for &(samps, smax, bmark, x, y, rw, rh) in configs {
+                let mut got = base.clone();
+                let got_area = rgb565_draw_sparkline_u32(
+                    &mut got, stride, dw, dh, x, y, rw, rh, samps, smax, bmark, sp_bg, sp_bar,
+                    sp_budget,
+                );
+                let cw = if rw < dw - x { rw } else { dw - x };
+                let ch = if rh < dh - y { rh } else { dh - y };
+                assert_eq!(got_area, cw * ch);
+
+                // Scalar reference oracle.
+                let mut want = base.clone();
+                for ry in 0..ch {
+                    for rx in 0..cw {
+                        set_px(&mut want, (y + ry) * stride + (x + rx), sp_bg);
+                    }
+                }
+                if smax > 0 {
+                    let mut shift = 0u32;
+                    let mut ss = smax;
+                    while ss > 65_535 {
+                        ss >>= 1;
+                        shift += 1;
+                    }
+                    let hs = ss >> 1;
+                    if !samps.is_empty() {
+                        for dx in 0..cw {
+                            let si = (dx * samps.len()) / cw;
+                            let raw = samps[si];
+                            let clamped = if raw > smax { smax } else { raw };
+                            let bh = (((clamped >> shift) * (ch as u32) + hs) / ss) as usize;
+                            for ry in (ch - bh)..ch {
+                                set_px(&mut want, (y + ry) * stride + (x + dx), sp_bar);
+                            }
+                        }
+                    }
+                    if let Some(mark) = bmark {
+                        let cm = if mark > smax { smax } else { mark };
+                        let mh = (((cm >> shift) * (ch as u32) + hs) / ss) as usize;
+                        let my = if mh == 0 { y + ch - 1 } else { y + ch - mh };
+                        for dx in 0..cw {
+                            set_px(&mut want, my * stride + (x + dx), sp_budget);
+                        }
+                    }
+                }
+                assert_eq!(
+                    got,
+                    want,
+                    "sparkline parity {dw}x{dh} s={stride} ({x},{y}) {rw}x{rh} n={} smax={smax}",
+                    samps.len()
+                );
+            }
+        }
+
+        // 4. Invalid / truncated buffers return 0 and leave destination untouched.
+        let sentinel = [0xDEAD_BEEFu32; 8];
+        let mut dst = sentinel;
+        assert_eq!(
+            rgb565_draw_rect_outline_u32(&mut dst, 8, 8, 2, 0, 0, 4, 2, 0, fg),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_rect_outline_u32(&mut dst[..2], 8, 8, 2, 0, 0, 8, 2, 1, fg),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_crosshair_u32(&mut dst, 8, 8, 2, 4, 1, 0, 0, 1, ch_col),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_crosshair_u32(&mut dst[..2], 8, 8, 2, 4, 1, 3, 0, 1, ch_col),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_sparkline_u32(
+                &mut dst[..2],
+                8,
+                8,
+                2,
+                0,
+                0,
+                8,
+                2,
+                &samples_short,
+                33_333,
+                Some(16_666),
+                sp_bg,
+                sp_bar,
+                sp_budget,
+            ),
             0
         );
         assert_eq!(dst, sentinel);
