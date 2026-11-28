@@ -12984,6 +12984,234 @@ pub fn r8_flip_h_in_place_band(
     }
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR horizontal mirror of a packed
+/// `RGB565` frame (identical for little-endian and big-endian `RGB565`) over rows `y_range`.
+///
+/// Reverses word order across each row and swaps each 16-bit pixel pair via `u32::rotate_right(16)`
+/// (1 aligned 32-bit load and 1 aligned 32-bit store per 2 pixels; `width_px` must be a positive
+/// even integer). Lock-free across disjoint `y_range` N-core splits; returns silently without
+/// touching `dst_u32` on invalid inputs (zero `core::fmt`, zero floats).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_flip_h_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 1) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let words = width_px >> 1;
+    if src_stride_u32 < words || dst_stride_u32 < words {
+        return;
+    }
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    for y in y_range {
+        let soff = y * src_stride_u32;
+        let doff = y * dst_stride_u32;
+        let srow = &src_u32[soff..soff + words];
+        let drow = &mut dst_u32[doff..doff + words];
+        for (d, &s) in drow.iter_mut().zip(srow.iter().rev()) {
+            *d = s.rotate_right(16);
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) in-place SWAR horizontal mirror of a
+/// packed `RGB565` frame (identical for little-endian and big-endian `RGB565`) over rows
+/// `y_range`.
+///
+/// Swaps symmetric word pairs from both row ends with `u32::rotate_right(16)` (and rotates the
+/// center word when `width_px / 2` is odd). `width_px` must be a positive even integer.
+/// Lock-free across disjoint `y_range` N-core splits; returns silently without touching `img_u32`
+/// on invalid inputs (zero `core::fmt`, zero floats).
+pub fn rgb565_flip_h_in_place_band(
+    img_u32: &mut [u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 1) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let words = width_px >> 1;
+    if stride_u32 < words {
+        return;
+    }
+    let Some(req) = (y_range.end - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    if img_u32.len() < req {
+        return;
+    }
+
+    let half = words >> 1;
+    let odd = (words & 1) != 0;
+    for y in y_range {
+        let off = y * stride_u32;
+        let row = &mut img_u32[off..off + words];
+        for i in 0..half {
+            let j = words - 1 - i;
+            let a = row[i].rotate_right(16);
+            let b = row[j].rotate_right(16);
+            row[i] = b;
+            row[j] = a;
+        }
+        if odd {
+            row[half] = row[half].rotate_right(16);
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 180-degree rotation of a packed R8
+/// frame over destination rows `dst_y_range`.
+///
+/// Reads source row `src_y = height - 1 - dst_y` and writes words in reverse order with
+/// `u32::swap_bytes()` (`width_px` must be a positive multiple of 4). Lock-free across disjoint
+/// `dst_y_range` N-core splits; returns silently without touching `dst_u32` on invalid inputs
+/// (zero `core::fmt`, zero floats).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_rotate_180_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > height
+    {
+        return;
+    }
+    let words = width_px >> 2;
+    if src_stride_u32 < words || dst_stride_u32 < words {
+        return;
+    }
+    let src_y_max = height - 1 - dst_y_range.start;
+    let Some(req_src) = src_y_max
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (dst_y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    for dst_y in dst_y_range {
+        let src_y = height - 1 - dst_y;
+        let soff = src_y * src_stride_u32;
+        let doff = dst_y * dst_stride_u32;
+        let srow = &src_u32[soff..soff + words];
+        let drow = &mut dst_u32[doff..doff + words];
+        for (d, &s) in drow.iter_mut().zip(srow.iter().rev()) {
+            *d = s.swap_bytes();
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 180-degree rotation of a packed
+/// `RGB565` frame (identical for little-endian and big-endian `RGB565`) over destination rows
+/// `dst_y_range`.
+///
+/// Reads source row `src_y = height - 1 - dst_y` and writes words in reverse order with
+/// `u32::rotate_right(16)` (`width_px` must be a positive even integer). Lock-free across
+/// disjoint `dst_y_range` N-core splits; returns silently without touching `dst_u32` on invalid
+/// inputs (zero `core::fmt`, zero floats).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_rotate_180_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 1) != 0
+        || height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > height
+    {
+        return;
+    }
+    let words = width_px >> 1;
+    if src_stride_u32 < words || dst_stride_u32 < words {
+        return;
+    }
+    let src_y_max = height - 1 - dst_y_range.start;
+    let Some(req_src) = src_y_max
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (dst_y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    for dst_y in dst_y_range {
+        let src_y = height - 1 - dst_y;
+        let soff = src_y * src_stride_u32;
+        let doff = dst_y * dst_stride_u32;
+        let srow = &src_u32[soff..soff + words];
+        let drow = &mut dst_u32[doff..doff + words];
+        for (d, &s) in drow.iter_mut().zip(srow.iter().rev()) {
+            *d = s.rotate_right(16);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -22888,6 +23116,252 @@ mod tests {
         r8_flip_h_in_place_band(&mut dst, 2, 8, 2, 0..3);
         r8_flip_h_in_place_band(&mut dst, 1, 8, 2, 0..2);
         r8_flip_h_in_place_band(&mut dst[..2], 2, 8, 2, 0..2);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn rgb565_flip_h_and_r8_rgb565_rotate_180_match_oracles_involution_and_splits() {
+        // 1. rgb565_flip_h_u32_band, rgb565_flip_h_in_place_band, and rgb565_rotate_180_u32_band:
+        //    both odd and even word counts (width_px = 2, 4, 6, 8, 10, 14, 64, 320), LE & BE
+        //    pixel order preservation, padding preservation, double-op involution, 3-way splits.
+        let rgb_cases: &[(usize, usize, usize, usize)] = &[
+            (2, 1, 0, 0),
+            (2, 5, 1, 2),
+            (4, 6, 0, 1),
+            (6, 7, 2, 0),
+            (8, 9, 1, 1),
+            (10, 11, 0, 2),
+            (14, 13, 2, 1),
+            (64, 19, 1, 2),
+            (320, 48, 2, 1),
+        ];
+        for &(w, h, s_pad, d_pad) in rgb_cases {
+            let words = w / 2;
+            let s_stride = words + s_pad;
+            let d_stride = words + d_pad;
+            let mut src = vec![0xCAFE_BABEu32; h * s_stride];
+            let mut src_px = vec![0u16; h * w];
+            for y in 0..h {
+                for x in 0..w {
+                    // Distinct asymmetric 16-bit values (both bytes unique -> proves LE & BE agnostic).
+                    let lo = ((x.wrapping_mul(29) ^ y.wrapping_mul(41)).wrapping_add(7)) as u8;
+                    let hi = ((x.wrapping_mul(13) ^ y.wrapping_mul(73)).wrapping_add(131)) as u8;
+                    src_px[y * w + x] = u16::from_le_bytes([lo, hi]);
+                }
+                for wi in 0..words {
+                    let p0 = src_px[y * w + wi * 2] as u32;
+                    let p1 = src_px[y * w + wi * 2 + 1] as u32;
+                    src[y * s_stride + wi] = p0 | (p1 << 16);
+                }
+            }
+
+            // Scalar oracles for flip_h and rotate_180.
+            let mut want_flip = vec![0xDEAD_BEEFu32; h * d_stride];
+            let mut want_rot = vec![0xDEAD_BEEFu32; h * d_stride];
+            for y in 0..h {
+                for wi in 0..words {
+                    let f0 = src_px[y * w + (w - 1 - wi * 2)] as u32;
+                    let f1 = src_px[y * w + (w - 2 - wi * 2)] as u32;
+                    want_flip[y * d_stride + wi] = f0 | (f1 << 16);
+
+                    let sy = h - 1 - y;
+                    let r0 = src_px[sy * w + (w - 1 - wi * 2)] as u32;
+                    let r1 = src_px[sy * w + (w - 2 - wi * 2)] as u32;
+                    want_rot[y * d_stride + wi] = r0 | (r1 << 16);
+                }
+            }
+
+            // Out-of-place RGB565 flip_h.
+            let mut got_flip = vec![0xDEAD_BEEFu32; h * d_stride];
+            rgb565_flip_h_u32_band(&src, s_stride, w, h, &mut got_flip, d_stride, 0..h);
+            assert_eq!(got_flip, want_flip, "rgb565_flip_h_u32_band {w}x{h}");
+
+            // In-place RGB565 flip_h + padding preservation + double-flip identity.
+            let mut inp = src.clone();
+            rgb565_flip_h_in_place_band(&mut inp, s_stride, w, h, 0..h);
+            for y in 0..h {
+                assert_eq!(
+                    &inp[y * s_stride..y * s_stride + words],
+                    &want_flip[y * d_stride..y * d_stride + words],
+                    "rgb565_flip_h_in_place_band {w}x{h} row={y}"
+                );
+                for p in words..s_stride {
+                    assert_eq!(inp[y * s_stride + p], 0xCAFE_BABEu32);
+                }
+            }
+            rgb565_flip_h_in_place_band(&mut inp, s_stride, w, h, 0..h);
+            assert_eq!(inp, src, "rgb565_flip_h_in_place_band involution {w}x{h}");
+
+            // RGB565 rotate_180 + double-rotation involution.
+            let mut got_rot = vec![0xDEAD_BEEFu32; h * d_stride];
+            rgb565_rotate_180_u32_band(&src, s_stride, w, h, &mut got_rot, d_stride, 0..h);
+            assert_eq!(got_rot, want_rot, "rgb565_rotate_180_u32_band {w}x{h}");
+
+            let mut rot_back = vec![0xCAFE_BABEu32; h * s_stride];
+            rgb565_rotate_180_u32_band(&got_rot, d_stride, w, h, &mut rot_back, s_stride, 0..h);
+            assert_eq!(
+                rot_back, src,
+                "rgb565_rotate_180_u32_band double-rotation involution {w}x{h}"
+            );
+
+            // 3-way uneven split parity for all three RGB565 kernels.
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+
+                let mut split_flip = vec![0xDEAD_BEEFu32; h * d_stride];
+                rgb565_flip_h_u32_band(&src, s_stride, w, h, &mut split_flip, d_stride, 0..s1);
+                rgb565_flip_h_u32_band(&src, s_stride, w, h, &mut split_flip, d_stride, s1..s2);
+                if s2 < h {
+                    rgb565_flip_h_u32_band(&src, s_stride, w, h, &mut split_flip, d_stride, s2..h);
+                }
+                assert_eq!(split_flip, want_flip, "rgb565_flip_h 3-way split {w}x{h}");
+
+                let mut split_inp = src.clone();
+                rgb565_flip_h_in_place_band(&mut split_inp, s_stride, w, h, 0..s1);
+                assert_eq!(
+                    &split_inp[s1 * s_stride..],
+                    &src[s1 * s_stride..],
+                    "rgb565_flip_h_in_place_band leaked past y_range"
+                );
+                rgb565_flip_h_in_place_band(&mut split_inp, s_stride, w, h, s1..s2);
+                if s2 < h {
+                    rgb565_flip_h_in_place_band(&mut split_inp, s_stride, w, h, s2..h);
+                }
+                for y in 0..h {
+                    assert_eq!(
+                        &split_inp[y * s_stride..y * s_stride + words],
+                        &want_flip[y * d_stride..y * d_stride + words],
+                        "rgb565_flip_h_in_place_band 3-way split {w}x{h}"
+                    );
+                }
+
+                let mut split_rot = vec![0xDEAD_BEEFu32; h * d_stride];
+                rgb565_rotate_180_u32_band(&src, s_stride, w, h, &mut split_rot, d_stride, 0..s1);
+                assert_eq!(
+                    &split_rot[s1 * d_stride..],
+                    &vec![0xDEAD_BEEFu32; (h - s1) * d_stride][..],
+                    "rgb565_rotate_180_u32_band leaked past dst_y_range"
+                );
+                rgb565_rotate_180_u32_band(&src, s_stride, w, h, &mut split_rot, d_stride, s1..s2);
+                if s2 < h {
+                    rgb565_rotate_180_u32_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        &mut split_rot,
+                        d_stride,
+                        s2..h,
+                    );
+                }
+                assert_eq!(split_rot, want_rot, "rgb565_rotate_180 3-way split {w}x{h}");
+            }
+        }
+
+        // 2. r8_rotate_180_u32_band: scalar oracle, double-rotation involution, 3-way splits.
+        let r8_cases: &[(usize, usize, usize, usize)] = &[
+            (4, 1, 0, 0),
+            (4, 5, 1, 2),
+            (8, 7, 0, 1),
+            (12, 9, 2, 0),
+            (16, 11, 1, 1),
+            (20, 13, 0, 2),
+            (64, 19, 2, 3),
+            (320, 48, 1, 2),
+        ];
+        for &(w, h, s_pad, d_pad) in r8_cases {
+            let words = w / 4;
+            let s_stride = words + s_pad;
+            let d_stride = words + d_pad;
+            let mut src = vec![0xCAFE_BABEu32; h * s_stride];
+            let mut src_bytes = vec![0u8; h * w];
+            for y in 0..h {
+                for x in 0..w {
+                    src_bytes[y * w + x] =
+                        ((x.wrapping_mul(31) ^ y.wrapping_mul(59)).wrapping_add(19)) as u8;
+                }
+                for wi in 0..words {
+                    let b = y * w + wi * 4;
+                    src[y * s_stride + wi] = u32::from_le_bytes([
+                        src_bytes[b],
+                        src_bytes[b + 1],
+                        src_bytes[b + 2],
+                        src_bytes[b + 3],
+                    ]);
+                }
+            }
+
+            let mut want_rot = vec![0xDEAD_BEEFu32; h * d_stride];
+            for y in 0..h {
+                let sy = h - 1 - y;
+                let mut row_rot = vec![0u8; w];
+                for x in 0..w {
+                    row_rot[x] = src_bytes[sy * w + (w - 1 - x)];
+                }
+                for wi in 0..words {
+                    want_rot[y * d_stride + wi] = u32::from_le_bytes([
+                        row_rot[wi * 4],
+                        row_rot[wi * 4 + 1],
+                        row_rot[wi * 4 + 2],
+                        row_rot[wi * 4 + 3],
+                    ]);
+                }
+            }
+
+            let mut got_rot = vec![0xDEAD_BEEFu32; h * d_stride];
+            r8_rotate_180_u32_band(&src, s_stride, w, h, &mut got_rot, d_stride, 0..h);
+            assert_eq!(got_rot, want_rot, "r8_rotate_180_u32_band {w}x{h}");
+
+            // Double rotation returns exact original buffer.
+            let mut rot_back = vec![0xCAFE_BABEu32; h * s_stride];
+            r8_rotate_180_u32_band(&got_rot, d_stride, w, h, &mut rot_back, s_stride, 0..h);
+            assert_eq!(
+                rot_back, src,
+                "r8_rotate_180_u32_band double-rotation involution {w}x{h}"
+            );
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let mut split_rot = vec![0xDEAD_BEEFu32; h * d_stride];
+                r8_rotate_180_u32_band(&src, s_stride, w, h, &mut split_rot, d_stride, 0..s1);
+                r8_rotate_180_u32_band(&src, s_stride, w, h, &mut split_rot, d_stride, s1..s2);
+                if s2 < h {
+                    r8_rotate_180_u32_band(&src, s_stride, w, h, &mut split_rot, d_stride, s2..h);
+                }
+                assert_eq!(split_rot, want_rot, "r8_rotate_180 3-way split {w}x{h}");
+            }
+        }
+
+        // 3. Invalid inputs leave destination untouched.
+        let ok = [0xFFFF_FFFFu32; 8];
+        let sentinel = [0x5566_7788u32; 4];
+        let mut dst = sentinel;
+        rgb565_flip_h_u32_band(&ok, 2, 0, 2, &mut dst, 2, 0..2);
+        rgb565_flip_h_u32_band(&ok, 2, 3, 2, &mut dst, 2, 0..2);
+        rgb565_flip_h_u32_band(&ok, 2, 4, 0, &mut dst, 2, 0..0);
+        rgb565_flip_h_u32_band(&ok, 2, 4, 2, &mut dst, 2, 0..3);
+        rgb565_flip_h_u32_band(&ok, 1, 4, 2, &mut dst, 2, 0..2);
+        rgb565_flip_h_u32_band(&ok[..2], 2, 4, 2, &mut dst, 2, 0..2);
+
+        rgb565_flip_h_in_place_band(&mut dst, 2, 0, 2, 0..2);
+        rgb565_flip_h_in_place_band(&mut dst, 2, 3, 2, 0..2);
+        rgb565_flip_h_in_place_band(&mut dst, 2, 4, 2, 0..3);
+        rgb565_flip_h_in_place_band(&mut dst, 1, 4, 2, 0..2);
+        rgb565_flip_h_in_place_band(&mut dst[..2], 2, 4, 2, 0..2);
+
+        r8_rotate_180_u32_band(&ok, 2, 0, 2, &mut dst, 2, 0..2);
+        r8_rotate_180_u32_band(&ok, 2, 6, 2, &mut dst, 2, 0..2);
+        r8_rotate_180_u32_band(&ok, 2, 8, 2, &mut dst, 2, 0..3);
+        r8_rotate_180_u32_band(&ok, 1, 8, 2, &mut dst, 2, 0..2);
+        r8_rotate_180_u32_band(&ok[..2], 2, 8, 2, &mut dst, 2, 0..2);
+
+        rgb565_rotate_180_u32_band(&ok, 2, 0, 2, &mut dst, 2, 0..2);
+        rgb565_rotate_180_u32_band(&ok, 2, 3, 2, &mut dst, 2, 0..2);
+        rgb565_rotate_180_u32_band(&ok, 2, 4, 2, &mut dst, 2, 0..3);
+        rgb565_rotate_180_u32_band(&ok, 1, 4, 2, &mut dst, 2, 0..2);
+        rgb565_rotate_180_u32_band(&ok[..2], 2, 4, 2, &mut dst, 2, 0..2);
         assert_eq!(dst, sentinel);
     }
 }
