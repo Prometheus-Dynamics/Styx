@@ -12076,6 +12076,283 @@ pub fn bitplane_centroid_band(
     BitplaneMoments { area, sum_x, sum_y }
 }
 
+/// Inclusive 8-bit `YUV` threshold box for direct packed-`UYVY` color-blob segmentation via
+/// [`uyvy_color_range_to_bitplane_band`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YuvRange {
+    pub y_lo: u8,
+    pub y_hi: u8,
+    pub u_lo: u8,
+    pub u_hi: u8,
+    pub v_lo: u8,
+    pub v_hi: u8,
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) direct `UYVY -> 1-bpp bitplane` color
+/// range segmenter (`32` pixels = `16` `UYVY` pair loads -> `1` aligned `u32` bitplane store)
+/// with lock-free N-core `y_range` splits.
+///
+/// Thresholds packed `UYVY` (`[U, Y0, V, Y1]` per `u32`) directly with zero RGB conversion:
+/// sets pixel bit `1` when `U in u_lo..=u_hi && V in v_lo..=v_hi && Y in y_lo..=y_hi`. Shared
+/// `(U, V)` chroma bounds are checked once per pixel pair to fast-skip non-matching pairs.
+/// Unused high bits past `width_px` in partial final bitplane words are strictly zero-filled.
+///
+/// Pairs directly with [`bitplane_erode_3x3_band`], [`bitplane_dilate_3x3_band`],
+/// [`bitplane_centroid_band`], [`bitplane_bbox_band`], and [`bitplane_overlay_rgb565_le_band`].
+/// Writes band-local rows `0..y_range.len()` into `dst_bits_u32`; requires `width_px` non-zero
+/// even, `height >= 1`, and sufficient slice lengths. Returns without writing on invalid inputs
+/// (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_color_range_to_bitplane_band(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    range: YuvRange,
+    dst_bits_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px < 2
+        || (width_px & 1) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let src_row_pairs = width_px / 2;
+    let dst_row_words = width_px.div_ceil(32);
+    if src_stride_u32 < src_row_pairs || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_pairs))
+    else {
+        return;
+    };
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if uyvy_u32.len() < req_src || dst_bits_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = y_range.start;
+    if range.y_lo > range.y_hi || range.u_lo > range.u_hi || range.v_lo > range.v_hi {
+        for dy in 0..out_rows {
+            let d_off = dy * dst_stride_u32;
+            for slot in &mut dst_bits_u32[d_off..d_off + dst_row_words] {
+                *slot = 0;
+            }
+        }
+        return;
+    }
+
+    let y_lo = range.y_lo as u32;
+    let y_span = (range.y_hi - range.y_lo) as u32;
+    let u_lo = range.u_lo as u32;
+    let u_span = (range.u_hi - range.u_lo) as u32;
+    let v_lo = range.v_lo as u32;
+    let v_span = (range.v_hi - range.v_lo) as u32;
+
+    let full_dst_words = width_px / 32;
+    let rem_pairs = (width_px & 31) / 2;
+
+    for y in y_range {
+        let s_off = y * src_stride_u32;
+        let srow = &uyvy_u32[s_off..s_off + src_row_pairs];
+        let d_off = (y - y_start) * dst_stride_u32;
+        let drow = &mut dst_bits_u32[d_off..d_off + dst_row_words];
+
+        for (cx, dst_slot) in drow[..full_dst_words].iter_mut().enumerate() {
+            let base = cx * 16;
+            let mut acc = 0u32;
+            for (k, &w) in srow[base..base + 16].iter().enumerate() {
+                let u = w & 0xFF;
+                if u.wrapping_sub(u_lo) <= u_span {
+                    let v = (w >> 16) & 0xFF;
+                    if v.wrapping_sub(v_lo) <= v_span {
+                        let y0 = (w >> 8) & 0xFF;
+                        let y1 = w >> 24;
+                        let pair_bits = ((y0.wrapping_sub(y_lo) <= y_span) as u32)
+                            | (((y1.wrapping_sub(y_lo) <= y_span) as u32) << 1);
+                        acc |= pair_bits << (k * 2);
+                    }
+                }
+            }
+            *dst_slot = acc;
+        }
+        if rem_pairs != 0 {
+            let base = full_dst_words * 16;
+            let mut acc = 0u32;
+            for (k, &w) in srow[base..base + rem_pairs].iter().enumerate() {
+                let u = w & 0xFF;
+                if u.wrapping_sub(u_lo) <= u_span {
+                    let v = (w >> 16) & 0xFF;
+                    if v.wrapping_sub(v_lo) <= v_span {
+                        let y0 = (w >> 8) & 0xFF;
+                        let y1 = w >> 24;
+                        let pair_bits = ((y0.wrapping_sub(y_lo) <= y_span) as u32)
+                            | (((y1.wrapping_sub(y_lo) <= y_span) as u32) << 1);
+                        acc |= pair_bits << (k * 2);
+                    }
+                }
+            }
+            drow[full_dst_words] = acc;
+        }
+    }
+}
+
+/// Bitwise mask-combining operation for [`bitplane_combine_band`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitplaneOp {
+    /// `a & b` (intersection).
+    And,
+    /// `a | b` (union).
+    Or,
+    /// `a ^ b` (symmetric difference).
+    Xor,
+    /// `a & !b` (set difference).
+    AndNot,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bitplane_combine_rows<F>(
+    a_u32: &[u32],
+    b_u32: &[u32],
+    stride_u32: usize,
+    full_words: usize,
+    row_words: usize,
+    tail_mask: u32,
+    dst_u32: &mut [u32],
+    y_range: Range<usize>,
+    combine: F,
+) where
+    F: Fn(u32, u32) -> u32,
+{
+    let y_start = y_range.start;
+    for y in y_range {
+        let s_off = y * stride_u32;
+        let arow = &a_u32[s_off..s_off + row_words];
+        let brow = &b_u32[s_off..s_off + row_words];
+        let d_off = (y - y_start) * stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + row_words];
+
+        for ((d, &a), &b) in drow[..full_words]
+            .iter_mut()
+            .zip(&arow[..full_words])
+            .zip(&brow[..full_words])
+        {
+            *d = combine(a, b);
+        }
+        if tail_mask != 0 {
+            drow[full_words] = combine(arow[full_words], brow[full_words]) & tail_mask;
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 32-px/word bitwise 1-bpp bitplane combiner
+/// (`And`, `Or`, `Xor`, `AndNot`) with strictly zero tail garbage past `width_px` and lock-free
+/// N-core `y_range` splits.
+///
+/// Reads global rows `y_range` from `a_u32` and `b_u32` and writes band-local rows
+/// `0..y_range.len()` into `dst_u32` (all using shared `stride_u32`). Supports arbitrary
+/// `width_px >= 1`; unused high bits past `width_px` in partial final words are masked to `0`
+/// even if `a_u32` or `b_u32` contain dirty tail bits. Returns without writing on invalid inputs
+/// (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_combine_band(
+    a_u32: &[u32],
+    b_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    op: BitplaneOp,
+    dst_u32: &mut [u32],
+    y_range: Range<usize>,
+) {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return;
+    }
+    let full_words = width_px / 32;
+    let rem_px = width_px & 31;
+    let row_words = width_px.div_ceil(32);
+    if stride_u32 < row_words {
+        return;
+    }
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if a_u32.len() < req_src || b_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let tail_mask = if rem_px != 0 { (1u32 << rem_px) - 1 } else { 0 };
+    match op {
+        BitplaneOp::And => bitplane_combine_rows(
+            a_u32,
+            b_u32,
+            stride_u32,
+            full_words,
+            row_words,
+            tail_mask,
+            dst_u32,
+            y_range,
+            |a, b| a & b,
+        ),
+        BitplaneOp::Or => bitplane_combine_rows(
+            a_u32,
+            b_u32,
+            stride_u32,
+            full_words,
+            row_words,
+            tail_mask,
+            dst_u32,
+            y_range,
+            |a, b| a | b,
+        ),
+        BitplaneOp::Xor => bitplane_combine_rows(
+            a_u32,
+            b_u32,
+            stride_u32,
+            full_words,
+            row_words,
+            tail_mask,
+            dst_u32,
+            y_range,
+            |a, b| a ^ b,
+        ),
+        BitplaneOp::AndNot => bitplane_combine_rows(
+            a_u32,
+            b_u32,
+            stride_u32,
+            full_words,
+            row_words,
+            tail_mask,
+            dst_u32,
+            y_range,
+            |a, b| a & !b,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -21110,5 +21387,322 @@ mod tests {
             bitplane_centroid_band(&bits_ok[..1], 1, 32, 2, 0..2),
             BitplaneMoments::empty()
         );
+    }
+
+    #[test]
+    fn uyvy_color_range_and_bitplane_combine_match_oracles_and_splits() {
+        let mut seed = 0x7331_CAFEu32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // 1. uyvy_color_range_to_bitplane_band:
+        //    Even widths spanning %32==0 and %32!=0 (strictly zero tail bits past width_px!),
+        //    full range, tight box, single-value box, inverted/empty range, independent Y0/Y1
+        //    hits within a matching (U,V) pair, padded strides, tight dst, and 3-way splits.
+        let ranges = [
+            YuvRange {
+                y_lo: 40,
+                y_hi: 210,
+                u_lo: 60,
+                u_hi: 140,
+                v_lo: 140,
+                v_hi: 230,
+            },
+            YuvRange {
+                y_lo: 0,
+                y_hi: 255,
+                u_lo: 0,
+                u_hi: 255,
+                v_lo: 0,
+                v_hi: 255,
+            },
+            YuvRange {
+                y_lo: 128,
+                y_hi: 128,
+                u_lo: 100,
+                u_hi: 100,
+                v_lo: 180,
+                v_hi: 180,
+            },
+            YuvRange {
+                y_lo: 200,
+                y_hi: 100, // inverted -> empty
+                u_lo: 0,
+                u_hi: 255,
+                v_lo: 0,
+                v_hi: 255,
+            },
+        ];
+
+        for &(w, h, s_pad, d_pad) in &[
+            (2usize, 1usize, 0usize, 0usize),
+            (6, 5, 2, 1),
+            (30, 7, 1, 2),
+            (32, 6, 3, 1),
+            (34, 8, 2, 1),
+            (64, 9, 1, 2),
+        ] {
+            let srw = w / 2;
+            let drw = w.div_ceil(32);
+            let s_stride = srw + s_pad;
+            let d_stride = drw + d_pad;
+            let mut uyvy = vec![0xDEAD_BEEFu32; h * s_stride];
+            for y in 0..h {
+                for px in 0..srw {
+                    uyvy[y * s_stride + px] = match (y + px) % 7 {
+                        0 => u32::from_le_bytes([100, 128, 180, 128]), // exact single-value hit
+                        1 => u32::from_le_bytes([100, 128, 180, 10]),  // only Y0 hits
+                        2 => u32::from_le_bytes([100, 10, 180, 128]),  // only Y1 hits
+                        _ => next_u32(),
+                    };
+                }
+            }
+
+            for &range in &ranges {
+                let mut want = vec![0xA5A5_5A5Au32; h * d_stride];
+                for y in 0..h {
+                    for dw in 0..drw {
+                        let mut word = 0u32;
+                        for bit in 0..32 {
+                            let x = dw * 32 + bit;
+                            if x < w {
+                                let pair = uyvy[y * s_stride + x / 2].to_le_bytes();
+                                let u = pair[0];
+                                let v = pair[2];
+                                let luma = if (x & 1) == 0 { pair[1] } else { pair[3] };
+                                if luma >= range.y_lo
+                                    && luma <= range.y_hi
+                                    && u >= range.u_lo
+                                    && u <= range.u_hi
+                                    && v >= range.v_lo
+                                    && v <= range.v_hi
+                                {
+                                    word |= 1u32 << bit;
+                                }
+                            }
+                        }
+                        want[y * d_stride + dw] = word;
+                    }
+                }
+
+                let mut got = vec![0xA5A5_5A5Au32; h * d_stride];
+                uyvy_color_range_to_bitplane_band(
+                    &uyvy,
+                    s_stride,
+                    w,
+                    h,
+                    range,
+                    &mut got,
+                    d_stride,
+                    0..h,
+                );
+                assert_eq!(got, want, "uyvy_color_range {w}x{h} {range:?}");
+
+                let rem = w & 31;
+                if rem != 0 {
+                    let invalid_mask = !((1u32 << rem) - 1);
+                    for y in 0..h {
+                        assert_eq!(got[y * d_stride + drw - 1] & invalid_mask, 0);
+                    }
+                }
+
+                let tight_len = (h - 1) * d_stride + drw;
+                let mut tight = vec![0xA5A5_5A5Au32; tight_len];
+                uyvy_color_range_to_bitplane_band(
+                    &uyvy,
+                    s_stride,
+                    w,
+                    h,
+                    range,
+                    &mut tight,
+                    d_stride,
+                    0..h,
+                );
+                assert_eq!(tight, want[..tight_len], "uyvy_color_range tight {w}x{h}");
+
+                if h >= 3 {
+                    let s1 = 1usize;
+                    let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                    let mut sp = vec![0xA5A5_5A5Au32; h * d_stride];
+                    let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                    uyvy_color_range_to_bitplane_band(
+                        &uyvy,
+                        s_stride,
+                        w,
+                        h,
+                        range,
+                        b0,
+                        d_stride,
+                        0..s1,
+                    );
+                    uyvy_color_range_to_bitplane_band(
+                        &uyvy,
+                        s_stride,
+                        w,
+                        h,
+                        range,
+                        b1,
+                        d_stride,
+                        s1..s2,
+                    );
+                    if s2 < h {
+                        uyvy_color_range_to_bitplane_band(
+                            &uyvy,
+                            s_stride,
+                            w,
+                            h,
+                            range,
+                            b2,
+                            d_stride,
+                            s2..h,
+                        );
+                    }
+                    assert_eq!(sp, want, "uyvy_color_range 3-way split {w}x{h}");
+                }
+            }
+        }
+
+        // 2. bitplane_combine_band: all 4 ops (And, Or, Xor, AndNot), arbitrary widths with
+        //    dirty input tails masked to 0 in dst, padded strides, tight dst, and 3-way splits.
+        for &(w, h, pad) in &[
+            (1usize, 1usize, 0usize),
+            (5, 4, 1),
+            (31, 7, 2),
+            (32, 6, 0),
+            (33, 8, 1),
+            (63, 7, 2),
+            (64, 9, 1),
+        ] {
+            let rw = w.div_ceil(32);
+            let stride = rw + pad;
+            let mut a = vec![0xFFFF_FFFFu32; h * stride];
+            let mut b = vec![0xFFFF_FFFFu32; h * stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    a[y * stride + wx] = next_u32();
+                    b[y * stride + wx] = next_u32();
+                }
+            }
+            let rem = w & 31;
+            let tail_mask = if rem != 0 {
+                (1u32 << rem) - 1
+            } else {
+                u32::MAX
+            };
+
+            for op in [
+                BitplaneOp::And,
+                BitplaneOp::Or,
+                BitplaneOp::Xor,
+                BitplaneOp::AndNot,
+            ] {
+                let mut want = vec![0x55AA_55AAu32; h * stride];
+                for y in 0..h {
+                    for wx in 0..rw {
+                        let av = a[y * stride + wx];
+                        let bv = b[y * stride + wx];
+                        let raw = match op {
+                            BitplaneOp::And => av & bv,
+                            BitplaneOp::Or => av | bv,
+                            BitplaneOp::Xor => av ^ bv,
+                            BitplaneOp::AndNot => av & !bv,
+                        };
+                        want[y * stride + wx] = if wx + 1 == rw { raw & tail_mask } else { raw };
+                    }
+                }
+
+                let mut got = vec![0x55AA_55AAu32; h * stride];
+                bitplane_combine_band(&a, &b, stride, w, h, op, &mut got, 0..h);
+                assert_eq!(got, want, "bp_combine {w}x{h} {op:?}");
+
+                if rem != 0 {
+                    for y in 0..h {
+                        assert_eq!(got[y * stride + rw - 1] & !tail_mask, 0);
+                    }
+                }
+
+                let tight_len = (h - 1) * stride + rw;
+                let mut tight = vec![0x55AA_55AAu32; tight_len];
+                bitplane_combine_band(&a, &b, stride, w, h, op, &mut tight, 0..h);
+                assert_eq!(tight, want[..tight_len], "bp_combine tight {w}x{h} {op:?}");
+
+                if h >= 3 {
+                    let s1 = 1usize;
+                    let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                    let mut sp = vec![0x55AA_55AAu32; h * stride];
+                    let (d0, rest) = sp.split_at_mut(s1 * stride);
+                    let (d1, d2) = rest.split_at_mut((s2 - s1) * stride);
+                    bitplane_combine_band(&a, &b, stride, w, h, op, d0, 0..s1);
+                    bitplane_combine_band(&a, &b, stride, w, h, op, d1, s1..s2);
+                    if s2 < h {
+                        bitplane_combine_band(&a, &b, stride, w, h, op, d2, s2..h);
+                    }
+                    assert_eq!(sp, want, "bp_combine 3-way split {w}x{h} {op:?}");
+                }
+            }
+        }
+
+        // 2b. End-to-end color-blob + motion mask intersection -> centroid + bbox!
+        {
+            let (w, h) = (32usize, 12usize);
+            let mut uyvy = vec![u32::from_le_bytes([128, 60, 128, 60]); h * (w / 2)];
+            // Two orange blobs: left blob (static) at x=4..8, y=2..6; right blob (moving) at x=16..20, y=5..9.
+            for y in 2..6 {
+                uyvy[y * 16 + 2] = u32::from_le_bytes([70, 170, 210, 170]);
+                uyvy[y * 16 + 3] = u32::from_le_bytes([70, 170, 210, 170]);
+            }
+            for y in 5..9 {
+                uyvy[y * 16 + 8] = u32::from_le_bytes([70, 170, 210, 170]);
+                uyvy[y * 16 + 9] = u32::from_le_bytes([70, 170, 210, 170]);
+            }
+            let orange = YuvRange {
+                y_lo: 140,
+                y_hi: 220,
+                u_lo: 50,
+                u_hi: 90,
+                v_lo: 190,
+                v_hi: 230,
+            };
+            let mut color_mask = vec![0u32; h];
+            uyvy_color_range_to_bitplane_band(&uyvy, 16, w, h, orange, &mut color_mask, 1, 0..h);
+            // Motion mask only active on right half x >= 16.
+            let motion_mask = vec![0xFFFF_0000u32; h];
+            let mut moving_orange = vec![0u32; h];
+            bitplane_combine_band(
+                &color_mask,
+                &motion_mask,
+                1,
+                w,
+                h,
+                BitplaneOp::And,
+                &mut moving_orange,
+                0..h,
+            );
+            let m = bitplane_centroid_band(&moving_orange, 1, w, h, 0..h);
+            assert_eq!(m.area, 16);
+            assert_eq!(m.centroid_x_x16(), 17 * 16 + 8); // center of 16..=19 is 17.5
+            assert_eq!(m.centroid_y_x16(), 6 * 16 + 8); // center of 5..=8 is 6.5
+        }
+
+        // 3. Invalid inputs leave destination untouched.
+        let ok = [0xFFFF_FFFFu32; 8];
+        let sentinel = [0x2233_4455u32; 4];
+        let mut dst = sentinel;
+        uyvy_color_range_to_bitplane_band(&ok, 2, 0, 2, ranges[0], &mut dst, 1, 0..2);
+        uyvy_color_range_to_bitplane_band(&ok, 2, 3, 2, ranges[0], &mut dst, 1, 0..2);
+        uyvy_color_range_to_bitplane_band(&ok, 2, 4, 0, ranges[0], &mut dst, 1, 0..0);
+        uyvy_color_range_to_bitplane_band(&ok, 2, 4, 2, ranges[0], &mut dst, 1, 0..3);
+        uyvy_color_range_to_bitplane_band(&ok[..2], 2, 4, 2, ranges[0], &mut dst, 1, 0..2);
+        uyvy_color_range_to_bitplane_band(&ok, 2, 4, 2, ranges[0], &mut dst[..1], 1, 0..2);
+        bitplane_combine_band(&ok, &ok, 1, 0, 2, BitplaneOp::And, &mut dst, 0..2);
+        bitplane_combine_band(&ok, &ok, 1, 32, 0, BitplaneOp::Or, &mut dst, 0..0);
+        bitplane_combine_band(&ok, &ok, 1, 32, 2, BitplaneOp::Xor, &mut dst, 0..3);
+        bitplane_combine_band(&ok[..1], &ok, 1, 32, 2, BitplaneOp::AndNot, &mut dst, 0..2);
+        bitplane_combine_band(&ok, &ok[..1], 1, 32, 2, BitplaneOp::And, &mut dst, 0..2);
+        bitplane_combine_band(&ok, &ok, 1, 32, 2, BitplaneOp::And, &mut dst[..1], 0..2);
+        assert_eq!(dst, sentinel);
     }
 }
