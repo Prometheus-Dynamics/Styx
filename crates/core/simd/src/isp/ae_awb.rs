@@ -25966,6 +25966,548 @@ pub fn uyvy_to_rgb565_le_2x_band(
     out_rows * dst_row_words
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready fused exact `2:1`
+/// center-sampled `UYVY -> big-endian RGB565` preview/thumbnail downscaler (e.g.
+/// `1280×720 -> 640×360`, `640×480 -> 320×240`), returning the number of aligned `u32` output
+/// words written (`2` byte-swapped BE pixels per word, `0` on invalid dimensions or truncated
+/// buffers).
+///
+/// Requires `src_width_px` to be a non-zero multiple of `4` and `src_height >= 2` (output
+/// dimensions `(src_width_px >> 1) × (src_height >> 1)`). Samples 1 of every 2 source rows
+/// (`(dy << 1) + 1`) and 2 contiguous `[U0, Y0, V0, Y1]` `u32` words via `as_chunks::<2>()` with
+/// zero inner bounds checks, converts `(Y1, U0, V0)` via full-range fixed-point BT.601, applies
+/// SWAR 16-bit lane byte-swap, and writes 2 BE pixels per aligned `u32` `sw` (zero heap, zero
+/// floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_rgb565_be_2x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_y_range: Range<usize>,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+) -> usize {
+    if src_width_px < 4 || (src_width_px & 3) != 0 || src_height < 2 || dst_y_range.is_empty() {
+        return 0;
+    }
+    let dst_h = src_height >> 1;
+    if dst_y_range.end > dst_h {
+        return 0;
+    }
+    let src_words = src_width_px >> 1;
+    let dst_row_words = src_width_px >> 2;
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_row_words {
+        return 0;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return 0;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return 0;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return 0;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let s_off = ((dy << 1) + 1) * src_stride_u32;
+        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<2>();
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+        for (dst_slot, c) in drow.iter_mut().zip(chunks) {
+            let w0 = c[0];
+            let w1 = c[1];
+            let p0 = bt601_yuv_to_rgb565_le(w0 >> 24, w0 & 0xFF, (w0 >> 16) & 0xFF);
+            let p1 = bt601_yuv_to_rgb565_le(w1 >> 24, w1 & 0xFF, (w1 >> 16) & 0xFF);
+            let packed = p0 | (p1 << 16);
+            *dst_slot = ((packed & 0x00FF_00FF) << 8) | ((packed >> 8) & 0x00FF_00FF);
+        }
+    }
+
+    out_rows * dst_row_words
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready fused exact `4:1`
+/// center-sampled `UYVY -> big-endian RGB565` preview/thumbnail downscaler (e.g.
+/// `1280×720 -> 320×180`, `640×360 -> 160×90`), returning the number of aligned `u32` output words
+/// written (`2` byte-swapped BE pixels per word, `0` on invalid dimensions or truncated buffers).
+///
+/// Requires `src_width_px` to be a non-zero multiple of `8` and `src_height >= 4` (output
+/// dimensions `(src_width_px >> 2) × (src_height >> 2)`). Samples 1 of every 4 source rows
+/// (`(dy << 2) + 2`) and 2 of every 4 packed `[U0, Y0, V0, Y1]` `u32` words (`c[1], c[3]` via
+/// `as_chunks::<4>()` with zero inner bounds checks), converts `(Y0, U0, V0)` via full-range
+/// fixed-point BT.601, applies SWAR 16-bit lane byte-swap, and writes 2 BE pixels per aligned
+/// `u32` `sw` (zero heap, zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_rgb565_be_4x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_y_range: Range<usize>,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+) -> usize {
+    if src_width_px < 8 || (src_width_px & 7) != 0 || src_height < 4 || dst_y_range.is_empty() {
+        return 0;
+    }
+    let dst_h = src_height >> 2;
+    if dst_y_range.end > dst_h {
+        return 0;
+    }
+    let src_words = src_width_px >> 1;
+    let dst_row_words = src_width_px >> 3;
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_row_words {
+        return 0;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return 0;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return 0;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return 0;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let s_off = ((dy << 2) + 2) * src_stride_u32;
+        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<4>();
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+        for (dst_slot, c) in drow.iter_mut().zip(chunks) {
+            let w0 = c[1];
+            let w1 = c[3];
+            let p0 = bt601_yuv_to_rgb565_le((w0 >> 8) & 0xFF, w0 & 0xFF, (w0 >> 16) & 0xFF);
+            let p1 = bt601_yuv_to_rgb565_le((w1 >> 8) & 0xFF, w1 & 0xFF, (w1 >> 16) & 0xFF);
+            let packed = p0 | (p1 << 16);
+            *dst_slot = ((packed & 0x00FF_00FF) << 8) | ((packed >> 8) & 0x00FF_00FF);
+        }
+    }
+
+    out_rows * dst_row_words
+}
+
+/// Executive node-health verdict state rendered as a pill in
+/// [`rgb565_draw_executive_summary_card_u32`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutiveVerdict {
+    Ready,
+    Degraded,
+    Blocked,
+}
+
+/// Executive node-health summary payload for [`rgb565_draw_executive_summary_card_u32`]: title,
+/// `READY | DEGRADED | BLOCKED` verdict pill, register-BCD score (`%`), 4 domain chip colors
+/// (`[VIS, MED, RUN, PLT]`), worst latency in tenths of a millisecond, and total faults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutiveSummarySpec<'a> {
+    pub title: &'a [u8],
+    pub verdict: ExecutiveVerdict,
+    /// Fill and border color for the verdict pill.
+    pub verdict_pill_color: u16,
+    /// Text color inside the verdict pill.
+    pub verdict_text_color: u16,
+    /// Executive health score formatted via register-BCD as `"<score_pct>%"`.
+    pub score_pct: u32,
+    /// Four domain status chip colors for `[VIS, MED, RUN, PLT]`.
+    pub domain_colors: [u16; 4],
+    /// Text color inside the four domain status chips.
+    pub domain_text_color: u16,
+    /// Worst observed latency in tenths of a millisecond (formatted as `"MAX:<w>.<d>ms"`).
+    pub worst_ms_x10: u32,
+    /// Total observed fault count (formatted as `"FLT:<total_faults>"`).
+    pub total_faults: u32,
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) zero-`core::fmt`, zero-division
+/// single-pass glass executive node-health summary card inside `(x, y, rect_w, rect_h)`, returning
+/// the pixel count written by the rounded glass card chrome, verdict pill, and domain chips (`0`
+/// when invalid, out-of-bounds, or truncated).
+///
+/// Renders in one `sb = 0, sh = 0` pass:
+/// - Translucent glass rounded card ([`rgb565_tint_rounded_rect_u32`]) + crisp 1-px rounded border
+///   ([`rgb565_draw_rounded_rect_outline_u32`]).
+/// - Row 1 (Header): left-aligned `spec.title`, rounded `READY | DEGRADED | BLOCKED` verdict pill,
+///   and right-aligned register-BCD `"<score_pct>%"`.
+/// - Row 2 (Domains): four evenly partitioned rounded domain status chips (`VIS / MED / RUN / PLT`).
+/// - Row 3 (Footer): left-aligned register-BCD `"MAX:<w>.<d>ms"` worst latency and right-aligned
+///   register-BCD `"FLT:<total_faults>"`.
+///
+/// Cleanly clips all geometry and text to `(dst_width_px, dst_height)` and strictly inside the
+/// card border (zero heap, zero floats, zero division, zero `core::fmt`, zero `memcpy`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_executive_summary_card_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    spec: &ExecutiveSummarySpec<'_>,
+    scale: usize,
+    tracking_px: usize,
+    fill_color: u16,
+    alpha5: u8,
+    border_color: u16,
+    label_color: u16,
+    value_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut written = rgb565_tint_rounded_rect_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        fill_color,
+        alpha5,
+    );
+    written += rgb565_draw_rounded_rect_outline_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        border_color,
+    );
+
+    let glyph_dims = if rect_w > 2 && rect_h > 2 && scale != 0 {
+        5usize.checked_mul(scale).zip(7usize.checked_mul(scale))
+    } else {
+        None
+    };
+    if let Some((glyph_w_px, glyph_h_px)) = glyph_dims {
+        let pad_x = if rect_w > 14 { 6 } else { 1 };
+        let pad_y = if rect_h > 10 { 4 } else { 1 };
+        let ix = x.saturating_add(pad_x);
+        let iw = rect_w - (pad_x << 1);
+        let iy = y.saturating_add(pad_y);
+        let ih = rect_h - (pad_y << 1);
+        let inner_r = ix.saturating_add(iw);
+        let inner_b = iy.saturating_add(ih);
+        let clip_w = if inner_r < dst_width_px {
+            inner_r
+        } else {
+            dst_width_px
+        };
+        let clip_h = if inner_b < dst_height {
+            inner_b
+        } else {
+            dst_height
+        };
+        let pitch = glyph_w_px.saturating_add(tracking_px);
+
+        let row_h = ih / 3;
+        let last_row_h = ih - (row_h << 1);
+        let r1_y = iy.saturating_add(row_h.saturating_sub(glyph_h_px) >> 1);
+        let r2_y_base = iy.saturating_add(row_h);
+        let r3_y = iy
+            .saturating_add(row_h << 1)
+            .saturating_add(last_row_h.saturating_sub(glyph_h_px) >> 1);
+
+        // 1. Header row: left `title`, middle-right verdict pill, far-right `<score_pct>%`.
+        if ix < clip_w && row_h > 0 {
+            let verdict_text: &[u8] = match spec.verdict {
+                ExecutiveVerdict::Ready => b"READY",
+                ExecutiveVerdict::Degraded => b"DEGRADED",
+                ExecutiveVerdict::Blocked => b"BLOCKED",
+            };
+            let (sc_lo, sc_hi, sc_n) = encode_u32_bcd(spec.score_pct);
+            let score_w = text_5x7_width_px(sc_n.saturating_add(1), glyph_w_px, tracking_px);
+            let sx = if score_w <= iw {
+                ix.saturating_add(iw - score_w)
+            } else {
+                ix
+            };
+            let pill_gap = if iw > 32 { 6 } else { 2 };
+            let pill_pad = if iw > 24 { 10 } else { 4 };
+            let pill_want_w = text_5x7_width_px(verdict_text.len(), glyph_w_px, tracking_px)
+                .saturating_add(pill_pad);
+            let pill_want_h = glyph_h_px.saturating_add(if row_h >= glyph_h_px.saturating_add(6) {
+                6
+            } else {
+                2
+            });
+            let pill_h = if pill_want_h < row_h {
+                pill_want_h
+            } else {
+                row_h
+            };
+            let pill_y = iy.saturating_add(row_h.saturating_sub(pill_h) >> 1);
+            let pill_right = sx.saturating_sub(pill_gap);
+
+            let title_limit = if pill_right > ix && pill_h > 0 {
+                let avail_pill = pill_right - ix;
+                let pw = if pill_want_w < avail_pill {
+                    pill_want_w
+                } else {
+                    avail_pill
+                };
+                let px = pill_right - pw;
+                if px < clip_w && pill_y < clip_h && pw > 0 {
+                    written += rgb565_draw_hud_pill_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        px,
+                        pill_y,
+                        pw,
+                        pill_h,
+                        pill_h >> 1,
+                        spec.verdict_pill_color,
+                        28,
+                        spec.verdict_pill_color,
+                        verdict_text,
+                        scale,
+                        tracking_px,
+                        spec.verdict_text_color,
+                    );
+                }
+                px.saturating_sub(pill_gap)
+            } else {
+                sx.saturating_sub(tracking_px)
+            };
+
+            if !spec.title.is_empty() && r1_y < clip_h {
+                let title_clip_w = if title_limit < clip_w {
+                    title_limit
+                } else {
+                    clip_w
+                };
+                if ix < title_clip_w {
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        title_clip_w,
+                        clip_h,
+                        ix,
+                        r1_y,
+                        spec.title,
+                        scale,
+                        tracking_px,
+                        label_color,
+                        None,
+                    );
+                }
+            }
+
+            if sx < clip_w && r1_y < clip_h {
+                let end_x = draw_bcd_5x7_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    sx,
+                    r1_y,
+                    sc_lo,
+                    sc_hi,
+                    sc_n,
+                    scale,
+                    tracking_px,
+                    value_color,
+                );
+                let pct_x = end_x.saturating_add(tracking_px);
+                if pct_x < clip_w {
+                    let _ = rgb565_draw_glyph_1bpp_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        pct_x,
+                        r1_y,
+                        &FONT_5X7_ASCII[(b'%' - 0x20) as usize],
+                        5,
+                        7,
+                        scale,
+                        value_color,
+                        None,
+                    );
+                }
+            }
+        }
+
+        // 2. Domain status chips row (`VIS / MED / RUN / PLT`), partitioned via exact `>> 2`.
+        if row_h > 0 && r2_y_base < clip_h {
+            const DOMAIN_NAMES: [&[u8]; 4] = [b"VIS", b"MED", b"RUN", b"PLT"];
+            let chip_gap: usize = if iw > 32 { 6 } else { 2 };
+            let total_gaps = chip_gap.saturating_mul(3);
+            if iw > total_gaps {
+                let usable = iw - total_gaps;
+                let base_cw = usable >> 2;
+                let rem_cw = usable & 3;
+                let chip_want_h =
+                    glyph_h_px.saturating_add(if row_h >= glyph_h_px.saturating_add(6) {
+                        6
+                    } else {
+                        2
+                    });
+                let chip_h = if chip_want_h < row_h {
+                    chip_want_h
+                } else {
+                    row_h
+                };
+                let chip_y = r2_y_base.saturating_add(row_h.saturating_sub(chip_h) >> 1);
+                let mut cx = ix;
+                let mut di = 0usize;
+                while di < 4 {
+                    let cw_i = base_cw + usize::from(di < rem_cw);
+                    if cw_i > 0 && chip_h > 0 && cx < clip_w && chip_y < clip_h {
+                        written += rgb565_draw_hud_pill_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            cx,
+                            chip_y,
+                            cw_i,
+                            chip_h,
+                            chip_h >> 1,
+                            spec.domain_colors[di],
+                            26,
+                            spec.domain_colors[di],
+                            DOMAIN_NAMES[di],
+                            scale,
+                            tracking_px,
+                            spec.domain_text_color,
+                        );
+                    }
+                    cx = cx.saturating_add(cw_i).saturating_add(chip_gap);
+                    di += 1;
+                }
+            }
+        }
+
+        // 3. Footer row: left `MAX:<w>.<d>ms`, right `FLT:<total_faults>`.
+        if ix < clip_w && r3_y < clip_h && last_row_h > 0 {
+            let (_, _, f_n) = encode_u32_bcd(spec.total_faults);
+            let right_w = text_5x7_width_px(4usize.saturating_add(f_n), glyph_w_px, tracking_px);
+            let rx = if right_w <= iw {
+                ix.saturating_add(iw - right_w)
+            } else {
+                ix
+            };
+            let left_limit = if rx >= ix.saturating_add(tracking_px) {
+                rx - tracking_px
+            } else {
+                rx
+            };
+            let left_clip_w = if left_limit < clip_w {
+                left_limit
+            } else {
+                clip_w
+            };
+            if ix < left_clip_w {
+                let _ = rgb565_draw_ascii_5x7_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    left_clip_w,
+                    clip_h,
+                    ix,
+                    r3_y,
+                    b"MAX:",
+                    scale,
+                    tracking_px,
+                    label_color,
+                    None,
+                );
+                let mx = ix.saturating_add(pitch << 2);
+                if mx < left_clip_w {
+                    let _ = draw_formatted_u32_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        mx,
+                        r3_y,
+                        spec.worst_ms_x10,
+                        true,
+                        b"ms",
+                        scale,
+                        tracking_px,
+                        value_color,
+                    );
+                }
+            }
+            if rx < clip_w {
+                let _ = draw_labeled_u32_token_5x7(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    rx,
+                    r3_y,
+                    b"FLT:",
+                    spec.total_faults,
+                    scale,
+                    tracking_px,
+                    label_color,
+                    value_color,
+                );
+            }
+        }
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47451,5 +47993,653 @@ mod tests {
             0
         );
         assert_eq!(dst, snap);
+    }
+
+    #[test]
+    fn uyvy_to_rgb565_be_2x_4x_and_executive_summary_card_match_oracles_and_edges() {
+        let swap_lanes = |w: u32| -> u32 {
+            let lo = ((w & 0xFFFF) as u16).swap_bytes() as u32;
+            let hi = ((w >> 16) as u16).swap_bytes() as u32;
+            lo | (hi << 16)
+        };
+
+        // 1. uyvy_to_rgb565_be_2x_band vs uyvy_to_rgb565_le_2x_band + swap_bytes + SMP splits.
+        let cases_2x: &[(usize, usize, usize, usize)] = &[
+            (1280, 720, 640, 320), // 640x360 tight
+            (1280, 720, 653, 331), // 640x360 padded
+            (640, 480, 324, 165),  // 320x240
+            (4, 3, 3, 2),          // 2x1 odd src_height
+        ];
+        for &(sw, sh, src_stride, dst_stride) in cases_2x {
+            let dw = sw >> 1;
+            let dh = sh >> 1;
+            let dst_words = dw >> 1;
+            let src_words = sw >> 1;
+            let mut src_u32 = vec![0x8000_8000u32; sh * src_stride];
+            for y in 0..sh {
+                for wx in 0..src_words {
+                    let u = ((wx * 29 + y * 13) & 0xFF) as u32;
+                    let y0 = ((wx * 11 + y * 7) & 0xFF) as u32;
+                    let v = ((wx * 31 + y * 17) & 0xFF) as u32;
+                    let y1 = ((wx * 23 + y * 19) & 0xFF) as u32;
+                    src_u32[y * src_stride + wx] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+                }
+            }
+
+            let mut le_ref = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            assert_eq!(
+                uyvy_to_rgb565_le_2x_band(
+                    &src_u32,
+                    src_stride,
+                    sw,
+                    sh,
+                    0..dh,
+                    &mut le_ref,
+                    dst_stride
+                ),
+                dh * dst_words
+            );
+            let mut expected = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            for dy in 0..dh {
+                for dx_w in 0..dst_words {
+                    let idx = dy * dst_stride + dx_w;
+                    expected[idx] = swap_lanes(le_ref[idx]);
+                }
+            }
+
+            let mut full = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            assert_eq!(
+                uyvy_to_rgb565_be_2x_band(
+                    &src_u32,
+                    src_stride,
+                    sw,
+                    sh,
+                    0..dh,
+                    &mut full,
+                    dst_stride
+                ),
+                dh * dst_words
+            );
+            assert_eq!(full, expected, "uyvy_to_rgb565_be_2x mismatch on {sw}x{sh}");
+
+            if dh >= 2 {
+                let mid = dh / 2;
+                let mut split = vec![0xDEAD_BEEFu32; dh * dst_stride];
+                assert_eq!(
+                    uyvy_to_rgb565_be_2x_band(
+                        &src_u32,
+                        src_stride,
+                        sw,
+                        sh,
+                        0..mid,
+                        &mut split[..mid * dst_stride],
+                        dst_stride,
+                    ),
+                    mid * dst_words
+                );
+                assert_eq!(
+                    uyvy_to_rgb565_be_2x_band(
+                        &src_u32,
+                        src_stride,
+                        sw,
+                        sh,
+                        mid..dh,
+                        &mut split[mid * dst_stride..],
+                        dst_stride,
+                    ),
+                    (dh - mid) * dst_words
+                );
+                assert_eq!(split, full, "uyvy_to_rgb565_be_2x SMP split mismatch");
+            }
+        }
+
+        // 2. uyvy_to_rgb565_be_4x_band vs uyvy_to_rgb565_le_4x_band + swap_bytes + SMP splits.
+        let cases_4x: &[(usize, usize, usize, usize)] = &[
+            (1280, 720, 640, 160), // 320x180 tight
+            (1280, 720, 653, 171), // 320x180 padded
+            (640, 360, 320, 80),   // 160x90
+            (8, 7, 5, 2),          // 2x1 odd src_height
+        ];
+        for &(sw, sh, src_stride, dst_stride) in cases_4x {
+            let dw = sw >> 2;
+            let dh = sh >> 2;
+            let dst_words = dw >> 1;
+            let src_words = sw >> 1;
+            let mut src_u32 = vec![0x8000_8000u32; sh * src_stride];
+            for y in 0..sh {
+                for wx in 0..src_words {
+                    let u = ((wx * 17 + y * 23) & 0xFF) as u32;
+                    let y0 = ((wx * 19 + y * 5) & 0xFF) as u32;
+                    let v = ((wx * 13 + y * 29) & 0xFF) as u32;
+                    let y1 = ((wx * 7 + y * 31) & 0xFF) as u32;
+                    src_u32[y * src_stride + wx] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+                }
+            }
+
+            let mut le_ref = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            assert_eq!(
+                uyvy_to_rgb565_le_4x_band(
+                    &src_u32,
+                    src_stride,
+                    sw,
+                    sh,
+                    0..dh,
+                    &mut le_ref,
+                    dst_stride
+                ),
+                dh * dst_words
+            );
+            let mut expected = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            for dy in 0..dh {
+                for dx_w in 0..dst_words {
+                    let idx = dy * dst_stride + dx_w;
+                    expected[idx] = swap_lanes(le_ref[idx]);
+                }
+            }
+
+            let mut full = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            assert_eq!(
+                uyvy_to_rgb565_be_4x_band(
+                    &src_u32,
+                    src_stride,
+                    sw,
+                    sh,
+                    0..dh,
+                    &mut full,
+                    dst_stride
+                ),
+                dh * dst_words
+            );
+            assert_eq!(full, expected, "uyvy_to_rgb565_be_4x mismatch on {sw}x{sh}");
+
+            if dh >= 2 {
+                let mid = dh / 2;
+                let mut split = vec![0xDEAD_BEEFu32; dh * dst_stride];
+                assert_eq!(
+                    uyvy_to_rgb565_be_4x_band(
+                        &src_u32,
+                        src_stride,
+                        sw,
+                        sh,
+                        0..mid,
+                        &mut split[..mid * dst_stride],
+                        dst_stride,
+                    ),
+                    mid * dst_words
+                );
+                assert_eq!(
+                    uyvy_to_rgb565_be_4x_band(
+                        &src_u32,
+                        src_stride,
+                        sw,
+                        sh,
+                        mid..dh,
+                        &mut split[mid * dst_stride..],
+                        dst_stride,
+                    ),
+                    (dh - mid) * dst_words
+                );
+                assert_eq!(split, full, "uyvy_to_rgb565_be_4x SMP split mismatch");
+            }
+        }
+
+        // 3. Executive summary card oracle (`std::format!` + existing HUD primitives).
+        #[allow(clippy::too_many_arguments)]
+        fn exec_card_oracle(
+            dst_u32: &mut [u32],
+            dst_stride_px: usize,
+            dst_width_px: usize,
+            dst_height: usize,
+            x: usize,
+            y: usize,
+            rect_w: usize,
+            rect_h: usize,
+            radius: usize,
+            spec: &ExecutiveSummarySpec<'_>,
+            scale: usize,
+            tracking_px: usize,
+            fill_color: u16,
+            alpha5: u8,
+            border_color: u16,
+            label_color: u16,
+            value_color: u16,
+        ) -> usize {
+            let mut written = rgb565_tint_rounded_rect_u32(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                x,
+                y,
+                rect_w,
+                rect_h,
+                radius,
+                fill_color,
+                alpha5,
+            );
+            written += rgb565_draw_rounded_rect_outline_u32(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                x,
+                y,
+                rect_w,
+                rect_h,
+                radius,
+                border_color,
+            );
+            if rect_w <= 2 || rect_h <= 2 || scale == 0 {
+                return written;
+            }
+            let glyph_w_px = 5 * scale;
+            let glyph_h_px = 7 * scale;
+            let pad_x = if rect_w > 14 { 6 } else { 1 };
+            let pad_y = if rect_h > 10 { 4 } else { 1 };
+            let ix = x + pad_x;
+            let iw = rect_w - (pad_x << 1);
+            let iy = y + pad_y;
+            let ih = rect_h - (pad_y << 1);
+            let clip_w = if ix + iw < dst_width_px {
+                ix + iw
+            } else {
+                dst_width_px
+            };
+            let clip_h = if iy + ih < dst_height {
+                iy + ih
+            } else {
+                dst_height
+            };
+            let pitch = glyph_w_px + tracking_px;
+            let row_h = ih / 3;
+            let last_row_h = ih - (row_h << 1);
+            let r1_y = iy + (row_h.saturating_sub(glyph_h_px) >> 1);
+            let r2_y_base = iy + row_h;
+            let r3_y = iy + (row_h << 1) + (last_row_h.saturating_sub(glyph_h_px) >> 1);
+
+            if ix < clip_w && row_h > 0 {
+                let verdict_text: &[u8] = match spec.verdict {
+                    ExecutiveVerdict::Ready => b"READY",
+                    ExecutiveVerdict::Degraded => b"DEGRADED",
+                    ExecutiveVerdict::Blocked => b"BLOCKED",
+                };
+                let score_s = std::format!("{}%", spec.score_pct);
+                let score_w = text_5x7_width_px(score_s.len(), glyph_w_px, tracking_px);
+                let sx = if score_w <= iw {
+                    ix + (iw - score_w)
+                } else {
+                    ix
+                };
+                let pill_gap = if iw > 32 { 6 } else { 2 };
+                let pill_pad = if iw > 24 { 10 } else { 4 };
+                let pill_want_w =
+                    text_5x7_width_px(verdict_text.len(), glyph_w_px, tracking_px) + pill_pad;
+                let pill_want_h = glyph_h_px + if row_h >= glyph_h_px + 6 { 6 } else { 2 };
+                let pill_h = if pill_want_h < row_h {
+                    pill_want_h
+                } else {
+                    row_h
+                };
+                let pill_y = iy + (row_h.saturating_sub(pill_h) >> 1);
+                let pill_right = sx.saturating_sub(pill_gap);
+
+                let title_limit = if pill_right > ix && pill_h > 0 {
+                    let avail_pill = pill_right - ix;
+                    let pw = if pill_want_w < avail_pill {
+                        pill_want_w
+                    } else {
+                        avail_pill
+                    };
+                    let px = pill_right - pw;
+                    if px < clip_w && pill_y < clip_h && pw > 0 {
+                        written += rgb565_draw_hud_pill_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            px,
+                            pill_y,
+                            pw,
+                            pill_h,
+                            pill_h >> 1,
+                            spec.verdict_pill_color,
+                            28,
+                            spec.verdict_pill_color,
+                            verdict_text,
+                            scale,
+                            tracking_px,
+                            spec.verdict_text_color,
+                        );
+                    }
+                    px.saturating_sub(pill_gap)
+                } else {
+                    sx.saturating_sub(tracking_px)
+                };
+
+                if !spec.title.is_empty() && r1_y < clip_h {
+                    let title_clip_w = if title_limit < clip_w {
+                        title_limit
+                    } else {
+                        clip_w
+                    };
+                    if ix < title_clip_w {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            title_clip_w,
+                            clip_h,
+                            ix,
+                            r1_y,
+                            spec.title,
+                            scale,
+                            tracking_px,
+                            label_color,
+                            None,
+                        );
+                    }
+                }
+                if sx < clip_w && r1_y < clip_h {
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        sx,
+                        r1_y,
+                        score_s.as_bytes(),
+                        scale,
+                        tracking_px,
+                        value_color,
+                        None,
+                    );
+                }
+            }
+
+            if row_h > 0 && r2_y_base < clip_h {
+                let names: [&[u8]; 4] = [b"VIS", b"MED", b"RUN", b"PLT"];
+                let chip_gap = if iw > 32 { 6 } else { 2 };
+                let total_gaps = chip_gap * 3;
+                if iw > total_gaps {
+                    let usable = iw - total_gaps;
+                    let base_cw = usable >> 2;
+                    let rem_cw = usable & 3;
+                    let chip_want_h = glyph_h_px + if row_h >= glyph_h_px + 6 { 6 } else { 2 };
+                    let chip_h = if chip_want_h < row_h {
+                        chip_want_h
+                    } else {
+                        row_h
+                    };
+                    let chip_y = r2_y_base + (row_h.saturating_sub(chip_h) >> 1);
+                    let mut cx = ix;
+                    for (di, name) in names.iter().enumerate() {
+                        let cw_i = base_cw + usize::from(di < rem_cw);
+                        if cw_i > 0 && chip_h > 0 && cx < clip_w && chip_y < clip_h {
+                            written += rgb565_draw_hud_pill_u32(
+                                dst_u32,
+                                dst_stride_px,
+                                clip_w,
+                                clip_h,
+                                cx,
+                                chip_y,
+                                cw_i,
+                                chip_h,
+                                chip_h >> 1,
+                                spec.domain_colors[di],
+                                26,
+                                spec.domain_colors[di],
+                                name,
+                                scale,
+                                tracking_px,
+                                spec.domain_text_color,
+                            );
+                        }
+                        cx += cw_i + chip_gap;
+                    }
+                }
+            }
+
+            if ix < clip_w && r3_y < clip_h && last_row_h > 0 {
+                let flt_val = std::format!("{}", spec.total_faults);
+                let right_w = text_5x7_width_px(4 + flt_val.len(), glyph_w_px, tracking_px);
+                let rx = if right_w <= iw {
+                    ix + (iw - right_w)
+                } else {
+                    ix
+                };
+                let left_limit = if rx >= ix + tracking_px {
+                    rx - tracking_px
+                } else {
+                    rx
+                };
+                let left_clip_w = if left_limit < clip_w {
+                    left_limit
+                } else {
+                    clip_w
+                };
+                if ix < left_clip_w {
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        ix,
+                        r3_y,
+                        b"MAX:",
+                        scale,
+                        tracking_px,
+                        label_color,
+                        None,
+                    );
+                    let mx = ix + pitch * 4;
+                    if mx < left_clip_w {
+                        let ms_s =
+                            std::format!("{}.{}ms", spec.worst_ms_x10 / 10, spec.worst_ms_x10 % 10);
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            left_clip_w,
+                            clip_h,
+                            mx,
+                            r3_y,
+                            ms_s.as_bytes(),
+                            scale,
+                            tracking_px,
+                            value_color,
+                            None,
+                        );
+                    }
+                }
+                if rx < clip_w {
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        rx,
+                        r3_y,
+                        b"FLT:",
+                        scale,
+                        tracking_px,
+                        label_color,
+                        None,
+                    );
+                    let fx = rx + pitch * 4;
+                    if fx < clip_w {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            fx,
+                            r3_y,
+                            flt_val.as_bytes(),
+                            scale,
+                            tracking_px,
+                            value_color,
+                            None,
+                        );
+                    }
+                }
+            }
+            written
+        }
+
+        let exec_cases = [
+            (
+                360usize,
+                361usize,
+                100usize,
+                11usize,
+                9usize,
+                320usize,
+                68usize,
+                8usize,
+                1usize,
+                1usize,
+                ExecutiveSummarySpec {
+                    title: b"NODE HEALTH",
+                    verdict: ExecutiveVerdict::Ready,
+                    verdict_pill_color: 0x07E0,
+                    verdict_text_color: 0x0000,
+                    score_pct: 98,
+                    domain_colors: [0x07E0, 0x07E0, 0x07E0, 0x07FF],
+                    domain_text_color: 0x0000,
+                    worst_ms_x10: 247,
+                    total_faults: 0,
+                },
+            ),
+            (
+                520,
+                520,
+                140,
+                16,
+                12,
+                480,
+                104,
+                10,
+                2,
+                2,
+                ExecutiveSummarySpec {
+                    title: b"EXEC",
+                    verdict: ExecutiveVerdict::Degraded,
+                    verdict_pill_color: 0xFFE0,
+                    verdict_text_color: 0x0000,
+                    score_pct: 74,
+                    domain_colors: [0x07E0, 0xFFE0, 0x07E0, 0xFD20],
+                    domain_text_color: 0x0000,
+                    worst_ms_x10: 418,
+                    total_faults: 3,
+                },
+            ),
+            (
+                260,
+                263,
+                80,
+                140,
+                35,
+                240,
+                68,
+                6,
+                1,
+                1,
+                ExecutiveSummarySpec {
+                    title: b"",
+                    verdict: ExecutiveVerdict::Blocked,
+                    verdict_pill_color: 0xF800,
+                    verdict_text_color: 0xFFFF,
+                    score_pct: u32::MAX,
+                    domain_colors: [0xF800, 0xF800, 0xFFE0, 0xF800],
+                    domain_text_color: 0xFFFF,
+                    worst_ms_x10: u32::MAX,
+                    total_faults: u32::MAX,
+                },
+            ),
+            (
+                200,
+                200,
+                80,
+                10,
+                10,
+                150,
+                56,
+                6,
+                0,
+                1,
+                ExecutiveSummarySpec {
+                    title: b"OFF",
+                    verdict: ExecutiveVerdict::Ready,
+                    verdict_pill_color: 0x07E0,
+                    verdict_text_color: 0x0000,
+                    score_pct: 100,
+                    domain_colors: [0x07E0; 4],
+                    domain_text_color: 0x0000,
+                    worst_ms_x10: 10,
+                    total_faults: 0,
+                },
+            ),
+        ];
+
+        for &(w, stride, h, x, y, rw, rh, rad, scale, trk, ref spec) in &exec_cases {
+            let words = (stride * h).div_ceil(2) + 2;
+            let mut got = vec![0x18E3_3186u32; words];
+            let mut exp = got.clone();
+            let g_px = rgb565_draw_executive_summary_card_u32(
+                &mut got, stride, w, h, x, y, rw, rh, rad, spec, scale, trk, 0x0841, 24, 0x4A69,
+                0xAD55, 0xFFFF,
+            );
+            let e_px = exec_card_oracle(
+                &mut exp, stride, w, h, x, y, rw, rh, rad, spec, scale, trk, 0x0841, 24, 0x4A69,
+                0xAD55, 0xFFFF,
+            );
+            assert_eq!(
+                g_px, e_px,
+                "exec summary card written mismatch for {rw}x{rh}"
+            );
+            assert_eq!(got, exp, "exec summary card pixel mismatch for {rw}x{rh}");
+        }
+
+        // 4. Invalid args & truncated buffers return 0 untouched.
+        let src = vec![0u32; 4 * 4];
+        let mut guard = vec![0xCAFE_BABEu32; 64];
+        let snap = guard.clone();
+        assert_eq!(
+            uyvy_to_rgb565_be_2x_band(&src, 2, 2, 4, 0..1, &mut guard, 1),
+            0
+        );
+        assert_eq!(
+            uyvy_to_rgb565_be_2x_band(&src, 2, 4, 1, 0..1, &mut guard, 1),
+            0
+        );
+        assert_eq!(
+            uyvy_to_rgb565_be_4x_band(&src, 4, 6, 4, 0..1, &mut guard, 1),
+            0
+        );
+        assert_eq!(
+            uyvy_to_rgb565_be_4x_band(&src, 4, 8, 3, 0..1, &mut guard, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_executive_summary_card_u32(
+                &mut guard[..4],
+                128,
+                128,
+                64,
+                0,
+                0,
+                100,
+                50,
+                6,
+                &exec_cases[0].10,
+                1,
+                1,
+                0x0841,
+                24,
+                0x4A69,
+                0xAD55,
+                0xFFFF,
+            ),
+            0
+        );
+        assert_eq!(guard, snap);
     }
 }
