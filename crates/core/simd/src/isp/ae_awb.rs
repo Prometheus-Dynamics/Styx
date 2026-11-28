@@ -20684,6 +20684,694 @@ pub fn rgb565_draw_hud_pill_u32(
     written
 }
 
+#[inline(always)]
+fn text_5x7_width_px(char_count: usize, glyph_w_px: usize, tracking_px: usize) -> usize {
+    if char_count == 0 {
+        return 0;
+    }
+    char_count
+        .saturating_mul(glyph_w_px)
+        .saturating_add((char_count - 1).saturating_mul(tracking_px))
+}
+
+/// Encodes an unsigned 32-bit integer into up to 10 packed 4-bit BCD digits across `(lo, hi)`
+/// with exact digit count `1..=10` (pure 32-bit integer math in registers, zero stack byte
+/// stores, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[inline(always)]
+fn encode_u32_bcd(mut v: u32) -> (u32, u32, usize) {
+    let mut lo = 0u32;
+    let mut hi = 0u32;
+    let mut n = 0usize;
+    loop {
+        let q = v / 10;
+        let r = v - q * 10;
+        if n < 5 {
+            lo |= r << (n << 2);
+        } else {
+            hi |= r << ((n - 5) << 2);
+        }
+        n += 1;
+        v = q;
+        if v == 0 {
+            break;
+        }
+    }
+    (lo, hi, n)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bcd_5x7_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    clip_w: usize,
+    clip_h: usize,
+    mut cur_x: usize,
+    y: usize,
+    lo: u32,
+    hi: u32,
+    n_digits: usize,
+    scale: usize,
+    tracking_px: usize,
+    color: u16,
+) -> usize {
+    let glyph_w_px = 5 * scale;
+    let mut i = n_digits;
+    while i > 0 {
+        i -= 1;
+        if cur_x >= clip_w {
+            return cur_x;
+        }
+        let d = if i >= 5 {
+            ((hi >> ((i - 5) << 2)) & 0xF) as usize
+        } else {
+            ((lo >> (i << 2)) & 0xF) as usize
+        };
+        let rows = &FONT_5X7_ASCII[(b'0' - 0x20) as usize + d];
+        let _ = rgb565_draw_glyph_1bpp_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            cur_x,
+            y,
+            rows,
+            5,
+            7,
+            scale,
+            color,
+            None,
+        );
+        cur_x = cur_x.saturating_add(glyph_w_px);
+        if i > 0 {
+            cur_x = cur_x.saturating_add(tracking_px);
+        }
+    }
+    cur_x
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_formatted_u32_5x7_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    clip_w: usize,
+    clip_h: usize,
+    mut cur_x: usize,
+    y: usize,
+    value: u32,
+    tenths: bool,
+    unit: &[u8],
+    scale: usize,
+    tracking_px: usize,
+    color: u16,
+) -> usize {
+    let glyph_w_px = 5 * scale;
+    if tenths {
+        let whole = value / 10;
+        let frac = (value - whole * 10) as usize;
+        let (lo, hi, n) = encode_u32_bcd(whole);
+        cur_x = draw_bcd_5x7_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            cur_x,
+            y,
+            lo,
+            hi,
+            n,
+            scale,
+            tracking_px,
+            color,
+        );
+        cur_x = cur_x.saturating_add(tracking_px);
+        if cur_x < clip_w {
+            let dot = &FONT_5X7_ASCII[(b'.' - 0x20) as usize];
+            let _ = rgb565_draw_glyph_1bpp_u32(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cur_x,
+                y,
+                dot,
+                5,
+                7,
+                scale,
+                color,
+                None,
+            );
+        }
+        cur_x = cur_x.saturating_add(glyph_w_px).saturating_add(tracking_px);
+        if cur_x < clip_w {
+            let f_rows = &FONT_5X7_ASCII[(b'0' - 0x20) as usize + frac];
+            let _ = rgb565_draw_glyph_1bpp_u32(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cur_x,
+                y,
+                f_rows,
+                5,
+                7,
+                scale,
+                color,
+                None,
+            );
+        }
+        cur_x = cur_x.saturating_add(glyph_w_px);
+    } else {
+        let (lo, hi, n) = encode_u32_bcd(value);
+        cur_x = draw_bcd_5x7_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            cur_x,
+            y,
+            lo,
+            hi,
+            n,
+            scale,
+            tracking_px,
+            color,
+        );
+    }
+    if !unit.is_empty() {
+        cur_x = cur_x.saturating_add(tracking_px);
+        if cur_x < clip_w {
+            let _ = rgb565_draw_ascii_5x7_u32(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cur_x,
+                y,
+                unit,
+                scale,
+                tracking_px,
+                color,
+                None,
+            );
+        }
+        cur_x = cur_x.saturating_add(text_5x7_width_px(unit.len(), glyph_w_px, tracking_px));
+    }
+    cur_x
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) zero-`core::fmt` HUD key-value metric row
+/// renderer inside `(x, y, rect_w, rect_h)`, returning `(label_drawn_w, value_drawn_w)`.
+///
+/// Optionally fills the row rect with `bg_color` via 4x-unrolled `sw` spans (`Some(bg)`) or draws
+/// transparently over an existing surface (`None`). Formats `value` with pure 32-bit register BCD
+/// math as either an unsigned integer (`tenths = false`, e.g. `0..=4294967295`) or fixed-point
+/// tenths (`tenths = true`, e.g. `0.0..=429496729.5`) followed by `unit`, right-aligned inside
+/// `rect_w`, while `label` is left-aligned and clipped strictly before the numeric value so the
+/// right-hand readout never collides. Cleanly clips to `(dst_width_px, dst_height)` and returns
+/// `(0, 0)` without writing on empty, zero-scale, out-of-bounds, or truncated buffers (zero heap,
+/// zero floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_metric_row_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    label: &[u8],
+    value: u32,
+    tenths: bool,
+    unit: &[u8],
+    scale: usize,
+    tracking_px: usize,
+    label_color: u16,
+    value_color: u16,
+    bg_color: Option<u16>,
+) -> (usize, usize) {
+    if scale == 0
+        || dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return (0, 0);
+    }
+
+    let Some(glyph_w_px) = 5usize.checked_mul(scale) else {
+        return (0, 0);
+    };
+    let Some(glyph_h_px) = 7usize.checked_mul(scale) else {
+        return (0, 0);
+    };
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return (0, 0);
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return (0, 0);
+    };
+    if dst_u32.len() < req_words {
+        return (0, 0);
+    }
+
+    if let Some(bg) = bg_color {
+        let _ = fill_rect_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            y,
+            rect_w,
+            rect_h,
+            bg,
+        );
+    }
+
+    let row_r = x.saturating_add(rect_w);
+    let row_b = y.saturating_add(rect_h);
+    let clip_w = if row_r < dst_width_px {
+        row_r
+    } else {
+        dst_width_px
+    };
+    let clip_h = if row_b < dst_height {
+        row_b
+    } else {
+        dst_height
+    };
+    let ty = if glyph_h_px <= rect_h {
+        y.saturating_add((rect_h - glyph_h_px) >> 1)
+    } else {
+        y
+    };
+    if ty >= clip_h {
+        return (0, 0);
+    }
+
+    let val_digits = if tenths {
+        let (_, _, wn) = encode_u32_bcd(value / 10);
+        wn + 2
+    } else {
+        let (_, _, n) = encode_u32_bcd(value);
+        n
+    };
+    let val_chars = val_digits.saturating_add(unit.len());
+    let val_w = text_5x7_width_px(val_chars, glyph_w_px, tracking_px);
+    let vx = if val_w <= rect_w {
+        x.saturating_add(rect_w - val_w)
+    } else {
+        x
+    };
+
+    let mut label_drawn_w = 0usize;
+    if !label.is_empty() {
+        let label_limit = if vx >= x.saturating_add(tracking_px) {
+            vx - tracking_px
+        } else {
+            vx
+        };
+        let label_clip_w = if label_limit < clip_w {
+            label_limit
+        } else {
+            clip_w
+        };
+        if x < label_clip_w {
+            let (lw, _) = rgb565_draw_ascii_5x7_u32(
+                dst_u32,
+                dst_stride_px,
+                label_clip_w,
+                clip_h,
+                x,
+                ty,
+                label,
+                scale,
+                tracking_px,
+                label_color,
+                None,
+            );
+            label_drawn_w = lw;
+        }
+    }
+
+    let mut value_drawn_w = 0usize;
+    if vx < clip_w {
+        let _ = draw_formatted_u32_5x7_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            vx,
+            ty,
+            value,
+            tenths,
+            unit,
+            scale,
+            tracking_px,
+            value_color,
+        );
+        let avail_val_w = clip_w - vx;
+        value_drawn_w = if val_w < avail_val_w {
+            val_w
+        } else {
+            avail_val_w
+        };
+    }
+
+    (label_drawn_w, value_drawn_w)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-call translucent glass latency/FPS
+/// telemetry speed badge composing [`rgb565_tint_rounded_rect_u32`] +
+/// [`rgb565_draw_rounded_rect_outline_u32`] + zero-`core::fmt` [`rgb565_draw_ascii_5x7_u32`]
+/// rows, returning the pixel count written by the glass body and rounded border (`0` when
+/// invalid, out-of-bounds, or truncated).
+///
+/// Renders a 2-row telemetry layout strictly inside the 1-px rounded border whenever interior
+/// height fits two text rows (`>= 2 * 7 * scale + 2`), or a compact 1-row `label` + `fps_x10`
+/// layout on shorter badges:
+/// - Row 1: left-aligned `label` (`label_color`) and right-aligned `fps_x10` tenths + `" FPS"`
+///   (`value_color`).
+/// - Row 2: left-aligned `"D:<det_us>us L:<loop_max_us>us"` (`label_color`) and right-aligned
+///   `"T:<tag_count>"` (`value_color`).
+///
+/// Cleanly clips all geometry and text to `(dst_width_px, dst_height)` and the badge interior
+/// (zero heap, zero floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_latency_badge_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    label: &[u8],
+    fps_x10: u32,
+    det_us: u32,
+    loop_max_us: u32,
+    tag_count: u32,
+    scale: usize,
+    tracking_px: usize,
+    fill_color: u16,
+    alpha5: u8,
+    border_color: u16,
+    label_color: u16,
+    value_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut written = rgb565_tint_rounded_rect_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        fill_color,
+        alpha5,
+    );
+    written += rgb565_draw_rounded_rect_outline_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        border_color,
+    );
+
+    let glyph_dims = if rect_w > 2 && rect_h > 2 && scale != 0 {
+        5usize.checked_mul(scale).zip(7usize.checked_mul(scale))
+    } else {
+        None
+    };
+    if let Some((glyph_w_px, glyph_h_px)) = glyph_dims {
+        let pad_x = if rect_w > 8 { 4 } else { 1 };
+        let ix = x.saturating_add(pad_x);
+        let iw = rect_w - (pad_x << 1);
+        let iy = y.saturating_add(1);
+        let ih = rect_h - 2;
+        let inner_r = ix.saturating_add(iw);
+        let inner_b = iy.saturating_add(ih);
+        let clip_w = if inner_r < dst_width_px {
+            inner_r
+        } else {
+            dst_width_px
+        };
+        let clip_h = if inner_b < dst_height {
+            inner_b
+        } else {
+            dst_height
+        };
+
+        let two_row_need = glyph_h_px.saturating_mul(2).saturating_add(2);
+        if ih < two_row_need {
+            // Compact 1-row mode: centered `label` + `fps_x10 FPS`.
+            if ix < clip_w && iy < clip_h {
+                let _ = rgb565_draw_metric_row_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    ix,
+                    iy,
+                    iw,
+                    ih,
+                    label,
+                    fps_x10,
+                    true,
+                    b" FPS",
+                    scale,
+                    tracking_px,
+                    label_color,
+                    value_color,
+                    None,
+                );
+            }
+        } else {
+            let top_h = ih >> 1;
+            let bot_h = ih - top_h;
+            let r2_y_base = iy.saturating_add(top_h);
+
+            // Row 1: left-aligned `label`, right-aligned `<fps_x10> FPS`.
+            if ix < clip_w && iy < clip_h {
+                let _ = rgb565_draw_metric_row_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    ix,
+                    iy,
+                    iw,
+                    top_h,
+                    label,
+                    fps_x10,
+                    true,
+                    b" FPS",
+                    scale,
+                    tracking_px,
+                    label_color,
+                    value_color,
+                    None,
+                );
+            }
+
+            // Row 2: left-aligned `D:<det_us>us L:<loop_max_us>us`, right-aligned `T:<tag_count>`.
+            let r2_y = if glyph_h_px <= bot_h {
+                r2_y_base.saturating_add((bot_h - glyph_h_px) >> 1)
+            } else {
+                r2_y_base
+            };
+            if ix < clip_w && r2_y < clip_h {
+                let (tag_lo, tag_hi, tag_n) = encode_u32_bcd(tag_count);
+                let right_chars = 2usize.saturating_add(tag_n);
+                let right_w = text_5x7_width_px(right_chars, glyph_w_px, tracking_px);
+                let rx = if right_w <= iw {
+                    ix.saturating_add(iw - right_w)
+                } else {
+                    ix
+                };
+
+                // Draw left timing readout clipped strictly before `T:<tag_count>`.
+                let left_limit = if rx >= ix.saturating_add(tracking_px) {
+                    rx - tracking_px
+                } else {
+                    rx
+                };
+                let left_clip_w = if left_limit < clip_w {
+                    left_limit
+                } else {
+                    clip_w
+                };
+                if ix < left_clip_w {
+                    let pitch = glyph_w_px.saturating_add(tracking_px);
+                    let mut cx = ix;
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        cx,
+                        r2_y,
+                        b"D:",
+                        scale,
+                        tracking_px,
+                        label_color,
+                        None,
+                    );
+                    cx = cx.saturating_add(pitch.saturating_mul(2));
+                    let (det_lo, det_hi, det_n) = encode_u32_bcd(det_us);
+                    cx = draw_bcd_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        cx,
+                        r2_y,
+                        det_lo,
+                        det_hi,
+                        det_n,
+                        scale,
+                        tracking_px,
+                        label_color,
+                    );
+                    cx = cx.saturating_add(tracking_px);
+                    if cx < left_clip_w {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            left_clip_w,
+                            clip_h,
+                            cx,
+                            r2_y,
+                            b"us L:",
+                            scale,
+                            tracking_px,
+                            label_color,
+                            None,
+                        );
+                    }
+                    cx = cx.saturating_add(pitch.saturating_mul(5));
+                    let (lp_lo, lp_hi, lp_n) = encode_u32_bcd(loop_max_us);
+                    cx = draw_bcd_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        cx,
+                        r2_y,
+                        lp_lo,
+                        lp_hi,
+                        lp_n,
+                        scale,
+                        tracking_px,
+                        label_color,
+                    );
+                    cx = cx.saturating_add(tracking_px);
+                    if cx < left_clip_w {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            left_clip_w,
+                            clip_h,
+                            cx,
+                            r2_y,
+                            b"us",
+                            scale,
+                            tracking_px,
+                            label_color,
+                            None,
+                        );
+                    }
+                }
+
+                // Draw right-aligned `T:<tag_count>`.
+                if rx < clip_w {
+                    let pitch = glyph_w_px.saturating_add(tracking_px);
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        rx,
+                        r2_y,
+                        b"T:",
+                        scale,
+                        tracking_px,
+                        value_color,
+                        None,
+                    );
+                    let tx_digits = rx.saturating_add(pitch.saturating_mul(2));
+                    let _ = draw_bcd_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        tx_digits,
+                        r2_y,
+                        tag_lo,
+                        tag_hi,
+                        tag_n,
+                        scale,
+                        tracking_px,
+                        value_color,
+                    );
+                }
+            }
+        }
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36883,6 +37571,413 @@ mod tests {
                 1,
                 1,
                 text_c,
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_metric_row_and_latency_badge_u32_match_oracles_and_edges() {
+        // 0. Pure-32-bit BCD encoder exact parity against std::format! across all digit widths.
+        for &v in &[
+            0u32,
+            1,
+            9,
+            10,
+            99,
+            100,
+            999,
+            1_000,
+            99_999,
+            100_000,
+            123_456_789,
+            999_999_999,
+            1_000_000_000,
+            u32::MAX - 1,
+            u32::MAX,
+        ] {
+            let (lo, hi, n) = encode_u32_bcd(v);
+            let mut decoded = std::string::String::new();
+            for i in (0..n).rev() {
+                let d = if i >= 5 {
+                    (hi >> ((i - 5) << 2)) & 0xF
+                } else {
+                    (lo >> (i << 2)) & 0xF
+                };
+                decoded.push((b'0' + d as u8) as char);
+            }
+            assert_eq!(decoded, std::format!("{v}"), "BCD mismatch for v={v}");
+        }
+
+        // 1. rgb565_draw_metric_row_u32 bit-exact parity against std::format! +
+        //    rgb565_draw_ascii_5x7_u32 oracle across edge values (0, 9, 10, 999, u32::MAX),
+        //    tenths/unsigned, narrow collision clips, opaque/transparent bg, and odd strides.
+        let lbl_c = 0xCE59u16;
+        let val_c = 0x07E0u16;
+        let bg_c = 0x1082u16;
+
+        type RowCfg<'a> = (
+            usize,
+            usize,
+            usize,
+            usize,
+            &'a [u8],
+            u32,
+            bool,
+            &'a [u8],
+            usize,
+            usize,
+            Option<u16>,
+        );
+        let row_cases: [RowCfg<'_>; 12] = [
+            (2, 2, 120, 12, b"FPS", 0, true, b"Hz", 1, 1, Some(bg_c)),
+            (3, 3, 120, 12, b"LAT", 9, true, b"ms", 1, 1, None),
+            (2, 4, 120, 12, b"EXP", 10, true, b"ms", 1, 1, Some(bg_c)),
+            (5, 2, 120, 14, b"DET", 999, false, b"us", 1, 2, None),
+            (
+                2,
+                2,
+                136,
+                12,
+                b"MAX",
+                u32::MAX,
+                false,
+                b"",
+                1,
+                1,
+                Some(bg_c),
+            ),
+            (2, 2, 136, 12, b"MAX", u32::MAX, true, b"", 1, 1, None),
+            // Empty label and empty unit
+            (4, 3, 80, 10, b"", 0, false, b"", 1, 0, Some(bg_c)),
+            // Long colliding label must truncate strictly before right-aligned value
+            (
+                2,
+                2,
+                64,
+                12,
+                b"VERY LONG LABEL NAME",
+                999,
+                true,
+                b"ms",
+                1,
+                1,
+                Some(bg_c),
+            ),
+            // Narrow row clips value itself (label gets 0 px)
+            (2, 2, 24, 10, b"LBL", u32::MAX, true, b"ms", 1, 1, None),
+            // Scale = 2
+            (3, 2, 140, 20, b"TAG", 10, false, b"", 2, 2, Some(bg_c)),
+            // Zero tracking
+            (1, 1, 110, 11, b"GAIN", 999, true, b"x", 1, 0, None),
+            // Clipped at right & bottom edges of frame
+            (
+                118,
+                22,
+                60,
+                14,
+                b"CLIP",
+                600,
+                true,
+                b" FPS",
+                1,
+                1,
+                Some(bg_c),
+            ),
+        ];
+
+        for &(w, h, stride) in &[(148usize, 28usize, 148usize), (148, 28, 149)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x25A1_8C3Du32.wrapping_add((i as u32).wrapping_mul(0x0105_0007)))
+                .collect();
+
+            for &(rx, ry, rw, rh, label, val, tenths, unit, scale, tr, bg_opt) in &row_cases {
+                let mut got = base.clone();
+                let dims = rgb565_draw_metric_row_u32(
+                    &mut got, stride, w, h, rx, ry, rw, rh, label, val, tenths, unit, scale, tr,
+                    lbl_c, val_c, bg_opt,
+                );
+
+                // Reference oracle via std::format! + rgb565_draw_ascii_5x7_u32.
+                let mut want = base.clone();
+                if let Some(bg) = bg_opt {
+                    let _ = rgb565_fill_rect_u32(&mut want, stride, w, h, rx, ry, rw, rh, bg);
+                }
+                let unit_str = core::str::from_utf8(unit).unwrap();
+                let formatted = if tenths {
+                    std::format!("{}.{}{unit_str}", val / 10, val % 10)
+                } else {
+                    std::format!("{val}{unit_str}")
+                };
+                let fbytes = formatted.as_bytes();
+                let gw = 5 * scale;
+                let gh = 7 * scale;
+                let clip_w = if rx + rw < w { rx + rw } else { w };
+                let clip_h = if ry + rh < h { ry + rh } else { h };
+                let ty = if gh <= rh { ry + ((rh - gh) >> 1) } else { ry };
+                let val_w = fbytes.len() * gw + (fbytes.len() - 1) * tr;
+                let vx = if val_w <= rw { rx + rw - val_w } else { rx };
+
+                let mut exp_lw = 0usize;
+                if !label.is_empty() && ty < clip_h {
+                    let lim = if vx >= rx + tr { vx - tr } else { vx };
+                    let lcw = if lim < clip_w { lim } else { clip_w };
+                    if rx < lcw {
+                        let (lw, _) = rgb565_draw_ascii_5x7_u32(
+                            &mut want, stride, lcw, clip_h, rx, ty, label, scale, tr, lbl_c, None,
+                        );
+                        exp_lw = lw;
+                    }
+                }
+                let mut exp_vw = 0usize;
+                if vx < clip_w && ty < clip_h {
+                    let (vw, _) = rgb565_draw_ascii_5x7_u32(
+                        &mut want, stride, clip_w, clip_h, vx, ty, fbytes, scale, tr, val_c, None,
+                    );
+                    exp_vw = vw;
+                }
+
+                assert_eq!(
+                    got, want,
+                    "metric row parity ({rx},{ry}) {rw}x{rh} v={val} t={tenths} s={scale} stride={stride}"
+                );
+                assert_eq!(
+                    dims,
+                    (exp_lw, exp_vw),
+                    "metric row dims ({rx},{ry}) {rw}x{rh} v={val} t={tenths} s={scale} stride={stride}"
+                );
+            }
+        }
+
+        // 2. rgb565_draw_latency_badge_u32 bit-exact parity against std::format! +
+        //    tint_rounded_rect + draw_rounded_rect_outline + draw_ascii_5x7 oracle across
+        //    2-row, compact 1-row, edge values (0, 9, 10, 999, u32::MAX), border clipping,
+        //    scale=0, and odd strides.
+        let fill_c = 0x0841u16;
+        let border_c = 0x07E0u16;
+        type BadgeCfg<'a> = (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            &'a [u8],
+            u32,
+            u32,
+            u32,
+            u32,
+            usize,
+            usize,
+            u8,
+        );
+        let badge_cases: [BadgeCfg<'_>; 9] = [
+            // Standard 2-row telemetry badge
+            (4, 4, 180, 28, 6, b"CAM0", 600, 4_200, 8_100, 12, 1, 1, 20),
+            // Zero edge values
+            (3, 3, 160, 24, 5, b"IDLE", 0, 0, 0, 0, 1, 1, 16),
+            // Single-digit & threshold edge values (9, 10, 999)
+            (5, 2, 170, 26, 6, b"PIPE", 9, 10, 999, 9, 1, 1, 24),
+            // Extreme u32::MAX values (overflows interior width -> strictly clipped inside border)
+            (
+                2,
+                2,
+                160,
+                28,
+                6,
+                b"STRESS",
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                u32::MAX,
+                1,
+                1,
+                20,
+            ),
+            // Compact 1-row mode (too short for 2 rows)
+            (4, 4, 140, 14, 4, b"FAST", 1200, 800, 1_200, 4, 1, 1, 20),
+            // Scale = 2 two-row badge
+            (2, 2, 192, 42, 8, b"TAG", 300, 999, 1_500, 3, 2, 1, 18),
+            // Empty label & zero tracking
+            (6, 4, 150, 24, 5, b"", 599, 10, 999, 10, 1, 0, 31),
+            // scale == 0 (glass pill + outline only, no text)
+            (4, 4, 80, 20, 6, b"SKIP", 600, 100, 200, 1, 0, 1, 20),
+            // Right + bottom frame clipping
+            (150, 26, 120, 30, 6, b"EDGE", 299, 500, 999, 2, 1, 1, 22),
+        ];
+
+        for &(w, h, stride) in &[(200usize, 48usize, 200usize), (200, 48, 201)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x714E_3B92u32.wrapping_add((i as u32).wrapping_mul(0x0301_0009)))
+                .collect();
+
+            for &(bx, by, bw, bh, rad, label, fps10, det, lmax, tags, scale, tr, alpha5) in
+                &badge_cases
+            {
+                let mut got = base.clone();
+                let drawn = rgb565_draw_latency_badge_u32(
+                    &mut got, stride, w, h, bx, by, bw, bh, rad, label, fps10, det, lmax, tags,
+                    scale, tr, fill_c, alpha5, border_c, lbl_c, val_c,
+                );
+
+                // Exact reference oracle via std::format! + tint/outline/ascii.
+                let mut want = base.clone();
+                let mut exp = rgb565_tint_rounded_rect_u32(
+                    &mut want, stride, w, h, bx, by, bw, bh, rad, fill_c, alpha5,
+                );
+                exp += rgb565_draw_rounded_rect_outline_u32(
+                    &mut want, stride, w, h, bx, by, bw, bh, rad, border_c,
+                );
+                if bw > 2 && bh > 2 && scale != 0 {
+                    let gw = 5 * scale;
+                    let gh = 7 * scale;
+                    let pad_x = if bw > 8 { 4 } else { 1 };
+                    let ix = bx + pad_x;
+                    let iw = bw - (pad_x << 1);
+                    let iy = by + 1;
+                    let ih = bh - 2;
+                    let clip_w = if ix + iw < w { ix + iw } else { w };
+                    let clip_h = if iy + ih < h { iy + ih } else { h };
+                    let fps_str = std::format!("{}.{} FPS", fps10 / 10, fps10 % 10);
+                    let draw_row1 = |buf: &mut [u32], ry: usize, rh: usize| {
+                        let ty = if gh <= rh { ry + ((rh - gh) >> 1) } else { ry };
+                        if ty >= clip_h || ix >= clip_w {
+                            return;
+                        }
+                        let fb = fps_str.as_bytes();
+                        let fw = fb.len() * gw + (fb.len() - 1) * tr;
+                        let fx = if fw <= iw { ix + iw - fw } else { ix };
+                        if !label.is_empty() {
+                            let lim = if fx >= ix + tr { fx - tr } else { fx };
+                            let lcw = if lim < clip_w { lim } else { clip_w };
+                            if ix < lcw {
+                                let _ = rgb565_draw_ascii_5x7_u32(
+                                    buf, stride, lcw, clip_h, ix, ty, label, scale, tr, lbl_c, None,
+                                );
+                            }
+                        }
+                        if fx < clip_w {
+                            let _ = rgb565_draw_ascii_5x7_u32(
+                                buf, stride, clip_w, clip_h, fx, ty, fb, scale, tr, val_c, None,
+                            );
+                        }
+                    };
+                    if ih < gh * 2 + 2 {
+                        draw_row1(&mut want, iy, ih);
+                    } else {
+                        let top_h = ih >> 1;
+                        let bot_h = ih - top_h;
+                        draw_row1(&mut want, iy, top_h);
+                        let r2_y = if gh <= bot_h {
+                            iy + top_h + ((bot_h - gh) >> 1)
+                        } else {
+                            iy + top_h
+                        };
+                        if ix < clip_w && r2_y < clip_h {
+                            let right_s = std::format!("T:{tags}");
+                            let rb = right_s.as_bytes();
+                            let rw = rb.len() * gw + (rb.len() - 1) * tr;
+                            let rx = if rw <= iw { ix + iw - rw } else { ix };
+                            let left_s = std::format!("D:{det}us L:{lmax}us");
+                            let lb = left_s.as_bytes();
+                            let lim = if rx >= ix + tr { rx - tr } else { rx };
+                            let lcw = if lim < clip_w { lim } else { clip_w };
+                            if ix < lcw {
+                                let _ = rgb565_draw_ascii_5x7_u32(
+                                    &mut want, stride, lcw, clip_h, ix, r2_y, lb, scale, tr, lbl_c,
+                                    None,
+                                );
+                            }
+                            if rx < clip_w {
+                                let _ = rgb565_draw_ascii_5x7_u32(
+                                    &mut want, stride, clip_w, clip_h, rx, r2_y, rb, scale, tr,
+                                    val_c, None,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    got, want,
+                    "latency badge parity ({bx},{by}) {bw}x{bh} fps={fps10} s={scale} stride={stride}"
+                );
+                assert_eq!(drawn, exp);
+            }
+        }
+
+        // 3. Invalid / zero-scale / truncated buffers return (0, 0) / 0 and leave dst untouched.
+        let sentinel = [0x6262_BEEFu32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_draw_metric_row_u32(
+                &mut trunc,
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                b"K",
+                1,
+                false,
+                b"",
+                0,
+                1,
+                lbl_c,
+                val_c,
+                Some(bg_c),
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            rgb565_draw_metric_row_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                b"K",
+                1,
+                false,
+                b"",
+                1,
+                1,
+                lbl_c,
+                val_c,
+                Some(bg_c),
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            rgb565_draw_latency_badge_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                3,
+                b"K",
+                600,
+                100,
+                200,
+                1,
+                1,
+                1,
+                fill_c,
+                20,
+                border_c,
+                lbl_c,
+                val_c,
             ),
             0
         );
