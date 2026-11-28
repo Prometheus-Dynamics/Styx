@@ -11752,6 +11752,330 @@ pub fn r8_blend_ema_u32_band(
     }
 }
 
+#[inline(always)]
+fn overlay_bitplane_word_rgb565(dst_pairs: &mut [u32], word: u32, hl_pair: u32) {
+    let mut m = word;
+    for slot in dst_pairs {
+        if m == 0 {
+            break;
+        }
+        let pair = m & 3;
+        if pair != 0 {
+            if pair == 3 {
+                *slot = hl_pair;
+            } else {
+                // pair == 1 -> 0x0000_FFFF; pair == 2 -> 0xFFFF_0000 (runtime shift -> lw+sw, sh=0)
+                let mask32 = 0x0000_FFFFu32 << ((pair >> 1) << 4);
+                let cur = *slot;
+                *slot = cur ^ ((cur ^ hl_pair) & mask32);
+            }
+        }
+        m >>= 2;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bitplane_overlay_rgb565_band_impl<const BIG_ENDIAN: bool>(
+    dst_rgb565_u32: &mut [u32],
+    dst_stride_u32: usize,
+    bits_u32: &[u32],
+    bits_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    highlight_rgb565: u16,
+    y_range: Range<usize>,
+) {
+    if width_px < 2
+        || (width_px & 1) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let dst_row_words = width_px / 2;
+    let bits_row_words = width_px.div_ceil(32);
+    if dst_stride_u32 < dst_row_words || bits_stride_u32 < bits_row_words {
+        return;
+    }
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    let Some(req_bits) = (y_range.end - 1)
+        .checked_mul(bits_stride_u32)
+        .and_then(|n| n.checked_add(bits_row_words))
+    else {
+        return;
+    };
+    if dst_rgb565_u32.len() < req_dst || bits_u32.len() < req_bits {
+        return;
+    }
+
+    let hl_px = if BIG_ENDIAN {
+        highlight_rgb565.swap_bytes() as u32
+    } else {
+        highlight_rgb565 as u32
+    };
+    let hl_pair = hl_px | (hl_px << 16);
+    let full_bits_words = width_px / 32;
+    let rem_px = width_px & 31;
+    let rem_pairs = rem_px / 2;
+    let tail_bit_mask = if rem_px != 0 { (1u32 << rem_px) - 1 } else { 0 };
+    let y_start = y_range.start;
+
+    for y in y_range {
+        let b_off = y * bits_stride_u32;
+        let brow = &bits_u32[b_off..b_off + bits_row_words];
+        let d_off = (y - y_start) * dst_stride_u32;
+        let drow = &mut dst_rgb565_u32[d_off..d_off + dst_row_words];
+
+        let mut wx = 0usize;
+        while wx < full_bits_words {
+            let w = brow[wx];
+            if w != 0 {
+                let base_dx = wx * 16;
+                if w == 0xFFFF_FFFF {
+                    for slot in &mut drow[base_dx..base_dx + 16] {
+                        *slot = hl_pair;
+                    }
+                } else {
+                    overlay_bitplane_word_rgb565(&mut drow[base_dx..base_dx + 16], w, hl_pair);
+                }
+            }
+            wx += 1;
+        }
+        if rem_px != 0 {
+            let w = brow[full_bits_words] & tail_bit_mask;
+            if w != 0 {
+                let base_dx = full_bits_words * 16;
+                overlay_bitplane_word_rgb565(&mut drow[base_dx..base_dx + rem_pairs], w, hl_pair);
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) in-place 1-bpp bitplane overlay onto a
+/// little-endian `RGB565` viewport band with lock-free N-core `y_range` splits.
+///
+/// Processes 32 pixels per bitplane `u32` word (fast-skipping `word == 0` with zero destination
+/// reads or writes, and filling `word == 0xFFFF_FFFF` with zero destination reads). Pixels whose
+/// bitplane bit is `1` are replaced with `highlight_rgb565` (little-endian halfword layout) via
+/// aligned `u32` loads/stores only. Unused high bits past `width_px` in partial final bitplane
+/// words are masked out.
+///
+/// Operates on band-local rows `0..y_range.len()` of `dst_rgb565_u32` against global rows `y_range`
+/// of `bits_u32`. Requires `width_px` non-zero even, `height >= 1`, and sufficient slice lengths;
+/// returns without modifying `dst_rgb565_u32` on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_overlay_rgb565_le_band(
+    dst_rgb565_u32: &mut [u32],
+    dst_stride_u32: usize,
+    bits_u32: &[u32],
+    bits_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    highlight_rgb565: u16,
+    y_range: Range<usize>,
+) {
+    bitplane_overlay_rgb565_band_impl::<false>(
+        dst_rgb565_u32,
+        dst_stride_u32,
+        bits_u32,
+        bits_stride_u32,
+        width_px,
+        height,
+        highlight_rgb565,
+        y_range,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) in-place 1-bpp bitplane overlay onto a
+/// big-endian `RGB565` viewport band with lock-free N-core `y_range` splits.
+///
+/// Identical to [`bitplane_overlay_rgb565_le_band`] except `highlight_rgb565` is byte-swapped into
+/// big-endian `RGB565` wire order before writing into `dst_rgb565_u32`.
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_overlay_rgb565_be_band(
+    dst_rgb565_u32: &mut [u32],
+    dst_stride_u32: usize,
+    bits_u32: &[u32],
+    bits_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    highlight_rgb565: u16,
+    y_range: Range<usize>,
+) {
+    bitplane_overlay_rgb565_band_impl::<true>(
+        dst_rgb565_u32,
+        dst_stride_u32,
+        bits_u32,
+        bits_stride_u32,
+        width_px,
+        height,
+        highlight_rgb565,
+        y_range,
+    );
+}
+
+#[inline(always)]
+const fn bitplane_word_cnt_and_pos_sum(w: u32) -> (u32, u32) {
+    let c2_hi = (w >> 1) & 0x5555_5555;
+    let c2 = (w & 0x5555_5555).wrapping_add(c2_hi);
+    let c4_hi = (c2 >> 2) & 0x3333_3333;
+    let c4 = (c2 & 0x3333_3333).wrapping_add(c4_hi);
+    let s4 = (c2_hi & 0x3333_3333)
+        .wrapping_add((c2_hi >> 2) & 0x3333_3333)
+        .wrapping_add(c4_hi << 1);
+    let c8_hi = (c4 >> 4) & 0x0F0F_0F0F;
+    let c8 = (c4 & 0x0F0F_0F0F).wrapping_add(c8_hi);
+    let s8 = (s4 & 0x0F0F_0F0F)
+        .wrapping_add((s4 >> 4) & 0x0F0F_0F0F)
+        .wrapping_add(c8_hi << 2);
+    let cnt = c8.wrapping_mul(0x0101_0101) >> 24;
+    let sum_s8 = s8.wrapping_mul(0x0101_0101) >> 24;
+    let wc8 = c8.wrapping_mul(0x0001_0203) >> 24;
+    (cnt, sum_s8.wrapping_add(wc8 << 3))
+}
+
+/// First-order spatial moments `(area, sum_x, sum_y)` accumulated over a 1-bpp bitplane by
+/// [`bitplane_centroid_band`].
+///
+/// All fields are `u32` (strictly `sb = 0`, `sh = 0` even on RV32 `sret`), associative across
+/// arbitrary N-core band splits via [`Self::merge`] / [`Self::merged`], with pure-32-bit
+/// overflow-safe subpixel Q4 centroid getters [`Self::centroid_x_x16`] and
+/// [`Self::centroid_y_x16`] (zero `__udivdi3`, zero `__muldi3`, zero floats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitplaneMoments {
+    /// Total number of active (`1`) pixels.
+    pub area: u32,
+    /// Sum of `x` pixel coordinates of all active pixels.
+    pub sum_x: u32,
+    /// Sum of `y` pixel coordinates of all active pixels.
+    pub sum_y: u32,
+}
+
+impl BitplaneMoments {
+    /// Empty zero-area moments accumulator.
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            area: 0,
+            sum_x: 0,
+            sum_y: 0,
+        }
+    }
+
+    /// Associatively merges another band's moments into `self` in place.
+    #[inline(always)]
+    pub const fn merge(&mut self, other: Self) {
+        self.area = self.area.saturating_add(other.area);
+        self.sum_x = self.sum_x.saturating_add(other.sum_x);
+        self.sum_y = self.sum_y.saturating_add(other.sum_y);
+    }
+
+    /// Returns the associative merge of `self` and `other`.
+    #[inline(always)]
+    pub const fn merged(mut self, other: Self) -> Self {
+        self.merge(other);
+        self
+    }
+
+    /// Rounded Q4 (`×16`) horizontal centroid `(sum_x * 16 + area / 2) / area` in pure 32-bit
+    /// integer math (`0` when `area == 0`).
+    #[inline(always)]
+    pub const fn centroid_x_x16(&self) -> u32 {
+        mul_div_round_u32_pure32(self.sum_x, 16, self.area)
+    }
+
+    /// Rounded Q4 (`×16`) vertical centroid `(sum_y * 16 + area / 2) / area` in pure 32-bit
+    /// integer math (`0` when `area == 0`).
+    #[inline(always)]
+    pub const fn centroid_y_x16(&self) -> u32 {
+        mul_div_round_u32_pure32(self.sum_y, 16, self.area)
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 1-bpp bitplane first-order moments
+/// (`area`, `sum_x`, `sum_y`) over rows `y_range` for subpixel blob centroid tracking.
+///
+/// Fast-skips `word == 0` bitplane words and computes each non-zero word's popcount and local
+/// bit-position sum in O(1) pure 32-bit SWAR (zero `__popcountsi2`, zero `__ctzsi2`, zero
+/// `__udivdi3`, zero floats). Supports arbitrary `width_px >= 1` while ignoring any dirty tail
+/// bits past `width_px`. Associative across arbitrary N-core band splits via
+/// [`BitplaneMoments::merge`]; returns [`BitplaneMoments::empty`] on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_centroid_band(
+    bits_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+) -> BitplaneMoments {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return BitplaneMoments::empty();
+    }
+    let full_words = width_px / 32;
+    let rem_px = width_px & 31;
+    let row_words = width_px.div_ceil(32);
+    if stride_u32 < row_words {
+        return BitplaneMoments::empty();
+    }
+    let Some(req_bits) = (y_range.end - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return BitplaneMoments::empty();
+    };
+    if bits_u32.len() < req_bits {
+        return BitplaneMoments::empty();
+    }
+
+    let tail_mask = if rem_px != 0 { (1u32 << rem_px) - 1 } else { 0 };
+    let mut area = 0u32;
+    let mut sum_x = 0u32;
+    let mut sum_y = 0u32;
+
+    for y in y_range {
+        let off = y * stride_u32;
+        let brow = &bits_u32[off..off + row_words];
+        let mut row_area = 0u32;
+        let mut row_sum_x = 0u32;
+
+        let mut wx = 0usize;
+        while wx < full_words {
+            let w = brow[wx];
+            if w != 0 {
+                let (cnt, pos_sum) = bitplane_word_cnt_and_pos_sum(w);
+                let x_base = (wx as u32).wrapping_shl(5);
+                row_area = row_area.wrapping_add(cnt);
+                row_sum_x = row_sum_x.wrapping_add(cnt.wrapping_mul(x_base).wrapping_add(pos_sum));
+            }
+            wx += 1;
+        }
+        if rem_px != 0 {
+            let w = brow[full_words] & tail_mask;
+            if w != 0 {
+                let (cnt, pos_sum) = bitplane_word_cnt_and_pos_sum(w);
+                let x_base = (full_words as u32).wrapping_shl(5);
+                row_area = row_area.wrapping_add(cnt);
+                row_sum_x = row_sum_x.wrapping_add(cnt.wrapping_mul(x_base).wrapping_add(pos_sum));
+            }
+        }
+        if row_area != 0 {
+            area = area.saturating_add(row_area);
+            sum_x = sum_x.saturating_add(row_sum_x);
+            sum_y = sum_y.saturating_add(row_area.saturating_mul(y as u32));
+        }
+    }
+
+    BitplaneMoments { area, sum_x, sum_y }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -20438,5 +20762,353 @@ mod tests {
         r8_blend_ema_u32_band(&mut dst, &src_ok[..1], 1, 4, 2, 2, 0..2);
         r8_blend_ema_u32_band(&mut dst[..1], &src_ok, 1, 4, 2, 2, 0..2);
         assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn bitplane_overlay_rgb565_and_centroid_match_oracles_dirty_tails_and_splits() {
+        let mut seed = 0x517C_C1B7u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // 0. Exhaustive single-bit & all-pairs check on bitplane_word_cnt_and_pos_sum.
+        assert_eq!(bitplane_word_cnt_and_pos_sum(0), (0, 0));
+        assert_eq!(bitplane_word_cnt_and_pos_sum(u32::MAX), (32, 496));
+        for i in 0u32..32 {
+            assert_eq!(bitplane_word_cnt_and_pos_sum(1u32 << i), (1, i));
+            for j in (i + 1)..32 {
+                assert_eq!(
+                    bitplane_word_cnt_and_pos_sum((1u32 << i) | (1u32 << j)),
+                    (2, i + j)
+                );
+            }
+        }
+
+        // 1. bitplane_overlay_rgb565_{le,be}_band:
+        //    Even widths spanning %32==0 and %32!=0 (with dirty tail bits set in final bitplane
+        //    word!), all-zero words (fast-skip), all-one words (full fill), single/pair hits,
+        //    padded strides, tight dst, LE & BE endianness, and 3-way uneven splits.
+        for &(w, h, dst_pad, bits_pad) in &[
+            (2usize, 1usize, 0usize, 0usize),
+            (6, 5, 2, 1),
+            (30, 7, 1, 2),
+            (32, 6, 3, 1),
+            (34, 8, 2, 1),
+            (64, 9, 1, 2),
+            (70, 7, 2, 2),
+        ] {
+            let dst_rw = w / 2;
+            let bits_rw = w.div_ceil(32);
+            let dst_stride = dst_rw + dst_pad;
+            let bits_stride = bits_rw + bits_pad;
+
+            let mut base_fb = vec![0u32; h * dst_stride];
+            for slot in &mut base_fb {
+                *slot = next_u32();
+            }
+            let mut bits = vec![0xFFFF_FFFFu32; h * bits_stride];
+            for y in 0..h {
+                for wx in 0..bits_rw {
+                    let word = match (y * 3 + wx) % 5 {
+                        0 => 0u32,
+                        1 => 0xFFFF_FFFFu32,
+                        2 => 0x5555_5555u32,
+                        3 => 0xAAAA_AAAAu32,
+                        _ => next_u32(),
+                    };
+                    // Deliberately inject dirty high bits past width_px on final word.
+                    let rem = w & 31;
+                    let with_dirty = if wx + 1 == bits_rw && rem != 0 {
+                        word | !((1u32 << rem) - 1)
+                    } else {
+                        word
+                    };
+                    bits[y * bits_stride + wx] = with_dirty;
+                }
+            }
+
+            let hl = 0xF81Fu16; // magenta (distinct bytes 0xF8 vs 0x1F)
+            for be in [false, true] {
+                let hl_wire = if be { hl.swap_bytes() } else { hl };
+                let mut want = base_fb.clone();
+                for y in 0..h {
+                    for dx in 0..dst_rw {
+                        let x0 = dx * 2;
+                        let x1 = x0 + 1;
+                        let b0 = (bits[y * bits_stride + x0 / 32] >> (x0 & 31)) & 1;
+                        let b1 = (bits[y * bits_stride + x1 / 32] >> (x1 & 31)) & 1;
+                        let mut p0 = (want[y * dst_stride + dx] & 0xFFFF) as u16;
+                        let mut p1 = (want[y * dst_stride + dx] >> 16) as u16;
+                        if b0 != 0 {
+                            p0 = hl_wire;
+                        }
+                        if b1 != 0 {
+                            p1 = hl_wire;
+                        }
+                        want[y * dst_stride + dx] = (p0 as u32) | ((p1 as u32) << 16);
+                    }
+                }
+
+                let mut got = base_fb.clone();
+                if be {
+                    bitplane_overlay_rgb565_be_band(
+                        &mut got,
+                        dst_stride,
+                        &bits,
+                        bits_stride,
+                        w,
+                        h,
+                        hl,
+                        0..h,
+                    );
+                } else {
+                    bitplane_overlay_rgb565_le_band(
+                        &mut got,
+                        dst_stride,
+                        &bits,
+                        bits_stride,
+                        w,
+                        h,
+                        hl,
+                        0..h,
+                    );
+                }
+                assert_eq!(got, want, "bp_overlay {w}x{h} be={be}");
+
+                let tight_len = (h - 1) * dst_stride + dst_rw;
+                let mut tight = base_fb[..tight_len].to_vec();
+                if be {
+                    bitplane_overlay_rgb565_be_band(
+                        &mut tight,
+                        dst_stride,
+                        &bits,
+                        bits_stride,
+                        w,
+                        h,
+                        hl,
+                        0..h,
+                    );
+                } else {
+                    bitplane_overlay_rgb565_le_band(
+                        &mut tight,
+                        dst_stride,
+                        &bits,
+                        bits_stride,
+                        w,
+                        h,
+                        hl,
+                        0..h,
+                    );
+                }
+                assert_eq!(tight, want[..tight_len], "bp_overlay tight {w}x{h} be={be}");
+
+                if h >= 3 {
+                    let s1 = 1usize;
+                    let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                    let mut sp = base_fb.clone();
+                    let (d0, rest) = sp.split_at_mut(s1 * dst_stride);
+                    let (d1, d2) = rest.split_at_mut((s2 - s1) * dst_stride);
+                    if be {
+                        bitplane_overlay_rgb565_be_band(
+                            d0,
+                            dst_stride,
+                            &bits,
+                            bits_stride,
+                            w,
+                            h,
+                            hl,
+                            0..s1,
+                        );
+                        bitplane_overlay_rgb565_be_band(
+                            d1,
+                            dst_stride,
+                            &bits,
+                            bits_stride,
+                            w,
+                            h,
+                            hl,
+                            s1..s2,
+                        );
+                        if s2 < h {
+                            bitplane_overlay_rgb565_be_band(
+                                d2,
+                                dst_stride,
+                                &bits,
+                                bits_stride,
+                                w,
+                                h,
+                                hl,
+                                s2..h,
+                            );
+                        }
+                    } else {
+                        bitplane_overlay_rgb565_le_band(
+                            d0,
+                            dst_stride,
+                            &bits,
+                            bits_stride,
+                            w,
+                            h,
+                            hl,
+                            0..s1,
+                        );
+                        bitplane_overlay_rgb565_le_band(
+                            d1,
+                            dst_stride,
+                            &bits,
+                            bits_stride,
+                            w,
+                            h,
+                            hl,
+                            s1..s2,
+                        );
+                        if s2 < h {
+                            bitplane_overlay_rgb565_le_band(
+                                d2,
+                                dst_stride,
+                                &bits,
+                                bits_stride,
+                                w,
+                                h,
+                                hl,
+                                s2..h,
+                            );
+                        }
+                    }
+                    assert_eq!(sp, want, "bp_overlay 3-way split {w}x{h} be={be}");
+                }
+            }
+        }
+
+        // 2. bitplane_centroid_band + BitplaneMoments:
+        //    Arbitrary widths (dirty tail bits ignored!), empty planes, full planes, subpixel Q4
+        //    centroids, large-sum overflow safety (sum_x * 16 > u32::MAX), and 3-way associative
+        //    merge parity.
+        for &(w, h, pad) in &[
+            (1usize, 1usize, 0usize),
+            (5, 4, 1),
+            (31, 7, 2),
+            (32, 6, 0),
+            (33, 8, 1),
+            (63, 9, 2),
+            (96, 11, 1),
+        ] {
+            let rw = w.div_ceil(32);
+            let stride = rw + pad;
+            let mut bits = vec![0xFFFF_FFFFu32; h * stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    let word = match (y + wx * 2) % 4 {
+                        0 => 0u32,
+                        1 => 0xFFFF_FFFFu32,
+                        _ => next_u32(),
+                    };
+                    let rem = w & 31;
+                    bits[y * stride + wx] = if wx + 1 == rw && rem != 0 {
+                        word | !((1u32 << rem) - 1)
+                    } else {
+                        word
+                    };
+                }
+            }
+
+            let mut want_area = 0u32;
+            let mut want_sx = 0u32;
+            let mut want_sy = 0u32;
+            for y in 0..h {
+                for x in 0..w {
+                    if ((bits[y * stride + x / 32] >> (x & 31)) & 1) != 0 {
+                        want_area += 1;
+                        want_sx += x as u32;
+                        want_sy += y as u32;
+                    }
+                }
+            }
+            let want = BitplaneMoments {
+                area: want_area,
+                sum_x: want_sx,
+                sum_y: want_sy,
+            };
+
+            let got = bitplane_centroid_band(&bits, stride, w, h, 0..h);
+            assert_eq!(got, want, "centroid {w}x{h}");
+            let want_cx = if want_area == 0 {
+                0
+            } else {
+                (((want_sx as u64) * 16 + (want_area as u64) / 2) / (want_area as u64)) as u32
+            };
+            let want_cy = if want_area == 0 {
+                0
+            } else {
+                (((want_sy as u64) * 16 + (want_area as u64) / 2) / (want_area as u64)) as u32
+            };
+            assert_eq!(got.centroid_x_x16(), want_cx, "cx_x16 {w}x{h}");
+            assert_eq!(got.centroid_y_x16(), want_cy, "cy_x16 {w}x{h}");
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let m0 = bitplane_centroid_band(&bits, stride, w, h, 0..s1);
+                let m1 = bitplane_centroid_band(&bits, stride, w, h, s1..s2);
+                let m2 = if s2 < h {
+                    bitplane_centroid_band(&bits, stride, w, h, s2..h)
+                } else {
+                    BitplaneMoments::empty()
+                };
+                let mut merged = m0;
+                merged.merge(m1);
+                let merged = merged.merged(m2);
+                assert_eq!(merged, want, "centroid 3-way merge {w}x{h}");
+            }
+        }
+
+        // 2b. Empty bitplane + high-value overflow safety (sum_x * 16 > u32::MAX).
+        let zeros = [0u32; 8];
+        let empty_m = bitplane_centroid_band(&zeros, 2, 64, 4, 0..4);
+        assert_eq!(empty_m, BitplaneMoments::empty());
+        assert_eq!(empty_m.centroid_x_x16(), 0);
+        assert_eq!(empty_m.centroid_y_x16(), 0);
+
+        let big = BitplaneMoments {
+            area: 1_228_800,
+            sum_x: 785_817_600, // 785_817_600 * 16 = 12_573_081_600 > u32::MAX!
+            sum_y: 589_209_600,
+        };
+        assert_eq!(big.centroid_x_x16(), 10232); // 639.5 * 16 = 10232.0
+        assert_eq!(big.centroid_y_x16(), 7672); // 479.5 * 16 = 7672.0
+
+        // 3. Invalid inputs leave destination untouched / return empty moments.
+        let bits_ok = [0xFFFF_FFFFu32; 4];
+        let fb_sentinel = [0x900D_F00Du32; 8];
+        let mut fb = fb_sentinel;
+        bitplane_overlay_rgb565_le_band(&mut fb, 2, &bits_ok, 1, 0, 2, 0xF800, 0..2);
+        bitplane_overlay_rgb565_le_band(&mut fb, 2, &bits_ok, 1, 3, 2, 0xF800, 0..2);
+        bitplane_overlay_rgb565_le_band(&mut fb, 2, &bits_ok, 1, 4, 0, 0xF800, 0..0);
+        bitplane_overlay_rgb565_be_band(&mut fb, 2, &bits_ok, 1, 4, 2, 0xF800, 0..3);
+        bitplane_overlay_rgb565_be_band(&mut fb[..3], 2, &bits_ok, 1, 4, 2, 0xF800, 0..2);
+        bitplane_overlay_rgb565_le_band(&mut fb, 2, &bits_ok[..1], 1, 4, 2, 0xF800, 0..2);
+        assert_eq!(fb, fb_sentinel);
+
+        assert_eq!(
+            bitplane_centroid_band(&bits_ok, 1, 0, 2, 0..2),
+            BitplaneMoments::empty()
+        );
+        assert_eq!(
+            bitplane_centroid_band(&bits_ok, 1, 32, 0, 0..0),
+            BitplaneMoments::empty()
+        );
+        assert_eq!(
+            bitplane_centroid_band(&bits_ok, 1, 32, 2, 0..3),
+            BitplaneMoments::empty()
+        );
+        assert_eq!(
+            bitplane_centroid_band(&bits_ok, 1, 64, 2, 0..2),
+            BitplaneMoments::empty()
+        );
+        assert_eq!(
+            bitplane_centroid_band(&bits_ok[..1], 1, 32, 2, 0..2),
+            BitplaneMoments::empty()
+        );
     }
 }
