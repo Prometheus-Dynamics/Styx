@@ -12623,6 +12623,367 @@ pub fn bitplane_run_stats_band(
     }
 }
 
+/// 8x6 (48-cell) spatial tile occupancy counts accumulated over a 1-bpp bitplane by
+/// [`bitplane_tile_grid_8x6_band`].
+///
+/// Cells are stored in row-major order (`row * 8 + col` for `row in 0..6`, `col in 0..8`).
+/// All fields are `u32` (strictly `sb = 0`, `sh = 0` on RV32 `sret`), associative across arbitrary
+/// N-core band splits via [`Self::merge`] / [`Self::merged`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitplaneTileGrid8x6 {
+    /// Active (`1`) pixel count in each of the 48 spatial tiles (`row * 8 + col`).
+    pub counts: [u32; 48],
+}
+
+impl BitplaneTileGrid8x6 {
+    /// Empty all-zero 8x6 occupancy grid.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { counts: [0u32; 48] }
+    }
+
+    /// Associatively merges another band's tile counts into `self` in place.
+    #[inline]
+    pub const fn merge(&mut self, other: &Self) {
+        let mut i = 0usize;
+        while i < 48 {
+            self.counts[i] = self.counts[i].saturating_add(other.counts[i]);
+            i += 1;
+        }
+    }
+
+    /// Returns the associative merge of `self` and `other`.
+    #[inline]
+    pub const fn merged(mut self, other: &Self) -> Self {
+        self.merge(other);
+        self
+    }
+
+    /// Returns a 48-bit row-major (`row * 8 + col`) trigger bitmask where bit `i` is `1` iff
+    /// `self.counts[i] >= thresh` (bits `48..64` are always `0`).
+    ///
+    /// Built from two 32-bit half-masks so 32-bit targets emit zero 64-bit shift helpers.
+    #[inline]
+    pub const fn active_mask(&self, thresh: u32) -> u64 {
+        let mut lo = 0u32;
+        let mut i = 0usize;
+        while i < 32 {
+            if self.counts[i] >= thresh {
+                lo |= 1u32 << i;
+            }
+            i += 1;
+        }
+        let mut hi = 0u32;
+        while i < 48 {
+            if self.counts[i] >= thresh {
+                hi |= 1u32 << (i - 32);
+            }
+            i += 1;
+        }
+        (lo as u64) | ((hi as u64) << 32)
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 8x6 spatial tile occupancy counter
+/// over a 1-bpp LSB-first bitplane for rows `y_range`.
+///
+/// Maps each pixel `(x, y)` to tile `col = (x * 8) / width_px`, `row = (y * 6) / height`
+/// (row-major cell index `row * 8 + col`), using batched SWAR byte-lane popcounts (zero
+/// `__popcountsi2`, zero floats, zero `core::fmt`), fast-skipping all-zero words, and masking
+/// trailing dirty bits past `width_px`. Associative across arbitrary N-core band splits via
+/// [`BitplaneTileGrid8x6::merge`]; returns [`BitplaneTileGrid8x6::empty`] on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_tile_grid_8x6_band(
+    bits_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+) -> BitplaneTileGrid8x6 {
+    if width_px == 0
+        || height == 0
+        || width_px > (usize::MAX - 7) / 8
+        || height > (usize::MAX - 5) / 6
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return BitplaneTileGrid8x6::empty();
+    }
+    let row_words = width_px.div_ceil(32);
+    if stride_u32 < row_words {
+        return BitplaneTileGrid8x6::empty();
+    }
+    let Some(req_bits) = (y_range.end - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return BitplaneTileGrid8x6::empty();
+    };
+    if bits_u32.len() < req_bits {
+        return BitplaneTileGrid8x6::empty();
+    }
+    let bits = &bits_u32[..req_bits];
+
+    // Precompute exact horizontal tile spans [x0, x1) for col in 0..8:
+    // floor(8*x / width_px) == c  <=>  ceil(c*width_px / 8) <= x < ceil((c+1)*width_px / 8).
+    // Empty columns retain `col_first_mask[c] == 0`.
+    let mut col_w0 = [0usize; 8];
+    let mut col_w1 = [0usize; 8];
+    let mut col_first_mask = [0u32; 8];
+    let mut col_last_mask = [0u32; 8];
+    for c in 0..8 {
+        let x0 = (c * width_px + 7) >> 3;
+        let x1 = if c == 7 {
+            width_px
+        } else {
+            ((c + 1) * width_px + 7) >> 3
+        };
+        if x0 < x1 {
+            let w0 = x0 >> 5;
+            let w1 = (x1 - 1) >> 5;
+            let lo_mask = !0u32 << (x0 & 31);
+            let hi_bits = ((x1 - 1) & 31) + 1;
+            let hi_mask = if hi_bits == 32 {
+                !0u32
+            } else {
+                (1u32 << hi_bits) - 1
+            };
+            col_w0[c] = w0;
+            col_w1[c] = w1;
+            if w0 == w1 {
+                col_first_mask[c] = lo_mask & hi_mask;
+            } else {
+                col_first_mask[c] = lo_mask;
+                col_last_mask[c] = hi_mask;
+            }
+        }
+    }
+
+    let mut counts = [0u32; 48];
+    for tile_row in 0..6 {
+        let ty0 = (tile_row * height).div_ceil(6);
+        let ty1 = if tile_row == 5 {
+            height
+        } else {
+            ((tile_row + 1) * height).div_ceil(6)
+        };
+        let ry_start = if ty0 > y_range.start {
+            ty0
+        } else {
+            y_range.start
+        };
+        let ry_end = if ty1 < y_range.end { ty1 } else { y_range.end };
+        if ry_start >= ry_end {
+            continue;
+        }
+        let row_base = tile_row * 8;
+
+        for c in 0..8 {
+            let first_mask = col_first_mask[c];
+            if first_mask == 0 {
+                continue;
+            }
+            let w0 = col_w0[c];
+            let w1 = col_w1[c];
+            let last_mask = col_last_mask[c];
+            let mut total = 0u32;
+            let mut acc = 0u32;
+            let mut batch = 0u32;
+
+            if w0 == w1 {
+                let mut idx = ry_start * stride_u32 + w0;
+                for _ in ry_start..ry_end {
+                    let w = bits[idx] & first_mask;
+                    if w != 0 {
+                        acc = acc.wrapping_add(popcount_bytes_u32(w));
+                        batch += 1;
+                        if batch == 31 {
+                            total = total.saturating_add(sum_u8x4_lanes(acc));
+                            acc = 0;
+                            batch = 0;
+                        }
+                    }
+                    idx += stride_u32;
+                }
+            } else if w0 + 1 == w1 {
+                // Common 2-word tile width fast path (e.g. 320x240 -> 40 px per column).
+                let mut off = ry_start * stride_u32 + w0;
+                for _ in ry_start..ry_end {
+                    let wf = bits[off] & first_mask;
+                    let wl = bits[off + 1] & last_mask;
+                    if wf != 0 {
+                        acc = acc.wrapping_add(popcount_bytes_u32(wf));
+                        batch += 1;
+                    }
+                    if wl != 0 {
+                        acc = acc.wrapping_add(popcount_bytes_u32(wl));
+                        batch += 1;
+                    }
+                    if batch >= 30 {
+                        total = total.saturating_add(sum_u8x4_lanes(acc));
+                        acc = 0;
+                        batch = 0;
+                    }
+                    off += stride_u32;
+                }
+            } else {
+                let mut off = ry_start * stride_u32;
+                for _ in ry_start..ry_end {
+                    let wf = bits[off + w0] & first_mask;
+                    if wf != 0 {
+                        acc = acc.wrapping_add(popcount_bytes_u32(wf));
+                        batch += 1;
+                        if batch == 31 {
+                            total = total.saturating_add(sum_u8x4_lanes(acc));
+                            acc = 0;
+                            batch = 0;
+                        }
+                    }
+                    for &w in &bits[off + w0 + 1..off + w1] {
+                        if w != 0 {
+                            acc = acc.wrapping_add(popcount_bytes_u32(w));
+                            batch += 1;
+                            if batch == 31 {
+                                total = total.saturating_add(sum_u8x4_lanes(acc));
+                                acc = 0;
+                                batch = 0;
+                            }
+                        }
+                    }
+                    let wl = bits[off + w1] & last_mask;
+                    if wl != 0 {
+                        acc = acc.wrapping_add(popcount_bytes_u32(wl));
+                        batch += 1;
+                        if batch == 31 {
+                            total = total.saturating_add(sum_u8x4_lanes(acc));
+                            acc = 0;
+                            batch = 0;
+                        }
+                    }
+                    off += stride_u32;
+                }
+            }
+
+            if batch != 0 {
+                total = total.saturating_add(sum_u8x4_lanes(acc));
+            }
+            counts[row_base + c] = total;
+        }
+    }
+
+    BitplaneTileGrid8x6 { counts }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR horizontal mirror of an 8-bit
+/// packed R8 frame over rows `y_range`.
+///
+/// Reverses word order across each row and byte-swaps every `u32` word via `u32::swap_bytes()`,
+/// performing 1 aligned 32-bit load and 1 aligned 32-bit store per 4 pixels (`width_px` must be
+/// a positive multiple of 4). Lock-free across disjoint `y_range` N-core splits; returns silently
+/// without touching `dst_u32` on invalid inputs (zero `core::fmt`, zero floats).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_flip_h_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let words = width_px >> 2;
+    if src_stride_u32 < words || dst_stride_u32 < words {
+        return;
+    }
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    for y in y_range {
+        let soff = y * src_stride_u32;
+        let doff = y * dst_stride_u32;
+        let srow = &src_u32[soff..soff + words];
+        let drow = &mut dst_u32[doff..doff + words];
+        for (d, &s) in drow.iter_mut().zip(srow.iter().rev()) {
+            *d = s.swap_bytes();
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) in-place SWAR horizontal mirror of an
+/// 8-bit packed R8 frame over rows `y_range`.
+///
+/// Swaps symmetric word pairs from both row ends with `u32::swap_bytes()` (and byte-swaps the
+/// center word when `width_px / 4` is odd). `width_px` must be a positive multiple of 4.
+/// Lock-free across disjoint `y_range` N-core splits; returns silently without touching `img_u32`
+/// on invalid inputs (zero `core::fmt`, zero floats).
+pub fn r8_flip_h_in_place_band(
+    img_u32: &mut [u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let words = width_px >> 2;
+    if stride_u32 < words {
+        return;
+    }
+    let Some(req) = (y_range.end - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return;
+    };
+    if img_u32.len() < req {
+        return;
+    }
+
+    let half = words >> 1;
+    let odd = (words & 1) != 0;
+    for y in y_range {
+        let off = y * stride_u32;
+        let row = &mut img_u32[off..off + words];
+        for i in 0..half {
+            let j = words - 1 - i;
+            let a = row[i].swap_bytes();
+            let b = row[j].swap_bytes();
+            row[i] = b;
+            row[j] = a;
+        }
+        if odd {
+            row[half] = row[half].swap_bytes();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -22284,5 +22645,249 @@ mod tests {
             bitplane_run_stats_band(&ok[..1], 1, 32, 2, 0..2),
             BitplaneRunStats::empty()
         );
+    }
+
+    #[test]
+    fn bitplane_tile_grid_8x6_and_r8_flip_h_match_oracles_involution_and_splits() {
+        // 1. bitplane_tile_grid_8x6_band: scalar oracle parity across edge, narrow, standard,
+        //    and non-multiple-of-32 sizes with dirty tail bits, padded strides, and 3-way splits.
+        let tile_cases: &[(usize, usize, usize)] = &[
+            (1, 1, 0),
+            (3, 2, 1),
+            (7, 5, 0),
+            (15, 9, 2),
+            (32, 12, 1),
+            (33, 13, 0),
+            (64, 24, 1),
+            (160, 120, 2),
+            (320, 240, 1),
+            (325, 65, 2),
+        ];
+        for &(w, h, pad) in tile_cases {
+            let row_words = w.div_ceil(32);
+            let stride = row_words + pad;
+            let mut bits = vec![0xFFFF_FFFFu32; h * stride];
+            let mut want_counts = [0u32; 48];
+            let mut rng = (w as u32).wrapping_mul(2654435761) ^ (h as u32).wrapping_mul(2246822519);
+            for y in 0..h {
+                // Deliberately include all-zero rows to exercise fast-skip path.
+                let zero_row = h >= 12 && (y % 5 == 0);
+                for wi in 0..row_words {
+                    let word = if zero_row {
+                        0u32
+                    } else {
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        // Mix sparse zero words and dense words.
+                        if (rng & 3) == 0 { 0u32 } else { rng }
+                    };
+                    // Inject dirty upper bits beyond width_px on the final word.
+                    let stored = if wi + 1 == row_words && (w & 31) != 0 {
+                        let valid_mask = (1u32 << (w & 31)) - 1;
+                        (word & valid_mask) | !valid_mask
+                    } else {
+                        word
+                    };
+                    bits[y * stride + wi] = stored;
+                }
+                let tr = (y * 6) / h;
+                for x in 0..w {
+                    let bit = (bits[y * stride + (x >> 5)] >> (x & 31)) & 1;
+                    if bit != 0 {
+                        let tc = (x * 8) / w;
+                        want_counts[tr * 8 + tc] += 1;
+                    }
+                }
+            }
+            let want = BitplaneTileGrid8x6 {
+                counts: want_counts,
+            };
+            let got = bitplane_tile_grid_8x6_band(&bits, stride, w, h, 0..h);
+            assert_eq!(got, want, "tile_grid_8x6 {w}x{h} pad={pad}");
+
+            // active_mask parity across thresholds (bits 48..64 must always be 0).
+            for thresh in [0u32, 1, 5, 64, 500, u32::MAX] {
+                let mut want_mask = 0u64;
+                for (idx, &cnt) in want_counts.iter().enumerate() {
+                    if cnt >= thresh {
+                        want_mask |= 1u64 << idx;
+                    }
+                }
+                let got_mask = got.active_mask(thresh);
+                assert_eq!(got_mask >> 48, 0, "upper 16 bits must be zero");
+                assert_eq!(got_mask, want_mask, "active_mask {w}x{h} thresh={thresh}");
+            }
+
+            // 3-way uneven split parity.
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let g0 = bitplane_tile_grid_8x6_band(&bits, stride, w, h, 0..s1);
+                let g1 = bitplane_tile_grid_8x6_band(&bits, stride, w, h, s1..s2);
+                let g2 = if s2 < h {
+                    bitplane_tile_grid_8x6_band(&bits, stride, w, h, s2..h)
+                } else {
+                    BitplaneTileGrid8x6::empty()
+                };
+                let mut merged = g0;
+                merged.merge(&g1);
+                let merged = merged.merged(&g2);
+                assert_eq!(merged, want, "tile_grid_8x6 3-way split {w}x{h}");
+            }
+        }
+
+        // 2. r8_flip_h_u32_band & r8_flip_h_in_place_band: scalar oracle parity, odd & even word
+        //    counts, padding preservation, double-flip involution, and 3-way uneven splits.
+        let flip_cases: &[(usize, usize, usize, usize)] = &[
+            (4, 1, 0, 0),
+            (4, 5, 1, 2),
+            (8, 7, 0, 1),
+            (12, 9, 2, 0),
+            (16, 11, 1, 1),
+            (20, 13, 0, 2),
+            (64, 17, 2, 3),
+            (320, 48, 1, 2),
+        ];
+        for &(w, h, s_pad, d_pad) in flip_cases {
+            let words = w / 4;
+            let s_stride = words + s_pad;
+            let d_stride = words + d_pad;
+            let mut src = vec![0xCAFE_BABEu32; h * s_stride];
+            let mut src_bytes = vec![0u8; h * w];
+            for y in 0..h {
+                for x in 0..w {
+                    src_bytes[y * w + x] =
+                        ((x.wrapping_mul(37) ^ y.wrapping_mul(53)).wrapping_add(11)) as u8;
+                }
+                for wi in 0..words {
+                    let base = y * w + wi * 4;
+                    src[y * s_stride + wi] = u32::from_le_bytes([
+                        src_bytes[base],
+                        src_bytes[base + 1],
+                        src_bytes[base + 2],
+                        src_bytes[base + 3],
+                    ]);
+                }
+            }
+
+            // Scalar byte-level mirror oracle.
+            let mut want_dst = vec![0xDEAD_BEEFu32; h * d_stride];
+            for y in 0..h {
+                let mut row_mir = vec![0u8; w];
+                for x in 0..w {
+                    row_mir[x] = src_bytes[y * w + (w - 1 - x)];
+                }
+                for wi in 0..words {
+                    want_dst[y * d_stride + wi] = u32::from_le_bytes([
+                        row_mir[wi * 4],
+                        row_mir[wi * 4 + 1],
+                        row_mir[wi * 4 + 2],
+                        row_mir[wi * 4 + 3],
+                    ]);
+                }
+            }
+
+            // Full-frame out-of-place flip.
+            let mut got_dst = vec![0xDEAD_BEEFu32; h * d_stride];
+            r8_flip_h_u32_band(&src, s_stride, w, h, &mut got_dst, d_stride, 0..h);
+            assert_eq!(got_dst, want_dst, "r8_flip_h_u32_band {w}x{h}");
+
+            // In-place flip parity + double-flip involution identity.
+            let mut inp = src.clone();
+            r8_flip_h_in_place_band(&mut inp, s_stride, w, h, 0..h);
+            for y in 0..h {
+                assert_eq!(
+                    &inp[y * s_stride..y * s_stride + words],
+                    &want_dst[y * d_stride..y * d_stride + words],
+                    "r8_flip_h_in_place_band {w}x{h} row={y}"
+                );
+                // Padding words in src stride must remain untouched.
+                for p in words..s_stride {
+                    assert_eq!(inp[y * s_stride + p], 0xCAFE_BABEu32);
+                }
+            }
+            r8_flip_h_in_place_band(&mut inp, s_stride, w, h, 0..h);
+            assert_eq!(
+                inp, src,
+                "r8_flip_h_in_place_band double-flip identity {w}x{h}"
+            );
+
+            // 3-way uneven split parity for both out-of-place and in-place.
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let mut split_dst = vec![0xDEAD_BEEFu32; h * d_stride];
+                r8_flip_h_u32_band(&src, s_stride, w, h, &mut split_dst, d_stride, 0..s1);
+                r8_flip_h_u32_band(&src, s_stride, w, h, &mut split_dst, d_stride, s1..s2);
+                if s2 < h {
+                    r8_flip_h_u32_band(&src, s_stride, w, h, &mut split_dst, d_stride, s2..h);
+                }
+                assert_eq!(
+                    split_dst, want_dst,
+                    "r8_flip_h_u32_band 3-way split {w}x{h}"
+                );
+
+                let mut split_inp = src.clone();
+                r8_flip_h_in_place_band(&mut split_inp, s_stride, w, h, 0..s1);
+                // Rows >= s1 must still be untouched after first band.
+                assert_eq!(
+                    &split_inp[s1 * s_stride..],
+                    &src[s1 * s_stride..],
+                    "r8_flip_h_in_place_band leaked past y_range"
+                );
+                r8_flip_h_in_place_band(&mut split_inp, s_stride, w, h, s1..s2);
+                if s2 < h {
+                    r8_flip_h_in_place_band(&mut split_inp, s_stride, w, h, s2..h);
+                }
+                for y in 0..h {
+                    assert_eq!(
+                        &split_inp[y * s_stride..y * s_stride + words],
+                        &want_dst[y * d_stride..y * d_stride + words],
+                        "r8_flip_h_in_place_band 3-way split {w}x{h} row={y}"
+                    );
+                }
+            }
+        }
+
+        // 3. Invalid inputs return empty / leave destination untouched.
+        let ok = [0xFFFF_FFFFu32; 8];
+        assert_eq!(
+            bitplane_tile_grid_8x6_band(&ok, 1, 0, 2, 0..2),
+            BitplaneTileGrid8x6::empty()
+        );
+        assert_eq!(
+            bitplane_tile_grid_8x6_band(&ok, 1, 32, 0, 0..0),
+            BitplaneTileGrid8x6::empty()
+        );
+        assert_eq!(
+            bitplane_tile_grid_8x6_band(&ok, 1, 32, 2, 0..3),
+            BitplaneTileGrid8x6::empty()
+        );
+        assert_eq!(
+            bitplane_tile_grid_8x6_band(&ok, 1, 64, 2, 0..2),
+            BitplaneTileGrid8x6::empty()
+        );
+        assert_eq!(
+            bitplane_tile_grid_8x6_band(&ok[..1], 1, 32, 2, 0..2),
+            BitplaneTileGrid8x6::empty()
+        );
+
+        let sentinel = [0x1122_3344u32; 4];
+        let mut dst = sentinel;
+        r8_flip_h_u32_band(&ok, 2, 0, 2, &mut dst, 2, 0..2);
+        r8_flip_h_u32_band(&ok, 2, 6, 2, &mut dst, 2, 0..2);
+        r8_flip_h_u32_band(&ok, 2, 8, 0, &mut dst, 2, 0..0);
+        r8_flip_h_u32_band(&ok, 2, 8, 2, &mut dst, 2, 0..3);
+        r8_flip_h_u32_band(&ok, 1, 8, 2, &mut dst, 2, 0..2);
+        r8_flip_h_u32_band(&ok, 2, 8, 2, &mut dst, 1, 0..2);
+        r8_flip_h_u32_band(&ok[..2], 2, 8, 2, &mut dst, 2, 0..2);
+        assert_eq!(dst, sentinel);
+
+        r8_flip_h_in_place_band(&mut dst, 2, 0, 2, 0..2);
+        r8_flip_h_in_place_band(&mut dst, 2, 6, 2, 0..2);
+        r8_flip_h_in_place_band(&mut dst, 2, 8, 0, 0..0);
+        r8_flip_h_in_place_band(&mut dst, 2, 8, 2, 0..3);
+        r8_flip_h_in_place_band(&mut dst, 1, 8, 2, 0..2);
+        r8_flip_h_in_place_band(&mut dst[..2], 2, 8, 2, 0..2);
+        assert_eq!(dst, sentinel);
     }
 }
