@@ -20320,6 +20320,370 @@ pub fn rgb565_draw_glyph_1bpp_u32(
     written
 }
 
+/// Compact 665-byte (`95 × 7` bytes) MSB-first 5×7 printable ASCII bitmap font covering
+/// `0x20..=0x7E` (`' '` through `'~'`).
+///
+/// Each byte holds 5 horizontal pixels in bits `7..=3` (MSB = leftmost column, low 3 bits `0`) so
+/// every glyph slice passes directly into [`rgb565_draw_glyph_1bpp_u32`] with `glyph_w = 5`,
+/// `glyph_h = 7` and zero runtime unpacking.
+pub const FONT_5X7_ASCII: [[u8; 7]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x20 ' '
+    [0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x20], // 0x21 '!'
+    [0x50, 0x50, 0x50, 0x00, 0x00, 0x00, 0x00], // 0x22 '"'
+    [0x50, 0x50, 0xF8, 0x50, 0xF8, 0x50, 0x50], // 0x23 '#'
+    [0x20, 0x78, 0xA0, 0x70, 0x28, 0xF0, 0x20], // 0x24 '$'
+    [0xC0, 0xC8, 0x10, 0x20, 0x40, 0x98, 0x18], // 0x25 '%'
+    [0x60, 0x90, 0xA0, 0x40, 0xA8, 0x90, 0x68], // 0x26 '&'
+    [0x20, 0x20, 0x40, 0x00, 0x00, 0x00, 0x00], // 0x27 '\''
+    [0x10, 0x20, 0x40, 0x40, 0x40, 0x20, 0x10], // 0x28 '('
+    [0x40, 0x20, 0x10, 0x10, 0x10, 0x20, 0x40], // 0x29 ')'
+    [0x00, 0x20, 0xA8, 0x70, 0xA8, 0x20, 0x00], // 0x2A '*'
+    [0x00, 0x20, 0x20, 0xF8, 0x20, 0x20, 0x00], // 0x2B '+'
+    [0x00, 0x00, 0x00, 0x00, 0x20, 0x20, 0x40], // 0x2C ','
+    [0x00, 0x00, 0x00, 0xF8, 0x00, 0x00, 0x00], // 0x2D '-'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x60], // 0x2E '.'
+    [0x08, 0x08, 0x10, 0x20, 0x40, 0x80, 0x80], // 0x2F '/'
+    [0x70, 0x88, 0x98, 0xA8, 0xC8, 0x88, 0x70], // 0x30 '0'
+    [0x20, 0x60, 0x20, 0x20, 0x20, 0x20, 0x70], // 0x31 '1'
+    [0x70, 0x88, 0x08, 0x10, 0x20, 0x40, 0xF8], // 0x32 '2'
+    [0xF8, 0x10, 0x20, 0x10, 0x08, 0x88, 0x70], // 0x33 '3'
+    [0x10, 0x30, 0x50, 0x90, 0xF8, 0x10, 0x10], // 0x34 '4'
+    [0xF8, 0x80, 0xF0, 0x08, 0x08, 0x88, 0x70], // 0x35 '5'
+    [0x30, 0x40, 0x80, 0xF0, 0x88, 0x88, 0x70], // 0x36 '6'
+    [0xF8, 0x08, 0x10, 0x20, 0x40, 0x40, 0x40], // 0x37 '7'
+    [0x70, 0x88, 0x88, 0x70, 0x88, 0x88, 0x70], // 0x38 '8'
+    [0x70, 0x88, 0x88, 0x78, 0x08, 0x10, 0x60], // 0x39 '9'
+    [0x00, 0x20, 0x20, 0x00, 0x20, 0x20, 0x00], // 0x3A ':'
+    [0x00, 0x20, 0x20, 0x00, 0x20, 0x20, 0x40], // 0x3B ';'
+    [0x10, 0x20, 0x40, 0x80, 0x40, 0x20, 0x10], // 0x3C '<'
+    [0x00, 0x00, 0xF8, 0x00, 0xF8, 0x00, 0x00], // 0x3D '='
+    [0x40, 0x20, 0x10, 0x08, 0x10, 0x20, 0x40], // 0x3E '>'
+    [0x70, 0x88, 0x08, 0x10, 0x20, 0x00, 0x20], // 0x3F '?'
+    [0x70, 0x88, 0x08, 0x68, 0xA8, 0xA8, 0x70], // 0x40 '@'
+    [0x20, 0x50, 0x88, 0x88, 0xF8, 0x88, 0x88], // 0x41 'A'
+    [0xF0, 0x88, 0x88, 0xF0, 0x88, 0x88, 0xF0], // 0x42 'B'
+    [0x70, 0x88, 0x80, 0x80, 0x80, 0x88, 0x70], // 0x43 'C'
+    [0xE0, 0x90, 0x88, 0x88, 0x88, 0x90, 0xE0], // 0x44 'D'
+    [0xF8, 0x80, 0x80, 0xF0, 0x80, 0x80, 0xF8], // 0x45 'E'
+    [0xF8, 0x80, 0x80, 0xF0, 0x80, 0x80, 0x80], // 0x46 'F'
+    [0x70, 0x88, 0x80, 0xB8, 0x88, 0x88, 0x78], // 0x47 'G'
+    [0x88, 0x88, 0x88, 0xF8, 0x88, 0x88, 0x88], // 0x48 'H'
+    [0x70, 0x20, 0x20, 0x20, 0x20, 0x20, 0x70], // 0x49 'I'
+    [0x38, 0x10, 0x10, 0x10, 0x10, 0x90, 0x60], // 0x4A 'J'
+    [0x88, 0x90, 0xA0, 0xC0, 0xA0, 0x90, 0x88], // 0x4B 'K'
+    [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0xF8], // 0x4C 'L'
+    [0x88, 0xD8, 0xA8, 0xA8, 0x88, 0x88, 0x88], // 0x4D 'M'
+    [0x88, 0x88, 0xC8, 0xA8, 0x98, 0x88, 0x88], // 0x4E 'N'
+    [0x70, 0x88, 0x88, 0x88, 0x88, 0x88, 0x70], // 0x4F 'O'
+    [0xF0, 0x88, 0x88, 0xF0, 0x80, 0x80, 0x80], // 0x50 'P'
+    [0x70, 0x88, 0x88, 0x88, 0xA8, 0x90, 0x68], // 0x51 'Q'
+    [0xF0, 0x88, 0x88, 0xF0, 0xA0, 0x90, 0x88], // 0x52 'R'
+    [0x78, 0x80, 0x80, 0x70, 0x08, 0x08, 0xF0], // 0x53 'S'
+    [0xF8, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20], // 0x54 'T'
+    [0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x70], // 0x55 'U'
+    [0x88, 0x88, 0x88, 0x88, 0x88, 0x50, 0x20], // 0x56 'V'
+    [0x88, 0x88, 0x88, 0xA8, 0xA8, 0xD8, 0x88], // 0x57 'W'
+    [0x88, 0x88, 0x50, 0x20, 0x50, 0x88, 0x88], // 0x58 'X'
+    [0x88, 0x88, 0x50, 0x20, 0x20, 0x20, 0x20], // 0x59 'Y'
+    [0xF8, 0x08, 0x10, 0x20, 0x40, 0x80, 0xF8], // 0x5A 'Z'
+    [0x70, 0x40, 0x40, 0x40, 0x40, 0x40, 0x70], // 0x5B '['
+    [0x80, 0x80, 0x40, 0x20, 0x10, 0x08, 0x08], // 0x5C '\\'
+    [0x70, 0x10, 0x10, 0x10, 0x10, 0x10, 0x70], // 0x5D ']'
+    [0x20, 0x50, 0x88, 0x00, 0x00, 0x00, 0x00], // 0x5E '^'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8], // 0x5F '_'
+    [0x40, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00], // 0x60 '`'
+    [0x00, 0x00, 0x70, 0x08, 0x78, 0x88, 0x78], // 0x61 'a'
+    [0x80, 0x80, 0xB0, 0xC8, 0x88, 0x88, 0xF0], // 0x62 'b'
+    [0x00, 0x00, 0x70, 0x80, 0x80, 0x88, 0x70], // 0x63 'c'
+    [0x08, 0x08, 0x68, 0x98, 0x88, 0x88, 0x78], // 0x64 'd'
+    [0x00, 0x00, 0x70, 0x88, 0xF8, 0x80, 0x70], // 0x65 'e'
+    [0x30, 0x48, 0x40, 0xE0, 0x40, 0x40, 0x40], // 0x66 'f'
+    [0x00, 0x78, 0x88, 0x88, 0x78, 0x08, 0x70], // 0x67 'g'
+    [0x80, 0x80, 0xB0, 0xC8, 0x88, 0x88, 0x88], // 0x68 'h'
+    [0x20, 0x00, 0x60, 0x20, 0x20, 0x20, 0x70], // 0x69 'i'
+    [0x10, 0x00, 0x30, 0x10, 0x10, 0x90, 0x60], // 0x6A 'j'
+    [0x80, 0x80, 0x90, 0xA0, 0xC0, 0xA0, 0x90], // 0x6B 'k'
+    [0x60, 0x20, 0x20, 0x20, 0x20, 0x20, 0x70], // 0x6C 'l'
+    [0x00, 0x00, 0xD0, 0xA8, 0xA8, 0xA8, 0xA8], // 0x6D 'm'
+    [0x00, 0x00, 0xB0, 0xC8, 0x88, 0x88, 0x88], // 0x6E 'n'
+    [0x00, 0x00, 0x70, 0x88, 0x88, 0x88, 0x70], // 0x6F 'o'
+    [0x00, 0x00, 0xF0, 0x88, 0xF0, 0x80, 0x80], // 0x70 'p'
+    [0x00, 0x00, 0x68, 0x98, 0x78, 0x08, 0x08], // 0x71 'q'
+    [0x00, 0x00, 0xB0, 0xC8, 0x80, 0x80, 0x80], // 0x72 'r'
+    [0x00, 0x00, 0x78, 0x80, 0x70, 0x08, 0xF0], // 0x73 's'
+    [0x40, 0x40, 0xE0, 0x40, 0x40, 0x48, 0x30], // 0x74 't'
+    [0x00, 0x00, 0x88, 0x88, 0x88, 0x98, 0x68], // 0x75 'u'
+    [0x00, 0x00, 0x88, 0x88, 0x88, 0x50, 0x20], // 0x76 'v'
+    [0x00, 0x00, 0x88, 0x88, 0xA8, 0xA8, 0x50], // 0x77 'w'
+    [0x00, 0x00, 0x88, 0x50, 0x20, 0x50, 0x88], // 0x78 'x'
+    [0x00, 0x00, 0x88, 0x88, 0x78, 0x08, 0x70], // 0x79 'y'
+    [0x00, 0x00, 0xF8, 0x10, 0x20, 0x40, 0xF8], // 0x7A 'z'
+    [0x18, 0x20, 0x20, 0x40, 0x20, 0x20, 0x18], // 0x7B '{'
+    [0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20], // 0x7C '|'
+    [0xC0, 0x20, 0x20, 0x10, 0x20, 0x20, 0xC0], // 0x7D '}'
+    [0x00, 0x00, 0x48, 0xA8, 0x90, 0x00, 0x00], // 0x7E '~'
+];
+
+#[inline(always)]
+fn glyph_5x7_ascii(ch: u8) -> &'static [u8; 7] {
+    let idx = if (0x20..=0x7E).contains(&ch) {
+        (ch - 0x20) as usize
+    } else {
+        (b'?' - 0x20) as usize
+    };
+    &FONT_5X7_ASCII[idx]
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) self-contained 5×7 printable ASCII
+/// (`0x20..=0x7E`, 665-byte [`FONT_5X7_ASCII`]) string renderer at `(x, y)` with integer `scale`
+/// and `tracking_px` inter-glyph spacing, returning the exact clipped `(drawn_width_px,
+/// drawn_height_px)`.
+///
+/// Maps non-printable or non-ASCII bytes cleanly to `'?'` (`0x3F`), delegates each glyph directly
+/// to [`rgb565_draw_glyph_1bpp_u32`], and fills inter-glyph `tracking_px` gaps with `bg` via
+/// `fill_rect_u32_sh0` when `bg_color` is `Some(bg)` (zero touches on transparent pixels when
+/// `None`). Cleanly clips to `(dst_width_px, dst_height)` and returns `(0, 0)` without writing on
+/// empty strings, zero scale, out-of-bounds origins, or truncated buffers (zero heap, zero floats,
+/// zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_ascii_5x7_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    text: &[u8],
+    scale: usize,
+    tracking_px: usize,
+    fg_color: u16,
+    bg_color: Option<u16>,
+) -> (usize, usize) {
+    if text.is_empty()
+        || scale == 0
+        || dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return (0, 0);
+    }
+
+    let Some(glyph_w_px) = 5usize.checked_mul(scale) else {
+        return (0, 0);
+    };
+    let Some(glyph_h_px) = 7usize.checked_mul(scale) else {
+        return (0, 0);
+    };
+
+    let total_w = text
+        .len()
+        .saturating_mul(glyph_w_px)
+        .saturating_add((text.len() - 1).saturating_mul(tracking_px));
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let drawn_w = if total_w < avail_w { total_w } else { avail_w };
+    let drawn_h = if glyph_h_px < avail_h {
+        glyph_h_px
+    } else {
+        avail_h
+    };
+
+    let Some(last_px) = (y + drawn_h - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + drawn_w - 1))
+    else {
+        return (0, 0);
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return (0, 0);
+    };
+    if dst_u32.len() < req_words {
+        return (0, 0);
+    }
+
+    let mut cur_x = x;
+    let last_idx = text.len() - 1;
+    for (idx, &ch) in text.iter().enumerate() {
+        if cur_x >= dst_width_px {
+            break;
+        }
+        let rows = glyph_5x7_ascii(ch);
+        let _ = rgb565_draw_glyph_1bpp_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            cur_x,
+            y,
+            rows,
+            5,
+            7,
+            scale,
+            fg_color,
+            bg_color,
+        );
+        cur_x = cur_x.saturating_add(glyph_w_px);
+        if idx < last_idx && tracking_px != 0 {
+            if let Some(bg) = bg_color.filter(|_| cur_x < dst_width_px) {
+                let _ = fill_rect_u32_sh0(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    cur_x,
+                    y,
+                    tracking_px,
+                    glyph_h_px,
+                    bg,
+                );
+            }
+            cur_x = cur_x.saturating_add(tracking_px);
+        }
+    }
+
+    (drawn_w, drawn_h)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-call translucent glass HUD pill
+/// widget combining [`rgb565_tint_rounded_rect_u32`] + [`rgb565_draw_rounded_rect_outline_u32`] +
+/// centered transparent [`rgb565_draw_ascii_5x7_u32`] label, returning the pixel count written by
+/// the rounded glass body and outline (`0` when invalid, out-of-bounds, or truncated).
+///
+/// Centers `text` inside `(x, y, rect_w, rect_h)` and clips the label strictly to the pill's
+/// interior `(x + 1 .. x + rect_w - 1, y + 1 .. y + rect_h - 1)` so long strings never overwrite
+/// the 1-px rounded border. Handles empty strings and zero scale gracefully (renders the glass
+/// pill without text), with zero heap, zero floats, zero 64-bit helpers, zero `core::fmt`, zero
+/// `memcpy`, `sb = 0`, `sh = 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_hud_pill_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    fill_color: u16,
+    alpha5: u8,
+    border_color: u16,
+    text: &[u8],
+    scale: usize,
+    tracking_px: usize,
+    text_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut written = rgb565_tint_rounded_rect_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        fill_color,
+        alpha5,
+    );
+    written += rgb565_draw_rounded_rect_outline_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        border_color,
+    );
+
+    let glyph_dims = if rect_w > 2 && rect_h > 2 && !text.is_empty() && scale != 0 {
+        5usize.checked_mul(scale).zip(7usize.checked_mul(scale))
+    } else {
+        None
+    };
+    if let Some((glyph_w_px, glyph_h_px)) = glyph_dims {
+        let tw = text
+            .len()
+            .saturating_mul(glyph_w_px)
+            .saturating_add((text.len() - 1).saturating_mul(tracking_px));
+        let th = glyph_h_px;
+        let inner_w = rect_w - 2;
+        let inner_h = rect_h - 2;
+        let tx = if tw <= inner_w {
+            x.saturating_add((rect_w - tw) >> 1)
+        } else {
+            x.saturating_add(1)
+        };
+        let ty = if th <= inner_h {
+            y.saturating_add((rect_h - th) >> 1)
+        } else {
+            y.saturating_add(1)
+        };
+        let pill_inner_r = x.saturating_add(rect_w - 1);
+        let pill_inner_b = y.saturating_add(rect_h - 1);
+        let clip_w = if pill_inner_r < dst_width_px {
+            pill_inner_r
+        } else {
+            dst_width_px
+        };
+        let clip_h = if pill_inner_b < dst_height {
+            pill_inner_b
+        } else {
+            dst_height
+        };
+        if tx < clip_w && ty < clip_h {
+            let _ = rgb565_draw_ascii_5x7_u32(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                tx,
+                ty,
+                text,
+                scale,
+                tracking_px,
+                text_color,
+                None,
+            );
+        }
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36191,6 +36555,334 @@ mod tests {
                 1,
                 fg_c,
                 Some(bg_c),
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_ascii_5x7_and_hud_pill_u32_match_oracles_and_edges() {
+        // 0. Font table size & hygiene invariants.
+        assert_eq!(core::mem::size_of_val(&FONT_5X7_ASCII), 665);
+        assert_eq!(FONT_5X7_ASCII[0], [0u8; 7]);
+        for (idx, glyph) in FONT_5X7_ASCII.iter().enumerate() {
+            let mut any_on = false;
+            for &row in glyph {
+                assert_eq!(row & 0x07, 0, "low padding bits must be zero at idx={idx}");
+                if row != 0 {
+                    any_on = true;
+                }
+            }
+            if idx != 0 {
+                assert!(any_on, "printable glyph idx={idx} must be non-empty");
+            }
+        }
+
+        let set_px = |buf: &mut [u32], idx: usize, px: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (px as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((px as u32) << 16);
+            }
+        };
+
+        // 1. rgb565_draw_ascii_5x7_u32 exact scalar oracle across scale 1..=4, tracking 0..=2,
+        //    opaque & transparent, non-ASCII sanitization, odd x/strides, and right/bottom clips.
+        let fg_c = 0xFFFFu16;
+        let bg_c = 0x1082u16;
+        let samples: [&[u8]; 5] = [b"OK", b"60 FPS", b"Az09!~", b"\x00\x1F\x7F\x80\xFF", b"A"];
+
+        for &(w, h, stride) in &[(64usize, 36usize, 64usize), (64, 36, 65)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x4B2D_7C19u32.wrapping_add((i as u32).wrapping_mul(0x0103_0507)))
+                .collect();
+
+            // Non-ASCII / control bytes must render bit-for-bit identically to '?'.
+            let mut got_bad = base.clone();
+            let mut got_q = base.clone();
+            let d_bad = rgb565_draw_ascii_5x7_u32(
+                &mut got_bad,
+                stride,
+                w,
+                h,
+                3,
+                4,
+                b"\x00\x0A\x1F\x7F\x80\xFE\xFF",
+                2,
+                1,
+                fg_c,
+                Some(bg_c),
+            );
+            let d_q = rgb565_draw_ascii_5x7_u32(
+                &mut got_q,
+                stride,
+                w,
+                h,
+                3,
+                4,
+                b"???????",
+                2,
+                1,
+                fg_c,
+                Some(bg_c),
+            );
+            assert_eq!(d_bad, d_q);
+            assert_eq!(got_bad, got_q);
+
+            // Empty string and scale == 0 return (0, 0) and leave destination untouched.
+            let mut untouched = base.clone();
+            assert_eq!(
+                rgb565_draw_ascii_5x7_u32(
+                    &mut untouched,
+                    stride,
+                    w,
+                    h,
+                    2,
+                    2,
+                    b"",
+                    2,
+                    1,
+                    fg_c,
+                    None
+                ),
+                (0, 0)
+            );
+            assert_eq!(
+                rgb565_draw_ascii_5x7_u32(
+                    &mut untouched,
+                    stride,
+                    w,
+                    h,
+                    2,
+                    2,
+                    b"HI",
+                    0,
+                    1,
+                    fg_c,
+                    Some(bg_c)
+                ),
+                (0, 0)
+            );
+            assert_eq!(untouched, base);
+
+            for &text in &samples {
+                for &scale in &[1usize, 2, 3, 4] {
+                    for &tracking in &[0usize, 1, 2] {
+                        for &(sx, sy) in &[(2usize, 2usize), (3, 1), (w - 11, h - 9)] {
+                            for &bg_opt in &[Some(bg_c), None] {
+                                let mut got = base.clone();
+                                let dims = rgb565_draw_ascii_5x7_u32(
+                                    &mut got, stride, w, h, sx, sy, text, scale, tracking, fg_c,
+                                    bg_opt,
+                                );
+
+                                // Exact pixel-by-pixel scalar oracle.
+                                let mut want = base.clone();
+                                let gw = 5 * scale;
+                                let gh = 7 * scale;
+                                let tot_w = text.len() * gw + (text.len() - 1) * tracking;
+                                let exp_w = if tot_w < w - sx { tot_w } else { w - sx };
+                                let exp_h = if gh < h - sy { gh } else { h - sy };
+                                assert_eq!(
+                                    dims,
+                                    (exp_w, exp_h),
+                                    "ascii dims s={scale} tr={tracking} ({sx},{sy}) stride={stride}"
+                                );
+
+                                let mut cx = sx;
+                                for (ci, &ch) in text.iter().enumerate() {
+                                    let gi = if (0x20..=0x7E).contains(&ch) {
+                                        (ch - 0x20) as usize
+                                    } else {
+                                        (b'?' - 0x20) as usize
+                                    };
+                                    let rows = &FONT_5X7_ASCII[gi];
+                                    for dy in 0..exp_h {
+                                        let gy = dy / scale;
+                                        for dx in 0..gw {
+                                            let px = cx + dx;
+                                            if px >= w {
+                                                break;
+                                            }
+                                            let gx = dx / scale;
+                                            let bit = (rows[gy] >> (7 - gx)) & 1;
+                                            if bit != 0 {
+                                                set_px(&mut want, (sy + dy) * stride + px, fg_c);
+                                            } else if let Some(bg) = bg_opt {
+                                                set_px(&mut want, (sy + dy) * stride + px, bg);
+                                            }
+                                        }
+                                    }
+                                    cx += gw;
+                                    if ci + 1 < text.len() && tracking != 0 {
+                                        if let Some(bg) = bg_opt {
+                                            for dy in 0..exp_h {
+                                                for dx in 0..tracking {
+                                                    let px = cx + dx;
+                                                    if px >= w {
+                                                        break;
+                                                    }
+                                                    set_px(&mut want, (sy + dy) * stride + px, bg);
+                                                }
+                                            }
+                                        }
+                                        cx += tracking;
+                                    }
+                                }
+
+                                assert_eq!(
+                                    got,
+                                    want,
+                                    "ascii parity len={} s={scale} tr={tracking} ({sx},{sy}) bg={bg_opt:?} stride={stride}",
+                                    text.len()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Full 95-glyph printable ASCII sweep at scale=1 verifying every codepoint 0x20..=0x7E.
+        let all_ascii: Vec<u8> = (0x20u8..=0x7Eu8).collect();
+        let sw = 95 * 6;
+        let sh = 9usize;
+        let mut got_all = vec![0x2222_3333u32; (sh * sw).div_ceil(2)];
+        let mut want_all = got_all.clone();
+        let dims_all =
+            rgb565_draw_ascii_5x7_u32(&mut got_all, sw, sw, sh, 0, 1, &all_ascii, 1, 1, fg_c, None);
+        assert_eq!(dims_all, (95 * 5 + 94, 7));
+        for (idx, _) in all_ascii.iter().enumerate() {
+            let _ = rgb565_draw_glyph_1bpp_u32(
+                &mut want_all,
+                sw,
+                sw,
+                sh,
+                idx * 6,
+                1,
+                &FONT_5X7_ASCII[idx],
+                5,
+                7,
+                1,
+                fg_c,
+                None,
+            );
+        }
+        assert_eq!(got_all, want_all);
+
+        // 2. rgb565_draw_hud_pill_u32 bit-exact compositional parity across scale 1..=4, empty,
+        //    centered, overflowing (border protection!), non-ASCII, odd strides, and clipping.
+        let fill_c = 0x0841u16;
+        let border_c = 0x07FFu16;
+        let text_c = 0xFFFFu16;
+        type PillCfg<'a> = (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            u8,
+            &'a [u8],
+            usize,
+            usize,
+        );
+        let pill_cases: [PillCfg<'_>; 10] = [
+            (2, 2, 54, 18, 6, 20, b"60 FPS", 1, 1),
+            (3, 3, 56, 24, 8, 16, b"OK", 2, 2),
+            (2, 2, 58, 32, 10, 24, b"A", 3, 1),
+            (1, 1, 60, 34, 6, 31, b"9", 4, 0),
+            // Empty text & scale=0 draw pill without text
+            (4, 4, 40, 16, 6, 18, b"", 2, 1),
+            (4, 4, 40, 16, 6, 18, b"SKIP", 0, 1),
+            // Overflowing long text clipped strictly inside the 1-px rounded border
+            (4, 4, 44, 16, 5, 22, b"VERY LONG TELEMETRY STRING", 1, 1),
+            // Non-ASCII sanitization inside pill
+            (5, 5, 48, 18, 6, 14, b"\x01TAG\xFF", 1, 1),
+            // Alpha = 0 (transparent glass fill, border + label only)
+            (6, 6, 46, 16, 5, 0, b"ZERO", 1, 1),
+            // Clipped at right & bottom edges + degenerate tiny pill
+            (48, 24, 32, 20, 6, 20, b"CLIP", 1, 1),
+        ];
+
+        for &(w, h, stride) in &[(64usize, 38usize, 64usize), (64, 38, 65)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x5A3C_19E7u32.wrapping_add((i as u32).wrapping_mul(0x0201_0005)))
+                .collect();
+
+            for &(px, py, pw, ph, rad, alpha5, text, scale, tr) in &pill_cases {
+                let mut got = base.clone();
+                let drawn = rgb565_draw_hud_pill_u32(
+                    &mut got, stride, w, h, px, py, pw, ph, rad, fill_c, alpha5, border_c, text,
+                    scale, tr, text_c,
+                );
+
+                let mut want = base.clone();
+                let mut exp = rgb565_tint_rounded_rect_u32(
+                    &mut want, stride, w, h, px, py, pw, ph, rad, fill_c, alpha5,
+                );
+                exp += rgb565_draw_rounded_rect_outline_u32(
+                    &mut want, stride, w, h, px, py, pw, ph, rad, border_c,
+                );
+                if pw > 2 && ph > 2 && !text.is_empty() && scale != 0 {
+                    let tw = text.len() * (5 * scale) + (text.len() - 1) * tr;
+                    let th = 7 * scale;
+                    let tx = if tw <= pw - 2 {
+                        px + ((pw - tw) >> 1)
+                    } else {
+                        px + 1
+                    };
+                    let ty = if th <= ph - 2 {
+                        py + ((ph - th) >> 1)
+                    } else {
+                        py + 1
+                    };
+                    let clip_w = if px + pw - 1 < w { px + pw - 1 } else { w };
+                    let clip_h = if py + ph - 1 < h { py + ph - 1 } else { h };
+                    if tx < clip_w && ty < clip_h {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            &mut want, stride, clip_w, clip_h, tx, ty, text, scale, tr, text_c,
+                            None,
+                        );
+                    }
+                }
+
+                assert_eq!(
+                    got, want,
+                    "hud pill parity ({px},{py}) {pw}x{ph} r={rad} a={alpha5} s={scale} stride={stride}"
+                );
+                assert_eq!(drawn, exp);
+            }
+        }
+
+        // 3. Invalid / truncated buffers return (0, 0) / 0 and leave destination untouched.
+        let sentinel = [0x6161_BEEFu32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_draw_ascii_5x7_u32(&mut trunc[..2], 16, 16, 8, 0, 0, b"AB", 1, 1, fg_c, None),
+            (0, 0)
+        );
+        assert_eq!(
+            rgb565_draw_hud_pill_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                3,
+                fill_c,
+                20,
+                border_c,
+                b"OK",
+                1,
+                1,
+                text_c,
             ),
             0
         );
