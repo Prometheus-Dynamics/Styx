@@ -15419,6 +15419,186 @@ pub const fn r8_otsu_threshold_from_hist(bins: &[u32; 256]) -> u8 {
     ((best_first + best_last) >> 1) as u8
 }
 
+#[inline(always)]
+fn shr_u64_to_u32(val: u64, shift: u32) -> u32 {
+    // Pure 32-bit shift of `val >> shift` for `shift in 0..=16`, avoiding `__lshrdi3` on RV32.
+    let lo = val as u32;
+    let hi = (val >> 32) as u32;
+    if shift == 0 {
+        lo
+    } else {
+        (lo >> shift) | (hi << (32 - shift))
+    }
+}
+
+#[inline(always)]
+fn mul_div_1000_u40(n: u64, permille: u32) -> u64 {
+    // Exact `floor(n * permille / 1000)` for any `n < 256 * 2^32` and `permille <= 1000`.
+    // Uses `2^32 = 4_294_967 * 1000 + 296` with pure 32-bit arithmetic and 32x32->64 widening
+    // multiply (zero `__udivdi3`, zero `__muldi3`).
+    let lo = n as u32;
+    let hi = (n >> 32) as u32;
+    let lo_q = lo / 1000;
+    let lo_r = lo - lo_q * 1000;
+    let r_sum = hi * 296 + lo_r;
+    let r_q = r_sum / 1000;
+    let r_rem = r_sum - r_q * 1000;
+    let q = hi * 4_294_967 + lo_q + r_q;
+    (q as u64) * (permille as u64) + (((r_rem * permille) / 1000) as u64)
+}
+
+/// Pure-integer `#![no_std]` exact CDF histogram equalization LUT builder from a 256-bin `R8`
+/// histogram (`hist`).
+///
+/// Maps `[first_nonzero_cdf .. total]` monotonically onto `[0..=255]` using exact rounded 32-bit
+/// arithmetic (`round(255 * (cdf[i] - first_nonzero_cdf) / (total - first_nonzero_cdf))`),
+/// scaling only when `total - first_nonzero_cdf > 16_777_215` so arbitrary `[u32; 256]` counts
+/// never overflow (zero floats, zero `__udivdi3`, zero `__muldi3`, zero `__lshrdi3`, zero
+/// `core::fmt`). Writes the identity LUT (`lut[i] = i as u8`) for empty or single-bin uniform
+/// histograms.
+///
+/// Pairs directly with [`r8_histogram_u32_band`] and [`r8_apply_lut_u32_band`].
+pub fn r8_build_equalize_lut_from_hist(hist: &[u32; 256], lut: &mut [u8; 256]) {
+    let mut total_64 = 0u64;
+    let mut first_bin = 256usize;
+    let mut first_cdf_64 = 0u64;
+    let mut i = 0usize;
+    while i < 256 {
+        let c = hist[i];
+        if c != 0 {
+            if first_bin == 256 {
+                first_bin = i;
+                first_cdf_64 = c as u64;
+            }
+            total_64 += c as u64;
+        }
+        i += 1;
+    }
+
+    if total_64 == 0 {
+        fill_identity_lut_256(lut);
+        return;
+    }
+    let denom_64 = total_64 - first_cdf_64;
+    if denom_64 == 0 {
+        fill_identity_lut_256(lut);
+        return;
+    }
+
+    // Scale `denom_64` into `1..=16_777_215` (`2^24 - 1`) only if needed so
+    // `num_s * 255 + (denom_s >> 1)` always fits in `u32` (exact with `shift == 0` up to 16.7 MP).
+    let mut shift = 0u32;
+    let mut tmp = denom_64;
+    while tmp > 16_777_215 {
+        tmp >>= 1;
+        shift += 1;
+    }
+    let denom_s = tmp as u32;
+    let half_denom = denom_s >> 1;
+
+    let mut b = 0usize;
+    while b <= first_bin {
+        lut[b] = 0;
+        b += 1;
+    }
+
+    let mut num_64 = 0u64;
+    let mut prev_out = 0u8;
+    while b < 256 {
+        let c = hist[b];
+        if c != 0 {
+            num_64 += c as u64;
+            let num_s = shr_u64_to_u32(num_64, shift);
+            prev_out = ((num_s * 255 + half_denom) / denom_s) as u8;
+        }
+        lut[b] = prev_out;
+        b += 1;
+    }
+}
+
+/// Pure-integer `#![no_std]` clipped percentile linear contrast-stretch LUT builder from a 256-bin
+/// `R8` histogram (`hist`).
+///
+/// Computes the `low_permille`..`high_permille` (`0..=1000`, e.g. `20..980` for P2..P98) luma
+/// bounds `(lo_bin, hi_bin)` using exact 40-bit rank arithmetic (`mul_div_1000_u40`), then maps
+/// `<= lo_bin` to `0`, `>= hi_bin` to `255`, and `(lo_bin..hi_bin)` linearly onto `0..=255` with
+/// a single Q16 reciprocal multiply (zero floats, zero `__udivdi3`, zero `__muldi3`, zero
+/// `core::fmt`, overflow-safe for arbitrary `[u32; 256]` histograms including `> 16M` pixels).
+///
+/// Writes the identity LUT (`lut[i] = i as u8`) when `hist` is empty, `low_permille >=
+/// high_permille`, or `lo_bin >= hi_bin`. Pairs directly with [`r8_histogram_u32_band`] and
+/// [`r8_apply_lut_u32_band`].
+pub fn r8_build_percentile_stretch_lut_from_hist(
+    hist: &[u32; 256],
+    low_permille: u16,
+    high_permille: u16,
+    lut: &mut [u8; 256],
+) {
+    let mut total_64 = 0u64;
+    let mut i = 0usize;
+    while i < 256 {
+        total_64 += hist[i] as u64;
+        i += 1;
+    }
+    let lo_p = if low_permille > 1000 {
+        1000u32
+    } else {
+        low_permille as u32
+    };
+    let hi_p = if high_permille > 1000 {
+        1000u32
+    } else {
+        high_permille as u32
+    };
+    if total_64 == 0 || lo_p >= hi_p {
+        fill_identity_lut_256(lut);
+        return;
+    }
+
+    let last_idx = total_64 - 1;
+    let lo_rank = mul_div_1000_u40(last_idx, lo_p);
+    let hi_rank = mul_div_1000_u40(last_idx, hi_p);
+
+    let mut lo_bin = 0u32;
+    let mut hi_bin = 255u32;
+    let mut found_lo = 0u32;
+    let mut acc = 0u64;
+    let mut b = 0usize;
+    while b < 256 {
+        acc += hist[b] as u64;
+        if found_lo == 0 && acc > lo_rank {
+            lo_bin = b as u32;
+            found_lo = 1;
+        }
+        if acc > hi_rank {
+            hi_bin = b as u32;
+            break;
+        }
+        b += 1;
+    }
+
+    if lo_bin >= hi_bin {
+        fill_identity_lut_256(lut);
+        return;
+    }
+
+    let span = hi_bin - lo_bin;
+    let scale_q16 = ((255u32 << 16) + (span >> 1)) / span;
+    let mut v = 0usize;
+    while v < 256 {
+        let vu = v as u32;
+        lut[v] = if vu <= lo_bin {
+            0
+        } else if vu >= hi_bin {
+            255
+        } else {
+            let mapped = ((vu - lo_bin) * scale_q16 + 32_768) >> 16;
+            if mapped > 255 { 255 } else { mapped as u8 }
+        };
+        v += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -27831,5 +28011,318 @@ mod tests {
                 assert_eq!(split_dst, want, "lut split pixels {lut_name} {w}x{h}");
             }
         }
+    }
+
+    #[test]
+    fn r8_build_equalize_and_percentile_stretch_luts_match_oracles_and_edges() {
+        let mut identity = [0u8; 256];
+        for (i, slot) in identity.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+
+        let assert_monotonic = |lut: &[u8; 256], label: &str| {
+            for i in 0..255 {
+                assert!(
+                    lut[i] <= lut[i + 1],
+                    "non-monotonic {label} at {i}: {} > {}",
+                    lut[i],
+                    lut[i + 1]
+                );
+            }
+        };
+
+        let equalize_u128_oracle = |hist: &[u32; 256]| -> [u8; 256] {
+            let mut total = 0u128;
+            let mut first_cdf = 0u128;
+            let mut found = false;
+            for &c in hist {
+                if c != 0 {
+                    if !found {
+                        first_cdf = c as u128;
+                        found = true;
+                    }
+                    total += c as u128;
+                }
+            }
+            if !found || total == first_cdf {
+                return identity;
+            }
+            let denom = total - first_cdf;
+            let mut out = [0u8; 256];
+            let mut cdf = 0u128;
+            for (i, &c) in hist.iter().enumerate() {
+                cdf += c as u128;
+                if cdf <= first_cdf {
+                    out[i] = 0;
+                } else {
+                    let num = cdf - first_cdf;
+                    out[i] = ((num * 255 + (denom >> 1)) / denom) as u8;
+                }
+            }
+            out
+        };
+
+        let stretch_u128_oracle =
+            |hist: &[u32; 256], low_permille: u16, high_permille: u16| -> ([u8; 256], [u8; 256]) {
+                let mut total = 0u128;
+                for &c in hist {
+                    total += c as u128;
+                }
+                let lo_p = if low_permille > 1000 {
+                    1000u128
+                } else {
+                    low_permille as u128
+                };
+                let hi_p = if high_permille > 1000 {
+                    1000u128
+                } else {
+                    high_permille as u128
+                };
+                if total == 0 || lo_p >= hi_p {
+                    return (identity, identity);
+                }
+                let last_idx = total - 1;
+                let lo_rank = (last_idx * lo_p) / 1000;
+                let hi_rank = (last_idx * hi_p) / 1000;
+                let mut lo_bin = 0usize;
+                let mut hi_bin = 255usize;
+                let mut found_lo = false;
+                let mut acc = 0u128;
+                for (b, &c) in hist.iter().enumerate() {
+                    acc += c as u128;
+                    if !found_lo && acc > lo_rank {
+                        lo_bin = b;
+                        found_lo = true;
+                    }
+                    if acc > hi_rank {
+                        hi_bin = b;
+                        break;
+                    }
+                }
+                if lo_bin >= hi_bin {
+                    return (identity, identity);
+                }
+                let span = (hi_bin - lo_bin) as u32;
+                let scale_q16 = ((255u32 << 16) + (span >> 1)) / span;
+                let mut q16_lut = [0u8; 256];
+                let mut exact_lut = [0u8; 256];
+                for v in 0..256 {
+                    if v <= lo_bin {
+                        q16_lut[v] = 0;
+                        exact_lut[v] = 0;
+                    } else if v >= hi_bin {
+                        q16_lut[v] = 255;
+                        exact_lut[v] = 255;
+                    } else {
+                        let d = (v - lo_bin) as u32;
+                        let m = (d * scale_q16 + 32_768) >> 16;
+                        q16_lut[v] = if m > 255 { 255 } else { m as u8 };
+                        exact_lut[v] = ((d * 255 + (span >> 1)) / span) as u8;
+                    }
+                }
+                (q16_lut, exact_lut)
+            };
+
+        // 1. Degenerate histograms: empty, single-bin constant, invalid permille ranges.
+        let mut lut = [0xAAu8; 256];
+        r8_build_equalize_lut_from_hist(&[0u32; 256], &mut lut);
+        assert_eq!(lut, identity, "equalize empty");
+        r8_build_percentile_stretch_lut_from_hist(&[0u32; 256], 20, 980, &mut lut);
+        assert_eq!(lut, identity, "stretch empty");
+
+        for b in [0usize, 1, 128, 255] {
+            let mut single = [0u32; 256];
+            single[b] = 50_000;
+            r8_build_equalize_lut_from_hist(&single, &mut lut);
+            assert_eq!(lut, identity, "equalize single bin {b}");
+            r8_build_percentile_stretch_lut_from_hist(&single, 20, 980, &mut lut);
+            assert_eq!(lut, identity, "stretch single bin {b}");
+        }
+
+        // Single-bin at u32::MAX must also return identity without overflow.
+        let mut max_single = [0u32; 256];
+        max_single[77] = u32::MAX;
+        r8_build_equalize_lut_from_hist(&max_single, &mut lut);
+        assert_eq!(lut, identity, "equalize u32::MAX single bin");
+        r8_build_percentile_stretch_lut_from_hist(&max_single, 20, 980, &mut lut);
+        assert_eq!(lut, identity, "stretch u32::MAX single bin");
+
+        // Flat uniform histogram across all 256 bins equalizes to exact identity.
+        let flat = [100u32; 256];
+        r8_build_equalize_lut_from_hist(&flat, &mut lut);
+        assert_eq!(lut, identity, "equalize flat 256-bin");
+
+        // 2. Narrow band, 2-bin adjacent, skewed, bimodal, and random PRNG histograms.
+        let mut cases: Vec<(&str, [u32; 256])> = Vec::new();
+
+        let mut two_adj = [0u32; 256];
+        two_adj[100] = 50;
+        two_adj[101] = 50;
+        cases.push(("two_adj", two_adj));
+
+        let mut narrow = [0u32; 256];
+        for (idx, slot) in narrow.iter_mut().enumerate().take(121).skip(80) {
+            *slot = 50 + ((idx as u32) * 13) % 70;
+        }
+        cases.push(("narrow_80_120", narrow));
+
+        let mut dark = [0u32; 256];
+        for (idx, slot) in dark.iter_mut().enumerate().take(48) {
+            *slot = (48 - idx as u32) * 37;
+        }
+        dark[240] = 5; // sparse bright specular outlier
+        cases.push(("dark_with_outlier", dark));
+
+        let mut bright = [0u32; 256];
+        bright[12] = 4; // sparse dark outlier
+        for (idx, slot) in bright.iter_mut().enumerate().skip(190) {
+            *slot = (idx as u32 - 189) * 29;
+        }
+        cases.push(("bright_with_outlier", bright));
+
+        let mut collapsed_pct = [0u32; 256];
+        collapsed_pct[50] = 10;
+        collapsed_pct[120] = 10_000;
+        collapsed_pct[200] = 10;
+        cases.push(("collapsed_p2_p98", collapsed_pct));
+
+        let mut seed = 0xB490_1357u32;
+        for s in 0..8 {
+            let mut h = [0u32; 256];
+            for slot in &mut h {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Mix zeros and varying weights.
+                *slot = if (seed >> 28) < 4 {
+                    0
+                } else {
+                    (seed >> 18) & 0x3FF
+                };
+            }
+            cases.push((
+                match s {
+                    0 => "rand0",
+                    1 => "rand1",
+                    2 => "rand2",
+                    3 => "rand3",
+                    4 => "rand4",
+                    5 => "rand5",
+                    6 => "rand6",
+                    _ => "rand7",
+                },
+                h,
+            ));
+        }
+
+        for (name, hist) in &cases {
+            let want_eq = equalize_u128_oracle(hist);
+            r8_build_equalize_lut_from_hist(hist, &mut lut);
+            assert_eq!(lut, want_eq, "equalize exact parity {name}");
+            assert_monotonic(&lut, name);
+
+            for &(lp, hp) in &[
+                (0u16, 1000u16),
+                (20, 980),
+                (50, 950),
+                (100, 900),
+                (500, 500),
+                (900, 100),
+                (20, 1500),
+            ] {
+                let (want_q16, want_exact) = stretch_u128_oracle(hist, lp, hp);
+                r8_build_percentile_stretch_lut_from_hist(hist, lp, hp, &mut lut);
+                assert_eq!(lut, want_q16, "stretch Q16 parity {name} ({lp}..{hp})");
+                assert_monotonic(&lut, name);
+                for v in 0..256 {
+                    assert!(
+                        lut[v].abs_diff(want_exact[v]) <= 1,
+                        "stretch rational {name} ({lp}..{hp}) v={v}: got={} exact={}",
+                        lut[v],
+                        want_exact[v]
+                    );
+                }
+            }
+        }
+
+        // 3. >16M pixels and >u32::MAX overflow safety tests.
+        let mut asym_huge = [0u32; 256];
+        asym_huge[10] = 30_000_000;
+        asym_huge[200] = 1;
+        r8_build_equalize_lut_from_hist(&asym_huge, &mut lut);
+        assert_eq!(lut, equalize_u128_oracle(&asym_huge), "equalize asym 30M");
+        assert_monotonic(&lut, "equalize asym 30M");
+
+        let mut tri_huge = [0u32; 256];
+        tri_huge[40] = 10_000_000;
+        tri_huge[120] = 10_000_000;
+        tri_huge[200] = 10_000_000;
+        r8_build_equalize_lut_from_hist(&tri_huge, &mut lut);
+        assert_eq!(lut, equalize_u128_oracle(&tri_huge), "equalize 30M tri");
+        assert_monotonic(&lut, "equalize 30M tri");
+
+        // >u32::MAX total pixels (~5.01e9 pixels) tests 40-bit rank math and u64 shift scaling.
+        let mut over_u32_max = [0u32; 256];
+        over_u32_max[20] = 10_000_000;
+        over_u32_max[100] = 2_000_000_000;
+        over_u32_max[160] = 1_500_000_000;
+        over_u32_max[220] = 1_500_000_000;
+        r8_build_equalize_lut_from_hist(&over_u32_max, &mut lut);
+        let want_over_eq = equalize_u128_oracle(&over_u32_max);
+        assert_monotonic(&lut, "equalize >u32::MAX");
+        for v in 0..256 {
+            assert!(
+                lut[v].abs_diff(want_over_eq[v]) <= 1,
+                "equalize >u32::MAX v={v}: got={} want={}",
+                lut[v],
+                want_over_eq[v]
+            );
+        }
+        let (want_over_q16, _) = stretch_u128_oracle(&over_u32_max, 20, 980);
+        r8_build_percentile_stretch_lut_from_hist(&over_u32_max, 20, 980, &mut lut);
+        assert_eq!(lut, want_over_q16, "stretch >u32::MAX exact parity");
+        assert_monotonic(&lut, "stretch >u32::MAX");
+
+        // All bins at 20_000_000 (total = 5.12e9 > u32::MAX) still equalizes to ~identity.
+        let giant_flat = [20_000_000u32; 256];
+        r8_build_equalize_lut_from_hist(&giant_flat, &mut lut);
+        assert_monotonic(&lut, "equalize 5.12B flat");
+        for (v, &out) in lut.iter().enumerate() {
+            assert!(out.abs_diff(v as u8) <= 1, "5.12B flat v={v}: got={out}");
+        }
+
+        // 4. End-to-end histogram -> equalize/stretch LUT -> r8_apply_lut_u32_band trio.
+        let (fw, fh) = (64usize, 32usize);
+        let stride = fw / 4;
+        let mut frame = vec![0u32; stride * fh];
+        for y in 0..fh {
+            for x in 0..fw {
+                let v = (60 + ((x * 80) / (fw - 1))) as u8;
+                let wi = y * stride + (x >> 2);
+                let sh = (x & 3) * 8;
+                frame[wi] |= (v as u32) << sh;
+            }
+        }
+        let mut fhist = [0u32; 256];
+        assert_eq!(
+            r8_histogram_u32_band(&frame, stride, fw, fh, 0..fh, &mut fhist),
+            (fw * fh) as u32
+        );
+
+        let mut eq_lut = [0u8; 256];
+        let mut st_lut = [0u8; 256];
+        r8_build_equalize_lut_from_hist(&fhist, &mut eq_lut);
+        r8_build_percentile_stretch_lut_from_hist(&fhist, 20, 980, &mut st_lut);
+        assert_eq!(eq_lut[60], 0);
+        assert_eq!(eq_lut[140], 255);
+        assert_eq!(st_lut[60], 0);
+        assert_eq!(st_lut[140], 255);
+
+        let mut eq_out = vec![0u32; stride * fh];
+        let mut st_out = vec![0u32; stride * fh];
+        r8_apply_lut_u32_band(&frame, stride, fw, fh, &eq_lut, &mut eq_out, stride, 0..fh);
+        r8_apply_lut_u32_band(&frame, stride, fw, fh, &st_lut, &mut st_out, stride, 0..fh);
+        assert_eq!((eq_out[0] & 0xFF) as u8, 0);
+        assert_eq!(((eq_out[stride - 1] >> 24) & 0xFF) as u8, 255);
+        assert_eq!((st_out[0] & 0xFF) as u8, 0);
+        assert_eq!(((st_out[stride - 1] >> 24) & 0xFF) as u8, 255);
     }
 }
