@@ -25567,6 +25567,134 @@ pub fn rgb565_le_to_r8_4x_band(
     out_rows * dst_row_words
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready exact `2:1` center-sampled
+/// little-endian `RGB565 -> RGB565` thumbnail/PiP downscaler (e.g. `640×360 -> 320×180`,
+/// `640×480 -> 320×240`), returning the number of aligned `u32` output words written (`2` packed
+/// `RGB565-LE` pixels per word, `0` on invalid dimensions or truncated buffers).
+///
+/// Requires `src_width_px` to be a non-zero multiple of `4` and `src_height >= 2` (output
+/// dimensions `(src_width_px >> 1) × (src_height >> 1)`). For each output row `dy` in
+/// `dst_y_range`, samples 1 of every 2 source rows (`(dy << 1) + 1`) and packs the odd high
+/// halfwords (`ox * 2 + 1`) from 2 contiguous `u32` words via `as_chunks::<2>()` with zero inner
+/// bounds checks into one aligned `u32` store starting at band-local row `0` (zero heap, zero
+/// floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_le_to_rgb565_le_2x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_y_range: Range<usize>,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+) -> usize {
+    if src_width_px < 4 || (src_width_px & 3) != 0 || src_height < 2 || dst_y_range.is_empty() {
+        return 0;
+    }
+    let dst_h = src_height >> 1;
+    if dst_y_range.end > dst_h {
+        return 0;
+    }
+    let src_words = src_width_px >> 1;
+    let dst_row_words = src_width_px >> 2;
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_row_words {
+        return 0;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return 0;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return 0;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return 0;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let s_off = ((dy << 1) + 1) * src_stride_u32;
+        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<2>();
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+        for (dst_slot, c) in drow.iter_mut().zip(chunks) {
+            *dst_slot = (c[0] >> 16) | (c[1] & 0xFFFF_0000);
+        }
+    }
+
+    out_rows * dst_row_words
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready exact `4:1` center-sampled
+/// little-endian `RGB565 -> RGB565` thumbnail/PiP downscaler (e.g. `1280×720 -> 320×180`,
+/// `640×360 -> 160×90`), returning the number of aligned `u32` output words written (`2` packed
+/// `RGB565-LE` pixels per word, `0` on invalid dimensions or truncated buffers).
+///
+/// Requires `src_width_px` to be a non-zero multiple of `8` and `src_height >= 4` (output
+/// dimensions `(src_width_px >> 2) × (src_height >> 2)`). For each output row `dy` in
+/// `dst_y_range`, samples 1 of every 4 source rows (`(dy << 2) + 2`) and packs the low halfwords
+/// (`ox * 4 + 2`) from `c[1]` and `c[3]` of every 4 `u32` words via `as_chunks::<4>()` with zero
+/// inner bounds checks into one aligned `u32` store starting at band-local row `0` (zero heap,
+/// zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_le_to_rgb565_le_4x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_y_range: Range<usize>,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+) -> usize {
+    if src_width_px < 8 || (src_width_px & 7) != 0 || src_height < 4 || dst_y_range.is_empty() {
+        return 0;
+    }
+    let dst_h = src_height >> 2;
+    if dst_y_range.end > dst_h {
+        return 0;
+    }
+    let src_words = src_width_px >> 1;
+    let dst_row_words = src_width_px >> 3;
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_row_words {
+        return 0;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return 0;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return 0;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return 0;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let s_off = ((dy << 2) + 2) * src_stride_u32;
+        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<4>();
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+        for (dst_slot, c) in drow.iter_mut().zip(chunks) {
+            *dst_slot = (c[1] & 0xFFFF) | (c[3] << 16);
+        }
+    }
+
+    out_rows * dst_row_words
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46362,6 +46490,235 @@ mod tests {
         );
         assert_eq!(
             rgb565_le_to_r8_4x_band(&src, 8, 16, 4, 0..1, &mut dst[..0], 1),
+            0
+        );
+        assert_eq!(dst, snap);
+    }
+
+    #[test]
+    fn rgb565_le_to_rgb565_le_2x_and_4x_band_match_oracles_and_smp_splits() {
+        // 1. rgb565_le_to_rgb565_le_2x_band: exact 2:1 center-sampled (ox*2+1, oy*2+1) + SMP splits.
+        let cases_2x: &[(usize, usize, usize, usize)] = &[
+            (640, 360, 320, 160), // 320x180 tight
+            (640, 360, 333, 173), // 320x180 padded src & dst strides
+            (640, 480, 324, 165), // 320x240
+            (4, 3, 3, 2),         // 2x1 edge odd src_height
+        ];
+        for &(sw, sh, src_stride, dst_stride) in cases_2x {
+            let dw = sw >> 1;
+            let dh = sh >> 1;
+            let dst_words = dw >> 1;
+            let src_words = sw >> 1;
+            let mut src_u32 = vec![0xA55A_5AA5u32; sh * src_stride];
+            for y in 0..sh {
+                for wx in 0..src_words {
+                    let x0 = wx << 1;
+                    let x1 = x0 + 1;
+                    let p0 = ((x0 * 13 + y * 29 + 7) & 0xFFFF) as u16;
+                    let p1 = ((x1 * 13 + y * 29 + 7) & 0xFFFF) as u16;
+                    src_u32[y * src_stride + wx] = (p0 as u32) | ((p1 as u32) << 16);
+                }
+            }
+
+            let mut oracle = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            for dy in 0..dh {
+                let sy = (dy << 1) + 1;
+                for dx_w in 0..dst_words {
+                    let ox0 = dx_w << 1;
+                    let ox1 = ox0 + 1;
+                    let sx0 = (ox0 << 1) + 1;
+                    let sx1 = (ox1 << 1) + 1;
+                    let px0 = (src_u32[sy * src_stride + (sx0 >> 1)] >> 16) as u16;
+                    let px1 = (src_u32[sy * src_stride + (sx1 >> 1)] >> 16) as u16;
+                    oracle[dy * dst_stride + dx_w] = (px0 as u32) | ((px1 as u32) << 16);
+                }
+            }
+
+            let mut full = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            assert_eq!(
+                rgb565_le_to_rgb565_le_2x_band(
+                    &src_u32,
+                    src_stride,
+                    sw,
+                    sh,
+                    0..dh,
+                    &mut full,
+                    dst_stride
+                ),
+                dh * dst_words
+            );
+            assert_eq!(
+                full, oracle,
+                "rgb565_le_to_rgb565_le_2x mismatch on {sw}x{sh}"
+            );
+
+            if dh >= 2 {
+                let mid = dh / 2;
+                let mut split = vec![0xDEAD_BEEFu32; dh * dst_stride];
+                assert_eq!(
+                    rgb565_le_to_rgb565_le_2x_band(
+                        &src_u32,
+                        src_stride,
+                        sw,
+                        sh,
+                        0..mid,
+                        &mut split[..mid * dst_stride],
+                        dst_stride,
+                    ),
+                    mid * dst_words
+                );
+                assert_eq!(
+                    rgb565_le_to_rgb565_le_2x_band(
+                        &src_u32,
+                        src_stride,
+                        sw,
+                        sh,
+                        mid..dh,
+                        &mut split[mid * dst_stride..],
+                        dst_stride,
+                    ),
+                    (dh - mid) * dst_words
+                );
+                assert_eq!(split, full, "rgb565_le_to_rgb565_le_2x SMP split mismatch");
+            }
+        }
+
+        // 2. rgb565_le_to_rgb565_le_4x_band: exact 4:1 center-sampled (ox*4+2, oy*4+2) + SMP splits.
+        let cases_4x: &[(usize, usize, usize, usize)] = &[
+            (1280, 720, 640, 160), // 320x180 tight
+            (1280, 720, 653, 171), // 320x180 padded src & dst strides
+            (640, 360, 320, 80),   // 160x90 tight
+            (8, 7, 5, 2),          // 2x1 edge odd src_height
+        ];
+        for &(sw, sh, src_stride, dst_stride) in cases_4x {
+            let dw = sw >> 2;
+            let dh = sh >> 2;
+            let dst_words = dw >> 1;
+            let src_words = sw >> 1;
+            let mut src_u32 = vec![0x5AA5_A55Au32; sh * src_stride];
+            for y in 0..sh {
+                for wx in 0..src_words {
+                    let x0 = wx << 1;
+                    let x1 = x0 + 1;
+                    let p0 = ((x0 * 17 + y * 31 + 11) & 0xFFFF) as u16;
+                    let p1 = ((x1 * 17 + y * 31 + 11) & 0xFFFF) as u16;
+                    src_u32[y * src_stride + wx] = (p0 as u32) | ((p1 as u32) << 16);
+                }
+            }
+
+            let mut oracle = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            for dy in 0..dh {
+                let sy = (dy << 2) + 2;
+                for dx_w in 0..dst_words {
+                    let ox0 = dx_w << 1;
+                    let ox1 = ox0 + 1;
+                    let sx0 = (ox0 << 2) + 2;
+                    let sx1 = (ox1 << 2) + 2;
+                    let px0 = (src_u32[sy * src_stride + (sx0 >> 1)] & 0xFFFF) as u16;
+                    let px1 = (src_u32[sy * src_stride + (sx1 >> 1)] & 0xFFFF) as u16;
+                    oracle[dy * dst_stride + dx_w] = (px0 as u32) | ((px1 as u32) << 16);
+                }
+            }
+
+            let mut full = vec![0xDEAD_BEEFu32; dh * dst_stride];
+            assert_eq!(
+                rgb565_le_to_rgb565_le_4x_band(
+                    &src_u32,
+                    src_stride,
+                    sw,
+                    sh,
+                    0..dh,
+                    &mut full,
+                    dst_stride
+                ),
+                dh * dst_words
+            );
+            assert_eq!(
+                full, oracle,
+                "rgb565_le_to_rgb565_le_4x mismatch on {sw}x{sh}"
+            );
+
+            if dh >= 2 {
+                let mid = dh / 2;
+                let mut split = vec![0xDEAD_BEEFu32; dh * dst_stride];
+                assert_eq!(
+                    rgb565_le_to_rgb565_le_4x_band(
+                        &src_u32,
+                        src_stride,
+                        sw,
+                        sh,
+                        0..mid,
+                        &mut split[..mid * dst_stride],
+                        dst_stride,
+                    ),
+                    mid * dst_words
+                );
+                assert_eq!(
+                    rgb565_le_to_rgb565_le_4x_band(
+                        &src_u32,
+                        src_stride,
+                        sw,
+                        sh,
+                        mid..dh,
+                        &mut split[mid * dst_stride..],
+                        dst_stride,
+                    ),
+                    (dh - mid) * dst_words
+                );
+                assert_eq!(split, full, "rgb565_le_to_rgb565_le_4x SMP split mismatch");
+            }
+        }
+
+        // 3. Invalid args & truncated buffers return 0 untouched.
+        let src = vec![0u32; 4 * 4];
+        let mut dst = vec![0xCAFE_BABEu32; 4];
+        let snap = dst.clone();
+        assert_eq!(
+            rgb565_le_to_rgb565_le_2x_band(&src, 2, 2, 4, 0..1, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_2x_band(&src, 2, 4, 1, 0..1, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_2x_band(&src, 1, 4, 4, 0..1, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_2x_band(&src, 2, 4, 4, 0..0, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_2x_band(&src, 2, 4, 4, 0..3, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_2x_band(&src, 2, 4, 4, 0..2, &mut dst[..1], 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_4x_band(&src, 4, 6, 4, 0..1, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_4x_band(&src, 4, 8, 3, 0..1, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_4x_band(&src, 3, 8, 4, 0..1, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_4x_band(&src, 4, 8, 4, 0..0, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_4x_band(&src, 4, 8, 4, 0..2, &mut dst, 1),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_rgb565_le_4x_band(&src, 4, 8, 4, 0..1, &mut dst[..0], 1),
             0
         );
         assert_eq!(dst, snap);
