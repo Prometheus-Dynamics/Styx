@@ -10307,6 +10307,297 @@ pub fn r8_sobel_grad_mag_band(
     }
 }
 
+#[inline(always)]
+fn overlay_rgb565_pair_masked(dst: &mut u32, pair_mask_lo16: u32, hl_pair: u32) {
+    if pair_mask_lo16 == 0 {
+        return;
+    }
+    if pair_mask_lo16 == 0x0000_FFFF {
+        *dst = hl_pair;
+    } else {
+        let t = (pair_mask_lo16 & 0x0000_00FF) | ((pair_mask_lo16 & 0x0000_FF00) << 8);
+        let mask32 = t | (t << 8);
+        let cur = *dst;
+        *dst = cur ^ ((cur ^ hl_pair) & mask32);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn rgb565_overlay_focus_peaking_band_impl<const BIG_ENDIAN: bool>(
+    dst_rgb565_u32: &mut [u32],
+    dst_stride_u32: usize,
+    grad_u32: &[u32],
+    grad_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    edge_thresh: u8,
+    highlight_rgb565: u16,
+    y_range: Range<usize>,
+) {
+    if width_px < 2
+        || (width_px & 1) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let dst_row_words = width_px / 2;
+    let grad_row_words = width_px.div_ceil(4);
+    if dst_stride_u32 < dst_row_words || grad_stride_u32 < grad_row_words {
+        return;
+    }
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    let Some(req_grad) = (y_range.end - 1)
+        .checked_mul(grad_stride_u32)
+        .and_then(|n| n.checked_add(grad_row_words))
+    else {
+        return;
+    };
+    if dst_rgb565_u32.len() < req_dst || grad_u32.len() < req_grad {
+        return;
+    }
+
+    let thresh_splat = (edge_thresh as u32).wrapping_mul(0x0101_0101);
+    let hl_px = if BIG_ENDIAN {
+        highlight_rgb565.swap_bytes() as u32
+    } else {
+        highlight_rgb565 as u32
+    };
+    let hl_pair = hl_px | (hl_px << 16);
+    let full_quads = width_px / 4;
+    let has_tail = (width_px & 2) != 0;
+    let y_start = y_range.start;
+
+    for y in y_range {
+        let g_off = y * grad_stride_u32;
+        let grow = &grad_u32[g_off..g_off + grad_row_words];
+        let d_off = (y - y_start) * dst_stride_u32;
+        let drow = &mut dst_rgb565_u32[d_off..d_off + dst_row_words];
+
+        let mut wx = 0usize;
+        while wx < full_quads {
+            let ge = u8x4_ge_mask(grow[wx], thresh_splat);
+            if ge != 0 {
+                let dx = wx * 2;
+                overlay_rgb565_pair_masked(&mut drow[dx], ge & 0x0000_FFFF, hl_pair);
+                overlay_rgb565_pair_masked(&mut drow[dx + 1], ge >> 16, hl_pair);
+            }
+            wx += 1;
+        }
+        if has_tail {
+            let ge = u8x4_ge_mask(grow[full_quads], thresh_splat);
+            let lo = ge & 0x0000_FFFF;
+            if lo != 0 {
+                overlay_rgb565_pair_masked(&mut drow[full_quads * 2], lo, hl_pair);
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) in-place focus-peaking overlay onto a
+/// little-endian `RGB565` viewport band from a packed `R8` gradient-magnitude map (such as
+/// [`r8_sobel_grad_mag_band`]).
+///
+/// For each 4-pixel `u32` gradient word (`2` `RGB565` `u32` words), tests all 4 lanes via SWAR
+/// `grad >= edge_thresh` and fast-skips all-below-threshold quads with zero destination reads or
+/// writes. Pixels at or above `edge_thresh` are replaced with `highlight_rgb565` (little-endian
+/// halfword layout) via aligned `u32` loads/stores only.
+///
+/// Operates on band-local rows `0..y_range.len()` of `dst_rgb565_u32` against global rows `y_range`
+/// of `grad_u32` for lock-free N-core splits. Requires `width_px` non-zero even, `height >= 1`,
+/// and sufficient slice lengths; returns without modifying `dst_rgb565_u32` on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_overlay_focus_peaking_le_band(
+    dst_rgb565_u32: &mut [u32],
+    dst_stride_u32: usize,
+    grad_u32: &[u32],
+    grad_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    edge_thresh: u8,
+    highlight_rgb565: u16,
+    y_range: Range<usize>,
+) {
+    rgb565_overlay_focus_peaking_band_impl::<false>(
+        dst_rgb565_u32,
+        dst_stride_u32,
+        grad_u32,
+        grad_stride_u32,
+        width_px,
+        height,
+        edge_thresh,
+        highlight_rgb565,
+        y_range,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) in-place focus-peaking overlay onto a
+/// big-endian `RGB565` viewport band from a packed `R8` gradient-magnitude map (such as
+/// [`r8_sobel_grad_mag_band`]).
+///
+/// Identical to [`rgb565_overlay_focus_peaking_le_band`] except `highlight_rgb565` is byte-swapped
+/// into big-endian `RGB565` wire order before masking into `dst_rgb565_u32`.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_overlay_focus_peaking_be_band(
+    dst_rgb565_u32: &mut [u32],
+    dst_stride_u32: usize,
+    grad_u32: &[u32],
+    grad_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    edge_thresh: u8,
+    highlight_rgb565: u16,
+    y_range: Range<usize>,
+) {
+    rgb565_overlay_focus_peaking_band_impl::<true>(
+        dst_rgb565_u32,
+        dst_stride_u32,
+        grad_u32,
+        grad_stride_u32,
+        width_px,
+        height,
+        edge_thresh,
+        highlight_rgb565,
+        y_range,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) strided 256-bin luma histogram over a
+/// packed `R8` plane (`4` pixels per `u32` load) for rows in `y_range`, returning the exact number
+/// of pixels sampled.
+///
+/// Accumulates (`+= 1`) pixel counts into `bins` on a globally aligned sampling grid
+/// (`y % step_y == 0` with `step_y = row_step.max(1)`, word column
+/// `wx = 0, step_x, 2 * step_x, ...` with `step_x = col_step_words.max(1)`). Partial tail words
+/// when `width_px % 4 != 0` ignore unused high padding bytes. Zero `bins` before a fresh pass;
+/// summing per-band `[u32; 256]` arrays and returned sample counts across arbitrary splits of
+/// `0..height` is bit-exact associative.
+///
+/// Pairs with [`uyvy_to_r8_quarter_band`] / [`uyvy_to_r8_eighth_band`] and
+/// [`build_percentile_stretch_lut`]. Returns `0` without modifying `bins` on invalid inputs or
+/// when `y_range` contains no aligned rows (zero floats, zero 64-bit helpers, zero `core::fmt`,
+/// `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_hist256_band(
+    src_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step_words: usize,
+    bins: &mut [u32; 256],
+) -> u32 {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return 0;
+    }
+    let full_words = width_px / 4;
+    let tail = width_px & 3;
+    let src_words = width_px.div_ceil(4);
+    if stride_u32 < src_words {
+        return 0;
+    }
+
+    let step_y = row_step.max(1);
+    let step_x = col_step_words.max(1);
+    let rem_y = y_range.start % step_y;
+    let first_y = if rem_y == 0 {
+        y_range.start
+    } else {
+        match y_range.start.checked_add(step_y - rem_y) {
+            Some(y) => y,
+            None => return 0,
+        }
+    };
+    if first_y >= y_range.end {
+        return 0;
+    }
+    let last_y = first_y + ((y_range.end - 1 - first_y) / step_y) * step_y;
+    let Some(req_src) = last_y
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return 0;
+    };
+    if src_u32.len() < req_src {
+        return 0;
+    }
+
+    let sampled_full_words = full_words.div_ceil(step_x);
+    let sample_tail = tail != 0 && sampled_full_words.wrapping_mul(step_x) == full_words;
+    let samples_per_row = (sampled_full_words as u32)
+        .saturating_mul(4)
+        .saturating_add(if sample_tail { tail as u32 } else { 0 });
+
+    let mut sample_count = 0u32;
+    let mut y = first_y;
+    if step_x == 1 {
+        while y < y_range.end {
+            let row = &src_u32[y * stride_u32..y * stride_u32 + src_words];
+            for &w in &row[..full_words] {
+                bins[(w & 0xFF) as usize] += 1;
+                bins[((w >> 8) & 0xFF) as usize] += 1;
+                bins[((w >> 16) & 0xFF) as usize] += 1;
+                bins[(w >> 24) as usize] += 1;
+            }
+            let tail_word = if sample_tail {
+                row.get(full_words).copied()
+            } else {
+                None
+            };
+            if let Some(w) = tail_word {
+                bins[(w & 0xFF) as usize] += 1;
+                if tail >= 2 {
+                    bins[((w >> 8) & 0xFF) as usize] += 1;
+                }
+                if tail >= 3 {
+                    bins[((w >> 16) & 0xFF) as usize] += 1;
+                }
+            }
+            sample_count = sample_count.saturating_add(samples_per_row);
+            y += step_y;
+        }
+    } else {
+        while y < y_range.end {
+            let row = &src_u32[y * stride_u32..y * stride_u32 + src_words];
+            let mut x = 0usize;
+            while x < full_words {
+                let w = row[x];
+                bins[(w & 0xFF) as usize] += 1;
+                bins[((w >> 8) & 0xFF) as usize] += 1;
+                bins[((w >> 16) & 0xFF) as usize] += 1;
+                bins[(w >> 24) as usize] += 1;
+                x += step_x;
+            }
+            let tail_word = if sample_tail {
+                row.get(full_words).copied()
+            } else {
+                None
+            };
+            if let Some(w) = tail_word {
+                bins[(w & 0xFF) as usize] += 1;
+                if tail >= 2 {
+                    bins[((w >> 8) & 0xFF) as usize] += 1;
+                }
+                if tail >= 3 {
+                    bins[((w >> 16) & 0xFF) as usize] += 1;
+                }
+            }
+            sample_count = sample_count.saturating_add(samples_per_row);
+            y += step_y;
+        }
+    }
+    sample_count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17126,5 +17417,468 @@ mod tests {
         r8_sobel_grad_mag_band(&src_ok, 1, 4, 2, &mut dst, 1, 0..3);
         r8_sobel_grad_mag_band(&src_ok[..1], 1, 4, 2, &mut dst, 1, 0..2);
         assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn rgb565_overlay_focus_peaking_and_r8_hist256_match_oracles_and_splits() {
+        // 1. rgb565_overlay_focus_peaking_{le,be}_band:
+        //    Exhaustive 4-lane bitmask coverage (0b0000..=0b1111), edge thresholds (0, 1, 80,
+        //    128, 255), even widths (both %4==0 and %4==2 with dirty grad tail), padded strides,
+        //    tight dst, LE & BE parity, and 3-way uneven splits.
+        let mut seed = 0x2718_2818u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // 1a. All 16 4-pixel hit patterns on a 64x1 row for LE and BE.
+        {
+            let w = 64usize;
+            let mut grad = [0u32; 16];
+            let mut orig = [0u32; 32];
+            for w_slot in &mut orig {
+                *w_slot = next_u32();
+            }
+            let thresh = 100u8;
+            for (mask, g_slot) in grad.iter_mut().enumerate() {
+                let mut bytes = [0u8; 4];
+                for (lane, b) in bytes.iter_mut().enumerate() {
+                    *b = if (mask & (1 << lane)) != 0 {
+                        thresh.wrapping_add((lane as u8) * 17)
+                    } else {
+                        thresh - 1 - (lane as u8)
+                    };
+                }
+                *g_slot = u32::from_le_bytes(bytes);
+            }
+            let hl = 0xF81Fu16; // magenta
+            for be in [false, true] {
+                let hl_u16 = if be { hl.swap_bytes() } else { hl };
+                let mut want = orig;
+                for (wx, &gw) in grad.iter().enumerate() {
+                    let gbytes = gw.to_le_bytes();
+                    for pair in 0..2 {
+                        let mut p0 = (want[wx * 2 + pair] & 0xFFFF) as u16;
+                        let mut p1 = (want[wx * 2 + pair] >> 16) as u16;
+                        if gbytes[pair * 2] >= thresh {
+                            p0 = hl_u16;
+                        }
+                        if gbytes[pair * 2 + 1] >= thresh {
+                            p1 = hl_u16;
+                        }
+                        want[wx * 2 + pair] = (p0 as u32) | ((p1 as u32) << 16);
+                    }
+                }
+                let mut got = orig;
+                if be {
+                    rgb565_overlay_focus_peaking_be_band(
+                        &mut got,
+                        32,
+                        &grad,
+                        16,
+                        w,
+                        1,
+                        thresh,
+                        hl,
+                        0..1,
+                    );
+                } else {
+                    rgb565_overlay_focus_peaking_le_band(
+                        &mut got,
+                        32,
+                        &grad,
+                        16,
+                        w,
+                        1,
+                        thresh,
+                        hl,
+                        0..1,
+                    );
+                }
+                assert_eq!(got, want, "all-16 mask patterns be={be}");
+            }
+        }
+
+        // 1b. Multi-size oracle + padded strides + dirty tail + thresholds + 3-way splits.
+        for &(w, h, dst_pad, grad_pad) in &[
+            (2usize, 1usize, 0usize, 0usize),
+            (6, 5, 2, 1),
+            (10, 7, 1, 2),
+            (16, 9, 3, 2),
+            (20, 6, 0, 1),
+            (32, 11, 2, 3),
+        ] {
+            let dst_rw = w / 2;
+            let grad_rw = w.div_ceil(4);
+            let dst_stride = dst_rw + dst_pad;
+            let grad_stride = grad_rw + grad_pad;
+            let mut base_fb = vec![0u32; h * dst_stride];
+            for slot in &mut base_fb {
+                *slot = next_u32();
+            }
+            let mut grad = vec![0u32; h * grad_stride];
+            for y in 0..h {
+                for wx in 0..grad_rw {
+                    let mut b = [0u8; 4];
+                    for (lane, slot) in b.iter_mut().enumerate() {
+                        let x = wx * 4 + lane;
+                        *slot = if x < w {
+                            match (x + y * 5) % 11 {
+                                0 => 0,
+                                1 => 255,
+                                2 => 127,
+                                3 => 128,
+                                _ => (next_u32() & 0xFF) as u8,
+                            }
+                        } else {
+                            // Dirty high bytes in tail word must never affect dst or padding.
+                            0xFF
+                        };
+                    }
+                    grad[y * grad_stride + wx] = u32::from_le_bytes(b);
+                }
+            }
+
+            for &(thresh, hl) in &[
+                (0u8, 0x07E0u16),
+                (1, 0xF800),
+                (80, 0xFFE0),
+                (128, 0x001F),
+                (255, 0xA55A),
+            ] {
+                for be in [false, true] {
+                    let hl_wire = if be { hl.swap_bytes() } else { hl };
+                    let mut want = base_fb.clone();
+                    for y in 0..h {
+                        for dx in 0..dst_rw {
+                            let x0 = dx * 2;
+                            let gw = grad[y * grad_stride + (x0 / 4)].to_le_bytes();
+                            let lane0 = x0 & 3;
+                            let mut p0 = (want[y * dst_stride + dx] & 0xFFFF) as u16;
+                            let mut p1 = (want[y * dst_stride + dx] >> 16) as u16;
+                            if gw[lane0] >= thresh {
+                                p0 = hl_wire;
+                            }
+                            if gw[lane0 + 1] >= thresh {
+                                p1 = hl_wire;
+                            }
+                            want[y * dst_stride + dx] = (p0 as u32) | ((p1 as u32) << 16);
+                        }
+                    }
+
+                    let mut got = base_fb.clone();
+                    if be {
+                        rgb565_overlay_focus_peaking_be_band(
+                            &mut got,
+                            dst_stride,
+                            &grad,
+                            grad_stride,
+                            w,
+                            h,
+                            thresh,
+                            hl,
+                            0..h,
+                        );
+                    } else {
+                        rgb565_overlay_focus_peaking_le_band(
+                            &mut got,
+                            dst_stride,
+                            &grad,
+                            grad_stride,
+                            w,
+                            h,
+                            thresh,
+                            hl,
+                            0..h,
+                        );
+                    }
+                    assert_eq!(got, want, "peaking {w}x{h} t={thresh} be={be}");
+
+                    let tight_len = (h - 1) * dst_stride + dst_rw;
+                    let mut tight = base_fb[..tight_len].to_vec();
+                    if be {
+                        rgb565_overlay_focus_peaking_be_band(
+                            &mut tight,
+                            dst_stride,
+                            &grad,
+                            grad_stride,
+                            w,
+                            h,
+                            thresh,
+                            hl,
+                            0..h,
+                        );
+                    } else {
+                        rgb565_overlay_focus_peaking_le_band(
+                            &mut tight,
+                            dst_stride,
+                            &grad,
+                            grad_stride,
+                            w,
+                            h,
+                            thresh,
+                            hl,
+                            0..h,
+                        );
+                    }
+                    assert_eq!(
+                        tight,
+                        want[..tight_len],
+                        "peaking tight {w}x{h} t={thresh} be={be}"
+                    );
+
+                    if h >= 3 {
+                        let s1 = 1usize;
+                        let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                        let mut sp = base_fb.clone();
+                        let (b0, rest) = sp.split_at_mut(s1 * dst_stride);
+                        let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_stride);
+                        if be {
+                            rgb565_overlay_focus_peaking_be_band(
+                                b0,
+                                dst_stride,
+                                &grad,
+                                grad_stride,
+                                w,
+                                h,
+                                thresh,
+                                hl,
+                                0..s1,
+                            );
+                            rgb565_overlay_focus_peaking_be_band(
+                                b1,
+                                dst_stride,
+                                &grad,
+                                grad_stride,
+                                w,
+                                h,
+                                thresh,
+                                hl,
+                                s1..s2,
+                            );
+                            if s2 < h {
+                                rgb565_overlay_focus_peaking_be_band(
+                                    b2,
+                                    dst_stride,
+                                    &grad,
+                                    grad_stride,
+                                    w,
+                                    h,
+                                    thresh,
+                                    hl,
+                                    s2..h,
+                                );
+                            }
+                        } else {
+                            rgb565_overlay_focus_peaking_le_band(
+                                b0,
+                                dst_stride,
+                                &grad,
+                                grad_stride,
+                                w,
+                                h,
+                                thresh,
+                                hl,
+                                0..s1,
+                            );
+                            rgb565_overlay_focus_peaking_le_band(
+                                b1,
+                                dst_stride,
+                                &grad,
+                                grad_stride,
+                                w,
+                                h,
+                                thresh,
+                                hl,
+                                s1..s2,
+                            );
+                            if s2 < h {
+                                rgb565_overlay_focus_peaking_le_band(
+                                    b2,
+                                    dst_stride,
+                                    &grad,
+                                    grad_stride,
+                                    w,
+                                    h,
+                                    thresh,
+                                    hl,
+                                    s2..h,
+                                );
+                            }
+                        }
+                        assert_eq!(sp, want, "peaking 3-way split {w}x{h} t={thresh} be={be}");
+                    }
+                }
+            }
+        }
+
+        // 1c. End-to-end Sobel -> focus peaking pipeline on a sharp synthetic edge.
+        {
+            let (w, h) = (16usize, 8usize);
+            let mut r8 = vec![0u32; h * 4];
+            for y in 0..h {
+                r8[y * 4] = 0x1010_1010;
+                r8[y * 4 + 1] = 0x1010_1010;
+                r8[y * 4 + 2] = 0xF0F0_F0F0;
+                r8[y * 4 + 3] = 0xF0F0_F0F0;
+            }
+            let mut grad = vec![0u32; h * 4];
+            r8_sobel_grad_mag_band(&r8, 4, w, h, &mut grad, 4, 0..h);
+            let mut fb = vec![0x1234_5678u32; h * 8];
+            rgb565_overlay_focus_peaking_le_band(&mut fb, 8, &grad, 4, w, h, 80, 0x07E0, 0..h);
+            // Edge sits at columns 7 & 8 (dst words 3 hi halfword & 4 lo halfword); flat sides untouched.
+            for y in 0..h {
+                assert_eq!(fb[y * 8], 0x1234_5678);
+                assert_eq!(fb[y * 8 + 7], 0x1234_5678);
+                assert_eq!((fb[y * 8 + 3] >> 16) as u16, 0x07E0);
+                assert_eq!((fb[y * 8 + 4] & 0xFFFF) as u16, 0x07E0);
+            }
+        }
+
+        // 2. r8_hist256_band: oracle parity across %4==0 and non-%4 widths (with dirty tail),
+        //    row_step/col_step_words combos (including 0->1), accumulation, and 3-way uneven splits.
+        for &(w, h, pad) in &[
+            (1usize, 1usize, 0usize),
+            (2, 3, 1),
+            (3, 5, 2),
+            (4, 4, 0),
+            (5, 7, 1),
+            (7, 9, 2),
+            (12, 11, 3),
+            (19, 13, 1),
+            (32, 15, 2),
+        ] {
+            let rw = w.div_ceil(4);
+            let stride = rw + pad;
+            let mut img = vec![0xDEAD_BEEFu32; h * stride];
+            let mut bytes = vec![0u8; h * w];
+            for y in 0..h {
+                for wx in 0..rw {
+                    let mut lane_bytes = [0xAAu8; 4]; // dirty tail sentinel
+                    for (lane, slot) in lane_bytes.iter_mut().enumerate() {
+                        let x = wx * 4 + lane;
+                        if x < w {
+                            let v = (next_u32() & 0xFF) as u8;
+                            *slot = v;
+                            bytes[y * w + x] = v;
+                        }
+                    }
+                    img[y * stride + wx] = u32::from_le_bytes(lane_bytes);
+                }
+            }
+
+            for &(rstep, cstep) in &[(0usize, 0usize), (1, 1), (2, 1), (1, 2), (3, 2), (4, 3)] {
+                let sy = rstep.max(1);
+                let sx = cstep.max(1);
+                let mut want = [0u32; 256];
+                let mut want_n = 0u32;
+                let mut y = 0usize;
+                while y < h {
+                    let mut wx = 0usize;
+                    while wx < rw {
+                        let base_x = wx * 4;
+                        let end_x = (base_x + 4).min(w);
+                        for x in base_x..end_x {
+                            want[bytes[y * w + x] as usize] += 1;
+                            want_n += 1;
+                        }
+                        wx += sx;
+                    }
+                    y += sy;
+                }
+
+                let mut got = [0u32; 256];
+                let got_n = r8_hist256_band(&img, stride, w, h, 0..h, rstep, cstep, &mut got);
+                assert_eq!(got_n, want_n, "hist count {w}x{h} rs={rstep} cs={cstep}");
+                assert_eq!(got, want, "hist bins {w}x{h} rs={rstep} cs={cstep}");
+                assert_eq!(got.iter().copied().sum::<u32>(), got_n);
+
+                // Accumulation onto pre-existing counts.
+                let mut acc = [5u32; 256];
+                let acc_n = r8_hist256_band(&img, stride, w, h, 0..h, rstep, cstep, &mut acc);
+                assert_eq!(acc_n, want_n);
+                for i in 0..256 {
+                    assert_eq!(acc[i], want[i] + 5);
+                }
+
+                // 3-way uneven split parity (including narrow bands with 0 aligned rows).
+                if h >= 3 {
+                    let s1 = 1usize;
+                    let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                    let mut b0 = [0u32; 256];
+                    let mut b1 = [0u32; 256];
+                    let mut b2 = [0u32; 256];
+                    let n0 = r8_hist256_band(&img, stride, w, h, 0..s1, rstep, cstep, &mut b0);
+                    let n1 = r8_hist256_band(&img, stride, w, h, s1..s2, rstep, cstep, &mut b1);
+                    let n2 = if s2 < h {
+                        r8_hist256_band(&img, stride, w, h, s2..h, rstep, cstep, &mut b2)
+                    } else {
+                        0
+                    };
+                    let mut merged = [0u32; 256];
+                    for i in 0..256 {
+                        merged[i] = b0[i] + b1[i] + b2[i];
+                    }
+                    assert_eq!(
+                        n0 + n1 + n2,
+                        want_n,
+                        "hist split count {w}x{h} rs={rstep} cs={cstep}"
+                    );
+                    assert_eq!(
+                        merged, want,
+                        "hist split bins {w}x{h} rs={rstep} cs={cstep}"
+                    );
+                }
+            }
+        }
+
+        // 2b. Pairing with uyvy_to_r8_eighth_band -> r8_hist256_band -> build_percentile_stretch_lut.
+        {
+            let (src_w, src_h) = (64usize, 16usize);
+            let mut uyvy = vec![0u32; src_h * (src_w / 2)];
+            for y in 0..src_h {
+                for px in 0..(src_w / 2) {
+                    let luma = (30 + ((y * 7 + px * 5) % 180)) as u8;
+                    uyvy[y * (src_w / 2) + px] = u32::from_le_bytes([128, luma, 128, luma]);
+                }
+            }
+            let mut r8 = [0u32; 2 * 2];
+            uyvy_to_r8_eighth_band(&uyvy, src_w / 2, src_w, src_h, &mut r8, 2, 0..2);
+            let mut bins = [0u32; 256];
+            let n = r8_hist256_band(&r8, 2, 8, 2, 0..2, 1, 1, &mut bins);
+            assert_eq!(n, 16);
+            let mut lut = [0u8; 256];
+            let (lo, hi) = build_percentile_stretch_lut(&bins, 50, 950, 16, &mut lut);
+            assert!(lo < hi);
+            assert!(lut.windows(2).all(|w| w[0] <= w[1]));
+            assert_eq!(lut[0], 0);
+            assert_eq!(lut[255], 255);
+        }
+
+        // 3. Invalid inputs leave destination / bins completely untouched.
+        let grad_ok = [0xFFFF_FFFFu32; 4];
+        let fb_sentinel = [0x5A5A_A5A5u32; 8];
+        let mut fb = fb_sentinel;
+        rgb565_overlay_focus_peaking_le_band(&mut fb, 2, &grad_ok, 1, 0, 2, 10, 0xF800, 0..2);
+        rgb565_overlay_focus_peaking_le_band(&mut fb, 2, &grad_ok, 1, 3, 2, 10, 0xF800, 0..2);
+        rgb565_overlay_focus_peaking_le_band(&mut fb, 2, &grad_ok, 1, 4, 0, 10, 0xF800, 0..0);
+        rgb565_overlay_focus_peaking_le_band(&mut fb, 2, &grad_ok, 1, 4, 2, 10, 0xF800, 0..3);
+        rgb565_overlay_focus_peaking_be_band(&mut fb, 1, &grad_ok, 1, 4, 2, 10, 0xF800, 0..2);
+        rgb565_overlay_focus_peaking_be_band(&mut fb[..3], 2, &grad_ok, 1, 4, 2, 10, 0xF800, 0..2);
+        rgb565_overlay_focus_peaking_le_band(&mut fb, 2, &grad_ok[..1], 1, 4, 2, 10, 0xF800, 0..2);
+        assert_eq!(fb, fb_sentinel);
+
+        let bins_sentinel = [7u32; 256];
+        let mut bins = bins_sentinel;
+        assert_eq!(r8_hist256_band(&grad_ok, 1, 0, 2, 0..2, 1, 1, &mut bins), 0);
+        assert_eq!(r8_hist256_band(&grad_ok, 1, 4, 0, 0..0, 1, 1, &mut bins), 0);
+        assert_eq!(r8_hist256_band(&grad_ok, 1, 4, 2, 0..3, 1, 1, &mut bins), 0);
+        assert_eq!(r8_hist256_band(&grad_ok, 1, 8, 2, 0..2, 1, 1, &mut bins), 0);
+        assert_eq!(
+            r8_hist256_band(&grad_ok[..1], 1, 4, 2, 0..2, 1, 1, &mut bins),
+            0
+        );
+        assert_eq!(r8_hist256_band(&grad_ok, 1, 4, 4, 1..3, 4, 1, &mut bins), 0);
+        assert_eq!(bins, bins_sentinel);
     }
 }
