@@ -19947,6 +19947,379 @@ pub fn rgb565_draw_progress_bar_u32(
     written
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) multi-segment horizontal attribution bar
+/// widget (`segments: &[(u32, u16)]`) rendered into `(x, y, rect_w, rect_h)`, returning total
+/// pixel draws.
+///
+/// Draws a crisp 1-px outer border (`border_color`), then maps each `(value, color)` segment
+/// using cumulative exact pure-32-bit rounded boundaries (`scale_u32_rounded_exact`, overflow-safe
+/// up to `u32::MAX` with zero 64-bit division) so adjacent segments abut seamlessly with strictly
+/// zero 1-px cracks and zero overlaps. Remaining unfilled track is filled with `track_color` via
+/// 4x-unrolled `sw` spans, and an optional 1-px vertical `budget_mark` tick (`budget_color`) is
+/// drawn cleanly on top. Cleanly clips to `(dst_width_px, dst_height)` and returns `0` without
+/// writing on empty, out-of-bounds, or truncated buffers (zero floats, zero 64-bit helpers, zero
+/// `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_segmented_bar_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    segments: &[(u32, u16)],
+    scale_max: u32,
+    budget_mark: Option<u32>,
+    track_color: u16,
+    budget_color: u16,
+    border_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut written = rgb565_draw_rect_outline_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        1,
+        border_color,
+    );
+
+    if rect_w <= 2 || rect_h <= 2 {
+        return written;
+    }
+
+    let inner_x = x + 1;
+    let inner_y = y + 1;
+    if inner_x >= dst_width_px || inner_y >= dst_height {
+        return written;
+    }
+    let inner_w = rect_w - 2;
+    let inner_h = rect_h - 2;
+
+    let mut cur_x = 0usize;
+    if scale_max != 0 {
+        let mut cum = 0u32;
+        for &(val, seg_color) in segments {
+            if val == 0 {
+                continue;
+            }
+            let next_cum = cum.saturating_add(val);
+            cum = if next_cum > scale_max {
+                scale_max
+            } else {
+                next_cum
+            };
+            let next_x = scale_u32_rounded_exact(cum, inner_w, scale_max);
+            if next_x > cur_x {
+                let seg_x = inner_x + cur_x;
+                if seg_x < dst_width_px {
+                    written += fill_rect_u32_sh0(
+                        dst_u32,
+                        dst_stride_px,
+                        dst_width_px,
+                        dst_height,
+                        seg_x,
+                        inner_y,
+                        next_x - cur_x,
+                        inner_h,
+                        seg_color,
+                    );
+                }
+                cur_x = next_x;
+                if cur_x >= inner_w {
+                    break;
+                }
+            }
+        }
+    }
+
+    if cur_x < inner_w {
+        let track_x = inner_x + cur_x;
+        if track_x < dst_width_px {
+            written += fill_rect_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                track_x,
+                inner_y,
+                inner_w - cur_x,
+                inner_h,
+                track_color,
+            );
+        }
+    }
+
+    if let Some(bm) = budget_mark.filter(|_| scale_max != 0) {
+        let mark_off = scale_u32_rounded_exact(bm, inner_w - 1, scale_max);
+        let mark_x = inner_x + mark_off;
+        if mark_x < dst_width_px {
+            written += fill_rect_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                mark_x,
+                inner_y,
+                1,
+                inner_h,
+                budget_color,
+            );
+        }
+    }
+
+    written
+}
+
+#[inline(always)]
+fn glyph_bit_msb(row_bytes: &[u8], gx: usize) -> usize {
+    ((row_bytes[gx >> 3] >> (7 - (gx & 7))) & 1) as usize
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 1-bpp MSB-first bitmap glyph renderer
+/// (`glyph_w × glyph_h`, row stride `glyph_w.div_ceil(8)` bytes, integer `scale >= 1`) into
+/// `dst_u32` at `(x, y)`, returning the exact number of pixels written.
+///
+/// - When `bg_color` is `Some(bg)` (opaque): writes paired interior pixels via pure write-only
+///   32-bit `sw` stores (`pair_lut[b0 | (b1 << 1)]`, zero destination reads) and returns
+///   `vis_w * vis_h`.
+/// - When `bg_color` is `None` (transparent): scans contiguous foreground bit runs per glyph row
+///   and emits solid `fill_rect_u32_sh0` spans (zero memory touches on transparent `0` bits),
+///   returning the exact count of visible foreground pixels written.
+///
+/// Ignores unused low padding bits beyond `glyph_w` on non-multiple-of-8 widths, clips cleanly to
+/// `(dst_width_px, dst_height)`, and returns `0` without writing on empty, zero-scale,
+/// out-of-bounds, or truncated buffers (zero floats, zero div in inner loops, zero 64-bit
+/// helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_glyph_1bpp_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rows: &[u8],
+    glyph_w: usize,
+    glyph_h: usize,
+    scale: usize,
+    fg_color: u16,
+    bg_color: Option<u16>,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || glyph_w == 0
+        || glyph_h == 0
+        || scale == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let row_bytes = glyph_w.div_ceil(8);
+    let Some(req_glyph_bytes) = glyph_h.checked_mul(row_bytes) else {
+        return 0;
+    };
+    if rows.len() < req_glyph_bytes {
+        return 0;
+    }
+
+    let scaled_w = glyph_w.saturating_mul(scale);
+    let scaled_h = glyph_h.saturating_mul(scale);
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let vis_w = if scaled_w < avail_w {
+        scaled_w
+    } else {
+        avail_w
+    };
+    let vis_h = if scaled_h < avail_h {
+        scaled_h
+    } else {
+        avail_h
+    };
+
+    let Some(last_px) = (y + vis_h - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + vis_w - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let vis_glyph_rows = vis_h.div_ceil(scale);
+    let fg_c = fg_color as u32;
+
+    if let Some(bg) = bg_color {
+        let bg_c = bg as u32;
+        let pair_lut: [u32; 4] = [
+            bg_c | (bg_c << 16),
+            fg_c | (bg_c << 16),
+            bg_c | (fg_c << 16),
+            fg_c | (fg_c << 16),
+        ];
+
+        let mut dst_y = y;
+        let mut gy = 0usize;
+        while gy < vis_glyph_rows {
+            let row_slice = &rows[gy * row_bytes..(gy + 1) * row_bytes];
+            let rem_rows = y + vis_h - dst_y;
+            let rep = if scale < rem_rows { scale } else { rem_rows };
+
+            let mut sy = 0usize;
+            while sy < rep {
+                let row_px = (dst_y + sy) * dst_stride_px + x;
+                let mut px = row_px;
+                let mut rem = vis_w;
+                let mut gx = 0usize;
+                let mut sub = 0usize;
+
+                if (px & 1) != 0 {
+                    let b0 = glyph_bit_msb(row_slice, gx);
+                    sub += 1;
+                    if sub == scale {
+                        sub = 0;
+                        gx += 1;
+                    }
+                    set_rgb565_edge_px_u32(dst_u32, px, if b0 != 0 { fg_c } else { bg_c });
+                    px += 1;
+                    rem -= 1;
+                }
+
+                let dw = px >> 1;
+                let pairs = rem >> 1;
+                if pairs != 0 {
+                    for slot in &mut dst_u32[dw..dw + pairs] {
+                        let b0 = glyph_bit_msb(row_slice, gx);
+                        sub += 1;
+                        if sub == scale {
+                            sub = 0;
+                            gx += 1;
+                        }
+                        let b1 = glyph_bit_msb(row_slice, gx);
+                        sub += 1;
+                        if sub == scale {
+                            sub = 0;
+                            gx += 1;
+                        }
+                        *slot = pair_lut[b0 | (b1 << 1)];
+                    }
+                }
+
+                if (rem & 1) != 0 {
+                    let b0 = glyph_bit_msb(row_slice, gx);
+                    set_rgb565_edge_px_u32(
+                        dst_u32,
+                        px + (pairs << 1),
+                        if b0 != 0 { fg_c } else { bg_c },
+                    );
+                }
+
+                sy += 1;
+            }
+
+            dst_y += rep;
+            gy += 1;
+        }
+
+        return vis_w * vis_h;
+    }
+
+    // Transparent path (`bg_color == None`): scan contiguous 1-bit runs per glyph row and emit
+    // clipped `fill_rect_u32_sh0` spans (zero memory touches on transparent background pixels).
+    let vis_gx_end = vis_w.div_ceil(scale);
+    let mut written = 0usize;
+    let mut dst_y = y;
+    let mut gy = 0usize;
+    while gy < vis_glyph_rows {
+        let row_slice = &rows[gy * row_bytes..(gy + 1) * row_bytes];
+        let rem_rows = y + vis_h - dst_y;
+        let rep = if scale < rem_rows { scale } else { rem_rows };
+
+        let mut gx = 0usize;
+        while gx < vis_gx_end {
+            // Fast-skip empty aligned 8-bit glyph bytes.
+            if (gx & 7) == 0 && row_slice[gx >> 3] == 0 {
+                gx += 8;
+                continue;
+            }
+            if glyph_bit_msb(row_slice, gx) == 0 {
+                gx += 1;
+                continue;
+            }
+            let run_start = gx;
+            gx += 1;
+            while gx < vis_gx_end && glyph_bit_msb(row_slice, gx) != 0 {
+                gx += 1;
+            }
+            let span_x = x + run_start * scale;
+            let raw_span_w = (gx - run_start) * scale;
+            let span_avail = x + vis_w - span_x;
+            let span_w = if raw_span_w < span_avail {
+                raw_span_w
+            } else {
+                span_avail
+            };
+            written += fill_rect_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                span_x,
+                dst_y,
+                span_w,
+                rep,
+                fg_color,
+            );
+        }
+
+        dst_y += rep;
+        gy += 1;
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35456,6 +35829,368 @@ mod tests {
                 fill_c,
                 warn_c,
                 border_c,
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_segmented_bar_and_glyph_1bpp_u32_match_oracles_and_edges() {
+        let set_px = |buf: &mut [u32], idx: usize, px: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (px as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((px as u32) << 16);
+            }
+        };
+        let scale_u128 = |val: u32, span: usize, smax: u32| -> usize {
+            if smax == 0 || span == 0 || val == 0 {
+                return 0;
+            }
+            if val >= smax {
+                return span;
+            }
+            (((val as u128) * (span as u128) + ((smax as u128) >> 1)) / (smax as u128)) as usize
+        };
+
+        // 1. rgb565_draw_segmented_bar_u32 exact u128 oracle + single-segment parity with
+        //    rgb565_draw_progress_bar_u32 across empty, partial, full, overflow, u32::MAX,
+        //    degenerate, odd-stride, and clipped boxes.
+        let track_c = 0x2104u16;
+        let budget_c = 0xF800u16;
+        let border_c = 0xFFFFu16;
+        let seg_empty: &[(u32, u16)] = &[];
+        let seg_zeros: &[(u32, u16)] = &[(0, 0x07E0), (0, 0xFFE0)];
+        let seg_single: &[(u32, u16)] = &[(18_500, 0x07E0)];
+        let seg_six_partial: &[(u32, u16)] = &[
+            (2_100, 0x07E0),
+            (0, 0xAAAA),
+            (4_300, 0x07FF),
+            (5_200, 0xFFE0),
+            (3_800, 0xFD20),
+            (1_900, 0xF81F),
+            (1_200, 0x001F),
+        ];
+        let seg_six_overflow: &[(u32, u16)] = &[
+            (8_000, 0x07E0),
+            (9_000, 0x07FF),
+            (10_000, 0xFFE0),
+            (11_000, 0xFD20),
+            (12_000, 0xF81F),
+            (5_000, 0x001F),
+        ];
+        let seg_u32_max: &[(u32, u16)] = &[
+            (u32::MAX / 4, 0x07E0),
+            (u32::MAX / 3, 0x07FF),
+            (u32::MAX, 0xFFE0),
+        ];
+
+        type SegBarCfg<'a> = (
+            usize,
+            usize,
+            usize,
+            usize,
+            &'a [(u32, u16)],
+            u32,
+            Option<u32>,
+        );
+        let bar_cases: [SegBarCfg<'_>; 12] = [
+            (2, 2, 40, 12, seg_empty, 33_333, None),
+            (3, 3, 39, 11, seg_zeros, 33_333, Some(25_000)),
+            (4, 2, 42, 10, seg_single, 33_333, Some(25_000)),
+            (1, 1, 45, 9, seg_six_partial, 33_333, Some(33_333)),
+            (5, 4, 37, 10, seg_six_overflow, 33_333, Some(0)),
+            (2, 2, 44, 8, seg_u32_max, u32::MAX, Some(u32::MAX / 2)),
+            (2, 2, 36, 8, seg_six_partial, 0, Some(100)),
+            (0, 0, 1, 1, seg_six_partial, 100, Some(50)),
+            (1, 1, 2, 2, seg_six_partial, 100, Some(50)),
+            (3, 2, 2, 8, seg_six_partial, 100, Some(50)),
+            (3, 2, 8, 2, seg_six_partial, 100, Some(50)),
+            // Right + bottom clipped
+            (35, 22, 24, 12, seg_six_partial, 33_333, Some(16_666)),
+        ];
+
+        for &(w, h, stride) in &[(48usize, 28usize, 48usize), (48, 28, 49)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x1357_2468u32.wrapping_add((i as u32).wrapping_mul(0x0101_0003)))
+                .collect();
+
+            for &(bx, by, bw, bh, segs, smax, bmark) in &bar_cases {
+                let mut got = base.clone();
+                let drawn = rgb565_draw_segmented_bar_u32(
+                    &mut got, stride, w, h, bx, by, bw, bh, segs, smax, bmark, track_c, budget_c,
+                    border_c,
+                );
+
+                // Single-segment bar must match rgb565_draw_progress_bar_u32 bit-for-bit.
+                if segs.len() == 1 {
+                    let mut pb = base.clone();
+                    let pb_drawn = rgb565_draw_progress_bar_u32(
+                        &mut pb, stride, w, h, bx, by, bw, bh, segs[0].0, smax, bmark, track_c,
+                        segs[0].1, budget_c, border_c,
+                    );
+                    assert_eq!(got, pb, "single-seg vs progress bar mismatch");
+                    assert_eq!(drawn, pb_drawn, "single-seg pixel count mismatch");
+                }
+
+                // Exact scalar u128 oracle.
+                let mut want = base.clone();
+                let mut expected_draws = 0usize;
+                let bx1 = bx + bw;
+                let by1 = by + bh;
+                let cw = if bx1 < w { bx1 } else { w } - bx;
+                let ch = if by1 < h { by1 } else { h } - by;
+                for dy in 0..ch {
+                    for dx in 0..cw {
+                        let px = bx + dx;
+                        let py = by + dy;
+                        let on_border = py == by || py + 1 == by1 || px == bx || px + 1 == bx1;
+                        if on_border {
+                            set_px(&mut want, py * stride + px, border_c);
+                            expected_draws += 1;
+                        }
+                    }
+                }
+                if bw > 2 && bh > 2 && bx + 1 < w && by + 1 < h {
+                    let ix = bx + 1;
+                    let iy = by + 1;
+                    let iw = bw - 2;
+                    let ih = bh - 2;
+                    let icw = if ix + iw < w { ix + iw } else { w } - ix;
+                    let ich = if iy + ih < h { iy + ih } else { h } - iy;
+                    let mut cur_x = 0usize;
+                    if smax != 0 {
+                        let mut cum = 0u32;
+                        for &(val, sc) in segs {
+                            if val == 0 {
+                                continue;
+                            }
+                            let next_cum = cum.saturating_add(val);
+                            cum = if next_cum > smax { smax } else { next_cum };
+                            let next_x = scale_u128(cum, iw, smax);
+                            if next_x > cur_x {
+                                for ox in cur_x..next_x {
+                                    if ox < icw {
+                                        for oy in 0..ich {
+                                            set_px(&mut want, (iy + oy) * stride + (ix + ox), sc);
+                                            expected_draws += 1;
+                                        }
+                                    }
+                                }
+                                cur_x = next_x;
+                                if cur_x >= iw {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for ox in cur_x..iw {
+                        if ox < icw {
+                            for oy in 0..ich {
+                                set_px(&mut want, (iy + oy) * stride + (ix + ox), track_c);
+                                expected_draws += 1;
+                            }
+                        }
+                    }
+                    if let Some(bm) = bmark.filter(|_| smax != 0) {
+                        let moff = scale_u128(bm, iw - 1, smax);
+                        if moff < icw {
+                            for oy in 0..ich {
+                                set_px(&mut want, (iy + oy) * stride + (ix + moff), budget_c);
+                                expected_draws += 1;
+                            }
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    got, want,
+                    "segmented bar parity ({bx},{by}) {bw}x{bh} smax={smax} bm={bmark:?} s={stride}"
+                );
+                assert_eq!(
+                    drawn, expected_draws,
+                    "segmented bar count ({bx},{by}) {bw}x{bh} smax={smax} bm={bmark:?} s={stride}"
+                );
+            }
+        }
+
+        // 2. rgb565_draw_glyph_1bpp_u32 exact scalar oracle across scale 1..=4, opaque &
+        //    transparent, 8x8, 5x7 (dirty padding bits), 12x9 (2 bytes/row + dirty low nibble),
+        //    all-zero space, all-ones block, odd x/strides, and partial mid-pixel clipping.
+        let glyph_8x8_a: [u8; 8] = [
+            0b0011_1100,
+            0b0110_0110,
+            0b1100_0011,
+            0b1111_1111,
+            0b1100_0011,
+            0b1100_0011,
+            0b1100_0011,
+            0b0000_0000,
+        ];
+        // 5x7 glyph with all 3 unused low padding bits set to 1 (`0x07`) to prove masking.
+        let glyph_5x7_dirty: [u8; 7] = [
+            0b1111_1111,
+            0b1000_0111,
+            0b1111_0111,
+            0b1000_0111,
+            0b1000_0111,
+            0b1000_0111,
+            0b0000_1111,
+        ];
+        // 12x9 glyph (2 bytes/row), low 4 unused bits of every second byte set to 1 (`0x0F`).
+        let glyph_12x9_dirty: [u8; 18] = [
+            0xFF, 0xFF, // row 0: 12 ones + 4 dirty
+            0x80, 0x1F, // row 1: bit 0 and bit 11 + 4 dirty
+            0x00, 0x0F, // row 2: all zeros + 4 dirty (tests fast byte skip on byte 0)
+            0x55, 0x5F, // row 3: alternating bits
+            0xAA, 0xAF, // row 4: inverted alternating bits
+            0x0F, 0xFF, // row 5: right 8 ones
+            0xF0, 0x0F, // row 6: left 4 ones
+            0x00, 0x0F, // row 7: empty
+            0x99, 0x9F, // row 8: mixed runs
+        ];
+        let glyph_8x8_zero = [0u8; 8];
+        let glyph_8x8_ones = [0xFFu8; 8];
+
+        type GlyphCase<'a> = (&'a [u8], usize, usize);
+        let glyphs: [GlyphCase<'_>; 5] = [
+            (&glyph_8x8_a, 8, 8),
+            (&glyph_5x7_dirty, 5, 7),
+            (&glyph_12x9_dirty, 12, 9),
+            (&glyph_8x8_zero, 8, 8),
+            (&glyph_8x8_ones, 8, 8),
+        ];
+
+        let fg_c = 0xFFE0u16;
+        let bg_c = 0x001Fu16;
+        for &(w, h, stride) in &[(40usize, 32usize, 40usize), (40, 32, 41)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x62A4_9D31u32.wrapping_add((i as u32).wrapping_mul(0x0305_0107)))
+                .collect();
+
+            for &(rows, gw, gh) in &glyphs {
+                let row_bytes = gw.div_ceil(8);
+                for &scale in &[1usize, 2, 3, 4] {
+                    // Test even x, odd x, and right/bottom partial mid-scaled-pixel clips.
+                    let positions = [(2usize, 2usize), (3, 1), (w - 5, h - 5), (w - 1, h - 1)];
+                    for &(gx0, gy0) in &positions {
+                        for &bg_opt in &[Some(bg_c), None] {
+                            let mut got = base.clone();
+                            let drawn = rgb565_draw_glyph_1bpp_u32(
+                                &mut got, stride, w, h, gx0, gy0, rows, gw, gh, scale, fg_c, bg_opt,
+                            );
+
+                            let mut want = base.clone();
+                            let mut expected_draws = 0usize;
+                            let sw = gw * scale;
+                            let sh = gh * scale;
+                            let vis_w = if sw < w - gx0 { sw } else { w - gx0 };
+                            let vis_h = if sh < h - gy0 { sh } else { h - gy0 };
+                            for dy in 0..vis_h {
+                                let gy = dy / scale;
+                                let rslice = &rows[gy * row_bytes..(gy + 1) * row_bytes];
+                                for dx in 0..vis_w {
+                                    let gx = dx / scale;
+                                    let bit = (rslice[gx >> 3] >> (7 - (gx & 7))) & 1;
+                                    let idx = (gy0 + dy) * stride + (gx0 + dx);
+                                    if bit != 0 {
+                                        set_px(&mut want, idx, fg_c);
+                                        expected_draws += 1;
+                                    } else if let Some(bg) = bg_opt {
+                                        set_px(&mut want, idx, bg);
+                                        expected_draws += 1;
+                                    }
+                                }
+                            }
+
+                            assert_eq!(
+                                got, want,
+                                "glyph parity {gw}x{gh} s={scale} pos=({gx0},{gy0}) bg={bg_opt:?} stride={stride}"
+                            );
+                            assert_eq!(
+                                drawn, expected_draws,
+                                "glyph count {gw}x{gh} s={scale} pos=({gx0},{gy0}) bg={bg_opt:?} stride={stride}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Invalid / zero-scale / truncated glyph & dst buffers return 0 and leave dst untouched.
+        let sentinel = [0x6060_BEEFu32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_draw_segmented_bar_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                4,
+                0,
+                0,
+                16,
+                4,
+                seg_six_partial,
+                33_333,
+                Some(25_000),
+                track_c,
+                budget_c,
+                border_c,
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_glyph_1bpp_u32(
+                &mut trunc,
+                8,
+                8,
+                8,
+                0,
+                0,
+                &glyph_8x8_a,
+                8,
+                8,
+                0,
+                fg_c,
+                Some(bg_c),
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_glyph_1bpp_u32(
+                &mut trunc,
+                8,
+                8,
+                8,
+                0,
+                0,
+                &glyph_8x8_a[..7],
+                8,
+                8,
+                1,
+                fg_c,
+                None,
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_glyph_1bpp_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                8,
+                0,
+                0,
+                &glyph_8x8_a,
+                8,
+                8,
+                1,
+                fg_c,
+                Some(bg_c),
             ),
             0
         );
