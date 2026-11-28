@@ -9196,6 +9196,250 @@ pub fn uyvy_sad_motion_band(
     }
 }
 
+#[inline(always)]
+const fn mean_u8_pure32(sum: u32, count: u32) -> u8 {
+    if count == 0 {
+        return 0;
+    }
+    let q = sum / count;
+    let r = sum % count;
+    let rounded = if r >= count - (count >> 1) {
+        q.saturating_add(1)
+    } else {
+        q
+    };
+    if rounded > 255 { 255 } else { rounded as u8 }
+}
+
+/// Clamped RGB + luma means and dark/highlight clip statistics produced directly from packed `UYVY`
+/// frames by [`uyvy_rgb_means_band`].
+///
+/// All fields are `u32` (zero `sb`/`sh` even on RV32 `sret`), associative under [`Self::merge`]
+/// and [`Self::merged`] across N-core band splits, with pure 32-bit overflow-safe ratio getters
+/// (zero `__udivdi3`, zero `__muldi3`, zero floats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RgbLumaStats {
+    pub r_sum: u32,
+    pub g_sum: u32,
+    pub b_sum: u32,
+    pub y_sum: u32,
+    pub sample_count: u32,
+    pub clipped_high: u32,
+    pub clipped_dark: u32,
+}
+
+impl RgbLumaStats {
+    /// Empty statistics with zero samples.
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            r_sum: 0,
+            g_sum: 0,
+            b_sum: 0,
+            y_sum: 0,
+            sample_count: 0,
+            clipped_high: 0,
+            clipped_dark: 0,
+        }
+    }
+
+    /// Associatively merges `other` into `self` in place.
+    #[inline(always)]
+    pub fn merge(&mut self, other: Self) {
+        self.r_sum = self.r_sum.saturating_add(other.r_sum);
+        self.g_sum = self.g_sum.saturating_add(other.g_sum);
+        self.b_sum = self.b_sum.saturating_add(other.b_sum);
+        self.y_sum = self.y_sum.saturating_add(other.y_sum);
+        self.sample_count = self.sample_count.saturating_add(other.sample_count);
+        self.clipped_high = self.clipped_high.saturating_add(other.clipped_high);
+        self.clipped_dark = self.clipped_dark.saturating_add(other.clipped_dark);
+    }
+
+    /// Returns the associative merge of `self` and `other`.
+    #[inline(always)]
+    pub const fn merged(self, other: Self) -> Self {
+        Self {
+            r_sum: self.r_sum.saturating_add(other.r_sum),
+            g_sum: self.g_sum.saturating_add(other.g_sum),
+            b_sum: self.b_sum.saturating_add(other.b_sum),
+            y_sum: self.y_sum.saturating_add(other.y_sum),
+            sample_count: self.sample_count.saturating_add(other.sample_count),
+            clipped_high: self.clipped_high.saturating_add(other.clipped_high),
+            clipped_dark: self.clipped_dark.saturating_add(other.clipped_dark),
+        }
+    }
+
+    /// Rounded mean red channel (`0..=255`, `0` when `sample_count == 0`).
+    pub const fn mean_r(&self) -> u8 {
+        mean_u8_pure32(self.r_sum, self.sample_count)
+    }
+
+    /// Rounded mean green channel (`0..=255`, `0` when `sample_count == 0`).
+    pub const fn mean_g(&self) -> u8 {
+        mean_u8_pure32(self.g_sum, self.sample_count)
+    }
+
+    /// Rounded mean blue channel (`0..=255`, `0` when `sample_count == 0`).
+    pub const fn mean_b(&self) -> u8 {
+        mean_u8_pure32(self.b_sum, self.sample_count)
+    }
+
+    /// Rounded mean luma (`0..=255`, `0` when `sample_count == 0`).
+    pub const fn mean_luma(&self) -> u8 {
+        mean_u8_pure32(self.y_sum, self.sample_count)
+    }
+
+    /// Rounded permille (`0..=1000`) of samples with `Y >= high_thresh` (pure 32-bit, zero
+    /// `__udivdi3`/`__muldi3`).
+    pub const fn clipped_high_permille(&self) -> u16 {
+        let pm = mul_div_round_u32_pure32(self.clipped_high, 1000, self.sample_count);
+        if pm > 1000 { 1000 } else { pm as u16 }
+    }
+
+    /// Rounded permille (`0..=1000`) of samples with `Y <= dark_thresh` (pure 32-bit, zero
+    /// `__udivdi3`/`__muldi3`).
+    pub const fn clipped_dark_permille(&self) -> u16 {
+        let pm = mul_div_round_u32_pure32(self.clipped_dark, 1000, self.sample_count);
+        if pm > 1000 { 1000 } else { pm as u16 }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass BT.601 RGB + luma mean & clip
+/// statistics directly over packed `UYVY` frames (`[U, Y0, V, Y1]` = `2` pixels per aligned `u32`
+/// load, zero temporary RGB buffer) across rows `y_range`, with exact associative N-core band
+/// split parity.
+///
+/// Samples rows where `y % row_step.max(1) == 0` (global row index so arbitrary N-core band splits
+/// merge bit-for-bit) and every `col_step_pairs.max(1)`-th aligned `u32` pair (`2` pixels per
+/// word). Converts each pixel via full-range BT.601 fixed-point math (`dr = (359*dv + 128) >> 8`,
+/// `dg = (88*du + 183*dv + 128) >> 8`, `db = (454*du + 128) >> 8`, clamped to `0..=255`),
+/// accumulates `R/G/B/Y` sums, and counts dark (`Y <= dark_thresh`) and highlight
+/// (`Y >= high_thresh`) clips.
+///
+/// Returns [`RgbLumaStats::empty`] on invalid inputs (`width_px == 0`, odd `width_px`,
+/// `height == 0`, empty/out-of-bounds `y_range`, insufficient stride or slice length).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_rgb_means_band(
+    uyvy_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step_pairs: usize,
+    dark_thresh: u8,
+    high_thresh: u8,
+) -> RgbLumaStats {
+    if width_px == 0
+        || (width_px & 1) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return RgbLumaStats::empty();
+    }
+    let row_pairs = width_px / 2;
+    if stride_u32 < row_pairs {
+        return RgbLumaStats::empty();
+    }
+    let last_src_row = y_range.end - 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_pairs))
+    else {
+        return RgbLumaStats::empty();
+    };
+    if uyvy_u32.len() < req_src {
+        return RgbLumaStats::empty();
+    }
+
+    let rstep = row_step.max(1);
+    let cstep = col_step_pairs.max(1);
+    let rem_y = y_range.start % rstep;
+    let first_y = if rem_y == 0 {
+        y_range.start
+    } else {
+        match y_range.start.checked_add(rstep - rem_y) {
+            Some(y) => y,
+            None => return RgbLumaStats::empty(),
+        }
+    };
+    if first_y >= y_range.end {
+        return RgbLumaStats::empty();
+    }
+
+    let dark_t = dark_thresh as u32;
+    let high_t = high_thresh as u32;
+    let pairs_per_row = row_pairs.div_ceil(cstep) as u32;
+    let samples_per_row = pairs_per_row.saturating_mul(2);
+
+    let mut r_sum = 0u32;
+    let mut g_sum = 0u32;
+    let mut b_sum = 0u32;
+    let mut y_sum = 0u32;
+    let mut sample_count = 0u32;
+    let mut clipped_high = 0u32;
+    let mut clipped_dark = 0u32;
+
+    let mut dy = first_y;
+    while dy < y_range.end {
+        let s_off = dy * stride_u32;
+        let row = &uyvy_u32[s_off..s_off + row_pairs];
+        let mut row_r = 0u32;
+        let mut row_g = 0u32;
+        let mut row_b = 0u32;
+        let mut row_y = 0u32;
+        let mut row_hi = 0u32;
+        let mut row_dk = 0u32;
+
+        let mut px = 0usize;
+        while px < row_pairs {
+            let w = row[px];
+            let u = (w & 0xFF) as i32;
+            let y0 = (w >> 8) & 0xFF;
+            let v = ((w >> 16) & 0xFF) as i32;
+            let y1 = w >> 24;
+
+            row_y += y0 + y1;
+            row_hi += u32::from(y0 >= high_t) + u32::from(y1 >= high_t);
+            row_dk += u32::from(y0 <= dark_t) + u32::from(y1 <= dark_t);
+
+            let du = u - 128;
+            let dv = v - 128;
+            let dr = (359 * dv + 128) >> 8;
+            let dg = (88 * du + 183 * dv + 128) >> 8;
+            let db = (454 * du + 128) >> 8;
+
+            let y0i = y0 as i32;
+            let y1i = y1 as i32;
+            row_r += (y0i + dr).clamp(0, 255) as u32 + (y1i + dr).clamp(0, 255) as u32;
+            row_g += (y0i - dg).clamp(0, 255) as u32 + (y1i - dg).clamp(0, 255) as u32;
+            row_b += (y0i + db).clamp(0, 255) as u32 + (y1i + db).clamp(0, 255) as u32;
+
+            px += cstep;
+        }
+
+        r_sum = r_sum.saturating_add(row_r);
+        g_sum = g_sum.saturating_add(row_g);
+        b_sum = b_sum.saturating_add(row_b);
+        y_sum = y_sum.saturating_add(row_y);
+        sample_count = sample_count.saturating_add(samples_per_row);
+        clipped_high = clipped_high.saturating_add(row_hi);
+        clipped_dark = clipped_dark.saturating_add(row_dk);
+        dy += rstep;
+    }
+
+    RgbLumaStats {
+        r_sum,
+        g_sum,
+        b_sum,
+        y_sum,
+        sample_count,
+        clipped_high,
+        clipped_dark,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14793,6 +15037,210 @@ mod tests {
         assert_eq!(
             uyvy_sad_motion_band(&ok, &ok[..1], 1, 2, 2, 0..2, 1, 1, 8),
             MotionSadStats::empty()
+        );
+    }
+
+    #[test]
+    fn uyvy_rgb_means_band_matches_bt601_oracle_primaries_and_splits() {
+        // 1. Overflow-safe pure-32-bit getters on RgbLumaStats (including near u32::MAX sums).
+        let empty = RgbLumaStats::empty();
+        assert_eq!(empty.mean_r(), 0);
+        assert_eq!(empty.mean_g(), 0);
+        assert_eq!(empty.mean_b(), 0);
+        assert_eq!(empty.mean_luma(), 0);
+        assert_eq!(empty.clipped_high_permille(), 0);
+        assert_eq!(empty.clipped_dark_permille(), 0);
+
+        let huge = RgbLumaStats {
+            r_sum: u32::MAX, // would overflow (sum + count/2) if naive!
+            g_sum: 3_000_000_000,
+            b_sum: 2_000_000_000,
+            y_sum: 2_500_000_000,
+            sample_count: 20_000_000,
+            clipped_high: 6_543_210, // * 1000 = 6.54e9 > u32::MAX
+            clipped_dark: 1_234_567, // * 1000 = 1.23e9
+        };
+        assert_eq!(
+            huge.mean_r(),
+            ((u32::MAX as u64 + 10_000_000) / 20_000_000) as u8
+        );
+        assert_eq!(huge.mean_g(), 150);
+        assert_eq!(huge.mean_b(), 100);
+        assert_eq!(huge.mean_luma(), 125);
+        assert_eq!(
+            huge.clipped_high_permille(),
+            ((6_543_210u128 * 1000 + 10_000_000) / 20_000_000) as u16
+        );
+        assert_eq!(
+            huge.clipped_dark_permille(),
+            ((1_234_567u128 * 1000 + 10_000_000) / 20_000_000) as u16
+        );
+
+        // 2. Neutral gray & BT.601 color primaries sanity check.
+        // Neutral gray (U=128, V=128, Y0=100, Y1=140) -> R=G=B=Y, mean=120.
+        let gray_word = 128u32 | (100 << 8) | (128 << 16) | (140 << 24);
+        let gray_frame = [gray_word; 4];
+        let gs = uyvy_rgb_means_band(&gray_frame, 2, 4, 2, 0..2, 1, 1, 16, 240);
+        assert_eq!(gs.sample_count, 8);
+        assert_eq!(gs.r_sum, gs.y_sum);
+        assert_eq!(gs.g_sum, gs.y_sum);
+        assert_eq!(gs.b_sum, gs.y_sum);
+        assert_eq!(gs.mean_luma(), 120);
+        assert_eq!(gs.mean_r(), 120);
+        assert_eq!(gs.mean_g(), 120);
+        assert_eq!(gs.mean_b(), 120);
+        assert_eq!(gs.clipped_dark, 0);
+        assert_eq!(gs.clipped_high, 0);
+
+        // Reddish (high V, low U) -> mean_r > mean_g && mean_r > mean_b; Bluish (high U, low V) -> mean_b > mean_r.
+        let red_word = 85u32 | (76 << 8) | (255 << 16) | (76 << 24);
+        let rs = uyvy_rgb_means_band(&[red_word; 2], 2, 4, 1, 0..1, 1, 1, 10, 250);
+        assert!(rs.mean_r() > 240 && rs.mean_g() < 30 && rs.mean_b() < 30);
+        let blue_word = 255u32 | (29 << 8) | (107 << 16) | (29 << 24);
+        let bs = uyvy_rgb_means_band(&[blue_word; 2], 2, 4, 1, 0..1, 1, 1, 10, 250);
+        assert!(bs.mean_b() > 240 && bs.mean_r() < 30 && bs.mean_g() < 30);
+
+        // 3. Exhaustive scalar oracle & 3-way uneven split associativity across sizes/steps/thresholds.
+        for &(w, h, s_pad) in &[
+            (2usize, 1usize, 0usize),
+            (6, 5, 1),
+            (16, 11, 2),
+            (40, 21, 3),
+        ] {
+            let rp = w / 2;
+            let stride = rp + s_pad;
+            let mut uyvy = vec![0xDEAD_BEEFu32; h * stride];
+            for y in 0..h {
+                for px in 0..rp {
+                    let u = ((px * 23 + y * 19 + 40) & 0xFF) as u32;
+                    let y0 = ((px * 31 + y * 17 + ((px + y) & 1) * 180) & 0xFF) as u32;
+                    let v = ((px * 13 + y * 29 + 90) & 0xFF) as u32;
+                    let y1 = ((px * 11 + y * 43 + ((px ^ y) & 1) * 200) & 0xFF) as u32;
+                    uyvy[y * stride + px] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+                }
+            }
+
+            for &rstep in &[0usize, 1, 2, 3, 4] {
+                let eff_rstep = rstep.max(1);
+                for &cstep in &[0usize, 1, 2, 3] {
+                    let eff_cstep = cstep.max(1);
+                    for &(dark_t, high_t) in &[(0u8, 255u8), (20, 235), (128, 128)] {
+                        let mut want = RgbLumaStats::empty();
+                        for y in (0..h).step_by(eff_rstep) {
+                            for px in (0..rp).step_by(eff_cstep) {
+                                let w32 = uyvy[y * stride + px];
+                                let u = (w32 & 0xFF) as i32;
+                                let y0 = (w32 >> 8) & 0xFF;
+                                let v = ((w32 >> 16) & 0xFF) as i32;
+                                let y1 = w32 >> 24;
+                                let du = u - 128;
+                                let dv = v - 128;
+                                let dr = (359 * dv + 128) >> 8;
+                                let dg = (88 * du + 183 * dv + 128) >> 8;
+                                let db = (454 * du + 128) >> 8;
+                                for yy in [y0, y1] {
+                                    let yi = yy as i32;
+                                    want.r_sum += (yi + dr).clamp(0, 255) as u32;
+                                    want.g_sum += (yi - dg).clamp(0, 255) as u32;
+                                    want.b_sum += (yi + db).clamp(0, 255) as u32;
+                                    want.y_sum += yy;
+                                    want.sample_count += 1;
+                                    if yy >= high_t as u32 {
+                                        want.clipped_high += 1;
+                                    }
+                                    if yy <= dark_t as u32 {
+                                        want.clipped_dark += 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        let got = uyvy_rgb_means_band(
+                            &uyvy,
+                            stride,
+                            w,
+                            h,
+                            0..h,
+                            rstep,
+                            cstep,
+                            dark_t,
+                            high_t,
+                        );
+                        assert_eq!(
+                            got, want,
+                            "uyvy_rgb_means {w}x{h} rs={rstep} cs={cstep} d={dark_t} h={high_t}"
+                        );
+
+                        // 3-way uneven splits (non-multiples of rstep) merge bit-exact.
+                        if h >= 3 {
+                            let s1 = (h / 3).max(1);
+                            let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                            let mut merged = uyvy_rgb_means_band(
+                                &uyvy,
+                                stride,
+                                w,
+                                h,
+                                0..s1,
+                                rstep,
+                                cstep,
+                                dark_t,
+                                high_t,
+                            );
+                            merged.merge(uyvy_rgb_means_band(
+                                &uyvy,
+                                stride,
+                                w,
+                                h,
+                                s1..s2,
+                                rstep,
+                                cstep,
+                                dark_t,
+                                high_t,
+                            ));
+                            if s2 < h {
+                                merged = merged.merged(uyvy_rgb_means_band(
+                                    &uyvy,
+                                    stride,
+                                    w,
+                                    h,
+                                    s2..h,
+                                    rstep,
+                                    cstep,
+                                    dark_t,
+                                    high_t,
+                                ));
+                            }
+                            assert_eq!(
+                                merged, want,
+                                "uyvy_rgb_means 3-way split {w}x{h} rs={rstep} cs={cstep}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Invalid inputs return empty.
+        let ok = [0u32; 4];
+        assert_eq!(
+            uyvy_rgb_means_band(&ok, 1, 0, 2, 0..2, 1, 1, 16, 240),
+            RgbLumaStats::empty()
+        );
+        assert_eq!(
+            uyvy_rgb_means_band(&ok, 2, 3, 2, 0..2, 1, 1, 16, 240),
+            RgbLumaStats::empty()
+        );
+        assert_eq!(
+            uyvy_rgb_means_band(&ok, 1, 2, 0, 0..1, 1, 1, 16, 240),
+            RgbLumaStats::empty()
+        );
+        assert_eq!(
+            uyvy_rgb_means_band(&ok, 1, 2, 2, 0..3, 1, 1, 16, 240),
+            RgbLumaStats::empty()
+        );
+        assert_eq!(
+            uyvy_rgb_means_band(&ok[..1], 1, 2, 2, 0..2, 1, 1, 16, 240),
+            RgbLumaStats::empty()
         );
     }
 }
