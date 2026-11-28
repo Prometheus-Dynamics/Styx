@@ -22101,6 +22101,534 @@ pub fn rgb565_draw_tag_card_u32(
     written
 }
 
+#[inline(always)]
+fn tab_bar_edge_offset(idx: usize, rect_w: usize, count: usize) -> usize {
+    if let Some(prod) = idx.checked_mul(rect_w) {
+        prod / count
+    } else {
+        mul_div_rem_u32_exact(idx as u32, rect_w as u32, count as u32).0 as usize
+    }
+}
+
+/// Pure `#![no_std]` integer touch/pointer hit-tester for [`rgb565_draw_tab_bar_u32`], returning
+/// `Some(tab_idx)` (`0..count`) when `(tx, ty)` lies inside `(x, y, w, h)` and `None` otherwise.
+///
+/// Uses the exact mathematical inverse of the proportional tab partition
+/// `x0(i) = x + floor(i * w / count)`, so every pixel inside `[x .. x + w)` maps to the exact
+/// tab that visually owns it with zero gaps, zero overlaps, and zero off-by-one boundary drift
+/// (overflow-safe up to `u32::MAX`, zero floats, zero 64-bit helpers, `sb = 0`, `sh = 0`).
+pub fn hit_test_tab_bar_u32(
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    count: usize,
+    tx: usize,
+    ty: usize,
+) -> Option<usize> {
+    if w == 0 || h == 0 || count == 0 {
+        return None;
+    }
+    let dx = tx.checked_sub(x)?;
+    let dy = ty.checked_sub(y)?;
+    if dx >= w || dy >= h {
+        return None;
+    }
+    let a = dx + 1;
+    let tab_idx = if let Some(prod) = a.checked_mul(count) {
+        (prod - 1) / w
+    } else {
+        let (q, rem) = mul_div_rem_u32_exact(a as u32, count as u32, w as u32);
+        (if rem == 0 { q - 1 } else { q }) as usize
+    };
+    Some(tab_idx)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) touch-ready horizontal segmented tab bar
+/// renderer inside `(x, y, rect_w, rect_h)`, returning the pixel count written by the rounded
+/// pill chrome, active highlight, dividers, and border (`0` when empty, out-of-bounds, or
+/// truncated).
+///
+/// Partitions `[x .. x + rect_w)` across `labels.len()` tabs using the exact proportional
+/// boundary formula inverted by [`hit_test_tab_bar_u32`], fills the outer rounded pill with
+/// `inactive_bg`, highlights `active_idx` (when `< labels.len()`) with `active_bg` using an
+/// identical corner radius clamped to the narrowest tab (guaranteeing zero corner bleed), draws
+/// 1-px vertical tab dividers and outer border in `border_color`, and centers each 5×7 ASCII
+/// label clipped strictly inside its tab interior. Cleanly clips to `(dst_width_px, dst_height)`
+/// (zero heap, zero floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_tab_bar_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    labels: &[&[u8]],
+    active_idx: usize,
+    scale: usize,
+    tracking_px: usize,
+    active_bg: u16,
+    inactive_bg: u16,
+    border_color: u16,
+    active_text: u16,
+    inactive_text: u16,
+) -> usize {
+    let count = labels.len();
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || count == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let narrow_tw = rect_w / count;
+    let max_rt = narrow_tw.saturating_sub(1) >> 1;
+    let max_rh = (rect_h - 1) >> 1;
+    let r_lim = if max_rt < max_rh { max_rt } else { max_rh };
+    let eff_r = if radius < r_lim { radius } else { r_lim };
+
+    // 1. Outer rounded pill background.
+    let mut written = rgb565_fill_rounded_rect_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        eff_r,
+        inactive_bg,
+    );
+
+    // 2. Active tab rounded highlight pill (identical `eff_r` => zero corner protrusion).
+    if active_idx < count {
+        let e0 = tab_bar_edge_offset(active_idx, rect_w, count);
+        let e1 = tab_bar_edge_offset(active_idx + 1, rect_w, count);
+        let tw = e1 - e0;
+        let ax = x.saturating_add(e0);
+        if tw != 0 && ax < dst_width_px {
+            written += rgb565_fill_rounded_rect_u32(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                ax,
+                y,
+                tw,
+                rect_h,
+                eff_r,
+                active_bg,
+            );
+        }
+    }
+
+    // 3. 1-px vertical interior dividers between adjacent tabs.
+    if rect_h > 2 && y + 1 < dst_height {
+        let mut i = 1usize;
+        while i < count {
+            let div_x = x.saturating_add(tab_bar_edge_offset(i, rect_w, count));
+            if div_x < dst_width_px {
+                written += fill_rect_u32_sh0(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    div_x,
+                    y + 1,
+                    1,
+                    rect_h - 2,
+                    border_color,
+                );
+            }
+            i += 1;
+        }
+    }
+
+    // 4. Crisp 1-px outer rounded border on top.
+    written += rgb565_draw_rounded_rect_outline_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        eff_r,
+        border_color,
+    );
+
+    // 5. Centered 5x7 ASCII labels clipped strictly inside each tab interior.
+    let glyph_dims = if rect_h > 2 && scale != 0 {
+        5usize.checked_mul(scale).zip(7usize.checked_mul(scale))
+    } else {
+        None
+    };
+    if let Some((glyph_w_px, glyph_h_px)) = glyph_dims {
+        let iy = y + 1;
+        let ih = rect_h - 2;
+        let tab_inner_b = y.saturating_add(rect_h - 1);
+        let clip_h = if tab_inner_b < dst_height {
+            tab_inner_b
+        } else {
+            dst_height
+        };
+        let ty = if glyph_h_px <= ih {
+            y.saturating_add((rect_h - glyph_h_px) >> 1)
+        } else {
+            iy
+        };
+        if ty < clip_h {
+            for (i, &lbl) in labels.iter().enumerate() {
+                if lbl.is_empty() {
+                    continue;
+                }
+                let e0 = tab_bar_edge_offset(i, rect_w, count);
+                let e1 = tab_bar_edge_offset(i + 1, rect_w, count);
+                let tw = e1 - e0;
+                if tw <= 2 {
+                    continue;
+                }
+                let tx0 = x.saturating_add(e0);
+                let inner_w = tw - 2;
+                let text_w = text_5x7_width_px(lbl.len(), glyph_w_px, tracking_px);
+                let lx = if text_w <= inner_w {
+                    tx0.saturating_add((tw - text_w) >> 1)
+                } else {
+                    tx0.saturating_add(1)
+                };
+                let tab_inner_r = tx0.saturating_add(tw - 1);
+                let clip_w = if tab_inner_r < dst_width_px {
+                    tab_inner_r
+                } else {
+                    dst_width_px
+                };
+                if lx < clip_w {
+                    let color = if i == active_idx {
+                        active_text
+                    } else {
+                        inactive_text
+                    };
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        lx,
+                        ty,
+                        lbl,
+                        scale,
+                        tracking_px,
+                        color,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) high-contrast translucent fail-loud fault
+/// banner widget inside `(x, y, rect_w, rect_h)`, returning the pixel count written by the
+/// translucent rounded card and thick warning border (`0` when invalid, out-of-bounds, or
+/// truncated).
+///
+/// Composes a translucent rounded card ([`rgb565_tint_rounded_rect_u32`]) + `border_thickness`
+/// concentric rounded warning outlines ([`rgb565_draw_rounded_rect_outline_u32`]) + centered
+/// 2-row 5×7 ASCII `title` and `detail` labels clipped strictly inside the inner safe region past
+/// the thick border. Cleanly handles empty `title` or `detail`, zero scales, and arbitrary right
+/// / bottom clipping (zero heap, zero floats, zero 64-bit helpers, zero `core::fmt`, zero
+/// `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_fault_banner_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    border_thickness: usize,
+    title: &[u8],
+    detail: &[u8],
+    title_scale: usize,
+    detail_scale: usize,
+    tracking_px: usize,
+    fill_color: u16,
+    alpha5: u8,
+    border_color: u16,
+    title_color: u16,
+    detail_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    // 1. High-alpha translucent rounded card fill.
+    let mut written = rgb565_tint_rounded_rect_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        fill_color,
+        alpha5,
+    );
+
+    // 2. Thick concentric warning border (`k in 0..bt`).
+    let half_w = rect_w >> 1;
+    let half_h = rect_h >> 1;
+    let max_bt = if half_w < half_h { half_w } else { half_h };
+    let bt = if border_thickness < max_bt {
+        border_thickness
+    } else {
+        max_bt
+    };
+    let mut k = 0usize;
+    while k < bt {
+        let bx = x.saturating_add(k);
+        let by = y.saturating_add(k);
+        let bw = rect_w - (k << 1);
+        let bh = rect_h - (k << 1);
+        let br = radius.saturating_sub(k);
+        if bw == 0 || bh == 0 || bx >= dst_width_px || by >= dst_height {
+            break;
+        }
+        written += rgb565_draw_rounded_rect_outline_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            bx,
+            by,
+            bw,
+            bh,
+            br,
+            border_color,
+        );
+        k += 1;
+    }
+
+    // 3. Centered 2-row 5x7 ASCII title & detail clipped strictly inside the thick border.
+    let inner_x = x.saturating_add(bt);
+    let inner_y = y.saturating_add(bt);
+    let inner_w = rect_w.saturating_sub(bt << 1);
+    let inner_h = rect_h.saturating_sub(bt << 1);
+    if inner_w == 0 || inner_h == 0 || inner_x >= dst_width_px || inner_y >= dst_height {
+        return written;
+    }
+    let inner_r = inner_x.saturating_add(inner_w);
+    let inner_b = inner_y.saturating_add(inner_h);
+    let clip_w = if inner_r < dst_width_px {
+        inner_r
+    } else {
+        dst_width_px
+    };
+    let clip_h = if inner_b < dst_height {
+        inner_b
+    } else {
+        dst_height
+    };
+
+    let t_dims = if !title.is_empty() && title_scale != 0 {
+        5usize
+            .checked_mul(title_scale)
+            .zip(7usize.checked_mul(title_scale))
+    } else {
+        None
+    };
+    let d_dims = if !detail.is_empty() && detail_scale != 0 {
+        5usize
+            .checked_mul(detail_scale)
+            .zip(7usize.checked_mul(detail_scale))
+    } else {
+        None
+    };
+
+    match (t_dims, d_dims) {
+        (Some((tgw, tgh)), Some((dgw, dgh))) => {
+            let sum_h = tgh.saturating_add(dgh);
+            let gap_y = if inner_h >= sum_h.saturating_add(4) {
+                4
+            } else if inner_h >= sum_h.saturating_add(2) {
+                2
+            } else {
+                1
+            };
+            let block_h = sum_h.saturating_add(gap_y);
+            let y0 = if block_h <= inner_h {
+                inner_y.saturating_add((inner_h - block_h) >> 1)
+            } else {
+                inner_y
+            };
+            let y1 = y0.saturating_add(tgh).saturating_add(gap_y);
+
+            let tw = text_5x7_width_px(title.len(), tgw, tracking_px);
+            let tx = if tw <= inner_w {
+                inner_x.saturating_add((inner_w - tw) >> 1)
+            } else {
+                inner_x
+            };
+            if tx < clip_w && y0 < clip_h {
+                let _ = rgb565_draw_ascii_5x7_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    tx,
+                    y0,
+                    title,
+                    title_scale,
+                    tracking_px,
+                    title_color,
+                    None,
+                );
+            }
+
+            let dw = text_5x7_width_px(detail.len(), dgw, tracking_px);
+            let dx = if dw <= inner_w {
+                inner_x.saturating_add((inner_w - dw) >> 1)
+            } else {
+                inner_x
+            };
+            if dx < clip_w && y1 < clip_h {
+                let _ = rgb565_draw_ascii_5x7_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    dx,
+                    y1,
+                    detail,
+                    detail_scale,
+                    tracking_px,
+                    detail_color,
+                    None,
+                );
+            }
+        }
+        (Some((tgw, tgh)), None) => {
+            let y0 = if tgh <= inner_h {
+                inner_y.saturating_add((inner_h - tgh) >> 1)
+            } else {
+                inner_y
+            };
+            let tw = text_5x7_width_px(title.len(), tgw, tracking_px);
+            let tx = if tw <= inner_w {
+                inner_x.saturating_add((inner_w - tw) >> 1)
+            } else {
+                inner_x
+            };
+            if tx < clip_w && y0 < clip_h {
+                let _ = rgb565_draw_ascii_5x7_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    tx,
+                    y0,
+                    title,
+                    title_scale,
+                    tracking_px,
+                    title_color,
+                    None,
+                );
+            }
+        }
+        (None, Some((dgw, dgh))) => {
+            let y0 = if dgh <= inner_h {
+                inner_y.saturating_add((inner_h - dgh) >> 1)
+            } else {
+                inner_y
+            };
+            let dw = text_5x7_width_px(detail.len(), dgw, tracking_px);
+            let dx = if dw <= inner_w {
+                inner_x.saturating_add((inner_w - dw) >> 1)
+            } else {
+                inner_x
+            };
+            if dx < clip_w && y0 < clip_h {
+                let _ = rgb565_draw_ascii_5x7_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    dx,
+                    y0,
+                    detail,
+                    detail_scale,
+                    tracking_px,
+                    detail_color,
+                    None,
+                );
+            }
+        }
+        (None, None) => {}
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39199,6 +39727,535 @@ mod tests {
                 card_border,
                 card_fg,
                 card_accent,
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_tab_bar_and_hit_test_u32_match_oracles_and_edges() {
+        // 1. Exhaustive pixel-exact hit_test_tab_bar_u32 boundary proof across count = 1..=8
+        //    and non-divisible / cramped widths (including w < count).
+        assert_eq!(hit_test_tab_bar_u32(10, 10, 0, 20, 4, 10, 10), None);
+        assert_eq!(hit_test_tab_bar_u32(10, 10, 20, 0, 4, 10, 10), None);
+        assert_eq!(hit_test_tab_bar_u32(10, 10, 20, 20, 0, 10, 10), None);
+
+        let bx = 7usize;
+        let by = 5usize;
+        let bh = 12usize;
+        for count in 1usize..=8 {
+            for &bw in &[5usize, 17, 23, 64, 101] {
+                for ty in (by - 2)..=(by + bh + 2) {
+                    for tx in (bx - 2)..=(bx + bw + 2) {
+                        let got = hit_test_tab_bar_u32(bx, by, bw, bh, count, tx, ty);
+                        let inside = tx >= bx && tx < bx + bw && ty >= by && ty < by + bh;
+                        if !inside {
+                            assert_eq!(
+                                got, None,
+                                "hit outside ({tx},{ty}) box=({bx},{by},{bw},{bh}) c={count}"
+                            );
+                        } else {
+                            let dx = tx - bx;
+                            let mut expected = None;
+                            for i in 0..count {
+                                let e0 = (i * bw) / count;
+                                let e1 = ((i + 1) * bw) / count;
+                                if dx >= e0 && dx < e1 {
+                                    assert!(
+                                        expected.is_none(),
+                                        "overlapping tabs at dx={dx} bw={bw} c={count}"
+                                    );
+                                    expected = Some(i);
+                                }
+                            }
+                            assert_eq!(
+                                got, expected,
+                                "hit boundary mismatch dx={dx} bw={bw} c={count}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Large-coordinate overflow-safe check via u128 oracle.
+        for &(w_big, c_big, dx_big) in &[
+            (1_000_000usize, 10_000usize, 0usize),
+            (1_000_000, 10_000, 999_999),
+            (1_000_003, 7_777, 500_001),
+        ] {
+            let got = hit_test_tab_bar_u32(10, 20, w_big, 30, c_big, 10 + dx_big, 25);
+            let exp = ((((dx_big as u128) + 1) * (c_big as u128) - 1) / (w_big as u128)) as usize;
+            assert_eq!(got, Some(exp));
+        }
+
+        // 2. rgb565_draw_tab_bar_u32 bit-exact compositional parity across 1..=8 tabs,
+        //    active_idx in 0..=count, scale 1..=2 & 0, overflowing labels, odd strides, and clips.
+        let active_bg = 0x045Fu16;
+        let inactive_bg = 0x18E3u16;
+        let border_c = 0x07FFu16;
+        let active_txt = 0xFFFFu16;
+        let inactive_txt = 0xAD55u16;
+        let all_labels: [&[u8]; 8] = [
+            b"LIVE",
+            b"TAGS",
+            b"CALIB",
+            b"ISP",
+            b"EXP",
+            b"NET",
+            b"LOG",
+            b"OVERFLOW_TAB",
+        ];
+
+        for &(w, h, stride) in &[(180usize, 36usize, 180usize), (180, 36, 181)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x2A1C_937Eu32.wrapping_add((i as u32).wrapping_mul(0x0103_0005)))
+                .collect();
+
+            for count in 1usize..=8 {
+                let lbls = &all_labels[..count];
+                // Exercise first, middle, last, and out-of-range active_idx.
+                let actives = [0usize, count / 2, count - 1, count];
+                for &active_idx in &actives {
+                    for &(rx, ry, rw, rh, rad, scale, tr) in &[
+                        (4usize, 4usize, 171usize, 24usize, 8usize, 1usize, 1usize),
+                        (3, 2, 172, 28, 12, 2, 1),
+                        (120, 18, 96, 24, 6, 1, 1), // right + bottom clip
+                        (2, 2, 60, 14, 10, 0, 1),   // scale=0 + radius clamped to narrow tab
+                    ] {
+                        let mut got = base.clone();
+                        let drawn = rgb565_draw_tab_bar_u32(
+                            &mut got,
+                            stride,
+                            w,
+                            h,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            rad,
+                            lbls,
+                            active_idx,
+                            scale,
+                            tr,
+                            active_bg,
+                            inactive_bg,
+                            border_c,
+                            active_txt,
+                            inactive_txt,
+                        );
+
+                        // Exact compositional oracle.
+                        let mut want = base.clone();
+                        let narrow_tw = rw / count;
+                        let max_rt = narrow_tw.saturating_sub(1) >> 1;
+                        let max_rh = (rh - 1) >> 1;
+                        let r_lim = if max_rt < max_rh { max_rt } else { max_rh };
+                        let eff_r = if rad < r_lim { rad } else { r_lim };
+
+                        let mut exp = rgb565_fill_rounded_rect_u32(
+                            &mut want,
+                            stride,
+                            w,
+                            h,
+                            rx,
+                            ry,
+                            rw,
+                            rh,
+                            eff_r,
+                            inactive_bg,
+                        );
+                        if active_idx < count {
+                            let e0 = (active_idx * rw) / count;
+                            let e1 = ((active_idx + 1) * rw) / count;
+                            if e1 > e0 && rx + e0 < w {
+                                exp += rgb565_fill_rounded_rect_u32(
+                                    &mut want,
+                                    stride,
+                                    w,
+                                    h,
+                                    rx + e0,
+                                    ry,
+                                    e1 - e0,
+                                    rh,
+                                    eff_r,
+                                    active_bg,
+                                );
+                            }
+                        }
+                        if rh > 2 && ry + 1 < h {
+                            for i in 1..count {
+                                let div_x = rx + (i * rw) / count;
+                                if div_x < w {
+                                    exp += rgb565_fill_rect_u32(
+                                        &mut want,
+                                        stride,
+                                        w,
+                                        h,
+                                        div_x,
+                                        ry + 1,
+                                        1,
+                                        rh - 2,
+                                        border_c,
+                                    );
+                                }
+                            }
+                        }
+                        exp += rgb565_draw_rounded_rect_outline_u32(
+                            &mut want, stride, w, h, rx, ry, rw, rh, eff_r, border_c,
+                        );
+                        if rh > 2 && scale != 0 {
+                            let gw = 5 * scale;
+                            let gh = 7 * scale;
+                            let clip_h = if ry + rh - 1 < h { ry + rh - 1 } else { h };
+                            let ty = if gh <= rh - 2 {
+                                ry + ((rh - gh) >> 1)
+                            } else {
+                                ry + 1
+                            };
+                            if ty < clip_h {
+                                for (i, &lbl) in lbls.iter().enumerate() {
+                                    if lbl.is_empty() {
+                                        continue;
+                                    }
+                                    let e0 = (i * rw) / count;
+                                    let e1 = ((i + 1) * rw) / count;
+                                    let tw = e1 - e0;
+                                    if tw <= 2 {
+                                        continue;
+                                    }
+                                    let tx0 = rx + e0;
+                                    let txt_w = lbl.len() * gw + (lbl.len() - 1) * tr;
+                                    let lx = if txt_w <= tw - 2 {
+                                        tx0 + ((tw - txt_w) >> 1)
+                                    } else {
+                                        tx0 + 1
+                                    };
+                                    let clip_w = if tx0 + tw - 1 < w { tx0 + tw - 1 } else { w };
+                                    if lx < clip_w {
+                                        let tc = if i == active_idx {
+                                            active_txt
+                                        } else {
+                                            inactive_txt
+                                        };
+                                        let _ = rgb565_draw_ascii_5x7_u32(
+                                            &mut want, stride, clip_w, clip_h, lx, ty, lbl, scale,
+                                            tr, tc, None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        assert_eq!(
+                            got, want,
+                            "tab bar parity c={count} act={active_idx} ({rx},{ry}) {rw}x{rh} s={scale} stride={stride}"
+                        );
+                        assert_eq!(drawn, exp);
+                    }
+                }
+            }
+        }
+
+        // 3. Empty labels & truncated buffer return 0 and leave dst untouched.
+        let sentinel = [0x6464_BEEFu32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_draw_tab_bar_u32(
+                &mut trunc,
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                3,
+                &[],
+                0,
+                1,
+                1,
+                active_bg,
+                inactive_bg,
+                border_c,
+                active_txt,
+                inactive_txt,
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_tab_bar_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                3,
+                &[b"A", b"B"],
+                0,
+                1,
+                1,
+                active_bg,
+                inactive_bg,
+                border_c,
+                active_txt,
+                inactive_txt,
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_fault_banner_u32_matches_oracle_and_edges() {
+        let crimson = 0x8000u16;
+        let warn_border = 0xF800u16;
+        let title_c = 0xFFFFu16;
+        let detail_c = 0xFFE0u16;
+
+        type BannerCfg<'a> = (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            &'a [u8],
+            &'a [u8],
+            usize,
+            usize,
+            usize,
+            u8,
+        );
+        let cases: [BannerCfg<'_>; 10] = [
+            // Loud 2-row crimson banner with thick 3-px border
+            (
+                8,
+                6,
+                180,
+                44,
+                8,
+                3,
+                b"CAMERA FAULT",
+                b"NO SIGNAL  RETRY 2S",
+                2,
+                1,
+                1,
+                26,
+            ),
+            // 1-px border, scale=1 both rows
+            (
+                3,
+                3,
+                160,
+                28,
+                6,
+                1,
+                b"LINK LOST",
+                b"CHECK CABLE",
+                1,
+                1,
+                1,
+                24,
+            ),
+            // 0-px border (fill + text only)
+            (
+                4,
+                4,
+                140,
+                26,
+                6,
+                0,
+                b"TIMEOUT",
+                b"FRAME DROPPED",
+                1,
+                1,
+                1,
+                20,
+            ),
+            // Title-only & detail-only
+            (5, 5, 140, 26, 6, 2, b"FAULT ONLY", b"", 2, 1, 1, 28),
+            (5, 5, 140, 26, 6, 2, b"", b"DETAIL ONLY LINE", 1, 1, 1, 28),
+            // Both empty & zero scales
+            (4, 4, 100, 20, 5, 2, b"", b"", 1, 1, 1, 25),
+            (4, 4, 100, 20, 5, 2, b"SKIP", b"SKIP", 0, 0, 1, 25),
+            // Overflowing text strictly clipped inside the thick 3-px warning border
+            (
+                4,
+                4,
+                96,
+                28,
+                6,
+                3,
+                b"VERY LONG OVERFLOWING FAULT TITLE",
+                b"VERY LONG OVERFLOWING DETAIL LINE",
+                1,
+                1,
+                1,
+                26,
+            ),
+            // Huge border_thickness clamped cleanly to half height
+            (4, 4, 64, 16, 4, 99, b"CLAMP", b"BORDER", 1, 1, 1, 22),
+            // Right + bottom frame edge clipping
+            (
+                140,
+                32,
+                120,
+                40,
+                8,
+                3,
+                b"CLIPPED",
+                b"RIGHT BOTTOM",
+                2,
+                1,
+                1,
+                26,
+            ),
+        ];
+
+        for &(w, h, stride) in &[(200usize, 56usize, 200usize), (200, 56, 201)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x4C31_7E29u32.wrapping_add((i as u32).wrapping_mul(0x0107_0003)))
+                .collect();
+
+            for &(bx, by, bw, bh, rad, bth, title, detail, ts, ds, tr, alpha5) in &cases {
+                let mut got = base.clone();
+                let drawn = rgb565_draw_fault_banner_u32(
+                    &mut got,
+                    stride,
+                    w,
+                    h,
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    rad,
+                    bth,
+                    title,
+                    detail,
+                    ts,
+                    ds,
+                    tr,
+                    crimson,
+                    alpha5,
+                    warn_border,
+                    title_c,
+                    detail_c,
+                );
+
+                // Exact compositional oracle.
+                let mut want = base.clone();
+                let mut exp = rgb565_tint_rounded_rect_u32(
+                    &mut want, stride, w, h, bx, by, bw, bh, rad, crimson, alpha5,
+                );
+                let hw = bw >> 1;
+                let hh = bh >> 1;
+                let mbt = if hw < hh { hw } else { hh };
+                let bt = if bth < mbt { bth } else { mbt };
+                for k in 0..bt {
+                    if bx + k < w && by + k < h {
+                        exp += rgb565_draw_rounded_rect_outline_u32(
+                            &mut want,
+                            stride,
+                            w,
+                            h,
+                            bx + k,
+                            by + k,
+                            bw - (k << 1),
+                            bh - (k << 1),
+                            rad.saturating_sub(k),
+                            warn_border,
+                        );
+                    }
+                }
+                let ix = bx + bt;
+                let iy = by + bt;
+                let iw = bw.saturating_sub(bt << 1);
+                let ih = bh.saturating_sub(bt << 1);
+                if iw > 0 && ih > 0 && ix < w && iy < h {
+                    let clip_w = if ix + iw < w { ix + iw } else { w };
+                    let clip_h = if iy + ih < h { iy + ih } else { h };
+                    let has_t = !title.is_empty() && ts != 0;
+                    let has_d = !detail.is_empty() && ds != 0;
+                    let draw_centered =
+                        |buf: &mut [u32], s: &[u8], sc: usize, ry: usize, c: u16| {
+                            let tw = s.len() * (5 * sc) + (s.len() - 1) * tr;
+                            let tx = if tw <= iw { ix + ((iw - tw) >> 1) } else { ix };
+                            if tx < clip_w && ry < clip_h {
+                                let _ = rgb565_draw_ascii_5x7_u32(
+                                    buf, stride, clip_w, clip_h, tx, ry, s, sc, tr, c, None,
+                                );
+                            }
+                        };
+                    if has_t && has_d {
+                        let th = 7 * ts;
+                        let dh = 7 * ds;
+                        let sum = th + dh;
+                        let gap = if ih >= sum + 4 {
+                            4
+                        } else if ih >= sum + 2 {
+                            2
+                        } else {
+                            1
+                        };
+                        let blk = sum + gap;
+                        let y0 = if blk <= ih {
+                            iy + ((ih - blk) >> 1)
+                        } else {
+                            iy
+                        };
+                        draw_centered(&mut want, title, ts, y0, title_c);
+                        draw_centered(&mut want, detail, ds, y0 + th + gap, detail_c);
+                    } else if has_t {
+                        let th = 7 * ts;
+                        let y0 = if th <= ih { iy + ((ih - th) >> 1) } else { iy };
+                        draw_centered(&mut want, title, ts, y0, title_c);
+                    } else if has_d {
+                        let dh = 7 * ds;
+                        let y0 = if dh <= ih { iy + ((ih - dh) >> 1) } else { iy };
+                        draw_centered(&mut want, detail, ds, y0, detail_c);
+                    }
+                }
+
+                assert_eq!(
+                    got, want,
+                    "fault banner parity ({bx},{by}) {bw}x{bh} bt={bth} ts={ts} ds={ds} stride={stride}"
+                );
+                assert_eq!(drawn, exp);
+            }
+        }
+
+        // Truncated buffer returns 0 and leaves destination untouched.
+        let sentinel = [0x6464_DEADu32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_draw_fault_banner_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                3,
+                2,
+                b"ERR",
+                b"FAIL",
+                1,
+                1,
+                1,
+                crimson,
+                26,
+                warn_border,
+                title_c,
+                detail_c,
             ),
             0
         );
