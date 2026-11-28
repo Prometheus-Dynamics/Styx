@@ -1,9 +1,11 @@
 //! Compact, zero-allocation `#![no_std]` pure-integer baseline JPEG (JFIF) encoder.
 //!
-//! Uses a 32-bit integer Loeffler 8x8 forward DCT, per-frame precomputed 32-bit reciprocal
-//! quantisation (zero division in the block loop), compile-time T.81 Annex K Huffman encode
-//! tables, and a 32-bit byte-stuffing bitstream writer with no heap allocation, no floating-point
-//! operations, no 64-bit arithmetic helpers, and no formatting machinery.
+//! Uses a 32-bit integer AAN 8x8 forward DCT (5 multiplies per 1D pass, 4 constants), per-frame
+//! precomputed column-major packed 32-bit reciprocal quantisation (zero division in the block
+//! loop, fixed `>> 20` shift, exact zero-column and row-tail bypassing), compile-time T.81
+//! Annex K Huffman encode tables, and a register-cached 32-bit byte-stuffing bitstream writer
+//! with no heap allocation, no floating-point operations, no 64-bit arithmetic helpers, and no
+//! formatting machinery.
 //!
 //! Supports both single-pass whole-frame encoding ([`r8_to_jpeg`], [`rgb565_le_to_jpeg`],
 //! [`uyvy_to_jpeg`], [`uyvy_to_jpeg_decimated`]) and parallel multi-core split-band encoding via
@@ -98,10 +100,34 @@ const fn build_huff_lut<const N: usize>(bits: &[u8; 16], vals: &[u8]) -> [u32; N
     table
 }
 
-const DC_LUMA_LUT: [u32; 12] = build_huff_lut(&DC_LUMA_BITS, &DC_LUMA_VALS);
+const DC_LUMA_LUT: [u32; 16] = build_huff_lut(&DC_LUMA_BITS, &DC_LUMA_VALS);
 const AC_LUMA_LUT: [u32; 256] = build_huff_lut(&AC_LUMA_BITS, &AC_LUMA_VALS);
-const DC_CHROMA_LUT: [u32; 12] = build_huff_lut(&DC_CHROMA_BITS, &DC_CHROMA_VALS);
+const DC_CHROMA_LUT: [u32; 16] = build_huff_lut(&DC_CHROMA_BITS, &DC_CHROMA_VALS);
 const AC_CHROMA_LUT: [u32; 256] = build_huff_lut(&AC_CHROMA_BITS, &AC_CHROMA_VALS);
+
+/// AAN 1D post-scale factors `S[k]` in Q14 (`round(S[k] * 16384)`):
+/// `S[0] = 1.0`, `S[k] = sqrt(2) * cos(k * pi / 16)` for `k = 1..=7`.
+const AAN_SCALE_Q14: [u32; 8] = [16384, 22725, 21407, 19266, 16384, 12873, 8867, 4520];
+
+/// Column-major (`c * 8 + r`) to ITU-T T.81 zig-zag (`0..64`) index lookup.
+const ZZ_COL_MAJOR: [u8; 64] = {
+    let mut inv = [0u8; 64];
+    let mut k = 0usize;
+    while k < 64 {
+        let nat = ZIGZAG[k] as usize;
+        let r = nat >> 3;
+        let c = nat & 7;
+        inv[c * 8 + r] = k as u8;
+        k += 1;
+    }
+    inv
+};
+
+/// De Bruijn 32-bit trailing-zero lookup (avoids `__ctzsi2` libcall on RV32 targets).
+const DEBRUIJN_CTZ: [u8; 32] = [
+    0, 1, 28, 2, 29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4, 8, 31, 27, 13, 23, 21, 19, 16, 7, 26,
+    12, 18, 6, 11, 5, 10, 9,
+];
 
 /// Bit-length of `0..256` without calling `leading_zeros` (avoids `__clzsi2` on RV32IMC).
 const MAG_LUT: [u8; 256] = {
@@ -120,45 +146,82 @@ const MAG_LUT: [u8; 256] = {
     lut
 };
 
-/// Quality-scaled quantisation table stored in zig-zag order with exact 32-bit reciprocal
-/// multipliers for dividing Loeffler outputs (`8 * F(v, u)`) by `8 * Q` with zero divisions.
+/// Quality-scaled quantisation table for AAN 8x8 FDCT stored in column-major order (`c * 8 + r`),
+/// plus per-column zero-skip bounds (`64..72`) and row-tail zero bounds (`72..74`).
+///
+/// Stored as a `[u32; 74]` array (296 bytes, pure 32-bit `sw` with zero `sh`/`memset`):
+/// - `data[0..64]`: packed `(half << 19) | mul` at column-major index `c * 8 + r` where:
+///   - `mul` (19 bits, `67..=430531`) is `ceil(2^20 / (32 * S[r] * S[c] * Q))`.
+///   - `half` (13 bits, `1..=7850`) is `ceil(d / 1024)`, algebraically guaranteeing
+///     `2 * half * mul >= 2^20` so every `abs >= half` quantises to `>= 1`.
+/// - `data[64..72]`: largest power-of-2 column input magnitude bound `b` (or `0`) with
+///   `11 * b + 4 < lowest half` in column `c`, enabling exact all-zero column skipping.
+/// - `data[72..74]`: largest power-of-2 2D output magnitude bounds `b2` (`r in 2..4`) and `b4`
+///   (`r in 4..8`) strictly below each row band's lowest `half`, enabling exact per-column row
+///   tail pruning (`r_end = 2`, `4`, or `8`).
 struct QuantTable {
-    /// Packed `(shift << 8) | q` where `q ∈ 1..=255` and `shift = 18 + bit_len(q) ∈ 19..=26`.
-    q_shift: [u32; 64],
-    /// Exact reciprocal `ceil(2^(15 + bit_len(q)) / q) ∈ 32769..=65536`.
-    mul: [u32; 64],
+    data: [u32; 74],
+}
+
+#[inline(never)]
+fn build_quant_table_data(base_natural: &[u8; 64], quality: u8) -> [u32; 74] {
+    let q = u32::from(quality.clamp(1, 100));
+    let scale = if q < 50 { 5000 / q.max(1) } else { 200 - 2 * q };
+    let mut col_low = [u32::MAX; 8];
+    let mut r23_low = u32::MAX;
+    let mut r47_low = u32::MAX;
+    core::array::from_fn(|idx| {
+        if idx < 64 {
+            let c = idx >> 3;
+            let r = idx & 7;
+            let base = u32::from(base_natural[(r << 3) | c]);
+            let bs = base * scale;
+            let qv = if bs >= 25_450 {
+                255
+            } else {
+                (((bs + 50) * 41_944) >> 22).max(1)
+            };
+            let s2_q14 = (AAN_SCALE_Q14[r] * AAN_SCALE_Q14[c] + 8192) >> 14;
+            let d = (s2_q14 * qv).max(1);
+            let mul = (1u32 << 29).div_ceil(d);
+            let half = (d + 1023) >> 10;
+            if half < col_low[c] {
+                col_low[c] = half;
+            }
+            if (2..4).contains(&r) && half < r23_low {
+                r23_low = half;
+            } else if r >= 4 && half < r47_low {
+                r47_low = half;
+            }
+            (half << 19) | mul
+        } else if idx < 72 {
+            let low = col_low[idx - 64];
+            let mut b = 0u32;
+            let mut p = 1u32;
+            while p * 11 + 4 < low {
+                b = p;
+                p <<= 1;
+            }
+            b
+        } else {
+            let low = if idx == 72 { r23_low } else { r47_low };
+            let mut b = 0u32;
+            let mut p = 1u32;
+            while p < low {
+                b = p;
+                p <<= 1;
+            }
+            b
+        }
+    })
 }
 
 impl QuantTable {
-    #[inline(never)]
-    fn from_natural(base_natural: &[u8; 64], quality: u8) -> Self {
-        let q = u32::from(quality.clamp(1, 100));
-        let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
-        let mut q_shift = [0u32; 64];
-        let mut mul = [0u32; 64];
-        for i in 0..64 {
-            let base = u32::from(base_natural[usize::from(ZIGZAG[i])]);
-            let qv = ((base * scale + 50) / 100).clamp(1, 255);
-            let k = u32::from(MAG_LUT[qv as usize]);
-            let num = 1u32 << (15 + k);
-            let m = num.div_ceil(qv);
-            let shift = 18 + k;
-            q_shift[i] = (shift << 8) | qv;
-            mul[i] = m;
-        }
-        Self { q_shift, mul }
-    }
-
-    /// Quantises `c = 8 * F(v, u)` at zig-zag index `i` as `sign(c) * ((|c| + 4*Q) / (8*Q))`.
     #[inline(always)]
-    fn quantize(&self, i: usize, c: i32) -> i32 {
-        let sign = c >> 31;
-        let abs = ((c ^ sign) - sign) as u32;
-        let qs = self.q_shift[i];
-        let qv = qs & 0xFF;
-        let shift = qs >> 8;
-        let mag = ((abs + (qv << 2)) * self.mul[i]) >> shift;
-        ((mag as i32) ^ sign) - sign
+    fn from_natural(base_natural: &[u8; 64], quality: u8) -> Self {
+        Self {
+            data: build_quant_table_data(base_natural, quality),
+        }
     }
 }
 
@@ -263,16 +326,18 @@ impl<'a> BitWriter<'a> {
 }
 
 /// Writes JFIF 1.01 headers (SOI, APP0, DQT, SOF0, DHT, optional DRI, SOS) for grayscale
-/// (`qt_c.is_none()`) or YCbCr 4:2:0 (`qt_c.is_some()`).
+/// (`!color`) or YCbCr 4:2:0 (`color`).
 fn write_headers(
     w: &mut BitWriter<'_>,
     width: u16,
     height: u16,
-    qt_y: &QuantTable,
-    qt_c: Option<&QuantTable>,
+    quality: u8,
+    color: bool,
     restart_interval_mcus: u16,
 ) {
-    let color = qt_c.is_some();
+    let q = u32::from(quality.clamp(1, 100));
+    let scale = if q < 50 { 5000 / q } else { 200 - 2 * q };
+
     // SOI + APP0 JFIF 1.01 (no density, no thumbnail).
     w.push_bytes(&[
         0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00,
@@ -285,13 +350,17 @@ fn write_headers(
     w.push_byte(0xDB);
     w.push_u16_be(dqt_len);
     w.push_byte(0x00);
-    for i in 0..64 {
-        w.push_byte((qt_y.q_shift[i] & 0xFF) as u8);
+    for &zz in &ZIGZAG {
+        let base = u32::from(LUMA_QUANT_NATURAL[usize::from(zz) & 0x3F]);
+        let qv = ((base * scale + 50) / 100).clamp(1, 255);
+        w.push_byte(qv as u8);
     }
-    if let Some(qt_c) = qt_c {
+    if color {
         w.push_byte(0x01);
-        for i in 0..64 {
-            w.push_byte((qt_c.q_shift[i] & 0xFF) as u8);
+        for &zz in &ZIGZAG {
+            let base = u32::from(CHROMA_QUANT_NATURAL[usize::from(zz) & 0x3F]);
+            let qv = ((base * scale + 50) / 100).clamp(1, 255);
+            w.push_byte(qv as u8);
         }
     }
 
@@ -358,7 +427,8 @@ fn write_headers(
 /// In-place 32-bit integer Loeffler 8x8 forward DCT (Q13 constants, `PASS1_BITS = 2`).
 ///
 /// Expects level-shifted samples in `[-128, 127]` and produces `8 * F(v, u)` in natural
-/// (row-major) order without overflowing `i32`.
+/// (row-major) order without overflowing `i32`. Retained for direct unit-test verification.
+#[cfg(test)]
 pub(crate) fn fdct_8x8_loeffler(block: &mut [i32; 64]) {
     // Pass 1: rows (output scaled by 4).
     for r in 0..8 {
@@ -468,90 +538,419 @@ pub(crate) fn fdct_8x8_loeffler(block: &mut [i32; 64]) {
     }
 }
 
-/// Computes `(category, extra_bits)` for a signed JPEG coefficient (`|v| <= 2047`) without `__clz`.
+/// Computes `(category, extra_bits)` for a signed JPEG coefficient (`|v| <= 2047`) without `__clz`
+/// and without slice bounds checks.
 #[inline(always)]
 fn magnitude_bits(v: i32) -> (u32, u32) {
     let sign = v >> 31;
     let abs = ((v ^ sign) - sign) as u32;
     let size = if abs < 256 {
-        u32::from(MAG_LUT[abs as usize])
+        u32::from(MAG_LUT[(abs & 0xFF) as usize])
     } else {
-        8 + u32::from(MAG_LUT[(abs >> 8) as usize])
+        8 + u32::from(MAG_LUT[((abs >> 8) & 0xFF) as usize])
     };
     let mask = (1u32 << size) - 1;
     let extra = ((v + sign) as u32) & mask;
     (size, extra)
 }
 
-/// Runs FDCT, reciprocal quantisation in zig-zag order, and Huffman entropy coding on one 8x8 block.
+/// Cold out-of-line path for `0xFF` byte stuffing or output slice overflow.
+///
+/// Takes `pos` by value and returns the updated position (`usize::MAX` on overflow) so `pos` and
+/// `overflow` remain in registers in `encode_block` with zero address-taken stack spills.
+#[cold]
+#[inline(never)]
+fn push_byte_stuffing_slow(out: &mut [u8], pos: usize, byte: u8) -> usize {
+    if pos >= out.len() {
+        return usize::MAX;
+    }
+    out[pos] = byte;
+    let mut p = pos + 1;
+    if byte == 0xFF {
+        if p >= out.len() {
+            return usize::MAX;
+        }
+        out[p] = 0x00;
+        p += 1;
+    }
+    p
+}
+
+/// Drains full bytes from local register accumulator `(acc, bits)` into `out` with `0xFF -> 0xFF 0x00`
+/// byte stuffing, keeping `pos` and `bits` in registers (single `sb` on the fast path).
+#[inline(always)]
+fn drain_bytes(out: &mut [u8], mut pos: usize, acc: u32, mut bits: u32) -> (usize, u32) {
+    while bits >= 8 {
+        bits -= 8;
+        let byte = (acc >> bits) as u8;
+        if byte != 0xFF
+            && let Some(slot) = out.get_mut(pos)
+        {
+            *slot = byte;
+            pos += 1;
+            continue;
+        }
+        pos = push_byte_stuffing_slow(out, pos, byte);
+    }
+    (pos, bits)
+}
+
+/// Cold out-of-line ZRL emitter (`run >= 16`) so the AC hot loop contains only one `drain_bytes`.
+#[cold]
+#[inline(never)]
+fn emit_zrl_slow(
+    out: &mut [u8],
+    mut pos: usize,
+    mut acc: u32,
+    mut bits: u32,
+    mut run: u32,
+    zrl_entry: u32,
+) -> (usize, u32, u32, u32) {
+    let zrl_code = zrl_entry & 0xFFFF;
+    let zrl_len = zrl_entry >> 16;
+    while run >= 16 {
+        acc = (acc << zrl_len) | zrl_code;
+        bits += zrl_len;
+        (pos, bits) = drain_bytes(out, pos, acc, bits);
+        run -= 16;
+    }
+    (pos, acc, bits, run)
+}
+
+/// Cold out-of-line split emitter when `bits + ac_len + ac_size > 31` (`ac_len >= 15 && ac_size == 10`),
+/// keeping the AC hot loop to a single `drain_bytes` site (`sb` count minimized, lower register pressure).
+#[cold]
+#[inline(never)]
+fn emit_wide_ac_slow(
+    out: &mut [u8],
+    pos: usize,
+    mut acc: u32,
+    mut bits: u32,
+    ac_entry: u32,
+    packed: u32,
+) -> (usize, u32, u32) {
+    let ac_code = ac_entry & 0xFFFF;
+    let ac_len = ac_entry >> 16;
+    let ac_size = packed >> 16;
+    let ac_extra = packed & 0x3FF;
+    acc = (acc << ac_len) | ac_code;
+    bits += ac_len;
+    let (pos, mut bits) = drain_bytes(out, pos, acc, bits);
+    acc = (acc << ac_size) | ac_extra;
+    bits += ac_size;
+    (pos, acc, bits)
+}
+
+/// Runs integer AAN 8x8 FDCT (5 multiplies per 1D pass, 4 constants), fused column-major
+/// quantisation with exact zero-column and row-tail bypassing, pre-packed `(ac_size, ac_extra)`,
+/// and register-cached non-zero-only Huffman entropy coding (`div = 0`, zero bounds-check panics).
 fn encode_block(
     w: &mut BitWriter<'_>,
     block: &mut [i32; 64],
     qt: &QuantTable,
-    dc_lut: &[u32; 12],
+    dc_lut: &[u32; 16],
     ac_lut: &[u32; 256],
     dc_pred: &mut i32,
 ) {
-    // Fast flat-block bypass: constant block `v` has exact Loeffler output `DC = 64 * v`, all AC = 0.
-    let first = block[0];
-    let mut diff_or = 0i32;
-    for &v in &block[1..] {
-        diff_or |= v ^ first;
-    }
-    let is_flat = diff_or == 0;
-    let dc_raw = if is_flat {
-        first << 6
-    } else {
-        fdct_8x8_loeffler(block);
-        block[0]
-    };
+    // Q12 AAN constants: 0.707106781, 0.382683433, 0.541196100, 1.306562965.
+    const C_0_707: i32 = 2896;
+    const C_0_382: i32 = 1567;
+    const C_0_541: i32 = 2217;
+    const C_1_306: i32 = 5352;
 
-    // DC coefficient (clamped to [-1024, 1023] so diff stays within [-2047, 2047] -> size <= 11).
-    let dc = qt.quantize(0, dc_raw).clamp(-1024, 1023);
+    // Pass 1: 8 rows (output scaled by 4 * S[u]) with exact constant-row fast path.
+    let mut any_h_ac = 0u32;
+    for r in 0..8 {
+        let base = r << 3;
+        let s0 = block[base];
+        let s1 = block[base + 1];
+        let s2 = block[base + 2];
+        let s3 = block[base + 3];
+        let s4 = block[base + 4];
+        let s5 = block[base + 5];
+        let s6 = block[base + 6];
+        let s7 = block[base + 7];
+
+        let t0 = s0 + s7;
+        let t7 = s0 - s7;
+        let t1 = s1 + s6;
+        let t6 = s1 - s6;
+        let t2 = s2 + s5;
+        let t5 = s2 - s5;
+        let t3 = s3 + s4;
+        let t4 = s3 - s4;
+
+        let t10 = t0 + t3;
+        let t13 = t0 - t3;
+        let t11 = t1 + t2;
+        let t12 = t1 - t2;
+
+        if (t4 | t5 | t6 | t7 | t12 | t13 | (t10 - t11)) == 0 {
+            block[base] = (t10 + t11) << 2;
+            block[base + 1] = 0;
+            block[base + 2] = 0;
+            block[base + 3] = 0;
+            block[base + 4] = 0;
+            block[base + 5] = 0;
+            block[base + 6] = 0;
+            block[base + 7] = 0;
+            continue;
+        }
+        any_h_ac = 1;
+
+        block[base] = (t10 + t11) << 2;
+        block[base + 4] = (t10 - t11) << 2;
+        let z1 = ((t12 + t13) * C_0_707 + 512) >> 10;
+        let t13_4 = t13 << 2;
+        block[base + 2] = t13_4 + z1;
+        block[base + 6] = t13_4 - z1;
+
+        let u10 = t4 + t5;
+        let u11 = t5 + t6;
+        let u12 = t6 + t7;
+        let z5 = ((u10 - u12) * C_0_382 + 512) >> 10;
+        let z2 = ((u10 * C_0_541 + 512) >> 10) + z5;
+        let z4 = ((u12 * C_1_306 + 512) >> 10) + z5;
+        let z3 = (u11 * C_0_707 + 512) >> 10;
+        let t7_4 = t7 << 2;
+        let z11 = t7_4 + z3;
+        let z13 = t7_4 - z3;
+        block[base + 5] = z13 + z2;
+        block[base + 3] = z13 - z2;
+        block[base + 1] = z11 + z4;
+        block[base + 7] = z11 - z4;
+    }
+
+    // Pass 2: columns fused with column-major quantisation, per-column row-tail pruning,
+    // pre-packed `(ac_size << 16) | ac_extra`, and branchless `(nz_lo, nz_hi)` bitmask.
+    let c_end = if any_h_ac != 0 { 8 } else { 1 };
+    let b2 = qt.data[72] as i32;
+    let lim2 = ((b2 as u32) << 1) | 1;
+    let b4 = qt.data[73] as i32;
+    let lim4 = ((b4 as u32) << 1) | 1;
+    let mut dc_raw = 0i32;
+    let mut nz_lo = 0u32;
+    let mut nz_hi = 0u32;
+
+    for c in 0..c_end {
+        let s0 = block[c];
+        let s1 = block[c + 8];
+        let s2 = block[c + 16];
+        let s3 = block[c + 24];
+        let s4 = block[c + 32];
+        let s5 = block[c + 40];
+        let s6 = block[c + 48];
+        let s7 = block[c + 56];
+
+        // Exact zero-column bypass for AC columns: if every |s_r| <= col_bias[c], every 1D AAN
+        // output is strictly below half[c, r] and quantises to zero.
+        if c != 0 {
+            let b = qt.data[64 + c] as i32;
+            let lim = ((b as u32) << 1) | 1;
+            let or_all = (s0 + b)
+                | (s1 + b)
+                | (s2 + b)
+                | (s3 + b)
+                | (s4 + b)
+                | (s5 + b)
+                | (s6 + b)
+                | (s7 + b);
+            if (or_all as u32) < lim {
+                continue;
+            }
+        }
+
+        let t0 = s0 + s7;
+        let t7 = s0 - s7;
+        let t1 = s1 + s6;
+        let t6 = s1 - s6;
+        let t2 = s2 + s5;
+        let t5 = s2 - s5;
+        let t3 = s3 + s4;
+        let t4 = s3 - s4;
+
+        let t10 = t0 + t3;
+        let t13 = t0 - t3;
+        let t11 = t1 + t2;
+        let t12 = t1 - t2;
+
+        let qt_base = c << 3;
+        let (col, r_end) = if (t4 | t5 | t6 | t7 | t12 | t13 | (t10 - t11)) == 0 {
+            let d0 = t10 + t11;
+            if c == 0 {
+                dc_raw = d0;
+                continue;
+            }
+            ([d0, 0, 0, 0, 0, 0, 0, 0], 1usize)
+        } else {
+            let d4 = t10 - t11;
+            let z1 = ((t12 + t13) * C_0_707 + 2048) >> 12;
+            let d2 = t13 + z1;
+            let d6 = t13 - z1;
+
+            let u10 = t4 + t5;
+            let u11 = t5 + t6;
+            let u12 = t6 + t7;
+            let z5 = ((u10 - u12) * C_0_382 + 2048) >> 12;
+            let z2 = ((u10 * C_0_541 + 2048) >> 12) + z5;
+            let z4 = ((u12 * C_1_306 + 2048) >> 12) + z5;
+            let z3 = (u11 * C_0_707 + 2048) >> 12;
+            let z11 = t7 + z3;
+            let z13 = t7 - z3;
+            let d5 = z13 + z2;
+            let d3 = z13 - z2;
+            let d1 = z11 + z4;
+            let d7 = z11 - z4;
+
+            let r_end = if (((d4 + b4) | (d5 + b4) | (d6 + b4) | (d7 + b4)) as u32) < lim4 {
+                if (((d2 + b2) | (d3 + b2)) as u32) < lim2 {
+                    2usize
+                } else {
+                    4usize
+                }
+            } else {
+                8usize
+            };
+            ([t10 + t11, d1, d2, d3, d4, d5, d6, d7], r_end)
+        };
+
+        let r_start = if c == 0 {
+            dc_raw = col[0];
+            1
+        } else {
+            0
+        };
+
+        for r in r_start..r_end {
+            let d = col[r & 7];
+            let idx = (qt_base + r) & 0x3F;
+            let e = qt.data[idx];
+            let half = e >> 19;
+            let sign = d >> 31;
+            let abs = ((d ^ sign) - sign) as u32;
+            if abs >= half {
+                let mul = e & 0x7_FFFF;
+                let mag = ((abs + half) * mul) >> 20;
+                let mag = if mag > 1023 { 1023 } else { mag };
+                let ac_size = if mag < 256 {
+                    u32::from(MAG_LUT[(mag & 0xFF) as usize])
+                } else {
+                    8 + u32::from(MAG_LUT[((mag >> 8) & 0xFF) as usize])
+                };
+                let ac_extra = (mag ^ (sign as u32)) & ((1u32 << ac_size) - 1);
+                block[(c + (r << 3)) & 0x3F] = ((ac_size << 16) | ac_extra) as i32;
+                let zz = u32::from(ZZ_COL_MAJOR[idx]);
+                let bit = 1u32 << (zz & 31);
+                let hi_mask = 0u32.wrapping_sub(zz >> 5);
+                nz_lo |= bit & !hi_mask;
+                nz_hi |= bit & hi_mask;
+            }
+        }
+    }
+
+    // Register-cached entropy coding (single write-back to BitWriter on return).
+    let out = &mut *w.out;
+    let mut pos = if w.overflow != 0 { usize::MAX } else { w.pos };
+    let mut acc = w.acc;
+    let mut bits = w.bits;
+
+    // DC coefficient (clamped to [-1024, 1023] -> diff in [-2047, 2047] -> dc_size <= 11).
+    let e0 = qt.data[0];
+    let half0 = e0 >> 19;
+    let mul0 = e0 & 0x7_FFFF;
+    let sign0 = dc_raw >> 31;
+    let abs0 = ((dc_raw ^ sign0) - sign0) as u32;
+    let mag0 = ((abs0 + half0) * mul0) >> 20;
+    let dc = (((mag0 as i32) ^ sign0) - sign0).clamp(-1024, 1023);
     let diff = dc - *dc_pred;
     *dc_pred = dc;
     let (dc_size, dc_extra) = magnitude_bits(diff);
-    let dc_entry = dc_lut[dc_size as usize];
-    w.put_bits(dc_entry & 0xFFFF, dc_entry >> 16);
-    if dc_size != 0 {
-        w.put_bits(dc_extra, dc_size);
-    }
+    let dc_entry = dc_lut[(dc_size & 0xF) as usize];
+    let dc_code = dc_entry & 0xFFFF;
+    let dc_len = dc_entry >> 16;
 
-    if is_flat {
-        let eob_entry = ac_lut[0x00];
-        w.put_bits(eob_entry & 0xFFFF, eob_entry >> 16);
+    // All-zero AC fast path: combine DC code + DC extra + EOB into one single bit write (<= 24 bits).
+    if (nz_lo | nz_hi) == 0 {
+        let eob = ac_lut[0x00];
+        let eob_code = eob & 0xFFFF;
+        let eob_len = eob >> 16;
+        let comb_len = dc_len + dc_size + eob_len;
+        let comb_val = (((dc_code << dc_size) | dc_extra) << eob_len) | eob_code;
+        acc = (acc << comb_len) | comb_val;
+        bits += comb_len;
+        (pos, bits) = drain_bytes(out, pos, acc, bits);
+        if pos == usize::MAX {
+            w.overflow = 1;
+        } else {
+            w.pos = pos;
+        }
+        w.acc = acc;
+        w.bits = bits;
         return;
     }
 
-    // AC coefficients in zig-zag order (clamped to [-1023, 1023] -> size <= 10).
-    let zrl_entry = ac_lut[0xF0];
-    let zrl_code = zrl_entry & 0xFFFF;
-    let zrl_len = zrl_entry >> 16;
-    let mut run = 0u32;
-    for k in 1..64 {
-        let c = block[usize::from(ZIGZAG[k])];
-        let qv = qt.q_shift[k] & 0xFF;
-        // Exact zero check: `(|c| + 4*Q) / (8*Q) == 0` iff `|c| < 4*Q`.
-        if (c.wrapping_add(((qv << 2) as i32) - 1) as u32) < ((qv << 3) - 1) {
-            run += 1;
-            continue;
+    // Emit combined DC code + DC extra (<= 20 bits, bits + len <= 27 < 32).
+    let dc_comb_len = dc_len + dc_size;
+    acc = (acc << dc_comb_len) | ((dc_code << dc_size) | dc_extra);
+    bits += dc_comb_len;
+    (pos, bits) = drain_bytes(out, pos, acc, bits);
+
+    // Emit only non-zero AC coefficients in ascending zig-zag order via a single non-unrolled loop.
+    let mut prev_k = 0usize;
+    let mut mask = nz_lo;
+    let mut hi = nz_hi;
+    let mut base_k = 0usize;
+    loop {
+        while mask != 0 {
+            #[allow(clippy::manual_isolate_lowest_one)]
+            let lsb = mask & mask.wrapping_neg();
+            let bit =
+                usize::from(DEBRUIJN_CTZ[(lsb.wrapping_mul(0x077C_B531) >> 27) as usize & 0x1F]);
+            mask &= mask - 1;
+            let k = base_k + bit;
+            let mut run = (k - prev_k - 1) as u32;
+            prev_k = k;
+            if run >= 16 {
+                (pos, acc, bits, run) = emit_zrl_slow(out, pos, acc, bits, run, ac_lut[0xF0]);
+            }
+            let packed = block[usize::from(ZIGZAG[k & 0x3F]) & 0x3F] as u32;
+            let ac_size = packed >> 16;
+            let ac_extra = packed & 0x3FF;
+            let ac_entry = ac_lut[(((run << 4) | ac_size) & 0xFF) as usize];
+            let ac_code = ac_entry & 0xFFFF;
+            let ac_len = ac_entry >> 16;
+            let total_len = ac_len + ac_size;
+            if bits + total_len <= 31 {
+                acc = (acc << total_len) | ((ac_code << ac_size) | ac_extra);
+                bits += total_len;
+            } else {
+                (pos, acc, bits) = emit_wide_ac_slow(out, pos, acc, bits, ac_entry, packed);
+            }
+            (pos, bits) = drain_bytes(out, pos, acc, bits);
         }
-        let coef = qt.quantize(k, c).clamp(-1023, 1023);
-        while run >= 16 {
-            w.put_bits(zrl_code, zrl_len);
-            run -= 16;
+        if hi == 0 {
+            break;
         }
-        let (ac_size, ac_extra) = magnitude_bits(coef);
-        let sym = ((run << 4) | ac_size) as usize;
-        let ac_entry = ac_lut[sym];
-        w.put_bits(ac_entry & 0xFFFF, ac_entry >> 16);
-        w.put_bits(ac_extra, ac_size);
-        run = 0;
+        mask = hi;
+        hi = 0;
+        base_k = 32;
     }
-    if run > 0 {
-        let eob_entry = ac_lut[0x00];
-        w.put_bits(eob_entry & 0xFFFF, eob_entry >> 16);
+    if prev_k < 63 {
+        let eob = ac_lut[0x00];
+        let eob_code = eob & 0xFFFF;
+        let eob_len = eob >> 16;
+        acc = (acc << eob_len) | eob_code;
+        bits += eob_len;
+        (pos, bits) = drain_bytes(out, pos, acc, bits);
     }
+
+    if pos == usize::MAX {
+        w.overflow = 1;
+    } else {
+        w.pos = pos;
+    }
+    w.acc = acc;
+    w.bits = bits;
 }
 
 /// Validates 2D slice dimensions (`1..=65535`) and minimum element length without panicking.
@@ -649,7 +1048,7 @@ pub fn r8_to_jpeg(
 
     let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
     let mut w = BitWriter::new(out);
-    write_headers(&mut w, width as u16, height as u16, &qt_y, None, 0);
+    write_headers(&mut w, width as u16, height as u16, quality, false, 0);
     if w.is_overflow() {
         return None;
     }
@@ -818,7 +1217,7 @@ pub fn r8_to_jpeg_decimated(
 
     let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
     let mut w = BitWriter::new(out);
-    write_headers(&mut w, out_w as u16, out_h as u16, &qt_y, None, 0);
+    write_headers(&mut w, out_w as u16, out_h as u16, quality, false, 0);
     if w.is_overflow() {
         return None;
     }
@@ -1156,7 +1555,7 @@ pub fn rgb565_le_to_jpeg(
     let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
     let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
     let mut w = BitWriter::new(out);
-    write_headers(&mut w, width as u16, height as u16, &qt_y, Some(&qt_c), 0);
+    write_headers(&mut w, width as u16, height as u16, quality, true, 0);
     if w.is_overflow() {
         return None;
     }
@@ -1531,7 +1930,7 @@ pub fn rgb565_le_to_jpeg_decimated(
     let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
     let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
     let mut w = BitWriter::new(out);
-    write_headers(&mut w, out_w as u16, out_h as u16, &qt_y, Some(&qt_c), 0);
+    write_headers(&mut w, out_w as u16, out_h as u16, quality, true, 0);
     if w.is_overflow() {
         return None;
     }
@@ -2189,7 +2588,7 @@ pub fn uyvy_to_jpeg_decimated(
     let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
     let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
     let mut w = BitWriter::new(out);
-    write_headers(&mut w, out_w as u16, out_h as u16, &qt_y, Some(&qt_c), 0);
+    write_headers(&mut w, out_w as u16, out_h as u16, quality, true, 0);
     if w.is_overflow() {
         return None;
     }
@@ -2317,28 +2716,15 @@ pub fn jpeg_write_headers_with_dri(
     if width == 0 || height == 0 || width > 65535 || height > 65535 {
         return None;
     }
-    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
     let mut w = BitWriter::new(out);
-    if color {
-        let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
-        write_headers(
-            &mut w,
-            width as u16,
-            height as u16,
-            &qt_y,
-            Some(&qt_c),
-            restart_interval_mcus,
-        );
-    } else {
-        write_headers(
-            &mut w,
-            width as u16,
-            height as u16,
-            &qt_y,
-            None,
-            restart_interval_mcus,
-        );
-    }
+    write_headers(
+        &mut w,
+        width as u16,
+        height as u16,
+        quality,
+        color,
+        restart_interval_mcus,
+    );
     if w.is_overflow() { None } else { Some(w.pos) }
 }
 
@@ -2405,7 +2791,7 @@ fn check_u32_8x_dims(
 
 /// Initializes a 64-element scratch `i32` block directly on the stack using a runtime-seeded
 /// counter so LLVM emits pure `sw` stores without `memset`/`memcpy` calls (`sb = 0`, `sh = 0`).
-#[inline(always)]
+#[inline(never)]
 fn scratch_block_i32(seed: usize) -> [i32; 64] {
     let mut v = seed as i32;
     core::array::from_fn(|_| {

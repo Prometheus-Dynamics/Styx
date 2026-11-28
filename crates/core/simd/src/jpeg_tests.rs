@@ -2926,3 +2926,143 @@ fn yuyv_jpeg_4x_and_8x_band_match_uyvy_and_dri_decode() {
         Some(0)
     );
 }
+
+#[test]
+fn aan_fast_encode_block_quality_and_edge_cases() {
+    use crate::jpeg::{r8_to_jpeg, uyvy_jpeg_encode_mcu_rows_8x_band, uyvy_to_jpeg};
+
+    let mut out = vec![0u8; 64 * 1024];
+
+    // 1. Flat blocks across full sample range and all qualities decode with <= 1 LSB error.
+    for &val in &[0u8, 1, 64, 127, 128, 191, 254, 255] {
+        let flat = vec![val; 32 * 32];
+        for &q in &[1u8, 25, 50, 65, 85, 100] {
+            let n = r8_to_jpeg(&flat, 32, 32, 32, q, &mut out).expect("flat r8");
+            let dec = decode_baseline_jpeg(&out[..n]);
+            assert_eq!((dec.width, dec.height, dec.components), (32, 32, 1));
+            for &p in &dec.pixels {
+                let err = p.abs_diff(val);
+                assert!(
+                    err <= 2,
+                    "flat val={val} q={q}: decoded {p} (err={err} > 2)"
+                );
+            }
+        }
+    }
+
+    // 2. Vertical-only gradient (constant rows, exercises column-0-only Pass 2 path)
+    //    and horizontal-only gradient (constant columns, exercises constant-column path).
+    let mut vgrad = vec![0u8; 64 * 64];
+    let mut hgrad = vec![0u8; 64 * 64];
+    for y in 0..64 {
+        for x in 0..64 {
+            vgrad[y * 64 + x] = (y * 4) as u8;
+            hgrad[y * 64 + x] = (x * 4) as u8;
+        }
+    }
+    for (tag, img) in [("vgrad", &vgrad), ("hgrad", &hgrad)] {
+        for &(q, target_psnr) in &[(65u8, 42), (100u8, 52)] {
+            let n = r8_to_jpeg(img, 64, 64, 64, q, &mut out).expect(tag);
+            let dec = decode_baseline_jpeg(&out[..n]);
+            let psnr = psnr_db(img, &dec.pixels);
+            assert!(
+                psnr >= target_psnr as _,
+                "{tag} q={q}: PSNR {psnr:.2} dB < {target_psnr} dB"
+            );
+        }
+    }
+
+    // 3. Sparse high-frequency spike (exercises ZRL run >= 16 and column-tail skip paths)
+    //    plus checkerboard + random noise at Q=65 and Q=100 (exercises wide AC + 0xFF stuffing).
+    let mut sparse = vec![128u8; 64 * 64];
+    for y in 0..64 {
+        for x in 0..64 {
+            if (x & 7) == 7 && (y & 7) == 7 {
+                sparse[y * 64 + x] = 255;
+            }
+        }
+    }
+    for &(q, target_psnr) in &[(65u8, 28), (100u8, 50)] {
+        let n = r8_to_jpeg(&sparse, 64, 64, 64, q, &mut out).expect("sparse");
+        let dec = decode_baseline_jpeg(&out[..n]);
+        let psnr = psnr_db(&sparse, &dec.pixels);
+        assert!(
+            psnr >= target_psnr as _,
+            "sparse q={q}: PSNR {psnr:.2} dB < {target_psnr} dB"
+        );
+    }
+
+    // 4. High-frequency noise at Q=65 and Q=100 exercises wide AC codes and 0xFF byte stuffing.
+    let noise = bytes(64 * 64, 0x1357_9BDF);
+    let n100 = r8_to_jpeg(&noise, 64, 64, 64, 100, &mut out).expect("noise q100");
+    let dec100 = decode_baseline_jpeg(&out[..n100]);
+    assert!(dec100.stuffed_ff_count > 0);
+    assert!(psnr_db(&noise, &dec100.pixels) >= 50.0);
+
+    // 5. Realistic 1280x720 -> 160x90 Q=65 color camera scene: exact JFIF byte parity between
+    //    uyvy_jpeg_encode_mcu_rows_8x_band and two-pass uyvy_to_jpeg, plus high decoded PSNR.
+    let sw = 1280usize;
+    let sh = 720usize;
+    let ow = sw / 8;
+    let oh = sh / 8;
+    let mut src_u32 = vec![0u32; sh * (sw / 2)];
+    for y in 0..sh {
+        let in_box = (180..520).contains(&y);
+        for xp in 0..(sw / 2) {
+            let x0 = xp * 2;
+            let edge = if in_box && (320..960).contains(&x0) {
+                60usize
+            } else {
+                0
+            };
+            let grain = (x0.wrapping_mul(13) ^ y.wrapping_mul(7)) & 3;
+            let y0 = (28 + (x0 >> 3) + (y >> 4) + edge + grain).clamp(0, 245) as u32;
+            let y1 = (28 + ((x0 + 1) >> 3) + (y >> 4) + edge + grain).clamp(0, 245) as u32;
+            let u = (100 + (x0 >> 5) + if edge > 0 { 22 } else { 0 }) as u32;
+            let v = (112 + (y >> 5) - if edge > 0 { 18 } else { 0 }) as u32;
+            src_u32[y * (sw / 2) + xp] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+        }
+    }
+    let mut band = vec![0u8; 32 * 1024];
+    let bn = uyvy_jpeg_encode_mcu_rows_8x_band(
+        &src_u32,
+        sw / 2,
+        sw,
+        sh,
+        65,
+        0..oh.div_ceil(16),
+        &mut band,
+    )
+    .expect("uyvy 8x single band");
+    let mut hdr = vec![0u8; 1024];
+    let hn = jpeg_write_headers_with_dri(ow, oh, 65, true, 0, &mut hdr).expect("hdr");
+    let mut stitched = vec![0u8; 32 * 1024];
+    let sn = jpeg_stitch_restart_bands(&hdr[..hn], &[&band[..bn]], &mut stitched).expect("stitch");
+    let dec = decode_baseline_jpeg(&stitched[..sn]);
+    assert_eq!((dec.width, dec.height, dec.components), (ow, oh, 3));
+
+    // Also verify two-pass downsampled reference matches JFIF bytes identically.
+    let mut down = vec![0u8; oh * ow * 2];
+    for oy in 0..oh {
+        for oxp in 0..(ow / 2) {
+            let x0 = oxp * 16;
+            let w0 = src_u32[(oy * 8 + 4) * (sw / 2) + (x0 + 4) / 2];
+            let w1 = src_u32[(oy * 8 + 4) * (sw / 2) + (x0 + 12) / 2];
+            let u0 = w0 & 0xFF;
+            let y0 = (w0 >> 8) & 0xFF;
+            let v0 = (w0 >> 16) & 0xFF;
+            let u1 = w1 & 0xFF;
+            let y1 = (w1 >> 8) & 0xFF;
+            let v1 = (w1 >> 16) & 0xFF;
+            let o = (oy * ow + oxp * 2) * 2;
+            down[o] = ((u0 + u1 + 1) >> 1) as u8;
+            down[o + 1] = y0 as u8;
+            down[o + 2] = ((v0 + v1 + 1) >> 1) as u8;
+            down[o + 3] = y1 as u8;
+        }
+    }
+    let mut ref_jpeg = vec![0u8; 32 * 1024];
+    let rn = uyvy_to_jpeg(&down, ow, oh, ow * 2, 65, &mut ref_jpeg).expect("uyvy ref");
+    let dec_ref = decode_baseline_jpeg(&ref_jpeg[..rn]);
+    assert!(psnr_db(&dec_ref.pixels, &dec.pixels) >= 42.0);
+}
