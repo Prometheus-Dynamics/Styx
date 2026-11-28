@@ -9911,6 +9911,203 @@ pub fn uyvy_to_rgb565_be_quarter_band(
     );
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass strided quarter-scale
+/// `UYVY -> R8` luma decimator reading only 1-in-4 source rows (`y_src = 4 * y_dst + 2`) and every
+/// second source `UYVY` pair (`8×` lower source memory traffic than a full-frame pass), with exact
+/// N-core band split parity.
+///
+/// For an input `src_w × src_h` `UYVY` frame (`src_w` a non-zero multiple of `16`, `src_h >= 4`):
+/// output dimensions are `(src_w / 4) × (src_h / 4)` (`src_w / 16` aligned `u32` words per row,
+/// each word packing 4 rounded pair-averaged luma bytes `((Y0 + Y1 + 1) >> 1)`). Matches the `Y`
+/// plane produced by [`uyvy_to_i420_quarter_band`] and [`uyvy_to_nv12_quarter_band`] bit-for-bit.
+///
+/// Writes rows `dst_y_range` into `dst_r8_u32` starting at band-local row `0`. Returns without
+/// writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_r8_quarter_band(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_r8_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if src_w < 16 || (src_w & 15) != 0 || src_h < 4 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_h = src_h / 4;
+    if dst_y_range.end > dst_h {
+        return;
+    }
+    let src_row_pairs = src_w / 2;
+    let dst_row_words = src_w / 16;
+    if src_stride_u32 < src_row_pairs || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let last_src_row = (dst_y_range.end - 1) * 4 + 2;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_pairs))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if uyvy_u32.len() < req_src || dst_r8_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let s_off = (dy * 4 + 2) * src_stride_u32;
+        let srow = &uyvy_u32[s_off..s_off + src_row_pairs];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_r8_u32[d_off..d_off + dst_row_words];
+
+        for (wx, dst_slot) in drow.iter_mut().enumerate() {
+            let sb = wx * 8;
+            let y0 = uyvy_pair_mean_y(srow[sb]);
+            let y1 = uyvy_pair_mean_y(srow[sb + 2]);
+            let y2 = uyvy_pair_mean_y(srow[sb + 4]);
+            let y3 = uyvy_pair_mean_y(srow[sb + 6]);
+            *dst_slot = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn uyvy_half_to_rgb565_band_impl<const BIG_ENDIAN: bool>(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if src_w < 4 || (src_w & 3) != 0 || src_h < 2 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_h = src_h / 2;
+    if dst_y_range.end > dst_h {
+        return;
+    }
+    let src_row_pairs = src_w / 2;
+    let dst_row_words = src_w / 4;
+    if src_stride_u32 < src_row_pairs || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let last_src_row = (dst_y_range.end - 1) * 2 + 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_pairs))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if uyvy_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let s_off = (dy * 2 + 1) * src_stride_u32;
+        let srow = &uyvy_u32[s_off..s_off + src_row_pairs];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_band_u32[d_off..d_off + dst_row_words];
+
+        for (wx, dst_slot) in drow.iter_mut().enumerate() {
+            let sb = wx * 2;
+            let w0 = srow[sb];
+            let w1 = srow[sb + 1];
+
+            let p0 = bt601_yuv_to_rgb565_le(uyvy_pair_mean_y(w0), w0 & 0xFF, (w0 >> 16) & 0xFF);
+            let p1 = bt601_yuv_to_rgb565_le(uyvy_pair_mean_y(w1), w1 & 0xFF, (w1 >> 16) & 0xFF);
+            let packed = p0 | (p1 << 16);
+            *dst_slot = if BIG_ENDIAN {
+                swap_rgb565x2_u32(packed)
+            } else {
+                packed
+            };
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass strided half-scale
+/// `UYVY -> RGB565 LE` decimator reading only 1-in-2 source rows (`y_src = 2 * y_dst + 1`, `2×`
+/// lower source memory traffic than a full-frame pass), with exact N-core band split parity.
+///
+/// For an input `src_w × src_h` `UYVY` frame (`src_w` a non-zero multiple of `4`, `src_h >= 2`):
+/// output dimensions are `(src_w / 2) × (src_h / 2)` (`src_w / 4` aligned `u32` words per row,
+/// each word packing 2 little-endian `RGB565` pixels `p0 | (p1 << 16)` converted from adjacent
+/// `UYVY` pairs via full-range BT.601 fixed-point math).
+///
+/// Writes rows `dst_y_range` into `dst_band_u32` starting at band-local row `0`. Returns without
+/// writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_half_to_rgb565_le_band(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    uyvy_half_to_rgb565_band_impl::<false>(
+        uyvy_u32,
+        src_stride_u32,
+        src_w,
+        src_h,
+        dst_band_u32,
+        dst_stride_u32,
+        dst_y_range,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass strided half-scale
+/// `UYVY -> RGB565 BE` (wire big-endian byte order per pixel) decimator reading only 1-in-2 source
+/// rows (`y_src = 2 * y_dst + 1`, `2×` lower source memory traffic than a full-frame pass), with
+/// exact N-core band split parity.
+///
+/// Identical to [`uyvy_half_to_rgb565_le_band`] with each 16-bit `RGB565` lane byte-swapped in
+/// SWAR before the aligned `u32` store. Writes rows `dst_y_range` into `dst_band_u32` starting at
+/// band-local row `0`. Returns without writing on invalid inputs (zero floats, zero division, zero
+/// `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_half_to_rgb565_be_band(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    uyvy_half_to_rgb565_band_impl::<true>(
+        uyvy_u32,
+        src_stride_u32,
+        src_w,
+        src_h,
+        dst_band_u32,
+        dst_stride_u32,
+        dst_y_range,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16241,6 +16438,307 @@ mod tests {
         uyvy_to_rgb565_be_quarter_band(&src_ok, 4, 8, 4, &mut dst, 1, 0..2);
         uyvy_to_rgb565_be_quarter_band(&src_ok[..8], 4, 8, 4, &mut dst, 1, 0..1);
         uyvy_to_rgb565_be_quarter_band(&src_ok, 4, 8, 4, &mut dst[..0], 1, 0..1);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn uyvy_to_r8_quarter_and_half_rgb565_match_oracles_and_splits() {
+        // 1. uyvy_to_r8_quarter_band: oracle + parity with uyvy_to_nv12_quarter_band Y plane +
+        //    padded strides + tight dst + 3-way uneven splits.
+        for &(src_w, src_h, s_pad, d_pad) in &[
+            (16usize, 4usize, 0usize, 0usize),
+            (16, 12, 2, 1),
+            (32, 20, 4, 2),
+            (64, 36, 6, 3),
+        ] {
+            let src_rp = src_w / 2;
+            let src_stride = src_rp + s_pad;
+            let dst_h = src_h / 4;
+            let dst_rw = src_w / 16;
+            let dst_stride = dst_rw + d_pad;
+
+            let mut src = vec![0xDEAD_BEEFu32; src_h * src_stride];
+            for y in 0..src_h {
+                for px in 0..src_rp {
+                    let u = ((px * 13 + y * 19 + 40) & 0xFF) as u32;
+                    let y0 = ((px * 29 + y * 7 + 17) & 0xFF) as u32;
+                    let v = ((px * 11 + y * 23 + 95) & 0xFF) as u32;
+                    let y1 = ((px * 31 + y * 5 + 63) & 0xFF) as u32;
+                    src[y * src_stride + px] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+                }
+            }
+
+            let mut want = vec![0x5555_5555u32; dst_h * dst_stride];
+            for dy in 0..dst_h {
+                let sy = dy * 4 + 2;
+                for wx in 0..dst_rw {
+                    let mut p = [0u8; 4];
+                    for (k, slot) in p.iter_mut().enumerate() {
+                        let w = src[sy * src_stride + wx * 8 + k * 2];
+                        *slot = ((((w >> 8) & 0xFF) + (w >> 24) + 1) >> 1) as u8;
+                    }
+                    want[dy * dst_stride + wx] = u32::from_le_bytes(p);
+                }
+            }
+
+            let mut got = vec![0x5555_5555u32; dst_h * dst_stride];
+            uyvy_to_r8_quarter_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut got,
+                dst_stride,
+                0..dst_h,
+            );
+            assert_eq!(got, want, "r8 quarter {src_w}x{src_h}");
+
+            // Parity with uyvy_to_nv12_quarter_band Y plane when dst_h is even and >= 2.
+            if dst_h >= 2 && (dst_h & 1) == 0 && d_pad == 0 {
+                let mut nv_y = vec![0u32; dst_h * dst_rw];
+                let mut nv_uv = vec![0u32; (dst_h / 2) * dst_rw];
+                uyvy_to_nv12_quarter_band(
+                    &src,
+                    src_stride,
+                    src_w,
+                    src_h,
+                    &mut nv_y,
+                    &mut nv_uv,
+                    0..dst_h,
+                );
+                assert_eq!(got, nv_y, "r8 quarter == nv12 Y {src_w}x{src_h}");
+            }
+
+            let tight_len = (dst_h - 1) * dst_stride + dst_rw;
+            let mut tight = vec![0x5555_5555u32; tight_len];
+            uyvy_to_r8_quarter_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut tight,
+                dst_stride,
+                0..dst_h,
+            );
+            assert_eq!(tight, want[..tight_len], "tight r8 quarter {src_w}x{src_h}");
+
+            if dst_h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((dst_h * 2) / 3).max(s1 + 1).min(dst_h);
+                let mut sp = vec![0x5555_5555u32; dst_h * dst_stride];
+                let (b0, rest) = sp.split_at_mut(s1 * dst_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_stride);
+                uyvy_to_r8_quarter_band(&src, src_stride, src_w, src_h, b0, dst_stride, 0..s1);
+                uyvy_to_r8_quarter_band(&src, src_stride, src_w, src_h, b1, dst_stride, s1..s2);
+                if s2 < dst_h {
+                    uyvy_to_r8_quarter_band(
+                        &src,
+                        src_stride,
+                        src_w,
+                        src_h,
+                        b2,
+                        dst_stride,
+                        s2..dst_h,
+                    );
+                }
+                assert_eq!(sp, want, "r8 quarter 3-way split {src_w}x{src_h}");
+            }
+        }
+
+        // 2. uyvy_half_to_rgb565_{le,be}_band: oracle + padded strides + tight dst + 3-way splits.
+        for &(src_w, src_h, s_pad, d_pad) in &[
+            (4usize, 2usize, 0usize, 0usize),
+            (8, 6, 2, 1),
+            (16, 10, 3, 2),
+            (40, 22, 4, 3),
+        ] {
+            let src_rp = src_w / 2;
+            let src_stride = src_rp + s_pad;
+            let dst_h = src_h / 2;
+            let dst_rw = src_w / 4;
+            let dst_stride = dst_rw + d_pad;
+
+            let mut src = vec![0xCAFE_BABEu32; src_h * src_stride];
+            for y in 0..src_h {
+                for px in 0..src_rp {
+                    let u = ((px * 23 + y * 11 + 30) & 0xFF) as u32;
+                    let y0 = ((px * 17 + y * 29 + 15) & 0xFF) as u32;
+                    let v = ((px * 19 + y * 13 + 75) & 0xFF) as u32;
+                    let y1 = ((px * 31 + y * 7 + 55) & 0xFF) as u32;
+                    src[y * src_stride + px] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+                }
+            }
+
+            let mut want_le = vec![0x5555_5555u32; dst_h * dst_stride];
+            let mut want_be = vec![0x6666_6666u32; dst_h * dst_stride];
+            for dy in 0..dst_h {
+                let sy = dy * 2 + 1;
+                for wx in 0..dst_rw {
+                    let mut le_px = [0u16; 2];
+                    for (k, slot) in le_px.iter_mut().enumerate() {
+                        let w = src[sy * src_stride + wx * 2 + k];
+                        let u = (w & 0xFF) as i32;
+                        let y0 = (w >> 8) & 0xFF;
+                        let v = ((w >> 16) & 0xFF) as i32;
+                        let y1 = w >> 24;
+                        let ym = ((y0 + y1 + 1) >> 1) as i32;
+                        let du = u - 128;
+                        let dv = v - 128;
+                        let r = (ym + ((359 * dv + 128) >> 8)).clamp(0, 255) as u16;
+                        let g = (ym + ((128 - 88 * du - 183 * dv) >> 8)).clamp(0, 255) as u16;
+                        let b = (ym + ((454 * du + 128) >> 8)).clamp(0, 255) as u16;
+                        *slot = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+                    }
+                    want_le[dy * dst_stride + wx] = (le_px[0] as u32) | ((le_px[1] as u32) << 16);
+                    let b0 = le_px[0].to_be_bytes();
+                    let b1 = le_px[1].to_be_bytes();
+                    want_be[dy * dst_stride + wx] =
+                        u32::from_le_bytes([b0[0], b0[1], b1[0], b1[1]]);
+                }
+            }
+
+            let mut got_le = vec![0x5555_5555u32; dst_h * dst_stride];
+            let mut got_be = vec![0x6666_6666u32; dst_h * dst_stride];
+            uyvy_half_to_rgb565_le_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut got_le,
+                dst_stride,
+                0..dst_h,
+            );
+            uyvy_half_to_rgb565_be_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut got_be,
+                dst_stride,
+                0..dst_h,
+            );
+            assert_eq!(got_le, want_le, "half rgb565 le {src_w}x{src_h}");
+            assert_eq!(got_be, want_be, "half rgb565 be {src_w}x{src_h}");
+
+            let tight_len = (dst_h - 1) * dst_stride + dst_rw;
+            let mut tight_le = vec![0x5555_5555u32; tight_len];
+            let mut tight_be = vec![0x6666_6666u32; tight_len];
+            uyvy_half_to_rgb565_le_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut tight_le,
+                dst_stride,
+                0..dst_h,
+            );
+            uyvy_half_to_rgb565_be_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut tight_be,
+                dst_stride,
+                0..dst_h,
+            );
+            assert_eq!(
+                tight_le,
+                want_le[..tight_len],
+                "tight half le {src_w}x{src_h}"
+            );
+            assert_eq!(
+                tight_be,
+                want_be[..tight_len],
+                "tight half be {src_w}x{src_h}"
+            );
+
+            if dst_h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((dst_h * 2) / 3).max(s1 + 1).min(dst_h);
+                let mut sp_le = vec![0x5555_5555u32; dst_h * dst_stride];
+                let mut sp_be = vec![0x6666_6666u32; dst_h * dst_stride];
+                {
+                    let (b0, rest) = sp_le.split_at_mut(s1 * dst_stride);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_stride);
+                    uyvy_half_to_rgb565_le_band(
+                        &src,
+                        src_stride,
+                        src_w,
+                        src_h,
+                        b0,
+                        dst_stride,
+                        0..s1,
+                    );
+                    uyvy_half_to_rgb565_le_band(
+                        &src,
+                        src_stride,
+                        src_w,
+                        src_h,
+                        b1,
+                        dst_stride,
+                        s1..s2,
+                    );
+                    if s2 < dst_h {
+                        uyvy_half_to_rgb565_le_band(
+                            &src,
+                            src_stride,
+                            src_w,
+                            src_h,
+                            b2,
+                            dst_stride,
+                            s2..dst_h,
+                        );
+                    }
+                }
+                {
+                    let (b0, rest) = sp_be.split_at_mut(s1 * dst_stride);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_stride);
+                    uyvy_half_to_rgb565_be_band(
+                        &src,
+                        src_stride,
+                        src_w,
+                        src_h,
+                        b0,
+                        dst_stride,
+                        0..s1,
+                    );
+                    uyvy_half_to_rgb565_be_band(
+                        &src,
+                        src_stride,
+                        src_w,
+                        src_h,
+                        b1,
+                        dst_stride,
+                        s1..s2,
+                    );
+                    if s2 < dst_h {
+                        uyvy_half_to_rgb565_be_band(
+                            &src,
+                            src_stride,
+                            src_w,
+                            src_h,
+                            b2,
+                            dst_stride,
+                            s2..dst_h,
+                        );
+                    }
+                }
+                assert_eq!(sp_le, want_le, "half le 3-way split {src_w}x{src_h}");
+                assert_eq!(sp_be, want_be, "half be 3-way split {src_w}x{src_h}");
+            }
+        }
+
+        // 3. Invalid inputs leave destination untouched.
+        let src_ok = [0u32; 8 * 4];
+        let sentinel = [0xA5A5_A5A5u32; 4];
+        let mut dst = sentinel;
+        uyvy_to_r8_quarter_band(&src_ok, 8, 8, 4, &mut dst, 1, 0..1);
+        uyvy_to_r8_quarter_band(&src_ok, 8, 16, 3, &mut dst, 1, 0..1);
+        uyvy_to_r8_quarter_band(&src_ok[..16], 8, 16, 4, &mut dst, 1, 0..1);
+        uyvy_half_to_rgb565_le_band(&src_ok, 2, 2, 2, &mut dst, 1, 0..1);
+        uyvy_half_to_rgb565_le_band(&src_ok, 2, 4, 1, &mut dst, 1, 0..1);
+        uyvy_half_to_rgb565_be_band(&src_ok, 2, 4, 2, &mut dst, 1, 0..2);
+        uyvy_half_to_rgb565_be_band(&src_ok[..2], 2, 4, 2, &mut dst, 1, 0..1);
         assert_eq!(dst, sentinel);
     }
 }
