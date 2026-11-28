@@ -15733,76 +15733,17 @@ pub fn rgb565_fill_rect_u32(
     rect_h: usize,
     color: u16,
 ) -> usize {
-    if dst_width_px == 0
-        || dst_height == 0
-        || dst_stride_px < dst_width_px
-        || rect_w == 0
-        || rect_h == 0
-        || x >= dst_width_px
-        || y >= dst_height
-    {
-        return 0;
-    }
-    let avail_w = dst_width_px - x;
-    let avail_h = dst_height - y;
-    let cw = if rect_w < avail_w { rect_w } else { avail_w };
-    let ch = if rect_h < avail_h { rect_h } else { avail_h };
-
-    let Some(last_px) = (y + ch - 1)
-        .checked_mul(dst_stride_px)
-        .and_then(|n| n.checked_add(x + cw - 1))
-    else {
-        return 0;
-    };
-    let Some(req_words) = (last_px >> 1).checked_add(1) else {
-        return 0;
-    };
-    if dst_u32.len() < req_words {
-        return 0;
-    }
-
-    let c32 = color as u32;
-    let pair = c32 | (c32 << 16);
-    let hi_c = c32 << 16;
-
-    let mut row_px = y * dst_stride_px + x;
-    let mut dy = 0usize;
-    while dy < ch {
-        let mut px = row_px;
-        let mut rem = cw;
-
-        if (px & 1) != 0 {
-            let wi = px >> 1;
-            dst_u32[wi] = (dst_u32[wi] & 0x0000_FFFF) | hi_c;
-            px += 1;
-            rem -= 1;
-        }
-
-        let dw = px >> 1;
-        let pairs = rem >> 1;
-        if pairs != 0 {
-            let (chunks, tail) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
-            for blk in chunks {
-                blk[0] = pair;
-                blk[1] = pair;
-                blk[2] = pair;
-                blk[3] = pair;
-            }
-            for slot in tail {
-                *slot = pair;
-            }
-        }
-
-        if (rem & 1) != 0 {
-            let wi = dw + pairs;
-            dst_u32[wi] = (dst_u32[wi] & 0xFFFF_0000) | c32;
-        }
-
-        row_px += dst_stride_px;
-        dy += 1;
-    }
-
-    cw * ch
+    fill_rect_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        color,
+    )
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, interior `sh = 0`) opaque `RGB565` rectangle blit from
@@ -16540,13 +16481,29 @@ pub fn rgb565_blend_rect_u32(
     cw * ch
 }
 
-#[inline(never)]
+#[inline(always)]
 fn set_rgb565_edge_px_u32(dst_u32: &mut [u32], px: usize, color: u32) {
     let wi = px >> 1;
     let shift = (px & 1) << 4;
     let mask = 0xFFFFu32 << shift;
-    let cur = dst_u32[wi];
-    dst_u32[wi] = cur ^ ((cur ^ (color << shift)) & mask);
+    if let Some(slot) = dst_u32.get_mut(wi) {
+        let cur = *slot;
+        *slot = cur ^ ((cur ^ (color << shift)) & mask);
+    }
+}
+
+#[inline(always)]
+fn fill_u32_words_4x(slice: &mut [u32], val: u32) {
+    let (chunks, tail) = slice.as_chunks_mut::<4>();
+    for blk in chunks {
+        blk[0] = val;
+        blk[1] = val;
+        blk[2] = val;
+        blk[3] = val;
+    }
+    for slot in tail {
+        *slot = val;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16592,7 +16549,28 @@ fn fill_rect_u32_sh0(
     let c32 = color as u32;
     let pair = c32 | (c32 << 16);
 
-    let mut row_px = y * dst_stride_px + x;
+    if ((dst_stride_px | x | cw) & 1) == 0 {
+        let stride_w = dst_stride_px >> 1;
+        let pairs = cw >> 1;
+        let mut dw = y.wrapping_mul(stride_w).wrapping_add(x >> 1);
+        if x == 0 && cw == dst_stride_px {
+            if let Some(span) = dst_u32.get_mut(dw..dw + ch.wrapping_mul(pairs)) {
+                fill_u32_words_4x(span, pair);
+            }
+            return cw.wrapping_mul(ch);
+        }
+        let mut dy = 0usize;
+        while dy < ch {
+            if let Some(span) = dst_u32.get_mut(dw..dw + pairs) {
+                fill_u32_words_4x(span, pair);
+            }
+            dw += stride_w;
+            dy += 1;
+        }
+        return cw.wrapping_mul(ch);
+    }
+
+    let mut row_px = y.wrapping_mul(dst_stride_px).wrapping_add(x);
     let mut dy = 0usize;
     while dy < ch {
         let mut px = row_px;
@@ -16606,17 +16584,10 @@ fn fill_rect_u32_sh0(
 
         let dw = px >> 1;
         let pairs = rem >> 1;
-        if pairs != 0 {
-            let (chunks, tail) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
-            for blk in chunks {
-                blk[0] = pair;
-                blk[1] = pair;
-                blk[2] = pair;
-                blk[3] = pair;
-            }
-            for slot in tail {
-                *slot = pair;
-            }
+        if pairs != 0
+            && let Some(span) = dst_u32.get_mut(dw..dw + pairs)
+        {
+            fill_u32_words_4x(span, pair);
         }
 
         if (rem & 1) != 0 {
@@ -16627,7 +16598,7 @@ fn fill_rect_u32_sh0(
         dy += 1;
     }
 
-    cw * ch
+    cw.wrapping_mul(ch)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16967,11 +16938,15 @@ const fn sparkline_bar_h(
     scale_max: u32,
     shift: u32,
     scale_s: u32,
+    scale_recip: u32,
     half_s: u32,
     ch_u32: u32,
 ) -> usize {
     let clamped = if raw > scale_max { scale_max } else { raw };
-    (((clamped >> shift) * ch_u32 + half_s) / scale_s) as usize
+    let num = (clamped >> shift) * ch_u32 + half_s;
+    let q = (((num as u64) * (scale_recip as u64)) >> 32) as u32;
+    let rem = num.wrapping_sub(q.wrapping_mul(scale_s));
+    (q + if rem >= scale_s { 1 } else { 0 }) as usize
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) `RGB565` sparkline bar/step renderer
@@ -17059,6 +17034,9 @@ pub fn rgb565_draw_sparkline_u32(
         shift += 1;
     }
     let half_s = scale_s >> 1;
+    let Some(scale_recip) = u32::MAX.checked_div(scale_s) else {
+        return area;
+    };
 
     // 2. Draw vertical sample bars.
     let n = samples.len();
@@ -17069,21 +17047,28 @@ pub fn rgb565_draw_sparkline_u32(
         let left_only_word = bar_c | (bg_c << 16);
         let right_only_word = bg_c | (bar_c << 16);
 
-        let q_step = n / cw;
+        let Some(q_step) = n.checked_div(cw) else {
+            return area;
+        };
         let r_step = n - q_step * cw;
         let mut si = 0usize;
         let mut err = 0usize;
 
         if (dst_stride_px & 1) == 0 {
             let stride_words = dst_stride_px >> 1;
+            let base_y_word = y.wrapping_mul(stride_words);
             let mut dx = 0usize;
 
             // Optional leading odd column when `x` is odd.
             if (x & 1) != 0 {
-                let h0 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                let s0 = samples.get(si).copied().unwrap_or(0);
+                let h0 =
+                    sparkline_bar_h(s0, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
                 let mut r = ch - h0;
+                let mut px = (y + r).wrapping_mul(dst_stride_px).wrapping_add(x);
                 while r < ch {
-                    set_rgb565_edge_px_u32(dst_u32, (y + r) * dst_stride_px + x, bar_c);
+                    set_rgb565_edge_px_u32(dst_u32, px, bar_c);
+                    px += dst_stride_px;
                     r += 1;
                 }
                 si += q_step;
@@ -17097,14 +17082,18 @@ pub fn rgb565_draw_sparkline_u32(
 
             // Paired interior columns: pure `sw` writes, zero destination reads!
             while dx + 1 < cw {
-                let h0 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                let s0 = samples.get(si).copied().unwrap_or(0);
+                let h0 =
+                    sparkline_bar_h(s0, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
                 si += q_step;
                 err += r_step;
                 if err >= cw {
                     err -= cw;
                     si += 1;
                 }
-                let h1 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                let s1 = samples.get(si).copied().unwrap_or(0);
+                let h1 =
+                    sparkline_bar_h(s1, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
                 si += q_step;
                 err += r_step;
                 if err >= cw {
@@ -17123,18 +17112,22 @@ pub fn rgb565_draw_sparkline_u32(
                     };
                     let mut r = ch - h_hi;
                     let r_end = ch - h_lo;
-                    let mut wi = (y + r) * stride_words + wx;
+                    let mut wi = base_y_word + r.wrapping_mul(stride_words) + wx;
                     while r < r_end {
-                        dst_u32[wi] = single_w;
+                        if let Some(slot) = dst_u32.get_mut(wi) {
+                            *slot = single_w;
+                        }
                         wi += stride_words;
                         r += 1;
                     }
                 }
                 if h_lo != 0 {
                     let mut r = ch - h_lo;
-                    let mut wi = (y + r) * stride_words + wx;
+                    let mut wi = base_y_word + r.wrapping_mul(stride_words) + wx;
                     while r < ch {
-                        dst_u32[wi] = bar_pair;
+                        if let Some(slot) = dst_u32.get_mut(wi) {
+                            *slot = bar_pair;
+                        }
                         wi += stride_words;
                         r += 1;
                     }
@@ -17144,10 +17137,14 @@ pub fn rgb565_draw_sparkline_u32(
 
             // Optional trailing odd column.
             if dx < cw {
-                let h0 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                let s0 = samples.get(si).copied().unwrap_or(0);
+                let h0 =
+                    sparkline_bar_h(s0, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
                 let mut r = ch - h0;
+                let mut px = (y + r).wrapping_mul(dst_stride_px).wrapping_add(x + dx);
                 while r < ch {
-                    set_rgb565_edge_px_u32(dst_u32, (y + r) * dst_stride_px + (x + dx), bar_c);
+                    set_rgb565_edge_px_u32(dst_u32, px, bar_c);
+                    px += dst_stride_px;
                     r += 1;
                 }
             }
@@ -17155,10 +17152,14 @@ pub fn rgb565_draw_sparkline_u32(
             // Odd framebuffer stride fallback: strictly aligned `lw`/`sw` (`sb = 0`, `sh = 0`).
             let mut dx = 0usize;
             while dx < cw {
-                let h0 = sparkline_bar_h(samples[si], scale_max, shift, scale_s, half_s, ch_u32);
+                let s0 = samples.get(si).copied().unwrap_or(0);
+                let h0 =
+                    sparkline_bar_h(s0, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
                 let mut r = ch - h0;
+                let mut px = (y + r).wrapping_mul(dst_stride_px).wrapping_add(x + dx);
                 while r < ch {
-                    set_rgb565_edge_px_u32(dst_u32, (y + r) * dst_stride_px + (x + dx), bar_c);
+                    set_rgb565_edge_px_u32(dst_u32, px, bar_c);
+                    px += dst_stride_px;
                     r += 1;
                 }
                 si += q_step;
@@ -17174,8 +17175,7 @@ pub fn rgb565_draw_sparkline_u32(
 
     // 3. Optional horizontal budget reference line drawn cleanly on top.
     if let Some(mark) = budget_mark {
-        let clamped_m = if mark > scale_max { scale_max } else { mark };
-        let mark_h = (((clamped_m >> shift) * ch_u32 + half_s) / scale_s) as usize;
+        let mark_h = sparkline_bar_h(mark, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
         let mark_y = if mark_h == 0 {
             y + ch - 1
         } else {
@@ -17292,6 +17292,61 @@ const fn cs_clamp_coord(v: i64) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn clip_line_cs_i32(
+    mut ax: i32,
+    mut ay: i32,
+    mut bx: i32,
+    mut by: i32,
+    w_lim: i32,
+    h_lim: i32,
+    mut oc0: u32,
+    mut oc1: u32,
+) -> Option<(usize, usize, usize, usize)> {
+    let mut iter = 0u32;
+    loop {
+        if (oc0 | oc1) == 0 {
+            return Some((ax as usize, ay as usize, bx as usize, by as usize));
+        }
+        if (oc0 & oc1) != 0 || iter >= 8 {
+            return None;
+        }
+        iter += 1;
+
+        let oc_out = if oc0 != 0 { oc0 } else { oc1 };
+        let dx = (bx as i64) - (ax as i64);
+        let dy = (by as i64) - (ay as i64);
+        let nx: i32;
+        let ny: i32;
+
+        if (oc_out & CS_TOP) != 0 {
+            nx = cs_clamp_coord((ax as i64) + cs_mul_div_i64(dx, -(ay as i64), dy));
+            ny = 0;
+        } else if (oc_out & CS_BOTTOM) != 0 {
+            nx = cs_clamp_coord((ax as i64) + cs_mul_div_i64(dx, (h_lim as i64) - (ay as i64), dy));
+            ny = h_lim;
+        } else if (oc_out & CS_RIGHT) != 0 {
+            ny = cs_clamp_coord((ay as i64) + cs_mul_div_i64(dy, (w_lim as i64) - (ax as i64), dx));
+            nx = w_lim;
+        } else {
+            ny = cs_clamp_coord((ay as i64) + cs_mul_div_i64(dy, -(ax as i64), dx));
+            nx = 0;
+        }
+
+        if oc_out == oc0 {
+            ax = nx;
+            ay = ny;
+            oc0 = cs_outcode(ax, ay, w_lim, h_lim);
+        } else {
+            bx = nx;
+            by = ny;
+            oc1 = cs_outcode(bx, by, w_lim, h_lim);
+        }
+    }
+}
+
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) Cohen-Sutherland clipped integer
 /// Bresenham `RGB565` line from `(x0, y0)` to `(x1, y1)`, returning the exact number of pixels
 /// written.
@@ -17338,58 +17393,18 @@ pub fn rgb565_draw_line_u32(
 
     let w_lim = (dst_width_px - 1) as i32;
     let h_lim = (dst_height - 1) as i32;
-    let mut ax = x0;
-    let mut ay = y0;
-    let mut bx = x1;
-    let mut by = y1;
-    let mut oc0 = cs_outcode(ax, ay, w_lim, h_lim);
-    let mut oc1 = cs_outcode(bx, by, w_lim, h_lim);
-
-    let mut iter = 0u32;
-    loop {
-        if (oc0 | oc1) == 0 {
-            break;
-        }
-        if (oc0 & oc1) != 0 || iter >= 8 {
+    let oc0 = cs_outcode(x0, y0, w_lim, h_lim);
+    let oc1 = cs_outcode(x1, y1, w_lim, h_lim);
+    let (x0u, y0u, x1u, y1u) = if (oc0 | oc1) == 0 {
+        (x0 as usize, y0 as usize, x1 as usize, y1 as usize)
+    } else if (oc0 & oc1) != 0 {
+        return 0;
+    } else {
+        let Some(clipped) = clip_line_cs_i32(x0, y0, x1, y1, w_lim, h_lim, oc0, oc1) else {
             return 0;
-        }
-        iter += 1;
-
-        let oc_out = if oc0 != 0 { oc0 } else { oc1 };
-        let dx = (bx as i64) - (ax as i64);
-        let dy = (by as i64) - (ay as i64);
-        let nx: i32;
-        let ny: i32;
-
-        if (oc_out & CS_TOP) != 0 {
-            nx = cs_clamp_coord((ax as i64) + cs_mul_div_i64(dx, -(ay as i64), dy));
-            ny = 0;
-        } else if (oc_out & CS_BOTTOM) != 0 {
-            nx = cs_clamp_coord((ax as i64) + cs_mul_div_i64(dx, (h_lim as i64) - (ay as i64), dy));
-            ny = h_lim;
-        } else if (oc_out & CS_RIGHT) != 0 {
-            ny = cs_clamp_coord((ay as i64) + cs_mul_div_i64(dy, (w_lim as i64) - (ax as i64), dx));
-            nx = w_lim;
-        } else {
-            ny = cs_clamp_coord((ay as i64) + cs_mul_div_i64(dy, -(ax as i64), dx));
-            nx = 0;
-        }
-
-        if oc_out == oc0 {
-            ax = nx;
-            ay = ny;
-            oc0 = cs_outcode(ax, ay, w_lim, h_lim);
-        } else {
-            bx = nx;
-            by = ny;
-            oc1 = cs_outcode(bx, by, w_lim, h_lim);
-        }
-    }
-
-    let x0u = ax as usize;
-    let y0u = ay as usize;
-    let x1u = bx as usize;
-    let y1u = by as usize;
+        };
+        clipped
+    };
 
     // Fast horizontal span via 4x-unrolled aligned 32-bit stores.
     if y0u == y1u {
@@ -17415,7 +17430,7 @@ pub fn rgb565_draw_line_u32(
         let ty = if y0u < y1u { y0u } else { y1u };
         let by_u = if y0u > y1u { y0u } else { y1u };
         let count = by_u - ty + 1;
-        let mut px = ty * dst_stride_px + x0u;
+        let mut px = ty.wrapping_mul(dst_stride_px).wrapping_add(x0u);
         let mut k = 0usize;
         while k < count {
             set_rgb565_edge_px_u32(dst_u32, px, c32);
@@ -17425,43 +17440,54 @@ pub fn rgb565_draw_line_u32(
         return count;
     }
 
-    // Division-free 8-octant integer Bresenham loop with `sb = 0`, `sh = 0`.
-    let dx = x0u.abs_diff(x1u) as i32;
-    let dy = -(y0u.abs_diff(y1u) as i32);
+    // Division-free octant-specialized integer Bresenham loop with `sb = 0`, `sh = 0`.
+    let adx = x0u.abs_diff(x1u);
+    let ady = y0u.abs_diff(y1u);
+    let dx = adx as i32;
+    let dy = -(ady as i32);
     let sx: isize = if x0u < x1u { 1 } else { -1 };
-    let sy: isize = if y0u < y1u { 1 } else { -1 };
     let sy_px: isize = if y0u < y1u {
         dst_stride_px as isize
     } else {
         -(dst_stride_px as isize)
     };
+    let diag_px = sx + sy_px;
 
     let mut err = dx + dy;
-    let mut cx = x0u;
-    let mut cy = y0u;
-    let mut px = y0u * dst_stride_px + x0u;
-    let mut written = 0usize;
-
-    loop {
-        set_rgb565_edge_px_u32(dst_u32, px, c32);
-        written += 1;
-        if cx == x1u && cy == y1u {
-            break;
+    let mut px = y0u.wrapping_mul(dst_stride_px).wrapping_add(x0u);
+    if adx >= ady {
+        let count = adx + 1;
+        let mut rem = count;
+        while rem != 0 {
+            set_rgb565_edge_px_u32(dst_u32, px, c32);
+            rem -= 1;
+            let e2 = err << 1;
+            if e2 <= dx {
+                err += dx + dy;
+                px = px.wrapping_add_signed(diag_px);
+            } else {
+                err += dy;
+                px = px.wrapping_add_signed(sx);
+            }
         }
-        let e2 = err << 1;
-        if e2 >= dy {
-            err += dy;
-            cx = cx.wrapping_add_signed(sx);
-            px = px.wrapping_add_signed(sx);
+        count
+    } else {
+        let count = ady + 1;
+        let mut rem = count;
+        while rem != 0 {
+            set_rgb565_edge_px_u32(dst_u32, px, c32);
+            rem -= 1;
+            let e2 = err << 1;
+            if e2 >= dy {
+                err += dx + dy;
+                px = px.wrapping_add_signed(diag_px);
+            } else {
+                err += dx;
+                px = px.wrapping_add_signed(sy_px);
+            }
         }
-        if e2 <= dx {
-            err += dx;
-            cy = cy.wrapping_add_signed(sy);
-            px = px.wrapping_add_signed(sy_px);
-        }
+        count
     }
-
-    written
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) closed 4-vertex `RGB565` quad border
@@ -20218,7 +20244,8 @@ pub fn rgb565_draw_segmented_bar_u32(
 
 #[inline(always)]
 fn glyph_bit_msb(row_bytes: &[u8], gx: usize) -> usize {
-    ((row_bytes[gx >> 3] >> (7 - (gx & 7))) & 1) as usize
+    let byte = row_bytes.get(gx >> 3).copied().unwrap_or(0);
+    ((byte >> (7 - (gx & 7))) & 1) as usize
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 1-bpp MSB-first bitmap glyph renderer
@@ -20299,28 +20326,102 @@ pub fn rgb565_draw_glyph_1bpp_u32(
         return 0;
     }
 
-    let vis_glyph_rows = vis_h.div_ceil(scale);
     let fg_c = fg_color as u32;
+    let y_end = y + vis_h;
 
     if let Some(bg) = bg_color {
         let bg_c = bg as u32;
-        let pair_lut: [u32; 4] = [
-            bg_c | (bg_c << 16),
-            fg_c | (bg_c << 16),
-            bg_c | (fg_c << 16),
-            fg_c | (fg_c << 16),
-        ];
+        let bg_pair = bg_c | (bg_c << 16);
+        let fg_pair = fg_c | (fg_c << 16);
+
+        // Fast path 1: single-byte glyph (`glyph_w <= 8`) at `scale == 2` with even `x` and stride.
+        if glyph_w <= 8 && scale == 2 && vis_w == (glyph_w << 1) && ((x | dst_stride_px) & 1) == 0 {
+            let stride_w = dst_stride_px >> 1;
+            let xor_pair = bg_pair ^ fg_pair;
+            let mut dw = y.wrapping_mul(stride_w).wrapping_add(x >> 1);
+            let mut dst_y = y;
+            let mut gy = 0usize;
+            while gy < glyph_h && dst_y < y_end {
+                let bits = u32::from(rows.get(gy).copied().unwrap_or(0));
+                let rem_rows = y_end - dst_y;
+                let rep = if 2 < rem_rows { 2 } else { rem_rows };
+                let mut sy = 0usize;
+                while sy < rep {
+                    if let Some(span) = dst_u32.get_mut(dw..dw + glyph_w) {
+                        let mut sh = 7u32;
+                        for slot in span {
+                            let m = 0u32.wrapping_sub((bits >> sh) & 1);
+                            *slot = bg_pair ^ (xor_pair & m);
+                            sh = sh.wrapping_sub(1);
+                        }
+                    }
+                    dw += stride_w;
+                    sy += 1;
+                }
+                dst_y += rep;
+                gy += 1;
+            }
+            return vis_w.wrapping_mul(vis_h);
+        }
+
+        let pair_lut: [u32; 4] = [bg_pair, fg_c | (bg_c << 16), bg_c | (fg_c << 16), fg_pair];
+
+        // Fast path 2: single-byte glyph (`glyph_w <= 8`) at `scale == 1`.
+        if glyph_w <= 8 && scale == 1 {
+            let mut row_px = y.wrapping_mul(dst_stride_px).wrapping_add(x);
+            let mut gy = 0usize;
+            while gy < vis_h {
+                let bits = u32::from(rows.get(gy).copied().unwrap_or(0));
+                let mut px = row_px;
+                let mut rem = vis_w;
+                let mut gx = 0u32;
+                if (px & 1) != 0 {
+                    let b0 = (bits >> 7) & 1;
+                    set_rgb565_edge_px_u32(dst_u32, px, if b0 != 0 { fg_c } else { bg_c });
+                    px += 1;
+                    rem -= 1;
+                    gx = 1;
+                }
+                let dw = px >> 1;
+                let pairs = rem >> 1;
+                if pairs != 0
+                    && let Some(span) = dst_u32.get_mut(dw..dw + pairs)
+                {
+                    for slot in span {
+                        let b0 = (bits >> (7 - gx)) & 1;
+                        let b1 = (bits >> (6 - gx)) & 1;
+                        *slot = pair_lut[(b0 | (b1 << 1)) as usize];
+                        gx += 2;
+                    }
+                }
+                if (rem & 1) != 0 {
+                    let b0 = (bits >> (7 - gx)) & 1;
+                    set_rgb565_edge_px_u32(
+                        dst_u32,
+                        px + (pairs << 1),
+                        if b0 != 0 { fg_c } else { bg_c },
+                    );
+                }
+                row_px += dst_stride_px;
+                gy += 1;
+            }
+            return vis_w.wrapping_mul(vis_h);
+        }
 
         let mut dst_y = y;
         let mut gy = 0usize;
-        while gy < vis_glyph_rows {
-            let row_slice = &rows[gy * row_bytes..(gy + 1) * row_bytes];
-            let rem_rows = y + vis_h - dst_y;
+        let mut row_off = 0usize;
+        while gy < glyph_h && dst_y < y_end {
+            let Some(row_slice) = rows.get(row_off..row_off + row_bytes) else {
+                break;
+            };
+            row_off += row_bytes;
+            let rem_rows = y_end - dst_y;
             let rep = if scale < rem_rows { scale } else { rem_rows };
+            let mut row_px = dst_y.wrapping_mul(dst_stride_px).wrapping_add(x);
 
             let mut sy = 0usize;
             while sy < rep {
-                let row_px = (dst_y + sy) * dst_stride_px + x;
                 let mut px = row_px;
                 let mut rem = vis_w;
                 let mut gx = 0usize;
@@ -20340,8 +20441,10 @@ pub fn rgb565_draw_glyph_1bpp_u32(
 
                 let dw = px >> 1;
                 let pairs = rem >> 1;
-                if pairs != 0 {
-                    for slot in &mut dst_u32[dw..dw + pairs] {
+                if pairs != 0
+                    && let Some(span) = dst_u32.get_mut(dw..dw + pairs)
+                {
+                    for slot in span {
                         let b0 = glyph_bit_msb(row_slice, gx);
                         sub += 1;
                         if sub == scale {
@@ -20367,6 +20470,7 @@ pub fn rgb565_draw_glyph_1bpp_u32(
                     );
                 }
 
+                row_px += dst_stride_px;
                 sy += 1;
             }
 
@@ -20374,39 +20478,136 @@ pub fn rgb565_draw_glyph_1bpp_u32(
             gy += 1;
         }
 
-        return vis_w * vis_h;
+        return vis_w.wrapping_mul(vis_h);
     }
 
-    // Transparent path (`bg_color == None`): scan contiguous 1-bit runs per glyph row and emit
-    // clipped `fill_rect_u32_sh0` spans (zero memory touches on transparent background pixels).
-    let vis_gx_end = vis_w.div_ceil(scale);
+    // Transparent fast paths for single-byte glyphs (`glyph_w <= 8`) at `scale == 1` or `2`.
+    if glyph_w <= 8 && scale == 1 {
+        let mut written = 0usize;
+        let mut row_px = y.wrapping_mul(dst_stride_px).wrapping_add(x);
+        let mut gy = 0usize;
+        while gy < vis_h {
+            let bits = rows.get(gy).copied().unwrap_or(0);
+            if bits != 0 {
+                let mut gx = 0usize;
+                while gx < vis_w {
+                    if (bits & (0x80u8 >> gx)) != 0 {
+                        set_rgb565_edge_px_u32(dst_u32, row_px + gx, fg_c);
+                        written += 1;
+                    }
+                    gx += 1;
+                }
+            }
+            row_px += dst_stride_px;
+            gy += 1;
+        }
+        return written;
+    }
+
+    if glyph_w <= 8 && scale == 2 {
+        let fg_pair = fg_c | (fg_c << 16);
+        let even_aligned = ((x | dst_stride_px) & 1) == 0 && vis_w == (glyph_w << 1);
+        let mut written = 0usize;
+        let mut dst_y = y;
+        let mut gy = 0usize;
+        while gy < glyph_h && dst_y < y_end {
+            let bits = rows.get(gy).copied().unwrap_or(0);
+            let rem_rows = y_end - dst_y;
+            let rep = if 2 < rem_rows { 2 } else { rem_rows };
+            if bits != 0 {
+                if even_aligned {
+                    let stride_w = dst_stride_px >> 1;
+                    let dw0 = dst_y.wrapping_mul(stride_w).wrapping_add(x >> 1);
+                    let mut gx = 0usize;
+                    while gx < glyph_w {
+                        if (bits & (0x80u8 >> gx)) != 0 {
+                            if let Some(slot) = dst_u32.get_mut(dw0 + gx) {
+                                *slot = fg_pair;
+                            }
+                            if rep == 2
+                                && let Some(slot) = dst_u32.get_mut(dw0 + stride_w + gx)
+                            {
+                                *slot = fg_pair;
+                            }
+                            written += rep << 1;
+                        }
+                        gx += 1;
+                    }
+                } else {
+                    let base_px = dst_y.wrapping_mul(dst_stride_px).wrapping_add(x);
+                    let mut gx = 0usize;
+                    while gx < glyph_w {
+                        if (bits & (0x80u8 >> gx)) != 0 {
+                            let dx0 = gx << 1;
+                            if dx0 < vis_w {
+                                set_rgb565_edge_px_u32(dst_u32, base_px + dx0, fg_c);
+                                if rep == 2 {
+                                    set_rgb565_edge_px_u32(
+                                        dst_u32,
+                                        base_px + dst_stride_px + dx0,
+                                        fg_c,
+                                    );
+                                }
+                                written += rep;
+                            }
+                            if dx0 + 1 < vis_w {
+                                set_rgb565_edge_px_u32(dst_u32, base_px + dx0 + 1, fg_c);
+                                if rep == 2 {
+                                    set_rgb565_edge_px_u32(
+                                        dst_u32,
+                                        base_px + dst_stride_px + dx0 + 1,
+                                        fg_c,
+                                    );
+                                }
+                                written += rep;
+                            }
+                        }
+                        gx += 1;
+                    }
+                }
+            }
+            dst_y += rep;
+            gy += 1;
+        }
+        return written;
+    }
+
+    // General transparent path (`bg_color == None`): scan contiguous 1-bit runs per glyph row.
     let mut written = 0usize;
     let mut dst_y = y;
     let mut gy = 0usize;
-    while gy < vis_glyph_rows {
-        let row_slice = &rows[gy * row_bytes..(gy + 1) * row_bytes];
-        let rem_rows = y + vis_h - dst_y;
+    let mut row_off = 0usize;
+    while gy < glyph_h && dst_y < y_end {
+        let Some(row_slice) = rows.get(row_off..row_off + row_bytes) else {
+            break;
+        };
+        row_off += row_bytes;
+        let rem_rows = y_end - dst_y;
         let rep = if scale < rem_rows { scale } else { rem_rows };
 
         let mut gx = 0usize;
-        while gx < vis_gx_end {
-            // Fast-skip empty aligned 8-bit glyph bytes.
-            if (gx & 7) == 0 && row_slice[gx >> 3] == 0 {
+        let mut sx_off = 0usize;
+        while gx < glyph_w && sx_off < vis_w {
+            if (gx & 7) == 0 && row_slice.get(gx >> 3).copied().unwrap_or(0) == 0 {
                 gx += 8;
+                sx_off = sx_off.saturating_add(scale << 3);
                 continue;
             }
             if glyph_bit_msb(row_slice, gx) == 0 {
                 gx += 1;
+                sx_off = sx_off.saturating_add(scale);
                 continue;
             }
-            let run_start = gx;
+            let run_sx = sx_off;
             gx += 1;
-            while gx < vis_gx_end && glyph_bit_msb(row_slice, gx) != 0 {
+            sx_off = sx_off.saturating_add(scale);
+            while gx < glyph_w && sx_off < vis_w && glyph_bit_msb(row_slice, gx) != 0 {
                 gx += 1;
+                sx_off = sx_off.saturating_add(scale);
             }
-            let span_x = x + run_start * scale;
-            let raw_span_w = (gx - run_start) * scale;
-            let span_avail = x + vis_w - span_x;
+            let span_x = x + run_sx;
+            let raw_span_w = sx_off - run_sx;
+            let span_avail = vis_w - run_sx;
             let span_w = if raw_span_w < span_avail {
                 raw_span_w
             } else {

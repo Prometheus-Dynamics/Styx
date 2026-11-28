@@ -1412,9 +1412,13 @@ fn fill_span_rgb565(mut span: &mut [u8], color: [u8; 2], odd_start: bool) {
         return;
     }
     if odd_start {
-        span[0] = color[0];
-        span[1] = color[1];
-        span = &mut span[2..];
+        if let Some((head, rest)) = span.split_at_mut_checked(2) {
+            head[0] = color[0];
+            head[1] = color[1];
+            span = rest;
+        } else {
+            return;
+        }
     }
     let quad = [
         color[0], color[1], color[0], color[1], color[0], color[1], color[0], color[1],
@@ -1428,9 +1432,9 @@ fn fill_span_rgb565(mut span: &mut [u8], color: [u8; 2], odd_start: bool) {
     for d in quads {
         *d = pair;
     }
-    if tail.len() >= 2 {
-        tail[0] = color[0];
-        tail[1] = color[1];
+    if let Some(last) = tail.get_mut(..2) {
+        last[0] = color[0];
+        last[1] = color[1];
     }
 }
 
@@ -1453,23 +1457,33 @@ pub fn fill_rect_rgb565(
     h: usize,
     color: [u8; 2],
 ) {
-    let x_end = x.saturating_add(w).min(fb_width);
-    let y_end = y.saturating_add(h).min(fb_height);
-    if x >= x_end || y >= y_end {
+    let x_raw = x.saturating_add(w);
+    let y_raw = y.saturating_add(h);
+    let x_end = if x_raw < fb_width { x_raw } else { fb_width };
+    let y_end = if y_raw < fb_height { y_raw } else { fb_height };
+    if x >= x_end || y >= y_end || stride == 0 {
         return;
     }
 
-    if x == 0 && x_end == fb_width && stride == fb_width * 2 {
-        fill_span_rgb565(&mut dst[y * stride..y_end * stride], color, false);
+    if x == 0 && x_end == fb_width && stride == fb_width.wrapping_mul(2) {
+        if let Some(span) = dst.get_mut(y.wrapping_mul(stride)..y_end.wrapping_mul(stride)) {
+            fill_span_rgb565(span, color, false);
+        }
         return;
     }
 
-    let x_byte = x * 2;
-    let x_end_byte = x_end * 2;
+    let x_byte = x << 1;
+    let x_end_byte = x_end << 1;
     let odd_start = (x & 1) != 0;
-    let end_byte = (y_end - 1) * stride + x_end_byte;
-    for row in dst[y * stride..end_byte].chunks_mut(stride) {
-        fill_span_rgb565(&mut row[x_byte..x_end_byte], color, odd_start);
+    let start_byte = y.wrapping_mul(stride);
+    let end_byte = (y_end - 1).wrapping_mul(stride).wrapping_add(x_end_byte);
+    let Some(region) = dst.get_mut(start_byte..end_byte) else {
+        return;
+    };
+    for row in region.chunks_mut(stride) {
+        if let Some(span) = row.get_mut(x_byte..x_end_byte) {
+            fill_span_rgb565(span, color, odd_start);
+        }
     }
 }
 
@@ -1489,16 +1503,15 @@ pub fn draw_hline_rgb565(
     if y >= fb_height {
         return;
     }
-    let x_end = x.saturating_add(len).min(fb_width);
+    let x_raw = x.saturating_add(len);
+    let x_end = if x_raw < fb_width { x_raw } else { fb_width };
     if x >= x_end {
         return;
     }
-    let row_off = y * stride;
-    fill_span_rgb565(
-        &mut dst[row_off + x * 2..row_off + x_end * 2],
-        color,
-        (x & 1) != 0,
-    );
+    let row_off = y.wrapping_mul(stride);
+    if let Some(span) = dst.get_mut(row_off + (x << 1)..row_off + (x_end << 1)) {
+        fill_span_rgb565(span, color, (x & 1) != 0);
+    }
 }
 
 /// Draws a vertical `RGB565` line starting at `(x, y)` of length `len` pixels, clipped to
@@ -1514,18 +1527,25 @@ pub fn draw_vline_rgb565(
     len: usize,
     color: [u8; 2],
 ) {
-    if x >= fb_width {
+    if x >= fb_width || stride == 0 {
         return;
     }
-    let y_end = y.saturating_add(len).min(fb_height);
+    let y_raw = y.saturating_add(len);
+    let y_end = if y_raw < fb_height { y_raw } else { fb_height };
     if y >= y_end {
         return;
     }
-    let x_byte = x * 2;
-    let end_byte = (y_end - 1) * stride + x_byte + 2;
-    for row in dst[y * stride..end_byte].chunks_mut(stride) {
-        row[x_byte] = color[0];
-        row[x_byte + 1] = color[1];
+    let x_byte = x << 1;
+    let start_byte = y.wrapping_mul(stride);
+    let end_byte = (y_end - 1).wrapping_mul(stride).wrapping_add(x_byte + 2);
+    let Some(region) = dst.get_mut(start_byte..end_byte) else {
+        return;
+    };
+    for row in region.chunks_mut(stride) {
+        if let Some(px) = row.get_mut(x_byte..x_byte + 2) {
+            px[0] = color[0];
+            px[1] = color[1];
+        }
     }
 }
 
@@ -2112,31 +2132,53 @@ pub fn draw_line_rgb565(
         return;
     }
 
-    let dx = cx0.abs_diff(cx1) as i32;
-    let dy = -(cy0.abs_diff(cy1) as i32);
-    let sx: isize = if cx0 < cx1 { 1 } else { -1 };
-    let sy: isize = if cy0 < cy1 { 1 } else { -1 };
-    let mut err = dx + dy;
-    let mut x = cx0 as isize;
-    let mut y = cy0 as isize;
-    let tx = cx1 as isize;
-    let ty = cy1 as isize;
+    let adx = cx0.abs_diff(cx1);
+    let ady = cy0.abs_diff(cy1);
+    let dx = adx as i32;
+    let dy = -(ady as i32);
+    let sx_bytes: isize = if cx0 < cx1 { 2 } else { -2 };
+    let sy_bytes: isize = if cy0 < cy1 {
+        stride as isize
+    } else {
+        -(stride as isize)
+    };
+    let diag_bytes = sx_bytes + sy_bytes;
 
-    loop {
-        let off = (y as usize) * stride + (x as usize) * 2;
-        dst[off] = color[0];
-        dst[off + 1] = color[1];
-        if x == tx && y == ty {
-            break;
+    let mut err = dx + dy;
+    let mut off = cy0.wrapping_mul(stride).wrapping_add(cx0 << 1);
+    if adx >= ady {
+        let mut rem = adx + 1;
+        while rem != 0 {
+            if let Some(px) = dst.get_mut(off..off + 2) {
+                px[0] = color[0];
+                px[1] = color[1];
+            }
+            rem -= 1;
+            let e2 = err << 1;
+            if e2 <= dx {
+                err += dx + dy;
+                off = off.wrapping_add_signed(diag_bytes);
+            } else {
+                err += dy;
+                off = off.wrapping_add_signed(sx_bytes);
+            }
         }
-        let e2 = err * 2;
-        if e2 >= dy {
-            err += dy;
-            x += sx;
-        }
-        if e2 <= dx {
-            err += dx;
-            y += sy;
+    } else {
+        let mut rem = ady + 1;
+        while rem != 0 {
+            if let Some(px) = dst.get_mut(off..off + 2) {
+                px[0] = color[0];
+                px[1] = color[1];
+            }
+            rem -= 1;
+            let e2 = err << 1;
+            if e2 >= dy {
+                err += dx + dy;
+                off = off.wrapping_add_signed(diag_bytes);
+            } else {
+                err += dx;
+                off = off.wrapping_add_signed(sy_bytes);
+            }
         }
     }
 }
@@ -27312,31 +27354,99 @@ fn draw_glyph_u16_clipped(
         return;
     }
     let glyph = glyph_8x8(ch);
+
+    // Unclipped interior fast path (99%+ of HUD glyphs): zero per-pixel clamps, multiplies, or panics.
+    if gx >= 0 && gy >= 0 && gx + cell <= fb_w && gy + cell <= fb_h {
+        let mut row_off = (gy as usize)
+            .wrapping_mul(dst_stride_px)
+            .wrapping_add(gx as usize);
+        if scale == 1 {
+            for &bits in glyph {
+                if bits != 0
+                    && let Some(row_dst) = dst_u16.get_mut(row_off..row_off + 8)
+                {
+                    let mut m = bits;
+                    for slot in row_dst {
+                        if m == 0 {
+                            break;
+                        }
+                        if (m & 0x80) != 0 {
+                            *slot = fg_wire;
+                        }
+                        m <<= 1;
+                    }
+                }
+                row_off += dst_stride_px;
+            }
+            return;
+        }
+        if scale == 2 {
+            let stride2 = dst_stride_px << 1;
+            for &bits in glyph {
+                if bits != 0 {
+                    if let Some(r0) = dst_u16.get_mut(row_off..row_off + 16) {
+                        let mut m = bits;
+                        for pair in r0.as_chunks_mut::<2>().0 {
+                            if m == 0 {
+                                break;
+                            }
+                            if (m & 0x80) != 0 {
+                                pair[0] = fg_wire;
+                                pair[1] = fg_wire;
+                            }
+                            m <<= 1;
+                        }
+                    }
+                    if let Some(r1) =
+                        dst_u16.get_mut(row_off + dst_stride_px..row_off + dst_stride_px + 16)
+                    {
+                        let mut m = bits;
+                        for pair in r1.as_chunks_mut::<2>().0 {
+                            if m == 0 {
+                                break;
+                            }
+                            if (m & 0x80) != 0 {
+                                pair[0] = fg_wire;
+                                pair[1] = fg_wire;
+                            }
+                            m <<= 1;
+                        }
+                    }
+                }
+                row_off += stride2;
+            }
+            return;
+        }
+    }
+
     let mut row = 0usize;
     while row < 8 {
         let bits = glyph[row];
         if bits != 0 {
             let py0 = gy.saturating_add((row * scale) as i32);
             let py1 = py0.saturating_add(scale as i32);
-            let vy0 = py0.max(0);
-            let vy1 = py1.min(fb_h);
+            let vy0 = if py0 > 0 { py0 } else { 0 };
+            let vy1 = if py1 < fb_h { py1 } else { fb_h };
             if vy0 < vy1 {
                 let mut col = 0usize;
                 while col < 8 {
                     if (bits & (0x80u8 >> col)) != 0 {
                         let px0 = gx.saturating_add((col * scale) as i32);
                         let px1 = px0.saturating_add(scale as i32);
-                        let vx0 = px0.max(0);
-                        let vx1 = px1.min(fb_w);
+                        let vx0 = if px0 > 0 { px0 } else { 0 };
+                        let vx1 = if px1 < fb_w { px1 } else { fb_w };
                         if vx0 < vx1 {
                             let mut py = vy0;
+                            let mut row_off = (py as usize).wrapping_mul(dst_stride_px);
                             while py < vy1 {
-                                let row_off = (py as usize) * dst_stride_px;
-                                let mut px = vx0;
-                                while px < vx1 {
-                                    dst_u16[row_off + px as usize] = fg_wire;
-                                    px += 1;
+                                if let Some(span) =
+                                    dst_u16.get_mut(row_off + vx0 as usize..row_off + vx1 as usize)
+                                {
+                                    for slot in span {
+                                        *slot = fg_wire;
+                                    }
                                 }
+                                row_off += dst_stride_px;
                                 py += 1;
                             }
                         }

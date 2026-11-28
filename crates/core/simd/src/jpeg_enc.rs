@@ -981,7 +981,7 @@ fn encode_r8_mcu_rows(
     w: &mut BitWriter<'_>,
 ) -> bool {
     let mut dc_pred = 0i32;
-    let mut block = [0i32; 64];
+    let mut block = scratch_block_i32(stride);
     let last_x = width - 1;
     let last_y = height - 1;
 
@@ -991,22 +991,26 @@ fn encode_r8_mcu_rows(
         let mut bx = 0usize;
         while bx < width {
             if full_y && bx + 8 <= width {
+                let mut row_off = by * stride + bx;
                 for r in 0..8 {
-                    let row_off = (by + r) * stride + bx;
-                    let srow = &src[row_off..row_off + 8];
+                    let Some(srow) = src.get(row_off..row_off + 8) else {
+                        break;
+                    };
+                    row_off += stride;
                     let dst = &mut block[r * 8..r * 8 + 8];
-                    for c in 0..8 {
-                        dst[c] = i32::from(srow[c]) - 128;
+                    for (d, &p) in dst.iter_mut().zip(srow) {
+                        *d = i32::from(p) - 128;
                     }
                 }
             } else {
                 for r in 0..8 {
-                    let sy = (by + r).min(last_y);
+                    let sy = if by + r < last_y { by + r } else { last_y };
                     let row_off = sy * stride;
                     let dst_off = r * 8;
                     for c in 0..8 {
-                        let sx = (bx + c).min(last_x);
-                        block[dst_off + c] = i32::from(src[row_off + sx]) - 128;
+                        let sx = if bx + c < last_x { bx + c } else { last_x };
+                        let p = src.get(row_off + sx).copied().unwrap_or(0);
+                        block[dst_off + c] = i32::from(p) - 128;
                     }
                 }
             }
@@ -1131,7 +1135,7 @@ fn encode_r8_decim_mcu_rows<const SHIFT: u32>(
     w: &mut BitWriter<'_>,
 ) -> bool {
     let mut dc_pred = 0i32;
-    let mut block = [0i32; 64];
+    let mut block = scratch_block_i32(stride);
     let last_ox = out_w - 1;
     let last_oy = out_h - 1;
 
@@ -1141,33 +1145,42 @@ fn encode_r8_decim_mcu_rows<const SHIFT: u32>(
         let mut bx = 0usize;
         while bx < out_w {
             if full_y && bx + 8 <= out_w {
+                let row_step = stride << SHIFT;
+                let mut row_off = (by << SHIFT) * stride + (bx << SHIFT);
                 if SHIFT == 1 {
                     for r in 0..8 {
-                        let row_off = ((by + r) << 1) * stride + (bx << 1);
-                        let srow = src[row_off..row_off + 16].as_chunks::<2>().0;
+                        let Some(srow) = src.get(row_off..row_off + 16) else {
+                            break;
+                        };
+                        row_off += row_step;
+                        let pairs = srow.as_chunks::<2>().0;
                         let dst = &mut block[r * 8..r * 8 + 8];
-                        for (d, pair) in dst.iter_mut().zip(srow) {
+                        for (d, pair) in dst.iter_mut().zip(pairs) {
                             *d = i32::from(pair[0]) - 128;
                         }
                     }
                 } else {
                     for r in 0..8 {
-                        let row_off = ((by + r) << 2) * stride + (bx << 2);
-                        let srow = src[row_off..row_off + 32].as_chunks::<4>().0;
+                        let Some(srow) = src.get(row_off..row_off + 32) else {
+                            break;
+                        };
+                        row_off += row_step;
+                        let quads = srow.as_chunks::<4>().0;
                         let dst = &mut block[r * 8..r * 8 + 8];
-                        for (d, quad) in dst.iter_mut().zip(srow) {
+                        for (d, quad) in dst.iter_mut().zip(quads) {
                             *d = i32::from(quad[0]) - 128;
                         }
                     }
                 }
             } else {
                 for r in 0..8 {
-                    let sy = (by + r).min(last_oy) << SHIFT;
-                    let row_off = sy * stride;
+                    let oy = if by + r < last_oy { by + r } else { last_oy };
+                    let row_off = (oy << SHIFT) * stride;
                     let dst_off = r * 8;
                     for c in 0..8 {
-                        let sx = (bx + c).min(last_ox) << SHIFT;
-                        block[dst_off + c] = i32::from(src[row_off + sx]) - 128;
+                        let ox = if bx + c < last_ox { bx + c } else { last_ox };
+                        let p = src.get(row_off + (ox << SHIFT)).copied().unwrap_or(0);
+                        block[dst_off + c] = i32::from(p) - 128;
                     }
                 }
             }
@@ -1285,7 +1298,50 @@ pub fn r8_jpeg_encode_mcu_rows_band_decimated(
 
 /// Unpacks one little-endian `RGB565` pixel into 8-bit `(R, G, B)` via bit replication.
 #[inline(always)]
-fn unpack_rgb565_le(px: u16) -> (u32, u32, u32) {
+const fn build_rgb565_y_r() -> [u32; 32] {
+    let mut lut = [0u32; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        let r = ((i as u32) << 3) | ((i as u32) >> 2);
+        lut[i] = 19595 * r;
+        i += 1;
+    }
+    lut
+}
+
+const fn build_rgb565_y_g() -> [u32; 64] {
+    let mut lut = [0u32; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        let g = ((i as u32) << 2) | ((i as u32) >> 4);
+        lut[i] = 38470 * g + (1 << 15);
+        i += 1;
+    }
+    lut
+}
+
+const fn build_rgb565_y_b() -> [u32; 32] {
+    let mut lut = [0u32; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        let b = ((i as u32) << 3) | ((i as u32) >> 2);
+        lut[i] = 7471 * b;
+        i += 1;
+    }
+    lut
+}
+
+/// Pre-multiplied BT.601 luma contribution tables for 5/6/5-bit `RGB565` channels (512 B total
+/// `.rodata`; `RGB565_Y_G` pre-includes the `+ 32768` rounding bias), eliminating all per-pixel
+/// luma multiplies with bit-exact parity across all 65,536 `RGB565` values.
+const RGB565_Y_R: [u32; 32] = build_rgb565_y_r();
+const RGB565_Y_G: [u32; 64] = build_rgb565_y_g();
+const RGB565_Y_B: [u32; 32] = build_rgb565_y_b();
+
+/// Unpacks a little-endian `RGB565` pixel into `(r, g, b, y_shifted)` using zero-multiply LUT
+/// luma (`Y - 128 ∈ [-128, 127]`, bit-exact with `luma_shifted(unpack_rgb565_le(px))`).
+#[inline(always)]
+fn unpack_rgb565_le_with_y(px: u16) -> (u32, u32, u32, i32) {
     let p = u32::from(px);
     let r5 = (p >> 11) & 0x1F;
     let g6 = (p >> 5) & 0x3F;
@@ -1293,13 +1349,10 @@ fn unpack_rgb565_le(px: u16) -> (u32, u32, u32) {
     let r = (r5 << 3) | (r5 >> 2);
     let g = (g6 << 2) | (g6 >> 4);
     let b = (b5 << 3) | (b5 >> 2);
-    (r, g, b)
-}
-
-/// Level-shifted full-range BT.601 luma (`Y - 128 ∈ [-128, 127]`).
-#[inline(always)]
-fn luma_shifted(r: u32, g: u32, b: u32) -> i32 {
-    (((19595 * r + 38470 * g + 7471 * b + (1 << 15)) >> 16) as i32) - 128
+    let y = (((RGB565_Y_R[r5 as usize] + RGB565_Y_G[g6 as usize] + RGB565_Y_B[b5 as usize]) >> 16)
+        as i32)
+        - 128;
+    (r, g, b, y)
 }
 
 /// Level-shifted full-range BT.601 `(Cb - 128, Cr - 128)` from a 2x2 pixel sum (`rs, gs, bs <= 1020`).
@@ -1310,6 +1363,26 @@ fn chroma_shifted(rs: u32, gs: u32, bs: u32) -> (i32, i32) {
     let cb = (-11059 * r - 21709 * g + 32768 * b + bias) >> 18;
     let cr = (32768 * r - 27439 * g - 5329 * b + bias) >> 18;
     (cb, cr)
+}
+
+/// Converts a 2x2 `RGB565-LE` pixel quad into 4 level-shifted luma values + 1 subsampled `(cb, cr)`.
+#[inline(always)]
+fn rgb565_quad_to_y_cb_cr(
+    p00: u16,
+    p01: u16,
+    p10: u16,
+    p11: u16,
+) -> (i32, i32, i32, i32, i32, i32) {
+    let (r00, g00, b00, y00) = unpack_rgb565_le_with_y(p00);
+    let (r01, g01, b01, y01) = unpack_rgb565_le_with_y(p01);
+    let (r10, g10, b10, y10) = unpack_rgb565_le_with_y(p10);
+    let (r11, g11, b11, y11) = unpack_rgb565_le_with_y(p11);
+    let (cb_v, cr_v) = chroma_shifted(
+        r00 + r01 + r10 + r11,
+        g00 + g01 + g10 + g11,
+        b00 + b01 + b10 + b11,
+    );
+    (y00, y01, y10, y11, cb_v, cr_v)
 }
 
 /// Loads one 8-row half of a 16x16 `RGB565` MCU into `y_left`, `y_right`, and the corresponding
@@ -1329,86 +1402,102 @@ fn load_rgb565_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    for cr_off in 0..4 {
-        let r0 = cr_off * 2;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) * 8;
-        if interior {
-            let off0 = (by + r0) * stride_px + bx;
-            let off1 = (by + r1) * stride_px + bx;
-            let row0 = &src[off0..off0 + 16];
-            let row1 = &src[off1..off1 + 16];
-            for cc in 0..8 {
-                let x0 = cc * 2;
-                let (r00, g00, b00) = unpack_rgb565_le(row0[x0]);
-                let (r01, g01, b01) = unpack_rgb565_le(row0[x0 + 1]);
-                let (r10, g10, b10) = unpack_rgb565_le(row1[x0]);
-                let (r11, g11, b11) = unpack_rgb565_le(row1[x0 + 1]);
-
-                let y00 = luma_shifted(r00, g00, b00);
-                let y01 = luma_shifted(r01, g01, b01);
-                let y10 = luma_shifted(r10, g10, b10);
-                let y11 = luma_shifted(r11, g11, b11);
-
-                if cc < 4 {
-                    let lx = cc * 2;
-                    y_left[r0 * 8 + lx] = y00;
-                    y_left[r0 * 8 + lx + 1] = y01;
-                    y_left[r1 * 8 + lx] = y10;
-                    y_left[r1 * 8 + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) * 2;
-                    y_right[r0 * 8 + rx] = y00;
-                    y_right[r0 * 8 + rx + 1] = y01;
-                    y_right[r1 * 8 + rx] = y10;
-                    y_right[r1 * 8 + rx + 1] = y11;
-                }
-
-                let (cb_v, cr_v) = chroma_shifted(
-                    r00 + r01 + r10 + r11,
-                    g00 + g01 + g10 + g11,
-                    b00 + b01 + b10 + b11,
-                );
-                cb[c_idx + cc] = cb_v;
-                cr[c_idx + cc] = cr_v;
-            }
+    let c_base = c_row_base & 4;
+    if interior {
+        let mut off0 = by * stride_px + bx;
+        let row_step2 = stride_px << 1;
+        let cb_half = if c_base == 0 {
+            &mut cb[..32]
         } else {
-            let off0 = (by + r0).min(last_y) * stride_px;
-            let off1 = (by + r1).min(last_y) * stride_px;
-            for cc in 0..8 {
-                let sx0 = (bx + cc * 2).min(last_x);
-                let sx1 = (bx + cc * 2 + 1).min(last_x);
-                let (r00, g00, b00) = unpack_rgb565_le(src[off0 + sx0]);
-                let (r01, g01, b01) = unpack_rgb565_le(src[off0 + sx1]);
-                let (r10, g10, b10) = unpack_rgb565_le(src[off1 + sx0]);
-                let (r11, g11, b11) = unpack_rgb565_le(src[off1 + sx1]);
-
-                let y00 = luma_shifted(r00, g00, b00);
-                let y01 = luma_shifted(r01, g01, b01);
-                let y10 = luma_shifted(r10, g10, b10);
-                let y11 = luma_shifted(r11, g11, b11);
-
-                if cc < 4 {
-                    let lx = cc * 2;
-                    y_left[r0 * 8 + lx] = y00;
-                    y_left[r0 * 8 + lx + 1] = y01;
-                    y_left[r1 * 8 + lx] = y10;
-                    y_left[r1 * 8 + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) * 2;
-                    y_right[r0 * 8 + rx] = y00;
-                    y_right[r0 * 8 + rx + 1] = y01;
-                    y_right[r1 * 8 + rx] = y10;
-                    y_right[r1 * 8 + rx + 1] = y11;
+            &mut cb[32..]
+        };
+        let cr_half = if c_base == 0 {
+            &mut cr[..32]
+        } else {
+            &mut cr[32..]
+        };
+        for ((yl, yr), (cb_row, cr_row)) in y_left
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
+            .zip(
+                cb_half
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
+            )
+        {
+            let Some(row0) = src.get(off0..off0 + 16) else {
+                return;
+            };
+            let Some(row1) = src.get(off0 + stride_px..off0 + stride_px + 16) else {
+                return;
+            };
+            off0 += row_step2;
+            let (Some(p0), Some(p1)) = (
+                row0.as_chunks::<2>().0.first_chunk::<8>(),
+                row1.as_chunks::<2>().0.first_chunk::<8>(),
+            ) else {
+                return;
+            };
+            for cc in 0..4 {
+                let (y00, y01, y10, y11, cb_v, cr_v) =
+                    rgb565_quad_to_y_cb_cr(p0[cc][0], p0[cc][1], p1[cc][0], p1[cc][1]);
+                let lx = cc << 1;
+                yl[lx] = y00;
+                yl[lx + 1] = y01;
+                yl[8 + lx] = y10;
+                yl[8 + lx + 1] = y11;
+                cb_row[cc] = cb_v;
+                cr_row[cc] = cr_v;
+            }
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                let (y00, y01, y10, y11, cb_v, cr_v) =
+                    rgb565_quad_to_y_cb_cr(p0[sc][0], p0[sc][1], p1[sc][0], p1[sc][1]);
+                let lx = cc << 1;
+                yr[lx] = y00;
+                yr[lx + 1] = y01;
+                yr[8 + lx] = y10;
+                yr[8 + lx + 1] = y11;
+                cb_row[sc] = cb_v;
+                cr_row[sc] = cr_v;
+            }
+        }
+    } else {
+        for cr_off in 0..4 {
+            let r0 = cr_off << 1;
+            let r1 = r0 + 1;
+            let c_idx = (c_base + cr_off) << 3;
+            let y0_off = r0 << 3;
+            let y1_off = r1 << 3;
+            let sy0 = if by + r0 < last_y { by + r0 } else { last_y };
+            let sy1 = if by + r1 < last_y { by + r1 } else { last_y };
+            let off0 = sy0 * stride_px;
+            let off1 = sy1 * stride_px;
+            for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
+                for cc in 0..4 {
+                    let sc = (cc_base + cc) & 7;
+                    let raw0 = bx + (sc << 1);
+                    let sx0 = if raw0 < last_x { raw0 } else { last_x };
+                    let sx1 = if raw0 + 1 < last_x { raw0 + 1 } else { last_x };
+                    let p00 = src.get(off0 + sx0).copied().unwrap_or(0);
+                    let p01 = src.get(off0 + sx1).copied().unwrap_or(0);
+                    let p10 = src.get(off1 + sx0).copied().unwrap_or(0);
+                    let p11 = src.get(off1 + sx1).copied().unwrap_or(0);
+                    let (y00, y01, y10, y11, cb_v, cr_v) =
+                        rgb565_quad_to_y_cb_cr(p00, p01, p10, p11);
+                    let lx = cc << 1;
+                    y_dst[y0_off + lx] = y00;
+                    y_dst[y0_off + lx + 1] = y01;
+                    y_dst[y1_off + lx] = y10;
+                    y_dst[y1_off + lx + 1] = y11;
+                    let ci = (c_idx + sc) & 63;
+                    cb[ci] = cb_v;
+                    cr[ci] = cr_v;
                 }
-
-                let (cb_v, cr_v) = chroma_shifted(
-                    r00 + r01 + r10 + r11,
-                    g00 + g01 + g10 + g11,
-                    b00 + b01 + b10 + b11,
-                );
-                cb[c_idx + cc] = cb_v;
-                cr[c_idx + cc] = cr_v;
             }
         }
     }
@@ -1660,123 +1749,140 @@ fn load_rgb565_decim_mcu_half<const SHIFT: u32>(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    for cr_off in 0..4 {
-        let r0 = cr_off * 2;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) * 8;
-        if interior {
-            let off0 = ((by + r0) << SHIFT) * stride_px + (bx << SHIFT);
-            let off1 = ((by + r1) << SHIFT) * stride_px + (bx << SHIFT);
+    let c_base = c_row_base & 4;
+    if interior {
+        let row_step = stride_px << SHIFT;
+        let row_step2 = row_step << 1;
+        let mut off0 = (by << SHIFT) * stride_px + (bx << SHIFT);
+        let cb_half = if c_base == 0 {
+            &mut cb[..32]
+        } else {
+            &mut cb[32..]
+        };
+        let cr_half = if c_base == 0 {
+            &mut cr[..32]
+        } else {
+            &mut cr[32..]
+        };
+        for ((yl, yr), (cb_row, cr_row)) in y_left
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
+            .zip(
+                cb_half
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
+            )
+        {
+            let base0 = off0;
+            let off1 = off0 + row_step;
+            off0 += row_step2;
+            let span = 16usize << SHIFT;
+            let (Some(s0), Some(s1)) = (src.get(base0..base0 + span), src.get(off1..off1 + span))
+            else {
+                return;
+            };
             if SHIFT == 1 {
-                let row0 = src[off0..off0 + 32].as_chunks::<4>().0;
-                let row1 = src[off1..off1 + 32].as_chunks::<4>().0;
-                for cc in 0..8 {
-                    let (r00, g00, b00) = unpack_rgb565_le(row0[cc][0]);
-                    let (r01, g01, b01) = unpack_rgb565_le(row0[cc][2]);
-                    let (r10, g10, b10) = unpack_rgb565_le(row1[cc][0]);
-                    let (r11, g11, b11) = unpack_rgb565_le(row1[cc][2]);
-
-                    let y00 = luma_shifted(r00, g00, b00);
-                    let y01 = luma_shifted(r01, g01, b01);
-                    let y10 = luma_shifted(r10, g10, b10);
-                    let y11 = luma_shifted(r11, g11, b11);
-
-                    if cc < 4 {
-                        let lx = cc * 2;
-                        y_left[r0 * 8 + lx] = y00;
-                        y_left[r0 * 8 + lx + 1] = y01;
-                        y_left[r1 * 8 + lx] = y10;
-                        y_left[r1 * 8 + lx + 1] = y11;
-                    } else {
-                        let rx = (cc - 4) * 2;
-                        y_right[r0 * 8 + rx] = y00;
-                        y_right[r0 * 8 + rx + 1] = y01;
-                        y_right[r1 * 8 + rx] = y10;
-                        y_right[r1 * 8 + rx + 1] = y11;
-                    }
-
-                    let (cb_v, cr_v) = chroma_shifted(
-                        r00 + r01 + r10 + r11,
-                        g00 + g01 + g10 + g11,
-                        b00 + b01 + b10 + b11,
-                    );
-                    cb[c_idx + cc] = cb_v;
-                    cr[c_idx + cc] = cr_v;
+                let (Some(r0c), Some(r1c)) = (
+                    s0.as_chunks::<4>().0.first_chunk::<8>(),
+                    s1.as_chunks::<4>().0.first_chunk::<8>(),
+                ) else {
+                    return;
+                };
+                for cc in 0..4 {
+                    let (y00, y01, y10, y11, cb_v, cr_v) =
+                        rgb565_quad_to_y_cb_cr(r0c[cc][0], r0c[cc][2], r1c[cc][0], r1c[cc][2]);
+                    let lx = cc << 1;
+                    yl[lx] = y00;
+                    yl[lx + 1] = y01;
+                    yl[8 + lx] = y10;
+                    yl[8 + lx + 1] = y11;
+                    cb_row[cc] = cb_v;
+                    cr_row[cc] = cr_v;
+                }
+                for cc in 0..4 {
+                    let sc = 4 + cc;
+                    let (y00, y01, y10, y11, cb_v, cr_v) =
+                        rgb565_quad_to_y_cb_cr(r0c[sc][0], r0c[sc][2], r1c[sc][0], r1c[sc][2]);
+                    let lx = cc << 1;
+                    yr[lx] = y00;
+                    yr[lx + 1] = y01;
+                    yr[8 + lx] = y10;
+                    yr[8 + lx + 1] = y11;
+                    cb_row[sc] = cb_v;
+                    cr_row[sc] = cr_v;
                 }
             } else {
-                let row0 = src[off0..off0 + 64].as_chunks::<8>().0;
-                let row1 = src[off1..off1 + 64].as_chunks::<8>().0;
-                for cc in 0..8 {
-                    let (r00, g00, b00) = unpack_rgb565_le(row0[cc][0]);
-                    let (r01, g01, b01) = unpack_rgb565_le(row0[cc][4]);
-                    let (r10, g10, b10) = unpack_rgb565_le(row1[cc][0]);
-                    let (r11, g11, b11) = unpack_rgb565_le(row1[cc][4]);
-
-                    let y00 = luma_shifted(r00, g00, b00);
-                    let y01 = luma_shifted(r01, g01, b01);
-                    let y10 = luma_shifted(r10, g10, b10);
-                    let y11 = luma_shifted(r11, g11, b11);
-
-                    if cc < 4 {
-                        let lx = cc * 2;
-                        y_left[r0 * 8 + lx] = y00;
-                        y_left[r0 * 8 + lx + 1] = y01;
-                        y_left[r1 * 8 + lx] = y10;
-                        y_left[r1 * 8 + lx + 1] = y11;
-                    } else {
-                        let rx = (cc - 4) * 2;
-                        y_right[r0 * 8 + rx] = y00;
-                        y_right[r0 * 8 + rx + 1] = y01;
-                        y_right[r1 * 8 + rx] = y10;
-                        y_right[r1 * 8 + rx + 1] = y11;
-                    }
-
-                    let (cb_v, cr_v) = chroma_shifted(
-                        r00 + r01 + r10 + r11,
-                        g00 + g01 + g10 + g11,
-                        b00 + b01 + b10 + b11,
-                    );
-                    cb[c_idx + cc] = cb_v;
-                    cr[c_idx + cc] = cr_v;
+                let (Some(r0c), Some(r1c)) = (
+                    s0.as_chunks::<8>().0.first_chunk::<8>(),
+                    s1.as_chunks::<8>().0.first_chunk::<8>(),
+                ) else {
+                    return;
+                };
+                for cc in 0..4 {
+                    let (y00, y01, y10, y11, cb_v, cr_v) =
+                        rgb565_quad_to_y_cb_cr(r0c[cc][0], r0c[cc][4], r1c[cc][0], r1c[cc][4]);
+                    let lx = cc << 1;
+                    yl[lx] = y00;
+                    yl[lx + 1] = y01;
+                    yl[8 + lx] = y10;
+                    yl[8 + lx + 1] = y11;
+                    cb_row[cc] = cb_v;
+                    cr_row[cc] = cr_v;
+                }
+                for cc in 0..4 {
+                    let sc = 4 + cc;
+                    let (y00, y01, y10, y11, cb_v, cr_v) =
+                        rgb565_quad_to_y_cb_cr(r0c[sc][0], r0c[sc][4], r1c[sc][0], r1c[sc][4]);
+                    let lx = cc << 1;
+                    yr[lx] = y00;
+                    yr[lx + 1] = y01;
+                    yr[8 + lx] = y10;
+                    yr[8 + lx + 1] = y11;
+                    cb_row[sc] = cb_v;
+                    cr_row[sc] = cr_v;
                 }
             }
-        } else {
-            let off0 = ((by + r0).min(last_oy) << SHIFT) * stride_px;
-            let off1 = ((by + r1).min(last_oy) << SHIFT) * stride_px;
-            for cc in 0..8 {
-                let sx0 = (bx + cc * 2).min(last_ox) << SHIFT;
-                let sx1 = (bx + cc * 2 + 1).min(last_ox) << SHIFT;
-                let (r00, g00, b00) = unpack_rgb565_le(src[off0 + sx0]);
-                let (r01, g01, b01) = unpack_rgb565_le(src[off0 + sx1]);
-                let (r10, g10, b10) = unpack_rgb565_le(src[off1 + sx0]);
-                let (r11, g11, b11) = unpack_rgb565_le(src[off1 + sx1]);
-
-                let y00 = luma_shifted(r00, g00, b00);
-                let y01 = luma_shifted(r01, g01, b01);
-                let y10 = luma_shifted(r10, g10, b10);
-                let y11 = luma_shifted(r11, g11, b11);
-
-                if cc < 4 {
-                    let lx = cc * 2;
-                    y_left[r0 * 8 + lx] = y00;
-                    y_left[r0 * 8 + lx + 1] = y01;
-                    y_left[r1 * 8 + lx] = y10;
-                    y_left[r1 * 8 + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) * 2;
-                    y_right[r0 * 8 + rx] = y00;
-                    y_right[r0 * 8 + rx + 1] = y01;
-                    y_right[r1 * 8 + rx] = y10;
-                    y_right[r1 * 8 + rx + 1] = y11;
+        }
+    } else {
+        for cr_off in 0..4 {
+            let r0 = cr_off << 1;
+            let r1 = r0 + 1;
+            let c_idx = (c_base + cr_off) << 3;
+            let y0_off = r0 << 3;
+            let y1_off = r1 << 3;
+            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
+            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
+            let off0 = (oy0 << SHIFT) * stride_px;
+            let off1 = (oy1 << SHIFT) * stride_px;
+            for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
+                for cc in 0..4 {
+                    let sc = (cc_base + cc) & 7;
+                    let raw0 = bx + (sc << 1);
+                    let sx0 = (if raw0 < last_ox { raw0 } else { last_ox }) << SHIFT;
+                    let sx1 = (if raw0 + 1 < last_ox {
+                        raw0 + 1
+                    } else {
+                        last_ox
+                    }) << SHIFT;
+                    let p00 = src.get(off0 + sx0).copied().unwrap_or(0);
+                    let p01 = src.get(off0 + sx1).copied().unwrap_or(0);
+                    let p10 = src.get(off1 + sx0).copied().unwrap_or(0);
+                    let p11 = src.get(off1 + sx1).copied().unwrap_or(0);
+                    let (y00, y01, y10, y11, cb_v, cr_v) =
+                        rgb565_quad_to_y_cb_cr(p00, p01, p10, p11);
+                    let lx = cc << 1;
+                    y_dst[y0_off + lx] = y00;
+                    y_dst[y0_off + lx + 1] = y01;
+                    y_dst[y1_off + lx] = y10;
+                    y_dst[y1_off + lx + 1] = y11;
+                    let ci = (c_idx + sc) & 63;
+                    cb[ci] = cb_v;
+                    cr[ci] = cr_v;
                 }
-
-                let (cb_v, cr_v) = chroma_shifted(
-                    r00 + r01 + r10 + r11,
-                    g00 + g01 + g10 + g11,
-                    b00 + b01 + b10 + b11,
-                );
-                cb[c_idx + cc] = cb_v;
-                cr[c_idx + cc] = cr_v;
             }
         }
     }
@@ -2037,10 +2143,13 @@ pub fn rgb565_jpeg_encode_mcu_rows_band_decimated(
 /// Reads one `UYVY` pixel `(sx, sy)` as `(Y, U, V)`.
 #[inline(always)]
 fn sample_uyvy_1x(src: &[u8], row_off: usize, sx: usize) -> (u32, u32, u32) {
-    let mp = row_off + (sx >> 1) * 4;
-    let u = u32::from(src[mp]);
-    let y = u32::from(src[mp + 1 + ((sx & 1) << 1)]);
-    let v = u32::from(src[mp + 2]);
+    let mp = row_off + ((sx >> 1) << 2);
+    let Some(quad) = src.get(mp..mp + 4) else {
+        return (0, 128, 128);
+    };
+    let u = u32::from(quad[0]);
+    let y = u32::from(quad[1 + ((sx & 1) << 1)]);
+    let v = u32::from(quad[2]);
     (y, u, v)
 }
 
@@ -2060,69 +2169,103 @@ fn load_uyvy_1x_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    for cr_off in 0..4 {
-        let r0 = cr_off * 2;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) * 8;
-        if interior {
-            let a_off = (by + r0) * stride_bytes + bx * 2;
-            let b_off = (by + r1) * stride_bytes + bx * 2;
-            let row0 = src[a_off..a_off + 32].as_chunks::<4>().0;
-            let row1 = src[b_off..b_off + 32].as_chunks::<4>().0;
-            for cc in 0..8 {
+    const UV_MASK: u32 = 0x00FF_00FF;
+    let c_base = c_row_base & 4;
+    if interior {
+        let mut a_off = by * stride_bytes + (bx << 1);
+        let row_step2 = stride_bytes << 1;
+        let cb_half = if c_base == 0 {
+            &mut cb[..32]
+        } else {
+            &mut cb[32..]
+        };
+        let cr_half = if c_base == 0 {
+            &mut cr[..32]
+        } else {
+            &mut cr[32..]
+        };
+        for ((yl, yr), (cb_row, cr_row)) in y_left
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
+            .zip(
+                cb_half
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
+            )
+        {
+            let Some(s0) = src.get(a_off..a_off + 32) else {
+                return;
+            };
+            let Some(s1) = src.get(a_off + stride_bytes..a_off + stride_bytes + 32) else {
+                return;
+            };
+            a_off += row_step2;
+            let (Some(row0), Some(row1)) = (
+                s0.as_chunks::<4>().0.first_chunk::<8>(),
+                s1.as_chunks::<4>().0.first_chunk::<8>(),
+            ) else {
+                return;
+            };
+            for cc in 0..4 {
                 let w0 = u32::from_le_bytes(row0[cc]);
                 let w1 = u32::from_le_bytes(row1[cc]);
-                let u0 = w0 & 0xFF;
-                let y00 = ((w0 >> 8) & 0xFF) as i32 - 128;
-                let v0 = (w0 >> 16) & 0xFF;
-                let y01 = (w0 >> 24) as i32 - 128;
-                let u1 = w1 & 0xFF;
-                let y10 = ((w1 >> 8) & 0xFF) as i32 - 128;
-                let v1 = (w1 >> 16) & 0xFF;
-                let y11 = (w1 >> 24) as i32 - 128;
-
-                if cc < 4 {
-                    let lx = cc * 2;
-                    y_left[r0 * 8 + lx] = y00;
-                    y_left[r0 * 8 + lx + 1] = y01;
-                    y_left[r1 * 8 + lx] = y10;
-                    y_left[r1 * 8 + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) * 2;
-                    y_right[r0 * 8 + rx] = y00;
-                    y_right[r0 * 8 + rx + 1] = y01;
-                    y_right[r1 * 8 + rx] = y10;
-                    y_right[r1 * 8 + rx + 1] = y11;
-                }
-                cb[c_idx + cc] = (((u0 + u1 + 1) >> 1) as i32) - 128;
-                cr[c_idx + cc] = (((v0 + v1 + 1) >> 1) as i32) - 128;
+                let lx = cc << 1;
+                yl[lx] = (((w0 >> 8) & 0xFF) as i32) - 128;
+                yl[lx + 1] = ((w0 >> 24) as i32) - 128;
+                yl[8 + lx] = (((w1 >> 8) & 0xFF) as i32) - 128;
+                yl[8 + lx + 1] = ((w1 >> 24) as i32) - 128;
+                let uv = (w0 & UV_MASK) + (w1 & UV_MASK) + 0x0001_0001;
+                cb_row[cc] = (((uv >> 1) & 0xFF) as i32) - 128;
+                cr_row[cc] = (((uv >> 17) & 0xFF) as i32) - 128;
             }
-        } else {
-            let row0 = (by + r0).min(last_y) * stride_bytes;
-            let row1 = (by + r1).min(last_y) * stride_bytes;
-            for cc in 0..8 {
-                let sx0 = (bx + cc * 2).min(last_x);
-                let sx1 = (bx + cc * 2 + 1).min(last_x);
-                let (y00, u00, v00) = sample_uyvy_1x(src, row0, sx0);
-                let (y01, u01, v01) = sample_uyvy_1x(src, row0, sx1);
-                let (y10, u10, v10) = sample_uyvy_1x(src, row1, sx0);
-                let (y11, u11, v11) = sample_uyvy_1x(src, row1, sx1);
-
-                if cc < 4 {
-                    let lx = cc * 2;
-                    y_left[r0 * 8 + lx] = (y00 as i32) - 128;
-                    y_left[r0 * 8 + lx + 1] = (y01 as i32) - 128;
-                    y_left[r1 * 8 + lx] = (y10 as i32) - 128;
-                    y_left[r1 * 8 + lx + 1] = (y11 as i32) - 128;
-                } else {
-                    let rx = (cc - 4) * 2;
-                    y_right[r0 * 8 + rx] = (y00 as i32) - 128;
-                    y_right[r0 * 8 + rx + 1] = (y01 as i32) - 128;
-                    y_right[r1 * 8 + rx] = (y10 as i32) - 128;
-                    y_right[r1 * 8 + rx + 1] = (y11 as i32) - 128;
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                let w0 = u32::from_le_bytes(row0[sc]);
+                let w1 = u32::from_le_bytes(row1[sc]);
+                let lx = cc << 1;
+                yr[lx] = (((w0 >> 8) & 0xFF) as i32) - 128;
+                yr[lx + 1] = ((w0 >> 24) as i32) - 128;
+                yr[8 + lx] = (((w1 >> 8) & 0xFF) as i32) - 128;
+                yr[8 + lx + 1] = ((w1 >> 24) as i32) - 128;
+                let uv = (w0 & UV_MASK) + (w1 & UV_MASK) + 0x0001_0001;
+                cb_row[sc] = (((uv >> 1) & 0xFF) as i32) - 128;
+                cr_row[sc] = (((uv >> 17) & 0xFF) as i32) - 128;
+            }
+        }
+    } else {
+        for cr_off in 0..4 {
+            let r0 = cr_off << 1;
+            let r1 = r0 + 1;
+            let c_idx = (c_base + cr_off) << 3;
+            let y0_off = r0 << 3;
+            let y1_off = r1 << 3;
+            let sy0 = if by + r0 < last_y { by + r0 } else { last_y };
+            let sy1 = if by + r1 < last_y { by + r1 } else { last_y };
+            let row0 = sy0 * stride_bytes;
+            let row1 = sy1 * stride_bytes;
+            for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
+                for cc in 0..4 {
+                    let sc = (cc_base + cc) & 7;
+                    let raw0 = bx + (sc << 1);
+                    let sx0 = if raw0 < last_x { raw0 } else { last_x };
+                    let sx1 = if raw0 + 1 < last_x { raw0 + 1 } else { last_x };
+                    let (y00, u00, v00) = sample_uyvy_1x(src, row0, sx0);
+                    let (y01, u01, v01) = sample_uyvy_1x(src, row0, sx1);
+                    let (y10, u10, v10) = sample_uyvy_1x(src, row1, sx0);
+                    let (y11, u11, v11) = sample_uyvy_1x(src, row1, sx1);
+                    let lx = cc << 1;
+                    y_dst[y0_off + lx] = (y00 as i32) - 128;
+                    y_dst[y0_off + lx + 1] = (y01 as i32) - 128;
+                    y_dst[y1_off + lx] = (y10 as i32) - 128;
+                    y_dst[y1_off + lx + 1] = (y11 as i32) - 128;
+                    let ci = (c_idx + sc) & 63;
+                    cb[ci] = (((u00 + u01 + u10 + u11 + 2) >> 2) as i32) - 128;
+                    cr[ci] = (((v00 + v01 + v10 + v11 + 2) >> 2) as i32) - 128;
                 }
-                cb[c_idx + cc] = (((u00 + u01 + u10 + u11 + 2) >> 2) as i32) - 128;
-                cr[c_idx + cc] = (((v00 + v01 + v10 + v11 + 2) >> 2) as i32) - 128;
             }
         }
     }
@@ -2139,30 +2282,13 @@ fn sample_uyvy_decim(
     decimation: usize,
 ) -> (i32, u32, u32) {
     if decimation == 2 {
-        let r0 = (oy * 2) * stride_bytes + ox * 4;
-        let r1 = r0 + stride_bytes;
-        let u_sum = u32::from(src[r0]) + u32::from(src[r1]);
-        let v_sum = u32::from(src[r0 + 2]) + u32::from(src[r1 + 2]);
-        let y_sum = u32::from(src[r0 + 1])
-            + u32::from(src[r0 + 3])
-            + u32::from(src[r1 + 1])
-            + u32::from(src[r1 + 3]);
-        ((((y_sum + 2) >> 2) as i32) - 128, u_sum, v_sum)
+        let r0 = (oy << 1) * stride_bytes + (ox << 2);
+        let (y, uv) = box2x2_uyvy_swar(src, r0, stride_bytes);
+        (y, uv & 0xFFFF, uv >> 16)
     } else {
-        let mut r = (oy * 4) * stride_bytes + ox * 8;
-        let mut y_sum = 0u32;
-        let mut u_sum = 0u32;
-        let mut v_sum = 0u32;
-        for _ in 0..4 {
-            u_sum += u32::from(src[r]) + u32::from(src[r + 4]);
-            v_sum += u32::from(src[r + 2]) + u32::from(src[r + 6]);
-            y_sum += u32::from(src[r + 1])
-                + u32::from(src[r + 3])
-                + u32::from(src[r + 5])
-                + u32::from(src[r + 7]);
-            r += stride_bytes;
-        }
-        ((((y_sum + 8) >> 4) as i32) - 128, u_sum, v_sum)
+        let r0 = (oy << 2) * stride_bytes + (ox << 3);
+        let (y, uv) = box4x4_uyvy_swar(src, r0, stride_bytes);
+        (y, uv & 0xFFFF, uv >> 16)
     }
 }
 
@@ -2176,7 +2302,9 @@ fn box4x4_uyvy_swar(src: &[u8], base: usize, stride_bytes: usize) -> (i32, u32) 
     let mut uv_acc = 0u32;
     let mut off = base;
     for _ in 0..4 {
-        let s = &src[off..off + 8];
+        let Some(s) = src.get(off..off + 8) else {
+            break;
+        };
         let w0 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
         let w1 = u32::from_le_bytes([s[4], s[5], s[6], s[7]]);
         y_acc += ((w0 >> 8) & MASK) + ((w1 >> 8) & MASK);
@@ -2191,8 +2319,12 @@ fn box4x4_uyvy_swar(src: &[u8], base: usize, stride_bytes: usize) -> (i32, u32) 
 #[inline(always)]
 fn box2x2_uyvy_swar(src: &[u8], base: usize, stride_bytes: usize) -> (i32, u32) {
     const MASK: u32 = 0x00FF_00FF;
-    let s0 = &src[base..base + 4];
-    let s1 = &src[base + stride_bytes..base + stride_bytes + 4];
+    let (Some(s0), Some(s1)) = (
+        src.get(base..base + 4),
+        src.get(base + stride_bytes..base + stride_bytes + 4),
+    ) else {
+        return (-128, 0);
+    };
     let w0 = u32::from_le_bytes([s0[0], s0[1], s0[2], s0[3]]);
     let w1 = u32::from_le_bytes([s1[0], s1[1], s1[2], s1[3]]);
     let y_acc = ((w0 >> 8) & MASK) + ((w1 >> 8) & MASK);
@@ -2802,6 +2934,597 @@ fn scratch_block_i32(seed: usize) -> [i32; 64] {
 
 /// Loads one 8-row half of a 16x16 4:2:0 MCU from aligned-`u32` little-endian `RGB565` at exact
 /// `8:1` center-sampled coordinates `(ox * 8 + 4, oy * 8 + 4)`.
+/// Cold edge-clamped fallback for aligned-`u32` `RGB565-LE` center-sampled MCU loading.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn load_rgb565_le_u32_mcu_half_edge<const SHIFT: u32>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_row_base: usize,
+) {
+    let center = 1usize << (SHIFT - 1);
+    let c_base = c_row_base & 4;
+    for cr_off in 0..4 {
+        let r0 = cr_off << 1;
+        let r1 = r0 + 1;
+        let c_idx = (c_base + cr_off) << 3;
+        let y0_off = r0 << 3;
+        let y1_off = r1 << 3;
+        let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
+        let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
+        let off0 = ((oy0 << SHIFT) + center) * src_stride_u32;
+        let off1 = ((oy1 << SHIFT) + center) * src_stride_u32;
+        for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
+            for cc in 0..4 {
+                let sc = cc_base + cc;
+                let raw0 = bx + (sc << 1);
+                let raw1 = raw0 + 1;
+                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
+                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
+                let (wx0, wx1) = if SHIFT == 1 {
+                    (ox0, ox1)
+                } else {
+                    let add = 1usize << (SHIFT - 2);
+                    ((ox0 << (SHIFT - 1)) + add, (ox1 << (SHIFT - 1)) + add)
+                };
+                let w00 = src_u32.get(off0 + wx0).copied().unwrap_or(0);
+                let w01 = src_u32.get(off0 + wx1).copied().unwrap_or(0);
+                let w10 = src_u32.get(off1 + wx0).copied().unwrap_or(0);
+                let w11 = src_u32.get(off1 + wx1).copied().unwrap_or(0);
+                let (p00, p01, p10, p11) = if SHIFT == 1 {
+                    (
+                        (w00 >> 16) as u16,
+                        (w01 >> 16) as u16,
+                        (w10 >> 16) as u16,
+                        (w11 >> 16) as u16,
+                    )
+                } else {
+                    (
+                        (w00 & 0xFFFF) as u16,
+                        (w01 & 0xFFFF) as u16,
+                        (w10 & 0xFFFF) as u16,
+                        (w11 & 0xFFFF) as u16,
+                    )
+                };
+                let (y00, y01, y10, y11, cb_v, cr_v) = rgb565_quad_to_y_cb_cr(p00, p01, p10, p11);
+                let lx = cc << 1;
+                y_dst[y0_off + lx] = y00;
+                y_dst[y0_off + lx + 1] = y01;
+                y_dst[y1_off + lx] = y10;
+                y_dst[y1_off + lx + 1] = y11;
+                let ci = (c_idx + sc) & 63;
+                cb[ci] = cb_v;
+                cr[ci] = cr_v;
+            }
+        }
+    }
+}
+
+/// Shared zero-panic interior/edge aligned-`u32` `RGB565-LE` center-sampled MCU half loader
+/// (`SHIFT = 1` -> `2x`, `SHIFT = 2` -> `4x`, `SHIFT = 3` -> `8x`) using `RGB565_Y_{R,G,B}` LUTs.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn load_rgb565_le_u32_mcu_half_impl<const SHIFT: u32>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    interior: bool,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_row_base: usize,
+) {
+    if !interior {
+        load_rgb565_le_u32_mcu_half_edge::<SHIFT>(
+            src_u32,
+            src_stride_u32,
+            last_ox,
+            last_oy,
+            bx,
+            by,
+            y_left,
+            y_right,
+            cb,
+            cr,
+            c_row_base,
+        );
+        return;
+    }
+    let center = 1usize << (SHIFT - 1);
+    let c_base = c_row_base & 4;
+    let row_step = src_stride_u32 << SHIFT;
+    let row_step2 = row_step << 1;
+    let bx_w = bx << (SHIFT - 1);
+    let mut off0 = ((by << SHIFT) + center) * src_stride_u32 + bx_w;
+    let cb_half = if c_base == 0 {
+        &mut cb[..32]
+    } else {
+        &mut cb[32..]
+    };
+    let cr_half = if c_base == 0 {
+        &mut cr[..32]
+    } else {
+        &mut cr[32..]
+    };
+    let span = 8usize << SHIFT;
+    for ((yl, yr), (cb_row, cr_row)) in y_left
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
+        .zip(
+            cb_half
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
+        )
+    {
+        let base0 = off0;
+        let base1 = off0 + row_step;
+        off0 += row_step2;
+
+        let (Some(s0), Some(s1)) = (
+            src_u32.get(base0..base0 + span),
+            src_u32.get(base1..base1 + span),
+        ) else {
+            return;
+        };
+
+        if SHIFT == 1 {
+            let (Some(r0), Some(r1)) = (
+                s0.as_chunks::<2>().0.first_chunk::<8>(),
+                s1.as_chunks::<2>().0.first_chunk::<8>(),
+            ) else {
+                return;
+            };
+            for cc in 0..4 {
+                let (y00, y01, y10, y11, cb_v, cr_v) = rgb565_quad_to_y_cb_cr(
+                    (r0[cc][0] >> 16) as u16,
+                    (r0[cc][1] >> 16) as u16,
+                    (r1[cc][0] >> 16) as u16,
+                    (r1[cc][1] >> 16) as u16,
+                );
+                let lx = cc << 1;
+                yl[lx] = y00;
+                yl[lx + 1] = y01;
+                yl[8 + lx] = y10;
+                yl[8 + lx + 1] = y11;
+                cb_row[cc] = cb_v;
+                cr_row[cc] = cr_v;
+            }
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                let (y00, y01, y10, y11, cb_v, cr_v) = rgb565_quad_to_y_cb_cr(
+                    (r0[sc][0] >> 16) as u16,
+                    (r0[sc][1] >> 16) as u16,
+                    (r1[sc][0] >> 16) as u16,
+                    (r1[sc][1] >> 16) as u16,
+                );
+                let lx = cc << 1;
+                yr[lx] = y00;
+                yr[lx + 1] = y01;
+                yr[8 + lx] = y10;
+                yr[8 + lx + 1] = y11;
+                cb_row[sc] = cb_v;
+                cr_row[sc] = cr_v;
+            }
+        } else if SHIFT == 2 {
+            let (Some(r0), Some(r1)) = (
+                s0.as_chunks::<4>().0.first_chunk::<8>(),
+                s1.as_chunks::<4>().0.first_chunk::<8>(),
+            ) else {
+                return;
+            };
+            for cc in 0..4 {
+                let (y00, y01, y10, y11, cb_v, cr_v) = rgb565_quad_to_y_cb_cr(
+                    (r0[cc][1] & 0xFFFF) as u16,
+                    (r0[cc][3] & 0xFFFF) as u16,
+                    (r1[cc][1] & 0xFFFF) as u16,
+                    (r1[cc][3] & 0xFFFF) as u16,
+                );
+                let lx = cc << 1;
+                yl[lx] = y00;
+                yl[lx + 1] = y01;
+                yl[8 + lx] = y10;
+                yl[8 + lx + 1] = y11;
+                cb_row[cc] = cb_v;
+                cr_row[cc] = cr_v;
+            }
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                let (y00, y01, y10, y11, cb_v, cr_v) = rgb565_quad_to_y_cb_cr(
+                    (r0[sc][1] & 0xFFFF) as u16,
+                    (r0[sc][3] & 0xFFFF) as u16,
+                    (r1[sc][1] & 0xFFFF) as u16,
+                    (r1[sc][3] & 0xFFFF) as u16,
+                );
+                let lx = cc << 1;
+                yr[lx] = y00;
+                yr[lx + 1] = y01;
+                yr[8 + lx] = y10;
+                yr[8 + lx + 1] = y11;
+                cb_row[sc] = cb_v;
+                cr_row[sc] = cr_v;
+            }
+        } else {
+            let (Some(r0), Some(r1)) = (
+                s0.as_chunks::<8>().0.first_chunk::<8>(),
+                s1.as_chunks::<8>().0.first_chunk::<8>(),
+            ) else {
+                return;
+            };
+            for cc in 0..4 {
+                let (y00, y01, y10, y11, cb_v, cr_v) = rgb565_quad_to_y_cb_cr(
+                    (r0[cc][2] & 0xFFFF) as u16,
+                    (r0[cc][6] & 0xFFFF) as u16,
+                    (r1[cc][2] & 0xFFFF) as u16,
+                    (r1[cc][6] & 0xFFFF) as u16,
+                );
+                let lx = cc << 1;
+                yl[lx] = y00;
+                yl[lx + 1] = y01;
+                yl[8 + lx] = y10;
+                yl[8 + lx + 1] = y11;
+                cb_row[cc] = cb_v;
+                cr_row[cc] = cr_v;
+            }
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                let (y00, y01, y10, y11, cb_v, cr_v) = rgb565_quad_to_y_cb_cr(
+                    (r0[sc][2] & 0xFFFF) as u16,
+                    (r0[sc][6] & 0xFFFF) as u16,
+                    (r1[sc][2] & 0xFFFF) as u16,
+                    (r1[sc][6] & 0xFFFF) as u16,
+                );
+                let lx = cc << 1;
+                yr[lx] = y00;
+                yr[lx + 1] = y01;
+                yr[8 + lx] = y10;
+                yr[8 + lx + 1] = y11;
+                cb_row[sc] = cb_v;
+                cr_row[sc] = cr_v;
+            }
+        }
+    }
+}
+
+/// Cold edge-clamped fallback for aligned-`u32` `UYVY`/`YUYV` center-sampled MCU loading.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn load_yuv422_u32_mcu_half_edge<const SHIFT: u32, const YUYV: bool>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_row_base: usize,
+) {
+    const UV_MASK: u32 = 0x00FF_00FF;
+    let center = 1usize << (SHIFT - 1);
+    let c_base = c_row_base & 4;
+    for cr_off in 0..4 {
+        let r0 = cr_off << 1;
+        let r1 = r0 + 1;
+        let c_idx = (c_base + cr_off) << 3;
+        let y0_off = r0 << 3;
+        let y1_off = r1 << 3;
+        let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
+        let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
+        let off0 = ((oy0 << SHIFT) + center) * src_stride_u32;
+        let off1 = ((oy1 << SHIFT) + center) * src_stride_u32;
+        for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
+            for cc in 0..4 {
+                let sc = cc_base + cc;
+                let raw0 = bx + (sc << 1);
+                let raw1 = raw0 + 1;
+                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
+                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
+                let (wx0, wx1) = if SHIFT == 1 {
+                    (ox0, ox1)
+                } else {
+                    let add = 1usize << (SHIFT - 2);
+                    ((ox0 << (SHIFT - 1)) + add, (ox1 << (SHIFT - 1)) + add)
+                };
+                let w00 = src_u32.get(off0 + wx0).copied().unwrap_or(0);
+                let w01 = src_u32.get(off0 + wx1).copied().unwrap_or(0);
+                let w10 = src_u32.get(off1 + wx0).copied().unwrap_or(0);
+                let w11 = src_u32.get(off1 + wx1).copied().unwrap_or(0);
+                let (y00, y01, y10, y11) = if SHIFT == 1 {
+                    (
+                        ((w00 >> 24) as i32) - 128,
+                        ((w01 >> 24) as i32) - 128,
+                        ((w10 >> 24) as i32) - 128,
+                        ((w11 >> 24) as i32) - 128,
+                    )
+                } else if YUYV {
+                    (
+                        ((w00 & 0xFF) as i32) - 128,
+                        ((w01 & 0xFF) as i32) - 128,
+                        ((w10 & 0xFF) as i32) - 128,
+                        ((w11 & 0xFF) as i32) - 128,
+                    )
+                } else {
+                    (
+                        (((w00 >> 8) & 0xFF) as i32) - 128,
+                        (((w01 >> 8) & 0xFF) as i32) - 128,
+                        (((w10 >> 8) & 0xFF) as i32) - 128,
+                        (((w11 >> 8) & 0xFF) as i32) - 128,
+                    )
+                };
+                let uv = if YUYV {
+                    ((w00 >> 8) & UV_MASK)
+                        + ((w01 >> 8) & UV_MASK)
+                        + ((w10 >> 8) & UV_MASK)
+                        + ((w11 >> 8) & UV_MASK)
+                        + 0x0002_0002
+                } else {
+                    (w00 & UV_MASK)
+                        + (w01 & UV_MASK)
+                        + (w10 & UV_MASK)
+                        + (w11 & UV_MASK)
+                        + 0x0002_0002
+                };
+                let lx = cc << 1;
+                y_dst[y0_off + lx] = y00;
+                y_dst[y0_off + lx + 1] = y01;
+                y_dst[y1_off + lx] = y10;
+                y_dst[y1_off + lx + 1] = y11;
+                let ci = (c_idx + sc) & 63;
+                cb[ci] = (((uv >> 2) & 0xFF) as i32) - 128;
+                cr[ci] = (((uv >> 18) & 0xFF) as i32) - 128;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn yuv422_u32_quad_store<const SHIFT: u32, const YUYV: bool>(
+    w00: u32,
+    w01: u32,
+    w10: u32,
+    w11: u32,
+    y_pair: &mut [i32; 16],
+    cc: usize,
+    cb_slot: &mut i32,
+    cr_slot: &mut i32,
+) {
+    const UV_MASK: u32 = 0x00FF_00FF;
+    let (y00, y01, y10, y11) = if SHIFT == 1 {
+        (
+            ((w00 >> 24) as i32) - 128,
+            ((w01 >> 24) as i32) - 128,
+            ((w10 >> 24) as i32) - 128,
+            ((w11 >> 24) as i32) - 128,
+        )
+    } else if YUYV {
+        (
+            ((w00 & 0xFF) as i32) - 128,
+            ((w01 & 0xFF) as i32) - 128,
+            ((w10 & 0xFF) as i32) - 128,
+            ((w11 & 0xFF) as i32) - 128,
+        )
+    } else {
+        (
+            (((w00 >> 8) & 0xFF) as i32) - 128,
+            (((w01 >> 8) & 0xFF) as i32) - 128,
+            (((w10 >> 8) & 0xFF) as i32) - 128,
+            (((w11 >> 8) & 0xFF) as i32) - 128,
+        )
+    };
+    let uv = if YUYV {
+        ((w00 >> 8) & UV_MASK)
+            + ((w01 >> 8) & UV_MASK)
+            + ((w10 >> 8) & UV_MASK)
+            + ((w11 >> 8) & UV_MASK)
+            + 0x0002_0002
+    } else {
+        (w00 & UV_MASK) + (w01 & UV_MASK) + (w10 & UV_MASK) + (w11 & UV_MASK) + 0x0002_0002
+    };
+    let lx = (cc & 3) << 1;
+    y_pair[lx] = y00;
+    y_pair[lx + 1] = y01;
+    y_pair[8 + lx] = y10;
+    y_pair[8 + lx + 1] = y11;
+    *cb_slot = (((uv >> 2) & 0xFF) as i32) - 128;
+    *cr_slot = (((uv >> 18) & 0xFF) as i32) - 128;
+}
+
+/// Shared zero-panic interior/edge aligned-`u32` `UYVY`/`YUYV` center-sampled MCU half loader
+/// (`SHIFT = 1` -> `2x`, `SHIFT = 2` -> `4x`, `SHIFT = 3` -> `8x`, `YUYV = false/true`).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn load_yuv422_u32_mcu_half_impl<const SHIFT: u32, const YUYV: bool>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    interior: bool,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_row_base: usize,
+) {
+    if !interior {
+        load_yuv422_u32_mcu_half_edge::<SHIFT, YUYV>(
+            src_u32,
+            src_stride_u32,
+            last_ox,
+            last_oy,
+            bx,
+            by,
+            y_left,
+            y_right,
+            cb,
+            cr,
+            c_row_base,
+        );
+        return;
+    }
+    let center = 1usize << (SHIFT - 1);
+    let c_base = c_row_base & 4;
+    let row_step = src_stride_u32 << SHIFT;
+    let row_step2 = row_step << 1;
+    let bx_w = bx << (SHIFT - 1);
+    let mut off0 = ((by << SHIFT) + center) * src_stride_u32 + bx_w;
+    let cb_half = if c_base == 0 {
+        &mut cb[..32]
+    } else {
+        &mut cb[32..]
+    };
+    let cr_half = if c_base == 0 {
+        &mut cr[..32]
+    } else {
+        &mut cr[32..]
+    };
+    let span = 8usize << SHIFT;
+    for ((yl, yr), (cb_row, cr_row)) in y_left
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
+        .zip(
+            cb_half
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
+        )
+    {
+        let base0 = off0;
+        let base1 = off0 + row_step;
+        off0 += row_step2;
+
+        let (Some(s0), Some(s1)) = (
+            src_u32.get(base0..base0 + span),
+            src_u32.get(base1..base1 + span),
+        ) else {
+            return;
+        };
+
+        if SHIFT == 1 {
+            let (Some(r0), Some(r1)) = (
+                s0.as_chunks::<2>().0.first_chunk::<8>(),
+                s1.as_chunks::<2>().0.first_chunk::<8>(),
+            ) else {
+                return;
+            };
+            for cc in 0..4 {
+                yuv422_u32_quad_store::<SHIFT, YUYV>(
+                    r0[cc][0],
+                    r0[cc][1],
+                    r1[cc][0],
+                    r1[cc][1],
+                    yl,
+                    cc,
+                    &mut cb_row[cc],
+                    &mut cr_row[cc],
+                );
+            }
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                yuv422_u32_quad_store::<SHIFT, YUYV>(
+                    r0[sc][0],
+                    r0[sc][1],
+                    r1[sc][0],
+                    r1[sc][1],
+                    yr,
+                    cc,
+                    &mut cb_row[sc],
+                    &mut cr_row[sc],
+                );
+            }
+        } else if SHIFT == 2 {
+            let (Some(r0), Some(r1)) = (
+                s0.as_chunks::<4>().0.first_chunk::<8>(),
+                s1.as_chunks::<4>().0.first_chunk::<8>(),
+            ) else {
+                return;
+            };
+            for cc in 0..4 {
+                yuv422_u32_quad_store::<SHIFT, YUYV>(
+                    r0[cc][1],
+                    r0[cc][3],
+                    r1[cc][1],
+                    r1[cc][3],
+                    yl,
+                    cc,
+                    &mut cb_row[cc],
+                    &mut cr_row[cc],
+                );
+            }
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                yuv422_u32_quad_store::<SHIFT, YUYV>(
+                    r0[sc][1],
+                    r0[sc][3],
+                    r1[sc][1],
+                    r1[sc][3],
+                    yr,
+                    cc,
+                    &mut cb_row[sc],
+                    &mut cr_row[sc],
+                );
+            }
+        } else {
+            let (Some(r0), Some(r1)) = (
+                s0.as_chunks::<8>().0.first_chunk::<8>(),
+                s1.as_chunks::<8>().0.first_chunk::<8>(),
+            ) else {
+                return;
+            };
+            for cc in 0..4 {
+                yuv422_u32_quad_store::<SHIFT, YUYV>(
+                    r0[cc][2],
+                    r0[cc][6],
+                    r1[cc][2],
+                    r1[cc][6],
+                    yl,
+                    cc,
+                    &mut cb_row[cc],
+                    &mut cr_row[cc],
+                );
+            }
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                yuv422_u32_quad_store::<SHIFT, YUYV>(
+                    r0[sc][2],
+                    r0[sc][6],
+                    r1[sc][2],
+                    r1[sc][6],
+                    yr,
+                    cc,
+                    &mut cb_row[sc],
+                    &mut cr_row[sc],
+                );
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn load_rgb565_le_8x_mcu_half(
@@ -2818,95 +3541,20 @@ fn load_rgb565_le_8x_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    for cr_off in 0..4 {
-        let r0 = cr_off << 1;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) << 3;
-        if interior {
-            let off0 = (((by + r0) << 3) + 4) * src_stride_u32 + (bx << 2);
-            let off1 = (((by + r1) << 3) + 4) * src_stride_u32 + (bx << 2);
-            let row0 = src_u32[off0..off0 + 64].as_chunks::<8>().0;
-            let row1 = src_u32[off1..off1 + 64].as_chunks::<8>().0;
-            for cc in 0..8 {
-                let (r00, g00, b00) = unpack_rgb565_le((row0[cc][2] & 0xFFFF) as u16);
-                let (r01, g01, b01) = unpack_rgb565_le((row0[cc][6] & 0xFFFF) as u16);
-                let (r10, g10, b10) = unpack_rgb565_le((row1[cc][2] & 0xFFFF) as u16);
-                let (r11, g11, b11) = unpack_rgb565_le((row1[cc][6] & 0xFFFF) as u16);
-
-                let y00 = luma_shifted(r00, g00, b00);
-                let y01 = luma_shifted(r01, g01, b01);
-                let y10 = luma_shifted(r10, g10, b10);
-                let y11 = luma_shifted(r11, g11, b11);
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let (cb_v, cr_v) = chroma_shifted(
-                    r00 + r01 + r10 + r11,
-                    g00 + g01 + g10 + g11,
-                    b00 + b01 + b10 + b11,
-                );
-                cb[c_idx + cc] = cb_v;
-                cr[c_idx + cc] = cr_v;
-            }
-        } else {
-            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
-            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
-            let off0 = ((oy0 << 3) + 4) * src_stride_u32;
-            let off1 = ((oy1 << 3) + 4) * src_stride_u32;
-            for cc in 0..8 {
-                let raw0 = bx + (cc << 1);
-                let raw1 = raw0 + 1;
-                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
-                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
-                let wx0 = (ox0 << 2) + 2;
-                let wx1 = (ox1 << 2) + 2;
-
-                let (r00, g00, b00) = unpack_rgb565_le((src_u32[off0 + wx0] & 0xFFFF) as u16);
-                let (r01, g01, b01) = unpack_rgb565_le((src_u32[off0 + wx1] & 0xFFFF) as u16);
-                let (r10, g10, b10) = unpack_rgb565_le((src_u32[off1 + wx0] & 0xFFFF) as u16);
-                let (r11, g11, b11) = unpack_rgb565_le((src_u32[off1 + wx1] & 0xFFFF) as u16);
-
-                let y00 = luma_shifted(r00, g00, b00);
-                let y01 = luma_shifted(r01, g01, b01);
-                let y10 = luma_shifted(r10, g10, b10);
-                let y11 = luma_shifted(r11, g11, b11);
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let (cb_v, cr_v) = chroma_shifted(
-                    r00 + r01 + r10 + r11,
-                    g00 + g01 + g10 + g11,
-                    b00 + b01 + b10 + b11,
-                );
-                cb[c_idx + cc] = cb_v;
-                cr[c_idx + cc] = cr_v;
-            }
-        }
-    }
+    load_rgb565_le_u32_mcu_half_impl::<3>(
+        src_u32,
+        src_stride_u32,
+        last_ox,
+        last_oy,
+        bx,
+        by,
+        interior,
+        y_left,
+        y_right,
+        cb,
+        cr,
+        c_row_base,
+    );
 }
 
 /// Encodes exact `8:1` center-sampled aligned-`u32` little-endian `RGB565` 4:2:0 baseline JPEG
@@ -3067,96 +3715,20 @@ fn load_uyvy_8x_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    const UV_MASK: u32 = 0x00FF_00FF;
-    for cr_off in 0..4 {
-        let r0 = cr_off << 1;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) << 3;
-        if interior {
-            let off0 = (((by + r0) << 3) + 4) * src_stride_u32 + (bx << 2);
-            let off1 = (((by + r1) << 3) + 4) * src_stride_u32 + (bx << 2);
-            let row0 = src_u32[off0..off0 + 64].as_chunks::<8>().0;
-            let row1 = src_u32[off1..off1 + 64].as_chunks::<8>().0;
-            for cc in 0..8 {
-                let w00 = row0[cc][2];
-                let w01 = row0[cc][6];
-                let w10 = row1[cc][2];
-                let w11 = row1[cc][6];
-
-                let y00 = (((w00 >> 8) & 0xFF) as i32) - 128;
-                let y01 = (((w01 >> 8) & 0xFF) as i32) - 128;
-                let y10 = (((w10 >> 8) & 0xFF) as i32) - 128;
-                let y11 = (((w11 >> 8) & 0xFF) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = (w00 & UV_MASK)
-                    + (w01 & UV_MASK)
-                    + (w10 & UV_MASK)
-                    + (w11 & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        } else {
-            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
-            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
-            let off0 = ((oy0 << 3) + 4) * src_stride_u32;
-            let off1 = ((oy1 << 3) + 4) * src_stride_u32;
-            for cc in 0..8 {
-                let raw0 = bx + (cc << 1);
-                let raw1 = raw0 + 1;
-                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
-                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
-                let wx0 = (ox0 << 2) + 2;
-                let wx1 = (ox1 << 2) + 2;
-
-                let w00 = src_u32[off0 + wx0];
-                let w01 = src_u32[off0 + wx1];
-                let w10 = src_u32[off1 + wx0];
-                let w11 = src_u32[off1 + wx1];
-
-                let y00 = (((w00 >> 8) & 0xFF) as i32) - 128;
-                let y01 = (((w01 >> 8) & 0xFF) as i32) - 128;
-                let y10 = (((w10 >> 8) & 0xFF) as i32) - 128;
-                let y11 = (((w11 >> 8) & 0xFF) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = (w00 & UV_MASK)
-                    + (w01 & UV_MASK)
-                    + (w10 & UV_MASK)
-                    + (w11 & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        }
-    }
+    load_yuv422_u32_mcu_half_impl::<3, false>(
+        src_u32,
+        src_stride_u32,
+        last_ox,
+        last_oy,
+        bx,
+        by,
+        interior,
+        y_left,
+        y_right,
+        cb,
+        cr,
+        c_row_base,
+    );
 }
 
 /// Encodes exact `8:1` center-sampled aligned-`u32` `UYVY` (`[U0, Y0, V0, Y1]`) 4:2:0 baseline
@@ -3346,95 +3918,20 @@ fn load_rgb565_le_4x_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    for cr_off in 0..4 {
-        let r0 = cr_off << 1;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) << 3;
-        if interior {
-            let off0 = (((by + r0) << 2) + 2) * src_stride_u32 + (bx << 1);
-            let off1 = (((by + r1) << 2) + 2) * src_stride_u32 + (bx << 1);
-            let row0 = src_u32[off0..off0 + 32].as_chunks::<4>().0;
-            let row1 = src_u32[off1..off1 + 32].as_chunks::<4>().0;
-            for cc in 0..8 {
-                let (r00, g00, b00) = unpack_rgb565_le((row0[cc][1] & 0xFFFF) as u16);
-                let (r01, g01, b01) = unpack_rgb565_le((row0[cc][3] & 0xFFFF) as u16);
-                let (r10, g10, b10) = unpack_rgb565_le((row1[cc][1] & 0xFFFF) as u16);
-                let (r11, g11, b11) = unpack_rgb565_le((row1[cc][3] & 0xFFFF) as u16);
-
-                let y00 = luma_shifted(r00, g00, b00);
-                let y01 = luma_shifted(r01, g01, b01);
-                let y10 = luma_shifted(r10, g10, b10);
-                let y11 = luma_shifted(r11, g11, b11);
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let (cb_v, cr_v) = chroma_shifted(
-                    r00 + r01 + r10 + r11,
-                    g00 + g01 + g10 + g11,
-                    b00 + b01 + b10 + b11,
-                );
-                cb[c_idx + cc] = cb_v;
-                cr[c_idx + cc] = cr_v;
-            }
-        } else {
-            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
-            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
-            let off0 = ((oy0 << 2) + 2) * src_stride_u32;
-            let off1 = ((oy1 << 2) + 2) * src_stride_u32;
-            for cc in 0..8 {
-                let raw0 = bx + (cc << 1);
-                let raw1 = raw0 + 1;
-                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
-                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
-                let wx0 = (ox0 << 1) + 1;
-                let wx1 = (ox1 << 1) + 1;
-
-                let (r00, g00, b00) = unpack_rgb565_le((src_u32[off0 + wx0] & 0xFFFF) as u16);
-                let (r01, g01, b01) = unpack_rgb565_le((src_u32[off0 + wx1] & 0xFFFF) as u16);
-                let (r10, g10, b10) = unpack_rgb565_le((src_u32[off1 + wx0] & 0xFFFF) as u16);
-                let (r11, g11, b11) = unpack_rgb565_le((src_u32[off1 + wx1] & 0xFFFF) as u16);
-
-                let y00 = luma_shifted(r00, g00, b00);
-                let y01 = luma_shifted(r01, g01, b01);
-                let y10 = luma_shifted(r10, g10, b10);
-                let y11 = luma_shifted(r11, g11, b11);
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let (cb_v, cr_v) = chroma_shifted(
-                    r00 + r01 + r10 + r11,
-                    g00 + g01 + g10 + g11,
-                    b00 + b01 + b10 + b11,
-                );
-                cb[c_idx + cc] = cb_v;
-                cr[c_idx + cc] = cr_v;
-            }
-        }
-    }
+    load_rgb565_le_u32_mcu_half_impl::<2>(
+        src_u32,
+        src_stride_u32,
+        last_ox,
+        last_oy,
+        bx,
+        by,
+        interior,
+        y_left,
+        y_right,
+        cb,
+        cr,
+        c_row_base,
+    );
 }
 
 /// Encodes exact `4:1` center-sampled aligned-`u32` little-endian `RGB565` 4:2:0 baseline JPEG
@@ -3595,96 +4092,20 @@ fn load_uyvy_4x_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    const UV_MASK: u32 = 0x00FF_00FF;
-    for cr_off in 0..4 {
-        let r0 = cr_off << 1;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) << 3;
-        if interior {
-            let off0 = (((by + r0) << 2) + 2) * src_stride_u32 + (bx << 1);
-            let off1 = (((by + r1) << 2) + 2) * src_stride_u32 + (bx << 1);
-            let row0 = src_u32[off0..off0 + 32].as_chunks::<4>().0;
-            let row1 = src_u32[off1..off1 + 32].as_chunks::<4>().0;
-            for cc in 0..8 {
-                let w00 = row0[cc][1];
-                let w01 = row0[cc][3];
-                let w10 = row1[cc][1];
-                let w11 = row1[cc][3];
-
-                let y00 = (((w00 >> 8) & 0xFF) as i32) - 128;
-                let y01 = (((w01 >> 8) & 0xFF) as i32) - 128;
-                let y10 = (((w10 >> 8) & 0xFF) as i32) - 128;
-                let y11 = (((w11 >> 8) & 0xFF) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = (w00 & UV_MASK)
-                    + (w01 & UV_MASK)
-                    + (w10 & UV_MASK)
-                    + (w11 & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        } else {
-            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
-            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
-            let off0 = ((oy0 << 2) + 2) * src_stride_u32;
-            let off1 = ((oy1 << 2) + 2) * src_stride_u32;
-            for cc in 0..8 {
-                let raw0 = bx + (cc << 1);
-                let raw1 = raw0 + 1;
-                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
-                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
-                let wx0 = (ox0 << 1) + 1;
-                let wx1 = (ox1 << 1) + 1;
-
-                let w00 = src_u32[off0 + wx0];
-                let w01 = src_u32[off0 + wx1];
-                let w10 = src_u32[off1 + wx0];
-                let w11 = src_u32[off1 + wx1];
-
-                let y00 = (((w00 >> 8) & 0xFF) as i32) - 128;
-                let y01 = (((w01 >> 8) & 0xFF) as i32) - 128;
-                let y10 = (((w10 >> 8) & 0xFF) as i32) - 128;
-                let y11 = (((w11 >> 8) & 0xFF) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = (w00 & UV_MASK)
-                    + (w01 & UV_MASK)
-                    + (w10 & UV_MASK)
-                    + (w11 & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        }
-    }
+    load_yuv422_u32_mcu_half_impl::<2, false>(
+        src_u32,
+        src_stride_u32,
+        last_ox,
+        last_oy,
+        bx,
+        by,
+        interior,
+        y_left,
+        y_right,
+        cb,
+        cr,
+        c_row_base,
+    );
 }
 
 /// Encodes exact `4:1` center-sampled aligned-`u32` `UYVY` (`[U0, Y0, V0, Y1]`) 4:2:0 baseline
@@ -3874,93 +4295,20 @@ fn load_rgb565_le_2x_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    for cr_off in 0..4 {
-        let r0 = cr_off << 1;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) << 3;
-        if interior {
-            let off0 = (((by + r0) << 1) + 1) * src_stride_u32 + bx;
-            let off1 = (((by + r1) << 1) + 1) * src_stride_u32 + bx;
-            let row0 = src_u32[off0..off0 + 16].as_chunks::<2>().0;
-            let row1 = src_u32[off1..off1 + 16].as_chunks::<2>().0;
-            for cc in 0..8 {
-                let (r00, g00, b00) = unpack_rgb565_le((row0[cc][0] >> 16) as u16);
-                let (r01, g01, b01) = unpack_rgb565_le((row0[cc][1] >> 16) as u16);
-                let (r10, g10, b10) = unpack_rgb565_le((row1[cc][0] >> 16) as u16);
-                let (r11, g11, b11) = unpack_rgb565_le((row1[cc][1] >> 16) as u16);
-
-                let y00 = luma_shifted(r00, g00, b00);
-                let y01 = luma_shifted(r01, g01, b01);
-                let y10 = luma_shifted(r10, g10, b10);
-                let y11 = luma_shifted(r11, g11, b11);
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let (cb_v, cr_v) = chroma_shifted(
-                    r00 + r01 + r10 + r11,
-                    g00 + g01 + g10 + g11,
-                    b00 + b01 + b10 + b11,
-                );
-                cb[c_idx + cc] = cb_v;
-                cr[c_idx + cc] = cr_v;
-            }
-        } else {
-            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
-            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
-            let off0 = ((oy0 << 1) + 1) * src_stride_u32;
-            let off1 = ((oy1 << 1) + 1) * src_stride_u32;
-            for cc in 0..8 {
-                let raw0 = bx + (cc << 1);
-                let raw1 = raw0 + 1;
-                let wx0 = if raw0 < last_ox { raw0 } else { last_ox };
-                let wx1 = if raw1 < last_ox { raw1 } else { last_ox };
-
-                let (r00, g00, b00) = unpack_rgb565_le((src_u32[off0 + wx0] >> 16) as u16);
-                let (r01, g01, b01) = unpack_rgb565_le((src_u32[off0 + wx1] >> 16) as u16);
-                let (r10, g10, b10) = unpack_rgb565_le((src_u32[off1 + wx0] >> 16) as u16);
-                let (r11, g11, b11) = unpack_rgb565_le((src_u32[off1 + wx1] >> 16) as u16);
-
-                let y00 = luma_shifted(r00, g00, b00);
-                let y01 = luma_shifted(r01, g01, b01);
-                let y10 = luma_shifted(r10, g10, b10);
-                let y11 = luma_shifted(r11, g11, b11);
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let (cb_v, cr_v) = chroma_shifted(
-                    r00 + r01 + r10 + r11,
-                    g00 + g01 + g10 + g11,
-                    b00 + b01 + b10 + b11,
-                );
-                cb[c_idx + cc] = cb_v;
-                cr[c_idx + cc] = cr_v;
-            }
-        }
-    }
+    load_rgb565_le_u32_mcu_half_impl::<1>(
+        src_u32,
+        src_stride_u32,
+        last_ox,
+        last_oy,
+        bx,
+        by,
+        interior,
+        y_left,
+        y_right,
+        cb,
+        cr,
+        c_row_base,
+    );
 }
 
 /// Encodes exact `2:1` center-sampled aligned-`u32` little-endian `RGB565` 4:2:0 baseline JPEG
@@ -4121,94 +4469,20 @@ fn load_uyvy_2x_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    const UV_MASK: u32 = 0x00FF_00FF;
-    for cr_off in 0..4 {
-        let r0 = cr_off << 1;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) << 3;
-        if interior {
-            let off0 = (((by + r0) << 1) + 1) * src_stride_u32 + bx;
-            let off1 = (((by + r1) << 1) + 1) * src_stride_u32 + bx;
-            let row0 = src_u32[off0..off0 + 16].as_chunks::<2>().0;
-            let row1 = src_u32[off1..off1 + 16].as_chunks::<2>().0;
-            for cc in 0..8 {
-                let w00 = row0[cc][0];
-                let w01 = row0[cc][1];
-                let w10 = row1[cc][0];
-                let w11 = row1[cc][1];
-
-                let y00 = ((w00 >> 24) as i32) - 128;
-                let y01 = ((w01 >> 24) as i32) - 128;
-                let y10 = ((w10 >> 24) as i32) - 128;
-                let y11 = ((w11 >> 24) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = (w00 & UV_MASK)
-                    + (w01 & UV_MASK)
-                    + (w10 & UV_MASK)
-                    + (w11 & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        } else {
-            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
-            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
-            let off0 = ((oy0 << 1) + 1) * src_stride_u32;
-            let off1 = ((oy1 << 1) + 1) * src_stride_u32;
-            for cc in 0..8 {
-                let raw0 = bx + (cc << 1);
-                let raw1 = raw0 + 1;
-                let wx0 = if raw0 < last_ox { raw0 } else { last_ox };
-                let wx1 = if raw1 < last_ox { raw1 } else { last_ox };
-
-                let w00 = src_u32[off0 + wx0];
-                let w01 = src_u32[off0 + wx1];
-                let w10 = src_u32[off1 + wx0];
-                let w11 = src_u32[off1 + wx1];
-
-                let y00 = ((w00 >> 24) as i32) - 128;
-                let y01 = ((w01 >> 24) as i32) - 128;
-                let y10 = ((w10 >> 24) as i32) - 128;
-                let y11 = ((w11 >> 24) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = (w00 & UV_MASK)
-                    + (w01 & UV_MASK)
-                    + (w10 & UV_MASK)
-                    + (w11 & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        }
-    }
+    load_yuv422_u32_mcu_half_impl::<1, false>(
+        src_u32,
+        src_stride_u32,
+        last_ox,
+        last_oy,
+        bx,
+        by,
+        interior,
+        y_left,
+        y_right,
+        cb,
+        cr,
+        c_row_base,
+    );
 }
 
 /// Encodes exact `2:1` center-sampled aligned-`u32` `UYVY` (`[U0, Y0, V0, Y1]`) 4:2:0 baseline
@@ -4397,10 +4671,13 @@ fn load_r8_2x_mcu(
 ) {
     if interior {
         let bx_w = bx >> 1;
-        for r in 0..8 {
-            let off = (((by + r) << 1) + 1) * src_stride_u32 + bx_w;
-            let words = &src_u32[off..off + 4];
-            let dst = &mut y_block[(r << 3)..(r << 3) + 8];
+        let row_step = src_stride_u32 << 1;
+        let mut off = ((by << 1) + 1) * src_stride_u32 + bx_w;
+        for dst in y_block.as_chunks_mut::<8>().0 {
+            let Some(words) = src_u32.get(off..off + 4).and_then(|s| s.first_chunk::<4>()) else {
+                return;
+            };
+            off += row_step;
             let w0 = words[0];
             let w1 = words[1];
             let w2 = words[2];
@@ -4421,7 +4698,7 @@ fn load_r8_2x_mcu(
             let base = r << 3;
             for c in 0..8 {
                 let ox = if bx + c < last_ox { bx + c } else { last_ox };
-                let w = src_u32[off + (ox >> 1)];
+                let w = src_u32.get(off + (ox >> 1)).copied().unwrap_or(0);
                 let shift = 8 + ((ox & 1) << 4);
                 y_block[base + c] = (((w >> shift) & 0xFF) as i32) - 128;
             }
@@ -4548,10 +4825,13 @@ fn load_r8_4x_mcu(
     y_block: &mut [i32; 64],
 ) {
     if interior {
-        for r in 0..8 {
-            let off = (((by + r) << 2) + 2) * src_stride_u32 + bx;
-            let words = &src_u32[off..off + 8];
-            let dst = &mut y_block[(r << 3)..(r << 3) + 8];
+        let row_step = src_stride_u32 << 2;
+        let mut off = ((by << 2) + 2) * src_stride_u32 + bx;
+        for dst in y_block.as_chunks_mut::<8>().0 {
+            let Some(words) = src_u32.get(off..off + 8).and_then(|s| s.first_chunk::<8>()) else {
+                return;
+            };
+            off += row_step;
             dst[0] = (((words[0] >> 16) & 0xFF) as i32) - 128;
             dst[1] = (((words[1] >> 16) & 0xFF) as i32) - 128;
             dst[2] = (((words[2] >> 16) & 0xFF) as i32) - 128;
@@ -4568,7 +4848,8 @@ fn load_r8_4x_mcu(
             let base = r << 3;
             for c in 0..8 {
                 let ox = if bx + c < last_ox { bx + c } else { last_ox };
-                y_block[base + c] = (((src_u32[off + ox] >> 16) & 0xFF) as i32) - 128;
+                let w = src_u32.get(off + ox).copied().unwrap_or(0);
+                y_block[base + c] = (((w >> 16) & 0xFF) as i32) - 128;
             }
         }
     }
@@ -4694,10 +4975,16 @@ fn load_r8_8x_mcu(
 ) {
     if interior {
         let bx_w = bx << 1;
-        for r in 0..8 {
-            let off = (((by + r) << 3) + 4) * src_stride_u32 + bx_w;
-            let words = &src_u32[off..off + 16];
-            let dst = &mut y_block[(r << 3)..(r << 3) + 8];
+        let row_step = src_stride_u32 << 3;
+        let mut off = ((by << 3) + 4) * src_stride_u32 + bx_w;
+        for dst in y_block.as_chunks_mut::<8>().0 {
+            let Some(words) = src_u32
+                .get(off..off + 16)
+                .and_then(|s| s.first_chunk::<16>())
+            else {
+                return;
+            };
+            off += row_step;
             dst[0] = ((words[1] & 0xFF) as i32) - 128;
             dst[1] = ((words[3] & 0xFF) as i32) - 128;
             dst[2] = ((words[5] & 0xFF) as i32) - 128;
@@ -4714,7 +5001,8 @@ fn load_r8_8x_mcu(
             let base = r << 3;
             for c in 0..8 {
                 let ox = if bx + c < last_ox { bx + c } else { last_ox };
-                y_block[base + c] = ((src_u32[off + (ox << 1) + 1] & 0xFF) as i32) - 128;
+                let w = src_u32.get(off + (ox << 1) + 1).copied().unwrap_or(0);
+                y_block[base + c] = ((w & 0xFF) as i32) - 128;
             }
         }
     }
@@ -4812,96 +5100,20 @@ fn load_yuyv_4x_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    const UV_MASK: u32 = 0x00FF_00FF;
-    for cr_off in 0..4 {
-        let r0 = cr_off << 1;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) << 3;
-        if interior {
-            let off0 = (((by + r0) << 2) + 2) * src_stride_u32 + (bx << 1);
-            let off1 = (((by + r1) << 2) + 2) * src_stride_u32 + (bx << 1);
-            let row0 = src_u32[off0..off0 + 32].as_chunks::<4>().0;
-            let row1 = src_u32[off1..off1 + 32].as_chunks::<4>().0;
-            for cc in 0..8 {
-                let w00 = row0[cc][1];
-                let w01 = row0[cc][3];
-                let w10 = row1[cc][1];
-                let w11 = row1[cc][3];
-
-                let y00 = ((w00 & 0xFF) as i32) - 128;
-                let y01 = ((w01 & 0xFF) as i32) - 128;
-                let y10 = ((w10 & 0xFF) as i32) - 128;
-                let y11 = ((w11 & 0xFF) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = ((w00 >> 8) & UV_MASK)
-                    + ((w01 >> 8) & UV_MASK)
-                    + ((w10 >> 8) & UV_MASK)
-                    + ((w11 >> 8) & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        } else {
-            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
-            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
-            let off0 = ((oy0 << 2) + 2) * src_stride_u32;
-            let off1 = ((oy1 << 2) + 2) * src_stride_u32;
-            for cc in 0..8 {
-                let raw0 = bx + (cc << 1);
-                let raw1 = raw0 + 1;
-                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
-                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
-                let wx0 = (ox0 << 1) + 1;
-                let wx1 = (ox1 << 1) + 1;
-
-                let w00 = src_u32[off0 + wx0];
-                let w01 = src_u32[off0 + wx1];
-                let w10 = src_u32[off1 + wx0];
-                let w11 = src_u32[off1 + wx1];
-
-                let y00 = ((w00 & 0xFF) as i32) - 128;
-                let y01 = ((w01 & 0xFF) as i32) - 128;
-                let y10 = ((w10 & 0xFF) as i32) - 128;
-                let y11 = ((w11 & 0xFF) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = ((w00 >> 8) & UV_MASK)
-                    + ((w01 >> 8) & UV_MASK)
-                    + ((w10 >> 8) & UV_MASK)
-                    + ((w11 >> 8) & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        }
-    }
+    load_yuv422_u32_mcu_half_impl::<2, true>(
+        src_u32,
+        src_stride_u32,
+        last_ox,
+        last_oy,
+        bx,
+        by,
+        interior,
+        y_left,
+        y_right,
+        cb,
+        cr,
+        c_row_base,
+    );
 }
 
 /// Encodes exact `4:1` center-sampled aligned-`u32` `YUYV` (`[Y0, U0, Y1, V0]`) 4:2:0 baseline
@@ -5061,96 +5273,20 @@ fn load_yuyv_8x_mcu_half(
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
-    const UV_MASK: u32 = 0x00FF_00FF;
-    for cr_off in 0..4 {
-        let r0 = cr_off << 1;
-        let r1 = r0 + 1;
-        let c_idx = (c_row_base + cr_off) << 3;
-        if interior {
-            let off0 = (((by + r0) << 3) + 4) * src_stride_u32 + (bx << 2);
-            let off1 = (((by + r1) << 3) + 4) * src_stride_u32 + (bx << 2);
-            let row0 = src_u32[off0..off0 + 64].as_chunks::<8>().0;
-            let row1 = src_u32[off1..off1 + 64].as_chunks::<8>().0;
-            for cc in 0..8 {
-                let w00 = row0[cc][2];
-                let w01 = row0[cc][6];
-                let w10 = row1[cc][2];
-                let w11 = row1[cc][6];
-
-                let y00 = ((w00 & 0xFF) as i32) - 128;
-                let y01 = ((w01 & 0xFF) as i32) - 128;
-                let y10 = ((w10 & 0xFF) as i32) - 128;
-                let y11 = ((w11 & 0xFF) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = ((w00 >> 8) & UV_MASK)
-                    + ((w01 >> 8) & UV_MASK)
-                    + ((w10 >> 8) & UV_MASK)
-                    + ((w11 >> 8) & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        } else {
-            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
-            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
-            let off0 = ((oy0 << 3) + 4) * src_stride_u32;
-            let off1 = ((oy1 << 3) + 4) * src_stride_u32;
-            for cc in 0..8 {
-                let raw0 = bx + (cc << 1);
-                let raw1 = raw0 + 1;
-                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
-                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
-                let wx0 = (ox0 << 2) + 2;
-                let wx1 = (ox1 << 2) + 2;
-
-                let w00 = src_u32[off0 + wx0];
-                let w01 = src_u32[off0 + wx1];
-                let w10 = src_u32[off1 + wx0];
-                let w11 = src_u32[off1 + wx1];
-
-                let y00 = ((w00 & 0xFF) as i32) - 128;
-                let y01 = ((w01 & 0xFF) as i32) - 128;
-                let y10 = ((w10 & 0xFF) as i32) - 128;
-                let y11 = ((w11 & 0xFF) as i32) - 128;
-
-                if cc < 4 {
-                    let lx = cc << 1;
-                    y_left[(r0 << 3) + lx] = y00;
-                    y_left[(r0 << 3) + lx + 1] = y01;
-                    y_left[(r1 << 3) + lx] = y10;
-                    y_left[(r1 << 3) + lx + 1] = y11;
-                } else {
-                    let rx = (cc - 4) << 1;
-                    y_right[(r0 << 3) + rx] = y00;
-                    y_right[(r0 << 3) + rx + 1] = y01;
-                    y_right[(r1 << 3) + rx] = y10;
-                    y_right[(r1 << 3) + rx + 1] = y11;
-                }
-
-                let uv = ((w00 >> 8) & UV_MASK)
-                    + ((w01 >> 8) & UV_MASK)
-                    + ((w10 >> 8) & UV_MASK)
-                    + ((w11 >> 8) & UV_MASK)
-                    + 0x0002_0002;
-                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
-                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
-            }
-        }
-    }
+    load_yuv422_u32_mcu_half_impl::<3, true>(
+        src_u32,
+        src_stride_u32,
+        last_ox,
+        last_oy,
+        bx,
+        by,
+        interior,
+        y_left,
+        y_right,
+        cb,
+        cr,
+        c_row_base,
+    );
 }
 
 /// Encodes exact `8:1` center-sampled aligned-`u32` `YUYV` (`[Y0, U0, Y1, V0]`) 4:2:0 baseline
