@@ -11560,6 +11560,198 @@ pub fn r8_abs_diff_u32_band(
     }
 }
 
+#[inline(always)]
+const fn u8x4_ge_nibble(a: u32, thresh_splat: u32, inv_mask: u32) -> u32 {
+    const LO7: u32 = 0x7F7F_7F7F;
+    const HI1: u32 = 0x8080_8080;
+    let lo_ge = ((a & LO7) | HI1).wrapping_sub(thresh_splat & LO7);
+    let ge7 = (((a & !thresh_splat) | (!(a ^ thresh_splat) & lo_ge)) ^ inv_mask) & HI1;
+    ge7.wrapping_mul(0x0020_4081) >> 28
+}
+
+#[inline(always)]
+const fn u8x4_ema_step(bg: u32, curr: u32, s: u32, round_splat: u32, shift_mask: u32) -> u32 {
+    let ge = u8x4_ge_mask(curr, bg);
+    let x = (bg ^ curr) & ge;
+    let hi_val = bg ^ x;
+    let lo_val = curr ^ x;
+    let d = hi_val.wrapping_sub(lo_val);
+    let hi = (d >> s) & shift_mask;
+    let carry = (((d & round_splat).wrapping_add(round_splat)) >> s) & 0x0101_0101;
+    let step = hi.wrapping_add(carry);
+    bg.wrapping_add(step & ge).wrapping_sub(step & !ge)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 1-bpp threshold-to-bitplane packer
+/// over packed `R8` grayscale (`32` pixels = `8` aligned `u32` loads -> `1` aligned `u32` store)
+/// with lock-free N-core `y_range` splits.
+///
+/// Packs pixel `x` into bit `(x & 31)` of word `x / 32` as `1` when `px >= thresh` (or
+/// `px < thresh` when `invert` is `true`). Supports arbitrary `width_px >= 1`; unused high bits
+/// past `width_px` in the final word per row are strictly zero-filled regardless of `invert` or
+/// dirty padding bytes in `src_u32`.
+///
+/// Connects [`r8_abs_diff_u32_band`] directly to [`bitplane_erode_3x3_band`],
+/// [`bitplane_dilate_3x3_band`], [`bitplane_popcount_band`], and [`bitplane_bbox_band`]. Writes
+/// band-local rows `0..y_range.len()` into `dst_bits_u32`; returns without writing on invalid
+/// inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_threshold_to_bitplane_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    thresh: u8,
+    invert: bool,
+    dst_bits_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return;
+    }
+    let src_row_words = width_px.div_ceil(4);
+    let dst_row_words = width_px.div_ceil(32);
+    if src_stride_u32 < src_row_words || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_words))
+    else {
+        return;
+    };
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_bits_u32.len() < req_dst {
+        return;
+    }
+
+    let thresh_splat = (thresh as u32).wrapping_mul(0x0101_0101);
+    let inv_mask = if invert { 0x8080_8080u32 } else { 0 };
+    let full_dst_words = width_px / 32;
+    let rem_px = width_px & 31;
+    let rem_src_words = rem_px.div_ceil(4);
+    let tail_bit_mask = if rem_px != 0 { (1u32 << rem_px) - 1 } else { 0 };
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let s_off = y * src_stride_u32;
+        let srow = &src_u32[s_off..s_off + src_row_words];
+        let d_off = (y - y_start) * dst_stride_u32;
+        let drow = &mut dst_bits_u32[d_off..d_off + dst_row_words];
+
+        for (cx, dst_slot) in drow[..full_dst_words].iter_mut().enumerate() {
+            let base = cx * 8;
+            *dst_slot = u8x4_ge_nibble(srow[base], thresh_splat, inv_mask)
+                | (u8x4_ge_nibble(srow[base + 1], thresh_splat, inv_mask) << 4)
+                | (u8x4_ge_nibble(srow[base + 2], thresh_splat, inv_mask) << 8)
+                | (u8x4_ge_nibble(srow[base + 3], thresh_splat, inv_mask) << 12)
+                | (u8x4_ge_nibble(srow[base + 4], thresh_splat, inv_mask) << 16)
+                | (u8x4_ge_nibble(srow[base + 5], thresh_splat, inv_mask) << 20)
+                | (u8x4_ge_nibble(srow[base + 6], thresh_splat, inv_mask) << 24)
+                | (u8x4_ge_nibble(srow[base + 7], thresh_splat, inv_mask) << 28);
+        }
+        if rem_px != 0 {
+            let base = full_dst_words * 8;
+            let mut acc = 0u32;
+            let mut k = 0usize;
+            while k < rem_src_words {
+                acc |= u8x4_ge_nibble(srow[base + k], thresh_splat, inv_mask) << (k * 4);
+                k += 1;
+            }
+            drow[full_dst_words] = acc & tail_bit_mask;
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) in-place 4-lane SWAR exponential
+/// moving-average (EMA) background model update over packed `R8` frames with lock-free N-core
+/// `y_range` splits.
+///
+/// Updates each pixel `bg` toward `curr` using the exact symmetric unbiased step
+/// `ceil(|curr - bg| / 2^s)` with `s = shift.clamp(1, 4)` (`alpha` in `{1/2, 1/4, 1/8, 1/16}`):
+/// static regions converge strictly to `curr` without getting stuck 1 LSB short, and already
+/// converged quads (`bg == curr`) fast-skip with zero writes to `bg_u32`.
+///
+/// Operates on band-local rows `0..y_range.len()` of `bg_u32` against global rows `y_range` of
+/// `curr_u32` (shared `stride_u32`). Supports arbitrary `width_px >= 1` while preserving unused
+/// high tail bytes in partial final words (`sb = 0`, `sh = 0`). Returns without modifying `bg_u32`
+/// on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_blend_ema_u32_band(
+    bg_u32: &mut [u32],
+    curr_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    shift: u8,
+    y_range: Range<usize>,
+) {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return;
+    }
+    let full_words = width_px / 4;
+    let tail = width_px & 3;
+    let row_words = width_px.div_ceil(4);
+    if stride_u32 < row_words {
+        return;
+    }
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_bg) = (out_rows - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let Some(req_curr) = (y_range.end - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if bg_u32.len() < req_bg || curr_u32.len() < req_curr {
+        return;
+    }
+
+    let s = shift.clamp(1, 4) as u32;
+    let round_splat = ((1u32 << s) - 1).wrapping_mul(0x0101_0101);
+    let shift_mask = (0xFFu32 >> s).wrapping_mul(0x0101_0101);
+    let tail_mask = if tail != 0 {
+        (1u32 << (tail * 8)) - 1
+    } else {
+        0
+    };
+
+    let y_start = y_range.start;
+    for y in y_range {
+        let c_off = y * stride_u32;
+        let crow = &curr_u32[c_off..c_off + row_words];
+        let b_off = (y - y_start) * stride_u32;
+        let brow = &mut bg_u32[b_off..b_off + row_words];
+
+        for (bg_slot, &curr) in brow[..full_words].iter_mut().zip(&crow[..full_words]) {
+            let bg = *bg_slot;
+            if bg != curr {
+                *bg_slot = u8x4_ema_step(bg, curr, s, round_splat, shift_mask);
+            }
+        }
+        if tail != 0 {
+            let bg = brow[full_words];
+            let curr = crow[full_words];
+            if ((bg ^ curr) & tail_mask) != 0 {
+                let updated = u8x4_ema_step(bg, curr, s, round_splat, shift_mask);
+                brow[full_words] = bg ^ ((bg ^ updated) & tail_mask);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19940,6 +20132,311 @@ mod tests {
         r8_abs_diff_u32_band(&src_ok, &src_ok, 1, 4, 2, &mut dst, 1, 0..3);
         r8_abs_diff_u32_band(&src_ok[..1], &src_ok, 1, 4, 2, &mut dst, 1, 0..2);
         r8_abs_diff_u32_band(&src_ok, &src_ok[..1], 1, 4, 2, &mut dst, 1, 0..2);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn r8_threshold_to_bitplane_and_blend_ema_match_oracles_convergence_and_splits() {
+        let mut seed = 0x4242_1337u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // 1. r8_threshold_to_bitplane_band: arbitrary widths (dirty src tails + zero dst tail
+        //    garbage), invert=false/true, thresh edge values, padded strides, tight dst, 3-way splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (1usize, 1usize, 0usize, 0usize),
+            (3, 4, 1, 1),
+            (4, 3, 2, 0),
+            (17, 7, 1, 2),
+            (31, 6, 0, 1),
+            (32, 5, 2, 1),
+            (33, 8, 1, 2),
+            (63, 7, 2, 1),
+            (64, 9, 1, 3),
+        ] {
+            let srw = w.div_ceil(4);
+            let drw = w.div_ceil(32);
+            let s_stride = srw + s_pad;
+            let d_stride = drw + d_pad;
+            let mut src_bytes = vec![0u8; h * w];
+            let mut src = vec![0xFFFF_FFFFu32; h * s_stride];
+            for y in 0..h {
+                for wx in 0..srw {
+                    let mut b = [0xFFu8; 4]; // dirty tail sentinel
+                    for (lane, slot) in b.iter_mut().enumerate() {
+                        let x = wx * 4 + lane;
+                        if x < w {
+                            let v = match (x * 5 + y * 9) % 10 {
+                                0 => 0,
+                                1 => 255,
+                                2 => 64,
+                                3 => 128,
+                                _ => (next_u32() & 0xFF) as u8,
+                            };
+                            *slot = v;
+                            src_bytes[y * w + x] = v;
+                        }
+                    }
+                    src[y * s_stride + wx] = u32::from_le_bytes(b);
+                }
+            }
+
+            for &thresh in &[0u8, 1, 64, 128, 255] {
+                for invert in [false, true] {
+                    let mut want = vec![0xDEAD_BEEFu32; h * d_stride];
+                    for y in 0..h {
+                        for dw in 0..drw {
+                            let mut word = 0u32;
+                            for bit in 0..32 {
+                                let x = dw * 32 + bit;
+                                if x < w {
+                                    let px = src_bytes[y * w + x];
+                                    let hit = if invert { px < thresh } else { px >= thresh };
+                                    if hit {
+                                        word |= 1u32 << bit;
+                                    }
+                                }
+                            }
+                            want[y * d_stride + dw] = word;
+                        }
+                    }
+
+                    let mut got = vec![0xDEAD_BEEFu32; h * d_stride];
+                    r8_threshold_to_bitplane_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        thresh,
+                        invert,
+                        &mut got,
+                        d_stride,
+                        0..h,
+                    );
+                    assert_eq!(got, want, "thresh_bp {w}x{h} t={thresh} inv={invert}");
+
+                    // Confirm strictly zero tail bits past width_px
+                    let rem = w & 31;
+                    if rem != 0 {
+                        let invalid_mask = !((1u32 << rem) - 1);
+                        for y in 0..h {
+                            assert_eq!(got[y * d_stride + drw - 1] & invalid_mask, 0);
+                        }
+                    }
+
+                    let tight_len = (h - 1) * d_stride + drw;
+                    let mut tight = vec![0xDEAD_BEEFu32; tight_len];
+                    r8_threshold_to_bitplane_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        thresh,
+                        invert,
+                        &mut tight,
+                        d_stride,
+                        0..h,
+                    );
+                    assert_eq!(
+                        tight,
+                        want[..tight_len],
+                        "thresh_bp tight {w}x{h} t={thresh} inv={invert}"
+                    );
+
+                    if h >= 3 && (thresh == 64 || thresh == 128) {
+                        let s1 = 1usize;
+                        let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                        let mut sp = vec![0xDEAD_BEEFu32; h * d_stride];
+                        let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                        let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                        r8_threshold_to_bitplane_band(
+                            &src,
+                            s_stride,
+                            w,
+                            h,
+                            thresh,
+                            invert,
+                            b0,
+                            d_stride,
+                            0..s1,
+                        );
+                        r8_threshold_to_bitplane_band(
+                            &src,
+                            s_stride,
+                            w,
+                            h,
+                            thresh,
+                            invert,
+                            b1,
+                            d_stride,
+                            s1..s2,
+                        );
+                        if s2 < h {
+                            r8_threshold_to_bitplane_band(
+                                &src,
+                                s_stride,
+                                w,
+                                h,
+                                thresh,
+                                invert,
+                                b2,
+                                d_stride,
+                                s2..h,
+                            );
+                        }
+                        assert_eq!(
+                            sp, want,
+                            "thresh_bp 3-way split {w}x{h} t={thresh} inv={invert}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. r8_blend_ema_u32_band: scalar oracle across all width%4 remainders, all shifts
+        //    (including out-of-range clamp 0->1, 7->4), dirty-tail preservation, and 3-way splits.
+        let scalar_ema = |bg: u8, curr: u8, shift: u8| -> u8 {
+            let s = shift.clamp(1, 4) as u16;
+            let r = (1u16 << s) - 1;
+            if curr >= bg {
+                bg + (((curr as u16 - bg as u16) + r) >> s) as u8
+            } else {
+                bg - (((bg as u16 - curr as u16) + r) >> s) as u8
+            }
+        };
+
+        for &(w, h, pad) in &[
+            (1usize, 1usize, 0usize),
+            (2, 3, 1),
+            (3, 5, 2),
+            (4, 4, 0),
+            (5, 7, 1),
+            (7, 8, 2),
+            (12, 9, 1),
+            (19, 10, 2),
+            (32, 8, 1),
+        ] {
+            let rw = w.div_ceil(4);
+            let stride = rw + pad;
+            let mut bg_init = vec![0xCAFE_BABEu32; h * stride];
+            let mut curr = vec![0x1357_9BDFu32; h * stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    bg_init[y * stride + wx] = next_u32();
+                    curr[y * stride + wx] = next_u32();
+                }
+            }
+
+            for &shift in &[0u8, 1, 2, 3, 4, 7] {
+                let mut want = bg_init.clone();
+                for y in 0..h {
+                    for wx in 0..rw {
+                        let mut bb = want[y * stride + wx].to_le_bytes();
+                        let cb = curr[y * stride + wx].to_le_bytes();
+                        for lane in 0..4 {
+                            if wx * 4 + lane < w {
+                                bb[lane] = scalar_ema(bb[lane], cb[lane], shift);
+                            }
+                        }
+                        want[y * stride + wx] = u32::from_le_bytes(bb);
+                    }
+                }
+
+                let mut got = bg_init.clone();
+                r8_blend_ema_u32_band(&mut got, &curr, stride, w, h, shift, 0..h);
+                assert_eq!(got, want, "ema {w}x{h} shift={shift}");
+
+                let tight_len = (h - 1) * stride + rw;
+                let mut tight = bg_init[..tight_len].to_vec();
+                r8_blend_ema_u32_band(&mut tight, &curr, stride, w, h, shift, 0..h);
+                assert_eq!(tight, want[..tight_len], "ema tight {w}x{h} shift={shift}");
+
+                if h >= 3 && (shift == 1 || shift == 4) {
+                    let s1 = 1usize;
+                    let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                    let mut sp = bg_init.clone();
+                    let (b0, rest) = sp.split_at_mut(s1 * stride);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * stride);
+                    r8_blend_ema_u32_band(b0, &curr, stride, w, h, shift, 0..s1);
+                    r8_blend_ema_u32_band(b1, &curr, stride, w, h, shift, s1..s2);
+                    if s2 < h {
+                        r8_blend_ema_u32_band(b2, &curr, stride, w, h, shift, s2..h);
+                    }
+                    assert_eq!(sp, want, "ema 3-way split {w}x{h} shift={shift}");
+                }
+            }
+        }
+
+        // 2b. Static convergence proof: for all shifts 1..=4, every target in 0..=255 converges
+        //     strictly from both 0 and 255 without stalling 1 LSB short, and stays fixed thereafter.
+        let mut target_words = [0u32; 64];
+        for (i, slot) in target_words.iter_mut().enumerate() {
+            let b = (i * 4) as u8;
+            *slot = u32::from_le_bytes([b, b + 1, b + 2, b + 3]);
+        }
+        for shift in 1u8..=4 {
+            let max_iters = match shift {
+                1 => 8,
+                2 => 17,
+                3 => 31,
+                _ => 53,
+            };
+            for init_word in [0x0000_0000u32, 0xFFFF_FFFFu32] {
+                let mut bg = [init_word; 64];
+                for _ in 0..max_iters {
+                    r8_blend_ema_u32_band(&mut bg, &target_words, 64, 256, 1, shift, 0..1);
+                }
+                assert_eq!(
+                    bg, target_words,
+                    "ema failed to converge in {max_iters} steps for shift={shift} init={init_word:#x}"
+                );
+                // Fixed-point stability after convergence.
+                r8_blend_ema_u32_band(&mut bg, &target_words, 64, 256, 1, shift, 0..1);
+                assert_eq!(bg, target_words);
+            }
+        }
+
+        // 2c. End-to-end foreground segmentation pipeline:
+        //     EMA background -> abs_diff -> threshold_to_bitplane -> bitplane_bbox_band.
+        {
+            let (w, h) = (32usize, 12usize);
+            let rw = w / 4;
+            let mut bg = vec![0x4040_4040u32; h * rw];
+            let mut fg_frame = bg.clone();
+            // Place a 4x3 bright moving object at x=8..12, y=4..7 (word 2).
+            for y in 4..7 {
+                fg_frame[y * rw + 2] = 0xE0E0_E0E0;
+            }
+            // One slow background adaptation step keeps object strongly visible.
+            r8_blend_ema_u32_band(&mut bg, &fg_frame, rw, w, h, 4, 0..h);
+            let mut diff = vec![0u32; h * rw];
+            r8_abs_diff_u32_band(&fg_frame, &bg, rw, w, h, &mut diff, rw, 0..h);
+            let mut mask = vec![0u32; h];
+            r8_threshold_to_bitplane_band(&diff, rw, w, h, 64, false, &mut mask, 1, 0..h);
+            let bbox = bitplane_bbox_band(&mask, 1, w, h, 0..h);
+            assert_eq!(bbox.x0, 8);
+            assert_eq!(bbox.x1, 11);
+            assert_eq!(bbox.y0, 4);
+            assert_eq!(bbox.y1, 6);
+            assert_eq!(bbox.active_pixels, 12);
+        }
+
+        // 3. Invalid inputs leave destination untouched.
+        let src_ok = [0xFFFF_FFFFu32; 8];
+        let sentinel = [0x1122_3344u32; 4];
+        let mut dst = sentinel;
+        r8_threshold_to_bitplane_band(&src_ok, 1, 0, 2, 10, false, &mut dst, 1, 0..2);
+        r8_threshold_to_bitplane_band(&src_ok, 1, 4, 0, 10, false, &mut dst, 1, 0..0);
+        r8_threshold_to_bitplane_band(&src_ok, 1, 4, 2, 10, false, &mut dst, 1, 0..3);
+        r8_threshold_to_bitplane_band(&src_ok[..1], 1, 4, 2, 10, false, &mut dst, 1, 0..2);
+        r8_threshold_to_bitplane_band(&src_ok, 1, 4, 2, 10, false, &mut dst[..1], 1, 0..2);
+        r8_blend_ema_u32_band(&mut dst, &src_ok, 1, 0, 2, 2, 0..2);
+        r8_blend_ema_u32_band(&mut dst, &src_ok, 1, 4, 0, 2, 0..0);
+        r8_blend_ema_u32_band(&mut dst, &src_ok, 1, 4, 2, 2, 0..3);
+        r8_blend_ema_u32_band(&mut dst, &src_ok[..1], 1, 4, 2, 2, 0..2);
+        r8_blend_ema_u32_band(&mut dst[..1], &src_ok, 1, 4, 2, 2, 0..2);
         assert_eq!(dst, sentinel);
     }
 }
