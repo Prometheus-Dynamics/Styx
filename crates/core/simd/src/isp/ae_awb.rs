@@ -10805,6 +10805,162 @@ pub fn uyvy_luma_lut_to_r8_quarter_band(
     }
 }
 
+#[inline(always)]
+const fn swar_box2x2_pair(t: u32, b: u32) -> u32 {
+    const EVEN: u32 = 0x00FF_00FF;
+    let st = (t & EVEN) + ((t >> 8) & EVEN);
+    let sb = (b & EVEN) + ((b >> 8) & EVEN);
+    let sum = st + sb + 0x0002_0002;
+    (sum >> 2) & EVEN
+}
+
+#[inline(always)]
+const fn expand_u8x2_to_u8x4(pair_lo16: u32) -> u32 {
+    let spread = (pair_lo16 & 0x0000_00FF) | ((pair_lo16 & 0x0000_FF00) << 8);
+    spread | (spread << 8)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 2×2 box-filter `R8` pyramid
+/// downscaler.
+///
+/// Computes rounded 2×2 box averages `(a + b + c + d + 2) >> 2` directly from pairs of adjacent
+/// aligned `u32` source rows (`2 * y_dst` and `2 * y_dst + 1`) using pure SWAR lane masking
+/// (`(w & 0x00FF_00FF) + ((w >> 8) & 0x00FF_00FF)`), packing 4 output bytes per aligned `u32`
+/// store. Output dimensions are `(src_w / 2) × (src_h / 2)` (`src_w / 8` `u32` words per row).
+///
+/// Writes rows `dst_y_range` into `dst_u32` starting at band-local row `0` for lock-free N-core
+/// splits. Requires `src_w >= 8` a multiple of `8`, `src_h >= 2`, `dst_y_range.end <= src_h / 2`,
+/// and sufficient slice lengths; returns without writing on invalid inputs (zero floats, zero
+/// division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_downsample_2x2_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if src_w < 8 || (src_w & 7) != 0 || src_h < 2 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_h = src_h / 2;
+    if dst_y_range.end > dst_h {
+        return;
+    }
+    let src_row_words = src_w / 4;
+    let dst_row_words = src_w / 8;
+    if src_stride_u32 < src_row_words || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let last_src_row = (dst_y_range.end - 1) * 2 + 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_words))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let t_off = (dy * 2) * src_stride_u32;
+        let b_off = t_off + src_stride_u32;
+        let rt = &src_u32[t_off..t_off + src_row_words];
+        let rb = &src_u32[b_off..b_off + src_row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+
+        for (wx, dst_slot) in drow.iter_mut().enumerate() {
+            let sx = wx * 2;
+            let p01 = swar_box2x2_pair(rt[sx], rb[sx]);
+            let p23 = swar_box2x2_pair(rt[sx + 1], rb[sx + 1]);
+            *dst_slot = (p01 & 0xFF) | (p01 >> 8) | (p23 << 16) | ((p23 >> 16) << 24);
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 2×2 nearest-neighbor `R8` pyramid
+/// upsampler.
+///
+/// Doubles every pixel horizontally and vertically via pure bit-ops (`[a, b, c, d] -> [a, a, b, b]`
+/// and `[c, c, d, d]` stored into output rows `2 * y` and `2 * y + 1`), loading each source `u32`
+/// word once for 4 aligned `u32` stores. Output dimensions are `(src_w * 2) × (src_h * 2)`
+/// (`src_w / 2` `u32` words per row).
+///
+/// Reads global source rows `src_y_range` and writes `2 * src_y_range.len()` band-local rows into
+/// `dst_u32` starting at row `0` for lock-free N-core splits. Requires `src_w >= 4` a multiple of
+/// `4`, `src_h >= 1`, `src_y_range.end <= src_h`, and sufficient slice lengths; returns without
+/// writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_upsample_2x2_nearest_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    src_y_range: Range<usize>,
+) {
+    if src_w < 4
+        || (src_w & 3) != 0
+        || src_h == 0
+        || src_y_range.is_empty()
+        || src_y_range.end > src_h
+    {
+        return;
+    }
+    let src_row_words = src_w / 4;
+    let dst_row_words = src_w / 2;
+    if src_stride_u32 < src_row_words || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let Some(req_src) = (src_y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_words))
+    else {
+        return;
+    };
+    let out_rows = (src_y_range.end - src_y_range.start) * 2;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = src_y_range.start;
+    for sy in src_y_range {
+        let s_off = sy * src_stride_u32;
+        let srow = &src_u32[s_off..s_off + src_row_words];
+        let d0_off = (sy - y_start) * 2 * dst_stride_u32;
+        let pair = &mut dst_u32[d0_off..d0_off + dst_stride_u32 + dst_row_words];
+
+        for (wx, &w) in srow.iter().enumerate() {
+            let lo = expand_u8x2_to_u8x4(w);
+            let hi = expand_u8x2_to_u8x4(w >> 16);
+            let dx = wx * 2;
+            pair[dx] = lo;
+            pair[dx + 1] = hi;
+            pair[dst_stride_u32 + dx] = lo;
+            pair[dst_stride_u32 + dx + 1] = hi;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18388,6 +18544,206 @@ mod tests {
         uyvy_luma_lut_to_r8_quarter_band(&src_ok, 8, 16, 3, &lut, &mut dst, 1, 0..1);
         uyvy_luma_lut_to_r8_quarter_band(&src_ok, 8, 16, 4, &lut, &mut dst, 1, 0..2);
         uyvy_luma_lut_to_r8_quarter_band(&src_ok[..16], 8, 16, 4, &lut, &mut dst, 1, 0..1);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn r8_downsample_2x2_and_upsample_2x2_nearest_match_oracles_and_splits() {
+        let mut seed = 0x1618_0339u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // 1. r8_downsample_2x2_band: scalar oracle across sizes (even & odd src_h), extremes,
+        //    rounding boundaries, padded strides, tight dst, and 3-way uneven splits.
+        for &(src_w, src_h, s_pad, d_pad) in &[
+            (8usize, 2usize, 0usize, 0usize),
+            (8, 3, 1, 1),
+            (16, 6, 2, 1),
+            (24, 11, 1, 3),
+            (32, 14, 3, 2),
+        ] {
+            let dst_w = src_w / 2;
+            let dst_h = src_h / 2;
+            let src_rw = src_w / 4;
+            let dst_rw = src_w / 8;
+            let s_stride = src_rw + s_pad;
+            let d_stride = dst_rw + d_pad;
+
+            let mut src_bytes = vec![0u8; src_h * src_w];
+            let mut src = vec![0xDEAD_BEEFu32; src_h * s_stride];
+            for y in 0..src_h {
+                for wx in 0..src_rw {
+                    let mut b = [0u8; 4];
+                    for (lane, slot) in b.iter_mut().enumerate() {
+                        let x = wx * 4 + lane;
+                        let v = match (x + y * 3) % 9 {
+                            0 => 0,
+                            1 => 255,
+                            2 => 1,
+                            3 => 254,
+                            _ => (next_u32() & 0xFF) as u8,
+                        };
+                        *slot = v;
+                        src_bytes[y * src_w + x] = v;
+                    }
+                    src[y * s_stride + wx] = u32::from_le_bytes(b);
+                }
+            }
+
+            let mut want = vec![0xA5A5_5A5Au32; dst_h * d_stride];
+            for dy in 0..dst_h {
+                for wx in 0..dst_rw {
+                    let mut out = [0u8; 4];
+                    for (lane, slot) in out.iter_mut().enumerate() {
+                        let dx = wx * 4 + lane;
+                        let sx = dx * 2;
+                        let sy = dy * 2;
+                        let a = src_bytes[sy * src_w + sx] as u16;
+                        let b = src_bytes[sy * src_w + sx + 1] as u16;
+                        let c = src_bytes[(sy + 1) * src_w + sx] as u16;
+                        let d = src_bytes[(sy + 1) * src_w + sx + 1] as u16;
+                        *slot = ((a + b + c + d + 2) >> 2) as u8;
+                    }
+                    want[dy * d_stride + wx] = u32::from_le_bytes(out);
+                }
+            }
+            let _ = dst_w;
+
+            let mut got = vec![0xA5A5_5A5Au32; dst_h * d_stride];
+            r8_downsample_2x2_band(&src, s_stride, src_w, src_h, &mut got, d_stride, 0..dst_h);
+            assert_eq!(got, want, "down2x2 {src_w}x{src_h}");
+
+            let tight_len = (dst_h - 1) * d_stride + dst_rw;
+            let mut tight = vec![0xA5A5_5A5Au32; tight_len];
+            r8_downsample_2x2_band(&src, s_stride, src_w, src_h, &mut tight, d_stride, 0..dst_h);
+            assert_eq!(tight, want[..tight_len], "down2x2 tight {src_w}x{src_h}");
+
+            if dst_h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((dst_h * 2) / 3).max(s1 + 1).min(dst_h);
+                let mut sp = vec![0xA5A5_5A5Au32; dst_h * d_stride];
+                let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                r8_downsample_2x2_band(&src, s_stride, src_w, src_h, b0, d_stride, 0..s1);
+                r8_downsample_2x2_band(&src, s_stride, src_w, src_h, b1, d_stride, s1..s2);
+                if s2 < dst_h {
+                    r8_downsample_2x2_band(&src, s_stride, src_w, src_h, b2, d_stride, s2..dst_h);
+                }
+                assert_eq!(sp, want, "down2x2 3-way split {src_w}x{src_h}");
+            }
+        }
+
+        // 2. r8_upsample_2x2_nearest_band: scalar oracle across sizes, padded strides, tight dst,
+        //    3-way uneven splits, and exact upsample->downsample identity roundtrip!
+        for &(src_w, src_h, s_pad, d_pad) in &[
+            (4usize, 1usize, 0usize, 0usize),
+            (4, 3, 2, 1),
+            (8, 5, 1, 2),
+            (12, 7, 3, 1),
+            (20, 9, 2, 3),
+        ] {
+            let src_rw = src_w / 4;
+            let dst_w = src_w * 2;
+            let dst_h = src_h * 2;
+            let dst_rw = src_w / 2;
+            let s_stride = src_rw + s_pad;
+            let d_stride = dst_rw + d_pad;
+
+            let mut src = vec![0xCAFE_BABEu32; src_h * s_stride];
+            let mut src_bytes = vec![0u8; src_h * src_w];
+            for y in 0..src_h {
+                for wx in 0..src_rw {
+                    let w = next_u32();
+                    src[y * s_stride + wx] = w;
+                    let b = w.to_le_bytes();
+                    for lane in 0..4 {
+                        src_bytes[y * src_w + wx * 4 + lane] = b[lane];
+                    }
+                }
+            }
+
+            let mut want = vec![0x55AA_AA55u32; dst_h * d_stride];
+            for dy in 0..dst_h {
+                for wx in 0..dst_rw {
+                    let mut out = [0u8; 4];
+                    for (lane, slot) in out.iter_mut().enumerate() {
+                        let dx = wx * 4 + lane;
+                        *slot = src_bytes[(dy / 2) * src_w + (dx / 2)];
+                    }
+                    want[dy * d_stride + wx] = u32::from_le_bytes(out);
+                }
+            }
+
+            let mut got = vec![0x55AA_AA55u32; dst_h * d_stride];
+            r8_upsample_2x2_nearest_band(
+                &src,
+                s_stride,
+                src_w,
+                src_h,
+                &mut got,
+                d_stride,
+                0..src_h,
+            );
+            assert_eq!(got, want, "up2x2 {src_w}x{src_h}");
+
+            let tight_len = (dst_h - 1) * d_stride + dst_rw;
+            let mut tight = vec![0x55AA_AA55u32; tight_len];
+            r8_upsample_2x2_nearest_band(
+                &src,
+                s_stride,
+                src_w,
+                src_h,
+                &mut tight,
+                d_stride,
+                0..src_h,
+            );
+            assert_eq!(tight, want[..tight_len], "up2x2 tight {src_w}x{src_h}");
+
+            if src_h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((src_h * 2) / 3).max(s1 + 1).min(src_h);
+                let mut sp = vec![0x55AA_AA55u32; dst_h * d_stride];
+                let (b0, rest) = sp.split_at_mut(s1 * 2 * d_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * 2 * d_stride);
+                r8_upsample_2x2_nearest_band(&src, s_stride, src_w, src_h, b0, d_stride, 0..s1);
+                r8_upsample_2x2_nearest_band(&src, s_stride, src_w, src_h, b1, d_stride, s1..s2);
+                if s2 < src_h {
+                    r8_upsample_2x2_nearest_band(
+                        &src,
+                        s_stride,
+                        src_w,
+                        src_h,
+                        b2,
+                        d_stride,
+                        s2..src_h,
+                    );
+                }
+                assert_eq!(sp, want, "up2x2 3-way split {src_w}x{src_h}");
+            }
+
+            // Roundtrip: upsample 2x2 -> downsample 2x2 recovers original image bit-for-bit!
+            let mut rt = vec![0xCAFE_BABEu32; src_h * s_stride];
+            r8_downsample_2x2_band(&got, d_stride, dst_w, dst_h, &mut rt, s_stride, 0..src_h);
+            assert_eq!(rt, src, "up2x2 -> down2x2 exact roundtrip {src_w}x{src_h}");
+        }
+
+        // 3. Invalid inputs leave destination untouched.
+        let src_ok = [0xFFFF_FFFFu32; 8];
+        let sentinel = [0x3333_CCCCu32; 8];
+        let mut dst = sentinel;
+        r8_downsample_2x2_band(&src_ok, 2, 4, 2, &mut dst, 1, 0..1);
+        r8_downsample_2x2_band(&src_ok, 2, 12, 2, &mut dst, 2, 0..1);
+        r8_downsample_2x2_band(&src_ok, 2, 8, 1, &mut dst, 1, 0..1);
+        r8_downsample_2x2_band(&src_ok, 2, 8, 2, &mut dst, 1, 0..2);
+        r8_downsample_2x2_band(&src_ok[..3], 2, 8, 2, &mut dst, 1, 0..1);
+        r8_upsample_2x2_nearest_band(&src_ok, 1, 0, 2, &mut dst, 2, 0..2);
+        r8_upsample_2x2_nearest_band(&src_ok, 2, 6, 2, &mut dst, 3, 0..2);
+        r8_upsample_2x2_nearest_band(&src_ok, 1, 4, 0, &mut dst, 2, 0..0);
+        r8_upsample_2x2_nearest_band(&src_ok, 1, 4, 2, &mut dst, 2, 0..3);
+        r8_upsample_2x2_nearest_band(&src_ok, 1, 4, 2, &mut dst, 1, 0..2);
+        r8_upsample_2x2_nearest_band(&src_ok, 1, 4, 2, &mut dst[..3], 2, 0..2);
         assert_eq!(dst, sentinel);
     }
 }
