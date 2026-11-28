@@ -17085,6 +17085,436 @@ pub fn rgb565_draw_sparkline_u32(
     area
 }
 
+const CS_LEFT: u32 = 1;
+const CS_RIGHT: u32 = 2;
+const CS_TOP: u32 = 4;
+const CS_BOTTOM: u32 = 8;
+
+#[inline(always)]
+const fn cs_outcode(x: i32, y: i32, w_lim: i32, h_lim: i32) -> u32 {
+    let mut c = 0u32;
+    if x < 0 {
+        c |= CS_LEFT;
+    } else if x > w_lim {
+        c |= CS_RIGHT;
+    }
+    if y < 0 {
+        c |= CS_TOP;
+    } else if y > h_lim {
+        c |= CS_BOTTOM;
+    }
+    c
+}
+
+fn cs_mul_div_i64(a: i64, b: i64, den: i64) -> i64 {
+    // Exact pure-32-bit `trunc(a * b / den)` for Cohen-Sutherland viewport intersection with zero
+    // `__divdi3`, zero `__udivdi3`, zero `__muldi3`, and zero `__lshrdi3` on RV32.
+    let sign_xor = ((a < 0) as u32) ^ ((b < 0) as u32) ^ ((den < 0) as u32);
+    let mut ua = a.unsigned_abs();
+    let mut ub = b.unsigned_abs();
+    let mut ud = den.unsigned_abs();
+
+    while (ua > u32::MAX as u64 || ub > u32::MAX as u64 || ud > u32::MAX as u64) && ud > 1 {
+        if ua >= ub {
+            ua >>= 1;
+        } else {
+            ub >>= 1;
+        }
+        ud >>= 1;
+    }
+    if ua > u32::MAX as u64 || ub > u32::MAX as u64 || ud == 0 {
+        return if sign_xor != 0 {
+            -1_000_000_000i64
+        } else {
+            1_000_000_000i64
+        };
+    }
+
+    let a32 = ua as u32;
+    let b32 = ub as u32;
+    let d32 = ud as u32;
+    let prod = (a32 as u64) * (b32 as u64);
+    let q_u64 = if prod <= u32::MAX as u64 {
+        ((prod as u32) / d32) as u64
+    } else {
+        // Exact `a32 * b32 / d32 = (a32 / d32) * b32 + ((a32 % d32) * b32) / d32` via pure
+        // 32-bit restoring division on the reduced remainder product (`rem_hi < d32`).
+        let q_a = a32 / d32;
+        let r_a = a32 - q_a * d32;
+        let base_q = (q_a as u64) * (b32 as u64);
+        let rem_prod = (r_a as u64) * (b32 as u64);
+        let mut rem_hi = (rem_prod >> 32) as u32;
+        let mut rem_lo = rem_prod as u32;
+        let mut rem_q = 0u32;
+        let mut bit = 0u32;
+        while bit < 32 {
+            let carry = rem_hi >> 31;
+            rem_hi = (rem_hi << 1) | (rem_lo >> 31);
+            rem_lo <<= 1;
+            rem_q <<= 1;
+            if carry != 0 || rem_hi >= d32 {
+                rem_hi = rem_hi.wrapping_sub(d32);
+                rem_q |= 1;
+            }
+            bit += 1;
+        }
+        base_q + (rem_q as u64)
+    };
+
+    let clamped = if q_u64 > 1_000_000_000 {
+        1_000_000_000i64
+    } else {
+        q_u64 as i64
+    };
+    if sign_xor != 0 { -clamped } else { clamped }
+}
+
+#[inline(always)]
+const fn cs_clamp_coord(v: i64) -> i32 {
+    if v < -1_000_000_000 {
+        -1_000_000_000
+    } else if v > 1_000_000_000 {
+        1_000_000_000
+    } else {
+        v as i32
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) Cohen-Sutherland clipped integer
+/// Bresenham `RGB565` line from `(x0, y0)` to `(x1, y1)`, returning the exact number of pixels
+/// written.
+///
+/// Uses trivial accept/reject Cohen-Sutherland outcodes (zero division for all on-screen and
+/// rejected segments; pure 32-bit intersection scaling when crossing viewport edges), a
+/// 4x-unrolled `sw` fast path for horizontal lines (`y0 == y1`), a tight vertical stride loop for
+/// vertical lines (`x0 == x1`), and a division-free incremental Bresenham loop with masked 32-bit
+/// writes across all 8 octants. Returns `0` without writing when clipped completely off-screen or
+/// on invalid/truncated buffers (zero floats, zero 64-bit helpers, zero `core::fmt`, zero
+/// `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_line_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || dst_width_px > i32::MAX as usize
+        || dst_height > i32::MAX as usize
+    {
+        return 0;
+    }
+    let Some(last_fb_px) = (dst_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_width_px - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_fb_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let w_lim = (dst_width_px - 1) as i32;
+    let h_lim = (dst_height - 1) as i32;
+    let mut ax = x0;
+    let mut ay = y0;
+    let mut bx = x1;
+    let mut by = y1;
+    let mut oc0 = cs_outcode(ax, ay, w_lim, h_lim);
+    let mut oc1 = cs_outcode(bx, by, w_lim, h_lim);
+
+    let mut iter = 0u32;
+    loop {
+        if (oc0 | oc1) == 0 {
+            break;
+        }
+        if (oc0 & oc1) != 0 || iter >= 8 {
+            return 0;
+        }
+        iter += 1;
+
+        let oc_out = if oc0 != 0 { oc0 } else { oc1 };
+        let dx = (bx as i64) - (ax as i64);
+        let dy = (by as i64) - (ay as i64);
+        let nx: i32;
+        let ny: i32;
+
+        if (oc_out & CS_TOP) != 0 {
+            nx = cs_clamp_coord((ax as i64) + cs_mul_div_i64(dx, -(ay as i64), dy));
+            ny = 0;
+        } else if (oc_out & CS_BOTTOM) != 0 {
+            nx = cs_clamp_coord((ax as i64) + cs_mul_div_i64(dx, (h_lim as i64) - (ay as i64), dy));
+            ny = h_lim;
+        } else if (oc_out & CS_RIGHT) != 0 {
+            ny = cs_clamp_coord((ay as i64) + cs_mul_div_i64(dy, (w_lim as i64) - (ax as i64), dx));
+            nx = w_lim;
+        } else {
+            ny = cs_clamp_coord((ay as i64) + cs_mul_div_i64(dy, -(ax as i64), dx));
+            nx = 0;
+        }
+
+        if oc_out == oc0 {
+            ax = nx;
+            ay = ny;
+            oc0 = cs_outcode(ax, ay, w_lim, h_lim);
+        } else {
+            bx = nx;
+            by = ny;
+            oc1 = cs_outcode(bx, by, w_lim, h_lim);
+        }
+    }
+
+    let x0u = ax as usize;
+    let y0u = ay as usize;
+    let x1u = bx as usize;
+    let y1u = by as usize;
+
+    // Fast horizontal span via 4x-unrolled aligned 32-bit stores.
+    if y0u == y1u {
+        let lx = if x0u < x1u { x0u } else { x1u };
+        let rx = if x0u > x1u { x0u } else { x1u };
+        return fill_rect_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            lx,
+            y0u,
+            rx - lx + 1,
+            1,
+            color,
+        );
+    }
+
+    let c32 = color as u32;
+
+    // Fast vertical path.
+    if x0u == x1u {
+        let ty = if y0u < y1u { y0u } else { y1u };
+        let by_u = if y0u > y1u { y0u } else { y1u };
+        let count = by_u - ty + 1;
+        let mut px = ty * dst_stride_px + x0u;
+        let mut k = 0usize;
+        while k < count {
+            set_rgb565_edge_px_u32(dst_u32, px, c32);
+            px += dst_stride_px;
+            k += 1;
+        }
+        return count;
+    }
+
+    // Division-free 8-octant integer Bresenham loop with `sb = 0`, `sh = 0`.
+    let dx = x0u.abs_diff(x1u) as i32;
+    let dy = -(y0u.abs_diff(y1u) as i32);
+    let sx: isize = if x0u < x1u { 1 } else { -1 };
+    let sy: isize = if y0u < y1u { 1 } else { -1 };
+    let sy_px: isize = if y0u < y1u {
+        dst_stride_px as isize
+    } else {
+        -(dst_stride_px as isize)
+    };
+
+    let mut err = dx + dy;
+    let mut cx = x0u;
+    let mut cy = y0u;
+    let mut px = y0u * dst_stride_px + x0u;
+    let mut written = 0usize;
+
+    loop {
+        set_rgb565_edge_px_u32(dst_u32, px, c32);
+        written += 1;
+        if cx == x1u && cy == y1u {
+            break;
+        }
+        let e2 = err << 1;
+        if e2 >= dy {
+            err += dy;
+            cx = cx.wrapping_add_signed(sx);
+            px = px.wrapping_add_signed(sx);
+        }
+        if e2 <= dx {
+            err += dx;
+            cy = cy.wrapping_add_signed(sy);
+            px = px.wrapping_add_signed(sy_px);
+        }
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) closed 4-vertex `RGB565` quad border
+/// (`verts[0]->verts[1]->verts[2]->verts[3]->verts[0]`) with configurable stroke `thickness`
+/// (`1`, `2`, or wider), returning total edge pixel draws.
+///
+/// Clips every edge cleanly via [`rgb565_draw_line_u32`]. When `thickness >= 2`, offsets
+/// parallel strokes perpendicular to each edge's dominant axis (`y` for shallow edges, `x` for
+/// steep edges). Returns `0` without writing when `thickness == 0`, completely off-screen, or on
+/// invalid/truncated buffers (zero floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`,
+/// `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_quad_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    verts: [(i32, i32); 4],
+    thickness: usize,
+    color: u16,
+) -> usize {
+    if thickness == 0 {
+        return 0;
+    }
+    let half_lo = ((thickness - 1) / 2) as i32;
+    let half_hi = (thickness / 2) as i32;
+    let mut written = 0usize;
+
+    let mut i = 0usize;
+    while i < 4 {
+        let (x0, y0) = verts[i];
+        let (x1, y1) = verts[(i + 1) & 3];
+        if thickness == 1 {
+            written += rgb565_draw_line_u32(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                x0,
+                y0,
+                x1,
+                y1,
+                color,
+            );
+        } else {
+            let adx = ((x1 as i64) - (x0 as i64)).unsigned_abs();
+            let ady = ((y1 as i64) - (y0 as i64)).unsigned_abs();
+            let mut off = -half_lo;
+            while off <= half_hi {
+                if adx >= ady {
+                    written += rgb565_draw_line_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        dst_width_px,
+                        dst_height,
+                        x0,
+                        y0.saturating_add(off),
+                        x1,
+                        y1.saturating_add(off),
+                        color,
+                    );
+                } else {
+                    written += rgb565_draw_line_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        dst_width_px,
+                        dst_height,
+                        x0.saturating_add(off),
+                        y0,
+                        x1.saturating_add(off),
+                        y1,
+                        color,
+                    );
+                }
+                off += 1;
+            }
+        }
+        i += 1;
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) projected 8-vertex 3D wireframe cube
+/// renderer with distinct colors for the base square (`0..4`), vertical pillars (`0-4..3-7`),
+/// and top square (`4..8`) in a single call, returning total edge pixel draws.
+///
+/// Draws in painter's order (base, then pillars, then top) using Cohen-Sutherland clipped
+/// [`rgb565_draw_line_u32`] so partially or fully off-screen cubes clip cleanly with zero
+/// panics. Returns `0` without writing on invalid/truncated buffers or completely off-screen
+/// cubes (zero floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_wireframe_cube_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    verts: [(i32, i32); 8],
+    base_color: u16,
+    pillar_color: u16,
+    top_color: u16,
+) -> usize {
+    let mut written = 0usize;
+
+    // 1. Base square: 0-1, 1-2, 2-3, 3-0.
+    let mut i = 0usize;
+    while i < 4 {
+        let (x0, y0) = verts[i];
+        let (x1, y1) = verts[(i + 1) & 3];
+        written += rgb565_draw_line_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            base_color,
+        );
+        i += 1;
+    }
+
+    // 2. Vertical pillars: 0-4, 1-5, 2-6, 3-7.
+    let mut p = 0usize;
+    while p < 4 {
+        let (x0, y0) = verts[p];
+        let (x1, y1) = verts[p + 4];
+        written += rgb565_draw_line_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            pillar_color,
+        );
+        p += 1;
+    }
+
+    // 3. Top square: 4-5, 5-6, 6-7, 7-4.
+    let mut t = 0usize;
+    while t < 4 {
+        let (x0, y0) = verts[4 + t];
+        let (x1, y1) = verts[4 + ((t + 1) & 3)];
+        written += rgb565_draw_line_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            top_color,
+        );
+        t += 1;
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -30545,5 +30975,386 @@ mod tests {
             0
         );
         assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_line_quad_and_wireframe_cube_u32_match_oracles_octants_and_clips() {
+        let get_px = |buf: &[u32], idx: usize| -> u16 {
+            let w = buf[idx >> 1];
+            if (idx & 1) == 0 {
+                (w & 0xFFFF) as u16
+            } else {
+                (w >> 16) as u16
+            }
+        };
+        let set_px = |buf: &mut [u32], idx: usize, val: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (val as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((val as u32) << 16);
+            }
+        };
+
+        // Scalar Bresenham oracle with exact i128 Cohen-Sutherland clip for normal ranges.
+        let scalar_line_oracle = |buf: &mut [u32],
+                                  stride: usize,
+                                  w: usize,
+                                  h: usize,
+                                  x0: i32,
+                                  y0: i32,
+                                  x1: i32,
+                                  y1: i32,
+                                  color: u16|
+         -> usize {
+            let w_lim = (w - 1) as i128;
+            let h_lim = (h - 1) as i128;
+            let outcode = |x: i128, y: i128| -> u32 {
+                let mut c = 0u32;
+                if x < 0 {
+                    c |= 1;
+                } else if x > w_lim {
+                    c |= 2;
+                }
+                if y < 0 {
+                    c |= 4;
+                } else if y > h_lim {
+                    c |= 8;
+                }
+                c
+            };
+            let mut ax = x0 as i128;
+            let mut ay = y0 as i128;
+            let mut bx = x1 as i128;
+            let mut by = y1 as i128;
+            let mut oc0 = outcode(ax, ay);
+            let mut oc1 = outcode(bx, by);
+            loop {
+                if (oc0 | oc1) == 0 {
+                    break;
+                }
+                if (oc0 & oc1) != 0 {
+                    return 0;
+                }
+                let oc_out = if oc0 != 0 { oc0 } else { oc1 };
+                let (nx, ny) = if (oc_out & 4) != 0 {
+                    (ax + (bx - ax) * (-ay) / (by - ay), 0)
+                } else if (oc_out & 8) != 0 {
+                    (ax + (bx - ax) * (h_lim - ay) / (by - ay), h_lim)
+                } else if (oc_out & 2) != 0 {
+                    (w_lim, ay + (by - ay) * (w_lim - ax) / (bx - ax))
+                } else {
+                    (0, ay + (by - ay) * (-ax) / (bx - ax))
+                };
+                if oc_out == oc0 {
+                    ax = nx;
+                    ay = ny;
+                    oc0 = outcode(ax, ay);
+                } else {
+                    bx = nx;
+                    by = ny;
+                    oc1 = outcode(bx, by);
+                }
+            }
+            let x0i = ax as i32;
+            let y0i = ay as i32;
+            let x1i = bx as i32;
+            let y1i = by as i32;
+            let dx = (x1i - x0i).abs();
+            let dy = -(y1i - y0i).abs();
+            let sx = if x0i < x1i { 1 } else { -1 };
+            let sy = if y0i < y1i { 1 } else { -1 };
+            let mut err = dx + dy;
+            let mut cx = x0i;
+            let mut cy = y0i;
+            let mut count = 0usize;
+            loop {
+                set_px(buf, (cy as usize) * stride + (cx as usize), color);
+                count += 1;
+                if cx == x1i && cy == y1i {
+                    break;
+                }
+                let e2 = err * 2;
+                if e2 >= dy {
+                    err += dy;
+                    cx += sx;
+                }
+                if e2 <= dx {
+                    err += dx;
+                    cy += sy;
+                }
+            }
+            count
+        };
+
+        let bg = 0x1082_1082u32;
+        let line_col: u16 = 0x07E0;
+
+        // 1. All 8 octants + horizontal + vertical + degenerate + off-screen clipping.
+        for &(dw, dh, stride) in &[(40usize, 28usize, 40usize), (39, 27, 41)] {
+            let words = (stride * dh).div_ceil(2) + 2;
+            let base = vec![bg; words];
+
+            let lines: &[(i32, i32, i32, i32)] = &[
+                // Degenerate single pixel (even & odd x)
+                (10, 10, 10, 10),
+                (11, 10, 11, 10),
+                // Horizontal L->R & R->L (odd/even endpoints)
+                (2, 5, 35, 5),
+                (35, 6, 3, 6),
+                // Vertical T->B & B->T
+                (12, 2, 12, 24),
+                (13, 24, 13, 2),
+                // All 8 octants from (20, 14)
+                (20, 14, 34, 19), // +x, +y shallow
+                (20, 14, 25, 25), // +x, +y steep
+                (20, 14, 14, 25), // -x, +y steep
+                (20, 14, 6, 19),  // -x, +y shallow
+                (20, 14, 6, 9),   // -x, -y shallow
+                (20, 14, 15, 2),  // -x, -y steep
+                (20, 14, 25, 2),  // +x, -y steep
+                (20, 14, 34, 9),  // +x, -y shallow
+                // 45-degree diagonals
+                (4, 4, 22, 22),
+                (22, 4, 4, 22),
+                // Clipping across single and multiple viewport edges
+                (-10, 10, 50, 10),
+                (15, -8, 15, 40),
+                (-10, -5, 50, 35),
+                (50, -5, -10, 35),
+                (-12, 14, 20, -6),
+                (20, 34, 48, 14),
+                // Trivial & non-trivial off-screen rejects
+                (-20, -20, -2, -5),
+                (50, 5, 60, 20),
+                (-10, 20, 10, 45), // crosses corner outside screen
+            ];
+
+            for &(x0, y0, x1, y1) in lines {
+                let mut got = base.clone();
+                let mut want = base.clone();
+                let got_n =
+                    rgb565_draw_line_u32(&mut got, stride, dw, dh, x0, y0, x1, y1, line_col);
+                let want_n =
+                    scalar_line_oracle(&mut want, stride, dw, dh, x0, y0, x1, y1, line_col);
+                assert_eq!(
+                    got_n, want_n,
+                    "line count ({x0},{y0})->({x1},{y1}) s={stride}"
+                );
+                assert_eq!(got, want, "line pixels ({x0},{y0})->({x1},{y1}) s={stride}");
+            }
+
+            // Extreme huge coordinates (behind-camera projections) never overflow or panic.
+            let mut got_huge = base.clone();
+            let n_huge = rgb565_draw_line_u32(
+                &mut got_huge,
+                stride,
+                dw,
+                dh,
+                -2_000_000,
+                -1_000_000,
+                2_000_000,
+                1_000_000,
+                line_col,
+            );
+            assert!(n_huge > 0);
+            let mut got_ext_h = base.clone();
+            let n_ext_h = rgb565_draw_line_u32(
+                &mut got_ext_h,
+                stride,
+                dw,
+                dh,
+                -(1 << 30),
+                10,
+                1 << 30,
+                10,
+                line_col,
+            );
+            assert_eq!(n_ext_h, dw);
+        }
+
+        // 2. rgb565_draw_quad_u32: thickness 0, 1, 2 on rotated & clipped quads.
+        let (dw, dh, stride) = (48usize, 36usize, 48usize);
+        let words = (stride * dh).div_ceil(2) + 2;
+        let base = vec![bg; words];
+        let quad_col: u16 = 0xFFE0;
+        let quad_rot = [(10i32, 6i32), (34, 9), (38, 28), (13, 25)];
+        let quad_clip = [(-4i32, 8i32), (24, -5), (52, 22), (18, 40)];
+
+        let mut got_t0 = base.clone();
+        assert_eq!(
+            rgb565_draw_quad_u32(&mut got_t0, stride, dw, dh, quad_rot, 0, quad_col),
+            0
+        );
+        assert_eq!(got_t0, base);
+
+        for quad in [quad_rot, quad_clip] {
+            // thickness = 1 matches 4 scalar lines.
+            let mut got1 = base.clone();
+            let mut want1 = base.clone();
+            let n1 = rgb565_draw_quad_u32(&mut got1, stride, dw, dh, quad, 1, quad_col);
+            let mut wn1 = 0usize;
+            for i in 0..4 {
+                let (x0, y0) = quad[i];
+                let (x1, y1) = quad[(i + 1) & 3];
+                wn1 += scalar_line_oracle(&mut want1, stride, dw, dh, x0, y0, x1, y1, quad_col);
+            }
+            assert_eq!(n1, wn1);
+            assert_eq!(got1, want1);
+
+            // thickness = 2 matches parallel-offset 8 scalar lines.
+            let mut got2 = base.clone();
+            let mut want2 = base.clone();
+            let n2 = rgb565_draw_quad_u32(&mut got2, stride, dw, dh, quad, 2, quad_col);
+            let mut wn2 = 0usize;
+            for i in 0..4 {
+                let (x0, y0) = quad[i];
+                let (x1, y1) = quad[(i + 1) & 3];
+                let shallow = (x1 - x0).abs() >= (y1 - y0).abs();
+                for off in 0..=1i32 {
+                    if shallow {
+                        wn2 += scalar_line_oracle(
+                            &mut want2,
+                            stride,
+                            dw,
+                            dh,
+                            x0,
+                            y0 + off,
+                            x1,
+                            y1 + off,
+                            quad_col,
+                        );
+                    } else {
+                        wn2 += scalar_line_oracle(
+                            &mut want2,
+                            stride,
+                            dw,
+                            dh,
+                            x0 + off,
+                            y0,
+                            x1 + off,
+                            y1,
+                            quad_col,
+                        );
+                    }
+                }
+            }
+            assert_eq!(n2, wn2);
+            assert_eq!(got2, want2);
+        }
+
+        // 3. rgb565_draw_wireframe_cube_u32: 3 distinct colors, painter's order, clipped & off-screen.
+        let base_c: u16 = 0x001F;
+        let pillar_c: u16 = 0x07E0;
+        let top_c: u16 = 0xF800;
+        let cube = [
+            // Base 0..4
+            (10i32, 26i32),
+            (30, 29),
+            (36, 20),
+            (16, 17),
+            // Top 4..8
+            (8, 12),
+            (28, 15),
+            (34, 6),
+            (14, 3),
+        ];
+        let mut got_cube = base.clone();
+        let mut want_cube = base.clone();
+        let cn = rgb565_draw_wireframe_cube_u32(
+            &mut got_cube,
+            stride,
+            dw,
+            dh,
+            cube,
+            base_c,
+            pillar_c,
+            top_c,
+        );
+        let mut wcn = 0usize;
+        for &(a, b, col) in &[
+            (0usize, 1usize, base_c),
+            (1, 2, base_c),
+            (2, 3, base_c),
+            (3, 0, base_c),
+            (0, 4, pillar_c),
+            (1, 5, pillar_c),
+            (2, 6, pillar_c),
+            (3, 7, pillar_c),
+            (4, 5, top_c),
+            (5, 6, top_c),
+            (6, 7, top_c),
+            (7, 4, top_c),
+        ] {
+            wcn += scalar_line_oracle(
+                &mut want_cube,
+                stride,
+                dw,
+                dh,
+                cube[a].0,
+                cube[a].1,
+                cube[b].0,
+                cube[b].1,
+                col,
+            );
+        }
+        assert_eq!(cn, wcn);
+        assert_eq!(got_cube, want_cube);
+        // Verify painter's order: top vertices carry top_color.
+        for &(vx, vy) in &cube[4..8] {
+            assert_eq!(
+                get_px(&got_cube, (vy as usize) * stride + (vx as usize)),
+                top_c
+            );
+        }
+
+        // Completely off-screen cube returns 0 and leaves buffer untouched.
+        let off_cube = [
+            (-50, -50),
+            (-30, -50),
+            (-30, -30),
+            (-50, -30),
+            (-45, -60),
+            (-25, -60),
+            (-25, -40),
+            (-45, -40),
+        ];
+        let mut got_off = base.clone();
+        assert_eq!(
+            rgb565_draw_wireframe_cube_u32(
+                &mut got_off,
+                stride,
+                dw,
+                dh,
+                off_cube,
+                base_c,
+                pillar_c,
+                top_c,
+            ),
+            0
+        );
+        assert_eq!(got_off, base);
+
+        // 4. Truncated buffer returns 0 and leaves destination untouched.
+        let sentinel = [0xFACE_B00Cu32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_draw_line_u32(&mut trunc[..2], 16, 16, 4, 0, 0, 10, 3, line_col),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_wireframe_cube_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                4,
+                cube,
+                base_c,
+                pillar_c,
+                top_c,
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
     }
 }
