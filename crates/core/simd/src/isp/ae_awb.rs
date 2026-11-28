@@ -10961,6 +10961,204 @@ pub fn r8_upsample_2x2_nearest_band(
     }
 }
 
+#[inline(always)]
+const fn gauss_vcols_u32(t: u32, m: u32, b: u32) -> Col4 {
+    const EVEN: u32 = 0x00FF_00FF;
+    let ve = (t & EVEN) + ((m & EVEN) << 1) + (b & EVEN);
+    let vo = ((t >> 8) & EVEN) + (((m >> 8) & EVEN) << 1) + ((b >> 8) & EVEN);
+    (ve & 0xFFFF, vo & 0xFFFF, ve >> 16, vo >> 16)
+}
+
+#[inline(always)]
+const fn pack_gauss_word(prev_v: u32, v: Col4, next_v: u32) -> u32 {
+    let g0 = (prev_v + (v.0 << 1) + v.1 + 8) >> 4;
+    let g1 = (v.0 + (v.1 << 1) + v.2 + 8) >> 4;
+    let g2 = (v.1 + (v.2 << 1) + v.3 + 8) >> 4;
+    let g3 = (v.2 + (v.3 << 1) + next_v + 8) >> 4;
+    g0 | (g1 << 8) | (g2 << 16) | (g3 << 24)
+}
+
+#[inline(always)]
+const fn laplacian_clamp_u8(c4: u32, nbr_sum: u32) -> u32 {
+    let d = c4.abs_diff(nbr_sum);
+    if d > 255 { 255 } else { d }
+}
+
+#[inline(always)]
+const fn pack_laplacian_word(top: u32, mid: u32, bot: u32, prev_c: u32, next_c: u32) -> u32 {
+    const EVEN: u32 = 0x00FF_00FF;
+    let west = (mid << 8) | prev_c;
+    let east = (mid >> 8) | (next_c << 24);
+
+    let c4_e = (mid & EVEN) << 2;
+    let sum_e = (top & EVEN) + (bot & EVEN) + (west & EVEN) + (east & EVEN);
+
+    let c4_o = ((mid >> 8) & EVEN) << 2;
+    let sum_o =
+        ((top >> 8) & EVEN) + ((bot >> 8) & EVEN) + ((west >> 8) & EVEN) + ((east >> 8) & EVEN);
+
+    let d0 = laplacian_clamp_u8(c4_e & 0xFFFF, sum_e & 0xFFFF);
+    let d1 = laplacian_clamp_u8(c4_o & 0xFFFF, sum_o & 0xFFFF);
+    let d2 = laplacian_clamp_u8(c4_e >> 16, sum_e >> 16);
+    let d3 = laplacian_clamp_u8(c4_o >> 16, sum_o >> 16);
+    d0 | (d1 << 8) | (d2 << 16) | (d3 << 24)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) separable SWAR 3×3 Gaussian blur
+/// (`[1 2 1; 2 4 2; 1 2 1]`, rounded `(sum + 8) >> 4`) over packed `R8` grayscale (`4` pixels per
+/// `u32` load & store) with clamped borders and exact N-core band split parity.
+///
+/// Uses a sliding 4-column SWAR vertical accumulator (`3` aligned `u32` loads -> `1` aligned
+/// `u32` store per 4 pixels, zero redundant source loads, zero multiplies, zero divisions, zero
+/// floats).
+///
+/// Writes rows `y_range` into `dst_u32` starting at band-local row `0`. Requires `width_px` a
+/// non-zero multiple of `4`, `height >= 1`, and sufficient slice lengths; returns without writing
+/// on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_gaussian_3x3_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let row_words = width_px / 4;
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let max_y = height - 1;
+    let last_src_row = y_range.end.min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = y_range.start;
+    for dy in y_range {
+        let yt = dy.saturating_sub(1);
+        let yb = (dy + 1).min(max_y);
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + row_words];
+        let rm = &src_u32[dy * src_stride_u32..dy * src_stride_u32 + row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + row_words];
+
+        let mut v = gauss_vcols_u32(rt[0], rm[0], rb[0]);
+        let mut prev_v = v.0;
+
+        let mut wx = 0usize;
+        while wx + 1 < row_words {
+            let nv = gauss_vcols_u32(rt[wx + 1], rm[wx + 1], rb[wx + 1]);
+            drow[wx] = pack_gauss_word(prev_v, v, nv.0);
+            prev_v = v.3;
+            v = nv;
+            wx += 1;
+        }
+        drow[row_words - 1] = pack_gauss_word(prev_v, v, v.3);
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 4-neighbor 3×3 Laplacian magnitude
+/// filter `(|4 * c - (n + s + e + w)|).min(255)` over packed `R8` grayscale (`4` pixels per `u32`
+/// load & store) with clamped borders and exact N-core band split parity.
+///
+/// Slides the center `u32` word across the row (`3` aligned `u32` loads -> `1` aligned `u32` store
+/// per 4 pixels, zero redundant source loads, zero multiplies, zero divisions, zero floats) for
+/// crisp focus-peaking and texture-energy maps.
+///
+/// Writes rows `y_range` into `dst_u32` starting at band-local row `0`. Requires `width_px` a
+/// non-zero multiple of `4`, `height >= 1`, and sufficient slice lengths; returns without writing
+/// on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_laplacian_3x3_abs_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let row_words = width_px / 4;
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let max_y = height - 1;
+    let last_src_row = y_range.end.min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = y_range.start;
+    for dy in y_range {
+        let yt = dy.saturating_sub(1);
+        let yb = (dy + 1).min(max_y);
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + row_words];
+        let rm = &src_u32[dy * src_stride_u32..dy * src_stride_u32 + row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + row_words];
+
+        let mut mid = rm[0];
+        let mut prev_c = mid & 0xFF;
+
+        let mut wx = 0usize;
+        while wx + 1 < row_words {
+            let next_mid = rm[wx + 1];
+            drow[wx] = pack_laplacian_word(rt[wx], mid, rb[wx], prev_c, next_mid & 0xFF);
+            prev_c = mid >> 24;
+            mid = next_mid;
+            wx += 1;
+        }
+        drow[row_words - 1] =
+            pack_laplacian_word(rt[row_words - 1], mid, rb[row_words - 1], prev_c, mid >> 24);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -18744,6 +18942,169 @@ mod tests {
         r8_upsample_2x2_nearest_band(&src_ok, 1, 4, 2, &mut dst, 2, 0..3);
         r8_upsample_2x2_nearest_band(&src_ok, 1, 4, 2, &mut dst, 1, 0..2);
         r8_upsample_2x2_nearest_band(&src_ok, 1, 4, 2, &mut dst[..3], 2, 0..2);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn r8_gaussian_3x3_u32_and_laplacian_3x3_abs_match_oracles_and_splits() {
+        let mut seed = 0x2718_2818u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // 1. Both kernels across widths (including single-word w=4, h=1), extremes, padded
+        //    strides, tight dst, and 3-way uneven lock-free splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (4usize, 1usize, 0usize, 0usize),
+            (4, 2, 1, 2),
+            (4, 5, 2, 1),
+            (8, 1, 1, 1),
+            (8, 6, 2, 3),
+            (12, 7, 1, 1),
+            (20, 9, 3, 2),
+            (32, 11, 2, 2),
+        ] {
+            let rw = w / 4;
+            let s_stride = rw + s_pad;
+            let d_stride = rw + d_pad;
+            let mut src_bytes = vec![0u8; h * w];
+            let mut src = vec![0xDEAD_BEEFu32; h * s_stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    let mut b = [0u8; 4];
+                    for (lane, slot) in b.iter_mut().enumerate() {
+                        let x = wx * 4 + lane;
+                        let v = match (x * 7 + y * 13) % 10 {
+                            0 => 0,
+                            1 => 255,
+                            2 => 1,
+                            3 => 254,
+                            _ => (next_u32() & 0xFF) as u8,
+                        };
+                        *slot = v;
+                        src_bytes[y * w + x] = v;
+                    }
+                    src[y * s_stride + wx] = u32::from_le_bytes(b);
+                }
+            }
+
+            let px = |x: isize, y: isize| -> i32 {
+                let cx = x.clamp(0, (w - 1) as isize) as usize;
+                let cy = y.clamp(0, (h - 1) as isize) as usize;
+                src_bytes[cy * w + cx] as i32
+            };
+
+            let mut want_g = vec![0x55AA_55AAu32; h * d_stride];
+            let mut want_l = vec![0x55AA_55AAu32; h * d_stride];
+            for y in 0..h {
+                let yi = y as isize;
+                for wx in 0..rw {
+                    let mut og = [0u8; 4];
+                    let mut ol = [0u8; 4];
+                    for lane in 0..4 {
+                        let xi = (wx * 4 + lane) as isize;
+                        let gsum = px(xi - 1, yi - 1)
+                            + 2 * px(xi, yi - 1)
+                            + px(xi + 1, yi - 1)
+                            + 2 * px(xi - 1, yi)
+                            + 4 * px(xi, yi)
+                            + 2 * px(xi + 1, yi)
+                            + px(xi - 1, yi + 1)
+                            + 2 * px(xi, yi + 1)
+                            + px(xi + 1, yi + 1);
+                        og[lane] = ((gsum + 8) >> 4) as u8;
+
+                        let c = px(xi, yi);
+                        let lap = 4 * c
+                            - (px(xi, yi - 1) + px(xi, yi + 1) + px(xi - 1, yi) + px(xi + 1, yi));
+                        ol[lane] = lap.unsigned_abs().min(255) as u8;
+                    }
+                    want_g[y * d_stride + wx] = u32::from_le_bytes(og);
+                    want_l[y * d_stride + wx] = u32::from_le_bytes(ol);
+                }
+            }
+
+            // Gaussian single pass + tight + 3-way split
+            let mut got_g = vec![0x55AA_55AAu32; h * d_stride];
+            r8_gaussian_3x3_u32_band(&src, s_stride, w, h, &mut got_g, d_stride, 0..h);
+            assert_eq!(got_g, want_g, "gauss3x3 {w}x{h}");
+
+            let tight_len = (h - 1) * d_stride + rw;
+            let mut tight_g = vec![0x55AA_55AAu32; tight_len];
+            r8_gaussian_3x3_u32_band(&src, s_stride, w, h, &mut tight_g, d_stride, 0..h);
+            assert_eq!(tight_g, want_g[..tight_len], "gauss3x3 tight {w}x{h}");
+
+            // Laplacian single pass + tight + 3-way split
+            let mut got_l = vec![0x55AA_55AAu32; h * d_stride];
+            r8_laplacian_3x3_abs_band(&src, s_stride, w, h, &mut got_l, d_stride, 0..h);
+            assert_eq!(got_l, want_l, "laplacian3x3 {w}x{h}");
+
+            let mut tight_l = vec![0x55AA_55AAu32; tight_len];
+            r8_laplacian_3x3_abs_band(&src, s_stride, w, h, &mut tight_l, d_stride, 0..h);
+            assert_eq!(tight_l, want_l[..tight_len], "laplacian3x3 tight {w}x{h}");
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+
+                let mut sp_g = vec![0x55AA_55AAu32; h * d_stride];
+                let (g0, rest) = sp_g.split_at_mut(s1 * d_stride);
+                let (g1, g2) = rest.split_at_mut((s2 - s1) * d_stride);
+                r8_gaussian_3x3_u32_band(&src, s_stride, w, h, g0, d_stride, 0..s1);
+                r8_gaussian_3x3_u32_band(&src, s_stride, w, h, g1, d_stride, s1..s2);
+                if s2 < h {
+                    r8_gaussian_3x3_u32_band(&src, s_stride, w, h, g2, d_stride, s2..h);
+                }
+                assert_eq!(sp_g, want_g, "gauss3x3 3-way split {w}x{h}");
+
+                let mut sp_l = vec![0x55AA_55AAu32; h * d_stride];
+                let (l0, rest) = sp_l.split_at_mut(s1 * d_stride);
+                let (l1, l2) = rest.split_at_mut((s2 - s1) * d_stride);
+                r8_laplacian_3x3_abs_band(&src, s_stride, w, h, l0, d_stride, 0..s1);
+                r8_laplacian_3x3_abs_band(&src, s_stride, w, h, l1, d_stride, s1..s2);
+                if s2 < h {
+                    r8_laplacian_3x3_abs_band(&src, s_stride, w, h, l2, d_stride, s2..h);
+                }
+                assert_eq!(sp_l, want_l, "laplacian3x3 3-way split {w}x{h}");
+            }
+        }
+
+        // 2. Analytic invariants:
+        //    - Uniform plane: Gaussian preserves constant bit-for-bit; Laplacian is strictly 0.
+        //    - Isolated 255 impulse on 0 background: Gaussian peaks at (4*255+8)>>4 = 64;
+        //      Laplacian saturates at 255 on center & hits 255 on 4 orthogonal neighbors.
+        let flat = [0x9393_9393u32; 4 * 4];
+        let mut flat_g = [0u32; 4 * 4];
+        let mut flat_l = [0xFFFF_FFFFu32; 4 * 4];
+        r8_gaussian_3x3_u32_band(&flat, 4, 16, 4, &mut flat_g, 4, 0..4);
+        r8_laplacian_3x3_abs_band(&flat, 4, 16, 4, &mut flat_l, 4, 0..4);
+        assert_eq!(flat_g, flat);
+        assert!(flat_l.iter().all(|&w| w == 0));
+
+        let mut impulse = [0u32; 5 * 2]; // 8x5
+        impulse[2 * 2] = 0x00FF_0000; // pixel (2, 2) = 255
+        let mut imp_g = [0u32; 5 * 2];
+        let mut imp_l = [0u32; 5 * 2];
+        r8_gaussian_3x3_u32_band(&impulse, 2, 8, 5, &mut imp_g, 2, 0..5);
+        r8_laplacian_3x3_abs_band(&impulse, 2, 8, 5, &mut imp_l, 2, 0..5);
+        assert_eq!(imp_g[2 * 2].to_le_bytes()[2], 64);
+        assert_eq!(imp_l[2 * 2].to_le_bytes(), [0, 255, 255, 255]);
+        assert_eq!(imp_l[2].to_le_bytes()[2], 255);
+        assert_eq!(imp_l[3 * 2].to_le_bytes()[2], 255);
+
+        // 3. Invalid inputs leave destination untouched.
+        let src_ok = [0u32; 8];
+        let sentinel = [0x7777_8888u32; 4];
+        let mut dst = sentinel;
+        r8_gaussian_3x3_u32_band(&src_ok, 1, 0, 2, &mut dst, 1, 0..2);
+        r8_gaussian_3x3_u32_band(&src_ok, 2, 6, 2, &mut dst, 2, 0..2);
+        r8_gaussian_3x3_u32_band(&src_ok, 1, 4, 2, &mut dst, 1, 0..3);
+        r8_gaussian_3x3_u32_band(&src_ok[..1], 1, 4, 2, &mut dst, 1, 0..2);
+        r8_laplacian_3x3_abs_band(&src_ok, 1, 0, 2, &mut dst, 1, 0..2);
+        r8_laplacian_3x3_abs_band(&src_ok, 2, 6, 2, &mut dst, 2, 0..2);
+        r8_laplacian_3x3_abs_band(&src_ok, 1, 4, 2, &mut dst, 1, 0..3);
+        r8_laplacian_3x3_abs_band(&src_ok[..1], 1, 4, 2, &mut dst, 1, 0..2);
         assert_eq!(dst, sentinel);
     }
 }
