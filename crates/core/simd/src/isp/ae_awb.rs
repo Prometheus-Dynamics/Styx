@@ -14097,6 +14097,479 @@ pub fn bitplane_close_3x3_band(
     }
 }
 
+/// Morphological boundary extraction mode for [`bitplane_boundary_3x3_band`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundaryMode {
+    /// Internal 1-px contour (`src & !erode(src)`).
+    Inner,
+    /// External 1-px halo (`dilate(src) & !src`).
+    Outer,
+    /// Symmetric morphological gradient (`dilate(src) ^ erode(src)`, equal to `Inner | Outer`).
+    Gradient,
+}
+
+/// Lightweight summary returned by [`bitplane_boundary_3x3_band`].
+///
+/// All fields are `u32` (strictly `sb = 0`, `sh = 0` on RV32 `sret`), associative across arbitrary
+/// N-core band splits via [`Self::merge`] / [`Self::merged`]. When `boundary_pixels == 0`,
+/// `first_x` and `first_y` are `u32::MAX` and `last_x` and `last_y` are `0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitplaneBoundarySummary {
+    /// Number of active (`1`) pixels in the extracted boundary bitplane.
+    pub boundary_pixels: u32,
+    /// Number of active (`1`) pixels in the input source bitplane across `y_range`.
+    pub source_pixels: u32,
+    /// Leftmost active boundary X coordinate (`u32::MAX` when `boundary_pixels == 0`).
+    pub first_x: u32,
+    /// Rightmost active boundary X coordinate (`0` when `boundary_pixels == 0`).
+    pub last_x: u32,
+    /// Topmost active boundary Y coordinate (`u32::MAX` when `boundary_pixels == 0`).
+    pub first_y: u32,
+    /// Bottommost active boundary Y coordinate (`0` when `boundary_pixels == 0`).
+    pub last_y: u32,
+}
+
+impl BitplaneBoundarySummary {
+    /// Empty zero-count boundary summary.
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            boundary_pixels: 0,
+            source_pixels: 0,
+            first_x: u32::MAX,
+            last_x: 0,
+            first_y: u32::MAX,
+            last_y: 0,
+        }
+    }
+
+    /// Returns `true` when no boundary pixels were extracted.
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.boundary_pixels == 0
+    }
+
+    /// Associatively merges another band's boundary summary into `self` in place.
+    #[inline(always)]
+    pub const fn merge(&mut self, other: Self) {
+        self.source_pixels = self.source_pixels.saturating_add(other.source_pixels);
+        if other.boundary_pixels == 0 {
+            return;
+        }
+        if self.boundary_pixels == 0 {
+            self.boundary_pixels = other.boundary_pixels;
+            self.first_x = other.first_x;
+            self.last_x = other.last_x;
+            self.first_y = other.first_y;
+            self.last_y = other.last_y;
+            return;
+        }
+        self.boundary_pixels = self.boundary_pixels.saturating_add(other.boundary_pixels);
+        if other.first_x < self.first_x {
+            self.first_x = other.first_x;
+        }
+        if other.last_x > self.last_x {
+            self.last_x = other.last_x;
+        }
+        if other.first_y < self.first_y {
+            self.first_y = other.first_y;
+        }
+        if other.last_y > self.last_y {
+            self.last_y = other.last_y;
+        }
+    }
+
+    /// Returns the associative merge of `self` and `other`.
+    #[inline(always)]
+    pub const fn merged(mut self, other: Self) -> Self {
+        self.merge(other);
+        self
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bitplane_boundary_3x3_impl<const CROSS: bool, const MODE: u8>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) -> BitplaneBoundarySummary {
+    // MODE: 0 = Inner (src & !erode), 1 = Outer (dilate & !src), 2 = Gradient (dilate ^ erode).
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return BitplaneBoundarySummary::empty();
+    }
+    let row_words = width_px.div_ceil(32);
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return BitplaneBoundarySummary::empty();
+    }
+    let last_y_idx = height - 1;
+    let last_src_row = if y_range.end < last_y_idx {
+        y_range.end
+    } else {
+        last_y_idx
+    };
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return BitplaneBoundarySummary::empty();
+    };
+    let Some(req_dst) = (y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return BitplaneBoundarySummary::empty();
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return BitplaneBoundarySummary::empty();
+    }
+
+    let last_bit = (width_px - 1) & 31;
+    let tail_mask = u32::MAX >> (31 - last_bit);
+    let last_bit_mask = 1u32 << last_bit;
+
+    let mut boundary_pixels = 0u32;
+    let mut source_pixels = 0u32;
+    let mut acc_bnd = 0u32;
+    let mut acc_src = 0u32;
+    let mut batch = 0u32;
+    let mut left_wx = usize::MAX;
+    let mut left_or = 0u32;
+    let mut right_wx = 0usize;
+    let mut right_or = 0u32;
+    let mut first_y = usize::MAX;
+    let mut last_y = 0usize;
+
+    for y in y_range {
+        let yt = y.saturating_sub(1);
+        let yb = if y < last_y_idx { y + 1 } else { last_y_idx };
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + row_words];
+        let rm = &src_u32[y * src_stride_u32..y * src_stride_u32 + row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + row_words];
+        let drow = &mut dst_u32[y * dst_stride_u32..y * dst_stride_u32 + row_words];
+        let mut row_bnd_nz = 0u32;
+
+        if CROSS {
+            let mut m_cur = rm[0];
+            let mut m_prev = (m_cur & 1) << 31;
+            let mut wx = 0usize;
+            while wx + 1 < row_words {
+                let m_next = rm[wx + 1];
+                let out_w = if MODE == 0 {
+                    let he = bitplane_horiz_mid::<false>(m_prev, m_cur, m_next);
+                    let e = rt[wx] & he & rb[wx];
+                    m_cur & !e
+                } else if MODE == 1 {
+                    let hd = bitplane_horiz_mid::<true>(m_prev, m_cur, m_next);
+                    let d = rt[wx] | hd | rb[wx];
+                    d & !m_cur
+                } else {
+                    let he = bitplane_horiz_mid::<false>(m_prev, m_cur, m_next);
+                    let hd = bitplane_horiz_mid::<true>(m_prev, m_cur, m_next);
+                    let e = rt[wx] & he & rb[wx];
+                    let d = rt[wx] | hd | rb[wx];
+                    d ^ e
+                };
+                drow[wx] = out_w;
+                if (m_cur | out_w) != 0 {
+                    if m_cur != 0 {
+                        acc_src = acc_src.wrapping_add(popcount_bytes_u32(m_cur));
+                    }
+                    if out_w != 0 {
+                        row_bnd_nz |= out_w;
+                        update_bbox_word(
+                            wx,
+                            out_w,
+                            &mut left_wx,
+                            &mut left_or,
+                            &mut right_wx,
+                            &mut right_or,
+                        );
+                        acc_bnd = acc_bnd.wrapping_add(popcount_bytes_u32(out_w));
+                    }
+                    batch += 1;
+                    if batch == 31 {
+                        source_pixels = source_pixels.saturating_add(sum_u8x4_lanes(acc_src));
+                        boundary_pixels = boundary_pixels.saturating_add(sum_u8x4_lanes(acc_bnd));
+                        acc_src = 0;
+                        acc_bnd = 0;
+                        batch = 0;
+                    }
+                }
+                m_prev = m_cur;
+                m_cur = m_next;
+                wx += 1;
+            }
+
+            let last = row_words - 1;
+            let src_w = m_cur & tail_mask;
+            let out_w = if MODE == 0 {
+                let he = bitplane_horiz_last::<false>(m_prev, m_cur, tail_mask, last_bit_mask);
+                let e = (rt[last] & he & rb[last]) & tail_mask;
+                src_w & !e
+            } else if MODE == 1 {
+                let hd = bitplane_horiz_last::<true>(m_prev, m_cur, tail_mask, last_bit_mask);
+                let d = (rt[last] | hd | rb[last]) & tail_mask;
+                d & !src_w
+            } else {
+                let he = bitplane_horiz_last::<false>(m_prev, m_cur, tail_mask, last_bit_mask);
+                let hd = bitplane_horiz_last::<true>(m_prev, m_cur, tail_mask, last_bit_mask);
+                let e = (rt[last] & he & rb[last]) & tail_mask;
+                let d = (rt[last] | hd | rb[last]) & tail_mask;
+                d ^ e
+            };
+            drow[last] = out_w;
+            if (src_w | out_w) != 0 {
+                if src_w != 0 {
+                    acc_src = acc_src.wrapping_add(popcount_bytes_u32(src_w));
+                }
+                if out_w != 0 {
+                    row_bnd_nz |= out_w;
+                    update_bbox_word(
+                        last,
+                        out_w,
+                        &mut left_wx,
+                        &mut left_or,
+                        &mut right_wx,
+                        &mut right_or,
+                    );
+                    acc_bnd = acc_bnd.wrapping_add(popcount_bytes_u32(out_w));
+                }
+                batch += 1;
+                if batch == 31 {
+                    source_pixels = source_pixels.saturating_add(sum_u8x4_lanes(acc_src));
+                    boundary_pixels = boundary_pixels.saturating_add(sum_u8x4_lanes(acc_bnd));
+                    acc_src = 0;
+                    acc_bnd = 0;
+                    batch = 0;
+                }
+            }
+        } else {
+            let mut ve_cur = rt[0] & rm[0] & rb[0];
+            let mut ve_prev = (ve_cur & 1) << 31;
+            let mut vd_cur = rt[0] | rm[0] | rb[0];
+            let mut vd_prev = (vd_cur & 1) << 31;
+            let mut wx = 0usize;
+            while wx + 1 < row_words {
+                let ve_next = if MODE != 1 {
+                    rt[wx + 1] & rm[wx + 1] & rb[wx + 1]
+                } else {
+                    0
+                };
+                let vd_next = if MODE != 0 {
+                    rt[wx + 1] | rm[wx + 1] | rb[wx + 1]
+                } else {
+                    0
+                };
+                let src_w = rm[wx];
+                let out_w = if MODE == 0 {
+                    let e = bitplane_horiz_mid::<false>(ve_prev, ve_cur, ve_next);
+                    src_w & !e
+                } else if MODE == 1 {
+                    let d = bitplane_horiz_mid::<true>(vd_prev, vd_cur, vd_next);
+                    d & !src_w
+                } else {
+                    let e = bitplane_horiz_mid::<false>(ve_prev, ve_cur, ve_next);
+                    let d = bitplane_horiz_mid::<true>(vd_prev, vd_cur, vd_next);
+                    d ^ e
+                };
+                drow[wx] = out_w;
+                if (src_w | out_w) != 0 {
+                    if src_w != 0 {
+                        acc_src = acc_src.wrapping_add(popcount_bytes_u32(src_w));
+                    }
+                    if out_w != 0 {
+                        row_bnd_nz |= out_w;
+                        update_bbox_word(
+                            wx,
+                            out_w,
+                            &mut left_wx,
+                            &mut left_or,
+                            &mut right_wx,
+                            &mut right_or,
+                        );
+                        acc_bnd = acc_bnd.wrapping_add(popcount_bytes_u32(out_w));
+                    }
+                    batch += 1;
+                    if batch == 31 {
+                        source_pixels = source_pixels.saturating_add(sum_u8x4_lanes(acc_src));
+                        boundary_pixels = boundary_pixels.saturating_add(sum_u8x4_lanes(acc_bnd));
+                        acc_src = 0;
+                        acc_bnd = 0;
+                        batch = 0;
+                    }
+                }
+                ve_prev = ve_cur;
+                ve_cur = ve_next;
+                vd_prev = vd_cur;
+                vd_cur = vd_next;
+                wx += 1;
+            }
+
+            let last = row_words - 1;
+            let src_w = rm[last] & tail_mask;
+            let out_w = if MODE == 0 {
+                let e = bitplane_horiz_last::<false>(ve_prev, ve_cur, tail_mask, last_bit_mask);
+                src_w & !e
+            } else if MODE == 1 {
+                let d = bitplane_horiz_last::<true>(vd_prev, vd_cur, tail_mask, last_bit_mask);
+                d & !src_w
+            } else {
+                let e = bitplane_horiz_last::<false>(ve_prev, ve_cur, tail_mask, last_bit_mask);
+                let d = bitplane_horiz_last::<true>(vd_prev, vd_cur, tail_mask, last_bit_mask);
+                d ^ e
+            };
+            drow[last] = out_w;
+            if (src_w | out_w) != 0 {
+                if src_w != 0 {
+                    acc_src = acc_src.wrapping_add(popcount_bytes_u32(src_w));
+                }
+                if out_w != 0 {
+                    row_bnd_nz |= out_w;
+                    update_bbox_word(
+                        last,
+                        out_w,
+                        &mut left_wx,
+                        &mut left_or,
+                        &mut right_wx,
+                        &mut right_or,
+                    );
+                    acc_bnd = acc_bnd.wrapping_add(popcount_bytes_u32(out_w));
+                }
+                batch += 1;
+                if batch == 31 {
+                    source_pixels = source_pixels.saturating_add(sum_u8x4_lanes(acc_src));
+                    boundary_pixels = boundary_pixels.saturating_add(sum_u8x4_lanes(acc_bnd));
+                    acc_src = 0;
+                    acc_bnd = 0;
+                    batch = 0;
+                }
+            }
+        }
+
+        if row_bnd_nz != 0 {
+            if first_y == usize::MAX {
+                first_y = y;
+            }
+            last_y = y;
+        }
+    }
+
+    if batch != 0 {
+        source_pixels = source_pixels.saturating_add(sum_u8x4_lanes(acc_src));
+        boundary_pixels = boundary_pixels.saturating_add(sum_u8x4_lanes(acc_bnd));
+    }
+
+    if boundary_pixels == 0 {
+        return BitplaneBoundarySummary {
+            boundary_pixels: 0,
+            source_pixels,
+            first_x: u32::MAX,
+            last_x: 0,
+            first_y: u32::MAX,
+            last_y: 0,
+        };
+    }
+
+    let fx = left_wx * 32 + ctz_u32_swar(left_or) as usize;
+    let lx = right_wx * 32 + msb_u32_swar(right_or) as usize;
+    BitplaneBoundarySummary {
+        boundary_pixels,
+        source_pixels,
+        first_x: fx as u32,
+        last_x: lx as u32,
+        first_y: first_y as u32,
+        last_y: last_y as u32,
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass 3x3 morphological boundary
+/// extractor on a 1-bpp LSB-first bitplane over rows `y_range`.
+///
+/// Extracts [`BoundaryMode::Inner`] (`src & !erode`), [`BoundaryMode::Outer`] (`dilate & !src`),
+/// or [`BoundaryMode::Gradient`] (`dilate ^ erode`) for either [`MorphKernel::Box3x3`] or
+/// [`MorphKernel::Cross3x3`] in a single O(1)-register streaming pass while simultaneously
+/// returning a [`BitplaneBoundarySummary`] (boundary/source pixel counts and tight contour
+/// `first_x`/`last_x`/`first_y`/`last_y` bounds via helper-free SWAR).
+///
+/// Writes rows `y_range` into full-frame `dst_u32` at `y * dst_stride_u32` with clamped borders,
+/// dirty-tail immunity, and zero-masked unused upper tail bits. Associative and lock-free across
+/// disjoint `y_range` N-core splits via [`BitplaneBoundarySummary::merge`]; returns
+/// [`BitplaneBoundarySummary::empty`] without touching `dst_u32` on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_boundary_3x3_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    kernel: MorphKernel,
+    mode: BoundaryMode,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) -> BitplaneBoundarySummary {
+    match (kernel, mode) {
+        (MorphKernel::Box3x3, BoundaryMode::Inner) => bitplane_boundary_3x3_impl::<false, 0>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        (MorphKernel::Box3x3, BoundaryMode::Outer) => bitplane_boundary_3x3_impl::<false, 1>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        (MorphKernel::Box3x3, BoundaryMode::Gradient) => bitplane_boundary_3x3_impl::<false, 2>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        (MorphKernel::Cross3x3, BoundaryMode::Inner) => bitplane_boundary_3x3_impl::<true, 0>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        (MorphKernel::Cross3x3, BoundaryMode::Outer) => bitplane_boundary_3x3_impl::<true, 1>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        (MorphKernel::Cross3x3, BoundaryMode::Gradient) => bitplane_boundary_3x3_impl::<true, 2>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -25200,6 +25673,340 @@ mod tests {
             bitplane_close_3x3_band(&ok, 1, 32, 2, kernel, &mut dst, 1, 0..3);
             bitplane_close_3x3_band(&ok[..1], 1, 32, 2, kernel, &mut dst, 1, 0..2);
         }
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn bitplane_boundary_3x3_matches_two_pass_identities_and_splits() {
+        let cases: &[(usize, usize, usize, usize)] = &[
+            (1, 1, 0, 0),
+            (2, 1, 1, 0),
+            (1, 2, 0, 1),
+            (3, 3, 1, 1),
+            (7, 5, 2, 1),
+            (31, 7, 1, 0),
+            (32, 8, 0, 2),
+            (33, 9, 2, 1),
+            (63, 11, 1, 1),
+            (64, 12, 0, 1),
+            (65, 13, 2, 2),
+            (97, 19, 1, 2),
+        ];
+
+        for &(w, h, s_pad, d_pad) in cases {
+            let row_words = w.div_ceil(32);
+            let s_stride = row_words + s_pad;
+            let d_stride = row_words + d_pad;
+            let last_bit = (w - 1) & 31;
+            let tail_mask = u32::MAX >> (31 - last_bit);
+
+            let mut src = vec![0xFFFF_FFFFu32; h * s_stride];
+            let mut src_clean = vec![0u32; h * row_words];
+            let mut want_src_px = 0u32;
+            let mut rng = (w as u32).wrapping_mul(2654435761) ^ (h as u32).wrapping_mul(2246822519);
+            for y in 0..h {
+                for wi in 0..row_words {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let word = rng & rng.rotate_left(5);
+                    let clean = if wi + 1 == row_words {
+                        word & tail_mask
+                    } else {
+                        word
+                    };
+                    src_clean[y * row_words + wi] = clean;
+                    want_src_px += clean.count_ones();
+                    // Inject dirty upper tail bits in source.
+                    src[y * s_stride + wi] = if wi + 1 == row_words {
+                        clean | !tail_mask
+                    } else {
+                        clean
+                    };
+                }
+            }
+
+            let sentinel = 0x5A5A_A5A5u32;
+            for kernel in [MorphKernel::Box3x3, MorphKernel::Cross3x3] {
+                // Two-pass reference via bitplane_morph_3x3_band.
+                let mut erode = vec![0u32; h * row_words];
+                let mut dilate = vec![0u32; h * row_words];
+                bitplane_morph_3x3_band(
+                    &src,
+                    s_stride,
+                    w,
+                    h,
+                    kernel,
+                    false,
+                    &mut erode,
+                    row_words,
+                    0..h,
+                );
+                bitplane_morph_3x3_band(
+                    &src,
+                    s_stride,
+                    w,
+                    h,
+                    kernel,
+                    true,
+                    &mut dilate,
+                    row_words,
+                    0..h,
+                );
+
+                let mut want_inner = vec![0u32; h * row_words];
+                let mut want_outer = vec![0u32; h * row_words];
+                let mut want_grad = vec![0u32; h * row_words];
+                for i in 0..(h * row_words) {
+                    want_inner[i] = src_clean[i] & !erode[i];
+                    want_outer[i] = dilate[i] & !src_clean[i];
+                    want_grad[i] = dilate[i] ^ erode[i];
+                    // Algebraic identities: Gradient == Inner | Outer, Inner & Outer == 0.
+                    assert_eq!(want_grad[i], want_inner[i] | want_outer[i]);
+                    assert_eq!(want_inner[i] & want_outer[i], 0);
+                }
+
+                let modes = [
+                    (BoundaryMode::Inner, &want_inner),
+                    (BoundaryMode::Outer, &want_outer),
+                    (BoundaryMode::Gradient, &want_grad),
+                ];
+
+                let mut got_inner_buf = vec![0u32; h * d_stride];
+                let mut got_outer_buf = vec![0u32; h * d_stride];
+                let mut got_grad_buf = vec![0u32; h * d_stride];
+
+                for (mode, want_buf) in modes {
+                    // Exact scalar summary oracle on want_buf.
+                    let mut bnd_px = 0u32;
+                    let mut fx = u32::MAX;
+                    let mut lx = 0u32;
+                    let mut fy = u32::MAX;
+                    let mut ly = 0u32;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let bit = (want_buf[y * row_words + (x >> 5)] >> (x & 31)) & 1;
+                            if bit != 0 {
+                                bnd_px += 1;
+                                if (x as u32) < fx {
+                                    fx = x as u32;
+                                }
+                                if (x as u32) > lx {
+                                    lx = x as u32;
+                                }
+                                if (y as u32) < fy {
+                                    fy = y as u32;
+                                }
+                                if (y as u32) > ly {
+                                    ly = y as u32;
+                                }
+                            }
+                        }
+                    }
+                    let want_sum = BitplaneBoundarySummary {
+                        boundary_pixels: bnd_px,
+                        source_pixels: want_src_px,
+                        first_x: fx,
+                        last_x: lx,
+                        first_y: fy,
+                        last_y: ly,
+                    };
+
+                    let mut got = vec![sentinel; h * d_stride];
+                    let got_sum = bitplane_boundary_3x3_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        kernel,
+                        mode,
+                        &mut got,
+                        d_stride,
+                        0..h,
+                    );
+                    assert_eq!(got_sum, want_sum, "summary {kernel:?} {mode:?} {w}x{h}");
+                    assert_eq!(got_sum.is_empty(), bnd_px == 0);
+
+                    for y in 0..h {
+                        assert_eq!(
+                            &got[y * d_stride..y * d_stride + row_words],
+                            &want_buf[y * row_words..y * row_words + row_words],
+                            "bits {kernel:?} {mode:?} {w}x{h} y={y}"
+                        );
+                        for p in row_words..d_stride {
+                            assert_eq!(got[y * d_stride + p], sentinel);
+                        }
+                        assert_eq!(got[y * d_stride + row_words - 1] & !tail_mask, 0);
+                    }
+
+                    match mode {
+                        BoundaryMode::Inner => got_inner_buf.copy_from_slice(&got),
+                        BoundaryMode::Outer => got_outer_buf.copy_from_slice(&got),
+                        BoundaryMode::Gradient => got_grad_buf.copy_from_slice(&got),
+                    }
+
+                    // 3-way uneven split parity for both output bits and merged summary.
+                    if h >= 3 {
+                        let s1 = 1usize;
+                        let s2 = if (h * 2) / 3 > s1 + 1 {
+                            (h * 2) / 3
+                        } else if s1 + 1 < h {
+                            s1 + 1
+                        } else {
+                            h
+                        };
+                        let mut split_dst = vec![sentinel; h * d_stride];
+                        let m0 = bitplane_boundary_3x3_band(
+                            &src,
+                            s_stride,
+                            w,
+                            h,
+                            kernel,
+                            mode,
+                            &mut split_dst,
+                            d_stride,
+                            0..s1,
+                        );
+                        assert_eq!(
+                            &split_dst[s1 * d_stride..],
+                            &vec![sentinel; (h - s1) * d_stride][..],
+                            "boundary leaked past y_range"
+                        );
+                        let m1 = bitplane_boundary_3x3_band(
+                            &src,
+                            s_stride,
+                            w,
+                            h,
+                            kernel,
+                            mode,
+                            &mut split_dst,
+                            d_stride,
+                            s1..s2,
+                        );
+                        let m2 = if s2 < h {
+                            bitplane_boundary_3x3_band(
+                                &src,
+                                s_stride,
+                                w,
+                                h,
+                                kernel,
+                                mode,
+                                &mut split_dst,
+                                d_stride,
+                                s2..h,
+                            )
+                        } else {
+                            BitplaneBoundarySummary::empty()
+                        };
+                        assert_eq!(split_dst, got, "split bits {kernel:?} {mode:?} {w}x{h}");
+                        let mut merged = m0;
+                        merged.merge(m1);
+                        let merged = merged.merged(m2);
+                        assert_eq!(
+                            merged, want_sum,
+                            "split summary {kernel:?} {mode:?} {w}x{h}"
+                        );
+                    }
+                }
+
+                // Direct output identity check: Gradient == Inner | Outer, Inner & Outer == 0.
+                for y in 0..h {
+                    for wi in 0..row_words {
+                        let idx = y * d_stride + wi;
+                        assert_eq!(got_grad_buf[idx], got_inner_buf[idx] | got_outer_buf[idx]);
+                        assert_eq!(got_inner_buf[idx] & got_outer_buf[idx], 0);
+                    }
+                }
+            }
+        }
+
+        // Solid all-ones image: boundary_pixels == 0 (clamped border!), source_pixels == w*h,
+        // associative merge preserves source_pixels even when all bands have zero boundary.
+        let solid = vec![0xFFFF_FFFFu32; 6 * 2];
+        let mut solid_out = vec![0x1234_5678u32; 6 * 2];
+        let s_full = bitplane_boundary_3x3_band(
+            &solid,
+            2,
+            40,
+            6,
+            MorphKernel::Box3x3,
+            BoundaryMode::Gradient,
+            &mut solid_out,
+            2,
+            0..6,
+        );
+        assert_eq!(s_full.boundary_pixels, 0);
+        assert_eq!(s_full.source_pixels, 240);
+        assert_eq!(s_full.first_x, u32::MAX);
+        assert_eq!(s_full.last_x, 0);
+        let sa = bitplane_boundary_3x3_band(
+            &solid,
+            2,
+            40,
+            6,
+            MorphKernel::Box3x3,
+            BoundaryMode::Gradient,
+            &mut solid_out,
+            2,
+            0..2,
+        );
+        let sb = bitplane_boundary_3x3_band(
+            &solid,
+            2,
+            40,
+            6,
+            MorphKernel::Box3x3,
+            BoundaryMode::Gradient,
+            &mut solid_out,
+            2,
+            2..6,
+        );
+        assert_eq!(sa.merged(sb), s_full);
+
+        // Invalid inputs return empty summary and leave destination untouched.
+        let ok = [0xFFFF_FFFFu32; 8];
+        let sentinel = [0x2468_1357u32; 4];
+        let mut dst = sentinel;
+        assert_eq!(
+            bitplane_boundary_3x3_band(
+                &ok,
+                1,
+                0,
+                2,
+                MorphKernel::Box3x3,
+                BoundaryMode::Inner,
+                &mut dst,
+                1,
+                0..2
+            ),
+            BitplaneBoundarySummary::empty()
+        );
+        assert_eq!(
+            bitplane_boundary_3x3_band(
+                &ok,
+                1,
+                32,
+                2,
+                MorphKernel::Cross3x3,
+                BoundaryMode::Outer,
+                &mut dst,
+                1,
+                0..3
+            ),
+            BitplaneBoundarySummary::empty()
+        );
+        assert_eq!(
+            bitplane_boundary_3x3_band(
+                &ok[..1],
+                1,
+                32,
+                2,
+                MorphKernel::Box3x3,
+                BoundaryMode::Gradient,
+                &mut dst,
+                1,
+                0..2
+            ),
+            BitplaneBoundarySummary::empty()
+        );
         assert_eq!(dst, sentinel);
     }
 }
