@@ -13580,6 +13580,523 @@ pub fn rgb565_rotate_90_ccw_u32_band(
     }
 }
 
+/// Structuring element shape for 3x3 binary bitplane morphology kernels
+/// ([`bitplane_morph_3x3_band`], [`bitplane_open_3x3_band`], [`bitplane_close_3x3_band`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MorphKernel {
+    /// 8-connected 3x3 square neighborhood (all 9 pixels).
+    Box3x3,
+    /// 4-connected 3x3 plus/cross neighborhood (center + N/S/E/W, 5 pixels).
+    Cross3x3,
+}
+
+#[inline(always)]
+const fn bitplane_horiz_mid<const DILATE: bool>(prev: u32, cur: u32, next: u32) -> u32 {
+    let left = (cur << 1) | (prev >> 31);
+    let right = (cur >> 1) | (next << 31);
+    if DILATE {
+        left | cur | right
+    } else {
+        left & cur & right
+    }
+}
+
+#[inline(always)]
+const fn bitplane_horiz_last<const DILATE: bool>(
+    prev: u32,
+    cur: u32,
+    tail_mask: u32,
+    last_bit_mask: u32,
+) -> u32 {
+    let v = cur & tail_mask;
+    let left = (v << 1) | (prev >> 31);
+    let right = (v >> 1) | (v & last_bit_mask);
+    let res = if DILATE {
+        left | v | right
+    } else {
+        left & v & right
+    };
+    res & tail_mask
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bitplane_morph_3x3_full_impl<const DILATE: bool, const CROSS: bool>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return;
+    }
+    let row_words = width_px.div_ceil(32);
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let max_y = height - 1;
+    let last_src_row = y_range.end.min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let last_bit = (width_px - 1) & 31;
+    let tail_mask = u32::MAX >> (31 - last_bit);
+    let last_bit_mask = 1u32 << last_bit;
+
+    for y in y_range {
+        let yt = y.saturating_sub(1);
+        let yb = (y + 1).min(max_y);
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + row_words];
+        let rm = &src_u32[y * src_stride_u32..y * src_stride_u32 + row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + row_words];
+        let drow = &mut dst_u32[y * dst_stride_u32..y * dst_stride_u32 + row_words];
+
+        if CROSS {
+            let mut m_cur = rm[0];
+            let mut m_prev = (m_cur & 1) << 31;
+            let mut wx = 0usize;
+            while wx + 1 < row_words {
+                let m_next = rm[wx + 1];
+                let h = bitplane_horiz_mid::<DILATE>(m_prev, m_cur, m_next);
+                drow[wx] = if DILATE {
+                    rt[wx] | h | rb[wx]
+                } else {
+                    rt[wx] & h & rb[wx]
+                };
+                m_prev = m_cur;
+                m_cur = m_next;
+                wx += 1;
+            }
+            let h = bitplane_horiz_last::<DILATE>(m_prev, m_cur, tail_mask, last_bit_mask);
+            let out = if DILATE {
+                rt[row_words - 1] | h | rb[row_words - 1]
+            } else {
+                rt[row_words - 1] & h & rb[row_words - 1]
+            };
+            drow[row_words - 1] = out & tail_mask;
+        } else {
+            let mut v_cur = if DILATE {
+                rt[0] | rm[0] | rb[0]
+            } else {
+                rt[0] & rm[0] & rb[0]
+            };
+            let mut v_prev = (v_cur & 1) << 31;
+            let mut wx = 0usize;
+            while wx + 1 < row_words {
+                let v_next = if DILATE {
+                    rt[wx + 1] | rm[wx + 1] | rb[wx + 1]
+                } else {
+                    rt[wx + 1] & rm[wx + 1] & rb[wx + 1]
+                };
+                drow[wx] = bitplane_horiz_mid::<DILATE>(v_prev, v_cur, v_next);
+                v_prev = v_cur;
+                v_cur = v_next;
+                wx += 1;
+            }
+            drow[row_words - 1] =
+                bitplane_horiz_last::<DILATE>(v_prev, v_cur, tail_mask, last_bit_mask);
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 32-pixels-per-word 1-bpp LSB-first
+/// bitplane 3x3 morphological erosion or dilation with selectable [`MorphKernel::Box3x3`]
+/// (8-connected) or [`MorphKernel::Cross3x3`] (4-connected) structuring element.
+///
+/// Writes rows `y_range` into full-frame `dst_u32` at `y * dst_stride_u32` with clamped borders,
+/// dirty-tail immunity, and zero-masked unused upper tail bits. Lock-free across disjoint
+/// `y_range` N-core splits; returns silently without touching `dst_u32` on invalid inputs
+/// (zero floats, zero heap, zero `core::fmt`).
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_morph_3x3_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    kernel: MorphKernel,
+    dilate: bool,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    match (kernel, dilate) {
+        (MorphKernel::Box3x3, false) => bitplane_morph_3x3_full_impl::<false, false>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        (MorphKernel::Box3x3, true) => bitplane_morph_3x3_full_impl::<true, false>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        (MorphKernel::Cross3x3, false) => bitplane_morph_3x3_full_impl::<false, true>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        (MorphKernel::Cross3x3, true) => bitplane_morph_3x3_full_impl::<true, true>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+    }
+}
+
+#[inline(always)]
+const fn bp_combine3<const DILATE: bool>(a: u32, b: u32, c: u32) -> u32 {
+    if DILATE { a | b | c } else { a & b & c }
+}
+
+#[inline(always)]
+const fn bp_combine2<const DILATE: bool>(a: u32, b: u32) -> u32 {
+    if DILATE { a | b } else { a & b }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bitplane_compound_3x3_impl<const S1_DILATE: bool, const S2_DILATE: bool, const CROSS: bool>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return;
+    }
+    let row_words = width_px.div_ceil(32);
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let max_y = height - 1;
+    let last_src_row = (y_range.end + 1).min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let last_bit = (width_px - 1) & 31;
+    let tail_mask = u32::MAX >> (31 - last_bit);
+    let last_bit_mask = 1u32 << last_bit;
+
+    for y in y_range {
+        let yt = y.saturating_sub(1);
+        let yb = (y + 1).min(max_y);
+        let rt0_off = yt.saturating_sub(1) * src_stride_u32;
+        let rt1_off = yt * src_stride_u32;
+        let rt2_off = (yt + 1).min(max_y) * src_stride_u32;
+        let rm1_off = y * src_stride_u32;
+        let rb0_off = yb.saturating_sub(1) * src_stride_u32;
+        let rb1_off = yb * src_stride_u32;
+        let rb2_off = (yb + 1).min(max_y) * src_stride_u32;
+        let rt0 = &src_u32[rt0_off..rt0_off + row_words];
+        let rt1 = &src_u32[rt1_off..rt1_off + row_words];
+        let rt2 = &src_u32[rt2_off..rt2_off + row_words];
+        let rm1 = &src_u32[rm1_off..rm1_off + row_words];
+        let rb0 = &src_u32[rb0_off..rb0_off + row_words];
+        let rb1 = &src_u32[rb1_off..rb1_off + row_words];
+        let rb2 = &src_u32[rb2_off..rb2_off + row_words];
+        let drow = &mut dst_u32[y * dst_stride_u32..y * dst_stride_u32 + row_words];
+
+        if !CROSS {
+            let v0t = bp_combine3::<S1_DILATE>(rt0[0], rt1[0], rt2[0]);
+            let v0m = bp_combine3::<S1_DILATE>(rt1[0], rm1[0], rb1[0]);
+            let v0b = bp_combine3::<S1_DILATE>(rb0[0], rb1[0], rb2[0]);
+
+            if row_words == 1 {
+                let et = bitplane_horiz_last::<S1_DILATE>(
+                    (v0t & 1) << 31,
+                    v0t,
+                    tail_mask,
+                    last_bit_mask,
+                );
+                let em = bitplane_horiz_last::<S1_DILATE>(
+                    (v0m & 1) << 31,
+                    v0m,
+                    tail_mask,
+                    last_bit_mask,
+                );
+                let eb = bitplane_horiz_last::<S1_DILATE>(
+                    (v0b & 1) << 31,
+                    v0b,
+                    tail_mask,
+                    last_bit_mask,
+                );
+                let vd0 = bp_combine3::<S2_DILATE>(et, em, eb);
+                drow[0] = bitplane_horiz_last::<S2_DILATE>(
+                    (vd0 & 1) << 31,
+                    vd0,
+                    tail_mask,
+                    last_bit_mask,
+                );
+                continue;
+            }
+
+            let mut vp_t = v0t;
+            let mut vp_m = v0m;
+            let mut vp_b = v0b;
+            let mut vc_t = bp_combine3::<S1_DILATE>(rt0[1], rt1[1], rt2[1]);
+            let mut vc_m = bp_combine3::<S1_DILATE>(rt1[1], rm1[1], rb1[1]);
+            let mut vc_b = bp_combine3::<S1_DILATE>(rb0[1], rb1[1], rb2[1]);
+
+            let et0 = bitplane_horiz_mid::<S1_DILATE>((v0t & 1) << 31, v0t, vc_t);
+            let em0 = bitplane_horiz_mid::<S1_DILATE>((v0m & 1) << 31, v0m, vc_m);
+            let eb0 = bitplane_horiz_mid::<S1_DILATE>((v0b & 1) << 31, v0b, vc_b);
+            let mut vd_cur = bp_combine3::<S2_DILATE>(et0, em0, eb0);
+            let mut vd_prev = (vd_cur & 1) << 31;
+
+            let mut wx = 0usize;
+            while wx + 2 < row_words {
+                let k = wx + 2;
+                let vn_t = bp_combine3::<S1_DILATE>(rt0[k], rt1[k], rt2[k]);
+                let vn_m = bp_combine3::<S1_DILATE>(rt1[k], rm1[k], rb1[k]);
+                let vn_b = bp_combine3::<S1_DILATE>(rb0[k], rb1[k], rb2[k]);
+                let et = bitplane_horiz_mid::<S1_DILATE>(vp_t, vc_t, vn_t);
+                let em = bitplane_horiz_mid::<S1_DILATE>(vp_m, vc_m, vn_m);
+                let eb = bitplane_horiz_mid::<S1_DILATE>(vp_b, vc_b, vn_b);
+                let vd_next = bp_combine3::<S2_DILATE>(et, em, eb);
+                drow[wx] = bitplane_horiz_mid::<S2_DILATE>(vd_prev, vd_cur, vd_next);
+                vp_t = vc_t;
+                vp_m = vc_m;
+                vp_b = vc_b;
+                vc_t = vn_t;
+                vc_m = vn_m;
+                vc_b = vn_b;
+                vd_prev = vd_cur;
+                vd_cur = vd_next;
+                wx += 1;
+            }
+
+            let et_last = bitplane_horiz_last::<S1_DILATE>(vp_t, vc_t, tail_mask, last_bit_mask);
+            let em_last = bitplane_horiz_last::<S1_DILATE>(vp_m, vc_m, tail_mask, last_bit_mask);
+            let eb_last = bitplane_horiz_last::<S1_DILATE>(vp_b, vc_b, tail_mask, last_bit_mask);
+            let vd_last = bp_combine3::<S2_DILATE>(et_last, em_last, eb_last);
+            drow[row_words - 2] = bitplane_horiz_mid::<S2_DILATE>(vd_prev, vd_cur, vd_last);
+            drow[row_words - 1] =
+                bitplane_horiz_last::<S2_DILATE>(vd_cur, vd_last, tail_mask, last_bit_mask);
+        } else {
+            let m0t = rt1[0];
+            let m0m = rm1[0];
+            let m0b = rb1[0];
+
+            if row_words == 1 {
+                let ht = bitplane_horiz_last::<S1_DILATE>(
+                    (m0t & 1) << 31,
+                    m0t,
+                    tail_mask,
+                    last_bit_mask,
+                );
+                let hm = bitplane_horiz_last::<S1_DILATE>(
+                    (m0m & 1) << 31,
+                    m0m,
+                    tail_mask,
+                    last_bit_mask,
+                );
+                let hb = bitplane_horiz_last::<S1_DILATE>(
+                    (m0b & 1) << 31,
+                    m0b,
+                    tail_mask,
+                    last_bit_mask,
+                );
+                let et = bp_combine3::<S1_DILATE>(rt0[0], ht, rt2[0]) & tail_mask;
+                let em = bp_combine3::<S1_DILATE>(rt1[0], hm, rb1[0]) & tail_mask;
+                let eb = bp_combine3::<S1_DILATE>(rb0[0], hb, rb2[0]) & tail_mask;
+                let etb = bp_combine2::<S2_DILATE>(et, eb);
+                let hm2 =
+                    bitplane_horiz_last::<S2_DILATE>((em & 1) << 31, em, tail_mask, last_bit_mask);
+                drow[0] = bp_combine2::<S2_DILATE>(etb, hm2) & tail_mask;
+                continue;
+            }
+
+            let mut mp_t = m0t;
+            let mut mp_m = m0m;
+            let mut mp_b = m0b;
+            let mut mc_t = rt1[1];
+            let mut mc_m = rm1[1];
+            let mut mc_b = rb1[1];
+
+            let ht0 = bitplane_horiz_mid::<S1_DILATE>((m0t & 1) << 31, m0t, mc_t);
+            let hm0 = bitplane_horiz_mid::<S1_DILATE>((m0m & 1) << 31, m0m, mc_m);
+            let hb0 = bitplane_horiz_mid::<S1_DILATE>((m0b & 1) << 31, m0b, mc_b);
+            let et0 = bp_combine3::<S1_DILATE>(rt0[0], ht0, rt2[0]);
+            let mut em_cur = bp_combine3::<S1_DILATE>(rt1[0], hm0, rb1[0]);
+            let eb0 = bp_combine3::<S1_DILATE>(rb0[0], hb0, rb2[0]);
+            let mut etb_cur = bp_combine2::<S2_DILATE>(et0, eb0);
+            let mut em_prev = (em_cur & 1) << 31;
+
+            let mut wx = 0usize;
+            while wx + 2 < row_words {
+                let k = wx + 1;
+                let mn_t = rt1[k + 1];
+                let mn_m = rm1[k + 1];
+                let mn_b = rb1[k + 1];
+                let ht = bitplane_horiz_mid::<S1_DILATE>(mp_t, mc_t, mn_t);
+                let hm = bitplane_horiz_mid::<S1_DILATE>(mp_m, mc_m, mn_m);
+                let hb = bitplane_horiz_mid::<S1_DILATE>(mp_b, mc_b, mn_b);
+                let et = bp_combine3::<S1_DILATE>(rt0[k], ht, rt2[k]);
+                let em_next = bp_combine3::<S1_DILATE>(rt1[k], hm, rb1[k]);
+                let eb = bp_combine3::<S1_DILATE>(rb0[k], hb, rb2[k]);
+                let etb_next = bp_combine2::<S2_DILATE>(et, eb);
+                let hm2 = bitplane_horiz_mid::<S2_DILATE>(em_prev, em_cur, em_next);
+                drow[wx] = bp_combine2::<S2_DILATE>(etb_cur, hm2);
+                mp_t = mc_t;
+                mp_m = mc_m;
+                mp_b = mc_b;
+                mc_t = mn_t;
+                mc_m = mn_m;
+                mc_b = mn_b;
+                em_prev = em_cur;
+                em_cur = em_next;
+                etb_cur = etb_next;
+                wx += 1;
+            }
+
+            let last = row_words - 1;
+            let ht_last = bitplane_horiz_last::<S1_DILATE>(mp_t, mc_t, tail_mask, last_bit_mask);
+            let hm_last = bitplane_horiz_last::<S1_DILATE>(mp_m, mc_m, tail_mask, last_bit_mask);
+            let hb_last = bitplane_horiz_last::<S1_DILATE>(mp_b, mc_b, tail_mask, last_bit_mask);
+            let et_last = bp_combine3::<S1_DILATE>(rt0[last], ht_last, rt2[last]) & tail_mask;
+            let em_last = bp_combine3::<S1_DILATE>(rt1[last], hm_last, rb1[last]) & tail_mask;
+            let eb_last = bp_combine3::<S1_DILATE>(rb0[last], hb_last, rb2[last]) & tail_mask;
+            let etb_last = bp_combine2::<S2_DILATE>(et_last, eb_last);
+
+            let hm2_prev = bitplane_horiz_mid::<S2_DILATE>(em_prev, em_cur, em_last);
+            drow[last - 1] = bp_combine2::<S2_DILATE>(etb_cur, hm2_prev);
+            let hm2_last =
+                bitplane_horiz_last::<S2_DILATE>(em_cur, em_last, tail_mask, last_bit_mask);
+            drow[last] = bp_combine2::<S2_DILATE>(etb_last, hm2_last) & tail_mask;
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass zero-scratch 3x3
+/// morphological **opening** (`dilate(erode(src))`) on a 1-bpp LSB-first bitplane.
+///
+/// Removes isolated speckles and thin noise bridges in a single fused pass with O(1) register
+/// state (zero intermediate frame buffer, zero heap, zero floats, zero `core::fmt`). Bit-exact
+/// with two-pass [`bitplane_morph_3x3_band`] erosion followed by dilation for both
+/// [`MorphKernel::Box3x3`] and [`MorphKernel::Cross3x3`]. Lock-free across disjoint `y_range`
+/// N-core splits; returns silently without touching `dst_u32` on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_open_3x3_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    kernel: MorphKernel,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    match kernel {
+        MorphKernel::Box3x3 => bitplane_compound_3x3_impl::<false, true, false>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        MorphKernel::Cross3x3 => bitplane_compound_3x3_impl::<false, true, true>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass zero-scratch 3x3
+/// morphological **closing** (`erode(dilate(src))`) on a 1-bpp LSB-first bitplane.
+///
+/// Fills small pinholes and narrow cracks in a single fused pass with O(1) register state
+/// (zero intermediate frame buffer, zero heap, zero floats, zero `core::fmt`). Bit-exact with
+/// two-pass [`bitplane_morph_3x3_band`] dilation followed by erosion for both
+/// [`MorphKernel::Box3x3`] and [`MorphKernel::Cross3x3`]. Lock-free across disjoint `y_range`
+/// N-core splits; returns silently without touching `dst_u32` on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_close_3x3_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    kernel: MorphKernel,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    match kernel {
+        MorphKernel::Box3x3 => bitplane_compound_3x3_impl::<true, false, false>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+        MorphKernel::Cross3x3 => bitplane_compound_3x3_impl::<true, false, true>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            dst_u32,
+            dst_stride_u32,
+            y_range,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24199,6 +24716,490 @@ mod tests {
         rgb565_rotate_90_ccw_u32_band(&ok, 2, 4, 2, &mut dst, 1, 1..3);
         rgb565_rotate_90_ccw_u32_band(&ok, 2, 4, 2, &mut dst, 1, 0..6);
         rgb565_rotate_90_ccw_u32_band(&ok[..2], 2, 4, 2, &mut dst, 1, 0..4);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn bitplane_morph_open_close_box_and_cross_match_oracles_laws_and_splits() {
+        let scalar_morph = |bits: &[u32],
+                            stride: usize,
+                            w: usize,
+                            h: usize,
+                            kernel: MorphKernel,
+                            dilate: bool|
+         -> Vec<u32> {
+            let row_words = w.div_ceil(32);
+            let mut out = vec![0u32; h * row_words];
+            let get = |x: usize, y: usize| -> bool {
+                ((bits[y * stride + (x >> 5)] >> (x & 31)) & 1) != 0
+            };
+            for y in 0..h {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(h - 1);
+                for x in 0..w {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(w - 1);
+                    let val = match kernel {
+                        MorphKernel::Box3x3 => {
+                            let mut acc = !dilate;
+                            for ny in [ym, y, yp] {
+                                for nx in [xm, x, xp] {
+                                    let b = get(nx, ny);
+                                    acc = if dilate { acc | b } else { acc & b };
+                                }
+                            }
+                            acc
+                        }
+                        MorphKernel::Cross3x3 => {
+                            let pts = [get(x, ym), get(xm, y), get(x, y), get(xp, y), get(x, yp)];
+                            if dilate {
+                                pts.iter().any(|&b| b)
+                            } else {
+                                pts.iter().all(|&b| b)
+                            }
+                        }
+                    };
+                    if val {
+                        out[y * row_words + (x >> 5)] |= 1u32 << (x & 31);
+                    }
+                }
+            }
+            out
+        };
+
+        let is_subset = |a: &[u32], b: &[u32], stride: usize, row_words: usize, h: usize| -> bool {
+            for y in 0..h {
+                for wi in 0..row_words {
+                    let av = a[y * stride + wi];
+                    let bv = b[y * stride + wi];
+                    if (av & !bv) != 0 {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        let cases: &[(usize, usize, usize, usize)] = &[
+            (1, 1, 0, 0),
+            (2, 1, 1, 0),
+            (1, 2, 0, 1),
+            (2, 2, 1, 1),
+            (3, 3, 0, 2),
+            (7, 5, 2, 1),
+            (31, 7, 1, 0),
+            (32, 8, 0, 2),
+            (33, 9, 2, 1),
+            (63, 11, 1, 1),
+            (64, 12, 0, 1),
+            (65, 13, 2, 2),
+            (97, 19, 1, 2),
+        ];
+
+        for &(w, h, s_pad, d_pad) in cases {
+            let row_words = w.div_ceil(32);
+            let s_stride = row_words + s_pad;
+            let d_stride = row_words + d_pad;
+            let last_bit = (w - 1) & 31;
+            let tail_mask = u32::MAX >> (31 - last_bit);
+
+            let mut src = vec![0xFFFF_FFFFu32; h * s_stride];
+            let mut src_clean = vec![0u32; h * row_words];
+            let mut rng = (w as u32).wrapping_mul(2654435761) ^ (h as u32).wrapping_mul(2246822519);
+            for y in 0..h {
+                for wi in 0..row_words {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    // Mix dense and sparser bit patterns so opening/closing produce rich outputs.
+                    let word = rng & rng.rotate_left(7);
+                    let clean = if wi + 1 == row_words {
+                        word & tail_mask
+                    } else {
+                        word
+                    };
+                    src_clean[y * row_words + wi] = clean;
+                    // Inject dirty upper padding bits into src on the final word.
+                    src[y * s_stride + wi] = if wi + 1 == row_words {
+                        clean | !tail_mask
+                    } else {
+                        clean
+                    };
+                }
+            }
+
+            let mut box_e_full = vec![0u32; h * row_words];
+            let mut box_d_full = vec![0u32; h * row_words];
+            let mut cross_e_full = vec![0u32; h * row_words];
+            let mut cross_d_full = vec![0u32; h * row_words];
+
+            for kernel in [MorphKernel::Box3x3, MorphKernel::Cross3x3] {
+                let want_e = scalar_morph(&src, s_stride, w, h, kernel, false);
+                let want_d = scalar_morph(&src, s_stride, w, h, kernel, true);
+                let want_open = scalar_morph(&want_e, row_words, w, h, kernel, true);
+                let want_close = scalar_morph(&want_d, row_words, w, h, kernel, false);
+
+                let sentinel = 0xA5A5_5A5Au32;
+                let mut got_e = vec![sentinel; h * d_stride];
+                let mut got_d = vec![sentinel; h * d_stride];
+                let mut got_open = vec![sentinel; h * d_stride];
+                let mut got_close = vec![sentinel; h * d_stride];
+
+                bitplane_morph_3x3_band(
+                    &src,
+                    s_stride,
+                    w,
+                    h,
+                    kernel,
+                    false,
+                    &mut got_e,
+                    d_stride,
+                    0..h,
+                );
+                bitplane_morph_3x3_band(
+                    &src,
+                    s_stride,
+                    w,
+                    h,
+                    kernel,
+                    true,
+                    &mut got_d,
+                    d_stride,
+                    0..h,
+                );
+                bitplane_open_3x3_band(&src, s_stride, w, h, kernel, &mut got_open, d_stride, 0..h);
+                bitplane_close_3x3_band(
+                    &src,
+                    s_stride,
+                    w,
+                    h,
+                    kernel,
+                    &mut got_close,
+                    d_stride,
+                    0..h,
+                );
+
+                for y in 0..h {
+                    let dr = y * d_stride..y * d_stride + row_words;
+                    let wr = y * row_words..y * row_words + row_words;
+                    assert_eq!(
+                        &got_e[dr.clone()],
+                        &want_e[wr.clone()],
+                        "erode {kernel:?} {w}x{h} y={y}"
+                    );
+                    assert_eq!(
+                        &got_d[dr.clone()],
+                        &want_d[wr.clone()],
+                        "dilate {kernel:?} {w}x{h} y={y}"
+                    );
+                    assert_eq!(
+                        &got_open[dr.clone()],
+                        &want_open[wr.clone()],
+                        "open {kernel:?} {w}x{h} y={y}"
+                    );
+                    assert_eq!(
+                        &got_close[dr], &want_close[wr],
+                        "close {kernel:?} {w}x{h} y={y}"
+                    );
+                    // Padding words beyond row_words must be untouched.
+                    for p in row_words..d_stride {
+                        assert_eq!(got_e[y * d_stride + p], sentinel);
+                        assert_eq!(got_d[y * d_stride + p], sentinel);
+                        assert_eq!(got_open[y * d_stride + p], sentinel);
+                        assert_eq!(got_close[y * d_stride + p], sentinel);
+                    }
+                    // Unused upper tail bits must be zeroed.
+                    assert_eq!(got_e[y * d_stride + row_words - 1] & !tail_mask, 0);
+                    assert_eq!(got_d[y * d_stride + row_words - 1] & !tail_mask, 0);
+                    assert_eq!(got_open[y * d_stride + row_words - 1] & !tail_mask, 0);
+                    assert_eq!(got_close[y * d_stride + row_words - 1] & !tail_mask, 0);
+                }
+
+                // Parity with existing Box3x3 bitplane_{erode,dilate}_3x3_band.
+                if kernel == MorphKernel::Box3x3 {
+                    let mut legacy_e = vec![0u32; h * row_words];
+                    let mut legacy_d = vec![0u32; h * row_words];
+                    bitplane_erode_3x3_band(&src, s_stride, w, h, &mut legacy_e, row_words, 0..h);
+                    bitplane_dilate_3x3_band(&src, s_stride, w, h, &mut legacy_d, row_words, 0..h);
+                    assert_eq!(legacy_e, want_e);
+                    assert_eq!(legacy_d, want_d);
+                    box_e_full.copy_from_slice(&want_e);
+                    box_d_full.copy_from_slice(&want_d);
+                } else {
+                    cross_e_full.copy_from_slice(&want_e);
+                    cross_d_full.copy_from_slice(&want_d);
+                }
+
+                // Algebraic laws:
+                // 1) erode(X) <= open(X) <= X <= close(X) <= dilate(X)
+                assert!(is_subset(&want_e, &want_open, row_words, row_words, h));
+                assert!(is_subset(&want_open, &src_clean, row_words, row_words, h));
+                assert!(is_subset(&src_clean, &want_close, row_words, row_words, h));
+                assert!(is_subset(&want_close, &want_d, row_words, row_words, h));
+
+                // 2) Idempotence: open(open(X)) == open(X), close(close(X)) == close(X).
+                let mut open2 = vec![0u32; h * row_words];
+                let mut close2 = vec![0u32; h * row_words];
+                bitplane_open_3x3_band(
+                    &want_open,
+                    row_words,
+                    w,
+                    h,
+                    kernel,
+                    &mut open2,
+                    row_words,
+                    0..h,
+                );
+                bitplane_close_3x3_band(
+                    &want_close,
+                    row_words,
+                    w,
+                    h,
+                    kernel,
+                    &mut close2,
+                    row_words,
+                    0..h,
+                );
+                assert_eq!(open2, want_open, "open idempotence {kernel:?} {w}x{h}");
+                assert_eq!(close2, want_close, "close idempotence {kernel:?} {w}x{h}");
+
+                // 3) Monotonicity: A = src_clean & want_open <= B = src_clean | want_close.
+                let mut sub_a = vec![0u32; h * row_words];
+                let mut sup_b = vec![0u32; h * row_words];
+                for i in 0..(h * row_words) {
+                    sub_a[i] = src_clean[i] & want_open[i];
+                    sup_b[i] = src_clean[i] | want_close[i];
+                }
+                let mut op_a = vec![0u32; h * row_words];
+                let mut op_b = vec![0u32; h * row_words];
+                bitplane_open_3x3_band(&sub_a, row_words, w, h, kernel, &mut op_a, row_words, 0..h);
+                bitplane_open_3x3_band(&sup_b, row_words, w, h, kernel, &mut op_b, row_words, 0..h);
+                assert!(
+                    is_subset(&op_a, &op_b, row_words, row_words, h),
+                    "open monotonicity"
+                );
+                bitplane_close_3x3_band(
+                    &sub_a,
+                    row_words,
+                    w,
+                    h,
+                    kernel,
+                    &mut op_a,
+                    row_words,
+                    0..h,
+                );
+                bitplane_close_3x3_band(
+                    &sup_b,
+                    row_words,
+                    w,
+                    h,
+                    kernel,
+                    &mut op_b,
+                    row_words,
+                    0..h,
+                );
+                assert!(
+                    is_subset(&op_a, &op_b, row_words, row_words, h),
+                    "close monotonicity"
+                );
+
+                // 4) 3-way uneven split parity for morph, open, and close.
+                if h >= 3 {
+                    let s1 = 1usize;
+                    let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                    let mut sp_e = vec![sentinel; h * d_stride];
+                    let mut sp_d = vec![sentinel; h * d_stride];
+                    let mut sp_o = vec![sentinel; h * d_stride];
+                    let mut sp_c = vec![sentinel; h * d_stride];
+
+                    bitplane_morph_3x3_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        kernel,
+                        false,
+                        &mut sp_e,
+                        d_stride,
+                        0..s1,
+                    );
+                    bitplane_morph_3x3_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        kernel,
+                        true,
+                        &mut sp_d,
+                        d_stride,
+                        0..s1,
+                    );
+                    bitplane_open_3x3_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        kernel,
+                        &mut sp_o,
+                        d_stride,
+                        0..s1,
+                    );
+                    bitplane_close_3x3_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        kernel,
+                        &mut sp_c,
+                        d_stride,
+                        0..s1,
+                    );
+                    // Rows >= s1 untouched after first band.
+                    assert_eq!(
+                        &sp_o[s1 * d_stride..],
+                        &vec![sentinel; (h - s1) * d_stride][..]
+                    );
+
+                    bitplane_morph_3x3_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        kernel,
+                        false,
+                        &mut sp_e,
+                        d_stride,
+                        s1..s2,
+                    );
+                    bitplane_morph_3x3_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        kernel,
+                        true,
+                        &mut sp_d,
+                        d_stride,
+                        s1..s2,
+                    );
+                    bitplane_open_3x3_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        kernel,
+                        &mut sp_o,
+                        d_stride,
+                        s1..s2,
+                    );
+                    bitplane_close_3x3_band(
+                        &src,
+                        s_stride,
+                        w,
+                        h,
+                        kernel,
+                        &mut sp_c,
+                        d_stride,
+                        s1..s2,
+                    );
+                    if s2 < h {
+                        bitplane_morph_3x3_band(
+                            &src,
+                            s_stride,
+                            w,
+                            h,
+                            kernel,
+                            false,
+                            &mut sp_e,
+                            d_stride,
+                            s2..h,
+                        );
+                        bitplane_morph_3x3_band(
+                            &src,
+                            s_stride,
+                            w,
+                            h,
+                            kernel,
+                            true,
+                            &mut sp_d,
+                            d_stride,
+                            s2..h,
+                        );
+                        bitplane_open_3x3_band(
+                            &src,
+                            s_stride,
+                            w,
+                            h,
+                            kernel,
+                            &mut sp_o,
+                            d_stride,
+                            s2..h,
+                        );
+                        bitplane_close_3x3_band(
+                            &src,
+                            s_stride,
+                            w,
+                            h,
+                            kernel,
+                            &mut sp_c,
+                            d_stride,
+                            s2..h,
+                        );
+                    }
+                    assert_eq!(sp_e, got_e, "morph erode 3-way split {kernel:?} {w}x{h}");
+                    assert_eq!(sp_d, got_d, "morph dilate 3-way split {kernel:?} {w}x{h}");
+                    assert_eq!(sp_o, got_open, "open 3-way split {kernel:?} {w}x{h}");
+                    assert_eq!(sp_c, got_close, "close 3-way split {kernel:?} {w}x{h}");
+                }
+            }
+
+            // Cross vs Box ordering: erode_box <= erode_cross <= X <= dilate_cross <= dilate_box.
+            assert!(is_subset(
+                &box_e_full,
+                &cross_e_full,
+                row_words,
+                row_words,
+                h
+            ));
+            assert!(is_subset(
+                &cross_e_full,
+                &src_clean,
+                row_words,
+                row_words,
+                h
+            ));
+            assert!(is_subset(
+                &src_clean,
+                &cross_d_full,
+                row_words,
+                row_words,
+                h
+            ));
+            assert!(is_subset(
+                &cross_d_full,
+                &box_d_full,
+                row_words,
+                row_words,
+                h
+            ));
+        }
+
+        // Invalid inputs leave destination untouched.
+        let ok = [0xFFFF_FFFFu32; 8];
+        let sentinel = [0x1357_2468u32; 4];
+        let mut dst = sentinel;
+        for kernel in [MorphKernel::Box3x3, MorphKernel::Cross3x3] {
+            bitplane_morph_3x3_band(&ok, 1, 0, 2, kernel, false, &mut dst, 1, 0..2);
+            bitplane_morph_3x3_band(&ok, 1, 32, 0, kernel, true, &mut dst, 1, 0..0);
+            bitplane_morph_3x3_band(&ok, 1, 32, 2, kernel, false, &mut dst, 1, 0..3);
+            bitplane_morph_3x3_band(&ok[..1], 1, 32, 2, kernel, true, &mut dst, 1, 0..2);
+
+            bitplane_open_3x3_band(&ok, 1, 0, 2, kernel, &mut dst, 1, 0..2);
+            bitplane_open_3x3_band(&ok, 1, 32, 2, kernel, &mut dst, 1, 0..3);
+            bitplane_open_3x3_band(&ok[..1], 1, 32, 2, kernel, &mut dst, 1, 0..2);
+
+            bitplane_close_3x3_band(&ok, 1, 0, 2, kernel, &mut dst, 1, 0..2);
+            bitplane_close_3x3_band(&ok, 1, 32, 2, kernel, &mut dst, 1, 0..3);
+            bitplane_close_3x3_band(&ok[..1], 1, 32, 2, kernel, &mut dst, 1, 0..2);
+        }
         assert_eq!(dst, sentinel);
     }
 }
