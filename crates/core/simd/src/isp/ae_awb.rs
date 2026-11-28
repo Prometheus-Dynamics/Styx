@@ -12353,6 +12353,276 @@ pub fn bitplane_combine_band(
     }
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass quarter-scale
+/// `UYVY -> 1-bpp bitplane` color-range segmenter with lock-free N-core `dst_y_range` splits.
+///
+/// Directly segments a full-FOV `src_w × src_h` packed `UYVY` frame into a
+/// `(src_w / 4) × (src_h / 4)` 1-bpp color bitplane reading only 1 in 4 source rows
+/// (`y_src = 4 * y_dst + 2`) and every 2nd `UYVY` pair (`8×` lower source read traffic, zero
+/// intermediate image). Each sampled pair `[U, Y0, V, Y1]` is tested against `range` using its
+/// shared `(U, V)` and rounded pair luma `((Y0 + Y1 + 1) >> 1)`; unused high bits past
+/// `src_w / 4` in partial final bitplane words are strictly zero-filled.
+///
+/// Writes band-local rows `0..dst_y_range.len()` into `dst_bits_u32`; requires `src_w >= 4` a
+/// multiple of `4`, `src_h >= 4`, `dst_y_range.end <= src_h / 4`, and sufficient slice lengths.
+/// Returns without writing on invalid inputs (zero floats, zero division, zero `core::fmt`,
+/// `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_quarter_color_range_to_bitplane_band(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    range: YuvRange,
+    dst_bits_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if src_w < 4 || (src_w & 3) != 0 || src_h < 4 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_w = src_w / 4;
+    let dst_h = src_h / 4;
+    if dst_y_range.end > dst_h {
+        return;
+    }
+    let src_row_pairs = src_w / 2;
+    let dst_row_words = dst_w.div_ceil(32);
+    if src_stride_u32 < src_row_pairs || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let last_src_row = (dst_y_range.end - 1) * 4 + 2;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_pairs))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if uyvy_u32.len() < req_src || dst_bits_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    if range.y_lo > range.y_hi || range.u_lo > range.u_hi || range.v_lo > range.v_hi {
+        for dy in 0..out_rows {
+            let d_off = dy * dst_stride_u32;
+            for slot in &mut dst_bits_u32[d_off..d_off + dst_row_words] {
+                *slot = 0;
+            }
+        }
+        return;
+    }
+
+    let y_lo = range.y_lo as u32;
+    let y_span = (range.y_hi - range.y_lo) as u32;
+    let u_lo = range.u_lo as u32;
+    let u_span = (range.u_hi - range.u_lo) as u32;
+    let v_lo = range.v_lo as u32;
+    let v_span = (range.v_hi - range.v_lo) as u32;
+
+    let full_dst_words = dst_w / 32;
+    let rem_px = dst_w & 31;
+
+    for dy in dst_y_range {
+        let s_off = (dy * 4 + 2) * src_stride_u32;
+        let srow = &uyvy_u32[s_off..s_off + src_row_pairs];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_bits_u32[d_off..d_off + dst_row_words];
+
+        for (cx, dst_slot) in drow[..full_dst_words].iter_mut().enumerate() {
+            let base = cx * 64;
+            let mut acc = 0u32;
+            let mut k = 0usize;
+            while k < 32 {
+                let w = srow[base + k * 2];
+                let u = w & 0xFF;
+                if u.wrapping_sub(u_lo) <= u_span {
+                    let v = (w >> 16) & 0xFF;
+                    if v.wrapping_sub(v_lo) <= v_span {
+                        let y = uyvy_pair_mean_y(w);
+                        if y.wrapping_sub(y_lo) <= y_span {
+                            acc |= 1u32 << k;
+                        }
+                    }
+                }
+                k += 1;
+            }
+            *dst_slot = acc;
+        }
+        if rem_px != 0 {
+            let base = full_dst_words * 64;
+            let mut acc = 0u32;
+            let mut k = 0usize;
+            while k < rem_px {
+                let w = srow[base + k * 2];
+                let u = w & 0xFF;
+                if u.wrapping_sub(u_lo) <= u_span {
+                    let v = (w >> 16) & 0xFF;
+                    if v.wrapping_sub(v_lo) <= v_span {
+                        let y = uyvy_pair_mean_y(w);
+                        if y.wrapping_sub(y_lo) <= y_span {
+                            acc |= 1u32 << k;
+                        }
+                    }
+                }
+                k += 1;
+            }
+            drow[full_dst_words] = acc;
+        }
+    }
+}
+
+/// Horizontal run-complexity & occupancy summary accumulated over a 1-bpp bitplane by
+/// [`bitplane_run_stats_band`].
+///
+/// All fields are `u32` (strictly `sb = 0`, `sh = 0` even on RV32 `sret`), associative across
+/// arbitrary N-core band splits via [`Self::merge`] / [`Self::merged`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitplaneRunStats {
+    /// Total number of active (`1`) pixels.
+    pub active_pixels: u32,
+    /// Total number of contiguous horizontal `1`-runs (`0 -> 1` transitions including row starts).
+    pub horizontal_runs: u32,
+    /// Number of rows containing at least one active (`1`) pixel.
+    pub active_rows: u32,
+}
+
+impl BitplaneRunStats {
+    /// Empty zero-count run stats accumulator.
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            active_pixels: 0,
+            horizontal_runs: 0,
+            active_rows: 0,
+        }
+    }
+
+    /// Associatively merges another band's run stats into `self` in place.
+    #[inline(always)]
+    pub const fn merge(&mut self, other: Self) {
+        self.active_pixels = self.active_pixels.saturating_add(other.active_pixels);
+        self.horizontal_runs = self.horizontal_runs.saturating_add(other.horizontal_runs);
+        self.active_rows = self.active_rows.saturating_add(other.active_rows);
+    }
+
+    /// Returns the associative merge of `self` and `other`.
+    #[inline(always)]
+    pub const fn merged(mut self, other: Self) -> Self {
+        self.merge(other);
+        self
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 1-bpp bitplane occupancy and
+/// horizontal run-complexity counter over rows `y_range`.
+///
+/// Counts exact active pixels, horizontal `0 -> 1` run starts stitched seamlessly across 32-bit
+/// word boundaries (`w & !((w << 1) | prev_msb)`), and active rows in a single flat pass with
+/// 31-word SWAR byte-lane popcount batching (zero `__popcountsi2`, zero `__ctzsi2`, zero
+/// multiplies, zero floats). Supports arbitrary `width_px >= 1` while ignoring any dirty tail bits
+/// past `width_px`. Associative across arbitrary N-core band splits via
+/// [`BitplaneRunStats::merge`]; returns [`BitplaneRunStats::empty`] on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_run_stats_band(
+    bits_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+) -> BitplaneRunStats {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return BitplaneRunStats::empty();
+    }
+    let full_words = width_px / 32;
+    let rem_px = width_px & 31;
+    let row_words = width_px.div_ceil(32);
+    if stride_u32 < row_words {
+        return BitplaneRunStats::empty();
+    }
+    let Some(req_bits) = (y_range.end - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return BitplaneRunStats::empty();
+    };
+    if bits_u32.len() < req_bits {
+        return BitplaneRunStats::empty();
+    }
+
+    let tail_mask = if rem_px != 0 { (1u32 << rem_px) - 1 } else { 0 };
+    let mut active_pixels = 0u32;
+    let mut horizontal_runs = 0u32;
+    let mut active_rows = 0u32;
+    let mut acc_px = 0u32;
+    let mut acc_runs = 0u32;
+    let mut batch = 0u32;
+
+    for y in y_range {
+        let off = y * stride_u32;
+        let brow = &bits_u32[off..off + row_words];
+        let mut prev_msb = 0u32;
+        let mut row_nz = 0u32;
+
+        for &w in &brow[..full_words] {
+            if w != 0 {
+                row_nz |= w;
+                let starts = w & !((w << 1) | prev_msb);
+                prev_msb = w >> 31;
+                acc_px = acc_px.wrapping_add(popcount_bytes_u32(w));
+                acc_runs = acc_runs.wrapping_add(popcount_bytes_u32(starts));
+                batch += 1;
+                if batch == 31 {
+                    active_pixels = active_pixels.saturating_add(sum_u8x4_lanes(acc_px));
+                    horizontal_runs = horizontal_runs.saturating_add(sum_u8x4_lanes(acc_runs));
+                    acc_px = 0;
+                    acc_runs = 0;
+                    batch = 0;
+                }
+            } else {
+                prev_msb = 0;
+            }
+        }
+        if rem_px != 0 {
+            let w = brow[full_words] & tail_mask;
+            if w != 0 {
+                row_nz |= w;
+                let starts = w & !((w << 1) | prev_msb);
+                acc_px = acc_px.wrapping_add(popcount_bytes_u32(w));
+                acc_runs = acc_runs.wrapping_add(popcount_bytes_u32(starts));
+                batch += 1;
+                if batch == 31 {
+                    active_pixels = active_pixels.saturating_add(sum_u8x4_lanes(acc_px));
+                    horizontal_runs = horizontal_runs.saturating_add(sum_u8x4_lanes(acc_runs));
+                    acc_px = 0;
+                    acc_runs = 0;
+                    batch = 0;
+                }
+            }
+        }
+        if row_nz != 0 {
+            active_rows = active_rows.saturating_add(1);
+        }
+    }
+    if batch != 0 {
+        active_pixels = active_pixels.saturating_add(sum_u8x4_lanes(acc_px));
+        horizontal_runs = horizontal_runs.saturating_add(sum_u8x4_lanes(acc_runs));
+    }
+
+    BitplaneRunStats {
+        active_pixels,
+        horizontal_runs,
+        active_rows,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -21704,5 +21974,315 @@ mod tests {
         bitplane_combine_band(&ok, &ok[..1], 1, 32, 2, BitplaneOp::And, &mut dst, 0..2);
         bitplane_combine_band(&ok, &ok, 1, 32, 2, BitplaneOp::And, &mut dst[..1], 0..2);
         assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn uyvy_quarter_color_range_and_bitplane_run_stats_match_oracles_and_splits() {
+        let mut seed = 0xBADC_0FFEu32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // 1. uyvy_quarter_color_range_to_bitplane_band:
+        //    Widths giving dst_w % 32 == 0 and % 32 != 0 (e.g. dst_w = 1, 7, 31, 32, 33, 64),
+        //    non-multiple-of-4 src_h, tight box / full box / empty inverted box, zero tail bits,
+        //    padded strides, tight dst, and 3-way uneven splits.
+        let ranges = [
+            YuvRange {
+                y_lo: 50,
+                y_hi: 210,
+                u_lo: 60,
+                u_hi: 140,
+                v_lo: 140,
+                v_hi: 230,
+            },
+            YuvRange {
+                y_lo: 0,
+                y_hi: 255,
+                u_lo: 0,
+                u_hi: 255,
+                v_lo: 0,
+                v_hi: 255,
+            },
+            YuvRange {
+                y_lo: 180,
+                y_hi: 100, // inverted -> empty
+                u_lo: 0,
+                u_hi: 255,
+                v_lo: 0,
+                v_hi: 255,
+            },
+        ];
+
+        for &(src_w, src_h, s_pad, d_pad) in &[
+            (4usize, 4usize, 0usize, 0usize),
+            (28, 12, 2, 1),
+            (124, 15, 1, 2),
+            (128, 16, 3, 1),
+            (132, 20, 2, 2),
+            (256, 24, 1, 1),
+        ] {
+            let dst_w = src_w / 4;
+            let dst_h = src_h / 4;
+            let src_rw = src_w / 2;
+            let dst_rw = dst_w.div_ceil(32);
+            let s_stride = src_rw + s_pad;
+            let d_stride = dst_rw + d_pad;
+            let mut uyvy = vec![0xDEAD_BEEFu32; src_h * s_stride];
+            for y in 0..src_h {
+                for px in 0..src_rw {
+                    uyvy[y * s_stride + px] = match (y + px) % 5 {
+                        0 => u32::from_le_bytes([90, 140, 190, 141]), // mean_y = 141
+                        1 => u32::from_le_bytes([90, 49, 190, 50]),   // mean_y = 50 (boundary hit)
+                        2 => u32::from_le_bytes([90, 49, 190, 49]),   // mean_y = 49 (miss)
+                        _ => next_u32(),
+                    };
+                }
+            }
+
+            for &range in &ranges {
+                let mut want = vec![0x5A5A_A5A5u32; dst_h * d_stride];
+                for dy in 0..dst_h {
+                    let sy = dy * 4 + 2;
+                    for dw in 0..dst_rw {
+                        let mut word = 0u32;
+                        for bit in 0..32 {
+                            let dx = dw * 32 + bit;
+                            if dx < dst_w {
+                                let p = uyvy[sy * s_stride + dx * 2].to_le_bytes();
+                                let u = p[0];
+                                let v = p[2];
+                                let y_avg = ((p[1] as u16 + p[3] as u16 + 1) >> 1) as u8;
+                                if y_avg >= range.y_lo
+                                    && y_avg <= range.y_hi
+                                    && u >= range.u_lo
+                                    && u <= range.u_hi
+                                    && v >= range.v_lo
+                                    && v <= range.v_hi
+                                {
+                                    word |= 1u32 << bit;
+                                }
+                            }
+                        }
+                        want[dy * d_stride + dw] = word;
+                    }
+                }
+
+                let mut got = vec![0x5A5A_A5A5u32; dst_h * d_stride];
+                uyvy_quarter_color_range_to_bitplane_band(
+                    &uyvy,
+                    s_stride,
+                    src_w,
+                    src_h,
+                    range,
+                    &mut got,
+                    d_stride,
+                    0..dst_h,
+                );
+                assert_eq!(got, want, "q_color_bp {src_w}x{src_h} {range:?}");
+
+                let rem = dst_w & 31;
+                if rem != 0 {
+                    let invalid_mask = !((1u32 << rem) - 1);
+                    for dy in 0..dst_h {
+                        assert_eq!(got[dy * d_stride + dst_rw - 1] & invalid_mask, 0);
+                    }
+                }
+
+                let tight_len = (dst_h - 1) * d_stride + dst_rw;
+                let mut tight = vec![0x5A5A_A5A5u32; tight_len];
+                uyvy_quarter_color_range_to_bitplane_band(
+                    &uyvy,
+                    s_stride,
+                    src_w,
+                    src_h,
+                    range,
+                    &mut tight,
+                    d_stride,
+                    0..dst_h,
+                );
+                assert_eq!(tight, want[..tight_len], "q_color_bp tight {src_w}x{src_h}");
+
+                if dst_h >= 3 {
+                    let s1 = 1usize;
+                    let s2 = ((dst_h * 2) / 3).max(s1 + 1).min(dst_h);
+                    let mut sp = vec![0x5A5A_A5A5u32; dst_h * d_stride];
+                    let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                    uyvy_quarter_color_range_to_bitplane_band(
+                        &uyvy,
+                        s_stride,
+                        src_w,
+                        src_h,
+                        range,
+                        b0,
+                        d_stride,
+                        0..s1,
+                    );
+                    uyvy_quarter_color_range_to_bitplane_band(
+                        &uyvy,
+                        s_stride,
+                        src_w,
+                        src_h,
+                        range,
+                        b1,
+                        d_stride,
+                        s1..s2,
+                    );
+                    if s2 < dst_h {
+                        uyvy_quarter_color_range_to_bitplane_band(
+                            &uyvy,
+                            s_stride,
+                            src_w,
+                            src_h,
+                            range,
+                            b2,
+                            d_stride,
+                            s2..dst_h,
+                        );
+                    }
+                    assert_eq!(sp, want, "q_color_bp 3-way split {src_w}x{src_h}");
+                }
+            }
+        }
+
+        // 2. bitplane_run_stats_band + BitplaneRunStats:
+        //    Exact bit-by-bit oracle across arbitrary widths (dirty tail bits ignored!),
+        //    cross-word-boundary continuous runs, alternating 0x5555_5555/0xAAAA_AAAA checker
+        //    patterns, >31 non-zero words exercising SWAR batch flush, empty rows, and 3-way
+        //    associative merge parity.
+        for &(w, h, pad) in &[
+            (1usize, 1usize, 0usize),
+            (5, 4, 1),
+            (31, 7, 2),
+            (32, 6, 0),
+            (33, 8, 1),
+            (63, 9, 2),
+            (64, 12, 1),
+            (130, 15, 2), // > 60 words total -> tests 31-word SWAR batch flush!
+        ] {
+            let rw = w.div_ceil(32);
+            let stride = rw + pad;
+            let mut bits = vec![0xFFFF_FFFFu32; h * stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    let word = match (y * 5 + wx) % 7 {
+                        0 => 0u32,
+                        1 => 0xFFFF_FFFFu32, // spans across word boundary!
+                        2 => 0x8000_0001u32, // bit 0 & bit 31 set
+                        3 => 0x5555_5555u32, // 16 isolated runs
+                        4 => 0xAAAA_AAAAu32, // 16 isolated runs ending at bit 31
+                        _ => next_u32(),
+                    };
+                    let rem = w & 31;
+                    bits[y * stride + wx] = if wx + 1 == rw && rem != 0 {
+                        word | !((1u32 << rem) - 1)
+                    } else {
+                        word
+                    };
+                }
+                // Make every 4th row completely empty (with dirty tail bits if rem != 0).
+                if y % 4 == 3 {
+                    let rem = w & 31;
+                    for wx in 0..rw {
+                        bits[y * stride + wx] = if wx + 1 == rw && rem != 0 {
+                            !((1u32 << rem) - 1)
+                        } else {
+                            0
+                        };
+                    }
+                }
+            }
+
+            let mut want_px = 0u32;
+            let mut want_runs = 0u32;
+            let mut want_rows = 0u32;
+            for y in 0..h {
+                let mut prev = false;
+                let mut any = false;
+                for x in 0..w {
+                    let cur = ((bits[y * stride + x / 32] >> (x & 31)) & 1) != 0;
+                    if cur {
+                        want_px += 1;
+                        any = true;
+                        if !prev {
+                            want_runs += 1;
+                        }
+                    }
+                    prev = cur;
+                }
+                if any {
+                    want_rows += 1;
+                }
+            }
+            let want = BitplaneRunStats {
+                active_pixels: want_px,
+                horizontal_runs: want_runs,
+                active_rows: want_rows,
+            };
+
+            let got = bitplane_run_stats_band(&bits, stride, w, h, 0..h);
+            assert_eq!(got, want, "run_stats {w}x{h}");
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let r0 = bitplane_run_stats_band(&bits, stride, w, h, 0..s1);
+                let r1 = bitplane_run_stats_band(&bits, stride, w, h, s1..s2);
+                let r2 = if s2 < h {
+                    bitplane_run_stats_band(&bits, stride, w, h, s2..h)
+                } else {
+                    BitplaneRunStats::empty()
+                };
+                let mut merged = r0;
+                merged.merge(r1);
+                let merged = merged.merged(r2);
+                assert_eq!(merged, want, "run_stats 3-way merge {w}x{h}");
+            }
+        }
+
+        // 2b. Single continuous 64-pixel run spanning 2 full words -> 64 px, 1 run, 1 row.
+        let full64 = [0xFFFF_FFFFu32; 2];
+        assert_eq!(
+            bitplane_run_stats_band(&full64, 2, 64, 1, 0..1),
+            BitplaneRunStats {
+                active_pixels: 64,
+                horizontal_runs: 1,
+                active_rows: 1,
+            }
+        );
+
+        // 3. Invalid inputs leave destination untouched / return empty stats.
+        let ok = [0xFFFF_FFFFu32; 8];
+        let sentinel = [0x4455_6677u32; 4];
+        let mut dst = sentinel;
+        uyvy_quarter_color_range_to_bitplane_band(&ok, 2, 0, 4, ranges[0], &mut dst, 1, 0..1);
+        uyvy_quarter_color_range_to_bitplane_band(&ok, 2, 6, 4, ranges[0], &mut dst, 1, 0..1);
+        uyvy_quarter_color_range_to_bitplane_band(&ok, 2, 4, 3, ranges[0], &mut dst, 1, 0..1);
+        uyvy_quarter_color_range_to_bitplane_band(&ok, 2, 4, 4, ranges[0], &mut dst, 1, 0..2);
+        uyvy_quarter_color_range_to_bitplane_band(&ok[..4], 2, 4, 4, ranges[0], &mut dst, 1, 0..1);
+        assert_eq!(dst, sentinel);
+
+        assert_eq!(
+            bitplane_run_stats_band(&ok, 1, 0, 2, 0..2),
+            BitplaneRunStats::empty()
+        );
+        assert_eq!(
+            bitplane_run_stats_band(&ok, 1, 32, 0, 0..0),
+            BitplaneRunStats::empty()
+        );
+        assert_eq!(
+            bitplane_run_stats_band(&ok, 1, 32, 2, 0..3),
+            BitplaneRunStats::empty()
+        );
+        assert_eq!(
+            bitplane_run_stats_band(&ok, 1, 64, 2, 0..2),
+            BitplaneRunStats::empty()
+        );
+        assert_eq!(
+            bitplane_run_stats_band(&ok[..1], 1, 32, 2, 0..2),
+            BitplaneRunStats::empty()
+        );
     }
 }
