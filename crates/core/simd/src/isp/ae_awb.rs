@@ -26508,6 +26508,94 @@ pub fn rgb565_draw_executive_summary_card_u32(
     written
 }
 
+/// Gathers 4 center-sampled `5:1` `YUYV` luma bytes (`+2, +7, +12, +17` across 10 packed
+/// `[Y0, U0, Y1, V0]` `u32` words) into packed `[Y0, Y1, Y2, Y3]` with zero chroma math and zero
+/// multiplies.
+#[inline(always)]
+const fn yuyv_5x_row_to_y4(a: &[u32; 10]) -> u32 {
+    (a[1] & 0xFF)
+        | ((a[3] >> 8) & 0xFF00)
+        | ((a[6] << 16) & 0x00FF_0000)
+        | ((a[8] << 8) & 0xFF00_0000)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready exact `5:1` center-sampled
+/// `YUYV -> BTC4` encoder (e.g. `1280×720 -> 256×144` = `64×36` blocks), returning the number of
+/// `4×4` BTC4 blocks written (`0` on invalid dimensions or truncated slices).
+///
+/// Requires `src_width_px` and `src_height` to be non-zero multiples of `20` (one `4×4` BTC4 block
+/// per `20×20` source tile). For each block row `by` in `dst_block_y_range`, samples only 4 of
+/// every 20 source rows (`+2, +7, +12, +17`) and extracts only the `Y0`/`Y1` luma bytes from 4 of
+/// every 10 packed `[Y0, U0, Y1, V0]` `u32` words (`a[1], a[3], a[6], a[8]`) with zero BT.601
+/// multiplies and zero inner bounds checks, writing aligned `u32` BTC4 blocks tightly into
+/// `out_u32` starting at band-local row `0` — bit-exact with [`uyvy_to_btc4_5x_band`] on swapped
+/// byte order and lock-free across disjoint multi-core `dst_block_y_range` splits (zero heap, zero
+/// floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_to_btc4_5x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_block_y_range: Range<usize>,
+    out_u32: &mut [u32],
+) -> usize {
+    if src_width_px < 20
+        || src_height < 20
+        || !src_width_px.is_multiple_of(20)
+        || !src_height.is_multiple_of(20)
+        || dst_block_y_range.is_empty()
+    {
+        return 0;
+    }
+    let blocks_x = src_width_px / 20;
+    let blocks_y = src_height / 20;
+    if dst_block_y_range.end > blocks_y {
+        return 0;
+    }
+    let src_words = src_width_px >> 1;
+    if src_stride_u32 < src_words {
+        return 0;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return 0;
+    };
+    let out_rows = dst_block_y_range.end - dst_block_y_range.start;
+    let Some(req_dst) = out_rows.checked_mul(blocks_x) else {
+        return 0;
+    };
+    if src_u32.len() < req_src || out_u32.len() < req_dst {
+        return 0;
+    }
+
+    let start_by = dst_block_y_range.start;
+    for by in dst_block_y_range {
+        let sy = by * 20;
+        let o0 = (sy + 2) * src_stride_u32;
+        let o1 = (sy + 7) * src_stride_u32;
+        let o2 = (sy + 12) * src_stride_u32;
+        let o3 = (sy + 17) * src_stride_u32;
+        let (c0, _) = src_u32[o0..o0 + src_words].as_chunks::<10>();
+        let (c1, _) = src_u32[o1..o1 + src_words].as_chunks::<10>();
+        let (c2, _) = src_u32[o2..o2 + src_words].as_chunks::<10>();
+        let (c3, _) = src_u32[o3..o3 + src_words].as_chunks::<10>();
+        let out_off = (by - start_by) * blocks_x;
+        let out_row = &mut out_u32[out_off..out_off + blocks_x];
+        for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
+            let w0 = yuyv_5x_row_to_y4(a0);
+            let w1 = yuyv_5x_row_to_y4(a1);
+            let w2 = yuyv_5x_row_to_y4(a2);
+            let w3 = yuyv_5x_row_to_y4(a3);
+            *d = encode_btc4_words_u32(w0, w1, w2, w3);
+        }
+    }
+
+    req_dst
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48641,5 +48729,106 @@ mod tests {
             0
         );
         assert_eq!(guard, snap);
+    }
+
+    #[test]
+    fn yuyv_to_btc4_5x_band_matches_uyvy_oracle_and_smp_splits() {
+        let cases: &[(usize, usize, usize)] = &[
+            (1280, 720, 640), // 256x144 -> 64x36 blocks (tight)
+            (1280, 720, 653), // 256x144 -> 64x36 blocks (padded stride)
+            (640, 480, 324),  // 128x96  -> 32x24 blocks
+            (20, 20, 13),     // 4x4     -> 1x1 block
+        ];
+        for &(sw, sh, stride_u32) in cases {
+            let blocks_x = sw / 20;
+            let blocks_y = sh / 20;
+            let src_words = sw >> 1;
+            let mut yuyv_u32 = vec![0x8000_8000u32; sh * stride_u32];
+            let mut uyvy_u32 = vec![0x8000_8000u32; sh * stride_u32];
+            for y in 0..sh {
+                for wx in 0..src_words {
+                    let y0 = ((wx * 13 + y * 7 + 11) & 0xFF) as u32;
+                    let u = ((wx * 23 + y * 3 + 48) & 0xFF) as u32;
+                    let y1 = ((wx * 19 + y * 11 + 29) & 0xFF) as u32;
+                    let v = ((wx * 17 + y * 5 + 96) & 0xFF) as u32;
+                    yuyv_u32[y * stride_u32 + wx] = y0 | (u << 8) | (y1 << 16) | (v << 24);
+                    uyvy_u32[y * stride_u32 + wx] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+                }
+            }
+
+            let mut uyvy_ref = vec![0u32; blocks_x * blocks_y];
+            assert_eq!(
+                uyvy_to_btc4_5x_band(&uyvy_u32, stride_u32, sw, sh, 0..blocks_y, &mut uyvy_ref),
+                blocks_x * blocks_y
+            );
+
+            let mut full = vec![0xDEAD_BEEFu32; blocks_x * blocks_y];
+            assert_eq!(
+                yuyv_to_btc4_5x_band(&yuyv_u32, stride_u32, sw, sh, 0..blocks_y, &mut full),
+                blocks_x * blocks_y
+            );
+            assert_eq!(full, uyvy_ref, "yuyv 5x BTC4 vs uyvy mismatch on {sw}x{sh}");
+
+            // Canonical Btc4x4::encode_block oracle parity.
+            let mut oracle = vec![0u32; blocks_x * blocks_y];
+            for by in 0..blocks_y {
+                for bx in 0..blocks_x {
+                    let mut tile = [0u8; 16];
+                    for r in 0..4 {
+                        let sy = by * 20 + r * 5 + 2;
+                        for c in 0..4 {
+                            let sx = bx * 20 + c * 5 + 2;
+                            let w = yuyv_u32[sy * stride_u32 + (sx >> 1)];
+                            tile[r * 4 + c] = if (sx & 1) == 0 {
+                                (w & 0xFF) as u8
+                            } else {
+                                ((w >> 16) & 0xFF) as u8
+                            };
+                        }
+                    }
+                    oracle[by * blocks_x + bx] =
+                        u32::from_le_bytes(crate::mcu::Btc4x4::encode_block(&tile));
+                }
+            }
+            assert_eq!(full, oracle, "yuyv 5x BTC4 oracle mismatch on {sw}x{sh}");
+
+            if blocks_y >= 2 {
+                let mid = blocks_y / 2;
+                let mut top = vec![0u32; mid * blocks_x];
+                let mut bot = vec![0u32; (blocks_y - mid) * blocks_x];
+                assert_eq!(
+                    yuyv_to_btc4_5x_band(&yuyv_u32, stride_u32, sw, sh, 0..mid, &mut top),
+                    mid * blocks_x
+                );
+                assert_eq!(
+                    yuyv_to_btc4_5x_band(&yuyv_u32, stride_u32, sw, sh, mid..blocks_y, &mut bot),
+                    (blocks_y - mid) * blocks_x
+                );
+                let mut stitched = top;
+                stitched.extend_from_slice(&bot);
+                assert_eq!(
+                    stitched, full,
+                    "yuyv 5x BTC4 SMP split mismatch on {sw}x{sh}"
+                );
+            }
+        }
+
+        let src = vec![0u32; 20 * 10];
+        let mut out = vec![0xCAFE_BABEu32; 4];
+        let snap = out.clone();
+        assert_eq!(yuyv_to_btc4_5x_band(&src, 10, 16, 20, 0..1, &mut out), 0);
+        assert_eq!(yuyv_to_btc4_5x_band(&src, 10, 20, 22, 0..1, &mut out), 0);
+        assert_eq!(yuyv_to_btc4_5x_band(&src, 9, 20, 20, 0..1, &mut out), 0);
+        assert_eq!(
+            yuyv_to_btc4_5x_band(&src[..10], 10, 20, 20, 0..1, &mut out),
+            0
+        );
+        assert_eq!(yuyv_to_btc4_5x_band(&src, 10, 20, 20, 0..0, &mut out), 0);
+        assert_eq!(yuyv_to_btc4_5x_band(&src, 10, 20, 20, 0..2, &mut out), 0);
+        assert_eq!(
+            yuyv_to_btc4_5x_band(&src, 10, 20, 20, 0..1, &mut out[..0]),
+            0
+        );
+        assert_eq!(out, snap);
     }
 }

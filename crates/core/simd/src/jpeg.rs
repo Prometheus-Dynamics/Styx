@@ -37,7 +37,7 @@ pub use crate::jpeg_enc::{
     rgb565_le_jpeg_encode_mcu_rows_8x_band, rgb565_le_to_jpeg, rgb565_le_to_jpeg_decimated,
     uyvy_jpeg_encode_mcu_rows_2x_band, uyvy_jpeg_encode_mcu_rows_4x_band,
     uyvy_jpeg_encode_mcu_rows_8x_band, uyvy_jpeg_encode_mcu_rows_band, uyvy_to_jpeg,
-    uyvy_to_jpeg_decimated,
+    uyvy_to_jpeg_decimated, yuyv_jpeg_encode_mcu_rows_4x_band, yuyv_jpeg_encode_mcu_rows_8x_band,
 };
 
 /// The forward DCT's 8-point basis in Q14: `FDCT[u][x]`.
