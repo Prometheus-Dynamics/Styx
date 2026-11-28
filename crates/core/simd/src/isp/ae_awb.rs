@@ -16071,6 +16071,363 @@ pub fn rgb565_blit_colorkey_u32(
     written
 }
 
+const RGB565_GRB_MASK: u32 = 0x07E0_F81F;
+const RGB565_RB_MASK: u32 = 0x0000_F81F;
+const RGB565_G_HI_MASK: u32 = 0x07E0_0000;
+const RGB565_A5_ROUND: u32 = 0x0200_8010;
+
+#[inline(always)]
+const fn tint_rgb565_px_a5(dst_px: u32, src_grb_a_round: u32, inv_a: u32) -> u32 {
+    let d = (dst_px | (dst_px << 16)) & RGB565_GRB_MASK;
+    let r = ((src_grb_a_round + d * inv_a) >> 5) & RGB565_GRB_MASK;
+    (r & RGB565_RB_MASK) | (r >> 16)
+}
+
+#[inline(always)]
+const fn tint_rgb565_pair_a5(dst_word: u32, src_grb_a_round: u32, inv_a: u32) -> u32 {
+    let d_lo = (dst_word & RGB565_RB_MASK) | ((dst_word << 16) & RGB565_G_HI_MASK);
+    let r_lo = ((src_grb_a_round + d_lo * inv_a) >> 5) & RGB565_GRB_MASK;
+    let out_lo = (r_lo & RGB565_RB_MASK) | (r_lo >> 16);
+
+    let d_hi = ((dst_word >> 16) & RGB565_RB_MASK) | (dst_word & RGB565_G_HI_MASK);
+    let r_hi = ((src_grb_a_round + d_hi * inv_a) >> 5) & RGB565_GRB_MASK;
+    let out_hi = (r_hi << 16) | (r_hi & RGB565_G_HI_MASK);
+
+    out_lo | out_hi
+}
+
+#[inline(always)]
+const fn blend_rgb565_px_a5(src_px: u32, dst_px: u32, a: u32, inv_a: u32) -> u32 {
+    let s = (src_px | (src_px << 16)) & RGB565_GRB_MASK;
+    let d = (dst_px | (dst_px << 16)) & RGB565_GRB_MASK;
+    let r = ((s * a + d * inv_a + RGB565_A5_ROUND) >> 5) & RGB565_GRB_MASK;
+    (r & RGB565_RB_MASK) | (r >> 16)
+}
+
+#[inline(always)]
+const fn blend_rgb565_pair_a5(src_word: u32, dst_word: u32, a: u32, inv_a: u32) -> u32 {
+    let s_lo = (src_word & RGB565_RB_MASK) | ((src_word << 16) & RGB565_G_HI_MASK);
+    let d_lo = (dst_word & RGB565_RB_MASK) | ((dst_word << 16) & RGB565_G_HI_MASK);
+    let r_lo = ((s_lo * a + d_lo * inv_a + RGB565_A5_ROUND) >> 5) & RGB565_GRB_MASK;
+    let out_lo = (r_lo & RGB565_RB_MASK) | (r_lo >> 16);
+
+    let s_hi = ((src_word >> 16) & RGB565_RB_MASK) | (src_word & RGB565_G_HI_MASK);
+    let d_hi = ((dst_word >> 16) & RGB565_RB_MASK) | (dst_word & RGB565_G_HI_MASK);
+    let r_hi = ((s_hi * a + d_hi * inv_a + RGB565_A5_ROUND) >> 5) & RGB565_GRB_MASK;
+    let out_hi = (r_hi << 16) | (r_hi & RGB565_G_HI_MASK);
+
+    out_lo | out_hi
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, interior `sh = 0`) 5-bit alpha (`alpha5 / 32`)
+/// solid `RGB565` (little-endian `u16` lanes) rectangle tint over `dst_u32`, returning the exact
+/// number of pixels modified.
+///
+/// Uses the zero-branch SWAR `g_rb = (px | (px << 16)) & 0x07E0_F81F` multiply-and-shift blend
+/// (`round((src * alpha5 + dst * (32 - alpha5)) / 32)` per channel with exact fixed-point
+/// invariance when `src == dst`), precomputing `src_grb * alpha5 + round` once per call and
+/// processing `8` pixels per 4x-unrolled aligned `u32` interior iteration.
+///
+/// Fast-paths `alpha5 == 0` as an immediate no-op returning `0` without touching `dst_u32`, and
+/// `alpha5 >= 32` via [`rgb565_fill_rect_u32`]. Cleanly clips to `(dst_width_px, dst_height)` and
+/// handles arbitrary odd coordinates, widths, and strides (zero floats, zero 64-bit helpers, zero
+/// `core::fmt`, zero `memcpy`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_tint_rect_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    color: u16,
+    alpha5: u8,
+) -> usize {
+    if alpha5 == 0 {
+        return 0;
+    }
+    if alpha5 >= 32 {
+        return rgb565_fill_rect_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            y,
+            rect_w,
+            rect_h,
+            color,
+        );
+    }
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let a = alpha5 as u32;
+    let inv_a = 32 - a;
+    let c32 = color as u32;
+    let src_grb_a_round = (((c32 | (c32 << 16)) & RGB565_GRB_MASK) * a) + RGB565_A5_ROUND;
+
+    let mut row_px = y * dst_stride_px + x;
+    let mut dy = 0usize;
+    while dy < ch {
+        let mut px = row_px;
+        let mut rem = cw;
+
+        if (px & 1) != 0 {
+            let wi = px >> 1;
+            let cur = dst_u32[wi];
+            let blended = tint_rgb565_px_a5(cur >> 16, src_grb_a_round, inv_a);
+            dst_u32[wi] = (cur & 0x0000_FFFF) | (blended << 16);
+            px += 1;
+            rem -= 1;
+        }
+
+        let dw = px >> 1;
+        let pairs = rem >> 1;
+        if pairs != 0 {
+            let (chunks, tail) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+            for blk in chunks {
+                blk[0] = tint_rgb565_pair_a5(blk[0], src_grb_a_round, inv_a);
+                blk[1] = tint_rgb565_pair_a5(blk[1], src_grb_a_round, inv_a);
+                blk[2] = tint_rgb565_pair_a5(blk[2], src_grb_a_round, inv_a);
+                blk[3] = tint_rgb565_pair_a5(blk[3], src_grb_a_round, inv_a);
+            }
+            for slot in tail {
+                *slot = tint_rgb565_pair_a5(*slot, src_grb_a_round, inv_a);
+            }
+        }
+
+        if (rem & 1) != 0 {
+            let wi = dw + pairs;
+            let cur = dst_u32[wi];
+            let blended = tint_rgb565_px_a5(cur & 0xFFFF, src_grb_a_round, inv_a);
+            dst_u32[wi] = (cur & 0xFFFF_0000) | blended;
+        }
+
+        row_px += dst_stride_px;
+        dy += 1;
+    }
+
+    cw * ch
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, interior `sh = 0`) uniform 5-bit alpha (`alpha5 / 32`)
+/// `RGB565` (little-endian `u16` lanes) rectangle blend from `src_u32` over `dst_u32`, returning
+/// the exact number of pixels modified.
+///
+/// Uses the zero-branch SWAR `g_rb = (px | (px << 16)) & 0x07E0_F81F` multiply-and-shift blend
+/// (`round((src * alpha5 + dst * (32 - alpha5)) / 32)` per channel) across 4x-unrolled aligned
+/// `u32` interior loops (`8` pixels per iteration) for both same-parity direct blends and
+/// opposite-parity register-shifted blends.
+///
+/// Fast-paths `alpha5 == 0` as an immediate no-op returning `0` without touching `dst_u32`, and
+/// `alpha5 >= 32` via [`rgb565_blit_rect_u32`]. Cleanly clips to `(dst_width_px, dst_height)` and
+/// handles arbitrary odd coordinates, widths, and strides (zero floats, zero 64-bit helpers, zero
+/// `core::fmt`, zero `memcpy`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_blend_rect_u32(
+    src_u32: &[u32],
+    src_stride_px: usize,
+    src_x: usize,
+    src_y: usize,
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_x: usize,
+    dst_y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    alpha5: u8,
+) -> usize {
+    if alpha5 == 0 {
+        return 0;
+    }
+    if alpha5 >= 32 {
+        return rgb565_blit_rect_u32(
+            src_u32,
+            src_stride_px,
+            src_x,
+            src_y,
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            dst_x,
+            dst_y,
+            rect_w,
+            rect_h,
+        );
+    }
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || dst_x >= dst_width_px
+        || dst_y >= dst_height
+    {
+        return 0;
+    }
+    let avail_w = dst_width_px - dst_x;
+    let avail_h = dst_height - dst_y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+
+    let Some(src_x_end) = src_x.checked_add(cw) else {
+        return 0;
+    };
+    if src_stride_px < src_x_end {
+        return 0;
+    }
+    let Some(last_src_px) = src_y
+        .checked_add(ch - 1)
+        .and_then(|ry| ry.checked_mul(src_stride_px))
+        .and_then(|n| n.checked_add(src_x_end - 1))
+    else {
+        return 0;
+    };
+    let Some(req_src_words) = (last_src_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    let Some(last_dst_px) = (dst_y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_dst_words) = (last_dst_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if src_u32.len() < req_src_words || dst_u32.len() < req_dst_words {
+        return 0;
+    }
+
+    let a = alpha5 as u32;
+    let inv_a = 32 - a;
+
+    let mut s_row_px = src_y * src_stride_px + src_x;
+    let mut d_row_px = dst_y * dst_stride_px + dst_x;
+    let mut dy = 0usize;
+    while dy < ch {
+        let mut s_px = s_row_px;
+        let mut d_px = d_row_px;
+        let mut rem = cw;
+
+        if ((s_px ^ d_px) & 1) == 0 {
+            if (d_px & 1) != 0 {
+                let s_val = src_u32[s_px >> 1] >> 16;
+                let dw = d_px >> 1;
+                let cur = dst_u32[dw];
+                let blended = blend_rgb565_px_a5(s_val, cur >> 16, a, inv_a);
+                dst_u32[dw] = (cur & 0x0000_FFFF) | (blended << 16);
+                s_px += 1;
+                d_px += 1;
+                rem -= 1;
+            }
+            let sw = s_px >> 1;
+            let dw = d_px >> 1;
+            let pairs = rem >> 1;
+            if pairs != 0 {
+                let (sc, st) = src_u32[sw..sw + pairs].as_chunks::<4>();
+                let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+                for (d, s) in dc.iter_mut().zip(sc.iter()) {
+                    d[0] = blend_rgb565_pair_a5(s[0], d[0], a, inv_a);
+                    d[1] = blend_rgb565_pair_a5(s[1], d[1], a, inv_a);
+                    d[2] = blend_rgb565_pair_a5(s[2], d[2], a, inv_a);
+                    d[3] = blend_rgb565_pair_a5(s[3], d[3], a, inv_a);
+                }
+                for (d, &s) in dt.iter_mut().zip(st.iter()) {
+                    *d = blend_rgb565_pair_a5(s, *d, a, inv_a);
+                }
+            }
+            if (rem & 1) != 0 {
+                let s_val = src_u32[sw + pairs] & 0xFFFF;
+                let dw_t = dw + pairs;
+                let cur = dst_u32[dw_t];
+                let blended = blend_rgb565_px_a5(s_val, cur & 0xFFFF, a, inv_a);
+                dst_u32[dw_t] = (cur & 0xFFFF_0000) | blended;
+            }
+        } else {
+            if (d_px & 1) != 0 {
+                let s_val = src_u32[s_px >> 1] & 0xFFFF;
+                let dw = d_px >> 1;
+                let cur = dst_u32[dw];
+                let blended = blend_rgb565_px_a5(s_val, cur >> 16, a, inv_a);
+                dst_u32[dw] = (cur & 0x0000_FFFF) | (blended << 16);
+                s_px += 1;
+                d_px += 1;
+                rem -= 1;
+            }
+            if rem != 0 {
+                let sw = s_px >> 1;
+                let dw = d_px >> 1;
+                let pairs = rem >> 1;
+                let mut prev = src_u32[sw];
+                if pairs != 0 {
+                    let (sc, st) = src_u32[sw + 1..sw + 1 + pairs].as_chunks::<4>();
+                    let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+                    for (d, s) in dc.iter_mut().zip(sc.iter()) {
+                        let w1 = s[0];
+                        let w2 = s[1];
+                        let w3 = s[2];
+                        let w4 = s[3];
+                        d[0] = blend_rgb565_pair_a5((prev >> 16) | (w1 << 16), d[0], a, inv_a);
+                        d[1] = blend_rgb565_pair_a5((w1 >> 16) | (w2 << 16), d[1], a, inv_a);
+                        d[2] = blend_rgb565_pair_a5((w2 >> 16) | (w3 << 16), d[2], a, inv_a);
+                        d[3] = blend_rgb565_pair_a5((w3 >> 16) | (w4 << 16), d[3], a, inv_a);
+                        prev = w4;
+                    }
+                    for (d, &cur) in dt.iter_mut().zip(st.iter()) {
+                        *d = blend_rgb565_pair_a5((prev >> 16) | (cur << 16), *d, a, inv_a);
+                        prev = cur;
+                    }
+                }
+                if (rem & 1) != 0 {
+                    let s_val = prev >> 16;
+                    let dw_t = dw + pairs;
+                    let cur = dst_u32[dw_t];
+                    let blended = blend_rgb565_px_a5(s_val, cur & 0xFFFF, a, inv_a);
+                    dst_u32[dw_t] = (cur & 0xFFFF_0000) | blended;
+                }
+            }
+        }
+
+        s_row_px += src_stride_px;
+        d_row_px += dst_stride_px;
+        dy += 1;
+    }
+
+    cw * ch
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -29058,6 +29415,226 @@ mod tests {
         );
         assert_eq!(
             rgb565_blit_colorkey_u32(&src_ok[..1], 8, 0, 0, &mut dst, 8, 8, 2, 0, 0, 8, 2, 0),
+            0
+        );
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn rgb565_tint_and_blend_rect_u32_match_scalar_oracle_all_alpha5_parities_and_clips() {
+        let blend_scalar_oracle = |src: u16, dst: u16, alpha5: u8| -> u16 {
+            let a = if alpha5 >= 32 { 32u32 } else { alpha5 as u32 };
+            let inv = 32 - a;
+            let sr = ((src >> 11) & 0x1F) as u32;
+            let sg = ((src >> 5) & 0x3F) as u32;
+            let sb = (src & 0x1F) as u32;
+            let dr = ((dst >> 11) & 0x1F) as u32;
+            let dg = ((dst >> 5) & 0x3F) as u32;
+            let db = (dst & 0x1F) as u32;
+            let rr = (sr * a + dr * inv + 16) >> 5;
+            let rg = (sg * a + dg * inv + 16) >> 5;
+            let rb = (sb * a + db * inv + 16) >> 5;
+            ((rr << 11) | (rg << 5) | rb) as u16
+        };
+
+        let get_px = |buf: &[u32], idx: usize| -> u16 {
+            let w = buf[idx >> 1];
+            if (idx & 1) == 0 {
+                (w & 0xFFFF) as u16
+            } else {
+                (w >> 16) as u16
+            }
+        };
+        let set_px = |buf: &mut [u32], idx: usize, val: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (val as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((val as u32) << 16);
+            }
+        };
+
+        // 1. Exhaustive extreme colors + self-blend invariance across every alpha5 in 0..=32.
+        let corners: [u16; 10] = [
+            0x0000, 0xFFFF, 0xF800, 0x07E0, 0x001F, 0xF81F, 0xFFE0, 0x07FF, 0xA514, 0x528A,
+        ];
+        for alpha5 in 0u8..=32 {
+            let a = alpha5 as u32;
+            let inv = 32 - a;
+            for &src in &corners {
+                let s32 = src as u32;
+                let src_grb_a = (((s32 | (s32 << 16)) & RGB565_GRB_MASK) * a) + RGB565_A5_ROUND;
+                for &dst in &corners {
+                    let want = blend_scalar_oracle(src, dst, alpha5);
+                    if alpha5 > 0 && alpha5 < 32 {
+                        let got_t = tint_rgb565_px_a5(dst as u32, src_grb_a, inv) as u16;
+                        let got_b = blend_rgb565_px_a5(src as u32, dst as u32, a, inv) as u16;
+                        assert_eq!(
+                            got_t, want,
+                            "tint corner src={src:#06x} dst={dst:#06x} a={alpha5}"
+                        );
+                        assert_eq!(
+                            got_b, want,
+                            "blend corner src={src:#06x} dst={dst:#06x} a={alpha5}"
+                        );
+                    }
+                    if src == dst {
+                        assert_eq!(want, src, "self-blend drift {src:#06x} a={alpha5}");
+                    }
+                }
+            }
+        }
+
+        let mut seed = 0x51A5_7777u32;
+        let mut next_u16 = || -> u16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as u16
+        };
+
+        // 2. rgb565_tint_rect_u32 across all alpha5 in 0..=32 + 40, even/odd strides, x, widths, clips.
+        for &(dw, dh, d_stride) in &[(16usize, 6usize, 16usize), (17, 5, 19), (25, 7, 25)] {
+            let words = (d_stride * dh).div_ceil(2) + 2;
+            let mut base = vec![0u32; words];
+            for slot in &mut base {
+                *slot = (next_u16() as u32) | ((next_u16() as u32) << 16);
+            }
+            for alpha5 in (0u8..=32).chain(core::iter::once(40u8)) {
+                let x = (alpha5 as usize) % 4;
+                let y = (alpha5 as usize) % 2;
+                let rw = [1usize, 2, 3, 4, 7, 8, 9, 10, 17, 23][(alpha5 as usize) % 10];
+                let rh = 4usize;
+                let color = next_u16();
+                let mut got = base.clone();
+                let mut want = base.clone();
+                let cw = if rw < dw - x { rw } else { dw - x };
+                let ch = if rh < dh - y { rh } else { dh - y };
+                let got_n =
+                    rgb565_tint_rect_u32(&mut got, d_stride, dw, dh, x, y, rw, rh, color, alpha5);
+                if alpha5 == 0 {
+                    assert_eq!(got_n, 0, "tint alpha5=0 returns 0");
+                    assert_eq!(got, base, "tint alpha5=0 leaves dst untouched");
+                } else {
+                    for dy in 0..ch {
+                        for dx in 0..cw {
+                            let idx = (y + dy) * d_stride + (x + dx);
+                            let dst_px = get_px(&want, idx);
+                            set_px(&mut want, idx, blend_scalar_oracle(color, dst_px, alpha5));
+                        }
+                    }
+                    assert_eq!(got_n, cw * ch, "tint count a={alpha5}");
+                    assert_eq!(
+                        got, want,
+                        "tint pixels {dw}x{dh} s={d_stride} ({x},{y}) {rw}x{rh} a={alpha5}"
+                    );
+                }
+            }
+        }
+
+        // 3. rgb565_blend_rect_u32 across all 4 parities, even/odd strides, widths 1..23, clips,
+        //    alpha5 in {0, 1, 7, 16, 25, 31, 32, 200}, and solid-source tint parity law.
+        for &(s_stride, d_stride, dw, dh) in &[
+            (28usize, 32usize, 30usize, 7usize),
+            (29, 31, 29, 6),
+            (32, 33, 31, 6),
+            (27, 28, 26, 7),
+        ] {
+            let sh = 9usize;
+            let src_words = (s_stride * sh).div_ceil(2) + 2;
+            let dst_words = (d_stride * dh).div_ceil(2) + 2;
+            let mut src = vec![0u32; src_words];
+            for slot in &mut src {
+                *slot = (next_u16() as u32) | ((next_u16() as u32) << 16);
+            }
+            let mut dst_base = vec![0u32; dst_words];
+            for slot in &mut dst_base {
+                *slot = (next_u16() as u32) | ((next_u16() as u32) << 16);
+            }
+
+            for &(sx, sy) in &[(0usize, 0usize), (1, 1), (2, 0), (3, 2)] {
+                for &(dx, dy) in &[(0usize, 0usize), (1, 1), (2, 2), (dw - 3, dh - 2)] {
+                    for &rw in &[1usize, 2, 3, 4, 7, 8, 9, 10, 11, 17, 23] {
+                        if sx + rw > s_stride {
+                            continue;
+                        }
+                        let rh = 4usize;
+                        let cw = if rw < dw - dx { rw } else { dw - dx };
+                        let ch = if rh < dh - dy { rh } else { dh - dy };
+                        for &alpha5 in &[0u8, 1, 7, 16, 25, 31, 32, 200] {
+                            let mut got = dst_base.clone();
+                            let got_n = rgb565_blend_rect_u32(
+                                &src, s_stride, sx, sy, &mut got, d_stride, dw, dh, dx, dy, rw, rh,
+                                alpha5,
+                            );
+                            if alpha5 == 0 {
+                                assert_eq!(got_n, 0);
+                                assert_eq!(got, dst_base);
+                                continue;
+                            }
+                            let mut want = dst_base.clone();
+                            for ry in 0..ch {
+                                for rx in 0..cw {
+                                    let sp = get_px(&src, (sy + ry) * s_stride + (sx + rx));
+                                    let didx = (dy + ry) * d_stride + (dx + rx);
+                                    let dp = get_px(&want, didx);
+                                    set_px(&mut want, didx, blend_scalar_oracle(sp, dp, alpha5));
+                                }
+                            }
+                            assert_eq!(got_n, cw * ch, "blend count a={alpha5}");
+                            assert_eq!(
+                                got, want,
+                                "blend pixels s={s_stride} d={d_stride} ({sx},{sy})->({dx},{dy}) w={rw} a={alpha5}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Solid-source blend equals tint bit-for-bit.
+        let solid_c: u16 = 0x3C95;
+        let solid_src = vec![(solid_c as u32) | ((solid_c as u32) << 16); 16 * 8];
+        let mut dst_t = vec![0x91A2_4F0Eu32; 16 * 8];
+        let mut dst_b = dst_t.clone();
+        assert_eq!(
+            rgb565_tint_rect_u32(&mut dst_t, 29, 29, 8, 3, 1, 19, 5, solid_c, 19),
+            19 * 5
+        );
+        assert_eq!(
+            rgb565_blend_rect_u32(&solid_src, 29, 2, 1, &mut dst_b, 29, 29, 8, 3, 1, 19, 5, 19),
+            19 * 5
+        );
+        assert_eq!(dst_t, dst_b, "solid blend == tint");
+
+        // 4. Invalid / out-of-bounds / truncated buffers return 0 and leave destination untouched.
+        let src_ok = [0x1234_5678u32; 16];
+        let sentinel = [0xBEEF_CAFEu32; 8];
+        let mut dst = sentinel;
+        assert_eq!(
+            rgb565_tint_rect_u32(&mut dst, 8, 8, 2, 8, 0, 2, 2, 0xFFFF, 16),
+            0
+        );
+        assert_eq!(
+            rgb565_tint_rect_u32(&mut dst, 8, 8, 2, 0, 2, 2, 2, 0xFFFF, 16),
+            0
+        );
+        assert_eq!(
+            rgb565_tint_rect_u32(&mut dst, 8, 8, 2, 0, 0, 0, 2, 0xFFFF, 16),
+            0
+        );
+        assert_eq!(
+            rgb565_tint_rect_u32(&mut dst, 4, 8, 2, 0, 0, 2, 2, 0xFFFF, 16),
+            0
+        );
+        assert_eq!(
+            rgb565_tint_rect_u32(&mut dst[..2], 8, 8, 2, 0, 0, 8, 2, 0xFFFF, 16),
+            0
+        );
+        assert_eq!(
+            rgb565_blend_rect_u32(&src_ok, 4, 2, 0, &mut dst, 8, 8, 2, 0, 0, 4, 2, 16),
+            0
+        );
+        assert_eq!(
+            rgb565_blend_rect_u32(&src_ok[..1], 8, 0, 0, &mut dst, 8, 8, 2, 0, 0, 8, 2, 16),
             0
         );
         assert_eq!(dst, sentinel);
