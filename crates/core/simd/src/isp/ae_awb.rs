@@ -22629,6 +22629,180 @@ pub fn rgb565_draw_fault_banner_u32(
     written
 }
 
+/// Gathers 4 center-sampled `5:1` `RGB565-LE` pixels (`+2, +7, +12, +17` across 10 packed `u32`
+/// words) and converts them in two SWAR pairs to packed BT.601 luma `[Y0, Y1, Y2, Y3]`.
+#[inline(always)]
+const fn rgb565_le_5x_row_to_y4(a: &[u32; 10]) -> u32 {
+    let p01 = (a[1] & 0xFFFF) | (a[3] & 0xFFFF_0000);
+    let p23 = (a[6] & 0xFFFF) | (a[8] & 0xFFFF_0000);
+    rgb565_le_pair_to_y2_u32(p01) | (rgb565_le_pair_to_y2_u32(p23) << 16)
+}
+
+/// Gathers 4 center-sampled `5:1` `UYVY` luma bytes (`+2, +7, +12, +17` across 10 packed
+/// `[U0, Y0, V0, Y1]` `u32` words) into packed `[Y0, Y1, Y2, Y3]` with zero chroma math and zero
+/// multiplies.
+#[inline(always)]
+const fn uyvy_5x_row_to_y4(a: &[u32; 10]) -> u32 {
+    ((a[1] >> 8) & 0xFF)
+        | ((a[3] >> 16) & 0xFF00)
+        | ((a[6] << 8) & 0x00FF_0000)
+        | (a[8] & 0xFF00_0000)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready exact `5:1` center-sampled
+/// little-endian `RGB565 -> BTC4` encoder (e.g. `1280×720 -> 256×144` = `64×36` blocks), returning
+/// the number of `4×4` BTC4 blocks written (`0` on invalid dimensions or truncated slices).
+///
+/// Requires `src_width_px` and `src_height` to be non-zero multiples of `20` (one `4×4` BTC4 block
+/// per `20×20` source tile). For each block row `by` in `dst_block_y_range`, samples only 4 of
+/// every 20 source rows (`+2, +7, +12, +17`) and 4 of every 10 packed `u32` words (`a[1], a[3],
+/// a[6], a[8]`) with zero bounds checks, converts each 4-pixel row via SWAR BT.601 luma
+/// (`(633*R5 + 608*G6 + 238*B5 + 128) >> 8`), and writes aligned `u32` BTC4 blocks tightly into
+/// `out_u32` starting at band-local row `0` — bit-exact with [`rgb565_le_to_btc4_decimated_band`]
+/// at `5:1` scale and lock-free across disjoint multi-core `dst_block_y_range` splits (zero heap,
+/// zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_le_to_btc4_5x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_block_y_range: Range<usize>,
+    out_u32: &mut [u32],
+) -> usize {
+    if src_width_px < 20
+        || src_height < 20
+        || !src_width_px.is_multiple_of(20)
+        || !src_height.is_multiple_of(20)
+        || dst_block_y_range.is_empty()
+    {
+        return 0;
+    }
+    let blocks_x = src_width_px / 20;
+    let blocks_y = src_height / 20;
+    if dst_block_y_range.end > blocks_y {
+        return 0;
+    }
+    let src_words = src_width_px >> 1;
+    if src_stride_u32 < src_words {
+        return 0;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return 0;
+    };
+    let out_rows = dst_block_y_range.end - dst_block_y_range.start;
+    let Some(req_dst) = out_rows.checked_mul(blocks_x) else {
+        return 0;
+    };
+    if src_u32.len() < req_src || out_u32.len() < req_dst {
+        return 0;
+    }
+
+    let start_by = dst_block_y_range.start;
+    for by in dst_block_y_range {
+        let sy = by * 20;
+        let o0 = (sy + 2) * src_stride_u32;
+        let o1 = (sy + 7) * src_stride_u32;
+        let o2 = (sy + 12) * src_stride_u32;
+        let o3 = (sy + 17) * src_stride_u32;
+        let (c0, _) = src_u32[o0..o0 + src_words].as_chunks::<10>();
+        let (c1, _) = src_u32[o1..o1 + src_words].as_chunks::<10>();
+        let (c2, _) = src_u32[o2..o2 + src_words].as_chunks::<10>();
+        let (c3, _) = src_u32[o3..o3 + src_words].as_chunks::<10>();
+        let out_off = (by - start_by) * blocks_x;
+        let out_row = &mut out_u32[out_off..out_off + blocks_x];
+        for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
+            let w0 = rgb565_le_5x_row_to_y4(a0);
+            let w1 = rgb565_le_5x_row_to_y4(a1);
+            let w2 = rgb565_le_5x_row_to_y4(a2);
+            let w3 = rgb565_le_5x_row_to_y4(a3);
+            *d = encode_btc4_words_u32(w0, w1, w2, w3);
+        }
+    }
+
+    req_dst
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready exact `5:1` center-sampled
+/// `UYVY -> BTC4` encoder (e.g. `1280×720 -> 256×144` = `64×36` blocks), returning the number of
+/// `4×4` BTC4 blocks written (`0` on invalid dimensions or truncated slices).
+///
+/// Requires `src_width_px` and `src_height` to be non-zero multiples of `20` (one `4×4` BTC4 block
+/// per `20×20` source tile). For each block row `by` in `dst_block_y_range`, samples only 4 of
+/// every 20 source rows (`+2, +7, +12, +17`) and extracts only the `Y` luma bytes from 4 of every
+/// 10 packed `[U0, Y0, V0, Y1]` `u32` words (`a[1], a[3], a[6], a[8]`) with zero RGB565 unpack,
+/// zero BT.601 multiplies, and zero bounds checks, then writes aligned `u32` BTC4 blocks tightly
+/// into `out_u32` starting at band-local row `0`. Lock-free across disjoint multi-core
+/// `dst_block_y_range` splits (zero heap, zero floats, zero division, zero `core::fmt`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_btc4_5x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_block_y_range: Range<usize>,
+    out_u32: &mut [u32],
+) -> usize {
+    if src_width_px < 20
+        || src_height < 20
+        || !src_width_px.is_multiple_of(20)
+        || !src_height.is_multiple_of(20)
+        || dst_block_y_range.is_empty()
+    {
+        return 0;
+    }
+    let blocks_x = src_width_px / 20;
+    let blocks_y = src_height / 20;
+    if dst_block_y_range.end > blocks_y {
+        return 0;
+    }
+    let src_words = src_width_px >> 1;
+    if src_stride_u32 < src_words {
+        return 0;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return 0;
+    };
+    let out_rows = dst_block_y_range.end - dst_block_y_range.start;
+    let Some(req_dst) = out_rows.checked_mul(blocks_x) else {
+        return 0;
+    };
+    if src_u32.len() < req_src || out_u32.len() < req_dst {
+        return 0;
+    }
+
+    let start_by = dst_block_y_range.start;
+    for by in dst_block_y_range {
+        let sy = by * 20;
+        let o0 = (sy + 2) * src_stride_u32;
+        let o1 = (sy + 7) * src_stride_u32;
+        let o2 = (sy + 12) * src_stride_u32;
+        let o3 = (sy + 17) * src_stride_u32;
+        let (c0, _) = src_u32[o0..o0 + src_words].as_chunks::<10>();
+        let (c1, _) = src_u32[o1..o1 + src_words].as_chunks::<10>();
+        let (c2, _) = src_u32[o2..o2 + src_words].as_chunks::<10>();
+        let (c3, _) = src_u32[o3..o3 + src_words].as_chunks::<10>();
+        let out_off = (by - start_by) * blocks_x;
+        let out_row = &mut out_u32[out_off..out_off + blocks_x];
+        for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
+            let w0 = uyvy_5x_row_to_y4(a0);
+            let w1 = uyvy_5x_row_to_y4(a1);
+            let w2 = uyvy_5x_row_to_y4(a2);
+            let w3 = uyvy_5x_row_to_y4(a3);
+            *d = encode_btc4_words_u32(w0, w1, w2, w3);
+        }
+    }
+
+    req_dst
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40260,5 +40434,259 @@ mod tests {
             0
         );
         assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_le_and_uyvy_to_btc4_5x_band_match_oracles_and_smp_splits() {
+        let rgb565_luma_scalar = |px: u16| -> u8 {
+            let r5 = ((px >> 11) & 0x1F) as u32;
+            let g6 = ((px >> 5) & 0x3F) as u32;
+            let b5 = (px & 0x1F) as u32;
+            ((633 * r5 + 608 * g6 + 238 * b5 + 128) >> 8) as u8
+        };
+        let btc4_scalar =
+            |tile: &[u8; 16]| -> u32 { u32::from_le_bytes(crate::mcu::Btc4x4::encode_block(tile)) };
+
+        // 1. rgb565_le_to_btc4_5x_band: bit-exact parity vs scalar oracle, vs generic
+        //    rgb565_le_to_btc4_decimated_band, and across 2-core + 3-band SMP splits including
+        //    full 1280x720 -> 256x144 (64x36 = 2304 blocks).
+        for &(sw, sh, extra_stride) in &[
+            (20usize, 20usize, 0usize),
+            (160, 120, 7),
+            (1280, 720, 0),
+            (1280, 720, 13),
+        ] {
+            let dw = sw / 5;
+            let dh = sh / 5;
+            let bx_n = sw / 20;
+            let by_n = sh / 20;
+            let src_words = sw >> 1;
+            let stride = src_words + extra_stride;
+            let mut src = vec![0u32; sh * stride];
+            for y in 0..sh {
+                for wx in 0..src_words {
+                    let seed = ((y as u32).wrapping_mul(131) ^ (wx as u32).wrapping_mul(977))
+                        .wrapping_add(0x1357_9BDF);
+                    let px0 = if y < 20 && wx < 10 {
+                        0x0000u16 // flat black block
+                    } else if y < 20 && wx < 20 {
+                        0xFFFFu16 // flat white block
+                    } else {
+                        (seed & 0xFFFF) as u16
+                    };
+                    let px1 = if y < 20 && wx < 10 {
+                        0x0000u16
+                    } else if y < 20 && wx < 20 {
+                        0xFFFFu16
+                    } else {
+                        ((seed >> 16) ^ seed.rotate_left(5)) as u16
+                    };
+                    src[y * stride + wx] = (px0 as u32) | ((px1 as u32) << 16);
+                }
+            }
+
+            let total_blocks = bx_n * by_n;
+            let mut got = vec![0xDEAD_BEEFu32; total_blocks];
+            let written = rgb565_le_to_btc4_5x_band(&src, stride, sw, sh, 0..by_n, &mut got);
+            assert_eq!(written, total_blocks);
+
+            // Compare bit-for-bit against generic rgb565_le_to_btc4_decimated_band.
+            let mut generic = vec![0u32; total_blocks];
+            rgb565_le_to_btc4_decimated_band(&src, stride, sw, sh, dw, dh, 0..by_n, &mut generic);
+            assert_eq!(
+                got, generic,
+                "rgb565_le_to_btc4_5x_band vs generic mismatch on {sw}x{sh} s={stride}"
+            );
+
+            // Compare bit-for-bit against naive scalar pixel-by-pixel BTC4 oracle.
+            let mut oracle = vec![0u32; total_blocks];
+            for by in 0..by_n {
+                for bx in 0..bx_n {
+                    let mut tile = [0u8; 16];
+                    for oy in 0..4 {
+                        let sy = (by * 4 + oy) * 5 + 2;
+                        for ox in 0..4 {
+                            let sx = (bx * 4 + ox) * 5 + 2;
+                            let w = src[sy * stride + (sx >> 1)];
+                            let px = ((w >> ((sx & 1) << 4)) & 0xFFFF) as u16;
+                            tile[oy * 4 + ox] = rgb565_luma_scalar(px);
+                        }
+                    }
+                    oracle[by * bx_n + bx] = btc4_scalar(&tile);
+                }
+            }
+            assert_eq!(
+                got, oracle,
+                "rgb565_le_to_btc4_5x_band vs scalar oracle mismatch on {sw}x{sh} s={stride}"
+            );
+
+            // 2-core SMP top/bottom half split + uneven 3-band split parity.
+            if by_n >= 4 {
+                let mid = by_n / 2;
+                let mut split2 = vec![0u32; total_blocks];
+                let (top, bot) = split2.split_at_mut(mid * bx_n);
+                assert_eq!(
+                    rgb565_le_to_btc4_5x_band(&src, stride, sw, sh, 0..mid, top),
+                    mid * bx_n
+                );
+                assert_eq!(
+                    rgb565_le_to_btc4_5x_band(&src, stride, sw, sh, mid..by_n, bot),
+                    (by_n - mid) * bx_n
+                );
+                assert_eq!(split2, got);
+
+                let c1 = by_n / 3;
+                let c2 = (by_n * 2) / 3;
+                let mut split3 = vec![0u32; total_blocks];
+                assert_eq!(
+                    rgb565_le_to_btc4_5x_band(
+                        &src,
+                        stride,
+                        sw,
+                        sh,
+                        0..c1,
+                        &mut split3[..c1 * bx_n]
+                    ),
+                    c1 * bx_n
+                );
+                assert_eq!(
+                    rgb565_le_to_btc4_5x_band(
+                        &src,
+                        stride,
+                        sw,
+                        sh,
+                        c1..c2,
+                        &mut split3[c1 * bx_n..c2 * bx_n],
+                    ),
+                    (c2 - c1) * bx_n
+                );
+                assert_eq!(
+                    rgb565_le_to_btc4_5x_band(
+                        &src,
+                        stride,
+                        sw,
+                        sh,
+                        c2..by_n,
+                        &mut split3[c2 * bx_n..],
+                    ),
+                    (by_n - c2) * bx_n
+                );
+                assert_eq!(split3, got);
+            }
+        }
+
+        // 2. uyvy_to_btc4_5x_band: bit-exact parity vs naive scalar Y-only oracle with adversarial
+        //    U/V chroma variation + 2-core and 3-band SMP splits including 1280x720 -> 256x144.
+        for &(sw, sh, extra_stride) in &[
+            (20usize, 20usize, 0usize),
+            (160, 120, 5),
+            (1280, 720, 0),
+            (1280, 720, 11),
+        ] {
+            let bx_n = sw / 20;
+            let by_n = sh / 20;
+            let src_words = sw >> 1;
+            let stride = src_words + extra_stride;
+            let mut src_a = vec![0u32; sh * stride];
+            let mut src_b = vec![0u32; sh * stride];
+            for y in 0..sh {
+                for wx in 0..src_words {
+                    let y0 = ((y * 17 + wx * 31 + 7) & 0xFF) as u32;
+                    let y1 = ((y * 29 + wx * 13 + 193) & 0xFF) as u32;
+                    let u_a = ((y * 3 + wx * 7) & 0xFF) as u32;
+                    let v_a = ((y * 11 + wx * 5) & 0xFF) as u32;
+                    let u_b = (u_a ^ 0xFF) & 0xFF;
+                    let v_b = (v_a ^ 0xA5) & 0xFF;
+                    src_a[y * stride + wx] = u_a | (y0 << 8) | (v_a << 16) | (y1 << 24);
+                    src_b[y * stride + wx] = u_b | (y0 << 8) | (v_b << 16) | (y1 << 24);
+                }
+            }
+
+            let total_blocks = bx_n * by_n;
+            let mut got_a = vec![0u32; total_blocks];
+            let mut got_b = vec![0u32; total_blocks];
+            assert_eq!(
+                uyvy_to_btc4_5x_band(&src_a, stride, sw, sh, 0..by_n, &mut got_a),
+                total_blocks
+            );
+            assert_eq!(
+                uyvy_to_btc4_5x_band(&src_b, stride, sw, sh, 0..by_n, &mut got_b),
+                total_blocks
+            );
+            // Varying U/V chroma must have strictly zero effect on output BTC4 blocks.
+            assert_eq!(got_a, got_b, "UYVY chroma leaked into 5x BTC4 on {sw}x{sh}");
+
+            let mut oracle = vec![0u32; total_blocks];
+            for by in 0..by_n {
+                for bx in 0..bx_n {
+                    let mut tile = [0u8; 16];
+                    for oy in 0..4 {
+                        let sy = (by * 4 + oy) * 5 + 2;
+                        for ox in 0..4 {
+                            let sx = (bx * 4 + ox) * 5 + 2;
+                            let w = src_a[sy * stride + (sx >> 1)];
+                            let y_byte = if (sx & 1) == 0 {
+                                ((w >> 8) & 0xFF) as u8
+                            } else {
+                                (w >> 24) as u8
+                            };
+                            tile[oy * 4 + ox] = y_byte;
+                        }
+                    }
+                    oracle[by * bx_n + bx] = btc4_scalar(&tile);
+                }
+            }
+            assert_eq!(
+                got_a, oracle,
+                "uyvy_to_btc4_5x_band vs scalar oracle mismatch on {sw}x{sh} s={stride}"
+            );
+
+            if by_n >= 4 {
+                let mid = by_n / 2;
+                let mut split2 = vec![0u32; total_blocks];
+                let (top, bot) = split2.split_at_mut(mid * bx_n);
+                assert_eq!(
+                    uyvy_to_btc4_5x_band(&src_a, stride, sw, sh, 0..mid, top),
+                    mid * bx_n
+                );
+                assert_eq!(
+                    uyvy_to_btc4_5x_band(&src_a, stride, sw, sh, mid..by_n, bot),
+                    (by_n - mid) * bx_n
+                );
+                assert_eq!(split2, got_a);
+            }
+        }
+
+        // 3. Invalid dimensions, out-of-range bands, and truncated buffers return 0 untouched.
+        let sentinel = [0x6565_BEEFu32; 4];
+        let src_ok = vec![0u32; 20 * 10];
+        let mut out = sentinel;
+        assert_eq!(
+            rgb565_le_to_btc4_5x_band(&src_ok, 10, 18, 20, 0..1, &mut out),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_btc4_5x_band(&src_ok, 10, 20, 18, 0..1, &mut out),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_btc4_5x_band(&src_ok, 9, 20, 20, 0..1, &mut out),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_btc4_5x_band(&src_ok, 10, 20, 20, 0..2, &mut out),
+            0
+        );
+        assert_eq!(
+            rgb565_le_to_btc4_5x_band(&src_ok[..100], 10, 20, 20, 0..1, &mut out),
+            0
+        );
+        assert_eq!(uyvy_to_btc4_5x_band(&src_ok, 10, 22, 20, 0..1, &mut out), 0);
+        assert_eq!(uyvy_to_btc4_5x_band(&src_ok, 10, 20, 20, 1..1, &mut out), 0);
+        assert_eq!(
+            uyvy_to_btc4_5x_band(&src_ok, 10, 20, 20, 0..1, &mut out[..0]),
+            0
+        );
+        assert_eq!(out, sentinel);
     }
 }
