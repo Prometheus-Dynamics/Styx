@@ -23334,6 +23334,922 @@ pub fn btc4_to_r8_and_rgb565_be_u32_band(
     )
 }
 
+/// Pure `#![no_std]` Q16 reciprocal table (`ceil(65536 / n)` for `n in 1..=16`) for exact
+/// zero-division horizontal tile partitioning (`div = 0`).
+const RECIP_16_Q16: [u32; 17] = [
+    0, 65_536, 32_768, 21_846, 16_384, 13_108, 10_923, 9_363, 8_192, 7_282, 6_554, 5_958, 5_462,
+    5_042, 4_682, 4_370, 4_096,
+];
+
+/// Exact `floor(num / den)` for any `den >= 1` using Q16 reciprocal + 1-step correction for
+/// `den <= 16 && num <= 65535` and restoring shift-subtract otherwise (zero hardware `div`/`divu`).
+#[inline(never)]
+fn div_usize_nodiv(num: usize, den: usize) -> usize {
+    if den == 0 || num < den {
+        return 0;
+    }
+    if den == 1 {
+        return num;
+    }
+    if den <= 16 && num <= 65_535 {
+        let n32 = num as u32;
+        let d32 = den as u32;
+        let mut q = (n32 * RECIP_16_Q16[den]) >> 16;
+        if q * d32 > n32 {
+            q -= 1;
+        }
+        return q as usize;
+    }
+    let mut q = 0usize;
+    let mut r = 0usize;
+    let bits = usize::BITS;
+    let mut i = bits;
+    while i > 0 {
+        i -= 1;
+        r = (r << 1) | ((num >> i) & 1);
+        q <<= 1;
+        if r >= den {
+            r -= den;
+            q |= 1;
+        }
+    }
+    q
+}
+
+/// Exact half-up rounded `round(value * max_out / scale_max)` using 32-step restoring division
+/// (bit-exact with `scale_u32_rounded_exact`, strictly zero hardware `div`/`divu` and zero 64-bit
+/// helpers).
+#[inline(never)]
+fn scale_u32_rounded_nodiv(value: u32, max_out: usize, scale_max: u32) -> usize {
+    if scale_max == 0 || value == 0 || max_out == 0 {
+        return 0;
+    }
+    if value >= scale_max {
+        return max_out;
+    }
+    let out_u32 = if max_out > u32::MAX as usize {
+        u32::MAX
+    } else {
+        max_out as u32
+    };
+    let prod = (value as u64) * (out_u32 as u64);
+    let mut rem_hi = (prod >> 32) as u32;
+    let mut rem_lo = prod as u32;
+    let mut q = 0u32;
+    let mut bit = 0u32;
+    while bit < 32 {
+        let carry = rem_hi >> 31;
+        rem_hi = (rem_hi << 1) | (rem_lo >> 31);
+        rem_lo <<= 1;
+        q <<= 1;
+        if carry != 0 || rem_hi >= scale_max {
+            rem_hi = rem_hi.wrapping_sub(scale_max);
+            q |= 1;
+        }
+        bit += 1;
+    }
+    let half_up = scale_max - (scale_max >> 1);
+    let rounded = (q as usize) + usize::from(rem_hi >= half_up);
+    if rounded > max_out { max_out } else { rounded }
+}
+
+/// Telemetry payload for [`rgb565_draw_stage_budget_card_u32`]: header readout, 5-stage stacked
+/// pipeline durations/colors (`[DET, POSE, HUD, ENC, NET]`), and summary latency percentiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageBudgetMetrics<'a> {
+    pub title: &'a [u8],
+    pub fps_x10: u32,
+    pub util_pct: u32,
+    pub budget_us: u32,
+    /// Five pipeline stage durations in microseconds (`[DET, POSE, HUD, ENC, NET]`).
+    pub stage_us: [u32; 5],
+    /// RGB565-LE colors for `[DET, POSE, HUD, ENC, NET]`.
+    pub stage_colors: [u16; 5],
+    /// Summary latencies (`AVG`, `P50`, `P90`, `P99`, `MAX`) formatted via register-only BCD.
+    pub avg_us: u32,
+    pub p50_us: u32,
+    pub p90_us: u32,
+    pub p99_us: u32,
+    pub max_us: u32,
+}
+
+/// Per-node descriptor for [`rgb565_draw_fleet_tile_row_u32`]: node ASCII label, verdict dot
+/// color, border accent color, throughput (`fps_x10`), and peak latency (`max_ms_x10`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FleetTileSpec<'a> {
+    pub label: &'a [u8],
+    pub verdict_color: u16,
+    pub border_color: u16,
+    pub fps_x10: u32,
+    pub max_ms_x10: u32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_labeled_u32_token_5x7(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    clip_w: usize,
+    clip_h: usize,
+    mut cur_x: usize,
+    y: usize,
+    prefix: &[u8],
+    value: u32,
+    scale: usize,
+    tracking_px: usize,
+    label_color: u16,
+    value_color: u16,
+) -> usize {
+    if cur_x >= clip_w {
+        return cur_x;
+    }
+    let pitch = (5 * scale).saturating_add(tracking_px);
+    if !prefix.is_empty() {
+        let _ = rgb565_draw_ascii_5x7_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            cur_x,
+            y,
+            prefix,
+            scale,
+            tracking_px,
+            label_color,
+            None,
+        );
+        cur_x = cur_x.saturating_add(pitch.saturating_mul(prefix.len()));
+    }
+    let (lo, hi, n) = encode_u32_bcd(value);
+    cur_x = draw_bcd_5x7_u32(
+        dst_u32,
+        dst_stride_px,
+        clip_w,
+        clip_h,
+        cur_x,
+        y,
+        lo,
+        hi,
+        n,
+        scale,
+        tracking_px,
+        value_color,
+    );
+    cur_x.saturating_add(tracking_px)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) zero-`core::fmt`, zero-division
+/// single-pass pipeline stage budget dashboard card inside `(x, y, rect_w, rect_h)`, returning
+/// the pixel count written by the rounded card chrome and stacked budget bar (`0` when invalid,
+/// out-of-bounds, or truncated).
+///
+/// Renders in one `sb = 0, sh = 0` pass:
+/// - Translucent glass rounded card body ([`rgb565_tint_rounded_rect_u32`]) + crisp 1-px rounded
+///   border ([`rgb565_draw_rounded_rect_outline_u32`]).
+/// - Header row: left-aligned `metrics.title` and right-aligned register-BCD
+///   `"<fps_x10> FPS <util_pct>%"`.
+/// - 5-stage color-coded stacked budget bar (`DET / POSE / HUD / ENC / NET`) with seamless
+///   zero-division cumulative rounded boundaries (`scale_u32_rounded_nodiv`) and unfilled track.
+/// - Color-coded `DET POSE HUD ENC NET` stage legend (when card height fits 3 text rows + bar).
+/// - Bottom register-BCD latency summary row: `"AVG:<avg> P50:<p50> P90:<p90> P99:<p99> MAX:<max>"`.
+///
+/// Cleanly clips all geometry and text to `(dst_width_px, dst_height)` and strictly inside the
+/// card border (zero heap, zero floats, zero division, zero `core::fmt`, zero `memcpy`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_stage_budget_card_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    metrics: &StageBudgetMetrics<'_>,
+    scale: usize,
+    tracking_px: usize,
+    fill_color: u16,
+    alpha5: u8,
+    border_color: u16,
+    track_color: u16,
+    label_color: u16,
+    value_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut written = rgb565_tint_rounded_rect_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        fill_color,
+        alpha5,
+    );
+    written += rgb565_draw_rounded_rect_outline_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        border_color,
+    );
+
+    let glyph_dims = if rect_w > 2 && rect_h > 2 && scale != 0 {
+        5usize.checked_mul(scale).zip(7usize.checked_mul(scale))
+    } else {
+        None
+    };
+    if let Some((glyph_w_px, glyph_h_px)) = glyph_dims {
+        let pad_x = if rect_w > 14 { 6 } else { 1 };
+        let pad_y = if rect_h > 10 { 4 } else { 1 };
+        let ix = x.saturating_add(pad_x);
+        let iw = rect_w - (pad_x << 1);
+        let iy = y.saturating_add(pad_y);
+        let ih = rect_h - (pad_y << 1);
+        let inner_r = ix.saturating_add(iw);
+        let inner_b = iy.saturating_add(ih);
+        let clip_w = if inner_r < dst_width_px {
+            inner_r
+        } else {
+            dst_width_px
+        };
+        let clip_h = if inner_b < dst_height {
+            inner_b
+        } else {
+            dst_height
+        };
+        let pitch = glyph_w_px.saturating_add(tracking_px);
+        let gap_y = if ih >= glyph_h_px.saturating_mul(3).saturating_add(22) {
+            4
+        } else {
+            2
+        };
+        let bar_h = if ih >= glyph_h_px.saturating_mul(3).saturating_add(22) {
+            12
+        } else if ih >= glyph_h_px.saturating_mul(2).saturating_add(12) {
+            8
+        } else {
+            6
+        };
+
+        // 1. Header row: left-aligned `title`, right-aligned `<fps_x10> FPS <util_pct>%`.
+        if ix < clip_w && iy < clip_h {
+            let fps_whole = metrics.fps_x10 / 10;
+            let (_, _, fps_wn) = encode_u32_bcd(fps_whole);
+            let (util_lo, util_hi, util_n) = encode_u32_bcd(metrics.util_pct);
+            let right_chars = (fps_wn + 2)
+                .saturating_add(5)
+                .saturating_add(util_n)
+                .saturating_add(1);
+            let right_w = text_5x7_width_px(right_chars, glyph_w_px, tracking_px);
+            let rx = if right_w <= iw {
+                ix.saturating_add(iw - right_w)
+            } else {
+                ix
+            };
+
+            if !metrics.title.is_empty() {
+                let left_limit = if rx >= ix.saturating_add(tracking_px) {
+                    rx - tracking_px
+                } else {
+                    rx
+                };
+                let left_clip_w = if left_limit < clip_w {
+                    left_limit
+                } else {
+                    clip_w
+                };
+                if ix < left_clip_w {
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        ix,
+                        iy,
+                        metrics.title,
+                        scale,
+                        tracking_px,
+                        label_color,
+                        None,
+                    );
+                }
+            }
+
+            if rx < clip_w {
+                let mut cx = draw_formatted_u32_5x7_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    rx,
+                    iy,
+                    metrics.fps_x10,
+                    true,
+                    b" FPS ",
+                    scale,
+                    tracking_px,
+                    value_color,
+                );
+                cx = cx.saturating_add(tracking_px);
+                cx = draw_bcd_5x7_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    cx,
+                    iy,
+                    util_lo,
+                    util_hi,
+                    util_n,
+                    scale,
+                    tracking_px,
+                    value_color,
+                );
+                let pct_x = cx.saturating_add(tracking_px);
+                if pct_x < clip_w {
+                    let _ = rgb565_draw_glyph_1bpp_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        pct_x,
+                        iy,
+                        &FONT_5X7_ASCII[(b'%' - 0x20) as usize],
+                        5,
+                        7,
+                        scale,
+                        value_color,
+                        None,
+                    );
+                }
+            }
+        }
+
+        // 2. 5-stage stacked budget bar (`DET / POSE / HUD / ENC / NET`), zero-div & sh=0.
+        let y_bar = iy.saturating_add(glyph_h_px).saturating_add(gap_y);
+        if ix < clip_w && y_bar < clip_h && iw > 0 && bar_h > 0 {
+            written += rgb565_draw_rect_outline_u32(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                ix,
+                y_bar,
+                iw,
+                bar_h,
+                1,
+                border_color,
+            );
+            if iw > 2 && bar_h > 2 && ix + 1 < clip_w && y_bar + 1 < clip_h {
+                let bx = ix + 1;
+                let by = y_bar + 1;
+                let bw = iw - 2;
+                let bh = bar_h - 2;
+                let mut cur_x = 0usize;
+                if metrics.budget_us != 0 {
+                    let mut cum = 0u32;
+                    let mut si = 0usize;
+                    while si < 5 {
+                        let val = metrics.stage_us[si];
+                        if val != 0 {
+                            let next_cum = cum.saturating_add(val);
+                            cum = if next_cum > metrics.budget_us {
+                                metrics.budget_us
+                            } else {
+                                next_cum
+                            };
+                            let next_x = scale_u32_rounded_nodiv(cum, bw, metrics.budget_us);
+                            if next_x > cur_x {
+                                let seg_x = bx.saturating_add(cur_x);
+                                if seg_x < clip_w {
+                                    written += fill_rect_u32_sh0(
+                                        dst_u32,
+                                        dst_stride_px,
+                                        clip_w,
+                                        clip_h,
+                                        seg_x,
+                                        by,
+                                        next_x - cur_x,
+                                        bh,
+                                        metrics.stage_colors[si],
+                                    );
+                                }
+                                cur_x = next_x;
+                                if cur_x >= bw {
+                                    break;
+                                }
+                            }
+                        }
+                        si += 1;
+                    }
+                }
+                if cur_x < bw {
+                    let track_x = bx.saturating_add(cur_x);
+                    if track_x < clip_w {
+                        written += fill_rect_u32_sh0(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            track_x,
+                            by,
+                            bw - cur_x,
+                            bh,
+                            track_color,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Optional color-coded 5-stage legend row (`DET POSE HUD ENC NET`) + 4. Latency row.
+        let y_after_bar = y_bar.saturating_add(bar_h).saturating_add(gap_y);
+        let two_more_end = y_after_bar
+            .saturating_add(glyph_h_px.saturating_mul(2))
+            .saturating_add(gap_y);
+        let y_lat = if two_more_end <= inner_b {
+            const STAGE_NAMES: [&[u8]; 5] = [b"DET", b"POSE", b"HUD", b"ENC", b"NET"];
+            if ix < clip_w && y_after_bar < clip_h {
+                let mut lx = ix;
+                let mut si = 0usize;
+                while si < 5 {
+                    if lx >= clip_w {
+                        break;
+                    }
+                    let name = STAGE_NAMES[si];
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        lx,
+                        y_after_bar,
+                        name,
+                        scale,
+                        tracking_px,
+                        metrics.stage_colors[si],
+                        None,
+                    );
+                    lx = lx.saturating_add(pitch.saturating_mul(name.len() + 1));
+                    si += 1;
+                }
+            }
+            y_after_bar.saturating_add(glyph_h_px).saturating_add(gap_y)
+        } else {
+            y_after_bar
+        };
+
+        // 4. Bottom register-BCD latency summary row: AVG / P50 / P90 / P99 / MAX.
+        if ix < clip_w && y_lat < clip_h {
+            let mut cx = ix;
+            cx = draw_labeled_u32_token_5x7(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cx,
+                y_lat,
+                b"AVG:",
+                metrics.avg_us,
+                scale,
+                tracking_px,
+                label_color,
+                value_color,
+            );
+            cx = draw_labeled_u32_token_5x7(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cx,
+                y_lat,
+                b" P50:",
+                metrics.p50_us,
+                scale,
+                tracking_px,
+                label_color,
+                value_color,
+            );
+            cx = draw_labeled_u32_token_5x7(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cx,
+                y_lat,
+                b" P90:",
+                metrics.p90_us,
+                scale,
+                tracking_px,
+                label_color,
+                value_color,
+            );
+            cx = draw_labeled_u32_token_5x7(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cx,
+                y_lat,
+                b" P99:",
+                metrics.p99_us,
+                scale,
+                tracking_px,
+                label_color,
+                value_color,
+            );
+            let _ = draw_labeled_u32_token_5x7(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cx,
+                y_lat,
+                b" MAX:",
+                metrics.max_us,
+                scale,
+                tracking_px,
+                label_color,
+                value_color,
+            );
+        }
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) zero-`core::fmt`, zero-division
+/// horizontal multi-node fleet status tile row inside `(x, y, rect_w, rect_h)`, returning the
+/// pixel count written by the tile glass bodies, borders, and verdict dots (`0` when empty,
+/// out-of-bounds, insufficient width for gaps, or truncated).
+///
+/// Partitions `[x .. x + rect_w)` across `tiles.len()` evenly sized rounded glass tiles separated
+/// by `gap_px` using exact zero-division partitioning (`div_usize_nodiv`, distributing remainder
+/// pixels across leading tiles with zero right-edge gap). Each tile renders:
+/// - Translucent glass rounded card + per-tile `border_color`.
+/// - Row 1: filled verdict indicator dot (`verdict_color`) + node ASCII `label`.
+/// - Row 2 (or compact Row 1 right): register-BCD `"<fps_x10> FPS"` + `"M:<max_ms_x10>ms"`.
+///
+/// Cleanly clips all geometry and text to `(dst_width_px, dst_height)` and each tile interior
+/// (zero heap, zero floats, zero division, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_fleet_tile_row_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    gap_px: usize,
+    tiles: &[FleetTileSpec<'_>],
+    scale: usize,
+    tracking_px: usize,
+    fill_color: u16,
+    alpha5: u8,
+    label_color: u16,
+    value_color: u16,
+) -> usize {
+    let count = tiles.len();
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || count == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let total_gaps = (count - 1).saturating_mul(gap_px);
+    if total_gaps >= rect_w {
+        return 0;
+    }
+    let usable_w = rect_w - total_gaps;
+    let base_tw = div_usize_nodiv(usable_w, count);
+    if base_tw == 0 {
+        return 0;
+    }
+    let rem_w = usable_w - base_tw * count;
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let glyph_dims = if rect_h > 2 && scale != 0 {
+        5usize.checked_mul(scale).zip(7usize.checked_mul(scale))
+    } else {
+        None
+    };
+
+    let mut written = 0usize;
+    let mut tx = x;
+    for (idx, tile) in tiles.iter().enumerate() {
+        let tw = base_tw + usize::from(idx < rem_w);
+        if tx >= dst_width_px {
+            break;
+        }
+        written += rgb565_tint_rounded_rect_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            tx,
+            y,
+            tw,
+            rect_h,
+            radius,
+            fill_color,
+            alpha5,
+        );
+        written += rgb565_draw_rounded_rect_outline_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            tx,
+            y,
+            tw,
+            rect_h,
+            radius,
+            tile.border_color,
+        );
+
+        if let Some((glyph_w_px, glyph_h_px)) = glyph_dims.filter(|_| tw > 2) {
+            let pad_x = if tw > 10 { 4 } else { 1 };
+            let ix = tx.saturating_add(pad_x);
+            let iw = tw - (pad_x << 1);
+            let iy = y.saturating_add(1);
+            let ih = rect_h - 2;
+            let inner_r = ix.saturating_add(iw);
+            let inner_b = iy.saturating_add(ih);
+            let clip_w = if inner_r < dst_width_px {
+                inner_r
+            } else {
+                dst_width_px
+            };
+            let clip_h = if inner_b < dst_height {
+                inner_b
+            } else {
+                dst_height
+            };
+            let pitch = glyph_w_px.saturating_add(tracking_px);
+            let dot_r: usize = if glyph_h_px >= 10 { 4 } else { 3 };
+            let dot_d = (dot_r << 1) + 1;
+
+            let two_row_need = glyph_h_px.saturating_mul(2).saturating_add(2);
+            if ih < two_row_need {
+                // Compact 1-row tile: verdict dot + label on left, `<fps_x10>F` on right.
+                let r1_y = if glyph_h_px <= ih {
+                    iy.saturating_add((ih - glyph_h_px) >> 1)
+                } else {
+                    iy
+                };
+                if ix < clip_w && r1_y < clip_h {
+                    let (_, _, fwn) = encode_u32_bcd(tile.fps_x10 / 10);
+                    let r_chars = fwn + 3;
+                    let r_w = text_5x7_width_px(r_chars, glyph_w_px, tracking_px);
+                    let rx = if r_w <= iw {
+                        ix.saturating_add(iw - r_w)
+                    } else {
+                        ix
+                    };
+                    let left_limit = if rx >= ix.saturating_add(tracking_px) {
+                        rx - tracking_px
+                    } else {
+                        rx
+                    };
+                    let left_clip_w = if left_limit < clip_w {
+                        left_limit
+                    } else {
+                        clip_w
+                    };
+                    let mut lx = ix;
+                    if ix.saturating_add(dot_d) <= left_clip_w {
+                        written += rgb565_fill_circle_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            left_clip_w,
+                            clip_h,
+                            (ix + dot_r) as i32,
+                            (r1_y + (glyph_h_px >> 1)) as i32,
+                            dot_r as u32,
+                            tile.verdict_color,
+                        );
+                        lx = ix.saturating_add(dot_d).saturating_add(3);
+                    }
+                    if !tile.label.is_empty() && lx < left_clip_w {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            left_clip_w,
+                            clip_h,
+                            lx,
+                            r1_y,
+                            tile.label,
+                            scale,
+                            tracking_px,
+                            label_color,
+                            None,
+                        );
+                    }
+                    if rx < clip_w {
+                        let _ = draw_formatted_u32_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            rx,
+                            r1_y,
+                            tile.fps_x10,
+                            true,
+                            b"F",
+                            scale,
+                            tracking_px,
+                            value_color,
+                        );
+                    }
+                }
+            } else {
+                let top_h = ih >> 1;
+                let bot_h = ih - top_h;
+                let r1_y = if glyph_h_px <= top_h {
+                    iy.saturating_add((top_h - glyph_h_px) >> 1)
+                } else {
+                    iy
+                };
+                let r2_y_base = iy.saturating_add(top_h);
+                let r2_y = if glyph_h_px <= bot_h {
+                    r2_y_base.saturating_add((bot_h - glyph_h_px) >> 1)
+                } else {
+                    r2_y_base
+                };
+
+                // Row 1: verdict dot + node ASCII label.
+                if ix < clip_w && r1_y < clip_h {
+                    let mut lx = ix;
+                    if ix.saturating_add(dot_d) <= clip_w {
+                        written += rgb565_fill_circle_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            (ix + dot_r) as i32,
+                            (r1_y + (glyph_h_px >> 1)) as i32,
+                            dot_r as u32,
+                            tile.verdict_color,
+                        );
+                        lx = ix.saturating_add(dot_d).saturating_add(3);
+                    }
+                    if !tile.label.is_empty() && lx < clip_w {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            lx,
+                            r1_y,
+                            tile.label,
+                            scale,
+                            tracking_px,
+                            label_color,
+                            None,
+                        );
+                    }
+                }
+
+                // Row 2: left `<fps_x10> FPS`, right `M:<max_ms_x10>ms`.
+                if ix < clip_w && r2_y < clip_h {
+                    let (_, _, mwn) = encode_u32_bcd(tile.max_ms_x10 / 10);
+                    let r_chars = 2usize.saturating_add(mwn + 2).saturating_add(2);
+                    let r_w = text_5x7_width_px(r_chars, glyph_w_px, tracking_px);
+                    let rx = if r_w <= iw {
+                        ix.saturating_add(iw - r_w)
+                    } else {
+                        ix
+                    };
+                    let left_limit = if rx >= ix.saturating_add(tracking_px) {
+                        rx - tracking_px
+                    } else {
+                        rx
+                    };
+                    let left_clip_w = if left_limit < clip_w {
+                        left_limit
+                    } else {
+                        clip_w
+                    };
+                    if ix < left_clip_w {
+                        let _ = draw_formatted_u32_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            left_clip_w,
+                            clip_h,
+                            ix,
+                            r2_y,
+                            tile.fps_x10,
+                            true,
+                            b" FPS",
+                            scale,
+                            tracking_px,
+                            value_color,
+                        );
+                    }
+                    if rx < clip_w {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            rx,
+                            r2_y,
+                            b"M:",
+                            scale,
+                            tracking_px,
+                            label_color,
+                            None,
+                        );
+                        let mx = rx.saturating_add(pitch.saturating_mul(2));
+                        if mx < clip_w {
+                            let _ = draw_formatted_u32_5x7_u32(
+                                dst_u32,
+                                dst_stride_px,
+                                clip_w,
+                                clip_h,
+                                mx,
+                                r2_y,
+                                tile.max_ms_x10,
+                                true,
+                                b"ms",
+                                scale,
+                                tracking_px,
+                                label_color,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        tx = tx.saturating_add(tw).saturating_add(gap_px);
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41822,5 +42738,889 @@ mod tests {
         );
         assert_eq!(out_r8, sentinel);
         assert_eq!(out_rgb, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_stage_budget_card_and_fleet_tile_row_u32_match_oracles_and_edges() {
+        // 1. Exhaustive zero-div math parity: `div_usize_nodiv` & `scale_u32_rounded_nodiv`.
+        let nums = [
+            0usize, 1, 2, 3, 7, 15, 16, 17, 100, 1024, 32_766, 32_767, 65_534, 65_535, 65_536,
+            100_000,
+        ];
+        assert_eq!(div_usize_nodiv(123, 0), 0);
+        for den in 1usize..=20 {
+            for &num in &nums {
+                assert_eq!(
+                    div_usize_nodiv(num, den),
+                    num / den,
+                    "div_usize_nodiv mismatch for {num} / {den}"
+                );
+            }
+        }
+        let scale_vals = [0u32, 1, 2, 9, 500, 8_333, 16_667, 33_333, u32::MAX];
+        let scale_maxes = [0u32, 1, 3, 4, 16_667, 33_333, u32::MAX];
+        let max_outs = [0usize, 1, 7, 100, 366, 1024];
+        for &v in &scale_vals {
+            for &sm in &scale_maxes {
+                for &mo in &max_outs {
+                    assert_eq!(
+                        scale_u32_rounded_nodiv(v, mo, sm),
+                        scale_u32_rounded_exact(v, mo, sm),
+                        "scale_u32_rounded_nodiv mismatch for v={v}, mo={mo}, sm={sm}"
+                    );
+                }
+            }
+        }
+
+        // 2. Stage budget card oracle (`std::format!` + existing HUD primitives).
+        #[allow(clippy::too_many_arguments)]
+        fn budget_card_oracle(
+            dst_u32: &mut [u32],
+            dst_stride_px: usize,
+            dst_width_px: usize,
+            dst_height: usize,
+            x: usize,
+            y: usize,
+            rect_w: usize,
+            rect_h: usize,
+            radius: usize,
+            metrics: &StageBudgetMetrics<'_>,
+            scale: usize,
+            tracking_px: usize,
+            fill_color: u16,
+            alpha5: u8,
+            border_color: u16,
+            track_color: u16,
+            label_color: u16,
+            value_color: u16,
+        ) -> usize {
+            let mut written = rgb565_tint_rounded_rect_u32(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                x,
+                y,
+                rect_w,
+                rect_h,
+                radius,
+                fill_color,
+                alpha5,
+            );
+            written += rgb565_draw_rounded_rect_outline_u32(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                x,
+                y,
+                rect_w,
+                rect_h,
+                radius,
+                border_color,
+            );
+            if rect_w <= 2 || rect_h <= 2 || scale == 0 {
+                return written;
+            }
+            let glyph_w_px = 5 * scale;
+            let glyph_h_px = 7 * scale;
+            let pad_x = if rect_w > 14 { 6 } else { 1 };
+            let pad_y = if rect_h > 10 { 4 } else { 1 };
+            let ix = x + pad_x;
+            let iw = rect_w - (pad_x << 1);
+            let iy = y + pad_y;
+            let ih = rect_h - (pad_y << 1);
+            let inner_r = ix + iw;
+            let inner_b = iy + ih;
+            let clip_w = if inner_r < dst_width_px {
+                inner_r
+            } else {
+                dst_width_px
+            };
+            let clip_h = if inner_b < dst_height {
+                inner_b
+            } else {
+                dst_height
+            };
+            let pitch = glyph_w_px + tracking_px;
+            let gap_y = if ih >= glyph_h_px * 3 + 22 { 4 } else { 2 };
+            let bar_h = if ih >= glyph_h_px * 3 + 22 {
+                12
+            } else if ih >= glyph_h_px * 2 + 12 {
+                8
+            } else {
+                6
+            };
+
+            // Header row.
+            if ix < clip_w && iy < clip_h {
+                let right_s = std::format!(
+                    "{}.{} FPS {}%",
+                    metrics.fps_x10 / 10,
+                    metrics.fps_x10 % 10,
+                    metrics.util_pct
+                );
+                let right_w = text_5x7_width_px(right_s.len(), glyph_w_px, tracking_px);
+                let rx = if right_w <= iw {
+                    ix + (iw - right_w)
+                } else {
+                    ix
+                };
+                if !metrics.title.is_empty() {
+                    let left_limit = if rx >= ix + tracking_px {
+                        rx - tracking_px
+                    } else {
+                        rx
+                    };
+                    let left_clip_w = if left_limit < clip_w {
+                        left_limit
+                    } else {
+                        clip_w
+                    };
+                    if ix < left_clip_w {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            left_clip_w,
+                            clip_h,
+                            ix,
+                            iy,
+                            metrics.title,
+                            scale,
+                            tracking_px,
+                            label_color,
+                            None,
+                        );
+                    }
+                }
+                if rx < clip_w {
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        rx,
+                        iy,
+                        right_s.as_bytes(),
+                        scale,
+                        tracking_px,
+                        value_color,
+                        None,
+                    );
+                }
+            }
+
+            // 5-stage stacked budget bar.
+            let y_bar = iy + glyph_h_px + gap_y;
+            if ix < clip_w && y_bar < clip_h && iw > 0 && bar_h > 0 {
+                let segs: [(u32, u16); 5] = [
+                    (metrics.stage_us[0], metrics.stage_colors[0]),
+                    (metrics.stage_us[1], metrics.stage_colors[1]),
+                    (metrics.stage_us[2], metrics.stage_colors[2]),
+                    (metrics.stage_us[3], metrics.stage_colors[3]),
+                    (metrics.stage_us[4], metrics.stage_colors[4]),
+                ];
+                written += rgb565_draw_segmented_bar_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    clip_w,
+                    clip_h,
+                    ix,
+                    y_bar,
+                    iw,
+                    bar_h,
+                    &segs,
+                    metrics.budget_us,
+                    None,
+                    track_color,
+                    0,
+                    border_color,
+                );
+            }
+
+            // Optional legend + bottom latency row.
+            let y_after_bar = y_bar + bar_h + gap_y;
+            let y_lat = if y_after_bar + glyph_h_px * 2 + gap_y <= inner_b {
+                let names: [&[u8]; 5] = [b"DET", b"POSE", b"HUD", b"ENC", b"NET"];
+                if ix < clip_w && y_after_bar < clip_h {
+                    let mut lx = ix;
+                    for (si, name) in names.iter().enumerate() {
+                        if lx >= clip_w {
+                            break;
+                        }
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            lx,
+                            y_after_bar,
+                            name,
+                            scale,
+                            tracking_px,
+                            metrics.stage_colors[si],
+                            None,
+                        );
+                        lx += pitch * (name.len() + 1);
+                    }
+                }
+                y_after_bar + glyph_h_px + gap_y
+            } else {
+                y_after_bar
+            };
+
+            if ix < clip_w && y_lat < clip_h {
+                let items: [(&[u8], u32); 5] = [
+                    (b"AVG:", metrics.avg_us),
+                    (b" P50:", metrics.p50_us),
+                    (b" P90:", metrics.p90_us),
+                    (b" P99:", metrics.p99_us),
+                    (b" MAX:", metrics.max_us),
+                ];
+                let mut cx = ix;
+                for (prefix, val) in items {
+                    if cx >= clip_w {
+                        break;
+                    }
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        cx,
+                        y_lat,
+                        prefix,
+                        scale,
+                        tracking_px,
+                        label_color,
+                        None,
+                    );
+                    cx += pitch * prefix.len();
+                    let val_s = std::format!("{val}");
+                    if cx < clip_w {
+                        let _ = rgb565_draw_ascii_5x7_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            cx,
+                            y_lat,
+                            val_s.as_bytes(),
+                            scale,
+                            tracking_px,
+                            value_color,
+                            None,
+                        );
+                    }
+                    cx += pitch * val_s.len();
+                }
+            }
+            written
+        }
+
+        let stage_colors = [0x07E0u16, 0x07FF, 0xFFE0, 0xFD20, 0xF81F];
+        let card_cases = [
+            // Full 4-band tall card (header + bar + legend + latency) at scale=1.
+            (
+                420usize,
+                421usize,
+                140usize,
+                11usize,
+                9usize,
+                380usize,
+                76usize,
+                8usize,
+                1usize,
+                1usize,
+                StageBudgetMetrics {
+                    title: b"PIPE BUDGET",
+                    fps_x10: 598,
+                    util_pct: 68,
+                    budget_us: 16_667,
+                    stage_us: [4_200, 2_100, 1_450, 2_300, 1_250],
+                    stage_colors,
+                    avg_us: 11_300,
+                    p50_us: 11_120,
+                    p90_us: 12_450,
+                    p99_us: 13_890,
+                    max_us: 14_920,
+                },
+            ),
+            // Full 4-band tall card at scale=2.
+            (
+                560,
+                560,
+                160,
+                12,
+                10,
+                520,
+                110,
+                10,
+                2,
+                2,
+                StageBudgetMetrics {
+                    title: b"MAIN",
+                    fps_x10: 600,
+                    util_pct: 100,
+                    budget_us: 16_667,
+                    stage_us: [5_000, 4_000, 2_000, 3_667, 2_000],
+                    stage_colors,
+                    avg_us: 16_667,
+                    p50_us: 16_500,
+                    p90_us: 16_660,
+                    p99_us: 16_667,
+                    max_us: 16_667,
+                },
+            ),
+            // Compact 3-band card (legend auto-omitted) + overflow beyond budget.
+            (
+                360,
+                363,
+                90,
+                7,
+                5,
+                320,
+                42,
+                6,
+                1,
+                1,
+                StageBudgetMetrics {
+                    title: b"OVER",
+                    fps_x10: 294,
+                    util_pct: 124,
+                    budget_us: 16_667,
+                    stage_us: [8_000, 6_000, 4_000, 3_000, 2_000],
+                    stage_colors,
+                    avg_us: 23_000,
+                    p50_us: 22_100,
+                    p90_us: 25_000,
+                    p99_us: 27_400,
+                    max_us: 29_900,
+                },
+            ),
+            // Edge: budget_us == 0, zero stages, empty title, u32::MAX stress + right/bottom clip.
+            (
+                240,
+                241,
+                60,
+                150,
+                25,
+                200,
+                76,
+                6,
+                1,
+                1,
+                StageBudgetMetrics {
+                    title: b"",
+                    fps_x10: 0,
+                    util_pct: 0,
+                    budget_us: 0,
+                    stage_us: [0, 0, 0, 0, 0],
+                    stage_colors,
+                    avg_us: 0,
+                    p50_us: 9,
+                    p90_us: 99,
+                    p99_us: 99_999,
+                    max_us: u32::MAX,
+                },
+            ),
+            // Edge: scale == 0 (chrome only, zero text).
+            (
+                180,
+                180,
+                80,
+                10,
+                10,
+                120,
+                50,
+                6,
+                0,
+                1,
+                StageBudgetMetrics {
+                    title: b"NO TEXT",
+                    fps_x10: 600,
+                    util_pct: 50,
+                    budget_us: 10_000,
+                    stage_us: [2_000, 1_000, 1_000, 500, 500],
+                    stage_colors,
+                    avg_us: 5_000,
+                    p50_us: 5_000,
+                    p90_us: 5_000,
+                    p99_us: 5_000,
+                    max_us: 5_000,
+                },
+            ),
+        ];
+
+        for &(w, stride, h, x, y, rw, rh, rad, scale, trk, ref m) in &card_cases {
+            let words = (stride * h).div_ceil(2) + 2;
+            let mut got = vec![0x2104_39E7u32; words];
+            let mut exp = got.clone();
+            let g_px = rgb565_draw_stage_budget_card_u32(
+                &mut got, stride, w, h, x, y, rw, rh, rad, m, scale, trk, 0x0841, 24, 0x4A69,
+                0x18E3, 0xAD55, 0xFFFF,
+            );
+            let e_px = budget_card_oracle(
+                &mut exp, stride, w, h, x, y, rw, rh, rad, m, scale, trk, 0x0841, 24, 0x4A69,
+                0x18E3, 0xAD55, 0xFFFF,
+            );
+            assert_eq!(g_px, e_px, "budget card written mismatch for {rw}x{rh}");
+            assert_eq!(got, exp, "budget card pixel mismatch for {rw}x{rh}");
+        }
+
+        // Invalid & truncated buffer guard for budget card.
+        let mut guard = vec![0xA5A5_5A5Au32; 64];
+        let snap = guard.clone();
+        assert_eq!(
+            rgb565_draw_stage_budget_card_u32(
+                &mut guard[..4],
+                128,
+                128,
+                64,
+                0,
+                0,
+                100,
+                50,
+                6,
+                &card_cases[0].10,
+                1,
+                1,
+                0x0841,
+                24,
+                0x4A69,
+                0x18E3,
+                0xAD55,
+                0xFFFF,
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_stage_budget_card_u32(
+                &mut guard,
+                64,
+                64,
+                32,
+                64,
+                0,
+                30,
+                20,
+                4,
+                &card_cases[0].10,
+                1,
+                1,
+                0x0841,
+                24,
+                0x4A69,
+                0x18E3,
+                0xAD55,
+                0xFFFF,
+            ),
+            0
+        );
+        assert_eq!(guard, snap);
+
+        // 3. Fleet tile row oracle (`std::format!` + existing HUD primitives).
+        #[allow(clippy::too_many_arguments)]
+        fn fleet_row_oracle(
+            dst_u32: &mut [u32],
+            dst_stride_px: usize,
+            dst_width_px: usize,
+            dst_height: usize,
+            x: usize,
+            y: usize,
+            rect_w: usize,
+            rect_h: usize,
+            radius: usize,
+            gap_px: usize,
+            tiles: &[FleetTileSpec<'_>],
+            scale: usize,
+            tracking_px: usize,
+            fill_color: u16,
+            alpha5: u8,
+            label_color: u16,
+            value_color: u16,
+        ) -> usize {
+            let count = tiles.len();
+            let total_gaps = (count - 1) * gap_px;
+            let usable_w = rect_w - total_gaps;
+            let base_tw = usable_w / count;
+            let rem_w = usable_w % count;
+            let mut written = 0usize;
+            let mut tx = x;
+            for (idx, tile) in tiles.iter().enumerate() {
+                let tw = base_tw + usize::from(idx < rem_w);
+                if tx >= dst_width_px {
+                    break;
+                }
+                written += rgb565_tint_rounded_rect_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    tx,
+                    y,
+                    tw,
+                    rect_h,
+                    radius,
+                    fill_color,
+                    alpha5,
+                );
+                written += rgb565_draw_rounded_rect_outline_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    tx,
+                    y,
+                    tw,
+                    rect_h,
+                    radius,
+                    tile.border_color,
+                );
+                if rect_h > 2 && tw > 2 && scale != 0 {
+                    let glyph_w_px = 5 * scale;
+                    let glyph_h_px = 7 * scale;
+                    let pad_x = if tw > 10 { 4 } else { 1 };
+                    let ix = tx + pad_x;
+                    let iw = tw - (pad_x << 1);
+                    let iy = y + 1;
+                    let ih = rect_h - 2;
+                    let inner_r = ix + iw;
+                    let inner_b = iy + ih;
+                    let clip_w = if inner_r < dst_width_px {
+                        inner_r
+                    } else {
+                        dst_width_px
+                    };
+                    let clip_h = if inner_b < dst_height {
+                        inner_b
+                    } else {
+                        dst_height
+                    };
+                    let dot_r: usize = if glyph_h_px >= 10 { 4 } else { 3 };
+                    let dot_d = (dot_r << 1) + 1;
+
+                    if ih < glyph_h_px * 2 + 2 {
+                        let r1_y = if glyph_h_px <= ih {
+                            iy + ((ih - glyph_h_px) >> 1)
+                        } else {
+                            iy
+                        };
+                        if ix < clip_w && r1_y < clip_h {
+                            let rs = std::format!("{}.{}F", tile.fps_x10 / 10, tile.fps_x10 % 10);
+                            let rw = text_5x7_width_px(rs.len(), glyph_w_px, tracking_px);
+                            let rx = if rw <= iw { ix + (iw - rw) } else { ix };
+                            let left_limit = if rx >= ix + tracking_px {
+                                rx - tracking_px
+                            } else {
+                                rx
+                            };
+                            let left_clip_w = if left_limit < clip_w {
+                                left_limit
+                            } else {
+                                clip_w
+                            };
+                            let mut lx = ix;
+                            if ix + dot_d <= left_clip_w {
+                                written += rgb565_fill_circle_u32(
+                                    dst_u32,
+                                    dst_stride_px,
+                                    left_clip_w,
+                                    clip_h,
+                                    (ix + dot_r) as i32,
+                                    (r1_y + (glyph_h_px >> 1)) as i32,
+                                    dot_r as u32,
+                                    tile.verdict_color,
+                                );
+                                lx = ix + dot_d + 3;
+                            }
+                            if !tile.label.is_empty() && lx < left_clip_w {
+                                let _ = rgb565_draw_ascii_5x7_u32(
+                                    dst_u32,
+                                    dst_stride_px,
+                                    left_clip_w,
+                                    clip_h,
+                                    lx,
+                                    r1_y,
+                                    tile.label,
+                                    scale,
+                                    tracking_px,
+                                    label_color,
+                                    None,
+                                );
+                            }
+                            if rx < clip_w {
+                                let _ = rgb565_draw_ascii_5x7_u32(
+                                    dst_u32,
+                                    dst_stride_px,
+                                    clip_w,
+                                    clip_h,
+                                    rx,
+                                    r1_y,
+                                    rs.as_bytes(),
+                                    scale,
+                                    tracking_px,
+                                    value_color,
+                                    None,
+                                );
+                            }
+                        }
+                    } else {
+                        let top_h = ih >> 1;
+                        let bot_h = ih - top_h;
+                        let r1_y = if glyph_h_px <= top_h {
+                            iy + ((top_h - glyph_h_px) >> 1)
+                        } else {
+                            iy
+                        };
+                        let r2_y = if glyph_h_px <= bot_h {
+                            iy + top_h + ((bot_h - glyph_h_px) >> 1)
+                        } else {
+                            iy + top_h
+                        };
+                        if ix < clip_w && r1_y < clip_h {
+                            let mut lx = ix;
+                            if ix + dot_d <= clip_w {
+                                written += rgb565_fill_circle_u32(
+                                    dst_u32,
+                                    dst_stride_px,
+                                    clip_w,
+                                    clip_h,
+                                    (ix + dot_r) as i32,
+                                    (r1_y + (glyph_h_px >> 1)) as i32,
+                                    dot_r as u32,
+                                    tile.verdict_color,
+                                );
+                                lx = ix + dot_d + 3;
+                            }
+                            if !tile.label.is_empty() && lx < clip_w {
+                                let _ = rgb565_draw_ascii_5x7_u32(
+                                    dst_u32,
+                                    dst_stride_px,
+                                    clip_w,
+                                    clip_h,
+                                    lx,
+                                    r1_y,
+                                    tile.label,
+                                    scale,
+                                    tracking_px,
+                                    label_color,
+                                    None,
+                                );
+                            }
+                        }
+                        if ix < clip_w && r2_y < clip_h {
+                            let ls =
+                                std::format!("{}.{} FPS", tile.fps_x10 / 10, tile.fps_x10 % 10);
+                            let rs = std::format!(
+                                "M:{}.{}ms",
+                                tile.max_ms_x10 / 10,
+                                tile.max_ms_x10 % 10
+                            );
+                            let rw = text_5x7_width_px(rs.len(), glyph_w_px, tracking_px);
+                            let rx = if rw <= iw { ix + (iw - rw) } else { ix };
+                            let left_limit = if rx >= ix + tracking_px {
+                                rx - tracking_px
+                            } else {
+                                rx
+                            };
+                            let left_clip_w = if left_limit < clip_w {
+                                left_limit
+                            } else {
+                                clip_w
+                            };
+                            if ix < left_clip_w {
+                                let _ = rgb565_draw_ascii_5x7_u32(
+                                    dst_u32,
+                                    dst_stride_px,
+                                    left_clip_w,
+                                    clip_h,
+                                    ix,
+                                    r2_y,
+                                    ls.as_bytes(),
+                                    scale,
+                                    tracking_px,
+                                    value_color,
+                                    None,
+                                );
+                            }
+                            if rx < clip_w {
+                                let _ = rgb565_draw_ascii_5x7_u32(
+                                    dst_u32,
+                                    dst_stride_px,
+                                    clip_w,
+                                    clip_h,
+                                    rx,
+                                    r2_y,
+                                    rs.as_bytes(),
+                                    scale,
+                                    tracking_px,
+                                    label_color,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                tx += tw + gap_px;
+            }
+            written
+        }
+
+        let fleet_all = [
+            FleetTileSpec {
+                label: b"CAM0 FRONT",
+                verdict_color: 0x07E0,
+                border_color: 0x07E0,
+                fps_x10: 600,
+                max_ms_x10: 142,
+            },
+            FleetTileSpec {
+                label: b"CAM1 REAR",
+                verdict_color: 0xFFE0,
+                border_color: 0xFFE0,
+                fps_x10: 298,
+                max_ms_x10: 345,
+            },
+            FleetTileSpec {
+                label: b"CAM2 LEFT OVERFLOW LABEL",
+                verdict_color: 0xF800,
+                border_color: 0xF800,
+                fps_x10: 0,
+                max_ms_x10: 9,
+            },
+            FleetTileSpec {
+                label: b"",
+                verdict_color: 0x07FF,
+                border_color: 0x4A69,
+                fps_x10: u32::MAX,
+                max_ms_x10: u32::MAX,
+            },
+            FleetTileSpec {
+                label: b"NODE4",
+                verdict_color: 0x07E0,
+                border_color: 0x4A69,
+                fps_x10: 599,
+                max_ms_x10: 166,
+            },
+            FleetTileSpec {
+                label: b"NODE5",
+                verdict_color: 0x07E0,
+                border_color: 0x4A69,
+                fps_x10: 451,
+                max_ms_x10: 221,
+            },
+        ];
+
+        type FleetCase = (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+        );
+        let fleet_cases: [FleetCase; 7] = [
+            // (w, stride, h, x, y, rw, rh, rad, gap, count, scale, trk)
+            (1024, 1025, 80, 16, 12, 992, 38, 6, 8, 4, 1, 1),
+            (1024, 1024, 80, 15, 11, 993, 38, 6, 6, 6, 1, 1), // non-divisible remainder
+            (1024, 1024, 90, 16, 10, 992, 54, 8, 8, 4, 2, 2), // scale=2 2-row
+            (640, 641, 60, 10, 10, 620, 16, 4, 6, 5, 1, 1),   // compact 1-row
+            (320, 320, 60, 5, 5, 310, 34, 4, 0, 1, 1, 1),     // single tile, gap=0
+            (320, 321, 50, 200, 20, 280, 38, 6, 4, 3, 1, 1),  // right+bottom frame clip
+            (240, 240, 50, 10, 8, 200, 30, 4, 4, 2, 0, 1),    // scale=0 chrome only
+        ];
+
+        for &(w, stride, h, x, y, rw, rh, rad, gap, cnt, scale, trk) in &fleet_cases {
+            let words = (stride * h).div_ceil(2) + 2;
+            let mut got = vec![0x1082_2945u32; words];
+            let mut exp = got.clone();
+            let slice = &fleet_all[..cnt];
+            let g_px = rgb565_draw_fleet_tile_row_u32(
+                &mut got, stride, w, h, x, y, rw, rh, rad, gap, slice, scale, trk, 0x0841, 24,
+                0xCE59, 0xFFFF,
+            );
+            let e_px = fleet_row_oracle(
+                &mut exp, stride, w, h, x, y, rw, rh, rad, gap, slice, scale, trk, 0x0841, 24,
+                0xCE59, 0xFFFF,
+            );
+            assert_eq!(g_px, e_px, "fleet row written mismatch for cnt={cnt}");
+            assert_eq!(got, exp, "fleet row pixel mismatch for cnt={cnt}");
+        }
+
+        // Invalid & truncated buffer guards for fleet tile row.
+        assert_eq!(
+            rgb565_draw_fleet_tile_row_u32(
+                &mut guard,
+                64,
+                64,
+                32,
+                0,
+                0,
+                60,
+                20,
+                4,
+                4,
+                &[],
+                1,
+                1,
+                0x0841,
+                24,
+                0xCE59,
+                0xFFFF,
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_fleet_tile_row_u32(
+                &mut guard,
+                64,
+                64,
+                32,
+                0,
+                0,
+                20,
+                20,
+                4,
+                10,
+                &fleet_all[..4],
+                1,
+                1,
+                0x0841,
+                24,
+                0xCE59,
+                0xFFFF,
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_fleet_tile_row_u32(
+                &mut guard[..4],
+                128,
+                128,
+                64,
+                0,
+                0,
+                100,
+                30,
+                4,
+                4,
+                &fleet_all[..2],
+                1,
+                1,
+                0x0841,
+                24,
+                0xCE59,
+                0xFFFF,
+            ),
+            0
+        );
+        assert_eq!(guard, snap);
     }
 }
