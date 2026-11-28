@@ -14753,6 +14753,312 @@ pub fn bitplane_downsample_2x_u32_band(
     }
 }
 
+#[inline(always)]
+const fn rgb565_pair_to_y2_endian<const BIG_ENDIAN: bool>(w: u32) -> u32 {
+    let le = if BIG_ENDIAN {
+        ((w & 0x00FF_00FF) << 8) | ((w >> 8) & 0x00FF_00FF)
+    } else {
+        w
+    };
+    rgb565_le_pair_to_y2_u32(le)
+}
+
+#[inline(always)]
+const fn rgb565_quad_to_y4_endian<const BIG_ENDIAN: bool>(p01: u32, p23: u32) -> u32 {
+    rgb565_pair_to_y2_endian::<BIG_ENDIAN>(p01)
+        | (rgb565_pair_to_y2_endian::<BIG_ENDIAN>(p23) << 16)
+}
+
+#[inline(always)]
+fn sample_rgb565_raw_u32(row: &[u32], sx: usize) -> u32 {
+    (row[sx >> 1] >> ((sx & 1) << 4)) & 0xFFFF
+}
+
+#[inline(always)]
+fn rgb565_row_sample4_y4<const BIG_ENDIAN: bool>(
+    row: &[u32],
+    sx0: usize,
+    sx1: usize,
+    sx2: usize,
+    sx3: usize,
+) -> u32 {
+    let p01 = sample_rgb565_raw_u32(row, sx0) | (sample_rgb565_raw_u32(row, sx1) << 16);
+    let p23 = sample_rgb565_raw_u32(row, sx2) | (sample_rgb565_raw_u32(row, sx3) << 16);
+    rgb565_quad_to_y4_endian::<BIG_ENDIAN>(p01, p23)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn rgb565_to_btc4_decimated_core<const BIG_ENDIAN: bool>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_block_y_range: Range<usize>,
+    out_u32: &mut [u32],
+) {
+    if src_width_px < 2
+        || (src_width_px & 1) != 0
+        || src_height == 0
+        || src_width_px > 32767
+        || src_height > 32767
+        || dst_width_px == 0
+        || dst_height == 0
+        || dst_width_px > 32767
+        || dst_height > 32767
+        || dst_block_y_range.is_empty()
+    {
+        return;
+    }
+    let blocks_x = dst_width_px.div_ceil(4);
+    let blocks_y = dst_height.div_ceil(4);
+    if dst_block_y_range.end > blocks_y {
+        return;
+    }
+    let src_words = src_width_px >> 1;
+    if src_stride_u32 < src_words {
+        return;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let out_rows = dst_block_y_range.end - dst_block_y_range.start;
+    let Some(req_dst) = out_rows.checked_mul(blocks_x) else {
+        return;
+    };
+    if src_u32.len() < req_src || out_u32.len() < req_dst {
+        return;
+    }
+
+    let start_by = dst_block_y_range.start;
+    let dst_aligned4 = (dst_width_px & 3) == 0 && (dst_height & 3) == 0;
+
+    if dst_aligned4 && src_width_px == dst_width_px && src_height == dst_height {
+        // 1x fast path: 2 aligned u32 RGB565 loads per 4 pixels.
+        for by in dst_block_y_range {
+            let sy = by * 4;
+            let r0 = &src_u32[sy * src_stride_u32..sy * src_stride_u32 + src_words];
+            let r1 = &src_u32[(sy + 1) * src_stride_u32..(sy + 1) * src_stride_u32 + src_words];
+            let r2 = &src_u32[(sy + 2) * src_stride_u32..(sy + 2) * src_stride_u32 + src_words];
+            let r3 = &src_u32[(sy + 3) * src_stride_u32..(sy + 3) * src_stride_u32 + src_words];
+            let (c0, _) = r0.as_chunks::<2>();
+            let (c1, _) = r1.as_chunks::<2>();
+            let (c2, _) = r2.as_chunks::<2>();
+            let (c3, _) = r3.as_chunks::<2>();
+            let out_off = (by - start_by) * blocks_x;
+            let out_row = &mut out_u32[out_off..out_off + blocks_x];
+            for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
+                let w0 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(a0[0], a0[1]);
+                let w1 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(a1[0], a1[1]);
+                let w2 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(a2[0], a2[1]);
+                let w3 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(a3[0], a3[1]);
+                *d = encode_btc4_words_u32(w0, w1, w2, w3);
+            }
+        }
+    } else if dst_aligned4 && src_width_px == dst_width_px * 2 && src_height == dst_height * 2 {
+        // 2x center-sampled fast path (e.g. 640x480 -> 320x240, 320x240 -> 160x120):
+        // reads only odd source rows (2*oy + 1) and high halfwords (2*ox + 1), bit-exact with Q16.
+        for by in dst_block_y_range {
+            let sy = by * 8 + 1;
+            let r0 = &src_u32[sy * src_stride_u32..sy * src_stride_u32 + src_words];
+            let r1 = &src_u32[(sy + 2) * src_stride_u32..(sy + 2) * src_stride_u32 + src_words];
+            let r2 = &src_u32[(sy + 4) * src_stride_u32..(sy + 4) * src_stride_u32 + src_words];
+            let r3 = &src_u32[(sy + 6) * src_stride_u32..(sy + 6) * src_stride_u32 + src_words];
+            let (c0, _) = r0.as_chunks::<4>();
+            let (c1, _) = r1.as_chunks::<4>();
+            let (c2, _) = r2.as_chunks::<4>();
+            let (c3, _) = r3.as_chunks::<4>();
+            let out_off = (by - start_by) * blocks_x;
+            let out_row = &mut out_u32[out_off..out_off + blocks_x];
+            for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
+                let w0 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(
+                    (a0[0] >> 16) | (a0[1] & 0xFFFF_0000),
+                    (a0[2] >> 16) | (a0[3] & 0xFFFF_0000),
+                );
+                let w1 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(
+                    (a1[0] >> 16) | (a1[1] & 0xFFFF_0000),
+                    (a1[2] >> 16) | (a1[3] & 0xFFFF_0000),
+                );
+                let w2 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(
+                    (a2[0] >> 16) | (a2[1] & 0xFFFF_0000),
+                    (a2[2] >> 16) | (a2[3] & 0xFFFF_0000),
+                );
+                let w3 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(
+                    (a3[0] >> 16) | (a3[1] & 0xFFFF_0000),
+                    (a3[2] >> 16) | (a3[3] & 0xFFFF_0000),
+                );
+                *d = encode_btc4_words_u32(w0, w1, w2, w3);
+            }
+        }
+    } else if dst_aligned4
+        && src_width_px * 2 == dst_width_px * 5
+        && src_height * 2 == dst_height * 5
+    {
+        // 5:2 center-sampled fast path (e.g. 640x480 -> 256x192):
+        // reads only 4 of every 10 rows (+1, +3, +6, +8) and 4 of every 5 words (0.hi, 1.hi, 3.lo, 4.lo).
+        for by in dst_block_y_range {
+            let sy = by * 10;
+            let r0 = &src_u32[(sy + 1) * src_stride_u32..(sy + 1) * src_stride_u32 + src_words];
+            let r1 = &src_u32[(sy + 3) * src_stride_u32..(sy + 3) * src_stride_u32 + src_words];
+            let r2 = &src_u32[(sy + 6) * src_stride_u32..(sy + 6) * src_stride_u32 + src_words];
+            let r3 = &src_u32[(sy + 8) * src_stride_u32..(sy + 8) * src_stride_u32 + src_words];
+            let (c0, _) = r0.as_chunks::<5>();
+            let (c1, _) = r1.as_chunks::<5>();
+            let (c2, _) = r2.as_chunks::<5>();
+            let (c3, _) = r3.as_chunks::<5>();
+            let out_off = (by - start_by) * blocks_x;
+            let out_row = &mut out_u32[out_off..out_off + blocks_x];
+            for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
+                let w0 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(
+                    (a0[0] >> 16) | (a0[1] & 0xFFFF_0000),
+                    (a0[3] & 0xFFFF) | (a0[4] << 16),
+                );
+                let w1 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(
+                    (a1[0] >> 16) | (a1[1] & 0xFFFF_0000),
+                    (a1[3] & 0xFFFF) | (a1[4] << 16),
+                );
+                let w2 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(
+                    (a2[0] >> 16) | (a2[1] & 0xFFFF_0000),
+                    (a2[3] & 0xFFFF) | (a2[4] << 16),
+                );
+                let w3 = rgb565_quad_to_y4_endian::<BIG_ENDIAN>(
+                    (a3[0] >> 16) | (a3[1] & 0xFFFF_0000),
+                    (a3[3] & 0xFFFF) | (a3[4] << 16),
+                );
+                *d = encode_btc4_words_u32(w0, w1, w2, w3);
+            }
+        }
+    } else {
+        // General pure-32-bit Q16 center-sampled decimation with edge clamping.
+        let step_x_q16 = ((src_width_px as u32) << 16) / (dst_width_px as u32);
+        let step_y_q16 = ((src_height as u32) << 16) / (dst_height as u32);
+        let half_x = step_x_q16 >> 1;
+        let half_y = step_y_q16 >> 1;
+        let max_sx = (src_width_px - 1) as u32;
+        let max_sy = (src_height - 1) as u32;
+        let max_dx = dst_width_px - 1;
+        let max_dy = dst_height - 1;
+
+        for by in dst_block_y_range {
+            let oy0 = (by * 4).min(max_dy) as u32;
+            let oy1 = (by * 4 + 1).min(max_dy) as u32;
+            let oy2 = (by * 4 + 2).min(max_dy) as u32;
+            let oy3 = (by * 4 + 3).min(max_dy) as u32;
+
+            let sy0 =
+                ((oy0.wrapping_mul(step_y_q16).wrapping_add(half_y)) >> 16).min(max_sy) as usize;
+            let sy1 =
+                ((oy1.wrapping_mul(step_y_q16).wrapping_add(half_y)) >> 16).min(max_sy) as usize;
+            let sy2 =
+                ((oy2.wrapping_mul(step_y_q16).wrapping_add(half_y)) >> 16).min(max_sy) as usize;
+            let sy3 =
+                ((oy3.wrapping_mul(step_y_q16).wrapping_add(half_y)) >> 16).min(max_sy) as usize;
+
+            let r0 = &src_u32[sy0 * src_stride_u32..sy0 * src_stride_u32 + src_words];
+            let r1 = &src_u32[sy1 * src_stride_u32..sy1 * src_stride_u32 + src_words];
+            let r2 = &src_u32[sy2 * src_stride_u32..sy2 * src_stride_u32 + src_words];
+            let r3 = &src_u32[sy3 * src_stride_u32..sy3 * src_stride_u32 + src_words];
+
+            let out_off = (by - start_by) * blocks_x;
+            let out_row = &mut out_u32[out_off..out_off + blocks_x];
+            for (bx, d) in out_row.iter_mut().enumerate() {
+                let ox0 = (bx * 4).min(max_dx) as u32;
+                let ox1 = (bx * 4 + 1).min(max_dx) as u32;
+                let ox2 = (bx * 4 + 2).min(max_dx) as u32;
+                let ox3 = (bx * 4 + 3).min(max_dx) as u32;
+
+                let sx0 = ((ox0.wrapping_mul(step_x_q16).wrapping_add(half_x)) >> 16).min(max_sx)
+                    as usize;
+                let sx1 = ((ox1.wrapping_mul(step_x_q16).wrapping_add(half_x)) >> 16).min(max_sx)
+                    as usize;
+                let sx2 = ((ox2.wrapping_mul(step_x_q16).wrapping_add(half_x)) >> 16).min(max_sx)
+                    as usize;
+                let sx3 = ((ox3.wrapping_mul(step_x_q16).wrapping_add(half_x)) >> 16).min(max_sx)
+                    as usize;
+
+                let w0 = rgb565_row_sample4_y4::<BIG_ENDIAN>(r0, sx0, sx1, sx2, sx3);
+                let w1 = rgb565_row_sample4_y4::<BIG_ENDIAN>(r1, sx0, sx1, sx2, sx3);
+                let w2 = rgb565_row_sample4_y4::<BIG_ENDIAN>(r2, sx0, sx1, sx2, sx3);
+                let w3 = rgb565_row_sample4_y4::<BIG_ENDIAN>(r3, sx0, sx1, sx2, sx3);
+                *d = encode_btc4_words_u32(w0, w1, w2, w3);
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass little-endian `RGB565 -> BTC4`
+/// decimated 4x4 luma block encoder over block rows `dst_block_y_range`.
+///
+/// Directly converts packed little-endian `RGB565` words (`2` pixels per `u32`) to BT.601 luma
+/// (`(633*R5 + 608*G6 + 238*B5 + 128) >> 8`, bit-exact with [`crate::mcu::rgb565_le_to_r8_row`])
+/// and encodes 4-byte-per-4x4-block BTC4 words (`[lo, hi, mask_lo, mask_hi]`, 100% wire-compatible
+/// with [`uyvy_to_btc4_decimated_band`] and [`crate::mcu::encode_r8_btc4x4_band`]) with zero
+/// intermediate `R8` buffer.
+///
+/// Specialized branch-free SWAR fast paths accelerate `1x`, `2x` (`640x480 -> 320x240`,
+/// `320x240 -> 160x120`), and `5:2` (`640x480 -> 256x192`) while remaining 100% bit-exact with
+/// general Q16 center-sampled decimation (`(ox * step_q16 + half) >> 16`). Writes tightly into
+/// `out_u32` starting at band-local block row `0` (`dst_width_px.div_ceil(4)` words per block
+/// row). Lock-free across disjoint `dst_block_y_range` N-core splits; returns silently on invalid
+/// inputs (zero heap, zero floats, zero `core::fmt`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_le_to_btc4_decimated_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_block_y_range: Range<usize>,
+    out_u32: &mut [u32],
+) {
+    rgb565_to_btc4_decimated_core::<false>(
+        src_u32,
+        src_stride_u32,
+        src_width_px,
+        src_height,
+        dst_width_px,
+        dst_height,
+        dst_block_y_range,
+        out_u32,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass big-endian `RGB565 -> BTC4`
+/// decimated 4x4 luma block encoder over block rows `dst_block_y_range`.
+///
+/// Big-endian companion to [`rgb565_le_to_btc4_decimated_band`]: byte-swaps each packed 16-bit
+/// pixel pair in registers via pure SWAR (`((w & 0x00FF_00FF) << 8) | ((w >> 8) & 0x00FF_00FF)`)
+/// and produces bit-identical BTC4 output for equivalent RGB565 pixel data. Lock-free across
+/// disjoint `dst_block_y_range` N-core splits; returns silently on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_be_to_btc4_decimated_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_block_y_range: Range<usize>,
+    out_u32: &mut [u32],
+) {
+    rgb565_to_btc4_decimated_core::<true>(
+        src_u32,
+        src_stride_u32,
+        src_width_px,
+        src_height,
+        dst_width_px,
+        dst_height,
+        dst_block_y_range,
+        out_u32,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26405,6 +26711,212 @@ mod tests {
             0..2,
         );
         bitplane_downsample_2x_u32_band(&ok[..1], 1, 32, 2, DownsampleRule::All, &mut dst, 1, 0..1);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn rgb565_le_and_be_to_btc4_decimated_match_two_pass_oracle_and_splits() {
+        // Test 1x, 2x, 5:2 (640x480 -> 256x192 shape), 4x, arbitrary non-multiple-of-4 dst,
+        // padded source strides, LE/BE exact parity, and 3-way uneven block-row splits.
+        let cases: &[(usize, usize, usize, usize, usize)] = &[
+            (16, 12, 16, 12, 0), // 1x exact
+            (32, 24, 16, 12, 2), // 2x fast path
+            (40, 30, 16, 12, 3), // 5:2 fast path (640x480 -> 256x192 ratio)
+            (80, 60, 32, 24, 1), // 5:2 larger
+            (64, 48, 32, 24, 2), // 2x larger
+            (48, 36, 12, 9, 1),  // 4x with non-multiple-of-4 height
+            (50, 37, 19, 15, 2), // arbitrary non-aligned Q16
+            (8, 6, 3, 5, 1),     // tiny non-aligned
+        ];
+
+        for &(sw, sh, dw, dh, s_pad) in cases {
+            let s_words = sw / 2;
+            let s_stride = s_words + s_pad;
+            let blocks_x = dw.div_ceil(4);
+            let blocks_y = dh.div_ceil(4);
+
+            let mut src_le_u32 = vec![0xCAFE_BABEu32; sh * s_stride];
+            let mut src_be_u32 = vec![0xCAFE_BABEu32; sh * s_stride];
+            let mut src_le_bytes = vec![0u8; sh * sw * 2];
+
+            let mut rng =
+                (sw as u32).wrapping_mul(2654435761) ^ (sh as u32).wrapping_mul(2246822519);
+            for y in 0..sh {
+                for wi in 0..s_words {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let le_w = rng;
+                    let be_w = ((le_w & 0x00FF_00FF) << 8) | ((le_w >> 8) & 0x00FF_00FF);
+                    src_le_u32[y * s_stride + wi] = le_w;
+                    src_be_u32[y * s_stride + wi] = be_w;
+                    let boff = y * sw * 2 + wi * 4;
+                    src_le_bytes[boff..boff + 4].copy_from_slice(&le_w.to_le_bytes());
+                }
+            }
+
+            // Two-pass reference:
+            // Pass 1: full RGB565 LE -> R8 via crate::mcu::rgb565_le_to_r8_band, then Q16 center decimate.
+            let mut full_r8 = vec![0u8; sw * sh];
+            crate::mcu::rgb565_le_to_r8_band(&src_le_bytes, sw * 2, &mut full_r8, sw, sw, 0..sh);
+
+            let step_x_q16 = ((sw as u32) << 16) / (dw as u32);
+            let step_y_q16 = ((sh as u32) << 16) / (dh as u32);
+            let half_x = step_x_q16 >> 1;
+            let half_y = step_y_q16 >> 1;
+            let mut dec_r8 = vec![0u8; dw * dh];
+            for oy in 0..dh {
+                let sy = (((oy as u32).wrapping_mul(step_y_q16).wrapping_add(half_y)) >> 16)
+                    .min((sh - 1) as u32) as usize;
+                for ox in 0..dw {
+                    let sx = (((ox as u32).wrapping_mul(step_x_q16).wrapping_add(half_x)) >> 16)
+                        .min((sw - 1) as u32) as usize;
+                    dec_r8[oy * dw + ox] = full_r8[sy * sw + sx];
+                }
+            }
+
+            // Pass 2: encode_r8_btc4x4_band on decimated R8.
+            let mut want_bytes = vec![0u8; blocks_x * blocks_y * 4];
+            crate::mcu::encode_r8_btc4x4_band(
+                &dec_r8,
+                dw,
+                dw,
+                dh,
+                &mut want_bytes,
+                blocks_x * 4,
+                0..blocks_y,
+            );
+            let want_u32: Vec<u32> = want_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+
+            let mut got_le = vec![0xDEAD_BEEFu32; blocks_x * blocks_y];
+            let mut got_be = vec![0xDEAD_BEEFu32; blocks_x * blocks_y];
+            rgb565_le_to_btc4_decimated_band(
+                &src_le_u32,
+                s_stride,
+                sw,
+                sh,
+                dw,
+                dh,
+                0..blocks_y,
+                &mut got_le,
+            );
+            rgb565_be_to_btc4_decimated_band(
+                &src_be_u32,
+                s_stride,
+                sw,
+                sh,
+                dw,
+                dh,
+                0..blocks_y,
+                &mut got_be,
+            );
+            assert_eq!(got_le, want_u32, "rgb565_le_to_btc4 {sw}x{sh}->{dw}x{dh}");
+            assert_eq!(got_be, want_u32, "rgb565_be_to_btc4 {sw}x{sh}->{dw}x{dh}");
+
+            // 3-way uneven block-row split parity for both LE and BE.
+            if blocks_y >= 3 {
+                let b1 = 1usize;
+                let b2 = ((blocks_y * 2) / 3).max(b1 + 1).min(blocks_y);
+                let mut sp_le = vec![0xDEAD_BEEFu32; blocks_x * blocks_y];
+                let mut sp_be = vec![0xDEAD_BEEFu32; blocks_x * blocks_y];
+                {
+                    let (p0, rest) = sp_le.split_at_mut(b1 * blocks_x);
+                    let (p1, p2) = rest.split_at_mut((b2 - b1) * blocks_x);
+                    rgb565_le_to_btc4_decimated_band(
+                        &src_le_u32,
+                        s_stride,
+                        sw,
+                        sh,
+                        dw,
+                        dh,
+                        0..b1,
+                        p0,
+                    );
+                    rgb565_le_to_btc4_decimated_band(
+                        &src_le_u32,
+                        s_stride,
+                        sw,
+                        sh,
+                        dw,
+                        dh,
+                        b1..b2,
+                        p1,
+                    );
+                    if b2 < blocks_y {
+                        rgb565_le_to_btc4_decimated_band(
+                            &src_le_u32,
+                            s_stride,
+                            sw,
+                            sh,
+                            dw,
+                            dh,
+                            b2..blocks_y,
+                            p2,
+                        );
+                    }
+                }
+                {
+                    let (p0, rest) = sp_be.split_at_mut(b1 * blocks_x);
+                    let (p1, p2) = rest.split_at_mut((b2 - b1) * blocks_x);
+                    rgb565_be_to_btc4_decimated_band(
+                        &src_be_u32,
+                        s_stride,
+                        sw,
+                        sh,
+                        dw,
+                        dh,
+                        0..b1,
+                        p0,
+                    );
+                    rgb565_be_to_btc4_decimated_band(
+                        &src_be_u32,
+                        s_stride,
+                        sw,
+                        sh,
+                        dw,
+                        dh,
+                        b1..b2,
+                        p1,
+                    );
+                    if b2 < blocks_y {
+                        rgb565_be_to_btc4_decimated_band(
+                            &src_be_u32,
+                            s_stride,
+                            sw,
+                            sh,
+                            dw,
+                            dh,
+                            b2..blocks_y,
+                            p2,
+                        );
+                    }
+                }
+                assert_eq!(
+                    sp_le, want_u32,
+                    "rgb565_le 3-way split {sw}x{sh}->{dw}x{dh}"
+                );
+                assert_eq!(
+                    sp_be, want_u32,
+                    "rgb565_be 3-way split {sw}x{sh}->{dw}x{dh}"
+                );
+            }
+        }
+
+        // Invalid inputs leave destination untouched.
+        let ok = [0u32; 16];
+        let sentinel = [0x1122_3344u32; 4];
+        let mut dst = sentinel;
+        rgb565_le_to_btc4_decimated_band(&ok, 2, 0, 4, 4, 4, 0..1, &mut dst);
+        rgb565_le_to_btc4_decimated_band(&ok, 2, 3, 4, 4, 4, 0..1, &mut dst);
+        rgb565_le_to_btc4_decimated_band(&ok, 2, 4, 0, 4, 4, 0..1, &mut dst);
+        rgb565_le_to_btc4_decimated_band(&ok, 2, 4, 4, 0, 4, 0..1, &mut dst);
+        rgb565_le_to_btc4_decimated_band(&ok, 2, 4, 4, 4, 4, 0..2, &mut dst);
+        rgb565_be_to_btc4_decimated_band(&ok, 1, 4, 4, 4, 4, 0..1, &mut dst);
+        rgb565_be_to_btc4_decimated_band(&ok[..2], 2, 4, 4, 4, 4, 0..1, &mut dst);
+        rgb565_be_to_btc4_decimated_band(&ok, 2, 4, 4, 8, 4, 0..1, &mut dst[..1]);
         assert_eq!(dst, sentinel);
     }
 }
