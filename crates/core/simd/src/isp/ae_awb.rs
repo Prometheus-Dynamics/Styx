@@ -9440,6 +9440,158 @@ pub fn uyvy_rgb_means_band(
     }
 }
 
+#[inline(always)]
+const fn uyvy_pair_mean_y(w: u32) -> u32 {
+    (((w >> 8) & 0xFF) + (w >> 24) + 1) >> 1
+}
+
+#[inline(always)]
+const fn uyvy_pair_avg_uv(a: u32, b: u32) -> u32 {
+    const MASK: u32 = 0x00FF_00FF;
+    ((a & MASK) + (b & MASK) + 0x0001_0001) >> 1
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass strided quarter-scale
+/// `UYVY -> I420` (planar `YCbCr 4:2:0`) decimator reading only 1-in-4 source rows
+/// (`y_src = 4 * y_dst + 2`) and every second source `UYVY` pair (`8×` lower source memory traffic
+/// than a full-frame pass), with exact N-core band split parity.
+///
+/// For an input `src_w × src_h` `UYVY` frame (`src_w` a non-zero multiple of `32`, `src_h >= 8`):
+/// - Output `Y` plane has width `dst_w = src_w / 4` (`dst_w / 4` `u32` words per row) and height
+///   `dst_h = src_h / 4`.
+/// - Output `Cb` and `Cr` planes each have width `dst_w / 2` (`dst_w / 8` `u32` words per row) and
+///   height `dst_h / 2`.
+/// - `dst_y_range` must be non-empty, even-aligned (`start & 1 == 0`, `end & 1 == 0`), and
+///   `end <= dst_h`, so each pair of output `Y` rows emits 1 `Cb` row and 1 `Cr` row with zero
+///   cross-band write contention.
+/// - Each output `Y` pixel averages the `(Y0, Y1)` pair `((Y0 + Y1 + 1) >> 1)` from source pair
+///   `2 * x_dst` on row `4 * y_dst + 2`; on even `y_dst` rows each `Cb`/`Cr` sample averages the
+///   two already-loaded pairs `(4 * x_c, 4 * x_c + 2)` in parallel SWAR (`0x00FF_00FF`).
+///
+/// Writes rows `dst_y_range` into `y_out_u32` starting at band-local row `0`, and chroma rows
+/// `(dst_y_range.start / 2)..(dst_y_range.end / 2)` into `cb_out_u32` / `cr_out_u32` starting at
+/// band-local chroma row `0`. Returns without writing on invalid inputs (zero floats, zero
+/// division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_i420_quarter_band(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    y_out_u32: &mut [u32],
+    cb_out_u32: &mut [u32],
+    cr_out_u32: &mut [u32],
+    dst_y_range: Range<usize>,
+) {
+    if src_w < 32
+        || (src_w & 31) != 0
+        || src_h < 8
+        || dst_y_range.is_empty()
+        || (dst_y_range.start & 1) != 0
+        || (dst_y_range.end & 1) != 0
+    {
+        return;
+    }
+    let dst_h = src_h / 4;
+    if dst_y_range.end > dst_h {
+        return;
+    }
+    let src_row_pairs = src_w / 2;
+    let c_row_words = src_w / 32;
+    let y_row_words = c_row_words * 2;
+    if src_stride_u32 < src_row_pairs {
+        return;
+    }
+    let last_src_row = (dst_y_range.end - 1) * 4 + 2;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_pairs))
+    else {
+        return;
+    };
+    let out_y_rows = dst_y_range.end - dst_y_range.start;
+    let out_c_rows = out_y_rows / 2;
+    let Some(req_y) = out_y_rows.checked_mul(y_row_words) else {
+        return;
+    };
+    let Some(req_c) = out_c_rows.checked_mul(c_row_words) else {
+        return;
+    };
+    if uyvy_u32.len() < req_src
+        || y_out_u32.len() < req_y
+        || cb_out_u32.len() < req_c
+        || cr_out_u32.len() < req_c
+    {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    for cr_y in 0..out_c_rows {
+        let dy_even = y_start + cr_y * 2;
+        let dy_odd = dy_even + 1;
+
+        // Even output Y row: emit Y (2 u32 words per 16 source pairs) + Cb & Cr (1 u32 word each).
+        let s_even_off = (dy_even * 4 + 2) * src_stride_u32;
+        let s_even = &uyvy_u32[s_even_off..s_even_off + src_row_pairs];
+        let y_even_off = (cr_y * 2) * y_row_words;
+        let y_even = &mut y_out_u32[y_even_off..y_even_off + y_row_words];
+        let c_off = cr_y * c_row_words;
+        let cb_row = &mut cb_out_u32[c_off..c_off + c_row_words];
+        let cr_row = &mut cr_out_u32[c_off..c_off + c_row_words];
+
+        for (cx, (cb_slot, cr_slot)) in cb_row.iter_mut().zip(cr_row.iter_mut()).enumerate() {
+            let sb = cx * 16;
+            let w0 = s_even[sb];
+            let w1 = s_even[sb + 2];
+            let w2 = s_even[sb + 4];
+            let w3 = s_even[sb + 6];
+            let w4 = s_even[sb + 8];
+            let w5 = s_even[sb + 10];
+            let w6 = s_even[sb + 12];
+            let w7 = s_even[sb + 14];
+
+            let y0 = uyvy_pair_mean_y(w0);
+            let y1 = uyvy_pair_mean_y(w1);
+            let y2 = uyvy_pair_mean_y(w2);
+            let y3 = uyvy_pair_mean_y(w3);
+            let y4 = uyvy_pair_mean_y(w4);
+            let y5 = uyvy_pair_mean_y(w5);
+            let y6 = uyvy_pair_mean_y(w6);
+            let y7 = uyvy_pair_mean_y(w7);
+
+            y_even[cx * 2] = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
+            y_even[cx * 2 + 1] = y4 | (y5 << 8) | (y6 << 16) | (y7 << 24);
+
+            let uv0 = uyvy_pair_avg_uv(w0, w1);
+            let uv1 = uyvy_pair_avg_uv(w2, w3);
+            let uv2 = uyvy_pair_avg_uv(w4, w5);
+            let uv3 = uyvy_pair_avg_uv(w6, w7);
+
+            *cb_slot =
+                (uv0 & 0xFF) | ((uv1 & 0xFF) << 8) | ((uv2 & 0xFF) << 16) | ((uv3 & 0xFF) << 24);
+            *cr_slot = ((uv0 >> 16) & 0xFF)
+                | (((uv1 >> 16) & 0xFF) << 8)
+                | (((uv2 >> 16) & 0xFF) << 16)
+                | (((uv3 >> 16) & 0xFF) << 24);
+        }
+
+        // Odd output Y row: emit Y only (1 u32 word per 8 source pairs).
+        let s_odd_off = (dy_odd * 4 + 2) * src_stride_u32;
+        let s_odd = &uyvy_u32[s_odd_off..s_odd_off + src_row_pairs];
+        let y_odd_off = (cr_y * 2 + 1) * y_row_words;
+        let y_odd = &mut y_out_u32[y_odd_off..y_odd_off + y_row_words];
+
+        for (yx, dst_slot) in y_odd.iter_mut().enumerate() {
+            let sb = yx * 8;
+            let y0 = uyvy_pair_mean_y(s_odd[sb]);
+            let y1 = uyvy_pair_mean_y(s_odd[sb + 2]);
+            let y2 = uyvy_pair_mean_y(s_odd[sb + 4]);
+            let y3 = uyvy_pair_mean_y(s_odd[sb + 6]);
+            *dst_slot = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15242,5 +15394,169 @@ mod tests {
             uyvy_rgb_means_band(&ok[..1], 1, 2, 2, 0..2, 1, 1, 16, 240),
             RgbLumaStats::empty()
         );
+    }
+
+    #[test]
+    fn uyvy_to_i420_quarter_band_matches_oracle_constants_and_even_splits() {
+        // 1. Exhaustive verification of SWAR uyvy_pair_avg_uv across boundary (u, v) combos.
+        let vals: [u32; 6] = [0, 1, 127, 128, 254, 255];
+        for &u0 in &vals {
+            for &u1 in &vals {
+                for &v0 in &vals {
+                    for &v1 in &vals {
+                        let wa = u0 | (0xAA << 8) | (v0 << 16) | (0x55 << 24);
+                        let wb = u1 | (0x33 << 8) | (v1 << 16) | (0xCC << 24);
+                        let uv = uyvy_pair_avg_uv(wa, wb);
+                        assert_eq!(uv & 0xFF, (u0 + u1 + 1) >> 1);
+                        assert_eq!((uv >> 16) & 0xFF, (v0 + v1 + 1) >> 1);
+                    }
+                }
+            }
+        }
+
+        // 2. Scalar oracle + constant preservation + 3-way uneven (even-aligned) split parity.
+        for &(src_w, src_h, s_pad) in &[
+            (32usize, 8usize, 0usize),
+            (64, 16, 4),
+            (96, 32, 6),
+            (128, 48, 8),
+        ] {
+            let src_rp = src_w / 2;
+            let src_stride = src_rp + s_pad;
+            let dst_w = src_w / 4;
+            let dst_h = src_h / 4;
+            let y_rw = dst_w / 4;
+            let c_rw = dst_w / 8;
+
+            // Uniform frame check: constant (Y, U, V) reproduces exact constant planes.
+            let const_w = 90u32 | (177 << 8) | (211 << 16) | (177 << 24);
+            let const_src = vec![const_w; src_h * src_stride];
+            let mut cy = vec![0u32; dst_h * y_rw];
+            let mut ccb = vec![0u32; (dst_h / 2) * c_rw];
+            let mut ccr = vec![0u32; (dst_h / 2) * c_rw];
+            uyvy_to_i420_quarter_band(
+                &const_src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut cy,
+                &mut ccb,
+                &mut ccr,
+                0..dst_h,
+            );
+            assert!(cy.iter().all(|&w| w == 0xB1B1_B1B1));
+            assert!(ccb.iter().all(|&w| w == 0x5A5A_5A5A));
+            assert!(ccr.iter().all(|&w| w == 0xD3D3_D3D3));
+
+            // Textured frame with deliberate poison on unread rows (y % 4 != 2) & unread odd pairs!
+            let mut src = vec![0xDEAD_BEEFu32; src_h * src_stride];
+            for y in 0..src_h {
+                for px in 0..src_rp {
+                    let u = ((px * 17 + y * 13 + 30) & 0xFF) as u32;
+                    let y0 = ((px * 29 + y * 7 + 11) & 0xFF) as u32;
+                    let v = ((px * 19 + y * 23 + 70) & 0xFF) as u32;
+                    let y1 = ((px * 31 + y * 5 + 53) & 0xFF) as u32;
+                    src[y * src_stride + px] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+                }
+            }
+
+            // Scalar reference oracle.
+            let mut want_y = vec![0u32; dst_h * y_rw];
+            let mut want_cb = vec![0u32; (dst_h / 2) * c_rw];
+            let mut want_cr = vec![0u32; (dst_h / 2) * c_rw];
+            for dy in 0..dst_h {
+                let sy = dy * 4 + 2;
+                let mut y_bytes = vec![0u8; dst_w];
+                for (dx, slot) in y_bytes.iter_mut().enumerate() {
+                    let w = src[sy * src_stride + dx * 2];
+                    let y0 = (w >> 8) & 0xFF;
+                    let y1 = w >> 24;
+                    *slot = ((y0 + y1 + 1) >> 1) as u8;
+                }
+                for wx in 0..y_rw {
+                    let b = &y_bytes[wx * 4..wx * 4 + 4];
+                    want_y[dy * y_rw + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+                if (dy & 1) == 0 {
+                    let mut cb_bytes = vec![0u8; dst_w / 2];
+                    let mut cr_bytes = vec![0u8; dst_w / 2];
+                    for cx in 0..(dst_w / 2) {
+                        let wa = src[sy * src_stride + cx * 4];
+                        let wb = src[sy * src_stride + cx * 4 + 2];
+                        cb_bytes[cx] = (((wa & 0xFF) + (wb & 0xFF) + 1) >> 1) as u8;
+                        cr_bytes[cx] = ((((wa >> 16) & 0xFF) + ((wb >> 16) & 0xFF) + 1) >> 1) as u8;
+                    }
+                    let c_y = dy / 2;
+                    for wx in 0..c_rw {
+                        let bb = &cb_bytes[wx * 4..wx * 4 + 4];
+                        let rr = &cr_bytes[wx * 4..wx * 4 + 4];
+                        want_cb[c_y * c_rw + wx] = u32::from_le_bytes([bb[0], bb[1], bb[2], bb[3]]);
+                        want_cr[c_y * c_rw + wx] = u32::from_le_bytes([rr[0], rr[1], rr[2], rr[3]]);
+                    }
+                }
+            }
+
+            let mut got_y = vec![0x5555_5555u32; dst_h * y_rw];
+            let mut got_cb = vec![0x6666_6666u32; (dst_h / 2) * c_rw];
+            let mut got_cr = vec![0x7777_7777u32; (dst_h / 2) * c_rw];
+            uyvy_to_i420_quarter_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut got_y,
+                &mut got_cb,
+                &mut got_cr,
+                0..dst_h,
+            );
+            assert_eq!(got_y, want_y, "i420 Y {src_w}x{src_h}");
+            assert_eq!(got_cb, want_cb, "i420 Cb {src_w}x{src_h}");
+            assert_eq!(got_cr, want_cr, "i420 Cr {src_w}x{src_h}");
+
+            // 3-way uneven (even-aligned) band split parity.
+            if dst_h >= 6 {
+                let s1 = 2usize;
+                let s2 = (dst_h / 2) & !1;
+                let s2 = if s2 <= s1 { s1 + 2 } else { s2 };
+                let mut sp_y = vec![0x5555_5555u32; dst_h * y_rw];
+                let mut sp_cb = vec![0x6666_6666u32; (dst_h / 2) * c_rw];
+                let mut sp_cr = vec![0x7777_7777u32; (dst_h / 2) * c_rw];
+
+                let (y0, yrest) = sp_y.split_at_mut(s1 * y_rw);
+                let (y1, y2) = yrest.split_at_mut((s2 - s1) * y_rw);
+                let (cb0, cbrest) = sp_cb.split_at_mut((s1 / 2) * c_rw);
+                let (cb1, cb2) = cbrest.split_at_mut(((s2 - s1) / 2) * c_rw);
+                let (cr0, crrest) = sp_cr.split_at_mut((s1 / 2) * c_rw);
+                let (cr1, cr2) = crrest.split_at_mut(((s2 - s1) / 2) * c_rw);
+
+                uyvy_to_i420_quarter_band(&src, src_stride, src_w, src_h, y0, cb0, cr0, 0..s1);
+                uyvy_to_i420_quarter_band(&src, src_stride, src_w, src_h, y1, cb1, cr1, s1..s2);
+                uyvy_to_i420_quarter_band(&src, src_stride, src_w, src_h, y2, cb2, cr2, s2..dst_h);
+
+                assert_eq!(sp_y, want_y, "i420 3-way split Y {src_w}x{src_h}");
+                assert_eq!(sp_cb, want_cb, "i420 3-way split Cb {src_w}x{src_h}");
+                assert_eq!(sp_cr, want_cr, "i420 3-way split Cr {src_w}x{src_h}");
+            }
+        }
+
+        // 3. Invalid inputs (odd dst_y_range, bad src_w/src_h, short buffers) leave outputs untouched.
+        let src_ok = [0u32; 16 * 8];
+        let sy_sent = [0xAAAA_AAAAu32; 4];
+        let sc_sent = [0xBBBB_BBBBu32; 2];
+        let mut oy = sy_sent;
+        let mut ocb = sc_sent;
+        let mut ocr = sc_sent;
+        // Odd dst_y_range start or end rejected:
+        uyvy_to_i420_quarter_band(&src_ok, 16, 32, 8, &mut oy, &mut ocb, &mut ocr, 0..1);
+        uyvy_to_i420_quarter_band(&src_ok, 16, 32, 8, &mut oy, &mut ocb, &mut ocr, 1..2);
+        // Non-multiple-of-32 src_w or too-small src_h rejected:
+        uyvy_to_i420_quarter_band(&src_ok, 16, 24, 8, &mut oy, &mut ocb, &mut ocr, 0..2);
+        uyvy_to_i420_quarter_band(&src_ok, 16, 32, 4, &mut oy, &mut ocb, &mut ocr, 0..2);
+        // Short output buffers rejected:
+        uyvy_to_i420_quarter_band(&src_ok, 16, 32, 8, &mut oy[..3], &mut ocb, &mut ocr, 0..2);
+        uyvy_to_i420_quarter_band(&src_ok, 16, 32, 8, &mut oy, &mut ocb[..0], &mut ocr, 0..2);
+        assert_eq!(oy, sy_sent);
+        assert_eq!(ocb, sc_sent);
+        assert_eq!(ocr, sc_sent);
     }
 }

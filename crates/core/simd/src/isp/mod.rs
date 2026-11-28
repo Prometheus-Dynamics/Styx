@@ -122,9 +122,10 @@ pub use ae_awb::{
     rgb565_le_to_r8_roi_band, sharpen_3x3_r8_band, sharpen_3x3_r8_row, uyvy_ae_stats_band,
     uyvy_focus_sharpness_band, uyvy_frame_health_band, uyvy_luma_histogram_band,
     uyvy_rgb_means_band, uyvy_sad_motion_band, uyvy_to_btc4_decimated_band,
-    uyvy_to_btc4_lut_decimated_band, uyvy_to_r8_box8_band, uyvy_to_r8_decimated_band,
-    uyvy_to_r8_lut_decimated_band, uyvy_to_r8_pyramid_4x_8x_band, uyvy_to_r8_pyramid_band,
-    uyvy_to_r8_roi_band, uyvy_to_rgb565_le_decimated_band, uyvy_to_rgb565_le_roi_scale_band,
+    uyvy_to_btc4_lut_decimated_band, uyvy_to_i420_quarter_band, uyvy_to_r8_box8_band,
+    uyvy_to_r8_decimated_band, uyvy_to_r8_lut_decimated_band, uyvy_to_r8_pyramid_4x_8x_band,
+    uyvy_to_r8_pyramid_band, uyvy_to_r8_roi_band, uyvy_to_rgb565_le_decimated_band,
+    uyvy_to_rgb565_le_roi_scale_band,
 };
 pub use bayer8::{
     Bayer3aStats, Rgb565WbLut, VignetteModelQ8, bayer8_3a_stats_band, bayer8_crop_r8_band,
