@@ -10598,6 +10598,213 @@ pub fn r8_hist256_band(
     sample_count
 }
 
+#[inline(always)]
+fn lut4_u32(w: u32, lut: &[u8; 256]) -> u32 {
+    let b0 = lut[(w & 0xFF) as usize] as u32;
+    let b1 = lut[((w >> 8) & 0xFF) as usize] as u32;
+    let b2 = lut[((w >> 16) & 0xFF) as usize] as u32;
+    let b3 = lut[(w >> 24) as usize] as u32;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 4-pixel-per-word 256-entry LUT tone-curve
+/// / contrast stretch from packed `R8` `src_u32` into `dst_u32` over rows `y_range`.
+///
+/// Supports arbitrary `width_px >= 1`: when `width_px % 4 != 0`, the unused high bytes of the
+/// partial tail word in `dst_u32` are preserved untouched via a branchless `u32` bitmask (`sb = 0`,
+/// `sh = 0`). Reads global rows `y_range` from `src_u32` and writes band-local rows
+/// `0..y_range.len()` into `dst_u32` for lock-free N-core splits.
+///
+/// Pairs with [`r8_hist256_band`] and [`build_percentile_stretch_lut`]. Returns without writing on
+/// invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_apply_lut_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    lut: &[u8; 256],
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return;
+    }
+    let full_words = width_px / 4;
+    let tail = width_px & 3;
+    let row_words = width_px.div_ceil(4);
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let tail_mask = if tail != 0 {
+        (1u32 << (tail * 8)) - 1
+    } else {
+        0
+    };
+    let y_start = y_range.start;
+    for y in y_range {
+        let s_off = y * src_stride_u32;
+        let srow = &src_u32[s_off..s_off + row_words];
+        let d_off = (y - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + row_words];
+
+        for (d, &s) in drow[..full_words].iter_mut().zip(&srow[..full_words]) {
+            *d = lut4_u32(s, lut);
+        }
+        if tail != 0 {
+            let mapped = lut4_u32(srow[full_words], lut);
+            let cur = drow[full_words];
+            drow[full_words] = cur ^ ((cur ^ mapped) & tail_mask);
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) in-place 4-pixel-per-word 256-entry LUT
+/// tone-curve / contrast stretch over a packed `R8` band covering rows `y_range`.
+///
+/// Operates on band-local rows `0..y_range.len()` of `band_u32` so N cores can pass disjoint
+/// mutable row slices lock-free. Supports arbitrary `width_px >= 1` while preserving any unused
+/// high tail bytes in partial final words (`sb = 0`, `sh = 0`).
+///
+/// Pairs with [`r8_hist256_band`] and [`build_percentile_stretch_lut`]. Returns without modifying
+/// `band_u32` on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_apply_lut_in_place_band(
+    band_u32: &mut [u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    lut: &[u8; 256],
+    y_range: Range<usize>,
+) {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return;
+    }
+    let full_words = width_px / 4;
+    let tail = width_px & 3;
+    let row_words = width_px.div_ceil(4);
+    if stride_u32 < row_words {
+        return;
+    }
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_band) = (out_rows - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if band_u32.len() < req_band {
+        return;
+    }
+
+    let tail_mask = if tail != 0 {
+        (1u32 << (tail * 8)) - 1
+    } else {
+        0
+    };
+    for local_y in 0..out_rows {
+        let off = local_y * stride_u32;
+        let row = &mut band_u32[off..off + row_words];
+        for slot in &mut row[..full_words] {
+            *slot = lut4_u32(*slot, lut);
+        }
+        if tail != 0 {
+            let cur = row[full_words];
+            let mapped = lut4_u32(cur, lut);
+            row[full_words] = cur ^ ((cur ^ mapped) & tail_mask);
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass fused quarter-scale
+/// `UYVY -> LUT-stretched R8` band downscaler.
+///
+/// Reads 1 in 4 source rows (`y_src = 4 * y_dst + 2`) and every 2nd `UYVY` pair (`8×` lower
+/// source read traffic), computes the rounded pair luma `((Y0 + Y1 + 1) >> 1)`, maps each byte
+/// through `lut` in-register, and packs 4 output bytes per aligned `u32` store with zero
+/// intermediate buffer. Output matches [`uyvy_to_r8_quarter_band`] followed by
+/// [`r8_apply_lut_in_place_band`] bit-for-bit.
+///
+/// Requires `src_w >= 16` a multiple of `16`, `src_h >= 4`, and `dst_y_range.end <= src_h / 4`;
+/// writes band-local rows `0..dst_y_range.len()` into `dst_r8_u32`. Returns without writing on
+/// invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_luma_lut_to_r8_quarter_band(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    lut: &[u8; 256],
+    dst_r8_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if src_w < 16 || (src_w & 15) != 0 || src_h < 4 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_h = src_h / 4;
+    if dst_y_range.end > dst_h {
+        return;
+    }
+    let src_row_pairs = src_w / 2;
+    let dst_row_words = src_w / 16;
+    if src_stride_u32 < src_row_pairs || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let last_src_row = (dst_y_range.end - 1) * 4 + 2;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_pairs))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if uyvy_u32.len() < req_src || dst_r8_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let s_off = (dy * 4 + 2) * src_stride_u32;
+        let srow = &uyvy_u32[s_off..s_off + src_row_pairs];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_r8_u32[d_off..d_off + dst_row_words];
+
+        for (wx, dst_slot) in drow.iter_mut().enumerate() {
+            let sb = wx * 8;
+            let y0 = lut[(uyvy_pair_mean_y(srow[sb]) & 0xFF) as usize] as u32;
+            let y1 = lut[(uyvy_pair_mean_y(srow[sb + 2]) & 0xFF) as usize] as u32;
+            let y2 = lut[(uyvy_pair_mean_y(srow[sb + 4]) & 0xFF) as usize] as u32;
+            let y3 = lut[(uyvy_pair_mean_y(srow[sb + 6]) & 0xFF) as usize] as u32;
+            *dst_slot = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -17880,5 +18087,307 @@ mod tests {
         );
         assert_eq!(r8_hist256_band(&grad_ok, 1, 4, 4, 1..3, 4, 1, &mut bins), 0);
         assert_eq!(bins, bins_sentinel);
+    }
+
+    #[test]
+    fn r8_apply_lut_and_uyvy_luma_lut_quarter_match_oracles_dirty_tails_and_splits() {
+        let mut seed = 0x3141_5926u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // Non-trivial non-monotonic LUT covering all 256 input values.
+        let mut lut = [0u8; 256];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = (((i * 73) ^ (i >> 2) ^ 0xA5) & 0xFF) as u8;
+        }
+        let mut id_lut = [0u8; 256];
+        for (i, slot) in id_lut.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+
+        // 1. r8_apply_lut_u32_band & r8_apply_lut_in_place_band:
+        //    All 4 width_px % 4 remainders (0, 1, 2, 3), dirty-tail preservation in dst/in-place,
+        //    padded strides, tight dst, and 3-way uneven lock-free splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (1usize, 1usize, 0usize, 0usize),
+            (2, 3, 1, 2),
+            (3, 5, 2, 1),
+            (4, 4, 0, 0),
+            (5, 7, 1, 2),
+            (7, 9, 2, 1),
+            (12, 8, 3, 2),
+            (19, 11, 1, 3),
+            (32, 10, 2, 2),
+        ] {
+            let rw = w.div_ceil(4);
+            let s_stride = rw + s_pad;
+            let d_stride = rw + d_pad;
+            let mut src = vec![0xCAFE_BABEu32; h * s_stride];
+            let mut dst_init = vec![0x55AA_33CCu32; h * d_stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    src[y * s_stride + wx] = next_u32();
+                    dst_init[y * d_stride + wx] = next_u32();
+                }
+            }
+
+            // Scalar byte-by-byte oracle preserving dst tail bytes and stride padding.
+            let mut want_oop = dst_init.clone();
+            let mut want_ip = src.clone();
+            for y in 0..h {
+                for wx in 0..rw {
+                    let sb = src[y * s_stride + wx].to_le_bytes();
+                    let mut db_oop = want_oop[y * d_stride + wx].to_le_bytes();
+                    let mut db_ip = want_ip[y * s_stride + wx].to_le_bytes();
+                    for lane in 0..4 {
+                        if wx * 4 + lane < w {
+                            db_oop[lane] = lut[sb[lane] as usize];
+                            db_ip[lane] = lut[sb[lane] as usize];
+                        }
+                    }
+                    want_oop[y * d_stride + wx] = u32::from_le_bytes(db_oop);
+                    want_ip[y * s_stride + wx] = u32::from_le_bytes(db_ip);
+                }
+            }
+
+            // Out-of-place single pass
+            let mut got_oop = dst_init.clone();
+            r8_apply_lut_u32_band(&src, s_stride, w, h, &lut, &mut got_oop, d_stride, 0..h);
+            assert_eq!(got_oop, want_oop, "lut oop {w}x{h}");
+
+            // Out-of-place tight dst
+            let tight_len = (h - 1) * d_stride + rw;
+            let mut tight_oop = dst_init[..tight_len].to_vec();
+            r8_apply_lut_u32_band(&src, s_stride, w, h, &lut, &mut tight_oop, d_stride, 0..h);
+            assert_eq!(tight_oop, want_oop[..tight_len], "lut oop tight {w}x{h}");
+
+            // In-place single pass
+            let mut got_ip = src.clone();
+            r8_apply_lut_in_place_band(&mut got_ip, s_stride, w, h, &lut, 0..h);
+            assert_eq!(got_ip, want_ip, "lut in-place {w}x{h}");
+
+            // Identity LUT leaves buffer bit-identical (including dirty tails & padding)
+            let mut got_id = src.clone();
+            r8_apply_lut_in_place_band(&mut got_id, s_stride, w, h, &id_lut, 0..h);
+            assert_eq!(got_id, src, "lut identity {w}x{h}");
+
+            // 3-way uneven splits for both out-of-place and in-place
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+
+                let mut sp_oop = dst_init.clone();
+                let (b0, rest) = sp_oop.split_at_mut(s1 * d_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                r8_apply_lut_u32_band(&src, s_stride, w, h, &lut, b0, d_stride, 0..s1);
+                r8_apply_lut_u32_band(&src, s_stride, w, h, &lut, b1, d_stride, s1..s2);
+                if s2 < h {
+                    r8_apply_lut_u32_band(&src, s_stride, w, h, &lut, b2, d_stride, s2..h);
+                }
+                assert_eq!(sp_oop, want_oop, "lut oop 3-way split {w}x{h}");
+
+                let mut sp_ip = src.clone();
+                let (i0, rest) = sp_ip.split_at_mut(s1 * s_stride);
+                let (i1, i2) = rest.split_at_mut((s2 - s1) * s_stride);
+                r8_apply_lut_in_place_band(i0, s_stride, w, h, &lut, 0..s1);
+                r8_apply_lut_in_place_band(i1, s_stride, w, h, &lut, s1..s2);
+                if s2 < h {
+                    r8_apply_lut_in_place_band(i2, s_stride, w, h, &lut, s2..h);
+                }
+                assert_eq!(sp_ip, want_ip, "lut in-place 3-way split {w}x{h}");
+            }
+        }
+
+        // 2. uyvy_luma_lut_to_r8_quarter_band:
+        //    Bit-exact parity against uyvy_to_r8_quarter_band + r8_apply_lut_in_place_band,
+        //    scalar oracle, padded strides, tight dst, and 3-way uneven splits.
+        for &(src_w, src_h, s_pad, d_pad) in &[
+            (16usize, 4usize, 0usize, 0usize),
+            (32, 12, 2, 1),
+            (48, 20, 3, 2),
+            (64, 28, 1, 3),
+        ] {
+            let dst_h = src_h / 4;
+            let src_rw = src_w / 2;
+            let dst_rw = src_w / 16;
+            let s_stride = src_rw + s_pad;
+            let d_stride = dst_rw + d_pad;
+
+            let mut uyvy = vec![0u32; src_h * s_stride];
+            for slot in &mut uyvy {
+                *slot = next_u32();
+            }
+
+            // Two-pass composition oracle
+            let mut two_pass = vec![0xA5A5_5A5Au32; dst_h * d_stride];
+            uyvy_to_r8_quarter_band(
+                &uyvy,
+                s_stride,
+                src_w,
+                src_h,
+                &mut two_pass,
+                d_stride,
+                0..dst_h,
+            );
+            r8_apply_lut_in_place_band(&mut two_pass, d_stride, src_w / 4, dst_h, &lut, 0..dst_h);
+
+            // Direct scalar oracle
+            let mut scalar = vec![0xA5A5_5A5Au32; dst_h * d_stride];
+            for dy in 0..dst_h {
+                let sy = dy * 4 + 2;
+                for wx in 0..dst_rw {
+                    let mut out = [0u8; 4];
+                    for (lane, slot) in out.iter_mut().enumerate() {
+                        let b = uyvy[sy * s_stride + wx * 8 + lane * 2].to_le_bytes();
+                        let y_avg = ((b[1] as u16 + b[3] as u16 + 1) >> 1) as usize;
+                        *slot = lut[y_avg];
+                    }
+                    scalar[dy * d_stride + wx] = u32::from_le_bytes(out);
+                }
+            }
+            assert_eq!(two_pass, scalar, "two-pass vs scalar {src_w}x{src_h}");
+
+            // Fused single-pass kernel
+            let mut got = vec![0xA5A5_5A5Au32; dst_h * d_stride];
+            uyvy_luma_lut_to_r8_quarter_band(
+                &uyvy,
+                s_stride,
+                src_w,
+                src_h,
+                &lut,
+                &mut got,
+                d_stride,
+                0..dst_h,
+            );
+            assert_eq!(got, scalar, "fused uyvy lut quarter {src_w}x{src_h}");
+
+            // Tight dst
+            let tight_len = (dst_h - 1) * d_stride + dst_rw;
+            let mut tight = vec![0xA5A5_5A5Au32; tight_len];
+            uyvy_luma_lut_to_r8_quarter_band(
+                &uyvy,
+                s_stride,
+                src_w,
+                src_h,
+                &lut,
+                &mut tight,
+                d_stride,
+                0..dst_h,
+            );
+            assert_eq!(
+                tight,
+                scalar[..tight_len],
+                "fused uyvy lut quarter tight {src_w}x{src_h}"
+            );
+
+            // 3-way uneven splits
+            if dst_h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((dst_h * 2) / 3).max(s1 + 1).min(dst_h);
+                let mut sp = vec![0xA5A5_5A5Au32; dst_h * d_stride];
+                let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                uyvy_luma_lut_to_r8_quarter_band(
+                    &uyvy,
+                    s_stride,
+                    src_w,
+                    src_h,
+                    &lut,
+                    b0,
+                    d_stride,
+                    0..s1,
+                );
+                uyvy_luma_lut_to_r8_quarter_band(
+                    &uyvy,
+                    s_stride,
+                    src_w,
+                    src_h,
+                    &lut,
+                    b1,
+                    d_stride,
+                    s1..s2,
+                );
+                if s2 < dst_h {
+                    uyvy_luma_lut_to_r8_quarter_band(
+                        &uyvy,
+                        s_stride,
+                        src_w,
+                        src_h,
+                        &lut,
+                        b2,
+                        d_stride,
+                        s2..dst_h,
+                    );
+                }
+                assert_eq!(
+                    sp, scalar,
+                    "fused uyvy lut quarter 3-way split {src_w}x{src_h}"
+                );
+            }
+        }
+
+        // 2b. End-to-end low-light contrast stretch:
+        //     uyvy_to_r8_eighth_band -> r8_hist256_band -> build_percentile_stretch_lut ->
+        //     uyvy_luma_lut_to_r8_quarter_band stretches narrow low-light range [20..50] to [0..255].
+        {
+            let (src_w, src_h) = (64usize, 32usize);
+            let mut uyvy = vec![0u32; src_h * (src_w / 2)];
+            for y in 0..src_h {
+                for px in 0..(src_w / 2) {
+                    let luma = (20 + ((y * 3 + px * 5) % 31)) as u8;
+                    uyvy[y * (src_w / 2) + px] = u32::from_le_bytes([128, luma, 128, luma]);
+                }
+            }
+            let mut thumb = vec![0u32; 4 * 2];
+            uyvy_to_r8_eighth_band(&uyvy, src_w / 2, src_w, src_h, &mut thumb, 2, 0..4);
+            let mut bins = [0u32; 256];
+            let n = r8_hist256_band(&thumb, 2, 8, 4, 0..4, 1, 1, &mut bins);
+            assert_eq!(n, 32);
+            let mut stretch = [0u8; 256];
+            build_percentile_stretch_lut(&bins, 50, 950, 8, &mut stretch);
+            let mut boosted = vec![0u32; 8 * 4];
+            uyvy_luma_lut_to_r8_quarter_band(
+                &uyvy,
+                src_w / 2,
+                src_w,
+                src_h,
+                &stretch,
+                &mut boosted,
+                4,
+                0..8,
+            );
+            let mut min_v = 255u8;
+            let mut max_v = 0u8;
+            for &w in &boosted {
+                for b in w.to_le_bytes() {
+                    min_v = min_v.min(b);
+                    max_v = max_v.max(b);
+                }
+            }
+            assert!(
+                min_v <= 20 && max_v >= 235,
+                "stretched range [{min_v}..{max_v}]"
+            );
+        }
+
+        // 3. Invalid inputs leave destination untouched.
+        let src_ok = [0u32; 8 * 4];
+        let sentinel = [0xDEAD_BEEFu32; 4];
+        let mut dst = sentinel;
+        r8_apply_lut_u32_band(&src_ok, 1, 0, 2, &lut, &mut dst, 1, 0..2);
+        r8_apply_lut_u32_band(&src_ok, 1, 4, 0, &lut, &mut dst, 1, 0..0);
+        r8_apply_lut_u32_band(&src_ok, 1, 4, 2, &lut, &mut dst, 1, 0..3);
+        r8_apply_lut_u32_band(&src_ok[..1], 1, 4, 2, &lut, &mut dst, 1, 0..2);
+        r8_apply_lut_u32_band(&src_ok, 1, 8, 2, &lut, &mut dst, 2, 0..2);
+        r8_apply_lut_in_place_band(&mut dst, 1, 0, 2, &lut, 0..2);
+        r8_apply_lut_in_place_band(&mut dst, 1, 4, 2, &lut, 0..3);
+        r8_apply_lut_in_place_band(&mut dst[..1], 1, 4, 2, &lut, 0..2);
+        uyvy_luma_lut_to_r8_quarter_band(&src_ok, 8, 12, 4, &lut, &mut dst, 1, 0..1);
+        uyvy_luma_lut_to_r8_quarter_band(&src_ok, 8, 16, 3, &lut, &mut dst, 1, 0..1);
+        uyvy_luma_lut_to_r8_quarter_band(&src_ok, 8, 16, 4, &lut, &mut dst, 1, 0..2);
+        uyvy_luma_lut_to_r8_quarter_band(&src_ok[..16], 8, 16, 4, &lut, &mut dst, 1, 0..1);
+        assert_eq!(dst, sentinel);
     }
 }
