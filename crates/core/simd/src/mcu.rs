@@ -26355,6 +26355,883 @@ pub fn draw_fault_banner_rgb565(
     CanvasRect::new(bx, by, banner_w, banner_h)
 }
 
+/// Pure 32-bit exact `floor((a * b) / d)` for arbitrary `u32` inputs (`d > 0`), saturating to
+/// `u32::MAX` on quotient overflow, with **zero `u64` operations** (zero `__muldi3` / `__udivdi3`
+/// / `__ashldi3` helpers on RV32).
+#[inline(never)]
+const fn mul_div_u32_exact(a: u32, b: u32, d: u32) -> u32 {
+    if d == 0 || a == 0 || b == 0 {
+        return 0;
+    }
+    if a <= 0xFFFF && b <= 0xFFFF {
+        return (a * b) / d;
+    }
+    let a_lo = a & 0xFFFF;
+    let a_hi = a >> 16;
+    let b_lo = b & 0xFFFF;
+    let b_hi = b >> 16;
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid = (p0 >> 16) + (p1 & 0xFFFF) + (p2 & 0xFFFF);
+    let lo = (p0 & 0xFFFF) | (mid << 16);
+    let hi = p3 + (p1 >> 16) + (p2 >> 16) + (mid >> 16);
+    if hi == 0 {
+        return lo / d;
+    }
+    if hi >= d {
+        return u32::MAX;
+    }
+    let mut rem = hi;
+    let mut quot = 0u32;
+    let mut cur_lo = lo;
+    let mut bit = 0u32;
+    while bit < 32 {
+        let carry = rem >> 31;
+        rem = (rem << 1) | (cur_lo >> 31);
+        cur_lo <<= 1;
+        quot <<= 1;
+        if carry != 0 || rem >= d {
+            rem = rem.wrapping_sub(d);
+            quot |= 1;
+        }
+        bit += 1;
+    }
+    quot
+}
+
+/// Blends one wire-order `RGB565` pixel (packed in low 16 bits) toward pre-scaled expanded tint
+/// `src_scaled_rounded = (((src | (src << 16)) & 0x07E0_F81F) * alpha + 0x0200_8010)` with
+/// `inv_alpha = 32 - alpha` (`alpha` in `1..=31`).
+#[inline(always)]
+const fn blend_rgb565_px_wire<const BIG_ENDIAN: bool>(
+    dst_wire: u32,
+    inv_alpha: u32,
+    src_scaled_rounded: u32,
+) -> u32 {
+    let dst_nat = if BIG_ENDIAN {
+        ((dst_wire & 0xFF) << 8) | ((dst_wire >> 8) & 0xFF)
+    } else {
+        dst_wire & 0xFFFF
+    };
+    let dx = (dst_nat | (dst_nat << 16)) & 0x07E0_F81F;
+    let sum = dx.wrapping_mul(inv_alpha).wrapping_add(src_scaled_rounded);
+    let res = (sum >> 5) & 0x07E0_F81F;
+    let out_nat = (res | (res >> 16)) & 0xFFFF;
+    if BIG_ENDIAN {
+        ((out_nat & 0xFF) << 8) | (out_nat >> 8)
+    } else {
+        out_nat
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn blend_rect_rgb565_band_u32_impl<const BIG_ENDIAN: bool>(
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    fb_width_px: usize,
+    fb_height: usize,
+    y_range: Range<usize>,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color_rgb565: u16,
+    alpha_5bit: u8,
+) {
+    if alpha_5bit == 0
+        || fb_width_px < 2
+        || (fb_width_px & 1) != 0
+        || fb_height == 0
+        || y_range.is_empty()
+    {
+        return;
+    }
+    let band_y0 = y_range.start;
+    let band_y1 = y_range.end.min(fb_height);
+    if band_y0 >= band_y1 {
+        return;
+    }
+    let rx0 = x.min(fb_width_px);
+    let rx1 = x.saturating_add(w).min(fb_width_px);
+    let ry0 = y.max(band_y0);
+    let ry1 = y.saturating_add(h).min(band_y1);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return;
+    }
+    let row_words = fb_width_px / 2;
+    if dst_stride_u32 < row_words {
+        return;
+    }
+    let last_local_y = ry1 - 1 - band_y0;
+    let last_word = (rx1 - 1) / 2 + 1;
+    let Some(req_words) = last_local_y
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(last_word))
+    else {
+        return;
+    };
+    if dst_band_u32.len() < req_words {
+        return;
+    }
+
+    let odd_left = (rx0 & 1) != 0;
+    let left_word = rx0 >> 1;
+    let full_start = (rx0 + usize::from(odd_left)) >> 1;
+    let full_end = rx1 >> 1;
+    let odd_right = (rx1 & 1) != 0 && (rx0 + usize::from(odd_left)) < rx1;
+    let right_word = rx1 >> 1;
+
+    if alpha_5bit >= 32 {
+        let wire16 = if BIG_ENDIAN {
+            color_rgb565.swap_bytes() as u32
+        } else {
+            color_rgb565 as u32
+        };
+        let wire32 = wire16 | (wire16 << 16);
+        for gy in ry0..ry1 {
+            let row_off = (gy - band_y0) * dst_stride_u32;
+            let row = &mut dst_band_u32[row_off..row_off + last_word];
+            if odd_left {
+                row[left_word] = (row[left_word] & 0x0000_FFFF) | (wire16 << 16);
+            }
+            if full_start < full_end {
+                row[full_start..full_end].fill(wire32);
+            }
+            if odd_right {
+                row[right_word] = (row[right_word] & 0xFFFF_0000) | wire16;
+            }
+        }
+        return;
+    }
+
+    let alpha = alpha_5bit as u32;
+    let inv_alpha = 32 - alpha;
+    let src_nat = color_rgb565 as u32;
+    let src_x = (src_nat | (src_nat << 16)) & 0x07E0_F81F;
+    // Exact half-LSB rounding bias for all 3 channels ((16<<21)|(16<<11)|16 = 0x0200_8010),
+    // guaranteed free of inter-channel carry or 32-bit overflow for all RGB565 & alpha in 1..=31.
+    let src_scaled_rounded = src_x.wrapping_mul(alpha).wrapping_add(0x0200_8010);
+
+    for gy in ry0..ry1 {
+        let row_off = (gy - band_y0) * dst_stride_u32;
+        let row = &mut dst_band_u32[row_off..row_off + last_word];
+        if odd_left {
+            let wv = row[left_word];
+            let p1 = blend_rgb565_px_wire::<BIG_ENDIAN>(wv >> 16, inv_alpha, src_scaled_rounded);
+            row[left_word] = (wv & 0x0000_FFFF) | (p1 << 16);
+        }
+        if full_start < full_end {
+            for slot in &mut row[full_start..full_end] {
+                let wv = *slot;
+                let p0 = blend_rgb565_px_wire::<BIG_ENDIAN>(wv, inv_alpha, src_scaled_rounded);
+                let p1 =
+                    blend_rgb565_px_wire::<BIG_ENDIAN>(wv >> 16, inv_alpha, src_scaled_rounded);
+                *slot = p0 | (p1 << 16);
+            }
+        }
+        if odd_right {
+            let wv = row[right_word];
+            let p0 = blend_rgb565_px_wire::<BIG_ENDIAN>(wv, inv_alpha, src_scaled_rounded);
+            row[right_word] = (wv & 0xFFFF_0000) | p0;
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`) 2-pixel-at-a-time alpha blend of solid `color_rgb565`
+/// (`alpha_5bit` in `0..=32`) over clipped rectangle `(x, y, w, h)` in a little-endian `RGB565`
+/// row band (`y_range` written relative to band row `0`).
+///
+/// Uses the 32-bit `0x07E0_F81F` expanded-channel bit-trick with exact rounded `/ 32`, fast-pathing
+/// `alpha_5bit == 0` (no-op) and `alpha_5bit >= 32` (solid `u32` fill). Supports odd `x`/`w` edges
+/// with pure aligned `u32` loads/stores and bit-exact N-core band split parity (zero floats, zero
+/// division, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn blend_rect_rgb565_le_band(
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    fb_width_px: usize,
+    fb_height: usize,
+    y_range: Range<usize>,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color_rgb565: u16,
+    alpha_5bit: u8,
+) {
+    blend_rect_rgb565_band_u32_impl::<false>(
+        dst_band_u32,
+        dst_stride_u32,
+        fb_width_px,
+        fb_height,
+        y_range,
+        x,
+        y,
+        w,
+        h,
+        color_rgb565,
+        alpha_5bit,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`) big-endian twin of [`blend_rect_rgb565_le_band`]
+/// for SPI `RGB565-BE` display bands.
+///
+/// `color_rgb565` is given in native `RGB565` (`RRRRR_GGGGGG_BBBBB`) and blended in native channel
+/// space before writing big-endian wire pixel pairs via aligned `u32` stores (zero floats, zero
+/// division, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn blend_rect_rgb565_be_band(
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    fb_width_px: usize,
+    fb_height: usize,
+    y_range: Range<usize>,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    color_rgb565: u16,
+    alpha_5bit: u8,
+) {
+    blend_rect_rgb565_band_u32_impl::<true>(
+        dst_band_u32,
+        dst_stride_u32,
+        fb_width_px,
+        fb_height,
+        y_range,
+        x,
+        y,
+        w,
+        h,
+        color_rgb565,
+        alpha_5bit,
+    );
+}
+
+const CS_LEFT: u32 = 1;
+const CS_RIGHT: u32 = 2;
+const CS_TOP: u32 = 4;
+const CS_BOTTOM: u32 = 8;
+
+#[inline(always)]
+const fn cs_outcode(x: i32, y: i32, min_x: i32, max_x: i32, min_y: i32, max_y: i32) -> u32 {
+    let mut code = 0u32;
+    if x < min_x {
+        code |= CS_LEFT;
+    } else if x > max_x {
+        code |= CS_RIGHT;
+    }
+    if y < min_y {
+        code |= CS_TOP;
+    } else if y > max_y {
+        code |= CS_BOTTOM;
+    }
+    code
+}
+
+/// Overflow-free pure-32-bit Cohen-Sutherland viewport clipper supporting arbitrary `i32`
+/// endpoints (including extreme off-screen projected 3D vertices) with zero 64-bit helpers.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+const fn clip_line_cohen_sutherland(
+    mut x0: i32,
+    mut y0: i32,
+    mut x1: i32,
+    mut y1: i32,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    let mut out0 = cs_outcode(x0, y0, min_x, max_x, min_y, max_y);
+    let mut out1 = cs_outcode(x1, y1, min_x, max_x, min_y, max_y);
+    let mut iter = 0u32;
+    while iter < 8 {
+        if (out0 | out1) == 0 {
+            return Some((x0, y0, x1, y1));
+        }
+        if (out0 & out1) != 0 {
+            return None;
+        }
+        let pick0 = out0 != 0;
+        let out = if pick0 { out0 } else { out1 };
+        let (px, py, qx, qy) = if pick0 {
+            (x0, y0, x1, y1)
+        } else {
+            (x1, y1, x0, y0)
+        };
+        let dx = qx.abs_diff(px);
+        let dy = qy.abs_diff(py);
+
+        let (nx, ny) = if (out & CS_TOP) != 0 {
+            let t = min_y.abs_diff(py);
+            let step = mul_div_u32_exact(dx, t, dy);
+            let ix = if qx >= px {
+                px.wrapping_add_unsigned(step)
+            } else {
+                px.wrapping_sub_unsigned(step)
+            };
+            (ix, min_y)
+        } else if (out & CS_BOTTOM) != 0 {
+            let t = max_y.abs_diff(py);
+            let step = mul_div_u32_exact(dx, t, dy);
+            let ix = if qx >= px {
+                px.wrapping_add_unsigned(step)
+            } else {
+                px.wrapping_sub_unsigned(step)
+            };
+            (ix, max_y)
+        } else if (out & CS_RIGHT) != 0 {
+            let t = max_x.abs_diff(px);
+            let step = mul_div_u32_exact(dy, t, dx);
+            let iy = if qy >= py {
+                py.wrapping_add_unsigned(step)
+            } else {
+                py.wrapping_sub_unsigned(step)
+            };
+            (max_x, iy)
+        } else {
+            let t = min_x.abs_diff(px);
+            let step = mul_div_u32_exact(dy, t, dx);
+            let iy = if qy >= py {
+                py.wrapping_add_unsigned(step)
+            } else {
+                py.wrapping_sub_unsigned(step)
+            };
+            (min_x, iy)
+        };
+
+        if pick0 {
+            x0 = nx;
+            y0 = ny;
+            out0 = cs_outcode(x0, y0, min_x, max_x, min_y, max_y);
+        } else {
+            x1 = nx;
+            y1 = ny;
+            out1 = cs_outcode(x1, y1, min_x, max_x, min_y, max_y);
+        }
+        iter += 1;
+    }
+    if (out0 | out1) == 0 {
+        Some((x0, y0, x1, y1))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn plot_brush_u16(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_w: i32,
+    fb_h: i32,
+    cx: i32,
+    cy: i32,
+    wire: u16,
+    thickness: u8,
+) {
+    let (d0, d1) = match thickness {
+        1 => (0i32, 0i32),
+        2 => (0i32, 1i32),
+        _ => (-1i32, 1i32),
+    };
+    let y0 = (cy + d0).max(0);
+    let y1 = (cy + d1).min(fb_h - 1);
+    let x0 = (cx + d0).max(0);
+    let x1 = (cx + d1).min(fb_w - 1);
+    if y0 > y1 || x0 > x1 {
+        return;
+    }
+    let mut py = y0;
+    while py <= y1 {
+        let row_off = (py as usize) * dst_stride_px;
+        let mut px = x0;
+        while px <= x1 {
+            dst_u16[row_off + px as usize] = wire;
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_thick_line_rgb565_wire_u16(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    wire: u16,
+    thickness: u8,
+) {
+    if fb_width == 0
+        || fb_height == 0
+        || fb_width > 32767
+        || fb_height > 32767
+        || thickness == 0
+        || dst_stride_px < fb_width
+    {
+        return;
+    }
+    let Some(req_px) = (fb_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(fb_width))
+    else {
+        return;
+    };
+    if dst_u16.len() < req_px {
+        return;
+    }
+    let thick = thickness.min(3);
+    let fb_w = fb_width as i32;
+    let fb_h = fb_height as i32;
+    let (min_x, max_x, min_y, max_y) = match thick {
+        1 => (0, fb_w - 1, 0, fb_h - 1),
+        2 => (-1, fb_w - 1, -1, fb_h - 1),
+        _ => (-1, fb_w, -1, fb_h),
+    };
+    let Some((mut cx, mut cy, ex, ey)) =
+        clip_line_cohen_sutherland(x0, y0, x1, y1, min_x, max_x, min_y, max_y)
+    else {
+        return;
+    };
+
+    let dx = ex.abs_diff(cx) as i32;
+    let dy = -(ey.abs_diff(cy) as i32);
+    let sx = if cx < ex { 1i32 } else { -1i32 };
+    let sy = if cy < ey { 1i32 } else { -1i32 };
+    let mut err = dx + dy;
+
+    if thick == 1 {
+        loop {
+            dst_u16[(cy as usize) * dst_stride_px + (cx as usize)] = wire;
+            if cx == ex && cy == ey {
+                break;
+            }
+            let e2 = err << 1;
+            if e2 >= dy {
+                err += dy;
+                cx += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                cy += sy;
+            }
+        }
+    } else {
+        loop {
+            plot_brush_u16(dst_u16, dst_stride_px, fb_w, fb_h, cx, cy, wire, thick);
+            if cx == ex && cy == ey {
+                break;
+            }
+            let e2 = err << 1;
+            if e2 >= dy {
+                err += dy;
+                cx += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                cy += sy;
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` (`sb = 0`, aligned `u16` pixel stores) viewport-clipped 1 px Bresenham line
+/// into a little-endian `RGB565` framebuffer.
+///
+/// Uses overflow-free pure-32-bit Cohen-Sutherland clipping so arbitrarily large off-screen
+/// projected 3D vertices clip cleanly without wrap-around or 64-bit helpers (zero floats, zero
+/// `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_line_rgb565_le(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color_rgb565: u16,
+) {
+    draw_thick_line_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x0,
+        y0,
+        x1,
+        y1,
+        color_rgb565,
+        1,
+    );
+}
+
+/// Big-endian (`RGB565-BE`) twin of [`draw_line_rgb565_le`] (`sb = 0`, `u16` stores).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_line_rgb565_be(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color_rgb565: u16,
+) {
+    draw_thick_line_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x0,
+        y0,
+        x1,
+        y1,
+        color_rgb565.swap_bytes(),
+        1,
+    );
+}
+
+/// Pure `#![no_std]` (`sb = 0`, aligned `u16` pixel stores) viewport-clipped Bresenham line with
+/// configurable `thickness` (`1..=3` px; `0` is a no-op, values `> 3` clamp to `3`) into a
+/// little-endian `RGB565` framebuffer.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_thick_line_rgb565_le(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color_rgb565: u16,
+    thickness: u8,
+) {
+    draw_thick_line_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x0,
+        y0,
+        x1,
+        y1,
+        color_rgb565,
+        thickness,
+    );
+}
+
+/// Big-endian (`RGB565-BE`) twin of [`draw_thick_line_rgb565_le`] (`sb = 0`, `u16` stores).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_thick_line_rgb565_be(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color_rgb565: u16,
+    thickness: u8,
+) {
+    draw_thick_line_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x0,
+        y0,
+        x1,
+        y1,
+        color_rgb565.swap_bytes(),
+        thickness,
+    );
+}
+
+#[inline(never)]
+fn draw_quad_rgb565_wire_u16(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    corners: [(i32, i32); 4],
+    wire: u16,
+    thickness: u8,
+) {
+    let mut i = 0usize;
+    while i < 4 {
+        let (x0, y0) = corners[i];
+        let (x1, y1) = corners[(i + 1) & 3];
+        draw_thick_line_rgb565_wire_u16(
+            dst_u16,
+            dst_stride_px,
+            fb_width,
+            fb_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            wire,
+            thickness,
+        );
+        i += 1;
+    }
+}
+
+/// Draws a viewport-clipped 4-corner quadrilateral (`corners[0] -> [1] -> [2] -> [3] -> [0]`)
+/// with `thickness` (`1..=3` px) into a little-endian `RGB565` framebuffer (`sb = 0`, `u16`
+/// stores, overflow-free clipping for off-screen fiducial/AR cube vertices).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_quad_rgb565_le(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    corners: [(i32, i32); 4],
+    color_rgb565: u16,
+    thickness: u8,
+) {
+    draw_quad_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        corners,
+        color_rgb565,
+        thickness,
+    );
+}
+
+/// Big-endian (`RGB565-BE`) twin of [`draw_quad_rgb565_le`] (`sb = 0`, `u16` stores).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_quad_rgb565_be(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    corners: [(i32, i32); 4],
+    color_rgb565: u16,
+    thickness: u8,
+) {
+    draw_quad_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        corners,
+        color_rgb565.swap_bytes(),
+        thickness,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_sparkline_rgb565_wire_u16(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    samples: &[u32],
+    scale_max: u32,
+    threshold_val: Option<u32>,
+    bg_wire: u16,
+    nominal_wire: u16,
+    danger_wire: u16,
+    threshold_wire: u16,
+) {
+    if fb_width == 0 || fb_height == 0 || dst_stride_px < fb_width {
+        return;
+    }
+    let rx0 = x.min(fb_width);
+    let rx1 = x.saturating_add(w).min(fb_width);
+    let ry0 = y.min(fb_height);
+    let ry1 = y.saturating_add(h).min(fb_height);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return;
+    }
+    let Some(req_px) = (ry1 - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(rx1))
+    else {
+        return;
+    };
+    if dst_u16.len() < req_px {
+        return;
+    }
+
+    let box_w = rx1 - rx0;
+    let box_h = ry1 - ry0;
+
+    // 1. Clear widget rectangle with background color via aligned u16 fills (sb = 0).
+    for gy in ry0..ry1 {
+        let off = gy * dst_stride_px;
+        dst_u16[off + rx0..off + rx1].fill(bg_wire);
+    }
+
+    // 2. Determine positive scale ceiling with zero minimum-value assumptions.
+    let eff_max = if scale_max > 0 {
+        scale_max
+    } else {
+        let mut mx = threshold_val.unwrap_or(0);
+        for &s in samples {
+            if s > mx {
+                mx = s;
+            }
+        }
+        mx.max(1)
+    };
+
+    // 3. Plot rolling samples across columns 0..box_w (most recent `box_w` when len >= box_w).
+    let n = samples.len();
+    if n > 0 {
+        let tail_start = n.saturating_sub(box_w);
+        let tail_len = n - tail_start;
+        for cx in 0..box_w {
+            let v = if n >= box_w {
+                samples[tail_start + cx]
+            } else {
+                let idx = (cx * tail_len) / box_w;
+                samples[idx]
+            };
+            let bar_h = if v == 0 {
+                0usize
+            } else {
+                let clamped = v.min(eff_max);
+                (mul_div_u32_exact(clamped, box_h as u32, eff_max) as usize).max(1)
+            };
+            if bar_h > 0 {
+                let col_wire = match threshold_val {
+                    Some(t) if v > t => danger_wire,
+                    _ => nominal_wire,
+                };
+                let gx = rx0 + cx;
+                let y_top = ry1 - bar_h;
+                for gy in y_top..ry1 {
+                    dst_u16[gy * dst_stride_px + gx] = col_wire;
+                }
+            }
+        }
+    }
+
+    // 4. Optional dashed ceiling line (2-on / 2-off, solid when box_w <= 4).
+    if let Some(tv) = threshold_val
+        && tv <= eff_max
+    {
+        let th_h = mul_div_u32_exact(tv, (box_h - 1) as u32, eff_max) as usize;
+        let ty = (ry1 - 1) - th_h;
+        let row_off = ty * dst_stride_px;
+        let solid = box_w <= 4;
+        for cx in 0..box_w {
+            if solid || ((cx >> 1) & 1) == 0 {
+                dst_u16[row_off + rx0 + cx] = threshold_wire;
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` (`sb = 0`, aligned `u16` pixel stores) rolling latency sparkline renderer
+/// into a little-endian `RGB565` framebuffer.
+///
+/// Plots `samples` (`0..=scale_max`, zero minimum assumptions; auto-scales if `scale_max == 0`)
+/// into clipped rectangle `(x, y, w, h)`. When `samples.len() >= w`, plots the most recent `w`
+/// samples 1-to-1; when `samples.len() < w`, stretches evenly across `w`. Bars strictly above
+/// `threshold_val` render in `danger_rgb565`, bars at/below render in `nominal_rgb565`, and an
+/// optional dashed ceiling line is drawn at `threshold_val` in `threshold_rgb565` (zero floats,
+/// zero 64-bit helpers, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sparkline_rgb565_le(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    samples: &[u32],
+    scale_max: u32,
+    threshold_val: Option<u32>,
+    bg_rgb565: u16,
+    nominal_rgb565: u16,
+    danger_rgb565: u16,
+    threshold_rgb565: u16,
+) {
+    draw_sparkline_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        samples,
+        scale_max,
+        threshold_val,
+        bg_rgb565,
+        nominal_rgb565,
+        danger_rgb565,
+        threshold_rgb565,
+    );
+}
+
+/// Big-endian (`RGB565-BE`) twin of [`draw_sparkline_rgb565_le`] (`sb = 0`, `u16` stores).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sparkline_rgb565_be(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    samples: &[u32],
+    scale_max: u32,
+    threshold_val: Option<u32>,
+    bg_rgb565: u16,
+    nominal_rgb565: u16,
+    danger_rgb565: u16,
+    threshold_rgb565: u16,
+) {
+    draw_sparkline_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        w,
+        h,
+        samples,
+        scale_max,
+        threshold_val,
+        bg_rgb565.swap_bytes(),
+        nominal_rgb565.swap_bytes(),
+        danger_rgb565.swap_bytes(),
+        threshold_rgb565.swap_bytes(),
+    );
+}
+
 /// Pure-integer Q12 (`4096 == 1.0`) 3×3 inverse homography `m = [h0..h8]` (row-major) mapping
 /// destination pixel `(dx, dy)` to homogeneous source coordinates `(X, Y, W)`:
 /// - `X = m[0] * dx + m[1] * dy + m[2]`
@@ -44208,5 +45085,341 @@ mod tests {
             CanvasRect::new(0, 0, 0, 0)
         );
         assert_eq!(tiny_guard, [0xABu8; 8]);
+    }
+
+    #[test]
+    fn blend_rect_rgb565_le_and_be_bands_match_oracle_odd_edges_and_splits() {
+        let oracle_blend = |dst: u16, src: u16, a: u8| -> u16 {
+            if a == 0 {
+                return dst;
+            }
+            if a >= 32 {
+                return src;
+            }
+            let a = a as u32;
+            let inv = 32 - a;
+            let dr = ((dst >> 11) & 0x1F) as u32;
+            let dg = ((dst >> 5) & 0x3F) as u32;
+            let db = (dst & 0x1F) as u32;
+            let sr = ((src >> 11) & 0x1F) as u32;
+            let sg = ((src >> 5) & 0x3F) as u32;
+            let sb = (src & 0x1F) as u32;
+            let r = (dr * inv + sr * a + 16) >> 5;
+            let g = (dg * inv + sg * a + 16) >> 5;
+            let b = (db * inv + sb * a + 16) >> 5;
+            ((r << 11) | (g << 5) | b) as u16
+        };
+
+        let fw = 32usize;
+        let fh = 24usize;
+        let row_w = fw / 2;
+        let stride = row_w + 2;
+
+        // Build deterministic LE & BE framebuffers.
+        let mut init_le = vec![0xDEAD_BEEFu32; fh * stride];
+        let mut init_be = vec![0xDEAD_BEEFu32; fh * stride];
+        for y in 0..fh {
+            for wx in 0..row_w {
+                let p0 = ((y * 131 + wx * 313 + 7) & 0xFFFF) as u16;
+                let p1 = ((y * 257 + wx * 419 + 29) & 0xFFFF) as u16;
+                init_le[y * stride + wx] = (p0 as u32) | ((p1 as u32) << 16);
+                init_be[y * stride + wx] =
+                    (p0.swap_bytes() as u32) | ((p1.swap_bytes() as u32) << 16);
+            }
+        }
+
+        let tint = 0xF9A3u16;
+        // Exercise even/odd edges, 1-px wide (even & odd x), 2-px spanning words, and clipping.
+        let rects: &[(usize, usize, usize, usize)] = &[
+            (0, 0, 32, 24),
+            (3, 2, 1, 7),    // 1-px at odd x
+            (4, 2, 1, 7),    // 1-px at even x
+            (5, 4, 2, 9),    // 2-px spanning words
+            (3, 5, 19, 13),  // odd x & odd w
+            (27, 19, 10, 8), // clipped right & bottom
+        ];
+
+        for &(rx, ry, rw, rh) in rects {
+            for &alpha in &[0u8, 1, 8, 16, 24, 31, 32, 64] {
+                let mut got_le = init_le.clone();
+                let mut got_be = init_be.clone();
+                blend_rect_rgb565_le_band(
+                    &mut got_le,
+                    stride,
+                    fw,
+                    fh,
+                    0..fh,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    tint,
+                    alpha,
+                );
+                blend_rect_rgb565_be_band(
+                    &mut got_be,
+                    stride,
+                    fw,
+                    fh,
+                    0..fh,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    tint,
+                    alpha,
+                );
+
+                // Verify every pixel against exact channel oracle + exact LE/BE parity.
+                for y in 0..fh {
+                    for wx in 0..row_w {
+                        let w_init = init_le[y * stride + wx];
+                        let d0 = (w_init & 0xFFFF) as u16;
+                        let d1 = (w_init >> 16) as u16;
+                        let x0 = wx * 2;
+                        let x1 = x0 + 1;
+                        let in0 = x0 >= rx && x0 < rx + rw && y >= ry && y < ry + rh;
+                        let in1 = x1 >= rx && x1 < rx + rw && y >= ry && y < ry + rh;
+                        let e0 = if in0 {
+                            oracle_blend(d0, tint, alpha)
+                        } else {
+                            d0
+                        };
+                        let e1 = if in1 {
+                            oracle_blend(d1, tint, alpha)
+                        } else {
+                            d1
+                        };
+                        let want_le = (e0 as u32) | ((e1 as u32) << 16);
+                        let want_be = (e0.swap_bytes() as u32) | ((e1.swap_bytes() as u32) << 16);
+                        assert_eq!(
+                            got_le[y * stride + wx],
+                            want_le,
+                            "blend LE rect=({rx},{ry},{rw},{rh}) a={alpha} at ({wx},{y})"
+                        );
+                        assert_eq!(
+                            got_be[y * stride + wx],
+                            want_be,
+                            "blend BE rect=({rx},{ry},{rw},{rh}) a={alpha} at ({wx},{y})"
+                        );
+                    }
+                    // Padding words untouched.
+                    for p in row_w..stride {
+                        assert_eq!(got_le[y * stride + p], 0xDEAD_BEEF);
+                        assert_eq!(got_be[y * stride + p], 0xDEAD_BEEF);
+                    }
+                }
+
+                // 3-way uneven band split parity.
+                let mut sp_le = init_le.clone();
+                let (b0, rest) = sp_le.split_at_mut(5 * stride);
+                let (b1, b2) = rest.split_at_mut(11 * stride);
+                blend_rect_rgb565_le_band(b0, stride, fw, fh, 0..5, rx, ry, rw, rh, tint, alpha);
+                blend_rect_rgb565_le_band(b1, stride, fw, fh, 5..16, rx, ry, rw, rh, tint, alpha);
+                blend_rect_rgb565_le_band(b2, stride, fw, fh, 16..fh, rx, ry, rw, rh, tint, alpha);
+                assert_eq!(sp_le, got_le, "blend LE split a={alpha}");
+            }
+        }
+    }
+
+    #[test]
+    fn ar_lines_quads_and_sparkline_rgb565_le_be_clip_and_match_oracles() {
+        // 1. Exact pure-32-bit mul_div_u32_exact vs u128 oracle across extreme inputs.
+        for &(a, b, d) in &[
+            (0u32, 123u32, 7u32),
+            (100, 200, 3),
+            (65_535, 65_535, 1),
+            (1_000_000, 500_000, 1_000_000),
+            (u32::MAX / 2, 123_456, 987_654),
+            (u32::MAX, 33_333, 50_000),
+            (u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            let want = (((a as u128) * (b as u128)) / (d as u128)).min(u32::MAX as u128) as u32;
+            assert_eq!(mul_div_u32_exact(a, b, d), want, "mul_div({a},{b},{d})");
+        }
+
+        // 2. Lines & thick lines: huge off-screen 3D vertices clip cleanly with LE/BE parity.
+        let fw = 64usize;
+        let fh = 48usize;
+        let stride = fw + 3;
+        let mut fb_le = vec![0x1111u16; fh * stride];
+        let mut fb_be = vec![0x1111u16; fh * stride];
+        let green = 0x07E0u16;
+        let cyan = 0x07FFu16;
+        let red = 0xF800u16;
+
+        // Huge diagonal crossing exact center (32, 24) from extreme off-screen coordinates.
+        draw_line_rgb565_le(
+            &mut fb_le,
+            stride,
+            fw,
+            fh,
+            -500_000 + 32,
+            -500_000 + 24,
+            500_000 + 32,
+            500_000 + 24,
+            green,
+        );
+        draw_line_rgb565_be(
+            &mut fb_be,
+            stride,
+            fw,
+            fh,
+            -500_000 + 32,
+            -500_000 + 24,
+            500_000 + 32,
+            500_000 + 24,
+            green,
+        );
+        assert_eq!(fb_le[24 * stride + 32], green);
+        assert_eq!(fb_be[24 * stride + 32], green.swap_bytes());
+
+        // Extreme horizontal span near i32::MIN/2..i32::MAX/2 at y=10.
+        draw_thick_line_rgb565_le(
+            &mut fb_le,
+            stride,
+            fw,
+            fh,
+            i32::MIN / 2,
+            10,
+            i32::MAX / 2,
+            10,
+            cyan,
+            3,
+        );
+        draw_thick_line_rgb565_be(
+            &mut fb_be,
+            stride,
+            fw,
+            fh,
+            i32::MIN / 2,
+            10,
+            i32::MAX / 2,
+            10,
+            cyan,
+            3,
+        );
+        for x in 0..fw {
+            for y in 9..=11 {
+                assert_eq!(fb_le[y * stride + x], cyan);
+                assert_eq!(fb_be[y * stride + x], cyan.swap_bytes());
+            }
+        }
+
+        // Completely off-screen line + thickness 0 must not alter anything.
+        let snap_le = fb_le.clone();
+        draw_line_rgb565_le(&mut fb_le, stride, fw, fh, -100, -50, -10, -5, red);
+        draw_thick_line_rgb565_le(&mut fb_le, stride, fw, fh, 0, 0, 50, 40, red, 0);
+        assert_eq!(fb_le, snap_le);
+
+        // 3. Quad with mixed in-bounds and off-screen AR corners.
+        let corners = [(-10, 5), (55, 5), (70, 40), (12, 42)];
+        draw_quad_rgb565_le(&mut fb_le, stride, fw, fh, corners, red, 2);
+        draw_quad_rgb565_be(&mut fb_be, stride, fw, fh, corners, red, 2);
+        for y in 0..fh {
+            for x in 0..fw {
+                assert_eq!(
+                    fb_le[y * stride + x].swap_bytes(),
+                    fb_be[y * stride + x],
+                    "quad LE/BE mismatch at ({x},{y})"
+                );
+            }
+            for p in fw..stride {
+                assert_eq!(fb_le[y * stride + p], 0x1111);
+                assert_eq!(fb_be[y * stride + p], 0x1111);
+            }
+        }
+        assert_eq!(fb_le[5 * stride + 20], red);
+        assert_eq!(fb_be[5 * stride + 20], red.swap_bytes());
+
+        // 4. Rolling sparkline with 33,333 us threshold ceiling & nominal vs danger coloring.
+        let mut sp_le = vec![0x2222u16; fh * stride];
+        let mut sp_be = vec![0x2222u16; fh * stride];
+        let samples = [0u32, 10_000, 20_000, 33_333, 33_334, 45_000, 60_000, 15_000];
+        let bg = 0x0841u16;
+        let nom = 0x07E0u16;
+        let dng = 0xF800u16;
+        let thr = 0xFFE0u16;
+        draw_sparkline_rgb565_le(
+            &mut sp_le,
+            stride,
+            fw,
+            fh,
+            4,
+            6,
+            32,
+            24,
+            &samples,
+            50_000,
+            Some(33_333),
+            bg,
+            nom,
+            dng,
+            thr,
+        );
+        draw_sparkline_rgb565_be(
+            &mut sp_be,
+            stride,
+            fw,
+            fh,
+            4,
+            6,
+            32,
+            24,
+            &samples,
+            50_000,
+            Some(33_333),
+            bg,
+            nom,
+            dng,
+            thr,
+        );
+
+        // Verify LE/BE byte-swap parity across entire framebuffer + outside untouched.
+        for y in 0..fh {
+            for x in 0..fw {
+                let inside = (4..36).contains(&x) && (6..30).contains(&y);
+                if inside {
+                    assert_eq!(sp_le[y * stride + x].swap_bytes(), sp_be[y * stride + x]);
+                } else {
+                    assert_eq!(sp_le[y * stride + x], 0x2222);
+                    assert_eq!(sp_be[y * stride + x], 0x2222);
+                }
+            }
+        }
+        // Sample 0 (0 us, cols 4..8) has 0 bar height -> bottom row is bg.
+        assert_eq!(sp_le[29 * stride + 4], bg);
+        // Sample 3 (33,333 us <= threshold, cols 16..20) is nominal color at bottom row.
+        assert_eq!(sp_le[29 * stride + 16], nom);
+        // Sample 4 (33,334 us > threshold, cols 20..24) is danger color at bottom row.
+        assert_eq!(sp_le[29 * stride + 20], dng);
+        // Sample 6 (60,000 us clamped to top, cols 28..32) reaches top row y=6 in danger color.
+        assert_eq!(sp_le[6 * stride + 28], dng);
+        // Threshold dashed ceiling line is present at ty = 29 - floor(33333 * 23 / 50000) = 29 - 15 = 14.
+        assert_eq!(sp_le[14 * stride + 4], thr);
+        assert_eq!(sp_le[14 * stride + 5], thr);
+        assert_eq!(sp_le[14 * stride + 6], bg); // dash gap
+
+        // Rolling tail when samples.len() > w (auto-scale with scale_max == 0).
+        let long_samples: [u32; 100] = core::array::from_fn(|i| (i as u32) * 500);
+        draw_sparkline_rgb565_le(
+            &mut sp_le,
+            stride,
+            fw,
+            fh,
+            4,
+            6,
+            16,
+            16,
+            &long_samples,
+            0,
+            None,
+            bg,
+            nom,
+            dng,
+            thr,
+        );
+        // Rightmost column (cx=15) plots sample[99] = max -> reaches top row y=6.
+        assert_eq!(sp_le[6 * stride + 19], nom);
     }
 }
