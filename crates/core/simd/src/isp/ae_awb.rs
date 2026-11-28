@@ -7677,6 +7677,275 @@ pub fn r8_adaptive_thresh_5x5_band(
     }
 }
 
+#[inline(always)]
+const fn u8x4_ge_mask(a: u32, b: u32) -> u32 {
+    const LO7: u32 = 0x7F7F_7F7F;
+    const HI1: u32 = 0x8080_8080;
+    // In each byte lane: ((a_i & 0x7F) + 0x80) - (b_i & 0x7F) is in 1..=255 (zero cross-lane
+    // borrow/carry), with bit 7 set iff (a_i & 0x7F) >= (b_i & 0x7F).
+    let lo_ge = ((a & LO7) | HI1).wrapping_sub(b & LO7);
+    let ge7 = ((a & !b) | (!(a ^ b) & lo_ge)) & HI1;
+    // Expand each 0x80/0x00 lane bit to 0xFF/0x00 with zero cross-lane borrow.
+    (ge7 - (ge7 >> 7)) | ge7
+}
+
+#[inline(always)]
+const fn u8x4_min(a: u32, b: u32) -> u32 {
+    let mask = u8x4_ge_mask(a, b);
+    a ^ ((a ^ b) & mask)
+}
+
+#[inline(always)]
+const fn u8x4_max(a: u32, b: u32) -> u32 {
+    let mask = u8x4_ge_mask(a, b);
+    b ^ ((a ^ b) & mask)
+}
+
+#[inline(always)]
+const fn u8x4_morph<const DILATE: bool>(a: u32, b: u32) -> u32 {
+    if DILATE {
+        u8x4_max(a, b)
+    } else {
+        u8x4_min(a, b)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn r8_gray_morph_3x3_band_impl<const DILATE: bool>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > height
+    {
+        return;
+    }
+    let row_words = width_px / 4;
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let max_y = height - 1;
+    let last_src_row = dst_y_range.end.min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let yt = dy.saturating_sub(1);
+        let yb = (dy + 1).min(max_y);
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + row_words];
+        let rm = &src_u32[dy * src_stride_u32..dy * src_stride_u32 + row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_band_u32[d_off..d_off + row_words];
+
+        let mut v_cur = u8x4_morph::<DILATE>(u8x4_morph::<DILATE>(rt[0], rm[0]), rb[0]);
+        // Clamped left border: column -1 equals column 0.
+        let mut v_prev = (v_cur & 0xFF) << 24;
+
+        let mut wx = 0usize;
+        while wx + 1 < row_words {
+            let v_next =
+                u8x4_morph::<DILATE>(u8x4_morph::<DILATE>(rt[wx + 1], rm[wx + 1]), rb[wx + 1]);
+            let left = (v_cur << 8) | (v_prev >> 24);
+            let right = (v_cur >> 8) | (v_next << 24);
+            drow[wx] = u8x4_morph::<DILATE>(u8x4_morph::<DILATE>(left, v_cur), right);
+            v_prev = v_cur;
+            v_cur = v_next;
+            wx += 1;
+        }
+        // Clamped right border: column width_px equals column width_px - 1.
+        let left = (v_cur << 8) | (v_prev >> 24);
+        let right = (v_cur >> 8) | (v_cur & 0xFF00_0000);
+        drow[row_words - 1] = u8x4_morph::<DILATE>(u8x4_morph::<DILATE>(left, v_cur), right);
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) branchless 4-lane SWAR 3×3 grayscale and
+/// binary morphological **erosion** (`min`) over packed `R8` (`4` pixels per `u32` load & store)
+/// with clamped borders and exact N-core band split parity.
+///
+/// Separates 3×3 minimum into vertical 4-lane SWAR `min` followed by horizontal 4-lane SWAR `min`
+/// across the sliding 3-row window (`3` aligned `u32` loads -> `1` aligned `u32` store per 4 px,
+/// zero branches, zero multiplies). Matches binary `0x00`/`0xFF` erosion as well as arbitrary
+/// `0..=255` grayscale erosion bit-for-bit.
+///
+/// Writes rows `dst_y_range` into `dst_band_u32` starting at band-local row `0`. Requires
+/// `width_px` a non-zero multiple of `4`, `height >= 1`, and sufficient slice lengths; returns
+/// without writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_gray_erode_3x3_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    r8_gray_morph_3x3_band_impl::<false>(
+        src_u32,
+        src_stride_u32,
+        width_px,
+        height,
+        dst_band_u32,
+        dst_stride_u32,
+        dst_y_range,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) branchless 4-lane SWAR 3×3 grayscale and
+/// binary morphological **dilation** (`max`) over packed `R8` (`4` pixels per `u32` load & store)
+/// with clamped borders and exact N-core band split parity.
+///
+/// Separates 3×3 maximum into vertical 4-lane SWAR `max` followed by horizontal 4-lane SWAR `max`
+/// across the sliding 3-row window (`3` aligned `u32` loads -> `1` aligned `u32` store per 4 px,
+/// zero branches, zero multiplies). Matches binary `0x00`/`0xFF` dilation as well as arbitrary
+/// `0..=255` grayscale dilation bit-for-bit.
+///
+/// Writes rows `dst_y_range` into `dst_band_u32` starting at band-local row `0`. Requires
+/// `width_px` a non-zero multiple of `4`, `height >= 1`, and sufficient slice lengths; returns
+/// without writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_gray_dilate_3x3_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    r8_gray_morph_3x3_band_impl::<true>(
+        src_u32,
+        src_stride_u32,
+        width_px,
+        height,
+        dst_band_u32,
+        dst_stride_u32,
+        dst_y_range,
+    );
+}
+
+#[inline(always)]
+const fn u8x4_nz_nibble(w: u32) -> u32 {
+    const LO7: u32 = 0x7F7F_7F7F;
+    const HI1: u32 = 0x8080_8080;
+    // Bit 7 of each byte lane is 1 iff that byte is non-zero (1..=255), zero cross-lane carry.
+    let nz7 = (((w & LO7) + LO7) | w) & HI1;
+    // Gather bits (7, 15, 23, 31) into bits (28, 29, 30, 31) via disjoint-bit magic multiply.
+    nz7.wrapping_mul(0x0020_4081) >> 28
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 1-bpp bitplane packer over packed
+/// `R8` mask buffers (`8×` memory compression: `32` pixels = `8` aligned `u32` loads -> `1`
+/// aligned `u32` store) with exact N-core band split parity.
+///
+/// Each source byte is tested for non-zero (`!= 0 -> 1`, `== 0 -> 0`) and packed LSB-first into
+/// `dst_band_u32` so pixel `x` maps to bit `(x & 31)` of word `x / 32`. When `width_px` is a
+/// multiple of `4` that is not a multiple of `32`, the unused high bits of the final word per row
+/// are zero-filled.
+///
+/// Writes rows `dst_y_range` into `dst_band_u32` starting at band-local row `0`. Requires
+/// `width_px` a non-zero multiple of `4`, `height >= 1`, `src_stride_u32 >= width_px / 4`,
+/// `dst_stride_u32 >= width_px.div_ceil(32)`, and sufficient slice lengths; returns without
+/// writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_mask_to_bitplane_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > height
+    {
+        return;
+    }
+    let src_row_words = width_px / 4;
+    let dst_row_words = width_px.div_ceil(32);
+    if src_stride_u32 < src_row_words || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let last_src_row = dst_y_range.end - 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_words))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let s_off = dy * src_stride_u32;
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let srow = &src_u32[s_off..s_off + src_row_words];
+        let drow = &mut dst_band_u32[d_off..d_off + dst_row_words];
+
+        let full = src_row_words / 8;
+        for (cx, dst_slot) in drow[..full].iter_mut().enumerate() {
+            let base = cx * 8;
+            *dst_slot = u8x4_nz_nibble(srow[base])
+                | (u8x4_nz_nibble(srow[base + 1]) << 4)
+                | (u8x4_nz_nibble(srow[base + 2]) << 8)
+                | (u8x4_nz_nibble(srow[base + 3]) << 12)
+                | (u8x4_nz_nibble(srow[base + 4]) << 16)
+                | (u8x4_nz_nibble(srow[base + 5]) << 20)
+                | (u8x4_nz_nibble(srow[base + 6]) << 24)
+                | (u8x4_nz_nibble(srow[base + 7]) << 28);
+        }
+        let rem_base = full * 8;
+        if rem_base < src_row_words {
+            let mut bits = 0u32;
+            for (k, &w) in srow[rem_base..].iter().enumerate() {
+                bits |= u8x4_nz_nibble(w) << (k * 4);
+            }
+            drow[full] = bits;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11982,6 +12251,268 @@ mod tests {
         r8_adaptive_thresh_5x5_band(&src_ok, 2, 6, 2, 8, false, &mut dst, 2, 0..2);
         r8_adaptive_thresh_5x5_band(&src_ok, 1, 4, 2, 8, false, &mut dst, 1, 0..3);
         r8_adaptive_thresh_5x5_band(&src_ok[..1], 1, 4, 2, 8, false, &mut dst, 1, 0..2);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn r8_gray_morph_3x3_and_mask_to_bitplane_match_oracles_and_splits() {
+        // 1. Exhaustive 65,536-pair verification of 4-lane SWAR u8x4_min & u8x4_max across all
+        //    4 byte lanes simultaneously (including reversed/crossed high-bit lanes).
+        for a in 0u32..=255 {
+            for b in 0u32..=255 {
+                let a2 = 255 - a;
+                let b2 = b ^ 0x80;
+                let a3 = a.wrapping_mul(3) & 0xFF;
+                let b3 = b.wrapping_mul(5) & 0xFF;
+                let wa = a | (a2 << 8) | (a3 << 16) | (b << 24);
+                let wb = b | (b2 << 8) | (b3 << 16) | (a << 24);
+                let want_min = a.min(b) | (a2.min(b2) << 8) | (a3.min(b3) << 16) | (b.min(a) << 24);
+                let want_max = a.max(b) | (a2.max(b2) << 8) | (a3.max(b3) << 16) | (b.max(a) << 24);
+                assert_eq!(u8x4_min(wa, wb), want_min, "u8x4_min a={a} b={b}");
+                assert_eq!(u8x4_max(wa, wb), want_max, "u8x4_max a={a} b={b}");
+            }
+        }
+
+        // 2. Exhaustive verification of u8x4_nz_nibble across boundary byte values.
+        let vals: [u8; 7] = [0, 1, 2, 127, 128, 254, 255];
+        for &v0 in &vals {
+            for &v1 in &vals {
+                for &v2 in &vals {
+                    for &v3 in &vals {
+                        let w = u32::from_le_bytes([v0, v1, v2, v3]);
+                        let want = u32::from(v0 != 0)
+                            | (u32::from(v1 != 0) << 1)
+                            | (u32::from(v2 != 0) << 2)
+                            | (u32::from(v3 != 0) << 3);
+                        assert_eq!(u8x4_nz_nibble(w), want, "nz_nibble {w:#010x}");
+                    }
+                }
+            }
+        }
+
+        // 3. r8_gray_erode_3x3_band & r8_gray_dilate_3x3_band: grayscale oracle, tight dst, splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (4usize, 1usize, 0usize, 0usize),
+            (4, 2, 1, 2),
+            (8, 3, 2, 1),
+            (12, 7, 1, 3),
+            (28, 17, 3, 2),
+            (40, 21, 0, 2),
+        ] {
+            let rw = w / 4;
+            let s_stride = rw + s_pad;
+            let d_stride = rw + d_pad;
+            let mut src_u32 = vec![0xDEAD_BEEFu32; h * s_stride];
+            let mut src_b = vec![0u8; h * w];
+            for y in 0..h {
+                for x in 0..w {
+                    src_b[y * w + x] =
+                        ((x * 37 + y * 53 + ((x ^ y) * 17) + ((x / 3 + y / 4) & 1) * 110) & 0xFF)
+                            as u8;
+                }
+                for wx in 0..rw {
+                    let b = &src_b[y * w + wx * 4..y * w + wx * 4 + 4];
+                    src_u32[y * s_stride + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            let mut want_erode = vec![0x5555_5555u32; h * d_stride];
+            let mut want_dilate = vec![0x5555_5555u32; h * d_stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    let mut oe = [0u8; 4];
+                    let mut od = [0u8; 4];
+                    for k in 0..4 {
+                        let x = wx * 4 + k;
+                        let mut mn = 255u8;
+                        let mut mx = 0u8;
+                        for dy in -1i32..=1 {
+                            let sy = (y as i32 + dy).clamp(0, (h - 1) as i32) as usize;
+                            for dx in -1i32..=1 {
+                                let sx = (x as i32 + dx).clamp(0, (w - 1) as i32) as usize;
+                                let v = src_b[sy * w + sx];
+                                mn = mn.min(v);
+                                mx = mx.max(v);
+                            }
+                        }
+                        oe[k] = mn;
+                        od[k] = mx;
+                        assert!(mn <= src_b[y * w + x] && src_b[y * w + x] <= mx);
+                    }
+                    want_erode[y * d_stride + wx] = u32::from_le_bytes(oe);
+                    want_dilate[y * d_stride + wx] = u32::from_le_bytes(od);
+                }
+            }
+
+            let mut got_e = vec![0x5555_5555u32; h * d_stride];
+            let mut got_d = vec![0x5555_5555u32; h * d_stride];
+            r8_gray_erode_3x3_band(&src_u32, s_stride, w, h, &mut got_e, d_stride, 0..h);
+            r8_gray_dilate_3x3_band(&src_u32, s_stride, w, h, &mut got_d, d_stride, 0..h);
+            assert_eq!(got_e, want_erode, "gray erode {w}x{h}");
+            assert_eq!(got_d, want_dilate, "gray dilate {w}x{h}");
+
+            // Tight last-row destination buffer.
+            let tight_len = (h - 1) * d_stride + rw;
+            let mut tight_e = vec![0x5555_5555u32; tight_len];
+            let mut tight_d = vec![0x5555_5555u32; tight_len];
+            r8_gray_erode_3x3_band(&src_u32, s_stride, w, h, &mut tight_e, d_stride, 0..h);
+            r8_gray_dilate_3x3_band(&src_u32, s_stride, w, h, &mut tight_d, d_stride, 0..h);
+            assert_eq!(tight_e, want_erode[..tight_len], "tight erode {w}x{h}");
+            assert_eq!(tight_d, want_dilate[..tight_len], "tight dilate {w}x{h}");
+
+            if h >= 3 {
+                let s1 = (h / 3).max(1);
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let mut sp_e = vec![0x5555_5555u32; h * d_stride];
+                let mut sp_d = vec![0x5555_5555u32; h * d_stride];
+                {
+                    let (b0, rest) = sp_e.split_at_mut(s1 * d_stride);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                    r8_gray_erode_3x3_band(&src_u32, s_stride, w, h, b0, d_stride, 0..s1);
+                    r8_gray_erode_3x3_band(&src_u32, s_stride, w, h, b1, d_stride, s1..s2);
+                    if s2 < h {
+                        r8_gray_erode_3x3_band(&src_u32, s_stride, w, h, b2, d_stride, s2..h);
+                    }
+                }
+                {
+                    let (b0, rest) = sp_d.split_at_mut(s1 * d_stride);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                    r8_gray_dilate_3x3_band(&src_u32, s_stride, w, h, b0, d_stride, 0..s1);
+                    r8_gray_dilate_3x3_band(&src_u32, s_stride, w, h, b1, d_stride, s1..s2);
+                    if s2 < h {
+                        r8_gray_dilate_3x3_band(&src_u32, s_stride, w, h, b2, d_stride, s2..h);
+                    }
+                }
+                assert_eq!(sp_e, want_erode, "erode 3-way split {w}x{h}");
+                assert_eq!(sp_d, want_dilate, "dilate 3-way split {w}x{h}");
+            }
+        }
+
+        // 4. Binary opening (erode -> dilate) matches mcu binary morph & removes 1-px noise specks.
+        let (mw, mh) = (32usize, 16usize);
+        let mstride = mw / 4;
+        let mut mask_b = vec![0u8; mw * mh];
+        for y in 4..12 {
+            for x in 8..16 {
+                mask_b[y * mw + x] = 0xFF;
+            }
+        }
+        // Isolated 1-px noise specks outside the block.
+        mask_b[2 * mw + 2] = 0xFF;
+        mask_b[13 * mw + 27] = 0xFF;
+        let mut mask_u32 = vec![0u32; mh * mstride];
+        for y in 0..mh {
+            for wx in 0..mstride {
+                let b = &mask_b[y * mw + wx * 4..y * mw + wx * 4 + 4];
+                mask_u32[y * mstride + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        }
+        let mut g_eroded = vec![0u32; mh * mstride];
+        let mut g_opened = vec![0u32; mh * mstride];
+        let mut b_eroded = vec![0u32; mh * mstride];
+        let mut b_opened = vec![0u32; mh * mstride];
+        r8_gray_erode_3x3_band(&mask_u32, mstride, mw, mh, &mut g_eroded, mstride, 0..mh);
+        r8_gray_dilate_3x3_band(&g_eroded, mstride, mw, mh, &mut g_opened, mstride, 0..mh);
+        crate::mcu::r8_erode_3x3_band(&mask_u32, mstride, &mut b_eroded, mstride, mw, mh, 0..mh);
+        crate::mcu::r8_dilate_3x3_band(&b_eroded, mstride, &mut b_opened, mstride, mw, mh, 0..mh);
+        assert_eq!(g_eroded, b_eroded);
+        assert_eq!(g_opened, b_opened);
+        // Specks gone, interior block preserved.
+        let opened_px =
+            |x: usize, y: usize| (g_opened[y * mstride + x / 4] >> ((x & 3) * 8)) & 0xFF;
+        assert_eq!(opened_px(2, 2), 0x00);
+        assert_eq!(opened_px(27, 13), 0x00);
+        assert_eq!(opened_px(10, 8), 0xFF);
+
+        // 5. r8_mask_to_bitplane_band: oracle across full 32-px & partial-tail widths, padded
+        //    strides, arbitrary non-zero bytes, tight last-row dst, and 3-way splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (4usize, 1usize, 0usize, 0usize),
+            (8, 2, 1, 1),
+            (12, 3, 2, 0),
+            (28, 5, 1, 2),
+            (32, 6, 0, 1),
+            (36, 7, 3, 2),
+            (64, 9, 2, 1),
+            (100, 11, 1, 2),
+        ] {
+            let s_rw = w / 4;
+            let d_rw = w.div_ceil(32);
+            let s_stride = s_rw + s_pad;
+            let d_stride = d_rw + d_pad;
+            let mut src_u32 = vec![0xFFFF_FFFFu32; h * s_stride];
+            let mut src_b = vec![0u8; h * w];
+            for y in 0..h {
+                for x in 0..w {
+                    // Mix of 0 and varied non-zero values (1, 2, 127, 128, 254, 255).
+                    let hval = (x * 13 + y * 29 + (x ^ y) * 7) % 11;
+                    src_b[y * w + x] = match hval {
+                        0..=4 => 0,
+                        5 => 1,
+                        6 => 2,
+                        7 => 127,
+                        8 => 128,
+                        9 => 254,
+                        _ => 255,
+                    };
+                }
+                for wx in 0..s_rw {
+                    let b = &src_b[y * w + wx * 4..y * w + wx * 4 + 4];
+                    src_u32[y * s_stride + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            let mut want = vec![0x7777_7777u32; h * d_stride];
+            for y in 0..h {
+                for dw in 0..d_rw {
+                    let mut word = 0u32;
+                    for bit in 0..32 {
+                        let x = dw * 32 + bit;
+                        if x < w && src_b[y * w + x] != 0 {
+                            word |= 1u32 << bit;
+                        }
+                    }
+                    want[y * d_stride + dw] = word;
+                }
+            }
+
+            let mut got = vec![0x7777_7777u32; h * d_stride];
+            r8_mask_to_bitplane_band(&src_u32, s_stride, w, h, &mut got, d_stride, 0..h);
+            assert_eq!(got, want, "bitplane {w}x{h}");
+
+            // Tight last-row destination buffer.
+            let tight_len = (h - 1) * d_stride + d_rw;
+            let mut tight = vec![0x7777_7777u32; tight_len];
+            r8_mask_to_bitplane_band(&src_u32, s_stride, w, h, &mut tight, d_stride, 0..h);
+            assert_eq!(tight, want[..tight_len], "tight bitplane {w}x{h}");
+
+            if h >= 3 {
+                let s1 = (h / 3).max(1);
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let mut sp = vec![0x7777_7777u32; h * d_stride];
+                let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                r8_mask_to_bitplane_band(&src_u32, s_stride, w, h, b0, d_stride, 0..s1);
+                r8_mask_to_bitplane_band(&src_u32, s_stride, w, h, b1, d_stride, s1..s2);
+                if s2 < h {
+                    r8_mask_to_bitplane_band(&src_u32, s_stride, w, h, b2, d_stride, s2..h);
+                }
+                assert_eq!(sp, want, "bitplane 3-way split {w}x{h}");
+            }
+        }
+
+        // 6. Invalid inputs leave destination untouched.
+        let sentinel = [0xA5A5_A5A5u32; 8];
+        let mut dst = sentinel;
+        let src_ok = [0u32; 16];
+        r8_gray_erode_3x3_band(&src_ok, 1, 0, 2, &mut dst, 1, 0..2);
+        r8_gray_erode_3x3_band(&src_ok, 2, 6, 2, &mut dst, 2, 0..2);
+        r8_gray_dilate_3x3_band(&src_ok, 1, 4, 2, &mut dst, 1, 0..3);
+        r8_gray_dilate_3x3_band(&src_ok[..1], 1, 4, 2, &mut dst, 1, 0..2);
+        r8_mask_to_bitplane_band(&src_ok, 1, 0, 2, &mut dst, 1, 0..2);
+        r8_mask_to_bitplane_band(&src_ok, 2, 6, 2, &mut dst, 1, 0..2);
+        r8_mask_to_bitplane_band(&src_ok, 8, 32, 2, &mut dst, 0, 0..2);
+        r8_mask_to_bitplane_band(&src_ok[..7], 8, 32, 2, &mut dst, 1, 0..2);
         assert_eq!(dst, sentinel);
     }
 }
