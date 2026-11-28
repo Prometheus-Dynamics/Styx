@@ -19595,6 +19595,358 @@ pub fn rgb565_draw_rounded_rect_outline_u32(
     written
 }
 
+#[inline(always)]
+fn scale_u32_rounded_exact(value: u32, max_out: usize, scale_max: u32) -> usize {
+    if scale_max == 0 || value == 0 || max_out == 0 {
+        return 0;
+    }
+    if value >= scale_max {
+        return max_out;
+    }
+    let out_u32 = if max_out > u32::MAX as usize {
+        u32::MAX
+    } else {
+        max_out as u32
+    };
+    let (q, r) = mul_div_rem_u32_exact(value, out_u32, scale_max);
+    let half_up = scale_max - (scale_max >> 1);
+    let rounded = (q as usize) + if r >= half_up { 1 } else { 0 };
+    if rounded > max_out { max_out } else { rounded }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 8x6 spatial calibration coverage grid HUD
+/// overlay over viewport `(vx, vy, vw, vh)`, returning total pixel draws.
+///
+/// Partitions `(vx..vx+vw, vy..vy+vh)` into 48 strictly disjoint tiles (`col in 0..8`,
+/// `row in 0..6`, bit `row * 8 + col` in `coverage_mask_48`, unpacked via pure 32-bit halves to
+/// avoid `__lshrdi3`/`__ashldi3` on 32-bit targets). Alpha5-tints covered cells with
+/// `(covered_color, covered_alpha5)` and overrides the optional `active_cell` (`0..48`) with
+/// `(active_color, active_alpha5)` (zero double-blending; uncovered non-active cells are never
+/// touched), then renders a crisp 1-px outer border and interior 8x6 grid lines in `grid_color`.
+/// Cleanly clips to `(dst_width_px, dst_height)` and returns `0` without writing on empty,
+/// out-of-bounds, or truncated buffers (zero floats, zero 64-bit helpers, zero `core::fmt`, zero
+/// `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_calib_grid_8x6_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    vx: usize,
+    vy: usize,
+    vw: usize,
+    vh: usize,
+    coverage_mask_48: u64,
+    active_cell: Option<u8>,
+    covered_color: u16,
+    covered_alpha5: u8,
+    active_color: u16,
+    active_alpha5: u8,
+    grid_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || vw == 0
+        || vh == 0
+        || vx >= dst_width_px
+        || vy >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - vx;
+    let avail_h = dst_height - vy;
+    let cw = if vw < avail_w { vw } else { avail_w };
+    let ch = if vh < avail_h { vh } else { avail_h };
+    let Some(last_px) = (vy + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(vx + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut cx = [0usize; 9];
+    let mut c = 0usize;
+    while c <= 8 {
+        cx[c] = vx + ((c * vw) >> 3);
+        c += 1;
+    }
+    let mut ry = [0usize; 7];
+    let mut r = 0usize;
+    while r <= 6 {
+        ry[r] = vy + (r * vh) / 6;
+        r += 1;
+    }
+
+    // Unpack 48-bit mask into two 32-bit halves so per-cell shifts stay strictly 32-bit.
+    let mask_lo = coverage_mask_48 as u32;
+    let mask_hi = (coverage_mask_48 >> 32) as u32;
+    let active_u32 = match active_cell {
+        Some(idx) if idx < 48 => idx as u32,
+        _ => 255u32,
+    };
+
+    let mut written = 0usize;
+
+    // 1. Alpha5-tint covered cells and optional active cell (zero writes on uncovered cells).
+    let mut row = 0usize;
+    while row < 6 {
+        let cell_y = ry[row];
+        let cell_h = ry[row + 1] - cell_y;
+        if cell_h != 0 && cell_y < dst_height {
+            let row_bits = if row < 4 {
+                (mask_lo >> (row << 3)) & 0xFF
+            } else {
+                (mask_hi >> ((row - 4) << 3)) & 0xFF
+            };
+            let row_base = (row << 3) as u32;
+            let mut col = 0usize;
+            while col < 8 {
+                let cell_x = cx[col];
+                let cell_w = cx[col + 1] - cell_x;
+                if cell_w != 0 && cell_x < dst_width_px {
+                    let cell_idx = row_base + (col as u32);
+                    if cell_idx == active_u32 {
+                        if active_alpha5 != 0 {
+                            written += rgb565_tint_rect_u32(
+                                dst_u32,
+                                dst_stride_px,
+                                dst_width_px,
+                                dst_height,
+                                cell_x,
+                                cell_y,
+                                cell_w,
+                                cell_h,
+                                active_color,
+                                active_alpha5,
+                            );
+                        }
+                    } else if (row_bits & (1u32 << col)) != 0 && covered_alpha5 != 0 {
+                        written += rgb565_tint_rect_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            dst_width_px,
+                            dst_height,
+                            cell_x,
+                            cell_y,
+                            cell_w,
+                            cell_h,
+                            covered_color,
+                            covered_alpha5,
+                        );
+                    }
+                }
+                col += 1;
+            }
+        }
+        row += 1;
+    }
+
+    // 2. Crisp 1-px outer border + interior 8x6 grid lines.
+    written += rgb565_draw_rect_outline_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        vx,
+        vy,
+        vw,
+        vh,
+        1,
+        grid_color,
+    );
+
+    if vw > 2 && vh > 2 {
+        let inner_x = vx + 1;
+        let inner_w = vw - 2;
+        let inner_y = vy + 1;
+        let inner_h = vh - 2;
+        let y_last = vy + vh - 1;
+        let x_last = vx + vw - 1;
+
+        let mut hr = 1usize;
+        while hr < 6 {
+            let ly = ry[hr];
+            if ly > vy && ly < y_last && ly > ry[hr - 1] && ly < dst_height {
+                written += fill_rect_u32_sh0(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    inner_x,
+                    ly,
+                    inner_w,
+                    1,
+                    grid_color,
+                );
+            }
+            hr += 1;
+        }
+
+        let mut vc = 1usize;
+        while vc < 8 {
+            let lx = cx[vc];
+            if lx > vx && lx < x_last && lx > cx[vc - 1] && lx < dst_width_px {
+                written += fill_rect_u32_sh0(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    lx,
+                    inner_y,
+                    1,
+                    inner_h,
+                    grid_color,
+                );
+            }
+            vc += 1;
+        }
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) horizontal telemetry progress bar widget
+/// rendered into `(x, y, rect_w, rect_h)`, returning total pixel draws.
+///
+/// Draws a crisp 1-px outer border (`border_color`), partitions the interior track
+/// `(x + 1, y + 1, rect_w - 2, rect_h - 2)` into strictly disjoint filled (`fill_color`) and
+/// unfilled (`track_color`) 4x-unrolled `sw` spans using exact pure-32-bit rounded width scaling
+/// (`mul_div_rem_u32_exact`, overflow-safe for all `value` / `scale_max` up to `u32::MAX` with
+/// zero 64-bit division), and draws an optional 1-px vertical `warn_mark` threshold tick
+/// (`warn_color`) cleanly on top. Cleanly clips to `(dst_width_px, dst_height)` and returns `0`
+/// without writing on empty, out-of-bounds, or truncated buffers (zero floats, zero 64-bit
+/// helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_progress_bar_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    value: u32,
+    scale_max: u32,
+    warn_mark: Option<u32>,
+    track_color: u16,
+    fill_color: u16,
+    warn_color: u16,
+    border_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut written = rgb565_draw_rect_outline_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        1,
+        border_color,
+    );
+
+    if rect_w <= 2 || rect_h <= 2 {
+        return written;
+    }
+
+    let inner_x = x + 1;
+    let inner_y = y + 1;
+    if inner_x >= dst_width_px || inner_y >= dst_height {
+        return written;
+    }
+    let inner_w = rect_w - 2;
+    let inner_h = rect_h - 2;
+
+    let fill_w = scale_u32_rounded_exact(value, inner_w, scale_max);
+    if fill_w != 0 {
+        written += fill_rect_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            inner_x,
+            inner_y,
+            fill_w,
+            inner_h,
+            fill_color,
+        );
+    }
+    if fill_w < inner_w {
+        let track_x = inner_x + fill_w;
+        if track_x < dst_width_px {
+            written += fill_rect_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                track_x,
+                inner_y,
+                inner_w - fill_w,
+                inner_h,
+                track_color,
+            );
+        }
+    }
+
+    if let Some(wm) = warn_mark.filter(|_| scale_max != 0) {
+        let mark_off = scale_u32_rounded_exact(wm, inner_w - 1, scale_max);
+        let mark_x = inner_x + mark_off;
+        if mark_x < dst_width_px {
+            written += fill_rect_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                mark_x,
+                inner_y,
+                1,
+                inner_h,
+                warn_color,
+            );
+        }
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34811,6 +35163,300 @@ mod tests {
         );
         assert_eq!(
             rgb565_draw_rounded_rect_outline_u32(&mut trunc, 8, 8, 2, 8, 0, 4, 2, 1, border_c),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_calib_grid_8x6_and_progress_bar_u32_match_oracles_and_edges() {
+        let get_px = |buf: &[u32], idx: usize| -> u16 {
+            let w = buf[idx >> 1];
+            if (idx & 1) == 0 {
+                (w & 0xFFFF) as u16
+            } else {
+                (w >> 16) as u16
+            }
+        };
+        let set_px = |buf: &mut [u32], idx: usize, val: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (val as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((val as u32) << 16);
+            }
+        };
+        let blend_scalar = |src: u16, dst: u16, alpha5: u8| -> u16 {
+            let a = if alpha5 >= 32 { 32u32 } else { alpha5 as u32 };
+            let inv = 32 - a;
+            let sr = ((src >> 11) & 0x1F) as u32;
+            let sg = ((src >> 5) & 0x3F) as u32;
+            let sb = (src & 0x1F) as u32;
+            let dr = ((dst >> 11) & 0x1F) as u32;
+            let dg = ((dst >> 5) & 0x3F) as u32;
+            let db = (dst & 0x1F) as u32;
+            let rr = (sr * a + dr * inv + 16) >> 5;
+            let rg = (sg * a + dg * inv + 16) >> 5;
+            let rb = (sb * a + db * inv + 16) >> 5;
+            ((rr << 11) | (rg << 5) | rb) as u16
+        };
+
+        let mut seed = 0x5959_A5A5u32;
+        let mut next_u16 = || -> u16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as u16
+        };
+
+        let cov_c: u16 = 0x07E0;
+        let act_c: u16 = 0xFFE0;
+        let grid_c: u16 = 0xFFFF;
+        let track_c: u16 = 0x2104;
+        let fill_c: u16 = 0x07E0;
+        let warn_c: u16 = 0xF800;
+        let border_c: u16 = 0xFFFF;
+
+        for &(dw, dh, stride) in &[(52usize, 38usize, 52usize), (51, 37, 53)] {
+            let words = (stride * dh).div_ceil(2) + 2;
+            let mut base = vec![0u32; words];
+            for slot in &mut base {
+                *slot = (next_u16() as u32) | ((next_u16() as u32) << 16);
+            }
+
+            // 1. rgb565_draw_calib_grid_8x6_u32: exact scalar parity, zero blend on uncovered
+            //    cells, high/low 48-bit mask halves, active override, non-divisible & clipped sizes.
+            type GridCfg = (usize, usize, usize, usize, u64, Option<u8>, u8, u8);
+            let grid_cfgs: &[GridCfg] = &[
+                (2, 2, 40, 30, 0u64, None, 12, 20), // empty mask -> zero cell blends
+                (3, 2, 45, 31, 0x0000_AA55_AA55_AA55u64, Some(19), 12, 20), // checker + active
+                (2, 3, 40, 30, 0x0000_8000_0000_0001u64, Some(47), 16, 24), // bit 0 & bit 47
+                (2, 2, 40, 30, 0x0000_FFFF_FFFF_FFFFu64, Some(99), 32, 20), // full + OOB active
+                (4, 4, 5, 4, 0x0000_FFFF_FFFF_FFFFu64, Some(0), 12, 20), // tiny viewport
+                (
+                    dw - 14,
+                    dh - 11,
+                    32,
+                    24,
+                    0x0000_5A5A_A5A5_5A5Au64,
+                    Some(9),
+                    10,
+                    18,
+                ), // clipped
+            ];
+
+            for &(vx, vy, vw, vh, mask48, active, cov_a, act_a) in grid_cfgs {
+                let mut got = base.clone();
+                rgb565_draw_calib_grid_8x6_u32(
+                    &mut got, stride, dw, dh, vx, vy, vw, vh, mask48, active, cov_c, cov_a, act_c,
+                    act_a, grid_c,
+                );
+
+                // Scalar oracle.
+                let mut want = base.clone();
+                let cx: [usize; 9] = core::array::from_fn(|c| vx + (c * vw) / 8);
+                let ry: [usize; 7] = core::array::from_fn(|r| vy + (r * vh) / 6);
+
+                for row in 0..6usize {
+                    for col in 0..8usize {
+                        let idx = (row * 8 + col) as u8;
+                        let covered = ((mask48 >> idx) & 1) != 0;
+                        let is_act = active == Some(idx);
+                        let (color, alpha) = if is_act {
+                            (act_c, act_a)
+                        } else if covered {
+                            (cov_c, cov_a)
+                        } else {
+                            (0, 0)
+                        };
+                        if alpha == 0 {
+                            continue;
+                        }
+                        for py in ry[row]..ry[row + 1] {
+                            if py >= dh {
+                                break;
+                            }
+                            for px in cx[col]..cx[col + 1] {
+                                if px >= dw {
+                                    break;
+                                }
+                                let p_idx = py * stride + px;
+                                let bg_p = get_px(&want, p_idx);
+                                set_px(&mut want, p_idx, blend_scalar(color, bg_p, alpha));
+                            }
+                        }
+                    }
+                }
+                // Grid lines (outer border + interior lines).
+                for py in vy..(vy + vh) {
+                    if py >= dh {
+                        break;
+                    }
+                    let on_h = py == vy || py == vy + vh - 1 || (1..6).any(|r| ry[r] == py);
+                    for px in vx..(vx + vw) {
+                        if px >= dw {
+                            break;
+                        }
+                        let on_v = px == vx || px == vx + vw - 1 || (1..8).any(|c| cx[c] == px);
+                        if on_h || on_v {
+                            set_px(&mut want, py * stride + px, grid_c);
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    got, want,
+                    "calib grid parity ({vx},{vy}) {vw}x{vh} mask={mask48:#x} act={active:?} s={stride}"
+                );
+            }
+
+            // 2. rgb565_draw_progress_bar_u32: exact u128 oracle across empty/partial/full/
+            //    overflow/zero-scale/u32::MAX, warn_mark, degenerate sizes, odd x/w/stride & clip.
+            type BarCfg = (usize, usize, usize, usize, u32, u32, Option<u32>);
+            let bar_cfgs: &[BarCfg] = &[
+                (2, 2, 40, 10, 0, 1000, None),
+                (3, 3, 41, 9, 250, 1000, Some(800)),
+                (2, 4, 36, 8, 750, 1000, Some(500)),
+                (3, 5, 35, 7, 1000, 1000, Some(1000)),
+                (2, 6, 30, 8, 5000, 1000, Some(0)), // value > scale_max
+                (2, 6, 30, 8, 500, 0, Some(200)),   // scale_max == 0
+                (3, 4, 39, 9, u32::MAX / 2, u32::MAX, Some(u32::MAX)), // u32::MAX 50%
+                (3, 4, 39, 9, u32::MAX - 1, u32::MAX, Some(u32::MAX / 4)),
+                (
+                    3,
+                    4,
+                    39,
+                    9,
+                    1_000_000_000,
+                    3_000_000_000,
+                    Some(2_500_000_000),
+                ),
+                (4, 4, 1, 1, 50, 100, Some(50)),  // 1x1 degenerate
+                (4, 4, 2, 2, 50, 100, Some(50)),  // 2x2 border-only
+                (4, 4, 2, 8, 50, 100, Some(50)),  // narrow border-only
+                (4, 4, 10, 2, 50, 100, Some(50)), // flat border-only
+                (dw - 10, dh - 4, 24, 10, 600, 1000, Some(400)), // clipped right & bottom
+            ];
+
+            for &(bx, by, bw, bh, val, smax, wmark) in bar_cfgs {
+                let mut got = base.clone();
+                rgb565_draw_progress_bar_u32(
+                    &mut got, stride, dw, dh, bx, by, bw, bh, val, smax, wmark, track_c, fill_c,
+                    warn_c, border_c,
+                );
+
+                // Exact u128 oracle.
+                let mut want = base.clone();
+                for dy in 0..bh {
+                    let py = by + dy;
+                    if py >= dh {
+                        break;
+                    }
+                    for dx in 0..bw {
+                        let px = bx + dx;
+                        if px >= dw {
+                            break;
+                        }
+                        if dx == 0 || dx + 1 == bw || dy == 0 || dy + 1 == bh {
+                            set_px(&mut want, py * stride + px, border_c);
+                        }
+                    }
+                }
+                if bw > 2 && bh > 2 {
+                    let iw = bw - 2;
+                    let ih = bh - 2;
+                    let fill_w = if smax == 0 || val == 0 {
+                        0usize
+                    } else if val >= smax {
+                        iw
+                    } else {
+                        let num = (val as u128) * (iw as u128) + ((smax as u128) >> 1);
+                        let f = (num / (smax as u128)) as usize;
+                        if f > iw { iw } else { f }
+                    };
+                    let warn_off = if smax != 0 {
+                        wmark.map(|wm| {
+                            if wm == 0 {
+                                0usize
+                            } else if wm >= smax {
+                                iw - 1
+                            } else {
+                                let num = (wm as u128) * ((iw - 1) as u128) + ((smax as u128) >> 1);
+                                let m = (num / (smax as u128)) as usize;
+                                if m >= iw { iw - 1 } else { m }
+                            }
+                        })
+                    } else {
+                        None
+                    };
+                    for dy in 0..ih {
+                        let py = by + 1 + dy;
+                        if py >= dh {
+                            break;
+                        }
+                        for dx in 0..iw {
+                            let px = bx + 1 + dx;
+                            if px >= dw {
+                                break;
+                            }
+                            let col = if warn_off == Some(dx) {
+                                warn_c
+                            } else if dx < fill_w {
+                                fill_c
+                            } else {
+                                track_c
+                            };
+                            set_px(&mut want, py * stride + px, col);
+                        }
+                    }
+                }
+
+                assert_eq!(
+                    got, want,
+                    "progress bar parity ({bx},{by}) {bw}x{bh} {val}/{smax} wm={wmark:?} s={stride}"
+                );
+            }
+        }
+
+        // 3. Invalid / truncated buffers return 0 and leave destination untouched.
+        let sentinel = [0x5959_BEEFu32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_draw_calib_grid_8x6_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                4,
+                0,
+                0,
+                16,
+                4,
+                0xFFFF,
+                Some(0),
+                cov_c,
+                12,
+                act_c,
+                20,
+                grid_c,
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_progress_bar_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                4,
+                0,
+                0,
+                16,
+                4,
+                50,
+                100,
+                Some(80),
+                track_c,
+                fill_c,
+                warn_c,
+                border_c,
+            ),
             0
         );
         assert_eq!(trunc, sentinel);
