@@ -8200,6 +8200,225 @@ pub fn bitplane_to_r8_mask_band(
     }
 }
 
+#[inline(always)]
+const fn thresh5x5_bit(c: u32, sum: u32, offset_i32: i32) -> u32 {
+    // Exact (sum + 12) / 25 == ((sum + 12) * 5243) >> 17 for all sum in 0..=6375.
+    let mean = ((sum + 12) * 5243) >> 17;
+    ((c as i32) + offset_i32 > (mean as i32)) as u32
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+const fn pack_thresh5x5_nibble(
+    center_word: u32,
+    p2: u32,
+    p1: u32,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    n0: u32,
+    n1: u32,
+    offset_i32: i32,
+) -> u32 {
+    let mid012 = v0 + v1 + v2;
+    let mid123 = v1 + v2 + v3;
+    let b0 = thresh5x5_bit(center_word & 0xFF, p2 + p1 + mid012, offset_i32);
+    let b1 = thresh5x5_bit((center_word >> 8) & 0xFF, p1 + mid012 + v3, offset_i32);
+    let b2 = thresh5x5_bit((center_word >> 16) & 0xFF, mid012 + v3 + n0, offset_i32);
+    let b3 = thresh5x5_bit(center_word >> 24, mid123 + n0 + n1, offset_i32);
+    b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)
+}
+
+/// Pure `#![no_std]` single-pass fused aligned-`u32` (`sb = 0`, `sh = 0`) 5×5 local-mean adaptive
+/// threshold directly into a 1-bpp LSB-first bitplane (`32` pixels -> `1` aligned `u32` store,
+/// eliminating any intermediate `R8` mask buffer) with clamped borders and exact N-core band split
+/// parity.
+///
+/// Uses the exact division-free 17-bit reciprocal `((sum + 12) * 5243) >> 17 == (sum + 12) / 25`
+/// over all `0..=6375`. Output bit `(x & 31)` of word `x / 32` is:
+/// - `invert == false`: `1` iff `src(x, y) > local_mean(x, y) - offset`, else `0`.
+/// - `invert == true`:  `1` iff `src(x, y) <= local_mean(x, y) - offset`, else `0`.
+///
+/// Matches `r8_mask_to_bitplane_band(r8_adaptive_thresh_5x5_band(...))` bit-for-bit across all
+/// multiple-of-4 widths (zero-filling unused upper tail bits on non-multiples of 32).
+///
+/// Writes rows `dst_y_range` into `dst_band_u32` starting at band-local row `0`. Requires
+/// `width_px` a non-zero multiple of `4`, `height >= 1`, `src_stride_u32 >= width_px / 4`,
+/// `dst_stride_u32 >= width_px.div_ceil(32)`, and sufficient slice lengths; returns without
+/// writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_adaptive_thresh_5x5_to_bitplane_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    offset: i16,
+    invert: bool,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > height
+    {
+        return;
+    }
+    let src_row_words = width_px / 4;
+    let dst_row_words = width_px.div_ceil(32);
+    if src_stride_u32 < src_row_words || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let max_y = height - 1;
+    let last_src_row = (dst_y_range.end + 1).min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_words))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    let offset_i32 = offset as i32;
+    let inv_mask = if invert { 0xFFFF_FFFFu32 } else { 0u32 };
+    let last_bit = (width_px - 1) & 31;
+    let tail_mask = u32::MAX >> (31 - last_bit);
+
+    for dy in dst_y_range {
+        let y0 = dy.saturating_sub(2);
+        let y1 = dy.saturating_sub(1);
+        let y3 = (dy + 1).min(max_y);
+        let y4 = (dy + 2).min(max_y);
+        let r0 = &src_u32[y0 * src_stride_u32..y0 * src_stride_u32 + src_row_words];
+        let r1 = &src_u32[y1 * src_stride_u32..y1 * src_stride_u32 + src_row_words];
+        let r2 = &src_u32[dy * src_stride_u32..dy * src_stride_u32 + src_row_words];
+        let r3 = &src_u32[y3 * src_stride_u32..y3 * src_stride_u32 + src_row_words];
+        let r4 = &src_u32[y4 * src_stride_u32..y4 * src_stride_u32 + src_row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_band_u32[d_off..d_off + dst_row_words];
+
+        let mut m_cur = r2[0];
+        let (mut v0, mut v1, mut v2, mut v3) = vcol5_sum_u32(r0[0], r1[0], m_cur, r3[0], r4[0]);
+        let mut p2 = v0;
+        let mut p1 = v0;
+        let mut acc_bits = 0u32;
+
+        let mut wx = 0usize;
+        while wx + 1 < src_row_words {
+            let m_next = r2[wx + 1];
+            let (n0, n1, n2, n3) =
+                vcol5_sum_u32(r0[wx + 1], r1[wx + 1], m_next, r3[wx + 1], r4[wx + 1]);
+            let nib = pack_thresh5x5_nibble(m_cur, p2, p1, v0, v1, v2, v3, n0, n1, offset_i32);
+            let shift = (wx & 7) * 4;
+            acc_bits |= nib << shift;
+            if shift == 28 {
+                drow[wx >> 3] = acc_bits ^ inv_mask;
+                acc_bits = 0;
+            }
+            m_cur = m_next;
+            p2 = v2;
+            p1 = v3;
+            v0 = n0;
+            v1 = n1;
+            v2 = n2;
+            v3 = n3;
+            wx += 1;
+        }
+        let last_nib = pack_thresh5x5_nibble(m_cur, p2, p1, v0, v1, v2, v3, v3, v3, offset_i32);
+        acc_bits |= last_nib << ((wx & 7) * 4);
+        drow[wx >> 3] = (acc_bits ^ inv_mask) & tail_mask;
+    }
+}
+
+#[inline(always)]
+const fn popcount_bytes_u32(w: u32) -> u32 {
+    let x = w - ((w >> 1) & 0x5555_5555);
+    let x = (x & 0x3333_3333) + ((x >> 2) & 0x3333_3333);
+    (x + (x >> 4)) & 0x0F0F_0F0F
+}
+
+#[inline(always)]
+const fn sum_u8x4_lanes(acc: u32) -> u32 {
+    let pairs = (acc & 0x00FF_00FF) + ((acc >> 8) & 0x00FF_00FF);
+    (pairs & 0xFFFF) + (pairs >> 16)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR foreground bit counter over a 1-bpp
+/// LSB-first bitplane across rows `y_range`, with exact associative N-core band split parity.
+///
+/// Accumulates parallel byte-lane popcounts across up to 31 words (`992` pixels) before each
+/// branchless horizontal fold (zero `__popcountsi2` helper calls on RV32IMC, zero multiplies,
+/// zero floats, zero `core::fmt`). Masks unused upper tail bits on partial trailing words so
+/// non-multiple-of-32 widths never count dirty padding bits.
+///
+/// Returns `0` on invalid inputs (`width_px == 0`, `height == 0`, empty/out-of-bounds `y_range`,
+/// insufficient stride or slice length).
+pub fn bitplane_popcount_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+) -> u32 {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return 0;
+    }
+    let row_words = width_px.div_ceil(32);
+    if src_stride_u32 < row_words {
+        return 0;
+    }
+    let last_src_row = y_range.end - 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return 0;
+    };
+    if src_u32.len() < req_src {
+        return 0;
+    }
+
+    let full_words = row_words - 1;
+    let last_bit = (width_px - 1) & 31;
+    let tail_mask = u32::MAX >> (31 - last_bit);
+    let mut total = 0u32;
+
+    for dy in y_range {
+        let s_off = dy * src_stride_u32;
+        let srow = &src_u32[s_off..s_off + row_words];
+        let mut i = 0usize;
+        while i + 31 <= full_words {
+            let mut chunk_acc = 0u32;
+            for &w in &srow[i..i + 31] {
+                chunk_acc += popcount_bytes_u32(w);
+            }
+            total += sum_u8x4_lanes(chunk_acc);
+            i += 31;
+        }
+        let mut acc = 0u32;
+        for &w in &srow[i..full_words] {
+            acc += popcount_bytes_u32(w);
+        }
+        acc += popcount_bytes_u32(srow[full_words] & tail_mask);
+        total += sum_u8x4_lanes(acc);
+    }
+
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13020,5 +13239,243 @@ mod tests {
         bitplane_to_r8_mask_band(&src_ok, 0, 32, 2, &mut dst, 8, 0..2);
         bitplane_to_r8_mask_band(&src_ok, 1, 32, 2, &mut dst[..7], 8, 0..1);
         assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn fused_adaptive_thresh_5x5_to_bitplane_and_popcount_match_oracles_and_splits() {
+        // 1. r8_adaptive_thresh_5x5_to_bitplane_band == r8_mask_to_bitplane_band(
+        //    r8_adaptive_thresh_5x5_band(...)) bit-for-bit across widths (4..100), heights (1..17),
+        //    padded strides, tight dst, offsets, invert=false/true, and 3-way splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (4usize, 1usize, 0usize, 0usize),
+            (4, 2, 1, 1),
+            (8, 3, 2, 0),
+            (12, 5, 1, 2),
+            (28, 7, 2, 1),
+            (32, 6, 0, 2),
+            (36, 9, 1, 1),
+            (64, 11, 2, 2),
+            (100, 17, 1, 3),
+        ] {
+            let s_rw = w / 4;
+            let d_rw = w.div_ceil(32);
+            let s_stride = s_rw + s_pad;
+            let d_stride = d_rw + d_pad;
+            let last_bit = (w - 1) & 31;
+            let tail_mask = u32::MAX >> (31 - last_bit);
+
+            let mut src_u32 = vec![0xCAFE_BABEu32; h * s_stride];
+            for y in 0..h {
+                for wx in 0..s_rw {
+                    let mut p = [0u8; 4];
+                    for (k, slot) in p.iter_mut().enumerate() {
+                        let x = wx * 4 + k;
+                        *slot = ((x * 23 + y * 37 + ((x ^ y) * 13) + ((x / 5 + y / 3) & 1) * 95)
+                            & 0xFF) as u8;
+                    }
+                    src_u32[y * s_stride + wx] = u32::from_le_bytes(p);
+                }
+            }
+
+            let mut r8_tmp = vec![0u32; h * s_rw];
+            for &offset in &[i16::MIN, -256i16, -15, 0, 7, 256, i16::MAX] {
+                for invert in [false, true] {
+                    r8_adaptive_thresh_5x5_band(
+                        &src_u32,
+                        s_stride,
+                        w,
+                        h,
+                        offset,
+                        invert,
+                        &mut r8_tmp,
+                        s_rw,
+                        0..h,
+                    );
+                    let mut want = vec![0x7777_7777u32; h * d_stride];
+                    r8_mask_to_bitplane_band(&r8_tmp, s_rw, w, h, &mut want, d_stride, 0..h);
+
+                    let mut got = vec![0x7777_7777u32; h * d_stride];
+                    r8_adaptive_thresh_5x5_to_bitplane_band(
+                        &src_u32,
+                        s_stride,
+                        w,
+                        h,
+                        offset,
+                        invert,
+                        &mut got,
+                        d_stride,
+                        0..h,
+                    );
+                    assert_eq!(
+                        got, want,
+                        "fused thresh->bp {w}x{h} off={offset} inv={invert}"
+                    );
+                    // Verify upper unused bits on final word per row are strictly 0 even when invert=true.
+                    for y in 0..h {
+                        assert_eq!(got[y * d_stride + d_rw - 1] & !tail_mask, 0);
+                    }
+
+                    // Tight last-row destination buffer.
+                    let tight_len = (h - 1) * d_stride + d_rw;
+                    let mut tight = vec![0x7777_7777u32; tight_len];
+                    r8_adaptive_thresh_5x5_to_bitplane_band(
+                        &src_u32,
+                        s_stride,
+                        w,
+                        h,
+                        offset,
+                        invert,
+                        &mut tight,
+                        d_stride,
+                        0..h,
+                    );
+                    assert_eq!(
+                        tight,
+                        want[..tight_len],
+                        "tight fused {w}x{h} off={offset} inv={invert}"
+                    );
+
+                    if h >= 3 {
+                        let s1 = (h / 3).max(1);
+                        let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                        let mut sp = vec![0x7777_7777u32; h * d_stride];
+                        let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                        let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                        r8_adaptive_thresh_5x5_to_bitplane_band(
+                            &src_u32,
+                            s_stride,
+                            w,
+                            h,
+                            offset,
+                            invert,
+                            b0,
+                            d_stride,
+                            0..s1,
+                        );
+                        r8_adaptive_thresh_5x5_to_bitplane_band(
+                            &src_u32,
+                            s_stride,
+                            w,
+                            h,
+                            offset,
+                            invert,
+                            b1,
+                            d_stride,
+                            s1..s2,
+                        );
+                        if s2 < h {
+                            r8_adaptive_thresh_5x5_to_bitplane_band(
+                                &src_u32,
+                                s_stride,
+                                w,
+                                h,
+                                offset,
+                                invert,
+                                b2,
+                                d_stride,
+                                s2..h,
+                            );
+                        }
+                        assert_eq!(
+                            sp, want,
+                            "fused 3-way split {w}x{h} off={offset} inv={invert}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. bitplane_popcount_band: arbitrary widths including > 992 px (multi-31-word chunks!),
+        //    deliberately dirty upper tail bits, all-0s, all-1s, padded strides, and 3-way splits.
+        for &(w, h, s_pad) in &[
+            (1usize, 1usize, 0usize),
+            (3, 2, 1),
+            (4, 3, 0),
+            (31, 5, 2),
+            (32, 6, 1),
+            (33, 7, 2),
+            (100, 9, 1),
+            (992, 4, 2),  // exact 31 words/row boundary (max 248/byte lane)
+            (1024, 4, 1), // 32 words/row (1 full 31-word chunk + 1 tail word)
+            (1057, 5, 2), // 34 words/row (1 full 31-word chunk + 2 full + 1 partial tail)
+        ] {
+            let rw = w.div_ceil(32);
+            let stride = rw + s_pad;
+            let last_bit = (w - 1) & 31;
+            let tail_mask = u32::MAX >> (31 - last_bit);
+
+            // All-ones frame (with dirty upper bits & dirty stride padding) -> exact w * h.
+            let all_ones = vec![0xFFFF_FFFFu32; h * stride];
+            assert_eq!(
+                bitplane_popcount_band(&all_ones, stride, w, h, 0..h),
+                (w * h) as u32,
+                "all-ones popcount {w}x{h}"
+            );
+            // All-zeros valid bits with all-ones dirty upper tail & padding -> exact 0.
+            let mut dirty_zeros = vec![0xFFFF_FFFFu32; h * stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    dirty_zeros[y * stride + wx] = if wx + 1 == rw { !tail_mask } else { 0 };
+                }
+            }
+            assert_eq!(
+                bitplane_popcount_band(&dirty_zeros, stride, w, h, 0..h),
+                0,
+                "dirty-zeros popcount {w}x{h}"
+            );
+
+            // Pseudo-random frame with dirty upper tail bits vs exact scalar count_ones oracle.
+            let mut bp = vec![0xFFFF_FFFFu32; h * stride];
+            let mut want = 0u32;
+            for y in 0..h {
+                for wx in 0..rw {
+                    let word = ((y * 131 + wx * 37) as u32)
+                        .wrapping_mul(0x9E37_79B9)
+                        .rotate_left((wx & 31) as u32);
+                    let valid = if wx + 1 == rw {
+                        // Force dirty 1-bits in unused upper tail.
+                        bp[y * stride + wx] = word | !tail_mask;
+                        word & tail_mask
+                    } else {
+                        bp[y * stride + wx] = word;
+                        word
+                    };
+                    want += valid.count_ones();
+                }
+            }
+            assert_eq!(
+                bitplane_popcount_band(&bp, stride, w, h, 0..h),
+                want,
+                "random popcount {w}x{h}"
+            );
+
+            if h >= 3 {
+                let s1 = (h / 3).max(1);
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let c0 = bitplane_popcount_band(&bp, stride, w, h, 0..s1);
+                let c1 = bitplane_popcount_band(&bp, stride, w, h, s1..s2);
+                let c2 = if s2 < h {
+                    bitplane_popcount_band(&bp, stride, w, h, s2..h)
+                } else {
+                    0
+                };
+                assert_eq!(c0 + c1 + c2, want, "popcount 3-way split {w}x{h}");
+            }
+        }
+
+        // 3. Invalid inputs return 0 / leave destination untouched.
+        let sentinel = [0xA5A5_A5A5u32; 8];
+        let mut dst = sentinel;
+        let src_ok = [0xFFFF_FFFFu32; 8];
+        r8_adaptive_thresh_5x5_to_bitplane_band(&src_ok, 1, 0, 2, 8, false, &mut dst, 1, 0..2);
+        r8_adaptive_thresh_5x5_to_bitplane_band(&src_ok, 2, 6, 2, 8, false, &mut dst, 1, 0..2);
+        r8_adaptive_thresh_5x5_to_bitplane_band(&src_ok, 1, 4, 2, 8, false, &mut dst, 0, 0..2);
+        r8_adaptive_thresh_5x5_to_bitplane_band(&src_ok[..1], 1, 4, 2, 8, false, &mut dst, 1, 0..2);
+        assert_eq!(dst, sentinel);
+        assert_eq!(bitplane_popcount_band(&src_ok, 1, 0, 2, 0..2), 0);
+        assert_eq!(bitplane_popcount_band(&src_ok, 1, 32, 0, 0..1), 0);
+        assert_eq!(bitplane_popcount_band(&src_ok, 1, 32, 2, 0..3), 0);
+        assert_eq!(bitplane_popcount_band(&src_ok, 0, 32, 2, 0..2), 0);
+        assert_eq!(bitplane_popcount_band(&src_ok[..1], 1, 32, 2, 0..2), 0);
     }
 }
