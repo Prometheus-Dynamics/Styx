@@ -5722,6 +5722,693 @@ pub fn uyvy_to_r8_lut_decimated_band(
     }
 }
 
+/// Borrowed coarse-grid `(src_x_q4, src_y_q4)` remap descriptor for zero-allocation fixed-point
+/// lens undistortion (`4` bytes per control point, e.g. `17 × 13 = 221` points = `884 B` in SRAM
+/// for `256 × 192` at `16 px` cell spacing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoarseRemapGridQ4<'a> {
+    /// Row-major `grid_w × grid_h` control points `(src_x_q4, src_y_q4)` in Q4 (`16 == 1.0 px`).
+    /// Point `(gx, gy)` corresponds to destination coordinate `(gx * cell_step_px, gy * cell_step_px)`.
+    pub points: &'a [(i16, i16)],
+    /// Number of horizontal control points (`>= 2`).
+    pub grid_w: usize,
+    /// Number of vertical control points (`>= 2`).
+    pub grid_h: usize,
+    /// Power-of-two pixel spacing between adjacent grid control points (`16`, `32`, or `64`).
+    pub cell_step_px: usize,
+}
+
+impl<'a> CoarseRemapGridQ4<'a> {
+    /// Returns the required `(grid_w, grid_h)` to cover a `width × height` destination frame at
+    /// `cell_step_px` spacing (returns `(0, 0)` if `cell_step_px` is not in `{16, 32, 64}` or a
+    /// dimension is zero).
+    #[inline(always)]
+    pub const fn grid_dims(width: usize, height: usize, cell_step_px: usize) -> (usize, usize) {
+        if width == 0 || height == 0 || !matches!(cell_step_px, 16 | 32 | 64) {
+            return (0, 0);
+        }
+        (
+            width.div_ceil(cell_step_px) + 1,
+            height.div_ceil(cell_step_px) + 1,
+        )
+    }
+
+    /// Returns the minimum slice length (`grid_w * grid_h`) needed for a `width × height`
+    /// destination frame at `cell_step_px` spacing.
+    #[inline(always)]
+    pub const fn required_len(width: usize, height: usize, cell_step_px: usize) -> usize {
+        let (gw, gh) = Self::grid_dims(width, height, cell_step_px);
+        gw * gh
+    }
+
+    /// Constructs a validated [`CoarseRemapGridQ4`], returning `None` if `cell_step_px` is not in
+    /// `{16, 32, 64}`, `grid_w < 2`, `grid_h < 2`, or `points.len() < grid_w * grid_h`.
+    #[inline(always)]
+    pub const fn new(
+        points: &'a [(i16, i16)],
+        grid_w: usize,
+        grid_h: usize,
+        cell_step_px: usize,
+    ) -> Option<Self> {
+        if grid_w < 2 || grid_h < 2 || !matches!(cell_step_px, 16 | 32 | 64) {
+            return None;
+        }
+        let Some(req) = grid_w.checked_mul(grid_h) else {
+            return None;
+        };
+        if points.len() < req {
+            return None;
+        }
+        Some(Self {
+            points,
+            grid_w,
+            grid_h,
+            cell_step_px,
+        })
+    }
+
+    #[inline(always)]
+    const fn cell_shift(&self) -> Option<usize> {
+        match self.cell_step_px {
+            16 => Some(4),
+            32 => Some(5),
+            64 => Some(6),
+            _ => None,
+        }
+    }
+}
+
+#[inline(always)]
+const fn mul_u32_wide(a: u32, b: u32) -> (u32, u32) {
+    let a_lo = a & 0xFFFF;
+    let a_hi = a >> 16;
+    let b_lo = b & 0xFFFF;
+    let b_hi = b >> 16;
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+    let mid = (p0 >> 16) + (p1 & 0xFFFF) + (p2 & 0xFFFF);
+    let lo = (p0 & 0xFFFF) | (mid << 16);
+    let hi = p3 + (p1 >> 16) + (p2 >> 16) + (mid >> 16);
+    (hi, lo)
+}
+
+/// Pure 32-bit exact `round((a * b) / 2^shift)` (`1 <= shift <= 31`) with zero `u64` operations.
+#[inline(never)]
+const fn mul_shr_u32_round(a: u32, b: u32, shift: u32) -> u32 {
+    let (mut hi, lo_raw) = mul_u32_wide(a, b);
+    let half = 1u32 << (shift - 1);
+    let (lo, carry) = lo_raw.overflowing_add(half);
+    if carry {
+        hi = hi.wrapping_add(1);
+    }
+    if hi >= (1u32 << shift) {
+        return u32::MAX;
+    }
+    (hi << (32 - shift)) | (lo >> shift)
+}
+
+/// Pure 32-bit exact signed `round((a * b) / 2^shift)` (`1 <= shift <= 31`) with zero `i64` ops.
+#[inline(never)]
+const fn mul_shr_i32_round(a: i32, b: i32, shift: u32) -> i32 {
+    let neg = (a < 0) ^ (b < 0);
+    let mag = mul_shr_u32_round(a.unsigned_abs(), b.unsigned_abs(), shift);
+    if neg {
+        if mag >= 0x8000_0000 {
+            i32::MIN
+        } else {
+            -(mag as i32)
+        }
+    } else if mag >= 0x7FFF_FFFF {
+        i32::MAX
+    } else {
+        mag as i32
+    }
+}
+
+/// Pure 32-bit exact `round((a * b) / d)` (`d > 0`) with zero `u64` operations.
+#[inline(never)]
+const fn mul_div_u32_round(a: u32, b: u32, d: u32) -> u32 {
+    if d == 0 || a == 0 || b == 0 {
+        return 0;
+    }
+    let (mut hi, lo_raw) = mul_u32_wide(a, b);
+    let (lo, carry) = lo_raw.overflowing_add(d >> 1);
+    if carry {
+        hi = hi.wrapping_add(1);
+    }
+    if hi == 0 {
+        return lo / d;
+    }
+    if hi >= d {
+        return u32::MAX;
+    }
+    let mut rem = hi;
+    let mut quot = 0u32;
+    let mut cur_lo = lo;
+    let mut bit = 0u32;
+    while bit < 32 {
+        let carry_bit = rem >> 31;
+        rem = (rem << 1) | (cur_lo >> 31);
+        cur_lo <<= 1;
+        quot <<= 1;
+        if carry_bit != 0 || rem >= d {
+            rem = rem.wrapping_sub(d);
+            quot |= 1;
+        }
+        bit += 1;
+    }
+    quot
+}
+
+#[inline(always)]
+const fn clamp_i32_to_i16(v: i32) -> i16 {
+    if v < i16::MIN as i32 {
+        i16::MIN
+    } else if v > i16::MAX as i32 {
+        i16::MAX
+    } else {
+        v as i16
+    }
+}
+
+/// Pure `#![no_std]` fixed-point Brown-Conrady radial undistortion coarse-grid builder (`sb = 0`,
+/// zero floats, zero 64-bit helpers, zero `core::fmt`).
+///
+/// Populates `out_points[0..grid_w * grid_h]` with Q4 (`16 == 1.0 px`) source coordinates
+/// `(src_x_q4, src_y_q4)` mapping each grid node `(u = gx * cell_step_px, v = gy * cell_step_px)`
+/// via the calibrated pinhole radial model:
+/// - `x_n = (u - cx) / fx`, `y_n = (v - cy) / fy`, `r² = x_n² + y_n²`
+/// - `scale = 1 + k1 * r² + k2 * r⁴`
+/// - `src_x = cx + (u - cx) * scale`, `src_y = cy + (v - cy) * scale`
+///
+/// Focal lengths `fx_q8, fy_q8` and principal point `cx_q8, cy_q8` are in Q8 (`256 == 1.0 px`),
+/// and `k1_q16, k2_q16` are in Q16 (`65536 == 1.0`, negative `k1` corrects barrel distortion;
+/// `k1_q16 == 0 && k2_q16 == 0` yields an exact bit-for-bit identity remap).
+///
+/// Returns `Some(CoarseRemapGridQ4)` borrowing `out_points` on success, or `None` on invalid
+/// parameters (`fx_q8 == 0`, `fy_q8 == 0`, `cell_step_px` not in `{16, 32, 64}`, `width`/`height`
+/// zero or `> 2047`, or undersized `out_points`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_radial_undistort_grid_q4<'a>(
+    width: usize,
+    height: usize,
+    fx_q8: u32,
+    fy_q8: u32,
+    cx_q8: i32,
+    cy_q8: i32,
+    k1_q16: i32,
+    k2_q16: i32,
+    cell_step_px: usize,
+    out_points: &'a mut [(i16, i16)],
+) -> Option<CoarseRemapGridQ4<'a>> {
+    if width == 0
+        || height == 0
+        || width > 2047
+        || height > 2047
+        || fx_q8 == 0
+        || fy_q8 == 0
+        || !matches!(cell_step_px, 16 | 32 | 64)
+    {
+        return None;
+    }
+    let (grid_w, grid_h) = CoarseRemapGridQ4::grid_dims(width, height, cell_step_px);
+    let req = grid_w.checked_mul(grid_h)?;
+    if out_points.len() < req {
+        return None;
+    }
+
+    let step_i32 = cell_step_px as i32;
+    let is_identity = k1_q16 == 0 && k2_q16 == 0;
+
+    for gy in 0..grid_h {
+        let v_px = (gy as i32) * step_i32;
+        let row_off = gy * grid_w;
+        if is_identity {
+            let sy_q4 = clamp_i32_to_i16(v_px * 16);
+            for gx in 0..grid_w {
+                let u_px = (gx as i32) * step_i32;
+                out_points[row_off + gx] = (clamp_i32_to_i16(u_px * 16), sy_q4);
+            }
+            continue;
+        }
+
+        let dv_q8 = v_px * 256 - cy_q8;
+        let yn_abs_q12 = mul_div_u32_round(dv_q8.unsigned_abs(), 4096, fy_q8);
+        let yn2_q12 = mul_shr_u32_round(yn_abs_q12, yn_abs_q12, 12);
+
+        for gx in 0..grid_w {
+            let u_px = (gx as i32) * step_i32;
+            let du_q8 = u_px * 256 - cx_q8;
+            let xn_abs_q12 = mul_div_u32_round(du_q8.unsigned_abs(), 4096, fx_q8);
+            let xn2_q12 = mul_shr_u32_round(xn_abs_q12, xn_abs_q12, 12);
+
+            let r2_q12 = xn2_q12.saturating_add(yn2_q12).min(i32::MAX as u32);
+            let r4_q12 = mul_shr_u32_round(r2_q12, r2_q12, 12).min(i32::MAX as u32);
+
+            let term1_q16 = mul_shr_i32_round(k1_q16, r2_q12 as i32, 12);
+            let term2_q16 = mul_shr_i32_round(k2_q16, r4_q12 as i32, 12);
+            let scale_q16 = 65_536i32
+                .saturating_add(term1_q16)
+                .saturating_add(term2_q16);
+
+            let dx_q8 = mul_shr_i32_round(du_q8, scale_q16, 16);
+            let dy_q8 = mul_shr_i32_round(dv_q8, scale_q16, 16);
+
+            let sx_q4 = (cx_q8.saturating_add(dx_q8).saturating_add(8)) >> 4;
+            let sy_q4 = (cy_q8.saturating_add(dy_q8).saturating_add(8)) >> 4;
+            out_points[row_off + gx] = (clamp_i32_to_i16(sx_q4), clamp_i32_to_i16(sy_q4));
+        }
+    }
+
+    Some(CoarseRemapGridQ4 {
+        points: &out_points[..req],
+        grid_w,
+        grid_h,
+        cell_step_px,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn sample_r8_q4_bilinear(
+    src_r8: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    max_x_q4: i32,
+    max_y_q4: i32,
+    sx_q4: i32,
+    sy_q4: i32,
+    border: u32,
+) -> u32 {
+    if sx_q4 < 0 || sy_q4 < 0 || sx_q4 > max_x_q4 || sy_q4 > max_y_q4 {
+        return border;
+    }
+    let ix = (sx_q4 >> 4) as usize;
+    let iy = (sy_q4 >> 4) as usize;
+    let fx = (sx_q4 & 15) as u32;
+    let fy = (sy_q4 & 15) as u32;
+    let ix1 = if ix + 1 < src_width { ix + 1 } else { ix };
+    let iy1 = if iy + 1 < src_height { iy + 1 } else { iy };
+
+    let wx0 = 16 - fx;
+    let wy0 = 16 - fy;
+    let r0 = iy * src_stride;
+    let r1 = iy1 * src_stride;
+    let p00 = src_r8[r0 + ix] as u32;
+    let p10 = src_r8[r0 + ix1] as u32;
+    let p01 = src_r8[r1 + ix] as u32;
+    let p11 = src_r8[r1 + ix1] as u32;
+
+    let top = p00 * wx0 + p10 * fx;
+    let bot = p01 * wx0 + p11 * fx;
+    (top * wy0 + bot * fy + 128) >> 8
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn sample_uyvy_y_q4_bilinear(
+    src_uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    max_x_q4: i32,
+    max_y_q4: i32,
+    sx_q4: i32,
+    sy_q4: i32,
+    border: u32,
+) -> u32 {
+    if sx_q4 < 0 || sy_q4 < 0 || sx_q4 > max_x_q4 || sy_q4 > max_y_q4 {
+        return border;
+    }
+    let ix = (sx_q4 >> 4) as usize;
+    let iy = (sy_q4 >> 4) as usize;
+    let fx = (sx_q4 & 15) as u32;
+    let fy = (sy_q4 & 15) as u32;
+    let ix1 = if ix + 1 < src_width_px { ix + 1 } else { ix };
+    let iy1 = if iy + 1 < src_height { iy + 1 } else { iy };
+
+    let wx0 = 16 - fx;
+    let wy0 = 16 - fy;
+    let r0 = iy * src_stride_u32;
+    let r1 = iy1 * src_stride_u32;
+
+    let (p00, p10, p01, p11) = if (ix & 1) == 0 && ix1 == ix + 1 {
+        let w0 = src_uyvy_u32[r0 + (ix >> 1)];
+        let w1 = src_uyvy_u32[r1 + (ix >> 1)];
+        ((w0 >> 8) & 0xFF, w0 >> 24, (w1 >> 8) & 0xFF, w1 >> 24)
+    } else {
+        let w00 = src_uyvy_u32[r0 + (ix >> 1)];
+        let w10 = src_uyvy_u32[r0 + (ix1 >> 1)];
+        let w01 = src_uyvy_u32[r1 + (ix >> 1)];
+        let w11 = src_uyvy_u32[r1 + (ix1 >> 1)];
+        (
+            (w00 >> (8 + ((ix & 1) << 4))) & 0xFF,
+            (w10 >> (8 + ((ix1 & 1) << 4))) & 0xFF,
+            (w01 >> (8 + ((ix & 1) << 4))) & 0xFF,
+            (w11 >> (8 + ((ix1 & 1) << 4))) & 0xFF,
+        )
+    };
+
+    let top = p00 * wx0 + p10 * fx;
+    let bot = p01 * wx0 + p11 * fx;
+    (top * wy0 + bot * fy + 128) >> 8
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`) coarse-grid Q4 bilinear lens undistortion remapper
+/// from `R8` luma into packed `R8` (`4` pixels per `u32` store) over destination rows `dst_y_range`.
+///
+/// Bilinearly interpolates source coordinates from `grid` across each coarse cell via a zero-
+/// division Q10 DDA and samples `src_r8` with exact Q4 (`>> 8` rounded) bilinear interpolation,
+/// filling out-of-bounds pixels with `border_value`. Writes rows `dst_y_range` into `dst_band_u32`
+/// starting at band-local row `0` with bit-exact N-core band split parity and bit-exact identity
+/// when `k1 = k2 = 0`.
+///
+/// Requires `dst_width_px` a non-zero multiple of `4`, valid `grid` covering `dst_width_px ×
+/// dst_height`, and sufficient slice lengths; returns without writing on invalid inputs (zero
+/// floats, zero 64-bit helpers, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn remap_r8_bilinear_band(
+    src_r8: &[u8],
+    src_stride: usize,
+    src_width: usize,
+    src_height: usize,
+    grid: CoarseRemapGridQ4<'_>,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_y_range: Range<usize>,
+    border_value: u8,
+) {
+    if src_width == 0
+        || src_height == 0
+        || src_width > 2047
+        || src_height > 2047
+        || dst_width_px == 0
+        || (dst_width_px & 3) != 0
+        || dst_height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > dst_height
+    {
+        return;
+    }
+    let Some(shift) = grid.cell_shift() else {
+        return;
+    };
+    let (req_gw, req_gh) =
+        CoarseRemapGridQ4::grid_dims(dst_width_px, dst_height, grid.cell_step_px);
+    if grid.grid_w < req_gw || grid.grid_h < req_gh {
+        return;
+    }
+    let Some(req_grid) = grid.grid_w.checked_mul(grid.grid_h) else {
+        return;
+    };
+    if grid.points.len() < req_grid {
+        return;
+    }
+    let dst_words = dst_width_px / 4;
+    if src_stride < src_width || dst_stride_u32 < dst_words {
+        return;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride)
+        .and_then(|n| n.checked_add(src_width))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src_r8.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let mask = grid.cell_step_px - 1;
+    let cell_words = grid.cell_step_px / 4;
+    let cells_x = dst_width_px.div_ceil(grid.cell_step_px);
+    let max_x_q4 = ((src_width - 1) as i32) * 16;
+    let max_y_q4 = ((src_height - 1) as i32) * 16;
+    let border = border_value as u32;
+    let y_start = dst_y_range.start;
+
+    for dy in dst_y_range {
+        let gy = dy >> shift;
+        let fy = (dy & mask) as i32;
+        let g_top = &grid.points[gy * grid.grid_w..(gy + 1) * grid.grid_w];
+        let g_bot = &grid.points[(gy + 1) * grid.grid_w..(gy + 2) * grid.grid_w];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+
+        for gx in 0..cells_x {
+            let (x00, y00) = g_top[gx];
+            let (x10, y10) = g_top[gx + 1];
+            let (x01, y01) = g_bot[gx];
+            let (x11, y11) = g_bot[gx + 1];
+
+            let lx = ((x00 as i32) << 6) + ((((x01 as i32 - x00 as i32) * fy) << 6) >> shift);
+            let ly = ((y00 as i32) << 6) + ((((y01 as i32 - y00 as i32) * fy) << 6) >> shift);
+            let rx = ((x10 as i32) << 6) + ((((x11 as i32 - x10 as i32) * fy) << 6) >> shift);
+            let ry = ((y10 as i32) << 6) + ((((y11 as i32 - y10 as i32) * fy) << 6) >> shift);
+
+            let step_x = (rx - lx) >> shift;
+            let step_y = (ry - ly) >> shift;
+            let mut cx = lx;
+            let mut cy = ly;
+
+            let w0 = gx * cell_words;
+            let w1 = (w0 + cell_words).min(dst_words);
+            for slot in &mut drow[w0..w1] {
+                let p0 = sample_r8_q4_bilinear(
+                    src_r8,
+                    src_stride,
+                    src_width,
+                    src_height,
+                    max_x_q4,
+                    max_y_q4,
+                    (cx + 32) >> 6,
+                    (cy + 32) >> 6,
+                    border,
+                );
+                cx += step_x;
+                cy += step_y;
+                let p1 = sample_r8_q4_bilinear(
+                    src_r8,
+                    src_stride,
+                    src_width,
+                    src_height,
+                    max_x_q4,
+                    max_y_q4,
+                    (cx + 32) >> 6,
+                    (cy + 32) >> 6,
+                    border,
+                );
+                cx += step_x;
+                cy += step_y;
+                let p2 = sample_r8_q4_bilinear(
+                    src_r8,
+                    src_stride,
+                    src_width,
+                    src_height,
+                    max_x_q4,
+                    max_y_q4,
+                    (cx + 32) >> 6,
+                    (cy + 32) >> 6,
+                    border,
+                );
+                cx += step_x;
+                cy += step_y;
+                let p3 = sample_r8_q4_bilinear(
+                    src_r8,
+                    src_stride,
+                    src_width,
+                    src_height,
+                    max_x_q4,
+                    max_y_q4,
+                    (cx + 32) >> 6,
+                    (cy + 32) >> 6,
+                    border,
+                );
+                cx += step_x;
+                cy += step_y;
+                *slot = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`) single-pass coarse-grid Q4 bilinear lens undistortion
+/// remapper directly from packed `YUV422` `UYVY` (`[U0, Y0, V0, Y1]` per `u32`) luma into packed
+/// `R8` (`4` pixels per `u32` store) over destination rows `dst_y_range` with **zero intermediate
+/// `R8` buffer**.
+///
+/// Bit-exact with extracting the `Y` plane from `src_uyvy_u32` followed by
+/// [`remap_r8_bilinear_band`]. Requires `src_width_px` non-zero even (`<= 2046`), `dst_width_px`
+/// a non-zero multiple of `4`, valid `grid` covering `dst_width_px × dst_height`, and sufficient
+/// slice lengths; returns without writing on invalid inputs (zero floats, zero 64-bit helpers,
+/// zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn remap_uyvy_luma_to_r8_band(
+    src_uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    grid: CoarseRemapGridQ4<'_>,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_y_range: Range<usize>,
+    border_value: u8,
+) {
+    if src_width_px < 2
+        || (src_width_px & 1) != 0
+        || src_height == 0
+        || src_width_px > 2046
+        || src_height > 2047
+        || dst_width_px == 0
+        || (dst_width_px & 3) != 0
+        || dst_height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > dst_height
+    {
+        return;
+    }
+    let Some(shift) = grid.cell_shift() else {
+        return;
+    };
+    let (req_gw, req_gh) =
+        CoarseRemapGridQ4::grid_dims(dst_width_px, dst_height, grid.cell_step_px);
+    if grid.grid_w < req_gw || grid.grid_h < req_gh {
+        return;
+    }
+    let Some(req_grid) = grid.grid_w.checked_mul(grid.grid_h) else {
+        return;
+    };
+    if grid.points.len() < req_grid {
+        return;
+    }
+    let src_words = src_width_px / 2;
+    let dst_words = dst_width_px / 4;
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
+    let Some(req_src) = (src_height - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src_uyvy_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let mask = grid.cell_step_px - 1;
+    let cell_words = grid.cell_step_px / 4;
+    let cells_x = dst_width_px.div_ceil(grid.cell_step_px);
+    let max_x_q4 = ((src_width_px - 1) as i32) * 16;
+    let max_y_q4 = ((src_height - 1) as i32) * 16;
+    let border = border_value as u32;
+    let y_start = dst_y_range.start;
+
+    for dy in dst_y_range {
+        let gy = dy >> shift;
+        let fy = (dy & mask) as i32;
+        let g_top = &grid.points[gy * grid.grid_w..(gy + 1) * grid.grid_w];
+        let g_bot = &grid.points[(gy + 1) * grid.grid_w..(gy + 2) * grid.grid_w];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+
+        for gx in 0..cells_x {
+            let (x00, y00) = g_top[gx];
+            let (x10, y10) = g_top[gx + 1];
+            let (x01, y01) = g_bot[gx];
+            let (x11, y11) = g_bot[gx + 1];
+
+            let lx = ((x00 as i32) << 6) + ((((x01 as i32 - x00 as i32) * fy) << 6) >> shift);
+            let ly = ((y00 as i32) << 6) + ((((y01 as i32 - y00 as i32) * fy) << 6) >> shift);
+            let rx = ((x10 as i32) << 6) + ((((x11 as i32 - x10 as i32) * fy) << 6) >> shift);
+            let ry = ((y10 as i32) << 6) + ((((y11 as i32 - y10 as i32) * fy) << 6) >> shift);
+
+            let step_x = (rx - lx) >> shift;
+            let step_y = (ry - ly) >> shift;
+            let mut cx = lx;
+            let mut cy = ly;
+
+            let w0 = gx * cell_words;
+            let w1 = (w0 + cell_words).min(dst_words);
+            for slot in &mut drow[w0..w1] {
+                let p0 = sample_uyvy_y_q4_bilinear(
+                    src_uyvy_u32,
+                    src_stride_u32,
+                    src_width_px,
+                    src_height,
+                    max_x_q4,
+                    max_y_q4,
+                    (cx + 32) >> 6,
+                    (cy + 32) >> 6,
+                    border,
+                );
+                cx += step_x;
+                cy += step_y;
+                let p1 = sample_uyvy_y_q4_bilinear(
+                    src_uyvy_u32,
+                    src_stride_u32,
+                    src_width_px,
+                    src_height,
+                    max_x_q4,
+                    max_y_q4,
+                    (cx + 32) >> 6,
+                    (cy + 32) >> 6,
+                    border,
+                );
+                cx += step_x;
+                cy += step_y;
+                let p2 = sample_uyvy_y_q4_bilinear(
+                    src_uyvy_u32,
+                    src_stride_u32,
+                    src_width_px,
+                    src_height,
+                    max_x_q4,
+                    max_y_q4,
+                    (cx + 32) >> 6,
+                    (cy + 32) >> 6,
+                    border,
+                );
+                cx += step_x;
+                cy += step_y;
+                let p3 = sample_uyvy_y_q4_bilinear(
+                    src_uyvy_u32,
+                    src_stride_u32,
+                    src_width_px,
+                    src_height,
+                    max_x_q4,
+                    max_y_q4,
+                    (cx + 32) >> 6,
+                    (cy + 32) >> 6,
+                    border,
+                );
+                cx += step_x;
+                cy += step_y;
+                *slot = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8693,5 +9380,347 @@ mod tests {
             &mut btc_id,
         );
         assert_eq!(btc_id, btc_plain);
+    }
+
+    #[test]
+    fn radial_undistort_grid_and_r8_uyvy_remaps_identity_barrel_and_splits() {
+        let u32s_to_bytes = |v: &[u32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &w in v {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Identity (k1=0, k2=0) bit-exact parity across cell steps 16, 32, 64 and
+        //    non-multiple-of-cell-step dimensions (52x37).
+        for &(w, h, step) in &[
+            (64usize, 48usize, 16usize),
+            (64, 48, 32),
+            (52, 37, 16),
+            (64, 64, 64),
+        ] {
+            let mut pts = vec![(0i16, 0i16); CoarseRemapGridQ4::required_len(w, h, step)];
+            let grid = build_radial_undistort_grid_q4(
+                w,
+                h,
+                (w as u32) * 256,
+                (h as u32) * 256,
+                (w as i32) * 128,
+                (h as i32) * 128,
+                0,
+                0,
+                step,
+                &mut pts,
+            )
+            .expect("valid identity grid");
+
+            let r8_stride = w + 3;
+            let mut src_r8 = vec![0x99u8; h * r8_stride];
+            let uyvy_words = w / 2;
+            let uyvy_stride = uyvy_words + 2;
+            let mut src_uyvy = vec![0xDEAD_BEEFu32; h * uyvy_stride];
+            for y in 0..h {
+                for wx in 0..uyvy_words {
+                    let x0 = wx * 2;
+                    let x1 = x0 + 1;
+                    let y0 = ((x0 * 7 + y * 11 + 17) & 0xFF) as u8;
+                    let y1 = ((x1 * 7 + y * 11 + 17) & 0xFF) as u8;
+                    src_r8[y * r8_stride + x0] = y0;
+                    src_r8[y * r8_stride + x1] = y1;
+                    src_uyvy[y * uyvy_stride + wx] =
+                        128 | ((y0 as u32) << 8) | (128 << 16) | ((y1 as u32) << 24);
+                }
+            }
+
+            let dw = w / 4;
+            let dstride = dw + 1;
+            let mut out_r8 = vec![0x7777_7777u32; h * dstride];
+            let mut out_uyvy = vec![0x7777_7777u32; h * dstride];
+            remap_r8_bilinear_band(
+                &src_r8,
+                r8_stride,
+                w,
+                h,
+                grid,
+                &mut out_r8,
+                dstride,
+                w,
+                h,
+                0..h,
+                0x33,
+            );
+            remap_uyvy_luma_to_r8_band(
+                &src_uyvy,
+                uyvy_stride,
+                w,
+                h,
+                grid,
+                &mut out_uyvy,
+                dstride,
+                w,
+                h,
+                0..h,
+                0x33,
+            );
+            assert_eq!(out_uyvy, out_r8, "identity uyvy==r8 {w}x{h} step={step}");
+            for y in 0..h {
+                let row_bytes = u32s_to_bytes(&out_r8[y * dstride..y * dstride + dw]);
+                assert_eq!(
+                    &row_bytes[..],
+                    &src_r8[y * r8_stride..y * r8_stride + w],
+                    "identity mismatch row {y} on {w}x{h} step={step}"
+                );
+            }
+        }
+
+        // 2. Wide-angle Brown-Conrady barrel distortion (256x192, 17x13 = 221 pts = 884 B SRAM):
+        //    verify fixed-point grid accuracy against exact arithmetic, barrel inward pull
+        //    monotonicity, UYVY==R8 bit-exact parity, border fills, and 3-way uneven band splits.
+        let (w, h, step) = (256usize, 192usize, 16usize);
+        assert_eq!(CoarseRemapGridQ4::grid_dims(w, h, step), (17, 13));
+        assert_eq!(CoarseRemapGridQ4::required_len(w, h, step), 221);
+
+        let fx_q8 = 160u32 * 256;
+        let fy_q8 = 160u32 * 256;
+        let cx_q8 = 128i32 * 256;
+        let cy_q8 = 96i32 * 256;
+        let k1_q16 = -18_350i32; // -0.280
+        let k2_q16 = 5_243i32; // +0.080
+
+        let mut pts = [(0i16, 0i16); 221];
+        let grid = build_radial_undistort_grid_q4(
+            w, h, fx_q8, fy_q8, cx_q8, cy_q8, k1_q16, k2_q16, step, &mut pts,
+        )
+        .expect("valid barrel grid");
+
+        // Compare every grid point against f64 Brown-Conrady oracle (test-only float oracle).
+        for gy in 0..13 {
+            for gx in 0..17 {
+                let u = (gx * step) as f64;
+                let v = (gy * step) as f64;
+                let xn = (u - 128.0) / 160.0;
+                let yn = (v - 96.0) / 160.0;
+                let r2 = xn * xn + yn * yn;
+                let k1 = k1_q16 as f64 / 65536.0;
+                let k2 = k2_q16 as f64 / 65536.0;
+                let sc = 1.0 + k1 * r2 + k2 * r2 * r2;
+                let want_x = (128.0 + (u - 128.0) * sc) * 16.0;
+                let want_y = (96.0 + (v - 96.0) * sc) * 16.0;
+                let (got_x, got_y) = grid.points[gy * 17 + gx];
+                assert!(
+                    ((got_x as f64) - want_x).abs() <= 2.0,
+                    "grid x drift at ({gx},{gy}): got {got_x} vs {want_x:.1}"
+                );
+                assert!(
+                    ((got_y as f64) - want_y).abs() <= 2.0,
+                    "grid y drift at ({gx},{gy}): got {got_y} vs {want_y:.1}"
+                );
+            }
+        }
+
+        // Pure barrel (k1 < 0, k2 = 0): radial scale ratio decreases monotonically along +x axis.
+        let mut barrel_pts = [(0i16, 0i16); 221];
+        let barrel = build_radial_undistort_grid_q4(
+            w,
+            h,
+            fx_q8,
+            fy_q8,
+            cx_q8,
+            cy_q8,
+            -16_384,
+            0,
+            step,
+            &mut barrel_pts,
+        )
+        .expect("pure barrel");
+        let center_gy = 96 / step; // gy = 6
+        let center_gx = 128 / step; // gx = 8
+        assert_eq!(
+            barrel.points[center_gy * 17 + center_gx],
+            (128 * 16, 96 * 16)
+        );
+        let mut prev_ratio = 1.0f64;
+        for gx in (center_gx + 1)..17 {
+            let u = (gx * step) as f64;
+            let sx = barrel.points[center_gy * 17 + gx].0 as f64 / 16.0;
+            let ratio = (sx - 128.0) / (u - 128.0);
+            assert!(
+                ratio < prev_ratio,
+                "barrel monotonicity violated at gx={gx}: {ratio} >= {prev_ratio}"
+            );
+            prev_ratio = ratio;
+        }
+
+        // Build test R8 + UYVY pair and verify pincushion (k1 > 0) triggers OOB border_value,
+        // UYVY == R8 bit-exact, and 3-way non-cell-aligned band splits match single-band output!
+        let mut pin_pts = [(0i16, 0i16); 221];
+        let pincushion = build_radial_undistort_grid_q4(
+            w,
+            h,
+            fx_q8,
+            fy_q8,
+            cx_q8,
+            cy_q8,
+            19_661,
+            0,
+            step,
+            &mut pin_pts,
+        )
+        .expect("pincushion");
+
+        let mut src_r8 = vec![0u8; w * h];
+        let mut src_uyvy = vec![0u32; (w / 2) * h];
+        for y in 0..h {
+            for wx in 0..(w / 2) {
+                let x0 = wx * 2;
+                let x1 = x0 + 1;
+                let y0 = ((x0 * 3 + y * 5 + 30) & 0xFF) as u8;
+                let y1 = ((x1 * 3 + y * 5 + 30) & 0xFF) as u8;
+                src_r8[y * w + x0] = y0;
+                src_r8[y * w + x1] = y1;
+                src_uyvy[y * (w / 2) + wx] =
+                    128 | ((y0 as u32) << 8) | (128 << 16) | ((y1 as u32) << 24);
+            }
+        }
+
+        let dw = w / 4;
+        let dstride = dw + 2;
+        let border = 0x5Au8;
+        let mut full_r8 = vec![0xEEEE_EEEEu32; h * dstride];
+        let mut full_uyvy = vec![0xEEEE_EEEEu32; h * dstride];
+        remap_r8_bilinear_band(
+            &src_r8,
+            w,
+            w,
+            h,
+            pincushion,
+            &mut full_r8,
+            dstride,
+            w,
+            h,
+            0..h,
+            border,
+        );
+        remap_uyvy_luma_to_r8_band(
+            &src_uyvy,
+            w / 2,
+            w,
+            h,
+            pincushion,
+            &mut full_uyvy,
+            dstride,
+            w,
+            h,
+            0..h,
+            border,
+        );
+        assert_eq!(full_uyvy, full_r8, "pincushion UYVY == R8 bit-exact");
+        // Corner (0,0) maps outside source -> filled with border_value!
+        assert_eq!((full_r8[0] & 0xFF) as u8, border);
+
+        // 3-way uneven non-cell-aligned band splits (0..13, 13..117, 117..192).
+        let mut sp_r8 = vec![0xEEEE_EEEEu32; h * dstride];
+        let (a0, rest) = sp_r8.split_at_mut(13 * dstride);
+        let (a1, a2) = rest.split_at_mut((117 - 13) * dstride);
+        remap_r8_bilinear_band(
+            &src_r8,
+            w,
+            w,
+            h,
+            pincushion,
+            a0,
+            dstride,
+            w,
+            h,
+            0..13,
+            border,
+        );
+        remap_r8_bilinear_band(
+            &src_r8,
+            w,
+            w,
+            h,
+            pincushion,
+            a1,
+            dstride,
+            w,
+            h,
+            13..117,
+            border,
+        );
+        remap_r8_bilinear_band(
+            &src_r8,
+            w,
+            w,
+            h,
+            pincushion,
+            a2,
+            dstride,
+            w,
+            h,
+            117..h,
+            border,
+        );
+        assert_eq!(sp_r8, full_r8, "remap_r8 3-way split parity");
+
+        let mut sp_uyvy = vec![0xEEEE_EEEEu32; h * dstride];
+        let (u0, rest) = sp_uyvy.split_at_mut(13 * dstride);
+        let (u1, u2) = rest.split_at_mut((117 - 13) * dstride);
+        remap_uyvy_luma_to_r8_band(
+            &src_uyvy,
+            w / 2,
+            w,
+            h,
+            pincushion,
+            u0,
+            dstride,
+            w,
+            h,
+            0..13,
+            border,
+        );
+        remap_uyvy_luma_to_r8_band(
+            &src_uyvy,
+            w / 2,
+            w,
+            h,
+            pincushion,
+            u1,
+            dstride,
+            w,
+            h,
+            13..117,
+            border,
+        );
+        remap_uyvy_luma_to_r8_band(
+            &src_uyvy,
+            w / 2,
+            w,
+            h,
+            pincushion,
+            u2,
+            dstride,
+            w,
+            h,
+            117..h,
+            border,
+        );
+        assert_eq!(sp_uyvy, full_uyvy, "remap_uyvy 3-way split parity");
+
+        // Invalid parameters return None / safe no-op.
+        let mut tiny = [(0i16, 0i16); 4];
+        assert!(
+            build_radial_undistort_grid_q4(w, h, 0, fy_q8, cx_q8, cy_q8, 0, 0, 16, &mut tiny)
+                .is_none()
+        );
+        assert!(
+            build_radial_undistort_grid_q4(w, h, fx_q8, fy_q8, cx_q8, cy_q8, 0, 0, 24, &mut pts)
+                .is_none()
+        );
+        assert!(
+            build_radial_undistort_grid_q4(w, h, fx_q8, fy_q8, cx_q8, cy_q8, 0, 0, 16, &mut tiny)
+                .is_none()
+        );
     }
 }
