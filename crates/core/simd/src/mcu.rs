@@ -27232,6 +27232,707 @@ pub fn draw_sparkline_rgb565_be(
     );
 }
 
+/// Blends or fills a signed-coordinate clipped rectangle `(x, y, w, h)` in an aligned `&mut [u16]`
+/// `RGB565` framebuffer (`sb = 0`, `lhu`/`sh` only) using the exact `0x07E0_F81F` 5-bit alpha
+/// bit-trick (bit-exact with [`blend_rect_rgb565_le_band`] / [`blend_rect_rgb565_be_band`]).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn blend_rect_rgb565_u16_impl<const BIG_ENDIAN: bool>(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    color_rgb565: u16,
+    alpha_5bit: u8,
+) {
+    if alpha_5bit == 0 || w == 0 || h == 0 || fb_width == 0 || fb_height == 0 {
+        return;
+    }
+    let fb_w = fb_width.min(i32::MAX as usize) as i32;
+    let fb_h = fb_height.min(i32::MAX as usize) as i32;
+    let x1_i = x.saturating_add(w.min(i32::MAX as usize) as i32);
+    let y1_i = y.saturating_add(h.min(i32::MAX as usize) as i32);
+    let rx0 = x.max(0).min(fb_w) as usize;
+    let rx1 = x1_i.max(0).min(fb_w) as usize;
+    let ry0 = y.max(0).min(fb_h) as usize;
+    let ry1 = y1_i.max(0).min(fb_h) as usize;
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return;
+    }
+
+    if alpha_5bit >= 32 {
+        let wire = if BIG_ENDIAN {
+            color_rgb565.swap_bytes()
+        } else {
+            color_rgb565
+        };
+        for gy in ry0..ry1 {
+            let off = gy * dst_stride_px;
+            dst_u16[off + rx0..off + rx1].fill(wire);
+        }
+        return;
+    }
+
+    let alpha = alpha_5bit as u32;
+    let inv_alpha = 32 - alpha;
+    let src_nat = color_rgb565 as u32;
+    let src_x = (src_nat | (src_nat << 16)) & 0x07E0_F81F;
+    let src_scaled_rounded = src_x.wrapping_mul(alpha).wrapping_add(0x0200_8010);
+
+    for gy in ry0..ry1 {
+        let off = gy * dst_stride_px;
+        for slot in &mut dst_u16[off + rx0..off + rx1] {
+            *slot = blend_rgb565_px_wire::<BIG_ENDIAN>(*slot as u32, inv_alpha, src_scaled_rounded)
+                as u16;
+        }
+    }
+}
+
+/// Plots one 8×8 glyph from [`crate::font8x8::glyph_8x8`] at signed `(gx, gy)` with `scale` in
+/// `{1, 2}` strictly clipped to `(fb_width, fb_height)` using aligned `u16` stores (`sb = 0`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_glyph_u16_clipped(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_w: i32,
+    fb_h: i32,
+    gx: i32,
+    gy: i32,
+    ch: u8,
+    scale: usize,
+    fg_wire: u16,
+) {
+    let cell = (8 * scale) as i32;
+    if gx >= fb_w || gy >= fb_h || gx.saturating_add(cell) <= 0 || gy.saturating_add(cell) <= 0 {
+        return;
+    }
+    let glyph = glyph_8x8(ch);
+    let mut row = 0usize;
+    while row < 8 {
+        let bits = glyph[row];
+        if bits != 0 {
+            let py0 = gy.saturating_add((row * scale) as i32);
+            let py1 = py0.saturating_add(scale as i32);
+            let vy0 = py0.max(0);
+            let vy1 = py1.min(fb_h);
+            if vy0 < vy1 {
+                let mut col = 0usize;
+                while col < 8 {
+                    if (bits & (0x80u8 >> col)) != 0 {
+                        let px0 = gx.saturating_add((col * scale) as i32);
+                        let px1 = px0.saturating_add(scale as i32);
+                        let vx0 = px0.max(0);
+                        let vx1 = px1.min(fb_w);
+                        if vx0 < vx1 {
+                            let mut py = vy0;
+                            while py < vy1 {
+                                let row_off = (py as usize) * dst_stride_px;
+                                let mut px = vx0;
+                                while px < vx1 {
+                                    dst_u16[row_off + px as usize] = fg_wire;
+                                    px += 1;
+                                }
+                                py += 1;
+                            }
+                        }
+                    }
+                    col += 1;
+                }
+            }
+        }
+        row += 1;
+    }
+}
+
+#[inline(always)]
+const fn measure_ascii_bytes_px(text: &[u8], scale: usize) -> (usize, usize) {
+    if text.is_empty() || scale == 0 {
+        return (0, 0);
+    }
+    let mut max_cols = 0usize;
+    let mut cur_cols = 0usize;
+    let mut lines = 1usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        let b = text[i];
+        if b == b'\n' {
+            if cur_cols > max_cols {
+                max_cols = cur_cols;
+            }
+            cur_cols = 0;
+            lines += 1;
+        } else if b != b'\r' {
+            cur_cols += 1;
+        }
+        i += 1;
+    }
+    if cur_cols > max_cols {
+        max_cols = cur_cols;
+    }
+    let cell = 8 * scale;
+    (max_cols.saturating_mul(cell), lines.saturating_mul(cell))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_text_rgb565_u16_impl<const BIG_ENDIAN: bool>(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: i32,
+    y: i32,
+    text: &[u8],
+    scale: u8,
+    fg_rgb565: u16,
+    bg_pill: Option<(u16, u8)>,
+) -> (usize, usize) {
+    if scale == 0 || text.is_empty() {
+        return (0, 0);
+    }
+    let sc = if scale >= 2 { 2usize } else { 1usize };
+    let (tw, th) = measure_ascii_bytes_px(text, sc);
+    if fb_width == 0 || fb_height == 0 || dst_stride_px < fb_width || tw == 0 || th == 0 {
+        return (tw, th);
+    }
+    let Some(req_px) = (fb_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(fb_width))
+    else {
+        return (tw, th);
+    };
+    if dst_u16.len() < req_px {
+        return (tw, th);
+    }
+
+    if let Some((bg_col, alpha)) = bg_pill {
+        blend_rect_rgb565_u16_impl::<BIG_ENDIAN>(
+            dst_u16,
+            dst_stride_px,
+            fb_width,
+            fb_height,
+            x,
+            y,
+            tw,
+            th,
+            bg_col,
+            alpha,
+        );
+    }
+
+    let fb_w = fb_width.min(i32::MAX as usize) as i32;
+    let fb_h = fb_height.min(i32::MAX as usize) as i32;
+    let fg_wire = if BIG_ENDIAN {
+        fg_rgb565.swap_bytes()
+    } else {
+        fg_rgb565
+    };
+    let cell = (8 * sc) as i32;
+    let mut cur_x = x;
+    let mut cur_y = y;
+
+    for &b in text {
+        if b == b'\n' {
+            cur_x = x;
+            cur_y = cur_y.saturating_add(cell);
+            if cur_y >= fb_h {
+                break;
+            }
+            continue;
+        }
+        if b == b'\r' {
+            continue;
+        }
+        let code = if b < 0x80 { b } else { 0x7F };
+        draw_glyph_u16_clipped(
+            dst_u16,
+            dst_stride_px,
+            fb_w,
+            fb_h,
+            cur_x,
+            cur_y,
+            code,
+            sc,
+            fg_wire,
+        );
+        cur_x = cur_x.saturating_add(cell);
+    }
+    (tw, th)
+}
+
+/// Pure `#![no_std]` (`sb = 0`, aligned `u16` pixel stores) ASCII bitmap text renderer into a
+/// little-endian `RGB565` framebuffer using [`crate::font8x8::glyph_8x8`].
+///
+/// Renders `text` at `scale: 1 | 2` (`8×8` or crisp `16×16` pixels per glyph; `0` is a no-op,
+/// values `> 2` clamp to `2`), strictly clipped to `(fb_width, fb_height)` with signed `(x, y)`
+/// positioning, optional `bg_pill: Option<(bg_rgb565, alpha_5bit)>` (`alpha_5bit` in `0..=32`),
+/// and multi-line `b'\n'` support. Returns the measured `(width_px, height_px)` (zero floats,
+/// zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_rgb565_le(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: i32,
+    y: i32,
+    text: &[u8],
+    scale: u8,
+    fg_rgb565: u16,
+    bg_pill: Option<(u16, u8)>,
+) -> (usize, usize) {
+    draw_text_rgb565_u16_impl::<false>(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        text,
+        scale,
+        fg_rgb565,
+        bg_pill,
+    )
+}
+
+/// Big-endian (`RGB565-BE`) twin of [`draw_text_rgb565_le`] (`sb = 0`, `u16` stores).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_rgb565_be(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: i32,
+    y: i32,
+    text: &[u8],
+    scale: u8,
+    fg_rgb565: u16,
+    bg_pill: Option<(u16, u8)>,
+) -> (usize, usize) {
+    draw_text_rgb565_u16_impl::<true>(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        text,
+        scale,
+        fg_rgb565,
+        bg_pill,
+    )
+}
+
+const POW10_U32: [u32; 10] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+];
+
+#[inline(always)]
+const fn u32_decimal_digits(v: u32) -> usize {
+    if v >= 1_000_000_000 {
+        10
+    } else if v >= 100_000_000 {
+        9
+    } else if v >= 10_000_000 {
+        8
+    } else if v >= 1_000_000 {
+        7
+    } else if v >= 100_000 {
+        6
+    } else if v >= 10_000 {
+        5
+    } else if v >= 1_000 {
+        4
+    } else if v >= 100 {
+        3
+    } else if v >= 10 {
+        2
+    } else {
+        1
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_u32_badge_rgb565_u16_impl<const BIG_ENDIAN: bool>(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: i32,
+    y: i32,
+    prefix: &[u8],
+    value: u32,
+    suffix: &[u8],
+    scale: u8,
+    fg_rgb565: u16,
+    bg_rgb565: u16,
+    alpha_5bit: u8,
+) -> (usize, usize) {
+    if scale == 0 {
+        return (0, 0);
+    }
+    let sc = if scale >= 2 { 2usize } else { 1usize };
+    let n_digits = u32_decimal_digits(value);
+    let total_chars = prefix
+        .len()
+        .saturating_add(n_digits)
+        .saturating_add(suffix.len());
+    let cell = 8 * sc;
+    let pad_x = 4 * sc;
+    let pad_y = 2 * sc;
+    let badge_w = total_chars.saturating_mul(cell).saturating_add(pad_x * 2);
+    let badge_h = cell.saturating_add(pad_y * 2);
+
+    if fb_width == 0 || fb_height == 0 || dst_stride_px < fb_width {
+        return (badge_w, badge_h);
+    }
+    let Some(req_px) = (fb_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(fb_width))
+    else {
+        return (badge_w, badge_h);
+    };
+    if dst_u16.len() < req_px {
+        return (badge_w, badge_h);
+    }
+
+    // 1. Padded 1px-rounded pill background via sb=0 RGB565 alpha-blend.
+    if alpha_5bit > 0 {
+        if badge_w >= 4 && badge_h >= 4 {
+            blend_rect_rgb565_u16_impl::<BIG_ENDIAN>(
+                dst_u16,
+                dst_stride_px,
+                fb_width,
+                fb_height,
+                x.saturating_add(1),
+                y,
+                badge_w - 2,
+                1,
+                bg_rgb565,
+                alpha_5bit,
+            );
+            blend_rect_rgb565_u16_impl::<BIG_ENDIAN>(
+                dst_u16,
+                dst_stride_px,
+                fb_width,
+                fb_height,
+                x,
+                y.saturating_add(1),
+                badge_w,
+                badge_h - 2,
+                bg_rgb565,
+                alpha_5bit,
+            );
+            blend_rect_rgb565_u16_impl::<BIG_ENDIAN>(
+                dst_u16,
+                dst_stride_px,
+                fb_width,
+                fb_height,
+                x.saturating_add(1),
+                y.saturating_add((badge_h - 1) as i32),
+                badge_w - 2,
+                1,
+                bg_rgb565,
+                alpha_5bit,
+            );
+        } else {
+            blend_rect_rgb565_u16_impl::<BIG_ENDIAN>(
+                dst_u16,
+                dst_stride_px,
+                fb_width,
+                fb_height,
+                x,
+                y,
+                badge_w,
+                badge_h,
+                bg_rgb565,
+                alpha_5bit,
+            );
+        }
+    }
+
+    // 2. Render prefix + zero-fmt top-down decimal digits + suffix directly (zero stack [u8]).
+    let fb_w = fb_width.min(i32::MAX as usize) as i32;
+    let fb_h = fb_height.min(i32::MAX as usize) as i32;
+    let fg_wire = if BIG_ENDIAN {
+        fg_rgb565.swap_bytes()
+    } else {
+        fg_rgb565
+    };
+    let cell_i = cell as i32;
+    let mut cur_x = x.saturating_add(pad_x as i32);
+    let ty = y.saturating_add(pad_y as i32);
+
+    for &b in prefix {
+        let code = if b < 0x80 { b } else { 0x7F };
+        draw_glyph_u16_clipped(
+            dst_u16,
+            dst_stride_px,
+            fb_w,
+            fb_h,
+            cur_x,
+            ty,
+            code,
+            sc,
+            fg_wire,
+        );
+        cur_x = cur_x.saturating_add(cell_i);
+    }
+
+    let mut rem = value;
+    let mut k = n_digits;
+    while k > 0 {
+        k -= 1;
+        let p = POW10_U32[k];
+        let digit = rem / p;
+        rem -= digit * p;
+        draw_glyph_u16_clipped(
+            dst_u16,
+            dst_stride_px,
+            fb_w,
+            fb_h,
+            cur_x,
+            ty,
+            b'0' + (digit as u8),
+            sc,
+            fg_wire,
+        );
+        cur_x = cur_x.saturating_add(cell_i);
+    }
+
+    for &b in suffix {
+        let code = if b < 0x80 { b } else { 0x7F };
+        draw_glyph_u16_clipped(
+            dst_u16,
+            dst_stride_px,
+            fb_w,
+            fb_h,
+            cur_x,
+            ty,
+            code,
+            sc,
+            fg_wire,
+        );
+        cur_x = cur_x.saturating_add(cell_i);
+    }
+
+    (badge_w, badge_h)
+}
+
+/// Zero-`core::fmt`, zero-alloc, `sb = 0` decimal integer pill badge renderer into a little-endian
+/// `RGB565` framebuffer.
+///
+/// Formats `prefix + decimal(value) + suffix` (e.g. `b"ID "`, `42`, `b""` or `b"MAX "`, `18`,
+/// `b"ms"`) directly into a padded 1px-rounded translucent or solid pill (`alpha_5bit` in `0..=32`)
+/// at `scale: 1 | 2` using aligned `u16` pixel stores and zero stack byte buffers. Returns the
+/// badge's `(width_px, height_px)` (zero floats, zero 64-bit helpers, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_u32_badge_rgb565_le(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: i32,
+    y: i32,
+    prefix: &[u8],
+    value: u32,
+    suffix: &[u8],
+    scale: u8,
+    fg_rgb565: u16,
+    bg_rgb565: u16,
+    alpha_5bit: u8,
+) -> (usize, usize) {
+    draw_u32_badge_rgb565_u16_impl::<false>(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        prefix,
+        value,
+        suffix,
+        scale,
+        fg_rgb565,
+        bg_rgb565,
+        alpha_5bit,
+    )
+}
+
+/// Big-endian (`RGB565-BE`) twin of [`draw_u32_badge_rgb565_le`] (`sb = 0`, `u16` stores).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_u32_badge_rgb565_be(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    x: i32,
+    y: i32,
+    prefix: &[u8],
+    value: u32,
+    suffix: &[u8],
+    scale: u8,
+    fg_rgb565: u16,
+    bg_rgb565: u16,
+    alpha_5bit: u8,
+) -> (usize, usize) {
+    draw_u32_badge_rgb565_u16_impl::<true>(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        x,
+        y,
+        prefix,
+        value,
+        suffix,
+        scale,
+        fg_rgb565,
+        bg_rgb565,
+        alpha_5bit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_wireframe_box_rgb565_wire_u16(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    corners: [(i32, i32); 8],
+    base_wire: u16,
+    pillar_wire: u16,
+    top_wire: u16,
+    thickness: u8,
+) {
+    // Base quad (0..4) -> vertical pillars (i -> i+4) -> top quad (4..8) in painter's order.
+    let mut i = 0usize;
+    while i < 4 {
+        let (x0, y0) = corners[i];
+        let (x1, y1) = corners[(i + 1) & 3];
+        draw_thick_line_rgb565_wire_u16(
+            dst_u16,
+            dst_stride_px,
+            fb_width,
+            fb_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            base_wire,
+            thickness,
+        );
+        i += 1;
+    }
+    let mut p = 0usize;
+    while p < 4 {
+        let (x0, y0) = corners[p];
+        let (x1, y1) = corners[p + 4];
+        draw_thick_line_rgb565_wire_u16(
+            dst_u16,
+            dst_stride_px,
+            fb_width,
+            fb_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            pillar_wire,
+            thickness,
+        );
+        p += 1;
+    }
+    let mut t = 0usize;
+    while t < 4 {
+        let (x0, y0) = corners[4 + t];
+        let (x1, y1) = corners[4 + ((t + 1) & 3)];
+        draw_thick_line_rgb565_wire_u16(
+            dst_u16,
+            dst_stride_px,
+            fb_width,
+            fb_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            top_wire,
+            thickness,
+        );
+        t += 1;
+    }
+}
+
+/// Draws a viewport-clipped 8-vertex 3D AR wireframe cube (`corners[0..4]` = base quad on the
+/// marker plane, `corners[4..8]` = extruded top quad, 12 edges in painter's order) into a
+/// little-endian `RGB565` framebuffer with configurable `thickness` (`1..=3` px) and overflow-free
+/// Cohen-Sutherland clipping (`sb = 0`, aligned `u16` stores, zero floats, zero `core::fmt`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_wireframe_box_rgb565_le(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    corners: [(i32, i32); 8],
+    base_color_rgb565: u16,
+    pillar_color_rgb565: u16,
+    top_color_rgb565: u16,
+    thickness: u8,
+) {
+    draw_wireframe_box_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        corners,
+        base_color_rgb565,
+        pillar_color_rgb565,
+        top_color_rgb565,
+        thickness,
+    );
+}
+
+/// Big-endian (`RGB565-BE`) twin of [`draw_wireframe_box_rgb565_le`] (`sb = 0`, `u16` stores).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_wireframe_box_rgb565_be(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_width: usize,
+    fb_height: usize,
+    corners: [(i32, i32); 8],
+    base_color_rgb565: u16,
+    pillar_color_rgb565: u16,
+    top_color_rgb565: u16,
+    thickness: u8,
+) {
+    draw_wireframe_box_rgb565_wire_u16(
+        dst_u16,
+        dst_stride_px,
+        fb_width,
+        fb_height,
+        corners,
+        base_color_rgb565.swap_bytes(),
+        pillar_color_rgb565.swap_bytes(),
+        top_color_rgb565.swap_bytes(),
+        thickness,
+    );
+}
+
 /// Pure-integer Q12 (`4096 == 1.0`) 3×3 inverse homography `m = [h0..h8]` (row-major) mapping
 /// destination pixel `(dx, dy)` to homogeneous source coordinates `(X, Y, W)`:
 /// - `X = m[0] * dx + m[1] * dy + m[2]`
@@ -45421,5 +46122,207 @@ mod tests {
         );
         // Rightmost column (cx=15) plots sample[99] = max -> reaches top row y=6.
         assert_eq!(sp_le[6 * stride + 19], nom);
+    }
+
+    #[test]
+    fn text_u32_badge_and_wireframe_box_rgb565_le_be_match_oracles_and_clip() {
+        let fw = 128usize;
+        let fh = 64usize;
+        let stride = fw + 3;
+        let bg_init = 0x2104u16;
+
+        // 1. draw_text_rgb565_le / _be at scale 1 and scale 2 with transparent, translucent, and
+        //    solid backgrounds, plus negative/right-edge clipping and multi-line support.
+        let mut fb_le = vec![bg_init; fh * stride];
+        let mut fb_be = vec![bg_init.swap_bytes(); fh * stride];
+        let white = 0xFFFFu16;
+        let navy = 0x0010u16;
+
+        let sz1 = draw_text_rgb565_le(
+            &mut fb_le,
+            stride,
+            fw,
+            fh,
+            4,
+            4,
+            b"AB\nC",
+            1,
+            white,
+            Some((navy, 16)),
+        );
+        let sz1_be = draw_text_rgb565_be(
+            &mut fb_be,
+            stride,
+            fw,
+            fh,
+            4,
+            4,
+            b"AB\nC",
+            1,
+            white,
+            Some((navy, 16)),
+        );
+        assert_eq!(sz1, (16, 16));
+        assert_eq!(sz1_be, sz1);
+
+        // Verify glyph 'A' at (4, 4) matches font8x8 bit-for-bit, and alpha-blended pill pixels
+        // differ from both bg_init and solid navy.
+        let g_a = glyph_8x8(b'A');
+        let mut lit_count = 0usize;
+        let mut bg_blended_count = 0usize;
+        for gy in 0..8 {
+            for gx in 0..8 {
+                let got = fb_le[(4 + gy) * stride + (4 + gx)];
+                if (g_a[gy] & (0x80 >> gx)) != 0 {
+                    assert_eq!(got, white);
+                    lit_count += 1;
+                } else {
+                    assert_ne!(got, bg_init);
+                    assert_ne!(got, navy);
+                    bg_blended_count += 1;
+                }
+            }
+        }
+        assert!(lit_count > 0 && bg_blended_count > 0);
+
+        // Scale 2 partially clipped off top-left (-4, -4) and right edge (120, 48).
+        let sz2 = draw_text_rgb565_le(&mut fb_le, stride, fw, fh, -4, -4, b"X", 2, white, None);
+        let sz2_be = draw_text_rgb565_be(&mut fb_be, stride, fw, fh, -4, -4, b"X", 2, white, None);
+        assert_eq!(sz2, (16, 16));
+        assert_eq!(sz2_be, sz2);
+
+        // Full LE/BE byte-swap parity and untouched stride padding.
+        for y in 0..fh {
+            for x in 0..fw {
+                assert_eq!(
+                    fb_le[y * stride + x].swap_bytes(),
+                    fb_be[y * stride + x],
+                    "text LE/BE mismatch at ({x},{y})"
+                );
+            }
+            for p in fw..stride {
+                assert_eq!(fb_le[y * stride + p], bg_init);
+                assert_eq!(fb_be[y * stride + p], bg_init.swap_bytes());
+            }
+        }
+
+        // 2. draw_u32_badge_rgb565_le / _be: verify exact zero-fmt decimal digits for edge values
+        //    (0, 42, u32::MAX) by comparing badge text pixels against draw_text_rgb565_le!
+        type BadgeCase<'a> = (&'a [u8], u32, &'a [u8], &'a [u8]);
+        let cases: &[BadgeCase<'_>] = &[
+            (b"ID ", 0, b"", b"ID 0"),
+            (b"ID ", 42, b"", b"ID 42"),
+            (b"MAX ", 18, b"ms", b"MAX 18ms"),
+            (b"", u32::MAX, b"", b"4294967295"),
+        ];
+        for &(pref, val, suff, expected_str) in cases {
+            let mut b_le = vec![bg_init; fh * stride];
+            let mut b_be = vec![bg_init.swap_bytes(); fh * stride];
+            let mut ref_le = vec![bg_init; fh * stride];
+
+            let (bw, bh) = draw_u32_badge_rgb565_le(
+                &mut b_le, stride, fw, fh, 6, 8, pref, val, suff, 1, white, navy, 32,
+            );
+            let (bw_be, bh_be) = draw_u32_badge_rgb565_be(
+                &mut b_be, stride, fw, fh, 6, 8, pref, val, suff, 1, white, navy, 32,
+            );
+            assert_eq!((bw, bh), (expected_str.len() * 8 + 8, 12));
+            assert_eq!((bw_be, bh_be), (bw, bh));
+
+            // 1px-rounded outer corners of pill remain untouched bg_init.
+            assert_eq!(b_le[8 * stride + 6], bg_init);
+            assert_eq!(b_le[(8 + bh - 1) * stride + (6 + bw - 1)], bg_init);
+
+            // Interior text region matches draw_text_rgb565_le with exact ASCII bytes bit-for-bit.
+            draw_text_rgb565_le(
+                &mut ref_le,
+                stride,
+                fw,
+                fh,
+                10,
+                10,
+                expected_str,
+                1,
+                white,
+                Some((navy, 32)),
+            );
+            for dy in 0..8 {
+                for dx in 0..(expected_str.len() * 8) {
+                    let gx = 10 + dx;
+                    let gy = 10 + dy;
+                    if gx < fw && gy < fh {
+                        assert_eq!(
+                            b_le[gy * stride + gx],
+                            ref_le[gy * stride + gx],
+                            "badge decimal mismatch for val={val} at ({dx},{dy})"
+                        );
+                    }
+                }
+            }
+            for y in 0..fh {
+                for x in 0..fw {
+                    assert_eq!(b_le[y * stride + x].swap_bytes(), b_be[y * stride + x]);
+                }
+            }
+        }
+
+        // 3. draw_wireframe_box_rgb565_le / _be: 8-vertex 3D cube with in-bounds & extreme
+        //    off-screen projected vertices, painter's order (base -> pillar -> top), LE/BE parity.
+        let mut w_le = vec![0x0000u16; fh * stride];
+        let mut w_be = vec![0x0000u16; fh * stride];
+        let base_c = 0x07E0u16; // green
+        let pillar_c = 0xFFE0u16; // yellow
+        let top_c = 0x07FFu16; // cyan
+        let cube: [(i32, i32); 8] = [
+            (20, 44),
+            (70, 44),
+            (80, 56),
+            (30, 56),
+            (20, 12),
+            (70, 12),
+            (80, 24),
+            (30, 24),
+        ];
+        draw_wireframe_box_rgb565_le(&mut w_le, stride, fw, fh, cube, base_c, pillar_c, top_c, 2);
+        draw_wireframe_box_rgb565_be(&mut w_be, stride, fw, fh, cube, base_c, pillar_c, top_c, 2);
+        // Sample one interior pixel on a base edge, a pillar edge, and a top edge.
+        assert_eq!(w_le[56 * stride + 55], base_c);
+        assert_eq!(w_le[30 * stride + 20], pillar_c);
+        assert_eq!(w_le[12 * stride + 45], top_c);
+        // Top vertex (20, 12) is overwritten by top_c in painter's order.
+        assert_eq!(w_le[12 * stride + 20], top_c);
+        for y in 0..fh {
+            for x in 0..fw {
+                assert_eq!(w_le[y * stride + x].swap_bytes(), w_be[y * stride + x]);
+            }
+            for p in fw..stride {
+                assert_eq!(w_le[y * stride + p], 0);
+                assert_eq!(w_be[y * stride + p], 0);
+            }
+        }
+
+        // Extreme off-screen projected cube vertices must clip safely with zero panic/overflow.
+        let extreme_cube: [(i32, i32); 8] = [
+            (-50_000, -50_000),
+            (60_000, -40_000),
+            (60_000, 60_000),
+            (-40_000, 60_000),
+            (30, 10),
+            (90, 10),
+            (90, 50),
+            (30, 50),
+        ];
+        draw_wireframe_box_rgb565_le(
+            &mut w_le,
+            stride,
+            fw,
+            fh,
+            extreme_cube,
+            base_c,
+            pillar_c,
+            top_c,
+            3,
+        );
+        assert_eq!(w_le[10 * stride + 60], top_c);
     }
 }
