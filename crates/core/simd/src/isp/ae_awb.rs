@@ -2451,10 +2451,1207 @@ pub fn sharpen_3x3_r8_band(
     }
 }
 
+/// Pure-integer AE/AWB metering statistics accumulated over strided bands of packed `UYVY` or
+/// `RAW8` Bayer frames.
+///
+/// Band workers accumulate independent [`AeAwbStats`] values and combine them with
+/// [`AeAwbStats::merge`] or [`AeAwbStats::merged`] (exact associative/commutative reduction,
+/// zero allocation, zero floating-point, zero 64-bit division).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AeAwbStats {
+    /// Sum of sampled luma values (`0..=255` per sample).
+    pub sum_luma: u64,
+    /// Sum of red channel values (`0..=255` per sample).
+    pub sum_r: u64,
+    /// Sum of green channel values (`0..=255` per sample).
+    pub sum_g: u64,
+    /// Sum of blue channel values (`0..=255` per sample).
+    pub sum_b: u64,
+    /// Number of accumulated pixel/quad samples.
+    pub sample_count: u32,
+    /// Number of samples with `luma >= highlight_thresh`.
+    pub clipped_high: u32,
+    /// Number of samples with `luma <= shadow_thresh`.
+    pub clipped_low: u32,
+    /// Minimum luma observed (`255` when empty; stored as `u32` so RV32 codegen stays `sb = 0`).
+    pub min_luma: u32,
+    /// Maximum luma observed (`0` when empty; stored as `u32` so RV32 codegen stays `sb = 0`).
+    pub max_luma: u32,
+}
+
+impl Default for AeAwbStats {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Rounded permille `((num * 1000 + den / 2) / den).min(1000)` in pure 32-bit arithmetic.
+#[inline(always)]
+const fn ratio_permille_32bit(mut num: u32, mut den: u32) -> u16 {
+    if den == 0 {
+        return 0;
+    }
+    while num > 4_000_000 {
+        num >>= 1;
+        den >>= 1;
+    }
+    if den == 0 {
+        return 1000;
+    }
+    let v = (num * 1000 + (den >> 1)) / den;
+    if v > 1000 { 1000 } else { v as u16 }
+}
+
+impl AeAwbStats {
+    /// Identity element for [`Self::merge`].
+    pub const fn empty() -> Self {
+        Self {
+            sum_luma: 0,
+            sum_r: 0,
+            sum_g: 0,
+            sum_b: 0,
+            sample_count: 0,
+            clipped_high: 0,
+            clipped_low: 0,
+            min_luma: 255,
+            max_luma: 0,
+        }
+    }
+
+    /// Returns `true` if no samples were accumulated.
+    pub const fn is_empty(&self) -> bool {
+        self.sample_count == 0
+    }
+
+    /// Merges `other` into `self` in place (associative/commutative band reduction).
+    pub fn merge(&mut self, other: &Self) {
+        *self = self.merged(*other);
+    }
+
+    /// Returns the combined statistics of `self` and `other`.
+    pub const fn merged(self, other: Self) -> Self {
+        Self {
+            sum_luma: self.sum_luma + other.sum_luma,
+            sum_r: self.sum_r + other.sum_r,
+            sum_g: self.sum_g + other.sum_g,
+            sum_b: self.sum_b + other.sum_b,
+            sample_count: self.sample_count + other.sample_count,
+            clipped_high: self.clipped_high + other.clipped_high,
+            clipped_low: self.clipped_low + other.clipped_low,
+            min_luma: if other.min_luma < self.min_luma {
+                other.min_luma
+            } else {
+                self.min_luma
+            },
+            max_luma: if other.max_luma > self.max_luma {
+                other.max_luma
+            } else {
+                self.max_luma
+            },
+        }
+    }
+
+    /// Rounded integer mean luma (`0..=255`; `0` when empty).
+    pub const fn mean_luma(&self) -> u8 {
+        mean_u8_32bit(self.sum_luma, self.sample_count as u64)
+    }
+
+    /// Rounded integer mean red channel (`0..=255`; `0` when empty).
+    pub const fn mean_r(&self) -> u8 {
+        mean_u8_32bit(self.sum_r, self.sample_count as u64)
+    }
+
+    /// Rounded integer mean green channel (`0..=255`; `0` when empty).
+    pub const fn mean_g(&self) -> u8 {
+        mean_u8_32bit(self.sum_g, self.sample_count as u64)
+    }
+
+    /// Rounded integer mean blue channel (`0..=255`; `0` when empty).
+    pub const fn mean_b(&self) -> u8 {
+        mean_u8_32bit(self.sum_b, self.sample_count as u64)
+    }
+
+    /// Highlight-clipped sample fraction in permille (`0..=1000`).
+    pub const fn highlight_permille(&self) -> u16 {
+        ratio_permille_32bit(self.clipped_high, self.sample_count)
+    }
+
+    /// Shadow-clipped sample fraction in permille (`0..=1000`).
+    pub const fn shadow_permille(&self) -> u16 {
+        ratio_permille_32bit(self.clipped_low, self.sample_count)
+    }
+
+    /// Pure-integer gray-world AWB gains `[r_gain_q8, 256, b_gain_q8]` (`256 == 1.0x`), clamped
+    /// to `[min_gain_q8, max_gain_q8]`. Returns `[256, 256, 256]` when any channel sum is zero.
+    pub const fn gray_world_gains_q8(&self, min_gain_q8: u16, max_gain_q8: u16) -> [u16; 3] {
+        let mut r = self.sum_r;
+        let mut g = self.sum_g;
+        let mut b = self.sum_b;
+        if r == 0 || g == 0 || b == 0 {
+            return [256, 256, 256];
+        }
+        let lo = if min_gain_q8 == 0 { 1 } else { min_gain_q8 } as u32;
+        let hi = if max_gain_q8 < lo as u16 {
+            lo
+        } else {
+            max_gain_q8 as u32
+        };
+        while r > 0x00FF_FFFF || g > 0x00FF_FFFF || b > 0x00FF_FFFF {
+            r >>= 1;
+            g >>= 1;
+            b >>= 1;
+        }
+        if r == 0 || b == 0 {
+            return [256, 256, 256];
+        }
+        let r32 = r as u32;
+        let g32 = g as u32;
+        let b32 = b as u32;
+        let rg = ((g32 << 8) + (r32 >> 1)) / r32;
+        let bg = ((g32 << 8) + (b32 >> 1)) / b32;
+        let rg_c = if rg < lo {
+            lo
+        } else if rg > hi {
+            hi
+        } else {
+            rg
+        };
+        let bg_c = if bg < lo {
+            lo
+        } else if bg > hi {
+            hi
+        } else {
+            bg
+        };
+        [rg_c as u16, 256, bg_c as u16]
+    }
+}
+
+/// Single-pass `#![no_std]` aligned-`u32` AE/AWB statistics over rows `y_range` of a packed
+/// `YUV422` `UYVY` frame (`[U0, Y0, V0, Y1]` per little-endian `u32` word).
+///
+/// Visits rows `y` in `y_range` with `y < height` and `y % row_step.max(1) == 0`, and macropixel
+/// columns `0, col_step, 2 * col_step, ...` (`col_step = col_step_pairs.max(1)`) within
+/// `0..(width_px / 2)`. Partitioning `0..height` at any boundary and combining with
+/// [`AeAwbStats::merge`] produces bit-exact identical results to running `0..height`.
+///
+/// Uses aligned `u32` loads (`sb = 0` on RV32), pure 32-bit BT.601 integer RGB accumulation,
+/// zero floating-point, zero 64-bit division, zero allocation, and zero formatting/panics.
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_ae_stats_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step_pairs: usize,
+    shadow_thresh: u8,
+    highlight_thresh: u8,
+) -> AeAwbStats {
+    let pairs = width_px / 2;
+    if pairs == 0 || height == 0 || y_range.is_empty() || src_stride_u32 < pairs {
+        return AeAwbStats::empty();
+    }
+    let y_end = y_range.end.min(height);
+    if y_range.start >= y_end {
+        return AeAwbStats::empty();
+    }
+    let Some(req_words) = (y_end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(pairs))
+    else {
+        return AeAwbStats::empty();
+    };
+    if src_u32.len() < req_words {
+        return AeAwbStats::empty();
+    }
+
+    let rstep = row_step.max(1);
+    let cstep = col_step_pairs.max(1);
+    let first_y = y_range.start.div_ceil(rstep) * rstep;
+    if first_y >= y_end {
+        return AeAwbStats::empty();
+    }
+
+    let shadow_t = u32::from(shadow_thresh);
+    let high_t = u32::from(highlight_thresh);
+
+    let mut sum_luma = 0u64;
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut sample_count = 0u32;
+    let mut clipped_high = 0u32;
+    let mut clipped_low = 0u32;
+    let mut min_luma = 255u32;
+    let mut max_luma = 0u32;
+
+    let mut y = first_y;
+    while y < y_end {
+        let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + pairs];
+        let mut row_luma = 0u32;
+        let mut row_r = 0u32;
+        let mut row_g = 0u32;
+        let mut row_b = 0u32;
+        let mut row_pairs = 0u32;
+
+        let mut x = 0usize;
+        while x < pairs {
+            let w = row[x];
+            let u = w & 0xFF;
+            let y0 = (w >> 8) & 0xFF;
+            let v = (w >> 16) & 0xFF;
+            let y1 = w >> 24;
+
+            row_luma += y0 + y1;
+            clipped_high += u32::from(y0 >= high_t) + u32::from(y1 >= high_t);
+            clipped_low += u32::from(y0 <= shadow_t) + u32::from(y1 <= shadow_t);
+
+            let lo = if y0 < y1 { y0 } else { y1 };
+            let hi = if y0 > y1 { y0 } else { y1 };
+            if lo < min_luma {
+                min_luma = lo;
+            }
+            if hi > max_luma {
+                max_luma = hi;
+            }
+
+            // Full-range BT.601 pair RGB (scaled by 2 for the 2 pixels sharing U/V).
+            let y_avg = ((y0 + y1 + 1) >> 1) as i32;
+            let du = u as i32 - 128;
+            let dv = v as i32 - 128;
+            let r = (y_avg + ((359 * dv + 128) >> 8)).clamp(0, 255) as u32;
+            let g = (y_avg - ((88 * du + 183 * dv + 128) >> 8)).clamp(0, 255) as u32;
+            let b = (y_avg + ((454 * du + 128) >> 8)).clamp(0, 255) as u32;
+            row_r += r << 1;
+            row_g += g << 1;
+            row_b += b << 1;
+            row_pairs += 1;
+
+            x += cstep;
+        }
+
+        sum_luma += u64::from(row_luma);
+        sum_r += u64::from(row_r);
+        sum_g += u64::from(row_g);
+        sum_b += u64::from(row_b);
+        sample_count += row_pairs << 1;
+        y += rstep;
+    }
+
+    AeAwbStats {
+        sum_luma,
+        sum_r,
+        sum_g,
+        sum_b,
+        sample_count,
+        clipped_high,
+        clipped_low,
+        min_luma,
+        max_luma,
+    }
+}
+
+/// Internal SWAR implementation of [`bayer8_ae_awb_stats_band`].
+/// `G_ANTI_DIAG`: `true` for `Rggb`/`Bggr` (green at `to`/`be`), `false` for `Grbg`/`Gbrg`
+/// (green at `te`/`bo`). `swap_rb` swaps red and blue after accumulation.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn bayer8_ae_awb_stats_band_impl<const G_ANTI_DIAG: bool>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    swap_rb: bool,
+    y_range: Range<usize>,
+    quad_step: usize,
+    shadow_thresh: u8,
+    highlight_thresh: u8,
+) -> AeAwbStats {
+    let quads_x = width_px / 2;
+    let row_words = width_px.div_ceil(4);
+    if quads_x == 0 || height < 2 || y_range.is_empty() || src_stride_u32 < row_words {
+        return AeAwbStats::empty();
+    }
+    let last_y_excl = y_range.end.min(height - 1);
+    let step = quad_step.max(1);
+    let row_stride_y = 2 * step;
+    let first_y = y_range.start.div_ceil(row_stride_y) * row_stride_y;
+    if first_y >= last_y_excl {
+        return AeAwbStats::empty();
+    }
+    let last_visited_top = first_y + ((last_y_excl - 1 - first_y) / row_stride_y) * row_stride_y;
+    let Some(req_words) = (last_visited_top + 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return AeAwbStats::empty();
+    };
+    if src_u32.len() < req_words {
+        return AeAwbStats::empty();
+    }
+
+    let mut sum_luma = 0u64;
+    let mut sum_c0 = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_c1 = 0u64;
+    let mut sample_count = 0u32;
+    let mut clipped_high = 0u32;
+    let mut clipped_low = 0u32;
+    let mut min_luma = 255u32;
+    let mut max_luma = 0u32;
+
+    const MASK: u32 = 0x00FF_00FF;
+    const ROUND_G: u32 = 0x0001_0001;
+    const ROUND_LUMA: u32 = 0x0002_0002;
+    const FLAG_BIT: u32 = 0x0100_0100;
+
+    let hi_b = 256u32 - u32::from(highlight_thresh);
+    let hi_bias = hi_b | (hi_b << 16);
+    let lo_b = 256u32 + u32::from(shadow_thresh);
+    let lo_bias = lo_b | (lo_b << 16);
+    let shadow_t = u32::from(shadow_thresh);
+    let high_t = u32::from(highlight_thresh);
+
+    if step == 1 {
+        let full_words = quads_x / 2;
+        let has_tail_quad = (quads_x & 1) != 0;
+        let mut y = first_y;
+        while y < last_y_excl {
+            let top = &src_u32[y * src_stride_u32..y * src_stride_u32 + row_words];
+            let bot = &src_u32[(y + 1) * src_stride_u32..(y + 1) * src_stride_u32 + row_words];
+
+            let mut w_idx = 0usize;
+            while w_idx < full_words {
+                let blk_end = (w_idx + 128).min(full_words);
+                let mut acc_luma = 0u32;
+                let mut acc_c0 = 0u32;
+                let mut acc_g = 0u32;
+                let mut acc_c1 = 0u32;
+                let mut acc_hi = 0u32;
+                let mut acc_lo = 0u32;
+
+                while w_idx < blk_end {
+                    let tw = top[w_idx];
+                    let bw = bot[w_idx];
+                    let te = tw & MASK;
+                    let to = (tw >> 8) & MASK;
+                    let be = bw & MASK;
+                    let bo = (bw >> 8) & MASK;
+
+                    let (c0_2, g2, c1_2) = if G_ANTI_DIAG {
+                        (
+                            te,
+                            (to.wrapping_add(be).wrapping_add(ROUND_G) >> 1) & MASK,
+                            bo,
+                        )
+                    } else {
+                        (
+                            to,
+                            (te.wrapping_add(bo).wrapping_add(ROUND_G) >> 1) & MASK,
+                            be,
+                        )
+                    };
+                    let luma2 = (te
+                        .wrapping_add(to)
+                        .wrapping_add(be)
+                        .wrapping_add(bo)
+                        .wrapping_add(ROUND_LUMA)
+                        >> 2)
+                        & MASK;
+
+                    acc_c0 = acc_c0.wrapping_add(c0_2);
+                    acc_g = acc_g.wrapping_add(g2);
+                    acc_c1 = acc_c1.wrapping_add(c1_2);
+                    acc_luma = acc_luma.wrapping_add(luma2);
+                    acc_hi = acc_hi.wrapping_add((luma2.wrapping_add(hi_bias) & FLAG_BIT) >> 8);
+                    acc_lo = acc_lo.wrapping_add((lo_bias.wrapping_sub(luma2) & FLAG_BIT) >> 8);
+
+                    let l0 = luma2 & 0xFF;
+                    let l1 = luma2 >> 16;
+                    let mn = if l0 < l1 { l0 } else { l1 };
+                    let mx = if l0 > l1 { l0 } else { l1 };
+                    if mn < min_luma {
+                        min_luma = mn;
+                    }
+                    if mx > max_luma {
+                        max_luma = mx;
+                    }
+                    w_idx += 1;
+                }
+
+                sum_luma += fold_u16_lanes(acc_luma);
+                sum_c0 += fold_u16_lanes(acc_c0);
+                sum_g += fold_u16_lanes(acc_g);
+                sum_c1 += fold_u16_lanes(acc_c1);
+                clipped_high += fold_u16_lanes(acc_hi) as u32;
+                clipped_low += fold_u16_lanes(acc_lo) as u32;
+            }
+
+            if has_tail_quad {
+                let tw = top[full_words];
+                let bw = bot[full_words];
+                let te = tw & 0xFF;
+                let to = (tw >> 8) & 0xFF;
+                let be = bw & 0xFF;
+                let bo = (bw >> 8) & 0xFF;
+                let (c0, g, c1) = if G_ANTI_DIAG {
+                    (te, (to + be + 1) >> 1, bo)
+                } else {
+                    (to, (te + bo + 1) >> 1, be)
+                };
+                let luma = (te + to + be + bo + 2) >> 2;
+                sum_luma += u64::from(luma);
+                sum_c0 += u64::from(c0);
+                sum_g += u64::from(g);
+                sum_c1 += u64::from(c1);
+                clipped_high += u32::from(luma >= high_t);
+                clipped_low += u32::from(luma <= shadow_t);
+                if luma < min_luma {
+                    min_luma = luma;
+                }
+                if luma > max_luma {
+                    max_luma = luma;
+                }
+            }
+
+            sample_count += quads_x as u32;
+            y += 2;
+        }
+    } else {
+        let mut y = first_y;
+        while y < last_y_excl {
+            let top = &src_u32[y * src_stride_u32..y * src_stride_u32 + row_words];
+            let bot = &src_u32[(y + 1) * src_stride_u32..(y + 1) * src_stride_u32 + row_words];
+            let mut row_luma = 0u32;
+            let mut row_c0 = 0u32;
+            let mut row_g = 0u32;
+            let mut row_c1 = 0u32;
+            let mut row_cnt = 0u32;
+
+            let mut qx = 0usize;
+            while qx < quads_x {
+                let shift = (qx & 1) << 4;
+                let tw = top[qx >> 1] >> shift;
+                let bw = bot[qx >> 1] >> shift;
+                let te = tw & 0xFF;
+                let to = (tw >> 8) & 0xFF;
+                let be = bw & 0xFF;
+                let bo = (bw >> 8) & 0xFF;
+
+                let (c0, g, c1) = if G_ANTI_DIAG {
+                    (te, (to + be + 1) >> 1, bo)
+                } else {
+                    (to, (te + bo + 1) >> 1, be)
+                };
+                let luma = (te + to + be + bo + 2) >> 2;
+                row_luma += luma;
+                row_c0 += c0;
+                row_g += g;
+                row_c1 += c1;
+                clipped_high += u32::from(luma >= high_t);
+                clipped_low += u32::from(luma <= shadow_t);
+                if luma < min_luma {
+                    min_luma = luma;
+                }
+                if luma > max_luma {
+                    max_luma = luma;
+                }
+                row_cnt += 1;
+                qx += step;
+            }
+
+            sum_luma += u64::from(row_luma);
+            sum_c0 += u64::from(row_c0);
+            sum_g += u64::from(row_g);
+            sum_c1 += u64::from(row_c1);
+            sample_count += row_cnt;
+            y += row_stride_y;
+        }
+    }
+
+    let (sum_r, sum_b) = if swap_rb {
+        (sum_c1, sum_c0)
+    } else {
+        (sum_c0, sum_c1)
+    };
+    AeAwbStats {
+        sum_luma,
+        sum_r,
+        sum_g,
+        sum_b,
+        sample_count,
+        clipped_high,
+        clipped_low,
+        min_luma,
+        max_luma,
+    }
+}
+
+/// Single-pass `#![no_std]` aligned-`u32` SWAR AE/AWB statistics over full-resolution rows
+/// `y_range` of a `width_px × height` `RAW8` Bayer frame.
+///
+/// Visits every complete 2×2 Bayer quad whose even top row `y` is in `y_range`, has a bottom
+/// partner `y + 1 < height`, and satisfies `(y / 2) % step == 0` (`step = quad_step.max(1)`),
+/// at quad columns `qx = 0, step, 2 * step, ...` with `2 * qx + 1 < width_px`.
+///
+/// Splitting `0..height` at any boundary and merging with [`AeAwbStats::merge`] yields bit-exact
+/// identical results to running `0..height`. Uses aligned `u32` loads (`sb = 0` on RV32),
+/// branchless 16-bit-lane SWAR accumulation for `step == 1`, zero floating-point, zero 64-bit
+/// division, zero allocation, and zero formatting/panics.
+#[allow(clippy::too_many_arguments)]
+pub fn bayer8_ae_awb_stats_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    pattern: CfaOrder,
+    y_range: Range<usize>,
+    quad_step: usize,
+    shadow_thresh: u8,
+    highlight_thresh: u8,
+) -> AeAwbStats {
+    match pattern {
+        CfaOrder::Rggb => bayer8_ae_awb_stats_band_impl::<true>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            false,
+            y_range,
+            quad_step,
+            shadow_thresh,
+            highlight_thresh,
+        ),
+        CfaOrder::Bggr => bayer8_ae_awb_stats_band_impl::<true>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            true,
+            y_range,
+            quad_step,
+            shadow_thresh,
+            highlight_thresh,
+        ),
+        CfaOrder::Grbg => bayer8_ae_awb_stats_band_impl::<false>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            false,
+            y_range,
+            quad_step,
+            shadow_thresh,
+            highlight_thresh,
+        ),
+        CfaOrder::Gbrg => bayer8_ae_awb_stats_band_impl::<false>(
+            src_u32,
+            src_stride_u32,
+            width_px,
+            height,
+            true,
+            y_range,
+            quad_step,
+            shadow_thresh,
+            highlight_thresh,
+        ),
+    }
+}
+
+/// Convergence state reported by [`AutoExposureController`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum AeState {
+    /// Scene luma is settled within the target deadband / hysteresis hold band.
+    Converged = 0,
+    /// Controller is actively stepping exposure and/or gain toward `target_luma`.
+    Searching = 1,
+    /// Exposure and gain are at the lower rail while the scene remains too bright.
+    ClampedMin = 2,
+    /// Exposure and gain are at the upper rail while the scene remains too dark.
+    ClampedMax = 3,
+}
+
+/// Configuration for [`AutoExposureController`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoExposureConfig {
+    /// Target mean scene luma (`1..=254`, e.g. `112`).
+    pub target_luma: u8,
+    /// Inner deadband (`±deadband`) to enter [`AeState::Converged`].
+    pub deadband: u8,
+    /// Additional hysteresis margin (`±(deadband + hysteresis)`) required to leave
+    /// [`AeState::Converged`] once settled, preventing frame-to-frame hunting.
+    pub hysteresis: u8,
+    /// Right-shift damping (`0` = full step, `2` = 1/4 step per frame).
+    pub step_shift: u32,
+    /// Consecutive frames outside the hysteresis exit band required before unlocking from
+    /// [`AeState::Converged`] (`>= 1`).
+    pub unlock_frames: u8,
+    /// Highlight-clipping pull-down threshold in permille (`0..=1000`, e.g. `50` = 5%; `0` disables).
+    pub highlight_limit_permille: u16,
+    /// Minimum sensor exposure time in microseconds (`>= 1`).
+    pub min_exposure_us: u32,
+    /// Maximum sensor exposure time in microseconds (`>= min_exposure_us`).
+    pub max_exposure_us: u32,
+    /// Minimum analog gain in Q8 fixed point (`>= 256`, `256 == 1.0x`).
+    pub min_gain_q8: u16,
+    /// Maximum analog gain in Q8 fixed point (`>= min_gain_q8`, e.g. `2048 == 8.0x`).
+    pub max_gain_q8: u16,
+    /// Shutter vs analog gain split strategy.
+    pub priority: AePriority,
+}
+
+impl Default for AutoExposureConfig {
+    fn default() -> Self {
+        Self::fps_30()
+    }
+}
+
+impl AutoExposureConfig {
+    /// Default 30 FPS streaming configuration (`max_exposure_us = 32_000`, `1x..=8x` gain).
+    pub const fn fps_30() -> Self {
+        Self {
+            target_luma: 112,
+            deadband: 6,
+            hysteresis: 6,
+            step_shift: 2,
+            unlock_frames: 2,
+            highlight_limit_permille: 50,
+            min_exposure_us: 100,
+            max_exposure_us: 32_000,
+            min_gain_q8: 256,
+            max_gain_q8: 2048,
+            priority: AePriority::FpsFirst,
+        }
+    }
+
+    /// Default 60 FPS streaming configuration (`max_exposure_us = 15_500`, `1x..=8x` gain).
+    pub const fn fps_60() -> Self {
+        Self {
+            target_luma: 112,
+            deadband: 6,
+            hysteresis: 6,
+            step_shift: 2,
+            unlock_frames: 2,
+            highlight_limit_permille: 50,
+            min_exposure_us: 100,
+            max_exposure_us: 15_500,
+            min_gain_q8: 256,
+            max_gain_q8: 2048,
+            priority: AePriority::FpsFirst,
+        }
+    }
+
+    #[inline(always)]
+    const fn bounds(&self) -> (u32, u32, u16, u16) {
+        let min_exp = if self.min_exposure_us == 0 {
+            1
+        } else {
+            self.min_exposure_us
+        };
+        let max_exp = if self.max_exposure_us < min_exp {
+            min_exp
+        } else {
+            self.max_exposure_us
+        };
+        let min_gain = if self.min_gain_q8 < 256 {
+            256
+        } else {
+            self.min_gain_q8
+        };
+        let max_gain = if self.max_gain_q8 < min_gain {
+            min_gain
+        } else {
+            self.max_gain_q8
+        };
+        (min_exp, max_exp, min_gain, max_gain)
+    }
+}
+
+/// Panic-free `u32` clamp (avoids `Ord::clamp`'s `core::panicking::panic_fmt` on RV32).
+#[inline(always)]
+const fn clamp_u32_nofmt(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Pure-32-bit saturating Q8 multiply `((val * q8 + 128) >> 8)` with zero `u64` helpers.
+#[inline(always)]
+const fn mul_q8_32bit(val: u32, q8: u16) -> u32 {
+    let q = q8 as u32;
+    let hi = (val >> 8).saturating_mul(q);
+    let lo = ((val & 0xFF) * q + 128) >> 8;
+    hi.saturating_add(lo)
+}
+
+/// Pure-32-bit rounded `(ev * 256) / exp` clamped to `u16::MAX` (zero `u64` helpers).
+#[inline(always)]
+const fn div_ev_by_exp_q8_32bit(mut ev: u32, mut exp: u32) -> u16 {
+    if exp == 0 {
+        return u16::MAX;
+    }
+    while ev > (u32::MAX / 256) - 1 {
+        ev >>= 1;
+        exp >>= 1;
+        if exp == 0 {
+            return u16::MAX;
+        }
+    }
+    let v = (ev * 256 + (exp >> 1)) / exp;
+    if v > u16::MAX as u32 {
+        u16::MAX
+    } else {
+        v as u16
+    }
+}
+
+/// Pure-32-bit rounded `(ev * 256) / gain_q8` (zero `u64` helpers).
+#[inline(always)]
+const fn div_ev_by_gain_32bit(mut ev: u32, gain_q8: u16) -> u32 {
+    let mut g = gain_q8 as u32;
+    if g == 0 {
+        return u32::MAX;
+    }
+    while ev > (u32::MAX / 256) - 1 {
+        ev >>= 1;
+        g >>= 1;
+        if g == 0 {
+            return u32::MAX;
+        }
+    }
+    (ev * 256 + (g >> 1)) / g
+}
+
+/// Splits unified `ev_units` into `(exposure_us, gain_q8)` using pure 32-bit integer arithmetic.
+const fn split_ev_32bit(
+    ev_units: u32,
+    min_exp: u32,
+    max_exp: u32,
+    min_gain: u16,
+    max_gain: u16,
+    priority: AePriority,
+) -> (u32, u16) {
+    let (exp, gain) = match priority {
+        AePriority::LowNoiseFirst => {
+            let max_shutter_ev = mul_q8_32bit(max_exp, min_gain);
+            if ev_units <= max_shutter_ev {
+                let e = div_ev_by_gain_32bit(ev_units, min_gain);
+                (e, min_gain)
+            } else {
+                let g = div_ev_by_exp_q8_32bit(ev_units, max_exp);
+                (max_exp, g)
+            }
+        }
+        AePriority::FpsFirst => {
+            let half_exp = max_exp >> 1;
+            let mid_exp = if half_exp < min_exp {
+                min_exp
+            } else {
+                half_exp
+            };
+            let soft_gain = {
+                let g2 = min_gain.saturating_mul(2);
+                if g2 > max_gain { max_gain } else { g2 }
+            };
+            let ev_mid_min = mul_q8_32bit(mid_exp, min_gain);
+            let ev_mid_soft = mul_q8_32bit(mid_exp, soft_gain);
+            let ev_max_soft = mul_q8_32bit(max_exp, soft_gain);
+            if ev_units <= ev_mid_min {
+                (div_ev_by_gain_32bit(ev_units, min_gain), min_gain)
+            } else if ev_units <= ev_mid_soft {
+                (mid_exp, div_ev_by_exp_q8_32bit(ev_units, mid_exp))
+            } else if ev_units <= ev_max_soft {
+                (div_ev_by_gain_32bit(ev_units, soft_gain), soft_gain)
+            } else {
+                (max_exp, div_ev_by_exp_q8_32bit(ev_units, max_exp))
+            }
+        }
+    };
+    let exp_c = if exp < min_exp {
+        min_exp
+    } else if exp > max_exp {
+        max_exp
+    } else {
+        exp
+    };
+    let gain_c = if gain < min_gain {
+        min_gain
+    } else if gain > max_gain {
+        max_gain
+    } else {
+        gain
+    };
+    (exp_c, gain_c)
+}
+
+/// Output of one [`AutoExposureController`] update step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoExposureOutput {
+    /// Commanded sensor exposure time in microseconds.
+    pub exposure_us: u32,
+    /// Commanded sensor analog gain in Q8 fixed point (`256 == 1.0x`).
+    pub gain_q8: u16,
+    /// Unified effective exposure value (`exposure_us * gain_q8 / 256`).
+    pub ev_units: u32,
+    /// Measured mean scene luma (`0..=255`).
+    pub mean_luma: u8,
+    /// Current controller convergence state.
+    pub ae_state: AeState,
+    /// `true` when `exposure_us` or `gain_q8` changed relative to the previous frame.
+    pub changed: bool,
+}
+
+/// Stateful `#![no_std]` pure-integer auto-exposure controller with deadband, smooth hysteresis,
+/// highlight protection, and bounded `(exposure_us, gain_q8)` output.
+///
+/// Uses strictly 32-bit integer arithmetic (zero float, zero 64-bit helpers, zero allocation,
+/// zero `core::fmt`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoExposureController {
+    config: AutoExposureConfig,
+    ev_units: u32,
+    exposure_us: u32,
+    gain_q8: u16,
+    ae_state: AeState,
+    out_of_band_streak: u32,
+}
+
+impl AutoExposureController {
+    /// Creates a new controller initialized at `(initial_exposure_us, initial_gain_q8)` (clamped
+    /// to `config`'s bounds).
+    pub const fn new(
+        config: AutoExposureConfig,
+        initial_exposure_us: u32,
+        initial_gain_q8: u16,
+    ) -> Self {
+        let (min_exp, max_exp, min_gain, max_gain) = config.bounds();
+        let exp = if initial_exposure_us < min_exp {
+            min_exp
+        } else if initial_exposure_us > max_exp {
+            max_exp
+        } else {
+            initial_exposure_us
+        };
+        let gain = if initial_gain_q8 < min_gain {
+            min_gain
+        } else if initial_gain_q8 > max_gain {
+            max_gain
+        } else {
+            initial_gain_q8
+        };
+        let ev_units = mul_q8_32bit(exp, gain);
+        Self {
+            config,
+            ev_units,
+            exposure_us: exp,
+            gain_q8: gain,
+            ae_state: AeState::Searching,
+            out_of_band_streak: 0,
+        }
+    }
+
+    pub const fn config(&self) -> &AutoExposureConfig {
+        &self.config
+    }
+
+    /// Updates controller configuration and re-clamps current exposure/gain to the new bounds.
+    pub fn set_config(&mut self, config: AutoExposureConfig) {
+        self.config = config;
+        let (min_exp, max_exp, min_gain, max_gain) = self.config.bounds();
+        let min_ev = mul_q8_32bit(min_exp, min_gain);
+        let max_ev = mul_q8_32bit(max_exp, max_gain);
+        self.ev_units = clamp_u32_nofmt(self.ev_units, min_ev, max_ev);
+        let (exp, gain) = split_ev_32bit(
+            self.ev_units,
+            min_exp,
+            max_exp,
+            min_gain,
+            max_gain,
+            self.config.priority,
+        );
+        self.exposure_us = exp;
+        self.gain_q8 = gain;
+    }
+
+    /// Resets the controller to explicit `(exposure_us, gain_q8)` and enters [`AeState::Searching`].
+    pub fn reset(&mut self, exposure_us: u32, gain_q8: u16) {
+        *self = Self::new(self.config, exposure_us, gain_q8);
+    }
+
+    pub const fn exposure_us(&self) -> u32 {
+        self.exposure_us
+    }
+
+    pub const fn gain_q8(&self) -> u16 {
+        self.gain_q8
+    }
+
+    pub const fn ev_units(&self) -> u32 {
+        self.ev_units
+    }
+
+    pub const fn ae_state(&self) -> AeState {
+        self.ae_state
+    }
+
+    /// Steps the controller from accumulated [`AeAwbStats`]. Empty stats leave state unchanged.
+    pub fn update(&mut self, stats: &AeAwbStats) -> AutoExposureOutput {
+        if stats.is_empty() {
+            return AutoExposureOutput {
+                exposure_us: self.exposure_us,
+                gain_q8: self.gain_q8,
+                ev_units: self.ev_units,
+                mean_luma: 0,
+                ae_state: self.ae_state,
+                changed: false,
+            };
+        }
+        self.update_luma(stats.mean_luma(), stats.highlight_permille())
+    }
+
+    /// Steps the controller from scalar `(mean_luma, highlight_permille)` metering inputs.
+    pub fn update_luma(&mut self, mean_luma: u8, highlight_permille: u16) -> AutoExposureOutput {
+        let (min_exp, max_exp, min_gain, max_gain) = self.config.bounds();
+        let min_ev = mul_q8_32bit(min_exp, min_gain);
+        let max_ev = mul_q8_32bit(max_exp, max_gain);
+        let target = u32::from(self.config.target_luma.clamp(1, 254));
+        let deadband = u32::from(self.config.deadband);
+        let exit_band = deadband.saturating_add(u32::from(self.config.hysteresis));
+        let unlock_need = u32::from(self.config.unlock_frames.max(1));
+        let shift = self.config.step_shift.min(15);
+
+        let luma = u32::from(mean_luma);
+        let err = luma.abs_diff(target);
+        let highlight_over = self.config.highlight_limit_permille > 0
+            && highlight_permille > self.config.highlight_limit_permille;
+
+        // Hysteresis hold: once converged, ignore minor flicker inside `deadband + hysteresis`
+        // and require `unlock_frames` consecutive out-of-band frames before resuming search.
+        if matches!(self.ae_state, AeState::Converged) {
+            if err <= exit_band && !highlight_over {
+                self.out_of_band_streak = 0;
+                return AutoExposureOutput {
+                    exposure_us: self.exposure_us,
+                    gain_q8: self.gain_q8,
+                    ev_units: self.ev_units,
+                    mean_luma,
+                    ae_state: AeState::Converged,
+                    changed: false,
+                };
+            }
+            self.out_of_band_streak = self.out_of_band_streak.saturating_add(1);
+            if self.out_of_band_streak < unlock_need {
+                return AutoExposureOutput {
+                    exposure_us: self.exposure_us,
+                    gain_q8: self.gain_q8,
+                    ev_units: self.ev_units,
+                    mean_luma,
+                    ae_state: AeState::Converged,
+                    changed: false,
+                };
+            }
+            self.out_of_band_streak = 0;
+        }
+
+        // Settled inside inner deadband with no highlight clipping.
+        if err <= deadband && !highlight_over {
+            self.ae_state = AeState::Converged;
+            self.out_of_band_streak = 0;
+            return AutoExposureOutput {
+                exposure_us: self.exposure_us,
+                gain_q8: self.gain_q8,
+                ev_units: self.ev_units,
+                mean_luma,
+                ae_state: AeState::Converged,
+                changed: false,
+            };
+        }
+
+        // Compute bounded proportional EV target in Q8 (`0.25x..=4.0x` per frame).
+        let cur_ev = clamp_u32_nofmt(self.ev_units, min_ev, max_ev);
+        let scale_q8 = (target << 8)
+            .checked_div(luma)
+            .map_or(1024, |s| clamp_u32_nofmt(s, 64, 1024)) as u16;
+        let mut desired_ev = mul_q8_32bit(cur_ev, scale_q8);
+        if highlight_over {
+            // Pull EV downward at least 12.5% when highlights exceed the configured permille limit.
+            let pull_down = mul_q8_32bit(cur_ev, 224);
+            if pull_down < desired_ev {
+                desired_ev = pull_down;
+            }
+        }
+        desired_ev = clamp_u32_nofmt(desired_ev, min_ev, max_ev);
+
+        // Smooth damped step toward `desired_ev`, guaranteeing progress of at least 1 EV unit.
+        let next_ev = if desired_ev > cur_ev {
+            let diff = desired_ev - cur_ev;
+            let step = (diff >> shift).max(1);
+            cur_ev.saturating_add(step).min(desired_ev)
+        } else if desired_ev < cur_ev {
+            let diff = cur_ev - desired_ev;
+            let step = (diff >> shift).max(1);
+            cur_ev.saturating_sub(step).max(desired_ev)
+        } else {
+            cur_ev
+        };
+
+        let (next_exp, next_gain) = split_ev_32bit(
+            next_ev,
+            min_exp,
+            max_exp,
+            min_gain,
+            max_gain,
+            self.config.priority,
+        );
+        let changed = next_exp != self.exposure_us || next_gain != self.gain_q8;
+        self.ev_units = next_ev;
+        self.exposure_us = next_exp;
+        self.gain_q8 = next_gain;
+        self.ae_state = if next_ev <= min_ev && (luma > target + deadband || highlight_over) {
+            AeState::ClampedMin
+        } else if next_ev >= max_ev && luma + deadband < target {
+            AeState::ClampedMax
+        } else {
+            AeState::Searching
+        };
+
+        AutoExposureOutput {
+            exposure_us: self.exposure_us,
+            gain_q8: self.gain_q8,
+            ev_units: self.ev_units,
+            mean_luma,
+            ae_state: self.ae_state,
+            changed,
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` box decimation from packed `YUV422` `UYVY`
+/// (`[U0, Y0, V0, Y1]` per `u32`) directly to `R8` grayscale (`4` pixels per `u32`) at `2x` or
+/// `4x` scale.
+///
+/// Processes output rows in `dst_y_range` and writes them into `dst_band_u32` starting at row `0`
+/// (compatible with 2-core / N-core band splitting). Requires `decimation` in `{2, 4}` and
+/// `dst_width_px` to be a multiple of `4`; returns without writing on invalid dimensions or
+/// insufficient buffer lengths (zero panics, zero `core::fmt`, zero `sb`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_r8_decimated_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_width_px: usize,
+    decimation: usize,
+    dst_y_range: Range<usize>,
+) {
+    if !matches!(decimation, 2 | 4)
+        || dst_width_px == 0
+        || (dst_width_px & 3) != 0
+        || dst_y_range.is_empty()
+    {
+        return;
+    }
+    let dst_words = dst_width_px / 4;
+    let src_words = if decimation == 2 {
+        dst_width_px
+    } else {
+        dst_width_px * 2
+    };
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(last_src_row) = dst_y_range
+        .end
+        .checked_mul(decimation)
+        .and_then(|n| n.checked_sub(1))
+    else {
+        return;
+    };
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    const Y_MASK: u32 = 0x00FF_00FF;
+    let y_start = dst_y_range.start;
+
+    if decimation == 2 {
+        for oy in dst_y_range {
+            let sr0 = (oy * 2) * src_stride_u32;
+            let sr1 = sr0 + src_stride_u32;
+            let r0 = &src_u32[sr0..sr0 + src_words];
+            let r1 = &src_u32[sr1..sr1 + src_words];
+            let drow = &mut dst_band_u32
+                [(oy - y_start) * dst_stride_u32..(oy - y_start) * dst_stride_u32 + dst_words];
+            for (dw, d) in drow.iter_mut().enumerate() {
+                let s = dw * 4;
+                let p0 = ((r0[s] >> 8) & Y_MASK) + ((r1[s] >> 8) & Y_MASK);
+                let p1 = ((r0[s + 1] >> 8) & Y_MASK) + ((r1[s + 1] >> 8) & Y_MASK);
+                let p2 = ((r0[s + 2] >> 8) & Y_MASK) + ((r1[s + 2] >> 8) & Y_MASK);
+                let p3 = ((r0[s + 3] >> 8) & Y_MASK) + ((r1[s + 3] >> 8) & Y_MASK);
+                let o0 = ((p0 & 0xFFFF) + (p0 >> 16) + 2) >> 2;
+                let o1 = ((p1 & 0xFFFF) + (p1 >> 16) + 2) >> 2;
+                let o2 = ((p2 & 0xFFFF) + (p2 >> 16) + 2) >> 2;
+                let o3 = ((p3 & 0xFFFF) + (p3 >> 16) + 2) >> 2;
+                *d = o0 | (o1 << 8) | (o2 << 16) | (o3 << 24);
+            }
+        }
+    } else {
+        for oy in dst_y_range {
+            let sr0 = (oy * 4) * src_stride_u32;
+            let r0 = &src_u32[sr0..sr0 + src_words];
+            let r1 = &src_u32[sr0 + src_stride_u32..sr0 + src_stride_u32 + src_words];
+            let r2 = &src_u32[sr0 + 2 * src_stride_u32..sr0 + 2 * src_stride_u32 + src_words];
+            let r3 = &src_u32[sr0 + 3 * src_stride_u32..sr0 + 3 * src_stride_u32 + src_words];
+            let drow = &mut dst_band_u32
+                [(oy - y_start) * dst_stride_u32..(oy - y_start) * dst_stride_u32 + dst_words];
+            for (dw, d) in drow.iter_mut().enumerate() {
+                let s = dw * 8;
+                let mut packed = 0u32;
+                let mut k = 0usize;
+                while k < 4 {
+                    let i = s + k * 2;
+                    let acc = ((r0[i] >> 8) & Y_MASK)
+                        + ((r0[i + 1] >> 8) & Y_MASK)
+                        + ((r1[i] >> 8) & Y_MASK)
+                        + ((r1[i + 1] >> 8) & Y_MASK)
+                        + ((r2[i] >> 8) & Y_MASK)
+                        + ((r2[i + 1] >> 8) & Y_MASK)
+                        + ((r3[i] >> 8) & Y_MASK)
+                        + ((r3[i + 1] >> 8) & Y_MASK);
+                    let o = ((acc & 0xFFFF) + (acc >> 16) + 8) >> 4;
+                    packed |= o << (k * 8);
+                    k += 1;
+                }
+                *d = packed;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec;
+    use std::vec::Vec;
 
     const PATTERNS: [CfaOrder; 4] = [
         CfaOrder::Rggb,
@@ -3535,5 +4732,437 @@ mod tests {
             (47..=200).contains(&thr),
             "expected threshold separating dark (~40) and bright (~208) modes, got {thr}"
         );
+    }
+
+    #[test]
+    fn uyvy_ae_stats_band_matches_oracle_awb_and_arbitrary_splits() {
+        let mut x = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u8 = || -> u8 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+
+        for &(w, h, rstep, cstep, shadow_t, high_t) in &[
+            (18usize, 13usize, 1usize, 1usize, 16u8, 240u8),
+            (32, 19, 2, 1, 0, 255),
+            (64, 25, 3, 2, 24, 230),
+            (130, 17, 1, 4, 8, 248),
+        ] {
+            let pairs = w / 2;
+            let stride = pairs + 5;
+            let mut src = vec![0xDEADBEEFu32; h * stride];
+            for y in 0..h {
+                for p in 0..pairs {
+                    let u = next_u8();
+                    let y0 = next_u8();
+                    let v = next_u8();
+                    let y1 = next_u8();
+                    src[y * stride + p] = u32::from_le_bytes([u, y0, v, y1]);
+                }
+            }
+
+            // Naive reference oracle.
+            let mut want = AeAwbStats::empty();
+            for y in (0..h).step_by(rstep) {
+                for p in (0..pairs).step_by(cstep) {
+                    let [u, y0, v, y1] = src[y * stride + p].to_le_bytes();
+                    want.sum_luma += u64::from(y0) + u64::from(y1);
+                    want.sample_count += 2;
+                    want.clipped_high += u32::from(y0 >= high_t) + u32::from(y1 >= high_t);
+                    want.clipped_low += u32::from(y0 <= shadow_t) + u32::from(y1 <= shadow_t);
+                    want.min_luma = want.min_luma.min(u32::from(y0)).min(u32::from(y1));
+                    want.max_luma = want.max_luma.max(u32::from(y0)).max(u32::from(y1));
+                    let y_avg = ((u32::from(y0) + u32::from(y1) + 1) >> 1) as i32;
+                    let du = i32::from(u) - 128;
+                    let dv = i32::from(v) - 128;
+                    let r = (y_avg + ((359 * dv + 128) >> 8)).clamp(0, 255) as u64;
+                    let g = (y_avg - ((88 * du + 183 * dv + 128) >> 8)).clamp(0, 255) as u64;
+                    let b = (y_avg + ((454 * du + 128) >> 8)).clamp(0, 255) as u64;
+                    want.sum_r += r * 2;
+                    want.sum_g += g * 2;
+                    want.sum_b += b * 2;
+                }
+            }
+
+            let got = uyvy_ae_stats_band(&src, stride, w, h, 0..h, rstep, cstep, shadow_t, high_t);
+            assert_eq!(
+                got, want,
+                "uyvy oracle mismatch {w}x{h} step=({rstep},{cstep})"
+            );
+
+            // 3-way arbitrary odd band split must merge bit-for-bit identically.
+            let s1 = 3.min(h);
+            let s2 = 11.min(h);
+            let mut merged =
+                uyvy_ae_stats_band(&src, stride, w, h, 0..s1, rstep, cstep, shadow_t, high_t);
+            merged.merge(&uyvy_ae_stats_band(
+                &src,
+                stride,
+                w,
+                h,
+                s1..s2,
+                rstep,
+                cstep,
+                shadow_t,
+                high_t,
+            ));
+            merged.merge(&uyvy_ae_stats_band(
+                &src,
+                stride,
+                w,
+                h,
+                s2..h,
+                rstep,
+                cstep,
+                shadow_t,
+                high_t,
+            ));
+            assert_eq!(merged, want, "uyvy 3-way split mismatch");
+        }
+
+        // Gray-world AWB on neutral gray vs warm-tinted UYVY.
+        let gray_word = u32::from_le_bytes([128, 120, 128, 120]);
+        let gray = vec![gray_word; 16 * 8];
+        let gs = uyvy_ae_stats_band(&gray, 16, 32, 8, 0..8, 1, 1, 10, 245);
+        assert_eq!(gs.mean_luma(), 120);
+        assert_eq!(gs.gray_world_gains_q8(128, 512), [256, 256, 256]);
+        assert_eq!(gs.highlight_permille(), 0);
+        assert_eq!(gs.shadow_permille(), 0);
+
+        // Invalid / short inputs return empty cleanly without panicking.
+        assert!(uyvy_ae_stats_band(&[], 0, 32, 8, 0..8, 1, 1, 10, 245).is_empty());
+        assert!(uyvy_ae_stats_band(&gray[..10], 16, 32, 8, 0..8, 1, 1, 10, 245).is_empty());
+        assert!(uyvy_ae_stats_band(&gray, 16, 1, 8, 0..8, 1, 1, 10, 245).is_empty());
+        assert!(uyvy_ae_stats_band(&gray, 16, 32, 8, 4..4, 1, 1, 10, 245).is_empty());
+    }
+
+    #[test]
+    fn bayer8_ae_awb_stats_band_matches_oracle_all_cfa_and_splits() {
+        let mut x = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u8 = || -> u8 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+
+        for pattern in PATTERNS {
+            for &(w, h, step, shadow_t, high_t) in &[
+                (6usize, 6usize, 1usize, 16u8, 240u8),
+                (14, 11, 1, 0, 255),
+                (34, 19, 1, 20, 235),
+                (520, 8, 1, 10, 245), // > 128 word-pairs per row to exercise SWAR fold boundary
+                (30, 18, 2, 12, 244),
+                (42, 23, 3, 25, 225),
+            ] {
+                let row_words = w.div_ceil(4);
+                let stride = row_words + 3;
+                let mut raw = vec![0x5Au8; h * stride * 4];
+                for y in 0..h {
+                    for col in 0..w {
+                        raw[y * stride * 4 + col] = next_u8();
+                    }
+                }
+                let src_u32: Vec<u32> = raw
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u32::from_le_bytes(c))
+                    .collect();
+
+                // Naive Bayer quad oracle.
+                let mut want = AeAwbStats::empty();
+                let quads_x = w / 2;
+                let quads_y = h / 2;
+                for qy in (0..quads_y).step_by(step) {
+                    let y = qy * 2;
+                    for qx in (0..quads_x).step_by(step) {
+                        let cx = qx * 2;
+                        let te = u32::from(raw[y * stride * 4 + cx]);
+                        let to = u32::from(raw[y * stride * 4 + cx + 1]);
+                        let be = u32::from(raw[(y + 1) * stride * 4 + cx]);
+                        let bo = u32::from(raw[(y + 1) * stride * 4 + cx + 1]);
+                        let (r, g, b) = match pattern {
+                            CfaOrder::Rggb => (te, (to + be + 1) >> 1, bo),
+                            CfaOrder::Bggr => (bo, (to + be + 1) >> 1, te),
+                            CfaOrder::Grbg => (to, (te + bo + 1) >> 1, be),
+                            CfaOrder::Gbrg => (be, (te + bo + 1) >> 1, to),
+                        };
+                        let luma = (te + to + be + bo + 2) >> 2;
+                        want.sum_luma += u64::from(luma);
+                        want.sum_r += u64::from(r);
+                        want.sum_g += u64::from(g);
+                        want.sum_b += u64::from(b);
+                        want.sample_count += 1;
+                        want.clipped_high += u32::from(luma >= u32::from(high_t));
+                        want.clipped_low += u32::from(luma <= u32::from(shadow_t));
+                        want.min_luma = want.min_luma.min(luma);
+                        want.max_luma = want.max_luma.max(luma);
+                    }
+                }
+
+                let got = bayer8_ae_awb_stats_band(
+                    &src_u32,
+                    stride,
+                    w,
+                    h,
+                    pattern,
+                    0..h,
+                    step,
+                    shadow_t,
+                    high_t,
+                );
+                assert_eq!(got, want, "bayer8 oracle {pattern:?} {w}x{h} step={step}");
+
+                // 3-way arbitrary odd band split must match bit-for-bit.
+                let s1 = 3.min(h);
+                let s2 = 9.min(h);
+                let mut merged = bayer8_ae_awb_stats_band(
+                    &src_u32,
+                    stride,
+                    w,
+                    h,
+                    pattern,
+                    0..s1,
+                    step,
+                    shadow_t,
+                    high_t,
+                );
+                merged.merge(&bayer8_ae_awb_stats_band(
+                    &src_u32,
+                    stride,
+                    w,
+                    h,
+                    pattern,
+                    s1..s2,
+                    step,
+                    shadow_t,
+                    high_t,
+                ));
+                merged.merge(&bayer8_ae_awb_stats_band(
+                    &src_u32,
+                    stride,
+                    w,
+                    h,
+                    pattern,
+                    s2..h,
+                    step,
+                    shadow_t,
+                    high_t,
+                ));
+                assert_eq!(merged, want, "bayer8 split {pattern:?} {w}x{h} step={step}");
+            }
+        }
+
+        // Invalid / short inputs return empty cleanly without panicking.
+        assert!(
+            bayer8_ae_awb_stats_band(&[], 0, 16, 16, CfaOrder::Rggb, 0..16, 1, 10, 245).is_empty()
+        );
+        let tiny = [0u32; 4];
+        assert!(
+            bayer8_ae_awb_stats_band(&tiny, 4, 16, 16, CfaOrder::Bggr, 0..16, 1, 10, 245)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn auto_exposure_controller_converges_hysteresis_highlights_and_clamps() {
+        for priority in [AePriority::FpsFirst, AePriority::LowNoiseFirst] {
+            let cfg = AutoExposureConfig {
+                target_luma: 112,
+                deadband: 6,
+                hysteresis: 8,
+                step_shift: 2,
+                unlock_frames: 2,
+                highlight_limit_permille: 50,
+                min_exposure_us: 100,
+                max_exposure_us: 15_500,
+                min_gain_q8: 256,
+                max_gain_q8: 2048,
+                priority,
+            };
+
+            // Closed-loop dark-start convergence.
+            let mut ctrl = AutoExposureController::new(cfg, 500, 256);
+            let scene_ev_for_target = 18_000u64;
+            let mut converged = false;
+            for _ in 0..40 {
+                let luma =
+                    ((u64::from(ctrl.ev_units()) * 112) / scene_ev_for_target).min(255) as u8;
+                let out = ctrl.update_luma(luma, 0);
+                assert!((cfg.min_exposure_us..=cfg.max_exposure_us).contains(&out.exposure_us));
+                assert!((cfg.min_gain_q8..=cfg.max_gain_q8).contains(&out.gain_q8));
+                if out.ae_state == AeState::Converged {
+                    converged = true;
+                    break;
+                }
+            }
+            assert!(converged, "{priority:?}: failed to converge from dark");
+
+            // Hysteresis hold: perturbations inside deadband + hysteresis = +-14 hold Converged.
+            let locked_exp = ctrl.exposure_us();
+            let locked_gain = ctrl.gain_q8();
+            for luma in [100u8, 124, 98, 126, 112] {
+                let out = ctrl.update_luma(luma, 0);
+                assert_eq!(out.ae_state, AeState::Converged);
+                assert!(!out.changed);
+                assert_eq!((out.exposure_us, out.gain_q8), (locked_exp, locked_gain));
+            }
+
+            // Single-frame spike outside exit band (+-14) holds due to unlock_frames=2,
+            // then resets streak when back inside band.
+            let spike1 = ctrl.update_luma(145, 0);
+            assert_eq!(spike1.ae_state, AeState::Converged);
+            assert!(!spike1.changed);
+            let recover = ctrl.update_luma(115, 0);
+            assert_eq!(recover.ae_state, AeState::Converged);
+
+            // Two consecutive out-of-band frames unlock and step downward.
+            let _ = ctrl.update_luma(160, 0);
+            let unlock = ctrl.update_luma(160, 0);
+            assert_eq!(unlock.ae_state, AeState::Searching);
+            assert!(unlock.changed);
+            assert!(
+                unlock.ev_units
+                    < AutoExposureController::new(cfg, locked_exp, locked_gain).ev_units()
+            );
+
+            // Highlight protection pulls EV down even when mean luma equals target.
+            let mut hi_ctrl = AutoExposureController::new(cfg, 8_000, 512);
+            let _ = hi_ctrl.update_luma(112, 0);
+            assert_eq!(hi_ctrl.ae_state(), AeState::Converged);
+            let before_ev = hi_ctrl.ev_units();
+            let _ = hi_ctrl.update_luma(112, 120); // 12% highlights > 5% limit (frame 1)
+            let hi_out = hi_ctrl.update_luma(112, 120); // frame 2 unlocks & pulls down
+            assert!(hi_out.ev_units < before_ev);
+
+            // Lower rail clamp (blazing bright).
+            let mut min_ctrl = AutoExposureController::new(cfg, 100, 256);
+            let min_out = min_ctrl.update_luma(250, 200);
+            assert_eq!(min_out.ae_state, AeState::ClampedMin);
+            assert_eq!((min_out.exposure_us, min_out.gain_q8), (100, 256));
+
+            // Upper rail clamp (pitch black).
+            let mut max_ctrl = AutoExposureController::new(cfg, 15_500, 2048);
+            let max_out = max_ctrl.update_luma(0, 0);
+            assert_eq!(max_out.ae_state, AeState::ClampedMax);
+            assert_eq!((max_out.exposure_us, max_out.gain_q8), (15_500, 2048));
+
+            // Empty stats are a safe no-op.
+            let noop = max_ctrl.update(&AeAwbStats::empty());
+            assert!(!noop.changed);
+            assert_eq!(noop.ae_state, AeState::ClampedMax);
+        }
+    }
+
+    #[test]
+    fn uyvy_to_r8_decimated_band_matches_box_oracle_and_band_splits() {
+        let mut x = 0x94D0_49BB_1331_11EBu64;
+        let mut next_u8 = || -> u8 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+
+        for &(dst_w, dst_h, decim) in &[
+            (4usize, 3usize, 2usize),
+            (16, 11, 2),
+            (64, 19, 2),
+            (4, 3, 4),
+            (20, 13, 4),
+            (80, 17, 4),
+        ] {
+            let src_w = dst_w * decim;
+            let src_h = dst_h * decim;
+            let src_words = src_w / 2;
+            let src_stride = src_words + 5;
+            let dst_words = dst_w / 4;
+            let dst_stride = dst_words + 3;
+
+            let mut src_bytes = vec![0xA5u8; src_h * src_stride * 4];
+            for y in 0..src_h {
+                for p in 0..src_words {
+                    let o = (y * src_stride + p) * 4;
+                    src_bytes[o] = next_u8();
+                    src_bytes[o + 1] = next_u8();
+                    src_bytes[o + 2] = next_u8();
+                    src_bytes[o + 3] = next_u8();
+                }
+            }
+            let src_u32: Vec<u32> = src_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+
+            // Naive byte-level box-average oracle.
+            let mut want = vec![0x5A5A5A5Au32; dst_h * dst_stride];
+            let area = (decim * decim) as u32;
+            for oy in 0..dst_h {
+                for dw in 0..dst_words {
+                    let mut packed = 0u32;
+                    for k in 0..4 {
+                        let ox = dw * 4 + k;
+                        let mut sum = 0u32;
+                        for dy in 0..decim {
+                            let sy = oy * decim + dy;
+                            for dx in 0..decim {
+                                let sx = ox * decim + dx;
+                                let mp = (sy * src_stride + (sx >> 1)) * 4;
+                                sum += u32::from(src_bytes[mp + 1 + ((sx & 1) << 1)]);
+                            }
+                        }
+                        let avg = (sum + area / 2) / area;
+                        packed |= avg << (k * 8);
+                    }
+                    want[oy * dst_stride + dw] = packed;
+                }
+            }
+
+            let mut got = vec![0x5A5A5A5Au32; dst_h * dst_stride];
+            uyvy_to_r8_decimated_band(
+                &src_u32,
+                src_stride,
+                &mut got,
+                dst_stride,
+                dst_w,
+                decim,
+                0..dst_h,
+            );
+            assert_eq!(got, want, "uyvy_to_r8_decim {decim}x {dst_w}x{dst_h}");
+
+            // 3-way band split parity.
+            let s1 = 1.min(dst_h);
+            let s2 = (dst_h / 2).max(s1);
+            let mut split = vec![0x5A5A5A5Au32; dst_h * dst_stride];
+            let (b0, rest) = split.split_at_mut(s1 * dst_stride);
+            let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_stride);
+            uyvy_to_r8_decimated_band(&src_u32, src_stride, b0, dst_stride, dst_w, decim, 0..s1);
+            uyvy_to_r8_decimated_band(&src_u32, src_stride, b1, dst_stride, dst_w, decim, s1..s2);
+            uyvy_to_r8_decimated_band(
+                &src_u32,
+                src_stride,
+                b2,
+                dst_stride,
+                dst_w,
+                decim,
+                s2..dst_h,
+            );
+            assert_eq!(
+                split, want,
+                "uyvy_to_r8_decim split {decim}x {dst_w}x{dst_h}"
+            );
+        }
+
+        // Invalid parameters are safe no-ops.
+        let mut guard = [0xCAFE_BABEu32; 8];
+        uyvy_to_r8_decimated_band(&[0u32; 64], 8, &mut guard, 2, 8, 3, 0..2);
+        uyvy_to_r8_decimated_band(&[0u32; 64], 8, &mut guard, 2, 6, 2, 0..2);
+        uyvy_to_r8_decimated_band(&[0u32; 4], 8, &mut guard, 2, 8, 2, 0..2);
+        assert_eq!(guard, [0xCAFE_BABEu32; 8]);
     }
 }

@@ -466,10 +466,22 @@ fn encode_block(
     ac_lut: &[u32; 256],
     dc_pred: &mut i32,
 ) {
-    fdct_8x8_loeffler(block);
+    // Fast flat-block bypass: constant block `v` has exact Loeffler output `DC = 64 * v`, all AC = 0.
+    let first = block[0];
+    let mut diff_or = 0i32;
+    for &v in &block[1..] {
+        diff_or |= v ^ first;
+    }
+    let is_flat = diff_or == 0;
+    let dc_raw = if is_flat {
+        first << 6
+    } else {
+        fdct_8x8_loeffler(block);
+        block[0]
+    };
 
     // DC coefficient (clamped to [-1024, 1023] so diff stays within [-2047, 2047] -> size <= 11).
-    let dc = qt.quantize(0, block[0]).clamp(-1024, 1023);
+    let dc = qt.quantize(0, dc_raw).clamp(-1024, 1023);
     let diff = dc - *dc_pred;
     *dc_pred = dc;
     let (dc_size, dc_extra) = magnitude_bits(diff);
@@ -479,19 +491,26 @@ fn encode_block(
         w.put_bits(dc_extra, dc_size);
     }
 
+    if is_flat {
+        let eob_entry = ac_lut[0x00];
+        w.put_bits(eob_entry & 0xFFFF, eob_entry >> 16);
+        return;
+    }
+
     // AC coefficients in zig-zag order (clamped to [-1023, 1023] -> size <= 10).
     let zrl_entry = ac_lut[0xF0];
     let zrl_code = zrl_entry & 0xFFFF;
     let zrl_len = zrl_entry >> 16;
     let mut run = 0u32;
     for k in 1..64 {
-        let coef = qt
-            .quantize(k, block[usize::from(ZIGZAG[k])])
-            .clamp(-1023, 1023);
-        if coef == 0 {
+        let c = block[usize::from(ZIGZAG[k])];
+        let qv = qt.q_shift[k] & 0xFF;
+        // Exact zero check: `(|c| + 4*Q) / (8*Q) == 0` iff `|c| < 4*Q`.
+        if (c.wrapping_add(((qv << 2) as i32) - 1) as u32) < ((qv << 3) - 1) {
             run += 1;
             continue;
         }
+        let coef = qt.quantize(k, c).clamp(-1023, 1023);
         while run >= 16 {
             w.put_bits(zrl_code, zrl_len);
             run -= 16;
@@ -563,9 +582,10 @@ pub fn r8_to_jpeg(
             if full_y && bx + 8 <= width {
                 for r in 0..8 {
                     let row_off = (by + r) * stride + bx;
-                    let dst_off = r * 8;
+                    let srow = &src[row_off..row_off + 8];
+                    let dst = &mut block[r * 8..r * 8 + 8];
                     for c in 0..8 {
-                        block[dst_off + c] = i32::from(src[row_off + c]) - 128;
+                        dst[c] = i32::from(srow[c]) - 128;
                     }
                 }
             } else {
@@ -647,65 +667,84 @@ fn load_rgb565_mcu_half(
     for cr_off in 0..4 {
         let r0 = cr_off * 2;
         let r1 = r0 + 1;
-        let (off0, off1) = if interior {
-            ((by + r0) * stride_px + bx, (by + r1) * stride_px + bx)
-        } else {
-            (
-                (by + r0).min(last_y) * stride_px,
-                (by + r1).min(last_y) * stride_px,
-            )
-        };
         let c_idx = (c_row_base + cr_off) * 8;
-        for cc in 0..8 {
-            let (p00, p01, p10, p11) = if interior {
+        if interior {
+            let off0 = (by + r0) * stride_px + bx;
+            let off1 = (by + r1) * stride_px + bx;
+            let row0 = &src[off0..off0 + 16];
+            let row1 = &src[off1..off1 + 16];
+            for cc in 0..8 {
                 let x0 = cc * 2;
-                (
-                    src[off0 + x0],
-                    src[off0 + x0 + 1],
-                    src[off1 + x0],
-                    src[off1 + x0 + 1],
-                )
-            } else {
+                let (r00, g00, b00) = unpack_rgb565_le(row0[x0]);
+                let (r01, g01, b01) = unpack_rgb565_le(row0[x0 + 1]);
+                let (r10, g10, b10) = unpack_rgb565_le(row1[x0]);
+                let (r11, g11, b11) = unpack_rgb565_le(row1[x0 + 1]);
+
+                let y00 = luma_shifted(r00, g00, b00);
+                let y01 = luma_shifted(r01, g01, b01);
+                let y10 = luma_shifted(r10, g10, b10);
+                let y11 = luma_shifted(r11, g11, b11);
+
+                if cc < 4 {
+                    let lx = cc * 2;
+                    y_left[r0 * 8 + lx] = y00;
+                    y_left[r0 * 8 + lx + 1] = y01;
+                    y_left[r1 * 8 + lx] = y10;
+                    y_left[r1 * 8 + lx + 1] = y11;
+                } else {
+                    let rx = (cc - 4) * 2;
+                    y_right[r0 * 8 + rx] = y00;
+                    y_right[r0 * 8 + rx + 1] = y01;
+                    y_right[r1 * 8 + rx] = y10;
+                    y_right[r1 * 8 + rx + 1] = y11;
+                }
+
+                let (cb_v, cr_v) = chroma_shifted(
+                    r00 + r01 + r10 + r11,
+                    g00 + g01 + g10 + g11,
+                    b00 + b01 + b10 + b11,
+                );
+                cb[c_idx + cc] = cb_v;
+                cr[c_idx + cc] = cr_v;
+            }
+        } else {
+            let off0 = (by + r0).min(last_y) * stride_px;
+            let off1 = (by + r1).min(last_y) * stride_px;
+            for cc in 0..8 {
                 let sx0 = (bx + cc * 2).min(last_x);
                 let sx1 = (bx + cc * 2 + 1).min(last_x);
-                (
-                    src[off0 + sx0],
-                    src[off0 + sx1],
-                    src[off1 + sx0],
-                    src[off1 + sx1],
-                )
-            };
-            let (r00, g00, b00) = unpack_rgb565_le(p00);
-            let (r01, g01, b01) = unpack_rgb565_le(p01);
-            let (r10, g10, b10) = unpack_rgb565_le(p10);
-            let (r11, g11, b11) = unpack_rgb565_le(p11);
+                let (r00, g00, b00) = unpack_rgb565_le(src[off0 + sx0]);
+                let (r01, g01, b01) = unpack_rgb565_le(src[off0 + sx1]);
+                let (r10, g10, b10) = unpack_rgb565_le(src[off1 + sx0]);
+                let (r11, g11, b11) = unpack_rgb565_le(src[off1 + sx1]);
 
-            let y00 = luma_shifted(r00, g00, b00);
-            let y01 = luma_shifted(r01, g01, b01);
-            let y10 = luma_shifted(r10, g10, b10);
-            let y11 = luma_shifted(r11, g11, b11);
+                let y00 = luma_shifted(r00, g00, b00);
+                let y01 = luma_shifted(r01, g01, b01);
+                let y10 = luma_shifted(r10, g10, b10);
+                let y11 = luma_shifted(r11, g11, b11);
 
-            if cc < 4 {
-                let lx = cc * 2;
-                y_left[r0 * 8 + lx] = y00;
-                y_left[r0 * 8 + lx + 1] = y01;
-                y_left[r1 * 8 + lx] = y10;
-                y_left[r1 * 8 + lx + 1] = y11;
-            } else {
-                let rx = (cc - 4) * 2;
-                y_right[r0 * 8 + rx] = y00;
-                y_right[r0 * 8 + rx + 1] = y01;
-                y_right[r1 * 8 + rx] = y10;
-                y_right[r1 * 8 + rx + 1] = y11;
+                if cc < 4 {
+                    let lx = cc * 2;
+                    y_left[r0 * 8 + lx] = y00;
+                    y_left[r0 * 8 + lx + 1] = y01;
+                    y_left[r1 * 8 + lx] = y10;
+                    y_left[r1 * 8 + lx + 1] = y11;
+                } else {
+                    let rx = (cc - 4) * 2;
+                    y_right[r0 * 8 + rx] = y00;
+                    y_right[r0 * 8 + rx + 1] = y01;
+                    y_right[r1 * 8 + rx] = y10;
+                    y_right[r1 * 8 + rx + 1] = y11;
+                }
+
+                let (cb_v, cr_v) = chroma_shifted(
+                    r00 + r01 + r10 + r11,
+                    g00 + g01 + g10 + g11,
+                    b00 + b01 + b10 + b11,
+                );
+                cb[c_idx + cc] = cb_v;
+                cr[c_idx + cc] = cr_v;
             }
-
-            let (cb_v, cr_v) = chroma_shifted(
-                r00 + r01 + r10 + r11,
-                g00 + g01 + g10 + g11,
-                b00 + b01 + b10 + b11,
-            );
-            cb[c_idx + cc] = cb_v;
-            cr[c_idx + cc] = cr_v;
         }
     }
 }
@@ -874,62 +913,67 @@ fn load_uyvy_1x_mcu_half(
     for cr_off in 0..4 {
         let r0 = cr_off * 2;
         let r1 = r0 + 1;
-        let row0 = (by + r0).min(last_y) * stride_bytes;
-        let row1 = (by + r1).min(last_y) * stride_bytes;
         let c_idx = (c_row_base + cr_off) * 8;
-        for cc in 0..8 {
-            let (y00, y01, y10, y11, cb_v, cr_v) = if interior {
-                let mp_off = (bx + cc * 2) * 2;
-                let a = row0 + mp_off;
-                let b = row1 + mp_off;
-                let u0 = u32::from(src[a]);
-                let y00 = i32::from(src[a + 1]) - 128;
-                let v0 = u32::from(src[a + 2]);
-                let y01 = i32::from(src[a + 3]) - 128;
-                let u1 = u32::from(src[b]);
-                let y10 = i32::from(src[b + 1]) - 128;
-                let v1 = u32::from(src[b + 2]);
-                let y11 = i32::from(src[b + 3]) - 128;
-                (
-                    y00,
-                    y01,
-                    y10,
-                    y11,
-                    (((u0 + u1 + 1) >> 1) as i32) - 128,
-                    (((v0 + v1 + 1) >> 1) as i32) - 128,
-                )
-            } else {
+        if interior {
+            let a_off = (by + r0) * stride_bytes + bx * 2;
+            let b_off = (by + r1) * stride_bytes + bx * 2;
+            let row0 = src[a_off..a_off + 32].as_chunks::<4>().0;
+            let row1 = src[b_off..b_off + 32].as_chunks::<4>().0;
+            for cc in 0..8 {
+                let w0 = u32::from_le_bytes(row0[cc]);
+                let w1 = u32::from_le_bytes(row1[cc]);
+                let u0 = w0 & 0xFF;
+                let y00 = ((w0 >> 8) & 0xFF) as i32 - 128;
+                let v0 = (w0 >> 16) & 0xFF;
+                let y01 = (w0 >> 24) as i32 - 128;
+                let u1 = w1 & 0xFF;
+                let y10 = ((w1 >> 8) & 0xFF) as i32 - 128;
+                let v1 = (w1 >> 16) & 0xFF;
+                let y11 = (w1 >> 24) as i32 - 128;
+
+                if cc < 4 {
+                    let lx = cc * 2;
+                    y_left[r0 * 8 + lx] = y00;
+                    y_left[r0 * 8 + lx + 1] = y01;
+                    y_left[r1 * 8 + lx] = y10;
+                    y_left[r1 * 8 + lx + 1] = y11;
+                } else {
+                    let rx = (cc - 4) * 2;
+                    y_right[r0 * 8 + rx] = y00;
+                    y_right[r0 * 8 + rx + 1] = y01;
+                    y_right[r1 * 8 + rx] = y10;
+                    y_right[r1 * 8 + rx + 1] = y11;
+                }
+                cb[c_idx + cc] = (((u0 + u1 + 1) >> 1) as i32) - 128;
+                cr[c_idx + cc] = (((v0 + v1 + 1) >> 1) as i32) - 128;
+            }
+        } else {
+            let row0 = (by + r0).min(last_y) * stride_bytes;
+            let row1 = (by + r1).min(last_y) * stride_bytes;
+            for cc in 0..8 {
                 let sx0 = (bx + cc * 2).min(last_x);
                 let sx1 = (bx + cc * 2 + 1).min(last_x);
                 let (y00, u00, v00) = sample_uyvy_1x(src, row0, sx0);
                 let (y01, u01, v01) = sample_uyvy_1x(src, row0, sx1);
                 let (y10, u10, v10) = sample_uyvy_1x(src, row1, sx0);
                 let (y11, u11, v11) = sample_uyvy_1x(src, row1, sx1);
-                (
-                    (y00 as i32) - 128,
-                    (y01 as i32) - 128,
-                    (y10 as i32) - 128,
-                    (y11 as i32) - 128,
-                    (((u00 + u01 + u10 + u11 + 2) >> 2) as i32) - 128,
-                    (((v00 + v01 + v10 + v11 + 2) >> 2) as i32) - 128,
-                )
-            };
 
-            if cc < 4 {
-                let lx = cc * 2;
-                y_left[r0 * 8 + lx] = y00;
-                y_left[r0 * 8 + lx + 1] = y01;
-                y_left[r1 * 8 + lx] = y10;
-                y_left[r1 * 8 + lx + 1] = y11;
-            } else {
-                let rx = (cc - 4) * 2;
-                y_right[r0 * 8 + rx] = y00;
-                y_right[r0 * 8 + rx + 1] = y01;
-                y_right[r1 * 8 + rx] = y10;
-                y_right[r1 * 8 + rx + 1] = y11;
+                if cc < 4 {
+                    let lx = cc * 2;
+                    y_left[r0 * 8 + lx] = (y00 as i32) - 128;
+                    y_left[r0 * 8 + lx + 1] = (y01 as i32) - 128;
+                    y_left[r1 * 8 + lx] = (y10 as i32) - 128;
+                    y_left[r1 * 8 + lx + 1] = (y11 as i32) - 128;
+                } else {
+                    let rx = (cc - 4) * 2;
+                    y_right[r0 * 8 + rx] = (y00 as i32) - 128;
+                    y_right[r0 * 8 + rx + 1] = (y01 as i32) - 128;
+                    y_right[r1 * 8 + rx] = (y10 as i32) - 128;
+                    y_right[r1 * 8 + rx + 1] = (y11 as i32) - 128;
+                }
+                cb[c_idx + cc] = (((u00 + u01 + u10 + u11 + 2) >> 2) as i32) - 128;
+                cr[c_idx + cc] = (((v00 + v01 + v10 + v11 + 2) >> 2) as i32) - 128;
             }
-            cb[c_idx + cc] = cb_v;
-            cr[c_idx + cc] = cr_v;
         }
     }
 }
@@ -972,6 +1016,137 @@ fn sample_uyvy_decim(
     }
 }
 
+/// SWAR 4x4 box average of one output pixel from `UYVY` (`base` points to top-left byte of the
+/// 4x4 source block, 8 bytes per row across 4 rows). Returns `(y_shifted, uv_packed_sum)` where
+/// `uv_packed_sum` packs 8-sample `u_sum` in low 16 bits and `v_sum` in high 16 bits.
+#[inline(always)]
+fn box4x4_uyvy_swar(src: &[u8], base: usize, stride_bytes: usize) -> (i32, u32) {
+    const MASK: u32 = 0x00FF_00FF;
+    let mut y_acc = 0u32;
+    let mut uv_acc = 0u32;
+    let mut off = base;
+    for _ in 0..4 {
+        let s = &src[off..off + 8];
+        let w0 = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let w1 = u32::from_le_bytes([s[4], s[5], s[6], s[7]]);
+        y_acc += ((w0 >> 8) & MASK) + ((w1 >> 8) & MASK);
+        uv_acc += (w0 & MASK) + (w1 & MASK);
+        off += stride_bytes;
+    }
+    let y = ((((y_acc & 0xFFFF) + (y_acc >> 16) + 8) >> 4) as i32) - 128;
+    (y, uv_acc)
+}
+
+/// SWAR 2x2 box average of one output pixel from `UYVY` (4 bytes per row across 2 rows).
+#[inline(always)]
+fn box2x2_uyvy_swar(src: &[u8], base: usize, stride_bytes: usize) -> (i32, u32) {
+    const MASK: u32 = 0x00FF_00FF;
+    let s0 = &src[base..base + 4];
+    let s1 = &src[base + stride_bytes..base + stride_bytes + 4];
+    let w0 = u32::from_le_bytes([s0[0], s0[1], s0[2], s0[3]]);
+    let w1 = u32::from_le_bytes([s1[0], s1[1], s1[2], s1[3]]);
+    let y_acc = ((w0 >> 8) & MASK) + ((w1 >> 8) & MASK);
+    let uv_acc = (w0 & MASK) + (w1 & MASK);
+    let y = ((((y_acc & 0xFFFF) + (y_acc >> 16) + 2) >> 2) as i32) - 128;
+    (y, uv_acc)
+}
+
+/// Fast register-only SWAR interior loader for one 8-row half of a 16x16 MCU from `UYVY` at
+/// `decimation = 4`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn load_uyvy_decim4_interior_half(
+    src: &[u8],
+    stride_bytes: usize,
+    bx: usize,
+    by: usize,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_row_base: usize,
+) {
+    let x_off = bx * 8;
+    for cr_off in 0..4 {
+        let r0 = cr_off * 2;
+        let r1 = r0 + 1;
+        let base0 = (by + r0) * 4 * stride_bytes + x_off;
+        let base1 = (by + r1) * 4 * stride_bytes + x_off;
+        let c_idx = (c_row_base + cr_off) * 8;
+        for cc in 0..8 {
+            let cx = cc * 16;
+            let (y00, uv00) = box4x4_uyvy_swar(src, base0 + cx, stride_bytes);
+            let (y01, uv01) = box4x4_uyvy_swar(src, base0 + cx + 8, stride_bytes);
+            let (y10, uv10) = box4x4_uyvy_swar(src, base1 + cx, stride_bytes);
+            let (y11, uv11) = box4x4_uyvy_swar(src, base1 + cx + 8, stride_bytes);
+            if cc < 4 {
+                let lx = cc * 2;
+                y_left[r0 * 8 + lx] = y00;
+                y_left[r0 * 8 + lx + 1] = y01;
+                y_left[r1 * 8 + lx] = y10;
+                y_left[r1 * 8 + lx + 1] = y11;
+            } else {
+                let rx = (cc - 4) * 2;
+                y_right[r0 * 8 + rx] = y00;
+                y_right[r0 * 8 + rx + 1] = y01;
+                y_right[r1 * 8 + rx] = y10;
+                y_right[r1 * 8 + rx + 1] = y11;
+            }
+            let uv = uv00 + uv01 + uv10 + uv11;
+            cb[c_idx + cc] = ((((uv & 0xFFFF) + 16) >> 5) as i32) - 128;
+            cr[c_idx + cc] = ((((uv >> 16) + 16) >> 5) as i32) - 128;
+        }
+    }
+}
+
+/// Fast register-only SWAR interior loader for one 8-row half of a 16x16 MCU from `UYVY` at
+/// `decimation = 2`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn load_uyvy_decim2_interior_half(
+    src: &[u8],
+    stride_bytes: usize,
+    bx: usize,
+    by: usize,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_row_base: usize,
+) {
+    let x_off = bx * 4;
+    for cr_off in 0..4 {
+        let r0 = cr_off * 2;
+        let r1 = r0 + 1;
+        let base0 = (by + r0) * 2 * stride_bytes + x_off;
+        let base1 = (by + r1) * 2 * stride_bytes + x_off;
+        let c_idx = (c_row_base + cr_off) * 8;
+        for cc in 0..8 {
+            let cx = cc * 8;
+            let (y00, uv00) = box2x2_uyvy_swar(src, base0 + cx, stride_bytes);
+            let (y01, uv01) = box2x2_uyvy_swar(src, base0 + cx + 4, stride_bytes);
+            let (y10, uv10) = box2x2_uyvy_swar(src, base1 + cx, stride_bytes);
+            let (y11, uv11) = box2x2_uyvy_swar(src, base1 + cx + 4, stride_bytes);
+            if cc < 4 {
+                let lx = cc * 2;
+                y_left[r0 * 8 + lx] = y00;
+                y_left[r0 * 8 + lx + 1] = y01;
+                y_left[r1 * 8 + lx] = y10;
+                y_left[r1 * 8 + lx + 1] = y11;
+            } else {
+                let rx = (cc - 4) * 2;
+                y_right[r0 * 8 + rx] = y00;
+                y_right[r0 * 8 + rx + 1] = y01;
+                y_right[r1 * 8 + rx] = y10;
+                y_right[r1 * 8 + rx + 1] = y11;
+            }
+            let uv = uv00 + uv01 + uv10 + uv11;
+            cb[c_idx + cc] = ((((uv & 0xFFFF) + 4) >> 3) as i32) - 128;
+            cr[c_idx + cc] = ((((uv >> 16) + 4) >> 3) as i32) - 128;
+        }
+    }
+}
+
 /// Loads one 8-row half of a 16x16 MCU from `UYVY` with 2x or 4x box decimation.
 #[allow(clippy::too_many_arguments)]
 fn load_uyvy_decim_mcu_half(
@@ -982,12 +1157,41 @@ fn load_uyvy_decim_mcu_half(
     bx: usize,
     by: usize,
     decimation: usize,
+    interior: bool,
     y_left: &mut [i32; 64],
     y_right: &mut [i32; 64],
     cb: &mut [i32; 64],
     cr: &mut [i32; 64],
     c_row_base: usize,
 ) {
+    if interior {
+        if decimation == 4 {
+            load_uyvy_decim4_interior_half(
+                src,
+                stride_bytes,
+                bx,
+                by,
+                y_left,
+                y_right,
+                cb,
+                cr,
+                c_row_base,
+            );
+        } else {
+            load_uyvy_decim2_interior_half(
+                src,
+                stride_bytes,
+                bx,
+                by,
+                y_left,
+                y_right,
+                cb,
+                cr,
+                c_row_base,
+            );
+        }
+        return;
+    }
     let (c_round, c_shift) = if decimation == 2 {
         (4u32, 3u32)
     } else {
@@ -1113,6 +1317,7 @@ pub fn uyvy_to_jpeg_decimated(
                     bx,
                     by,
                     decimation,
+                    interior,
                     &mut y_left,
                     &mut y_right,
                     &mut cb,
@@ -1161,6 +1366,7 @@ pub fn uyvy_to_jpeg_decimated(
                     bx,
                     by + 8,
                     decimation,
+                    interior,
                     &mut y_left,
                     &mut y_right,
                     &mut cb,
