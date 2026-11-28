@@ -4789,24 +4789,37 @@ const fn gray8_to_rgb565_wire_u32<const BIG_ENDIAN: bool>(g: u32) -> u32 {
     }
 }
 
-/// Pure `#![no_std]` aligned-`u32` `sb = 0` single-pass `UYVY -> BTC4` decimated block encoder.
-///
-/// Directly encodes packed `YUV422` `UYVY` (`[U0, Y0, V0, Y1]` per `u32`) into 4-byte-per-4×4-block
-/// BTC4 words (`[lo: u8, hi: u8, mask_lo: u8, mask_hi: u8]` packed little-endian, 100% wire-
-/// compatible with [`crate::mcu::Btc4x4`]) over destination block rows `dst_block_y_range` with
-/// **zero intermediate `R8` buffer**.
-///
-/// Specialized exact anti-aliased SWAR box-decimation fast paths handle `1×`, `2×`, `4×` (e.g.
-/// `1280×960 -> 320×240`), and `5×` (e.g. `1280×960 -> 256×192`) integer scales when
-/// `dst_width_px` and `dst_height` are multiples of `4`; any other scale or non-multiple-of-4
-/// destination falls back to pure 32-bit Q16 center-sampled luma extraction with edge clamping.
-///
-/// Output block rows are written tightly (`dst_width_px.div_ceil(4)` `u32` words per block row)
-/// into `out_u32` starting at band-local block row `0`, with bit-exact N-core band split parity.
-/// Returns without writing on invalid dimensions or insufficient slice lengths (zero floats, zero
-/// 64-bit helpers, zero `core::fmt`, `sb = 0`).
+#[inline(always)]
+fn apply_lut_y4(w: u32, lut: &[u8; 256]) -> u32 {
+    (lut[(w & 0xFF) as usize] as u32)
+        | ((lut[((w >> 8) & 0xFF) as usize] as u32) << 8)
+        | ((lut[((w >> 16) & 0xFF) as usize] as u32) << 16)
+        | ((lut[(w >> 24) as usize] as u32) << 24)
+}
+
+#[inline(always)]
+fn encode_btc4_words_opt_lut_u32(
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+    lut: Option<&[u8; 256]>,
+) -> u32 {
+    if let Some(t) = lut {
+        encode_btc4_words_u32(
+            apply_lut_y4(w0, t),
+            apply_lut_y4(w1, t),
+            apply_lut_y4(w2, t),
+            apply_lut_y4(w3, t),
+        )
+    } else {
+        encode_btc4_words_u32(w0, w1, w2, w3)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn uyvy_to_btc4_decimated_band(
+#[inline(never)]
+fn uyvy_to_btc4_decimated_core(
     src_u32: &[u32],
     src_stride_u32: usize,
     src_width_px: usize,
@@ -4814,6 +4827,7 @@ pub fn uyvy_to_btc4_decimated_band(
     dst_width_px: usize,
     dst_height: usize,
     dst_block_y_range: Range<usize>,
+    lut: Option<&[u8; 256]>,
     out_u32: &mut [u32],
 ) {
     if src_width_px < 2
@@ -4869,11 +4883,12 @@ pub fn uyvy_to_btc4_decimated_band(
             let out_off = (by - start_by) * blocks_x;
             let out_row = &mut out_u32[out_off..out_off + blocks_x];
             for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
-                *d = encode_btc4_words_u32(
+                *d = encode_btc4_words_opt_lut_u32(
                     uyvy_pair_to_y4(a0[0], a0[1]),
                     uyvy_pair_to_y4(a1[0], a1[1]),
                     uyvy_pair_to_y4(a2[0], a2[1]),
                     uyvy_pair_to_y4(a3[0], a3[1]),
+                    lut,
                 );
             }
         }
@@ -4888,7 +4903,7 @@ pub fn uyvy_to_btc4_decimated_band(
                 let w1 = uyvy_box2x2_y4(src_u32, src_stride_u32, sy_base + 2, sx_w);
                 let w2 = uyvy_box2x2_y4(src_u32, src_stride_u32, sy_base + 4, sx_w);
                 let w3 = uyvy_box2x2_y4(src_u32, src_stride_u32, sy_base + 6, sx_w);
-                *d = encode_btc4_words_u32(w0, w1, w2, w3);
+                *d = encode_btc4_words_opt_lut_u32(w0, w1, w2, w3, lut);
             }
         }
     } else if dst_aligned4 && src_width_px == dst_width_px * 4 && src_height == dst_height * 4 {
@@ -4902,7 +4917,7 @@ pub fn uyvy_to_btc4_decimated_band(
                 let w1 = uyvy_box4x4_y4(src_u32, src_stride_u32, sy_base + 4, sx_w);
                 let w2 = uyvy_box4x4_y4(src_u32, src_stride_u32, sy_base + 8, sx_w);
                 let w3 = uyvy_box4x4_y4(src_u32, src_stride_u32, sy_base + 12, sx_w);
-                *d = encode_btc4_words_u32(w0, w1, w2, w3);
+                *d = encode_btc4_words_opt_lut_u32(w0, w1, w2, w3, lut);
             }
         }
     } else if dst_aligned4 && src_width_px == dst_width_px * 5 && src_height == dst_height * 5 {
@@ -4916,7 +4931,7 @@ pub fn uyvy_to_btc4_decimated_band(
                 let w1 = uyvy_box5x5_y4(src_u32, src_stride_u32, sy_base + 5, sx_w);
                 let w2 = uyvy_box5x5_y4(src_u32, src_stride_u32, sy_base + 10, sx_w);
                 let w3 = uyvy_box5x5_y4(src_u32, src_stride_u32, sy_base + 15, sx_w);
-                *d = encode_btc4_words_u32(w0, w1, w2, w3);
+                *d = encode_btc4_words_opt_lut_u32(w0, w1, w2, w3, lut);
             }
         }
     } else {
@@ -4982,10 +4997,82 @@ pub fn uyvy_to_btc4_decimated_band(
                     | (sample_uyvy_y_u32(r3, sx1) << 8)
                     | (sample_uyvy_y_u32(r3, sx2) << 16)
                     | (sample_uyvy_y_u32(r3, sx3) << 24);
-                *d = encode_btc4_words_u32(w0, w1, w2, w3);
+                *d = encode_btc4_words_opt_lut_u32(w0, w1, w2, w3, lut);
             }
         }
     }
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` single-pass `UYVY -> BTC4` decimated block encoder.
+///
+/// Directly encodes packed `YUV422` `UYVY` (`[U0, Y0, V0, Y1]` per `u32`) into 4-byte-per-4×4-block
+/// BTC4 words (`[lo: u8, hi: u8, mask_lo: u8, mask_hi: u8]` packed little-endian, 100% wire-
+/// compatible with [`crate::mcu::Btc4x4`]) over destination block rows `dst_block_y_range` with
+/// **zero intermediate `R8` buffer**.
+///
+/// Specialized exact anti-aliased SWAR box-decimation fast paths handle `1×`, `2×`, `4×` (e.g.
+/// `1280×960 -> 320×240`), and `5×` (e.g. `1280×960 -> 256×192`) integer scales when
+/// `dst_width_px` and `dst_height` are multiples of `4`; any other scale or non-multiple-of-4
+/// destination falls back to pure 32-bit Q16 center-sampled luma extraction with edge clamping.
+///
+/// Output block rows are written tightly (`dst_width_px.div_ceil(4)` `u32` words per block row)
+/// into `out_u32` starting at band-local block row `0`, with bit-exact N-core band split parity.
+/// Returns without writing on invalid dimensions or insufficient slice lengths (zero floats, zero
+/// 64-bit helpers, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_btc4_decimated_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_block_y_range: Range<usize>,
+    out_u32: &mut [u32],
+) {
+    uyvy_to_btc4_decimated_core(
+        src_u32,
+        src_stride_u32,
+        src_width_px,
+        src_height,
+        dst_width_px,
+        dst_height,
+        dst_block_y_range,
+        None,
+        out_u32,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` single-pass `UYVY -> LUT -> BTC4` decimated block
+/// encoder.
+///
+/// Like [`uyvy_to_btc4_decimated_band`], and remaps every decimated luma byte through the 256-byte
+/// `lut` (e.g. from [`build_percentile_stretch_lut`]) before 4×4 BTC encoding in **one pass** with
+/// **zero intermediate `R8` buffer** (`sb = 0`, zero floats, zero 64-bit helpers, zero `core::fmt`,
+/// bit-exact N-core band split parity).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_btc4_lut_decimated_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_block_y_range: Range<usize>,
+    lut: &[u8; 256],
+    out_u32: &mut [u32],
+) {
+    uyvy_to_btc4_decimated_core(
+        src_u32,
+        src_stride_u32,
+        src_width_px,
+        src_height,
+        dst_width_px,
+        dst_height,
+        dst_block_y_range,
+        Some(lut),
+        out_u32,
+    );
 }
 
 /// Pure `#![no_std]` aligned-`u32` `sb = 0` `BTC4 -> R8` luma decoder over block rows
@@ -5364,6 +5451,272 @@ pub fn uyvy_to_r8_roi_band(
                     | ((mid >> 8) & 0x00FF_0000)
                     | ((next << 16) & 0xFF00_0000);
                 prev = next;
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` subsampled luma histogram over packed `YUV422` `UYVY`
+/// (`[U0, Y0, V0, Y1]` per `u32`) for rows in `y_range`.
+///
+/// Accumulates (`+= 1`) luma counts into `bins` on a globally aligned sampling grid (`y % step_y == 0`
+/// with `step_y = row_step.max(1)`, pair column `wx = 0, step_x, 2 * step_x, ... < width_px / 2`
+/// with `step_x = col_step_pairs.max(1)`). Zero `bins` before a fresh frame pass; summing per-band
+/// `[u32; 256]` arrays across arbitrary splits of `0..height` produces bit-exact identical counts
+/// to a single pass.
+///
+/// Requires `width_px` non-zero even, `height >= 1`, and sufficient `src_u32` length; returns
+/// without modifying `bins` on invalid inputs (zero floats, zero 64-bit helpers, zero `core::fmt`,
+/// `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_luma_histogram_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step_pairs: usize,
+    bins: &mut [u32; 256],
+) {
+    if width_px < 2 || (width_px & 1) != 0 || height == 0 || y_range.is_empty() {
+        return;
+    }
+    let y_end = y_range.end.min(height);
+    if y_range.start >= y_end {
+        return;
+    }
+    let step_y = row_step.max(1);
+    let step_x = col_step_pairs.max(1);
+    let Some(first_y) = y_range.start.div_ceil(step_y).checked_mul(step_y) else {
+        return;
+    };
+    if first_y >= y_end {
+        return;
+    }
+    let src_words = width_px / 2;
+    if src_stride_u32 < src_words {
+        return;
+    }
+    let last_y = first_y + ((y_end - 1 - first_y) / step_y) * step_y;
+    let Some(req_src) = last_y
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src {
+        return;
+    }
+
+    let mut y = first_y;
+    if step_x == 1 {
+        while y < y_end {
+            let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + src_words];
+            for &w in row {
+                bins[((w >> 8) & 0xFF) as usize] += 1;
+                bins[(w >> 24) as usize] += 1;
+            }
+            y += step_y;
+        }
+    } else {
+        while y < y_end {
+            let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + src_words];
+            let mut x = 0usize;
+            while x < src_words {
+                let w = row[x];
+                bins[((w >> 8) & 0xFF) as usize] += 1;
+                bins[(w >> 24) as usize] += 1;
+                x += step_x;
+            }
+            y += step_y;
+        }
+    }
+}
+
+#[inline(always)]
+const fn mul_div_1000_u32(n: u32, permille: u32) -> u32 {
+    (n / 1000) * permille + ((n % 1000) * permille) / 1000
+}
+
+#[inline(always)]
+fn fill_identity_lut_256(lut: &mut [u8; 256]) {
+    let mut i = 0usize;
+    while i < 256 {
+        lut[i] = i as u8;
+        i += 1;
+    }
+}
+
+/// Pure `#![no_std]` 32-bit fixed-point percentile contrast-stretch LUT builder.
+///
+/// Computes the `low_permille`..`high_permille` (`0..=1000`, e.g. `20` and `980` for P2..P98)
+/// luma bounds `(lo, hi)` from a 256-bin histogram `bins` and writes a monotonic 256-byte remap
+/// table into `lut` mapping `<= lo` to `0`, `>= hi` to `255`, and `(lo..hi)` linearly to `0..255`
+/// using one 32-bit reciprocal division (zero floats, zero 64-bit math, zero `core::fmt`).
+///
+/// Writes the identity LUT (`lut[i] = i`) when `bins` is empty, `low_permille >= high_permille`,
+/// or `hi.saturating_sub(lo) < min_span` so sensor noise in pitch-dark or flat scenes is not
+/// amplified. Returns the measured `(lo, hi)` percentile bounds (or `(0, 0)` on empty/invalid
+/// inputs).
+pub fn build_percentile_stretch_lut(
+    bins: &[u32; 256],
+    low_permille: u16,
+    high_permille: u16,
+    min_span: u8,
+    lut: &mut [u8; 256],
+) -> (u8, u8) {
+    let mut total = 0u32;
+    let mut i = 0usize;
+    while i < 256 {
+        total = total.saturating_add(bins[i]);
+        i += 1;
+    }
+    let lo_p = (low_permille as u32).min(1000);
+    let hi_p = (high_permille as u32).min(1000);
+    if total == 0 || lo_p >= hi_p {
+        fill_identity_lut_256(lut);
+        return (0, 0);
+    }
+
+    let last_idx = total - 1;
+    let lo_rank = mul_div_1000_u32(last_idx, lo_p);
+    let hi_rank = mul_div_1000_u32(last_idx, hi_p);
+
+    let mut lo = 0u8;
+    let mut hi = 255u8;
+    let mut found_lo = false;
+    let mut acc = 0u32;
+    let mut b = 0usize;
+    while b < 256 {
+        acc = acc.saturating_add(bins[b]);
+        if !found_lo && acc > lo_rank {
+            lo = b as u8;
+            found_lo = true;
+        }
+        if acc > hi_rank {
+            hi = b as u8;
+            break;
+        }
+        b += 1;
+    }
+
+    let span = hi.saturating_sub(lo);
+    if span == 0 || span < min_span {
+        fill_identity_lut_256(lut);
+        return (lo, hi);
+    }
+
+    let span_u32 = span as u32;
+    let scale_q16 = ((255u32 << 16) + (span_u32 >> 1)) / span_u32;
+    let lo_u32 = lo as u32;
+    let hi_u32 = hi as u32;
+    let mut v = 0usize;
+    while v < 256 {
+        let vu = v as u32;
+        lut[v] = if vu <= lo_u32 {
+            0
+        } else if vu >= hi_u32 {
+            255
+        } else {
+            (((vu - lo_u32) * scale_q16 + 32_768) >> 16).min(255) as u8
+        };
+        v += 1;
+    }
+    (lo, hi)
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` single-pass box decimation + 256-byte LUT contrast
+/// remap from packed `YUV422` `UYVY` (`[U0, Y0, V0, Y1]` per `u32`) directly to `R8` grayscale
+/// (`4` pixels per `u32`) at `1×`, `2×`, or `4×` scale.
+///
+/// Processes output rows in `dst_y_range` and writes them into `dst_band_u32` starting at row `0`
+/// with bit-exact N-core band split parity and bit-exact equivalence to [`uyvy_to_r8_decimated_band`]
+/// followed by [`apply_luma_lut_r8_band`]. Requires `decimation` in `{1, 2, 4}` and `dst_width_px`
+/// a non-zero multiple of `4`; returns without writing on invalid inputs (zero floats, zero 64-bit
+/// helpers, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_r8_lut_decimated_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_width_px: usize,
+    decimation: usize,
+    dst_y_range: Range<usize>,
+    lut: &[u8; 256],
+) {
+    if !matches!(decimation, 1 | 2 | 4)
+        || dst_width_px == 0
+        || (dst_width_px & 3) != 0
+        || dst_y_range.is_empty()
+    {
+        return;
+    }
+    let dst_words = dst_width_px / 4;
+    let src_words = match decimation {
+        1 => dst_width_px / 2,
+        2 => dst_width_px,
+        _ => dst_width_px * 2,
+    };
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(last_src_row) = dst_y_range
+        .end
+        .checked_mul(decimation)
+        .and_then(|n| n.checked_sub(1))
+    else {
+        return;
+    };
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    match decimation {
+        1 => {
+            for oy in dst_y_range {
+                let s_off = oy * src_stride_u32;
+                let (pairs, _) = src_u32[s_off..s_off + src_words].as_chunks::<2>();
+                let d_off = (oy - y_start) * dst_stride_u32;
+                let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+                for (d, &[a, b]) in drow.iter_mut().zip(pairs) {
+                    *d = apply_lut_y4(uyvy_pair_to_y4(a, b), lut);
+                }
+            }
+        }
+        2 => {
+            for oy in dst_y_range {
+                let sy = oy * 2;
+                let d_off = (oy - y_start) * dst_stride_u32;
+                let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+                for (dw, d) in drow.iter_mut().enumerate() {
+                    *d = apply_lut_y4(uyvy_box2x2_y4(src_u32, src_stride_u32, sy, dw * 4), lut);
+                }
+            }
+        }
+        _ => {
+            for oy in dst_y_range {
+                let sy = oy * 4;
+                let d_off = (oy - y_start) * dst_stride_u32;
+                let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+                for (dw, d) in drow.iter_mut().enumerate() {
+                    *d = apply_lut_y4(uyvy_box4x4_y4(src_u32, src_stride_u32, sy, dw * 8), lut);
+                }
             }
         }
     }
@@ -8015,5 +8368,330 @@ mod tests {
         uyvy_to_r8_roi_band(&src, s_stride, sw, sh, 0, 46, 4, 4, &mut guard, 1, 0..4); // OOB Y
         uyvy_to_r8_roi_band(&src, s_stride, sw, sh, 0, 0, 8, 4, &mut guard, 1, 0..4); // dst_stride
         assert_eq!(guard, [0xC0DE_1234u32; 8]);
+    }
+
+    #[test]
+    fn uyvy_luma_histogram_and_percentile_stretch_lut_scenes_and_splits() {
+        // 1. Histogram oracle + 2-core & 3-core arbitrary uneven split merge parity.
+        let w = 64usize;
+        let h = 37usize;
+        let words = w / 2;
+        let stride = words + 3;
+        let mut src = vec![0xDEAD_BEEFu32; h * stride];
+        for y in 0..h {
+            for wx in 0..words {
+                let x0 = wx * 2;
+                let x1 = x0 + 1;
+                let y0 = ((x0 * 7 + y * 13 + 19) & 0xFF) as u32;
+                let y1 = ((x1 * 7 + y * 13 + 19) & 0xFF) as u32;
+                src[y * stride + wx] = 128 | (y0 << 8) | (128 << 16) | (y1 << 24);
+            }
+        }
+
+        for &(rs, cs) in &[(1usize, 1usize), (2, 1), (3, 2), (4, 3)] {
+            let mut want = [0u32; 256];
+            for y in (0..h).step_by(rs) {
+                for wx in (0..words).step_by(cs) {
+                    let word = src[y * stride + wx];
+                    want[((word >> 8) & 0xFF) as usize] += 1;
+                    want[(word >> 24) as usize] += 1;
+                }
+            }
+
+            let mut full = [0u32; 256];
+            uyvy_luma_histogram_band(&src, stride, w, h, 0..h, rs, cs, &mut full);
+            assert_eq!(full, want, "histogram oracle rs={rs} cs={cs}");
+
+            // 2-core uneven split (non-multiple of rs) merged element-wise.
+            let mid = 13;
+            let mut b0 = [0u32; 256];
+            let mut b1 = [0u32; 256];
+            uyvy_luma_histogram_band(&src, stride, w, h, 0..mid, rs, cs, &mut b0);
+            uyvy_luma_histogram_band(&src, stride, w, h, mid..h, rs, cs, &mut b1);
+            let mut merged = [0u32; 256];
+            for i in 0..256 {
+                merged[i] = b0[i] + b1[i];
+            }
+            assert_eq!(merged, want, "2-core merge rs={rs} cs={cs}");
+
+            // 3-core sequential accumulation into one bins array.
+            let mut accum = [0u32; 256];
+            uyvy_luma_histogram_band(&src, stride, w, h, 0..7, rs, cs, &mut accum);
+            uyvy_luma_histogram_band(&src, stride, w, h, 7..25, rs, cs, &mut accum);
+            uyvy_luma_histogram_band(&src, stride, w, h, 25..h, rs, cs, &mut accum);
+            assert_eq!(accum, want, "3-core accum rs={rs} cs={cs}");
+        }
+
+        // 2. Low-contrast backlit scene (luma compressed in 84..=124 with 1% dark/bright outliers):
+        //    P2..P98 expands cleanly to full 0..255 with monotonic LUT.
+        let mut backlit_bins = [0u32; 256];
+        backlit_bins[20] = 5; // 0.5% dark outlier
+        backlit_bins[245] = 5; // 0.5% specular outlier
+        backlit_bins[84..=124].fill(24); // 41 * 24 = 984 in core range
+        let mut lut = [0u8; 256];
+        let (lo, hi) = build_percentile_stretch_lut(&backlit_bins, 20, 980, 16, &mut lut);
+        assert!((84..=86).contains(&lo), "expected lo near 84, got {lo}");
+        assert!((122..=124).contains(&hi), "expected hi near 124, got {hi}");
+        assert_eq!(lut[0], 0);
+        assert_eq!(lut[lo as usize], 0);
+        assert_eq!(lut[hi as usize], 255);
+        assert_eq!(lut[255], 255);
+        for v in 1..256 {
+            assert!(lut[v] >= lut[v - 1], "LUT not monotonic at {v}");
+        }
+        // Check fixed-point accuracy against exact integer formula across (lo..hi).
+        let span = (hi - lo) as u32;
+        for (offset, &got_v) in lut[(lo as usize)..=(hi as usize)].iter().enumerate() {
+            let exact = ((offset as u32 * 255 + span / 2) / span) as u8;
+            assert!(
+                got_v.abs_diff(exact) <= 1,
+                "LUT rounding drift at {}: got {got_v} vs exact {exact}",
+                lo as usize + offset
+            );
+        }
+
+        // 3. Pitch-dark scene (luma in 3..=11, span=8 < min_span=16): MUST return identity LUT
+        //    so sensor noise is not amplified.
+        let mut dark_bins = [0u32; 256];
+        dark_bins[3..=11].fill(100);
+        let mut dark_lut = [0xFFu8; 256];
+        let (dlo, dhi) = build_percentile_stretch_lut(&dark_bins, 20, 980, 16, &mut dark_lut);
+        assert!(dlo >= 3 && dhi <= 11 && dhi - dlo < 16);
+        for (i, &val) in dark_lut.iter().enumerate() {
+            assert_eq!(val, i as u8, "dark scene must produce identity LUT");
+        }
+
+        // 4. Empty histogram, inverted permille, and large total (> 4.3M, no u32 overflow).
+        let zero_bins = [0u32; 256];
+        let mut id_lut = [0xAAu8; 256];
+        assert_eq!(
+            build_percentile_stretch_lut(&zero_bins, 20, 980, 16, &mut id_lut),
+            (0, 0)
+        );
+        assert_eq!(id_lut[42], 42);
+        assert_eq!(
+            build_percentile_stretch_lut(&backlit_bins, 900, 100, 16, &mut id_lut),
+            (0, 0)
+        );
+        assert_eq!(id_lut[200], 200);
+
+        let mut huge_bins = [0u32; 256];
+        huge_bins[50] = 5_000_000;
+        huge_bins[150] = 5_000_000;
+        let mut huge_lut = [0u8; 256];
+        assert_eq!(
+            build_percentile_stretch_lut(&huge_bins, 20, 980, 16, &mut huge_lut),
+            (50, 150)
+        );
+        assert_eq!(huge_lut[50], 0);
+        assert_eq!(huge_lut[100], 128);
+        assert_eq!(huge_lut[150], 255);
+    }
+
+    #[test]
+    fn uyvy_to_r8_and_btc4_lut_decimated_bands_match_oracles_and_splits() {
+        let u32s_to_bytes = |v: &[u32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &w in v {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        // Build a non-trivial contrast-stretch LUT from a low-contrast scene (80..=112).
+        let mut hist = [0u32; 256];
+        hist[80..=112].fill(50);
+        let mut lut = [0u8; 256];
+        let (lo, hi) = build_percentile_stretch_lut(&hist, 20, 980, 16, &mut lut);
+        assert!(hi - lo >= 16);
+
+        let make_low_contrast_uyvy = |w: usize, h: usize| -> (Vec<u32>, usize) {
+            let words = w / 2;
+            let stride = words + 2;
+            let mut buf = vec![0xDEAD_BEEFu32; h * stride];
+            for y in 0..h {
+                for wx in 0..words {
+                    let x0 = wx * 2;
+                    let x1 = x0 + 1;
+                    // Low-contrast pattern compressed into 80..=112.
+                    let y0 = 80 + (((x0 * 5 + y * 7) % 33) as u32);
+                    let y1 = 80 + (((x1 * 5 + y * 7) % 33) as u32);
+                    buf[y * stride + wx] = 128 | (y0 << 8) | (128 << 16) | (y1 << 24);
+                }
+            }
+            (buf, stride)
+        };
+
+        // 1. uyvy_to_r8_lut_decimated_band across 1x, 2x, 4x vs two-pass oracle + 3-way splits.
+        for &(dec, dw, dh) in &[(1usize, 16usize, 12usize), (2, 16, 12), (4, 16, 12)] {
+            let sw = dw * dec;
+            let sh = dh * dec;
+            let (src, sstride) = make_low_contrast_uyvy(sw, sh);
+            let dwords = dw / 4;
+            let dstride = dwords + 2;
+
+            // Two-pass oracle: decimate (or extract 1x) -> apply LUT.
+            let mut base_r8 = vec![0u32; dh * dstride];
+            if dec == 1 {
+                uyvy_to_r8_roi_band(
+                    &src,
+                    sstride,
+                    sw,
+                    sh,
+                    0,
+                    0,
+                    dw,
+                    dh,
+                    &mut base_r8,
+                    dstride,
+                    0..dh,
+                );
+            } else {
+                uyvy_to_r8_decimated_band(&src, sstride, &mut base_r8, dstride, dw, dec, 0..dh);
+            }
+            let mut want = vec![0x5555_5555u32; dh * dstride];
+            for oy in 0..dh {
+                for xw in 0..dwords {
+                    let b = base_r8[oy * dstride + xw].to_le_bytes();
+                    want[oy * dstride + xw] = u32::from_le_bytes([
+                        lut[b[0] as usize],
+                        lut[b[1] as usize],
+                        lut[b[2] as usize],
+                        lut[b[3] as usize],
+                    ]);
+                }
+            }
+
+            let mut got = vec![0x5555_5555u32; dh * dstride];
+            uyvy_to_r8_lut_decimated_band(&src, sstride, &mut got, dstride, dw, dec, 0..dh, &lut);
+            assert_eq!(got, want, "uyvy_to_r8_lut dec={dec}");
+
+            // 3-way band split parity.
+            let mut sp = vec![0x5555_5555u32; dh * dstride];
+            let (b0, rest) = sp.split_at_mut(3 * dstride);
+            let (b1, b2) = rest.split_at_mut(5 * dstride);
+            uyvy_to_r8_lut_decimated_band(&src, sstride, b0, dstride, dw, dec, 0..3, &lut);
+            uyvy_to_r8_lut_decimated_band(&src, sstride, b1, dstride, dw, dec, 3..8, &lut);
+            uyvy_to_r8_lut_decimated_band(&src, sstride, b2, dstride, dw, dec, 8..dh, &lut);
+            assert_eq!(sp, want, "uyvy_to_r8_lut split dec={dec}");
+
+            // Also verify uyvy_to_btc4_lut_decimated_band matches two-pass R8-LUT -> Btc4x4!
+            let bx = dw / 4;
+            let by = dh / 4;
+            let mut tight_r8_bytes = Vec::with_capacity(dw * dh);
+            for oy in 0..dh {
+                for xw in 0..dwords {
+                    tight_r8_bytes.extend_from_slice(&want[oy * dstride + xw].to_le_bytes());
+                }
+            }
+            let mut want_btc = vec![0u8; bx * 4 * by];
+            crate::mcu::encode_r8_btc4x4_band(
+                &tight_r8_bytes,
+                dw,
+                dw,
+                dh,
+                &mut want_btc,
+                bx * 4,
+                0..by,
+            );
+
+            let mut got_btc = vec![0u32; bx * by];
+            uyvy_to_btc4_lut_decimated_band(
+                &src,
+                sstride,
+                sw,
+                sh,
+                dw,
+                dh,
+                0..by,
+                &lut,
+                &mut got_btc,
+            );
+            assert_eq!(
+                u32s_to_bytes(&got_btc),
+                want_btc,
+                "uyvy_to_btc4_lut dec={dec}"
+            );
+        }
+
+        // 2. End-to-end low-contrast fiducial boost (5x: 120x80 -> 24x16):
+        //    histogram -> P2..P98 stretch LUT -> uyvy_to_btc4_lut_decimated_band -> btc4_to_r8_band
+        //    expands luma span from 28 (86..114) to full 255 (0..255)!
+        let (dw, dh) = (24usize, 16usize);
+        let (sw, sh) = (dw * 5, dh * 5);
+        let sstride = sw / 2;
+        let mut tag_uyvy = vec![0u32; sh * sstride];
+        for sy in 0..sh {
+            let oy = sy / 5;
+            for wx in 0..sstride {
+                let ox0 = (wx * 2) / 5;
+                let ox1 = (wx * 2 + 1) / 5;
+                let y0 = if ((ox0 / 4 + oy / 4) & 1) == 0 {
+                    86u32
+                } else {
+                    114u32
+                };
+                let y1 = if ((ox1 / 4 + oy / 4) & 1) == 0 {
+                    86u32
+                } else {
+                    114u32
+                };
+                tag_uyvy[sy * sstride + wx] = 128 | (y0 << 8) | (128 << 16) | (y1 << 24);
+            }
+        }
+        let mut bins = [0u32; 256];
+        uyvy_luma_histogram_band(&tag_uyvy, sstride, sw, sh, 0..sh, 2, 2, &mut bins);
+        let mut stretch = [0u8; 256];
+        let (tlo, thi) = build_percentile_stretch_lut(&bins, 20, 980, 16, &mut stretch);
+        assert_eq!((tlo, thi), (86, 114));
+
+        let mut btc = vec![0u32; (dw / 4) * (dh / 4)];
+        uyvy_to_btc4_lut_decimated_band(
+            &tag_uyvy,
+            sstride,
+            sw,
+            sh,
+            dw,
+            dh,
+            0..(dh / 4),
+            &stretch,
+            &mut btc,
+        );
+        let mut r8 = vec![0u32; (dw / 4) * dh];
+        btc4_to_r8_band(&btc, dw / 4, dw, dh, 0..(dh / 4), &mut r8, dw / 4);
+        let bytes = u32s_to_bytes(&r8);
+        let min_y = *bytes.iter().min().unwrap();
+        let max_y = *bytes.iter().max().unwrap();
+        assert_eq!((min_y, max_y), (0, 255));
+
+        // 3. Identity LUT on uyvy_to_btc4_lut_decimated_band is bit-exact with unmapped encoder.
+        let mut id = [0u8; 256];
+        for (i, slot) in id.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        let mut btc_plain = vec![0u32; (dw / 4) * (dh / 4)];
+        let mut btc_id = vec![0u32; (dw / 4) * (dh / 4)];
+        uyvy_to_btc4_decimated_band(
+            &tag_uyvy,
+            sstride,
+            sw,
+            sh,
+            dw,
+            dh,
+            0..(dh / 4),
+            &mut btc_plain,
+        );
+        uyvy_to_btc4_lut_decimated_band(
+            &tag_uyvy,
+            sstride,
+            sw,
+            sh,
+            dw,
+            dh,
+            0..(dh / 4),
+            &id,
+            &mut btc_id,
+        );
+        assert_eq!(btc_id, btc_plain);
     }
 }
