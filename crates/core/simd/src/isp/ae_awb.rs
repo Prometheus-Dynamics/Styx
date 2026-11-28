@@ -8847,6 +8847,355 @@ pub fn bitplane_xor_diff_stats_band(
     )
 }
 
+/// Computes exact `round(num * scale / den)` (`0` when `den == 0`, `num == 0`, or `scale == 0`,
+/// saturating to `u32::MAX`) using pure 32-bit arithmetic with zero `__udivdi3` / `__muldi3`
+/// helpers on RV32.
+const fn mul_div_round_u32_pure32(num: u32, scale: u32, den: u32) -> u32 {
+    if den == 0 || num == 0 || scale == 0 {
+        return 0;
+    }
+    let (mut hi, lo_mul) = mul_u32_wide(num, scale);
+    let (lo, carry) = lo_mul.overflowing_add(den >> 1);
+    if carry {
+        hi = hi.saturating_add(1);
+    }
+    if hi == 0 {
+        return lo / den;
+    }
+    if hi >= den {
+        return u32::MAX;
+    }
+    let mut rem = hi;
+    let mut quot = 0u32;
+    let mut cur_lo = lo;
+    let mut bit = 0u32;
+    while bit < 32 {
+        let carry_bit = rem >> 31;
+        rem = (rem << 1) | (cur_lo >> 31);
+        cur_lo <<= 1;
+        quot <<= 1;
+        if carry_bit != 0 || rem >= den {
+            rem = rem.wrapping_sub(den);
+            quot |= 1;
+        }
+        bit += 1;
+    }
+    quot
+}
+
+#[inline(always)]
+const fn u8x4_abs_diff(a: u32, b: u32) -> u32 {
+    let mask = u8x4_ge_mask(a, b);
+    let diff = a ^ b;
+    let hi = b ^ (diff & mask);
+    let lo = a ^ (diff & mask);
+    hi - lo
+}
+
+/// Sum-of-absolute-differences (SAD) frame-to-frame motion cue produced by
+/// [`r8_sad_motion_band`] and [`uyvy_sad_motion_band`].
+///
+/// Associative under [`Self::merge`] and [`Self::merged`] across N-core band splits. All ratio
+/// getters use pure 32-bit arithmetic with zero `__udivdi3` / `__muldi3` helpers and zero floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionSadStats {
+    pub sad_sum: u32,
+    pub sample_count: u32,
+    pub changed_samples: u32,
+    pub peak_diff: u8,
+}
+
+impl MotionSadStats {
+    /// Empty motion statistics with zero samples.
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            sad_sum: 0,
+            sample_count: 0,
+            changed_samples: 0,
+            peak_diff: 0,
+        }
+    }
+
+    /// Associatively merges `other` into `self` in place.
+    #[inline(always)]
+    pub fn merge(&mut self, other: Self) {
+        self.sad_sum = self.sad_sum.saturating_add(other.sad_sum);
+        self.sample_count = self.sample_count.saturating_add(other.sample_count);
+        self.changed_samples = self.changed_samples.saturating_add(other.changed_samples);
+        if other.peak_diff > self.peak_diff {
+            self.peak_diff = other.peak_diff;
+        }
+    }
+
+    /// Returns the associative merge of `self` and `other`.
+    #[inline(always)]
+    pub const fn merged(self, other: Self) -> Self {
+        Self {
+            sad_sum: self.sad_sum.saturating_add(other.sad_sum),
+            sample_count: self.sample_count.saturating_add(other.sample_count),
+            changed_samples: self.changed_samples.saturating_add(other.changed_samples),
+            peak_diff: if other.peak_diff > self.peak_diff {
+                other.peak_diff
+            } else {
+                self.peak_diff
+            },
+        }
+    }
+
+    /// Returns `round(sad_sum * 100 / sample_count)` (`0..=25500`, `0` when `sample_count == 0`)
+    /// using pure 32-bit math (zero `__udivdi3`, zero floats).
+    pub const fn mean_sad_x100(&self) -> u32 {
+        mul_div_round_u32_pure32(self.sad_sum, 100, self.sample_count)
+    }
+
+    /// Returns `round(changed_samples * 1000 / sample_count)` clamped to `0..=1000` (`0` when
+    /// `sample_count == 0`) using pure 32-bit math (zero `__udivdi3`, zero floats).
+    pub const fn changed_permille(&self) -> u16 {
+        let pm = mul_div_round_u32_pure32(self.changed_samples, 1000, self.sample_count);
+        if pm > 1000 { 1000 } else { pm as u16 }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` SWAR sum-of-absolute-differences (SAD) motion cue over packed
+/// `R8` grayscale frames (`4` pixels per aligned `u32` load) across rows `y_range`, with exact
+/// associative N-core band split parity.
+///
+/// Samples rows where `y % row_step.max(1) == 0` (global row index so arbitrary N-core band splits
+/// merge bit-for-bit) and every `col_step_words.max(1)`-th aligned `u32` word (4 pixels per word).
+/// Uses branchless 4-lane SWAR `|a - b| = u8x4_max(a, b) - u8x4_min(a, b)`, counts samples with
+/// `|a - b| >= diff_thresh`, and tracks `peak_diff` across lanes with zero byte/halfword loop
+/// stores, zero floats, zero `__udivdi3`, and zero `core::fmt`.
+///
+/// Returns [`MotionSadStats::empty`] on invalid inputs (`width_px == 0`, `width_px % 4 != 0`,
+/// `height == 0`, empty/out-of-bounds `y_range`, insufficient stride or slice length).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_sad_motion_band(
+    prev_u32: &[u32],
+    curr_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step_words: usize,
+    diff_thresh: u8,
+) -> MotionSadStats {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return MotionSadStats::empty();
+    }
+    let row_words = width_px / 4;
+    if stride_u32 < row_words {
+        return MotionSadStats::empty();
+    }
+    let last_src_row = y_range.end - 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return MotionSadStats::empty();
+    };
+    if prev_u32.len() < req_src || curr_u32.len() < req_src {
+        return MotionSadStats::empty();
+    }
+
+    let rstep = row_step.max(1);
+    let cstep = col_step_words.max(1);
+    let rem_y = y_range.start % rstep;
+    let first_y = if rem_y == 0 {
+        y_range.start
+    } else {
+        match y_range.start.checked_add(rstep - rem_y) {
+            Some(y) => y,
+            None => return MotionSadStats::empty(),
+        }
+    };
+    if first_y >= y_range.end {
+        return MotionSadStats::empty();
+    }
+
+    let thresh_splat = (diff_thresh as u32).wrapping_mul(0x0101_0101);
+    let words_per_row = row_words.div_ceil(cstep) as u32;
+    let samples_per_row = words_per_row.saturating_mul(4);
+
+    let mut sad_sum = 0u32;
+    let mut sample_count = 0u32;
+    let mut changed_samples = 0u32;
+    let mut peak_u8x4 = 0u32;
+
+    let mut dy = first_y;
+    while dy < y_range.end {
+        let s_off = dy * stride_u32;
+        let prow = &prev_u32[s_off..s_off + row_words];
+        let crow = &curr_u32[s_off..s_off + row_words];
+        let mut row_sad = 0u32;
+        let mut row_changed = 0u32;
+
+        let mut wx = 0usize;
+        while wx < row_words {
+            let pw = prow[wx];
+            let cw = crow[wx];
+            if pw != cw {
+                let d = u8x4_abs_diff(pw, cw);
+                row_sad += sum_u8x4_lanes(d);
+                peak_u8x4 = u8x4_max(peak_u8x4, d);
+                if diff_thresh != 0 {
+                    let ge_ones = u8x4_ge_mask(d, thresh_splat) & 0x0101_0101;
+                    row_changed += ge_ones.wrapping_mul(0x0101_0101) >> 24;
+                }
+            }
+            wx += cstep;
+        }
+
+        sad_sum = sad_sum.saturating_add(row_sad);
+        sample_count = sample_count.saturating_add(samples_per_row);
+        changed_samples = changed_samples.saturating_add(row_changed);
+        dy += rstep;
+    }
+
+    if diff_thresh == 0 {
+        changed_samples = sample_count;
+    }
+
+    let p0 = peak_u8x4 & 0xFF;
+    let p1 = (peak_u8x4 >> 8) & 0xFF;
+    let p2 = (peak_u8x4 >> 16) & 0xFF;
+    let p3 = peak_u8x4 >> 24;
+    let peak_lo = if p1 > p0 { p1 } else { p0 };
+    let peak_hi = if p3 > p2 { p3 } else { p2 };
+    let peak_diff = if peak_hi > peak_lo { peak_hi } else { peak_lo } as u8;
+
+    MotionSadStats {
+        sad_sum,
+        sample_count,
+        changed_samples,
+        peak_diff,
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` luma-only sum-of-absolute-differences (SAD) motion cue directly
+/// over packed `UYVY` frames (`[U, Y0, V, Y1]` = `2` pixels per aligned `u32` load, no conversion)
+/// across rows `y_range`, with exact associative N-core band split parity.
+///
+/// Samples rows where `y % row_step.max(1) == 0` (global row index so arbitrary N-core band splits
+/// merge bit-for-bit) and every `col_step_pairs.max(1)`-th aligned `u32` pair (`2` luma pixels per
+/// word). Counts luma samples with `|Y_prev - Y_curr| >= diff_thresh` and skips pairs whose luma
+/// bytes (`0xFF00_FF00`) are equal (immune to chroma noise). Matches [`r8_sad_motion_band`]
+/// bit-for-bit on extracted luma when `col_step_pairs == 1` and `col_step_words == 1`.
+///
+/// Returns [`MotionSadStats::empty`] on invalid inputs (`width_px == 0`, odd `width_px`,
+/// `height == 0`, empty/out-of-bounds `y_range`, insufficient stride or slice length).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_sad_motion_band(
+    prev_u32: &[u32],
+    curr_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step_pairs: usize,
+    diff_thresh: u8,
+) -> MotionSadStats {
+    if width_px == 0
+        || (width_px & 1) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return MotionSadStats::empty();
+    }
+    let row_pairs = width_px / 2;
+    if stride_u32 < row_pairs {
+        return MotionSadStats::empty();
+    }
+    let last_src_row = y_range.end - 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_pairs))
+    else {
+        return MotionSadStats::empty();
+    };
+    if prev_u32.len() < req_src || curr_u32.len() < req_src {
+        return MotionSadStats::empty();
+    }
+
+    let rstep = row_step.max(1);
+    let cstep = col_step_pairs.max(1);
+    let rem_y = y_range.start % rstep;
+    let first_y = if rem_y == 0 {
+        y_range.start
+    } else {
+        match y_range.start.checked_add(rstep - rem_y) {
+            Some(y) => y,
+            None => return MotionSadStats::empty(),
+        }
+    };
+    if first_y >= y_range.end {
+        return MotionSadStats::empty();
+    }
+
+    let thresh_u32 = diff_thresh as u32;
+    let pairs_per_row = row_pairs.div_ceil(cstep) as u32;
+    let samples_per_row = pairs_per_row.saturating_mul(2);
+
+    let mut sad_sum = 0u32;
+    let mut sample_count = 0u32;
+    let mut changed_samples = 0u32;
+    let mut peak_u32 = 0u32;
+
+    let mut dy = first_y;
+    while dy < y_range.end {
+        let s_off = dy * stride_u32;
+        let prow = &prev_u32[s_off..s_off + row_pairs];
+        let crow = &curr_u32[s_off..s_off + row_pairs];
+        let mut row_sad = 0u32;
+        let mut row_changed = 0u32;
+
+        let mut px = 0usize;
+        while px < row_pairs {
+            let pw = prow[px];
+            let cw = crow[px];
+            if ((pw ^ cw) & 0xFF00_FF00) != 0 {
+                let d0 = ((pw >> 8) & 0xFF).abs_diff((cw >> 8) & 0xFF);
+                let d1 = (pw >> 24).abs_diff(cw >> 24);
+                row_sad += d0 + d1;
+                if d0 > peak_u32 {
+                    peak_u32 = d0;
+                }
+                if d1 > peak_u32 {
+                    peak_u32 = d1;
+                }
+                if diff_thresh != 0 {
+                    row_changed += u32::from(d0 >= thresh_u32) + u32::from(d1 >= thresh_u32);
+                }
+            }
+            px += cstep;
+        }
+
+        sad_sum = sad_sum.saturating_add(row_sad);
+        sample_count = sample_count.saturating_add(samples_per_row);
+        changed_samples = changed_samples.saturating_add(row_changed);
+        dy += rstep;
+    }
+
+    if diff_thresh == 0 {
+        changed_samples = sample_count;
+    }
+
+    MotionSadStats {
+        sad_sum,
+        sample_count,
+        changed_samples,
+        peak_diff: peak_u32 as u8,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14128,6 +14477,322 @@ mod tests {
         assert_eq!(
             bitplane_xor_diff_stats_band(&ok, &ok[..1], 1, 32, 2, 0..2),
             BitplaneBbox::empty()
+        );
+    }
+
+    #[test]
+    fn r8_and_uyvy_sad_motion_match_oracles_parity_and_splits() {
+        // 1. Exhaustive 65,536-pair verification of 4-lane SWAR u8x4_abs_diff across all 4 lanes.
+        for a in 0u32..=255 {
+            for b in 0u32..=255 {
+                let a2 = 255 - a;
+                let b2 = b ^ 0x80;
+                let a3 = (a * 3) & 0xFF;
+                let b3 = (b * 5) & 0xFF;
+                let wa = a | (a2 << 8) | (a3 << 16) | (b << 24);
+                let wb = b | (b2 << 8) | (b3 << 16) | (a << 24);
+                let want = a.abs_diff(b)
+                    | (a2.abs_diff(b2) << 8)
+                    | (a3.abs_diff(b3) << 16)
+                    | (b.abs_diff(a) << 24);
+                assert_eq!(u8x4_abs_diff(wa, wb), want, "u8x4_abs_diff {a},{b}");
+            }
+        }
+
+        // 2. Pure-32-bit overflow-safe ratio getters (sad_sum * 100 > u32::MAX, changed * 1000 > u32::MAX).
+        let empty = MotionSadStats::empty();
+        assert_eq!(empty.mean_sad_x100(), 0);
+        assert_eq!(empty.changed_permille(), 0);
+
+        let huge = MotionSadStats {
+            sad_sum: 313_344_000, // 1280*960*255 -> *100 = 31.3e9 > u32::MAX
+            sample_count: 1_228_800,
+            changed_samples: 1_000_000, // *1000 = 1e9, also test > 5M below
+            peak_diff: 255,
+        };
+        assert_eq!(huge.mean_sad_x100(), 25500);
+        assert_eq!(huge.changed_permille(), 814);
+
+        let huge2 = MotionSadStats {
+            sad_sum: 987_654_321,
+            sample_count: 12_345_678,
+            changed_samples: 9_876_543, // *1000 = 9.87e9 > u32::MAX
+            peak_diff: 240,
+        };
+        assert_eq!(
+            huge2.mean_sad_x100(),
+            ((987_654_321u128 * 100 + 12_345_678 / 2) / 12_345_678) as u32
+        );
+        assert_eq!(
+            huge2.changed_permille(),
+            ((9_876_543u128 * 1000 + 12_345_678 / 2) / 12_345_678) as u16
+        );
+
+        // 3. Oracle parity for r8_sad_motion_band & uyvy_sad_motion_band, UYVY == R8 parity
+        //    (even under different chroma), and 3-way uneven band split associativity.
+        for &(w, h, s_pad) in &[
+            (4usize, 1usize, 0usize),
+            (8, 5, 1),
+            (28, 17, 2),
+            (40, 21, 3),
+        ] {
+            let r8_rw = w / 4;
+            let uyvy_rp = w / 2;
+            let r8_stride = r8_rw + s_pad;
+            let uyvy_stride = uyvy_rp + s_pad;
+
+            let mut prev_y = vec![0u8; h * w];
+            let mut curr_y = vec![0u8; h * w];
+            let mut prev_r8 = vec![0xDEAD_BEEFu32; h * r8_stride];
+            let mut curr_r8 = vec![0xCAFE_BABEu32; h * r8_stride];
+            let mut prev_uyvy = vec![0x1111_2222u32; h * uyvy_stride];
+            let mut curr_uyvy = vec![0x3333_4444u32; h * uyvy_stride];
+
+            for y in 0..h {
+                for x in 0..w {
+                    let p = ((x * 19 + y * 31 + ((x ^ y) * 7)) & 0xFF) as u8;
+                    // Mix identical regions and moving regions with varied magnitudes.
+                    let delta = if (x + y) % 5 == 0 {
+                        0i32
+                    } else if (x * 3 + y) % 7 == 0 {
+                        ((x * 13 + y * 5) & 0x7F) as i32 - 64
+                    } else {
+                        ((x + y * 3) % 15) as i32 - 7
+                    };
+                    let c = (p as i32 + delta).clamp(0, 255) as u8;
+                    prev_y[y * w + x] = p;
+                    curr_y[y * w + x] = c;
+                }
+                for wx in 0..r8_rw {
+                    let pb = &prev_y[y * w + wx * 4..y * w + wx * 4 + 4];
+                    let cb = &curr_y[y * w + wx * 4..y * w + wx * 4 + 4];
+                    prev_r8[y * r8_stride + wx] = u32::from_le_bytes([pb[0], pb[1], pb[2], pb[3]]);
+                    curr_r8[y * r8_stride + wx] = u32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
+                }
+                for px in 0..uyvy_rp {
+                    let py0 = prev_y[y * w + px * 2] as u32;
+                    let py1 = prev_y[y * w + px * 2 + 1] as u32;
+                    let cy0 = curr_y[y * w + px * 2] as u32;
+                    let cy1 = curr_y[y * w + px * 2 + 1] as u32;
+                    // Deliberately different U/V chroma between prev and curr to verify luma-only!
+                    let u_p = ((px * 7 + y * 3) & 0xFF) as u32;
+                    let v_p = ((px * 11 + y * 5) & 0xFF) as u32;
+                    let u_c = (u_p ^ 0xA5) & 0xFF;
+                    let v_c = (v_p ^ 0x5A) & 0xFF;
+                    prev_uyvy[y * uyvy_stride + px] = u_p | (py0 << 8) | (v_p << 16) | (py1 << 24);
+                    curr_uyvy[y * uyvy_stride + px] = u_c | (cy0 << 8) | (v_c << 16) | (cy1 << 24);
+                }
+            }
+
+            for &rstep in &[0usize, 1, 2, 3, 4] {
+                let eff_rstep = rstep.max(1);
+                for &cstep in &[0usize, 1, 2, 3] {
+                    let eff_cstep = cstep.max(1);
+                    for &thresh in &[0u8, 1, 10, 50, 255] {
+                        // Scalar oracle for R8
+                        let mut want_r8 = MotionSadStats::empty();
+                        for y in (0..h).step_by(eff_rstep) {
+                            for wx in (0..r8_rw).step_by(eff_cstep) {
+                                for k in 0..4 {
+                                    let x = wx * 4 + k;
+                                    let d = prev_y[y * w + x].abs_diff(curr_y[y * w + x]);
+                                    want_r8.sad_sum += d as u32;
+                                    want_r8.sample_count += 1;
+                                    if d >= thresh {
+                                        want_r8.changed_samples += 1;
+                                    }
+                                    if d > want_r8.peak_diff {
+                                        want_r8.peak_diff = d;
+                                    }
+                                }
+                            }
+                        }
+                        let got_r8 = r8_sad_motion_band(
+                            &prev_r8,
+                            &curr_r8,
+                            r8_stride,
+                            w,
+                            h,
+                            0..h,
+                            rstep,
+                            cstep,
+                            thresh,
+                        );
+                        assert_eq!(
+                            got_r8, want_r8,
+                            "r8 sad {w}x{h} rs={rstep} cs={cstep} th={thresh}"
+                        );
+
+                        // Scalar oracle for UYVY
+                        let mut want_uyvy = MotionSadStats::empty();
+                        for y in (0..h).step_by(eff_rstep) {
+                            for px in (0..uyvy_rp).step_by(eff_cstep) {
+                                for k in 0..2 {
+                                    let x = px * 2 + k;
+                                    let d = prev_y[y * w + x].abs_diff(curr_y[y * w + x]);
+                                    want_uyvy.sad_sum += d as u32;
+                                    want_uyvy.sample_count += 1;
+                                    if d >= thresh {
+                                        want_uyvy.changed_samples += 1;
+                                    }
+                                    if d > want_uyvy.peak_diff {
+                                        want_uyvy.peak_diff = d;
+                                    }
+                                }
+                            }
+                        }
+                        let got_uyvy = uyvy_sad_motion_band(
+                            &prev_uyvy,
+                            &curr_uyvy,
+                            uyvy_stride,
+                            w,
+                            h,
+                            0..h,
+                            rstep,
+                            cstep,
+                            thresh,
+                        );
+                        assert_eq!(
+                            got_uyvy, want_uyvy,
+                            "uyvy sad {w}x{h} rs={rstep} cs={cstep} th={thresh}"
+                        );
+
+                        // Bit-exact UYVY == R8 parity when col_step == 1!
+                        if eff_cstep == 1 {
+                            assert_eq!(
+                                got_uyvy, got_r8,
+                                "uyvy == r8 parity {w}x{h} rs={rstep} th={thresh}"
+                            );
+                        }
+
+                        // 3-way uneven band splits (non-multiples of rstep) merge bit-exact!
+                        if h >= 3 {
+                            let s1 = (h / 3).max(1);
+                            let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                            let mut m_r8 = r8_sad_motion_band(
+                                &prev_r8,
+                                &curr_r8,
+                                r8_stride,
+                                w,
+                                h,
+                                0..s1,
+                                rstep,
+                                cstep,
+                                thresh,
+                            );
+                            m_r8.merge(r8_sad_motion_band(
+                                &prev_r8,
+                                &curr_r8,
+                                r8_stride,
+                                w,
+                                h,
+                                s1..s2,
+                                rstep,
+                                cstep,
+                                thresh,
+                            ));
+                            if s2 < h {
+                                m_r8.merge(r8_sad_motion_band(
+                                    &prev_r8,
+                                    &curr_r8,
+                                    r8_stride,
+                                    w,
+                                    h,
+                                    s2..h,
+                                    rstep,
+                                    cstep,
+                                    thresh,
+                                ));
+                            }
+                            assert_eq!(
+                                m_r8, want_r8,
+                                "r8 sad 3-way split {w}x{h} rs={rstep} cs={cstep} th={thresh}"
+                            );
+
+                            let m_uyvy = uyvy_sad_motion_band(
+                                &prev_uyvy,
+                                &curr_uyvy,
+                                uyvy_stride,
+                                w,
+                                h,
+                                0..s1,
+                                rstep,
+                                cstep,
+                                thresh,
+                            )
+                            .merged(uyvy_sad_motion_band(
+                                &prev_uyvy,
+                                &curr_uyvy,
+                                uyvy_stride,
+                                w,
+                                h,
+                                s1..s2,
+                                rstep,
+                                cstep,
+                                thresh,
+                            ))
+                            .merged(if s2 < h {
+                                uyvy_sad_motion_band(
+                                    &prev_uyvy,
+                                    &curr_uyvy,
+                                    uyvy_stride,
+                                    w,
+                                    h,
+                                    s2..h,
+                                    rstep,
+                                    cstep,
+                                    thresh,
+                                )
+                            } else {
+                                MotionSadStats::empty()
+                            });
+                            assert_eq!(
+                                m_uyvy, want_uyvy,
+                                "uyvy sad 3-way split {w}x{h} rs={rstep} cs={cstep} th={thresh}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Chroma-only change in UYVY must report 0 SAD, 0 peak, 0 changed (for thresh > 0).
+            let mut chroma_only = prev_uyvy.clone();
+            for word in &mut chroma_only {
+                *word ^= 0x00FF_00FF;
+            }
+            let ch_stats =
+                uyvy_sad_motion_band(&prev_uyvy, &chroma_only, uyvy_stride, w, h, 0..h, 1, 1, 1);
+            assert_eq!(ch_stats.sad_sum, 0);
+            assert_eq!(ch_stats.changed_samples, 0);
+            assert_eq!(ch_stats.peak_diff, 0);
+            assert_eq!(ch_stats.sample_count, (w * h) as u32);
+        }
+
+        // 4. Invalid inputs return empty.
+        let ok = [0u32; 8];
+        assert_eq!(
+            r8_sad_motion_band(&ok, &ok, 1, 0, 2, 0..2, 1, 1, 8),
+            MotionSadStats::empty()
+        );
+        assert_eq!(
+            r8_sad_motion_band(&ok, &ok, 2, 6, 2, 0..2, 1, 1, 8),
+            MotionSadStats::empty()
+        );
+        assert_eq!(
+            r8_sad_motion_band(&ok[..1], &ok, 1, 4, 2, 0..2, 1, 1, 8),
+            MotionSadStats::empty()
+        );
+        assert_eq!(
+            uyvy_sad_motion_band(&ok, &ok, 1, 0, 2, 0..2, 1, 1, 8),
+            MotionSadStats::empty()
+        );
+        assert_eq!(
+            uyvy_sad_motion_band(&ok, &ok, 2, 3, 2, 0..2, 1, 1, 8),
+            MotionSadStats::empty()
+        );
+        assert_eq!(
+            uyvy_sad_motion_band(&ok, &ok[..1], 1, 2, 2, 0..2, 1, 1, 8),
+            MotionSadStats::empty()
         );
     }
 }
