@@ -15246,6 +15246,179 @@ pub fn r8_sobel_to_bitplane_band(
     edge_pixels
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) full-density 256-bin `R8` histogram
+/// accumulator over rows `y_range`, returning the exact number of pixels accumulated.
+///
+/// Reads 4 packed `R8` pixels per aligned `u32` load with zero step/modulo overhead and ignores
+/// unused upper padding bytes on partial trailing words when `width_px % 4 != 0`. Accumulates
+/// (`+= 1`) directly into caller-provided `bins: &mut [u32; 256]` (zero `bins` before a fresh
+/// pass). Summing per-band `[u32; 256]` histograms and returned pixel counts across disjoint
+/// `y_range` splits is bit-exact associative for dual-core/N-core MCUs.
+///
+/// Pairs directly with [`r8_otsu_threshold_from_hist`] and [`r8_apply_lut_u32_band`]. Returns `0`
+/// without modifying `bins` on invalid inputs (zero floats, zero 64-bit helpers, zero `core::fmt`).
+pub fn r8_histogram_u32_band(
+    src_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    bins: &mut [u32; 256],
+) -> u32 {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return 0;
+    }
+    let full_words = width_px >> 2;
+    let tail = width_px & 3;
+    let row_words = width_px.div_ceil(4);
+    if stride_u32 < row_words {
+        return 0;
+    }
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return 0;
+    };
+    if src_u32.len() < req_src {
+        return 0;
+    }
+
+    let rows = (y_range.end - y_range.start) as u32;
+    for y in y_range {
+        let off = y * stride_u32;
+        let row = &src_u32[off..off + row_words];
+        for &w in &row[..full_words] {
+            bins[(w & 0xFF) as usize] += 1;
+            bins[((w >> 8) & 0xFF) as usize] += 1;
+            bins[((w >> 16) & 0xFF) as usize] += 1;
+            bins[(w >> 24) as usize] += 1;
+        }
+        if tail != 0 {
+            let w = row[full_words];
+            bins[(w & 0xFF) as usize] += 1;
+            if tail >= 2 {
+                bins[((w >> 8) & 0xFF) as usize] += 1;
+            }
+            if tail >= 3 {
+                bins[((w >> 16) & 0xFF) as usize] += 1;
+            }
+        }
+    }
+    rows.saturating_mul(width_px as u32)
+}
+
+#[inline(always)]
+const fn mean_q8_u32(sum: u32, weight: u32) -> u32 {
+    // Exact rounded Q8 mean `round(256 * sum / weight)` in pure 32-bit arithmetic (zero `__udivdi3`,
+    // zero `u64` shifts). Valid for all `weight <= 8_388_607` and `sum <= 255 * weight` so
+    // `(r << 8) + (weight >> 1)` never overflows `u32`.
+    let q = sum / weight;
+    let r = sum - q * weight;
+    (q << 8) + (((r << 8) + (weight >> 1)) / weight)
+}
+
+/// Pure-integer `#![no_std]` Otsu optimal bimodal threshold from a 256-bin `R8` histogram
+/// (`0..=255`; returns `0` for empty or uniform single-valued histograms).
+///
+/// Maximizes between-class variance `w_b * w_f * (mu_f - mu_b)^2` using exact 32-bit rounded Q8
+/// class means (`(q << 8) + ((r << 8) + (w >> 1)) / w`) and 32x32->64 widening products (zero
+/// floats, zero `__udivdi3`, zero `__muldi3`, zero `__ashldi3`/`__lshrdi3`, zero `core::fmt`,
+/// `sb = 0`, `sh = 0`). Breaks exact variance ties (e.g. crisp two-impulse valleys) at the
+/// midpoint of the optimal plateau for maximum noise margin.
+pub const fn r8_otsu_threshold_from_hist(bins: &[u32; 256]) -> u8 {
+    let mut total_64 = 0u64;
+    let mut i = 0usize;
+    while i < 256 {
+        total_64 += bins[i] as u64;
+        i += 1;
+    }
+    if total_64 == 0 {
+        return 0;
+    }
+
+    // Scale bins only if total > 8_388_607 (2^23 - 1) so sum_total and `(r << 8) + (w >> 1)`
+    // always stay strictly inside `u32` (covers up to 4K frames with `bin_shift == 0`).
+    let mut bin_shift = 0u32;
+    let mut scaled_check = total_64;
+    while scaled_check > 8_388_607 {
+        scaled_check >>= 1;
+        bin_shift += 1;
+    }
+
+    let mut total = 0u32;
+    let mut sum_total = 0u32;
+    let mut j = 0usize;
+    while j < 256 {
+        let c = bins[j] >> bin_shift;
+        total += c;
+        sum_total += (j as u32) * c;
+        j += 1;
+    }
+    if total == 0 {
+        return 0;
+    }
+
+    // Scale weights into 0..=65535 so w_b_s * w_f_s fits cleanly in u32 (<= 2^30).
+    let mut w_shift = 0u32;
+    let mut w_tmp = total;
+    while w_tmp > 65535 {
+        w_tmp >>= 1;
+        w_shift += 1;
+    }
+    let half_w = if w_shift > 0 {
+        1u32 << (w_shift - 1)
+    } else {
+        0
+    };
+
+    let mut w_b = 0u32;
+    let mut sum_b = 0u32;
+    let mut best_score = 0u64;
+    let mut best_first = 0u32;
+    let mut best_last = 0u32;
+    let mut found = 0u32;
+
+    let mut t = 0usize;
+    while t < 255 {
+        let c = bins[t] >> bin_shift;
+        w_b += c;
+        if w_b == 0 {
+            t += 1;
+            continue;
+        }
+        let w_f = total - w_b;
+        if w_f == 0 {
+            break;
+        }
+        sum_b += (t as u32) * c;
+
+        let mu_b = mean_q8_u32(sum_b, w_b);
+        let mu_f = mean_q8_u32(sum_total - sum_b, w_f);
+        let dmu = mu_f.saturating_sub(mu_b);
+        let dmu2 = dmu * dmu;
+        let wb_s = (w_b + half_w) >> w_shift;
+        let wf_s = (w_f + half_w) >> w_shift;
+        let w_prod = wb_s * wf_s;
+        let score = (w_prod as u64) * (dmu2 as u64);
+
+        if found == 0 || score > best_score {
+            best_score = score;
+            best_first = t as u32;
+            best_last = t as u32;
+            found = 1;
+        } else if score == best_score {
+            best_last = t as u32;
+        }
+        t += 1;
+    }
+
+    if found == 0 {
+        return 0;
+    }
+    ((best_first + best_last) >> 1) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -27316,5 +27489,347 @@ mod tests {
             0
         );
         assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn r8_histogram_u32_otsu_from_hist_and_lut_match_oracles_and_splits() {
+        // Exact u128 rational Otsu oracle: maximizes
+        //   sigma_b^2(t) = (w_b * sum_total - total * sum_b)^2 / (w_b * w_f)
+        // by cross-multiplying numerators and denominators in u128 with midpoint tie-breaking.
+        let otsu_u128_oracle = |bins: &[u32; 256]| -> u8 {
+            let mut total = 0u128;
+            let mut sum_total = 0u128;
+            for (v, &c) in bins.iter().enumerate() {
+                total += c as u128;
+                sum_total += (v as u128) * (c as u128);
+            }
+            if total == 0 {
+                return 0;
+            }
+            let mut w_b = 0u128;
+            let mut sum_b = 0u128;
+            let mut best_num = 0u128;
+            let mut best_den = 1u128;
+            let mut best_first = 0u32;
+            let mut best_last = 0u32;
+            let mut found = false;
+            for (t, &c) in bins.iter().enumerate().take(255) {
+                w_b += c as u128;
+                if w_b == 0 {
+                    continue;
+                }
+                let w_f = total - w_b;
+                if w_f == 0 {
+                    break;
+                }
+                sum_b += (t as u128) * (c as u128);
+                let diff = (w_b * sum_total).abs_diff(total * sum_b);
+                let num = diff * diff;
+                let den = w_b * w_f;
+                if !found {
+                    best_num = num;
+                    best_den = den;
+                    best_first = t as u32;
+                    best_last = t as u32;
+                    found = true;
+                } else {
+                    let mul_u256 = |a: u128, b: u128| -> (u128, u128) {
+                        let a_lo = a as u64 as u128;
+                        let a_hi = a >> 64;
+                        let b_lo = b as u64 as u128;
+                        let b_hi = b >> 64;
+                        let ll = a_lo * b_lo;
+                        let lh = a_lo * b_hi;
+                        let hl = a_hi * b_lo;
+                        let hh = a_hi * b_hi;
+                        let mid = (ll >> 64)
+                            + (lh & 0xFFFF_FFFF_FFFF_FFFF)
+                            + (hl & 0xFFFF_FFFF_FFFF_FFFF);
+                        let lo = (ll & 0xFFFF_FFFF_FFFF_FFFF) | (mid << 64);
+                        let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
+                        (hi, lo)
+                    };
+                    let lhs = mul_u256(num, best_den);
+                    let rhs = mul_u256(best_num, den);
+                    if lhs > rhs {
+                        best_num = num;
+                        best_den = den;
+                        best_first = t as u32;
+                        best_last = t as u32;
+                    } else if lhs == rhs {
+                        best_last = t as u32;
+                    }
+                }
+            }
+            if !found {
+                0
+            } else {
+                ((best_first + best_last) >> 1) as u8
+            }
+        };
+
+        // 1. Histogram band parity across odd/aligned widths, dirty tail bytes, padded strides,
+        //    and 3-way uneven band splits.
+        let mut seed = 0x51A7_90F3u32;
+        let mut next_byte = || -> u8 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+
+        for &(w, h, pad) in &[
+            (1usize, 1usize, 0usize),
+            (2, 2, 1),
+            (3, 3, 2),
+            (4, 4, 0),
+            (5, 3, 1),
+            (7, 5, 3),
+            (15, 7, 2),
+            (33, 11, 1),
+            (97, 17, 3),
+        ] {
+            let row_words = w.div_ceil(4);
+            let stride = row_words + pad;
+            let mut src_u32 = vec![0xA55A_FF3Cu32; stride * h];
+            let mut oracle_hist = [0u32; 256];
+            for y in 0..h {
+                for x in 0..w {
+                    let v = next_byte();
+                    oracle_hist[v as usize] += 1;
+                    let wi = y * stride + (x >> 2);
+                    let sh = (x & 3) * 8;
+                    src_u32[wi] = (src_u32[wi] & !(0xFFu32 << sh)) | ((v as u32) << sh);
+                }
+            }
+
+            let mut got_hist = [0u32; 256];
+            let got_n = r8_histogram_u32_band(&src_u32, stride, w, h, 0..h, &mut got_hist);
+            assert_eq!(got_n, (w * h) as u32, "hist count {w}x{h} pad={pad}");
+            assert_eq!(got_hist, oracle_hist, "hist bins {w}x{h} pad={pad}");
+
+            // Pre-seeded accumulation parity.
+            let mut seeded_hist = [7u32; 256];
+            let seeded_n = r8_histogram_u32_band(&src_u32, stride, w, h, 0..h, &mut seeded_hist);
+            assert_eq!(seeded_n, (w * h) as u32);
+            for i in 0..256 {
+                assert_eq!(seeded_hist[i], oracle_hist[i] + 7);
+            }
+
+            // 3-way uneven band split associativity.
+            let y1 = h / 3;
+            let y2 = (2 * h + 1) / 3;
+            let mut b0 = [0u32; 256];
+            let mut b1 = [0u32; 256];
+            let mut b2 = [0u32; 256];
+            let n0 = r8_histogram_u32_band(&src_u32, stride, w, h, 0..y1, &mut b0);
+            let n1 = r8_histogram_u32_band(&src_u32, stride, w, h, y1..y2, &mut b1);
+            let n2 = r8_histogram_u32_band(&src_u32, stride, w, h, y2..h, &mut b2);
+            assert_eq!(n0 + n1 + n2, (w * h) as u32, "split count {w}x{h}");
+            for i in 0..256 {
+                assert_eq!(b0[i] + b1[i] + b2[i], oracle_hist[i], "split bin {i}");
+            }
+        }
+
+        // Invalid histogram inputs return 0 and leave bins untouched.
+        let ok = [0x1122_3344u32; 8];
+        let mut sentinel_bins = [42u32; 256];
+        assert_eq!(
+            r8_histogram_u32_band(&ok, 1, 0, 2, 0..2, &mut sentinel_bins),
+            0
+        );
+        assert_eq!(
+            r8_histogram_u32_band(&ok, 1, 4, 0, 0..0, &mut sentinel_bins),
+            0
+        );
+        assert_eq!(
+            r8_histogram_u32_band(&ok, 1, 4, 2, 1..1, &mut sentinel_bins),
+            0
+        );
+        assert_eq!(
+            r8_histogram_u32_band(&ok, 1, 4, 2, 0..3, &mut sentinel_bins),
+            0
+        );
+        assert_eq!(
+            r8_histogram_u32_band(&ok, 1, 8, 2, 0..2, &mut sentinel_bins),
+            0
+        );
+        assert_eq!(
+            r8_histogram_u32_band(&ok[..1], 1, 4, 2, 0..2, &mut sentinel_bins),
+            0
+        );
+        assert_eq!(sentinel_bins, [42u32; 256]);
+
+        // 2. Otsu threshold edge cases + crisp bimodal + smooth asymmetric bimodal + >8M scaling.
+        assert_eq!(r8_otsu_threshold_from_hist(&[0u32; 256]), 0);
+        for v in [0usize, 1, 127, 255] {
+            let mut uniform = [0u32; 256];
+            uniform[v] = 10_000;
+            assert_eq!(r8_otsu_threshold_from_hist(&uniform), 0, "uniform {v}");
+        }
+
+        let mut two_eq = [0u32; 256];
+        two_eq[40] = 500;
+        two_eq[200] = 500;
+        assert_eq!(r8_otsu_threshold_from_hist(&two_eq), 119);
+        assert_eq!(otsu_u128_oracle(&two_eq), 119);
+
+        let mut two_skew = [0u32; 256];
+        two_skew[10] = 100;
+        two_skew[250] = 900;
+        assert_eq!(r8_otsu_threshold_from_hist(&two_skew), 129);
+        assert_eq!(otsu_u128_oracle(&two_skew), 129);
+
+        let mut outlier = [0u32; 256];
+        outlier[0] = 1;
+        outlier[255] = 1_000_000;
+        assert_eq!(r8_otsu_threshold_from_hist(&outlier), 127);
+
+        let mut giant = [0u32; 256];
+        giant[50] = 6_000_000;
+        giant[210] = 6_000_000;
+        assert_eq!(r8_otsu_threshold_from_hist(&giant), 129);
+        assert_eq!(otsu_u128_oracle(&giant), 129);
+
+        // Smooth symmetric and asymmetric bimodal histograms vs exact u128 oracle.
+        for &(c0, w0, s0, c1, w1, s1) in &[
+            (55i32, 800u32, 14i32, 195i32, 800u32, 14i32),
+            (35, 1800, 12, 180, 450, 20),
+            (70, 300, 18, 220, 2200, 10),
+            (20, 1000, 8, 95, 900, 11),
+            (130, 600, 15, 235, 1400, 9),
+        ] {
+            let mut h = [0u32; 256];
+            for (v, slot) in h.iter_mut().enumerate() {
+                let d0 = (v as i32) - c0;
+                let d1 = (v as i32) - c1;
+                let lobe0 = w0 / (1 + ((d0 * d0) as u32) / ((s0 * s0) as u32));
+                let lobe1 = w1 / (1 + ((d1 * d1) as u32) / ((s1 * s1) as u32));
+                *slot = lobe0 + lobe1;
+            }
+            let got = r8_otsu_threshold_from_hist(&h);
+            let want = otsu_u128_oracle(&h);
+            assert!(
+                got.abs_diff(want) <= 1,
+                "bimodal ({c0},{c1}): got={got} want={want}"
+            );
+            assert!(
+                (got as i32) > c0 && (got as i32) < c1,
+                "threshold {got} not between modes {c0}..{c1}"
+            );
+        }
+
+        // End-to-end histogram -> Otsu threshold on a synthetic bimodal R8 frame.
+        let (fw, fh) = (65usize, 33usize);
+        let fstride = fw.div_ceil(4) + 1;
+        let mut frame = vec![0xEFEF_EFEFu32; fstride * fh];
+        for y in 0..fh {
+            for x in 0..fw {
+                let v = if x < 40 {
+                    42u8 + ((x + y) % 9) as u8
+                } else {
+                    196u8 + ((x * 3 + y) % 11) as u8
+                };
+                let wi = y * fstride + (x >> 2);
+                let sh = (x & 3) * 8;
+                frame[wi] = (frame[wi] & !(0xFFu32 << sh)) | ((v as u32) << sh);
+            }
+        }
+        let mut fhist = [0u32; 256];
+        assert_eq!(
+            r8_histogram_u32_band(&frame, fstride, fw, fh, 0..fh, &mut fhist),
+            (fw * fh) as u32
+        );
+        let ft = r8_otsu_threshold_from_hist(&fhist);
+        assert!((50..=195).contains(&ft), "unexpected frame Otsu {ft}");
+        assert!(ft.abs_diff(otsu_u128_oracle(&fhist)) <= 1);
+
+        // 3. r8_apply_lut_u32_band: identity, invert, and sRGB gamma LUT + 3-way splits.
+        let mut lut_id = [0u8; 256];
+        let mut lut_inv = [0u8; 256];
+        for i in 0..256 {
+            lut_id[i] = i as u8;
+            lut_inv[i] = (255 - i) as u8;
+        }
+        let lut_gamma = build_srgb_lut_u8();
+
+        for (lut_name, lut) in [
+            ("identity", &lut_id),
+            ("invert", &lut_inv),
+            ("gamma", &lut_gamma),
+        ] {
+            for &(w, h, sp, dp) in &[
+                (1usize, 1usize, 0usize, 0usize),
+                (3, 4, 1, 2),
+                (7, 5, 2, 1),
+                (33, 11, 1, 3),
+                (65, 9, 0, 1),
+            ] {
+                let row_words = w.div_ceil(4);
+                let tail = w & 3;
+                let tail_mask = if tail != 0 {
+                    (1u32 << (tail * 8)) - 1
+                } else {
+                    0xFFFF_FFFF
+                };
+                let s_stride = row_words + sp;
+                let d_stride = row_words + dp;
+                let mut src = vec![0xDEADBEEFu32; s_stride * h];
+                let mut want = vec![0x55AA_33CCu32; d_stride * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let v = next_byte();
+                        let sh = (x & 3) * 8;
+                        let swi = y * s_stride + (x >> 2);
+                        src[swi] = (src[swi] & !(0xFFu32 << sh)) | ((v as u32) << sh);
+                    }
+                    // Scalar reference matches r8_apply_lut_u32_band semantics: maps all active
+                    // pixels and preserves destination upper padding bytes on partial trailing words.
+                    for wi in 0..row_words {
+                        let sw = src[y * s_stride + wi];
+                        let b0 = lut[(sw & 0xFF) as usize] as u32;
+                        let b1 = lut[((sw >> 8) & 0xFF) as usize] as u32;
+                        let b2 = lut[((sw >> 16) & 0xFF) as usize] as u32;
+                        let b3 = lut[(sw >> 24) as usize] as u32;
+                        let mapped = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                        if wi + 1 == row_words && tail != 0 {
+                            let cur = want[y * d_stride + wi];
+                            want[y * d_stride + wi] = (cur & !tail_mask) | (mapped & tail_mask);
+                        } else {
+                            want[y * d_stride + wi] = mapped;
+                        }
+                    }
+                }
+
+                let mut full_dst = vec![0x55AA_33CCu32; d_stride * h];
+                r8_apply_lut_u32_band(&src, s_stride, w, h, lut, &mut full_dst, d_stride, 0..h);
+                assert_eq!(full_dst, want, "lut {lut_name} {w}x{h} pixels");
+
+                // 3-way uneven band split parity (band-local dst slice per band).
+                let y1 = h / 3;
+                let y2 = (2 * h + 1) / 3;
+                let mut split_dst = vec![0x55AA_33CCu32; d_stride * h];
+                r8_apply_lut_u32_band(&src, s_stride, w, h, lut, &mut split_dst, d_stride, 0..y1);
+                r8_apply_lut_u32_band(
+                    &src,
+                    s_stride,
+                    w,
+                    h,
+                    lut,
+                    &mut split_dst[y1 * d_stride..],
+                    d_stride,
+                    y1..y2,
+                );
+                r8_apply_lut_u32_band(
+                    &src,
+                    s_stride,
+                    w,
+                    h,
+                    lut,
+                    &mut split_dst[y2 * d_stride..],
+                    d_stride,
+                    y2..h,
+                );
+                assert_eq!(split_dst, want, "lut split pixels {lut_name} {w}x{h}");
+            }
+        }
     }
 }
