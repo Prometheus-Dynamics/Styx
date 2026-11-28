@@ -4245,6 +4245,350 @@ pub fn r8_frame_health_band(
     }
 }
 
+/// Fast full-range BT.601 luma (`0..=255`) from one little-endian `RGB565` pixel in the low 16
+/// bits of `u32` (pure 32-bit integer arithmetic, zero float, `sb = 0`).
+#[inline(always)]
+const fn rgb565_le_luma_u32(px: u32) -> u32 {
+    let r5 = (px >> 11) & 0x1F;
+    let g6 = (px >> 5) & 0x3F;
+    let b5 = px & 0x1F;
+    let r = (r5 << 3) | (r5 >> 2);
+    let g = (g6 << 2) | (g6 >> 4);
+    let b = (b5 << 3) | (b5 >> 2);
+    (77 * r + 150 * g + 29 * b + 128) >> 8
+}
+
+/// Single-pass `#![no_std]` aligned-`u32` `sb = 0` frame-health statistics over rows `y_range` of
+/// a little-endian `RGB565` frame (`2` pixels per `u32`).
+///
+/// Tracks `BlankZero` (`w == 0`), `GreenStall` (pure-green pixels `R == 0 && B == 0 && G > 0`
+/// across both halves of a word, stored in `green_uv_count`), `FlatConstant`, and
+/// `VerticalBarsStatic` via [`FrameHealthStats::classify`]. Partitioning `0..height` at any split
+/// points and reducing with [`FrameHealthStats::merge`] yields bit-exact identical results to
+/// running `0..height`.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_le_frame_health_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step_pairs: usize,
+) -> FrameHealthStats {
+    let pairs = width_px / 2;
+    if pairs == 0 || height == 0 || y_range.is_empty() || src_stride_u32 < pairs {
+        return FrameHealthStats::empty();
+    }
+    let y_end = y_range.end.min(height);
+    if y_range.start >= y_end {
+        return FrameHealthStats::empty();
+    }
+    let rstep = row_step.max(1);
+    let cstep = col_step_pairs.max(1);
+    let first_y = y_range.start.div_ceil(rstep) * rstep;
+    if first_y >= y_end {
+        return FrameHealthStats::empty();
+    }
+    let last_y = first_y + ((y_end - 1 - first_y) / rstep) * rstep;
+    let max_accessed_row = if last_y + rstep < height {
+        last_y + rstep
+    } else {
+        last_y
+    };
+    let Some(req_words) = max_accessed_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(pairs))
+    else {
+        return FrameHealthStats::empty();
+    };
+    if src_u32.len() < req_words {
+        return FrameHealthStats::empty();
+    }
+
+    let mut luma_min = 255u32;
+    let mut luma_max = 0u32;
+    let mut luma_sum = 0u64;
+    let mut word_count = 0u32;
+    let mut zero_word_count = 0u32;
+    let mut green_uv_count = 0u32;
+    let mut vertical_diff_sum = 0u64;
+    let mut vertical_diff_count = 0u32;
+
+    let mut y = first_y;
+    while y < y_end {
+        let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + pairs];
+        let mut row_luma = 0u32;
+        let mut row_words = 0u32;
+
+        if y + rstep < height {
+            let next_row =
+                &src_u32[(y + rstep) * src_stride_u32..(y + rstep) * src_stride_u32 + pairs];
+            let mut row_vdiff = 0u32;
+            let mut x = 0usize;
+            while x < pairs {
+                let w = row[x];
+                let wn = next_row[x];
+                let y0 = rgb565_le_luma_u32(w & 0xFFFF);
+                let y1 = rgb565_le_luma_u32(w >> 16);
+                let y0n = rgb565_le_luma_u32(wn & 0xFFFF);
+                let y1n = rgb565_le_luma_u32(wn >> 16);
+
+                zero_word_count += u32::from(w == 0);
+                // Pure green in RGB565 LE: R == 0 && B == 0 (`px & 0xF81F == 0`) and G > 0.
+                let pure_green =
+                    (w & 0xF81F_F81F) == 0 && (w & 0x07E0) != 0 && (w & 0x07E0_0000) != 0;
+                green_uv_count += u32::from(pure_green);
+                row_luma += y0 + y1;
+                row_vdiff += y0.abs_diff(y0n) + y1.abs_diff(y1n);
+
+                let lo = if y0 < y1 { y0 } else { y1 };
+                let hi = if y0 > y1 { y0 } else { y1 };
+                if lo < luma_min {
+                    luma_min = lo;
+                }
+                if hi > luma_max {
+                    luma_max = hi;
+                }
+                row_words += 1;
+                x += cstep;
+            }
+            vertical_diff_sum += u64::from(row_vdiff);
+            vertical_diff_count += row_words << 1;
+        } else {
+            let mut x = 0usize;
+            while x < pairs {
+                let w = row[x];
+                let y0 = rgb565_le_luma_u32(w & 0xFFFF);
+                let y1 = rgb565_le_luma_u32(w >> 16);
+
+                zero_word_count += u32::from(w == 0);
+                let pure_green =
+                    (w & 0xF81F_F81F) == 0 && (w & 0x07E0) != 0 && (w & 0x07E0_0000) != 0;
+                green_uv_count += u32::from(pure_green);
+                row_luma += y0 + y1;
+
+                let lo = if y0 < y1 { y0 } else { y1 };
+                let hi = if y0 > y1 { y0 } else { y1 };
+                if lo < luma_min {
+                    luma_min = lo;
+                }
+                if hi > luma_max {
+                    luma_max = hi;
+                }
+                row_words += 1;
+                x += cstep;
+            }
+        }
+
+        luma_sum += u64::from(row_luma);
+        word_count += row_words;
+        y += rstep;
+    }
+
+    FrameHealthStats {
+        luma_min,
+        luma_max,
+        luma_sum,
+        sample_count: word_count << 1,
+        word_count,
+        zero_word_count,
+        green_uv_count,
+        vertical_diff_sum,
+        vertical_diff_count,
+    }
+}
+
+/// Interpolation mode for [`uyvy_to_rgb565_le_roi_scale_band`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum RoiScaleMode {
+    /// Nearest-neighbor Q16 ROI sampling (fastest).
+    Nearest = 0,
+    /// Pure-integer Q16 bilinear interpolation in YUV space before BT.601 conversion.
+    Bilinear = 1,
+}
+
+/// Samples one `(Y, U, V)` pixel at column `sx` from an aligned `UYVY` row slice (`&[u32]`).
+#[inline(always)]
+fn sample_uyvy_u32_px(row: &[u32], sx: usize) -> (u32, u32, u32) {
+    let w = row[sx >> 1];
+    let u = w & 0xFF;
+    let v = (w >> 16) & 0xFF;
+    let y = (w >> (8 + ((sx & 1) << 4))) & 0xFF;
+    (y, u, v)
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` Q16 fixed-point ROI crop + scale + full-range BT.601
+/// conversion from packed `YUV422` `UYVY` (`2` pixels per `u32`) to arbitrary `dst_width_px ×
+/// dst_height` little-endian `RGB565` (`2` pixels per `u32`).
+///
+/// Supports both [`RoiScaleMode::Nearest`] and [`RoiScaleMode::Bilinear`] for arbitrary zoom-in
+/// or downscale ratios (e.g. digital zoom or fiducial ROI picture-in-picture). Processes output
+/// rows `dst_y_range` into `dst_band_u32` starting at row `0` with bit-exact band-split parity.
+///
+/// Requires `src_width_px` and `dst_width_px` to be non-zero even numbers (`<= 32767`), a valid
+/// in-bounds ROI (`roi_x + roi_w <= src_width_px`, `roi_y + roi_h <= src_height`), and sufficient
+/// slice lengths; returns without writing on invalid inputs (zero float, zero 64-bit div, zero
+/// `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_rgb565_le_roi_scale_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    roi_x: usize,
+    roi_y: usize,
+    roi_w: usize,
+    roi_h: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_y_range: Range<usize>,
+    mode: RoiScaleMode,
+) {
+    if src_width_px < 2
+        || (src_width_px & 1) != 0
+        || src_height == 0
+        || src_width_px > 32767
+        || src_height > 32767
+        || roi_w == 0
+        || roi_h == 0
+        || dst_width_px == 0
+        || (dst_width_px & 1) != 0
+        || dst_height == 0
+        || dst_width_px > 32767
+        || dst_height > 32767
+        || dst_y_range.is_empty()
+        || dst_y_range.end > dst_height
+    {
+        return;
+    }
+    let Some(roi_x_end) = roi_x.checked_add(roi_w) else {
+        return;
+    };
+    let Some(roi_y_end) = roi_y.checked_add(roi_h) else {
+        return;
+    };
+    if roi_x_end > src_width_px || roi_y_end > src_height {
+        return;
+    }
+    let src_words = src_width_px / 2;
+    let dst_words = dst_width_px / 2;
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
+    let Some(req_src) = (roi_y_end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let max_x = (roi_x_end - 1) as u32;
+    let max_y = (roi_y_end - 1) as u32;
+    let y_start = dst_y_range.start;
+
+    match mode {
+        RoiScaleMode::Nearest => {
+            let step_x_q16 = ((roi_w as u32) << 16) / (dst_width_px as u32);
+            let step_y_q16 = ((roi_h as u32) << 16) / (dst_height as u32);
+            let x_init_q16 = ((roi_x as u32) << 16) + (step_x_q16 >> 1);
+            let mut y_q16 = ((roi_y as u32) << 16)
+                + (step_y_q16 >> 1)
+                + (y_start as u32).wrapping_mul(step_y_q16);
+
+            for oy in dst_y_range {
+                let sy = (y_q16 >> 16).min(max_y) as usize;
+                let srow = &src_u32[sy * src_stride_u32..sy * src_stride_u32 + src_words];
+                let drow = &mut dst_band_u32
+                    [(oy - y_start) * dst_stride_u32..(oy - y_start) * dst_stride_u32 + dst_words];
+                let mut x_q16 = x_init_q16;
+                for d in drow.iter_mut() {
+                    let sx0 = (x_q16 >> 16).min(max_x) as usize;
+                    x_q16 = x_q16.wrapping_add(step_x_q16);
+                    let sx1 = (x_q16 >> 16).min(max_x) as usize;
+                    x_q16 = x_q16.wrapping_add(step_x_q16);
+
+                    let (y0, u0, v0) = sample_uyvy_u32_px(srow, sx0);
+                    let (y1, u1, v1) = sample_uyvy_u32_px(srow, sx1);
+                    let p0 = bt601_yuv_to_rgb565_le(y0, u0, v0);
+                    let p1 = bt601_yuv_to_rgb565_le(y1, u1, v1);
+                    *d = p0 | (p1 << 16);
+                }
+                y_q16 = y_q16.wrapping_add(step_y_q16);
+            }
+        }
+        RoiScaleMode::Bilinear => {
+            let step_x_q16 = if roi_w > 1 && dst_width_px > 1 {
+                (((roi_w - 1) as u32) << 16) / ((dst_width_px - 1) as u32)
+            } else {
+                0
+            };
+            let step_y_q16 = if roi_h > 1 && dst_height > 1 {
+                (((roi_h - 1) as u32) << 16) / ((dst_height - 1) as u32)
+            } else {
+                0
+            };
+            let x_init_q16 = (roi_x as u32) << 16;
+            let mut y_q16 = ((roi_y as u32) << 16) + (y_start as u32).wrapping_mul(step_y_q16);
+
+            for oy in dst_y_range {
+                let y0 = (y_q16 >> 16).min(max_y);
+                let y1 = (y0 + 1).min(max_y);
+                let fy = (y_q16 >> 8) & 0xFF;
+                let iy = 256 - fy;
+                let row0 = &src_u32
+                    [y0 as usize * src_stride_u32..y0 as usize * src_stride_u32 + src_words];
+                let row1 = &src_u32
+                    [y1 as usize * src_stride_u32..y1 as usize * src_stride_u32 + src_words];
+                let drow = &mut dst_band_u32
+                    [(oy - y_start) * dst_stride_u32..(oy - y_start) * dst_stride_u32 + dst_words];
+                let mut x_q16 = x_init_q16;
+
+                for d in drow.iter_mut() {
+                    let mut p = [0u32; 2];
+                    for slot in &mut p {
+                        let x0 = (x_q16 >> 16).min(max_x);
+                        let x1 = (x0 + 1).min(max_x);
+                        let fx = (x_q16 >> 8) & 0xFF;
+                        let ix = 256 - fx;
+                        x_q16 = x_q16.wrapping_add(step_x_q16);
+
+                        let w00 = ix * iy;
+                        let w01 = fx * iy;
+                        let w10 = ix * fy;
+                        let w11 = fx * fy;
+
+                        let (y00, u00, v00) = sample_uyvy_u32_px(row0, x0 as usize);
+                        let (y01, u01, v01) = sample_uyvy_u32_px(row0, x1 as usize);
+                        let (y10, u10, v10) = sample_uyvy_u32_px(row1, x0 as usize);
+                        let (y11, u11, v11) = sample_uyvy_u32_px(row1, x1 as usize);
+
+                        let yv = (w00 * y00 + w01 * y01 + w10 * y10 + w11 * y11 + 32768) >> 16;
+                        let uv = (w00 * u00 + w01 * u01 + w10 * u10 + w11 * u11 + 32768) >> 16;
+                        let vv = (w00 * v00 + w01 * v01 + w10 * v10 + w11 * v11 + 32768) >> 16;
+                        *slot = bt601_yuv_to_rgb565_le(yv, uv, vv);
+                    }
+                    *d = p[0] | (p[1] << 16);
+                }
+                y_q16 = y_q16.wrapping_add(step_y_q16);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6053,5 +6397,318 @@ mod tests {
             r8_frame_health_band(&[], 0, 64, 48, 0..48, 2, 2).classify(),
             FrameHealthVerdict::BlankZero
         );
+    }
+
+    #[test]
+    fn rgb565_le_frame_health_band_detects_all_faults_and_merges_bit_exact() {
+        let (w, h) = (64usize, 48usize);
+        let pairs = w / 2;
+        let stride = pairs + 4;
+        let pack = |r: u8, g: u8, b: u8| -> u16 {
+            ((u16::from(r) >> 3) << 11) | ((u16::from(g) >> 2) << 5) | (u16::from(b) >> 3)
+        };
+
+        // 1. All-zero -> BlankZero.
+        let zeros = vec![0u32; h * stride];
+        let sz = rgb565_le_frame_health_band(&zeros, stride, w, h, 0..h, 2, 2);
+        assert_eq!(sz.classify(), FrameHealthVerdict::BlankZero);
+        assert_eq!(sz.zero_word_permille(), 1000);
+
+        // 2. Pure green (R==0 && B==0 && G>0) -> GreenStall.
+        let mut greens = vec![0u32; h * stride];
+        for y in 0..h {
+            for p in 0..pairs {
+                let g0 = (((p * 7 + y * 5) & 0x7F) as u8).saturating_add(40);
+                let g1 = g0.saturating_add(20);
+                let p0 = pack(0, g0, 0) as u32;
+                let p1 = pack(0, g1, 0) as u32;
+                greens[y * stride + p] = p0 | (p1 << 16);
+            }
+        }
+        let sg = rgb565_le_frame_health_band(&greens, stride, w, h, 0..h, 1, 1);
+        assert_eq!(sg.classify(), FrameHealthVerdict::GreenStall);
+        assert_eq!(sg.green_uv_permille(), 1000);
+
+        // 3. Flat constant color -> FlatConstant.
+        let px = pack(120, 120, 120) as u32;
+        let flat = vec![px | (px << 16); h * stride];
+        assert_eq!(
+            rgb565_le_frame_health_band(&flat, stride, w, h, 0..h, 2, 2).classify(),
+            FrameHealthVerdict::FlatConstant
+        );
+
+        // 4. Vertical color bars -> VerticalBarsStatic.
+        let mut bars = vec![0u32; h * stride];
+        let cols = [
+            pack(240, 240, 240),
+            pack(240, 240, 0),
+            pack(0, 240, 240),
+            pack(240, 0, 240),
+            pack(240, 0, 0),
+            pack(0, 0, 240),
+            pack(80, 80, 80),
+            pack(16, 16, 16),
+        ];
+        for y in 0..h {
+            for p in 0..pairs {
+                let c = cols[(p * 8) / pairs] as u32;
+                bars[y * stride + p] = c | (c << 16);
+            }
+        }
+        let sb = rgb565_le_frame_health_band(&bars, stride, w, h, 0..h, 2, 1);
+        assert_eq!(sb.classify(), FrameHealthVerdict::VerticalBarsStatic);
+        assert_eq!(sb.vertical_diff_sum, 0);
+
+        // 5. Textured scene -> Healthy + bit-exact 3-way odd band split parity.
+        let mut scene = vec![0xDEADBEEFu32; h * stride];
+        for y in 0..h {
+            for p in 0..pairs {
+                let x0 = p * 2;
+                let p0 = pack(
+                    ((x0 * 220) / w) as u8,
+                    ((y * 220) / h) as u8,
+                    (((x0 ^ y) & 15) * 16) as u8,
+                ) as u32;
+                let p1 = pack(
+                    (((x0 + 1) * 220) / w) as u8,
+                    ((y * 220) / h) as u8,
+                    ((((x0 + 1) ^ y) & 15) * 16) as u8,
+                ) as u32;
+                scene[y * stride + p] = p0 | (p1 << 16);
+            }
+        }
+        for &(rstep, cstep) in &[(1usize, 1usize), (2, 2), (3, 2)] {
+            let full = rgb565_le_frame_health_band(&scene, stride, w, h, 0..h, rstep, cstep);
+            assert_eq!(full.classify(), FrameHealthVerdict::Healthy);
+            let mut merged = rgb565_le_frame_health_band(&scene, stride, w, h, 0..11, rstep, cstep);
+            merged.merge(&rgb565_le_frame_health_band(
+                &scene,
+                stride,
+                w,
+                h,
+                11..29,
+                rstep,
+                cstep,
+            ));
+            merged.merge(&rgb565_le_frame_health_band(
+                &scene,
+                stride,
+                w,
+                h,
+                29..h,
+                rstep,
+                cstep,
+            ));
+            assert_eq!(merged, full, "rgb565 health 3-way split ({rstep},{cstep})");
+        }
+        assert_eq!(
+            rgb565_le_frame_health_band(&[], 0, w, h, 0..h, 2, 2).classify(),
+            FrameHealthVerdict::BlankZero
+        );
+    }
+
+    #[test]
+    fn uyvy_to_rgb565_le_roi_scale_band_identity_zoom_downscale_and_splits() {
+        let (sw, sh) = (64usize, 48usize);
+        let src_words = sw / 2;
+        let src_stride = src_words + 5;
+        let mut src = vec![0xDEADBEEFu32; sh * src_stride];
+        for y in 0..sh {
+            for p in 0..src_words {
+                let x0 = p * 2;
+                let y0 = ((x0 * 180 / sw) + (y * 60 / sh) + 8) as u8;
+                let y1 = (((x0 + 1) * 180 / sw) + (y * 60 / sh) + 8) as u8;
+                let u = (64 + (x0 * 120 / sw)) as u8;
+                let v = (64 + (y * 120 / sh)) as u8;
+                src[y * src_stride + p] = u32::from_le_bytes([u, y0, v, y1]);
+            }
+        }
+
+        // 1. 1:1 identity crop matches direct BT.601 conversion bit-for-bit in both Nearest & Bilinear.
+        let (rx, ry, rw, rh) = (12usize, 8usize, 24usize, 18usize);
+        let dst_words = rw / 2;
+        let dst_stride = dst_words + 3;
+        let mut want_id = vec![0x5A5A_5A5Au32; rh * dst_stride];
+        for oy in 0..rh {
+            for dw in 0..dst_words {
+                let srow = &src[(ry + oy) * src_stride..(ry + oy) * src_stride + src_words];
+                let (y0, u0, v0) = sample_uyvy_u32_px(srow, rx + dw * 2);
+                let (y1, u1, v1) = sample_uyvy_u32_px(srow, rx + dw * 2 + 1);
+                want_id[oy * dst_stride + dw] =
+                    bt601_yuv_to_rgb565_le(y0, u0, v0) | (bt601_yuv_to_rgb565_le(y1, u1, v1) << 16);
+            }
+        }
+        for mode in [RoiScaleMode::Nearest, RoiScaleMode::Bilinear] {
+            let mut got = vec![0x5A5A_5A5Au32; rh * dst_stride];
+            uyvy_to_rgb565_le_roi_scale_band(
+                &src,
+                src_stride,
+                sw,
+                sh,
+                rx,
+                ry,
+                rw,
+                rh,
+                &mut got,
+                dst_stride,
+                rw,
+                rh,
+                0..rh,
+                mode,
+            );
+            assert_eq!(got, want_id, "identity ROI mismatch {mode:?}");
+        }
+
+        // 2. Constant-color preservation across arbitrary zoom-in & downscale ratios.
+        let const_w = u32::from_le_bytes([100, 140, 160, 140]);
+        let const_src = vec![const_w; sh * src_stride];
+        let want_px = bt601_yuv_to_rgb565_le(140, 100, 160);
+        let want_word = want_px | (want_px << 16);
+        for mode in [RoiScaleMode::Nearest, RoiScaleMode::Bilinear] {
+            for &(dw, dh) in &[(10usize, 7usize), (48, 35)] {
+                let dwords = dw / 2;
+                let mut out = vec![0u32; dh * dwords];
+                uyvy_to_rgb565_le_roi_scale_band(
+                    &const_src,
+                    src_stride,
+                    sw,
+                    sh,
+                    7,
+                    5,
+                    19,
+                    13,
+                    &mut out,
+                    dwords,
+                    dw,
+                    dh,
+                    0..dh,
+                    mode,
+                );
+                assert!(
+                    out.iter().all(|&w| w == want_word),
+                    "constant color drift {mode:?} {dw}x{dh}"
+                );
+            }
+        }
+
+        // 3. 3-way arbitrary band-split bit-exact parity for both zoom-in and downscale.
+        for mode in [RoiScaleMode::Nearest, RoiScaleMode::Bilinear] {
+            for &(roi, dst) in &[
+                ((10usize, 7usize, 20usize, 15usize), (40usize, 31usize)),
+                ((4, 3, 52, 41), (26, 19)),
+            ] {
+                let (rx, ry, rw, rh) = roi;
+                let (dw, dh) = dst;
+                let dwords = dw / 2;
+                let dstride = dwords + 2;
+                let mut full = vec![0xA5A5_A5A5u32; dh * dstride];
+                uyvy_to_rgb565_le_roi_scale_band(
+                    &src,
+                    src_stride,
+                    sw,
+                    sh,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    &mut full,
+                    dstride,
+                    dw,
+                    dh,
+                    0..dh,
+                    mode,
+                );
+                let s1 = 5;
+                let s2 = 13;
+                let mut split = vec![0xA5A5_A5A5u32; dh * dstride];
+                let (b0, rest) = split.split_at_mut(s1 * dstride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * dstride);
+                uyvy_to_rgb565_le_roi_scale_band(
+                    &src,
+                    src_stride,
+                    sw,
+                    sh,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    b0,
+                    dstride,
+                    dw,
+                    dh,
+                    0..s1,
+                    mode,
+                );
+                uyvy_to_rgb565_le_roi_scale_band(
+                    &src,
+                    src_stride,
+                    sw,
+                    sh,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    b1,
+                    dstride,
+                    dw,
+                    dh,
+                    s1..s2,
+                    mode,
+                );
+                uyvy_to_rgb565_le_roi_scale_band(
+                    &src,
+                    src_stride,
+                    sw,
+                    sh,
+                    rx,
+                    ry,
+                    rw,
+                    rh,
+                    b2,
+                    dstride,
+                    dw,
+                    dh,
+                    s2..dh,
+                    mode,
+                );
+                assert_eq!(split, full, "roi scale split {mode:?} {roi:?}->{dst:?}");
+            }
+        }
+
+        // 4. Out-of-bounds ROI and invalid params are safe no-ops.
+        let mut guard = [0xCAFE_BABEu32; 8];
+        uyvy_to_rgb565_le_roi_scale_band(
+            &src,
+            src_stride,
+            sw,
+            sh,
+            60,
+            0,
+            10,
+            10,
+            &mut guard,
+            4,
+            8,
+            2,
+            0..2,
+            RoiScaleMode::Bilinear,
+        );
+        uyvy_to_rgb565_le_roi_scale_band(
+            &src,
+            src_stride,
+            sw,
+            sh,
+            0,
+            0,
+            10,
+            10,
+            &mut guard,
+            4,
+            7,
+            2,
+            0..2,
+            RoiScaleMode::Nearest,
+        );
+        assert_eq!(guard, [0xCAFE_BABEu32; 8]);
     }
 }
