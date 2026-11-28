@@ -20,7 +20,8 @@ pub mod scalar;
 
 pub use crate::jpeg_enc::{
     jpeg_restart_interval_mcus, jpeg_stitch_restart_bands, jpeg_write_headers_with_dri,
-    r8_jpeg_encode_mcu_rows_band, r8_to_jpeg, rgb565_jpeg_encode_mcu_rows_band, rgb565_le_to_jpeg,
+    r8_jpeg_encode_mcu_rows_band, r8_to_jpeg, rgb565_jpeg_encode_mcu_rows_band,
+    rgb565_jpeg_encode_mcu_rows_band_decimated, rgb565_le_to_jpeg, rgb565_le_to_jpeg_decimated,
     uyvy_jpeg_encode_mcu_rows_band, uyvy_to_jpeg, uyvy_to_jpeg_decimated,
 };
 pub use crate::mcu::{

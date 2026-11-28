@@ -1028,6 +1028,422 @@ pub fn rgb565_jpeg_encode_mcu_rows_band(
     w.finish_band()
 }
 
+/// Validates decimated `RGB565` LE inputs for `shift` in `0..=2` (`1x`, `2x`, `4x`) and returns
+/// `(out_w, out_h)` if valid.
+fn check_rgb565_decim_dims(
+    src_len: usize,
+    src_width: usize,
+    src_height: usize,
+    stride_px: usize,
+    shift: u8,
+) -> Option<(usize, usize)> {
+    if shift > 2 || src_width == 0 || src_height == 0 || stride_px < src_width {
+        return None;
+    }
+    let out_w = src_width >> shift;
+    let out_h = src_height >> shift;
+    if out_w == 0 || out_h == 0 || out_w > 65535 || out_h > 65535 {
+        return None;
+    }
+    let last_sy = (out_h - 1) << shift;
+    let req = last_sy.checked_mul(stride_px)?.checked_add(src_width)?;
+    if src_len < req {
+        return None;
+    }
+    Some((out_w, out_h))
+}
+
+/// Loads one 8-row half of a 16x16 MCU from little-endian `RGB565` with `2^SHIFT` decimation
+/// (`SHIFT = 1` -> `2x`, `SHIFT = 2` -> `4x`).
+#[allow(clippy::too_many_arguments)]
+fn load_rgb565_decim_mcu_half<const SHIFT: u32>(
+    src: &[u16],
+    stride_px: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    interior: bool,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_row_base: usize,
+) {
+    for cr_off in 0..4 {
+        let r0 = cr_off * 2;
+        let r1 = r0 + 1;
+        let c_idx = (c_row_base + cr_off) * 8;
+        if interior {
+            let off0 = ((by + r0) << SHIFT) * stride_px + (bx << SHIFT);
+            let off1 = ((by + r1) << SHIFT) * stride_px + (bx << SHIFT);
+            if SHIFT == 1 {
+                let row0 = src[off0..off0 + 32].as_chunks::<4>().0;
+                let row1 = src[off1..off1 + 32].as_chunks::<4>().0;
+                for cc in 0..8 {
+                    let (r00, g00, b00) = unpack_rgb565_le(row0[cc][0]);
+                    let (r01, g01, b01) = unpack_rgb565_le(row0[cc][2]);
+                    let (r10, g10, b10) = unpack_rgb565_le(row1[cc][0]);
+                    let (r11, g11, b11) = unpack_rgb565_le(row1[cc][2]);
+
+                    let y00 = luma_shifted(r00, g00, b00);
+                    let y01 = luma_shifted(r01, g01, b01);
+                    let y10 = luma_shifted(r10, g10, b10);
+                    let y11 = luma_shifted(r11, g11, b11);
+
+                    if cc < 4 {
+                        let lx = cc * 2;
+                        y_left[r0 * 8 + lx] = y00;
+                        y_left[r0 * 8 + lx + 1] = y01;
+                        y_left[r1 * 8 + lx] = y10;
+                        y_left[r1 * 8 + lx + 1] = y11;
+                    } else {
+                        let rx = (cc - 4) * 2;
+                        y_right[r0 * 8 + rx] = y00;
+                        y_right[r0 * 8 + rx + 1] = y01;
+                        y_right[r1 * 8 + rx] = y10;
+                        y_right[r1 * 8 + rx + 1] = y11;
+                    }
+
+                    let (cb_v, cr_v) = chroma_shifted(
+                        r00 + r01 + r10 + r11,
+                        g00 + g01 + g10 + g11,
+                        b00 + b01 + b10 + b11,
+                    );
+                    cb[c_idx + cc] = cb_v;
+                    cr[c_idx + cc] = cr_v;
+                }
+            } else {
+                let row0 = src[off0..off0 + 64].as_chunks::<8>().0;
+                let row1 = src[off1..off1 + 64].as_chunks::<8>().0;
+                for cc in 0..8 {
+                    let (r00, g00, b00) = unpack_rgb565_le(row0[cc][0]);
+                    let (r01, g01, b01) = unpack_rgb565_le(row0[cc][4]);
+                    let (r10, g10, b10) = unpack_rgb565_le(row1[cc][0]);
+                    let (r11, g11, b11) = unpack_rgb565_le(row1[cc][4]);
+
+                    let y00 = luma_shifted(r00, g00, b00);
+                    let y01 = luma_shifted(r01, g01, b01);
+                    let y10 = luma_shifted(r10, g10, b10);
+                    let y11 = luma_shifted(r11, g11, b11);
+
+                    if cc < 4 {
+                        let lx = cc * 2;
+                        y_left[r0 * 8 + lx] = y00;
+                        y_left[r0 * 8 + lx + 1] = y01;
+                        y_left[r1 * 8 + lx] = y10;
+                        y_left[r1 * 8 + lx + 1] = y11;
+                    } else {
+                        let rx = (cc - 4) * 2;
+                        y_right[r0 * 8 + rx] = y00;
+                        y_right[r0 * 8 + rx + 1] = y01;
+                        y_right[r1 * 8 + rx] = y10;
+                        y_right[r1 * 8 + rx + 1] = y11;
+                    }
+
+                    let (cb_v, cr_v) = chroma_shifted(
+                        r00 + r01 + r10 + r11,
+                        g00 + g01 + g10 + g11,
+                        b00 + b01 + b10 + b11,
+                    );
+                    cb[c_idx + cc] = cb_v;
+                    cr[c_idx + cc] = cr_v;
+                }
+            }
+        } else {
+            let off0 = ((by + r0).min(last_oy) << SHIFT) * stride_px;
+            let off1 = ((by + r1).min(last_oy) << SHIFT) * stride_px;
+            for cc in 0..8 {
+                let sx0 = (bx + cc * 2).min(last_ox) << SHIFT;
+                let sx1 = (bx + cc * 2 + 1).min(last_ox) << SHIFT;
+                let (r00, g00, b00) = unpack_rgb565_le(src[off0 + sx0]);
+                let (r01, g01, b01) = unpack_rgb565_le(src[off0 + sx1]);
+                let (r10, g10, b10) = unpack_rgb565_le(src[off1 + sx0]);
+                let (r11, g11, b11) = unpack_rgb565_le(src[off1 + sx1]);
+
+                let y00 = luma_shifted(r00, g00, b00);
+                let y01 = luma_shifted(r01, g01, b01);
+                let y10 = luma_shifted(r10, g10, b10);
+                let y11 = luma_shifted(r11, g11, b11);
+
+                if cc < 4 {
+                    let lx = cc * 2;
+                    y_left[r0 * 8 + lx] = y00;
+                    y_left[r0 * 8 + lx + 1] = y01;
+                    y_left[r1 * 8 + lx] = y10;
+                    y_left[r1 * 8 + lx + 1] = y11;
+                } else {
+                    let rx = (cc - 4) * 2;
+                    y_right[r0 * 8 + rx] = y00;
+                    y_right[r0 * 8 + rx + 1] = y01;
+                    y_right[r1 * 8 + rx] = y10;
+                    y_right[r1 * 8 + rx + 1] = y11;
+                }
+
+                let (cb_v, cr_v) = chroma_shifted(
+                    r00 + r01 + r10 + r11,
+                    g00 + g01 + g10 + g11,
+                    b00 + b01 + b10 + b11,
+                );
+                cb[c_idx + cc] = cb_v;
+                cr[c_idx + cc] = cr_v;
+            }
+        }
+    }
+}
+
+/// Encodes decimated `RGB565` LE 4:2:0 MCU rows `mcu_row_range` (`16` output pixel rows per MCU
+/// row) into `w` with DC predictors initialized to `0`. Returns `false` if `w` overflows.
+#[allow(clippy::too_many_arguments)]
+fn encode_rgb565_decim_mcu_rows<const SHIFT: u32>(
+    src: &[u16],
+    out_w: usize,
+    out_h: usize,
+    stride_px: usize,
+    qt_y: &QuantTable,
+    qt_c: &QuantTable,
+    mcu_row_range: Range<usize>,
+    w: &mut BitWriter<'_>,
+) -> bool {
+    let mut preds = [0i32; 3];
+    let mut y_left = [0i32; 64];
+    let mut y_right = [0i32; 64];
+    let mut cb = [0i32; 64];
+    let mut cr = [0i32; 64];
+    let last_ox = out_w - 1;
+    let last_oy = out_h - 1;
+
+    for mcu_y in mcu_row_range {
+        let by = mcu_y * 16;
+        let full_y = by + 16 <= out_h;
+        let mut bx = 0usize;
+        while bx < out_w {
+            let interior = full_y && bx + 16 <= out_w;
+
+            // Top half of 16x16 MCU -> Y(0,0), Y(1,0) and rows 0..4 of Cb/Cr.
+            load_rgb565_decim_mcu_half::<SHIFT>(
+                src,
+                stride_px,
+                last_ox,
+                last_oy,
+                bx,
+                by,
+                interior,
+                &mut y_left,
+                &mut y_right,
+                &mut cb,
+                &mut cr,
+                0,
+            );
+            encode_block(
+                w,
+                &mut y_left,
+                qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+            encode_block(
+                w,
+                &mut y_right,
+                qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+
+            // Bottom half of 16x16 MCU -> Y(0,1), Y(1,1) and rows 4..8 of Cb/Cr.
+            load_rgb565_decim_mcu_half::<SHIFT>(
+                src,
+                stride_px,
+                last_ox,
+                last_oy,
+                bx,
+                by + 8,
+                interior,
+                &mut y_left,
+                &mut y_right,
+                &mut cb,
+                &mut cr,
+                4,
+            );
+            encode_block(
+                w,
+                &mut y_left,
+                qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+            encode_block(
+                w,
+                &mut y_right,
+                qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+
+            // Chroma 8x8 blocks: Cb then Cr.
+            encode_block(
+                w,
+                &mut cb,
+                qt_c,
+                &DC_CHROMA_LUT,
+                &AC_CHROMA_LUT,
+                &mut preds[1],
+            );
+            encode_block(
+                w,
+                &mut cr,
+                qt_c,
+                &DC_CHROMA_LUT,
+                &AC_CHROMA_LUT,
+                &mut preds[2],
+            );
+            if w.is_overflow() {
+                return false;
+            }
+            bx += 16;
+        }
+    }
+    true
+}
+
+/// Encodes a little-endian `RGB565` image directly into a baseline YCbCr 4:2:0 JFIF JPEG with
+/// integer power-of-two decimation (`shift = 0` -> `1x`, `shift = 1` -> `2x`, `shift = 2` -> `4x`;
+/// e.g. `640x480 -> 320x240` with `shift = 1`) in a single pass with zero intermediate buffer.
+///
+/// Output dimensions are `(src_width >> shift, src_height >> shift)`. Samples source pixel
+/// `(ox << shift, oy << shift)` directly so only `1 / 2^shift` source rows are touched; the
+/// resulting JFIF bitstream is bit-for-bit identical to two-pass subsampling followed by
+/// [`rgb565_le_to_jpeg`]. Partial edge 16x16 MCUs are padded by edge replication; `quality` is
+/// clamped to `1..=100`.
+///
+/// Returns `Some(written_bytes)` on success, or `None` if `shift > 2`, output dimensions are
+/// outside `1..=65535`, `stride_px < src_width`, `src` is too short, or `out` is too small.
+pub fn rgb565_le_to_jpeg_decimated(
+    src: &[u16],
+    src_width: usize,
+    src_height: usize,
+    stride_px: usize,
+    shift: u8,
+    quality: u8,
+    out: &mut [u8],
+) -> Option<usize> {
+    if shift == 0 {
+        return rgb565_le_to_jpeg(src, src_width, src_height, stride_px, quality, out);
+    }
+    let (out_w, out_h) =
+        check_rgb565_decim_dims(src.len(), src_width, src_height, stride_px, shift)?;
+
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    write_headers(&mut w, out_w as u16, out_h as u16, &qt_y, Some(&qt_c), 0);
+    if w.is_overflow() {
+        return None;
+    }
+    let mcu_rows = out_h.div_ceil(16);
+    let ok = if shift == 1 {
+        encode_rgb565_decim_mcu_rows::<1>(
+            src,
+            out_w,
+            out_h,
+            stride_px,
+            &qt_y,
+            &qt_c,
+            0..mcu_rows,
+            &mut w,
+        )
+    } else {
+        encode_rgb565_decim_mcu_rows::<2>(
+            src,
+            out_w,
+            out_h,
+            stride_px,
+            &qt_y,
+            &qt_c,
+            0..mcu_rows,
+            &mut w,
+        )
+    };
+    if !ok {
+        return None;
+    }
+    w.finish()
+}
+
+/// Encodes decimated little-endian `RGB565` 4:2:0 MCU rows `mcu_row_range` (`16` output pixel
+/// rows per MCU row) with `shift` in `0..=2` (`1x`, `2x`, `4x`) as an independent byte-aligned
+/// entropy-coded restart band (DC predictors start at `0`, trailing partial byte `1`-padded per
+/// ITU-T T.81 F.1.2.3, no headers, no `RST`/`EOI`).
+///
+/// Intended for parallel multi-core encoding combined via [`jpeg_write_headers_with_dri`] and
+/// [`jpeg_stitch_restart_bands`].
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_jpeg_encode_mcu_rows_band_decimated(
+    src: &[u16],
+    src_width: usize,
+    src_height: usize,
+    stride_px: usize,
+    shift: u8,
+    quality: u8,
+    mcu_row_range: Range<usize>,
+    out: &mut [u8],
+) -> Option<usize> {
+    if shift == 0 {
+        return rgb565_jpeg_encode_mcu_rows_band(
+            src,
+            src_width,
+            src_height,
+            stride_px,
+            quality,
+            mcu_row_range,
+            out,
+        );
+    }
+    let (out_w, out_h) =
+        check_rgb565_decim_dims(src.len(), src_width, src_height, stride_px, shift)?;
+    let total_mcu_rows = out_h.div_ceil(16);
+    if mcu_row_range.start > mcu_row_range.end || mcu_row_range.end > total_mcu_rows {
+        return None;
+    }
+    if mcu_row_range.is_empty() {
+        return Some(0);
+    }
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    let ok = if shift == 1 {
+        encode_rgb565_decim_mcu_rows::<1>(
+            src,
+            out_w,
+            out_h,
+            stride_px,
+            &qt_y,
+            &qt_c,
+            mcu_row_range,
+            &mut w,
+        )
+    } else {
+        encode_rgb565_decim_mcu_rows::<2>(
+            src,
+            out_w,
+            out_h,
+            stride_px,
+            &qt_y,
+            &qt_c,
+            mcu_row_range,
+            &mut w,
+        )
+    };
+    if !ok {
+        return None;
+    }
+    w.finish_band()
+}
+
 /// Reads one `UYVY` pixel `(sx, sy)` as `(Y, U, V)`.
 #[inline(always)]
 fn sample_uyvy_1x(src: &[u8], row_off: usize, sx: usize) -> (u32, u32, u32) {
