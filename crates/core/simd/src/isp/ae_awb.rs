@@ -6658,6 +6658,255 @@ pub fn uyvy_to_r8_pyramid_4x_8x_band(
     }
 }
 
+/// Computes the exact rounded 2×2 box-averaged BT.601 luma byte from two vertically adjacent
+/// packed little-endian `RGB565` words (`w0` = top pair, `w1` = bottom pair; `4` pixels total):
+/// `Y = (633 * sum(R5) + 608 * sum(G6) + 238 * sum(B5) + 512) >> 10`.
+///
+/// Maps uniform `[Black, Red, Green, Blue, White]` to exact BT.601 `[0, 77, 150, 29, 255]` with
+/// only 3 integer multiplies per 4 source pixels (zero floats, zero division).
+#[inline(always)]
+const fn rgb565_le_cell2x2_to_luma(w0: u32, w1: u32) -> u32 {
+    let r2 = ((w0 >> 11) & 0x001F_001F) + ((w1 >> 11) & 0x001F_001F);
+    let g2 = ((w0 >> 5) & 0x003F_003F) + ((w1 >> 5) & 0x003F_003F);
+    let b2 = (w0 & 0x001F_001F) + (w1 & 0x001F_001F);
+    let r = (r2 & 0xFFFF) + (r2 >> 16);
+    let g = (g2 & 0xFFFF) + (g2 >> 16);
+    let b = (b2 & 0xFFFF) + (b2 >> 16);
+    (r * 633 + g * 608 + b * 238 + 512) >> 10
+}
+
+/// Converts two packed LE `RGB565` pixels in `w` (`[px0, px1]`) into `[y0, y1]` packed in bits
+/// `0..16`, bit-exact with [`crate::mcu::rgb565_le_to_r8_row`].
+#[inline(always)]
+const fn rgb565_le_pair_to_y2_u32(w: u32) -> u32 {
+    let r = (w >> 11) & 0x001F_001F;
+    let g = (w >> 5) & 0x003F_003F;
+    let b = w & 0x001F_001F;
+    let sum = r
+        .wrapping_mul(633)
+        .wrapping_add(g.wrapping_mul(608))
+        .wrapping_add(b.wrapping_mul(238))
+        .wrapping_add(0x0080_0080);
+    ((sum >> 8) & 0xFF) | ((sum >> 16) & 0xFF00)
+}
+
+#[inline(always)]
+fn rgb565_le_box2x2_y4(r0: &[u32], r1: &[u32], sx_w: usize) -> u32 {
+    let y0 = rgb565_le_cell2x2_to_luma(r0[sx_w], r1[sx_w]);
+    let y1 = rgb565_le_cell2x2_to_luma(r0[sx_w + 1], r1[sx_w + 1]);
+    let y2 = rgb565_le_cell2x2_to_luma(r0[sx_w + 2], r1[sx_w + 2]);
+    let y3 = rgb565_le_cell2x2_to_luma(r0[sx_w + 3], r1[sx_w + 3]);
+    y0 | (y1 << 8) | (y2 << 16) | (y3 << 24)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass simultaneous `2× + 4×`
+/// `RGB565 LE -> R8` multi-scale pyramid builder (e.g. `640×480 RGB565 LE -> 320×240 + 160×120 R8`
+/// in **one** sequential read pass over the source buffer).
+///
+/// For each coarse output row `oy4` in `dst4_y_range` (`0..dst4_height`), reads source rows
+/// `oy4 * 4 .. oy4 * 4 + 4` **once**, computes two `2×` BT.601 luma rows into `dst2_band_u32`
+/// (`(633 * sum(R5) + 608 * sum(G6) + 238 * sum(B5) + 512) >> 10` per `2×2` cell), and computes
+/// the corresponding `4×` row into `dst4_band_u32` purely in registers as the exact `2×2` box
+/// average of the `2×` output (`(t0 + t1 + b0 + b1 + 2) >> 2`, zero extra source reads).
+///
+/// Requires `dst4_width_px` a non-zero multiple of `4` (`dst2_width_px = dst4_width_px * 2`,
+/// `src_width_px = dst4_width_px * 4`) and sufficient slice lengths; returns without writing on
+/// invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_le_to_r8_pyramid_2x_4x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    dst2_band_u32: &mut [u32],
+    dst2_stride_u32: usize,
+    dst4_band_u32: &mut [u32],
+    dst4_stride_u32: usize,
+    dst4_width_px: usize,
+    dst4_y_range: Range<usize>,
+) {
+    if dst4_width_px == 0 || (dst4_width_px & 3) != 0 || dst4_y_range.is_empty() {
+        return;
+    }
+    let dst4_words = dst4_width_px / 4;
+    let Some(dst2_words) = dst4_words.checked_mul(2) else {
+        return;
+    };
+    let Some(src_words) = dst4_width_px.checked_mul(2) else {
+        return;
+    };
+    if src_stride_u32 < src_words || dst2_stride_u32 < dst2_words || dst4_stride_u32 < dst4_words {
+        return;
+    }
+    let out_rows4 = dst4_y_range.end - dst4_y_range.start;
+    let Some(out_rows2) = out_rows4.checked_mul(2) else {
+        return;
+    };
+    let Some(last_src_row) = dst4_y_range
+        .end
+        .checked_mul(4)
+        .and_then(|n| n.checked_sub(1))
+    else {
+        return;
+    };
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let Some(req_dst2) = (out_rows2 - 1)
+        .checked_mul(dst2_stride_u32)
+        .and_then(|n| n.checked_add(dst2_words))
+    else {
+        return;
+    };
+    let Some(req_dst4) = (out_rows4 - 1)
+        .checked_mul(dst4_stride_u32)
+        .and_then(|n| n.checked_add(dst4_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst2_band_u32.len() < req_dst2 || dst4_band_u32.len() < req_dst4 {
+        return;
+    }
+
+    let y4_start = dst4_y_range.start;
+    for oy4 in dst4_y_range {
+        let local_y4 = oy4 - y4_start;
+        let local_y2 = local_y4 * 2;
+        let sy = oy4 * 4;
+
+        let r0 = &src_u32[sy * src_stride_u32..sy * src_stride_u32 + src_words];
+        let r1 = &src_u32[(sy + 1) * src_stride_u32..(sy + 1) * src_stride_u32 + src_words];
+        let r2 = &src_u32[(sy + 2) * src_stride_u32..(sy + 2) * src_stride_u32 + src_words];
+        let r3 = &src_u32[(sy + 3) * src_stride_u32..(sy + 3) * src_stride_u32 + src_words];
+
+        let Some((d2_top_all, d2_bot_all)) =
+            dst2_band_u32[local_y2 * dst2_stride_u32..].split_at_mut_checked(dst2_stride_u32)
+        else {
+            break;
+        };
+        let (d2_top, _) = d2_top_all[..dst2_words].as_chunks_mut::<2>();
+        let (d2_bot, _) = d2_bot_all[..dst2_words].as_chunks_mut::<2>();
+        let d4_off = local_y4 * dst4_stride_u32;
+        let d4_row = &mut dst4_band_u32[d4_off..d4_off + dst4_words];
+
+        for (dw4, ((t2, b2), d4)) in d2_top.iter_mut().zip(d2_bot).zip(d4_row).enumerate() {
+            let sx_w = dw4 * 8;
+            let top_lo = rgb565_le_box2x2_y4(r0, r1, sx_w);
+            let top_hi = rgb565_le_box2x2_y4(r0, r1, sx_w + 4);
+            let bot_lo = rgb565_le_box2x2_y4(r2, r3, sx_w);
+            let bot_hi = rgb565_le_box2x2_y4(r2, r3, sx_w + 4);
+            t2[0] = top_lo;
+            t2[1] = top_hi;
+            b2[0] = bot_lo;
+            b2[1] = bot_hi;
+            *d4 = avg_2x2_r8_pair_u32(top_lo, top_hi, bot_lo, bot_hi);
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) sub-window BT.601 luma extractor from
+/// packed little-endian `RGB565` (`2` pixels per `u32`) directly into packed `R8` grayscale (`4`
+/// pixels per `u32` store: `[Y0, Y1, Y2, Y3]`).
+///
+/// Extracts only the ROI `(roi_x, roi_y, roi_w, roi_h)` over ROI-local rows `roi_y_range`
+/// (`0..roi_h`), writing into `dst_band_u32` starting at band-local row `0` without touching the
+/// rest of the source frame. Bit-exact with [`crate::mcu::rgb565_le_to_r8_band`] for both even and
+/// odd `roi_x` (`2` aligned `u32` loads -> `1` aligned `u32` store per 4 pixels) with exact N-core
+/// band split parity.
+///
+/// Requires `src_width_px` non-zero even, `roi_w` a non-zero multiple of `4`, an in-bounds ROI
+/// (`roi_x + roi_w <= src_width_px`, `roi_y + roi_h <= src_height`), and sufficient slice lengths;
+/// returns without writing on invalid inputs (zero floats, zero division, zero `core::fmt`,
+/// `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_le_to_r8_roi_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    roi_x: usize,
+    roi_y: usize,
+    roi_w: usize,
+    roi_h: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    roi_y_range: Range<usize>,
+) {
+    if src_width_px < 2
+        || (src_width_px & 1) != 0
+        || src_height == 0
+        || roi_w == 0
+        || (roi_w & 3) != 0
+        || roi_h == 0
+        || roi_y_range.is_empty()
+        || roi_y_range.end > roi_h
+    {
+        return;
+    }
+    let Some(roi_x_end) = roi_x.checked_add(roi_w) else {
+        return;
+    };
+    let Some(roi_y_end) = roi_y.checked_add(roi_h) else {
+        return;
+    };
+    if roi_x_end > src_width_px || roi_y_end > src_height {
+        return;
+    }
+    let src_words = src_width_px / 2;
+    let dst_words = roi_w / 4;
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
+    let last_src_row = roi_y + roi_y_range.end - 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let out_rows = roi_y_range.end - roi_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let src_x_word = roi_x / 2;
+    let y_start = roi_y_range.start;
+    let src_span = dst_words * 2;
+
+    if (roi_x & 1) == 0 {
+        for ry in roi_y_range {
+            let s_off = (roi_y + ry) * src_stride_u32 + src_x_word;
+            let (pairs, _) = src_u32[s_off..s_off + src_span].as_chunks::<2>();
+            let d_off = (ry - y_start) * dst_stride_u32;
+            let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+            for (d, &[a, b]) in drow.iter_mut().zip(pairs) {
+                *d = rgb565_le_pair_to_y2_u32(a) | (rgb565_le_pair_to_y2_u32(b) << 16);
+            }
+        }
+    } else {
+        for ry in roi_y_range {
+            let s_off = (roi_y + ry) * src_stride_u32 + src_x_word;
+            let mut prev_y = rgb565_le_pair_to_y2_u32(src_u32[s_off]) >> 8;
+            let (pairs, _) = src_u32[s_off + 1..s_off + 1 + src_span].as_chunks::<2>();
+            let d_off = (ry - y_start) * dst_stride_u32;
+            let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+            for (d, &[mid, next]) in drow.iter_mut().zip(pairs) {
+                let mid_y = rgb565_le_pair_to_y2_u32(mid);
+                let next_y = rgb565_le_pair_to_y2_u32(next);
+                *d = prev_y | (mid_y << 8) | ((next_y & 0xFF) << 24);
+                prev_y = next_y >> 8;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10131,5 +10380,290 @@ mod tests {
         uyvy_to_r8_pyramid_4x_8x_band(&src, src_stride, &mut g4, 2, &mut g8, 4, 16, 0..2);
         assert_eq!(g4, [0xBEEF_0001u32; 8]);
         assert_eq!(g8, [0xBEEF_0002u32; 8]);
+    }
+
+    #[test]
+    fn rgb565_le_to_r8_pyramid_2x_4x_and_roi_match_oracles_and_splits() {
+        let u32s_to_bytes = |v: &[u32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &w in v {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Pure channel exact BT.601 spot checks on both 2x and 4x pyramid levels.
+        for &(px, want_y) in &[
+            (0x0000u16, 0u8),
+            (0xF800, 77),
+            (0x07E0, 150),
+            (0x001F, 29),
+            (0xFFFF, 255),
+        ] {
+            let word = (px as u32) | ((px as u32) << 16);
+            let src = [word; 8 * 4]; // 16x4 RGB565 LE -> 8x2 (2x) + 4x1 (4x)
+            let mut d2 = [0u32; 2 * 2];
+            let mut d4 = [0u32; 1];
+            rgb565_le_to_r8_pyramid_2x_4x_band(&src, 8, &mut d2, 2, &mut d4, 1, 4, 0..1);
+            let want_word = u32::from_le_bytes([want_y; 4]);
+            assert_eq!(d2, [want_word; 4], "pyramid 2x spot {px:#06x}");
+            assert_eq!(d4, [want_word], "pyramid 4x spot {px:#06x}");
+        }
+
+        // 2. Full randomized RGB565 LE frame: 64x36 -> 32x18 (2x) + 16x9 (4x) with padded strides.
+        let dw4 = 16usize;
+        let dh4 = 9usize;
+        let dw2 = dw4 * 2;
+        let dh2 = dh4 * 2;
+        let sw = dw4 * 4; // 64
+        let sh = dh4 * 4; // 36
+        let src_words = sw / 2;
+        let src_stride = src_words + 3;
+        let mut src = vec![0xDEAD_BEEFu32; sh * src_stride];
+        let mut src_bytes = vec![0u8; sh * src_stride * 4];
+        for y in 0..sh {
+            for wx in 0..src_words {
+                let p0 = ((y * 197 + wx * 313 + 17) & 0xFFFF) as u16;
+                let p1 = ((y * 251 + wx * 419 + 41) & 0xFFFF) as u16;
+                let w = (p0 as u32) | ((p1 as u32) << 16);
+                let idx = y * src_stride + wx;
+                src[idx] = w;
+                src_bytes[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+
+        let px_at = |x: usize, y: usize| -> u16 {
+            let w = src[y * src_stride + x / 2];
+            if (x & 1) == 0 {
+                (w & 0xFFFF) as u16
+            } else {
+                (w >> 16) as u16
+            }
+        };
+
+        // Scalar oracle for dst2 and dst4.
+        let d2_words = dw2 / 4;
+        let d2_stride = d2_words + 2;
+        let d4_words = dw4 / 4;
+        let d4_stride = d4_words + 2;
+        let mut want2 = vec![0x4141_4141u32; dh2 * d2_stride];
+        for oy in 0..dh2 {
+            for ox_w in 0..d2_words {
+                let mut pack = 0u32;
+                for k in 0..4 {
+                    let ox = ox_w * 4 + k;
+                    let mut rs = 0u32;
+                    let mut gs = 0u32;
+                    let mut bs = 0u32;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let p = px_at(ox * 2 + dx, oy * 2 + dy) as u32;
+                            rs += (p >> 11) & 0x1F;
+                            gs += (p >> 5) & 0x3F;
+                            bs += p & 0x1F;
+                        }
+                    }
+                    let yv = (rs * 633 + gs * 608 + bs * 238 + 512) >> 10;
+                    pack |= yv << (k * 8);
+                }
+                want2[oy * d2_stride + ox_w] = pack;
+            }
+        }
+
+        let mut want4 = vec![0x7373_7373u32; dh4 * d4_stride];
+        for oy4 in 0..dh4 {
+            let r0 = u32s_to_bytes(&want2[(oy4 * 2) * d2_stride..(oy4 * 2) * d2_stride + d2_words]);
+            let r1 = u32s_to_bytes(
+                &want2[(oy4 * 2 + 1) * d2_stride..(oy4 * 2 + 1) * d2_stride + d2_words],
+            );
+            for ox_w in 0..d4_words {
+                let mut pack = 0u32;
+                for k in 0..4 {
+                    let ox4 = ox_w * 4 + k;
+                    let s = r0[ox4 * 2] as u32
+                        + r0[ox4 * 2 + 1] as u32
+                        + r1[ox4 * 2] as u32
+                        + r1[ox4 * 2 + 1] as u32;
+                    pack |= ((s + 2) >> 2) << (k * 8);
+                }
+                want4[oy4 * d4_stride + ox_w] = pack;
+            }
+        }
+
+        let mut got2 = vec![0x4141_4141u32; dh2 * d2_stride];
+        let mut got4 = vec![0x7373_7373u32; dh4 * d4_stride];
+        rgb565_le_to_r8_pyramid_2x_4x_band(
+            &src,
+            src_stride,
+            &mut got2,
+            d2_stride,
+            &mut got4,
+            d4_stride,
+            dw4,
+            0..dh4,
+        );
+        assert_eq!(got2, want2, "rgb565 pyramid 2x oracle");
+        assert_eq!(got4, want4, "rgb565 pyramid 4x oracle");
+
+        // Tight last-row buffers on both outputs.
+        let tight2_len = (dh2 - 1) * d2_stride + d2_words;
+        let tight4_len = (dh4 - 1) * d4_stride + d4_words;
+        let mut t2 = vec![0x4141_4141u32; tight2_len];
+        let mut t4 = vec![0x7373_7373u32; tight4_len];
+        rgb565_le_to_r8_pyramid_2x_4x_band(
+            &src,
+            src_stride,
+            &mut t2,
+            d2_stride,
+            &mut t4,
+            d4_stride,
+            dw4,
+            0..dh4,
+        );
+        assert_eq!(t2, want2[..tight2_len], "tight rgb565 dst2");
+        assert_eq!(t4, want4[..tight4_len], "tight rgb565 dst4");
+
+        // 3-way uneven band split parity.
+        let mut sp2 = vec![0x4141_4141u32; dh2 * d2_stride];
+        let mut sp4 = vec![0x7373_7373u32; dh4 * d4_stride];
+        let (a0, a_rest) = sp2.split_at_mut(4 * d2_stride);
+        let (a1, a2) = a_rest.split_at_mut(6 * d2_stride);
+        let (b0, b_rest) = sp4.split_at_mut(2 * d4_stride);
+        let (b1, b2) = b_rest.split_at_mut(3 * d4_stride);
+        rgb565_le_to_r8_pyramid_2x_4x_band(
+            &src,
+            src_stride,
+            a0,
+            d2_stride,
+            b0,
+            d4_stride,
+            dw4,
+            0..2,
+        );
+        rgb565_le_to_r8_pyramid_2x_4x_band(
+            &src,
+            src_stride,
+            a1,
+            d2_stride,
+            b1,
+            d4_stride,
+            dw4,
+            2..5,
+        );
+        rgb565_le_to_r8_pyramid_2x_4x_band(
+            &src,
+            src_stride,
+            a2,
+            d2_stride,
+            b2,
+            d4_stride,
+            dw4,
+            5..dh4,
+        );
+        assert_eq!(sp2, want2, "rgb565 pyramid 2x split");
+        assert_eq!(sp4, want4, "rgb565 pyramid 4x split");
+
+        // 3. rgb565_le_to_r8_roi_band: bit-exact with mcu::rgb565_le_to_r8_band across even & odd
+        //    roi_x, right edge, tight last-row buffers, and 3-way splits.
+        let mut full_r8 = vec![0u8; sh * sw];
+        crate::mcu::rgb565_le_to_r8_band(&src_bytes, src_stride * 4, &mut full_r8, sw, sw, 0..sh);
+
+        for &(rx, ry, rw, rh) in &[
+            (0usize, 0usize, 64usize, 36usize),
+            (4, 6, 24, 15),
+            (1, 0, 20, 12),
+            (13, 7, 32, 19),
+            (59, 28, 4, 8),
+            (60, 28, 4, 8),
+        ] {
+            let rw_u32 = rw / 4;
+            let r_stride = rw_u32 + 2;
+            let mut got = vec![0x9A9A_9A9Au32; rh * r_stride];
+            rgb565_le_to_r8_roi_band(
+                &src,
+                src_stride,
+                sw,
+                sh,
+                rx,
+                ry,
+                rw,
+                rh,
+                &mut got,
+                r_stride,
+                0..rh,
+            );
+            for oy in 0..rh {
+                let row_got = u32s_to_bytes(&got[oy * r_stride..oy * r_stride + rw_u32]);
+                let row_want = &full_r8[(ry + oy) * sw + rx..(ry + oy) * sw + rx + rw];
+                assert_eq!(
+                    &row_got[..],
+                    row_want,
+                    "rgb565 roi ({rx},{ry},{rw},{rh}) y={oy}"
+                );
+            }
+
+            // 3-way uneven split parity.
+            let s1 = rh / 3;
+            let s2 = (rh * 2) / 3;
+            let mut sp = vec![0x9A9A_9A9Au32; rh * r_stride];
+            let (c0, rest) = sp.split_at_mut(s1 * r_stride);
+            let (c1, c2) = rest.split_at_mut((s2 - s1) * r_stride);
+            rgb565_le_to_r8_roi_band(
+                &src,
+                src_stride,
+                sw,
+                sh,
+                rx,
+                ry,
+                rw,
+                rh,
+                c0,
+                r_stride,
+                0..s1,
+            );
+            rgb565_le_to_r8_roi_band(
+                &src,
+                src_stride,
+                sw,
+                sh,
+                rx,
+                ry,
+                rw,
+                rh,
+                c1,
+                r_stride,
+                s1..s2,
+            );
+            rgb565_le_to_r8_roi_band(
+                &src,
+                src_stride,
+                sw,
+                sh,
+                rx,
+                ry,
+                rw,
+                rh,
+                c2,
+                r_stride,
+                s2..rh,
+            );
+            assert_eq!(sp, got, "rgb565 roi split ({rx},{ry},{rw},{rh})");
+        }
+
+        // Invalid inputs are safe no-ops.
+        let mut guard = [0xCAFE_1234u32; 8];
+        rgb565_le_to_r8_roi_band(&src, src_stride, sw, sh, 62, 0, 4, 4, &mut guard, 1, 0..4);
+        rgb565_le_to_r8_roi_band(&src, src_stride, sw, sh, 0, 0, 6, 4, &mut guard, 2, 0..4);
+        rgb565_le_to_r8_pyramid_2x_4x_band(
+            &src,
+            src_stride,
+            &mut guard,
+            2,
+            &mut [0u32; 4],
+            1,
+            6,
+            0..1,
+        );
+        assert_eq!(guard, [0xCAFE_1234u32; 8]);
     }
 }
