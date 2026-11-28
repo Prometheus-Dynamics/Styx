@@ -4621,6 +4621,45 @@ const BTC4_NIBBLE_MASK: [u32; 16] = [
 /// branchless 32-bit SWAR `BTC4 -> RGB565` LE decoding (16 B `.rodata`).
 const BTC4_PAIR_MASK_U32: [u32; 4] = [0x0000_0000, 0x0000_FFFF, 0xFFFF_0000, 0xFFFF_FFFF];
 
+const fn build_btc4_nibble_masks() -> [[u32; 4]; 16] {
+    let mut lut = [[0u32; 4]; 16];
+    let mut n = 0usize;
+    while n < 16 {
+        lut[n] = [
+            BTC4_NIBBLE_MASK[n],
+            BTC4_PAIR_MASK_U32[n & 3],
+            BTC4_PAIR_MASK_U32[n >> 2],
+            0,
+        ];
+        n += 1;
+    }
+    lut
+}
+
+/// Fused 4-bit row-nibble mask table (`[r8_mask, rgb565_pair0_mask, rgb565_pair1_mask, 0]`,
+/// 256 B `.rodata`) so `BTC4 -> RGB565` and fused `BTC4 -> R8 + RGB565` decoders compute only
+/// `4` table addresses per `4×4` block instead of `8` or `12`.
+const BTC4_NIBBLE_MASKS: [[u32; 4]; 16] = build_btc4_nibble_masks();
+
+const fn build_gray6_rgb565_pair_lut<const BIG_ENDIAN: bool>() -> [u32; 64] {
+    let mut lut = [0u32; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        let px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>((i as u32) << 2);
+        lut[i] = px | (px << 16);
+        i += 1;
+    }
+    lut
+}
+
+/// Pre-replicated grayscale `RGB565-LE` pixel pairs (`px | (px << 16)`) indexed by the top 6 bits
+/// (`g >> 2`) of an 8-bit luma value (256 B `.rodata`; bits `1..0` do not affect `RGB565`).
+const GRAY6_TO_RGB565_LE_PAIR: [u32; 64] = build_gray6_rgb565_pair_lut::<false>();
+
+/// Pre-replicated wire big-endian grayscale `RGB565-BE` pixel pairs (`px | (px << 16)`) indexed by
+/// the top 6 bits (`g >> 2`) of an 8-bit luma value (256 B `.rodata`).
+const GRAY6_TO_RGB565_BE_PAIR: [u32; 64] = build_gray6_rgb565_pair_lut::<true>();
+
 /// 32-bit SWAR pair-row accumulator: compares two pre-unpacked `[p0, 0, p1, 0]` and `[p2, 0, p3, 0]`
 /// `0x00FF_00FF` pixel pairs against `mean` via `bias2 = 0x0100_0100 - (mean | (mean << 16))` (zero
 /// cross-lane borrow), accumulates `sum_hi_lanes` and `cnt_hi_lanes`, and returns the 4-bit row
@@ -23057,6 +23096,27 @@ pub fn uyvy_to_rgb565_le_4x_band(
     out_rows * dst_row_words
 }
 
+#[inline(always)]
+fn split_four_rows_mut(
+    rem: &mut [u32],
+    stride: usize,
+    row_words: usize,
+) -> Option<([&mut [u32]; 4], &mut [u32])> {
+    let (r0_all, rest) = rem.split_at_mut_checked(stride)?;
+    let (r1_all, rest) = rest.split_at_mut_checked(stride)?;
+    let (r2_all, rest) = rest.split_at_mut_checked(stride)?;
+    let (r3_all, next_rem) = if rest.len() >= stride {
+        rest.split_at_mut_checked(stride)?
+    } else {
+        (rest, &mut [][..])
+    };
+    let r0 = r0_all.get_mut(..row_words)?;
+    let r1 = r1_all.get_mut(..row_words)?;
+    let r2 = r2_all.get_mut(..row_words)?;
+    let r3 = r3_all.get_mut(..row_words)?;
+    Some(([r0, r1, r2, r3], next_rem))
+}
+
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready `BTC4 -> R8` block-grid
 /// decoder (e.g. `256×144` = `64×36` blocks, `320×240` = `80×60` blocks), returning the number of
 /// `4×4` blocks decoded (`0` on invalid dimensions or truncated buffers).
@@ -23095,25 +23155,23 @@ pub fn btc4_to_r8_u32_band(
         return 0;
     }
 
-    let start_by = dst_block_y_range.start;
-    for by in dst_block_y_range {
-        let blk_row = &src_u32[by * block_cols..(by + 1) * block_cols];
-        let local_y0 = (by - start_by) << 2;
-        let Some((d0_all, rest)) =
-            dst_u32[local_y0 * dst_stride_u32..].split_at_mut_checked(dst_stride_u32)
+    let src_start = dst_block_y_range.start.wrapping_mul(block_cols);
+    let Some(mut src_rem) = src_u32.get(src_start..req_src) else {
+        return 0;
+    };
+    let mut dst_rem = dst_u32;
+
+    for _ in 0..out_block_rows {
+        let Some((blk_row, next_src)) = src_rem.split_at_checked(block_cols) else {
+            break;
+        };
+        src_rem = next_src;
+        let Some(([d0, d1, d2, d3], next_dst)) =
+            split_four_rows_mut(dst_rem, dst_stride_u32, block_cols)
         else {
             break;
         };
-        let Some((d1_all, rest)) = rest.split_at_mut_checked(dst_stride_u32) else {
-            break;
-        };
-        let Some((d2_all, d3_all)) = rest.split_at_mut_checked(dst_stride_u32) else {
-            break;
-        };
-        let d0 = &mut d0_all[..block_cols];
-        let d1 = &mut d1_all[..block_cols];
-        let d2 = &mut d2_all[..block_cols];
-        let d3 = &mut d3_all[..block_cols];
+        dst_rem = next_dst;
 
         for ((((&blk, o0), o1), o2), o3) in blk_row.iter().zip(d0).zip(d1).zip(d2).zip(d3) {
             let lo = blk & 0xFF;
@@ -23128,7 +23186,7 @@ pub fn btc4_to_r8_u32_band(
         }
     }
 
-    out_block_rows * block_cols
+    out_block_rows.wrapping_mul(block_cols)
 }
 
 #[inline(always)]
@@ -23165,53 +23223,58 @@ fn btc4_to_rgb565_u32_band_impl<const BIG_ENDIAN: bool>(
         return 0;
     }
 
-    let start_by = dst_block_y_range.start;
-    for by in dst_block_y_range {
-        let blk_row = &src_u32[by * block_cols..(by + 1) * block_cols];
-        let local_y0 = (by - start_by) << 2;
-        let Some((d0_all, rest)) =
-            dst_u32[local_y0 * dst_stride_u32..].split_at_mut_checked(dst_stride_u32)
+    let gray_lut = if BIG_ENDIAN {
+        &GRAY6_TO_RGB565_BE_PAIR
+    } else {
+        &GRAY6_TO_RGB565_LE_PAIR
+    };
+    let src_start = dst_block_y_range.start.wrapping_mul(block_cols);
+    let Some(mut src_rem) = src_u32.get(src_start..req_src) else {
+        return 0;
+    };
+    let mut dst_rem = dst_u32;
+
+    for _ in 0..out_block_rows {
+        let Some((blk_row, next_src)) = src_rem.split_at_checked(block_cols) else {
+            break;
+        };
+        src_rem = next_src;
+        let Some(([d0, d1, d2, d3], next_dst)) =
+            split_four_rows_mut(dst_rem, dst_stride_u32, dst_row_words)
         else {
             break;
         };
-        let Some((d1_all, rest)) = rest.split_at_mut_checked(dst_stride_u32) else {
-            break;
-        };
-        let Some((d2_all, d3_all)) = rest.split_at_mut_checked(dst_stride_u32) else {
-            break;
-        };
-        let (q0, _) = d0_all[..dst_row_words].as_chunks_mut::<2>();
-        let (q1, _) = d1_all[..dst_row_words].as_chunks_mut::<2>();
-        let (q2, _) = d2_all[..dst_row_words].as_chunks_mut::<2>();
-        let (q3, _) = d3_all[..dst_row_words].as_chunks_mut::<2>();
+        dst_rem = next_dst;
+        let (q0, _) = d0.as_chunks_mut::<2>();
+        let (q1, _) = d1.as_chunks_mut::<2>();
+        let (q2, _) = d2.as_chunks_mut::<2>();
+        let (q3, _) = d3.as_chunks_mut::<2>();
 
         for ((((&blk, o0), o1), o2), o3) in blk_row.iter().zip(q0).zip(q1).zip(q2).zip(q3) {
-            let lo_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>(blk & 0xFF);
-            let hi_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>((blk >> 8) & 0xFF);
+            let lo2 = gray_lut[((blk >> 2) & 0x3F) as usize];
+            let hi2 = gray_lut[((blk >> 10) & 0x3F) as usize];
+            let xor2 = lo2 ^ hi2;
             let mask = (blk >> 16) as usize;
-            let lo2 = lo_px | (lo_px << 16);
-            let diff = lo_px ^ hi_px;
-            let xor2 = diff | (diff << 16);
 
-            let n0 = mask & 0xF;
-            o0[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n0 & 3]);
-            o0[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n0 >> 2]);
+            let m0 = BTC4_NIBBLE_MASKS[mask & 0xF];
+            o0[0] = lo2 ^ (xor2 & m0[1]);
+            o0[1] = lo2 ^ (xor2 & m0[2]);
 
-            let n1 = (mask >> 4) & 0xF;
-            o1[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n1 & 3]);
-            o1[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n1 >> 2]);
+            let m1 = BTC4_NIBBLE_MASKS[(mask >> 4) & 0xF];
+            o1[0] = lo2 ^ (xor2 & m1[1]);
+            o1[1] = lo2 ^ (xor2 & m1[2]);
 
-            let n2 = (mask >> 8) & 0xF;
-            o2[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n2 & 3]);
-            o2[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n2 >> 2]);
+            let m2 = BTC4_NIBBLE_MASKS[(mask >> 8) & 0xF];
+            o2[0] = lo2 ^ (xor2 & m2[1]);
+            o2[1] = lo2 ^ (xor2 & m2[2]);
 
-            let n3 = (mask >> 12) & 0xF;
-            o3[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n3 & 3]);
-            o3[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n3 >> 2]);
+            let m3 = BTC4_NIBBLE_MASKS[(mask >> 12) & 0xF];
+            o3[0] = lo2 ^ (xor2 & m3[1]);
+            o3[1] = lo2 ^ (xor2 & m3[2]);
         }
     }
 
-    out_block_rows * block_cols
+    out_block_rows.wrapping_mul(block_cols)
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready `BTC4 -> RGB565-LE`
@@ -23221,9 +23284,10 @@ fn btc4_to_rgb565_u32_band_impl<const BIG_ENDIAN: bool>(
 /// Decodes tightly packed little-endian BTC4 blocks (`block_cols` words per block row) directly to
 /// packed little-endian grayscale `RGB565` pairs (`2` pixels per `u32` `sw`, `2 * block_cols`
 /// words per pixel row) in `dst_u32` starting at band-local pixel row `0` with stride
-/// `dst_stride_u32 >= 2 * block_cols`. Precomputes the grayscale RGB565 `(lo, hi)` pair once per
-/// block and uses branchless SWAR pair selection (`BTC4_PAIR_MASK_U32`) with zero inner-loop
-/// bounds checks (zero heap, zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+/// `dst_stride_u32 >= 2 * block_cols`. Looks up pre-replicated grayscale `RGB565` endpoint pairs
+/// (`GRAY6_TO_RGB565_LE_PAIR`) once per block and uses branchless SWAR row-nibble selection
+/// (`BTC4_NIBBLE_MASKS`) with zero inner-loop bounds checks and zero panics (zero heap, zero
+/// floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
 pub fn btc4_to_rgb565_le_u32_band(
     src_u32: &[u32],
     block_cols: usize,
@@ -23245,10 +23309,11 @@ pub fn btc4_to_rgb565_le_u32_band(
 /// `80×60` blocks), returning the number of `4×4` blocks decoded (`0` on invalid dimensions or
 /// truncated buffers).
 ///
-/// Big-endian display companion to [`btc4_to_rgb565_le_u32_band`]: byte-swaps each grayscale
-/// `RGB565` endpoint once per block before branchless SWAR pair selection, writing `2` wire-order
-/// pixels per aligned `u32` `sw` with zero inner-loop bounds checks (zero heap, zero floats, zero
-/// division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+/// Big-endian display companion to [`btc4_to_rgb565_le_u32_band`]: looks up pre-replicated
+/// wire big-endian grayscale `RGB565` endpoint pairs (`GRAY6_TO_RGB565_BE_PAIR`) once per block
+/// before branchless SWAR row-nibble selection (`BTC4_NIBBLE_MASKS`), writing `2` wire-order
+/// pixels per aligned `u32` `sw` with zero inner-loop bounds checks and zero panics (zero heap,
+/// zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
 pub fn btc4_to_rgb565_be_u32_band(
     src_u32: &[u32],
     block_cols: usize,
@@ -23308,42 +23373,41 @@ fn btc4_to_r8_and_rgb565_u32_band_impl<const BIG_ENDIAN: bool>(
         return 0;
     }
 
-    let start_by = dst_block_y_range.start;
-    for by in dst_block_y_range {
-        let blk_row = &src_u32[by * block_cols..(by + 1) * block_cols];
-        let local_y0 = (by - start_by) << 2;
+    let gray_lut = if BIG_ENDIAN {
+        &GRAY6_TO_RGB565_BE_PAIR
+    } else {
+        &GRAY6_TO_RGB565_LE_PAIR
+    };
+    let src_start = dst_block_y_range.start.wrapping_mul(block_cols);
+    let Some(mut src_rem) = src_u32.get(src_start..req_src) else {
+        return 0;
+    };
+    let mut r8_rem = dst_r8_u32;
+    let mut rgb_rem = dst_rgb565_u32;
 
-        let Some((r0_all, r_rest)) =
-            dst_r8_u32[local_y0 * dst_r8_stride_u32..].split_at_mut_checked(dst_r8_stride_u32)
+    for _ in 0..out_block_rows {
+        let Some((blk_row, next_src)) = src_rem.split_at_checked(block_cols) else {
+            break;
+        };
+        src_rem = next_src;
+
+        let Some(([r0, r1, r2, r3], next_r8)) =
+            split_four_rows_mut(r8_rem, dst_r8_stride_u32, block_cols)
         else {
             break;
         };
-        let Some((r1_all, r_rest)) = r_rest.split_at_mut_checked(dst_r8_stride_u32) else {
-            break;
-        };
-        let Some((r2_all, r3_all)) = r_rest.split_at_mut_checked(dst_r8_stride_u32) else {
-            break;
-        };
-        let r0 = &mut r0_all[..block_cols];
-        let r1 = &mut r1_all[..block_cols];
-        let r2 = &mut r2_all[..block_cols];
-        let r3 = &mut r3_all[..block_cols];
+        r8_rem = next_r8;
 
-        let Some((p0_all, p_rest)) = dst_rgb565_u32[local_y0 * dst_rgb565_stride_u32..]
-            .split_at_mut_checked(dst_rgb565_stride_u32)
+        let Some(([p0, p1, p2, p3], next_rgb)) =
+            split_four_rows_mut(rgb_rem, dst_rgb565_stride_u32, rgb_row_words)
         else {
             break;
         };
-        let Some((p1_all, p_rest)) = p_rest.split_at_mut_checked(dst_rgb565_stride_u32) else {
-            break;
-        };
-        let Some((p2_all, p3_all)) = p_rest.split_at_mut_checked(dst_rgb565_stride_u32) else {
-            break;
-        };
-        let (q0, _) = p0_all[..rgb_row_words].as_chunks_mut::<2>();
-        let (q1, _) = p1_all[..rgb_row_words].as_chunks_mut::<2>();
-        let (q2, _) = p2_all[..rgb_row_words].as_chunks_mut::<2>();
-        let (q3, _) = p3_all[..rgb_row_words].as_chunks_mut::<2>();
+        rgb_rem = next_rgb;
+        let (q0, _) = p0.as_chunks_mut::<2>();
+        let (q1, _) = p1.as_chunks_mut::<2>();
+        let (q2, _) = p2.as_chunks_mut::<2>();
+        let (q3, _) = p3.as_chunks_mut::<2>();
 
         let r_iter = r0.iter_mut().zip(r1).zip(r2).zip(r3);
         let q_iter = q0.iter_mut().zip(q1).zip(q2).zip(q3);
@@ -23356,36 +23420,33 @@ fn btc4_to_r8_and_rgb565_u32_band_impl<const BIG_ENDIAN: bool>(
 
             let lo4 = lo.wrapping_mul(0x0101_0101);
             let xor4 = (lo ^ hi).wrapping_mul(0x0101_0101);
+            let lo2 = gray_lut[((blk >> 2) & 0x3F) as usize];
+            let hi2 = gray_lut[((blk >> 10) & 0x3F) as usize];
+            let xor2 = lo2 ^ hi2;
 
-            let lo_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>(lo);
-            let hi_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>(hi);
-            let lo2 = lo_px | (lo_px << 16);
-            let diff = lo_px ^ hi_px;
-            let xor2 = diff | (diff << 16);
+            let m0 = BTC4_NIBBLE_MASKS[mask & 0xF];
+            *ro0 = lo4 ^ (xor4 & m0[0]);
+            qo0[0] = lo2 ^ (xor2 & m0[1]);
+            qo0[1] = lo2 ^ (xor2 & m0[2]);
 
-            let n0 = mask & 0xF;
-            *ro0 = lo4 ^ (xor4 & BTC4_NIBBLE_MASK[n0]);
-            qo0[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n0 & 3]);
-            qo0[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n0 >> 2]);
+            let m1 = BTC4_NIBBLE_MASKS[(mask >> 4) & 0xF];
+            *ro1 = lo4 ^ (xor4 & m1[0]);
+            qo1[0] = lo2 ^ (xor2 & m1[1]);
+            qo1[1] = lo2 ^ (xor2 & m1[2]);
 
-            let n1 = (mask >> 4) & 0xF;
-            *ro1 = lo4 ^ (xor4 & BTC4_NIBBLE_MASK[n1]);
-            qo1[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n1 & 3]);
-            qo1[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n1 >> 2]);
+            let m2 = BTC4_NIBBLE_MASKS[(mask >> 8) & 0xF];
+            *ro2 = lo4 ^ (xor4 & m2[0]);
+            qo2[0] = lo2 ^ (xor2 & m2[1]);
+            qo2[1] = lo2 ^ (xor2 & m2[2]);
 
-            let n2 = (mask >> 8) & 0xF;
-            *ro2 = lo4 ^ (xor4 & BTC4_NIBBLE_MASK[n2]);
-            qo2[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n2 & 3]);
-            qo2[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n2 >> 2]);
-
-            let n3 = (mask >> 12) & 0xF;
-            *ro3 = lo4 ^ (xor4 & BTC4_NIBBLE_MASK[n3]);
-            qo3[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n3 & 3]);
-            qo3[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n3 >> 2]);
+            let m3 = BTC4_NIBBLE_MASKS[(mask >> 12) & 0xF];
+            *ro3 = lo4 ^ (xor4 & m3[0]);
+            qo3[0] = lo2 ^ (xor2 & m3[1]);
+            qo3[1] = lo2 ^ (xor2 & m3[2]);
         }
     }
 
-    out_block_rows * block_cols
+    out_block_rows.wrapping_mul(block_cols)
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready fused single-pass
