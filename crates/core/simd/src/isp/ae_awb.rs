@@ -19138,6 +19138,463 @@ pub fn rgb565_fill_rounded_rect_u32(
     written
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 5-bit alpha (`alpha5 / 32`) translucent
+/// rounded-corner `RGB565` (little-endian `u16` lanes) rectangle (HUD glass pill/card overlay),
+/// returning the exact number of distinct on-screen pixels blended (strictly zero row or pixel
+/// double-blending).
+///
+/// Uses the exact same unclipped radius clamping (`((rect_w - 1) >> 1)` and `((rect_h - 1) >> 1)`)
+/// and strictly disjoint middle band + midpoint corner cap spans as
+/// [`rgb565_fill_rounded_rect_u32`], emitting 4x-unrolled SWAR `0x07E0_F81F` alpha5 horizontal
+/// spans (`tint_clipped_hspan_i64_u32_sh0`). Fast-paths `alpha5 == 0` as an immediate no-op
+/// returning `0` without touching `dst_u32`, and `alpha5 >= 32` via
+/// [`rgb565_fill_rounded_rect_u32`]. Returns `0` without writing on empty, out-of-bounds, or
+/// truncated buffers (zero floats, zero div, zero 64-bit helpers, zero `core::fmt`, zero
+/// `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_tint_rounded_rect_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    color: u16,
+    alpha5: u8,
+) -> usize {
+    if alpha5 == 0 {
+        return 0;
+    }
+    if alpha5 >= 32 {
+        return rgb565_fill_rounded_rect_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            y,
+            rect_w,
+            rect_h,
+            radius,
+            color,
+        );
+    }
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let max_rw = (rect_w - 1) >> 1;
+    let max_rh = (rect_h - 1) >> 1;
+    let r_lim = if max_rw < max_rh { max_rw } else { max_rh };
+    let r = if radius < r_lim { radius } else { r_lim };
+    if r == 0 {
+        return rgb565_tint_rect_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            y,
+            rect_w,
+            rect_h,
+            color,
+            alpha5,
+        );
+    }
+
+    let al = alpha5 as u32;
+    let inv_a = 32 - al;
+    let c32 = color as u32;
+    let src_grb_a_round = (((c32 | (c32 << 16)) & RGB565_GRB_MASK) * al) + RGB565_A5_ROUND;
+
+    let mut written = 0usize;
+
+    // 1. Middle full-width band: rows `[y + r ..= y + rect_h - 1 - r]`.
+    let mid_h = rect_h - (r << 1);
+    if let Some(mid_y) = y.checked_add(r).filter(|&v| v < dst_height) {
+        written += rgb565_tint_rect_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            mid_y,
+            rect_w,
+            mid_h,
+            color,
+            alpha5,
+        );
+    }
+
+    // 2. Disjoint top (`yt_c - k`) and bottom (`yb_c + k`) midpoint corner caps (`k in 1..=r`).
+    let r64 = r as i64;
+    let xl_c = (x as i64) + r64;
+    let xr_c = (x as i64) + ((rect_w - 1 - r) as i64);
+    let yt_c = (y as i64) + r64;
+    let yb_c = (y as i64) + ((rect_h - 1 - r) as i64);
+
+    let mut mx = r64;
+    let mut my = 0i64;
+    let mut d = 1i64 - r64;
+
+    while mx >= my {
+        if my > 0 {
+            written += tint_clipped_hspan_i64_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                xl_c - mx,
+                xr_c + mx,
+                yt_c - my,
+                src_grb_a_round,
+                inv_a,
+            );
+            written += tint_clipped_hspan_i64_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                xl_c - mx,
+                xr_c + mx,
+                yb_c + my,
+                src_grb_a_round,
+                inv_a,
+            );
+        }
+
+        if d < 0 {
+            my += 1;
+            d += (my << 1) + 1;
+        } else {
+            if mx > my {
+                written += tint_clipped_hspan_i64_u32_sh0(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    xl_c - my,
+                    xr_c + my,
+                    yt_c - mx,
+                    src_grb_a_round,
+                    inv_a,
+                );
+                written += tint_clipped_hspan_i64_u32_sh0(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    xl_c - my,
+                    xr_c + my,
+                    yb_c + mx,
+                    src_grb_a_round,
+                    inv_a,
+                );
+            }
+            my += 1;
+            mx -= 1;
+            d += ((my - mx) << 1) + 1;
+        }
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) crisp 1-pixel rounded-corner `RGB565`
+/// rectangle outline, returning the exact number of distinct on-screen pixels written (strictly
+/// zero corner or edge double-writes).
+///
+/// Partitions the perimeter into 4 straight tangent spans (`[xl_c ..= xr_c]` on top/bottom rows
+/// and `[yt_c ..= yb_c]` on left/right columns, owning all 8 cardinal tangent endpoints) plus 4
+/// strictly interior midpoint quarter-arcs (`my > 0`), matching the exact outer perimeter of
+/// [`rgb565_fill_rounded_rect_u32`] and matching [`rgb565_draw_circle_u32`] bit-for-bit on
+/// `(2*r + 1) × (2*r + 1)` squares. Cleanly clips off-screen edges and arcs to `(dst_width_px,
+/// dst_height)` and returns `0` without writing on empty, out-of-bounds, or truncated buffers
+/// (zero floats, zero div, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_rounded_rect_outline_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let max_rw = (rect_w - 1) >> 1;
+    let max_rh = (rect_h - 1) >> 1;
+    let r_lim = if max_rw < max_rh { max_rw } else { max_rh };
+    let r = if radius < r_lim { radius } else { r_lim };
+    if r == 0 {
+        return rgb565_draw_rect_outline_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            y,
+            rect_w,
+            rect_h,
+            1,
+            color,
+        );
+    }
+
+    let w_lim = (dst_width_px as i64) - 1;
+    let h_lim = (dst_height as i64) - 1;
+    let r64 = r as i64;
+    let x_l = x as i64;
+    let x_r = (x as i64) + ((rect_w - 1) as i64);
+    let y_t = y as i64;
+    let y_b = (y as i64) + ((rect_h - 1) as i64);
+    let xl_c = x_l + r64;
+    let xr_c = x_r - r64;
+    let yt_c = y_t + r64;
+    let yb_c = y_b - r64;
+
+    let mut written = 0usize;
+
+    // 1. Top and bottom straight horizontal spans `[xl_c ..= xr_c]` (include cardinal tangents).
+    written += fill_clipped_hspan_i64_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        xl_c,
+        xr_c,
+        y_t,
+        color,
+    );
+    written += fill_clipped_hspan_i64_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        xl_c,
+        xr_c,
+        y_b,
+        color,
+    );
+
+    // 2. Left and right straight vertical spans `[yt_c ..= yb_c]` (include cardinal tangents).
+    let c32 = color as u32;
+    let v_lo = if yt_c < 0 { 0 } else { yt_c };
+    let v_hi = if yb_c > h_lim { h_lim } else { yb_c };
+    if v_lo <= v_hi {
+        let count = (v_hi - v_lo + 1) as usize;
+        if x_l <= w_lim {
+            let mut px = (v_lo as usize) * dst_stride_px + (x_l as usize);
+            let mut k = 0usize;
+            while k < count {
+                set_rgb565_edge_px_u32(dst_u32, px, c32);
+                px += dst_stride_px;
+                k += 1;
+            }
+            written += count;
+        }
+        if x_r <= w_lim {
+            let mut px = (v_lo as usize) * dst_stride_px + (x_r as usize);
+            let mut k = 0usize;
+            while k < count {
+                set_rgb565_edge_px_u32(dst_u32, px, c32);
+                px += dst_stride_px;
+                k += 1;
+            }
+            written += count;
+        }
+    }
+
+    // 3. Strictly interior midpoint quarter-arcs (`my > 0`; `my == 0` tangents already drawn).
+    let mut mx = r64;
+    let mut my = 0i64;
+    let mut d = 1i64 - r64;
+
+    while mx >= my {
+        if my > 0 {
+            if mx == my {
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xl_c - mx,
+                    yt_c - mx,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xr_c + mx,
+                    yt_c - mx,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xl_c - mx,
+                    yb_c + mx,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xr_c + mx,
+                    yb_c + mx,
+                    c32,
+                );
+            } else {
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xl_c - mx,
+                    yt_c - my,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xl_c - my,
+                    yt_c - mx,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xr_c + mx,
+                    yt_c - my,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xr_c + my,
+                    yt_c - mx,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xl_c - mx,
+                    yb_c + my,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xl_c - my,
+                    yb_c + mx,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xr_c + mx,
+                    yb_c + my,
+                    c32,
+                );
+                written += plot_clipped_i64_u32(
+                    dst_u32,
+                    dst_stride_px,
+                    w_lim,
+                    h_lim,
+                    xr_c + my,
+                    yb_c + mx,
+                    c32,
+                );
+            }
+        }
+
+        my += 1;
+        if d < 0 {
+            d += (my << 1) + 1;
+        } else {
+            mx -= 1;
+            d += ((my - mx) << 1) + 1;
+        }
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34052,6 +34509,308 @@ mod tests {
                 top_c,
                 8,
             ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_tint_rounded_rect_and_outline_u32_match_oracles_all_alpha5_and_invariants() {
+        let get_px = |buf: &[u32], idx: usize| -> u16 {
+            let w = buf[idx >> 1];
+            if (idx & 1) == 0 {
+                (w & 0xFFFF) as u16
+            } else {
+                (w >> 16) as u16
+            }
+        };
+        let set_px = |buf: &mut [u32], idx: usize, val: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (val as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((val as u32) << 16);
+            }
+        };
+        let blend_scalar = |src: u16, dst: u16, alpha5: u8| -> u16 {
+            let a = if alpha5 >= 32 { 32u32 } else { alpha5 as u32 };
+            let inv = 32 - a;
+            let sr = ((src >> 11) & 0x1F) as u32;
+            let sg = ((src >> 5) & 0x3F) as u32;
+            let sb = (src & 0x1F) as u32;
+            let dr = ((dst >> 11) & 0x1F) as u32;
+            let dg = ((dst >> 5) & 0x3F) as u32;
+            let db = (dst & 0x1F) as u32;
+            let rr = (sr * a + dr * inv + 16) >> 5;
+            let rg = (sg * a + dg * inv + 16) >> 5;
+            let rb = (sb * a + db * inv + 16) >> 5;
+            ((rr << 11) | (rg << 5) | rb) as u16
+        };
+
+        let midpoint_row_half_widths = |r: usize| -> Vec<usize> {
+            let mut hw = vec![0usize; r + 1];
+            if r == 0 {
+                return hw;
+            }
+            let mut x = r as i32;
+            let mut y = 0i32;
+            let mut d = 1 - (r as i32);
+            while x >= y {
+                if (x as usize) > hw[y as usize] {
+                    hw[y as usize] = x as usize;
+                }
+                if (y as usize) > hw[x as usize] {
+                    hw[x as usize] = y as usize;
+                }
+                y += 1;
+                if d < 0 {
+                    d += 2 * y + 1;
+                } else {
+                    x -= 1;
+                    d += 2 * (y - x) + 1;
+                }
+            }
+            hw
+        };
+
+        let mut seed = 0x58B8_CAFEu32;
+        let mut next_u16 = || -> u16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as u16
+        };
+
+        let tint_c: u16 = 0x07E0;
+        let border_c: u16 = 0xFFE0;
+        let bg_px: u16 = 0x1082;
+        let bg_word = (bg_px as u32) | ((bg_px as u32) << 16);
+
+        for &(dw, dh, stride) in &[(48usize, 36usize, 48usize), (47, 35, 49)] {
+            let words = (stride * dh).div_ceil(2) + 2;
+            let mut patterned = vec![0u32; words];
+            for slot in &mut patterned {
+                *slot = (next_u16() as u32) | ((next_u16() as u32) << 16);
+            }
+            let solid_bg = vec![bg_word; words];
+
+            let shapes: &[(usize, usize, usize, usize, usize)] = &[
+                (2, 2, 20, 14, 0),
+                (3, 3, 24, 10, 4),
+                (3, 3, 24, 10, 99),
+                (4, 2, 35, 17, 8),
+                (5, 4, 31, 19, 5),
+                (6, 6, 1, 1, 5),
+                (6, 6, 2, 2, 5),
+                (6, 6, 3, 3, 5),
+                (6, 6, 4, 4, 5),
+                (6, 6, 1, 9, 5),
+                (6, 6, 9, 1, 5),
+                (dw - 7, dh - 6, 20, 14, 5),
+                (4, dh - 2, 20, 16, 5),
+            ];
+
+            // 1. rgb565_tint_rounded_rect_u32: exact single-blend oracle over patterned bg.
+            for &(x, y, rw, rh, rad) in shapes {
+                let max_rw = (rw - 1) >> 1;
+                let max_rh = (rh - 1) >> 1;
+                let r_lim = if max_rw < max_rh { max_rw } else { max_rh };
+                let r = if rad < r_lim { rad } else { r_lim };
+                let hw = midpoint_row_half_widths(r);
+
+                for &alpha5 in &[0u8, 1, 9, 16, 25, 31, 32, 40] {
+                    let mut got = patterned.clone();
+                    let got_n = rgb565_tint_rounded_rect_u32(
+                        &mut got, stride, dw, dh, x, y, rw, rh, rad, tint_c, alpha5,
+                    );
+                    if alpha5 == 0 {
+                        assert_eq!(got_n, 0);
+                        assert_eq!(got, patterned);
+                        continue;
+                    }
+                    let mut want = patterned.clone();
+                    let mut want_n = 0usize;
+                    for dy in 0..rh {
+                        let py = y + dy;
+                        if py >= dh {
+                            break;
+                        }
+                        let inset = if dy < r {
+                            r - hw[r - dy]
+                        } else if dy > rh - 1 - r {
+                            r - hw[dy - (rh - 1 - r)]
+                        } else {
+                            0
+                        };
+                        for dx in inset..(rw - inset) {
+                            let px = x + dx;
+                            if px >= dw {
+                                break;
+                            }
+                            let idx = py * stride + px;
+                            let bg_p = get_px(&want, idx);
+                            set_px(&mut want, idx, blend_scalar(tint_c, bg_p, alpha5));
+                            want_n += 1;
+                        }
+                    }
+                    assert_eq!(
+                        got_n, want_n,
+                        "tint rounded rect count ({x},{y}) {rw}x{rh} r={rad} a={alpha5}"
+                    );
+                    assert_eq!(
+                        got, want,
+                        "tint rounded rect zero-double-blend ({x},{y}) {rw}x{rh} r={rad} a={alpha5}"
+                    );
+                }
+
+                // 2. rgb565_draw_rounded_rect_outline_u32: zero double-writes + strict boundary
+                //    subset of rgb565_fill_rounded_rect_u32!
+                let mut fill_buf = solid_bg.clone();
+                rgb565_fill_rounded_rect_u32(
+                    &mut fill_buf,
+                    stride,
+                    dw,
+                    dh,
+                    x,
+                    y,
+                    rw,
+                    rh,
+                    rad,
+                    tint_c,
+                );
+                let mut out_buf = solid_bg.clone();
+                let out_n = rgb565_draw_rounded_rect_outline_u32(
+                    &mut out_buf,
+                    stride,
+                    dw,
+                    dh,
+                    x,
+                    y,
+                    rw,
+                    rh,
+                    rad,
+                    border_c,
+                );
+
+                // Count distinct modified pixels to prove strictly zero double-writes.
+                let mut distinct_out = 0usize;
+                for py in 0..dh {
+                    for px in 0..dw {
+                        let idx = py * stride + px;
+                        if get_px(&out_buf, idx) == border_c {
+                            distinct_out += 1;
+                            // Must be a subset of the filled rounded rect!
+                            assert_eq!(
+                                get_px(&fill_buf, idx),
+                                tint_c,
+                                "outline pixel ({px},{py}) outside filled rounded rect ({x},{y}) {rw}x{rh} r={rad}"
+                            );
+                            // Must touch the exterior (or viewport edge) via 4-connectivity.
+                            let left_out =
+                                px == 0 || get_px(&fill_buf, py * stride + (px - 1)) != tint_c;
+                            let right_out =
+                                px + 1 == dw || get_px(&fill_buf, py * stride + (px + 1)) != tint_c;
+                            let up_out =
+                                py == 0 || get_px(&fill_buf, (py - 1) * stride + px) != tint_c;
+                            let down_out =
+                                py + 1 == dh || get_px(&fill_buf, (py + 1) * stride + px) != tint_c;
+                            assert!(
+                                left_out || right_out || up_out || down_out,
+                                "outline pixel ({px},{py}) not on boundary ({x},{y}) {rw}x{rh} r={rad}"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(
+                    out_n, distinct_out,
+                    "rounded outline zero-double-write ({x},{y}) {rw}x{rh} r={rad} s={stride}"
+                );
+            }
+
+            // Exhaustive alpha5 in 0..=32 on a realistic HUD card.
+            let hw6 = midpoint_row_half_widths(6);
+            for alpha5 in 0u8..=32 {
+                let mut got = patterned.clone();
+                let got_n = rgb565_tint_rounded_rect_u32(
+                    &mut got, stride, dw, dh, 5, 4, 34, 22, 6, 0x07FF, alpha5,
+                );
+                let mut want = patterned.clone();
+                let mut want_n = 0usize;
+                if alpha5 > 0 {
+                    for dy in 0..22usize {
+                        let inset = if dy < 6 {
+                            6 - hw6[6 - dy]
+                        } else if dy > 15 {
+                            6 - hw6[dy - 15]
+                        } else {
+                            0
+                        };
+                        for dx in inset..(34 - inset) {
+                            let idx = (4 + dy) * stride + (5 + dx);
+                            let bg_p = get_px(&want, idx);
+                            set_px(&mut want, idx, blend_scalar(0x07FF, bg_p, alpha5));
+                            want_n += 1;
+                        }
+                    }
+                }
+                assert_eq!(got_n, want_n, "exhaustive alpha5={alpha5}");
+                assert_eq!(got, want, "exhaustive pixels alpha5={alpha5}");
+            }
+
+            // (2*r + 1) x (2*r + 1) rounded outline matches rgb565_draw_circle_u32 bit-for-bit.
+            for r in [1usize, 2, 3, 6, 12] {
+                let side = r * 2 + 1;
+                let mut got_rr = solid_bg.clone();
+                let mut got_c = solid_bg.clone();
+                let n_rr = rgb565_draw_rounded_rect_outline_u32(
+                    &mut got_rr,
+                    stride,
+                    dw,
+                    dh,
+                    5,
+                    4,
+                    side,
+                    side,
+                    r,
+                    border_c,
+                );
+                let n_c = rgb565_draw_circle_u32(
+                    &mut got_c,
+                    stride,
+                    dw,
+                    dh,
+                    (5 + r) as i32,
+                    (4 + r) as i32,
+                    r as u32,
+                    border_c,
+                );
+                assert_eq!(n_rr, n_c, "square-to-circle outline count r={r}");
+                assert_eq!(got_rr, got_c, "square-to-circle outline pixels r={r}");
+            }
+        }
+
+        // 3. Invalid / truncated buffers return 0 and leave destination untouched.
+        let sentinel = [0x5858_DEADu32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_tint_rounded_rect_u32(&mut trunc[..2], 16, 16, 4, 0, 0, 10, 4, 2, tint_c, 16),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_rounded_rect_outline_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                4,
+                0,
+                0,
+                10,
+                4,
+                2,
+                border_c,
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_rounded_rect_outline_u32(&mut trunc, 8, 8, 2, 8, 0, 4, 2, 1, border_c),
             0
         );
         assert_eq!(trunc, sentinel);
