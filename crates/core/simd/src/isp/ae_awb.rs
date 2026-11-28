@@ -14570,6 +14570,189 @@ pub fn bitplane_boundary_3x3_band(
     }
 }
 
+/// 2x2 neighborhood voting rule for [`bitplane_downsample_2x_u32_band`].
+///
+/// Ordered monotonically: `All <= Majority3 <= Majority2 <= Any`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownsampleRule {
+    /// Output bit is `1` if at least 1 of the 4 source pixels is `1` (`>= 1/4`).
+    Any,
+    /// Output bit is `1` if at least 2 of the 4 source pixels are `1` (`>= 2/4`).
+    Majority2,
+    /// Output bit is `1` if at least 3 of the 4 source pixels are `1` (`>= 3/4`).
+    Majority3,
+    /// Output bit is `1` if all 4 of the 4 source pixels are `1` (`4/4`).
+    All,
+}
+
+#[inline(always)]
+const fn reduce_2x2_to_even_bits<const RULE: u8>(r0: u32, r1: u32) -> u32 {
+    if RULE == 0 {
+        // Any: >= 1 of 4
+        let o = r0 | r1;
+        (o | (o >> 1)) & 0x5555_5555
+    } else if RULE == 1 {
+        // Majority2: >= 2 of 4
+        let a = r0 & r1;
+        let o = r0 | r1;
+        ((a | (a >> 1)) | (o & (o >> 1))) & 0x5555_5555
+    } else if RULE == 2 {
+        // Majority3: >= 3 of 4
+        let a = r0 & r1;
+        let o = r0 | r1;
+        ((a & (o >> 1)) | ((a >> 1) & o)) & 0x5555_5555
+    } else {
+        // All: 4 of 4
+        let a = r0 & r1;
+        (a & (a >> 1)) & 0x5555_5555
+    }
+}
+
+#[inline(always)]
+const fn compact_even_bits_u16(mut x: u32) -> u32 {
+    // Classic 5-step SWAR Morton de-interleave (even bits 0,2,4..30 -> packed bits 0..16).
+    x &= 0x5555_5555;
+    x = (x | (x >> 1)) & 0x3333_3333;
+    x = (x | (x >> 2)) & 0x0F0F_0F0F;
+    x = (x | (x >> 4)) & 0x00FF_00FF;
+    (x | (x >> 8)) & 0x0000_FFFF
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn bitplane_downsample_2x_u32_impl<const RULE: u8>(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if src_w < 2 || src_h < 2 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_w = src_w >> 1;
+    let dst_h = src_h >> 1;
+    if dst_y_range.end > dst_h {
+        return;
+    }
+    let src_row_words = src_w.div_ceil(32);
+    let dst_row_words = dst_w.div_ceil(32);
+    if src_stride_u32 < src_row_words || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let Some(req_src) = (2 * dst_y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (dst_y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let full_dst_words = dst_row_words - 1;
+    let last_bit = (dst_w - 1) & 31;
+    let dst_tail_mask = u32::MAX >> (31 - last_bit);
+
+    for dy in dst_y_range {
+        let s0_off = (dy << 1) * src_stride_u32;
+        let s1_off = s0_off + src_stride_u32;
+        let r0 = &src_u32[s0_off..s0_off + src_row_words];
+        let r1 = &src_u32[s1_off..s1_off + src_row_words];
+        let drow = &mut dst_u32[dy * dst_stride_u32..dy * dst_stride_u32 + dst_row_words];
+
+        for (dx_w, dst_slot) in drow[..full_dst_words].iter_mut().enumerate() {
+            let sw = dx_w << 1;
+            let ev_lo = reduce_2x2_to_even_bits::<RULE>(r0[sw], r1[sw]);
+            let ev_hi = reduce_2x2_to_even_bits::<RULE>(r0[sw + 1], r1[sw + 1]);
+            let lo16 = compact_even_bits_u16(ev_lo);
+            let hi16 = compact_even_bits_u16(ev_hi);
+            *dst_slot = lo16 | (hi16 << 16);
+        }
+
+        let tail_sw = full_dst_words << 1;
+        let ev_lo = reduce_2x2_to_even_bits::<RULE>(r0[tail_sw], r1[tail_sw]);
+        let lo16 = compact_even_bits_u16(ev_lo);
+        let packed = if last_bit >= 16 {
+            let ev_hi = reduce_2x2_to_even_bits::<RULE>(r0[tail_sw + 1], r1[tail_sw + 1]);
+            let hi16 = compact_even_bits_u16(ev_hi);
+            lo16 | (hi16 << 16)
+        } else {
+            lo16
+        };
+        drow[full_dst_words] = packed & dst_tail_mask;
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 2x2 bitplane downsampler
+/// (`src_w x src_h` -> `(src_w / 2) x (src_h / 2)`) over destination rows `dst_y_range`.
+///
+/// Collapses pairs of source rows (`2*dy`, `2*dy + 1`) and pairs of aligned `u32` words
+/// (`2*wx`, `2*wx + 1`) into a single packed `u32` word via 5-step SWAR Morton de-interleave
+/// bit compaction (zero LUTs, zero heap, zero floats, zero `core::fmt`). Supports
+/// [`DownsampleRule::Any`] (`>= 1/4`), [`DownsampleRule::Majority2`] (`>= 2/4`),
+/// [`DownsampleRule::Majority3`] (`>= 3/4`), and [`DownsampleRule::All`] (`4/4`), with dirty-tail
+/// immunity and zero-masked unused upper output bits for arbitrary `src_w >= 2`, `src_h >= 2`.
+/// Lock-free across disjoint `dst_y_range` N-core splits; returns silently on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn bitplane_downsample_2x_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    rule: DownsampleRule,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    match rule {
+        DownsampleRule::Any => bitplane_downsample_2x_u32_impl::<0>(
+            src_u32,
+            src_stride_u32,
+            src_w,
+            src_h,
+            dst_u32,
+            dst_stride_u32,
+            dst_y_range,
+        ),
+        DownsampleRule::Majority2 => bitplane_downsample_2x_u32_impl::<1>(
+            src_u32,
+            src_stride_u32,
+            src_w,
+            src_h,
+            dst_u32,
+            dst_stride_u32,
+            dst_y_range,
+        ),
+        DownsampleRule::Majority3 => bitplane_downsample_2x_u32_impl::<2>(
+            src_u32,
+            src_stride_u32,
+            src_w,
+            src_h,
+            dst_u32,
+            dst_stride_u32,
+            dst_y_range,
+        ),
+        DownsampleRule::All => bitplane_downsample_2x_u32_impl::<3>(
+            src_u32,
+            src_stride_u32,
+            src_w,
+            src_h,
+            dst_u32,
+            dst_stride_u32,
+            dst_y_range,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26007,6 +26190,221 @@ mod tests {
             ),
             BitplaneBoundarySummary::empty()
         );
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn bitplane_downsample_2x_u32_matches_oracle_monotonicity_and_splits() {
+        let cases: &[(usize, usize, usize, usize)] = &[
+            (2, 2, 0, 0),
+            (3, 3, 1, 1),
+            (4, 5, 0, 2),
+            (31, 7, 2, 1),
+            (32, 8, 1, 0),
+            (33, 9, 0, 1),
+            (34, 10, 2, 2),
+            (62, 11, 1, 1),
+            (63, 12, 0, 2),
+            (64, 13, 1, 1),
+            (65, 14, 2, 0),
+            (66, 15, 1, 2),
+            (99, 17, 2, 1),
+            (130, 21, 1, 1),
+        ];
+
+        for &(sw, sh, s_pad, d_pad) in cases {
+            let dw = sw / 2;
+            let dh = sh / 2;
+            let s_words = sw.div_ceil(32);
+            let d_words = dw.div_ceil(32);
+            let s_stride = s_words + s_pad;
+            let d_stride = d_words + d_pad;
+            let s_tail_mask = u32::MAX >> (31 - ((sw - 1) & 31));
+            let d_tail_mask = u32::MAX >> (31 - ((dw - 1) & 31));
+
+            let mut src = vec![0xFFFF_FFFFu32; sh * s_stride];
+            let mut rng =
+                (sw as u32).wrapping_mul(2654435761) ^ (sh as u32).wrapping_mul(2246822519);
+            for y in 0..sh {
+                for wi in 0..s_words {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    // Inject dirty upper bits beyond sw on the trailing source word.
+                    src[y * s_stride + wi] = if wi + 1 == s_words {
+                        (rng & s_tail_mask) | !s_tail_mask
+                    } else {
+                        rng
+                    };
+                }
+            }
+
+            let rules = [
+                (DownsampleRule::All, 4u32),
+                (DownsampleRule::Majority3, 3u32),
+                (DownsampleRule::Majority2, 2u32),
+                (DownsampleRule::Any, 1u32),
+            ];
+
+            let sentinel = 0xDEAD_BEEFu32;
+            let mut prev_rule_out: Option<Vec<u32>> = None;
+
+            for (rule, min_votes) in rules {
+                // Scalar 2x2 block voting oracle.
+                let mut want = vec![sentinel; dh * d_stride];
+                for dy in 0..dh {
+                    for wi in 0..d_words {
+                        want[dy * d_stride + wi] = 0;
+                    }
+                    for dx in 0..dw {
+                        let b00 =
+                            (src[(2 * dy) * s_stride + ((2 * dx) >> 5)] >> ((2 * dx) & 31)) & 1;
+                        let b01 = (src[(2 * dy) * s_stride + ((2 * dx + 1) >> 5)]
+                            >> ((2 * dx + 1) & 31))
+                            & 1;
+                        let b10 =
+                            (src[(2 * dy + 1) * s_stride + ((2 * dx) >> 5)] >> ((2 * dx) & 31)) & 1;
+                        let b11 = (src[(2 * dy + 1) * s_stride + ((2 * dx + 1) >> 5)]
+                            >> ((2 * dx + 1) & 31))
+                            & 1;
+                        if b00 + b01 + b10 + b11 >= min_votes {
+                            want[dy * d_stride + (dx >> 5)] |= 1u32 << (dx & 31);
+                        }
+                    }
+                }
+
+                let mut got = vec![sentinel; dh * d_stride];
+                bitplane_downsample_2x_u32_band(
+                    &src,
+                    s_stride,
+                    sw,
+                    sh,
+                    rule,
+                    &mut got,
+                    d_stride,
+                    0..dh,
+                );
+                assert_eq!(got, want, "downsample_2x {rule:?} {sw}x{sh}");
+
+                // Unused upper output bits must be strictly zero and stride padding untouched.
+                for dy in 0..dh {
+                    assert_eq!(got[dy * d_stride + d_words - 1] & !d_tail_mask, 0);
+                    for p in d_words..d_stride {
+                        assert_eq!(got[dy * d_stride + p], sentinel);
+                    }
+                }
+
+                // Monotonicity: All <= Majority3 <= Majority2 <= Any.
+                if let Some(prev) = &prev_rule_out {
+                    for dy in 0..dh {
+                        for wi in 0..d_words {
+                            let p = prev[dy * d_stride + wi];
+                            let c = got[dy * d_stride + wi];
+                            assert_eq!(p & !c, 0, "monotonicity violated at {rule:?} {sw}x{sh}");
+                        }
+                    }
+                }
+                prev_rule_out = Some(got.clone());
+
+                // 3-way uneven split parity.
+                if dh >= 3 {
+                    let s1 = 1usize;
+                    let s2 = ((dh * 2) / 3).max(s1 + 1).min(dh);
+                    let mut split_dst = vec![sentinel; dh * d_stride];
+                    bitplane_downsample_2x_u32_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        rule,
+                        &mut split_dst,
+                        d_stride,
+                        0..s1,
+                    );
+                    assert_eq!(
+                        &split_dst[s1 * d_stride..],
+                        &vec![sentinel; (dh - s1) * d_stride][..],
+                        "downsample_2x leaked past dst_y_range"
+                    );
+                    bitplane_downsample_2x_u32_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        rule,
+                        &mut split_dst,
+                        d_stride,
+                        s1..s2,
+                    );
+                    if s2 < dh {
+                        bitplane_downsample_2x_u32_band(
+                            &src,
+                            s_stride,
+                            sw,
+                            sh,
+                            rule,
+                            &mut split_dst,
+                            d_stride,
+                            s2..dh,
+                        );
+                    }
+                    assert_eq!(
+                        split_dst, got,
+                        "downsample_2x 3-way split {rule:?} {sw}x{sh}"
+                    );
+                }
+            }
+        }
+
+        // Exhaustive 16-pattern verification of all 4 rules on single 2x2 block.
+        for pat in 0u32..16 {
+            let b00 = pat & 1;
+            let b01 = (pat >> 1) & 1;
+            let b10 = (pat >> 2) & 1;
+            let b11 = (pat >> 3) & 1;
+            let votes = b00 + b01 + b10 + b11;
+            let src = [b00 | (b01 << 1), b10 | (b11 << 1)];
+            for (rule, thr) in [
+                (DownsampleRule::Any, 1),
+                (DownsampleRule::Majority2, 2),
+                (DownsampleRule::Majority3, 3),
+                (DownsampleRule::All, 4),
+            ] {
+                let mut out = [0xFFFF_FFFFu32];
+                bitplane_downsample_2x_u32_band(&src, 1, 2, 2, rule, &mut out, 1, 0..1);
+                assert_eq!(
+                    out[0],
+                    u32::from(votes >= thr),
+                    "pat={pat:#x} rule={rule:?}"
+                );
+            }
+        }
+
+        // Invalid inputs leave destination untouched.
+        let ok = [0xFFFF_FFFFu32; 8];
+        let sentinel = [0x7766_5544u32; 4];
+        let mut dst = sentinel;
+        bitplane_downsample_2x_u32_band(&ok, 1, 1, 2, DownsampleRule::Any, &mut dst, 1, 0..1);
+        bitplane_downsample_2x_u32_band(&ok, 1, 2, 1, DownsampleRule::Any, &mut dst, 1, 0..1);
+        bitplane_downsample_2x_u32_band(
+            &ok,
+            1,
+            32,
+            4,
+            DownsampleRule::Majority2,
+            &mut dst,
+            1,
+            0..3,
+        );
+        bitplane_downsample_2x_u32_band(
+            &ok,
+            1,
+            64,
+            4,
+            DownsampleRule::Majority3,
+            &mut dst,
+            1,
+            0..2,
+        );
+        bitplane_downsample_2x_u32_band(&ok[..1], 1, 32, 2, DownsampleRule::All, &mut dst, 1, 0..1);
         assert_eq!(dst, sentinel);
     }
 }
