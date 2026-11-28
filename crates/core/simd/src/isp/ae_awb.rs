@@ -18035,6 +18035,348 @@ pub fn rgb565_draw_axes_triad_u32(
     written
 }
 
+fn mul_div_rem_u32_exact(a: u32, b: u32, d: u32) -> (u64, u32) {
+    // Exact pure-32-bit `(floor(a * b / d), (a * b) % d)` for any `a, b, d: u32` with `d > 0`,
+    // avoiding `__udivdi3` and `__muldi3` on RV32.
+    let prod = (a as u64) * (b as u64);
+    if prod <= u32::MAX as u64 {
+        let p32 = prod as u32;
+        let q = p32 / d;
+        return (q as u64, p32 - q * d);
+    }
+    let q_a = a / d;
+    let r_a = a - q_a * d;
+    let base_q = (q_a as u64) * (b as u64);
+    let rem_prod = (r_a as u64) * (b as u64);
+    let mut rem_hi = (rem_prod >> 32) as u32;
+    let mut rem_lo = rem_prod as u32;
+    let mut rem_q = 0u32;
+    let mut bit = 0u32;
+    while bit < 32 {
+        let carry = rem_hi >> 31;
+        rem_hi = (rem_hi << 1) | (rem_lo >> 31);
+        rem_lo <<= 1;
+        rem_q <<= 1;
+        if carry != 0 || rem_hi >= d {
+            rem_hi = rem_hi.wrapping_sub(d);
+            rem_q |= 1;
+        }
+        bit += 1;
+    }
+    (base_q + (rem_q as u64), rem_hi)
+}
+
+struct TriEdgeStepper {
+    x_floor: i64,
+    rem: u32,
+    dy: u32,
+    step_q: i64,
+    step_r: u32,
+}
+
+impl TriEdgeStepper {
+    fn new(xa: i32, ya: i32, xb: i32, yb: i32, y_start: i64) -> Self {
+        let dy = ((yb as i64) - (ya as i64)) as u32;
+        let dx = (xb as i64) - (xa as i64);
+        let adx = dx.unsigned_abs() as u32;
+        let q1 = adx / dy;
+        let r1 = adx - q1 * dy;
+        let (step_q, step_r) = if dx >= 0 {
+            (q1 as i64, r1)
+        } else if r1 == 0 {
+            (-(q1 as i64), 0)
+        } else {
+            (-(q1 as i64) - 1, dy - r1)
+        };
+
+        let t0 = (y_start - (ya as i64)) as u32;
+        let (x_floor, rem) = if t0 == 0 {
+            (xa as i64, 0u32)
+        } else {
+            let (q0, r0) = mul_div_rem_u32_exact(adx, t0, dy);
+            if dx >= 0 {
+                ((xa as i64) + (q0 as i64), r0)
+            } else if r0 == 0 {
+                ((xa as i64) - (q0 as i64), 0u32)
+            } else {
+                ((xa as i64) - (q0 as i64) - 1, dy - r0)
+            }
+        };
+
+        Self {
+            x_floor,
+            rem,
+            dy,
+            step_q,
+            step_r,
+        }
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.x_floor += self.step_q;
+        let next_r = (self.rem as u64) + (self.step_r as u64);
+        let dy64 = self.dy as u64;
+        if next_r >= dy64 {
+            self.rem = (next_r - dy64) as u32;
+            self.x_floor += 1;
+        } else {
+            self.rem = next_r as u32;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_tri_band_u32_sh0(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    ea: &mut TriEdgeStepper,
+    eb: &mut TriEdgeStepper,
+    y_start: i64,
+    y_end_incl: i64,
+    color: u16,
+) -> usize {
+    let mut written = 0usize;
+    let mut y = y_start;
+    while y <= y_end_incl {
+        // Exact integer span `[ceil(left_real) ..= floor(right_real)]` without cross product.
+        let (xl, xr) = if ea.x_floor < eb.x_floor {
+            let l = if ea.rem == 0 {
+                ea.x_floor
+            } else {
+                ea.x_floor + 1
+            };
+            (l, eb.x_floor)
+        } else if eb.x_floor < ea.x_floor {
+            let l = if eb.rem == 0 {
+                eb.x_floor
+            } else {
+                eb.x_floor + 1
+            };
+            (l, ea.x_floor)
+        } else if ea.rem == 0 || eb.rem == 0 {
+            (ea.x_floor, ea.x_floor)
+        } else {
+            (ea.x_floor + 1, ea.x_floor)
+        };
+
+        if xl <= xr {
+            written += fill_clipped_hspan_i64_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                xl,
+                xr,
+                y,
+                color,
+            );
+        }
+
+        ea.advance();
+        eb.advance();
+        y += 1;
+    }
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) flat-bottom / flat-top integer scanline
+/// `RGB565` triangle rasterizer, returning the exact number of distinct on-screen pixels written
+/// (zero row double-writes).
+///
+/// Sorts `(v0, v1, v2)` by `(y, x)` for exact clockwise/counter-clockwise winding invariance,
+/// jumps directly to the first visible scanline in `O(1)` using exact pure-32-bit rational edge
+/// arithmetic (zero `__divdi3`, zero `__udivdi3`, zero `__muldi3`, zero floats), and steps each
+/// scanline with division-free integer DDA emitting horizontal 4x-unrolled `sw` spans
+/// (`fill_rect_u32_sh0`). Coverage matches the exact inclusive integer half-space equations
+/// `[ceil(x_left) ..= floor(x_right)]` on every scanline so adjacent triangles share diagonal
+/// edges with zero cracks. Returns `0` without writing on off-screen triangles or
+/// invalid/truncated buffers (`sb = 0`, `sh = 0`, zero `core::fmt`, zero `memcpy`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_fill_triangle_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    v0: (i32, i32),
+    v1: (i32, i32),
+    v2: (i32, i32),
+    color: u16,
+) -> usize {
+    if dst_width_px == 0 || dst_height == 0 || dst_stride_px < dst_width_px {
+        return 0;
+    }
+    let Some(last_fb_px) = (dst_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_width_px - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_fb_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    // Sort vertices by `(y, x)` via 3-swap sorting network for strict winding invariance.
+    let mut a = v0;
+    let mut b = v1;
+    let mut c = v2;
+    if b.1 < a.1 || (b.1 == a.1 && b.0 < a.0) {
+        core::mem::swap(&mut a, &mut b);
+    }
+    if c.1 < b.1 || (c.1 == b.1 && c.0 < b.0) {
+        core::mem::swap(&mut b, &mut c);
+    }
+    if b.1 < a.1 || (b.1 == a.1 && b.0 < a.0) {
+        core::mem::swap(&mut a, &mut b);
+    }
+
+    let h_lim = (dst_height as i64) - 1;
+    let y0 = a.1 as i64;
+    let y1 = b.1 as i64;
+    let y2 = c.1 as i64;
+    if y2 < 0 || y0 > h_lim {
+        return 0;
+    }
+
+    // Horizontal bounding-box fast reject.
+    let mut x_lo = a.0 as i64;
+    let mut x_hi = a.0 as i64;
+    if (b.0 as i64) < x_lo {
+        x_lo = b.0 as i64;
+    }
+    if (b.0 as i64) > x_hi {
+        x_hi = b.0 as i64;
+    }
+    if (c.0 as i64) < x_lo {
+        x_lo = c.0 as i64;
+    }
+    if (c.0 as i64) > x_hi {
+        x_hi = c.0 as i64;
+    }
+    let w_lim = (dst_width_px as i64) - 1;
+    if x_hi < 0 || x_lo > w_lim {
+        return 0;
+    }
+
+    // Degenerate horizontal triangle: single span on scanline `y0`.
+    if y0 == y2 {
+        return fill_clipped_hspan_i64_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x_lo,
+            x_hi,
+            y0,
+            color,
+        );
+    }
+
+    let mut written = 0usize;
+
+    // Upper flat-bottom band: scanlines `[y0 .. y1)` (exclusive of `y1` so `y1` is drawn once).
+    if y0 < y1 {
+        let band_lo = if y0 < 0 { 0 } else { y0 };
+        let band_hi = if y1 - 1 > h_lim { h_lim } else { y1 - 1 };
+        if band_lo <= band_hi {
+            let mut e_long = TriEdgeStepper::new(a.0, a.1, c.0, c.1, band_lo);
+            let mut e_top = TriEdgeStepper::new(a.0, a.1, b.0, b.1, band_lo);
+            written += raster_tri_band_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                &mut e_long,
+                &mut e_top,
+                band_lo,
+                band_hi,
+                color,
+            );
+        }
+    }
+
+    // Lower flat-top band: scanlines `[y1 ..= y2]`.
+    if y1 < y2 {
+        let band_lo = if y1 < 0 { 0 } else { y1 };
+        let band_hi = if y2 > h_lim { h_lim } else { y2 };
+        if band_lo <= band_hi {
+            let mut e_long = TriEdgeStepper::new(a.0, a.1, c.0, c.1, band_lo);
+            let mut e_bot = TriEdgeStepper::new(b.0, b.1, c.0, c.1, band_lo);
+            written += raster_tri_band_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                &mut e_long,
+                &mut e_bot,
+                band_lo,
+                band_hi,
+                color,
+            );
+        }
+    } else {
+        // `y1 == y2` (flat-bottom triangle): draw the inclusive bottom edge span `[b.0 ..= c.0]`
+        // on scanline `y1` once.
+        written += fill_clipped_hspan_i64_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            b.0 as i64,
+            c.0 as i64,
+            y1,
+            color,
+        );
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) filled convex `RGB565` quadrilateral
+/// rasterizer splitting `verts = [v0, v1, v2, v3]` into two triangles `(v0, v1, v2)` and
+/// `(v0, v2, v3)` via [`rgb565_fill_triangle_u32`], returning total span pixels written.
+///
+/// Exact inclusive half-space scanline coverage guarantees zero cracks along the shared diagonal
+/// `(v0, v2)` across all orientations, odd/even strides, and off-screen viewport clipping (zero
+/// floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_fill_convex_quad_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    verts: [(i32, i32); 4],
+    color: u16,
+) -> usize {
+    let mut written = 0usize;
+    written += rgb565_fill_triangle_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        verts[0],
+        verts[1],
+        verts[2],
+        color,
+    );
+    written += rgb565_fill_triangle_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        verts[0],
+        verts[2],
+        verts[3],
+        color,
+    );
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -32127,6 +32469,236 @@ mod tests {
                 yc,
                 zc,
                 oc,
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_fill_triangle_and_convex_quad_u32_match_halfspace_oracle_winding_and_clips() {
+        let set_px = |buf: &mut [u32], idx: usize, val: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (val as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((val as u32) << 16);
+            }
+        };
+
+        let edge_fn = |a: (i32, i32), b: (i32, i32), p: (i32, i32)| -> i128 {
+            ((p.0 as i128) - (a.0 as i128)) * ((b.1 as i128) - (a.1 as i128))
+                - ((p.1 as i128) - (a.1 as i128)) * ((b.0 as i128) - (a.0 as i128))
+        };
+
+        let halfspace_tri_oracle = |buf: &mut [u32],
+                                    stride: usize,
+                                    w: usize,
+                                    h: usize,
+                                    v0: (i32, i32),
+                                    v1: (i32, i32),
+                                    v2: (i32, i32),
+                                    color: u16|
+         -> usize {
+            let area2 = edge_fn(v0, v1, v2);
+            let mut x_lo = v0.0;
+            let mut x_hi = v0.0;
+            let mut y_lo = v0.1;
+            let mut y_hi = v0.1;
+            for &(vx, vy) in &[v1, v2] {
+                if vx < x_lo {
+                    x_lo = vx;
+                }
+                if vx > x_hi {
+                    x_hi = vx;
+                }
+                if vy < y_lo {
+                    y_lo = vy;
+                }
+                if vy > y_hi {
+                    y_hi = vy;
+                }
+            }
+            let mut count = 0usize;
+            for py in 0..h {
+                let y = py as i32;
+                if y < y_lo || y > y_hi {
+                    continue;
+                }
+                for px in 0..w {
+                    let x = px as i32;
+                    if x < x_lo || x > x_hi {
+                        continue;
+                    }
+                    let p = (x, y);
+                    let e0 = edge_fn(v0, v1, p);
+                    let e1 = edge_fn(v1, v2, p);
+                    let e2 = edge_fn(v2, v0, p);
+                    let inside = if area2 > 0 {
+                        e0 >= 0 && e1 >= 0 && e2 >= 0
+                    } else if area2 < 0 {
+                        e0 <= 0 && e1 <= 0 && e2 <= 0
+                    } else {
+                        // Collinear degenerate triangle: integer pixels lying exactly on segment.
+                        e0 == 0 && e1 == 0 && e2 == 0
+                    };
+                    if inside {
+                        set_px(buf, py * stride + px, color);
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        let bg = 0x1082_1082u32;
+        let fg: u16 = 0x07E0;
+
+        // 1. General, flat-top, flat-bottom, skinny, degenerate, clipped, and huge off-screen
+        //    triangles across both even and odd strides.
+        for &(dw, dh, stride) in &[(40usize, 32usize, 40usize), (39, 31, 41)] {
+            let words = (stride * dh).div_ceil(2) + 2;
+            let base = vec![bg; words];
+
+            type Tri = ((i32, i32), (i32, i32), (i32, i32));
+            let tris: &[Tri] = &[
+                ((5, 4), (33, 11), (14, 27)),                     // general acute
+                ((33, 11), (5, 4), (14, 27)),                     // reversed winding
+                ((4, 6), (34, 6), (19, 26)),                      // flat-top
+                ((19, 3), (4, 25), (34, 25)),                     // flat-bottom
+                ((8, 5), (9, 28), (11, 14)),                      // skinny sliver
+                ((10, 10), (10, 10), (10, 10)),                   // single point
+                ((4, 7), (28, 7), (15, 7)),                       // horizontal collinear
+                ((11, 3), (11, 27), (11, 14)),                    // vertical collinear
+                ((3, 3), (15, 15), (27, 27)),                     // 45-deg collinear
+                ((2, 2), (5, 8), (8, 14)),                        // slope-2 collinear
+                ((-10, -8), (48, 10), (14, 42)),                  // clips all 4 edges
+                ((-5, 15), (20, -10), (20, 40)),                  // clips top+bottom+left
+                ((-50_000, -40_000), (60_000, 10), (10, 60_000)), // huge O(1) top jump
+                ((-30, -30), (-5, -10), (-15, -2)),               // off-screen top-left
+                ((45, 5), (60, 10), (50, 25)),                    // off-screen right
+            ];
+
+            for &(v0, v1, v2) in tris {
+                let mut got = base.clone();
+                let mut want = base.clone();
+                let got_n = rgb565_fill_triangle_u32(&mut got, stride, dw, dh, v0, v1, v2, fg);
+                let want_n = halfspace_tri_oracle(&mut want, stride, dw, dh, v0, v1, v2, fg);
+                assert_eq!(got_n, want_n, "tri count {v0:?} {v1:?} {v2:?} s={stride}");
+                assert_eq!(got, want, "tri pixels {v0:?} {v1:?} {v2:?} s={stride}");
+            }
+
+            // All 6 permutations (3 CW + 3 CCW) produce identical framebuffers and counts.
+            let p = ((7, 3), (34, 13), (12, 27));
+            let perms = [
+                (p.0, p.1, p.2),
+                (p.0, p.2, p.1),
+                (p.1, p.0, p.2),
+                (p.1, p.2, p.0),
+                (p.2, p.0, p.1),
+                (p.2, p.1, p.0),
+            ];
+            let mut ref_buf = base.clone();
+            let ref_n = rgb565_fill_triangle_u32(
+                &mut ref_buf,
+                stride,
+                dw,
+                dh,
+                perms[0].0,
+                perms[0].1,
+                perms[0].2,
+                fg,
+            );
+            for &(a, b, c) in &perms[1..] {
+                let mut cur = base.clone();
+                let cur_n = rgb565_fill_triangle_u32(&mut cur, stride, dw, dh, a, b, c, fg);
+                assert_eq!(cur_n, ref_n, "perm count mismatch");
+                assert_eq!(cur, ref_buf, "perm pixel mismatch");
+            }
+        }
+
+        // 2. rgb565_fill_convex_quad_u32: exact 4-edge convex half-space parity (zero shared
+        //    diagonal cracks!), CW & CCW, axis-aligned rect parity, and off-screen clipping.
+        let (dw, dh, stride) = (44usize, 36usize, 44usize);
+        let words = (stride * dh).div_ceil(2) + 2;
+        let base = vec![bg; words];
+
+        let quads: &[[(i32, i32); 4]] = &[
+            [(6, 5), (34, 5), (34, 27), (6, 27)],     // axis-aligned rect
+            [(22, 3), (39, 17), (21, 33), (5, 18)],   // rotated diamond CW
+            [(22, 3), (5, 18), (21, 33), (39, 17)],   // rotated diamond CCW
+            [(10, 8), (34, 5), (38, 29), (7, 25)],    // perspective fiducial quad
+            [(-6, 10), (24, -4), (49, 20), (16, 41)], // clipped all 4 edges
+            [(-40, -40), (-10, -40), (-10, -10), (-40, -10)], // completely off-screen
+        ];
+
+        for &q in quads {
+            let mut got = base.clone();
+            let got_n = rgb565_fill_convex_quad_u32(&mut got, stride, dw, dh, q, fg);
+
+            let area = edge_fn(q[0], q[1], q[2]);
+            let mut want = base.clone();
+            let mut want_distinct = 0usize;
+            for py in 0..dh {
+                let y = py as i32;
+                for px in 0..dw {
+                    let x = px as i32;
+                    let p = (x, y);
+                    let e0 = edge_fn(q[0], q[1], p);
+                    let e1 = edge_fn(q[1], q[2], p);
+                    let e2 = edge_fn(q[2], q[3], p);
+                    let e3 = edge_fn(q[3], q[0], p);
+                    let inside = if area > 0 {
+                        e0 >= 0 && e1 >= 0 && e2 >= 0 && e3 >= 0
+                    } else {
+                        e0 <= 0 && e1 <= 0 && e2 <= 0 && e3 <= 0
+                    };
+                    if inside {
+                        set_px(&mut want, py * stride + px, fg);
+                        want_distinct += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                got, want,
+                "convex quad half-space parity (zero cracks!) {q:?}"
+            );
+            if want_distinct == 0 {
+                assert_eq!(got_n, 0);
+            } else {
+                assert!(got_n >= want_distinct);
+            }
+        }
+
+        // Axis-aligned quad matches rgb565_fill_rect_u32 word-for-word.
+        let mut q_rect = base.clone();
+        let mut r_rect = base.clone();
+        rgb565_fill_convex_quad_u32(
+            &mut q_rect,
+            stride,
+            dw,
+            dh,
+            [(6, 5), (34, 5), (34, 27), (6, 27)],
+            fg,
+        );
+        rgb565_fill_rect_u32(&mut r_rect, stride, dw, dh, 6, 5, 29, 23, fg);
+        assert_eq!(q_rect, r_rect);
+
+        // 3. Truncated buffers return 0 and leave destination untouched.
+        let sentinel = [0xC0DE_5555u32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_fill_triangle_u32(&mut trunc[..2], 16, 16, 4, (0, 0), (10, 0), (5, 3), fg),
+            0
+        );
+        assert_eq!(
+            rgb565_fill_convex_quad_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                4,
+                [(0, 0), (10, 0), (10, 3), (0, 3)],
+                fg,
             ),
             0
         );
