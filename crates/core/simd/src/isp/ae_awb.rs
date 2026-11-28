@@ -4621,59 +4621,132 @@ const BTC4_NIBBLE_MASK: [u32; 16] = [
 /// branchless 32-bit SWAR `BTC4 -> RGB565` LE decoding (16 B `.rodata`).
 const BTC4_PAIR_MASK_U32: [u32; 4] = [0x0000_0000, 0x0000_FFFF, 0xFFFF_0000, 0xFFFF_FFFF];
 
+/// 32-bit SWAR pair-row accumulator: compares two pre-unpacked `[p0, 0, p1, 0]` and `[p2, 0, p3, 0]`
+/// `0x00FF_00FF` pixel pairs against `mean` via `bias2 = 0x0100_0100 - (mean | (mean << 16))` (zero
+/// cross-lane borrow), accumulates `sum_hi_lanes` and `cnt_hi_lanes`, and returns the 4-bit row
+/// mask `(g0 | (g1 << 1) | (g2 << 2) | (g3 << 3))`.
 #[inline(always)]
-const fn btc4_accum_row_u32(
-    w: u32,
-    mean: u32,
-    base: u32,
-    mask: &mut u32,
-    sum_hi: &mut u32,
-    cnt_hi: &mut u32,
-) {
-    let p0 = w & 0xFF;
-    let p1 = (w >> 8) & 0xFF;
-    let p2 = (w >> 16) & 0xFF;
-    let p3 = w >> 24;
+const fn btc4_swar_pair_row_u32(
+    p01: u32,
+    p23: u32,
+    bias2: u32,
+    sum_hi_lanes: &mut u32,
+    cnt_hi_lanes: &mut u32,
+) -> u32 {
+    const BIT8: u32 = 0x0100_0100;
 
-    let g0 = (p0 >= mean) as u32;
-    let g1 = (p1 >= mean) as u32;
-    let g2 = (p2 >= mean) as u32;
-    let g3 = (p3 >= mean) as u32;
+    let ge01 = p01.wrapping_add(bias2) & BIT8;
+    let b01 = ge01 >> 8;
+    *sum_hi_lanes += p01 & (ge01 - b01);
+    *cnt_hi_lanes += b01;
 
-    *mask |= (g0 | (g1 << 1) | (g2 << 2) | (g3 << 3)) << base;
-    *cnt_hi += g0 + g1 + g2 + g3;
-    *sum_hi += (p0 & 0u32.wrapping_sub(g0))
-        + (p1 & 0u32.wrapping_sub(g1))
-        + (p2 & 0u32.wrapping_sub(g2))
-        + (p3 & 0u32.wrapping_sub(g3));
+    let ge23 = p23.wrapping_add(bias2) & BIT8;
+    let b23 = ge23 >> 8;
+    *sum_hi_lanes += p23 & (ge23 - b23);
+    *cnt_hi_lanes += b23;
+
+    let packed = b01 | (b23 << 2);
+    (packed | (packed >> 15)) & 0xF
+}
+
+/// Encodes 8 pre-unpacked `0x00FF_00FF` luma pairs (`(p01, p23)` for each of the 4 rows) directly
+/// into one little-endian `u32` BTC4 block `[lo: u8, hi: u8, mask_lo: u8, mask_hi: u8]`, bit-exact
+/// with [`crate::mcu::Btc4x4`], using pure 32-bit SWAR branchless arithmetic (zero division,
+/// `sb = 0`, `sh = 0`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+const fn encode_btc4_pairs_u32_inline(
+    r0_01: u32,
+    r0_23: u32,
+    r1_01: u32,
+    r1_23: u32,
+    r2_01: u32,
+    r2_23: u32,
+    r3_01: u32,
+    r3_23: u32,
+) -> u32 {
+    let s = ((r0_01 + r0_23) + (r1_01 + r1_23)) + ((r2_01 + r2_23) + (r3_01 + r3_23));
+    let sum16 = (s & 0xFFFF) + (s >> 16);
+    let mean = (sum16 + 8) >> 4;
+    let bias2 = 0x0100_0100u32.wrapping_sub(mean | (mean << 16));
+
+    let mut sum_hi_lanes = 0u32;
+    let mut cnt_hi_lanes = 0u32;
+    let mut mask =
+        btc4_swar_pair_row_u32(r0_01, r0_23, bias2, &mut sum_hi_lanes, &mut cnt_hi_lanes);
+    mask |= btc4_swar_pair_row_u32(r1_01, r1_23, bias2, &mut sum_hi_lanes, &mut cnt_hi_lanes) << 4;
+    mask |= btc4_swar_pair_row_u32(r2_01, r2_23, bias2, &mut sum_hi_lanes, &mut cnt_hi_lanes) << 8;
+    mask |= btc4_swar_pair_row_u32(r3_01, r3_23, bias2, &mut sum_hi_lanes, &mut cnt_hi_lanes) << 12;
+
+    let cnt_hi = (cnt_hi_lanes & 0xFFFF) + (cnt_hi_lanes >> 16);
+    if cnt_hi == 0 || cnt_hi >= 16 {
+        mean | (mean << 8)
+    } else {
+        let sum_hi = (sum_hi_lanes & 0xFFFF) + (sum_hi_lanes >> 16);
+        let cnt_lo = 16 - cnt_hi;
+        let sum_lo = sum16 - sum_hi;
+        let lo = (sum_lo * BTC4_RECIP_Q18[(cnt_lo & 0xF) as usize] + (1 << 17)) >> 18;
+        let hi = (sum_hi * BTC4_RECIP_Q18[(cnt_hi & 0xF) as usize] + (1 << 17)) >> 18;
+        lo | (hi << 8) | (mask << 16)
+    }
 }
 
 /// Encodes four packed `R8` rows (`w0..w3`, each `[p0, p1, p2, p3]` little-endian) into one
 /// little-endian `u32` BTC4 block `[lo: u8, hi: u8, mask_lo: u8, mask_hi: u8]` bit-exact with
-/// [`crate::mcu::Btc4x4`], using pure 32-bit branchless arithmetic (`sb = 0`, zero division).
+/// [`crate::mcu::Btc4x4`], using pure 32-bit SWAR branchless arithmetic (`sb = 0`, `sh = 0`, zero
+/// division).
 #[inline(never)]
 const fn encode_btc4_words_u32(w0: u32, w1: u32, w2: u32, w3: u32) -> u32 {
     const MASK: u32 = 0x00FF_00FF;
-    let se = (w0 & MASK) + (w1 & MASK) + (w2 & MASK) + (w3 & MASK);
-    let so = ((w0 >> 8) & MASK) + ((w1 >> 8) & MASK) + ((w2 >> 8) & MASK) + ((w3 >> 8) & MASK);
-    let sum16 = (se & 0xFFFF) + (se >> 16) + (so & 0xFFFF) + (so >> 16);
+    const BIT8: u32 = 0x0100_0100;
+    let s = (w0 & MASK)
+        + (w1 & MASK)
+        + (w2 & MASK)
+        + (w3 & MASK)
+        + ((w0 >> 8) & MASK)
+        + ((w1 >> 8) & MASK)
+        + ((w2 >> 8) & MASK)
+        + ((w3 >> 8) & MASK);
+    let sum16 = (s & 0xFFFF) + (s >> 16);
     let mean = (sum16 + 8) >> 4;
+    let bias2 = BIT8.wrapping_sub(mean | (mean << 16));
 
+    // Process rows in a compact 4-step loop so live registers fit without spilling all 16 pixels.
+    let rows = [w0, w1, w2, w3];
+    let mut sum_hi_lanes = 0u32;
+    let mut cnt_hi_lanes = 0u32;
     let mut mask = 0u32;
-    let mut sum_hi = 0u32;
-    let mut cnt_hi = 0u32;
-    btc4_accum_row_u32(w0, mean, 0, &mut mask, &mut sum_hi, &mut cnt_hi);
-    btc4_accum_row_u32(w1, mean, 4, &mut mask, &mut sum_hi, &mut cnt_hi);
-    btc4_accum_row_u32(w2, mean, 8, &mut mask, &mut sum_hi, &mut cnt_hi);
-    btc4_accum_row_u32(w3, mean, 12, &mut mask, &mut sum_hi, &mut cnt_hi);
+    let mut i = 0usize;
+    while i < 4 {
+        let w = rows[i];
+        let even = w & MASK;
+        let odd = (w >> 8) & MASK;
 
+        let ge_e = even.wrapping_add(bias2) & BIT8;
+        let bit_e = ge_e >> 8;
+        sum_hi_lanes += even & (ge_e - bit_e);
+        cnt_hi_lanes += bit_e;
+
+        let ge_o = odd.wrapping_add(bias2) & BIT8;
+        let bit_o = ge_o >> 8;
+        sum_hi_lanes += odd & (ge_o - bit_o);
+        cnt_hi_lanes += bit_o;
+
+        let packed = bit_e | (bit_o << 1);
+        let row_m = (packed | (packed >> 14)) & 0xF;
+        mask = (mask >> 4) | (row_m << 12);
+        i += 1;
+    }
+
+    let cnt_hi = (cnt_hi_lanes & 0xFFFF) + (cnt_hi_lanes >> 16);
     if cnt_hi == 0 || cnt_hi >= 16 {
         mean | (mean << 8)
     } else {
+        let sum_hi = (sum_hi_lanes & 0xFFFF) + (sum_hi_lanes >> 16);
         let cnt_lo = 16 - cnt_hi;
         let sum_lo = sum16 - sum_hi;
-        let lo = (sum_lo * BTC4_RECIP_Q18[cnt_lo as usize] + (1 << 17)) >> 18;
-        let hi = (sum_hi * BTC4_RECIP_Q18[cnt_hi as usize] + (1 << 17)) >> 18;
+        let lo = (sum_lo * BTC4_RECIP_Q18[(cnt_lo & 0xF) as usize] + (1 << 17)) >> 18;
+        let hi = (sum_hi * BTC4_RECIP_Q18[(cnt_hi & 0xF) as usize] + (1 << 17)) >> 18;
         lo | (hi << 8) | (mask << 16)
     }
 }
@@ -22632,21 +22705,38 @@ pub fn rgb565_draw_fault_banner_u32(
 /// Gathers 4 center-sampled `5:1` `RGB565-LE` pixels (`+2, +7, +12, +17` across 10 packed `u32`
 /// words) and converts them in two SWAR pairs to packed BT.601 luma `[Y0, Y1, Y2, Y3]`.
 #[inline(always)]
-const fn rgb565_le_5x_row_to_y4(a: &[u32; 10]) -> u32 {
+/// Converts two little-endian `RGB565` pixels packed in `w` directly into SWAR `[y0, 0, y1, 0]`
+/// (`0x00FF_00FF` lanes) for zero-repack BTC4 encoding.
+const fn rgb565_le_pair_to_y2_swar_u32(w: u32) -> u32 {
+    let r = (w >> 11) & 0x001F_001F;
+    let g = (w >> 5) & 0x003F_003F;
+    let b = w & 0x001F_001F;
+    let sum = r
+        .wrapping_mul(633)
+        .wrapping_add(g.wrapping_mul(608))
+        .wrapping_add(b.wrapping_mul(238))
+        .wrapping_add(0x0080_0080);
+    (sum >> 8) & 0x00FF_00FF
+}
+
+#[inline(always)]
+const fn rgb565_le_5x_row_to_pairs(a: &[u32; 10]) -> (u32, u32) {
     let p01 = (a[1] & 0xFFFF) | (a[3] & 0xFFFF_0000);
     let p23 = (a[6] & 0xFFFF) | (a[8] & 0xFFFF_0000);
-    rgb565_le_pair_to_y2_u32(p01) | (rgb565_le_pair_to_y2_u32(p23) << 16)
+    (
+        rgb565_le_pair_to_y2_swar_u32(p01),
+        rgb565_le_pair_to_y2_swar_u32(p23),
+    )
 }
 
 /// Gathers 4 center-sampled `5:1` `UYVY` luma bytes (`+2, +7, +12, +17` across 10 packed
-/// `[U0, Y0, V0, Y1]` `u32` words) into packed `[Y0, Y1, Y2, Y3]` with zero chroma math and zero
-/// multiplies.
+/// `[U0, Y0, V0, Y1]` `u32` words) directly into SWAR `[Y0, 0, Y1, 0]` and `[Y2, 0, Y3, 0]` pairs
+/// (1 shift per pair, zero chroma math, zero multiplies).
 #[inline(always)]
-const fn uyvy_5x_row_to_y4(a: &[u32; 10]) -> u32 {
-    ((a[1] >> 8) & 0xFF)
-        | ((a[3] >> 16) & 0xFF00)
-        | ((a[6] << 8) & 0x00FF_0000)
-        | (a[8] & 0xFF00_0000)
+const fn uyvy_5x_row_to_pairs(a: &[u32; 10]) -> (u32, u32) {
+    let p01 = ((a[1] & 0xFF00) | (a[3] & 0xFF00_0000)) >> 8;
+    let p23 = ((a[6] & 0xFF00) | (a[8] & 0xFF00_0000)) >> 8;
+    (p01, p23)
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready exact `5:1` center-sampled
@@ -22701,26 +22791,38 @@ pub fn rgb565_le_to_btc4_5x_band(
         return 0;
     }
 
-    let start_by = dst_block_y_range.start;
-    for by in dst_block_y_range {
-        let sy = by * 20;
-        let o0 = (sy + 2) * src_stride_u32;
-        let o1 = (sy + 7) * src_stride_u32;
-        let o2 = (sy + 12) * src_stride_u32;
-        let o3 = (sy + 17) * src_stride_u32;
-        let (c0, _) = src_u32[o0..o0 + src_words].as_chunks::<10>();
-        let (c1, _) = src_u32[o1..o1 + src_words].as_chunks::<10>();
-        let (c2, _) = src_u32[o2..o2 + src_words].as_chunks::<10>();
-        let (c3, _) = src_u32[o3..o3 + src_words].as_chunks::<10>();
-        let out_off = (by - start_by) * blocks_x;
-        let out_row = &mut out_u32[out_off..out_off + blocks_x];
+    let stride5 = src_stride_u32 * 5;
+    let stride20 = stride5 << 2;
+    let mut o0 = (dst_block_y_range.start * 20 + 2) * src_stride_u32;
+    let mut out_off = 0usize;
+    for _ in dst_block_y_range {
+        let o1 = o0 + stride5;
+        let o2 = o1 + stride5;
+        let o3 = o2 + stride5;
+        let (Some(s0), Some(s1), Some(s2), Some(s3), Some(out_row)) = (
+            src_u32.get(o0..o0 + src_words),
+            src_u32.get(o1..o1 + src_words),
+            src_u32.get(o2..o2 + src_words),
+            src_u32.get(o3..o3 + src_words),
+            out_u32.get_mut(out_off..out_off + blocks_x),
+        ) else {
+            break;
+        };
+        let (c0, _) = s0.as_chunks::<10>();
+        let (c1, _) = s1.as_chunks::<10>();
+        let (c2, _) = s2.as_chunks::<10>();
+        let (c3, _) = s3.as_chunks::<10>();
         for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
-            let w0 = rgb565_le_5x_row_to_y4(a0);
-            let w1 = rgb565_le_5x_row_to_y4(a1);
-            let w2 = rgb565_le_5x_row_to_y4(a2);
-            let w3 = rgb565_le_5x_row_to_y4(a3);
-            *d = encode_btc4_words_u32(w0, w1, w2, w3);
+            let (r0_01, r0_23) = rgb565_le_5x_row_to_pairs(a0);
+            let (r1_01, r1_23) = rgb565_le_5x_row_to_pairs(a1);
+            let (r2_01, r2_23) = rgb565_le_5x_row_to_pairs(a2);
+            let (r3_01, r3_23) = rgb565_le_5x_row_to_pairs(a3);
+            *d = encode_btc4_pairs_u32_inline(
+                r0_01, r0_23, r1_01, r1_23, r2_01, r2_23, r3_01, r3_23,
+            );
         }
+        o0 += stride20;
+        out_off += blocks_x;
     }
 
     req_dst
@@ -22778,26 +22880,38 @@ pub fn uyvy_to_btc4_5x_band(
         return 0;
     }
 
-    let start_by = dst_block_y_range.start;
-    for by in dst_block_y_range {
-        let sy = by * 20;
-        let o0 = (sy + 2) * src_stride_u32;
-        let o1 = (sy + 7) * src_stride_u32;
-        let o2 = (sy + 12) * src_stride_u32;
-        let o3 = (sy + 17) * src_stride_u32;
-        let (c0, _) = src_u32[o0..o0 + src_words].as_chunks::<10>();
-        let (c1, _) = src_u32[o1..o1 + src_words].as_chunks::<10>();
-        let (c2, _) = src_u32[o2..o2 + src_words].as_chunks::<10>();
-        let (c3, _) = src_u32[o3..o3 + src_words].as_chunks::<10>();
-        let out_off = (by - start_by) * blocks_x;
-        let out_row = &mut out_u32[out_off..out_off + blocks_x];
+    let stride5 = src_stride_u32 * 5;
+    let stride20 = stride5 << 2;
+    let mut o0 = (dst_block_y_range.start * 20 + 2) * src_stride_u32;
+    let mut out_off = 0usize;
+    for _ in dst_block_y_range {
+        let o1 = o0 + stride5;
+        let o2 = o1 + stride5;
+        let o3 = o2 + stride5;
+        let (Some(s0), Some(s1), Some(s2), Some(s3), Some(out_row)) = (
+            src_u32.get(o0..o0 + src_words),
+            src_u32.get(o1..o1 + src_words),
+            src_u32.get(o2..o2 + src_words),
+            src_u32.get(o3..o3 + src_words),
+            out_u32.get_mut(out_off..out_off + blocks_x),
+        ) else {
+            break;
+        };
+        let (c0, _) = s0.as_chunks::<10>();
+        let (c1, _) = s1.as_chunks::<10>();
+        let (c2, _) = s2.as_chunks::<10>();
+        let (c3, _) = s3.as_chunks::<10>();
         for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
-            let w0 = uyvy_5x_row_to_y4(a0);
-            let w1 = uyvy_5x_row_to_y4(a1);
-            let w2 = uyvy_5x_row_to_y4(a2);
-            let w3 = uyvy_5x_row_to_y4(a3);
-            *d = encode_btc4_words_u32(w0, w1, w2, w3);
+            let (r0_01, r0_23) = uyvy_5x_row_to_pairs(a0);
+            let (r1_01, r1_23) = uyvy_5x_row_to_pairs(a1);
+            let (r2_01, r2_23) = uyvy_5x_row_to_pairs(a2);
+            let (r3_01, r3_23) = uyvy_5x_row_to_pairs(a3);
+            *d = encode_btc4_pairs_u32_inline(
+                r0_01, r0_23, r1_01, r1_23, r2_01, r2_23, r3_01, r3_23,
+            );
         }
+        o0 += stride20;
+        out_off += blocks_x;
     }
 
     req_dst
@@ -25347,10 +25461,13 @@ pub fn rgb565_draw_camera_ae_bar_u32(
 /// Gathers 4 center-sampled `5:2` `RGB565-LE` pixels (`+1, +3, +6, +8` across 5 packed `u32`
 /// words) and converts them in two SWAR pairs to packed BT.601 luma `[Y0, Y1, Y2, Y3]`.
 #[inline(always)]
-const fn rgb565_le_5_2_row_to_y4(a: &[u32; 5]) -> u32 {
+const fn rgb565_le_5_2_row_to_pairs(a: &[u32; 5]) -> (u32, u32) {
     let p01 = (a[0] >> 16) | (a[1] & 0xFFFF_0000);
     let p23 = (a[3] & 0xFFFF) | (a[4] << 16);
-    rgb565_le_pair_to_y2_u32(p01) | (rgb565_le_pair_to_y2_u32(p23) << 16)
+    (
+        rgb565_le_pair_to_y2_swar_u32(p01),
+        rgb565_le_pair_to_y2_swar_u32(p23),
+    )
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready exact `5:2` center-sampled
@@ -25407,26 +25524,39 @@ pub fn rgb565_le_to_btc4_5_2_band(
         return 0;
     }
 
-    let start_by = dst_block_y_range.start;
-    for by in dst_block_y_range {
-        let sy = by * 10;
-        let o0 = (sy + 1) * src_stride_u32;
-        let o1 = (sy + 3) * src_stride_u32;
-        let o2 = (sy + 6) * src_stride_u32;
-        let o3 = (sy + 8) * src_stride_u32;
-        let (c0, _) = src_u32[o0..o0 + src_words].as_chunks::<5>();
-        let (c1, _) = src_u32[o1..o1 + src_words].as_chunks::<5>();
-        let (c2, _) = src_u32[o2..o2 + src_words].as_chunks::<5>();
-        let (c3, _) = src_u32[o3..o3 + src_words].as_chunks::<5>();
-        let out_off = (by - start_by) * blocks_x;
-        let out_row = &mut out_u32[out_off..out_off + blocks_x];
+    let stride2 = src_stride_u32 << 1;
+    let stride3 = stride2 + src_stride_u32;
+    let stride10 = (stride2 + stride3) << 1;
+    let mut o0 = (dst_block_y_range.start * 10 + 1) * src_stride_u32;
+    let mut out_off = 0usize;
+    for _ in dst_block_y_range {
+        let o1 = o0 + stride2;
+        let o2 = o1 + stride3;
+        let o3 = o2 + stride2;
+        let (Some(s0), Some(s1), Some(s2), Some(s3), Some(out_row)) = (
+            src_u32.get(o0..o0 + src_words),
+            src_u32.get(o1..o1 + src_words),
+            src_u32.get(o2..o2 + src_words),
+            src_u32.get(o3..o3 + src_words),
+            out_u32.get_mut(out_off..out_off + blocks_x),
+        ) else {
+            break;
+        };
+        let (c0, _) = s0.as_chunks::<5>();
+        let (c1, _) = s1.as_chunks::<5>();
+        let (c2, _) = s2.as_chunks::<5>();
+        let (c3, _) = s3.as_chunks::<5>();
         for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
-            let w0 = rgb565_le_5_2_row_to_y4(a0);
-            let w1 = rgb565_le_5_2_row_to_y4(a1);
-            let w2 = rgb565_le_5_2_row_to_y4(a2);
-            let w3 = rgb565_le_5_2_row_to_y4(a3);
-            *d = encode_btc4_words_u32(w0, w1, w2, w3);
+            let (r0_01, r0_23) = rgb565_le_5_2_row_to_pairs(a0);
+            let (r1_01, r1_23) = rgb565_le_5_2_row_to_pairs(a1);
+            let (r2_01, r2_23) = rgb565_le_5_2_row_to_pairs(a2);
+            let (r3_01, r3_23) = rgb565_le_5_2_row_to_pairs(a3);
+            *d = encode_btc4_pairs_u32_inline(
+                r0_01, r0_23, r1_01, r1_23, r2_01, r2_23, r3_01, r3_23,
+            );
         }
+        o0 += stride10;
+        out_off += blocks_x;
     }
 
     req_dst
@@ -26512,11 +26642,10 @@ pub fn rgb565_draw_executive_summary_card_u32(
 /// `[Y0, U0, Y1, V0]` `u32` words) into packed `[Y0, Y1, Y2, Y3]` with zero chroma math and zero
 /// multiplies.
 #[inline(always)]
-const fn yuyv_5x_row_to_y4(a: &[u32; 10]) -> u32 {
-    (a[1] & 0xFF)
-        | ((a[3] >> 8) & 0xFF00)
-        | ((a[6] << 16) & 0x00FF_0000)
-        | ((a[8] << 8) & 0xFF00_0000)
+const fn yuyv_5x_row_to_pairs(a: &[u32; 10]) -> (u32, u32) {
+    let p01 = (a[1] & 0xFF) | (a[3] & 0x00FF_0000);
+    let p23 = (a[6] & 0xFF) | (a[8] & 0x00FF_0000);
+    (p01, p23)
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready exact `5:1` center-sampled
@@ -26571,26 +26700,38 @@ pub fn yuyv_to_btc4_5x_band(
         return 0;
     }
 
-    let start_by = dst_block_y_range.start;
-    for by in dst_block_y_range {
-        let sy = by * 20;
-        let o0 = (sy + 2) * src_stride_u32;
-        let o1 = (sy + 7) * src_stride_u32;
-        let o2 = (sy + 12) * src_stride_u32;
-        let o3 = (sy + 17) * src_stride_u32;
-        let (c0, _) = src_u32[o0..o0 + src_words].as_chunks::<10>();
-        let (c1, _) = src_u32[o1..o1 + src_words].as_chunks::<10>();
-        let (c2, _) = src_u32[o2..o2 + src_words].as_chunks::<10>();
-        let (c3, _) = src_u32[o3..o3 + src_words].as_chunks::<10>();
-        let out_off = (by - start_by) * blocks_x;
-        let out_row = &mut out_u32[out_off..out_off + blocks_x];
+    let stride5 = src_stride_u32 * 5;
+    let stride20 = stride5 << 2;
+    let mut o0 = (dst_block_y_range.start * 20 + 2) * src_stride_u32;
+    let mut out_off = 0usize;
+    for _ in dst_block_y_range {
+        let o1 = o0 + stride5;
+        let o2 = o1 + stride5;
+        let o3 = o2 + stride5;
+        let (Some(s0), Some(s1), Some(s2), Some(s3), Some(out_row)) = (
+            src_u32.get(o0..o0 + src_words),
+            src_u32.get(o1..o1 + src_words),
+            src_u32.get(o2..o2 + src_words),
+            src_u32.get(o3..o3 + src_words),
+            out_u32.get_mut(out_off..out_off + blocks_x),
+        ) else {
+            break;
+        };
+        let (c0, _) = s0.as_chunks::<10>();
+        let (c1, _) = s1.as_chunks::<10>();
+        let (c2, _) = s2.as_chunks::<10>();
+        let (c3, _) = s3.as_chunks::<10>();
         for ((((d, a0), a1), a2), a3) in out_row.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
-            let w0 = yuyv_5x_row_to_y4(a0);
-            let w1 = yuyv_5x_row_to_y4(a1);
-            let w2 = yuyv_5x_row_to_y4(a2);
-            let w3 = yuyv_5x_row_to_y4(a3);
-            *d = encode_btc4_words_u32(w0, w1, w2, w3);
+            let (r0_01, r0_23) = yuyv_5x_row_to_pairs(a0);
+            let (r1_01, r1_23) = yuyv_5x_row_to_pairs(a1);
+            let (r2_01, r2_23) = yuyv_5x_row_to_pairs(a2);
+            let (r3_01, r3_23) = yuyv_5x_row_to_pairs(a3);
+            *d = encode_btc4_pairs_u32_inline(
+                r0_01, r0_23, r1_01, r1_23, r2_01, r2_23, r3_01, r3_23,
+            );
         }
+        o0 += stride20;
+        out_off += blocks_x;
     }
 
     req_dst
