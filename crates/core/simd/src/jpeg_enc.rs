@@ -693,6 +693,197 @@ pub fn r8_jpeg_encode_mcu_rows_band(
     w.finish_band()
 }
 
+/// Validates decimated grayscale `R8` inputs for `shift` in `0..=2` (`1x`, `2x`, `4x`) and returns
+/// `(out_w, out_h)` if valid.
+fn check_r8_decim_dims(
+    src_len: usize,
+    src_width: usize,
+    src_height: usize,
+    stride: usize,
+    shift: u8,
+) -> Option<(usize, usize)> {
+    if shift > 2 || src_width == 0 || src_height == 0 || stride < src_width {
+        return None;
+    }
+    let out_w = src_width >> shift;
+    let out_h = src_height >> shift;
+    if out_w == 0 || out_h == 0 || out_w > 65535 || out_h > 65535 {
+        return None;
+    }
+    let last_sy = (out_h - 1) << shift;
+    let req = last_sy.checked_mul(stride)?.checked_add(src_width)?;
+    if src_len < req {
+        return None;
+    }
+    Some((out_w, out_h))
+}
+
+/// Encodes decimated grayscale `R8` MCU rows `mcu_row_range` (`8` output pixel rows per MCU row)
+/// with `2^SHIFT` subsampling (`SHIFT = 1` -> `2x`, `SHIFT = 2` -> `4x`) into `w` with DC
+/// predictor initialized to `0`. Returns `false` if `w` overflows.
+#[allow(clippy::too_many_arguments)]
+fn encode_r8_decim_mcu_rows<const SHIFT: u32>(
+    src: &[u8],
+    out_w: usize,
+    out_h: usize,
+    stride: usize,
+    qt_y: &QuantTable,
+    mcu_row_range: Range<usize>,
+    w: &mut BitWriter<'_>,
+) -> bool {
+    let mut dc_pred = 0i32;
+    let mut block = [0i32; 64];
+    let last_ox = out_w - 1;
+    let last_oy = out_h - 1;
+
+    for mcu_y in mcu_row_range {
+        let by = mcu_y * 8;
+        let full_y = by + 8 <= out_h;
+        let mut bx = 0usize;
+        while bx < out_w {
+            if full_y && bx + 8 <= out_w {
+                if SHIFT == 1 {
+                    for r in 0..8 {
+                        let row_off = ((by + r) << 1) * stride + (bx << 1);
+                        let srow = src[row_off..row_off + 16].as_chunks::<2>().0;
+                        let dst = &mut block[r * 8..r * 8 + 8];
+                        for (d, pair) in dst.iter_mut().zip(srow) {
+                            *d = i32::from(pair[0]) - 128;
+                        }
+                    }
+                } else {
+                    for r in 0..8 {
+                        let row_off = ((by + r) << 2) * stride + (bx << 2);
+                        let srow = src[row_off..row_off + 32].as_chunks::<4>().0;
+                        let dst = &mut block[r * 8..r * 8 + 8];
+                        for (d, quad) in dst.iter_mut().zip(srow) {
+                            *d = i32::from(quad[0]) - 128;
+                        }
+                    }
+                }
+            } else {
+                for r in 0..8 {
+                    let sy = (by + r).min(last_oy) << SHIFT;
+                    let row_off = sy * stride;
+                    let dst_off = r * 8;
+                    for c in 0..8 {
+                        let sx = (bx + c).min(last_ox) << SHIFT;
+                        block[dst_off + c] = i32::from(src[row_off + sx]) - 128;
+                    }
+                }
+            }
+            encode_block(
+                w,
+                &mut block,
+                qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut dc_pred,
+            );
+            if w.is_overflow() {
+                return false;
+            }
+            bx += 8;
+        }
+    }
+    true
+}
+
+/// Encodes an 8-bit grayscale (`R8`) image directly into a baseline JFIF grayscale JPEG
+/// (1-component `SOF0`, 8x8 MCUs) with integer power-of-two decimation (`shift = 0` -> `1x`,
+/// `shift = 1` -> `2x`, `shift = 2` -> `4x`; e.g. `640x480 -> 320x240` with `shift = 1`) in a
+/// single pass with zero intermediate buffer.
+///
+/// Output dimensions are `(src_width >> shift, src_height >> shift)`. Samples source pixel
+/// `(ox << shift, oy << shift)` directly so only `1 / 2^shift` source rows are read; the
+/// resulting JFIF bitstream is bit-for-bit identical to two-pass subsampling followed by
+/// [`r8_to_jpeg`]. Partial edge 8x8 MCUs are padded by edge replication; `quality` is clamped
+/// to `1..=100`.
+///
+/// Returns `Some(written_bytes)` on success, or `None` if `shift > 2`, output dimensions are
+/// outside `1..=65535`, `stride < src_width`, `src` is too short, or `out` is too small.
+pub fn r8_to_jpeg_decimated(
+    src: &[u8],
+    src_width: usize,
+    src_height: usize,
+    stride: usize,
+    shift: u8,
+    quality: u8,
+    out: &mut [u8],
+) -> Option<usize> {
+    if shift == 0 {
+        return r8_to_jpeg(src, src_width, src_height, stride, quality, out);
+    }
+    let (out_w, out_h) = check_r8_decim_dims(src.len(), src_width, src_height, stride, shift)?;
+
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    write_headers(&mut w, out_w as u16, out_h as u16, &qt_y, None, 0);
+    if w.is_overflow() {
+        return None;
+    }
+    let mcu_rows = out_h.div_ceil(8);
+    let ok = if shift == 1 {
+        encode_r8_decim_mcu_rows::<1>(src, out_w, out_h, stride, &qt_y, 0..mcu_rows, &mut w)
+    } else {
+        encode_r8_decim_mcu_rows::<2>(src, out_w, out_h, stride, &qt_y, 0..mcu_rows, &mut w)
+    };
+    if !ok {
+        return None;
+    }
+    w.finish()
+}
+
+/// Encodes decimated grayscale `R8` MCU rows `mcu_row_range` (`8` output pixel rows per MCU row)
+/// with `shift` in `0..=2` (`1x`, `2x`, `4x`) as an independent byte-aligned entropy-coded
+/// restart band (DC predictor starts at `0`, trailing partial byte `1`-padded per ITU-T T.81
+/// F.1.2.3, no headers, no `RST`/`EOI`).
+///
+/// Intended for parallel multi-core encoding combined via [`jpeg_write_headers_with_dri`]
+/// (`color = false`) and [`jpeg_stitch_restart_bands`].
+#[allow(clippy::too_many_arguments)]
+pub fn r8_jpeg_encode_mcu_rows_band_decimated(
+    src: &[u8],
+    src_width: usize,
+    src_height: usize,
+    stride: usize,
+    shift: u8,
+    quality: u8,
+    mcu_row_range: Range<usize>,
+    out: &mut [u8],
+) -> Option<usize> {
+    if shift == 0 {
+        return r8_jpeg_encode_mcu_rows_band(
+            src,
+            src_width,
+            src_height,
+            stride,
+            quality,
+            mcu_row_range,
+            out,
+        );
+    }
+    let (out_w, out_h) = check_r8_decim_dims(src.len(), src_width, src_height, stride, shift)?;
+    let total_mcu_rows = out_h.div_ceil(8);
+    if mcu_row_range.start > mcu_row_range.end || mcu_row_range.end > total_mcu_rows {
+        return None;
+    }
+    if mcu_row_range.is_empty() {
+        return Some(0);
+    }
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    let ok = if shift == 1 {
+        encode_r8_decim_mcu_rows::<1>(src, out_w, out_h, stride, &qt_y, mcu_row_range, &mut w)
+    } else {
+        encode_r8_decim_mcu_rows::<2>(src, out_w, out_h, stride, &qt_y, mcu_row_range, &mut w)
+    };
+    if !ok {
+        return None;
+    }
+    w.finish_band()
+}
+
 /// Unpacks one little-endian `RGB565` pixel into 8-bit `(R, G, B)` via bit replication.
 #[inline(always)]
 fn unpack_rgb565_le(px: u16) -> (u32, u32, u32) {

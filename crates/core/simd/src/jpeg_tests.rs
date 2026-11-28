@@ -1258,3 +1258,128 @@ fn rgb565_le_to_jpeg_decimated_and_dri_bands_match_two_pass_and_decode() {
         Some(0)
     );
 }
+
+#[test]
+fn r8_to_jpeg_decimated_and_dri_bands_match_two_pass_and_decode() {
+    use crate::jpeg::{r8_jpeg_encode_mcu_rows_band_decimated, r8_to_jpeg, r8_to_jpeg_decimated};
+
+    // 1. Bit-for-bit JFIF byte parity with two-pass subsampling + r8_to_jpeg across shift = 0, 1, 2,
+    //    standard and odd non-multiple-of-8 dimensions, and padded strides.
+    let cases: &[(usize, usize, usize, u8, u8, usize)] = &[
+        (320, 240, 328, 0, 60, 15), // 1x -> 320x240 (15+15 dual-core split)
+        (640, 480, 656, 1, 60, 15), // 2x -> 320x240 (15+15 dual-core split)
+        (640, 480, 640, 1, 75, 8),  // 2x -> 320x240 (8+8+8+6 quad-core split, uneven tail)
+        (640, 480, 648, 2, 60, 8),  // 4x -> 160x120 (8+7 dual-core split)
+        (67, 51, 75, 1, 65, 2),     // odd 2x -> 33x25 (non-multiple-of-8 both dims)
+        (79, 59, 87, 2, 70, 1),     // odd 4x -> 19x14 (non-multiple-of-8 both dims)
+    ];
+
+    for &(sw, sh, stride, shift, quality, band_mcu_rows) in cases {
+        let mut src = vec![0xAAu8; sh * stride];
+        for y in 0..sh {
+            for x in 0..sw {
+                let v = ((x.wrapping_mul(17) + y.wrapping_mul(29) + ((x ^ y) << 1)) & 0xFF) as u8;
+                src[y * stride + x] = v;
+            }
+        }
+        let ow = sw >> shift;
+        let oh = sh >> shift;
+
+        // Build two-pass subsampled R8 reference image.
+        let mut dec_r8 = vec![0u8; ow * oh];
+        for oy in 0..oh {
+            for ox in 0..ow {
+                dec_r8[oy * ow + ox] = src[(oy << shift) * stride + (ox << shift)];
+            }
+        }
+        let mut ref_jpg = vec![0u8; 64 * 1024];
+        let ref_n = r8_to_jpeg(&dec_r8, ow, oh, ow, quality, &mut ref_jpg).expect("ref r8 encode");
+
+        let mut got_jpg = vec![0u8; 64 * 1024];
+        let got_n = r8_to_jpeg_decimated(&src, sw, sh, stride, shift, quality, &mut got_jpg)
+            .expect("decim r8 encode");
+
+        assert_eq!(&got_jpg[..2], &[0xFF, 0xD8]);
+        assert_eq!(&got_jpg[got_n - 2..got_n], &[0xFF, 0xD9]);
+        assert_eq!(
+            &got_jpg[..got_n],
+            &ref_jpg[..ref_n],
+            "r8 decim shift={shift} {sw}x{sh}->{ow}x{oh}"
+        );
+
+        let dec_single = decode_baseline_jpeg(&got_jpg[..got_n]);
+        assert_eq!(dec_single.width, ow);
+        assert_eq!(dec_single.height, oh);
+        assert_eq!(dec_single.components, 1);
+
+        // Band-parallel monochrome DRI stitch parity: decoded pixels match single-pass bit-for-bit!
+        let ri = jpeg_restart_interval_mcus(ow, false, band_mcu_rows).expect("dri");
+        let mut hdr = vec![0u8; 1024];
+        let hdr_n = jpeg_write_headers_with_dri(ow, oh, quality, false, ri, &mut hdr).expect("hdr");
+        let total_rows = oh.div_ceil(8);
+        let mut band_bufs = Vec::new();
+        let mut r = 0usize;
+        while r < total_rows {
+            let end = (r + band_mcu_rows).min(total_rows);
+            let mut b = vec![0u8; 32 * 1024];
+            let bn = r8_jpeg_encode_mcu_rows_band_decimated(
+                &src,
+                sw,
+                sh,
+                stride,
+                shift,
+                quality,
+                r..end,
+                &mut b,
+            )
+            .expect("decim r8 band");
+            b.truncate(bn);
+            band_bufs.push(b);
+            r = end;
+        }
+        let slices: Vec<&[u8]> = band_bufs.iter().map(Vec::as_slice).collect();
+        let mut stitched = vec![0u8; 64 * 1024];
+        let stitched_n =
+            jpeg_stitch_restart_bands(&hdr[..hdr_n], &slices, &mut stitched).expect("stitch");
+        let dec_stitched = decode_baseline_jpeg(&stitched[..stitched_n]);
+        assert_eq!(
+            dec_stitched.pixels, dec_single.pixels,
+            "r8 decim shift={shift} dri {ow}x{oh}"
+        );
+    }
+
+    // 2. Invalid arguments & overflow return None cleanly.
+    let src = vec![0x80u8; 64 * 64];
+    let mut out = vec![0u8; 4096];
+    assert_eq!(
+        r8_to_jpeg_decimated(&src, 64, 64, 64, 3, 60, &mut out),
+        None
+    );
+    assert_eq!(r8_to_jpeg_decimated(&src, 0, 64, 64, 1, 60, &mut out), None);
+    assert_eq!(r8_to_jpeg_decimated(&src, 1, 64, 1, 1, 60, &mut out), None);
+    assert_eq!(r8_to_jpeg_decimated(&src, 64, 3, 64, 2, 60, &mut out), None);
+    assert_eq!(
+        r8_to_jpeg_decimated(&src, 64, 64, 63, 1, 60, &mut out),
+        None
+    );
+    assert_eq!(
+        r8_to_jpeg_decimated(&src[..10], 64, 64, 64, 1, 60, &mut out),
+        None
+    );
+    assert_eq!(
+        r8_to_jpeg_decimated(&src, 64, 64, 64, 1, 60, &mut out[..16]),
+        None
+    );
+    assert_eq!(
+        r8_jpeg_encode_mcu_rows_band_decimated(&src, 64, 64, 64, 3, 60, 0..1, &mut out),
+        None
+    );
+    assert_eq!(
+        r8_jpeg_encode_mcu_rows_band_decimated(&src, 64, 64, 64, 1, 60, 0..5, &mut out),
+        None
+    );
+    assert_eq!(
+        r8_jpeg_encode_mcu_rows_band_decimated(&src, 64, 64, 64, 1, 60, 2..2, &mut out),
+        Some(0)
+    );
+}
