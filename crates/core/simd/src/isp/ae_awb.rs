@@ -15059,6 +15059,193 @@ pub fn rgb565_be_to_btc4_decimated_band(
     );
 }
 
+#[inline(always)]
+const fn clamp_r8_tail_u32(w: u32, rem4: usize) -> u32 {
+    if rem4 == 1 {
+        let b = w & 0xFF;
+        b | (b << 8) | (b << 16) | (b << 24)
+    } else if rem4 == 2 {
+        let b = (w >> 8) & 0xFF;
+        (w & 0x0000_FFFF) | (b << 16) | (b << 24)
+    } else if rem4 == 3 {
+        let b = (w >> 16) & 0xFF;
+        (w & 0x00FF_FFFF) | (b << 24)
+    } else {
+        w
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+const fn sobel_word_nibble(
+    prev_sx: u32,
+    sx: Col4,
+    next_sx: u32,
+    prev_dy: u32,
+    dy: Col4,
+    next_dy: u32,
+    thresh: u32,
+) -> u32 {
+    let b0 =
+        ((sx.1.abs_diff(prev_sx) + (prev_dy + (dy.0 << 1) + dy.1).abs_diff(1020)) >= thresh) as u32;
+    let b1 = ((sx.2.abs_diff(sx.0) + (dy.0 + (dy.1 << 1) + dy.2).abs_diff(1020)) >= thresh) as u32;
+    let b2 = ((sx.3.abs_diff(sx.1) + (dy.1 + (dy.2 << 1) + dy.3).abs_diff(1020)) >= thresh) as u32;
+    let b3 =
+        ((next_sx.abs_diff(sx.2) + (dy.2 + (dy.3 << 1) + next_dy).abs_diff(1020)) >= thresh) as u32;
+    b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass zero-scratch 3x3 Sobel L1
+/// gradient magnitude (`|Gx| + |Gy| >= threshold`) thresholded directly into a 1-bpp LSB-first
+/// bitplane over rows `y_range`, returning the exact count of active edge pixels.
+///
+/// Uses separable 4-column SWAR vertical accumulators (`sobel_vcols_u32`) and packs 8 source `u32`
+/// words (32 pixels) directly into 1 aligned `u32` bitplane store with zero intermediate magnitude
+/// buffer, zero heap, zero floats, zero division, and zero `core::fmt`. Raw L1 magnitude spans
+/// `0..=2040`: for any `t: u8`, `threshold = 4 * (t as u16)` matches two-pass
+/// `sobel_mag_r8_band` + `r8_threshold_to_bitplane_band(..., t, false)` bit-for-bit.
+///
+/// Supports arbitrary `width_px >= 1`, `height >= 1` (including non-multiples of 4 and 32) with
+/// clamped borders, dirty-tail immunity on both source and destination, and zero-masked unused
+/// upper output bits. Lock-free and additive (`edge_pixels` sums associatively) across disjoint
+/// `y_range` N-core splits; returns `0` without touching `dst_bits_u32` on invalid inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_sobel_to_bitplane_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    threshold: u16,
+    dst_bits_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) -> u32 {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return 0;
+    }
+    let src_row_words = width_px.div_ceil(4);
+    let dst_row_words = width_px.div_ceil(32);
+    if src_stride_u32 < src_row_words || dst_stride_u32 < dst_row_words {
+        return 0;
+    }
+    let max_y = height - 1;
+    let last_src_row = y_range.end.min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_words))
+    else {
+        return 0;
+    };
+    let Some(req_dst) = (y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return 0;
+    };
+    if src_u32.len() < req_src || dst_bits_u32.len() < req_dst {
+        return 0;
+    }
+
+    // Maximum possible 3x3 Sobel L1 gradient is 4*255 + 4*255 = 2040.
+    if threshold > 2040 {
+        for y in y_range {
+            let drow = &mut dst_bits_u32[y * dst_stride_u32..y * dst_stride_u32 + dst_row_words];
+            for slot in drow.iter_mut() {
+                *slot = 0;
+            }
+        }
+        return 0;
+    }
+
+    let thresh = threshold as u32;
+    let rem4 = width_px & 3;
+    let last_sw = src_row_words - 1;
+    let last_bit = (width_px - 1) & 31;
+    let dst_tail_mask = u32::MAX >> (31 - last_bit);
+
+    let mut edge_pixels = 0u32;
+    let mut acc_edges = 0u32;
+    let mut batch = 0u32;
+
+    for y in y_range {
+        let yt = y.saturating_sub(1);
+        let yb = (y + 1).min(max_y);
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + src_row_words];
+        let rm = &src_u32[y * src_stride_u32..y * src_stride_u32 + src_row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + src_row_words];
+        let drow = &mut dst_bits_u32[y * dst_stride_u32..y * dst_stride_u32 + dst_row_words];
+
+        let (t0, m0, b0) = if last_sw == 0 && rem4 != 0 {
+            (
+                clamp_r8_tail_u32(rt[0], rem4),
+                clamp_r8_tail_u32(rm[0], rem4),
+                clamp_r8_tail_u32(rb[0], rem4),
+            )
+        } else {
+            (rt[0], rm[0], rb[0])
+        };
+        let (mut sx, mut dv) = sobel_vcols_u32(t0, m0, b0);
+        let mut prev_sx = sx.0;
+        let mut prev_dv = dv.0;
+        let mut bits = 0u32;
+
+        let mut sw = 0usize;
+        while sw < last_sw {
+            let next_sw = sw + 1;
+            let (tn, mn, bn) = if next_sw == last_sw && rem4 != 0 {
+                (
+                    clamp_r8_tail_u32(rt[next_sw], rem4),
+                    clamp_r8_tail_u32(rm[next_sw], rem4),
+                    clamp_r8_tail_u32(rb[next_sw], rem4),
+                )
+            } else {
+                (rt[next_sw], rm[next_sw], rb[next_sw])
+            };
+            let (nsx, ndv) = sobel_vcols_u32(tn, mn, bn);
+            let nib = sobel_word_nibble(prev_sx, sx, nsx.0, prev_dv, dv, ndv.0, thresh);
+            let slot = sw & 7;
+            bits |= nib << (slot << 2);
+            if slot == 7 {
+                drow[sw >> 3] = bits;
+                if bits != 0 {
+                    acc_edges = acc_edges.wrapping_add(popcount_bytes_u32(bits));
+                    batch += 1;
+                    if batch == 31 {
+                        edge_pixels = edge_pixels.saturating_add(sum_u8x4_lanes(acc_edges));
+                        acc_edges = 0;
+                        batch = 0;
+                    }
+                }
+                bits = 0;
+            }
+            prev_sx = sx.3;
+            prev_dv = dv.3;
+            sx = nsx;
+            dv = ndv;
+            sw = next_sw;
+        }
+
+        let nib = sobel_word_nibble(prev_sx, sx, sx.3, prev_dv, dv, dv.3, thresh);
+        bits |= nib << ((last_sw & 7) << 2);
+        bits &= dst_tail_mask;
+        drow[dst_row_words - 1] = bits;
+        if bits != 0 {
+            acc_edges = acc_edges.wrapping_add(popcount_bytes_u32(bits));
+            batch += 1;
+            if batch == 31 {
+                edge_pixels = edge_pixels.saturating_add(sum_u8x4_lanes(acc_edges));
+                acc_edges = 0;
+                batch = 0;
+            }
+        }
+    }
+
+    if batch != 0 {
+        edge_pixels = edge_pixels.saturating_add(sum_u8x4_lanes(acc_edges));
+    }
+    edge_pixels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -26917,6 +27104,217 @@ mod tests {
         rgb565_be_to_btc4_decimated_band(&ok, 1, 4, 4, 4, 4, 0..1, &mut dst);
         rgb565_be_to_btc4_decimated_band(&ok[..2], 2, 4, 4, 4, 4, 0..1, &mut dst);
         rgb565_be_to_btc4_decimated_band(&ok, 2, 4, 4, 8, 4, 0..1, &mut dst[..1]);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn r8_sobel_to_bitplane_matches_scalar_two_pass_edges_and_splits() {
+        let cases: &[(usize, usize, usize, usize)] = &[
+            (1, 1, 0, 0),
+            (2, 1, 1, 0),
+            (3, 2, 0, 1),
+            (4, 4, 1, 1),
+            (5, 5, 2, 1),
+            (7, 6, 1, 2),
+            (30, 7, 1, 1),
+            (31, 8, 2, 0),
+            (32, 9, 0, 2),
+            (33, 10, 1, 1),
+            (63, 11, 2, 1),
+            (64, 12, 0, 1),
+            (65, 13, 1, 2),
+            (97, 17, 2, 2),
+        ];
+
+        for &(w, h, s_pad, d_pad) in cases {
+            let s_words = w.div_ceil(4);
+            let d_words = w.div_ceil(32);
+            let s_stride = s_words + s_pad;
+            let d_stride = d_words + d_pad;
+            let d_tail_mask = u32::MAX >> (31 - ((w - 1) & 31));
+
+            let mut img = vec![0u8; w * h];
+            let mut src_u32 = vec![0xCAFE_BABEu32; h * s_stride];
+            let mut rng = (w as u32).wrapping_mul(2654435761) ^ (h as u32).wrapping_mul(2246822519);
+            for y in 0..h {
+                for x in 0..w {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    // Mix flat regions, step edges, and texture.
+                    img[y * w + x] = if x < w / 3 && y < h / 2 {
+                        32
+                    } else if x >= (2 * w) / 3 && y >= h / 2 {
+                        220
+                    } else {
+                        (rng >> 24) as u8
+                    };
+                }
+                for wi in 0..s_words {
+                    let mut bytes = [0xEEu8; 4]; // dirty tail bytes past w
+                    for (lane, slot) in bytes.iter_mut().enumerate() {
+                        let x = wi * 4 + lane;
+                        if x < w {
+                            *slot = img[y * w + x];
+                        }
+                    }
+                    src_u32[y * s_stride + wi] = u32::from_le_bytes(bytes);
+                }
+            }
+
+            // Scalar exact 3x3 Sobel L1 magnitude oracle: |Gx| + |Gy|.
+            let mut mag_l1 = vec![0u16; w * h];
+            let get = |x: usize, y: usize| -> i32 { img[y * w + x] as i32 };
+            for y in 0..h {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(h - 1);
+                for x in 0..w {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(w - 1);
+                    let gx = -get(xm, ym) - 2 * get(xm, y) - get(xm, yp)
+                        + get(xp, ym)
+                        + 2 * get(xp, y)
+                        + get(xp, yp);
+                    let gy = -get(xm, ym) - 2 * get(x, ym) - get(xp, ym)
+                        + get(xm, yp)
+                        + 2 * get(x, yp)
+                        + get(xp, yp);
+                    mag_l1[y * w + x] = (gx.abs() + gy.abs()) as u16;
+                }
+            }
+
+            // Verify two-pass parity against crate::mcu::sobel_mag_r8_band + threshold for t in {0, 16, 64, 255}.
+            let mut two_pass_mag = vec![0u8; w * h];
+            crate::mcu::sobel_mag_r8_band(&img, w, w, h, &mut two_pass_mag, w, 0..h);
+
+            let sentinel = 0x5A5A_A5A5u32;
+            for thresh in [0u16, 1, 64, 255, 256, 1020, 2040, 2041, u16::MAX] {
+                let mut want_bits = vec![sentinel; h * d_stride];
+                let mut want_cnt = 0u32;
+                for y in 0..h {
+                    for wi in 0..d_words {
+                        want_bits[y * d_stride + wi] = 0;
+                    }
+                    for x in 0..w {
+                        if mag_l1[y * w + x] >= thresh {
+                            want_bits[y * d_stride + (x >> 5)] |= 1u32 << (x & 31);
+                            want_cnt += 1;
+                        }
+                    }
+                }
+
+                // When thresh == 4 * t (for t: u8), confirm two-pass sobel_mag_r8_band parity!
+                if thresh <= 1020 && (thresh & 3) == 0 {
+                    let t8 = (thresh >> 2) as u8;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let expected_bit = two_pass_mag[y * w + x] >= t8;
+                            let l1_bit = mag_l1[y * w + x] >= thresh;
+                            assert_eq!(expected_bit, l1_bit, "two-pass equivalence {w}x{h} t={t8}");
+                        }
+                    }
+                }
+
+                let mut got_bits = vec![sentinel; h * d_stride];
+                let got_cnt = r8_sobel_to_bitplane_band(
+                    &src_u32,
+                    s_stride,
+                    w,
+                    h,
+                    thresh,
+                    &mut got_bits,
+                    d_stride,
+                    0..h,
+                );
+                assert_eq!(got_cnt, want_cnt, "edge_pixels {w}x{h} thresh={thresh}");
+                assert_eq!(got_bits, want_bits, "bits {w}x{h} thresh={thresh}");
+
+                if thresh == 0 {
+                    assert_eq!(got_cnt, (w * h) as u32);
+                } else if thresh > 2040 {
+                    assert_eq!(got_cnt, 0);
+                }
+
+                // Unused upper tail bits strictly zero & stride padding untouched.
+                for y in 0..h {
+                    assert_eq!(got_bits[y * d_stride + d_words - 1] & !d_tail_mask, 0);
+                    for p in d_words..d_stride {
+                        assert_eq!(got_bits[y * d_stride + p], sentinel);
+                    }
+                }
+
+                // 3-way uneven split parity.
+                if h >= 3 && (thresh == 64 || thresh == 255) {
+                    let s1 = 1usize;
+                    let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                    let mut sp_bits = vec![sentinel; h * d_stride];
+                    let c0 = r8_sobel_to_bitplane_band(
+                        &src_u32,
+                        s_stride,
+                        w,
+                        h,
+                        thresh,
+                        &mut sp_bits,
+                        d_stride,
+                        0..s1,
+                    );
+                    assert_eq!(
+                        &sp_bits[s1 * d_stride..],
+                        &vec![sentinel; (h - s1) * d_stride][..],
+                        "r8_sobel_to_bitplane leaked past y_range"
+                    );
+                    let c1 = r8_sobel_to_bitplane_band(
+                        &src_u32,
+                        s_stride,
+                        w,
+                        h,
+                        thresh,
+                        &mut sp_bits,
+                        d_stride,
+                        s1..s2,
+                    );
+                    let c2 = if s2 < h {
+                        r8_sobel_to_bitplane_band(
+                            &src_u32,
+                            s_stride,
+                            w,
+                            h,
+                            thresh,
+                            &mut sp_bits,
+                            d_stride,
+                            s2..h,
+                        )
+                    } else {
+                        0
+                    };
+                    assert_eq!(c0 + c1 + c2, want_cnt, "split edge_pixels {w}x{h}");
+                    assert_eq!(sp_bits, want_bits, "split bits {w}x{h}");
+                }
+            }
+        }
+
+        // Invalid inputs return 0 and leave destination untouched.
+        let ok = [0x8080_8080u32; 8];
+        let sentinel = [0x9988_7766u32; 4];
+        let mut dst = sentinel;
+        assert_eq!(
+            r8_sobel_to_bitplane_band(&ok, 1, 0, 2, 100, &mut dst, 1, 0..2),
+            0
+        );
+        assert_eq!(
+            r8_sobel_to_bitplane_band(&ok, 1, 4, 0, 100, &mut dst, 1, 0..0),
+            0
+        );
+        assert_eq!(
+            r8_sobel_to_bitplane_band(&ok, 1, 4, 2, 100, &mut dst, 1, 0..3),
+            0
+        );
+        assert_eq!(
+            r8_sobel_to_bitplane_band(&ok, 1, 8, 2, 100, &mut dst, 1, 0..2),
+            0
+        );
+        assert_eq!(
+            r8_sobel_to_bitplane_band(&ok[..1], 1, 4, 2, 100, &mut dst, 1, 0..2),
+            0
+        );
         assert_eq!(dst, sentinel);
     }
 }
