@@ -115,7 +115,8 @@ pub use ae_awb::{
     r8_otsu_threshold, r8_otsu_threshold_image, remap_r8_bilinear_band, remap_uyvy_luma_to_r8_band,
     rgb565_le_frame_health_band, sharpen_3x3_r8_band, sharpen_3x3_r8_row, uyvy_ae_stats_band,
     uyvy_frame_health_band, uyvy_luma_histogram_band, uyvy_to_btc4_decimated_band,
-    uyvy_to_btc4_lut_decimated_band, uyvy_to_r8_decimated_band, uyvy_to_r8_lut_decimated_band,
+    uyvy_to_btc4_lut_decimated_band, uyvy_to_r8_box8_band, uyvy_to_r8_decimated_band,
+    uyvy_to_r8_lut_decimated_band, uyvy_to_r8_pyramid_4x_8x_band, uyvy_to_r8_pyramid_band,
     uyvy_to_r8_roi_band, uyvy_to_rgb565_le_decimated_band, uyvy_to_rgb565_le_roi_scale_band,
 };
 pub use bayer8::{

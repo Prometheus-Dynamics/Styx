@@ -6409,6 +6409,255 @@ pub fn remap_uyvy_luma_to_r8_band(
     }
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`) 8×8 box-average decimator from packed `YUV422`
+/// `UYVY` (`[U0, Y0, V0, Y1]` per `u32`) directly to `R8` grayscale (`4` pixels per `u32`, exact
+/// `(sum + 32) >> 6`, e.g. `1280×960 -> 160×120`).
+///
+/// Accumulates 4 adjacent `8×8` cells (`16` contiguous `u32` words = `64 B` cache line per source
+/// row) in 4 SWAR 16-bit lane accumulators (max `32 * 255 = 8160` per lane, zero overflow).
+/// Writes rows `dst_y_range` into `dst_band_u32` starting at band-local row `0` with bit-exact
+/// N-core band split parity. Requires `dst_width_px` a non-zero multiple of `4` and sufficient
+/// slice lengths; returns without writing on invalid inputs (zero floats, zero division, zero
+/// `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_r8_box8_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_width_px: usize,
+    dst_y_range: Range<usize>,
+) {
+    if dst_width_px == 0 || (dst_width_px & 3) != 0 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_words = dst_width_px / 4;
+    let Some(src_words) = dst_width_px.checked_mul(4) else {
+        return;
+    };
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(last_src_row) = dst_y_range
+        .end
+        .checked_mul(8)
+        .and_then(|n| n.checked_sub(1))
+    else {
+        return;
+    };
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    const Y_MASK: u32 = 0x00FF_00FF;
+    let y_start = dst_y_range.start;
+
+    for oy in dst_y_range {
+        let sy = oy * 8;
+        let d_off = (oy - y_start) * dst_stride_u32;
+        let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+        for (dw, d) in drow.iter_mut().enumerate() {
+            let mut a0 = 0u32;
+            let mut a1 = 0u32;
+            let mut a2 = 0u32;
+            let mut a3 = 0u32;
+            let mut row = sy * src_stride_u32 + dw * 16;
+            let mut dy = 0usize;
+            while dy < 8 {
+                let s = &src_u32[row..row + 16];
+                a0 += ((s[0] >> 8) & Y_MASK)
+                    + ((s[1] >> 8) & Y_MASK)
+                    + ((s[2] >> 8) & Y_MASK)
+                    + ((s[3] >> 8) & Y_MASK);
+                a1 += ((s[4] >> 8) & Y_MASK)
+                    + ((s[5] >> 8) & Y_MASK)
+                    + ((s[6] >> 8) & Y_MASK)
+                    + ((s[7] >> 8) & Y_MASK);
+                a2 += ((s[8] >> 8) & Y_MASK)
+                    + ((s[9] >> 8) & Y_MASK)
+                    + ((s[10] >> 8) & Y_MASK)
+                    + ((s[11] >> 8) & Y_MASK);
+                a3 += ((s[12] >> 8) & Y_MASK)
+                    + ((s[13] >> 8) & Y_MASK)
+                    + ((s[14] >> 8) & Y_MASK)
+                    + ((s[15] >> 8) & Y_MASK);
+                row += src_stride_u32;
+                dy += 1;
+            }
+            let y0 = ((a0 & 0xFFFF) + (a0 >> 16) + 32) >> 6;
+            let y1 = ((a1 & 0xFFFF) + (a1 >> 16) + 32) >> 6;
+            let y2 = ((a2 & 0xFFFF) + (a2 >> 16) + 32) >> 6;
+            let y3 = ((a3 & 0xFFFF) + (a3 >> 16) + 32) >> 6;
+            *d = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`) multi-scale `2× / 4× / 8×` `UYVY -> R8` box
+/// pyramid decimator over destination rows `dst_y_range`.
+///
+/// Dispatches `decimation` in `{2, 4}` to [`uyvy_to_r8_decimated_band`] and `8` to
+/// [`uyvy_to_r8_box8_band`] with bit-exact N-core band split parity; returns without writing on
+/// unsupported scales or invalid dimensions (`sb = 0`, zero floats, zero `core::fmt`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_r8_pyramid_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_width_px: usize,
+    decimation: usize,
+    dst_y_range: Range<usize>,
+) {
+    match decimation {
+        2 | 4 => uyvy_to_r8_decimated_band(
+            src_u32,
+            src_stride_u32,
+            dst_band_u32,
+            dst_stride_u32,
+            dst_width_px,
+            decimation,
+            dst_y_range,
+        ),
+        8 => uyvy_to_r8_box8_band(
+            src_u32,
+            src_stride_u32,
+            dst_band_u32,
+            dst_stride_u32,
+            dst_width_px,
+            dst_y_range,
+        ),
+        _ => {}
+    }
+}
+
+#[inline(always)]
+const fn avg_2x2_r8_pair_u32(top_lo: u32, top_hi: u32, bot_lo: u32, bot_hi: u32) -> u32 {
+    const MASK: u32 = 0x00FF_00FF;
+    let s_lo = (top_lo & MASK) + (bot_lo & MASK) + ((top_lo >> 8) & MASK) + ((bot_lo >> 8) & MASK);
+    let s_hi = (top_hi & MASK) + (bot_hi & MASK) + ((top_hi >> 8) & MASK) + ((bot_hi >> 8) & MASK);
+    let o0 = ((s_lo & 0xFFFF) + 2) >> 2;
+    let o1 = ((s_lo >> 16) + 2) >> 2;
+    let o2 = ((s_hi & 0xFFFF) + 2) >> 2;
+    let o3 = ((s_hi >> 16) + 2) >> 2;
+    o0 | (o1 << 8) | (o2 << 16) | (o3 << 24)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`) single-pass simultaneous `4× + 8×` `UYVY -> R8`
+/// pyramid builder (e.g. `1280×960 UYVY -> 320×240 + 160×120 R8` in **one** sequential read pass
+/// over the source buffer).
+///
+/// For each coarse output row `oy8` in `dst8_y_range` (`0..dst8_height`), reads source rows
+/// `oy8 * 8 .. oy8 * 8 + 8` **once** (4 rows at a time), writes two `4×` rows into `dst4_band_u32`
+/// (bit-exact with [`uyvy_to_r8_decimated_band`] at `decimation = 4`), and computes the
+/// corresponding `8×` row into `dst8_band_u32` purely in registers as the exact 2×2 box average
+/// of the `4×` output (`(t0 + t1 + b0 + b1 + 2) >> 2`, zero extra source reads).
+///
+/// Requires `dst8_width_px` a non-zero multiple of `4` (`dst4_width_px = dst8_width_px * 2`,
+/// `src_width_px = dst8_width_px * 8`) and sufficient slice lengths; returns without writing on
+/// invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_r8_pyramid_4x_8x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    dst4_band_u32: &mut [u32],
+    dst4_stride_u32: usize,
+    dst8_band_u32: &mut [u32],
+    dst8_stride_u32: usize,
+    dst8_width_px: usize,
+    dst8_y_range: Range<usize>,
+) {
+    if dst8_width_px == 0 || (dst8_width_px & 3) != 0 || dst8_y_range.is_empty() {
+        return;
+    }
+    let dst8_words = dst8_width_px / 4;
+    let Some(dst4_words) = dst8_words.checked_mul(2) else {
+        return;
+    };
+    let Some(src_words) = dst8_width_px.checked_mul(4) else {
+        return;
+    };
+    if src_stride_u32 < src_words || dst4_stride_u32 < dst4_words || dst8_stride_u32 < dst8_words {
+        return;
+    }
+    let out_rows8 = dst8_y_range.end - dst8_y_range.start;
+    let Some(out_rows4) = out_rows8.checked_mul(2) else {
+        return;
+    };
+    let Some(last_src_row) = dst8_y_range
+        .end
+        .checked_mul(8)
+        .and_then(|n| n.checked_sub(1))
+    else {
+        return;
+    };
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let Some(req_dst4) = (out_rows4 - 1)
+        .checked_mul(dst4_stride_u32)
+        .and_then(|n| n.checked_add(dst4_words))
+    else {
+        return;
+    };
+    let Some(req_dst8) = (out_rows8 - 1)
+        .checked_mul(dst8_stride_u32)
+        .and_then(|n| n.checked_add(dst8_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst4_band_u32.len() < req_dst4 || dst8_band_u32.len() < req_dst8 {
+        return;
+    }
+
+    let y8_start = dst8_y_range.start;
+    for oy8 in dst8_y_range {
+        let local_y8 = oy8 - y8_start;
+        let local_y4 = local_y8 * 2;
+        let sy_top = oy8 * 8;
+        let sy_bot = sy_top + 4;
+
+        let Some((d4_top_all, d4_bot_all)) =
+            dst4_band_u32[local_y4 * dst4_stride_u32..].split_at_mut_checked(dst4_stride_u32)
+        else {
+            break;
+        };
+        let (d4_top, _) = d4_top_all[..dst4_words].as_chunks_mut::<2>();
+        let (d4_bot, _) = d4_bot_all[..dst4_words].as_chunks_mut::<2>();
+        let d8_off = local_y8 * dst8_stride_u32;
+        let d8_row = &mut dst8_band_u32[d8_off..d8_off + dst8_words];
+
+        for (dw8, ((t4, b4), d8)) in d4_top.iter_mut().zip(d4_bot).zip(d8_row).enumerate() {
+            let sx_w = dw8 * 16;
+            let top_lo = uyvy_box4x4_y4(src_u32, src_stride_u32, sy_top, sx_w);
+            let top_hi = uyvy_box4x4_y4(src_u32, src_stride_u32, sy_top, sx_w + 8);
+            let bot_lo = uyvy_box4x4_y4(src_u32, src_stride_u32, sy_bot, sx_w);
+            let bot_hi = uyvy_box4x4_y4(src_u32, src_stride_u32, sy_bot, sx_w + 8);
+            t4[0] = top_lo;
+            t4[1] = top_hi;
+            b4[0] = bot_lo;
+            b4[1] = bot_hi;
+            *d8 = avg_2x2_r8_pair_u32(top_lo, top_hi, bot_lo, bot_hi);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9722,5 +9971,165 @@ mod tests {
             build_radial_undistort_grid_q4(w, h, fx_q8, fy_q8, cx_q8, cy_q8, 0, 0, 16, &mut tiny)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn uyvy_to_r8_box8_and_pyramid_4x_8x_match_oracles_and_splits() {
+        let u32s_to_bytes = |v: &[u32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &w in v {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        let dw8 = 16usize;
+        let dh8 = 9usize;
+        let dw4 = dw8 * 2;
+        let dh4 = dh8 * 2;
+        let sw = dw8 * 8; // 128
+        let sh = dh8 * 8; // 72
+        let src_words = sw / 2;
+        let src_stride = src_words + 3;
+
+        let mut src = vec![0xDEAD_BEEFu32; sh * src_stride];
+        for y in 0..sh {
+            for wx in 0..src_words {
+                let x0 = wx * 2;
+                let x1 = x0 + 1;
+                let y0 = ((x0 * 5 + y * 9 + ((x0 ^ y) & 15) * 7) & 0xFF) as u32;
+                let y1 = ((x1 * 5 + y * 9 + ((x1 ^ y) & 15) * 7) & 0xFF) as u32;
+                let u = ((x0 * 3 + y) & 0xFF) as u32;
+                let v = ((x0 + y * 3) & 0xFF) as u32;
+                src[y * src_stride + wx] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+            }
+        }
+
+        // 1. Exact scalar 8x8 box oracle: (sum_64 + 32) >> 6.
+        let d8_words = dw8 / 4;
+        let d8_stride = d8_words + 2;
+        let mut want_box8 = vec![0x5A5A_5A5Au32; dh8 * d8_stride];
+        for oy in 0..dh8 {
+            for ox_w in 0..d8_words {
+                let mut packed = 0u32;
+                for k in 0..4 {
+                    let ox = ox_w * 4 + k;
+                    let mut sum = 0u32;
+                    for dy in 0..8 {
+                        for dx in 0..8 {
+                            let sx = ox * 8 + dx;
+                            let sy = oy * 8 + dy;
+                            let w = src[sy * src_stride + sx / 2];
+                            sum += if (sx & 1) == 0 {
+                                (w >> 8) & 0xFF
+                            } else {
+                                w >> 24
+                            };
+                        }
+                    }
+                    packed |= ((sum + 32) >> 6) << (k * 8);
+                }
+                want_box8[oy * d8_stride + ox_w] = packed;
+            }
+        }
+
+        let mut got_box8 = vec![0x5A5A_5A5Au32; dh8 * d8_stride];
+        uyvy_to_r8_box8_band(&src, src_stride, &mut got_box8, d8_stride, dw8, 0..dh8);
+        assert_eq!(got_box8, want_box8, "uyvy_to_r8_box8_band oracle");
+
+        let mut got_pyr8 = vec![0x5A5A_5A5Au32; dh8 * d8_stride];
+        uyvy_to_r8_pyramid_band(&src, src_stride, &mut got_pyr8, d8_stride, dw8, 8, 0..dh8);
+        assert_eq!(got_pyr8, want_box8, "uyvy_to_r8_pyramid_band(8)");
+
+        // 3-way band split parity for box8.
+        let mut sp_box8 = vec![0x5A5A_5A5Au32; dh8 * d8_stride];
+        let (a0, rest) = sp_box8.split_at_mut(2 * d8_stride);
+        let (a1, a2) = rest.split_at_mut(3 * d8_stride);
+        uyvy_to_r8_box8_band(&src, src_stride, a0, d8_stride, dw8, 0..2);
+        uyvy_to_r8_box8_band(&src, src_stride, a1, d8_stride, dw8, 2..5);
+        uyvy_to_r8_box8_band(&src, src_stride, a2, d8_stride, dw8, 5..dh8);
+        assert_eq!(sp_box8, want_box8, "box8 3-way split");
+
+        // 2. Simultaneous single-pass 4x + 8x pyramid vs two-pass oracle + tight last-row + splits.
+        let d4_words = dw4 / 4;
+        let d4_stride = d4_words + 2;
+        let mut want4 = vec![0x3C3C_3C3Cu32; dh4 * d4_stride];
+        uyvy_to_r8_decimated_band(&src, src_stride, &mut want4, d4_stride, dw4, 4, 0..dh4);
+
+        // Compute scalar 2x2 average of want4 as oracle for dst8.
+        let mut want8_from4 = vec![0x6B6B_6B6Bu32; dh8 * d8_stride];
+        for oy8 in 0..dh8 {
+            let r0 = u32s_to_bytes(&want4[(oy8 * 2) * d4_stride..(oy8 * 2) * d4_stride + d4_words]);
+            let r1 = u32s_to_bytes(
+                &want4[(oy8 * 2 + 1) * d4_stride..(oy8 * 2 + 1) * d4_stride + d4_words],
+            );
+            for ox_w in 0..d8_words {
+                let mut packed = 0u32;
+                for k in 0..4 {
+                    let ox8 = ox_w * 4 + k;
+                    let s = r0[ox8 * 2] as u32
+                        + r0[ox8 * 2 + 1] as u32
+                        + r1[ox8 * 2] as u32
+                        + r1[ox8 * 2 + 1] as u32;
+                    packed |= ((s + 2) >> 2) << (k * 8);
+                }
+                want8_from4[oy8 * d8_stride + ox_w] = packed;
+            }
+        }
+
+        let mut got4 = vec![0x3C3C_3C3Cu32; dh4 * d4_stride];
+        let mut got8 = vec![0x6B6B_6B6Bu32; dh8 * d8_stride];
+        uyvy_to_r8_pyramid_4x_8x_band(
+            &src,
+            src_stride,
+            &mut got4,
+            d4_stride,
+            &mut got8,
+            d8_stride,
+            dw8,
+            0..dh8,
+        );
+        assert_eq!(got4, want4, "pyramid 4x matches decimated(4)");
+        assert_eq!(got8, want8_from4, "pyramid 8x matches 2x2 average of 4x");
+
+        // Tight last-row buffers on both dst4 and dst8.
+        let tight4_len = (dh4 - 1) * d4_stride + d4_words;
+        let tight8_len = (dh8 - 1) * d8_stride + d8_words;
+        let mut t4 = vec![0x3C3C_3C3Cu32; tight4_len];
+        let mut t8 = vec![0x6B6B_6B6Bu32; tight8_len];
+        uyvy_to_r8_pyramid_4x_8x_band(
+            &src,
+            src_stride,
+            &mut t4,
+            d4_stride,
+            &mut t8,
+            d8_stride,
+            dw8,
+            0..dh8,
+        );
+        assert_eq!(t4, want4[..tight4_len], "tight dst4");
+        assert_eq!(t8, want8_from4[..tight8_len], "tight dst8");
+
+        // 3-way uneven band split parity for simultaneous 4x + 8x.
+        let mut sp4 = vec![0x3C3C_3C3Cu32; dh4 * d4_stride];
+        let mut sp8 = vec![0x6B6B_6B6Bu32; dh8 * d8_stride];
+        let (f0, f_rest) = sp4.split_at_mut(4 * d4_stride);
+        let (f1, f2) = f_rest.split_at_mut(6 * d4_stride);
+        let (e0, e_rest) = sp8.split_at_mut(2 * d8_stride);
+        let (e1, e2) = e_rest.split_at_mut(3 * d8_stride);
+        uyvy_to_r8_pyramid_4x_8x_band(&src, src_stride, f0, d4_stride, e0, d8_stride, dw8, 0..2);
+        uyvy_to_r8_pyramid_4x_8x_band(&src, src_stride, f1, d4_stride, e1, d8_stride, dw8, 2..5);
+        uyvy_to_r8_pyramid_4x_8x_band(&src, src_stride, f2, d4_stride, e2, d8_stride, dw8, 5..dh8);
+        assert_eq!(sp4, want4, "pyramid 4x 3-way split");
+        assert_eq!(sp8, want8_from4, "pyramid 8x 3-way split");
+
+        // Invalid inputs are safe no-ops.
+        let mut g4 = [0xBEEF_0001u32; 8];
+        let mut g8 = [0xBEEF_0002u32; 8];
+        uyvy_to_r8_pyramid_band(&src, src_stride, &mut g8, 4, 16, 3, 0..2);
+        uyvy_to_r8_box8_band(&src, src_stride, &mut g8, 4, 6, 0..2);
+        uyvy_to_r8_pyramid_4x_8x_band(&src, src_stride, &mut g4, 2, &mut g8, 4, 16, 0..2);
+        assert_eq!(g4, [0xBEEF_0001u32; 8]);
+        assert_eq!(g8, [0xBEEF_0002u32; 8]);
     }
 }
