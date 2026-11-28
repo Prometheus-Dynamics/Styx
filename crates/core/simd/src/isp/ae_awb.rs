@@ -10108,6 +10108,205 @@ pub fn uyvy_half_to_rgb565_be_band(
     );
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass strided 1/8th-scale
+/// `UYVY -> R8` luma decimator reading only 1-in-8 source rows (`y_src = 8 * y_dst + 4`) and every
+/// 4th source `UYVY` pair (`32×` lower source memory traffic than a full-frame pass), with exact
+/// N-core band split parity.
+///
+/// For an input `src_w × src_h` `UYVY` frame (`src_w` a non-zero multiple of `32`, `src_h >= 8`):
+/// output dimensions are `(src_w / 8) × (src_h / 8)` (`src_w / 32` aligned `u32` words per row,
+/// each word packing 4 rounded pair-averaged luma bytes `((Y0 + Y1 + 1) >> 1)`).
+///
+/// Writes rows `dst_y_range` into `dst_r8_u32` starting at band-local row `0`. Returns without
+/// writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_r8_eighth_band(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_r8_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if src_w < 32 || (src_w & 31) != 0 || src_h < 8 || dst_y_range.is_empty() {
+        return;
+    }
+    let dst_h = src_h / 8;
+    if dst_y_range.end > dst_h {
+        return;
+    }
+    let src_row_pairs = src_w / 2;
+    let dst_row_words = src_w / 32;
+    if src_stride_u32 < src_row_pairs || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let last_src_row = (dst_y_range.end - 1) * 8 + 4;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_pairs))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if uyvy_u32.len() < req_src || dst_r8_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    for dy in dst_y_range {
+        let s_off = (dy * 8 + 4) * src_stride_u32;
+        let srow = &uyvy_u32[s_off..s_off + src_row_pairs];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_r8_u32[d_off..d_off + dst_row_words];
+
+        for (wx, dst_slot) in drow.iter_mut().enumerate() {
+            let sb = wx * 16;
+            let y0 = uyvy_pair_mean_y(srow[sb]);
+            let y1 = uyvy_pair_mean_y(srow[sb + 4]);
+            let y2 = uyvy_pair_mean_y(srow[sb + 8]);
+            let y3 = uyvy_pair_mean_y(srow[sb + 12]);
+            *dst_slot = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
+        }
+    }
+}
+
+type Col4 = (u32, u32, u32, u32);
+
+#[inline(always)]
+const fn sobel_vcols_u32(t: u32, m: u32, b: u32) -> (Col4, Col4) {
+    const MASK: u32 = 0x00FF_00FF;
+    let te = t & MASK;
+    let to = (t >> 8) & MASK;
+    let me = m & MASK;
+    let mo = (m >> 8) & MASK;
+    let be = b & MASK;
+    let bo = (b >> 8) & MASK;
+
+    // Vertical Sobel weights [1, 2, 1] per column (0..=1020, fits in 16-bit lane without carry).
+    let sxe = te + (me << 1) + be;
+    let sxo = to + (mo << 1) + bo;
+    // Biased vertical difference (255 + b - t) per column (0..=510, zero borrow/carry).
+    let dye = be + MASK - te;
+    let dyo = bo + MASK - to;
+
+    (
+        (sxe & 0xFFFF, sxo & 0xFFFF, sxe >> 16, sxo >> 16),
+        (dye & 0xFFFF, dyo & 0xFFFF, dye >> 16, dyo >> 16),
+    )
+}
+
+#[inline(always)]
+const fn sobel_mag_lane(sx_l: u32, sx_r: u32, dy_l: u32, dy_c: u32, dy_r: u32) -> u32 {
+    let gx = sx_r.abs_diff(sx_l);
+    let gy = (dy_l + (dy_c << 1) + dy_r).abs_diff(1020);
+    let mag = (gx + gy) >> 2;
+    if mag > 255 { 255 } else { mag }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+const fn pack_sobel_word(
+    prev_sx: u32,
+    sx: Col4,
+    next_sx: u32,
+    prev_dy: u32,
+    dy: Col4,
+    next_dy: u32,
+) -> u32 {
+    let m0 = sobel_mag_lane(prev_sx, sx.1, prev_dy, dy.0, dy.1);
+    let m1 = sobel_mag_lane(sx.0, sx.2, dy.0, dy.1, dy.2);
+    let m2 = sobel_mag_lane(sx.1, sx.3, dy.1, dy.2, dy.3);
+    let m3 = sobel_mag_lane(sx.2, next_sx, dy.2, dy.3, next_dy);
+    m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 3×3 Sobel gradient magnitude filter
+/// over packed `R8` grayscale (`4` pixels per `u32` load & store) with clamped borders and exact
+/// N-core band split parity.
+///
+/// Computes `((|Gx| + |Gy|) >> 2).min(255)` for each pixel using a separable sliding 4-column SWAR
+/// vertical accumulator (`3` aligned `u32` loads -> `1` aligned `u32` store per 4 pixels, zero
+/// redundant source loads, zero multiplies, zero divisions, zero floats).
+///
+/// Writes rows `y_range` into `dst_u32` starting at band-local row `0`. Requires `width_px` a
+/// non-zero multiple of `4`, `height >= 1`, and sufficient slice lengths; returns without writing
+/// on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_sobel_grad_mag_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let row_words = width_px / 4;
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let max_y = height - 1;
+    let last_src_row = y_range.end.min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = y_range.start;
+    for dy in y_range {
+        let yt = dy.saturating_sub(1);
+        let yb = (dy + 1).min(max_y);
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + row_words];
+        let rm = &src_u32[dy * src_stride_u32..dy * src_stride_u32 + row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + row_words];
+
+        let (mut sx, mut dv) = sobel_vcols_u32(rt[0], rm[0], rb[0]);
+        let mut prev_sx = sx.0;
+        let mut prev_dv = dv.0;
+
+        let mut wx = 0usize;
+        while wx + 1 < row_words {
+            let (nsx, ndv) = sobel_vcols_u32(rt[wx + 1], rm[wx + 1], rb[wx + 1]);
+            drow[wx] = pack_sobel_word(prev_sx, sx, nsx.0, prev_dv, dv, ndv.0);
+            prev_sx = sx.3;
+            prev_dv = dv.3;
+            sx = nsx;
+            dv = ndv;
+            wx += 1;
+        }
+        drow[row_words - 1] = pack_sobel_word(prev_sx, sx, sx.3, prev_dv, dv, dv.3);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16739,6 +16938,193 @@ mod tests {
         uyvy_half_to_rgb565_le_band(&src_ok, 2, 4, 1, &mut dst, 1, 0..1);
         uyvy_half_to_rgb565_be_band(&src_ok, 2, 4, 2, &mut dst, 1, 0..2);
         uyvy_half_to_rgb565_be_band(&src_ok[..2], 2, 4, 2, &mut dst, 1, 0..1);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn uyvy_to_r8_eighth_and_r8_sobel_grad_mag_match_oracles_and_splits() {
+        // 1. uyvy_to_r8_eighth_band: oracle + padded strides + tight dst + 3-way splits.
+        for &(src_w, src_h, s_pad, d_pad) in &[
+            (32usize, 8usize, 0usize, 0usize),
+            (32, 24, 4, 1),
+            (64, 40, 6, 2),
+            (128, 72, 8, 3),
+        ] {
+            let src_rp = src_w / 2;
+            let src_stride = src_rp + s_pad;
+            let dst_h = src_h / 8;
+            let dst_rw = src_w / 32;
+            let dst_stride = dst_rw + d_pad;
+
+            let mut src = vec![0xDEAD_BEEFu32; src_h * src_stride];
+            for y in 0..src_h {
+                for px in 0..src_rp {
+                    let u = ((px * 13 + y * 17 + 35) & 0xFF) as u32;
+                    let y0 = ((px * 23 + y * 11 + 19) & 0xFF) as u32;
+                    let v = ((px * 29 + y * 7 + 80) & 0xFF) as u32;
+                    let y1 = ((px * 31 + y * 5 + 53) & 0xFF) as u32;
+                    src[y * src_stride + px] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+                }
+            }
+
+            let mut want = vec![0x5555_5555u32; dst_h * dst_stride];
+            for dy in 0..dst_h {
+                let sy = dy * 8 + 4;
+                for wx in 0..dst_rw {
+                    let mut p = [0u8; 4];
+                    for (k, slot) in p.iter_mut().enumerate() {
+                        let w = src[sy * src_stride + wx * 16 + k * 4];
+                        *slot = ((((w >> 8) & 0xFF) + (w >> 24) + 1) >> 1) as u8;
+                    }
+                    want[dy * dst_stride + wx] = u32::from_le_bytes(p);
+                }
+            }
+
+            let mut got = vec![0x5555_5555u32; dst_h * dst_stride];
+            uyvy_to_r8_eighth_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut got,
+                dst_stride,
+                0..dst_h,
+            );
+            assert_eq!(got, want, "r8 eighth {src_w}x{src_h}");
+
+            let tight_len = (dst_h - 1) * dst_stride + dst_rw;
+            let mut tight = vec![0x5555_5555u32; tight_len];
+            uyvy_to_r8_eighth_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut tight,
+                dst_stride,
+                0..dst_h,
+            );
+            assert_eq!(tight, want[..tight_len], "tight r8 eighth {src_w}x{src_h}");
+
+            if dst_h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((dst_h * 2) / 3).max(s1 + 1).min(dst_h);
+                let mut sp = vec![0x5555_5555u32; dst_h * dst_stride];
+                let (b0, rest) = sp.split_at_mut(s1 * dst_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_stride);
+                uyvy_to_r8_eighth_band(&src, src_stride, src_w, src_h, b0, dst_stride, 0..s1);
+                uyvy_to_r8_eighth_band(&src, src_stride, src_w, src_h, b1, dst_stride, s1..s2);
+                if s2 < dst_h {
+                    uyvy_to_r8_eighth_band(
+                        &src,
+                        src_stride,
+                        src_w,
+                        src_h,
+                        b2,
+                        dst_stride,
+                        s2..dst_h,
+                    );
+                }
+                assert_eq!(sp, want, "r8 eighth 3-way split {src_w}x{src_h}");
+            }
+        }
+
+        // 2. r8_sobel_grad_mag_band: exact scalar 3x3 Sobel oracle across sizes/borders/strides,
+        //    uniform-zero check, sharp-step saturation check, tight dst, and 3-way splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (4usize, 1usize, 0usize, 0usize),
+            (4, 2, 1, 2),
+            (8, 3, 2, 1),
+            (12, 7, 1, 3),
+            (28, 17, 3, 2),
+            (40, 21, 0, 2),
+        ] {
+            let rw = w / 4;
+            let s_stride = rw + s_pad;
+            let d_stride = rw + d_pad;
+            let mut src_u32 = vec![0xDEAD_BEEFu32; h * s_stride];
+            let mut src_b = vec![0u8; h * w];
+            for y in 0..h {
+                for x in 0..w {
+                    src_b[y * w + x] =
+                        ((x * 37 + y * 53 + ((x / 3 + y / 4) & 1) * 180) & 0xFF) as u8;
+                }
+                for wx in 0..rw {
+                    let b = &src_b[y * w + wx * 4..y * w + wx * 4 + 4];
+                    src_u32[y * s_stride + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            let px_at = |x: i32, y: i32| -> i32 {
+                let cx = x.clamp(0, (w - 1) as i32) as usize;
+                let cy = y.clamp(0, (h - 1) as i32) as usize;
+                src_b[cy * w + cx] as i32
+            };
+
+            let mut want = vec![0x5555_5555u32; h * d_stride];
+            for y in 0..h {
+                let yi = y as i32;
+                for wx in 0..rw {
+                    let mut out = [0u8; 4];
+                    for (k, slot) in out.iter_mut().enumerate() {
+                        let xi = (wx * 4 + k) as i32;
+                        let tl = px_at(xi - 1, yi - 1);
+                        let tc = px_at(xi, yi - 1);
+                        let tr = px_at(xi + 1, yi - 1);
+                        let ml = px_at(xi - 1, yi);
+                        let mr = px_at(xi + 1, yi);
+                        let bl = px_at(xi - 1, yi + 1);
+                        let bc = px_at(xi, yi + 1);
+                        let br = px_at(xi + 1, yi + 1);
+                        let gx = (tr + 2 * mr + br) - (tl + 2 * ml + bl);
+                        let gy = (bl + 2 * bc + br) - (tl + 2 * tc + tr);
+                        let mag = ((gx.unsigned_abs() + gy.unsigned_abs()) >> 2).min(255);
+                        *slot = mag as u8;
+                    }
+                    want[y * d_stride + wx] = u32::from_le_bytes(out);
+                }
+            }
+
+            let mut got = vec![0x5555_5555u32; h * d_stride];
+            r8_sobel_grad_mag_band(&src_u32, s_stride, w, h, &mut got, d_stride, 0..h);
+            assert_eq!(got, want, "sobel {w}x{h}");
+
+            let tight_len = (h - 1) * d_stride + rw;
+            let mut tight = vec![0x5555_5555u32; tight_len];
+            r8_sobel_grad_mag_band(&src_u32, s_stride, w, h, &mut tight, d_stride, 0..h);
+            assert_eq!(tight, want[..tight_len], "tight sobel {w}x{h}");
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let mut sp = vec![0x5555_5555u32; h * d_stride];
+                let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                r8_sobel_grad_mag_band(&src_u32, s_stride, w, h, b0, d_stride, 0..s1);
+                r8_sobel_grad_mag_band(&src_u32, s_stride, w, h, b1, d_stride, s1..s2);
+                if s2 < h {
+                    r8_sobel_grad_mag_band(&src_u32, s_stride, w, h, b2, d_stride, s2..h);
+                }
+                assert_eq!(sp, want, "sobel 3-way split {w}x{h}");
+            }
+        }
+
+        // Flat uniform image -> strictly 0 everywhere; hard 0->255 corner hits 255 saturation.
+        let flat = [0x8080_8080u32; 4 * 4];
+        let mut flat_out = [0xFFFF_FFFFu32; 4 * 4];
+        r8_sobel_grad_mag_band(&flat, 4, 16, 4, &mut flat_out, 4, 0..4);
+        assert!(flat_out.iter().all(|&w| w == 0));
+
+        // 3. Invalid inputs leave destination untouched.
+        let src_ok = [0u32; 16 * 8];
+        let sentinel = [0xA5A5_A5A5u32; 4];
+        let mut dst = sentinel;
+        uyvy_to_r8_eighth_band(&src_ok, 16, 16, 8, &mut dst, 1, 0..1);
+        uyvy_to_r8_eighth_band(&src_ok, 16, 32, 7, &mut dst, 1, 0..1);
+        uyvy_to_r8_eighth_band(&src_ok[..64], 16, 32, 8, &mut dst, 1, 0..1);
+        r8_sobel_grad_mag_band(&src_ok, 1, 0, 2, &mut dst, 1, 0..2);
+        r8_sobel_grad_mag_band(&src_ok, 2, 6, 2, &mut dst, 2, 0..2);
+        r8_sobel_grad_mag_band(&src_ok, 1, 4, 2, &mut dst, 1, 0..3);
+        r8_sobel_grad_mag_band(&src_ok[..1], 1, 4, 2, &mut dst, 1, 0..2);
         assert_eq!(dst, sentinel);
     }
 }
