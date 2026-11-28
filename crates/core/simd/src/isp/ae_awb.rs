@@ -23151,6 +23151,189 @@ pub fn btc4_to_rgb565_be_u32_band(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn btc4_to_r8_and_rgb565_u32_band_impl<const BIG_ENDIAN: bool>(
+    src_u32: &[u32],
+    block_cols: usize,
+    dst_block_y_range: Range<usize>,
+    dst_r8_u32: &mut [u32],
+    dst_r8_stride_u32: usize,
+    dst_rgb565_u32: &mut [u32],
+    dst_rgb565_stride_u32: usize,
+) -> usize {
+    if block_cols == 0 || dst_block_y_range.is_empty() || dst_r8_stride_u32 < block_cols {
+        return 0;
+    }
+    let Some(rgb_row_words) = block_cols.checked_mul(2) else {
+        return 0;
+    };
+    if dst_rgb565_stride_u32 < rgb_row_words {
+        return 0;
+    }
+    let Some(req_src) = dst_block_y_range.end.checked_mul(block_cols) else {
+        return 0;
+    };
+    let out_block_rows = dst_block_y_range.end - dst_block_y_range.start;
+    let Some(out_px_rows) = out_block_rows.checked_mul(4) else {
+        return 0;
+    };
+    let Some(req_r8) = (out_px_rows - 1)
+        .checked_mul(dst_r8_stride_u32)
+        .and_then(|n| n.checked_add(block_cols))
+    else {
+        return 0;
+    };
+    let Some(req_rgb) = (out_px_rows - 1)
+        .checked_mul(dst_rgb565_stride_u32)
+        .and_then(|n| n.checked_add(rgb_row_words))
+    else {
+        return 0;
+    };
+    if src_u32.len() < req_src || dst_r8_u32.len() < req_r8 || dst_rgb565_u32.len() < req_rgb {
+        return 0;
+    }
+
+    let start_by = dst_block_y_range.start;
+    for by in dst_block_y_range {
+        let blk_row = &src_u32[by * block_cols..(by + 1) * block_cols];
+        let local_y0 = (by - start_by) << 2;
+
+        let Some((r0_all, r_rest)) =
+            dst_r8_u32[local_y0 * dst_r8_stride_u32..].split_at_mut_checked(dst_r8_stride_u32)
+        else {
+            break;
+        };
+        let Some((r1_all, r_rest)) = r_rest.split_at_mut_checked(dst_r8_stride_u32) else {
+            break;
+        };
+        let Some((r2_all, r3_all)) = r_rest.split_at_mut_checked(dst_r8_stride_u32) else {
+            break;
+        };
+        let r0 = &mut r0_all[..block_cols];
+        let r1 = &mut r1_all[..block_cols];
+        let r2 = &mut r2_all[..block_cols];
+        let r3 = &mut r3_all[..block_cols];
+
+        let Some((p0_all, p_rest)) = dst_rgb565_u32[local_y0 * dst_rgb565_stride_u32..]
+            .split_at_mut_checked(dst_rgb565_stride_u32)
+        else {
+            break;
+        };
+        let Some((p1_all, p_rest)) = p_rest.split_at_mut_checked(dst_rgb565_stride_u32) else {
+            break;
+        };
+        let Some((p2_all, p3_all)) = p_rest.split_at_mut_checked(dst_rgb565_stride_u32) else {
+            break;
+        };
+        let (q0, _) = p0_all[..rgb_row_words].as_chunks_mut::<2>();
+        let (q1, _) = p1_all[..rgb_row_words].as_chunks_mut::<2>();
+        let (q2, _) = p2_all[..rgb_row_words].as_chunks_mut::<2>();
+        let (q3, _) = p3_all[..rgb_row_words].as_chunks_mut::<2>();
+
+        let r_iter = r0.iter_mut().zip(r1).zip(r2).zip(r3);
+        let q_iter = q0.iter_mut().zip(q1).zip(q2).zip(q3);
+        for ((&blk, (((ro0, ro1), ro2), ro3)), (((qo0, qo1), qo2), qo3)) in
+            blk_row.iter().zip(r_iter).zip(q_iter)
+        {
+            let lo = blk & 0xFF;
+            let hi = (blk >> 8) & 0xFF;
+            let mask = (blk >> 16) as usize;
+
+            let lo4 = lo.wrapping_mul(0x0101_0101);
+            let xor4 = (lo ^ hi).wrapping_mul(0x0101_0101);
+
+            let lo_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>(lo);
+            let hi_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>(hi);
+            let lo2 = lo_px | (lo_px << 16);
+            let diff = lo_px ^ hi_px;
+            let xor2 = diff | (diff << 16);
+
+            let n0 = mask & 0xF;
+            *ro0 = lo4 ^ (xor4 & BTC4_NIBBLE_MASK[n0]);
+            qo0[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n0 & 3]);
+            qo0[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n0 >> 2]);
+
+            let n1 = (mask >> 4) & 0xF;
+            *ro1 = lo4 ^ (xor4 & BTC4_NIBBLE_MASK[n1]);
+            qo1[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n1 & 3]);
+            qo1[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n1 >> 2]);
+
+            let n2 = (mask >> 8) & 0xF;
+            *ro2 = lo4 ^ (xor4 & BTC4_NIBBLE_MASK[n2]);
+            qo2[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n2 & 3]);
+            qo2[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n2 >> 2]);
+
+            let n3 = (mask >> 12) & 0xF;
+            *ro3 = lo4 ^ (xor4 & BTC4_NIBBLE_MASK[n3]);
+            qo3[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n3 & 3]);
+            qo3[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[n3 >> 2]);
+        }
+    }
+
+    out_block_rows * block_cols
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready fused single-pass
+/// `BTC4 -> R8 + RGB565-LE` dual-output block-grid decoder, returning the number of `4×4` blocks
+/// decoded (`0` on invalid dimensions or truncated buffers).
+///
+/// Reads each tightly packed little-endian BTC4 block (`block_cols` words per block row) **once**
+/// over `dst_block_y_range` and simultaneously writes aligned `u32` `R8` (`1` `sw` per 4-pixel
+/// block row) into `dst_r8_u32` and aligned `u32` grayscale `RGB565-LE` (`2` `sw` per 4-pixel
+/// block row) into `dst_rgb565_u32`, starting at band-local pixel row `0` in both outputs.
+/// Bit-exact with separate [`btc4_to_r8_u32_band`] + [`btc4_to_rgb565_le_u32_band`] calls while
+/// eliminating the second BTC4 read and unpack pass (zero heap, zero floats, zero division, zero
+/// `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn btc4_to_r8_and_rgb565_le_u32_band(
+    src_u32: &[u32],
+    block_cols: usize,
+    dst_block_y_range: Range<usize>,
+    dst_r8_u32: &mut [u32],
+    dst_r8_stride_u32: usize,
+    dst_rgb565_u32: &mut [u32],
+    dst_rgb565_stride_u32: usize,
+) -> usize {
+    btc4_to_r8_and_rgb565_u32_band_impl::<false>(
+        src_u32,
+        block_cols,
+        dst_block_y_range,
+        dst_r8_u32,
+        dst_r8_stride_u32,
+        dst_rgb565_u32,
+        dst_rgb565_stride_u32,
+    )
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SMP-band-ready fused single-pass
+/// `BTC4 -> R8 + RGB565-BE` (wire big-endian pixel order) dual-output block-grid decoder,
+/// returning the number of `4×4` blocks decoded (`0` on invalid dimensions or truncated buffers).
+///
+/// Big-endian display companion to [`btc4_to_r8_and_rgb565_le_u32_band`]: bit-exact with separate
+/// [`btc4_to_r8_u32_band`] + [`btc4_to_rgb565_be_u32_band`] calls while reading and unpacking each
+/// BTC4 block once (zero heap, zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn btc4_to_r8_and_rgb565_be_u32_band(
+    src_u32: &[u32],
+    block_cols: usize,
+    dst_block_y_range: Range<usize>,
+    dst_r8_u32: &mut [u32],
+    dst_r8_stride_u32: usize,
+    dst_rgb565_u32: &mut [u32],
+    dst_rgb565_stride_u32: usize,
+) -> usize {
+    btc4_to_r8_and_rgb565_u32_band_impl::<true>(
+        src_u32,
+        block_cols,
+        dst_block_y_range,
+        dst_r8_u32,
+        dst_r8_stride_u32,
+        dst_rgb565_u32,
+        dst_rgb565_stride_u32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41441,5 +41624,203 @@ mod tests {
             0
         );
         assert_eq!(out, sentinel);
+    }
+
+    #[test]
+    fn btc4_to_r8_and_rgb565_fused_u32_band_matches_separate_and_smp_splits() {
+        let pad_sentinel = 0x5A5A_A5A5u32;
+
+        for &(bcols, brows, r8_pad, rgb_pad) in &[
+            (1usize, 1usize, 0usize, 0usize),
+            (64, 36, 0, 0),
+            (64, 36, 5, 7),
+            (80, 60, 0, 0),
+            (80, 60, 3, 5),
+        ] {
+            let total_blocks = bcols * brows;
+            let h_px = brows * 4;
+            let mut src_blocks = vec![0u32; total_blocks];
+            for (idx, slot) in src_blocks.iter_mut().enumerate() {
+                let lo = ((idx * 19 + 5) & 0xFF) as u32;
+                let hi = ((idx * 37 + 181) & 0xFF) as u32;
+                let mask = if idx == 0 {
+                    0x0000u32
+                } else if idx == 1 {
+                    0xFFFFu32
+                } else {
+                    ((idx as u32).wrapping_mul(0x9E37) ^ (idx as u32).rotate_left(9)) & 0xFFFF
+                };
+                *slot = lo | (hi << 8) | (mask << 16);
+            }
+
+            let r8_stride = bcols + r8_pad;
+            let rgb_words = bcols * 2;
+            let rgb_stride = rgb_words + rgb_pad;
+            let r8_tight = (h_px - 1) * r8_stride + bcols;
+            let rgb_tight = (h_px - 1) * rgb_stride + rgb_words;
+
+            // Reference outputs from separate single-output decoders.
+            let mut ref_r8 = vec![pad_sentinel; r8_tight];
+            let mut ref_le = vec![pad_sentinel; rgb_tight];
+            let mut ref_be = vec![pad_sentinel; rgb_tight];
+            assert_eq!(
+                btc4_to_r8_u32_band(&src_blocks, bcols, 0..brows, &mut ref_r8, r8_stride),
+                total_blocks
+            );
+            assert_eq!(
+                btc4_to_rgb565_le_u32_band(&src_blocks, bcols, 0..brows, &mut ref_le, rgb_stride),
+                total_blocks
+            );
+            assert_eq!(
+                btc4_to_rgb565_be_u32_band(&src_blocks, bcols, 0..brows, &mut ref_be, rgb_stride),
+                total_blocks
+            );
+
+            // Fused LE full-frame exact parity.
+            let mut got_r8_le = vec![pad_sentinel; r8_tight];
+            let mut got_le = vec![pad_sentinel; rgb_tight];
+            assert_eq!(
+                btc4_to_r8_and_rgb565_le_u32_band(
+                    &src_blocks,
+                    bcols,
+                    0..brows,
+                    &mut got_r8_le,
+                    r8_stride,
+                    &mut got_le,
+                    rgb_stride,
+                ),
+                total_blocks
+            );
+            assert_eq!(got_r8_le, ref_r8, "fused LE R8 mismatch {bcols}x{brows}");
+            assert_eq!(got_le, ref_le, "fused LE RGB565 mismatch {bcols}x{brows}");
+
+            // Fused BE full-frame exact parity.
+            let mut got_r8_be = vec![pad_sentinel; r8_tight];
+            let mut got_be = vec![pad_sentinel; rgb_tight];
+            assert_eq!(
+                btc4_to_r8_and_rgb565_be_u32_band(
+                    &src_blocks,
+                    bcols,
+                    0..brows,
+                    &mut got_r8_be,
+                    r8_stride,
+                    &mut got_be,
+                    rgb_stride,
+                ),
+                total_blocks
+            );
+            assert_eq!(got_r8_be, ref_r8, "fused BE R8 mismatch {bcols}x{brows}");
+            assert_eq!(got_be, ref_be, "fused BE RGB565 mismatch {bcols}x{brows}");
+
+            // 2-band SMP split parity for both LE and BE.
+            if brows >= 2 {
+                let mid = brows / 2;
+                let mut sp_r8 = vec![pad_sentinel; h_px * r8_stride];
+                let mut sp_le = vec![pad_sentinel; h_px * rgb_stride];
+                let (r_top, r_bot) = sp_r8.split_at_mut(mid * 4 * r8_stride);
+                let (p_top, p_bot) = sp_le.split_at_mut(mid * 4 * rgb_stride);
+                assert_eq!(
+                    btc4_to_r8_and_rgb565_le_u32_band(
+                        &src_blocks,
+                        bcols,
+                        0..mid,
+                        r_top,
+                        r8_stride,
+                        p_top,
+                        rgb_stride,
+                    ),
+                    mid * bcols
+                );
+                assert_eq!(
+                    btc4_to_r8_and_rgb565_le_u32_band(
+                        &src_blocks,
+                        bcols,
+                        mid..brows,
+                        r_bot,
+                        r8_stride,
+                        p_bot,
+                        rgb_stride,
+                    ),
+                    (brows - mid) * bcols
+                );
+                assert_eq!(&sp_r8[..r8_tight], &ref_r8[..]);
+                assert_eq!(&sp_le[..rgb_tight], &ref_le[..]);
+
+                let mut sp_r8_b = vec![pad_sentinel; h_px * r8_stride];
+                let mut sp_be = vec![pad_sentinel; h_px * rgb_stride];
+                let (rb_top, rb_bot) = sp_r8_b.split_at_mut(mid * 4 * r8_stride);
+                let (pb_top, pb_bot) = sp_be.split_at_mut(mid * 4 * rgb_stride);
+                assert_eq!(
+                    btc4_to_r8_and_rgb565_be_u32_band(
+                        &src_blocks,
+                        bcols,
+                        0..mid,
+                        rb_top,
+                        r8_stride,
+                        pb_top,
+                        rgb_stride,
+                    ),
+                    mid * bcols
+                );
+                assert_eq!(
+                    btc4_to_r8_and_rgb565_be_u32_band(
+                        &src_blocks,
+                        bcols,
+                        mid..brows,
+                        rb_bot,
+                        r8_stride,
+                        pb_bot,
+                        rgb_stride,
+                    ),
+                    (brows - mid) * bcols
+                );
+                assert_eq!(&sp_r8_b[..r8_tight], &ref_r8[..]);
+                assert_eq!(&sp_be[..rgb_tight], &ref_be[..]);
+            }
+        }
+
+        // Invalid args & truncated either-output leave BOTH destinations completely untouched.
+        let sentinel = [0x6969_BEEFu32; 8];
+        let src_ok = [0x00FF_AA55u32; 4];
+        let mut out_r8 = sentinel;
+        let mut out_rgb = sentinel;
+        assert_eq!(
+            btc4_to_r8_and_rgb565_le_u32_band(&src_ok, 0, 0..1, &mut out_r8, 1, &mut out_rgb, 2),
+            0
+        );
+        assert_eq!(
+            btc4_to_r8_and_rgb565_le_u32_band(&src_ok, 1, 1..1, &mut out_r8, 1, &mut out_rgb, 2),
+            0
+        );
+        assert_eq!(
+            btc4_to_r8_and_rgb565_le_u32_band(&src_ok, 1, 0..1, &mut out_r8, 1, &mut out_rgb, 1),
+            0
+        );
+        assert_eq!(
+            btc4_to_r8_and_rgb565_le_u32_band(
+                &src_ok,
+                1,
+                0..1,
+                &mut out_r8[..3],
+                1,
+                &mut out_rgb,
+                2,
+            ),
+            0
+        );
+        assert_eq!(
+            btc4_to_r8_and_rgb565_be_u32_band(
+                &src_ok,
+                1,
+                0..1,
+                &mut out_r8,
+                1,
+                &mut out_rgb[..7],
+                2,
+            ),
+            0
+        );
+        assert_eq!(out_r8, sentinel);
+        assert_eq!(out_rgb, sentinel);
     }
 }
