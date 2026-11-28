@@ -21372,6 +21372,735 @@ pub fn rgb565_draw_latency_badge_u32(
     written
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) zero-`core::fmt` signed HUD key-value
+/// metric row renderer inside `(x, y, rect_w, rect_h)`, returning `(label_drawn_w,
+/// value_drawn_w)`.
+///
+/// Signed `i32` companion to [`rgb565_draw_metric_row_u32`]: uses `value.unsigned_abs()` +
+/// pure-32-bit register BCD math (safe across the entire `i32` range including `-2_147_483_648`)
+/// to render negative values with `'-'`, non-negative values with optional `'+'` when `show_plus`
+/// is `true`, optional fixed-point tenths (`tenths = true`, e.g. `+12.5C`, `-0.1D`, `+0.0`), and
+/// trailing `unit` right-aligned inside `rect_w`. Left-aligned `label` truncates strictly before
+/// the numeric readout on collision. Cleanly clips to `(dst_width_px, dst_height)` and returns
+/// `(0, 0)` without writing on empty, zero-scale, out-of-bounds, or truncated buffers (zero heap,
+/// zero floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_signed_metric_row_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    label: &[u8],
+    value: i32,
+    tenths: bool,
+    show_plus: bool,
+    unit: &[u8],
+    scale: usize,
+    tracking_px: usize,
+    label_color: u16,
+    value_color: u16,
+    bg_color: Option<u16>,
+) -> (usize, usize) {
+    if scale == 0
+        || dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return (0, 0);
+    }
+
+    let Some(glyph_w_px) = 5usize.checked_mul(scale) else {
+        return (0, 0);
+    };
+    let Some(glyph_h_px) = 7usize.checked_mul(scale) else {
+        return (0, 0);
+    };
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return (0, 0);
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return (0, 0);
+    };
+    if dst_u32.len() < req_words {
+        return (0, 0);
+    }
+
+    if let Some(bg) = bg_color {
+        let _ = fill_rect_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            y,
+            rect_w,
+            rect_h,
+            bg,
+        );
+    }
+
+    let row_r = x.saturating_add(rect_w);
+    let row_b = y.saturating_add(rect_h);
+    let clip_w = if row_r < dst_width_px {
+        row_r
+    } else {
+        dst_width_px
+    };
+    let clip_h = if row_b < dst_height {
+        row_b
+    } else {
+        dst_height
+    };
+    let ty = if glyph_h_px <= rect_h {
+        y.saturating_add((rect_h - glyph_h_px) >> 1)
+    } else {
+        y
+    };
+    if ty >= clip_h {
+        return (0, 0);
+    }
+
+    let mag = value.unsigned_abs();
+    let sign_byte: Option<u8> = if value < 0 {
+        Some(b'-')
+    } else if show_plus {
+        Some(b'+')
+    } else {
+        None
+    };
+    let sign_chars = usize::from(sign_byte.is_some());
+    let val_digits = if tenths {
+        let (_, _, wn) = encode_u32_bcd(mag / 10);
+        wn + 2
+    } else {
+        let (_, _, n) = encode_u32_bcd(mag);
+        n
+    };
+    let val_chars = sign_chars
+        .saturating_add(val_digits)
+        .saturating_add(unit.len());
+    let val_w = text_5x7_width_px(val_chars, glyph_w_px, tracking_px);
+    let vx = if val_w <= rect_w {
+        x.saturating_add(rect_w - val_w)
+    } else {
+        x
+    };
+
+    let mut label_drawn_w = 0usize;
+    if !label.is_empty() {
+        let label_limit = if vx >= x.saturating_add(tracking_px) {
+            vx - tracking_px
+        } else {
+            vx
+        };
+        let label_clip_w = if label_limit < clip_w {
+            label_limit
+        } else {
+            clip_w
+        };
+        if x < label_clip_w {
+            let (lw, _) = rgb565_draw_ascii_5x7_u32(
+                dst_u32,
+                dst_stride_px,
+                label_clip_w,
+                clip_h,
+                x,
+                ty,
+                label,
+                scale,
+                tracking_px,
+                label_color,
+                None,
+            );
+            label_drawn_w = lw;
+        }
+    }
+
+    let mut value_drawn_w = 0usize;
+    if vx < clip_w {
+        let mut cur_x = vx;
+        if let Some(sc) = sign_byte {
+            let s_rows = &FONT_5X7_ASCII[(sc - 0x20) as usize];
+            let _ = rgb565_draw_glyph_1bpp_u32(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cur_x,
+                ty,
+                s_rows,
+                5,
+                7,
+                scale,
+                value_color,
+                None,
+            );
+            cur_x = cur_x.saturating_add(glyph_w_px).saturating_add(tracking_px);
+        }
+        if cur_x < clip_w {
+            let _ = draw_formatted_u32_5x7_u32(
+                dst_u32,
+                dst_stride_px,
+                clip_w,
+                clip_h,
+                cur_x,
+                ty,
+                mag,
+                tenths,
+                unit,
+                scale,
+                tracking_px,
+                value_color,
+            );
+        }
+        let avail_val_w = clip_w - vx;
+        value_drawn_w = if val_w < avail_val_w {
+            val_w
+        } else {
+            avail_val_w
+        };
+    }
+
+    (label_drawn_w, value_drawn_w)
+}
+
+#[inline(always)]
+fn distance_mm_to_cm_rounded(distance_mm: u32) -> u32 {
+    let q = distance_mm / 10;
+    let r = distance_mm - q * 10;
+    q + u32::from(r >= 5)
+}
+
+#[inline(always)]
+fn distance_mm_char_len(distance_mm: u32) -> usize {
+    if distance_mm < 1_000 {
+        let (_, _, n) = encode_u32_bcd(distance_mm);
+        n + 2
+    } else {
+        let cm = distance_mm_to_cm_rounded(distance_mm);
+        let (_, _, n) = encode_u32_bcd(cm / 100);
+        n + 4
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_distance_mm_5x7_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    clip_w: usize,
+    clip_h: usize,
+    mut cur_x: usize,
+    y: usize,
+    distance_mm: u32,
+    scale: usize,
+    tracking_px: usize,
+    color: u16,
+) -> usize {
+    let glyph_w_px = 5 * scale;
+    if distance_mm < 1_000 {
+        return draw_formatted_u32_5x7_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            cur_x,
+            y,
+            distance_mm,
+            false,
+            b"MM",
+            scale,
+            tracking_px,
+            color,
+        );
+    }
+    let cm = distance_mm_to_cm_rounded(distance_mm);
+    let meters = cm / 100;
+    let frac2 = cm - meters * 100;
+    let d10 = (frac2 / 10) as usize;
+    let d1 = (frac2 - (d10 as u32) * 10) as usize;
+    let (lo, hi, n) = encode_u32_bcd(meters);
+    cur_x = draw_bcd_5x7_u32(
+        dst_u32,
+        dst_stride_px,
+        clip_w,
+        clip_h,
+        cur_x,
+        y,
+        lo,
+        hi,
+        n,
+        scale,
+        tracking_px,
+        color,
+    );
+    cur_x = cur_x.saturating_add(tracking_px);
+    if cur_x < clip_w {
+        let _ = rgb565_draw_glyph_1bpp_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            cur_x,
+            y,
+            &FONT_5X7_ASCII[(b'.' - 0x20) as usize],
+            5,
+            7,
+            scale,
+            color,
+            None,
+        );
+    }
+    cur_x = cur_x.saturating_add(glyph_w_px).saturating_add(tracking_px);
+    if cur_x < clip_w {
+        let _ = rgb565_draw_glyph_1bpp_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            cur_x,
+            y,
+            &FONT_5X7_ASCII[(b'0' - 0x20) as usize + d10],
+            5,
+            7,
+            scale,
+            color,
+            None,
+        );
+    }
+    cur_x = cur_x.saturating_add(glyph_w_px).saturating_add(tracking_px);
+    if cur_x < clip_w {
+        let _ = rgb565_draw_glyph_1bpp_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            cur_x,
+            y,
+            &FONT_5X7_ASCII[(b'0' - 0x20) as usize + d1],
+            5,
+            7,
+            scale,
+            color,
+            None,
+        );
+    }
+    cur_x = cur_x.saturating_add(glyph_w_px).saturating_add(tracking_px);
+    if cur_x < clip_w {
+        let _ = rgb565_draw_glyph_1bpp_u32(
+            dst_u32,
+            dst_stride_px,
+            clip_w,
+            clip_h,
+            cur_x,
+            y,
+            &FONT_5X7_ASCII[(b'M' - 0x20) as usize],
+            5,
+            7,
+            scale,
+            color,
+            None,
+        );
+    }
+    cur_x.saturating_add(glyph_w_px)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-call translucent glass fiducial
+/// tag info card composing [`rgb565_tint_rounded_rect_u32`] +
+/// [`rgb565_draw_rounded_rect_outline_u32`] + zero-`core::fmt` register-only BCD text rows,
+/// returning the pixel count written by the glass body and rounded border (`0` when invalid,
+/// out-of-bounds, or truncated).
+///
+/// Formats tag telemetry strictly inside the 1-px rounded border:
+/// - Standard 2-row mode (`rect_h - 2 >= 2 * 7 * scale + 2`):
+///   - Row 1: left-aligned `"ID <tag_id>"` (`accent_color`) and right-aligned `"H<hamming>"`
+///     (`fg_color`).
+///   - Row 2: left-aligned distance (`"<mm>MM"` when `< 1000`, nearest-cm `"<m>.<dd>M"` when
+///     `>= 1000`, in `fg_color`) and right-aligned signed yaw (`"<+/-yaw>D"`, in `accent_color`).
+/// - Compact 1-row mode (shorter cards): left-aligned `"ID <tag_id>"` (`accent_color`) and
+///   right-aligned distance (`fg_color`).
+///
+/// Cleanly clips all geometry and text to `(dst_width_px, dst_height)` and the card interior
+/// (zero heap, zero floats, zero stack byte buffers, zero 64-bit helpers, zero `core::fmt`, zero
+/// `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_tag_card_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    radius: usize,
+    tag_id: u32,
+    distance_mm: u32,
+    yaw_deg: i16,
+    hamming: u8,
+    scale: usize,
+    tracking_px: usize,
+    bg_color: u16,
+    alpha5: u8,
+    border_color: u16,
+    fg_color: u16,
+    accent_color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut written = rgb565_tint_rounded_rect_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        bg_color,
+        alpha5,
+    );
+    written += rgb565_draw_rounded_rect_outline_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rect_w,
+        rect_h,
+        radius,
+        border_color,
+    );
+
+    let glyph_dims = if rect_w > 2 && rect_h > 2 && scale != 0 {
+        5usize.checked_mul(scale).zip(7usize.checked_mul(scale))
+    } else {
+        None
+    };
+    if let Some((glyph_w_px, glyph_h_px)) = glyph_dims {
+        let pad_x = if rect_w > 8 { 4 } else { 1 };
+        let ix = x.saturating_add(pad_x);
+        let iw = rect_w - (pad_x << 1);
+        let iy = y.saturating_add(1);
+        let ih = rect_h - 2;
+        let inner_r = ix.saturating_add(iw);
+        let inner_b = iy.saturating_add(ih);
+        let clip_w = if inner_r < dst_width_px {
+            inner_r
+        } else {
+            dst_width_px
+        };
+        let clip_h = if inner_b < dst_height {
+            inner_b
+        } else {
+            dst_height
+        };
+        let pitch = glyph_w_px.saturating_add(tracking_px);
+        let (id_lo, id_hi, id_n) = encode_u32_bcd(tag_id);
+
+        let two_row_need = glyph_h_px.saturating_mul(2).saturating_add(2);
+        if ih < two_row_need {
+            // Compact 1-row mode: left `ID <tag_id>` (accent), right distance (fg).
+            let ty = if glyph_h_px <= ih {
+                iy.saturating_add((ih - glyph_h_px) >> 1)
+            } else {
+                iy
+            };
+            if ix < clip_w && ty < clip_h {
+                let dist_chars = distance_mm_char_len(distance_mm);
+                let dist_w = text_5x7_width_px(dist_chars, glyph_w_px, tracking_px);
+                let rx = if dist_w <= iw {
+                    ix.saturating_add(iw - dist_w)
+                } else {
+                    ix
+                };
+                let left_limit = if rx >= ix.saturating_add(tracking_px) {
+                    rx - tracking_px
+                } else {
+                    rx
+                };
+                let left_clip_w = if left_limit < clip_w {
+                    left_limit
+                } else {
+                    clip_w
+                };
+                if ix < left_clip_w {
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        ix,
+                        ty,
+                        b"ID ",
+                        scale,
+                        tracking_px,
+                        accent_color,
+                        None,
+                    );
+                    let id_x = ix.saturating_add(pitch.saturating_mul(3));
+                    let _ = draw_bcd_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        id_x,
+                        ty,
+                        id_lo,
+                        id_hi,
+                        id_n,
+                        scale,
+                        tracking_px,
+                        accent_color,
+                    );
+                }
+                if rx < clip_w {
+                    let _ = draw_distance_mm_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        rx,
+                        ty,
+                        distance_mm,
+                        scale,
+                        tracking_px,
+                        fg_color,
+                    );
+                }
+            }
+        } else {
+            let top_h = ih >> 1;
+            let bot_h = ih - top_h;
+            let r1_y = if glyph_h_px <= top_h {
+                iy.saturating_add((top_h - glyph_h_px) >> 1)
+            } else {
+                iy
+            };
+            let r2_y_base = iy.saturating_add(top_h);
+            let r2_y = if glyph_h_px <= bot_h {
+                r2_y_base.saturating_add((bot_h - glyph_h_px) >> 1)
+            } else {
+                r2_y_base
+            };
+
+            // Row 1: left `ID <tag_id>` (accent), right `H<hamming>` (fg).
+            if ix < clip_w && r1_y < clip_h {
+                let (h_lo, h_hi, h_n) = encode_u32_bcd(hamming as u32);
+                let h_chars = 1usize.saturating_add(h_n);
+                let h_w = text_5x7_width_px(h_chars, glyph_w_px, tracking_px);
+                let hx = if h_w <= iw {
+                    ix.saturating_add(iw - h_w)
+                } else {
+                    ix
+                };
+                let left_limit = if hx >= ix.saturating_add(tracking_px) {
+                    hx - tracking_px
+                } else {
+                    hx
+                };
+                let left_clip_w = if left_limit < clip_w {
+                    left_limit
+                } else {
+                    clip_w
+                };
+                if ix < left_clip_w {
+                    let _ = rgb565_draw_ascii_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        ix,
+                        r1_y,
+                        b"ID ",
+                        scale,
+                        tracking_px,
+                        accent_color,
+                        None,
+                    );
+                    let id_x = ix.saturating_add(pitch.saturating_mul(3));
+                    let _ = draw_bcd_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        id_x,
+                        r1_y,
+                        id_lo,
+                        id_hi,
+                        id_n,
+                        scale,
+                        tracking_px,
+                        accent_color,
+                    );
+                }
+                if hx < clip_w {
+                    let _ = rgb565_draw_glyph_1bpp_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        hx,
+                        r1_y,
+                        &FONT_5X7_ASCII[(b'H' - 0x20) as usize],
+                        5,
+                        7,
+                        scale,
+                        fg_color,
+                        None,
+                    );
+                    let h_digits_x = hx.saturating_add(pitch);
+                    let _ = draw_bcd_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        h_digits_x,
+                        r1_y,
+                        h_lo,
+                        h_hi,
+                        h_n,
+                        scale,
+                        tracking_px,
+                        fg_color,
+                    );
+                }
+            }
+
+            // Row 2: left `<d.dd>M` or `<mm>MM` (fg), right `<+/-yaw>D` (accent).
+            if ix < clip_w && r2_y < clip_h {
+                let yaw_mag = yaw_deg.unsigned_abs() as u32;
+                let yaw_sign = if yaw_deg < 0 { b'-' } else { b'+' };
+                let (y_lo, y_hi, y_n) = encode_u32_bcd(yaw_mag);
+                let yaw_chars = 2usize.saturating_add(y_n);
+                let yaw_w = text_5x7_width_px(yaw_chars, glyph_w_px, tracking_px);
+                let yx = if yaw_w <= iw {
+                    ix.saturating_add(iw - yaw_w)
+                } else {
+                    ix
+                };
+                let left_limit = if yx >= ix.saturating_add(tracking_px) {
+                    yx - tracking_px
+                } else {
+                    yx
+                };
+                let left_clip_w = if left_limit < clip_w {
+                    left_limit
+                } else {
+                    clip_w
+                };
+                if ix < left_clip_w {
+                    let _ = draw_distance_mm_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        left_clip_w,
+                        clip_h,
+                        ix,
+                        r2_y,
+                        distance_mm,
+                        scale,
+                        tracking_px,
+                        fg_color,
+                    );
+                }
+                if yx < clip_w {
+                    let _ = rgb565_draw_glyph_1bpp_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        yx,
+                        r2_y,
+                        &FONT_5X7_ASCII[(yaw_sign - 0x20) as usize],
+                        5,
+                        7,
+                        scale,
+                        accent_color,
+                        None,
+                    );
+                    let y_digits_x = yx.saturating_add(pitch);
+                    let after_digits = draw_bcd_5x7_u32(
+                        dst_u32,
+                        dst_stride_px,
+                        clip_w,
+                        clip_h,
+                        y_digits_x,
+                        r2_y,
+                        y_lo,
+                        y_hi,
+                        y_n,
+                        scale,
+                        tracking_px,
+                        accent_color,
+                    );
+                    let d_x = after_digits.saturating_add(tracking_px);
+                    if d_x < clip_w {
+                        let _ = rgb565_draw_glyph_1bpp_u32(
+                            dst_u32,
+                            dst_stride_px,
+                            clip_w,
+                            clip_h,
+                            d_x,
+                            r2_y,
+                            &FONT_5X7_ASCII[(b'D' - 0x20) as usize],
+                            5,
+                            7,
+                            scale,
+                            accent_color,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -37978,6 +38707,498 @@ mod tests {
                 border_c,
                 lbl_c,
                 val_c,
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_draw_signed_metric_row_and_tag_card_u32_match_oracles_and_edges() {
+        let lbl_c = 0xCE59u16;
+        let val_c = 0x07E0u16;
+        let bg_c = 0x1082u16;
+        let lowest_i32: i32 = 0x8000_0000u32 as i32; // -2_147_483_648
+
+        // 1. rgb565_draw_signed_metric_row_u32 bit-exact parity against std::format! +
+        //    rgb565_draw_ascii_5x7_u32 oracle across lowest i32, -180, -1, 0, 9, 1000, 99999,
+        //    i32::MAX, tenths/unsigned, show_plus true/false, narrow collision clips & odd strides.
+        type SignedRowCfg<'a> = (
+            usize,
+            usize,
+            usize,
+            usize,
+            &'a [u8],
+            i32,
+            bool,
+            bool,
+            &'a [u8],
+            usize,
+            usize,
+            Option<u16>,
+        );
+        let srow_cases: [SignedRowCfg<'_>; 13] = [
+            (
+                2,
+                2,
+                140,
+                12,
+                b"TEMP",
+                125,
+                true,
+                true,
+                b"C",
+                1,
+                1,
+                Some(bg_c),
+            ),
+            (3, 3, 140, 12, b"YAW", -45, false, true, b"D", 1, 1, None),
+            (2, 4, 140, 12, b"ZERO", 0, true, true, b"", 1, 1, Some(bg_c)),
+            (4, 2, 140, 12, b"ZERO", 0, false, false, b"", 1, 1, None),
+            (
+                2,
+                2,
+                140,
+                12,
+                b"NEG1",
+                -1,
+                true,
+                true,
+                b"D",
+                1,
+                1,
+                Some(bg_c),
+            ),
+            (2, 2, 140, 12, b"YAW", -180, false, false, b"D", 1, 2, None),
+            (
+                2,
+                2,
+                140,
+                12,
+                b"POS9",
+                9,
+                true,
+                false,
+                b"ms",
+                1,
+                1,
+                Some(bg_c),
+            ),
+            (2, 2, 140, 12, b"K", 1_000, false, true, b"mm", 1, 1, None),
+            (
+                2,
+                2,
+                140,
+                12,
+                b"BIG",
+                99_999,
+                true,
+                true,
+                b"m",
+                1,
+                1,
+                Some(bg_c),
+            ),
+            // Lowest i32 (-2147483648) unsigned_abs path (both integer & tenths)
+            (
+                2,
+                2,
+                148,
+                12,
+                b"LO",
+                lowest_i32,
+                false,
+                true,
+                b"",
+                1,
+                1,
+                Some(bg_c),
+            ),
+            (
+                2, 2, 148, 12, b"LO", lowest_i32, true, false, b"", 1, 1, None,
+            ),
+            // Colliding long label & narrow rect clipping + scale=2
+            (
+                3,
+                2,
+                64,
+                12,
+                b"VERY LONG SIGNED LABEL",
+                -180,
+                false,
+                true,
+                b"D",
+                1,
+                1,
+                Some(bg_c),
+            ),
+            (
+                118,
+                20,
+                60,
+                18,
+                b"EDGE",
+                i32::MAX,
+                false,
+                true,
+                b"",
+                2,
+                1,
+                Some(bg_c),
+            ),
+        ];
+
+        for &(w, h, stride) in &[(156usize, 28usize, 156usize), (156, 28, 157)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x3B17_9A45u32.wrapping_add((i as u32).wrapping_mul(0x0107_0003)))
+                .collect();
+
+            for &(rx, ry, rw, rh, label, val, tenths, show_plus, unit, scale, tr, bg_opt) in
+                &srow_cases
+            {
+                let mut got = base.clone();
+                let dims = rgb565_draw_signed_metric_row_u32(
+                    &mut got, stride, w, h, rx, ry, rw, rh, label, val, tenths, show_plus, unit,
+                    scale, tr, lbl_c, val_c, bg_opt,
+                );
+
+                // Non-negative values with show_plus=false must match rgb565_draw_metric_row_u32.
+                if val >= 0 && !show_plus {
+                    let mut ugot = base.clone();
+                    let udims = rgb565_draw_metric_row_u32(
+                        &mut ugot, stride, w, h, rx, ry, rw, rh, label, val as u32, tenths, unit,
+                        scale, tr, lbl_c, val_c, bg_opt,
+                    );
+                    assert_eq!(got, ugot, "signed vs unsigned metric row mismatch");
+                    assert_eq!(dims, udims);
+                }
+
+                // Exact std::format! + rgb565_draw_ascii_5x7_u32 oracle.
+                let mut want = base.clone();
+                if let Some(bg) = bg_opt {
+                    let _ = rgb565_fill_rect_u32(&mut want, stride, w, h, rx, ry, rw, rh, bg);
+                }
+                let unit_str = core::str::from_utf8(unit).unwrap();
+                let mag = val.unsigned_abs();
+                let sign = if val < 0 {
+                    "-"
+                } else if show_plus {
+                    "+"
+                } else {
+                    ""
+                };
+                let formatted = if tenths {
+                    std::format!("{sign}{}.{}{unit_str}", mag / 10, mag % 10)
+                } else {
+                    std::format!("{sign}{mag}{unit_str}")
+                };
+                let fbytes = formatted.as_bytes();
+                let gw = 5 * scale;
+                let gh = 7 * scale;
+                let clip_w = if rx + rw < w { rx + rw } else { w };
+                let clip_h = if ry + rh < h { ry + rh } else { h };
+                let ty = if gh <= rh { ry + ((rh - gh) >> 1) } else { ry };
+                let val_w = fbytes.len() * gw + (fbytes.len() - 1) * tr;
+                let vx = if val_w <= rw { rx + rw - val_w } else { rx };
+
+                let mut exp_lw = 0usize;
+                if !label.is_empty() && ty < clip_h {
+                    let lim = if vx >= rx + tr { vx - tr } else { vx };
+                    let lcw = if lim < clip_w { lim } else { clip_w };
+                    if rx < lcw {
+                        let (lw, _) = rgb565_draw_ascii_5x7_u32(
+                            &mut want, stride, lcw, clip_h, rx, ty, label, scale, tr, lbl_c, None,
+                        );
+                        exp_lw = lw;
+                    }
+                }
+                let mut exp_vw = 0usize;
+                if vx < clip_w && ty < clip_h {
+                    let (vw, _) = rgb565_draw_ascii_5x7_u32(
+                        &mut want, stride, clip_w, clip_h, vx, ty, fbytes, scale, tr, val_c, None,
+                    );
+                    exp_vw = vw;
+                }
+
+                assert_eq!(
+                    got, want,
+                    "signed row parity ({rx},{ry}) {rw}x{rh} v={val} t={tenths} p={show_plus} stride={stride}"
+                );
+                assert_eq!(dims, (exp_lw, exp_vw));
+            }
+        }
+
+        // 2. rgb565_draw_tag_card_u32 bit-exact parity against std::format! +
+        //    tint_rounded_rect + draw_rounded_rect_outline + draw_ascii_5x7 oracle across
+        //    2-row, compact 1-row, <1000mm & >=1000mm rounding, negative/zero/positive yaw,
+        //    extreme u32::MAX / lowest i16, border protection, scale=0, and odd strides.
+        let card_bg = 0x0841u16;
+        let card_border = 0x07FFu16;
+        let card_fg = 0xFFFFu16;
+        let card_accent = 0xFFE0u16;
+        let lowest_i16: i16 = 0x8000u16 as i16; // -32768
+
+        type TagCardCfg = (
+            usize,
+            usize,
+            usize,
+            usize,
+            usize,
+            u32,
+            u32,
+            i16,
+            u8,
+            usize,
+            usize,
+            u8,
+        );
+        let card_cases: [TagCardCfg; 11] = [
+            // Standard 2-row card (>= 1000 mm -> meters with rounding)
+            (4, 4, 120, 28, 6, 42, 2_454, 15, 0, 1, 1, 20),
+            // Nearest-cm round up (2455 mm -> 2.46M) + negative yaw
+            (3, 3, 120, 28, 6, 7, 2_455, -180, 1, 1, 1, 18),
+            // Leading-zero centi-meter (1000 mm -> 1.00M, 1005 mm -> 1.01M) + yaw = -1
+            (5, 2, 120, 26, 5, 0, 1_000, -1, 2, 1, 1, 22),
+            (2, 2, 120, 26, 5, 9, 1_005, 0, 0, 1, 1, 24),
+            // Sub-meter distances (< 1000 mm -> <mm>MM): 0, 9, 999
+            (2, 2, 116, 26, 5, 12, 0, 9, 0, 1, 1, 16),
+            (2, 2, 116, 26, 5, 1000, 999, 180, 3, 1, 1, 20),
+            // Large 99999 mm -> 100.00M
+            (2, 2, 128, 28, 6, 99_999, 99_999, -45, 2, 1, 1, 20),
+            // Extreme overflow stress (u32::MAX, lowest i16, hamming=255 -> strictly inside border)
+            (
+                2,
+                2,
+                110,
+                28,
+                6,
+                u32::MAX,
+                u32::MAX,
+                lowest_i16,
+                255,
+                1,
+                1,
+                20,
+            ),
+            // Compact 1-row mode (too short for 2 rows)
+            (4, 4, 110, 14, 4, 5, 1_250, 30, 0, 1, 1, 20),
+            // Scale = 2 two-row card
+            (2, 2, 152, 42, 8, 18, 850, -12, 0, 2, 1, 20),
+            // scale == 0 & right/bottom edge clipping
+            (120, 28, 80, 28, 6, 1, 500, 0, 0, 1, 1, 20),
+        ];
+
+        for &(w, h, stride) in &[(160usize, 48usize, 160usize), (160, 48, 161)] {
+            let words = (h * stride).div_ceil(2) + 2;
+            let base: Vec<u32> = (0..words)
+                .map(|i| 0x6D23_18F4u32.wrapping_add((i as u32).wrapping_mul(0x0203_0005)))
+                .collect();
+
+            for &(cx, cy, cw, ch, rad, tid, dmm, yaw, ham, scale, tr, alpha5) in &card_cases {
+                let mut got = base.clone();
+                let drawn = rgb565_draw_tag_card_u32(
+                    &mut got,
+                    stride,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    rad,
+                    tid,
+                    dmm,
+                    yaw,
+                    ham,
+                    scale,
+                    tr,
+                    card_bg,
+                    alpha5,
+                    card_border,
+                    card_fg,
+                    card_accent,
+                );
+
+                // Exact reference oracle via std::format! + tint/outline/ascii.
+                let mut want = base.clone();
+                let mut exp = rgb565_tint_rounded_rect_u32(
+                    &mut want, stride, w, h, cx, cy, cw, ch, rad, card_bg, alpha5,
+                );
+                exp += rgb565_draw_rounded_rect_outline_u32(
+                    &mut want,
+                    stride,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    rad,
+                    card_border,
+                );
+                if cw > 2 && ch > 2 && scale != 0 {
+                    let gw = 5 * scale;
+                    let gh = 7 * scale;
+                    let pad_x = if cw > 8 { 4 } else { 1 };
+                    let ix = cx + pad_x;
+                    let iw = cw - (pad_x << 1);
+                    let iy = cy + 1;
+                    let ih = ch - 2;
+                    let clip_w = if ix + iw < w { ix + iw } else { w };
+                    let clip_h = if iy + ih < h { iy + ih } else { h };
+                    let id_s = std::format!("ID {tid}");
+                    let dist_s = if dmm < 1_000 {
+                        std::format!("{dmm}MM")
+                    } else {
+                        let cm = (dmm / 10) + u32::from((dmm % 10) >= 5);
+                        std::format!("{}.{:02}M", cm / 100, cm % 100)
+                    };
+                    let draw_pair = |buf: &mut [u32],
+                                     ry: usize,
+                                     rh: usize,
+                                     ls: &[u8],
+                                     lc: u16,
+                                     rs: &[u8],
+                                     rc: u16| {
+                        let ty = if gh <= rh { ry + ((rh - gh) >> 1) } else { ry };
+                        if ix >= clip_w || ty >= clip_h {
+                            return;
+                        }
+                        let rw = rs.len() * gw + (rs.len() - 1) * tr;
+                        let rx = if rw <= iw { ix + iw - rw } else { ix };
+                        let lim = if rx >= ix + tr { rx - tr } else { rx };
+                        let lcw = if lim < clip_w { lim } else { clip_w };
+                        if ix < lcw {
+                            let _ = rgb565_draw_ascii_5x7_u32(
+                                buf, stride, lcw, clip_h, ix, ty, ls, scale, tr, lc, None,
+                            );
+                        }
+                        if rx < clip_w {
+                            let _ = rgb565_draw_ascii_5x7_u32(
+                                buf, stride, clip_w, clip_h, rx, ty, rs, scale, tr, rc, None,
+                            );
+                        }
+                    };
+                    if ih < gh * 2 + 2 {
+                        draw_pair(
+                            &mut want,
+                            iy,
+                            ih,
+                            id_s.as_bytes(),
+                            card_accent,
+                            dist_s.as_bytes(),
+                            card_fg,
+                        );
+                    } else {
+                        let top_h = ih >> 1;
+                        let bot_h = ih - top_h;
+                        let ham_s = std::format!("H{ham}");
+                        let yaw_s = if yaw < 0 {
+                            std::format!("-{}D", yaw.unsigned_abs())
+                        } else {
+                            std::format!("+{yaw}D")
+                        };
+                        draw_pair(
+                            &mut want,
+                            iy,
+                            top_h,
+                            id_s.as_bytes(),
+                            card_accent,
+                            ham_s.as_bytes(),
+                            card_fg,
+                        );
+                        draw_pair(
+                            &mut want,
+                            iy + top_h,
+                            bot_h,
+                            dist_s.as_bytes(),
+                            card_fg,
+                            yaw_s.as_bytes(),
+                            card_accent,
+                        );
+                    }
+                }
+
+                assert_eq!(
+                    got, want,
+                    "tag card parity ({cx},{cy}) {cw}x{ch} id={tid} d={dmm} yaw={yaw} s={scale} stride={stride}"
+                );
+                assert_eq!(drawn, exp);
+            }
+        }
+
+        // 3. Invalid / zero-scale / truncated buffers return (0, 0) / 0 and leave dst untouched.
+        let sentinel = [0x6363_BEEFu32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_draw_signed_metric_row_u32(
+                &mut trunc,
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                b"K",
+                -1,
+                false,
+                true,
+                b"",
+                0,
+                1,
+                lbl_c,
+                val_c,
+                Some(bg_c),
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            rgb565_draw_signed_metric_row_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                b"K",
+                -1,
+                false,
+                true,
+                b"",
+                1,
+                1,
+                lbl_c,
+                val_c,
+                Some(bg_c),
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            rgb565_draw_tag_card_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                8,
+                0,
+                0,
+                16,
+                8,
+                3,
+                1,
+                500,
+                0,
+                0,
+                1,
+                1,
+                card_bg,
+                20,
+                card_border,
+                card_fg,
+                card_accent,
             ),
             0
         );
