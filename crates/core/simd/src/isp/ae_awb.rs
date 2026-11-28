@@ -18377,6 +18377,549 @@ pub fn rgb565_fill_convex_quad_u32(
     written
 }
 
+#[allow(clippy::too_many_arguments)]
+fn tint_clipped_hspan_i64_u32_sh0(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x0: i64,
+    x1_incl: i64,
+    y: i64,
+    src_grb_a_round: u32,
+    inv_a: u32,
+) -> usize {
+    let w_lim = (dst_width_px as i64) - 1;
+    let h_lim = (dst_height as i64) - 1;
+    if y < 0 || y > h_lim || x0 > x1_incl || x1_incl < 0 || x0 > w_lim {
+        return 0;
+    }
+    let cx0 = if x0 < 0 { 0usize } else { x0 as usize };
+    let cx1 = if x1_incl > w_lim {
+        dst_width_px - 1
+    } else {
+        x1_incl as usize
+    };
+    let cw = cx1 - cx0 + 1;
+    let mut px = (y as usize) * dst_stride_px + cx0;
+    let mut rem = cw;
+
+    if (px & 1) != 0 {
+        let wi = px >> 1;
+        let cur = dst_u32[wi];
+        let blended = tint_rgb565_px_a5(cur >> 16, src_grb_a_round, inv_a);
+        dst_u32[wi] = (cur & 0x0000_FFFF) | (blended << 16);
+        px += 1;
+        rem -= 1;
+    }
+
+    let dw = px >> 1;
+    let pairs = rem >> 1;
+    if pairs != 0 {
+        let (chunks, tail) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+        for blk in chunks {
+            blk[0] = tint_rgb565_pair_a5(blk[0], src_grb_a_round, inv_a);
+            blk[1] = tint_rgb565_pair_a5(blk[1], src_grb_a_round, inv_a);
+            blk[2] = tint_rgb565_pair_a5(blk[2], src_grb_a_round, inv_a);
+            blk[3] = tint_rgb565_pair_a5(blk[3], src_grb_a_round, inv_a);
+        }
+        for slot in tail {
+            *slot = tint_rgb565_pair_a5(*slot, src_grb_a_round, inv_a);
+        }
+    }
+
+    if (rem & 1) != 0 {
+        let wi = dw + pairs;
+        let cur = dst_u32[wi];
+        let blended = tint_rgb565_px_a5(cur & 0xFFFF, src_grb_a_round, inv_a);
+        dst_u32[wi] = (cur & 0xFFFF_0000) | blended;
+    }
+
+    cw
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raster_tri_band_tint_u32_sh0(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    ea: &mut TriEdgeStepper,
+    eb: &mut TriEdgeStepper,
+    y_start: i64,
+    y_end_incl: i64,
+    src_grb_a_round: u32,
+    inv_a: u32,
+) -> usize {
+    let mut written = 0usize;
+    let mut y = y_start;
+    while y <= y_end_incl {
+        let (xl, xr) = if ea.x_floor < eb.x_floor {
+            let l = if ea.rem == 0 {
+                ea.x_floor
+            } else {
+                ea.x_floor + 1
+            };
+            (l, eb.x_floor)
+        } else if eb.x_floor < ea.x_floor {
+            let l = if eb.rem == 0 {
+                eb.x_floor
+            } else {
+                eb.x_floor + 1
+            };
+            (l, ea.x_floor)
+        } else if ea.rem == 0 || eb.rem == 0 {
+            (ea.x_floor, ea.x_floor)
+        } else {
+            (ea.x_floor + 1, ea.x_floor)
+        };
+
+        if xl <= xr {
+            written += tint_clipped_hspan_i64_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                xl,
+                xr,
+                y,
+                src_grb_a_round,
+                inv_a,
+            );
+        }
+
+        ea.advance();
+        eb.advance();
+        y += 1;
+    }
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 5-bit alpha (`alpha5 / 32`) translucent
+/// `RGB565` (little-endian `u16` lanes) scanline triangle overlay, returning the exact number of
+/// distinct on-screen pixels blended (zero row or pixel double-blends).
+///
+/// Composes the zero-branch SWAR `0x07E0_F81F` 5-bit alpha blend (`4x`-unrolled `8` px/iter per
+/// horizontal span) with the exact integer rational edge walker (`TriEdgeStepper`, `O(1)`
+/// top-of-viewport jump, zero 64-bit division, exact inclusive half-space coverage and CW/CCW
+/// winding invariance). Fast-paths `alpha5 == 0` as an immediate no-op returning `0` without
+/// touching `dst_u32`, and `alpha5 >= 32` via [`rgb565_fill_triangle_u32`]. Returns `0` without
+/// writing on off-screen triangles or invalid/truncated buffers (zero floats, zero 64-bit
+/// helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_tint_triangle_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    v0: (i32, i32),
+    v1: (i32, i32),
+    v2: (i32, i32),
+    color: u16,
+    alpha5: u8,
+) -> usize {
+    if alpha5 == 0 {
+        return 0;
+    }
+    if alpha5 >= 32 {
+        return rgb565_fill_triangle_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            v0,
+            v1,
+            v2,
+            color,
+        );
+    }
+    if dst_width_px == 0 || dst_height == 0 || dst_stride_px < dst_width_px {
+        return 0;
+    }
+    let Some(last_fb_px) = (dst_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_width_px - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_fb_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut a = v0;
+    let mut b = v1;
+    let mut c = v2;
+    if b.1 < a.1 || (b.1 == a.1 && b.0 < a.0) {
+        core::mem::swap(&mut a, &mut b);
+    }
+    if c.1 < b.1 || (c.1 == b.1 && c.0 < b.0) {
+        core::mem::swap(&mut b, &mut c);
+    }
+    if b.1 < a.1 || (b.1 == a.1 && b.0 < a.0) {
+        core::mem::swap(&mut a, &mut b);
+    }
+
+    let h_lim = (dst_height as i64) - 1;
+    let y0 = a.1 as i64;
+    let y1 = b.1 as i64;
+    let y2 = c.1 as i64;
+    if y2 < 0 || y0 > h_lim {
+        return 0;
+    }
+
+    let mut x_lo = a.0 as i64;
+    let mut x_hi = a.0 as i64;
+    if (b.0 as i64) < x_lo {
+        x_lo = b.0 as i64;
+    }
+    if (b.0 as i64) > x_hi {
+        x_hi = b.0 as i64;
+    }
+    if (c.0 as i64) < x_lo {
+        x_lo = c.0 as i64;
+    }
+    if (c.0 as i64) > x_hi {
+        x_hi = c.0 as i64;
+    }
+    let w_lim = (dst_width_px as i64) - 1;
+    if x_hi < 0 || x_lo > w_lim {
+        return 0;
+    }
+
+    let al = alpha5 as u32;
+    let inv_a = 32 - al;
+    let c32 = color as u32;
+    let src_grb_a_round = (((c32 | (c32 << 16)) & RGB565_GRB_MASK) * al) + RGB565_A5_ROUND;
+
+    if y0 == y2 {
+        return tint_clipped_hspan_i64_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x_lo,
+            x_hi,
+            y0,
+            src_grb_a_round,
+            inv_a,
+        );
+    }
+
+    let mut written = 0usize;
+
+    if y0 < y1 {
+        let band_lo = if y0 < 0 { 0 } else { y0 };
+        let band_hi = if y1 - 1 > h_lim { h_lim } else { y1 - 1 };
+        if band_lo <= band_hi {
+            let mut e_long = TriEdgeStepper::new(a.0, a.1, c.0, c.1, band_lo);
+            let mut e_top = TriEdgeStepper::new(a.0, a.1, b.0, b.1, band_lo);
+            written += raster_tri_band_tint_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                &mut e_long,
+                &mut e_top,
+                band_lo,
+                band_hi,
+                src_grb_a_round,
+                inv_a,
+            );
+        }
+    }
+
+    if y1 < y2 {
+        let band_lo = if y1 < 0 { 0 } else { y1 };
+        let band_hi = if y2 > h_lim { h_lim } else { y2 };
+        if band_lo <= band_hi {
+            let mut e_long = TriEdgeStepper::new(a.0, a.1, c.0, c.1, band_lo);
+            let mut e_bot = TriEdgeStepper::new(b.0, b.1, c.0, c.1, band_lo);
+            written += raster_tri_band_tint_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                &mut e_long,
+                &mut e_bot,
+                band_lo,
+                band_hi,
+                src_grb_a_round,
+                inv_a,
+            );
+        }
+    } else {
+        written += tint_clipped_hspan_i64_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            b.0 as i64,
+            c.0 as i64,
+            y1,
+            src_grb_a_round,
+            inv_a,
+        );
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 5-bit alpha (`alpha5 / 32`) translucent
+/// `RGB565` (little-endian `u16` lanes) convex quadrilateral overlay, returning the exact number
+/// of distinct on-screen pixels blended (**strictly zero shared-diagonal double-blending**).
+///
+/// Directly scanline-walks the two descending perimeter chains of `verts = [v0, v1, v2, v3]`
+/// (clockwise or counter-clockwise) using [`TriEdgeStepper`] and 4x-unrolled SWAR alpha5
+/// horizontal spans so every interior and boundary pixel is blended **exactly once** with no
+/// internal triangle seam. Fast-paths `alpha5 == 0` as an immediate no-op returning `0` without
+/// touching `dst_u32`, and `alpha5 >= 32` via [`rgb565_fill_convex_quad_u32`]. Returns `0`
+/// without writing on off-screen quads or invalid/truncated buffers (zero floats, zero 64-bit
+/// helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_tint_convex_quad_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    verts: [(i32, i32); 4],
+    color: u16,
+    alpha5: u8,
+) -> usize {
+    if alpha5 == 0 {
+        return 0;
+    }
+    if alpha5 >= 32 {
+        return rgb565_fill_convex_quad_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            verts,
+            color,
+        );
+    }
+    if dst_width_px == 0 || dst_height == 0 || dst_stride_px < dst_width_px {
+        return 0;
+    }
+    let Some(last_fb_px) = (dst_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_width_px - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_fb_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let mut top_idx = 0usize;
+    let mut y_lo = verts[0].1 as i64;
+    let mut y_hi = verts[0].1 as i64;
+    let mut x_lo = verts[0].0 as i64;
+    let mut x_hi = verts[0].0 as i64;
+    let mut i = 1usize;
+    while i < 4 {
+        let vx = verts[i].0 as i64;
+        let vy = verts[i].1 as i64;
+        if vy < y_lo {
+            y_lo = vy;
+            top_idx = i;
+        }
+        if vy > y_hi {
+            y_hi = vy;
+        }
+        if vx < x_lo {
+            x_lo = vx;
+        }
+        if vx > x_hi {
+            x_hi = vx;
+        }
+        i += 1;
+    }
+
+    let w_lim = (dst_width_px as i64) - 1;
+    let h_lim = (dst_height as i64) - 1;
+    if y_hi < 0 || y_lo > h_lim || x_hi < 0 || x_lo > w_lim {
+        return 0;
+    }
+
+    let al = alpha5 as u32;
+    let inv_a = 32 - al;
+    let c32 = color as u32;
+    let src_grb_a_round = (((c32 | (c32 << 16)) & RGB565_GRB_MASK) * al) + RGB565_A5_ROUND;
+
+    // Horizontal degenerate quad: single span on `y_lo`.
+    if y_lo == y_hi {
+        return tint_clipped_hspan_i64_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x_lo,
+            x_hi,
+            y_lo,
+            src_grb_a_round,
+            inv_a,
+        );
+    }
+
+    let mut cur_y = if y_lo < 0 { 0 } else { y_lo };
+    let y_hi_clip = if y_hi > h_lim { h_lim } else { y_hi };
+
+    // If clipping leaves only the bottom-most scanline `y_hi` visible, draw its exact span once.
+    if cur_y == y_hi {
+        let mut bx_lo = i64::MAX;
+        let mut bx_hi = -i64::MAX;
+        let mut k = 0usize;
+        while k < 4 {
+            if (verts[k].1 as i64) == y_hi {
+                let vx = verts[k].0 as i64;
+                if vx < bx_lo {
+                    bx_lo = vx;
+                }
+                if vx > bx_hi {
+                    bx_hi = vx;
+                }
+            }
+            k += 1;
+        }
+        return tint_clipped_hspan_i64_u32_sh0(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            bx_lo,
+            bx_hi,
+            y_hi,
+            src_grb_a_round,
+            inv_a,
+        );
+    }
+
+    // Initialize both descending perimeter chains (`+1 mod 4` and `+3 mod 4`) starting at `top_idx`.
+    let mut idx_a = top_idx;
+    let mut idx_b = top_idx;
+    let mut steps_a = 0u32;
+    let mut steps_b = 0u32;
+
+    // Advance each chain past edges that end at or above `cur_y` (skips top flat edges and
+    // above-viewport segments cleanly in O(1)).
+    while steps_a < 4 && (verts[(idx_a + 1) & 3].1 as i64) <= cur_y {
+        idx_a = (idx_a + 1) & 3;
+        steps_a += 1;
+    }
+    while steps_b < 4 && (verts[(idx_b + 3) & 3].1 as i64) <= cur_y {
+        idx_b = (idx_b + 3) & 3;
+        steps_b += 1;
+    }
+    let next_a0 = (idx_a + 1) & 3;
+    let next_b0 = (idx_b + 3) & 3;
+    if (verts[next_a0].1 as i64) <= cur_y || (verts[next_b0].1 as i64) <= cur_y {
+        return 0;
+    }
+
+    let mut ea = TriEdgeStepper::new(
+        verts[idx_a].0,
+        verts[idx_a].1,
+        verts[next_a0].0,
+        verts[next_a0].1,
+        cur_y,
+    );
+    let mut y_a1 = verts[next_a0].1 as i64;
+
+    let mut eb = TriEdgeStepper::new(
+        verts[idx_b].0,
+        verts[idx_b].1,
+        verts[next_b0].0,
+        verts[next_b0].1,
+        cur_y,
+    );
+    let mut y_b1 = verts[next_b0].1 as i64;
+
+    let mut written = 0usize;
+    let mut seg_guard = 0u32;
+    while cur_y <= y_hi_clip && seg_guard < 8 {
+        seg_guard += 1;
+        let next_y = if y_a1 < y_b1 { y_a1 } else { y_b1 };
+        let is_final = next_y >= y_hi;
+        let band_end = if is_final {
+            y_hi_clip
+        } else {
+            let lim = next_y - 1;
+            if lim > y_hi_clip { y_hi_clip } else { lim }
+        };
+
+        if cur_y <= band_end {
+            written += raster_tri_band_tint_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                &mut ea,
+                &mut eb,
+                cur_y,
+                band_end,
+                src_grb_a_round,
+                inv_a,
+            );
+            cur_y = band_end + 1;
+        }
+
+        if is_final || cur_y > y_hi_clip {
+            break;
+        }
+
+        // Advance whichever chain(s) ended at `cur_y`.
+        if y_a1 <= cur_y {
+            idx_a = (idx_a + 1) & 3;
+            steps_a += 1;
+            while steps_a < 4 && (verts[(idx_a + 1) & 3].1 as i64) <= cur_y {
+                idx_a = (idx_a + 1) & 3;
+                steps_a += 1;
+            }
+            let na = (idx_a + 1) & 3;
+            if (verts[na].1 as i64) <= cur_y {
+                break;
+            }
+            ea = TriEdgeStepper::new(
+                verts[idx_a].0,
+                verts[idx_a].1,
+                verts[na].0,
+                verts[na].1,
+                cur_y,
+            );
+            y_a1 = verts[na].1 as i64;
+        }
+        if y_b1 <= cur_y {
+            idx_b = (idx_b + 3) & 3;
+            steps_b += 1;
+            while steps_b < 4 && (verts[(idx_b + 3) & 3].1 as i64) <= cur_y {
+                idx_b = (idx_b + 3) & 3;
+                steps_b += 1;
+            }
+            let nb = (idx_b + 3) & 3;
+            if (verts[nb].1 as i64) <= cur_y {
+                break;
+            }
+            eb = TriEdgeStepper::new(
+                verts[idx_b].0,
+                verts[idx_b].1,
+                verts[nb].0,
+                verts[nb].1,
+                cur_y,
+            );
+            y_b1 = verts[nb].1 as i64;
+        }
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -32699,6 +33242,353 @@ mod tests {
                 4,
                 [(0, 0), (10, 0), (10, 3), (0, 3)],
                 fg,
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_tint_triangle_and_convex_quad_u32_match_single_blend_halfspace_oracle() {
+        let get_px = |buf: &[u32], idx: usize| -> u16 {
+            let w = buf[idx >> 1];
+            if (idx & 1) == 0 {
+                (w & 0xFFFF) as u16
+            } else {
+                (w >> 16) as u16
+            }
+        };
+        let set_px = |buf: &mut [u32], idx: usize, val: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (val as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((val as u32) << 16);
+            }
+        };
+        let blend_scalar = |src: u16, dst: u16, alpha5: u8| -> u16 {
+            let a = if alpha5 >= 32 { 32u32 } else { alpha5 as u32 };
+            let inv = 32 - a;
+            let sr = ((src >> 11) & 0x1F) as u32;
+            let sg = ((src >> 5) & 0x3F) as u32;
+            let sb = (src & 0x1F) as u32;
+            let dr = ((dst >> 11) & 0x1F) as u32;
+            let dg = ((dst >> 5) & 0x3F) as u32;
+            let db = (dst & 0x1F) as u32;
+            let rr = (sr * a + dr * inv + 16) >> 5;
+            let rg = (sg * a + dg * inv + 16) >> 5;
+            let rb = (sb * a + db * inv + 16) >> 5;
+            ((rr << 11) | (rg << 5) | rb) as u16
+        };
+        let edge_fn = |a: (i32, i32), b: (i32, i32), p: (i32, i32)| -> i128 {
+            ((p.0 as i128) - (a.0 as i128)) * ((b.1 as i128) - (a.1 as i128))
+                - ((p.1 as i128) - (a.1 as i128)) * ((b.0 as i128) - (a.0 as i128))
+        };
+
+        let mut seed = 0x56A5_1357u32;
+        let mut next_u16 = || -> u16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as u16
+        };
+
+        let tint_col: u16 = 0xF800; // bright red over patterned non-uniform background
+
+        // 1. rgb565_tint_triangle_u32 across all alpha5 in 0..=32 + 40, even/odd strides,
+        //    winding, degenerate, and clipped triangles.
+        for &(dw, dh, stride) in &[(40usize, 32usize, 40usize), (39, 31, 41)] {
+            let words = (stride * dh).div_ceil(2) + 2;
+            let mut base = vec![0u32; words];
+            for slot in &mut base {
+                *slot = (next_u16() as u32) | ((next_u16() as u32) << 16);
+            }
+
+            type Tri = ((i32, i32), (i32, i32), (i32, i32));
+            let tris: &[Tri] = &[
+                ((5, 4), (33, 11), (14, 27)),
+                ((33, 11), (5, 4), (14, 27)),
+                ((4, 6), (34, 6), (19, 26)),
+                ((19, 3), (4, 25), (34, 25)),
+                ((4, 7), (28, 7), (15, 7)),
+                ((3, 3), (15, 15), (27, 27)),
+                ((-10, -8), (48, 10), (14, 42)),
+                ((-50_000, -40_000), (60_000, 10), (10, 60_000)),
+                ((-30, -30), (-5, -10), (-15, -2)),
+            ];
+
+            for &alpha5 in &[0u8, 1, 8, 16, 24, 31, 32, 40] {
+                for &(v0, v1, v2) in tris {
+                    let mut got = base.clone();
+                    let got_n = rgb565_tint_triangle_u32(
+                        &mut got, stride, dw, dh, v0, v1, v2, tint_col, alpha5,
+                    );
+                    if alpha5 == 0 {
+                        assert_eq!(got_n, 0);
+                        assert_eq!(got, base);
+                        continue;
+                    }
+                    let area2 = edge_fn(v0, v1, v2);
+                    let mut want = base.clone();
+                    let mut want_n = 0usize;
+                    let mut x_lo = v0.0;
+                    let mut x_hi = v0.0;
+                    let mut y_lo = v0.1;
+                    let mut y_hi = v0.1;
+                    for &(vx, vy) in &[v1, v2] {
+                        if vx < x_lo {
+                            x_lo = vx;
+                        }
+                        if vx > x_hi {
+                            x_hi = vx;
+                        }
+                        if vy < y_lo {
+                            y_lo = vy;
+                        }
+                        if vy > y_hi {
+                            y_hi = vy;
+                        }
+                    }
+                    for py in 0..dh {
+                        let y = py as i32;
+                        if y < y_lo || y > y_hi {
+                            continue;
+                        }
+                        for px in 0..dw {
+                            let x = px as i32;
+                            if x < x_lo || x > x_hi {
+                                continue;
+                            }
+                            let p = (x, y);
+                            let e0 = edge_fn(v0, v1, p);
+                            let e1 = edge_fn(v1, v2, p);
+                            let e2 = edge_fn(v2, v0, p);
+                            let inside = if area2 > 0 {
+                                e0 >= 0 && e1 >= 0 && e2 >= 0
+                            } else if area2 < 0 {
+                                e0 <= 0 && e1 <= 0 && e2 <= 0
+                            } else {
+                                e0 == 0 && e1 == 0 && e2 == 0
+                            };
+                            if inside {
+                                let idx = py * stride + px;
+                                let bg_p = get_px(&want, idx);
+                                set_px(&mut want, idx, blend_scalar(tint_col, bg_p, alpha5));
+                                want_n += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        got_n, want_n,
+                        "tint tri count {v0:?} {v1:?} {v2:?} a={alpha5} s={stride}"
+                    );
+                    assert_eq!(
+                        got, want,
+                        "tint tri single-blend parity {v0:?} {v1:?} {v2:?} a={alpha5} s={stride}"
+                    );
+                }
+            }
+
+            // Exhaustive alpha5 in 0..=32 on a general triangle.
+            let (ta, tb, tc) = ((6, 3), (35, 14), (11, 28));
+            for alpha5 in 0u8..=32 {
+                let mut got = base.clone();
+                let got_n =
+                    rgb565_tint_triangle_u32(&mut got, stride, dw, dh, ta, tb, tc, 0x07FF, alpha5);
+                let mut want = base.clone();
+                let mut want_n = 0usize;
+                if alpha5 > 0 {
+                    let area2 = edge_fn(ta, tb, tc);
+                    for py in 0..dh {
+                        for px in 0..dw {
+                            let p = (px as i32, py as i32);
+                            let e0 = edge_fn(ta, tb, p);
+                            let e1 = edge_fn(tb, tc, p);
+                            let e2 = edge_fn(tc, ta, p);
+                            let inside = if area2 > 0 {
+                                e0 >= 0 && e1 >= 0 && e2 >= 0
+                            } else {
+                                e0 <= 0 && e1 <= 0 && e2 <= 0
+                            };
+                            if inside {
+                                let idx = py * stride + px;
+                                let bg_p = get_px(&want, idx);
+                                set_px(&mut want, idx, blend_scalar(0x07FF, bg_p, alpha5));
+                                want_n += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(got_n, want_n, "tri exhaustive a={alpha5}");
+                assert_eq!(got, want, "tri exhaustive pixels a={alpha5}");
+            }
+        }
+
+        // 2. rgb565_tint_convex_quad_u32: STRICTLY ZERO shared-diagonal double-blending across
+        //    all alpha5 in 0..=32, all cyclic vertex rotations, CW & CCW, trapezoids, diamonds,
+        //    duplicate vertices, clipped & off-screen quads, even & odd strides.
+        for &(dw, dh, stride) in &[(44usize, 36usize, 44usize), (43, 35, 45)] {
+            let words = (stride * dh).div_ceil(2) + 2;
+            let mut base = vec![0u32; words];
+            for slot in &mut base {
+                *slot = (next_u16() as u32) | ((next_u16() as u32) << 16);
+            }
+
+            let quads: &[[(i32, i32); 4]] = &[
+                [(6, 5), (34, 5), (34, 27), (6, 27)], // axis-aligned rect (flat top & bot)
+                [(34, 5), (34, 27), (6, 27), (6, 5)], // rotated vertex order of rect
+                [(22, 3), (39, 17), (21, 33), (5, 18)], // rotated diamond CW
+                [(22, 3), (5, 18), (21, 33), (39, 17)], // rotated diamond CCW
+                [(39, 17), (21, 33), (5, 18), (22, 3)], // diamond starting at side vertex
+                [(10, 5), (25, 10), (35, 28), (4, 28)], // flat-bottom trapezoid
+                [(4, 6), (35, 6), (29, 27), (11, 22)], // flat-top trapezoid
+                [(10, 8), (34, 5), (38, 29), (7, 25)], // perspective fiducial quad
+                [(10, 5), (30, 15), (30, 15), (15, 28)], // duplicate side vertex (triangle-quad)
+                [(8, -10), (32, -10), (36, 0), (4, 0)], // only bottom scanline y=0 visible
+                [(20, -20), (40, -5), (30, 20), (5, 20)], // top 2 vertices above screen
+                [(-6, 10), (24, -4), (49, 20), (16, 41)], // clipped all 4 edges
+                [(-40, -40), (-10, -40), (-10, -10), (-40, -10)], // completely off-screen
+            ];
+
+            for &q in quads {
+                for &alpha5 in &[0u8, 1, 9, 16, 23, 31, 32, 40] {
+                    let mut got = base.clone();
+                    let got_n =
+                        rgb565_tint_convex_quad_u32(&mut got, stride, dw, dh, q, tint_col, alpha5);
+                    if alpha5 == 0 {
+                        assert_eq!(got_n, 0);
+                        assert_eq!(got, base);
+                        continue;
+                    }
+                    // Determine winding sign from first non-zero corner cross product.
+                    let mut area = 0i128;
+                    for k in 0..4 {
+                        let a = edge_fn(q[k], q[(k + 1) & 3], q[(k + 2) & 3]);
+                        if a != 0 {
+                            area = a;
+                            break;
+                        }
+                    }
+                    let mut want = base.clone();
+                    let mut want_distinct = 0usize;
+                    for py in 0..dh {
+                        let y = py as i32;
+                        for px in 0..dw {
+                            let x = px as i32;
+                            let p = (x, y);
+                            let e0 = edge_fn(q[0], q[1], p);
+                            let e1 = edge_fn(q[1], q[2], p);
+                            let e2 = edge_fn(q[2], q[3], p);
+                            let e3 = edge_fn(q[3], q[0], p);
+                            let inside = if area > 0 {
+                                e0 >= 0 && e1 >= 0 && e2 >= 0 && e3 >= 0
+                            } else {
+                                e0 <= 0 && e1 <= 0 && e2 <= 0 && e3 <= 0
+                            };
+                            if inside {
+                                let idx = py * stride + px;
+                                let bg_p = get_px(&want, idx);
+                                set_px(&mut want, idx, blend_scalar(tint_col, bg_p, alpha5));
+                                want_distinct += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        got, want,
+                        "quad ZERO double-blend parity {q:?} a={alpha5} s={stride}"
+                    );
+                    if alpha5 < 32 {
+                        assert_eq!(
+                            got_n, want_distinct,
+                            "quad exact distinct pixel count {q:?} a={alpha5} s={stride}"
+                        );
+                    }
+                }
+            }
+
+            // Exhaustive alpha5 in 0..=32 on perspective fiducial quad + axis-aligned rect parity.
+            let fid = [(10, 8), (34, 5), (38, 29), (7, 25)];
+            let area = edge_fn(fid[0], fid[1], fid[2]);
+            for alpha5 in 0u8..=32 {
+                let mut got = base.clone();
+                let got_n =
+                    rgb565_tint_convex_quad_u32(&mut got, stride, dw, dh, fid, 0xFFE0, alpha5);
+                let mut want = base.clone();
+                let mut want_distinct = 0usize;
+                if alpha5 > 0 {
+                    for py in 0..dh {
+                        for px in 0..dw {
+                            let p = (px as i32, py as i32);
+                            let e0 = edge_fn(fid[0], fid[1], p);
+                            let e1 = edge_fn(fid[1], fid[2], p);
+                            let e2 = edge_fn(fid[2], fid[3], p);
+                            let e3 = edge_fn(fid[3], fid[0], p);
+                            let inside = if area > 0 {
+                                e0 >= 0 && e1 >= 0 && e2 >= 0 && e3 >= 0
+                            } else {
+                                e0 <= 0 && e1 <= 0 && e2 <= 0 && e3 <= 0
+                            };
+                            if inside {
+                                let idx = py * stride + px;
+                                let bg_p = get_px(&want, idx);
+                                set_px(&mut want, idx, blend_scalar(0xFFE0, bg_p, alpha5));
+                                want_distinct += 1;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(got, want, "fiducial quad exhaustive a={alpha5}");
+                if alpha5 < 32 {
+                    assert_eq!(got_n, want_distinct, "fiducial quad count a={alpha5}");
+                }
+            }
+
+            // Axis-aligned quad matches rgb565_tint_rect_u32 bit-for-bit.
+            let mut q_rect = base.clone();
+            let mut r_rect = base.clone();
+            assert_eq!(
+                rgb565_tint_convex_quad_u32(
+                    &mut q_rect,
+                    stride,
+                    dw,
+                    dh,
+                    [(6, 5), (34, 5), (34, 27), (6, 27)],
+                    0x07E0,
+                    19,
+                ),
+                29 * 23
+            );
+            assert_eq!(
+                rgb565_tint_rect_u32(&mut r_rect, stride, dw, dh, 6, 5, 29, 23, 0x07E0, 19),
+                29 * 23
+            );
+            assert_eq!(q_rect, r_rect);
+        }
+
+        // 3. Truncated buffers return 0 and leave destination untouched.
+        let sentinel = [0xA1B2_C3D4u32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_tint_triangle_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                4,
+                (0, 0),
+                (10, 0),
+                (5, 3),
+                tint_col,
+                16,
+            ),
+            0
+        );
+        assert_eq!(
+            rgb565_tint_convex_quad_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                4,
+                [(0, 0), (10, 0), (10, 3), (0, 3)],
+                tint_col,
+                16,
             ),
             0
         );
