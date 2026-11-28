@@ -13396,6 +13396,190 @@ pub fn rgb565_rotate_90_cw_u32_band(
     }
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) cache-tiled 90-degree counter-clockwise
+/// rotation of a packed R8 frame (`src_w x src_h` -> `dst_w x dst_h` with `dst_w = src_h`,
+/// `dst_h = src_w`) over destination rows `dst_y_range`.
+///
+/// Requires `src_w`, `src_h`, `dst_y_range.start`, and `dst_y_range.end` to be multiples of 4.
+/// Transposes `4x4` byte tiles directly in registers (4 aligned `u32` loads -> 2-stage SWAR byte
+/// transpose -> 4 aligned `u32` stores, zero byte/halfword stores) inside `32x32` cache-friendly
+/// super-tiles. Lock-free across disjoint multiple-of-4 `dst_y_range` N-core splits; returns
+/// silently without touching `dst_u32` on invalid inputs (zero `core::fmt`, zero floats).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_rotate_90_ccw_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if src_w == 0
+        || src_h == 0
+        || (src_w & 3) != 0
+        || (src_h & 3) != 0
+        || dst_y_range.is_empty()
+        || (dst_y_range.start & 3) != 0
+        || (dst_y_range.end & 3) != 0
+        || dst_y_range.end > src_w
+    {
+        return;
+    }
+    let src_row_words = src_w >> 2;
+    let dst_row_words = src_h >> 2;
+    if src_stride_u32 < src_row_words || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let sx_words_end = (src_w - dst_y_range.start) >> 2;
+    let Some(req_src) = (src_h - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(sx_words_end))
+    else {
+        return;
+    };
+    let Some(req_dst) = (dst_y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+    let src = &src_u32[..req_src];
+    let dst = &mut dst_u32[..req_dst];
+
+    // 32x32-pixel cache super-tiles (8 destination u32 words x 32 destination rows).
+    let mut blk_y = dst_y_range.start;
+    while blk_y < dst_y_range.end {
+        let blk_y_end = (blk_y + 32).min(dst_y_range.end);
+        let mut blk_xw = 0usize;
+        while blk_xw < dst_row_words {
+            let blk_xw_end = (blk_xw + 8).min(dst_row_words);
+            let mut dy0 = blk_y;
+            while dy0 < blk_y_end {
+                let sx_w = (src_w - 4 - dy0) >> 2;
+                let d0 = dy0 * dst_stride_u32;
+                let d1 = d0 + dst_stride_u32;
+                let d2 = d1 + dst_stride_u32;
+                let d3 = d2 + dst_stride_u32;
+
+                let mut sy0 = blk_xw << 2;
+                for dx_w in blk_xw..blk_xw_end {
+                    let s0 = sy0 * src_stride_u32 + sx_w;
+                    let r0 = src[s0];
+                    let r1 = src[s0 + src_stride_u32];
+                    let r2 = src[s0 + 2 * src_stride_u32];
+                    let r3 = src[s0 + 3 * src_stride_u32];
+
+                    let t0 = (r0 & 0x00FF_00FF) | ((r1 & 0x00FF_00FF) << 8);
+                    let t1 = ((r0 >> 8) & 0x00FF_00FF) | (r1 & 0xFF00_FF00);
+                    let t2 = (r2 & 0x00FF_00FF) | ((r3 & 0x00FF_00FF) << 8);
+                    let t3 = ((r2 >> 8) & 0x00FF_00FF) | (r3 & 0xFF00_FF00);
+
+                    dst[d0 + dx_w] = (t1 >> 16) | (t3 & 0xFFFF_0000);
+                    dst[d1 + dx_w] = (t0 >> 16) | (t2 & 0xFFFF_0000);
+                    dst[d2 + dx_w] = (t1 & 0x0000_FFFF) | (t3 << 16);
+                    dst[d3 + dx_w] = (t0 & 0x0000_FFFF) | (t2 << 16);
+
+                    sy0 += 4;
+                }
+                dy0 += 4;
+            }
+            blk_xw = blk_xw_end;
+        }
+        blk_y = blk_y_end;
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) cache-tiled 90-degree counter-clockwise
+/// rotation of a packed `RGB565` frame (identical for little-endian and big-endian `RGB565`;
+/// `src_w x src_h` -> `dst_w x dst_h` with `dst_w = src_h`, `dst_h = src_w`) over destination
+/// rows `dst_y_range`.
+///
+/// Requires `src_w`, `src_h`, `dst_y_range.start`, and `dst_y_range.end` to be even. Transposes
+/// `2x2` `RGB565` pixel tiles directly in registers (2 aligned `u32` loads -> 2 aligned `u32`
+/// stores, zero byte/halfword stores) inside `32x32` cache-friendly super-tiles. Lock-free across
+/// disjoint even-aligned `dst_y_range` N-core splits; returns silently without touching `dst_u32`
+/// on invalid inputs (zero `core::fmt`, zero floats).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_rotate_90_ccw_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if src_w == 0
+        || src_h == 0
+        || (src_w & 1) != 0
+        || (src_h & 1) != 0
+        || dst_y_range.is_empty()
+        || (dst_y_range.start & 1) != 0
+        || (dst_y_range.end & 1) != 0
+        || dst_y_range.end > src_w
+    {
+        return;
+    }
+    let src_row_words = src_w >> 1;
+    let dst_row_words = src_h >> 1;
+    if src_stride_u32 < src_row_words || dst_stride_u32 < dst_row_words {
+        return;
+    }
+    let sx_words_end = (src_w - dst_y_range.start) >> 1;
+    let Some(req_src) = (src_h - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(sx_words_end))
+    else {
+        return;
+    };
+    let Some(req_dst) = (dst_y_range.end - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+    let src = &src_u32[..req_src];
+    let dst = &mut dst_u32[..req_dst];
+
+    // 32x32-pixel cache super-tiles (16 destination u32 words x 32 destination rows).
+    let mut blk_y = dst_y_range.start;
+    while blk_y < dst_y_range.end {
+        let blk_y_end = (blk_y + 32).min(dst_y_range.end);
+        let mut blk_xw = 0usize;
+        while blk_xw < dst_row_words {
+            let blk_xw_end = (blk_xw + 16).min(dst_row_words);
+            let mut dy0 = blk_y;
+            while dy0 < blk_y_end {
+                let sx_w = (src_w - 2 - dy0) >> 1;
+                let d0 = dy0 * dst_stride_u32;
+                let d1 = d0 + dst_stride_u32;
+
+                let mut sy0 = blk_xw << 1;
+                for dx_w in blk_xw..blk_xw_end {
+                    let s0 = sy0 * src_stride_u32 + sx_w;
+                    let r0 = src[s0];
+                    let r1 = src[s0 + src_stride_u32];
+
+                    dst[d0 + dx_w] = (r0 >> 16) | (r1 & 0xFFFF_0000);
+                    dst[d1 + dx_w] = (r0 & 0x0000_FFFF) | (r1 << 16);
+
+                    sy0 += 2;
+                }
+                dy0 += 2;
+            }
+            blk_xw = blk_xw_end;
+        }
+        blk_y = blk_y_end;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -23770,6 +23954,251 @@ mod tests {
         rgb565_rotate_90_cw_u32_band(&ok, 2, 4, 2, &mut dst, 1, 1..3);
         rgb565_rotate_90_cw_u32_band(&ok, 2, 4, 2, &mut dst, 1, 0..6);
         rgb565_rotate_90_cw_u32_band(&ok[..2], 2, 4, 2, &mut dst, 1, 0..4);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn r8_and_rgb565_rotate_90_ccw_u32_match_oracles_group_laws_and_splits() {
+        // 1. r8_rotate_90_ccw_u32_band: scalar oracle parity across square, portrait, landscape,
+        //    non-32-aligned multiples of 4, padded strides, full D4 group laws
+        //    (cw(ccw(x)) == x, ccw(cw(x)) == x, ccw^2 == rot180, ccw^4 == id), and 3-way splits.
+        let r8_cases: &[(usize, usize, usize, usize)] = &[
+            (4, 4, 0, 0),
+            (8, 4, 1, 2),
+            (4, 12, 2, 1),
+            (12, 20, 1, 0),
+            (36, 44, 2, 3),
+            (64, 48, 0, 2),
+            (80, 60, 1, 1),
+        ];
+        for &(sw, sh, s_pad, d_pad) in r8_cases {
+            let dw = sh;
+            let dh = sw;
+            let sw_u32 = sw / 4;
+            let dw_u32 = dw / 4;
+            let s_stride = sw_u32 + s_pad;
+            let d_stride = dw_u32 + d_pad;
+
+            let mut src = vec![0xCAFE_BABEu32; sh * s_stride];
+            let mut src_bytes = vec![0u8; sw * sh];
+            for y in 0..sh {
+                for x in 0..sw {
+                    src_bytes[y * sw + x] =
+                        ((x.wrapping_mul(19) ^ y.wrapping_mul(73)).wrapping_add(29)) as u8;
+                }
+                for wi in 0..sw_u32 {
+                    let b = y * sw + wi * 4;
+                    src[y * s_stride + wi] = u32::from_le_bytes([
+                        src_bytes[b],
+                        src_bytes[b + 1],
+                        src_bytes[b + 2],
+                        src_bytes[b + 3],
+                    ]);
+                }
+            }
+
+            // Scalar CCW 90 oracle: dst(dx, dy) = src(sw - 1 - dy, dx).
+            let mut want = vec![0xDEAD_BEEFu32; dh * d_stride];
+            for dy in 0..dh {
+                let mut row = vec![0u8; dw];
+                for dx in 0..dw {
+                    row[dx] = src_bytes[dx * sw + (sw - 1 - dy)];
+                }
+                for wi in 0..dw_u32 {
+                    want[dy * d_stride + wi] = u32::from_le_bytes([
+                        row[wi * 4],
+                        row[wi * 4 + 1],
+                        row[wi * 4 + 2],
+                        row[wi * 4 + 3],
+                    ]);
+                }
+            }
+
+            let mut ccw = vec![0xDEAD_BEEFu32; dh * d_stride];
+            r8_rotate_90_ccw_u32_band(&src, s_stride, sw, sh, &mut ccw, d_stride, 0..dh);
+            assert_eq!(ccw, want, "r8_rotate_90_ccw_u32_band {sw}x{sh}");
+
+            // Group laws: cw(ccw(x)) == x, ccw(cw(x)) == x, ccw^2 == rot180, ccw^4 == id.
+            let mut cw_of_ccw = vec![0xCAFE_BABEu32; sh * s_stride];
+            r8_rotate_90_cw_u32_band(&ccw, d_stride, dw, dh, &mut cw_of_ccw, s_stride, 0..sh);
+            assert_eq!(cw_of_ccw, src, "r8 cw(ccw(x)) == x {sw}x{sh}");
+
+            let mut cw = vec![0xDEAD_BEEFu32; dh * d_stride];
+            r8_rotate_90_cw_u32_band(&src, s_stride, sw, sh, &mut cw, d_stride, 0..dh);
+            let mut ccw_of_cw = vec![0xCAFE_BABEu32; sh * s_stride];
+            r8_rotate_90_ccw_u32_band(&cw, d_stride, dw, dh, &mut ccw_of_cw, s_stride, 0..sh);
+            assert_eq!(ccw_of_cw, src, "r8 ccw(cw(x)) == x {sw}x{sh}");
+
+            let mut ccw2 = vec![0xCAFE_BABEu32; sh * s_stride];
+            r8_rotate_90_ccw_u32_band(&ccw, d_stride, dw, dh, &mut ccw2, s_stride, 0..sh);
+            let mut want_rot180 = vec![0xCAFE_BABEu32; sh * s_stride];
+            r8_rotate_180_u32_band(&src, s_stride, sw, sh, &mut want_rot180, s_stride, 0..sh);
+            assert_eq!(ccw2, want_rot180, "r8 ccw^2 == rot180 {sw}x{sh}");
+
+            let mut ccw3 = vec![0xDEAD_BEEFu32; dh * d_stride];
+            r8_rotate_90_ccw_u32_band(&ccw2, s_stride, sw, sh, &mut ccw3, d_stride, 0..dh);
+            let mut ccw4 = vec![0xCAFE_BABEu32; sh * s_stride];
+            r8_rotate_90_ccw_u32_band(&ccw3, d_stride, dw, dh, &mut ccw4, s_stride, 0..sh);
+            assert_eq!(ccw4, src, "r8 ccw^4 == identity {sw}x{sh}");
+
+            // 3-way uneven multiple-of-4 split parity.
+            if dh >= 12 {
+                let s1 = 4usize;
+                let s2 = (((dh * 2) / 3) & !3).max(s1 + 4).min(dh);
+                let mut split_dst = vec![0xDEAD_BEEFu32; dh * d_stride];
+                r8_rotate_90_ccw_u32_band(&src, s_stride, sw, sh, &mut split_dst, d_stride, 0..s1);
+                assert_eq!(
+                    &split_dst[s1 * d_stride..],
+                    &vec![0xDEAD_BEEFu32; (dh - s1) * d_stride][..],
+                    "r8_rotate_90_ccw leaked past dst_y_range"
+                );
+                r8_rotate_90_ccw_u32_band(&src, s_stride, sw, sh, &mut split_dst, d_stride, s1..s2);
+                if s2 < dh {
+                    r8_rotate_90_ccw_u32_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        &mut split_dst,
+                        d_stride,
+                        s2..dh,
+                    );
+                }
+                assert_eq!(split_dst, want, "r8_rotate_90_ccw 3-way split {sw}x{sh}");
+            }
+        }
+
+        // 2. rgb565_rotate_90_ccw_u32_band: scalar oracle, LE/BE agnosticism, full group laws,
+        //    and 3-way uneven even-aligned split parity.
+        let rgb_cases: &[(usize, usize, usize, usize)] = &[
+            (2, 2, 0, 0),
+            (4, 2, 1, 2),
+            (2, 6, 2, 1),
+            (6, 10, 1, 0),
+            (34, 38, 2, 1),
+            (64, 48, 0, 2),
+            (80, 60, 1, 2),
+        ];
+        for &(sw, sh, s_pad, d_pad) in rgb_cases {
+            let dw = sh;
+            let dh = sw;
+            let sw_u32 = sw / 2;
+            let dw_u32 = dw / 2;
+            let s_stride = sw_u32 + s_pad;
+            let d_stride = dw_u32 + d_pad;
+
+            let mut src = vec![0xCAFE_BABEu32; sh * s_stride];
+            let mut src_px = vec![0u16; sw * sh];
+            for y in 0..sh {
+                for x in 0..sw {
+                    let lo = ((x.wrapping_mul(37) ^ y.wrapping_mul(11)).wrapping_add(3)) as u8;
+                    let hi = ((x.wrapping_mul(13) ^ y.wrapping_mul(83)).wrapping_add(149)) as u8;
+                    src_px[y * sw + x] = u16::from_le_bytes([lo, hi]);
+                }
+                for wi in 0..sw_u32 {
+                    let p0 = src_px[y * sw + wi * 2] as u32;
+                    let p1 = src_px[y * sw + wi * 2 + 1] as u32;
+                    src[y * s_stride + wi] = p0 | (p1 << 16);
+                }
+            }
+
+            let mut want = vec![0xDEAD_BEEFu32; dh * d_stride];
+            for dy in 0..dh {
+                for wi in 0..dw_u32 {
+                    let p0 = src_px[(wi * 2) * sw + (sw - 1 - dy)] as u32;
+                    let p1 = src_px[(wi * 2 + 1) * sw + (sw - 1 - dy)] as u32;
+                    want[dy * d_stride + wi] = p0 | (p1 << 16);
+                }
+            }
+
+            let mut ccw = vec![0xDEAD_BEEFu32; dh * d_stride];
+            rgb565_rotate_90_ccw_u32_band(&src, s_stride, sw, sh, &mut ccw, d_stride, 0..dh);
+            assert_eq!(ccw, want, "rgb565_rotate_90_ccw_u32_band {sw}x{sh}");
+
+            let mut cw_of_ccw = vec![0xCAFE_BABEu32; sh * s_stride];
+            rgb565_rotate_90_cw_u32_band(&ccw, d_stride, dw, dh, &mut cw_of_ccw, s_stride, 0..sh);
+            assert_eq!(cw_of_ccw, src, "rgb565 cw(ccw(x)) == x {sw}x{sh}");
+
+            let mut cw = vec![0xDEAD_BEEFu32; dh * d_stride];
+            rgb565_rotate_90_cw_u32_band(&src, s_stride, sw, sh, &mut cw, d_stride, 0..dh);
+            let mut ccw_of_cw = vec![0xCAFE_BABEu32; sh * s_stride];
+            rgb565_rotate_90_ccw_u32_band(&cw, d_stride, dw, dh, &mut ccw_of_cw, s_stride, 0..sh);
+            assert_eq!(ccw_of_cw, src, "rgb565 ccw(cw(x)) == x {sw}x{sh}");
+
+            let mut ccw2 = vec![0xCAFE_BABEu32; sh * s_stride];
+            rgb565_rotate_90_ccw_u32_band(&ccw, d_stride, dw, dh, &mut ccw2, s_stride, 0..sh);
+            let mut want_rot180 = vec![0xCAFE_BABEu32; sh * s_stride];
+            rgb565_rotate_180_u32_band(&src, s_stride, sw, sh, &mut want_rot180, s_stride, 0..sh);
+            assert_eq!(ccw2, want_rot180, "rgb565 ccw^2 == rot180 {sw}x{sh}");
+
+            let mut ccw3 = vec![0xDEAD_BEEFu32; dh * d_stride];
+            rgb565_rotate_90_ccw_u32_band(&ccw2, s_stride, sw, sh, &mut ccw3, d_stride, 0..dh);
+            let mut ccw4 = vec![0xCAFE_BABEu32; sh * s_stride];
+            rgb565_rotate_90_ccw_u32_band(&ccw3, d_stride, dw, dh, &mut ccw4, s_stride, 0..sh);
+            assert_eq!(ccw4, src, "rgb565 ccw^4 == identity {sw}x{sh}");
+
+            if dh >= 6 {
+                let s1 = 2usize;
+                let s2 = (((dh * 2) / 3) & !1).max(s1 + 2).min(dh);
+                let mut split_dst = vec![0xDEAD_BEEFu32; dh * d_stride];
+                rgb565_rotate_90_ccw_u32_band(
+                    &src,
+                    s_stride,
+                    sw,
+                    sh,
+                    &mut split_dst,
+                    d_stride,
+                    0..s1,
+                );
+                assert_eq!(
+                    &split_dst[s1 * d_stride..],
+                    &vec![0xDEAD_BEEFu32; (dh - s1) * d_stride][..],
+                    "rgb565_rotate_90_ccw leaked past dst_y_range"
+                );
+                rgb565_rotate_90_ccw_u32_band(
+                    &src,
+                    s_stride,
+                    sw,
+                    sh,
+                    &mut split_dst,
+                    d_stride,
+                    s1..s2,
+                );
+                if s2 < dh {
+                    rgb565_rotate_90_ccw_u32_band(
+                        &src,
+                        s_stride,
+                        sw,
+                        sh,
+                        &mut split_dst,
+                        d_stride,
+                        s2..dh,
+                    );
+                }
+                assert_eq!(
+                    split_dst, want,
+                    "rgb565_rotate_90_ccw 3-way split {sw}x{sh}"
+                );
+            }
+        }
+
+        // 3. Invalid inputs leave destination untouched.
+        let ok = [0xFFFF_FFFFu32; 16];
+        let sentinel = [0x9988_7766u32; 8];
+        let mut dst = sentinel;
+        r8_rotate_90_ccw_u32_band(&ok, 1, 0, 4, &mut dst, 1, 0..4);
+        r8_rotate_90_ccw_u32_band(&ok, 2, 6, 4, &mut dst, 1, 0..4);
+        r8_rotate_90_ccw_u32_band(&ok, 1, 4, 6, &mut dst, 2, 0..4);
+        r8_rotate_90_ccw_u32_band(&ok, 2, 8, 4, &mut dst, 1, 2..6);
+        r8_rotate_90_ccw_u32_band(&ok, 1, 4, 4, &mut dst, 1, 0..8);
+        r8_rotate_90_ccw_u32_band(&ok[..2], 1, 4, 4, &mut dst, 1, 0..4);
+
+        rgb565_rotate_90_ccw_u32_band(&ok, 2, 0, 2, &mut dst, 1, 0..2);
+        rgb565_rotate_90_ccw_u32_band(&ok, 2, 3, 2, &mut dst, 1, 0..2);
+        rgb565_rotate_90_ccw_u32_band(&ok, 2, 4, 3, &mut dst, 2, 0..4);
+        rgb565_rotate_90_ccw_u32_band(&ok, 2, 4, 2, &mut dst, 1, 1..3);
+        rgb565_rotate_90_ccw_u32_band(&ok, 2, 4, 2, &mut dst, 1, 0..6);
+        rgb565_rotate_90_ccw_u32_band(&ok[..2], 2, 4, 2, &mut dst, 1, 0..4);
         assert_eq!(dst, sentinel);
     }
 }
