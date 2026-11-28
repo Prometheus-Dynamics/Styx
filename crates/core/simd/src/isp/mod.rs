@@ -150,7 +150,7 @@ pub use ae_awb::{
     rgb565_draw_wireframe_cube_u32, rgb565_fill_circle_u32, rgb565_fill_convex_quad_u32,
     rgb565_fill_rect_u32, rgb565_fill_rounded_rect_u32, rgb565_fill_triangle_u32,
     rgb565_flip_h_in_place_band, rgb565_flip_h_u32_band, rgb565_le_frame_health_band,
-    rgb565_le_to_btc4_5x_band, rgb565_le_to_btc4_decimated_band,
+    rgb565_le_to_btc4_5_2_band, rgb565_le_to_btc4_5x_band, rgb565_le_to_btc4_decimated_band,
     rgb565_le_to_r8_pyramid_2x_4x_band, rgb565_le_to_r8_roi_band,
     rgb565_overlay_focus_peaking_be_band, rgb565_overlay_focus_peaking_le_band,
     rgb565_rotate_90_ccw_u32_band, rgb565_rotate_90_cw_u32_band, rgb565_rotate_180_u32_band,

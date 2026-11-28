@@ -29,7 +29,8 @@ use super::{ColorLayout, SimdBackend};
 
 pub use crate::jpeg_enc::{
     jpeg_restart_interval_mcus, jpeg_stitch_restart_bands, jpeg_write_headers_with_dri,
-    r8_jpeg_encode_mcu_rows_2x_band, r8_jpeg_encode_mcu_rows_4x_band, r8_jpeg_encode_mcu_rows_band,
+    r8_jpeg_encode_mcu_rows_2x_band, r8_jpeg_encode_mcu_rows_4x_band,
+    r8_jpeg_encode_mcu_rows_8x_band, r8_jpeg_encode_mcu_rows_band,
     r8_jpeg_encode_mcu_rows_band_decimated, r8_to_jpeg, r8_to_jpeg_decimated,
     rgb565_jpeg_encode_mcu_rows_band, rgb565_jpeg_encode_mcu_rows_band_decimated,
     rgb565_le_jpeg_encode_mcu_rows_2x_band, rgb565_le_jpeg_encode_mcu_rows_4x_band,

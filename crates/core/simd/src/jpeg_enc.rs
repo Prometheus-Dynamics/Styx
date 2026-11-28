@@ -4260,3 +4260,149 @@ pub fn r8_jpeg_encode_mcu_rows_4x_band(
 
     w.finish_band()
 }
+
+/// Validates aligned-`u32` packed-`R8` (4 pixels per `u32` word `[p0, p1, p2, p3]`) source
+/// dimensions for exact `8:1` center-sampled grayscale JPEG band encoding (`ox * 8 + 4, oy * 8 + 4`),
+/// returning `(out_w, out_h) = (src_width_px >> 3, src_height >> 3)`.
+#[inline]
+fn check_r8_u32_8x_dims(
+    src_len_u32: usize,
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+) -> Option<(usize, usize)> {
+    if src_width_px < 8 || src_height < 8 {
+        return None;
+    }
+    let out_w = src_width_px >> 3;
+    let out_h = src_height >> 3;
+    if out_w == 0 || out_h == 0 || out_w > 65535 || out_h > 65535 {
+        return None;
+    }
+    let src_words = src_width_px.div_ceil(4);
+    if src_stride_u32 < src_words {
+        return None;
+    }
+    let req_src = (src_height - 1)
+        .checked_mul(src_stride_u32)?
+        .checked_add(src_words)?;
+    if src_len_u32 < req_src {
+        return None;
+    }
+    Some((out_w, out_h))
+}
+
+/// Loads one 8×8 grayscale MCU from aligned-`u32` packed-`R8` (`[p0, p1, p2, p3]`) at exact `8:1`
+/// center-sampled coordinates `(ox * 8 + 4, oy * 8 + 4)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn load_r8_8x_mcu(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    interior: bool,
+    y_block: &mut [i32; 64],
+) {
+    if interior {
+        let bx_w = bx << 1;
+        for r in 0..8 {
+            let off = (((by + r) << 3) + 4) * src_stride_u32 + bx_w;
+            let words = &src_u32[off..off + 16];
+            let dst = &mut y_block[(r << 3)..(r << 3) + 8];
+            dst[0] = ((words[1] & 0xFF) as i32) - 128;
+            dst[1] = ((words[3] & 0xFF) as i32) - 128;
+            dst[2] = ((words[5] & 0xFF) as i32) - 128;
+            dst[3] = ((words[7] & 0xFF) as i32) - 128;
+            dst[4] = ((words[9] & 0xFF) as i32) - 128;
+            dst[5] = ((words[11] & 0xFF) as i32) - 128;
+            dst[6] = ((words[13] & 0xFF) as i32) - 128;
+            dst[7] = ((words[15] & 0xFF) as i32) - 128;
+        }
+    } else {
+        for r in 0..8 {
+            let oy = if by + r < last_oy { by + r } else { last_oy };
+            let off = ((oy << 3) + 4) * src_stride_u32;
+            let base = r << 3;
+            for c in 0..8 {
+                let ox = if bx + c < last_ox { bx + c } else { last_ox };
+                y_block[base + c] = ((src_u32[off + (ox << 1) + 1] & 0xFF) as i32) - 128;
+            }
+        }
+    }
+}
+
+/// Encodes exact `8:1` center-sampled aligned-`u32` packed-`R8` (`[p0, p1, p2, p3]`) 8×8 grayscale
+/// baseline JPEG MCU rows `mcu_row_range` (`8` output pixel rows per MCU row, output dimensions
+/// `(src_width_px >> 3, src_height >> 3)`, e.g. `1280×720 -> 160×90` = `20×12` MCUs or
+/// `640×480 -> 80×60` = `10×8` MCUs) as an independent byte-aligned entropy-coded restart band
+/// (DC predictor starts at `0`, trailing partial byte `1`-padded per ITU-T T.81 F.1.2.3, no
+/// headers, no `RST`/`EOI`).
+///
+/// Interior 8×8 MCUs read only 8 of every 16 `u32` words per sampled row (low byte lane `0` from
+/// odd word offsets `1, 3, ..., 15`, zero Q16 coordinates, zero clamps, zero chroma DCT/Huffman
+/// work). Directly composable with [`jpeg_restart_interval_mcus`], [`jpeg_write_headers_with_dri`]
+/// (`is_color = false`), and [`jpeg_stitch_restart_bands`] for lock-free multi-core encoding (pure
+/// `#![no_std]`, zero heap, zero floats, zero division, zero `core::fmt`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_jpeg_encode_mcu_rows_8x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    quality: u8,
+    mcu_row_range: Range<usize>,
+    out: &mut [u8],
+) -> Option<usize> {
+    let (out_w, out_h) =
+        check_r8_u32_8x_dims(src_u32.len(), src_stride_u32, src_width_px, src_height)?;
+    let total_mcu_rows = out_h.div_ceil(8);
+    if mcu_row_range.start > mcu_row_range.end || mcu_row_range.end > total_mcu_rows {
+        return None;
+    }
+    if mcu_row_range.is_empty() {
+        return Some(0);
+    }
+
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    let mut pred_y = 0i32;
+    let mut y_block = scratch_block_i32(src_stride_u32);
+    let last_ox = out_w - 1;
+    let last_oy = out_h - 1;
+
+    for mcu_y in mcu_row_range {
+        let by = mcu_y << 3;
+        let full_y = by + 8 <= out_h;
+        let mut bx = 0usize;
+        while bx < out_w {
+            let interior = full_y && bx + 8 <= out_w;
+            load_r8_8x_mcu(
+                src_u32,
+                src_stride_u32,
+                last_ox,
+                last_oy,
+                bx,
+                by,
+                interior,
+                &mut y_block,
+            );
+            encode_block(
+                &mut w,
+                &mut y_block,
+                &qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut pred_y,
+            );
+            if w.is_overflow() {
+                return None;
+            }
+            bx += 8;
+        }
+    }
+
+    w.finish_band()
+}
