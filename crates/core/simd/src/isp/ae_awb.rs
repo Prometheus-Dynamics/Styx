@@ -17515,6 +17515,526 @@ pub fn rgb565_draw_wireframe_cube_u32(
     written
 }
 
+#[inline(always)]
+fn plot_clipped_i64_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    w_lim: i64,
+    h_lim: i64,
+    x: i64,
+    y: i64,
+    c32: u32,
+) -> usize {
+    if x >= 0 && x <= w_lim && y >= 0 && y <= h_lim {
+        set_rgb565_edge_px_u32(dst_u32, (y as usize) * dst_stride_px + (x as usize), c32);
+        1
+    } else {
+        0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn fill_clipped_hspan_i64_u32_sh0(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x0: i64,
+    x1_incl: i64,
+    y: i64,
+    color: u16,
+) -> usize {
+    let w_lim = (dst_width_px as i64) - 1;
+    let h_lim = (dst_height as i64) - 1;
+    if y < 0 || y > h_lim || x0 > x1_incl || x1_incl < 0 || x0 > w_lim {
+        return 0;
+    }
+    let cx0 = if x0 < 0 { 0usize } else { x0 as usize };
+    let cx1 = if x1_incl > w_lim {
+        dst_width_px - 1
+    } else {
+        x1_incl as usize
+    };
+    fill_rect_u32_sh0(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        cx0,
+        y as usize,
+        cx1 - cx0 + 1,
+        1,
+        color,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_thick_line_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thickness: usize,
+    color: u16,
+) -> usize {
+    if thickness == 0 {
+        return 0;
+    }
+    if thickness == 1 {
+        return rgb565_draw_line_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x0,
+            y0,
+            x1,
+            y1,
+            color,
+        );
+    }
+    let half_lo = ((thickness - 1) / 2) as i32;
+    let half_hi = (thickness / 2) as i32;
+    let adx = ((x1 as i64) - (x0 as i64)).unsigned_abs();
+    let ady = ((y1 as i64) - (y0 as i64)).unsigned_abs();
+    let mut written = 0usize;
+    let mut off = -half_lo;
+    while off <= half_hi {
+        if adx >= ady {
+            written += rgb565_draw_line_u32(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                x0,
+                y0.saturating_add(off),
+                x1,
+                y1.saturating_add(off),
+                color,
+            );
+        } else {
+            written += rgb565_draw_line_u32(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                x0.saturating_add(off),
+                y0,
+                x1.saturating_add(off),
+                y1,
+                color,
+            );
+        }
+        off += 1;
+    }
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) integer midpoint `RGB565` circle outline
+/// centered at signed `(cx, cy)` with `radius`, returning the exact number of distinct on-screen
+/// pixels written (zero octant double-writes).
+///
+/// Uses `i64` coordinate arithmetic and exact midpoint decision (`d = 1 - r`, step when `d < 0`)
+/// with separate cardinal (`y == 0`), 45-degree (`x == y`), and 8-octant (`0 < y < x`) emitters
+/// so every on-screen pixel is plotted at most once. Cleanly clips off-screen arcs to
+/// `(dst_width_px, dst_height)` and plots the single center pixel when `radius == 0`. Returns `0`
+/// without writing on off-screen circles or invalid/truncated buffers (zero floats, zero div,
+/// zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_circle_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    cx: i32,
+    cy: i32,
+    radius: u32,
+    color: u16,
+) -> usize {
+    if dst_width_px == 0 || dst_height == 0 || dst_stride_px < dst_width_px {
+        return 0;
+    }
+    let Some(last_fb_px) = (dst_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_width_px - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_fb_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let w_lim = (dst_width_px as i64) - 1;
+    let h_lim = (dst_height as i64) - 1;
+    let cx64 = cx as i64;
+    let cy64 = cy as i64;
+    let r = radius as i64;
+    if cx64 + r < 0 || cx64 - r > w_lim || cy64 + r < 0 || cy64 - r > h_lim {
+        return 0;
+    }
+
+    let c32 = color as u32;
+    if r == 0 {
+        return plot_clipped_i64_u32(dst_u32, dst_stride_px, w_lim, h_lim, cx64, cy64, c32);
+    }
+
+    let mut x = r;
+    let mut y = 0i64;
+    let mut d = 1i64 - r;
+    let mut written = 0usize;
+
+    while x >= y {
+        if y == 0 {
+            written +=
+                plot_clipped_i64_u32(dst_u32, dst_stride_px, w_lim, h_lim, cx64 + x, cy64, c32);
+            written +=
+                plot_clipped_i64_u32(dst_u32, dst_stride_px, w_lim, h_lim, cx64 - x, cy64, c32);
+            written +=
+                plot_clipped_i64_u32(dst_u32, dst_stride_px, w_lim, h_lim, cx64, cy64 + x, c32);
+            written +=
+                plot_clipped_i64_u32(dst_u32, dst_stride_px, w_lim, h_lim, cx64, cy64 - x, c32);
+        } else if x == y {
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 + x,
+                cy64 + x,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 - x,
+                cy64 + x,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 + x,
+                cy64 - x,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 - x,
+                cy64 - x,
+                c32,
+            );
+        } else {
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 + x,
+                cy64 + y,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 - x,
+                cy64 + y,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 + x,
+                cy64 - y,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 - x,
+                cy64 - y,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 + y,
+                cy64 + x,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 - y,
+                cy64 + x,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 + y,
+                cy64 - x,
+                c32,
+            );
+            written += plot_clipped_i64_u32(
+                dst_u32,
+                dst_stride_px,
+                w_lim,
+                h_lim,
+                cx64 - y,
+                cy64 - x,
+                c32,
+            );
+        }
+
+        y += 1;
+        if d < 0 {
+            d += (y << 1) + 1;
+        } else {
+            x -= 1;
+            d += ((y - x) << 1) + 1;
+        }
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) integer midpoint filled `RGB565` disc
+/// centered at signed `(cx, cy)` with `radius`, returning the exact number of distinct on-screen
+/// pixels written (zero row double-writes).
+///
+/// Emits each horizontal scanline `cy ± y` and cap scanline `cy ± x` at most once at its widest
+/// extent using 4x-unrolled 32-bit `sw` spans (`fill_rect_u32_sh0`), cleanly clipped to
+/// `(dst_width_px, dst_height)`. Matches [`rgb565_draw_circle_u32`] on the exact outer perimeter
+/// and plots a single center pixel when `radius == 0`. Returns `0` without writing on off-screen
+/// discs or invalid/truncated buffers (zero floats, zero div, zero 64-bit helpers, zero
+/// `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_fill_circle_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    cx: i32,
+    cy: i32,
+    radius: u32,
+    color: u16,
+) -> usize {
+    if dst_width_px == 0 || dst_height == 0 || dst_stride_px < dst_width_px {
+        return 0;
+    }
+    let Some(last_fb_px) = (dst_height - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_width_px - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_fb_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let w_lim = (dst_width_px as i64) - 1;
+    let h_lim = (dst_height as i64) - 1;
+    let cx64 = cx as i64;
+    let cy64 = cy as i64;
+    let r = radius as i64;
+    if cx64 + r < 0 || cx64 - r > w_lim || cy64 + r < 0 || cy64 - r > h_lim {
+        return 0;
+    }
+
+    if r == 0 {
+        return plot_clipped_i64_u32(
+            dst_u32,
+            dst_stride_px,
+            w_lim,
+            h_lim,
+            cx64,
+            cy64,
+            color as u32,
+        );
+    }
+
+    let mut x = r;
+    let mut y = 0i64;
+    let mut d = 1i64 - r;
+    let mut written = 0usize;
+
+    while x >= y {
+        if y == 0 {
+            written += fill_clipped_hspan_i64_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                cx64 - x,
+                cx64 + x,
+                cy64,
+                color,
+            );
+        } else {
+            written += fill_clipped_hspan_i64_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                cx64 - x,
+                cx64 + x,
+                cy64 + y,
+                color,
+            );
+            written += fill_clipped_hspan_i64_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                cx64 - x,
+                cx64 + x,
+                cy64 - y,
+                color,
+            );
+        }
+
+        if d < 0 {
+            y += 1;
+            d += (y << 1) + 1;
+        } else {
+            // `x` is about to decrement: emit cap rows `cy ± x` once at their widest extent `±y`.
+            if x > y {
+                written += fill_clipped_hspan_i64_u32_sh0(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    cx64 - y,
+                    cx64 + y,
+                    cy64 + x,
+                    color,
+                );
+                written += fill_clipped_hspan_i64_u32_sh0(
+                    dst_u32,
+                    dst_stride_px,
+                    dst_width_px,
+                    dst_height,
+                    cx64 - y,
+                    cx64 + y,
+                    cy64 - x,
+                    color,
+                );
+            }
+            y += 1;
+            x -= 1;
+            d += ((y - x) << 1) + 1;
+        }
+    }
+
+    written
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) projected 3D pose XYZ axes triad renderer
+/// drawing `(origin -> x_tip)`, `(origin -> y_tip)`, `(origin -> z_tip)` with configurable stroke
+/// `thickness` and a filled origin marker disc of `origin_radius` via [`rgb565_draw_line_u32`]
+/// and [`rgb565_fill_circle_u32`], returning total pixel draws.
+///
+/// Draws X, Y, Z axes in order and places the filled origin dot cleanly on top so the pose origin
+/// stays crisp regardless of axis overlap. All arms and origin dot clip cleanly to
+/// `(dst_width_px, dst_height)` (zero floats, zero 64-bit helpers, zero `core::fmt`, zero
+/// `memcpy`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_draw_axes_triad_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    origin: (i32, i32),
+    x_tip: (i32, i32),
+    y_tip: (i32, i32),
+    z_tip: (i32, i32),
+    thickness: usize,
+    origin_radius: u32,
+    x_color: u16,
+    y_color: u16,
+    z_color: u16,
+    origin_color: u16,
+) -> usize {
+    let mut written = 0usize;
+    written += draw_thick_line_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        origin.0,
+        origin.1,
+        x_tip.0,
+        x_tip.1,
+        thickness,
+        x_color,
+    );
+    written += draw_thick_line_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        origin.0,
+        origin.1,
+        y_tip.0,
+        y_tip.1,
+        thickness,
+        y_color,
+    );
+    written += draw_thick_line_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        origin.0,
+        origin.1,
+        z_tip.0,
+        z_tip.1,
+        thickness,
+        z_color,
+    );
+    written += rgb565_fill_circle_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        origin.0,
+        origin.1,
+        origin_radius,
+        origin_color,
+    );
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -31352,6 +31872,261 @@ mod tests {
                 base_c,
                 pillar_c,
                 top_c,
+            ),
+            0
+        );
+        assert_eq!(trunc, sentinel);
+    }
+
+    #[test]
+    fn rgb565_circle_fill_circle_and_axes_triad_u32_match_oracles_radii_0_to_64_and_clips() {
+        let get_px = |buf: &[u32], idx: usize| -> u16 {
+            let w = buf[idx >> 1];
+            if (idx & 1) == 0 {
+                (w & 0xFFFF) as u16
+            } else {
+                (w >> 16) as u16
+            }
+        };
+        let set_px = |buf: &mut [u32], idx: usize, val: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (val as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((val as u32) << 16);
+            }
+        };
+
+        // Reference midpoint set generator returning exact (outline_points, row_half_widths).
+        let midpoint_oracle = |r: u32| -> (Vec<(i32, i32)>, Vec<i32>) {
+            let ri = r as i32;
+            let mut row_w = vec![-1i32; (r as usize) + 1];
+            let mut pts: Vec<(i32, i32)> = Vec::new();
+            if r == 0 {
+                row_w[0] = 0;
+                pts.push((0, 0));
+                return (pts, row_w);
+            }
+            let mut x = ri;
+            let mut y = 0i32;
+            let mut d = 1 - ri;
+            while x >= y {
+                if x > row_w[y as usize] {
+                    row_w[y as usize] = x;
+                }
+                if y > row_w[x as usize] {
+                    row_w[x as usize] = y;
+                }
+                for &(dx, dy) in &[
+                    (x, y),
+                    (-x, y),
+                    (x, -y),
+                    (-x, -y),
+                    (y, x),
+                    (-y, x),
+                    (y, -x),
+                    (-y, -x),
+                ] {
+                    if !pts.contains(&(dx, dy)) {
+                        pts.push((dx, dy));
+                    }
+                }
+                y += 1;
+                if d < 0 {
+                    d += 2 * y + 1;
+                } else {
+                    x -= 1;
+                    d += 2 * (y - x) + 1;
+                }
+            }
+            (pts, row_w)
+        };
+
+        let bg_px: u16 = 0x1082;
+        let bg_word = (bg_px as u32) | ((bg_px as u32) << 16);
+        let fg: u16 = 0xFFE0;
+
+        // 1. Exhaustive radii 0..=64 on 140x140 even-stride buffer: exact parity, zero
+        //    double-writes, and outline-subset-of-disc invariant.
+        let (dw, dh, stride) = (140usize, 140usize, 140usize);
+        let words = (stride * dh).div_ceil(2) + 2;
+        let base = vec![bg_word; words];
+        for r in 0u32..=64 {
+            let cx = 69 + (r as i32 & 1); // alternate even & odd center x
+            let cy = 70;
+            let (pts, row_w) = midpoint_oracle(r);
+
+            let mut got_out = base.clone();
+            let got_out_n = rgb565_draw_circle_u32(&mut got_out, stride, dw, dh, cx, cy, r, fg);
+            let mut want_out = base.clone();
+            for &(dx, dy) in &pts {
+                set_px(
+                    &mut want_out,
+                    ((cy + dy) as usize) * stride + ((cx + dx) as usize),
+                    fg,
+                );
+            }
+            assert_eq!(got_out_n, pts.len(), "outline zero-double-write r={r}");
+            assert_eq!(got_out, want_out, "outline parity r={r}");
+
+            let mut got_disc = base.clone();
+            let got_disc_n = rgb565_fill_circle_u32(&mut got_disc, stride, dw, dh, cx, cy, r, fg);
+            let mut want_disc = base.clone();
+            let mut want_disc_n = 0usize;
+            for (dy, &hw) in row_w.iter().enumerate() {
+                assert!(hw >= 0, "missing row dy={dy} for r={r}");
+                let dy_i = dy as i32;
+                for dx in -hw..=hw {
+                    set_px(
+                        &mut want_disc,
+                        ((cy + dy_i) as usize) * stride + ((cx + dx) as usize),
+                        fg,
+                    );
+                    want_disc_n += 1;
+                    if dy > 0 {
+                        set_px(
+                            &mut want_disc,
+                            ((cy - dy_i) as usize) * stride + ((cx + dx) as usize),
+                            fg,
+                        );
+                        want_disc_n += 1;
+                    }
+                }
+            }
+            assert_eq!(got_disc_n, want_disc_n, "disc zero-double-write r={r}");
+            assert_eq!(got_disc, want_disc, "disc parity r={r}");
+
+            // Every outline pixel must be inside the filled disc.
+            for &(dx, dy) in &pts {
+                let idx = ((cy + dy) as usize) * stride + ((cx + dx) as usize);
+                assert_eq!(get_px(&got_disc, idx), fg, "outline outside disc r={r}");
+            }
+        }
+
+        // 2. Odd-stride & off-screen clipping across edge/corner/outside centers.
+        let (ow, oh, ostride) = (35usize, 29usize, 37usize);
+        let owords = (ostride * oh).div_ceil(2) + 2;
+        let obase = vec![bg_word; owords];
+        for &(cx, cy, r) in &[
+            (0i32, 0i32, 0u32),
+            (-1, -1, 0),
+            (-3, -3, 10),
+            (0, 0, 12),
+            (ow as i32 - 1, oh as i32 - 1, 14),
+            (ow as i32 + 4, 14, 15),
+            (17, 14, 24),
+            (-100, -100, 10),
+        ] {
+            let (pts, row_w) = midpoint_oracle(r);
+
+            let mut got_o = obase.clone();
+            let got_on = rgb565_draw_circle_u32(&mut got_o, ostride, ow, oh, cx, cy, r, fg);
+            let mut want_o = obase.clone();
+            let mut want_on = 0usize;
+            for &(dx, dy) in &pts {
+                let px = cx + dx;
+                let py = cy + dy;
+                if px >= 0 && px < ow as i32 && py >= 0 && py < oh as i32 {
+                    set_px(&mut want_o, (py as usize) * ostride + (px as usize), fg);
+                    want_on += 1;
+                }
+            }
+            assert_eq!(got_on, want_on, "clip outline count ({cx},{cy}) r={r}");
+            assert_eq!(got_o, want_o, "clip outline pixels ({cx},{cy}) r={r}");
+
+            let mut got_d = obase.clone();
+            let got_dn = rgb565_fill_circle_u32(&mut got_d, ostride, ow, oh, cx, cy, r, fg);
+            let mut want_d = obase.clone();
+            let mut want_dn = 0usize;
+            for (dy, &hw) in row_w.iter().enumerate() {
+                let dy_i = dy as i32;
+                let ys: &[i32] = if dy == 0 {
+                    &[cy]
+                } else {
+                    &[cy + dy_i, cy - dy_i]
+                };
+                for &py in ys {
+                    if py < 0 || py >= oh as i32 {
+                        continue;
+                    }
+                    for dx in -hw..=hw {
+                        let px = cx + dx;
+                        if px >= 0 && px < ow as i32 {
+                            set_px(&mut want_d, (py as usize) * ostride + (px as usize), fg);
+                            want_dn += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(got_dn, want_dn, "clip disc count ({cx},{cy}) r={r}");
+            assert_eq!(got_d, want_d, "clip disc pixels ({cx},{cy}) r={r}");
+        }
+
+        // 3. rgb565_draw_axes_triad_u32: thickness 0..=3, origin_radius 0/2/4, on-screen & clipped.
+        let xc: u16 = 0xF800;
+        let yc: u16 = 0x07E0;
+        let zc: u16 = 0x001F;
+        let oc: u16 = 0xFFFF;
+        for &(origin, xt, yt, zt, thick, orad) in &[
+            ((18i32, 15i32), (32, 16), (16, 4), (10, 23), 1usize, 0u32),
+            ((18, 15), (32, 16), (16, 4), (10, 23), 2, 2),
+            ((18, 15), (32, 16), (16, 4), (10, 23), 3, 3),
+            ((18, 15), (32, 16), (16, 4), (10, 23), 0, 2),
+            ((2, 2), (-10, 4), (4, -10), (14, 18), 2, 4), // clipped
+        ] {
+            let mut got = obase.clone();
+            let got_n = rgb565_draw_axes_triad_u32(
+                &mut got, ostride, ow, oh, origin, xt, yt, zt, thick, orad, xc, yc, zc, oc,
+            );
+            let mut want = obase.clone();
+            let mut want_n = 0usize;
+            want_n += draw_thick_line_u32(
+                &mut want, ostride, ow, oh, origin.0, origin.1, xt.0, xt.1, thick, xc,
+            );
+            want_n += draw_thick_line_u32(
+                &mut want, ostride, ow, oh, origin.0, origin.1, yt.0, yt.1, thick, yc,
+            );
+            want_n += draw_thick_line_u32(
+                &mut want, ostride, ow, oh, origin.0, origin.1, zt.0, zt.1, thick, zc,
+            );
+            want_n +=
+                rgb565_fill_circle_u32(&mut want, ostride, ow, oh, origin.0, origin.1, orad, oc);
+            assert_eq!(got_n, want_n, "triad count t={thick} r={orad}");
+            assert_eq!(got, want, "triad pixels t={thick} r={orad}");
+            // Origin pixel stays origin_color on top of axes.
+            assert_eq!(
+                get_px(&got, (origin.1 as usize) * ostride + (origin.0 as usize)),
+                oc
+            );
+        }
+
+        // 4. Truncated buffers return 0 and leave destination untouched.
+        let sentinel = [0xBEEF_1234u32; 4];
+        let mut trunc = sentinel;
+        assert_eq!(
+            rgb565_draw_circle_u32(&mut trunc[..2], 16, 16, 4, 8, 2, 2, fg),
+            0
+        );
+        assert_eq!(
+            rgb565_fill_circle_u32(&mut trunc[..2], 16, 16, 4, 8, 2, 2, fg),
+            0
+        );
+        assert_eq!(
+            rgb565_draw_axes_triad_u32(
+                &mut trunc[..2],
+                16,
+                16,
+                4,
+                (8, 2),
+                (14, 2),
+                (8, 0),
+                (4, 3),
+                2,
+                1,
+                xc,
+                yc,
+                zc,
+                oc,
             ),
             0
         );
