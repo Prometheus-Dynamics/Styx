@@ -9592,6 +9592,192 @@ pub fn uyvy_to_i420_quarter_band(
     }
 }
 
+#[inline(always)]
+const fn interleave_u8x4_pair(cb: u32, cr: u32) -> (u32, u32) {
+    let uv_lo = (cb & 0x0000_00FF)
+        | ((cr & 0x0000_00FF) << 8)
+        | ((cb & 0x0000_FF00) << 8)
+        | ((cr & 0x0000_FF00) << 16);
+    let uv_hi = ((cb >> 16) & 0x0000_00FF)
+        | ((cr >> 8) & 0x0000_FF00)
+        | ((cb >> 8) & 0x00FF_0000)
+        | (cr & 0xFF00_0000);
+    (uv_lo, uv_hi)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass strided quarter-scale
+/// `UYVY -> NV12` (semi-planar `Y` + interleaved `UV` `4:2:0`) decimator reading only 1-in-4
+/// source rows (`y_src = 4 * y_dst + 2`) and every second source `UYVY` pair (`8×` lower source
+/// memory traffic than a full-frame pass), with exact N-core band split parity.
+///
+/// For an input `src_w × src_h` `UYVY` frame (`src_w` a non-zero multiple of `16`, `src_h >= 8`):
+/// - Output `Y` plane has width `dst_w = src_w / 4` (`dst_w / 4` `u32` words/row) and height
+///   `dst_h = src_h / 4`.
+/// - Output interleaved `UV` plane has `dst_w / 2` `(Cb, Cr)` pairs per chroma row (`dst_w / 4`
+///   `u32` words/row, each word packing `[Cb0, Cr0, Cb1, Cr1]`) and height `dst_h / 2`.
+/// - `dst_y_range` must be non-empty, even-aligned (`start & 1 == 0`, `end & 1 == 0`), and
+///   `end <= dst_h`, so each pair of output `Y` rows emits 1 interleaved `UV` row with zero
+///   cross-band write contention.
+/// - Matches [`uyvy_to_i420_quarter_band`] followed by [`i420_to_nv12_uv_pack_band`] bit-for-bit
+///   for all multiple-of-32 widths.
+///
+/// Writes rows `dst_y_range` into `y_out_u32` starting at band-local row `0`, and interleaved
+/// chroma rows `(dst_y_range.start / 2)..(dst_y_range.end / 2)` into `uv_out_u32` starting at
+/// band-local chroma row `0`. Returns without writing on invalid inputs (zero floats, zero
+/// division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_nv12_quarter_band(
+    uyvy_u32: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    y_out_u32: &mut [u32],
+    uv_out_u32: &mut [u32],
+    dst_y_range: Range<usize>,
+) {
+    if src_w < 16
+        || (src_w & 15) != 0
+        || src_h < 8
+        || dst_y_range.is_empty()
+        || (dst_y_range.start & 1) != 0
+        || (dst_y_range.end & 1) != 0
+    {
+        return;
+    }
+    let dst_h = src_h / 4;
+    if dst_y_range.end > dst_h {
+        return;
+    }
+    let src_row_pairs = src_w / 2;
+    let row_words = src_w / 16; // == dst_w / 4 == y_row_words == uv_row_words
+    if src_stride_u32 < src_row_pairs {
+        return;
+    }
+    let last_src_row = (dst_y_range.end - 1) * 4 + 2;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_row_pairs))
+    else {
+        return;
+    };
+    let out_y_rows = dst_y_range.end - dst_y_range.start;
+    let out_c_rows = out_y_rows / 2;
+    let Some(req_y) = out_y_rows.checked_mul(row_words) else {
+        return;
+    };
+    let Some(req_uv) = out_c_rows.checked_mul(row_words) else {
+        return;
+    };
+    if uyvy_u32.len() < req_src || y_out_u32.len() < req_y || uv_out_u32.len() < req_uv {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    for cr_y in 0..out_c_rows {
+        let dy_even = y_start + cr_y * 2;
+        let dy_odd = dy_even + 1;
+
+        // Even output Y row: emit 1 Y u32 word + 1 interleaved [Cb0, Cr0, Cb1, Cr1] UV u32 word
+        // per 8 source UYVY pairs (4 strided aligned u32 loads).
+        let s_even_off = (dy_even * 4 + 2) * src_stride_u32;
+        let s_even = &uyvy_u32[s_even_off..s_even_off + src_row_pairs];
+        let y_even_off = (cr_y * 2) * row_words;
+        let y_even = &mut y_out_u32[y_even_off..y_even_off + row_words];
+        let uv_off = cr_y * row_words;
+        let uv_row = &mut uv_out_u32[uv_off..uv_off + row_words];
+
+        for (wx, (y_slot, uv_slot)) in y_even.iter_mut().zip(uv_row.iter_mut()).enumerate() {
+            let sb = wx * 8;
+            let w0 = s_even[sb];
+            let w1 = s_even[sb + 2];
+            let w2 = s_even[sb + 4];
+            let w3 = s_even[sb + 6];
+
+            let y0 = uyvy_pair_mean_y(w0);
+            let y1 = uyvy_pair_mean_y(w1);
+            let y2 = uyvy_pair_mean_y(w2);
+            let y3 = uyvy_pair_mean_y(w3);
+            *y_slot = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
+
+            let uv0 = uyvy_pair_avg_uv(w0, w1);
+            let uv1 = uyvy_pair_avg_uv(w2, w3);
+            *uv_slot = (uv0 & 0xFF)
+                | ((uv0 >> 8) & 0xFF00)
+                | ((uv1 & 0xFF) << 16)
+                | ((uv1 & 0x00FF_0000) << 8);
+        }
+
+        // Odd output Y row: emit Y only (1 u32 word per 8 source UYVY pairs).
+        let s_odd_off = (dy_odd * 4 + 2) * src_stride_u32;
+        let s_odd = &uyvy_u32[s_odd_off..s_odd_off + src_row_pairs];
+        let y_odd_off = (cr_y * 2 + 1) * row_words;
+        let y_odd = &mut y_out_u32[y_odd_off..y_odd_off + row_words];
+
+        for (wx, y_slot) in y_odd.iter_mut().enumerate() {
+            let sb = wx * 8;
+            let y0 = uyvy_pair_mean_y(s_odd[sb]);
+            let y1 = uyvy_pair_mean_y(s_odd[sb + 2]);
+            let y2 = uyvy_pair_mean_y(s_odd[sb + 4]);
+            let y3 = uyvy_pair_mean_y(s_odd[sb + 6]);
+            *y_slot = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR `I420 -> NV12` chroma interleaver
+/// packing planar `Cb` (`[cb0, cb1, cb2, cb3]`) and `Cr` (`[cr0, cr1, cr2, cr3]`) `u32` words
+/// into interleaved `NV12` `UV` pairs (`[cb0, cr0, cb1, cr1]`, `[cb2, cr2, cb3, cr3]`) across
+/// chroma rows `uv_y_range`, with exact N-core band split parity.
+///
+/// Writes chroma rows `uv_y_range` into `uv_out_u32` starting at band-local row `0`. Requires
+/// `uv_width_px` a non-zero multiple of `4`, `uv_height >= 1`, non-empty `uv_y_range` with
+/// `uv_y_range.end <= uv_height`, and sufficient slice lengths (`cb_u32`/`cr_u32` >=
+/// `uv_y_range.end * (uv_width_px / 4)`, `uv_out_u32` >= `out_rows * (uv_width_px / 2)`); returns
+/// without writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`,
+/// `sh = 0`).
+pub fn i420_to_nv12_uv_pack_band(
+    cb_u32: &[u32],
+    cr_u32: &[u32],
+    uv_out_u32: &mut [u32],
+    uv_width_px: usize,
+    uv_height: usize,
+    uv_y_range: Range<usize>,
+) {
+    if uv_width_px == 0
+        || (uv_width_px & 3) != 0
+        || uv_height == 0
+        || uv_y_range.is_empty()
+        || uv_y_range.end > uv_height
+    {
+        return;
+    }
+    let c_row_words = uv_width_px / 4;
+    let Some(start_c) = uv_y_range.start.checked_mul(c_row_words) else {
+        return;
+    };
+    let Some(end_c) = uv_y_range.end.checked_mul(c_row_words) else {
+        return;
+    };
+    let total_c = end_c - start_c;
+    let Some(req_uv) = total_c.checked_mul(2) else {
+        return;
+    };
+    if cb_u32.len() < end_c || cr_u32.len() < end_c || uv_out_u32.len() < req_uv {
+        return;
+    }
+
+    let cb_slice = &cb_u32[start_c..end_c];
+    let cr_slice = &cr_u32[start_c..end_c];
+    let uv_slice = &mut uv_out_u32[..req_uv];
+
+    for (i, (&cb, &cr)) in cb_slice.iter().zip(cr_slice.iter()).enumerate() {
+        let (lo, hi) = interleave_u8x4_pair(cb, cr);
+        let out = &mut uv_slice[i * 2..i * 2 + 2];
+        out[0] = lo;
+        out[1] = hi;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -15558,5 +15744,169 @@ mod tests {
         assert_eq!(oy, sy_sent);
         assert_eq!(ocb, sc_sent);
         assert_eq!(ocr, sc_sent);
+    }
+
+    #[test]
+    fn uyvy_to_nv12_quarter_and_i420_uv_pack_match_oracles_and_splits() {
+        // 1. Direct verification of SWAR interleave_u8x4_pair.
+        let cb = u32::from_le_bytes([0x10, 0x20, 0x30, 0x40]);
+        let cr = u32::from_le_bytes([0xA1, 0xB2, 0xC3, 0xD4]);
+        let (lo, hi) = interleave_u8x4_pair(cb, cr);
+        assert_eq!(lo.to_le_bytes(), [0x10, 0xA1, 0x20, 0xB2]);
+        assert_eq!(hi.to_le_bytes(), [0x30, 0xC3, 0x40, 0xD4]);
+
+        // 2. uyvy_to_nv12_quarter_band: scalar oracle + exact parity with
+        //    i420_to_nv12_uv_pack_band(uyvy_to_i420_quarter_band) + 3-way even splits.
+        for &(src_w, src_h, s_pad) in &[
+            (16usize, 8usize, 0usize),
+            (32, 8, 2),
+            (48, 24, 4),
+            (64, 32, 6),
+            (128, 48, 8),
+        ] {
+            let src_rp = src_w / 2;
+            let src_stride = src_rp + s_pad;
+            let dst_w = src_w / 4;
+            let dst_h = src_h / 4;
+            let rw = dst_w / 4;
+
+            let mut src = vec![0xDEAD_BEEFu32; src_h * src_stride];
+            for y in 0..src_h {
+                for px in 0..src_rp {
+                    let u = ((px * 19 + y * 11 + 25) & 0xFF) as u32;
+                    let y0 = ((px * 23 + y * 7 + 13) & 0xFF) as u32;
+                    let v = ((px * 29 + y * 17 + 80) & 0xFF) as u32;
+                    let y1 = ((px * 31 + y * 5 + 47) & 0xFF) as u32;
+                    src[y * src_stride + px] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+                }
+            }
+
+            // Scalar reference oracle.
+            let mut want_y = vec![0u32; dst_h * rw];
+            let mut want_uv = vec![0u32; (dst_h / 2) * rw];
+            for dy in 0..dst_h {
+                let sy = dy * 4 + 2;
+                let mut y_bytes = vec![0u8; dst_w];
+                for (dx, slot) in y_bytes.iter_mut().enumerate() {
+                    let w = src[sy * src_stride + dx * 2];
+                    *slot = ((((w >> 8) & 0xFF) + (w >> 24) + 1) >> 1) as u8;
+                }
+                for wx in 0..rw {
+                    let b = &y_bytes[wx * 4..wx * 4 + 4];
+                    want_y[dy * rw + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+                if (dy & 1) == 0 {
+                    let mut uv_bytes = vec![0u8; dst_w];
+                    for cx in 0..(dst_w / 2) {
+                        let wa = src[sy * src_stride + cx * 4];
+                        let wb = src[sy * src_stride + cx * 4 + 2];
+                        uv_bytes[cx * 2] = (((wa & 0xFF) + (wb & 0xFF) + 1) >> 1) as u8;
+                        uv_bytes[cx * 2 + 1] =
+                            ((((wa >> 16) & 0xFF) + ((wb >> 16) & 0xFF) + 1) >> 1) as u8;
+                    }
+                    let c_y = dy / 2;
+                    for wx in 0..rw {
+                        let b = &uv_bytes[wx * 4..wx * 4 + 4];
+                        want_uv[c_y * rw + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    }
+                }
+            }
+
+            let mut got_y = vec![0x5555_5555u32; dst_h * rw];
+            let mut got_uv = vec![0x6666_6666u32; (dst_h / 2) * rw];
+            uyvy_to_nv12_quarter_band(
+                &src,
+                src_stride,
+                src_w,
+                src_h,
+                &mut got_y,
+                &mut got_uv,
+                0..dst_h,
+            );
+            assert_eq!(got_y, want_y, "nv12 Y {src_w}x{src_h}");
+            assert_eq!(got_uv, want_uv, "nv12 UV {src_w}x{src_h}");
+
+            // Exact equivalence with uyvy_to_i420_quarter_band + i420_to_nv12_uv_pack_band!
+            if (src_w & 31) == 0 {
+                let c_rw = dst_w / 8;
+                let mut iy = vec![0u32; dst_h * rw];
+                let mut icb = vec![0u32; (dst_h / 2) * c_rw];
+                let mut icr = vec![0u32; (dst_h / 2) * c_rw];
+                uyvy_to_i420_quarter_band(
+                    &src,
+                    src_stride,
+                    src_w,
+                    src_h,
+                    &mut iy,
+                    &mut icb,
+                    &mut icr,
+                    0..dst_h,
+                );
+                let mut packed_uv = vec![0x7777_7777u32; (dst_h / 2) * rw];
+                i420_to_nv12_uv_pack_band(
+                    &icb,
+                    &icr,
+                    &mut packed_uv,
+                    dst_w / 2,
+                    dst_h / 2,
+                    0..(dst_h / 2),
+                );
+                assert_eq!(iy, got_y, "i420==nv12 Y {src_w}x{src_h}");
+                assert_eq!(packed_uv, got_uv, "i420->nv12 UV {src_w}x{src_h}");
+
+                // 3-way split on i420_to_nv12_uv_pack_band!
+                let ch = dst_h / 2;
+                if ch >= 3 {
+                    let s1 = 1usize;
+                    let s2 = (ch * 2) / 3;
+                    let mut sp_uv = vec![0x7777_7777u32; ch * rw];
+                    let (u0, urest) = sp_uv.split_at_mut(s1 * rw);
+                    let (u1, u2) = urest.split_at_mut((s2 - s1) * rw);
+                    i420_to_nv12_uv_pack_band(&icb, &icr, u0, dst_w / 2, ch, 0..s1);
+                    i420_to_nv12_uv_pack_band(&icb, &icr, u1, dst_w / 2, ch, s1..s2);
+                    i420_to_nv12_uv_pack_band(&icb, &icr, u2, dst_w / 2, ch, s2..ch);
+                    assert_eq!(sp_uv, want_uv, "uv pack 3-way split {src_w}x{src_h}");
+                }
+            }
+
+            // 3-way uneven (even-aligned) split on uyvy_to_nv12_quarter_band.
+            if dst_h >= 6 {
+                let s1 = 2usize;
+                let s2 = (dst_h / 2) & !1;
+                let s2 = if s2 <= s1 { s1 + 2 } else { s2 };
+                let mut sp_y = vec![0x5555_5555u32; dst_h * rw];
+                let mut sp_uv = vec![0x6666_6666u32; (dst_h / 2) * rw];
+                let (y0, yrest) = sp_y.split_at_mut(s1 * rw);
+                let (y1, y2) = yrest.split_at_mut((s2 - s1) * rw);
+                let (u0, urest) = sp_uv.split_at_mut((s1 / 2) * rw);
+                let (u1, u2) = urest.split_at_mut(((s2 - s1) / 2) * rw);
+
+                uyvy_to_nv12_quarter_band(&src, src_stride, src_w, src_h, y0, u0, 0..s1);
+                uyvy_to_nv12_quarter_band(&src, src_stride, src_w, src_h, y1, u1, s1..s2);
+                uyvy_to_nv12_quarter_band(&src, src_stride, src_w, src_h, y2, u2, s2..dst_h);
+
+                assert_eq!(sp_y, want_y, "nv12 3-way split Y {src_w}x{src_h}");
+                assert_eq!(sp_uv, want_uv, "nv12 3-way split UV {src_w}x{src_h}");
+            }
+        }
+
+        // 3. Invalid inputs leave outputs untouched.
+        let src_ok = [0u32; 8 * 8];
+        let y_sent = [0xAAAA_AAAAu32; 4];
+        let uv_sent = [0xBBBB_BBBBu32; 4];
+        let mut oy = y_sent;
+        let mut ouv = uv_sent;
+        uyvy_to_nv12_quarter_band(&src_ok, 8, 16, 8, &mut oy, &mut ouv, 0..1);
+        uyvy_to_nv12_quarter_band(&src_ok, 8, 16, 8, &mut oy, &mut ouv, 1..2);
+        uyvy_to_nv12_quarter_band(&src_ok, 8, 12, 8, &mut oy, &mut ouv, 0..2);
+        uyvy_to_nv12_quarter_band(&src_ok, 8, 16, 4, &mut oy, &mut ouv, 0..2);
+        uyvy_to_nv12_quarter_band(&src_ok, 8, 16, 8, &mut oy[..1], &mut ouv, 0..2);
+        uyvy_to_nv12_quarter_band(&src_ok, 8, 16, 8, &mut oy, &mut ouv[..0], 0..2);
+        i420_to_nv12_uv_pack_band(&src_ok, &src_ok, &mut ouv, 0, 2, 0..2);
+        i420_to_nv12_uv_pack_band(&src_ok, &src_ok, &mut ouv, 6, 2, 0..2);
+        i420_to_nv12_uv_pack_band(&src_ok, &src_ok, &mut ouv, 4, 2, 0..3);
+        i420_to_nv12_uv_pack_band(&src_ok, &src_ok, &mut ouv[..3], 4, 2, 0..2);
+        assert_eq!(oy, y_sent);
+        assert_eq!(ouv, uv_sent);
     }
 }
