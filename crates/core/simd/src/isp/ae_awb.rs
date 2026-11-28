@@ -11369,6 +11369,197 @@ pub fn r8_box_blur_3x3_u32_band(
     }
 }
 
+type SortCol3 = (u32, u32, u32);
+
+#[inline(always)]
+const fn u8x4_minmax(a: u32, b: u32) -> (u32, u32) {
+    let diff = (a ^ b) & u8x4_ge_mask(a, b);
+    (a ^ diff, b ^ diff)
+}
+
+#[inline(always)]
+const fn u8x4_sort3(a: u32, b: u32, c: u32) -> SortCol3 {
+    let (a, b) = u8x4_minmax(a, b);
+    let (b, c) = u8x4_minmax(b, c);
+    let (a, b) = u8x4_minmax(a, b);
+    (a, b, c)
+}
+
+#[inline(always)]
+const fn u8x4_med3(a: u32, b: u32, c: u32) -> u32 {
+    let (lo, hi) = u8x4_minmax(a, b);
+    u8x4_max(lo, u8x4_min(hi, c))
+}
+
+#[inline(always)]
+const fn pack_median_word(prev: SortCol3, cur: SortCol3, next: SortCol3) -> u32 {
+    let lo_w = (cur.0 << 8) | prev.0;
+    let lo_e = (cur.0 >> 8) | (next.0 << 24);
+    let mid_w = (cur.1 << 8) | prev.1;
+    let mid_e = (cur.1 >> 8) | (next.1 << 24);
+    let hi_w = (cur.2 << 8) | prev.2;
+    let hi_e = (cur.2 >> 8) | (next.2 << 24);
+
+    let max_of_mins = u8x4_max(u8x4_max(lo_w, cur.0), lo_e);
+    let mid_of_mids = u8x4_med3(mid_w, cur.1, mid_e);
+    let min_of_maxs = u8x4_min(u8x4_min(hi_w, cur.2), hi_e);
+    u8x4_med3(max_of_mins, mid_of_mids, min_of_maxs)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) branchless 4-lane SWAR 3×3 median filter
+/// over packed `R8` grayscale (`4` pixels per `u32` load & store) with clamped borders and exact
+/// N-core band split parity.
+///
+/// Sorts each vertical 3-pixel column once in 4-lane SWAR `(min, mid, max)` and slides across
+/// columns using the exact 3-sorted-column median network
+/// `median3(max(lo), median3(mid), min(hi))` across all 4 byte lanes simultaneously (`3` aligned
+/// `u32` loads -> `1` aligned `u32` store per 4 pixels, zero redundant source loads, zero byte
+/// unpack/repack, zero multiplies, zero divisions, zero floats).
+///
+/// Writes rows `y_range` into `dst_u32` starting at band-local row `0`. Requires `width_px` a
+/// non-zero multiple of `4`, `height >= 1`, and sufficient slice lengths; returns without writing
+/// on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_median_3x3_u32_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || y_range.is_empty()
+        || y_range.end > height
+    {
+        return;
+    }
+    let row_words = width_px / 4;
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let max_y = height - 1;
+    let last_src_row = y_range.end.min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = y_range.start;
+    for dy in y_range {
+        let yt = dy.saturating_sub(1);
+        let yb = (dy + 1).min(max_y);
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + row_words];
+        let rm = &src_u32[dy * src_stride_u32..dy * src_stride_u32 + row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + row_words];
+
+        let mut cur = u8x4_sort3(rt[0], rm[0], rb[0]);
+        let mut prev = (cur.0 & 0xFF, cur.1 & 0xFF, cur.2 & 0xFF);
+        for (wx, dst_slot) in drow.iter_mut().enumerate() {
+            let (next, ncur) = if wx + 1 < row_words {
+                let nc = u8x4_sort3(rt[wx + 1], rm[wx + 1], rb[wx + 1]);
+                ((nc.0 & 0xFF, nc.1 & 0xFF, nc.2 & 0xFF), nc)
+            } else {
+                ((cur.0 >> 24, cur.1 >> 24, cur.2 >> 24), cur)
+            };
+            *dst_slot = pack_median_word(prev, cur, next);
+            prev = (cur.0 >> 24, cur.1 >> 24, cur.2 >> 24);
+            cur = ncur;
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 4-lane SWAR per-pixel absolute difference
+/// `|a - b|` over packed `R8` frames (`4` pixels per `u32` load & store) with lock-free N-core
+/// `y_range` splits.
+///
+/// Supports arbitrary `width_px >= 1`: when `width_px % 4 != 0`, unused high tail bytes in
+/// `dst_u32` are preserved untouched via a branchless `u32` bitmask (`sb = 0`, `sh = 0`). Reads
+/// global rows `y_range` from `a_u32` and `b_u32` (with shared `stride_u32`) and writes band-local
+/// rows `0..y_range.len()` into `dst_u32`. Returns without writing on invalid inputs (zero floats,
+/// zero division, zero `core::fmt`, `sb = 0`, `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_abs_diff_u32_band(
+    a_u32: &[u32],
+    b_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_u32: &mut [u32],
+    dst_stride_u32: usize,
+    y_range: Range<usize>,
+) {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return;
+    }
+    let full_words = width_px / 4;
+    let tail = width_px & 3;
+    let row_words = width_px.div_ceil(4);
+    if stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = y_range.end - y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if a_u32.len() < req_src || b_u32.len() < req_src || dst_u32.len() < req_dst {
+        return;
+    }
+
+    let tail_mask = if tail != 0 {
+        (1u32 << (tail * 8)) - 1
+    } else {
+        0
+    };
+    let y_start = y_range.start;
+    for y in y_range {
+        let s_off = y * stride_u32;
+        let arow = &a_u32[s_off..s_off + row_words];
+        let brow = &b_u32[s_off..s_off + row_words];
+        let d_off = (y - y_start) * dst_stride_u32;
+        let drow = &mut dst_u32[d_off..d_off + row_words];
+
+        for ((d, &a), &b) in drow[..full_words]
+            .iter_mut()
+            .zip(&arow[..full_words])
+            .zip(&brow[..full_words])
+        {
+            *d = u8x4_abs_diff(a, b);
+        }
+        if tail != 0 {
+            let diff = u8x4_abs_diff(arow[full_words], brow[full_words]);
+            let cur = drow[full_words];
+            drow[full_words] = cur ^ ((cur ^ diff) & tail_mask);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19526,6 +19717,229 @@ mod tests {
         r8_box_blur_3x3_u32_band(&src_ok, 2, 6, 2, &mut dst, 2, 0..2);
         r8_box_blur_3x3_u32_band(&src_ok, 1, 4, 2, &mut dst, 1, 0..3);
         r8_box_blur_3x3_u32_band(&src_ok[..1], 1, 4, 2, &mut dst, 1, 0..2);
+        assert_eq!(dst, sentinel);
+    }
+
+    #[test]
+    fn r8_median_3x3_u32_and_abs_diff_u32_match_oracles_and_splits() {
+        // 0. Exhaustive 0-1 principle proof over all 2^9 = 512 binary 3x3 neighborhoods.
+        for mask in 0u32..512 {
+            let mut vals = [0u8; 9];
+            for (i, slot) in vals.iter_mut().enumerate() {
+                *slot = ((mask >> i) & 1) as u8 * 255;
+            }
+            let c0 = u8x4_sort3(vals[0] as u32, vals[1] as u32, vals[2] as u32);
+            let t = (vals[3] as u32) | ((vals[6] as u32) << 8);
+            let m = (vals[4] as u32) | ((vals[7] as u32) << 8);
+            let b = (vals[5] as u32) | ((vals[8] as u32) << 8);
+            let cur = u8x4_sort3(t, m, b);
+            let got = (pack_median_word(c0, cur, (0, 0, 0)) & 0xFF) as u8;
+            vals.sort_unstable();
+            assert_eq!(got, vals[4], "0-1 principle failed at mask={mask:#x}");
+        }
+
+        let mut seed = 0x9E37_79B9u32;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+
+        // 1. r8_median_3x3_u32_band: sort9 oracle across sizes (including w=4, h=1), extremes,
+        //    padded strides, tight dst, and 3-way uneven lock-free splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (4usize, 1usize, 0usize, 0usize),
+            (4, 2, 1, 2),
+            (4, 5, 2, 1),
+            (8, 1, 1, 1),
+            (8, 6, 2, 3),
+            (12, 7, 1, 1),
+            (20, 9, 3, 2),
+            (32, 11, 2, 2),
+        ] {
+            let rw = w / 4;
+            let s_stride = rw + s_pad;
+            let d_stride = rw + d_pad;
+            let mut src_bytes = vec![0u8; h * w];
+            let mut src = vec![0xDEAD_BEEFu32; h * s_stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    let mut b = [0u8; 4];
+                    for (lane, slot) in b.iter_mut().enumerate() {
+                        let x = wx * 4 + lane;
+                        let v = match (x * 7 + y * 11) % 10 {
+                            0 => 0,
+                            1 => 255,
+                            2 => 127,
+                            3 => 128,
+                            _ => (next_u32() & 0xFF) as u8,
+                        };
+                        *slot = v;
+                        src_bytes[y * w + x] = v;
+                    }
+                    src[y * s_stride + wx] = u32::from_le_bytes(b);
+                }
+            }
+
+            let px = |x: isize, y: isize| -> u8 {
+                let cx = x.clamp(0, (w - 1) as isize) as usize;
+                let cy = y.clamp(0, (h - 1) as isize) as usize;
+                src_bytes[cy * w + cx]
+            };
+
+            let mut want = vec![0x55AA_55AAu32; h * d_stride];
+            for y in 0..h {
+                let yi = y as isize;
+                for wx in 0..rw {
+                    let mut out = [0u8; 4];
+                    for (lane, slot) in out.iter_mut().enumerate() {
+                        let xi = (wx * 4 + lane) as isize;
+                        let mut win = [
+                            px(xi - 1, yi - 1),
+                            px(xi, yi - 1),
+                            px(xi + 1, yi - 1),
+                            px(xi - 1, yi),
+                            px(xi, yi),
+                            px(xi + 1, yi),
+                            px(xi - 1, yi + 1),
+                            px(xi, yi + 1),
+                            px(xi + 1, yi + 1),
+                        ];
+                        win.sort_unstable();
+                        *slot = win[4];
+                    }
+                    want[y * d_stride + wx] = u32::from_le_bytes(out);
+                }
+            }
+
+            let mut got = vec![0x55AA_55AAu32; h * d_stride];
+            r8_median_3x3_u32_band(&src, s_stride, w, h, &mut got, d_stride, 0..h);
+            assert_eq!(got, want, "median3x3 {w}x{h}");
+
+            let tight_len = (h - 1) * d_stride + rw;
+            let mut tight = vec![0x55AA_55AAu32; tight_len];
+            r8_median_3x3_u32_band(&src, s_stride, w, h, &mut tight, d_stride, 0..h);
+            assert_eq!(tight, want[..tight_len], "median3x3 tight {w}x{h}");
+
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let mut sp = vec![0x55AA_55AAu32; h * d_stride];
+                let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                r8_median_3x3_u32_band(&src, s_stride, w, h, b0, d_stride, 0..s1);
+                r8_median_3x3_u32_band(&src, s_stride, w, h, b1, d_stride, s1..s2);
+                if s2 < h {
+                    r8_median_3x3_u32_band(&src, s_stride, w, h, b2, d_stride, s2..h);
+                }
+                assert_eq!(sp, want, "median3x3 3-way split {w}x{h}");
+            }
+        }
+
+        // 1b. Salt-and-pepper hot-pixel rejection + sharp step-edge preservation.
+        {
+            let mut noisy = [0x8080_8080u32; 5 * 2]; // 8x5 flat 128
+            noisy[2 * 2] = 0x80FF_8080; // hot pixel at (2, 2) = 255
+            noisy[3 * 2 + 1] = 0x8080_0080; // dead pixel at (5, 3) = 0
+            let mut clean = [0u32; 5 * 2];
+            r8_median_3x3_u32_band(&noisy, 2, 8, 5, &mut clean, 2, 0..5);
+            assert!(clean.iter().all(|&w| w == 0x8080_8080));
+
+            let mut step = [0u32; 4 * 2]; // 8x4 sharp vertical edge at x=4
+            for y in 0..4 {
+                step[y * 2] = 0x1010_1010;
+                step[y * 2 + 1] = 0xF0F0_F0F0;
+            }
+            let mut step_out = [0u32; 4 * 2];
+            r8_median_3x3_u32_band(&step, 2, 8, 4, &mut step_out, 2, 0..4);
+            assert_eq!(step_out, step);
+        }
+
+        // 2. r8_abs_diff_u32_band: all width_px % 4 remainders, dirty-tail preservation,
+        //    symmetry |a - b| == |b - a|, self-diff == 0, tight dst, and 3-way uneven splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (1usize, 1usize, 0usize, 0usize),
+            (2, 3, 1, 2),
+            (3, 5, 2, 1),
+            (4, 4, 0, 0),
+            (5, 7, 1, 2),
+            (7, 9, 2, 1),
+            (12, 8, 3, 2),
+            (19, 11, 1, 3),
+            (32, 10, 2, 2),
+        ] {
+            let rw = w.div_ceil(4);
+            let s_stride = rw + s_pad;
+            let d_stride = rw + d_pad;
+            let mut a = vec![0xCAFE_BABEu32; h * s_stride];
+            let mut b = vec![0x1357_9BDFu32; h * s_stride];
+            let mut dst_init = vec![0xAA55_33CCu32; h * d_stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    a[y * s_stride + wx] = next_u32();
+                    b[y * s_stride + wx] = next_u32();
+                    dst_init[y * d_stride + wx] = next_u32();
+                }
+            }
+
+            let mut want = dst_init.clone();
+            for y in 0..h {
+                for wx in 0..rw {
+                    let ab = a[y * s_stride + wx].to_le_bytes();
+                    let bb = b[y * s_stride + wx].to_le_bytes();
+                    let mut db = want[y * d_stride + wx].to_le_bytes();
+                    for lane in 0..4 {
+                        if wx * 4 + lane < w {
+                            db[lane] = ab[lane].abs_diff(bb[lane]);
+                        }
+                    }
+                    want[y * d_stride + wx] = u32::from_le_bytes(db);
+                }
+            }
+
+            let mut got_ab = dst_init.clone();
+            r8_abs_diff_u32_band(&a, &b, s_stride, w, h, &mut got_ab, d_stride, 0..h);
+            assert_eq!(got_ab, want, "abs_diff a-b {w}x{h}");
+
+            // Symmetry |b - a| == |a - b|
+            let mut got_ba = dst_init.clone();
+            r8_abs_diff_u32_band(&b, &a, s_stride, w, h, &mut got_ba, d_stride, 0..h);
+            assert_eq!(got_ba, want, "abs_diff symmetry {w}x{h}");
+
+            // Tight dst
+            let tight_len = (h - 1) * d_stride + rw;
+            let mut tight = dst_init[..tight_len].to_vec();
+            r8_abs_diff_u32_band(&a, &b, s_stride, w, h, &mut tight, d_stride, 0..h);
+            assert_eq!(tight, want[..tight_len], "abs_diff tight {w}x{h}");
+
+            // 3-way uneven split
+            if h >= 3 {
+                let s1 = 1usize;
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                let mut sp = dst_init.clone();
+                let (d0, rest) = sp.split_at_mut(s1 * d_stride);
+                let (d1, d2) = rest.split_at_mut((s2 - s1) * d_stride);
+                r8_abs_diff_u32_band(&a, &b, s_stride, w, h, d0, d_stride, 0..s1);
+                r8_abs_diff_u32_band(&a, &b, s_stride, w, h, d1, d_stride, s1..s2);
+                if s2 < h {
+                    r8_abs_diff_u32_band(&a, &b, s_stride, w, h, d2, d_stride, s2..h);
+                }
+                assert_eq!(sp, want, "abs_diff 3-way split {w}x{h}");
+            }
+        }
+
+        // 3. Invalid inputs leave destination untouched.
+        let src_ok = [0x1234_5678u32; 8];
+        let sentinel = [0xBEEF_CAFEu32; 4];
+        let mut dst = sentinel;
+        r8_median_3x3_u32_band(&src_ok, 1, 0, 2, &mut dst, 1, 0..2);
+        r8_median_3x3_u32_band(&src_ok, 2, 6, 2, &mut dst, 2, 0..2);
+        r8_median_3x3_u32_band(&src_ok, 1, 4, 2, &mut dst, 1, 0..3);
+        r8_median_3x3_u32_band(&src_ok[..1], 1, 4, 2, &mut dst, 1, 0..2);
+        r8_abs_diff_u32_band(&src_ok, &src_ok, 1, 0, 2, &mut dst, 1, 0..2);
+        r8_abs_diff_u32_band(&src_ok, &src_ok, 1, 4, 0, &mut dst, 1, 0..0);
+        r8_abs_diff_u32_band(&src_ok, &src_ok, 1, 4, 2, &mut dst, 1, 0..3);
+        r8_abs_diff_u32_band(&src_ok[..1], &src_ok, 1, 4, 2, &mut dst, 1, 0..2);
+        r8_abs_diff_u32_band(&src_ok, &src_ok[..1], 1, 4, 2, &mut dst, 1, 0..2);
         assert_eq!(dst, sentinel);
     }
 }
