@@ -35,6 +35,7 @@ mod font8x8;
 pub mod h264;
 pub mod isp;
 pub mod jpeg;
+mod jpeg_enc;
 pub mod mcu;
 pub mod scalar;
 

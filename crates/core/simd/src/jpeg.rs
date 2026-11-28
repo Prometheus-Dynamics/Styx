@@ -27,6 +27,8 @@
 
 use super::{ColorLayout, SimdBackend};
 
+pub use crate::jpeg_enc::{r8_to_jpeg, rgb565_le_to_jpeg, uyvy_to_jpeg, uyvy_to_jpeg_decimated};
+
 /// The forward DCT's 8-point basis in Q14: `FDCT[u][x]`.
 pub const FDCT: [[i32; 8]; 8] = [
     [5793, 5793, 5793, 5793, 5793, 5793, 5793, 5793],

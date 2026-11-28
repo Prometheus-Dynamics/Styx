@@ -18,6 +18,7 @@ pub mod half;
 pub mod poly;
 pub mod scalar;
 
+pub use crate::jpeg_enc::{r8_to_jpeg, rgb565_le_to_jpeg, uyvy_to_jpeg, uyvy_to_jpeg_decimated};
 pub use crate::mcu::{
     Affine2x3Q12, BRIEF256_PATCH_RADIUS, BTC4X4_DELTA_RECORD_BYTES, BatteryIconStyle, Blob,
     BlobConnectivity, BlobMoments, BlobOverlayStyle, Brief256, BriefMatch, BrightSpotQ4, Btc4x4,

@@ -201,3 +201,732 @@ fn float_dct(block: &[u8]) -> [f64; 64] {
     }
     out
 }
+
+/// Strict ITU-T T.81 baseline JPEG decoder used to verify encoded bitstreams in tests.
+struct DecodedJpeg {
+    width: usize,
+    height: usize,
+    components: usize,
+    /// Grayscale (`width * height`) or interleaved RGB888 (`width * height * 3`).
+    pixels: Vec<u8>,
+    stuffed_ff_count: usize,
+}
+
+#[derive(Default)]
+struct HuffDecTable {
+    codes: Vec<(u8, u16, u8)>, // (bit_len, code, symbol)
+}
+
+impl HuffDecTable {
+    fn from_spec(bits: &[u8; 16], vals: &[u8]) -> Self {
+        let mut codes = Vec::with_capacity(vals.len());
+        let mut code = 0u16;
+        let mut k = 0usize;
+        for (idx, &count) in bits.iter().enumerate() {
+            let len = (idx + 1) as u8;
+            for _ in 0..count {
+                codes.push((len, code, vals[k]));
+                code = code.wrapping_add(1);
+                k += 1;
+            }
+            code <<= 1;
+        }
+        Self { codes }
+    }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u32,
+    bits: u32,
+    stuffed_ff_count: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            buf: 0,
+            bits: 0,
+            stuffed_ff_count: 0,
+        }
+    }
+
+    fn next_bit(&mut self) -> u32 {
+        if self.bits == 0 {
+            assert!(self.pos < self.data.len(), "unexpected EOF in entropy data");
+            let b = self.data[self.pos];
+            self.pos += 1;
+            if b == 0xFF {
+                assert!(
+                    self.pos < self.data.len(),
+                    "truncated 0xFF escape in entropy data"
+                );
+                let next = self.data[self.pos];
+                assert_eq!(
+                    next, 0x00,
+                    "unexpected unstuffed marker 0xFF {next:02X} inside scan"
+                );
+                self.pos += 1;
+                self.stuffed_ff_count += 1;
+            }
+            self.buf = u32::from(b);
+            self.bits = 8;
+        }
+        self.bits -= 1;
+        (self.buf >> self.bits) & 1
+    }
+
+    fn read_bits(&mut self, n: u32) -> u32 {
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | self.next_bit();
+        }
+        v
+    }
+
+    fn decode_huff(&mut self, tbl: &HuffDecTable) -> u8 {
+        let mut code = 0u16;
+        for len in 1..=16u8 {
+            code = (code << 1) | (self.next_bit() as u16);
+            for &(l, c, sym) in &tbl.codes {
+                if l == len && c == code {
+                    return sym;
+                }
+            }
+        }
+        panic!("invalid Huffman code in JPEG scan");
+    }
+
+    fn verify_padding_and_eoi(&mut self) {
+        // Remaining bits in the current byte must be 1-padded per T.81 F.1.2.3.
+        while self.bits > 0 {
+            assert_eq!(self.next_bit(), 1, "non-1 padding bit before EOI");
+        }
+        assert_eq!(
+            &self.data[self.pos..],
+            &[0xFF, 0xD9],
+            "expected EOI immediately after entropy scan"
+        );
+    }
+}
+
+fn extend_sign(val: u32, size: u32) -> i32 {
+    if size == 0 {
+        return 0;
+    }
+    let half = 1u32 << (size - 1);
+    if val < half {
+        (val as i32) - ((1i32 << size) - 1)
+    } else {
+        val as i32
+    }
+}
+
+fn float_idct(coefs: &[i32; 64]) -> [u8; 64] {
+    use std::f64::consts::PI;
+    let c = |k: usize| {
+        if k == 0 {
+            std::f64::consts::FRAC_1_SQRT_2
+        } else {
+            1.0
+        }
+    };
+    let mut out = [0u8; 64];
+    for y in 0..8 {
+        for x in 0..8 {
+            let mut sum = 0.0;
+            for v in 0..8 {
+                for u in 0..8 {
+                    sum += c(u)
+                        * c(v)
+                        * coefs[v * 8 + u] as f64
+                        * ((2 * x + 1) as f64 * u as f64 * PI / 16.0).cos()
+                        * ((2 * y + 1) as f64 * v as f64 * PI / 16.0).cos();
+                }
+            }
+            let sample = (sum / 4.0 + 128.0).round().clamp(0.0, 255.0) as u8;
+            out[y * 8 + x] = sample;
+        }
+    }
+    out
+}
+
+fn decode_baseline_jpeg(data: &[u8]) -> DecodedJpeg {
+    const ZZ: [usize; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    assert!(data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8, "SOI");
+    let mut pos = 2usize;
+    let mut quants = [[0u16; 64]; 4];
+    let mut huff_dc: [Option<HuffDecTable>; 4] = [None, None, None, None];
+    let mut huff_ac: [Option<HuffDecTable>; 4] = [None, None, None, None];
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut comps = 0usize;
+    let mut comp_info = [(0u8, 0u8, 0u8); 3]; // (h_samp, v_samp, qt_id)
+    let mut saw_app0 = false;
+    let mut scan_start = None;
+    let mut comp_huff = [(0usize, 0usize); 3]; // (dc_id, ac_id)
+
+    while pos + 2 <= data.len() {
+        assert_eq!(data[pos], 0xFF, "marker prefix at {pos}");
+        let marker = data[pos + 1];
+        pos += 2;
+        if marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+        assert!(seg_len >= 2 && pos + seg_len <= data.len());
+        let payload = &data[pos + 2..pos + seg_len];
+        pos += seg_len;
+        match marker {
+            0xE0 => {
+                assert!(payload.len() >= 14 && &payload[..5] == b"JFIF\0");
+                saw_app0 = true;
+            }
+            0xDB => {
+                let mut p = 0;
+                while p < payload.len() {
+                    let pq_tq = payload[p];
+                    assert_eq!(pq_tq >> 4, 0, "baseline 8-bit DQT");
+                    let tq = (pq_tq & 0x0F) as usize;
+                    p += 1;
+                    for &z in &ZZ {
+                        quants[tq][z] = u16::from(payload[p]);
+                        p += 1;
+                    }
+                }
+            }
+            0xC0 => {
+                assert_eq!(payload[0], 8, "8-bit precision");
+                height = u16::from_be_bytes([payload[1], payload[2]]) as usize;
+                width = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+                comps = usize::from(payload[5]);
+                assert!(comps == 1 || comps == 3);
+                for i in 0..comps {
+                    let hv = payload[6 + i * 3 + 1];
+                    let qt = payload[6 + i * 3 + 2];
+                    comp_info[i] = (hv >> 4, hv & 0x0F, qt);
+                }
+            }
+            0xC4 => {
+                let mut p = 0;
+                while p < payload.len() {
+                    let tc_th = payload[p];
+                    let tc = tc_th >> 4;
+                    let th = (tc_th & 0x0F) as usize;
+                    p += 1;
+                    let bits: [u8; 16] = payload[p..p + 16].try_into().unwrap();
+                    p += 16;
+                    let total: usize = bits.iter().map(|&b| usize::from(b)).sum();
+                    let vals = &payload[p..p + total];
+                    p += total;
+                    let tbl = HuffDecTable::from_spec(&bits, vals);
+                    if tc == 0 {
+                        huff_dc[th] = Some(tbl);
+                    } else {
+                        huff_ac[th] = Some(tbl);
+                    }
+                }
+            }
+            0xDA => {
+                assert_eq!(usize::from(payload[0]), comps);
+                for i in 0..comps {
+                    let td_ta = payload[1 + i * 2 + 1];
+                    comp_huff[i] = ((td_ta >> 4) as usize, (td_ta & 0x0F) as usize);
+                }
+                assert_eq!(&payload[1 + comps * 2..], &[0, 63, 0]);
+                scan_start = Some(pos);
+                break;
+            }
+            _ => panic!("unexpected marker 0xFF {marker:02X}"),
+        }
+    }
+
+    assert!(saw_app0, "missing JFIF APP0");
+    let scan = &data[scan_start.expect("missing SOS")..];
+    let mut br = BitReader::new(scan);
+    let mut preds = [0i32; 3];
+
+    let decode_block = |br: &mut BitReader<'_>,
+                        dc: &HuffDecTable,
+                        ac: &HuffDecTable,
+                        qt: &[u16; 64],
+                        pred: &mut i32|
+     -> [u8; 64] {
+        let mut coefs = [0i32; 64];
+        let s = u32::from(br.decode_huff(dc));
+        let diff = extend_sign(br.read_bits(s), s);
+        *pred += diff;
+        coefs[0] = *pred * i32::from(qt[0]);
+        let mut k = 1usize;
+        while k < 64 {
+            let rs = br.decode_huff(ac);
+            if rs == 0x00 {
+                break;
+            }
+            if rs == 0xF0 {
+                k += 16;
+                continue;
+            }
+            let run = usize::from(rs >> 4);
+            let size = u32::from(rs & 0x0F);
+            k += run;
+            assert!(k < 64, "AC coefficient overflow");
+            let val = extend_sign(br.read_bits(size), size);
+            let idx = ZZ[k];
+            coefs[idx] = val * i32::from(qt[idx]);
+            k += 1;
+        }
+        float_idct(&coefs)
+    };
+
+    let pixels = if comps == 1 {
+        assert_eq!(comp_info[0], (1, 1, 0));
+        let mut img = vec![0u8; width * height];
+        let mcu_w = width.div_ceil(8);
+        let mcu_h = height.div_ceil(8);
+        for my in 0..mcu_h {
+            for mx in 0..mcu_w {
+                let blk = decode_block(
+                    &mut br,
+                    huff_dc[comp_huff[0].0].as_ref().unwrap(),
+                    huff_ac[comp_huff[0].1].as_ref().unwrap(),
+                    &quants[0],
+                    &mut preds[0],
+                );
+                for r in 0..8 {
+                    let y = my * 8 + r;
+                    if y >= height {
+                        continue;
+                    }
+                    for c in 0..8 {
+                        let x = mx * 8 + c;
+                        if x < width {
+                            img[y * width + x] = blk[r * 8 + c];
+                        }
+                    }
+                }
+            }
+        }
+        img
+    } else {
+        assert_eq!(comp_info[0], (2, 2, 0));
+        assert_eq!(comp_info[1], (1, 1, 1));
+        assert_eq!(comp_info[2], (1, 1, 1));
+        let mut img = vec![0u8; width * height * 3];
+        let mcu_w = width.div_ceil(16);
+        let mcu_h = height.div_ceil(16);
+        for my in 0..mcu_h {
+            for mx in 0..mcu_w {
+                let y00 = decode_block(
+                    &mut br,
+                    huff_dc[comp_huff[0].0].as_ref().unwrap(),
+                    huff_ac[comp_huff[0].1].as_ref().unwrap(),
+                    &quants[0],
+                    &mut preds[0],
+                );
+                let y01 = decode_block(
+                    &mut br,
+                    huff_dc[comp_huff[0].0].as_ref().unwrap(),
+                    huff_ac[comp_huff[0].1].as_ref().unwrap(),
+                    &quants[0],
+                    &mut preds[0],
+                );
+                let y10 = decode_block(
+                    &mut br,
+                    huff_dc[comp_huff[0].0].as_ref().unwrap(),
+                    huff_ac[comp_huff[0].1].as_ref().unwrap(),
+                    &quants[0],
+                    &mut preds[0],
+                );
+                let y11 = decode_block(
+                    &mut br,
+                    huff_dc[comp_huff[0].0].as_ref().unwrap(),
+                    huff_ac[comp_huff[0].1].as_ref().unwrap(),
+                    &quants[0],
+                    &mut preds[0],
+                );
+                let cb = decode_block(
+                    &mut br,
+                    huff_dc[comp_huff[1].0].as_ref().unwrap(),
+                    huff_ac[comp_huff[1].1].as_ref().unwrap(),
+                    &quants[1],
+                    &mut preds[1],
+                );
+                let cr = decode_block(
+                    &mut br,
+                    huff_dc[comp_huff[2].0].as_ref().unwrap(),
+                    huff_ac[comp_huff[2].1].as_ref().unwrap(),
+                    &quants[1],
+                    &mut preds[2],
+                );
+                let y_blocks = [y00, y01, y10, y11];
+                for r in 0..16 {
+                    let py = my * 16 + r;
+                    if py >= height {
+                        continue;
+                    }
+                    for c in 0..16 {
+                        let px = mx * 16 + c;
+                        if px >= width {
+                            continue;
+                        }
+                        let yb = y_blocks[(r / 8) * 2 + (c / 8)][(r % 8) * 8 + (c % 8)] as f64;
+                        let u = cb[(r / 2) * 8 + (c / 2)] as f64 - 128.0;
+                        let v = cr[(r / 2) * 8 + (c / 2)] as f64 - 128.0;
+                        let r8 = (yb + 1.402 * v).round().clamp(0.0, 255.0) as u8;
+                        let g8 = (yb - 0.344136 * u - 0.714136 * v).round().clamp(0.0, 255.0) as u8;
+                        let b8 = (yb + 1.772 * u).round().clamp(0.0, 255.0) as u8;
+                        let dst = (py * width + px) * 3;
+                        img[dst] = r8;
+                        img[dst + 1] = g8;
+                        img[dst + 2] = b8;
+                    }
+                }
+            }
+        }
+        img
+    };
+
+    br.verify_padding_and_eoi();
+    DecodedJpeg {
+        width,
+        height,
+        components: comps,
+        pixels,
+        stuffed_ff_count: br.stuffed_ff_count,
+    }
+}
+
+fn psnr_db(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let mse: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(&x, &y)| {
+            let d = x as f64 - y as f64;
+            d * d
+        })
+        .sum::<f64>()
+        / a.len() as f64;
+    if mse == 0.0 {
+        99.0
+    } else {
+        10.0 * (255.0 * 255.0 / mse).log10()
+    }
+}
+
+fn synth_r8(w: usize, h: usize, stride: usize) -> Vec<u8> {
+    let mut buf = vec![0xA5u8; h * stride];
+    for y in 0..h {
+        for x in 0..w {
+            // Smooth gradient + high-contrast fiducial blocks.
+            let grad = ((x * 200 / w.max(1)) + (y * 55 / h.max(1))) as u8;
+            let in_tag = x >= w / 4 && x < (w * 3) / 4 && y >= h / 4 && y < (h * 3) / 4;
+            let v = if in_tag {
+                let cell_x = (x - w / 4) / 16;
+                let cell_y = (y - h / 4) / 16;
+                if (cell_x + cell_y).is_multiple_of(2) {
+                    240
+                } else {
+                    16
+                }
+            } else {
+                grad
+            };
+            buf[y * stride + x] = v;
+        }
+    }
+    buf
+}
+
+fn pack_rgb565_le(r: u8, g: u8, b: u8) -> u16 {
+    ((u16::from(r) >> 3) << 11) | ((u16::from(g) >> 2) << 5) | (u16::from(b) >> 3)
+}
+
+fn unpack_rgb565_ref(px: u16) -> [u8; 3] {
+    let r5 = ((px >> 11) & 0x1F) as u8;
+    let g6 = ((px >> 5) & 0x3F) as u8;
+    let b5 = (px & 0x1F) as u8;
+    [
+        (r5 << 3) | (r5 >> 2),
+        (g6 << 2) | (g6 >> 4),
+        (b5 << 3) | (b5 >> 2),
+    ]
+}
+
+fn synth_rgb565(w: usize, h: usize, stride: usize) -> (Vec<u16>, Vec<u8>) {
+    let mut src = vec![0x5A5Au16; h * stride];
+    let mut ref_rgb = vec![0u8; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 255) / w.max(1)) as u8;
+            let g = ((y * 255) / h.max(1)) as u8;
+            let b = (((x + y) * 127) / (w + h).max(1)) as u8;
+            let px = pack_rgb565_le(r, g, b);
+            src[y * stride + x] = px;
+            let [er, eg, eb] = unpack_rgb565_ref(px);
+            let o = (y * w + x) * 3;
+            ref_rgb[o] = er;
+            ref_rgb[o + 1] = eg;
+            ref_rgb[o + 2] = eb;
+        }
+    }
+    (src, ref_rgb)
+}
+
+#[test]
+fn loeffler_fdct_matches_exact_f64_dct() {
+    let mut worst = 0.0f64;
+    for seed in 0..200u64 {
+        let raw = bytes(64, seed + 100);
+        let mut blk = [0i32; 64];
+        for i in 0..64 {
+            blk[i] = i32::from(raw[i]) - 128;
+        }
+        super::jpeg_enc::fdct_8x8_loeffler(&mut blk);
+        let real = float_dct(&raw);
+        for k in 0..64 {
+            worst = worst.max((blk[k] as f64 / 8.0 - real[k]).abs());
+        }
+    }
+    assert!(worst <= 0.5, "loeffler FDCT max error {worst} > 0.5");
+
+    // Flat block DC = 64 * (v - 128), all AC = 0.
+    let mut flat = [200i32 - 128; 64];
+    super::jpeg_enc::fdct_8x8_loeffler(&mut flat);
+    assert_eq!(flat[0], 64 * 72);
+    assert!(flat[1..].iter().all(|&c| c == 0));
+}
+
+#[test]
+fn r8_to_jpeg_roundtrip_and_non_multiple_of_8() {
+    for &(w, h, stride, q, min_psnr) in &[
+        (1, 1, 1, 60, 40.0),
+        (7, 5, 11, 60, 24.0),
+        (7, 5, 11, 100, 48.0),
+        (8, 8, 8, 85, 36.0),
+        (13, 9, 17, 60, 28.0),
+        (13, 9, 17, 100, 48.0),
+        (25, 19, 32, 90, 38.0),
+        (256, 192, 272, 60, 32.0),
+        (320, 240, 320, 60, 32.0),
+        (320, 240, 320, 95, 42.0),
+    ] {
+        let src = synth_r8(w, h, stride);
+        let mut expected = Vec::with_capacity(w * h);
+        for y in 0..h {
+            expected.extend_from_slice(&src[y * stride..y * stride + w]);
+        }
+        let mut out = vec![0u8; 64 * 1024];
+        let n = r8_to_jpeg(&src, w, h, stride, q, &mut out).expect("encode r8");
+        let dec = decode_baseline_jpeg(&out[..n]);
+        assert_eq!((dec.width, dec.height, dec.components), (w, h, 1));
+        let psnr = psnr_db(&expected, &dec.pixels);
+        assert!(
+            psnr >= min_psnr,
+            "r8 {w}x{h} q={q}: PSNR {psnr:.2} dB < {min_psnr:.2} dB (size {n} B)"
+        );
+    }
+}
+
+#[test]
+fn rgb565_le_to_jpeg_roundtrip_and_non_multiple_of_16() {
+    for &(w, h, stride, q, min_psnr) in &[
+        (1, 1, 1, 60, 35.0),
+        (7, 5, 13, 60, 24.0),
+        (13, 9, 16, 60, 28.0),
+        (16, 16, 16, 85, 32.0),
+        (25, 19, 31, 60, 32.0),
+        (33, 17, 40, 90, 34.0),
+        (256, 192, 264, 60, 38.0),
+        (320, 240, 320, 60, 38.0),
+    ] {
+        let (src, ref_rgb) = synth_rgb565(w, h, stride);
+        let mut out = vec![0u8; 64 * 1024];
+        let n = rgb565_le_to_jpeg(&src, w, h, stride, q, &mut out).expect("encode rgb565");
+        let dec = decode_baseline_jpeg(&out[..n]);
+        assert_eq!((dec.width, dec.height, dec.components), (w, h, 3));
+        let psnr = psnr_db(&ref_rgb, &dec.pixels);
+        assert!(
+            psnr >= min_psnr,
+            "rgb565 {w}x{h} q={q}: PSNR {psnr:.2} dB < {min_psnr:.2} dB (size {n} B)"
+        );
+    }
+}
+
+#[test]
+fn uyvy_to_jpeg_and_decimated_roundtrip() {
+    // Build a smooth full-range BT.601 UYVY gradient so 1x, 2x, and 4x all match cleanly.
+    let make_uyvy = |w: usize, h: usize, stride: usize| -> (Vec<u8>, Vec<u8>) {
+        let mut uyvy = vec![0x80u8; h * stride];
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x_pair in 0..w / 2 {
+                let x0 = x_pair * 2;
+                let x1 = x0 + 1;
+                let y0 = ((x0 * 200 / w) + (y * 40 / h) + 8) as u8;
+                let y1 = ((x1 * 200 / w) + (y * 40 / h) + 8) as u8;
+                let u = (64 + (x0 * 120 / w)) as u8;
+                let v = (64 + (y * 120 / h)) as u8;
+                let off = y * stride + x_pair * 4;
+                uyvy[off] = u;
+                uyvy[off + 1] = y0;
+                uyvy[off + 2] = v;
+                uyvy[off + 3] = y1;
+                for (x, luma_v) in [(x0, y0), (x1, y1)] {
+                    let yf = luma_v as f64;
+                    let uf = u as f64 - 128.0;
+                    let vf = v as f64 - 128.0;
+                    let o = (y * w + x) * 3;
+                    rgb[o] = (yf + 1.402 * vf).round().clamp(0.0, 255.0) as u8;
+                    rgb[o + 1] = (yf - 0.344136 * uf - 0.714136 * vf)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    rgb[o + 2] = (yf + 1.772 * uf).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        (uyvy, rgb)
+    };
+
+    // 1x direct (including non-multiple-of-16 and padded stride).
+    for &(w, h, stride, min_psnr) in &[
+        (26, 19, 64, 35.0),
+        (256, 192, 528, 38.0),
+        (320, 240, 640, 38.0),
+    ] {
+        let (uyvy, ref_rgb) = make_uyvy(w, h, stride);
+        let mut out = vec![0u8; 64 * 1024];
+        let n = uyvy_to_jpeg(&uyvy, w, h, stride, 60, &mut out).expect("uyvy 1x");
+        let dec = decode_baseline_jpeg(&out[..n]);
+        assert_eq!((dec.width, dec.height, dec.components), (w, h, 3));
+        let psnr = psnr_db(&ref_rgb, &dec.pixels);
+        assert!(psnr >= min_psnr, "uyvy 1x {w}x{h}: PSNR {psnr:.2} dB");
+    }
+
+    // 2x and 4x single-pass decimation (including 1280x960 -> 320x240).
+    for &(sw, sh, decim, min_psnr) in &[
+        (64, 48, 2, 35.0),
+        (50, 38, 2, 34.0),
+        (128, 96, 4, 35.0),
+        (1280, 960, 4, 38.0),
+    ] {
+        let stride = sw * 2 + 16;
+        let (uyvy, ref_full) = make_uyvy(sw, sh, stride);
+        let (ow, oh) = (sw / decim, sh / decim);
+        let mut out = vec![0u8; 64 * 1024];
+        let n =
+            uyvy_to_jpeg_decimated(&uyvy, sw, sh, stride, decim, 60, &mut out).expect("uyvy decim");
+        let dec = decode_baseline_jpeg(&out[..n]);
+        assert_eq!((dec.width, dec.height, dec.components), (ow, oh, 3));
+        // Box-average reference RGB to compare against decimated JPEG.
+        let mut ref_down = vec![0u8; ow * oh * 3];
+        let area = (decim * decim) as u32;
+        for oy in 0..oh {
+            for ox in 0..ow {
+                let mut sum = [0u32; 3];
+                for dy in 0..decim {
+                    for dx in 0..decim {
+                        let o = ((oy * decim + dy) * sw + (ox * decim + dx)) * 3;
+                        for c in 0..3 {
+                            sum[c] += u32::from(ref_full[o + c]);
+                        }
+                    }
+                }
+                let d = (oy * ow + ox) * 3;
+                for c in 0..3 {
+                    ref_down[d + c] = ((sum[c] + area / 2) / area) as u8;
+                }
+            }
+        }
+        let psnr = psnr_db(&ref_down, &dec.pixels);
+        assert!(
+            psnr >= min_psnr,
+            "uyvy {decim}x {sw}x{sh}->{ow}x{oh}: PSNR {psnr:.2} dB"
+        );
+    }
+}
+
+#[test]
+fn jpeg_encoder_byte_stuffing_and_overflow_safety() {
+    // High-frequency noise at quality=100 forces many 0xFF 0x00 stuffed sequences.
+    let raw = bytes(64 * 64, 0xCAFE_BABE);
+    let mut out = vec![0u8; 32 * 1024];
+    let n = r8_to_jpeg(&raw, 64, 64, 64, 100, &mut out).expect("encode q100");
+    let dec = decode_baseline_jpeg(&out[..n]);
+    assert!(
+        dec.stuffed_ff_count > 0,
+        "expected 0xFF 0x00 byte stuffing in high-entropy scan"
+    );
+    assert!(psnr_db(&raw, &dec.pixels) >= 48.0);
+
+    // Every buffer length strictly smaller than `n` must return None without panicking.
+    let small = synth_r8(19, 13, 19);
+    let exact = r8_to_jpeg(&small, 19, 13, 19, 60, &mut out).expect("exact r8");
+    for cap in 0..exact {
+        assert_eq!(r8_to_jpeg(&small, 19, 13, 19, 60, &mut out[..cap]), None);
+    }
+    assert_eq!(
+        r8_to_jpeg(&small, 19, 13, 19, 60, &mut out[..exact]),
+        Some(exact)
+    );
+
+    let (rgb, _) = synth_rgb565(19, 13, 19);
+    let exact_c = rgb565_le_to_jpeg(&rgb, 19, 13, 19, 60, &mut out).expect("exact rgb565");
+    for cap in [0, 1, 16, 100, exact_c / 2, exact_c - 1] {
+        assert_eq!(
+            rgb565_le_to_jpeg(&rgb, 19, 13, 19, 60, &mut out[..cap]),
+            None
+        );
+    }
+    assert_eq!(
+        rgb565_le_to_jpeg(&rgb, 19, 13, 19, 60, &mut out[..exact_c]),
+        Some(exact_c)
+    );
+
+    // Invalid dimensions, strides, short sources, and invalid decimation return None cleanly.
+    assert_eq!(r8_to_jpeg(&small, 0, 13, 19, 60, &mut out), None);
+    assert_eq!(r8_to_jpeg(&small, 19, 0, 19, 60, &mut out), None);
+    assert_eq!(r8_to_jpeg(&small, 65536, 1, 65536, 60, &mut out), None);
+    assert_eq!(r8_to_jpeg(&small, 19, 13, 18, 60, &mut out), None);
+    assert_eq!(
+        r8_to_jpeg(&small[..small.len() - 1], 19, 13, 19, 60, &mut out),
+        None
+    );
+    assert_eq!(rgb565_le_to_jpeg(&rgb, 0, 13, 19, 60, &mut out), None);
+    assert_eq!(rgb565_le_to_jpeg(&rgb, 19, 13, 18, 60, &mut out), None);
+    assert_eq!(
+        rgb565_le_to_jpeg(&rgb[..rgb.len() - 1], 19, 13, 19, 60, &mut out),
+        None
+    );
+    let uyvy = vec![0x80u8; 16 * 16 * 2];
+    assert_eq!(
+        uyvy_to_jpeg_decimated(&uyvy, 16, 16, 32, 0, 60, &mut out),
+        None
+    );
+    assert_eq!(
+        uyvy_to_jpeg_decimated(&uyvy, 16, 16, 32, 3, 60, &mut out),
+        None
+    );
+    assert_eq!(
+        uyvy_to_jpeg_decimated(&uyvy, 16, 16, 30, 1, 60, &mut out),
+        None
+    );
+    assert_eq!(
+        uyvy_to_jpeg_decimated(&uyvy[..uyvy.len() - 1], 16, 16, 32, 1, 60, &mut out),
+        None
+    );
+    // Extreme qualities clamp cleanly without panicking.
+    for q in [0u8, 1, 50, 100, 255] {
+        let n = r8_to_jpeg(&small, 19, 13, 19, q, &mut out).expect("clamped quality");
+        let dec = decode_baseline_jpeg(&out[..n]);
+        assert_eq!((dec.width, dec.height), (19, 13));
+    }
+}
