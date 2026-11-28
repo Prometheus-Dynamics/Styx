@@ -163,10 +163,11 @@ pub use ae_awb::{
     uyvy_luma_lut_to_r8_quarter_band, uyvy_quarter_color_range_to_bitplane_band,
     uyvy_rgb_means_band, uyvy_sad_motion_band, uyvy_to_btc4_5x_band, uyvy_to_btc4_decimated_band,
     uyvy_to_btc4_lut_decimated_band, uyvy_to_i420_quarter_band, uyvy_to_nv12_quarter_band,
-    uyvy_to_r8_4x_band, uyvy_to_r8_box8_band, uyvy_to_r8_decimated_band, uyvy_to_r8_eighth_band,
-    uyvy_to_r8_lut_decimated_band, uyvy_to_r8_pyramid_4x_8x_band, uyvy_to_r8_pyramid_band,
-    uyvy_to_r8_quarter_band, uyvy_to_r8_roi_band, uyvy_to_rgb565_be_quarter_band,
-    uyvy_to_rgb565_le_4x_band, uyvy_to_rgb565_le_decimated_band, uyvy_to_rgb565_le_quarter_band,
+    uyvy_to_r8_2x_band, uyvy_to_r8_4x_band, uyvy_to_r8_box8_band, uyvy_to_r8_decimated_band,
+    uyvy_to_r8_eighth_band, uyvy_to_r8_lut_decimated_band, uyvy_to_r8_pyramid_4x_8x_band,
+    uyvy_to_r8_pyramid_band, uyvy_to_r8_quarter_band, uyvy_to_r8_roi_band,
+    uyvy_to_rgb565_be_quarter_band, uyvy_to_rgb565_le_2x_band, uyvy_to_rgb565_le_4x_band,
+    uyvy_to_rgb565_le_decimated_band, uyvy_to_rgb565_le_quarter_band,
     uyvy_to_rgb565_le_roi_scale_band,
 };
 pub use bayer8::{
