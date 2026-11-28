@@ -3807,6 +3807,444 @@ pub fn uyvy_to_rgb565_le_decimated_band(
     }
 }
 
+/// Fault/sanity classification verdict returned by [`FrameHealthStats::classify`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum FrameHealthVerdict {
+    /// Normal image with healthy dynamic range, valid chroma, and vertical structure.
+    Healthy = 0,
+    /// Empty or predominantly zero (`0x0000_0000`) frame buffer.
+    BlankZero = 1,
+    /// Near-zero `U`/`V` chroma (`U < 16 && V < 16`) across the frame (renders bright green in
+    /// `YUV422`).
+    GreenStall = 2,
+    /// Constant or near-constant luma (`luma_max - luma_min <= 2`, e.g. uninitialized sentinel
+    /// fill or uniform flat scene).
+    FlatConstant = 3,
+    /// High dynamic range with near-zero row-to-row vertical variation (frozen vertical color bars
+    /// or static stripe pattern).
+    VerticalBarsStatic = 4,
+}
+
+/// Pure-integer `#![no_std]` frame-sanity and fault-detection statistics.
+///
+/// Band workers accumulate independent [`FrameHealthStats`] values and combine them via
+/// [`FrameHealthStats::merge`] or [`FrameHealthStats::merged`] (exact associative/commutative
+/// reduction, zero allocation, zero floating-point, zero 64-bit division, `sb = 0` on RV32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHealthStats {
+    /// Minimum luma sample observed (`255` when empty).
+    pub luma_min: u32,
+    /// Maximum luma sample observed (`0` when empty).
+    pub luma_max: u32,
+    /// Sum of sampled luma values (`0..=255` per pixel).
+    pub luma_sum: u64,
+    /// Number of sampled luma pixels.
+    pub sample_count: u32,
+    /// Number of visited 32-bit words (`2` pixels/word for `UYVY`, `4` pixels/word for `R8`).
+    pub word_count: u32,
+    /// Number of visited 32-bit words equal to exact `0x0000_0000`.
+    pub zero_word_count: u32,
+    /// Number of visited `UYVY` words with near-zero chroma (`U < 16 && V < 16`; `0` for `R8`).
+    pub green_uv_count: u32,
+    /// Sum of `|Y(x, y) - Y(x, y + row_step)|` across adjacent sampled row pairs.
+    pub vertical_diff_sum: u64,
+    /// Number of luma sample pairs accumulated into `vertical_diff_sum`.
+    pub vertical_diff_count: u32,
+}
+
+impl Default for FrameHealthStats {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl FrameHealthStats {
+    /// Identity element for [`Self::merge`].
+    pub const fn empty() -> Self {
+        Self {
+            luma_min: 255,
+            luma_max: 0,
+            luma_sum: 0,
+            sample_count: 0,
+            word_count: 0,
+            zero_word_count: 0,
+            green_uv_count: 0,
+            vertical_diff_sum: 0,
+            vertical_diff_count: 0,
+        }
+    }
+
+    /// Returns `true` if no samples were accumulated.
+    pub const fn is_empty(&self) -> bool {
+        self.sample_count == 0
+    }
+
+    /// Merges `other` into `self` in place (associative/commutative band reduction).
+    pub fn merge(&mut self, other: &Self) {
+        *self = self.merged(*other);
+    }
+
+    /// Returns the combined statistics of `self` and `other`.
+    pub const fn merged(self, other: Self) -> Self {
+        Self {
+            luma_min: if other.luma_min < self.luma_min {
+                other.luma_min
+            } else {
+                self.luma_min
+            },
+            luma_max: if other.luma_max > self.luma_max {
+                other.luma_max
+            } else {
+                self.luma_max
+            },
+            luma_sum: self.luma_sum + other.luma_sum,
+            sample_count: self.sample_count + other.sample_count,
+            word_count: self.word_count + other.word_count,
+            zero_word_count: self.zero_word_count + other.zero_word_count,
+            green_uv_count: self.green_uv_count + other.green_uv_count,
+            vertical_diff_sum: self.vertical_diff_sum + other.vertical_diff_sum,
+            vertical_diff_count: self.vertical_diff_count + other.vertical_diff_count,
+        }
+    }
+
+    /// Rounded integer mean luma (`0..=255`; `0` when empty).
+    pub const fn mean_luma(&self) -> u8 {
+        mean_u8_32bit(self.luma_sum, self.sample_count as u64)
+    }
+
+    /// Dynamic range `luma_max - luma_min` (`0` when empty).
+    pub const fn luma_span(&self) -> u8 {
+        if self.sample_count == 0 || self.luma_max < self.luma_min {
+            0
+        } else {
+            (self.luma_max - self.luma_min) as u8
+        }
+    }
+
+    /// Fraction of visited words equal to `0x0000_0000` in permille (`0..=1000`).
+    pub const fn zero_word_permille(&self) -> u16 {
+        ratio_permille_32bit(self.zero_word_count, self.word_count)
+    }
+
+    /// Fraction of visited words with near-zero `U < 16 && V < 16` chroma in permille (`0..=1000`).
+    pub const fn green_uv_permille(&self) -> u16 {
+        ratio_permille_32bit(self.green_uv_count, self.word_count)
+    }
+
+    /// Classifies frame health into a [`FrameHealthVerdict`] using pure 32-bit integer rules:
+    /// 1. Empty or `>= 95%` exact-zero words -> [`FrameHealthVerdict::BlankZero`].
+    /// 2. `>= 90%` near-zero `U/V` chroma words -> [`FrameHealthVerdict::GreenStall`].
+    /// 3. Luma span `<= 2` -> [`FrameHealthVerdict::FlatConstant`].
+    /// 4. Luma span `>= 16` with mean row-to-row vertical delta `<= 0.125` ->
+    ///    [`FrameHealthVerdict::VerticalBarsStatic`].
+    /// 5. Otherwise -> [`FrameHealthVerdict::Healthy`].
+    pub const fn classify(&self) -> FrameHealthVerdict {
+        if self.sample_count == 0 || self.word_count == 0 {
+            return FrameHealthVerdict::BlankZero;
+        }
+        if self.zero_word_permille() >= 950 {
+            return FrameHealthVerdict::BlankZero;
+        }
+        if self.green_uv_permille() >= 900 {
+            return FrameHealthVerdict::GreenStall;
+        }
+        let span = self.luma_span();
+        if span <= 2 {
+            return FrameHealthVerdict::FlatConstant;
+        }
+        if self.vertical_diff_count > 0
+            && span >= 16
+            && self.vertical_diff_sum <= (self.vertical_diff_count >> 3) as u64
+        {
+            return FrameHealthVerdict::VerticalBarsStatic;
+        }
+        FrameHealthVerdict::Healthy
+    }
+}
+
+/// Single-pass `#![no_std]` aligned-`u32` `sb = 0` frame-health statistics over rows `y_range` of
+/// a packed `YUV422` `UYVY` frame (`[U0, Y0, V0, Y1]` per `u32`).
+///
+/// Visits rows `y` in `y_range` with `y < height` and `y % row_step.max(1) == 0`, and macropixel
+/// columns `0, cstep, 2 * cstep, ...` (`cstep = col_step_pairs.max(1)`) within `0..(width_px / 2)`.
+/// Adjacent sampled row pairs `(y, y + rstep)` (when `y + rstep < height`) are owned by the band
+/// containing `y`, so partitioning `0..height` at any split points and reducing with
+/// [`FrameHealthStats::merge`] yields bit-exact identical results to running `0..height`.
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_frame_health_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step_pairs: usize,
+) -> FrameHealthStats {
+    let pairs = width_px / 2;
+    if pairs == 0 || height == 0 || y_range.is_empty() || src_stride_u32 < pairs {
+        return FrameHealthStats::empty();
+    }
+    let y_end = y_range.end.min(height);
+    if y_range.start >= y_end {
+        return FrameHealthStats::empty();
+    }
+    let rstep = row_step.max(1);
+    let cstep = col_step_pairs.max(1);
+    let first_y = y_range.start.div_ceil(rstep) * rstep;
+    if first_y >= y_end {
+        return FrameHealthStats::empty();
+    }
+    let last_y = first_y + ((y_end - 1 - first_y) / rstep) * rstep;
+    let max_accessed_row = if last_y + rstep < height {
+        last_y + rstep
+    } else {
+        last_y
+    };
+    let Some(req_words) = max_accessed_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(pairs))
+    else {
+        return FrameHealthStats::empty();
+    };
+    if src_u32.len() < req_words {
+        return FrameHealthStats::empty();
+    }
+
+    let mut luma_min = 255u32;
+    let mut luma_max = 0u32;
+    let mut luma_sum = 0u64;
+    let mut word_count = 0u32;
+    let mut zero_word_count = 0u32;
+    let mut green_uv_count = 0u32;
+    let mut vertical_diff_sum = 0u64;
+    let mut vertical_diff_count = 0u32;
+
+    let mut y = first_y;
+    while y < y_end {
+        let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + pairs];
+        let mut row_luma = 0u32;
+        let mut row_words = 0u32;
+
+        if y + rstep < height {
+            let next_row =
+                &src_u32[(y + rstep) * src_stride_u32..(y + rstep) * src_stride_u32 + pairs];
+            let mut row_vdiff = 0u32;
+            let mut x = 0usize;
+            while x < pairs {
+                let w = row[x];
+                let wn = next_row[x];
+                let y0 = (w >> 8) & 0xFF;
+                let y1 = w >> 24;
+                let y0n = (wn >> 8) & 0xFF;
+                let y1n = wn >> 24;
+
+                zero_word_count += u32::from(w == 0);
+                green_uv_count += u32::from((w & 0x00F0_00F0) == 0);
+                row_luma += y0 + y1;
+                row_vdiff += y0.abs_diff(y0n) + y1.abs_diff(y1n);
+
+                let lo = if y0 < y1 { y0 } else { y1 };
+                let hi = if y0 > y1 { y0 } else { y1 };
+                if lo < luma_min {
+                    luma_min = lo;
+                }
+                if hi > luma_max {
+                    luma_max = hi;
+                }
+                row_words += 1;
+                x += cstep;
+            }
+            vertical_diff_sum += u64::from(row_vdiff);
+            vertical_diff_count += row_words << 1;
+        } else {
+            let mut x = 0usize;
+            while x < pairs {
+                let w = row[x];
+                let y0 = (w >> 8) & 0xFF;
+                let y1 = w >> 24;
+
+                zero_word_count += u32::from(w == 0);
+                green_uv_count += u32::from((w & 0x00F0_00F0) == 0);
+                row_luma += y0 + y1;
+
+                let lo = if y0 < y1 { y0 } else { y1 };
+                let hi = if y0 > y1 { y0 } else { y1 };
+                if lo < luma_min {
+                    luma_min = lo;
+                }
+                if hi > luma_max {
+                    luma_max = hi;
+                }
+                row_words += 1;
+                x += cstep;
+            }
+        }
+
+        luma_sum += u64::from(row_luma);
+        word_count += row_words;
+        y += rstep;
+    }
+
+    FrameHealthStats {
+        luma_min,
+        luma_max,
+        luma_sum,
+        sample_count: word_count << 1,
+        word_count,
+        zero_word_count,
+        green_uv_count,
+        vertical_diff_sum,
+        vertical_diff_count,
+    }
+}
+
+/// Single-pass `#![no_std]` aligned-`u32` `sb = 0` frame-health statistics over rows `y_range` of
+/// an 8-bit grayscale (`R8`) frame (`4` pixels per little-endian `u32`).
+///
+/// Visits rows `y` in `y_range` with `y < height` and `y % row_step.max(1) == 0`, and 4-pixel
+/// word columns `0, cstep, 2 * cstep, ...` (`cstep = col_step_words.max(1)`) within
+/// `0..(width_px / 4)`. Partitioning `0..height` at any split points and reducing with
+/// [`FrameHealthStats::merge`] yields bit-exact identical results to running `0..height`.
+#[allow(clippy::too_many_arguments)]
+pub fn r8_frame_health_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+    col_step_words: usize,
+) -> FrameHealthStats {
+    let words = width_px / 4;
+    if words == 0 || height == 0 || y_range.is_empty() || src_stride_u32 < words {
+        return FrameHealthStats::empty();
+    }
+    let y_end = y_range.end.min(height);
+    if y_range.start >= y_end {
+        return FrameHealthStats::empty();
+    }
+    let rstep = row_step.max(1);
+    let cstep = col_step_words.max(1);
+    let first_y = y_range.start.div_ceil(rstep) * rstep;
+    if first_y >= y_end {
+        return FrameHealthStats::empty();
+    }
+    let last_y = first_y + ((y_end - 1 - first_y) / rstep) * rstep;
+    let max_accessed_row = if last_y + rstep < height {
+        last_y + rstep
+    } else {
+        last_y
+    };
+    let Some(req_words) = max_accessed_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(words))
+    else {
+        return FrameHealthStats::empty();
+    };
+    if src_u32.len() < req_words {
+        return FrameHealthStats::empty();
+    }
+
+    let mut luma_min = 255u32;
+    let mut luma_max = 0u32;
+    let mut luma_sum = 0u64;
+    let mut word_count = 0u32;
+    let mut zero_word_count = 0u32;
+    let mut vertical_diff_sum = 0u64;
+    let mut vertical_diff_count = 0u32;
+
+    let mut y = first_y;
+    while y < y_end {
+        let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + words];
+        let mut row_luma = 0u32;
+        let mut row_words = 0u32;
+
+        if y + rstep < height {
+            let next_row =
+                &src_u32[(y + rstep) * src_stride_u32..(y + rstep) * src_stride_u32 + words];
+            let mut row_vdiff = 0u32;
+            let mut x = 0usize;
+            while x < words {
+                let w = row[x];
+                let wn = next_row[x];
+                let p0 = w & 0xFF;
+                let p1 = (w >> 8) & 0xFF;
+                let p2 = (w >> 16) & 0xFF;
+                let p3 = w >> 24;
+                let q0 = wn & 0xFF;
+                let q1 = (wn >> 8) & 0xFF;
+                let q2 = (wn >> 16) & 0xFF;
+                let q3 = wn >> 24;
+
+                zero_word_count += u32::from(w == 0);
+                row_luma += p0 + p1 + p2 + p3;
+                row_vdiff += p0.abs_diff(q0) + p1.abs_diff(q1) + p2.abs_diff(q2) + p3.abs_diff(q3);
+
+                let lo0 = if p0 < p1 { p0 } else { p1 };
+                let hi0 = if p0 > p1 { p0 } else { p1 };
+                let lo1 = if p2 < p3 { p2 } else { p3 };
+                let hi1 = if p2 > p3 { p2 } else { p3 };
+                let lo = if lo0 < lo1 { lo0 } else { lo1 };
+                let hi = if hi0 > hi1 { hi0 } else { hi1 };
+                if lo < luma_min {
+                    luma_min = lo;
+                }
+                if hi > luma_max {
+                    luma_max = hi;
+                }
+                row_words += 1;
+                x += cstep;
+            }
+            vertical_diff_sum += u64::from(row_vdiff);
+            vertical_diff_count += row_words << 2;
+        } else {
+            let mut x = 0usize;
+            while x < words {
+                let w = row[x];
+                let p0 = w & 0xFF;
+                let p1 = (w >> 8) & 0xFF;
+                let p2 = (w >> 16) & 0xFF;
+                let p3 = w >> 24;
+
+                zero_word_count += u32::from(w == 0);
+                row_luma += p0 + p1 + p2 + p3;
+
+                let lo0 = if p0 < p1 { p0 } else { p1 };
+                let hi0 = if p0 > p1 { p0 } else { p1 };
+                let lo1 = if p2 < p3 { p2 } else { p3 };
+                let hi1 = if p2 > p3 { p2 } else { p3 };
+                let lo = if lo0 < lo1 { lo0 } else { lo1 };
+                let hi = if hi0 > hi1 { hi0 } else { hi1 };
+                if lo < luma_min {
+                    luma_min = lo;
+                }
+                if hi > luma_max {
+                    luma_max = hi;
+                }
+                row_words += 1;
+                x += cstep;
+            }
+        }
+
+        luma_sum += u64::from(row_luma);
+        word_count += row_words;
+        y += rstep;
+    }
+
+    FrameHealthStats {
+        luma_min,
+        luma_max,
+        luma_sum,
+        sample_count: word_count << 2,
+        word_count,
+        zero_word_count,
+        green_uv_count: 0,
+        vertical_diff_sum,
+        vertical_diff_count,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5456,5 +5894,164 @@ mod tests {
         uyvy_to_rgb565_le_decimated_band(&[0u32; 64], 8, &mut guard, 4, 7, 2, 0..2);
         uyvy_to_rgb565_le_decimated_band(&[0u32; 4], 8, &mut guard, 4, 8, 2, 0..2);
         assert_eq!(guard, [0xCAFE_BABEu32; 8]);
+    }
+
+    #[test]
+    fn frame_health_uyvy_and_r8_detect_all_faults_and_merge_bit_exact() {
+        let (w, h) = (64usize, 48usize);
+        let uyvy_pairs = w / 2;
+        let uyvy_stride = uyvy_pairs + 5;
+        let r8_words = w / 4;
+        let r8_stride = r8_words + 3;
+
+        // 1. All-zero buffer -> BlankZero (both UYVY and R8).
+        let zero_uyvy = vec![0u32; h * uyvy_stride];
+        let s = uyvy_frame_health_band(&zero_uyvy, uyvy_stride, w, h, 0..h, 2, 2);
+        assert_eq!(s.classify(), FrameHealthVerdict::BlankZero);
+        assert_eq!(s.zero_word_permille(), 1000);
+        let zero_r8 = vec![0u32; h * r8_stride];
+        let sr = r8_frame_health_band(&zero_r8, r8_stride, w, h, 0..h, 2, 2);
+        assert_eq!(sr.classify(), FrameHealthVerdict::BlankZero);
+        assert_eq!(sr.zero_word_permille(), 1000);
+
+        // 2. Near-zero U/V chroma (U < 16 && V < 16) with non-zero luma -> GreenStall.
+        let mut green_uyvy = vec![0u32; h * uyvy_stride];
+        for y in 0..h {
+            for p in 0..uyvy_pairs {
+                let y0 = ((p * 5 + y * 3) & 0x7F) as u8 + 40;
+                let y1 = y0.saturating_add(10);
+                green_uyvy[y * uyvy_stride + p] = u32::from_le_bytes([4, y0, 8, y1]);
+            }
+        }
+        let sg = uyvy_frame_health_band(&green_uyvy, uyvy_stride, w, h, 0..h, 1, 1);
+        assert_eq!(sg.classify(), FrameHealthVerdict::GreenStall);
+        assert_eq!(sg.green_uv_permille(), 1000);
+        assert_eq!(sg.zero_word_count, 0);
+
+        // 3. 0x5A sentinel & flat gray -> FlatConstant (both UYVY and R8).
+        let sentinel_uyvy = vec![0x5A5A_5A5Au32; h * uyvy_stride];
+        assert_eq!(
+            uyvy_frame_health_band(&sentinel_uyvy, uyvy_stride, w, h, 0..h, 2, 2).classify(),
+            FrameHealthVerdict::FlatConstant
+        );
+        let sentinel_r8 = vec![0x5A5A_5A5Au32; h * r8_stride];
+        assert_eq!(
+            r8_frame_health_band(&sentinel_r8, r8_stride, w, h, 0..h, 2, 2).classify(),
+            FrameHealthVerdict::FlatConstant
+        );
+        let flat_gray_uyvy = vec![u32::from_le_bytes([128, 120, 128, 121]); h * uyvy_stride];
+        assert_eq!(
+            uyvy_frame_health_band(&flat_gray_uyvy, uyvy_stride, w, h, 0..h, 1, 1).classify(),
+            FrameHealthVerdict::FlatConstant
+        );
+
+        // 4. Synthetic vertical color bars (high horizontal contrast, zero vertical delta) -> VerticalBarsStatic.
+        let mut bars_uyvy = vec![0u32; h * uyvy_stride];
+        let mut bars_r8 = vec![0u32; h * r8_stride];
+        let bar_luma = [235u8, 210, 170, 145, 106, 81, 41, 16];
+        for y in 0..h {
+            for p in 0..uyvy_pairs {
+                let b = bar_luma[(p * 8) / uyvy_pairs];
+                bars_uyvy[y * uyvy_stride + p] = u32::from_le_bytes([128, b, 128, b]);
+            }
+            for wi in 0..r8_words {
+                let b = bar_luma[(wi * 8) / r8_words];
+                bars_r8[y * r8_stride + wi] = u32::from_le_bytes([b, b, b, b]);
+            }
+        }
+        let sb_u = uyvy_frame_health_band(&bars_uyvy, uyvy_stride, w, h, 0..h, 2, 1);
+        assert_eq!(sb_u.classify(), FrameHealthVerdict::VerticalBarsStatic);
+        assert_eq!(sb_u.vertical_diff_sum, 0);
+        assert!(sb_u.luma_span() >= 200);
+        let sb_r = r8_frame_health_band(&bars_r8, r8_stride, w, h, 0..h, 2, 1);
+        assert_eq!(sb_r.classify(), FrameHealthVerdict::VerticalBarsStatic);
+        assert_eq!(sb_r.vertical_diff_sum, 0);
+
+        // 5. Realistic textured scene -> Healthy + exact 3-way odd band split parity!
+        let mut real_uyvy = vec![0xDEADBEEFu32; h * uyvy_stride];
+        let mut real_r8 = vec![0xDEADBEEFu32; h * r8_stride];
+        for y in 0..h {
+            for p in 0..uyvy_pairs {
+                let x0 = p * 2;
+                let y0 = ((x0 * 140 / w) + (y * 90 / h) + 12 + (((x0 ^ y) & 7) * 2)) as u8;
+                let y1 =
+                    (((x0 + 1) * 140 / w) + (y * 90 / h) + 12 + ((((x0 + 1) ^ y) & 7) * 2)) as u8;
+                let u = (96 + (x0 * 64 / w)) as u8;
+                let v = (96 + (y * 64 / h)) as u8;
+                real_uyvy[y * uyvy_stride + p] = u32::from_le_bytes([u, y0, v, y1]);
+            }
+            for wi in 0..r8_words {
+                let mut px = [0u8; 4];
+                for (k, slot) in px.iter_mut().enumerate() {
+                    let x = wi * 4 + k;
+                    *slot = ((x * 140 / w) + (y * 90 / h) + 12 + (((x ^ y) & 7) * 2)) as u8;
+                }
+                real_r8[y * r8_stride + wi] = u32::from_le_bytes(px);
+            }
+        }
+        for &(rstep, cstep) in &[(1usize, 1usize), (2, 2), (3, 2), (4, 3)] {
+            let full_u = uyvy_frame_health_band(&real_uyvy, uyvy_stride, w, h, 0..h, rstep, cstep);
+            assert_eq!(full_u.classify(), FrameHealthVerdict::Healthy);
+            let mut split_u =
+                uyvy_frame_health_band(&real_uyvy, uyvy_stride, w, h, 0..13, rstep, cstep);
+            split_u.merge(&uyvy_frame_health_band(
+                &real_uyvy,
+                uyvy_stride,
+                w,
+                h,
+                13..31,
+                rstep,
+                cstep,
+            ));
+            split_u.merge(&uyvy_frame_health_band(
+                &real_uyvy,
+                uyvy_stride,
+                w,
+                h,
+                31..h,
+                rstep,
+                cstep,
+            ));
+            assert_eq!(
+                split_u, full_u,
+                "uyvy health 3-way split step=({rstep},{cstep})"
+            );
+
+            let full_r = r8_frame_health_band(&real_r8, r8_stride, w, h, 0..h, rstep, cstep);
+            assert_eq!(full_r.classify(), FrameHealthVerdict::Healthy);
+            let mut split_r = r8_frame_health_band(&real_r8, r8_stride, w, h, 0..13, rstep, cstep);
+            split_r.merge(&r8_frame_health_band(
+                &real_r8,
+                r8_stride,
+                w,
+                h,
+                13..31,
+                rstep,
+                cstep,
+            ));
+            split_r.merge(&r8_frame_health_band(
+                &real_r8,
+                r8_stride,
+                w,
+                h,
+                31..h,
+                rstep,
+                cstep,
+            ));
+            assert_eq!(
+                split_r, full_r,
+                "r8 health 3-way split step=({rstep},{cstep})"
+            );
+        }
+
+        // 6. Empty / invalid inputs return empty -> BlankZero without panicking.
+        assert_eq!(
+            uyvy_frame_health_band(&[], 0, 64, 48, 0..48, 2, 2).classify(),
+            FrameHealthVerdict::BlankZero
+        );
+        assert_eq!(
+            r8_frame_health_band(&[], 0, 64, 48, 0..48, 2, 2).classify(),
+            FrameHealthVerdict::BlankZero
+        );
     }
 }
