@@ -7398,6 +7398,285 @@ pub fn r8_box_blur_3x3_band(
     }
 }
 
+#[inline(always)]
+fn sharpen3x3_lane(c: u32, sum: u32, amt: i32) -> u32 {
+    // Exact (sum + 4) / 9 == ((sum + 4) * 3641) >> 15 for all sum in 0..=2295.
+    let blur = ((sum + 4) * 3641) >> 15;
+    let v = c as i32 + (((c as i32 - blur as i32) * amt) >> 4);
+    v.clamp(0, 255) as u32
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn pack_sharpen3x3_word(
+    center_word: u32,
+    prev: u32,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    next: u32,
+    amt: i32,
+) -> u32 {
+    let y0 = sharpen3x3_lane(center_word & 0xFF, prev + v0 + v1, amt);
+    let y1 = sharpen3x3_lane((center_word >> 8) & 0xFF, v0 + v1 + v2, amt);
+    let y2 = sharpen3x3_lane((center_word >> 16) & 0xFF, v1 + v2 + v3, amt);
+    let y3 = sharpen3x3_lane(center_word >> 24, v2 + v3 + next, amt);
+    y0 | (y1 << 8) | (y2 << 16) | (y3 << 24)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 3×3 unsharp-mask sharpen filter over
+/// packed `R8` grayscale (`4` pixels per `u32` load & store) with clamped borders and exact N-core
+/// band split parity.
+///
+/// Reuses the sliding 4-column SWAR 3×3 vertical-sum accumulator (`3` aligned `u32` loads -> `1`
+/// aligned `u32` store per 4 pixels, zero redundant source loads) and computes for each pixel:
+/// `clamp(c + (((c - blur3x3) * amount_q4) >> 4), 0, 255)`, where `blur3x3 = ((sum + 4) * 3641) >> 15`
+/// equals `(sum + 4) / 9` bit-for-bit across `0..=2295` and `amount_q4` is a Q4 sharpening gain
+/// (`16` = `1.0x`). Fast-paths `amount_q4 == 0` into a direct aligned-`u32` row copy.
+///
+/// Writes rows `dst_y_range` into `dst_band_u32` starting at band-local row `0`. Requires
+/// `width_px` a non-zero multiple of `4`, `height >= 1`, and sufficient slice lengths; returns
+/// without writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_sharpen_3x3_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    amount_q4: u8,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > height
+    {
+        return;
+    }
+    let row_words = width_px / 4;
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let last_src_row = dst_y_range.end.min(height - 1);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    if amount_q4 == 0 {
+        for dy in dst_y_range {
+            let s_off = dy * src_stride_u32;
+            let d_off = (dy - y_start) * dst_stride_u32;
+            let srow = &src_u32[s_off..s_off + row_words];
+            let drow = &mut dst_band_u32[d_off..d_off + row_words];
+            for (d, &s) in drow.iter_mut().zip(srow.iter()) {
+                *d = s;
+            }
+        }
+        return;
+    }
+
+    let max_y = height - 1;
+    let amt = amount_q4 as i32;
+
+    for dy in dst_y_range {
+        let yt = dy.saturating_sub(1);
+        let yb = (dy + 1).min(max_y);
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + row_words];
+        let rm = &src_u32[dy * src_stride_u32..dy * src_stride_u32 + row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_band_u32[d_off..d_off + row_words];
+
+        let mut m_cur = rm[0];
+        let (mut v0, mut v1, mut v2, mut v3) = vcol4_sum_u32(rt[0], m_cur, rb[0]);
+        let mut prev_col = v0;
+
+        let mut wx = 0usize;
+        while wx + 1 < row_words {
+            let m_next = rm[wx + 1];
+            let (n0, n1, n2, n3) = vcol4_sum_u32(rt[wx + 1], m_next, rb[wx + 1]);
+            drow[wx] = pack_sharpen3x3_word(m_cur, prev_col, v0, v1, v2, v3, n0, amt);
+            m_cur = m_next;
+            prev_col = v3;
+            v0 = n0;
+            v1 = n1;
+            v2 = n2;
+            v3 = n3;
+            wx += 1;
+        }
+        drow[row_words - 1] = pack_sharpen3x3_word(m_cur, prev_col, v0, v1, v2, v3, v3, amt);
+    }
+}
+
+#[inline(always)]
+const fn vcol5_sum_u32(r0: u32, r1: u32, r2: u32, r3: u32, r4: u32) -> (u32, u32, u32, u32) {
+    const MASK: u32 = 0x00FF_00FF;
+    let ve = (r0 & MASK) + (r1 & MASK) + (r2 & MASK) + (r3 & MASK) + (r4 & MASK);
+    let vo = ((r0 >> 8) & MASK)
+        + ((r1 >> 8) & MASK)
+        + ((r2 >> 8) & MASK)
+        + ((r3 >> 8) & MASK)
+        + ((r4 >> 8) & MASK);
+    (ve & 0xFFFF, vo & 0xFFFF, ve >> 16, vo >> 16)
+}
+
+#[inline(always)]
+const fn thresh5x5_lane(c: u32, sum: u32, offset_i32: i32) -> u32 {
+    // Exact (sum + 12) / 25 == ((sum + 12) * 5243) >> 17 for all sum in 0..=6375.
+    // (Note: 16-bit reciprocal * 2622 >> 16 drifts by +1 starting at sum = 4699.)
+    let mean = ((sum + 12) * 5243) >> 17;
+    if (c as i32) + offset_i32 > (mean as i32) {
+        0xFF
+    } else {
+        0x00
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+const fn pack_thresh5x5_word(
+    center_word: u32,
+    p2: u32,
+    p1: u32,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    n0: u32,
+    n1: u32,
+    offset_i32: i32,
+    inv_mask: u32,
+) -> u32 {
+    let mid012 = v0 + v1 + v2;
+    let mid123 = v1 + v2 + v3;
+    let b0 = thresh5x5_lane(center_word & 0xFF, p2 + p1 + mid012, offset_i32);
+    let b1 = thresh5x5_lane((center_word >> 8) & 0xFF, p1 + mid012 + v3, offset_i32);
+    let b2 = thresh5x5_lane((center_word >> 16) & 0xFF, mid012 + v3 + n0, offset_i32);
+    let b3 = thresh5x5_lane(center_word >> 24, mid123 + n0 + n1, offset_i32);
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) ^ inv_mask
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 5×5 local-mean adaptive binarizer
+/// over packed `R8` grayscale (`4` pixels per `u32` load & store) with clamped borders and exact
+/// N-core band split parity.
+///
+/// Uses a sliding 4-column SWAR 5-row vertical-sum accumulator (`5` aligned `u32` loads -> `1`
+/// aligned `u32` store per 4 pixels, zero scratch buffers) and exact division-free reciprocal
+/// multiply `((sum + 12) * 5243) >> 17 == (sum + 12) / 25` over the entire `0..=6375` range.
+///
+/// Output pixel is:
+/// - `invert == false`: `0xFF` iff `src(x, y) > local_mean(x, y) - offset`, else `0x00`.
+/// - `invert == true`:  `0xFF` iff `src(x, y) <= local_mean(x, y) - offset`, else `0x00`.
+///
+/// Writes rows `dst_y_range` into `dst_band_u32` starting at band-local row `0`. Requires
+/// `width_px` a non-zero multiple of `4`, `height >= 1`, and sufficient slice lengths; returns
+/// without writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_adaptive_thresh_5x5_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    offset: i16,
+    invert: bool,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > height
+    {
+        return;
+    }
+    let row_words = width_px / 4;
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let max_y = height - 1;
+    let last_src_row = (dst_y_range.end + 1).min(max_y);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let y_start = dst_y_range.start;
+    let offset_i32 = offset as i32;
+    let inv_mask = if invert { 0xFFFF_FFFFu32 } else { 0u32 };
+
+    for dy in dst_y_range {
+        let y0 = dy.saturating_sub(2);
+        let y1 = dy.saturating_sub(1);
+        let y3 = (dy + 1).min(max_y);
+        let y4 = (dy + 2).min(max_y);
+        let r0 = &src_u32[y0 * src_stride_u32..y0 * src_stride_u32 + row_words];
+        let r1 = &src_u32[y1 * src_stride_u32..y1 * src_stride_u32 + row_words];
+        let r2 = &src_u32[dy * src_stride_u32..dy * src_stride_u32 + row_words];
+        let r3 = &src_u32[y3 * src_stride_u32..y3 * src_stride_u32 + row_words];
+        let r4 = &src_u32[y4 * src_stride_u32..y4 * src_stride_u32 + row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_band_u32[d_off..d_off + row_words];
+
+        let mut m_cur = r2[0];
+        let (mut v0, mut v1, mut v2, mut v3) = vcol5_sum_u32(r0[0], r1[0], m_cur, r3[0], r4[0]);
+        let mut p2 = v0;
+        let mut p1 = v0;
+
+        let mut wx = 0usize;
+        while wx + 1 < row_words {
+            let m_next = r2[wx + 1];
+            let (n0, n1, n2, n3) =
+                vcol5_sum_u32(r0[wx + 1], r1[wx + 1], m_next, r3[wx + 1], r4[wx + 1]);
+            drow[wx] =
+                pack_thresh5x5_word(m_cur, p2, p1, v0, v1, v2, v3, n0, n1, offset_i32, inv_mask);
+            m_cur = m_next;
+            p2 = v2;
+            p1 = v3;
+            v0 = n0;
+            v1 = n1;
+            v2 = n2;
+            v3 = n3;
+            wx += 1;
+        }
+        drow[row_words - 1] =
+            pack_thresh5x5_word(m_cur, p2, p1, v0, v1, v2, v3, v3, v3, offset_i32, inv_mask);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11400,5 +11679,309 @@ mod tests {
         let want_big = ((12_345_678_901u128 * 100 + 500_000) / 1_000_000) as u32;
         assert_eq!(big.mean_sharpness_x100(), want_big);
         assert_eq!(FocusSharpnessStats::empty().mean_sharpness_x100(), 0);
+    }
+
+    #[test]
+    fn r8_sharpen_3x3_and_adaptive_thresh_5x5_match_oracle_and_splits() {
+        // 1. Exhaustive exactness proof for / 25 reciprocal multiply over all 5x5 sums 0..=6375.
+        for sum in 0u32..=6375 {
+            assert_eq!((sum * 5243) >> 17, sum / 25, "trunc /25 at sum={sum}");
+            assert_eq!(
+                ((sum + 12) * 5243) >> 17,
+                (sum + 12) / 25,
+                "round /25 at sum={sum}"
+            );
+        }
+        // Document why 17-bit reciprocal (* 5243 >> 17) is needed instead of * 2622 >> 16:
+        assert_ne!((4699u32 * 2622) >> 16, 4699 / 25);
+
+        // 2. r8_sharpen_3x3_band: oracle parity across sizes, padded strides, gains, tight dst, splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (4usize, 1usize, 0usize, 0usize),
+            (4, 2, 1, 2),
+            (8, 3, 2, 1),
+            (12, 7, 1, 3),
+            (28, 17, 3, 2),
+            (40, 21, 0, 2),
+        ] {
+            let rw = w / 4;
+            let s_stride = rw + s_pad;
+            let d_stride = rw + d_pad;
+            let mut src_u32 = vec![0xDEAD_BEEFu32; h * s_stride];
+            let mut src_b = vec![0u8; h * w];
+            for y in 0..h {
+                for x in 0..w {
+                    src_b[y * w + x] =
+                        ((x * 29 + y * 43 + ((x ^ y) * 11) + ((x / 3 + y / 2) & 1) * 90) & 0xFF)
+                            as u8;
+                }
+                for wx in 0..rw {
+                    let b = &src_b[y * w + wx * 4..y * w + wx * 4 + 4];
+                    src_u32[y * s_stride + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            for &amt in &[0u8, 1, 8, 16, 32, 64, 255] {
+                let mut want = vec![0x5555_5555u32; h * d_stride];
+                for y in 0..h {
+                    for wx in 0..rw {
+                        let mut out = [0u8; 4];
+                        for (k, slot) in out.iter_mut().enumerate() {
+                            let x = wx * 4 + k;
+                            let c = src_b[y * w + x] as i32;
+                            let mut sum = 0u32;
+                            for dy in -1i32..=1 {
+                                let sy = (y as i32 + dy).clamp(0, (h - 1) as i32) as usize;
+                                for dx in -1i32..=1 {
+                                    let sx = (x as i32 + dx).clamp(0, (w - 1) as i32) as usize;
+                                    sum += src_b[sy * w + sx] as u32;
+                                }
+                            }
+                            let blur = ((sum + 4) / 9) as i32;
+                            let v = c + (((c - blur) * amt as i32) >> 4);
+                            *slot = v.clamp(0, 255) as u8;
+                        }
+                        want[y * d_stride + wx] = u32::from_le_bytes(out);
+                    }
+                }
+
+                let mut got = vec![0x5555_5555u32; h * d_stride];
+                r8_sharpen_3x3_band(&src_u32, s_stride, w, h, amt, &mut got, d_stride, 0..h);
+                assert_eq!(got, want, "r8_sharpen_3x3 {w}x{h} amt={amt}");
+
+                // Tight last-row destination buffer.
+                let tight_len = (h - 1) * d_stride + rw;
+                let mut tight = vec![0x5555_5555u32; tight_len];
+                r8_sharpen_3x3_band(&src_u32, s_stride, w, h, amt, &mut tight, d_stride, 0..h);
+                assert_eq!(tight, want[..tight_len], "tight sharpen {w}x{h} amt={amt}");
+
+                if h >= 3 {
+                    let s1 = (h / 3).max(1);
+                    let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                    let mut sp = vec![0x5555_5555u32; h * d_stride];
+                    let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                    let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                    r8_sharpen_3x3_band(&src_u32, s_stride, w, h, amt, b0, d_stride, 0..s1);
+                    r8_sharpen_3x3_band(&src_u32, s_stride, w, h, amt, b1, d_stride, s1..s2);
+                    if s2 < h {
+                        r8_sharpen_3x3_band(&src_u32, s_stride, w, h, amt, b2, d_stride, s2..h);
+                    }
+                    assert_eq!(sp, want, "sharpen 3-way split {w}x{h} amt={amt}");
+                }
+            }
+        }
+
+        // 3. Sharpening a blurred checkerboard strictly raises measured focus sharpness.
+        let (bw, bh) = (32usize, 32usize);
+        let bstride = bw / 4;
+        let mut checker = vec![0u32; bh * bstride];
+        for y in 0..bh {
+            for wx in 0..bstride {
+                let mut p = [0u8; 4];
+                for (k, slot) in p.iter_mut().enumerate() {
+                    let x = wx * 4 + k;
+                    *slot = if ((x / 4 + y / 4) & 1) == 0 { 40 } else { 215 };
+                }
+                checker[y * bstride + wx] = u32::from_le_bytes(p);
+            }
+        }
+        let mut blurred = vec![0u32; bh * bstride];
+        let mut sharpened = vec![0u32; bh * bstride];
+        r8_box_blur_3x3_band(&checker, bstride, bw, bh, &mut blurred, bstride, 0..bh);
+        r8_sharpen_3x3_band(
+            &blurred,
+            bstride,
+            bw,
+            bh,
+            24,
+            &mut sharpened,
+            bstride,
+            0..bh,
+        );
+        let s_blur = r8_focus_sharpness_band(&blurred, bstride, bw, bh, 4, 4, 24, 24, 0..bh, 1)
+            .mean_sharpness_x100();
+        let s_sharp = r8_focus_sharpness_band(&sharpened, bstride, bw, bh, 4, 4, 24, 24, 0..bh, 1)
+            .mean_sharpness_x100();
+        assert!(
+            s_sharp > s_blur,
+            "sharpen should raise focus sharpness: sharp={s_sharp} blur={s_blur}"
+        );
+
+        // 4. r8_adaptive_thresh_5x5_band: oracle parity across sizes, borders, offsets, invert, splits.
+        for &(w, h, s_pad, d_pad) in &[
+            (4usize, 1usize, 0usize, 0usize),
+            (4, 2, 1, 1),
+            (4, 5, 0, 2),
+            (8, 3, 2, 1),
+            (12, 9, 1, 3),
+            (28, 17, 3, 2),
+            (40, 21, 0, 2),
+        ] {
+            let rw = w / 4;
+            let s_stride = rw + s_pad;
+            let d_stride = rw + d_pad;
+            let mut src_u32 = vec![0xCAFE_BABEu32; h * s_stride];
+            let mut src_b = vec![0u8; h * w];
+            for y in 0..h {
+                for x in 0..w {
+                    src_b[y * w + x] =
+                        ((x * 19 + y * 31 + ((x * 5 + y * 7) & 31) * 4) & 0xFF) as u8;
+                }
+                for wx in 0..rw {
+                    let b = &src_b[y * w + wx * 4..y * w + wx * 4 + 4];
+                    src_u32[y * s_stride + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+            }
+
+            for &offset in &[i16::MIN, -256i16, -15, 0, 7, 256, i16::MAX] {
+                for invert in [false, true] {
+                    let mut want = vec![0x3333_3333u32; h * d_stride];
+                    for y in 0..h {
+                        for wx in 0..rw {
+                            let mut out = [0u8; 4];
+                            for (k, slot) in out.iter_mut().enumerate() {
+                                let x = wx * 4 + k;
+                                let c = src_b[y * w + x] as i32;
+                                let mut sum = 0u32;
+                                for dy in -2i32..=2 {
+                                    let sy = (y as i32 + dy).clamp(0, (h - 1) as i32) as usize;
+                                    for dx in -2i32..=2 {
+                                        let sx = (x as i32 + dx).clamp(0, (w - 1) as i32) as usize;
+                                        sum += src_b[sy * w + sx] as u32;
+                                    }
+                                }
+                                let mean = ((sum + 12) / 25) as i32;
+                                let pass = c > mean - offset as i32;
+                                *slot = if pass ^ invert { 0xFF } else { 0x00 };
+                            }
+                            want[y * d_stride + wx] = u32::from_le_bytes(out);
+                        }
+                    }
+
+                    let mut got = vec![0x3333_3333u32; h * d_stride];
+                    r8_adaptive_thresh_5x5_band(
+                        &src_u32,
+                        s_stride,
+                        w,
+                        h,
+                        offset,
+                        invert,
+                        &mut got,
+                        d_stride,
+                        0..h,
+                    );
+                    assert_eq!(
+                        got, want,
+                        "r8_adaptive_thresh_5x5 {w}x{h} off={offset} inv={invert}"
+                    );
+
+                    // Tight last-row destination buffer.
+                    let tight_len = (h - 1) * d_stride + rw;
+                    let mut tight = vec![0x3333_3333u32; tight_len];
+                    r8_adaptive_thresh_5x5_band(
+                        &src_u32,
+                        s_stride,
+                        w,
+                        h,
+                        offset,
+                        invert,
+                        &mut tight,
+                        d_stride,
+                        0..h,
+                    );
+                    assert_eq!(
+                        tight,
+                        want[..tight_len],
+                        "tight thresh5x5 {w}x{h} off={offset} inv={invert}"
+                    );
+
+                    if h >= 3 {
+                        let s1 = (h / 3).max(1);
+                        let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+                        let mut sp = vec![0x3333_3333u32; h * d_stride];
+                        let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                        let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                        r8_adaptive_thresh_5x5_band(
+                            &src_u32,
+                            s_stride,
+                            w,
+                            h,
+                            offset,
+                            invert,
+                            b0,
+                            d_stride,
+                            0..s1,
+                        );
+                        r8_adaptive_thresh_5x5_band(
+                            &src_u32,
+                            s_stride,
+                            w,
+                            h,
+                            offset,
+                            invert,
+                            b1,
+                            d_stride,
+                            s1..s2,
+                        );
+                        if s2 < h {
+                            r8_adaptive_thresh_5x5_band(
+                                &src_u32,
+                                s_stride,
+                                w,
+                                h,
+                                offset,
+                                invert,
+                                b2,
+                                d_stride,
+                                s2..h,
+                            );
+                        }
+                        assert_eq!(
+                            sp, want,
+                            "thresh5x5 3-way split {w}x{h} off={offset} inv={invert}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. Shadow-immune dark-stroke detection under strong lighting gradient.
+        let (gw, gh) = (32usize, 16usize);
+        let gstride = gw / 4;
+        let mut grad = vec![0u32; gh * gstride];
+        for y in 0..gh {
+            for wx in 0..gstride {
+                let mut p = [0u8; 4];
+                for (k, slot) in p.iter_mut().enumerate() {
+                    let x = wx * 4 + k;
+                    let bg = 70 + (x * 5) as u8;
+                    // 1-px vertical dark strokes at x = 8 (dim side) and x = 24 (bright side).
+                    *slot = if x == 8 || x == 24 { bg - 45 } else { bg };
+                }
+                grad[y * gstride + wx] = u32::from_le_bytes(p);
+            }
+        }
+        let mut bin = vec![0u32; gh * gstride];
+        r8_adaptive_thresh_5x5_band(&grad, gstride, gw, gh, 12, true, &mut bin, gstride, 0..gh);
+        let mid_row = &bin[8 * gstride..9 * gstride];
+        let px_at = |x: usize| (mid_row[x / 4] >> ((x & 3) * 8)) & 0xFF;
+        assert_eq!(px_at(8), 0xFF);
+        assert_eq!(px_at(24), 0xFF);
+        assert_eq!(px_at(4), 0x00);
+        assert_eq!(px_at(28), 0x00);
+
+        // 6. Invalid inputs leave destination untouched.
+        let sentinel = [0xA5A5_A5A5u32; 8];
+        let mut dst = sentinel;
+        let src_ok = [0u32; 8];
+        r8_sharpen_3x3_band(&src_ok, 1, 0, 2, 16, &mut dst, 1, 0..2);
+        r8_sharpen_3x3_band(&src_ok, 2, 6, 2, 16, &mut dst, 2, 0..2);
+        r8_sharpen_3x3_band(&src_ok, 1, 4, 2, 16, &mut dst, 1, 0..3);
+        r8_sharpen_3x3_band(&src_ok[..1], 1, 4, 2, 16, &mut dst, 1, 0..2);
+        r8_adaptive_thresh_5x5_band(&src_ok, 1, 0, 2, 8, false, &mut dst, 1, 0..2);
+        r8_adaptive_thresh_5x5_band(&src_ok, 2, 6, 2, 8, false, &mut dst, 2, 0..2);
+        r8_adaptive_thresh_5x5_band(&src_ok, 1, 4, 2, 8, false, &mut dst, 1, 0..3);
+        r8_adaptive_thresh_5x5_band(&src_ok[..1], 1, 4, 2, 8, false, &mut dst, 1, 0..2);
+        assert_eq!(dst, sentinel);
     }
 }
