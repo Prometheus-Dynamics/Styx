@@ -8419,6 +8419,434 @@ pub fn bitplane_popcount_band(
     total
 }
 
+#[inline(always)]
+const fn ctz_u32_swar(x: u32) -> u32 {
+    // For non-zero x: !x & (x - 1) has exactly ctz(x) trailing 1-bits.
+    let trailing_ones = !x & x.wrapping_sub(1);
+    sum_u8x4_lanes(popcount_bytes_u32(trailing_ones))
+}
+
+#[inline(always)]
+const fn msb_u32_swar(x: u32) -> u32 {
+    // For non-zero x: smear highest set bit downward, then shift right by 1 -> exactly msb(x) 1-bits.
+    let mut y = x;
+    y |= y >> 1;
+    y |= y >> 2;
+    y |= y >> 4;
+    y |= y >> 8;
+    y |= y >> 16;
+    sum_u8x4_lanes(popcount_bytes_u32(y >> 1))
+}
+
+/// Tight inclusive bounding box (`[x0..=x1, y0..=y1]`) and foreground pixel count produced by
+/// 1-bpp bitplane scanners ([`bitplane_bbox_band`], [`bitplane_xor_diff_stats_band`]).
+///
+/// Empty instances have `active_pixels == 0` (`x0 == u16::MAX`, `y0 == u16::MAX`, `x1 == 0`,
+/// `y1 == 0`). Associative under [`Self::merge`] and [`Self::merged`] across N-core band splits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitplaneBbox {
+    pub x0: u16,
+    pub y0: u16,
+    pub x1: u16,
+    pub y1: u16,
+    pub active_pixels: u32,
+}
+
+impl BitplaneBbox {
+    /// Empty bounding box with zero active pixels.
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            x0: u16::MAX,
+            y0: u16::MAX,
+            x1: 0,
+            y1: 0,
+            active_pixels: 0,
+        }
+    }
+
+    /// Returns `true` when no foreground pixels were found (`active_pixels == 0`).
+    #[inline(always)]
+    pub const fn is_empty(&self) -> bool {
+        self.active_pixels == 0
+    }
+
+    /// Associatively merges `other` into `self` in place.
+    #[inline(always)]
+    pub fn merge(&mut self, other: Self) {
+        if other.active_pixels == 0 {
+            return;
+        }
+        if self.active_pixels == 0 {
+            *self = other;
+            return;
+        }
+        if other.x0 < self.x0 {
+            self.x0 = other.x0;
+        }
+        if other.y0 < self.y0 {
+            self.y0 = other.y0;
+        }
+        if other.x1 > self.x1 {
+            self.x1 = other.x1;
+        }
+        if other.y1 > self.y1 {
+            self.y1 = other.y1;
+        }
+        self.active_pixels = self.active_pixels.saturating_add(other.active_pixels);
+    }
+
+    /// Returns the associative merge of `self` and `other`.
+    #[inline(always)]
+    pub const fn merged(self, other: Self) -> Self {
+        if other.active_pixels == 0 {
+            return self;
+        }
+        if self.active_pixels == 0 {
+            return other;
+        }
+        Self {
+            x0: if other.x0 < self.x0 {
+                other.x0
+            } else {
+                self.x0
+            },
+            y0: if other.y0 < self.y0 {
+                other.y0
+            } else {
+                self.y0
+            },
+            x1: if other.x1 > self.x1 {
+                other.x1
+            } else {
+                self.x1
+            },
+            y1: if other.y1 > self.y1 {
+                other.y1
+            } else {
+                self.y1
+            },
+            active_pixels: self.active_pixels.saturating_add(other.active_pixels),
+        }
+    }
+}
+
+#[inline(always)]
+fn update_bbox_word(
+    wx: usize,
+    w: u32,
+    left_wx: &mut usize,
+    left_or: &mut u32,
+    right_wx: &mut usize,
+    right_or: &mut u32,
+) {
+    if wx <= *left_wx {
+        if wx < *left_wx {
+            *left_wx = wx;
+            *left_or = w;
+        } else {
+            *left_or |= w;
+        }
+    }
+    if wx >= *right_wx {
+        if wx > *right_wx {
+            *right_wx = wx;
+            *right_or = w;
+        } else {
+            *right_or |= w;
+        }
+    }
+}
+
+#[inline(always)]
+fn finalize_bitplane_bbox(
+    active_pixels: u32,
+    left_wx: usize,
+    left_or: u32,
+    right_wx: usize,
+    right_or: u32,
+    top_y: usize,
+    bot_y: usize,
+) -> BitplaneBbox {
+    if active_pixels == 0 {
+        return BitplaneBbox::empty();
+    }
+    let x0 = left_wx * 32 + ctz_u32_swar(left_or) as usize;
+    let x1 = right_wx * 32 + msb_u32_swar(right_or) as usize;
+    let max_u16 = u16::MAX as usize;
+    BitplaneBbox {
+        x0: if x0 > max_u16 { u16::MAX } else { x0 as u16 },
+        y0: if top_y > max_u16 {
+            u16::MAX
+        } else {
+            top_y as u16
+        },
+        x1: if x1 > max_u16 { u16::MAX } else { x1 as u16 },
+        y1: if bot_y > max_u16 {
+            u16::MAX
+        } else {
+            bot_y as u16
+        },
+        active_pixels,
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 32-pixels-per-word 1-bpp LSB-first
+/// bitplane tight active bounding box and foreground pixel counter over rows `y_range`, with exact
+/// associative N-core band split parity.
+///
+/// Tracks extreme active word columns (`left_wx`, `right_wx`) and bitwise-ORs their words across
+/// the band so bit-position extraction (`ctz`/`msb`) executes only once at band completion using
+/// helper-free SWAR (zero `__ctzsi2`, `__clzsi2`, or `__popcountsi2` calls on RV32IMC). Masks
+/// unused upper tail bits on partial trailing words cleanly.
+///
+/// Returns [`BitplaneBbox::empty`] when no bits are set or on invalid inputs.
+pub fn bitplane_bbox_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+) -> BitplaneBbox {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return BitplaneBbox::empty();
+    }
+    let row_words = width_px.div_ceil(32);
+    if src_stride_u32 < row_words {
+        return BitplaneBbox::empty();
+    }
+    let last_src_row = y_range.end - 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return BitplaneBbox::empty();
+    };
+    if src_u32.len() < req_src {
+        return BitplaneBbox::empty();
+    }
+
+    let full_words = row_words - 1;
+    let last_bit = (width_px - 1) & 31;
+    let tail_mask = u32::MAX >> (31 - last_bit);
+
+    let mut active_pixels = 0u32;
+    let mut left_wx = usize::MAX;
+    let mut left_or = 0u32;
+    let mut right_wx = 0usize;
+    let mut right_or = 0u32;
+    let mut top_y = usize::MAX;
+    let mut bot_y = 0usize;
+
+    for dy in y_range {
+        let s_off = dy * src_stride_u32;
+        let srow = &src_u32[s_off..s_off + row_words];
+        let mut row_active = false;
+        let mut i = 0usize;
+
+        while i + 31 <= full_words {
+            let mut chunk_acc = 0u32;
+            for (k, &w) in srow[i..i + 31].iter().enumerate() {
+                if w != 0 {
+                    row_active = true;
+                    update_bbox_word(
+                        i + k,
+                        w,
+                        &mut left_wx,
+                        &mut left_or,
+                        &mut right_wx,
+                        &mut right_or,
+                    );
+                    chunk_acc += popcount_bytes_u32(w);
+                }
+            }
+            active_pixels += sum_u8x4_lanes(chunk_acc);
+            i += 31;
+        }
+
+        let mut acc = 0u32;
+        for (k, &w) in srow[i..full_words].iter().enumerate() {
+            if w != 0 {
+                row_active = true;
+                update_bbox_word(
+                    i + k,
+                    w,
+                    &mut left_wx,
+                    &mut left_or,
+                    &mut right_wx,
+                    &mut right_or,
+                );
+                acc += popcount_bytes_u32(w);
+            }
+        }
+        let tail = srow[full_words] & tail_mask;
+        if tail != 0 {
+            row_active = true;
+            update_bbox_word(
+                full_words,
+                tail,
+                &mut left_wx,
+                &mut left_or,
+                &mut right_wx,
+                &mut right_or,
+            );
+            acc += popcount_bytes_u32(tail);
+        }
+        active_pixels += sum_u8x4_lanes(acc);
+
+        if row_active {
+            if top_y == usize::MAX {
+                top_y = dy;
+            }
+            bot_y = dy;
+        }
+    }
+
+    finalize_bitplane_bbox(
+        active_pixels,
+        left_wx,
+        left_or,
+        right_wx,
+        right_or,
+        top_y,
+        bot_y,
+    )
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) single-pass 32-pixels-per-word 1-bpp
+/// bitplane XOR motion diff (`prev ^ curr`) returning exact changed pixel count and tight motion
+/// bounding box `[x0..=x1, y0..=y1]` over rows `y_range`, with exact associative N-core split
+/// parity.
+///
+/// Computes `prev_u32 ^ curr_u32` on the fly with zero intermediate diff buffer, helper-free SWAR
+/// popcount and bit-position extraction (zero `__ctzsi2`, `__clzsi2`, or `__popcountsi2` calls on
+/// RV32IMC), and clean masking of unused upper tail bits on non-multiple-of-32 widths.
+///
+/// Returns [`BitplaneBbox::empty`] when both frames match across `y_range` or on invalid inputs.
+pub fn bitplane_xor_diff_stats_band(
+    prev_u32: &[u32],
+    curr_u32: &[u32],
+    stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    y_range: Range<usize>,
+) -> BitplaneBbox {
+    if width_px == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
+        return BitplaneBbox::empty();
+    }
+    let row_words = width_px.div_ceil(32);
+    if stride_u32 < row_words {
+        return BitplaneBbox::empty();
+    }
+    let last_src_row = y_range.end - 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return BitplaneBbox::empty();
+    };
+    if prev_u32.len() < req_src || curr_u32.len() < req_src {
+        return BitplaneBbox::empty();
+    }
+
+    let full_words = row_words - 1;
+    let last_bit = (width_px - 1) & 31;
+    let tail_mask = u32::MAX >> (31 - last_bit);
+
+    let mut active_pixels = 0u32;
+    let mut left_wx = usize::MAX;
+    let mut left_or = 0u32;
+    let mut right_wx = 0usize;
+    let mut right_or = 0u32;
+    let mut top_y = usize::MAX;
+    let mut bot_y = 0usize;
+
+    for dy in y_range {
+        let s_off = dy * stride_u32;
+        let prow = &prev_u32[s_off..s_off + row_words];
+        let crow = &curr_u32[s_off..s_off + row_words];
+        let mut row_active = false;
+        let mut i = 0usize;
+
+        while i + 31 <= full_words {
+            let mut chunk_acc = 0u32;
+            for (k, (&pw, &cw)) in prow[i..i + 31]
+                .iter()
+                .zip(crow[i..i + 31].iter())
+                .enumerate()
+            {
+                let w = pw ^ cw;
+                if w != 0 {
+                    row_active = true;
+                    update_bbox_word(
+                        i + k,
+                        w,
+                        &mut left_wx,
+                        &mut left_or,
+                        &mut right_wx,
+                        &mut right_or,
+                    );
+                    chunk_acc += popcount_bytes_u32(w);
+                }
+            }
+            active_pixels += sum_u8x4_lanes(chunk_acc);
+            i += 31;
+        }
+
+        let mut acc = 0u32;
+        for (k, (&pw, &cw)) in prow[i..full_words]
+            .iter()
+            .zip(crow[i..full_words].iter())
+            .enumerate()
+        {
+            let w = pw ^ cw;
+            if w != 0 {
+                row_active = true;
+                update_bbox_word(
+                    i + k,
+                    w,
+                    &mut left_wx,
+                    &mut left_or,
+                    &mut right_wx,
+                    &mut right_or,
+                );
+                acc += popcount_bytes_u32(w);
+            }
+        }
+        let tail = (prow[full_words] ^ crow[full_words]) & tail_mask;
+        if tail != 0 {
+            row_active = true;
+            update_bbox_word(
+                full_words,
+                tail,
+                &mut left_wx,
+                &mut left_or,
+                &mut right_wx,
+                &mut right_or,
+            );
+            acc += popcount_bytes_u32(tail);
+        }
+        active_pixels += sum_u8x4_lanes(acc);
+
+        if row_active {
+            if top_y == usize::MAX {
+                top_y = dy;
+            }
+            bot_y = dy;
+        }
+    }
+
+    finalize_bitplane_bbox(
+        active_pixels,
+        left_wx,
+        left_or,
+        right_wx,
+        right_or,
+        top_y,
+        bot_y,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13477,5 +13905,229 @@ mod tests {
         assert_eq!(bitplane_popcount_band(&src_ok, 1, 32, 2, 0..3), 0);
         assert_eq!(bitplane_popcount_band(&src_ok, 0, 32, 2, 0..2), 0);
         assert_eq!(bitplane_popcount_band(&src_ok[..1], 1, 32, 2, 0..2), 0);
+    }
+
+    #[test]
+    fn bitplane_bbox_and_xor_diff_stats_match_oracles_dirty_tails_and_splits() {
+        // 1. Exhaustive verification of ctz_u32_swar & msb_u32_swar across all (lo, hi) bit pairs.
+        for lo in 0u32..32 {
+            for hi in lo..32 {
+                let w = (1u32 << lo) | (1u32 << hi);
+                assert_eq!(ctz_u32_swar(w), lo, "ctz {lo}..{hi}");
+                assert_eq!(msb_u32_swar(w), hi, "msb {lo}..{hi}");
+                // Also with all bits filled between lo and hi.
+                let span = (u32::MAX >> (31 - (hi - lo))) << lo;
+                assert_eq!(ctz_u32_swar(span), lo, "ctz span {lo}..{hi}");
+                assert_eq!(msb_u32_swar(span), hi, "msb span {lo}..{hi}");
+            }
+        }
+
+        // 2. BitplaneBbox empty/merge/merged algebra.
+        let e = BitplaneBbox::empty();
+        assert!(e.is_empty());
+        let a = BitplaneBbox {
+            x0: 10,
+            y0: 20,
+            x1: 30,
+            y1: 40,
+            active_pixels: 50,
+        };
+        let b = BitplaneBbox {
+            x0: 5,
+            y0: 25,
+            x1: 45,
+            y1: 35,
+            active_pixels: 70,
+        };
+        assert!(!a.is_empty());
+        assert_eq!(e.merged(a), a);
+        assert_eq!(a.merged(e), a);
+        assert_eq!(e.merged(e), e);
+        let mut m = a;
+        m.merge(b);
+        assert_eq!(
+            m,
+            BitplaneBbox {
+                x0: 5,
+                y0: 20,
+                x1: 45,
+                y1: 40,
+                active_pixels: 120,
+            }
+        );
+        assert_eq!(a.merged(b), b.merged(a));
+
+        // 3. Oracle helper over arbitrary bitplane widths (respecting tail_mask).
+        let scalar_bbox = |bp: &[u32], stride: usize, w: usize, h: usize| -> BitplaneBbox {
+            let mut out = BitplaneBbox::empty();
+            for y in 0..h {
+                for x in 0..w {
+                    if ((bp[y * stride + x / 32] >> (x & 31)) & 1) != 0 {
+                        out.merge(BitplaneBbox {
+                            x0: x as u16,
+                            y0: y as u16,
+                            x1: x as u16,
+                            y1: y as u16,
+                            active_pixels: 1,
+                        });
+                    }
+                }
+            }
+            out
+        };
+
+        // 4. Test across arbitrary widths (1..1057 including multi-31-word chunks), dirty upper
+        //    tail bits, sparse/diagonal/empty/random scenes, and 3-way uneven band splits.
+        for &(w, h, s_pad) in &[
+            (1usize, 1usize, 0usize),
+            (3, 4, 1),
+            (4, 3, 0),
+            (31, 6, 2),
+            (32, 7, 1),
+            (33, 8, 2),
+            (64, 9, 1),
+            (100, 12, 2),
+            (1057, 6, 2),
+        ] {
+            let rw = w.div_ceil(32);
+            let stride = rw + s_pad;
+            let last_bit = (w - 1) & 31;
+            let tail_mask = u32::MAX >> (31 - last_bit);
+
+            // 4a. Empty valid bits with all-ones dirty upper tail & stride padding -> empty!
+            let mut prev_empty = vec![0xFFFF_FFFFu32; h * stride];
+            let mut curr_empty = vec![0xAAAA_AAAAu32; h * stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    prev_empty[y * stride + wx] = if wx + 1 == rw { !tail_mask } else { 0 };
+                    curr_empty[y * stride + wx] = if wx + 1 == rw {
+                        0xAAAA_AAAAu32 & !tail_mask
+                    } else {
+                        0
+                    };
+                }
+            }
+            assert_eq!(
+                bitplane_bbox_band(&prev_empty, stride, w, h, 0..h),
+                BitplaneBbox::empty(),
+                "dirty-empty bbox {w}x{h}"
+            );
+            assert_eq!(
+                bitplane_xor_diff_stats_band(&prev_empty, &curr_empty, stride, w, h, 0..h),
+                BitplaneBbox::empty(),
+                "dirty-identical xor {w}x{h}"
+            );
+
+            // 4b. Sparse ROI / diagonal points where left_wx moves left and right_wx moves right
+            //     across later rows, plus dirty upper tails.
+            let mut prev = vec![0xFFFF_FFFFu32; h * stride];
+            let mut curr = vec![0xFFFF_FFFFu32; h * stride];
+            let mut diff_ref = vec![0u32; h * stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    let base = ((y * 97 + wx * 41) as u32).wrapping_mul(0x9E37_79B9);
+                    let p_word = if wx + 1 == rw {
+                        base | !tail_mask
+                    } else {
+                        base
+                    };
+                    prev[y * stride + wx] = p_word;
+                    curr[y * stride + wx] = if wx + 1 == rw {
+                        (base & tail_mask) | (0x5555_5555u32 & !tail_mask)
+                    } else {
+                        base
+                    };
+                }
+            }
+            // Inject sparse motion pixels across distinct rows & columns (including wx=0 & tail).
+            let pts = [
+                (w / 2, h / 2),
+                ((w * 3) / 4, (h.saturating_sub(1)).min(1)),
+                (w.saturating_sub(1), h.saturating_sub(1)),
+                (if w > 1 { 1 } else { 0 }, h.saturating_sub(1)),
+            ];
+            for &(px, py) in &pts {
+                curr[py * stride + px / 32] ^= 1u32 << (px & 31);
+            }
+            for y in 0..h {
+                for wx in 0..rw {
+                    let xw = prev[y * stride + wx] ^ curr[y * stride + wx];
+                    diff_ref[y * stride + wx] = if wx + 1 == rw { xw & tail_mask } else { xw };
+                }
+            }
+
+            let want_bbox = scalar_bbox(&prev, stride, w, h);
+            let got_bbox = bitplane_bbox_band(&prev, stride, w, h, 0..h);
+            assert_eq!(got_bbox, want_bbox, "bbox {w}x{h}");
+
+            let want_diff = scalar_bbox(&diff_ref, stride, w, h);
+            let got_diff = bitplane_xor_diff_stats_band(&prev, &curr, stride, w, h, 0..h);
+            assert_eq!(got_diff, want_diff, "xor diff {w}x{h}");
+            assert_eq!(
+                got_diff.active_pixels,
+                bitplane_popcount_band(&diff_ref, stride, w, h, 0..h),
+                "xor active_pixels == popcount {w}x{h}"
+            );
+
+            // 3-way uneven band splits merge bit-exact for both bbox and xor diff.
+            if h >= 3 {
+                let s1 = (h / 3).max(1);
+                let s2 = ((h * 2) / 3).max(s1 + 1).min(h);
+
+                let mut m_bbox = bitplane_bbox_band(&prev, stride, w, h, 0..s1);
+                m_bbox.merge(bitplane_bbox_band(&prev, stride, w, h, s1..s2));
+                if s2 < h {
+                    m_bbox.merge(bitplane_bbox_band(&prev, stride, w, h, s2..h));
+                }
+                assert_eq!(m_bbox, want_bbox, "bbox 3-way split {w}x{h}");
+
+                let m_diff = bitplane_xor_diff_stats_band(&prev, &curr, stride, w, h, 0..s1)
+                    .merged(bitplane_xor_diff_stats_band(
+                        &prev,
+                        &curr,
+                        stride,
+                        w,
+                        h,
+                        s1..s2,
+                    ))
+                    .merged(if s2 < h {
+                        bitplane_xor_diff_stats_band(&prev, &curr, stride, w, h, s2..h)
+                    } else {
+                        BitplaneBbox::empty()
+                    });
+                assert_eq!(m_diff, want_diff, "xor diff 3-way split {w}x{h}");
+            }
+        }
+
+        // 5. Invalid inputs return empty.
+        let ok = [0xFFFF_FFFFu32; 4];
+        assert_eq!(
+            bitplane_bbox_band(&ok, 1, 0, 2, 0..2),
+            BitplaneBbox::empty()
+        );
+        assert_eq!(
+            bitplane_bbox_band(&ok, 1, 32, 0, 0..1),
+            BitplaneBbox::empty()
+        );
+        assert_eq!(
+            bitplane_bbox_band(&ok, 1, 32, 2, 0..3),
+            BitplaneBbox::empty()
+        );
+        assert_eq!(
+            bitplane_bbox_band(&ok[..1], 1, 32, 2, 0..2),
+            BitplaneBbox::empty()
+        );
+        assert_eq!(
+            bitplane_xor_diff_stats_band(&ok, &ok, 1, 0, 2, 0..2),
+            BitplaneBbox::empty()
+        );
+        assert_eq!(
+            bitplane_xor_diff_stats_band(&ok[..1], &ok, 1, 32, 2, 0..2),
+            BitplaneBbox::empty()
+        );
+        assert_eq!(
+            bitplane_xor_diff_stats_band(&ok, &ok[..1], 1, 32, 2, 0..2),
+            BitplaneBbox::empty()
+        );
     }
 }
