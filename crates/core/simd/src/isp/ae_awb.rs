@@ -6907,6 +6907,497 @@ pub fn rgb565_le_to_r8_roi_band(
     }
 }
 
+/// Associative focus-sharpness statistics accumulated over a region of interest using the discrete
+/// 4-neighbor Laplacian magnitude `|4*c - l - r - u - d|` (`0..=1020`).
+///
+/// Designed for real-time manual-lens focus metering with exact N-core band reduction via
+/// [`Self::merge`] and pure-32-bit [`Self::mean_sharpness_x100`] (zero floats, zero `__udivdi3`,
+/// zero `core::fmt`, `sb = 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusSharpnessStats {
+    /// Sum of discrete Laplacian magnitudes `|4*c - l - r - u - d|` over all sampled ROI pixels.
+    pub grad_energy: u64,
+    /// Number of interior ROI pixels sampled.
+    pub sample_count: u32,
+    /// Maximum single-pixel Laplacian magnitude observed (`0..=1020`).
+    pub max_grad: u16,
+}
+
+impl FocusSharpnessStats {
+    /// Identity element for associative band reduction.
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            grad_energy: 0,
+            sample_count: 0,
+            max_grad: 0,
+        }
+    }
+
+    /// Merges `other` into `self` associatively (bit-exact across arbitrary band splits).
+    #[inline(always)]
+    pub fn merge(&mut self, other: Self) {
+        self.grad_energy = self.grad_energy.saturating_add(other.grad_energy);
+        self.sample_count = self.sample_count.saturating_add(other.sample_count);
+        if other.max_grad > self.max_grad {
+            self.max_grad = other.max_grad;
+        }
+    }
+
+    /// Pure-functional associative merge of two band summaries.
+    #[inline(always)]
+    pub const fn merged(self, other: Self) -> Self {
+        Self {
+            grad_energy: self.grad_energy.saturating_add(other.grad_energy),
+            sample_count: self.sample_count.saturating_add(other.sample_count),
+            max_grad: if other.max_grad > self.max_grad {
+                other.max_grad
+            } else {
+                self.max_grad
+            },
+        }
+    }
+
+    /// Returns `round(grad_energy * 100 / sample_count)` (`0` when `sample_count == 0`, saturating
+    /// to `u32::MAX`) using pure 32-bit arithmetic with **zero `__udivdi3` / `__muldi3` helpers**
+    /// on RV32.
+    pub const fn mean_sharpness_x100(&self) -> u32 {
+        let d = self.sample_count;
+        if d == 0 || self.grad_energy == 0 {
+            return 0;
+        }
+        let lo_in = self.grad_energy as u32;
+        let hi_in = (self.grad_energy >> 32) as u32;
+        let (c_hi, lo_mul) = mul_u32_wide(lo_in, 100);
+        let mut hi = hi_in.saturating_mul(100).saturating_add(c_hi);
+        let (lo, carry) = lo_mul.overflowing_add(d >> 1);
+        if carry {
+            hi = hi.saturating_add(1);
+        }
+        if hi == 0 {
+            return lo / d;
+        }
+        if hi >= d {
+            return u32::MAX;
+        }
+        let mut rem = hi;
+        let mut quot = 0u32;
+        let mut cur_lo = lo;
+        let mut bit = 0u32;
+        while bit < 32 {
+            let carry_bit = rem >> 31;
+            rem = (rem << 1) | (cur_lo >> 31);
+            cur_lo <<= 1;
+            quot <<= 1;
+            if carry_bit != 0 || rem >= d {
+                rem = rem.wrapping_sub(d);
+                quot |= 1;
+            }
+            bit += 1;
+        }
+        quot
+    }
+}
+
+#[inline(always)]
+const fn laplacian_mag_u32(c: u32, l: u32, r: u32, u: u32, d: u32) -> u32 {
+    (c << 2).abs_diff(l + r + u + d)
+}
+
+#[inline(always)]
+fn sample_r8_u32_px(row: &[u32], x: usize) -> u32 {
+    (row[x >> 2] >> ((x & 3) << 3)) & 0xFF
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`) manual-lens focus sharpness meter over packed
+/// `YUV422` `UYVY` (`[U0, Y0, V0, Y1]` per `u32`).
+///
+/// Samples interior pixels inside the intersection of `(roi_x, roi_y, roi_w, roi_h)`, `[1..width-1,
+/// 1..height-1]`, and `y_range` on a globally aligned row grid (`y % row_step.max(1) == 0`),
+/// accumulating discrete 4-neighbor Laplacian magnitude `|4*c - l - r - u - d|` into
+/// [`FocusSharpnessStats`]. Partitioning `0..height` at any split points and reducing with
+/// [`FocusSharpnessStats::merge`] produces bit-exact identical results to a single pass.
+///
+/// Returns [`FocusSharpnessStats::empty`] on invalid dimensions or insufficient slice length (zero
+/// floats, zero 64-bit helpers, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_focus_sharpness_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    roi_x: usize,
+    roi_y: usize,
+    roi_w: usize,
+    roi_h: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+) -> FocusSharpnessStats {
+    if width_px < 4 || (width_px & 1) != 0 || height < 3 || y_range.is_empty() {
+        return FocusSharpnessStats::empty();
+    }
+    let rx0 = roi_x.max(1);
+    let rx1 = roi_x.saturating_add(roi_w).min(width_px - 1);
+    let ry0 = roi_y.max(1).max(y_range.start);
+    let ry1 = roi_y.saturating_add(roi_h).min(height - 1).min(y_range.end);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return FocusSharpnessStats::empty();
+    }
+    let step_y = row_step.max(1);
+    let Some(first_y) = ry0.div_ceil(step_y).checked_mul(step_y) else {
+        return FocusSharpnessStats::empty();
+    };
+    if first_y >= ry1 {
+        return FocusSharpnessStats::empty();
+    }
+    let src_words = width_px / 2;
+    if src_stride_u32 < src_words {
+        return FocusSharpnessStats::empty();
+    }
+    let last_y = first_y + ((ry1 - 1 - first_y) / step_y) * step_y;
+    let Some(req_src) = (last_y + 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return FocusSharpnessStats::empty();
+    };
+    if src_u32.len() < req_src {
+        return FocusSharpnessStats::empty();
+    }
+
+    let mut grad_energy = 0u64;
+    let mut sample_count = 0u32;
+    let mut max_grad = 0u32;
+    let row_samples = (rx1 - rx0) as u32;
+
+    let mut y = first_y;
+    while y < ry1 {
+        let up = &src_u32[(y - 1) * src_stride_u32..(y - 1) * src_stride_u32 + src_words];
+        let mid = &src_u32[y * src_stride_u32..y * src_stride_u32 + src_words];
+        let dn = &src_u32[(y + 1) * src_stride_u32..(y + 1) * src_stride_u32 + src_words];
+
+        let mut row_sum = 0u32;
+        let mut x = rx0;
+
+        // Leading odd x pixel so the bulk loop steps by aligned UYVY pixel pairs (2 px / word).
+        if (x & 1) != 0 {
+            let c = sample_uyvy_y_u32(mid, x);
+            let l = sample_uyvy_y_u32(mid, x - 1);
+            let r = sample_uyvy_y_u32(mid, x + 1);
+            let u = sample_uyvy_y_u32(up, x);
+            let d = sample_uyvy_y_u32(dn, x);
+            let g = laplacian_mag_u32(c, l, r, u, d);
+            row_sum += g;
+            if g > max_grad {
+                max_grad = g;
+            }
+            x += 1;
+        }
+
+        // Bulk aligned pair loop: 1 word load per row yields both even (c0) and odd (c1) pixels.
+        let mut prev_r = sample_uyvy_y_u32(mid, x - 1);
+        let pair_end = rx1 & !1;
+        while x < pair_end {
+            let wx = x >> 1;
+            let wm = mid[wx];
+            let wu = up[wx];
+            let wd = dn[wx];
+            let wnext = mid[wx + 1];
+
+            let c0 = (wm >> 8) & 0xFF;
+            let c1 = wm >> 24;
+            let u0 = (wu >> 8) & 0xFF;
+            let u1 = wu >> 24;
+            let d0 = (wd >> 8) & 0xFF;
+            let d1 = wd >> 24;
+            let next_l = (wnext >> 8) & 0xFF;
+
+            let g0 = laplacian_mag_u32(c0, prev_r, c1, u0, d0);
+            let g1 = laplacian_mag_u32(c1, c0, next_l, u1, d1);
+            row_sum += g0 + g1;
+            if g0 > max_grad {
+                max_grad = g0;
+            }
+            if g1 > max_grad {
+                max_grad = g1;
+            }
+            prev_r = c1;
+            x += 2;
+        }
+
+        // Trailing even pixel when rx1 is odd.
+        if x < rx1 {
+            let c = sample_uyvy_y_u32(mid, x);
+            let l = prev_r;
+            let r = sample_uyvy_y_u32(mid, x + 1);
+            let u = sample_uyvy_y_u32(up, x);
+            let d = sample_uyvy_y_u32(dn, x);
+            let g = laplacian_mag_u32(c, l, r, u, d);
+            row_sum += g;
+            if g > max_grad {
+                max_grad = g;
+            }
+        }
+
+        grad_energy = grad_energy.saturating_add(row_sum as u64);
+        sample_count = sample_count.saturating_add(row_samples);
+        y += step_y;
+    }
+
+    FocusSharpnessStats {
+        grad_energy,
+        sample_count,
+        max_grad: max_grad as u16,
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`) manual-lens focus sharpness meter over packed `R8`
+/// grayscale (`4` pixels per `u32`).
+///
+/// Exact `R8` counterpart of [`uyvy_focus_sharpness_band`]: samples interior pixels inside the
+/// intersection of `(roi_x, roi_y, roi_w, roi_h)`, `[1..width-1, 1..height-1]`, and `y_range` on a
+/// globally aligned row grid (`y % row_step.max(1) == 0`), accumulating discrete 4-neighbor
+/// Laplacian magnitude `|4*c - l - r - u - d|` into [`FocusSharpnessStats`] with exact N-core
+/// associative merge parity.
+///
+/// Requires `width_px` a multiple of `4` (`>= 4`) and `height >= 3`; returns
+/// [`FocusSharpnessStats::empty`] on invalid inputs (zero floats, zero 64-bit helpers, zero
+/// `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_focus_sharpness_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    roi_x: usize,
+    roi_y: usize,
+    roi_w: usize,
+    roi_h: usize,
+    y_range: Range<usize>,
+    row_step: usize,
+) -> FocusSharpnessStats {
+    if width_px < 4 || (width_px & 3) != 0 || height < 3 || y_range.is_empty() {
+        return FocusSharpnessStats::empty();
+    }
+    let rx0 = roi_x.max(1);
+    let rx1 = roi_x.saturating_add(roi_w).min(width_px - 1);
+    let ry0 = roi_y.max(1).max(y_range.start);
+    let ry1 = roi_y.saturating_add(roi_h).min(height - 1).min(y_range.end);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return FocusSharpnessStats::empty();
+    }
+    let step_y = row_step.max(1);
+    let Some(first_y) = ry0.div_ceil(step_y).checked_mul(step_y) else {
+        return FocusSharpnessStats::empty();
+    };
+    if first_y >= ry1 {
+        return FocusSharpnessStats::empty();
+    }
+    let src_words = width_px / 4;
+    if src_stride_u32 < src_words {
+        return FocusSharpnessStats::empty();
+    }
+    let last_y = first_y + ((ry1 - 1 - first_y) / step_y) * step_y;
+    let Some(req_src) = (last_y + 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return FocusSharpnessStats::empty();
+    };
+    if src_u32.len() < req_src {
+        return FocusSharpnessStats::empty();
+    }
+
+    let mut grad_energy = 0u64;
+    let mut sample_count = 0u32;
+    let mut max_grad = 0u32;
+    let row_samples = (rx1 - rx0) as u32;
+
+    let mut y = first_y;
+    while y < ry1 {
+        let up = &src_u32[(y - 1) * src_stride_u32..(y - 1) * src_stride_u32 + src_words];
+        let mid = &src_u32[y * src_stride_u32..y * src_stride_u32 + src_words];
+        let dn = &src_u32[(y + 1) * src_stride_u32..(y + 1) * src_stride_u32 + src_words];
+
+        let mut row_sum = 0u32;
+        let mut x = rx0;
+
+        // Leading unaligned pixels until x is a multiple of 4.
+        let head_end = rx0.div_ceil(4).saturating_mul(4).min(rx1);
+        while x < head_end {
+            let c = sample_r8_u32_px(mid, x);
+            let l = sample_r8_u32_px(mid, x - 1);
+            let r = sample_r8_u32_px(mid, x + 1);
+            let u = sample_r8_u32_px(up, x);
+            let d = sample_r8_u32_px(dn, x);
+            let g = laplacian_mag_u32(c, l, r, u, d);
+            row_sum += g;
+            if g > max_grad {
+                max_grad = g;
+            }
+            x += 1;
+        }
+
+        // Bulk aligned 4-pixel word loop (1 word load per row -> 4 pixels).
+        let bulk_end = rx1 & !3;
+        if x < bulk_end {
+            let mut prev_r = sample_r8_u32_px(mid, x - 1);
+            while x < bulk_end {
+                let wx = x >> 2;
+                let wm = mid[wx];
+                let wu = up[wx];
+                let wd = dn[wx];
+                let next_l = mid[wx + 1] & 0xFF;
+
+                let c0 = wm & 0xFF;
+                let c1 = (wm >> 8) & 0xFF;
+                let c2 = (wm >> 16) & 0xFF;
+                let c3 = wm >> 24;
+
+                let g0 = laplacian_mag_u32(c0, prev_r, c1, wu & 0xFF, wd & 0xFF);
+                let g1 = laplacian_mag_u32(c1, c0, c2, (wu >> 8) & 0xFF, (wd >> 8) & 0xFF);
+                let g2 = laplacian_mag_u32(c2, c1, c3, (wu >> 16) & 0xFF, (wd >> 16) & 0xFF);
+                let g3 = laplacian_mag_u32(c3, c2, next_l, wu >> 24, wd >> 24);
+
+                row_sum += g0 + g1 + g2 + g3;
+                let m01 = if g0 > g1 { g0 } else { g1 };
+                let m23 = if g2 > g3 { g2 } else { g3 };
+                let m = if m01 > m23 { m01 } else { m23 };
+                if m > max_grad {
+                    max_grad = m;
+                }
+                prev_r = c3;
+                x += 4;
+            }
+        }
+
+        // Trailing pixels when rx1 is not a multiple of 4.
+        while x < rx1 {
+            let c = sample_r8_u32_px(mid, x);
+            let l = sample_r8_u32_px(mid, x - 1);
+            let r = sample_r8_u32_px(mid, x + 1);
+            let u = sample_r8_u32_px(up, x);
+            let d = sample_r8_u32_px(dn, x);
+            let g = laplacian_mag_u32(c, l, r, u, d);
+            row_sum += g;
+            if g > max_grad {
+                max_grad = g;
+            }
+            x += 1;
+        }
+
+        grad_energy = grad_energy.saturating_add(row_sum as u64);
+        sample_count = sample_count.saturating_add(row_samples);
+        y += step_y;
+    }
+
+    FocusSharpnessStats {
+        grad_energy,
+        sample_count,
+        max_grad: max_grad as u16,
+    }
+}
+
+#[inline(always)]
+const fn vcol4_sum_u32(t: u32, m: u32, b: u32) -> (u32, u32, u32, u32) {
+    const MASK: u32 = 0x00FF_00FF;
+    let ve = (t & MASK) + (m & MASK) + (b & MASK);
+    let vo = ((t >> 8) & MASK) + ((m >> 8) & MASK) + ((b >> 8) & MASK);
+    (ve & 0xFFFF, vo & 0xFFFF, ve >> 16, vo >> 16)
+}
+
+#[inline(always)]
+const fn pack_box3x3_word(prev: u32, v0: u32, v1: u32, v2: u32, v3: u32, next: u32) -> u32 {
+    // Exact (sum + 4) / 9 == ((sum + 4) * 3641) >> 15 for all sum in 0..=2295.
+    let y0 = ((prev + v0 + v1 + 4) * 3641) >> 15;
+    let y1 = ((v0 + v1 + v2 + 4) * 3641) >> 15;
+    let y2 = ((v1 + v2 + v3 + 4) * 3641) >> 15;
+    let y3 = ((v2 + v3 + next + 4) * 3641) >> 15;
+    y0 | (y1 << 8) | (y2 << 16) | (y3 << 24)
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) SWAR 3×3 box blur filter over packed `R8`
+/// grayscale (`4` pixels per `u32` load & store) with clamped borders and exact N-core band split
+/// parity.
+///
+/// Uses a sliding 4-column SWAR vertical-sum accumulator (`3` aligned `u32` loads -> `1` aligned
+/// `u32` store per 4 pixels, zero redundant source loads) and exact division-free reciprocal
+/// multiply `((sum + 4) * 3641) >> 15 == (sum + 4) / 9` for all `sum` in `0..=2295`.
+///
+/// Writes rows `dst_y_range` into `dst_band_u32` starting at band-local row `0`. Requires
+/// `width_px` a non-zero multiple of `4`, `height >= 1`, and sufficient slice lengths; returns
+/// without writing on invalid inputs (zero floats, zero division, zero `core::fmt`, `sb = 0`,
+/// `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_box_blur_3x3_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_y_range: Range<usize>,
+) {
+    if width_px == 0
+        || (width_px & 3) != 0
+        || height == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > height
+    {
+        return;
+    }
+    let row_words = width_px / 4;
+    if src_stride_u32 < row_words || dst_stride_u32 < row_words {
+        return;
+    }
+    let last_src_row = (dst_y_range.end).min(height - 1);
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(row_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let max_y = height - 1;
+    let y_start = dst_y_range.start;
+
+    for dy in dst_y_range {
+        let yt = dy.saturating_sub(1);
+        let yb = (dy + 1).min(max_y);
+        let rt = &src_u32[yt * src_stride_u32..yt * src_stride_u32 + row_words];
+        let rm = &src_u32[dy * src_stride_u32..dy * src_stride_u32 + row_words];
+        let rb = &src_u32[yb * src_stride_u32..yb * src_stride_u32 + row_words];
+        let d_off = (dy - y_start) * dst_stride_u32;
+        let drow = &mut dst_band_u32[d_off..d_off + row_words];
+
+        let (mut v0, mut v1, mut v2, mut v3) = vcol4_sum_u32(rt[0], rm[0], rb[0]);
+        let mut prev_col = v0;
+
+        let mut wx = 0usize;
+        while wx + 1 < row_words {
+            let (n0, n1, n2, n3) = vcol4_sum_u32(rt[wx + 1], rm[wx + 1], rb[wx + 1]);
+            drow[wx] = pack_box3x3_word(prev_col, v0, v1, v2, v3, n0);
+            prev_col = v3;
+            v0 = n0;
+            v1 = n1;
+            v2 = n2;
+            v3 = n3;
+            wx += 1;
+        }
+        drow[row_words - 1] = pack_box3x3_word(prev_col, v0, v1, v2, v3, v3);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10665,5 +11156,249 @@ mod tests {
             0..1,
         );
         assert_eq!(guard, [0xCAFE_1234u32; 8]);
+    }
+
+    #[test]
+    fn focus_sharpness_and_r8_box_blur_3x3_match_oracles_monotonicity_and_splits() {
+        // 1. Exhaustive exactness of ((sum + 4) * 3641) >> 15 == (sum + 4) / 9 for 0..=2295.
+        for sum in 0u32..=2295 {
+            assert_eq!(
+                ((sum + 4) * 3641) >> 15,
+                (sum + 4) / 9,
+                "3x3 /9 reciprocal mismatch at sum={sum}"
+            );
+        }
+
+        // 2. r8_box_blur_3x3_band vs scalar clamped-border oracle across 4x1, 4x4, 16x9, 32x19,
+        //    padded strides, tight last-row destination, and 3-way splits.
+        for &(w, h) in &[(4usize, 1usize), (4, 4), (16, 9), (32, 19)] {
+            let rw = w / 4;
+            let s_stride = rw + 2;
+            let d_stride = rw + 3;
+            let mut src_u32 = vec![0xDEAD_BEEFu32; h * s_stride];
+            let mut src_b = vec![0u8; h * w];
+            for y in 0..h {
+                for wx in 0..rw {
+                    let mut p = [0u8; 4];
+                    for (k, slot) in p.iter_mut().enumerate() {
+                        let x = wx * 4 + k;
+                        let v = ((x * 13 + y * 29 + ((x ^ y) & 15) * 9) & 0xFF) as u8;
+                        *slot = v;
+                        src_b[y * w + x] = v;
+                    }
+                    src_u32[y * s_stride + wx] = u32::from_le_bytes(p);
+                }
+            }
+
+            let mut want = vec![0x5555_5555u32; h * d_stride];
+            for y in 0..h {
+                for wx in 0..rw {
+                    let mut out = [0u8; 4];
+                    for (k, slot) in out.iter_mut().enumerate() {
+                        let x = wx * 4 + k;
+                        let mut sum = 0u32;
+                        for dy in -1i32..=1 {
+                            let sy = (y as i32 + dy).clamp(0, (h - 1) as i32) as usize;
+                            for dx in -1i32..=1 {
+                                let sx = (x as i32 + dx).clamp(0, (w - 1) as i32) as usize;
+                                sum += src_b[sy * w + sx] as u32;
+                            }
+                        }
+                        *slot = ((sum + 4) / 9) as u8;
+                    }
+                    want[y * d_stride + wx] = u32::from_le_bytes(out);
+                }
+            }
+
+            let mut got = vec![0x5555_5555u32; h * d_stride];
+            r8_box_blur_3x3_band(&src_u32, s_stride, w, h, &mut got, d_stride, 0..h);
+            assert_eq!(got, want, "r8_box_blur_3x3 {w}x{h}");
+
+            // Tight last-row destination buffer.
+            let tight_len = (h - 1) * d_stride + rw;
+            let mut tight = vec![0x5555_5555u32; tight_len];
+            r8_box_blur_3x3_band(&src_u32, s_stride, w, h, &mut tight, d_stride, 0..h);
+            assert_eq!(tight, want[..tight_len], "tight blur {w}x{h}");
+
+            if h >= 4 {
+                let s1 = h / 3;
+                let s2 = (h * 2) / 3;
+                let mut sp = vec![0x5555_5555u32; h * d_stride];
+                let (b0, rest) = sp.split_at_mut(s1 * d_stride);
+                let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+                r8_box_blur_3x3_band(&src_u32, s_stride, w, h, b0, d_stride, 0..s1);
+                r8_box_blur_3x3_band(&src_u32, s_stride, w, h, b1, d_stride, s1..s2);
+                r8_box_blur_3x3_band(&src_u32, s_stride, w, h, b2, d_stride, s2..h);
+                assert_eq!(sp, want, "blur 3-way split {w}x{h}");
+            }
+        }
+
+        // 3. uyvy_focus_sharpness_band & r8_focus_sharpness_band: oracle parity across odd/even
+        //    ROIs & row_steps, UYVY == R8 bit-exact, and 3-way uneven split merge parity.
+        let w = 40usize;
+        let h = 25usize;
+        let r8_stride = w / 4 + 2;
+        let uyvy_stride = w / 2 + 2;
+        let mut r8_u32 = vec![0xAAAA_AAAAu32; h * r8_stride];
+        let mut uyvy_u32 = vec![0xBBBB_BBBBu32; h * uyvy_stride];
+        let mut y_plane = vec![0u8; h * w];
+        for y in 0..h {
+            for x in 0..w {
+                y_plane[y * w + x] = ((x * 17 + y * 23 + ((x / 5 + y / 4) & 1) * 120) & 0xFF) as u8;
+            }
+            for wx in 0..(w / 4) {
+                let b = &y_plane[y * w + wx * 4..y * w + wx * 4 + 4];
+                r8_u32[y * r8_stride + wx] = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            for wx in 0..(w / 2) {
+                let y0 = y_plane[y * w + wx * 2] as u32;
+                let y1 = y_plane[y * w + wx * 2 + 1] as u32;
+                uyvy_u32[y * uyvy_stride + wx] = 128 | (y0 << 8) | (128 << 16) | (y1 << 24);
+            }
+        }
+
+        for &(rx, ry, rw, rh, step) in &[
+            (0usize, 0usize, w, h, 1usize),
+            (3, 2, 29, 17, 1),
+            (5, 3, 21, 15, 2),
+            (4, 1, 19, 20, 3),
+        ] {
+            let mut want = FocusSharpnessStats::empty();
+            let ix0 = rx.max(1);
+            let ix1 = (rx + rw).min(w - 1);
+            let iy0 = ry.max(1);
+            let iy1 = (ry + rh).min(h - 1);
+            for y in iy0..iy1 {
+                if y % step != 0 {
+                    continue;
+                }
+                for x in ix0..ix1 {
+                    let c = y_plane[y * w + x] as u32;
+                    let l = y_plane[y * w + x - 1] as u32;
+                    let r = y_plane[y * w + x + 1] as u32;
+                    let u = y_plane[(y - 1) * w + x] as u32;
+                    let d = y_plane[(y + 1) * w + x] as u32;
+                    let g = (c * 4).abs_diff(l + r + u + d);
+                    want.grad_energy += g as u64;
+                    want.sample_count += 1;
+                    if g as u16 > want.max_grad {
+                        want.max_grad = g as u16;
+                    }
+                }
+            }
+
+            let got_uyvy =
+                uyvy_focus_sharpness_band(&uyvy_u32, uyvy_stride, w, h, rx, ry, rw, rh, 0..h, step);
+            let got_r8 =
+                r8_focus_sharpness_band(&r8_u32, r8_stride, w, h, rx, ry, rw, rh, 0..h, step);
+            assert_eq!(
+                got_uyvy, want,
+                "uyvy focus oracle ({rx},{ry},{rw},{rh}) step={step}"
+            );
+            assert_eq!(
+                got_r8, want,
+                "r8 focus oracle ({rx},{ry},{rw},{rh}) step={step}"
+            );
+
+            // 3-way uneven band splits (non-multiples of step) merge bit-exact.
+            let mut m_uyvy =
+                uyvy_focus_sharpness_band(&uyvy_u32, uyvy_stride, w, h, rx, ry, rw, rh, 0..7, step);
+            m_uyvy.merge(uyvy_focus_sharpness_band(
+                &uyvy_u32,
+                uyvy_stride,
+                w,
+                h,
+                rx,
+                ry,
+                rw,
+                rh,
+                7..16,
+                step,
+            ));
+            m_uyvy.merge(uyvy_focus_sharpness_band(
+                &uyvy_u32,
+                uyvy_stride,
+                w,
+                h,
+                rx,
+                ry,
+                rw,
+                rh,
+                16..h,
+                step,
+            ));
+            assert_eq!(m_uyvy, want, "uyvy focus 3-way merge");
+
+            let m_r8 =
+                r8_focus_sharpness_band(&r8_u32, r8_stride, w, h, rx, ry, rw, rh, 0..7, step)
+                    .merged(r8_focus_sharpness_band(
+                        &r8_u32,
+                        r8_stride,
+                        w,
+                        h,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        7..16,
+                        step,
+                    ))
+                    .merged(r8_focus_sharpness_band(
+                        &r8_u32,
+                        r8_stride,
+                        w,
+                        h,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        16..h,
+                        step,
+                    ));
+            assert_eq!(m_r8, want, "r8 focus 3-way merge");
+        }
+
+        // 4. Sharp-vs-blurred monotonicity: sharp checkerboard > 1x blur > 2x blur > flat == 0.
+        let (bw, bh) = (32usize, 32usize);
+        let bstride = bw / 4;
+        let mut sharp = vec![0u32; bh * bstride];
+        for y in 0..bh {
+            for wx in 0..bstride {
+                let mut p = [0u8; 4];
+                for (k, slot) in p.iter_mut().enumerate() {
+                    let x = wx * 4 + k;
+                    *slot = if ((x / 4 + y / 4) & 1) == 0 { 20 } else { 235 };
+                }
+                sharp[y * bstride + wx] = u32::from_le_bytes(p);
+            }
+        }
+        let mut blur1 = vec![0u32; bh * bstride];
+        let mut blur2 = vec![0u32; bh * bstride];
+        r8_box_blur_3x3_band(&sharp, bstride, bw, bh, &mut blur1, bstride, 0..bh);
+        r8_box_blur_3x3_band(&blur1, bstride, bw, bh, &mut blur2, bstride, 0..bh);
+        let flat = vec![0x8080_8080u32; bh * bstride];
+
+        let s_sharp = r8_focus_sharpness_band(&sharp, bstride, bw, bh, 4, 4, 24, 24, 0..bh, 1)
+            .mean_sharpness_x100();
+        let s_blur1 = r8_focus_sharpness_band(&blur1, bstride, bw, bh, 4, 4, 24, 24, 0..bh, 1)
+            .mean_sharpness_x100();
+        let s_blur2 = r8_focus_sharpness_band(&blur2, bstride, bw, bh, 4, 4, 24, 24, 0..bh, 1)
+            .mean_sharpness_x100();
+        let s_flat = r8_focus_sharpness_band(&flat, bstride, bw, bh, 4, 4, 24, 24, 0..bh, 1)
+            .mean_sharpness_x100();
+        assert!(
+            s_sharp > s_blur1 && s_blur1 > s_blur2 && s_blur2 > s_flat && s_flat == 0,
+            "monotonicity failed: sharp={s_sharp} blur1={s_blur1} blur2={s_blur2} flat={s_flat}"
+        );
+
+        // 5. Large u64 grad_energy (> u32::MAX) exactness in mean_sharpness_x100 (zero __udivdi3).
+        let big = FocusSharpnessStats {
+            grad_energy: 12_345_678_901u64,
+            sample_count: 1_000_000,
+            max_grad: 1020,
+        };
+        let want_big = ((12_345_678_901u128 * 100 + 500_000) / 1_000_000) as u32;
+        assert_eq!(big.mean_sharpness_x100(), want_big);
+        assert_eq!(FocusSharpnessStats::empty().mean_sharpness_x100(), 0);
     }
 }
