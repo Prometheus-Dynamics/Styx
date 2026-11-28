@@ -1680,3 +1680,299 @@ fn rgb565_le_and_uyvy_jpeg_8x_band_match_two_pass_and_dri_decode() {
         Some(0)
     );
 }
+
+#[test]
+fn rgb565_le_and_uyvy_jpeg_4x_band_match_two_pass_and_dri_decode() {
+    use crate::jpeg::{
+        rgb565_le_jpeg_encode_mcu_rows_4x_band, rgb565_le_to_jpeg,
+        uyvy_jpeg_encode_mcu_rows_4x_band, uyvy_to_jpeg,
+    };
+
+    // 1. rgb565_le_jpeg_encode_mcu_rows_4x_band: byte-for-byte JFIF parity vs two-pass 4:1
+    //    center-sampled rgb565_le_to_jpeg + bit-exact decoded pixel parity across 2-band SMP DRI
+    //    stitching on 640x360 -> 160x90 (tight & padded), 1280x720 -> 320x180, and odd 76x58.
+    let cases: &[(usize, usize, usize, u8, usize)] = &[
+        (640, 360, 320, 65, 3),  // 160x90  -> 10x6 MCUs (3+3 dual-core SMP)
+        (640, 360, 331, 75, 3),  // 160x90  padded stride
+        (1280, 720, 640, 65, 6), // 320x180 -> 20x12 MCUs (6+6 dual-core SMP)
+        (76, 58, 41, 70, 1),     // 19x14   -> 2x1 MCUs (right + bottom edge replication)
+    ];
+
+    for &(sw, sh, stride_u32, quality, band_mcu_rows) in cases {
+        let ow = sw >> 2;
+        let oh = sh >> 2;
+        let src_words = sw >> 1;
+        let mut src_u32 = vec![0xA55A_5AA5u32; sh * stride_u32];
+        for y in 0..sh {
+            for wx in 0..src_words {
+                let x0 = wx << 1;
+                let x1 = x0 + 1;
+                let p0 = ((((x0 * 3 + y * 5) & 0x1F) << 11)
+                    | (((x0 * 7 + y * 3) & 0x3F) << 5)
+                    | ((x0 ^ y) & 0x1F)) as u16;
+                let p1 = ((((x1 * 3 + y * 5) & 0x1F) << 11)
+                    | (((x1 * 7 + y * 3) & 0x3F) << 5)
+                    | ((x1 ^ y) & 0x1F)) as u16;
+                src_u32[y * stride_u32 + wx] = (p0 as u32) | ((p1 as u32) << 16);
+            }
+        }
+
+        // Two-pass 4:1 center-sampled RGB565-LE reference image (`ox * 4 + 2, oy * 4 + 2`).
+        let mut dec_rgb565 = vec![0u16; ow * oh];
+        for oy in 0..oh {
+            let sy = (oy << 2) + 2;
+            for ox in 0..ow {
+                let wx = (ox << 1) + 1;
+                dec_rgb565[oy * ow + ox] = (src_u32[sy * stride_u32 + wx] & 0xFFFF) as u16;
+            }
+        }
+        let mut ref_jpg = vec![0u8; 128 * 1024];
+        let ref_n = rgb565_le_to_jpeg(&dec_rgb565, ow, oh, ow, quality, &mut ref_jpg)
+            .expect("ref rgb565 4x encode");
+
+        // Single-band 4x encode stitched with DRI=0 must be 100% byte-for-byte identical to ref.
+        let total_rows = oh.div_ceil(16);
+        let mut hdr0 = vec![0u8; 1024];
+        let hdr0_n =
+            jpeg_write_headers_with_dri(ow, oh, quality, true, 0, &mut hdr0).expect("hdr0");
+        let mut single_band = vec![0u8; 128 * 1024];
+        let sb_n = rgb565_le_jpeg_encode_mcu_rows_4x_band(
+            &src_u32,
+            stride_u32,
+            sw,
+            sh,
+            quality,
+            0..total_rows,
+            &mut single_band,
+        )
+        .expect("rgb565 4x single band");
+        let mut got_jpg = vec![0u8; 128 * 1024];
+        let got_n =
+            jpeg_stitch_restart_bands(&hdr0[..hdr0_n], &[&single_band[..sb_n]], &mut got_jpg)
+                .expect("stitch single");
+        assert_eq!(
+            &got_jpg[..got_n],
+            &ref_jpg[..ref_n],
+            "rgb565 4x bitstream mismatch on {sw}x{sh}->{ow}x{oh}"
+        );
+
+        let dec_single = decode_baseline_jpeg(&got_jpg[..got_n]);
+        assert_eq!(dec_single.width, ow);
+        assert_eq!(dec_single.height, oh);
+        assert_eq!(dec_single.components, 3);
+
+        // Multi-band DRI stitch parity: decoded pixels must match single-band bit-for-bit!
+        let ri = jpeg_restart_interval_mcus(ow, true, band_mcu_rows).expect("dri");
+        let mut hdr = vec![0u8; 1024];
+        let hdr_n = jpeg_write_headers_with_dri(ow, oh, quality, true, ri, &mut hdr).expect("hdr");
+        let mut band_bufs = Vec::new();
+        let mut r = 0usize;
+        while r < total_rows {
+            let end = if r + band_mcu_rows < total_rows {
+                r + band_mcu_rows
+            } else {
+                total_rows
+            };
+            let mut b = vec![0u8; 64 * 1024];
+            let bn = rgb565_le_jpeg_encode_mcu_rows_4x_band(
+                &src_u32,
+                stride_u32,
+                sw,
+                sh,
+                quality,
+                r..end,
+                &mut b,
+            )
+            .expect("rgb565 4x band");
+            b.truncate(bn);
+            band_bufs.push(b);
+            r = end;
+        }
+        let slices: Vec<&[u8]> = band_bufs.iter().map(Vec::as_slice).collect();
+        let mut stitched = vec![0u8; 128 * 1024];
+        let stitched_n =
+            jpeg_stitch_restart_bands(&hdr[..hdr_n], &slices, &mut stitched).expect("stitch");
+        let dec_stitched = decode_baseline_jpeg(&stitched[..stitched_n]);
+        assert_eq!(
+            dec_stitched.pixels, dec_single.pixels,
+            "rgb565 4x DRI pixel mismatch on {sw}x{sh}->{ow}x{oh}"
+        );
+    }
+
+    // 2. uyvy_jpeg_encode_mcu_rows_4x_band: exact JFIF byte parity against two-pass uyvy_to_jpeg
+    //    when chroma pairs align, plus full varying-chroma decode + 2-band SMP DRI pixel parity.
+    for &(sw, sh, stride_u32, quality, band_mcu_rows) in cases {
+        let ow = sw >> 2;
+        let oh = sh >> 2;
+        let src_words = sw >> 1;
+        let mut src_u32 = vec![0x8000_8000u32; sh * stride_u32];
+        for y in 0..sh {
+            for wx in 0..src_words {
+                let ox_pair = wx >> 2;
+                let y0 = ((wx * 13 + y * 7 + 16) & 0xFF) as u32;
+                let y1 = ((wx * 19 + y * 11 + 32) & 0xFF) as u32;
+                let u = ((ox_pair * 23 + y * 3 + 64) & 0xFF) as u32;
+                let v = ((ox_pair * 17 + y * 5 + 96) & 0xFF) as u32;
+                src_u32[y * stride_u32 + wx] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+            }
+        }
+
+        // Two-pass 4:1 center-sampled UYVY reference image (pair-packed bytes).
+        let dec_stride = ow.div_ceil(2) * 4;
+        let mut dec_uyvy = vec![0u8; oh * dec_stride];
+        for oy in 0..oh {
+            let sy = (oy << 2) + 2;
+            for ox_pair in 0..ow.div_ceil(2) {
+                let ox0 = ox_pair << 1;
+                let ox1 = if ox0 + 1 < ow { ox0 + 1 } else { ow - 1 };
+                let w0 = src_u32[sy * stride_u32 + (ox0 << 1) + 1];
+                let w1 = src_u32[sy * stride_u32 + (ox1 << 1) + 1];
+                let dst_off = oy * dec_stride + ox_pair * 4;
+                dec_uyvy[dst_off] = (w0 & 0xFF) as u8;
+                dec_uyvy[dst_off + 1] = ((w0 >> 8) & 0xFF) as u8;
+                dec_uyvy[dst_off + 2] = ((w0 >> 16) & 0xFF) as u8;
+                dec_uyvy[dst_off + 3] = ((w1 >> 8) & 0xFF) as u8;
+            }
+        }
+        let mut ref_jpg = vec![0u8; 128 * 1024];
+        let ref_n = uyvy_to_jpeg(&dec_uyvy, ow, oh, dec_stride, quality, &mut ref_jpg)
+            .expect("ref uyvy 4x encode");
+
+        let total_rows = oh.div_ceil(16);
+        let mut hdr0 = vec![0u8; 1024];
+        let hdr0_n =
+            jpeg_write_headers_with_dri(ow, oh, quality, true, 0, &mut hdr0).expect("hdr0");
+        let mut single_band = vec![0u8; 128 * 1024];
+        let sb_n = uyvy_jpeg_encode_mcu_rows_4x_band(
+            &src_u32,
+            stride_u32,
+            sw,
+            sh,
+            quality,
+            0..total_rows,
+            &mut single_band,
+        )
+        .expect("uyvy 4x single band");
+        let mut got_jpg = vec![0u8; 128 * 1024];
+        let got_n =
+            jpeg_stitch_restart_bands(&hdr0[..hdr0_n], &[&single_band[..sb_n]], &mut got_jpg)
+                .expect("stitch single");
+        assert_eq!(
+            &got_jpg[..got_n],
+            &ref_jpg[..ref_n],
+            "uyvy 4x bitstream mismatch on {sw}x{sh}->{ow}x{oh}"
+        );
+
+        // Vary U/V independently at EVERY word and verify DRI 2-band decode parity.
+        for y in 0..sh {
+            for wx in 0..src_words {
+                let u = ((wx * 31 + y * 17 + 40) & 0xFF) as u32;
+                let y0 = ((wx * 13 + y * 7 + 16) & 0xFF) as u32;
+                let v = ((wx * 29 + y * 19 + 80) & 0xFF) as u32;
+                let y1 = ((wx * 19 + y * 11 + 32) & 0xFF) as u32;
+                src_u32[y * stride_u32 + wx] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+            }
+        }
+        let sb2_n = uyvy_jpeg_encode_mcu_rows_4x_band(
+            &src_u32,
+            stride_u32,
+            sw,
+            sh,
+            quality,
+            0..total_rows,
+            &mut single_band,
+        )
+        .expect("uyvy 4x varying single");
+        let got2_n =
+            jpeg_stitch_restart_bands(&hdr0[..hdr0_n], &[&single_band[..sb2_n]], &mut got_jpg)
+                .expect("stitch varying single");
+        let dec_single = decode_baseline_jpeg(&got_jpg[..got2_n]);
+        assert_eq!(dec_single.width, ow);
+        assert_eq!(dec_single.height, oh);
+        assert_eq!(dec_single.components, 3);
+
+        let ri = jpeg_restart_interval_mcus(ow, true, band_mcu_rows).expect("dri");
+        let mut hdr = vec![0u8; 1024];
+        let hdr_n = jpeg_write_headers_with_dri(ow, oh, quality, true, ri, &mut hdr).expect("hdr");
+        let mut band_bufs = Vec::new();
+        let mut r = 0usize;
+        while r < total_rows {
+            let end = if r + band_mcu_rows < total_rows {
+                r + band_mcu_rows
+            } else {
+                total_rows
+            };
+            let mut b = vec![0u8; 64 * 1024];
+            let bn = uyvy_jpeg_encode_mcu_rows_4x_band(
+                &src_u32,
+                stride_u32,
+                sw,
+                sh,
+                quality,
+                r..end,
+                &mut b,
+            )
+            .expect("uyvy 4x band");
+            b.truncate(bn);
+            band_bufs.push(b);
+            r = end;
+        }
+        let slices: Vec<&[u8]> = band_bufs.iter().map(Vec::as_slice).collect();
+        let mut stitched = vec![0u8; 128 * 1024];
+        let stitched_n =
+            jpeg_stitch_restart_bands(&hdr[..hdr_n], &slices, &mut stitched).expect("stitch");
+        let dec_stitched = decode_baseline_jpeg(&stitched[..stitched_n]);
+        assert_eq!(
+            dec_stitched.pixels, dec_single.pixels,
+            "uyvy 4x DRI pixel mismatch on {sw}x{sh}->{ow}x{oh}"
+        );
+    }
+
+    // 3. Invalid arguments & overflow return None; empty range returns Some(0).
+    let src = vec![0u32; 32 * 16];
+    let mut out = vec![0u8; 4096];
+    assert_eq!(
+        rgb565_le_jpeg_encode_mcu_rows_4x_band(&src, 16, 2, 32, 60, 0..1, &mut out),
+        None
+    );
+    assert_eq!(
+        rgb565_le_jpeg_encode_mcu_rows_4x_band(&src, 16, 31, 32, 60, 0..1, &mut out),
+        None
+    );
+    assert_eq!(
+        rgb565_le_jpeg_encode_mcu_rows_4x_band(&src, 15, 32, 32, 60, 0..1, &mut out),
+        None
+    );
+    assert_eq!(
+        rgb565_le_jpeg_encode_mcu_rows_4x_band(&src[..8], 16, 32, 32, 60, 0..1, &mut out),
+        None
+    );
+    assert_eq!(
+        rgb565_le_jpeg_encode_mcu_rows_4x_band(&src, 16, 32, 32, 60, 0..2, &mut out),
+        None
+    );
+    assert_eq!(
+        rgb565_le_jpeg_encode_mcu_rows_4x_band(&src, 16, 32, 32, 60, 0..1, &mut out[..1]),
+        None
+    );
+    assert_eq!(
+        rgb565_le_jpeg_encode_mcu_rows_4x_band(&src, 16, 32, 32, 60, 1..1, &mut out),
+        Some(0)
+    );
+    assert_eq!(
+        uyvy_jpeg_encode_mcu_rows_4x_band(&src, 16, 32, 3, 60, 0..1, &mut out),
+        None
+    );
+    assert_eq!(
+        uyvy_jpeg_encode_mcu_rows_4x_band(&src, 16, 32, 32, 60, 0..2, &mut out),
+        None
+    );
+    assert_eq!(
+        uyvy_jpeg_encode_mcu_rows_4x_band(&src, 16, 32, 32, 60, 0..1, &mut out[..1]),
+        None
+    );
+    assert_eq!(
+        uyvy_jpeg_encode_mcu_rows_4x_band(&src, 16, 32, 32, 60, 0..0, &mut out),
+        Some(0)
+    );
+}

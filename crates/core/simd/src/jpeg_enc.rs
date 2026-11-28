@@ -2911,3 +2911,531 @@ pub fn uyvy_jpeg_encode_mcu_rows_8x_band(
 
     w.finish_band()
 }
+
+/// Validates aligned-`u32` source dimensions for exact `4:1` center-sampled JPEG band encoders
+/// (`ox * 4 + 2, oy * 4 + 2`), returning `(out_w, out_h) = (src_width_px >> 2, src_height >> 2)`.
+#[inline]
+fn check_u32_4x_dims(
+    src_len_u32: usize,
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+) -> Option<(usize, usize)> {
+    if src_width_px < 4 || (src_width_px & 1) != 0 || src_height < 4 {
+        return None;
+    }
+    let out_w = src_width_px >> 2;
+    let out_h = src_height >> 2;
+    if out_w == 0 || out_h == 0 || out_w > 65535 || out_h > 65535 {
+        return None;
+    }
+    let src_words = src_width_px >> 1;
+    if src_stride_u32 < src_words {
+        return None;
+    }
+    let req_src = (src_height - 1)
+        .checked_mul(src_stride_u32)?
+        .checked_add(src_words)?;
+    if src_len_u32 < req_src {
+        return None;
+    }
+    Some((out_w, out_h))
+}
+
+/// Loads one 8-row half of a 16x16 4:2:0 MCU from aligned-`u32` little-endian `RGB565` at exact
+/// `4:1` center-sampled coordinates `(ox * 4 + 2, oy * 4 + 2)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn load_rgb565_le_4x_mcu_half(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    interior: bool,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_row_base: usize,
+) {
+    for cr_off in 0..4 {
+        let r0 = cr_off << 1;
+        let r1 = r0 + 1;
+        let c_idx = (c_row_base + cr_off) << 3;
+        if interior {
+            let off0 = (((by + r0) << 2) + 2) * src_stride_u32 + (bx << 1);
+            let off1 = (((by + r1) << 2) + 2) * src_stride_u32 + (bx << 1);
+            let row0 = src_u32[off0..off0 + 32].as_chunks::<4>().0;
+            let row1 = src_u32[off1..off1 + 32].as_chunks::<4>().0;
+            for cc in 0..8 {
+                let (r00, g00, b00) = unpack_rgb565_le((row0[cc][1] & 0xFFFF) as u16);
+                let (r01, g01, b01) = unpack_rgb565_le((row0[cc][3] & 0xFFFF) as u16);
+                let (r10, g10, b10) = unpack_rgb565_le((row1[cc][1] & 0xFFFF) as u16);
+                let (r11, g11, b11) = unpack_rgb565_le((row1[cc][3] & 0xFFFF) as u16);
+
+                let y00 = luma_shifted(r00, g00, b00);
+                let y01 = luma_shifted(r01, g01, b01);
+                let y10 = luma_shifted(r10, g10, b10);
+                let y11 = luma_shifted(r11, g11, b11);
+
+                if cc < 4 {
+                    let lx = cc << 1;
+                    y_left[(r0 << 3) + lx] = y00;
+                    y_left[(r0 << 3) + lx + 1] = y01;
+                    y_left[(r1 << 3) + lx] = y10;
+                    y_left[(r1 << 3) + lx + 1] = y11;
+                } else {
+                    let rx = (cc - 4) << 1;
+                    y_right[(r0 << 3) + rx] = y00;
+                    y_right[(r0 << 3) + rx + 1] = y01;
+                    y_right[(r1 << 3) + rx] = y10;
+                    y_right[(r1 << 3) + rx + 1] = y11;
+                }
+
+                let (cb_v, cr_v) = chroma_shifted(
+                    r00 + r01 + r10 + r11,
+                    g00 + g01 + g10 + g11,
+                    b00 + b01 + b10 + b11,
+                );
+                cb[c_idx + cc] = cb_v;
+                cr[c_idx + cc] = cr_v;
+            }
+        } else {
+            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
+            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
+            let off0 = ((oy0 << 2) + 2) * src_stride_u32;
+            let off1 = ((oy1 << 2) + 2) * src_stride_u32;
+            for cc in 0..8 {
+                let raw0 = bx + (cc << 1);
+                let raw1 = raw0 + 1;
+                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
+                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
+                let wx0 = (ox0 << 1) + 1;
+                let wx1 = (ox1 << 1) + 1;
+
+                let (r00, g00, b00) = unpack_rgb565_le((src_u32[off0 + wx0] & 0xFFFF) as u16);
+                let (r01, g01, b01) = unpack_rgb565_le((src_u32[off0 + wx1] & 0xFFFF) as u16);
+                let (r10, g10, b10) = unpack_rgb565_le((src_u32[off1 + wx0] & 0xFFFF) as u16);
+                let (r11, g11, b11) = unpack_rgb565_le((src_u32[off1 + wx1] & 0xFFFF) as u16);
+
+                let y00 = luma_shifted(r00, g00, b00);
+                let y01 = luma_shifted(r01, g01, b01);
+                let y10 = luma_shifted(r10, g10, b10);
+                let y11 = luma_shifted(r11, g11, b11);
+
+                if cc < 4 {
+                    let lx = cc << 1;
+                    y_left[(r0 << 3) + lx] = y00;
+                    y_left[(r0 << 3) + lx + 1] = y01;
+                    y_left[(r1 << 3) + lx] = y10;
+                    y_left[(r1 << 3) + lx + 1] = y11;
+                } else {
+                    let rx = (cc - 4) << 1;
+                    y_right[(r0 << 3) + rx] = y00;
+                    y_right[(r0 << 3) + rx + 1] = y01;
+                    y_right[(r1 << 3) + rx] = y10;
+                    y_right[(r1 << 3) + rx + 1] = y11;
+                }
+
+                let (cb_v, cr_v) = chroma_shifted(
+                    r00 + r01 + r10 + r11,
+                    g00 + g01 + g10 + g11,
+                    b00 + b01 + b10 + b11,
+                );
+                cb[c_idx + cc] = cb_v;
+                cr[c_idx + cc] = cr_v;
+            }
+        }
+    }
+}
+
+/// Encodes exact `4:1` center-sampled aligned-`u32` little-endian `RGB565` 4:2:0 baseline JPEG
+/// MCU rows `mcu_row_range` (`16` output pixel rows per MCU row, output dimensions
+/// `(src_width_px >> 2, src_height >> 2)`, e.g. `640×360 -> 160×90` = `10×6` MCUs or
+/// `1280×720 -> 320×180` = `20×12` MCUs) as an independent byte-aligned entropy-coded restart
+/// band (DC predictors start at `0`, trailing partial byte `1`-padded per ITU-T T.81 F.1.2.3, no
+/// headers, no `RST`/`EOI`).
+///
+/// Interior 16×16 MCUs read only 16 of every 64 source rows (`(oy << 2) + 2`) and 16 of every 32
+/// `u32` words (`row[cc][1]` and `row[cc][3]` via `as_chunks::<4>()`) with zero Q16 coordinates,
+/// zero clamps, and zero per-pixel bounds checks. Edge partial MCUs pad cleanly by edge
+/// replication. Directly composable with [`jpeg_restart_interval_mcus`],
+/// [`jpeg_write_headers_with_dri`], and [`jpeg_stitch_restart_bands`] for lock-free multi-core
+/// encoding (pure `#![no_std]`, zero heap, zero floats, zero division, zero `core::fmt`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_le_jpeg_encode_mcu_rows_4x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    quality: u8,
+    mcu_row_range: Range<usize>,
+    out: &mut [u8],
+) -> Option<usize> {
+    let (out_w, out_h) =
+        check_u32_4x_dims(src_u32.len(), src_stride_u32, src_width_px, src_height)?;
+    let total_mcu_rows = out_h.div_ceil(16);
+    if mcu_row_range.start > mcu_row_range.end || mcu_row_range.end > total_mcu_rows {
+        return None;
+    }
+    if mcu_row_range.is_empty() {
+        return Some(0);
+    }
+
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    let mut preds = [0i32; 3];
+    let mut y_left = scratch_block_i32(src_stride_u32);
+    let mut y_right = scratch_block_i32(src_width_px);
+    let mut cb = scratch_block_i32(src_height);
+    let mut cr = scratch_block_i32(out_w);
+    let last_ox = out_w - 1;
+    let last_oy = out_h - 1;
+
+    for mcu_y in mcu_row_range {
+        let by = mcu_y << 4;
+        let full_y = by + 16 <= out_h;
+        let mut bx = 0usize;
+        while bx < out_w {
+            let interior = full_y && bx + 16 <= out_w;
+
+            load_rgb565_le_4x_mcu_half(
+                src_u32,
+                src_stride_u32,
+                last_ox,
+                last_oy,
+                bx,
+                by,
+                interior,
+                &mut y_left,
+                &mut y_right,
+                &mut cb,
+                &mut cr,
+                0,
+            );
+            encode_block(
+                &mut w,
+                &mut y_left,
+                &qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+            encode_block(
+                &mut w,
+                &mut y_right,
+                &qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+
+            load_rgb565_le_4x_mcu_half(
+                src_u32,
+                src_stride_u32,
+                last_ox,
+                last_oy,
+                bx,
+                by + 8,
+                interior,
+                &mut y_left,
+                &mut y_right,
+                &mut cb,
+                &mut cr,
+                4,
+            );
+            encode_block(
+                &mut w,
+                &mut y_left,
+                &qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+            encode_block(
+                &mut w,
+                &mut y_right,
+                &qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+
+            encode_block(
+                &mut w,
+                &mut cb,
+                &qt_c,
+                &DC_CHROMA_LUT,
+                &AC_CHROMA_LUT,
+                &mut preds[1],
+            );
+            encode_block(
+                &mut w,
+                &mut cr,
+                &qt_c,
+                &DC_CHROMA_LUT,
+                &AC_CHROMA_LUT,
+                &mut preds[2],
+            );
+            if w.is_overflow() {
+                return None;
+            }
+            bx += 16;
+        }
+    }
+
+    w.finish_band()
+}
+
+/// Loads one 8-row half of a 16x16 4:2:0 MCU from aligned-`u32` `UYVY` (`[U0, Y0, V0, Y1]`) at
+/// exact `4:1` center-sampled coordinates `(ox * 4 + 2, oy * 4 + 2)` with zero RGB->YCbCr
+/// conversion and SWAR 2×2 chroma averaging.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn load_uyvy_4x_mcu_half(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    interior: bool,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_row_base: usize,
+) {
+    const UV_MASK: u32 = 0x00FF_00FF;
+    for cr_off in 0..4 {
+        let r0 = cr_off << 1;
+        let r1 = r0 + 1;
+        let c_idx = (c_row_base + cr_off) << 3;
+        if interior {
+            let off0 = (((by + r0) << 2) + 2) * src_stride_u32 + (bx << 1);
+            let off1 = (((by + r1) << 2) + 2) * src_stride_u32 + (bx << 1);
+            let row0 = src_u32[off0..off0 + 32].as_chunks::<4>().0;
+            let row1 = src_u32[off1..off1 + 32].as_chunks::<4>().0;
+            for cc in 0..8 {
+                let w00 = row0[cc][1];
+                let w01 = row0[cc][3];
+                let w10 = row1[cc][1];
+                let w11 = row1[cc][3];
+
+                let y00 = (((w00 >> 8) & 0xFF) as i32) - 128;
+                let y01 = (((w01 >> 8) & 0xFF) as i32) - 128;
+                let y10 = (((w10 >> 8) & 0xFF) as i32) - 128;
+                let y11 = (((w11 >> 8) & 0xFF) as i32) - 128;
+
+                if cc < 4 {
+                    let lx = cc << 1;
+                    y_left[(r0 << 3) + lx] = y00;
+                    y_left[(r0 << 3) + lx + 1] = y01;
+                    y_left[(r1 << 3) + lx] = y10;
+                    y_left[(r1 << 3) + lx + 1] = y11;
+                } else {
+                    let rx = (cc - 4) << 1;
+                    y_right[(r0 << 3) + rx] = y00;
+                    y_right[(r0 << 3) + rx + 1] = y01;
+                    y_right[(r1 << 3) + rx] = y10;
+                    y_right[(r1 << 3) + rx + 1] = y11;
+                }
+
+                let uv = (w00 & UV_MASK)
+                    + (w01 & UV_MASK)
+                    + (w10 & UV_MASK)
+                    + (w11 & UV_MASK)
+                    + 0x0002_0002;
+                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
+                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
+            }
+        } else {
+            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
+            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
+            let off0 = ((oy0 << 2) + 2) * src_stride_u32;
+            let off1 = ((oy1 << 2) + 2) * src_stride_u32;
+            for cc in 0..8 {
+                let raw0 = bx + (cc << 1);
+                let raw1 = raw0 + 1;
+                let ox0 = if raw0 < last_ox { raw0 } else { last_ox };
+                let ox1 = if raw1 < last_ox { raw1 } else { last_ox };
+                let wx0 = (ox0 << 1) + 1;
+                let wx1 = (ox1 << 1) + 1;
+
+                let w00 = src_u32[off0 + wx0];
+                let w01 = src_u32[off0 + wx1];
+                let w10 = src_u32[off1 + wx0];
+                let w11 = src_u32[off1 + wx1];
+
+                let y00 = (((w00 >> 8) & 0xFF) as i32) - 128;
+                let y01 = (((w01 >> 8) & 0xFF) as i32) - 128;
+                let y10 = (((w10 >> 8) & 0xFF) as i32) - 128;
+                let y11 = (((w11 >> 8) & 0xFF) as i32) - 128;
+
+                if cc < 4 {
+                    let lx = cc << 1;
+                    y_left[(r0 << 3) + lx] = y00;
+                    y_left[(r0 << 3) + lx + 1] = y01;
+                    y_left[(r1 << 3) + lx] = y10;
+                    y_left[(r1 << 3) + lx + 1] = y11;
+                } else {
+                    let rx = (cc - 4) << 1;
+                    y_right[(r0 << 3) + rx] = y00;
+                    y_right[(r0 << 3) + rx + 1] = y01;
+                    y_right[(r1 << 3) + rx] = y10;
+                    y_right[(r1 << 3) + rx + 1] = y11;
+                }
+
+                let uv = (w00 & UV_MASK)
+                    + (w01 & UV_MASK)
+                    + (w10 & UV_MASK)
+                    + (w11 & UV_MASK)
+                    + 0x0002_0002;
+                cb[c_idx + cc] = (((uv >> 2) & 0xFF) as i32) - 128;
+                cr[c_idx + cc] = (((uv >> 18) & 0xFF) as i32) - 128;
+            }
+        }
+    }
+}
+
+/// Encodes exact `4:1` center-sampled aligned-`u32` `UYVY` (`[U0, Y0, V0, Y1]`) 4:2:0 baseline
+/// JPEG MCU rows `mcu_row_range` (`16` output pixel rows per MCU row, output dimensions
+/// `(src_width_px >> 2, src_height >> 2)`, e.g. `640×360 -> 160×90` = `10×6` MCUs or
+/// `1280×720 -> 320×180` = `20×12` MCUs) as an independent byte-aligned entropy-coded restart
+/// band (DC predictors start at `0`, trailing partial byte `1`-padded per ITU-T T.81 F.1.2.3, no
+/// headers, no `RST`/`EOI`).
+///
+/// Extracts `Y`, `Cb`, and `Cr` directly from `UYVY` words with zero RGB565->YCbCr conversion and
+/// SWAR 2×2 chroma averaging, reading only 16 of every 64 source rows and 16 of every 32 `u32`
+/// words per interior MCU (`row[cc][1]` and `row[cc][3]` via `as_chunks::<4>()`, zero per-pixel
+/// bounds checks). Directly composable with [`jpeg_restart_interval_mcus`],
+/// [`jpeg_write_headers_with_dri`], and [`jpeg_stitch_restart_bands`] for lock-free multi-core
+/// encoding (pure `#![no_std]`, zero heap, zero floats, zero division, zero `core::fmt`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_jpeg_encode_mcu_rows_4x_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    quality: u8,
+    mcu_row_range: Range<usize>,
+    out: &mut [u8],
+) -> Option<usize> {
+    let (out_w, out_h) =
+        check_u32_4x_dims(src_u32.len(), src_stride_u32, src_width_px, src_height)?;
+    let total_mcu_rows = out_h.div_ceil(16);
+    if mcu_row_range.start > mcu_row_range.end || mcu_row_range.end > total_mcu_rows {
+        return None;
+    }
+    if mcu_row_range.is_empty() {
+        return Some(0);
+    }
+
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    let mut preds = [0i32; 3];
+    let mut y_left = scratch_block_i32(src_stride_u32);
+    let mut y_right = scratch_block_i32(src_width_px);
+    let mut cb = scratch_block_i32(src_height);
+    let mut cr = scratch_block_i32(out_w);
+    let last_ox = out_w - 1;
+    let last_oy = out_h - 1;
+
+    for mcu_y in mcu_row_range {
+        let by = mcu_y << 4;
+        let full_y = by + 16 <= out_h;
+        let mut bx = 0usize;
+        while bx < out_w {
+            let interior = full_y && bx + 16 <= out_w;
+
+            load_uyvy_4x_mcu_half(
+                src_u32,
+                src_stride_u32,
+                last_ox,
+                last_oy,
+                bx,
+                by,
+                interior,
+                &mut y_left,
+                &mut y_right,
+                &mut cb,
+                &mut cr,
+                0,
+            );
+            encode_block(
+                &mut w,
+                &mut y_left,
+                &qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+            encode_block(
+                &mut w,
+                &mut y_right,
+                &qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+
+            load_uyvy_4x_mcu_half(
+                src_u32,
+                src_stride_u32,
+                last_ox,
+                last_oy,
+                bx,
+                by + 8,
+                interior,
+                &mut y_left,
+                &mut y_right,
+                &mut cb,
+                &mut cr,
+                4,
+            );
+            encode_block(
+                &mut w,
+                &mut y_left,
+                &qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+            encode_block(
+                &mut w,
+                &mut y_right,
+                &qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+
+            encode_block(
+                &mut w,
+                &mut cb,
+                &qt_c,
+                &DC_CHROMA_LUT,
+                &AC_CHROMA_LUT,
+                &mut preds[1],
+            );
+            encode_block(
+                &mut w,
+                &mut cr,
+                &qt_c,
+                &DC_CHROMA_LUT,
+                &AC_CHROMA_LUT,
+                &mut preds[2],
+            );
+            if w.is_overflow() {
+                return None;
+            }
+            bx += 16;
+        }
+    }
+
+    w.finish_band()
+}
