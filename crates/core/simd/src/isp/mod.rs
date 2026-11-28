@@ -18,7 +18,11 @@ pub mod half;
 pub mod poly;
 pub mod scalar;
 
-pub use crate::jpeg_enc::{r8_to_jpeg, rgb565_le_to_jpeg, uyvy_to_jpeg, uyvy_to_jpeg_decimated};
+pub use crate::jpeg_enc::{
+    jpeg_restart_interval_mcus, jpeg_stitch_restart_bands, jpeg_write_headers_with_dri,
+    r8_jpeg_encode_mcu_rows_band, r8_to_jpeg, rgb565_jpeg_encode_mcu_rows_band, rgb565_le_to_jpeg,
+    uyvy_jpeg_encode_mcu_rows_band, uyvy_to_jpeg, uyvy_to_jpeg_decimated,
+};
 pub use crate::mcu::{
     Affine2x3Q12, BRIEF256_PATCH_RADIUS, BTC4X4_DELTA_RECORD_BYTES, BatteryIconStyle, Blob,
     BlobConnectivity, BlobMoments, BlobOverlayStyle, Brief256, BriefMatch, BrightSpotQ4, Btc4x4,
@@ -101,6 +105,7 @@ pub use ae_awb::{
     compute_ae_exposure_step, compute_gray_world_gains_q8, histogram_r8_band, luma_stats_r8_band,
     motion_diff_r8_band, r8_histogram_256, r8_otsu_threshold, r8_otsu_threshold_image,
     sharpen_3x3_r8_band, sharpen_3x3_r8_row, uyvy_ae_stats_band, uyvy_to_r8_decimated_band,
+    uyvy_to_rgb565_le_decimated_band,
 };
 pub use bayer8::{
     Bayer3aStats, Rgb565WbLut, VignetteModelQ8, bayer8_3a_stats_band, bayer8_crop_r8_band,

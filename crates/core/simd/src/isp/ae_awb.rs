@@ -3648,6 +3648,165 @@ pub fn uyvy_to_r8_decimated_band(
     }
 }
 
+/// Panic-free clamp of `i32` into `0..=255` as `u32` (zero `Ord::clamp`, zero `core::fmt`).
+#[inline(always)]
+const fn clamp_i32_u8(v: i32) -> u32 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u32
+    }
+}
+
+/// Full-range BT.601 `(Y, U, V)` to little-endian `RGB565` in the low 16 bits of `u32` (pure
+/// 32-bit integer arithmetic, zero float, zero `sb`).
+#[inline(always)]
+const fn bt601_yuv_to_rgb565_le(y: u32, u: u32, v: u32) -> u32 {
+    let yi = y as i32;
+    let d = u as i32 - 128;
+    let e = v as i32 - 128;
+    let r = clamp_i32_u8(yi + ((359 * e + 128) >> 8));
+    let g = clamp_i32_u8(yi + ((128 - 88 * d - 183 * e) >> 8));
+    let b = clamp_i32_u8(yi + ((454 * d + 128) >> 8));
+    ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` box decimation + full-range BT.601 conversion from
+/// packed `YUV422` `UYVY` (`[U0, Y0, V0, Y1]` per `u32`) directly to little-endian `RGB565`
+/// (`2` pixels per `u32`: `lo16 | (hi16 << 16)`) at `2x` or `4x` scale.
+///
+/// Processes output rows in `dst_y_range` and writes them into `dst_band_u32` starting at row `0`
+/// (compatible with 2-core / N-core band splitting). Requires `decimation` in `{2, 4}` and
+/// `dst_width_px` to be a multiple of `2`; returns without writing on invalid dimensions or
+/// insufficient buffer lengths (zero float, zero 64-bit div, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_rgb565_le_decimated_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    dst_width_px: usize,
+    decimation: usize,
+    dst_y_range: Range<usize>,
+) {
+    if !matches!(decimation, 2 | 4)
+        || dst_width_px == 0
+        || (dst_width_px & 1) != 0
+        || dst_y_range.is_empty()
+    {
+        return;
+    }
+    let dst_words = dst_width_px / 2;
+    let src_words = if decimation == 2 {
+        dst_width_px
+    } else {
+        dst_width_px * 2
+    };
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
+    let out_rows = dst_y_range.end - dst_y_range.start;
+    let Some(last_src_row) = dst_y_range
+        .end
+        .checked_mul(decimation)
+        .and_then(|n| n.checked_sub(1))
+    else {
+        return;
+    };
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    const MASK: u32 = 0x00FF_00FF;
+    let y_start = dst_y_range.start;
+
+    if decimation == 2 {
+        for oy in dst_y_range {
+            let sr0 = (oy * 2) * src_stride_u32;
+            let sr1 = sr0 + src_stride_u32;
+            let r0 = &src_u32[sr0..sr0 + src_words];
+            let r1 = &src_u32[sr1..sr1 + src_words];
+            let drow = &mut dst_band_u32
+                [(oy - y_start) * dst_stride_u32..(oy - y_start) * dst_stride_u32 + dst_words];
+            for (dw, d) in drow.iter_mut().enumerate() {
+                let s = dw * 2;
+                let a0 = r0[s];
+                let b0 = r1[s];
+                let y0_acc = ((a0 >> 8) & MASK) + ((b0 >> 8) & MASK);
+                let uv0_acc = (a0 & MASK) + (b0 & MASK);
+                let p0 = bt601_yuv_to_rgb565_le(
+                    ((y0_acc & 0xFFFF) + (y0_acc >> 16) + 2) >> 2,
+                    ((uv0_acc & 0xFFFF) + 1) >> 1,
+                    ((uv0_acc >> 16) + 1) >> 1,
+                );
+
+                let a1 = r0[s + 1];
+                let b1 = r1[s + 1];
+                let y1_acc = ((a1 >> 8) & MASK) + ((b1 >> 8) & MASK);
+                let uv1_acc = (a1 & MASK) + (b1 & MASK);
+                let p1 = bt601_yuv_to_rgb565_le(
+                    ((y1_acc & 0xFFFF) + (y1_acc >> 16) + 2) >> 2,
+                    ((uv1_acc & 0xFFFF) + 1) >> 1,
+                    ((uv1_acc >> 16) + 1) >> 1,
+                );
+                *d = p0 | (p1 << 16);
+            }
+        }
+    } else {
+        for oy in dst_y_range {
+            let sr0 = (oy * 4) * src_stride_u32;
+            let r0 = &src_u32[sr0..sr0 + src_words];
+            let r1 = &src_u32[sr0 + src_stride_u32..sr0 + src_stride_u32 + src_words];
+            let r2 = &src_u32[sr0 + 2 * src_stride_u32..sr0 + 2 * src_stride_u32 + src_words];
+            let r3 = &src_u32[sr0 + 3 * src_stride_u32..sr0 + 3 * src_stride_u32 + src_words];
+            let drow = &mut dst_band_u32
+                [(oy - y_start) * dst_stride_u32..(oy - y_start) * dst_stride_u32 + dst_words];
+            for (dw, d) in drow.iter_mut().enumerate() {
+                let s = dw * 4;
+                let mut y0_acc = 0u32;
+                let mut uv0_acc = 0u32;
+                let mut y1_acc = 0u32;
+                let mut uv1_acc = 0u32;
+                for row in [r0, r1, r2, r3] {
+                    let w0 = row[s];
+                    let w1 = row[s + 1];
+                    y0_acc += ((w0 >> 8) & MASK) + ((w1 >> 8) & MASK);
+                    uv0_acc += (w0 & MASK) + (w1 & MASK);
+                    let w2 = row[s + 2];
+                    let w3 = row[s + 3];
+                    y1_acc += ((w2 >> 8) & MASK) + ((w3 >> 8) & MASK);
+                    uv1_acc += (w2 & MASK) + (w3 & MASK);
+                }
+                let p0 = bt601_yuv_to_rgb565_le(
+                    ((y0_acc & 0xFFFF) + (y0_acc >> 16) + 8) >> 4,
+                    ((uv0_acc & 0xFFFF) + 4) >> 3,
+                    ((uv0_acc >> 16) + 4) >> 3,
+                );
+                let p1 = bt601_yuv_to_rgb565_le(
+                    ((y1_acc & 0xFFFF) + (y1_acc >> 16) + 8) >> 4,
+                    ((uv1_acc & 0xFFFF) + 4) >> 3,
+                    ((uv1_acc >> 16) + 4) >> 3,
+                );
+                *d = p0 | (p1 << 16);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5163,6 +5322,139 @@ mod tests {
         uyvy_to_r8_decimated_band(&[0u32; 64], 8, &mut guard, 2, 8, 3, 0..2);
         uyvy_to_r8_decimated_band(&[0u32; 64], 8, &mut guard, 2, 6, 2, 0..2);
         uyvy_to_r8_decimated_band(&[0u32; 4], 8, &mut guard, 2, 8, 2, 0..2);
+        assert_eq!(guard, [0xCAFE_BABEu32; 8]);
+    }
+
+    #[test]
+    fn uyvy_to_rgb565_le_decimated_band_matches_bt601_box_oracle_and_splits() {
+        let mut x = 0xA24B_AED4_963E_E407u64;
+        let mut next_u8 = || -> u8 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        };
+
+        for &(dst_w, dst_h, decim) in &[
+            (2usize, 3usize, 2usize),
+            (18, 11, 2),
+            (64, 19, 2),
+            (2, 3, 4),
+            (22, 13, 4),
+            (80, 17, 4),
+        ] {
+            let src_w = dst_w * decim;
+            let src_h = dst_h * decim;
+            let src_words = src_w / 2;
+            let src_stride = src_words + 5;
+            let dst_words = dst_w / 2;
+            let dst_stride = dst_words + 3;
+
+            let mut src_bytes = vec![0xA5u8; src_h * src_stride * 4];
+            for y in 0..src_h {
+                for p in 0..src_words {
+                    let o = (y * src_stride + p) * 4;
+                    src_bytes[o] = next_u8();
+                    src_bytes[o + 1] = next_u8();
+                    src_bytes[o + 2] = next_u8();
+                    src_bytes[o + 3] = next_u8();
+                }
+            }
+            let src_u32: Vec<u32> = src_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| u32::from_le_bytes(c))
+                .collect();
+
+            // Naive byte-level BT.601 box-average oracle.
+            let mut want = vec![0x5A5A5A5Au32; dst_h * dst_stride];
+            let y_area = (decim * decim) as u32;
+            let uv_area = (decim * (decim / 2)) as u32;
+            for oy in 0..dst_h {
+                for dw in 0..dst_words {
+                    let mut p = [0u32; 2];
+                    for (k, slot) in p.iter_mut().enumerate() {
+                        let ox = dw * 2 + k;
+                        let (mut y_sum, mut u_sum, mut v_sum) = (0u32, 0u32, 0u32);
+                        for dy in 0..decim {
+                            let sy = oy * decim + dy;
+                            for mp_dx in 0..(decim / 2) {
+                                let mp_x = ox * (decim / 2) + mp_dx;
+                                let o = (sy * src_stride + mp_x) * 4;
+                                u_sum += u32::from(src_bytes[o]);
+                                y_sum += u32::from(src_bytes[o + 1]) + u32::from(src_bytes[o + 3]);
+                                v_sum += u32::from(src_bytes[o + 2]);
+                            }
+                        }
+                        let y_avg = (y_sum + y_area / 2) / y_area;
+                        let u_avg = (u_sum + uv_area / 2) / uv_area;
+                        let v_avg = (v_sum + uv_area / 2) / uv_area;
+                        *slot = bt601_yuv_to_rgb565_le(y_avg, u_avg, v_avg);
+                    }
+                    want[oy * dst_stride + dw] = p[0] | (p[1] << 16);
+                }
+            }
+
+            let mut got = vec![0x5A5A5A5Au32; dst_h * dst_stride];
+            uyvy_to_rgb565_le_decimated_band(
+                &src_u32,
+                src_stride,
+                &mut got,
+                dst_stride,
+                dst_w,
+                decim,
+                0..dst_h,
+            );
+            assert_eq!(
+                got, want,
+                "uyvy_to_rgb565_le_decim {decim}x {dst_w}x{dst_h}"
+            );
+
+            // 3-way band split parity.
+            let s1 = 1.min(dst_h);
+            let s2 = (dst_h / 2).max(s1);
+            let mut split = vec![0x5A5A5A5Au32; dst_h * dst_stride];
+            let (b0, rest) = split.split_at_mut(s1 * dst_stride);
+            let (b1, b2) = rest.split_at_mut((s2 - s1) * dst_stride);
+            uyvy_to_rgb565_le_decimated_band(
+                &src_u32,
+                src_stride,
+                b0,
+                dst_stride,
+                dst_w,
+                decim,
+                0..s1,
+            );
+            uyvy_to_rgb565_le_decimated_band(
+                &src_u32,
+                src_stride,
+                b1,
+                dst_stride,
+                dst_w,
+                decim,
+                s1..s2,
+            );
+            uyvy_to_rgb565_le_decimated_band(
+                &src_u32,
+                src_stride,
+                b2,
+                dst_stride,
+                dst_w,
+                decim,
+                s2..dst_h,
+            );
+            assert_eq!(
+                split, want,
+                "uyvy_to_rgb565_le_decim split {decim}x {dst_w}x{dst_h}"
+            );
+        }
+
+        // Invalid parameters are safe no-ops.
+        let mut guard = [0xCAFE_BABEu32; 8];
+        uyvy_to_rgb565_le_decimated_band(&[0u32; 64], 8, &mut guard, 4, 8, 3, 0..2);
+        uyvy_to_rgb565_le_decimated_band(&[0u32; 64], 8, &mut guard, 4, 7, 2, 0..2);
+        uyvy_to_rgb565_le_decimated_band(&[0u32; 4], 8, &mut guard, 4, 8, 2, 0..2);
         assert_eq!(guard, [0xCAFE_BABEu32; 8]);
     }
 }

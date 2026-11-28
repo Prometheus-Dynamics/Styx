@@ -300,6 +300,23 @@ impl<'a> BitReader<'a> {
         panic!("invalid Huffman code in JPEG scan");
     }
 
+    fn expect_restart_marker(&mut self, expected_idx: usize) {
+        while self.bits > 0 {
+            assert_eq!(self.next_bit(), 1, "non-1 padding bit before RST");
+        }
+        assert!(self.pos + 2 <= self.data.len(), "truncated RST marker");
+        assert_eq!(self.data[self.pos], 0xFF, "missing 0xFF before RST");
+        let expected_marker = 0xD0 + ((expected_idx & 7) as u8);
+        assert_eq!(
+            self.data[self.pos + 1],
+            expected_marker,
+            "expected RST{} (0xFF {expected_marker:02X}), got 0xFF {:02X}",
+            expected_idx & 7,
+            self.data[self.pos + 1]
+        );
+        self.pos += 2;
+    }
+
     fn verify_padding_and_eoi(&mut self) {
         // Remaining bits in the current byte must be 1-padded per T.81 F.1.2.3.
         while self.bits > 0 {
@@ -370,6 +387,7 @@ fn decode_baseline_jpeg(data: &[u8]) -> DecodedJpeg {
     let mut comps = 0usize;
     let mut comp_info = [(0u8, 0u8, 0u8); 3]; // (h_samp, v_samp, qt_id)
     let mut saw_app0 = false;
+    let mut restart_interval = 0usize;
     let mut scan_start = None;
     let mut comp_huff = [(0usize, 0usize); 3]; // (dc_id, ac_id)
 
@@ -434,6 +452,10 @@ fn decode_baseline_jpeg(data: &[u8]) -> DecodedJpeg {
                     }
                 }
             }
+            0xDD => {
+                assert_eq!(payload.len(), 2, "DRI length");
+                restart_interval = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+            }
             0xDA => {
                 assert_eq!(usize::from(payload[0]), comps);
                 for i in 0..comps {
@@ -491,6 +513,9 @@ fn decode_baseline_jpeg(data: &[u8]) -> DecodedJpeg {
         let mut img = vec![0u8; width * height];
         let mcu_w = width.div_ceil(8);
         let mcu_h = height.div_ceil(8);
+        let total_mcus = mcu_w * mcu_h;
+        let mut mcu_idx = 0usize;
+        let mut rst_idx = 0usize;
         for my in 0..mcu_h {
             for mx in 0..mcu_w {
                 let blk = decode_block(
@@ -512,6 +537,15 @@ fn decode_baseline_jpeg(data: &[u8]) -> DecodedJpeg {
                         }
                     }
                 }
+                mcu_idx += 1;
+                if restart_interval > 0
+                    && mcu_idx.is_multiple_of(restart_interval)
+                    && mcu_idx < total_mcus
+                {
+                    br.expect_restart_marker(rst_idx);
+                    rst_idx += 1;
+                    preds = [0; 3];
+                }
             }
         }
         img
@@ -522,6 +556,9 @@ fn decode_baseline_jpeg(data: &[u8]) -> DecodedJpeg {
         let mut img = vec![0u8; width * height * 3];
         let mcu_w = width.div_ceil(16);
         let mcu_h = height.div_ceil(16);
+        let total_mcus = mcu_w * mcu_h;
+        let mut mcu_idx = 0usize;
+        let mut rst_idx = 0usize;
         for my in 0..mcu_h {
             for mx in 0..mcu_w {
                 let y00 = decode_block(
@@ -588,6 +625,15 @@ fn decode_baseline_jpeg(data: &[u8]) -> DecodedJpeg {
                         img[dst + 1] = g8;
                         img[dst + 2] = b8;
                     }
+                }
+                mcu_idx += 1;
+                if restart_interval > 0
+                    && mcu_idx.is_multiple_of(restart_interval)
+                    && mcu_idx < total_mcus
+                {
+                    br.expect_restart_marker(rst_idx);
+                    rst_idx += 1;
+                    preds = [0; 3];
                 }
             }
         }
@@ -929,4 +975,154 @@ fn jpeg_encoder_byte_stuffing_and_overflow_safety() {
         let dec = decode_baseline_jpeg(&out[..n]);
         assert_eq!((dec.width, dec.height), (19, 13));
     }
+}
+
+#[test]
+fn jpeg_dri_restart_bands_match_single_pass_bit_for_bit_decoded_pixels() {
+    // 1. Grayscale R8: 2-band (256x192, 320x240) and 11-band (wraps RST0..RST7 -> RST0..RST1).
+    for &(w, h, stride, band_mcu_rows) in &[
+        (256usize, 192usize, 272usize, 12usize), // 24 MCU rows -> 2 bands (12 + 12)
+        (320, 240, 320, 15),                     // 30 MCU rows -> 2 bands (15 + 15)
+        (320, 240, 336, 3),                      // 30 MCU rows -> 10 bands (wraps RST7 -> RST0)
+        (25, 19, 32, 2),                         // 3 MCU rows -> 2 bands (2 + 1)
+    ] {
+        let src = synth_r8(w, h, stride);
+        let mut single = vec![0u8; 64 * 1024];
+        let single_n = r8_to_jpeg(&src, w, h, stride, 60, &mut single).expect("single r8");
+        let dec_single = decode_baseline_jpeg(&single[..single_n]);
+
+        let ri = jpeg_restart_interval_mcus(w, false, band_mcu_rows).expect("dri");
+        let mut hdr = vec![0u8; 1024];
+        let hdr_n = jpeg_write_headers_with_dri(w, h, 60, false, ri, &mut hdr).expect("hdr");
+        let total_rows = h.div_ceil(8);
+        let mut band_bufs = Vec::new();
+        let mut r = 0usize;
+        while r < total_rows {
+            let end = (r + band_mcu_rows).min(total_rows);
+            let mut b = vec![0u8; 32 * 1024];
+            let bn = r8_jpeg_encode_mcu_rows_band(&src, w, h, stride, 60, r..end, &mut b)
+                .expect("r8 band");
+            b.truncate(bn);
+            band_bufs.push(b);
+            r = end;
+        }
+        let slices: Vec<&[u8]> = band_bufs.iter().map(Vec::as_slice).collect();
+        let mut stitched = vec![0u8; 64 * 1024];
+        let stitched_n =
+            jpeg_stitch_restart_bands(&hdr[..hdr_n], &slices, &mut stitched).expect("stitch r8");
+        let dec_stitched = decode_baseline_jpeg(&stitched[..stitched_n]);
+        assert_eq!(dec_stitched.pixels, dec_single.pixels, "r8 dri {w}x{h}");
+    }
+
+    // 2. RGB565 LE 4:2:0: 2-band on 256x192 (6+6), 320x240 (8+7 uneven last band!), 15-band
+    // (1 MCU row/band -> wraps RST0..RST7 -> RST0..RST5), and odd 25x19 (1+1).
+    for &(w, h, stride, band_mcu_rows) in &[
+        (256usize, 192usize, 264usize, 6usize),
+        (320, 240, 320, 8), // 15 MCU rows -> 8 + 7 (optimal dual-core split!)
+        (320, 240, 328, 1), // 15 bands -> exercises RST0..RST7 wrap
+        (25, 19, 31, 1),    // 2 bands on non-multiple-of-16
+    ] {
+        let (src, _) = synth_rgb565(w, h, stride);
+        let mut single = vec![0u8; 64 * 1024];
+        let single_n = rgb565_le_to_jpeg(&src, w, h, stride, 60, &mut single).expect("single rgb");
+        let dec_single = decode_baseline_jpeg(&single[..single_n]);
+
+        let ri = jpeg_restart_interval_mcus(w, true, band_mcu_rows).expect("dri");
+        let mut hdr = vec![0u8; 1024];
+        let hdr_n = jpeg_write_headers_with_dri(w, h, 60, true, ri, &mut hdr).expect("hdr");
+        let total_rows = h.div_ceil(16);
+        let mut band_bufs = Vec::new();
+        let mut r = 0usize;
+        while r < total_rows {
+            let end = (r + band_mcu_rows).min(total_rows);
+            let mut b = vec![0u8; 32 * 1024];
+            let bn = rgb565_jpeg_encode_mcu_rows_band(&src, w, h, stride, 60, r..end, &mut b)
+                .expect("rgb band");
+            b.truncate(bn);
+            band_bufs.push(b);
+            r = end;
+        }
+        let slices: Vec<&[u8]> = band_bufs.iter().map(Vec::as_slice).collect();
+        let mut stitched = vec![0u8; 64 * 1024];
+        let stitched_n =
+            jpeg_stitch_restart_bands(&hdr[..hdr_n], &slices, &mut stitched).expect("stitch rgb");
+        let dec_stitched = decode_baseline_jpeg(&stitched[..stitched_n]);
+        assert_eq!(dec_stitched.pixels, dec_single.pixels, "rgb565 dri {w}x{h}");
+    }
+
+    // 3. UYVY 4:2:0 (1x and 4x 1280x960->320x240) 2-band & 4-band parallel restart encoding.
+    for &(sw, sh, decim, band_mcu_rows) in &[
+        (320usize, 240usize, 1usize, 8usize),
+        (1280, 960, 4, 8), // dual-core 8+7 split -> 320x240
+        (1280, 960, 4, 4), // quad-core 4+4+4+3 split -> 320x240
+    ] {
+        let stride = sw * 2 + 16;
+        let mut uyvy = vec![0x80u8; sh * stride];
+        for y in 0..sh {
+            for p in 0..sw / 2 {
+                let x0 = p * 2;
+                let off = y * stride + p * 4;
+                uyvy[off] = (64 + (x0 * 120 / sw)) as u8;
+                uyvy[off + 1] = ((x0 * 180 / sw) + (y * 50 / sh) + 12) as u8;
+                uyvy[off + 2] = (64 + (y * 120 / sh)) as u8;
+                uyvy[off + 3] = (((x0 + 1) * 180 / sw) + (y * 50 / sh) + 12) as u8;
+            }
+        }
+        let (ow, oh) = (sw / decim, sh / decim);
+        let mut single = vec![0u8; 64 * 1024];
+        let single_n = uyvy_to_jpeg_decimated(&uyvy, sw, sh, stride, decim, 60, &mut single)
+            .expect("single uyvy");
+        let dec_single = decode_baseline_jpeg(&single[..single_n]);
+
+        let ri = jpeg_restart_interval_mcus(ow, true, band_mcu_rows).expect("dri");
+        let mut hdr = vec![0u8; 1024];
+        let hdr_n = jpeg_write_headers_with_dri(ow, oh, 60, true, ri, &mut hdr).expect("hdr");
+        let total_rows = oh.div_ceil(16);
+        let mut band_bufs = Vec::new();
+        let mut r = 0usize;
+        while r < total_rows {
+            let end = (r + band_mcu_rows).min(total_rows);
+            let mut b = vec![0u8; 32 * 1024];
+            let bn =
+                uyvy_jpeg_encode_mcu_rows_band(&uyvy, sw, sh, stride, decim, 60, r..end, &mut b)
+                    .expect("uyvy band");
+            b.truncate(bn);
+            band_bufs.push(b);
+            r = end;
+        }
+        let slices: Vec<&[u8]> = band_bufs.iter().map(Vec::as_slice).collect();
+        let mut stitched = vec![0u8; 64 * 1024];
+        let stitched_n =
+            jpeg_stitch_restart_bands(&hdr[..hdr_n], &slices, &mut stitched).expect("stitch uyvy");
+        let dec_stitched = decode_baseline_jpeg(&stitched[..stitched_n]);
+        assert_eq!(
+            dec_stitched.pixels, dec_single.pixels,
+            "uyvy {decim}x dri {ow}x{oh}"
+        );
+    }
+
+    // 4. Error / overflow edge cases return None cleanly without panicking.
+    let mut small_out = [0u8; 16];
+    assert_eq!(jpeg_restart_interval_mcus(0, true, 1), None);
+    assert_eq!(jpeg_restart_interval_mcus(320, true, 0), None);
+    assert_eq!(
+        jpeg_write_headers_with_dri(0, 16, 60, true, 8, &mut small_out),
+        None
+    );
+    assert_eq!(
+        jpeg_write_headers_with_dri(320, 240, 60, true, 160, &mut small_out),
+        None
+    );
+    assert_eq!(
+        jpeg_stitch_restart_bands(&[], &[&[1, 2]], &mut small_out),
+        None
+    );
+    assert_eq!(
+        jpeg_stitch_restart_bands(&[0xFF, 0xD8], &[], &mut small_out),
+        None
+    );
+    assert_eq!(
+        jpeg_stitch_restart_bands(&[0xFF, 0xD8], &[&[0u8; 20]], &mut small_out),
+        None
+    );
 }

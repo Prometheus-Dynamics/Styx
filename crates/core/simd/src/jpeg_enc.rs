@@ -4,6 +4,14 @@
 //! quantisation (zero division in the block loop), compile-time T.81 Annex K Huffman encode
 //! tables, and a 32-bit byte-stuffing bitstream writer with no heap allocation, no floating-point
 //! operations, no 64-bit arithmetic helpers, and no formatting machinery.
+//!
+//! Supports both single-pass whole-frame encoding ([`r8_to_jpeg`], [`rgb565_le_to_jpeg`],
+//! [`uyvy_to_jpeg`], [`uyvy_to_jpeg_decimated`]) and parallel multi-core split-band encoding via
+//! ITU-T T.81 restart markers ([`jpeg_write_headers_with_dri`], [`r8_jpeg_encode_mcu_rows_band`],
+//! [`rgb565_jpeg_encode_mcu_rows_band`], [`uyvy_jpeg_encode_mcu_rows_band`],
+//! [`jpeg_stitch_restart_bands`]).
+
+use core::ops::Range;
 
 /// Natural (row-major) index of each zig-zag position `0..64` (ITU-T T.81 Figure A.6).
 const ZIGZAG: [u8; 64] = [
@@ -233,6 +241,15 @@ impl<'a> BitWriter<'a> {
         }
     }
 
+    fn finish_band(mut self) -> Option<usize> {
+        self.flush_bits();
+        if self.overflow == 0 {
+            Some(self.pos)
+        } else {
+            None
+        }
+    }
+
     fn finish(mut self) -> Option<usize> {
         self.flush_bits();
         self.push_byte(0xFF);
@@ -245,14 +262,15 @@ impl<'a> BitWriter<'a> {
     }
 }
 
-/// Writes JFIF 1.01 headers (SOI, APP0, DQT, SOF0, DHT, SOS) for grayscale (`color == false`)
-/// or YCbCr 4:2:0 (`color == true`).
+/// Writes JFIF 1.01 headers (SOI, APP0, DQT, SOF0, DHT, optional DRI, SOS) for grayscale
+/// (`qt_c.is_none()`) or YCbCr 4:2:0 (`qt_c.is_some()`).
 fn write_headers(
     w: &mut BitWriter<'_>,
     width: u16,
     height: u16,
     qt_y: &QuantTable,
     qt_c: Option<&QuantTable>,
+    restart_interval_mcus: u16,
 ) {
     let color = qt_c.is_some();
     // SOI + APP0 JFIF 1.01 (no density, no thumbnail).
@@ -314,6 +332,14 @@ fn write_headers(
         w.push_byte(0x11);
         w.push_bytes(&AC_CHROMA_BITS);
         w.push_bytes(&AC_CHROMA_VALS);
+    }
+
+    // Optional DRI (Define Restart Interval, ITU-T T.81 B.2.4.4).
+    if restart_interval_mcus > 0 {
+        w.push_byte(0xFF);
+        w.push_byte(0xDD);
+        w.push_u16_be(4);
+        w.push_u16_be(restart_interval_mcus);
     }
 
     // SOS: single interleaved baseline scan.
@@ -543,39 +569,25 @@ fn check_dims(len: usize, width: usize, height: usize, stride: usize, min_row: u
     }
 }
 
-/// Encodes an 8-bit grayscale (`R8`) image as a baseline JFIF grayscale JPEG (1-component `SOF0`).
-///
-/// Partial 8x8 edge blocks are padded by repeating the last valid pixel horizontally and
-/// vertically. `quality` is clamped to `1..=100`.
-///
-/// Returns `Some(written_bytes)` on success, or `None` if `width`/`height` are outside
-/// `1..=65535`, `src` is smaller than `(height - 1) * stride + width`, or `out` is too small.
-pub fn r8_to_jpeg(
+/// Encodes `R8` MCU rows `mcu_row_range` (`8` pixel rows per MCU row) into `w` with DC predictor
+/// initialized to `0`. Returns `false` if `w` overflows.
+#[allow(clippy::too_many_arguments)]
+fn encode_r8_mcu_rows(
     src: &[u8],
     width: usize,
     height: usize,
     stride: usize,
-    quality: u8,
-    out: &mut [u8],
-) -> Option<usize> {
-    if !check_dims(src.len(), width, height, stride, width) {
-        return None;
-    }
-
-    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
-    let mut w = BitWriter::new(out);
-    write_headers(&mut w, width as u16, height as u16, &qt_y, None);
-    if w.is_overflow() {
-        return None;
-    }
-
+    qt_y: &QuantTable,
+    mcu_row_range: Range<usize>,
+    w: &mut BitWriter<'_>,
+) -> bool {
     let mut dc_pred = 0i32;
     let mut block = [0i32; 64];
     let last_x = width - 1;
     let last_y = height - 1;
 
-    let mut by = 0usize;
-    while by < height {
+    for mcu_y in mcu_row_range {
+        let by = mcu_y * 8;
         let full_y = by + 8 <= height;
         let mut bx = 0usize;
         while bx < width {
@@ -600,22 +612,85 @@ pub fn r8_to_jpeg(
                 }
             }
             encode_block(
-                &mut w,
+                w,
                 &mut block,
-                &qt_y,
+                qt_y,
                 &DC_LUMA_LUT,
                 &AC_LUMA_LUT,
                 &mut dc_pred,
             );
             if w.is_overflow() {
-                return None;
+                return false;
             }
             bx += 8;
         }
-        by += 8;
+    }
+    true
+}
+
+/// Encodes an 8-bit grayscale (`R8`) image as a baseline JFIF grayscale JPEG (1-component `SOF0`).
+///
+/// Partial 8x8 edge blocks are padded by repeating the last valid pixel horizontally and
+/// vertically. `quality` is clamped to `1..=100`.
+///
+/// Returns `Some(written_bytes)` on success, or `None` if `width`/`height` are outside
+/// `1..=65535`, `src` is smaller than `(height - 1) * stride + width`, or `out` is too small.
+pub fn r8_to_jpeg(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    quality: u8,
+    out: &mut [u8],
+) -> Option<usize> {
+    if !check_dims(src.len(), width, height, stride, width) {
+        return None;
     }
 
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    write_headers(&mut w, width as u16, height as u16, &qt_y, None, 0);
+    if w.is_overflow() {
+        return None;
+    }
+    let mcu_rows = height.div_ceil(8);
+    if !encode_r8_mcu_rows(src, width, height, stride, &qt_y, 0..mcu_rows, &mut w) {
+        return None;
+    }
     w.finish()
+}
+
+/// Encodes grayscale `R8` MCU rows `mcu_row_range` (`8` pixel rows per MCU row) as an independent
+/// byte-aligned entropy-coded restart band (DC predictor starts at `0`, trailing partial byte
+/// `1`-padded per ITU-T T.81 F.1.2.3, no headers, no `RST`/`EOI`).
+///
+/// Intended for parallel multi-core encoding combined via [`jpeg_write_headers_with_dri`] and
+/// [`jpeg_stitch_restart_bands`].
+pub fn r8_jpeg_encode_mcu_rows_band(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    quality: u8,
+    mcu_row_range: Range<usize>,
+    out: &mut [u8],
+) -> Option<usize> {
+    if !check_dims(src.len(), width, height, stride, width) {
+        return None;
+    }
+    let total_mcu_rows = height.div_ceil(8);
+    if mcu_row_range.start > mcu_row_range.end || mcu_row_range.end > total_mcu_rows {
+        return None;
+    }
+    if mcu_row_range.is_empty() {
+        return Some(0);
+    }
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    if !encode_r8_mcu_rows(src, width, height, stride, &qt_y, mcu_row_range, &mut w) {
+        return None;
+    }
+    w.finish_band()
 }
 
 /// Unpacks one little-endian `RGB565` pixel into 8-bit `(R, G, B)` via bit replication.
@@ -749,6 +824,124 @@ fn load_rgb565_mcu_half(
     }
 }
 
+/// Encodes `RGB565` LE 4:2:0 MCU rows `mcu_row_range` (`16` pixel rows per MCU row) into `w` with
+/// DC predictors initialized to `0`. Returns `false` if `w` overflows.
+#[allow(clippy::too_many_arguments)]
+fn encode_rgb565_mcu_rows(
+    src: &[u16],
+    width: usize,
+    height: usize,
+    stride_px: usize,
+    qt_y: &QuantTable,
+    qt_c: &QuantTable,
+    mcu_row_range: Range<usize>,
+    w: &mut BitWriter<'_>,
+) -> bool {
+    let mut preds = [0i32; 3];
+    let mut y_left = [0i32; 64];
+    let mut y_right = [0i32; 64];
+    let mut cb = [0i32; 64];
+    let mut cr = [0i32; 64];
+    let last_x = width - 1;
+    let last_y = height - 1;
+
+    for mcu_y in mcu_row_range {
+        let by = mcu_y * 16;
+        let full_y = by + 16 <= height;
+        let mut bx = 0usize;
+        while bx < width {
+            let interior = full_y && bx + 16 <= width;
+
+            // Top half of 16x16 MCU -> Y(0,0), Y(1,0) and rows 0..4 of Cb/Cr.
+            load_rgb565_mcu_half(
+                src,
+                stride_px,
+                last_x,
+                last_y,
+                bx,
+                by,
+                interior,
+                &mut y_left,
+                &mut y_right,
+                &mut cb,
+                &mut cr,
+                0,
+            );
+            encode_block(
+                w,
+                &mut y_left,
+                qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+            encode_block(
+                w,
+                &mut y_right,
+                qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+
+            // Bottom half of 16x16 MCU -> Y(0,1), Y(1,1) and rows 4..8 of Cb/Cr.
+            load_rgb565_mcu_half(
+                src,
+                stride_px,
+                last_x,
+                last_y,
+                bx,
+                by + 8,
+                interior,
+                &mut y_left,
+                &mut y_right,
+                &mut cb,
+                &mut cr,
+                4,
+            );
+            encode_block(
+                w,
+                &mut y_left,
+                qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+            encode_block(
+                w,
+                &mut y_right,
+                qt_y,
+                &DC_LUMA_LUT,
+                &AC_LUMA_LUT,
+                &mut preds[0],
+            );
+
+            // Chroma 8x8 blocks: Cb then Cr.
+            encode_block(
+                w,
+                &mut cb,
+                qt_c,
+                &DC_CHROMA_LUT,
+                &AC_CHROMA_LUT,
+                &mut preds[1],
+            );
+            encode_block(
+                w,
+                &mut cr,
+                qt_c,
+                &DC_CHROMA_LUT,
+                &AC_CHROMA_LUT,
+                &mut preds[2],
+            );
+            if w.is_overflow() {
+                return false;
+            }
+            bx += 16;
+        }
+    }
+    true
+}
+
 /// Encodes a little-endian `RGB565` image as a baseline YCbCr 4:2:0 JFIF JPEG (3-component
 /// `SOF0`, 16x16 MCUs).
 ///
@@ -772,116 +965,67 @@ pub fn rgb565_le_to_jpeg(
     let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
     let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
     let mut w = BitWriter::new(out);
-    write_headers(&mut w, width as u16, height as u16, &qt_y, Some(&qt_c));
+    write_headers(&mut w, width as u16, height as u16, &qt_y, Some(&qt_c), 0);
     if w.is_overflow() {
         return None;
     }
-
-    let mut preds = [0i32; 3];
-    let mut y_left = [0i32; 64];
-    let mut y_right = [0i32; 64];
-    let mut cb = [0i32; 64];
-    let mut cr = [0i32; 64];
-    let last_x = width - 1;
-    let last_y = height - 1;
-
-    let mut by = 0usize;
-    while by < height {
-        let full_y = by + 16 <= height;
-        let mut bx = 0usize;
-        while bx < width {
-            let interior = full_y && bx + 16 <= width;
-
-            // Top half of 16x16 MCU -> Y(0,0), Y(1,0) and rows 0..4 of Cb/Cr.
-            load_rgb565_mcu_half(
-                src,
-                stride_px,
-                last_x,
-                last_y,
-                bx,
-                by,
-                interior,
-                &mut y_left,
-                &mut y_right,
-                &mut cb,
-                &mut cr,
-                0,
-            );
-            encode_block(
-                &mut w,
-                &mut y_left,
-                &qt_y,
-                &DC_LUMA_LUT,
-                &AC_LUMA_LUT,
-                &mut preds[0],
-            );
-            encode_block(
-                &mut w,
-                &mut y_right,
-                &qt_y,
-                &DC_LUMA_LUT,
-                &AC_LUMA_LUT,
-                &mut preds[0],
-            );
-
-            // Bottom half of 16x16 MCU -> Y(0,1), Y(1,1) and rows 4..8 of Cb/Cr.
-            load_rgb565_mcu_half(
-                src,
-                stride_px,
-                last_x,
-                last_y,
-                bx,
-                by + 8,
-                interior,
-                &mut y_left,
-                &mut y_right,
-                &mut cb,
-                &mut cr,
-                4,
-            );
-            encode_block(
-                &mut w,
-                &mut y_left,
-                &qt_y,
-                &DC_LUMA_LUT,
-                &AC_LUMA_LUT,
-                &mut preds[0],
-            );
-            encode_block(
-                &mut w,
-                &mut y_right,
-                &qt_y,
-                &DC_LUMA_LUT,
-                &AC_LUMA_LUT,
-                &mut preds[0],
-            );
-
-            // Chroma 8x8 blocks: Cb then Cr.
-            encode_block(
-                &mut w,
-                &mut cb,
-                &qt_c,
-                &DC_CHROMA_LUT,
-                &AC_CHROMA_LUT,
-                &mut preds[1],
-            );
-            encode_block(
-                &mut w,
-                &mut cr,
-                &qt_c,
-                &DC_CHROMA_LUT,
-                &AC_CHROMA_LUT,
-                &mut preds[2],
-            );
-            if w.is_overflow() {
-                return None;
-            }
-            bx += 16;
-        }
-        by += 16;
+    let mcu_rows = height.div_ceil(16);
+    if !encode_rgb565_mcu_rows(
+        src,
+        width,
+        height,
+        stride_px,
+        &qt_y,
+        &qt_c,
+        0..mcu_rows,
+        &mut w,
+    ) {
+        return None;
     }
-
     w.finish()
+}
+
+/// Encodes little-endian `RGB565` 4:2:0 MCU rows `mcu_row_range` (`16` pixel rows per MCU row) as
+/// an independent byte-aligned entropy-coded restart band (DC predictors start at `0`, trailing
+/// partial byte `1`-padded per ITU-T T.81 F.1.2.3, no headers, no `RST`/`EOI`).
+///
+/// Intended for parallel multi-core encoding combined via [`jpeg_write_headers_with_dri`] and
+/// [`jpeg_stitch_restart_bands`].
+pub fn rgb565_jpeg_encode_mcu_rows_band(
+    src: &[u16],
+    width: usize,
+    height: usize,
+    stride_px: usize,
+    quality: u8,
+    mcu_row_range: Range<usize>,
+    out: &mut [u8],
+) -> Option<usize> {
+    if !check_dims(src.len(), width, height, stride_px, width) {
+        return None;
+    }
+    let total_mcu_rows = height.div_ceil(16);
+    if mcu_row_range.start > mcu_row_range.end || mcu_row_range.end > total_mcu_rows {
+        return None;
+    }
+    if mcu_row_range.is_empty() {
+        return Some(0);
+    }
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    if !encode_rgb565_mcu_rows(
+        src,
+        width,
+        height,
+        stride_px,
+        &qt_y,
+        &qt_c,
+        mcu_row_range,
+        &mut w,
+    ) {
+        return None;
+    }
+    w.finish_band()
 }
 
 /// Reads one `UYVY` pixel `(sx, sy)` as `(Y, U, V)`.
@@ -1232,25 +1376,14 @@ fn load_uyvy_decim_mcu_half(
     }
 }
 
-/// Encodes a packed `YUV422` `UYVY` (`[U0, Y0, V0, Y1]`) image directly into a baseline YCbCr
-/// 4:2:0 JFIF JPEG with optional `1x`, `2x`, or `4x` box decimation in a single pass.
-///
-/// Output dimensions are `(src_width / decimation, src_height / decimation)` and require no
-/// intermediate RGB or planar buffer. Partial edge 16x16 MCUs are padded by edge replication.
-/// `quality` is clamped to `1..=100`.
-///
-/// Returns `Some(written_bytes)` on success, or `None` if `decimation` is not `1`, `2`, or `4`,
-/// output dimensions are outside `1..=65535`, `src` is smaller than required for `src_width` x
-/// `src_height`, or `out` is too small.
-pub fn uyvy_to_jpeg_decimated(
-    src: &[u8],
+/// Validates `UYVY` decimated inputs and returns `(out_w, out_h)` if valid.
+fn check_uyvy_dims(
+    src_len: usize,
     src_width: usize,
     src_height: usize,
     stride_bytes: usize,
     decimation: usize,
-    quality: u8,
-    out: &mut [u8],
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     if !matches!(decimation, 1 | 2 | 4) || src_width == 0 || src_height == 0 {
         return None;
     }
@@ -1267,18 +1400,26 @@ pub fn uyvy_to_jpeg_decimated(
     let req_bytes = (req_rows - 1)
         .checked_mul(stride_bytes)
         .and_then(|n| n.checked_add(min_row_bytes))?;
-    if src.len() < req_bytes {
+    if src_len < req_bytes {
         return None;
     }
+    Some((out_w, out_h))
+}
 
-    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
-    let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
-    let mut w = BitWriter::new(out);
-    write_headers(&mut w, out_w as u16, out_h as u16, &qt_y, Some(&qt_c));
-    if w.is_overflow() {
-        return None;
-    }
-
+/// Encodes `UYVY` 4:2:0 MCU rows `mcu_row_range` (`16` output pixel rows per MCU row) into `w`
+/// with DC predictors initialized to `0`. Returns `false` if `w` overflows.
+#[allow(clippy::too_many_arguments)]
+fn encode_uyvy_mcu_rows(
+    src: &[u8],
+    out_w: usize,
+    out_h: usize,
+    stride_bytes: usize,
+    decimation: usize,
+    qt_y: &QuantTable,
+    qt_c: &QuantTable,
+    mcu_row_range: Range<usize>,
+    w: &mut BitWriter<'_>,
+) -> bool {
     let mut preds = [0i32; 3];
     let mut y_left = [0i32; 64];
     let mut y_right = [0i32; 64];
@@ -1287,8 +1428,8 @@ pub fn uyvy_to_jpeg_decimated(
     let last_ox = out_w - 1;
     let last_oy = out_h - 1;
 
-    let mut by = 0usize;
-    while by < out_h {
+    for mcu_y in mcu_row_range {
+        let by = mcu_y * 16;
         let full_y = by + 16 <= out_h;
         let mut bx = 0usize;
         while bx < out_w {
@@ -1326,17 +1467,17 @@ pub fn uyvy_to_jpeg_decimated(
                 );
             }
             encode_block(
-                &mut w,
+                w,
                 &mut y_left,
-                &qt_y,
+                qt_y,
                 &DC_LUMA_LUT,
                 &AC_LUMA_LUT,
                 &mut preds[0],
             );
             encode_block(
-                &mut w,
+                w,
                 &mut y_right,
-                &qt_y,
+                qt_y,
                 &DC_LUMA_LUT,
                 &AC_LUMA_LUT,
                 &mut preds[0],
@@ -1375,47 +1516,137 @@ pub fn uyvy_to_jpeg_decimated(
                 );
             }
             encode_block(
-                &mut w,
+                w,
                 &mut y_left,
-                &qt_y,
+                qt_y,
                 &DC_LUMA_LUT,
                 &AC_LUMA_LUT,
                 &mut preds[0],
             );
             encode_block(
-                &mut w,
+                w,
                 &mut y_right,
-                &qt_y,
+                qt_y,
                 &DC_LUMA_LUT,
                 &AC_LUMA_LUT,
                 &mut preds[0],
             );
 
             encode_block(
-                &mut w,
+                w,
                 &mut cb,
-                &qt_c,
+                qt_c,
                 &DC_CHROMA_LUT,
                 &AC_CHROMA_LUT,
                 &mut preds[1],
             );
             encode_block(
-                &mut w,
+                w,
                 &mut cr,
-                &qt_c,
+                qt_c,
                 &DC_CHROMA_LUT,
                 &AC_CHROMA_LUT,
                 &mut preds[2],
             );
             if w.is_overflow() {
-                return None;
+                return false;
             }
             bx += 16;
         }
-        by += 16;
     }
+    true
+}
 
+/// Encodes a packed `YUV422` `UYVY` (`[U0, Y0, V0, Y1]`) image directly into a baseline YCbCr
+/// 4:2:0 JFIF JPEG with optional `1x`, `2x`, or `4x` box decimation in a single pass.
+///
+/// Output dimensions are `(src_width / decimation, src_height / decimation)` and require no
+/// intermediate RGB or planar buffer. Partial edge 16x16 MCUs are padded by edge replication.
+/// `quality` is clamped to `1..=100`.
+///
+/// Returns `Some(written_bytes)` on success, or `None` if `decimation` is not `1`, `2`, or `4`,
+/// output dimensions are outside `1..=65535`, `src` is smaller than required for `src_width` x
+/// `src_height`, or `out` is too small.
+pub fn uyvy_to_jpeg_decimated(
+    src: &[u8],
+    src_width: usize,
+    src_height: usize,
+    stride_bytes: usize,
+    decimation: usize,
+    quality: u8,
+    out: &mut [u8],
+) -> Option<usize> {
+    let (out_w, out_h) =
+        check_uyvy_dims(src.len(), src_width, src_height, stride_bytes, decimation)?;
+
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    write_headers(&mut w, out_w as u16, out_h as u16, &qt_y, Some(&qt_c), 0);
+    if w.is_overflow() {
+        return None;
+    }
+    let mcu_rows = out_h.div_ceil(16);
+    if !encode_uyvy_mcu_rows(
+        src,
+        out_w,
+        out_h,
+        stride_bytes,
+        decimation,
+        &qt_y,
+        &qt_c,
+        0..mcu_rows,
+        &mut w,
+    ) {
+        return None;
+    }
     w.finish()
+}
+
+/// Encodes packed `YUV422` `UYVY` 4:2:0 MCU rows `mcu_row_range` (`16` output pixel rows per MCU
+/// row) with `decimation` in `{1, 2, 4}` as an independent byte-aligned entropy-coded restart
+/// band (DC predictors start at `0`, trailing partial byte `1`-padded per ITU-T T.81 F.1.2.3,
+/// no headers, no `RST`/`EOI`).
+///
+/// Intended for parallel multi-core encoding combined via [`jpeg_write_headers_with_dri`] and
+/// [`jpeg_stitch_restart_bands`].
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_jpeg_encode_mcu_rows_band(
+    src: &[u8],
+    src_width: usize,
+    src_height: usize,
+    stride_bytes: usize,
+    decimation: usize,
+    quality: u8,
+    mcu_row_range: Range<usize>,
+    out: &mut [u8],
+) -> Option<usize> {
+    let (out_w, out_h) =
+        check_uyvy_dims(src.len(), src_width, src_height, stride_bytes, decimation)?;
+    let total_mcu_rows = out_h.div_ceil(16);
+    if mcu_row_range.start > mcu_row_range.end || mcu_row_range.end > total_mcu_rows {
+        return None;
+    }
+    if mcu_row_range.is_empty() {
+        return Some(0);
+    }
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    if !encode_uyvy_mcu_rows(
+        src,
+        out_w,
+        out_h,
+        stride_bytes,
+        decimation,
+        &qt_y,
+        &qt_c,
+        mcu_row_range,
+        &mut w,
+    ) {
+        return None;
+    }
+    w.finish_band()
 }
 
 /// Encodes a packed `YUV422` `UYVY` (`[U0, Y0, V0, Y1]`) image directly into a baseline YCbCr
@@ -1431,4 +1662,106 @@ pub fn uyvy_to_jpeg(
     out: &mut [u8],
 ) -> Option<usize> {
     uyvy_to_jpeg_decimated(src, width, height, stride_bytes, 1, quality, out)
+}
+
+/// Computes the exact ITU-T T.81 `DRI` restart interval in MCUs for splitting an image of
+/// `width` pixels into bands of `band_mcu_rows` MCU rows (final band may have fewer MCU rows).
+///
+/// - `color == false`: `8x8` grayscale MCUs (`width.div_ceil(8) * band_mcu_rows`).
+/// - `color == true`: `16x16` YCbCr 4:2:0 MCUs (`width.div_ceil(16) * band_mcu_rows`).
+///
+/// Returns `None` if `width == 0`, `band_mcu_rows == 0`, or the result exceeds `u16::MAX`.
+pub const fn jpeg_restart_interval_mcus(
+    width: usize,
+    color: bool,
+    band_mcu_rows: usize,
+) -> Option<u16> {
+    if width == 0 || width > 65535 || band_mcu_rows == 0 {
+        return None;
+    }
+    let mcu_cols = if color {
+        width.div_ceil(16)
+    } else {
+        width.div_ceil(8)
+    };
+    match mcu_cols.checked_mul(band_mcu_rows) {
+        Some(ri) if ri > 0 && ri <= u16::MAX as usize => Some(ri as u16),
+        _ => None,
+    }
+}
+
+/// Writes JFIF 1.01 baseline JPEG headers (`SOI`, `APP0`, `DQT`, `SOF0`, `DHT`, optional `DRI`,
+/// `SOS`) into `out` for parallel restart-band encoding.
+///
+/// - `color == false`: 1-component grayscale (`8x8` MCUs).
+/// - `color == true`: 3-component YCbCr 4:2:0 (`16x16` MCUs).
+/// - `restart_interval_mcus == 0`: omits `DRI`; `1..=65535`: emits `DRI` (`0xFF 0xDD`).
+///
+/// Returns `Some(header_bytes)` on success, or `None` if dimensions are outside `1..=65535` or
+/// `out` is too small.
+pub fn jpeg_write_headers_with_dri(
+    width: usize,
+    height: usize,
+    quality: u8,
+    color: bool,
+    restart_interval_mcus: u16,
+    out: &mut [u8],
+) -> Option<usize> {
+    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        return None;
+    }
+    let qt_y = QuantTable::from_natural(&LUMA_QUANT_NATURAL, quality);
+    let mut w = BitWriter::new(out);
+    if color {
+        let qt_c = QuantTable::from_natural(&CHROMA_QUANT_NATURAL, quality);
+        write_headers(
+            &mut w,
+            width as u16,
+            height as u16,
+            &qt_y,
+            Some(&qt_c),
+            restart_interval_mcus,
+        );
+    } else {
+        write_headers(
+            &mut w,
+            width as u16,
+            height as u16,
+            &qt_y,
+            None,
+            restart_interval_mcus,
+        );
+    }
+    if w.is_overflow() { None } else { Some(w.pos) }
+}
+
+/// Stitches pre-encoded JFIF headers (from [`jpeg_write_headers_with_dri`]) and one or more
+/// independent byte-aligned restart bands (from [`r8_jpeg_encode_mcu_rows_band`],
+/// [`rgb565_jpeg_encode_mcu_rows_band`], or [`uyvy_jpeg_encode_mcu_rows_band`]) into a complete
+/// baseline JPEG in `out`.
+///
+/// Inserts standard ITU-T T.81 `RST0..RST7` markers (`0xFF 0xD0..=0xD7`, wrapping modulo 8)
+/// between consecutive bands and appends `EOI` (`0xFF 0xD9`).
+///
+/// Returns `Some(total_bytes)` on success, or `None` if `headers` is empty, `bands` is empty, or
+/// `out` is too small.
+pub fn jpeg_stitch_restart_bands(headers: &[u8], bands: &[&[u8]], out: &mut [u8]) -> Option<usize> {
+    if headers.is_empty() || bands.is_empty() {
+        return None;
+    }
+    let mut w = BitWriter::new(out);
+    w.push_bytes(headers);
+    for (idx, band) in bands.iter().enumerate() {
+        if idx > 0 {
+            w.push_byte(0xFF);
+            w.push_byte(0xD0 + (((idx - 1) & 7) as u8));
+        }
+        w.push_bytes(band);
+        if w.is_overflow() {
+            return None;
+        }
+    }
+    w.push_byte(0xFF);
+    w.push_byte(0xD9);
+    if w.is_overflow() { None } else { Some(w.pos) }
 }
