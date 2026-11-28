@@ -15599,6 +15599,478 @@ pub fn r8_build_percentile_stretch_lut_from_hist(
     }
 }
 
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, interior `sh = 0`) solid `RGB565` rectangle fill over
+/// a word-packed framebuffer (`2` pixels per `u32`: low 16 bits = even pixel, high 16 bits = odd
+/// pixel), returning the exact number of pixels written.
+///
+/// Uses 4x-unrolled 32-bit stores (`8` pixels per interior iteration) for full-width bus
+/// transactions and handles arbitrary odd `x`, odd `rect_w`, and odd `dst_stride_px` cleanly at
+/// single edge pixels. Cleanly clips `(x, y, rect_w, rect_h)` to `(dst_width_px, dst_height)`;
+/// works identically for little-endian and big-endian `RGB565` encoded `color`. Returns `0`
+/// without writing on empty, out-of-bounds, or truncated buffers (zero floats, zero 64-bit
+/// helpers, zero `core::fmt`, `sb = 0`, interior `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_fill_rect_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    color: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || x >= dst_width_px
+        || y >= dst_height
+    {
+        return 0;
+    }
+    let avail_w = dst_width_px - x;
+    let avail_h = dst_height - y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+
+    let Some(last_px) = (y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_words) = (last_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if dst_u32.len() < req_words {
+        return 0;
+    }
+
+    let c32 = color as u32;
+    let pair = c32 | (c32 << 16);
+    let hi_c = c32 << 16;
+
+    let mut row_px = y * dst_stride_px + x;
+    let mut dy = 0usize;
+    while dy < ch {
+        let mut px = row_px;
+        let mut rem = cw;
+
+        if (px & 1) != 0 {
+            let wi = px >> 1;
+            dst_u32[wi] = (dst_u32[wi] & 0x0000_FFFF) | hi_c;
+            px += 1;
+            rem -= 1;
+        }
+
+        let dw = px >> 1;
+        let pairs = rem >> 1;
+        if pairs != 0 {
+            let (chunks, tail) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+            for blk in chunks {
+                blk[0] = pair;
+                blk[1] = pair;
+                blk[2] = pair;
+                blk[3] = pair;
+            }
+            for slot in tail {
+                *slot = pair;
+            }
+        }
+
+        if (rem & 1) != 0 {
+            let wi = dw + pairs;
+            dst_u32[wi] = (dst_u32[wi] & 0xFFFF_0000) | c32;
+        }
+
+        row_px += dst_stride_px;
+        dy += 1;
+    }
+
+    cw * ch
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, interior `sh = 0`) opaque `RGB565` rectangle blit from
+/// `src_u32` (`src_x`, `src_y`, `src_stride_px`) into `dst_u32` (`dst_x`, `dst_y`,
+/// `dst_stride_px`, `dst_width_px × dst_height`), returning the exact number of pixels copied.
+///
+/// Uses 4x-unrolled aligned 32-bit loads and stores (`8` pixels per interior iteration) for both
+/// same-parity direct word copies and opposite-parity register-shifted copies, handling arbitrary
+/// odd coordinates, odd widths, and odd strides cleanly. Cleanly clips
+/// `(dst_x, dst_y, rect_w, rect_h)` to `(dst_width_px, dst_height)`. Returns `0` without writing
+/// on empty, out-of-bounds, or truncated buffers (zero floats, zero 64-bit helpers, zero
+/// `core::fmt`, `sb = 0`, interior `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_blit_rect_u32(
+    src_u32: &[u32],
+    src_stride_px: usize,
+    src_x: usize,
+    src_y: usize,
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_x: usize,
+    dst_y: usize,
+    rect_w: usize,
+    rect_h: usize,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || dst_x >= dst_width_px
+        || dst_y >= dst_height
+    {
+        return 0;
+    }
+    let avail_w = dst_width_px - dst_x;
+    let avail_h = dst_height - dst_y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+
+    let Some(src_x_end) = src_x.checked_add(cw) else {
+        return 0;
+    };
+    if src_stride_px < src_x_end {
+        return 0;
+    }
+    let Some(last_src_px) = src_y
+        .checked_add(ch - 1)
+        .and_then(|ry| ry.checked_mul(src_stride_px))
+        .and_then(|n| n.checked_add(src_x_end - 1))
+    else {
+        return 0;
+    };
+    let Some(req_src_words) = (last_src_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    let Some(last_dst_px) = (dst_y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_dst_words) = (last_dst_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if src_u32.len() < req_src_words || dst_u32.len() < req_dst_words {
+        return 0;
+    }
+
+    let mut s_row_px = src_y * src_stride_px + src_x;
+    let mut d_row_px = dst_y * dst_stride_px + dst_x;
+    let mut dy = 0usize;
+    while dy < ch {
+        let mut s_px = s_row_px;
+        let mut d_px = d_row_px;
+        let mut rem = cw;
+
+        if ((s_px ^ d_px) & 1) == 0 {
+            // Same pixel parity: direct 4x-unrolled word copies.
+            if (d_px & 1) != 0 {
+                let sw = s_px >> 1;
+                let dw = d_px >> 1;
+                dst_u32[dw] = (dst_u32[dw] & 0x0000_FFFF) | (src_u32[sw] & 0xFFFF_0000);
+                s_px += 1;
+                d_px += 1;
+                rem -= 1;
+            }
+            let sw = s_px >> 1;
+            let dw = d_px >> 1;
+            let pairs = rem >> 1;
+            if pairs != 0 {
+                let (sc, st) = src_u32[sw..sw + pairs].as_chunks::<4>();
+                let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+                for (d, s) in dc.iter_mut().zip(sc.iter()) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                    d[3] = s[3];
+                }
+                let tlen = st.len();
+                if tlen >= 1 {
+                    dt[0] = st[0];
+                    if tlen >= 2 {
+                        dt[1] = st[1];
+                        if tlen >= 3 {
+                            dt[2] = st[2];
+                        }
+                    }
+                }
+            }
+            if (rem & 1) != 0 {
+                let sw_t = sw + pairs;
+                let dw_t = dw + pairs;
+                dst_u32[dw_t] = (dst_u32[dw_t] & 0xFFFF_0000) | (src_u32[sw_t] & 0x0000_FFFF);
+            }
+        } else {
+            // Opposite pixel parity: 4x-unrolled register-shifted word copies.
+            if (d_px & 1) != 0 {
+                let sw = s_px >> 1;
+                let dw = d_px >> 1;
+                dst_u32[dw] = (dst_u32[dw] & 0x0000_FFFF) | ((src_u32[sw] & 0x0000_FFFF) << 16);
+                s_px += 1;
+                d_px += 1;
+                rem -= 1;
+            }
+            if rem != 0 {
+                let sw = s_px >> 1;
+                let dw = d_px >> 1;
+                let pairs = rem >> 1;
+                let mut prev = src_u32[sw];
+                if pairs != 0 {
+                    let (sc, st) = src_u32[sw + 1..sw + 1 + pairs].as_chunks::<4>();
+                    let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+                    for (d, s) in dc.iter_mut().zip(sc.iter()) {
+                        let w1 = s[0];
+                        let w2 = s[1];
+                        let w3 = s[2];
+                        let w4 = s[3];
+                        d[0] = (prev >> 16) | (w1 << 16);
+                        d[1] = (w1 >> 16) | (w2 << 16);
+                        d[2] = (w2 >> 16) | (w3 << 16);
+                        d[3] = (w3 >> 16) | (w4 << 16);
+                        prev = w4;
+                    }
+                    for (d, &cur) in dt.iter_mut().zip(st.iter()) {
+                        *d = (prev >> 16) | (cur << 16);
+                        prev = cur;
+                    }
+                }
+                if (rem & 1) != 0 {
+                    let dw_t = dw + pairs;
+                    dst_u32[dw_t] = (dst_u32[dw_t] & 0xFFFF_0000) | (prev >> 16);
+                }
+            }
+        }
+
+        s_row_px += src_stride_px;
+        d_row_px += dst_stride_px;
+        dy += 1;
+    }
+
+    cw * ch
+}
+
+#[inline(always)]
+fn blit_colorkey_pair(dst_slot: &mut u32, packed_src: u32, key_u32: u32, key_pair: u32) -> usize {
+    if packed_src == key_pair {
+        return 0;
+    }
+    let lo = packed_src & 0xFFFF;
+    let hi = packed_src >> 16;
+    if lo != key_u32 && hi != key_u32 {
+        *dst_slot = packed_src;
+        2
+    } else if lo != key_u32 {
+        *dst_slot = (*dst_slot & 0xFFFF_0000) | lo;
+        1
+    } else {
+        *dst_slot = (*dst_slot & 0x0000_FFFF) | (packed_src & 0xFFFF_0000);
+        1
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` (`sb = 0`, interior `sh = 0`) transparent color-key `RGB565`
+/// rectangle blit from `src_u32` into `dst_u32`, returning the exact count of opaque (non-key)
+/// pixels written.
+///
+/// Reads `2` source pixels per aligned 32-bit load (unrolled 4x = `8` pixels per interior
+/// iteration) across both same-parity and opposite-parity alignments. Skips destination memory
+/// access completely when both pixels match `color_key` and performs a single direct 32-bit store
+/// without reading `dst_u32` when both pixels are opaque, preserving background pixels for
+/// mixed pairs and single odd edges. Cleanly clips to `(dst_width_px, dst_height)` and returns
+/// `0` without writing on empty, out-of-bounds, or truncated buffers (zero floats, zero 64-bit
+/// helpers, zero `core::fmt`, `sb = 0`, interior `sh = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn rgb565_blit_colorkey_u32(
+    src_u32: &[u32],
+    src_stride_px: usize,
+    src_x: usize,
+    src_y: usize,
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    dst_x: usize,
+    dst_y: usize,
+    rect_w: usize,
+    rect_h: usize,
+    color_key: u16,
+) -> usize {
+    if dst_width_px == 0
+        || dst_height == 0
+        || dst_stride_px < dst_width_px
+        || rect_w == 0
+        || rect_h == 0
+        || dst_x >= dst_width_px
+        || dst_y >= dst_height
+    {
+        return 0;
+    }
+    let avail_w = dst_width_px - dst_x;
+    let avail_h = dst_height - dst_y;
+    let cw = if rect_w < avail_w { rect_w } else { avail_w };
+    let ch = if rect_h < avail_h { rect_h } else { avail_h };
+
+    let Some(src_x_end) = src_x.checked_add(cw) else {
+        return 0;
+    };
+    if src_stride_px < src_x_end {
+        return 0;
+    }
+    let Some(last_src_px) = src_y
+        .checked_add(ch - 1)
+        .and_then(|ry| ry.checked_mul(src_stride_px))
+        .and_then(|n| n.checked_add(src_x_end - 1))
+    else {
+        return 0;
+    };
+    let Some(req_src_words) = (last_src_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    let Some(last_dst_px) = (dst_y + ch - 1)
+        .checked_mul(dst_stride_px)
+        .and_then(|n| n.checked_add(dst_x + cw - 1))
+    else {
+        return 0;
+    };
+    let Some(req_dst_words) = (last_dst_px >> 1).checked_add(1) else {
+        return 0;
+    };
+    if src_u32.len() < req_src_words || dst_u32.len() < req_dst_words {
+        return 0;
+    }
+
+    let key_u32 = color_key as u32;
+    let key_pair = key_u32 | (key_u32 << 16);
+    let mut written = 0usize;
+
+    let mut s_row_px = src_y * src_stride_px + src_x;
+    let mut d_row_px = dst_y * dst_stride_px + dst_x;
+    let mut dy = 0usize;
+    while dy < ch {
+        let mut s_px = s_row_px;
+        let mut d_px = d_row_px;
+        let mut rem = cw;
+
+        if ((s_px ^ d_px) & 1) == 0 {
+            if (d_px & 1) != 0 {
+                let px = src_u32[s_px >> 1] >> 16;
+                if px != key_u32 {
+                    let dw = d_px >> 1;
+                    dst_u32[dw] = (dst_u32[dw] & 0x0000_FFFF) | (px << 16);
+                    written += 1;
+                }
+                s_px += 1;
+                d_px += 1;
+                rem -= 1;
+            }
+            let sw = s_px >> 1;
+            let dw = d_px >> 1;
+            let pairs = rem >> 1;
+            if pairs != 0 {
+                let (sc, st) = src_u32[sw..sw + pairs].as_chunks::<4>();
+                let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+                for (d, s) in dc.iter_mut().zip(sc.iter()) {
+                    written += blit_colorkey_pair(&mut d[0], s[0], key_u32, key_pair);
+                    written += blit_colorkey_pair(&mut d[1], s[1], key_u32, key_pair);
+                    written += blit_colorkey_pair(&mut d[2], s[2], key_u32, key_pair);
+                    written += blit_colorkey_pair(&mut d[3], s[3], key_u32, key_pair);
+                }
+                for (d, &s) in dt.iter_mut().zip(st.iter()) {
+                    written += blit_colorkey_pair(d, s, key_u32, key_pair);
+                }
+            }
+            if (rem & 1) != 0 {
+                let px = src_u32[sw + pairs] & 0xFFFF;
+                if px != key_u32 {
+                    let dw_t = dw + pairs;
+                    dst_u32[dw_t] = (dst_u32[dw_t] & 0xFFFF_0000) | px;
+                    written += 1;
+                }
+            }
+        } else {
+            if (d_px & 1) != 0 {
+                let px = src_u32[s_px >> 1] & 0xFFFF;
+                if px != key_u32 {
+                    let dw = d_px >> 1;
+                    dst_u32[dw] = (dst_u32[dw] & 0x0000_FFFF) | (px << 16);
+                    written += 1;
+                }
+                s_px += 1;
+                d_px += 1;
+                rem -= 1;
+            }
+            if rem != 0 {
+                let sw = s_px >> 1;
+                let dw = d_px >> 1;
+                let pairs = rem >> 1;
+                let mut prev = src_u32[sw];
+                if pairs != 0 {
+                    let (sc, st) = src_u32[sw + 1..sw + 1 + pairs].as_chunks::<4>();
+                    let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+                    for (d, s) in dc.iter_mut().zip(sc.iter()) {
+                        let w1 = s[0];
+                        let w2 = s[1];
+                        let w3 = s[2];
+                        let w4 = s[3];
+                        written += blit_colorkey_pair(
+                            &mut d[0],
+                            (prev >> 16) | (w1 << 16),
+                            key_u32,
+                            key_pair,
+                        );
+                        written += blit_colorkey_pair(
+                            &mut d[1],
+                            (w1 >> 16) | (w2 << 16),
+                            key_u32,
+                            key_pair,
+                        );
+                        written += blit_colorkey_pair(
+                            &mut d[2],
+                            (w2 >> 16) | (w3 << 16),
+                            key_u32,
+                            key_pair,
+                        );
+                        written += blit_colorkey_pair(
+                            &mut d[3],
+                            (w3 >> 16) | (w4 << 16),
+                            key_u32,
+                            key_pair,
+                        );
+                        prev = w4;
+                    }
+                    for (d, &cur) in dt.iter_mut().zip(st.iter()) {
+                        written +=
+                            blit_colorkey_pair(d, (prev >> 16) | (cur << 16), key_u32, key_pair);
+                        prev = cur;
+                    }
+                }
+                if (rem & 1) != 0 {
+                    let px = prev >> 16;
+                    if px != key_u32 {
+                        let dw_t = dw + pairs;
+                        dst_u32[dw_t] = (dst_u32[dw_t] & 0xFFFF_0000) | px;
+                        written += 1;
+                    }
+                }
+            }
+        }
+
+        s_row_px += src_stride_px;
+        d_row_px += dst_stride_px;
+        dy += 1;
+    }
+
+    written
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -28324,5 +28796,270 @@ mod tests {
         assert_eq!(((eq_out[stride - 1] >> 24) & 0xFF) as u8, 255);
         assert_eq!((st_out[0] & 0xFF) as u8, 0);
         assert_eq!(((st_out[stride - 1] >> 24) & 0xFF) as u8, 255);
+    }
+
+    #[test]
+    fn rgb565_fill_blit_and_colorkey_u32_match_scalar_oracles_across_parities_and_clips() {
+        let get_px = |buf: &[u32], idx: usize| -> u16 {
+            let w = buf[idx >> 1];
+            if (idx & 1) == 0 {
+                (w & 0xFFFF) as u16
+            } else {
+                (w >> 16) as u16
+            }
+        };
+        let set_px = |buf: &mut [u32], idx: usize, val: u16| {
+            let wi = idx >> 1;
+            if (idx & 1) == 0 {
+                buf[wi] = (buf[wi] & 0xFFFF_0000) | (val as u32);
+            } else {
+                buf[wi] = (buf[wi] & 0x0000_FFFF) | ((val as u32) << 16);
+            }
+        };
+
+        let mut seed = 0x50B0_1234u32;
+        let mut next_u16 = || -> u16 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as u16
+        };
+
+        // 1. rgb565_fill_rect_u32 across even/odd strides, x, widths, heights, and clipping.
+        for &(dw, dh, d_stride) in &[
+            (16usize, 8usize, 16usize),
+            (17, 7, 17),
+            (25, 9, 27),
+            (32, 6, 36),
+            (33, 5, 35),
+        ] {
+            let words = (d_stride * dh).div_ceil(2) + 2;
+            let mut base = vec![0u32; words];
+            for slot in &mut base {
+                let lo = next_u16() as u32;
+                let hi = next_u16() as u32;
+                *slot = lo | (hi << 16);
+            }
+            for &x in &[0usize, 1, 2, 3, 7, dw - 1] {
+                for &rw in &[1usize, 2, 3, 4, 7, 8, 9, 10, 17, 25] {
+                    for &(y, rh) in &[(0usize, 1usize), (1, 3), (dh - 2, 5)] {
+                        let color = 0xF81Fu16 ^ (rw as u16);
+                        let mut got = base.clone();
+                        let mut want = base.clone();
+                        let got_n =
+                            rgb565_fill_rect_u32(&mut got, d_stride, dw, dh, x, y, rw, rh, color);
+                        let cw = if rw < dw - x { rw } else { dw - x };
+                        let ch = if rh < dh - y { rh } else { dh - y };
+                        for dy in 0..ch {
+                            for dx in 0..cw {
+                                set_px(&mut want, (y + dy) * d_stride + (x + dx), color);
+                            }
+                        }
+                        assert_eq!(
+                            got_n,
+                            cw * ch,
+                            "fill count {dw}x{dh} s={d_stride} ({x},{y}) {rw}x{rh}"
+                        );
+                        assert_eq!(
+                            got, want,
+                            "fill pixels {dw}x{dh} s={d_stride} ({x},{y}) {rw}x{rh}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. rgb565_blit_rect_u32 and rgb565_blit_colorkey_u32 across all 4 parities, odd/even
+        //    strides, widths 1..25, clipping, all-opaque, all-key, and sparse/mixed patterns.
+        let key: u16 = 0xF81F;
+        for &(s_stride, d_stride, dw, dh) in &[
+            (28usize, 32usize, 30usize, 8usize),
+            (29, 31, 29, 7),
+            (32, 33, 31, 6),
+            (27, 28, 26, 7),
+        ] {
+            let sh = 10usize;
+            let src_words = (s_stride * sh).div_ceil(2) + 2;
+            let dst_words = (d_stride * dh).div_ceil(2) + 2;
+
+            let mut src_mixed = vec![0u32; src_words];
+            let mut src_all_key = vec![(key as u32) | ((key as u32) << 16); src_words];
+            let mut src_all_opaque = vec![0u32; src_words];
+            for idx in 0..(s_stride * sh) {
+                let mut v = next_u16();
+                if v == key {
+                    v ^= 1;
+                }
+                set_px(&mut src_all_opaque, idx, v);
+                // ~40% transparent key to exercise all 4 pair cases (OO, OK, KO, KK).
+                let mv = if (next_u16() % 5) < 2 { key } else { v };
+                set_px(&mut src_mixed, idx, mv);
+            }
+            // Keep unused tail sentinel in src_all_key deterministic.
+            src_all_key[src_words - 1] = (key as u32) | ((key as u32) << 16);
+
+            let mut dst_base = vec![0u32; dst_words];
+            for slot in &mut dst_base {
+                let lo = next_u16() as u32;
+                let hi = next_u16() as u32;
+                *slot = lo | (hi << 16);
+            }
+
+            for &(sx, sy) in &[(0usize, 0usize), (1, 1), (2, 0), (3, 2)] {
+                for &(dx, dy) in &[(0usize, 0usize), (1, 1), (2, 2), (3, 0), (dw - 3, dh - 2)] {
+                    for &rw in &[1usize, 2, 3, 4, 7, 8, 9, 10, 11, 17, 23] {
+                        if sx + rw > s_stride {
+                            continue;
+                        }
+                        let rh = 4usize;
+                        let cw = if rw < dw - dx { rw } else { dw - dx };
+                        let ch = if rh < dh - dy { rh } else { dh - dy };
+
+                        // Opaque blit parity.
+                        let mut got_b = dst_base.clone();
+                        let mut want_b = dst_base.clone();
+                        let got_bn = rgb565_blit_rect_u32(
+                            &src_all_opaque,
+                            s_stride,
+                            sx,
+                            sy,
+                            &mut got_b,
+                            d_stride,
+                            dw,
+                            dh,
+                            dx,
+                            dy,
+                            rw,
+                            rh,
+                        );
+                        for ry in 0..ch {
+                            for rx in 0..cw {
+                                let p = get_px(&src_all_opaque, (sy + ry) * s_stride + (sx + rx));
+                                set_px(&mut want_b, (dy + ry) * d_stride + (dx + rx), p);
+                            }
+                        }
+                        assert_eq!(got_bn, cw * ch, "blit count s={s_stride} d={d_stride}");
+                        assert_eq!(
+                            got_b, want_b,
+                            "blit pixels s={s_stride} d={d_stride} ({sx},{sy})->({dx},{dy}) {rw}"
+                        );
+
+                        // Color-key on all-opaque matches opaque blit identically.
+                        let mut got_ck_op = dst_base.clone();
+                        let got_ck_op_n = rgb565_blit_colorkey_u32(
+                            &src_all_opaque,
+                            s_stride,
+                            sx,
+                            sy,
+                            &mut got_ck_op,
+                            d_stride,
+                            dw,
+                            dh,
+                            dx,
+                            dy,
+                            rw,
+                            rh,
+                            key,
+                        );
+                        assert_eq!(got_ck_op_n, cw * ch);
+                        assert_eq!(got_ck_op, want_b);
+
+                        // Color-key on all-transparent writes 0 pixels and leaves dst untouched.
+                        let mut got_ck_tr = dst_base.clone();
+                        let got_ck_tr_n = rgb565_blit_colorkey_u32(
+                            &src_all_key,
+                            s_stride,
+                            sx,
+                            sy,
+                            &mut got_ck_tr,
+                            d_stride,
+                            dw,
+                            dh,
+                            dx,
+                            dy,
+                            rw,
+                            rh,
+                            key,
+                        );
+                        assert_eq!(got_ck_tr_n, 0);
+                        assert_eq!(got_ck_tr, dst_base);
+
+                        // Color-key on mixed sprite matches scalar oracle word-for-word.
+                        let mut got_ck = dst_base.clone();
+                        let mut want_ck = dst_base.clone();
+                        let mut want_ck_n = 0usize;
+                        for ry in 0..ch {
+                            for rx in 0..cw {
+                                let p = get_px(&src_mixed, (sy + ry) * s_stride + (sx + rx));
+                                if p != key {
+                                    set_px(&mut want_ck, (dy + ry) * d_stride + (dx + rx), p);
+                                    want_ck_n += 1;
+                                }
+                            }
+                        }
+                        let got_ck_n = rgb565_blit_colorkey_u32(
+                            &src_mixed,
+                            s_stride,
+                            sx,
+                            sy,
+                            &mut got_ck,
+                            d_stride,
+                            dw,
+                            dh,
+                            dx,
+                            dy,
+                            rw,
+                            rh,
+                            key,
+                        );
+                        assert_eq!(got_ck_n, want_ck_n, "colorkey count");
+                        assert_eq!(
+                            got_ck, want_ck,
+                            "colorkey pixels s={s_stride} d={d_stride} ({sx},{sy})->({dx},{dy}) {rw}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Invalid / out-of-bounds / truncated buffers return 0 and leave destination untouched.
+        let src_ok = [0x1234_5678u32; 16];
+        let sentinel = [0xCAFE_BABEu32; 8];
+        let mut dst = sentinel;
+        assert_eq!(
+            rgb565_fill_rect_u32(&mut dst, 8, 8, 2, 8, 0, 2, 2, 0xFFFF),
+            0
+        );
+        assert_eq!(
+            rgb565_fill_rect_u32(&mut dst, 8, 8, 2, 0, 2, 2, 2, 0xFFFF),
+            0
+        );
+        assert_eq!(
+            rgb565_fill_rect_u32(&mut dst, 8, 8, 2, 0, 0, 0, 2, 0xFFFF),
+            0
+        );
+        assert_eq!(
+            rgb565_fill_rect_u32(&mut dst, 4, 8, 2, 0, 0, 2, 2, 0xFFFF),
+            0
+        );
+        assert_eq!(
+            rgb565_fill_rect_u32(&mut dst[..2], 8, 8, 2, 0, 0, 8, 2, 0xFFFF),
+            0
+        );
+        assert_eq!(
+            rgb565_blit_rect_u32(&src_ok, 4, 2, 0, &mut dst, 8, 8, 2, 0, 0, 4, 2),
+            0
+        );
+        assert_eq!(
+            rgb565_blit_rect_u32(&src_ok[..1], 8, 0, 0, &mut dst, 8, 8, 2, 0, 0, 8, 2),
+            0
+        );
+        assert_eq!(
+            rgb565_blit_colorkey_u32(&src_ok, 4, 2, 0, &mut dst, 8, 8, 2, 0, 0, 4, 2, 0),
+            0
+        );
+        assert_eq!(
+            rgb565_blit_colorkey_u32(&src_ok[..1], 8, 0, 0, &mut dst, 8, 8, 2, 0, 0, 8, 2, 0),
+            0
+        );
+        assert_eq!(dst, sentinel);
     }
 }
