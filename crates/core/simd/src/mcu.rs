@@ -26041,6 +26041,320 @@ pub fn draw_modal_toast_rgb565(
     (toast_w, toast_h)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn draw_fault_banner_text_line(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    clip_x0: i32,
+    clip_y0: i32,
+    clip_x1: i32,
+    clip_y1: i32,
+    tx: i32,
+    ty: i32,
+    text: &str,
+    scale: usize,
+    fg: [u8; 2],
+) {
+    draw_text_clipped_sb0_rgb565(
+        dst, stride, fb_width, fb_height, clip_x0, clip_y0, clip_x1, clip_y1, tx, ty, text, scale,
+        fg,
+    );
+}
+
+/// Draws a high-contrast crimson fault alert overlay (outer highlight ring, inner bright-red
+/// border, crimson header bar, dark crimson detail body, and centered clipped ASCII `title` +
+/// `detail` text) safely centered and clamped inside any `RGB565` viewport from compact portrait
+/// panels (`172×320`) up to large displays (`800×1280`), supporting both [`Rgb565Order::Le`] and
+/// [`Rgb565Order::Be`].
+///
+/// Automatically selects readable integer font scales (`1×..=3×`) for the viewport and steps down
+/// scale when needed so long titles or details fit horizontally; multi-line `detail` strings
+/// (`'\n'`) are centered per line and strictly clipped to the banner interior. Returns the drawn
+/// banner [`CanvasRect`] (or an empty rect on zero-sized viewports or undersized buffers).
+///
+/// Pure `#![no_std]`, zero floats, zero 64-bit helpers, zero heap allocation, 100% safe Rust,
+/// zero `core::fmt`, and **`sb = 0` on RV32**.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_fault_banner_rgb565(
+    dst: &mut [u8],
+    stride: usize,
+    fb_width: usize,
+    fb_height: usize,
+    title: &str,
+    detail: &str,
+    order: Rgb565Order,
+) -> CanvasRect {
+    if fb_width == 0 || fb_height == 0 {
+        return CanvasRect::new(0, 0, 0, 0);
+    }
+    let Some(row_bytes) = fb_width.checked_mul(2) else {
+        return CanvasRect::new(0, 0, 0, 0);
+    };
+    if stride < row_bytes {
+        return CanvasRect::new(0, 0, 0, 0);
+    }
+    let Some(req_bytes) = (fb_height - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(row_bytes))
+    else {
+        return CanvasRect::new(0, 0, 0, 0);
+    };
+    if dst.len() < req_bytes {
+        return CanvasRect::new(0, 0, 0, 0);
+    }
+
+    // High-contrast crimson fault palette (legible over black, white, green, or live video).
+    let outer_ring = order.rgb(255, 236, 236);
+    let inner_border = order.rgb(255, 64, 64);
+    let header_bg = order.rgb(184, 18, 30);
+    let body_bg = order.rgb(104, 10, 18);
+    let divider_col = order.rgb(255, 96, 96);
+    let title_fg = order.rgb(255, 255, 255);
+    let detail_fg = order.rgb(255, 236, 192);
+
+    // Viewport-adaptive margins and base typography scales (172x320 .. 800x1280+).
+    let margin_x = if fb_width >= 16 {
+        (fb_width / 20).clamp(4, 24)
+    } else {
+        0
+    };
+    let margin_y = if fb_height >= 16 {
+        (fb_height / 20).clamp(4, 24)
+    } else {
+        0
+    };
+    let max_w = fb_width.saturating_sub(margin_x * 2).max(1);
+    let max_h = fb_height.saturating_sub(margin_y * 2).max(1);
+
+    let (mut title_scale, mut detail_scale, pad_x, pad_y) = if fb_width >= 600 && fb_height >= 400 {
+        (3usize, 2usize, 20usize, 14usize)
+    } else if fb_width >= 280 && fb_height >= 200 {
+        (2usize, 1usize, 12usize, 8usize)
+    } else {
+        (1usize, 1usize, 8usize, 6usize)
+    };
+
+    let border = if max_w >= 12 && max_h >= 12 {
+        2usize
+    } else if max_w >= 4 && max_h >= 4 {
+        1usize
+    } else {
+        0usize
+    };
+    let avail_text_w = max_w.saturating_sub(border * 2 + pad_x * 2);
+
+    // Step down scale so long title/detail strings stay unclipped whenever possible.
+    while title_scale > 1 && measure_text_px(title, title_scale).0 > avail_text_w {
+        title_scale -= 1;
+    }
+    while detail_scale > 1 && measure_text_px(detail, detail_scale).0 > avail_text_w {
+        detail_scale -= 1;
+    }
+
+    let (title_w, title_h) = measure_text_px(title, title_scale);
+    let (detail_w, detail_h) = measure_text_px(detail, detail_scale);
+
+    let content_w = title_w.max(detail_w);
+    let min_box_w = (max_w * 3) / 4;
+    let desired_w = content_w
+        .saturating_add(pad_x * 2)
+        .saturating_add(border * 2);
+    let banner_w = desired_w.max(min_box_w).min(max_w).max(1);
+
+    let has_title = !title.is_empty();
+    let has_detail = !detail.is_empty();
+    let header_h = if has_title {
+        title_h.saturating_add(pad_y * 2)
+    } else {
+        0
+    };
+    let body_h = if has_detail {
+        detail_h.saturating_add(pad_y * 2)
+    } else if !has_title {
+        (pad_y * 2).saturating_add(8)
+    } else {
+        0
+    };
+    let divider_h = usize::from(has_title && has_detail);
+    let desired_h = header_h
+        .saturating_add(divider_h)
+        .saturating_add(body_h)
+        .saturating_add(border * 2);
+    let banner_h = desired_h.min(max_h).max(1);
+
+    let bx = (fb_width - banner_w) / 2;
+    let by = (fb_height - banner_h) / 2;
+
+    // 1. Fill full banner body in dark crimson, then frame with crisp 2px (or 1px) border.
+    fill_rect_rgb565(
+        dst, stride, fb_width, fb_height, bx, by, banner_w, banner_h, body_bg,
+    );
+
+    if border >= 1 {
+        draw_hline_rgb565(
+            dst, stride, fb_width, fb_height, bx, by, banner_w, outer_ring,
+        );
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            bx,
+            by + banner_h - 1,
+            banner_w,
+            outer_ring,
+        );
+        fill_rect_rgb565(
+            dst, stride, fb_width, fb_height, bx, by, 1, banner_h, outer_ring,
+        );
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            bx + banner_w - 1,
+            by,
+            1,
+            banner_h,
+            outer_ring,
+        );
+    }
+    if border >= 2 {
+        let rx = bx + 1;
+        let ry = by + 1;
+        let rw = banner_w - 2;
+        let rh = banner_h - 2;
+        draw_hline_rgb565(dst, stride, fb_width, fb_height, rx, ry, rw, inner_border);
+        draw_hline_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            rx,
+            ry + rh - 1,
+            rw,
+            inner_border,
+        );
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            rx,
+            ry,
+            1,
+            rh,
+            inner_border,
+        );
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            rx + rw - 1,
+            ry,
+            1,
+            rh,
+            inner_border,
+        );
+    }
+
+    let ix0 = bx + border;
+    let iy0 = by + border;
+    let ix1 = bx + banner_w - border;
+    let iy1 = by + banner_h - border;
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return CanvasRect::new(bx, by, banner_w, banner_h);
+    }
+    let inner_w = ix1 - ix0;
+    let inner_h = iy1 - iy0;
+
+    // 2. Crimson header strip + centered title text.
+    let mut body_y0 = iy0;
+    if has_title {
+        let draw_header_h = header_h.min(inner_h);
+        fill_rect_rgb565(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            ix0,
+            iy0,
+            inner_w,
+            draw_header_h,
+            header_bg,
+        );
+        let clip_y1 = iy0 + draw_header_h;
+        let tx = (ix0 as i32).saturating_add(((inner_w as i32) - (title_w as i32)) / 2);
+        let ty = (iy0 as i32).saturating_add(((draw_header_h as i32) - (title_h as i32)) / 2);
+        draw_fault_banner_text_line(
+            dst,
+            stride,
+            fb_width,
+            fb_height,
+            ix0 as i32,
+            iy0 as i32,
+            ix1 as i32,
+            clip_y1 as i32,
+            tx,
+            ty,
+            title,
+            title_scale,
+            title_fg,
+        );
+        body_y0 = clip_y1;
+        if has_detail && body_y0 < iy1 {
+            draw_hline_rgb565(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                ix0,
+                body_y0,
+                inner_w,
+                divider_col,
+            );
+            body_y0 += 1;
+        }
+    }
+
+    // 3. Centered per-line detail text inside the dark crimson body.
+    if has_detail && body_y0 < iy1 {
+        let avail_body_h = iy1 - body_y0;
+        let line_step = 8usize.saturating_mul(detail_scale);
+        let mut cur_y =
+            (body_y0 as i32).saturating_add(((avail_body_h as i32) - (detail_h as i32)) / 2);
+        for line in detail.split('\n') {
+            if cur_y >= iy1 as i32 {
+                break;
+            }
+            let (lw, _) = measure_text_px(line, detail_scale);
+            let lx = (ix0 as i32).saturating_add(((inner_w as i32) - (lw as i32)) / 2);
+            draw_fault_banner_text_line(
+                dst,
+                stride,
+                fb_width,
+                fb_height,
+                ix0 as i32,
+                body_y0 as i32,
+                ix1 as i32,
+                iy1 as i32,
+                lx,
+                cur_y,
+                line,
+                detail_scale,
+                detail_fg,
+            );
+            cur_y = cur_y.saturating_add(line_step as i32);
+        }
+    }
+
+    CanvasRect::new(bx, by, banner_w, banner_h)
+}
+
 /// Pure-integer Q12 (`4096 == 1.0`) 3×3 inverse homography `m = [h0..h8]` (row-major) mapping
 /// destination pixel `(dx, dy)` to homogeneous source coordinates `(X, Y, W)`:
 /// - `X = m[0] * dx + m[1] * dy + m[2]`
@@ -30997,6 +31311,21 @@ impl<'a> Rgb565Canvas<'a> {
             h,
             message,
             style,
+        )
+    }
+
+    /// Draws a centered high-contrast crimson fault alert banner with `title` and `detail` text
+    /// clamped safely inside this canvas's viewport (`sb = 0` on RV32). Returns the drawn
+    /// [`CanvasRect`].
+    pub fn draw_fault_banner_rgb565(&mut self, title: &str, detail: &str) -> CanvasRect {
+        draw_fault_banner_rgb565(
+            self.buf,
+            self.stride,
+            self.width,
+            self.height,
+            title,
+            detail,
+            self.order,
         )
     }
 
@@ -43736,5 +44065,148 @@ mod tests {
             assert_eq!(px(58, 45), arr_col);
             assert!(fb_free.as_chunks::<2>().0.contains(&line_col));
         }
+    }
+
+    #[test]
+    fn draw_fault_banner_rgb565_centers_clamps_orders_and_canvas_parity() {
+        // Test across compact portrait (172x320), standard landscape (320x240), and large
+        // portrait (800x1280) viewports, plus tiny degenerate viewports.
+        for &(fw, fh) in &[
+            (172usize, 320usize),
+            (320, 240),
+            (800, 1280),
+            (24, 16),
+            (6, 6),
+        ] {
+            let stride = fw * 2 + 6; // padded stride
+            let mut fb_le = vec![0x12u8; fh * stride];
+            let mut fb_be = vec![0x12u8; fh * stride];
+            let mut fb_canvas = vec![0x12u8; fh * stride];
+
+            let r_le = draw_fault_banner_rgb565(
+                &mut fb_le,
+                stride,
+                fw,
+                fh,
+                "CAMERA FAULT",
+                "GREEN STALL DETECTED\nRECOVERING LINK...",
+                Rgb565Order::Le,
+            );
+            let r_be = draw_fault_banner_rgb565(
+                &mut fb_be,
+                stride,
+                fw,
+                fh,
+                "CAMERA FAULT",
+                "GREEN STALL DETECTED\nRECOVERING LINK...",
+                Rgb565Order::Be,
+            );
+            let r_canvas = {
+                let mut canvas = Rgb565Canvas::new(&mut fb_canvas, stride, fw, fh, Rgb565Order::Le);
+                canvas.draw_fault_banner_rgb565(
+                    "CAMERA FAULT",
+                    "GREEN STALL DETECTED\nRECOVERING LINK...",
+                )
+            };
+
+            assert_eq!(r_le, r_be, "LE/BE rect mismatch on {fw}x{fh}");
+            assert_eq!(r_le, r_canvas, "canvas rect mismatch on {fw}x{fh}");
+            assert_eq!(fb_le, fb_canvas, "canvas pixel mismatch on {fw}x{fh}");
+            assert!(r_le.w > 0 && r_le.h > 0);
+            assert!(r_le.right() <= fw && r_le.bottom() <= fh);
+
+            // Centered within <= 1 px vertically & horizontally.
+            assert!(r_le.x.abs_diff(fw - r_le.right()) <= 1);
+            assert!(r_le.y.abs_diff(fh - r_le.bottom()) <= 1);
+
+            // Every drawn pixel inside the banner must be exact byte-swapped between LE and BE,
+            // and every pixel outside the banner (and in stride padding) must remain untouched.
+            for y in 0..fh {
+                for x in 0..fw {
+                    let off = y * stride + x * 2;
+                    let inside =
+                        x >= r_le.x && x < r_le.right() && y >= r_le.y && y < r_le.bottom();
+                    if inside {
+                        assert_eq!(
+                            [fb_le[off], fb_le[off + 1]],
+                            [fb_be[off + 1], fb_be[off]],
+                            "LE/BE swap mismatch at ({x},{y}) on {fw}x{fh}"
+                        );
+                    } else {
+                        assert_eq!([fb_le[off], fb_le[off + 1]], [0x12, 0x12]);
+                        assert_eq!([fb_be[off], fb_be[off + 1]], [0x12, 0x12]);
+                    }
+                }
+                for p in (fw * 2)..stride {
+                    assert_eq!(fb_le[y * stride + p], 0x12);
+                    assert_eq!(fb_be[y * stride + p], 0x12);
+                }
+            }
+
+            // On standard viewports >= 172x240, verify outer border, header fill, body fill,
+            // title glyphs, and detail glyphs are all present.
+            if fw >= 172 && fh >= 240 {
+                let outer_ring = Rgb565Order::Le.rgb(255, 236, 236);
+                let inner_border = Rgb565Order::Le.rgb(255, 64, 64);
+                let header_bg = Rgb565Order::Le.rgb(184, 18, 30);
+                let body_bg = Rgb565Order::Le.rgb(104, 10, 18);
+                let title_fg = Rgb565Order::Le.rgb(255, 255, 255);
+                let detail_fg = Rgb565Order::Le.rgb(255, 236, 192);
+
+                let px =
+                    |x: usize, y: usize| [fb_le[y * stride + x * 2], fb_le[y * stride + x * 2 + 1]];
+                assert_eq!(px(r_le.x, r_le.y), outer_ring);
+                assert_eq!(px(r_le.x + 1, r_le.y + 1), inner_border);
+
+                let mut seen = [false; 4]; // header_bg, body_bg, title_fg, detail_fg
+                for y in r_le.y..r_le.bottom() {
+                    for x in r_le.x..r_le.right() {
+                        let c = px(x, y);
+                        if c == header_bg {
+                            seen[0] = true;
+                        } else if c == body_bg {
+                            seen[1] = true;
+                        } else if c == title_fg {
+                            seen[2] = true;
+                        } else if c == detail_fg {
+                            seen[3] = true;
+                        }
+                    }
+                }
+                assert_eq!(seen, [true; 4], "missing fault banner colors on {fw}x{fh}");
+            }
+        }
+
+        // Extremely long strings clamp cleanly without panicking; invalid buffers return empty.
+        let mut small = vec![0u8; 172 * 2 * 320];
+        let long_rect = draw_fault_banner_rgb565(
+            &mut small,
+            172 * 2,
+            172,
+            320,
+            "VERY LONG CAMERA SUBSYSTEM FAULT TITLE THAT EXCEEDS WIDTH",
+            "LINE ONE VERY LONG DETAIL STRING\nLINE TWO ALSO VERY LONG DETAIL STRING",
+            Rgb565Order::Be,
+        );
+        assert!(long_rect.right() <= 172 && long_rect.bottom() <= 320);
+
+        let mut tiny_guard = [0xABu8; 8];
+        assert_eq!(
+            draw_fault_banner_rgb565(
+                &mut tiny_guard,
+                344,
+                172,
+                320,
+                "FAULT",
+                "ERR",
+                Rgb565Order::Le
+            ),
+            CanvasRect::new(0, 0, 0, 0)
+        );
+        assert_eq!(
+            draw_fault_banner_rgb565(&mut tiny_guard, 0, 0, 0, "FAULT", "ERR", Rgb565Order::Be),
+            CanvasRect::new(0, 0, 0, 0)
+        );
+        assert_eq!(tiny_guard, [0xABu8; 8]);
     }
 }

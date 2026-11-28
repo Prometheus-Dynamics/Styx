@@ -4780,8 +4780,13 @@ fn sample_uyvy_y_u32(row: &[u32], sx: usize) -> u32 {
 }
 
 #[inline(always)]
-const fn gray8_to_rgb565_le_u32(g: u32) -> u32 {
-    ((g & 0xF8) << 8) | ((g & 0xFC) << 3) | (g >> 3)
+const fn gray8_to_rgb565_wire_u32<const BIG_ENDIAN: bool>(g: u32) -> u32 {
+    let px = ((g & 0xF8) << 8) | ((g & 0xFC) << 3) | (g >> 3);
+    if BIG_ENDIAN {
+        ((px & 0xFF) << 8) | (px >> 8)
+    } else {
+        px
+    }
 }
 
 /// Pure `#![no_std]` aligned-`u32` `sb = 0` single-pass `UYVY -> BTC4` decimated block encoder.
@@ -5086,20 +5091,9 @@ pub fn btc4_to_r8_band(
     }
 }
 
-/// Pure `#![no_std]` aligned-`u32` `sb = 0` `BTC4 -> RGB565` LE grayscale display decoder over
-/// block rows `block_y_range`.
-///
-/// Decodes 4-byte-per-4×4-block BTC4 words (`[lo, hi, mask_lo, mask_hi]` packed little-endian,
-/// bit-exact with [`crate::mcu::decode_btc4x4_to_rgb565_le_band`]) directly into packed little-
-/// endian `RGB565` pixel pairs (`2` pixels per `u32`, `p0 | (p1 << 16)`) in `dst_band_u32`
-/// starting at band-local pixel row `0` with **zero intermediate `R8` buffer**.
-///
-/// Requires `width_px` to be a non-zero multiple of `4`, `height >= 1`, `dst_stride_u32 >=
-/// width_px / 2`, and sufficient slice lengths; partial bottom block rows (`height % 4 != 0`)
-/// write only the remaining rows with aligned `u32` stores. Returns without writing on invalid
-/// inputs (zero floats, zero 64-bit helpers, zero `core::fmt`, `sb = 0`).
 #[allow(clippy::too_many_arguments)]
-pub fn btc4_to_rgb565_le_band(
+#[inline(always)]
+fn btc4_to_rgb565_band_impl<const BIG_ENDIAN: bool>(
     src_blocks_u32: &[u32],
     src_block_stride_u32: usize,
     width_px: usize,
@@ -5162,8 +5156,8 @@ pub fn btc4_to_rgb565_le_band(
             let (q3, _) = d3_all[..dst_words].as_chunks_mut::<2>();
 
             for ((((&blk, o0), o1), o2), o3) in blk_row.iter().zip(q0).zip(q1).zip(q2).zip(q3) {
-                let lo_px = gray8_to_rgb565_le_u32(blk & 0xFF);
-                let hi_px = gray8_to_rgb565_le_u32((blk >> 8) & 0xFF);
+                let lo_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>(blk & 0xFF);
+                let hi_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>((blk >> 8) & 0xFF);
                 let mask = (blk >> 16) as usize;
                 let lo2 = lo_px | (lo_px << 16);
                 let diff = lo_px ^ hi_px;
@@ -5192,8 +5186,8 @@ pub fn btc4_to_rgb565_le_band(
                     [(local_y0 + r) * dst_stride_u32..(local_y0 + r) * dst_stride_u32 + dst_words];
                 let (q, _) = dst_row.as_chunks_mut::<2>();
                 for (&blk, o) in blk_row.iter().zip(q) {
-                    let lo_px = gray8_to_rgb565_le_u32(blk & 0xFF);
-                    let hi_px = gray8_to_rgb565_le_u32((blk >> 8) & 0xFF);
+                    let lo_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>(blk & 0xFF);
+                    let hi_px = gray8_to_rgb565_wire_u32::<BIG_ENDIAN>((blk >> 8) & 0xFF);
                     let nib = ((blk >> shift) & 0xF) as usize;
                     let lo2 = lo_px | (lo_px << 16);
                     let diff = lo_px ^ hi_px;
@@ -5201,6 +5195,175 @@ pub fn btc4_to_rgb565_le_band(
                     o[0] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[nib & 3]);
                     o[1] = lo2 ^ (xor2 & BTC4_PAIR_MASK_U32[nib >> 2]);
                 }
+            }
+        }
+    }
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` `BTC4 -> RGB565` LE grayscale display decoder over
+/// block rows `block_y_range`.
+///
+/// Decodes 4-byte-per-4×4-block BTC4 words (`[lo, hi, mask_lo, mask_hi]` packed little-endian,
+/// bit-exact with [`crate::mcu::decode_btc4x4_to_rgb565_le_band`]) directly into packed little-
+/// endian `RGB565` pixel pairs (`2` pixels per `u32`, `p0 | (p1 << 16)`) in `dst_band_u32`
+/// starting at band-local pixel row `0` with **zero intermediate `R8` buffer**.
+///
+/// Requires `width_px` to be a non-zero multiple of `4`, `height >= 1`, `dst_stride_u32 >=
+/// width_px / 2`, and sufficient slice lengths; partial bottom block rows (`height % 4 != 0`)
+/// write only the remaining rows with aligned `u32` stores. Returns without writing on invalid
+/// inputs (zero floats, zero 64-bit helpers, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn btc4_to_rgb565_le_band(
+    src_blocks_u32: &[u32],
+    src_block_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    block_y_range: Range<usize>,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+) {
+    btc4_to_rgb565_band_impl::<false>(
+        src_blocks_u32,
+        src_block_stride_u32,
+        width_px,
+        height,
+        block_y_range,
+        dst_band_u32,
+        dst_stride_u32,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` `BTC4 -> RGB565` BE grayscale display decoder over
+/// block rows `block_y_range`.
+///
+/// Big-endian wire-order twin of [`btc4_to_rgb565_le_band`] (bit-exact with
+/// [`crate::mcu::decode_btc4x4_to_rgb565_be_band`]) for SPI `RGB565-BE` displays, writing packed
+/// big-endian `RGB565` pixel pairs (`2` pixels per `u32`) in `dst_band_u32` starting at band-local
+/// pixel row `0` with **zero intermediate `R8` buffer**.
+///
+/// Requires `width_px` to be a non-zero multiple of `4`, `height >= 1`, `dst_stride_u32 >=
+/// width_px / 2`, and sufficient slice lengths; partial bottom block rows (`height % 4 != 0`)
+/// write only the remaining rows with aligned `u32` stores. Returns without writing on invalid
+/// inputs (zero floats, zero 64-bit helpers, zero `core::fmt`, `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn btc4_to_rgb565_be_band(
+    src_blocks_u32: &[u32],
+    src_block_stride_u32: usize,
+    width_px: usize,
+    height: usize,
+    block_y_range: Range<usize>,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+) {
+    btc4_to_rgb565_band_impl::<true>(
+        src_blocks_u32,
+        src_block_stride_u32,
+        width_px,
+        height,
+        block_y_range,
+        dst_band_u32,
+        dst_stride_u32,
+    );
+}
+
+/// Pure `#![no_std]` aligned-`u32` `sb = 0` sub-window luma extractor from packed `YUV422` `UYVY`
+/// (`[U0, Y0, V0, Y1]` per `u32`) directly into `R8` grayscale (`4` pixels per `u32` store:
+/// `[Y0, Y1, Y2, Y3]`).
+///
+/// Extracts only the ROI `(roi_x, roi_y, roi_w, roi_h)` over ROI-local rows `roi_y_range`
+/// (`0..roi_h`), writing into `dst_band_u32` starting at band-local row `0` without touching the
+/// rest of the source frame. Both even and odd `roi_x` are supported using pure aligned `u32`
+/// loads (`2` words -> `4` luma pixels per store) with bit-exact N-core band split parity.
+///
+/// Requires `src_width_px` non-zero even, `roi_w` a non-zero multiple of `4`, an in-bounds ROI
+/// (`roi_x + roi_w <= src_width_px`, `roi_y + roi_h <= src_height`), and sufficient slice lengths;
+/// returns without writing on invalid inputs (zero floats, zero 64-bit helpers, zero `core::fmt`,
+/// `sb = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn uyvy_to_r8_roi_band(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    src_width_px: usize,
+    src_height: usize,
+    roi_x: usize,
+    roi_y: usize,
+    roi_w: usize,
+    roi_h: usize,
+    dst_band_u32: &mut [u32],
+    dst_stride_u32: usize,
+    roi_y_range: Range<usize>,
+) {
+    if src_width_px < 2
+        || (src_width_px & 1) != 0
+        || src_height == 0
+        || roi_w == 0
+        || (roi_w & 3) != 0
+        || roi_h == 0
+        || roi_y_range.is_empty()
+        || roi_y_range.end > roi_h
+    {
+        return;
+    }
+    let Some(roi_x_end) = roi_x.checked_add(roi_w) else {
+        return;
+    };
+    let Some(roi_y_end) = roi_y.checked_add(roi_h) else {
+        return;
+    };
+    if roi_x_end > src_width_px || roi_y_end > src_height {
+        return;
+    }
+    let src_words = src_width_px / 2;
+    let dst_words = roi_w / 4;
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
+    let last_src_row = roi_y + roi_y_range.end - 1;
+    let Some(req_src) = last_src_row
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let out_rows = roi_y_range.end - roi_y_range.start;
+    let Some(req_dst) = (out_rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src_u32.len() < req_src || dst_band_u32.len() < req_dst {
+        return;
+    }
+
+    let src_x_word = roi_x / 2;
+    let y_start = roi_y_range.start;
+
+    if (roi_x & 1) == 0 {
+        let src_span = dst_words * 2;
+        for ry in roi_y_range {
+            let s_off = (roi_y + ry) * src_stride_u32 + src_x_word;
+            let (pairs, _) = src_u32[s_off..s_off + src_span].as_chunks::<2>();
+            let d_off = (ry - y_start) * dst_stride_u32;
+            let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+            for (d, &[a, b]) in drow.iter_mut().zip(pairs) {
+                *d = uyvy_pair_to_y4(a, b);
+            }
+        }
+    } else {
+        let src_span = dst_words * 2;
+        for ry in roi_y_range {
+            let s_off = (roi_y + ry) * src_stride_u32 + src_x_word;
+            let mut prev = src_u32[s_off];
+            let (pairs, _) = src_u32[s_off + 1..s_off + 1 + src_span].as_chunks::<2>();
+            let d_off = (ry - y_start) * dst_stride_u32;
+            let drow = &mut dst_band_u32[d_off..d_off + dst_words];
+            for (d, &[mid, next]) in drow.iter_mut().zip(pairs) {
+                *d = (prev >> 24)
+                    | (mid & 0x0000_FF00)
+                    | ((mid >> 8) & 0x00FF_0000)
+                    | ((next << 16) & 0xFF00_0000);
+                prev = next;
             }
         }
     }
@@ -7655,6 +7818,202 @@ mod tests {
         btc4_to_r8_band(&src, 4, 8, 4, 0..2, &mut guard, 2); // range OOB
         btc4_to_rgb565_le_band(&src, 4, 6, 4, 0..1, &mut guard, 4); // width not % 4
         btc4_to_rgb565_le_band(&src, 4, 8, 4, 0..1, &mut guard, 2); // dst_stride too small
+        btc4_to_rgb565_be_band(&src, 4, 6, 4, 0..1, &mut guard, 4); // width not % 4
+        btc4_to_rgb565_be_band(&src, 4, 8, 4, 0..1, &mut guard, 2); // dst_stride too small
         assert_eq!(guard, [0xBEEF_CAFEu32; 8]);
+    }
+
+    #[test]
+    fn btc4_to_rgb565_be_band_matches_oracle_and_splits() {
+        let u32s_to_bytes = |v: &[u32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(v.len() * 4);
+            for &w in v {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        for &(w, h) in &[
+            (4usize, 1usize),
+            (8, 2),
+            (12, 3),
+            (16, 4),
+            (16, 5),
+            (24, 13),
+            (32, 19),
+        ] {
+            let bx = w / 4;
+            let by = h.div_ceil(4);
+            let src_stride = bx + 2;
+            let mut src_blks_u32 = vec![0xDEAD_BEEFu32; by * src_stride];
+            let mut src_blks_bytes = vec![0u8; by * src_stride * 4];
+            for r in 0..by {
+                for c in 0..bx {
+                    let lo = ((r * 19 + c * 29 + 7) & 0xFF) as u32;
+                    let hi = (lo + 53 + c as u32 * 11) & 0xFF;
+                    let mask = ((r * 0x3579 + c * 0x1235 + 0x5AA5) & 0xFFFF) as u32;
+                    let word = lo | (hi << 8) | (mask << 16);
+                    let idx = r * src_stride + c;
+                    src_blks_u32[idx] = word;
+                    src_blks_bytes[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+
+            let rgb_words = w / 2;
+            let rgb_stride = rgb_words + 2;
+            let mut want_be = vec![0x6Au8; h * rgb_stride * 4];
+            crate::mcu::decode_btc4x4_to_rgb565_be_band(
+                &src_blks_bytes,
+                src_stride * 4,
+                w,
+                h,
+                &mut want_be,
+                rgb_stride * 4,
+                0..by,
+            );
+            let mut got_be = vec![0x6A6A_6A6Au32; h * rgb_stride];
+            btc4_to_rgb565_be_band(
+                &src_blks_u32,
+                src_stride,
+                w,
+                h,
+                0..by,
+                &mut got_be,
+                rgb_stride,
+            );
+            assert_eq!(u32s_to_bytes(&got_be), want_be, "btc4_to_rgb565_be {w}x{h}");
+
+            // Tight last-row destination length (no trailing padding on row h-1).
+            let tight_len = (h - 1) * rgb_stride + rgb_words;
+            let mut tight_be = vec![0x6A6A_6A6Au32; tight_len];
+            btc4_to_rgb565_be_band(
+                &src_blks_u32,
+                src_stride,
+                w,
+                h,
+                0..by,
+                &mut tight_be,
+                rgb_stride,
+            );
+            assert_eq!(tight_be, got_be[..tight_len], "tight be {w}x{h}");
+
+            // 3-way band split parity.
+            if by >= 3 {
+                let s1 = 1;
+                let s2 = by - 1;
+                let mut sp = vec![0x6A6A_6A6Au32; h * rgb_stride];
+                let (c0, rest) = sp.split_at_mut(s1 * 4 * rgb_stride);
+                let (c1, c2) = rest.split_at_mut((s2 - s1) * 4 * rgb_stride);
+                btc4_to_rgb565_be_band(&src_blks_u32, src_stride, w, h, 0..s1, c0, rgb_stride);
+                btc4_to_rgb565_be_band(&src_blks_u32, src_stride, w, h, s1..s2, c1, rgb_stride);
+                btc4_to_rgb565_be_band(&src_blks_u32, src_stride, w, h, s2..by, c2, rgb_stride);
+                assert_eq!(sp, got_be, "btc4_to_rgb565_be split {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn uyvy_to_r8_roi_band_matches_oracle_even_odd_x_and_splits() {
+        let sw = 64usize;
+        let sh = 48usize;
+        let s_words = sw / 2;
+        let s_stride = s_words + 3;
+        let mut src = vec![0xDEAD_BEEFu32; sh * s_stride];
+        for y in 0..sh {
+            for wx in 0..s_words {
+                let x0 = wx * 2;
+                let x1 = x0 + 1;
+                let y0 = ((x0 * 5 + y * 9 + 13) & 0xFF) as u32;
+                let y1 = ((x1 * 5 + y * 9 + 13) & 0xFF) as u32;
+                let u = ((x0 * 3 + y * 7 + 40) & 0xFF) as u32;
+                let v = ((x0 * 7 + y * 3 + 110) & 0xFF) as u32;
+                src[y * s_stride + wx] = u | (y0 << 8) | (v << 16) | (y1 << 24);
+            }
+        }
+
+        let rois: &[(usize, usize, usize, usize)] = &[
+            (0, 0, 64, 48),  // full frame, even roi_x
+            (4, 6, 24, 15),  // interior, even roi_x
+            (1, 0, 20, 12),  // odd roi_x = 1
+            (13, 9, 32, 19), // interior, odd roi_x = 13
+            (59, 40, 4, 8),  // right edge, odd roi_x = 59 (59 + 4 = 63 <= 64)
+            (60, 40, 4, 8),  // exact right edge, even roi_x = 60 (60 + 4 = 64)
+        ];
+
+        for &(rx, ry, rw, rh) in rois {
+            let d_words = rw / 4;
+            let d_stride = d_words + 2;
+            let mut want = vec![0x4242_4242u32; rh * d_stride];
+            for oy in 0..rh {
+                for dw in 0..d_words {
+                    let mut pack = 0u32;
+                    for k in 0..4 {
+                        let sx = rx + dw * 4 + k;
+                        let sy = ry + oy;
+                        let w = src[sy * s_stride + sx / 2];
+                        let yv = if (sx & 1) == 0 {
+                            (w >> 8) & 0xFF
+                        } else {
+                            w >> 24
+                        };
+                        pack |= yv << (k * 8);
+                    }
+                    want[oy * d_stride + dw] = pack;
+                }
+            }
+
+            let mut got = vec![0x4242_4242u32; rh * d_stride];
+            uyvy_to_r8_roi_band(
+                &src,
+                s_stride,
+                sw,
+                sh,
+                rx,
+                ry,
+                rw,
+                rh,
+                &mut got,
+                d_stride,
+                0..rh,
+            );
+            assert_eq!(got, want, "uyvy_to_r8_roi ({rx},{ry},{rw},{rh})");
+
+            // Tight last-row destination buffer.
+            let tight_len = (rh - 1) * d_stride + d_words;
+            let mut tight = vec![0x4242_4242u32; tight_len];
+            uyvy_to_r8_roi_band(
+                &src,
+                s_stride,
+                sw,
+                sh,
+                rx,
+                ry,
+                rw,
+                rh,
+                &mut tight,
+                d_stride,
+                0..rh,
+            );
+            assert_eq!(tight, want[..tight_len], "tight roi ({rx},{ry},{rw},{rh})");
+
+            // 3-way uneven band split parity.
+            let s1 = rh / 3;
+            let s2 = (rh * 2) / 3;
+            let mut split = vec![0x4242_4242u32; rh * d_stride];
+            let (b0, rest) = split.split_at_mut(s1 * d_stride);
+            let (b1, b2) = rest.split_at_mut((s2 - s1) * d_stride);
+            uyvy_to_r8_roi_band(&src, s_stride, sw, sh, rx, ry, rw, rh, b0, d_stride, 0..s1);
+            uyvy_to_r8_roi_band(&src, s_stride, sw, sh, rx, ry, rw, rh, b1, d_stride, s1..s2);
+            uyvy_to_r8_roi_band(&src, s_stride, sw, sh, rx, ry, rw, rh, b2, d_stride, s2..rh);
+            assert_eq!(split, want, "split roi ({rx},{ry},{rw},{rh})");
+        }
+
+        // Invalid inputs are safe no-ops.
+        let mut guard = [0xC0DE_1234u32; 8];
+        uyvy_to_r8_roi_band(&src, s_stride, sw, sh, 62, 0, 4, 4, &mut guard, 1, 0..4); // OOB X
+        uyvy_to_r8_roi_band(&src, s_stride, sw, sh, 0, 0, 6, 4, &mut guard, 2, 0..4); // rw not % 4
+        uyvy_to_r8_roi_band(&src, s_stride, sw, sh, 0, 46, 4, 4, &mut guard, 1, 0..4); // OOB Y
+        uyvy_to_r8_roi_band(&src, s_stride, sw, sh, 0, 0, 8, 4, &mut guard, 1, 0..4); // dst_stride
+        assert_eq!(guard, [0xC0DE_1234u32; 8]);
     }
 }
