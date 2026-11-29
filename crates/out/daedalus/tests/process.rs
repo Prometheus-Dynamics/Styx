@@ -19,7 +19,6 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use daedalus::prelude::*;
@@ -100,7 +99,7 @@ fn graph_process() {
         assert_eq!(id, expected, "frames arrive in order");
         assert_eq!(memory, MemoryKind::Memfd, "the ring's frames are memfd");
         let holds_before = reader.stats().held;
-        host.feed_typed("frame", Arc::new(value))
+        host.feed_foreign("frame", value.into_handle())
             .expect("the frame is fed");
         let waited = host
             .step_until_settled(Duration::from_secs(10))

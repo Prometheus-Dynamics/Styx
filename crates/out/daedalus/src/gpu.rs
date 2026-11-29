@@ -35,7 +35,7 @@ impl GpuOptions {
     }
 
     /// The backend for a device with these options, not yet started. Add the value types it moves
-    /// (`with_dmabuf::<StyxFrame>()`) and then start it.
+    /// ([`crate::with_frames`]) and then start it.
     pub fn backend(&self) -> WgpuBackend {
         WgpuBackend::open(self.to_wgpu())
     }

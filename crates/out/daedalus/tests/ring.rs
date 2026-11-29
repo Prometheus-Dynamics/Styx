@@ -7,7 +7,6 @@ use crate::support;
 use std::os::unix::net::UnixStream;
 use std::thread;
 
-use daedalus_dmabuf::DmaBufBacked;
 use styx_daedalus::{StyxFrame, latest_value, next_value};
 use styx_frame::MemoryKind;
 use styx_socket::{Limits, Producer, ProducerConfig, Reader};

@@ -6,7 +6,6 @@ use crate::support;
 use std::sync::Arc;
 
 use daedalus::layers::types::{TypeExpr, TypeKey, Typed};
-use daedalus_dmabuf::DmaBufBacked;
 use std::os::fd::AsRawFd;
 use styx_daedalus::{FRAME_KEY, StyxFrame};
 use styx_frame::{FramePool, MemoryKind};
@@ -32,7 +31,8 @@ fn a_dma_heap_frame_is_a_dmabuf_of_the_pools_allocation() {
     assert_eq!(frame.timestamp_ns(), 1_007);
     assert_eq!(frame.memory_kind(), MemoryKind::Dmabuf);
     assert_eq!(frame.import_len(), 4096 + 256, "payload plus GPU slack");
-    let (fd, len) = frame.dmabuf().expect("a dma-buf");
+    let lent = frame.dmabuf().expect("a dma-buf");
+    let (fd, len) = (lent.fd, lent.len);
     assert_eq!(len, 4096 + 256);
     assert!(fd.as_raw_fd() >= 0);
 }
@@ -97,8 +97,12 @@ fn a_frame_at_an_offset_in_its_dmabuf_names_the_dmabuf_and_the_offset() {
     let lease = pool.acquire(support::entry(1)).unwrap();
     let frame = StyxFrame::from_lease(lease, pool.buffer_size()).unwrap();
     assert_eq!(frame.memory_kind(), MemoryKind::Dmabuf);
-    assert_eq!(frame.offset(), len as u64, "the frame starts one buffer in");
-    let (_fd, import) = frame.dmabuf().expect("the whole dma-buf");
+    assert_eq!(
+        frame.dmabuf().expect("a dma-buf").offset,
+        len as u64,
+        "the frame starts one buffer in"
+    );
+    let import = frame.dmabuf().expect("the whole dma-buf").len;
     assert_eq!(import, len as u64, "the import is the pool's allocation");
 }
 

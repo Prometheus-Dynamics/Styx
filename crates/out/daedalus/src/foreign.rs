@@ -12,6 +12,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use daedalus_abi::foreign_interface;
+use daedalus_dmabuf::{BytesInterface, BytesTable, DmaBufInterface, DmaBufTable, NO_DMABUF};
 use styx_controls::FrameMetadata;
 use styx_frame::{CpuAccess, ErasedLease, MemoryKind};
 use styx_socket::Frame;
@@ -240,9 +241,63 @@ pub(crate) static FRAME_TABLE: FrameTable = FrameTable {
     meta,
 };
 
-// Every function of `FRAME_TABLE` takes the data of a handle made from an `Arc<Held>` (the only
-// handles made with this table, by `from_arc_set`), which is a live `Held` while the handle is
-// held. The handle is a set (`daedalus:interfaces` v1): `daedalus:dmabuf` joins `styx:frame` here
-// when Daedalus has it. The table is not named `TABLE`: the macro's own static of that name would
-// shadow it.
-daedalus_abi::provide_foreign_set!(Held: [FrameInterface = &FRAME_TABLE]);
+// `daedalus:dmabuf` v1: the frame's dma-buf, lent. Its contract is Daedalus's: the same fd for
+// the value's life, never given. A frame not in a dma-buf (host, memfd, GPU memory), or one whose
+// import length its dma-buf can't hold, lends none: `NO_DMABUF`, so `lent_dmabuf` is `Ok(None)`
+// and a reader takes the frame's bytes (`daedalus:bytes`) instead.
+
+extern "C" fn dmabuf_fd(data: *const c_void) -> i32 {
+    // SAFETY: the set's tables are called with its handle's data, a live `Held`.
+    let buffer = unsafe { held(data) }.buffer();
+    if buffer.kind != MEMORY_DMABUF || buffer.fd < 0 || buffer.import_len > buffer.len {
+        return NO_DMABUF;
+    }
+    buffer.fd
+}
+
+extern "C" fn dmabuf_offset(data: *const c_void) -> u64 {
+    // SAFETY: as for `dmabuf_fd`.
+    unsafe { held(data) }.buffer().offset
+}
+
+extern "C" fn dmabuf_len(data: *const c_void) -> u64 {
+    // SAFETY: as for `dmabuf_fd`.
+    unsafe { held(data) }.import_len
+}
+
+/// A frame is read-only to the graph, whatever its descriptor allows: nothing writes through it.
+extern "C" fn dmabuf_read_only(_: *const c_void) -> bool {
+    true
+}
+
+pub(crate) static DMABUF_TABLE: DmaBufTable = DmaBufTable {
+    fd: dmabuf_fd,
+    offset: dmabuf_offset,
+    len: dmabuf_len,
+    read_only: dmabuf_read_only,
+};
+
+// `daedalus:bytes` v1: the frame's bytes in this process's mapping, lent to read, unchanged for the
+// value's life (no lease may write while a share lives, and the read bracket opens on the first
+// call and ends with the frame). Null for a frame not mapped here (GPU memory).
+extern "C" fn bytes_lent(data: *const c_void, len: *mut usize) -> *const u8 {
+    // SAFETY: as for `dmabuf_fd`.
+    let found = unsafe { held(data) }.bytes();
+    let (ptr, n) = found.map_or((core::ptr::null(), 0), |b| (b.as_ptr(), b.len()));
+    if !len.is_null() {
+        // SAFETY: the caller's length to write.
+        unsafe { len.write(n) };
+    }
+    ptr
+}
+
+pub(crate) static BYTES_TABLE: BytesTable = BytesTable { ptr: bytes_lent };
+
+// Every function of `FRAME_TABLE`, `DMABUF_TABLE` and `BYTES_TABLE` takes the data of a handle
+// made from an `Arc<Held>` (the only handles made with these tables, by `from_arc_set`), which is
+// a live `Held` while the handle is held. The handle is a set (`daedalus:interfaces` v1).
+daedalus_abi::provide_foreign_set!(Held: [
+    FrameInterface = &FRAME_TABLE,
+    DmaBufInterface = &DMABUF_TABLE,
+    BytesInterface = &BYTES_TABLE,
+]);

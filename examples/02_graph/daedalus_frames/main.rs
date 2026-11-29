@@ -97,7 +97,6 @@ fn run() -> Result<(), String> {
 /// The graph: one host input (`frame`, a `styx:frame`), one node, one host output (`id`).
 #[cfg(feature = "daedalus")]
 mod graph {
-    use std::sync::Arc;
 
     use daedalus::layers::graph::{
         EdgeDoc, EdgePolicyDoc, GraphBody, NodeDoc, NodeKindDoc, PortRefDoc,
@@ -168,7 +167,7 @@ mod graph {
         /// drops after the step, and with it the ring's hold on the buffer.
         pub fn feed(&mut self, frame: StyxFrame) -> Result<u64, String> {
             let io = self.host.host();
-            io.feed_typed("frame", Arc::new(frame))
+            io.feed_foreign("frame", frame.into_handle())
                 .map_err(|e| format!("{e:?}"))?;
             io.step().map_err(|e| format!("{e:?}"))?;
             io.take_copy::<u64>("id")

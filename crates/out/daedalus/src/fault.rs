@@ -231,7 +231,6 @@ pub fn check_writable(memory: &dyn BufferMemory) -> Result<(), StyxFault> {
 
 /// A frame must have something a device or a step can read: a dma-buf, or CPU bytes.
 pub fn check_frame(frame: &StyxFrame) -> Result<(), StyxFault> {
-    use daedalus_dmabuf::DmaBufBacked;
     if frame.dmabuf().is_some() || frame.bytes().is_some() {
         return Ok(());
     }

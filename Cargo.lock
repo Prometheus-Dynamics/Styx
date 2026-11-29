@@ -409,7 +409,7 @@ dependencies = [
 [[package]]
 name = "daedalus"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-derive",
  "daedalus-graph",
@@ -425,12 +425,12 @@ dependencies = [
 [[package]]
 name = "daedalus-abi"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 
 [[package]]
 name = "daedalus-backend"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-graph",
@@ -441,7 +441,7 @@ dependencies = [
 [[package]]
 name = "daedalus-cpu"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-backend",
@@ -456,7 +456,7 @@ dependencies = [
 [[package]]
 name = "daedalus-cpu-author"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-cpu",
  "daedalus-registry",
@@ -465,7 +465,7 @@ dependencies = [
 [[package]]
 name = "daedalus-derive"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -475,18 +475,20 @@ dependencies = [
 [[package]]
 name = "daedalus-dma-sys"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
+ "daedalus-abi",
  "libc",
 ]
 
 [[package]]
 name = "daedalus-dmabuf"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-backend",
+ "daedalus-dma-sys",
  "daedalus-runner",
  "daedalus-types",
 ]
@@ -494,7 +496,7 @@ dependencies = [
 [[package]]
 name = "daedalus-graph"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-types",
  "serde",
@@ -505,7 +507,7 @@ dependencies = [
 [[package]]
 name = "daedalus-host"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-backend",
@@ -524,7 +526,7 @@ dependencies = [
 [[package]]
 name = "daedalus-macros"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -534,7 +536,7 @@ dependencies = [
 [[package]]
 name = "daedalus-made"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-backend",
@@ -548,7 +550,7 @@ dependencies = [
 [[package]]
 name = "daedalus-plan"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-types",
 ]
@@ -556,7 +558,7 @@ dependencies = [
 [[package]]
 name = "daedalus-planner"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-backend",
@@ -574,7 +576,7 @@ dependencies = [
 [[package]]
 name = "daedalus-registry"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-backend",
@@ -586,7 +588,7 @@ dependencies = [
 [[package]]
 name = "daedalus-runner"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-plan",
@@ -599,12 +601,12 @@ dependencies = [
 [[package]]
 name = "daedalus-types"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 
 [[package]]
 name = "daedalus-value"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-types",
@@ -613,7 +615,7 @@ dependencies = [
 [[package]]
 name = "daedalus-vk-sys"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "ash",
  "naga",
@@ -623,7 +625,7 @@ dependencies = [
 [[package]]
 name = "daedalus-wgpu"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-backend",
@@ -641,7 +643,7 @@ dependencies = [
 [[package]]
 name = "daedalus-wgpu-author"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "naga",
  "proc-macro2",
@@ -652,7 +654,7 @@ dependencies = [
 [[package]]
 name = "daedalus-wire"
 version = "3.0.1-dev"
-source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=8698f30f65602554983f408974c8cd6bdb227e88#8698f30f65602554983f408974c8cd6bdb227e88"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=398e403d4095d9413d617c1c21fc62395c0d9d14#398e403d4095d9413d617c1c21fc62395c0d9d14"
 dependencies = [
  "daedalus-abi",
  "daedalus-types",

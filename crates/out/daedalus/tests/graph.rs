@@ -26,7 +26,7 @@ use daedalus_backend::{
 };
 use daedalus_cpu::CpuBackend;
 use daedalus_dmabuf::{DmaBufMemory, to_host_id};
-use daedalus_runner::{UNSTAMPED, put_typed, share_typed};
+use daedalus_runner::{UNSTAMPED, put_foreign, put_typed, share_typed, take_foreign};
 use styx_daedalus::{StyxFrame, dmabuf_memory};
 use styx_frame::FramePool;
 
@@ -94,8 +94,31 @@ impl<T: Typed + Send + Sync + 'static> OwnedStep for Handoff<T> {
     }
 }
 
+/// Passes a frame on, as the same handle: its count moves (a frame is held by a foreign handle).
+struct FrameHandoff;
+
+impl OwnedStep for FrameHandoff {
+    fn run(&mut self, slots: &mut Slots, cx: &mut StepCx) -> StepEnd {
+        let fault = |cx: &mut StepCx, why: &str| {
+            cx.fault(None, why);
+            StepEnd::Fault
+        };
+        let Some(input) = slots.cell(0) else {
+            return fault(cx, "a move has no input");
+        };
+        let Some(value) = take_foreign(input) else {
+            return fault(cx, "a move was given a value with no foreign handle");
+        };
+        let Some(out) = slots.cell(1) else {
+            return fault(cx, "a move has no output");
+        };
+        put_foreign(out, UNSTAMPED.0, UNSTAMPED.1, value);
+        StepEnd::Done
+    }
+}
+
 fn make_frame_handoff(_: &CompileCx<'_>) -> Result<Step, Refusal> {
-    Ok(Step::boxed(Handoff::<StyxFrame> { of: PhantomData }))
+    Ok(Step::boxed(FrameHandoff))
 }
 
 fn make_u64_handoff(_: &CompileCx<'_>) -> Result<Step, Refusal> {

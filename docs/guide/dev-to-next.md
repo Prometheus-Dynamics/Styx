@@ -107,11 +107,11 @@ marked **unchanged**, **renamed** (old → new), **removed** (with what replaces
 
 ### Daedalus
 
-- `next` builds against Daedalus rev `0ceb8b085ee8d904a5c168b957d8d371f3257bd0`, from Daedalus's
+- `next` builds against Daedalus rev `398e403d4095d9413d617c1c21fc62395c0d9d14`, from Daedalus's
   `next` branch. The package is `daedalus`, not `daedalus-rs`, and has no `daedalus-data`.
 - **HeliOS must build against exactly that source.** This is Cargo's rule, not the ABI's:
   - `styx-daedalus` is linked into the consumer's own process.
-  - `StyxFrame` implements `Typed` and `DmaBufBacked` from Styx's copy of Daedalus.
+  - `StyxFrame` implements `Typed` and `ForeignTyped` from Styx's copy of Daedalus.
   - A different rev or branch is a different crate, and its traits are not those.
   - Pin the same rev, or `[patch]` both to one checkout.
 - **The plugin ABI** (`daedalus-abi`, for plugins loaded at run time) is looser. It needs:

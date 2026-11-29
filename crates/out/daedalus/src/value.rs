@@ -1,12 +1,12 @@
 //! The `styx:frame` value: a Styx frame's buffer, held, and its dma-buf.
 
 use std::fmt;
-use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 use daedalus::layers::types::{TypeExpr, TypeKey, Typed};
+use daedalus_abi::ForeignTyped;
 use daedalus_abi::{ForeignHandle, ForeignInterfaceMismatch, ForeignRef, SharedForeign};
-use daedalus_dmabuf::{DmaBufBacked, DmaBufMemory};
+use daedalus_dmabuf::{DmaBufMemory, LentDmaBuf, lent_dmabuf};
 use styx_frame::{BufferSize, ErasedLease, FrameLease, MediaFormat, MemoryKind};
 use styx_socket::Frame;
 
@@ -54,7 +54,7 @@ impl StyxFrame {
 
     /// A frame from a foreign handle, any build's: it must implement `styx:frame` v1. Refused,
     /// naming both interfaces, when it does not.
-    pub fn from_shared(shared: SharedForeign) -> Result<Self, ForeignInterfaceMismatch> {
+    pub fn checked(shared: SharedForeign) -> Result<Self, ForeignInterfaceMismatch> {
         shared.view::<FrameInterface>()?;
         Ok(Self(shared))
     }
@@ -69,8 +69,27 @@ impl StyxFrame {
         self.0
     }
 
+    /// A handle of its own to the frame (one count), to feed a graph with
+    /// (`HostGraph::feed_foreign`).
+    pub fn handle(&self) -> ForeignHandle {
+        self.0.handle().clone()
+    }
+
+    /// The handle, giving this value's count up to it: the frame is held by the handle alone.
+    pub fn into_handle(self) -> ForeignHandle {
+        self.handle()
+    }
+
+    /// The dma-buf the frame lends (`daedalus:dmabuf`): descriptor, offset, import length.
+    /// `None` for a frame not in a dma-buf, which a device reads from its bytes
+    /// (`daedalus:bytes`), and for a handle whose descriptor is broken.
+    pub fn dmabuf(&self) -> Option<LentDmaBuf<'_>> {
+        lent_dmabuf(self.0.handle()).ok().flatten()
+    }
+
     fn view(&self) -> ForeignRef<'_, FrameInterface> {
-        // Checked when the frame was made (`from_shared`, or this build's own table).
+        // Checked when the frame was made (`checked`, or this build's own table); a handle Daedalus
+        // gives a `styx:frame` port is one the plan typed as a frame.
         match self.0.view::<FrameInterface>() {
             Ok(view) => view,
             Err(mismatch) => unreachable!("a StyxFrame's handle is `styx:frame`: {mismatch}"),
@@ -200,47 +219,29 @@ impl Typed for StyxFrame {
     const EXPR: TypeExpr = TypeExpr::Opaque(TypeKey::new(FRAME_KEY));
 }
 
-impl DmaBufBacked for StyxFrame {
-    /// A Styx frame's fd is read-only where the producer hands it out so (Lemnos does), so the
-    /// planner may import it on a device that takes a read-only fd.
-    const READ_ONLY: bool = true;
-
-    /// The dma-buf holding the frame, and the import length, through the interface. `None` for a
-    /// frame that is not in a dma-buf (host, memfd, GPU), and for a length the dma-buf can't
-    /// hold. A frame cut from a dma-buf at an offset is named here too: the descriptor is the
-    /// whole dma-buf, and [`DmaBufBacked::offset`] says where the frame starts in it.
-    fn dmabuf(&self) -> Option<(BorrowedFd<'_>, u64)> {
-        let buffer = self.buffer();
-        if buffer.kind != MEMORY_DMABUF || buffer.fd < 0 || buffer.import_len > buffer.len {
-            return None;
-        }
-        // SAFETY: the table's descriptor is the frame's buffer's, open while the handle is held,
-        // which the borrow of `self` keeps.
-        Some((
-            unsafe { BorrowedFd::borrow_raw(buffer.fd) },
-            buffer.import_len,
-        ))
+impl ForeignTyped for StyxFrame {
+    /// A handle of any build. A handle that is not a frame faults where a frame's table is first
+    /// read ([`StyxFrame::checked`] is the checked way in).
+    fn from_shared(shared: SharedForeign) -> Self {
+        Self(shared)
     }
 
-    /// Where the frame starts in its dma-buf: the memory's offset in the descriptor. A device that
-    /// can bind there imports the frame in place; one that can't copies it from the dma-buf at
-    /// this offset, so a misaligned frame still arrives with its own bytes. `u64::MAX` when the
-    /// offset doesn't fit a `u64`, which no device can bind at, so the copy fails rather than
-    /// reading the wrong bytes.
-    fn offset(&self) -> u64 {
-        self.buffer().offset
+    fn shared(&self) -> &SharedForeign {
+        &self.0
     }
 
-    /// The frame's bytes, borrowed from the mapping with no copy ([`StyxFrame::bytes`]).
-    /// Daedalus reads these only for a frame with no dma-buf (host and memfd frames, and a
-    /// dma-buf too long for its descriptor).
-    fn bytes(&self) -> Option<&[u8]> {
-        StyxFrame::bytes(self)
+    fn into_shared(self) -> SharedForeign {
+        self.0
     }
 }
 
 /// The dma-buf memory space, listing the moves of a `styx:frame` between it and the host. Add it
 /// to a plan beside the other backends.
 pub fn dmabuf_memory() -> DmaBufMemory {
-    DmaBufMemory::new().with::<StyxFrame>()
+    DmaBufMemory::new().with_foreign(StyxFrame::KEY)
+}
+
+/// `backend`, also importing `styx:frame` values' dma-bufs (`daedalus:dmabuf`, read-only).
+pub fn with_frames(backend: daedalus_wgpu::WgpuBackend) -> daedalus_wgpu::WgpuBackend {
+    backend.with_dmabuf_foreign(StyxFrame::KEY, true)
 }

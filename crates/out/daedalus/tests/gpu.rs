@@ -104,7 +104,7 @@ fn open_gpu() -> Result<WgpuBackend, String> {
     };
     let backend = WgpuBackend::open(options)
         .with_bytes::<Words>()
-        .with_dmabuf::<StyxFrame>();
+        .with_dmabuf_foreign(<StyxFrame as daedalus::layers::types::Typed>::KEY, true);
     backend
         .start()
         .map_err(|error| format!("no usable GPU device: {error}"))?;
@@ -166,7 +166,7 @@ fn a_dma_heap_frame_is_imported_into_the_gpu_and_the_shader_reads_its_bytes() {
 
     let mut loaded = LoadedHost::load(planned, LoadOptions::default()).expect("the graph loads");
     let host = loaded.host();
-    host.feed_typed("frame", Arc::clone(&value))
+    host.feed_foreign("frame", value.handle())
         .expect("the frame is fed");
     println!("holders with the host's reference out: {}", value.holders());
     assert_eq!(value.holders(), holders_made, "a reference is not a lease");

@@ -134,7 +134,7 @@ fn a_frame_is_viewed_by_its_key_and_version_and_another_is_refused_naming_both()
     assert_eq!(
         handle.interface().key(),
         "daedalus:interfaces",
-        "a set: styx:frame now, daedalus:dmabuf with it later"
+        "a set: styx:frame, daedalus:dmabuf and daedalus:bytes"
     );
     assert!(handle.view::<FrameInterface>().is_ok());
 
@@ -148,7 +148,7 @@ fn a_frame_is_viewed_by_its_key_and_version_and_another_is_refused_naming_both()
     );
 
     let other = SharedForeign::new(ForeignHandle::from_arc::<Nothing, Other>(Arc::new(Nothing)));
-    let Err(refused) = StyxFrame::from_shared(other) else {
+    let Err(refused) = StyxFrame::checked(other) else {
         panic!("not a frame");
     };
     let text = refused.to_string();
@@ -317,7 +317,7 @@ fn a_frame_of_another_build_is_read_through_its_table_with_no_lease() {
     lease.write().unwrap().bytes().fill(0x21);
     let ours = StyxFrame::from_lease(lease, pool.buffer_size()).unwrap();
     let handle = ForeignHandle::from_arc::<Relay, FrameInterface>(Arc::new(Relay(ours)));
-    let theirs = StyxFrame::from_shared(SharedForeign::new(handle)).expect("a styx:frame");
+    let theirs = StyxFrame::checked(SharedForeign::new(handle)).expect("a styx:frame");
 
     assert!(
         theirs.lease().is_none(),
@@ -366,4 +366,48 @@ fn making_frames_costs_one_recycled_allocation_each() {
     // the handle's record is pooled. Physical reason: the owner a foreign handle releases is a
     // heap object (Daedalus's ForeignOwner::from_arc).
     assert_eq!(made, FRAMES, "{made} allocations for {FRAMES} frames");
+}
+
+#[test]
+fn a_frames_handle_lends_its_dma_buf_or_its_bytes_through_daedalus_interfaces() {
+    use daedalus_dmabuf::{LentMemory, lent_bytes, lent_dmabuf, lent_memory};
+
+    // A host frame lends no dma-buf (`NO_DMABUF`), and its bytes in place.
+    let pool: FramePool<()> = FramePool::host(1, support::SIZE).unwrap();
+    let mut lease = pool.acquire(support::entry(3)).unwrap();
+    lease.write().unwrap().bytes().fill(0x44);
+    let mapped = lease.memory().cpu_ptr().unwrap().as_ptr().cast_const();
+    let frame = StyxFrame::from_lease(lease, pool.buffer_size()).unwrap();
+    let handle = frame.shared().handle();
+    assert!(
+        matches!(lent_dmabuf(handle), Ok(None)),
+        "no dma-buf, and no bad descriptor"
+    );
+    let bytes = lent_bytes(handle).expect("a host frame's bytes");
+    assert_eq!(bytes.as_ptr(), mapped, "lent in place, not copied");
+    assert!(bytes.iter().all(|&b| b == 0x44));
+    assert!(matches!(lent_memory(handle), Ok(LentMemory::Bytes(_))));
+
+    // A dma-heap frame lends its own descriptor, where it starts, its import length, read-only.
+    let Some(pool) = support::dma_pool(1) else {
+        return;
+    };
+    let lease = pool.acquire(support::entry(4)).unwrap();
+    let fd = lease.memory().fd().unwrap().as_raw_fd();
+    let frame = StyxFrame::from_lease(lease, pool.buffer_size()).unwrap();
+    let lent = lent_dmabuf(frame.shared().handle())
+        .expect("a good descriptor")
+        .expect("a dma-buf");
+    assert_eq!(
+        lent.fd.as_raw_fd(),
+        fd,
+        "the lease's own descriptor, not a dup"
+    );
+    assert_eq!(lent.offset, 0);
+    assert_eq!(lent.len, 4096 + 256, "the pool's allocation");
+    assert!(lent.read_only, "a frame is read-only to the graph");
+    assert!(matches!(
+        lent_memory(frame.shared().handle()),
+        Ok(LentMemory::DmaBuf(_))
+    ));
 }
