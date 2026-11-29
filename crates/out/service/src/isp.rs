@@ -20,6 +20,12 @@
 //!   either goes out on the same producer and its readers stay connected when the camera switches
 //!   between them. A back-end buffer stays held (its lease kept here) until the producer and its
 //!   readers have let the frame go.
+//! - **Outputs of one ISP job share the entry id.** Every output's frame is entered with its raw
+//!   frame's id and time (the ring entry's `id` and `timestamp_ns`), on the back end and on the
+//!   soft ISP alike, so a reader of `.isp0.sock` and `.isp1.sock` pairs the two pictures of one job
+//!   by `id` (a pyramid's levels). Each output publishes on its own: one may drop a frame the other
+//!   published (no free buffer, a slow reader), so a pairing drops a frame with no partner and does
+//!   not wait for it; a camera restart starts the ids again.
 //! - **Which ISP made a frame.** Each frame's metadata says so ([`MadeBy`]); the producer's state
 //!   page carries the ISP in force, the switches, the refusals and the last reason with its time;
 //!   the camera's status line carries the same.

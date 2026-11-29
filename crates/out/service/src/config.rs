@@ -70,7 +70,8 @@
 //! isp = "auto"           # auto | pisp | soft | none
 //! isp_format = "NV12"    # output 0's format (default NV12)
 //! isp_size = "1280x800"  # output 0's size (default: the raw frame's)
-//! isp_second = "NV12:640x400"   # output 1, published too (default: none published)
+//! isp_second = "NV12:640x400"   # output 1, published too (default: none published); the outputs
+//!                               # of one ISP job share the entry id (the raw frame's): pair by it
 //! isp_refusals = 3       # auto: back-end refusals in a row that switch to the soft ISP
 //! isp_retry_start_ms = 250      # auto: the first wait before the back end is tried again
 //! isp_retry_cap_ms = 5000       # auto: the longest wait between tries (at most 10000)

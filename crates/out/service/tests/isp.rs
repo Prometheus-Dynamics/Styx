@@ -386,6 +386,8 @@ fn the_processed_stream_on_the_simulated_back_end() {
     eight_buffers_refuse_the_isp_by_name_and_the_raw_stream_runs();
     reset_back_end();
     every_frame_carries_its_hop_stamps_in_order();
+    reset_back_end();
+    the_outputs_of_one_job_share_the_entry_id();
 }
 
 /// Case 1: `auto` with a back end. Frames on isp0 are the back end's, in output 0's format and
@@ -809,6 +811,51 @@ fn every_frame_carries_its_hop_stamps_in_order() {
             }
         }
         println!("proof: case 9 {isp} {}", rig.line());
+        reset_back_end();
+    }
+}
+
+/// Case 10: the outputs of one ISP job share the entry id (PV pairs pyramid levels by it). Frames
+/// read from isp0 and isp1, on the back end and on the soft ISP: the ids seen on both name the
+/// same job, so for each the entry time and the metadata (sensor time, hops of the raw frame) are
+/// the same on both outputs; and the outputs keep in step, most ids being seen on both.
+fn the_outputs_of_one_job_share_the_entry_id() {
+    for (isp, want) in [("auto", "pisp"), ("soft", "soft")] {
+        let rig = Rig::start(&format!("isp = \"{isp}\"\nisp_second = \"NV12:160x20\"\n"));
+        rig.wait_for(want, |l| field(l, "isp") == Some(want));
+        let mut first = rig.isp_reader(0);
+        let mut second = rig.isp_reader(1);
+        let entry = |frame: &styx_socket::Frame| {
+            let meta = FrameMetadata::from_bytes(frame.user()).expect("metadata");
+            let sensor = meta.hops.get(Hop::Sensor);
+            (
+                frame.lease().id(),
+                frame.lease().timestamp_ns(),
+                meta.sensor_timestamp_ns,
+                sensor,
+            )
+        };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for _ in 0..30 {
+            a.push(entry(&next_on(&mut first)));
+            b.push(entry(&next_on(&mut second)));
+        }
+        let shared: Vec<_> = a
+            .iter()
+            .filter_map(|x| b.iter().find(|y| y.0 == x.0).map(|y| (x, y)))
+            .collect();
+        assert!(
+            shared.len() >= 20,
+            "{isp}: ids on both outputs {} of 30: {a:?} {b:?}",
+            shared.len()
+        );
+        for (x, y) in &shared {
+            assert_eq!(x, y, "{isp}: id {} names one job on both outputs", x.0);
+        }
+        println!(
+            "proof: case 10 {isp}: {} of 30 ids on both outputs, each the same job",
+            shared.len()
+        );
         reset_back_end();
     }
 }
