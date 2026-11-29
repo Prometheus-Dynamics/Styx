@@ -56,6 +56,30 @@ impl<M> FrameLease<M> {
         unsafe { &*self.slot().entry.get() }
     }
 
+    /// Which frame of its buffer this is: different on every acquire of the buffer and every
+    /// [`FrameLease::renew`], the same for every share of one frame. Counts up from 1 per buffer;
+    /// with the buffer ([`FrameLease::buffer_index`] of [`FrameLease::pool`]) it names one frame
+    /// where the entry's id, its timestamp and the buffer's address all repeat.
+    pub fn generation(&self) -> u64 {
+        // SAFETY: as for `entry`: written by `acquire` before this lease existed, or by `renew`
+        // through `&mut self` while this lease is the only one.
+        unsafe { *self.slot().generation.get() }
+    }
+
+    /// Starts a new frame in this buffer, while this is the only lease: a new
+    /// [`FrameLease::generation`], as an acquire gives, for a producer that refills a frame it
+    /// kept (or took back) instead of acquiring the buffer anew. `false`, changing nothing, when
+    /// the frame is shared.
+    pub fn renew(&mut self) -> bool {
+        if !self.is_sole_owner() {
+            return false;
+        }
+        // SAFETY: this lease is the only one and `&mut self` stops it sharing, so nothing else
+        // reads the generation.
+        unsafe { *self.slot().generation.get() += 1 };
+        true
+    }
+
     /// The frame's identity ([`FrameEntry::id`]).
     pub fn id(&self) -> u64 {
         self.entry().id

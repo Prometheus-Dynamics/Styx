@@ -49,6 +49,31 @@ fn a_buffer_comes_back_only_when_its_last_holder_releases() {
 }
 
 #[test]
+fn every_acquire_and_renewal_is_a_new_generation_and_shares_keep_it() {
+    let pool: FramePool = FramePool::host(2, BufferSize::new(64, 0)).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        // The same buffer and entry each time: only the generation tells the frames apart.
+        let lease = pool.acquire_at(0, grey(7, 8, 8)).unwrap();
+        let share = lease.share();
+        assert_eq!(share.generation(), lease.generation());
+        seen.push(lease.generation());
+        drop(share);
+    }
+    assert_eq!(seen, [1, 2, 3], "one more per acquire of the buffer");
+    let other = pool.acquire_at(1, grey(7, 8, 8)).unwrap();
+    assert_eq!(other.generation(), 1, "per buffer");
+
+    let mut lease = pool.acquire_at(0, grey(7, 8, 8)).unwrap();
+    let share = lease.share();
+    assert!(!lease.renew(), "a shared frame keeps its generation");
+    assert_eq!(lease.generation(), 4);
+    drop(share);
+    assert!(lease.renew());
+    assert_eq!(lease.generation(), 5, "a renewed frame is a new one");
+}
+
+#[test]
 fn writes_only_while_sole_owner_and_shares_see_them() {
     let pool: FramePool<u32> = FramePool::host(1, BufferSize::new(64, 0)).unwrap();
     let mut frame = pool.acquire(grey(7, 8, 8)).unwrap();

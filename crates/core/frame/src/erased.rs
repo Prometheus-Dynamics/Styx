@@ -104,6 +104,12 @@ impl ErasedLease {
         self.index
     }
 
+    /// Which frame of its buffer this is, as [`FrameLease::generation`].
+    pub fn generation(&self) -> u64 {
+        // SAFETY: as for `entry`.
+        unsafe { *self.core().generation.get() }
+    }
+
     pub fn memory(&self) -> &dyn BufferMemory {
         self.core().memory()
     }

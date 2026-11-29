@@ -1,7 +1,8 @@
-//! A Styx frame as a foreign value: interface `styx:frame` v1. Its records are pinned, a handle of
+//! A Styx frame as a foreign value: interface `styx:frame` v2. Its records are pinned, a handle of
 //! another interface is refused naming both, a frame read through the table is the lease's own
 //! (descriptor, offset, planes, bytes; nothing copied), the buffer goes back on the last release
-//! and only then, and making frames costs one recycled allocation each.
+//! and only then, making frames allocates nothing in steady state (refilled through
+//! `try_reclaim` or acquired anew), and each frame of a buffer has a generation of its own.
 #![cfg(all(feature = "daedalus", target_os = "linux"))]
 
 use crate::support;
@@ -63,7 +64,7 @@ fn allocations() -> u64 {
 #[test]
 fn the_records_keep_their_layout() {
     // A change here is a change to the interface: bump FRAME_VERSION with it.
-    assert_eq!(FRAME_VERSION, 1);
+    assert_eq!(FRAME_VERSION, 2);
     assert_eq!(MAX_PLANES, 3);
 
     assert_eq!(size_of::<FramePlaneC>(), 24);
@@ -72,15 +73,16 @@ fn the_records_keep_their_layout() {
     assert_eq!(offset_of!(FramePlaneC, stride), 8);
     assert_eq!(offset_of!(FramePlaneC, len), 16);
 
-    assert_eq!(size_of::<FrameEntryC>(), 32 + 3 * 24);
+    assert_eq!(size_of::<FrameEntryC>(), 40 + 3 * 24);
     assert_eq!(align_of::<FrameEntryC>(), 8);
     assert_eq!(offset_of!(FrameEntryC, id), 0);
     assert_eq!(offset_of!(FrameEntryC, timestamp_ns), 8);
-    assert_eq!(offset_of!(FrameEntryC, fourcc), 16);
-    assert_eq!(offset_of!(FrameEntryC, width), 20);
-    assert_eq!(offset_of!(FrameEntryC, height), 24);
-    assert_eq!(offset_of!(FrameEntryC, planes), 28);
-    assert_eq!(offset_of!(FrameEntryC, plane), 32);
+    assert_eq!(offset_of!(FrameEntryC, generation), 16);
+    assert_eq!(offset_of!(FrameEntryC, fourcc), 24);
+    assert_eq!(offset_of!(FrameEntryC, width), 28);
+    assert_eq!(offset_of!(FrameEntryC, height), 32);
+    assert_eq!(offset_of!(FrameEntryC, planes), 36);
+    assert_eq!(offset_of!(FrameEntryC, plane), 40);
 
     assert_eq!(size_of::<FrameBufferC>(), 40);
     assert_eq!(align_of::<FrameBufferC>(), 8);
@@ -95,10 +97,10 @@ fn the_records_keep_their_layout() {
     assert_eq!(size_of::<FrameTable>(), 4 * size_of::<usize>());
 }
 
-// The same key at another version, as a build with a newer Styx would name it.
+// The same key at another version, as a build with an older Styx would name it.
 foreign_interface! {
-    pub interface FrameV2("styx:frame", version = 2);
-    pub struct FrameV2Table {
+    pub interface FrameV1("styx:frame", version = 1);
+    pub struct FrameV1Table {
         pub entry: unsafe extern "C" fn(*const c_void, *mut FrameEntryC),
     }
 }
@@ -138,12 +140,12 @@ fn a_frame_is_viewed_by_its_key_and_version_and_another_is_refused_naming_both()
     );
     assert!(handle.view::<FrameInterface>().is_ok());
 
-    let Err(refused) = handle.view::<FrameV2>() else {
-        panic!("version 2 is not version 1");
+    let Err(refused) = handle.view::<FrameV1>() else {
+        panic!("version 1 is not version 2");
     };
     let text = refused.to_string();
     assert!(
-        text.contains("`styx:frame` v2") && text.contains("`daedalus:interfaces` v1"),
+        text.contains("`styx:frame` v1") && text.contains("`daedalus:interfaces` v1"),
         "the wanted interface and the handle's named: {text}"
     );
 
@@ -340,7 +342,7 @@ fn a_frame_of_another_build_is_read_through_its_table_with_no_lease() {
 }
 
 #[test]
-fn making_frames_costs_one_recycled_allocation_each() {
+fn making_frames_allocates_nothing_in_steady_state() {
     const FRAMES: u64 = 64;
     let pool: FramePool<()> = FramePool::host(2, support::SIZE).unwrap();
     let entry = support::entry(0);
@@ -362,10 +364,117 @@ fn making_frames_costs_one_recycled_allocation_each() {
         make(id);
     }
     let made = allocations() - before;
-    // Each frame's handle owns one `Arc<Held>`, freed with the frame and reused by the allocator;
-    // the handle's record is pooled. Physical reason: the owner a foreign handle releases is a
-    // heap object (Daedalus's ForeignOwner::from_arc).
-    assert_eq!(made, FRAMES, "{made} allocations for {FRAMES} frames");
+    // The handle's owner is recycled and its record is Daedalus's pooled one.
+    assert_eq!(made, 0, "{made} allocations for {FRAMES} frames");
+}
+
+#[test]
+fn a_refilled_output_frame_allocates_nothing_in_steady_state() {
+    const FRAMES: u64 = 64;
+    let pool: FramePool<()> = FramePool::host(1, support::SIZE).unwrap();
+    let lease = pool.acquire(support::entry(0)).unwrap();
+    let mut out = Some(StyxFrame::from_lease(lease, pool.buffer_size()).unwrap());
+    // One tick of a producer that keeps one output frame: takes it back once the graph let it go,
+    // refills it, and hands it on again; the graph's holder reads it and lets go.
+    let mut tick = |id: u64| {
+        let frame = out.take().unwrap();
+        let mut lease = frame
+            .try_reclaim::<()>()
+            .expect("the producer's frame alone");
+        let mut entry = *lease.entry();
+        entry.id = id;
+        lease.set_entry(entry).unwrap();
+        lease.write().unwrap().bytes()[0] = id as u8;
+        let frame = StyxFrame::from_lease(lease, pool.buffer_size()).unwrap();
+        let reader = frame.shared().clone();
+        std::hint::black_box((frame.entry(), frame.bytes().map(|b| b[0])));
+        drop(reader);
+        out = Some(frame);
+    };
+    for id in 0..8 {
+        tick(id);
+    }
+    let before = allocations();
+    for id in 8..8 + FRAMES {
+        tick(id);
+    }
+    let made = allocations() - before;
+    assert_eq!(made, 0, "{made} allocations for {FRAMES} refills");
+}
+
+#[test]
+fn a_frame_is_reclaimed_only_from_its_only_holder() {
+    let pool: FramePool<()> = FramePool::host(1, support::SIZE).unwrap();
+    let lease = pool.acquire(support::entry(1)).unwrap();
+    let frame = StyxFrame::from_lease(lease, pool.buffer_size()).unwrap();
+
+    // Another value on the record.
+    let other = frame.clone();
+    let frame = frame
+        .try_reclaim::<()>()
+        .expect_err("another value holds it");
+    drop(other);
+    // Another count on the handle, outside a record.
+    let handle = frame.handle();
+    let frame = frame
+        .try_reclaim::<()>()
+        .expect_err("another handle holds it");
+    drop(handle);
+    // Another lease on the buffer.
+    let lease = frame.lease().unwrap().share();
+    let frame = frame
+        .try_reclaim::<()>()
+        .expect_err("another lease shares the buffer");
+    drop(lease);
+    // Another metadata type.
+    let frame = frame.try_reclaim::<u32>().expect_err("its metadata is ()");
+
+    let generation = frame.generation();
+    let mut lease = frame.try_reclaim::<()>().expect("the only holder");
+    assert!(lease.is_sole_owner() && lease.write().is_some(), "writable");
+    assert!(
+        lease.generation() > generation,
+        "a reclaimed frame is a new frame"
+    );
+    assert!(
+        pool.acquire(support::entry(2)).is_err(),
+        "the buffer stayed out"
+    );
+    drop(lease);
+    assert!(pool.is_free(0));
+}
+
+#[test]
+fn each_acquire_of_a_buffer_is_a_frame_of_its_own_generation() {
+    let pool: FramePool<()> = FramePool::host(1, support::SIZE).unwrap();
+    let first =
+        StyxFrame::from_lease(pool.acquire(support::entry(5)).unwrap(), support::SIZE).unwrap();
+    let generation = first.generation();
+    assert_ne!(generation, 0);
+    // One frame, the same generation everywhere: its lease, a clone, a plugin's read of the
+    // table (`FrameEntryC`).
+    assert_eq!(first.lease().unwrap().generation(), generation);
+    assert_eq!(first.clone().generation(), generation);
+    assert_eq!(
+        StyxFrame::checked(first.shared().clone())
+            .unwrap()
+            .entry()
+            .generation,
+        generation
+    );
+    drop(first);
+
+    // The same buffer, entry and owner again: the id, the timestamp and the buffer's address
+    // repeat, the generation does not.
+    let second =
+        StyxFrame::from_lease(pool.acquire(support::entry(5)).unwrap(), support::SIZE).unwrap();
+    assert_eq!(second.buffer_index(), Some(0));
+    assert_eq!(second.id(), 5);
+    assert!(
+        second.generation() > generation,
+        "{} after {generation}",
+        second.generation()
+    );
 }
 
 #[test]

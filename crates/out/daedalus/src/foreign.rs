@@ -1,4 +1,4 @@
-//! The `styx:frame` foreign interface, version 1: what a frame's handle answers in any build, a
+//! The `styx:frame` foreign interface, version 2: what a frame's handle answers in any build, a
 //! plugin's included. The table and its records are `repr(C)` and name no Rust type of Styx's, so
 //! a separately built library reads a frame through them, in place.
 //!
@@ -7,18 +7,23 @@
 //! must bump [`FRAME_VERSION`]. `tests/foreign.rs` pins each record's size, alignment and field
 //! offsets, so such a change fails there first.
 
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+use std::sync::{Mutex, PoisonError};
 
-use daedalus_abi::foreign_interface;
+use daedalus_abi::{
+    ForeignHandle, ForeignInterfaces, ForeignOwner, ProvideForeignSet, foreign_interface,
+};
 use daedalus_dmabuf::{BytesInterface, BytesTable, DmaBufInterface, DmaBufTable, NO_DMABUF};
 use styx_controls::FrameMetadata;
 use styx_frame::{CpuAccess, ErasedLease, MemoryKind};
 use styx_socket::Frame;
 
 /// The interface's version. Bump it with any change to the records below or to [`MAX_PLANES`].
-pub const FRAME_VERSION: u32 = 1;
+pub const FRAME_VERSION: u32 = 2;
 
 /// Planes a frame's entry carries at most (`styx_format::MAX_PLANES`).
 pub const MAX_PLANES: usize = styx_format::MAX_PLANES;
@@ -41,12 +46,18 @@ pub struct FramePlaneC {
     pub len: u64,
 }
 
-/// A frame's entry: its id, capture time (`CLOCK_MONOTONIC` ns), FourCC, size and planes.
+/// A frame's entry: its id, capture time (`CLOCK_MONOTONIC` ns), generation, FourCC, size and
+/// planes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameEntryC {
     pub id: u64,
     pub timestamp_ns: u64,
+    /// Which frame of its buffer this is (`styx_frame::FrameLease::generation`): new on every
+    /// acquire of the buffer and every renewal, the same for every holder of one frame. With the
+    /// buffer ([`FrameBufferC`]'s descriptor and offset) it names one frame where the id, the
+    /// timestamp and the buffer's address all repeat.
+    pub generation: u64,
     /// The FourCC, little-endian as V4L2 and DRM write it.
     pub fourcc: u32,
     pub width: u32,
@@ -78,7 +89,7 @@ pub struct FrameBufferC {
 
 foreign_interface! {
     /// A Styx frame, as any build reads it: key `styx:frame`, version [`FRAME_VERSION`].
-    pub interface FrameInterface("styx:frame", version = 1);
+    pub interface FrameInterface("styx:frame", version = 2);
     /// The functions of a frame's handle. Each takes the handle's data pointer.
     pub struct FrameTable {
         /// Writes the frame's entry.
@@ -96,7 +107,7 @@ foreign_interface! {
     }
 }
 
-const _: () = assert!(FRAME_VERSION == 1, "the interface above says version 1");
+const _: () = assert!(FRAME_VERSION == 2, "the interface above says version 2");
 
 /// What a frame's handle owns: a share of the frame, and the ring's hold for a frame read from a
 /// ring. Dropping the last holder drops this, which lets both go.
@@ -121,11 +132,17 @@ impl Held {
         }
     }
 
+    /// Whether this holds a ring's frame.
+    pub(crate) fn has_ring(&self) -> bool {
+        self.ring.is_some()
+    }
+
     pub(crate) fn entry(&self) -> FrameEntryC {
         let entry = self.lease.entry();
         let mut out = FrameEntryC {
             id: entry.id,
             timestamp_ns: entry.timestamp_ns,
+            generation: self.lease.generation(),
             fourcc: entry.format.code.to_u32(),
             width: entry.format.resolution.width.get(),
             height: entry.format.resolution.height.get(),
@@ -294,10 +311,100 @@ extern "C" fn bytes_lent(data: *const c_void, len: *mut usize) -> *const u8 {
 pub(crate) static BYTES_TABLE: BytesTable = BytesTable { ptr: bytes_lent };
 
 // Every function of `FRAME_TABLE`, `DMABUF_TABLE` and `BYTES_TABLE` takes the data of a handle
-// made from an `Arc<Held>` (the only handles made with these tables, by `from_arc_set`), which is
-// a live `Held` while the handle is held. The handle is a set (`daedalus:interfaces` v1).
+// made by `handle` below (the only handles made with these tables), which is a live `Held` while
+// the handle is held. The handle is a set (`daedalus:interfaces` v1).
 daedalus_abi::provide_foreign_set!(Held: [
     FrameInterface = &FRAME_TABLE,
     DmaBufInterface = &DMABUF_TABLE,
     BytesInterface = &BYTES_TABLE,
 ]);
+
+/// The owner of one frame's `Held`, recycled: a handle's count on it, the `Held` while a handle
+/// holds it, and the link of the free list while none does. Owners are made when no free one is
+/// left and never freed, so a steady stream of frames reuses as many as it has frames out at once
+/// and allocates nothing: the handle's record is Daedalus's own pooled one.
+#[repr(C)]
+pub(crate) struct Owner {
+    /// First, so a handle's data (the `Held`) is the owner's own address.
+    held: UnsafeCell<MaybeUninit<Held>>,
+    /// Handles holding the owner; 0 while it is on the free list.
+    refs: AtomicUsize,
+    /// The next free owner, while this one is free. Read and written under `FREE` only.
+    next: UnsafeCell<*mut Owner>,
+}
+
+/// The free owners: a list through `Owner::next`.
+struct Free(*mut Owner);
+
+// SAFETY: the list's owners are `'static` and touched through it only under the mutex.
+unsafe impl Send for Free {}
+
+static FREE: Mutex<Free> = Mutex::new(Free(core::ptr::null_mut()));
+
+/// A free owner, or a new one when none is left (the only allocation, once per frame out at a
+/// time).
+fn free_owner() -> &'static Owner {
+    let mut free = FREE.lock().unwrap_or_else(PoisonError::into_inner);
+    let head = free.0;
+    if !head.is_null() {
+        // SAFETY: owners on the list are `'static` and free: no handle reads them, and the lock
+        // is held, so `next` is this call's to read.
+        let owner = unsafe { &*head };
+        // SAFETY: as above: the lock is held, and `next` is read under it only.
+        free.0 = unsafe { *owner.next.get() };
+        return owner;
+    }
+    drop(free);
+    Box::leak(Box::new(Owner {
+        held: UnsafeCell::new(MaybeUninit::uninit()),
+        refs: AtomicUsize::new(0),
+        next: UnsafeCell::new(core::ptr::null_mut()),
+    }))
+}
+
+/// The handle of a frame, offering every interface of the set, with one count on a recycled
+/// owner of `held`.
+pub(crate) fn handle(held: Held) -> ForeignHandle {
+    let owner = free_owner();
+    // SAFETY: a free owner is this call's alone (taken off the list, or new), and holds no `Held`.
+    unsafe { (*owner.held.get()).write(held) };
+    owner.refs.store(1, Ordering::Release);
+    let data: *const c_void = owner.held.get().cast_const().cast();
+    let keep = ForeignOwner {
+        ptr: core::ptr::from_ref(owner).cast(),
+        retain: owner_retain,
+        release: owner_release,
+    };
+    // SAFETY: the owner keeps the `Held` at `data` alive while a count on it is held, and the set's
+    // tables (`provide_foreign_set!` above) take a live `Held`. The handle takes the one count.
+    unsafe { ForeignHandle::from_raw_parts::<ForeignInterfaces>(data, Held::interfaces(), keep) }
+}
+
+/// Handles holding `held`'s owner now. `held` is a handle's data, made by [`handle`].
+pub(crate) fn owner_refs(held: &Held) -> usize {
+    // SAFETY: `Owner` is `repr(C)` with the `Held` first, so the `Held`'s address is the owner's.
+    let owner = unsafe { &*core::ptr::from_ref(held).cast::<Owner>() };
+    owner.refs.load(Ordering::Acquire)
+}
+
+unsafe extern "C" fn owner_retain(ptr: *const c_void) {
+    // SAFETY: `ptr` is an owner (`handle`) a handle still counts on.
+    let owner = unsafe { &*ptr.cast::<Owner>() };
+    owner.refs.fetch_add(1, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn owner_release(ptr: *const c_void) {
+    // SAFETY: as for `owner_retain`; this gives up that count.
+    let owner = unsafe { &*ptr.cast::<Owner>() };
+    // Release, then acquire on the last: the `Held` is dropped after every holder's last use.
+    if owner.refs.fetch_sub(1, Ordering::Release) != 1 {
+        return;
+    }
+    fence(Ordering::Acquire);
+    // SAFETY: that was the last count, so no handle reads the `Held` now: it is dropped once.
+    unsafe { (*owner.held.get()).assume_init_drop() };
+    let mut free = FREE.lock().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: the owner is free and this call's alone until it is on the list.
+    unsafe { *owner.next.get() = free.0 };
+    free.0 = core::ptr::from_ref(owner).cast_mut();
+}

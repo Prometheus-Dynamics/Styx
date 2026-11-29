@@ -152,3 +152,14 @@ fn erased_and_typed_reads_share_one_window_that_closes() {
         vec![(Read, true), (Read, false), (Read, true), (Read, false)]
     );
 }
+
+#[test]
+fn an_erased_share_has_its_frames_generation() {
+    let pool: FramePool = FramePool::host(1, BufferSize::new(64, 0)).unwrap();
+    for _ in 0..2 {
+        let lease = pool.acquire(grey(3)).unwrap();
+        let erased = lease.erase();
+        assert_eq!(erased.generation(), lease.generation());
+        assert_eq!(erased.share().generation(), lease.generation());
+    }
+}

@@ -100,11 +100,15 @@ any line here; fix this section when it goes stale.
 - `ErasedLease` (`FrameLease::erase`, `downcast`): a share of a frame with its metadata type
   erased, for one build only: linked hosts and in-binary fixed-type ports. Plugins use a
   foreign-value handle or the C API. Not on no-CAS targets.
-- `StyxFrame` (styx-daedalus) is a Daedalus foreign handle, interface `styx:frame` v1
+- `StyxFrame` (styx-daedalus) is a Daedalus foreign handle, interface `styx:frame` v2
   (`FrameInterface`: `entry`, `buffer`, `bytes`, `meta` over `repr(C)` records pinned in
   `tests/foreign.rs`; a record change bumps `FRAME_VERSION`). It owns an `ErasedLease` and, for a
   ring frame, the ring's hold; `lease()` is `Some` in the build that made it, `None` across a
-  plugin. One allocation per frame (the handle's owner). Daedalus pin `398e403d`. In graphs it is
+  plugin. No allocation per frame in steady state: the handle's owner is a recycled `Owner`
+  (`foreign.rs`, never freed), its record Daedalus's pooled one; `try_reclaim::<M>()` gives a
+  sole-held frame's lease back writable, renewed. `generation()` (`FrameLease::generation`, per
+  buffer, new on every acquire and `renew`; `FrameEntryC::generation`) tells frames of one buffer
+  apart. Daedalus pin `398e403d`. In graphs it is
   `Owner::Foreign` (`ForeignTyped`): its handle is a set (`daedalus:interfaces`) of `styx:frame`,
   `daedalus:dmabuf` (fd `NO_DMABUF` for a frame in no dma-buf) and `daedalus:bytes`. Hosts feed it
   with `feed_foreign(port, frame.into_handle())`; plans list it with `dmabuf_memory()` and

@@ -1,18 +1,18 @@
 //! The `styx:frame` value: a Styx frame's buffer, held, and its dma-buf.
 
 use std::fmt;
-use std::sync::Arc;
 
 use daedalus::layers::types::{TypeExpr, TypeKey, Typed};
 use daedalus_abi::ForeignTyped;
 use daedalus_abi::{ForeignHandle, ForeignInterfaceMismatch, ForeignRef, SharedForeign};
 use daedalus_dmabuf::{DmaBufMemory, LentDmaBuf, lent_dmabuf};
+use std::sync::atomic::Ordering;
 use styx_frame::{BufferSize, ErasedLease, FrameLease, MediaFormat, MemoryKind};
 use styx_socket::Frame;
 
 use crate::foreign::{
     FRAME_TABLE, FrameBufferC, FrameEntryC, FrameInterface, Held, MEMORY_DMABUF, MEMORY_GPU,
-    MEMORY_MEMFD,
+    MEMORY_MEMFD, handle, owner_refs,
 };
 
 /// The type key of a frame: the name of `styx:frame` across a graph.
@@ -23,9 +23,11 @@ pub const FRAME_KEY: &str = "styx:frame";
 /// program and by a plugin built apart from it. Dropping the last holder gives the frame's buffer
 /// back: to its pool, or to the ring it was read from.
 ///
-/// Making one costs one allocation (the handle's owner, freed with the frame and reused by the
-/// allocator, so a steady stream does not grow) and one atomic increment on the frame; nothing is
-/// copied. A value of it holds one pooled record (`Value::foreign`).
+/// Making one allocates nothing in steady state: the handle's owner is recycled (one is made only
+/// when more frames are out at once than ever before, and kept), its record is Daedalus's pooled
+/// one, and the frame costs one atomic increment; nothing is copied. A producer that refills one
+/// output frame takes it back writable with [`StyxFrame::try_reclaim`] once the graph has let it
+/// go. [`StyxFrame::generation`] tells frames of one buffer apart.
 #[derive(Clone)]
 pub struct StyxFrame(SharedForeign);
 
@@ -48,11 +50,53 @@ impl StyxFrame {
     }
 
     fn made(held: Held) -> Self {
-        let handle = ForeignHandle::from_arc_set(Arc::new(held));
-        Self(SharedForeign::new(handle))
+        Self(SharedForeign::new(handle(held)))
     }
 
-    /// A frame from a foreign handle, any build's: it must implement `styx:frame` v1. Refused,
+    /// The frame's lease back, writable, when this value is its only holder: no other value, cell
+    /// or handle holds the frame and no other lease shares its buffer. Its generation is renewed
+    /// ([`FrameLease::renew`]), so the frame refilled into it is another frame to every reader.
+    /// Nothing is allocated; [`StyxFrame::from_lease`] makes it a value again.
+    ///
+    /// The value back when it is not the only holder, when it was made by another build, when it
+    /// holds a ring's frame (the ring's producer owns that buffer), or when the frame's metadata
+    /// is not an `M`.
+    pub fn try_reclaim<M: Send + Sync + 'static>(self) -> Result<FrameLease<M>, Self> {
+        let Some(held) = self.held() else {
+            return Err(self);
+        };
+        if held.has_ring() || !held.lease.is::<M>() {
+            return Err(self);
+        }
+        // Each count is read with acquire, so a holder's last use comes before the refill. While
+        // every count is 1 and this value holds it, nothing can take another.
+        let sole = self.record_refs() == 1 && owner_refs(held) == 1 && held.lease.holders() == 1;
+        if !sole {
+            return Err(self);
+        }
+        let lease = held.lease.share();
+        // The value's count was the only one on the record, whose handle was the owner's only
+        // count: this lets the `Held` go (its share and its read bracket), leaving `lease` alone.
+        drop(self);
+        let Ok(mut lease) = lease.downcast::<M>() else {
+            unreachable!("the metadata type was checked above");
+        };
+        let renewed = lease.renew();
+        debug_assert!(renewed, "the reclaimed lease is the frame's only one");
+        Ok(lease)
+    }
+
+    /// Counts on this value's record: values and cells holding it.
+    fn record_refs(&self) -> usize {
+        // A bitwise copy of the value, turned into its record pointer at once: `into_record`
+        // forgets the copy, so no count is taken or given back.
+        // SAFETY: `self.0` stays owned by `self`; the copy is never dropped.
+        let record = unsafe { core::ptr::read(&self.0) }.into_record();
+        // SAFETY: this value's count keeps the record live while it is read.
+        unsafe { record.as_ref() }.refs.load(Ordering::Acquire)
+    }
+
+    /// A frame from a foreign handle, any build's: it must implement `styx:frame` v2. Refused,
     /// naming both interfaces, when it does not.
     pub fn checked(shared: SharedForeign) -> Result<Self, ForeignInterfaceMismatch> {
         shared.view::<FrameInterface>()?;
@@ -102,8 +146,8 @@ impl StyxFrame {
         if !core::ptr::eq(view.vtable(), &FRAME_TABLE) {
             return None;
         }
-        // SAFETY: a handle with this build's table was made from an `Arc<Held>` by `made`, and
-        // its data is that `Held`, alive while this value holds the handle.
+        // SAFETY: a handle with this build's table was made by `foreign::handle`, and its data is
+        // the `Held` of a recycled owner, alive while this value holds the handle.
         Some(unsafe { &*view.data().cast::<Held>() })
     }
 
@@ -171,6 +215,14 @@ impl StyxFrame {
     /// frame, where [`StyxFrame::entry`] gives the FourCC and size. Daedalus never reads it.
     pub fn format(&self) -> Option<&MediaFormat> {
         self.lease().map(ErasedLease::format)
+    }
+
+    /// Which frame of its buffer this is: new on every acquire of the buffer and every
+    /// [`StyxFrame::try_reclaim`], the same for every holder of one frame and in every build
+    /// (through the interface, `FrameEntryC::generation`). With the buffer it names one frame where
+    /// the id, the timestamp and the buffer's address all repeat.
+    pub fn generation(&self) -> u64 {
+        self.entry().generation
     }
 
     /// Which buffer of its pool holds the frame; `None` in a build that did not make it.

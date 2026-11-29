@@ -153,6 +153,9 @@ pub(crate) struct SlotCore {
     pub(crate) writing: AtomicBool,
     pub(crate) readers: ReadWindow,
     pub(crate) entry: UnsafeCell<FrameEntry>,
+    /// Which frame of this buffer the entry is: 1 for its first, one more on every acquire and
+    /// every [`FrameLease::renew`]. Written, like `entry`, only while one lease or none holds it.
+    pub(crate) generation: UnsafeCell<u64>,
     /// The frame's progress when the lease was made at its start ([`FramePool::acquire_started`]).
     pub(crate) progress: crate::progress::SlotProgress,
 }
@@ -218,6 +221,7 @@ impl<M: Default> FramePool<M> {
                     writing: AtomicBool::new(false),
                     readers: ReadWindow::new(),
                     entry: UnsafeCell::new(FrameEntry::EMPTY),
+                    generation: UnsafeCell::new(0),
                     progress: crate::progress::SlotProgress::new(),
                 },
                 meta: UnsafeCell::new(M::default()),
@@ -338,6 +342,8 @@ impl<M> FramePool<M> {
         // SAFETY: this call moved `refs` from 0 to 1, so no lease holds the slot and nothing
         // else reads or writes its entry until a lease for it exists.
         unsafe { *slot.entry.get() = entry };
+        // SAFETY: as above.
+        unsafe { *slot.generation.get() += 1 };
         // SAFETY: as above: the slot is this call's alone and no lease on it exists yet.
         unsafe { slot.progress.reset(timing) };
         self.shared.acquired.fetch_add(1, Ordering::Relaxed);
