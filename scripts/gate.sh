@@ -551,6 +551,16 @@ all_tests() {
   python3 scripts/gate.py reuse-record --plan "$lists/plan.json"
   part "reuse record"
 }
+# What each no_std check of a stopped step wrote, with when it last wrote it.
+no_std_stopped() {
+  local f
+  echo "gate: the no_std checks were stopped; what each had written:" >&2
+  for f in "$1"/*; do
+    [ -e "$f" ] || continue
+    echo "--- $(basename "$f"), last written $(date -r "$f" +%T.%N | cut -c1-12), now $(date +%T.%N | cut -c1-12):" >&2
+    cat "$f" >&2
+  done
+}
 no_std_checks() {
   # A crate that must build without std says so in its manifest:
   # [package.metadata.styx]
@@ -558,7 +568,9 @@ no_std_checks() {
   # Each crate is checked on its own (its features alone, not unified with the others'). The
   # checks start together: a fresh one is mostly cargo resolving the workspace, which runs side
   # by side; any compiling waits its turn on the target directory's lock. Each reports alone.
-  local target="$1" no_std_out no_std_pids=() no_std_labels=() no_std_failed=0 crate i
+  # $2 "serial": each check after the last, each printed with its own wall time (the build pass:
+  # at once, the checks only waited on each other's locks).
+  local target="$1" serial="${2:-}" no_std_out no_std_pids=() no_std_labels=() no_std_failed=0 crate i t0
   local no_std_crates
   mapfile -t no_std_crates < <(grep -l '^no_std = true' crates/*/*/Cargo.toml | xargs -r -n1 dirname | xargs -r -n1 basename)
   # A lane that checks nothing is not a passed lane: no crate found means the marker moved.
@@ -567,6 +579,10 @@ no_std_checks() {
     return 1
   fi
   no_std_out=$(mktemp -d)
+  # A step past its bound gets SIGTERM (step, above): print what each check wrote so far, cargo's
+  # status lines included (a wait on a file lock says so there), so a stopped step keeps its cause.
+  # shellcheck disable=SC2064 # the folder is this call's, fixed now
+  trap "no_std_stopped '$no_std_out'; exit 143" TERM
   # A target with no compare-and-swap (rustc leaves target_has_atomic unset): a crate with a
   # `critical-section` feature is checked with it, every other one as it is.
   local no_cas=0 features
@@ -576,8 +592,20 @@ no_std_checks() {
     if [ "$no_cas" = 1 ] && grep -q '^critical-section = ' crates/*/"$crate"/Cargo.toml; then
       features=(--features critical-section)
     fi
-    cargo check -q --locked -p "styx-$crate" --no-default-features "${features[@]}" --target "$target" \
-      > "$no_std_out/${#no_std_pids[@]}" 2>&1 &
+    if [ "$serial" = serial ]; then
+      t0=$SECONDS
+      if cargo check --locked -p "styx-$crate" --no-default-features "${features[@]}" --target "$target" \
+        > "$no_std_out/$crate" 2>&1; then
+        echo "==> $crate on $target${features:+ with critical-section}: ok, $((SECONDS - t0)) s"
+      else
+        echo "==> $crate on $target${features:+ with critical-section}: FAILED, $((SECONDS - t0)) s"
+        no_std_failed=1
+      fi
+      cat "$no_std_out/$crate"
+      continue
+    fi
+    cargo check --locked -p "styx-$crate" --no-default-features "${features[@]}" --target "$target" \
+      > "$no_std_out/$crate" 2>&1 &
     no_std_pids+=($!)
     no_std_labels+=("$crate on $target${features:+ with critical-section}")
   done
@@ -588,8 +616,9 @@ no_std_checks() {
       echo "==> ${no_std_labels[$i]}: FAILED"
       no_std_failed=1
     fi
-    cat "$no_std_out/$i"
+    cat "$no_std_out/${no_std_crates[$i]}"
   done
+  trap - TERM
   rm -rf "$no_std_out"
   [ "$no_std_failed" = 0 ] || { echo "gate: a no_std check failed" >&2; return 1; }
 }
@@ -685,12 +714,18 @@ else
   checks_lane
 fi
 
-# bare: each no_std crate on its own, per target. Slowest green: 28 s (22 checks, both targets).
+# bare: each no_std crate on its own, per target, in two steps. The build: every check one after
+# another, bound for a cold target. Then the checks, all at once on the warm target, at the bound
+# that catches a hang. One step for both was bound at 90 s from a warm slowest green (28 s); a
+# cold target (after a disk cleanup, no seed) took riscv32imc past it at load 58, the ten checks
+# building in turn on the lane's one build-directory and package-cache lock (GATE-BOUND-COLD).
+# Slowest green, the build: 55 s cold (thumbv7em, load 100), so 180 s. The checks: 4 s warm.
 bare_lanes() {
   for target in thumbv7em-none-eabihf riscv32imac-unknown-none-elf riscv32imc-unknown-none-elf; do
     variant="bare:${target%%-*}"
     if selected "$variant"; then
       lane_mark "$variant" started
+      step "no_std builds on $target" 180 no_std_checks "$target" serial
       step "no_std checks on $target" 90 no_std_checks "$target"
       if [ "$variant" = bare:riscv32imc ]; then
         # The portable-atomic path's tests, on the host: its own target directory (an explicit
