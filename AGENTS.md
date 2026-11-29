@@ -104,7 +104,7 @@ any line here; fix this section when it goes stale.
   (`FrameInterface`: `entry`, `buffer`, `bytes`, `meta` over `repr(C)` records pinned in
   `tests/foreign.rs`; a record change bumps `FRAME_VERSION`). It owns an `ErasedLease` and, for a
   ring frame, the ring's hold; `lease()` is `Some` in the build that made it, `None` across a
-  plugin. One allocation per frame (the handle's owner). Daedalus pin `d5ce1ee6`. Until Daedalus's
+  plugin. One allocation per frame (the handle's owner). Daedalus pin `8698f30f`. Until Daedalus's
   interface set and `daedalus:dmabuf` land it is still a `Typed` + `DmaBufBacked` value in graphs;
   then it moves to `Owner::Foreign` with no `DmaBufBacked` bound.
 

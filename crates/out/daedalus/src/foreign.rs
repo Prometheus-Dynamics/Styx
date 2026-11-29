@@ -233,17 +233,16 @@ unsafe extern "C" fn meta(data: *const c_void, out: *mut u8, cap: u64) -> u64 {
 }
 
 /// This build's table: a handle whose table is this one holds a `Held` of this build.
-pub(crate) static TABLE: FrameTable = FrameTable {
+pub(crate) static FRAME_TABLE: FrameTable = FrameTable {
     entry,
     buffer,
     bytes,
     meta,
 };
 
-// SAFETY: every function of `TABLE` takes the data of a handle made from an `Arc<Held>` (the only
-// handles made with this table), which is a live `Held` while the handle is held.
-unsafe impl daedalus_abi::ProvideForeign<FrameInterface> for Held {
-    fn vtable() -> &'static FrameTable {
-        &TABLE
-    }
-}
+// Every function of `FRAME_TABLE` takes the data of a handle made from an `Arc<Held>` (the only
+// handles made with this table, by `from_arc_set`), which is a live `Held` while the handle is
+// held. The handle is a set (`daedalus:interfaces` v1): `daedalus:dmabuf` joins `styx:frame` here
+// when Daedalus has it. The table is not named `TABLE`: the macro's own static of that name would
+// shadow it.
+daedalus_abi::provide_foreign_set!(Held: [FrameInterface = &FRAME_TABLE]);

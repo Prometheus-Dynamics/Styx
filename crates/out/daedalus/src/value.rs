@@ -11,7 +11,8 @@ use styx_frame::{BufferSize, ErasedLease, FrameLease, MediaFormat, MemoryKind};
 use styx_socket::Frame;
 
 use crate::foreign::{
-    FrameBufferC, FrameEntryC, FrameInterface, Held, MEMORY_DMABUF, MEMORY_GPU, MEMORY_MEMFD, TABLE,
+    FRAME_TABLE, FrameBufferC, FrameEntryC, FrameInterface, Held, MEMORY_DMABUF, MEMORY_GPU,
+    MEMORY_MEMFD,
 };
 
 /// The type key of a frame: the name of `styx:frame` across a graph.
@@ -47,7 +48,7 @@ impl StyxFrame {
     }
 
     fn made(held: Held) -> Self {
-        let handle = ForeignHandle::from_arc::<Held, FrameInterface>(Arc::new(held));
+        let handle = ForeignHandle::from_arc_set(Arc::new(held));
         Self(SharedForeign::new(handle))
     }
 
@@ -79,7 +80,7 @@ impl StyxFrame {
     /// The frame's own object, when this build made it: its table is this build's.
     fn held(&self) -> Option<&Held> {
         let view = self.view();
-        if !core::ptr::eq(view.vtable(), &TABLE) {
+        if !core::ptr::eq(view.vtable(), &FRAME_TABLE) {
             return None;
         }
         // SAFETY: a handle with this build's table was made from an `Arc<Held>` by `made`, and

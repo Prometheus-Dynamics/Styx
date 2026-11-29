@@ -131,7 +131,11 @@ fn a_frame_is_viewed_by_its_key_and_version_and_another_is_refused_naming_both()
     let frame = StyxFrame::from_lease(lease, pool.buffer_size()).unwrap();
 
     let handle = frame.shared().handle();
-    assert_eq!(handle.interface().key(), "styx:frame");
+    assert_eq!(
+        handle.interface().key(),
+        "daedalus:interfaces",
+        "a set: styx:frame now, daedalus:dmabuf with it later"
+    );
     assert!(handle.view::<FrameInterface>().is_ok());
 
     let Err(refused) = handle.view::<FrameV2>() else {
@@ -139,8 +143,8 @@ fn a_frame_is_viewed_by_its_key_and_version_and_another_is_refused_naming_both()
     };
     let text = refused.to_string();
     assert!(
-        text.contains("`styx:frame` v2") && text.contains("`styx:frame` v1"),
-        "both versions named: {text}"
+        text.contains("`styx:frame` v2") && text.contains("`daedalus:interfaces` v1"),
+        "the wanted interface and the handle's named: {text}"
     );
 
     let other = SharedForeign::new(ForeignHandle::from_arc::<Nothing, Other>(Arc::new(Nothing)));
