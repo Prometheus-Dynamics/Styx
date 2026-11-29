@@ -97,11 +97,11 @@ any line here; fix this section when it goes stale.
   far (from the start time and the line time) and ends complete when the frame comes, failed when
   it is abandoned; `wait` / `wait_complete` sleep without polling. On the board this needs the
   Lemnos kernel module from `796dcfb2` or later; untested on board.
-- Pending, in order: ERASED-LEASE (a type-erased share of a `FrameLease` for one build only:
-  linked hosts and in-binary fixed-type ports; plugins use a foreign-value handle or the C API),
-  then FRAME-FOREIGN-VALUE (Styx's frame as a Daedalus foreign value, `styx:frame`). The second
-  waits on Daedalus FOREIGN-CROSSING: Daedalus `next` cannot yet carry a foreign handle across a
-  plugin boundary.
+- `ErasedLease` (`FrameLease::erase`, `downcast`): a share of a frame with its metadata type
+  erased, for one build only: linked hosts and in-binary fixed-type ports. Plugins use a
+  foreign-value handle or the C API. Not on no-CAS targets.
+- Pending: FRAME-FOREIGN-VALUE (Styx's frame as a Daedalus foreign value, `styx:frame`), on
+  Daedalus `2e9cd377` or later (FOREIGN-CROSSING: a foreign handle crosses a plugin boundary).
 
 ## Rules
 

@@ -124,7 +124,24 @@ pub(crate) struct Shared<M> {
     misses: AtomicUsize,
 }
 
+/// One buffer's slot: everything about it that does not depend on the metadata type ([`SlotCore`]),
+/// and the metadata.
 pub(crate) struct Slot<M> {
+    pub(crate) core: SlotCore,
+    pub(crate) meta: UnsafeCell<M>,
+}
+
+impl<M> core::ops::Deref for Slot<M> {
+    type Target = SlotCore;
+
+    fn deref(&self) -> &SlotCore {
+        &self.core
+    }
+}
+
+/// A slot's buffer, count, windows, entry and progress: the part of a [`Slot`] that is the same for
+/// every metadata type.
+pub(crate) struct SlotCore {
     /// The buffer's memory: `None` until it is registered, then never changed.
     memory: UnsafeCell<Option<Box<dyn BufferMemory>>>,
     /// `memory` is written and may be read.
@@ -138,13 +155,12 @@ pub(crate) struct Slot<M> {
     pub(crate) entry: UnsafeCell<FrameEntry>,
     /// The frame's progress when the lease was made at its start ([`FramePool::acquire_started`]).
     pub(crate) progress: crate::progress::SlotProgress,
-    pub(crate) meta: UnsafeCell<M>,
 }
 
 /// `refs` of a slot with no buffer yet: never free, so never acquired.
 const UNREGISTERED: u32 = u32::MAX;
 
-impl<M> Slot<M> {
+impl SlotCore {
     /// The slot's memory, once registered.
     pub(crate) fn registered(&self) -> Option<&dyn BufferMemory> {
         if !self.ready.load(Ordering::Acquire) {
@@ -168,6 +184,10 @@ impl<M> Slot<M> {
 // a read while the slot is held, ordered by the acquire/release operations on `refs`. `M` crosses
 // threads with the leases, so it must be `Send + Sync`.
 unsafe impl<M: Send + Sync> Sync for Slot<M> {}
+// SAFETY: as for `Slot`: the core's cells are written once (`memory`) or only by the slot's one
+// lease or its acquire (`entry`, the progress timing), every other access a read ordered by
+// `refs`.
+unsafe impl Sync for SlotCore {}
 
 impl<M: Default> FramePool<M> {
     /// A pool over `memories`, one buffer each, every one at least [`BufferSize::allocation`]
@@ -191,13 +211,15 @@ impl<M: Default> FramePool<M> {
         size.allocation().ok_or(PoolError::SizeOverflow)?;
         let slots: Vec<Slot<M>> = (0..capacity)
             .map(|_| Slot {
-                memory: UnsafeCell::new(None),
-                ready: AtomicBool::new(false),
-                refs: AtomicU32::new(UNREGISTERED),
-                writing: AtomicBool::new(false),
-                readers: ReadWindow::new(),
-                entry: UnsafeCell::new(FrameEntry::EMPTY),
-                progress: crate::progress::SlotProgress::new(),
+                core: SlotCore {
+                    memory: UnsafeCell::new(None),
+                    ready: AtomicBool::new(false),
+                    refs: AtomicU32::new(UNREGISTERED),
+                    writing: AtomicBool::new(false),
+                    readers: ReadWindow::new(),
+                    entry: UnsafeCell::new(FrameEntry::EMPTY),
+                    progress: crate::progress::SlotProgress::new(),
+                },
                 meta: UnsafeCell::new(M::default()),
             })
             .collect();

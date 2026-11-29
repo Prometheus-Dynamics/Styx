@@ -35,6 +35,11 @@ mod copies;
 #[cfg(feature = "std")]
 pub mod dma_case;
 mod entry;
+#[cfg(not(all(
+    feature = "critical-section",
+    any(not(target_has_atomic = "ptr"), styx_portable_atomic)
+)))]
+mod erased;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 mod fd;
 mod layout;
@@ -48,6 +53,11 @@ mod sync;
 
 pub use copies::{COPY_INTO, CopyCounter, copy_counters};
 pub use entry::FrameEntry;
+#[cfg(not(all(
+    feature = "critical-section",
+    any(not(target_has_atomic = "ptr"), styx_portable_atomic)
+)))]
+pub use erased::ErasedLease;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 pub use fd::FdMemory;
 pub use layout::{Layouts, PlaneLayout, packed_layouts};
