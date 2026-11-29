@@ -785,6 +785,7 @@ fn open_frames_with<M: Default + Send + Sync>(
         at_limit: 0,
         oversize_drops: 0,
         by_job: false,
+        last_from_producer: false,
         hold,
     })
 }
@@ -862,7 +863,9 @@ fn frame_time(frame: &HeldFrame) -> u64 {
     }
 }
 
-fn monotonic_ns() -> u64 {
+/// `CLOCK_MONOTONIC` now, in nanoseconds: the clock every frame time and hop stamp is on
+/// (`styx_controls::FrameHops`).
+pub fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -900,6 +903,8 @@ pub struct Frames<M = ()> {
     hold: Option<u32>,
     /// Number each frame by the job that made it, not by its place in the stream.
     by_job: bool,
+    /// Whether the last frame's time was the producer's own (`false`: stamped on arrival).
+    last_from_producer: bool,
 }
 
 impl<M> fmt::Debug for Frames<M> {
@@ -921,6 +926,13 @@ impl<M> Frames<M> {
     pub fn numbered_by_job(mut self) -> Self {
         self.by_job = true;
         self
+    }
+
+    /// Whether the last frame handed out carries its producer's own time (the receiver's stamp),
+    /// and not its arrival here (Lemnos's 0: the producer had none). Only then is the lease's
+    /// time the sensor's (`styx_controls::Hop::Sensor`).
+    pub fn time_from_producer(&self) -> bool {
+        self.last_from_producer
     }
 
     /// Buffers in the stream.
@@ -1105,6 +1117,7 @@ impl<M> Frames<M> {
         } else {
             frame.sequence()
         };
+        self.last_from_producer = frame.timestamp_ns() != 0;
         let entry = FrameEntry::new(id, frame_time(&frame), self.format, layouts);
         match self.pool.acquire_at(index, entry) {
             Ok(lease) => {

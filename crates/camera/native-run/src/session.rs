@@ -10,7 +10,7 @@ use lemnos_client::{Client, RemoteCaller};
 use lemnos_contract_camera_receiver::{CameraReceiver, MAX_STREAM_NAME, Packing};
 use lemnos_contract_camera_sensor::{CameraSensor, Mode};
 use lemnos_core::Bound;
-use styx_controls::{FrameMetadata, Update};
+use styx_controls::{FrameMetadata, Hop, Update};
 use styx_lemnos::{
     Carried, Event as FrameEvent, Geometry, LayoutRefusal, StreamEnd, open_frames_at,
 };
@@ -638,7 +638,15 @@ impl<'a, C: Clock> Session<'a, C> {
                         Ok(Event::Idle)
                     }
                     Ok(()) => {
-                        let metadata: FrameMetadata = running.controls.metadata(id, timestamp_ns);
+                        let mut metadata: FrameMetadata =
+                            running.controls.metadata(id, timestamp_ns);
+                        // The receiver's own time is the sensor's; a time stamped on arrival is not.
+                        if running.frames.time_from_producer() {
+                            metadata.hops.set(Hop::Sensor, timestamp_ns);
+                        }
+                        metadata
+                            .hops
+                            .set(Hop::Dequeued, styx_lemnos::monotonic_ns());
                         if let Some(meta) = lease.meta_mut() {
                             *meta = metadata;
                         }

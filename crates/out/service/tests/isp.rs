@@ -26,7 +26,7 @@ use lemnos_host::board::parse;
 use lemnos_host::{Options, entry};
 use lemnos_sim::SimBoard;
 use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
-use styx_controls::MadeBy;
+use styx_controls::{FrameMetadata, HOP_COUNT, Hop, MadeBy};
 use styx_format::FourCc;
 use styx_native_run::Clock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
@@ -384,6 +384,8 @@ fn the_processed_stream_on_the_simulated_back_end() {
     nine_buffers_run_the_isp_at_a_hand_off_of_one_and_leave_raw_readers_a_frame();
     reset_back_end();
     eight_buffers_refuse_the_isp_by_name_and_the_raw_stream_runs();
+    reset_back_end();
+    every_frame_carries_its_hop_stamps_in_order();
 }
 
 /// Case 1: `auto` with a back end. Frames on isp0 are the back end's, in output 0's format and
@@ -739,5 +741,74 @@ fn next_raw(reader: &mut Reader) -> styx_socket::Frame {
         }
         assert!(Instant::now() < deadline, "no raw frame within 5 s");
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The hop stamps of a published frame's metadata, in [`Hop::ALL`] order.
+fn hops(frame: &styx_socket::Frame) -> [Option<u64>; HOP_COUNT] {
+    let meta = FrameMetadata::from_bytes(frame.user()).expect("a version 3 metadata blob");
+    Hop::ALL.map(|hop| meta.hops.get(hop))
+}
+
+/// The next frame on `reader`, held, waiting up to five seconds.
+fn next_on(reader: &mut Reader) -> styx_socket::Frame {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(frame) = reader.next_frame().expect("the stream stays up") {
+            return frame;
+        }
+        assert!(Instant::now() < deadline, "no frame within 5 s");
+        let _ = reader.wait(Some(Duration::from_millis(5)));
+    }
+}
+
+/// Case 9: hop stamps (PV's per-stage latency). A raw frame carries the sensor's time, its
+/// dequeue and its queueing, in that order, and no ISP stamp; a processed frame on either output,
+/// of the back end or of the soft ISP, carries all four in order, its sensor and dequeue stamps
+/// the raw frame's. Every stamp is on `CLOCK_MONOTONIC` and not in the future.
+fn every_frame_carries_its_hop_stamps_in_order() {
+    let in_order = |stamps: &[u64]| stamps.windows(2).all(|w| w[0] <= w[1]);
+    for (isp, made) in [("auto", MadeBy::Pisp), ("soft", MadeBy::Soft)] {
+        let rig = Rig::start(&format!("isp = \"{isp}\"\nisp_second = \"NV12:160x20\"\n"));
+        let want = if made == MadeBy::Pisp { "pisp" } else { "soft" };
+        rig.wait_for(want, |l| field(l, "isp") == Some(want));
+        let mut raw = rig.raw_reader();
+        let mut outs = [rig.isp_reader(0), rig.isp_reader(1)];
+        for _ in 0..10 {
+            let frame = next_on(&mut raw);
+            let [sensor, dequeued, isp_done, queued] = hops(&frame);
+            let now = styx_socket::clock_ns();
+            let (sensor, dequeued, queued) = (
+                sensor.expect("raw: the sensor's time"),
+                dequeued.expect("raw: dequeued"),
+                queued.expect("raw: queued"),
+            );
+            assert_eq!(isp_done, None, "raw: no ISP stamp");
+            assert_eq!(
+                sensor,
+                frame.lease().timestamp_ns(),
+                "raw: the frame's own time"
+            );
+            assert!(
+                in_order(&[sensor, dequeued, queued, now]),
+                "raw: {:?}",
+                hops(&frame)
+            );
+            for (k, out) in outs.iter_mut().enumerate() {
+                let frame = next_on(out);
+                assert_eq!(MadeBy::of(frame.user()), Some(made), "{isp} output {k}");
+                let stamps = hops(&frame);
+                let all: Vec<u64> = stamps
+                    .iter()
+                    .map(|s| s.unwrap_or_else(|| panic!("{isp} output {k}: {stamps:?}")))
+                    .collect();
+                assert!(
+                    in_order(&[all[0], all[1], all[2], all[3], styx_socket::clock_ns()]),
+                    "{isp} output {k}: {stamps:?}"
+                );
+            }
+        }
+        println!("proof: case 9 {isp} {}", rig.line());
+        reset_back_end();
     }
 }

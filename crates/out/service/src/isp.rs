@@ -39,7 +39,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvErr
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use styx_controls::{FrameMetadata, MadeBy, WIRE_BYTES};
+use styx_controls::{FrameMetadata, Hop, MadeBy, WIRE_BYTES};
 use styx_format::{MediaFormat, Resolution};
 use styx_frame::{
     BufferMemory, BufferSize, FdMemory, FrameEntry, FrameLease, FramePool, Layouts, MemoryKind,
@@ -341,7 +341,9 @@ impl Out {
         FrameEntry::new(raw.id(), raw.timestamp_ns(), self.media, self.layouts)
     }
 
-    fn publish(&mut self, lease: FrameLease<()>, blob: &[u8], slot: &Slot) {
+    /// Publishes the picture with its metadata `blob`, stamped [`Hop::Queued`] now.
+    fn publish(&mut self, lease: FrameLease<()>, blob: &mut [u8], slot: &Slot) {
+        Hop::Queued.stamp(blob, styx_socket::clock_ns());
         let dropped = self.producer.publish_with(lease, blob).is_err();
         self.producer.reclaim();
         let stats = self.producer.stats();
@@ -1011,7 +1013,9 @@ impl Stage {
                 return Err(BeMiss::Broken(format!("pisp: {e}")));
             }
         };
-        let len = raw.meta().to_bytes(&mut self.blob);
+        let mut meta = *raw.meta();
+        meta.hops.set(Hop::IspDone, styx_socket::clock_ns());
+        let len = meta.to_bytes(&mut self.blob);
         MadeBy::Pisp.mark(&mut self.blob[..len]);
         let [o0, o1] = job.outputs;
         for (k, lease) in [(0, o0), (1, o1)] {
@@ -1022,7 +1026,7 @@ impl Stage {
             match out.pool.acquire_at(index, out.entry(raw)) {
                 Ok(published) => {
                     out.shadow[index] = Some(lease);
-                    out.publish(published, &self.blob[..len], slot);
+                    out.publish(published, &mut self.blob[..len], slot);
                 }
                 Err(_) => slot.isp_published(k, true, out.producer.stats().readers),
             }
@@ -1065,7 +1069,8 @@ impl Stage {
                 self.reason_at_ns = styx_socket::clock_ns();
                 continue;
             }
-            out.publish(lease, &self.blob[..len], slot);
+            Hop::IspDone.stamp(&mut self.blob[..len], styx_socket::clock_ns());
+            out.publish(lease, &mut self.blob[..len], slot);
             counted |= gathering;
             made = true;
         }

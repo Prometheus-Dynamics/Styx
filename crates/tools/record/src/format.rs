@@ -343,6 +343,7 @@ fn get_meta(p: &mut Parser<'_>) -> Result<FrameMetadata, RecordError> {
         lux,
         colour_temperature_k,
         achieved_fps_milli: 0,
+        hops: styx_controls::FrameHops::default(),
     })
 }
 

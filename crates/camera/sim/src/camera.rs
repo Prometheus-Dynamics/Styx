@@ -530,6 +530,7 @@ impl SimCamera {
             lux: None,
             colour_temperature_k: None,
             achieved_fps_milli: 0,
+            hops: styx_controls::FrameHops::default(),
         };
         Ok(SimEvent::Frame(SimFrame { lease, meta }))
     }

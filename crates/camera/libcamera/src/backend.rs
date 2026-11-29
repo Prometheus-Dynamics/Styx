@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use styx_controls::{Control, ControlValue, FrameMetadata, Update};
+use styx_controls::{Control, ControlValue, FrameMetadata, Hop, Update};
 use styx_format::{MediaFormat, Resolution};
 use styx_frame::{
     AcquireError, BufferMemory, BufferSize, FdMemory, FrameEntry, FrameLease, FramePool,
@@ -359,16 +359,27 @@ impl Inner {
         // SAFETY: the sequence lookup reads the completed request.
         let sequence = unsafe { sys::libcamera_request_sequence(request) };
         let boot_ns = request_sensor_timestamp(request);
+        // Styx took the completed request now.
+        let dequeued_ns = clock_ns(libc::CLOCK_MONOTONIC) as u64;
         let mut entry = self.templates[k];
         entry.id = u64::from(sequence);
         entry.timestamp_ns = match boot_ns {
             Some(boot) => to_monotonic(boot as i128),
-            None => clock_ns(libc::CLOCK_MONOTONIC) as u64,
+            None => dequeued_ns,
         };
 
+        let lease_time = entry.timestamp_ns;
         match self.pool.acquire_at(k, entry) {
             Ok(mut lease) => {
                 fill_metadata(&mut lease, request);
+                if let Some(meta) = lease.meta_mut() {
+                    // libcamera's SensorTimestamp is the sensor's time; without one, the frame's
+                    // time is its arrival and the sensor hop stays absent.
+                    if boot_ns.is_some() {
+                        meta.hops.set(Hop::Sensor, lease_time);
+                    }
+                    meta.hops.set(Hop::Dequeued, dequeued_ns);
+                }
                 self.frames.fetch_add(1, Ordering::Relaxed);
                 self.parked.lock().unwrap().push(k);
                 (self.sink.lock().unwrap())(lease);
@@ -500,6 +511,7 @@ fn fill_metadata(lease: &mut FrameLease<FrameMetadata>, request: *mut sys::Reque
             lux: None,
             colour_temperature_k: None,
             achieved_fps_milli: 0,
+            hops: meta.hops,
         };
         if let Some(v) = exposure_us {
             meta.controls[Control::Exposure.index()] = ControlValue::Manual(v.max(0) as u32);

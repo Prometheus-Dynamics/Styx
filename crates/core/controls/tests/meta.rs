@@ -31,6 +31,7 @@ fn sample() -> FrameMetadata {
         lux: Some(412.5),
         colour_temperature_k: Some(5_600),
         achieved_fps_milli: 0,
+        hops: styx_controls::FrameHops::default(),
     }
 }
 

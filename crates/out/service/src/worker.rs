@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::Duration;
 
-use styx_controls::{Control, ControlValue, FrameMetadata, Update, WIRE_BYTES};
+use styx_controls::{Control, ControlValue, FrameMetadata, Hop, Update, WIRE_BYTES};
 use styx_format::{FourCc, Interval};
 use styx_lemnos::Carried;
 use styx_lemnos::Client;
@@ -750,6 +750,7 @@ fn pump_frames(
                     let producer = &mut held.producer;
                     let mut blob = [0_u8; WIRE_BYTES];
                     let len = lease.meta().to_bytes(&mut blob);
+                    Hop::Queued.stamp(&mut blob[..len], styx_socket::clock_ns());
                     let dropped = producer.publish_with(lease, &blob[..len]).is_err();
                     slot.published(dropped);
                     producer.reclaim();

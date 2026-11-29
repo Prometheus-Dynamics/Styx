@@ -7,7 +7,7 @@ use lemnos_contract_camera_sensor::{
 use std::collections::VecDeque;
 
 use lemnos_core::Status;
-use styx_controls::{Control, ControlValue, FrameMetadata, Update};
+use styx_controls::{Control, ControlValue, FrameHops, FrameMetadata, Update};
 
 use crate::clamp::{Clamp, ClampReason, ExposureReport};
 use crate::error::{Error, Limit};
@@ -889,6 +889,7 @@ impl NativeControls {
             lux: None,
             colour_temperature_k: None,
             achieved_fps_milli: self.limits.rate_of(fl),
+            hops: FrameHops::default(),
         }
     }
 
