@@ -89,7 +89,7 @@ any line here; fix this section when it goes stale.
 - An ISP's outputs: `isp0` and `isp1` frames of one ISP job carry the same entry id (the raw
   frame's), so a consumer pairs them by id (`tests/isp.rs`, case 10). Output 1
   on the PiSP back end is a hardware 2x2 box; a CPU-made frame says so in its MadeBy byte (Soft).
-- Pins: Lemnos `4142842c`, Orion `b6aa63e7` (whose shm crates are at that same Lemnos: Styx and
+- Pins: Lemnos `cef3018e`, Orion `fd888f59` (whose shm crates are at that same Lemnos: Styx and
   Orion must pin one Lemnos rev, or the shm crates are two different crates).
 - Sliced delivery: `Frames::with_starts` hands a frame out at its start (`Event::Started`), on
   Lemnos's frame-starts part (part 7, feature bit `1 << 9`, field 1 of the frame ring) and its
