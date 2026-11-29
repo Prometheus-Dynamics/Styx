@@ -31,7 +31,7 @@ use lemnos_contract_camera_receiver::{
 };
 use lemnos_contract_camera_sensor::frame_length_for_fps_milli;
 use lemnos_contract_camera_sensor::{
-    CameraSensor, Controls, FrameValues, GainRange, Mode, Rect, SensorInfo,
+    CameraSensor, Controls, FrameValues, GainRange, MAX_HELD_POSTS, Mode, Rect, SensorInfo,
 };
 use lemnos_core::{
     Config, ConfigError, Health, Key, Kind, Lifecycle, Result, Status, StreamHandle, driver,
@@ -86,6 +86,10 @@ struct ClockState {
     in_force: [Option<u32>; LANES],
     /// The frame the receiver made last (the frame in progress), since its start.
     last: Option<u64>,
+    /// Posts held for a later frame (`post_values_for`): (frame written in, lane, code, delay),
+    /// written as the receiver starts that frame. Merged by frame and lane; at most
+    /// `MAX_HELD_POSTS` frames.
+    held: Vec<(u64, usize, u32, u64)>,
 }
 
 /// Every camera's clock in this process, by its `camera` name. Each board text names its cameras
@@ -112,6 +116,16 @@ impl Clock {
     fn make_frame(&self, frame: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.last = Some(frame);
+        // Held posts due in this frame are written in it (or now, past a skipped start).
+        let mut i = 0;
+        while i < state.held.len() {
+            if state.held[i].0 <= frame {
+                let (_, lane, code, delay) = state.held.remove(i);
+                state.pending.push((lane, code, frame + delay));
+            } else {
+                i += 1;
+            }
+        }
         let mut i = 0;
         while i < state.pending.len() {
             if state.pending[i].2 <= frame {
@@ -149,10 +163,57 @@ impl Clock {
         state.pending.push((lane, code, shows_from));
     }
 
+    /// Holds writes for frame `write_in` (each `(lane, code, delay)`), or writes them now when
+    /// that frame is in progress, under one lock so a frame start cannot pass between the check
+    /// and the hold. `BUSY` before the first frame start and when `MAX_HELD_POSTS` frames are
+    /// held; `INVALID_ARGUMENT` when `write_in` has ended.
+    fn post_for(&self, write_in: u64, writes: &[Option<(usize, u32, u64)>]) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = state.last.ok_or(Status::BUSY)?;
+        if write_in < current {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if write_in == current {
+            for &(lane, code, delay) in writes.iter().flatten() {
+                state.pending.push((lane, code, write_in + delay));
+            }
+            return Ok(());
+        }
+        let held_frame = |state: &ClockState| state.held.iter().any(|h| h.0 == write_in);
+        if !held_frame(&state) {
+            let mut frames = 0;
+            for (i, h) in state.held.iter().enumerate() {
+                if !state.held[..i].iter().any(|e| e.0 == h.0) {
+                    frames += 1;
+                }
+            }
+            if frames >= MAX_HELD_POSTS {
+                return Err(Status::BUSY);
+            }
+        }
+        if state.held.capacity() == 0 {
+            state.held.reserve(MAX_HELD_POSTS * LANES);
+        }
+        for &(lane, code, delay) in writes.iter().flatten() {
+            if let Some(h) = state
+                .held
+                .iter_mut()
+                .find(|h| h.0 == write_in && h.1 == lane)
+            {
+                h.2 = code;
+                h.3 = delay;
+            } else {
+                state.held.push((write_in, lane, code, delay));
+            }
+        }
+        Ok(())
+    }
+
     /// Forgets the writes not yet in force, as a sensor that starts again has none.
     fn reset(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.pending.clear();
+        state.held.clear();
         state.last = None;
     }
 }
@@ -400,6 +461,59 @@ impl CameraSensor for SimSensor {
         Ok(lemnos_contract_camera_sensor::landing_of(
             launch,
             delays,
+            &values.controls,
+        ))
+    }
+
+    /// Holds the post for frame `frame` and writes it as the receiver starts frame
+    /// `frame - delay` (the clock does, so a caller held off the CPU cannot push it late), and
+    /// answers the landing by the contract's rule from that write frame. Refused as the contract
+    /// says: `NOT_SUPPORTED` with no named camera, `BUSY` before the first frame start or with
+    /// `MAX_HELD_POSTS` frames held, `INVALID_ARGUMENT` with no mode, nothing posted, delays that
+    /// differ, or a write frame that has ended.
+    fn post_values_for(
+        &mut self,
+        frame: u64,
+        values: lemnos_contract_camera_sensor::FrameValues,
+    ) -> core::result::Result<lemnos_contract_camera_sensor::Landing, lemnos_core::Status> {
+        if !self.framed {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let m = self
+            .selected
+            .and_then(|i| mode(usize::from(i)))
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let delays = [0, 1, 2].map(|lane| Self::delay_of(&m, lane));
+        let posted = [
+            values.controls.exposure,
+            values.controls.analogue_gain,
+            values.controls.frame_length,
+        ];
+        let mut delay = None;
+        for (lane, code) in posted.iter().enumerate() {
+            if code.is_some() {
+                if delay.is_some_and(|d| d != delays[lane]) {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                delay = Some(delays[lane]);
+            }
+        }
+        let delay = delay.ok_or(Status::INVALID_ARGUMENT)?;
+        let write_in = frame.checked_sub(delay).ok_or(Status::INVALID_ARGUMENT)?;
+        let fit = self.fit(values.controls);
+        let fitted = [fit.exposure, fit.analogue_gain, fit.frame_length];
+        let mut writes = [None; LANES];
+        for (lane, code) in fitted.into_iter().enumerate() {
+            writes[lane] = code.map(|code| (lane, code, delays[lane]));
+        }
+        self.clock.post_for(write_in, &writes)?;
+        self.applied = Some(FrameValues {
+            identity: values.identity,
+            controls: fit,
+        });
+        Ok(lemnos_contract_camera_sensor::landing_of(
+            write_in,
+            delays.map(|d| d as u8),
             &values.controls,
         ))
     }

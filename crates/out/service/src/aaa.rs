@@ -119,11 +119,6 @@ struct LinkState {
     newest_target: u64,
 }
 
-/// The capture thread posts a manual value this many frames before its post frame (the frame
-/// its exposure delay before it): the sensor's schedule holds it until then, and the margin
-/// covers a capture thread that sees a frame late.
-const MANUAL_MARGIN: u64 = 2;
-
 fn lock(m: &Mutex<LinkState>) -> std::sync::MutexGuard<'_, LinkState> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -320,17 +315,15 @@ impl Link {
     /// request that names F: the loop asks only on frames its ISP made, and when frames go
     /// without (a slow soft ISP, statistics every Nth frame) no request may name F, which put
     /// the manual value on F+1 on the board. Requests after this carry the manual value
-    /// ([`Self::take_request`]).
-    pub(crate) fn take_manual(&self, at: u64, out: &mut Vec<Update>) {
+    /// ([`Self::take_request`]). It is posted as soon as it is set: the controls' schedule holds
+    /// it for its frame (a sensor with frame-addressed posts writes it in time itself).
+    pub(crate) fn take_manual(&self, out: &mut Vec<Update>) {
         out.clear();
         let mut s = lock(&self.state);
-        let (exposure_delay, gain_delay) = s
-            .timing
-            .map_or((0, 0), |t| (u64::from(t.delays.0), u64::from(t.delays.1)));
         let newest = s.newest_target;
-        let mut due = |manual: Option<(u32, u64)>, posted: &mut bool, delay: u64, control| {
+        let mut due = |manual: Option<(u32, u64)>, posted: &mut bool, control| {
             let Some((value, from)) = manual else { return };
-            if *posted || at + delay + MANUAL_MARGIN < from {
+            if *posted {
                 return;
             }
             *posted = true;
@@ -349,13 +342,8 @@ impl Link {
             posted_gain,
             ..
         } = &mut *s;
-        due(
-            *manual_exposure,
-            posted_exposure,
-            exposure_delay,
-            Control::Exposure,
-        );
-        due(*manual_gain, posted_gain, gain_delay, Control::Gain);
+        due(*manual_exposure, posted_exposure, Control::Exposure);
+        due(*manual_gain, posted_gain, Control::Gain);
     }
 
     /// The ISP thread: the controls, copied into `into` when they changed since `seen`; the
@@ -721,7 +709,7 @@ mod tests {
                     }
                 }
             }
-            link.take_manual(at, &mut manual);
+            link.take_manual(&mut manual);
             for u in &manual {
                 queued.insert(u.frame, u.value);
             }

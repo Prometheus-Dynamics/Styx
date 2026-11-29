@@ -185,7 +185,7 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   (`styx-measure` prints "reader stalled: holding N frames"): a reader's first frame is the
   newest published, so the stalled reader's frame is then the oldest whenever the share is
   exceeded. 0 in 40 runs after (logs/q14/after-*.log).
-- [ ] Q14 `styx-service` `aaa` `the_3a_loop_on_the_simulated_camera` failed once
+- [x] Q14 `styx-service` `aaa` `the_3a_loop_on_the_simulated_camera` failed once
   (`crates/out/service/tests/aaa.rs:421`: "the manual exposure, to the line: 16444"): a manual
   exposure of 3000 us set for frame F (30 frames ahead) was not in effect at the first frame from F,
   which still had AE's 16444. 1 failure in 3 all-features runs at `--test-threads 78` (load
@@ -214,6 +214,24 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   in Lemnos, or a capture thread the scheduler does not hold off (a priority the user grants).
   Rate seen: 1 in 16 and 0 in 12 starved runs before; 1 in 40 after the Q12/Q13 batch (no change
   to this path). The test stays as it is.
+  Fixed (2026-11-28) with Lemnos FRAME-POST (`post_values_for`, method 19): a request whose
+  write frame is still to come is posted for its frame as soon as it is made, and the driver
+  writes it at the start of F - delay itself (`NativeControls::post_ahead`; the lanes keep it as
+  sent and record it when its frame comes; a late post a value sent ahead lands over is
+  superseded). A sensor that answers `NOT_SUPPORTED` is posted to in the write frame as before.
+  The manual value is posted as soon as it is set (the 2-frame margin is gone). The simulated
+  sensor (`paced.rs`) holds posts per write frame and lane and writes them as the receiver starts
+  that frame. Fail-before: `landing::a_value_posted_for_its_frame_lands_on_it_however_late_the_
+  capture_thread_runs` (the capture thread held off 1-4 frames past the write frame, delays 1-3)
+  is red with frame posts off (landing.rs:254, delay 1 hold 1) and green on. Starved proof (the
+  workspace's tests under nextest at 52 threads on cores 6-10, nice 10, load 51-107): this test
+  failed 11 of 40 runs before (aaa.rs:458 x8, aaa.rs:489 x3; logs/pw/p-*.log) and 0 of 40 after
+  (logs/q14p/q-*.log).
+  The same runs had one red not seen before, `styx-control-client` `client.rs:243`
+  (`an_answer_past_the_limits_is_a_protocol_error`: `Timeout`, not `Protocol`, at load 94-107, the
+  set's highest): a wall-clock assert against the client's short test timeout, in code this does
+  not touch. The sixth load-sensitive assert (coordinator, 2026-11-28): channels.rs:486,
+  isp.rs:552, reconnect.rs:136, read.rs:231, isp.rs:445, client.rs:243.
 
 - [x] Q15 `styx-service` `aaa` `the_3a_loop_on_the_simulated_camera` failed once at
   `crates/out/service/tests/aaa.rs:528` ("the ISP thread allocates nothing per frame": left 6,

@@ -280,6 +280,10 @@ impl CameraSensor for SimSensor {
         Err(Status::NOT_SUPPORTED)
     }
 
+    fn post_values_for(&mut self, _frame: u64, _values: FrameValues) -> Result<Landing> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
     /// The codes in force on the newest latched frame, in the contract's units (exposure in whole
     /// lines), with the clamp bits of the last request.
     fn in_force(&mut self) -> Result<InForce> {

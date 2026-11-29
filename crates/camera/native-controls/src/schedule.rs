@@ -21,6 +21,10 @@ pub(crate) struct Lane {
     pub(crate) delay: u32,
     /// Requested `(frame, code)` not yet posted, by frame.
     pending: Vec<(u64, u32)>,
+    /// Requested `(frame, code)` posted ahead to a sensor that holds a post for its frame and writes
+    /// it in time itself (`post_values_for`), by frame. Each goes into the history in its post
+    /// frame, as a post made then would ([`Lane::land_sent`]).
+    sent: Vec<(u64, u32)>,
     /// Posted `(landing frame, code)`, in the order they were posted (landing order).
     history: VecDeque<(u64, u32)>,
     superseded: u64,
@@ -35,6 +39,7 @@ impl Lane {
         Self {
             delay,
             pending: Vec::with_capacity(PENDING),
+            sent: Vec::with_capacity(PENDING),
             history,
             superseded: 0,
             dropped: 0,
@@ -71,6 +76,58 @@ impl Lane {
         Some((frame, code))
     }
 
+    /// The pending request at `index` (by frame), if any.
+    pub(crate) fn pending_at(&self, index: usize) -> Option<(u64, u32)> {
+        self.pending.get(index).copied()
+    }
+
+    /// The pending request for `frame`, if any.
+    pub(crate) fn pending_for(&self, frame: u64) -> Option<u32> {
+        self.pending
+            .binary_search_by_key(&frame, |&(f, _)| f)
+            .ok()
+            .map(|i| self.pending[i].1)
+    }
+
+    /// The pending request for `frame` was posted ahead: it moves to the sent list, replacing one
+    /// sent for the same frame.
+    pub(crate) fn sent_ahead(&mut self, frame: u64) {
+        let Ok(i) = self.pending.binary_search_by_key(&frame, |&(f, _)| f) else {
+            return;
+        };
+        let (frame, code) = self.pending.remove(i);
+        match self.sent.binary_search_by_key(&frame, |&(f, _)| f) {
+            Ok(j) => self.sent[j] = (frame, code),
+            Err(j) => self.sent.insert(j, (frame, code)),
+        }
+    }
+
+    /// Whether a value sent ahead lands after `frame` and on or before `by`: a post made now for
+    /// `frame` that lands on `by` would show over it.
+    pub(crate) fn sent_between(&self, frame: u64, by: u64) -> bool {
+        self.sent.iter().any(|&(f, _)| f > frame && f <= by)
+    }
+
+    /// Moves into the history every value sent ahead whose post frame (`frame - delay`) has come:
+    /// the sensor writes it in that frame and it lands on its frame. Returns the newest landing.
+    pub(crate) fn land_sent(&mut self, at: u64) -> Option<u64> {
+        let limit = at.saturating_add(u64::from(self.delay));
+        let due = self.sent.partition_point(|&(frame, _)| frame <= limit);
+        let mut newest = None;
+        for k in 0..due {
+            let (frame, code) = self.sent[k];
+            self.record(frame, code);
+            newest = Some(frame);
+        }
+        self.sent.drain(..due);
+        newest
+    }
+
+    /// Requests superseded without a post (a later value lands over them first).
+    pub(crate) fn supersede(&mut self) {
+        self.superseded += 1;
+    }
+
     /// Records a post that landed on `landing`.
     pub(crate) fn record(&mut self, landing: u64, code: u32) {
         self.history.push_back((landing, code));
@@ -100,8 +157,11 @@ impl Lane {
 
     /// The code last asked for: the newest request still pending, else the newest value posted.
     pub(crate) fn last_requested(&self) -> u32 {
-        self.pending
-            .last()
+        let newest = match (self.pending.last(), self.sent.last()) {
+            (Some(p), Some(s)) => Some(if s.0 > p.0 { s } else { p }),
+            (p, s) => p.or(s),
+        };
+        newest
             .map(|&(_, code)| code)
             .or_else(|| self.history.back().map(|&(_, code)| code))
             .unwrap_or(0)
@@ -113,6 +173,7 @@ impl Lane {
     pub(crate) fn restart(&mut self) {
         let code = self.last_requested();
         self.pending.clear();
+        self.sent.clear();
         self.history.clear();
         self.history.push_back((UNLANDED, code));
     }

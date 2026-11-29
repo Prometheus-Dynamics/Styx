@@ -936,8 +936,8 @@ fn post_aaa(capture: &mut dyn Capture, slot: &Slot, at: Option<u64>, manual: &mu
     }
     // A manual exposure or gain, posted for its own frame (and those after it the loop already
     // asked for), one frame at a time: a request takes each control once.
-    if let Some(at) = at {
-        slot.aaa.take_manual(at, manual);
+    if at.is_some() {
+        slot.aaa.take_manual(manual);
         for update in manual.iter() {
             if let Err(e) = capture.set_controls(core::slice::from_ref(update)) {
                 slot.aaa_refused(&describe(&e));
