@@ -107,7 +107,7 @@ marked **unchanged**, **renamed** (old → new), **removed** (with what replaces
 
 ### Daedalus
 
-- `next` builds against Daedalus rev `398e403d4095d9413d617c1c21fc62395c0d9d14`, from Daedalus's
+- `next` builds against Daedalus rev `d706b698e30db0e347b409fead28ebcdbb7854d8`, from Daedalus's
   `next` branch. The package is `daedalus`, not `daedalus-rs`, and has no `daedalus-data`.
 - **HeliOS must build against exactly that source.** This is Cargo's rule, not the ABI's:
   - `styx-daedalus` is linked into the consumer's own process.
