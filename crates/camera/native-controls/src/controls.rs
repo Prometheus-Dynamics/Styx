@@ -415,6 +415,17 @@ impl NativeControls {
         }
     }
 
+    /// Whether `report` is exposure as it stands now ([`Self::exposure_report`]), compared in
+    /// place: a caller checking every frame for a change clones no clamp text to do it.
+    pub fn exposure_report_is(&self, report: &ExposureReport) -> bool {
+        report.requested_us == self.exposure_requested_us
+            && report.applied_us == self.exposure_applied_us
+            && report.clamp.as_ref() == self.exposure_clamp.as_ref()
+            && report.gain_requested_milli == self.gain_requested_milli
+            && report.gain_applied_milli == self.gain_applied_milli
+            && report.gain_clamp.as_ref() == self.gain_clamp.as_ref()
+    }
+
     /// The clamp the driver reported for `control` (exposure or gain) on the last request, if it
     /// clamped it. `None` for the other controls, and when it did not.
     pub fn clamp(&self, control: Control) -> Option<&Clamp> {

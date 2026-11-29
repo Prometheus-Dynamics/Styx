@@ -230,6 +230,13 @@ impl Session {
     /// The stalled reader's wait: it reads nothing more and holds its frames until the time runs
     /// out, or until the producer cuts it off (seen through the pool page, without a read).
     fn stalled(&mut self, started: u64, time: Option<Duration>) -> Result<Stop, SessionError> {
+        // One line when the stall starts, so a caller can start another reader only once this one
+        // holds its frames (the frames it holds are then older than any the other one reads).
+        eprintln!(
+            "reader stalled: holding {} frames (newest id {}), until the time runs out or a cut",
+            self.held.len(),
+            self.held.last().map_or(0, |frame| frame.lease().id())
+        );
         loop {
             if self.reader.cut_reason() != 0 {
                 return Err(SessionError::Read(ReadError::Ended(

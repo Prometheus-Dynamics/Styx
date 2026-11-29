@@ -170,6 +170,20 @@ fn daemon(socket: &std::path::Path) -> LemnosDaemon {
 
 #[test]
 fn the_frame_path_allocates_and_copies_nothing_in_steady_state() {
+    steady_at(60_000);
+}
+
+/// A rate above the camera's ceiling (the simulated sensor clamps to 120 fps), so the exposure is
+/// clamped too: the clamp's report is compared every frame, and that allocates nothing (Q12: it
+/// cloned the clamp's text every frame, 953 allocations in 953 steady frames).
+#[test]
+fn a_rate_above_the_ceiling_allocates_nothing_in_steady_state() {
+    steady_at(240_000);
+}
+
+/// 1000 frames from the service at `fps_milli`: after the warm-up, the camera's thread allocates
+/// nothing between one frame and the next, and no frame is copied.
+fn steady_at(fps_milli: u32) {
     let dir = tempfile::Builder::new()
         .prefix("styx-steady-")
         .tempdir()
@@ -180,7 +194,7 @@ fn the_frame_path_allocates_and_copies_nothing_in_steady_state() {
     let tally = Arc::new(Tally::default());
     let text = format!(
         "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\ncameras = [\"lemnos:cam0-sensor\"]\n\
-         [camera.\"lemnos:cam0-sensor\"]\nfps_milli = 60000\n",
+         [camera.\"lemnos:cam0-sensor\"]\nfps_milli = {fps_milli}\n",
         dir.path().display(),
         socket.display()
     );
@@ -216,7 +230,7 @@ fn the_frame_path_allocates_and_copies_nothing_in_steady_state() {
     let worst = tally.worst_window.load(Ordering::Relaxed);
     let copies: usize = styx_frame::copy_counters().iter().map(|c| c.copies()).sum();
     eprintln!(
-        "proof: frames={frames} steady_frames={steady} steady_allocations={steady_allocations} \
+        "proof: fps_milli={fps_milli} frames={frames} steady_frames={steady} steady_allocations={steady_allocations} \
          windows_with_allocations={windows} worst_window={worst} copies={copies}"
     );
     assert_eq!(copies, 0, "frames were copied");

@@ -158,11 +158,16 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
 - [ ] Q9 (L-32/33) M33's reattach: the first frame after a reattach with no standby, and its time. **Blocked:** a Raze #2 slot (R-PASS 2 ran one lifetime, so the reattach half was not run).
 - [ ] Q10 (L-34) The lend path's board proof needs a live FE path upstream of the back end. Code is done; **parked** (out of scope, coordinator 2026-11-21).
 - [ ] Q11 (C-T) OV9782 colour tuning (black level, AWB, CCM) from a chart. **Blocked:** the user sets up the chart.
-- [ ] Q12 A rate asked above the camera's ceiling allocates on the frame path. The service's steady test
+- [x] Q12 A rate asked above the camera's ceiling allocates on the frame path. The service's steady test
   (`crates/out/service/tests/steady.rs`) with `fps_milli = 240000` against the simulated camera (it
   clamps to 120 fps) counted 953 allocations in 953 steady frames, one in every frame window; at
   60000 it counts 0 (2026-11-24). Found while shortening tests; held: speed is the only work now.
-- [ ] Q13 `styx-measure` `readers::keep_and_stall_readers_against_the_share_of_two` failed once
+  Fixed (2026-11-28): the session compared the exposure report every frame by building one, which
+  cloned the clamp's text (`Clamp::text`, clamp.rs:44) whenever the exposure was clamped, as it
+  is at a rate above the ceiling; `NativeControls::exposure_report_is` compares in place, and a
+  report is made only when it changed. steady.rs runs at 240000 too: 951 allocations in 951
+  steady frames before, 0 after.
+- [x] Q13 `styx-measure` `readers::keep_and_stall_readers_against_the_share_of_two` failed once
   (`crates/tools/measure/tests/readers.rs:126`: "the reader keeping 2 runs on ... it held a frame
   past the keep window ... after 290 frames delivered; frames held at the cut: 2"): the pair's
   reader keeping 2 was cut, not the stalled one. All-features runs with the slow tests started
@@ -171,6 +176,15 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   89-114). Cause not shown: a reproduction must give that line
   and message. Since the wrong reader was cut, it may be a race in the service's choice of which
   reader to cut, not only an effect of test order. Held: speed is the only work now.
+  Reproduced (2026-11-28, logs/q14/old-5.log, newA-6.log: the workspace's tests under nextest at
+  52 threads on 5 cores, 2 in 40 runs, load 44-80, nice 10): readers.rs:121, the stalled reader
+  ended on the time with 1 frame, and the service cut the keeper. The service's choice is its
+  rule (the reader holding the oldest frame past the window); the test's order was the race: the
+  keeper started first, and a keeper slow to read still held two frames older than the one the
+  stalled reader took. The test starts the keeper only once the stalled reader says it stalled
+  (`styx-measure` prints "reader stalled: holding N frames"): a reader's first frame is the
+  newest published, so the stalled reader's frame is then the oldest whenever the share is
+  exceeded. 0 in 40 runs after (logs/q14/after-*.log).
 - [ ] Q14 `styx-service` `aaa` `the_3a_loop_on_the_simulated_camera` failed once
   (`crates/out/service/tests/aaa.rs:421`: "the manual exposure, to the line: 16444"): a manual
   exposure of 3000 us set for frame F (30 frames ahead) was not in effect at the first frame from F,
@@ -185,8 +199,23 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   only work now. Also alone (2026-11-27, 20 runs of this test only, load 71-109, nice 10, not
   starved): the first line again ("the manual exposure, to the line: 16444", aaa.rs:458 since the
   Q15 diagnostics moved it) in 2 of 20 (logs/q15/run-15.log, run-20.log), about 1 s in.
+  Cause shown (2026-11-28, traced posts in logs/q14/: the workspace's tests under nextest at 52
+  threads on 5 cores): the manual value is posted in the right frame by Styx's count (F - delay)
+  and Lemnos answers a landing one frame late (old-10: posted at 39 for 41, landed 42; newA-7:
+  gain posted at 131 for 132, landed 133). By the sensor contract a post lands at the frame its
+  write completes in plus the delay; a post written in the last frame that lands it on F
+  completes in the next frame when the capture thread is held off the CPU past a frame start, and
+  lands on F + 1. Not fixable in Styx: posting earlier lands it early, and there is no
+  frame-addressed post in the sensor contract. Tried and not kept: deciding posts on the
+  receiver's frame-start count instead of the frame handed out (a frame handed out behind the
+  sensor); in 12 + 12 alternating starved runs it gave 2 failures and 14 late landings against
+  0 and 4 (the extra receiver call before each post widens the window). What would fix it: a
+  frame-addressed post (the driver holds the values and writes them at the start of F - delay),
+  in Lemnos, or a capture thread the scheduler does not hold off (a priority the user grants).
+  Rate seen: 1 in 16 and 0 in 12 starved runs before; 1 in 40 after the Q12/Q13 batch (no change
+  to this path). The test stays as it is.
 
-- [ ] Q15 `styx-service` `aaa` `the_3a_loop_on_the_simulated_camera` failed once at
+- [x] Q15 `styx-service` `aaa` `the_3a_loop_on_the_simulated_camera` failed once at
   `crates/out/service/tests/aaa.rs:528` ("the ISP thread allocates nothing per frame": left 6,
   right 0; "passes=60 isp_thread_allocations=6", wb_gains 1000/1000), 3.5 s in, in a gate at load
   75-109, nice 10, one test per core (2026-11-27, logs/b13-gate2.log; the change gated touched only
@@ -202,5 +231,6 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   while waiting for frame 49. That allocation fixed (user-approved, 2026-11-27): the pace's text
   is made with room for the longest when the ISP thread starts, and the status keeps the text's
   buffer through a clear (`Slot::isp_short`); the unit test `going_short_and_back_allocates_nothing`
-  (isp.rs) counts 10 allocations before, 0 after. The item stays open and held with Q12-Q14: the
-  aaa test's line has not been seen again yet.
+  (isp.rs) counts 10 allocations before, 0 after. The aaa allocation check was green in every
+  starved run since (2026-11-28: 40 runs, the workspace's tests under nextest at 52 threads on
+  5 cores, load 41-86, nice 10; logs/q14/after-*.log).

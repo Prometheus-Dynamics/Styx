@@ -485,15 +485,20 @@ impl<'a, C: Clock> Session<'a, C> {
         Ok(landings)
     }
 
-    /// Sends the exposure if it differs from the last one sent.
+    /// Sends the exposure if it differs from the last one sent. Called every frame: the check
+    /// compares in place, and a report (with its clamp text) is made only when it changed.
     fn report_exposure(&mut self) {
         let Some(running) = self.running.as_ref() else {
             return;
         };
-        let report = running.controls.exposure_report();
-        if self.exposure_sent.as_ref() == Some(&report) {
+        if self
+            .exposure_sent
+            .as_ref()
+            .is_some_and(|sent| running.controls.exposure_report_is(sent))
+        {
             return;
         }
+        let report = running.controls.exposure_report();
         if let Some(sink) = &self.exposures {
             let _ = sink.send(report.clone());
         }
