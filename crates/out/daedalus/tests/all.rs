@@ -7,6 +7,8 @@ mod support;
 
 #[path = "fault_codes.rs"]
 mod fault_codes;
+#[path = "foreign.rs"]
+mod foreign;
 #[path = "gpu.rs"]
 mod gpu;
 #[path = "graph.rs"]

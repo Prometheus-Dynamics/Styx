@@ -79,7 +79,9 @@ fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             continue;
         };
-        let (id, memory, buffer) = (frame.id(), frame.memory_kind(), frame.buffer_index());
+        // This build made the frame, so its buffer index is known.
+        let buffer = frame.buffer_index().unwrap_or(usize::MAX);
+        let (id, memory) = (frame.id(), frame.memory_kind());
         let out = graph.feed(frame)?;
         println!("frame id={id} memory={memory:?} buffer={buffer} -> graph frame_id={out}");
         count += 1;

@@ -21,6 +21,7 @@ daedalus = [
     "dep:daedalus-wgpu",
     "dep:styx-format",
     "dep:styx-socket",
+    "dep:styx-controls",
 ]
 # Orion's own refusals (`ClientError::Revision`, `ClientError::Level`) mapped to their fault codes.
 orion = ["dep:orion"]
@@ -34,6 +35,8 @@ daedalus-types = { workspace = true, optional = true }
 daedalus-wgpu = { workspace = true, optional = true }
 daedalus-abi = { workspace = true, optional = true }
 styx-format = { path = "../../core/format", optional = true }
+# The frame metadata blob a frame's handle answers with (`styx:frame` v1 `meta`).
+styx-controls = { path = "../../core/controls", optional = true }
 orion = { workspace = true, optional = true }
 
 [dev-dependencies]

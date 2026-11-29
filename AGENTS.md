@@ -100,8 +100,13 @@ any line here; fix this section when it goes stale.
 - `ErasedLease` (`FrameLease::erase`, `downcast`): a share of a frame with its metadata type
   erased, for one build only: linked hosts and in-binary fixed-type ports. Plugins use a
   foreign-value handle or the C API. Not on no-CAS targets.
-- Pending: FRAME-FOREIGN-VALUE (Styx's frame as a Daedalus foreign value, `styx:frame`), on
-  Daedalus `2e9cd377` or later (FOREIGN-CROSSING: a foreign handle crosses a plugin boundary).
+- `StyxFrame` (styx-daedalus) is a Daedalus foreign handle, interface `styx:frame` v1
+  (`FrameInterface`: `entry`, `buffer`, `bytes`, `meta` over `repr(C)` records pinned in
+  `tests/foreign.rs`; a record change bumps `FRAME_VERSION`). It owns an `ErasedLease` and, for a
+  ring frame, the ring's hold; `lease()` is `Some` in the build that made it, `None` across a
+  plugin. One allocation per frame (the handle's owner). Daedalus pin `d5ce1ee6`. Until Daedalus's
+  interface set and `daedalus:dmabuf` land it is still a `Typed` + `DmaBufBacked` value in graphs;
+  then it moves to `Owner::Foreign` with no `DmaBufBacked` bound.
 
 ## Rules
 

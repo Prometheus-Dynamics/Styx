@@ -1,0 +1,249 @@
+//! The `styx:frame` foreign interface, version 1: what a frame's handle answers in any build, a
+//! plugin's included. The table and its records are `repr(C)` and name no Rust type of Styx's, so
+//! a separately built library reads a frame through them, in place.
+//!
+//! A change to a record ([`FrameEntryC`], [`FrameBufferC`], [`FramePlaneC`]) or to [`MAX_PLANES`]
+//! is not seen by the interface's layout hash, which covers the table's own field text only: it
+//! must bump [`FRAME_VERSION`]. `tests/foreign.rs` pins each record's size, alignment and field
+//! offsets, so such a change fails there first.
+
+use core::ffi::c_void;
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use daedalus_abi::foreign_interface;
+use styx_controls::FrameMetadata;
+use styx_frame::{CpuAccess, ErasedLease, MemoryKind};
+use styx_socket::Frame;
+
+/// The interface's version. Bump it with any change to the records below or to [`MAX_PLANES`].
+pub const FRAME_VERSION: u32 = 1;
+
+/// Planes a frame's entry carries at most (`styx_format::MAX_PLANES`).
+pub const MAX_PLANES: usize = styx_format::MAX_PLANES;
+
+/// [`FrameBufferC::kind`]: heap memory of the producer's process, not passed by descriptor.
+pub const MEMORY_HOST: u32 = 0;
+/// [`FrameBufferC::kind`]: a memfd.
+pub const MEMORY_MEMFD: u32 = 1;
+/// [`FrameBufferC::kind`]: a dma-buf.
+pub const MEMORY_DMABUF: u32 = 2;
+/// [`FrameBufferC::kind`]: GPU memory, not mapped for the CPU.
+pub const MEMORY_GPU: u32 = 3;
+
+/// One plane: where it starts in the buffer, bytes from row to row, and its bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FramePlaneC {
+    pub offset: u64,
+    pub stride: u64,
+    pub len: u64,
+}
+
+/// A frame's entry: its id, capture time (`CLOCK_MONOTONIC` ns), FourCC, size and planes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameEntryC {
+    pub id: u64,
+    pub timestamp_ns: u64,
+    /// The FourCC, little-endian as V4L2 and DRM write it.
+    pub fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Planes used, at most [`MAX_PLANES`].
+    pub planes: u32,
+    pub plane: [FramePlaneC; MAX_PLANES],
+}
+
+/// Where a frame's bytes live. The descriptor is borrowed: valid while the handle is held.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameBufferC {
+    /// The buffer's descriptor, -1 when it has none (host or GPU memory).
+    pub fd: i32,
+    /// [`MEMORY_HOST`], [`MEMORY_MEMFD`], [`MEMORY_DMABUF`] or [`MEMORY_GPU`].
+    pub kind: u32,
+    /// 1 when the descriptor only allows reading.
+    pub read_only: u32,
+    pub reserved: u32,
+    /// Where the frame starts in the descriptor, in bytes.
+    pub offset: u64,
+    /// The buffer's mapped length, from `offset`.
+    pub len: u64,
+    /// The length a device imports the dma-buf with: the pool's allocation (payload and GPU
+    /// slack), or the buffer's own length for a ring frame.
+    pub import_len: u64,
+}
+
+foreign_interface! {
+    /// A Styx frame, as any build reads it: key `styx:frame`, version [`FRAME_VERSION`].
+    pub interface FrameInterface("styx:frame", version = 1);
+    /// The functions of a frame's handle. Each takes the handle's data pointer.
+    pub struct FrameTable {
+        /// Writes the frame's entry.
+        pub entry: unsafe extern "C" fn(*const c_void, *mut FrameEntryC),
+        /// Writes where the frame's bytes live.
+        pub buffer: unsafe extern "C" fn(*const c_void, *mut FrameBufferC),
+        /// The frame's bytes in this process's mapping, and their length; null when the buffer
+        /// is not mapped here. The first call opens a CPU read bracket, held until the frame's
+        /// last holder lets it go.
+        pub bytes: unsafe extern "C" fn(*const c_void, *mut u64) -> *const u8,
+        /// Writes the frame's metadata blob (`styx_controls::FrameMetadata` wire form) into
+        /// `cap` bytes at the pointer, and returns its length: 0 when the frame carries none or
+        /// it does not fit.
+        pub meta: unsafe extern "C" fn(*const c_void, *mut u8, u64) -> u64,
+    }
+}
+
+const _: () = assert!(FRAME_VERSION == 1, "the interface above says version 1");
+
+/// What a frame's handle owns: a share of the frame, and the ring's hold for a frame read from a
+/// ring. Dropping the last holder drops this, which lets both go.
+pub(crate) struct Held {
+    /// Declared first, so the share is let go before the ring's hold.
+    pub(crate) lease: ErasedLease,
+    /// Held only to be dropped: the producer keeps the buffer while this lives.
+    #[allow(dead_code, reason = "held for its drop")]
+    ring: Option<Frame>,
+    pub(crate) import_len: u64,
+    /// Whether the CPU read bracket is open (opened by the first `bytes`).
+    bracket: AtomicBool,
+}
+
+impl Held {
+    pub(crate) fn new(lease: ErasedLease, ring: Option<Frame>, import_len: u64) -> Self {
+        Self {
+            lease,
+            ring,
+            import_len,
+            bracket: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn entry(&self) -> FrameEntryC {
+        let entry = self.lease.entry();
+        let mut out = FrameEntryC {
+            id: entry.id,
+            timestamp_ns: entry.timestamp_ns,
+            fourcc: entry.format.code.to_u32(),
+            width: entry.format.resolution.width.get(),
+            height: entry.format.resolution.height.get(),
+            planes: 0,
+            plane: [FramePlaneC::default(); MAX_PLANES],
+        };
+        for (slot, layout) in out.plane.iter_mut().zip(entry.layouts.iter()) {
+            *slot = FramePlaneC {
+                offset: layout.offset as u64,
+                stride: layout.stride as u64,
+                len: layout.len as u64,
+            };
+            out.planes += 1;
+        }
+        out
+    }
+
+    pub(crate) fn buffer(&self) -> FrameBufferC {
+        let memory = self.lease.memory();
+        let kind = match memory.kind() {
+            MemoryKind::Host => MEMORY_HOST,
+            MemoryKind::Memfd => MEMORY_MEMFD,
+            MemoryKind::Dmabuf => MEMORY_DMABUF,
+            MemoryKind::Gpu => MEMORY_GPU,
+        };
+        FrameBufferC {
+            fd: memory.fd().map_or(-1, |fd| fd.as_raw_fd()),
+            kind,
+            read_only: u32::from(!memory.cpu_writable()),
+            reserved: 0,
+            offset: u64::try_from(memory.fd_offset()).unwrap_or(u64::MAX),
+            len: memory.len() as u64,
+            import_len: self.import_len,
+        }
+    }
+
+    /// The buffer's bytes in this process's mapping, inside the read bracket.
+    pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        let memory = self.lease.memory();
+        let ptr = memory.cpu_ptr()?;
+        if !self.bracket.swap(true, Ordering::AcqRel) {
+            memory.begin_cpu(CpuAccess::Read);
+        }
+        // SAFETY: `cpu_ptr` is the start of `memory.len()` bytes of this buffer's mapping (Styx's
+        // `BufferMemory` contract). The share owns the buffer and lives as long as `self`, and
+        // the borrow is of `self`, so the mapping cannot be unmapped under the slice. While a
+        // share lives no lease may write the frame, and the read bracket opened above covers a
+        // dma-buf until `Drop` ends it.
+        Some(unsafe { core::slice::from_raw_parts(ptr.as_ptr(), memory.len()) })
+    }
+
+    pub(crate) fn meta(&self, out: &mut [u8]) -> usize {
+        match self.lease.meta_any().downcast_ref::<FrameMetadata>() {
+            Some(meta) => meta.to_bytes(out),
+            None => 0,
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if self.bracket.load(Ordering::Acquire) {
+            self.lease.memory().end_cpu(CpuAccess::Read);
+        }
+    }
+}
+
+/// # Safety
+///
+/// `data` is a live `Held` (the handle's data pointer, while the handle is held).
+unsafe fn held<'a>(data: *const c_void) -> &'a Held {
+    // SAFETY: the caller's contract.
+    unsafe { &*data.cast::<Held>() }
+}
+
+unsafe extern "C" fn entry(data: *const c_void, out: *mut FrameEntryC) {
+    // SAFETY: the table is called with its handle's data, a live `Held`, and a record to write.
+    unsafe { out.write(held(data).entry()) }
+}
+
+unsafe extern "C" fn buffer(data: *const c_void, out: *mut FrameBufferC) {
+    // SAFETY: as for `entry`.
+    unsafe { out.write(held(data).buffer()) }
+}
+
+unsafe extern "C" fn bytes(data: *const c_void, len: *mut u64) -> *const u8 {
+    // SAFETY: as for `entry`; the slice lives as long as the handle that holds the frame.
+    let found = unsafe { held(data) }.bytes();
+    let (ptr, n) = found.map_or((core::ptr::null(), 0), |b| (b.as_ptr(), b.len() as u64));
+    // SAFETY: `len` is the caller's record to write.
+    unsafe { len.write(n) };
+    ptr
+}
+
+unsafe extern "C" fn meta(data: *const c_void, out: *mut u8, cap: u64) -> u64 {
+    let Ok(cap) = usize::try_from(cap) else {
+        return 0;
+    };
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    // SAFETY: the caller lends `cap` writable bytes at `out`.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    // SAFETY: as for `entry`.
+    unsafe { held(data) }.meta(out) as u64
+}
+
+/// This build's table: a handle whose table is this one holds a `Held` of this build.
+pub(crate) static TABLE: FrameTable = FrameTable {
+    entry,
+    buffer,
+    bytes,
+    meta,
+};
+
+// SAFETY: every function of `TABLE` takes the data of a handle made from an `Arc<Held>` (the only
+// handles made with this table), which is a live `Held` while the handle is held.
+unsafe impl daedalus_abi::ProvideForeign<FrameInterface> for Held {
+    fn vtable() -> &'static FrameTable {
+        &TABLE
+    }
+}
