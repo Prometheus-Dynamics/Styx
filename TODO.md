@@ -234,3 +234,16 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   (isp.rs) counts 10 allocations before, 0 after. The aaa allocation check was green in every
   starved run since (2026-11-28: 40 runs, the workspace's tests under nextest at 52 threads on
   5 cores, load 41-86, nice 10; logs/q14/after-*.log).
+- [x] Q16 `styx-service` `isp` `the_processed_stream_on_the_simulated_back_end` failed once at
+  `crates/out/service/tests/isp.rs:445` (`largest_gap(&steady) <= 1`: ids 50 -> 53) in a starved
+  run (logs/q14/after-28.log, load 81-86). Cause shown (2026-11-28, the assert's message given the
+  status counts and the reader's own, 40 starved runs: the workspace's tests under nextest at 52
+  threads on cores 6-10, load 37-96, nice 10; logs/gap/g-*.log; 4 failures): the machine. Every
+  missing id was skipped at the ISP hand-off (`isp_skipped` moved by exactly the missing ids);
+  none was dropped after it (`isp_dropped` 0, `skipped` 0, `lemnos_skipped` 0, the reader skipped
+  0, queued 0). A frame is skipped there when the hand-off is full: 2 waiting and 1 in hand, at
+  120 fps the ISP thread off the CPU for about 25 ms (33 ms for a gap of 2). The depth is the most
+  the pool leaves while the raw stream keeps its reserve (`isp::hold_for`), so the frames could
+  not be made. The assert stays as it is (the diagnostics were not kept: the load-sensitive
+  asserts are not edited). The load-sensitive asserts, five now: channels.rs:486, isp.rs:552,
+  reconnect.rs:136, read.rs:231, isp.rs:445. A red one is reported with the load, not rerun.
