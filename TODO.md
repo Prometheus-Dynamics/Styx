@@ -247,3 +247,11 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   not be made. The assert stays as it is (the diagnostics were not kept: the load-sensitive
   asserts are not edited). The load-sensitive asserts, five now: channels.rs:486, isp.rs:552,
   reconnect.rs:136, read.rs:231, isp.rs:445. A red one is reported with the load, not rerun.
+- [ ] Q17 `styx-pipewire` `stalled` `a_full_ring_sends_its_oldest_frame_again…` failed once in
+  40 starved runs (logs/gap/g-12.log): the consumer took 21 of its buffers in the 60 s limit, the
+  stall cycles normal (3 each), one link failure (ENOENT) at the start. Not reproduced
+  (2026-11-28, 40 more starved runs, the same setup as Q16: logs/pw/p-*.log): 40 passed in
+  1.4-3.7 s (median 1.7). The diagnostics are kept: the assert now gives the time taken and the
+  producer's attempts and empty-ring count, each buffer the time it was let go (`at_ms`), and the
+  proof line the last one's time, so a next failure shows whether the consumer was slow or the
+  producer had nothing to hand. Open until it shows again.

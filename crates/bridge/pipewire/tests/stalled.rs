@@ -70,6 +70,9 @@ struct Taken {
     stalled: u64,
     /// The graph cycles that passed meanwhile, by the graph clock.
     cycles: u64,
+    /// When it was let go, in milliseconds from the test's start: where the time went when the
+    /// consumer is slow to take its buffers.
+    at_ms: u64,
 }
 
 /// What the consumer's callback and the test share.
@@ -88,6 +91,8 @@ struct Shared {
     give_up: AtomicBool,
     /// The graph's position area, null when the stream has none.
     position: AtomicPtr<spa_io_position>,
+    /// The test's start, for `Taken::at_ms`.
+    started: Instant,
 }
 
 impl Shared {
@@ -230,6 +235,7 @@ fn on_process(stream: &pipewire::stream::Stream, shared: &Arc<Shared>) {
         seq,
         stalled,
         cycles,
+        at_ms: shared.started.elapsed().as_millis() as u64,
     });
     if taken.len() >= BUFFERS {
         shared.done.store(true, Ordering::Release);
@@ -356,6 +362,7 @@ fn proof(name: &str, stall: u64, buffers: u32, until_resent: bool) {
         done: AtomicBool::new(false),
         give_up: AtomicBool::new(false),
         position: AtomicPtr::new(ptr::null_mut()),
+        started: Instant::now(),
     });
     let consumer = {
         let (shared, node) = (Arc::clone(&shared), rig.name.clone());
@@ -383,8 +390,10 @@ fn proof(name: &str, stall: u64, buffers: u32, until_resent: bool) {
     }
     assert!(
         taken.len() >= BUFFERS,
-        "the consumer took {} of {BUFFERS} buffers: {status:?}\n{taken:?}",
-        taken.len()
+        "the consumer took {} of {BUFFERS} buffers in {} ms (the producer tried {attempts} frames, \
+         found no buffer free for {no_buffer}): {status:?}\n{taken:?}",
+        taken.len(),
+        shared.started.elapsed().as_millis()
     );
     // A step forward of more than one is skipped frames; a step back is an older frame handed
     // over after a newer one, and a step of none a frame handed over again. Each was whole, as
@@ -444,10 +453,12 @@ fn proof(name: &str, stall: u64, buffers: u32, until_resent: bool) {
         "proof: a consumer of a {buffers}-buffer ring stalled {} times took {} whole frames, none \
          torn: {skipped} skipped, older-after-newer {back:?}, the same again {again}, seen twice \
          {twice}, {} kept by the header's order; graph cycles per stall {cycles:?}; the producer \
-         tried {attempts} frames and found no buffer free for {no_buffer}; node {stats:?}",
+         tried {attempts} frames and found no buffer free for {no_buffer}; the last taken at {} \
+         ms; node {stats:?}",
         stalls.len(),
         taken.len(),
-        kept.len()
+        kept.len(),
+        taken.last().map_or(0, |t| t.at_ms)
     );
 }
 
