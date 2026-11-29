@@ -23,8 +23,13 @@ The work is a pre-planned list of PRs into `next`.
   what the brief lists, and rework it to fit. Never check out another agent's checkout.
 - Read Lemnos, Daedalus and Orion `next` the same way, at the commits locked in the root
   `Cargo.toml`. Lemnos `docs/design.md` (Cameras, The frame stream) and its `contracts/camera-*`
-  set the native path's order and types. Daedalus `docs/foreign-values.md` says how Styx's frame
-  becomes a graph value. Orion `docs/design.md` (topics, buffers) says how a ring becomes a topic.
+  set the native path's order and types. Daedalus `docs/foreign-values.md` says how a value another
+  library owns becomes a graph value: in one build an `Owner::Typed` `Arc`, and otherwise a
+  `ForeignHandle` (`foreign_interface!`, `provide_foreign!`, `ForeignHandle::view`). Daedalus
+  `docs/plugins.md` says what crosses a plugin boundary: plain data of 16 bytes or less in place,
+  bytes by handle, anything else as its wire form. Daedalus `next` has no Rust-ABI plugin path and
+  no plugin fingerprints (`docs/migration-from-dev.md`), so never design against either. Orion
+  `docs/design.md` (topics, buffers) says how a ring becomes a topic.
 - Stay inside the paths your PR creates. Don't edit the root `Cargo.toml`, `TODO.md`, or a changelog.
   `Cargo.lock` is committed and the gate builds with `--locked`: a PR that changes a manifest
   commits the lock change `cargo update --workspace` makes.
@@ -72,6 +77,32 @@ The work is a pre-planned list of PRs into `next`.
   hands off through a written state file next to the brief.
 - Board runs go one runner per board, side by side with software work.
 
+## Where the lines stand
+
+Checked against the code and the dependency docs on 2026-11-29. Read the code before relying on
+any line here; fix this section when it goes stale.
+
+- Frame metadata is wire v3 (`crates/core/controls/src/meta.rs`, `WIRE_VERSION = 3`; the C header
+  `STYX_METADATA_BYTES` is 410). Each frame carries hop stamps (`FrameHops`, `Hop::Sensor`,
+  `Dequeued`, `IspDone`, `Queued`), `CLOCK_MONOTONIC` ns, 0 when absent. v1 and v2 blobs still
+  read.
+- An ISP's outputs: `isp0` and `isp1` frames of one ISP job carry the same entry id (the raw
+  frame's), so a consumer pairs them by id. A test pinning this lands with item 2 below. Output 1
+  on the PiSP back end is a hardware 2x2 box; a CPU-made frame says so in its MadeBy byte (Soft).
+- Lemnos: Styx is pinned at `1a89c101`. Lemnos `next` has the frame-starts wire part from
+  `796dcfb2` (FRAME-IN-PROGRESS): part 7 "frame-starts", feature bit `1 << 9`, field 1 of the
+  frame ring with 24-byte start records, and `FrameStream::next_start` / `starts_offered` in
+  `lemnos-client`. The board needs the kernel module from that commit or later.
+- In progress, not on `next`: item 2, sliced delivery (`FrameLease::progress`, `wait_complete`,
+  `Frames` start tracking on the frame-starts records). It waits on Lemnos FRAME-START-WAKE (a
+  blocked `next_or_end` that returns on a start) and on Orion I146 moving to that same Lemnos rev:
+  Styx and Orion must pin one Lemnos rev, or the shm crates are two different crates.
+- Pending, in order: ERASED-LEASE (a type-erased share of a `FrameLease` for one build only:
+  linked hosts and in-binary fixed-type ports; plugins use a foreign-value handle or the C API),
+  then FRAME-FOREIGN-VALUE (Styx's frame as a Daedalus foreign value, `styx:frame`). The second
+  waits on Daedalus FOREIGN-CROSSING: Daedalus `next` cannot yet carry a foreign handle across a
+  plugin boundary.
+
 ## Rules
 
 - Native first, coverage second. A camera with a native chain runs native; otherwise libcamera;
@@ -107,5 +138,7 @@ The work is a pre-planned list of PRs into `next`.
 ## Board runs
 
 Briefs marked `Runs: board` need real hardware and run in a local session on the user's machine
-after the PR merges. On the Raze, take `/run/lock/raze-gpu.lock` and stop `helios-engine` during
-the run, then start it again.
+after the PR merges. Board runs happen only when the coordinator says so. On the Raze, take
+`/run/lock/raze-gpu.lock` and `/run/lock/board-gpu.lock` (with `flock`) for the run. Never stop or
+restart `lemnosd`, never reboot the board, and write nothing on it outside `/run`. No PiSP back-end
+tests beside a live HeliOS: its jobs share the hardware.
