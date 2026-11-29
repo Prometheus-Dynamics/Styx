@@ -239,7 +239,16 @@ fn an_answer_past_the_limits_is_a_protocol_error() {
             .collect(),
         _ => vec!["x".repeat(70 * 1024)],
     });
-    let mut client = ControlClient::with_options(&path, quick());
+    // The claim is the limits, not speed: the request's deadline only catches a hang. With
+    // `quick()`'s 500 ms for the whole request, a loaded machine could still be writing the 4097
+    // lines (or the 70 KiB one) when it passed, and the answer was a timeout, not the refusal.
+    let mut client = ControlClient::with_options(
+        &path,
+        Options {
+            timeout: Duration::from_secs(30),
+            ..quick()
+        },
+    );
     assert_eq!(
         client.list().map_err(|e| e.kind).expect_err("too many"),
         ErrorKind::Protocol

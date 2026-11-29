@@ -273,3 +273,34 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   producer's attempts and empty-ring count, each buffer the time it was let go (`at_ms`), and the
   proof line the last one's time, so a next failure shows whether the consumer was slow or the
   producer had nothing to hand. Open until it shows again.
+- [x] Q18 `styx-gst` `reconnect` `the_source_keeps_running_across_its_producer_going_away_and_coming_back`
+  failed at `crates/bridge/gst/tests/reconnect.rs:136` ("frames from the first producer: 0",
+  6.17 s) in a gate at load 27-53, nice 10 (2026-11-29, logs/ffs-gate1.log; the change gated was
+  styx-daedalus only, which styx-gst does not depend on). Fixed by its cause (coordinator,
+  2026-11-29). Cause: the test spawned the producer and pulled at once, so the source's first
+  attempt came before the bind and failed, and the source backed off (250 ms, 500, 1000); the
+  phase was a fixed 1.5 s pull, so a loaded machine that missed two or three attempts passed it
+  with no connect. Not reproduced red (the test alone, 5 runs at load 27, nice 10), but every one
+  of those runs shows the race: the first phase ended with `failures: 1`, ENOENT or ECONNREFUSED.
+  Now: the producer's start returns once it listens, each phase waits on its event (30 frames,
+  3 attempts) with a hang-only bound of six backoff caps (30 s: a phase waits at most three
+  backoff delays and a connect; twice that is left for load), and every assert's message gives
+  each phase's time, frames (count, first and last id) and status, and the source's status at the
+  panic. After: 5 runs alone, all green, the first phase with `failures: 0`.
+  The other five load-sensitive asserts, checked for the same pattern (a wall-clock budget
+  standing in for an event):
+  - `control-client` `client.rs:243` (`an_answer_past_the_limits_is_a_protocol_error`, now
+    line 246): the same pattern, fixed. `quick()`'s 500 ms deadline for the whole request stood in
+    for "the answer arrives"; at load the server was still writing its 4097 lines and the answer
+    was `Timeout`, not `Protocol`. Its deadline is now 30 s, a hang bound; the claim is the limits.
+  - `record` `channels.rs:486` (`samples_only_replay_is_linear`, `took < 2 s`): not the pattern.
+    The wall time is the claim (linear replay), so it can't wait on an event; making it
+    load-independent means measuring the cost another way (for example N against 2N). Later.
+  - `service` `isp.rs:445` (`largest_gap(&steady) <= 1`) and `isp.rs:556` (was 552, `at_switch <=
+    1`): not the pattern. They count frames the ISP hand-off skipped while its thread was off the
+    CPU (Q16: the machine). Later: account for those skips as `read.rs` does.
+  - `measure` `read.rs:231` (`gaps <= skipped`): not the pattern, and already load-aware (it only
+    asserts no gaps when the reader kept up).
+  - Not one of the six, but Q17's failure shows one link failure (ENOENT) at its start: possibly
+    the same producer-not-yet-bound race. Look there first when it shows again.
+  The load-sensitive asserts are four now: channels.rs:486, isp.rs:445, isp.rs:556, read.rs:231.
