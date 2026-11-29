@@ -43,6 +43,7 @@ mod memory;
 #[cfg(feature = "std")]
 pub mod not_run;
 mod pool;
+mod progress;
 mod sync;
 
 pub use copies::{COPY_INTO, CopyCounter, copy_counters};
@@ -53,4 +54,5 @@ pub use layout::{Layouts, PlaneLayout, packed_layouts};
 pub use lease::{CopyError, CpuRead, FrameLease, Plane, PlaneMut, PlanesMut, SetError};
 pub use memory::{BufferMemory, CpuAccess, HostMemory, MemoryKind};
 pub use pool::{AcquireError, BufferSize, FramePool, PoolError, PoolStats};
+pub use progress::{FrameProgressRef, ProgressState, ProgressWait, SliceTiming};
 pub use styx_format::{MAX_PLANES, MediaFormat};

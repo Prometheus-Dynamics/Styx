@@ -47,6 +47,8 @@ const RECEIVER_KEYS: &[Key] = &[
     Key::optional("camera", Kind::Str),
     Key::optional("source", Kind::Str),
     Key::optional("vary_bytes", Kind::Bool),
+    Key::optional("starts", Kind::Bool),
+    Key::optional("abandon_every", Kind::Int),
 ];
 
 /// Bytes in frame `sequence` of a stream whose frames are at most `size` bytes, on a receiver set
@@ -63,7 +65,7 @@ fn write_name(name: &str, into: &mut [u8]) -> Result<usize> {
         .copy_from_slice(name.as_bytes());
     Ok(name.len())
 }
-use lemnos_hal::blocks::StreamFrame;
+use lemnos_hal::blocks::{StartState, StreamFrame, StreamStart};
 
 /// Lanes of the frame clock: exposure, analogue gain, frame length.
 const LANES: usize = 3;
@@ -667,6 +669,10 @@ struct Run {
     interval_ns: u64,
     next_ns: Option<u64>,
     sequence: u64,
+    /// With `starts`: the frame begun and not yet ended (its buffer, sequence and start).
+    open: Option<(u32, u64, u64)>,
+    /// With `starts`: the buffer of an abandoned frame, kept for a start that finds no free one.
+    spare: Option<u32>,
 }
 
 #[driver("sim-receiver", provides = [CameraReceiver])]
@@ -685,6 +691,12 @@ pub struct SimReceiver {
     source: Option<String>,
     /// Frames vary in length by sequence ([`frame_bytes`]).
     vary_bytes: bool,
+    /// Each frame is announced at its start (`StreamEndpoint::publish_start`) and published half an
+    /// interval later, as a receiver that reads a frame out over time.
+    starts: bool,
+    /// With `starts`: every `n`th frame (sequence `n - 1`, `2n - 1`, ...) is abandoned at its end
+    /// instead of published; 0 never.
+    abandon_every: u32,
 }
 
 impl Lifecycle for SimReceiver {
@@ -713,6 +725,11 @@ impl Lifecycle for SimReceiver {
             framed: cfg.str("camera").is_some(),
             source: cfg.str("source").map(str::to_string),
             vary_bytes: cfg.bool("vary_bytes").unwrap_or(false),
+            starts: cfg.bool("starts").unwrap_or(false),
+            abandon_every: cfg
+                .int("abandon_every")
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
         })
     }
 
@@ -731,6 +748,9 @@ impl Lifecycle for SimReceiver {
             }
         };
         let size = self.layout.map_or(0, |layout| layout.size);
+        if self.starts {
+            return self.tick_started(now_ns, size);
+        }
         while next <= now_ns {
             // The frame is made first: the writes that show from it are in force on it.
             self.clock.make_frame(run.sequence);
@@ -773,6 +793,88 @@ impl Lifecycle for SimReceiver {
         }
         run.next_ns = Some(next);
         Some(next)
+    }
+}
+
+impl SimReceiver {
+    /// [`Lifecycle::tick`] with `starts`: a frame is announced when it is due and published (or,
+    /// every `abandon_every`th, abandoned) half an interval later.
+    fn tick_started(&mut self, now_ns: u64, size: u32) -> Option<u64> {
+        let mut run = self.run?;
+        let readout = run.interval_ns / 2;
+        let wake = loop {
+            if let Some((buffer, sequence, start_ns)) = run.open {
+                let end_ns = start_ns.saturating_add(readout);
+                if end_ns > now_ns {
+                    break end_ns.min(run.next_ns.unwrap_or(u64::MAX));
+                }
+                run.open = None;
+                let abandon = self.abandon_every != 0
+                    && sequence % u64::from(self.abandon_every)
+                        == u64::from(self.abandon_every) - 1;
+                if abandon {
+                    let start = StreamStart {
+                        buffer,
+                        sequence,
+                        start_ns,
+                        state: StartState::Abandoned,
+                    };
+                    match self.frames.publish_start(start) {
+                        Ok(()) => self.counters.dropped += 1,
+                        Err(_) => self.counters.errors += 1,
+                    }
+                    run.spare = Some(buffer);
+                } else {
+                    let frame = StreamFrame {
+                        buffer,
+                        bytes: size,
+                        sequence,
+                        identity: sequence,
+                        timestamp_ns: start_ns,
+                        end_ns,
+                    };
+                    match self.frames.publish(frame) {
+                        Ok(()) => self.counters.frames += 1,
+                        Err(_) => self.counters.errors += 1,
+                    }
+                }
+                continue;
+            }
+            let next = run.next_ns?;
+            if next > now_ns {
+                break next;
+            }
+            self.clock.make_frame(run.sequence);
+            // A free buffer first; an abandoned frame's buffer only when none is free, so a reader
+            // still holding the abandoned frame's lease has time to let it go.
+            let buffer = match self.frames.next_buffer() {
+                Ok(Some(buffer)) => Some(buffer),
+                Ok(None) => run.spare.take(),
+                Err(_) => {
+                    self.counters.errors += 1;
+                    run.spare.take()
+                }
+            };
+            match buffer {
+                Some(buffer) => {
+                    let start = StreamStart {
+                        buffer,
+                        sequence: run.sequence,
+                        start_ns: next,
+                        state: StartState::Started,
+                    };
+                    if self.frames.publish_start(start).is_err() {
+                        self.counters.errors += 1;
+                    }
+                    run.open = Some((buffer, run.sequence, next));
+                }
+                None => self.counters.dropped += 1,
+            }
+            run.sequence += 1;
+            run.next_ns = Some(next.saturating_add(run.interval_ns));
+        };
+        self.run = Some(run);
+        Some(wake)
     }
 }
 
@@ -890,13 +992,27 @@ impl CameraReceiver for SimReceiver {
             interval_ns: frame_interval_ns(&link),
             next_ns: None,
             sequence: 0,
+            open: None,
+            spare: None,
         });
         Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
         log("receiver.stop");
-        self.run = None;
+        // A frame begun and not ended is abandoned at the stop, as a receiver says it.
+        if let Some(Run {
+            open: Some((buffer, sequence, start_ns)),
+            ..
+        }) = self.run.take()
+        {
+            let _ = self.frames.publish_start(StreamStart {
+                buffer,
+                sequence,
+                start_ns,
+                state: StartState::Abandoned,
+            });
+        }
         STALL_NOW.store(false, Ordering::Release);
         STALLED_FROM.store(u64::MAX, Ordering::Release);
         Ok(())
@@ -1049,6 +1165,11 @@ pub struct Board<'a> {
     /// The `camera` both the sensor and `csi0` name, so they share a frame clock (posted values
     /// land on the frame their delay names, and `in_force` answers).
     pub camera: Option<&'a str>,
+    /// `csi0` announces each frame at its start and publishes it half an interval later
+    /// (`starts`).
+    pub starts: bool,
+    /// `csi0`'s `abandon_every` (with `starts`).
+    pub abandon_every: u32,
 }
 
 /// `isp0`'s device text: the simulated back end with its four streams (shared memory), sized for
@@ -1102,6 +1223,12 @@ pub fn board_from(spec: Board<'_>) -> String {
     }
     if spec.vary_bytes {
         receiver.push("vary_bytes = true".to_string());
+    }
+    if spec.starts {
+        receiver.push("starts = true".to_string());
+    }
+    if spec.abandon_every != 0 {
+        receiver.push(format!("abandon_every = {}", spec.abandon_every));
     }
     let mut receiver = if receiver.is_empty() {
         String::new()

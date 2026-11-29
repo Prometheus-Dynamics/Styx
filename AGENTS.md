@@ -87,16 +87,16 @@ any line here; fix this section when it goes stale.
   `Dequeued`, `IspDone`, `Queued`), `CLOCK_MONOTONIC` ns, 0 when absent. v1 and v2 blobs still
   read.
 - An ISP's outputs: `isp0` and `isp1` frames of one ISP job carry the same entry id (the raw
-  frame's), so a consumer pairs them by id. A test pinning this lands with item 2 below. Output 1
+  frame's), so a consumer pairs them by id (`tests/isp.rs`, case 10). Output 1
   on the PiSP back end is a hardware 2x2 box; a CPU-made frame says so in its MadeBy byte (Soft).
-- Lemnos: Styx is pinned at `1a89c101`. Lemnos `next` has the frame-starts wire part from
-  `796dcfb2` (FRAME-IN-PROGRESS): part 7 "frame-starts", feature bit `1 << 9`, field 1 of the
-  frame ring with 24-byte start records, and `FrameStream::next_start` / `starts_offered` in
-  `lemnos-client`. The board needs the kernel module from that commit or later.
-- In progress, not on `next`: item 2, sliced delivery (`FrameLease::progress`, `wait_complete`,
-  `Frames` start tracking on the frame-starts records). It waits on Lemnos FRAME-START-WAKE (a
-  blocked `next_or_end` that returns on a start) and on Orion I146 moving to that same Lemnos rev:
-  Styx and Orion must pin one Lemnos rev, or the shm crates are two different crates.
+- Pins: Lemnos `4142842c`, Orion `b6aa63e7` (whose shm crates are at that same Lemnos: Styx and
+  Orion must pin one Lemnos rev, or the shm crates are two different crates).
+- Sliced delivery: `Frames::with_starts` hands a frame out at its start (`Event::Started`), on
+  Lemnos's frame-starts part (part 7, feature bit `1 << 9`, field 1 of the frame ring) and its
+  `FrameStream::next_or_start` wait. The lease's `FrameLease::progress` gives the rows final so
+  far (from the start time and the line time) and ends complete when the frame comes, failed when
+  it is abandoned; `wait` / `wait_complete` sleep without polling. On the board this needs the
+  Lemnos kernel module from `796dcfb2` or later; untested on board.
 - Pending, in order: ERASED-LEASE (a type-erased share of a `FrameLease` for one build only:
   linked hosts and in-binary fixed-type ports; plugins use a foreign-value handle or the C API),
   then FRAME-FOREIGN-VALUE (Styx's frame as a Daedalus foreign value, `styx:frame`). The second

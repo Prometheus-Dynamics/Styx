@@ -6,3 +6,5 @@
 mod fd;
 #[path = "lease.rs"]
 mod lease;
+#[path = "progress.rs"]
+mod progress;

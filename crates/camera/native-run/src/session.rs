@@ -713,7 +713,9 @@ impl<'a, C: Clock> Session<'a, C> {
             }
             Ok(FrameEvent::Ended(end)) => self.ended(end),
             // A capture stream runs no jobs; a job's end on it says nothing about the camera.
-            Ok(FrameEvent::JobEnded { .. }) | Err(styx_lemnos::Error::Held(_)) => Ok(Event::Idle),
+            // Starts are not turned on for the session's frames (`Frames::with_starts`).
+            Ok(FrameEvent::JobEnded { .. } | FrameEvent::Started(_))
+            | Err(styx_lemnos::Error::Held(_)) => Ok(Event::Idle),
             Err(e) => {
                 if let Some(refusal) = e.layout_refusal() {
                     self.status.layout = Some(refusal);

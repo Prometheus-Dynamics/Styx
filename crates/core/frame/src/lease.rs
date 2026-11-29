@@ -87,6 +87,28 @@ impl<M> FrameLease<M> {
         self.slot().refs.load(Ordering::Acquire)
     }
 
+    /// The frame's progress when the lease was made at the frame's start, before the buffer was
+    /// whole ([`crate::FramePool::acquire_started`]): rows final so far, and whether it completed
+    /// or failed. `None` for a lease made over a complete frame. Every share sees the same.
+    pub fn progress(&self) -> Option<crate::FrameProgressRef<'_>> {
+        let progress = &self.slot().progress;
+        progress
+            .has_progress()
+            .then_some(crate::FrameProgressRef { progress })
+    }
+
+    /// The producer: every row of the frame is final now. `false` when the lease has no progress
+    /// or it had already ended (complete and failed are final). Wakes every wait.
+    pub fn complete_progress(&self) -> bool {
+        self.slot().progress.end(true)
+    }
+
+    /// The producer: the frame will not complete. `false` when the lease has no progress or it
+    /// had already ended. Wakes every wait.
+    pub fn fail_progress(&self) -> bool {
+        self.slot().progress.end(false)
+    }
+
     /// Whether this is the only lease: then the frame may be written.
     pub fn is_sole_owner(&self) -> bool {
         self.holders() == 1
