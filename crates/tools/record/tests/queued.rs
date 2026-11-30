@@ -24,6 +24,8 @@ struct HeldSink {
     open: Arc<(Mutex<bool>, Condvar)>,
     stalls: Arc<Mutex<Vec<(u64, Duration)>>>,
     syncs: Arc<Mutex<u64>>,
+    /// Bytes held at each write-back call.
+    write_backs: Arc<Mutex<Vec<u64>>>,
 }
 
 impl HeldSink {
@@ -71,6 +73,12 @@ impl Sink for HeldSink {
 
     fn sync(&mut self) -> io::Result<()> {
         *self.syncs.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    fn write_back(&mut self) -> io::Result<()> {
+        let at = self.bytes.lock().unwrap().len() as u64;
+        self.write_backs.lock().unwrap().push(at);
         Ok(())
     }
 }
@@ -400,4 +408,59 @@ fn a_queue_too_small_for_a_frame_is_refused() {
     assert!(QueuedRecorder::with_sink(HeldSink::opened(), &h, how).is_err());
     how.chunk_bytes = 1024;
     assert!(QueuedRecorder::with_sink(HeldSink::opened(), &header(), how).is_err());
+}
+
+/// `SyncMode::SyncRange`: the writer calls `write_back` once each window (every `every_bytes`,
+/// at whole chunks) and `sync` once, at the end, never in between; the recording replays whole.
+#[test]
+fn sync_range_writes_back_each_window_and_syncs_once_at_the_end() {
+    let sink = HeldSink::opened();
+    let mut how = small();
+    how.hold = Duration::ZERO;
+    how.sync = SyncMode::SyncRange {
+        every_bytes: 128 << 10,
+    };
+    let mut rec = QueuedRecorder::with_sink(sink.clone(), &header(), how).unwrap();
+    let meta = FrameMetadata::default();
+    const FRAMES: u64 = 200;
+    for id in 0..FRAMES {
+        let (entry, data) = frame(id);
+        // Paced so the queue never fills: nothing drops.
+        assert_eq!(
+            rec.record_frame(&entry, &meta, &data).unwrap(),
+            Queued::Taken,
+            "frame {id}"
+        );
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let stats = rec.finish().unwrap();
+    let total = sink.bytes().len() as u64;
+    assert_eq!(stats.written_bytes, total);
+    assert_eq!(*sink.syncs.lock().unwrap(), 1, "one sync, at the end");
+    let backs = sink.write_backs.lock().unwrap().clone();
+    // Each window is at least `every_bytes` past the one before, and short of it by less than a
+    // chunk; no write-back is left after the last whole window but the end's sync.
+    let mut last = 0u64;
+    for &at in &backs {
+        assert!(
+            at - last >= 128 << 10,
+            "a window of {} bytes: {backs:?}",
+            at - last
+        );
+        assert!(at - last < (128 << 10) + (64 << 10), "{backs:?}");
+        last = at;
+    }
+    assert!(
+        total - last < (128 << 10) + (64 << 10),
+        "{backs:?}, {total}"
+    );
+    assert_eq!(stats.syncs, backs.len() as u64 + 1);
+    let mut replay = Replay::new(Cursor::new(sink.bytes())).unwrap();
+    let mut frames = 0u64;
+    while let Some(item) = replay.next_item().unwrap() {
+        if matches!(item, Item::Frame(_)) {
+            frames += 1;
+        }
+    }
+    assert_eq!(frames, FRAMES);
 }

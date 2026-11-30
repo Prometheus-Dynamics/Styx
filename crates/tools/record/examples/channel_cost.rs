@@ -15,11 +15,12 @@
 //!
 //! A fifth word picks the recorder: `plain` (the default, [`Recorder`]: the recorder thread
 //! writes, and waits when the kernel holds a write), `queued` ([`QueuedRecorder`]: the recorder
-//! thread copies into a queue, a writer thread writes and `fdatasync`s every 8 MiB) or
-//! `queued-nosync` (the queue, with the kernel left to write back when it chooses). The queue is
-//! sized for the machine ([`WriteBehind::for_this_machine`]); the rule is printed at start.
-//! `queued` also prints the queue's drops, its high water, and the writer's longest write and
-//! sync.
+//! thread copies into a queue, a writer thread writes and `fdatasync`s every 8 MiB),
+//! `queued-nosync` (the queue, with the kernel left to write back when it chooses) or
+//! `queued-range` (the queue, its write-back paced by `sync_file_range` in 8 MiB windows, one
+//! `fdatasync` at the end). The queue is sized for the machine
+//! ([`WriteBehind::for_this_machine`]); the rule is printed at start. The queued ones also print
+//! the queue's drops, its high water, and the writer's longest write and sync.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -110,6 +111,7 @@ enum Which {
     Plain,
     Queued,
     QueuedNoSync,
+    QueuedRange,
 }
 
 /// The recorder `stream` drives: the plain one, or the queue.
@@ -229,9 +231,15 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu, which: Which) {
                 .unwrap(),
             )
         }
-        Which::Queued | Which::QueuedNoSync => {
+        Which::Queued | Which::QueuedNoSync | Which::QueuedRange => {
             let (mut how, rule) = WriteBehind::for_this_machine();
             println!("{rule}");
+            if which == Which::QueuedRange {
+                // The same window as the default fdatasync's.
+                how.sync = SyncMode::SyncRange {
+                    every_bytes: 8 << 20,
+                };
+            }
             if which == Which::QueuedNoSync {
                 how.sync = SyncMode::None;
             }
@@ -377,12 +385,13 @@ fn main() {
             match args.get(5).map(String::as_str) {
                 Some("queued") => Which::Queued,
                 Some("queued-nosync") => Which::QueuedNoSync,
+                Some("queued-range") => Which::QueuedRange,
                 _ => Which::Plain,
             },
         ),
         _ => {
             eprintln!(
-                "usage: channel_cost samples <file> [count] | stream <file> <seconds> [off | imu | imu-batch] [plain | queued | queued-nosync]"
+                "usage: channel_cost samples <file> [count] | stream <file> <seconds> [off | imu | imu-batch] [plain | queued | queued-nosync | queued-range]"
             )
         }
     }

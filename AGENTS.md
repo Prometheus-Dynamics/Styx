@@ -91,6 +91,9 @@ any line here; fix this section when it goes stale.
   on the PiSP back end is a hardware 2x2 box; a CPU-made frame says so in its MadeBy byte (Soft).
 - Pins: Lemnos `cef3018e`, Orion `fd888f59` (whose shm crates are at that same Lemnos: Styx and
   Orion must pin one Lemnos rev, or the shm crates are two different crates).
+- `vendor/`: third-party crates carried with a patch through `[patch.crates-io]`, outside the
+  workspace (`exclude`). Each has a `README-STYX.md` (what, why, when to drop) and `upstream/`. Now:
+  rustix 1.1.6 + `sync_file_range` (bytecodealliance/rustix#1718).
 - Sliced delivery: `Frames::with_starts` hands a frame out at its start (`Event::Started`), on
   Lemnos's frame-starts part (part 7, feature bit `1 << 9`, field 1 of the frame ring) and its
   `FrameStream::next_or_start` wait. The lease's `FrameLease::progress` gives the rows final so

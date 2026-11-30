@@ -2,6 +2,8 @@
 # Every directory directly inside a crates/<folder>/ is a crate. Adding a crate
 # never edits this file.
 members = ["crates/*/*"]
+# vendor/: third-party crates carried with a patch (each one's README says what and why); not Styx's crates.
+exclude = ["vendor/*"]
 resolver = "3"
 
 [workspace.package]
@@ -100,3 +102,9 @@ debug = false
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# rustix 1.1.6 (the latest release) has no `sync_file_range`; vendor/rustix is 1.1.6 with upstream PR
+# bytecodealliance/rustix#1718's source change applied (vendor/rustix/README.md). styx-record's
+# write-behind paces its write-back with it. Drop this when a release has `fs::sync_file_range`.
+[patch.crates-io]
+rustix = { path = "vendor/rustix" }

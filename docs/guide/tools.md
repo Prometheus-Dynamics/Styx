@@ -75,10 +75,21 @@ hold frames, to check the producer's reserve rule from outside. A processed sock
     them.
   - Write-behind: `SyncMode::Fdatasync { every_bytes }` (8 MiB by default) syncs on the writer
     thread and drops the synced pages from the cache, so the kernel's dirty pages stay near
-    that size instead of piling up into one long flush. `SyncMode::None` leaves writeback to
-    the kernel.
+    that size instead of piling up into one long flush. `SyncMode::SyncRange { every_bytes }`
+    paces it with `sync_file_range(2)` instead (`FileSink` on Linux).
+    - At the end of each window, the writer starts that window's write-out without waiting.
+    - It then waits only for the window before it, which has had a whole window's time to
+      reach the disk, and drops that window from the cache.
+    - There is one `fdatasync` at the end.
+    - Dirty pages stay near two windows.
+    - The recording is durable at the end, not at each window.
+    - rustix carries the call from `vendor/rustix` (upstream PR bytecodealliance/rustix#1718;
+      `vendor/rustix/README-STYX.md`).
+    - It is not the default until the board measurement is in (TODO, RECORD-SYNC-RANGE).
+    `SyncMode::None` leaves writeback to the kernel.
   - Host, 1280x800 GREY at 120 fps with a 1 kHz channel, 10 s to NVMe (load 101 to 150, nice
-    10; `channel_cost stream FILE 10 imu-batch plain|queued|queued-nosync`):
+    10; `channel_cost stream FILE 10 imu-batch plain|queued|queued-nosync`; `queued-range` is the
+    sync_file_range pacing):
 
     | recorder | frames dropped | longest call | `Dirty` at most (system) |
     | --- | --- | --- | --- |

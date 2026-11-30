@@ -145,7 +145,22 @@ Ordered by the coordinator; parked rows are recorded, not worked.
     - Dirty reached 504 MB.
   - Done: `QueuedRecorder` (format v3). A bounded queue in bytes and a writer thread: the calls never wait for the disk; frames drop before samples, the header, end and declarations never; each drop counted in `stats()` and as a gap record (`Item::Gap`, `Replay::recorder_dropped`); `SyncMode::Fdatasync` every 8 MiB keeps dirty pages down. Queue: 64 MiB in the library, `WriteBehind::for_this_machine()` = min(256 MiB, MemTotal / 8) for a recording program, logged. Proof on the host with a held sink (tests/queued.rs): exact drops while held, a 2.2 s stall at 120 fps with the longest call 0.09 ms and every drop named by a gap; real file to NVMe, 10 s: `Recorder` 33/1200 dropped, longest 98.3 ms, Dirty 1139 MiB; queued 0 dropped, longest 1.9 ms, Dirty 102 MiB (docs/guide/tools.md). Board check owed.
 
-- [ ] RECORD-SYNC-RANGE (small; coordinator 2026-11-30): `SyncMode` with `sync_file_range` (start writeback of the window just written, wait for the one before), once rustix has it or through a safe wrapper crate (styx-record forbids unsafe). Measured against `SyncMode::Fdatasync` on the board (Raze #2 `/data`, `channel_cost stream ... queued`: drops, longest call, longest sync, Dirty at most) before it becomes the default. **Blocked (checked 2026-11-30):** rustix 1.1.6 (the newest tag; the one locked) has no `sync_file_range` (its request is open: bytecodealliance/rustix#1718), and nix 0.29-0.32 has none either; only `libc`'s unsafe binding, which the crate's `forbid(unsafe_code)` rules out. Re-check on a rustix release.
+- [ ] RECORD-SYNC-RANGE (coordinator 2026-11-30): **built, the board measurement owed.**
+  - The code: `SyncMode::SyncRange { every_bytes }` and `Sink::write_back`, whose default is `sync`.
+    `FileSink` on Linux starts write-out of the window just written, waits for the window before it,
+    and drops that one from the cache. There is one `fdatasync` at the end.
+  - rustix carries `sync_file_range` from `vendor/rustix`: 1.1.6 plus the `src/` half of upstream PR
+    bytecodealliance/rustix#1718, through `[patch.crates-io]`. That PR is open and mergeable, so there
+    is nothing to open. `vendor/rustix/upstream/PR.md` has a comment the user may post.
+  - The checks: `cargo check` on x86_64 gnu and musl, aarch64, armv7, riscv64 and the libc backend.
+    The tests are in `tests/sync_range.rs` and in `tests/queued.rs` (`sync_range_writes_back_each_window…`).
+  - `channel_cost stream FILE 10 imu-batch queued-range` measures it.
+  - Host, directional only: two runs each, load 19-20, nice 10. `queued` and `queued-range` both took
+    1200/1200 frames. The longest sync was 7.4 and 293 ms against 55 and 89 ms. `Dirty` was about 400 MiB
+    from the host's other work, so the host does not separate the two.
+  - **Owed:** the board run (Raze #2 `/data`, `queued` against `queued-range`: drops, longest call, longest
+    sync, `Dirty` at most) decides the default. It is in the board-check list. Drop the vendor copy when
+    a rustix release has the call.
 
 ## Board checks owed (for when a board is back; one run)
 
@@ -157,6 +172,8 @@ Written and green off-board; each needs a board to close. Raze #2 unless named.
   `-` under a light on the curve. Both routes (`isp=pisp`, `isp=soft`).
 - Q4 (A.1): `isp_start_skipped=` equals the start-up skips (2 in proof 2) and `isp_made` made =
   asked - `isp_start_skipped` over a clean run.
+- RECORD-SYNC-RANGE: `channel_cost stream /data/x 10 imu-batch queued` against `queued-range` on Raze #2
+  `/data` (drops, longest call, longest sync, `Dirty` at most). It decides `SyncMode`'s default.
 - Q2 (fix 5): the service's statistics share on PiSP against the 2% bar now that the cut has landed
   (bytes count, no widen). Run `raw8_stats_cost` in release on the CM5, then service L.4, broken
   down (unpack, 3A loop).
@@ -180,7 +197,7 @@ Written and green off-board; each needs a board to close. Raze #2 unless named.
 
 Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). Image raze-base dev.1406-b94d9b84, kit from next efab3cf0. Written down for when work resumes; no fixes yet.
 
-- [ ] Q1 (fix 4) A manual exposure lands one frame late. Set for frame F, the exposure is 4000 us from F+1 on; F keeps AE's value; nothing before F has it (proof 1: the same).
+- [ ] Q1 (fix 4) A manual exposure lands one frame late. Set for frame F, the exposure is 4000 us from F+1 on; F keeps AE's value; nothing before F has it (proof 1: the same). **Sim (2026-11-30): frame-exact through the whole service.** `tests/aaa.rs` `manual_values_win_from_their_frame_and_auto_gives_them_back` runs the service on the sim with the soft ISP and statistics 1 in 4. It sets exposure 3000 for F = now + 30. Every frame from F has 3000 (to the line), and no frame before F has it. The capture side posts the value timed from the sensor's exposure delay (3f42bed7), so frames the loop skips do not move it. The board's one frame late is therefore below Styx's schedule: either the sensor's real exposure delay is one more than the delay it declares (the OV9782 driver's, Lemnos's), or the board's frame ids are one off from the sensor's frames. **Board run to split them:** set exposure for F with AE off and compare two things for F-1, F and F+1. One is the value `in_force` and the frame's metadata report. The other is the sensor's register read back at each frame start (Lemnos's driver log, or embedded data once S2 has it). If the register changes at F's start but brightness changes at F+1, the delay is one short; if both change at F+1, the frame ids are off.
 - [ ] Q2 (fix 5) The service's statistics share on PiSP is 3.39% of a core against the 2% bar. CPU per frame is 2.351 ms with statistics every frame and 1.504 ms at 1 in 4. Counting alone is 1.65% (R), and 2.07% with the unpack. **Break down the rest:** the unpack and the 3A loop. The soft route's 0.08% is not a valid reading, since that route is CPU-bound and the cost shows as fewer frames made. **Cut (host, directional):** the PiSP input pass hands 8-bit Bayer rows to `BayerStats::add_row_u8` as bytes, with no widening copy, and the count is redone: only the counted quads' upper samples are stored; zone runs are worked out once in `new()` instead of a zone check per quad; R, G, G and B positions are fixed per CFA at compile time; and the inner loop is a free function over slices, so a histogram store reloads no field. On the host, 1280x800 RAW8 at the default 4x2 sampling went from 250-252 us/frame (old count, widened rows) to 179-194 (new count, bytes), alternated twice in one load window (load 20-22, nice 10). At 2x2 it went from 494-498 to 357-387. The widen alone was about 3%; most of the gain is the count. `raw8_stats_cost` (ignored) measures it. The board check is in the list above.
 - [x] Q3 (fix 3) `awb_outside` stays `-` at 2435 K, below the tuning's warm end (2860 K), on both routes. The gains go the right way (934/2875). Cause: `outside` was said only when the prior chose (too few zones fit); the auto mode's range (from 2500 K) carries the curve on past its last point (2860 K), where the zones fit, so the data chose 2446 K and nothing was said. Now a temperature past the curve's measured ends is said too, the estimate standing (`known_frames::a_light_just_past_the_curves_warm_end_is_said_to_be_outside`, both routes; red before). Board check owed.
 - [x] Q4 (A.1) `isp_made` reads 1376/1378: `isp_skipped=2`, the two start-up frames, constant. The expected count should take the skipped start frames into account. Done: `isp_start_skipped=` (after `isp_skipped=`) counts the skips of each attempt's start, before its ISP thread made its first picture; a count of every frame made from the start expects `asked - isp_start_skipped` (`slot::tests::skips_before_an_attempts_first_picture_are_the_starts_and_later_ones_are_not`; docs/guide/isp.md). Board check owed: proof A.1 reads `isp_start_skipped=2` and made = asked - 2.

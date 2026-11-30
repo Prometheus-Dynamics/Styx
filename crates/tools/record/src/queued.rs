@@ -29,19 +29,35 @@ use crate::format::{
 pub trait Sink: Send + 'static {
     /// Writes all of `bytes`, after the bytes written before.
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
-    /// Makes the bytes written so far durable. Called every [`SyncMode::Fdatasync`] bytes and
-    /// once at the end; never with [`SyncMode::None`].
+    /// Makes the bytes written so far durable. Called every [`SyncMode::Fdatasync`] bytes, and
+    /// once at the end with [`SyncMode::Fdatasync`] and [`SyncMode::SyncRange`]; never with
+    /// [`SyncMode::None`].
     fn sync(&mut self) -> io::Result<()>;
+    /// Paces write-back without waiting on what was just written. Called every
+    /// [`SyncMode::SyncRange`] bytes. The default is [`Sink::sync`].
+    fn write_back(&mut self) -> io::Result<()> {
+        self.sync()
+    }
 }
 
 /// A file: written with `write(2)`; [`Sink::sync`] is `fdatasync(2)`, then the synced bytes are
 /// dropped from the page cache (`POSIX_FADV_DONTNEED`), so a long recording neither piles dirty
 /// pages up nor fills the cache.
+///
+/// [`Sink::write_back`] on Linux is `sync_file_range(2)` by windows: it starts write-out of the
+/// window just written (`SYNC_FILE_RANGE_WRITE`, which does not wait for it), waits for the
+/// window before it (whose write-out had a whole window's time to finish), and drops that one
+/// from the cache. The disk then writes while the next window is filled, and the writer waits
+/// only on pages that had their head start. It makes nothing durable (no metadata, no disk cache
+/// flush); the end's [`Sink::sync`] does. Elsewhere it is [`Sink::sync`].
 #[derive(Debug)]
 pub struct FileSink {
     file: File,
     written: u64,
     dropped_to: u64,
+    /// The window whose write-out was started last and not yet waited for: from `dropped_to`
+    /// to here.
+    started_to: u64,
 }
 
 impl FileSink {
@@ -51,6 +67,7 @@ impl FileSink {
             file: File::create(path)?,
             written: 0,
             dropped_to: 0,
+            started_to: 0,
         })
     }
 }
@@ -75,6 +92,40 @@ impl Sink for FileSink {
             );
         }
         self.dropped_to = self.written;
+        self.started_to = self.written;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn write_back(&mut self) -> io::Result<()> {
+        use rustix::fs::{SyncFileRangeFlags as F, sync_file_range};
+        // Start the window just written: queued for the disk, not waited for.
+        if self.written > self.started_to {
+            sync_file_range(
+                &self.file,
+                self.started_to,
+                self.written - self.started_to,
+                F::WRITE,
+            )?;
+        }
+        // Wait for the window started last time, then drop it from the cache.
+        if let Some(len) = std::num::NonZeroU64::new(self.started_to - self.dropped_to) {
+            sync_file_range(
+                &self.file,
+                self.dropped_to,
+                len.get(),
+                F::WAIT_BEFORE | F::WRITE | F::WAIT_AFTER,
+            )?;
+            // Advice only: a kernel that ignores it loses nothing.
+            let _ = rustix::fs::fadvise(
+                &self.file,
+                self.dropped_to,
+                Some(len),
+                rustix::fs::Advice::DontNeed,
+            );
+        }
+        self.dropped_to = self.started_to;
+        self.started_to = self.written;
         Ok(())
     }
 }
@@ -89,6 +140,15 @@ pub enum SyncMode {
     /// queue would otherwise have to ride out).
     Fdatasync {
         /// Bytes between syncs.
+        every_bytes: u64,
+    },
+    /// [`Sink::write_back`] after every `every_bytes` written, and [`Sink::sync`] once at the
+    /// end. With a [`FileSink`] on Linux the writer starts each window's write-out as it ends
+    /// and waits for the one before (`sync_file_range(2)`), so it never waits on pages that
+    /// just went to the disk, and the dirty pages stay near two windows. The recording is
+    /// durable at the end, not at each window.
+    SyncRange {
+        /// Bytes per window.
         every_bytes: u64,
     },
     /// No sync: the kernel writes back when it chooses (the [`crate::Recorder`]'s behaviour).
@@ -211,9 +271,9 @@ pub struct QueueStats {
     pub queue_high_water_bytes: u64,
     /// Bytes the writer thread wrote to its sink.
     pub written_bytes: u64,
-    /// Syncs the writer thread made.
+    /// Syncs the writer thread made ([`Sink::sync`] and [`Sink::write_back`] calls).
     pub syncs: u64,
-    /// The writer thread's longest single write, and its longest sync.
+    /// The writer thread's longest single write, and its longest sync or write-back call.
     pub longest_write_ns: u64,
     /// See `longest_write_ns`.
     pub longest_sync_ns: u64,
@@ -798,13 +858,24 @@ fn write_behind(
                                 .fetch_max(nanos(start), Ordering::Relaxed);
                             written = len;
                             since_sync += len;
-                            if let SyncMode::Fdatasync { every_bytes } = sync
-                                && since_sync >= every_bytes
-                            {
-                                since_sync = 0;
-                                if let Err(e) = synced(&mut || sink.sync()) {
-                                    fail(e);
+                            match sync {
+                                SyncMode::Fdatasync { every_bytes }
+                                    if since_sync >= every_bytes =>
+                                {
+                                    since_sync = 0;
+                                    if let Err(e) = synced(&mut || sink.sync()) {
+                                        fail(e);
+                                    }
                                 }
+                                SyncMode::SyncRange { every_bytes }
+                                    if since_sync >= every_bytes =>
+                                {
+                                    since_sync = 0;
+                                    if let Err(e) = synced(&mut || sink.write_back()) {
+                                        fail(e);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         Err(e) => {
@@ -820,8 +891,10 @@ fn write_behind(
                 shared.written.fetch_add(written, Ordering::Release);
             }
             ToWriter::Finish => {
-                if matches!(sync, SyncMode::Fdatasync { .. })
-                    && !shared.failed.load(Ordering::Acquire)
+                if matches!(
+                    sync,
+                    SyncMode::Fdatasync { .. } | SyncMode::SyncRange { .. }
+                ) && !shared.failed.load(Ordering::Acquire)
                     && let Err(e) = synced(&mut || sink.sync())
                 {
                     fail(e);
