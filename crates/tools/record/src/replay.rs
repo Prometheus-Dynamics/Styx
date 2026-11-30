@@ -12,9 +12,9 @@ use crate::channel::{Channel, ChannelId, Sample};
 use crate::crc::{Crc32, crc32};
 use crate::error::RecordError;
 use crate::format::{
-    MAX_CHANNEL_RECORD, MAX_CHANNELS, MAX_FRAME_HEADER, RecordingHeader, SAMPLE_HEAD, TAG_CHANNEL,
-    TAG_END, TAG_FRAME, TAG_SAMPLE, decode_channel, decode_frame_header, decode_sample_head,
-    read_header,
+    GapFrames, MAX_CHANNEL_RECORD, MAX_CHANNELS, MAX_FRAME_HEADER, MAX_GAP_RECORD, RecordingHeader,
+    SAMPLE_HEAD, TAG_CHANNEL, TAG_END, TAG_FRAME, TAG_GAP, TAG_SAMPLE, decode_channel,
+    decode_frame_header, decode_gap, decode_sample_head, read_header,
 };
 
 /// Frames a consumer may hold at once. A consumer that holds more has frames dropped, as a
@@ -38,13 +38,56 @@ struct Queued {
     len: usize,
 }
 
-/// What [`Replay::next_item`] hands out: a frame, or a sample of a data channel.
+/// What [`Replay::next_item`] hands out: a frame, a sample of a data channel, or where the
+/// recorder dropped records.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Item<'a> {
     /// A frame, as [`Replay::next_frame`] gives it.
     Frame(FrameLease<FrameMetadata>),
     /// A sample, its bytes borrowed until the next call.
     Sample(Sample<'a>),
+    /// The recorder dropped records here (its queue was short: the disk was behind). It comes
+    /// out just before the first frame recorded after the drops (or at the end).
+    Gap(Gap),
+}
+
+/// What a recorder dropped at one place in a recording: the gap records read since the last
+/// frame, summed. The first and last dropped frame's id and time are zero when no frame was
+/// dropped. Each channel's count is in [`Replay::recorder_dropped_samples_of`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct Gap {
+    /// Frames dropped.
+    pub frames: u64,
+    /// Their bytes (frame records, headers included).
+    pub frame_bytes: u64,
+    /// The first dropped frame's id.
+    pub first_frame_id: u64,
+    /// The last dropped frame's id.
+    pub last_frame_id: u64,
+    /// The first dropped frame's time, `CLOCK_MONOTONIC` nanoseconds.
+    pub first_frame_ns: u64,
+    /// The last dropped frame's time.
+    pub last_frame_ns: u64,
+    /// Samples dropped, over every channel.
+    pub samples: u64,
+}
+
+impl Gap {
+    fn add(&mut self, frames: &GapFrames, samples: u64) {
+        if frames.frames > 0 {
+            if self.frames == 0 {
+                self.first_frame_id = frames.first_id;
+                self.first_frame_ns = frames.first_ns;
+            }
+            self.last_frame_id = frames.last_id;
+            self.last_frame_ns = frames.last_ns;
+        }
+        self.frames += frames.frames;
+        self.frame_bytes += frames.bytes;
+        self.samples += samples;
+    }
 }
 
 /// One record read: what it was.
@@ -59,6 +102,8 @@ enum Record {
     Channel,
     /// A sample, queued.
     Sample,
+    /// A gap record, added to the gap held for the next frame.
+    Gap,
 }
 
 /// Reads a recording and yields its frames as leases from its own pool, and the samples of
@@ -83,6 +128,13 @@ pub struct Replay<R: Read> {
     /// Frames read ahead by `next_item`, oldest first, not handed out yet (at most
     /// [`LOOKAHEAD_FRAMES`]).
     ahead: VecDeque<FrameLease<FrameMetadata>>,
+    /// The gap read before each frame in `ahead` (index for index), not handed out yet.
+    gaps_ahead: VecDeque<Option<Gap>>,
+    /// Gap records read since the last frame was read, summed.
+    gap: Option<Gap>,
+    /// Every gap record's totals, and the samples dropped per channel (indexed by channel).
+    recorder_dropped: Gap,
+    recorder_dropped_per_channel: Vec<u64>,
     /// Samples read ahead, in the recording's order, and the bytes they point into.
     queue: VecDeque<Queued>,
     /// The queued samples' bytes in total.
@@ -127,6 +179,10 @@ impl<R: Read> Replay<R> {
             frame_header: Vec::with_capacity(256),
             channels: Vec::new(),
             ahead: VecDeque::with_capacity(LOOKAHEAD_FRAMES),
+            gaps_ahead: VecDeque::with_capacity(LOOKAHEAD_FRAMES),
+            gap: None,
+            recorder_dropped: Gap::default(),
+            recorder_dropped_per_channel: Vec::new(),
             queue: VecDeque::with_capacity(256),
             queued_bytes: 0,
             arena: Vec::with_capacity(64 * 1024),
@@ -171,7 +227,7 @@ impl<R: Read> Replay<R> {
         &self.header
     }
 
-    /// The recording's format version (1 or 2).
+    /// The recording's format version (1 to 3).
     pub fn version(&self) -> u16 {
         self.version
     }
@@ -208,6 +264,21 @@ impl<R: Read> Replay<R> {
         self.samples
     }
 
+    /// What the recorder dropped, from the gap records read so far, summed over the recording
+    /// (the first and last dropped frame's id and time over the whole recording). Not the
+    /// frames this replay skipped for want of a buffer: those are [`Replay::dropped`].
+    pub fn recorder_dropped(&self) -> Gap {
+        self.recorder_dropped
+    }
+
+    /// Samples of `channel` the recorder dropped, from the gap records read so far.
+    pub fn recorder_dropped_samples_of(&self, channel: ChannelId) -> u64 {
+        self.recorder_dropped_per_channel
+            .get(usize::from(channel.0))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Samples handed out after a frame newer than them (see [`Sample::late`]).
     pub fn late_samples(&self) -> u64 {
         self.late_samples
@@ -232,13 +303,17 @@ impl<R: Read> Replay<R> {
     pub fn next_frame(&mut self) -> Result<Option<FrameLease<FrameMetadata>>, RecordError> {
         self.clear_queue();
         if let Some(frame) = self.ahead.pop_front() {
+            self.gaps_ahead.pop_front();
             return Ok(Some(self.hand_out(frame)));
         }
         loop {
             match self.read_record()? {
                 Record::End => return Ok(None),
-                Record::Frame(frame) => return Ok(Some(self.hand_out(frame))),
-                Record::Dropped | Record::Channel => {}
+                Record::Frame(frame) => {
+                    self.gap = None;
+                    return Ok(Some(self.hand_out(frame)));
+                }
+                Record::Dropped | Record::Channel | Record::Gap => {}
                 Record::Sample => {
                     self.clear_queue();
                 }
@@ -254,6 +329,9 @@ impl<R: Read> Replay<R> {
     /// sample at a frame's exact time comes before it); the rest wait for the next frame. So a
     /// sample may reach the recording up to one frame late, and a frame up to a frame interval
     /// after its own time, and both still come out in order.
+    ///
+    /// A gap (the recorder dropped records, [`Item::Gap`]) comes out just before the first frame
+    /// read after it, its gap records summed; gaps after the last frame come out at the end.
     ///
     /// A sample older than a frame already handed out is late: it reached the recording more
     /// than a frame after its time. It comes out in the recording's order, marked
@@ -287,7 +365,8 @@ impl<R: Read> Replay<R> {
     ///             // its gap is `frame.timestamp_ns() - t`.
     ///             since_last_frame.clear();
     ///         }
-    ///         Item::Sample(_) => {}
+    ///         Item::Gap(gap) => eprintln!("{} frames not recorded", gap.frames),
+    ///         _ => {}
     ///     }
     /// }
     /// # Ok(())
@@ -306,16 +385,27 @@ impl<R: Read> Replay<R> {
             let ready = self.ended || self.ahead.len() >= LOOKAHEAD_FRAMES || self.queue_full();
             if !ready {
                 match self.read_record()? {
-                    Record::Frame(frame) => self.ahead.push_back(frame),
+                    Record::Frame(frame) => {
+                        self.ahead.push_back(frame);
+                        self.gaps_ahead.push_back(self.gap.take());
+                    }
                     Record::End | Record::Dropped | Record::Channel | Record::Sample => {}
+                    Record::Gap => {}
                 }
                 continue;
             }
+            if let Some(gap) = self.gaps_ahead.front_mut().and_then(Option::take) {
+                return Ok(Some(Item::Gap(gap)));
+            }
             if let Some(frame) = self.ahead.pop_front() {
+                self.gaps_ahead.pop_front();
                 return Ok(Some(Item::Frame(self.hand_out(frame))));
             }
             if !self.queue.is_empty() {
                 return Ok(Some(self.take_sample(0)));
+            }
+            if let Some(gap) = self.gap.take() {
+                return Ok(Some(Item::Gap(gap)));
             }
             return Ok(None);
         }
@@ -405,6 +495,7 @@ impl<R: Read> Replay<R> {
             TAG_FRAME => self.read_frame(),
             TAG_CHANNEL if self.version >= 2 => self.read_channel(),
             TAG_SAMPLE if self.version >= 2 => self.read_sample(),
+            TAG_GAP if self.version >= 3 => self.read_gap(),
             _ => Err(RecordError::Corrupt("unknown record tag")),
         }
     }
@@ -479,7 +570,41 @@ impl<R: Read> Replay<R> {
             return Err(RecordError::Corrupt("channel name declared twice"));
         }
         self.channels.push(channel);
+        self.recorder_dropped_per_channel.push(0);
         Ok(Record::Channel)
+    }
+
+    fn read_gap(&mut self) -> Result<Record, RecordError> {
+        let mut len = [0u8; 4];
+        if !read_full(&mut self.source, &mut len)? {
+            return Ok(self.cut());
+        }
+        let len = u32::from_le_bytes(len) as usize;
+        if len > MAX_GAP_RECORD {
+            return Err(RecordError::TooLarge("gap record"));
+        }
+        self.frame_header.clear();
+        self.frame_header.resize(len, 0);
+        let mut crc = [0u8; 4];
+        if !read_full(&mut self.source, &mut self.frame_header)?
+            || !read_full(&mut self.source, &mut crc)?
+        {
+            return Ok(self.cut());
+        }
+        if u32::from_le_bytes(crc) != crc32(&self.frame_header) {
+            return Err(RecordError::Corrupt("gap checksum"));
+        }
+        let per_channel = &mut self.recorder_dropped_per_channel;
+        let mut samples = 0u64;
+        let frames = decode_gap(&self.frame_header, self.channels.len(), |id, s| {
+            per_channel[usize::from(id.0)] += s.samples;
+            samples += s.samples;
+        })?;
+        self.recorder_dropped.add(&frames, samples);
+        self.gap
+            .get_or_insert_with(Gap::default)
+            .add(&frames, samples);
+        Ok(Record::Gap)
     }
 
     fn read_sample(&mut self) -> Result<Record, RecordError> {

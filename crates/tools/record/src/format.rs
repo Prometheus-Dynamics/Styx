@@ -10,6 +10,7 @@
 //! record  = 0x01 frame_len:u32 frame[frame_len] crc:u32 data[span]
 //!         | 0x02 channel_len:u32 channel[channel_len] crc:u32        (version 2)
 //!         | 0x03 sample                                              (version 2)
+//!         | 0x04 gap_len:u32 gap[gap_len] crc:u32                    (version 3)
 //! end     = 0x00                               (or the file simply ends)
 //! frame   = id:u64 timestamp_ns:u64 format planes:u8 plane[planes] metadata
 //! plane   = offset:u64 stride:u64 len:u64       (1 to 3 planes; each ends within payload)
@@ -22,11 +23,21 @@
 //!           schema_len:u32 schema[schema_len] clock:u8 monotonic_ns:u64 boottime_ns:u64
 //!           [pairs:u16 (key:str value:str)*]     (metadata; absent reads as none)
 //! sample  = channel:u16 timestamp_ns:u64 len:u32 data[len] crc:u32   (crc over channel..data)
+//! gap     = frames:u64 frame_bytes:u64 first_id:u64 last_id:u64 first_ns:u64 last_ns:u64
+//!           channels:u16 (channel:u16 samples:u64 first_ns:u64 last_ns:u64)*
 //! ```
 //!
 //! Version 2 adds the channel and sample records; a version 1 file is a version 2 file without
-//! them, and this build reads both. The recorder writes version 2. A build that reads version 1
-//! only refuses a version 2 file as `UnsupportedVersion(2)`.
+//! them. Version 3 adds the gap record; a version 2 file is a version 3 file without it. This
+//! build reads all three and writes version 3. A build that reads an older version only refuses
+//! a newer file as `UnsupportedVersion(n)`.
+//!
+//! A gap record says what the recorder dropped before it: [`crate::QueuedRecorder`] drops a
+//! record when its queue is short (the disk is behind), and writes one gap record in the first
+//! room it has after. It counts the frames dropped (with the first and last dropped frame's id
+//! and time; zeros when no frame was) and their bytes, and per channel the samples dropped with
+//! their first and last time (channels with none dropped are left out, each channel at most
+//! once). Its place in the file is where the drops happened.
 //!
 //! A channel record declares a data channel ([`crate::Channel`]): ids are numbered from zero in
 //! the order declared, names are unique, `clock` is the producer's clock (0 monotonic, 1
@@ -60,7 +71,7 @@ use crate::parse::Parser;
 /// The file's first eight bytes.
 pub const MAGIC: &[u8; 8] = b"STYXRCN1";
 /// The version this build writes.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// The oldest version this build reads (version 1: frames only).
 pub const MIN_VERSION: u16 = 1;
 /// Largest payload (one frame buffer) a recording may declare: 256 MiB.
@@ -88,6 +99,14 @@ pub(crate) const TAG_END: u8 = 0;
 pub(crate) const TAG_FRAME: u8 = 1;
 pub(crate) const TAG_CHANNEL: u8 = 2;
 pub(crate) const TAG_SAMPLE: u8 = 3;
+pub(crate) const TAG_GAP: u8 = 4;
+
+/// A gap record's fixed part, before its channels: six u64 and the channel count.
+pub(crate) const GAP_FIXED: usize = 6 * 8 + 2;
+/// One channel's entry in a gap record: channel, samples, first and last time.
+pub(crate) const GAP_CHANNEL: usize = 2 + 3 * 8;
+/// The largest gap record body: every channel with drops.
+pub const MAX_GAP_RECORD: usize = GAP_FIXED + MAX_CHANNELS * GAP_CHANNEL;
 
 /// What a recording is of: the device and backend, the frame format, the frame rate when known,
 /// and the size of one frame buffer.
@@ -509,6 +528,98 @@ pub(crate) fn decode_sample_head(
         return Err(RecordError::TooLarge("sample"));
     }
     Ok((channel, timestamp_ns, len))
+}
+
+/// What one gap record says about frames: how many were dropped, their bytes, and the first
+/// and last dropped frame's id and time (all zero when none was).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct GapFrames {
+    pub(crate) frames: u64,
+    pub(crate) bytes: u64,
+    pub(crate) first_id: u64,
+    pub(crate) last_id: u64,
+    pub(crate) first_ns: u64,
+    pub(crate) last_ns: u64,
+}
+
+/// One channel's drops in a gap record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct GapSamples {
+    pub(crate) samples: u64,
+    pub(crate) first_ns: u64,
+    pub(crate) last_ns: u64,
+}
+
+/// A gap record's bytes, into `out`: the frames, then each channel of `channels` (indexed by
+/// channel number) with a sample dropped. Allocates nothing when `out` has room for
+/// [`MAX_GAP_RECORD`].
+pub(crate) fn encode_gap(out: &mut Vec<u8>, frames: &GapFrames, channels: &[GapSamples]) {
+    out.clear();
+    for v in [
+        frames.frames,
+        frames.bytes,
+        frames.first_id,
+        frames.last_id,
+        frames.first_ns,
+        frames.last_ns,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let with = channels.iter().filter(|c| c.samples > 0).count() as u16;
+    out.extend_from_slice(&with.to_le_bytes());
+    for (id, c) in channels.iter().enumerate().filter(|(_, c)| c.samples > 0) {
+        out.extend_from_slice(&(id as u16).to_le_bytes());
+        out.extend_from_slice(&c.samples.to_le_bytes());
+        out.extend_from_slice(&c.first_ns.to_le_bytes());
+        out.extend_from_slice(&c.last_ns.to_le_bytes());
+    }
+}
+
+/// A gap record's frames, and calls `channel` with each channel's drops. Refuses a channel at
+/// or past `declared`, one given twice, and a channel entry with no sample.
+pub(crate) fn decode_gap(
+    buf: &[u8],
+    declared: usize,
+    mut channel: impl FnMut(ChannelId, GapSamples),
+) -> Result<GapFrames, RecordError> {
+    let mut p = Parser::new(buf);
+    let frames = GapFrames {
+        frames: p.u64()?,
+        bytes: p.u64()?,
+        first_id: p.u64()?,
+        last_id: p.u64()?,
+        first_ns: p.u64()?,
+        last_ns: p.u64()?,
+    };
+    let count = usize::from(p.u16()?);
+    if count > declared {
+        return Err(RecordError::Corrupt(
+            "gap names more channels than are declared",
+        ));
+    }
+    let mut previous: Option<u16> = None;
+    for _ in 0..count {
+        let id = p.u16()?;
+        if usize::from(id) >= declared {
+            return Err(RecordError::Corrupt("gap of a channel not declared"));
+        }
+        // The recorder writes them in channel order, so a channel given twice is out of order.
+        if previous.is_some_and(|prev| id <= prev) {
+            return Err(RecordError::Corrupt("gap channels out of order"));
+        }
+        previous = Some(id);
+        let samples = GapSamples {
+            samples: p.u64()?,
+            first_ns: p.u64()?,
+            last_ns: p.u64()?,
+        };
+        if samples.samples == 0 {
+            return Err(RecordError::Corrupt("gap channel with no sample dropped"));
+        }
+        channel(ChannelId(id), samples);
+    }
+    p.finish()?;
+    Ok(frames)
 }
 
 fn to_usize(v: u64) -> Result<usize, RecordError> {

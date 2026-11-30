@@ -5,6 +5,11 @@
 //!   format and the frame buffer size), then one record per frame: its identity, timestamp,
 //!   format, plane layout and [`styx_controls::FrameMetadata`], checksummed, then the frame's
 //!   bytes as the producer wrote them. See [`format`] for the byte layout.
+//! - [`QueuedRecorder`] writes the same records behind its caller: a bounded queue in bytes and
+//!   a writer thread, so a caller on a camera's thread never waits for the disk. What does not
+//!   fit is dropped (frames before samples), counted, and written as a gap record
+//!   ([`Item::Gap`] in replay); the writer syncs as it goes ([`SyncMode`]) so the kernel's dirty
+//!   pages never pile up into one long flush.
 //! - [`Replay`] reads a `styxrec` recording and hands out [`styx_frame::FrameLease`]s from its own
 //!   [`styx_frame::FramePool`], with the identities, timestamps, layouts and metadata as recorded.
 //!   It has the shape of a camera: a pool, and `next_frame` for the next frame. A frame the consumer has
@@ -41,6 +46,7 @@ mod mcap_export;
 mod mcap_import;
 mod mcap_write;
 mod parse;
+mod queued;
 mod recorder;
 mod replay;
 
@@ -51,7 +57,8 @@ pub use format::RecordingHeader;
 pub use mcap_export::{ExportLosses, ExportOptions, ExportStats, export_mcap};
 pub use mcap_import::{ImportLosses, ImportStats, ImportedFrame, McapReader, import_mcap};
 pub use mcap_write::McapCompression;
+pub use queued::{FileSink, QueueStats, Queued, QueuedRecorder, Sink, SyncMode, WriteBehind};
 pub use recorder::Recorder;
 pub use replay::{
-    Item, LOOKAHEAD_FRAMES, LOOKAHEAD_SAMPLE_BYTES, LOOKAHEAD_SAMPLES, REPLAY_BUFFERS, Replay,
+    Gap, Item, LOOKAHEAD_FRAMES, LOOKAHEAD_SAMPLE_BYTES, LOOKAHEAD_SAMPLES, REPLAY_BUFFERS, Replay,
 };

@@ -693,6 +693,7 @@ fn helios_data_topics_import_as_channels() {
                 got_imu.push((s.timestamp_ns, s.data.to_vec()));
             }
             styx_record::Item::Sample(_) => {}
+            other => panic!("a gap in a recording made with no drops: {other:?}"),
         }
     }
     assert_eq!(frames_seen, frames.len());

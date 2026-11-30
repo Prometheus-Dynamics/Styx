@@ -135,13 +135,13 @@ Ordered by the coordinator; parked rows are recorded, not worked.
 - [x] P9b `export_mcap` (lz4 by default; message indexes and summary), data channels as MCAP channels with encoding, schema and metadata; round trip through the `mcap` crate and `import_mcap` (tests/mcap_export.rs). Import keeps data topics as channels, moves `CLOCK_BOOTTIME` times by `/styx/clock`, counts what it drops in `ImportStats::losses`; zstd still refused.
 - [x] P9c The `styx-record` command: `info` (header, channels with clocks and counts, frames, clean / not finished / truncated), `export` and `import` printing the counts and losses (`ExportStats::losses` new; data sequences count as lost only when not the channel's count). Static aarch64 musl build checked under qemu, byte-identical output to x86_64 (tests/cli.rs).
 - [x] P9d `Replay::next_item` linear when its sample queue stays full (samples-only recordings, long gaps between frames): the queued byte count kept instead of summed per call, the queue a `VecDeque`, and the arena left with room for the queue again after a pack. A 57 MB recording of 210 000 samples: `styx-record info` 25.6 s -> 0.07 s (x86_64); tests/channels.rs `samples_only_replay_is_linear`.
-- [ ] RECORD-WRITEBACK (facts first, no design) What the recorder does when a write blocks: `Recorder` has no queue and no drop policy; `record` blocks its thread for as long as the kernel holds the write, and frames are dropped upstream (a producer's pool, or `ReaderStats::skipped` / `ConsumerFault` on the camera socket). Host SSD: longest `record` 26-27 ms, drops in 2 of 8 runs.
+- [x] RECORD-WRITEBACK (facts first; design approved by the coordinator 2026-11-30, built) What the recorder does when a write blocks: `Recorder` has no queue and no drop policy; `record` blocks its thread for as long as the kernel holds the write, and frames are dropped upstream (a producer's pool, or `ReaderStats::skipped` / `ConsumerFault` on the camera socket). Host SSD: longest `record` 26-27 ms, drops in 2 of 8 runs.
   - **Raze #2 `/data`** (proof 2 item B, 2026-11-23, with the user's OK; eMMC BJTD4R, ext4, `dirty_ratio` 20):
     - one 20 s run wrote 2.17 GB;
     - **280 of 2400 frames dropped (11.7%)**;
     - **the longest `record` blocked 2195 ms**, with 3 records over a frame interval;
     - Dirty reached 504 MB.
-  - The facts are complete. **Open:** what the recorder should do about it (no design yet; the user or coordinator decides whether one is wanted).
+  - Done: `QueuedRecorder` (format v3). A bounded queue in bytes and a writer thread: the calls never wait for the disk; frames drop before samples, the header, end and declarations never; each drop counted in `stats()` and as a gap record (`Item::Gap`, `Replay::recorder_dropped`); `SyncMode::Fdatasync` every 8 MiB keeps dirty pages down. Queue: 64 MiB in the library, `WriteBehind::for_this_machine()` = min(256 MiB, MemTotal / 8) for a recording program, logged. Proof on the host with a held sink (tests/queued.rs): exact drops while held, a 2.2 s stall at 120 fps with the longest call 0.09 ms and every drop named by a gap; real file to NVMe, 10 s: `Recorder` 33/1200 dropped, longest 98.3 ms, Dirty 1139 MiB; queued 0 dropped, longest 1.9 ms, Dirty 102 MiB (docs/guide/tools.md). Board check owed.
 
 ## Board checks owed (for when a board is back; one run)
 
@@ -162,6 +162,11 @@ Written and green off-board; each needs a board to close. Raze #2 unless named.
 - Q6: `styx-measure read --control` on the board fills `service_camera` (or its `note` says why).
 - Q7: mode 4 at its own 259.787 fps (`fps_milli = 259787`, and with no `fps_milli`) streams on the
   board, with the start's log line.
+- RECORD-WRITEBACK: on Raze #2 `/data`, `channel_cost stream /data/run.styxrec 20 imu-batch queued` (and `plain` beside it):
+  the stall with `fdatasync` every 8 MiB (the 2195 ms came from 504 MB of Dirty piling up;
+  measure the stall before anyone raises the queue), frames dropped against 280/2400, Dirty at
+  most, and the logged queue rule. Then the CM5's copy cost: the recorder thread's CPU per frame,
+  queued against plain (one 1 MB memcpy a frame).
 - H1: P3-2's and P3-4's dev column (an image with V4L2 nodes, or the user drops the column).
 - H2b: ZERO 3E rk-mpp encode run (after Lemnos states the VEPU540 encodings).
 - H3: K230D built-in camera (a K230D slot).

@@ -361,8 +361,12 @@ rec.finish()?;
 - Per sample: 42 ns at 24 B on the x86_64 host (55 ns at 48 B, 178 ns at 256 B). Wake the
   recorder thread once per batch and write it with `sample_batch`, not once per sample: a
   1 kHz channel beside 120 fps cost +0.60% of a core sent per sample, +0.09% in batches of 8.
-- The recorder blocks its thread when the disk holds a write (TODO RECORD-WRITEBACK). Frames
-  that pile up in front of it are dropped by whatever queues them, not by the recorder.
+- `Recorder` blocks its thread when the disk holds a write. On a camera's thread use
+  `QueuedRecorder::create(path, &header, WriteBehind::for_this_machine().0)` (log the rule
+  the second half gives): the same calls, which never wait for the disk; what does not fit
+  its queue is dropped, counted in `stats()` and written as a gap in the recording
+  (docs/guide/tools.md). Declare channels before the frames start: a declaration waits for
+  room.
 
 Reading it back:
 

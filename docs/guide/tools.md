@@ -49,10 +49,50 @@ hold frames, to check the producer's reserve rule from outside. A processed sock
     converts with `ClockPair::now()` and `monotonic_from_boottime` (or the free function of
     that name, which reads the pair each call).
   - Write records as they arrive. Replay sorts them.
+  - `Recorder` writes on the caller's thread: when the kernel holds a write, the caller waits
+    (Raze #2 `/data`, proof 2: one `record` blocked 2195 ms, 11.7% of frames dropped upstream).
+    A recorder on a camera's thread is the `QueuedRecorder`.
+- **`QueuedRecorder`** (format version 3): the same records, written behind the caller. It takes
+  a `WriteBehind` and a file (`create`) or any `Sink` (`with_sink`; a test's sink can stall).
+  - A bounded queue in bytes (`queue_bytes`, in `chunk_bytes` chunks, allocated once) and a
+    writer thread. `record`, `record_frame`, `sample` and `sample_batch` copy the record into
+    the queue and return `Queued::Taken`, or `Queued::Dropped` when it has no room; they never
+    wait for the disk and allocate nothing. A frame is copied out of its lease, so the camera's
+    buffer goes back at once (holding leases instead would need a pool buffer per frame of the
+    stall: 264 at 120 fps through 2.2 s).
+  - Size the queue to the data rate times the longest stall to ride through. The library's
+    default is 64 MiB; a recording program takes `WriteBehind::for_this_machine()`, the
+    smaller of 256 MiB and an eighth of `MemTotal` (a 2 GB CM5 gets 237 MiB), and logs the
+    rule it printed. Both are knobs.
+  - Frames drop first: they may fill the queue only to `sample_reserve_bytes` short of full
+    (an eighth by default), which samples may use. The header, the end marker, channel
+    declarations (with their clocks) and gap records never drop: a declaration waits for room.
+  - Each drop is counted in `stats()` and in the recording: one gap record (tag 4) before the
+    next record that fits, with the frames dropped (count, bytes, first and last id and time)
+    and each channel's samples dropped. The file stays whole: records go in complete or not at
+    all. `Replay` hands a gap out as `Item::Gap` before the frame after it, and sums them in
+    `recorder_dropped()` and `recorder_dropped_samples_of(channel)`; `styx-record info` prints
+    them.
+  - Write-behind: `SyncMode::Fdatasync { every_bytes }` (8 MiB by default) syncs on the writer
+    thread and drops the synced pages from the cache, so the kernel's dirty pages stay near
+    that size instead of piling up into one long flush. `SyncMode::None` leaves writeback to
+    the kernel.
+  - Host, 1280x800 GREY at 120 fps with a 1 kHz channel, 10 s to NVMe (load 101 to 150, nice
+    10; `channel_cost stream FILE 10 imu-batch plain|queued|queued-nosync`):
+
+    | recorder | frames dropped | longest call | `Dirty` at most (system) |
+    | --- | --- | --- | --- |
+    | `Recorder` | 33 of 1200 | 98.3 ms | 1139 MiB |
+    | queued, `fdatasync` every 8 MiB | 0 | 1.9 ms | 102 MiB (longest sync 82 ms) |
+    | queued, no sync | 0 | 0.9 ms | 1169 MiB |
+
+  - A disk held 2.2 s at 120 fps of 20 KB frames through a 4 MiB queue (tests/queued.rs): the
+    longest call 0.09 ms, 74 of 360 frames dropped, and the gaps name exactly those frames.
 - **`Replay`:** hands a recording out as `FrameLease`s from its own pool, with the recorded
   identities, timestamps and metadata. It has a camera's shape: a pool, and `next_frame`.
   - `next_item` hands out frames and samples (`Item::Frame`, `Item::Sample`) in timestamp
-    order, with one frame of lookahead. A sample at or before a frame's time comes before it.
+    order, with one frame of lookahead, and where the recorder dropped records (`Item::Gap`).
+    `Item` is `#[non_exhaustive]`. A sample at or before a frame's time comes before it.
   - A sample older than a frame already handed out is late: it comes out in file order,
     marked `late`, counted in `late_samples()`, never dropped.
   - The samples of a channel between frame n-1 and frame n are the ones that come out between
@@ -60,8 +100,8 @@ hold frames, to check the producer's reserve rule from outside. A processed sock
     documentation.
   - `channels()` / `channel_named` give the declarations. Those at the start of the file are
     read when it opens.
-  - Version 1 files (frames only) still read. A build that reads only version 1 refuses a
-    version 2 file as `UnsupportedVersion(2)`.
+  - Version 1 files (frames only) and version 2 files (no gap records) still read. A build
+    that reads an older version only refuses a newer file as `UnsupportedVersion(n)`.
   - Neither path allocates once warm (tests/steady_state.rs counts).
 - **`export_mcap(&mut replay, out, ExportOptions)`:** writes a `styxrec` recording as MCAP for
   MCAP tools, in the Styx MCAP layout (`ros2` profile, CDR). Chunks are lz4 by default

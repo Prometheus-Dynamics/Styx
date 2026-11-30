@@ -10,10 +10,21 @@
 //! recorder (as a camera drops). `<file>` may be `/dev/null`, to leave the disk out. Prints the recorder thread's CPU time per second of
 //! recording, the frames and samples written, the frames dropped, and how long `record` blocked:
 //! the longest call and the calls longer than a frame interval (a write the kernel held, as on a
-//! writeback stall).
+//! writeback stall). It also samples the kernel's dirty pages (`Dirty:` in `/proc/meminfo`) every
+//! 100 ms and prints the most it saw.
+//!
+//! A fifth word picks the recorder: `plain` (the default, [`Recorder`]: the recorder thread
+//! writes, and waits when the kernel holds a write), `queued` ([`QueuedRecorder`]: the recorder
+//! thread copies into a queue, a writer thread writes and `fdatasync`s every 8 MiB) or
+//! `queued-nosync` (the queue, with the kernel left to write back when it chooses). The queue is
+//! sized for the machine ([`WriteBehind::for_this_machine`]); the rule is printed at start.
+//! `queued` also prints the queue's drops, its high water, and the writer's longest write and
+//! sync.
 
 use std::fs::File;
 use std::io::BufWriter;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,7 +32,9 @@ use std::time::{Duration, Instant};
 use styx_controls::FrameMetadata;
 use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{BufferSize, FrameEntry, FrameLease, FramePool, packed_layouts};
-use styx_record::{ChannelSpec, Recorder, RecordingHeader};
+use styx_record::{
+    ChannelId, ChannelSpec, QueuedRecorder, Recorder, RecordingHeader, SyncMode, WriteBehind,
+};
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
@@ -93,13 +106,110 @@ enum Msg {
 const BATCH: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Which {
+    Plain,
+    Queued,
+    QueuedNoSync,
+}
+
+/// The recorder `stream` drives: the plain one, or the queue.
+enum Rec {
+    Plain(Recorder<BufWriter<File>>),
+    Queued(Box<QueuedRecorder>),
+}
+
+impl Rec {
+    fn declare(&mut self, spec: ChannelSpec) -> ChannelId {
+        match self {
+            Rec::Plain(r) => r.declare(spec).unwrap(),
+            Rec::Queued(r) => r.declare(spec).unwrap(),
+        }
+    }
+
+    fn record(&mut self, lease: &FrameLease<FrameMetadata>) {
+        match self {
+            Rec::Plain(r) => r.record(lease).unwrap(),
+            Rec::Queued(r) => {
+                let _ = r.record(lease).unwrap();
+            }
+        }
+    }
+
+    fn sample(&mut self, id: ChannelId, ts: u64, data: &[u8]) {
+        match self {
+            Rec::Plain(r) => r.sample(id, ts, data).unwrap(),
+            Rec::Queued(r) => {
+                let _ = r.sample(id, ts, data).unwrap();
+            }
+        }
+    }
+
+    fn sample_batch<'a>(
+        &mut self,
+        id: ChannelId,
+        batch: impl IntoIterator<Item = (u64, &'a [u8])>,
+    ) {
+        match self {
+            Rec::Plain(r) => {
+                r.sample_batch(id, batch).unwrap();
+            }
+            Rec::Queued(r) => {
+                r.sample_batch(id, batch).unwrap();
+            }
+        }
+    }
+
+    /// Frames and samples written (plain) or taken into the queue, and a line of the queue's
+    /// own counts.
+    fn finish(self) -> (u64, u64, String) {
+        match self {
+            Rec::Plain(r) => {
+                let counts = (r.frames(), r.samples());
+                r.finish().unwrap();
+                (counts.0, counts.1, String::new())
+            }
+            Rec::Queued(r) => {
+                let s = (*r).finish().unwrap();
+                (
+                    s.frames,
+                    s.samples,
+                    format!(
+                        "; queue: {} frames and {} samples dropped in {} gaps, high water {} MiB, \
+                         {} syncs, longest write {:.1} ms, longest sync {:.1} ms",
+                        s.frames_dropped,
+                        s.samples_dropped,
+                        s.gaps,
+                        s.queue_high_water_bytes >> 20,
+                        s.syncs,
+                        s.longest_write_ns as f64 / 1e6,
+                        s.longest_sync_ns as f64 / 1e6,
+                    ),
+                )
+            }
+        }
+    }
+}
+
+/// `Dirty:` from `/proc/meminfo`, in KiB.
+fn dirty_kib() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| {
+            m.lines()
+                .find(|l| l.starts_with("Dirty:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Imu {
     Off,
     Each,
     Batch,
 }
 
-fn stream(path: &str, seconds: u64, imu_mode: Imu) {
+fn stream(path: &str, seconds: u64, imu_mode: Imu, which: Which) {
     let layouts = packed_layouts(FourCc::GREY, WIDTH, HEIGHT, None, None).unwrap();
     let format = MediaFormat::with_defaults(FourCc::GREY, Resolution::new(WIDTH, HEIGHT).unwrap());
     let span = layouts.span().unwrap();
@@ -108,14 +218,41 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu) {
     let end = monotonic_ns() + seconds * 1_000_000_000;
 
     let path = path.to_owned();
+    let mut recorder = match which {
+        Which::Plain => {
+            let file = File::create(&path).unwrap();
+            Rec::Plain(
+                Recorder::new(
+                    BufWriter::with_capacity(1 << 20, file),
+                    &header(span as u64),
+                )
+                .unwrap(),
+            )
+        }
+        Which::Queued | Which::QueuedNoSync => {
+            let (mut how, rule) = WriteBehind::for_this_machine();
+            println!("{rule}");
+            if which == Which::QueuedNoSync {
+                how.sync = SyncMode::None;
+            }
+            Rec::Queued(Box::new(
+                QueuedRecorder::create(&path, &header(span as u64), how).unwrap(),
+            ))
+        }
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let dirty_max = Arc::new(AtomicU64::new(0));
+    let dirty = {
+        let (stop, dirty_max) = (Arc::clone(&stop), Arc::clone(&dirty_max));
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                dirty_max.fetch_max(dirty_kib(), Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(100));
+            }
+        })
+    };
     let recorder = thread::spawn(move || {
-        let file = File::create(&path).unwrap();
-        let mut recorder = Recorder::new(
-            BufWriter::with_capacity(1 << 20, file),
-            &header(span as u64),
-        )
-        .unwrap();
-        let id = recorder.declare(imu()).unwrap();
+        let id = recorder.declare(imu());
         let cpu = thread_cpu_ns();
         let wall = monotonic_ns();
         let frame_ns = 1_000_000_000 / FPS;
@@ -124,26 +261,25 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu) {
             match msg {
                 Msg::Frame(lease) => {
                     let start = monotonic_ns();
-                    recorder.record(&lease).unwrap();
+                    recorder.record(&lease);
                     let took = monotonic_ns() - start;
                     longest = longest.max(took);
                     over += u64::from(took > frame_ns);
                 }
-                Msg::Sample(ts, data) => recorder.sample(id, ts, &data).unwrap(),
+                Msg::Sample(ts, data) => recorder.sample(id, ts, &data),
                 Msg::Batch(first, data) => {
                     let batch = data
                         .iter()
                         .enumerate()
                         .map(|(i, d)| (first + i as u64 * 1_000_000, &d[..]));
-                    recorder.sample_batch(id, batch).unwrap();
+                    recorder.sample_batch(id, batch);
                 }
             }
         }
         let cpu = thread_cpu_ns() - cpu;
         let wall = monotonic_ns() - wall;
-        let (frames, samples) = (recorder.frames(), recorder.samples());
-        recorder.finish().unwrap();
-        (cpu, wall, frames, samples, longest, over)
+        let (frames, samples, queue) = recorder.finish();
+        (cpu, wall, frames, samples, longest, over, queue)
     });
 
     let imu_thread = (imu_mode != Imu::Off).then(|| {
@@ -203,11 +339,13 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu) {
     if let Some(t) = imu_thread {
         t.join().unwrap();
     }
-    let (cpu, wall, frames, samples, longest, over) = recorder.join().unwrap();
+    let (cpu, wall, frames, samples, longest, over, queue) = recorder.join().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    dirty.join().unwrap();
     println!(
         "stream {WIDTH}x{HEIGHT} GREY {FPS} fps, {seconds} s, imu {}: recorder cpu {:.2}% of a core \
          ({:.1} ms/s), frames {frames}/{} written, {dropped} dropped, samples {samples}, \
-         longest record {:.1} ms, {over} records over a frame interval",
+         longest record {:.1} ms, {over} records over a frame interval, dirty at most {} MiB{queue}",
         match imu_mode {
             Imu::Off => "off",
             Imu::Each => "1 kHz x 24 B, each sample sent",
@@ -217,6 +355,7 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu) {
         cpu as f64 / (wall as f64 / 1e9) / 1e6,
         sent + dropped,
         longest as f64 / 1e6,
+        dirty_max.load(Ordering::Relaxed) >> 10,
     );
 }
 
@@ -235,10 +374,15 @@ fn main() {
                 Some("imu-batch") => Imu::Batch,
                 _ => Imu::Off,
             },
+            match args.get(5).map(String::as_str) {
+                Some("queued") => Which::Queued,
+                Some("queued-nosync") => Which::QueuedNoSync,
+                _ => Which::Plain,
+            },
         ),
         _ => {
             eprintln!(
-                "usage: channel_cost samples <file> [count] | stream <file> <seconds> [imu | imu-batch]"
+                "usage: channel_cost samples <file> [count] | stream <file> <seconds> [off | imu | imu-batch] [plain | queued | queued-nosync]"
             )
         }
     }

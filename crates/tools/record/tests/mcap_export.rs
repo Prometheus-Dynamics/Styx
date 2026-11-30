@@ -213,6 +213,7 @@ fn import_of_the_export_gives_the_recording_back() {
                     assert!(!s.late);
                     samples_back.push((s.channel.get(), s.timestamp_ns, s.data.to_vec()));
                 }
+                other => panic!("a gap in a recording made with no drops: {other:?}"),
             }
         }
         assert_eq!(i, frames.len());

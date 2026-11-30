@@ -14,6 +14,8 @@ mod fuzz;
 mod mcap_export;
 #[path = "mcap_import.rs"]
 mod mcap_import;
+#[path = "queued.rs"]
+mod queued;
 #[path = "record_replay.rs"]
 mod record_replay;
 #[path = "refusals.rs"]
