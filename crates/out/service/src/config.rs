@@ -206,7 +206,8 @@ pub struct CameraConfig {
     pub aaa_stats_rows: Option<u32>,
     /// A recording (`.styxrec`) served as this camera instead of a device: its frames, paced to
     /// their recorded spacing and stamped on the readers' `CLOCK_MONOTONIC` from when it opens,
-    /// with ids from 0. Controls are refused. The end of the recording stops the camera (a manual
+    /// with ids from 0. A folder is a folder of PNG images (the `replay-png` feature), one frame
+    /// each in file-name order at `fps_milli` (30 a second without it). Controls are refused. The end of the recording stops the camera (a manual
     /// `start` plays it again), or with `replay_repeat` it plays again at once, its ids and times
     /// carrying on. A file that cannot be read is a failure like any camera's: retried with the
     /// backoff. Needs the `replay` feature; without it the config is refused.

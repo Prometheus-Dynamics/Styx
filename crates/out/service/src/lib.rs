@@ -27,7 +27,8 @@
 //! frames are paced to their recorded spacing and stamped on `CLOCK_MONOTONIC` from when it opens,
 //! published like any camera's; controls are refused. Its end stops the camera, or with
 //! `replay_repeat` it plays again at once. The decoding is the recording's own: frames come from
-//! its pool as it read them, and no image type crosses the socket.
+//! its pool as it read them, and no image type crosses the socket. With `replay-png` a folder of
+//! PNG images is served the same way, each decoded at the source into a frame buffer.
 //!
 //! # Shutdown and a sensor left started
 //!

@@ -44,6 +44,9 @@ styx-record = { path = "../../tools/record", default-features = false, optional 
 # `[camera.<id>] replay = "<file.styxrec>"`: a recording served as a camera, paced to its own
 # timestamps. Without it such a config is refused by name.
 replay = ["dep:styx-record"]
+# `replay` naming a folder: its PNG images served as frames, decoded at the source into the frame
+# buffers by styx-record's `png` feature (the `png` crate). Without it a folder is refused.
+replay-png = ["replay", "styx-record/png"]
 
 [dev-dependencies]
 # The simulated camera (SimRig): the stall and silence reports on a camera the service serves.
@@ -58,6 +61,8 @@ lemnos-contract-camera-isp = { workspace = true }
 tempfile = { workspace = true }
 # A recording to serve (`replay`): written by the recorder.
 styx-record = { path = "../../tools/record", default-features = false }
+# The PNG images a replayed folder holds (the encoder, test only; the same pinned crate).
+png = { version = "=0.18.1", default-features = false }
 
 [lints]
 workspace = true

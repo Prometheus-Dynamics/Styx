@@ -10,6 +10,10 @@
 //! and its ids carrying on. Without it the end of the recording ends the capture
 //! ([`ReplayCapture::finished`]), which the worker takes as a stop.
 //!
+//! A folder (with the `replay-png` feature) is a folder of PNG images (`styx_record::PngFolder`),
+//! one frame each in file-name order at the camera's `fps_milli` (30 a second without it), decoded
+//! at the source straight into the frame buffers. Without the feature a folder is refused by name.
+//!
 //! Frames come out of the replay's own pool, memfd buffers the camera's socket shares with its
 //! readers, and a frame whose buffer is not free when it is read
 //! (readers and the ring hold every buffer) is skipped, as a camera's would be.
@@ -21,7 +25,7 @@ use std::time::Duration;
 
 use styx_controls::{FrameMetadata, Update};
 use styx_frame::{BufferMemory, FdMemory, FrameLease};
-use styx_record::Replay;
+use styx_record::{RecordError, Replay};
 use styx_select::{Capture, CaptureError, Status};
 
 /// The read buffer for a recording, as `Replay::open` makes it.
@@ -29,11 +33,76 @@ const READ_BUFFER: usize = 1 << 20;
 /// The spacing a repeat takes after a recording of one frame: 30 frames a second.
 const ONE_FRAME_SPACING_NS: u64 = 33_333_333;
 
-/// A recording read as a camera.
+/// What a replay reads its frames from.
+enum Frames {
+    /// A `styxrec` recording. Both variants are boxed (made once, at the open): their states differ
+    /// in size by hundreds of bytes.
+    Recording(Box<Replay<BufReader<File>>>),
+    /// A folder of PNG images.
+    #[cfg(feature = "replay-png")]
+    Png(Box<styx_record::PngFolder>),
+}
+
+impl Frames {
+    /// Opens `path`: a folder of PNG images at `fps_milli`, or a recording.
+    fn open(path: &Path, fps_milli: u32) -> Result<Self, String> {
+        if path.is_dir() {
+            #[cfg(feature = "replay-png")]
+            return styx_record::PngFolder::with_memory(path, fps_milli, memfd)
+                .map(|folder| Frames::Png(Box::new(folder)))
+                .map_err(|e| describe(path, &e));
+            #[cfg(not(feature = "replay-png"))]
+            {
+                let _ = fps_milli;
+                return Err(describe(
+                    path,
+                    &"a folder of images needs a styx-service built with `replay-png`",
+                ));
+            }
+        }
+        let file = File::open(path).map_err(|e| describe(path, &e))?;
+        Replay::with_memory(BufReader::with_capacity(READ_BUFFER, file), memfd)
+            .map(|replay| Frames::Recording(Box::new(replay)))
+            .map_err(|e| describe(path, &e))
+    }
+
+    fn next_frame(&mut self) -> Result<Option<FrameLease<FrameMetadata>>, RecordError> {
+        match self {
+            Frames::Recording(replay) => replay.next_frame(),
+            #[cfg(feature = "replay-png")]
+            Frames::Png(folder) => folder.next_frame(),
+        }
+    }
+
+    /// Reads from the start again, from the same pool.
+    fn restart(&mut self, path: &Path) -> Result<(), RecordError> {
+        match self {
+            Frames::Recording(replay) => {
+                let file = File::open(path)?;
+                replay.restart(BufReader::with_capacity(READ_BUFFER, file))
+            }
+            #[cfg(feature = "replay-png")]
+            Frames::Png(folder) => {
+                folder.restart();
+                Ok(())
+            }
+        }
+    }
+
+    fn restamp_from(&mut self, id: u64, ns: u64) {
+        match self {
+            Frames::Recording(replay) => replay.restamp_from(id, ns),
+            #[cfg(feature = "replay-png")]
+            Frames::Png(folder) => folder.restamp_from(id, ns),
+        }
+    }
+}
+
+/// A recording, or a folder of images, read as a camera.
 pub(crate) struct ReplayCapture {
     path: PathBuf,
     repeat: bool,
-    replay: Replay<BufReader<File>>,
+    replay: Frames,
     /// The next frame, read and restamped, waiting for its time.
     pending: Option<FrameLease<FrameMetadata>>,
     /// The last frame read: its id and time, as restamped.
@@ -46,11 +115,10 @@ pub(crate) struct ReplayCapture {
 }
 
 impl ReplayCapture {
-    /// Opens the recording at `path`; its first frame is due now.
-    pub(crate) fn open(path: &Path, repeat: bool) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| describe(path, &e))?;
-        let mut replay = Replay::with_memory(BufReader::with_capacity(READ_BUFFER, file), memfd)
-            .map_err(|e| describe(path, &e))?;
+    /// Opens the recording or folder at `path` (a folder's images at `fps_milli`); its first
+    /// frame is due now.
+    pub(crate) fn open(path: &Path, repeat: bool, fps_milli: u32) -> Result<Self, String> {
+        let mut replay = Frames::open(path, fps_milli)?;
         replay.restamp_from(0, styx_socket::clock_ns());
         Ok(Self {
             path: path.to_path_buf(),
@@ -93,10 +161,8 @@ impl ReplayCapture {
                     let Some((id, ns)) = self.last else {
                         return Ok(None);
                     };
-                    let file = File::open(&self.path)
-                        .map_err(|e| CaptureError::Failed(describe(&self.path, &e)))?;
                     self.replay
-                        .restart(BufReader::with_capacity(READ_BUFFER, file))
+                        .restart(&self.path)
                         .map_err(|e| CaptureError::Failed(describe(&self.path, &e)))?;
                     self.replay
                         .restamp_from(id.saturating_add(1), ns.saturating_add(self.spacing_ns));

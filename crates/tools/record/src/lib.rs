@@ -46,6 +46,8 @@ mod mcap_export;
 mod mcap_import;
 mod mcap_write;
 mod parse;
+#[cfg(feature = "png")]
+mod png_folder;
 mod queued;
 mod recorder;
 mod replay;
@@ -57,6 +59,8 @@ pub use format::RecordingHeader;
 pub use mcap_export::{ExportLosses, ExportOptions, ExportStats, export_mcap};
 pub use mcap_import::{ImportLosses, ImportStats, ImportedFrame, McapReader, import_mcap};
 pub use mcap_write::McapCompression;
+#[cfg(feature = "png")]
+pub use png_folder::PngFolder;
 pub use queued::{FileSink, QueueStats, Queued, QueuedRecorder, Sink, SyncMode, WriteBehind};
 pub use recorder::Recorder;
 pub use replay::{

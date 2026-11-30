@@ -337,3 +337,58 @@ fn a_recording_that_cannot_be_read_backs_off_and_names_the_file() {
     assert!(seen(&log).is_empty());
     service.shutdown();
 }
+
+/// Writes `count` grey PNG images of `WIDTH` x `HEIGHT`, image `i` filled with byte `i + 1`.
+#[cfg(feature = "replay-png")]
+fn write_folder(folder: &Path, count: u8) {
+    for i in 0..count {
+        let file = std::io::BufWriter::new(
+            std::fs::File::create(folder.join(format!("{i:03}.png"))).expect("create"),
+        );
+        let mut encoder = png::Encoder::new(file, WIDTH, HEIGHT);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("header");
+        writer
+            .write_image_data(&vec![i + 1; (WIDTH * HEIGHT) as usize])
+            .expect("data");
+        writer.finish().expect("finish");
+    }
+}
+
+#[cfg(feature = "replay-png")]
+#[test]
+fn a_folder_of_png_images_is_served_at_the_cameras_rate_and_repeats() {
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let folder = dir.path().join("images");
+    std::fs::create_dir(&folder).expect("the folder");
+    write_folder(&folder, FRAMES as u8);
+    let log: Log = Arc::default();
+    let service = start(
+        dir.path(),
+        &format!(
+            "replay = \"{}\"\nreplay_repeat = true\nfps_milli = 50000\n",
+            folder.display()
+        ),
+        &log,
+    );
+    let control = service.control_socket().to_path_buf();
+    // Two plays and more: the images in name order, 20 ms apart, the ids running on.
+    wait_until("two plays", || seen(&log).len() as u64 > 2 * FRAMES);
+    let frames = seen(&log);
+    let ns0 = frames[0].ns;
+    for (k, frame) in frames.iter().enumerate() {
+        assert_eq!(frame.id, k as u64);
+        assert_eq!(frame.ns, ns0 + k as u64 * SPACING_NS, "50 fps");
+        assert_eq!(frame.first_byte, (k as u64 % FRAMES) as u8 + 1, "image {k}");
+        assert!(
+            frame.at_ns >= frame.ns,
+            "frame {} came before its time",
+            frame.id
+        );
+    }
+    let line = status(&control);
+    assert_eq!(field(&line, "owner"), Some("replay"), "{line}");
+    assert_eq!(field(&line, "state"), Some("streaming"), "{line}");
+    service.shutdown();
+}

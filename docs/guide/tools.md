@@ -166,6 +166,11 @@ replay_repeat = true   # play on at the end; without it the end stops the camera
   ids and times on, one recorded interval after the last frame.
 - Controls are refused. A file that cannot be read backs off like a failing camera, naming it.
 - Without the feature, a config with `replay` is refused by name.
+- With `replay-png` as well, `replay` may name a folder of PNG images: one frame each, in file-name
+  order, at the camera's `fps_milli` (30 a second without it). `styx_record::PngFolder` (feature
+  `png` of styx-record) decodes them straight into the frame buffers: grey images as `GREY`,
+  colour ones (RGB, RGBA, palette) as `RGB3`, 8 bits a sample. The first image fixes the size; a
+  later one of another size, or a colour image in a grey folder, fails naming the file.
 
 ### The `styx-record` command
 

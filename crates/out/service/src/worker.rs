@@ -490,7 +490,8 @@ fn open_replay(
     run: impl FnOnce(&mut dyn Capture) -> Ended,
 ) -> Result<Ended, String> {
     let repeat = slot.settings.replay_repeat.unwrap_or(false);
-    let mut capture = crate::replay::ReplayCapture::open(path, repeat)?;
+    let fps_milli = slot.settings.fps_milli.unwrap_or(30_000);
+    let mut capture = crate::replay::ReplayCapture::open(path, repeat, fps_milli)?;
     let ended = run(&mut capture);
     Ok(if capture.finished() {
         Ended::Stopped

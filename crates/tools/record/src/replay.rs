@@ -156,7 +156,7 @@ pub struct Replay<R: Read> {
 
 /// How the frames read from here on are stamped (see [`Replay::restamp_from`]).
 #[derive(Debug, Clone, Copy, Default)]
-enum Restamp {
+pub(crate) enum Restamp {
     /// As recorded.
     #[default]
     Recorded,
@@ -168,7 +168,7 @@ enum Restamp {
 
 impl Restamp {
     /// Restamps a frame read as `entry` and `meta`, fixing the offsets on the first one.
-    fn apply(&mut self, entry: &mut FrameEntry, meta: &mut FrameMetadata) {
+    pub(crate) fn apply(&mut self, entry: &mut FrameEntry, meta: &mut FrameMetadata) {
         let (id, ns) = match *self {
             Restamp::Recorded => return,
             Restamp::From { id, ns } => {

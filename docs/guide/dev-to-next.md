@@ -107,7 +107,7 @@ marked **unchanged**, **renamed** (old → new), **removed** (with what replaces
 
 ### Daedalus
 
-- `next` builds against Daedalus rev `8e625d6b457bb2b8fe3f5a87d1c28055bcddea08`, from Daedalus's
+- `next` builds against Daedalus rev `4a49204acd4c797543169222a1042626a27346d2`, from Daedalus's
   `next` branch. The package is `daedalus`, not `daedalus-rs`, and has no `daedalus-data`.
 - **HeliOS must build against exactly that source.** This is Cargo's rule, not the ABI's:
   - `styx-daedalus` is linked into the consumer's own process.
@@ -149,7 +149,7 @@ marked **unchanged**, **renamed** (old → new), **removed** (with what replaces
 | `codec-turbojpeg` | `styx-decode/turbojpeg` (on by default) |
 | `replay-mcap`, `replay-softisp` | `styx-record` (MCAP import and export are always in) and `styx-soft` |
 | `replay-mcap-lz4` | `styx-record/mcap-lz4` (on by default): lz4 chunks on import and export |
-| `replay-png` | not carried (see below) |
+| `replay-png` | `styx-record/png` (`PngFolder`); in the service, `styx-service/replay-png` |
 | `async`, `tracing` | not carried: the APIs block (`poll`, `wait`), and Styx logs nothing through `tracing` |
 
 ### Controls by name
@@ -260,11 +260,14 @@ yet).
     HeliOS's recorder writes by default.
     - This is the `mcap-lz4` feature of `styx-record`, on by default: a pure-Rust decoder, read
       side only.
-    - It costs 27 KB in a stripped x86_64 release binary that imports. The camera service does
-      not link `styx-record`, so it costs the service nothing.
+    - It costs 27 KB in a stripped x86_64 release binary that imports. The camera service links
+      `styx-record` only with its `replay` feature, and without `mcap-lz4`.
     - A decompressed chunk must have the size it states, and its CRC when it gives one.
     - zstd chunks are still refused by name.
-  - **PNG** (gap): PNG replay is not carried.
+  - **PNG** (exists on next, feature `png` of `styx-record`): `PngFolder::open(folder,
+    fps_milli)` plays a folder's `.png` images in name order, decoded by the `png` crate alone
+    into the frame buffers: grey images as `GREY`, colour as `RGB3` (dev gave RGB24 always). The
+    service serves a folder named by `replay` with its `replay-png` feature.
 - **Preview** (exists on next, renamed):
   - `styx_preview::Preview` takes a share of each frame, encodes a small JPEG on its own thread,
     and publishes the JPEGs as a ring. It does this without a copy and without waiting.
