@@ -151,3 +151,17 @@ fn with_a_frame_offset_the_achieved_rate_is_the_contracts_period_for_the_shortes
         );
     }
 }
+
+#[test]
+fn a_rate_past_240_fps_is_bounded_by_the_mode_alone() {
+    // A sensor mode runs at 259.787 fps (3A proof 2, Q7): 1000 lines of 3.849307 us here.
+    // A generic 240 fps cap refused it before the mode was asked.
+    let m = mode(1_000, 3_849_307);
+    let shortest = fps_milli_of(3_849_307, 0, 1_000).unwrap();
+    assert!(shortest > 259_000, "{shortest}");
+    let controls = NativeControls::new(&m, initial(259_787)).expect("the mode's own rate");
+    let rate = controls.initial_rate();
+    assert!(!rate.clamped, "{rate:?}");
+    assert_eq!(rate.lines, 1_000, "{rate:?}");
+    assert!(rate.achieved_milli.abs_diff(259_787) < 100, "{rate:?}");
+}

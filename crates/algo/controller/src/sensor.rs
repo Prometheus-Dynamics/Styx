@@ -24,7 +24,13 @@ impl SensorUpdates {
         let frame = request.frame;
         let exposure_us = round_to_u32(request.exposure.as_secs_f64() * 1e6);
         let gain_milli = round_to_u32(request.analogue_gain * 1000.0);
-        let rate_milli = round_to_u32(1000.0 / request.frame_duration.as_secs_f64());
+        // A frame of no duration has no rate: 0, which the range refuses (1000/0 would saturate
+        // to `u32::MAX`, inside a frame rate's range, which has no generic top).
+        let rate_milli = if request.frame_duration.is_zero() {
+            0
+        } else {
+            round_to_u32(1000.0 / request.frame_duration.as_secs_f64())
+        };
         Ok(Self {
             exposure: update(Control::Exposure, exposure_us, frame)?,
             gain: update(Control::Gain, gain_milli, frame)?,

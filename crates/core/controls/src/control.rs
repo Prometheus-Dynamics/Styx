@@ -128,12 +128,16 @@ impl Control {
                 default: ControlValue::Auto,
                 auto: true,
             },
+            // No generic bound past a rate at all: a camera's mode bounds its rate, and a request
+            // above the mode's ceiling is answered at the ceiling and said (`rate_clamped=`). A
+            // cap here (it was 240 fps) refused a sensor's 259.787 fps mode before its mode
+            // was asked (3A proof 2, Q7), and would refuse the next faster sensor the same way.
             Control::FrameRate => Spec {
                 control: self,
                 unit: "mHz",
                 range: Range::Manual {
-                    min: 1_000,
-                    max: 240_000,
+                    min: 1,
+                    max: u32::MAX,
                 },
                 default: ControlValue::Manual(30_000),
                 auto: false,

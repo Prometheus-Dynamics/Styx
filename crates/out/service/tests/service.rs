@@ -343,6 +343,38 @@ fn a_rate_above_the_mode_ceiling_is_answered_with_the_ceiling_and_the_status_say
 }
 
 #[test]
+fn a_native_camera_with_no_rate_asked_runs_its_mode_at_the_modes_own_rate() {
+    let dir = test_dir();
+    let lemnos_socket = dir.path().join("lemnos.sock");
+    let _lemnos = daemon(&lemnos_socket, &two_cameras());
+    let recorder = Arc::new(Recorder::default());
+    // No `fps_milli` (3A proof 2, Q7: the service refused a missing one): the chosen mode runs at
+    // its own rate, its shortest frame, and the status says no rate was asked.
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\
+         [camera.\"lemnos:cam0-sensor\"]\nwidth = 320\nheight = 40\nexposure_us = 5000\n\
+         [camera.\"lemnos:cam1-sensor\"]\nfps_milli = 60000\n",
+        dir.path().display(),
+        lemnos_socket.display()
+    );
+    let service = start_service(&text, recorder, &lemnos_socket);
+    let control = service.control_socket().to_path_buf();
+    let cam = "lemnos:cam0-sensor";
+    wait_until("camera 0 streaming", Duration::from_secs(20), || {
+        state_of(&control, cam) == "streaming" && frames_of(&control, cam) > 30
+    });
+    let line = line_of(&control, cam).expect("listed");
+    assert_eq!(field(&line, "mode_reason"), Some("exact"), "{line}");
+    let why = field(&line, "mode_text").expect("the mode's reason");
+    assert!(why.contains("no_rate_asked"), "{line}");
+    let achieved: u32 = field(&line, "achieved")
+        .and_then(|v| v.parse().ok())
+        .expect("the achieved rate");
+    assert!(achieved > 0, "achieved {achieved}: {line}");
+    service.shutdown();
+}
+
+#[test]
 fn an_exposure_the_frame_cannot_hold_streams_clamped_with_the_reason_and_no_backoff() {
     let dir = test_dir();
     let lemnos_socket = dir.path().join("lemnos.sock");

@@ -1026,7 +1026,12 @@ impl<'a, C: Clock> Session<'a, C> {
         let index = selection.mode;
         let mode = modes[usize::from(index)];
         let code = selection.format;
-        let initial = self.settings.ok_or(Fault::Config(Error::NoControls))?;
+        let mut initial = self.settings.ok_or(Fault::Config(Error::NoControls))?;
+        // No rate asked (0): the chosen mode's own, the rate its selection gives (its shortest
+        // frame). The controls refuse a rate of 0.
+        if initial.frame_rate_milli == 0 {
+            initial.frame_rate_milli = selection.achieved_fps_milli;
+        }
         let controls =
             NativeControls::new(&mode, initial).map_err(|e| Fault::Config(Error::Controls(e)))?;
 

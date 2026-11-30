@@ -51,7 +51,7 @@
 //! format = "pRAA"        # native: optional; the frame format the mode must have (pRAA is 10-bit
 //!                        # RGGB packed, RGGB is 8-bit). Asking for a format no mode has is an error.
 //! bit_depth = 10         # native: optional; the bit depth the mode must have
-//! fps_milli = 60000      # thousandths of a frame per second (native: required)
+//! fps_milli = 60000      # thousandths of a frame per second (native: absent is the mode's own rate)
 //! exposure_us = 10000    # native: the sensor's initial exposure (clamped to what the frame allows)
 //! gain_milli = 1000      # native: the sensor's initial analogue gain (1000 is 1.0x)
 //! # force = "native"

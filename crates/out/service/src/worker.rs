@@ -371,13 +371,10 @@ fn open<R>(
                 .ok_or_else(|| format!("native camera {} is not on the daemon", selection.key))?;
             slot.set_health(native_health(camera.health(), camera.reason()));
             // The rate is the request as given. A rate above the chosen mode's ceiling is answered
-            // with the ceiling, and the status says so (the mode choice). The config must give one.
-            let fps = settings.fps_milli.ok_or_else(|| {
-                format!(
-                    "native camera {} needs fps_milli in the config",
-                    selection.id
-                )
-            })?;
+            // with the ceiling, and the status says so (the mode choice). With no `fps_milli` the
+            // request asks for no rate (0): the chosen mode runs at its own, its shortest frame.
+            // Each start logs the mode and rate chosen.
+            let fps = settings.fps_milli.unwrap_or(0);
             let format = settings
                 .format
                 .as_deref()
@@ -675,6 +672,15 @@ fn pump_frames(
         // The exposure in force, as the native session reports it when it changes.
         if let Some(reports) = reports {
             for mode in reports.modes.try_iter() {
+                eprintln!(
+                    "styx-service: camera {}: mode {} at {}.{:03} fps ({}): {}",
+                    slot.id,
+                    mode.mode,
+                    mode.achieved_fps_milli / 1000,
+                    mode.achieved_fps_milli % 1000,
+                    mode.reason.name(),
+                    mode.text
+                );
                 slot.set_mode(mode);
             }
             for exposure in reports.exposures.try_iter() {
