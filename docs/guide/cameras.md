@@ -26,6 +26,9 @@ reason:
    both.
 4. Otherwise: native if native lists it, else libcamera, else V4L2.
 
+A camera table with `replay` (styx-service's `replay` feature) is not chosen at all: it serves a
+recording (see tools.md, "A recording served as a camera").
+
 `styx_select::Capture` is the one frame, control and status surface for whichever backend owns
 the camera. The camera service and the C API open cameras only through it.
 

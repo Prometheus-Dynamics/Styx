@@ -4514,6 +4514,7 @@ dependencies = [
  "styx-native-controls",
  "styx-native-run",
  "styx-pisp",
+ "styx-record",
  "styx-select",
  "styx-settings",
  "styx-sim",

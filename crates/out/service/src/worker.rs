@@ -186,9 +186,14 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
             Drained::Gone => return,
         }
 
-        // Not listed by any scan: nothing to open, so nothing has failed. The scan lists the camera
-        // when it comes back, and this worker picks it up here. Commands are still read.
-        let Some(selection) = slot.selected() else {
+        // A recording served as the camera (`replay`) is opened as it is: no scan lists it.
+        // Otherwise, not listed by any scan: nothing to open, so nothing has failed. The scan lists
+        // the camera when it comes back, and this worker picks it up here. Commands are still read.
+        let source = match &slot.settings.replay {
+            Some(path) => Some(Source::Replay(path)),
+            None => slot.selected().map(Source::Camera),
+        };
+        let Some(source) = source else {
             slot.set_state(State::Absent);
             match commands.recv_timeout(IDLE_WAIT) {
                 Ok(Command::Stop) => {
@@ -218,7 +223,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
             commands,
             shared,
             outlet.as_mut(),
-            &selection,
+            &source,
             &mut publisher,
         );
         match ended {
@@ -313,18 +318,29 @@ fn drain(commands: &Receiver<Command>, slot: &Slot, publisher: &mut Publisher) -
     }
 }
 
+/// What a worker opens: the camera a scan selected, or a recording (`replay`).
+enum Source<'a> {
+    Camera(Selected),
+    Replay(&'a std::path::Path),
+}
+
 /// One attempt: open the camera, pump it until it ends.
 fn attempt(
     slot: &Slot,
     commands: &Receiver<Command>,
     shared: &Shared,
     outlet: &mut dyn Outlet,
-    selection: &Selected,
+    source: &Source<'_>,
     publisher: &mut Publisher,
 ) -> Ended {
-    let opened = open(selection, slot, shared, |capture, reports| {
-        pump(capture, slot, commands, shared, outlet, reports, publisher)
-    });
+    let opened = match source {
+        Source::Camera(selection) => open(selection, slot, shared, |capture, reports| {
+            pump(capture, slot, commands, shared, outlet, reports, publisher)
+        }),
+        Source::Replay(path) => open_replay(path, slot, |capture| {
+            pump(capture, slot, commands, shared, outlet, None, publisher)
+        }),
+    };
     match opened {
         Ok(ended) => ended,
         Err(text) => Ended::Fault {
@@ -463,6 +479,37 @@ fn open<R>(
             Ok(run(&mut capture, None))
         }
     }
+}
+
+/// Opens the recording at `path` as the camera and runs `run` on it. The end of a recording that
+/// does not repeat is a stop: the camera is done, not failed, and a manual `start` plays it again.
+#[cfg(feature = "replay")]
+fn open_replay(
+    path: &std::path::Path,
+    slot: &Slot,
+    run: impl FnOnce(&mut dyn Capture) -> Ended,
+) -> Result<Ended, String> {
+    let repeat = slot.settings.replay_repeat.unwrap_or(false);
+    let mut capture = crate::replay::ReplayCapture::open(path, repeat)?;
+    let ended = run(&mut capture);
+    Ok(if capture.finished() {
+        Ended::Stopped
+    } else {
+        ended
+    })
+}
+
+/// Without the `replay` feature a recording is not served: the config check refuses it first.
+#[cfg(not(feature = "replay"))]
+fn open_replay(
+    path: &std::path::Path,
+    _slot: &Slot,
+    _run: impl FnOnce(&mut dyn Capture) -> Ended,
+) -> Result<Ended, String> {
+    Err(format!(
+        "replay {}: this styx-service is built without its `replay` feature",
+        path.display()
+    ))
 }
 
 /// The health a native camera reports, as the service shows it.

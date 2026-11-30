@@ -243,7 +243,10 @@ yet).
     "Recording sensor data" below.
   - **Pacing** (consumer's job): sleep to the timestamps, or run as fast as possible.
   - **Into a graph** (exists on next): `StyxFrame::from_lease`.
-  - **Into the service as a camera** (gap): no replay source exists.
+  - **Into the service as a camera** (exists on next, feature `replay`): `[camera.<id>]
+    replay = "<file.styxrec>"` serves the recording as camera `<id>` (`owner=replay`), paced to
+    its spacing and stamped on `CLOCK_MONOTONIC` from the open; `replay_repeat = true` plays it
+    on. Readers attach to its socket as to any camera's.
   - **MCAP** (exists on next): `import_mcap` converts an MCAP file into `styxrec`, frames and
     data topics (`/helios/imu` etc. become channels, BOOTTIME times moved by `/styx/clock`).
     Losses are counted in `ImportStats::losses`: attachments, other metadata records, data

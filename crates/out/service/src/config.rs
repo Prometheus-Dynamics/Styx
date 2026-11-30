@@ -204,6 +204,17 @@ pub struct CameraConfig {
     /// [`StatsSampling::DEFAULT_ROWS`]; fewer where the frame has too few rows for every zone).
     #[serde(default)]
     pub aaa_stats_rows: Option<u32>,
+    /// A recording (`.styxrec`) served as this camera instead of a device: its frames, paced to
+    /// their recorded spacing and stamped on the readers' `CLOCK_MONOTONIC` from when it opens,
+    /// with ids from 0. Controls are refused. The end of the recording stops the camera (a manual
+    /// `start` plays it again), or with `replay_repeat` it plays again at once, its ids and times
+    /// carrying on. A file that cannot be read is a failure like any camera's: retried with the
+    /// backoff. Needs the `replay` feature; without it the config is refused.
+    #[serde(default)]
+    pub replay: Option<PathBuf>,
+    /// With `replay`: play the recording again at its end, without a gap (default false).
+    #[serde(default)]
+    pub replay_repeat: Option<bool>,
 }
 
 /// How often and how densely the 3A loop's statistics are counted (`aaa_stats_every`,
@@ -285,6 +296,23 @@ fn parse_size(text: &str) -> Option<(u32, u32)> {
 }
 
 impl CameraConfig {
+    /// Why this camera's `replay` keys cannot be used, if they cannot: `replay_repeat` without
+    /// `replay`, `replay` with `force` (a recording has no backend), or `replay` in a build
+    /// without the `replay` feature.
+    pub fn check_replay(&self) -> Result<(), String> {
+        match (&self.replay, self.replay_repeat) {
+            (None, Some(_)) => Err("replay_repeat needs replay".to_string()),
+            (None, None) => Ok(()),
+            (Some(_), _) if self.force.is_some() => {
+                Err("replay serves a recording, not a backend's camera: drop force".to_string())
+            }
+            (Some(_), _) if !cfg!(feature = "replay") => {
+                Err("replay needs a styx-service built with its `replay` feature".to_string())
+            }
+            (Some(_), _) => Ok(()),
+        }
+    }
+
     /// The processed stream this camera asks for, `None` for raw only, or why the keys cannot be
     /// used (by key name).
     pub fn isp_plan(&self) -> Result<Option<IspPlan>, String> {
@@ -443,6 +471,8 @@ pub enum ConfigError {
     Socket { key: &'static str, message: String },
     /// A camera's `isp` keys cannot be used.
     Isp { camera: String, message: String },
+    /// A camera's `replay` keys cannot be used.
+    Replay { camera: String, message: String },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -456,7 +486,9 @@ impl std::fmt::Display for ConfigError {
                 "camera {camera}: format {format:?} is not a four-character code"
             ),
             ConfigError::Socket { key, message } => write!(f, "config {key}: {message}"),
-            ConfigError::Isp { camera, message } => write!(f, "camera {camera}: {message}"),
+            ConfigError::Isp { camera, message } | ConfigError::Replay { camera, message } => {
+                write!(f, "camera {camera}: {message}")
+            }
         }
     }
 }
@@ -500,6 +532,12 @@ impl Config {
                 camera: camera.clone(),
                 message,
             })?;
+            settings
+                .check_replay()
+                .map_err(|message| ConfigError::Replay {
+                    camera: camera.clone(),
+                    message,
+                })?;
         }
         Ok(())
     }
@@ -546,6 +584,33 @@ mod tests {
         assert!(matches!(
             Config::parse("socket_dir = \"/x\"\n[camera.\"a\"]\nformat = \"TOOLONG\"\n"),
             Err(ConfigError::Format { .. })
+        ));
+    }
+
+    #[test]
+    fn replay_keys_are_checked() {
+        let replay = Config::parse("socket_dir = \"/x\"\n[camera.r]\nreplay = \"/x/r.styxrec\"\n");
+        if cfg!(feature = "replay") {
+            let config = replay.expect("parses with the feature");
+            assert_eq!(
+                config.camera["r"].replay.as_deref(),
+                Some(Path::new("/x/r.styxrec"))
+            );
+        } else {
+            assert!(
+                matches!(&replay, Err(ConfigError::Replay { message, .. }) if message.contains("feature")),
+                "{replay:?}"
+            );
+        }
+        assert!(matches!(
+            Config::parse("socket_dir = \"/x\"\n[camera.r]\nreplay_repeat = true\n"),
+            Err(ConfigError::Replay { .. })
+        ));
+        assert!(matches!(
+            Config::parse(
+                "socket_dir = \"/x\"\n[camera.r]\nreplay = \"/x/r.styxrec\"\nforce = \"v4l2\"\n"
+            ),
+            Err(ConfigError::Replay { .. })
         ));
     }
 

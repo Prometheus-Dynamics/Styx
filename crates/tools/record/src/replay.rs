@@ -6,7 +6,7 @@ use std::io::{self, BufReader, Read};
 use std::path::Path;
 
 use styx_controls::FrameMetadata;
-use styx_frame::{AcquireError, BufferSize, FrameEntry, FrameLease, FramePool};
+use styx_frame::{AcquireError, BufferMemory, BufferSize, FrameEntry, FrameLease, FramePool};
 
 use crate::channel::{Channel, ChannelId, Sample};
 use crate::crc::{Crc32, crc32};
@@ -150,6 +150,51 @@ pub struct Replay<R: Read> {
     ended: bool,
     truncated: bool,
     end_marker: bool,
+    /// The frames' new ids and times, once [`Replay::restamp_from`] asked for them.
+    restamp: Restamp,
+}
+
+/// How the frames read from here on are stamped (see [`Replay::restamp_from`]).
+#[derive(Debug, Clone, Copy, Default)]
+enum Restamp {
+    /// As recorded.
+    #[default]
+    Recorded,
+    /// The next frame read is given this id and time; the offsets follow from it.
+    From { id: u64, ns: u64 },
+    /// Added to every frame's id, and to its times, as recorded.
+    By { id: i128, ns: i128 },
+}
+
+impl Restamp {
+    /// Restamps a frame read as `entry` and `meta`, fixing the offsets on the first one.
+    fn apply(&mut self, entry: &mut FrameEntry, meta: &mut FrameMetadata) {
+        let (id, ns) = match *self {
+            Restamp::Recorded => return,
+            Restamp::From { id, ns } => {
+                let by = (
+                    i128::from(id) - i128::from(entry.id),
+                    i128::from(ns) - i128::from(entry.timestamp_ns),
+                );
+                *self = Restamp::By { id: by.0, ns: by.1 };
+                by
+            }
+            Restamp::By { id, ns } => (id, ns),
+        };
+        let move_by =
+            |v: u64, by: i128| u64::try_from((i128::from(v) + by).max(0)).unwrap_or(u64::MAX);
+        entry.id = move_by(entry.id, id);
+        entry.timestamp_ns = move_by(entry.timestamp_ns, ns);
+        if meta.sensor_timestamp_ns != 0 {
+            meta.sensor_timestamp_ns = move_by(meta.sensor_timestamp_ns, ns);
+        }
+    }
+}
+
+/// The buffer a recording's frames need: its payload, no slack.
+fn buffer_size(header: &RecordingHeader) -> Result<BufferSize, RecordError> {
+    let payload = usize::try_from(header.payload).map_err(|_| RecordError::TooLarge("payload"))?;
+    Ok(BufferSize::new(payload, 0))
 }
 
 impl Replay<BufReader<File>> {
@@ -164,13 +209,63 @@ impl<R: Read> Replay<R> {
     /// straight after it, and makes the pool its frames come from.
     pub fn new(mut source: R) -> Result<Self, RecordError> {
         let (header, version) = read_header(&mut source)?;
-        let payload =
-            usize::try_from(header.payload).map_err(|_| RecordError::TooLarge("payload"))?;
-        let pool = FramePool::host(
-            REPLAY_BUFFERS + LOOKAHEAD_FRAMES,
-            BufferSize::new(payload, 0),
-        )
-        .map_err(|e| RecordError::Frame(e.to_string()))?;
+        let pool = FramePool::host(REPLAY_BUFFERS + LOOKAHEAD_FRAMES, buffer_size(&header)?)
+            .map_err(|e| RecordError::Frame(e.to_string()))?;
+        Self::start(source, header, version, pool)
+    }
+
+    /// Reads the recording from `source` again from its start, its frames from the same pool:
+    /// the frames handed out before stay valid, and a consumer that publishes from this pool
+    /// carries on with it (a replay that repeats). `source` must hold a recording of the same
+    /// format and frame size. The counts start again, and so does the stamping
+    /// ([`Replay::restamp_from`]).
+    pub fn restart(&mut self, mut source: R) -> Result<(), RecordError> {
+        let (header, version) = read_header(&mut source)?;
+        if header.format != self.header.format || header.payload != self.header.payload {
+            return Err(RecordError::Unsupported(
+                "a restart with another recording's format or frame size",
+            ));
+        }
+        *self = Self::start(source, header, version, self.pool.clone())?;
+        Ok(())
+    }
+
+    /// Stamps the frames read from here on onto another timeline: the next frame read gets id
+    /// `first_id` and timestamp `first_ns`, and every frame after it keeps the recorded spacing
+    /// from it, in ids and in time. The metadata's sensor time moves with it (a recording keeps no
+    /// hops). A replay served as a live camera uses
+    /// this to stamp its frames on the reader's `CLOCK_MONOTONIC` and keep ids rising across a
+    /// repeat.
+    pub fn restamp_from(&mut self, first_id: u64, first_ns: u64) {
+        self.restamp = Restamp::From {
+            id: first_id,
+            ns: first_ns,
+        };
+    }
+
+    /// As [`Replay::new`], its buffers made by `make`, called once per buffer with the bytes each
+    /// must hold at least: memory of the caller's kind (a memfd, so a replay published on a socket
+    /// is read in other processes).
+    pub fn with_memory(
+        mut source: R,
+        mut make: impl FnMut(usize) -> io::Result<Box<dyn BufferMemory>>,
+    ) -> Result<Self, RecordError> {
+        let (header, version) = read_header(&mut source)?;
+        let size = buffer_size(&header)?;
+        let len = size.allocation().ok_or(RecordError::TooLarge("payload"))?;
+        let memories = (0..REPLAY_BUFFERS + LOOKAHEAD_FRAMES)
+            .map(|_| make(len))
+            .collect::<io::Result<Vec<_>>>()?;
+        let pool = FramePool::new(size, memories).map_err(|e| RecordError::Frame(e.to_string()))?;
+        Self::start(source, header, version, pool)
+    }
+
+    fn start(
+        source: R,
+        header: RecordingHeader,
+        version: u16,
+        pool: FramePool<FrameMetadata>,
+    ) -> Result<Self, RecordError> {
         let mut replay = Self {
             source,
             header,
@@ -195,6 +290,7 @@ impl<R: Read> Replay<R> {
             ended: false,
             truncated: false,
             end_marker: false,
+            restamp: Restamp::Recorded,
         };
         if replay.version >= 2 {
             replay.read_declarations()?;
@@ -501,9 +597,10 @@ impl<R: Read> Replay<R> {
     }
 
     fn read_frame(&mut self) -> Result<Record, RecordError> {
-        let Some((entry, meta)) = self.read_frame_header()? else {
+        let Some((mut entry, mut meta)) = self.read_frame_header()? else {
             return Ok(Record::End);
         };
+        self.restamp.apply(&mut entry, &mut meta);
         let span = entry
             .layouts
             .span()

@@ -255,6 +255,9 @@ pub struct CameraStatus {
     pub health: Health,
     /// The backend that owns the camera now, if a scan has listed it.
     pub owner: Option<Backend>,
+    /// The camera is a recording the service replays (`replay`), not a device: no scan lists it
+    /// and no backend owns it.
+    pub replay: bool,
     /// Why that backend owns it, in one line (the chooser's reason).
     pub reason: Option<String>,
     pub state: State,
@@ -443,7 +446,11 @@ impl Slot {
             publish_dropped: 0,
             health: Health::Unknown,
             owner: None,
-            reason: None,
+            replay: settings.replay.is_some(),
+            reason: settings
+                .replay
+                .as_ref()
+                .map(|path| format!("replay of {}", path.display())),
             state: State::Absent,
             starts: 0,
             failures: 0,
@@ -628,8 +635,15 @@ impl Slot {
 
     pub(crate) fn set_socket(&self, socket: Option<PathBuf>, publish: Publish) {
         let mut status = lock(&self.status);
+        // A socket bound after the worker's producer started (a source that opens at once, as a
+        // replay does) leaves its `publishing` standing: the producer is what publishes.
+        let started = socket.is_some()
+            && matches!(publish, Publish::Waiting)
+            && matches!(status.publish, Publish::Publishing);
         status.socket = socket;
-        status.publish = publish;
+        if !started {
+            status.publish = publish;
+        }
     }
 
     pub(crate) fn set_publish(&self, publish: Publish) {

@@ -150,6 +150,23 @@ hold frames, to check the producer's reserve rule from outside. A processed sock
   - A decompressed chunk must have the size it states (at most 256 MiB), and its CRC when it
     gives one.
 
+### A recording served as a camera
+
+With styx-service's `replay` feature, a recording is a camera of the service:
+
+```toml
+[camera.bench]
+replay = "/data/bench.styxrec"
+replay_repeat = true   # play on at the end; without it the end stops the camera
+```
+
+- No scan lists it and no backend owns it: its status line says `owner=replay`.
+- Its frames come from memfd buffers the camera's socket shares, restamped from id 0 on
+  `CLOCK_MONOTONIC` when it opens, and handed out at their recorded spacing. A repeat carries the
+  ids and times on, one recorded interval after the last frame.
+- Controls are refused. A file that cannot be read backs off like a failing camera, naming it.
+- Without the feature, a config with `replay` is refused by name.
+
 ### The `styx-record` command
 
 The crate builds a command for a person holding a recording (no Rust to write). It runs on a PC

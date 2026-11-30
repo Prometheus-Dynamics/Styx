@@ -610,9 +610,11 @@ fn copy_lines() -> Vec<String> {
 }
 
 fn camera_line(status: &CameraStatus) -> String {
-    let owner = status
-        .owner
-        .map_or_else(|| "-".to_string(), |b| b.to_string());
+    let owner = match status.owner {
+        _ if status.replay => "replay".to_string(),
+        Some(backend) => backend.to_string(),
+        None => "-".to_string(),
+    };
     let milli = |v: Option<u32>| v.map_or_else(|| "none".to_string(), |v| v.to_string());
     let requested = milli(status.requested_milli);
     let achieved = status

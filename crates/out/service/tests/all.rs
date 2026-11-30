@@ -4,6 +4,8 @@
 
 #[path = "known_frames.rs"]
 mod known_frames;
+#[path = "replay.rs"]
+mod replay;
 #[path = "service.rs"]
 mod service;
 #[path = "socket_access.rs"]

@@ -20,6 +20,15 @@
 //! `last_error`). Nothing turns a camera off by itself unless the config sets `auto_off_after`.
 //! A manual `stop` ends a camera until a manual `start`.
 //!
+//! # A recording as a camera
+//!
+//! With the `replay` feature, `[camera.<id>] replay = "<file.styxrec>"` serves a `styx-record`
+//! recording as camera `<id>`: no scan lists it and no backend owns it (`owner=replay`). Its
+//! frames are paced to their recorded spacing and stamped on `CLOCK_MONOTONIC` from when it opens,
+//! published like any camera's; controls are refused. Its end stops the camera, or with
+//! `replay_repeat` it plays again at once. The decoding is the recording's own: frames come from
+//! its pool as it read them, and no image type crosses the socket.
+//!
 //! # Shutdown and a sensor left started
 //!
 //! SIGTERM and SIGINT end the process through [`Service::shutdown`] (see `main.rs`): every camera's
@@ -65,6 +74,8 @@ pub mod control;
 mod isp;
 pub mod isp_switch;
 pub mod outlet;
+#[cfg(feature = "replay")]
+mod replay;
 pub mod service;
 pub mod slot;
 #[cfg(test)]

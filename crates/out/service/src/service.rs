@@ -153,6 +153,12 @@ impl Service {
         for id in &config.cameras {
             ensure_slot(&shared, id).map_err(Error::Io)?;
         }
+        // A recording served as a camera is never listed by a scan: its slot is made here.
+        for (id, settings) in &config.camera {
+            if settings.replay.is_some() {
+                ensure_slot(&shared, id).map_err(Error::Io)?;
+            }
+        }
 
         let scan_shared = Arc::clone(&shared);
         let listers = deps.listers;
@@ -283,6 +289,10 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
                 if !config.cameras.is_empty() && !config.cameras.contains(&selected.id) {
                     continue;
                 }
+                // A recording served under this name is not the device a scan lists.
+                if replayed(config, &selected.id) {
+                    continue;
+                }
                 if ensure_slot(shared, &selected.id).is_err() {
                     errors.push(format!("camera {}: no worker thread", selected.id));
                     continue;
@@ -295,7 +305,7 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
             // A camera no scan lists is absent, unless its backend could not list at all this
             // time: then the last selection stands, and the attempt reports the backend's error.
             for slot in lock(&shared.slots).values() {
-                if listed.contains(&slot.id) {
+                if listed.contains(&slot.id) || slot.settings.replay.is_some() {
                     continue;
                 }
                 let keep = slot
@@ -309,6 +319,11 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
         Err(e) => errors.push(e.to_string()),
     }
     *lock(&shared.scan_errors) = errors.join("; ");
+}
+
+/// Whether camera `id` is a recording the config serves (`replay`).
+fn replayed(config: &Config, id: &str) -> bool {
+    config.camera.get(id).is_some_and(|c| c.replay.is_some())
 }
 
 fn backend_index(backend: Backend) -> usize {
