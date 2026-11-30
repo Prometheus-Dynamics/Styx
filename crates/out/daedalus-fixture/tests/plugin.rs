@@ -59,8 +59,13 @@ fn one() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// This crate's own library, which cargo builds beside the test.
+/// This crate's own library, which cargo builds beside the test, or the one
+/// `STYX_DAEDALUS_FIXTURE` names: a fixture built at another Daedalus pin, to check that a plugin
+/// built at the pin before a move still loads in a host at the new one.
 fn library() -> PathBuf {
+    if let Some(path) = std::env::var_os("STYX_DAEDALUS_FIXTURE") {
+        return PathBuf::from(path);
+    }
     let exe = std::env::current_exe().expect("the test's own path");
     let name = format!(
         "{}styx_daedalus_fixture{}",

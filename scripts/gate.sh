@@ -691,6 +691,9 @@ checks_lane() {
   step "merged test files share no process state unlisted" 60 python3 scripts/test-layout.py shared-state
   # One copy of the shared ring: every shm-* crate from one version and one source.
   step "one source for every shm crate" 60 python3 scripts/one-shm.py
+  # One revision per Prometheus-Dynamics repository in every lock: a git crate at two revisions is
+  # two crates, whose types cannot be handed to each other (a pin moved in one place only).
+  step "one revision per Prometheus-Dynamics repository" 60 python3 scripts/one-dep-revision.py
   # The gate itself: a planted failing step fails its lane and the gate, in every lane, at its
   # first step and at its last (Atlas's two false passes, 2026-11-24). Slowest green: 18 s. Keyed
   # on the files it tests (gate.py SELFTEST_FILES): reused after a green run with the same key,

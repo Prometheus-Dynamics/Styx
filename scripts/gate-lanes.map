@@ -22,6 +22,7 @@ scripts/affected.py         all no-reuse
 scripts/test-layout.py      all no-reuse
 scripts/rustdoc-only.sh     all no-reuse
 scripts/one-shm.py          all
+scripts/one-dep-revision.py host:checks
 scripts/cargo-seed.sh       all
 scripts/cargo-home.sh       all no-reuse
 scripts/seed-bake.sh        host:checks

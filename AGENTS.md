@@ -108,7 +108,7 @@ any line here; fix this section when it goes stale.
   (`foreign.rs`, never freed), its record Daedalus's pooled one; `try_reclaim::<M>()` gives a
   sole-held frame's lease back writable, renewed. `generation()` (`FrameLease::generation`, per
   buffer, new on every acquire and `renew`; `FrameEntryC::generation`) tells frames of one buffer
-  apart. Daedalus pin `d706b698`. In graphs it is
+  apart. Daedalus pin `308bc541`. In graphs it is
   `Owner::Foreign` (`ForeignTyped`): its handle is a set (`daedalus:interfaces`) of `styx:frame`,
   `daedalus:dmabuf` (fd `NO_DMABUF` for a frame in no dma-buf) and `daedalus:bytes`. Hosts feed it
   with `feed_foreign(port, frame.into_handle())`; plans list it with `dmabuf_memory()`,

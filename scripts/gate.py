@@ -5,7 +5,8 @@ of what ran. scripts/gate.sh runs the steps; docs/gate.md is the short form.
 Entry points: scripts/gate.sh, scripts/check.sh, scripts/lanes-behind.sh,
 scripts/release-check.sh, scripts/land.sh. Lanes and their variants:
 
-  host:checks    format, no product names, git dependencies, one sim, test layout, one shm source
+  host:checks    format, no product names, git dependencies, one sim, test layout, one shm source,
+                 one revision per Prometheus-Dynamics repository
   host:all       clippy and tests with all features (nextest, then the doctests), the filter check
   host:default   clippy and tests with default features (the build, and the default-only tests)
   bare:thumbv7em, bare:riscv32imac   the no_std check of every no_std crate for that target
