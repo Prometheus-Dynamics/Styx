@@ -37,6 +37,12 @@ pub struct IspStatus {
     /// Raw frames an ISP made a picture for, since the service started. With `skipped`, the
     /// frames asked for are `made + skipped` (`isp_made=<made>/<asked>`).
     pub made: u64,
+    /// Of `skipped`, those of an attempt's start: skipped before its ISP thread made its first
+    /// picture, while it opens the ISP (`isp_start_skipped=`). A count of every frame made from
+    /// the start leaves these out: it expects `made + skipped - start_skipped` pictures.
+    pub start_skipped: u64,
+    /// An ISP made a picture this attempt (skips after it are not the start's).
+    pub pictured: bool,
     /// Why frames are going without a picture now, with the ISP's measured time a frame against
     /// the camera's frame interval (`isp_short=`); `None` while every frame gets one.
     pub short: Option<String>,
@@ -754,6 +760,7 @@ impl Slot {
         status.isp.active = None;
         status.isp.to_soft = 0;
         status.isp.to_pisp = 0;
+        status.isp.pictured = false;
         status.isp.input_form = None;
         self.keep_isp_short(&mut status);
         status.isp.fallback = None;
@@ -812,7 +819,11 @@ impl Slot {
     }
 
     pub(crate) fn isp_skipped(&self) {
-        lock(&self.status).isp.skipped += 1;
+        let mut status = lock(&self.status);
+        status.isp.skipped += 1;
+        if !status.isp.pictured {
+            status.isp.start_skipped += 1;
+        }
     }
 
     /// One raw frame through the ISP thread: made (a picture) or skipped.
@@ -820,8 +831,12 @@ impl Slot {
         let mut status = lock(&self.status);
         if made {
             status.isp.made += 1;
+            status.isp.pictured = true;
         } else {
             status.isp.skipped += 1;
+            if !status.isp.pictured {
+                status.isp.start_skipped += 1;
+            }
         }
     }
 
@@ -1046,5 +1061,35 @@ mod tests {
         assert_eq!(status.frames, 4);
         assert_eq!(status.empty_frames, 2);
         assert_eq!(status.last_frame.map(|f| f.id), Some(4));
+    }
+
+    #[test]
+    fn skips_before_an_attempts_first_picture_are_the_starts_and_later_ones_are_not() {
+        let slot = Slot::new(
+            "cam".to_string(),
+            CameraConfig::default(),
+            std::sync::mpsc::channel().0,
+        );
+        // Attempt 1: the hand-off full twice and one frame no ISP made while the ISP opens, then
+        // pictures, then a skip in steady state.
+        slot.isp_starting(IspMode::default());
+        slot.isp_skipped();
+        slot.isp_skipped();
+        slot.isp_frame(false);
+        slot.isp_frame(true);
+        slot.isp_frame(true);
+        slot.isp_skipped();
+        slot.isp_frame(false);
+        let isp = slot.snapshot().isp;
+        assert_eq!((isp.made, isp.skipped, isp.start_skipped), (2, 5, 3));
+        // Attempt 2: its start's skips are counted again, on top.
+        slot.isp_starting(IspMode::default());
+        slot.isp_skipped();
+        slot.isp_frame(true);
+        slot.isp_skipped();
+        let isp = slot.snapshot().isp;
+        assert_eq!((isp.made, isp.skipped, isp.start_skipped), (3, 7, 4));
+        // What a count of every frame made from the start expects.
+        assert_eq!(isp.made + isp.skipped - isp.start_skipped, 6);
     }
 }

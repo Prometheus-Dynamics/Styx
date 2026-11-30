@@ -143,6 +143,26 @@ Ordered by the coordinator; parked rows are recorded, not worked.
     - Dirty reached 504 MB.
   - The facts are complete. **Open:** what the recorder should do about it (no design yet; the user or coordinator decides whether one is wanted).
 
+## Board checks owed (for when a board is back; one run)
+
+Written and green off-board; each needs a board to close. Raze #2 unless named.
+
+- Q1 (fix 4): a manual exposure set for frame F is in effect on F (Q14's FRAME-POST;
+  the sim's starved proof was 0 of 40). Proof 2 sheet item M.2.
+- Q3 (fix 3): `awb_outside=` is set under a light below 2860 K (proof 2's 2435 K room light), and
+  `-` under a light on the curve. Both routes (`isp=pisp`, `isp=soft`).
+- Q4 (A.1): `isp_start_skipped=` equals the start-up skips (2 in proof 2) and `isp_made` made =
+  asked - `isp_start_skipped` over a clean run.
+- Q2 (fix 5): the service's statistics share on PiSP against the 2% bar, broken down (unpack, 3A
+  loop) once a cut lands.
+- Q5: the receiver's `stop_us` against `bound_us` (Lemnos's driver; Styx reports).
+- Q8: the mode-4 frame on pin 15's image (Lemnos's Bayer fix e199fcb9).
+- Q9: M33's reattach, first frame after a reattach with no standby (Raze #2 slot).
+- Q11: OV9782 colour tuning from a chart (the user sets the chart up).
+- H1: P3-2's and P3-4's dev column (an image with V4L2 nodes, or the user drops the column).
+- H2b: ZERO 3E rk-mpp encode run (after Lemnos states the VEPU540 encodings).
+- H3: K230D built-in camera (a K230D slot).
+
 ## Q. Proof 2's misses (Raze #2, 2026-11-23) and the remaining list's open rows
 
 Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). Image raze-base dev.1406-b94d9b84, kit from next efab3cf0. Written down for when work resumes; no fixes yet.
@@ -150,7 +170,7 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
 - [ ] Q1 (fix 4) A manual exposure lands one frame late. Set for frame F, the exposure is 4000 us from F+1 on; F keeps AE's value; nothing before F has it (proof 1: the same).
 - [ ] Q2 (fix 5) The service's statistics share on PiSP is 3.39% of a core against the 2% bar. CPU per frame is 2.351 ms with statistics every frame and 1.504 ms at 1 in 4. Counting alone is 1.65% (R), and 2.07% with the unpack. **Break down the rest:** the unpack and the 3A loop. The soft route's 0.08% is not a valid reading, since that route is CPU-bound and the cost shows as fewer frames made.
 - [x] Q3 (fix 3) `awb_outside` stays `-` at 2435 K, below the tuning's warm end (2860 K), on both routes. The gains go the right way (934/2875). Cause: `outside` was said only when the prior chose (too few zones fit); the auto mode's range (from 2500 K) carries the curve on past its last point (2860 K), where the zones fit, so the data chose 2446 K and nothing was said. Now a temperature past the curve's measured ends is said too, the estimate standing (`known_frames::a_light_just_past_the_curves_warm_end_is_said_to_be_outside`, both routes; red before). Board check owed.
-- [ ] Q4 (A.1) `isp_made` reads 1376/1378: `isp_skipped=2`, the two start-up frames, constant. The expected count should take the skipped start frames into account.
+- [x] Q4 (A.1) `isp_made` reads 1376/1378: `isp_skipped=2`, the two start-up frames, constant. The expected count should take the skipped start frames into account. Done: `isp_start_skipped=` (after `isp_skipped=`) counts the skips of each attempt's start, before its ISP thread made its first picture; a count of every frame made from the start expects `asked - isp_start_skipped` (`slot::tests::skips_before_an_attempts_first_picture_are_the_starts_and_later_ones_are_not`; docs/guide/isp.md). Board check owed: proof A.1 reads `isp_start_skipped=2` and made = asked - 2.
 - [ ] Q5 The receiver's `stop_us` is above `bound_us` (252-272 ms against 250 ms) in F.4 and F.6, with no log line and `stop idle`. Lemnos's driver; Styx reports it.
 - [ ] Q6 `styx-measure read` leaves its service fields empty (`service_camera` null, `service_ns_per_frame`, requested, achieved, measured service), even with `--control`.
 - [ ] Q7 The service refuses `fps_milli` above 240000, and refuses it missing. Mode 4's own 259.787 fps should be accepted, and a missing rate should mean the mode's own.
