@@ -148,6 +148,11 @@ drops the value, and its dma-buf, which Daedalus moves without reading.
 - **In process:** make a `StyxFrame` from a `FrameLease` and hand it to the graph as a host input.
 - **Out of process:** `next_value` and `latest_value` take ring frames from a
   `styx_socket::Reader` as `styx:frame` values.
+- **In a loaded plugin:** a plugin built apart (a library the host loads from a file) takes the
+  same value: its nodes read the frame through its handle where the host's pool put it, and a
+  frame it gives back is the host's own, never a copy. List the type on the plugin's backend with
+  `with_plugin_frames(PluginBackend::new(plugin, 0))`. A node given a handle that is not a
+  `styx:frame` of its version (an older Styx's frame) faults, naming both, and the host goes on.
 
 The planner imports the dma-buf into a GPU device in place where the device lists that move.
 

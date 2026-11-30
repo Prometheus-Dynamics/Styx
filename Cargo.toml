@@ -56,6 +56,8 @@ daedalus-abi = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", re
 daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d706b698e30db0e347b409fead28ebcdbb7854d8" }
 daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d706b698e30db0e347b409fead28ebcdbb7854d8" }
 daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d706b698e30db0e347b409fead28ebcdbb7854d8" }
+daedalus-cpu-plugin = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d706b698e30db0e347b409fead28ebcdbb7854d8" }
+daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d706b698e30db0e347b409fead28ebcdbb7854d8" }
 daedalus-registry = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d706b698e30db0e347b409fead28ebcdbb7854d8" }
 daedalus-runner = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d706b698e30db0e347b409fead28ebcdbb7854d8" }
 daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d706b698e30db0e347b409fead28ebcdbb7854d8" }

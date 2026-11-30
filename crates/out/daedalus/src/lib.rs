@@ -41,4 +41,4 @@ pub use gpu::{
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
 pub use ring::{latest_value, next_value};
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
-pub use value::{FRAME_KEY, StyxFrame, dmabuf_memory, with_frames};
+pub use value::{FRAME_KEY, StyxFrame, dmabuf_memory, with_frames, with_plugin_frames};

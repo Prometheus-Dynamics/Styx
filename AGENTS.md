@@ -111,8 +111,12 @@ any line here; fix this section when it goes stale.
   apart. Daedalus pin `d706b698`. In graphs it is
   `Owner::Foreign` (`ForeignTyped`): its handle is a set (`daedalus:interfaces`) of `styx:frame`,
   `daedalus:dmabuf` (fd `NO_DMABUF` for a frame in no dma-buf) and `daedalus:bytes`. Hosts feed it
-  with `feed_foreign(port, frame.into_handle())`; plans list it with `dmabuf_memory()` and
-  `with_frames(gpu)`. No `DmaBufBacked`.
+  with `feed_foreign(port, frame.into_handle())`; plans list it with `dmabuf_memory()`,
+  `with_frames(gpu)` and, for a loaded plugin's backend, `with_plugin_frames(backend)`. No
+  `DmaBufBacked`. A loaded plugin (cdylib, its own copy of styx-daedalus) reads a host's frame in
+  place and hands back the same frame: `crates/out/daedalus-fixture` is that plugin and its tests.
+  A frame port given a handle that is not `styx:frame` v2 faults at the node that reads it, with
+  "not a frame: `<key>` v<n> given for `styx:frame` v2"; the host goes on.
 
 ## Rules
 

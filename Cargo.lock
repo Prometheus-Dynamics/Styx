@@ -60,7 +60,7 @@ version = "0.38.0+1.3.281"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb44936d800fea8f016d7f2311c6a4f97aebd5dc86f09906139ec848cf3a46f"
 dependencies = [
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -264,7 +264,7 @@ checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
 dependencies = [
  "glob",
  "libc",
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -290,6 +290,12 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "unicode-width",
 ]
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "cookie-factory"
@@ -463,6 +469,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "daedalus-cpu-plugin"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=d706b698e30db0e347b409fead28ebcdbb7854d8#d706b698e30db0e347b409fead28ebcdbb7854d8"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-cpu",
+ "daedalus-loader",
+ "daedalus-made",
+ "daedalus-registry",
+]
+
+[[package]]
 name = "daedalus-derive"
 version = "3.0.1-dev"
 source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=d706b698e30db0e347b409fead28ebcdbb7854d8#d706b698e30db0e347b409fead28ebcdbb7854d8"
@@ -521,6 +539,29 @@ dependencies = [
  "daedalus-value",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "daedalus-integrity"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=d706b698e30db0e347b409fead28ebcdbb7854d8#d706b698e30db0e347b409fead28ebcdbb7854d8"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
+name = "daedalus-loader"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=d706b698e30db0e347b409fead28ebcdbb7854d8#d706b698e30db0e347b409fead28ebcdbb7854d8"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-integrity",
+ "daedalus-made",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "libloading 0.9.1",
 ]
 
 [[package]]
@@ -711,6 +752,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.1",
+ "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
 ]
@@ -2719,6 +2761,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3914,6 +3966,7 @@ dependencies = [
  "daedalus-cpu",
  "daedalus-cpu-author",
  "daedalus-dmabuf",
+ "daedalus-loader",
  "daedalus-registry",
  "daedalus-runner",
  "daedalus-types",
@@ -3926,6 +3979,25 @@ dependencies = [
  "styx-frame",
  "styx-socket",
  "tempfile",
+]
+
+[[package]]
+name = "styx-daedalus-fixture"
+version = "2.0.2-dev"
+dependencies = [
+ "daedalus",
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-cpu",
+ "daedalus-cpu-author",
+ "daedalus-cpu-plugin",
+ "daedalus-loader",
+ "daedalus-registry",
+ "daedalus-types",
+ "lemnos-linux-sys",
+ "styx-daedalus",
+ "styx-format",
+ "styx-frame",
 ]
 
 [[package]]
@@ -5008,7 +5080,7 @@ dependencies = [
  "gpu-allocator",
  "hashbrown 0.17.1",
  "libc",
- "libloading",
+ "libloading 0.8.9",
  "log",
  "naga",
  "naga-types",

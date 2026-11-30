@@ -132,11 +132,20 @@ impl StyxFrame {
     }
 
     fn view(&self) -> ForeignRef<'_, FrameInterface> {
-        // Checked when the frame was made (`checked`, or this build's own table); a handle Daedalus
-        // gives a `styx:frame` port is one the plan typed as a frame.
+        // Checked when the frame was made by `checked` or this build's table. A handle Daedalus
+        // gives a node's frame port is unchecked (`ForeignTyped::from_shared`): another build's
+        // `styx:frame` of another version, or another type fed to the port. Reading it panics,
+        // which Daedalus catches at the node and reports as the node's fault with this text, so it
+        // names both interfaces within a fault reason's 120 bytes.
         match self.0.view::<FrameInterface>() {
             Ok(view) => view,
-            Err(mismatch) => unreachable!("a StyxFrame's handle is `styx:frame`: {mismatch}"),
+            Err(mismatch) => panic!(
+                "not a frame: `{}` v{} given for `{}` v{}",
+                mismatch.found.key(),
+                mismatch.found.version,
+                mismatch.expected.key(),
+                mismatch.expected.version
+            ),
         }
     }
 
@@ -272,8 +281,9 @@ impl Typed for StyxFrame {
 }
 
 impl ForeignTyped for StyxFrame {
-    /// A handle of any build. A handle that is not a frame faults where a frame's table is first
-    /// read ([`StyxFrame::checked`] is the checked way in).
+    /// A handle of any build. A handle that is not a `styx:frame` v2 panics where a frame's table
+    /// is first read, naming both interfaces; in a node, Daedalus reports that as the node's fault
+    /// ([`StyxFrame::checked`] is the checked way in).
     fn from_shared(shared: SharedForeign) -> Self {
         Self(shared)
     }
@@ -296,4 +306,14 @@ pub fn dmabuf_memory() -> DmaBufMemory {
 /// `backend`, also importing `styx:frame` values' dma-bufs (`daedalus:dmabuf`, read-only).
 pub fn with_frames(backend: daedalus_wgpu::WgpuBackend) -> daedalus_wgpu::WgpuBackend {
     backend.with_dmabuf_foreign(StyxFrame::KEY, true)
+}
+
+/// `backend`, a loaded plugin's, listing `styx:frame` as a type held by foreign handles: a frame
+/// reaches the plugin's nodes as it is, by reference, and one it gives back is the same frame. The
+/// listing is what refuses, when the graph is planned, a plugin built before Daedalus had foreign
+/// cells (it could not read a frame), naming the node, the port and the type.
+pub fn with_plugin_frames(
+    backend: daedalus_loader::PluginBackend,
+) -> daedalus_loader::PluginBackend {
+    backend.with_foreign(StyxFrame::KEY)
 }
