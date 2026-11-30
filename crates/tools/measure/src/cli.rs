@@ -324,11 +324,18 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCod
 /// The camera's status line now, if a control socket was given and the service lists the camera.
 /// The control socket's answer for one camera: the control socket's name, the camera's line, and
 /// the service's copy counters.
-type StatusOf = (Option<String>, Option<CameraLine>, Vec<CopySite>);
+/// The control socket, the camera line for the socket (or why there is none), and the service's
+/// copy sites.
+type StatusOf = (
+    Option<String>,
+    Option<CameraLine>,
+    Option<String>,
+    Vec<CopySite>,
+);
 
 fn status_of(control: Option<&Path>, socket: &Path) -> Result<StatusOf, String> {
     let Some(control) = control else {
-        return Ok((None, None, Vec::new()));
+        return Ok((None, None, None, Vec::new()));
     };
     let lines = ask(control, "list").map_err(|e| format!("control {}: {e}", control.display()))?;
     if lines.last().map(String::as_str) != Some("ok") {
@@ -339,8 +346,11 @@ fn status_of(control: Option<&Path>, socket: &Path) -> Result<StatusOf, String> 
         ));
     }
     let cam = camera_for_socket(&lines, socket);
+    let why = cam
+        .is_none()
+        .then(|| crate::control::unmatched(&lines, socket));
     let copies = copy_sites(&lines);
-    Ok((Some(control.display().to_string()), cam, copies))
+    Ok((Some(control.display().to_string()), cam, why, copies))
 }
 
 /// The service's copy-site lines (`copy copies=.. bytes=.. [bytes_read=..] site=..`) of a `list`
@@ -412,7 +422,7 @@ fn wanted(frames: Option<u64>) -> impl FnMut(&crate::stats::FrameStats) -> bool 
 
 /// The read command, end to end.
 pub fn read_run(args: &ReadArgs) -> Result<Report, String> {
-    let (control, start_line, _) = status_of(args.control.as_deref(), &args.socket)?;
+    let (control, start_line, start_why, _) = status_of(args.control.as_deref(), &args.socket)?;
     let service_start = start_line.as_ref().map(service_camera);
 
     let own_cpu0 = own_cpu_ns();
@@ -464,7 +474,7 @@ pub fn read_run(args: &ReadArgs) -> Result<Report, String> {
     let own_mem1 = memory_of("self");
     let svc_cpu1 = args.service_pid.and_then(cpu_of);
     let svc_mem1 = args.service_pid.and_then(|pid| memory_of(&pid.to_string()));
-    let (_, end_line, service_copies) = status_of(args.control.as_deref(), &args.socket)?;
+    let (_, end_line, end_why, service_copies) = status_of(args.control.as_deref(), &args.socket)?;
     let service_end = end_line.as_ref().map(service_camera);
     let reader1 = session.reader_stats();
 
@@ -521,6 +531,7 @@ pub fn read_run(args: &ReadArgs) -> Result<Report, String> {
             .saturating_sub(reader0.dma_sync_errors),
         held_at_end: reader1.held,
         service_start,
+        service_note: end_why.or(start_why),
         service_end,
         copies,
         own: Process {

@@ -78,18 +78,62 @@ impl CameraLine {
     }
 }
 
+/// The socket keys of a camera line: raw, then each processed output.
+const SOCKET_KEYS: [&str; 3] = ["socket", "isp0_socket", "isp1_socket"];
+
 /// The camera line of the `list` answer whose `socket=` (or a processed `isp0_socket=` /
-/// `isp1_socket=`) is `socket`, if the service lists one.
+/// `isp1_socket=`) is `socket`, if the service lists one: written the same, or else the same
+/// file (device and inode) under another spelling: a relative path, a symlink, `/var/run` for
+/// `/run`. Before the second, a socket spelled otherwise than the service's matched no camera and
+/// every service field of the report was null, with no word why (3A proof 2, Q6).
 pub fn camera_for_socket(lines: &[String], socket: &Path) -> Option<CameraLine> {
     let wanted = socket.display().to_string();
-    lines
-        .iter()
-        .filter_map(|line| CameraLine::parse(line))
-        .find(|cam| {
-            ["socket", "isp0_socket", "isp1_socket"]
-                .iter()
-                .any(|key| cam.get(key) == Some(wanted.as_str()))
+    let cams: Vec<CameraLine> = lines.iter().filter_map(|l| CameraLine::parse(l)).collect();
+    if let Some(cam) = cams.iter().find(|cam| {
+        SOCKET_KEYS
+            .iter()
+            .any(|key| cam.get(key) == Some(wanted.as_str()))
+    }) {
+        return Some(cam.clone());
+    }
+    let file = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    };
+    let wanted = file(socket)?;
+    cams.into_iter().find(|cam| {
+        SOCKET_KEYS.iter().any(|key| {
+            cam.get(key)
+                .filter(|v| *v != "-")
+                .and_then(|v| file(Path::new(v)))
+                == Some(wanted)
         })
+    })
+}
+
+/// Why no camera line was found for `socket`: the sockets the service does list.
+pub fn unmatched(lines: &[String], socket: &Path) -> String {
+    let listed: Vec<String> = lines
+        .iter()
+        .filter_map(|l| CameraLine::parse(l))
+        .flat_map(|cam| {
+            let id = cam.id.clone();
+            SOCKET_KEYS
+                .iter()
+                .filter_map(|key| cam.get(key).filter(|v| *v != "-").map(str::to_string))
+                .map(move |v| format!("{id}:{v}"))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    format!(
+        "no camera of the service lists {} (by name or as the same file); its sockets: {}",
+        socket.display(),
+        if listed.is_empty() {
+            "none".to_string()
+        } else {
+            listed.join(", ")
+        }
+    )
 }
 
 #[cfg(test)]
@@ -103,5 +147,37 @@ mod socket_tests {
         assert!(camera_for_socket(&lines, Path::new("/s/c0.sock")).is_some());
         assert!(camera_for_socket(&lines, Path::new("/s/c0.isp0.sock")).is_some());
         assert!(camera_for_socket(&lines, Path::new("/s/c1.sock")).is_none());
+    }
+
+    #[test]
+    fn a_socket_spelled_otherwise_finds_its_camera_as_the_same_file() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let real = dir.path().join("c0.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real).expect("a socket");
+        let link = dir.path().join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).expect("a symlink");
+        let dotted = dir.path().join(".").join("c0.sock");
+        let lines = [format!(
+            "camera c0 state=streaming socket={} isp0_socket=- isp1_socket=- last_error=-",
+            real.display()
+        )];
+        for spelled in [&link, &dotted] {
+            let cam = camera_for_socket(&lines, spelled);
+            assert_eq!(
+                cam.map(|c| c.id),
+                Some("c0".to_string()),
+                "{}",
+                spelled.display()
+            );
+        }
+        let other = dir.path().join("c1.sock");
+        let _other = std::os::unix::net::UnixListener::bind(&other).expect("a socket");
+        assert!(camera_for_socket(&lines, &other).is_none());
+        let why = super::unmatched(&lines, &other);
+        assert!(
+            why.contains(&other.display().to_string())
+                && why.contains(&format!("c0:{}", real.display())),
+            "{why}"
+        );
     }
 }

@@ -93,6 +93,9 @@ pub struct Report {
     pub held_at_end: u32,
     pub service_start: Option<ServiceCamera>,
     pub service_end: Option<ServiceCamera>,
+    /// With `--control`, why no camera of the service was found for the socket (the service
+    /// fields are then null): the sockets the service lists.
+    pub service_note: Option<String>,
     pub copies: Vec<CopySite>,
     /// The service's own copy counters, from its status (its process, not this one).
     pub service_copies: Vec<CopySite>,
@@ -323,6 +326,7 @@ impl Report {
             ("service_camera", Json::Object(vec![
                 ("start", camera_json(&self.service_start)),
                 ("end", camera_json(&self.service_end)),
+                ("note", self.service_note.clone().map_or(Json::Null, Json::Str)),
             ])),
         ])
     }
@@ -421,6 +425,9 @@ impl Report {
         row("copies (this process)", copies.to_string());
         let service_copies: usize = self.service_copies.iter().map(|c| c.copies).sum();
         row("copies (service)", service_copies.to_string());
+        if let Some(note) = &self.service_note {
+            row("service camera", note.clone());
+        }
         row(
             "reader CPU per frame (ns)",
             fmt_opt(Self::ns_per_frame(self.own.cpu_ns, f.delivered), 0),
