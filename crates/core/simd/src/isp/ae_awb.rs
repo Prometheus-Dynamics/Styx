@@ -4257,6 +4257,183 @@ impl FrameHealthStats {
 /// Visits rows `y` in `y_range` with `y < height` and `y % row_step.max(1) == 0`, and macropixel
 /// columns `0, cstep, 2 * cstep, ...` (`cstep = col_step_pairs.max(1)`) within `0..(width_px / 2)`.
 /// Adjacent sampled row pairs `(y, y + rstep)` (when `y + rstep < height`) are owned by the band
+#[inline(always)]
+const fn last_stepped_row(first_y: usize, y_end: usize, rstep: usize) -> usize {
+    let span = y_end - 1 - first_y;
+    if (rstep & (rstep - 1)) == 0 {
+        first_y + (span & !(rstep - 1))
+    } else {
+        first_y + (span / rstep) * rstep
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn uyvy_health_word_pair(
+    w: u32,
+    wn: u32,
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    row_luma: &mut u32,
+    row_vdiff: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) {
+    let y0 = (w >> 8) & 0xFF;
+    let y1 = w >> 24;
+    let y0n = (wn >> 8) & 0xFF;
+    let y1n = wn >> 24;
+
+    *zero_word_count += u32::from(w == 0);
+    *green_uv_count += u32::from((w & 0x00F0_00F0) == 0);
+    *row_luma += y0 + y1;
+    *row_vdiff += y0.abs_diff(y0n) + y1.abs_diff(y1n);
+
+    let lo = if y0 < y1 { y0 } else { y1 };
+    let hi = if y0 > y1 { y0 } else { y1 };
+    if lo < *luma_lo {
+        *luma_lo = lo;
+    }
+    if hi > *luma_hi {
+        *luma_hi = hi;
+    }
+}
+
+#[inline(always)]
+fn uyvy_health_word_single(
+    w: u32,
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    row_luma: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) {
+    let y0 = (w >> 8) & 0xFF;
+    let y1 = w >> 24;
+
+    *zero_word_count += u32::from(w == 0);
+    *green_uv_count += u32::from((w & 0x00F0_00F0) == 0);
+    *row_luma += y0 + y1;
+
+    let lo = if y0 < y1 { y0 } else { y1 };
+    let hi = if y0 > y1 { y0 } else { y1 };
+    if lo < *luma_lo {
+        *luma_lo = lo;
+    }
+    if hi > *luma_hi {
+        *luma_hi = hi;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn uyvy_health_row_single(
+    row: &[u32],
+    cstep: usize,
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) -> (u32, u32) {
+    let mut row_luma = 0u32;
+    let mut row_words = 0u32;
+    let mut x = 0usize;
+    while x < row.len() {
+        if let Some(&w) = row.get(x) {
+            uyvy_health_word_single(
+                w,
+                zero_word_count,
+                green_uv_count,
+                &mut row_luma,
+                luma_lo,
+                luma_hi,
+            );
+            row_words += 1;
+        }
+        x += cstep;
+    }
+    (row_luma, row_words)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn uyvy_health_row_pair_step2(
+    row: &[u32],
+    next_row: &[u32],
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) -> (u32, u32, u32) {
+    let mut row_luma = 0u32;
+    let mut row_vdiff = 0u32;
+    let (rc, rt) = row.as_chunks::<2>();
+    let (nc, nt) = next_row.as_chunks::<2>();
+    for (r, n) in rc.iter().zip(nc.iter()) {
+        uyvy_health_word_pair(
+            r[0],
+            n[0],
+            zero_word_count,
+            green_uv_count,
+            &mut row_luma,
+            &mut row_vdiff,
+            luma_lo,
+            luma_hi,
+        );
+    }
+    let mut row_words = rc.len() as u32;
+    if let (Some(&w), Some(&wn)) = (rt.first(), nt.first()) {
+        uyvy_health_word_pair(
+            w,
+            wn,
+            zero_word_count,
+            green_uv_count,
+            &mut row_luma,
+            &mut row_vdiff,
+            luma_lo,
+            luma_hi,
+        );
+        row_words += 1;
+    }
+    (row_luma, row_vdiff, row_words)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn uyvy_health_row_pair_strided(
+    row: &[u32],
+    next_row: &[u32],
+    cstep: usize,
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) -> (u32, u32, u32) {
+    let mut row_luma = 0u32;
+    let mut row_vdiff = 0u32;
+    let mut row_words = 0u32;
+    let mut x = 0usize;
+    while x < row.len() {
+        if let (Some(&w), Some(&wn)) = (row.get(x), next_row.get(x)) {
+            uyvy_health_word_pair(
+                w,
+                wn,
+                zero_word_count,
+                green_uv_count,
+                &mut row_luma,
+                &mut row_vdiff,
+                luma_lo,
+                luma_hi,
+            );
+            row_words += 1;
+        }
+        x += cstep;
+    }
+    (row_luma, row_vdiff, row_words)
+}
+
 /// containing `y`, so partitioning `0..height` at any split points and reducing with
 /// [`FrameHealthStats::merge`] yields bit-exact identical results to running `0..height`.
 #[allow(clippy::too_many_arguments)]
@@ -4269,22 +4446,30 @@ pub fn uyvy_frame_health_band(
     row_step: usize,
     col_step_pairs: usize,
 ) -> FrameHealthStats {
-    let pairs = width_px / 2;
+    let pairs = width_px >> 1;
     if pairs == 0 || height == 0 || y_range.is_empty() || src_stride_u32 < pairs {
         return FrameHealthStats::empty();
     }
-    let y_end = y_range.end.min(height);
+    let y_end = if y_range.end < height {
+        y_range.end
+    } else {
+        height
+    };
     if y_range.start >= y_end {
         return FrameHealthStats::empty();
     }
-    let rstep = row_step.max(1);
-    let cstep = col_step_pairs.max(1);
-    let first_y = y_range.start.div_ceil(rstep) * rstep;
+    let rstep = if row_step < 1 { 1 } else { row_step };
+    let cstep = if col_step_pairs < 1 {
+        1
+    } else {
+        col_step_pairs
+    };
+    let first_y = align_up_step(y_range.start, rstep);
     if first_y >= y_end {
         return FrameHealthStats::empty();
     }
-    let last_y = first_y + ((y_end - 1 - first_y) / rstep) * rstep;
-    let max_accessed_row = if last_y + rstep < height {
+    let last_y = last_stepped_row(first_y, y_end, rstep);
+    let max_accessed_row = if last_y.saturating_add(rstep) < height {
         last_y + rstep
     } else {
         last_y
@@ -4299,8 +4484,8 @@ pub fn uyvy_frame_health_band(
         return FrameHealthStats::empty();
     }
 
-    let mut luma_min = 255u32;
-    let mut luma_max = 0u32;
+    let mut luma_lo = 255u32;
+    let mut luma_hi = 0u32;
     let mut luma_sum = 0u64;
     let mut word_count = 0u32;
     let mut zero_word_count = 0u32;
@@ -4308,75 +4493,85 @@ pub fn uyvy_frame_health_band(
     let mut vertical_diff_sum = 0u64;
     let mut vertical_diff_count = 0u32;
 
+    let y_word_step = rstep.wrapping_mul(src_stride_u32);
+    let mut row_off = first_y.wrapping_mul(src_stride_u32);
     let mut y = first_y;
     while y < y_end {
-        let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + pairs];
+        let Some(row) = src_u32.get(row_off..row_off + pairs) else {
+            break;
+        };
+        let next_off = row_off.wrapping_add(y_word_step);
         let mut row_luma = 0u32;
-        let mut row_words = 0u32;
+        let row_words: u32;
 
-        if y + rstep < height {
-            let next_row =
-                &src_u32[(y + rstep) * src_stride_u32..(y + rstep) * src_stride_u32 + pairs];
+        if y + rstep < height
+            && let Some(next_row) = src_u32.get(next_off..next_off + pairs)
+        {
             let mut row_vdiff = 0u32;
-            let mut x = 0usize;
-            while x < pairs {
-                let w = row[x];
-                let wn = next_row[x];
-                let y0 = (w >> 8) & 0xFF;
-                let y1 = w >> 24;
-                let y0n = (wn >> 8) & 0xFF;
-                let y1n = wn >> 24;
-
-                zero_word_count += u32::from(w == 0);
-                green_uv_count += u32::from((w & 0x00F0_00F0) == 0);
-                row_luma += y0 + y1;
-                row_vdiff += y0.abs_diff(y0n) + y1.abs_diff(y1n);
-
-                let lo = if y0 < y1 { y0 } else { y1 };
-                let hi = if y0 > y1 { y0 } else { y1 };
-                if lo < luma_min {
-                    luma_min = lo;
+            if cstep == 1 {
+                for (&w, &wn) in row.iter().zip(next_row.iter()) {
+                    uyvy_health_word_pair(
+                        w,
+                        wn,
+                        &mut zero_word_count,
+                        &mut green_uv_count,
+                        &mut row_luma,
+                        &mut row_vdiff,
+                        &mut luma_lo,
+                        &mut luma_hi,
+                    );
                 }
-                if hi > luma_max {
-                    luma_max = hi;
-                }
-                row_words += 1;
-                x += cstep;
+                row_words = pairs as u32;
+            } else if cstep == 2 {
+                let (rl, rv, rw) = uyvy_health_row_pair_step2(
+                    row,
+                    next_row,
+                    &mut zero_word_count,
+                    &mut green_uv_count,
+                    &mut luma_lo,
+                    &mut luma_hi,
+                );
+                row_luma = rl;
+                row_vdiff = rv;
+                row_words = rw;
+            } else {
+                let (rl, rv, rw) = uyvy_health_row_pair_strided(
+                    row,
+                    next_row,
+                    cstep,
+                    &mut zero_word_count,
+                    &mut green_uv_count,
+                    &mut luma_lo,
+                    &mut luma_hi,
+                );
+                row_luma = rl;
+                row_vdiff = rv;
+                row_words = rw;
             }
             vertical_diff_sum += u64::from(row_vdiff);
             vertical_diff_count += row_words << 1;
         } else {
-            let mut x = 0usize;
-            while x < pairs {
-                let w = row[x];
-                let y0 = (w >> 8) & 0xFF;
-                let y1 = w >> 24;
-
-                zero_word_count += u32::from(w == 0);
-                green_uv_count += u32::from((w & 0x00F0_00F0) == 0);
-                row_luma += y0 + y1;
-
-                let lo = if y0 < y1 { y0 } else { y1 };
-                let hi = if y0 > y1 { y0 } else { y1 };
-                if lo < luma_min {
-                    luma_min = lo;
-                }
-                if hi > luma_max {
-                    luma_max = hi;
-                }
-                row_words += 1;
-                x += cstep;
-            }
+            let (rl, rw) = uyvy_health_row_single(
+                row,
+                cstep,
+                &mut zero_word_count,
+                &mut green_uv_count,
+                &mut luma_lo,
+                &mut luma_hi,
+            );
+            row_luma = rl;
+            row_words = rw;
         }
 
         luma_sum += u64::from(row_luma);
         word_count += row_words;
+        row_off = next_off;
         y += rstep;
     }
 
     FrameHealthStats {
-        luma_min,
-        luma_max,
+        luma_min: luma_lo,
+        luma_max: luma_hi,
         luma_sum,
         sample_count: word_count << 1,
         word_count,
@@ -4385,6 +4580,166 @@ pub fn uyvy_frame_health_band(
         vertical_diff_sum,
         vertical_diff_count,
     }
+}
+
+#[inline(always)]
+fn r8_health_word_pair(
+    w: u32,
+    wn: u32,
+    zero_word_count: &mut u32,
+    row_luma: &mut u32,
+    row_vdiff: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) {
+    let p0 = w & 0xFF;
+    let p1 = (w >> 8) & 0xFF;
+    let p2 = (w >> 16) & 0xFF;
+    let p3 = w >> 24;
+    let q0 = wn & 0xFF;
+    let q1 = (wn >> 8) & 0xFF;
+    let q2 = (wn >> 16) & 0xFF;
+    let q3 = wn >> 24;
+
+    *zero_word_count += u32::from(w == 0);
+    *row_luma += p0 + p1 + p2 + p3;
+    *row_vdiff += p0.abs_diff(q0) + p1.abs_diff(q1) + p2.abs_diff(q2) + p3.abs_diff(q3);
+
+    let lo0 = if p0 < p1 { p0 } else { p1 };
+    let hi0 = if p0 > p1 { p0 } else { p1 };
+    let lo1 = if p2 < p3 { p2 } else { p3 };
+    let hi1 = if p2 > p3 { p2 } else { p3 };
+    let lo = if lo0 < lo1 { lo0 } else { lo1 };
+    let hi = if hi0 > hi1 { hi0 } else { hi1 };
+    if lo < *luma_lo {
+        *luma_lo = lo;
+    }
+    if hi > *luma_hi {
+        *luma_hi = hi;
+    }
+}
+
+#[inline(always)]
+fn r8_health_word_single(
+    w: u32,
+    zero_word_count: &mut u32,
+    row_luma: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) {
+    let p0 = w & 0xFF;
+    let p1 = (w >> 8) & 0xFF;
+    let p2 = (w >> 16) & 0xFF;
+    let p3 = w >> 24;
+
+    *zero_word_count += u32::from(w == 0);
+    *row_luma += p0 + p1 + p2 + p3;
+
+    let lo0 = if p0 < p1 { p0 } else { p1 };
+    let hi0 = if p0 > p1 { p0 } else { p1 };
+    let lo1 = if p2 < p3 { p2 } else { p3 };
+    let hi1 = if p2 > p3 { p2 } else { p3 };
+    let lo = if lo0 < lo1 { lo0 } else { lo1 };
+    let hi = if hi0 > hi1 { hi0 } else { hi1 };
+    if lo < *luma_lo {
+        *luma_lo = lo;
+    }
+    if hi > *luma_hi {
+        *luma_hi = hi;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn r8_health_row_single(
+    row: &[u32],
+    cstep: usize,
+    zero_word_count: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) -> (u32, u32) {
+    let mut row_luma = 0u32;
+    let mut row_words = 0u32;
+    let mut x = 0usize;
+    while x < row.len() {
+        if let Some(&w) = row.get(x) {
+            r8_health_word_single(w, zero_word_count, &mut row_luma, luma_lo, luma_hi);
+            row_words += 1;
+        }
+        x += cstep;
+    }
+    (row_luma, row_words)
+}
+
+#[inline(never)]
+fn r8_health_row_pair_step2(
+    row: &[u32],
+    next_row: &[u32],
+    zero_word_count: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) -> (u32, u32, u32) {
+    let mut row_luma = 0u32;
+    let mut row_vdiff = 0u32;
+    let (rc, rt) = row.as_chunks::<2>();
+    let (nc, nt) = next_row.as_chunks::<2>();
+    for (r, n) in rc.iter().zip(nc.iter()) {
+        r8_health_word_pair(
+            r[0],
+            n[0],
+            zero_word_count,
+            &mut row_luma,
+            &mut row_vdiff,
+            luma_lo,
+            luma_hi,
+        );
+    }
+    let mut row_words = rc.len() as u32;
+    if let (Some(&w), Some(&wn)) = (rt.first(), nt.first()) {
+        r8_health_word_pair(
+            w,
+            wn,
+            zero_word_count,
+            &mut row_luma,
+            &mut row_vdiff,
+            luma_lo,
+            luma_hi,
+        );
+        row_words += 1;
+    }
+    (row_luma, row_vdiff, row_words)
+}
+
+#[cold]
+#[inline(never)]
+fn r8_health_row_pair_strided(
+    row: &[u32],
+    next_row: &[u32],
+    cstep: usize,
+    zero_word_count: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) -> (u32, u32, u32) {
+    let mut row_luma = 0u32;
+    let mut row_vdiff = 0u32;
+    let mut row_words = 0u32;
+    let mut x = 0usize;
+    while x < row.len() {
+        if let (Some(&w), Some(&wn)) = (row.get(x), next_row.get(x)) {
+            r8_health_word_pair(
+                w,
+                wn,
+                zero_word_count,
+                &mut row_luma,
+                &mut row_vdiff,
+                luma_lo,
+                luma_hi,
+            );
+            row_words += 1;
+        }
+        x += cstep;
+    }
+    (row_luma, row_vdiff, row_words)
 }
 
 /// Single-pass `#![no_std]` aligned-`u32` `sb = 0` frame-health statistics over rows `y_range` of
@@ -4404,22 +4759,30 @@ pub fn r8_frame_health_band(
     row_step: usize,
     col_step_words: usize,
 ) -> FrameHealthStats {
-    let words = width_px / 4;
+    let words = width_px >> 2;
     if words == 0 || height == 0 || y_range.is_empty() || src_stride_u32 < words {
         return FrameHealthStats::empty();
     }
-    let y_end = y_range.end.min(height);
+    let y_end = if y_range.end < height {
+        y_range.end
+    } else {
+        height
+    };
     if y_range.start >= y_end {
         return FrameHealthStats::empty();
     }
-    let rstep = row_step.max(1);
-    let cstep = col_step_words.max(1);
-    let first_y = y_range.start.div_ceil(rstep) * rstep;
+    let rstep = if row_step < 1 { 1 } else { row_step };
+    let cstep = if col_step_words < 1 {
+        1
+    } else {
+        col_step_words
+    };
+    let first_y = align_up_step(y_range.start, rstep);
     if first_y >= y_end {
         return FrameHealthStats::empty();
     }
-    let last_y = first_y + ((y_end - 1 - first_y) / rstep) * rstep;
-    let max_accessed_row = if last_y + rstep < height {
+    let last_y = last_stepped_row(first_y, y_end, rstep);
+    let max_accessed_row = if last_y.saturating_add(rstep) < height {
         last_y + rstep
     } else {
         last_y
@@ -4434,95 +4797,84 @@ pub fn r8_frame_health_band(
         return FrameHealthStats::empty();
     }
 
-    let mut luma_min = 255u32;
-    let mut luma_max = 0u32;
+    let mut luma_lo = 255u32;
+    let mut luma_hi = 0u32;
     let mut luma_sum = 0u64;
     let mut word_count = 0u32;
     let mut zero_word_count = 0u32;
     let mut vertical_diff_sum = 0u64;
     let mut vertical_diff_count = 0u32;
 
+    let y_word_step = rstep.wrapping_mul(src_stride_u32);
+    let mut row_off = first_y.wrapping_mul(src_stride_u32);
     let mut y = first_y;
     while y < y_end {
-        let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + words];
+        let Some(row) = src_u32.get(row_off..row_off + words) else {
+            break;
+        };
+        let next_off = row_off.wrapping_add(y_word_step);
         let mut row_luma = 0u32;
-        let mut row_words = 0u32;
+        let row_words: u32;
 
-        if y + rstep < height {
-            let next_row =
-                &src_u32[(y + rstep) * src_stride_u32..(y + rstep) * src_stride_u32 + words];
+        if y + rstep < height
+            && let Some(next_row) = src_u32.get(next_off..next_off + words)
+        {
             let mut row_vdiff = 0u32;
-            let mut x = 0usize;
-            while x < words {
-                let w = row[x];
-                let wn = next_row[x];
-                let p0 = w & 0xFF;
-                let p1 = (w >> 8) & 0xFF;
-                let p2 = (w >> 16) & 0xFF;
-                let p3 = w >> 24;
-                let q0 = wn & 0xFF;
-                let q1 = (wn >> 8) & 0xFF;
-                let q2 = (wn >> 16) & 0xFF;
-                let q3 = wn >> 24;
-
-                zero_word_count += u32::from(w == 0);
-                row_luma += p0 + p1 + p2 + p3;
-                row_vdiff += p0.abs_diff(q0) + p1.abs_diff(q1) + p2.abs_diff(q2) + p3.abs_diff(q3);
-
-                let lo0 = if p0 < p1 { p0 } else { p1 };
-                let hi0 = if p0 > p1 { p0 } else { p1 };
-                let lo1 = if p2 < p3 { p2 } else { p3 };
-                let hi1 = if p2 > p3 { p2 } else { p3 };
-                let lo = if lo0 < lo1 { lo0 } else { lo1 };
-                let hi = if hi0 > hi1 { hi0 } else { hi1 };
-                if lo < luma_min {
-                    luma_min = lo;
+            if cstep == 1 {
+                for (&w, &wn) in row.iter().zip(next_row.iter()) {
+                    r8_health_word_pair(
+                        w,
+                        wn,
+                        &mut zero_word_count,
+                        &mut row_luma,
+                        &mut row_vdiff,
+                        &mut luma_lo,
+                        &mut luma_hi,
+                    );
                 }
-                if hi > luma_max {
-                    luma_max = hi;
-                }
-                row_words += 1;
-                x += cstep;
+                row_words = words as u32;
+            } else if cstep == 2 {
+                let (rl, rv, rw) = r8_health_row_pair_step2(
+                    row,
+                    next_row,
+                    &mut zero_word_count,
+                    &mut luma_lo,
+                    &mut luma_hi,
+                );
+                row_luma = rl;
+                row_vdiff = rv;
+                row_words = rw;
+            } else {
+                let (rl, rv, rw) = r8_health_row_pair_strided(
+                    row,
+                    next_row,
+                    cstep,
+                    &mut zero_word_count,
+                    &mut luma_lo,
+                    &mut luma_hi,
+                );
+                row_luma = rl;
+                row_vdiff = rv;
+                row_words = rw;
             }
             vertical_diff_sum += u64::from(row_vdiff);
             vertical_diff_count += row_words << 2;
         } else {
-            let mut x = 0usize;
-            while x < words {
-                let w = row[x];
-                let p0 = w & 0xFF;
-                let p1 = (w >> 8) & 0xFF;
-                let p2 = (w >> 16) & 0xFF;
-                let p3 = w >> 24;
-
-                zero_word_count += u32::from(w == 0);
-                row_luma += p0 + p1 + p2 + p3;
-
-                let lo0 = if p0 < p1 { p0 } else { p1 };
-                let hi0 = if p0 > p1 { p0 } else { p1 };
-                let lo1 = if p2 < p3 { p2 } else { p3 };
-                let hi1 = if p2 > p3 { p2 } else { p3 };
-                let lo = if lo0 < lo1 { lo0 } else { lo1 };
-                let hi = if hi0 > hi1 { hi0 } else { hi1 };
-                if lo < luma_min {
-                    luma_min = lo;
-                }
-                if hi > luma_max {
-                    luma_max = hi;
-                }
-                row_words += 1;
-                x += cstep;
-            }
+            let (rl, rw) =
+                r8_health_row_single(row, cstep, &mut zero_word_count, &mut luma_lo, &mut luma_hi);
+            row_luma = rl;
+            row_words = rw;
         }
 
         luma_sum += u64::from(row_luma);
         word_count += row_words;
+        row_off = next_off;
         y += rstep;
     }
 
     FrameHealthStats {
-        luma_min,
-        luma_max,
+        luma_min: luma_lo,
+        luma_max: luma_hi,
         luma_sum,
         sample_count: word_count << 2,
         word_count,
@@ -4533,17 +4885,216 @@ pub fn r8_frame_health_band(
     }
 }
 
+const RGB565_LUMA_R: [u16; 32] = {
+    let mut t = [0u16; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        let r = (i << 3) | (i >> 2);
+        t[i] = (77 * r + 128) as u16;
+        i += 1;
+    }
+    t
+};
+
+const RGB565_LUMA_G: [u16; 64] = {
+    let mut t = [0u16; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        let g = (i << 2) | (i >> 4);
+        t[i] = (150 * g) as u16;
+        i += 1;
+    }
+    t
+};
+
+const RGB565_LUMA_B: [u16; 32] = {
+    let mut t = [0u16; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        let b = (i << 3) | (i >> 2);
+        t[i] = (29 * b) as u16;
+        i += 1;
+    }
+    t
+};
+
 /// Fast full-range BT.601 luma (`0..=255`) from one little-endian `RGB565` pixel in the low 16
 /// bits of `u32` (pure 32-bit integer arithmetic, zero float, `sb = 0`).
 #[inline(always)]
 const fn rgb565_le_luma_u32(px: u32) -> u32 {
-    let r5 = (px >> 11) & 0x1F;
-    let g6 = (px >> 5) & 0x3F;
-    let b5 = px & 0x1F;
-    let r = (r5 << 3) | (r5 >> 2);
-    let g = (g6 << 2) | (g6 >> 4);
-    let b = (b5 << 3) | (b5 >> 2);
-    (77 * r + 150 * g + 29 * b + 128) >> 8
+    let r = RGB565_LUMA_R[((px >> 11) & 0x1F) as usize] as u32;
+    let g = RGB565_LUMA_G[((px >> 5) & 0x3F) as usize] as u32;
+    let b = RGB565_LUMA_B[(px & 0x1F) as usize] as u32;
+    (r + g + b) >> 8
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn rgb565_health_word_pair(
+    w: u32,
+    wn: u32,
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    row_luma: &mut u32,
+    row_vdiff: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) {
+    let y0 = rgb565_le_luma_u32(w & 0xFFFF);
+    let y1 = rgb565_le_luma_u32(w >> 16);
+    let y0n = rgb565_le_luma_u32(wn & 0xFFFF);
+    let y1n = rgb565_le_luma_u32(wn >> 16);
+
+    *zero_word_count += u32::from(w == 0);
+    let pure_green = (w & 0xF81F_F81F) == 0 && (w & 0x07E0) != 0 && (w & 0x07E0_0000) != 0;
+    *green_uv_count += u32::from(pure_green);
+    *row_luma += y0 + y1;
+    *row_vdiff += y0.abs_diff(y0n) + y1.abs_diff(y1n);
+
+    let lo = if y0 < y1 { y0 } else { y1 };
+    let hi = if y0 > y1 { y0 } else { y1 };
+    if lo < *luma_lo {
+        *luma_lo = lo;
+    }
+    if hi > *luma_hi {
+        *luma_hi = hi;
+    }
+}
+
+#[inline(always)]
+fn rgb565_health_word_single(
+    w: u32,
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    row_luma: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) {
+    let y0 = rgb565_le_luma_u32(w & 0xFFFF);
+    let y1 = rgb565_le_luma_u32(w >> 16);
+
+    *zero_word_count += u32::from(w == 0);
+    let pure_green = (w & 0xF81F_F81F) == 0 && (w & 0x07E0) != 0 && (w & 0x07E0_0000) != 0;
+    *green_uv_count += u32::from(pure_green);
+    *row_luma += y0 + y1;
+
+    let lo = if y0 < y1 { y0 } else { y1 };
+    let hi = if y0 > y1 { y0 } else { y1 };
+    if lo < *luma_lo {
+        *luma_lo = lo;
+    }
+    if hi > *luma_hi {
+        *luma_hi = hi;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rgb565_health_row_single(
+    row: &[u32],
+    cstep: usize,
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) -> (u32, u32) {
+    let mut row_luma = 0u32;
+    let mut row_words = 0u32;
+    let mut x = 0usize;
+    while x < row.len() {
+        if let Some(&w) = row.get(x) {
+            rgb565_health_word_single(
+                w,
+                zero_word_count,
+                green_uv_count,
+                &mut row_luma,
+                luma_lo,
+                luma_hi,
+            );
+            row_words += 1;
+        }
+        x += cstep;
+    }
+    (row_luma, row_words)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rgb565_health_row_pair_step2(
+    row: &[u32],
+    next_row: &[u32],
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) -> (u32, u32, u32) {
+    let mut row_luma = 0u32;
+    let mut row_vdiff = 0u32;
+    let (rc, rt) = row.as_chunks::<2>();
+    let (nc, nt) = next_row.as_chunks::<2>();
+    for (r, n) in rc.iter().zip(nc.iter()) {
+        rgb565_health_word_pair(
+            r[0],
+            n[0],
+            zero_word_count,
+            green_uv_count,
+            &mut row_luma,
+            &mut row_vdiff,
+            luma_lo,
+            luma_hi,
+        );
+    }
+    let mut row_words = rc.len() as u32;
+    if let (Some(&w), Some(&wn)) = (rt.first(), nt.first()) {
+        rgb565_health_word_pair(
+            w,
+            wn,
+            zero_word_count,
+            green_uv_count,
+            &mut row_luma,
+            &mut row_vdiff,
+            luma_lo,
+            luma_hi,
+        );
+        row_words += 1;
+    }
+    (row_luma, row_vdiff, row_words)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rgb565_health_row_pair_strided(
+    row: &[u32],
+    next_row: &[u32],
+    cstep: usize,
+    zero_word_count: &mut u32,
+    green_uv_count: &mut u32,
+    luma_lo: &mut u32,
+    luma_hi: &mut u32,
+) -> (u32, u32, u32) {
+    let mut row_luma = 0u32;
+    let mut row_vdiff = 0u32;
+    let mut row_words = 0u32;
+    let mut x = 0usize;
+    while x < row.len() {
+        if let (Some(&w), Some(&wn)) = (row.get(x), next_row.get(x)) {
+            rgb565_health_word_pair(
+                w,
+                wn,
+                zero_word_count,
+                green_uv_count,
+                &mut row_luma,
+                &mut row_vdiff,
+                luma_lo,
+                luma_hi,
+            );
+            row_words += 1;
+        }
+        x += cstep;
+    }
+    (row_luma, row_vdiff, row_words)
 }
 
 /// Single-pass `#![no_std]` aligned-`u32` `sb = 0` frame-health statistics over rows `y_range` of
@@ -4564,22 +5115,30 @@ pub fn rgb565_le_frame_health_band(
     row_step: usize,
     col_step_pairs: usize,
 ) -> FrameHealthStats {
-    let pairs = width_px / 2;
+    let pairs = width_px >> 1;
     if pairs == 0 || height == 0 || y_range.is_empty() || src_stride_u32 < pairs {
         return FrameHealthStats::empty();
     }
-    let y_end = y_range.end.min(height);
+    let y_end = if y_range.end < height {
+        y_range.end
+    } else {
+        height
+    };
     if y_range.start >= y_end {
         return FrameHealthStats::empty();
     }
-    let rstep = row_step.max(1);
-    let cstep = col_step_pairs.max(1);
-    let first_y = y_range.start.div_ceil(rstep) * rstep;
+    let rstep = if row_step < 1 { 1 } else { row_step };
+    let cstep = if col_step_pairs < 1 {
+        1
+    } else {
+        col_step_pairs
+    };
+    let first_y = align_up_step(y_range.start, rstep);
     if first_y >= y_end {
         return FrameHealthStats::empty();
     }
-    let last_y = first_y + ((y_end - 1 - first_y) / rstep) * rstep;
-    let max_accessed_row = if last_y + rstep < height {
+    let last_y = last_stepped_row(first_y, y_end, rstep);
+    let max_accessed_row = if last_y.saturating_add(rstep) < height {
         last_y + rstep
     } else {
         last_y
@@ -4594,8 +5153,8 @@ pub fn rgb565_le_frame_health_band(
         return FrameHealthStats::empty();
     }
 
-    let mut luma_min = 255u32;
-    let mut luma_max = 0u32;
+    let mut luma_lo = 255u32;
+    let mut luma_hi = 0u32;
     let mut luma_sum = 0u64;
     let mut word_count = 0u32;
     let mut zero_word_count = 0u32;
@@ -4603,80 +5162,85 @@ pub fn rgb565_le_frame_health_band(
     let mut vertical_diff_sum = 0u64;
     let mut vertical_diff_count = 0u32;
 
+    let y_word_step = rstep.wrapping_mul(src_stride_u32);
+    let mut row_off = first_y.wrapping_mul(src_stride_u32);
     let mut y = first_y;
     while y < y_end {
-        let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + pairs];
+        let Some(row) = src_u32.get(row_off..row_off + pairs) else {
+            break;
+        };
+        let next_off = row_off.wrapping_add(y_word_step);
         let mut row_luma = 0u32;
-        let mut row_words = 0u32;
+        let row_words: u32;
 
-        if y + rstep < height {
-            let next_row =
-                &src_u32[(y + rstep) * src_stride_u32..(y + rstep) * src_stride_u32 + pairs];
+        if y + rstep < height
+            && let Some(next_row) = src_u32.get(next_off..next_off + pairs)
+        {
             let mut row_vdiff = 0u32;
-            let mut x = 0usize;
-            while x < pairs {
-                let w = row[x];
-                let wn = next_row[x];
-                let y0 = rgb565_le_luma_u32(w & 0xFFFF);
-                let y1 = rgb565_le_luma_u32(w >> 16);
-                let y0n = rgb565_le_luma_u32(wn & 0xFFFF);
-                let y1n = rgb565_le_luma_u32(wn >> 16);
-
-                zero_word_count += u32::from(w == 0);
-                // Pure green in RGB565 LE: R == 0 && B == 0 (`px & 0xF81F == 0`) and G > 0.
-                let pure_green =
-                    (w & 0xF81F_F81F) == 0 && (w & 0x07E0) != 0 && (w & 0x07E0_0000) != 0;
-                green_uv_count += u32::from(pure_green);
-                row_luma += y0 + y1;
-                row_vdiff += y0.abs_diff(y0n) + y1.abs_diff(y1n);
-
-                let lo = if y0 < y1 { y0 } else { y1 };
-                let hi = if y0 > y1 { y0 } else { y1 };
-                if lo < luma_min {
-                    luma_min = lo;
+            if cstep == 1 {
+                for (&w, &wn) in row.iter().zip(next_row.iter()) {
+                    rgb565_health_word_pair(
+                        w,
+                        wn,
+                        &mut zero_word_count,
+                        &mut green_uv_count,
+                        &mut row_luma,
+                        &mut row_vdiff,
+                        &mut luma_lo,
+                        &mut luma_hi,
+                    );
                 }
-                if hi > luma_max {
-                    luma_max = hi;
-                }
-                row_words += 1;
-                x += cstep;
+                row_words = pairs as u32;
+            } else if cstep == 2 {
+                let (rl, rv, rw) = rgb565_health_row_pair_step2(
+                    row,
+                    next_row,
+                    &mut zero_word_count,
+                    &mut green_uv_count,
+                    &mut luma_lo,
+                    &mut luma_hi,
+                );
+                row_luma = rl;
+                row_vdiff = rv;
+                row_words = rw;
+            } else {
+                let (rl, rv, rw) = rgb565_health_row_pair_strided(
+                    row,
+                    next_row,
+                    cstep,
+                    &mut zero_word_count,
+                    &mut green_uv_count,
+                    &mut luma_lo,
+                    &mut luma_hi,
+                );
+                row_luma = rl;
+                row_vdiff = rv;
+                row_words = rw;
             }
             vertical_diff_sum += u64::from(row_vdiff);
             vertical_diff_count += row_words << 1;
         } else {
-            let mut x = 0usize;
-            while x < pairs {
-                let w = row[x];
-                let y0 = rgb565_le_luma_u32(w & 0xFFFF);
-                let y1 = rgb565_le_luma_u32(w >> 16);
-
-                zero_word_count += u32::from(w == 0);
-                let pure_green =
-                    (w & 0xF81F_F81F) == 0 && (w & 0x07E0) != 0 && (w & 0x07E0_0000) != 0;
-                green_uv_count += u32::from(pure_green);
-                row_luma += y0 + y1;
-
-                let lo = if y0 < y1 { y0 } else { y1 };
-                let hi = if y0 > y1 { y0 } else { y1 };
-                if lo < luma_min {
-                    luma_min = lo;
-                }
-                if hi > luma_max {
-                    luma_max = hi;
-                }
-                row_words += 1;
-                x += cstep;
-            }
+            let (rl, rw) = rgb565_health_row_single(
+                row,
+                cstep,
+                &mut zero_word_count,
+                &mut green_uv_count,
+                &mut luma_lo,
+                &mut luma_hi,
+            );
+            row_luma = rl;
+            row_words = rw;
         }
 
         luma_sum += u64::from(row_luma);
         word_count += row_words;
+        row_off = next_off;
         y += rstep;
     }
 
     FrameHealthStats {
-        luma_min,
-        luma_max,
+        luma_min: luma_lo,
+        luma_max: luma_hi,
         luma_sum,
         sample_count: word_count << 1,
         word_count,
@@ -16112,6 +16676,77 @@ pub fn rgb565_fill_rect_u32(
 /// Uses 4x-unrolled aligned 32-bit loads and stores (`8` pixels per interior iteration) for both
 /// same-parity direct word copies and opposite-parity register-shifted copies, handling arbitrary
 /// odd coordinates, odd widths, and odd strides cleanly. Cleanly clips
+#[inline(always)]
+fn copy_u32_words_4x(src: &[u32], dst: &mut [u32]) {
+    let (sc, st) = src.as_chunks::<4>();
+    let (dc, dt) = dst.as_chunks_mut::<4>();
+    for (d, s) in dc.iter_mut().zip(sc.iter()) {
+        d[0] = s[0];
+        d[1] = s[1];
+        d[2] = s[2];
+        d[3] = s[3];
+    }
+    for (d, &s) in dt.iter_mut().zip(st.iter()) {
+        *d = s;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn rgb565_blit_rect_odd_parity_row_u32(
+    src_u32: &[u32],
+    dst_u32: &mut [u32],
+    mut s_px: usize,
+    mut d_px: usize,
+    mut rem: usize,
+) {
+    if (d_px & 1) != 0 {
+        if let Some(&sw_val) = src_u32.get(s_px >> 1) {
+            set_rgb565_edge_px_u32(dst_u32, d_px, sw_val & 0xFFFF);
+        }
+        s_px += 1;
+        d_px += 1;
+        rem -= 1;
+    }
+    if rem == 0 {
+        return;
+    }
+    let sw = s_px >> 1;
+    let dw = d_px >> 1;
+    let pairs = rem >> 1;
+    let Some(&first_src) = src_u32.get(sw) else {
+        return;
+    };
+    let mut prev = first_src;
+    if pairs != 0
+        && let (Some(src_span), Some(dst_span)) = (
+            src_u32.get(sw + 1..sw + 1 + pairs),
+            dst_u32.get_mut(dw..dw + pairs),
+        )
+    {
+        let (sc, st) = src_span.as_chunks::<4>();
+        let (dc, dt) = dst_span.as_chunks_mut::<4>();
+        for (d, s) in dc.iter_mut().zip(sc.iter()) {
+            let w1 = s[0];
+            let w2 = s[1];
+            let w3 = s[2];
+            let w4 = s[3];
+            d[0] = (prev >> 16) | (w1 << 16);
+            d[1] = (w1 >> 16) | (w2 << 16);
+            d[2] = (w2 >> 16) | (w3 << 16);
+            d[3] = (w3 >> 16) | (w4 << 16);
+            prev = w4;
+        }
+        for (d, &cur) in dt.iter_mut().zip(st.iter()) {
+            *d = (prev >> 16) | (cur << 16);
+            prev = cur;
+        }
+    }
+    if (rem & 1) != 0 {
+        set_rgb565_edge_px_u32(dst_u32, d_px + (pairs << 1), prev >> 16);
+    }
+}
+
 /// `(dst_x, dst_y, rect_w, rect_h)` to `(dst_width_px, dst_height)`. Returns `0` without writing
 /// on empty, out-of-bounds, or truncated buffers (zero floats, zero 64-bit helpers, zero
 /// `core::fmt`, `sb = 0`, interior `sh = 0`).
@@ -16174,8 +16809,28 @@ pub fn rgb565_blit_rect_u32(
         return 0;
     }
 
-    let mut s_row_px = src_y * src_stride_px + src_x;
-    let mut d_row_px = dst_y * dst_stride_px + dst_x;
+    if ((src_x | dst_x | src_stride_px | dst_stride_px | cw) & 1) == 0 {
+        let s_stride_w = src_stride_px >> 1;
+        let d_stride_w = dst_stride_px >> 1;
+        let pairs = cw >> 1;
+        let mut sw = src_y.wrapping_mul(s_stride_w).wrapping_add(src_x >> 1);
+        let mut dw = dst_y.wrapping_mul(d_stride_w).wrapping_add(dst_x >> 1);
+        let mut dy = 0usize;
+        while dy < ch {
+            if let (Some(ss), Some(ds)) =
+                (src_u32.get(sw..sw + pairs), dst_u32.get_mut(dw..dw + pairs))
+            {
+                copy_u32_words_4x(ss, ds);
+            }
+            sw = sw.wrapping_add(s_stride_w);
+            dw = dw.wrapping_add(d_stride_w);
+            dy += 1;
+        }
+        return cw.wrapping_mul(ch);
+    }
+
+    let mut s_row_px = src_y.wrapping_mul(src_stride_px).wrapping_add(src_x);
+    let mut d_row_px = dst_y.wrapping_mul(dst_stride_px).wrapping_add(dst_x);
     let mut dy = 0usize;
     while dy < ch {
         let mut s_px = s_row_px;
@@ -16183,11 +16838,10 @@ pub fn rgb565_blit_rect_u32(
         let mut rem = cw;
 
         if ((s_px ^ d_px) & 1) == 0 {
-            // Same pixel parity: direct 4x-unrolled word copies.
             if (d_px & 1) != 0 {
-                let sw = s_px >> 1;
-                let dw = d_px >> 1;
-                dst_u32[dw] = (dst_u32[dw] & 0x0000_FFFF) | (src_u32[sw] & 0xFFFF_0000);
+                if let Some(&sw_val) = src_u32.get(s_px >> 1) {
+                    set_rgb565_edge_px_u32(dst_u32, d_px, sw_val >> 16);
+                }
                 s_px += 1;
                 d_px += 1;
                 rem -= 1;
@@ -16195,78 +16849,27 @@ pub fn rgb565_blit_rect_u32(
             let sw = s_px >> 1;
             let dw = d_px >> 1;
             let pairs = rem >> 1;
-            if pairs != 0 {
-                let (sc, st) = src_u32[sw..sw + pairs].as_chunks::<4>();
-                let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
-                for (d, s) in dc.iter_mut().zip(sc.iter()) {
-                    d[0] = s[0];
-                    d[1] = s[1];
-                    d[2] = s[2];
-                    d[3] = s[3];
-                }
-                let tlen = st.len();
-                if tlen >= 1 {
-                    dt[0] = st[0];
-                    if tlen >= 2 {
-                        dt[1] = st[1];
-                        if tlen >= 3 {
-                            dt[2] = st[2];
-                        }
-                    }
-                }
+            if pairs != 0
+                && let (Some(ss), Some(ds)) =
+                    (src_u32.get(sw..sw + pairs), dst_u32.get_mut(dw..dw + pairs))
+            {
+                copy_u32_words_4x(ss, ds);
             }
-            if (rem & 1) != 0 {
-                let sw_t = sw + pairs;
-                let dw_t = dw + pairs;
-                dst_u32[dw_t] = (dst_u32[dw_t] & 0xFFFF_0000) | (src_u32[sw_t] & 0x0000_FFFF);
+            if (rem & 1) != 0
+                && let Some(&sw_val) = src_u32.get(sw + pairs)
+            {
+                set_rgb565_edge_px_u32(dst_u32, d_px + (pairs << 1), sw_val & 0xFFFF);
             }
         } else {
-            // Opposite pixel parity: 4x-unrolled register-shifted word copies.
-            if (d_px & 1) != 0 {
-                let sw = s_px >> 1;
-                let dw = d_px >> 1;
-                dst_u32[dw] = (dst_u32[dw] & 0x0000_FFFF) | ((src_u32[sw] & 0x0000_FFFF) << 16);
-                s_px += 1;
-                d_px += 1;
-                rem -= 1;
-            }
-            if rem != 0 {
-                let sw = s_px >> 1;
-                let dw = d_px >> 1;
-                let pairs = rem >> 1;
-                let mut prev = src_u32[sw];
-                if pairs != 0 {
-                    let (sc, st) = src_u32[sw + 1..sw + 1 + pairs].as_chunks::<4>();
-                    let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
-                    for (d, s) in dc.iter_mut().zip(sc.iter()) {
-                        let w1 = s[0];
-                        let w2 = s[1];
-                        let w3 = s[2];
-                        let w4 = s[3];
-                        d[0] = (prev >> 16) | (w1 << 16);
-                        d[1] = (w1 >> 16) | (w2 << 16);
-                        d[2] = (w2 >> 16) | (w3 << 16);
-                        d[3] = (w3 >> 16) | (w4 << 16);
-                        prev = w4;
-                    }
-                    for (d, &cur) in dt.iter_mut().zip(st.iter()) {
-                        *d = (prev >> 16) | (cur << 16);
-                        prev = cur;
-                    }
-                }
-                if (rem & 1) != 0 {
-                    let dw_t = dw + pairs;
-                    dst_u32[dw_t] = (dst_u32[dw_t] & 0xFFFF_0000) | (prev >> 16);
-                }
-            }
+            rgb565_blit_rect_odd_parity_row_u32(src_u32, dst_u32, s_px, d_px, rem);
         }
 
-        s_row_px += src_stride_px;
-        d_row_px += dst_stride_px;
+        s_row_px = s_row_px.wrapping_add(src_stride_px);
+        d_row_px = d_row_px.wrapping_add(dst_stride_px);
         dy += 1;
     }
 
-    cw * ch
+    cw.wrapping_mul(ch)
 }
 
 #[inline(always)]
@@ -16279,13 +16882,71 @@ fn blit_colorkey_pair(dst_slot: &mut u32, packed_src: u32, key_u32: u32, key_pai
     if lo != key_u32 && hi != key_u32 {
         *dst_slot = packed_src;
         2
-    } else if lo != key_u32 {
-        *dst_slot = (*dst_slot & 0xFFFF_0000) | lo;
-        1
     } else {
-        *dst_slot = (*dst_slot & 0x0000_FFFF) | (packed_src & 0xFFFF_0000);
+        let cur = *dst_slot;
+        let mask = if lo != key_u32 {
+            0x0000_FFFFu32
+        } else {
+            0xFFFF_0000u32
+        };
+        *dst_slot = cur ^ ((cur ^ packed_src) & mask);
         1
     }
+}
+
+#[cold]
+#[inline(never)]
+fn rgb565_blit_colorkey_odd_parity_row_u32(
+    src_u32: &[u32],
+    dst_u32: &mut [u32],
+    mut s_px: usize,
+    mut d_px: usize,
+    mut rem: usize,
+    key_u32: u32,
+    key_pair: u32,
+) -> usize {
+    let mut written = 0usize;
+    if (d_px & 1) != 0 {
+        if let Some(&sw_val) = src_u32.get(s_px >> 1) {
+            let px = sw_val & 0xFFFF;
+            if px != key_u32 {
+                set_rgb565_edge_px_u32(dst_u32, d_px, px);
+                written += 1;
+            }
+        }
+        s_px += 1;
+        d_px += 1;
+        rem -= 1;
+    }
+    if rem == 0 {
+        return written;
+    }
+    let sw = s_px >> 1;
+    let dw = d_px >> 1;
+    let pairs = rem >> 1;
+    let Some(&first_src) = src_u32.get(sw) else {
+        return written;
+    };
+    let mut prev = first_src;
+    if pairs != 0
+        && let (Some(ss), Some(ds)) = (
+            src_u32.get(sw + 1..sw + 1 + pairs),
+            dst_u32.get_mut(dw..dw + pairs),
+        )
+    {
+        for (d, &cur) in ds.iter_mut().zip(ss.iter()) {
+            written += blit_colorkey_pair(d, (prev >> 16) | (cur << 16), key_u32, key_pair);
+            prev = cur;
+        }
+    }
+    if (rem & 1) != 0 {
+        let px = prev >> 16;
+        if px != key_u32 {
+            set_rgb565_edge_px_u32(dst_u32, d_px + (pairs << 1), px);
+            written += 1;
+        }
+    }
+    written
 }
 
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, interior `sh = 0`) transparent color-key `RGB565`
@@ -16363,8 +17024,8 @@ pub fn rgb565_blit_colorkey_u32(
     let key_pair = key_u32 | (key_u32 << 16);
     let mut written = 0usize;
 
-    let mut s_row_px = src_y * src_stride_px + src_x;
-    let mut d_row_px = dst_y * dst_stride_px + dst_x;
+    let mut s_row_px = src_y.wrapping_mul(src_stride_px).wrapping_add(src_x);
+    let mut d_row_px = dst_y.wrapping_mul(dst_stride_px).wrapping_add(dst_x);
     let mut dy = 0usize;
     while dy < ch {
         let mut s_px = s_row_px;
@@ -16373,11 +17034,12 @@ pub fn rgb565_blit_colorkey_u32(
 
         if ((s_px ^ d_px) & 1) == 0 {
             if (d_px & 1) != 0 {
-                let px = src_u32[s_px >> 1] >> 16;
-                if px != key_u32 {
-                    let dw = d_px >> 1;
-                    dst_u32[dw] = (dst_u32[dw] & 0x0000_FFFF) | (px << 16);
-                    written += 1;
+                if let Some(&sw_val) = src_u32.get(s_px >> 1) {
+                    let px = sw_val >> 16;
+                    if px != key_u32 {
+                        set_rgb565_edge_px_u32(dst_u32, d_px, px);
+                        written += 1;
+                    }
                 }
                 s_px += 1;
                 d_px += 1;
@@ -16386,97 +17048,37 @@ pub fn rgb565_blit_colorkey_u32(
             let sw = s_px >> 1;
             let dw = d_px >> 1;
             let pairs = rem >> 1;
-            if pairs != 0 {
-                let (sc, st) = src_u32[sw..sw + pairs].as_chunks::<4>();
-                let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
+            if pairs != 0
+                && let (Some(ss), Some(ds)) =
+                    (src_u32.get(sw..sw + pairs), dst_u32.get_mut(dw..dw + pairs))
+            {
+                let (sc, st) = ss.as_chunks::<2>();
+                let (dc, dt) = ds.as_chunks_mut::<2>();
                 for (d, s) in dc.iter_mut().zip(sc.iter()) {
                     written += blit_colorkey_pair(&mut d[0], s[0], key_u32, key_pair);
                     written += blit_colorkey_pair(&mut d[1], s[1], key_u32, key_pair);
-                    written += blit_colorkey_pair(&mut d[2], s[2], key_u32, key_pair);
-                    written += blit_colorkey_pair(&mut d[3], s[3], key_u32, key_pair);
                 }
                 for (d, &s) in dt.iter_mut().zip(st.iter()) {
                     written += blit_colorkey_pair(d, s, key_u32, key_pair);
                 }
             }
-            if (rem & 1) != 0 {
-                let px = src_u32[sw + pairs] & 0xFFFF;
+            if (rem & 1) != 0
+                && let Some(&sw_val) = src_u32.get(sw + pairs)
+            {
+                let px = sw_val & 0xFFFF;
                 if px != key_u32 {
-                    let dw_t = dw + pairs;
-                    dst_u32[dw_t] = (dst_u32[dw_t] & 0xFFFF_0000) | px;
+                    set_rgb565_edge_px_u32(dst_u32, d_px + (pairs << 1), px);
                     written += 1;
                 }
             }
         } else {
-            if (d_px & 1) != 0 {
-                let px = src_u32[s_px >> 1] & 0xFFFF;
-                if px != key_u32 {
-                    let dw = d_px >> 1;
-                    dst_u32[dw] = (dst_u32[dw] & 0x0000_FFFF) | (px << 16);
-                    written += 1;
-                }
-                s_px += 1;
-                d_px += 1;
-                rem -= 1;
-            }
-            if rem != 0 {
-                let sw = s_px >> 1;
-                let dw = d_px >> 1;
-                let pairs = rem >> 1;
-                let mut prev = src_u32[sw];
-                if pairs != 0 {
-                    let (sc, st) = src_u32[sw + 1..sw + 1 + pairs].as_chunks::<4>();
-                    let (dc, dt) = dst_u32[dw..dw + pairs].as_chunks_mut::<4>();
-                    for (d, s) in dc.iter_mut().zip(sc.iter()) {
-                        let w1 = s[0];
-                        let w2 = s[1];
-                        let w3 = s[2];
-                        let w4 = s[3];
-                        written += blit_colorkey_pair(
-                            &mut d[0],
-                            (prev >> 16) | (w1 << 16),
-                            key_u32,
-                            key_pair,
-                        );
-                        written += blit_colorkey_pair(
-                            &mut d[1],
-                            (w1 >> 16) | (w2 << 16),
-                            key_u32,
-                            key_pair,
-                        );
-                        written += blit_colorkey_pair(
-                            &mut d[2],
-                            (w2 >> 16) | (w3 << 16),
-                            key_u32,
-                            key_pair,
-                        );
-                        written += blit_colorkey_pair(
-                            &mut d[3],
-                            (w3 >> 16) | (w4 << 16),
-                            key_u32,
-                            key_pair,
-                        );
-                        prev = w4;
-                    }
-                    for (d, &cur) in dt.iter_mut().zip(st.iter()) {
-                        written +=
-                            blit_colorkey_pair(d, (prev >> 16) | (cur << 16), key_u32, key_pair);
-                        prev = cur;
-                    }
-                }
-                if (rem & 1) != 0 {
-                    let px = prev >> 16;
-                    if px != key_u32 {
-                        let dw_t = dw + pairs;
-                        dst_u32[dw_t] = (dst_u32[dw_t] & 0xFFFF_0000) | px;
-                        written += 1;
-                    }
-                }
-            }
+            written += rgb565_blit_colorkey_odd_parity_row_u32(
+                src_u32, dst_u32, s_px, d_px, rem, key_u32, key_pair,
+            );
         }
 
-        s_row_px += src_stride_px;
-        d_row_px += dst_stride_px;
+        s_row_px = s_row_px.wrapping_add(src_stride_px);
+        d_row_px = d_row_px.wrapping_add(dst_stride_px);
         dy += 1;
     }
 
@@ -16840,7 +17442,7 @@ pub fn rgb565_blend_rect_u32(
     cw * ch
 }
 
-#[inline(always)]
+#[inline(never)]
 fn set_rgb565_edge_px_u32(dst_u32: &mut [u32], px: usize, color: u32) {
     let wi = px >> 1;
     let shift = (px & 1) << 4;
@@ -17317,6 +17919,65 @@ const fn sparkline_bar_h(
 /// Bresenham index stepper, scales heights `round(clamped * ch / scale_max)` in pure 32-bit math
 /// (exact with `shift == 0` for `scale_max <= 65_535`, overflow-safe up to `u32::MAX`), and
 /// writes paired interior bar columns with zero destination reads on even-stride framebuffers.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sparkline_draw_edge_col_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    y: usize,
+    col_x: usize,
+    ch: usize,
+    h0: usize,
+    bar_c: u32,
+) {
+    let mut r = ch - h0;
+    let mut px = (y + r).wrapping_mul(dst_stride_px).wrapping_add(col_x);
+    while r < ch {
+        set_rgb565_edge_px_u32(dst_u32, px, bar_c);
+        px = px.wrapping_add(dst_stride_px);
+        r += 1;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rgb565_draw_sparkline_odd_stride_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    x: usize,
+    y: usize,
+    cw: usize,
+    ch: usize,
+    ch_u32: u32,
+    samples: &[u32],
+    scale_max: u32,
+    shift: u32,
+    scale_s: u32,
+    scale_recip: u32,
+    half_s: u32,
+    q_step: usize,
+    r_step: usize,
+    bar_c: u32,
+) {
+    let mut si = 0usize;
+    let mut err = 0usize;
+    let mut dx = 0usize;
+    while dx < cw {
+        let s0 = samples.get(si).copied().unwrap_or(0);
+        let h0 = sparkline_bar_h(s0, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
+        sparkline_draw_edge_col_u32(dst_u32, dst_stride_px, y, x + dx, ch, h0, bar_c);
+        si += q_step;
+        err += r_step;
+        if err >= cw {
+            err -= cw;
+            si += 1;
+        }
+        dx += 1;
+    }
+}
+
 /// When `scale_max == 0` or `samples.is_empty()`, leaves the background cleared cleanly without
 /// division. Returns `0` without writing on empty, out-of-bounds, or truncated buffers (zero
 /// floats, zero 64-bit helpers, zero `core::fmt`, zero `memcpy`, `sb = 0`, `sh = 0`).
@@ -17406,30 +18067,29 @@ pub fn rgb565_draw_sparkline_u32(
         let left_only_word = bar_c | (bg_c << 16);
         let right_only_word = bg_c | (bar_c << 16);
 
-        let Some(q_step) = n.checked_div(cw) else {
-            return area;
+        let (q_step, r_step) = if n == cw {
+            (1usize, 0usize)
+        } else if n < cw {
+            (0usize, n)
+        } else {
+            let Some(q) = n.checked_div(cw) else {
+                return area;
+            };
+            (q, n - q * cw)
         };
-        let r_step = n - q_step * cw;
-        let mut si = 0usize;
-        let mut err = 0usize;
 
         if (dst_stride_px & 1) == 0 {
             let stride_words = dst_stride_px >> 1;
             let base_y_word = y.wrapping_mul(stride_words);
+            let mut si = 0usize;
+            let mut err = 0usize;
             let mut dx = 0usize;
 
-            // Optional leading odd column when `x` is odd.
             if (x & 1) != 0 {
                 let s0 = samples.get(si).copied().unwrap_or(0);
                 let h0 =
                     sparkline_bar_h(s0, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
-                let mut r = ch - h0;
-                let mut px = (y + r).wrapping_mul(dst_stride_px).wrapping_add(x);
-                while r < ch {
-                    set_rgb565_edge_px_u32(dst_u32, px, bar_c);
-                    px += dst_stride_px;
-                    r += 1;
-                }
+                sparkline_draw_edge_col_u32(dst_u32, dst_stride_px, y, x, ch, h0, bar_c);
                 si += q_step;
                 err += r_step;
                 if err >= cw {
@@ -17439,7 +18099,8 @@ pub fn rgb565_draw_sparkline_u32(
                 dx = 1;
             }
 
-            // Paired interior columns: pure `sw` writes, zero destination reads!
+            // Paired interior columns: pure `sw` writes, zero destination reads.
+            let mut wx = (x + dx) >> 1;
             while dx + 1 < cw {
                 let s0 = samples.get(si).copied().unwrap_or(0);
                 let h0 =
@@ -17460,7 +18121,6 @@ pub fn rgb565_draw_sparkline_u32(
                     si += 1;
                 }
 
-                let wx = (x + dx) >> 1;
                 let h_lo = if h0 < h1 { h0 } else { h1 };
                 let h_hi = if h0 > h1 { h0 } else { h1 };
                 if h_hi > h_lo {
@@ -17476,7 +18136,7 @@ pub fn rgb565_draw_sparkline_u32(
                         if let Some(slot) = dst_u32.get_mut(wi) {
                             *slot = single_w;
                         }
-                        wi += stride_words;
+                        wi = wi.wrapping_add(stride_words);
                         r += 1;
                     }
                 }
@@ -17487,48 +18147,39 @@ pub fn rgb565_draw_sparkline_u32(
                         if let Some(slot) = dst_u32.get_mut(wi) {
                             *slot = bar_pair;
                         }
-                        wi += stride_words;
+                        wi = wi.wrapping_add(stride_words);
                         r += 1;
                     }
                 }
+                wx += 1;
                 dx += 2;
             }
 
-            // Optional trailing odd column.
             if dx < cw {
                 let s0 = samples.get(si).copied().unwrap_or(0);
                 let h0 =
                     sparkline_bar_h(s0, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
-                let mut r = ch - h0;
-                let mut px = (y + r).wrapping_mul(dst_stride_px).wrapping_add(x + dx);
-                while r < ch {
-                    set_rgb565_edge_px_u32(dst_u32, px, bar_c);
-                    px += dst_stride_px;
-                    r += 1;
-                }
+                sparkline_draw_edge_col_u32(dst_u32, dst_stride_px, y, x + dx, ch, h0, bar_c);
             }
         } else {
-            // Odd framebuffer stride fallback: strictly aligned `lw`/`sw` (`sb = 0`, `sh = 0`).
-            let mut dx = 0usize;
-            while dx < cw {
-                let s0 = samples.get(si).copied().unwrap_or(0);
-                let h0 =
-                    sparkline_bar_h(s0, scale_max, shift, scale_s, scale_recip, half_s, ch_u32);
-                let mut r = ch - h0;
-                let mut px = (y + r).wrapping_mul(dst_stride_px).wrapping_add(x + dx);
-                while r < ch {
-                    set_rgb565_edge_px_u32(dst_u32, px, bar_c);
-                    px += dst_stride_px;
-                    r += 1;
-                }
-                si += q_step;
-                err += r_step;
-                if err >= cw {
-                    err -= cw;
-                    si += 1;
-                }
-                dx += 1;
-            }
+            rgb565_draw_sparkline_odd_stride_u32(
+                dst_u32,
+                dst_stride_px,
+                x,
+                y,
+                cw,
+                ch,
+                ch_u32,
+                samples,
+                scale_max,
+                shift,
+                scale_s,
+                scale_recip,
+                half_s,
+                q_step,
+                r_step,
+                bar_c,
+            );
         }
     }
 
@@ -20607,6 +21258,273 @@ fn glyph_bit_msb(row_bytes: &[u8], gx: usize) -> usize {
     ((byte >> (7 - (gx & 7))) & 1) as usize
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rgb565_draw_glyph_1bpp_opaque_generic_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    x: usize,
+    y: usize,
+    rows: &[u8],
+    glyph_h: usize,
+    row_bytes: usize,
+    scale: usize,
+    vis_w: usize,
+    vis_h: usize,
+    fg_c: u32,
+    bg_c: u32,
+) -> usize {
+    let bg_pair = bg_c | (bg_c << 16);
+    let fg_pair = fg_c | (fg_c << 16);
+    let pair_lut: [u32; 4] = [bg_pair, fg_c | (bg_c << 16), bg_c | (fg_c << 16), fg_pair];
+    let y_end = y + vis_h;
+    let mut dst_y = y;
+    let mut gy = 0usize;
+    let mut row_off = 0usize;
+    while gy < glyph_h && dst_y < y_end {
+        let Some(row_slice) = rows.get(row_off..row_off + row_bytes) else {
+            break;
+        };
+        row_off += row_bytes;
+        let rem_rows = y_end - dst_y;
+        let rep = if scale < rem_rows { scale } else { rem_rows };
+        let mut row_px = dst_y.wrapping_mul(dst_stride_px).wrapping_add(x);
+
+        let mut sy = 0usize;
+        while sy < rep {
+            let mut px = row_px;
+            let mut rem = vis_w;
+            let mut gx = 0usize;
+            let mut sub = 0usize;
+
+            if (px & 1) != 0 {
+                let b0 = glyph_bit_msb(row_slice, gx);
+                sub += 1;
+                if sub == scale {
+                    sub = 0;
+                    gx += 1;
+                }
+                set_rgb565_edge_px_u32(dst_u32, px, if b0 != 0 { fg_c } else { bg_c });
+                px += 1;
+                rem -= 1;
+            }
+
+            let dw = px >> 1;
+            let pairs = rem >> 1;
+            if pairs != 0
+                && let Some(span) = dst_u32.get_mut(dw..dw + pairs)
+            {
+                for slot in span {
+                    let b0 = glyph_bit_msb(row_slice, gx);
+                    sub += 1;
+                    if sub == scale {
+                        sub = 0;
+                        gx += 1;
+                    }
+                    let b1 = glyph_bit_msb(row_slice, gx);
+                    sub += 1;
+                    if sub == scale {
+                        sub = 0;
+                        gx += 1;
+                    }
+                    *slot = pair_lut[b0 | (b1 << 1)];
+                }
+            }
+
+            if (rem & 1) != 0 {
+                let b0 = glyph_bit_msb(row_slice, gx);
+                set_rgb565_edge_px_u32(
+                    dst_u32,
+                    px + (pairs << 1),
+                    if b0 != 0 { fg_c } else { bg_c },
+                );
+            }
+
+            row_px = row_px.wrapping_add(dst_stride_px);
+            sy += 1;
+        }
+
+        dst_y += rep;
+        gy += 1;
+    }
+
+    vis_w.wrapping_mul(vis_h)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rgb565_draw_glyph_1bpp_trans_generic_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rows: &[u8],
+    glyph_w: usize,
+    glyph_h: usize,
+    row_bytes: usize,
+    scale: usize,
+    vis_w: usize,
+    vis_h: usize,
+    fg_color: u16,
+) -> usize {
+    let y_end = y + vis_h;
+    let mut written = 0usize;
+    let mut dst_y = y;
+    let mut gy = 0usize;
+    let mut row_off = 0usize;
+    while gy < glyph_h && dst_y < y_end {
+        let Some(row_slice) = rows.get(row_off..row_off + row_bytes) else {
+            break;
+        };
+        row_off += row_bytes;
+        let rem_rows = y_end - dst_y;
+        let rep = if scale < rem_rows { scale } else { rem_rows };
+
+        let mut gx = 0usize;
+        let mut sx_off = 0usize;
+        while gx < glyph_w && sx_off < vis_w {
+            if (gx & 7) == 0 && row_slice.get(gx >> 3).copied().unwrap_or(0) == 0 {
+                gx += 8;
+                sx_off = sx_off.saturating_add(scale << 3);
+                continue;
+            }
+            if glyph_bit_msb(row_slice, gx) == 0 {
+                gx += 1;
+                sx_off = sx_off.saturating_add(scale);
+                continue;
+            }
+            let run_sx = sx_off;
+            gx += 1;
+            sx_off = sx_off.saturating_add(scale);
+            while gx < glyph_w && sx_off < vis_w && glyph_bit_msb(row_slice, gx) != 0 {
+                gx += 1;
+                sx_off = sx_off.saturating_add(scale);
+            }
+            let span_x = x + run_sx;
+            let raw_span_w = sx_off - run_sx;
+            let span_avail = vis_w - run_sx;
+            let span_w = if raw_span_w < span_avail {
+                raw_span_w
+            } else {
+                span_avail
+            };
+            written += fill_rect_u32_sh0(
+                dst_u32,
+                dst_stride_px,
+                dst_width_px,
+                dst_height,
+                span_x,
+                dst_y,
+                span_w,
+                rep,
+                fg_color,
+            );
+        }
+
+        dst_y += rep;
+        gy += 1;
+    }
+
+    written
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rgb565_draw_glyph_1bpp_trans_u32(
+    dst_u32: &mut [u32],
+    dst_stride_px: usize,
+    dst_width_px: usize,
+    dst_height: usize,
+    x: usize,
+    y: usize,
+    rows: &[u8],
+    glyph_w: usize,
+    glyph_h: usize,
+    row_bytes: usize,
+    scale: usize,
+    vis_w: usize,
+    vis_h: usize,
+    fg_color: u16,
+) -> usize {
+    let fg_c = fg_color as u32;
+    let y_end = y + vis_h;
+    if glyph_w <= 8 && scale == 1 {
+        let mut written = 0usize;
+        let mut row_px = y.wrapping_mul(dst_stride_px).wrapping_add(x);
+        let mut gy = 0usize;
+        while gy < vis_h {
+            let mut bits = rows.get(gy).copied().unwrap_or(0);
+            let mut gx = 0usize;
+            while bits != 0 && gx < vis_w {
+                if (bits & 0x80) != 0 {
+                    set_rgb565_edge_px_u32(dst_u32, row_px + gx, fg_c);
+                    written += 1;
+                }
+                bits <<= 1;
+                gx += 1;
+            }
+            row_px = row_px.wrapping_add(dst_stride_px);
+            gy += 1;
+        }
+        return written;
+    }
+
+    if glyph_w <= 8 && scale == 2 && vis_w == (glyph_w << 1) && ((x | dst_stride_px) & 1) == 0 {
+        let fg_pair = fg_c | (fg_c << 16);
+        let stride_w = dst_stride_px >> 1;
+        let mut dw0 = y.wrapping_mul(stride_w).wrapping_add(x >> 1);
+        let mut written = 0usize;
+        let mut dst_y = y;
+        let mut gy = 0usize;
+        while gy < glyph_h && dst_y < y_end {
+            let mut bits = rows.get(gy).copied().unwrap_or(0);
+            let rem_rows = y_end - dst_y;
+            let rep = if 2 < rem_rows { 2 } else { rem_rows };
+            let mut gx = 0usize;
+            while bits != 0 && gx < glyph_w {
+                if (bits & 0x80) != 0 {
+                    if let Some(slot) = dst_u32.get_mut(dw0 + gx) {
+                        *slot = fg_pair;
+                    }
+                    if rep == 2
+                        && let Some(slot) = dst_u32.get_mut(dw0 + stride_w + gx)
+                    {
+                        *slot = fg_pair;
+                    }
+                    written += rep << 1;
+                }
+                bits <<= 1;
+                gx += 1;
+            }
+            dw0 = dw0.wrapping_add(stride_w.wrapping_mul(rep));
+            dst_y += rep;
+            gy += 1;
+        }
+        return written;
+    }
+
+    rgb565_draw_glyph_1bpp_trans_generic_u32(
+        dst_u32,
+        dst_stride_px,
+        dst_width_px,
+        dst_height,
+        x,
+        y,
+        rows,
+        glyph_w,
+        glyph_h,
+        row_bytes,
+        scale,
+        vis_w,
+        vis_h,
+        fg_color,
+    )
+}
+
 /// Pure `#![no_std]` aligned-`u32` (`sb = 0`, `sh = 0`) 1-bpp MSB-first bitmap glyph renderer
 /// (`glyph_w × glyph_h`, row stride `glyph_w.div_ceil(8)` bytes, integer `scale >= 1`) into
 /// `dst_u32` at `(x, y)`, returning the exact number of pixels written.
@@ -20685,311 +21603,111 @@ pub fn rgb565_draw_glyph_1bpp_u32(
         return 0;
     }
 
+    let Some(bg) = bg_color else {
+        return rgb565_draw_glyph_1bpp_trans_u32(
+            dst_u32,
+            dst_stride_px,
+            dst_width_px,
+            dst_height,
+            x,
+            y,
+            rows,
+            glyph_w,
+            glyph_h,
+            row_bytes,
+            scale,
+            vis_w,
+            vis_h,
+            fg_color,
+        );
+    };
+
     let fg_c = fg_color as u32;
+    let bg_c = bg as u32;
     let y_end = y + vis_h;
 
-    if let Some(bg) = bg_color {
-        let bg_c = bg as u32;
+    if glyph_w <= 8 && scale == 2 && vis_w == (glyph_w << 1) && ((x | dst_stride_px) & 1) == 0 {
+        let stride_w = dst_stride_px >> 1;
         let bg_pair = bg_c | (bg_c << 16);
-        let fg_pair = fg_c | (fg_c << 16);
-
-        // Fast path 1: single-byte glyph (`glyph_w <= 8`) at `scale == 2` with even `x` and stride.
-        if glyph_w <= 8 && scale == 2 && vis_w == (glyph_w << 1) && ((x | dst_stride_px) & 1) == 0 {
-            let stride_w = dst_stride_px >> 1;
-            let xor_pair = bg_pair ^ fg_pair;
-            let mut dw = y.wrapping_mul(stride_w).wrapping_add(x >> 1);
-            let mut dst_y = y;
-            let mut gy = 0usize;
-            while gy < glyph_h && dst_y < y_end {
-                let bits = u32::from(rows.get(gy).copied().unwrap_or(0));
-                let rem_rows = y_end - dst_y;
-                let rep = if 2 < rem_rows { 2 } else { rem_rows };
-                let mut sy = 0usize;
-                while sy < rep {
-                    if let Some(span) = dst_u32.get_mut(dw..dw + glyph_w) {
-                        let mut sh = 7u32;
-                        for slot in span {
-                            let m = 0u32.wrapping_sub((bits >> sh) & 1);
-                            *slot = bg_pair ^ (xor_pair & m);
-                            sh = sh.wrapping_sub(1);
-                        }
-                    }
-                    dw += stride_w;
-                    sy += 1;
-                }
-                dst_y += rep;
-                gy += 1;
-            }
-            return vis_w.wrapping_mul(vis_h);
-        }
-
-        let pair_lut: [u32; 4] = [bg_pair, fg_c | (bg_c << 16), bg_c | (fg_c << 16), fg_pair];
-
-        // Fast path 2: single-byte glyph (`glyph_w <= 8`) at `scale == 1`.
-        if glyph_w <= 8 && scale == 1 {
-            let mut row_px = y.wrapping_mul(dst_stride_px).wrapping_add(x);
-            let mut gy = 0usize;
-            while gy < vis_h {
-                let bits = u32::from(rows.get(gy).copied().unwrap_or(0));
-                let mut px = row_px;
-                let mut rem = vis_w;
-                let mut gx = 0u32;
-                if (px & 1) != 0 {
-                    let b0 = (bits >> 7) & 1;
-                    set_rgb565_edge_px_u32(dst_u32, px, if b0 != 0 { fg_c } else { bg_c });
-                    px += 1;
-                    rem -= 1;
-                    gx = 1;
-                }
-                let dw = px >> 1;
-                let pairs = rem >> 1;
-                if pairs != 0
-                    && let Some(span) = dst_u32.get_mut(dw..dw + pairs)
-                {
-                    for slot in span {
-                        let b0 = (bits >> (7 - gx)) & 1;
-                        let b1 = (bits >> (6 - gx)) & 1;
-                        *slot = pair_lut[(b0 | (b1 << 1)) as usize];
-                        gx += 2;
-                    }
-                }
-                if (rem & 1) != 0 {
-                    let b0 = (bits >> (7 - gx)) & 1;
-                    set_rgb565_edge_px_u32(
-                        dst_u32,
-                        px + (pairs << 1),
-                        if b0 != 0 { fg_c } else { bg_c },
-                    );
-                }
-                row_px += dst_stride_px;
-                gy += 1;
-            }
-            return vis_w.wrapping_mul(vis_h);
-        }
-
+        let xor_pair = bg_pair ^ (fg_c | (fg_c << 16));
+        let mut dw = y.wrapping_mul(stride_w).wrapping_add(x >> 1);
         let mut dst_y = y;
         let mut gy = 0usize;
-        let mut row_off = 0usize;
         while gy < glyph_h && dst_y < y_end {
-            let Some(row_slice) = rows.get(row_off..row_off + row_bytes) else {
-                break;
-            };
-            row_off += row_bytes;
+            let bits = u32::from(rows.get(gy).copied().unwrap_or(0));
             let rem_rows = y_end - dst_y;
-            let rep = if scale < rem_rows { scale } else { rem_rows };
-            let mut row_px = dst_y.wrapping_mul(dst_stride_px).wrapping_add(x);
-
+            let rep = if 2 < rem_rows { 2 } else { rem_rows };
             let mut sy = 0usize;
             while sy < rep {
-                let mut px = row_px;
-                let mut rem = vis_w;
-                let mut gx = 0usize;
-                let mut sub = 0usize;
-
-                if (px & 1) != 0 {
-                    let b0 = glyph_bit_msb(row_slice, gx);
-                    sub += 1;
-                    if sub == scale {
-                        sub = 0;
-                        gx += 1;
-                    }
-                    set_rgb565_edge_px_u32(dst_u32, px, if b0 != 0 { fg_c } else { bg_c });
-                    px += 1;
-                    rem -= 1;
-                }
-
-                let dw = px >> 1;
-                let pairs = rem >> 1;
-                if pairs != 0
-                    && let Some(span) = dst_u32.get_mut(dw..dw + pairs)
-                {
+                if let Some(span) = dst_u32.get_mut(dw..dw + glyph_w) {
+                    let mut sh = 7u32;
                     for slot in span {
-                        let b0 = glyph_bit_msb(row_slice, gx);
-                        sub += 1;
-                        if sub == scale {
-                            sub = 0;
-                            gx += 1;
-                        }
-                        let b1 = glyph_bit_msb(row_slice, gx);
-                        sub += 1;
-                        if sub == scale {
-                            sub = 0;
-                            gx += 1;
-                        }
-                        *slot = pair_lut[b0 | (b1 << 1)];
+                        let m = 0u32.wrapping_sub((bits >> sh) & 1);
+                        *slot = bg_pair ^ (xor_pair & m);
+                        sh = sh.wrapping_sub(1);
                     }
                 }
-
-                if (rem & 1) != 0 {
-                    let b0 = glyph_bit_msb(row_slice, gx);
-                    set_rgb565_edge_px_u32(
-                        dst_u32,
-                        px + (pairs << 1),
-                        if b0 != 0 { fg_c } else { bg_c },
-                    );
-                }
-
-                row_px += dst_stride_px;
+                dw = dw.wrapping_add(stride_w);
                 sy += 1;
             }
-
             dst_y += rep;
             gy += 1;
         }
-
         return vis_w.wrapping_mul(vis_h);
     }
 
-    // Transparent fast paths for single-byte glyphs (`glyph_w <= 8`) at `scale == 1` or `2`.
     if glyph_w <= 8 && scale == 1 {
-        let mut written = 0usize;
+        let xor_c = bg_c ^ fg_c;
         let mut row_px = y.wrapping_mul(dst_stride_px).wrapping_add(x);
         let mut gy = 0usize;
         while gy < vis_h {
-            let bits = rows.get(gy).copied().unwrap_or(0);
-            if bits != 0 {
-                let mut gx = 0usize;
-                while gx < vis_w {
-                    if (bits & (0x80u8 >> gx)) != 0 {
-                        set_rgb565_edge_px_u32(dst_u32, row_px + gx, fg_c);
-                        written += 1;
-                    }
-                    gx += 1;
+            let bits = u32::from(rows.get(gy).copied().unwrap_or(0));
+            let mut px = row_px;
+            let mut rem = vis_w;
+            let mut sh = 7u32;
+            if (px & 1) != 0 {
+                let c = bg_c ^ (xor_c & 0u32.wrapping_sub((bits >> 7) & 1));
+                set_rgb565_edge_px_u32(dst_u32, px, c);
+                px += 1;
+                rem -= 1;
+                sh = 6;
+            }
+            let dw = px >> 1;
+            let pairs = rem >> 1;
+            if pairs != 0
+                && let Some(span) = dst_u32.get_mut(dw..dw + pairs)
+            {
+                for slot in span {
+                    let p0 = bg_c ^ (xor_c & 0u32.wrapping_sub((bits >> sh) & 1));
+                    let p1 = bg_c ^ (xor_c & 0u32.wrapping_sub((bits >> (sh - 1)) & 1));
+                    *slot = p0 | (p1 << 16);
+                    sh = sh.wrapping_sub(2);
                 }
             }
-            row_px += dst_stride_px;
+            if (rem & 1) != 0 {
+                let c = bg_c ^ (xor_c & 0u32.wrapping_sub((bits >> sh) & 1));
+                set_rgb565_edge_px_u32(dst_u32, px + (pairs << 1), c);
+            }
+            row_px = row_px.wrapping_add(dst_stride_px);
             gy += 1;
         }
-        return written;
+        return vis_w.wrapping_mul(vis_h);
     }
 
-    if glyph_w <= 8 && scale == 2 {
-        let fg_pair = fg_c | (fg_c << 16);
-        let even_aligned = ((x | dst_stride_px) & 1) == 0 && vis_w == (glyph_w << 1);
-        let mut written = 0usize;
-        let mut dst_y = y;
-        let mut gy = 0usize;
-        while gy < glyph_h && dst_y < y_end {
-            let bits = rows.get(gy).copied().unwrap_or(0);
-            let rem_rows = y_end - dst_y;
-            let rep = if 2 < rem_rows { 2 } else { rem_rows };
-            if bits != 0 {
-                if even_aligned {
-                    let stride_w = dst_stride_px >> 1;
-                    let dw0 = dst_y.wrapping_mul(stride_w).wrapping_add(x >> 1);
-                    let mut gx = 0usize;
-                    while gx < glyph_w {
-                        if (bits & (0x80u8 >> gx)) != 0 {
-                            if let Some(slot) = dst_u32.get_mut(dw0 + gx) {
-                                *slot = fg_pair;
-                            }
-                            if rep == 2
-                                && let Some(slot) = dst_u32.get_mut(dw0 + stride_w + gx)
-                            {
-                                *slot = fg_pair;
-                            }
-                            written += rep << 1;
-                        }
-                        gx += 1;
-                    }
-                } else {
-                    let base_px = dst_y.wrapping_mul(dst_stride_px).wrapping_add(x);
-                    let mut gx = 0usize;
-                    while gx < glyph_w {
-                        if (bits & (0x80u8 >> gx)) != 0 {
-                            let dx0 = gx << 1;
-                            if dx0 < vis_w {
-                                set_rgb565_edge_px_u32(dst_u32, base_px + dx0, fg_c);
-                                if rep == 2 {
-                                    set_rgb565_edge_px_u32(
-                                        dst_u32,
-                                        base_px + dst_stride_px + dx0,
-                                        fg_c,
-                                    );
-                                }
-                                written += rep;
-                            }
-                            if dx0 + 1 < vis_w {
-                                set_rgb565_edge_px_u32(dst_u32, base_px + dx0 + 1, fg_c);
-                                if rep == 2 {
-                                    set_rgb565_edge_px_u32(
-                                        dst_u32,
-                                        base_px + dst_stride_px + dx0 + 1,
-                                        fg_c,
-                                    );
-                                }
-                                written += rep;
-                            }
-                        }
-                        gx += 1;
-                    }
-                }
-            }
-            dst_y += rep;
-            gy += 1;
-        }
-        return written;
-    }
-
-    // General transparent path (`bg_color == None`): scan contiguous 1-bit runs per glyph row.
-    let mut written = 0usize;
-    let mut dst_y = y;
-    let mut gy = 0usize;
-    let mut row_off = 0usize;
-    while gy < glyph_h && dst_y < y_end {
-        let Some(row_slice) = rows.get(row_off..row_off + row_bytes) else {
-            break;
-        };
-        row_off += row_bytes;
-        let rem_rows = y_end - dst_y;
-        let rep = if scale < rem_rows { scale } else { rem_rows };
-
-        let mut gx = 0usize;
-        let mut sx_off = 0usize;
-        while gx < glyph_w && sx_off < vis_w {
-            if (gx & 7) == 0 && row_slice.get(gx >> 3).copied().unwrap_or(0) == 0 {
-                gx += 8;
-                sx_off = sx_off.saturating_add(scale << 3);
-                continue;
-            }
-            if glyph_bit_msb(row_slice, gx) == 0 {
-                gx += 1;
-                sx_off = sx_off.saturating_add(scale);
-                continue;
-            }
-            let run_sx = sx_off;
-            gx += 1;
-            sx_off = sx_off.saturating_add(scale);
-            while gx < glyph_w && sx_off < vis_w && glyph_bit_msb(row_slice, gx) != 0 {
-                gx += 1;
-                sx_off = sx_off.saturating_add(scale);
-            }
-            let span_x = x + run_sx;
-            let raw_span_w = sx_off - run_sx;
-            let span_avail = vis_w - run_sx;
-            let span_w = if raw_span_w < span_avail {
-                raw_span_w
-            } else {
-                span_avail
-            };
-            written += fill_rect_u32_sh0(
-                dst_u32,
-                dst_stride_px,
-                dst_width_px,
-                dst_height,
-                span_x,
-                dst_y,
-                span_w,
-                rep,
-                fg_color,
-            );
-        }
-
-        dst_y += rep;
-        gy += 1;
-    }
-
-    written
+    rgb565_draw_glyph_1bpp_opaque_generic_u32(
+        dst_u32,
+        dst_stride_px,
+        x,
+        y,
+        rows,
+        glyph_h,
+        row_bytes,
+        scale,
+        vis_w,
+        vis_h,
+        fg_c,
+        bg_c,
+    )
 }
 
 /// Compact 665-byte (`95 × 7` bytes) MSB-first 5×7 printable ASCII bitmap font covering

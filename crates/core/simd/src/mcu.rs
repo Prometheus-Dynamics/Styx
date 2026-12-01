@@ -28,17 +28,44 @@ const fn swap_u16_pair(w: u32) -> u32 {
     ((w & 0x00FF_00FF) << 8) | ((w >> 8) & 0x00FF_00FF)
 }
 
-/// Packs two 8-bit grayscale samples stored in the low 16 bits of `w` (`[g0, g1]`) into two
-/// RGB565 pixels in one `u32` (LE halves when `BIG_ENDIAN` is `false`, byte-swapped BE halves
-/// when `BIG_ENDIAN` is `true`).
+/// 64-entry little-endian `RGB565` doubled-pixel LUT indexed by `gray >> 2` (256 B `.rodata`).
+/// Bit-exact with `pack_rgb565(g, g, g)` for all `g in 0..=255` because R5/G6/B5 depend only on
+/// the top 6 bits of `g`; each entry stores `px | (px << 16)`.
+const GRAY6_TO_RGB565_LE_PAIR: [u32; 64] = {
+    let mut t = [0u32; 64];
+    let mut q = 0usize;
+    while q < 64 {
+        let g = (q << 2) as u8;
+        let px = pack_rgb565(g, g, g) as u32;
+        t[q] = px | (px << 16);
+        q += 1;
+    }
+    t
+};
+
+/// 64-entry big-endian `RGB565` doubled-pixel LUT indexed by `gray >> 2` (256 B `.rodata`).
+const GRAY6_TO_RGB565_BE_PAIR: [u32; 64] = {
+    let mut t = [0u32; 64];
+    let mut q = 0usize;
+    while q < 64 {
+        let g = (q << 2) as u8;
+        let px = pack_rgb565(g, g, g).swap_bytes() as u32;
+        t[q] = px | (px << 16);
+        q += 1;
+    }
+    t
+};
+
+/// Non-panicking byte copy (`len = shorter of src/dst`), chunked 4 bytes per step.
 #[inline(always)]
-const fn gray8_pair_rgb565_u32<const BIG_ENDIAN: bool>(w: u16) -> u32 {
-    let g = (w as u32 & 0x00FF) | ((w as u32 & 0xFF00) << 8);
-    let pair_le = ((g & 0x00F8_00F8) << 8) | ((g & 0x00FC_00FC) << 3) | ((g >> 3) & 0x001F_001F);
-    if BIG_ENDIAN {
-        swap_u16_pair(pair_le)
-    } else {
-        pair_le
+fn copy_bytes_4x(src: &[u8], dst: &mut [u8]) {
+    let (sc, st) = src.as_chunks::<4>();
+    let (dc, dt) = dst.as_chunks_mut::<4>();
+    for (d, s) in dc.iter_mut().zip(sc.iter()) {
+        *d = *s;
+    }
+    for (d, &s) in dt.iter_mut().zip(st.iter()) {
+        *d = s;
     }
 }
 
@@ -203,25 +230,31 @@ pub fn uyvy_to_rgb565_be_row(src: &[u8], dst: &mut [u8], width: usize) {
 }
 
 fn gray8_to_rgb565_row_impl<const BIG_ENDIAN: bool>(src: &[u8], dst: &mut [u8], width: usize) {
-    let src = &src[..width];
-    let dst = &mut dst[..width * 2];
+    let Some(src) = src.get(..width) else {
+        return;
+    };
+    let Some(dst) = dst.get_mut(..width.wrapping_mul(2)) else {
+        return;
+    };
+    let lut = if BIG_ENDIAN {
+        &GRAY6_TO_RGB565_BE_PAIR
+    } else {
+        &GRAY6_TO_RGB565_LE_PAIR
+    };
 
     let (src_pairs, src_tail) = src.as_chunks::<2>();
     let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
 
     for (d, s) in dst_pairs.iter_mut().zip(src_pairs) {
-        *d = gray8_pair_rgb565_u32::<BIG_ENDIAN>(u16::from_le_bytes(*s)).to_le_bytes();
+        let p0 = lut[(s[0] >> 2) as usize] & 0x0000_FFFF;
+        let p1 = lut[(s[1] >> 2) as usize] & 0xFFFF_0000;
+        *d = (p0 | p1).to_le_bytes();
     }
 
-    if let Some(&g) = src_tail.first() {
-        let px = pack_rgb565(g, g, g);
-        let bytes = if BIG_ENDIAN {
-            px.to_be_bytes()
-        } else {
-            px.to_le_bytes()
-        };
-        dst_tail[0] = bytes[0];
-        dst_tail[1] = bytes[1];
+    if let (Some(&g), Some(dt)) = (src_tail.first(), dst_tail.get_mut(..2)) {
+        let px = (lut[(g >> 2) as usize] as u16).to_le_bytes();
+        dt[0] = px[0];
+        dt[1] = px[1];
     }
 }
 
@@ -448,19 +481,18 @@ pub const fn swap_rgb565_lut(lut: &[u16; 256]) -> [u16; 256] {
 /// Fast 32-bit SWAR `RGB565` endian swap (`RGBP` ↔ `RGBR`), 4 pixels (8 bytes) per step, zero
 /// `unsafe`. `width` is in pixels (`src` and `dst` must hold at least `width * 2` bytes).
 pub fn rgb565_swap_endian_row(src: &[u8], dst: &mut [u8], width: usize) {
-    let bytes = width * 2;
-    let src = &src[..bytes];
-    let dst = &mut dst[..bytes];
+    let bytes = width.wrapping_mul(2);
+    let (Some(src), Some(dst)) = (src.get(..bytes), dst.get_mut(..bytes)) else {
+        return;
+    };
 
     let (src_octs, src_tail) = src.as_chunks::<8>();
     let (dst_octs, dst_tail) = dst.as_chunks_mut::<8>();
 
     for (d, s) in dst_octs.iter_mut().zip(src_octs) {
-        let (s_lo, s_hi) = s.as_chunks::<4>().0.split_at(1);
-        let w0 = swap_u16_pair(u32::from_le_bytes(s_lo[0])).to_le_bytes();
-        let w1 = swap_u16_pair(u32::from_le_bytes(s_hi[0])).to_le_bytes();
-        d[0..4].copy_from_slice(&w0);
-        d[4..8].copy_from_slice(&w1);
+        let w0 = swap_u16_pair(u32::from_le_bytes([s[0], s[1], s[2], s[3]])).to_le_bytes();
+        let w1 = swap_u16_pair(u32::from_le_bytes([s[4], s[5], s[6], s[7]])).to_le_bytes();
+        *d = [w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3]];
     }
 
     for (d, s) in dst_tail
@@ -477,13 +509,17 @@ pub fn rgb565_swap_endian_row(src: &[u8], dst: &mut [u8], width: usize) {
 /// In-place 32-bit SWAR `RGB565` endian swap (`RGBP` ↔ `RGBR`), 4 pixels (8 bytes) per step, zero
 /// `unsafe`. `width` is in pixels (`buf` must hold at least `width * 2` bytes).
 pub fn rgb565_swap_endian_in_place(buf: &mut [u8], width: usize) {
-    let buf = &mut buf[..width * 2];
+    let Some(buf) = buf.get_mut(..width.wrapping_mul(2)) else {
+        return;
+    };
     let (octs, tail) = buf.as_chunks_mut::<8>();
 
     for chunk in octs {
-        let (lo, hi) = chunk.as_chunks_mut::<4>().0.split_at_mut(1);
-        lo[0] = swap_u16_pair(u32::from_le_bytes(lo[0])).to_le_bytes();
-        hi[0] = swap_u16_pair(u32::from_le_bytes(hi[0])).to_le_bytes();
+        let w0 = swap_u16_pair(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .to_le_bytes();
+        let w1 = swap_u16_pair(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]))
+            .to_le_bytes();
+        *chunk = [w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3]];
     }
 
     for px in tail.as_chunks_mut::<2>().0 {
@@ -620,13 +656,14 @@ pub fn gray8_to_rgb565_le_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        gray8_to_rgb565_le_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            gray8_to_rgb565_le_row(sr, dr, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -639,13 +676,14 @@ pub fn gray8_to_rgb565_be_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        gray8_to_rgb565_be_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            gray8_to_rgb565_be_row(sr, dr, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -700,13 +738,14 @@ pub fn rgb565_swap_endian_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        rgb565_swap_endian_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            rgb565_swap_endian_row(sr, dr, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -722,43 +761,50 @@ pub fn rgb565_swap_endian_in_place_band(
     if width == 0 || y_range.is_empty() {
         return;
     }
-    let start = y_range.start;
-    for y in y_range {
-        rgb565_swap_endian_in_place(&mut buf_band[(y - start) * stride..], width);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let Some(row) = buf_band.get_mut(d_off..) {
+            rgb565_swap_endian_in_place(row, width);
+        }
+        d_off = d_off.wrapping_add(stride);
     }
 }
 
 /// 2× horizontal integer nearest upscale of an `R8` row (`src_width` → `src_width * 2` bytes),
 /// 2 input bytes → 4 output bytes per 32-bit SWAR step, zero `unsafe`.
 pub fn upscale2x_r8_row(src: &[u8], dst: &mut [u8], src_width: usize) {
-    let src = &src[..src_width];
-    let dst = &mut dst[..src_width * 2];
+    let (Some(src), Some(dst)) = (
+        src.get(..src_width),
+        dst.get_mut(..src_width.wrapping_mul(2)),
+    ) else {
+        return;
+    };
 
     let (src_pairs, src_tail) = src.as_chunks::<2>();
     let (dst_quads, dst_tail) = dst.as_chunks_mut::<4>();
 
     for (d, s) in dst_quads.iter_mut().zip(src_pairs) {
-        let w = u16::from_le_bytes(*s) as u32;
-        let lo = w & 0x00FF;
-        let hi = w & 0xFF00;
-        let out = lo | (lo << 8) | (hi << 8) | (hi << 16);
-        *d = out.to_le_bytes();
+        *d = [s[0], s[0], s[1], s[1]];
     }
 
-    if let Some(&v) = src_tail.first() {
-        dst_tail[0] = v;
-        dst_tail[1] = v;
+    if let (Some(&v), Some(dt)) = (src_tail.first(), dst_tail.get_mut(..2)) {
+        dt[0] = v;
+        dt[1] = v;
     }
 }
 
 /// 4× horizontal integer nearest upscale of an `R8` row (`src_width` → `src_width * 4` bytes),
 /// 1 input byte → 4 output bytes via `u32` SWAR splat, zero `unsafe`.
 pub fn upscale4x_r8_row(src: &[u8], dst: &mut [u8], src_width: usize) {
-    let src = &src[..src_width];
-    let dst = &mut dst[..src_width * 4];
+    let (Some(src), Some(dst)) = (
+        src.get(..src_width),
+        dst.get_mut(..src_width.wrapping_mul(4)),
+    ) else {
+        return;
+    };
 
     for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-        *d = (u32::from(v) * 0x0101_0101).to_le_bytes();
+        *d = [v, v, v, v];
     }
 }
 
@@ -767,17 +813,20 @@ fn upscale2x_r8_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     dst: &mut [u8],
     src_width: usize,
 ) {
-    let src = &src[..src_width];
-    let dst = &mut dst[..src_width * 4];
+    let (Some(src), Some(dst)) = (
+        src.get(..src_width),
+        dst.get_mut(..src_width.wrapping_mul(4)),
+    ) else {
+        return;
+    };
+    let lut = if BIG_ENDIAN {
+        &GRAY6_TO_RGB565_BE_PAIR
+    } else {
+        &GRAY6_TO_RGB565_LE_PAIR
+    };
 
     for (d, &g) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-        let px = pack_rgb565(g, g, g);
-        let word = if BIG_ENDIAN {
-            px.swap_bytes() as u32
-        } else {
-            px as u32
-        };
-        *d = (word | (word << 16)).to_le_bytes();
+        *d = lut[(g >> 2) as usize].to_le_bytes();
     }
 }
 
@@ -798,19 +847,21 @@ fn upscale4x_r8_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     dst: &mut [u8],
     src_width: usize,
 ) {
-    let src = &src[..src_width];
-    let dst = &mut dst[..src_width * 8];
+    let (Some(src), Some(dst)) = (
+        src.get(..src_width),
+        dst.get_mut(..src_width.wrapping_mul(8)),
+    ) else {
+        return;
+    };
+    let lut = if BIG_ENDIAN {
+        &GRAY6_TO_RGB565_BE_PAIR
+    } else {
+        &GRAY6_TO_RGB565_LE_PAIR
+    };
 
     for (d, &g) in dst.as_chunks_mut::<8>().0.iter_mut().zip(src) {
-        let px = pack_rgb565(g, g, g);
-        let word = if BIG_ENDIAN {
-            px.swap_bytes() as u32
-        } else {
-            px as u32
-        };
-        let pair = (word | (word << 16)).to_le_bytes();
-        d[0..4].copy_from_slice(&pair);
-        d[4..8].copy_from_slice(&pair);
+        let p = lut[(g >> 2) as usize].to_le_bytes();
+        *d = [p[0], p[1], p[2], p[3], p[0], p[1], p[2], p[3]];
     }
 }
 
@@ -830,25 +881,25 @@ pub fn upscale4x_r8_to_rgb565_be_row(src: &[u8], dst: &mut [u8], src_width: usiz
 /// `RGBP` LE and `RGBR` BE). `src_width` is in input pixels (`src_width * 2` → `src_width * 4`
 /// bytes), 2 input pixels → 4 output pixels per 32-bit SWAR step, zero `unsafe`.
 pub fn upscale2x_rgb565_row(src: &[u8], dst: &mut [u8], src_width: usize) {
-    let src = &src[..src_width * 2];
-    let dst = &mut dst[..src_width * 4];
+    let (Some(src), Some(dst)) = (
+        src.get(..src_width.wrapping_mul(2)),
+        dst.get_mut(..src_width.wrapping_mul(4)),
+    ) else {
+        return;
+    };
 
     let (src_pairs, src_tail) = src.as_chunks::<4>();
     let (dst_quads, dst_tail) = dst.as_chunks_mut::<8>();
 
     for (d, s) in dst_quads.iter_mut().zip(src_pairs) {
-        let w = u32::from_le_bytes(*s);
-        let lo = w & 0x0000_FFFF;
-        let hi = w & 0xFFFF_0000;
-        let p0 = (lo | (lo << 16)).to_le_bytes();
-        let p1 = (hi | (hi >> 16)).to_le_bytes();
-        d[0..4].copy_from_slice(&p0);
-        d[4..8].copy_from_slice(&p1);
+        *d = [s[0], s[1], s[0], s[1], s[2], s[3], s[2], s[3]];
     }
 
-    if !src_tail.is_empty() {
-        let p = u16::from_le_bytes([src_tail[0], src_tail[1]]) as u32;
-        dst_tail[..4].copy_from_slice(&(p | (p << 16)).to_le_bytes());
+    if let (Some(st), Some(dt)) = (src_tail.get(..2), dst_tail.get_mut(..4)) {
+        dt[0] = st[0];
+        dt[1] = st[1];
+        dt[2] = st[0];
+        dt[3] = st[1];
     }
 }
 
@@ -856,8 +907,12 @@ pub fn upscale2x_rgb565_row(src: &[u8], dst: &mut [u8], src_width: usize) {
 /// `RGBP` LE and `RGBR` BE). `src_width` is in input pixels (`src_width * 2` → `src_width * 8`
 /// bytes), zero `unsafe`.
 pub fn upscale4x_rgb565_row(src: &[u8], dst: &mut [u8], src_width: usize) {
-    let src = &src[..src_width * 2];
-    let dst = &mut dst[..src_width * 8];
+    let (Some(src), Some(dst)) = (
+        src.get(..src_width.wrapping_mul(2)),
+        dst.get_mut(..src_width.wrapping_mul(8)),
+    ) else {
+        return;
+    };
 
     for (d, s) in dst
         .as_chunks_mut::<8>()
@@ -865,10 +920,7 @@ pub fn upscale4x_rgb565_row(src: &[u8], dst: &mut [u8], src_width: usize) {
         .iter_mut()
         .zip(src.as_chunks::<2>().0)
     {
-        let p = u16::from_le_bytes(*s) as u32;
-        let pair = (p | (p << 16)).to_le_bytes();
-        d[0..4].copy_from_slice(&pair);
-        d[4..8].copy_from_slice(&pair);
+        *d = [s[0], s[1], s[0], s[1], s[0], s[1], s[0], s[1]];
     }
 }
 
@@ -885,20 +937,31 @@ fn upscale_band_driver<const SHIFT: usize>(
     y_range: Range<usize>,
     row_fn: impl Fn(&[u8], &mut [u8], usize),
 ) {
-    let start = y_range.start;
     let mut last_sy: Option<usize> = None;
     let mut last_dst_off = 0usize;
+    let mut dst_off = 0usize;
 
     for y in y_range {
         let sy = y >> SHIFT;
-        let dst_off = (y - start) * dst_stride;
-        if last_sy == Some(sy) {
-            dst_band.copy_within(last_dst_off..last_dst_off + dst_row_bytes, dst_off);
+        if last_sy == Some(sy) && dst_off > last_dst_off && dst_off <= dst_band.len() {
+            let (head, tail) = dst_band.split_at_mut(dst_off);
+            if let (Some(prev_row), Some(cur_row)) = (
+                head.get(last_dst_off..last_dst_off + dst_row_bytes),
+                tail.get_mut(..dst_row_bytes),
+            ) {
+                copy_bytes_4x(prev_row, cur_row);
+            }
         } else {
-            row_fn(&src[sy * src_stride..], &mut dst_band[dst_off..], src_width);
+            if let (Some(sr), Some(dr)) = (
+                src.get(sy.wrapping_mul(src_stride)..),
+                dst_band.get_mut(dst_off..),
+            ) {
+                row_fn(sr, dr, src_width);
+            }
             last_sy = Some(sy);
             last_dst_off = dst_off;
         }
+        dst_off = dst_off.wrapping_add(dst_stride);
     }
 }
 
@@ -1638,26 +1701,45 @@ pub fn blit_rgb565_rect(
     w: usize,
     h: usize,
 ) {
-    let x_end = dst_x.saturating_add(w).min(fb_width);
-    let y_end = dst_y.saturating_add(h).min(fb_height);
+    let sx_end = dst_x.saturating_add(w);
+    let sy_end = dst_y.saturating_add(h);
+    let x_end = if sx_end < fb_width { sx_end } else { fb_width };
+    let y_end = if sy_end < fb_height {
+        sy_end
+    } else {
+        fb_height
+    };
     if dst_x >= x_end || dst_y >= y_end {
         return;
     }
     let copy_w = x_end - dst_x;
     let copy_h = y_end - dst_y;
-    let copy_bytes = copy_w * 2;
+    let copy_bytes = copy_w.wrapping_mul(2);
 
     if dst_x == 0 && copy_w == fb_width && src_stride == dst_stride && dst_stride == copy_bytes {
-        let total = copy_h * dst_stride;
-        dst[dst_y * dst_stride..dst_y * dst_stride + total].copy_from_slice(&src[..total]);
+        let total = copy_h.wrapping_mul(dst_stride);
+        let d_start = dst_y.wrapping_mul(dst_stride);
+        if let (Some(s), Some(d)) = (src.get(..total), dst.get_mut(d_start..d_start + total)) {
+            copy_bytes_4x(s, d);
+        }
         return;
     }
 
-    let dx_byte = dst_x * 2;
-    for ry in 0..copy_h {
-        let s = &src[ry * src_stride..ry * src_stride + copy_bytes];
-        let d_off = (dst_y + ry) * dst_stride + dx_byte;
-        dst[d_off..d_off + copy_bytes].copy_from_slice(s);
+    let mut s_off = 0usize;
+    let mut d_off = dst_y
+        .wrapping_mul(dst_stride)
+        .wrapping_add(dst_x.wrapping_mul(2));
+    let mut ry = 0usize;
+    while ry < copy_h {
+        if let (Some(s), Some(d)) = (
+            src.get(s_off..s_off + copy_bytes),
+            dst.get_mut(d_off..d_off + copy_bytes),
+        ) {
+            copy_bytes_4x(s, d);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
+        ry += 1;
     }
 }
 
@@ -1677,30 +1759,35 @@ fn blit_glyph_row_opaque_s1(
         [fg[0], fg[1], bg[0], bg[1]],
         [fg[0], fg[1], fg[0], fg[1]],
     ];
-    let full_bytes = glyph_w / 8;
+    let full_bytes = glyph_w >> 3;
     let (dst_16, dst_rem) = dst_row.as_chunks_mut::<16>();
-    for (d16, &b) in dst_16.iter_mut().zip(&glyph_row[..full_bytes]) {
-        let quads = d16.as_chunks_mut::<4>().0;
-        quads[0] = pair_lut[((b >> 6) & 3) as usize];
-        quads[1] = pair_lut[((b >> 4) & 3) as usize];
-        quads[2] = pair_lut[((b >> 2) & 3) as usize];
-        quads[3] = pair_lut[(b & 3) as usize];
+    if let Some(g_full) = glyph_row.get(..full_bytes) {
+        for (d16, &b) in dst_16.iter_mut().zip(g_full) {
+            let quads = d16.as_chunks_mut::<4>().0;
+            quads[0] = pair_lut[((b >> 6) & 3) as usize];
+            quads[1] = pair_lut[((b >> 4) & 3) as usize];
+            quads[2] = pair_lut[((b >> 2) & 3) as usize];
+            quads[3] = pair_lut[(b & 3) as usize];
+        }
     }
     let rem = glyph_w & 7;
-    if rem > 0 {
-        let b = glyph_row[full_bytes];
+    if rem > 0
+        && let Some(&b) = glyph_row.get(full_bytes)
+    {
         let (rem_quads, rem_tail) = dst_rem.as_chunks_mut::<4>();
-        for (p, q) in rem_quads.iter_mut().enumerate() {
-            *q = pair_lut[((b >> (6 - 2 * p)) & 3) as usize];
+        let mut sh = 6u32;
+        for q in rem_quads {
+            *q = pair_lut[((b >> sh) & 3) as usize];
+            sh = sh.wrapping_sub(2);
         }
-        if rem_tail.len() >= 2 {
+        if let Some(rt) = rem_tail.get_mut(..2) {
             let px = if (b & (0x80 >> (rem - 1))) != 0 {
                 fg
             } else {
                 bg
             };
-            rem_tail[0] = px[0];
-            rem_tail[1] = px[1];
+            rt[0] = px[0];
+            rt[1] = px[1];
         }
     }
 }
@@ -1716,22 +1803,169 @@ fn blit_glyph_row_opaque_scaled<const CHUNK_BYTES: usize>(
 ) {
     let (chunks, _) = dst_row.as_chunks_mut::<CHUNK_BYTES>();
     let (full_8, tail) = chunks.as_chunks_mut::<8>();
-    let full_bytes = glyph_w / 8;
-    for (d8, &b) in full_8.iter_mut().zip(&glyph_row[..full_bytes]) {
-        d8[0] = lut[((b >> 7) & 1) as usize];
-        d8[1] = lut[((b >> 6) & 1) as usize];
-        d8[2] = lut[((b >> 5) & 1) as usize];
-        d8[3] = lut[((b >> 4) & 1) as usize];
-        d8[4] = lut[((b >> 3) & 1) as usize];
-        d8[5] = lut[((b >> 2) & 1) as usize];
-        d8[6] = lut[((b >> 1) & 1) as usize];
-        d8[7] = lut[(b & 1) as usize];
-    }
-    if !tail.is_empty() {
-        let b = glyph_row[full_bytes];
-        for (i, d) in tail.iter_mut().enumerate() {
-            *d = lut[((b >> (7 - i)) & 1) as usize];
+    let full_bytes = glyph_w >> 3;
+    if let Some(g_full) = glyph_row.get(..full_bytes) {
+        for (d8, &b) in full_8.iter_mut().zip(g_full) {
+            d8[0] = lut[((b >> 7) & 1) as usize];
+            d8[1] = lut[((b >> 6) & 1) as usize];
+            d8[2] = lut[((b >> 5) & 1) as usize];
+            d8[3] = lut[((b >> 4) & 1) as usize];
+            d8[4] = lut[((b >> 3) & 1) as usize];
+            d8[5] = lut[((b >> 2) & 1) as usize];
+            d8[6] = lut[((b >> 1) & 1) as usize];
+            d8[7] = lut[(b & 1) as usize];
         }
+    }
+    if !tail.is_empty()
+        && let Some(&b) = glyph_row.get(full_bytes)
+    {
+        let mut sh = 7u32;
+        for d in tail {
+            *d = lut[((b >> sh) & 1) as usize];
+            sh = sh.wrapping_sub(1);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blit_1bpp_glyph_opaque_slow_rgb565(
+    glyph: &[u8],
+    glyph_w: usize,
+    glyph_stride: usize,
+    vis_glyph_rows: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    scale: usize,
+    vis_w: usize,
+    vis_h: usize,
+    fg: [u8; 2],
+    bg: [u8; 2],
+) {
+    let x_byte = dst_x.wrapping_mul(2);
+    let vis_bytes = vis_w.wrapping_mul(2);
+    let mut g_off = 0usize;
+    let mut y0 = dst_y;
+    let y_end = dst_y + vis_h;
+    let mut gy = 0usize;
+    while gy < vis_glyph_rows && y0 < y_end {
+        let rem_h = y_end - y0;
+        let rep_rows = if scale < rem_h { scale } else { rem_h };
+        let Some(g_row) = glyph.get(g_off..g_off + glyph_stride) else {
+            break;
+        };
+        g_off = g_off.wrapping_add(glyph_stride);
+        let row0_off = y0.wrapping_mul(dst_stride).wrapping_add(x_byte);
+        if let Some(row0) = dst.get_mut(row0_off..row0_off + vis_bytes) {
+            let mut sx = 0usize;
+            let mut gx = 0usize;
+            while gx < glyph_w && sx < vis_w {
+                let byte = g_row.get(gx >> 3).copied().unwrap_or(0);
+                let px = if (byte & (0x80 >> (gx & 7))) != 0 {
+                    fg
+                } else {
+                    bg
+                };
+                let rem_w = vis_w - sx;
+                let run = if scale < rem_w { scale } else { rem_w };
+                let off = sx.wrapping_mul(2);
+                if let Some(span) = row0.get_mut(off..off + run.wrapping_mul(2)) {
+                    for pair in span.as_chunks_mut::<2>().0 {
+                        *pair = px;
+                    }
+                }
+                sx += run;
+                gx += 1;
+            }
+        }
+        let split_at = (y0 + 1).wrapping_mul(dst_stride);
+        if rep_rows > 1 && split_at <= dst.len() {
+            let (head, tail) = dst.split_at_mut(split_at);
+            if let Some(src_row0) = head.get(row0_off..row0_off + vis_bytes) {
+                let mut t_off = x_byte;
+                let mut r = 1usize;
+                while r < rep_rows {
+                    if let Some(dst_rep) = tail.get_mut(t_off..t_off + vis_bytes) {
+                        copy_bytes_4x(src_row0, dst_rep);
+                    }
+                    t_off = t_off.wrapping_add(dst_stride);
+                    r += 1;
+                }
+            }
+        }
+        y0 += scale;
+        gy += 1;
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn blit_1bpp_glyph_trans_slow_rgb565(
+    glyph: &[u8],
+    glyph_w: usize,
+    glyph_stride: usize,
+    vis_glyph_rows: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    scale: usize,
+    vis_w: usize,
+    vis_h: usize,
+    fg: [u8; 2],
+) {
+    let x_byte = dst_x.wrapping_mul(2);
+    let y_end = dst_y + vis_h;
+    let mut g_off = 0usize;
+    let mut y0 = dst_y;
+    let mut gy = 0usize;
+    while gy < vis_glyph_rows && y0 < y_end {
+        let rem_h = y_end - y0;
+        let rep_rows = if scale < rem_h { scale } else { rem_h };
+        let Some(g_row) = glyph.get(g_off..g_off + glyph_stride) else {
+            break;
+        };
+        g_off = g_off.wrapping_add(glyph_stride);
+
+        for (bx, &byte) in g_row.iter().enumerate() {
+            if byte == 0 {
+                continue;
+            }
+            let gx_base = bx << 3;
+            let rem_bits = glyph_w.saturating_sub(gx_base);
+            let bits_in_byte = if rem_bits < 8 { rem_bits } else { 8 };
+            let mut bit = 0usize;
+            while bit < bits_in_byte {
+                if (byte & (0x80 >> bit)) != 0 {
+                    let sx = (gx_base + bit).wrapping_mul(scale);
+                    if sx >= vis_w {
+                        break;
+                    }
+                    let rem_w = vis_w - sx;
+                    let run = if scale < rem_w { scale } else { rem_w };
+                    let off_x = x_byte.wrapping_add(sx.wrapping_mul(2));
+                    let run_bytes = run.wrapping_mul(2);
+                    let mut o = y0.wrapping_mul(dst_stride).wrapping_add(off_x);
+                    let mut r = 0usize;
+                    while r < rep_rows {
+                        if let Some(span) = dst.get_mut(o..o + run_bytes) {
+                            for pair in span.as_chunks_mut::<2>().0 {
+                                *pair = fg;
+                            }
+                        }
+                        o = o.wrapping_add(dst_stride);
+                        r += 1;
+                    }
+                }
+                bit += 1;
+            }
+        }
+        y0 += scale;
+        gy += 1;
     }
 }
 
@@ -1768,155 +2002,158 @@ pub fn blit_1bpp_glyph_rgb565(
     let glyph_stride = glyph_w.div_ceil(8);
     let scaled_w = glyph_w.saturating_mul(scale);
     let scaled_h = glyph_h.saturating_mul(scale);
-    let vis_w = scaled_w.min(fb_width - dst_x);
-    let vis_h = scaled_h.min(fb_height - dst_y);
-    let vis_glyph_rows = vis_h.div_ceil(scale);
-    let x_byte = dst_x * 2;
-    let vis_bytes = vis_w * 2;
+    let avail_w = fb_width - dst_x;
+    let avail_h = fb_height - dst_y;
+    let vis_w = if scaled_w < avail_w {
+        scaled_w
+    } else {
+        avail_w
+    };
+    let vis_h = if scaled_h < avail_h {
+        scaled_h
+    } else {
+        avail_h
+    };
+    let vis_glyph_rows = if scale == 1 {
+        vis_h
+    } else if scale == 2 {
+        (vis_h + 1) >> 1
+    } else {
+        vis_h.div_ceil(scale)
+    };
+    let x_byte = dst_x.wrapping_mul(2);
+    let vis_bytes = vis_w.wrapping_mul(2);
 
     if let Some(bg) = bg {
-        // Fast unclipped horizontal path (branchless LUT + scanline copy).
-        if vis_w == scaled_w {
+        if vis_w == scaled_w && (scale == 1 || scale == 2) {
             let lut2: [[u8; 4]; 2] = [[bg[0], bg[1], bg[0], bg[1]], [fg[0], fg[1], fg[0], fg[1]]];
-            let lut3: [[u8; 6]; 2] = [
-                [bg[0], bg[1], bg[0], bg[1], bg[0], bg[1]],
-                [fg[0], fg[1], fg[0], fg[1], fg[0], fg[1]],
-            ];
-            let lut4: [[u8; 8]; 2] = [
-                [bg[0], bg[1], bg[0], bg[1], bg[0], bg[1], bg[0], bg[1]],
-                [fg[0], fg[1], fg[0], fg[1], fg[0], fg[1], fg[0], fg[1]],
-            ];
-
-            for gy in 0..vis_glyph_rows {
-                let y0 = dst_y + gy * scale;
-                let rep_rows = scale.min(dst_y + vis_h - y0);
-                let g_row = &glyph[gy * glyph_stride..gy * glyph_stride + glyph_stride];
-
-                let (row0, tail) = if rep_rows > 1 {
-                    let (head, tail) = dst.split_at_mut((y0 + 1) * dst_stride);
-                    (
-                        &mut head[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes],
-                        tail,
-                    )
-                } else {
-                    (
-                        &mut dst[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes],
-                        &mut [][..],
-                    )
+            let y_end = dst_y + vis_h;
+            let mut g_off = 0usize;
+            let mut y0 = dst_y;
+            let mut gy = 0usize;
+            while gy < vis_glyph_rows && y0 < y_end {
+                let Some(g_row) = glyph.get(g_off..g_off + glyph_stride) else {
+                    break;
                 };
-                match scale {
-                    1 => blit_glyph_row_opaque_s1(g_row, glyph_w, row0, fg, bg),
-                    2 => blit_glyph_row_opaque_scaled::<4>(g_row, glyph_w, row0, &lut2),
-                    3 => blit_glyph_row_opaque_scaled::<6>(g_row, glyph_w, row0, &lut3),
-                    4 => blit_glyph_row_opaque_scaled::<8>(g_row, glyph_w, row0, &lut4),
-                    _ => {
-                        for gx in 0..glyph_w {
-                            let set = (g_row[gx >> 3] & (0x80 >> (gx & 7))) != 0;
-                            let px = if set { fg } else { bg };
-                            let off = gx * scale * 2;
-                            fill_span_rgb565(
-                                &mut row0[off..off + scale * 2],
-                                px,
-                                ((dst_x + gx * scale) & 1) != 0,
-                            );
+                g_off = g_off.wrapping_add(glyph_stride);
+                let row0_off = y0.wrapping_mul(dst_stride).wrapping_add(x_byte);
+                if scale == 1 {
+                    if let Some(row0) = dst.get_mut(row0_off..row0_off + vis_bytes) {
+                        blit_glyph_row_opaque_s1(g_row, glyph_w, row0, fg, bg);
+                    }
+                    y0 += 1;
+                } else {
+                    let rep2 = y0 + 1 < y_end;
+                    if let Some(row0) = dst.get_mut(row0_off..row0_off + vis_bytes) {
+                        blit_glyph_row_opaque_scaled::<4>(g_row, glyph_w, row0, &lut2);
+                    }
+                    let split_at = (y0 + 1).wrapping_mul(dst_stride);
+                    if rep2 && split_at <= dst.len() {
+                        let (head, tail) = dst.split_at_mut(split_at);
+                        if let (Some(src_r), Some(dst_r)) = (
+                            head.get(row0_off..row0_off + vis_bytes),
+                            tail.get_mut(x_byte..x_byte + vis_bytes),
+                        ) {
+                            copy_bytes_4x(src_r, dst_r);
                         }
                     }
+                    y0 += 2;
                 }
-                for r in 1..rep_rows {
-                    let dst_off = (r - 1) * dst_stride + x_byte;
-                    tail[dst_off..dst_off + vis_bytes].copy_from_slice(row0);
-                }
+                gy += 1;
             }
             return;
         }
 
-        // Right-edge clipped opaque path: decode clipped `vis_w` pixels once per glyph row, then
-        // copy scanlines.
-        for gy in 0..vis_glyph_rows {
-            let y0 = dst_y + gy * scale;
-            let rep_rows = scale.min(dst_y + vis_h - y0);
-            let g_row = &glyph[gy * glyph_stride..gy * glyph_stride + glyph_stride];
-
-            let (row0, tail) = if rep_rows > 1 {
-                let (head, tail) = dst.split_at_mut((y0 + 1) * dst_stride);
-                (
-                    &mut head[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes],
-                    tail,
-                )
-            } else {
-                (
-                    &mut dst[y0 * dst_stride + x_byte..y0 * dst_stride + x_byte + vis_bytes],
-                    &mut [][..],
-                )
-            };
-            let mut sx = 0usize;
-            for gx in 0..glyph_w {
-                if sx >= vis_w {
-                    break;
-                }
-                let set = (g_row[gx >> 3] & (0x80 >> (gx & 7))) != 0;
-                let px = if set { fg } else { bg };
-                let run = scale.min(vis_w - sx);
-                for k in 0..run {
-                    let o = (sx + k) * 2;
-                    row0[o] = px[0];
-                    row0[o + 1] = px[1];
-                }
-                sx += run;
-            }
-            for r in 1..rep_rows {
-                let dst_off = (r - 1) * dst_stride + x_byte;
-                tail[dst_off..dst_off + vis_bytes].copy_from_slice(row0);
-            }
-        }
-    } else {
-        // Transparent overlay (`bg == None`): skip zero bytes in one check and write contiguous
-        // `scale`-pixel runs for set bits.
-        let fg2 = [fg[0], fg[1], fg[0], fg[1]];
-        let fg3 = [fg[0], fg[1], fg[0], fg[1], fg[0], fg[1]];
-        let fg4 = [fg[0], fg[1], fg[0], fg[1], fg[0], fg[1], fg[0], fg[1]];
-
-        for gy in 0..vis_glyph_rows {
-            let y0 = dst_y + gy * scale;
-            let rep_rows = scale.min(dst_y + vis_h - y0);
-            let g_row = &glyph[gy * glyph_stride..gy * glyph_stride + glyph_stride];
-
-            for (bx, &byte) in g_row.iter().enumerate() {
-                if byte == 0 {
-                    continue;
-                }
-                let gx_base = bx * 8;
-                let bits_in_byte = (glyph_w - gx_base).min(8);
-                for bit in 0..bits_in_byte {
-                    if (byte & (0x80 >> bit)) == 0 {
-                        continue;
-                    }
-                    let sx = (gx_base + bit) * scale;
-                    if sx >= vis_w {
+        blit_1bpp_glyph_opaque_slow_rgb565(
+            glyph,
+            glyph_w,
+            glyph_stride,
+            vis_glyph_rows,
+            dst,
+            dst_stride,
+            dst_x,
+            dst_y,
+            scale,
+            vis_w,
+            vis_h,
+            fg,
+            bg,
+        );
+    } else if glyph_w <= 8 && scale == 1 {
+        let mut row_off = dst_y.wrapping_mul(dst_stride).wrapping_add(x_byte);
+        let mut gy = 0usize;
+        while gy < vis_h {
+            let mut bits = glyph.get(gy).copied().unwrap_or(0);
+            if bits != 0
+                && let Some(row_dst) = dst.get_mut(row_off..row_off + vis_bytes)
+            {
+                for px in row_dst.as_chunks_mut::<2>().0 {
+                    if bits == 0 {
                         break;
                     }
-                    let run = scale.min(vis_w - sx);
-                    let off_x = x_byte + sx * 2;
-                    for r in 0..rep_rows {
-                        let o = (y0 + r) * dst_stride + off_x;
-                        match run {
-                            1 => {
-                                dst[o] = fg[0];
-                                dst[o + 1] = fg[1];
-                            }
-                            2 => dst[o..o + 4].copy_from_slice(&fg2),
-                            3 => dst[o..o + 6].copy_from_slice(&fg3),
-                            4 => dst[o..o + 8].copy_from_slice(&fg4),
-                            _ => fill_span_rgb565(
-                                &mut dst[o..o + run * 2],
-                                fg,
-                                ((dst_x + sx) & 1) != 0,
-                            ),
-                        }
+                    if (bits & 0x80) != 0 {
+                        *px = fg;
                     }
+                    bits <<= 1;
                 }
             }
+            row_off = row_off.wrapping_add(dst_stride);
+            gy += 1;
         }
+    } else if glyph_w <= 8 && scale == 2 && vis_w == scaled_w {
+        let fg2 = [fg[0], fg[1], fg[0], fg[1]];
+        let y_end = dst_y + vis_h;
+        let stride2 = dst_stride << 1;
+        let mut row_off = dst_y.wrapping_mul(dst_stride).wrapping_add(x_byte);
+        let mut y0 = dst_y;
+        let mut gy = 0usize;
+        while gy < vis_glyph_rows && y0 < y_end {
+            let mut bits = glyph.get(gy).copied().unwrap_or(0);
+            if bits != 0 {
+                let rep2 = y0 + 1 < y_end;
+                let mut gx = 0usize;
+                while bits != 0 && gx < glyph_w {
+                    if (bits & 0x80) != 0 {
+                        let o0 = row_off + (gx << 2);
+                        if let Some(slot) = dst.get_mut(o0..o0 + 4) {
+                            slot[0] = fg2[0];
+                            slot[1] = fg2[1];
+                            slot[2] = fg2[2];
+                            slot[3] = fg2[3];
+                        }
+                        if rep2 {
+                            let o1 = o0 + dst_stride;
+                            if let Some(slot) = dst.get_mut(o1..o1 + 4) {
+                                slot[0] = fg2[0];
+                                slot[1] = fg2[1];
+                                slot[2] = fg2[2];
+                                slot[3] = fg2[3];
+                            }
+                        }
+                    }
+                    bits <<= 1;
+                    gx += 1;
+                }
+            }
+            row_off = row_off.wrapping_add(stride2);
+            y0 += 2;
+            gy += 1;
+        }
+    } else {
+        blit_1bpp_glyph_trans_slow_rgb565(
+            glyph,
+            glyph_w,
+            glyph_stride,
+            vis_glyph_rows,
+            dst,
+            dst_stride,
+            dst_x,
+            dst_y,
+            scale,
+            vis_w,
+            vis_h,
+            fg,
+        );
     }
 }
 
@@ -2006,7 +2243,8 @@ pub fn draw_text_rgb565(
 
 /// Overflow-safe `(a * b) / den` using pure 32-bit `divu` (zero `__divdi3`/`__udivti3`).
 /// Exact for all coordinates within `[-32767, 32767]`; scales down gracefully for extreme `i32`.
-#[inline(always)]
+#[cold]
+#[inline(never)]
 const fn mul_div_i64_32bit(a: i64, b: i64, den: i64) -> i64 {
     if a == 0 || b == 0 || den == 0 {
         return 0;
@@ -2034,9 +2272,9 @@ const fn mul_div_i64_32bit(a: i64, b: i64, den: i64) -> i64 {
     if neg { -(q as i64) } else { q as i64 }
 }
 
-/// Cohen-Sutherland integer line clipping to `[0, fb_width - 1] × [0, fb_height - 1]`.
-/// Overflow-safe for all `i32` endpoints, zero floating point, zero 64-bit/128-bit division.
-fn clip_line_i32(
+#[cold]
+#[inline(never)]
+fn clip_line_i32_slow(
     x0: i32,
     y0: i32,
     x1: i32,
@@ -2044,9 +2282,6 @@ fn clip_line_i32(
     fb_width: usize,
     fb_height: usize,
 ) -> Option<(usize, usize, usize, usize)> {
-    if fb_width == 0 || fb_height == 0 {
-        return None;
-    }
     const LEFT: u8 = 1;
     const RIGHT: u8 = 2;
     const TOP: u8 = 4;
@@ -2107,6 +2342,34 @@ fn clip_line_i32(
         }
     }
     None
+}
+
+/// Cohen-Sutherland integer line clipping to `[0, fb_width - 1] × [0, fb_height - 1]`.
+/// Overflow-safe for all `i32` endpoints, zero floating point, zero 64-bit/128-bit division.
+#[inline(always)]
+fn clip_line_i32(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    fb_width: usize,
+    fb_height: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if fb_width == 0 || fb_height == 0 {
+        return None;
+    }
+    if x0 >= 0
+        && y0 >= 0
+        && x1 >= 0
+        && y1 >= 0
+        && (x0 as usize) < fb_width
+        && (y0 as usize) < fb_height
+        && (x1 as usize) < fb_width
+        && (y1 as usize) < fb_height
+    {
+        return Some((x0 as usize, y0 as usize, x1 as usize, y1 as usize));
+    }
+    clip_line_i32_slow(x0, y0, x1, y1, fb_width, fb_height)
 }
 
 /// Pre-clipped integer Bresenham line in an `RGB565` framebuffer (`fb_width × fb_height`, stride
@@ -2823,21 +3086,32 @@ pub fn blit_scale_rgb565_row(
     if src_w == 0 || dst_w == 0 {
         return;
     }
-    let (src_px, _) = src_row[..src_w * 2].as_chunks::<2>();
-    let (dst_pairs, dst_tail) = dst_row[..dst_w * 2].as_chunks_mut::<4>();
+    let (Some(src_slice), Some(dst_slice)) = (
+        src_row.get(..src_w.wrapping_mul(2)),
+        dst_row.get_mut(..dst_w.wrapping_mul(2)),
+    ) else {
+        return;
+    };
+    let (src_px, _) = src_slice.as_chunks::<2>();
+    let (dst_pairs, dst_tail) = dst_slice.as_chunks_mut::<4>();
     let mut x_acc = x_init_q16;
 
     for d in dst_pairs {
-        let p0 = src_px[(x_acc >> 16) as usize];
+        let p0 = src_px
+            .get((x_acc >> 16) as usize)
+            .copied()
+            .unwrap_or([0, 0]);
         x_acc = x_acc.wrapping_add(x_step_q16);
-        let p1 = src_px[(x_acc >> 16) as usize];
+        let p1 = src_px
+            .get((x_acc >> 16) as usize)
+            .copied()
+            .unwrap_or([0, 0]);
         x_acc = x_acc.wrapping_add(x_step_q16);
         *d = [p0[0], p0[1], p1[0], p1[1]];
     }
-    if dst_tail.len() >= 2 {
-        let p = src_px[(x_acc >> 16) as usize];
-        dst_tail[0] = p[0];
-        dst_tail[1] = p[1];
+    if let (Some(p), Some(dt)) = (src_px.get((x_acc >> 16) as usize), dst_tail.get_mut(..2)) {
+        dt[0] = p[0];
+        dt[1] = p[1];
     }
 }
 
@@ -2863,35 +3137,49 @@ pub fn blit_scale_rgb565_band(
     dst_h: usize,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= dst_h,
-        "y_range end {} exceeds dst_h {}",
-        y_range.end,
-        dst_h
-    );
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || y_range.is_empty() {
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || y_range.is_empty()
+        || y_range.end > dst_h
+        || src_w > 65535
+        || src_h > 65535
+        || dst_w > 65535
+        || dst_h > 65535
+    {
         return;
     }
-    assert!(src_w <= 65535 && src_h <= 65535 && dst_w <= 65535 && dst_h <= 65535);
     let (x_init, x_step) = dda_q16_params(src_w, dst_w);
     let (y_init, y_step) = dda_q16_params(src_h, dst_h);
-    let start = y_range.start;
-    let row_bytes = dst_w * 2;
+    let row_bytes = dst_w.wrapping_mul(2);
     let mut prev_sy: Option<usize> = None;
+    let mut prev_off = 0usize;
+    let mut dst_off = 0usize;
+    let mut y_acc = y_init.wrapping_add((y_range.start as u32).wrapping_mul(y_step));
 
-    for dy in y_range {
-        let rel = dy - start;
-        let sy = (y_init.wrapping_add((dy as u32).wrapping_mul(y_step)) >> 16) as usize;
-        if prev_sy == Some(sy) && rel > 0 {
-            let (prev_part, cur_part) = dst_band.split_at_mut(rel * dst_stride);
-            let prev_off = (rel - 1) * dst_stride;
-            cur_part[..row_bytes].copy_from_slice(&prev_part[prev_off..prev_off + row_bytes]);
+    for _ in y_range {
+        let sy = (y_acc >> 16) as usize;
+        y_acc = y_acc.wrapping_add(y_step);
+        if prev_sy == Some(sy) && dst_off > prev_off && dst_off <= dst_band.len() {
+            let (prev_part, cur_part) = dst_band.split_at_mut(dst_off);
+            if let (Some(ps), Some(cs)) = (
+                prev_part.get(prev_off..prev_off + row_bytes),
+                cur_part.get_mut(..row_bytes),
+            ) {
+                copy_bytes_4x(ps, cs);
+            }
         } else {
-            let s_row = &src[sy * src_stride..];
-            let d_row = &mut dst_band[rel * dst_stride..];
-            blit_scale_rgb565_row(s_row, src_w, d_row, dst_w, x_init, x_step);
+            if let (Some(s_row), Some(d_row)) = (
+                src.get(sy.wrapping_mul(src_stride)..),
+                dst_band.get_mut(dst_off..),
+            ) {
+                blit_scale_rgb565_row(s_row, src_w, d_row, dst_w, x_init, x_step);
+            }
             prev_sy = Some(sy);
+            prev_off = dst_off;
         }
+        dst_off = dst_off.wrapping_add(dst_stride);
     }
 }
 
@@ -2906,27 +3194,33 @@ fn blit_scale_r8_to_rgb565_row_impl<const BIG_ENDIAN: bool>(
     if src_w == 0 || dst_w == 0 {
         return;
     }
-    let src_px = &src_row[..src_w];
-    let (dst_pairs, dst_tail) = dst_row[..dst_w * 2].as_chunks_mut::<4>();
+    let (Some(src_px), Some(dst_slice)) = (
+        src_row.get(..src_w),
+        dst_row.get_mut(..dst_w.wrapping_mul(2)),
+    ) else {
+        return;
+    };
+    let lut = if BIG_ENDIAN {
+        &GRAY6_TO_RGB565_BE_PAIR
+    } else {
+        &GRAY6_TO_RGB565_LE_PAIR
+    };
+    let (dst_pairs, dst_tail) = dst_slice.as_chunks_mut::<4>();
     let mut x_acc = x_init_q16;
 
     for d in dst_pairs {
-        let g0 = src_px[(x_acc >> 16) as usize] as u16;
+        let g0 = src_px.get((x_acc >> 16) as usize).copied().unwrap_or(0);
         x_acc = x_acc.wrapping_add(x_step_q16);
-        let g1 = src_px[(x_acc >> 16) as usize] as u16;
+        let g1 = src_px.get((x_acc >> 16) as usize).copied().unwrap_or(0);
         x_acc = x_acc.wrapping_add(x_step_q16);
-        *d = gray8_pair_rgb565_u32::<BIG_ENDIAN>(g0 | (g1 << 8)).to_le_bytes();
+        let p0 = lut[(g0 >> 2) as usize] & 0x0000_FFFF;
+        let p1 = lut[(g1 >> 2) as usize] & 0xFFFF_0000;
+        *d = (p0 | p1).to_le_bytes();
     }
-    if dst_tail.len() >= 2 {
-        let g = src_px[(x_acc >> 16) as usize];
-        let px = pack_rgb565(g, g, g);
-        let bytes = if BIG_ENDIAN {
-            px.to_be_bytes()
-        } else {
-            px.to_le_bytes()
-        };
-        dst_tail[0] = bytes[0];
-        dst_tail[1] = bytes[1];
+    if let (Some(&g), Some(dt)) = (src_px.get((x_acc >> 16) as usize), dst_tail.get_mut(..2)) {
+        let bytes = (lut[(g >> 2) as usize] as u16).to_le_bytes();
+        dt[0] = bytes[0];
+        dt[1] = bytes[1];
     }
 }
 
@@ -2972,37 +3266,51 @@ fn blit_scale_r8_to_rgb565_band_impl<const BIG_ENDIAN: bool>(
     dst_h: usize,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= dst_h,
-        "y_range end {} exceeds dst_h {}",
-        y_range.end,
-        dst_h
-    );
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || y_range.is_empty() {
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || y_range.is_empty()
+        || y_range.end > dst_h
+        || src_w > 65535
+        || src_h > 65535
+        || dst_w > 65535
+        || dst_h > 65535
+    {
         return;
     }
-    assert!(src_w <= 65535 && src_h <= 65535 && dst_w <= 65535 && dst_h <= 65535);
     let (x_init, x_step) = dda_q16_params(src_w, dst_w);
     let (y_init, y_step) = dda_q16_params(src_h, dst_h);
-    let start = y_range.start;
-    let row_bytes = dst_w * 2;
+    let row_bytes = dst_w.wrapping_mul(2);
     let mut prev_sy: Option<usize> = None;
+    let mut prev_off = 0usize;
+    let mut dst_off = 0usize;
+    let mut y_acc = y_init.wrapping_add((y_range.start as u32).wrapping_mul(y_step));
 
-    for dy in y_range {
-        let rel = dy - start;
-        let sy = (y_init.wrapping_add((dy as u32).wrapping_mul(y_step)) >> 16) as usize;
-        if prev_sy == Some(sy) && rel > 0 {
-            let (prev_part, cur_part) = dst_band.split_at_mut(rel * dst_stride);
-            let prev_off = (rel - 1) * dst_stride;
-            cur_part[..row_bytes].copy_from_slice(&prev_part[prev_off..prev_off + row_bytes]);
+    for _ in y_range {
+        let sy = (y_acc >> 16) as usize;
+        y_acc = y_acc.wrapping_add(y_step);
+        if prev_sy == Some(sy) && dst_off > prev_off && dst_off <= dst_band.len() {
+            let (prev_part, cur_part) = dst_band.split_at_mut(dst_off);
+            if let (Some(ps), Some(cs)) = (
+                prev_part.get(prev_off..prev_off + row_bytes),
+                cur_part.get_mut(..row_bytes),
+            ) {
+                copy_bytes_4x(ps, cs);
+            }
         } else {
-            let s_row = &src[sy * src_stride..];
-            let d_row = &mut dst_band[rel * dst_stride..];
-            blit_scale_r8_to_rgb565_row_impl::<BIG_ENDIAN>(
-                s_row, src_w, d_row, dst_w, x_init, x_step,
-            );
+            if let (Some(s_row), Some(d_row)) = (
+                src.get(sy.wrapping_mul(src_stride)..),
+                dst_band.get_mut(dst_off..),
+            ) {
+                blit_scale_r8_to_rgb565_row_impl::<BIG_ENDIAN>(
+                    s_row, src_w, d_row, dst_w, x_init, x_step,
+                );
+            }
             prev_sy = Some(sy);
+            prev_off = dst_off;
         }
+        dst_off = dst_off.wrapping_add(dst_stride);
     }
 }
 
@@ -6265,9 +6573,10 @@ pub fn blit_rgb565_colorkey_row(src: &[u8], dst: &mut [u8], width: usize, key: [
     if width == 0 {
         return;
     }
-    let bytes = width * 2;
-    let src = &src[..bytes];
-    let dst = &mut dst[..bytes];
+    let bytes = width.wrapping_mul(2);
+    let (Some(src), Some(dst)) = (src.get(..bytes), dst.get_mut(..bytes)) else {
+        return;
+    };
     let key_pair = u32::from_le_bytes([key[0], key[1], key[0], key[1]]);
 
     let (src_octs, src_rem) = src.as_chunks::<8>();
@@ -6291,9 +6600,11 @@ pub fn blit_rgb565_colorkey_row(src: &[u8], dst: &mut [u8], width: usize, key: [
         blit_colorkey_pair(s4, d4, diff);
     }
 
-    if src_tail.len() >= 2 && (src_tail[0] != key[0] || src_tail[1] != key[1]) {
-        dst_tail[0] = src_tail[0];
-        dst_tail[1] = src_tail[1];
+    if let (Some(st), Some(dt)) = (src_tail.get(..2), dst_tail.get_mut(..2))
+        && (st[0] != key[0] || st[1] != key[1])
+    {
+        dt[0] = st[0];
+        dt[1] = st[1];
     }
 }
 
@@ -6316,14 +6627,14 @@ pub fn blit_rgb565_colorkey_band(
     if width == 0 || y_range.is_empty() {
         return;
     }
-    let start = y_range.start;
-    for y in y_range {
-        blit_rgb565_colorkey_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-            key,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            blit_rgb565_colorkey_row(sr, dr, width, key);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -6343,23 +6654,25 @@ pub fn blit_rgb565_colorkey_rect(
     h: usize,
     key: [u8; 2],
 ) {
-    let x_end = dst_x.saturating_add(w).min(fb_width);
-    let y_end = dst_y.saturating_add(h).min(fb_height);
+    let sx_end = dst_x.saturating_add(w);
+    let sy_end = dst_y.saturating_add(h);
+    let x_end = if sx_end < fb_width { sx_end } else { fb_width };
+    let y_end = if sy_end < fb_height {
+        sy_end
+    } else {
+        fb_height
+    };
     if dst_x >= x_end || dst_y >= y_end {
         return;
     }
     let copy_w = x_end - dst_x;
     let copy_h = y_end - dst_y;
-    let dx_byte = dst_x * 2;
-    blit_rgb565_colorkey_band(
-        src,
-        src_stride,
-        &mut dst[dst_y * dst_stride + dx_byte..],
-        dst_stride,
-        copy_w,
-        key,
-        0..copy_h,
-    );
+    let d_off = dst_y
+        .wrapping_mul(dst_stride)
+        .wrapping_add(dst_x.wrapping_mul(2));
+    if let Some(dst_sub) = dst.get_mut(d_off..) {
+        blit_rgb565_colorkey_band(src, src_stride, dst_sub, dst_stride, copy_w, key, 0..copy_h);
+    }
 }
 
 #[inline(always)]
@@ -16739,54 +17052,65 @@ pub fn rgb565_scale2x_aligned_band(
     src_width: usize,
     src_y_range: Range<usize>,
 ) {
-    assert!(
-        (src_width & 1) == 0,
-        "src_width {src_width} must be even for aligned u32 2x RGB565 blitter"
-    );
-    if src_width == 0 || src_y_range.is_empty() {
+    if (src_width & 1) != 0 || src_width == 0 || src_y_range.is_empty() {
         return;
     }
-    let src_words = src_width / 2;
+    let src_words = src_width >> 1;
     let dst_words = src_width;
-    assert!(
-        src_stride_u32 >= src_words && dst_stride_u32 >= dst_words,
-        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for src_width {src_width}"
-    );
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
     let src_rows = src_y_range.end - src_y_range.start;
-    assert!(
-        src.len() >= (src_y_range.end - 1) * src_stride_u32 + src_words,
-        "src len {} too small for src_y_range {:?}",
-        src.len(),
-        src_y_range
-    );
-    assert!(
-        dst_band.len() >= (src_rows * 2 - 1) * dst_stride_u32 + dst_words,
-        "dst_band len {} too small for {} output rows",
-        dst_band.len(),
-        src_rows * 2
-    );
+    let Some(req_src) = (src_y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(src_words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (src_rows * 2 - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(dst_words))
+    else {
+        return;
+    };
+    if src.len() < req_src || dst_band.len() < req_dst {
+        return;
+    }
 
-    let start = src_y_range.start;
-    for sy in src_y_range {
-        let srow = &src[sy * src_stride_u32..sy * src_stride_u32 + src_words];
-        let out_off = (sy - start) * 2 * dst_stride_u32;
-        let pair_slice = &mut dst_band[out_off..out_off + dst_stride_u32 + dst_words];
-        let (dst_even, dst_odd) = pair_slice.split_at_mut(dst_stride_u32);
-        let dst_even = &mut dst_even[..dst_words];
-        let dst_odd = &mut dst_odd[..dst_words];
-
-        for (i, &w) in srow.iter().enumerate() {
-            let lo = w & 0xFFFF;
-            let hi = w >> 16;
-            let w0 = lo | (lo << 16);
-            let w1 = hi | (hi << 16);
-            let d0 = i * 2;
-            let d1 = d0 + 1;
-            dst_even[d0] = w0;
-            dst_even[d1] = w1;
-            dst_odd[d0] = w0;
-            dst_odd[d1] = w1;
+    let d_step = dst_stride_u32 << 1;
+    let pair_len = dst_stride_u32 + dst_words;
+    let mut s_off = src_y_range.start.wrapping_mul(src_stride_u32);
+    let mut out_off = 0usize;
+    for _ in src_y_range {
+        if let (Some(srow), Some(pair_slice)) = (
+            src.get(s_off..s_off + src_words),
+            dst_band.get_mut(out_off..out_off + pair_len),
+        ) && let Some((dst_even_full, dst_odd_full)) =
+            pair_slice.split_at_mut_checked(dst_stride_u32)
+            && let (Some(dst_even), Some(dst_odd)) = (
+                dst_even_full.get_mut(..dst_words),
+                dst_odd_full.get_mut(..dst_words),
+            )
+        {
+            for ((de, do_), &w) in dst_even
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(dst_odd.as_chunks_mut::<2>().0.iter_mut())
+                .zip(srow.iter())
+            {
+                let lo = w & 0xFFFF;
+                let hi = w >> 16;
+                let w0 = lo | (lo << 16);
+                let w1 = hi | (hi << 16);
+                de[0] = w0;
+                de[1] = w1;
+                do_[0] = w0;
+                do_[1] = w1;
+            }
         }
+        s_off = s_off.wrapping_add(src_stride_u32);
+        out_off = out_off.wrapping_add(d_step);
     }
 }
 
@@ -27341,6 +27665,60 @@ fn blend_rect_rgb565_u16_impl<const BIG_ENDIAN: bool>(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph_u16_edge_clipped(
+    dst_u16: &mut [u16],
+    dst_stride_px: usize,
+    fb_w: i32,
+    fb_h: i32,
+    gx: i32,
+    gy: i32,
+    glyph: &[u8; 8],
+    scale: usize,
+    fg_wire: u16,
+) {
+    let mut row = 0usize;
+    while row < 8 {
+        let bits = glyph[row];
+        if bits != 0 {
+            let py0 = gy.saturating_add((row * scale) as i32);
+            let py1 = py0.saturating_add(scale as i32);
+            let vy0 = if py0 > 0 { py0 } else { 0 };
+            let vy1 = if py1 < fb_h { py1 } else { fb_h };
+            if vy0 < vy1 {
+                let mut col = 0usize;
+                while col < 8 {
+                    if (bits & (0x80u8 >> col)) != 0 {
+                        let px0 = gx.saturating_add((col * scale) as i32);
+                        let px1 = px0.saturating_add(scale as i32);
+                        let vx0 = if px0 > 0 { px0 } else { 0 };
+                        let vx1 = if px1 < fb_w { px1 } else { fb_w };
+                        if vx0 < vx1 {
+                            let mut py = vy0;
+                            let mut row_off = (py as usize).wrapping_mul(dst_stride_px);
+                            while py < vy1 {
+                                if let Some(span) =
+                                    dst_u16.get_mut(row_off + vx0 as usize..row_off + vx1 as usize)
+                                {
+                                    for slot in span {
+                                        *slot = fg_wire;
+                                    }
+                                }
+                                row_off = row_off.wrapping_add(dst_stride_px);
+                                py += 1;
+                            }
+                        }
+                    }
+                    col += 1;
+                }
+            }
+        }
+        row += 1;
+    }
+}
+
 /// Plots one 8×8 glyph from [`crate::font8x8::glyph_8x8`] at signed `(gx, gy)` with `scale` in
 /// `{1, 2}` strictly clipped to `(fb_width, fb_height)` using aligned `u16` stores (`sb = 0`).
 #[allow(clippy::too_many_arguments)]
@@ -27383,87 +27761,55 @@ fn draw_glyph_u16_clipped(
                         m <<= 1;
                     }
                 }
-                row_off += dst_stride_px;
+                row_off = row_off.wrapping_add(dst_stride_px);
             }
             return;
         }
         if scale == 2 {
+            let pair_len = dst_stride_px + 16;
             let stride2 = dst_stride_px << 1;
             for &bits in glyph {
-                if bits != 0 {
-                    if let Some(r0) = dst_u16.get_mut(row_off..row_off + 16) {
-                        let mut m = bits;
-                        for pair in r0.as_chunks_mut::<2>().0 {
-                            if m == 0 {
-                                break;
-                            }
-                            if (m & 0x80) != 0 {
-                                pair[0] = fg_wire;
-                                pair[1] = fg_wire;
-                            }
-                            m <<= 1;
-                        }
-                    }
-                    if let Some(r1) =
-                        dst_u16.get_mut(row_off + dst_stride_px..row_off + dst_stride_px + 16)
+                if bits != 0
+                    && let Some(pair_rows) = dst_u16.get_mut(row_off..row_off + pair_len)
+                    && let Some((r0_full, r1_full)) = pair_rows.split_at_mut_checked(dst_stride_px)
+                    && let (Some(r0), Some(r1)) = (r0_full.get_mut(..16), r1_full.get_mut(..16))
+                {
+                    let mut m = bits;
+                    for (p0, p1) in r0
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(r1.as_chunks_mut::<2>().0.iter_mut())
                     {
-                        let mut m = bits;
-                        for pair in r1.as_chunks_mut::<2>().0 {
-                            if m == 0 {
-                                break;
-                            }
-                            if (m & 0x80) != 0 {
-                                pair[0] = fg_wire;
-                                pair[1] = fg_wire;
-                            }
-                            m <<= 1;
+                        if m == 0 {
+                            break;
                         }
+                        if (m & 0x80) != 0 {
+                            p0[0] = fg_wire;
+                            p0[1] = fg_wire;
+                            p1[0] = fg_wire;
+                            p1[1] = fg_wire;
+                        }
+                        m <<= 1;
                     }
                 }
-                row_off += stride2;
+                row_off = row_off.wrapping_add(stride2);
             }
             return;
         }
     }
 
-    let mut row = 0usize;
-    while row < 8 {
-        let bits = glyph[row];
-        if bits != 0 {
-            let py0 = gy.saturating_add((row * scale) as i32);
-            let py1 = py0.saturating_add(scale as i32);
-            let vy0 = if py0 > 0 { py0 } else { 0 };
-            let vy1 = if py1 < fb_h { py1 } else { fb_h };
-            if vy0 < vy1 {
-                let mut col = 0usize;
-                while col < 8 {
-                    if (bits & (0x80u8 >> col)) != 0 {
-                        let px0 = gx.saturating_add((col * scale) as i32);
-                        let px1 = px0.saturating_add(scale as i32);
-                        let vx0 = if px0 > 0 { px0 } else { 0 };
-                        let vx1 = if px1 < fb_w { px1 } else { fb_w };
-                        if vx0 < vx1 {
-                            let mut py = vy0;
-                            let mut row_off = (py as usize).wrapping_mul(dst_stride_px);
-                            while py < vy1 {
-                                if let Some(span) =
-                                    dst_u16.get_mut(row_off + vx0 as usize..row_off + vx1 as usize)
-                                {
-                                    for slot in span {
-                                        *slot = fg_wire;
-                                    }
-                                }
-                                row_off += dst_stride_px;
-                                py += 1;
-                            }
-                        }
-                    }
-                    col += 1;
-                }
-            }
-        }
-        row += 1;
-    }
+    draw_glyph_u16_edge_clipped(
+        dst_u16,
+        dst_stride_px,
+        fb_w,
+        fb_h,
+        gx,
+        gy,
+        glyph,
+        scale,
+        fg_wire,
+    );
 }
 
 #[inline(always)]
