@@ -328,6 +328,12 @@ pub struct CameraStatus {
     pub mode_asked: Option<crate::mode::ModeAsk>,
     /// Run-time mode switches that started their new mode, since the service started.
     pub switches: u64,
+    /// The processed outputs in force (`None` before the processed stream first opens).
+    pub isp_outputs: Option<crate::config::IspOutputs>,
+    /// Whether they were set at run time (`isp`), not the config's.
+    pub isp_outputs_asked: bool,
+    /// Run-time changes of the processed outputs that took, since the service started.
+    pub isp_changes: u64,
     /// Frames the backend delivered with zero bytes (every plane of the frame's layout is empty),
     /// since the service started. The frame is still counted in `frames` and given on.
     pub empty_frames: u64,
@@ -390,9 +396,13 @@ pub struct Slot {
     /// The sensor's modes, read each time a native camera opens (empty before, and for the other
     /// backends).
     pub(crate) modes: Mutex<Vec<crate::mode::ModeLine>>,
-    /// A run-time mode switch is in progress: set by the control socket as it asks, cleared by the
-    /// worker as it answers. A second switch is refused while it is set.
+    /// A run-time mode switch or output change is in progress: set by the control socket as it
+    /// asks, cleared by the worker or the ISP thread as it answers. A second is refused while it
+    /// is set.
     pub(crate) switching: AtomicBool,
+    /// The processed outputs set at run time (`isp`), `None` while the config's hold. Kept
+    /// through failures and returns, until the service restarts.
+    pub(crate) isp_outputs: Mutex<Option<crate::config::IspOutputs>>,
 }
 
 /// A request to a camera's worker thread.
@@ -492,6 +502,9 @@ impl Slot {
             mode: None,
             mode_asked: None,
             switches: 0,
+            isp_outputs: None,
+            isp_outputs_asked: false,
+            isp_changes: 0,
             empty_frames: 0,
             exposure: None,
             controls: Arc::new(ControlsInfo::unreported()),
@@ -514,6 +527,7 @@ impl Slot {
             isp_short_spare: Mutex::new(String::with_capacity(crate::isp::SHORT_TEXT_ROOM)),
             modes: Mutex::new(Vec::new()),
             switching: AtomicBool::new(false),
+            isp_outputs: Mutex::new(None),
         }
     }
 
@@ -726,6 +740,26 @@ impl Slot {
     /// Notes `text` as the last error, with no failure counted.
     pub(crate) fn note_error(&self, text: String) {
         lock(&self.status).last_error = Some(text);
+    }
+
+    /// The processed outputs set at run time, `None` for the config's.
+    pub(crate) fn isp_outputs_asked(&self) -> Option<crate::config::IspOutputs> {
+        *lock(&self.isp_outputs)
+    }
+
+    /// Sets the run-time processed outputs (`None`: the config's again).
+    pub(crate) fn set_isp_outputs_asked(&self, outputs: Option<crate::config::IspOutputs>) {
+        *lock(&self.isp_outputs) = outputs;
+        lock(&self.status).isp_outputs_asked = outputs.is_some();
+    }
+
+    /// The processed outputs the ISP opened with; `changed` when a run-time change took.
+    pub(crate) fn isp_outputs_in_force(&self, outputs: crate::config::IspOutputs, changed: bool) {
+        let mut status = lock(&self.status);
+        status.isp_outputs = Some(outputs);
+        if changed {
+            status.isp_changes += 1;
+        }
     }
 
     /// A switch started its new mode.

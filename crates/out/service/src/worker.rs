@@ -830,6 +830,10 @@ fn pump(
             capture, slot, commands, shared, outlet, reports, publisher, None, switch,
         );
     };
+    // Outputs set at run time (`isp`) hold through failures and returns.
+    let plan = slot
+        .isp_outputs_asked()
+        .map_or(plan, |outputs| plan.with_outputs(outputs));
     let (feed, frames) = crate::isp::handoff();
     let clock = &shared.clock;
     let now = move || clock.now();

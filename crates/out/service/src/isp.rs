@@ -52,12 +52,12 @@ use styx_frame::{
 };
 use styx_lemnos::{Client, DeviceEntry};
 use styx_pisp::back_end::image_layouts;
-use styx_pisp::{Ended, Geometry, InputForm, LiveIsp, Output, PispError};
+use styx_pisp::{BackEndBuilder, Ended, Geometry, InputForm, LiveIsp, Output, PispError};
 use styx_settings::IspSettings;
 use styx_socket::{Accepted, HandshakePlan, IspActive, IspState, Producer, StreamEnd};
 use styx_soft::{Options, SoftIspStage, StatsConfig};
 
-use crate::config::{IspMode, IspPlan};
+use crate::config::{IspMode, IspOutputs, IspPlan};
 use crate::isp_switch::{Route, Switcher};
 use crate::slot::Slot;
 
@@ -130,6 +130,12 @@ pub(crate) enum IspSocket {
         output: usize,
         planned: u64,
         accepted: Accepted,
+    },
+    /// Change the processed outputs at run time (`isp` on the control socket). The control
+    /// socket has set [`Slot::switching`]; the ISP thread answers and clears it.
+    Outputs {
+        asked: IspOutputs,
+        reply: crate::mode::SwitchReply,
     },
 }
 
@@ -252,17 +258,34 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     ctx.slot.isp_starting(ctx.plan.mode);
     let mut stage: Option<Stage> = None;
     let mut down = false;
+    // The outputs in force: the config's, or the ones set at run time.
+    let mut plan = ctx.plan;
+    // A run-time output change waiting for the next raw frame (it needs the frame's format).
+    let mut asked: Option<(IspOutputs, crate::mode::SwitchReply)> = None;
     loop {
         if let Some(why) = frames.refused() {
             ctx.slot.isp_down(&why, styx_socket::clock_ns());
             break;
         }
-        serve_readers(&sockets, stage.as_mut());
+        serve_readers(&sockets, stage.as_mut(), &mut asked);
         match frames.recv_timeout(FRAME_WAIT) {
             Ok(raw) => {
+                if let Some((outputs, reply)) = asked.take() {
+                    let answer = change_outputs(ctx, &mut stage, &mut plan, outputs, &raw);
+                    if answer.is_ok() {
+                        down = false;
+                    }
+                    let _ = reply.send(answer);
+                    ctx.slot
+                        .switching
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
                 if stage.is_none() && !down {
-                    match Stage::open(ctx, &raw) {
-                        Ok(opened) => stage = Some(opened),
+                    match Stage::open(ctx, plan, &raw) {
+                        Ok(opened) => {
+                            ctx.slot.isp_outputs_in_force(plan.outputs(), false);
+                            stage = Some(opened);
+                        }
                         Err(reason) => {
                             // No processed stream for this attempt: the reason is the status.
                             down = true;
@@ -280,6 +303,15 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
         }
     }
     ctx.slot.set_isp_route(None);
+    // A change that came in after the last frame: nothing was changed.
+    if let Some((_, reply)) = asked.take() {
+        let _ = reply.send(Err(
+            "the processed stream ended before the change; nothing changed".to_string(),
+        ));
+        ctx.slot
+            .switching
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
     if let Some(stage) = stage {
         // What the 3A loop settled on, for a mode switch's next attempt (the worker drops it
         // before any other attempt).
@@ -302,7 +334,11 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     ctx.slot.isp_stopped();
 }
 
-fn serve_readers(sockets: &Receiver<IspSocket>, mut stage: Option<&mut Stage>) {
+fn serve_readers(
+    sockets: &Receiver<IspSocket>,
+    mut stage: Option<&mut Stage>,
+    asked: &mut Option<(IspOutputs, crate::mode::SwitchReply)>,
+) {
     loop {
         match sockets.try_recv() {
             Ok(IspSocket::Handshake { output, reply }) => {
@@ -330,9 +366,128 @@ fn serve_readers(sockets: &Receiver<IspSocket>, mut stage: Option<&mut Stage>) {
                     let _ = out.producer.attach(accepted);
                 }
             }
+            // Made at the next raw frame: the check needs the frame's format.
+            Ok(IspSocket::Outputs {
+                asked: outputs,
+                reply,
+            }) => *asked = Some((outputs, reply)),
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
         }
     }
+}
+
+/// Whether the ISP in force makes `plan`'s outputs from frames of `raw`: each output has a layout,
+/// the back end's library takes the geometry (when the back end runs, or would), and the soft
+/// ISP makes them (when it runs alone). Nothing is opened.
+fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Result<(), String> {
+    let made = outputs(plan, raw)?;
+    let published = 1 + usize::from(plan.output1.is_some());
+    for output in &made[..published] {
+        layouts_of(output)?;
+    }
+    if published == 2 {
+        let (first, second) = (&made[0].media.resolution, &made[1].media.resolution);
+        if second.width > first.width || second.height > first.height {
+            return Err(format!(
+                "the second output ({}x{}) is larger than the first ({}x{})",
+                second.width, second.height, first.width, first.height
+            ));
+        }
+    }
+    let back_end = stage.map_or(plan.mode != IspMode::Soft, |s| s.geometry.is_some());
+    if back_end {
+        let geometry = back_end_geometry(raw, &made)?;
+        BackEndBuilder::new(&geometry).map_err(|e| format!("pisp: {e}"))?;
+    }
+    let soft_alone = stage.map_or(plan.mode == IspMode::Soft, |s| s.geometry.is_none());
+    if soft_alone
+        && let Some(o) = made[..published]
+            .iter()
+            .find(|o| !soft_makes(&o.media, raw))
+    {
+        return Err(format!(
+            "soft ISP: makes full or half size in RGB3, GREY, NV12 or I420, not {} {}x{}",
+            o.media.code, o.media.resolution.width, o.media.resolution.height
+        ));
+    }
+    Ok(())
+}
+
+/// A run-time change of the processed outputs, made on a raw frame: checked first (a refusal
+/// changes nothing), then the processed sockets end as reconfigured and the stage makes the new
+/// outputs in place. The back end keeps its session: its outputs are set on the open ISP
+/// ([`LiveIsp::set_outputs`]), not opened again. The 3A loop, the ISP settings and the raw stream
+/// are the stage's and carry on. Outputs the back end does not take leave the outputs before.
+/// The answer line, or why not.
+fn change_outputs(
+    ctx: &Context<'_>,
+    stage: &mut Option<Stage>,
+    plan: &mut IspPlan,
+    asked: IspOutputs,
+    raw: &FrameLease<FrameMetadata>,
+) -> Result<String, String> {
+    let old = *plan;
+    let new = old.with_outputs(asked);
+    check_outputs(&new, raw.format(), stage.as_ref())
+        .map_err(|why| format!("isp: {why}; nothing changed ({} in force)", old.outputs()))?;
+    let Some(s) = stage.as_mut() else {
+        // No processed stream runs (it did not open): the next frame opens it with these.
+        *plan = new;
+        ctx.slot.set_isp_outputs_asked(Some(asked));
+        return Ok(format!("pending {asked}"));
+    };
+    let made = outputs(&new, &s.raw)?;
+    let published = 1 + usize::from(new.output1.is_some());
+    for out in &mut s.outs {
+        out.producer.end(StreamEnd::Reconfigured);
+    }
+    s.outs.clear();
+    let geometry = match s.geometry {
+        Some(_) => Some(back_end_geometry(&s.raw, &made)?),
+        None => None,
+    };
+    if let (Some(live), Some(g)) = (s.live.as_mut(), geometry.as_ref())
+        && let Err(e) = live.set_outputs(g)
+    {
+        let why = format!("pisp: {e}");
+        let back = outputs(&old, &s.raw).and_then(|o| {
+            let n = 1 + usize::from(old.output1.is_some());
+            s.build_outs(&o[..n])
+        });
+        if let Err(again) = back {
+            s.note(&again);
+        }
+        return Err(format!(
+            "isp {asked} did not start: {why}; back on {}",
+            old.outputs()
+        ));
+    }
+    s.geometry = geometry;
+    s.plan = new;
+    if let Err(why) = s.build_outs(&made[..published]) {
+        // The layouts were checked; a pool that is not made leaves no processed stream.
+        ctx.slot.isp_down(&why, styx_socket::clock_ns());
+        if let Some(s) = stage.take() {
+            s.close(StreamEnd::Closed);
+        }
+        return Err(format!(
+            "isp {asked} did not start: {why}; no processed stream"
+        ));
+    }
+    *plan = new;
+    ctx.slot.set_isp_outputs_asked(Some(asked));
+    ctx.slot.isp_outputs_in_force(asked, true);
+    let generations = s
+        .outs
+        .iter()
+        .map(|o| o.generation.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let aaa = if s.aaa.is_some() { "kept" } else { "off" };
+    s.show(ctx.slot);
+    Ok(format!(
+        "isp-changed {asked} generation={generations} aaa={aaa}"
+    ))
 }
 
 /// One published output: its pool (the back end's buffers, then the soft ISP's), its producer,
@@ -385,6 +540,8 @@ enum BeMiss {
 
 /// The ISP thread's state once the first raw frame has said the format.
 struct Stage {
+    /// The plan this stage was opened with (its outputs may be run-time ones).
+    plan: IspPlan,
     mode: IspMode,
     settings: IspSettings,
     raw: MediaFormat,
@@ -589,8 +746,11 @@ fn soft_buffer(len: usize) -> Result<Box<dyn BufferMemory>, String> {
 
 impl Stage {
     /// Sets the ISP up for frames like `raw`, or says why there is no processed stream.
-    fn open(ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) -> Result<Self, String> {
-        let plan = ctx.plan;
+    fn open(
+        ctx: &Context<'_>,
+        plan: IspPlan,
+        raw: &FrameLease<FrameMetadata>,
+    ) -> Result<Self, String> {
         let format = *raw.format();
         let settings = IspSettings::neutral(0.0);
         let outputs = outputs(&plan, &format)?;
@@ -690,6 +850,7 @@ impl Stage {
             )
         });
         let mut stage = Self {
+            plan,
             mode: plan.mode,
             soft_applied: settings.clone(),
             pace: Pace::default(),
@@ -997,7 +1158,7 @@ impl Stage {
                 self.client = Some(client);
                 self.live = Some(live);
                 self.count_statistics();
-                if let Ok(outputs) = outputs(&ctx.plan, &self.raw) {
+                if let Ok(outputs) = outputs(&self.plan, &self.raw) {
                     let published = self.outs.len();
                     // New back-end buffers: the producers are made again (readers reconnect).
                     if let Err(why) = self.build_outs(&outputs[..published]) {

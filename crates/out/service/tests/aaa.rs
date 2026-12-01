@@ -358,6 +358,7 @@ fn the_3a_loop_on_the_simulated_camera() {
     a_mode_switch_starts_the_loop_from_what_it_settled_on_and_ends_the_processed_socket();
     pisp_back_end_counts_statistics_in_its_input_pass_and_allocates_nothing();
     a_full_tuning_stays_on_the_back_end_and_names_what_it_leaves_out();
+    an_output_change_on_the_back_end_keeps_the_loop_where_it_settled();
 }
 
 /// A run-time mode switch (`mode`) with the loop running: the answer says the loop starts the new
@@ -644,4 +645,54 @@ fn take(reader: &mut Reader) -> u64 {
         assert!(Instant::now() < deadline, "no frame within 5 s");
         let _ = reader.wait(Some(Duration::from_millis(5)));
     }
+}
+
+/// A run-time output change (`isp`) on the back end with the loop running: the answer says the
+/// loop is kept (`aaa=kept`), AE stays settled with the exposure it settled on, the back end stays
+/// in force, and the processed socket ends as reconfigured for its readers to connect again.
+fn an_output_change_on_the_back_end_keeps_the_loop_where_it_settled() {
+    pisp_be::refuse_next(0);
+    pisp_be::refuse_outputs(false);
+    let rig = Rig::start("isp = \"auto\"\n");
+    rig.wait_for("the loop on the back end", |l| {
+        field(l, "isp") == Some("pisp") && field(l, "isp_3a") == Some("ae,awb")
+    });
+    let mut reader = rig.isp_reader();
+    for _ in 0..120 {
+        let _ = take(&mut reader);
+    }
+    let before = rig.wait_for("AE settled", |l| field(l, "ae_state") == Some("settled"));
+    let answer = ask(&rig.control, &format!("isp {CAMERA} size=160x20"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    assert!(
+        answer[0].starts_with("isp-changed output0=NV12:160x20 output1=off "),
+        "{answer:?}"
+    );
+    assert_eq!(field(&answer[0], "aaa"), Some("kept"), "{answer:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let end = loop {
+        match reader.next_frame() {
+            Ok(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the processed socket did not end"
+                );
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(e) => break e,
+        }
+    };
+    assert!(end.is_reconfigured(), "{end}");
+    let mut reader = rig.isp_reader();
+    for _ in 0..10 {
+        let _ = take(&mut reader);
+    }
+    let after = rig.line();
+    assert_eq!(field(&after, "isp"), Some("pisp"), "{after}");
+    assert_eq!(field(&after, "isp_switches"), Some("0/0"), "{after}");
+    assert_eq!(field(&after, "ae_state"), Some("settled"), "{after}");
+    for key in ["exposure_requested", "gain_requested", "isp_3a"] {
+        assert_eq!(field(&after, key), field(&before, key), "{key}: {after}");
+    }
+    assert_eq!(field(&after, "isp_changes"), Some("1"), "{after}");
 }

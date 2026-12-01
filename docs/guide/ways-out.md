@@ -53,6 +53,7 @@ A line protocol on `<socket_dir>/control.sock` (the full table is in
 | `start <id>` / `stop <id>` | the manual on and off |
 | `modes <id>` | the sensor's modes: size, bit depth, format and the rate of each mode's shortest frame, the one in force marked `current` |
 | `mode <id> <W>x<H>[@fps] [format]` | switches the sensor mode at run time; answered once the new mode's first frame is published |
+| `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off]` | changes the processed outputs at run time; keys left out stay as they are |
 
 ### Run-time mode switches
 
@@ -82,6 +83,30 @@ whole frame and opens the next in the new format.
 
 The control socket serves up to 8 connections at once, so other requests are answered while a
 switch waits for its first frame.
+
+### Run-time output changes
+
+`isp` changes a camera's processed outputs: output 0's format (`format=`) and size (`size=`,
+`raw` for the sensor's), and output 1 (`second=<fourcc>:<W>x<H>`, or `off`). Keys left out keep
+the outputs in force.
+
+- **Checked first:** the ISP in force must make the outputs. The back end's library takes the
+  geometry, the soft ISP makes full or half size, and each output has a layout. A second output
+  larger than the first is refused too. A refusal is `err isp: <why>; nothing changed (<outputs>
+  in force)`. Also refused: a camera with no processed stream (`isp` not set), and a change while
+  a switch or another change is in progress (`is switching`).
+- **The change:** only the processed sockets end, with `StreamEnd::Reconfigured`. The raw socket
+  and its readers never see it. The back end keeps its session, and its outputs are set on the
+  open ISP. The answer is `isp-changed output0=.. output1=.. generation=<g0>[,<g1>]
+  aaa=<kept|off>` then `ok`.
+- **3A** is untouched: the loop, the controls asked and the ISP settings carry on (`aaa=kept`).
+- **A processed stream not running** keeps the outputs for its next start (`pending`).
+- **Kept until restart:** the outputs asked hold through failures and mode switches. The config
+  file is never written.
+
+`list` shows the outputs in force (`isp_out0=`, `isp_out1=`), whether they were asked at run
+time (`isp_out_asked=`), and the changes that took effect (`isp_changes=`). From Rust,
+`ControlClient::set_isp_outputs` sends the request and parses the answer.
 
 ### The frame sockets
 

@@ -279,6 +279,54 @@ pub struct IspOutputSpec {
     pub size: Option<(u32, u32)>,
 }
 
+/// A camera's processed outputs: output 0, and output 1 when it is published. The config's
+/// (`isp_format`, `isp_size`, `isp_second`), or the ones set at run time (`isp` on the control
+/// socket).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IspOutputs {
+    pub output0: IspOutputSpec,
+    pub output1: Option<IspOutputSpec>,
+}
+
+impl std::fmt::Display for IspOutputSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.size {
+            Some((w, h)) => write!(f, "{}:{w}x{h}", self.code),
+            None => write!(f, "{}:raw", self.code),
+        }
+    }
+}
+
+impl std::fmt::Display for IspOutputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "output0={}", self.output0)?;
+        match self.output1 {
+            Some(o) => write!(f, " output1={o}"),
+            None => f.write_str(" output1=off"),
+        }
+    }
+}
+
+impl IspPlan {
+    /// The outputs this plan makes.
+    pub fn outputs(&self) -> IspOutputs {
+        IspOutputs {
+            output0: self.output0,
+            output1: self.output1,
+        }
+    }
+
+    /// This plan with `outputs` in place of its own.
+    #[must_use]
+    pub fn with_outputs(self, outputs: IspOutputs) -> Self {
+        Self {
+            output0: outputs.output0,
+            output1: outputs.output1,
+            ..self
+        }
+    }
+}
+
 /// A camera's processed stream, checked: the outputs and the switch policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IspPlan {

@@ -37,9 +37,22 @@ use styx_controls::{Control, ControlValue};
 use styx_select::{ControlsInfo, DeviceInfo, Refusal, StandardInfo};
 use styx_service::control::{
     CameraLine, ControlLine, ControlsAnswer, DeviceLine, Listing, MAX_ID, MAX_LINE, SWITCH_ANSWER,
-    Shown, parse_controls_answer, parse_list, parse_mode_line, parse_switch_answer,
+    Shown, parse_controls_answer, parse_isp_answer, parse_list, parse_mode_line,
+    parse_switch_answer,
 };
-pub use styx_service::control::{ModeEntry, SwitchAnswer};
+pub use styx_service::control::{IspAnswer, ModeEntry, SwitchAnswer};
+
+/// The processed outputs asked of [`ControlClient::set_isp_outputs`]; a `None` field keeps the
+/// output in force.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IspAsk<'a> {
+    /// Output 0's four-character code.
+    pub format: Option<&'a str>,
+    /// Output 0's size: `Some(None)` is the sensor's size (`size=raw`).
+    pub size: Option<Option<(u32, u32)>>,
+    /// Output 1: `Some(None)` turns it off; `Some(Some((fourcc, w, h)))` sets it.
+    pub second: Option<Option<(&'a str, u32, u32)>>,
+}
 
 /// The most answer lines one request may have. A `controls` answer has one line per control and per
 /// menu entry: a webcam's is some 60 lines, a libcamera camera's a few hundred.
@@ -426,6 +439,48 @@ impl ControlClient {
             .iter()
             .find_map(|line| parse_switch_answer(line))
             .ok_or_else(|| Error::new(ErrorKind::Protocol, "the answer has no switch line"))
+    }
+
+    /// Changes the processed outputs at run time (`isp <id> [format=..] [size=..] [second=..]`).
+    /// Fields left `None` keep the outputs in force. The answer comes once the new outputs run
+    /// (the processed sockets end as `Reconfigured` first; the raw socket and 3A carry on), or at
+    /// once as `pending` while the processed stream is not running. A refusal is an `Error` with
+    /// the service's reason, and nothing changes.
+    pub fn set_isp_outputs(&mut self, id: &str, ask: &IspAsk<'_>) -> Result<IspAnswer, Error> {
+        word(id, "camera id")?;
+        let mut request = format!("isp {id}");
+        if let Some(format) = ask.format {
+            word(format, "format")?;
+            request.push_str(&format!(" format={format}"));
+        }
+        match ask.size {
+            Some(Some((w, h))) => request.push_str(&format!(" size={w}x{h}")),
+            Some(None) => request.push_str(" size=raw"),
+            None => {}
+        }
+        match ask.second {
+            Some(Some((format, w, h))) => {
+                word(format, "format")?;
+                request.push_str(&format!(" second={format}:{w}x{h}"));
+            }
+            Some(None) => request.push_str(" second=off"),
+            None => {}
+        }
+        if request == format!("isp {id}") {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "isp needs at least one of format, size and second",
+            ));
+        }
+        let wait = self
+            .options
+            .timeout
+            .max(SWITCH_ANSWER + Duration::from_secs(1));
+        let lines = self.ask_within(&request, wait)?;
+        lines
+            .iter()
+            .find_map(|line| parse_isp_answer(line))
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "the answer has no isp line"))
     }
 
     /// Starts the camera by hand.

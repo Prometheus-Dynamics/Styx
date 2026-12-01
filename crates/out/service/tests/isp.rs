@@ -388,6 +388,10 @@ fn the_processed_stream_on_the_simulated_back_end() {
     every_frame_carries_its_hop_stamps_in_order();
     reset_back_end();
     the_outputs_of_one_job_share_the_entry_id();
+    reset_back_end();
+    the_outputs_change_at_run_time_and_only_the_processed_sockets_end();
+    reset_back_end();
+    the_soft_isp_refuses_a_size_it_does_not_make_and_nothing_changes();
 }
 
 /// Case 1: `auto` with a back end. Frames on isp0 are the back end's, in output 0's format and
@@ -858,4 +862,153 @@ fn the_outputs_of_one_job_share_the_entry_id() {
         );
         reset_back_end();
     }
+}
+
+/// Reads `reader` until its stream ends; the end must be `Reconfigured`.
+fn until_reconfigured(reader: &mut Reader, which: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match reader.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(e) => {
+                assert!(
+                    e.is_reconfigured(),
+                    "{which} ended as {e}, not reconfigured"
+                );
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "{which} did not end within 5 s");
+    }
+}
+
+/// Case 11: `isp <cam> size=.. second=off` on the back end. The answer names the outputs, the
+/// new generation and the 3A loop; both processed sockets end as reconfigured; a new isp0 reader
+/// takes frames at the new size; the raw reader never sees an end. A second output larger than the
+/// first and a format the ISP has no layout for are refused, and the outputs in force run on.
+fn the_outputs_change_at_run_time_and_only_the_processed_sockets_end() {
+    let rig = Rig::start("isp = \"auto\"\nisp_second = \"NV12:160x20\"\n");
+    let line = rig.wait_for("isp=pisp", |l| field(l, "isp") == Some("pisp"));
+    let line = if field(&line, "isp_out0") == Some("-") {
+        rig.wait_for("isp_out0", |l| field(l, "isp_out0") != Some("-"))
+    } else {
+        line
+    };
+    assert_eq!(field(&line, "isp_out0"), Some("NV12:raw"), "{line}");
+    assert_eq!(field(&line, "isp_out1"), Some("NV12:160x20"), "{line}");
+    assert_eq!(field(&line, "isp_out_asked"), Some("no"), "{line}");
+    assert_eq!(field(&line, "isp_changes"), Some("0"), "{line}");
+    let mut first = rig.isp_reader(0);
+    let mut second = rig.isp_reader(1);
+    let mut raw = rig.raw_reader();
+    for _ in 0..5 {
+        assert_eq!(take(&mut first).expect("isp0").width, 320);
+        take(&mut second).expect("isp1");
+        next_raw(&mut raw);
+    }
+
+    // Refused: nothing changes, and the readers read on.
+    let answer = ask(&rig.control, &format!("isp {CAMERA} second=NV12:640x80"));
+    assert_eq!(
+        answer,
+        [
+            "err isp: the second output (640x80) is larger than the first (320x40); nothing changed (output0=NV12:raw output1=NV12:160x20 in force)"
+        ]
+    );
+    let answer = ask(&rig.control, &format!("isp {CAMERA} format=ZZZZ"));
+    assert_eq!(answer.len(), 1, "{answer:?}");
+    assert!(
+        answer[0].starts_with("err isp: ")
+            && answer[0]
+                .ends_with("nothing changed (output0=NV12:raw output1=NV12:160x20 in force)"),
+        "{answer:?}"
+    );
+    for _ in 0..5 {
+        assert_eq!(take(&mut first).expect("isp0 after a refusal").width, 320);
+        take(&mut second).expect("isp1 after a refusal");
+    }
+    assert_eq!(field(&rig.line(), "isp_changes"), Some("0"));
+
+    // Changed: output 0 to half size, output 1 off.
+    let answer = ask(
+        &rig.control,
+        &format!("isp {CAMERA} size=160x20 second=off"),
+    );
+    assert_eq!(answer.len(), 2, "{answer:?}");
+    assert_eq!(answer[1], "ok");
+    let parsed = styx_service::control::parse_isp_answer(&answer[0]).expect("an isp line");
+    assert_eq!(parsed.state, "changed", "{answer:?}");
+    assert_eq!(parsed.output0, "NV12:160x20");
+    assert_eq!(parsed.output1, None);
+    assert_eq!(parsed.generations.len(), 1, "{answer:?}");
+    assert_eq!(parsed.aaa.as_deref(), Some("off"), "no 3A on this camera");
+    until_reconfigured(&mut first, "isp0");
+    until_reconfigured(&mut second, "isp1");
+    let mut again = rig.isp_reader(0);
+    for _ in 0..10 {
+        let took = take(&mut again).expect("isp0 at the new size");
+        assert_eq!(
+            (took.code, took.width, took.height),
+            (FourCc::NV12, 160, 20)
+        );
+        assert_eq!(took.made_by, MadeBy::Pisp, "{}", rig.line());
+    }
+    // The raw socket never ended: its reader takes frames on, with no gap past the change.
+    let before = next_raw(&mut raw).lease().id();
+    for _ in 0..10 {
+        let id = next_raw(&mut raw).lease().id();
+        assert!(id > before);
+    }
+    let line = rig.line();
+    assert_eq!(field(&line, "isp"), Some("pisp"), "{line}");
+    assert_eq!(field(&line, "isp_out0"), Some("NV12:160x20"), "{line}");
+    assert_eq!(field(&line, "isp_out1"), Some("off"), "{line}");
+    assert_eq!(field(&line, "isp_out_asked"), Some("yes"), "{line}");
+    assert_eq!(field(&line, "isp_changes"), Some("1"), "{line}");
+    // Asking what is in force changes nothing.
+    assert_eq!(
+        ask(&rig.control, &format!("isp {CAMERA} size=160x20")),
+        ["unchanged output0=NV12:160x20 output1=off", "ok"]
+    );
+    println!("proof: case 11 {line}");
+}
+
+/// Case 12: the soft ISP alone. A size it does not make (not full or half) is refused by its own
+/// check and the outputs in force run on; half size is made.
+fn the_soft_isp_refuses_a_size_it_does_not_make_and_nothing_changes() {
+    let rig = Rig::start("isp = \"soft\"\nisp_format = \"RGB3\"\n");
+    rig.wait_for("isp=soft", |l| field(l, "isp") == Some("soft"));
+    let mut first = rig.isp_reader(0);
+    assert_eq!(take(&mut first).expect("isp0").width, 320);
+    let answer = ask(&rig.control, &format!("isp {CAMERA} size=100x10"));
+    assert_eq!(answer.len(), 1, "{answer:?}");
+    assert!(
+        answer[0].starts_with("err isp: soft ISP: ")
+            && answer[0].ends_with("nothing changed (output0=RGB3:raw output1=off in force)"),
+        "{answer:?}"
+    );
+    for _ in 0..5 {
+        assert_eq!(take(&mut first).expect("isp0 after a refusal").width, 320);
+    }
+    let answer = ask(&rig.control, &format!("isp {CAMERA} size=160x20"));
+    assert!(
+        answer[0].starts_with("isp-changed output0=RGB3:160x20 output1=off generation="),
+        "{answer:?}"
+    );
+    until_reconfigured(&mut first, "isp0");
+    let mut again = rig.isp_reader(0);
+    for _ in 0..5 {
+        let took = take(&mut again).expect("isp0 at half size");
+        assert_eq!(
+            (took.code, took.width, took.height),
+            (FourCc::new(*b"RGB3"), 160, 20)
+        );
+        assert_eq!(took.made_by, MadeBy::Soft);
+    }
+    let line = rig.line();
+    assert_eq!(field(&line, "isp_changes"), Some("1"), "{line}");
+    println!("proof: case 12 {line}");
 }
