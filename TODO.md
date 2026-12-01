@@ -81,6 +81,7 @@ The camera service and every way a frame leaves it.
 - [x] [F5](docs/prs/F5.md) Multi-camera grouping (wave 2; needs A1)
 - [x] [F6](docs/prs/F6.md) C API (wave 6; needs F1, F2)
 - [x] [F7](docs/prs/F7.md) GStreamer and PipeWire (wave 3; needs F2)
+- [ ] PV-REPIN-CHAIN (coordinator 2026-11-30; later row): photon-styx on Styx next with typed `StreamEnd::Reconfigured` and the control client's `mode_listing`, `switch_mode` and `set_isp_outputs`. The chain is Styx next, then an Eidos commit whose lock pins that Styx, then photon-styx pinned to both (it hands Styx frames to Eidos, so one Styx rev). Until then, photonvision branch `styx/photon-styx-reconfigured` (d72d1079, off the pv2027 pin 7543730c) talks to the newer service with the pinned crates (Styx 48186131, Eidos 1e1d0a3c): `Unknown(4)` for Reconfigured, and `modes`, `mode` and `isp` as control-socket lines. It also runs unchanged against the old service. Image and live-service checks are the coordinator's.
 
 ## G. Tools
 
