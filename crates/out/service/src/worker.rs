@@ -425,16 +425,26 @@ fn switched(slot: &Slot, asked: Switch, generation: Option<u64>) {
     let (index, fps, format) = match &status.mode {
         Some(chosen) => (
             chosen.mode.to_string(),
-            chosen.achieved_fps_milli,
+            crate::mode::fps_text(chosen.achieved_fps_milli),
             chosen.format.to_string(),
         ),
+        // A V4L2 node: its rate is known once frames have been counted, `-` until then.
         None => (
             "-".to_string(),
-            status.achieved_milli.unwrap_or(0),
-            asked
-                .ask
-                .format
-                .map_or_else(|| "-".to_string(), |f| f.to_string()),
+            status
+                .achieved_milli
+                .filter(|&m| m > 0)
+                .map_or_else(|| "-".to_string(), crate::mode::fps_text),
+            // A format left out keeps the config's (`effective`).
+            asked.ask.format.map_or_else(
+                || {
+                    slot.settings
+                        .format
+                        .clone()
+                        .unwrap_or_else(|| "-".to_string())
+                },
+                |f| f.to_string(),
+            ),
         ),
     };
     let aaa = if slot.settings.aaa != Some(true) {
@@ -446,10 +456,8 @@ fn switched(slot: &Slot, asked: Switch, generation: Option<u64>) {
     };
     let generation = generation.map_or_else(|| "none".to_string(), |g| g.to_string());
     let text = format!(
-        "switched mode={index} size={}x{} fps={} format={format} generation={generation} aaa={aaa}",
-        asked.ask.width,
-        asked.ask.height,
-        crate::mode::fps_text(fps)
+        "switched mode={index} size={}x{} fps={fps} format={format} generation={generation} aaa={aaa}",
+        asked.ask.width, asked.ask.height,
     );
     eprintln!("styx-service: camera {}: switched to {text}", slot.id);
     if let Some(reply) = asked.reply {

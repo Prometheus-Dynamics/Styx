@@ -451,12 +451,6 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
     if slot.settings.replay.is_some() {
         return vec![recording(slot)];
     }
-    if slot.snapshot().owner == Some(styx_select::Backend::V4l2) {
-        return vec![format!(
-            "err camera {} (v4l2) does not switch at run time yet; `modes` lists its sizes",
-            clip(&slot.id)
-        )];
-    }
     let ask = match crate::mode::ModeAsk::parse(size, format) {
         Ok(ask) => ask,
         Err(why) => return vec![format!("err {}", one_line(&why))],
@@ -466,6 +460,23 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
         && let Err(why) = crate::mode::check(&listed, &ask)
     {
         return vec![format!("err {}", one_line(&why))];
+    }
+    if slot.snapshot().owner == Some(styx_select::Backend::V4l2) {
+        let sizes = slot.sizes();
+        if sizes.is_empty() {
+            return vec![format!(
+                "err camera {} has not listed its sizes: it has not opened yet",
+                clip(&slot.id)
+            )];
+        }
+        // A format left out keeps the one in force.
+        let running = slot
+            .mode_asked()
+            .and_then(|a| a.format)
+            .or_else(|| slot.settings.format.as_deref()?.parse().ok());
+        if let Err(why) = crate::mode::check_sizes(&sizes, &ask, running) {
+            return vec![format!("err {}", one_line(&why))];
+        }
     }
     if slot
         .switching

@@ -1,6 +1,7 @@
 //! `modes` on a V4L2 camera: the service serves vivid's capture node (its webcam input, which
 //! lists discrete sizes) and lists the node's formats and sizes as the probe gives them, the size
-//! it runs marked `current`.
+//! it runs marked `current`; `mode` switches the node at run time to another listed size, and
+//! refuses one the node does not list.
 //!
 //! Its own process, in nextest's `vivid` group, and under the machine's V4L2 device lock: the
 //! node's input, format and stream are the device's.
@@ -15,7 +16,8 @@ use std::time::{Duration, Instant};
 use styx_format::FourCc;
 use styx_native_run::SystemClock;
 use styx_select::{Anchor, ListError, Listed, V4l2Lister};
-use styx_service::{Config, Deps, Discard, Listers, Nothing, Service};
+use styx_service::{Config, Deps, Discard, Listers, Nothing, Service, camera_socket};
+use styx_socket::{ReadError, Reader, StreamEnd};
 use styx_v4l2::{Device, Queue, Sizes, probe, probe_input, probe_node};
 
 /// The tests on the machine's capture devices run one at a time across every test run: the same
@@ -59,6 +61,54 @@ fn vivid() -> Option<Device> {
     None
 }
 
+const WAIT: Duration = Duration::from_secs(30);
+
+fn reader(dir: &Path, id: &str) -> Reader {
+    let socket = camera_socket(dir, id);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match UnixStream::connect(&socket).map(Reader::connect) {
+            Ok(Ok(reader)) => return reader,
+            _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(Err(e)) => panic!("connect a reader: {e}"),
+            Err(e) => panic!("connect a reader: {e}"),
+        }
+    }
+}
+
+/// The size of the next frame `reader` takes.
+fn next_size(reader: &mut Reader) -> (u32, u32) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match reader.next_frame() {
+            Ok(Some(frame)) => {
+                let r = frame.lease().format().resolution;
+                return (r.width.get(), r.height.get());
+            }
+            Ok(None) => {
+                assert!(Instant::now() < deadline, "no frame in time");
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(e) => panic!("the reader: {e}"),
+        }
+    }
+}
+
+/// Reads until the stream ends; the end.
+fn end_of(reader: &mut Reader) -> ReadError {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match reader.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                assert!(Instant::now() < deadline, "the stream did not end");
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(end) => return end,
+        }
+    }
+}
+
 /// The one node the service is given.
 struct One(PathBuf);
 
@@ -74,9 +124,7 @@ impl V4l2Lister for One {
 
 fn ask(control: &Path, line: &str) -> Vec<String> {
     let mut stream = UnixStream::connect(control).expect("connect to the control socket");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("timeout");
+    stream.set_read_timeout(Some(WAIT)).expect("timeout");
     writeln!(stream, "{line}").expect("send");
     let mut reader = BufReader::new(stream);
     let mut out = Vec::new();
@@ -196,12 +244,56 @@ fn modes_lists_a_v4l2_nodes_sizes_with_the_one_it_runs_marked() {
         parsed.iter().any(|m| m.current && m.max_fps_milli > 0),
         "the size in force has its rate: {answer:?}"
     );
-    // Switching is its own item: refused with words for now, and the camera runs on.
-    let refused = ask(&control, &format!("mode {id} {width}x{height}"));
+    println!("proof: v4l2 modes on {}: {answer:?}", device.path.display());
+
+    // A size the node does not list is refused with words, and the camera runs on.
+    let mut frames = reader(dir.path(), &id);
+    assert_eq!(next_size(&mut frames), (width, height));
+    let refused = ask(&control, &format!("mode {id} 7x5"));
     assert!(
-        refused.len() == 1 && refused[0].contains("does not switch at run time yet"),
+        refused.len() == 1 && refused[0].starts_with("err no size 7x5 in YUYV; sizes: "),
         "{refused:?}"
     );
-    println!("proof: v4l2 modes on {}: {answer:?}", device.path.display());
+    let absent = "ZZZZ";
+    assert!(
+        device.formats.iter().all(|f| f.code.to_string() != absent),
+        "vivid offers {absent}"
+    );
+    let refused = ask(&control, &format!("mode {id} {width}x{height} {absent}"));
+    assert!(
+        refused.len() == 1
+            && refused[0].starts_with(&format!("err the node has no format {absent}")),
+        "{refused:?}"
+    );
+    assert_eq!(next_size(&mut frames), (width, height));
+
+    // Another listed size: the node is opened again in it, the socket ends as reconfigured, and
+    // a reader that connects again takes frames of the new size.
+    let (w2, h2) = (sizes[1].width, sizes[1].height);
+    let switched = ask(&control, &format!("mode {id} {w2}x{h2}"));
+    assert_eq!(switched.len(), 2, "{switched:?}");
+    assert!(
+        switched[0].starts_with(&format!("switched mode=- size={w2}x{h2} fps=-"))
+            && switched[0].contains(" format=YUYV "),
+        "{switched:?}"
+    );
+    assert_eq!(switched[1], "ok");
+    assert_eq!(
+        end_of(&mut frames),
+        ReadError::Ended(StreamEnd::Reconfigured)
+    );
+    drop(frames);
+    let mut frames = reader(dir.path(), &id);
+    assert_eq!(next_size(&mut frames), (w2, h2));
+    let listed = ask(&control, &format!("modes {id}"));
+    let current: Vec<&String> = listed.iter().filter(|l| l.ends_with(" current")).collect();
+    assert!(
+        current.len() == 1 && current[0].contains(&format!(" {w2}x{h2} ")),
+        "the size in force moves: {listed:?}"
+    );
+    println!(
+        "proof: v4l2 switch on {}: {switched:?}",
+        device.path.display()
+    );
     service.shutdown();
 }

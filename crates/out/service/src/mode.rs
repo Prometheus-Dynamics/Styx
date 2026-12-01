@@ -272,6 +272,80 @@ impl SizeLine {
     }
 }
 
+/// Whether `ask` names one of a V4L2 node's sizes: a listed size, or a size on a range's step
+/// grid, in the format asked (or `running`, the one in force, when it names none), at a rate no
+/// faster than the size's shortest interval where the driver gives one. The refusal says why in
+/// words.
+pub(crate) fn check_sizes(
+    sizes: &[SizeLine],
+    ask: &ModeAsk,
+    running: Option<FourCc>,
+) -> Result<(), String> {
+    let Some(format) = ask.format.or(running) else {
+        return Err(format!("{ask}: name a format; the camera's is not known"));
+    };
+    let in_format: Vec<&SizeLine> = sizes.iter().filter(|s| s.format == format).collect();
+    if in_format.is_empty() {
+        let formats: Vec<String> = sizes.iter().fold(Vec::new(), |mut out, s| {
+            let f = s.format.to_string();
+            if !out.contains(&f) {
+                out.push(f);
+            }
+            out
+        });
+        return Err(format!(
+            "the node has no format {format}; formats: {}",
+            formats.join(", ")
+        ));
+    }
+    let Some(line) = in_format
+        .iter()
+        .find(|s| s.holds(format, ask.width, ask.height))
+    else {
+        // Inside a range but off its grid: said as such.
+        if let Some(r) = in_format.iter().find(|s| {
+            s.step.is_some()
+                && (s.min.0..=s.max.0).contains(&ask.width)
+                && (s.min.1..=s.max.1).contains(&ask.height)
+        }) {
+            let (sw, sh) = r.step.unwrap_or((1, 1));
+            return Err(format!(
+                "{}x{} is inside {format}'s range {}x{} to {}x{} but not on its step of {sw}x{sh}",
+                ask.width, ask.height, r.min.0, r.min.1, r.max.0, r.max.1
+            ));
+        }
+        let list: Vec<String> = in_format
+            .iter()
+            .map(|s| match s.step {
+                None => format!("{}x{}", s.min.0, s.min.1),
+                Some((sw, sh)) => format!(
+                    "{}x{} to {}x{} step {sw}x{sh}",
+                    s.min.0, s.min.1, s.max.0, s.max.1
+                ),
+            })
+            .collect();
+        return Err(format!(
+            "no size {}x{} in {format}; sizes: {}",
+            ask.width,
+            ask.height,
+            list.join(", ")
+        ));
+    };
+    // The rate: a listed size's fastest interval bounds it. A range gives its intervals at its
+    // smallest size only, so a rate there is the driver's to take or round.
+    if let (Some(fps), None, Some(max)) = (ask.fps_milli, line.step, line.max_fps_milli)
+        && fps > max
+    {
+        return Err(format!(
+            "{}x{} {format} runs at most {} fps",
+            ask.width,
+            ask.height,
+            fps_text(max)
+        ));
+    }
+    Ok(())
+}
+
 /// Whether `ask` names one of `modes`: the size exactly, the format if asked, and a rate one of
 /// the modes that match reaches ([`ModeLine::reaches`]). The refusal lists the modes.
 pub(crate) fn check(modes: &[ModeLine], ask: &ModeAsk) -> Result<(), String> {
@@ -372,6 +446,58 @@ mod tests {
 
     fn per(fps: u32) -> styx_format::Interval {
         styx_format::Interval::new(1, fps).unwrap()
+    }
+
+    #[test]
+    fn a_v4l2_switch_names_a_listed_size_or_one_on_a_ranges_grid() {
+        let mjpg = FourCc::new(*b"MJPG");
+        let sizes = [
+            SizeLine {
+                index: 0,
+                format: FourCc::YUYV,
+                min: (640, 480),
+                max: (640, 480),
+                step: None,
+                max_fps_milli: Some(30_000),
+                bits: Some(8),
+            },
+            SizeLine {
+                index: 1,
+                format: mjpg,
+                min: (16, 16),
+                max: (1920, 1080),
+                step: Some((16, 8)),
+                max_fps_milli: Some(60_000),
+                bits: None,
+            },
+        ];
+        let ask = |size: &str, format: Option<&str>| ModeAsk::parse(size, format).unwrap();
+        let yuyv = Some(FourCc::YUYV);
+        assert_eq!(check_sizes(&sizes, &ask("640x480", None), yuyv), Ok(()));
+        assert_eq!(check_sizes(&sizes, &ask("640x480@30", None), yuyv), Ok(()));
+        assert_eq!(
+            check_sizes(&sizes, &ask("640x480@60", None), yuyv),
+            Err("640x480 YUYV runs at most 30.000 fps".to_string())
+        );
+        assert_eq!(
+            check_sizes(&sizes, &ask("320x240", None), yuyv),
+            Err("no size 320x240 in YUYV; sizes: 640x480".to_string())
+        );
+        assert_eq!(
+            check_sizes(&sizes, &ask("1280x720", Some("MJPG")), yuyv),
+            Ok(())
+        );
+        assert_eq!(
+            check_sizes(&sizes, &ask("1281x720", Some("MJPG")), yuyv),
+            Err(
+                "1281x720 is inside MJPG's range 16x16 to 1920x1080 but not on its step of 16x8"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check_sizes(&sizes, &ask("640x480", Some("NV12")), yuyv),
+            Err("the node has no format NV12; formats: YUYV, MJPG".to_string())
+        );
     }
 
     #[test]

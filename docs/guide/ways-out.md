@@ -52,7 +52,7 @@ A line protocol on `<socket_dir>/control.sock` (the full table is in
 | `frame <id>` | the last frame's id, timestamp, exposure and gain |
 | `start <id>` / `stop <id>` | the manual on and off |
 | `modes <id>` | the sensor's modes: size, bit depth, format and the rate of each mode's shortest frame, the one in force marked `current`. A V4L2 camera lists its node's formats and sizes: a `mode` line per listed size, a `range` line per stepwise or continuous range (see below) |
-| `mode <id> <W>x<H>[@fps] [format]` | switches the sensor mode at run time; answered once the new mode's first frame is published |
+| `mode <id> <W>x<H>[@fps] [format]` | switches the sensor mode, or a V4L2 node's size, at run time; answered once the new mode's first frame is published |
 | `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off]` | changes the processed outputs at run time; keys left out stay as they are |
 
 ### Run-time mode switches
@@ -96,8 +96,16 @@ A V4L2 camera's `modes` lists its node as the driver gives it (`VIDIOC_ENUM_FMT`
 - `current` on the format and size the camera runs.
 
 A client built before reads the `mode` lines it knows and passes over a `range` line or a line
-with a `-`. `ControlClient::mode_listing` reads both kinds. `mode` on a V4L2 camera is refused for
-now.
+with a `-`. `ControlClient::mode_listing` reads both kinds.
+
+`mode` switches a V4L2 camera the same way as a sensor mode (above): the sockets end as
+reconfigured, and the node opens again in the new size. What it takes:
+
+- **A size** listed in the format asked, or on a range's step grid. A format left out keeps the
+  one in force. A size inside a range but off its step is refused as such, with the step named.
+- **A rate** no faster than the size's `max_fps`. On a range, the driver takes or rounds the rate.
+- **The answer** is `switched mode=- size=.. fps=- format=..`. A node has no mode index, and its
+  rate is known only once frames are counted (`list` shows it then).
 
 ### Run-time output changes
 
