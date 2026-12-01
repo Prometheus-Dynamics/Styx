@@ -30,7 +30,8 @@ use lemnos_contract_camera_isp::{
 };
 use lemnos_contract_isp_pisp::{IspPisp, LAYOUT_BACK_END, PispInfo};
 use lemnos_core::{Config, Decode, Lifecycle, Reader, Result, Status, StreamHandle, driver};
-use lemnos_hal::blocks::StreamFrame;
+use lemnos_hal::ErrorKind;
+use lemnos_hal::blocks::{StreamEndpoint, StreamFrame};
 use styx_format::FourCc;
 use styx_lemnos::pisp::format::compute_stride_align;
 use styx_lemnos::pisp::uapi::{BeTilesConfig, ImageFormatConfig, Wire};
@@ -173,46 +174,49 @@ struct Slots {
 }
 
 impl Slots {
-    /// Gives up what is held when it is of a consumer that has gone (each held buffer published
-    /// with no bytes: the host drops a buffer of an earlier epoch), then takes what came back. A
-    /// consumer that opens the stream again starts a new epoch: the buffers the driver held
-    /// before are not its, and a frame published into one is lost.
-    fn take(&mut self, stream: &mut StreamHandle) -> Result<()> {
-        // Asked before any buffer is taken, so everything held is of one consumer's time.
-        if self.held != 0
-            && !stream
-                .buffer_current(self.held.trailing_zeros())
-                .map_err(|_| Status::IO)?
-        {
-            self.give_up(stream)?;
+    /// Gives up each held buffer that is of a consumer that has gone (published with no bytes:
+    /// the host drops a buffer of an earlier epoch), then takes what came back, each checked the
+    /// same way. A consumer that opens the stream again starts a new epoch: a frame published into
+    /// a buffer of the one before is lost. Each buffer is checked on its own: one taken again
+    /// after the reopen is current while one held from before is not.
+    fn take<S>(&mut self, stream: &mut S) -> Result<()>
+    where
+        S: StreamEndpoint<Error = ErrorKind> + ?Sized,
+    {
+        let mut held = self.held;
+        while held != 0 {
+            let buffer = held.trailing_zeros();
+            held &= held - 1;
+            if !stream.buffer_current(buffer).map_err(|_| Status::IO)? {
+                self.give_up(stream, buffer)?;
+            }
         }
         while let Some(b) = stream.next_buffer().map_err(|_| Status::IO)? {
-            if b < 64 {
-                self.held |= 1 << b;
-            }
             if !stream.buffer_current(b).map_err(|_| Status::IO)? {
-                // Taken across a consumer's change: given up with the rest, used only if it
-                // comes back.
-                self.give_up(stream)?;
+                // Taken across a consumer's change: given up, used only if it comes back.
+                self.give_up(stream, b)?;
+            } else if b < 64 {
+                self.held |= 1 << b;
             }
         }
         Ok(())
     }
 
-    fn give_up(&mut self, stream: &mut StreamHandle) -> Result<()> {
-        let mut held = self.held;
-        while held != 0 {
-            let buffer = held.trailing_zeros();
-            held &= held - 1;
-            stream
-                .publish(StreamFrame {
-                    buffer,
-                    bytes: 0,
-                    ..Default::default()
-                })
-                .map_err(|_| Status::IO)?;
+    /// One buffer of an earlier epoch given back with no bytes, and no longer held.
+    fn give_up<S>(&mut self, stream: &mut S, buffer: u32) -> Result<()>
+    where
+        S: StreamEndpoint<Error = ErrorKind> + ?Sized,
+    {
+        stream
+            .publish(StreamFrame {
+                buffer,
+                bytes: 0,
+                ..Default::default()
+            })
+            .map_err(|_| Status::IO)?;
+        if buffer < 64 {
+            self.held &= !(1 << buffer);
         }
-        self.held = 0;
         Ok(())
     }
     fn has(&self, b: u32) -> bool {
@@ -241,10 +245,10 @@ pub struct SimPisp {
 
 impl SimPisp {
     fn streams(&mut self) -> Result<()> {
-        self.slots[0].take(&mut self.config)?;
-        self.slots[1].take(&mut self.input)?;
-        self.slots[2].take(&mut self.output0)?;
-        self.slots[3].take(&mut self.output1)?;
+        self.slots[0].take(&mut *self.config)?;
+        self.slots[1].take(&mut *self.input)?;
+        self.slots[2].take(&mut *self.output0)?;
+        self.slots[3].take(&mut *self.output1)?;
         Ok(())
     }
 
@@ -607,4 +611,86 @@ pub fn board(memory: Memory) -> String {
 /// Forgets every job run so far, for a test that starts again on a new board.
 pub fn clear_ran() {
     RAN.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lemnos_hal::blocks::{BufferHandle, BufferKind};
+
+    /// A stream whose consumer reopened: `stale` buffers are of the consumer before, `returned`
+    /// are given back by the one now. It records what the producer published.
+    struct Reopened {
+        stale: u64,
+        returned: Vec<u32>,
+        published: Vec<(u32, u32)>,
+    }
+
+    impl StreamEndpoint for Reopened {
+        type Error = ErrorKind;
+        fn buffer_count(&self) -> u32 {
+            4
+        }
+        fn buffer_current(&self, buffer: u32) -> core::result::Result<bool, ErrorKind> {
+            Ok(self.stale & (1 << buffer) == 0)
+        }
+        fn buffer_kind(&self) -> BufferKind {
+            BufferKind::Plain
+        }
+        fn publish(&mut self, frame: StreamFrame) -> core::result::Result<(), ErrorKind> {
+            self.published.push((frame.buffer, frame.bytes));
+            Ok(())
+        }
+        fn next_buffer(&mut self) -> core::result::Result<Option<u32>, ErrorKind> {
+            Ok(self.returned.pop())
+        }
+        fn next_job(&mut self, _: &mut [u8]) -> core::result::Result<Option<usize>, ErrorKind> {
+            Ok(None)
+        }
+        fn write(&mut self, _: u32, _: usize, _: &[u8]) -> core::result::Result<bool, ErrorKind> {
+            Ok(true)
+        }
+        fn read(
+            &mut self,
+            _: u32,
+            _: usize,
+            _: &mut [u8],
+        ) -> core::result::Result<bool, ErrorKind> {
+            Ok(true)
+        }
+        fn buffer_handle(
+            &self,
+            _: u32,
+        ) -> core::result::Result<Option<BufferHandle<'_>>, ErrorKind> {
+            Ok(None)
+        }
+        fn fault_consumer(&mut self) -> core::result::Result<(), ErrorKind> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_a_stale_held_buffer_is_given_up_and_a_current_one_stays_held() {
+        // Buffer 0 was held before the consumer reopened (stale); buffer 1 was taken again after
+        // it (current). A new take returns buffer 2 (current) and buffer 3 (stale: given back
+        // across the change).
+        let mut slots = Slots { held: 0b0011 };
+        let mut stream = Reopened {
+            stale: 0b1001,
+            returned: vec![3, 2],
+            published: Vec::new(),
+        };
+        slots.take(&mut stream).expect("take");
+        assert_eq!(
+            stream.published,
+            [(0, 0), (3, 0)],
+            "each stale buffer given up with no bytes, and nothing else published"
+        );
+        assert!(!slots.has(0) && !slots.has(3));
+        assert!(
+            slots.has(1),
+            "the current held buffer is kept, not published"
+        );
+        assert!(slots.has(2), "a current buffer taken is held");
+    }
 }
