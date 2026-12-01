@@ -126,9 +126,7 @@ pub fn start_service_with(dir: &Path, lemnos_socket: &Path, camera_keys: &str) -
     let deps = Deps {
         clock: Arc::new(Recorder::default()),
         listers: Listers {
-            native: Arc::new(styx_service::Daemon {
-                socket: lemnos_socket.to_path_buf(),
-            }),
+            native: Arc::new(styx_service::Daemon::new(lemnos_socket.to_path_buf())),
             libcamera: Arc::new(NoV4l2),
             v4l2: Arc::new(NoV4l2),
         },

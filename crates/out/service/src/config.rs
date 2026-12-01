@@ -26,6 +26,12 @@
 //! # (the error is in the status). A `[camera.<id>]` `force` wins over this.
 //! # force = "native"
 //!
+//! # The backends whose cameras are listed on each scan. A backend not named is never asked: the
+//! # V4L2 lister opens every /dev/video* node, which on a Lemnos board belong to the daemon.
+//! # Absent: the `force` backend when `force` is set, else only "native" when `lemnos_socket` is
+//! # set, else all three. A `[camera.<id>]` `force` adds its backend in either case.
+//! # backends = ["native"]
+//!
 //! # Virtual V4L2 nodes (loopback, fed by another program) are used only when named here.
 //! # virtual_nodes = ["/dev/video9"]
 //!
@@ -115,6 +121,24 @@ impl Force {
             Force::Native => Backend::Native,
             Force::Libcamera => Backend::Libcamera,
             Force::V4l2 => Backend::V4l2,
+        }
+    }
+}
+
+/// Which backends' listers a scan runs ([`Config::listed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ListedBackends {
+    pub native: bool,
+    pub libcamera: bool,
+    pub v4l2: bool,
+}
+
+impl ListedBackends {
+    fn add(&mut self, backend: Force) {
+        match backend {
+            Force::Native => self.native = true,
+            Force::Libcamera => self.libcamera = true,
+            Force::V4l2 => self.v4l2 = true,
         }
     }
 }
@@ -466,6 +490,10 @@ pub struct Config {
     /// Forces every camera to one backend.
     #[serde(default)]
     pub force: Option<Force>,
+    /// The backends whose cameras are listed (see [`Config::listed`]). Absent: chosen from
+    /// `force` and `lemnos_socket`.
+    #[serde(default)]
+    pub backends: Option<Vec<Force>>,
     /// Virtual V4L2 nodes to use, by any of their names.
     #[serde(default)]
     pub virtual_nodes: Vec<String>,
@@ -522,6 +550,8 @@ pub enum ConfigError {
     Isp { camera: String, message: String },
     /// A camera's `replay` keys cannot be used.
     Replay { camera: String, message: String },
+    /// `backends` names no backend.
+    NoBackends,
 }
 
 impl std::fmt::Display for ConfigError {
@@ -535,6 +565,12 @@ impl std::fmt::Display for ConfigError {
                 "camera {camera}: format {format:?} is not a four-character code"
             ),
             ConfigError::Socket { key, message } => write!(f, "config {key}: {message}"),
+            ConfigError::NoBackends => {
+                write!(
+                    f,
+                    "config backends: names no backend, so no camera would be listed"
+                )
+            }
             ConfigError::Isp { camera, message } | ConfigError::Replay { camera, message } => {
                 write!(f, "camera {camera}: {message}")
             }
@@ -562,6 +598,9 @@ impl Config {
     /// The group is looked up when the service starts (see `access`).
     pub fn check(&self) -> Result<(), ConfigError> {
         self.backoff().map_err(ConfigError::Backoff)?;
+        if self.backends.as_ref().is_some_and(Vec::is_empty) {
+            return Err(ConfigError::NoBackends);
+        }
         if let Some(mode) = &self.socket_mode {
             crate::access::parse_mode(mode).map_err(|message| ConfigError::Socket {
                 key: "socket_mode",
@@ -591,6 +630,34 @@ impl Config {
         Ok(())
     }
 
+    /// The backends whose listers run on a scan. `backends` when set; else the global `force`'s
+    /// backend when set, else only native when `lemnos_socket` is set, else all three. A
+    /// per-camera `force` adds its backend unless `backends` is set.
+    pub fn listed(&self) -> ListedBackends {
+        let mut listed = ListedBackends::default();
+        if let Some(backends) = &self.backends {
+            for &b in backends {
+                listed.add(b);
+            }
+            return listed;
+        }
+        match (self.force, &self.lemnos_socket) {
+            (Some(force), _) => listed.add(force),
+            (None, Some(_)) => listed.add(Force::Native),
+            (None, None) => {
+                for b in [Force::Native, Force::Libcamera, Force::V4l2] {
+                    listed.add(b);
+                }
+            }
+        }
+        for camera in self.camera.values() {
+            if let Some(force) = camera.force {
+                listed.add(force);
+            }
+        }
+        listed
+    }
+
     /// The retry backoff the config names.
     pub fn backoff(&self) -> Result<Backoff, BackoffError> {
         Backoff::new(
@@ -610,6 +677,54 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_listed_backends_follow_backends_then_force_then_the_lemnos_socket() {
+        let parse = |text: &str| Config::parse(&format!("socket_dir = \"/run/styx\"\n{text}"));
+        let listed = |text: &str| parse(text).expect("config").listed();
+        let all = ListedBackends {
+            native: true,
+            libcamera: true,
+            v4l2: true,
+        };
+        let native = ListedBackends {
+            native: true,
+            ..ListedBackends::default()
+        };
+        assert_eq!(listed(""), all);
+        assert_eq!(listed("lemnos_socket = \"/run/lemnos.sock\"\n"), native);
+        assert_eq!(listed("force = \"native\"\n"), native);
+        assert_eq!(
+            listed("lemnos_socket = \"/run/l.sock\"\nforce = \"v4l2\"\n"),
+            ListedBackends {
+                v4l2: true,
+                ..ListedBackends::default()
+            }
+        );
+        // A camera forced elsewhere adds its backend.
+        assert_eq!(
+            listed("lemnos_socket = \"/run/l.sock\"\n[camera.\"/dev/video2\"]\nforce = \"v4l2\"\n"),
+            ListedBackends {
+                native: true,
+                v4l2: true,
+                ..ListedBackends::default()
+            }
+        );
+        // `backends` is exactly what is listed.
+        assert_eq!(
+            listed(
+                "lemnos_socket = \"/run/l.sock\"\nbackends = [\"libcamera\"]\n[camera.x]\nforce = \"v4l2\"\n"
+            ),
+            ListedBackends {
+                libcamera: true,
+                ..ListedBackends::default()
+            }
+        );
+        assert!(matches!(
+            parse("backends = []\n"),
+            Err(ConfigError::NoBackends)
+        ));
+    }
 
     #[test]
     fn a_minimal_config_takes_the_defaults() {

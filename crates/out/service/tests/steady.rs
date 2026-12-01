@@ -202,9 +202,7 @@ fn steady_at(fps_milli: u32) {
     let deps = Deps {
         clock: Arc::new(SystemClock::default()),
         listers: Listers {
-            native: Arc::new(styx_service::Daemon {
-                socket: socket.clone(),
-            }),
+            native: Arc::new(styx_service::Daemon::new(socket.clone())),
             libcamera: Arc::new(NoOthers),
             v4l2: Arc::new(NoOthers),
         },

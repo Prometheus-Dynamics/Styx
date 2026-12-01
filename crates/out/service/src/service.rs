@@ -249,15 +249,29 @@ fn supervise(shared: &Arc<Shared>, listers: &Listers) {
     }
 }
 
-/// Lists every backend and applies the chooser's plan to the slots.
+/// Lists the configured backends (`Config::listed`) and applies the chooser's plan to the slots.
+/// A backend that is not listed is not asked: its lister does not run.
 fn scan(shared: &Arc<Shared>, listers: &Listers) {
     let mut errors: Vec<String> = Vec::new();
     let mut failed = [false; 3];
-    let native = list(&mut errors, &mut failed[0], || listers.native.list_native());
-    let libcamera = list(&mut errors, &mut failed[1], || {
-        listers.libcamera.list_libcamera()
-    });
-    let v4l2 = list(&mut errors, &mut failed[2], || listers.v4l2.list_v4l2());
+    let listed = shared.config.listed();
+    let native = if listed.native {
+        list(&mut errors, &mut failed[0], || listers.native.list_native())
+    } else {
+        Vec::new()
+    };
+    let libcamera = if listed.libcamera {
+        list(&mut errors, &mut failed[1], || {
+            listers.libcamera.list_libcamera()
+        })
+    } else {
+        Vec::new()
+    };
+    let v4l2 = if listed.v4l2 {
+        list(&mut errors, &mut failed[2], || listers.v4l2.list_v4l2())
+    } else {
+        Vec::new()
+    };
 
     let present = |name: &str| {
         native
@@ -567,17 +581,67 @@ const READER_LIMITS: Limits = Limits {
     max_hold: None,
 };
 
-/// The Lemnos daemon as a native lister: connects, lists, and disconnects on each scan.
-#[derive(Debug, Clone)]
+/// The name of the native lister's connection to the Lemnos daemon, apart from the cameras' own
+/// (`worker::CLIENT_NAME`).
+pub const SCAN_CLIENT_NAME: &str = "styx-service-scan";
+
+/// The Lemnos daemon as a native lister. One connection, named [`SCAN_CLIENT_NAME`], is kept
+/// across scans and asked on each; it is made again only after a scan on it failed (the daemon
+/// went away), so a scan never churns connections.
 pub struct Daemon {
-    pub socket: PathBuf,
+    socket: PathBuf,
+    client: Mutex<Option<styx_lemnos::Client>>,
+    connects: AtomicU64,
+}
+
+impl Daemon {
+    /// A lister of the daemon at `socket`. It connects at its first scan.
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            client: Mutex::new(None),
+            connects: AtomicU64::new(0),
+        }
+    }
+
+    /// The daemon's socket.
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// The connections made so far: one while the daemon stays up.
+    pub fn connects(&self) -> u64 {
+        self.connects.load(Ordering::Relaxed)
+    }
+}
+
+impl fmt::Debug for Daemon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Daemon")
+            .field("socket", &self.socket)
+            .field("connects", &self.connects())
+            .finish_non_exhaustive()
+    }
 }
 
 impl NativeLister for Daemon {
     fn list_native(&self) -> Result<Vec<Listed>, ListError> {
-        let client = styx_lemnos::Client::connect(&self.socket, crate::worker::CLIENT_NAME)
-            .map_err(|e| ListError::new(Backend::Native, format!("lemnos: {e}")))?;
-        styx_select::real::Lemnos { client: &client }.list_native()
+        let mut client = lock(&self.client);
+        let connected = match client.take() {
+            Some(c) => c,
+            None => {
+                let made = styx_lemnos::Client::connect(&self.socket, SCAN_CLIENT_NAME)
+                    .map_err(|e| ListError::new(Backend::Native, format!("lemnos: {e}")))?;
+                self.connects.fetch_add(1, Ordering::Relaxed);
+                made
+            }
+        };
+        let listed = styx_select::real::Lemnos { client: &connected }.list_native();
+        // A failed scan drops the connection (the daemon may have gone): the next one connects.
+        if listed.is_ok() {
+            *client = Some(connected);
+        }
+        listed
     }
 }
 

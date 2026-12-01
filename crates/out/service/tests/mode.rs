@@ -99,9 +99,7 @@ impl Fixture {
         let deps = Deps {
             clock: Arc::new(SystemClock::default()),
             listers: Listers {
-                native: Arc::new(styx_service::Daemon {
-                    socket: lemnos_socket.clone(),
-                }),
+                native: Arc::new(styx_service::Daemon::new(lemnos_socket.clone())),
                 libcamera: Arc::new(NoLister),
                 v4l2: Arc::new(NoLister),
             },

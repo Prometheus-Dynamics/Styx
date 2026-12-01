@@ -200,7 +200,7 @@ impl Rig {
             Deps {
                 clock: clock.clone(),
                 listers: Listers {
-                    native: Arc::new(styx_service::Daemon { socket: lemnos }),
+                    native: Arc::new(styx_service::Daemon::new(lemnos)),
                     libcamera: Arc::new(Nothing),
                     v4l2: Arc::new(Nothing),
                 },

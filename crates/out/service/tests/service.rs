@@ -137,9 +137,7 @@ fn deps(clock: Arc<Recorder>, socket: &Path) -> Deps {
     Deps {
         clock,
         listers: Listers {
-            native: Arc::new(styx_service::Daemon {
-                socket: socket.to_path_buf(),
-            }),
+            native: Arc::new(styx_service::Daemon::new(socket)),
             libcamera: Arc::new(NoV4l2),
             v4l2: Arc::new(NoV4l2),
         },
@@ -1540,4 +1538,110 @@ fn a_native_cameras_controls_are_its_modes_ranges_with_its_test_patterns_and_a_c
     );
     assert!(controls_seq_of(&control, cam) > seq);
     service.shutdown();
+}
+
+/// Counts the times each lister was asked, over the real native lister.
+#[derive(Debug)]
+struct Counted {
+    daemon: Arc<styx_service::Daemon>,
+    native: std::sync::atomic::AtomicU64,
+    libcamera: std::sync::atomic::AtomicU64,
+    v4l2: std::sync::atomic::AtomicU64,
+}
+
+impl Counted {
+    fn asked(n: &std::sync::atomic::AtomicU64) -> u64 {
+        n.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn ask(n: &std::sync::atomic::AtomicU64) {
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl styx_select::listing::NativeLister for Counted {
+    fn list_native(&self) -> Result<Vec<Listed>, ListError> {
+        Self::ask(&self.native);
+        self.daemon.list_native()
+    }
+}
+
+impl LibcameraLister for Counted {
+    fn list_libcamera(&self) -> Result<Vec<Listed>, ListError> {
+        Self::ask(&self.libcamera);
+        Ok(Vec::new())
+    }
+}
+
+impl V4l2Lister for Counted {
+    fn list_v4l2(&self) -> Result<Vec<Listed>, ListError> {
+        Self::ask(&self.v4l2);
+        Ok(Vec::new())
+    }
+}
+
+/// Runs a service on `extra` config lines until its native lister was asked 20 times (20 scans),
+/// and gives the counts back.
+fn scans_of(extra: &str) -> Arc<Counted> {
+    let dir = test_dir();
+    let lemnos_socket = dir.path().join("lemnos.sock");
+    let _lemnos = daemon(&lemnos_socket, &two_cameras());
+    let counted = Arc::new(Counted {
+        daemon: Arc::new(styx_service::Daemon::new(&lemnos_socket)),
+        native: Default::default(),
+        libcamera: Default::default(),
+        v4l2: Default::default(),
+    });
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 10\n{extra}",
+        dir.path().display(),
+        lemnos_socket.display()
+    );
+    let deps = Deps {
+        clock: Arc::new(Recorder::default()),
+        listers: Listers {
+            native: counted.clone(),
+            libcamera: counted.clone(),
+            v4l2: counted.clone(),
+        },
+        outlets: Arc::new(Discard),
+    };
+    let service = Service::start(Config::parse(&text).expect("config"), deps).expect("start");
+    wait_until("20 scans", Duration::from_secs(20), || {
+        Counted::asked(&counted.native) >= 20
+    });
+    drop(service);
+    counted
+}
+
+#[test]
+fn a_lemnos_board_lists_only_native_cameras_on_one_kept_connection() {
+    // Default with `lemnos_socket`: the V4L2 lister (which opens every /dev/video* node) and the
+    // libcamera lister never run, and the daemon sees one lister connection over every scan.
+    let counted = scans_of("");
+    assert_eq!(Counted::asked(&counted.v4l2), 0, "the V4L2 lister ran");
+    assert_eq!(
+        Counted::asked(&counted.libcamera),
+        0,
+        "the libcamera lister ran"
+    );
+    assert_eq!(
+        counted.daemon.connects(),
+        1,
+        "lister connections over 20 scans"
+    );
+
+    // `force = "native"` lists native only, whatever else is set.
+    let forced = scans_of("force = \"native\"\n");
+    assert_eq!(Counted::asked(&forced.v4l2), 0);
+    assert_eq!(Counted::asked(&forced.libcamera), 0);
+
+    // Named backends are the ones asked.
+    let named = scans_of("backends = [\"native\", \"v4l2\"]\n");
+    assert!(
+        Counted::asked(&named.v4l2) >= 20,
+        "the V4L2 lister is asked when named"
+    );
+    assert_eq!(Counted::asked(&named.libcamera), 0);
+    assert_eq!(named.daemon.connects(), 1);
 }

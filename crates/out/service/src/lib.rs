@@ -88,10 +88,10 @@ pub use aaa::AaaStatus;
 pub use access::Access;
 pub use config::{
     CameraConfig, Config, ConfigError, Force, GroupSpec, IspMode, IspOutputSpec, IspPlan,
-    StatsSampling,
+    ListedBackends, StatsSampling,
 };
 pub use mode::{ModeAsk, ModeLine};
 pub use outlet::{Discard, Outlet, Outlets};
-pub use service::{Daemon, Deps, Error, Listers, Nothing, Service};
+pub use service::{Daemon, Deps, Error, Listers, Nothing, SCAN_CLIENT_NAME, Service};
 pub use service::{camera_socket, isp_socket};
 pub use slot::{CameraStatus, FrameSummary, Health, IspStatus, Publish, State};

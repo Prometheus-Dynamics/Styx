@@ -38,9 +38,7 @@ fn main() -> ExitCode {
     };
     let native: Arc<dyn styx_select::listing::NativeLister + Send + Sync> =
         match &config.lemnos_socket {
-            Some(socket) => Arc::new(Daemon {
-                socket: socket.clone(),
-            }),
+            Some(socket) => Arc::new(Daemon::new(socket.clone())),
             None => Arc::new(Nothing),
         };
     let deps = Deps {

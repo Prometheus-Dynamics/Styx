@@ -198,9 +198,7 @@ impl Run {
         let deps = Deps {
             clock: Arc::clone(&clock) as Arc<dyn Clock + Send + Sync>,
             listers: Listers {
-                native: Arc::new(styx_service::Daemon {
-                    socket: lemnos_socket.to_path_buf(),
-                }),
+                native: Arc::new(styx_service::Daemon::new(lemnos_socket.to_path_buf())),
                 libcamera: Arc::new(NoV4l2),
                 v4l2: Arc::new(NoV4l2),
             },

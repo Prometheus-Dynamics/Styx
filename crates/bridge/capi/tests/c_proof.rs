@@ -698,9 +698,7 @@ fn the_c_surface_opens_the_same_camera_over_the_service_socket_and_gets_ordered_
     let deps = Deps {
         clock: Arc::new(SystemClock::default()),
         listers: Listers {
-            native: Arc::new(Daemon {
-                socket: lemnos_socket.clone(),
-            }),
+            native: Arc::new(Daemon::new(lemnos_socket.clone())),
             libcamera: Arc::new(NoV4l2),
             v4l2: Arc::new(NoV4l2),
         },
