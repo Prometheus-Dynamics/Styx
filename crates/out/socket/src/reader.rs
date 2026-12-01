@@ -57,6 +57,22 @@ pub enum ReadError {
     },
 }
 
+impl ReadError {
+    /// Whether the stream ended because the camera goes on in another shape (a mode switch, an
+    /// output change, [`StreamEnd::Reconfigured`]): drop this reader and connect again on the same
+    /// socket path; the frames that come have the new format. Any other [`ReadError::Ended`] is a
+    /// stop, and [`ReadError::PoolChanged`] is neither.
+    ///
+    /// ```
+    /// use styx_socket::{ReadError, StreamEnd};
+    /// assert!(ReadError::Ended(StreamEnd::Reconfigured).is_reconfigured());
+    /// assert!(!ReadError::Ended(StreamEnd::Closed).is_reconfigured());
+    /// ```
+    pub const fn is_reconfigured(&self) -> bool {
+        matches!(self, Self::Ended(end) if end.is_reconfigured())
+    }
+}
+
 impl core::fmt::Display for ReadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {

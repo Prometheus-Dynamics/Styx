@@ -65,8 +65,9 @@ whole-line frame nearest to it fits the mode, so `@60` runs a mode whose shortes
   refusal.
 - **The switch:** the camera's frame sockets end with `StreamEnd::Reconfigured`, raw and
   processed. The camera opens again in the new mode on the same socket paths, and readers
-  connect again. No ring ever holds frames of two formats. A reader built before this end
-  reads it as `Unknown` and connects again as well.
+  connect again. No ring ever holds frames of two formats. A reader tells this end from a stop
+  with `ReadError::is_reconfigured()`. A reader built before this end reads it as `Unknown` and
+  connects again as well.
 - **A mode that does not start** goes back to the mode before. This covers a refused start, and
   no first frame within 2 s plus the mode's frame period. It answers
   `err mode .. did not start: <why>; back on <mode>`. No failure is counted.

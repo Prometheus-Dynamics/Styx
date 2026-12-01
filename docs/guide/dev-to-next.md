@@ -327,7 +327,9 @@ These names come from a survey of HeliOS's own code (backend, at its `dev`).
     with `wait(timeout)`), or `Err(ReadError)`.
   - `ReadError::Ended(StreamEnd::ConsumerFault)` means drop every held frame and reconnect.
   - `ReadError::Ended(StreamEnd::Reconfigured)` means the camera switched mode or output: reconnect
-    for the new format.
+    on the same socket path for the new format. Test it with `ReadError::is_reconfigured()` (or
+    `StreamEnd::is_reconfigured()`); every other `Ended` is a stop. A reader that maps every
+    `Ended` to "the camera stopped" turns a mode switch into a stop.
   - `next_event` also gives the producer's state changes.
 - **Tests** that start a `CameraService` with a `VirtualSourceConfig`: start `styx_service::Service`
   on a `styx_sim::SimRig` (see above), or read a `styx_sim::SimCamera` in process.

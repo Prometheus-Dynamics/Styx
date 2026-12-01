@@ -108,6 +108,12 @@ impl StreamEnd {
         }
     }
 
+    /// Whether the camera goes on in another shape (a mode switch, an output change): connect
+    /// again on the same socket path for the new format. Every other end is a stop.
+    pub const fn is_reconfigured(self) -> bool {
+        matches!(self, Self::Reconfigured)
+    }
+
     /// The end a ring's end code names; `None` for 0, which means the ring still runs.
     pub const fn from_code(code: u32) -> Option<Self> {
         match code {
