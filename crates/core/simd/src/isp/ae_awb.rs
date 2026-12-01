@@ -148,6 +148,18 @@ const fn fold_u16_lanes(acc: u32) -> u64 {
     ((acc & 0xFFFF) + (acc >> 16)) as u64
 }
 
+#[inline(always)]
+const fn align_up_step(start: usize, step: usize) -> usize {
+    if start == 0 || step <= 1 {
+        start
+    } else if (step & (step - 1)) == 0 {
+        let mask = step - 1;
+        start.wrapping_add(mask) & !mask
+    } else {
+        start.div_ceil(step).wrapping_mul(step)
+    }
+}
+
 /// Accumulates two 2×2 Bayer quads packed in `tw = [t0, t1, t2, t3]` and `bw = [b0, b1, b2, b3]`
 /// into 16-bit-lane SWAR accumulators (safe for up to 128 calls before folding).
 #[inline(always)]
@@ -161,8 +173,8 @@ fn accum_two_quads_swar(
     acc_be: &mut u32,
     acc_bo: &mut u32,
     acc_clip: &mut u32,
-    min_luma: &mut u8,
-    max_luma: &mut u8,
+    lo_luma: &mut u32,
+    hi_luma: &mut u32,
 ) {
     const MASK: u32 = 0x00FF_00FF;
     const ROUND_LUMA: u32 = 0x0002_0002;
@@ -189,19 +201,51 @@ fn accum_two_quads_swar(
         .wrapping_add(b_lo)
         .wrapping_add(b_hi)
         .wrapping_add(ROUND_LUMA);
-    let l0 = ((luma >> 2) & 0xFF) as u8;
-    let l1 = (luma >> 18) as u8;
-    if l0 < *min_luma {
-        *min_luma = l0;
+    let l0 = (luma >> 2) & 0xFF;
+    let l1 = luma >> 18;
+    if l0 < *lo_luma {
+        *lo_luma = l0;
     }
-    if l1 < *min_luma {
-        *min_luma = l1;
+    if l1 < *lo_luma {
+        *lo_luma = l1;
     }
-    if l0 > *max_luma {
-        *max_luma = l0;
+    if l0 > *hi_luma {
+        *hi_luma = l0;
     }
-    if l1 > *max_luma {
-        *max_luma = l1;
+    if l1 > *hi_luma {
+        *hi_luma = l1;
+    }
+}
+
+/// Accumulates one 2×2 Bayer quad into per-row `u32` channel/below-threshold accumulators and
+/// updates luma extrema.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accum_bayer_quad_u32(
+    t0: u32,
+    t1: u32,
+    b0: u32,
+    b1: u32,
+    ct: u32,
+    row_te: &mut u32,
+    row_to: &mut u32,
+    row_be: &mut u32,
+    row_bo: &mut u32,
+    row_below: &mut u32,
+    lo_luma: &mut u32,
+    hi_luma: &mut u32,
+) {
+    *row_te += t0;
+    *row_to += t1;
+    *row_be += b0;
+    *row_bo += b1;
+    *row_below += u32::from(t0 < ct) + u32::from(t1 < ct) + u32::from(b0 < ct) + u32::from(b1 < ct);
+    let luma = (t0 + t1 + b0 + b1 + 2) >> 2;
+    if luma < *lo_luma {
+        *lo_luma = luma;
+    }
+    if luma > *hi_luma {
+        *hi_luma = luma;
     }
 }
 
@@ -231,22 +275,20 @@ pub fn bayer8_stats_band(
     quad_step: usize,
     clip_threshold: u8,
 ) -> BayerStats {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    let quads_x = width / 2;
-    if quads_x == 0 || height < 2 || y_range.is_empty() {
+    let quads_x = width >> 1;
+    if y_range.end > height || quads_x == 0 || height < 2 || y_range.is_empty() {
         return BayerStats::empty();
     }
 
-    let step = quad_step.max(1);
-    let row_stride_y = 2 * step;
-    // First row >= y_range.start that is a multiple of `2 * step`.
-    let first_y = y_range.start.div_ceil(row_stride_y) * row_stride_y;
-    let last_y_excl = y_range.end.min(height - 1);
+    let step = if quad_step < 1 { 1 } else { quad_step };
+    let row_stride_y = step << 1;
+    let first_y = align_up_step(y_range.start, row_stride_y);
+    let h_m1 = height - 1;
+    let last_y_excl = if y_range.end < h_m1 {
+        y_range.end
+    } else {
+        h_m1
+    };
     if first_y >= last_y_excl {
         return BayerStats::empty();
     }
@@ -257,25 +299,29 @@ pub fn bayer8_stats_band(
     let mut sum_bo = 0u64;
     let mut clipped_high = 0u32;
     let mut total_quads = 0u32;
-    let mut min_luma = u8::MAX;
-    let mut max_luma = 0u8;
+    let mut lo_luma = 255u32;
+    let mut hi_luma = 0u32;
 
-    let row_bytes = quads_x * 2;
-    // For any x in 0..=255 and clip_threshold in 0..=255, bias = 256 - clip_threshold in 1..=256;
-    // x + bias fits in 0..=511 (no carry into bit 16) and bit 8 is 1 iff x >= clip_threshold.
-    let bias = 256u32 - clip_threshold as u32;
+    let row_bytes = quads_x << 1;
+    let ct = u32::from(clip_threshold);
+    let bias = 256u32 - ct;
     let clip_bias = bias | (bias << 16);
+    let y_byte_step = row_stride_y.wrapping_mul(src_stride);
+    let mut top_off = first_y.wrapping_mul(src_stride);
+    let mut y = first_y;
 
     if step == 1 {
-        let mut y = first_y;
         while y < last_y_excl {
-            let top = &src[y * src_stride..y * src_stride + row_bytes];
-            let bot = &src[(y + 1) * src_stride..(y + 1) * src_stride + row_bytes];
+            let (Some(top), Some(bot)) = (
+                src.get(top_off..top_off + row_bytes),
+                src.get(top_off + src_stride..top_off + src_stride + row_bytes),
+            ) else {
+                break;
+            };
+            top_off = top_off.wrapping_add(y_byte_step);
             let (top_words, top_tail) = top.as_chunks::<4>();
             let (bot_words, bot_tail) = bot.as_chunks::<4>();
 
-            // Process in blocks of at most 128 word pairs (256 quads): each 16-bit lane sums at
-            // most 128 * 255 = 32640 < 65535 (and clip lane at most 128 * 4 = 512).
             for (t_blk, b_blk) in top_words.chunks(128).zip(bot_words.chunks(128)) {
                 let mut acc_te = 0u32;
                 let mut acc_to = 0u32;
@@ -293,8 +339,8 @@ pub fn bayer8_stats_band(
                         &mut acc_be,
                         &mut acc_bo,
                         &mut acc_clip,
-                        &mut min_luma,
-                        &mut max_luma,
+                        &mut lo_luma,
+                        &mut hi_luma,
                     );
                 }
 
@@ -305,22 +351,28 @@ pub fn bayer8_stats_band(
                 clipped_high += fold_u16_lanes(acc_clip) as u32;
             }
 
-            if !top_tail.is_empty() {
-                let (t0, t1, b0, b1) = (top_tail[0], top_tail[1], bot_tail[0], bot_tail[1]);
-                sum_te += t0 as u64;
-                sum_to += t1 as u64;
-                sum_be += b0 as u64;
-                sum_bo += b1 as u64;
-                clipped_high += u32::from(t0 >= clip_threshold)
-                    + u32::from(t1 >= clip_threshold)
-                    + u32::from(b0 >= clip_threshold)
-                    + u32::from(b1 >= clip_threshold);
-                let luma = ((t0 as u16 + t1 as u16 + b0 as u16 + b1 as u16 + 2) >> 2) as u8;
-                if luma < min_luma {
-                    min_luma = luma;
+            if let (Some(tt), Some(bt)) = (top_tail.first_chunk::<2>(), bot_tail.first_chunk::<2>())
+            {
+                let (t0, t1, b0, b1) = (
+                    u32::from(tt[0]),
+                    u32::from(tt[1]),
+                    u32::from(bt[0]),
+                    u32::from(bt[1]),
+                );
+                sum_te += u64::from(t0);
+                sum_to += u64::from(t1);
+                sum_be += u64::from(b0);
+                sum_bo += u64::from(b1);
+                clipped_high += u32::from(t0 >= ct)
+                    + u32::from(t1 >= ct)
+                    + u32::from(b0 >= ct)
+                    + u32::from(b1 >= ct);
+                let luma = (t0 + t1 + b0 + b1 + 2) >> 2;
+                if luma < lo_luma {
+                    lo_luma = luma;
                 }
-                if luma > max_luma {
-                    max_luma = luma;
+                if luma > hi_luma {
+                    hi_luma = luma;
                 }
             }
 
@@ -329,10 +381,14 @@ pub fn bayer8_stats_band(
         }
     } else if step == 2 {
         let quads_per_row = quads_x.div_ceil(2) as u32;
-        let mut y = first_y;
         while y < last_y_excl {
-            let top = &src[y * src_stride..y * src_stride + row_bytes];
-            let bot = &src[(y + 1) * src_stride..(y + 1) * src_stride + row_bytes];
+            let (Some(top), Some(bot)) = (
+                src.get(top_off..top_off + row_bytes),
+                src.get(top_off + src_stride..top_off + src_stride + row_bytes),
+            ) else {
+                break;
+            };
+            top_off = top_off.wrapping_add(y_byte_step);
             let (top_octs, top_tail) = top.as_chunks::<8>();
             let (bot_octs, bot_tail) = bot.as_chunks::<8>();
 
@@ -359,8 +415,8 @@ pub fn bayer8_stats_band(
                         &mut acc_be,
                         &mut acc_bo,
                         &mut acc_clip,
-                        &mut min_luma,
-                        &mut max_luma,
+                        &mut lo_luma,
+                        &mut hi_luma,
                     );
                 }
 
@@ -372,27 +428,32 @@ pub fn bayer8_stats_band(
             }
 
             let mut tx = 0usize;
-            while tx < top_tail.len() {
-                let (t0, t1, b0, b1) = (
-                    top_tail[tx],
-                    top_tail[tx + 1],
-                    bot_tail[tx],
-                    bot_tail[tx + 1],
-                );
-                sum_te += t0 as u64;
-                sum_to += t1 as u64;
-                sum_be += b0 as u64;
-                sum_bo += b1 as u64;
-                clipped_high += u32::from(t0 >= clip_threshold)
-                    + u32::from(t1 >= clip_threshold)
-                    + u32::from(b0 >= clip_threshold)
-                    + u32::from(b1 >= clip_threshold);
-                let luma = ((t0 as u16 + t1 as u16 + b0 as u16 + b1 as u16 + 2) >> 2) as u8;
-                if luma < min_luma {
-                    min_luma = luma;
-                }
-                if luma > max_luma {
-                    max_luma = luma;
+            while tx + 1 < top_tail.len() {
+                if let (Some(tt), Some(bt)) = (
+                    top_tail.get(tx..tx + 2).and_then(|s| s.first_chunk::<2>()),
+                    bot_tail.get(tx..tx + 2).and_then(|s| s.first_chunk::<2>()),
+                ) {
+                    let (t0, t1, b0, b1) = (
+                        u32::from(tt[0]),
+                        u32::from(tt[1]),
+                        u32::from(bt[0]),
+                        u32::from(bt[1]),
+                    );
+                    sum_te += u64::from(t0);
+                    sum_to += u64::from(t1);
+                    sum_be += u64::from(b0);
+                    sum_bo += u64::from(b1);
+                    clipped_high += u32::from(t0 >= ct)
+                        + u32::from(t1 >= ct)
+                        + u32::from(b0 >= ct)
+                        + u32::from(b1 >= ct);
+                    let luma = (t0 + t1 + b0 + b1 + 2) >> 2;
+                    if luma < lo_luma {
+                        lo_luma = luma;
+                    }
+                    if luma > hi_luma {
+                        hi_luma = luma;
+                    }
                 }
                 tx += 4;
             }
@@ -401,32 +462,51 @@ pub fn bayer8_stats_band(
             y += row_stride_y;
         }
     } else {
-        let step_bytes = step * 2;
+        let step_bytes = step << 1;
         let quads_per_row = quads_x.div_ceil(step) as u32;
-        let mut y = first_y;
+        let row_samples = quads_per_row << 2;
         while y < last_y_excl {
-            let top = &src[y * src_stride..y * src_stride + row_bytes];
-            let bot = &src[(y + 1) * src_stride..(y + 1) * src_stride + row_bytes];
+            let (Some(top), Some(bot)) = (
+                src.get(top_off..top_off + row_bytes),
+                src.get(top_off + src_stride..top_off + src_stride + row_bytes),
+            ) else {
+                break;
+            };
+            top_off = top_off.wrapping_add(y_byte_step);
+            let mut row_te = 0u32;
+            let mut row_to = 0u32;
+            let mut row_be = 0u32;
+            let mut row_bo = 0u32;
+            let mut row_below = 0u32;
+
             let mut x = 0usize;
-            while x < row_bytes {
-                let (t0, t1, b0, b1) = (top[x], top[x + 1], bot[x], bot[x + 1]);
-                sum_te += t0 as u64;
-                sum_to += t1 as u64;
-                sum_be += b0 as u64;
-                sum_bo += b1 as u64;
-                clipped_high += u32::from(t0 >= clip_threshold)
-                    + u32::from(t1 >= clip_threshold)
-                    + u32::from(b0 >= clip_threshold)
-                    + u32::from(b1 >= clip_threshold);
-                let luma = ((t0 as u16 + t1 as u16 + b0 as u16 + b1 as u16 + 2) >> 2) as u8;
-                if luma < min_luma {
-                    min_luma = luma;
-                }
-                if luma > max_luma {
-                    max_luma = luma;
+            while x + 1 < row_bytes {
+                if let (Some(t2), Some(b2)) = (
+                    top.get(x..x + 2).and_then(|s| s.first_chunk::<2>()),
+                    bot.get(x..x + 2).and_then(|s| s.first_chunk::<2>()),
+                ) {
+                    accum_bayer_quad_u32(
+                        u32::from(t2[0]),
+                        u32::from(t2[1]),
+                        u32::from(b2[0]),
+                        u32::from(b2[1]),
+                        ct,
+                        &mut row_te,
+                        &mut row_to,
+                        &mut row_be,
+                        &mut row_bo,
+                        &mut row_below,
+                        &mut lo_luma,
+                        &mut hi_luma,
+                    );
                 }
                 x += step_bytes;
             }
+            sum_te += u64::from(row_te);
+            sum_to += u64::from(row_to);
+            sum_be += u64::from(row_be);
+            sum_bo += u64::from(row_bo);
+            clipped_high += row_samples - row_below;
             total_quads += quads_per_row;
             y += row_stride_y;
         }
@@ -447,8 +527,8 @@ pub fn bayer8_stats_band(
         count_g: total_quads * 2,
         count_b: total_quads,
         clipped_high,
-        min_luma,
-        max_luma,
+        min_luma: lo_luma as u8,
+        max_luma: hi_luma as u8,
     }
 }
 
@@ -1113,34 +1193,22 @@ impl LumaStats {
 /// Accumulates four `R8` samples packed in `w = [p0, p1, p2, p3]` into 16-bit-lane SWAR
 /// accumulators (safe for up to 128 calls before folding).
 #[inline(always)]
-fn accum_four_luma_swar(
-    bytes: [u8; 4],
-    clip_bias: u32,
-    acc_lo: &mut u32,
-    acc_hi: &mut u32,
-    acc_clip: &mut u32,
-    min_v: &mut u8,
-    max_v: &mut u8,
+fn accum_luma_px_u32(
+    px: u32,
+    ct: u32,
+    row_sum: &mut u32,
+    row_below: &mut u32,
+    lo_v: &mut u32,
+    hi_v: &mut u32,
 ) {
-    const MASK: u32 = 0x00FF_00FF;
-    const CLIP_BIT: u32 = 0x0100_0100;
-
-    let w = u32::from_le_bytes(bytes);
-    let lo = w & MASK;
-    let hi = (w >> 8) & MASK;
-    *acc_lo = acc_lo.wrapping_add(lo);
-    *acc_hi = acc_hi.wrapping_add(hi);
-
-    let c2 =
-        (lo.wrapping_add(clip_bias) & CLIP_BIT).wrapping_add(hi.wrapping_add(clip_bias) & CLIP_BIT);
-    *acc_clip = acc_clip.wrapping_add(c2 >> 8);
-
-    let mn01 = bytes[0].min(bytes[1]);
-    let mn23 = bytes[2].min(bytes[3]);
-    let mx01 = bytes[0].max(bytes[1]);
-    let mx23 = bytes[2].max(bytes[3]);
-    *min_v = (*min_v).min(mn01.min(mn23));
-    *max_v = (*max_v).max(mx01.max(mx23));
+    *row_sum += px;
+    *row_below += u32::from(px < ct);
+    if px < *lo_v {
+        *lo_v = px;
+    }
+    if px > *hi_v {
+        *hi_v = px;
+    }
 }
 
 /// Single-pass `#![no_std]` 32-bit SWAR AE statistics over `R8` luma rows `y_range`.
@@ -1165,9 +1233,9 @@ pub fn luma_stats_r8_band(
     if width == 0 || y_range.is_empty() {
         return LumaStats::empty();
     }
-    let step_y = row_step.max(1);
-    let step_x = col_step.max(1);
-    let first_y = y_range.start.div_ceil(step_y) * step_y;
+    let step_y = if row_step < 1 { 1 } else { row_step };
+    let step_x = if col_step < 1 { 1 } else { col_step };
+    let first_y = align_up_step(y_range.start, step_y);
     if first_y >= y_range.end {
         return LumaStats::empty();
     }
@@ -1175,139 +1243,133 @@ pub fn luma_stats_r8_band(
     let mut sum = 0u64;
     let mut clipped_high = 0u32;
     let mut count = 0u32;
-    let mut min_v = u8::MAX;
-    let mut max_v = 0u8;
+    let mut lo_v = 255u32;
+    let mut hi_v = 0u32;
 
-    let bias = 256u32 - clip_threshold as u32;
-    let clip_bias = bias | (bias << 16);
-    let per_row = width.div_ceil(step_x) as u32;
+    let ct = u32::from(clip_threshold);
+    let per_row = match step_x {
+        1 => width as u32,
+        2 => width.div_ceil(2) as u32,
+        4 => width.div_ceil(4) as u32,
+        _ => width.div_ceil(step_x) as u32,
+    };
 
+    let y_byte_step = step_y.wrapping_mul(src_stride);
+    let mut row_off = first_y.wrapping_mul(src_stride);
     let mut y = first_y;
     while y < y_range.end {
-        let row = &src[y * src_stride..y * src_stride + width];
+        let Some(row) = src.get(row_off..row_off + width) else {
+            break;
+        };
+        row_off = row_off.wrapping_add(y_byte_step);
+        let mut row_sum = 0u32;
+        let mut row_below = 0u32;
+
         match step_x {
             1 => {
-                let (words, tail) = row.as_chunks::<4>();
-                for blk in words.chunks(128) {
-                    let mut acc_lo = 0u32;
-                    let mut acc_hi = 0u32;
-                    let mut acc_clip = 0u32;
-                    let mut b_min = min_v;
-                    let mut b_max = max_v;
-                    for &w in blk {
-                        accum_four_luma_swar(
-                            w,
-                            clip_bias,
-                            &mut acc_lo,
-                            &mut acc_hi,
-                            &mut acc_clip,
-                            &mut b_min,
-                            &mut b_max,
-                        );
-                    }
-                    min_v = b_min;
-                    max_v = b_max;
-                    sum += fold_u16_lanes(acc_lo) + fold_u16_lanes(acc_hi);
-                    clipped_high += fold_u16_lanes(acc_clip) as u32;
+                let mut r_lo = lo_v;
+                let mut r_hi = hi_v;
+                let (quads, tail) = row.as_chunks::<4>();
+                for q in quads {
+                    let p0 = u32::from(q[0]);
+                    let p1 = u32::from(q[1]);
+                    let p2 = u32::from(q[2]);
+                    let p3 = u32::from(q[3]);
+                    row_sum += p0 + p1 + p2 + p3;
+                    row_below += u32::from(p0 < ct)
+                        + u32::from(p1 < ct)
+                        + u32::from(p2 < ct)
+                        + u32::from(p3 < ct);
+                    let l01 = if p0 < p1 { p0 } else { p1 };
+                    let h01 = if p0 > p1 { p0 } else { p1 };
+                    let l23 = if p2 < p3 { p2 } else { p3 };
+                    let h23 = if p2 > p3 { p2 } else { p3 };
+                    let l4 = if l01 < l23 { l01 } else { l23 };
+                    let h4 = if h01 > h23 { h01 } else { h23 };
+                    r_lo = if l4 < r_lo { l4 } else { r_lo };
+                    r_hi = if h4 > r_hi { h4 } else { r_hi };
                 }
                 for &px in tail {
-                    sum += px as u64;
-                    clipped_high += u32::from(px >= clip_threshold);
-                    if px < min_v {
-                        min_v = px;
-                    }
-                    if px > max_v {
-                        max_v = px;
-                    }
+                    let p = u32::from(px);
+                    row_sum += p;
+                    row_below += u32::from(p < ct);
+                    r_lo = if p < r_lo { p } else { r_lo };
+                    r_hi = if p > r_hi { p } else { r_hi };
                 }
+                lo_v = r_lo;
+                hi_v = r_hi;
             }
             2 => {
-                let (octs, tail) = row.as_chunks::<8>();
-                for blk in octs.chunks(128) {
-                    let mut acc_lo = 0u32;
-                    let mut acc_hi = 0u32;
-                    let mut acc_clip = 0u32;
-                    for o in blk {
-                        accum_four_luma_swar(
-                            [o[0], o[2], o[4], o[6]],
-                            clip_bias,
-                            &mut acc_lo,
-                            &mut acc_hi,
-                            &mut acc_clip,
-                            &mut min_v,
-                            &mut max_v,
-                        );
-                    }
-                    sum += fold_u16_lanes(acc_lo) + fold_u16_lanes(acc_hi);
-                    clipped_high += fold_u16_lanes(acc_clip) as u32;
+                let (pairs, tail) = row.as_chunks::<2>();
+                for p in pairs {
+                    accum_luma_px_u32(
+                        u32::from(p[0]),
+                        ct,
+                        &mut row_sum,
+                        &mut row_below,
+                        &mut lo_v,
+                        &mut hi_v,
+                    );
                 }
-                let mut tx = 0usize;
-                while tx < tail.len() {
-                    let px = tail[tx];
-                    sum += px as u64;
-                    clipped_high += u32::from(px >= clip_threshold);
-                    if px < min_v {
-                        min_v = px;
-                    }
-                    if px > max_v {
-                        max_v = px;
-                    }
-                    tx += 2;
+                if let Some(&px) = tail.first() {
+                    accum_luma_px_u32(
+                        u32::from(px),
+                        ct,
+                        &mut row_sum,
+                        &mut row_below,
+                        &mut lo_v,
+                        &mut hi_v,
+                    );
                 }
             }
             4 => {
-                let (chunks16, tail) = row.as_chunks::<16>();
-                for blk in chunks16.chunks(128) {
-                    let mut acc_lo = 0u32;
-                    let mut acc_hi = 0u32;
-                    let mut acc_clip = 0u32;
-                    for c in blk {
-                        accum_four_luma_swar(
-                            [c[0], c[4], c[8], c[12]],
-                            clip_bias,
-                            &mut acc_lo,
-                            &mut acc_hi,
-                            &mut acc_clip,
-                            &mut min_v,
-                            &mut max_v,
-                        );
-                    }
-                    sum += fold_u16_lanes(acc_lo) + fold_u16_lanes(acc_hi);
-                    clipped_high += fold_u16_lanes(acc_clip) as u32;
+                let (quads, tail) = row.as_chunks::<4>();
+                for q in quads {
+                    accum_luma_px_u32(
+                        u32::from(q[0]),
+                        ct,
+                        &mut row_sum,
+                        &mut row_below,
+                        &mut lo_v,
+                        &mut hi_v,
+                    );
                 }
-                let mut tx = 0usize;
-                while tx < tail.len() {
-                    let px = tail[tx];
-                    sum += px as u64;
-                    clipped_high += u32::from(px >= clip_threshold);
-                    if px < min_v {
-                        min_v = px;
-                    }
-                    if px > max_v {
-                        max_v = px;
-                    }
-                    tx += 4;
+                if let Some(&px) = tail.first() {
+                    accum_luma_px_u32(
+                        u32::from(px),
+                        ct,
+                        &mut row_sum,
+                        &mut row_below,
+                        &mut lo_v,
+                        &mut hi_v,
+                    );
                 }
             }
             _ => {
                 let mut x = 0usize;
                 while x < width {
-                    let px = row[x];
-                    sum += px as u64;
-                    clipped_high += u32::from(px >= clip_threshold);
-                    if px < min_v {
-                        min_v = px;
-                    }
-                    if px > max_v {
-                        max_v = px;
+                    if let Some(&px) = row.get(x) {
+                        accum_luma_px_u32(
+                            u32::from(px),
+                            ct,
+                            &mut row_sum,
+                            &mut row_below,
+                            &mut lo_v,
+                            &mut hi_v,
+                        );
                     }
                     x += step_x;
                 }
             }
         }
+        sum += u64::from(row_sum);
+        clipped_high += per_row - row_below;
         count += per_row;
         y += step_y;
     }
+
+    let min_v = lo_v as u8;
+    let max_v = hi_v as u8;
 
     LumaStats {
         sum,
@@ -2637,6 +2699,54 @@ impl AeAwbStats {
 ///
 /// Uses aligned `u32` loads (`sb = 0` on RV32), pure 32-bit BT.601 integer RGB accumulation,
 /// zero floating-point, zero 64-bit division, zero allocation, and zero formatting/panics.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accum_uyvy_ae_pair(
+    w: u32,
+    shadow_t: u32,
+    high_t: u32,
+    row_luma: &mut u32,
+    row_r: &mut u32,
+    row_g: &mut u32,
+    row_b: &mut u32,
+    clipped_high: &mut u32,
+    clipped_low: &mut u32,
+    lo_luma: &mut u32,
+    hi_luma: &mut u32,
+) {
+    let u = (w & 0xFF) as i32;
+    let y0 = (w >> 8) & 0xFF;
+    let v = ((w >> 16) & 0xFF) as i32;
+    let y1 = w >> 24;
+
+    *row_luma += y0 + y1;
+    *clipped_high += u32::from(y0 >= high_t) + u32::from(y1 >= high_t);
+    *clipped_low += u32::from(y0 <= shadow_t) + u32::from(y1 <= shadow_t);
+
+    if y0 < *lo_luma {
+        *lo_luma = y0;
+    }
+    if y1 < *lo_luma {
+        *lo_luma = y1;
+    }
+    if y0 > *hi_luma {
+        *hi_luma = y0;
+    }
+    if y1 > *hi_luma {
+        *hi_luma = y1;
+    }
+
+    let y_avg = ((y0 + y1 + 1) >> 1) as i32;
+    let du = u - 128;
+    let dv = v - 128;
+    let r = crate::mcu::clamp_u8_branchless(y_avg + ((359 * dv + 128) >> 8));
+    let g = crate::mcu::clamp_u8_branchless(y_avg - ((88 * du + 183 * dv + 128) >> 8));
+    let b = crate::mcu::clamp_u8_branchless(y_avg + ((454 * du + 128) >> 8));
+    *row_r += r;
+    *row_g += g;
+    *row_b += b;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn uyvy_ae_stats_band(
     src_u32: &[u32],
@@ -2649,11 +2759,15 @@ pub fn uyvy_ae_stats_band(
     shadow_thresh: u8,
     highlight_thresh: u8,
 ) -> AeAwbStats {
-    let pairs = width_px / 2;
+    let pairs = width_px >> 1;
     if pairs == 0 || height == 0 || y_range.is_empty() || src_stride_u32 < pairs {
         return AeAwbStats::empty();
     }
-    let y_end = y_range.end.min(height);
+    let y_end = if y_range.end < height {
+        y_range.end
+    } else {
+        height
+    };
     if y_range.start >= y_end {
         return AeAwbStats::empty();
     }
@@ -2667,9 +2781,13 @@ pub fn uyvy_ae_stats_band(
         return AeAwbStats::empty();
     }
 
-    let rstep = row_step.max(1);
-    let cstep = col_step_pairs.max(1);
-    let first_y = y_range.start.div_ceil(rstep) * rstep;
+    let rstep = if row_step < 1 { 1 } else { row_step };
+    let cstep = if col_step_pairs < 1 {
+        1
+    } else {
+        col_step_pairs
+    };
+    let first_y = align_up_step(y_range.start, rstep);
     if first_y >= y_end {
         return AeAwbStats::empty();
     }
@@ -2684,58 +2802,100 @@ pub fn uyvy_ae_stats_band(
     let mut sample_count = 0u32;
     let mut clipped_high = 0u32;
     let mut clipped_low = 0u32;
-    let mut min_luma = 255u32;
-    let mut max_luma = 0u32;
+    let mut lo_luma = 255u32;
+    let mut hi_luma = 0u32;
 
+    let y_word_step = rstep.wrapping_mul(src_stride_u32);
+    let mut row_off = first_y.wrapping_mul(src_stride_u32);
     let mut y = first_y;
     while y < y_end {
-        let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + pairs];
+        let Some(row) = src_u32.get(row_off..row_off + pairs) else {
+            break;
+        };
+        row_off = row_off.wrapping_add(y_word_step);
         let mut row_luma = 0u32;
         let mut row_r = 0u32;
         let mut row_g = 0u32;
         let mut row_b = 0u32;
-        let mut row_pairs = 0u32;
-
-        let mut x = 0usize;
-        while x < pairs {
-            let w = row[x];
-            let u = w & 0xFF;
-            let y0 = (w >> 8) & 0xFF;
-            let v = (w >> 16) & 0xFF;
-            let y1 = w >> 24;
-
-            row_luma += y0 + y1;
-            clipped_high += u32::from(y0 >= high_t) + u32::from(y1 >= high_t);
-            clipped_low += u32::from(y0 <= shadow_t) + u32::from(y1 <= shadow_t);
-
-            let lo = if y0 < y1 { y0 } else { y1 };
-            let hi = if y0 > y1 { y0 } else { y1 };
-            if lo < min_luma {
-                min_luma = lo;
+        let row_pairs: u32 = if cstep == 1 {
+            for &w in row {
+                accum_uyvy_ae_pair(
+                    w,
+                    shadow_t,
+                    high_t,
+                    &mut row_luma,
+                    &mut row_r,
+                    &mut row_g,
+                    &mut row_b,
+                    &mut clipped_high,
+                    &mut clipped_low,
+                    &mut lo_luma,
+                    &mut hi_luma,
+                );
             }
-            if hi > max_luma {
-                max_luma = hi;
+            pairs as u32
+        } else if cstep == 2 {
+            let (chunks, tail) = row.as_chunks::<2>();
+            for c in chunks {
+                accum_uyvy_ae_pair(
+                    c[0],
+                    shadow_t,
+                    high_t,
+                    &mut row_luma,
+                    &mut row_r,
+                    &mut row_g,
+                    &mut row_b,
+                    &mut clipped_high,
+                    &mut clipped_low,
+                    &mut lo_luma,
+                    &mut hi_luma,
+                );
             }
-
-            // Full-range BT.601 pair RGB (scaled by 2 for the 2 pixels sharing U/V).
-            let y_avg = ((y0 + y1 + 1) >> 1) as i32;
-            let du = u as i32 - 128;
-            let dv = v as i32 - 128;
-            let r = (y_avg + ((359 * dv + 128) >> 8)).clamp(0, 255) as u32;
-            let g = (y_avg - ((88 * du + 183 * dv + 128) >> 8)).clamp(0, 255) as u32;
-            let b = (y_avg + ((454 * du + 128) >> 8)).clamp(0, 255) as u32;
-            row_r += r << 1;
-            row_g += g << 1;
-            row_b += b << 1;
-            row_pairs += 1;
-
-            x += cstep;
-        }
+            if let Some(&w) = tail.first() {
+                accum_uyvy_ae_pair(
+                    w,
+                    shadow_t,
+                    high_t,
+                    &mut row_luma,
+                    &mut row_r,
+                    &mut row_g,
+                    &mut row_b,
+                    &mut clipped_high,
+                    &mut clipped_low,
+                    &mut lo_luma,
+                    &mut hi_luma,
+                );
+            }
+            pairs.div_ceil(2) as u32
+        } else {
+            let mut x = 0usize;
+            let mut cnt = 0u32;
+            while x < pairs {
+                if let Some(&w) = row.get(x) {
+                    accum_uyvy_ae_pair(
+                        w,
+                        shadow_t,
+                        high_t,
+                        &mut row_luma,
+                        &mut row_r,
+                        &mut row_g,
+                        &mut row_b,
+                        &mut clipped_high,
+                        &mut clipped_low,
+                        &mut lo_luma,
+                        &mut hi_luma,
+                    );
+                }
+                cnt += 1;
+                x += cstep;
+            }
+            cnt
+        };
 
         sum_luma += u64::from(row_luma);
-        sum_r += u64::from(row_r);
-        sum_g += u64::from(row_g);
-        sum_b += u64::from(row_b);
+        sum_r += u64::from(row_r) << 1;
+        sum_g += u64::from(row_g) << 1;
+        sum_b += u64::from(row_b) << 1;
         sample_count += row_pairs << 1;
         y += rstep;
     }
@@ -2748,8 +2908,78 @@ pub fn uyvy_ae_stats_band(
         sample_count,
         clipped_high,
         clipped_low,
-        min_luma,
-        max_luma,
+        min_luma: lo_luma,
+        max_luma: hi_luma,
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn accum_bayer_swar_pair_u32<const G_ANTI_DIAG: bool>(
+    tw: u32,
+    bw: u32,
+    hi_bias: u32,
+    lo_bias: u32,
+    acc_luma: &mut u32,
+    acc_c0: &mut u32,
+    acc_g: &mut u32,
+    acc_c1: &mut u32,
+    acc_hi: &mut u32,
+    acc_lo: &mut u32,
+    lo_luma: &mut u32,
+    hi_luma: &mut u32,
+) {
+    const MASK: u32 = 0x00FF_00FF;
+    const ROUND_G: u32 = 0x0001_0001;
+    const ROUND_LUMA: u32 = 0x0002_0002;
+    const FLAG_BIT: u32 = 0x0100_0100;
+
+    let te = tw & MASK;
+    let to = (tw >> 8) & MASK;
+    let be = bw & MASK;
+    let bo = (bw >> 8) & MASK;
+
+    let (c0_2, g2, c1_2) = if G_ANTI_DIAG {
+        (
+            te,
+            (to.wrapping_add(be).wrapping_add(ROUND_G) >> 1) & MASK,
+            bo,
+        )
+    } else {
+        (
+            to,
+            (te.wrapping_add(bo).wrapping_add(ROUND_G) >> 1) & MASK,
+            be,
+        )
+    };
+    let luma2 = (te
+        .wrapping_add(to)
+        .wrapping_add(be)
+        .wrapping_add(bo)
+        .wrapping_add(ROUND_LUMA)
+        >> 2)
+        & MASK;
+
+    *acc_c0 = acc_c0.wrapping_add(c0_2);
+    *acc_g = acc_g.wrapping_add(g2);
+    *acc_c1 = acc_c1.wrapping_add(c1_2);
+    *acc_luma = acc_luma.wrapping_add(luma2);
+    *acc_hi = acc_hi.wrapping_add((luma2.wrapping_add(hi_bias) & FLAG_BIT) >> 8);
+    *acc_lo = acc_lo.wrapping_add((lo_bias.wrapping_sub(luma2) & FLAG_BIT) >> 8);
+
+    let l0 = luma2 & 0xFF;
+    let l1 = luma2 >> 16;
+    if l0 < *lo_luma {
+        *lo_luma = l0;
+    }
+    if l1 < *lo_luma {
+        *lo_luma = l1;
+    }
+    if l0 > *hi_luma {
+        *hi_luma = l0;
+    }
+    if l1 > *hi_luma {
+        *hi_luma = l1;
     }
 }
 
@@ -2769,19 +2999,29 @@ fn bayer8_ae_awb_stats_band_impl<const G_ANTI_DIAG: bool>(
     shadow_thresh: u8,
     highlight_thresh: u8,
 ) -> AeAwbStats {
-    let quads_x = width_px / 2;
+    let quads_x = width_px >> 1;
     let row_words = width_px.div_ceil(4);
     if quads_x == 0 || height < 2 || y_range.is_empty() || src_stride_u32 < row_words {
         return AeAwbStats::empty();
     }
-    let last_y_excl = y_range.end.min(height - 1);
-    let step = quad_step.max(1);
-    let row_stride_y = 2 * step;
-    let first_y = y_range.start.div_ceil(row_stride_y) * row_stride_y;
+    let h_m1 = height - 1;
+    let last_y_excl = if y_range.end < h_m1 {
+        y_range.end
+    } else {
+        h_m1
+    };
+    let step = if quad_step < 1 { 1 } else { quad_step };
+    let row_stride_y = step << 1;
+    let first_y = align_up_step(y_range.start, row_stride_y);
     if first_y >= last_y_excl {
         return AeAwbStats::empty();
     }
-    let last_visited_top = first_y + ((last_y_excl - 1 - first_y) / row_stride_y) * row_stride_y;
+    let span_y = last_y_excl - 1 - first_y;
+    let last_visited_top = if (row_stride_y & (row_stride_y - 1)) == 0 {
+        first_y + (span_y & !(row_stride_y - 1))
+    } else {
+        first_y + (span_y / row_stride_y) * row_stride_y
+    };
     let Some(req_words) = (last_visited_top + 1)
         .checked_mul(src_stride_u32)
         .and_then(|n| n.checked_add(row_words))
@@ -2799,13 +3039,8 @@ fn bayer8_ae_awb_stats_band_impl<const G_ANTI_DIAG: bool>(
     let mut sample_count = 0u32;
     let mut clipped_high = 0u32;
     let mut clipped_low = 0u32;
-    let mut min_luma = 255u32;
-    let mut max_luma = 0u32;
-
-    const MASK: u32 = 0x00FF_00FF;
-    const ROUND_G: u32 = 0x0001_0001;
-    const ROUND_LUMA: u32 = 0x0002_0002;
-    const FLAG_BIT: u32 = 0x0100_0100;
+    let mut lo_luma = 255u32;
+    let mut hi_luma = 0u32;
 
     let hi_b = 256u32 - u32::from(highlight_thresh);
     let hi_bias = hi_b | (hi_b << 16);
@@ -2814,17 +3049,27 @@ fn bayer8_ae_awb_stats_band_impl<const G_ANTI_DIAG: bool>(
     let shadow_t = u32::from(shadow_thresh);
     let high_t = u32::from(highlight_thresh);
 
-    if step == 1 {
-        let full_words = quads_x / 2;
-        let has_tail_quad = (quads_x & 1) != 0;
-        let mut y = first_y;
-        while y < last_y_excl {
-            let top = &src_u32[y * src_stride_u32..y * src_stride_u32 + row_words];
-            let bot = &src_u32[(y + 1) * src_stride_u32..(y + 1) * src_stride_u32 + row_words];
+    let y_word_step = row_stride_y.wrapping_mul(src_stride_u32);
+    let mut top_off = first_y.wrapping_mul(src_stride_u32);
+    let mut y = first_y;
 
-            let mut w_idx = 0usize;
-            while w_idx < full_words {
-                let blk_end = (w_idx + 128).min(full_words);
+    if step == 1 {
+        let full_words = quads_x >> 1;
+        let has_tail_quad = (quads_x & 1) != 0;
+        while y < last_y_excl {
+            let (Some(top), Some(bot)) = (
+                src_u32.get(top_off..top_off + row_words),
+                src_u32.get(top_off + src_stride_u32..top_off + src_stride_u32 + row_words),
+            ) else {
+                break;
+            };
+            top_off = top_off.wrapping_add(y_word_step);
+
+            let (Some(top_full), Some(bot_full)) = (top.get(..full_words), bot.get(..full_words))
+            else {
+                break;
+            };
+            for (t_blk, b_blk) in top_full.chunks(128).zip(bot_full.chunks(128)) {
                 let mut acc_luma = 0u32;
                 let mut acc_c0 = 0u32;
                 let mut acc_g = 0u32;
@@ -2832,53 +3077,21 @@ fn bayer8_ae_awb_stats_band_impl<const G_ANTI_DIAG: bool>(
                 let mut acc_hi = 0u32;
                 let mut acc_lo = 0u32;
 
-                while w_idx < blk_end {
-                    let tw = top[w_idx];
-                    let bw = bot[w_idx];
-                    let te = tw & MASK;
-                    let to = (tw >> 8) & MASK;
-                    let be = bw & MASK;
-                    let bo = (bw >> 8) & MASK;
-
-                    let (c0_2, g2, c1_2) = if G_ANTI_DIAG {
-                        (
-                            te,
-                            (to.wrapping_add(be).wrapping_add(ROUND_G) >> 1) & MASK,
-                            bo,
-                        )
-                    } else {
-                        (
-                            to,
-                            (te.wrapping_add(bo).wrapping_add(ROUND_G) >> 1) & MASK,
-                            be,
-                        )
-                    };
-                    let luma2 = (te
-                        .wrapping_add(to)
-                        .wrapping_add(be)
-                        .wrapping_add(bo)
-                        .wrapping_add(ROUND_LUMA)
-                        >> 2)
-                        & MASK;
-
-                    acc_c0 = acc_c0.wrapping_add(c0_2);
-                    acc_g = acc_g.wrapping_add(g2);
-                    acc_c1 = acc_c1.wrapping_add(c1_2);
-                    acc_luma = acc_luma.wrapping_add(luma2);
-                    acc_hi = acc_hi.wrapping_add((luma2.wrapping_add(hi_bias) & FLAG_BIT) >> 8);
-                    acc_lo = acc_lo.wrapping_add((lo_bias.wrapping_sub(luma2) & FLAG_BIT) >> 8);
-
-                    let l0 = luma2 & 0xFF;
-                    let l1 = luma2 >> 16;
-                    let mn = if l0 < l1 { l0 } else { l1 };
-                    let mx = if l0 > l1 { l0 } else { l1 };
-                    if mn < min_luma {
-                        min_luma = mn;
-                    }
-                    if mx > max_luma {
-                        max_luma = mx;
-                    }
-                    w_idx += 1;
+                for (&tw, &bw) in t_blk.iter().zip(b_blk) {
+                    accum_bayer_swar_pair_u32::<G_ANTI_DIAG>(
+                        tw,
+                        bw,
+                        hi_bias,
+                        lo_bias,
+                        &mut acc_luma,
+                        &mut acc_c0,
+                        &mut acc_g,
+                        &mut acc_c1,
+                        &mut acc_hi,
+                        &mut acc_lo,
+                        &mut lo_luma,
+                        &mut hi_luma,
+                    );
                 }
 
                 sum_luma += fold_u16_lanes(acc_luma);
@@ -2889,9 +3102,9 @@ fn bayer8_ae_awb_stats_band_impl<const G_ANTI_DIAG: bool>(
                 clipped_low += fold_u16_lanes(acc_lo) as u32;
             }
 
-            if has_tail_quad {
-                let tw = top[full_words];
-                let bw = bot[full_words];
+            if has_tail_quad
+                && let (Some(&tw), Some(&bw)) = (top.get(full_words), bot.get(full_words))
+            {
                 let te = tw & 0xFF;
                 let to = (tw >> 8) & 0xFF;
                 let be = bw & 0xFF;
@@ -2908,22 +3121,112 @@ fn bayer8_ae_awb_stats_band_impl<const G_ANTI_DIAG: bool>(
                 sum_c1 += u64::from(c1);
                 clipped_high += u32::from(luma >= high_t);
                 clipped_low += u32::from(luma <= shadow_t);
-                if luma < min_luma {
-                    min_luma = luma;
+                if luma < lo_luma {
+                    lo_luma = luma;
                 }
-                if luma > max_luma {
-                    max_luma = luma;
+                if luma > hi_luma {
+                    hi_luma = luma;
                 }
             }
 
             sample_count += quads_x as u32;
             y += 2;
         }
-    } else {
-        let mut y = first_y;
+    } else if step == 2 {
+        // Every even quad column `qx = 0, 2, 4, ...` lives in the low 16 bits of word `qx >> 1`.
+        let quads_per_row = quads_x.div_ceil(2);
+        let pair_words = quads_per_row >> 1;
+        let has_tail = (quads_per_row & 1) != 0;
         while y < last_y_excl {
-            let top = &src_u32[y * src_stride_u32..y * src_stride_u32 + row_words];
-            let bot = &src_u32[(y + 1) * src_stride_u32..(y + 1) * src_stride_u32 + row_words];
+            let (Some(top), Some(bot)) = (
+                src_u32.get(top_off..top_off + row_words),
+                src_u32.get(top_off + src_stride_u32..top_off + src_stride_u32 + row_words),
+            ) else {
+                break;
+            };
+            top_off = top_off.wrapping_add(y_word_step);
+
+            let (Some(top_p), Some(bot_p)) =
+                (top.get(..pair_words << 1), bot.get(..pair_words << 1))
+            else {
+                break;
+            };
+            let (top_pairs, _) = top_p.as_chunks::<2>();
+            let (bot_pairs, _) = bot_p.as_chunks::<2>();
+            for (t_blk, b_blk) in top_pairs.chunks(128).zip(bot_pairs.chunks(128)) {
+                let mut acc_luma = 0u32;
+                let mut acc_c0 = 0u32;
+                let mut acc_g = 0u32;
+                let mut acc_c1 = 0u32;
+                let mut acc_hi = 0u32;
+                let mut acc_lo = 0u32;
+
+                for (tp, bp) in t_blk.iter().zip(b_blk) {
+                    let tw = (tp[0] & 0xFFFF) | (tp[1] << 16);
+                    let bw = (bp[0] & 0xFFFF) | (bp[1] << 16);
+                    accum_bayer_swar_pair_u32::<G_ANTI_DIAG>(
+                        tw,
+                        bw,
+                        hi_bias,
+                        lo_bias,
+                        &mut acc_luma,
+                        &mut acc_c0,
+                        &mut acc_g,
+                        &mut acc_c1,
+                        &mut acc_hi,
+                        &mut acc_lo,
+                        &mut lo_luma,
+                        &mut hi_luma,
+                    );
+                }
+
+                sum_luma += fold_u16_lanes(acc_luma);
+                sum_c0 += fold_u16_lanes(acc_c0);
+                sum_g += fold_u16_lanes(acc_g);
+                sum_c1 += fold_u16_lanes(acc_c1);
+                clipped_high += fold_u16_lanes(acc_hi) as u32;
+                clipped_low += fold_u16_lanes(acc_lo) as u32;
+            }
+
+            if has_tail
+                && let (Some(&tw), Some(&bw)) = (top.get(pair_words << 1), bot.get(pair_words << 1))
+            {
+                let te = tw & 0xFF;
+                let to = (tw >> 8) & 0xFF;
+                let be = bw & 0xFF;
+                let bo = (bw >> 8) & 0xFF;
+                let (c0, g, c1) = if G_ANTI_DIAG {
+                    (te, (to + be + 1) >> 1, bo)
+                } else {
+                    (to, (te + bo + 1) >> 1, be)
+                };
+                let luma = (te + to + be + bo + 2) >> 2;
+                sum_luma += u64::from(luma);
+                sum_c0 += u64::from(c0);
+                sum_g += u64::from(g);
+                sum_c1 += u64::from(c1);
+                clipped_high += u32::from(luma >= high_t);
+                clipped_low += u32::from(luma <= shadow_t);
+                if luma < lo_luma {
+                    lo_luma = luma;
+                }
+                if luma > hi_luma {
+                    hi_luma = luma;
+                }
+            }
+
+            sample_count += quads_per_row as u32;
+            y += row_stride_y;
+        }
+    } else {
+        while y < last_y_excl {
+            let (Some(top), Some(bot)) = (
+                src_u32.get(top_off..top_off + row_words),
+                src_u32.get(top_off + src_stride_u32..top_off + src_stride_u32 + row_words),
+            ) else {
+                break;
+            };
+            top_off = top_off.wrapping_add(y_word_step);
             let mut row_luma = 0u32;
             let mut row_c0 = 0u32;
             let mut row_g = 0u32;
@@ -2933,30 +3236,32 @@ fn bayer8_ae_awb_stats_band_impl<const G_ANTI_DIAG: bool>(
             let mut qx = 0usize;
             while qx < quads_x {
                 let shift = (qx & 1) << 4;
-                let tw = top[qx >> 1] >> shift;
-                let bw = bot[qx >> 1] >> shift;
-                let te = tw & 0xFF;
-                let to = (tw >> 8) & 0xFF;
-                let be = bw & 0xFF;
-                let bo = (bw >> 8) & 0xFF;
+                if let (Some(&tw_raw), Some(&bw_raw)) = (top.get(qx >> 1), bot.get(qx >> 1)) {
+                    let tw = tw_raw >> shift;
+                    let bw = bw_raw >> shift;
+                    let te = tw & 0xFF;
+                    let to = (tw >> 8) & 0xFF;
+                    let be = bw & 0xFF;
+                    let bo = (bw >> 8) & 0xFF;
 
-                let (c0, g, c1) = if G_ANTI_DIAG {
-                    (te, (to + be + 1) >> 1, bo)
-                } else {
-                    (to, (te + bo + 1) >> 1, be)
-                };
-                let luma = (te + to + be + bo + 2) >> 2;
-                row_luma += luma;
-                row_c0 += c0;
-                row_g += g;
-                row_c1 += c1;
-                clipped_high += u32::from(luma >= high_t);
-                clipped_low += u32::from(luma <= shadow_t);
-                if luma < min_luma {
-                    min_luma = luma;
-                }
-                if luma > max_luma {
-                    max_luma = luma;
+                    let (c0, g, c1) = if G_ANTI_DIAG {
+                        (te, (to + be + 1) >> 1, bo)
+                    } else {
+                        (to, (te + bo + 1) >> 1, be)
+                    };
+                    let luma = (te + to + be + bo + 2) >> 2;
+                    row_luma += luma;
+                    row_c0 += c0;
+                    row_g += g;
+                    row_c1 += c1;
+                    clipped_high += u32::from(luma >= high_t);
+                    clipped_low += u32::from(luma <= shadow_t);
+                    if luma < lo_luma {
+                        lo_luma = luma;
+                    }
+                    if luma > hi_luma {
+                        hi_luma = luma;
+                    }
                 }
                 row_cnt += 1;
                 qx += step;
@@ -2984,8 +3289,8 @@ fn bayer8_ae_awb_stats_band_impl<const G_ANTI_DIAG: bool>(
         sample_count,
         clipped_high,
         clipped_low,
-        min_luma,
-        max_luma,
+        min_luma: lo_luma,
+        max_luma: hi_luma,
     }
 }
 
@@ -3648,29 +3953,12 @@ pub fn uyvy_to_r8_decimated_band(
     }
 }
 
-/// Panic-free clamp of `i32` into `0..=255` as `u32` (zero `Ord::clamp`, zero `core::fmt`).
-#[inline(always)]
-const fn clamp_i32_u8(v: i32) -> u32 {
-    if v < 0 {
-        0
-    } else if v > 255 {
-        255
-    } else {
-        v as u32
-    }
-}
-
-/// Full-range BT.601 `(Y, U, V)` to little-endian `RGB565` in the low 16 bits of `u32` (pure
+/// Full-range BT.601 `(Y, U, V)` to little-endian `RGB565` in the low 16 bits of `u32` (branchless
 /// 32-bit integer arithmetic, zero float, zero `sb`).
 #[inline(always)]
 const fn bt601_yuv_to_rgb565_le(y: u32, u: u32, v: u32) -> u32 {
-    let yi = y as i32;
-    let d = u as i32 - 128;
-    let e = v as i32 - 128;
-    let r = clamp_i32_u8(yi + ((359 * e + 128) >> 8));
-    let g = clamp_i32_u8(yi + ((128 - 88 * d - 183 * e) >> 8));
-    let b = clamp_i32_u8(yi + ((454 * d + 128) >> 8));
-    ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+    let (dr, dg, db) = crate::mcu::bt601_chroma_deltas(u as u8, v as u8);
+    crate::mcu::bt601_rgb565_le_from_deltas(y as i32, dr, dg, db)
 }
 
 /// Pure `#![no_std]` aligned-`u32` `sb = 0` box decimation + full-range BT.601 conversion from
@@ -5594,23 +5882,34 @@ pub fn uyvy_luma_histogram_band(
     if width_px < 2 || (width_px & 1) != 0 || height == 0 || y_range.is_empty() {
         return;
     }
-    let y_end = y_range.end.min(height);
+    let y_end = if y_range.end < height {
+        y_range.end
+    } else {
+        height
+    };
     if y_range.start >= y_end {
         return;
     }
-    let step_y = row_step.max(1);
-    let step_x = col_step_pairs.max(1);
-    let Some(first_y) = y_range.start.div_ceil(step_y).checked_mul(step_y) else {
-        return;
+    let step_y = if row_step < 1 { 1 } else { row_step };
+    let step_x = if col_step_pairs < 1 {
+        1
+    } else {
+        col_step_pairs
     };
+    let first_y = align_up_step(y_range.start, step_y);
     if first_y >= y_end {
         return;
     }
-    let src_words = width_px / 2;
+    let src_words = width_px >> 1;
     if src_stride_u32 < src_words {
         return;
     }
-    let last_y = first_y + ((y_end - 1 - first_y) / step_y) * step_y;
+    let span_y = y_end - 1 - first_y;
+    let last_y = if (step_y & (step_y - 1)) == 0 {
+        first_y + (span_y & !(step_y - 1))
+    } else {
+        first_y + (span_y / step_y) * step_y
+    };
     let Some(req_src) = last_y
         .checked_mul(src_stride_u32)
         .and_then(|n| n.checked_add(src_words))
@@ -5621,11 +5920,52 @@ pub fn uyvy_luma_histogram_band(
         return;
     }
 
+    let y_word_step = step_y.wrapping_mul(src_stride_u32);
+    let mut row_off = first_y.wrapping_mul(src_stride_u32);
     let mut y = first_y;
     if step_x == 1 {
         while y < y_end {
-            let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + src_words];
+            let Some(row) = src_u32.get(row_off..row_off + src_words) else {
+                break;
+            };
+            row_off = row_off.wrapping_add(y_word_step);
             for &w in row {
+                bins[((w >> 8) & 0xFF) as usize] += 1;
+                bins[(w >> 24) as usize] += 1;
+            }
+            y += step_y;
+        }
+    } else if step_x == 2 {
+        while y < y_end {
+            let Some(row) = src_u32.get(row_off..row_off + src_words) else {
+                break;
+            };
+            row_off = row_off.wrapping_add(y_word_step);
+            let (chunks, tail) = row.as_chunks::<2>();
+            for c in chunks {
+                let w = c[0];
+                bins[((w >> 8) & 0xFF) as usize] += 1;
+                bins[(w >> 24) as usize] += 1;
+            }
+            if let Some(&w) = tail.first() {
+                bins[((w >> 8) & 0xFF) as usize] += 1;
+                bins[(w >> 24) as usize] += 1;
+            }
+            y += step_y;
+        }
+    } else if step_x == 4 {
+        while y < y_end {
+            let Some(row) = src_u32.get(row_off..row_off + src_words) else {
+                break;
+            };
+            row_off = row_off.wrapping_add(y_word_step);
+            let (chunks, tail) = row.as_chunks::<4>();
+            for c in chunks {
+                let w = c[0];
+                bins[((w >> 8) & 0xFF) as usize] += 1;
+                bins[(w >> 24) as usize] += 1;
+            }
+            if let Some(&w) = tail.first() {
                 bins[((w >> 8) & 0xFF) as usize] += 1;
                 bins[(w >> 24) as usize] += 1;
             }
@@ -5633,12 +5973,16 @@ pub fn uyvy_luma_histogram_band(
         }
     } else {
         while y < y_end {
-            let row = &src_u32[y * src_stride_u32..y * src_stride_u32 + src_words];
+            let Some(row) = src_u32.get(row_off..row_off + src_words) else {
+                break;
+            };
+            row_off = row_off.wrapping_add(y_word_step);
             let mut x = 0usize;
             while x < src_words {
-                let w = row[x];
-                bins[((w >> 8) & 0xFF) as usize] += 1;
-                bins[(w >> 24) as usize] += 1;
+                if let Some(&w) = row.get(x) {
+                    bins[((w >> 8) & 0xFF) as usize] += 1;
+                    bins[(w >> 24) as usize] += 1;
+                }
                 x += step_x;
             }
             y += step_y;
@@ -9936,17 +10280,22 @@ fn uyvy_to_rgb565_quarter_band_impl<const BIG_ENDIAN: bool>(
         return;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = (dy * 4 + 2) * src_stride_u32;
-        let srow = &uyvy_u32[s_off..s_off + src_row_pairs];
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_band_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 2;
+    let mut s_off = ((dst_y_range.start << 2) + 2).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            uyvy_u32.get(s_off..s_off + src_row_pairs),
+            dst_band_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
 
-        for (wx, dst_slot) in drow.iter_mut().enumerate() {
-            let sb = wx * 4;
-            let w0 = srow[sb];
-            let w1 = srow[sb + 2];
+        for (dst_slot, c) in drow.iter_mut().zip(srow.as_chunks::<4>().0) {
+            let w0 = c[0];
+            let w1 = c[2];
 
             let p0 = bt601_yuv_to_rgb565_le(uyvy_pair_mean_y(w0), w0 & 0xFF, (w0 >> 16) & 0xFF);
             let p1 = bt601_yuv_to_rgb565_le(uyvy_pair_mean_y(w1), w1 & 0xFF, (w1 >> 16) & 0xFF);
@@ -10075,19 +10424,24 @@ pub fn uyvy_to_r8_quarter_band(
         return;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = (dy * 4 + 2) * src_stride_u32;
-        let srow = &uyvy_u32[s_off..s_off + src_row_pairs];
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_r8_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 2;
+    let mut s_off = ((dst_y_range.start << 2) + 2).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            uyvy_u32.get(s_off..s_off + src_row_pairs),
+            dst_r8_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
 
-        for (wx, dst_slot) in drow.iter_mut().enumerate() {
-            let sb = wx * 8;
-            let y0 = uyvy_pair_mean_y(srow[sb]);
-            let y1 = uyvy_pair_mean_y(srow[sb + 2]);
-            let y2 = uyvy_pair_mean_y(srow[sb + 4]);
-            let y3 = uyvy_pair_mean_y(srow[sb + 6]);
+        for (dst_slot, c) in drow.iter_mut().zip(srow.as_chunks::<8>().0) {
+            let y0 = uyvy_pair_mean_y(c[0]);
+            let y1 = uyvy_pair_mean_y(c[2]);
+            let y2 = uyvy_pair_mean_y(c[4]);
+            let y3 = uyvy_pair_mean_y(c[6]);
             *dst_slot = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
         }
     }
@@ -10271,19 +10625,24 @@ pub fn uyvy_to_r8_eighth_band(
         return;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = (dy * 8 + 4) * src_stride_u32;
-        let srow = &uyvy_u32[s_off..s_off + src_row_pairs];
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_r8_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 3;
+    let mut s_off = ((dst_y_range.start << 3) + 4).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            uyvy_u32.get(s_off..s_off + src_row_pairs),
+            dst_r8_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
 
-        for (wx, dst_slot) in drow.iter_mut().enumerate() {
-            let sb = wx * 16;
-            let y0 = uyvy_pair_mean_y(srow[sb]);
-            let y1 = uyvy_pair_mean_y(srow[sb + 4]);
-            let y2 = uyvy_pair_mean_y(srow[sb + 8]);
-            let y3 = uyvy_pair_mean_y(srow[sb + 12]);
+        for (dst_slot, c) in drow.iter_mut().zip(srow.as_chunks::<16>().0) {
+            let y0 = uyvy_pair_mean_y(c[0]);
+            let y1 = uyvy_pair_mean_y(c[4]);
+            let y2 = uyvy_pair_mean_y(c[8]);
+            let y3 = uyvy_pair_mean_y(c[12]);
             *dst_slot = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
         }
     }
@@ -23209,12 +23568,19 @@ pub fn uyvy_to_r8_4x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 2) + 2) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<8>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 2;
+    let mut s_off = ((dst_y_range.start << 2) + 2).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<8>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let y0 = (c[1] >> 8) & 0xFF;
             let y1 = c[3] & 0xFF00;
@@ -23279,12 +23645,19 @@ pub fn uyvy_to_rgb565_le_4x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 2) + 2) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<4>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 2;
+    let mut s_off = ((dst_y_range.start << 2) + 2).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<4>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let w0 = c[1];
             let w1 = c[3];
@@ -25875,12 +26248,19 @@ pub fn rgb565_le_to_r8_2x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 1) + 1) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<4>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 1;
+    let mut s_off = ((dst_y_range.start << 1) + 1).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<4>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let p01 = (c[0] >> 16) | (c[1] & 0xFFFF_0000);
             let p23 = (c[2] >> 16) | (c[3] & 0xFFFF_0000);
@@ -25943,12 +26323,19 @@ pub fn rgb565_le_to_r8_4x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 2) + 2) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<8>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 2;
+    let mut s_off = ((dst_y_range.start << 2) + 2).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<8>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let p01 = (c[1] & 0xFFFF) | (c[3] << 16);
             let p23 = (c[5] & 0xFFFF) | (c[7] << 16);
@@ -26009,12 +26396,19 @@ pub fn rgb565_le_to_rgb565_le_2x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 1) + 1) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<2>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 1;
+    let mut s_off = ((dst_y_range.start << 1) + 1).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<2>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             *dst_slot = (c[0] >> 16) | (c[1] & 0xFFFF_0000);
         }
@@ -26073,12 +26467,19 @@ pub fn rgb565_le_to_rgb565_le_4x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 2) + 2) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<4>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 2;
+    let mut s_off = ((dst_y_range.start << 2) + 2).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<4>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             *dst_slot = (c[1] & 0xFFFF) | (c[3] << 16);
         }
@@ -26138,12 +26539,19 @@ pub fn rgb565_le_to_rgb565_be_2x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 1) + 1) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<2>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 1;
+    let mut s_off = ((dst_y_range.start << 1) + 1).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<2>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let w = (c[0] >> 16) | (c[1] & 0xFFFF_0000);
             *dst_slot = ((w & 0x00FF_00FF) << 8) | ((w >> 8) & 0x00FF_00FF);
@@ -26204,12 +26612,19 @@ pub fn rgb565_le_to_rgb565_be_4x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 2) + 2) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<4>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 2;
+    let mut s_off = ((dst_y_range.start << 2) + 2).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<4>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let w = (c[1] & 0xFFFF) | (c[3] << 16);
             *dst_slot = ((w & 0x00FF_00FF) << 8) | ((w >> 8) & 0x00FF_00FF);
@@ -26270,12 +26685,19 @@ pub fn uyvy_to_r8_2x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 1) + 1) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<4>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 1;
+    let mut s_off = ((dst_y_range.start << 1) + 1).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<4>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let y0 = c[0] >> 24;
             let y1 = (c[1] >> 16) & 0xFF00;
@@ -26340,12 +26762,19 @@ pub fn uyvy_to_rgb565_le_2x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 1) + 1) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<2>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 1;
+    let mut s_off = ((dst_y_range.start << 1) + 1).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<2>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let w0 = c[0];
             let w1 = c[1];
@@ -26409,12 +26838,19 @@ pub fn uyvy_to_rgb565_be_2x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 1) + 1) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<2>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 1;
+    let mut s_off = ((dst_y_range.start << 1) + 1).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<2>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let w0 = c[0];
             let w1 = c[1];
@@ -26478,12 +26914,19 @@ pub fn uyvy_to_rgb565_be_4x_band(
         return 0;
     }
 
-    let y_start = dst_y_range.start;
-    for dy in dst_y_range {
-        let s_off = ((dy << 2) + 2) * src_stride_u32;
-        let (chunks, _) = src_u32[s_off..s_off + src_words].as_chunks::<4>();
-        let d_off = (dy - y_start) * dst_stride_u32;
-        let drow = &mut dst_u32[d_off..d_off + dst_row_words];
+    let s_step = src_stride_u32 << 2;
+    let mut s_off = ((dst_y_range.start << 2) + 2).wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in dst_y_range {
+        let (Some(srow), Some(drow)) = (
+            src_u32.get(s_off..s_off + src_words),
+            dst_u32.get_mut(d_off..d_off + dst_row_words),
+        ) else {
+            return 0;
+        };
+        s_off = s_off.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        let (chunks, _) = srow.as_chunks::<4>();
         for (dst_slot, c) in drow.iter_mut().zip(chunks) {
             let w0 = c[1];
             let w1 = c[3];

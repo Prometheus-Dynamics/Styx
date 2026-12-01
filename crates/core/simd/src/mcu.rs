@@ -42,13 +42,37 @@ const fn gray8_pair_rgb565_u32<const BIG_ENDIAN: bool>(w: u16) -> u32 {
     }
 }
 
+/// Branchless clamp of an `i32` into `0..=255` (zero conditional branches on RV32/Xtensa,
+/// auto-vectorizable on SIMD hosts).
+#[inline(always)]
+pub(crate) const fn clamp_u8_branchless(v: i32) -> u32 {
+    let pos = v & !(v >> 31);
+    (pos | ((255 - pos) >> 31)) as u32 & 0xFF
+}
+
+/// Branchless full-range BT.601 `(yi, dr, dg, db)` → little-endian `RGB565` in the low 16 bits of
+/// `u32` (zero conditional branches, pure register arithmetic).
+#[inline(always)]
+pub(crate) const fn bt601_rgb565_le_from_deltas(yi: i32, dr: i32, dg: i32, db: i32) -> u32 {
+    let r = yi + dr;
+    let g = yi + dg;
+    let b = yi + db;
+    let rp = r & !(r >> 31);
+    let gp = g & !(g >> 31);
+    let bp = b & !(b >> 31);
+    let r5 = ((rp | ((255 - rp) >> 31)) as u32 & 0xF8) << 8;
+    let g6 = ((gp | ((255 - gp) >> 31)) as u32 & 0xFC) << 3;
+    let b5 = ((bp | ((255 - bp) >> 31)) as u32 & 0xFF) >> 3;
+    r5 | g6 | b5
+}
+
 /// Fixed-point full-range BT.601 (`YuvMatrix::BT601_FULL`) chroma deltas for one `(u, v)` pair:
 /// `r = clamp(y + dr, 0, 255)`, `g = clamp(y + dg, 0, 255)`, `b = clamp(y + db, 0, 255)`.
 ///
 /// Exact identity: because `256 * y` has zero low 8 bits, `((256 * y + 128 + k) >> 8)` equals
 /// `y + ((128 + k) >> 8)` for all `y` and `k`.
 #[inline(always)]
-const fn bt601_chroma_deltas(u: u8, v: u8) -> (i32, i32, i32) {
+pub(crate) const fn bt601_chroma_deltas(u: u8, v: u8) -> (i32, i32, i32) {
     let d = u as i32 - 128;
     let e = v as i32 - 128;
     let dr = (359 * e + 128) >> 8;
@@ -58,36 +82,23 @@ const fn bt601_chroma_deltas(u: u8, v: u8) -> (i32, i32, i32) {
 }
 
 #[inline(always)]
-fn bt601_rgb565_one(y: u8, dr: i32, dg: i32, db: i32) -> u16 {
-    let yi = y as i32;
-    let r = (yi + dr).clamp(0, 255) as u8;
-    let g = (yi + dg).clamp(0, 255) as u8;
-    let b = (yi + db).clamp(0, 255) as u8;
-    pack_rgb565(r, g, b)
+const fn bt601_rgb565_one(y: u8, dr: i32, dg: i32, db: i32) -> u16 {
+    bt601_rgb565_le_from_deltas(y as i32, dr, dg, db) as u16
 }
 
 fn yuv422_to_luma_row_impl<const UYVY: bool>(src: &[u8], dst: &mut [u8], width: usize) {
-    let src = &src[..width * 2];
-    let dst = &mut dst[..width];
-
+    let Some(src) = src.get(..width.wrapping_mul(2)) else {
+        return;
+    };
+    let Some(dst) = dst.get_mut(..width) else {
+        return;
+    };
+    let y_off = usize::from(UYVY);
     let (dst_quads, dst_tail) = dst.as_chunks_mut::<4>();
     let (src_octs, src_tail) = src.as_chunks::<8>();
-
     for (d, s) in dst_quads.iter_mut().zip(src_octs) {
-        let (s_lo, s_hi) = s.as_chunks::<4>().0.split_at(1);
-        let w0 = u32::from_le_bytes(s_lo[0]);
-        let w1 = u32::from_le_bytes(s_hi[0]);
-        let (y01, y23) = if UYVY {
-            ((w0 >> 8) & 0x00FF_00FF, (w1 >> 8) & 0x00FF_00FF)
-        } else {
-            (w0 & 0x00FF_00FF, w1 & 0x00FF_00FF)
-        };
-        let p01 = (y01 | (y01 >> 8)) & 0xFFFF;
-        let p23 = y23 | (y23 >> 8);
-        *d = (p01 | (p23 << 16)).to_le_bytes();
+        *d = [s[y_off], s[y_off + 2], s[y_off + 4], s[y_off + 6]];
     }
-
-    let y_off = usize::from(UYVY);
     for (d, s) in dst_tail.iter_mut().zip(src_tail.as_chunks::<2>().0) {
         *d = s[y_off];
     }
@@ -110,13 +121,21 @@ fn yuv422_to_rgb565_row_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
     dst: &mut [u8],
     width: usize,
 ) {
-    let pairs = width / 2;
-    let src_needed = width.div_ceil(2) * 4;
-    let src = &src[..src_needed];
-    let dst = &mut dst[..width * 2];
+    let pairs = width >> 1;
+    let src_needed = width.div_ceil(2).wrapping_mul(4);
+    let Some(src) = src.get(..src_needed) else {
+        return;
+    };
+    let Some(dst) = dst.get_mut(..width.wrapping_mul(2)) else {
+        return;
+    };
 
     let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
-    let (src_macros, _) = src[..pairs * 4].as_chunks::<4>();
+    let (src_macros, src_rem) = src
+        .get(..pairs.wrapping_mul(4))
+        .unwrap_or(&[])
+        .as_chunks::<4>();
+    let _ = src_rem;
 
     for (d, m) in dst_pairs.iter_mut().zip(src_macros) {
         let (y0, u, y1, v) = if UYVY {
@@ -125,9 +144,9 @@ fn yuv422_to_rgb565_row_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
             (m[0], m[1], m[2], m[3])
         };
         let (dr, dg, db) = bt601_chroma_deltas(u, v);
-        let p0 = bt601_rgb565_one(y0, dr, dg, db);
-        let p1 = bt601_rgb565_one(y1, dr, dg, db);
-        let pair_le = (p0 as u32) | ((p1 as u32) << 16);
+        let p0 = bt601_rgb565_le_from_deltas(y0 as i32, dr, dg, db);
+        let p1 = bt601_rgb565_le_from_deltas(y1 as i32, dr, dg, db);
+        let pair_le = p0 | (p1 << 16);
         let packed = if BIG_ENDIAN {
             swap_u16_pair(pair_le)
         } else {
@@ -136,8 +155,10 @@ fn yuv422_to_rgb565_row_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
         *d = packed.to_le_bytes();
     }
 
-    if !dst_tail.is_empty() {
-        let m = &src[pairs * 4..pairs * 4 + 4];
+    if let (Some(tail_d), Some(m)) = (
+        dst_tail.get_mut(..2),
+        src.get(pairs.wrapping_mul(4)..pairs.wrapping_mul(4) + 4),
+    ) {
         let (y0, u, v) = if UYVY {
             (m[1], m[0], m[2])
         } else {
@@ -150,8 +171,8 @@ fn yuv422_to_rgb565_row_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
         } else {
             p0.to_le_bytes()
         };
-        dst_tail[0] = bytes[0];
-        dst_tail[1] = bytes[1];
+        tail_d[0] = bytes[0];
+        tail_d[1] = bytes[1];
     }
 }
 
@@ -479,13 +500,14 @@ pub fn yuyv_to_luma_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        yuyv_to_luma_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            yuyv_to_luma_row(sr, dr, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -498,13 +520,14 @@ pub fn uyvy_to_luma_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        uyvy_to_luma_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            uyvy_to_luma_row(sr, dr, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -517,13 +540,14 @@ pub fn yuyv_to_rgb565_le_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        yuyv_to_rgb565_le_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            yuyv_to_rgb565_le_row(sr, dr, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -536,13 +560,14 @@ pub fn yuyv_to_rgb565_be_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        yuyv_to_rgb565_be_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            yuyv_to_rgb565_be_row(sr, dr, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -555,13 +580,14 @@ pub fn uyvy_to_rgb565_le_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        uyvy_to_rgb565_le_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            uyvy_to_rgb565_le_row(sr, dr, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -574,13 +600,14 @@ pub fn uyvy_to_rgb565_be_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        uyvy_to_rgb565_be_row(
-            &src[y * src_stride..],
-            &mut dst_band[(y - start) * dst_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(dr)) = (src.get(s_off..), dst_band.get_mut(d_off..)) {
+            uyvy_to_rgb565_be_row(sr, dr, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -2455,17 +2482,8 @@ pub fn draw_progress_bar_rgb565(
 /// Sums 16 bytes across four 32-bit words (`w0..w3`, one 4-pixel word per row) into one rounded
 /// 4×4 box-averaged `R8` pixel `((sum + 8) >> 4)`.
 #[inline(always)]
-const fn box4_luma_one_u32(w0: u32, w1: u32, w2: u32, w3: u32) -> u8 {
-    const MASK: u32 = 0x00FF_00FF;
-    let s = (w0 & MASK)
-        .wrapping_add((w0 >> 8) & MASK)
-        .wrapping_add(w1 & MASK)
-        .wrapping_add((w1 >> 8) & MASK)
-        .wrapping_add(w2 & MASK)
-        .wrapping_add((w2 >> 8) & MASK)
-        .wrapping_add(w3 & MASK)
-        .wrapping_add((w3 >> 8) & MASK);
-    (((s & 0xFFFF) + (s >> 16) + 8) >> 4) as u8
+const fn box4_sum4_u8(c: &[u8; 4]) -> u32 {
+    c[0] as u32 + c[1] as u32 + c[2] as u32 + c[3] as u32
 }
 
 /// Single-pass fused 4×4 box-average downscale (`R8` → quarter-res `R8`), 16 input pixels (four
@@ -2474,26 +2492,64 @@ const fn box4_luma_one_u32(w0: u32, w1: u32, w2: u32, w3: u32) -> u8 {
 /// `rows` holds four consecutive source rows of at least `4 * dst_width` bytes each; `dst` holds
 /// at least `dst_width` bytes. Bit-exact with `((sum_16_pixels + 8) >> 4)`.
 pub fn box4_luma_row(rows: [&[u8]; 4], dst: &mut [u8], dst_width: usize) {
-    let src_bytes = dst_width * 4;
-    let r0 = &rows[0][..src_bytes];
-    let r1 = &rows[1][..src_bytes];
-    let r2 = &rows[2][..src_bytes];
-    let r3 = &rows[3][..src_bytes];
-    let dst = &mut dst[..dst_width];
+    let src_bytes = dst_width.wrapping_mul(4);
+    let (Some(r0), Some(r1), Some(r2), Some(r3), Some(dst)) = (
+        rows[0].get(..src_bytes),
+        rows[1].get(..src_bytes),
+        rows[2].get(..src_bytes),
+        rows[3].get(..src_bytes),
+        dst.get_mut(..dst_width),
+    ) else {
+        return;
+    };
 
-    for ((((d, s0), s1), s2), s3) in dst
+    let (r0_q, r0_t) = r0.as_chunks::<16>();
+    let (r1_q, r1_t) = r1.as_chunks::<16>();
+    let (r2_q, r2_t) = r2.as_chunks::<16>();
+    let (r3_q, r3_t) = r3.as_chunks::<16>();
+    let (d_q, d_t) = dst.as_chunks_mut::<4>();
+
+    for ((((d, s0), s1), s2), s3) in d_q.iter_mut().zip(r0_q).zip(r1_q).zip(r2_q).zip(r3_q) {
+        let c0 = s0.as_chunks::<4>().0;
+        let c1 = s1.as_chunks::<4>().0;
+        let c2 = s2.as_chunks::<4>().0;
+        let c3 = s3.as_chunks::<4>().0;
+        let p0 = ((box4_sum4_u8(&c0[0])
+            + box4_sum4_u8(&c1[0])
+            + box4_sum4_u8(&c2[0])
+            + box4_sum4_u8(&c3[0])
+            + 8)
+            >> 4) as u8;
+        let p1 = ((box4_sum4_u8(&c0[1])
+            + box4_sum4_u8(&c1[1])
+            + box4_sum4_u8(&c2[1])
+            + box4_sum4_u8(&c3[1])
+            + 8)
+            >> 4) as u8;
+        let p2 = ((box4_sum4_u8(&c0[2])
+            + box4_sum4_u8(&c1[2])
+            + box4_sum4_u8(&c2[2])
+            + box4_sum4_u8(&c3[2])
+            + 8)
+            >> 4) as u8;
+        let p3 = ((box4_sum4_u8(&c0[3])
+            + box4_sum4_u8(&c1[3])
+            + box4_sum4_u8(&c2[3])
+            + box4_sum4_u8(&c3[3])
+            + 8)
+            >> 4) as u8;
+        *d = [p0, p1, p2, p3];
+    }
+
+    for ((((d, s0), s1), s2), s3) in d_t
         .iter_mut()
-        .zip(r0.as_chunks::<4>().0)
-        .zip(r1.as_chunks::<4>().0)
-        .zip(r2.as_chunks::<4>().0)
-        .zip(r3.as_chunks::<4>().0)
+        .zip(r0_t.as_chunks::<4>().0)
+        .zip(r1_t.as_chunks::<4>().0)
+        .zip(r2_t.as_chunks::<4>().0)
+        .zip(r3_t.as_chunks::<4>().0)
     {
-        *d = box4_luma_one_u32(
-            u32::from_le_bytes(*s0),
-            u32::from_le_bytes(*s1),
-            u32::from_le_bytes(*s2),
-            u32::from_le_bytes(*s3),
-        );
+        let sum = box4_sum4_u8(s0) + box4_sum4_u8(s1) + box4_sum4_u8(s2) + box4_sum4_u8(s3);
+        *d = ((sum + 8) >> 4) as u8;
     }
 }
 
@@ -2509,16 +2565,21 @@ pub fn box4_luma_band(
     dst_width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let base = (4 * y) * src_stride;
-        let rows = [
-            &src[base..],
-            &src[base + src_stride..],
-            &src[base + 2 * src_stride..],
-            &src[base + 3 * src_stride..],
-        ];
-        box4_luma_row(rows, &mut dst_band[(y - start) * dst_stride..], dst_width);
+    let s_step = src_stride.wrapping_mul(4);
+    let mut base = y_range.start.wrapping_mul(s_step);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(r0), Some(r1), Some(r2), Some(r3), Some(dr)) = (
+            src.get(base..),
+            src.get(base.wrapping_add(src_stride)..),
+            src.get(base.wrapping_add(src_stride.wrapping_mul(2))..),
+            src.get(base.wrapping_add(src_stride.wrapping_mul(3))..),
+            dst_band.get_mut(d_off..),
+        ) {
+            box4_luma_row([r0, r1, r2, r3], dr, dst_width);
+        }
+        base = base.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -2552,9 +2613,15 @@ fn box2_rgb565_row_impl<const BIG_ENDIAN: bool>(
     dst: &mut [u8],
     dst_width: usize,
 ) {
-    let top = &top[..dst_width * 4];
-    let bottom = &bottom[..dst_width * 4];
-    let dst = &mut dst[..dst_width * 2];
+    let src_bytes = dst_width.wrapping_mul(4);
+    let dst_bytes = dst_width.wrapping_mul(2);
+    let (Some(top), Some(bottom), Some(dst)) = (
+        top.get(..src_bytes),
+        bottom.get(..src_bytes),
+        dst.get_mut(..dst_bytes),
+    ) else {
+        return;
+    };
 
     let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
     let (top_octs, top_tail) = top.as_chunks::<8>();
@@ -2591,9 +2658,11 @@ fn box2_rgb565_row_impl<const BIG_ENDIAN: bool>(
         *d = packed.to_le_bytes();
     }
 
-    if !dst_tail.is_empty() {
-        let tc = top_tail.as_chunks::<2>().0;
-        let bc = bot_tail.as_chunks::<2>().0;
+    if let (Some(tail_d), Some(tc), Some(bc)) = (
+        dst_tail.get_mut(..2),
+        top_tail.as_chunks::<2>().0.first_chunk::<2>(),
+        bot_tail.as_chunks::<2>().0.first_chunk::<2>(),
+    ) {
         let px = if BIG_ENDIAN {
             box2_rgb565_one(
                 u16::from_be_bytes(tc[0]),
@@ -2611,8 +2680,8 @@ fn box2_rgb565_row_impl<const BIG_ENDIAN: bool>(
             )
             .to_le_bytes()
         };
-        dst_tail[0] = px[0];
-        dst_tail[1] = px[1];
+        tail_d[0] = px[0];
+        tail_d[1] = px[1];
     }
 }
 
@@ -2643,16 +2712,19 @@ pub fn box2_rgb565_le_band(
     dst_width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride..];
-        let bot = &src[(2 * y + 1) * src_stride..];
-        box2_rgb565_le_row(
-            top,
-            bot,
-            &mut dst_band[(y - start) * dst_stride..],
-            dst_width,
-        );
+    let s_step = src_stride.wrapping_mul(2);
+    let mut base = y_range.start.wrapping_mul(s_step);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(top), Some(bot), Some(dr)) = (
+            src.get(base..),
+            src.get(base.wrapping_add(src_stride)..),
+            dst_band.get_mut(d_off..),
+        ) {
+            box2_rgb565_le_row(top, bot, dr, dst_width);
+        }
+        base = base.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -2666,16 +2738,19 @@ pub fn box2_rgb565_be_band(
     dst_width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride..];
-        let bot = &src[(2 * y + 1) * src_stride..];
-        box2_rgb565_be_row(
-            top,
-            bot,
-            &mut dst_band[(y - start) * dst_stride..],
-            dst_width,
-        );
+    let s_step = src_stride.wrapping_mul(2);
+    let mut base = y_range.start.wrapping_mul(s_step);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(top), Some(bot), Some(dr)) = (
+            src.get(base..),
+            src.get(base.wrapping_add(src_stride)..),
+            dst_band.get_mut(d_off..),
+        ) {
+            box2_rgb565_be_row(top, bot, dr, dst_width);
+        }
+        base = base.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -5279,76 +5354,53 @@ fn yuv422_to_rgb565_and_r8_row_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
     if width == 0 {
         return;
     }
-    let src_needed = width.div_ceil(2) * 4;
-    let src = &src[..src_needed];
-    let dst_rgb565 = &mut dst_rgb565[..width * 2];
-    let dst_r8 = &mut dst_r8[..width];
+    let src_needed = width.div_ceil(2).wrapping_mul(4);
+    let (Some(src), Some(dst_rgb565), Some(dst_r8)) = (
+        src.get(..src_needed),
+        dst_rgb565.get_mut(..width.wrapping_mul(2)),
+        dst_r8.get_mut(..width),
+    ) else {
+        return;
+    };
 
-    // Unrolled 4 pixels (2 YUV422 macropixels = 8 source bytes) -> two u32 RGB565 stores + one u32
-    // R8 luma store, zero extra read pass.
-    let quads = width / 4;
-    let (src_octs, _) = src[..quads * 8].as_chunks::<8>();
-    let (rgb_octs, _) = dst_rgb565[..quads * 8].as_chunks_mut::<8>();
-    let (r8_quads, _) = dst_r8[..quads * 4].as_chunks_mut::<4>();
+    let pairs = width >> 1;
+    let (rgb_pairs, rgb_tail) = dst_rgb565.as_chunks_mut::<4>();
+    let (r8_pairs, r8_tail) = dst_r8.as_chunks_mut::<2>();
+    let (src_macros, _) = src
+        .get(..pairs.wrapping_mul(4))
+        .unwrap_or(&[])
+        .as_chunks::<4>();
 
-    for ((d_rgb, d_y), s) in rgb_octs.iter_mut().zip(r8_quads).zip(src_octs) {
-        let (y0, u0, y1, v0, y2, u1, y3, v1) = if UYVY {
-            (s[1], s[0], s[3], s[2], s[5], s[4], s[7], s[6])
-        } else {
-            (s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7])
-        };
-        *d_y = [y0, y1, y2, y3];
-
-        let (dr0, dg0, db0) = bt601_chroma_deltas(u0, v0);
-        let p0 = bt601_rgb565_one(y0, dr0, dg0, db0) as u32;
-        let p1 = bt601_rgb565_one(y1, dr0, dg0, db0) as u32;
-        let pair01 = p0 | (p1 << 16);
-
-        let (dr1, dg1, db1) = bt601_chroma_deltas(u1, v1);
-        let p2 = bt601_rgb565_one(y2, dr1, dg1, db1) as u32;
-        let p3 = bt601_rgb565_one(y3, dr1, dg1, db1) as u32;
-        let pair23 = p2 | (p3 << 16);
-
-        let (w0, w1) = if BIG_ENDIAN {
-            (swap_u16_pair(pair01), swap_u16_pair(pair23))
-        } else {
-            (pair01, pair23)
-        };
-        let q = d_rgb.as_chunks_mut::<4>().0;
-        q[0] = w0.to_le_bytes();
-        q[1] = w1.to_le_bytes();
-    }
-
-    let mut x = quads * 4;
-    let mut soff = quads * 8;
-    if width - x >= 2 {
+    for ((d_rgb, d_y), m) in rgb_pairs.iter_mut().zip(r8_pairs).zip(src_macros) {
         let (y0, u, y1, v) = if UYVY {
-            (src[soff + 1], src[soff], src[soff + 3], src[soff + 2])
+            (m[1], m[0], m[3], m[2])
         } else {
-            (src[soff], src[soff + 1], src[soff + 2], src[soff + 3])
+            (m[0], m[1], m[2], m[3])
         };
-        dst_r8[x] = y0;
-        dst_r8[x + 1] = y1;
+        *d_y = [y0, y1];
         let (dr, dg, db) = bt601_chroma_deltas(u, v);
-        let p0 = bt601_rgb565_one(y0, dr, dg, db) as u32;
-        let p1 = bt601_rgb565_one(y1, dr, dg, db) as u32;
-        let pair = p0 | (p1 << 16);
+        let p0 = bt601_rgb565_le_from_deltas(y0 as i32, dr, dg, db);
+        let p1 = bt601_rgb565_le_from_deltas(y1 as i32, dr, dg, db);
+        let pair_le = p0 | (p1 << 16);
         let packed = if BIG_ENDIAN {
-            swap_u16_pair(pair)
+            swap_u16_pair(pair_le)
         } else {
-            pair
+            pair_le
         };
-        dst_rgb565[x * 2..x * 2 + 4].copy_from_slice(&packed.to_le_bytes());
-        x += 2;
-        soff += 4;
+        *d_rgb = packed.to_le_bytes();
     }
-    if x < width {
+
+    if let (Some(tail_rgb), Some(tail_y), Some(m)) = (
+        rgb_tail.get_mut(..2),
+        r8_tail.first_mut(),
+        src.get(pairs.wrapping_mul(4)..pairs.wrapping_mul(4) + 4),
+    ) {
         let (y0, u, v) = if UYVY {
-            (src[soff + 1], src[soff], src[soff + 2])
+            (m[1], m[0], m[2])
         } else {
-            (src[soff], src[soff + 1], src[soff + 3])
+            (m[0], m[1], m[3])
         };
-        dst_r8[x] = y0;
+        *tail_y = y0;
         let (dr, dg, db) = bt601_chroma_deltas(u, v);
         let p0 = bt601_rgb565_one(y0, dr, dg, db);
         let bytes = if BIG_ENDIAN {
@@ -5356,8 +5408,8 @@ fn yuv422_to_rgb565_and_r8_row_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
         } else {
             p0.to_le_bytes()
         };
-        dst_rgb565[x * 2] = bytes[0];
-        dst_rgb565[x * 2 + 1] = bytes[1];
+        tail_rgb[0] = bytes[0];
+        tail_rgb[1] = bytes[1];
     }
 }
 
@@ -5420,15 +5472,20 @@ pub fn yuyv_to_rgb565_le_and_r8_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let rel = y - start;
-        yuyv_to_rgb565_le_and_r8_row(
-            &src[y * src_stride..],
-            &mut dst_rgb565_band[rel * dst_rgb565_stride..],
-            &mut dst_r8_band[rel * dst_r8_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_rgb_off = 0usize;
+    let mut d_r8_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(drgb), Some(dr8)) = (
+            src.get(s_off..),
+            dst_rgb565_band.get_mut(d_rgb_off..),
+            dst_r8_band.get_mut(d_r8_off..),
+        ) {
+            yuyv_to_rgb565_le_and_r8_row(sr, drgb, dr8, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_rgb_off = d_rgb_off.wrapping_add(dst_rgb565_stride);
+        d_r8_off = d_r8_off.wrapping_add(dst_r8_stride);
     }
 }
 
@@ -5445,15 +5502,20 @@ pub fn yuyv_to_rgb565_be_and_r8_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let rel = y - start;
-        yuyv_to_rgb565_be_and_r8_row(
-            &src[y * src_stride..],
-            &mut dst_rgb565_band[rel * dst_rgb565_stride..],
-            &mut dst_r8_band[rel * dst_r8_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_rgb_off = 0usize;
+    let mut d_r8_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(drgb), Some(dr8)) = (
+            src.get(s_off..),
+            dst_rgb565_band.get_mut(d_rgb_off..),
+            dst_r8_band.get_mut(d_r8_off..),
+        ) {
+            yuyv_to_rgb565_be_and_r8_row(sr, drgb, dr8, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_rgb_off = d_rgb_off.wrapping_add(dst_rgb565_stride);
+        d_r8_off = d_r8_off.wrapping_add(dst_r8_stride);
     }
 }
 
@@ -5470,15 +5532,20 @@ pub fn uyvy_to_rgb565_le_and_r8_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let rel = y - start;
-        uyvy_to_rgb565_le_and_r8_row(
-            &src[y * src_stride..],
-            &mut dst_rgb565_band[rel * dst_rgb565_stride..],
-            &mut dst_r8_band[rel * dst_r8_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_rgb_off = 0usize;
+    let mut d_r8_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(drgb), Some(dr8)) = (
+            src.get(s_off..),
+            dst_rgb565_band.get_mut(d_rgb_off..),
+            dst_r8_band.get_mut(d_r8_off..),
+        ) {
+            uyvy_to_rgb565_le_and_r8_row(sr, drgb, dr8, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_rgb_off = d_rgb_off.wrapping_add(dst_rgb565_stride);
+        d_r8_off = d_r8_off.wrapping_add(dst_r8_stride);
     }
 }
 
@@ -5495,15 +5562,20 @@ pub fn uyvy_to_rgb565_be_and_r8_band(
     width: usize,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let rel = y - start;
-        uyvy_to_rgb565_be_and_r8_row(
-            &src[y * src_stride..],
-            &mut dst_rgb565_band[rel * dst_rgb565_stride..],
-            &mut dst_r8_band[rel * dst_r8_stride..],
-            width,
-        );
+    let mut s_off = y_range.start.wrapping_mul(src_stride);
+    let mut d_rgb_off = 0usize;
+    let mut d_r8_off = 0usize;
+    for _ in y_range {
+        if let (Some(sr), Some(drgb), Some(dr8)) = (
+            src.get(s_off..),
+            dst_rgb565_band.get_mut(d_rgb_off..),
+            dst_r8_band.get_mut(d_r8_off..),
+        ) {
+            uyvy_to_rgb565_be_and_r8_row(sr, drgb, dr8, width);
+        }
+        s_off = s_off.wrapping_add(src_stride);
+        d_rgb_off = d_rgb_off.wrapping_add(dst_rgb565_stride);
+        d_r8_off = d_r8_off.wrapping_add(dst_r8_stride);
     }
 }
 
@@ -12523,19 +12595,6 @@ pub fn decode_btc4x4_to_rgb565_scale2x_be_band(
     );
 }
 
-#[inline(always)]
-const fn box2_r8_pair_u32(t: u32, b: u32) -> u32 {
-    const MASK: u32 = 0x00FF_00FF;
-    const ROUND: u32 = 0x0002_0002;
-    let sum = (t & MASK)
-        .wrapping_add(b & MASK)
-        .wrapping_add((t >> 8) & MASK)
-        .wrapping_add((b >> 8) & MASK)
-        .wrapping_add(ROUND);
-    let avg = (sum >> 2) & MASK;
-    (avg & 0xFF) | ((avg >> 8) & 0xFF00)
-}
-
 /// 4-pixel 32-bit SWAR 2×2 box-average grayscale pyramid downscaler (`R8` → half-res `R8`, exact
 /// `(a + b + c + d + 2) >> 2`), reading 8+8 source bytes per 4 output bytes (zero division, zero
 /// floats, zero allocation, zero `unsafe`).
@@ -12543,29 +12602,22 @@ pub fn r8_box_downscale_2x_row(top: &[u8], bottom: &[u8], dst: &mut [u8], dst_wi
     if dst_width == 0 {
         return;
     }
-    let src_bytes = dst_width * 2;
-    let top = &top[..src_bytes];
-    let bottom = &bottom[..src_bytes];
-    let dst = &mut dst[..dst_width];
+    let src_bytes = dst_width.wrapping_mul(2);
+    let (Some(top), Some(bottom), Some(dst)) = (
+        top.get(..src_bytes),
+        bottom.get(..src_bytes),
+        dst.get_mut(..dst_width),
+    ) else {
+        return;
+    };
 
-    let (t_octs, t_tail) = top.as_chunks::<8>();
-    let (b_octs, b_tail) = bottom.as_chunks::<8>();
-    let (d_quads, d_tail) = dst.as_chunks_mut::<4>();
-
-    for ((d, t), b) in d_quads.iter_mut().zip(t_octs).zip(b_octs) {
-        let t0 = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
-        let b0 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let t1 = u32::from_le_bytes([t[4], t[5], t[6], t[7]]);
-        let b1 = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
-        let p01 = box2_r8_pair_u32(t0, b0);
-        let p23 = box2_r8_pair_u32(t1, b1);
-        *d = (p01 | (p23 << 16)).to_le_bytes();
-    }
-
-    for (i, d) in d_tail.iter_mut().enumerate() {
-        let x = i * 2;
-        let s = t_tail[x] as u16 + t_tail[x + 1] as u16 + b_tail[x] as u16 + b_tail[x + 1] as u16;
-        *d = ((s + 2) >> 2) as u8;
+    for ((d, t2), b2) in dst
+        .iter_mut()
+        .zip(top.as_chunks::<2>().0)
+        .zip(bottom.as_chunks::<2>().0)
+    {
+        let s = t2[0] as u32 + t2[1] as u32 + b2[0] as u32 + b2[1] as u32 + 2;
+        *d = (s >> 2) as u8;
     }
 }
 
@@ -12583,16 +12635,19 @@ pub fn r8_box_downscale_2x_band(
     if dst_width == 0 || y_range.is_empty() {
         return;
     }
-    let start = y_range.start;
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride..];
-        let bot = &src[(2 * y + 1) * src_stride..];
-        r8_box_downscale_2x_row(
-            top,
-            bot,
-            &mut dst_band[(y - start) * dst_stride..],
-            dst_width,
-        );
+    let s_step = src_stride.wrapping_mul(2);
+    let mut base = y_range.start.wrapping_mul(s_step);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        if let (Some(top), Some(bot), Some(dr)) = (
+            src.get(base..),
+            src.get(base.wrapping_add(src_stride)..),
+            dst_band.get_mut(d_off..),
+        ) {
+            r8_box_downscale_2x_row(top, bot, dr, dst_width);
+        }
+        base = base.wrapping_add(s_step);
+        d_off = d_off.wrapping_add(dst_stride);
     }
 }
 
@@ -12603,65 +12658,7 @@ pub fn r8_box_downscale_4x_row(rows: [&[u8]; 4], dst: &mut [u8], dst_width: usiz
     if dst_width == 0 {
         return;
     }
-    let src_bytes = dst_width * 4;
-    let r0 = &rows[0][..src_bytes];
-    let r1 = &rows[1][..src_bytes];
-    let r2 = &rows[2][..src_bytes];
-    let r3 = &rows[3][..src_bytes];
-    let dst = &mut dst[..dst_width];
-
-    let (r0_q, r0_t) = r0.as_chunks::<16>();
-    let (r1_q, r1_t) = r1.as_chunks::<16>();
-    let (r2_q, r2_t) = r2.as_chunks::<16>();
-    let (r3_q, r3_t) = r3.as_chunks::<16>();
-    let (d_q, d_t) = dst.as_chunks_mut::<4>();
-
-    for ((((d, s0), s1), s2), s3) in d_q.iter_mut().zip(r0_q).zip(r1_q).zip(r2_q).zip(r3_q) {
-        let c0 = s0.as_chunks::<4>().0;
-        let c1 = s1.as_chunks::<4>().0;
-        let c2 = s2.as_chunks::<4>().0;
-        let c3 = s3.as_chunks::<4>().0;
-        let p0 = box4_luma_one_u32(
-            u32::from_le_bytes(c0[0]),
-            u32::from_le_bytes(c1[0]),
-            u32::from_le_bytes(c2[0]),
-            u32::from_le_bytes(c3[0]),
-        );
-        let p1 = box4_luma_one_u32(
-            u32::from_le_bytes(c0[1]),
-            u32::from_le_bytes(c1[1]),
-            u32::from_le_bytes(c2[1]),
-            u32::from_le_bytes(c3[1]),
-        );
-        let p2 = box4_luma_one_u32(
-            u32::from_le_bytes(c0[2]),
-            u32::from_le_bytes(c1[2]),
-            u32::from_le_bytes(c2[2]),
-            u32::from_le_bytes(c3[2]),
-        );
-        let p3 = box4_luma_one_u32(
-            u32::from_le_bytes(c0[3]),
-            u32::from_le_bytes(c1[3]),
-            u32::from_le_bytes(c2[3]),
-            u32::from_le_bytes(c3[3]),
-        );
-        *d = [p0, p1, p2, p3];
-    }
-
-    for ((((d, s0), s1), s2), s3) in d_t
-        .iter_mut()
-        .zip(r0_t.as_chunks::<4>().0)
-        .zip(r1_t.as_chunks::<4>().0)
-        .zip(r2_t.as_chunks::<4>().0)
-        .zip(r3_t.as_chunks::<4>().0)
-    {
-        *d = box4_luma_one_u32(
-            u32::from_le_bytes(*s0),
-            u32::from_le_bytes(*s1),
-            u32::from_le_bytes(*s2),
-            u32::from_le_bytes(*s3),
-        );
-    }
+    box4_luma_row(rows, dst, dst_width);
 }
 
 /// Row-band helper: 4-pixel SWAR 4×4 box-average grayscale pyramid downscaler (`R8` → quarter-res
@@ -12679,17 +12676,7 @@ pub fn r8_box_downscale_4x_band(
     if dst_width == 0 || y_range.is_empty() {
         return;
     }
-    let start = y_range.start;
-    for y in y_range {
-        let base = (4 * y) * src_stride;
-        let rows = [
-            &src[base..],
-            &src[base + src_stride..],
-            &src[base + 2 * src_stride..],
-            &src[base + 3 * src_stride..],
-        ];
-        r8_box_downscale_4x_row(rows, &mut dst_band[(y - start) * dst_stride..], dst_width);
-    }
+    box4_luma_band(src, src_stride, dst_band, dst_stride, dst_width, y_range);
 }
 
 /// Detected FAST-9 keypoint corner returned by [`r8_fast9_corners_band`].
@@ -21777,35 +21764,45 @@ fn yuyv_to_r8_band_impl<const UYVY: bool>(
     width: usize,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (width & 3) == 0,
-        "width {width} must be a multiple of 4 for aligned u32 YUV422->R8 extraction"
-    );
-    if width == 0 || y_range.is_empty() {
+    if width == 0 || (width & 3) != 0 || y_range.is_empty() {
         return;
     }
-    let out_words = width / 4;
-    let in_words = width / 2;
-    assert!(
-        src_stride_u32 >= in_words && dst_stride_u32 >= out_words,
-        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for width {width}"
-    );
+    let out_words = width >> 2;
+    let in_words = width >> 1;
+    if src_stride_u32 < in_words || dst_stride_u32 < out_words {
+        return;
+    }
     let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (y_range.end - 1) * src_stride_u32 + in_words
-            && dst_band.len() >= (rows - 1) * dst_stride_u32 + out_words,
-        "buffer lengths too small for y_range {:?}",
-        y_range
-    );
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(in_words))
+    else {
+        return;
+    };
+    let Some(req_dst) = (rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(out_words))
+    else {
+        return;
+    };
+    if src.len() < req_src || dst_band.len() < req_dst {
+        return;
+    }
 
-    let y_start = y_range.start;
-    for y in y_range {
-        let srow = &src[y * src_stride_u32..y * src_stride_u32 + in_words];
-        let drow = &mut dst_band
-            [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + out_words];
-        for (wx, d) in drow.iter_mut().enumerate() {
-            let w0 = srow[wx * 2];
-            let w1 = srow[wx * 2 + 1];
+    let mut s_off = y_range.start.wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        let (Some(srow), Some(drow)) = (
+            src.get(s_off..s_off + in_words),
+            dst_band.get_mut(d_off..d_off + out_words),
+        ) else {
+            return;
+        };
+        s_off = s_off.wrapping_add(src_stride_u32);
+        d_off = d_off.wrapping_add(dst_stride_u32);
+        for (d, s) in drow.iter_mut().zip(srow.as_chunks::<2>().0) {
+            let w0 = s[0];
+            let w1 = s[1];
             *d = if UYVY {
                 ((w0 >> 8) & 0x0000_00FF)
                     | ((w0 >> 16) & 0x0000_FF00)
@@ -21869,50 +21866,60 @@ fn yuyv_to_rgb565_band_impl<const UYVY: bool, const BIG_ENDIAN: bool>(
     width: usize,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (width & 1) == 0,
-        "width {width} must be even for aligned u32 YUV422->RGB565 conversion"
-    );
-    if width == 0 || y_range.is_empty() {
+    if width == 0 || (width & 1) != 0 || y_range.is_empty() {
         return;
     }
-    let pairs = width / 2;
-    assert!(
-        src_stride_u32 >= pairs && dst_stride_u32 >= pairs,
-        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than width/2 ({pairs})"
-    );
+    let pairs = width >> 1;
+    if src_stride_u32 < pairs || dst_stride_u32 < pairs {
+        return;
+    }
     let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (y_range.end - 1) * src_stride_u32 + pairs
-            && dst_band.len() >= (rows - 1) * dst_stride_u32 + pairs,
-        "buffer lengths too small for y_range {:?}",
-        y_range
-    );
+    let Some(req_src) = (y_range.end - 1)
+        .checked_mul(src_stride_u32)
+        .and_then(|n| n.checked_add(pairs))
+    else {
+        return;
+    };
+    let Some(req_dst) = (rows - 1)
+        .checked_mul(dst_stride_u32)
+        .and_then(|n| n.checked_add(pairs))
+    else {
+        return;
+    };
+    if src.len() < req_src || dst_band.len() < req_dst {
+        return;
+    }
 
-    let y_start = y_range.start;
-    for y in y_range {
-        let srow = &src[y * src_stride_u32..y * src_stride_u32 + pairs];
-        let drow =
-            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + pairs];
+    let mut s_off = y_range.start.wrapping_mul(src_stride_u32);
+    let mut d_off = 0usize;
+    for _ in y_range {
+        let (Some(srow), Some(drow)) = (
+            src.get(s_off..s_off + pairs),
+            dst_band.get_mut(d_off..d_off + pairs),
+        ) else {
+            return;
+        };
+        s_off = s_off.wrapping_add(src_stride_u32);
+        d_off = d_off.wrapping_add(dst_stride_u32);
         for (d, &w) in drow.iter_mut().zip(srow) {
             let (y0, u, y1, v) = if UYVY {
                 (
-                    ((w >> 8) & 0xFF) as u8,
+                    ((w >> 8) & 0xFF) as i32,
                     (w & 0xFF) as u8,
-                    (w >> 24) as u8,
+                    (w >> 24) as i32,
                     ((w >> 16) & 0xFF) as u8,
                 )
             } else {
                 (
-                    (w & 0xFF) as u8,
+                    (w & 0xFF) as i32,
                     ((w >> 8) & 0xFF) as u8,
-                    ((w >> 16) & 0xFF) as u8,
+                    ((w >> 16) & 0xFF) as i32,
                     (w >> 24) as u8,
                 )
             };
             let (dr, dg, db) = bt601_chroma_deltas(u, v);
-            let p0 = bt601_rgb565_one(y0, dr, dg, db) as u32;
-            let p1 = bt601_rgb565_one(y1, dr, dg, db) as u32;
+            let p0 = bt601_rgb565_le_from_deltas(y0, dr, dg, db);
+            let p1 = bt601_rgb565_le_from_deltas(y1, dr, dg, db);
             let pair_le = p0 | (p1 << 16);
             *d = if BIG_ENDIAN {
                 swap_u16_pair(pair_le)
