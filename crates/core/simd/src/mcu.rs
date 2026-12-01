@@ -3354,6 +3354,237 @@ pub fn blit_scale_r8_to_rgb565_be_band(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn r8_downsample_to_rgb565_u32_band_impl(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dst_y_range: Range<usize>,
+    lut: &[u32; 64],
+) {
+    if (src_w & 3) != 0
+        || (dst_w & 1) != 0
+        || src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > dst_h
+    {
+        return;
+    }
+    let src_words = src_w >> 2;
+    let dst_words = dst_w >> 1;
+    if src_stride_u32 < src_words || dst_stride_u32 < dst_words {
+        return;
+    }
+
+    let mode: u8 = if src_w == dst_w.saturating_mul(4) {
+        4
+    } else if src_w == dst_w.saturating_mul(8) {
+        8
+    } else if src_w == dst_w.saturating_mul(2) {
+        2
+    } else if src_w == dst_w {
+        1
+    } else if src_w.saturating_mul(3) == dst_w.saturating_mul(16) {
+        // Since (dst_w & 1) == 0 and gcd(3, 16) == 1, 6 | dst_w and 32 | src_w automatically.
+        16
+    } else {
+        0
+    };
+
+    let den_x = dst_w as u32;
+    let (q_x, r_x) = if mode == 0 {
+        let q = (src_w as u32) / den_x;
+        (q, (src_w as u32) - q * den_x)
+    } else {
+        (0, 0)
+    };
+
+    let den_y = dst_h as u32;
+    let q_y = (src_h as u32) / den_y;
+    let r_y = (src_h as u32) - q_y * den_y;
+    let (mut sy, mut err_y) = bresenham_init_u32(dst_y_range.start as u32, q_y, r_y, den_y);
+    let mut has_prev = false;
+    let mut prev_sy = 0u32;
+    let mut dst_off = 0usize;
+
+    for _ in dst_y_range {
+        if has_prev && sy == prev_sy {
+            let prev_off = dst_off.saturating_sub(dst_stride_u32);
+            if let Some((prev_row, cur_row)) =
+                dst_band.split_at_mut_checked(dst_off).and_then(|(h, t)| {
+                    Some((
+                        h.get(prev_off..prev_off + dst_words)?,
+                        t.get_mut(..dst_words)?,
+                    ))
+                })
+            {
+                for (d, &s) in cur_row.iter_mut().zip(prev_row) {
+                    *d = s;
+                }
+            }
+        } else {
+            let src_off = (sy as usize).saturating_mul(src_stride_u32);
+            if let (Some(srow), Some(drow)) = (
+                src.get(src_off..src_off + src_words),
+                dst_band.get_mut(dst_off..dst_off + dst_words),
+            ) {
+                match mode {
+                    4 => {
+                        let (s_pairs, _) = srow.as_chunks::<2>();
+                        for (d, sp) in drow.iter_mut().zip(s_pairs) {
+                            let lo = lut[((sp[0] >> 2) & 0x3F) as usize] & 0xFFFF;
+                            let hi = lut[((sp[1] >> 2) & 0x3F) as usize] & 0xFFFF_0000;
+                            *d = lo | hi;
+                        }
+                    }
+                    8 => {
+                        let (s_quads, _) = srow.as_chunks::<4>();
+                        for (d, sq) in drow.iter_mut().zip(s_quads) {
+                            let lo = lut[((sq[0] >> 2) & 0x3F) as usize] & 0xFFFF;
+                            let hi = lut[((sq[2] >> 2) & 0x3F) as usize] & 0xFFFF_0000;
+                            *d = lo | hi;
+                        }
+                    }
+                    2 => {
+                        for (d, &sw) in drow.iter_mut().zip(srow) {
+                            let lo = lut[((sw >> 2) & 0x3F) as usize] & 0xFFFF;
+                            let hi = lut[((sw >> 18) & 0x3F) as usize] & 0xFFFF_0000;
+                            *d = lo | hi;
+                        }
+                    }
+                    1 => {
+                        let (d_pairs, _) = drow.as_chunks_mut::<2>();
+                        for (dp, &sw) in d_pairs.iter_mut().zip(srow) {
+                            let p0 = lut[((sw >> 2) & 0x3F) as usize] & 0xFFFF;
+                            let p1 = lut[((sw >> 10) & 0x3F) as usize] & 0xFFFF_0000;
+                            let p2 = lut[((sw >> 18) & 0x3F) as usize] & 0xFFFF;
+                            let p3 = lut[((sw >> 26) & 0x3F) as usize] & 0xFFFF_0000;
+                            dp[0] = p0 | p1;
+                            dp[1] = p2 | p3;
+                        }
+                    }
+                    16 => {
+                        let (s_octs, _) = srow.as_chunks::<8>();
+                        let (d_triples, _) = drow.as_chunks_mut::<3>();
+                        for (dp, so) in d_triples.iter_mut().zip(s_octs) {
+                            let p0 = lut[((so[0] >> 2) & 0x3F) as usize] & 0xFFFF;
+                            let p1 = lut[((so[1] >> 10) & 0x3F) as usize] & 0xFFFF_0000;
+                            let p2 = lut[((so[2] >> 18) & 0x3F) as usize] & 0xFFFF;
+                            let p3 = lut[((so[4] >> 2) & 0x3F) as usize] & 0xFFFF_0000;
+                            let p4 = lut[((so[5] >> 10) & 0x3F) as usize] & 0xFFFF;
+                            let p5 = lut[((so[6] >> 18) & 0x3F) as usize] & 0xFFFF_0000;
+                            dp[0] = p0 | p1;
+                            dp[1] = p2 | p3;
+                            dp[2] = p4 | p5;
+                        }
+                    }
+                    _ => {
+                        let mut sx = 0u32;
+                        let mut err_x = 0u32;
+                        for d in drow.iter_mut() {
+                            let w0 = srow.get((sx >> 2) as usize).copied().unwrap_or(0);
+                            let k0 = ((w0 >> ((sx & 3) << 3)) >> 2) & 0x3F;
+                            err_x += r_x;
+                            let c0 = (err_x >= den_x) as u32;
+                            sx += q_x + c0;
+                            err_x -= c0.wrapping_neg() & den_x;
+                            let w1 = srow.get((sx >> 2) as usize).copied().unwrap_or(0);
+                            let k1 = ((w1 >> ((sx & 3) << 3)) >> 2) & 0x3F;
+                            err_x += r_x;
+                            let c1 = (err_x >= den_x) as u32;
+                            sx += q_x + c1;
+                            err_x -= c1.wrapping_neg() & den_x;
+                            *d = (lut[k0 as usize] & 0xFFFF) | (lut[k1 as usize] & 0xFFFF_0000);
+                        }
+                    }
+                }
+            }
+            has_prev = true;
+            prev_sy = sy;
+        }
+        dst_off = dst_off.saturating_add(dst_stride_u32);
+        (sy, err_y) = bresenham_step_u32(sy, err_y, q_y, r_y, den_y);
+    }
+}
+
+/// Aligned-`u32` 4px/2px-SWAR `R8` luma → little-endian `RGB565` (`FourCc::RGBP`) downscale/resize
+/// band converter over output rows `dst_y_range` (e.g. `1280×720 → 320×180`, `240×180`, `160×120`).
+///
+/// Uses specialized zero-division SWAR fast paths for exact `4×`, `8×`, `2×`, `1×`, and `16:3`
+/// (`1280 → 240`) horizontal ratios and branchless integer Bresenham stepping for arbitrary ratios,
+/// with **100% aligned 32-bit loads and stores** (`sb = 0`, `sh = 0`), zero panics, zero floats,
+/// zero heap allocation, and exact N-core `dst_y_range` band split parity.
+///
+/// - `src`: 4-pixel-packed little-endian `R8` rows (`src_w % 4 == 0`, `src_stride_u32 >= src_w / 4`).
+/// - `dst_band`: 2-pixel-packed LE `RGB565` rows (`dst_w % 2 == 0`, `dst_stride_u32 >= dst_w / 2`).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_downsample_to_rgb565_le_u32_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dst_y_range: Range<usize>,
+) {
+    r8_downsample_to_rgb565_u32_band_impl(
+        src,
+        src_stride_u32,
+        src_w,
+        src_h,
+        dst_band,
+        dst_stride_u32,
+        dst_w,
+        dst_h,
+        dst_y_range,
+        &GRAY6_TO_RGB565_LE_PAIR,
+    );
+}
+
+/// Aligned-`u32` 4px/2px-SWAR `R8` luma → big-endian `RGB565` (`FourCc::RGBR`, wire order)
+/// downscale/resize band converter over output rows `dst_y_range` (e.g. `1280×720 → 320×180`,
+/// `240×180`, `160×120`).
+///
+/// Shares the exact same aligned 32-bit SWAR implementation as [`r8_downsample_to_rgb565_le_u32_band`]
+/// via the 6-bit big-endian gray pair LUT (`sb = 0`, `sh = 0`, zero panics, zero floats, exact
+/// N-core `dst_y_range` band split parity).
+#[allow(clippy::too_many_arguments)]
+pub fn r8_downsample_to_rgb565_be_u32_band(
+    src: &[u32],
+    src_stride_u32: usize,
+    src_w: usize,
+    src_h: usize,
+    dst_band: &mut [u32],
+    dst_stride_u32: usize,
+    dst_w: usize,
+    dst_h: usize,
+    dst_y_range: Range<usize>,
+) {
+    r8_downsample_to_rgb565_u32_band_impl(
+        src,
+        src_stride_u32,
+        src_w,
+        src_h,
+        dst_band,
+        dst_stride_u32,
+        dst_w,
+        dst_h,
+        dst_y_range,
+        &GRAY6_TO_RGB565_BE_PAIR,
+    );
+}
+
 /// Styling options for [`draw_sparkline_rgb565`] (endian-agnostic `[u8; 2]` wire pixels).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SparklineStyle {
@@ -14377,12 +14608,18 @@ const BLOB_LABEL_NONE: u8 = 0xFF;
 #[inline(always)]
 fn blob_find_root(parent: &mut [u8; BLOB_MAX_ACTIVE], mut x: u8) -> u8 {
     let mut r = x;
-    while parent[r as usize] != r {
-        r = parent[r as usize];
+    while let Some(&p) = parent.get(r as usize) {
+        if p == r {
+            break;
+        }
+        r = p;
     }
-    while parent[x as usize] != r {
-        let next = parent[x as usize];
-        parent[x as usize] = r;
+    while let Some(slot) = parent.get_mut(x as usize) {
+        let next = *slot;
+        if next == r {
+            break;
+        }
+        *slot = r;
         x = next;
     }
     r
@@ -14391,10 +14628,18 @@ fn blob_find_root(parent: &mut [u8; BLOB_MAX_ACTIVE], mut x: u8) -> u8 {
 /// Exact Q4 centroid `round(sum * 16 / area)` using pure 32-bit `u32` division (zero `__udivdi3`).
 #[inline(always)]
 fn blob_centroid_q4_u32(sum: u32, area: u32) -> u16 {
+    if area == 0 {
+        return 0;
+    }
     let q = sum / area;
-    let r = sum % area;
+    let r = sum - q * area;
     let frac = (r * 16 + (area >> 1)) / area;
-    (q * 16 + frac).min(u16::MAX as u32) as u16
+    let val = q * 16 + frac;
+    if val > u16::MAX as u32 {
+        u16::MAX
+    } else {
+        val as u16
+    }
 }
 
 #[inline(always)]
@@ -14404,7 +14649,7 @@ fn blob_ranks_before(a: &Blob, b: &Blob) -> bool {
 
 #[inline(never)]
 fn retire_blob_comp(comp: &BlobComp, min_area: u32, out: &mut [Blob], out_count: &mut usize) {
-    if comp.area < min_area || out.is_empty() {
+    if comp.area == 0 || comp.area < min_area || out.is_empty() {
         return;
     }
     let blob = Blob {
@@ -14419,18 +14664,33 @@ fn retire_blob_comp(comp: &BlobComp, min_area: u32, out: &mut [Blob], out_count:
 
     let cap = out.len();
     let count = *out_count;
-    if count == cap && !blob_ranks_before(&blob, &out[cap - 1]) {
-        return;
+    if count >= cap {
+        let Some(last) = out.last() else {
+            return;
+        };
+        if !blob_ranks_before(&blob, last) {
+            return;
+        }
     }
-    let mut pos = count.min(cap - 1);
+    let mut pos = if count < cap - 1 { count } else { cap - 1 };
     if count < cap {
         *out_count = count + 1;
     }
-    while pos > 0 && blob_ranks_before(&blob, &out[pos - 1]) {
-        out[pos] = out[pos - 1];
+    while pos > 0 {
+        let Some(&prev) = out.get(pos - 1) else {
+            break;
+        };
+        if !blob_ranks_before(&blob, &prev) {
+            break;
+        }
+        if let Some(cur) = out.get_mut(pos) {
+            *cur = prev;
+        }
         pos -= 1;
     }
-    out[pos] = blob;
+    if let Some(slot) = out.get_mut(pos) {
+        *slot = blob;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14450,39 +14710,64 @@ fn compact_blob_labels(
     for r in prev_runs.iter_mut() {
         let root = blob_find_root(parent, r.label);
         r.label = root;
-        remap[root as usize] = 1;
+        if let Some(slot) = remap.get_mut(root as usize) {
+            *slot = 1;
+        }
     }
     for r in curr_runs.iter_mut() {
         let root = blob_find_root(parent, r.label);
         r.label = root;
-        remap[root as usize] = 1;
+        if let Some(slot) = remap.get_mut(root as usize) {
+            *slot = 1;
+        }
     }
 
+    let active_clamped = if active_count < BLOB_MAX_ACTIVE {
+        active_count
+    } else {
+        BLOB_MAX_ACTIVE
+    };
     // Retire all closed roots (not touching prev_runs or curr_runs).
-    for i in 0..active_count {
-        if parent[i] as usize == i && remap[i] == BLOB_LABEL_NONE {
-            retire_blob_comp(&comps[i], min_area, out, out_count);
+    for i in 0..active_clamped {
+        if let Some(comp) = parent
+            .get(i)
+            .filter(|&&p| p as usize == i)
+            .and_then(|_| remap.get(i).filter(|&&rm| rm == BLOB_LABEL_NONE))
+            .and_then(|_| comps.get(i))
+        {
+            retire_blob_comp(comp, min_area, out, out_count);
         }
     }
 
     // Pack live roots densely into 0..new_active.
     let mut new_active = 0usize;
-    for i in 0..active_count {
-        if remap[i] == 1 {
-            remap[i] = new_active as u8;
-            if new_active != i {
-                comps[new_active] = comps[i];
+    for i in 0..active_clamped {
+        if remap.get(i).copied() == Some(1) {
+            if let Some(slot) = remap.get_mut(i) {
+                *slot = new_active as u8;
             }
-            parent[new_active] = new_active as u8;
+            if new_active != i {
+                let src_c = comps.get(i).copied();
+                if let (Some(src_c), Some(dst_c)) = (src_c, comps.get_mut(new_active)) {
+                    *dst_c = src_c;
+                }
+            }
+            if let Some(p_slot) = parent.get_mut(new_active) {
+                *p_slot = new_active as u8;
+            }
             new_active += 1;
         }
     }
 
     for r in prev_runs.iter_mut() {
-        r.label = remap[r.label as usize];
+        if let Some(&m) = remap.get(r.label as usize) {
+            r.label = m;
+        }
     }
     for r in curr_runs.iter_mut() {
-        r.label = remap[r.label as usize];
+        if let Some(&m) = remap.get(r.label as usize) {
+            r.label = m;
+        }
     }
     new_active
 }
@@ -14511,25 +14796,15 @@ pub fn r8_find_blobs(
     connectivity: BlobConnectivity,
     out: &mut [Blob],
 ) -> usize {
-    if width == 0 || height == 0 || out.is_empty() {
+    if width == 0
+        || height == 0
+        || out.is_empty()
+        || width > u16::MAX as usize
+        || height > u16::MAX as usize
+        || stride < width
+    {
         return 0;
     }
-    assert!(
-        width <= u16::MAX as usize && height <= u16::MAX as usize,
-        "image dimensions {width}x{height} exceed u16 bounds"
-    );
-    assert!(
-        stride >= width,
-        "stride {stride} smaller than width {width}"
-    );
-    assert!(
-        src.len() >= (height - 1) * stride + width,
-        "src len {} too small for {}x{} stride {}",
-        src.len(),
-        width,
-        height,
-        stride
-    );
 
     let pad: u32 = match connectivity {
         BlobConnectivity::Four => 0,
@@ -14559,9 +14834,13 @@ pub fn r8_find_blobs(
     let mut comps = [empty_comp; BLOB_MAX_ACTIVE];
     let mut active_count = 0usize;
     let mut out_count = 0usize;
+    let mut row_off = 0usize;
 
     for y in 0..height {
-        let row = &src[y * stride..y * stride + width];
+        let Some(row) = src.get(row_off..row_off + width) else {
+            break;
+        };
+        row_off = row_off.saturating_add(stride);
         let mut curr_len = 0usize;
 
         if min_luma == 0 {
@@ -14575,12 +14854,16 @@ pub fn r8_find_blobs(
             let mut x = 0usize;
             while x < width && curr_len < BLOB_MAX_ROW_RUNS {
                 // Fast 4-byte zero-word skip for sparse binary/IR masks.
-                while x + 4 <= width
-                    && u32::from_ne_bytes([row[x], row[x + 1], row[x + 2], row[x + 3]]) == 0
-                {
+                while let Some(quad) = row.get(x..x + 4) {
+                    if u32::from_ne_bytes([quad[0], quad[1], quad[2], quad[3]]) != 0 {
+                        break;
+                    }
                     x += 4;
                 }
-                while x < width && row[x] < min_luma {
+                while let Some(&px) = row.get(x) {
+                    if px >= min_luma {
+                        break;
+                    }
                     x += 1;
                 }
                 if x >= width {
@@ -14588,14 +14871,19 @@ pub fn r8_find_blobs(
                 }
                 let x0 = x;
                 x += 1;
-                while x < width && row[x] >= min_luma {
+                while let Some(&px) = row.get(x) {
+                    if px < min_luma {
+                        break;
+                    }
                     x += 1;
                 }
-                curr_runs[curr_len] = BlobRun {
-                    x0: x0 as u16,
-                    x1: (x - 1) as u16,
-                    label: BLOB_LABEL_NONE,
-                };
+                if let Some(slot) = curr_runs.get_mut(curr_len) {
+                    *slot = BlobRun {
+                        x0: x0 as u16,
+                        x1: (x - 1) as u16,
+                        label: BLOB_LABEL_NONE,
+                    };
+                }
                 curr_len += 1;
             }
         }
@@ -14606,12 +14894,21 @@ pub fn r8_find_blobs(
         let y_u32 = y as u32;
 
         for c_idx in 0..curr_len {
-            let cx0 = curr_runs[c_idx].x0;
-            let cx1 = curr_runs[c_idx].x1;
+            let Some(cur_run) = curr_runs.get(c_idx).copied() else {
+                break;
+            };
+            let cx0 = cur_run.x0;
+            let cx1 = cur_run.x1;
             let cx0_u32 = cx0 as u32;
             let cx1_pad = (cx1 as u32) + pad;
 
-            while p_idx < prev_len && (prev_runs[p_idx].x1 as u32) + pad < cx0_u32 {
+            while p_idx < prev_len {
+                let Some(pr) = prev_runs.get(p_idx) else {
+                    break;
+                };
+                if (pr.x1 as u32) + pad >= cx0_u32 {
+                    break;
+                }
                 p_idx += 1;
             }
 
@@ -14621,23 +14918,30 @@ pub fn r8_find_blobs(
 
             let mut assigned = BLOB_LABEL_NONE;
             let mut j = p_idx;
-            while j < prev_len && (prev_runs[j].x0 as u32) <= cx1_pad {
-                let root_j = blob_find_root(&mut parent, prev_runs[j].label) as usize;
+            while j < prev_len {
+                let Some(pr) = prev_runs.get(j).copied() else {
+                    break;
+                };
+                if (pr.x0 as u32) > cx1_pad {
+                    break;
+                }
+                let root_j = blob_find_root(&mut parent, pr.label) as usize;
                 if assigned == BLOB_LABEL_NONE {
                     assigned = root_j as u8;
-                    let c = &mut comps[root_j];
-                    if cx0 < c.x0 {
-                        c.x0 = cx0;
+                    if let Some(c) = comps.get_mut(root_j) {
+                        if cx0 < c.x0 {
+                            c.x0 = cx0;
+                        }
+                        if cx1 > c.x1 {
+                            c.x1 = cx1;
+                        }
+                        if y_u16 > c.y1 {
+                            c.y1 = y_u16;
+                        }
+                        c.area = c.area.saturating_add(run_len);
+                        c.sum_x = c.sum_x.saturating_add(run_sum_x);
+                        c.sum_y = c.sum_y.saturating_add(run_sum_y);
                     }
-                    if cx1 > c.x1 {
-                        c.x1 = cx1;
-                    }
-                    if y_u16 > c.y1 {
-                        c.y1 = y_u16;
-                    }
-                    c.area = c.area.saturating_add(run_len);
-                    c.sum_x = c.sum_x.saturating_add(run_sum_x);
-                    c.sum_y = c.sum_y.saturating_add(run_sum_y);
                 } else {
                     let root_a = blob_find_root(&mut parent, assigned) as usize;
                     if root_j != root_a {
@@ -14646,24 +14950,27 @@ pub fn r8_find_blobs(
                         } else {
                             (root_j, root_a)
                         };
-                        let d = comps[drop_idx];
-                        let k = &mut comps[keep];
-                        if d.x0 < k.x0 {
-                            k.x0 = d.x0;
+                        let drop_comp = comps.get(drop_idx).copied();
+                        if let (Some(d), Some(k)) = (drop_comp, comps.get_mut(keep)) {
+                            if d.x0 < k.x0 {
+                                k.x0 = d.x0;
+                            }
+                            if d.y0 < k.y0 {
+                                k.y0 = d.y0;
+                            }
+                            if d.x1 > k.x1 {
+                                k.x1 = d.x1;
+                            }
+                            if d.y1 > k.y1 {
+                                k.y1 = d.y1;
+                            }
+                            k.area = k.area.saturating_add(d.area);
+                            k.sum_x = k.sum_x.saturating_add(d.sum_x);
+                            k.sum_y = k.sum_y.saturating_add(d.sum_y);
                         }
-                        if d.y0 < k.y0 {
-                            k.y0 = d.y0;
+                        if let Some(p_slot) = parent.get_mut(drop_idx) {
+                            *p_slot = keep as u8;
                         }
-                        if d.x1 > k.x1 {
-                            k.x1 = d.x1;
-                        }
-                        if d.y1 > k.y1 {
-                            k.y1 = d.y1;
-                        }
-                        k.area = k.area.saturating_add(d.area);
-                        k.sum_x = k.sum_x.saturating_add(d.sum_x);
-                        k.sum_y = k.sum_y.saturating_add(d.sum_y);
-                        parent[drop_idx] = keep as u8;
                         assigned = keep as u8;
                     }
                 }
@@ -14674,44 +14981,62 @@ pub fn r8_find_blobs(
             }
 
             if assigned == BLOB_LABEL_NONE {
-                if active_count == BLOB_MAX_ACTIVE {
-                    active_count = compact_blob_labels(
-                        &mut parent,
-                        &mut comps,
-                        active_count,
-                        &mut prev_runs[..prev_len],
-                        &mut curr_runs[..c_idx],
-                        min_area,
-                        out,
-                        &mut out_count,
-                    );
+                if active_count >= BLOB_MAX_ACTIVE {
+                    let slices = (prev_runs.get_mut(..prev_len), curr_runs.get_mut(..c_idx));
+                    if let (Some(pr_slice), Some(cr_slice)) = slices {
+                        active_count = compact_blob_labels(
+                            &mut parent,
+                            &mut comps,
+                            active_count,
+                            pr_slice,
+                            cr_slice,
+                            min_area,
+                            out,
+                            &mut out_count,
+                        );
+                    }
                 }
                 let lbl = active_count;
-                active_count += 1;
-                parent[lbl] = lbl as u8;
-                comps[lbl] = BlobComp {
-                    x0: cx0,
-                    y0: y_u16,
-                    x1: cx1,
-                    y1: y_u16,
-                    area: run_len,
-                    sum_x: run_sum_x,
-                    sum_y: run_sum_y,
-                };
-                assigned = lbl as u8;
+                if let (Some(p_slot), Some(c_slot)) = (parent.get_mut(lbl), comps.get_mut(lbl)) {
+                    active_count += 1;
+                    *p_slot = lbl as u8;
+                    *c_slot = BlobComp {
+                        x0: cx0,
+                        y0: y_u16,
+                        x1: cx1,
+                        y1: y_u16,
+                        area: run_len,
+                        sum_x: run_sum_x,
+                        sum_y: run_sum_y,
+                    };
+                    assigned = lbl as u8;
+                }
             }
 
-            curr_runs[c_idx].label = assigned;
+            if let Some(slot) = curr_runs.get_mut(c_idx) {
+                slot.label = assigned;
+            }
         }
 
-        prev_runs[..curr_len].copy_from_slice(&curr_runs[..curr_len]);
+        for (dst_r, &src_r) in prev_runs.iter_mut().zip(curr_runs.iter()).take(curr_len) {
+            *dst_r = src_r;
+        }
         prev_len = curr_len;
     }
 
     // Retire all remaining root components.
-    for i in 0..active_count {
-        if parent[i] as usize == i {
-            retire_blob_comp(&comps[i], min_area, out, &mut out_count);
+    let active_clamped = if active_count < BLOB_MAX_ACTIVE {
+        active_count
+    } else {
+        BLOB_MAX_ACTIVE
+    };
+    for i in 0..active_clamped {
+        if let Some(comp) = parent
+            .get(i)
+            .filter(|&&p| p as usize == i)
+            .and_then(|_| comps.get(i))
+        {
+            retire_blob_comp(comp, min_area, out, &mut out_count);
         }
     }
 
@@ -17001,34 +17326,31 @@ pub fn draw_3d_wireframe_cube_rgb565(
     if thickness == 0 || fb_width == 0 || fb_height == 0 {
         return;
     }
-    const BASE_EDGES: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (3, 0)];
-    const PILLAR_EDGES: [(usize, usize); 4] = [(0, 4), (1, 5), (2, 6), (3, 7)];
-    const TOP_EDGES: [(usize, usize); 4] = [(4, 5), (5, 6), (6, 7), (7, 4)];
-
-    for &(a, b) in &BASE_EDGES {
+    // (a, b, color_idx): 0 = base, 1 = pillar, 2 = top.
+    const EDGES: [(u8, u8, u8); 12] = [
+        (0, 1, 0),
+        (1, 2, 0),
+        (2, 3, 0),
+        (3, 0, 0),
+        (0, 4, 1),
+        (1, 5, 1),
+        (2, 6, 1),
+        (3, 7, 1),
+        (4, 5, 2),
+        (5, 6, 2),
+        (6, 7, 2),
+        (7, 4, 2),
+    ];
+    for &(a, b, c) in &EDGES {
+        let va = verts[(a & 7) as usize];
+        let vb = verts[(b & 7) as usize];
+        let color = match c {
+            0 => base_color,
+            1 => pillar_color,
+            _ => top_color,
+        };
         draw_thick_line_rgb565(
-            dst, stride, fb_width, fb_height, verts[a].0, verts[a].1, verts[b].0, verts[b].1,
-            thickness, base_color,
-        );
-    }
-    for &(a, b) in &PILLAR_EDGES {
-        draw_thick_line_rgb565(
-            dst,
-            stride,
-            fb_width,
-            fb_height,
-            verts[a].0,
-            verts[a].1,
-            verts[b].0,
-            verts[b].1,
-            thickness,
-            pillar_color,
-        );
-    }
-    for &(a, b) in &TOP_EDGES {
-        draw_thick_line_rgb565(
-            dst, stride, fb_width, fb_height, verts[a].0, verts[a].1, verts[b].0, verts[b].1,
-            thickness, top_color,
+            dst, stride, fb_width, fb_height, va.0, va.1, vb.0, vb.1, thickness, color,
         );
     }
 }
@@ -17153,7 +17475,7 @@ impl TagCardStyle {
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn push_u32_decimal(mut v: u32, buf: &mut [u8], pos: &mut usize) {
     let mut tmp = [0u8; 10];
     let mut n = 0usize;
@@ -17161,26 +17483,32 @@ fn push_u32_decimal(mut v: u32, buf: &mut [u8], pos: &mut usize) {
         tmp[0] = b'0';
         n = 1;
     } else {
-        while v > 0 {
-            tmp[n] = b'0' + (v % 10) as u8;
-            v /= 10;
+        while v > 0 && n < tmp.len() {
+            let q = v / 10;
+            let r = v - q * 10;
+            tmp[n] = b'0' + r as u8;
+            v = q;
             n += 1;
         }
     }
-    while n > 0 && *pos < buf.len() {
+    while n > 0 {
         n -= 1;
-        buf[*pos] = tmp[n];
+        let (Some(&ch), Some(slot)) = (tmp.get(n), buf.get_mut(*pos)) else {
+            break;
+        };
+        *slot = ch;
         *pos += 1;
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn push_bytes(src: &[u8], buf: &mut [u8], pos: &mut usize) {
     for &b in src {
-        if *pos < buf.len() {
-            buf[*pos] = b;
-            *pos += 1;
-        }
+        let Some(slot) = buf.get_mut(*pos) else {
+            break;
+        };
+        *slot = b;
+        *pos += 1;
     }
 }
 
@@ -17206,21 +17534,29 @@ pub fn draw_tag_card_rgb565(
     yaw_deg: i16,
     style: TagCardStyle,
 ) -> (usize, usize) {
-    let scale = style.text_scale.max(1);
+    let scale = if style.text_scale == 0 {
+        1
+    } else {
+        style.text_scale
+    };
     let mut line1_buf = [0u8; 16];
     let mut n1 = 0usize;
     push_bytes(b"ID ", &mut line1_buf, &mut n1);
     push_u32_decimal(tag_id as u32, &mut line1_buf, &mut n1);
-    let line1 = core::str::from_utf8(&line1_buf[..n1]).unwrap_or("");
+    let line1 = line1_buf
+        .get(..n1)
+        .and_then(|s| core::str::from_utf8(s).ok())
+        .unwrap_or("");
 
     let mut line2_buf = [0u8; 24];
     let mut n2 = 0usize;
     if distance_mm >= 1000 {
         let dm = distance_mm.saturating_add(50) / 100;
-        push_u32_decimal(dm / 10, &mut line2_buf, &mut n2);
-        push_bytes(b".", &mut line2_buf, &mut n2);
-        push_u32_decimal(dm % 10, &mut line2_buf, &mut n2);
-        push_bytes(b"m ", &mut line2_buf, &mut n2);
+        let whole = dm / 10;
+        let frac = dm - whole * 10;
+        push_u32_decimal(whole, &mut line2_buf, &mut n2);
+        let suffix = [b'.', b'0' + frac as u8, b'm', b' '];
+        push_bytes(&suffix, &mut line2_buf, &mut n2);
     } else {
         push_u32_decimal(distance_mm, &mut line2_buf, &mut n2);
         push_bytes(b"mm ", &mut line2_buf, &mut n2);
@@ -17235,23 +17571,37 @@ pub fn draw_tag_card_rgb565(
         push_bytes(b"0", &mut line2_buf, &mut n2);
     }
     push_bytes(b"d", &mut line2_buf, &mut n2);
-    let line2 = core::str::from_utf8(&line2_buf[..n2]).unwrap_or("");
+    let line2 = line2_buf
+        .get(..n2)
+        .and_then(|s| core::str::from_utf8(s).ok())
+        .unwrap_or("");
 
-    let (w1, h1) = measure_text_px(line1, scale);
-    let (w2, h2) = measure_text_px(line2, scale);
+    let cell = 8usize.saturating_mul(scale);
+    let max_chars = if n1 > n2 { n1 } else { n2 };
+    let h1 = cell;
+    let h2 = cell;
     let pad_x = 4 * scale;
     let pad_y = 3 * scale;
     let line_gap = 2 * scale;
-    let card_w = w1.max(w2) + pad_x * 2;
+    let card_w = max_chars.saturating_mul(cell) + pad_x * 2;
     let card_h = h1 + line_gap + h2 + pad_y * 2;
 
     if fb_width == 0 || fb_height == 0 {
         return (card_w, card_h);
     }
 
-    let x = anchor_x.min(fb_width.saturating_sub(card_w));
-    let y = anchor_y.min(fb_height.saturating_sub(card_h));
-    let radius = style.radius.min(card_w / 2).min(card_h / 2);
+    let max_x = fb_width.saturating_sub(card_w);
+    let max_y = fb_height.saturating_sub(card_h);
+    let x = if anchor_x < max_x { anchor_x } else { max_x };
+    let y = if anchor_y < max_y { anchor_y } else { max_y };
+    let half_w = card_w >> 1;
+    let half_h = card_h >> 1;
+    let r_lim = if half_w < half_h { half_w } else { half_h };
+    let radius = if style.radius < r_lim {
+        style.radius
+    } else {
+        r_lim
+    };
 
     fill_rounded_rect_rgb565(
         dst, stride, fb_width, fb_height, x, y, card_w, card_h, radius, style.bg,
@@ -18459,77 +18809,6 @@ const fn rgb565_matches_gate(px: u16, gate: ColorGate) -> u8 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn rgb565_color_mask_band_impl<const BIG_ENDIAN: bool>(
-    src: &[u8],
-    src_stride: usize,
-    dst_band: &mut [u8],
-    dst_stride: usize,
-    width: usize,
-    gate: ColorGate,
-    y_range: Range<usize>,
-) {
-    if width == 0 || y_range.is_empty() {
-        return;
-    }
-    let src_row_bytes = width * 2;
-    assert!(
-        src_stride >= src_row_bytes && dst_stride >= width,
-        "strides ({src_stride}, {dst_stride}) smaller than row sizes ({src_row_bytes}, {width})"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (y_range.end - 1) * src_stride + src_row_bytes,
-        "src len {} too small for y_range {:?}",
-        src.len(),
-        y_range
-    );
-    assert!(
-        dst_band.len() >= (rows - 1) * dst_stride + width,
-        "dst_band len {} too small for {} rows",
-        dst_band.len(),
-        rows
-    );
-
-    let y_start = y_range.start;
-    let pairs = width / 2;
-
-    for y in y_range {
-        let srow = &src[y * src_stride..y * src_stride + src_row_bytes];
-        let drow = &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
-
-        let mut i = 0usize;
-        while i < pairs {
-            let si = i * 4;
-            let (p0, p1) = if BIG_ENDIAN {
-                (
-                    u16::from_be_bytes([srow[si], srow[si + 1]]),
-                    u16::from_be_bytes([srow[si + 2], srow[si + 3]]),
-                )
-            } else {
-                (
-                    u16::from_le_bytes([srow[si], srow[si + 1]]),
-                    u16::from_le_bytes([srow[si + 2], srow[si + 3]]),
-                )
-            };
-            let di = i * 2;
-            drow[di] = rgb565_matches_gate(p0, gate);
-            drow[di + 1] = rgb565_matches_gate(p1, gate);
-            i += 1;
-        }
-        if (width & 1) != 0 {
-            let si = pairs * 4;
-            let px = if BIG_ENDIAN {
-                u16::from_be_bytes([srow[si], srow[si + 1]])
-            } else {
-                u16::from_le_bytes([srow[si], srow[si + 1]])
-            };
-            drow[width - 1] = rgb565_matches_gate(px, gate);
-        }
-    }
-}
-
 /// Pure-integer `RGB565` (LE or BE) → binary `R8` (`0x00`/`0xFF`) target segmentation mask over
 /// rows `y_range` using [`ColorGate`], with **exact N-core band split parity**.
 ///
@@ -18546,13 +18825,37 @@ pub fn rgb565_color_mask_band(
     gate: ColorGate,
     y_range: Range<usize>,
 ) {
-    match order {
-        Rgb565Order::Le => rgb565_color_mask_band_impl::<false>(
-            src, src_stride, dst_band, dst_stride, width, gate, y_range,
-        ),
-        Rgb565Order::Be => rgb565_color_mask_band_impl::<true>(
-            src, src_stride, dst_band, dst_stride, width, gate, y_range,
-        ),
+    if width == 0 || y_range.is_empty() {
+        return;
+    }
+    let Some(src_row_bytes) = width.checked_mul(2) else {
+        return;
+    };
+    if src_stride < src_row_bytes || dst_stride < width {
+        return;
+    }
+    let shift_lo = if matches!(order, Rgb565Order::Be) {
+        8u32
+    } else {
+        0u32
+    };
+    let shift_hi = 8u32 - shift_lo;
+    let mut src_off = y_range.start.saturating_mul(src_stride);
+    let mut dst_off = 0usize;
+
+    for _ in y_range {
+        if let (Some(srow), Some(drow)) = (
+            src.get(src_off..src_off + src_row_bytes),
+            dst_band.get_mut(dst_off..dst_off + width),
+        ) {
+            let (s_px, _) = srow.as_chunks::<2>();
+            for (d, sp) in drow.iter_mut().zip(s_px) {
+                let px = (((sp[0] as u32) << shift_lo) | ((sp[1] as u32) << shift_hi)) as u16;
+                *d = rgb565_matches_gate(px, gate);
+            }
+        }
+        src_off = src_off.saturating_add(src_stride);
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
@@ -19717,67 +20020,91 @@ pub fn r8_sobel_mag_band(
     height: usize,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (width & 3) == 0,
-        "width {width} must be a multiple of 4 for aligned u32 Sobel output"
-    );
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if width == 0 || height == 0 || y_range.is_empty() {
+    if (width & 3) != 0 || width == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
         return;
     }
-    let words = width / 4;
-    assert!(
-        src_stride >= width && dst_stride_u32 >= words,
-        "strides ({src_stride}, {dst_stride_u32}) too small for width {width}"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (height - 1) * src_stride + width
-            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
-        "buffer lengths too small for {width}x{height} y_range {:?}",
-        y_range
-    );
+    let words = width >> 2;
+    if src_stride < width || dst_stride_u32 < words {
+        return;
+    }
 
-    let y_start = y_range.start;
     let last_y = height - 1;
+    let mut dst_off = 0usize;
 
     for y in y_range {
         let y0 = y.saturating_sub(1);
-        let y2 = (y + 1).min(last_y);
-        let r0 = &src[y0 * src_stride..y0 * src_stride + width];
-        let r1 = &src[y * src_stride..y * src_stride + width];
-        let r2 = &src[y2 * src_stride..y2 * src_stride + width];
-        let out =
-            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+        let y2 = if y + 1 < last_y { y + 1 } else { last_y };
+        let off0 = y0.saturating_mul(src_stride);
+        let off1 = y.saturating_mul(src_stride);
+        let off2 = y2.saturating_mul(src_stride);
 
-        let mut c_prev = sobel_col_sd_i32(r0[0], r1[0], r2[0]);
-        let mut c0 = c_prev;
+        if let (Some(r0), Some(r1), Some(r2), Some(out)) = (
+            src.get(off0..off0 + width),
+            src.get(off1..off1 + width),
+            src.get(off2..off2 + width),
+            dst_band.get_mut(dst_off..dst_off + words),
+        ) {
+            let (r0c, _) = r0.as_chunks::<4>();
+            let (r1c, _) = r1.as_chunks::<4>();
+            let (r2c, _) = r2.as_chunks::<4>();
+            if let (
+                Some((out_last, out_body)),
+                Some((r0_last, r0_body)),
+                Some((r1_last, r1_body)),
+                Some((r2_last, r2_body)),
+                Some(r0_next),
+                Some(r1_next),
+                Some(r2_next),
+            ) = (
+                out.split_last_mut(),
+                r0c.split_last(),
+                r1c.split_last(),
+                r2c.split_last(),
+                r0c.get(1..),
+                r1c.get(1..),
+                r2c.get(1..),
+            ) {
+                let first0 = r0c.first().map_or(0, |a| a[0]);
+                let first1 = r1c.first().map_or(0, |a| a[0]);
+                let first2 = r2c.first().map_or(0, |a| a[0]);
+                let mut c_prev = sobel_col_sd_i32(first0, first1, first2);
+                let mut c0 = c_prev;
 
-        for (wx, dst_word) in out.iter_mut().enumerate() {
-            let x = wx * 4;
-            let c1 = sobel_col_sd_i32(r0[x + 1], r1[x + 1], r2[x + 1]);
-            let c2 = sobel_col_sd_i32(r0[x + 2], r1[x + 2], r2[x + 2]);
-            let c3 = sobel_col_sd_i32(r0[x + 3], r1[x + 3], r2[x + 3]);
-            let c4 = if x + 4 < width {
-                sobel_col_sd_i32(r0[x + 4], r1[x + 4], r2[x + 4])
-            } else {
-                c3
-            };
+                for ((((((dst_word, q0), q0n), q1), q1n), q2), q2n) in out_body
+                    .iter_mut()
+                    .zip(r0_body)
+                    .zip(r0_next)
+                    .zip(r1_body)
+                    .zip(r1_next)
+                    .zip(r2_body)
+                    .zip(r2_next)
+                {
+                    let c1 = sobel_col_sd_i32(q0[1], q1[1], q2[1]);
+                    let c2 = sobel_col_sd_i32(q0[2], q1[2], q2[2]);
+                    let c3 = sobel_col_sd_i32(q0[3], q1[3], q2[3]);
+                    let c4 = sobel_col_sd_i32(q0n[0], q1n[0], q2n[0]);
 
-            let m0 = sobel_l1_u8(c_prev.0, c1.0, c_prev.1, c0.1, c1.1);
-            let m1 = sobel_l1_u8(c0.0, c2.0, c0.1, c1.1, c2.1);
-            let m2 = sobel_l1_u8(c1.0, c3.0, c1.1, c2.1, c3.1);
-            let m3 = sobel_l1_u8(c2.0, c4.0, c2.1, c3.1, c4.1);
-            *dst_word = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+                    let m0 = sobel_l1_u8(c_prev.0, c1.0, c_prev.1, c0.1, c1.1);
+                    let m1 = sobel_l1_u8(c0.0, c2.0, c0.1, c1.1, c2.1);
+                    let m2 = sobel_l1_u8(c1.0, c3.0, c1.1, c2.1, c3.1);
+                    let m3 = sobel_l1_u8(c2.0, c4.0, c2.1, c3.1, c4.1);
+                    *dst_word = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
 
-            c_prev = c3;
-            c0 = c4;
+                    c_prev = c3;
+                    c0 = c4;
+                }
+
+                let c1 = sobel_col_sd_i32(r0_last[1], r1_last[1], r2_last[1]);
+                let c2 = sobel_col_sd_i32(r0_last[2], r1_last[2], r2_last[2]);
+                let c3 = sobel_col_sd_i32(r0_last[3], r1_last[3], r2_last[3]);
+                let m0 = sobel_l1_u8(c_prev.0, c1.0, c_prev.1, c0.1, c1.1);
+                let m1 = sobel_l1_u8(c0.0, c2.0, c0.1, c1.1, c2.1);
+                let m2 = sobel_l1_u8(c1.0, c3.0, c1.1, c2.1, c3.1);
+                let m3 = sobel_l1_u8(c2.0, c3.0, c2.1, c3.1, c3.1);
+                *out_last = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+            }
         }
+        dst_off = dst_off.saturating_add(dst_stride_u32);
     }
 }
 
@@ -21196,90 +21523,97 @@ pub fn r8_frame_diff_thresh_band(
     thresh: u8,
     y_range: Range<usize>,
 ) -> MotionBandStats {
-    assert!(
-        (width & 3) == 0,
-        "width {width} must be a multiple of 4 for aligned u32 SWAR frame diff"
-    );
-    if width == 0 || y_range.is_empty() {
+    if (width & 3) != 0 || width == 0 || y_range.is_empty() {
         return MotionBandStats::EMPTY;
     }
-    let words = width / 4;
-    assert!(
-        a_stride_u32 >= words && b_stride_u32 >= words && dst_stride_u32 >= words,
-        "u32 strides ({a_stride_u32}, {b_stride_u32}, {dst_stride_u32}) smaller than width/4 ({words})"
-    );
+    let words = width >> 2;
+    if a_stride_u32 < words || b_stride_u32 < words || dst_stride_u32 < words {
+        return MotionBandStats::EMPTY;
+    }
     let rows = y_range.end - y_range.start;
-    assert!(
-        a.len() >= (y_range.end - 1) * a_stride_u32 + words
-            && b.len() >= (y_range.end - 1) * b_stride_u32 + words
-            && dst_band.len() >= (rows - 1) * dst_stride_u32 + words,
-        "buffer lengths too small for y_range {:?}",
-        y_range
-    );
-
     let y_start = y_range.start;
+    let y_end_m1 = y_range.end - 1;
+    let clamp_u16 = |v: usize| -> u16 {
+        if v > u16::MAX as usize {
+            u16::MAX
+        } else {
+            v as u16
+        }
+    };
+
     if thresh == 0 {
-        for y in y_range.clone() {
-            let out = &mut dst_band
-                [(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
-            out.fill(u32::MAX);
+        let mut dst_off = 0usize;
+        for _ in y_range {
+            if let Some(out) = dst_band.get_mut(dst_off..dst_off + words) {
+                for d in out.iter_mut() {
+                    *d = u32::MAX;
+                }
+            }
+            dst_off = dst_off.saturating_add(dst_stride_u32);
         }
         return MotionBandStats {
             changed_pixels: (width as u32).saturating_mul(rows as u32),
             x0: 0,
-            y0: y_start.min(u16::MAX as usize) as u16,
-            x1: (width - 1).min(u16::MAX as usize) as u16,
-            y1: (y_range.end - 1).min(u16::MAX as usize) as u16,
+            y0: clamp_u16(y_start),
+            x1: clamp_u16(width - 1),
+            y1: clamp_u16(y_end_m1),
         };
     }
 
     let bias = (512u32 - (thresh as u32)) * 0x0001_0001;
     let mut changed = 0u32;
-    let mut min_x = usize::MAX;
-    let mut max_x = 0usize;
-    let mut min_y = usize::MAX;
-    let mut max_y = 0usize;
+    let mut lo_x = usize::MAX;
+    let mut hi_x = 0usize;
+    let mut lo_y = usize::MAX;
+    let mut hi_y = 0usize;
+    let mut a_off = y_start.saturating_mul(a_stride_u32);
+    let mut b_off = y_start.saturating_mul(b_stride_u32);
+    let mut dst_off = 0usize;
 
     for y in y_range {
-        let arow = &a[y * a_stride_u32..y * a_stride_u32 + words];
-        let brow = &b[y * b_stride_u32..y * b_stride_u32 + words];
-        let out =
-            &mut dst_band[(y - y_start) * dst_stride_u32..(y - y_start) * dst_stride_u32 + words];
+        if let (Some(arow), Some(brow), Some(out)) = (
+            a.get(a_off..a_off + words),
+            b.get(b_off..b_off + words),
+            dst_band.get_mut(dst_off..dst_off + words),
+        ) {
+            let mut row_first_wx = usize::MAX;
+            let mut row_first_mask = 0u32;
+            let mut row_last_wx = 0usize;
+            let mut row_last_mask = 0u32;
 
-        let mut row_first_wx = usize::MAX;
-        let mut row_first_mask = 0u32;
-        let mut row_last_wx = 0usize;
-        let mut row_last_mask = 0u32;
-
-        for (wx, ((d, &aw), &bw)) in out.iter_mut().zip(arow).zip(brow).enumerate() {
-            let mask = swar_abs_diff_ge_u32(aw, bw, bias);
-            *d = mask;
-            if mask != 0 {
-                // Exact 1..=4 count of 0xFF bytes without __popcountsi2.
-                changed += ((mask & 0x0101_0101).wrapping_mul(0x0101_0101)) >> 24;
-                if row_first_wx == usize::MAX {
-                    row_first_wx = wx;
-                    row_first_mask = mask;
+            for (wx, ((d, &aw), &bw)) in out.iter_mut().zip(arow).zip(brow).enumerate() {
+                let mask = swar_abs_diff_ge_u32(aw, bw, bias);
+                *d = mask;
+                if mask != 0 {
+                    // Exact 1..=4 count of 0xFF bytes without __popcountsi2.
+                    changed += ((mask & 0x0101_0101).wrapping_mul(0x0101_0101)) >> 24;
+                    if row_first_wx == usize::MAX {
+                        row_first_wx = wx;
+                        row_first_mask = mask;
+                    }
+                    row_last_wx = wx;
+                    row_last_mask = mask;
                 }
-                row_last_wx = wx;
-                row_last_mask = mask;
             }
-        }
 
-        if row_first_wx != usize::MAX {
-            let rx0 = row_first_wx * 4 + first_set_byte_u32(row_first_mask);
-            let rx1 = row_last_wx * 4 + last_set_byte_u32(row_last_mask);
-            if rx0 < min_x {
-                min_x = rx0;
+            if row_first_wx != usize::MAX {
+                let rx0 = row_first_wx * 4 + first_set_byte_u32(row_first_mask);
+                let rx1 = row_last_wx * 4 + last_set_byte_u32(row_last_mask);
+                if rx0 < lo_x {
+                    lo_x = rx0;
+                }
+                if rx1 > hi_x {
+                    hi_x = rx1;
+                }
+                if lo_y == usize::MAX {
+                    lo_y = y;
+                }
+                hi_y = y;
             }
-            if rx1 > max_x {
-                max_x = rx1;
-            }
-            if min_y == usize::MAX {
-                min_y = y;
-            }
-            max_y = y;
         }
+        a_off = a_off.saturating_add(a_stride_u32);
+        b_off = b_off.saturating_add(b_stride_u32);
+        dst_off = dst_off.saturating_add(dst_stride_u32);
     }
 
     if changed == 0 {
@@ -21287,10 +21621,10 @@ pub fn r8_frame_diff_thresh_band(
     } else {
         MotionBandStats {
             changed_pixels: changed,
-            x0: min_x.min(u16::MAX as usize) as u16,
-            y0: min_y.min(u16::MAX as usize) as u16,
-            x1: max_x.min(u16::MAX as usize) as u16,
-            y1: max_y.min(u16::MAX as usize) as u16,
+            x0: clamp_u16(lo_x),
+            y0: clamp_u16(lo_y),
+            x1: clamp_u16(hi_x),
+            y1: clamp_u16(hi_y),
         }
     }
 }
@@ -41562,6 +41896,163 @@ mod tests {
             rgb565_scale2x_aligned_band(&src, src_s, b2, dst_s, sw, 12..sh);
         }
         assert_eq!(split, full);
+    }
+
+    #[test]
+    fn r8_downsample_to_rgb565_u32_band_matches_oracle_and_splits() {
+        let cases: &[(usize, usize, usize, usize)] = &[
+            (1280, 16, 320, 4), // 4x exact SWAR (720p -> 320x180 ratio)
+            (1280, 16, 240, 4), // 16:3 exact SWAR (720p -> 240x180 ratio)
+            (1280, 16, 200, 4), // 32:5 arbitrary branchless Bresenham
+            (1280, 16, 160, 4), // 8x exact SWAR (720p -> 160x120 ratio)
+            (64, 16, 32, 8),    // 2x exact SWAR
+            (32, 8, 32, 8),     // 1x exact SWAR
+            (16, 4, 8, 10),     // vertical upscale row-repeat
+            (24, 5, 18, 11),    // arbitrary horiz + vertical row-repeat
+        ];
+
+        for &(sw, sh, dw, dh) in cases {
+            let src_stride_u32 = sw / 4 + 3;
+            let dst_stride_u32 = dw / 2 + 5;
+
+            let mut src_u32 = vec![0xA55A_5AA5u32; src_stride_u32 * sh];
+            let mut src_px = vec![0u8; sw * sh];
+            for y in 0..sh {
+                for wx in 0..sw / 4 {
+                    let b0 = ((wx * 4) * 19 + y * 37 + 11) as u8;
+                    let b1 = ((wx * 4 + 1) * 19 + y * 37 + 11) as u8;
+                    let b2 = ((wx * 4 + 2) * 19 + y * 37 + 11) as u8;
+                    let b3 = ((wx * 4 + 3) * 19 + y * 37 + 11) as u8;
+                    src_u32[y * src_stride_u32 + wx] = u32::from_le_bytes([b0, b1, b2, b3]);
+                    src_px[y * sw + wx * 4..y * sw + wx * 4 + 4].copy_from_slice(&[b0, b1, b2, b3]);
+                }
+            }
+
+            for is_be in [false, true] {
+                let sentinel = 0x5EED_CAFEu32;
+                let mut dst_u32 = vec![sentinel; dst_stride_u32 * dh];
+                let mut oracle_u32 = vec![sentinel; dst_stride_u32 * dh];
+
+                if is_be {
+                    r8_downsample_to_rgb565_be_u32_band(
+                        &src_u32,
+                        src_stride_u32,
+                        sw,
+                        sh,
+                        &mut dst_u32,
+                        dst_stride_u32,
+                        dw,
+                        dh,
+                        0..dh,
+                    );
+                } else {
+                    r8_downsample_to_rgb565_le_u32_band(
+                        &src_u32,
+                        src_stride_u32,
+                        sw,
+                        sh,
+                        &mut dst_u32,
+                        dst_stride_u32,
+                        dw,
+                        dh,
+                        0..dh,
+                    );
+                }
+
+                // Exact integer nearest-neighbor oracle (sx = dx * sw / dw, sy = dy * sh / dh) + padding preserved.
+                for dy in 0..dh {
+                    let sy = (dy * sh) / dh;
+                    for wx in 0..dw / 2 {
+                        let sx0 = ((wx * 2) * sw) / dw;
+                        let sx1 = ((wx * 2 + 1) * sw) / dw;
+                        let g0 = src_px[sy * sw + sx0];
+                        let g1 = src_px[sy * sw + sx1];
+                        let p0 = (((g0 as u16) & 0xF8) << 8)
+                            | (((g0 as u16) & 0xFC) << 3)
+                            | ((g0 as u16) >> 3);
+                        let p1 = (((g1 as u16) & 0xF8) << 8)
+                            | (((g1 as u16) & 0xFC) << 3)
+                            | ((g1 as u16) >> 3);
+                        let [a0, a1] = if is_be {
+                            p0.to_be_bytes()
+                        } else {
+                            p0.to_le_bytes()
+                        };
+                        let [b0, b1] = if is_be {
+                            p1.to_be_bytes()
+                        } else {
+                            p1.to_le_bytes()
+                        };
+                        oracle_u32[dy * dst_stride_u32 + wx] = u32::from_le_bytes([a0, a1, b0, b1]);
+                    }
+                }
+                assert_eq!(
+                    dst_u32, oracle_u32,
+                    "oracle mismatch be={is_be} case=({sw}x{sh}->{dw}x{dh})"
+                );
+
+                // Exact 3-way N-core band split parity.
+                let s0 = dh / 3;
+                let s1 = (dh * 2) / 3;
+                let mut split_u32 = vec![sentinel; dst_stride_u32 * dh];
+                {
+                    let (b0, rest) = split_u32.split_at_mut(s0 * dst_stride_u32);
+                    let (b1, b2) = rest.split_at_mut((s1 - s0) * dst_stride_u32);
+                    let f = if is_be {
+                        r8_downsample_to_rgb565_be_u32_band
+                    } else {
+                        r8_downsample_to_rgb565_le_u32_band
+                    };
+                    f(
+                        &src_u32,
+                        src_stride_u32,
+                        sw,
+                        sh,
+                        b0,
+                        dst_stride_u32,
+                        dw,
+                        dh,
+                        0..s0,
+                    );
+                    f(
+                        &src_u32,
+                        src_stride_u32,
+                        sw,
+                        sh,
+                        b1,
+                        dst_stride_u32,
+                        dw,
+                        dh,
+                        s0..s1,
+                    );
+                    f(
+                        &src_u32,
+                        src_stride_u32,
+                        sw,
+                        sh,
+                        b2,
+                        dst_stride_u32,
+                        dw,
+                        dh,
+                        s1..dh,
+                    );
+                }
+                assert_eq!(
+                    split_u32, dst_u32,
+                    "split parity failed be={is_be} case=({sw}x{sh}->{dw}x{dh})"
+                );
+            }
+        }
+
+        // Guardrails: unaligned dims, zero dims, out-of-range band, undersized strides -> no panic.
+        let src = [0u32; 4];
+        let mut dst = [0x1234_5678u32; 4];
+        r8_downsample_to_rgb565_le_u32_band(&src, 1, 6, 4, &mut dst, 2, 4, 2, 0..2);
+        r8_downsample_to_rgb565_be_u32_band(&src, 1, 4, 4, &mut dst, 2, 3, 2, 0..2);
+        r8_downsample_to_rgb565_le_u32_band(&src, 0, 4, 4, &mut dst, 2, 4, 2, 0..2);
+        r8_downsample_to_rgb565_be_u32_band(&src, 1, 4, 4, &mut dst, 2, 4, 2, 0..3);
+        r8_downsample_to_rgb565_le_u32_band(&src, 1, 4, 4, &mut dst, 2, 4, 2, 2..2);
+        assert_eq!(dst, [0x1234_5678u32; 4]);
     }
 
     #[test]
