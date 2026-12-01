@@ -396,6 +396,9 @@ pub struct Slot {
     /// The sensor's modes, read each time a native camera opens (empty before, and for the other
     /// backends).
     pub(crate) modes: Mutex<Vec<crate::mode::ModeLine>>,
+    /// A V4L2 node's formats and sizes, probed each time the camera opens (empty before, and for
+    /// the other backends).
+    pub(crate) sizes: Mutex<Vec<crate::mode::SizeLine>>,
     /// A run-time mode switch or output change is in progress: set by the control socket as it
     /// asks, cleared by the worker or the ISP thread as it answers. A second is refused while it
     /// is set.
@@ -526,6 +529,7 @@ impl Slot {
             aaa: crate::aaa::Link::default(),
             isp_short_spare: Mutex::new(String::with_capacity(crate::isp::SHORT_TEXT_ROOM)),
             modes: Mutex::new(Vec::new()),
+            sizes: Mutex::new(Vec::new()),
             switching: AtomicBool::new(false),
             isp_outputs: Mutex::new(None),
         }
@@ -774,6 +778,15 @@ impl Slot {
 
     pub(crate) fn modes(&self) -> Vec<crate::mode::ModeLine> {
         lock(&self.modes).clone()
+    }
+
+    /// A V4L2 node's sizes, as its probe listed them when the camera last opened.
+    pub(crate) fn set_sizes(&self, sizes: Vec<crate::mode::SizeLine>) {
+        *lock(&self.sizes) = sizes;
+    }
+
+    pub(crate) fn sizes(&self) -> Vec<crate::mode::SizeLine> {
+        lock(&self.sizes).clone()
     }
 
     /// The mode choice a native camera started with.

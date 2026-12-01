@@ -25,7 +25,7 @@ pub use controls::{StandardControl, StandardRange};
 pub use error::Error;
 pub use probe::{
     Device, DeviceMenuItem, Format, Intervals, Listing, Node, Opener, Prober, Queue, RawControl,
-    Size, SizeRange, Sizes, System, probe, probe_card, probe_input, probe_node,
+    Size, SizeRange, Sizes, System, probe, probe_card, probe_input, probe_node, rate_range_milli,
 };
 pub use stream::{Delivery, NodeControls, State, Status, Stream, StreamConfig};
 /// A driver control's type, as [`RawControl::control_type`] gives it.

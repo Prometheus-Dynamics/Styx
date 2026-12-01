@@ -559,7 +559,7 @@ pub(crate) fn intervals_of(
 
 /// The frame rates the intervals allow, in millihertz: the longest interval's rate up to the
 /// shortest's. `None` when the driver did not say.
-pub(crate) fn rate_range_milli(intervals: &Intervals) -> Option<(u32, u32)> {
+pub fn rate_range_milli(intervals: &Intervals) -> Option<(u32, u32)> {
     let milli = |i: &Interval| {
         u32::try_from(u64::from(i.denominator.get()) * 1000 / u64::from(i.numerator.get())).ok()
     };

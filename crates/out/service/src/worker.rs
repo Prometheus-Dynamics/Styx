@@ -646,6 +646,11 @@ fn open<R>(
             Ok(run(&mut capture, None))
         }
         Backend::V4l2 => {
+            // The node's formats and sizes for `modes`, probed before the stream opens it. A probe
+            // that fails leaves the last list; the stream's own open says what is wrong.
+            if let Ok(Some(device)) = styx_v4l2::probe_node(std::path::Path::new(&selection.key)) {
+                slot.set_sizes(crate::mode::SizeLine::of(&device));
+            }
             let code = format_of(selection, settings)?;
             let (width, height) = size_of(selection, settings)?;
             let mut config = StreamConfig::new(code, width, height);

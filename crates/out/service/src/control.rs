@@ -14,7 +14,7 @@
 //! | `frame <id>` | `frame id=.. timestamp_ns=.. exposure_us=.. gain_milli=..` for the last frame, then `ok` (`err` before any frame) |
 //! | `set <id> <control> <value> <frame>` | `ok` once the backend took the update. `<value>` is a number, `auto`, `on` or `off`. The update applies from `<frame>`. With `aaa`, `<control>` may also be one of the 3A loop's (`ae`, `ev`, `ae_exposure_max_us`, `ae_gain_max`, `awb`, `red_gain`, `blue_gain`, `colour_temperature`, `flicker`: from the next frame the loop processes); `exposure` and `gain` with a number are manual from `<frame>`, and `auto` gives them back to the loop |
 //! | `start <id>` / `stop <id>` | `ok`. Starts or stops the camera by hand |
-//! | `modes <id>` | one `mode <i> <W>x<H> max_fps=.. bits=.. format=..[ current]` line per sensor mode (`max_fps` is its shortest frame's rate), then `ok`. A native camera lists them once it has opened; a recording and the other backends answer `err` |
+//! | `modes <id>` | one `mode <i> <W>x<H> max_fps=.. bits=.. format=..[ current]` line per sensor mode (`max_fps` is its shortest frame's rate), then `ok`. A native camera lists them once it has opened. A V4L2 camera lists its node's formats and sizes once it has opened: a `mode` line per listed size (`max_fps` is the shortest interval's rate) and a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..[ current]` line per stepwise or continuous range (`max_fps` at its smallest size); `-` is a value the driver or the format does not give (no interval, a compressed format's bits). A recording and libcamera answer `err` |
 //! | `mode <id> <W>x<H>[@fps] [format]` | a run-time mode switch (see `mode`): `switched mode=.. size=.. fps=.. format=.. generation=.. aaa=<seeded\|cold\|off>` once the new mode's first frame is published, then `ok`; on a camera not streaming, `pending size=.. fps=.. format=..` then `ok` (its next start takes it). Refused (`err`, nothing changes) for a size, format or rate no listed mode has, for a recording, and while a switch is in progress (`is switching`); a mode that does not start answers `err mode .. did not start: <why>; back on <mode before>` and the camera streams on in the mode before |
 //! | `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off]` | a run-time change of the processed outputs (see `isp`): keys left out stay as they are. `isp-changed output0=.. output1=.. generation=<g0>[,<g1>] aaa=<kept\|off>` once the new outputs run, then `ok`; `unchanged ..` then `ok` when nothing differs; on a camera whose processed stream is not running, `pending output0=.. output1=..` then `ok` (its next start takes them). Only the processed sockets end (`Reconfigured`); the raw socket and 3A carry on. Refused (`err`, nothing changes) on a camera with no processed stream, for a second output larger than the first, for outputs the ISP in force cannot make (`err isp: <why>; nothing changed (<outputs in force>)`), and while a switch is in progress (`is switching`). Outputs that pass the check but do not start answer `err isp .. did not start: <why>; back on <outputs before>`. The change lasts until the service restarts; the config file is not rewritten |
 //!
@@ -394,12 +394,28 @@ fn ask_worker(
     }
 }
 
-/// `modes <id>`: the sensor's modes, the one in force marked `current`.
+/// `modes <id>`: the sensor's modes (or a V4L2 node's sizes), the one in force marked `current`.
 fn modes(slot: &Slot) -> Vec<String> {
     if slot.settings.replay.is_some() {
         return vec![recording(slot)];
     }
     let listed = slot.modes();
+    let sizes = slot.sizes();
+    if listed.is_empty() && !sizes.is_empty() {
+        // A V4L2 node: its sizes, with the one it runs marked (the config's, or the mode asked at
+        // run time).
+        let asked = slot.mode_asked();
+        let format = asked
+            .and_then(|a| a.format)
+            .or_else(|| slot.settings.format.as_deref()?.parse().ok());
+        let size = asked
+            .map(|a| (a.width, a.height))
+            .or(slot.settings.width.zip(slot.settings.height));
+        let running = format.zip(size).map(|(f, (w, h))| (f, w, h));
+        let mut out: Vec<String> = sizes.iter().map(|s| s.line(running)).collect();
+        out.push("ok".to_string());
+        return out;
+    }
     if listed.is_empty() {
         let status = slot.snapshot();
         return vec![match status.owner {
@@ -434,6 +450,12 @@ fn recording(slot: &Slot) -> String {
 fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
     if slot.settings.replay.is_some() {
         return vec![recording(slot)];
+    }
+    if slot.snapshot().owner == Some(styx_select::Backend::V4l2) {
+        return vec![format!(
+            "err camera {} (v4l2) does not switch at run time yet; `modes` lists its sizes",
+            clip(&slot.id)
+        )];
     }
     let ask = match crate::mode::ModeAsk::parse(size, format) {
         Ok(ask) => ask,
@@ -1064,8 +1086,10 @@ pub struct ModeEntry {
     pub index: u16,
     pub width: u32,
     pub height: u32,
-    /// The rate of the mode's shortest frame, in milli-fps.
+    /// The rate of the mode's shortest frame, in milli-fps; 0 when not known (`-`: a V4L2 size
+    /// whose driver gives no interval).
     pub max_fps_milli: u32,
+    /// The bit depth; 0 when not known (`-`: a compressed V4L2 format).
     pub bits: u8,
     /// The frame format (`None` when the service writes `none`).
     pub format: Option<String>,
@@ -1092,6 +1116,61 @@ pub fn parse_mode_line(line: &str) -> Option<ModeEntry> {
     };
     for word in words {
         match word.split_once('=') {
+            // `-`: not known (a V4L2 node that gives no interval, a compressed format).
+            Some(("max_fps", "-")) | Some(("bits", "-")) => {}
+            Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
+            Some(("bits", v)) => entry.bits = v.parse().ok()?,
+            Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
+            None if word == "current" => entry.current = true,
+            _ => {}
+        }
+    }
+    Some(entry)
+}
+
+/// A `range` line of `modes`: a V4L2 node's stepwise or continuous sizes in one format (a
+/// continuous range has a step of 1). A size inside it on its step grid is the node's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeEntry {
+    pub index: u16,
+    pub min: (u32, u32),
+    pub max: (u32, u32),
+    pub step: (u32, u32),
+    /// The rate of the shortest interval at the smallest size, in milli-fps; 0 when not known.
+    pub max_fps_milli: u32,
+    /// Significant bits per sample; 0 when not known.
+    pub bits: u8,
+    pub format: Option<String>,
+    /// The size in force is in this range.
+    pub current: bool,
+}
+
+/// Reads a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..[
+/// current]` line; `None` for another.
+pub fn parse_range_line(line: &str) -> Option<RangeEntry> {
+    let mut words = line.split_ascii_whitespace();
+    if words.next()? != "range" {
+        return None;
+    }
+    let index = words.next()?.parse().ok()?;
+    let size = |w: &str| -> Option<(u32, u32)> {
+        let (a, b) = w.split_once('x')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    };
+    let mut entry = RangeEntry {
+        index,
+        min: size(words.next()?)?,
+        max: size(words.next()?)?,
+        step: (1, 1),
+        max_fps_milli: 0,
+        bits: 0,
+        format: None,
+        current: false,
+    };
+    for word in words {
+        match word.split_once('=') {
+            Some(("step", v)) => entry.step = size(v)?,
+            Some(("max_fps", "-")) | Some(("bits", "-")) => {}
             Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
             Some(("bits", v)) => entry.bits = v.parse().ok()?,
             Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
@@ -2048,6 +2127,71 @@ mod tests {
             change_isp(&slot, &["second=GREY:80x10"]),
             ["pending output0=RGB3:160x20 output1=GREY:80x10", "ok"]
         );
+    }
+
+    /// `parse_mode_line` as it was before V4L2 sizes were listed: what a client built then reads.
+    fn old_parse_mode_line(line: &str) -> Option<ModeEntry> {
+        let mut words = line.split_ascii_whitespace();
+        if words.next()? != "mode" {
+            return None;
+        }
+        let index = words.next()?.parse().ok()?;
+        let (w, h) = words.next()?.split_once('x')?;
+        let mut entry = ModeEntry {
+            index,
+            width: w.parse().ok()?,
+            height: h.parse().ok()?,
+            max_fps_milli: 0,
+            bits: 0,
+            format: None,
+            current: false,
+        };
+        for word in words {
+            match word.split_once('=') {
+                Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
+                Some(("bits", v)) => entry.bits = v.parse().ok()?,
+                Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
+                None if word == "current" => entry.current = true,
+                _ => {}
+            }
+        }
+        Some(entry)
+    }
+
+    #[test]
+    fn a_v4l2_modes_answer_reads_in_full_and_an_old_client_skips_what_it_does_not_know() {
+        let answer = [
+            "mode 0 640x480 max_fps=30.000 bits=8 format=YUYV current",
+            "mode 1 1280x720 max_fps=- bits=8 format=YUYV",
+            "range 2 16x16 1920x1080 step=16x8 max_fps=60.000 bits=- format=MJPG",
+            "ok",
+        ];
+        let modes: Vec<ModeEntry> = answer.iter().filter_map(|l| parse_mode_line(l)).collect();
+        assert_eq!(modes.len(), 2);
+        assert_eq!((modes[0].max_fps_milli, modes[0].bits), (30_000, 8));
+        assert!(modes[0].current);
+        assert_eq!(modes[1].max_fps_milli, 0, "`-` reads as not known");
+        let ranges: Vec<RangeEntry> = answer.iter().filter_map(|l| parse_range_line(l)).collect();
+        assert_eq!(
+            ranges,
+            [RangeEntry {
+                index: 2,
+                min: (16, 16),
+                max: (1920, 1080),
+                step: (16, 8),
+                max_fps_milli: 60_000,
+                bits: 0,
+                format: Some("MJPG".to_string()),
+                current: false,
+            }]
+        );
+        // A client built before: the `range` line and the line with a `-` are passed over, the
+        // rest read as before, and the answer as a whole is still read.
+        let old: Vec<ModeEntry> = answer
+            .iter()
+            .filter_map(|l| old_parse_mode_line(l))
+            .collect();
+        assert_eq!(old, modes[..1]);
     }
 
     #[test]

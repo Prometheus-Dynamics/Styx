@@ -171,6 +171,107 @@ impl ModeLine {
     }
 }
 
+/// One of a V4L2 node's frame sizes, or a range of them, as `modes` lists it: a `mode` line for a
+/// size the driver lists (`VIDIOC_ENUM_FRAMESIZES` discrete), a `range` line for a stepwise or
+/// continuous range (not expanded into each step; continuous is a step of 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeLine {
+    pub index: u16,
+    pub format: FourCc,
+    /// The size, or a range's smallest.
+    pub min: (u32, u32),
+    /// A range's largest (`min` for a listed size).
+    pub max: (u32, u32),
+    /// A range's step; `None` for a listed size.
+    pub step: Option<(u32, u32)>,
+    /// The rate of the shortest interval the driver gives (at a range's smallest size), in
+    /// milli-fps; `None` when it gives none.
+    pub max_fps_milli: Option<u32>,
+    /// Significant bits per sample, as Styx knows the format; `None` for a compressed format or
+    /// one Styx has no table entry for.
+    pub bits: Option<u8>,
+}
+
+impl SizeLine {
+    /// The lines of a probed node: every format, in the driver's order, and each of its sizes.
+    pub(crate) fn of(device: &styx_v4l2::Device) -> Vec<Self> {
+        let mut out = Vec::new();
+        for format in &device.formats {
+            let bits = format.code.info().map(|i| i.sample_bits).filter(|&b| b > 0);
+            let fastest = |i: &styx_v4l2::Intervals| styx_v4l2::rate_range_milli(i).map(|r| r.1);
+            let mut push = |min, max, step, max_fps_milli| {
+                let index = u16::try_from(out.len()).unwrap_or(u16::MAX);
+                out.push(Self {
+                    index,
+                    format: format.code,
+                    min,
+                    max,
+                    step,
+                    max_fps_milli,
+                    bits,
+                });
+            };
+            match &format.sizes {
+                styx_v4l2::Sizes::Discrete(sizes) => {
+                    for size in sizes {
+                        let at = (size.width, size.height);
+                        push(at, at, None, fastest(&size.intervals));
+                    }
+                }
+                styx_v4l2::Sizes::Stepwise(range) => push(
+                    range.min,
+                    range.max,
+                    Some((range.step.0.max(1), range.step.1.max(1))),
+                    fastest(&range.intervals_at_min),
+                ),
+                styx_v4l2::Sizes::Continuous(range) => push(
+                    range.min,
+                    range.max,
+                    Some((1, 1)),
+                    fastest(&range.intervals_at_min),
+                ),
+            }
+        }
+        out
+    }
+
+    /// Whether this line has `format` at `width`x`height`: the listed size, or a size inside the
+    /// range on its step grid.
+    pub(crate) fn holds(&self, format: FourCc, width: u32, height: u32) -> bool {
+        if format != self.format {
+            return false;
+        }
+        let on = |v: u32, min: u32, max: u32, step: u32| {
+            (min..=max).contains(&v) && (v - min).is_multiple_of(step.max(1))
+        };
+        match self.step {
+            None => (width, height) == self.min,
+            Some((sw, sh)) => {
+                on(width, self.min.0, self.max.0, sw) && on(height, self.min.1, self.max.1, sh)
+            }
+        }
+    }
+
+    /// The line `modes` answers with; `current` when the camera runs `format` at that size.
+    pub(crate) fn line(&self, running: Option<(FourCc, u32, u32)>) -> String {
+        let fps = self.max_fps_milli.map_or_else(|| "-".to_string(), fps_text);
+        let bits = self.bits.map_or_else(|| "-".to_string(), |b| b.to_string());
+        let current = running.is_some_and(|(f, w, h)| self.holds(f, w, h));
+        let tail = format!(
+            "max_fps={fps} bits={bits} format={}{}",
+            self.format,
+            if current { " current" } else { "" }
+        );
+        match self.step {
+            None => format!("mode {} {}x{} {tail}", self.index, self.min.0, self.min.1),
+            Some((sw, sh)) => format!(
+                "range {} {}x{} {}x{} step={sw}x{sh} {tail}",
+                self.index, self.min.0, self.min.1, self.max.0, self.max.1
+            ),
+        }
+    }
+}
+
 /// Whether `ask` names one of `modes`: the size exactly, the format if asked, and a rate one of
 /// the modes that match reaches ([`ModeLine::reaches`]). The refusal lists the modes.
 pub(crate) fn check(modes: &[ModeLine], ask: &ModeAsk) -> Result<(), String> {
@@ -252,6 +353,81 @@ pub struct Switch {
 mod tests {
     use super::*;
     use lemnos_contract_camera_sensor::fps_milli_of;
+
+    fn node(formats: Vec<styx_v4l2::Format>) -> styx_v4l2::Device {
+        styx_v4l2::Device {
+            path: "/dev/video9".into(),
+            card: "test".into(),
+            driver: "test".into(),
+            bus_info: String::new(),
+            queue: styx_v4l2::Queue::Single,
+            input: None,
+            formats,
+            controls: Vec::new(),
+            raw_controls: Vec::new(),
+            virtual_node: false,
+            errors: Vec::new(),
+        }
+    }
+
+    fn per(fps: u32) -> styx_format::Interval {
+        styx_format::Interval::new(1, fps).unwrap()
+    }
+
+    #[test]
+    fn a_v4l2_node_lists_each_size_and_each_range_as_one_line() {
+        let yuyv = styx_v4l2::Format {
+            code: FourCc::YUYV,
+            description: "YUYV 4:2:2".into(),
+            sizes: styx_v4l2::Sizes::Discrete(vec![
+                styx_v4l2::Size {
+                    width: 640,
+                    height: 480,
+                    intervals: styx_v4l2::Intervals::Discrete(vec![per(15), per(30)]),
+                },
+                styx_v4l2::Size {
+                    width: 1280,
+                    height: 720,
+                    intervals: styx_v4l2::Intervals::Unknown,
+                },
+            ]),
+        };
+        let mjpg = styx_v4l2::Format {
+            code: FourCc::new(*b"MJPG"),
+            description: "Motion-JPEG".into(),
+            sizes: styx_v4l2::Sizes::Stepwise(styx_v4l2::SizeRange {
+                min: (16, 16),
+                max: (1920, 1080),
+                step: (16, 8),
+                intervals_at_min: styx_v4l2::Intervals::Continuous {
+                    min: per(60),
+                    max: per(1),
+                },
+            }),
+        };
+        let lines = SizeLine::of(&node(vec![yuyv, mjpg]));
+        let running = Some((FourCc::YUYV, 640, 480));
+        let text: Vec<String> = lines.iter().map(|l| l.line(running)).collect();
+        assert_eq!(
+            text,
+            [
+                "mode 0 640x480 max_fps=30.000 bits=8 format=YUYV current",
+                "mode 1 1280x720 max_fps=- bits=8 format=YUYV",
+                "range 2 16x16 1920x1080 step=16x8 max_fps=60.000 bits=- format=MJPG",
+            ]
+        );
+        // The range holds a size on its grid only, in its own format.
+        let range = lines[2];
+        assert!(range.holds(FourCc::new(*b"MJPG"), 1280, 720));
+        assert!(!range.holds(FourCc::new(*b"MJPG"), 1281, 720));
+        assert!(!range.holds(FourCc::new(*b"MJPG"), 1280, 2000));
+        assert!(!range.holds(FourCc::YUYV, 1280, 720));
+        assert!(
+            range
+                .line(Some((FourCc::new(*b"MJPG"), 640, 360)))
+                .ends_with(" current")
+        );
+    }
 
     /// A mode at a 9.1 us line whose shortest frame is the whole-line frame nearest `fps`.
     fn line(index: u16, w: u32, h: u32, fps: u32, format: &str) -> ModeLine {

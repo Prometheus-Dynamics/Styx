@@ -37,10 +37,17 @@ use styx_controls::{Control, ControlValue};
 use styx_select::{ControlsInfo, DeviceInfo, Refusal, StandardInfo};
 use styx_service::control::{
     CameraLine, ControlLine, ControlsAnswer, DeviceLine, Listing, MAX_ID, MAX_LINE, SWITCH_ANSWER,
-    Shown, parse_controls_answer, parse_isp_answer, parse_list, parse_mode_line,
+    Shown, parse_controls_answer, parse_isp_answer, parse_list, parse_mode_line, parse_range_line,
     parse_switch_answer,
 };
-pub use styx_service::control::{IspAnswer, ModeEntry, SwitchAnswer};
+pub use styx_service::control::{IspAnswer, ModeEntry, RangeEntry, SwitchAnswer};
+
+/// A `modes` answer whole: the listed modes (or sizes) and a V4L2 node's size ranges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModeListing {
+    pub modes: Vec<ModeEntry>,
+    pub ranges: Vec<RangeEntry>,
+}
 
 /// The processed outputs asked of [`ControlClient::set_isp_outputs`]; a `None` field keeps the
 /// output in force.
@@ -405,6 +412,18 @@ impl ControlClient {
             .iter()
             .filter_map(|line| parse_mode_line(line))
             .collect())
+    }
+
+    /// The whole `modes` answer: the listed modes or sizes, and a V4L2 node's size ranges
+    /// (stepwise or continuous: a size on the range's step grid is the node's). [`Self::modes`]
+    /// leaves the ranges out.
+    pub fn mode_listing(&mut self, id: &str) -> Result<ModeListing, Error> {
+        word(id, "camera id")?;
+        let lines = self.ask(&format!("modes {id}"))?;
+        Ok(ModeListing {
+            modes: lines.iter().filter_map(|l| parse_mode_line(l)).collect(),
+            ranges: lines.iter().filter_map(|l| parse_range_line(l)).collect(),
+        })
     }
 
     /// Switches the camera's sensor mode at run time (`mode <id> <W>x<H>[@fps] [format]`).

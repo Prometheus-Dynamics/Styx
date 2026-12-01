@@ -94,5 +94,10 @@ name = "mode"
 path = "tests/mode.rs"
 
 [[test]]
+# Its own process, in nextest's `vivid` group: it serves vivid's capture node.
+name = "v4l2_modes"
+path = "tests/v4l2_modes.rs"
+
+[[test]]
 name = "all"
 path = "tests/all.rs"

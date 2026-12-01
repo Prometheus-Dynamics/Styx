@@ -51,7 +51,7 @@ A line protocol on `<socket_dir>/control.sock` (the full table is in
 | `getd` / `setd <id> <device-id> ...` | a device control in the device's own units |
 | `frame <id>` | the last frame's id, timestamp, exposure and gain |
 | `start <id>` / `stop <id>` | the manual on and off |
-| `modes <id>` | the sensor's modes: size, bit depth, format and the rate of each mode's shortest frame, the one in force marked `current` |
+| `modes <id>` | the sensor's modes: size, bit depth, format and the rate of each mode's shortest frame, the one in force marked `current`. A V4L2 camera lists its node's formats and sizes: a `mode` line per listed size, a `range` line per stepwise or continuous range (see below) |
 | `mode <id> <W>x<H>[@fps] [format]` | switches the sensor mode at run time; answered once the new mode's first frame is published |
 | `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off]` | changes the processed outputs at run time; keys left out stay as they are |
 
@@ -83,6 +83,21 @@ whole frame and opens the next in the new format.
 
 The control socket serves up to 8 connections at once, so other requests are answered while a
 switch waits for its first frame.
+
+### V4L2 sizes
+
+A V4L2 camera's `modes` lists its node as the driver gives it (`VIDIOC_ENUM_FMT`,
+`VIDIOC_ENUM_FRAMESIZES` and `VIDIOC_ENUM_FRAMEINTERVALS`), probed each time the camera opens:
+
+- a `mode` line per listed size and format, `max_fps` the shortest interval's rate;
+- a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> ..` line per stepwise or continuous
+  range (continuous is a step of 1), not expanded into each step, `max_fps` at its smallest size;
+- `-` where the driver or the format gives no value: no interval, or a compressed format's bits;
+- `current` on the format and size the camera runs.
+
+A client built before reads the `mode` lines it knows and passes over a `range` line or a line
+with a `-`. `ControlClient::mode_listing` reads both kinds. `mode` on a V4L2 camera is refused for
+now.
 
 ### Run-time output changes
 
