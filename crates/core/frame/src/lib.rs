@@ -36,7 +36,7 @@ mod copies;
 pub mod dma_case;
 mod entry;
 #[cfg(not(all(
-    feature = "critical-section",
+    feature = "portable-atomic",
     any(not(target_has_atomic = "ptr"), styx_portable_atomic)
 )))]
 mod erased;
@@ -54,7 +54,7 @@ mod sync;
 pub use copies::{COPY_INTO, CopyCounter, copy_counters};
 pub use entry::FrameEntry;
 #[cfg(not(all(
-    feature = "critical-section",
+    feature = "portable-atomic",
     any(not(target_has_atomic = "ptr"), styx_portable_atomic)
 )))]
 pub use erased::ErasedLease;

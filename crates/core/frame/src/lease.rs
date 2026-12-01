@@ -33,7 +33,7 @@ impl<M> FrameLease<M> {
 
     /// The pool, for an [`crate::ErasedLease`] made from this lease.
     #[cfg(not(all(
-        feature = "critical-section",
+        feature = "portable-atomic",
         any(not(target_has_atomic = "ptr"), styx_portable_atomic)
     )))]
     pub(crate) fn shared(&self) -> &Arc<Shared<M>> {
@@ -42,7 +42,7 @@ impl<M> FrameLease<M> {
 
     /// Ends an open write window, so an erased share sees the written bytes.
     #[cfg(not(all(
-        feature = "critical-section",
+        feature = "portable-atomic",
         any(not(target_has_atomic = "ptr"), styx_portable_atomic)
     )))]
     pub(crate) fn finish_write_for_share(&self) {
