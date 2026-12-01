@@ -18,7 +18,7 @@ styx-select = { path = "../select" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-styx-sim = { path = "../sim" }
+lemnos-camera-sim = { workspace = true }
 styx-frame = { path = "../../core/frame", features = ["std"] }
 # The simulated backend: lemnosd in this process, its drivers and board (test only, as in styx-service).
 lemnosd = { workspace = true }

@@ -1,31 +1,19 @@
-//! The watcher on the simulated backend: `lemnosd` in this process on `lemnos-sim`, with two
-//! simulated cameras. Adding a camera is starting the daemon; removing one is stopping it. A
-//! device going off and coming back is `set_power` on its sensor through a second client.
-
-use styx_sim::paced as sim;
+//! The watcher on Lemnos's camera simulation: `lemnosd` in this process with two synthetic
+//! cameras (`lemnos-camera-sim`). Adding a camera is starting an instance; removing one is
+//! dropping it. The watcher's socket path is a link to the running instance's socket, so a new
+//! instance is found on the same path. A device going off and coming back is `set_power` on its
+//! sensor through a second client.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as Daemon};
+use lemnos_camera_sim::Sim;
+use lemnos_camera_sim::synth::SynthSensor;
 use styx_lemnos::Client;
 use styx_watch::{Event, Kind, Watch, WatchConfig};
-
-const TWO_CAMERAS: &str = "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"sim-cameras\"\n\
-     [[devices]]\nid = \"isp0\"\ndriver = \"sim-isp\"\n\
-     [[devices]]\nid = \"csi0\"\ndriver = \"sim-receiver\"\nlink = \"isp0\"\n\
-     [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-     [[devices]]\nid = \"cam0-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi0\"\n\
-     [[devices]]\nid = \"isp1\"\ndriver = \"sim-isp\"\n\
-     [[devices]]\nid = \"csi1\"\ndriver = \"sim-receiver\"\nlink = \"isp1\"\n\
-     [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-     [[devices]]\nid = \"cam1-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi1\"\n";
 
 /// The tests of this file share one process, and the leak test counts the process's descriptors
 /// and threads, so each test holds this lock for its whole run.
@@ -42,24 +30,32 @@ fn test_dir() -> tempfile::TempDir {
         .expect("a scratch folder")
 }
 
-/// lemnosd at `socket` with the board text, as the service tests start it.
+/// A running instance with two synthetic cameras, reached at `socket` (a link to its own socket,
+/// removed when the instance is dropped).
+struct Daemon {
+    _sim: Sim,
+    link: PathBuf,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.link);
+    }
+}
+
+/// An instance with two cameras (`cam0-sensor`, `cam1-sensor`), reached at `socket`.
 fn daemon(socket: &Path) -> Daemon {
-    let config = DaemonConfig {
-        socket: socket.to_path_buf(),
-        name: NAME.to_string(),
-        board: parse(TWO_CAMERAS).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    Daemon::start(config).expect("start lemnosd")
+    let sim = Sim::builder()
+        .synth(SynthSensor::default())
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start the simulation");
+    let _ = fs::remove_file(socket);
+    std::os::unix::fs::symlink(sim.socket(), socket).expect("link the instance's socket");
+    Daemon {
+        _sim: sim,
+        link: socket.to_path_buf(),
+    }
 }
 
 /// A watcher on lemnosd at `socket`, with no sysfs nodes and no uevent socket: only native

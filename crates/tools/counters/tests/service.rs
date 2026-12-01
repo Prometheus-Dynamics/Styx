@@ -1,10 +1,8 @@
-//! The counters on the camera service, on the simulated backend: `lemnosd` in this process on
-//! `lemnos-sim`, with the service's own simulator (shared test code, `out/service/tests/sim`).
+//! The counters on the camera service, on Lemnos's camera simulation: `lemnosd` in this process
+//! with two synthetic cameras (`lemnos-camera-sim`).
 //!
 //! Each test starts a service with the counting outlets, a counters ring, and reads the snapshots
 //! the way another process would.
-
-use styx_sim::paced as sim;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -15,10 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
+use lemnos_camera_sim::Sim;
+use lemnos_camera_sim::synth::SynthSensor;
 use styx_controls::FrameMetadata;
 use styx_counters::{
     CameraState, Counted, DropReason, Health, Hub, Registry, SNAPSHOT_BYTES, Snapshot, Subscriber,
@@ -32,37 +28,16 @@ use styx_socket::Reader;
 
 const CAM0: &str = "lemnos:cam0-sensor";
 const CAM1: &str = "lemnos:cam1-sensor";
-/// The sensor's frame length in lines in the 120 fps mode (320 by 40) that the request of 60 fps
-/// selects, and the line time in nanoseconds. The mode's frame length is its frame time over the
-/// line time, rounded down (`styx-sim`).
-const FRAME_LENGTH_LINES: u64 = 915;
-const LINE_TIME_NS: u64 = 9_100;
+/// Camera 0 asks for more than any 320 x 40 mode of the synthetic sensor gives: the mode with the
+/// highest ceiling (259.787 fps) runs at its shortest frame, 1000 lines of 3.849307 us, so the
+/// achieved rate differs from the request and the counters show the reason.
+const ASKED_FPS_MILLI: u32 = 300_000;
+const FRAME_LENGTH_LINES: u64 = 1000;
+const LINE_TIME_PS: u64 = 3_849_307;
+const REASON: &str = "fps_milli is above the sensor mode's ceiling";
 const CHILD_SOCKET: &str = "STYX_COUNTERS_CHILD_SOCKET";
 const CHILD_OUT: &str = "STYX_COUNTERS_CHILD_OUT";
 const CHILD_COUNT: &str = "STYX_COUNTERS_CHILD_COUNT";
-
-/// Two complete chains (sensor, receiver, ISP each) on one daemon. Each call names its cameras'
-/// frame clocks uniquely, so the tests of this binary (which run in one process) do not share one.
-fn two_cameras() -> String {
-    let n = sim::next_board();
-    format!(
-        "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"sim-cameras\"\n\
-         [[devices]]\nid = \"isp0\"\ndriver = \"sim-isp\"\n\
-         config = {{ camera = \"cam0-{n}\" }}\n\
-         [[devices]]\nid = \"csi0\"\ndriver = \"sim-receiver\"\nlink = \"isp0\"\n\
-         config = {{ camera = \"cam0-{n}\" }}\n\
-         [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-         [[devices]]\nid = \"cam0-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi0\"\n\
-         config = {{ camera = \"cam0-{n}\" }}\n\
-         [[devices]]\nid = \"isp1\"\ndriver = \"sim-isp\"\n\
-         config = {{ camera = \"cam1-{n}\" }}\n\
-         [[devices]]\nid = \"csi1\"\ndriver = \"sim-receiver\"\nlink = \"isp1\"\n\
-         config = {{ camera = \"cam1-{n}\" }}\n\
-         [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-         [[devices]]\nid = \"cam1-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi1\"\n\
-         config = {{ camera = \"cam1-{n}\" }}\n"
-    )
-}
 
 fn test_dir(_name: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -71,23 +46,32 @@ fn test_dir(_name: &str) -> tempfile::TempDir {
         .expect("a scratch folder")
 }
 
-fn daemon(socket: &Path, text: &str) -> LemnosDaemon {
-    let config = DaemonConfig {
-        socket: socket.to_path_buf(),
-        name: "styx-counters-test".to_string(),
-        board: parse(text).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    LemnosDaemon::start(config).expect("start lemnosd")
+/// A running instance with two synthetic cameras (`cam0-sensor`, `cam1-sensor`), reached at the
+/// test's socket path (a link to the instance's own socket, removed when it is dropped). A new
+/// instance is found on the same path, so a camera can leave and come back.
+struct Daemon {
+    _sim: Sim,
+    link: PathBuf,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.link);
+    }
+}
+
+fn daemon(socket: &Path) -> Daemon {
+    let sim = Sim::builder()
+        .synth(SynthSensor::default())
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start the simulation");
+    let _ = std::fs::remove_file(socket);
+    std::os::unix::fs::symlink(sim.socket(), socket).expect("link the instance's socket");
+    Daemon {
+        _sim: sim,
+        link: socket.to_path_buf(),
+    }
 }
 
 /// Records each backoff wait, and pauses briefly so a failing camera does not spin. A wait is
@@ -308,17 +292,16 @@ fn copies() -> u64 {
 fn counters_move_as_a_streaming_camera_delivers_frames() {
     let dir = test_dir("move");
     let lemnos_socket = dir.path().join("lemnos.sock");
-    let _lemnos = daemon(&lemnos_socket, &two_cameras());
+    let _lemnos = daemon(&lemnos_socket);
     let mut run = Run::start(
         dir.path(),
         &lemnos_socket,
         &format!(
-            "[camera.\"{CAM0}\"]\nfps_milli = 60000\nexposure_us = 10000\n\
+            "[camera.\"{CAM0}\"]\nwidth = 320\nheight = 40\nfps_milli = {ASKED_FPS_MILLI}\nexposure_us = 2000\n\
              [camera.\"{CAM1}\"]\nfps_milli = 60000\nexposure_us = 10000\n"
         ),
     );
-    run.registry
-        .request(CAM0, 60_000, "fps_milli is the sensor mode's floor");
+    run.registry.request(CAM0, ASKED_FPS_MILLI, REASON);
     run.until("both cameras streaming", Duration::from_secs(30), |r| {
         r.frames(CAM0) > 60 && r.frames(CAM1) > 60
     });
@@ -363,20 +346,21 @@ fn counters_move_as_a_streaming_camera_delivers_frames() {
         "the chooser's reason: {:?}",
         snap.owner_reason
     );
-    // The request is a floor: the sensor mode runs at 120 fps, so the rates differ and the reason
-    // is shown with the request.
-    assert_eq!(snap.requested_fps_milli, 60_000);
+    // The request is above the mode's ceiling: the mode runs at its top rate, so the rates differ
+    // and the reason is shown with the request.
+    assert_eq!(snap.requested_fps_milli, ASKED_FPS_MILLI);
     assert_eq!(
         snap.requested_reason.as_str(),
-        "fps_milli is the sensor mode's floor",
+        REASON,
         "the rates differ, so the reason is shown"
     );
     assert!(
         run.history
             .iter()
             .filter(|s| s.camera.as_str() == CAM0)
-            .all(|s| s.achieved_fps_milli == 0 || s.achieved_fps_milli > 115_000),
-        "the stream runs at the mode's 120 fps"
+            .all(|s| s.achieved_fps_milli == 0
+                || (s.achieved_fps_milli > 255_000 && s.achieved_fps_milli < 265_000)),
+        "the stream runs at the mode's 259.787 fps"
     );
     let other = run.latest(CAM1).expect("a snapshot of camera 1");
     assert!(
@@ -387,7 +371,8 @@ fn counters_move_as_a_streaming_camera_delivers_frames() {
 
     // The achieved rate, window by window: every window with two frames or more spans the sensor's
     // frame length, to within one line.
-    let expected_ns = FRAME_LENGTH_LINES * LINE_TIME_NS;
+    let expected_ns = FRAME_LENGTH_LINES * LINE_TIME_PS / 1000;
+    let line_ns = LINE_TIME_PS / 1000 + 1;
     let mut checked = 0;
     for s in run
         .history
@@ -398,7 +383,7 @@ fn counters_move_as_a_streaming_camera_delivers_frames() {
         let interval = 1_000_000_000_000_u64 / u64::from(s.achieved_fps_milli);
         let difference = interval.abs_diff(expected_ns);
         assert!(
-            difference <= LINE_TIME_NS,
+            difference <= line_ns,
             "window {}: {interval} ns per frame, sensor {expected_ns} ns, {difference} apart",
             s.seq
         );
@@ -406,10 +391,7 @@ fn counters_move_as_a_streaming_camera_delivers_frames() {
     }
     assert!(checked >= 3, "only {checked} windows with two frames");
     let final_window = run.latest(CAM0).expect("camera 0");
-    assert_eq!(
-        final_window.requested_reason.as_str(),
-        "fps_milli is the sensor mode's floor"
-    );
+    assert_eq!(final_window.requested_reason.as_str(), REASON);
     println!(
         "camera 0: frames {}, windows checked {checked}, sensor {expected_ns} ns, last window {} milli-fps",
         snap.frames,
@@ -422,7 +404,7 @@ fn counters_move_as_a_streaming_camera_delivers_frames() {
 fn a_slow_reader_skips_frames_and_the_counters_show_it_is_connected() {
     let dir = test_dir("slow");
     let lemnos_socket = dir.path().join("lemnos.sock");
-    let _lemnos = daemon(&lemnos_socket, &two_cameras());
+    let _lemnos = daemon(&lemnos_socket);
     let mut run = Run::start(
         dir.path(),
         &lemnos_socket,
@@ -497,8 +479,7 @@ fn a_slow_reader_skips_frames_and_the_counters_show_it_is_connected() {
 fn a_camera_that_leaves_and_returns_shows_backoff_and_then_streaming() {
     let dir = test_dir("leave");
     let lemnos_socket = dir.path().join("lemnos.sock");
-    let board = two_cameras();
-    let lemnos = daemon(&lemnos_socket, &board);
+    let lemnos = daemon(&lemnos_socket);
     let mut run = Run::start(
         dir.path(),
         &lemnos_socket,
@@ -537,7 +518,7 @@ fn a_camera_that_leaves_and_returns_shows_backoff_and_then_streaming() {
     });
 
     // It comes back: the same socket, the same board.
-    let _lemnos = daemon(&lemnos_socket, &board);
+    let _lemnos = daemon(&lemnos_socket);
     run.until("camera 0 streaming again", Duration::from_secs(40), |r| {
         r.state(CAM0) == Some(styx_service::slot::State::Streaming)
             && r.frames(CAM0) > before_leaving + 30
@@ -585,7 +566,7 @@ fn a_snapshot_is_read_by_a_reader_in_another_process() {
     }
     let dir = test_dir("process");
     let lemnos_socket = dir.path().join("lemnos.sock");
-    let _lemnos = daemon(&lemnos_socket, &two_cameras());
+    let _lemnos = daemon(&lemnos_socket);
     let mut run = Run::start(
         dir.path(),
         &lemnos_socket,

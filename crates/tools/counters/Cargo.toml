@@ -19,17 +19,11 @@ styx-service = { path = "../../out/service" }
 styx-socket = { path = "../../out/socket" }
 
 [dev-dependencies]
-# The service's simulated backend: lemnosd in this process on lemnos-sim (test only).
 styx-native-run = { path = "../../camera/native-run" }
+# The simulated camera of `held` (styx-sim's; moves with S1's later steps).
 styx-sim = { path = "../../camera/sim" }
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
-lemnos-hal = { workspace = true, features = ["std"] }
-lemnos-core = { workspace = true, features = ["std"] }
-lemnos-contract-camera-sensor = { workspace = true }
-lemnos-contract-camera-receiver = { workspace = true }
-lemnos-contract-camera-isp = { workspace = true }
+# The service's simulated backend: lemnosd in this process with Lemnos's synthetic cameras.
+lemnos-camera-sim = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

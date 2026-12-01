@@ -40,6 +40,7 @@ lemnos-hal = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = 
 lemnos-host = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "75c8d52929d74615a5c1ed6ffc1a74e5d494aaab" }
 lemnos-linux-stream = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "75c8d52929d74615a5c1ed6ffc1a74e5d494aaab" }
 lemnos-sim = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "75c8d52929d74615a5c1ed6ffc1a74e5d494aaab" }
+lemnos-camera-sim = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "75c8d52929d74615a5c1ed6ffc1a74e5d494aaab" }
 lemnos-v4l2 = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "75c8d52929d74615a5c1ed6ffc1a74e5d494aaab" }
 lemnos-wire = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "75c8d52929d74615a5c1ed6ffc1a74e5d494aaab" }
 lemnosd = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "75c8d52929d74615a5c1ed6ffc1a74e5d494aaab", default-features = false }

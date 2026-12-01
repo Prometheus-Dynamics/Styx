@@ -4,58 +4,17 @@
 //! of that stream waited on it. This runs the receiver's stream open, read and drop 20 times on the
 //! simulated backend, then an explicit `close()`.
 
-#[allow(dead_code)]
-use styx_sim::paced as sim;
-
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
+use lemnos_camera_sim::Sim;
 use lemnos_contract_camera_receiver::{CameraReceiver, Packing};
 use lemnos_contract_camera_sensor::CameraSensor;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
+use std::time::{Duration, Instant};
 use styx_format::FourCc;
 use styx_lemnos::{Client, Frames, find_chain, open_frames};
 
-fn start(name: &str, text: &str) -> (tempfile::TempDir, Service, PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix("styx-lem-")
-        .tempdir()
-        .expect("a scratch folder");
-    let sub = dir.path().join(name);
-    std::fs::create_dir_all(&sub).unwrap();
-    let socket = sub.join("sock");
-    let config = Config {
-        socket: socket.clone(),
-        name: "styx-lemnos-test".to_string(),
-        board: parse(text).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    (dir, Service::start(config).expect("start lemnosd"), socket)
-}
-
 #[test]
 fn a_dropped_frame_stream_reopens_twenty_times_and_close_returns_the_answer() {
-    let (_dir, service, socket) = start(
-        "reopen",
-        &sim::board_from(sim::Board {
-            sensor_link: Some("csi0"),
-            vary_bytes: true,
-            ..sim::Board::default()
-        }),
-    );
-    let client = Client::connect(&socket, "styx-lemnos-test").expect("connect");
+    let sim = Sim::builder().vary_bytes().start().expect("the simulation");
+    let client = Client::connect(sim.socket(), "styx-lemnos-test").expect("connect");
 
     let devices = client.list().expect("list");
     let chain = find_chain(&devices).expect("chain by tag and link");
@@ -127,5 +86,4 @@ fn a_dropped_frame_stream_reopens_twenty_times_and_close_returns_the_answer() {
     drop(sensor);
     drop(receiver);
     drop(client);
-    service.stop();
 }
