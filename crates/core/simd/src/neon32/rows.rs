@@ -231,6 +231,28 @@ pub(super) unsafe fn box2(top: &[u8], bottom: &[u8], dst: &mut [u8], steps: usiz
     }
 }
 
+/// 2x2 box average of interleaved 2-byte `(U, V)` pairs, 8 output pairs (16 bytes) a step.
+pub(super) unsafe fn box2_uv(top: &[u8], bottom: &[u8], dst: &mut [u8], steps: usize) {
+    // SAFETY: per the module; each step reads 32 bytes from `top` and `bottom` and writes 16 bytes.
+    unsafe {
+        block_loop!(top.as_ptr(), dst.as_mut_ptr(), steps, [
+            "vld4.8 {{d0, d1, d2, d3}}, [{s}]!",
+            "vld4.8 {{d4, d5, d6, d7}}, [{b}]!",
+            "vaddl.u8 q8, d0, d2",
+            "vaddl.u8 q9, d1, d3",
+            "vaddl.u8 q10, d4, d6",
+            "vaddl.u8 q11, d5, d7",
+            "vadd.u16 q8, q8, q10",
+            "vadd.u16 q9, q9, q11",
+            "vrshrn.u16 d0, q8, #2",
+            "vrshrn.u16 d1, q9, #2",
+            "vst2.8 {{d0, d1}}, [{d}]!",
+        ], b = inout(reg) bottom.as_ptr() => _,
+           out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+           out("q8") _, out("q9") _, out("q10") _, out("q11") _);
+    }
+}
+
 /// Reverse 16 bytes a step of 1-, 2- or 4-byte pixels (`bpp`) or 8 pixels of 3 bytes, the
 /// source read forwards from its start and the output written backwards from `dst_end`, the
 /// last block's start.

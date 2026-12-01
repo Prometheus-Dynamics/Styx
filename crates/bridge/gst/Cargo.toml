@@ -7,7 +7,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 # The plugin is a shared object GStreamer loads with GST_PLUGIN_PATH (gst-launch-1.0 styxsrc ...),
 # so the crate also builds as a cdylib. GStreamer scans only files named libgst*, so the library

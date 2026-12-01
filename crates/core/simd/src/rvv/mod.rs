@@ -148,6 +148,17 @@ pub(super) fn box2_row(
     whole(width, || unsafe { rows::box2(top, bottom, dst, width) })
 }
 
+/// 2x2 box average of interleaved 2-byte `(U, V)` pairs.
+pub(super) fn box2_uv_row(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: the V extension was detected before this leaf runs, and the rows are sized for `pairs` pairs.
+    whole(pairs, || unsafe { rows::box2_uv(top, bottom, dst, pairs) })
+}
+
 pub(super) fn reverse_row(
     src: &[u8],
     dst: &mut [u8],

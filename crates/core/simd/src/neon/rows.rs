@@ -266,6 +266,40 @@ pub(crate) unsafe fn box2(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usiz
     blocks * 16
 }
 
+/// # Safety
+/// As [`swap_rb24`]; `top` and `bottom` hold `4 * pairs` bytes, `dst` `2 * pairs` bytes.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn box2_uv(top: &[u8], bottom: &[u8], dst: &mut [u8], pairs: usize) -> usize {
+    let blocks = pairs / 16;
+    for i in 0..blocks {
+        // SAFETY: 64 input bytes (32 interleaved UV pairs) of each row -> 32 output bytes (16 UV
+        // pairs). `vld2q_u8` separates U and V; pairwise widening sums + `(sum + 2) >> 2` match
+        // the scalar oracle bit-for-bit.
+        unsafe {
+            let (t, b) = (top.as_ptr().add(i * 64), bottom.as_ptr().add(i * 64));
+            core::arch::asm!(
+                "prfm pldl1strm, [{t}]",
+                "prfm pldl1strm, [{b}]",
+                t = in(reg) t.wrapping_add(BOX2_PREFETCH),
+                b = in(reg) b.wrapping_add(BOX2_PREFETCH),
+                options(nostack, readonly, preserves_flags),
+            );
+            let t0 = vld2q_u8(t);
+            let b0 = vld2q_u8(b);
+            let u0 = vpadalq_u8(vpaddlq_u8(t0.0), b0.0);
+            let v0 = vpadalq_u8(vpaddlq_u8(t0.1), b0.1);
+            let t1 = vld2q_u8(t.add(32));
+            let b1 = vld2q_u8(b.add(32));
+            let u1 = vpadalq_u8(vpaddlq_u8(t1.0), b1.0);
+            let v1 = vpadalq_u8(vpaddlq_u8(t1.1), b1.1);
+            let u = vcombine_u8(vrshrn_n_u16::<2>(u0), vrshrn_n_u16::<2>(u1));
+            let v = vcombine_u8(vrshrn_n_u16::<2>(v0), vrshrn_n_u16::<2>(v1));
+            vst2q_u8(dst.as_mut_ptr().add(i * 32), uint8x16x2_t(u, v));
+        }
+    }
+    blocks * 16
+}
+
 /// Reverse whole blocks from the start of the source row into the end of `dst`; returns the
 /// source pixels done.
 ///

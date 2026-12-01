@@ -151,6 +151,17 @@ pub(super) fn box2_row(
     blocks(width, 16, |n| unsafe { rows::box2(top, bottom, dst, n) })
 }
 
+/// 2x2 box average of interleaved 2-byte `(U, V)` pairs, 8 output pairs a step.
+pub(super) fn box2_uv_row(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `available` detected NEON on this CPU, and the steps are sized for `pairs` pairs.
+    blocks(pairs, 8, |n| unsafe { rows::box2_uv(top, bottom, dst, n) })
+}
+
 /// Source pixels `0..done` reversed into the end of `dst`.
 pub(super) fn reverse_row(
     src: &[u8],

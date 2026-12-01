@@ -77,13 +77,12 @@ struct SimHost {
     _dir: DirGuard,
 }
 
-/// Removes a directory when dropped.
-struct DirGuard(PathBuf);
+type DirGuard = std::mem::DropGuard<PathBuf, fn(PathBuf)>;
 
-impl Drop for DirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn dir_guard(path: PathBuf) -> DirGuard {
+    std::mem::DropGuard::new(path, |p| {
+        let _ = fs::remove_dir_all(p);
+    })
 }
 
 impl Lab {
@@ -103,7 +102,7 @@ impl Lab {
         let dir = std::env::temp_dir().join(format!("styx-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let guard = DirGuard(dir.clone());
+        let guard = dir_guard(dir.clone());
         let socket = dir.join("lemnos.sock");
         let board = parse(&sim::board(Some("csi0"))).map_err(|e| format!("board: {e:?}"))?;
         let config = DaemonConfig {
@@ -337,7 +336,7 @@ pub fn serve(lab: &Lab, name: &str, camera: &str, format: Option<&str>) -> Resul
     let dir = std::env::temp_dir().join(format!("styx-{name}-{}s", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let guard = DirGuard(dir.clone());
+    let guard = dir_guard(dir.clone());
     let service = start_service(lab, &dir, camera, format)?;
     Ok(Served {
         service,

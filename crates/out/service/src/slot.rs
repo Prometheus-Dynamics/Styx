@@ -69,6 +69,27 @@ pub struct IspStatus {
 }
 
 /// Whether a camera's frames go to readers in other processes, and why not when they don't.
+/// A camera's preview (`[camera.<id>.preview]`): its topic and counts, all zero without one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PreviewStatus {
+    /// The Orion topic, `None` without a preview.
+    pub topic: Option<String>,
+    /// JPEGs published.
+    pub sent: u64,
+    /// Frames dropped unencoded while the topic had no subscribers (or no comm core yet).
+    pub idle: u64,
+    /// JPEGs over `max_bytes`, not published.
+    pub too_big: u64,
+    /// Frames refused (format, size) or that failed to encode or publish.
+    pub failed: u64,
+    /// The topic's subscribers now.
+    pub viewers: u64,
+    /// Encode time summed over the JPEGs published, ns.
+    pub encode_ns: u64,
+    /// Why the config's preview could not be made.
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Publish {
     /// Not streaming yet: no frame has come to publish.
@@ -351,6 +372,8 @@ pub struct CameraStatus {
     pub isp: IspStatus,
     /// The 3A loop (`aaa`), when the config asks for it: what runs, and what it settled on.
     pub aaa: crate::aaa::AaaStatus,
+    /// The preview (`preview`), filled in when the status is read.
+    pub preview: PreviewStatus,
 }
 
 impl CameraStatus {
@@ -406,6 +429,9 @@ pub struct Slot {
     /// The processed outputs set at run time (`isp`), `None` while the config's hold. Kept
     /// through failures and returns, until the service restarts.
     pub(crate) isp_outputs: Mutex<Option<crate::config::IspOutputs>>,
+    /// The camera's preview (`preview`), made with the slot.
+    #[cfg(feature = "preview")]
+    pub(crate) preview: Option<crate::preview::CameraPreview>,
 }
 
 /// A request to a camera's worker thread.
@@ -463,7 +489,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Slot {
     pub fn new(id: String, settings: CameraConfig, commands: Sender<Command>) -> Self {
-        let status = CameraStatus {
+        #[cfg_attr(not(feature = "preview"), allow(unused_mut))]
+        let mut status = CameraStatus {
             id: id.clone(),
             socket: None,
             publish: Publish::Waiting,
@@ -517,7 +544,14 @@ impl Slot {
                 ..IspStatus::default()
             },
             aaa: crate::aaa::AaaStatus::default(),
+            preview: PreviewStatus::default(),
         };
+        // Checked when the config was read: what is left is a thread that could not start.
+        #[cfg(feature = "preview")]
+        let preview = crate::preview::CameraPreview::open(&id, &settings).unwrap_or_else(|why| {
+            status.preview.reason = Some(why);
+            None
+        });
         Self {
             id,
             settings,
@@ -532,12 +566,20 @@ impl Slot {
             sizes: Mutex::new(Vec::new()),
             switching: AtomicBool::new(false),
             isp_outputs: Mutex::new(None),
+            #[cfg(feature = "preview")]
+            preview,
         }
     }
 
     /// A copy of the camera's status.
     pub fn snapshot(&self) -> CameraStatus {
-        lock(&self.status).clone()
+        #[allow(unused_mut)]
+        let mut status = lock(&self.status).clone();
+        #[cfg(feature = "preview")]
+        if let Some(preview) = &self.preview {
+            status.preview = preview.status();
+        }
+        status
     }
 
     /// The current selection.

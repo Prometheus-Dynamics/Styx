@@ -457,6 +457,20 @@ pub fn box2_row(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usize) -> Simd
     })
 }
 
+/// 2x2 box average of two rows of interleaved 2-byte `(U, V)` pairs into `pairs` output pairs
+/// (`pairs * 2` bytes), rounding half up.
+pub fn box2_uv_row(top: &[u8], bottom: &[u8], dst: &mut [u8], pairs: usize) -> SimdBackend {
+    let (top, bottom, dst) = (
+        &top[..pairs * 4],
+        &bottom[..pairs * 4],
+        &mut dst[..pairs * 2],
+    );
+    let outcome = leaf!(box2_uv_row(top, bottom, dst, pairs));
+    finish(outcome, pairs, |d, n| {
+        scalar::box2_uv_row(&top[d * 4..], &bottom[d * 4..], &mut dst[d * 2..], n)
+    })
+}
+
 /// Pixel order reversed (`dst[i] = src[width - 1 - i]`) for 1- to 4-byte pixels.
 pub fn reverse_row(src: &[u8], dst: &mut [u8], width: usize, bpp: usize) -> SimdBackend {
     let (src, dst) = (&src[..width * bpp], &mut dst[..width * bpp]);

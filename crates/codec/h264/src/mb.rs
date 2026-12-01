@@ -269,9 +269,9 @@ pub(super) fn write_residual(
         }
     }
     if code.cbp_chroma == 2 {
-        for c in 0..2 {
-            for b in 0..4 {
-                let n = scan(&code.chroma_ac[c][b], 1, &mut buf);
+        for (c, plane) in code.chroma_ac.iter().enumerate() {
+            for (b, block) in plane.iter().enumerate() {
+                let n = scan(block, 1, &mut buf);
                 let nc = counts.chroma_nc(c, mbx * 2 + (b & 1), mby * 2 + (b >> 1));
                 cavlc::block(bits, &buf[..n], nc);
             }

@@ -410,8 +410,8 @@ impl Tables {
 /// `common.glsl`'s `poly_tone` reads.
 fn poly_words(p: &PolyTone, out: &mut Vec<u32>) {
     for s in 0..SEGMENTS {
-        for k in 0..3 {
-            out.push(p.c[k][s % 2][s / 2] as i32 as u32);
+        for coeff in &p.c {
+            out.push(coeff[s % 2][s / 2] as i32 as u32);
         }
     }
 }

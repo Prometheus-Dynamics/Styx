@@ -237,6 +237,28 @@ pub(super) fn box2_row(
     None
 }
 
+pub(super) fn box2_uv_row(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    let f = X86FeatureSet::detect();
+    if f.avx2 && pairs >= 16 {
+        // SAFETY: the feature this leaf needs was detected above, and the dispatcher sized the rows for `pairs` pairs.
+        return done(SimdBackend::X86Avx2, unsafe {
+            rows::box2_uv_avx2(top, bottom, dst, pairs)
+        });
+    }
+    if f.sse2 {
+        // SAFETY: the feature this leaf needs was detected above, and the dispatcher sized the rows for `pairs` pairs.
+        return done(SimdBackend::X86Sse2, unsafe {
+            rows::box2_uv_sse2(top, bottom, dst, pairs)
+        });
+    }
+    None
+}
+
 pub(super) fn reverse_row(
     src: &[u8],
     dst: &mut [u8],

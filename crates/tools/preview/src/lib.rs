@@ -31,8 +31,18 @@
 #![cfg(target_os = "linux")]
 
 mod encode;
+mod header;
 mod rate;
+mod scale;
+#[cfg(feature = "orion")]
+mod topic;
 mod worker;
+
+#[cfg(feature = "orion")]
+pub use ::orion::Address as OrionAddress;
+pub use header::{FrameMeta, HEADER_LEN, MAGIC, PreviewHeader, VERSION};
+#[cfg(feature = "orion")]
+pub use topic::{MAX_JPEG_BYTES, OrionTarget};
 
 use std::fmt;
 use std::os::unix::net::UnixStream;
@@ -61,6 +71,9 @@ pub struct PreviewConfig {
     pub buffers: usize,
     /// Ring entries kept for readers. A reader further behind than this loses frames. Default 8.
     pub history: u32,
+    /// The JPEG's width at most: a wider frame is averaged down by the smallest whole factor that
+    /// fits (aspect kept, even sizes). `0`: frames are encoded at their own size. Default 0.
+    pub scale_width: u32,
 }
 
 impl PreviewConfig {
@@ -73,6 +86,26 @@ impl PreviewConfig {
             quality: 70,
             buffers: 4,
             history: 8,
+            scale_width: 0,
+        }
+    }
+
+    /// Sets the JPEG's largest width (see [`Self::scale_width`]).
+    #[must_use]
+    pub const fn scale_width(mut self, width: u32) -> Self {
+        self.scale_width = width;
+        self
+    }
+
+    /// The pixels the largest JPEG this preview makes can have, as a width and height: the
+    /// largest frame's when nothing is scaled; else `scale_width` by half the largest height (a
+    /// scaled frame is divided by 2 or more, whatever its shape).
+    #[must_use]
+    pub const fn jpeg_size(&self) -> (u32, u32) {
+        if self.scale_width == 0 || self.max_width <= self.scale_width {
+            (self.max_width, self.max_height)
+        } else {
+            (self.scale_width, self.max_height / 2)
         }
     }
 
@@ -157,6 +190,10 @@ pub struct PreviewStats {
     pub no_buffer: u64,
     /// Frames that failed to encode or publish.
     pub failed: u64,
+    /// Frames dropped unencoded because nobody took previews then (an output with subscribers).
+    pub idle: u64,
+    /// Frames whose JPEG did not fit the output's size limit (the quality is lowered after one).
+    pub too_big: u64,
     /// JPEG bytes published.
     pub jpeg_bytes: u64,
     /// Encode time summed over published frames, in nanoseconds.
@@ -175,7 +212,7 @@ struct Shared<M, K> {
 #[derive(Debug)]
 struct State<M, K> {
     /// The newest frame not yet taken by the worker, with what keeps it alive.
-    latest: Option<(FrameLease<M>, K)>,
+    latest: Option<(FrameLease<M>, K, FrameMeta)>,
     /// Readers handed to the worker, to be accepted between frames.
     attach: Vec<UnixStream>,
     cap: RateCap,
@@ -205,24 +242,65 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
     /// [`PreviewError::Config`] for a value out of range, [`PreviewError::Ring`] if the ring can't
     /// be made, [`PreviewError::Thread`] if the thread can't start.
     pub fn new(config: PreviewConfig) -> Result<Self, PreviewError> {
-        if config.max_width == 0 || config.max_height == 0 {
-            return Err(PreviewError::Config("the largest frame has no pixels"));
-        }
-        if !(config.max_fps.is_finite() && config.max_fps > 0.0) {
-            return Err(PreviewError::Config(
-                "max_fps must be finite and above zero",
-            ));
-        }
-        if !(1..=100).contains(&config.quality) {
-            return Err(PreviewError::Config("quality is 1 to 100"));
-        }
-        let capacity = jpeg_capacity(config.max_width, config.max_height);
+        check(&config)?;
+        let (jpeg_width, jpeg_height) = config.jpeg_size();
+        let capacity = jpeg_capacity(jpeg_width, jpeg_height);
         let producer = Producer::new(ProducerConfig {
             payload: capacity,
             buffers: config.buffers,
             history: config.history,
         })
         .map_err(PreviewError::Ring)?;
+        let output = worker::Ring {
+            producer,
+            encoder: JpegEncoder::new(config.quality),
+            scale: scale::Downscale::new(
+                config.scale_width as usize,
+                config.max_width as usize,
+                config.max_height as usize,
+            ),
+            capacity,
+        };
+        Self::start(&config, move || output)
+    }
+
+    /// A preview published as the Orion topic `target` (see the `topic` module): one sample per
+    /// JPEG, a [`PreviewHeader`] then the JPEG, encoded only while the topic has subscribers.
+    /// Returns at once; the preview's thread connects, and keeps trying until it is dropped.
+    /// [`Self::attach`] does nothing on it.
+    ///
+    /// # Errors
+    ///
+    /// [`PreviewError::Config`] for a value out of range (`target.max_bytes` above
+    /// [`MAX_JPEG_BYTES`] or zero included), [`PreviewError::Thread`] if the thread can't start.
+    #[cfg(feature = "orion")]
+    pub fn orion(config: PreviewConfig, target: OrionTarget) -> Result<Self, PreviewError> {
+        check(&config)?;
+        if !(1..=MAX_JPEG_BYTES).contains(&target.max_bytes) {
+            return Err(PreviewError::Config("max_bytes is 1 to 98304"));
+        }
+        if ::orion::types::TopicName::new(&target.topic).is_err() {
+            return Err(PreviewError::Config(
+                "the topic name is 1 to 63 of A-Z a-z 0-9 . _ - :",
+            ));
+        }
+        let scale = scale::Downscale::new(
+            config.scale_width as usize,
+            config.max_width as usize,
+            config.max_height as usize,
+        );
+        let quality = config.quality;
+        Self::start(&config, move || {
+            topic::OrionOut::new(target, quality, scale)
+        })
+    }
+
+    /// The shared state and the worker thread, which makes its output with `make` (an output
+    /// need not be `Send`: it lives on that thread).
+    fn start<O: worker::Output>(
+        config: &PreviewConfig,
+        make: impl FnOnce() -> O + Send + 'static,
+    ) -> Result<Self, PreviewError> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 latest: None,
@@ -239,8 +317,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
             .name("styx-preview".into())
             .spawn({
                 let shared = Arc::clone(&shared);
-                let encoder = JpegEncoder::new(config.quality);
-                move || worker::run(&shared, producer, encoder, capacity)
+                move || worker::run(&shared, make())
             })
             .map_err(PreviewError::Thread)?;
         Ok(Self {
@@ -253,6 +330,11 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
     /// once: the frame's rate cap is checked, and a share of the frame (no copy) becomes the newest
     /// one waiting, replacing any older one (and its `keep`).
     pub fn offer_held(&self, keep: K, frame: &FrameLease<M>) -> Offer {
+        self.offer_held_meta(keep, frame, FrameMeta::default())
+    }
+
+    /// [`Self::offer_held`], with what the camera says about the frame for the preview's header.
+    pub fn offer_held_meta(&self, keep: K, frame: &FrameLease<M>, meta: FrameMeta) -> Offer {
         let mut state = lock(&self.shared.state);
         state.stats.offered += 1;
         let format = frame.format();
@@ -266,7 +348,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
             state.stats.rate_capped += 1;
             return Offer::RateCapped;
         }
-        if state.latest.replace((frame.share(), keep)).is_some() {
+        if state.latest.replace((frame.share(), keep, meta)).is_some() {
             state.stats.replaced += 1;
         }
         drop(state);
@@ -299,6 +381,11 @@ impl<M: Send + Sync + 'static> Preview<M, ()> {
     pub fn offer(&self, frame: &FrameLease<M>) -> Offer {
         self.offer_held((), frame)
     }
+
+    /// [`Self::offer`], with what the camera says about the frame for the preview's header.
+    pub fn offer_meta(&self, frame: &FrameLease<M>, meta: FrameMeta) -> Offer {
+        self.offer_held_meta((), frame, meta)
+    }
 }
 
 impl<M: Send + Sync + 'static, K: Send + 'static> Drop for Preview<M, K> {
@@ -309,6 +396,22 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Drop for Preview<M, K> {
             let _ = worker.join();
         }
     }
+}
+
+/// The values a preview of any output refuses.
+fn check(config: &PreviewConfig) -> Result<(), PreviewError> {
+    if config.max_width == 0 || config.max_height == 0 {
+        return Err(PreviewError::Config("the largest frame has no pixels"));
+    }
+    if !(config.max_fps.is_finite() && config.max_fps > 0.0) {
+        return Err(PreviewError::Config(
+            "max_fps must be finite and above zero",
+        ));
+    }
+    if !(1..=100).contains(&config.quality) {
+        return Err(PreviewError::Config("quality is 1 to 100"));
+    }
+    Ok(())
 }
 
 /// The payload of one output buffer for frames up to `width` by `height`: three bytes per pixel

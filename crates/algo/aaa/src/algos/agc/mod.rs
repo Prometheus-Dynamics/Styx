@@ -395,7 +395,7 @@ impl Agc {
             .1
             .unwrap_or_else(|| self.limit_gain(profile.gain[0], meta));
         if t * g < total_no_dg {
-            for stage in 1..profile.gain.len() {
+            for (stage, &stage_gain) in profile.gain.iter().enumerate().skip(1) {
                 if fixed.0.is_none() {
                     let st = stage_t(stage);
                     if st * g >= total_no_dg {
@@ -405,11 +405,11 @@ impl Agc {
                     t = st;
                 }
                 if fixed.1.is_none() {
-                    if profile.gain[stage] * t >= total_no_dg {
+                    if stage_gain * t >= total_no_dg {
                         g = total_no_dg / t;
                         break;
                     }
-                    g = self.limit_gain(profile.gain[stage], meta);
+                    g = self.limit_gain(stage_gain, meta);
                 }
             }
         }

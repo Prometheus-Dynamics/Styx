@@ -306,6 +306,33 @@ pub(super) unsafe fn box2(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usiz
     });
 }
 
+/// 2x2 box average of interleaved 2-byte `(U, V)` pairs: `vlseg4e8` separates `(u0, v0, u1, v1)`,
+/// sums widen to 16 bits, add 2, shift right by 2, and `vsseg2e8` writes interleaved `(U, V)`.
+pub(super) unsafe fn box2_uv(top: &[u8], bottom: &[u8], dst: &mut [u8], pairs: usize) {
+    let (t, b, d) = (top.as_ptr(), bottom.as_ptr(), dst.as_mut_ptr());
+    // SAFETY: as above, `4n` bytes of each source row and `2n` bytes of `dst`.
+    strips(pairs, |i, left| unsafe {
+        strip!(left, t.add(4 * i), d.add(2 * i), [
+            "vsetvli {n}, {left}, e8, m1, ta, ma",
+            "vlseg4e8.v v0, ({s})",
+            "vlseg4e8.v v4, ({b})",
+            "vwaddu.vv v8, v0, v2",
+            "vwaddu.vv v10, v1, v3",
+            "vwaddu.vv v12, v4, v6",
+            "vwaddu.vv v14, v5, v7",
+            "vsetvli zero, {n}, e16, m2, ta, ma",
+            "vadd.vv v8, v8, v12",
+            "vadd.vv v10, v10, v14",
+            "vadd.vi v8, v8, 2",
+            "vadd.vi v10, v10, 2",
+            "vsetvli zero, {n}, e8, m1, ta, ma",
+            "vnsrl.wi v0, v8, 2",
+            "vnsrl.wi v1, v10, 2",
+            "vsseg2e8.v v0, ({d})",
+        ], b = in(reg) b.add(4 * i))
+    });
+}
+
 /// Pixel order reversed: each strip of source pixels `i..i + n` gathered backwards (16-bit
 /// indices `n - 1 - k`, so any vector length works) into output pixels `width - i - n..`.
 pub(super) unsafe fn reverse(src: &[u8], dst: &mut [u8], width: usize, bpp: usize) {

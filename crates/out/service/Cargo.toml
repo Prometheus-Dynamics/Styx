@@ -7,7 +7,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [dependencies]
 styx-controls = { path = "../../core/controls" }
@@ -39,6 +38,8 @@ serde = { version = "1.0.229", features = ["derive"] }
 toml = { version = "1.1", default-features = false, features = ["serde", "parse"] }
 # A recording served as a camera (`replay`): styx-record's reader, without its MCAP compression.
 styx-record = { path = "../../tools/record", default-features = false, optional = true }
+# The preview (`preview`): styx-preview's Orion output.
+styx-preview = { path = "../../tools/preview", features = ["orion"], optional = true }
 
 [features]
 # `[camera.<id>] replay = "<file.styxrec>"`: a recording served as a camera, paced to its own
@@ -47,6 +48,9 @@ replay = ["dep:styx-record"]
 # `replay` naming a folder: its PNG images served as frames, decoded at the source into the frame
 # buffers by styx-record's `png` feature (the `png` crate). Without it a folder is refused.
 replay-png = ["replay", "styx-record/png"]
+# `[camera.<id>.preview]`: a small JPEG preview of the processed stream as an Orion topic
+# (styx-preview with its Orion output). Without it such a config is refused by name.
+preview = ["dep:styx-preview"]
 
 [dev-dependencies]
 # The simulated camera (SimRig): the stall and silence reports on a camera the service serves.
@@ -61,6 +65,12 @@ lemnos-contract-camera-isp = { workspace = true }
 tempfile = { workspace = true }
 # A recording to serve (`replay`): written by the recorder.
 styx-record = { path = "../../tools/record", default-features = false }
+# The preview's viewer and the comm core it publishes to (`preview`), as styx-preview's tests start it.
+orion = { workspace = true, features = ["topics"] }
+orion-broker = { workspace = true }
+orion-server = { workspace = true }
+orion-unix = { workspace = true }
+tokio = { version = "1.53.2", default-features = false, features = ["rt", "macros", "net", "time", "sync"] }
 # The PNG images a replayed folder holds (the encoder, test only; the same pinned crate).
 png = { version = "=0.18.1", default-features = false }
 

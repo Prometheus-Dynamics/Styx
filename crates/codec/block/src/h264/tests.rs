@@ -349,9 +349,9 @@ impl SliceSpec {
                     b.ue(l1 - 1);
                 }
             }
-            for list in 0..if kind == 1 { 2 } else { 1 } {
-                b.flag(self.rpl[list].is_some());
-                if let Some(mods) = &self.rpl[list] {
+            for rpl in self.rpl.iter().take(if kind == 1 { 2 } else { 1 }) {
+                b.flag(rpl.is_some());
+                if let Some(mods) = rpl {
                     for &(idc, v) in mods {
                         b.ue(idc);
                         b.ue(v);

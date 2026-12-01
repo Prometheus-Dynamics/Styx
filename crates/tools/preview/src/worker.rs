@@ -1,23 +1,93 @@
-//! The preview thread: takes the newest waiting frame, encodes and publishes it, and runs the
-//! handshakes for readers that attach. It is the only thread that touches the output ring.
+//! The preview thread: takes the newest waiting frame, encodes and publishes it through its
+//! output, and runs what the output needs between frames (readers attaching to a ring, an Orion
+//! connection kept). It is the only thread that touches the output.
 
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::time::Duration;
 
+use styx_frame::FrameLease;
 use styx_jpeg::JpegEncoder;
 use styx_socket::{Limits, Producer};
 
 use crate::encode::{Failure, encode_publish};
+use crate::header::FrameMeta;
+use crate::scale::Downscale;
 use crate::{Shared, lock};
 
+/// Where a preview's JPEGs go.
+pub(crate) trait Output {
+    /// The longest the worker sleeps with nothing to do; `None`: until it is woken.
+    fn tick(&self) -> Option<Duration> {
+        None
+    }
+    /// Between frames: accepts `attach` and keeps the output alive. Returns failures to count.
+    /// `closing` says whether the preview is being dropped (a reconnect stops on it).
+    fn service(&mut self, attach: Vec<UnixStream>, closing: &dyn Fn() -> bool) -> u64;
+    /// Whether anyone takes previews now. A frame taken while nobody does is dropped unencoded.
+    fn wanted(&self) -> bool {
+        true
+    }
+    /// Encodes and publishes `frame`, the `sequence`th preview, after `dropped` frames not
+    /// published. The JPEG's length.
+    fn emit<M>(
+        &mut self,
+        frame: &FrameLease<M>,
+        meta: FrameMeta,
+        sequence: u64,
+        dropped: u64,
+    ) -> Result<usize, Failure>;
+    /// The readers or subscribers now.
+    fn readers(&self) -> usize;
+}
+
+/// The preview's own shared ring (`styx-socket`).
+pub(crate) struct Ring {
+    pub(crate) producer: Producer,
+    pub(crate) encoder: JpegEncoder,
+    pub(crate) scale: Downscale,
+    pub(crate) capacity: usize,
+}
+
+impl Output for Ring {
+    fn service(&mut self, attach: Vec<UnixStream>, _closing: &dyn Fn() -> bool) -> u64 {
+        let mut failures = 0;
+        for socket in attach {
+            if self.producer.accept(socket, Limits::default()).is_err() {
+                failures += 1;
+            }
+        }
+        failures
+    }
+
+    fn emit<M>(
+        &mut self,
+        frame: &FrameLease<M>,
+        _: FrameMeta,
+        _: u64,
+        _: u64,
+    ) -> Result<usize, Failure> {
+        encode_publish(
+            &mut self.producer,
+            &mut self.encoder,
+            &mut self.scale,
+            frame,
+            self.capacity,
+        )
+    }
+
+    fn readers(&self) -> usize {
+        self.producer.stats().readers
+    }
+}
+
 /// Runs until the preview is dropped.
-pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static>(
+pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
     shared: &Arc<Shared<M, K>>,
-    mut producer: Producer,
-    mut encoder: JpegEncoder,
-    capacity: usize,
+    mut output: O,
 ) {
     loop {
-        let (frame, sockets) = {
+        let (taken, sockets) = {
             let mut state = lock(&shared.state);
             loop {
                 if state.closing {
@@ -26,43 +96,65 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static>(
                 if state.latest.is_some() || !state.attach.is_empty() {
                     break;
                 }
-                state = shared
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match output.tick() {
+                    None => {
+                        state = shared
+                            .wake
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Some(tick) => {
+                        let (next, timeout) = shared
+                            .wake
+                            .wait_timeout(state, tick)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state = next;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                }
             }
-            (state.latest.take(), std::mem::take(&mut state.attach))
+            let sequence = state.stats.published;
+            // Every offered frame before this one that was not published.
+            let dropped = state.stats.offered.saturating_sub(sequence + 1);
+            let taken = state
+                .latest
+                .take()
+                .map(|(frame, keep, meta)| (frame, keep, meta, sequence, dropped));
+            (taken, std::mem::take(&mut state.attach))
         };
 
-        let mut handshake_failures = 0_u64;
-        for socket in sockets {
-            if producer.accept(socket, Limits::default()).is_err() {
-                handshake_failures += 1;
-            }
-        }
+        let failures = output.service(sockets, &|| lock(&shared.state).closing);
 
         // The frame and what keeps it alive are released together, once it is published or dropped.
-        let outcome = frame.map(|(frame, _keep)| {
+        let outcome = taken.map(|(frame, _keep, meta, sequence, dropped)| {
+            if !output.wanted() {
+                return None;
+            }
             let started = std::time::Instant::now();
-            let result = encode_publish(&mut producer, &mut encoder, &frame, capacity);
-            (result, started.elapsed())
+            let result = output.emit(&frame, meta, sequence, dropped);
+            Some((result, started.elapsed()))
         });
 
         let mut state = lock(&shared.state);
-        state.stats.failed += handshake_failures;
-        if let Some((result, elapsed)) = outcome {
-            match result {
+        state.stats.failed += failures;
+        match outcome {
+            None => {}
+            Some(None) => state.stats.idle += 1,
+            Some(Some((result, elapsed))) => match result {
                 Ok(bytes) => {
                     state.stats.published += 1;
                     state.stats.jpeg_bytes += bytes as u64;
                     state.stats.encode_ns += elapsed.as_nanos() as u64;
                 }
                 Err(Failure::NoBuffer) => state.stats.no_buffer += 1,
+                Err(Failure::TooBig) => state.stats.too_big += 1,
                 Err(Failure::Refused | Failure::Encode | Failure::Publish) => {
                     state.stats.failed += 1;
                 }
-            }
+            },
         }
-        state.stats.readers = producer.stats().readers;
+        state.stats.readers = output.readers();
     }
 }

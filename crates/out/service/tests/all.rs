@@ -4,6 +4,9 @@
 
 #[path = "known_frames.rs"]
 mod known_frames;
+#[cfg(feature = "preview")]
+#[path = "preview.rs"]
+mod preview;
 #[path = "replay.rs"]
 mod replay;
 #[path = "service.rs"]

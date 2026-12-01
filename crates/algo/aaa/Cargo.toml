@@ -5,7 +5,6 @@ edition.workspace = true
 description = "Camera control algorithms (AE, AWB, lens shading, colour) driven by tuning data, deterministic and replayable."
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 rust-version.workspace = true
 
 [package.metadata.styx]

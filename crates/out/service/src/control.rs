@@ -7,7 +7,7 @@
 //!
 //! | Request | Answer |
 //! |---|---|
-//! | `list` | one `control socket=.. mode=.. group=.. gid=..` line for the control socket (its effective mode and group, see `access`), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
+//! | `list` | one `control socket=.. mode=.. group=.. gid=..` line for the control socket (its effective mode and group, see `access`), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
 //! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. value=..` line per standard control the camera has, one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
@@ -944,6 +944,7 @@ fn camera_line(status: &CameraStatus) -> String {
             .map_or_else(|| "-".to_string(), |r| one_line(r).replace(' ', "_"))
     };
     let isp_reason = word(&isp.reason);
+    let preview = &status.preview;
     let (mode, format, bits, mode_reason, mode_text) = match &status.mode {
         Some(chosen) => (
             chosen.mode.to_string(),
@@ -961,7 +962,7 @@ fn camera_line(status: &CameraStatus) -> String {
         ),
     };
     format!(
-        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={} isp_short={} isp_fallback={} isp_left_out={} isp_switches={} isp_published={} isp_dropped={} isp_readers={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} isp_reason_at={} isp_reason={} last_error={}",
+        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={} isp_short={} isp_fallback={} isp_left_out={} isp_switches={} isp_published={} isp_dropped={} isp_readers={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
         clip(&status.id),
         status.state,
         owner,
@@ -1076,6 +1077,18 @@ fn camera_line(status: &CameraStatus) -> String {
         aaa.reason
             .as_deref()
             .map_or_else(|| "-".to_string(), |t| one_line(t).replace(' ', "_")),
+        preview.topic.as_deref().unwrap_or("-"),
+        preview.sent,
+        preview.idle,
+        preview.too_big,
+        preview.failed,
+        preview.viewers,
+        // The mean per JPEG published.
+        preview
+            .encode_ns
+            .checked_div(preview.sent)
+            .map_or_else(|| "-".to_string(), |ns| (ns / 1000).to_string()),
+        word(&preview.reason),
         if isp.reason.is_some() {
             isp.reason_at_ns.to_string()
         } else {
@@ -1392,6 +1405,22 @@ pub struct CameraLine {
     pub isp_switches: Option<(u64, u64)>,
     /// Frames published on isp0 and isp1 (`isp_published=a/b`).
     pub isp_published: Option<(u64, u64)>,
+    /// The preview's Orion topic (`preview=`), `None` without one.
+    pub preview: Option<String>,
+    /// JPEGs the preview published (`preview_sent=`).
+    pub preview_sent: Option<u64>,
+    /// Frames dropped unencoded with no subscriber (`preview_idle=`).
+    pub preview_idle: Option<u64>,
+    /// JPEGs over the size limit, not published (`preview_too_big=`).
+    pub preview_too_big: Option<u64>,
+    /// Frames refused or that failed to encode or publish (`preview_failed=`).
+    pub preview_failed: Option<u64>,
+    /// The topic's subscribers (`preview_viewers=`).
+    pub preview_viewers: Option<u64>,
+    /// The mean encode time per JPEG, µs (`preview_encode_us=`).
+    pub preview_encode_us: Option<u64>,
+    /// Why the preview could not be made (`preview_reason=`, one word).
+    pub preview_reason: Option<String>,
     /// Readers on isp0 and isp1 (`isp_readers=a/b`).
     pub isp_readers: Option<(u64, u64)>,
     /// The processed sockets (`isp0_socket=`, `isp1_socket=`).
@@ -1583,6 +1612,14 @@ pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
             "gain_clamp" => camera.gain_clamp = text,
             "aaa_tuning" => camera.aaa_tuning = text,
             "aaa_reason" => camera.aaa_reason = text,
+            "preview" => camera.preview = text,
+            "preview_sent" => camera.preview_sent = number,
+            "preview_idle" => camera.preview_idle = number,
+            "preview_too_big" => camera.preview_too_big = number,
+            "preview_failed" => camera.preview_failed = number,
+            "preview_viewers" => camera.preview_viewers = number,
+            "preview_encode_us" => camera.preview_encode_us = number,
+            "preview_reason" => camera.preview_reason = text,
             "isp_reason_at" => camera.isp_reason_at_ns = number,
             "isp_reason" => camera.isp_reason = text,
             _ => {}
@@ -2250,7 +2287,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- isp_reason_at=- isp_reason=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
+                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_reason=- isp_reason_at=- isp_reason=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
             ),
             "{line}"
         );
@@ -2281,7 +2318,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- isp_reason_at=- isp_reason=- last_error=frame stream cam0: the marks page"
+                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_reason=- isp_reason_at=- isp_reason=- last_error=frame stream cam0: the marks page"
             ),
             "the fields come before the free text: {line}"
         );

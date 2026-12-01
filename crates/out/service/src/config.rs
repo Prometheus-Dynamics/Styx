@@ -240,6 +240,66 @@ pub struct CameraConfig {
     /// With `replay`: play the recording again at its end, without a gap (default false).
     #[serde(default)]
     pub replay_repeat: Option<bool>,
+    /// A small JPEG preview of the processed stream as an Orion topic, for a viewer on the
+    /// board or a PC (`[camera.<id>.preview]`, see [`PreviewSettings`]). Needs `isp` and the
+    /// `preview` feature; without the feature it is refused by name.
+    #[serde(default)]
+    pub preview: Option<PreviewSettings>,
+}
+
+/// `[camera.<id>.preview]`: the camera's processed frames, scaled down and encoded as baseline
+/// JPEG at a capped rate, one per sample of an Orion topic (a header with the frame's size, time,
+/// sequence, dropped count, delivered rate, exposure and gain, then the JPEG). Nothing is
+/// encoded while the topic has no subscribers. Every key is optional.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewSettings {
+    /// Previews per second at most, in thousandths (1..=5000, default 2000).
+    #[serde(default)]
+    pub fps_milli: Option<u32>,
+    /// The JPEG's width at most: a wider frame is averaged down by a whole factor (16..=1920,
+    /// default 640).
+    #[serde(default)]
+    pub max_width: Option<u32>,
+    /// JPEG quality (1..=100, default 60). A JPEG over `max_bytes` lowers it by 10 for the next,
+    /// down to 20.
+    #[serde(default)]
+    pub quality: Option<u8>,
+    /// The largest JPEG in bytes (1024..=98304, default 65536): an off-board viewer's queue is
+    /// 128 KiB.
+    #[serde(default)]
+    pub max_bytes: Option<u32>,
+    /// The processed output shown, 0 or 1 (default 0). Its format must be NV12, I420 or GREY.
+    #[serde(default)]
+    pub output: Option<u8>,
+    /// The topic's name (default `styx.<camera id>.preview`): 1 to 63 of `A-Z a-z 0-9 . _ - :`.
+    #[serde(default)]
+    pub topic: Option<String>,
+    /// The comm core's address (default Orion's own: `/run/orion/orion.sock`): a socket path,
+    /// `unix:<path>` or `orion+tcp://host[:port]`.
+    #[serde(default)]
+    pub orion: Option<String>,
+}
+
+/// A camera's preview, its defaults filled in and its ranges checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewPlan {
+    pub fps_milli: u32,
+    pub max_width: u32,
+    pub quality: u8,
+    pub max_bytes: u32,
+    pub output: usize,
+    pub topic: String,
+    pub orion: Option<String>,
+}
+
+impl PreviewPlan {
+    pub const DEFAULT_FPS_MILLI: u32 = 2_000;
+    pub const MAX_FPS_MILLI: u32 = 5_000;
+    pub const DEFAULT_WIDTH: u32 = 640;
+    pub const DEFAULT_QUALITY: u8 = 60;
+    pub const DEFAULT_BYTES: u32 = 65_536;
+    pub const MAX_BYTES: u32 = 98_304;
 }
 
 /// How often and how densely the 3A loop's statistics are counted (`aaa_stats_every`,
@@ -384,6 +444,99 @@ impl CameraConfig {
             }
             (Some(_), _) => Ok(()),
         }
+    }
+
+    /// The preview camera `camera` asks for, `None` for none, or why its keys cannot be used (by
+    /// key name).
+    pub fn preview_plan(&self, camera: &str) -> Result<Option<PreviewPlan>, String> {
+        let Some(p) = &self.preview else {
+            return Ok(None);
+        };
+        if !cfg!(feature = "preview") {
+            return Err(
+                "preview needs a styx-service built with its `preview` feature".to_string(),
+            );
+        }
+        if self.isp.unwrap_or_default() == IspMode::None {
+            return Err("preview: it shows the processed stream; set isp".to_string());
+        }
+        let ranged =
+            |key: &str, value: Option<u32>, default: u32, range: std::ops::RangeInclusive<u32>| {
+                let value = value.unwrap_or(default);
+                if range.contains(&value) {
+                    Ok(value)
+                } else {
+                    Err(format!(
+                        "preview.{key} = {value}: must be {} to {}",
+                        range.start(),
+                        range.end()
+                    ))
+                }
+            };
+        let fps_milli = ranged(
+            "fps_milli",
+            p.fps_milli,
+            PreviewPlan::DEFAULT_FPS_MILLI,
+            1..=PreviewPlan::MAX_FPS_MILLI,
+        )?;
+        let max_width = ranged(
+            "max_width",
+            p.max_width,
+            PreviewPlan::DEFAULT_WIDTH,
+            16..=1920,
+        )?;
+        let quality = ranged(
+            "quality",
+            p.quality.map(u32::from),
+            u32::from(PreviewPlan::DEFAULT_QUALITY),
+            1..=100,
+        )? as u8;
+        let max_bytes = ranged(
+            "max_bytes",
+            p.max_bytes,
+            PreviewPlan::DEFAULT_BYTES,
+            1024..=PreviewPlan::MAX_BYTES,
+        )?;
+        let output = ranged("output", p.output.map(u32::from), 0, 0..=1)? as usize;
+        if output == 1 && self.isp_second.is_none() {
+            return Err("preview.output = 1: the camera has no isp_second".to_string());
+        }
+        let topic = p
+            .topic
+            .clone()
+            .unwrap_or_else(|| format!("styx.{camera}.preview"));
+        let name_ok = !topic.is_empty()
+            && topic.len() <= 63
+            && topic
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'));
+        if !name_ok {
+            return Err(format!(
+                "preview.topic {topic:?}: 1 to 63 of A-Z a-z 0-9 . _ - : (set preview.topic when the camera's id has other characters)"
+            ));
+        }
+        #[cfg(feature = "preview")]
+        if let Some(address) = &p.orion {
+            match address.parse::<styx_preview::OrionAddress>() {
+                Err(why) => return Err(format!("preview.orion {address:?}: {why}")),
+                Ok(styx_preview::OrionAddress::Serial { .. }) => {
+                    return Err(format!(
+                        "preview.orion {address:?}: a serial link carries 8192 bytes a frame at \
+                         most; use the comm core's socket or orion+tcp"
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(Some(PreviewPlan {
+            fps_milli,
+            max_width,
+            quality,
+            max_bytes,
+            output,
+            topic,
+            orion: p.orion.clone(),
+        }))
     }
 
     /// The processed stream this camera asks for, `None` for raw only, or why the keys cannot be
@@ -550,6 +703,8 @@ pub enum ConfigError {
     Isp { camera: String, message: String },
     /// A camera's `replay` keys cannot be used.
     Replay { camera: String, message: String },
+    /// A camera's `preview` keys cannot be used.
+    Preview { camera: String, message: String },
     /// `backends` names no backend.
     NoBackends,
 }
@@ -571,7 +726,9 @@ impl std::fmt::Display for ConfigError {
                     "config backends: names no backend, so no camera would be listed"
                 )
             }
-            ConfigError::Isp { camera, message } | ConfigError::Replay { camera, message } => {
+            ConfigError::Isp { camera, message }
+            | ConfigError::Replay { camera, message }
+            | ConfigError::Preview { camera, message } => {
                 write!(f, "camera {camera}: {message}")
             }
         }
@@ -623,6 +780,12 @@ impl Config {
             settings
                 .check_replay()
                 .map_err(|message| ConfigError::Replay {
+                    camera: camera.clone(),
+                    message,
+                })?;
+            settings
+                .preview_plan(camera)
+                .map_err(|message| ConfigError::Preview {
                     camera: camera.clone(),
                     message,
                 })?;
@@ -749,6 +912,57 @@ mod tests {
             Config::parse("socket_dir = \"/x\"\n[camera.\"a\"]\nformat = \"TOOLONG\"\n"),
             Err(ConfigError::Format { .. })
         ));
+    }
+
+    #[test]
+    fn preview_keys_are_checked_by_name() {
+        let base = "socket_dir = \"/x\"\n[camera.c]\nisp = \"soft\"\n[camera.c.preview]\n";
+        let parse = |keys: &str| Config::parse(&format!("{base}{keys}"));
+        let refused = |keys: &str, needle: &str| {
+            let result = parse(keys);
+            assert!(
+                matches!(&result, Err(ConfigError::Preview { message, .. }) if message.contains(needle)),
+                "{keys:?}: {result:?}"
+            );
+        };
+        if !cfg!(feature = "preview") {
+            refused("", "feature");
+            return;
+        }
+        let config = parse("").expect("the defaults");
+        assert_eq!(
+            config.camera["c"].preview_plan("c"),
+            Ok(Some(PreviewPlan {
+                fps_milli: 2_000,
+                max_width: 640,
+                quality: 60,
+                max_bytes: 65_536,
+                output: 0,
+                topic: "styx.c.preview".to_string(),
+                orion: None,
+            }))
+        );
+        refused("fps_milli = 5001\n", "preview.fps_milli");
+        refused("fps_milli = 0\n", "preview.fps_milli");
+        refused("max_bytes = 98305\n", "preview.max_bytes");
+        refused("quality = 0\n", "preview.quality");
+        refused("max_width = 8\n", "preview.max_width");
+        refused("output = 1\n", "isp_second");
+        refused("topic = \"a/b\"\n", "preview.topic");
+        refused("orion = \"nope://x\"\n", "preview.orion");
+        refused("orion = \"serial:/dev/ttyACM0\"\n", "serial");
+        assert!(parse("orion = \"orion+tcp://10.0.0.2\"\nfps_milli = 5000\n").is_ok());
+        // A preview shows the processed stream.
+        let raw = Config::parse("socket_dir = \"/x\"\n[camera.c]\n[camera.c.preview]\n");
+        assert!(
+            matches!(&raw, Err(ConfigError::Preview { message, .. }) if message.contains("set isp")),
+            "{raw:?}"
+        );
+        // A camera id with characters a topic cannot have needs its own topic name.
+        let odd = Config::parse(
+            "socket_dir = \"/x\"\n[camera.\"cam 0\"]\nisp = \"soft\"\n[camera.\"cam 0\".preview]\n",
+        );
+        assert!(matches!(&odd, Err(ConfigError::Preview { .. })), "{odd:?}");
     }
 
     #[test]

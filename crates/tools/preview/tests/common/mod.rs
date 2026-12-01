@@ -2,6 +2,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(feature = "orion")]
+pub mod orion;
+
 use std::os::unix::net::UnixStream;
 use std::thread;
 

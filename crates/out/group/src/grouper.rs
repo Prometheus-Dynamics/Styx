@@ -380,11 +380,10 @@ impl<T, const N: usize> Grouper<T, N> {
         let mut chosen = [(0_usize, 0_usize); N];
         let mut chosen_len = 0;
         let (mut waiting, mut unmatched, mut absent) = (false, false, false);
-        for index in 0..self.cameras {
+        for (index, lane) in self.lanes.iter().enumerate().take(self.cameras) {
             if index == a {
                 continue;
             }
-            let lane = &self.lanes[index];
             if lane.removed {
                 continue;
             }

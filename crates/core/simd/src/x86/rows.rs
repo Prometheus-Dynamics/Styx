@@ -576,6 +576,85 @@ pub(crate) unsafe fn box2_avx2(top: &[u8], bottom: &[u8], dst: &mut [u8], width:
     blocks * 32
 }
 
+/// # Safety
+/// SSE2 must be available; `top` and `bottom` hold `4 * pairs` bytes, `dst` `2 * pairs` bytes.
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn box2_uv_sse2(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 8;
+    for i in 0..blocks {
+        // SAFETY: 32 bytes (16 UV pairs) of each source row -> 16 bytes (8 UV pairs) of `dst`.
+        unsafe {
+            let (t, b) = (top.as_ptr().add(i * 32), bottom.as_ptr().add(i * 32));
+            let mask = _mm_set1_epi16(0x00FF);
+            let ones = _mm_set1_epi16(1);
+            let two = _mm_set1_epi32(2);
+            let half = |k: usize| {
+                let tv = load(t.add(16 * k));
+                let bv = load(b.add(16 * k));
+                let tu = _mm_madd_epi16(_mm_and_si128(tv, mask), ones);
+                let bu = _mm_madd_epi16(_mm_and_si128(bv, mask), ones);
+                let u = _mm_srli_epi32::<2>(_mm_add_epi32(_mm_add_epi32(tu, bu), two));
+                let tv_hi = _mm_madd_epi16(_mm_srli_epi16::<8>(tv), ones);
+                let bv_hi = _mm_madd_epi16(_mm_srli_epi16::<8>(bv), ones);
+                let v = _mm_srli_epi32::<2>(_mm_add_epi32(_mm_add_epi32(tv_hi, bv_hi), two));
+                (u, v)
+            };
+            let (u0, v0) = half(0);
+            let (u1, v1) = half(1);
+            let u16 = _mm_packs_epi32(u0, u1);
+            let v16 = _mm_packs_epi32(v0, v1);
+            let out = _mm_or_si128(u16, _mm_slli_epi16::<8>(v16));
+            store(dst.as_mut_ptr().add(i * 16), out);
+        }
+    }
+    blocks * 8
+}
+
+/// # Safety
+/// AVX2 must be available; as [`box2_uv_sse2`].
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn box2_uv_avx2(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 16;
+    for i in 0..blocks {
+        // SAFETY: 64 bytes (32 UV pairs) of each source row -> 32 bytes (16 UV pairs) of `dst`.
+        unsafe {
+            let (t, b) = (top.as_ptr().add(i * 64), bottom.as_ptr().add(i * 64));
+            let mask = _mm256_set1_epi16(0x00FF);
+            let ones = _mm256_set1_epi16(1);
+            let two = _mm256_set1_epi32(2);
+            let half = |k: usize| {
+                let tv = _mm256_loadu_si256(t.add(32 * k).cast());
+                let bv = _mm256_loadu_si256(b.add(32 * k).cast());
+                let tu = _mm256_madd_epi16(_mm256_and_si256(tv, mask), ones);
+                let bu = _mm256_madd_epi16(_mm256_and_si256(bv, mask), ones);
+                let u = _mm256_srli_epi32::<2>(_mm256_add_epi32(_mm256_add_epi32(tu, bu), two));
+                let tv_hi = _mm256_madd_epi16(_mm256_srli_epi16::<8>(tv), ones);
+                let bv_hi = _mm256_madd_epi16(_mm256_srli_epi16::<8>(bv), ones);
+                let v =
+                    _mm256_srli_epi32::<2>(_mm256_add_epi32(_mm256_add_epi32(tv_hi, bv_hi), two));
+                (u, v)
+            };
+            let (u0, v0) = half(0);
+            let (u1, v1) = half(1);
+            let u16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(u0, u1));
+            let v16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(v0, v1));
+            let out = _mm256_or_si256(u16, _mm256_slli_epi16::<8>(v16));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i * 32).cast(), out);
+        }
+    }
+    blocks * 16
+}
+
 /// Reverse the 8 16-bit lanes of `v`.
 #[inline(always)]
 unsafe fn rev_u16x8(v: __m128i) -> __m128i {

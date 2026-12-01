@@ -1,8 +1,8 @@
 //! Pure `no_std`, zero-allocation frame reassembler writing directly into a caller-supplied
 //! `&mut [u8]` framebuffer slice.
 //!
-//! Designed for microcontrollers (ESP32-C3/C5/S3/P4) receiving live video frames over Orion
-//! `Bytes` topics into static SRAM or PSRAM framebuffers without a heap allocator or `styx-frame`.
+//! Designed for constrained microcontrollers receiving live video frames over Orion
+//! `Bytes` topics into static framebuffers without a heap allocator or `styx-frame`.
 //! Because [`StaticFrameAssembler::push`] borrows `dst: &mut [u8]` per call, callers can ping-pong
 //! between two static framebuffers cleanly on frame completion.
 

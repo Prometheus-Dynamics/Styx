@@ -221,6 +221,70 @@ pub fn box2_row(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usize) {
     }
 }
 
+/// Averages one 32-bit little-endian word of interleaved UV pairs (`[u0, v0, u1, v1]`) from `top`
+/// and `bottom` into one output `[u, v]` pair in bits `0..16`, rounding half up.
+#[inline(always)]
+const fn box2_uv_one_u32(t: u32, b: u32) -> u32 {
+    const MASK: u32 = 0x00FF_00FF;
+    let tu = (t & MASK).wrapping_add(b & MASK);
+    let tv = ((t >> 8) & MASK).wrapping_add((b >> 8) & MASK);
+    let u = (((tu & 0xFFFF) + (tu >> 16) + 2) >> 2) & 0xFF;
+    let v = (((tv & 0xFFFF) + (tv >> 16) + 2) >> 2) & 0xFF;
+    u | (v << 8)
+}
+
+/// 2x2 box average of two rows of interleaved 2-byte `(U, V)` pairs into `pairs` output pairs
+/// (`pairs * 2` bytes), rounding half up.
+///
+/// Uses a 32-bit SWAR path (2 output pairs / 4 bytes per aligned `u32` store) with an unaligned +
+/// tail fallback.
+pub fn box2_uv_row(top: &[u8], bottom: &[u8], dst: &mut [u8], pairs: usize) {
+    let top = &top[..pairs * 4];
+    let bottom = &bottom[..pairs * 4];
+    let dst = &mut dst[..pairs * 2];
+
+    let quads = pairs / 2;
+    let mut done = 0;
+    if quads > 0
+        && (top.as_ptr() as usize | bottom.as_ptr() as usize | dst.as_ptr() as usize) & 3 == 0
+    {
+        // SAFETY: all three pointers were verified 4-byte aligned above, slice lengths are at least
+        // `quads * 8` (`top`/`bottom`) and `quads * 4` (`dst`), and every bit pattern is a valid
+        // `u32`.
+        let t_words = unsafe { core::slice::from_raw_parts(top.as_ptr().cast::<u32>(), quads * 2) };
+        // SAFETY: same alignment, length, and validity invariants as `t_words`.
+        let b_words =
+            unsafe { core::slice::from_raw_parts(bottom.as_ptr().cast::<u32>(), quads * 2) };
+        // SAFETY: same alignment, length, and validity invariants, and `dst` is uniquely borrowed.
+        let d_words =
+            unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u32>(), quads) };
+
+        for ((d, t), b) in d_words
+            .iter_mut()
+            .zip(t_words.as_chunks::<2>().0)
+            .zip(b_words.as_chunks::<2>().0)
+        {
+            let p0 = box2_uv_one_u32(u32::from_le(t[0]), u32::from_le(b[0]));
+            let p1 = box2_uv_one_u32(u32::from_le(t[1]), u32::from_le(b[1]));
+            *d = (p0 | (p1 << 16)).to_le();
+        }
+        done = quads * 2;
+    }
+
+    for ((d, t), b) in dst[done * 2..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(top[done * 4..].as_chunks::<4>().0)
+        .zip(bottom[done * 4..].as_chunks::<4>().0)
+    {
+        let u = t[0] as u16 + t[2] as u16 + b[0] as u16 + b[2] as u16;
+        let v = t[1] as u16 + t[3] as u16 + b[1] as u16 + b[3] as u16;
+        d[0] = ((u + 2) >> 2) as u8;
+        d[1] = ((v + 2) >> 2) as u8;
+    }
+}
+
 /// Pixel order reversed: `dst[i] = src[width - 1 - i]` for `bpp`-byte pixels.
 pub fn reverse_row(src: &[u8], dst: &mut [u8], width: usize, bpp: usize) {
     for (i, d) in dst[..width * bpp].chunks_exact_mut(bpp).enumerate() {

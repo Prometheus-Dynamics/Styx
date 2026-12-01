@@ -8,3 +8,6 @@ mod common;
 mod preview;
 #[path = "proof.rs"]
 mod proof;
+#[cfg(feature = "orion")]
+#[path = "orion.rs"]
+mod topic;

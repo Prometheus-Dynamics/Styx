@@ -7,19 +7,38 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
+
+[features]
+default = []
+# The preview as an Orion topic: a header and a JPEG per sample, encoded only while subscribed.
+orion = ["dep:orion", "dep:shm-sample-time"]
 
 [dependencies]
 styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame" }
 styx-jpeg = { path = "../../codec/jpeg" }
+styx-simd = { path = "../../core/simd" }
 styx-socket = { path = "../../out/socket" }
+orion = { workspace = true, optional = true, features = ["topics"] }
+shm-sample-time = { workspace = true, optional = true }
 
 [dev-dependencies]
 shm-ring = { workspace = true }
+# The in-process comm core the Orion test starts, as styx-orion's tests do.
+orion-broker = { workspace = true }
+orion-server = { workspace = true }
+orion-unix = { workspace = true }
+tempfile = { workspace = true }
+tokio = { version = "1.53.2", default-features = false, features = ["rt", "macros", "net", "time", "sync"] }
 
 [lints]
 workspace = true
+
+[[test]]
+# Its own process: it counts allocations on every thread named `styx-preview`.
+name = "steady"
+path = "tests/steady.rs"
+required-features = ["orion"]
 
 [[test]]
 name = "all"

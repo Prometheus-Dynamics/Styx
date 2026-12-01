@@ -298,7 +298,7 @@ fn check_stream(name: &str, stream: &[u8], expect: &str) {
                 let lists = dpb
                     .lists(&h, sps, current.pic.poc)
                     .unwrap_or_else(|e| panic!("{ctx}: {e}"));
-                for list in 0..2 {
+                for (list, expected_list) in e.lists.iter().enumerate() {
                     let got: Vec<i64> = lists
                         .list(list)
                         .iter()
@@ -309,7 +309,7 @@ fn check_stream(name: &str, stream: &[u8], expect: &str) {
                                 .stamp_ns as i64
                         })
                         .collect();
-                    assert_eq!(got, e.lists[list], "{ctx}: reference picture list {list}");
+                    assert_eq!(&got, expected_list, "{ctx}: reference picture list {list}");
                 }
             }
             _ => {}

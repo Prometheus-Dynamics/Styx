@@ -75,9 +75,9 @@ fn layout_message(desc: &AvDrmFrame) -> String {
         "DRM PRIME frame is {} object(s) in {} layer(s):",
         desc.nb_objects, desc.nb_layers
     );
-    for layer in 0..layers as usize {
-        let planes = desc.layers[layer].nb_planes.clamp(0, DRM_MAX as c_int) as usize;
-        let objects_of: Vec<c_int> = desc.layers[layer].planes[..planes]
+    for (layer, desc_layer) in desc.layers.iter().enumerate().take(layers as usize) {
+        let planes = desc_layer.nb_planes.clamp(0, DRM_MAX as c_int) as usize;
+        let objects_of: Vec<c_int> = desc_layer.planes[..planes]
             .iter()
             .map(|plane| plane.object_index)
             .collect();

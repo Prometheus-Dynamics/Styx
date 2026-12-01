@@ -114,6 +114,16 @@ pub(super) fn box2_row(
     done(unsafe { rows::box2(top, bottom, dst, width) })
 }
 
+pub(super) fn box2_uv_row(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: as above.
+    done(unsafe { rows::box2_uv(top, bottom, dst, pairs) })
+}
+
 pub(super) fn reverse_row(
     src: &[u8],
     dst: &mut [u8],

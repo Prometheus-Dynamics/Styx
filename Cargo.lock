@@ -4554,11 +4554,19 @@ dependencies = [
 name = "styx-preview"
 version = "2.0.2-dev"
 dependencies = [
+ "orion",
+ "orion-broker",
+ "orion-server",
+ "orion-unix",
  "shm-ring",
+ "shm-sample-time",
  "styx-format",
  "styx-frame",
  "styx-jpeg",
+ "styx-simd",
  "styx-socket",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -4641,6 +4649,10 @@ dependencies = [
  "lemnos-linux-sys",
  "lemnos-sim",
  "lemnosd",
+ "orion",
+ "orion-broker",
+ "orion-server",
+ "orion-unix",
  "png",
  "serde",
  "shm-ring",
@@ -4655,6 +4667,7 @@ dependencies = [
  "styx-native-controls",
  "styx-native-run",
  "styx-pisp",
+ "styx-preview",
  "styx-record",
  "styx-select",
  "styx-settings",
@@ -4664,6 +4677,7 @@ dependencies = [
  "styx-tuning",
  "styx-v4l2",
  "tempfile",
+ "tokio",
  "toml",
 ]
 

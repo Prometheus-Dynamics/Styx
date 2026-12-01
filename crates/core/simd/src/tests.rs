@@ -232,6 +232,50 @@ fn dispatchers_match_the_oracle() {
         yuyv_chroma_row(&top, &bottom, &mut got, width);
         scalar::yuyv_chroma_row(&top, &bottom, &mut want, width);
         assert_eq!(got, want, "yuyv chroma width {width}");
+        let (uv_top, uv_bot) = (bytes(width * 4, 3), bytes(width * 4, 4));
+        let (mut uv_got, mut uv_want) = (vec![0; width * 2], vec![0; width * 2]);
+        box2_uv_row(&uv_top, &uv_bot, &mut uv_got, width);
+        scalar::box2_uv_row(&uv_top, &uv_bot, &mut uv_want, width);
+        assert_eq!(uv_got, uv_want, "box2_uv pairs {width}");
+    }
+}
+
+#[test]
+fn scalar_box2_uv_swar_matches_naive_oracle() {
+    fn naive(top: &[u8], bottom: &[u8], dst: &mut [u8], pairs: usize) {
+        for i in 0..pairs {
+            let u = top[i * 4] as u16
+                + top[i * 4 + 2] as u16
+                + bottom[i * 4] as u16
+                + bottom[i * 4 + 2] as u16;
+            let v = top[i * 4 + 1] as u16
+                + top[i * 4 + 3] as u16
+                + bottom[i * 4 + 1] as u16
+                + bottom[i * 4 + 3] as u16;
+            dst[i * 2] = ((u + 2) >> 2) as u8;
+            dst[i * 2 + 1] = ((v + 2) >> 2) as u8;
+        }
+    }
+
+    let top_buf = bytes(280, 17);
+    let bot_buf = bytes(280, 41);
+    let mut got_buf = [0u8; 140];
+    let mut want_buf = [0u8; 140];
+    for pairs in 0..=67 {
+        for off_t in 0..4 {
+            for off_b in 0..4 {
+                for off_d in 0..4 {
+                    let t = &top_buf[off_t..off_t + pairs * 4];
+                    let b = &bot_buf[off_b..off_b + pairs * 4];
+                    let g = &mut got_buf[off_d..off_d + pairs * 2];
+                    let w = &mut want_buf[off_d..off_d + pairs * 2];
+                    g.fill(0xaa);
+                    scalar::box2_uv_row(t, b, g, pairs);
+                    naive(t, b, w, pairs);
+                    assert_eq!(g, w, "pairs={pairs} off=({off_t},{off_b},{off_d})");
+                }
+            }
+        }
     }
 }
 
@@ -331,6 +375,20 @@ mod x86_leaves {
             box2_leaf("box2 sse2", |t, b, d, w| unsafe {
                 rows::box2_sse2(t, b, d, w)
             });
+            for pairs in widths() {
+                let (t, b) = (bytes(pairs * 4, 19), bytes(pairs * 4, 23));
+                let (mut got, mut want) = (vec![0xaa; pairs * 2], vec![0; pairs * 2]);
+                // SAFETY: SSE2 detected above; buffers sized for `pairs`.
+                let done = unsafe { rows::box2_uv_sse2(&t, &b, &mut got, pairs) };
+                scalar::box2_uv_row(
+                    &t[done * 4..],
+                    &b[done * 4..],
+                    &mut got[done * 2..],
+                    pairs - done,
+                );
+                scalar::box2_uv_row(&t, &b, &mut want, pairs);
+                assert_eq!(got, want, "box2_uv sse2 pairs {pairs}");
+            }
             // SAFETY: the enclosing test detected this leaf's feature before running it; the buffers are sized for the widths it passes.
             chroma_leaf("yuyv chroma sse2", |t, b, d, w| unsafe {
                 rows::yuyv_chroma_sse2(t, b, d, w)
@@ -475,6 +533,20 @@ mod x86_leaves {
             box2_leaf("box2 avx2", |t, b, d, w| unsafe {
                 rows::box2_avx2(t, b, d, w)
             });
+            for pairs in widths() {
+                let (t, b) = (bytes(pairs * 4, 31), bytes(pairs * 4, 37));
+                let (mut got, mut want) = (vec![0xaa; pairs * 2], vec![0; pairs * 2]);
+                // SAFETY: AVX2 detected above; buffers sized for `pairs`.
+                let done = unsafe { rows::box2_uv_avx2(&t, &b, &mut got, pairs) };
+                scalar::box2_uv_row(
+                    &t[done * 4..],
+                    &b[done * 4..],
+                    &mut got[done * 2..],
+                    pairs - done,
+                );
+                scalar::box2_uv_row(&t, &b, &mut want, pairs);
+                assert_eq!(got, want, "box2_uv avx2 pairs {pairs}");
+            }
             // SAFETY: the enclosing test detected this leaf's feature before running it; the buffers are sized for the widths it passes.
             chroma_leaf("yuyv chroma avx2", |t, b, d, w| unsafe {
                 rows::yuyv_chroma_avx2(t, b, d, w)

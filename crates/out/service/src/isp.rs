@@ -518,8 +518,19 @@ impl Out {
         FrameEntry::new(raw.id(), raw.timestamp_ns(), self.media, self.layouts)
     }
 
-    /// Publishes the picture with its metadata `blob`, stamped [`Hop::Queued`] now.
-    fn publish(&mut self, lease: FrameLease<()>, blob: &mut [u8], slot: &Slot) {
+    /// Publishes the picture with its metadata `blob`, stamped [`Hop::Queued`] now, and offers it
+    /// to the camera's preview (`meta` is the raw frame's) when it shows this output.
+    fn publish(
+        &mut self,
+        lease: FrameLease<()>,
+        blob: &mut [u8],
+        slot: &Slot,
+        #[cfg_attr(not(feature = "preview"), allow(unused_variables))] meta: &FrameMetadata,
+    ) {
+        #[cfg(feature = "preview")]
+        if let Some(preview) = &slot.preview {
+            preview.offer(self.k, &lease, meta);
+        }
         Hop::Queued.stamp(blob, styx_socket::clock_ns());
         let dropped = self.producer.publish_with(lease, blob).is_err();
         self.producer.reclaim();
@@ -1210,7 +1221,7 @@ impl Stage {
             match out.pool.acquire_at(index, out.entry(raw)) {
                 Ok(published) => {
                     out.shadow[index] = Some(lease);
-                    out.publish(published, &mut self.blob[..len], slot);
+                    out.publish(published, &mut self.blob[..len], slot, &meta);
                 }
                 Err(_) => slot.isp_published(k, true, out.producer.stats().readers),
             }
@@ -1254,7 +1265,7 @@ impl Stage {
                 continue;
             }
             Hop::IspDone.stamp(&mut self.blob[..len], styx_socket::clock_ns());
-            out.publish(lease, &mut self.blob[..len], slot);
+            out.publish(lease, &mut self.blob[..len], slot, raw.meta());
             counted |= gathering;
             made = true;
         }
@@ -1368,7 +1379,7 @@ mod hold_tests {
     }
 
     #[test]
-    fn the_raze_receivers_nine_buffers_take_a_hand_off_of_one_and_leave_raw_readers_one_frame() {
+    fn nine_receiver_buffers_take_a_hand_off_of_one_and_leave_raw_readers_one_frame() {
         // B = 9: Lemnos's producer keeps 4, Styx may hold 5; the camera keeps 9 - 5 + 1 = 5.
         assert_eq!(native_base(9), 5);
         let hold = hold_for(9, 5).expect("fits");

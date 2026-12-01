@@ -1,34 +1,37 @@
-//! One source frame to one published JPEG: the planes are read in place, the JPEG is written
-//! straight into a buffer of the producer's ring, and the buffer is published. No copy.
+//! One source frame to one published JPEG: the planes are read in place (or scaled into the
+//! preview's planes, made once), the JPEG is written straight into a buffer of the output, and the
+//! buffer is published. No copy of the source.
 
-use styx_format::{FourCc, MediaFormat};
+use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{FrameEntry, FrameLease, Layouts, PlaneLayout};
 use styx_jpeg::{JpegEncoder, PlanarInput};
 use styx_socket::{BeginError, Producer};
 
-/// Why one frame did not reach the ring.
+use crate::scale::{Downscale, dims};
+
+/// Why one frame did not reach the output.
 #[derive(Debug)]
 pub(crate) enum Failure {
     /// Every buffer of the output ring is in use: the frame is dropped and counted.
     NoBuffer,
-    /// The source frame cannot be encoded (format, planes, readability, or the output buffer
-    /// refused the frame).
+    /// The frame's format or planes are not ones the encoder takes.
     Refused,
-    /// The encoder failed (the JPEG did not fit the buffer, or the output is not writable).
+    /// The output's buffer could not be written.
     Encode,
-    /// The ring refused the publish.
+    /// The JPEG did not fit the output's buffer or size limit. (The only way the encoder fails:
+    /// a frame it cannot take was refused on offer.)
+    TooBig,
+    /// The output refused the frame.
     Publish,
 }
 
-/// Encodes `frame` and publishes it. Returns the JPEG's length in bytes.
-///
-/// `capacity` is the payload of one output buffer; a JPEG longer than that is an encode failure.
-pub(crate) fn encode_publish<M>(
-    producer: &mut Producer,
-    encoder: &mut JpegEncoder,
+/// Runs `f` on the frame's planes as the encoder takes them, scaled by `scale` when the frame is
+/// wider than the preview.
+pub(crate) fn with_input<M, R>(
     frame: &FrameLease<M>,
-    capacity: usize,
-) -> Result<usize, Failure> {
+    scale: &mut Downscale,
+    f: impl FnOnce(&PlanarInput<'_>) -> Result<R, Failure>,
+) -> Result<R, Failure> {
     let format = *frame.format();
     let width = format.resolution.width.get() as usize;
     let height = format.resolution.height.get() as usize;
@@ -69,37 +72,46 @@ pub(crate) fn encode_publish<M>(
         }
         _ => return Err(Failure::Refused),
     };
+    match scale.apply(&input) {
+        Some(scaled) => f(&scaled),
+        None => f(&input),
+    }
+}
 
-    // The buffer is taken for the largest JPEG; the real length is set once it is written.
-    let layouts =
-        Layouts::new(&[PlaneLayout::new(0, capacity, capacity)]).ok_or(Failure::Refused)?;
-    let entry = FrameEntry::new(
-        frame.id(),
-        frame.timestamp_ns(),
-        MediaFormat::new(FourCc::MJPG, format.resolution, format.color, format.range),
-        layouts,
-    );
-    let mut out = producer.begin(entry).map_err(|err| match err {
-        BeginError::NoFreeBuffer => Failure::NoBuffer,
-        BeginError::Frame(_) => Failure::Refused,
-    })?;
-
-    let len = {
-        let mut planes = out.write().ok_or(Failure::Encode)?;
-        let dst = planes.plane(0).ok_or(Failure::Encode)?;
-        encoder
-            .encode_fixed(&input, dst.data)
-            .map_err(|_| Failure::Encode)?
-    };
-
-    let layouts = Layouts::new(&[PlaneLayout::new(0, len, len)]).ok_or(Failure::Encode)?;
-    out.set_entry(FrameEntry::new(
-        frame.id(),
-        frame.timestamp_ns(),
-        MediaFormat::new(FourCc::MJPG, format.resolution, format.color, format.range),
-        layouts,
-    ))
-    .map_err(|_| Failure::Encode)?;
-    producer.publish(out).map_err(|_| Failure::Publish)?;
-    Ok(len)
+/// Encodes `frame` into a buffer of `producer`'s ring and publishes it. The bytes written.
+pub(crate) fn encode_publish<M>(
+    producer: &mut Producer,
+    encoder: &mut JpegEncoder,
+    scale: &mut Downscale,
+    frame: &FrameLease<M>,
+    capacity: usize,
+) -> Result<usize, Failure> {
+    let format = *frame.format();
+    with_input(frame, scale, |input| {
+        let (w, h) = dims(input);
+        let resolution = Resolution::new(w as u32, h as u32).ok_or(Failure::Refused)?;
+        let jpeg = |len| {
+            let layouts = Layouts::new(&[PlaneLayout::new(0, len, len)]).ok_or(Failure::Encode)?;
+            Ok(FrameEntry::new(
+                frame.id(),
+                frame.timestamp_ns(),
+                MediaFormat::new(FourCc::MJPG, resolution, format.color, format.range),
+                layouts,
+            ))
+        };
+        let mut out = producer.begin(jpeg(capacity)?).map_err(|err| match err {
+            BeginError::NoFreeBuffer => Failure::NoBuffer,
+            BeginError::Frame(_) => Failure::Refused,
+        })?;
+        let len = {
+            let mut planes = out.write().ok_or(Failure::Encode)?;
+            let dst = planes.plane(0).ok_or(Failure::Encode)?;
+            encoder
+                .encode_fixed(input, dst.data)
+                .map_err(|_| Failure::TooBig)?
+        };
+        out.set_entry(jpeg(len)?).map_err(|_| Failure::Encode)?;
+        producer.publish(out).map_err(|_| Failure::Publish)?;
+        Ok(len)
+    })
 }

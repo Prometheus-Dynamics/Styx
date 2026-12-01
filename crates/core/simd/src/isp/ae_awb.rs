@@ -28651,9 +28651,7 @@ mod tests {
         // 1% bright outlier at 248.
         let mut h = Histogram256::empty();
         h.bins[8] = 100;
-        for v in 50..=150 {
-            h.bins[v] = 97;
-        }
+        h.bins[50..=150].fill(97);
         h.bins[248] = 103;
         h.total = h.bins.iter().sum();
 
