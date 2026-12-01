@@ -129,6 +129,8 @@ step() {
   fi
   echo "==> $label"
   start=$SECONDS
+  local load_start load_end
+  read -r load_start _ < "$step_loadavg"
   step_count=$((step_count + 1))
   tmp="$step_tmp_root/$step_count"
   mkdir "$tmp"
@@ -154,18 +156,38 @@ step() {
   # or before its trap was set, was lost, and the gate waited on it for the whole bound. It is a
   # new shell (not a subshell, which would hold the gate's EXIT trap) that watches the step every
   # 50 ms and ends by itself once the step has.
+  # The bound is in fair-share seconds, not wall seconds (docs/gate.md, "Step bounds under load"):
+  # each wall second counts min(1, CPUs / 1-minute load), the share of a CPU a runnable thread
+  # gets on this shared PC, so a load of 130 on 26 CPUs stretches a step's wall time 5x and its
+  # bound with it. A step that waits on something (a lock, a fetch) is still stopped: its
+  # fair-share seconds run on whether it uses the CPU or not. A hard stop at 10x the bound in
+  # wall seconds holds whatever the load.
   over="$step_tmp_root/$step_count.over"
-  bash -c 'end=$((SECONDS + $1)); while kill -0 "$3" 2> /dev/null; do
-      if [ "$SECONDS" -ge "$end" ]; then : > "$2"; kill -TERM -- "-$3" 2> /dev/null; exit 0; fi
-      sleep 0.05; done' timer "$bound" "$over" "$pid" &
+  bash -c 'bound=$1 over=$2 pid=$3 ncpu=$4 loadavg=$5
+      budget=$((bound * 100)) used=0 start=$SECONDS last=$SECONDS hard=$((SECONDS + bound * 10))
+      while kill -0 "$pid" 2> /dev/null; do
+        now=$SECONDS
+        if [ "$now" -gt "$last" ]; then
+          read -r l1 _ < "$loadavg"; l=$((10#${l1//[.,]/}))
+          if [ "$l" -le $((ncpu * 100)) ]; then share=100; else share=$((ncpu * 10000 / l)); fi
+          used=$((used + (now - last) * share)); last=$now
+          if [ "$used" -ge "$budget" ] || [ "$now" -ge "$hard" ]; then
+            printf "%d.%02d %d %s\n" $((used / 100)) $((used % 100)) $((now - start)) "$l1" > "$over"
+            kill -TERM -- "-$pid" 2> /dev/null; exit 0
+          fi
+        fi
+        sleep 0.05; done' timer "$bound" "$over" "$pid" "$step_ncpu" "$step_loadavg" &
   timer=$!
   wait "$pid" || status=$?
   t_wait=$EPOCHREALTIME
   wait "$timer" 2> /dev/null || true
   t_timer=$EPOCHREALTIME
   if [ -e "$over" ]; then
+    local fair="?" wall="?" load_stop="?"
+    read -r fair wall load_stop < "$over" || true
     rm -f "$over"
-    echo "gate: step \"$label\" passed its bound of $bound s: stopping it" >&2
+    echo "gate: step \"$label\" passed its bound of $bound fair-share s ($fair fair-share s in $wall s wall; load1 $load_start at start, $load_stop at the stop, on $step_ncpu CPUs): stopping it" >&2
+    step_group_report "$pid" >&2
     stop_group "$pid"
     exit 1
   fi
@@ -214,6 +236,8 @@ step() {
   fi
   local tenths=$(( ((after - before) * 10 + clk_tck / 2) / clk_tck ))
   echo "    $label: $((SECONDS - start)) s, $((tenths / 10)).$((tenths % 10)) CPU-s"
+  read -r load_end _ < "$step_loadavg"
+  echo "    load1 $load_start at start, $load_end at end, on $step_ncpu CPUs"
   return "$status"
 }
 # A failing command, then a passing one: a step's status must be the failing one's (errexit inside
@@ -237,6 +261,28 @@ planted_orphan() {
 # Into variable $2, in clock ticks (clk_tck a second), from stat file $1 (/proc/<pid>/stat), read
 # with builtins: no subshell, no awk.
 clk_tck=$(getconf CLK_TCK)
+# The CPUs the gate may use (its affinity, `taskset -c 6-31` here: 26) and where the step bounds
+# read the load (scripts/gate-selftest.sh can point it at a file of its own).
+step_ncpu=$(nproc)
+step_loadavg=${STYX_GATE_LOADAVG:-/proc/loadavg}
+# What a step stopped at its bound was doing, for the log: each process of its group with its
+# state (R running, S sleeping, D waiting on the disk), what it sleeps in (wchan), its CPU time
+# and its age, then the group's CPU so far (user + system, its reaped children's included). A
+# starved step shows R and CPU close to its fair share; a stuck one shows S or D and little CPU.
+step_group_report() {
+  local pids stat f ticks=0 p
+  pids=$(pgrep -g "$1" | tr '\n' ',' ) || true
+  pids=${pids%,}
+  [ -n "$pids" ] || { echo "    (the group had already ended)"; return 0; }
+  ps -o pid=,stat=,wchan:24=,time=,etime=,args= -p "$pids" 2> /dev/null | cut -c1-220 | sed 's/^/    /' || true
+  for p in ${pids//,/ }; do
+    read -r stat 2> /dev/null < "/proc/$p/stat" || continue
+    read -ra f <<< "${stat##*) }"
+    ticks=$(( ticks + f[11] + f[12] + f[13] + f[14] ))
+  done
+  local tenths=$(( (ticks * 10 + clk_tck / 2) / clk_tck ))
+  echo "    the group's CPU so far: $((tenths / 10)).$((tenths % 10)) CPU-s"
+}
 child_cpu() {
   local stat f
   read -r stat < "$1"
@@ -723,6 +769,8 @@ fi
 # cold target (after a disk cleanup, no seed) took riscv32imc past it at load 58, the ten checks
 # building in turn on the lane's one build-directory and package-cache lock (GATE-BOUND-COLD).
 # Slowest green, the build: 55 s cold (thumbv7em, load 100), so 180 s. The checks: 4 s warm.
+# Bounds are fair-share seconds (step()): gate-s1a-2 (2026-12-01) stopped the thumbv7em build at
+# 180 s wall with seven of its eight crates built at load1 99 -> 137, starved, not stuck.
 bare_lanes() {
   for target in thumbv7em-none-eabihf riscv32imac-unknown-none-elf riscv32imc-unknown-none-elf; do
     variant="bare:${target%%-*}"

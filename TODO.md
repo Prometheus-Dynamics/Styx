@@ -362,3 +362,21 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   - Not one of the six, but Q17's failure shows one link failure (ENOENT) at its start: possibly
     the same producer-not-yet-bound race. Look there first when it shows again.
   The load-sensitive asserts are four now: channels.rs:486, isp.rs:445, isp.rs:556, read.rs:231.
+- [x] Q19 Gate: steps stopped on wall-clock bounds under load (gate-s1a-2, 55fd3175, 2026-12-01).
+  The gate was red with every test passing (1305 passed, 12 skipped) and two steps stopped at their
+  wall bounds. Load1 99 at the start, 137 at the end (5-min 98.8 -> 133.7), nice 10, 26 CPUs.
+  - `bare:thumbv7em` "no_std builds": 180 s bound, stopped with seven of eight crates built
+    (aaa 45 s, controller 16, controls 58, format 19, frame 13, math 2, nostd-smoke 13; simd still
+    building). riscv32imac and riscv32imc were then not run. Starved: it built at its share.
+  - `host:checks` "one source for every shm crate": 60 s bound, stopped after printing its full
+    result ("7 shm crates, one source each; 144 Lemnos crates, all at 07d6f06b"). The script does
+    nothing after that line but exit (Python flushes at exit). The same script takes 1.4 s wall and
+    0.9 CPU-s at load 129 alone, and took 7 s in gate-s1a-1, so it spent well over its CPU need
+    waiting. On what is unknown: it captured cargo's stderr, where a lock wait or a fetch would show.
+  Fixed: bounds count fair-share seconds, min(1, CPUs / load1) per wall second, with a hard stop at
+  10x (docs/gate.md "Step bounds under load"). A stopped step logs its fair-share and wall seconds,
+  load1 at start and stop, and each process of its group with state, wchan and CPU; every step logs
+  load1 at start and end. one-shm.py lets cargo's stderr through and times each cargo call.
+  Not fixed here, seen in the same gate: filling the gate's cargo homes took 1,681 s
+  ("Updating git repository" for Lemnos and Orion, new revs) before any lane started; the lanes
+  ran 573 s. The fetch has no bound and no progress line.

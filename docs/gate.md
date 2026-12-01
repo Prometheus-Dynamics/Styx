@@ -75,6 +75,28 @@ sets the others and fails a lane, by name, whose home is missing. The gate never
 ~/.cargo. CARGO_HOME is keyed like any CARGO_ variable (one path, one key); the seeds' key holds it
 too. CI keeps the runner's CARGO_HOME (rust-cache's), and STYX_OWN_CARGO_HOME=0 keeps the caller's.
 
+## Step bounds under load
+
+Every step has a bound, about three times its slowest green time, and past it the step's process
+group is stopped and the lane fails. The bound is counted in fair-share seconds, not wall seconds:
+each wall second counts min(1, CPUs / 1-minute load), the share of a CPU a runnable thread gets
+when the PC is shared. Parallel builds of other projects are normal here, so load around 130 is
+normal, and on the gate's 26 CPUs (`taskset -c 6-31`) it stretches a step's wall time about 5x;
+the bound stretches with it and keeps its 3x margin. At load 26 or under it is the wall bound.
+
+A step stuck on something (a lock, a fetch, a dead child) is still stopped: its fair-share seconds
+run whether it uses the CPU or not. That is why the bound is not the step's own CPU time, which a
+stuck step never spends. A hard stop at 10x the bound in wall seconds holds whatever the load.
+
+Every step's log has its wall time and CPU time (user + system), then `load1 A at start, B at end,
+on N CPUs`. A stopped step's line says its bound, the fair-share and wall seconds it ran, and load1
+at its start and at the stop; then each process of its group with its state (R running, S sleeping,
+D waiting on the disk), what it sleeps in (wchan), its CPU time and age, and the group's CPU so
+far. Starved: R, and CPU near its share. Stuck: S or D, little CPU, and the wchan says on what.
+
+Found by gate-s1a-2 (2026-12-01): two steps stopped at their wall bounds at load1 99 -> 137 with
+nothing wrong in them (TODO.md, "Gate: steps stopped on wall-clock bounds under load").
+
 ## A failing step fails its lane
 
 Every lane's status comes from its own pass mark, written after its last step, and from the gate's
