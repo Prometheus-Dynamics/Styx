@@ -793,16 +793,13 @@ pub fn bayer8_full_luma_band(
     height: usize,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if y_range.is_empty() || width == 0 || height == 0 {
+    if y_range.is_empty() || y_range.end > height || width == 0 || height == 0 {
         return;
     }
-    let start = y_range.start;
+    if src_stride < width || dst_stride < width {
+        return;
+    }
+    let mut dst_off = 0usize;
     for y in y_range {
         let (y0, y1) = if y + 1 < height {
             (y, y + 1)
@@ -811,10 +808,16 @@ pub fn bayer8_full_luma_band(
         } else {
             (0, 0)
         };
-        let top = &src[y0 * src_stride..];
-        let bot = &src[y1 * src_stride..];
-        let out = &mut dst_band[(y - start) * dst_stride..];
-        bayer8_full_luma_row(top, bot, out, width);
+        let top_off = y0.saturating_mul(src_stride);
+        let bot_off = y1.saturating_mul(src_stride);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(top_off..top_off + width),
+            src.get(bot_off..bot_off + width),
+            dst_band.get_mut(dst_off..dst_off + width),
+        ) {
+            bayer8_full_luma_row(top, bot, out, width);
+        }
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
@@ -1029,16 +1032,16 @@ pub fn bayer8_full_rgb565_le_band(
     pattern: CfaOrder,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if y_range.is_empty() || width == 0 || height == 0 {
+    if y_range.is_empty() || y_range.end > height || width == 0 || height == 0 {
         return;
     }
-    let start = y_range.start;
+    let Some(dst_row_bytes) = width.checked_mul(2) else {
+        return;
+    };
+    if src_stride < width || dst_stride < dst_row_bytes {
+        return;
+    }
+    let mut dst_off = 0usize;
     for y in y_range {
         let (y0, y1) = if y + 1 < height {
             (y, y + 1)
@@ -1047,10 +1050,16 @@ pub fn bayer8_full_rgb565_le_band(
         } else {
             (0, 0)
         };
-        let top = &src[y0 * src_stride..];
-        let bot = &src[y1 * src_stride..];
-        let out = &mut dst_band[(y - start) * dst_stride..];
-        bayer8_full_rgb565_le_row(top, bot, out, width, pattern, (y0 & 1) != 0);
+        let top_off = y0.saturating_mul(src_stride);
+        let bot_off = y1.saturating_mul(src_stride);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(top_off..top_off + width),
+            src.get(bot_off..bot_off + width),
+            dst_band.get_mut(dst_off..dst_off + dst_row_bytes),
+        ) {
+            bayer8_full_rgb565_le_row(top, bot, out, width, pattern, (y0 & 1) != 0);
+        }
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
@@ -1071,16 +1080,16 @@ pub fn bayer8_full_rgb565_be_band(
     pattern: CfaOrder,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if y_range.is_empty() || width == 0 || height == 0 {
+    if y_range.is_empty() || y_range.end > height || width == 0 || height == 0 {
         return;
     }
-    let start = y_range.start;
+    let Some(dst_row_bytes) = width.checked_mul(2) else {
+        return;
+    };
+    if src_stride < width || dst_stride < dst_row_bytes {
+        return;
+    }
+    let mut dst_off = 0usize;
     for y in y_range {
         let (y0, y1) = if y + 1 < height {
             (y, y + 1)
@@ -1089,10 +1098,16 @@ pub fn bayer8_full_rgb565_be_band(
         } else {
             (0, 0)
         };
-        let top = &src[y0 * src_stride..];
-        let bot = &src[y1 * src_stride..];
-        let out = &mut dst_band[(y - start) * dst_stride..];
-        bayer8_full_rgb565_be_row(top, bot, out, width, pattern, (y0 & 1) != 0);
+        let top_off = y0.saturating_mul(src_stride);
+        let bot_off = y1.saturating_mul(src_stride);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(top_off..top_off + width),
+            src.get(bot_off..bot_off + width),
+            dst_band.get_mut(dst_off..dst_off + dst_row_bytes),
+        ) {
+            bayer8_full_rgb565_be_row(top, bot, out, width, pattern, (y0 & 1) != 0);
+        }
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
@@ -1193,57 +1208,78 @@ const fn quad_rgb565_wb_one(
 }
 
 #[inline(always)]
-const fn full_rgb565_wb_pair<const PATTERN: u8, const BIG_ENDIAN: bool>(
-    t0: u8,
-    t1: u8,
-    t2: u8,
+fn cfa_row_pair_and_luts<'a, T>(
+    top: &'a [T],
+    bot: &'a [T],
+    pattern: CfaOrder,
+    lut: &'a Rgb565WbLut,
+) -> (&'a [T], &'a [T], &'a [u16; 256], &'a [u16; 256]) {
+    match pattern {
+        CfaOrder::Rggb => (top, bot, &lut.r, &lut.b),
+        CfaOrder::Bggr => (top, bot, &lut.b, &lut.r),
+        CfaOrder::Gbrg => (bot, top, &lut.r, &lut.b),
+        CfaOrder::Grbg => (bot, top, &lut.b, &lut.r),
+    }
+}
+
+type QuadRowsAndLuts<'a, T> = (
+    &'a [T],
+    &'a [T],
+    &'a [T],
+    &'a [T],
+    &'a [u16; 256],
+    &'a [u16; 256],
+);
+
+#[inline(always)]
+fn cfa_quad_rows_and_luts<'a, T>(
+    r0: &'a [T],
+    r1: &'a [T],
+    r2: &'a [T],
+    r3: &'a [T],
+    pattern: CfaOrder,
+    lut: &'a Rgb565WbLut,
+) -> QuadRowsAndLuts<'a, T> {
+    match pattern {
+        CfaOrder::Rggb => (r0, r1, r2, r3, &lut.r, &lut.b),
+        CfaOrder::Bggr => (r0, r1, r2, r3, &lut.b, &lut.r),
+        CfaOrder::Gbrg => (r1, r0, r3, r2, &lut.r, &lut.b),
+        CfaOrder::Grbg => (r1, r0, r3, r2, &lut.b, &lut.r),
+    }
+}
+
+#[inline(always)]
+const fn quad_rgb565_wb_one_sym(
+    a0: u8,
+    a1: u8,
+    b0: u8,
+    b1: u8,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
+) -> u32 {
+    let g = ((a1 as u16 + b0 as u16 + 1) >> 1) as usize;
+    (lut_a[a0 as usize] | lut_g[g] | lut_b[b1 as usize]) as u32
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+const fn full_rgb565_wb_pair_sym<const BIG_ENDIAN: bool>(
+    a0: u8,
+    a1: u8,
+    a2: u8,
     b0: u8,
     b1: u8,
     b2: u8,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) -> u32 {
-    let (p0, p1) = match PATTERN {
-        // RGGB: top=[R0, G0, R1], bot=[G2, B0, G3]
-        0 => {
-            let b_bits = lut.b[b1 as usize];
-            let g0 = ((t1 as u16 + b0 as u16 + 1) >> 1) as u8;
-            let g1 = ((t1 as u16 + b2 as u16 + 1) >> 1) as u8;
-            (
-                (lut.r[t0 as usize] | lut.g[g0 as usize] | b_bits) as u32,
-                (lut.r[t2 as usize] | lut.g[g1 as usize] | b_bits) as u32,
-            )
-        }
-        // BGGR: top=[B0, G0, B1], bot=[G2, R0, G3]
-        1 => {
-            let r_bits = lut.r[b1 as usize];
-            let g0 = ((t1 as u16 + b0 as u16 + 1) >> 1) as u8;
-            let g1 = ((t1 as u16 + b2 as u16 + 1) >> 1) as u8;
-            (
-                (r_bits | lut.g[g0 as usize] | lut.b[t0 as usize]) as u32,
-                (r_bits | lut.g[g1 as usize] | lut.b[t2 as usize]) as u32,
-            )
-        }
-        // GRBG: top=[G0, R0, G1], bot=[B0, G2, B1]
-        2 => {
-            let r_bits = lut.r[t1 as usize];
-            let g0 = ((t0 as u16 + b1 as u16 + 1) >> 1) as u8;
-            let g1 = ((t2 as u16 + b1 as u16 + 1) >> 1) as u8;
-            (
-                (r_bits | lut.g[g0 as usize] | lut.b[b0 as usize]) as u32,
-                (r_bits | lut.g[g1 as usize] | lut.b[b2 as usize]) as u32,
-            )
-        }
-        // GBRG: top=[G0, B0, G1], bot=[R0, G2, R1]
-        _ => {
-            let b_bits = lut.b[t1 as usize];
-            let g0 = ((t0 as u16 + b1 as u16 + 1) >> 1) as u8;
-            let g1 = ((t2 as u16 + b1 as u16 + 1) >> 1) as u8;
-            (
-                (lut.r[b0 as usize] | lut.g[g0 as usize] | b_bits) as u32,
-                (lut.r[b2 as usize] | lut.g[g1 as usize] | b_bits) as u32,
-            )
-        }
-    };
+    let b_bits = lut_b[b1 as usize];
+    let g0 = ((a1 as u16 + b0 as u16 + 1) >> 1) as usize;
+    let g1 = ((a1 as u16 + b2 as u16 + 1) >> 1) as usize;
+    let p0 = (lut_a[a0 as usize] | lut_g[g0] | b_bits) as u32;
+    let p1 = (lut_a[a2 as usize] | lut_g[g1] | b_bits) as u32;
     let pair_le = p0 | (p1 << 16);
     if BIG_ENDIAN {
         swap_u16_pair(pair_le)
@@ -1252,7 +1288,7 @@ const fn full_rgb565_wb_pair<const PATTERN: u8, const BIG_ENDIAN: bool>(
     }
 }
 
-fn bayer8_full_rgb565_wb_row_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
+fn bayer8_full_rgb565_wb_row_impl<const BIG_ENDIAN: bool>(
     top: &[u8],
     bottom: &[u8],
     dst: &mut [u8],
@@ -1263,9 +1299,16 @@ fn bayer8_full_rgb565_wb_row_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
     if width == 0 {
         return;
     }
-    let top = &top[..width];
-    let bottom = &bottom[..width];
-    let dst = &mut dst[..width * 2];
+    let Some(dst_len) = width.checked_mul(2) else {
+        return;
+    };
+    let (Some(top), Some(bottom), Some(dst)) = (
+        top.get(..width),
+        bottom.get(..width),
+        dst.get_mut(..dst_len),
+    ) else {
+        return;
+    };
 
     if width == 1 {
         let px = quad_rgb565_wb_one(top[0], top[0], bottom[0], bottom[0], row_pat, lut);
@@ -1279,45 +1322,73 @@ fn bayer8_full_rgb565_wb_row_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
         return;
     }
 
+    let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bottom, row_pat, lut);
+    let lut_g = &lut.g;
+
     let quads_aligned = (width / 4).saturating_sub(1);
     let done = quads_aligned * 4;
     if quads_aligned > 0 {
-        let (top_chunks, _) = top.as_chunks::<4>();
-        let (bot_chunks, _) = bottom.as_chunks::<4>();
-        let (dst_octs, _) = dst[..done * 2].as_chunks_mut::<8>();
-
-        for ((((d, t_a), t_b), b_a), b_b) in dst_octs
-            .iter_mut()
-            .zip(top_chunks)
-            .zip(&top_chunks[1..])
-            .zip(bot_chunks)
-            .zip(&bot_chunks[1..])
-        {
-            let p01 = full_rgb565_wb_pair::<PATTERN, BIG_ENDIAN>(
-                t_a[0], t_a[1], t_a[2], b_a[0], b_a[1], b_a[2], lut,
-            );
-            let p23 = full_rgb565_wb_pair::<PATTERN, BIG_ENDIAN>(
-                t_a[2], t_a[3], t_b[0], b_a[2], b_a[3], b_b[0], lut,
-            );
-            let packed = (p01 as u64) | ((p23 as u64) << 32);
-            *d = packed.to_le_bytes();
+        let (a_chunks, _) = row_a.as_chunks::<4>();
+        let (b_chunks, _) = row_b.as_chunks::<4>();
+        if let (Some(a_next), Some(b_next), Some(dst_bulk)) = (
+            a_chunks.get(1..),
+            b_chunks.get(1..),
+            dst.get_mut(..done * 2),
+        ) {
+            let (dst_octs, _) = dst_bulk.as_chunks_mut::<8>();
+            for ((((d, a_cur), a_nxt), b_cur), b_nxt) in dst_octs
+                .iter_mut()
+                .zip(a_chunks)
+                .zip(a_next)
+                .zip(b_chunks)
+                .zip(b_next)
+            {
+                let p01 = full_rgb565_wb_pair_sym::<BIG_ENDIAN>(
+                    a_cur[0], a_cur[1], a_cur[2], b_cur[0], b_cur[1], b_cur[2], lut_a, lut_g, lut_b,
+                );
+                let p23 = full_rgb565_wb_pair_sym::<BIG_ENDIAN>(
+                    a_cur[2], a_cur[3], a_nxt[0], b_cur[2], b_cur[3], b_nxt[0], lut_a, lut_g, lut_b,
+                );
+                let packed = (p01 as u64) | ((p23 as u64) << 32);
+                *d = packed.to_le_bytes();
+            }
         }
     }
 
     let odd_pat = cfa_flip_h(row_pat);
-    for x in done..width - 1 {
-        let col_pat = if (x & 1) == 0 { row_pat } else { odd_pat };
-        let px = quad_rgb565_wb_one(top[x], top[x + 1], bottom[x], bottom[x + 1], col_pat, lut);
-        let bytes = if BIG_ENDIAN {
-            px.to_be_bytes()
-        } else {
-            px.to_le_bytes()
-        };
-        dst[x * 2] = bytes[0];
-        dst[x * 2 + 1] = bytes[1];
+    if let (Some(t0s), Some(t1s), Some(b0s), Some(b1s), Some(dst_tail)) = (
+        top.get(done..width - 1),
+        top.get(done + 1..width),
+        bottom.get(done..width - 1),
+        bottom.get(done + 1..width),
+        dst.get_mut(done * 2..(width - 1) * 2),
+    ) {
+        let (dst_pairs, _) = dst_tail.as_chunks_mut::<2>();
+        for (i, ((((dp, &t0), &t1), &b0), &b1)) in dst_pairs
+            .iter_mut()
+            .zip(t0s)
+            .zip(t1s)
+            .zip(b0s)
+            .zip(b1s)
+            .enumerate()
+        {
+            let col_pat = if ((done + i) & 1) == 0 {
+                row_pat
+            } else {
+                odd_pat
+            };
+            let px = quad_rgb565_wb_one(t0, t1, b0, b1, col_pat, lut);
+            *dp = if BIG_ENDIAN {
+                px.to_be_bytes()
+            } else {
+                px.to_le_bytes()
+            };
+        }
     }
-    dst[(width - 1) * 2] = dst[(width - 2) * 2];
-    dst[(width - 1) * 2 + 1] = dst[(width - 2) * 2 + 1];
+    if let Some(last_four) = dst.get_mut((width - 2) * 2..width * 2) {
+        last_four[2] = last_four[0];
+        last_four[3] = last_four[1];
+    }
 }
 
 /// Full-resolution RAW8 Bayer → white-balanced little-endian `RGB565` (`FourCc::RGBP`), using a
@@ -1338,20 +1409,7 @@ pub fn bayer8_full_rgb565_le_wb_row(
     } else {
         pattern
     };
-    match row_pat {
-        CfaOrder::Rggb => {
-            bayer8_full_rgb565_wb_row_impl::<0, false>(top, bottom, dst, width, row_pat, lut)
-        }
-        CfaOrder::Bggr => {
-            bayer8_full_rgb565_wb_row_impl::<1, false>(top, bottom, dst, width, row_pat, lut)
-        }
-        CfaOrder::Grbg => {
-            bayer8_full_rgb565_wb_row_impl::<2, false>(top, bottom, dst, width, row_pat, lut)
-        }
-        CfaOrder::Gbrg => {
-            bayer8_full_rgb565_wb_row_impl::<3, false>(top, bottom, dst, width, row_pat, lut)
-        }
-    }
+    bayer8_full_rgb565_wb_row_impl::<false>(top, bottom, dst, width, row_pat, lut);
 }
 
 /// Full-resolution RAW8 Bayer → white-balanced big-endian `RGB565` (`FourCc::RGBR`, SPI LCD wire
@@ -1372,19 +1430,51 @@ pub fn bayer8_full_rgb565_be_wb_row(
     } else {
         pattern
     };
-    match row_pat {
-        CfaOrder::Rggb => {
-            bayer8_full_rgb565_wb_row_impl::<0, true>(top, bottom, dst, width, row_pat, lut)
+    bayer8_full_rgb565_wb_row_impl::<true>(top, bottom, dst, width, row_pat, lut);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bayer8_full_rgb565_wb_band_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    src_stride: usize,
+    dst_band: &mut [u8],
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    pattern: CfaOrder,
+    lut: &Rgb565WbLut,
+    y_range: Range<usize>,
+) {
+    if y_range.is_empty() || y_range.end > height || width == 0 || height == 0 {
+        return;
+    }
+    let Some(dst_row_bytes) = width.checked_mul(2) else {
+        return;
+    };
+    if src_stride < width || dst_stride < dst_row_bytes {
+        return;
+    }
+    let odd_pat = cfa_flip_v(pattern);
+    let mut dst_off = 0usize;
+    for y in y_range {
+        let (y0, y1) = if y + 1 < height {
+            (y, y + 1)
+        } else if height >= 2 {
+            (height - 2, height - 1)
+        } else {
+            (0, 0)
+        };
+        let top_off = y0.saturating_mul(src_stride);
+        let bot_off = y1.saturating_mul(src_stride);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(top_off..top_off + width),
+            src.get(bot_off..bot_off + width),
+            dst_band.get_mut(dst_off..dst_off + dst_row_bytes),
+        ) {
+            let row_pat = if (y0 & 1) != 0 { odd_pat } else { pattern };
+            bayer8_full_rgb565_wb_row_impl::<BIG_ENDIAN>(top, bot, out, width, row_pat, lut);
         }
-        CfaOrder::Bggr => {
-            bayer8_full_rgb565_wb_row_impl::<1, true>(top, bottom, dst, width, row_pat, lut)
-        }
-        CfaOrder::Grbg => {
-            bayer8_full_rgb565_wb_row_impl::<2, true>(top, bottom, dst, width, row_pat, lut)
-        }
-        CfaOrder::Gbrg => {
-            bayer8_full_rgb565_wb_row_impl::<3, true>(top, bottom, dst, width, row_pat, lut)
-        }
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
@@ -1402,29 +1492,9 @@ pub fn bayer8_full_rgb565_le_wb_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
+    bayer8_full_rgb565_wb_band_impl::<false>(
+        src, src_stride, dst_band, dst_stride, width, height, pattern, lut, y_range,
     );
-    if y_range.is_empty() || width == 0 || height == 0 {
-        return;
-    }
-    let start = y_range.start;
-    for y in y_range {
-        let (y0, y1) = if y + 1 < height {
-            (y, y + 1)
-        } else if height >= 2 {
-            (height - 2, height - 1)
-        } else {
-            (0, 0)
-        };
-        let top = &src[y0 * src_stride..];
-        let bot = &src[y1 * src_stride..];
-        let out = &mut dst_band[(y - start) * dst_stride..];
-        bayer8_full_rgb565_le_wb_row(top, bot, out, width, pattern, (y0 & 1) != 0, lut);
-    }
 }
 
 /// Row-band helper: full-resolution RAW8 Bayer → white-balanced big-endian `RGB565`
@@ -1441,57 +1511,38 @@ pub fn bayer8_full_rgb565_be_wb_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
+    bayer8_full_rgb565_wb_band_impl::<true>(
+        src, src_stride, dst_band, dst_stride, width, height, pattern, lut, y_range,
     );
-    if y_range.is_empty() || width == 0 || height == 0 {
-        return;
-    }
-    let start = y_range.start;
-    for y in y_range {
-        let (y0, y1) = if y + 1 < height {
-            (y, y + 1)
-        } else if height >= 2 {
-            (height - 2, height - 1)
-        } else {
-            (0, 0)
-        };
-        let top = &src[y0 * src_stride..];
-        let bot = &src[y1 * src_stride..];
-        let out = &mut dst_band[(y - start) * dst_stride..];
-        bayer8_full_rgb565_be_wb_row(top, bot, out, width, pattern, (y0 & 1) != 0, lut);
-    }
 }
 
 #[inline(always)]
-fn bayer8_full_rgb565_le_wb_aligned_row_impl<const PATTERN: u8>(
-    top: &[u32],
-    bottom: &[u32],
+fn bayer8_full_rgb565_le_wb_aligned_row(
+    row_a: &[u32],
+    row_b: &[u32],
     dst: &mut [u32],
-    words: usize,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) {
-    if words == 0 {
+    let (Some((&a0_first, a_rest)), Some((&b0_first, b_rest))) =
+        (row_a.split_first(), row_b.split_first())
+    else {
         return;
-    }
-    let top = &top[..words];
-    let bottom = &bottom[..words];
-    let dst = &mut dst[..words * 2];
+    };
+    let (dst_pairs, _) = dst.as_chunks_mut::<2>();
+    let Some((dst_last, dst_body)) = dst_pairs.split_last_mut() else {
+        return;
+    };
 
-    let mut t_cur = top[0];
-    let mut b_cur = bottom[0];
-    for i in 0..words - 1 {
-        let t_next = top[i + 1];
-        let b_next = bottom[i + 1];
-
-        let t0 = (t_cur & 0xFF) as u8;
-        let t1 = ((t_cur >> 8) & 0xFF) as u8;
-        let t2 = ((t_cur >> 16) & 0xFF) as u8;
-        let t3 = (t_cur >> 24) as u8;
-        let t4 = (t_next & 0xFF) as u8;
+    let mut a_cur = a0_first;
+    let mut b_cur = b0_first;
+    for ((dp, &a_next), &b_next) in dst_body.iter_mut().zip(a_rest).zip(b_rest) {
+        let a0 = (a_cur & 0xFF) as u8;
+        let a1 = ((a_cur >> 8) & 0xFF) as u8;
+        let a2 = ((a_cur >> 16) & 0xFF) as u8;
+        let a3 = (a_cur >> 24) as u8;
+        let a4 = (a_next & 0xFF) as u8;
 
         let b0 = (b_cur & 0xFF) as u8;
         let b1 = ((b_cur >> 8) & 0xFF) as u8;
@@ -1499,26 +1550,25 @@ fn bayer8_full_rgb565_le_wb_aligned_row_impl<const PATTERN: u8>(
         let b3 = (b_cur >> 24) as u8;
         let b4 = (b_next & 0xFF) as u8;
 
-        dst[i * 2] = full_rgb565_wb_pair::<PATTERN, false>(t0, t1, t2, b0, b1, b2, lut);
-        dst[i * 2 + 1] = full_rgb565_wb_pair::<PATTERN, false>(t2, t3, t4, b2, b3, b4, lut);
+        dp[0] = full_rgb565_wb_pair_sym::<false>(a0, a1, a2, b0, b1, b2, lut_a, lut_g, lut_b);
+        dp[1] = full_rgb565_wb_pair_sym::<false>(a2, a3, a4, b2, b3, b4, lut_a, lut_g, lut_b);
 
-        t_cur = t_next;
+        a_cur = a_next;
         b_cur = b_next;
     }
 
-    let last = words - 1;
-    let t0 = (t_cur & 0xFF) as u8;
-    let t1 = ((t_cur >> 8) & 0xFF) as u8;
-    let t2 = ((t_cur >> 16) & 0xFF) as u8;
-    let t3 = (t_cur >> 24) as u8;
+    let a0 = (a_cur & 0xFF) as u8;
+    let a1 = ((a_cur >> 8) & 0xFF) as u8;
+    let a2 = ((a_cur >> 16) & 0xFF) as u8;
+    let a3 = (a_cur >> 24) as u8;
     let b0 = (b_cur & 0xFF) as u8;
     let b1 = ((b_cur >> 8) & 0xFF) as u8;
     let b2 = ((b_cur >> 16) & 0xFF) as u8;
     let b3 = (b_cur >> 24) as u8;
 
-    dst[last * 2] = full_rgb565_wb_pair::<PATTERN, false>(t0, t1, t2, b0, b1, b2, lut);
-    let p_last = quad_rgb565_wb_one_const::<PATTERN>(t2, t3, b2, b3, lut) as u32;
-    dst[last * 2 + 1] = p_last | (p_last << 16);
+    dst_last[0] = full_rgb565_wb_pair_sym::<false>(a0, a1, a2, b0, b1, b2, lut_a, lut_g, lut_b);
+    let p_last = quad_rgb565_wb_one_sym(a2, a3, b2, b3, lut_a, lut_g, lut_b);
+    dst_last[1] = p_last | (p_last << 16);
 }
 
 /// Aligned-`u32` 2px-packed full-resolution RAW8 Bayer → white-balanced little-endian `RGB565`
@@ -1545,43 +1595,18 @@ pub fn bayer8_full_rgb565_le_wb_aligned_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (width & 3) == 0,
-        "width {width} must be a multiple of 4 for aligned u32 full-res Bayer8 demosaic"
-    );
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if y_range.is_empty() || width == 0 || height == 0 {
+    if (width & 3) != 0 || y_range.is_empty() || y_range.end > height || width == 0 || height == 0 {
         return;
     }
     let words = width / 4;
     let dst_words = width / 2;
-    assert!(
-        src_stride_u32 >= words && dst_stride_u32 >= dst_words,
-        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for width {width}"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (height - 1) * src_stride_u32 + words,
-        "src len {} too small for {}x{} u32 stride {}",
-        src.len(),
-        width,
-        height,
-        src_stride_u32
-    );
-    assert!(
-        dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
-        "dst_band len {} too small for {} rows",
-        dst_band.len(),
-        rows
-    );
+    if src_stride_u32 < words || dst_stride_u32 < dst_words {
+        return;
+    }
 
-    let start = y_range.start;
     let odd_pat = cfa_flip_v(pattern);
+    let lut_g = &lut.g;
+    let mut dst_off = 0usize;
     for y in y_range {
         let (y0, y1) = if y + 1 < height {
             (y, y + 1)
@@ -1590,60 +1615,61 @@ pub fn bayer8_full_rgb565_le_wb_aligned_band(
         } else {
             (0, 0)
         };
-        let top = &src[y0 * src_stride_u32..y0 * src_stride_u32 + words];
-        let bot = &src[y1 * src_stride_u32..y1 * src_stride_u32 + words];
-        let out =
-            &mut dst_band[(y - start) * dst_stride_u32..(y - start) * dst_stride_u32 + dst_words];
-        let row_pat = if (y0 & 1) != 0 { odd_pat } else { pattern };
-        match row_pat {
-            CfaOrder::Rggb => {
-                bayer8_full_rgb565_le_wb_aligned_row_impl::<0>(top, bot, out, words, lut)
-            }
-            CfaOrder::Bggr => {
-                bayer8_full_rgb565_le_wb_aligned_row_impl::<1>(top, bot, out, words, lut)
-            }
-            CfaOrder::Grbg => {
-                bayer8_full_rgb565_le_wb_aligned_row_impl::<2>(top, bot, out, words, lut)
-            }
-            CfaOrder::Gbrg => {
-                bayer8_full_rgb565_le_wb_aligned_row_impl::<3>(top, bot, out, words, lut)
-            }
+        let top_off = y0.saturating_mul(src_stride_u32);
+        let bot_off = y1.saturating_mul(src_stride_u32);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(top_off..top_off + words),
+            src.get(bot_off..bot_off + words),
+            dst_band.get_mut(dst_off..dst_off + dst_words),
+        ) {
+            let row_pat = if (y0 & 1) != 0 { odd_pat } else { pattern };
+            let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bot, row_pat, lut);
+            bayer8_full_rgb565_le_wb_aligned_row(row_a, row_b, out, lut_a, lut_g, lut_b);
         }
+        dst_off = dst_off.saturating_add(dst_stride_u32);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn bayer8_full_luma_and_rgb565_le_wb_aligned_row_impl<const PATTERN: u8>(
-    top: &[u32],
-    bottom: &[u32],
+fn bayer8_full_luma_and_rgb565_le_wb_aligned_row(
+    row_a: &[u32],
+    row_b: &[u32],
     dst_luma: &mut [u32],
     dst_rgb: &mut [u32],
-    words: usize,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) {
-    if words == 0 {
+    let (Some((&a0_first, a_rest)), Some((&b0_first, b_rest))) =
+        (row_a.split_first(), row_b.split_first())
+    else {
         return;
-    }
-    let top = &top[..words];
-    let bottom = &bottom[..words];
-    let dst_luma = &mut dst_luma[..words];
-    let dst_rgb = &mut dst_rgb[..words * 2];
+    };
+    let (dst_rgb_pairs, _) = dst_rgb.as_chunks_mut::<2>();
+    let (Some((dl_last, dl_body)), Some((dr_last, dr_body))) =
+        (dst_luma.split_last_mut(), dst_rgb_pairs.split_last_mut())
+    else {
+        return;
+    };
 
-    let mut t_cur = top[0];
-    let mut b_cur = bottom[0];
-    for i in 0..words - 1 {
-        let t_next = top[i + 1];
-        let b_next = bottom[i + 1];
-
-        let t_sh = (t_cur >> 8) | (t_next << 24);
+    let mut a_cur = a0_first;
+    let mut b_cur = b0_first;
+    for (((dl, dr), &a_next), &b_next) in dl_body
+        .iter_mut()
+        .zip(dr_body.iter_mut())
+        .zip(a_rest)
+        .zip(b_rest)
+    {
+        let a_sh = (a_cur >> 8) | (a_next << 24);
         let b_sh = (b_cur >> 8) | (b_next << 24);
-        dst_luma[i] = full_luma_quad_u32(t_cur, t_sh, b_cur, b_sh);
+        *dl = full_luma_quad_u32(a_cur, a_sh, b_cur, b_sh);
 
-        let t0 = (t_cur & 0xFF) as u8;
-        let t1 = ((t_cur >> 8) & 0xFF) as u8;
-        let t2 = ((t_cur >> 16) & 0xFF) as u8;
-        let t3 = (t_cur >> 24) as u8;
-        let t4 = (t_next & 0xFF) as u8;
+        let a0 = (a_cur & 0xFF) as u8;
+        let a1 = ((a_cur >> 8) & 0xFF) as u8;
+        let a2 = ((a_cur >> 16) & 0xFF) as u8;
+        let a3 = (a_cur >> 24) as u8;
+        let a4 = (a_next & 0xFF) as u8;
 
         let b0 = (b_cur & 0xFF) as u8;
         let b1 = ((b_cur >> 8) & 0xFF) as u8;
@@ -1651,29 +1677,28 @@ fn bayer8_full_luma_and_rgb565_le_wb_aligned_row_impl<const PATTERN: u8>(
         let b3 = (b_cur >> 24) as u8;
         let b4 = (b_next & 0xFF) as u8;
 
-        dst_rgb[i * 2] = full_rgb565_wb_pair::<PATTERN, false>(t0, t1, t2, b0, b1, b2, lut);
-        dst_rgb[i * 2 + 1] = full_rgb565_wb_pair::<PATTERN, false>(t2, t3, t4, b2, b3, b4, lut);
+        dr[0] = full_rgb565_wb_pair_sym::<false>(a0, a1, a2, b0, b1, b2, lut_a, lut_g, lut_b);
+        dr[1] = full_rgb565_wb_pair_sym::<false>(a2, a3, a4, b2, b3, b4, lut_a, lut_g, lut_b);
 
-        t_cur = t_next;
+        a_cur = a_next;
         b_cur = b_next;
     }
 
-    let last = words - 1;
-    let luma3 = full_luma_quad_u32(t_cur, t_cur >> 8, b_cur, b_cur >> 8);
-    dst_luma[last] = (luma3 & 0x00FF_FFFF) | ((luma3 & 0x00FF_0000) << 8);
+    let luma3 = full_luma_quad_u32(a_cur, a_cur >> 8, b_cur, b_cur >> 8);
+    *dl_last = (luma3 & 0x00FF_FFFF) | ((luma3 & 0x00FF_0000) << 8);
 
-    let t0 = (t_cur & 0xFF) as u8;
-    let t1 = ((t_cur >> 8) & 0xFF) as u8;
-    let t2 = ((t_cur >> 16) & 0xFF) as u8;
-    let t3 = (t_cur >> 24) as u8;
+    let a0 = (a_cur & 0xFF) as u8;
+    let a1 = ((a_cur >> 8) & 0xFF) as u8;
+    let a2 = ((a_cur >> 16) & 0xFF) as u8;
+    let a3 = (a_cur >> 24) as u8;
     let b0 = (b_cur & 0xFF) as u8;
     let b1 = ((b_cur >> 8) & 0xFF) as u8;
     let b2 = ((b_cur >> 16) & 0xFF) as u8;
     let b3 = (b_cur >> 24) as u8;
 
-    dst_rgb[last * 2] = full_rgb565_wb_pair::<PATTERN, false>(t0, t1, t2, b0, b1, b2, lut);
-    let p_last = quad_rgb565_wb_one_const::<PATTERN>(t2, t3, b2, b3, lut) as u32;
-    dst_rgb[last * 2 + 1] = p_last | (p_last << 16);
+    dr_last[0] = full_rgb565_wb_pair_sym::<false>(a0, a1, a2, b0, b1, b2, lut_a, lut_g, lut_b);
+    let p_last = quad_rgb565_wb_one_sym(a2, a3, b2, b3, lut_a, lut_g, lut_b);
+    dr_last[1] = p_last | (p_last << 16);
 }
 
 /// Single-pass aligned-`u32` full-resolution RAW8 Bayer → BOTH full-res `R8` luma (4 px per `u32`)
@@ -1699,49 +1724,19 @@ pub fn bayer8_full_luma_and_rgb565_le_wb_aligned_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (width & 3) == 0,
-        "width {width} must be a multiple of 4 for aligned u32 full-res dual Bayer8 demosaic"
-    );
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if y_range.is_empty() || width == 0 || height == 0 {
+    if (width & 3) != 0 || y_range.is_empty() || y_range.end > height || width == 0 || height == 0 {
         return;
     }
     let words = width / 4;
     let rgb_words = width / 2;
-    assert!(
-        src_stride_u32 >= words && luma_stride_u32 >= words && rgb565_stride_u32 >= rgb_words,
-        "u32 strides ({src_stride_u32}, {luma_stride_u32}, {rgb565_stride_u32}) too small for width {width}"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (height - 1) * src_stride_u32 + words,
-        "src len {} too small for {}x{} u32 stride {}",
-        src.len(),
-        width,
-        height,
-        src_stride_u32
-    );
-    assert!(
-        dst_luma_band.len() >= (rows - 1) * luma_stride_u32 + words,
-        "dst_luma_band len {} too small for {} rows",
-        dst_luma_band.len(),
-        rows
-    );
-    assert!(
-        dst_rgb565_band.len() >= (rows - 1) * rgb565_stride_u32 + rgb_words,
-        "dst_rgb565_band len {} too small for {} rows",
-        dst_rgb565_band.len(),
-        rows
-    );
+    if src_stride_u32 < words || luma_stride_u32 < words || rgb565_stride_u32 < rgb_words {
+        return;
+    }
 
-    let start = y_range.start;
     let odd_pat = cfa_flip_v(pattern);
+    let lut_g = &lut.g;
+    let mut luma_off = 0usize;
+    let mut rgb_off = 0usize;
     for y in y_range {
         let (y0, y1) = if y + 1 < height {
             (y, y + 1)
@@ -1750,37 +1745,34 @@ pub fn bayer8_full_luma_and_rgb565_le_wb_aligned_band(
         } else {
             (0, 0)
         };
-        let top = &src[y0 * src_stride_u32..y0 * src_stride_u32 + words];
-        let bot = &src[y1 * src_stride_u32..y1 * src_stride_u32 + words];
-        let out_l = &mut dst_luma_band
-            [(y - start) * luma_stride_u32..(y - start) * luma_stride_u32 + words];
-        let out_r = &mut dst_rgb565_band
-            [(y - start) * rgb565_stride_u32..(y - start) * rgb565_stride_u32 + rgb_words];
-        let row_pat = if (y0 & 1) != 0 { odd_pat } else { pattern };
-        match row_pat {
-            CfaOrder::Rggb => bayer8_full_luma_and_rgb565_le_wb_aligned_row_impl::<0>(
-                top, bot, out_l, out_r, words, lut,
-            ),
-            CfaOrder::Bggr => bayer8_full_luma_and_rgb565_le_wb_aligned_row_impl::<1>(
-                top, bot, out_l, out_r, words, lut,
-            ),
-            CfaOrder::Grbg => bayer8_full_luma_and_rgb565_le_wb_aligned_row_impl::<2>(
-                top, bot, out_l, out_r, words, lut,
-            ),
-            CfaOrder::Gbrg => bayer8_full_luma_and_rgb565_le_wb_aligned_row_impl::<3>(
-                top, bot, out_l, out_r, words, lut,
-            ),
+        let top_off = y0.saturating_mul(src_stride_u32);
+        let bot_off = y1.saturating_mul(src_stride_u32);
+        if let (Some(top), Some(bot), Some(out_l), Some(out_r)) = (
+            src.get(top_off..top_off + words),
+            src.get(bot_off..bot_off + words),
+            dst_luma_band.get_mut(luma_off..luma_off + words),
+            dst_rgb565_band.get_mut(rgb_off..rgb_off + rgb_words),
+        ) {
+            let row_pat = if (y0 & 1) != 0 { odd_pat } else { pattern };
+            let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bot, row_pat, lut);
+            bayer8_full_luma_and_rgb565_le_wb_aligned_row(
+                row_a, row_b, out_l, out_r, lut_a, lut_g, lut_b,
+            );
         }
+        luma_off = luma_off.saturating_add(luma_stride_u32);
+        rgb_off = rgb_off.saturating_add(rgb565_stride_u32);
     }
 }
 
 #[inline(always)]
-fn quarter_rgb565_wb_one_u32<const PATTERN: u8>(
+fn quarter_rgb565_wb_one_sym(
     w0: u32,
     w1: u32,
     w2: u32,
     w3: u32,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) -> u32 {
     // SWAR 4x4 Bayer block reduction: exact sum of 4 samples per Bayer phase (A, B, C, D).
     let even_lo = (w0 & 0x00FF_00FF) + (w2 & 0x00FF_00FF);
@@ -1793,35 +1785,31 @@ fn quarter_rgb565_wb_one_u32<const PATTERN: u8>(
     let sc = (odd_lo & 0xFFFF) + (odd_lo >> 16);
     let sd = (odd_hi & 0xFFFF) + (odd_hi >> 16);
 
-    let (r, g, b) = match PATTERN {
-        0 => ((sa + 2) >> 2, (sb + sc + 4) >> 3, (sd + 2) >> 2), // RGGB
-        1 => ((sd + 2) >> 2, (sb + sc + 4) >> 3, (sa + 2) >> 2), // BGGR
-        2 => ((sb + 2) >> 2, (sa + sd + 4) >> 3, (sc + 2) >> 2), // GRBG
-        _ => ((sc + 2) >> 2, (sa + sd + 4) >> 3, (sb + 2) >> 2), // GBRG
-    };
-    (lut.r[r as usize] | lut.g[g as usize] | lut.b[b as usize]) as u32
+    let a_idx = ((sa + 2) >> 2) as usize;
+    let g_idx = ((sb + sc + 4) >> 3) as usize;
+    let b_idx = ((sd + 2) >> 2) as usize;
+    (lut_a[a_idx] | lut_g[g_idx] | lut_b[b_idx]) as u32
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn bayer8_quarter_rgb565_wb_row_u32_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
-    r0: &[u32],
-    r1: &[u32],
-    r2: &[u32],
-    r3: &[u32],
+fn bayer8_quarter_rgb565_wb_row_u32<const BIG_ENDIAN: bool>(
+    a0: &[u32],
+    a1: &[u32],
+    a2: &[u32],
+    a3: &[u32],
     dst: &mut [u32],
-    pairs: usize,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) {
-    let words = pairs * 2;
-    let r0 = &r0[..words];
-    let r1 = &r1[..words];
-    let r2 = &r2[..words];
-    let r3 = &r3[..words];
-    for (i, d) in dst[..pairs].iter_mut().enumerate() {
-        let k0 = i * 2;
-        let k1 = k0 + 1;
-        let p0 = quarter_rgb565_wb_one_u32::<PATTERN>(r0[k0], r1[k0], r2[k0], r3[k0], lut);
-        let p1 = quarter_rgb565_wb_one_u32::<PATTERN>(r0[k1], r1[k1], r2[k1], r3[k1], lut);
+    let (c0, _) = a0.as_chunks::<2>();
+    let (c1, _) = a1.as_chunks::<2>();
+    let (c2, _) = a2.as_chunks::<2>();
+    let (c3, _) = a3.as_chunks::<2>();
+    for ((((d, s0), s1), s2), s3) in dst.iter_mut().zip(c0).zip(c1).zip(c2).zip(c3) {
+        let p0 = quarter_rgb565_wb_one_sym(s0[0], s1[0], s2[0], s3[0], lut_a, lut_g, lut_b);
+        let p1 = quarter_rgb565_wb_one_sym(s0[1], s1[1], s2[1], s3[1], lut_a, lut_g, lut_b);
         let pair_le = p0 | (p1 << 16);
         *d = if BIG_ENDIAN {
             swap_u16_pair(pair_le)
@@ -1843,55 +1831,38 @@ fn bayer8_quarter_rgb565_wb_band_u32_impl<const BIG_ENDIAN: bool>(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (dst_width & 1) == 0,
-        "dst_width {dst_width} must be even for aligned u32 quarter-res Bayer8 demosaic"
-    );
-    if y_range.is_empty() || dst_width == 0 {
+    if (dst_width & 1) != 0 || y_range.is_empty() || dst_width == 0 {
         return;
     }
     let pairs = dst_width / 2;
     let src_words = dst_width; // 1 u32 = 4 Bayer cols = 1 quarter-res output pixel
-    assert!(
-        src_stride_u32 >= src_words && dst_stride_u32 >= pairs,
-        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for dst_width {dst_width}"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (4 * y_range.end - 1) * src_stride_u32 + src_words,
-        "src len {} too small for quarter-res y_range {:?}",
-        src.len(),
-        y_range
-    );
-    assert!(
-        dst_band.len() >= (rows - 1) * dst_stride_u32 + pairs,
-        "dst_band len {} too small for {} rows",
-        dst_band.len(),
-        rows
-    );
+    if src_stride_u32 < src_words || dst_stride_u32 < pairs {
+        return;
+    }
 
-    let start = y_range.start;
-    for y in y_range {
-        let base = 4 * y;
-        let r0 = &src[base * src_stride_u32..base * src_stride_u32 + src_words];
-        let r1 = &src[(base + 1) * src_stride_u32..(base + 1) * src_stride_u32 + src_words];
-        let r2 = &src[(base + 2) * src_stride_u32..(base + 2) * src_stride_u32 + src_words];
-        let r3 = &src[(base + 3) * src_stride_u32..(base + 3) * src_stride_u32 + src_words];
-        let out = &mut dst_band[(y - start) * dst_stride_u32..(y - start) * dst_stride_u32 + pairs];
-        match pattern {
-            CfaOrder::Rggb => bayer8_quarter_rgb565_wb_row_u32_impl::<0, BIG_ENDIAN>(
-                r0, r1, r2, r3, out, pairs, lut,
-            ),
-            CfaOrder::Bggr => bayer8_quarter_rgb565_wb_row_u32_impl::<1, BIG_ENDIAN>(
-                r0, r1, r2, r3, out, pairs, lut,
-            ),
-            CfaOrder::Grbg => bayer8_quarter_rgb565_wb_row_u32_impl::<2, BIG_ENDIAN>(
-                r0, r1, r2, r3, out, pairs, lut,
-            ),
-            CfaOrder::Gbrg => bayer8_quarter_rgb565_wb_row_u32_impl::<3, BIG_ENDIAN>(
-                r0, r1, r2, r3, out, pairs, lut,
-            ),
+    let lut_g = &lut.g;
+    let src_step = src_stride_u32.saturating_mul(4);
+    let mut src_base = y_range.start.saturating_mul(src_step);
+    let mut dst_off = 0usize;
+    for _ in y_range {
+        let off1 = src_base.saturating_add(src_stride_u32);
+        let off2 = off1.saturating_add(src_stride_u32);
+        let off3 = off2.saturating_add(src_stride_u32);
+        if let (Some(r0), Some(r1), Some(r2), Some(r3), Some(out)) = (
+            src.get(src_base..src_base + src_words),
+            src.get(off1..off1 + src_words),
+            src.get(off2..off2 + src_words),
+            src.get(off3..off3 + src_words),
+            dst_band.get_mut(dst_off..dst_off + pairs),
+        ) {
+            let (a0, a1, a2, a3, lut_a, lut_b) =
+                cfa_quad_rows_and_luts(r0, r1, r2, r3, pattern, lut);
+            bayer8_quarter_rgb565_wb_row_u32::<BIG_ENDIAN>(
+                a0, a1, a2, a3, out, lut_a, lut_g, lut_b,
+            );
         }
+        src_base = src_base.saturating_add(src_step);
+        dst_off = dst_off.saturating_add(dst_stride_u32);
     }
 }
 
@@ -1955,12 +1926,14 @@ pub fn bayer8_quarter_rgb565_be_wb_band(
 }
 
 #[inline(always)]
-fn quarter_luma_and_rgb565_wb_one_u32<const PATTERN: u8>(
+fn quarter_luma_and_rgb565_wb_one_sym(
     w0: u32,
     w1: u32,
     w2: u32,
     w3: u32,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) -> (u32, u32) {
     let even_lo = (w0 & 0x00FF_00FF) + (w2 & 0x00FF_00FF);
     let even_hi = ((w0 >> 8) & 0x00FF_00FF) + ((w2 >> 8) & 0x00FF_00FF);
@@ -1973,60 +1946,48 @@ fn quarter_luma_and_rgb565_wb_one_u32<const PATTERN: u8>(
     let sd = (odd_hi & 0xFFFF) + (odd_hi >> 16);
 
     let luma = (sa + sb + sc + sd + 8) >> 4;
-    let (r, g, b) = match PATTERN {
-        0 => ((sa + 2) >> 2, (sb + sc + 4) >> 3, (sd + 2) >> 2),
-        1 => ((sd + 2) >> 2, (sb + sc + 4) >> 3, (sa + 2) >> 2),
-        2 => ((sb + 2) >> 2, (sa + sd + 4) >> 3, (sc + 2) >> 2),
-        _ => ((sc + 2) >> 2, (sa + sd + 4) >> 3, (sb + 2) >> 2),
-    };
-    let rgb = (lut.r[r as usize] | lut.g[g as usize] | lut.b[b as usize]) as u32;
+    let a_idx = ((sa + 2) >> 2) as usize;
+    let g_idx = ((sb + sc + 4) >> 3) as usize;
+    let b_idx = ((sd + 2) >> 2) as usize;
+    let rgb = (lut_a[a_idx] | lut_g[g_idx] | lut_b[b_idx]) as u32;
     (luma, rgb)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn bayer8_quarter_luma_and_rgb565_wb_row_u32_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
-    r0: &[u32],
-    r1: &[u32],
-    r2: &[u32],
-    r3: &[u32],
+fn bayer8_quarter_luma_and_rgb565_wb_row_u32<const BIG_ENDIAN: bool>(
+    a0: &[u32],
+    a1: &[u32],
+    a2: &[u32],
+    a3: &[u32],
     dst_luma: &mut [u32],
     dst_rgb: &mut [u32],
-    quads: usize,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) {
-    let src_words = quads * 4;
-    let r0 = &r0[..src_words];
-    let r1 = &r1[..src_words];
-    let r2 = &r2[..src_words];
-    let r3 = &r3[..src_words];
-    let dst_rgb = &mut dst_rgb[..quads * 2];
+    let (c0, _) = a0.as_chunks::<4>();
+    let (c1, _) = a1.as_chunks::<4>();
+    let (c2, _) = a2.as_chunks::<4>();
+    let (c3, _) = a3.as_chunks::<4>();
+    let (dr_pairs, _) = dst_rgb.as_chunks_mut::<2>();
 
-    for (g, dl) in dst_luma[..quads].iter_mut().enumerate() {
-        let k = g * 4;
+    for (((((dl, dr), s0), s1), s2), s3) in dst_luma
+        .iter_mut()
+        .zip(dr_pairs)
+        .zip(c0)
+        .zip(c1)
+        .zip(c2)
+        .zip(c3)
+    {
         let (y0, p0) =
-            quarter_luma_and_rgb565_wb_one_u32::<PATTERN>(r0[k], r1[k], r2[k], r3[k], lut);
-        let (y1, p1) = quarter_luma_and_rgb565_wb_one_u32::<PATTERN>(
-            r0[k + 1],
-            r1[k + 1],
-            r2[k + 1],
-            r3[k + 1],
-            lut,
-        );
-        let (y2, p2) = quarter_luma_and_rgb565_wb_one_u32::<PATTERN>(
-            r0[k + 2],
-            r1[k + 2],
-            r2[k + 2],
-            r3[k + 2],
-            lut,
-        );
-        let (y3, p3) = quarter_luma_and_rgb565_wb_one_u32::<PATTERN>(
-            r0[k + 3],
-            r1[k + 3],
-            r2[k + 3],
-            r3[k + 3],
-            lut,
-        );
+            quarter_luma_and_rgb565_wb_one_sym(s0[0], s1[0], s2[0], s3[0], lut_a, lut_g, lut_b);
+        let (y1, p1) =
+            quarter_luma_and_rgb565_wb_one_sym(s0[1], s1[1], s2[1], s3[1], lut_a, lut_g, lut_b);
+        let (y2, p2) =
+            quarter_luma_and_rgb565_wb_one_sym(s0[2], s1[2], s2[2], s3[2], lut_a, lut_g, lut_b);
+        let (y3, p3) =
+            quarter_luma_and_rgb565_wb_one_sym(s0[3], s1[3], s2[3], s3[3], lut_a, lut_g, lut_b);
 
         *dl = y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
         let mut pair0 = p0 | (p1 << 16);
@@ -2035,9 +1996,8 @@ fn bayer8_quarter_luma_and_rgb565_wb_row_u32_impl<const PATTERN: u8, const BIG_E
             pair0 = swap_u16_pair(pair0);
             pair1 = swap_u16_pair(pair1);
         }
-        let d = g * 2;
-        dst_rgb[d] = pair0;
-        dst_rgb[d + 1] = pair1;
+        dr[0] = pair0;
+        dr[1] = pair1;
     }
 }
 
@@ -2055,65 +2015,42 @@ fn bayer8_quarter_luma_and_rgb565_wb_aligned_band_impl<const BIG_ENDIAN: bool>(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (dst_width & 3) == 0,
-        "dst_width {dst_width} must be a multiple of 4 for aligned u32 quarter-res dual demosaic"
-    );
-    if y_range.is_empty() || dst_width == 0 {
+    if (dst_width & 3) != 0 || y_range.is_empty() || dst_width == 0 {
         return;
     }
     let quads = dst_width / 4;
     let pairs = dst_width / 2;
     let src_words = dst_width;
-    assert!(
-        src_stride_u32 >= src_words && luma_stride_u32 >= quads && rgb565_stride_u32 >= pairs,
-        "u32 strides ({src_stride_u32}, {luma_stride_u32}, {rgb565_stride_u32}) too small for dst_width {dst_width}"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (4 * y_range.end - 1) * src_stride_u32 + src_words,
-        "src len {} too small for quarter-res y_range {:?}",
-        src.len(),
-        y_range
-    );
-    assert!(
-        dst_luma_band.len() >= (rows - 1) * luma_stride_u32 + quads,
-        "dst_luma_band len {} too small for {} rows",
-        dst_luma_band.len(),
-        rows
-    );
-    assert!(
-        dst_rgb565_band.len() >= (rows - 1) * rgb565_stride_u32 + pairs,
-        "dst_rgb565_band len {} too small for {} rows",
-        dst_rgb565_band.len(),
-        rows
-    );
+    if src_stride_u32 < src_words || luma_stride_u32 < quads || rgb565_stride_u32 < pairs {
+        return;
+    }
 
-    let start = y_range.start;
-    for y in y_range {
-        let base = 4 * y;
-        let r0 = &src[base * src_stride_u32..base * src_stride_u32 + src_words];
-        let r1 = &src[(base + 1) * src_stride_u32..(base + 1) * src_stride_u32 + src_words];
-        let r2 = &src[(base + 2) * src_stride_u32..(base + 2) * src_stride_u32 + src_words];
-        let r3 = &src[(base + 3) * src_stride_u32..(base + 3) * src_stride_u32 + src_words];
-        let out_l = &mut dst_luma_band
-            [(y - start) * luma_stride_u32..(y - start) * luma_stride_u32 + quads];
-        let out_r = &mut dst_rgb565_band
-            [(y - start) * rgb565_stride_u32..(y - start) * rgb565_stride_u32 + pairs];
-        match pattern {
-            CfaOrder::Rggb => bayer8_quarter_luma_and_rgb565_wb_row_u32_impl::<0, BIG_ENDIAN>(
-                r0, r1, r2, r3, out_l, out_r, quads, lut,
-            ),
-            CfaOrder::Bggr => bayer8_quarter_luma_and_rgb565_wb_row_u32_impl::<1, BIG_ENDIAN>(
-                r0, r1, r2, r3, out_l, out_r, quads, lut,
-            ),
-            CfaOrder::Grbg => bayer8_quarter_luma_and_rgb565_wb_row_u32_impl::<2, BIG_ENDIAN>(
-                r0, r1, r2, r3, out_l, out_r, quads, lut,
-            ),
-            CfaOrder::Gbrg => bayer8_quarter_luma_and_rgb565_wb_row_u32_impl::<3, BIG_ENDIAN>(
-                r0, r1, r2, r3, out_l, out_r, quads, lut,
-            ),
+    let lut_g = &lut.g;
+    let src_step = src_stride_u32.saturating_mul(4);
+    let mut src_base = y_range.start.saturating_mul(src_step);
+    let mut luma_off = 0usize;
+    let mut rgb_off = 0usize;
+    for _ in y_range {
+        let off1 = src_base.saturating_add(src_stride_u32);
+        let off2 = off1.saturating_add(src_stride_u32);
+        let off3 = off2.saturating_add(src_stride_u32);
+        if let (Some(r0), Some(r1), Some(r2), Some(r3), Some(out_l), Some(out_r)) = (
+            src.get(src_base..src_base + src_words),
+            src.get(off1..off1 + src_words),
+            src.get(off2..off2 + src_words),
+            src.get(off3..off3 + src_words),
+            dst_luma_band.get_mut(luma_off..luma_off + quads),
+            dst_rgb565_band.get_mut(rgb_off..rgb_off + pairs),
+        ) {
+            let (a0, a1, a2, a3, lut_a, lut_b) =
+                cfa_quad_rows_and_luts(r0, r1, r2, r3, pattern, lut);
+            bayer8_quarter_luma_and_rgb565_wb_row_u32::<BIG_ENDIAN>(
+                a0, a1, a2, a3, out_l, out_r, lut_a, lut_g, lut_b,
+            );
         }
+        src_base = src_base.saturating_add(src_step);
+        luma_off = luma_off.saturating_add(luma_stride_u32);
+        rgb_off = rgb_off.saturating_add(rgb565_stride_u32);
     }
 }
 
@@ -2181,49 +2118,54 @@ pub fn bayer8_quarter_luma_and_rgb565_be_wb_aligned_band(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn bayer8_quad2x2_rgb565_wb_row_pair_u32_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
-    top: &[u32],
-    bottom: &[u32],
+fn bayer8_quad2x2_rgb565_wb_row_pair_u32<const BIG_ENDIAN: bool>(
+    row_a: &[u32],
+    row_b: &[u32],
     dst_even: &mut [u32],
     dst_odd: &mut [u32],
-    words: usize,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) {
-    let top = &top[..words];
-    let bottom = &bottom[..words];
-    let dst_even = &mut dst_even[..words * 2];
-    let dst_odd = &mut dst_odd[..words * 2];
+    let (de_pairs, _) = dst_even.as_chunks_mut::<2>();
+    let (do_pairs, _) = dst_odd.as_chunks_mut::<2>();
 
-    for i in 0..words {
-        let t = top[i];
-        let b = bottom[i];
-        let p0 = quad_rgb565_wb_one_const::<PATTERN>(
-            (t & 0xFF) as u8,
-            ((t >> 8) & 0xFF) as u8,
+    for (((de, do_), &a), &b) in de_pairs
+        .iter_mut()
+        .zip(do_pairs.iter_mut())
+        .zip(row_a)
+        .zip(row_b)
+    {
+        let p0 = quad_rgb565_wb_one_sym(
+            (a & 0xFF) as u8,
+            ((a >> 8) & 0xFF) as u8,
             (b & 0xFF) as u8,
             ((b >> 8) & 0xFF) as u8,
-            lut,
-        ) as u32;
-        let p1 = quad_rgb565_wb_one_const::<PATTERN>(
-            ((t >> 16) & 0xFF) as u8,
-            (t >> 24) as u8,
+            lut_a,
+            lut_g,
+            lut_b,
+        );
+        let p1 = quad_rgb565_wb_one_sym(
+            ((a >> 16) & 0xFF) as u8,
+            (a >> 24) as u8,
             ((b >> 16) & 0xFF) as u8,
             (b >> 24) as u8,
-            lut,
-        ) as u32;
+            lut_a,
+            lut_g,
+            lut_b,
+        );
         let mut w0 = p0 | (p0 << 16);
         let mut w1 = p1 | (p1 << 16);
         if BIG_ENDIAN {
             w0 = swap_u16_pair(w0);
             w1 = swap_u16_pair(w1);
         }
-        let d0 = i * 2;
-        let d1 = d0 + 1;
-        dst_even[d0] = w0;
-        dst_even[d1] = w1;
-        dst_odd[d0] = w0;
-        dst_odd[d1] = w1;
+        de[0] = w0;
+        de[1] = w1;
+        do_[0] = w0;
+        do_[1] = w1;
     }
 }
 
@@ -2239,60 +2181,43 @@ fn bayer8_quad2x2_rgb565_wb_aligned_band_impl<const BIG_ENDIAN: bool>(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (width & 3) == 0,
-        "width {width} must be a multiple of 4 for aligned u32 2x2-replicated Bayer8 demosaic"
-    );
-    assert!(
-        (y_range.start & 1) == 0 && (y_range.end & 1) == 0,
-        "y_range {:?} must start and end on even row boundaries for 2x2 Bayer cell replication",
-        y_range
-    );
-    if y_range.is_empty() || width == 0 {
+    if (width & 3) != 0
+        || (y_range.start & 1) != 0
+        || (y_range.end & 1) != 0
+        || y_range.is_empty()
+        || width == 0
+    {
         return;
     }
     let words = width / 4;
     let dst_words = width / 2;
-    assert!(
-        src_stride_u32 >= words && dst_stride_u32 >= dst_words,
-        "u32 strides ({src_stride_u32}, {dst_stride_u32}) too small for width {width}"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (y_range.end - 1) * src_stride_u32 + words,
-        "src len {} too small for y_range {:?}",
-        src.len(),
-        y_range
-    );
-    assert!(
-        dst_band.len() >= (rows - 1) * dst_stride_u32 + dst_words,
-        "dst_band len {} too small for {} rows",
-        dst_band.len(),
-        rows
-    );
+    if src_stride_u32 < words || dst_stride_u32 < dst_words {
+        return;
+    }
 
-    let start = y_range.start;
+    let lut_g = &lut.g;
+    let src_step = src_stride_u32.saturating_mul(2);
+    let dst_step = dst_stride_u32.saturating_mul(2);
+    let mut src_off = y_range.start.saturating_mul(src_stride_u32);
+    let mut dst_off = 0usize;
     let mut y = y_range.start;
     while y < y_range.end {
-        let top = &src[y * src_stride_u32..y * src_stride_u32 + words];
-        let bot = &src[(y + 1) * src_stride_u32..(y + 1) * src_stride_u32 + words];
-        let out_off = (y - start) * dst_stride_u32;
-        let pair_slice = &mut dst_band[out_off..out_off + dst_stride_u32 + dst_words];
-        let (dst_even, dst_odd) = pair_slice.split_at_mut(dst_stride_u32);
-        match pattern {
-            CfaOrder::Rggb => bayer8_quad2x2_rgb565_wb_row_pair_u32_impl::<0, BIG_ENDIAN>(
-                top, bot, dst_even, dst_odd, words, lut,
-            ),
-            CfaOrder::Bggr => bayer8_quad2x2_rgb565_wb_row_pair_u32_impl::<1, BIG_ENDIAN>(
-                top, bot, dst_even, dst_odd, words, lut,
-            ),
-            CfaOrder::Grbg => bayer8_quad2x2_rgb565_wb_row_pair_u32_impl::<2, BIG_ENDIAN>(
-                top, bot, dst_even, dst_odd, words, lut,
-            ),
-            CfaOrder::Gbrg => bayer8_quad2x2_rgb565_wb_row_pair_u32_impl::<3, BIG_ENDIAN>(
-                top, bot, dst_even, dst_odd, words, lut,
-            ),
+        let bot_off = src_off.saturating_add(src_stride_u32);
+        if let (Some(top), Some(bot), Some((de, do_))) = (
+            src.get(src_off..src_off + words),
+            src.get(bot_off..bot_off + words),
+            dst_band
+                .get_mut(dst_off..dst_off + dst_stride_u32 + dst_words)
+                .and_then(|s| s.split_at_mut_checked(dst_stride_u32))
+                .and_then(|(e, o)| Some((e.get_mut(..dst_words)?, o.get_mut(..dst_words)?))),
+        ) {
+            let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bot, pattern, lut);
+            bayer8_quad2x2_rgb565_wb_row_pair_u32::<BIG_ENDIAN>(
+                row_a, row_b, de, do_, lut_a, lut_g, lut_b,
+            );
         }
+        src_off = src_off.saturating_add(src_step);
+        dst_off = dst_off.saturating_add(dst_step);
         y += 2;
     }
 }
@@ -2354,66 +2279,75 @@ pub fn bayer8_quad2x2_rgb565_be_wb_aligned_band(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn bayer8_quad2x2_rgb565_and_half_luma_row_pair_u32_impl<
-    const PATTERN: u8,
-    const BIG_ENDIAN: bool,
->(
-    top: &[u32],
-    bottom: &[u32],
+fn bayer8_quad2x2_rgb565_and_half_luma_row_pair_u32<const BIG_ENDIAN: bool>(
+    row_a: &[u32],
+    row_b: &[u32],
     dst_luma: &mut [u32],
     dst_even: &mut [u32],
     dst_odd: &mut [u32],
-    groups: usize,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) {
-    let words = groups * 2;
-    let top = &top[..words];
-    let bottom = &bottom[..words];
-    let dst_luma = &mut dst_luma[..groups];
-    let dst_even = &mut dst_even[..words * 2];
-    let dst_odd = &mut dst_odd[..words * 2];
+    let (a_pairs, _) = row_a.as_chunks::<2>();
+    let (b_pairs, _) = row_b.as_chunks::<2>();
+    let (de_quads, _) = dst_even.as_chunks_mut::<4>();
+    let (do_quads, _) = dst_odd.as_chunks_mut::<4>();
 
-    for (g, dl) in dst_luma.iter_mut().enumerate() {
-        let i0 = g * 2;
-        let i1 = i0 + 1;
-        let ta = top[i0];
-        let tb = top[i1];
-        let ba = bottom[i0];
-        let bb = bottom[i1];
+    for ((((dl, de), do_), ap), bp) in dst_luma
+        .iter_mut()
+        .zip(de_quads.iter_mut())
+        .zip(do_quads.iter_mut())
+        .zip(a_pairs)
+        .zip(b_pairs)
+    {
+        let aa = ap[0];
+        let ab = ap[1];
+        let ba = bp[0];
+        let bb = bp[1];
 
-        let la = quad_luma_pair_u32(ta, ba) & 0xFFFF;
-        let lb = quad_luma_pair_u32(tb, bb);
+        let la = quad_luma_pair_u32(aa, ba) & 0xFFFF;
+        let lb = quad_luma_pair_u32(ab, bb);
         *dl = la | (lb << 16);
 
-        let p0 = quad_rgb565_wb_one_const::<PATTERN>(
-            (ta & 0xFF) as u8,
-            ((ta >> 8) & 0xFF) as u8,
+        let p0 = quad_rgb565_wb_one_sym(
+            (aa & 0xFF) as u8,
+            ((aa >> 8) & 0xFF) as u8,
             (ba & 0xFF) as u8,
             ((ba >> 8) & 0xFF) as u8,
-            lut,
-        ) as u32;
-        let p1 = quad_rgb565_wb_one_const::<PATTERN>(
-            ((ta >> 16) & 0xFF) as u8,
-            (ta >> 24) as u8,
+            lut_a,
+            lut_g,
+            lut_b,
+        );
+        let p1 = quad_rgb565_wb_one_sym(
+            ((aa >> 16) & 0xFF) as u8,
+            (aa >> 24) as u8,
             ((ba >> 16) & 0xFF) as u8,
             (ba >> 24) as u8,
-            lut,
-        ) as u32;
-        let p2 = quad_rgb565_wb_one_const::<PATTERN>(
-            (tb & 0xFF) as u8,
-            ((tb >> 8) & 0xFF) as u8,
+            lut_a,
+            lut_g,
+            lut_b,
+        );
+        let p2 = quad_rgb565_wb_one_sym(
+            (ab & 0xFF) as u8,
+            ((ab >> 8) & 0xFF) as u8,
             (bb & 0xFF) as u8,
             ((bb >> 8) & 0xFF) as u8,
-            lut,
-        ) as u32;
-        let p3 = quad_rgb565_wb_one_const::<PATTERN>(
-            ((tb >> 16) & 0xFF) as u8,
-            (tb >> 24) as u8,
+            lut_a,
+            lut_g,
+            lut_b,
+        );
+        let p3 = quad_rgb565_wb_one_sym(
+            ((ab >> 16) & 0xFF) as u8,
+            (ab >> 24) as u8,
             ((bb >> 16) & 0xFF) as u8,
             (bb >> 24) as u8,
-            lut,
-        ) as u32;
+            lut_a,
+            lut_g,
+            lut_b,
+        );
 
         let mut w0 = p0 | (p0 << 16);
         let mut w1 = p1 | (p1 << 16);
@@ -2426,15 +2360,14 @@ fn bayer8_quad2x2_rgb565_and_half_luma_row_pair_u32_impl<
             w3 = swap_u16_pair(w3);
         }
 
-        let d = g * 4;
-        dst_even[d] = w0;
-        dst_even[d + 1] = w1;
-        dst_even[d + 2] = w2;
-        dst_even[d + 3] = w3;
-        dst_odd[d] = w0;
-        dst_odd[d + 1] = w1;
-        dst_odd[d + 2] = w2;
-        dst_odd[d + 3] = w3;
+        de[0] = w0;
+        de[1] = w1;
+        de[2] = w2;
+        de[3] = w3;
+        do_[0] = w0;
+        do_[1] = w1;
+        do_[2] = w2;
+        do_[3] = w3;
     }
 }
 
@@ -2452,78 +2385,47 @@ fn bayer8_quad2x2_rgb565_and_half_luma_wb_aligned_band_impl<const BIG_ENDIAN: bo
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (width & 7) == 0,
-        "width {width} must be a multiple of 8 for aligned u32 fused quad2x2 + half-luma demosaic"
-    );
-    assert!(
-        (y_range.start & 1) == 0 && (y_range.end & 1) == 0,
-        "y_range {:?} must start and end on even row boundaries",
-        y_range
-    );
-    if y_range.is_empty() || width == 0 {
+    if (width & 7) != 0
+        || (y_range.start & 1) != 0
+        || (y_range.end & 1) != 0
+        || y_range.is_empty()
+        || width == 0
+    {
         return;
     }
     let groups = width / 8;
     let words = width / 4;
     let rgb_words = width / 2;
-    assert!(
-        src_stride_u32 >= words && luma_stride_u32 >= groups && rgb565_stride_u32 >= rgb_words,
-        "u32 strides ({src_stride_u32}, {luma_stride_u32}, {rgb565_stride_u32}) too small for width {width}"
-    );
-    let rows = y_range.end - y_range.start;
-    let half_rows = rows / 2;
-    assert!(
-        src.len() >= (y_range.end - 1) * src_stride_u32 + words,
-        "src len {} too small for y_range {:?}",
-        src.len(),
-        y_range
-    );
-    assert!(
-        dst_luma_band.len() >= (half_rows - 1) * luma_stride_u32 + groups,
-        "dst_luma_band len {} too small for {} half-res rows",
-        dst_luma_band.len(),
-        half_rows
-    );
-    assert!(
-        dst_rgb565_band.len() >= (rows - 1) * rgb565_stride_u32 + rgb_words,
-        "dst_rgb565_band len {} too small for {} full-res rows",
-        dst_rgb565_band.len(),
-        rows
-    );
+    if src_stride_u32 < words || luma_stride_u32 < groups || rgb565_stride_u32 < rgb_words {
+        return;
+    }
 
-    let start = y_range.start;
+    let lut_g = &lut.g;
+    let src_step = src_stride_u32.saturating_mul(2);
+    let rgb_step = rgb565_stride_u32.saturating_mul(2);
+    let mut src_off = y_range.start.saturating_mul(src_stride_u32);
+    let mut luma_off = 0usize;
+    let mut rgb_off = 0usize;
     let mut y = y_range.start;
     while y < y_range.end {
-        let top = &src[y * src_stride_u32..y * src_stride_u32 + words];
-        let bot = &src[(y + 1) * src_stride_u32..(y + 1) * src_stride_u32 + words];
-        let ly = (y - start) / 2;
-        let out_l = &mut dst_luma_band[ly * luma_stride_u32..ly * luma_stride_u32 + groups];
-        let rgb_off = (y - start) * rgb565_stride_u32;
-        let pair_slice = &mut dst_rgb565_band[rgb_off..rgb_off + rgb565_stride_u32 + rgb_words];
-        let (dst_even, dst_odd) = pair_slice.split_at_mut(rgb565_stride_u32);
-        match pattern {
-            CfaOrder::Rggb => {
-                bayer8_quad2x2_rgb565_and_half_luma_row_pair_u32_impl::<0, BIG_ENDIAN>(
-                    top, bot, out_l, dst_even, dst_odd, groups, lut,
-                )
-            }
-            CfaOrder::Bggr => {
-                bayer8_quad2x2_rgb565_and_half_luma_row_pair_u32_impl::<1, BIG_ENDIAN>(
-                    top, bot, out_l, dst_even, dst_odd, groups, lut,
-                )
-            }
-            CfaOrder::Grbg => {
-                bayer8_quad2x2_rgb565_and_half_luma_row_pair_u32_impl::<2, BIG_ENDIAN>(
-                    top, bot, out_l, dst_even, dst_odd, groups, lut,
-                )
-            }
-            CfaOrder::Gbrg => {
-                bayer8_quad2x2_rgb565_and_half_luma_row_pair_u32_impl::<3, BIG_ENDIAN>(
-                    top, bot, out_l, dst_even, dst_odd, groups, lut,
-                )
-            }
+        let bot_off = src_off.saturating_add(src_stride_u32);
+        if let (Some(top), Some(bot), Some(out_l), Some((de, do_))) = (
+            src.get(src_off..src_off + words),
+            src.get(bot_off..bot_off + words),
+            dst_luma_band.get_mut(luma_off..luma_off + groups),
+            dst_rgb565_band
+                .get_mut(rgb_off..rgb_off + rgb565_stride_u32 + rgb_words)
+                .and_then(|s| s.split_at_mut_checked(rgb565_stride_u32))
+                .and_then(|(e, o)| Some((e.get_mut(..rgb_words)?, o.get_mut(..rgb_words)?))),
+        ) {
+            let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bot, pattern, lut);
+            bayer8_quad2x2_rgb565_and_half_luma_row_pair_u32::<BIG_ENDIAN>(
+                row_a, row_b, out_l, de, do_, lut_a, lut_g, lut_b,
+            );
         }
+        src_off = src_off.saturating_add(src_step);
+        luma_off = luma_off.saturating_add(luma_stride_u32);
+        rgb_off = rgb_off.saturating_add(rgb_step);
         y += 2;
     }
 }
@@ -2594,32 +2496,33 @@ pub fn bayer8_quad2x2_rgb565_and_half_luma_be_wb_aligned_band(
 }
 
 #[inline(always)]
-fn bayer8_half_rgb565_wb_row_u32_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
-    top: &[u32],
-    bottom: &[u32],
+fn bayer8_half_rgb565_wb_row_u32<const BIG_ENDIAN: bool>(
+    row_a: &[u32],
+    row_b: &[u32],
     dst: &mut [u32],
-    pairs: usize,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) {
-    for ((d, &t), &b) in dst[..pairs]
-        .iter_mut()
-        .zip(&top[..pairs])
-        .zip(&bottom[..pairs])
-    {
-        let p0 = quad_rgb565_wb_one_const::<PATTERN>(
-            (t & 0xFF) as u8,
-            ((t >> 8) & 0xFF) as u8,
+    for ((d, &a), &b) in dst.iter_mut().zip(row_a).zip(row_b) {
+        let p0 = quad_rgb565_wb_one_sym(
+            (a & 0xFF) as u8,
+            ((a >> 8) & 0xFF) as u8,
             (b & 0xFF) as u8,
             ((b >> 8) & 0xFF) as u8,
-            lut,
-        ) as u32;
-        let p1 = quad_rgb565_wb_one_const::<PATTERN>(
-            ((t >> 16) & 0xFF) as u8,
-            (t >> 24) as u8,
+            lut_a,
+            lut_g,
+            lut_b,
+        );
+        let p1 = quad_rgb565_wb_one_sym(
+            ((a >> 16) & 0xFF) as u8,
+            (a >> 24) as u8,
             ((b >> 16) & 0xFF) as u8,
             (b >> 24) as u8,
-            lut,
-        ) as u32;
+            lut_a,
+            lut_g,
+            lut_b,
+        );
         let pair_le = p0 | (p1 << 16);
         *d = if BIG_ENDIAN {
             swap_u16_pair(pair_le)
@@ -2641,51 +2544,30 @@ fn bayer8_half_rgb565_wb_band_u32_impl<const BIG_ENDIAN: bool>(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (dst_width & 1) == 0,
-        "dst_width {dst_width} must be even for aligned u32 half-res Bayer8 demosaic"
-    );
-    if y_range.is_empty() || dst_width == 0 {
+    if (dst_width & 1) != 0 || y_range.is_empty() || dst_width == 0 {
         return;
     }
     let pairs = dst_width / 2;
-    assert!(
-        src_stride_u32 >= pairs && dst_stride_u32 >= pairs,
-        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than dst_width / 2 ({pairs})"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (2 * y_range.end - 1) * src_stride_u32 + pairs,
-        "src len {} too small for half-res y_range {:?}",
-        src.len(),
-        y_range
-    );
-    assert!(
-        dst_band.len() >= (rows - 1) * dst_stride_u32 + pairs,
-        "dst_band len {} too small for {} rows",
-        dst_band.len(),
-        rows
-    );
+    if src_stride_u32 < pairs || dst_stride_u32 < pairs {
+        return;
+    }
 
-    let start = y_range.start;
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride_u32..(2 * y) * src_stride_u32 + pairs];
-        let bot = &src[(2 * y + 1) * src_stride_u32..(2 * y + 1) * src_stride_u32 + pairs];
-        let out = &mut dst_band[(y - start) * dst_stride_u32..(y - start) * dst_stride_u32 + pairs];
-        match pattern {
-            CfaOrder::Rggb => {
-                bayer8_half_rgb565_wb_row_u32_impl::<0, BIG_ENDIAN>(top, bot, out, pairs, lut)
-            }
-            CfaOrder::Bggr => {
-                bayer8_half_rgb565_wb_row_u32_impl::<1, BIG_ENDIAN>(top, bot, out, pairs, lut)
-            }
-            CfaOrder::Grbg => {
-                bayer8_half_rgb565_wb_row_u32_impl::<2, BIG_ENDIAN>(top, bot, out, pairs, lut)
-            }
-            CfaOrder::Gbrg => {
-                bayer8_half_rgb565_wb_row_u32_impl::<3, BIG_ENDIAN>(top, bot, out, pairs, lut)
-            }
+    let lut_g = &lut.g;
+    let src_step = src_stride_u32.saturating_mul(2);
+    let mut src_off = y_range.start.saturating_mul(src_step);
+    let mut dst_off = 0usize;
+    for _ in y_range {
+        let bot_off = src_off.saturating_add(src_stride_u32);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(src_off..src_off + pairs),
+            src.get(bot_off..bot_off + pairs),
+            dst_band.get_mut(dst_off..dst_off + pairs),
+        ) {
+            let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bot, pattern, lut);
+            bayer8_half_rgb565_wb_row_u32::<BIG_ENDIAN>(row_a, row_b, out, lut_a, lut_g, lut_b);
         }
+        src_off = src_off.saturating_add(src_step);
+        dst_off = dst_off.saturating_add(dst_stride_u32);
     }
 }
 
@@ -2746,71 +2628,82 @@ pub fn bayer8_half_rgb565_be_wb_band(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn bayer8_half_luma_and_rgb565_wb_row_u32_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
-    top: &[u32],
-    bottom: &[u32],
+fn bayer8_half_luma_and_rgb565_wb_row_u32<const BIG_ENDIAN: bool>(
+    row_a: &[u32],
+    row_b: &[u32],
     dst_luma: &mut [u32],
     dst_rgb: &mut [u32],
-    quads: usize,
-    lut: &Rgb565WbLut,
+    lut_a: &[u16; 256],
+    lut_g: &[u16; 256],
+    lut_b: &[u16; 256],
 ) {
-    let pairs = quads * 2;
-    let top = &top[..pairs];
-    let bottom = &bottom[..pairs];
-    let dst_luma = &mut dst_luma[..quads];
-    let dst_rgb = &mut dst_rgb[..pairs];
+    let (a_pairs, _) = row_a.as_chunks::<2>();
+    let (b_pairs, _) = row_b.as_chunks::<2>();
+    let (dr_pairs, _) = dst_rgb.as_chunks_mut::<2>();
 
-    for (g, dl) in dst_luma.iter_mut().enumerate() {
-        let i0 = g * 2;
-        let i1 = i0 + 1;
-        let ta = top[i0];
-        let tb = top[i1];
-        let ba = bottom[i0];
-        let bb = bottom[i1];
+    for (((dl, dr), ap), bp) in dst_luma
+        .iter_mut()
+        .zip(dr_pairs.iter_mut())
+        .zip(a_pairs)
+        .zip(b_pairs)
+    {
+        let aa = ap[0];
+        let ab = ap[1];
+        let ba = bp[0];
+        let bb = bp[1];
 
-        let la = quad_luma_pair_u32(ta, ba) & 0xFFFF;
-        let lb = quad_luma_pair_u32(tb, bb);
+        let la = quad_luma_pair_u32(aa, ba) & 0xFFFF;
+        let lb = quad_luma_pair_u32(ab, bb);
         *dl = la | (lb << 16);
 
-        let p0 = quad_rgb565_wb_one_const::<PATTERN>(
-            (ta & 0xFF) as u8,
-            ((ta >> 8) & 0xFF) as u8,
+        let p0 = quad_rgb565_wb_one_sym(
+            (aa & 0xFF) as u8,
+            ((aa >> 8) & 0xFF) as u8,
             (ba & 0xFF) as u8,
             ((ba >> 8) & 0xFF) as u8,
-            lut,
-        ) as u32;
-        let p1 = quad_rgb565_wb_one_const::<PATTERN>(
-            ((ta >> 16) & 0xFF) as u8,
-            (ta >> 24) as u8,
+            lut_a,
+            lut_g,
+            lut_b,
+        );
+        let p1 = quad_rgb565_wb_one_sym(
+            ((aa >> 16) & 0xFF) as u8,
+            (aa >> 24) as u8,
             ((ba >> 16) & 0xFF) as u8,
             (ba >> 24) as u8,
-            lut,
-        ) as u32;
+            lut_a,
+            lut_g,
+            lut_b,
+        );
         let pair0 = p0 | (p1 << 16);
 
-        let p2 = quad_rgb565_wb_one_const::<PATTERN>(
-            (tb & 0xFF) as u8,
-            ((tb >> 8) & 0xFF) as u8,
+        let p2 = quad_rgb565_wb_one_sym(
+            (ab & 0xFF) as u8,
+            ((ab >> 8) & 0xFF) as u8,
             (bb & 0xFF) as u8,
             ((bb >> 8) & 0xFF) as u8,
-            lut,
-        ) as u32;
-        let p3 = quad_rgb565_wb_one_const::<PATTERN>(
-            ((tb >> 16) & 0xFF) as u8,
-            (tb >> 24) as u8,
+            lut_a,
+            lut_g,
+            lut_b,
+        );
+        let p3 = quad_rgb565_wb_one_sym(
+            ((ab >> 16) & 0xFF) as u8,
+            (ab >> 24) as u8,
             ((bb >> 16) & 0xFF) as u8,
             (bb >> 24) as u8,
-            lut,
-        ) as u32;
+            lut_a,
+            lut_g,
+            lut_b,
+        );
         let pair1 = p2 | (p3 << 16);
 
         if BIG_ENDIAN {
-            dst_rgb[i0] = swap_u16_pair(pair0);
-            dst_rgb[i1] = swap_u16_pair(pair1);
+            dr[0] = swap_u16_pair(pair0);
+            dr[1] = swap_u16_pair(pair1);
         } else {
-            dst_rgb[i0] = pair0;
-            dst_rgb[i1] = pair1;
+            dr[0] = pair0;
+            dr[1] = pair1;
         }
     }
 }
@@ -2829,61 +2722,36 @@ fn bayer8_half_luma_and_rgb565_wb_band_u32_impl<const BIG_ENDIAN: bool>(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (dst_width & 3) == 0,
-        "dst_width {dst_width} must be a multiple of 4 for aligned u32 half-res dual demosaic"
-    );
-    if y_range.is_empty() || dst_width == 0 {
+    if (dst_width & 3) != 0 || y_range.is_empty() || dst_width == 0 {
         return;
     }
     let quads = dst_width / 4;
     let pairs = dst_width / 2;
-    assert!(
-        src_stride_u32 >= pairs && luma_stride_u32 >= quads && rgb565_stride_u32 >= pairs,
-        "u32 strides ({src_stride_u32}, {luma_stride_u32}, {rgb565_stride_u32}) too small for dst_width {dst_width}"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (2 * y_range.end - 1) * src_stride_u32 + pairs,
-        "src len {} too small for half-res y_range {:?}",
-        src.len(),
-        y_range
-    );
-    assert!(
-        dst_luma_band.len() >= (rows - 1) * luma_stride_u32 + quads,
-        "dst_luma_band len {} too small for {} rows",
-        dst_luma_band.len(),
-        rows
-    );
-    assert!(
-        dst_rgb565_band.len() >= (rows - 1) * rgb565_stride_u32 + pairs,
-        "dst_rgb565_band len {} too small for {} rows",
-        dst_rgb565_band.len(),
-        rows
-    );
+    if src_stride_u32 < pairs || luma_stride_u32 < quads || rgb565_stride_u32 < pairs {
+        return;
+    }
 
-    let start = y_range.start;
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride_u32..(2 * y) * src_stride_u32 + pairs];
-        let bot = &src[(2 * y + 1) * src_stride_u32..(2 * y + 1) * src_stride_u32 + pairs];
-        let out_l = &mut dst_luma_band
-            [(y - start) * luma_stride_u32..(y - start) * luma_stride_u32 + quads];
-        let out_r = &mut dst_rgb565_band
-            [(y - start) * rgb565_stride_u32..(y - start) * rgb565_stride_u32 + pairs];
-        match pattern {
-            CfaOrder::Rggb => bayer8_half_luma_and_rgb565_wb_row_u32_impl::<0, BIG_ENDIAN>(
-                top, bot, out_l, out_r, quads, lut,
-            ),
-            CfaOrder::Bggr => bayer8_half_luma_and_rgb565_wb_row_u32_impl::<1, BIG_ENDIAN>(
-                top, bot, out_l, out_r, quads, lut,
-            ),
-            CfaOrder::Grbg => bayer8_half_luma_and_rgb565_wb_row_u32_impl::<2, BIG_ENDIAN>(
-                top, bot, out_l, out_r, quads, lut,
-            ),
-            CfaOrder::Gbrg => bayer8_half_luma_and_rgb565_wb_row_u32_impl::<3, BIG_ENDIAN>(
-                top, bot, out_l, out_r, quads, lut,
-            ),
+    let lut_g = &lut.g;
+    let src_step = src_stride_u32.saturating_mul(2);
+    let mut src_off = y_range.start.saturating_mul(src_step);
+    let mut luma_off = 0usize;
+    let mut rgb_off = 0usize;
+    for _ in y_range {
+        let bot_off = src_off.saturating_add(src_stride_u32);
+        if let (Some(top), Some(bot), Some(out_l), Some(out_r)) = (
+            src.get(src_off..src_off + pairs),
+            src.get(bot_off..bot_off + pairs),
+            dst_luma_band.get_mut(luma_off..luma_off + quads),
+            dst_rgb565_band.get_mut(rgb_off..rgb_off + pairs),
+        ) {
+            let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bot, pattern, lut);
+            bayer8_half_luma_and_rgb565_wb_row_u32::<BIG_ENDIAN>(
+                row_a, row_b, out_l, out_r, lut_a, lut_g, lut_b,
+            );
         }
+        src_off = src_off.saturating_add(src_step);
+        luma_off = luma_off.saturating_add(luma_stride_u32);
+        rgb_off = rgb_off.saturating_add(rgb565_stride_u32);
     }
 }
 
@@ -2971,19 +2839,26 @@ fn bayer8_crop_rgb565_wb_band_impl<const BIG_ENDIAN: bool>(
 ) {
     let x0 = crop_x & !1;
     let y0 = crop_y & !1;
-    let eff_w = roi_width.min(src_width.saturating_sub(x0));
+    let avail_w = src_width.saturating_sub(x0);
+    let eff_w = if roi_width < avail_w {
+        roi_width
+    } else {
+        avail_w
+    };
     let max_roi_h = src_height.saturating_sub(y0);
-    assert!(
-        y_range.end <= max_roi_h,
-        "y_range end {} exceeds cropped ROI height {}",
-        y_range.end,
-        max_roi_h
-    );
-    if y_range.is_empty() || eff_w == 0 || src_height == 0 {
+    if y_range.is_empty() || y_range.end > max_roi_h || eff_w == 0 || src_height == 0 {
+        return;
+    }
+    let Some(dst_row_bytes) = eff_w.checked_mul(2) else {
+        return;
+    };
+    if src_stride < x0.saturating_add(eff_w) || dst_stride < dst_row_bytes {
         return;
     }
     let has_right_neighbor = x0 + eff_w < src_width;
-    let start = y_range.start;
+    let need_src_w = if has_right_neighbor { eff_w + 1 } else { eff_w };
+    let odd_pat = cfa_flip_v(pattern);
+    let mut dst_off = 0usize;
     for ry in y_range {
         let sy = y0 + ry;
         let (sy0, sy1) = if sy + 1 < src_height {
@@ -2993,39 +2868,44 @@ fn bayer8_crop_rgb565_wb_band_impl<const BIG_ENDIAN: bool>(
         } else {
             (0, 0)
         };
-        let top = &src[sy0 * src_stride + x0..];
-        let bot = &src[sy1 * src_stride + x0..];
-        let out = &mut dst_band[(ry - start) * dst_stride..];
-        let row_odd = (sy0 & 1) != 0;
-        if BIG_ENDIAN {
-            bayer8_full_rgb565_be_wb_row(top, bot, out, eff_w, pattern, row_odd, lut);
-        } else {
-            bayer8_full_rgb565_le_wb_row(top, bot, out, eff_w, pattern, row_odd, lut);
+        let top_off = sy0.saturating_mul(src_stride).saturating_add(x0);
+        let bot_off = sy1.saturating_mul(src_stride).saturating_add(x0);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(top_off..top_off + need_src_w),
+            src.get(bot_off..bot_off + need_src_w),
+            dst_band.get_mut(dst_off..dst_off + dst_row_bytes),
+        ) {
+            let row_pat = if (sy0 & 1) != 0 { odd_pat } else { pattern };
+            bayer8_full_rgb565_wb_row_impl::<BIG_ENDIAN>(top, bot, out, eff_w, row_pat, lut);
+            // When the ROI sits strictly left of the full frame's right edge, demosaic the rightmost
+            // ROI column with its real neighbor `top[eff_w]`/`bot[eff_w]` so interior ROI crops match
+            // full-frame demosaic bit-for-bit.
+            if has_right_neighbor {
+                let last = eff_w - 1;
+                let col_pat = if (last & 1) != 0 {
+                    cfa_flip_h(row_pat)
+                } else {
+                    row_pat
+                };
+                if let (Some(&tl), Some(&tr), Some(&bl), Some(&br), Some(dst_last)) = (
+                    top.get(last),
+                    top.get(eff_w),
+                    bot.get(last),
+                    bot.get(eff_w),
+                    out.get_mut(last * 2..last * 2 + 2),
+                ) {
+                    let px = quad_rgb565_wb_one(tl, tr, bl, br, col_pat, lut);
+                    let bytes = if BIG_ENDIAN {
+                        px.to_be_bytes()
+                    } else {
+                        px.to_le_bytes()
+                    };
+                    dst_last[0] = bytes[0];
+                    dst_last[1] = bytes[1];
+                }
+            }
         }
-        // When the ROI sits strictly left of the full frame's right edge, demosaic the rightmost
-        // ROI column with its real neighbor `top[eff_w]`/`bot[eff_w]` so interior ROI crops match
-        // full-frame demosaic bit-for-bit.
-        if has_right_neighbor {
-            let row_pat = if row_odd {
-                cfa_flip_v(pattern)
-            } else {
-                pattern
-            };
-            let last = eff_w - 1;
-            let col_pat = if (last & 1) != 0 {
-                cfa_flip_h(row_pat)
-            } else {
-                row_pat
-            };
-            let px = quad_rgb565_wb_one(top[last], top[eff_w], bot[last], bot[eff_w], col_pat, lut);
-            let bytes = if BIG_ENDIAN {
-                px.to_be_bytes()
-            } else {
-                px.to_le_bytes()
-            };
-            out[last * 2] = bytes[0];
-            out[last * 2 + 1] = bytes[1];
-        }
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
@@ -3111,19 +2991,22 @@ pub fn bayer8_crop_r8_band(
 ) {
     let x0 = crop_x & !1;
     let y0 = crop_y & !1;
-    let eff_w = roi_width.min(src_width.saturating_sub(x0));
+    let avail_w = src_width.saturating_sub(x0);
+    let eff_w = if roi_width < avail_w {
+        roi_width
+    } else {
+        avail_w
+    };
     let max_roi_h = src_height.saturating_sub(y0);
-    assert!(
-        y_range.end <= max_roi_h,
-        "y_range end {} exceeds cropped ROI height {}",
-        y_range.end,
-        max_roi_h
-    );
-    if y_range.is_empty() || eff_w == 0 || src_height == 0 {
+    if y_range.is_empty() || y_range.end > max_roi_h || eff_w == 0 || src_height == 0 {
+        return;
+    }
+    if src_stride < x0.saturating_add(eff_w) || dst_stride < eff_w {
         return;
     }
     let has_right_neighbor = x0 + eff_w < src_width;
-    let start = y_range.start;
+    let need_src_w = if has_right_neighbor { eff_w + 1 } else { eff_w };
+    let mut dst_off = 0usize;
     for ry in y_range {
         let sy = y0 + ry;
         let (sy0, sy1) = if sy + 1 < src_height {
@@ -3133,18 +3016,32 @@ pub fn bayer8_crop_r8_band(
         } else {
             (0, 0)
         };
-        let top = &src[sy0 * src_stride + x0..];
-        let bot = &src[sy1 * src_stride + x0..];
-        let out = &mut dst_band[(ry - start) * dst_stride..];
-        bayer8_full_luma_row(top, bot, out, eff_w);
-        // When the ROI sits strictly left of the full frame's right edge, demosaic the rightmost
-        // ROI column with its real neighbor `top[eff_w]`/`bot[eff_w]` so interior ROI crops match
-        // full-frame `bayer8_full_luma_band` bit-for-bit.
-        if has_right_neighbor {
-            let last = eff_w - 1;
-            let sum = top[last] as u16 + top[eff_w] as u16 + bot[last] as u16 + bot[eff_w] as u16;
-            out[last] = ((sum + 2) >> 2) as u8;
+        let top_off = sy0.saturating_mul(src_stride).saturating_add(x0);
+        let bot_off = sy1.saturating_mul(src_stride).saturating_add(x0);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(top_off..top_off + need_src_w),
+            src.get(bot_off..bot_off + need_src_w),
+            dst_band.get_mut(dst_off..dst_off + eff_w),
+        ) {
+            bayer8_full_luma_row(top, bot, out, eff_w);
+            // When the ROI sits strictly left of the full frame's right edge, demosaic the rightmost
+            // ROI column with its real neighbor `top[eff_w]`/`bot[eff_w]` so interior ROI crops match
+            // full-frame `bayer8_full_luma_band` bit-for-bit.
+            if has_right_neighbor {
+                let last = eff_w - 1;
+                if let (Some(&tl), Some(&tr), Some(&bl), Some(&br), Some(dst_last)) = (
+                    top.get(last),
+                    top.get(eff_w),
+                    bot.get(last),
+                    bot.get(eff_w),
+                    out.get_mut(last),
+                ) {
+                    let sum = tl as u16 + tr as u16 + bl as u16 + br as u16;
+                    *dst_last = ((sum + 2) >> 2) as u8;
+                }
+            }
         }
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
@@ -3522,13 +3419,13 @@ pub fn bayer8_full_luma_and_half_rgb565_le_band(
     pattern: CfaOrder,
     quad_y_range: Range<usize>,
 ) {
-    assert!(
-        quad_y_range.end * 2 <= height,
-        "quad_y_range end {} * 2 exceeds height {}",
-        quad_y_range.end,
-        height
-    );
-    if quad_y_range.is_empty() || width == 0 {
+    if quad_y_range.is_empty()
+        || quad_y_range.end.saturating_mul(2) > height
+        || width == 0
+        || src_stride < width
+        || dst_luma_stride < width
+        || dst_rgb_stride < (width / 2) * 2
+    {
         return;
     }
     let start = quad_y_range.start;
@@ -3536,20 +3433,38 @@ pub fn bayer8_full_luma_and_half_rgb565_le_band(
         let y_even = 2 * qy;
         let y_odd = y_even + 1;
         let rel_q = qy - start;
-        let row0 = &src[y_even * src_stride..];
-        let row1 = &src[y_odd * src_stride..];
+        let r0_off = y_even.saturating_mul(src_stride);
+        let r1_off = y_odd.saturating_mul(src_stride);
+        let l_off = (2 * rel_q).saturating_mul(dst_luma_stride);
+        let rgb_off = rel_q.saturating_mul(dst_rgb_stride);
 
-        let (luma_pair_slice, _) =
-            dst_luma_band[(2 * rel_q) * dst_luma_stride..].split_at_mut(dst_luma_stride + width);
-        let (out_luma_even, out_luma_odd) = luma_pair_slice.split_at_mut(dst_luma_stride);
-        let out_rgb = &mut dst_rgb_band[rel_q * dst_rgb_stride..];
+        let (Some(row0), Some(row1), Some((out_luma_even, out_luma_odd)), Some(out_rgb)) = (
+            src.get(r0_off..r0_off + width),
+            src.get(r1_off..r1_off + width),
+            dst_luma_band
+                .get_mut(l_off..l_off + dst_luma_stride + width)
+                .and_then(|s| s.split_at_mut_checked(dst_luma_stride)),
+            dst_rgb_band.get_mut(rgb_off..rgb_off + (width / 2) * 2),
+        ) else {
+            continue;
+        };
+        let (Some(le_row), Some(lo_row)) = (
+            out_luma_even.get_mut(..width),
+            out_luma_odd.get_mut(..width),
+        ) else {
+            continue;
+        };
 
-        bayer8_full_luma_and_half_rgb565_le_row(row0, row1, out_luma_even, out_rgb, width, pattern);
+        bayer8_full_luma_and_half_rgb565_le_row(row0, row1, le_row, out_rgb, width, pattern);
         if y_odd + 1 < height {
-            let row2 = &src[(y_odd + 1) * src_stride..];
-            bayer8_full_luma_row(row1, row2, out_luma_odd, width);
+            let r2_off = (y_odd + 1).saturating_mul(src_stride);
+            if let Some(row2) = src.get(r2_off..r2_off + width) {
+                bayer8_full_luma_row(row1, row2, lo_row, width);
+            }
         } else {
-            out_luma_odd[..width].copy_from_slice(&out_luma_even[..width]);
+            for (d, &s) in lo_row.iter_mut().zip(le_row.iter()) {
+                *d = s;
+            }
         }
     }
 }
@@ -3570,13 +3485,13 @@ pub fn bayer8_full_luma_and_half_rgb565_be_band(
     pattern: CfaOrder,
     quad_y_range: Range<usize>,
 ) {
-    assert!(
-        quad_y_range.end * 2 <= height,
-        "quad_y_range end {} * 2 exceeds height {}",
-        quad_y_range.end,
-        height
-    );
-    if quad_y_range.is_empty() || width == 0 {
+    if quad_y_range.is_empty()
+        || quad_y_range.end.saturating_mul(2) > height
+        || width == 0
+        || src_stride < width
+        || dst_luma_stride < width
+        || dst_rgb_stride < (width / 2) * 2
+    {
         return;
     }
     let start = quad_y_range.start;
@@ -3584,20 +3499,38 @@ pub fn bayer8_full_luma_and_half_rgb565_be_band(
         let y_even = 2 * qy;
         let y_odd = y_even + 1;
         let rel_q = qy - start;
-        let row0 = &src[y_even * src_stride..];
-        let row1 = &src[y_odd * src_stride..];
+        let r0_off = y_even.saturating_mul(src_stride);
+        let r1_off = y_odd.saturating_mul(src_stride);
+        let l_off = (2 * rel_q).saturating_mul(dst_luma_stride);
+        let rgb_off = rel_q.saturating_mul(dst_rgb_stride);
 
-        let (luma_pair_slice, _) =
-            dst_luma_band[(2 * rel_q) * dst_luma_stride..].split_at_mut(dst_luma_stride + width);
-        let (out_luma_even, out_luma_odd) = luma_pair_slice.split_at_mut(dst_luma_stride);
-        let out_rgb = &mut dst_rgb_band[rel_q * dst_rgb_stride..];
+        let (Some(row0), Some(row1), Some((out_luma_even, out_luma_odd)), Some(out_rgb)) = (
+            src.get(r0_off..r0_off + width),
+            src.get(r1_off..r1_off + width),
+            dst_luma_band
+                .get_mut(l_off..l_off + dst_luma_stride + width)
+                .and_then(|s| s.split_at_mut_checked(dst_luma_stride)),
+            dst_rgb_band.get_mut(rgb_off..rgb_off + (width / 2) * 2),
+        ) else {
+            continue;
+        };
+        let (Some(le_row), Some(lo_row)) = (
+            out_luma_even.get_mut(..width),
+            out_luma_odd.get_mut(..width),
+        ) else {
+            continue;
+        };
 
-        bayer8_full_luma_and_half_rgb565_be_row(row0, row1, out_luma_even, out_rgb, width, pattern);
+        bayer8_full_luma_and_half_rgb565_be_row(row0, row1, le_row, out_rgb, width, pattern);
         if y_odd + 1 < height {
-            let row2 = &src[(y_odd + 1) * src_stride..];
-            bayer8_full_luma_row(row1, row2, out_luma_odd, width);
+            let r2_off = (y_odd + 1).saturating_mul(src_stride);
+            if let Some(row2) = src.get(r2_off..r2_off + width) {
+                bayer8_full_luma_row(row1, row2, lo_row, width);
+            }
         } else {
-            out_luma_odd[..width].copy_from_slice(&out_luma_even[..width]);
+            for (d, &s) in lo_row.iter_mut().zip(le_row.iter()) {
+                *d = s;
+            }
         }
     }
 }
@@ -3621,36 +3554,46 @@ const fn quad_rgb565_wb_one_const<const PATTERN: u8>(
     lut.pack(r, g, b)
 }
 
-fn bayer8_quad_luma_and_rgb565_wb_row_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
+fn bayer8_quad_luma_and_rgb565_wb_row_impl<const BIG_ENDIAN: bool>(
     top: &[u8],
     bottom: &[u8],
     dst_luma: &mut [u8],
     dst_rgb: &mut [u8],
     width: usize,
+    pattern: CfaOrder,
     lut: &Rgb565WbLut,
 ) {
-    let top = &top[..width * 2];
-    let bottom = &bottom[..width * 2];
-    let dst_luma = &mut dst_luma[..width];
-    let dst_rgb = &mut dst_rgb[..width * 2];
+    let Some(w2) = width.checked_mul(2) else {
+        return;
+    };
+    let (Some(top), Some(bottom), Some(dst_luma), Some(dst_rgb)) = (
+        top.get(..w2),
+        bottom.get(..w2),
+        dst_luma.get_mut(..width),
+        dst_rgb.get_mut(..w2),
+    ) else {
+        return;
+    };
+    let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bottom, pattern, lut);
+    let lut_g = &lut.g;
 
     let (luma_pairs, luma_tail) = dst_luma.as_chunks_mut::<2>();
     let (rgb_pairs, rgb_tail) = dst_rgb.as_chunks_mut::<4>();
-    let (top_quads, top_tail) = top.as_chunks::<4>();
-    let (bot_quads, bot_tail) = bottom.as_chunks::<4>();
+    let (a_quads, a_tail) = row_a.as_chunks::<4>();
+    let (b_quads, b_tail) = row_b.as_chunks::<4>();
 
-    for (((dl, dr), t), b) in luma_pairs
+    for (((dl, dr), a), b) in luma_pairs
         .iter_mut()
         .zip(rgb_pairs)
-        .zip(top_quads)
-        .zip(bot_quads)
+        .zip(a_quads)
+        .zip(b_quads)
     {
-        let tw = u32::from_le_bytes(*t);
+        let aw = u32::from_le_bytes(*a);
         let bw = u32::from_le_bytes(*b);
-        *dl = (quad_luma_pair_u32(tw, bw) as u16).to_le_bytes();
+        *dl = (quad_luma_pair_u32(aw, bw) as u16).to_le_bytes();
 
-        let p0 = quad_rgb565_wb_one_const::<PATTERN>(t[0], t[1], b[0], b[1], lut) as u32;
-        let p1 = quad_rgb565_wb_one_const::<PATTERN>(t[2], t[3], b[2], b[3], lut) as u32;
+        let p0 = quad_rgb565_wb_one_sym(a[0], a[1], b[0], b[1], lut_a, lut_g, lut_b);
+        let p1 = quad_rgb565_wb_one_sym(a[2], a[3], b[2], b[3], lut_a, lut_g, lut_b);
         let pair_le = p0 | (p1 << 16);
         let packed = if BIG_ENDIAN {
             swap_u16_pair(pair_le)
@@ -3660,23 +3603,22 @@ fn bayer8_quad_luma_and_rgb565_wb_row_impl<const PATTERN: u8, const BIG_ENDIAN: 
         *dr = packed.to_le_bytes();
     }
 
-    if !luma_tail.is_empty() {
-        let sum = top_tail[0] as u16 + top_tail[1] as u16 + bot_tail[0] as u16 + bot_tail[1] as u16;
-        luma_tail[0] = ((sum + 2) >> 2) as u8;
-        let px = quad_rgb565_wb_one_const::<PATTERN>(
-            top_tail[0],
-            top_tail[1],
-            bot_tail[0],
-            bot_tail[1],
-            lut,
-        );
+    if let (Some(dl0), Some(dr01), Some(a01), Some(b01)) = (
+        luma_tail.first_mut(),
+        rgb_tail.get_mut(..2),
+        a_tail.get(..2),
+        b_tail.get(..2),
+    ) {
+        let sum = a01[0] as u16 + a01[1] as u16 + b01[0] as u16 + b01[1] as u16;
+        *dl0 = ((sum + 2) >> 2) as u8;
+        let px = quad_rgb565_wb_one_sym(a01[0], a01[1], b01[0], b01[1], lut_a, lut_g, lut_b) as u16;
         let bytes = if BIG_ENDIAN {
             px.to_be_bytes()
         } else {
             px.to_le_bytes()
         };
-        rgb_tail[0] = bytes[0];
-        rgb_tail[1] = bytes[1];
+        dr01[0] = bytes[0];
+        dr01[1] = bytes[1];
     }
 }
 
@@ -3694,20 +3636,9 @@ pub fn bayer8_quad_luma_and_rgb565_le_wb_row(
     pattern: CfaOrder,
     lut: &Rgb565WbLut,
 ) {
-    match pattern {
-        CfaOrder::Rggb => bayer8_quad_luma_and_rgb565_wb_row_impl::<0, false>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Bggr => bayer8_quad_luma_and_rgb565_wb_row_impl::<1, false>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Grbg => bayer8_quad_luma_and_rgb565_wb_row_impl::<2, false>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Gbrg => bayer8_quad_luma_and_rgb565_wb_row_impl::<3, false>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-    }
+    bayer8_quad_luma_and_rgb565_wb_row_impl::<false>(
+        top, bottom, dst_luma, dst_rgb, width, pattern, lut,
+    );
 }
 
 /// Single-pass fused 2×2 RAW8 Bayer → BOTH half-res `R8` luma AND white-balanced big-endian
@@ -3724,20 +3655,9 @@ pub fn bayer8_quad_luma_and_rgb565_be_wb_row(
     pattern: CfaOrder,
     lut: &Rgb565WbLut,
 ) {
-    match pattern {
-        CfaOrder::Rggb => bayer8_quad_luma_and_rgb565_wb_row_impl::<0, true>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Bggr => bayer8_quad_luma_and_rgb565_wb_row_impl::<1, true>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Grbg => bayer8_quad_luma_and_rgb565_wb_row_impl::<2, true>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Gbrg => bayer8_quad_luma_and_rgb565_wb_row_impl::<3, true>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-    }
+    bayer8_quad_luma_and_rgb565_wb_row_impl::<true>(
+        top, bottom, dst_luma, dst_rgb, width, pattern, lut,
+    );
 }
 
 /// Row-band helper: single-pass fused 2×2 RAW8 Bayer → BOTH half-res `R8` luma AND white-balanced
@@ -3755,13 +3675,31 @@ pub fn bayer8_quad_luma_and_rgb565_le_wb_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride..];
-        let bot = &src[(2 * y + 1) * src_stride..];
-        let out_l = &mut dst_luma_band[(y - start) * dst_luma_stride..];
-        let out_r = &mut dst_rgb_band[(y - start) * dst_rgb_stride..];
-        bayer8_quad_luma_and_rgb565_le_wb_row(top, bot, out_l, out_r, dst_width, pattern, lut);
+    let Some(w2) = dst_width.checked_mul(2) else {
+        return;
+    };
+    if y_range.is_empty() || dst_width == 0 {
+        return;
+    }
+    let src_step = src_stride.saturating_mul(2);
+    let mut src_off = y_range.start.saturating_mul(src_step);
+    let mut luma_off = 0usize;
+    let mut rgb_off = 0usize;
+    for _ in y_range {
+        let bot_off = src_off.saturating_add(src_stride);
+        if let (Some(top), Some(bot), Some(out_l), Some(out_r)) = (
+            src.get(src_off..src_off + w2),
+            src.get(bot_off..bot_off + w2),
+            dst_luma_band.get_mut(luma_off..luma_off + dst_width),
+            dst_rgb_band.get_mut(rgb_off..rgb_off + w2),
+        ) {
+            bayer8_quad_luma_and_rgb565_wb_row_impl::<false>(
+                top, bot, out_l, out_r, dst_width, pattern, lut,
+            );
+        }
+        src_off = src_off.saturating_add(src_step);
+        luma_off = luma_off.saturating_add(dst_luma_stride);
+        rgb_off = rgb_off.saturating_add(dst_rgb_stride);
     }
 }
 
@@ -3780,93 +3718,144 @@ pub fn bayer8_quad_luma_and_rgb565_be_wb_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride..];
-        let bot = &src[(2 * y + 1) * src_stride..];
-        let out_l = &mut dst_luma_band[(y - start) * dst_luma_stride..];
-        let out_r = &mut dst_rgb_band[(y - start) * dst_rgb_stride..];
-        bayer8_quad_luma_and_rgb565_be_wb_row(top, bot, out_l, out_r, dst_width, pattern, lut);
+    let Some(w2) = dst_width.checked_mul(2) else {
+        return;
+    };
+    if y_range.is_empty() || dst_width == 0 {
+        return;
+    }
+    let src_step = src_stride.saturating_mul(2);
+    let mut src_off = y_range.start.saturating_mul(src_step);
+    let mut luma_off = 0usize;
+    let mut rgb_off = 0usize;
+    for _ in y_range {
+        let bot_off = src_off.saturating_add(src_stride);
+        if let (Some(top), Some(bot), Some(out_l), Some(out_r)) = (
+            src.get(src_off..src_off + w2),
+            src.get(bot_off..bot_off + w2),
+            dst_luma_band.get_mut(luma_off..luma_off + dst_width),
+            dst_rgb_band.get_mut(rgb_off..rgb_off + w2),
+        ) {
+            bayer8_quad_luma_and_rgb565_wb_row_impl::<true>(
+                top, bot, out_l, out_r, dst_width, pattern, lut,
+            );
+        }
+        src_off = src_off.saturating_add(src_step);
+        luma_off = luma_off.saturating_add(dst_luma_stride);
+        rgb_off = rgb_off.saturating_add(dst_rgb_stride);
     }
 }
 
-fn bayer8_full_luma_and_half_rgb565_wb_row_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
+fn bayer8_full_luma_and_half_rgb565_wb_row_impl<const BIG_ENDIAN: bool>(
     top: &[u8],
     bottom: &[u8],
     dst_luma: &mut [u8],
     dst_rgb: &mut [u8],
     width: usize,
+    pattern: CfaOrder,
     lut: &Rgb565WbLut,
 ) {
     if width == 0 {
         return;
     }
     let half_w = width / 2;
-    let top = &top[..width];
-    let bottom = &bottom[..width];
-    let dst_luma = &mut dst_luma[..width];
-    let dst_rgb = &mut dst_rgb[..half_w * 2];
+    let (Some(top), Some(bottom), Some(dst_luma), Some(dst_rgb)) = (
+        top.get(..width),
+        bottom.get(..width),
+        dst_luma.get_mut(..width),
+        dst_rgb.get_mut(..half_w * 2),
+    ) else {
+        return;
+    };
 
     if width == 1 {
         dst_luma[0] = ((top[0] as u16 + bottom[0] as u16 + 1) >> 1) as u8;
         return;
     }
 
+    let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bottom, pattern, lut);
+    let lut_g = &lut.g;
+
     let quads_aligned = (width / 4).saturating_sub(1);
     let done = quads_aligned * 4;
     if quads_aligned > 0 {
-        let (top_chunks, _) = top.as_chunks::<4>();
-        let (bot_chunks, _) = bottom.as_chunks::<4>();
-        let (luma_quads, _) = dst_luma[..done].as_chunks_mut::<4>();
-        let (rgb_pairs, _) = dst_rgb[..done].as_chunks_mut::<4>();
+        let (a_chunks, _) = row_a.as_chunks::<4>();
+        let (b_chunks, _) = row_b.as_chunks::<4>();
+        if let (Some(a_next), Some(b_next), Some(luma_bulk), Some(rgb_bulk)) = (
+            a_chunks.get(1..),
+            b_chunks.get(1..),
+            dst_luma.get_mut(..done),
+            dst_rgb.get_mut(..done),
+        ) {
+            let (luma_quads, _) = luma_bulk.as_chunks_mut::<4>();
+            let (rgb_pairs, _) = rgb_bulk.as_chunks_mut::<4>();
 
-        for (((((dl, dr), t_a), t_b), b_a), b_b) in luma_quads
-            .iter_mut()
-            .zip(rgb_pairs)
-            .zip(top_chunks)
-            .zip(&top_chunks[1..])
-            .zip(bot_chunks)
-            .zip(&bot_chunks[1..])
-        {
-            let tw0 = u32::from_le_bytes(*t_a);
-            let tw_next = u32::from_le_bytes(*t_b);
-            let bw0 = u32::from_le_bytes(*b_a);
-            let bw_next = u32::from_le_bytes(*b_b);
-            let tw1 = (tw0 >> 8) | (tw_next << 24);
-            let bw1 = (bw0 >> 8) | (bw_next << 24);
-            *dl = full_luma_quad_u32(tw0, tw1, bw0, bw1).to_le_bytes();
+            for (((((dl, dr), a_cur), a_nxt), b_cur), b_nxt) in luma_quads
+                .iter_mut()
+                .zip(rgb_pairs)
+                .zip(a_chunks)
+                .zip(a_next)
+                .zip(b_chunks)
+                .zip(b_next)
+            {
+                let aw0 = u32::from_le_bytes(*a_cur);
+                let aw_next = u32::from_le_bytes(*a_nxt);
+                let bw0 = u32::from_le_bytes(*b_cur);
+                let bw_next = u32::from_le_bytes(*b_nxt);
+                let aw1 = (aw0 >> 8) | (aw_next << 24);
+                let bw1 = (bw0 >> 8) | (bw_next << 24);
+                *dl = full_luma_quad_u32(aw0, aw1, bw0, bw1).to_le_bytes();
 
-            let p0 =
-                quad_rgb565_wb_one_const::<PATTERN>(t_a[0], t_a[1], b_a[0], b_a[1], lut) as u32;
-            let p1 =
-                quad_rgb565_wb_one_const::<PATTERN>(t_a[2], t_a[3], b_a[2], b_a[3], lut) as u32;
-            let pair_le = p0 | (p1 << 16);
-            let packed = if BIG_ENDIAN {
-                swap_u16_pair(pair_le)
-            } else {
-                pair_le
-            };
-            *dr = packed.to_le_bytes();
+                let p0 = quad_rgb565_wb_one_sym(
+                    a_cur[0], a_cur[1], b_cur[0], b_cur[1], lut_a, lut_g, lut_b,
+                );
+                let p1 = quad_rgb565_wb_one_sym(
+                    a_cur[2], a_cur[3], b_cur[2], b_cur[3], lut_a, lut_g, lut_b,
+                );
+                let pair_le = p0 | (p1 << 16);
+                let packed = if BIG_ENDIAN {
+                    swap_u16_pair(pair_le)
+                } else {
+                    pair_le
+                };
+                *dr = packed.to_le_bytes();
+            }
         }
     }
 
-    for x in done..width - 1 {
-        let sum = top[x] as u16 + top[x + 1] as u16 + bottom[x] as u16 + bottom[x + 1] as u16;
-        dst_luma[x] = ((sum + 2) >> 2) as u8;
+    if let (Some(a0s), Some(a1s), Some(b0s), Some(b1s), Some(l_tail)) = (
+        row_a.get(done..width - 1),
+        row_a.get(done + 1..width),
+        row_b.get(done..width - 1),
+        row_b.get(done + 1..width),
+        dst_luma.get_mut(done..width - 1),
+    ) {
+        for ((((dl, &a0), &a1), &b0), &b1) in l_tail.iter_mut().zip(a0s).zip(a1s).zip(b0s).zip(b1s)
+        {
+            let sum = a0 as u16 + a1 as u16 + b0 as u16 + b1 as u16;
+            *dl = ((sum + 2) >> 2) as u8;
+        }
     }
-    dst_luma[width - 1] = dst_luma[width - 2];
+    if let Some(last2) = dst_luma.get_mut(width - 2..width) {
+        last2[1] = last2[0];
+    }
 
-    for qx in (done / 2)..half_w {
-        let x = qx * 2;
-        let px =
-            quad_rgb565_wb_one_const::<PATTERN>(top[x], top[x + 1], bottom[x], bottom[x + 1], lut);
-        let bytes = if BIG_ENDIAN {
-            px.to_be_bytes()
-        } else {
-            px.to_le_bytes()
-        };
-        dst_rgb[qx * 2] = bytes[0];
-        dst_rgb[qx * 2 + 1] = bytes[1];
+    if let (Some(a_tail), Some(b_tail), Some(r_tail)) = (
+        row_a.get(done..half_w * 2),
+        row_b.get(done..half_w * 2),
+        dst_rgb.get_mut(done..half_w * 2),
+    ) {
+        let (a_p, _) = a_tail.as_chunks::<2>();
+        let (b_p, _) = b_tail.as_chunks::<2>();
+        let (r_p, _) = r_tail.as_chunks_mut::<2>();
+        for ((dr, ap), bp) in r_p.iter_mut().zip(a_p).zip(b_p) {
+            let px = quad_rgb565_wb_one_sym(ap[0], ap[1], bp[0], bp[1], lut_a, lut_g, lut_b) as u16;
+            *dr = if BIG_ENDIAN {
+                px.to_be_bytes()
+            } else {
+                px.to_le_bytes()
+            };
+        }
     }
 }
 
@@ -3883,20 +3872,9 @@ pub fn bayer8_full_luma_and_half_rgb565_le_wb_row(
     pattern: CfaOrder,
     lut: &Rgb565WbLut,
 ) {
-    match pattern {
-        CfaOrder::Rggb => bayer8_full_luma_and_half_rgb565_wb_row_impl::<0, false>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Bggr => bayer8_full_luma_and_half_rgb565_wb_row_impl::<1, false>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Grbg => bayer8_full_luma_and_half_rgb565_wb_row_impl::<2, false>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Gbrg => bayer8_full_luma_and_half_rgb565_wb_row_impl::<3, false>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-    }
+    bayer8_full_luma_and_half_rgb565_wb_row_impl::<false>(
+        top, bottom, dst_luma, dst_rgb, width, pattern, lut,
+    );
 }
 
 /// Single-pass fused RAW8 Bayer row pair → BOTH full-res `R8` luma (`width` bytes) AND
@@ -3912,19 +3890,75 @@ pub fn bayer8_full_luma_and_half_rgb565_be_wb_row(
     pattern: CfaOrder,
     lut: &Rgb565WbLut,
 ) {
-    match pattern {
-        CfaOrder::Rggb => bayer8_full_luma_and_half_rgb565_wb_row_impl::<0, true>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Bggr => bayer8_full_luma_and_half_rgb565_wb_row_impl::<1, true>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Grbg => bayer8_full_luma_and_half_rgb565_wb_row_impl::<2, true>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
-        CfaOrder::Gbrg => bayer8_full_luma_and_half_rgb565_wb_row_impl::<3, true>(
-            top, bottom, dst_luma, dst_rgb, width, lut,
-        ),
+    bayer8_full_luma_and_half_rgb565_wb_row_impl::<true>(
+        top, bottom, dst_luma, dst_rgb, width, pattern, lut,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bayer8_full_luma_and_half_rgb565_wb_band_impl<const BIG_ENDIAN: bool>(
+    src: &[u8],
+    src_stride: usize,
+    dst_luma_band: &mut [u8],
+    dst_luma_stride: usize,
+    dst_rgb_band: &mut [u8],
+    dst_rgb_stride: usize,
+    width: usize,
+    height: usize,
+    pattern: CfaOrder,
+    lut: &Rgb565WbLut,
+    quad_y_range: Range<usize>,
+) {
+    let rgb_row_bytes = (width / 2) * 2;
+    if quad_y_range.is_empty()
+        || quad_y_range.end.saturating_mul(2) > height
+        || width == 0
+        || src_stride < width
+        || dst_luma_stride < width
+        || dst_rgb_stride < rgb_row_bytes
+    {
+        return;
+    }
+    let start = quad_y_range.start;
+    for qy in quad_y_range {
+        let y_even = 2 * qy;
+        let y_odd = y_even + 1;
+        let rel_q = qy - start;
+        let r0_off = y_even.saturating_mul(src_stride);
+        let r1_off = y_odd.saturating_mul(src_stride);
+        let l_off = (2 * rel_q).saturating_mul(dst_luma_stride);
+        let rgb_off = rel_q.saturating_mul(dst_rgb_stride);
+
+        let (Some(row0), Some(row1), Some((out_luma_even, out_luma_odd)), Some(out_rgb)) = (
+            src.get(r0_off..r0_off + width),
+            src.get(r1_off..r1_off + width),
+            dst_luma_band
+                .get_mut(l_off..l_off + dst_luma_stride + width)
+                .and_then(|s| s.split_at_mut_checked(dst_luma_stride)),
+            dst_rgb_band.get_mut(rgb_off..rgb_off + rgb_row_bytes),
+        ) else {
+            continue;
+        };
+        let (Some(le_row), Some(lo_row)) = (
+            out_luma_even.get_mut(..width),
+            out_luma_odd.get_mut(..width),
+        ) else {
+            continue;
+        };
+
+        bayer8_full_luma_and_half_rgb565_wb_row_impl::<BIG_ENDIAN>(
+            row0, row1, le_row, out_rgb, width, pattern, lut,
+        );
+        if y_odd + 1 < height {
+            let r2_off = (y_odd + 1).saturating_mul(src_stride);
+            if let Some(row2) = src.get(r2_off..r2_off + width) {
+                bayer8_full_luma_row(row1, row2, lo_row, width);
+            }
+        } else {
+            for (d, &s) in lo_row.iter_mut().zip(le_row.iter()) {
+                *d = s;
+            }
+        }
     }
 }
 
@@ -3945,44 +3979,19 @@ pub fn bayer8_full_luma_and_half_rgb565_le_wb_band(
     lut: &Rgb565WbLut,
     quad_y_range: Range<usize>,
 ) {
-    assert!(
-        quad_y_range.end * 2 <= height,
-        "quad_y_range end {} * 2 exceeds height {}",
-        quad_y_range.end,
-        height
+    bayer8_full_luma_and_half_rgb565_wb_band_impl::<false>(
+        src,
+        src_stride,
+        dst_luma_band,
+        dst_luma_stride,
+        dst_rgb_band,
+        dst_rgb_stride,
+        width,
+        height,
+        pattern,
+        lut,
+        quad_y_range,
     );
-    if quad_y_range.is_empty() || width == 0 {
-        return;
-    }
-    let start = quad_y_range.start;
-    for qy in quad_y_range {
-        let y_even = 2 * qy;
-        let y_odd = y_even + 1;
-        let rel_q = qy - start;
-        let row0 = &src[y_even * src_stride..];
-        let row1 = &src[y_odd * src_stride..];
-
-        let (luma_pair_slice, _) =
-            dst_luma_band[(2 * rel_q) * dst_luma_stride..].split_at_mut(dst_luma_stride + width);
-        let (out_luma_even, out_luma_odd) = luma_pair_slice.split_at_mut(dst_luma_stride);
-        let out_rgb = &mut dst_rgb_band[rel_q * dst_rgb_stride..];
-
-        bayer8_full_luma_and_half_rgb565_le_wb_row(
-            row0,
-            row1,
-            out_luma_even,
-            out_rgb,
-            width,
-            pattern,
-            lut,
-        );
-        if y_odd + 1 < height {
-            let row2 = &src[(y_odd + 1) * src_stride..];
-            bayer8_full_luma_row(row1, row2, out_luma_odd, width);
-        } else {
-            out_luma_odd[..width].copy_from_slice(&out_luma_even[..width]);
-        }
-    }
 }
 
 /// Row-band helper: single-pass RAW8 Bayer (`width × height`) → BOTH full-res `R8` luma
@@ -4002,44 +4011,19 @@ pub fn bayer8_full_luma_and_half_rgb565_be_wb_band(
     lut: &Rgb565WbLut,
     quad_y_range: Range<usize>,
 ) {
-    assert!(
-        quad_y_range.end * 2 <= height,
-        "quad_y_range end {} * 2 exceeds height {}",
-        quad_y_range.end,
-        height
+    bayer8_full_luma_and_half_rgb565_wb_band_impl::<true>(
+        src,
+        src_stride,
+        dst_luma_band,
+        dst_luma_stride,
+        dst_rgb_band,
+        dst_rgb_stride,
+        width,
+        height,
+        pattern,
+        lut,
+        quad_y_range,
     );
-    if quad_y_range.is_empty() || width == 0 {
-        return;
-    }
-    let start = quad_y_range.start;
-    for qy in quad_y_range {
-        let y_even = 2 * qy;
-        let y_odd = y_even + 1;
-        let rel_q = qy - start;
-        let row0 = &src[y_even * src_stride..];
-        let row1 = &src[y_odd * src_stride..];
-
-        let (luma_pair_slice, _) =
-            dst_luma_band[(2 * rel_q) * dst_luma_stride..].split_at_mut(dst_luma_stride + width);
-        let (out_luma_even, out_luma_odd) = luma_pair_slice.split_at_mut(dst_luma_stride);
-        let out_rgb = &mut dst_rgb_band[rel_q * dst_rgb_stride..];
-
-        bayer8_full_luma_and_half_rgb565_be_wb_row(
-            row0,
-            row1,
-            out_luma_even,
-            out_rgb,
-            width,
-            pattern,
-            lut,
-        );
-        if y_odd + 1 < height {
-            let row2 = &src[(y_odd + 1) * src_stride..];
-            bayer8_full_luma_row(row1, row2, out_luma_odd, width);
-        } else {
-            out_luma_odd[..width].copy_from_slice(&out_luma_even[..width]);
-        }
-    }
 }
 
 /// Single-pass L1-hot RAW8 Bayer row pair → BOTH full-resolution `R8` luma (`width` bytes) AND
@@ -4107,16 +4091,21 @@ pub fn bayer8_full_luma_and_rgb565_le_wb_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if y_range.is_empty() || width == 0 || height == 0 {
+    let Some(rgb_row_bytes) = width.checked_mul(2) else {
+        return;
+    };
+    if y_range.is_empty()
+        || y_range.end > height
+        || width == 0
+        || height == 0
+        || src_stride < width
+        || dst_luma_stride < width
+        || dst_rgb_stride < rgb_row_bytes
+    {
         return;
     }
-    let start = y_range.start;
+    let mut luma_off = 0usize;
+    let mut rgb_off = 0usize;
     for y in y_range {
         let (y0, y1) = if y + 1 < height {
             (y, y + 1)
@@ -4125,20 +4114,27 @@ pub fn bayer8_full_luma_and_rgb565_le_wb_band(
         } else {
             (0, 0)
         };
-        let top = &src[y0 * src_stride..];
-        let bot = &src[y1 * src_stride..];
-        let out_luma = &mut dst_luma_band[(y - start) * dst_luma_stride..];
-        let out_rgb = &mut dst_rgb_band[(y - start) * dst_rgb_stride..];
-        bayer8_full_luma_and_rgb565_le_wb_row(
-            top,
-            bot,
-            out_luma,
-            out_rgb,
-            width,
-            pattern,
-            (y0 & 1) != 0,
-            lut,
-        );
+        let top_off = y0.saturating_mul(src_stride);
+        let bot_off = y1.saturating_mul(src_stride);
+        if let (Some(top), Some(bot), Some(out_luma), Some(out_rgb)) = (
+            src.get(top_off..top_off + width),
+            src.get(bot_off..bot_off + width),
+            dst_luma_band.get_mut(luma_off..luma_off + width),
+            dst_rgb_band.get_mut(rgb_off..rgb_off + rgb_row_bytes),
+        ) {
+            bayer8_full_luma_and_rgb565_le_wb_row(
+                top,
+                bot,
+                out_luma,
+                out_rgb,
+                width,
+                pattern,
+                (y0 & 1) != 0,
+                lut,
+            );
+        }
+        luma_off = luma_off.saturating_add(dst_luma_stride);
+        rgb_off = rgb_off.saturating_add(dst_rgb_stride);
     }
 }
 
@@ -4163,16 +4159,21 @@ pub fn bayer8_full_luma_and_rgb565_be_wb_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if y_range.is_empty() || width == 0 || height == 0 {
+    let Some(rgb_row_bytes) = width.checked_mul(2) else {
+        return;
+    };
+    if y_range.is_empty()
+        || y_range.end > height
+        || width == 0
+        || height == 0
+        || src_stride < width
+        || dst_luma_stride < width
+        || dst_rgb_stride < rgb_row_bytes
+    {
         return;
     }
-    let start = y_range.start;
+    let mut luma_off = 0usize;
+    let mut rgb_off = 0usize;
     for y in y_range {
         let (y0, y1) = if y + 1 < height {
             (y, y + 1)
@@ -4181,20 +4182,27 @@ pub fn bayer8_full_luma_and_rgb565_be_wb_band(
         } else {
             (0, 0)
         };
-        let top = &src[y0 * src_stride..];
-        let bot = &src[y1 * src_stride..];
-        let out_luma = &mut dst_luma_band[(y - start) * dst_luma_stride..];
-        let out_rgb = &mut dst_rgb_band[(y - start) * dst_rgb_stride..];
-        bayer8_full_luma_and_rgb565_be_wb_row(
-            top,
-            bot,
-            out_luma,
-            out_rgb,
-            width,
-            pattern,
-            (y0 & 1) != 0,
-            lut,
-        );
+        let top_off = y0.saturating_mul(src_stride);
+        let bot_off = y1.saturating_mul(src_stride);
+        if let (Some(top), Some(bot), Some(out_luma), Some(out_rgb)) = (
+            src.get(top_off..top_off + width),
+            src.get(bot_off..bot_off + width),
+            dst_luma_band.get_mut(luma_off..luma_off + width),
+            dst_rgb_band.get_mut(rgb_off..rgb_off + rgb_row_bytes),
+        ) {
+            bayer8_full_luma_and_rgb565_be_wb_row(
+                top,
+                bot,
+                out_luma,
+                out_rgb,
+                width,
+                pattern,
+                (y0 & 1) != 0,
+                lut,
+            );
+        }
+        luma_off = luma_off.saturating_add(dst_luma_stride);
+        rgb_off = rgb_off.saturating_add(dst_rgb_stride);
     }
 }
 
@@ -4233,12 +4241,9 @@ pub fn bayer8_to_btc4x4_half_band(
         return;
     }
     let total_by = Btc4x4::blocks_y(out_height);
-    assert!(
-        block_y_range.end <= total_by,
-        "block_y_range end {} exceeds blocks_y {}",
-        block_y_range.end,
-        total_by
-    );
+    if block_y_range.end > total_by {
+        return;
+    }
     let full_bx = out_width / 4;
     let rem_w = out_width & 3;
     let max_ly = out_height - 1;
@@ -4365,12 +4370,9 @@ pub fn bayer8_to_btc4x4_quarter_band(
         return;
     }
     let total_by = Btc4x4::blocks_y(out_height);
-    assert!(
-        block_y_range.end <= total_by,
-        "block_y_range end {} exceeds blocks_y {}",
-        block_y_range.end,
-        total_by
-    );
+    if block_y_range.end > total_by {
+        return;
+    }
     let full_bx = out_width / 4;
     let rem_w = out_width & 3;
     let max_ly = out_height - 1;
@@ -4550,16 +4552,14 @@ pub fn raw10_full_luma_band(
     height: usize,
     y_range: Range<usize>,
 ) {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if y_range.is_empty() || width == 0 || height == 0 {
+    if y_range.is_empty() || y_range.end > height || width == 0 || height == 0 {
         return;
     }
-    let start = y_range.start;
+    let src_needed = ((width - 1) / 4) * 5 + ((width - 1) & 3) + 1;
+    if src_stride < src_needed || dst_stride < width {
+        return;
+    }
+    let mut dst_off = 0usize;
     for y in y_range {
         let (y0, y1) = if y + 1 < height {
             (y, y + 1)
@@ -4568,31 +4568,44 @@ pub fn raw10_full_luma_band(
         } else {
             (0, 0)
         };
-        let top = &src[y0 * src_stride..];
-        let bot = &src[y1 * src_stride..];
-        let out = &mut dst_band[(y - start) * dst_stride..];
-        raw10_full_luma_row(top, bot, out, width);
+        let top_off = y0.saturating_mul(src_stride);
+        let bot_off = y1.saturating_mul(src_stride);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(top_off..top_off + src_needed),
+            src.get(bot_off..bot_off + src_needed),
+            dst_band.get_mut(dst_off..dst_off + width),
+        ) {
+            raw10_full_luma_row(top, bot, out, width);
+        }
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
-fn bayer8_quad_rgb565_wb_row_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
+fn bayer8_quad_rgb565_wb_row_impl<const BIG_ENDIAN: bool>(
     top: &[u8],
     bottom: &[u8],
     dst: &mut [u8],
     width: usize,
+    pattern: CfaOrder,
     lut: &Rgb565WbLut,
 ) {
-    let top = &top[..width * 2];
-    let bottom = &bottom[..width * 2];
-    let dst = &mut dst[..width * 2];
+    let Some(w2) = width.checked_mul(2) else {
+        return;
+    };
+    let (Some(top), Some(bottom), Some(dst)) = (top.get(..w2), bottom.get(..w2), dst.get_mut(..w2))
+    else {
+        return;
+    };
+    let (row_a, row_b, lut_a, lut_b) = cfa_row_pair_and_luts(top, bottom, pattern, lut);
+    let lut_g = &lut.g;
 
     let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
-    let (top_quads, top_tail) = top.as_chunks::<4>();
-    let (bot_quads, bot_tail) = bottom.as_chunks::<4>();
+    let (a_quads, a_tail) = row_a.as_chunks::<4>();
+    let (b_quads, b_tail) = row_b.as_chunks::<4>();
 
-    for ((d, t), b) in dst_pairs.iter_mut().zip(top_quads).zip(bot_quads) {
-        let p0 = quad_rgb565_wb_one_const::<PATTERN>(t[0], t[1], b[0], b[1], lut) as u32;
-        let p1 = quad_rgb565_wb_one_const::<PATTERN>(t[2], t[3], b[2], b[3], lut) as u32;
+    for ((d, a), b) in dst_pairs.iter_mut().zip(a_quads).zip(b_quads) {
+        let p0 = quad_rgb565_wb_one_sym(a[0], a[1], b[0], b[1], lut_a, lut_g, lut_b);
+        let p1 = quad_rgb565_wb_one_sym(a[2], a[3], b[2], b[3], lut_a, lut_g, lut_b);
         let pair_le = p0 | (p1 << 16);
         let packed = if BIG_ENDIAN {
             swap_u16_pair(pair_le)
@@ -4602,21 +4615,17 @@ fn bayer8_quad_rgb565_wb_row_impl<const PATTERN: u8, const BIG_ENDIAN: bool>(
         *d = packed.to_le_bytes();
     }
 
-    if !dst_tail.is_empty() {
-        let px = quad_rgb565_wb_one_const::<PATTERN>(
-            top_tail[0],
-            top_tail[1],
-            bot_tail[0],
-            bot_tail[1],
-            lut,
-        );
+    if let (Some(dt), Some(a01), Some(b01)) =
+        (dst_tail.get_mut(..2), a_tail.get(..2), b_tail.get(..2))
+    {
+        let px = quad_rgb565_wb_one_sym(a01[0], a01[1], b01[0], b01[1], lut_a, lut_g, lut_b) as u16;
         let bytes = if BIG_ENDIAN {
             px.to_be_bytes()
         } else {
             px.to_le_bytes()
         };
-        dst_tail[0] = bytes[0];
-        dst_tail[1] = bytes[1];
+        dt[0] = bytes[0];
+        dt[1] = bytes[1];
     }
 }
 
@@ -4632,12 +4641,7 @@ pub fn bayer8_quad_rgb565_le_wb_row(
     pattern: CfaOrder,
     lut: &Rgb565WbLut,
 ) {
-    match pattern {
-        CfaOrder::Rggb => bayer8_quad_rgb565_wb_row_impl::<0, false>(top, bottom, dst, width, lut),
-        CfaOrder::Bggr => bayer8_quad_rgb565_wb_row_impl::<1, false>(top, bottom, dst, width, lut),
-        CfaOrder::Grbg => bayer8_quad_rgb565_wb_row_impl::<2, false>(top, bottom, dst, width, lut),
-        CfaOrder::Gbrg => bayer8_quad_rgb565_wb_row_impl::<3, false>(top, bottom, dst, width, lut),
-    }
+    bayer8_quad_rgb565_wb_row_impl::<false>(top, bottom, dst, width, pattern, lut);
 }
 
 /// Fused 2×2 RAW8 Bayer → white-balanced half-resolution big-endian `RGB565` (`FourCc::RGBR`, SPI
@@ -4652,12 +4656,7 @@ pub fn bayer8_quad_rgb565_be_wb_row(
     pattern: CfaOrder,
     lut: &Rgb565WbLut,
 ) {
-    match pattern {
-        CfaOrder::Rggb => bayer8_quad_rgb565_wb_row_impl::<0, true>(top, bottom, dst, width, lut),
-        CfaOrder::Bggr => bayer8_quad_rgb565_wb_row_impl::<1, true>(top, bottom, dst, width, lut),
-        CfaOrder::Grbg => bayer8_quad_rgb565_wb_row_impl::<2, true>(top, bottom, dst, width, lut),
-        CfaOrder::Gbrg => bayer8_quad_rgb565_wb_row_impl::<3, true>(top, bottom, dst, width, lut),
-    }
+    bayer8_quad_rgb565_wb_row_impl::<true>(top, bottom, dst, width, pattern, lut);
 }
 
 /// Row-band helper: fused 2×2 RAW8 Bayer → white-balanced half-res little-endian `RGB565`
@@ -4673,12 +4672,26 @@ pub fn bayer8_quad_rgb565_le_wb_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride..];
-        let bot = &src[(2 * y + 1) * src_stride..];
-        let out = &mut dst_band[(y - start) * dst_stride..];
-        bayer8_quad_rgb565_le_wb_row(top, bot, out, dst_width, pattern, lut);
+    let Some(w2) = dst_width.checked_mul(2) else {
+        return;
+    };
+    if y_range.is_empty() || dst_width == 0 {
+        return;
+    }
+    let src_step = src_stride.saturating_mul(2);
+    let mut src_off = y_range.start.saturating_mul(src_step);
+    let mut dst_off = 0usize;
+    for _ in y_range {
+        let bot_off = src_off.saturating_add(src_stride);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(src_off..src_off + w2),
+            src.get(bot_off..bot_off + w2),
+            dst_band.get_mut(dst_off..dst_off + w2),
+        ) {
+            bayer8_quad_rgb565_wb_row_impl::<false>(top, bot, out, dst_width, pattern, lut);
+        }
+        src_off = src_off.saturating_add(src_step);
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
@@ -4695,12 +4708,26 @@ pub fn bayer8_quad_rgb565_be_wb_band(
     lut: &Rgb565WbLut,
     y_range: Range<usize>,
 ) {
-    let start = y_range.start;
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride..];
-        let bot = &src[(2 * y + 1) * src_stride..];
-        let out = &mut dst_band[(y - start) * dst_stride..];
-        bayer8_quad_rgb565_be_wb_row(top, bot, out, dst_width, pattern, lut);
+    let Some(w2) = dst_width.checked_mul(2) else {
+        return;
+    };
+    if y_range.is_empty() || dst_width == 0 {
+        return;
+    }
+    let src_step = src_stride.saturating_mul(2);
+    let mut src_off = y_range.start.saturating_mul(src_step);
+    let mut dst_off = 0usize;
+    for _ in y_range {
+        let bot_off = src_off.saturating_add(src_stride);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(src_off..src_off + w2),
+            src.get(bot_off..bot_off + w2),
+            dst_band.get_mut(dst_off..dst_off + w2),
+        ) {
+            bayer8_quad_rgb565_wb_row_impl::<true>(top, bot, out, dst_width, pattern, lut);
+        }
+        src_off = src_off.saturating_add(src_step);
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 }
 
@@ -4927,64 +4954,73 @@ pub fn fill_bayer8_bars_band(
 }
 
 #[inline(always)]
+const fn wb_gain_u8_u32(x: u32, g: u32) -> u8 {
+    let v = (x * g + 128) >> 8;
+    if v > 255 { 255 } else { v as u8 }
+}
+
+#[inline(never)]
 fn build_wb_u8_lut(gain_q8: u16) -> [u8; 256] {
     let mut lut = [0u8; 256];
     let g = gain_q8 as u32;
-    let mut i = 0usize;
-    while i < 256 {
-        let v = ((i as u32) * g + 128) >> 8;
-        lut[i] = if v > 255 { 255 } else { v as u8 };
-        i += 1;
+    let (chunks, _) = lut.as_chunks_mut::<4>();
+    let mut base = 0u32;
+    for chunk in chunks {
+        *chunk = [
+            wb_gain_u8_u32(base, g),
+            wb_gain_u8_u32(base + 1, g),
+            wb_gain_u8_u32(base + 2, g),
+            wb_gain_u8_u32(base + 3, g),
+        ];
+        base += 4;
     }
     lut
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn bayer_cell_matches_gate<const PATTERN: u8>(
-    tl: u8,
-    tr: u8,
-    bl: u8,
-    br: u8,
+fn bayer_cell_matches_gate_sym(
+    a0: u8,
+    a1: u8,
+    b0: u8,
+    b1: u8,
+    swap_rb: bool,
     r_lut: &[u8; 256],
     g_lut: &[u8; 256],
     b_lut: &[u8; 256],
     gate: ColorGate,
 ) -> bool {
-    let (r_raw, g0, g1, b_raw) = match PATTERN {
-        0 => (tl, tr, bl, br), // Rggb
-        1 => (br, tr, bl, tl), // Bggr
-        2 => (tr, tl, br, bl), // Grbg
-        _ => (bl, tl, br, tr), // Gbrg
-    };
-    let g_avg = ((g0 as usize) + (g1 as usize)) >> 1;
+    let (r_raw, b_raw) = if swap_rb { (b1, a0) } else { (a0, b1) };
+    let g_avg = ((a1 as usize) + (b0 as usize)) >> 1;
     gate.matches_rgb8(r_lut[r_raw as usize], g_lut[g_avg], b_lut[b_raw as usize])
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn bayer8_half_color_mask_wb_row_u32_impl<const PATTERN: u8>(
-    top: &[u32],
-    bot: &[u32],
+fn bayer8_half_color_mask_wb_row_u32(
+    row_a: &[u32],
+    row_b: &[u32],
     dst: &mut [u32],
-    out_words: usize,
+    swap_rb: bool,
     r_lut: &[u8; 256],
     g_lut: &[u8; 256],
     b_lut: &[u8; 256],
     gate: ColorGate,
 ) {
-    for (wx, d) in dst[..out_words].iter_mut().enumerate() {
-        let ti = wx * 2;
-        let t0 = top[ti];
-        let b0 = bot[ti];
-        let t1 = top[ti + 1];
-        let b1 = bot[ti + 1];
+    let (a_pairs, _) = row_a.as_chunks::<2>();
+    let (b_pairs, _) = row_b.as_chunks::<2>();
+    for ((d, ap), bp) in dst.iter_mut().zip(a_pairs).zip(b_pairs) {
+        let a0 = ap[0];
+        let b0 = bp[0];
+        let a1 = ap[1];
+        let b1 = bp[1];
 
-        let m0 = if bayer_cell_matches_gate::<PATTERN>(
-            (t0 & 0xFF) as u8,
-            ((t0 >> 8) & 0xFF) as u8,
+        let m0 = if bayer_cell_matches_gate_sym(
+            (a0 & 0xFF) as u8,
+            ((a0 >> 8) & 0xFF) as u8,
             (b0 & 0xFF) as u8,
             ((b0 >> 8) & 0xFF) as u8,
+            swap_rb,
             r_lut,
             g_lut,
             b_lut,
@@ -4994,11 +5030,12 @@ fn bayer8_half_color_mask_wb_row_u32_impl<const PATTERN: u8>(
         } else {
             0
         };
-        let m1 = if bayer_cell_matches_gate::<PATTERN>(
-            ((t0 >> 16) & 0xFF) as u8,
-            (t0 >> 24) as u8,
+        let m1 = if bayer_cell_matches_gate_sym(
+            ((a0 >> 16) & 0xFF) as u8,
+            (a0 >> 24) as u8,
             ((b0 >> 16) & 0xFF) as u8,
             (b0 >> 24) as u8,
+            swap_rb,
             r_lut,
             g_lut,
             b_lut,
@@ -5008,11 +5045,12 @@ fn bayer8_half_color_mask_wb_row_u32_impl<const PATTERN: u8>(
         } else {
             0
         };
-        let m2 = if bayer_cell_matches_gate::<PATTERN>(
-            (t1 & 0xFF) as u8,
-            ((t1 >> 8) & 0xFF) as u8,
+        let m2 = if bayer_cell_matches_gate_sym(
+            (a1 & 0xFF) as u8,
+            ((a1 >> 8) & 0xFF) as u8,
             (b1 & 0xFF) as u8,
             ((b1 >> 8) & 0xFF) as u8,
+            swap_rb,
             r_lut,
             g_lut,
             b_lut,
@@ -5022,11 +5060,12 @@ fn bayer8_half_color_mask_wb_row_u32_impl<const PATTERN: u8>(
         } else {
             0
         };
-        let m3 = if bayer_cell_matches_gate::<PATTERN>(
-            ((t1 >> 16) & 0xFF) as u8,
-            (t1 >> 24) as u8,
+        let m3 = if bayer_cell_matches_gate_sym(
+            ((a1 >> 16) & 0xFF) as u8,
+            (a1 >> 24) as u8,
             ((b1 >> 16) & 0xFF) as u8,
             (b1 >> 24) as u8,
+            swap_rb,
             r_lut,
             g_lut,
             b_lut,
@@ -5063,57 +5102,38 @@ pub fn bayer8_half_color_mask_wb_band(
     gate: ColorGate,
     y_range: Range<usize>,
 ) {
-    assert!(
-        (dst_width & 3) == 0,
-        "dst_width {dst_width} must be a multiple of 4 for aligned u32 half-res Bayer8 color mask"
-    );
-    if y_range.is_empty() || dst_width == 0 {
+    if (dst_width & 3) != 0 || y_range.is_empty() || dst_width == 0 {
         return;
     }
     let out_words = dst_width / 4;
     let in_words = dst_width / 2;
-    assert!(
-        src_stride_u32 >= in_words && dst_stride_u32 >= out_words,
-        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than ({in_words}, {out_words})"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (2 * y_range.end - 1) * src_stride_u32 + in_words,
-        "src len {} too small for half-res y_range {:?}",
-        src.len(),
-        y_range
-    );
-    assert!(
-        dst_band.len() >= (rows - 1) * dst_stride_u32 + out_words,
-        "dst_band len {} too small for {} rows",
-        dst_band.len(),
-        rows
-    );
+    if src_stride_u32 < in_words || dst_stride_u32 < out_words {
+        return;
+    }
 
     let r_lut = build_wb_u8_lut(gains_q8[0]);
     let g_lut = build_wb_u8_lut(gains_q8[1]);
     let b_lut = build_wb_u8_lut(gains_q8[2]);
-    let start = y_range.start;
+    let swap_rows = matches!(pattern, CfaOrder::Gbrg | CfaOrder::Grbg);
+    let swap_rb = matches!(pattern, CfaOrder::Bggr | CfaOrder::Grbg);
+    let src_step = src_stride_u32.saturating_mul(2);
+    let mut src_off = y_range.start.saturating_mul(src_step);
+    let mut dst_off = 0usize;
 
-    for y in y_range {
-        let top = &src[(2 * y) * src_stride_u32..(2 * y) * src_stride_u32 + in_words];
-        let bot = &src[(2 * y + 1) * src_stride_u32..(2 * y + 1) * src_stride_u32 + in_words];
-        let out =
-            &mut dst_band[(y - start) * dst_stride_u32..(y - start) * dst_stride_u32 + out_words];
-        match pattern {
-            CfaOrder::Rggb => bayer8_half_color_mask_wb_row_u32_impl::<0>(
-                top, bot, out, out_words, &r_lut, &g_lut, &b_lut, gate,
-            ),
-            CfaOrder::Bggr => bayer8_half_color_mask_wb_row_u32_impl::<1>(
-                top, bot, out, out_words, &r_lut, &g_lut, &b_lut, gate,
-            ),
-            CfaOrder::Grbg => bayer8_half_color_mask_wb_row_u32_impl::<2>(
-                top, bot, out, out_words, &r_lut, &g_lut, &b_lut, gate,
-            ),
-            CfaOrder::Gbrg => bayer8_half_color_mask_wb_row_u32_impl::<3>(
-                top, bot, out, out_words, &r_lut, &g_lut, &b_lut, gate,
-            ),
+    for _ in y_range {
+        let bot_off = src_off.saturating_add(src_stride_u32);
+        if let (Some(top), Some(bot), Some(out)) = (
+            src.get(src_off..src_off + in_words),
+            src.get(bot_off..bot_off + in_words),
+            dst_band.get_mut(dst_off..dst_off + out_words),
+        ) {
+            let (row_a, row_b) = if swap_rows { (bot, top) } else { (top, bot) };
+            bayer8_half_color_mask_wb_row_u32(
+                row_a, row_b, out, swap_rb, &r_lut, &g_lut, &b_lut, gate,
+            );
         }
+        src_off = src_off.saturating_add(src_step);
+        dst_off = dst_off.saturating_add(dst_stride_u32);
     }
 }
 
@@ -5278,114 +5298,6 @@ impl Default for Bayer3aStats {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn bayer8_3a_stats_band_impl<const PATTERN: u8>(
-    src: &[u8],
-    src_stride: usize,
-    half_w: usize,
-    half_h: usize,
-    step: usize,
-    shadow_clip_max: u8,
-    highlight_clip_min: u8,
-    cell_y_range: Range<usize>,
-) -> Bayer3aStats {
-    let mut stats = Bayer3aStats::EMPTY;
-    let roi_x0 = half_w / 4;
-    let roi_x1 = (3 * half_w) / 4;
-    let roi_y0 = half_h / 4;
-    let roi_y1 = (3 * half_h) / 4;
-    let shadow_u = shadow_clip_max as u32;
-    let hi_u = highlight_clip_min as u32;
-
-    for cy in cell_y_range {
-        if cy % step != 0 {
-            continue;
-        }
-        let top = &src[(2 * cy) * src_stride..(2 * cy) * src_stride + half_w * 2];
-        let bot = &src[(2 * cy + 1) * src_stride..(2 * cy + 1) * src_stride + half_w * 2];
-        let has_v_brenner = cy + 2 * step < half_h;
-        let (vtop, vbot) = if has_v_brenner {
-            let vy = cy + 2 * step;
-            (
-                &src[(2 * vy) * src_stride..(2 * vy) * src_stride + half_w * 2],
-                &src[(2 * vy + 1) * src_stride..(2 * vy + 1) * src_stride + half_w * 2],
-            )
-        } else {
-            (top, bot)
-        };
-        let in_roi_y = cy >= roi_y0 && cy < roi_y1;
-
-        let mut g_prev2 = 0u32;
-        let mut g_prev1 = 0u32;
-        let mut col_idx = 0usize;
-        let mut cx = 0usize;
-        while cx < half_w {
-            let x2 = cx * 2;
-            let tl = top[x2] as u32;
-            let tr = top[x2 + 1] as u32;
-            let bl = bot[x2] as u32;
-            let br = bot[x2 + 1] as u32;
-
-            let (r, g0, g1, b) = match PATTERN {
-                0 => (tl, tr, bl, br), // Rggb
-                1 => (br, tr, bl, tl), // Bggr
-                2 => (tr, tl, br, bl), // Grbg
-                _ => (bl, tl, br, tr), // Gbrg
-            };
-            let g = (g0 + g1) >> 1;
-            let luma = (r + (g << 1) + b) >> 2;
-
-            stats.cell_count += 1;
-            stats.luma_sum += luma;
-            let w = if in_roi_y && cx >= roi_x0 && cx < roi_x1 {
-                2u32
-            } else {
-                1u32
-            };
-            stats.weighted_luma_sum += luma * w;
-            stats.weight_sum += w;
-
-            if luma <= shadow_u {
-                stats.shadow_clipped += 1;
-            }
-            if r >= hi_u || g >= hi_u || b >= hi_u {
-                stats.highlight_clipped += 1;
-            }
-            stats.r_sum += r;
-            stats.g_sum += g;
-            stats.b_sum += b;
-            stats.hist[(luma >> 3) as usize] += 1;
-
-            // Horizontal 2-step Brenner sharpness on averaged green (zero extra loads).
-            if col_idx >= 2 {
-                let dg = g.abs_diff(g_prev2);
-                stats.focus_score = stats.focus_score.saturating_add((dg * dg) >> 4);
-                stats.focus_samples += 1;
-            }
-            g_prev2 = g_prev1;
-            g_prev1 = g;
-
-            // Vertical 2-step Brenner sharpness on averaged green (band-split invariant).
-            if has_v_brenner {
-                let (vg0, vg1) = match PATTERN {
-                    0 | 1 => (vtop[x2 + 1] as u32, vbot[x2] as u32),
-                    _ => (vtop[x2] as u32, vbot[x2 + 1] as u32),
-                };
-                let vg = (vg0 + vg1) >> 1;
-                let dg = vg.abs_diff(g);
-                stats.focus_score = stats.focus_score.saturating_add((dg * dg) >> 4);
-                stats.focus_samples += 1;
-            }
-
-            col_idx += 1;
-            cx += step;
-        }
-    }
-
-    stats
-}
-
 /// Single-pass raw Bayer8 3A metering (AE + AWB + Brenner autofocus sharpness) over half-resolution
 /// 2×2 cell rows `cell_y_range`, supporting all four CFA orders (`Rggb`, `Bggr`, `Grbg`, `Gbrg`)
 /// and **exact N-core band split parity** via [`Bayer3aStats::merge`].
@@ -5412,85 +5324,149 @@ pub fn bayer8_3a_stats_band(
 ) -> Bayer3aStats {
     let half_w = src_width / 2;
     let half_h = src_height / 2;
-    assert!(
-        cell_y_range.end <= half_h,
-        "cell_y_range end {} exceeds half_height {}",
-        cell_y_range.end,
-        half_h
-    );
-    if half_w == 0 || half_h == 0 || cell_y_range.is_empty() {
+    if half_w == 0 || half_h == 0 || cell_y_range.is_empty() || cell_y_range.end > half_h {
         return Bayer3aStats::EMPTY;
     }
-    assert!(
-        src_stride >= half_w * 2,
-        "src_stride {src_stride} smaller than usable Bayer width {}",
-        half_w * 2
-    );
-    assert!(
-        src.len() >= (2 * half_h - 1) * src_stride + half_w * 2,
-        "src len {} too small for {}x{} stride {}",
-        src.len(),
-        src_width,
-        src_height,
-        src_stride
-    );
-    let step = step_cells.max(1);
-    match pattern {
-        CfaOrder::Rggb => bayer8_3a_stats_band_impl::<0>(
-            src,
-            src_stride,
-            half_w,
-            half_h,
-            step,
-            shadow_clip_max,
-            highlight_clip_min,
-            cell_y_range,
-        ),
-        CfaOrder::Bggr => bayer8_3a_stats_band_impl::<1>(
-            src,
-            src_stride,
-            half_w,
-            half_h,
-            step,
-            shadow_clip_max,
-            highlight_clip_min,
-            cell_y_range,
-        ),
-        CfaOrder::Grbg => bayer8_3a_stats_band_impl::<2>(
-            src,
-            src_stride,
-            half_w,
-            half_h,
-            step,
-            shadow_clip_max,
-            highlight_clip_min,
-            cell_y_range,
-        ),
-        CfaOrder::Gbrg => bayer8_3a_stats_band_impl::<3>(
-            src,
-            src_stride,
-            half_w,
-            half_h,
-            step,
-            shadow_clip_max,
-            highlight_clip_min,
-            cell_y_range,
-        ),
+    let usable_w = half_w * 2;
+    if src_stride < usable_w {
+        return Bayer3aStats::EMPTY;
     }
+    let step = if step_cells == 0 { 1 } else { step_cells };
+    let swap_rows = matches!(pattern, CfaOrder::Gbrg | CfaOrder::Grbg);
+    let swap_rb = matches!(pattern, CfaOrder::Bggr | CfaOrder::Grbg);
+
+    let mut stats = Bayer3aStats::EMPTY;
+    let roi_x0 = half_w / 4;
+    let roi_x1 = (3 * half_w) / 4;
+    let roi_y0 = half_h / 4;
+    let roi_y1 = (3 * half_h) / 4;
+    let shadow_u = shadow_clip_max as u32;
+    let hi_u = highlight_clip_min as u32;
+
+    let mut cy = if cell_y_range.start == 0 || step == 1 {
+        cell_y_range.start
+    } else if step.is_power_of_two() {
+        let mask = step - 1;
+        (cell_y_range.start.saturating_add(mask)) & !mask
+    } else {
+        let rem = cell_y_range.start % step;
+        if rem == 0 {
+            cell_y_range.start
+        } else {
+            cell_y_range.start.saturating_add(step - rem)
+        }
+    };
+
+    while cy < cell_y_range.end {
+        let top_off = (2 * cy).saturating_mul(src_stride);
+        let bot_off = top_off.saturating_add(src_stride);
+        let (Some(top), Some(bot)) = (
+            src.get(top_off..top_off + usable_w),
+            src.get(bot_off..bot_off + usable_w),
+        ) else {
+            break;
+        };
+        let (row_a, row_b) = if swap_rows { (bot, top) } else { (top, bot) };
+        let (a_pairs, _) = row_a.as_chunks::<2>();
+        let (b_pairs, _) = row_b.as_chunks::<2>();
+
+        let vy = cy.saturating_add(2 * step);
+        let v_slices = if vy < half_h {
+            let vtop_off = (2 * vy).saturating_mul(src_stride);
+            let vbot_off = vtop_off.saturating_add(src_stride);
+            match (
+                src.get(vtop_off..vtop_off + usable_w),
+                src.get(vbot_off..vbot_off + usable_w),
+            ) {
+                (Some(vt), Some(vb)) => {
+                    let (va, vb) = if swap_rows { (vb, vt) } else { (vt, vb) };
+                    Some((va.as_chunks::<2>().0, vb.as_chunks::<2>().0))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let in_roi_y = cy >= roi_y0 && cy < roi_y1;
+
+        let mut g_prev2 = 0u32;
+        let mut g_prev1 = 0u32;
+        let mut col_idx = 0usize;
+        let mut cx = 0usize;
+        while let (Some(&ap), Some(&bp)) = (a_pairs.get(cx), b_pairs.get(cx)) {
+            let a0 = ap[0] as u32;
+            let a1 = ap[1] as u32;
+            let b0 = bp[0] as u32;
+            let b1 = bp[1] as u32;
+
+            let g = (a1 + b0) >> 1;
+            let luma = (a0 + (g << 1) + b1) >> 2;
+
+            stats.cell_count += 1;
+            stats.luma_sum += luma;
+            let w = if in_roi_y && cx >= roi_x0 && cx < roi_x1 {
+                2u32
+            } else {
+                1u32
+            };
+            stats.weighted_luma_sum += luma * w;
+            stats.weight_sum += w;
+
+            if luma <= shadow_u {
+                stats.shadow_clipped += 1;
+            }
+            if a0 >= hi_u || g >= hi_u || b1 >= hi_u {
+                stats.highlight_clipped += 1;
+            }
+            stats.r_sum += a0;
+            stats.g_sum += g;
+            stats.b_sum += b1;
+            stats.hist[((luma >> 3) & 31) as usize] += 1;
+
+            // Horizontal 2-step Brenner sharpness on averaged green (zero extra loads).
+            if col_idx >= 2 {
+                let dg = g.abs_diff(g_prev2);
+                stats.focus_score = stats.focus_score.saturating_add((dg * dg) >> 4);
+                stats.focus_samples += 1;
+            }
+            g_prev2 = g_prev1;
+            g_prev1 = g;
+
+            // Vertical 2-step Brenner sharpness on averaged green (band-split invariant).
+            if let Some((&vap, &vbp)) = v_slices
+                .and_then(|(va_pairs, vb_pairs)| Some((va_pairs.get(cx)?, vb_pairs.get(cx)?)))
+            {
+                let vg = (vap[1] as u32 + vbp[0] as u32) >> 1;
+                let dg = vg.abs_diff(g);
+                stats.focus_score = stats.focus_score.saturating_add((dg * dg) >> 4);
+                stats.focus_samples += 1;
+            }
+
+            col_idx += 1;
+            cx = cx.saturating_add(step);
+        }
+
+        cy = cy.saturating_add(step);
+    }
+
+    if swap_rb {
+        core::mem::swap(&mut stats.r_sum, &mut stats.b_sum);
+    }
+    stats
 }
 
 #[inline(always)]
 const fn fix_spike_4n(c: u8, n0: u8, n1: u8, n2: u8, n3: u8, thresh: u16) -> (u8, bool) {
-    let min01 = if n0 <= n1 { n0 } else { n1 };
-    let max01 = if n0 >= n1 { n0 } else { n1 };
-    let min23 = if n2 <= n3 { n2 } else { n3 };
-    let max23 = if n2 >= n3 { n2 } else { n3 };
-    let n_min = (if min01 <= min23 { min01 } else { min23 }) as u16;
-    let n_max = (if max01 >= max23 { max01 } else { max23 }) as u16;
+    let lo01 = if n0 <= n1 { n0 } else { n1 };
+    let hi01 = if n0 >= n1 { n0 } else { n1 };
+    let lo23 = if n2 <= n3 { n2 } else { n3 };
+    let hi23 = if n2 >= n3 { n2 } else { n3 };
+    let n_lo = (if lo01 <= lo23 { lo01 } else { lo23 }) as u16;
+    let n_hi = (if hi01 >= hi23 { hi01 } else { hi23 }) as u16;
     let cu = c as u16;
-    if cu > n_max + thresh || cu + thresh < n_min {
+    if cu > n_hi + thresh || cu + thresh < n_lo {
         let sum = (n0 as u16) + (n1 as u16) + (n2 as u16) + (n3 as u16);
-        let med = ((sum - n_min - n_max + 1) >> 1) as u8;
+        let med = ((sum - n_lo - n_hi + 1) >> 1) as u8;
         (med, true)
     } else {
         (c, false)
@@ -5524,28 +5500,13 @@ pub fn bayer8_hot_pixel_fix_band(
     spike_thresh: u8,
     y_range: Range<usize>,
 ) -> u32 {
-    assert!(
-        y_range.end <= height,
-        "y_range end {} exceeds height {}",
-        y_range.end,
-        height
-    );
-    if width == 0 || height == 0 || y_range.is_empty() {
+    if width == 0 || height == 0 || y_range.is_empty() || y_range.end > height {
         return 0;
     }
-    assert!(
-        src_stride >= width && dst_stride >= width,
-        "strides ({src_stride}, {dst_stride}) smaller than width {width}"
-    );
-    let rows = y_range.end - y_range.start;
-    assert!(
-        src.len() >= (height - 1) * src_stride + width
-            && dst_band.len() >= (rows - 1) * dst_stride + width,
-        "buffer lengths too small for {width}x{height} y_range {:?}",
-        y_range
-    );
+    if src_stride < width || dst_stride < width {
+        return 0;
+    }
 
-    let y_start = y_range.start;
     // Green pixels satisfy `(x ^ y) & 1 == green_xor`: 1 for Rggb/Bggr, 0 for Grbg/Gbrg.
     let green_xor = match pattern {
         CfaOrder::Rggb | CfaOrder::Bggr => 1usize,
@@ -5553,77 +5514,174 @@ pub fn bayer8_hot_pixel_fix_band(
     };
     let thresh = spike_thresh as u16;
     let mut fixed = 0u32;
+    let mut dst_off = 0usize;
 
     for y in y_range {
-        let r_cur = &src[y * src_stride..y * src_stride + width];
-        let drow = &mut dst_band[(y - y_start) * dst_stride..(y - y_start) * dst_stride + width];
+        let cur_off = y.saturating_mul(src_stride);
+        let (Some(r_cur), Some(drow)) = (
+            src.get(cur_off..cur_off + width),
+            dst_band.get_mut(dst_off..dst_off + width),
+        ) else {
+            dst_off = dst_off.saturating_add(dst_stride);
+            continue;
+        };
 
         // If the image is smaller than 3x3, copy row directly (no 4-neighbor same-CFA ring).
         if width < 3 || height < 3 {
-            drow.copy_from_slice(r_cur);
+            for (d, &s) in drow.iter_mut().zip(r_cur) {
+                *d = s;
+            }
+            dst_off = dst_off.saturating_add(dst_stride);
             continue;
         }
 
-        let y_m2 = if y >= 2 { y - 2 } else { y + 2 };
-        let y_p2 = if y + 2 < height { y + 2 } else { y - 2 };
+        let y_m2 = if y >= 2 {
+            y - 2
+        } else if y + 2 < height {
+            y + 2
+        } else {
+            y
+        };
+        let y_p2 = if y + 2 < height {
+            y + 2
+        } else if y >= 2 {
+            y - 2
+        } else {
+            y
+        };
         let y_m1 = if y >= 1 { y - 1 } else { 1 };
         let y_p1 = if y + 1 < height { y + 1 } else { height - 2 };
 
-        let rm2 = &src[y_m2 * src_stride..y_m2 * src_stride + width];
-        let rp2 = &src[y_p2 * src_stride..y_p2 * src_stride + width];
-        let rm1 = &src[y_m1 * src_stride..y_m1 * src_stride + width];
-        let rp1 = &src[y_p1 * src_stride..y_p1 * src_stride + width];
+        let m2_off = y_m2.saturating_mul(src_stride);
+        let p2_off = y_p2.saturating_mul(src_stride);
+        let m1_off = y_m1.saturating_mul(src_stride);
+        let p1_off = y_p1.saturating_mul(src_stride);
+
+        let (Some(rm2), Some(rp2), Some(rm1), Some(rp1)) = (
+            src.get(m2_off..m2_off + width),
+            src.get(p2_off..p2_off + width),
+            src.get(m1_off..m1_off + width),
+            src.get(p1_off..p1_off + width),
+        ) else {
+            dst_off = dst_off.saturating_add(dst_stride);
+            continue;
+        };
 
         let green_parity_x = (y & 1) ^ green_xor;
 
         // Left border (x = 0, 1).
         for x in 0..2usize {
-            let c = r_cur[x];
+            let (Some(&c), Some(dp)) = (r_cur.get(x), drow.get_mut(x)) else {
+                continue;
+            };
             let (out_px, hit) = if (x & 1) == green_parity_x {
                 let xm1 = if x >= 1 { x - 1 } else { 1 };
                 let xp1 = x + 1;
-                fix_spike_4n(c, rm1[xm1], rm1[xp1], rp1[xm1], rp1[xp1], thresh)
+                if let (Some(&a), Some(&b), Some(&e), Some(&f)) =
+                    (rm1.get(xm1), rm1.get(xp1), rp1.get(xm1), rp1.get(xp1))
+                {
+                    fix_spike_4n(c, a, b, e, f, thresh)
+                } else {
+                    (c, false)
+                }
             } else {
                 let xp2 = if x + 2 < width { x + 2 } else { x };
-                fix_spike_4n(c, r_cur[xp2], r_cur[xp2], rm2[x], rp2[x], thresh)
+                if let (Some(&h), Some(&u), Some(&d)) = (r_cur.get(xp2), rm2.get(x), rp2.get(x)) {
+                    fix_spike_4n(c, h, h, u, d, thresh)
+                } else {
+                    (c, false)
+                }
             };
-            drow[x] = out_px;
+            *dp = out_px;
             if hit {
                 fixed += 1;
             }
         }
 
-        // Fast branchless-parity interior (x = 2..width-2), stepping by pairs (G/RB or RB/G).
+        // Fast zero-bounds-check interior (x = 2..width-2).
         let int_end = width - 2;
-        for x in 2..int_end {
-            let c = r_cur[x];
-            let (out_px, hit) = if (x & 1) == green_parity_x {
-                fix_spike_4n(c, rm1[x - 1], rm1[x + 1], rp1[x - 1], rp1[x + 1], thresh)
-            } else {
-                fix_spike_4n(c, r_cur[x - 2], r_cur[x + 2], rm2[x], rp2[x], thresh)
-            };
-            drow[x] = out_px;
-            if hit {
-                fixed += 1;
+        if let (
+            true,
+            Some(d_int),
+            Some(c_int),
+            Some(c_m2),
+            Some(c_p2),
+            Some(u2_int),
+            Some(d2_int),
+            Some(u1_m1),
+            Some(u1_p1),
+            Some(d1_m1),
+            Some(d1_p1),
+        ) = (
+            int_end > 2,
+            drow.get_mut(2..int_end),
+            r_cur.get(2..int_end),
+            r_cur.get(..int_end.saturating_sub(2)),
+            r_cur.get(4..int_end + 2),
+            rm2.get(2..int_end),
+            rp2.get(2..int_end),
+            rm1.get(1..int_end.saturating_sub(1)),
+            rm1.get(3..int_end + 1),
+            rp1.get(1..int_end.saturating_sub(1)),
+            rp1.get(3..int_end + 1),
+        ) {
+            let mut is_green = green_parity_x == 0;
+            for (((((((((dp, &c), &cm2), &cp2), &u2), &d2), &um1), &up1), &dm1), &dp1) in d_int
+                .iter_mut()
+                .zip(c_int)
+                .zip(c_m2)
+                .zip(c_p2)
+                .zip(u2_int)
+                .zip(d2_int)
+                .zip(u1_m1)
+                .zip(u1_p1)
+                .zip(d1_m1)
+                .zip(d1_p1)
+            {
+                let (out_px, hit) = if is_green {
+                    fix_spike_4n(c, um1, up1, dm1, dp1, thresh)
+                } else {
+                    fix_spike_4n(c, cm2, cp2, u2, d2, thresh)
+                };
+                *dp = out_px;
+                if hit {
+                    fixed += 1;
+                }
+                is_green = !is_green;
             }
         }
 
         // Right border (x = width-2, width-1).
-        for x in int_end.max(2)..width {
-            let c = r_cur[x];
+        let right_start = if int_end > 2 { int_end } else { 2 };
+        for x in right_start..width {
+            let (Some(&c), Some(dp)) = (r_cur.get(x), drow.get_mut(x)) else {
+                continue;
+            };
             let (out_px, hit) = if (x & 1) == green_parity_x {
                 let xm1 = x - 1;
                 let xp1 = if x + 1 < width { x + 1 } else { x - 1 };
-                fix_spike_4n(c, rm1[xm1], rm1[xp1], rp1[xm1], rp1[xp1], thresh)
+                if let (Some(&a), Some(&b), Some(&e), Some(&f)) =
+                    (rm1.get(xm1), rm1.get(xp1), rp1.get(xm1), rp1.get(xp1))
+                {
+                    fix_spike_4n(c, a, b, e, f, thresh)
+                } else {
+                    (c, false)
+                }
             } else {
                 let xm2 = x - 2;
-                fix_spike_4n(c, r_cur[xm2], r_cur[xm2], rm2[x], rp2[x], thresh)
+                if let (Some(&h), Some(&u), Some(&d)) = (r_cur.get(xm2), rm2.get(x), rp2.get(x)) {
+                    fix_spike_4n(c, h, h, u, d, thresh)
+                } else {
+                    (c, false)
+                }
             };
-            drow[x] = out_px;
+            *dp = out_px;
             if hit {
                 fixed += 1;
             }
         }
+
+        dst_off = dst_off.saturating_add(dst_stride);
     }
 
     fixed
@@ -5631,124 +5689,32 @@ pub fn bayer8_hot_pixel_fix_band(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn bayer8_resize_to_rgb_i8_wb_impl<const CFA: u8>(
-    src: &[u8],
-    src_stride: usize,
-    src_w: usize,
-    src_h: usize,
-    wb_gains_q8: [u16; 3],
-    dst_band: &mut [i8],
-    dst_stride: usize,
-    dst_w: usize,
-    dst_h: usize,
-    mode: RgbI8NormMode,
-    dst_y_range: Range<usize>,
+fn bayer8_resize_row_rgb_i8_impl<const SWAP_RB: bool>(
+    a_pairs: &[[u8; 2]],
+    b_pairs: &[[u8; 2]],
+    d_pix: &mut [[i8; 3]],
+    r_lut: &[i8; 256],
+    g_lut: &[i8; 256],
+    b_lut: &[i8; 256],
+    q_x: u32,
+    r_x: u32,
+    den_x: u32,
 ) {
-    assert!(
-        (src_w & 1) == 0 && (src_h & 1) == 0,
-        "Bayer8 src dimensions ({src_w}x{src_h}) must be even"
-    );
-    assert!(
-        dst_y_range.end <= dst_h,
-        "dst_y_range {:?} exceeds dst_h {dst_h}",
-        dst_y_range
-    );
-    if dst_w == 0 || dst_h == 0 || dst_y_range.is_empty() {
-        return;
-    }
-    assert!(
-        src_w > 0 && src_h > 0,
-        "Bayer8 src dimensions ({src_w}x{src_h}) must be non-zero"
-    );
-    let dst_row_elems = dst_w * 3;
-    assert!(
-        src_stride >= src_w && dst_stride >= dst_row_elems,
-        "strides ({src_stride}, {dst_stride}) too small for ({src_w}, {dst_row_elems})"
-    );
-    let rows = dst_y_range.end - dst_y_range.start;
-    assert!(
-        src.len() >= (src_h - 1) * src_stride + src_w
-            && dst_band.len() >= (rows - 1) * dst_stride + dst_row_elems,
-        "buffer lengths too small for {src_w}x{src_h} -> {dst_w}x{dst_h} dst_y_range {:?}",
-        dst_y_range
-    );
-
-    // Precompute 3 compact 256-byte LUTs fusing Q8 white-balance gain + i8 quantization:
-    // zero multiplies, zero clamps, and zero intermediate RGB buffers in the inner pixel loop.
-    let (means, scales) = match mode {
-        RgbI8NormMode::Symmetric => ([128i32; 3], [256i32; 3]),
-        RgbI8NormMode::AffineQ8 { mean, scale_q8 } => (
-            [mean[0] as i32, mean[1] as i32, mean[2] as i32],
-            [scale_q8[0] as i32, scale_q8[1] as i32, scale_q8[2] as i32],
-        ),
-    };
-    let mut r_lut = [0i8; 256];
-    let mut g_lut = [0i8; 256];
-    let mut b_lut = [0i8; 256];
-    for i in 0..256usize {
-        let s = i as u8;
-        let rw = gain_q8_u8(s, wb_gains_q8[0]) as u32;
-        let gw = gain_q8_u8(s, wb_gains_q8[1]) as u32;
-        let bw = gain_q8_u8(s, wb_gains_q8[2]) as u32;
-        r_lut[i] = quant_affine_q8_byte(rw, means[0], scales[0]) as i8;
-        g_lut[i] = quant_affine_q8_byte(gw, means[1], scales[1]) as i8;
-        b_lut[i] = quant_affine_q8_byte(bw, means[2], scales[2]) as i8;
-    }
-
-    let cell_w = (src_w / 2) as u32;
-    let cell_h = (src_h / 2) as u32;
-
-    let den_x = dst_w as u32;
-    let q_x = cell_w / den_x;
-    let r_x = cell_w - q_x * den_x;
-
-    let den_y = dst_h as u32;
-    let q_y = cell_h / den_y;
-    let r_y = cell_h - q_y * den_y;
-
-    let y_start = dst_y_range.start;
-    let (mut sy_cell, mut err_y) = bresenham_init_u32(y_start as u32, q_y, r_y, den_y);
-    let mut has_prev = false;
-    let mut prev_sy_cell = 0u32;
-
-    for y in dst_y_range {
-        let out_y = y - y_start;
-        if has_prev && sy_cell == prev_sy_cell {
-            let prev_off = (out_y - 1) * dst_stride;
-            let cur_off = out_y * dst_stride;
-            let (head, tail) = dst_band.split_at_mut(cur_off);
-            let prev_row = &head[prev_off..prev_off + dst_row_elems];
-            let cur_row = &mut tail[..dst_row_elems];
-            cur_row.copy_from_slice(prev_row);
-        } else {
-            let sy0 = (sy_cell as usize) << 1;
-            let top = &src[sy0 * src_stride..sy0 * src_stride + src_w];
-            let bot = &src[(sy0 + 1) * src_stride..(sy0 + 1) * src_stride + src_w];
-            let drow = &mut dst_band[out_y * dst_stride..out_y * dst_stride + dst_row_elems];
-            let (d_pix, _) = drow.as_chunks_mut::<3>();
-
-            let mut sx_cell = 0u32;
-            let mut err_x = 0u32;
-            for dst_rgb in d_pix {
-                let x2 = (sx_cell as usize) << 1;
-                let t0 = top[x2] as usize;
-                let t1 = top[x2 + 1] as usize;
-                let b0 = bot[x2] as usize;
-                let b1 = bot[x2 + 1] as usize;
-                let (r_raw, g1, g2, b_raw) = match CFA {
-                    0 => (t0, t1, b0, b1), // Rggb
-                    1 => (b1, t1, b0, t0), // Bggr
-                    2 => (t1, t0, b1, b0), // Grbg
-                    _ => (b0, t0, b1, t1), // Gbrg
-                };
-                let g_raw = (g1 + g2 + 1) >> 1;
-                *dst_rgb = [r_lut[r_raw], g_lut[g_raw], b_lut[b_raw]];
-                (sx_cell, err_x) = bresenham_step_u32(sx_cell, err_x, q_x, r_x, den_x);
-            }
-            has_prev = true;
-            prev_sy_cell = sy_cell;
+    let mut sx_cell = 0u32;
+    let mut err_x = 0u32;
+    for dst_rgb in d_pix {
+        if let (Some(&ap), Some(&bp)) =
+            (a_pairs.get(sx_cell as usize), b_pairs.get(sx_cell as usize))
+        {
+            let a0 = ap[0] as usize;
+            let a1 = ap[1] as usize;
+            let b0 = bp[0] as usize;
+            let b1 = bp[1] as usize;
+            let (r_raw, b_raw) = if SWAP_RB { (b1, a0) } else { (a0, b1) };
+            let g_raw = (a1 + b0 + 1) >> 1;
+            *dst_rgb = [r_lut[r_raw], g_lut[g_raw], b_lut[b_raw]];
         }
-        (sy_cell, err_y) = bresenham_step_u32(sy_cell, err_y, q_y, r_y, den_y);
+        (sx_cell, err_x) = bresenham_step_u32(sx_cell, err_x, q_x, r_x, den_x);
     }
 }
 
@@ -5776,59 +5742,109 @@ pub fn bayer8_resize_to_rgb_i8_wb_band(
     mode: RgbI8NormMode,
     dst_y_range: Range<usize>,
 ) {
-    match pattern {
-        CfaOrder::Rggb => bayer8_resize_to_rgb_i8_wb_impl::<0>(
-            src,
-            src_stride,
-            src_w,
-            src_h,
-            wb_gains_q8,
-            dst_band,
-            dst_stride,
-            dst_w,
-            dst_h,
-            mode,
-            dst_y_range,
+    if (src_w & 1) != 0
+        || (src_h & 1) != 0
+        || dst_w == 0
+        || dst_h == 0
+        || dst_y_range.is_empty()
+        || dst_y_range.end > dst_h
+        || src_w == 0
+        || src_h == 0
+    {
+        return;
+    }
+    let Some(dst_row_elems) = dst_w.checked_mul(3) else {
+        return;
+    };
+    if src_stride < src_w || dst_stride < dst_row_elems {
+        return;
+    }
+
+    // Precompute 3 compact 256-byte LUTs fusing Q8 white-balance gain + i8 quantization:
+    // zero multiplies, zero clamps, and zero intermediate RGB buffers in the inner pixel loop.
+    let (means, scales) = match mode {
+        RgbI8NormMode::Symmetric => ([128i32; 3], [256i32; 3]),
+        RgbI8NormMode::AffineQ8 { mean, scale_q8 } => (
+            [mean[0] as i32, mean[1] as i32, mean[2] as i32],
+            [scale_q8[0] as i32, scale_q8[1] as i32, scale_q8[2] as i32],
         ),
-        CfaOrder::Bggr => bayer8_resize_to_rgb_i8_wb_impl::<1>(
-            src,
-            src_stride,
-            src_w,
-            src_h,
-            wb_gains_q8,
-            dst_band,
-            dst_stride,
-            dst_w,
-            dst_h,
-            mode,
-            dst_y_range,
-        ),
-        CfaOrder::Grbg => bayer8_resize_to_rgb_i8_wb_impl::<2>(
-            src,
-            src_stride,
-            src_w,
-            src_h,
-            wb_gains_q8,
-            dst_band,
-            dst_stride,
-            dst_w,
-            dst_h,
-            mode,
-            dst_y_range,
-        ),
-        CfaOrder::Gbrg => bayer8_resize_to_rgb_i8_wb_impl::<3>(
-            src,
-            src_stride,
-            src_w,
-            src_h,
-            wb_gains_q8,
-            dst_band,
-            dst_stride,
-            dst_w,
-            dst_h,
-            mode,
-            dst_y_range,
-        ),
+    };
+    let mut r_lut = [0i8; 256];
+    let mut g_lut = [0i8; 256];
+    let mut b_lut = [0i8; 256];
+    for i in 0..256usize {
+        let s = i as u8;
+        let rw = gain_q8_u8(s, wb_gains_q8[0]) as u32;
+        let gw = gain_q8_u8(s, wb_gains_q8[1]) as u32;
+        let bw = gain_q8_u8(s, wb_gains_q8[2]) as u32;
+        r_lut[i] = quant_affine_q8_byte(rw, means[0], scales[0]) as i8;
+        g_lut[i] = quant_affine_q8_byte(gw, means[1], scales[1]) as i8;
+        b_lut[i] = quant_affine_q8_byte(bw, means[2], scales[2]) as i8;
+    }
+
+    let swap_rows = matches!(pattern, CfaOrder::Gbrg | CfaOrder::Grbg);
+    let swap_rb = matches!(pattern, CfaOrder::Bggr | CfaOrder::Grbg);
+
+    let cell_w = (src_w / 2) as u32;
+    let cell_h = (src_h / 2) as u32;
+
+    let den_x = dst_w as u32;
+    let q_x = cell_w / den_x;
+    let r_x = cell_w - q_x * den_x;
+
+    let den_y = dst_h as u32;
+    let q_y = cell_h / den_y;
+    let r_y = cell_h - q_y * den_y;
+
+    let (mut sy_cell, mut err_y) = bresenham_init_u32(dst_y_range.start as u32, q_y, r_y, den_y);
+    let mut has_prev = false;
+    let mut prev_sy_cell = 0u32;
+    let mut cur_off = 0usize;
+
+    for _ in dst_y_range {
+        if has_prev && sy_cell == prev_sy_cell {
+            let prev_off = cur_off.saturating_sub(dst_stride);
+            if let Some((prev_row, cur_row)) =
+                dst_band.split_at_mut_checked(cur_off).and_then(|(h, t)| {
+                    Some((
+                        h.get(prev_off..prev_off + dst_row_elems)?,
+                        t.get_mut(..dst_row_elems)?,
+                    ))
+                })
+            {
+                for (d, &s) in cur_row.iter_mut().zip(prev_row) {
+                    *d = s;
+                }
+            }
+        } else {
+            let sy0 = (sy_cell as usize) << 1;
+            let top_off = sy0.saturating_mul(src_stride);
+            let bot_off = top_off.saturating_add(src_stride);
+            if let (Some(top), Some(bot), Some(drow)) = (
+                src.get(top_off..top_off + src_w),
+                src.get(bot_off..bot_off + src_w),
+                dst_band.get_mut(cur_off..cur_off + dst_row_elems),
+            ) {
+                let (row_a, row_b) = if swap_rows { (bot, top) } else { (top, bot) };
+                let (a_pairs, _) = row_a.as_chunks::<2>();
+                let (b_pairs, _) = row_b.as_chunks::<2>();
+                let (d_pix, _) = drow.as_chunks_mut::<3>();
+
+                if swap_rb {
+                    bayer8_resize_row_rgb_i8_impl::<true>(
+                        a_pairs, b_pairs, d_pix, &r_lut, &g_lut, &b_lut, q_x, r_x, den_x,
+                    );
+                } else {
+                    bayer8_resize_row_rgb_i8_impl::<false>(
+                        a_pairs, b_pairs, d_pix, &r_lut, &g_lut, &b_lut, q_x, r_x, den_x,
+                    );
+                }
+            }
+            has_prev = true;
+            prev_sy_cell = sy_cell;
+        }
+        cur_off = cur_off.saturating_add(dst_stride);
+        (sy_cell, err_y) = bresenham_step_u32(sy_cell, err_y, q_y, r_y, den_y);
     }
 }
 
@@ -5912,31 +5928,20 @@ pub fn bayer8_vignette_gain_band(
     model: VignetteModelQ8,
     cell_y_range: Range<usize>,
 ) {
-    assert!(
-        (width & 3) == 0 && (height & 1) == 0,
-        "Bayer8 dimensions ({width}x{height}) must have width%4==0 and height%2==0"
-    );
     let cell_h = height / 2;
-    assert!(
-        cell_y_range.end <= cell_h,
-        "cell_y_range {:?} exceeds height/2 ({cell_h})",
-        cell_y_range
-    );
-    if width == 0 || height == 0 || cell_y_range.is_empty() {
+    if (width & 3) != 0
+        || (height & 1) != 0
+        || width == 0
+        || height == 0
+        || cell_y_range.is_empty()
+        || cell_y_range.end > cell_h
+    {
         return;
     }
     let words = width / 4;
-    let out_rows = (cell_y_range.end - cell_y_range.start) * 2;
-    assert!(
-        src_stride_u32 >= words && dst_stride_u32 >= words,
-        "u32 strides ({src_stride_u32}, {dst_stride_u32}) smaller than width/4 ({words})"
-    );
-    assert!(
-        src.len() >= (height - 1) * src_stride_u32 + words
-            && dst_band.len() >= (out_rows - 1) * dst_stride_u32 + words,
-        "buffer lengths too small for {width}x{height} cell_y_range {:?}",
-        cell_y_range
-    );
+    if src_stride_u32 < words || dst_stride_u32 < words {
+        return;
+    }
 
     let cx = model.cx as i32;
     let cy = model.cy as i32;
@@ -5970,56 +5975,68 @@ pub fn bayer8_vignette_gain_band(
     let k2 = model.k2_q8 as u32;
     let k4 = model.k4_q8 as u32;
     let max_gain = (model.max_gain_q8 as u32).max(256);
-    let cy_start = cell_y_range.start;
+    let src_step = src_stride_u32.saturating_mul(2);
+    let dst_step = dst_stride_u32.saturating_mul(2);
+    let mut src_off = cell_y_range.start.saturating_mul(src_step);
+    let mut dst_off = 0usize;
 
     for cell_y in cell_y_range {
         let sy0 = cell_y * 2;
-        let dy0 = (cell_y - cy_start) * 2;
         let dy_abs = ((sy0 as i32 + 1) - cy).unsigned_abs();
+        let src_bot_off = src_off.saturating_add(src_stride_u32);
 
-        let s_top = &src[sy0 * src_stride_u32..sy0 * src_stride_u32 + words];
-        let s_bot = &src[(sy0 + 1) * src_stride_u32..(sy0 + 1) * src_stride_u32 + words];
+        if let (Some(s_top), Some(s_bot), Some((d_top, d_bot))) = (
+            src.get(src_off..src_off + words),
+            src.get(src_bot_off..src_bot_off + words),
+            dst_band
+                .get_mut(dst_off..dst_off + dst_stride_u32 + words)
+                .and_then(|s| s.split_at_mut_checked(dst_stride_u32))
+                .and_then(|(t, b)| Some((t.get_mut(..words)?, b.get_mut(..words)?))),
+        ) {
+            let mut x_c0 = 1i32;
+            for (((&tw, &bw), dt), db) in s_top
+                .iter()
+                .zip(s_bot)
+                .zip(d_top.iter_mut())
+                .zip(d_bot.iter_mut())
+            {
+                let x_c1 = x_c0 + 2;
+                let g0 = vignette_eval_gain_q8(
+                    (x_c0 - cx).unsigned_abs(),
+                    dy_abs,
+                    r_shift,
+                    inv_rmax2_q28,
+                    k2,
+                    k4,
+                    max_gain,
+                );
+                let g1 = vignette_eval_gain_q8(
+                    (x_c1 - cx).unsigned_abs(),
+                    dy_abs,
+                    r_shift,
+                    inv_rmax2_q28,
+                    k2,
+                    k4,
+                    max_gain,
+                );
 
-        let (d_top, rest) = dst_band[dy0 * dst_stride_u32..].split_at_mut(dst_stride_u32);
-        let d_top = &mut d_top[..words];
-        let d_bot = &mut rest[..words];
+                let t0 = scale_byte_q8_u32(tw & 0xFF, g0);
+                let t1 = scale_byte_q8_u32((tw >> 8) & 0xFF, g0);
+                let t2 = scale_byte_q8_u32((tw >> 16) & 0xFF, g1);
+                let t3 = scale_byte_q8_u32(tw >> 24, g1);
+                *dt = t0 | (t1 << 8) | (t2 << 16) | (t3 << 24);
 
-        for wx in 0..words {
-            let x_c0 = (wx * 4 + 1) as i32;
-            let x_c1 = x_c0 + 2;
-            let g0 = vignette_eval_gain_q8(
-                (x_c0 - cx).unsigned_abs(),
-                dy_abs,
-                r_shift,
-                inv_rmax2_q28,
-                k2,
-                k4,
-                max_gain,
-            );
-            let g1 = vignette_eval_gain_q8(
-                (x_c1 - cx).unsigned_abs(),
-                dy_abs,
-                r_shift,
-                inv_rmax2_q28,
-                k2,
-                k4,
-                max_gain,
-            );
+                let b0 = scale_byte_q8_u32(bw & 0xFF, g0);
+                let b1 = scale_byte_q8_u32((bw >> 8) & 0xFF, g0);
+                let b2 = scale_byte_q8_u32((bw >> 16) & 0xFF, g1);
+                let b3 = scale_byte_q8_u32(bw >> 24, g1);
+                *db = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 
-            let tw = s_top[wx];
-            let bw = s_bot[wx];
-            let t0 = scale_byte_q8_u32(tw & 0xFF, g0);
-            let t1 = scale_byte_q8_u32((tw >> 8) & 0xFF, g0);
-            let t2 = scale_byte_q8_u32((tw >> 16) & 0xFF, g1);
-            let t3 = scale_byte_q8_u32(tw >> 24, g1);
-            d_top[wx] = t0 | (t1 << 8) | (t2 << 16) | (t3 << 24);
-
-            let b0 = scale_byte_q8_u32(bw & 0xFF, g0);
-            let b1 = scale_byte_q8_u32((bw >> 8) & 0xFF, g0);
-            let b2 = scale_byte_q8_u32((bw >> 16) & 0xFF, g1);
-            let b3 = scale_byte_q8_u32(bw >> 24, g1);
-            d_bot[wx] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                x_c0 += 4;
+            }
         }
+        src_off = src_off.saturating_add(src_step);
+        dst_off = dst_off.saturating_add(dst_step);
     }
 }
 

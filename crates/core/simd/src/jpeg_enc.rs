@@ -968,6 +968,30 @@ fn check_dims(len: usize, width: usize, height: usize, stride: usize, min_row: u
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_r8_edge_mcu(
+    src: &[u8],
+    stride: usize,
+    last_x: usize,
+    last_y: usize,
+    bx: usize,
+    by: usize,
+    block: &mut [i32; 64],
+) {
+    for r in 0..8 {
+        let sy = if by + r < last_y { by + r } else { last_y };
+        let row_off = sy * stride;
+        let dst_off = r * 8;
+        for c in 0..8 {
+            let sx = if bx + c < last_x { bx + c } else { last_x };
+            let p = src.get(row_off + sx).copied().unwrap_or(0);
+            block[dst_off + c] = i32::from(p) - 128;
+        }
+    }
+}
+
 /// Encodes `R8` MCU rows `mcu_row_range` (`8` pixel rows per MCU row) into `w` with DC predictor
 /// initialized to `0`. Returns `false` if `w` overflows.
 #[allow(clippy::too_many_arguments)]
@@ -992,27 +1016,17 @@ fn encode_r8_mcu_rows(
         while bx < width {
             if full_y && bx + 8 <= width {
                 let mut row_off = by * stride + bx;
-                for r in 0..8 {
+                for dst in block.as_chunks_mut::<8>().0 {
                     let Some(srow) = src.get(row_off..row_off + 8) else {
                         break;
                     };
                     row_off += stride;
-                    let dst = &mut block[r * 8..r * 8 + 8];
                     for (d, &p) in dst.iter_mut().zip(srow) {
                         *d = i32::from(p) - 128;
                     }
                 }
             } else {
-                for r in 0..8 {
-                    let sy = if by + r < last_y { by + r } else { last_y };
-                    let row_off = sy * stride;
-                    let dst_off = r * 8;
-                    for c in 0..8 {
-                        let sx = if bx + c < last_x { bx + c } else { last_x };
-                        let p = src.get(row_off + sx).copied().unwrap_or(0);
-                        block[dst_off + c] = i32::from(p) - 128;
-                    }
-                }
+                load_r8_edge_mcu(src, stride, last_x, last_y, bx, by, &mut block);
             }
             encode_block(
                 w,
@@ -1121,6 +1135,31 @@ fn check_r8_decim_dims(
     Some((out_w, out_h))
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_r8_decim_edge_mcu(
+    src: &[u8],
+    stride: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    shift: u32,
+    block: &mut [i32; 64],
+) {
+    for r in 0..8 {
+        let oy = if by + r < last_oy { by + r } else { last_oy };
+        let row_off = (oy << shift) * stride;
+        let dst_off = r * 8;
+        for c in 0..8 {
+            let ox = if bx + c < last_ox { bx + c } else { last_ox };
+            let p = src.get(row_off + (ox << shift)).copied().unwrap_or(0);
+            block[dst_off + c] = i32::from(p) - 128;
+        }
+    }
+}
+
 /// Encodes decimated grayscale `R8` MCU rows `mcu_row_range` (`8` output pixel rows per MCU row)
 /// with `2^SHIFT` subsampling (`SHIFT = 1` -> `2x`, `SHIFT = 2` -> `4x`) into `w` with DC
 /// predictor initialized to `0`. Returns `false` if `w` overflows.
@@ -1148,41 +1187,30 @@ fn encode_r8_decim_mcu_rows<const SHIFT: u32>(
                 let row_step = stride << SHIFT;
                 let mut row_off = (by << SHIFT) * stride + (bx << SHIFT);
                 if SHIFT == 1 {
-                    for r in 0..8 {
+                    for dst in block.as_chunks_mut::<8>().0 {
                         let Some(srow) = src.get(row_off..row_off + 16) else {
                             break;
                         };
                         row_off += row_step;
                         let pairs = srow.as_chunks::<2>().0;
-                        let dst = &mut block[r * 8..r * 8 + 8];
                         for (d, pair) in dst.iter_mut().zip(pairs) {
                             *d = i32::from(pair[0]) - 128;
                         }
                     }
                 } else {
-                    for r in 0..8 {
+                    for dst in block.as_chunks_mut::<8>().0 {
                         let Some(srow) = src.get(row_off..row_off + 32) else {
                             break;
                         };
                         row_off += row_step;
                         let quads = srow.as_chunks::<4>().0;
-                        let dst = &mut block[r * 8..r * 8 + 8];
                         for (d, quad) in dst.iter_mut().zip(quads) {
                             *d = i32::from(quad[0]) - 128;
                         }
                     }
                 }
             } else {
-                for r in 0..8 {
-                    let oy = if by + r < last_oy { by + r } else { last_oy };
-                    let row_off = (oy << SHIFT) * stride;
-                    let dst_off = r * 8;
-                    for c in 0..8 {
-                        let ox = if bx + c < last_ox { bx + c } else { last_ox };
-                        let p = src.get(row_off + (ox << SHIFT)).copied().unwrap_or(0);
-                        block[dst_off + c] = i32::from(p) - 128;
-                    }
-                }
+                load_r8_decim_edge_mcu(src, stride, last_ox, last_oy, bx, by, SHIFT, &mut block);
             }
             encode_block(
                 w,
@@ -1387,6 +1415,56 @@ fn rgb565_quad_to_y_cb_cr(
 
 /// Loads one 8-row half of a 16x16 `RGB565` MCU into `y_left`, `y_right`, and the corresponding
 /// 4 rows of `cb`/`cr` (`c_row_base` is `0` for top half, `4` for bottom half).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_rgb565_mcu_half_edge(
+    src: &[u16],
+    stride_px: usize,
+    last_x: usize,
+    last_y: usize,
+    bx: usize,
+    by: usize,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_base: usize,
+) {
+    for cr_off in 0..4 {
+        let r0 = cr_off << 1;
+        let r1 = r0 + 1;
+        let c_idx = (c_base + cr_off) << 3;
+        let y0_off = r0 << 3;
+        let y1_off = r1 << 3;
+        let sy0 = if by + r0 < last_y { by + r0 } else { last_y };
+        let sy1 = if by + r1 < last_y { by + r1 } else { last_y };
+        let off0 = sy0 * stride_px;
+        let off1 = sy1 * stride_px;
+        for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
+            for cc in 0..4 {
+                let sc = (cc_base + cc) & 7;
+                let raw0 = bx + (sc << 1);
+                let sx0 = if raw0 < last_x { raw0 } else { last_x };
+                let sx1 = if raw0 + 1 < last_x { raw0 + 1 } else { last_x };
+                let p00 = src.get(off0 + sx0).copied().unwrap_or(0);
+                let p01 = src.get(off0 + sx1).copied().unwrap_or(0);
+                let p10 = src.get(off1 + sx0).copied().unwrap_or(0);
+                let p11 = src.get(off1 + sx1).copied().unwrap_or(0);
+                let (y00, y01, y10, y11, cb_v, cr_v) = rgb565_quad_to_y_cb_cr(p00, p01, p10, p11);
+                let lx = cc << 1;
+                y_dst[y0_off + lx] = y00;
+                y_dst[y0_off + lx + 1] = y01;
+                y_dst[y1_off + lx] = y10;
+                y_dst[y1_off + lx + 1] = y11;
+                let ci = (c_idx + sc) & 63;
+                cb[ci] = cb_v;
+                cr[ci] = cr_v;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_rgb565_mcu_half(
     src: &[u16],
@@ -1403,102 +1481,72 @@ fn load_rgb565_mcu_half(
     c_row_base: usize,
 ) {
     let c_base = c_row_base & 4;
-    if interior {
-        let mut off0 = by * stride_px + bx;
-        let row_step2 = stride_px << 1;
-        let cb_half = if c_base == 0 {
-            &mut cb[..32]
-        } else {
-            &mut cb[32..]
-        };
-        let cr_half = if c_base == 0 {
-            &mut cr[..32]
-        } else {
-            &mut cr[32..]
-        };
-        for ((yl, yr), (cb_row, cr_row)) in y_left
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
-            .zip(
-                cb_half
-                    .as_chunks_mut::<8>()
-                    .0
-                    .iter_mut()
-                    .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
-            )
-        {
-            let Some(row0) = src.get(off0..off0 + 16) else {
-                return;
-            };
-            let Some(row1) = src.get(off0 + stride_px..off0 + stride_px + 16) else {
-                return;
-            };
-            off0 += row_step2;
-            let (Some(p0), Some(p1)) = (
-                row0.as_chunks::<2>().0.first_chunk::<8>(),
-                row1.as_chunks::<2>().0.first_chunk::<8>(),
-            ) else {
-                return;
-            };
-            for cc in 0..4 {
-                let (y00, y01, y10, y11, cb_v, cr_v) =
-                    rgb565_quad_to_y_cb_cr(p0[cc][0], p0[cc][1], p1[cc][0], p1[cc][1]);
-                let lx = cc << 1;
-                yl[lx] = y00;
-                yl[lx + 1] = y01;
-                yl[8 + lx] = y10;
-                yl[8 + lx + 1] = y11;
-                cb_row[cc] = cb_v;
-                cr_row[cc] = cr_v;
-            }
-            for cc in 0..4 {
-                let sc = 4 + cc;
-                let (y00, y01, y10, y11, cb_v, cr_v) =
-                    rgb565_quad_to_y_cb_cr(p0[sc][0], p0[sc][1], p1[sc][0], p1[sc][1]);
-                let lx = cc << 1;
-                yr[lx] = y00;
-                yr[lx + 1] = y01;
-                yr[8 + lx] = y10;
-                yr[8 + lx + 1] = y11;
-                cb_row[sc] = cb_v;
-                cr_row[sc] = cr_v;
-            }
-        }
+    if !interior {
+        load_rgb565_mcu_half_edge(
+            src, stride_px, last_x, last_y, bx, by, y_left, y_right, cb, cr, c_base,
+        );
+        return;
+    }
+    let mut off0 = by * stride_px + bx;
+    let row_step2 = stride_px << 1;
+    let cb_half = if c_base == 0 {
+        &mut cb[..32]
     } else {
-        for cr_off in 0..4 {
-            let r0 = cr_off << 1;
-            let r1 = r0 + 1;
-            let c_idx = (c_base + cr_off) << 3;
-            let y0_off = r0 << 3;
-            let y1_off = r1 << 3;
-            let sy0 = if by + r0 < last_y { by + r0 } else { last_y };
-            let sy1 = if by + r1 < last_y { by + r1 } else { last_y };
-            let off0 = sy0 * stride_px;
-            let off1 = sy1 * stride_px;
-            for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
-                for cc in 0..4 {
-                    let sc = (cc_base + cc) & 7;
-                    let raw0 = bx + (sc << 1);
-                    let sx0 = if raw0 < last_x { raw0 } else { last_x };
-                    let sx1 = if raw0 + 1 < last_x { raw0 + 1 } else { last_x };
-                    let p00 = src.get(off0 + sx0).copied().unwrap_or(0);
-                    let p01 = src.get(off0 + sx1).copied().unwrap_or(0);
-                    let p10 = src.get(off1 + sx0).copied().unwrap_or(0);
-                    let p11 = src.get(off1 + sx1).copied().unwrap_or(0);
-                    let (y00, y01, y10, y11, cb_v, cr_v) =
-                        rgb565_quad_to_y_cb_cr(p00, p01, p10, p11);
-                    let lx = cc << 1;
-                    y_dst[y0_off + lx] = y00;
-                    y_dst[y0_off + lx + 1] = y01;
-                    y_dst[y1_off + lx] = y10;
-                    y_dst[y1_off + lx + 1] = y11;
-                    let ci = (c_idx + sc) & 63;
-                    cb[ci] = cb_v;
-                    cr[ci] = cr_v;
-                }
-            }
+        &mut cb[32..]
+    };
+    let cr_half = if c_base == 0 {
+        &mut cr[..32]
+    } else {
+        &mut cr[32..]
+    };
+    for ((yl, yr), (cb_row, cr_row)) in y_left
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
+        .zip(
+            cb_half
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
+        )
+    {
+        let Some(row0) = src.get(off0..off0 + 16) else {
+            return;
+        };
+        let Some(row1) = src.get(off0 + stride_px..off0 + stride_px + 16) else {
+            return;
+        };
+        off0 += row_step2;
+        let (Some(p0), Some(p1)) = (
+            row0.as_chunks::<2>().0.first_chunk::<8>(),
+            row1.as_chunks::<2>().0.first_chunk::<8>(),
+        ) else {
+            return;
+        };
+        for cc in 0..4 {
+            let (y00, y01, y10, y11, cb_v, cr_v) =
+                rgb565_quad_to_y_cb_cr(p0[cc][0], p0[cc][1], p1[cc][0], p1[cc][1]);
+            let lx = cc << 1;
+            yl[lx] = y00;
+            yl[lx + 1] = y01;
+            yl[8 + lx] = y10;
+            yl[8 + lx + 1] = y11;
+            cb_row[cc] = cb_v;
+            cr_row[cc] = cr_v;
+        }
+        for cc in 0..4 {
+            let sc = 4 + cc;
+            let (y00, y01, y10, y11, cb_v, cr_v) =
+                rgb565_quad_to_y_cb_cr(p0[sc][0], p0[sc][1], p1[sc][0], p1[sc][1]);
+            let lx = cc << 1;
+            yr[lx] = y00;
+            yr[lx + 1] = y01;
+            yr[8 + lx] = y10;
+            yr[8 + lx + 1] = y11;
+            cb_row[sc] = cb_v;
+            cr_row[sc] = cr_v;
         }
     }
 }
@@ -1732,6 +1780,61 @@ fn check_rgb565_decim_dims(
     Some((out_w, out_h))
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_rgb565_decim_mcu_half_edge(
+    src: &[u16],
+    stride_px: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    shift: u32,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_base: usize,
+) {
+    for cr_off in 0..4 {
+        let r0 = cr_off << 1;
+        let r1 = r0 + 1;
+        let c_idx = (c_base + cr_off) << 3;
+        let y0_off = r0 << 3;
+        let y1_off = r1 << 3;
+        let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
+        let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
+        let off0 = (oy0 << shift) * stride_px;
+        let off1 = (oy1 << shift) * stride_px;
+        for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
+            for cc in 0..4 {
+                let sc = (cc_base + cc) & 7;
+                let raw0 = bx + (sc << 1);
+                let sx0 = (if raw0 < last_ox { raw0 } else { last_ox }) << shift;
+                let sx1 = (if raw0 + 1 < last_ox {
+                    raw0 + 1
+                } else {
+                    last_ox
+                }) << shift;
+                let p00 = src.get(off0 + sx0).copied().unwrap_or(0);
+                let p01 = src.get(off0 + sx1).copied().unwrap_or(0);
+                let p10 = src.get(off1 + sx0).copied().unwrap_or(0);
+                let p11 = src.get(off1 + sx1).copied().unwrap_or(0);
+                let (y00, y01, y10, y11, cb_v, cr_v) = rgb565_quad_to_y_cb_cr(p00, p01, p10, p11);
+                let lx = cc << 1;
+                y_dst[y0_off + lx] = y00;
+                y_dst[y0_off + lx + 1] = y01;
+                y_dst[y1_off + lx] = y10;
+                y_dst[y1_off + lx + 1] = y11;
+                let ci = (c_idx + sc) & 63;
+                cb[ci] = cb_v;
+                cr[ci] = cr_v;
+            }
+        }
+    }
+}
+
 /// Loads one 8-row half of a 16x16 MCU from little-endian `RGB565` with `2^SHIFT` decimation
 /// (`SHIFT = 1` -> `2x`, `SHIFT = 2` -> `4x`).
 #[allow(clippy::too_many_arguments)]
@@ -1750,139 +1853,105 @@ fn load_rgb565_decim_mcu_half<const SHIFT: u32>(
     c_row_base: usize,
 ) {
     let c_base = c_row_base & 4;
-    if interior {
-        let row_step = stride_px << SHIFT;
-        let row_step2 = row_step << 1;
-        let mut off0 = (by << SHIFT) * stride_px + (bx << SHIFT);
-        let cb_half = if c_base == 0 {
-            &mut cb[..32]
-        } else {
-            &mut cb[32..]
+    if !interior {
+        load_rgb565_decim_mcu_half_edge(
+            src, stride_px, last_ox, last_oy, bx, by, SHIFT, y_left, y_right, cb, cr, c_base,
+        );
+        return;
+    }
+    let row_step = stride_px << SHIFT;
+    let row_step2 = row_step << 1;
+    let mut off0 = (by << SHIFT) * stride_px + (bx << SHIFT);
+    let cb_half = if c_base == 0 {
+        &mut cb[..32]
+    } else {
+        &mut cb[32..]
+    };
+    let cr_half = if c_base == 0 {
+        &mut cr[..32]
+    } else {
+        &mut cr[32..]
+    };
+    for ((yl, yr), (cb_row, cr_row)) in y_left
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
+        .zip(
+            cb_half
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
+        )
+    {
+        let base0 = off0;
+        let off1 = off0 + row_step;
+        off0 += row_step2;
+        let span = 16usize << SHIFT;
+        let (Some(s0), Some(s1)) = (src.get(base0..base0 + span), src.get(off1..off1 + span))
+        else {
+            return;
         };
-        let cr_half = if c_base == 0 {
-            &mut cr[..32]
-        } else {
-            &mut cr[32..]
-        };
-        for ((yl, yr), (cb_row, cr_row)) in y_left
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
-            .zip(
-                cb_half
-                    .as_chunks_mut::<8>()
-                    .0
-                    .iter_mut()
-                    .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
-            )
-        {
-            let base0 = off0;
-            let off1 = off0 + row_step;
-            off0 += row_step2;
-            let span = 16usize << SHIFT;
-            let (Some(s0), Some(s1)) = (src.get(base0..base0 + span), src.get(off1..off1 + span))
-            else {
+        if SHIFT == 1 {
+            let (Some(r0c), Some(r1c)) = (
+                s0.as_chunks::<4>().0.first_chunk::<8>(),
+                s1.as_chunks::<4>().0.first_chunk::<8>(),
+            ) else {
                 return;
             };
-            if SHIFT == 1 {
-                let (Some(r0c), Some(r1c)) = (
-                    s0.as_chunks::<4>().0.first_chunk::<8>(),
-                    s1.as_chunks::<4>().0.first_chunk::<8>(),
-                ) else {
-                    return;
-                };
-                for cc in 0..4 {
-                    let (y00, y01, y10, y11, cb_v, cr_v) =
-                        rgb565_quad_to_y_cb_cr(r0c[cc][0], r0c[cc][2], r1c[cc][0], r1c[cc][2]);
-                    let lx = cc << 1;
-                    yl[lx] = y00;
-                    yl[lx + 1] = y01;
-                    yl[8 + lx] = y10;
-                    yl[8 + lx + 1] = y11;
-                    cb_row[cc] = cb_v;
-                    cr_row[cc] = cr_v;
-                }
-                for cc in 0..4 {
-                    let sc = 4 + cc;
-                    let (y00, y01, y10, y11, cb_v, cr_v) =
-                        rgb565_quad_to_y_cb_cr(r0c[sc][0], r0c[sc][2], r1c[sc][0], r1c[sc][2]);
-                    let lx = cc << 1;
-                    yr[lx] = y00;
-                    yr[lx + 1] = y01;
-                    yr[8 + lx] = y10;
-                    yr[8 + lx + 1] = y11;
-                    cb_row[sc] = cb_v;
-                    cr_row[sc] = cr_v;
-                }
-            } else {
-                let (Some(r0c), Some(r1c)) = (
-                    s0.as_chunks::<8>().0.first_chunk::<8>(),
-                    s1.as_chunks::<8>().0.first_chunk::<8>(),
-                ) else {
-                    return;
-                };
-                for cc in 0..4 {
-                    let (y00, y01, y10, y11, cb_v, cr_v) =
-                        rgb565_quad_to_y_cb_cr(r0c[cc][0], r0c[cc][4], r1c[cc][0], r1c[cc][4]);
-                    let lx = cc << 1;
-                    yl[lx] = y00;
-                    yl[lx + 1] = y01;
-                    yl[8 + lx] = y10;
-                    yl[8 + lx + 1] = y11;
-                    cb_row[cc] = cb_v;
-                    cr_row[cc] = cr_v;
-                }
-                for cc in 0..4 {
-                    let sc = 4 + cc;
-                    let (y00, y01, y10, y11, cb_v, cr_v) =
-                        rgb565_quad_to_y_cb_cr(r0c[sc][0], r0c[sc][4], r1c[sc][0], r1c[sc][4]);
-                    let lx = cc << 1;
-                    yr[lx] = y00;
-                    yr[lx + 1] = y01;
-                    yr[8 + lx] = y10;
-                    yr[8 + lx + 1] = y11;
-                    cb_row[sc] = cb_v;
-                    cr_row[sc] = cr_v;
-                }
+            for cc in 0..4 {
+                let (y00, y01, y10, y11, cb_v, cr_v) =
+                    rgb565_quad_to_y_cb_cr(r0c[cc][0], r0c[cc][2], r1c[cc][0], r1c[cc][2]);
+                let lx = cc << 1;
+                yl[lx] = y00;
+                yl[lx + 1] = y01;
+                yl[8 + lx] = y10;
+                yl[8 + lx + 1] = y11;
+                cb_row[cc] = cb_v;
+                cr_row[cc] = cr_v;
             }
-        }
-    } else {
-        for cr_off in 0..4 {
-            let r0 = cr_off << 1;
-            let r1 = r0 + 1;
-            let c_idx = (c_base + cr_off) << 3;
-            let y0_off = r0 << 3;
-            let y1_off = r1 << 3;
-            let oy0 = if by + r0 < last_oy { by + r0 } else { last_oy };
-            let oy1 = if by + r1 < last_oy { by + r1 } else { last_oy };
-            let off0 = (oy0 << SHIFT) * stride_px;
-            let off1 = (oy1 << SHIFT) * stride_px;
-            for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
-                for cc in 0..4 {
-                    let sc = (cc_base + cc) & 7;
-                    let raw0 = bx + (sc << 1);
-                    let sx0 = (if raw0 < last_ox { raw0 } else { last_ox }) << SHIFT;
-                    let sx1 = (if raw0 + 1 < last_ox {
-                        raw0 + 1
-                    } else {
-                        last_ox
-                    }) << SHIFT;
-                    let p00 = src.get(off0 + sx0).copied().unwrap_or(0);
-                    let p01 = src.get(off0 + sx1).copied().unwrap_or(0);
-                    let p10 = src.get(off1 + sx0).copied().unwrap_or(0);
-                    let p11 = src.get(off1 + sx1).copied().unwrap_or(0);
-                    let (y00, y01, y10, y11, cb_v, cr_v) =
-                        rgb565_quad_to_y_cb_cr(p00, p01, p10, p11);
-                    let lx = cc << 1;
-                    y_dst[y0_off + lx] = y00;
-                    y_dst[y0_off + lx + 1] = y01;
-                    y_dst[y1_off + lx] = y10;
-                    y_dst[y1_off + lx + 1] = y11;
-                    let ci = (c_idx + sc) & 63;
-                    cb[ci] = cb_v;
-                    cr[ci] = cr_v;
-                }
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                let (y00, y01, y10, y11, cb_v, cr_v) =
+                    rgb565_quad_to_y_cb_cr(r0c[sc][0], r0c[sc][2], r1c[sc][0], r1c[sc][2]);
+                let lx = cc << 1;
+                yr[lx] = y00;
+                yr[lx + 1] = y01;
+                yr[8 + lx] = y10;
+                yr[8 + lx + 1] = y11;
+                cb_row[sc] = cb_v;
+                cr_row[sc] = cr_v;
+            }
+        } else {
+            let (Some(r0c), Some(r1c)) = (
+                s0.as_chunks::<8>().0.first_chunk::<8>(),
+                s1.as_chunks::<8>().0.first_chunk::<8>(),
+            ) else {
+                return;
+            };
+            for cc in 0..4 {
+                let (y00, y01, y10, y11, cb_v, cr_v) =
+                    rgb565_quad_to_y_cb_cr(r0c[cc][0], r0c[cc][4], r1c[cc][0], r1c[cc][4]);
+                let lx = cc << 1;
+                yl[lx] = y00;
+                yl[lx + 1] = y01;
+                yl[8 + lx] = y10;
+                yl[8 + lx + 1] = y11;
+                cb_row[cc] = cb_v;
+                cr_row[cc] = cr_v;
+            }
+            for cc in 0..4 {
+                let sc = 4 + cc;
+                let (y00, y01, y10, y11, cb_v, cr_v) =
+                    rgb565_quad_to_y_cb_cr(r0c[sc][0], r0c[sc][4], r1c[sc][0], r1c[sc][4]);
+                let lx = cc << 1;
+                yr[lx] = y00;
+                yr[lx + 1] = y01;
+                yr[8 + lx] = y10;
+                yr[8 + lx + 1] = y11;
+                cb_row[sc] = cb_v;
+                cr_row[sc] = cr_v;
             }
         }
     }
@@ -2153,6 +2222,55 @@ fn sample_uyvy_1x(src: &[u8], row_off: usize, sx: usize) -> (u32, u32, u32) {
     (y, u, v)
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_uyvy_1x_mcu_half_edge(
+    src: &[u8],
+    stride_bytes: usize,
+    last_x: usize,
+    last_y: usize,
+    bx: usize,
+    by: usize,
+    y_left: &mut [i32; 64],
+    y_right: &mut [i32; 64],
+    cb: &mut [i32; 64],
+    cr: &mut [i32; 64],
+    c_base: usize,
+) {
+    for cr_off in 0..4 {
+        let r0 = cr_off << 1;
+        let r1 = r0 + 1;
+        let c_idx = (c_base + cr_off) << 3;
+        let y0_off = r0 << 3;
+        let y1_off = r1 << 3;
+        let sy0 = if by + r0 < last_y { by + r0 } else { last_y };
+        let sy1 = if by + r1 < last_y { by + r1 } else { last_y };
+        let row0 = sy0 * stride_bytes;
+        let row1 = sy1 * stride_bytes;
+        for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
+            for cc in 0..4 {
+                let sc = (cc_base + cc) & 7;
+                let raw0 = bx + (sc << 1);
+                let sx0 = if raw0 < last_x { raw0 } else { last_x };
+                let sx1 = if raw0 + 1 < last_x { raw0 + 1 } else { last_x };
+                let (y00, u00, v00) = sample_uyvy_1x(src, row0, sx0);
+                let (y01, u01, v01) = sample_uyvy_1x(src, row0, sx1);
+                let (y10, u10, v10) = sample_uyvy_1x(src, row1, sx0);
+                let (y11, u11, v11) = sample_uyvy_1x(src, row1, sx1);
+                let lx = cc << 1;
+                y_dst[y0_off + lx] = (y00 as i32) - 128;
+                y_dst[y0_off + lx + 1] = (y01 as i32) - 128;
+                y_dst[y1_off + lx] = (y10 as i32) - 128;
+                y_dst[y1_off + lx + 1] = (y11 as i32) - 128;
+                let ci = (c_idx + sc) & 63;
+                cb[ci] = (((u00 + u01 + u10 + u11 + 2) >> 2) as i32) - 128;
+                cr[ci] = (((v00 + v01 + v10 + v11 + 2) >> 2) as i32) - 128;
+            }
+        }
+    }
+}
+
 /// Loads one 8-row half of a 16x16 MCU directly from `UYVY` at `decimation == 1`.
 #[allow(clippy::too_many_arguments)]
 fn load_uyvy_1x_mcu_half(
@@ -2171,102 +2289,84 @@ fn load_uyvy_1x_mcu_half(
 ) {
     const UV_MASK: u32 = 0x00FF_00FF;
     let c_base = c_row_base & 4;
-    if interior {
-        let mut a_off = by * stride_bytes + (bx << 1);
-        let row_step2 = stride_bytes << 1;
-        let cb_half = if c_base == 0 {
-            &mut cb[..32]
-        } else {
-            &mut cb[32..]
-        };
-        let cr_half = if c_base == 0 {
-            &mut cr[..32]
-        } else {
-            &mut cr[32..]
-        };
-        for ((yl, yr), (cb_row, cr_row)) in y_left
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
-            .zip(
-                cb_half
-                    .as_chunks_mut::<8>()
-                    .0
-                    .iter_mut()
-                    .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
-            )
-        {
-            let Some(s0) = src.get(a_off..a_off + 32) else {
-                return;
-            };
-            let Some(s1) = src.get(a_off + stride_bytes..a_off + stride_bytes + 32) else {
-                return;
-            };
-            a_off += row_step2;
-            let (Some(row0), Some(row1)) = (
-                s0.as_chunks::<4>().0.first_chunk::<8>(),
-                s1.as_chunks::<4>().0.first_chunk::<8>(),
-            ) else {
-                return;
-            };
-            for cc in 0..4 {
-                let w0 = u32::from_le_bytes(row0[cc]);
-                let w1 = u32::from_le_bytes(row1[cc]);
-                let lx = cc << 1;
-                yl[lx] = (((w0 >> 8) & 0xFF) as i32) - 128;
-                yl[lx + 1] = ((w0 >> 24) as i32) - 128;
-                yl[8 + lx] = (((w1 >> 8) & 0xFF) as i32) - 128;
-                yl[8 + lx + 1] = ((w1 >> 24) as i32) - 128;
-                let uv = (w0 & UV_MASK) + (w1 & UV_MASK) + 0x0001_0001;
-                cb_row[cc] = (((uv >> 1) & 0xFF) as i32) - 128;
-                cr_row[cc] = (((uv >> 17) & 0xFF) as i32) - 128;
-            }
-            for cc in 0..4 {
-                let sc = 4 + cc;
-                let w0 = u32::from_le_bytes(row0[sc]);
-                let w1 = u32::from_le_bytes(row1[sc]);
-                let lx = cc << 1;
-                yr[lx] = (((w0 >> 8) & 0xFF) as i32) - 128;
-                yr[lx + 1] = ((w0 >> 24) as i32) - 128;
-                yr[8 + lx] = (((w1 >> 8) & 0xFF) as i32) - 128;
-                yr[8 + lx + 1] = ((w1 >> 24) as i32) - 128;
-                let uv = (w0 & UV_MASK) + (w1 & UV_MASK) + 0x0001_0001;
-                cb_row[sc] = (((uv >> 1) & 0xFF) as i32) - 128;
-                cr_row[sc] = (((uv >> 17) & 0xFF) as i32) - 128;
-            }
-        }
+    if !interior {
+        load_uyvy_1x_mcu_half_edge(
+            src,
+            stride_bytes,
+            last_x,
+            last_y,
+            bx,
+            by,
+            y_left,
+            y_right,
+            cb,
+            cr,
+            c_base,
+        );
+        return;
+    }
+    let mut a_off = by * stride_bytes + (bx << 1);
+    let row_step2 = stride_bytes << 1;
+    let cb_half = if c_base == 0 {
+        &mut cb[..32]
     } else {
-        for cr_off in 0..4 {
-            let r0 = cr_off << 1;
-            let r1 = r0 + 1;
-            let c_idx = (c_base + cr_off) << 3;
-            let y0_off = r0 << 3;
-            let y1_off = r1 << 3;
-            let sy0 = if by + r0 < last_y { by + r0 } else { last_y };
-            let sy1 = if by + r1 < last_y { by + r1 } else { last_y };
-            let row0 = sy0 * stride_bytes;
-            let row1 = sy1 * stride_bytes;
-            for (y_dst, cc_base) in [(&mut *y_left, 0usize), (&mut *y_right, 4usize)] {
-                for cc in 0..4 {
-                    let sc = (cc_base + cc) & 7;
-                    let raw0 = bx + (sc << 1);
-                    let sx0 = if raw0 < last_x { raw0 } else { last_x };
-                    let sx1 = if raw0 + 1 < last_x { raw0 + 1 } else { last_x };
-                    let (y00, u00, v00) = sample_uyvy_1x(src, row0, sx0);
-                    let (y01, u01, v01) = sample_uyvy_1x(src, row0, sx1);
-                    let (y10, u10, v10) = sample_uyvy_1x(src, row1, sx0);
-                    let (y11, u11, v11) = sample_uyvy_1x(src, row1, sx1);
-                    let lx = cc << 1;
-                    y_dst[y0_off + lx] = (y00 as i32) - 128;
-                    y_dst[y0_off + lx + 1] = (y01 as i32) - 128;
-                    y_dst[y1_off + lx] = (y10 as i32) - 128;
-                    y_dst[y1_off + lx + 1] = (y11 as i32) - 128;
-                    let ci = (c_idx + sc) & 63;
-                    cb[ci] = (((u00 + u01 + u10 + u11 + 2) >> 2) as i32) - 128;
-                    cr[ci] = (((v00 + v01 + v10 + v11 + 2) >> 2) as i32) - 128;
-                }
-            }
+        &mut cb[32..]
+    };
+    let cr_half = if c_base == 0 {
+        &mut cr[..32]
+    } else {
+        &mut cr[32..]
+    };
+    for ((yl, yr), (cb_row, cr_row)) in y_left
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(y_right.as_chunks_mut::<16>().0.iter_mut())
+        .zip(
+            cb_half
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(cr_half.as_chunks_mut::<8>().0.iter_mut()),
+        )
+    {
+        let Some(s0) = src.get(a_off..a_off + 32) else {
+            return;
+        };
+        let Some(s1) = src.get(a_off + stride_bytes..a_off + stride_bytes + 32) else {
+            return;
+        };
+        a_off += row_step2;
+        let (Some(row0), Some(row1)) = (
+            s0.as_chunks::<4>().0.first_chunk::<8>(),
+            s1.as_chunks::<4>().0.first_chunk::<8>(),
+        ) else {
+            return;
+        };
+        for cc in 0..4 {
+            let w0 = u32::from_le_bytes(row0[cc]);
+            let w1 = u32::from_le_bytes(row1[cc]);
+            let lx = cc << 1;
+            yl[lx] = (((w0 >> 8) & 0xFF) as i32) - 128;
+            yl[lx + 1] = ((w0 >> 24) as i32) - 128;
+            yl[8 + lx] = (((w1 >> 8) & 0xFF) as i32) - 128;
+            yl[8 + lx + 1] = ((w1 >> 24) as i32) - 128;
+            let uv = (w0 & UV_MASK) + (w1 & UV_MASK) + 0x0001_0001;
+            cb_row[cc] = (((uv >> 1) & 0xFF) as i32) - 128;
+            cr_row[cc] = (((uv >> 17) & 0xFF) as i32) - 128;
+        }
+        for cc in 0..4 {
+            let sc = 4 + cc;
+            let w0 = u32::from_le_bytes(row0[sc]);
+            let w1 = u32::from_le_bytes(row1[sc]);
+            let lx = cc << 1;
+            yr[lx] = (((w0 >> 8) & 0xFF) as i32) - 128;
+            yr[lx + 1] = ((w0 >> 24) as i32) - 128;
+            yr[8 + lx] = (((w1 >> 8) & 0xFF) as i32) - 128;
+            yr[8 + lx + 1] = ((w1 >> 24) as i32) - 128;
+            let uv = (w0 & UV_MASK) + (w1 & UV_MASK) + 0x0001_0001;
+            cb_row[sc] = (((uv >> 1) & 0xFF) as i32) - 128;
+            cr_row[sc] = (((uv >> 17) & 0xFF) as i32) - 128;
         }
     }
 }
@@ -2522,22 +2622,28 @@ fn check_uyvy_dims(
     stride_bytes: usize,
     decimation: usize,
 ) -> Option<(usize, usize)> {
-    if !matches!(decimation, 1 | 2 | 4) || src_width == 0 || src_height == 0 {
+    let shift = match decimation {
+        1 => 0u32,
+        2 => 1,
+        4 => 2,
+        _ => return None,
+    };
+    if src_width == 0 || src_height == 0 {
         return None;
     }
-    let out_w = src_width / decimation;
-    let out_h = src_height / decimation;
+    let out_w = src_width >> shift;
+    let out_h = src_height >> shift;
     if out_w == 0 || out_h == 0 || out_w > 65535 || out_h > 65535 {
         return None;
     }
-    let min_row_bytes = src_width.div_ceil(2).checked_mul(4)?;
-    if stride_bytes < min_row_bytes {
+    let req_row_bytes = src_width.div_ceil(2).checked_mul(4)?;
+    if stride_bytes < req_row_bytes {
         return None;
     }
     let req_rows = out_h.checked_mul(decimation)?;
     let req_bytes = (req_rows - 1)
         .checked_mul(stride_bytes)
-        .and_then(|n| n.checked_add(min_row_bytes))?;
+        .and_then(|n| n.checked_add(req_row_bytes))?;
     if src_len < req_bytes {
         return None;
     }
@@ -4655,6 +4761,31 @@ fn check_r8_u32_2x_dims(
     Some((out_w, out_h))
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_r8_2x_mcu_edge(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    y_block: &mut [i32; 64],
+) {
+    for r in 0..8 {
+        let oy = if by + r < last_oy { by + r } else { last_oy };
+        let off = ((oy << 1) + 1) * src_stride_u32;
+        let base = r << 3;
+        for c in 0..8 {
+            let ox = if bx + c < last_ox { bx + c } else { last_ox };
+            let w = src_u32.get(off + (ox >> 1)).copied().unwrap_or(0);
+            let shift = 8 + ((ox & 1) << 4);
+            y_block[base + c] = (((w >> shift) & 0xFF) as i32) - 128;
+        }
+    }
+}
+
 /// Loads one 8×8 grayscale MCU from aligned-`u32` packed-`R8` (`[p0, p1, p2, p3]`) at exact `2:1`
 /// center-sampled coordinates `(ox * 2 + 1, oy * 2 + 1)`.
 #[allow(clippy::too_many_arguments)]
@@ -4669,40 +4800,30 @@ fn load_r8_2x_mcu(
     interior: bool,
     y_block: &mut [i32; 64],
 ) {
-    if interior {
-        let bx_w = bx >> 1;
-        let row_step = src_stride_u32 << 1;
-        let mut off = ((by << 1) + 1) * src_stride_u32 + bx_w;
-        for dst in y_block.as_chunks_mut::<8>().0 {
-            let Some(words) = src_u32.get(off..off + 4).and_then(|s| s.first_chunk::<4>()) else {
-                return;
-            };
-            off += row_step;
-            let w0 = words[0];
-            let w1 = words[1];
-            let w2 = words[2];
-            let w3 = words[3];
-            dst[0] = (((w0 >> 8) & 0xFF) as i32) - 128;
-            dst[1] = ((w0 >> 24) as i32) - 128;
-            dst[2] = (((w1 >> 8) & 0xFF) as i32) - 128;
-            dst[3] = ((w1 >> 24) as i32) - 128;
-            dst[4] = (((w2 >> 8) & 0xFF) as i32) - 128;
-            dst[5] = ((w2 >> 24) as i32) - 128;
-            dst[6] = (((w3 >> 8) & 0xFF) as i32) - 128;
-            dst[7] = ((w3 >> 24) as i32) - 128;
-        }
-    } else {
-        for r in 0..8 {
-            let oy = if by + r < last_oy { by + r } else { last_oy };
-            let off = ((oy << 1) + 1) * src_stride_u32;
-            let base = r << 3;
-            for c in 0..8 {
-                let ox = if bx + c < last_ox { bx + c } else { last_ox };
-                let w = src_u32.get(off + (ox >> 1)).copied().unwrap_or(0);
-                let shift = 8 + ((ox & 1) << 4);
-                y_block[base + c] = (((w >> shift) & 0xFF) as i32) - 128;
-            }
-        }
+    if !interior {
+        load_r8_2x_mcu_edge(src_u32, src_stride_u32, last_ox, last_oy, bx, by, y_block);
+        return;
+    }
+    let bx_w = bx >> 1;
+    let row_step = src_stride_u32 << 1;
+    let mut off = ((by << 1) + 1) * src_stride_u32 + bx_w;
+    for dst in y_block.as_chunks_mut::<8>().0 {
+        let Some(words) = src_u32.get(off..off + 4).and_then(|s| s.first_chunk::<4>()) else {
+            return;
+        };
+        off += row_step;
+        let w0 = words[0];
+        let w1 = words[1];
+        let w2 = words[2];
+        let w3 = words[3];
+        dst[0] = (((w0 >> 8) & 0xFF) as i32) - 128;
+        dst[1] = ((w0 >> 24) as i32) - 128;
+        dst[2] = (((w1 >> 8) & 0xFF) as i32) - 128;
+        dst[3] = ((w1 >> 24) as i32) - 128;
+        dst[4] = (((w2 >> 8) & 0xFF) as i32) - 128;
+        dst[5] = ((w2 >> 24) as i32) - 128;
+        dst[6] = (((w3 >> 8) & 0xFF) as i32) - 128;
+        dst[7] = ((w3 >> 24) as i32) - 128;
     }
 }
 
@@ -4810,6 +4931,30 @@ fn check_r8_u32_4x_dims(
     Some((out_w, out_h))
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_r8_4x_mcu_edge(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    y_block: &mut [i32; 64],
+) {
+    for r in 0..8 {
+        let oy = if by + r < last_oy { by + r } else { last_oy };
+        let off = ((oy << 2) + 2) * src_stride_u32;
+        let base = r << 3;
+        for c in 0..8 {
+            let ox = if bx + c < last_ox { bx + c } else { last_ox };
+            let w = src_u32.get(off + ox).copied().unwrap_or(0);
+            y_block[base + c] = (((w >> 16) & 0xFF) as i32) - 128;
+        }
+    }
+}
+
 /// Loads one 8×8 grayscale MCU from aligned-`u32` packed-`R8` (`[p0, p1, p2, p3]`) at exact `4:1`
 /// center-sampled coordinates `(ox * 4 + 2, oy * 4 + 2)`.
 #[allow(clippy::too_many_arguments)]
@@ -4824,34 +4969,25 @@ fn load_r8_4x_mcu(
     interior: bool,
     y_block: &mut [i32; 64],
 ) {
-    if interior {
-        let row_step = src_stride_u32 << 2;
-        let mut off = ((by << 2) + 2) * src_stride_u32 + bx;
-        for dst in y_block.as_chunks_mut::<8>().0 {
-            let Some(words) = src_u32.get(off..off + 8).and_then(|s| s.first_chunk::<8>()) else {
-                return;
-            };
-            off += row_step;
-            dst[0] = (((words[0] >> 16) & 0xFF) as i32) - 128;
-            dst[1] = (((words[1] >> 16) & 0xFF) as i32) - 128;
-            dst[2] = (((words[2] >> 16) & 0xFF) as i32) - 128;
-            dst[3] = (((words[3] >> 16) & 0xFF) as i32) - 128;
-            dst[4] = (((words[4] >> 16) & 0xFF) as i32) - 128;
-            dst[5] = (((words[5] >> 16) & 0xFF) as i32) - 128;
-            dst[6] = (((words[6] >> 16) & 0xFF) as i32) - 128;
-            dst[7] = (((words[7] >> 16) & 0xFF) as i32) - 128;
-        }
-    } else {
-        for r in 0..8 {
-            let oy = if by + r < last_oy { by + r } else { last_oy };
-            let off = ((oy << 2) + 2) * src_stride_u32;
-            let base = r << 3;
-            for c in 0..8 {
-                let ox = if bx + c < last_ox { bx + c } else { last_ox };
-                let w = src_u32.get(off + ox).copied().unwrap_or(0);
-                y_block[base + c] = (((w >> 16) & 0xFF) as i32) - 128;
-            }
-        }
+    if !interior {
+        load_r8_4x_mcu_edge(src_u32, src_stride_u32, last_ox, last_oy, bx, by, y_block);
+        return;
+    }
+    let row_step = src_stride_u32 << 2;
+    let mut off = ((by << 2) + 2) * src_stride_u32 + bx;
+    for dst in y_block.as_chunks_mut::<8>().0 {
+        let Some(words) = src_u32.get(off..off + 8).and_then(|s| s.first_chunk::<8>()) else {
+            return;
+        };
+        off += row_step;
+        dst[0] = (((words[0] >> 16) & 0xFF) as i32) - 128;
+        dst[1] = (((words[1] >> 16) & 0xFF) as i32) - 128;
+        dst[2] = (((words[2] >> 16) & 0xFF) as i32) - 128;
+        dst[3] = (((words[3] >> 16) & 0xFF) as i32) - 128;
+        dst[4] = (((words[4] >> 16) & 0xFF) as i32) - 128;
+        dst[5] = (((words[5] >> 16) & 0xFF) as i32) - 128;
+        dst[6] = (((words[6] >> 16) & 0xFF) as i32) - 128;
+        dst[7] = (((words[7] >> 16) & 0xFF) as i32) - 128;
     }
 }
 
@@ -4959,6 +5095,30 @@ fn check_r8_u32_8x_dims(
     Some((out_w, out_h))
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn load_r8_8x_mcu_edge(
+    src_u32: &[u32],
+    src_stride_u32: usize,
+    last_ox: usize,
+    last_oy: usize,
+    bx: usize,
+    by: usize,
+    y_block: &mut [i32; 64],
+) {
+    for r in 0..8 {
+        let oy = if by + r < last_oy { by + r } else { last_oy };
+        let off = ((oy << 3) + 4) * src_stride_u32;
+        let base = r << 3;
+        for c in 0..8 {
+            let ox = if bx + c < last_ox { bx + c } else { last_ox };
+            let w = src_u32.get(off + (ox << 1) + 1).copied().unwrap_or(0);
+            y_block[base + c] = ((w & 0xFF) as i32) - 128;
+        }
+    }
+}
+
 /// Loads one 8×8 grayscale MCU from aligned-`u32` packed-`R8` (`[p0, p1, p2, p3]`) at exact `8:1`
 /// center-sampled coordinates `(ox * 8 + 4, oy * 8 + 4)`.
 #[allow(clippy::too_many_arguments)]
@@ -4973,38 +5133,29 @@ fn load_r8_8x_mcu(
     interior: bool,
     y_block: &mut [i32; 64],
 ) {
-    if interior {
-        let bx_w = bx << 1;
-        let row_step = src_stride_u32 << 3;
-        let mut off = ((by << 3) + 4) * src_stride_u32 + bx_w;
-        for dst in y_block.as_chunks_mut::<8>().0 {
-            let Some(words) = src_u32
-                .get(off..off + 16)
-                .and_then(|s| s.first_chunk::<16>())
-            else {
-                return;
-            };
-            off += row_step;
-            dst[0] = ((words[1] & 0xFF) as i32) - 128;
-            dst[1] = ((words[3] & 0xFF) as i32) - 128;
-            dst[2] = ((words[5] & 0xFF) as i32) - 128;
-            dst[3] = ((words[7] & 0xFF) as i32) - 128;
-            dst[4] = ((words[9] & 0xFF) as i32) - 128;
-            dst[5] = ((words[11] & 0xFF) as i32) - 128;
-            dst[6] = ((words[13] & 0xFF) as i32) - 128;
-            dst[7] = ((words[15] & 0xFF) as i32) - 128;
-        }
-    } else {
-        for r in 0..8 {
-            let oy = if by + r < last_oy { by + r } else { last_oy };
-            let off = ((oy << 3) + 4) * src_stride_u32;
-            let base = r << 3;
-            for c in 0..8 {
-                let ox = if bx + c < last_ox { bx + c } else { last_ox };
-                let w = src_u32.get(off + (ox << 1) + 1).copied().unwrap_or(0);
-                y_block[base + c] = ((w & 0xFF) as i32) - 128;
-            }
-        }
+    if !interior {
+        load_r8_8x_mcu_edge(src_u32, src_stride_u32, last_ox, last_oy, bx, by, y_block);
+        return;
+    }
+    let bx_w = bx << 1;
+    let row_step = src_stride_u32 << 3;
+    let mut off = ((by << 3) + 4) * src_stride_u32 + bx_w;
+    for dst in y_block.as_chunks_mut::<8>().0 {
+        let Some(words) = src_u32
+            .get(off..off + 16)
+            .and_then(|s| s.first_chunk::<16>())
+        else {
+            return;
+        };
+        off += row_step;
+        dst[0] = ((words[1] & 0xFF) as i32) - 128;
+        dst[1] = ((words[3] & 0xFF) as i32) - 128;
+        dst[2] = ((words[5] & 0xFF) as i32) - 128;
+        dst[3] = ((words[7] & 0xFF) as i32) - 128;
+        dst[4] = ((words[9] & 0xFF) as i32) - 128;
+        dst[5] = ((words[11] & 0xFF) as i32) - 128;
+        dst[6] = ((words[13] & 0xFF) as i32) - 128;
+        dst[7] = ((words[15] & 0xFF) as i32) - 128;
     }
 }
 
