@@ -163,6 +163,10 @@ pub struct ExportStats {
     pub truncated: bool,
     /// What MCAP could not carry.
     pub losses: ExportLosses,
+    /// What the recorder dropped before the recording was written (its gap records, summed):
+    /// not in the source, so not in the export. MCAP has no gap record; the gaps show as
+    /// missing frame ids and times.
+    pub recorder_dropped: crate::Gap,
 }
 
 /// What an export could not carry into MCAP, counted in frames.
@@ -612,6 +616,8 @@ pub fn export_mcap<R: Read, W: Write>(
                 sample.extend_from_slice(s.data);
                 pending_sample = Some((s.channel, s.timestamp_ns));
             }
+            // Summed from the replay at the end.
+            Some(Item::Gap(_)) => {}
         }
         while ex.exported < replay.channels().len() {
             let channel = replay.channels()[ex.exported].clone();
@@ -637,6 +643,7 @@ pub fn export_mcap<R: Read, W: Write>(
     }
     stats.channels = ex.exported;
     stats.late_samples = replay.late_samples();
+    stats.recorder_dropped = replay.recorder_dropped();
     stats.truncated = replay.truncated();
     let out = ex.mcap.finish()?;
     Ok((stats, out))

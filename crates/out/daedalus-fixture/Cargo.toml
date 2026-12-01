@@ -1,0 +1,53 @@
+[package]
+autotests = false
+name = "styx-daedalus-fixture"
+description = "A Daedalus plugin of nodes that take Styx frames, built as a library a host loads from a file, for the tests that check a frame crosses a plugin boundary as it is. Feature `daedalus`, off by default: without it the library is empty."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lib]
+# The cdylib is the plugin the tests load; the rlib is what they link to name its nodes.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+daedalus = [
+    "styx-daedalus/daedalus",
+    "dep:daedalus",
+    "dep:daedalus-abi",
+    "dep:daedalus-cpu",
+    "dep:daedalus-cpu-author",
+    "dep:daedalus-cpu-plugin",
+    "dep:daedalus-registry",
+    "dep:daedalus-types",
+]
+
+[dependencies]
+styx-daedalus = { path = "../daedalus" }
+daedalus = { workspace = true, features = ["std"], optional = true }
+daedalus-abi = { workspace = true, optional = true }
+daedalus-cpu = { workspace = true, optional = true }
+daedalus-cpu-author = { workspace = true, optional = true }
+daedalus-cpu-plugin = { workspace = true, optional = true }
+daedalus-registry = { workspace = true, optional = true }
+daedalus-types = { workspace = true, optional = true }
+
+[dev-dependencies]
+lemnos-linux-sys = { workspace = true }
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame", features = ["linux"] }
+daedalus = { workspace = true, features = ["std"] }
+daedalus-backend = { workspace = true }
+daedalus-loader = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

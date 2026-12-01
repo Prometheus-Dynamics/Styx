@@ -148,6 +148,9 @@ For each run (all from the files above; nothing typed from memory):
 - `memory`: RSS and HWM at start and end, for the reader and the service;
 - `isp`: output, time min/median/p99/max, `pool.misses` (must be 0), `errors` (must be 0);
 - `service_camera.start` and `.end`: state, frames, skipped, last_id, publish, health (from `list`);
+- `service_camera.note`: with `--control`, why no camera was found for `--socket` (the fields
+  above are then null), with the sockets the service lists. The socket is found by its name or as
+  the same file under another spelling (a relative path, a symlink);
 - the `lemnos-ctl list` answer at the end; the `styx-measure status` answer at the end;
 - the sha256 of each binary used (`sha256sum`), the kernel release (`uname -r`), and
   `lsmod | grep lemnos`.

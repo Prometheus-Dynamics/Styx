@@ -206,3 +206,84 @@ fn a_frame_rate_lands_on_the_frame_length_delay() {
         ControlValue::Manual(30_000)
     );
 }
+
+/// Frames `0..=end` with the controls' frame starts skipped for `held_off` (the capture thread
+/// held off the CPU while the sensor goes on), making `updates` at `request_at`.
+fn run_held_off(
+    mode: &lemnos_contract_camera_sensor::Mode,
+    frame_posts: bool,
+    request_at: u64,
+    updates: &[styx_controls::Update],
+    held_off: std::ops::RangeInclusive<u64>,
+    end: u64,
+) -> (Sensor, styx_native_controls::NativeControls) {
+    let mut controls = styx_native_controls::NativeControls::new(mode, START).unwrap();
+    let mut sensor = Sensor::new(mode);
+    sensor.frame_posts = frame_posts;
+    controls.prepare(&mut sensor).unwrap();
+    for k in 0..=end {
+        sensor.frame = k;
+        if held_off.contains(&k) {
+            continue;
+        }
+        controls.frame_start(&mut sensor, k).unwrap();
+        if k == request_at {
+            controls.request(&mut sensor, updates).unwrap();
+        }
+    }
+    (sensor, controls)
+}
+
+/// Q14: a capture thread held off past a post frame. Posted in that frame, a value lands late (the
+/// write is made when the thread runs again); posted for its frame (`post_values_for`) as soon as
+/// it is asked for, the sensor writes it in time and it lands on its frame, for every delay and
+/// every hold-off that covers the post frame.
+#[test]
+fn a_value_posted_for_its_frame_lands_on_it_however_late_the_capture_thread_runs() {
+    let initial = code_for_us(8_000) as u32;
+    let stepped = code_for_us(12_000) as u32;
+    for delay in 1..4u8 {
+        for hold in 1..5u64 {
+            let mode = mode(delay, delay, 2);
+            let step = 20;
+            let post = step - u64::from(delay);
+            let held_off = post..=post + hold - 1;
+            let updates = [update(Control::Exposure, 12_000, step)];
+            let (sensor, controls) = run_held_off(&mode, true, 10, &updates, held_off.clone(), 30);
+            assert_eq!(
+                sensor.exposure_at(step - 1),
+                initial,
+                "delay {delay} hold {hold}"
+            );
+            assert_eq!(
+                sensor.exposure_at(step),
+                stepped,
+                "delay {delay} hold {hold}"
+            );
+            assert_eq!(
+                sensor.posts,
+                vec![(post, step)],
+                "delay {delay} hold {hold}"
+            );
+            for k in step..=30 {
+                assert!(
+                    shown_us(u64::from(stepped)).contains(&controls.metadata(k, 0).exposure_us),
+                    "delay {delay} hold {hold}: metadata on {k}"
+                );
+            }
+            // The same run on a sensor without frame-addressed posts lands once the thread is back.
+            let (sensor, _) = run_held_off(&mode, false, 10, &updates, held_off, 30);
+            let late = post + hold + u64::from(delay);
+            assert_eq!(
+                sensor.exposure_at(late - 1),
+                initial,
+                "delay {delay} hold {hold}"
+            );
+            assert_eq!(
+                sensor.exposure_at(late),
+                stepped,
+                "delay {delay} hold {hold}"
+            );
+        }
+    }
+}

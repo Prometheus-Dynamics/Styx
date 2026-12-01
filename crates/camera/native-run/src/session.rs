@@ -10,7 +10,7 @@ use lemnos_client::{Client, RemoteCaller};
 use lemnos_contract_camera_receiver::{CameraReceiver, MAX_STREAM_NAME, Packing};
 use lemnos_contract_camera_sensor::{CameraSensor, Mode};
 use lemnos_core::Bound;
-use styx_controls::{FrameMetadata, Update};
+use styx_controls::{FrameMetadata, Hop, Update};
 use styx_lemnos::{
     Carried, Event as FrameEvent, Geometry, LayoutRefusal, StreamEnd, open_frames_at,
 };
@@ -485,15 +485,20 @@ impl<'a, C: Clock> Session<'a, C> {
         Ok(landings)
     }
 
-    /// Sends the exposure if it differs from the last one sent.
+    /// Sends the exposure if it differs from the last one sent. Called every frame: the check
+    /// compares in place, and a report (with its clamp text) is made only when it changed.
     fn report_exposure(&mut self) {
         let Some(running) = self.running.as_ref() else {
             return;
         };
-        let report = running.controls.exposure_report();
-        if self.exposure_sent.as_ref() == Some(&report) {
+        if self
+            .exposure_sent
+            .as_ref()
+            .is_some_and(|sent| running.controls.exposure_report_is(sent))
+        {
             return;
         }
+        let report = running.controls.exposure_report();
         if let Some(sink) = &self.exposures {
             let _ = sink.send(report.clone());
         }
@@ -633,7 +638,15 @@ impl<'a, C: Clock> Session<'a, C> {
                         Ok(Event::Idle)
                     }
                     Ok(()) => {
-                        let metadata: FrameMetadata = running.controls.metadata(id, timestamp_ns);
+                        let mut metadata: FrameMetadata =
+                            running.controls.metadata(id, timestamp_ns);
+                        // The receiver's own time is the sensor's; a time stamped on arrival is not.
+                        if running.frames.time_from_producer() {
+                            metadata.hops.set(Hop::Sensor, timestamp_ns);
+                        }
+                        metadata
+                            .hops
+                            .set(Hop::Dequeued, styx_lemnos::monotonic_ns());
                         if let Some(meta) = lease.meta_mut() {
                             *meta = metadata;
                         }
@@ -700,7 +713,9 @@ impl<'a, C: Clock> Session<'a, C> {
             }
             Ok(FrameEvent::Ended(end)) => self.ended(end),
             // A capture stream runs no jobs; a job's end on it says nothing about the camera.
-            Ok(FrameEvent::JobEnded { .. }) | Err(styx_lemnos::Error::Held(_)) => Ok(Event::Idle),
+            // Starts are not turned on for the session's frames (`Frames::with_starts`).
+            Ok(FrameEvent::JobEnded { .. } | FrameEvent::Started(_))
+            | Err(styx_lemnos::Error::Held(_)) => Ok(Event::Idle),
             Err(e) => {
                 if let Some(refusal) = e.layout_refusal() {
                     self.status.layout = Some(refusal);
@@ -1011,7 +1026,12 @@ impl<'a, C: Clock> Session<'a, C> {
         let index = selection.mode;
         let mode = modes[usize::from(index)];
         let code = selection.format;
-        let initial = self.settings.ok_or(Fault::Config(Error::NoControls))?;
+        let mut initial = self.settings.ok_or(Fault::Config(Error::NoControls))?;
+        // No rate asked (0): the chosen mode's own, the rate its selection gives (its shortest
+        // frame). The controls refuse a rate of 0.
+        if initial.frame_rate_milli == 0 {
+            initial.frame_rate_milli = selection.achieved_fps_milli;
+        }
         let controls =
             NativeControls::new(&mode, initial).map_err(|e| Fault::Config(Error::Controls(e)))?;
 

@@ -11,12 +11,14 @@ use styx_sim::paced as sim;
 use styx_sim::pisp_be;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::backtrace::Backtrace;
 use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use lemnos_host::board::parse;
@@ -35,8 +37,38 @@ thread_local! {
     static IN_ALLOC: Cell<bool> = const { Cell::new(false) };
 }
 static ISP_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+// While set, each ISP-thread allocation is also recorded (TODO Q15): its size, the frame the test
+// was taking (FRAME_INDEX) and where it came from, printed when the check fails. Recording happens
+// under IN_ALLOC, so its own allocations are not counted; it is on only for the checked window.
+static RECORD: AtomicBool = AtomicBool::new(false);
+static FRAME_INDEX: AtomicU64 = AtomicU64::new(0);
+static RECORDED: Mutex<Vec<Recorded>> = Mutex::new(Vec::new());
 
-fn count() {
+struct Recorded {
+    what: &'static str,
+    size: usize,
+    frame: u64,
+    backtrace: Backtrace,
+}
+
+fn record(what: &'static str, size: usize) {
+    let _ = IN_ALLOC.try_with(|busy| {
+        busy.set(true);
+        let entry = Recorded {
+            what,
+            size,
+            frame: FRAME_INDEX.load(Ordering::Relaxed),
+            backtrace: Backtrace::force_capture(),
+        };
+        RECORDED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(entry);
+        busy.set(false);
+    });
+}
+
+fn count(what: &'static str, size: usize) {
     if IN_ALLOC.try_with(Cell::get).unwrap_or(true) {
         return;
     }
@@ -58,16 +90,21 @@ fn count() {
         .unwrap_or(false);
     if isp {
         ISP_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if RECORD.load(Ordering::Relaxed) {
+            record(what, size);
+        }
     }
 }
 
 struct Counting;
 
 // SAFETY: every call forwards to the system allocator with the same arguments; the only addition
-// is a count kept in const-initialised thread-locals and an atomic, which do not allocate.
+// is a count kept in const-initialised thread-locals and an atomic, which do not allocate, and,
+// while RECORD is set, a record made with IN_ALLOC set (its own allocations reach `alloc` again,
+// return at once from `count`, and go to the system allocator).
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
+        count("alloc", layout.size());
         // SAFETY: the caller upholds GlobalAlloc's contract for `layout`; forwarded unchanged.
         unsafe { System.alloc(layout) }
     }
@@ -78,7 +115,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count();
+        count("realloc", new_size);
         // SAFETY: `ptr` came from `alloc` above with this `layout`; forwarded unchanged.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -169,7 +206,7 @@ impl Rig {
             Deps {
                 clock: Arc::new(SystemClock::default()),
                 listers: Listers {
-                    native: Arc::new(styx_service::Daemon { socket: lemnos }),
+                    native: Arc::new(styx_service::Daemon::new(lemnos)),
                     libcamera: Arc::new(Nothing),
                     v4l2: Arc::new(Nothing),
                 },
@@ -318,8 +355,55 @@ fn shots_through(reader: &mut Reader, id: u64, more: usize) -> Vec<Shot> {
 #[test]
 fn the_3a_loop_on_the_simulated_camera() {
     manual_values_win_from_their_frame_and_auto_gives_them_back();
+    a_mode_switch_starts_the_loop_from_what_it_settled_on_and_ends_the_processed_socket();
     pisp_back_end_counts_statistics_in_its_input_pass_and_allocates_nothing();
     a_full_tuning_stays_on_the_back_end_and_names_what_it_leaves_out();
+    an_output_change_on_the_back_end_keeps_the_loop_where_it_settled();
+    a_mode_switch_on_the_back_end_opens_it_again_in_the_new_mode();
+}
+
+/// A run-time mode switch (`mode`) with the loop running: the answer says the loop starts the new
+/// mode from what it had settled on (`aaa=seeded`), and the processed socket ends as reconfigured
+/// beside the raw one, so its readers connect again for the new size.
+fn a_mode_switch_starts_the_loop_from_what_it_settled_on_and_ends_the_processed_socket() {
+    let rig = Rig::start("isp = \"soft\"\n");
+    rig.wait_for("AE raising the exposure or gain", |l| {
+        field(l, "exposure_requested").and_then(|v| v.parse::<u64>().ok()) > Some(1000)
+            || field(l, "gain_requested").and_then(|v| v.parse::<u64>().ok()) > Some(1000)
+    });
+    let mut isp = rig.isp_reader();
+    take(&mut isp);
+    let answer = ask(&rig.control, &format!("mode {CAMERA} 640x40"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    assert!(
+        answer[0].starts_with("switched mode=1 size=640x40 "),
+        "{answer:?}"
+    );
+    assert_eq!(field(&answer[0], "aaa"), Some("seeded"), "{answer:?}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let end = loop {
+        match isp.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the processed socket did not end"
+                );
+                let _ = isp.wait(Some(Duration::from_millis(5)));
+            }
+            Err(end) => break end,
+        }
+    };
+    assert_eq!(
+        end,
+        styx_socket::ReadError::Ended(styx_socket::StreamEnd::Reconfigured)
+    );
+    drop(isp);
+    let mut isp = rig.isp_reader();
+    take(&mut isp);
+    rig.wait_for("the loop running in the new mode", |l| {
+        field(l, "isp_3a") == Some("ae,awb") && field(l, "mode") == Some("1")
+    });
 }
 
 /// `isp = "auto"` with a full module tuning stays on the back end: the setting the back end has
@@ -507,11 +591,19 @@ fn pisp_back_end_counts_statistics_in_its_input_pass_and_allocates_nothing() {
             .expect("the pisp-be-input copy line")
     };
     let before = copy(&rig);
+    RECORDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    FRAME_INDEX.store(0, Ordering::Relaxed);
+    RECORD.store(true, Ordering::Relaxed);
     let before_alloc = ISP_ALLOCATIONS.load(Ordering::Relaxed);
-    for _ in 0..60 {
+    for i in 0..60 {
+        FRAME_INDEX.store(i, Ordering::Relaxed);
         let _ = take(&mut reader);
     }
     let after_alloc = ISP_ALLOCATIONS.load(Ordering::Relaxed);
+    RECORD.store(false, Ordering::Relaxed);
     let after = copy(&rig);
     let passes = after.copies - before.copies;
     // The paced camera's first mode: 320x40 RAW10 in, 16-bit out; nothing more for the statistics.
@@ -525,6 +617,23 @@ fn pisp_back_end_counts_statistics_in_its_input_pass_and_allocates_nothing() {
         "proof: back end with 3A: passes={passes} isp_thread_allocations={allocations} {}",
         field(&line, "wb_gains").unwrap_or("-")
     );
+    if allocations != 0 {
+        // What allocated, for TODO Q15: the frame is the index of the frame the test was waiting
+        // for when the ISP thread allocated (0-59 of the checked window).
+        let recorded = RECORDED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        eprintln!(
+            "the ISP thread's allocations in the checked window: {} recorded",
+            recorded.len()
+        );
+        for (n, r) in recorded.iter().enumerate() {
+            eprintln!(
+                "allocation {n}: {} of {} bytes while waiting for frame {}\n{}",
+                r.what, r.size, r.frame, r.backtrace
+            );
+        }
+    }
     assert_eq!(allocations, 0, "the ISP thread allocates nothing per frame");
 }
 
@@ -537,4 +646,101 @@ fn take(reader: &mut Reader) -> u64 {
         assert!(Instant::now() < deadline, "no frame within 5 s");
         let _ = reader.wait(Some(Duration::from_millis(5)));
     }
+}
+
+/// A run-time output change (`isp`) on the back end with the loop running: the answer says the
+/// loop is kept (`aaa=kept`), AE stays settled with the exposure it settled on, the back end stays
+/// in force, and the processed socket ends as reconfigured for its readers to connect again.
+fn an_output_change_on_the_back_end_keeps_the_loop_where_it_settled() {
+    pisp_be::refuse_next(0);
+    pisp_be::refuse_outputs(false);
+    let rig = Rig::start("isp = \"auto\"\n");
+    rig.wait_for("the loop on the back end", |l| {
+        field(l, "isp") == Some("pisp") && field(l, "isp_3a") == Some("ae,awb")
+    });
+    let mut reader = rig.isp_reader();
+    for _ in 0..120 {
+        let _ = take(&mut reader);
+    }
+    let before = rig.wait_for("AE settled", |l| field(l, "ae_state") == Some("settled"));
+    let answer = ask(&rig.control, &format!("isp {CAMERA} size=160x20"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    assert!(
+        answer[0].starts_with("isp-changed output0=NV12:160x20 output1=off "),
+        "{answer:?}"
+    );
+    assert_eq!(field(&answer[0], "aaa"), Some("kept"), "{answer:?}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let end = loop {
+        match reader.next_frame() {
+            Ok(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the processed socket did not end"
+                );
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(e) => break e,
+        }
+    };
+    assert!(end.is_reconfigured(), "{end}");
+    let mut reader = rig.isp_reader();
+    for _ in 0..10 {
+        let _ = take(&mut reader);
+    }
+    let after = rig.line();
+    assert_eq!(field(&after, "isp"), Some("pisp"), "{after}");
+    assert_eq!(field(&after, "isp_switches"), Some("0/0"), "{after}");
+    assert_eq!(field(&after, "ae_state"), Some("settled"), "{after}");
+    for key in ["exposure_requested", "gain_requested", "isp_3a"] {
+        assert_eq!(field(&after, key), field(&before, key), "{key}: {after}");
+    }
+    assert_eq!(field(&after, "isp_changes"), Some("1"), "{after}");
+}
+
+/// A run-time mode switch with `isp = "auto"`: the new attempt opens the back end again on the
+/// same lemnosd, and it makes the new mode's frames, with no fall to the soft ISP (TODO D10: the
+/// reopen used to lose the jobs' completions, and the camera ran on the soft ISP after a switch).
+fn a_mode_switch_on_the_back_end_opens_it_again_in_the_new_mode() {
+    pisp_be::refuse_next(0);
+    pisp_be::refuse_outputs(false);
+    let rig = Rig::start("isp = \"auto\"\n");
+    rig.wait_for("the loop on the back end", |l| {
+        field(l, "isp") == Some("pisp") && field(l, "isp_3a") == Some("ae,awb")
+    });
+    let mut reader = rig.isp_reader();
+    take(&mut reader);
+    let answer = ask(&rig.control, &format!("mode {CAMERA} 640x40"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    assert!(
+        answer[0].starts_with("switched mode=1 size=640x40 "),
+        "{answer:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let end = loop {
+        match reader.next_frame() {
+            Ok(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the processed socket did not end"
+                );
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(e) => break e,
+        }
+    };
+    assert!(end.is_reconfigured(), "{end}");
+    let mut reader = rig.isp_reader();
+    for _ in 0..30 {
+        take(&mut reader);
+    }
+    let line = rig.line();
+    assert_eq!(field(&line, "mode"), Some("1"), "{line}");
+    assert_eq!(field(&line, "isp"), Some("pisp"), "{line}");
+    assert_eq!(field(&line, "isp_fallback"), Some("-"), "{line}");
+    assert!(
+        field(&line, "isp_switches").is_some_and(|s| s.starts_with("0/")),
+        "never on the soft ISP after the switch: {line}"
+    );
+    assert_eq!(field(&line, "isp_refused"), Some("0"), "{line}");
 }

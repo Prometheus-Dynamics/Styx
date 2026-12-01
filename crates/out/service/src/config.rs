@@ -26,6 +26,12 @@
 //! # (the error is in the status). A `[camera.<id>]` `force` wins over this.
 //! # force = "native"
 //!
+//! # The backends whose cameras are listed on each scan. A backend not named is never asked: the
+//! # V4L2 lister opens every /dev/video* node, which on a Lemnos board belong to the daemon.
+//! # Absent: the `force` backend when `force` is set, else only "native" when `lemnos_socket` is
+//! # set, else all three. A `[camera.<id>]` `force` adds its backend in either case.
+//! # backends = ["native"]
+//!
 //! # Virtual V4L2 nodes (loopback, fed by another program) are used only when named here.
 //! # virtual_nodes = ["/dev/video9"]
 //!
@@ -51,7 +57,7 @@
 //! format = "pRAA"        # native: optional; the frame format the mode must have (pRAA is 10-bit
 //!                        # RGGB packed, RGGB is 8-bit). Asking for a format no mode has is an error.
 //! bit_depth = 10         # native: optional; the bit depth the mode must have
-//! fps_milli = 60000      # thousandths of a frame per second (native: required)
+//! fps_milli = 60000      # thousandths of a frame per second (native: absent is the mode's own rate)
 //! exposure_us = 10000    # native: the sensor's initial exposure (clamped to what the frame allows)
 //! gain_milli = 1000      # native: the sensor's initial analogue gain (1000 is 1.0x)
 //! # force = "native"
@@ -70,7 +76,8 @@
 //! isp = "auto"           # auto | pisp | soft | none
 //! isp_format = "NV12"    # output 0's format (default NV12)
 //! isp_size = "1280x800"  # output 0's size (default: the raw frame's)
-//! isp_second = "NV12:640x400"   # output 1, published too (default: none published)
+//! isp_second = "NV12:640x400"   # output 1, published too (default: none published); the outputs
+//!                               # of one ISP job share the entry id (the raw frame's): pair by it
 //! isp_refusals = 3       # auto: back-end refusals in a row that switch to the soft ISP
 //! isp_retry_start_ms = 250      # auto: the first wait before the back end is tried again
 //! isp_retry_cap_ms = 5000       # auto: the longest wait between tries (at most 10000)
@@ -114,6 +121,24 @@ impl Force {
             Force::Native => Backend::Native,
             Force::Libcamera => Backend::Libcamera,
             Force::V4l2 => Backend::V4l2,
+        }
+    }
+}
+
+/// Which backends' listers a scan runs ([`Config::listed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ListedBackends {
+    pub native: bool,
+    pub libcamera: bool,
+    pub v4l2: bool,
+}
+
+impl ListedBackends {
+    fn add(&mut self, backend: Force) {
+        match backend {
+            Force::Native => self.native = true,
+            Force::Libcamera => self.libcamera = true,
+            Force::V4l2 => self.v4l2 = true,
         }
     }
 }
@@ -203,6 +228,18 @@ pub struct CameraConfig {
     /// [`StatsSampling::DEFAULT_ROWS`]; fewer where the frame has too few rows for every zone).
     #[serde(default)]
     pub aaa_stats_rows: Option<u32>,
+    /// A recording (`.styxrec`) served as this camera instead of a device: its frames, paced to
+    /// their recorded spacing and stamped on the readers' `CLOCK_MONOTONIC` from when it opens,
+    /// with ids from 0. A folder is a folder of PNG images (the `replay-png` feature), one frame
+    /// each in file-name order at `fps_milli` (30 a second without it). Controls are refused. The end of the recording stops the camera (a manual
+    /// `start` plays it again), or with `replay_repeat` it plays again at once, its ids and times
+    /// carrying on. A file that cannot be read is a failure like any camera's: retried with the
+    /// backoff. Needs the `replay` feature; without it the config is refused.
+    #[serde(default)]
+    pub replay: Option<PathBuf>,
+    /// With `replay`: play the recording again at its end, without a gap (default false).
+    #[serde(default)]
+    pub replay_repeat: Option<bool>,
 }
 
 /// How often and how densely the 3A loop's statistics are counted (`aaa_stats_every`,
@@ -266,6 +303,54 @@ pub struct IspOutputSpec {
     pub size: Option<(u32, u32)>,
 }
 
+/// A camera's processed outputs: output 0, and output 1 when it is published. The config's
+/// (`isp_format`, `isp_size`, `isp_second`), or the ones set at run time (`isp` on the control
+/// socket).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IspOutputs {
+    pub output0: IspOutputSpec,
+    pub output1: Option<IspOutputSpec>,
+}
+
+impl std::fmt::Display for IspOutputSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.size {
+            Some((w, h)) => write!(f, "{}:{w}x{h}", self.code),
+            None => write!(f, "{}:raw", self.code),
+        }
+    }
+}
+
+impl std::fmt::Display for IspOutputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "output0={}", self.output0)?;
+        match self.output1 {
+            Some(o) => write!(f, " output1={o}"),
+            None => f.write_str(" output1=off"),
+        }
+    }
+}
+
+impl IspPlan {
+    /// The outputs this plan makes.
+    pub fn outputs(&self) -> IspOutputs {
+        IspOutputs {
+            output0: self.output0,
+            output1: self.output1,
+        }
+    }
+
+    /// This plan with `outputs` in place of its own.
+    #[must_use]
+    pub fn with_outputs(self, outputs: IspOutputs) -> Self {
+        Self {
+            output0: outputs.output0,
+            output1: outputs.output1,
+            ..self
+        }
+    }
+}
+
 /// A camera's processed stream, checked: the outputs and the switch policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IspPlan {
@@ -284,6 +369,23 @@ fn parse_size(text: &str) -> Option<(u32, u32)> {
 }
 
 impl CameraConfig {
+    /// Why this camera's `replay` keys cannot be used, if they cannot: `replay_repeat` without
+    /// `replay`, `replay` with `force` (a recording has no backend), or `replay` in a build
+    /// without the `replay` feature.
+    pub fn check_replay(&self) -> Result<(), String> {
+        match (&self.replay, self.replay_repeat) {
+            (None, Some(_)) => Err("replay_repeat needs replay".to_string()),
+            (None, None) => Ok(()),
+            (Some(_), _) if self.force.is_some() => {
+                Err("replay serves a recording, not a backend's camera: drop force".to_string())
+            }
+            (Some(_), _) if !cfg!(feature = "replay") => {
+                Err("replay needs a styx-service built with its `replay` feature".to_string())
+            }
+            (Some(_), _) => Ok(()),
+        }
+    }
+
     /// The processed stream this camera asks for, `None` for raw only, or why the keys cannot be
     /// used (by key name).
     pub fn isp_plan(&self) -> Result<Option<IspPlan>, String> {
@@ -388,6 +490,10 @@ pub struct Config {
     /// Forces every camera to one backend.
     #[serde(default)]
     pub force: Option<Force>,
+    /// The backends whose cameras are listed (see [`Config::listed`]). Absent: chosen from
+    /// `force` and `lemnos_socket`.
+    #[serde(default)]
+    pub backends: Option<Vec<Force>>,
     /// Virtual V4L2 nodes to use, by any of their names.
     #[serde(default)]
     pub virtual_nodes: Vec<String>,
@@ -442,6 +548,10 @@ pub enum ConfigError {
     Socket { key: &'static str, message: String },
     /// A camera's `isp` keys cannot be used.
     Isp { camera: String, message: String },
+    /// A camera's `replay` keys cannot be used.
+    Replay { camera: String, message: String },
+    /// `backends` names no backend.
+    NoBackends,
 }
 
 impl std::fmt::Display for ConfigError {
@@ -455,7 +565,15 @@ impl std::fmt::Display for ConfigError {
                 "camera {camera}: format {format:?} is not a four-character code"
             ),
             ConfigError::Socket { key, message } => write!(f, "config {key}: {message}"),
-            ConfigError::Isp { camera, message } => write!(f, "camera {camera}: {message}"),
+            ConfigError::NoBackends => {
+                write!(
+                    f,
+                    "config backends: names no backend, so no camera would be listed"
+                )
+            }
+            ConfigError::Isp { camera, message } | ConfigError::Replay { camera, message } => {
+                write!(f, "camera {camera}: {message}")
+            }
         }
     }
 }
@@ -480,6 +598,9 @@ impl Config {
     /// The group is looked up when the service starts (see `access`).
     pub fn check(&self) -> Result<(), ConfigError> {
         self.backoff().map_err(ConfigError::Backoff)?;
+        if self.backends.as_ref().is_some_and(Vec::is_empty) {
+            return Err(ConfigError::NoBackends);
+        }
         if let Some(mode) = &self.socket_mode {
             crate::access::parse_mode(mode).map_err(|message| ConfigError::Socket {
                 key: "socket_mode",
@@ -499,8 +620,42 @@ impl Config {
                 camera: camera.clone(),
                 message,
             })?;
+            settings
+                .check_replay()
+                .map_err(|message| ConfigError::Replay {
+                    camera: camera.clone(),
+                    message,
+                })?;
         }
         Ok(())
+    }
+
+    /// The backends whose listers run on a scan. `backends` when set; else the global `force`'s
+    /// backend when set, else only native when `lemnos_socket` is set, else all three. A
+    /// per-camera `force` adds its backend unless `backends` is set.
+    pub fn listed(&self) -> ListedBackends {
+        let mut listed = ListedBackends::default();
+        if let Some(backends) = &self.backends {
+            for &b in backends {
+                listed.add(b);
+            }
+            return listed;
+        }
+        match (self.force, &self.lemnos_socket) {
+            (Some(force), _) => listed.add(force),
+            (None, Some(_)) => listed.add(Force::Native),
+            (None, None) => {
+                for b in [Force::Native, Force::Libcamera, Force::V4l2] {
+                    listed.add(b);
+                }
+            }
+        }
+        for camera in self.camera.values() {
+            if let Some(force) = camera.force {
+                listed.add(force);
+            }
+        }
+        listed
     }
 
     /// The retry backoff the config names.
@@ -524,6 +679,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_listed_backends_follow_backends_then_force_then_the_lemnos_socket() {
+        let parse = |text: &str| Config::parse(&format!("socket_dir = \"/run/styx\"\n{text}"));
+        let listed = |text: &str| parse(text).expect("config").listed();
+        let all = ListedBackends {
+            native: true,
+            libcamera: true,
+            v4l2: true,
+        };
+        let native = ListedBackends {
+            native: true,
+            ..ListedBackends::default()
+        };
+        assert_eq!(listed(""), all);
+        assert_eq!(listed("lemnos_socket = \"/run/lemnos.sock\"\n"), native);
+        assert_eq!(listed("force = \"native\"\n"), native);
+        assert_eq!(
+            listed("lemnos_socket = \"/run/l.sock\"\nforce = \"v4l2\"\n"),
+            ListedBackends {
+                v4l2: true,
+                ..ListedBackends::default()
+            }
+        );
+        // A camera forced elsewhere adds its backend.
+        assert_eq!(
+            listed("lemnos_socket = \"/run/l.sock\"\n[camera.\"/dev/video2\"]\nforce = \"v4l2\"\n"),
+            ListedBackends {
+                native: true,
+                v4l2: true,
+                ..ListedBackends::default()
+            }
+        );
+        // `backends` is exactly what is listed.
+        assert_eq!(
+            listed(
+                "lemnos_socket = \"/run/l.sock\"\nbackends = [\"libcamera\"]\n[camera.x]\nforce = \"v4l2\"\n"
+            ),
+            ListedBackends {
+                libcamera: true,
+                ..ListedBackends::default()
+            }
+        );
+        assert!(matches!(
+            parse("backends = []\n"),
+            Err(ConfigError::NoBackends)
+        ));
+    }
+
+    #[test]
     fn a_minimal_config_takes_the_defaults() {
         let config = Config::parse("socket_dir = \"/tmp/x\"\n").expect("parses");
         assert_eq!(config.scan_ms, 2_000);
@@ -545,6 +748,33 @@ mod tests {
         assert!(matches!(
             Config::parse("socket_dir = \"/x\"\n[camera.\"a\"]\nformat = \"TOOLONG\"\n"),
             Err(ConfigError::Format { .. })
+        ));
+    }
+
+    #[test]
+    fn replay_keys_are_checked() {
+        let replay = Config::parse("socket_dir = \"/x\"\n[camera.r]\nreplay = \"/x/r.styxrec\"\n");
+        if cfg!(feature = "replay") {
+            let config = replay.expect("parses with the feature");
+            assert_eq!(
+                config.camera["r"].replay.as_deref(),
+                Some(Path::new("/x/r.styxrec"))
+            );
+        } else {
+            assert!(
+                matches!(&replay, Err(ConfigError::Replay { message, .. }) if message.contains("feature")),
+                "{replay:?}"
+            );
+        }
+        assert!(matches!(
+            Config::parse("socket_dir = \"/x\"\n[camera.r]\nreplay_repeat = true\n"),
+            Err(ConfigError::Replay { .. })
+        ));
+        assert!(matches!(
+            Config::parse(
+                "socket_dir = \"/x\"\n[camera.r]\nreplay = \"/x/r.styxrec\"\nforce = \"v4l2\"\n"
+            ),
+            Err(ConfigError::Replay { .. })
         ));
     }
 

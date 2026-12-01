@@ -74,8 +74,8 @@ pub use reader::{Frame, Next, ReadError, Reader, ReaderStats, Start, Torn};
 pub use shm_ring_holds::Limits;
 pub use state::{Carried, ISP_REASON_BYTES, IspActive, IspState, ProducerState};
 pub use wire::USER_MAX;
-/// Why a stream ended. The same four meanings as the hardware layer's stream ends (I2h), so a
-/// reader learns one thing whichever ring it reads.
+/// Why a stream ended. The first three are the hardware layer's stream ends (I2h), so a reader
+/// learns one thing whichever ring it reads; [`StreamEnd::Reconfigured`] is the service's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamEnd {
     /// The producer ended the stream on purpose: a clean stop, the camera removed, the service
@@ -87,6 +87,11 @@ pub enum StreamEnd {
     /// The device failed for good and will not continue on this attachment. Only a producer
     /// whose camera was turned off for good writes it; a transient failure is a stall, not an end.
     DeviceFailed,
+    /// The camera goes on in another shape: a mode switch, or a processed output changed at run
+    /// time. The next producer on the same socket path has the new format; a reader connects
+    /// again at once. A reader built before this end reads it as [`StreamEnd::Unknown`], which is
+    /// never treated as running: it connects again too.
+    Reconfigured,
     /// Any other end code. The value is kept; the stream is never treated as running.
     Unknown(u32),
 }
@@ -98,8 +103,15 @@ impl StreamEnd {
             Self::Closed => ENDED_CLOSED,
             Self::ConsumerFault => ENDED_CONSUMER_FAULT,
             Self::DeviceFailed => ENDED_DEVICE_FAILED,
+            Self::Reconfigured => ENDED_RECONFIGURED,
             Self::Unknown(code) => code,
         }
+    }
+
+    /// Whether the camera goes on in another shape (a mode switch, an output change): connect
+    /// again on the same socket path for the new format. Every other end is a stop.
+    pub const fn is_reconfigured(self) -> bool {
+        matches!(self, Self::Reconfigured)
     }
 
     /// The end a ring's end code names; `None` for 0, which means the ring still runs.
@@ -109,6 +121,7 @@ impl StreamEnd {
             ENDED_CLOSED => Some(Self::Closed),
             ENDED_CONSUMER_FAULT => Some(Self::ConsumerFault),
             ENDED_DEVICE_FAILED => Some(Self::DeviceFailed),
+            ENDED_RECONFIGURED => Some(Self::Reconfigured),
             other => Some(Self::Unknown(other)),
         }
     }
@@ -122,6 +135,8 @@ pub const ENDED_CLOSED: u32 = 1;
 pub const ENDED_CONSUMER_FAULT: u32 = 2;
 /// The end code of [`StreamEnd::DeviceFailed`].
 pub const ENDED_DEVICE_FAILED: u32 = 3;
+/// The end code of [`StreamEnd::Reconfigured`].
+pub const ENDED_RECONFIGURED: u32 = 4;
 /// The clock stall times are stated in: `CLOCK_MONOTONIC`, in nanoseconds (the same clock as
 /// [`ProducerState::Retrying`]'s `since_ns`).
 pub fn clock_ns() -> u64 {

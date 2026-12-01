@@ -19,12 +19,12 @@ use std::time::{Duration, Instant};
 pub use lemnos_client::{
     Client, DeviceEntry, FrameStream, HeldFrame, JobReason, StreamPlatform, follow,
 };
-use lemnos_client::{Next, ProducerState};
+use lemnos_client::{FrameStart, Next, ProducerState, StartState, Waited};
 use lemnos_linux_stream::LinuxStreams;
 use styx_format::{FourCc, MediaFormat};
 use styx_frame::{
     AcquireError, BufferMemory, BufferSize, FdMemory, FrameEntry, FrameLease, FramePool, Layouts,
-    PlaneLayout, PoolError, PoolStats,
+    PlaneLayout, PoolError, PoolStats, SliceTiming,
 };
 
 /// ISP600 layouts through the vendor vin driver (feature `isp600`).
@@ -329,6 +329,12 @@ impl From<lemnos_client::Carried> for Carried {
 pub enum Event<M = ()> {
     /// A frame, as a lease over its buffer.
     Frame(FrameLease<M>),
+    /// A frame at its start, still being written ([`Frames::with_starts`]): a share of the lease
+    /// the frame later comes as ([`Event::Frame`], the same buffer and id). Its
+    /// [`FrameLease::progress`] says which rows are final, and ends complete when the frame is
+    /// read here, or failed when the producer abandons it, a later frame comes, the camera stalls
+    /// or the stream ends. Only with starts on.
+    Started(FrameLease<M>),
     /// The time passed with the stream running and no frame.
     TimedOut,
     /// The camera failed and is being retried since `since_ns` (CLOCK_MONOTONIC nanoseconds; 0
@@ -785,7 +791,9 @@ fn open_frames_with<M: Default + Send + Sync>(
         at_limit: 0,
         oversize_drops: 0,
         by_job: false,
+        last_from_producer: false,
         hold,
+        starts: None,
     })
 }
 
@@ -862,7 +870,9 @@ fn frame_time(frame: &HeldFrame) -> u64 {
     }
 }
 
-fn monotonic_ns() -> u64 {
+/// `CLOCK_MONOTONIC` now, in nanoseconds: the clock every frame time and hop stamp is on
+/// (`styx_controls::FrameHops`).
+pub fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -900,6 +910,63 @@ pub struct Frames<M = ()> {
     hold: Option<u32>,
     /// Number each frame by the job that made it, not by its place in the stream.
     by_job: bool,
+    /// Whether the last frame's time was the producer's own (`false`: stamped on arrival).
+    last_from_producer: bool,
+    /// The leases made at frames' starts, once [`Frames::with_starts`] turned them on.
+    starts: Option<Starts<M>>,
+}
+
+/// The frames a reader got at their starts and has not yet seen end: one per buffer at most.
+struct Starts<M> {
+    /// Per buffer: the frame begun in it, and the reader's own share of its lease, which ends the
+    /// progress and is handed out as the frame.
+    open: Vec<Option<Open<M>>>,
+    /// Time per row; 0 until known.
+    line_ns: u64,
+    /// `line_ns` was set by the caller and is not learnt.
+    fixed: bool,
+    /// The frame's height.
+    rows: u32,
+    /// Starts passed over: their buffer was still held by an earlier frame's lease.
+    passed: u64,
+}
+
+/// A frame begun and not yet ended.
+struct Open<M> {
+    sequence: u64,
+    lease: FrameLease<M>,
+    /// Handed out as [`Event::Started`] already.
+    told: bool,
+}
+
+impl<M> Starts<M> {
+    /// Every open start fails: the camera stalled or the stream ended.
+    fn fail_all(&mut self) {
+        for slot in &mut self.open {
+            if let Some(open) = slot.take() {
+                open.lease.fail_progress();
+            }
+        }
+    }
+
+    /// The backstop: frames come in rising sequence, so a start older than a frame that came will
+    /// never be published.
+    fn fail_before(&mut self, sequence: u64) {
+        for slot in &mut self.open {
+            if slot.as_ref().is_some_and(|open| open.sequence < sequence)
+                && let Some(open) = slot.take()
+            {
+                open.lease.fail_progress();
+            }
+        }
+    }
+}
+
+impl<M> Drop for Starts<M> {
+    /// No wait outlives the reader: what it started and did not see end fails.
+    fn drop(&mut self) {
+        self.fail_all();
+    }
 }
 
 impl<M> fmt::Debug for Frames<M> {
@@ -921,6 +988,163 @@ impl<M> Frames<M> {
     pub fn numbered_by_job(mut self) -> Self {
         self.by_job = true;
         self
+    }
+
+    /// Hands out each frame at its start as well, while it is still being written
+    /// ([`Event::Started`]), when the stream says when frames begin (a receiver that knows its
+    /// buffer at the start: Lemnos's frame-starts part). Nothing changes on a stream that does not,
+    /// or on a compressed one ([`Frames::starts_on`] says which). Allocates nothing per frame.
+    ///
+    /// The rows of a started frame are worked out from time (`styx_frame::SliceTiming`): its start
+    /// and the line time, which is learnt from the frames that end (start to arrival here over the
+    /// height, so it errs late) or set with [`Frames::set_line_time_ns`].
+    #[must_use]
+    pub fn with_starts(mut self) -> Self {
+        if self.layouts.is_some() && self.taken.stream().starts_offered() {
+            self.starts = Some(Starts {
+                open: (0..self.pending.len()).map(|_| None).collect(),
+                line_ns: 0,
+                fixed: false,
+                rows: self.format.resolution.height.get(),
+                passed: 0,
+            });
+        }
+        self
+    }
+
+    /// Whether frames are handed out at their starts ([`Frames::with_starts`] on a stream that
+    /// says when they begin).
+    pub fn starts_on(&self) -> bool {
+        self.starts.is_some()
+    }
+
+    /// The sensor's time per row, for the frames started from now on, in place of the learnt one.
+    pub fn set_line_time_ns(&mut self, line_ns: u64) {
+        if let Some(starts) = &mut self.starts {
+            starts.line_ns = line_ns;
+            starts.fixed = true;
+        }
+    }
+
+    /// The time per row the next started frame gets; 0 when none is known yet.
+    pub fn line_time_ns(&self) -> u64 {
+        self.starts.as_ref().map_or(0, |starts| starts.line_ns)
+    }
+
+    /// Starts not handed out because their buffer was still held by an earlier frame's lease.
+    /// The frame itself is then dropped as [`Frames::held_drops`] counts, unless the lease drops
+    /// before it comes.
+    pub fn starts_passed(&self) -> u64 {
+        self.starts.as_ref().map_or(0, |starts| starts.passed)
+    }
+
+    /// Takes every frame start waiting on the stream ([`Frames::absorb_start`] each). No wait.
+    fn absorb_starts(&mut self) {
+        if self.starts.is_none() {
+            return;
+        }
+        while let Some(start) = self.taken.stream_mut().next_start() {
+            self.absorb_start(start);
+        }
+    }
+
+    /// One frame start: a lease with progress for a start (kept, not yet told), and the failure
+    /// of its lease for an abandoned one.
+    fn absorb_start(&mut self, start: FrameStart) {
+        let (Some(starts), Some(layouts)) = (self.starts.as_mut(), self.layouts) else {
+            return;
+        };
+        let index = start.buffer as usize;
+        let Some(slot) = starts.open.get_mut(index) else {
+            return;
+        };
+        match start.state {
+            StartState::Abandoned => {
+                if slot
+                    .as_ref()
+                    .is_some_and(|open| open.sequence == start.sequence)
+                    && let Some(open) = slot.take()
+                {
+                    open.lease.fail_progress();
+                }
+            }
+            StartState::Started => {
+                // A new frame in a buffer whose last start never ended: that one won't.
+                if let Some(old) = slot.take() {
+                    old.lease.fail_progress();
+                }
+                let entry = FrameEntry::new(start.sequence, start.start_ns, self.format, layouts);
+                let timing = SliceTiming {
+                    start_ns: start.start_ns,
+                    line_ns: starts.line_ns,
+                    rows: starts.rows,
+                    clock: monotonic_ns,
+                };
+                match self.pool.acquire_started(index, entry, timing) {
+                    Ok(lease) => {
+                        *slot = Some(Open {
+                            sequence: start.sequence,
+                            lease,
+                            told: false,
+                        });
+                    }
+                    Err(_) => starts.passed += 1,
+                }
+            }
+        }
+    }
+
+    /// The oldest frame begun and not yet handed out at its start: a share of its lease.
+    fn take_start(&mut self) -> Option<FrameLease<M>> {
+        self.absorb_starts();
+        self.tell_start()
+    }
+
+    /// The oldest frame begun and not yet told, marked told: a share of its lease.
+    fn tell_start(&mut self) -> Option<FrameLease<M>> {
+        let starts = self.starts.as_mut()?;
+        let open = starts
+            .open
+            .iter_mut()
+            .flatten()
+            .filter(|open| !open.told)
+            .min_by_key(|open| open.sequence)?;
+        open.told = true;
+        Some(open.lease.share())
+    }
+
+    /// The frame `frame` ends a start: its lease, now complete (or failed, for a frame the
+    /// producer flagged), and every older start fails. `None` when no start of it is open.
+    fn end_start(&mut self, frame: &HeldFrame) -> Option<FrameLease<M>> {
+        // A start read with its frame (the reader slept through it) is ended here, never told.
+        self.absorb_starts();
+        let starts = self.starts.as_mut()?;
+        starts.fail_before(frame.sequence());
+        let slot = starts.open.get_mut(frame.buffer() as usize)?;
+        if !slot
+            .as_ref()
+            .is_some_and(|open| open.sequence == frame.sequence())
+        {
+            return None;
+        }
+        let lease = slot.take()?.lease;
+        if frame.failure().is_some() {
+            lease.fail_progress();
+        } else {
+            if !starts.fixed && starts.rows > 0 {
+                let took = monotonic_ns().saturating_sub(lease.timestamp_ns());
+                starts.line_ns = took / u64::from(starts.rows);
+            }
+            lease.complete_progress();
+        }
+        Some(lease)
+    }
+
+    /// Whether the last frame handed out carries its producer's own time (the receiver's stamp),
+    /// and not its arrival here (Lemnos's 0: the producer had none). Only then is the lease's
+    /// time the sensor's (`styx_controls::Hop::Sensor`).
+    pub fn time_from_producer(&self) -> bool {
+        self.last_from_producer
     }
 
     /// Buffers in the stream.
@@ -1002,14 +1226,34 @@ impl<M> Frames<M> {
     /// reads; an end is an event, not an error.
     pub fn next_event(&mut self, timeout: Duration) -> Result<Event<M>, Error> {
         self.sweep()?;
-        let next = self
-            .taken
-            .stream_mut()
-            .next_or_end(timeout)
-            .map_err(Error::from_client)?;
-        match next {
+        if let Some(lease) = self.take_start() {
+            return Ok(Event::Started(lease));
+        }
+        let deadline = Instant::now() + timeout;
+        let next = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let stream = self.taken.stream_mut();
+            if self.starts.is_none() {
+                break stream.next_or_end(left).map_err(Error::from_client)?;
+            }
+            // One wait for a frame or a start: a reader blocked here is woken at a frame's start.
+            match stream.next_or_start(left).map_err(Error::from_client)? {
+                Waited::Next(next) => break next,
+                Waited::Started(start) => {
+                    self.absorb_start(start);
+                    if let Some(lease) = self.tell_start() {
+                        return Ok(Event::Started(lease));
+                    }
+                    // Abandoned, or its buffer still held: wait on for what remains.
+                    if left.is_zero() {
+                        break Next::TimedOut;
+                    }
+                }
+            }
+        };
+        let event = match next {
             Next::Frame(frame) => self.lease_for(frame).map(Event::Frame),
-            Next::TimedOut => Ok(Event::TimedOut),
+            Next::TimedOut => Ok(self.take_start().map_or(Event::TimedOut, Event::Started)),
             Next::Stalled(state) => Ok(Event::Stalled {
                 since_ns: match state {
                     ProducerState::Retrying { since_ns } => since_ns,
@@ -1025,7 +1269,13 @@ impl<M> Frames<M> {
                 Ok(Event::TimedOut)
             }
             Next::Ended(end) => Ok(Event::Ended(end.into())),
+        };
+        if matches!(event, Ok(Event::Stalled { .. } | Event::Ended(_)))
+            && let Some(starts) = &mut self.starts
+        {
+            starts.fail_all();
         }
+        event
     }
 
     /// Waits up to `timeout` for a frame and returns it as a lease over its buffer. A stall and its
@@ -1043,7 +1293,10 @@ impl<M> Frames<M> {
             match self.next_event(left)? {
                 Event::Frame(lease) => return Ok(Some(lease)),
                 Event::TimedOut => return Ok(None),
-                Event::Stalled { .. } | Event::Resumed(_) | Event::JobEnded { .. } => {}
+                Event::Started(_)
+                | Event::Stalled { .. }
+                | Event::Resumed(_)
+                | Event::JobEnded { .. } => {}
                 Event::Ended(end) => return Err(Error::StreamEnded(end)),
             }
         }
@@ -1078,6 +1331,11 @@ impl<M> Frames<M> {
 
     fn lease_for(&mut self, frame: HeldFrame) -> Result<FrameLease<M>, Error> {
         let index = frame.buffer() as usize;
+        if let Some(lease) = self.end_start(&frame) {
+            self.last_from_producer = frame.timestamp_ns() != 0;
+            self.pending[index] = Some(frame);
+            return Ok(lease);
+        }
         let layouts = match self.layouts {
             Some(layouts) => layouts,
             None => {
@@ -1105,6 +1363,7 @@ impl<M> Frames<M> {
         } else {
             frame.sequence()
         };
+        self.last_from_producer = frame.timestamp_ns() != 0;
         let entry = FrameEntry::new(id, frame_time(&frame), self.format, layouts);
         match self.pool.acquire_at(index, entry) {
             Ok(lease) => {

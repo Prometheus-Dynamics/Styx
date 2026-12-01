@@ -20,7 +20,7 @@ slow-timeout = { period = "60s" }
 [[profile.default.overrides]]
 # Each crate's integration tests are one binary (tests/all.rs), one module per file: the files
 # that open the vivid node are named by their module.
-filter = '(package(styx-v4l2) & binary(all) & test(/^(vivid|listing|capture)::/)) | (package(styx-watch) & binary(all) & test(/^vivid::/))'
+filter = '(package(styx-v4l2) & binary(all) & test(/^(vivid|listing|capture)::/)) | (package(styx-watch) & binary(all) & test(/^vivid::/)) | (package(styx-service) & binary(v4l2_modes))'
 test-group = 'vivid'
 
 [[profile.default.overrides]]

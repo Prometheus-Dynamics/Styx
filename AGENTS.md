@@ -23,8 +23,13 @@ The work is a pre-planned list of PRs into `next`.
   what the brief lists, and rework it to fit. Never check out another agent's checkout.
 - Read Lemnos, Daedalus and Orion `next` the same way, at the commits locked in the root
   `Cargo.toml`. Lemnos `docs/design.md` (Cameras, The frame stream) and its `contracts/camera-*`
-  set the native path's order and types. Daedalus `docs/foreign-values.md` says how Styx's frame
-  becomes a graph value. Orion `docs/design.md` (topics, buffers) says how a ring becomes a topic.
+  set the native path's order and types. Daedalus `docs/foreign-values.md` says how a value another
+  library owns becomes a graph value: in one build an `Owner::Typed` `Arc`, and otherwise a
+  `ForeignHandle` (`foreign_interface!`, `provide_foreign!`, `ForeignHandle::view`). Daedalus
+  `docs/plugins.md` says what crosses a plugin boundary: plain data of 16 bytes or less in place,
+  bytes by handle, anything else as its wire form. Daedalus `next` has no Rust-ABI plugin path and
+  no plugin fingerprints (`docs/migration-from-dev.md`), so never design against either. Orion
+  `docs/design.md` (topics, buffers) says how a ring becomes a topic.
 - Stay inside the paths your PR creates. Don't edit the root `Cargo.toml`, `TODO.md`, or a changelog.
   `Cargo.lock` is committed and the gate builds with `--locked`: a PR that changes a manifest
   commits the lock change `cargo update --workspace` makes.
@@ -72,6 +77,50 @@ The work is a pre-planned list of PRs into `next`.
   hands off through a written state file next to the brief.
 - Board runs go one runner per board, side by side with software work.
 
+## Where the lines stand
+
+Checked against the code and the dependency docs on 2026-11-29. Read the code before relying on
+any line here; fix this section when it goes stale.
+
+- Frame metadata is wire v3 (`crates/core/controls/src/meta.rs`, `WIRE_VERSION = 3`; the C header
+  `STYX_METADATA_BYTES` is 410). Each frame carries hop stamps (`FrameHops`, `Hop::Sensor`,
+  `Dequeued`, `IspDone`, `Queued`), `CLOCK_MONOTONIC` ns, 0 when absent. v1 and v2 blobs still
+  read.
+- An ISP's outputs: `isp0` and `isp1` frames of one ISP job carry the same entry id (the raw
+  frame's), so a consumer pairs them by id (`tests/isp.rs`, case 10). Output 1
+  on the PiSP back end is a hardware 2x2 box; a CPU-made frame says so in its MadeBy byte (Soft).
+- Pins: Lemnos `cef3018e`, Orion `fd888f59` (whose shm crates are at that same Lemnos: Styx and
+  Orion must pin one Lemnos rev, or the shm crates are two different crates).
+- `vendor/`: third-party crates carried with a patch through `[patch.crates-io]`, outside the
+  workspace (`exclude`). Each has a `README-STYX.md` (what, why, when to drop) and `upstream/`. Now:
+  rustix 1.1.6 + `sync_file_range` (bytecodealliance/rustix#1718).
+- Sliced delivery: `Frames::with_starts` hands a frame out at its start (`Event::Started`), on
+  Lemnos's frame-starts part (part 7, feature bit `1 << 9`, field 1 of the frame ring) and its
+  `FrameStream::next_or_start` wait. The lease's `FrameLease::progress` gives the rows final so
+  far (from the start time and the line time) and ends complete when the frame comes, failed when
+  it is abandoned; `wait` / `wait_complete` sleep without polling. On the board this needs the
+  Lemnos kernel module from `796dcfb2` or later; untested on board.
+- `ErasedLease` (`FrameLease::erase`, `downcast`): a share of a frame with its metadata type
+  erased, for one build only: linked hosts and in-binary fixed-type ports. Plugins use a
+  foreign-value handle or the C API. Not on no-CAS targets.
+- `StyxFrame` (styx-daedalus) is a Daedalus foreign handle, interface `styx:frame` v2
+  (`FrameInterface`: `entry`, `buffer`, `bytes`, `meta` over `repr(C)` records pinned in
+  `tests/foreign.rs`; a record change bumps `FRAME_VERSION`). It owns an `ErasedLease` and, for a
+  ring frame, the ring's hold; `lease()` is `Some` in the build that made it, `None` across a
+  plugin. No allocation per frame in steady state: the handle's owner is a recycled `Owner`
+  (`foreign.rs`, never freed), its record Daedalus's pooled one; `try_reclaim::<M>()` gives a
+  sole-held frame's lease back writable, renewed. `generation()` (`FrameLease::generation`, per
+  buffer, new on every acquire and `renew`; `FrameEntryC::generation`) tells frames of one buffer
+  apart. Daedalus pin `308bc541`. In graphs it is
+  `Owner::Foreign` (`ForeignTyped`): its handle is a set (`daedalus:interfaces`) of `styx:frame`,
+  `daedalus:dmabuf` (fd `NO_DMABUF` for a frame in no dma-buf) and `daedalus:bytes`. Hosts feed it
+  with `feed_foreign(port, frame.into_handle())`; plans list it with `dmabuf_memory()`,
+  `with_frames(gpu)` and, for a loaded plugin's backend, `with_plugin_frames(backend)`. No
+  `DmaBufBacked`. A loaded plugin (cdylib, its own copy of styx-daedalus) reads a host's frame in
+  place and hands back the same frame: `crates/out/daedalus-fixture` is that plugin and its tests.
+  A frame port given a handle that is not `styx:frame` v2 faults at the node that reads it, with
+  "not a frame: `<key>` v<n> given for `styx:frame` v2"; the host goes on.
+
 ## Rules
 
 - Native first, coverage second. A camera with a native chain runs native; otherwise libcamera;
@@ -107,5 +156,7 @@ The work is a pre-planned list of PRs into `next`.
 ## Board runs
 
 Briefs marked `Runs: board` need real hardware and run in a local session on the user's machine
-after the PR merges. On the Raze, take `/run/lock/raze-gpu.lock` and stop `helios-engine` during
-the run, then start it again.
+after the PR merges. Board runs happen only when the coordinator says so. On the Raze, take
+`/run/lock/raze-gpu.lock` and `/run/lock/board-gpu.lock` (with `flock`) for the run. Never stop or
+restart `lemnosd`, never reboot the board, and write nothing on it outside `/run`. No PiSP back-end
+tests beside a live HeliOS: its jobs share the hardware.

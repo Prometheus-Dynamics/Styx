@@ -503,6 +503,8 @@ impl SimCamera {
             FrameEvent::Ended(end) => return Ok(SimEvent::Ended(end)),
             // The sim's sensor posts no jobs on its frame stream.
             FrameEvent::JobEnded { .. } => return Ok(SimEvent::Idle),
+            // Starts are not turned on here (`Frames::with_starts`).
+            FrameEvent::Started(_) => return Ok(SimEvent::Idle),
         };
         let id = lease.id();
         let in_force = self.silicon.in_force(id).ok_or(Error::NoRecord(id))?;
@@ -530,6 +532,7 @@ impl SimCamera {
             lux: None,
             colour_temperature_k: None,
             achieved_fps_milli: 0,
+            hops: styx_controls::FrameHops::default(),
         };
         Ok(SimEvent::Frame(SimFrame { lease, meta }))
     }

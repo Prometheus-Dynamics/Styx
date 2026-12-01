@@ -66,9 +66,13 @@ fn info(path: &str) -> Result<(), RecordError> {
     }
     out!("payload   {} bytes", h.payload);
     let mut per_channel: Vec<u64> = Vec::new();
-    let (mut frames, mut first, mut last) = (0u64, u64::MAX, 0u64);
+    let (mut frames, mut first, mut last, mut gaps) = (0u64, u64::MAX, 0u64, 0u64);
     while let Some(item) = replay.next_item()? {
         let ts = match item {
+            Item::Gap(_) => {
+                gaps += 1;
+                continue;
+            }
             Item::Frame(f) => {
                 frames += 1;
                 f.timestamp_ns()
@@ -81,11 +85,19 @@ fn info(path: &str) -> Result<(), RecordError> {
                 per_channel[n] += 1;
                 s.timestamp_ns
             }
+            _ => continue,
         };
         first = first.min(ts);
         last = last.max(ts);
     }
     out!("frames    {frames}");
+    let d = replay.recorder_dropped();
+    out!(
+        "dropped   {} frames ({} bytes), {} samples, by the recorder, at {gaps} places",
+        d.frames,
+        d.frame_bytes,
+        d.samples
+    );
     if frames + per_channel.iter().sum::<u64>() > 0 {
         out!(
             "span      {:.3} s ({first} .. {last} ns, CLOCK_MONOTONIC)",
@@ -100,12 +112,13 @@ fn info(path: &str) -> Result<(), RecordError> {
             .unwrap_or(0);
         let s = &c.spec;
         out!(
-            "  {:>3} {}  encoding={:?} schema={:?} clock={} samples={n} declared mono={} boot={}",
+            "  {:>3} {}  encoding={:?} schema={:?} clock={} samples={n} dropped={} declared mono={} boot={}",
             c.id.get(),
             s.name,
             s.encoding,
             s.schema_name,
             clock(s.clock),
+            replay.recorder_dropped_samples_of(c.id),
             c.declared.monotonic_ns,
             c.declared.boottime_ns,
         );
@@ -141,6 +154,12 @@ fn export(input: &str, output: &str, options: ExportOptions) -> Result<(), Recor
         } else {
             "source complete"
         }
+    );
+    let d = stats.recorder_dropped;
+    out!(
+        "dropped by the recorder (not in the source): {} frames, {} samples",
+        d.frames,
+        d.samples
     );
     let l = stats.losses;
     out!("not carried into MCAP (frames):");

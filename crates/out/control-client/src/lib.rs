@@ -36,9 +36,30 @@ use std::time::{Duration, Instant};
 use styx_controls::{Control, ControlValue};
 use styx_select::{ControlsInfo, DeviceInfo, Refusal, StandardInfo};
 use styx_service::control::{
-    CameraLine, ControlLine, ControlsAnswer, DeviceLine, Listing, MAX_ID, MAX_LINE, Shown,
-    parse_controls_answer, parse_list,
+    CameraLine, ControlLine, ControlsAnswer, DeviceLine, Listing, MAX_ID, MAX_LINE, SWITCH_ANSWER,
+    Shown, parse_controls_answer, parse_isp_answer, parse_list, parse_mode_line, parse_range_line,
+    parse_switch_answer,
 };
+pub use styx_service::control::{IspAnswer, ModeEntry, RangeEntry, SwitchAnswer};
+
+/// A `modes` answer whole: the listed modes (or sizes) and a V4L2 node's size ranges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModeListing {
+    pub modes: Vec<ModeEntry>,
+    pub ranges: Vec<RangeEntry>,
+}
+
+/// The processed outputs asked of [`ControlClient::set_isp_outputs`]; a `None` field keeps the
+/// output in force.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IspAsk<'a> {
+    /// Output 0's four-character code.
+    pub format: Option<&'a str>,
+    /// Output 0's size: `Some(None)` is the sensor's size (`size=raw`).
+    pub size: Option<Option<(u32, u32)>>,
+    /// Output 1: `Some(None)` turns it off; `Some(Some((fourcc, w, h)))` sets it.
+    pub second: Option<Option<(&'a str, u32, u32)>>,
+}
 
 /// The most answer lines one request may have. A `controls` answer has one line per control and per
 /// menu entry: a webcam's is some 60 lines, a libcamera camera's a few hundred.
@@ -240,7 +261,12 @@ impl ControlClient {
                 ),
             ));
         }
-        let deadline = Instant::now() + self.options.timeout;
+        self.ask_within(request, self.options.timeout)
+    }
+
+    /// [`ask`](Self::ask) with its own timeout, for a request the service answers late (`mode`).
+    fn ask_within(&mut self, request: &str, timeout: Duration) -> Result<Vec<String>, Error> {
+        let deadline = Instant::now() + timeout;
         let stream = match UnixStream::connect(&self.path) {
             Ok(stream) => {
                 self.wait = self.options.retry_first;
@@ -376,6 +402,104 @@ impl ControlClient {
             .iter()
             .find_map(|line| parse_frame(line))
             .ok_or_else(|| Error::new(ErrorKind::Protocol, "the answer has no frame line"))
+    }
+
+    /// The sensor's modes (`modes <id>`), the one in force marked `current`.
+    pub fn modes(&mut self, id: &str) -> Result<Vec<ModeEntry>, Error> {
+        word(id, "camera id")?;
+        Ok(self
+            .ask(&format!("modes {id}"))?
+            .iter()
+            .filter_map(|line| parse_mode_line(line))
+            .collect())
+    }
+
+    /// The whole `modes` answer: the listed modes or sizes, and a V4L2 node's size ranges
+    /// (stepwise or continuous: a size on the range's step grid is the node's). [`Self::modes`]
+    /// leaves the ranges out.
+    pub fn mode_listing(&mut self, id: &str) -> Result<ModeListing, Error> {
+        word(id, "camera id")?;
+        let lines = self.ask(&format!("modes {id}"))?;
+        Ok(ModeListing {
+            modes: lines.iter().filter_map(|l| parse_mode_line(l)).collect(),
+            ranges: lines.iter().filter_map(|l| parse_range_line(l)).collect(),
+        })
+    }
+
+    /// Switches the camera's sensor mode at run time (`mode <id> <W>x<H>[@fps] [format]`).
+    /// `fps_milli` 0 runs the mode at its fastest. The answer comes once the new mode's first
+    /// frame is published (its frame sockets end as `Reconfigured` first, and readers connect
+    /// again), or at once as `pending` for a camera not streaming. The wait is the service's own
+    /// bound for the switch ([`SWITCH_ANSWER`]) or the client's timeout, the longer.
+    pub fn switch_mode(
+        &mut self,
+        id: &str,
+        width: u32,
+        height: u32,
+        fps_milli: u32,
+        format: Option<&str>,
+    ) -> Result<SwitchAnswer, Error> {
+        word(id, "camera id")?;
+        let mut request = format!("mode {id} {width}x{height}");
+        if fps_milli != 0 {
+            request.push_str(&format!("@{}.{:03}", fps_milli / 1000, fps_milli % 1000));
+        }
+        if let Some(format) = format {
+            word(format, "format")?;
+            request.push(' ');
+            request.push_str(format);
+        }
+        let wait = self
+            .options
+            .timeout
+            .max(SWITCH_ANSWER + Duration::from_secs(1));
+        let lines = self.ask_within(&request, wait)?;
+        lines
+            .iter()
+            .find_map(|line| parse_switch_answer(line))
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "the answer has no switch line"))
+    }
+
+    /// Changes the processed outputs at run time (`isp <id> [format=..] [size=..] [second=..]`).
+    /// Fields left `None` keep the outputs in force. The answer comes once the new outputs run
+    /// (the processed sockets end as `Reconfigured` first; the raw socket and 3A carry on), or at
+    /// once as `pending` while the processed stream is not running. A refusal is an `Error` with
+    /// the service's reason, and nothing changes.
+    pub fn set_isp_outputs(&mut self, id: &str, ask: &IspAsk<'_>) -> Result<IspAnswer, Error> {
+        word(id, "camera id")?;
+        let mut request = format!("isp {id}");
+        if let Some(format) = ask.format {
+            word(format, "format")?;
+            request.push_str(&format!(" format={format}"));
+        }
+        match ask.size {
+            Some(Some((w, h))) => request.push_str(&format!(" size={w}x{h}")),
+            Some(None) => request.push_str(" size=raw"),
+            None => {}
+        }
+        match ask.second {
+            Some(Some((format, w, h))) => {
+                word(format, "format")?;
+                request.push_str(&format!(" second={format}:{w}x{h}"));
+            }
+            Some(None) => request.push_str(" second=off"),
+            None => {}
+        }
+        if request == format!("isp {id}") {
+            return Err(Error::new(
+                ErrorKind::Invalid,
+                "isp needs at least one of format, size and second",
+            ));
+        }
+        let wait = self
+            .options
+            .timeout
+            .max(SWITCH_ANSWER + Duration::from_secs(1));
+        let lines = self.ask_within(&request, wait)?;
+        lines
+            .iter()
+            .find_map(|line| parse_isp_answer(line))
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "the answer has no isp line"))
     }
 
     /// Starts the camera by hand.

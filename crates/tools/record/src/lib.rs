@@ -5,6 +5,11 @@
 //!   format and the frame buffer size), then one record per frame: its identity, timestamp,
 //!   format, plane layout and [`styx_controls::FrameMetadata`], checksummed, then the frame's
 //!   bytes as the producer wrote them. See [`format`] for the byte layout.
+//! - [`QueuedRecorder`] writes the same records behind its caller: a bounded queue in bytes and
+//!   a writer thread, so a caller on a camera's thread never waits for the disk. What does not
+//!   fit is dropped (frames before samples), counted, and written as a gap record
+//!   ([`Item::Gap`] in replay); the writer syncs as it goes ([`SyncMode`]) so the kernel's dirty
+//!   pages never pile up into one long flush.
 //! - [`Replay`] reads a `styxrec` recording and hands out [`styx_frame::FrameLease`]s from its own
 //!   [`styx_frame::FramePool`], with the identities, timestamps, layouts and metadata as recorded.
 //!   It has the shape of a camera: a pool, and `next_frame` for the next frame. A frame the consumer has
@@ -15,6 +20,8 @@
 //!   ([`Recorder::sample`]). [`Replay::next_item`] hands frames and samples back in timestamp
 //!   order. A producer on `CLOCK_BOOTTIME` converts with [`ClockPair`] /
 //!   [`monotonic_from_boottime`].
+//! - [`Segments`] writes a recording across format changes (a camera's run-time mode switch): one
+//!   file per stretch of one format, each finished at its last whole frame.
 //! - [`import_mcap`] reads an MCAP recording written in the Styx layout (ROS 2 CDR messages) and
 //!   writes it as `styxrec`, its other topics as data channels. [`export_mcap`] writes a
 //!   `styxrec` recording back out as MCAP (lz4 chunks by default), its data channels as MCAP
@@ -41,8 +48,12 @@ mod mcap_export;
 mod mcap_import;
 mod mcap_write;
 mod parse;
+#[cfg(feature = "png")]
+mod png_folder;
+mod queued;
 mod recorder;
 mod replay;
+mod segments;
 
 pub use channel::{Channel, ChannelId, ChannelSpec, Sample, SourceClock};
 pub use clock::{ClockPair, monotonic_from_boottime};
@@ -51,7 +62,11 @@ pub use format::RecordingHeader;
 pub use mcap_export::{ExportLosses, ExportOptions, ExportStats, export_mcap};
 pub use mcap_import::{ImportLosses, ImportStats, ImportedFrame, McapReader, import_mcap};
 pub use mcap_write::McapCompression;
+#[cfg(feature = "png")]
+pub use png_folder::PngFolder;
+pub use queued::{FileSink, QueueStats, Queued, QueuedRecorder, Sink, SyncMode, WriteBehind};
 pub use recorder::Recorder;
 pub use replay::{
-    Item, LOOKAHEAD_FRAMES, LOOKAHEAD_SAMPLE_BYTES, LOOKAHEAD_SAMPLES, REPLAY_BUFFERS, Replay,
+    Gap, Item, LOOKAHEAD_FRAMES, LOOKAHEAD_SAMPLE_BYTES, LOOKAHEAD_SAMPLES, REPLAY_BUFFERS, Replay,
 };
+pub use segments::{SegmentSource, Segments};

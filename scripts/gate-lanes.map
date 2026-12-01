@@ -20,8 +20,12 @@ crates/*/build.rs           all
 scripts/gate*               all no-reuse
 scripts/affected.py         all no-reuse
 scripts/test-layout.py      all no-reuse
+scripts/rustdoc-only.sh     all no-reuse
 scripts/one-shm.py          all
+scripts/one-dep-revision.py host:checks
 scripts/cargo-seed.sh       all
+scripts/cargo-home.sh       all no-reuse
+scripts/seed-bake.sh        host:checks
 scripts/seed-list.py        all
 scripts/lanes-behind.sh     all
 scripts/release-check.sh    all

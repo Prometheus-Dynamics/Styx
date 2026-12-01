@@ -106,10 +106,12 @@ pub struct AwbStatus {
     pub estimate: (f64, f64, f64),
     /// Filtered gains are within 1% of the estimate.
     pub converged: bool,
-    /// Set when the last estimate's scene was outside the tuning's colour range: fewer zones
-    /// than the tuning's `min_regions` were within `delta_limit` of the grey point the search
-    /// chose, so the data did not choose it (the prior did). The estimate is then the curve's
-    /// point nearest the zones' mean instead. Holds the zones' mean (R/G, B/G).
+    /// Set when the last estimate's scene was outside the tuning's colour range, holding the
+    /// zones' mean (R/G, B/G). Either fewer zones than the tuning's `min_regions` were within
+    /// `delta_limit` of the grey point the search chose, so the data did not choose it (the prior
+    /// did), and the estimate is the curve's point nearest the zones' mean instead; or the data
+    /// chose a temperature past the curve's measured ends (a mode's range carrying the curve on),
+    /// and the estimate stands.
     #[cfg_attr(feature = "serde", serde(default))]
     pub outside: Option<(f64, f64)>,
 }

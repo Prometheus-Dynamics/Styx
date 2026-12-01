@@ -29,11 +29,16 @@ pub enum Cfa {
     Bggr,
 }
 
-/// Channel indices: 0 red, 1 green, 2 blue.
+/// Channel indices: 0 red, 1 green, 2 blue (the tests' frames; the count's positions are fixed
+/// per CFA in `BayerStats::add`).
+#[cfg(test)]
 const R: u8 = 0;
+#[cfg(test)]
 const G: u8 = 1;
+#[cfg(test)]
 const B: u8 = 2;
 
+#[cfg(test)]
 impl Cfa {
     /// The channel at each position of a quad: `[top left, top right, bottom left, bottom right]`.
     fn channels(self) -> [u8; 4] {
@@ -92,11 +97,11 @@ const LUMA_B: u64 = 117;
 #[derive(Debug, Clone)]
 pub struct BayerStats {
     config: BayerStatsConfig,
-    channels: [u8; 4],
     quad_cols: usize,
     quad_rows: usize,
-    /// The zone column of each counted quad (indexed by counted quad, in order).
-    zone_col: Vec<u16>,
+    /// The counted quads of a row, by zone column: `(first, end, zone column)` over counted-quad
+    /// indices, in order.
+    segments: Vec<(usize, usize, usize)>,
     /// Black level and saturation, in sample units.
     black: u32,
     saturation: u32,
@@ -108,9 +113,20 @@ pub struct BayerStats {
     luma: Vec<u64>,
     quads: Vec<u32>,
     histogram: Vec<u64>,
-    /// The upper row of the quad row being read, and its frame row.
-    upper: Vec<u16>,
+    /// The upper row of the quad row being read: the two samples of each counted quad only
+    /// (indexed by counted quad), and its frame row.
+    upper: Vec<[u16; 2]>,
     upper_y: Option<usize>,
+}
+
+/// A lower row and what its count needs, found once per row.
+struct Quads<'a, S> {
+    row: &'a [S],
+    zone_row: usize,
+    n: usize,
+    step: usize,
+    scale: u64,
+    bins: u64,
 }
 
 /// The sums of a run of quads in one zone.
@@ -135,17 +151,20 @@ impl BayerStats {
         let quad_cols = (config.width / 2) as usize;
         let quad_rows = ((config.height / 2) as usize).max(1);
         let zones = (config.zones.0 * config.zones.1) as usize;
-        let zone_col = (0..quad_cols)
-            .step_by(config.col_step as usize)
-            .map(|qx| (qx * config.zones.0 as usize / quad_cols.max(1)) as u16)
-            .collect();
+        let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+        for (i, qx) in (0..quad_cols).step_by(config.col_step as usize).enumerate() {
+            let zx = qx * config.zones.0 as usize / quad_cols.max(1);
+            match segments.last_mut() {
+                Some(last) if last.2 == zx => last.1 = i + 1,
+                _ => segments.push((i, i + 1, zx)),
+            }
+        }
         let max = (1u32 << config.bits) - 1;
         let mut stats = Self {
             config,
-            channels: config.cfa.channels(),
             quad_cols,
             quad_rows,
-            zone_col,
+            segments,
             black: 0,
             saturation: max,
             max,
@@ -154,7 +173,7 @@ impl BayerStats {
             luma: vec![0; zones],
             quads: vec![0; zones],
             histogram: vec![0; config.bins as usize],
-            upper: vec![0; config.width as usize],
+            upper: vec![[0; 2]; quad_cols.div_ceil(config.col_step as usize)],
             upper_y: None,
         };
         stats.set_black(black);
@@ -191,12 +210,31 @@ impl BayerStats {
     /// Hands over frame row `y`, its samples in the low `bits` bits. A row outside a counted quad
     /// row, or a lower row without its upper one, is ignored.
     pub fn add_row(&mut self, y: usize, row: &[u16]) {
+        self.add(y, row);
+    }
+
+    /// [`BayerStats::add_row`] for 8-bit samples, read as they are: a pass over 8-bit Bayer
+    /// hands its rows over with no widening copy. Counts exactly what `add_row` counts for the
+    /// same samples widened.
+    pub fn add_row_u8(&mut self, y: usize, row: &[u8]) {
+        self.add(y, row);
+    }
+
+    fn add<S: Copy + Into<u32>>(&mut self, y: usize, row: &[S]) {
         if !self.wants(y) || y / 2 >= self.quad_rows {
             return;
         }
         let width = (self.config.width as usize).min(row.len());
+        let step = self.config.col_step as usize;
         if y.is_multiple_of(2) {
-            self.upper[..width].copy_from_slice(&row[..width]);
+            // Only the counted quads' samples: the lower row reads no others.
+            for (pair, qx) in self.upper.iter_mut().zip((0..self.quad_cols).step_by(step)) {
+                let x = 2 * qx;
+                if x + 1 >= width {
+                    break;
+                }
+                *pair = [row[x].into() as u16, row[x + 1].into() as u16];
+            }
             self.upper_y = Some(y);
             return;
         }
@@ -206,60 +244,81 @@ impl BayerStats {
         self.upper_y = None;
         let zy = (y / 2) * self.config.zones.1 as usize / self.quad_rows;
         let zone_row = zy * self.config.zones.0 as usize;
-        let step = self.config.col_step as usize;
-        let (black, saturation) = (self.black, self.saturation);
-        let span = u64::from(self.max - black).max(1);
+        let span = u64::from(self.max - self.black).max(1);
         let bins = self.histogram.len() as u64;
         // The histogram bin by a multiply and a shift, not a divide per quad: `y_sum * bins /
         // (1024 * span)`, one bin lower at most on a bin's edge. `y_sum` is at most 1024 * span
         // (26 bits at 16-bit samples) and `scale` at most 2^29, so the product fits.
         let scale = (bins << 32) / (1024 * span);
-        let ch = self.channels;
-        let last = width.saturating_sub(1);
-        // A run of quads in one zone is summed here and added to the zone once.
-        let mut run = Run::default();
-        let mut zone = usize::MAX;
-        for (i, qx) in (0..self.quad_cols).step_by(step).enumerate() {
-            let x = 2 * qx;
-            if x + 1 > last {
-                break;
-            }
-            let z = zone_row + self.zone_col[i] as usize;
-            if z != zone {
-                self.flush(zone, &run);
-                (zone, run) = (z, Run::default());
-            }
-            let s = [
-                u32::from(self.upper[x]),
-                u32::from(self.upper[x + 1]),
-                u32::from(row[x]),
-                u32::from(row[x + 1]),
-            ];
-            let mut c = [0u64; 3];
-            let mut clipped = false;
-            for (v, k) in s.iter().zip(ch) {
-                clipped |= *v >= saturation;
-                c[k as usize] += u64::from(v.saturating_sub(black));
-            }
-            // c[1] holds both greens.
-            let y_sum = LUMA_R * c[0] + LUMA_G * c[1] / 2 + LUMA_B * c[2];
-            run.luma += y_sum;
-            run.quads += 1;
-            let bin = ((y_sum * scale) >> 32).min(bins - 1);
-            self.histogram[bin as usize] += 1;
-            if !clipped {
-                run.rgb[0] += c[0];
-                run.rgb[1] += c[1];
-                run.rgb[2] += c[2];
-                run.count += 1;
-            }
+        // Counted quads whose two columns are in the row: quad `i` starts at column `2 * i * step`.
+        let n = if width >= 2 {
+            ((width - 2) / (2 * step) + 1).min(self.upper.len())
+        } else {
+            0
+        };
+        // Where R, the two Gs and B sit in a quad (`[top left, top right, bottom left, bottom
+        // right]`), fixed per CFA at compile time: each quad adds fixed positions, with no add
+        // into a channel chosen per sample and no index read at run time.
+        let quads = Quads {
+            row,
+            zone_row,
+            n,
+            step,
+            scale,
+            bins,
+        };
+        match self.config.cfa {
+            Cfa::Rggb => self.count::<S, 0, 1, 2, 3>(quads),
+            Cfa::Grbg => self.count::<S, 1, 0, 3, 2>(quads),
+            Cfa::Gbrg => self.count::<S, 2, 0, 3, 1>(quads),
+            Cfa::Bggr => self.count::<S, 3, 1, 2, 0>(quads),
         }
-        self.flush(zone, &run);
     }
 
-    /// Adds a run of quads' sums to zone `z` (`usize::MAX`: none yet).
+    /// Counts a lower row's quads against the stored upper row, R at `PR`, the greens at `PG0`
+    /// and `PG1`, B at `PB` in a quad.
+    #[inline(always)]
+    fn count<
+        S: Copy + Into<u32>,
+        const PR: usize,
+        const PG0: usize,
+        const PG1: usize,
+        const PB: usize,
+    >(
+        &mut self,
+        q: Quads<'_, S>,
+    ) {
+        let (black, saturation) = (self.black, self.saturation);
+        let Quads {
+            row,
+            zone_row,
+            n,
+            step,
+            scale,
+            bins,
+        } = q;
+        for si in 0..self.segments.len() {
+            let (first, end, zx) = self.segments[si];
+            let end = end.min(n);
+            if first >= end {
+                break;
+            }
+            // A zone's run of quads, summed here and added to the zone once.
+            let mut run = run_quads::<S, PR, PG0, PG1, PB>(
+                &self.upper[first..end],
+                &row[2 * first * step..],
+                step,
+                (black, saturation, scale, bins),
+                &mut self.histogram,
+            );
+            run.quads = (end - first) as u32;
+            self.flush(zone_row + zx, &run);
+        }
+    }
+
+    /// Adds a run of quads' sums to zone `z`.
     fn flush(&mut self, z: usize, run: &Run) {
-        if z == usize::MAX || run.quads == 0 {
+        if run.quads == 0 {
             return;
         }
         let acc = &mut self.rgb[z];
@@ -307,6 +366,50 @@ impl BayerStats {
         out.before_wb = true;
         out.before_lsc = true;
     }
+}
+
+/// Sums one zone's run of quads: `upper` holds their upper rows' samples, `row` the lower row
+/// from the first quad's column on. A free function over slices, so the histogram's stores are
+/// known not to move the slices the loop reads (through `&mut self` every field is reloaded).
+#[inline(always)]
+fn run_quads<
+    S: Copy + Into<u32>,
+    const PR: usize,
+    const PG0: usize,
+    const PG1: usize,
+    const PB: usize,
+>(
+    upper: &[[u16; 2]],
+    row: &[S],
+    step: usize,
+    (black, saturation, scale, bins): (u32, u32, u64, u64),
+    histogram: &mut [u64],
+) -> Run {
+    let mut run = Run::default();
+    for (i, &[u0, u1]) in upper.iter().enumerate() {
+        let x = 2 * i * step;
+        let s = [
+            u32::from(u0),
+            u32::from(u1),
+            row[x].into(),
+            row[x + 1].into(),
+        ];
+        let unclipped = s[0].max(s[1]).max(s[2]).max(s[3]) < saturation;
+        let less = |v: u32| u64::from(v.saturating_sub(black));
+        // c[1] holds both greens.
+        let c = [less(s[PR]), less(s[PG0]) + less(s[PG1]), less(s[PB])];
+        let y_sum = LUMA_R * c[0] + LUMA_G * c[1] / 2 + LUMA_B * c[2];
+        run.luma += y_sum;
+        let bin = ((y_sum * scale) >> 32).min(bins - 1);
+        histogram[bin as usize] += 1;
+        if unclipped {
+            run.rgb[0] += c[0];
+            run.rgb[1] += c[1];
+            run.rgb[2] += c[2];
+            run.count += 1;
+        }
+    }
+    run
 }
 
 #[cfg(test)]
@@ -388,6 +491,43 @@ mod tests {
         assert_eq!(stats.quads(), 4);
         stats.reset();
         assert_eq!(stats.quads(), 0);
+    }
+
+    /// 8-bit rows counted as they are give exactly the statistics of the same rows widened, for
+    /// every order and sampling, with clipped samples and a width that is not a whole number of
+    /// counted quads.
+    #[test]
+    fn bytes_count_as_the_same_samples_widened() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+        for cfa in [Cfa::Rggb, Cfa::Grbg, Cfa::Gbrg, Cfa::Bggr] {
+            for (rows, cols) in [(1, 1), (2, 2), (4, 2), (3, 5)] {
+                let mut config = BayerStatsConfig::new(70, 22, cfa, 8);
+                (config.row_step, config.col_step) = (rows, cols);
+                config.zones = (5, 3);
+                config.bins = 16;
+                let (mut narrow, mut wide) =
+                    (BayerStats::new(config, 16), BayerStats::new(config, 16));
+                let mut bytes = vec![0u8; 70];
+                for y in 0..22 {
+                    bytes.iter_mut().for_each(|b| *b = next());
+                    let widened: Vec<u16> = bytes.iter().map(|&b| u16::from(b)).collect();
+                    narrow.add_row_u8(y, &bytes);
+                    wide.add_row(y, &widened);
+                }
+                let mut a = Statistics::new(ZoneGrid::new(0, 0), None, Default::default(), None);
+                let mut b = Statistics::new(ZoneGrid::new(0, 0), None, Default::default(), None);
+                narrow.finish_into(&mut a);
+                wide.finish_into(&mut b);
+                assert!(narrow.quads() > 0, "{cfa:?} {rows}x{cols}");
+                assert_eq!(a, b, "{cfa:?} {rows}x{cols}");
+            }
+        }
     }
 
     #[test]

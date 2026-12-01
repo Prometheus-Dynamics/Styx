@@ -1,0 +1,375 @@
+diff --git a/src/backend/libc/fs/syscalls.rs b/src/backend/libc/fs/syscalls.rs
+index 07000f3dc..564cc9977 100644
+--- a/src/backend/libc/fs/syscalls.rs
++++ b/src/backend/libc/fs/syscalls.rs
+@@ -49,6 +49,8 @@ use crate::fs::SealFlags;
+     target_os = "wasi",
+ )))]
+ use crate::fs::StatFs;
++#[cfg(linux_kernel)]
++use crate::fs::SyncFileRangeFlags;
+ #[cfg(not(any(target_os = "espidf", target_os = "horizon", target_os = "vita")))]
+ use crate::fs::Timestamps;
+ #[cfg(not(any(
+@@ -1842,6 +1844,44 @@ pub(crate) fn fdatasync(fd: BorrowedFd<'_>) -> io::Result<()> {
+     unsafe { ret(c::fdatasync(borrowed_fd(fd))) }
+ }
+ 
++#[cfg(linux_kernel)]
++pub(crate) fn sync_file_range(
++    fd: BorrowedFd<'_>,
++    offset: u64,
++    nbytes: u64,
++    flags: SyncFileRangeFlags,
++) -> io::Result<()> {
++    // Silently cast; we'll get `EINVAL` if the value is negative.
++    let offset = offset as i64;
++    let nbytes = nbytes as i64;
++
++    // glibc and musl provide `sync_file_range` on every architecture and
++    // call `sync_file_range2` where that is the kernel's entry point.
++    #[cfg(not(target_os = "android"))]
++    unsafe {
++        ret(c::sync_file_range(
++            borrowed_fd(fd),
++            offset as _,
++            nbytes as _,
++            bitflags_bits!(flags),
++        ))
++    }
++
++    // The libc crate doesn't declare `sync_file_range` for Android. Bionic
++    // has had it since API level 26; before that, report `ENOSYS`.
++    #[cfg(target_os = "android")]
++    unsafe {
++        weak! {
++            fn sync_file_range(c::c_int, c::off64_t, c::off64_t, c::c_uint) -> c::c_int
++        }
++        if let Some(fun) = sync_file_range.get() {
++            ret(fun(borrowed_fd(fd), offset, nbytes, bitflags_bits!(flags)))
++        } else {
++            Err(io::Errno::NOSYS)
++        }
++    }
++}
++
+ pub(crate) fn ftruncate(fd: BorrowedFd<'_>, length: u64) -> io::Result<()> {
+     let length = length.try_into().map_err(|_overflow_err| io::Errno::FBIG)?;
+     unsafe { ret(c::ftruncate(borrowed_fd(fd), length)) }
+diff --git a/src/backend/libc/fs/types.rs b/src/backend/libc/fs/types.rs
+index 31bdaea4c..196d0a468 100644
+--- a/src/backend/libc/fs/types.rs
++++ b/src/backend/libc/fs/types.rs
+@@ -781,6 +781,7 @@ bitflags! {
+     target_os = "redox",
+     target_os = "vita"
+ )))]
++
+ bitflags! {
+     /// `FALLOC_FL_*` constants for use with [`fallocate`].
+     ///
+@@ -873,6 +874,38 @@ bitflags! {
+     }
+ }
+ 
++#[cfg(linux_kernel)]
++bitflags! {
++    /// `SYNC_FILE_RANGE_*` constants for use with [`sync_file_range`].
++    ///
++    /// [`sync_file_range`]: crate::fs::sync_file_range
++    #[repr(transparent)]
++    #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
++    pub struct SyncFileRangeFlags: u32 {
++        /// `SYNC_FILE_RANGE_WAIT_BEFORE`
++        #[cfg(not(target_os = "android"))]
++        const WAIT_BEFORE = bitcast!(c::SYNC_FILE_RANGE_WAIT_BEFORE);
++        /// `SYNC_FILE_RANGE_WAIT_BEFORE`
++        #[cfg(target_os = "android")]
++        const WAIT_BEFORE = 1;
++        /// `SYNC_FILE_RANGE_WRITE`
++        #[cfg(not(target_os = "android"))]
++        const WRITE = bitcast!(c::SYNC_FILE_RANGE_WRITE);
++        /// `SYNC_FILE_RANGE_WRITE`
++        #[cfg(target_os = "android")]
++        const WRITE = 2;
++        /// `SYNC_FILE_RANGE_WAIT_AFTER`
++        #[cfg(not(target_os = "android"))]
++        const WAIT_AFTER = bitcast!(c::SYNC_FILE_RANGE_WAIT_AFTER);
++        /// `SYNC_FILE_RANGE_WAIT_AFTER`
++        #[cfg(target_os = "android")]
++        const WAIT_AFTER = 4;
++
++        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
++        const _ = !0;
++    }
++}
++
+ #[cfg(not(target_os = "wasi"))]
+ bitflags! {
+     /// `ST_*` constants for use with [`StatVfs`].
+diff --git a/src/backend/linux_raw/conv.rs b/src/backend/linux_raw/conv.rs
+index 3d4693fe1..dd8d24440 100644
+--- a/src/backend/linux_raw/conv.rs
++++ b/src/backend/linux_raw/conv.rs
+@@ -413,6 +413,13 @@ pub(crate) mod fs {
+         }
+     }
+ 
++    impl<'a, Num: ArgNumber> From<crate::fs::SyncFileRangeFlags> for ArgReg<'a, Num> {
++        #[inline]
++        fn from(flags: crate::fs::SyncFileRangeFlags) -> Self {
++            c_uint(flags.bits())
++        }
++    }
++
+     impl<'a, Num: ArgNumber> From<crate::fs::Advice> for ArgReg<'a, Num> {
+         #[inline]
+         fn from(advice: crate::fs::Advice) -> Self {
+diff --git a/src/backend/linux_raw/fs/syscalls.rs b/src/backend/linux_raw/fs/syscalls.rs
+index 297782d85..5076dbdeb 100644
+--- a/src/backend/linux_raw/fs/syscalls.rs
++++ b/src/backend/linux_raw/fs/syscalls.rs
+@@ -33,7 +33,7 @@ use crate::fs::CWD;
+ use crate::fs::{
+     inotify, Access, Advice, AtFlags, FallocateFlags, FileType, FlockOperation, Fsid, Gid,
+     MemfdFlags, Mode, OFlags, RenameFlags, ResolveFlags, SealFlags, SeekFrom, Stat, StatFs,
+-    StatVfs, StatVfsMountFlags, Statx, StatxFlags, Timestamps, Uid, XattrFlags,
++    StatVfs, StatVfsMountFlags, Statx, StatxFlags, SyncFileRangeFlags, Timestamps, Uid, XattrFlags,
+ };
+ use crate::io;
+ use core::mem::MaybeUninit;
+@@ -463,6 +463,90 @@ pub(crate) fn fdatasync(fd: BorrowedFd<'_>) -> io::Result<()> {
+     unsafe { ret(syscall_readonly!(__NR_fdatasync, fd)) }
+ }
+ 
++pub(crate) fn sync_file_range(
++    fd: BorrowedFd<'_>,
++    offset: u64,
++    nbytes: u64,
++    flags: SyncFileRangeFlags,
++) -> io::Result<()> {
++    // On ARM and PowerPC, the kernel entry point is `sync_file_range2`, which
++    // takes `flags` before the 64-bit arguments so that those stay aligned in
++    // register pairs.
++    #[cfg(any(target_arch = "arm", target_arch = "powerpc"))]
++    unsafe {
++        ret(syscall_readonly!(
++            __NR_sync_file_range2,
++            fd,
++            flags,
++            hi(offset),
++            lo(offset),
++            hi(nbytes),
++            lo(nbytes)
++        ))
++    }
++
++    #[cfg(target_arch = "powerpc64")]
++    unsafe {
++        ret(syscall_readonly!(
++            __NR_sync_file_range2,
++            fd,
++            flags,
++            loff_t_from_u64(offset),
++            loff_t_from_u64(nbytes)
++        ))
++    }
++
++    // On mips, the arguments are not reordered, and padding is inserted
++    // instead to ensure alignment.
++    #[cfg(any(target_arch = "mips", target_arch = "mips32r6"))]
++    unsafe {
++        ret(syscall_readonly!(
++            __NR_sync_file_range,
++            fd,
++            zero(),
++            hi(offset),
++            lo(offset),
++            hi(nbytes),
++            lo(nbytes),
++            flags
++        ))
++    }
++
++    // On the other 32-bit architectures, the 64-bit arguments take two
++    // registers each.
++    #[cfg(all(
++        target_pointer_width = "32",
++        not(any(
++            target_arch = "arm",
++            target_arch = "mips",
++            target_arch = "mips32r6",
++            target_arch = "powerpc"
++        )),
++    ))]
++    unsafe {
++        ret(syscall_readonly!(
++            __NR_sync_file_range,
++            fd,
++            hi(offset),
++            lo(offset),
++            hi(nbytes),
++            lo(nbytes),
++            flags
++        ))
++    }
++
++    #[cfg(all(target_pointer_width = "64", not(target_arch = "powerpc64")))]
++    unsafe {
++        ret(syscall_readonly!(
++            __NR_sync_file_range,
++            fd,
++            loff_t_from_u64(offset),
++            loff_t_from_u64(nbytes),
++            flags
++        ))
++    }
++}
++
+ #[inline]
+ pub(crate) fn flock(fd: BorrowedFd<'_>, operation: FlockOperation) -> io::Result<()> {
+     unsafe {
+diff --git a/src/backend/linux_raw/fs/types.rs b/src/backend/linux_raw/fs/types.rs
+index c46ed875c..9307b6181 100644
+--- a/src/backend/linux_raw/fs/types.rs
++++ b/src/backend/linux_raw/fs/types.rs
+@@ -507,6 +507,25 @@ bitflags! {
+     }
+ }
+ 
++bitflags! {
++    /// `SYNC_FILE_RANGE_*` constants for use with [`sync_file_range`].
++    ///
++    /// [`sync_file_range`]: crate::fs::sync_file_range
++    #[repr(transparent)]
++    #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
++    pub struct SyncFileRangeFlags: u32 {
++        /// `SYNC_FILE_RANGE_WAIT_BEFORE`
++        const WAIT_BEFORE = linux_raw_sys::general::SYNC_FILE_RANGE_WAIT_BEFORE;
++        /// `SYNC_FILE_RANGE_WRITE`
++        const WRITE = linux_raw_sys::general::SYNC_FILE_RANGE_WRITE;
++        /// `SYNC_FILE_RANGE_WAIT_AFTER`
++        const WAIT_AFTER = linux_raw_sys::general::SYNC_FILE_RANGE_WAIT_AFTER;
++
++        /// <https://docs.rs/bitflags/*/bitflags/#externally-defined-flags>
++        const _ = !0;
++    }
++}
++
+ bitflags! {
+     /// `FALLOC_FL_*` constants for use with [`fallocate`].
+     ///
+diff --git a/src/fs/mod.rs b/src/fs/mod.rs
+index baf9d7e14..b2ead19ac 100644
+--- a/src/fs/mod.rs
++++ b/src/fs/mod.rs
+@@ -65,6 +65,8 @@ mod statx;
+     target_os = "wasi"
+ )))]
+ mod sync;
++#[cfg(linux_kernel)]
++mod sync_file_range;
+ #[cfg(any(apple, linux_kernel, target_os = "hurd"))]
+ mod xattr;
+ 
+@@ -131,6 +133,8 @@ pub use statx::*;
+     target_os = "wasi"
+ )))]
+ pub use sync::sync;
++#[cfg(linux_kernel)]
++pub use sync_file_range::sync_file_range;
+ #[cfg(any(apple, linux_kernel, target_os = "hurd"))]
+ pub use xattr::*;
+ 
+diff --git a/src/fs/sync_file_range.rs b/src/fs/sync_file_range.rs
+new file mode 100644
+index 000000000..3207fff14
+--- /dev/null
++++ b/src/fs/sync_file_range.rs
+@@ -0,0 +1,33 @@
++use crate::{backend, io};
++use backend::fd::AsFd;
++use backend::fs::types::SyncFileRangeFlags;
++
++/// `sync_file_range(fd, offset, nbytes, flags)`—Start or wait for the
++/// write-out of a range of a file's pages.
++///
++/// A `nbytes` of 0 means to the end of the file. `flags` chooses whether to
++/// wait for write-out already in flight in the range before starting
++/// (`WAIT_BEFORE`), to start write-out of the range's dirty pages (`WRITE`),
++/// and to wait for the range's write-out to finish (`WAIT_AFTER`); with no
++/// flags the call does nothing.
++///
++/// This acts on the page cache alone. It writes no metadata and does not
++/// flush the disk's write cache, so it does not make data durable the way
++/// [`fsync`] and [`fdatasync`] do. It is for pacing write-back of a file that
++/// is being written without blocking the writer, and for waiting on a range.
++///
++/// # References
++///  - [Linux]
++///
++/// [Linux]: https://man7.org/linux/man-pages/man2/sync_file_range.2.html
++/// [`fsync`]: crate::fs::fsync
++/// [`fdatasync`]: crate::fs::fdatasync
++#[inline]
++pub fn sync_file_range<Fd: AsFd>(
++    fd: Fd,
++    offset: u64,
++    nbytes: u64,
++    flags: SyncFileRangeFlags,
++) -> io::Result<()> {
++    backend::fs::syscalls::sync_file_range(fd.as_fd(), offset, nbytes, flags)
++}
+diff --git a/tests/fs/main.rs b/tests/fs/main.rs
+index 84ac2aef3..a1c79639f 100644
+--- a/tests/fs/main.rs
++++ b/tests/fs/main.rs
+@@ -52,6 +52,8 @@ mod statx;
+ mod symlinkat;
+ #[cfg(not(any(solarish, target_os = "redox", target_os = "wasi")))]
+ mod sync;
++#[cfg(linux_kernel)]
++mod sync_file_range;
+ mod utimensat;
+ #[cfg(any(apple, linux_kernel))]
+ mod xattr;
+diff --git a/tests/fs/sync_file_range.rs b/tests/fs/sync_file_range.rs
+new file mode 100644
+index 000000000..410cc58e0
+--- /dev/null
++++ b/tests/fs/sync_file_range.rs
+@@ -0,0 +1,34 @@
++use rustix::fs::{sync_file_range, SyncFileRangeFlags};
++use std::io::Write as _;
++
++#[test]
++fn test_sync_file_range() {
++    let tmp = tempfile::tempdir().unwrap();
++    let mut file = std::fs::File::create(tmp.path().join("file")).unwrap();
++    file.write_all(&[7_u8; 3 * 4096]).unwrap();
++
++    // Start write-back of the first page, then wait for the whole file.
++    sync_file_range(&file, 0, 4096, SyncFileRangeFlags::WRITE).unwrap();
++    sync_file_range(
++        &file,
++        0,
++        0,
++        SyncFileRangeFlags::WAIT_BEFORE
++            | SyncFileRangeFlags::WRITE
++            | SyncFileRangeFlags::WAIT_AFTER,
++    )
++    .unwrap();
++
++    // No flags does nothing, and a range past the end is fine.
++    sync_file_range(&file, 4096, 4096, SyncFileRangeFlags::empty()).unwrap();
++    sync_file_range(&file, 1 << 40, 4096, SyncFileRangeFlags::WRITE).unwrap();
++}
++
++#[test]
++fn test_sync_file_range_rejects_a_pipe() {
++    let (reader, _writer) = rustix::pipe::pipe().unwrap();
++    assert_eq!(
++        sync_file_range(&reader, 0, 0, SyncFileRangeFlags::WRITE),
++        Err(rustix::io::Errno::SPIPE)
++    );
++}

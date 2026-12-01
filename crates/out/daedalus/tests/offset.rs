@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use daedalus::prelude::*;
 use daedalus_cpu::CpuBackend;
-use daedalus_dmabuf::{DmaBufBacked, DmaBufMemory};
+use daedalus_dmabuf::DmaBufMemory;
 use daedalus_wgpu::{HostBytes, TransferStats, WgpuBackend};
 use lemnos_linux_sys::{dma_buf, dma_heap};
 use styx_daedalus::{GpuOptions, StyxFrame, dmabuf_memory, open_error_status};
@@ -139,7 +139,7 @@ fn open_gpu() -> Result<WgpuBackend, String> {
     let backend = options
         .backend()
         .with_bytes::<Words>()
-        .with_dmabuf::<StyxFrame>();
+        .with_dmabuf_foreign(<StyxFrame as daedalus::layers::types::Typed>::KEY, true);
     backend.start().map_err(|error| open_error_status(&error))?;
     if let Some(caps) = backend.caps() {
         println!("gpu: {:?} dma_heap={}", caps.adapter, caps.dma_heap);
@@ -221,7 +221,8 @@ fn through_graph(
     let before = gpu.transfer_stats().expect("an open device");
     let mut loaded = LoadedHost::load(planned, LoadOptions::default()).expect("the graph loads");
     let host = loaded.host();
-    host.feed_typed("frame", value).expect("the frame is fed");
+    host.feed_foreign("frame", value.handle())
+        .expect("the frame is fed");
     let waited = host
         .step_until_settled(std::time::Duration::from_secs(10))
         .expect("the graph settles");
@@ -398,7 +399,7 @@ fn dma_heap_frames_at_page_offsets_each_read_their_own_bytes_and_are_imported_in
     let (_pool, values) = frames_from_one_descriptor(&fd, MemoryKind::Dmabuf, &ALIGNED);
     for (id, offset, value) in &values {
         assert_eq!(
-            value.offset(),
+            value.dmabuf().expect("a dma-buf").offset,
             *offset as u64,
             "frame {id}: its offset is its own"
         );

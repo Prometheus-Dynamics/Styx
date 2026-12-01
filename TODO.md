@@ -50,6 +50,13 @@ Turning 3A results into ISP jobs, and the software and GPU ISPs for chips withou
 - [x] [D7](docs/prs/D7.md) GPU ISP (wave 7; needs D6)
 - [x] [D8](docs/prs/D8.md) Stills and DNG (wave 7; needs D6, B2)
 - [x] [D9](docs/prs/D9.md) Sizes consumers ask for (wave 7; needs D2, D6)
+- [x] D10 Back end reopened after a stop lost its jobs' completions (found 2026-11-30 in
+  ISP-OUTPUT-RUNTIME). The cause was Styx's simulated ISP (`styx_sim::pisp_be`), not Lemnos:
+  it kept the buffers it held for the consumer before, and published new frames into buffers of
+  an earlier epoch, which reach no one. It now gives them up first (`buffer_current`, then a
+  publish of 0 bytes), as Lemnos's be and fe drivers do. Tested: `styx-pisp --test live_reopen`,
+  a mode switch on `isp = "auto"` (`styx-service --test aaa`), and a back end that stopped
+  answering opened again (`styx-service --test isp`, case 13); each failed before the fix.
 
 ## E. Encode and decode
 
@@ -74,6 +81,7 @@ The camera service and every way a frame leaves it.
 - [x] [F5](docs/prs/F5.md) Multi-camera grouping (wave 2; needs A1)
 - [x] [F6](docs/prs/F6.md) C API (wave 6; needs F1, F2)
 - [x] [F7](docs/prs/F7.md) GStreamer and PipeWire (wave 3; needs F2)
+- [ ] PV-REPIN-CHAIN (coordinator 2026-11-30; later row): photon-styx on Styx next with typed `StreamEnd::Reconfigured` and the control client's `mode_listing`, `switch_mode` and `set_isp_outputs`. The chain is Styx next, then an Eidos commit whose lock pins that Styx, then photon-styx pinned to both (it hands Styx frames to Eidos, so one Styx rev). Until then, photonvision branch `styx/photon-styx-reconfigured` (d72d1079, off the pv2027 pin 7543730c) talks to the newer service with the pinned crates (Styx 48186131, Eidos 1e1d0a3c): `Unknown(4)` for Reconfigured, and `modes`, `mode` and `isp` as control-socket lines. It also runs unchanged against the old service. Image and live-service checks are the coordinator's.
 
 ## G. Tools
 
@@ -106,6 +114,8 @@ Styx tests against simulated drivers of its own (crate `styx-sim`, and until X15
 
 - [x] S0 (now): X15, the nine test copies replaced by `styx-sim`, with a gate check that refuses a second definition. The pacing stays as it is, marked: no second copy of the frame-period arithmetic is written in Styx.
 - [ ] S1, after Lemnos SIM1 series 1 is in Styx's lock (buses and dma-buf streams under `lemnosd --sim`, sequence counting dropped starts, ideal-start timestamps, the `sim.camera/1` control contract, the OV9782 register model with the real driver, the synthetic data-described sensor with small modes, the real receiver and back end over simulated hardware with the ordering scheduler and the per-job record, two or more chains per board, usable outside test trees and on aarch64): delete `styx-sim`'s simulated sensor, receiver and back end. Every test that used them runs on Lemnos's: the camera crates, the service, the C API, the measure tool, the examples' `--sim`, the emulated dry run of board binaries. Tests that assert order or no gaps use the virtual clock; end-to-end tests on the real clock assert invariants only.
+- [ ] BE-FAIRNESS (coordinator 2026-11-30; **start only once Lemnos's SHARED-BE is on Lemnos next**): Lemnos shares one PiSP back end between cameras through one ring, run FIFO in the order the consumer posts; fairness is the consumer's (Styx's service). Styx's dual-camera service alternates back-end jobs fairly between its cameras. A stalled or gone camera never holds the other one up: nothing is posted for it. `busy` and identity-mismatch job ends are handled without dropping the stream. Tests on the Lemnos sim: two cameras at 60 fps; pause cam1 and cam0 holds its full rate.
+- Note for S1 (2026-11-30): the Lemnos sim's rendering law is `SimInfo.law` 1 = LEMNOS-BLACK64 (code = 64 + light x sens x 0.5 x (exp_us/10000) x (gain_code/16) x 959, clamped to 0..1023). Light 1.0 at 10 ms and 1x reads 543.5 there and 511.5 under styx-sim's law. Tests that read codes take the law by name from `info`; ISP tests set black level 64.
   - **Gate not met (Lemnos's answer, 2026-11-23).** e199fcb9 has everything above except three rows Lemnos has queued after its board-path rows: SIM-PISP-INSTANCE (two or more PiSP chains per process), SIM-SYNTH-SENSOR (sensor modes given as data, small sizes) and SIM-CAMERA-CONTRACT (`sim.camera/1`). `lemnos-camera-sim` as a git dev-dependency at the locked Lemnos rev is the intended use.
   - Done in one pass once the three land (coordinator 2026-11-23). A partial move would delete nothing and leave two simulators side by side.
 - [ ] S2, after series 2 (the front end over the real driver with statistics in the real layout that follow exposure x gain; embedded registers on the synthetic sensor; the codec block and the scaler, consumer-reachable): delete the simulated front end and ISP statistics, the simulated PiSP in `crates/isp/pisp/tests`, and the simulated codec block and scaler in `crates/codec/*/tests`. The control schedule is proven against embedded registers.
@@ -129,40 +139,93 @@ Ordered by the coordinator; parked rows are recorded, not worked.
 - [x] P5 CONTROLS-WAIT-NOT-POLL: measured in proof 2, item W (2026-11-23, Raze #2). Each watcher adds 0.1% of a core and 21 wakes/s to the service, against its idle 13.1% and 930 wakes/s; each watcher costs 0.14% itself. Negligible, so the 100 ms poll stays and no wait request is added. The original row: measure the service's idle CPU and wakes with 0, 1 and 2 `wait_controls_change` watchers on one camera (proof 2 sheet, item W).
   - If the cost is not negligible, add a wait the service answers: `wait <id> <seq> <timeout>`, or the seq on the frame socket. Not a different poll period.
 - [ ] P6 (GAP 3, parked) A run-time request for N pyramid levels.
-- [ ] P7 (GAP 4, parked) A replay source inside the service, serving a recording as a camera.
-- [ ] P8 (GAP 6, parked) PNG replay.
+- [x] P7 (GAP 4, unparked 2026-11-30) A replay source inside the service, serving a recording as a camera. styx-service feature `replay` (off by default; without it `[camera.<id>] replay` is refused by name): `replay = "<file.styxrec>"`, `replay_repeat`. The frames come from memfd buffers (`Replay::with_memory`), restamped from id 0 on `CLOCK_MONOTONIC` at the open (`Replay::restamp_from`), paced to the recorded spacing, published like any camera's (`owner=replay`). Controls are refused. The end stops the camera (a manual `start` plays it again); with `replay_repeat` it plays on from the same pool (`Replay::restart`), ids and times carrying on. A file that cannot be read backs off like a failing camera. Tests: crates/out/service/tests/replay.rs. Also fixed: a socket bound after the producer started no longer resets `publish=publishing` to `waiting`.
+- [x] P8 (GAP 6, unparked 2026-11-30) PNG replay. `styx_record::PngFolder` (styx-record feature `png`, off by default): a folder's `.png` images in name order, one frame each at a given rate, decoded by the `png` crate (pinned `=0.18.1`, crates.io checksum 60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61, recorded in Cargo.toml and Cargo.lock) straight into the frame buffers. Grey images give `GREY` frames, colour (RGB, RGBA, palette) `RGB3`; 16-bit keeps the high byte, alpha is dropped; another size, or colour in a grey folder, refused naming the file. The service serves a folder named by `replay` with its feature `replay-png`, at `fps_milli` (default 30). The decoder allocates its own state per image (stated in the module docs); nothing else does. Tests: record tests/png_folder.rs, service tests/replay.rs.
 - [x] P9a Sensor data in `styxrec` (format version 2): `Recorder::declare` / `sample`, `ClockPair` / `monotonic_from_boottime`, `Replay::next_item` (timestamp order, one frame of lookahead, late samples counted), v1 still read. Host cost in docs/guide/tools.md; the Raze figures are owed (kit /mnt/ssd-samsung/styx-targets/p9a-kit).
 - [x] P9b `export_mcap` (lz4 by default; message indexes and summary), data channels as MCAP channels with encoding, schema and metadata; round trip through the `mcap` crate and `import_mcap` (tests/mcap_export.rs). Import keeps data topics as channels, moves `CLOCK_BOOTTIME` times by `/styx/clock`, counts what it drops in `ImportStats::losses`; zstd still refused.
 - [x] P9c The `styx-record` command: `info` (header, channels with clocks and counts, frames, clean / not finished / truncated), `export` and `import` printing the counts and losses (`ExportStats::losses` new; data sequences count as lost only when not the channel's count). Static aarch64 musl build checked under qemu, byte-identical output to x86_64 (tests/cli.rs).
 - [x] P9d `Replay::next_item` linear when its sample queue stays full (samples-only recordings, long gaps between frames): the queued byte count kept instead of summed per call, the queue a `VecDeque`, and the arena left with room for the queue again after a pack. A 57 MB recording of 210 000 samples: `styx-record info` 25.6 s -> 0.07 s (x86_64); tests/channels.rs `samples_only_replay_is_linear`.
-- [ ] RECORD-WRITEBACK (facts first, no design) What the recorder does when a write blocks: `Recorder` has no queue and no drop policy; `record` blocks its thread for as long as the kernel holds the write, and frames are dropped upstream (a producer's pool, or `ReaderStats::skipped` / `ConsumerFault` on the camera socket). Host SSD: longest `record` 26-27 ms, drops in 2 of 8 runs.
+- [x] RECORD-WRITEBACK (facts first; design approved by the coordinator 2026-11-30, built) What the recorder does when a write blocks: `Recorder` has no queue and no drop policy; `record` blocks its thread for as long as the kernel holds the write, and frames are dropped upstream (a producer's pool, or `ReaderStats::skipped` / `ConsumerFault` on the camera socket). Host SSD: longest `record` 26-27 ms, drops in 2 of 8 runs.
   - **Raze #2 `/data`** (proof 2 item B, 2026-11-23, with the user's OK; eMMC BJTD4R, ext4, `dirty_ratio` 20):
     - one 20 s run wrote 2.17 GB;
     - **280 of 2400 frames dropped (11.7%)**;
     - **the longest `record` blocked 2195 ms**, with 3 records over a frame interval;
     - Dirty reached 504 MB.
-  - The facts are complete. **Open:** what the recorder should do about it (no design yet; the user or coordinator decides whether one is wanted).
+  - Done: `QueuedRecorder` (format v3). A bounded queue in bytes and a writer thread: the calls never wait for the disk; frames drop before samples, the header, end and declarations never; each drop counted in `stats()` and as a gap record (`Item::Gap`, `Replay::recorder_dropped`); `SyncMode::Fdatasync` every 8 MiB keeps dirty pages down. Queue: 64 MiB in the library, `WriteBehind::for_this_machine()` = min(256 MiB, MemTotal / 8) for a recording program, logged. Proof on the host with a held sink (tests/queued.rs): exact drops while held, a 2.2 s stall at 120 fps with the longest call 0.09 ms and every drop named by a gap; real file to NVMe, 10 s: `Recorder` 33/1200 dropped, longest 98.3 ms, Dirty 1139 MiB; queued 0 dropped, longest 1.9 ms, Dirty 102 MiB (docs/guide/tools.md). Board check owed.
+
+- [ ] RECORD-SYNC-RANGE (coordinator 2026-11-30): **built, the board measurement owed.**
+  - The code: `SyncMode::SyncRange { every_bytes }` and `Sink::write_back`, whose default is `sync`.
+    `FileSink` on Linux starts write-out of the window just written, waits for the window before it,
+    and drops that one from the cache. There is one `fdatasync` at the end.
+  - rustix carries `sync_file_range` from `vendor/rustix`: 1.1.6 plus the `src/` half of upstream PR
+    bytecodealliance/rustix#1718, through `[patch.crates-io]`. That PR is open and mergeable, so there
+    is nothing to open. `vendor/rustix/upstream/PR.md` has a comment the user may post.
+  - The checks: `cargo check` on x86_64 gnu and musl, aarch64, armv7, riscv64 and the libc backend.
+    The tests are in `tests/sync_range.rs` and in `tests/queued.rs` (`sync_range_writes_back_each_window…`).
+  - `channel_cost stream FILE 10 imu-batch queued-range` measures it.
+  - Host, directional only: two runs each, load 19-20, nice 10. `queued` and `queued-range` both took
+    1200/1200 frames. The longest sync was 7.4 and 293 ms against 55 and 89 ms. `Dirty` was about 400 MiB
+    from the host's other work, so the host does not separate the two.
+  - **Owed:** the board run (Raze #2 `/data`, `queued` against `queued-range`: drops, longest call, longest
+    sync, `Dirty` at most) decides the default. It is in the board-check list. Drop the vendor copy when
+    a rustix release has the call.
+
+## Board checks owed (for when a board is back; one run)
+
+Written and green off-board; each needs a board to close. Raze #2 unless named.
+
+- Q1 (fix 4): a manual exposure set for frame F is in effect on F (Q14's FRAME-POST;
+  the sim's starved proof was 0 of 40). Proof 2 sheet item M.2.
+- Q3 (fix 3): `awb_outside=` is set under a light below 2860 K (proof 2's 2435 K room light), and
+  `-` under a light on the curve. Both routes (`isp=pisp`, `isp=soft`).
+- Q4 (A.1): `isp_start_skipped=` equals the start-up skips (2 in proof 2) and `isp_made` made =
+  asked - `isp_start_skipped` over a clean run.
+- RECORD-SYNC-RANGE: `channel_cost stream /data/x 10 imu-batch queued` against `queued-range` on Raze #2
+  `/data` (drops, longest call, longest sync, `Dirty` at most). It decides `SyncMode`'s default.
+- Q2 (fix 5): the service's statistics share on PiSP against the 2% bar now that the cut has landed
+  (bytes count, no widen). Run `raw8_stats_cost` in release on the CM5, then service L.4, broken
+  down (unpack, 3A loop).
+- Q5: the receiver's `stop_us` against `bound_us` (Lemnos's driver; Styx reports).
+- Q8: the mode-4 frame on pin 15's image (Lemnos's Bayer fix e199fcb9).
+- Q9: M33's reattach, first frame after a reattach with no standby (Raze #2 slot).
+- Q11: OV9782 colour tuning from a chart (the user sets the chart up).
+- Q6: `styx-measure read --control` on the board fills `service_camera` (or its `note` says why).
+- Q7: mode 4 at its own 259.787 fps (`fps_milli = 259787`, and with no `fps_milli`) streams on the
+  board, with the start's log line.
+- RECORD-WRITEBACK: on Raze #2 `/data`, `channel_cost stream /data/run.styxrec 20 imu-batch queued` (and `plain` beside it):
+  the stall with `fdatasync` every 8 MiB (the 2195 ms came from 504 MB of Dirty piling up;
+  measure the stall before anyone raises the queue), frames dropped against 280/2400, Dirty at
+  most, and the logged queue rule. Then the CM5's copy cost: the recorder thread's CPU per frame,
+  queued against plain (one 1 MB memcpy a frame).
+- H1: P3-2's and P3-4's dev column (an image with V4L2 nodes, or the user drops the column).
+- H2b: ZERO 3E rk-mpp encode run (after Lemnos states the VEPU540 encodings).
+- H3: K230D built-in camera (a K230D slot).
 
 ## Q. Proof 2's misses (Raze #2, 2026-11-23) and the remaining list's open rows
 
 Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). Image raze-base dev.1406-b94d9b84, kit from next efab3cf0. Written down for when work resumes; no fixes yet.
 
-- [ ] Q1 (fix 4) A manual exposure lands one frame late. Set for frame F, the exposure is 4000 us from F+1 on; F keeps AE's value; nothing before F has it (proof 1: the same).
-- [ ] Q2 (fix 5) The service's statistics share on PiSP is 3.39% of a core against the 2% bar. CPU per frame is 2.351 ms with statistics every frame and 1.504 ms at 1 in 4. Counting alone is 1.65% (R), and 2.07% with the unpack. **Break down the rest:** the unpack and the 3A loop. The soft route's 0.08% is not a valid reading, since that route is CPU-bound and the cost shows as fewer frames made.
-- [ ] Q3 (fix 3) `awb_outside` stays `-` at 2435 K, below the tuning's warm end (2860 K), on both routes. The gains go the right way (934/2875).
-- [ ] Q4 (A.1) `isp_made` reads 1376/1378: `isp_skipped=2`, the two start-up frames, constant. The expected count should take the skipped start frames into account.
+- [ ] Q1 (fix 4) A manual exposure lands one frame late. Set for frame F, the exposure is 4000 us from F+1 on; F keeps AE's value; nothing before F has it (proof 1: the same). **Sim (2026-11-30): frame-exact through the whole service.** `tests/aaa.rs` `manual_values_win_from_their_frame_and_auto_gives_them_back` runs the service on the sim with the soft ISP and statistics 1 in 4. It sets exposure 3000 for F = now + 30. Every frame from F has 3000 (to the line), and no frame before F has it. The capture side posts the value timed from the sensor's exposure delay (3f42bed7), so frames the loop skips do not move it. The board's one frame late is therefore below Styx's schedule: either the sensor's real exposure delay is one more than the delay it declares (the OV9782 driver's, Lemnos's), or the board's frame ids are one off from the sensor's frames. **Board run to split them:** set exposure for F with AE off and compare two things for F-1, F and F+1. One is the value `in_force` and the frame's metadata report. The other is the sensor's register read back at each frame start (Lemnos's driver log, or embedded data once S2 has it). If the register changes at F's start but brightness changes at F+1, the delay is one short; if both change at F+1, the frame ids are off.
+- [ ] Q2 (fix 5) The service's statistics share on PiSP is 3.39% of a core against the 2% bar. CPU per frame is 2.351 ms with statistics every frame and 1.504 ms at 1 in 4. Counting alone is 1.65% (R), and 2.07% with the unpack. **Break down the rest:** the unpack and the 3A loop. The soft route's 0.08% is not a valid reading, since that route is CPU-bound and the cost shows as fewer frames made. **Cut (host, directional):** the PiSP input pass hands 8-bit Bayer rows to `BayerStats::add_row_u8` as bytes, with no widening copy, and the count is redone: only the counted quads' upper samples are stored; zone runs are worked out once in `new()` instead of a zone check per quad; R, G, G and B positions are fixed per CFA at compile time; and the inner loop is a free function over slices, so a histogram store reloads no field. On the host, 1280x800 RAW8 at the default 4x2 sampling went from 250-252 us/frame (old count, widened rows) to 179-194 (new count, bytes), alternated twice in one load window (load 20-22, nice 10). At 2x2 it went from 494-498 to 357-387. The widen alone was about 3%; most of the gain is the count. `raw8_stats_cost` (ignored) measures it. The board check is in the list above.
+- [x] Q3 (fix 3) `awb_outside` stays `-` at 2435 K, below the tuning's warm end (2860 K), on both routes. The gains go the right way (934/2875). Cause: `outside` was said only when the prior chose (too few zones fit); the auto mode's range (from 2500 K) carries the curve on past its last point (2860 K), where the zones fit, so the data chose 2446 K and nothing was said. Now a temperature past the curve's measured ends is said too, the estimate standing (`known_frames::a_light_just_past_the_curves_warm_end_is_said_to_be_outside`, both routes; red before). Board check owed.
+- [x] Q4 (A.1) `isp_made` reads 1376/1378: `isp_skipped=2`, the two start-up frames, constant. The expected count should take the skipped start frames into account. Done: `isp_start_skipped=` (after `isp_skipped=`) counts the skips of each attempt's start, before its ISP thread made its first picture; a count of every frame made from the start expects `asked - isp_start_skipped` (`slot::tests::skips_before_an_attempts_first_picture_are_the_starts_and_later_ones_are_not`; docs/guide/isp.md). Board check owed: proof A.1 reads `isp_start_skipped=2` and made = asked - 2.
 - [ ] Q5 The receiver's `stop_us` is above `bound_us` (252-272 ms against 250 ms) in F.4 and F.6, with no log line and `stop idle`. Lemnos's driver; Styx reports it.
-- [ ] Q6 `styx-measure read` leaves its service fields empty (`service_camera` null, `service_ns_per_frame`, requested, achieved, measured service), even with `--control`.
-- [ ] Q7 The service refuses `fps_milli` above 240000, and refuses it missing. Mode 4's own 259.787 fps should be accepted, and a missing rate should mean the mode's own.
+- [x] Q6 `styx-measure read` leaves its service fields empty (`service_camera` null, `service_ns_per_frame`, requested, achieved, measured service), even with `--control`. The camera was found only by `--socket` written as the service writes it; another spelling of the same socket (relative, a symlink, `/var/run`) found none, and every service field was null with no word. Now the same file (device, inode) is found too, and with no camera the report says why (`service_camera.note`, and a table row) with the sockets the service lists (`control::socket_tests::a_socket_spelled_otherwise_finds_its_camera_as_the_same_file`; red before with name-only matching). The board run's own cause is not on record; the board check is in the list above.
+- [x] Q7 The service refuses `fps_milli` above 240000, and refuses it missing. Mode 4's own 259.787 fps should be accepted, and a missing rate should mean the mode's own. Cause: `Control::FrameRate`'s generic range (1 to 240 fps) was checked on the native start's initial rate before the mode was asked. The cap is removed (coordinator 2026-11-30): the mode alone bounds a rate, a rate past its ceiling answered at the ceiling and said, as before. No `fps_milli` asks for no rate: the chosen mode runs at its shortest frame; each start logs the mode and rate (`frame_rate::a_rate_past_240_fps_is_bounded_by_the_mode_alone`, red before with `OutOfRange { max: 240000, value: 259787 }`; `service::a_native_camera_with_no_rate_asked_runs_its_mode_at_the_modes_own_rate`).
 - [ ] Q8 (D, Lemnos's) The mode-4 frame (640x400 pBAA) has every odd row at black and no Bayer along a row. That image predates e199fcb9's Bayer fix, so the frame is re-checked on pin 15's image.
 - [ ] Q9 (L-32/33) M33's reattach: the first frame after a reattach with no standby, and its time. **Blocked:** a Raze #2 slot (R-PASS 2 ran one lifetime, so the reattach half was not run).
 - [ ] Q10 (L-34) The lend path's board proof needs a live FE path upstream of the back end. Code is done; **parked** (out of scope, coordinator 2026-11-21).
 - [ ] Q11 (C-T) OV9782 colour tuning (black level, AWB, CCM) from a chart. **Blocked:** the user sets up the chart.
-- [ ] Q12 A rate asked above the camera's ceiling allocates on the frame path. The service's steady test
+- [x] Q12 A rate asked above the camera's ceiling allocates on the frame path. The service's steady test
   (`crates/out/service/tests/steady.rs`) with `fps_milli = 240000` against the simulated camera (it
   clamps to 120 fps) counted 953 allocations in 953 steady frames, one in every frame window; at
   60000 it counts 0 (2026-11-24). Found while shortening tests; held: speed is the only work now.
-- [ ] Q13 `styx-measure` `readers::keep_and_stall_readers_against_the_share_of_two` failed once
+  Fixed (2026-11-28): the session compared the exposure report every frame by building one, which
+  cloned the clamp's text (`Clamp::text`, clamp.rs:44) whenever the exposure was clamped, as it
+  is at a rate above the ceiling; `NativeControls::exposure_report_is` compares in place, and a
+  report is made only when it changed. steady.rs runs at 240000 too: 951 allocations in 951
+  steady frames before, 0 after.
+- [x] Q13 `styx-measure` `readers::keep_and_stall_readers_against_the_share_of_two` failed once
   (`crates/tools/measure/tests/readers.rs:126`: "the reader keeping 2 runs on ... it held a frame
   past the keep window ... after 290 frames delivered; frames held at the cut: 2"): the pair's
   reader keeping 2 was cut, not the stalled one. All-features runs with the slow tests started
@@ -171,7 +234,16 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   89-114). Cause not shown: a reproduction must give that line
   and message. Since the wrong reader was cut, it may be a race in the service's choice of which
   reader to cut, not only an effect of test order. Held: speed is the only work now.
-- [ ] Q14 `styx-service` `aaa` `the_3a_loop_on_the_simulated_camera` failed once
+  Reproduced (2026-11-28, logs/q14/old-5.log, newA-6.log: the workspace's tests under nextest at
+  52 threads on 5 cores, 2 in 40 runs, load 44-80, nice 10): readers.rs:121, the stalled reader
+  ended on the time with 1 frame, and the service cut the keeper. The service's choice is its
+  rule (the reader holding the oldest frame past the window); the test's order was the race: the
+  keeper started first, and a keeper slow to read still held two frames older than the one the
+  stalled reader took. The test starts the keeper only once the stalled reader says it stalled
+  (`styx-measure` prints "reader stalled: holding N frames"): a reader's first frame is the
+  newest published, so the stalled reader's frame is then the oldest whenever the share is
+  exceeded. 0 in 40 runs after (logs/q14/after-*.log).
+- [x] Q14 `styx-service` `aaa` `the_3a_loop_on_the_simulated_camera` failed once
   (`crates/out/service/tests/aaa.rs:421`: "the manual exposure, to the line: 16444"): a manual
   exposure of 3000 us set for frame F (30 frames ahead) was not in effect at the first frame from F,
   which still had AE's 16444. 1 failure in 3 all-features runs at `--test-threads 78` (load
@@ -182,4 +254,129 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   shown to be the same cause. The gate runs one test per core because of it. Cause not shown: a
   reproduction must give that line and message; it may be the set arriving after F under load
   (a test timing) or the frame-addressed control applied late (the service). Held: speed is the
-  only work now.
+  only work now. Also alone (2026-11-27, 20 runs of this test only, load 71-109, nice 10, not
+  starved): the first line again ("the manual exposure, to the line: 16444", aaa.rs:458 since the
+  Q15 diagnostics moved it) in 2 of 20 (logs/q15/run-15.log, run-20.log), about 1 s in.
+  Cause shown (2026-11-28, traced posts in logs/q14/: the workspace's tests under nextest at 52
+  threads on 5 cores): the manual value is posted in the right frame by Styx's count (F - delay)
+  and Lemnos answers a landing one frame late (old-10: posted at 39 for 41, landed 42; newA-7:
+  gain posted at 131 for 132, landed 133). By the sensor contract a post lands at the frame its
+  write completes in plus the delay; a post written in the last frame that lands it on F
+  completes in the next frame when the capture thread is held off the CPU past a frame start, and
+  lands on F + 1. Not fixable in Styx: posting earlier lands it early, and there is no
+  frame-addressed post in the sensor contract. Tried and not kept: deciding posts on the
+  receiver's frame-start count instead of the frame handed out (a frame handed out behind the
+  sensor); in 12 + 12 alternating starved runs it gave 2 failures and 14 late landings against
+  0 and 4 (the extra receiver call before each post widens the window). What would fix it: a
+  frame-addressed post (the driver holds the values and writes them at the start of F - delay),
+  in Lemnos, or a capture thread the scheduler does not hold off (a priority the user grants).
+  Rate seen: 1 in 16 and 0 in 12 starved runs before; 1 in 40 after the Q12/Q13 batch (no change
+  to this path). The test stays as it is.
+  Fixed (2026-11-28) with Lemnos FRAME-POST (`post_values_for`, method 19): a request whose
+  write frame is still to come is posted for its frame as soon as it is made, and the driver
+  writes it at the start of F - delay itself (`NativeControls::post_ahead`; the lanes keep it as
+  sent and record it when its frame comes; a late post a value sent ahead lands over is
+  superseded). A sensor that answers `NOT_SUPPORTED` is posted to in the write frame as before.
+  The manual value is posted as soon as it is set (the 2-frame margin is gone). The simulated
+  sensor (`paced.rs`) holds posts per write frame and lane and writes them as the receiver starts
+  that frame. Fail-before: `landing::a_value_posted_for_its_frame_lands_on_it_however_late_the_
+  capture_thread_runs` (the capture thread held off 1-4 frames past the write frame, delays 1-3)
+  is red with frame posts off (landing.rs:254, delay 1 hold 1) and green on. Starved proof (the
+  workspace's tests under nextest at 52 threads on cores 6-10, nice 10, load 51-107): this test
+  failed 11 of 40 runs before (aaa.rs:458 x8, aaa.rs:489 x3; logs/pw/p-*.log) and 0 of 40 after
+  (logs/q14p/q-*.log).
+  The same runs had one red not seen before, `styx-control-client` `client.rs:243`
+  (`an_answer_past_the_limits_is_a_protocol_error`: `Timeout`, not `Protocol`, at load 94-107, the
+  set's highest): a wall-clock assert against the client's short test timeout, in code this does
+  not touch. The sixth load-sensitive assert (coordinator, 2026-11-28): channels.rs:486,
+  isp.rs:552, reconnect.rs:136, read.rs:231, isp.rs:445, client.rs:243.
+
+- [x] Q15 `styx-service` `aaa` `the_3a_loop_on_the_simulated_camera` failed once at
+  `crates/out/service/tests/aaa.rs:528` ("the ISP thread allocates nothing per frame": left 6,
+  right 0; "passes=60 isp_thread_allocations=6", wb_gains 1000/1000), 3.5 s in, in a gate at load
+  75-109, nice 10, one test per core (2026-11-27, logs/b13-gate2.log; the change gated touched only
+  the gate's scripts). A third line of the same test after Q14's two; first seen. Held: a product
+  fault, and speed is the only work. Cause not shown: a reproduction must give that line and count.
+  Since then the test prints, when this check fails, each ISP-thread allocation of the checked
+  window with its size, the frame the test was waiting for and a backtrace (test-only).
+  Cause named (2026-11-27, logs/q15/run-6.log: the test alone, 20 runs at load 71-109, nice 10;
+  1 failure, the same check and count, 6): product code. A frame the ISP thread missed under load
+  (`missed > 0 || !made` in the pace, `crates/out/service/src/isp.rs`) starts the "ISP short"
+  status: `write!` into the pace's text grows it from empty (8, 16, 32, 64, 134 bytes, isp.rs:472),
+  and `Slot::set_text` copies it with `to_string` (134 bytes, slot.rs:417, from isp.rs:840). All 6
+  while waiting for frame 49. That allocation fixed (user-approved, 2026-11-27): the pace's text
+  is made with room for the longest when the ISP thread starts, and the status keeps the text's
+  buffer through a clear (`Slot::isp_short`); the unit test `going_short_and_back_allocates_nothing`
+  (isp.rs) counts 10 allocations before, 0 after. The aaa allocation check was green in every
+  starved run since (2026-11-28: 40 runs, the workspace's tests under nextest at 52 threads on
+  5 cores, load 41-86, nice 10; logs/q14/after-*.log).
+- [x] Q16 `styx-service` `isp` `the_processed_stream_on_the_simulated_back_end` failed once at
+  `crates/out/service/tests/isp.rs:445` (`largest_gap(&steady) <= 1`: ids 50 -> 53) in a starved
+  run (logs/q14/after-28.log, load 81-86). Cause shown (2026-11-28, the assert's message given the
+  status counts and the reader's own, 40 starved runs: the workspace's tests under nextest at 52
+  threads on cores 6-10, load 37-96, nice 10; logs/gap/g-*.log; 4 failures): the machine. Every
+  missing id was skipped at the ISP hand-off (`isp_skipped` moved by exactly the missing ids);
+  none was dropped after it (`isp_dropped` 0, `skipped` 0, `lemnos_skipped` 0, the reader skipped
+  0, queued 0). A frame is skipped there when the hand-off is full: 2 waiting and 1 in hand, at
+  120 fps the ISP thread off the CPU for about 25 ms (33 ms for a gap of 2). The depth is the most
+  the pool leaves while the raw stream keeps its reserve (`isp::hold_for`), so the frames could
+  not be made. The assert stays as it is (the diagnostics were not kept: the load-sensitive
+  asserts are not edited). The load-sensitive asserts, five now: channels.rs:486, isp.rs:552,
+  reconnect.rs:136, read.rs:231, isp.rs:445. A red one is reported with the load, not rerun.
+- [ ] Q17 `styx-pipewire` `stalled` `a_full_ring_sends_its_oldest_frame_again…` failed once in
+  40 starved runs (logs/gap/g-12.log): the consumer took 21 of its buffers in the 60 s limit, the
+  stall cycles normal (3 each), one link failure (ENOENT) at the start. Not reproduced
+  (2026-11-28, 40 more starved runs, the same setup as Q16: logs/pw/p-*.log): 40 passed in
+  1.4-3.7 s (median 1.7). The diagnostics are kept: the assert now gives the time taken and the
+  producer's attempts and empty-ring count, each buffer the time it was let go (`at_ms`), and the
+  proof line the last one's time, so a next failure shows whether the consumer was slow or the
+  producer had nothing to hand. Open until it shows again.
+- [x] Q18 `styx-gst` `reconnect` `the_source_keeps_running_across_its_producer_going_away_and_coming_back`
+  failed at `crates/bridge/gst/tests/reconnect.rs:136` ("frames from the first producer: 0",
+  6.17 s) in a gate at load 27-53, nice 10 (2026-11-29, logs/ffs-gate1.log; the change gated was
+  styx-daedalus only, which styx-gst does not depend on). Fixed by its cause (coordinator,
+  2026-11-29). Cause: the test spawned the producer and pulled at once, so the source's first
+  attempt came before the bind and failed, and the source backed off (250 ms, 500, 1000); the
+  phase was a fixed 1.5 s pull, so a loaded machine that missed two or three attempts passed it
+  with no connect. Not reproduced red (the test alone, 5 runs at load 27, nice 10), but every one
+  of those runs shows the race: the first phase ended with `failures: 1`, ENOENT or ECONNREFUSED.
+  Now: the producer's start returns once it listens, each phase waits on its event (30 frames,
+  3 attempts) with a hang-only bound of six backoff caps (30 s: a phase waits at most three
+  backoff delays and a connect; twice that is left for load), and every assert's message gives
+  each phase's time, frames (count, first and last id) and status, and the source's status at the
+  panic. After: 5 runs alone, all green, the first phase with `failures: 0`.
+  The other five load-sensitive asserts, checked for the same pattern (a wall-clock budget
+  standing in for an event):
+  - `control-client` `client.rs:243` (`an_answer_past_the_limits_is_a_protocol_error`, now
+    line 246): the same pattern, fixed. `quick()`'s 500 ms deadline for the whole request stood in
+    for "the answer arrives"; at load the server was still writing its 4097 lines and the answer
+    was `Timeout`, not `Protocol`. Its deadline is now 30 s, a hang bound; the claim is the limits.
+  - `record` `channels.rs:486` (`samples_only_replay_is_linear`, `took < 2 s`): not the pattern.
+    The wall time is the claim (linear replay), so it can't wait on an event; making it
+    load-independent means measuring the cost another way (for example N against 2N). Later.
+  - `service` `isp.rs:445` (`largest_gap(&steady) <= 1`) and `isp.rs:556` (was 552, `at_switch <=
+    1`): not the pattern. They count frames the ISP hand-off skipped while its thread was off the
+    CPU (Q16: the machine). Later: account for those skips as `read.rs` does.
+  - `measure` `read.rs:231` (`gaps <= skipped`): not the pattern, and already load-aware (it only
+    asserts no gaps when the reader kept up).
+  - Not one of the six, but Q17's failure shows one link failure (ENOENT) at its start: possibly
+    the same producer-not-yet-bound race. Look there first when it shows again.
+  The load-sensitive asserts are four now: channels.rs:486, isp.rs:445, isp.rs:556, read.rs:231.
+- [x] Q19 Gate: steps stopped on wall-clock bounds under load (gate-s1a-2, 55fd3175, 2026-12-01).
+  The gate was red with every test passing (1305 passed, 12 skipped) and two steps stopped at their
+  wall bounds. Load1 99 at the start, 137 at the end (5-min 98.8 -> 133.7), nice 10, 26 CPUs.
+  - `bare:thumbv7em` "no_std builds": 180 s bound, stopped with seven of eight crates built
+    (aaa 45 s, controller 16, controls 58, format 19, frame 13, math 2, nostd-smoke 13; simd still
+    building). riscv32imac and riscv32imc were then not run. Starved: it built at its share.
+  - `host:checks` "one source for every shm crate": 60 s bound, stopped after printing its full
+    result ("7 shm crates, one source each; 144 Lemnos crates, all at 07d6f06b"). The script does
+    nothing after that line but exit (Python flushes at exit). The same script takes 1.4 s wall and
+    0.9 CPU-s at load 129 alone, and took 7 s in gate-s1a-1, so it spent well over its CPU need
+    waiting. On what is unknown: it captured cargo's stderr, where a lock wait or a fetch would show.
+  Fixed: bounds count fair-share seconds, min(1, CPUs / load1) per wall second, with a hard stop at
+  10x (docs/gate.md "Step bounds under load"). A stopped step logs its fair-share and wall seconds,
+  load1 at start and stop, and each process of its group with state, wchan and CPU; every step logs
+  load1 at start and end. one-shm.py lets cargo's stderr through and times each cargo call.
+  Not fixed here, seen in the same gate: filling the gate's cargo homes took 1,681 s
+  ("Updating git repository" for Lemnos and Orion, new revs) before any lane started; the lanes
+  ran 573 s. The fetch has no bound and no progress line.

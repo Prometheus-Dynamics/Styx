@@ -191,10 +191,11 @@ fn check_report(path: &std::path::Path, isp: bool) {
         let rate = json_f64(&v, &["rate", key]);
         assert!(near_120(rate), "{key} {rate}: {text}");
     }
-    // The backend runs at 119.967 fps (the frame length rounds to whole lines), so the reason says so.
+    // The synthetic sensor runs a 120 fps request at 119.994 fps (8 333 749 ns: the frame length
+    // rounds to whole lines), so the reason says so.
     let reason = v["rate"]["rate_reason"].as_str().unwrap_or_default();
     assert!(
-        reason.contains("whole lines") && reason.contains("119967"),
+        reason.contains("whole lines") && reason.contains("119994"),
         "{text}"
     );
     // The service's copies, from its status: none on the frame path.

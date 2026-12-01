@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -69,6 +69,9 @@ pub(crate) struct Shared {
     pub(crate) scan_wake: Mutex<()>,
     pub(crate) scan_cv: Condvar,
     pub(crate) workers: Mutex<Vec<JoinHandle<()>>>,
+    /// How long a control connection may sit idle, in milliseconds ([`crate::control::IDLE`]
+    /// unless a test shortened it with [`Service::set_control_idle`]).
+    pub(crate) control_idle_ms: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -145,9 +148,16 @@ impl Service {
             scan_wake: Mutex::new(()),
             scan_cv: Condvar::new(),
             workers: Mutex::new(Vec::new()),
+            control_idle_ms: AtomicU64::new(crate::control::IDLE.as_millis() as u64),
         });
         for id in &config.cameras {
             ensure_slot(&shared, id).map_err(Error::Io)?;
+        }
+        // A recording served as a camera is never listed by a scan: its slot is made here.
+        for (id, settings) in &config.camera {
+            if settings.replay.is_some() {
+                ensure_slot(&shared, id).map_err(Error::Io)?;
+            }
         }
 
         let scan_shared = Arc::clone(&shared);
@@ -167,6 +177,15 @@ impl Service {
             supervisor: Some(supervisor),
             server: Some(server),
         })
+    }
+
+    /// Test only: how long a control connection may sit idle before the service hangs up
+    /// (2 s otherwise). For a test of the hang-up that should not wait 2 s; it applies to
+    /// connections accepted after the call.
+    #[doc(hidden)]
+    pub fn set_control_idle(&self, idle: Duration) {
+        let ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.shared.control_idle_ms.store(ms, Ordering::Relaxed);
     }
 
     /// The control socket's path.
@@ -230,15 +249,29 @@ fn supervise(shared: &Arc<Shared>, listers: &Listers) {
     }
 }
 
-/// Lists every backend and applies the chooser's plan to the slots.
+/// Lists the configured backends (`Config::listed`) and applies the chooser's plan to the slots.
+/// A backend that is not listed is not asked: its lister does not run.
 fn scan(shared: &Arc<Shared>, listers: &Listers) {
     let mut errors: Vec<String> = Vec::new();
     let mut failed = [false; 3];
-    let native = list(&mut errors, &mut failed[0], || listers.native.list_native());
-    let libcamera = list(&mut errors, &mut failed[1], || {
-        listers.libcamera.list_libcamera()
-    });
-    let v4l2 = list(&mut errors, &mut failed[2], || listers.v4l2.list_v4l2());
+    let listed = shared.config.listed();
+    let native = if listed.native {
+        list(&mut errors, &mut failed[0], || listers.native.list_native())
+    } else {
+        Vec::new()
+    };
+    let libcamera = if listed.libcamera {
+        list(&mut errors, &mut failed[1], || {
+            listers.libcamera.list_libcamera()
+        })
+    } else {
+        Vec::new()
+    };
+    let v4l2 = if listed.v4l2 {
+        list(&mut errors, &mut failed[2], || listers.v4l2.list_v4l2())
+    } else {
+        Vec::new()
+    };
 
     let present = |name: &str| {
         native
@@ -270,6 +303,10 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
                 if !config.cameras.is_empty() && !config.cameras.contains(&selected.id) {
                     continue;
                 }
+                // A recording served under this name is not the device a scan lists.
+                if replayed(config, &selected.id) {
+                    continue;
+                }
                 if ensure_slot(shared, &selected.id).is_err() {
                     errors.push(format!("camera {}: no worker thread", selected.id));
                     continue;
@@ -282,7 +319,7 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
             // A camera no scan lists is absent, unless its backend could not list at all this
             // time: then the last selection stands, and the attempt reports the backend's error.
             for slot in lock(&shared.slots).values() {
-                if listed.contains(&slot.id) {
+                if listed.contains(&slot.id) || slot.settings.replay.is_some() {
                     continue;
                 }
                 let keep = slot
@@ -296,6 +333,11 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
         Err(e) => errors.push(e.to_string()),
     }
     *lock(&shared.scan_errors) = errors.join("; ");
+}
+
+/// Whether camera `id` is a recording the config serves (`replay`).
+fn replayed(config: &Config, id: &str) -> bool {
+    config.camera.get(id).is_some_and(|c| c.replay.is_some())
 }
 
 fn backend_index(backend: Backend) -> usize {
@@ -539,17 +581,67 @@ const READER_LIMITS: Limits = Limits {
     max_hold: None,
 };
 
-/// The Lemnos daemon as a native lister: connects, lists, and disconnects on each scan.
-#[derive(Debug, Clone)]
+/// The name of the native lister's connection to the Lemnos daemon, apart from the cameras' own
+/// (`worker::CLIENT_NAME`).
+pub const SCAN_CLIENT_NAME: &str = "styx-service-scan";
+
+/// The Lemnos daemon as a native lister. One connection, named [`SCAN_CLIENT_NAME`], is kept
+/// across scans and asked on each; it is made again only after a scan on it failed (the daemon
+/// went away), so a scan never churns connections.
 pub struct Daemon {
-    pub socket: PathBuf,
+    socket: PathBuf,
+    client: Mutex<Option<styx_lemnos::Client>>,
+    connects: AtomicU64,
+}
+
+impl Daemon {
+    /// A lister of the daemon at `socket`. It connects at its first scan.
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        Self {
+            socket: socket.into(),
+            client: Mutex::new(None),
+            connects: AtomicU64::new(0),
+        }
+    }
+
+    /// The daemon's socket.
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    /// The connections made so far: one while the daemon stays up.
+    pub fn connects(&self) -> u64 {
+        self.connects.load(Ordering::Relaxed)
+    }
+}
+
+impl fmt::Debug for Daemon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Daemon")
+            .field("socket", &self.socket)
+            .field("connects", &self.connects())
+            .finish_non_exhaustive()
+    }
 }
 
 impl NativeLister for Daemon {
     fn list_native(&self) -> Result<Vec<Listed>, ListError> {
-        let client = styx_lemnos::Client::connect(&self.socket, crate::worker::CLIENT_NAME)
-            .map_err(|e| ListError::new(Backend::Native, format!("lemnos: {e}")))?;
-        styx_select::real::Lemnos { client: &client }.list_native()
+        let mut client = lock(&self.client);
+        let connected = match client.take() {
+            Some(c) => c,
+            None => {
+                let made = styx_lemnos::Client::connect(&self.socket, SCAN_CLIENT_NAME)
+                    .map_err(|e| ListError::new(Backend::Native, format!("lemnos: {e}")))?;
+                self.connects.fetch_add(1, Ordering::Relaxed);
+                made
+            }
+        };
+        let listed = styx_select::real::Lemnos { client: &connected }.list_native();
+        // A failed scan drops the connection (the daemon may have gone): the next one connects.
+        if listed.is_ok() {
+            *client = Some(connected);
+        }
+        listed
     }
 }
 

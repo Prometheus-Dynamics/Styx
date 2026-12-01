@@ -20,6 +20,12 @@
 //!   either goes out on the same producer and its readers stay connected when the camera switches
 //!   between them. A back-end buffer stays held (its lease kept here) until the producer and its
 //!   readers have let the frame go.
+//! - **Outputs of one ISP job share the entry id.** Every output's frame is entered with its raw
+//!   frame's id and time (the ring entry's `id` and `timestamp_ns`), on the back end and on the
+//!   soft ISP alike, so a reader of `.isp0.sock` and `.isp1.sock` pairs the two pictures of one job
+//!   by `id` (a pyramid's levels). Each output publishes on its own: one may drop a frame the other
+//!   published (no free buffer, a slow reader), so a pairing drops a frame with no partner and does
+//!   not wait for it; a camera restart starts the ids again.
 //! - **Which ISP made a frame.** Each frame's metadata says so ([`MadeBy`]); the producer's state
 //!   page carries the ISP in force, the switches, the refusals and the last reason with its time;
 //!   the camera's status line carries the same.
@@ -39,19 +45,19 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvErr
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use styx_controls::{FrameMetadata, MadeBy, WIRE_BYTES};
+use styx_controls::{FrameMetadata, Hop, MadeBy, WIRE_BYTES};
 use styx_format::{MediaFormat, Resolution};
 use styx_frame::{
     BufferMemory, BufferSize, FdMemory, FrameEntry, FrameLease, FramePool, Layouts, MemoryKind,
 };
 use styx_lemnos::{Client, DeviceEntry};
 use styx_pisp::back_end::image_layouts;
-use styx_pisp::{Ended, Geometry, InputForm, LiveIsp, Output, PispError};
+use styx_pisp::{BackEndBuilder, Ended, Geometry, InputForm, LiveIsp, Output, PispError};
 use styx_settings::IspSettings;
-use styx_socket::{Accepted, HandshakePlan, IspActive, IspState, Producer};
+use styx_socket::{Accepted, HandshakePlan, IspActive, IspState, Producer, StreamEnd};
 use styx_soft::{Options, SoftIspStage, StatsConfig};
 
-use crate::config::{IspMode, IspPlan};
+use crate::config::{IspMode, IspOutputs, IspPlan};
 use crate::isp_switch::{Route, Switcher};
 use crate::slot::Slot;
 
@@ -124,6 +130,12 @@ pub(crate) enum IspSocket {
         output: usize,
         planned: u64,
         accepted: Accepted,
+    },
+    /// Change the processed outputs at run time (`isp` on the control socket). The control
+    /// socket has set [`Slot::switching`]; the ISP thread answers and clears it.
+    Outputs {
+        asked: IspOutputs,
+        reply: crate::mode::SwitchReply,
     },
 }
 
@@ -246,17 +258,34 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     ctx.slot.isp_starting(ctx.plan.mode);
     let mut stage: Option<Stage> = None;
     let mut down = false;
+    // The outputs in force: the config's, or the ones set at run time.
+    let mut plan = ctx.plan;
+    // A run-time output change waiting for the next raw frame (it needs the frame's format).
+    let mut asked: Option<(IspOutputs, crate::mode::SwitchReply)> = None;
     loop {
         if let Some(why) = frames.refused() {
             ctx.slot.isp_down(&why, styx_socket::clock_ns());
             break;
         }
-        serve_readers(&sockets, stage.as_mut());
+        serve_readers(&sockets, stage.as_mut(), &mut asked);
         match frames.recv_timeout(FRAME_WAIT) {
             Ok(raw) => {
+                if let Some((outputs, reply)) = asked.take() {
+                    let answer = change_outputs(ctx, &mut stage, &mut plan, outputs, &raw);
+                    if answer.is_ok() {
+                        down = false;
+                    }
+                    let _ = reply.send(answer);
+                    ctx.slot
+                        .switching
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
                 if stage.is_none() && !down {
-                    match Stage::open(ctx, &raw) {
-                        Ok(opened) => stage = Some(opened),
+                    match Stage::open(ctx, plan, &raw) {
+                        Ok(opened) => {
+                            ctx.slot.isp_outputs_in_force(plan.outputs(), false);
+                            stage = Some(opened);
+                        }
                         Err(reason) => {
                             // No processed stream for this attempt: the reason is the status.
                             down = true;
@@ -274,13 +303,42 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
         }
     }
     ctx.slot.set_isp_route(None);
+    // A change that came in after the last frame: nothing was changed.
+    if let Some((_, reply)) = asked.take() {
+        let _ = reply.send(Err(
+            "the processed stream ended before the change; nothing changed".to_string(),
+        ));
+        ctx.slot
+            .switching
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
     if let Some(stage) = stage {
-        stage.close();
+        // What the 3A loop settled on, for a mode switch's next attempt (the worker drops it
+        // before any other attempt).
+        ctx.slot
+            .aaa
+            .keep_warm(stage.aaa.as_ref().and_then(crate::aaa::Aaa::warm));
+        // A switch in progress ends the processed sockets as reconfigured: their readers connect
+        // again for the new format.
+        let end = if ctx
+            .slot
+            .switching
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            StreamEnd::Reconfigured
+        } else {
+            StreamEnd::Closed
+        };
+        stage.close(end);
     }
     ctx.slot.isp_stopped();
 }
 
-fn serve_readers(sockets: &Receiver<IspSocket>, mut stage: Option<&mut Stage>) {
+fn serve_readers(
+    sockets: &Receiver<IspSocket>,
+    mut stage: Option<&mut Stage>,
+    asked: &mut Option<(IspOutputs, crate::mode::SwitchReply)>,
+) {
     loop {
         match sockets.try_recv() {
             Ok(IspSocket::Handshake { output, reply }) => {
@@ -308,9 +366,128 @@ fn serve_readers(sockets: &Receiver<IspSocket>, mut stage: Option<&mut Stage>) {
                     let _ = out.producer.attach(accepted);
                 }
             }
+            // Made at the next raw frame: the check needs the frame's format.
+            Ok(IspSocket::Outputs {
+                asked: outputs,
+                reply,
+            }) => *asked = Some((outputs, reply)),
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
         }
     }
+}
+
+/// Whether the ISP in force makes `plan`'s outputs from frames of `raw`: each output has a layout,
+/// the back end's library takes the geometry (when the back end runs, or would), and the soft
+/// ISP makes them (when it runs alone). Nothing is opened.
+fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Result<(), String> {
+    let made = outputs(plan, raw)?;
+    let published = 1 + usize::from(plan.output1.is_some());
+    for output in &made[..published] {
+        layouts_of(output)?;
+    }
+    if published == 2 {
+        let (first, second) = (&made[0].media.resolution, &made[1].media.resolution);
+        if second.width > first.width || second.height > first.height {
+            return Err(format!(
+                "the second output ({}x{}) is larger than the first ({}x{})",
+                second.width, second.height, first.width, first.height
+            ));
+        }
+    }
+    let back_end = stage.map_or(plan.mode != IspMode::Soft, |s| s.geometry.is_some());
+    if back_end {
+        let geometry = back_end_geometry(raw, &made)?;
+        BackEndBuilder::new(&geometry).map_err(|e| format!("pisp: {e}"))?;
+    }
+    let soft_alone = stage.map_or(plan.mode == IspMode::Soft, |s| s.geometry.is_none());
+    if soft_alone
+        && let Some(o) = made[..published]
+            .iter()
+            .find(|o| !soft_makes(&o.media, raw))
+    {
+        return Err(format!(
+            "soft ISP: makes full or half size in RGB3, GREY, NV12 or I420, not {} {}x{}",
+            o.media.code, o.media.resolution.width, o.media.resolution.height
+        ));
+    }
+    Ok(())
+}
+
+/// A run-time change of the processed outputs, made on a raw frame: checked first (a refusal
+/// changes nothing), then the processed sockets end as reconfigured and the stage makes the new
+/// outputs in place. The back end keeps its session: its outputs are set on the open ISP
+/// ([`LiveIsp::set_outputs`]), not opened again. The 3A loop, the ISP settings and the raw stream
+/// are the stage's and carry on. Outputs the back end does not take leave the outputs before.
+/// The answer line, or why not.
+fn change_outputs(
+    ctx: &Context<'_>,
+    stage: &mut Option<Stage>,
+    plan: &mut IspPlan,
+    asked: IspOutputs,
+    raw: &FrameLease<FrameMetadata>,
+) -> Result<String, String> {
+    let old = *plan;
+    let new = old.with_outputs(asked);
+    check_outputs(&new, raw.format(), stage.as_ref())
+        .map_err(|why| format!("isp: {why}; nothing changed ({} in force)", old.outputs()))?;
+    let Some(s) = stage.as_mut() else {
+        // No processed stream runs (it did not open): the next frame opens it with these.
+        *plan = new;
+        ctx.slot.set_isp_outputs_asked(Some(asked));
+        return Ok(format!("pending {asked}"));
+    };
+    let made = outputs(&new, &s.raw)?;
+    let published = 1 + usize::from(new.output1.is_some());
+    for out in &mut s.outs {
+        out.producer.end(StreamEnd::Reconfigured);
+    }
+    s.outs.clear();
+    let geometry = match s.geometry {
+        Some(_) => Some(back_end_geometry(&s.raw, &made)?),
+        None => None,
+    };
+    if let (Some(live), Some(g)) = (s.live.as_mut(), geometry.as_ref())
+        && let Err(e) = live.set_outputs(g)
+    {
+        let why = format!("pisp: {e}");
+        let back = outputs(&old, &s.raw).and_then(|o| {
+            let n = 1 + usize::from(old.output1.is_some());
+            s.build_outs(&o[..n])
+        });
+        if let Err(again) = back {
+            s.note(&again);
+        }
+        return Err(format!(
+            "isp {asked} did not start: {why}; back on {}",
+            old.outputs()
+        ));
+    }
+    s.geometry = geometry;
+    s.plan = new;
+    if let Err(why) = s.build_outs(&made[..published]) {
+        // The layouts were checked; a pool that is not made leaves no processed stream.
+        ctx.slot.isp_down(&why, styx_socket::clock_ns());
+        if let Some(s) = stage.take() {
+            s.close(StreamEnd::Closed);
+        }
+        return Err(format!(
+            "isp {asked} did not start: {why}; no processed stream"
+        ));
+    }
+    *plan = new;
+    ctx.slot.set_isp_outputs_asked(Some(asked));
+    ctx.slot.isp_outputs_in_force(asked, true);
+    let generations = s
+        .outs
+        .iter()
+        .map(|o| o.generation.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let aaa = if s.aaa.is_some() { "kept" } else { "off" };
+    s.show(ctx.slot);
+    Ok(format!(
+        "isp-changed {asked} generation={generations} aaa={aaa}"
+    ))
 }
 
 /// One published output: its pool (the back end's buffers, then the soft ISP's), its producer,
@@ -341,7 +518,9 @@ impl Out {
         FrameEntry::new(raw.id(), raw.timestamp_ns(), self.media, self.layouts)
     }
 
-    fn publish(&mut self, lease: FrameLease<()>, blob: &[u8], slot: &Slot) {
+    /// Publishes the picture with its metadata `blob`, stamped [`Hop::Queued`] now.
+    fn publish(&mut self, lease: FrameLease<()>, blob: &mut [u8], slot: &Slot) {
+        Hop::Queued.stamp(blob, styx_socket::clock_ns());
         let dropped = self.producer.publish_with(lease, blob).is_err();
         self.producer.reclaim();
         let stats = self.producer.stats();
@@ -361,6 +540,8 @@ enum BeMiss {
 
 /// The ISP thread's state once the first raw frame has said the format.
 struct Stage {
+    /// The plan this stage was opened with (its outputs may be run-time ones).
+    plan: IspPlan,
     mode: IspMode,
     settings: IspSettings,
     raw: MediaFormat,
@@ -397,7 +578,7 @@ const SHORT_REFRESH: u32 = 30;
 
 /// The ISP's measured time a frame and the camera's frame interval, both smoothed, and the
 /// frames since one went without a picture: what `isp_short` says.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Pace {
     /// The last raw frame's (id, timestamp ns).
     last: Option<(u64, u64)>,
@@ -406,6 +587,22 @@ struct Pace {
     /// Frames since the last one without a picture (`None`: none went without one yet).
     since_short: Option<u32>,
     text: String,
+}
+
+/// Room for `isp_short`'s text, made when the ISP thread starts: the longest says about 150 bytes,
+/// so a frame that goes short under load never grows it on the ISP thread.
+pub(crate) const SHORT_TEXT_ROOM: usize = 256;
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            last: None,
+            interval_ns: 0.0,
+            work_ns: 0.0,
+            since_short: None,
+            text: String::with_capacity(SHORT_TEXT_ROOM),
+        }
+    }
 }
 
 impl Pace {
@@ -549,8 +746,11 @@ fn soft_buffer(len: usize) -> Result<Box<dyn BufferMemory>, String> {
 
 impl Stage {
     /// Sets the ISP up for frames like `raw`, or says why there is no processed stream.
-    fn open(ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) -> Result<Self, String> {
-        let plan = ctx.plan;
+    fn open(
+        ctx: &Context<'_>,
+        plan: IspPlan,
+        raw: &FrameLease<FrameMetadata>,
+    ) -> Result<Self, String> {
         let format = *raw.format();
         let settings = IspSettings::neutral(0.0);
         let outputs = outputs(&plan, &format)?;
@@ -646,9 +846,11 @@ impl Stage {
                 found.describe(),
                 plan.stats.every,
                 stats_rows(plan.stats.rows, height),
+                ctx.slot.aaa.take_warm(),
             )
         });
         let mut stage = Self {
+            plan,
             mode: plan.mode,
             soft_applied: settings.clone(),
             pace: Pace::default(),
@@ -956,7 +1158,7 @@ impl Stage {
                 self.client = Some(client);
                 self.live = Some(live);
                 self.count_statistics();
-                if let Ok(outputs) = outputs(&ctx.plan, &self.raw) {
+                if let Ok(outputs) = outputs(&self.plan, &self.raw) {
                     let published = self.outs.len();
                     // New back-end buffers: the producers are made again (readers reconnect).
                     if let Err(why) = self.build_outs(&outputs[..published]) {
@@ -995,7 +1197,9 @@ impl Stage {
                 return Err(BeMiss::Broken(format!("pisp: {e}")));
             }
         };
-        let len = raw.meta().to_bytes(&mut self.blob);
+        let mut meta = *raw.meta();
+        meta.hops.set(Hop::IspDone, styx_socket::clock_ns());
+        let len = meta.to_bytes(&mut self.blob);
         MadeBy::Pisp.mark(&mut self.blob[..len]);
         let [o0, o1] = job.outputs;
         for (k, lease) in [(0, o0), (1, o1)] {
@@ -1006,7 +1210,7 @@ impl Stage {
             match out.pool.acquire_at(index, out.entry(raw)) {
                 Ok(published) => {
                     out.shadow[index] = Some(lease);
-                    out.publish(published, &self.blob[..len], slot);
+                    out.publish(published, &mut self.blob[..len], slot);
                 }
                 Err(_) => slot.isp_published(k, true, out.producer.stats().readers),
             }
@@ -1049,7 +1253,8 @@ impl Stage {
                 self.reason_at_ns = styx_socket::clock_ns();
                 continue;
             }
-            out.publish(lease, &self.blob[..len], slot);
+            Hop::IspDone.stamp(&mut self.blob[..len], styx_socket::clock_ns());
+            out.publish(lease, &mut self.blob[..len], slot);
             counted |= gathering;
             made = true;
         }
@@ -1062,7 +1267,10 @@ impl Stage {
         made
     }
 
-    fn close(mut self) {
+    fn close(mut self, end: StreamEnd) {
+        for out in &mut self.outs {
+            out.producer.end(end);
+        }
         self.outs.clear();
         if let Some(live) = self.live.take() {
             let _ = live.stop();
@@ -1240,6 +1448,46 @@ mod pace_tests {
             }
         }
         assert_eq!(cleared, 1);
+    }
+
+    /// Frames that go short and come back, over and over, after the thread started: neither the
+    /// text nor the status allocates (Q15: under load the first short frame grew the text from
+    /// empty, and every short after a clear made the status's text again, on the ISP thread).
+    #[test]
+    fn going_short_and_back_allocates_nothing() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let slot = Slot::new(
+            "cam0".to_string(),
+            crate::config::CameraConfig::default(),
+            tx,
+        );
+        let mut pace = Pace::default();
+        let interval = 8_333_333;
+        let mut id = 0u64;
+        let mut shown = [0u32; 2];
+        let allocations = crate::test_alloc::count(|| {
+            for _ in 0..3 {
+                // Every other frame missed (the longest text: the ISP is slower than the camera),
+                // then every frame made until the hold clears it.
+                for _ in 0..40 {
+                    id += 2;
+                    if let Some(short) = pace.frame(id, id * interval, 16_600_000, true, "soft") {
+                        shown[usize::from(short.is_none())] += 1;
+                        slot.isp_short(short);
+                    }
+                }
+                for _ in 0..SHORT_HOLD + 2 {
+                    id += 1;
+                    if let Some(short) = pace.frame(id, id * interval, 2 * MS, true, "soft") {
+                        shown[usize::from(short.is_none())] += 1;
+                        slot.isp_short(short);
+                    }
+                }
+            }
+        });
+        assert_eq!(shown[1], 3, "cleared once a round");
+        assert!(shown[0] >= 3, "said at least once a round");
+        assert_eq!(allocations, 0, "allocations on the ISP thread");
     }
 
     /// Every frame made: nothing is said.

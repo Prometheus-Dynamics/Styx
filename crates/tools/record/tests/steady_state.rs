@@ -8,7 +8,10 @@ use std::io::{self, Cursor, Write};
 use styx_controls::FrameMetadata;
 use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{FrameEntry, packed_layouts};
-use styx_record::{ChannelSpec, Item, Recorder, RecordingHeader, Replay};
+use styx_record::{
+    ChannelSpec, Item, QueuedRecorder, Recorder, RecordingHeader, Replay, Sink, SyncMode,
+    WriteBehind,
+};
 
 struct Counting;
 
@@ -132,6 +135,59 @@ fn recording_frames_and_samples_allocates_nothing_after_warm_up() {
     assert_eq!(after - warm, 0, "allocations while recording");
 }
 
+/// A sink that keeps nothing.
+struct Discard;
+
+impl Sink for Discard {
+    fn write_all(&mut self, _: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The queued recorder on the caller's thread: the queue is made once, then each frame and
+/// sample is copied into it (or dropped) with nothing allocated. The writer thread is not
+/// counted (the count is per thread); it allocates nothing per chunk either.
+#[test]
+fn queueing_frames_and_samples_allocates_nothing_after_warm_up() {
+    let (header, entry, data) = setup();
+    let mut how = WriteBehind::with_queue_bytes(4 << 20);
+    how.chunk_bytes = 256 << 10;
+    how.sync = SyncMode::Fdatasync {
+        every_bytes: 1 << 20,
+    };
+    let mut recorder = QueuedRecorder::with_sink(Discard, &header, how).unwrap();
+    let imu = recorder.declare(imu()).unwrap();
+    let meta = FrameMetadata::default();
+    let sample = [7u8; 24];
+    let mut next_sample = 1_000_000_000u64;
+    let mut warm = 0;
+    for n in 0..FRAMES {
+        if n == WARM_UP {
+            warm = allocations();
+        }
+        let ts = 1_000_000_000 + n * FRAME_NS;
+        while next_sample <= ts + 3_000_000 {
+            let _ = recorder.sample(imu, next_sample, &sample).unwrap();
+            next_sample += 1_000_000;
+        }
+        let entry = FrameEntry {
+            id: n,
+            timestamp_ns: ts,
+            ..entry
+        };
+        let _ = recorder.record_frame(&entry, &meta, &data).unwrap();
+    }
+    let after = allocations();
+    let stats = recorder.stats();
+    assert_eq!(stats.frames + stats.frames_dropped, FRAMES);
+    assert_eq!(after - warm, 0, "allocations while queueing");
+    recorder.finish().unwrap();
+}
+
 #[test]
 fn replaying_frames_and_samples_allocates_nothing_after_warm_up() {
     let (header, entry, data) = setup();
@@ -156,6 +212,7 @@ fn replaying_frames_and_samples_allocates_nothing_after_warm_up() {
                 samples += 1;
                 checksum += u64::from(s.data[0]);
             }
+            other => panic!("a gap in a recording made with no drops: {other:?}"),
         }
     }
     let after = allocations();

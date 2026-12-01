@@ -15,29 +15,28 @@ import json
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
 LEMNOS_URL = re.compile(r"^(git\+)?https://github\.com/Prometheus-Dynamics/Lemnos(\.git)?/?([?#]|$)")
 REV = re.compile(r"^[0-9a-f]{40}$")
 
-root = Path(
-    subprocess.run(
-        ["cargo", "locate-project", "--workspace", "--message-format", "plain"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-).parent
-meta = json.loads(
-    subprocess.run(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features"],
-        check=True,
-        capture_output=True,
-        text=True,
-        cwd=root,
-    ).stdout
-)
+
+
+def cargo(args, cwd=None):
+    """Runs cargo, returning its stdout. Its stderr goes to the gate log as it comes (a "Blocking
+    waiting for file lock" or an "Updating git repository" shows there), and the call's wall time
+    is said on stderr: the step once passed its 60 s bound under load with nothing to say where
+    (2026-12-01, docs/gate.md "Step bounds under load")."""
+    start = time.monotonic()
+    out = subprocess.run(["cargo", *args], check=True, stdout=subprocess.PIPE, text=True, cwd=cwd).stdout
+    print(f"one-shm: cargo {args[0]}: {time.monotonic() - start:.2f} s", file=sys.stderr, flush=True)
+    return out
+
+
+root = Path(cargo(["locate-project", "--workspace", "--message-format", "plain"]).strip()).parent
+meta = json.loads(cargo(["metadata", "--locked", "--format-version", "1", "--all-features"], cwd=root))
 failed = False
 
 seen = {}

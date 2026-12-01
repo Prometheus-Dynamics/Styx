@@ -51,6 +51,85 @@ A line protocol on `<socket_dir>/control.sock` (the full table is in
 | `getd` / `setd <id> <device-id> ...` | a device control in the device's own units |
 | `frame <id>` | the last frame's id, timestamp, exposure and gain |
 | `start <id>` / `stop <id>` | the manual on and off |
+| `modes <id>` | the sensor's modes: size, bit depth, format and the rate of each mode's shortest frame, the one in force marked `current`. A V4L2 camera lists its node's formats and sizes: a `mode` line per listed size, a `range` line per stepwise or continuous range (see below) |
+| `mode <id> <W>x<H>[@fps] [format]` | switches the sensor mode, or a V4L2 node's size, at run time; answered once the new mode's first frame is published |
+| `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off]` | changes the processed outputs at run time; keys left out stay as they are |
+
+### Run-time mode switches
+
+`mode` names a listed size exactly, and optionally a rate and a format. A rate is taken when the
+whole-line frame nearest to it fits the mode, so `@60` runs a mode whose shortest frame gives
+59.984.
+
+- **Refusals:** a size, format or rate no listed mode has, a recording served as a camera, and a
+  second switch while one is in progress (`is switching`, never queued). Nothing changes on a
+  refusal.
+- **The switch:** the camera's frame sockets end with `StreamEnd::Reconfigured`, raw and
+  processed. The camera opens again in the new mode on the same socket paths, and readers
+  connect again. No ring ever holds frames of two formats. A reader tells this end from a stop
+  with `ReadError::is_reconfigured()`. A reader built before this end reads it as `Unknown` and
+  connects again as well.
+- **A mode that does not start** goes back to the mode before. This covers a refused start, and
+  no first frame within 2 s plus the mode's frame period. It answers
+  `err mode .. did not start: <why>; back on <mode>`. No failure is counted.
+- **A camera not streaming** keeps the mode for its next start (`pending`).
+- **3A** keeps the controls asked. The loop starts the new mode from what it had settled on,
+  converted to the new mode's limits (`aaa=seeded`).
+- **Kept until restart:** the mode asked holds through failures and returns. The config file is
+  never written.
+
+A consumer that records across a switch uses `styx_record::Segments`. It ends a file at its last
+whole frame and opens the next in the new format.
+
+The control socket serves up to 8 connections at once, so other requests are answered while a
+switch waits for its first frame.
+
+### V4L2 sizes
+
+A V4L2 camera's `modes` lists its node as the driver gives it (`VIDIOC_ENUM_FMT`,
+`VIDIOC_ENUM_FRAMESIZES` and `VIDIOC_ENUM_FRAMEINTERVALS`), probed each time the camera opens:
+
+- a `mode` line per listed size and format, `max_fps` the shortest interval's rate;
+- a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> ..` line per stepwise or continuous
+  range (continuous is a step of 1), not expanded into each step, `max_fps` at its smallest size;
+- `-` where the driver or the format gives no value: no interval, or a compressed format's bits;
+- `current` on the format and size the camera runs.
+
+A client built before reads the `mode` lines it knows and passes over a `range` line or a line
+with a `-`. `ControlClient::mode_listing` reads both kinds.
+
+`mode` switches a V4L2 camera the same way as a sensor mode (above): the sockets end as
+reconfigured, and the node opens again in the new size. What it takes:
+
+- **A size** listed in the format asked, or on a range's step grid. A format left out keeps the
+  one in force. A size inside a range but off its step is refused as such, with the step named.
+- **A rate** no faster than the size's `max_fps`. On a range, the driver takes or rounds the rate.
+- **The answer** is `switched mode=- size=.. fps=- format=..`. A node has no mode index, and its
+  rate is known only once frames are counted (`list` shows it then).
+
+### Run-time output changes
+
+`isp` changes a camera's processed outputs: output 0's format (`format=`) and size (`size=`,
+`raw` for the sensor's), and output 1 (`second=<fourcc>:<W>x<H>`, or `off`). Keys left out keep
+the outputs in force.
+
+- **Checked first:** the ISP in force must make the outputs. The back end's library takes the
+  geometry, the soft ISP makes full or half size, and each output has a layout. A second output
+  larger than the first is refused too. A refusal is `err isp: <why>; nothing changed (<outputs>
+  in force)`. Also refused: a camera with no processed stream (`isp` not set), and a change while
+  a switch or another change is in progress (`is switching`).
+- **The change:** only the processed sockets end, with `StreamEnd::Reconfigured`. The raw socket
+  and its readers never see it. The back end keeps its session, and its outputs are set on the
+  open ISP. The answer is `isp-changed output0=.. output1=.. generation=<g0>[,<g1>]
+  aaa=<kept|off>` then `ok`.
+- **3A** is untouched: the loop, the controls asked and the ISP settings carry on (`aaa=kept`).
+- **A processed stream not running** keeps the outputs for its next start (`pending`).
+- **Kept until restart:** the outputs asked hold through failures and mode switches. The config
+  file is never written.
+
+`list` shows the outputs in force (`isp_out0=`, `isp_out1=`), whether they were asked at run
+time (`isp_out_asked=`), and the changes that took effect (`isp_changes=`). From Rust,
+`ControlClient::set_isp_outputs` sends the request and parses the answer.
 
 ### The frame sockets
 
@@ -148,6 +227,11 @@ drops the value, and its dma-buf, which Daedalus moves without reading.
 - **In process:** make a `StyxFrame` from a `FrameLease` and hand it to the graph as a host input.
 - **Out of process:** `next_value` and `latest_value` take ring frames from a
   `styx_socket::Reader` as `styx:frame` values.
+- **In a loaded plugin:** a plugin built apart (a library the host loads from a file) takes the
+  same value: its nodes read the frame through its handle where the host's pool put it, and a
+  frame it gives back is the host's own, never a copy. List the type on the plugin's backend with
+  `with_plugin_frames(PluginBackend::new(plugin, 0))`. A node given a handle that is not a
+  `styx:frame` of its version (an older Styx's frame) faults, naming both, and the host goes on.
 
 The planner imports the dma-buf into a GPU device in place where the device lists that move.
 

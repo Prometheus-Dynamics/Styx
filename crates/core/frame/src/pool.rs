@@ -124,7 +124,24 @@ pub(crate) struct Shared<M> {
     misses: AtomicUsize,
 }
 
+/// One buffer's slot: everything about it that does not depend on the metadata type ([`SlotCore`]),
+/// and the metadata.
 pub(crate) struct Slot<M> {
+    pub(crate) core: SlotCore,
+    pub(crate) meta: UnsafeCell<M>,
+}
+
+impl<M> core::ops::Deref for Slot<M> {
+    type Target = SlotCore;
+
+    fn deref(&self) -> &SlotCore {
+        &self.core
+    }
+}
+
+/// A slot's buffer, count, windows, entry and progress: the part of a [`Slot`] that is the same for
+/// every metadata type.
+pub(crate) struct SlotCore {
     /// The buffer's memory: `None` until it is registered, then never changed.
     memory: UnsafeCell<Option<Box<dyn BufferMemory>>>,
     /// `memory` is written and may be read.
@@ -136,13 +153,17 @@ pub(crate) struct Slot<M> {
     pub(crate) writing: AtomicBool,
     pub(crate) readers: ReadWindow,
     pub(crate) entry: UnsafeCell<FrameEntry>,
-    pub(crate) meta: UnsafeCell<M>,
+    /// Which frame of this buffer the entry is: 1 for its first, one more on every acquire and
+    /// every [`FrameLease::renew`]. Written, like `entry`, only while one lease or none holds it.
+    pub(crate) generation: UnsafeCell<u64>,
+    /// The frame's progress when the lease was made at its start ([`FramePool::acquire_started`]).
+    pub(crate) progress: crate::progress::SlotProgress,
 }
 
 /// `refs` of a slot with no buffer yet: never free, so never acquired.
 const UNREGISTERED: u32 = u32::MAX;
 
-impl<M> Slot<M> {
+impl SlotCore {
     /// The slot's memory, once registered.
     pub(crate) fn registered(&self) -> Option<&dyn BufferMemory> {
         if !self.ready.load(Ordering::Acquire) {
@@ -166,6 +187,10 @@ impl<M> Slot<M> {
 // a read while the slot is held, ordered by the acquire/release operations on `refs`. `M` crosses
 // threads with the leases, so it must be `Send + Sync`.
 unsafe impl<M: Send + Sync> Sync for Slot<M> {}
+// SAFETY: as for `Slot`: the core's cells are written once (`memory`) or only by the slot's one
+// lease or its acquire (`entry`, the progress timing), every other access a read ordered by
+// `refs`.
+unsafe impl Sync for SlotCore {}
 
 impl<M: Default> FramePool<M> {
     /// A pool over `memories`, one buffer each, every one at least [`BufferSize::allocation`]
@@ -189,12 +214,16 @@ impl<M: Default> FramePool<M> {
         size.allocation().ok_or(PoolError::SizeOverflow)?;
         let slots: Vec<Slot<M>> = (0..capacity)
             .map(|_| Slot {
-                memory: UnsafeCell::new(None),
-                ready: AtomicBool::new(false),
-                refs: AtomicU32::new(UNREGISTERED),
-                writing: AtomicBool::new(false),
-                readers: ReadWindow::new(),
-                entry: UnsafeCell::new(FrameEntry::EMPTY),
+                core: SlotCore {
+                    memory: UnsafeCell::new(None),
+                    ready: AtomicBool::new(false),
+                    refs: AtomicU32::new(UNREGISTERED),
+                    writing: AtomicBool::new(false),
+                    readers: ReadWindow::new(),
+                    entry: UnsafeCell::new(FrameEntry::EMPTY),
+                    generation: UnsafeCell::new(0),
+                    progress: crate::progress::SlotProgress::new(),
+                },
                 meta: UnsafeCell::new(M::default()),
             })
             .collect();
@@ -229,7 +258,7 @@ impl<M> FramePool<M> {
         let start = self.shared.next.load(Ordering::Relaxed);
         for step in 0..count {
             let index = (start + step) % count;
-            match self.take(index, entry) {
+            match self.take(index, entry, None) {
                 Err(AcquireError::Held { .. }) => continue,
                 Ok(lease) => {
                     self.shared
@@ -256,14 +285,43 @@ impl<M> FramePool<M> {
         if self.memory(index).is_none() {
             return Err(AcquireError::NoSuchBuffer { index });
         }
-        let taken = self.take(index, entry);
+        let taken = self.take(index, entry, None);
         if matches!(taken, Err(AcquireError::Held { .. })) {
             self.shared.misses.fetch_add(1, Ordering::Relaxed);
         }
         taken
     }
 
-    fn take(&self, index: usize, entry: FrameEntry) -> Result<FrameLease<M>, AcquireError> {
+    /// [`FramePool::acquire_at`] for a frame that is still being written: the lease carries
+    /// `timing`'s progress ([`FrameLease::progress`]) until the producer ends it with
+    /// [`FrameLease::complete_progress`] or [`FrameLease::fail_progress`]. Every share sees the
+    /// same progress. Allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`FramePool::acquire_at`].
+    pub fn acquire_started(
+        &self,
+        index: usize,
+        entry: FrameEntry,
+        timing: crate::SliceTiming,
+    ) -> Result<FrameLease<M>, AcquireError> {
+        if self.memory(index).is_none() {
+            return Err(AcquireError::NoSuchBuffer { index });
+        }
+        let taken = self.take(index, entry, Some(timing));
+        if matches!(taken, Err(AcquireError::Held { .. })) {
+            self.shared.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        taken
+    }
+
+    fn take(
+        &self,
+        index: usize,
+        entry: FrameEntry,
+        timing: Option<crate::SliceTiming>,
+    ) -> Result<FrameLease<M>, AcquireError> {
         let slot = &self.shared.slots[index];
         if slot
             .refs
@@ -284,6 +342,10 @@ impl<M> FramePool<M> {
         // SAFETY: this call moved `refs` from 0 to 1, so no lease holds the slot and nothing
         // else reads or writes its entry until a lease for it exists.
         unsafe { *slot.entry.get() = entry };
+        // SAFETY: as above.
+        unsafe { *slot.generation.get() += 1 };
+        // SAFETY: as above: the slot is this call's alone and no lease on it exists yet.
+        unsafe { slot.progress.reset(timing) };
         self.shared.acquired.fetch_add(1, Ordering::Relaxed);
         Ok(FrameLease::new(self.shared.clone(), index))
     }

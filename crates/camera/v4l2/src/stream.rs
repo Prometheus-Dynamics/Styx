@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use styx_controls::{Control, ControlValue, FrameMetadata};
+use styx_controls::{Control, ControlValue, FrameMetadata, Hop};
 use styx_format::{FourCc, Interval, MediaFormat, Resolution};
 use styx_frame::{
     BufferSize, FdMemory, FrameEntry, FrameLease, FramePool, HostMemory, Layouts, PlaneLayout,
@@ -1137,10 +1137,15 @@ impl Env {
         session.queued[index] = false;
         let flags = done.flags.bits();
         let used = done.bytes_used();
+        // Styx took the buffer from the driver now (before any copy).
+        let dequeued_ns = duration_ns(monotonic_now()?);
         let mut stamp = 0u64;
+        // The driver's own monotonic time is the sensor's; a time stamped on arrival is not.
+        let mut driver_stamp = false;
         let mut frame = None;
         if let Some(len) = session.frame_len(used, flags & BUF_ERROR != 0) {
-            stamp = if flags & TIMESTAMP_MASK == TIMESTAMP_MONOTONIC {
+            driver_stamp = flags & TIMESTAMP_MASK == TIMESTAMP_MONOTONIC;
+            stamp = if driver_stamp {
                 duration_ns(done.timestamp)
             } else {
                 self.shared.arrival_stamped.fetch_add(1, Ordering::Relaxed);
@@ -1167,6 +1172,10 @@ impl Env {
         };
         if let Some(meta) = frame.meta_mut() {
             *meta = metadata(&self.wanted, stamp);
+            if driver_stamp {
+                meta.hops.set(Hop::Sensor, stamp);
+            }
+            meta.hops.set(Hop::Dequeued, dequeued_ns);
         }
         match self.frames.try_send(frame) {
             Ok(()) => {

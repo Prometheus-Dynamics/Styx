@@ -291,6 +291,88 @@ impl<M> LiveIsp<M> {
         })
     }
 
+    /// Sets the two outputs to `geometry`'s on the open ISP: the jobs in flight are waited for (and
+    /// their frames dropped), the ISP is stopped, its outputs set and started again, on the same
+    /// device and streams. The input must be the one it was opened for. Opening the ISP again
+    /// instead would end its streams and open new ones; this keeps the session.
+    ///
+    /// On an error the outputs before are set again where the ISP takes them; the error says
+    /// whether it runs.
+    pub fn set_outputs(&mut self, geometry: &Geometry) -> Result<(), PispError> {
+        if image_layouts(&geometry.input)? != self.input_layouts {
+            return Err(setup(
+                "set_outputs: the geometry's input is not the one the ISP was opened for".into(),
+            ));
+        }
+        // Checked before anything stops: the library takes the geometry and the streams' buffers
+        // hold each output.
+        let builder = BackEndBuilder::new(geometry)?;
+        let mut layouts = [None, None];
+        for (k, layout) in layouts.iter_mut().enumerate() {
+            let bytes = image_bytes(&builder.image(k))?;
+            if self.outputs[k].buffer_bytes() < bytes as usize {
+                return Err(setup(format!(
+                    "output {k} needs {bytes} bytes, the stream's buffers hold {}",
+                    self.outputs[k].buffer_bytes()
+                )));
+            }
+            *layout = Some(builder.layouts(k)?);
+        }
+        while !self.flights.is_empty() {
+            match self.wait_any() {
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.isp
+            .stop()
+            .map_err(|e| setup(format!("set_outputs: stop: {e:?}")))?;
+        let set = |isp: &mut lemnos_core::Bound<dyn CameraIsp, lemnos_client::RemoteCaller>,
+                   b: &BackEndBuilder,
+                   media: [MediaFormat; 2]|
+         -> Result<(), PispError> {
+            for k in 0..2 {
+                let image = b.image(k);
+                let out: OutputLayout = isp
+                    .set_output(
+                        OUTPUTS[k],
+                        IspOutput {
+                            width: u32::from(image.width),
+                            height: u32::from(image.height),
+                            fourcc: media[k].code.to_u32(),
+                            pad_bytes: 0,
+                        },
+                    )
+                    .map_err(|e| setup(format!("set_output {k}: {e:?}")))?;
+                let bytes = image_bytes(&image)?;
+                if u64::from(out.size) < bytes {
+                    return Err(setup(format!(
+                        "output {k} needs {bytes} bytes, the ISP gives {}",
+                        out.size
+                    )));
+                }
+            }
+            Ok(())
+        };
+        let media = [geometry.outputs[0].media, geometry.outputs[1].media];
+        if let Err(e) = set(&mut self.isp, &builder, media) {
+            // The outputs before, which the ISP ran with.
+            let restored = set(&mut self.isp, &self.builder, self.output_media)
+                .and_then(|()| self.isp.start().map_err(|e| setup(format!("start: {e:?}"))));
+            return Err(match restored {
+                Ok(()) => setup(format!("{e}; the outputs before run")),
+                Err(again) => setup(format!("{e}; the outputs before did not start: {again}")),
+            });
+        }
+        self.isp
+            .start()
+            .map_err(|e| setup(format!("set_outputs: start: {e:?}")))?;
+        self.builder = builder;
+        self.output_media = media;
+        self.output_layouts = [layouts[0].expect("set"), layouts[1].expect("set")];
+        Ok(())
+    }
+
     /// Counts raw statistics in each frame's input pass with `stats` (reset per frame), or stops
     /// counting (`None`). A lent frame is not copied, so it has none.
     pub fn count_statistics(&mut self, stats: Option<BayerStats>) {

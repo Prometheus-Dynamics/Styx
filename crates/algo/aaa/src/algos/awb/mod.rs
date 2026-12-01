@@ -279,8 +279,24 @@ impl Awb {
                 .count()
         };
         let chosen = ((ct, t.sensitivity_r / r, t.sensitivity_b / b), best);
-        if sc.ratios.is_empty() || within(&sc.ratios, r, b) >= enough {
+        let n = sc.ratios.len() as f64;
+        let mean = |ratios: &[(f64, f64)]| {
+            ratios
+                .iter()
+                .fold((0.0, 0.0), |(a, b), &(x, y)| (a + x / n, b + y / n))
+        };
+        // A temperature past the curve's measured ends (a mode's range may carry the curve on, as
+        // auto's 2500 K does past the warm end's 2860 K): the data chose it, so it stands, but the
+        // scene is outside the tuning's colour range all the same, and is said (3A proof 2:
+        // 2435 K, `awb_outside` was `-`).
+        let (first, last) = curve.r.domain();
+        let past_ends = |ct: f64| ct < first || ct > last;
+        if sc.ratios.is_empty() {
             self.outside.set(None);
+            return chosen;
+        }
+        if within(&sc.ratios, r, b) >= enough {
+            self.outside.set(past_ends(ct).then(|| mean(&sc.ratios)));
             return chosen;
         }
         // The scratch prior is made again for the next frame.
@@ -294,14 +310,10 @@ impl Awb {
         };
         let ((_, dr, db), _) = data.run(*mode, &mut sc.search);
         if within(&sc.ratios, dr, db) >= enough {
-            self.outside.set(None);
+            self.outside.set(past_ends(ct).then(|| mean(&sc.ratios)));
             return chosen;
         }
-        let n = sc.ratios.len() as f64;
-        let mean = sc
-            .ratios
-            .iter()
-            .fold((0.0, 0.0), |(a, b), &(x, y)| (a + x / n, b + y / n));
+        let mean = mean(&sc.ratios);
         let near = nearest_on_curve(curve, mode, mean);
         self.outside.set(Some(mean));
         let (ct, r, b) = near;

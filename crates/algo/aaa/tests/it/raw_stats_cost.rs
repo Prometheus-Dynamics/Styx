@@ -83,3 +83,63 @@ fn raw_stats_cost() {
         );
     }
 }
+
+/// Nanoseconds per frame, best of five runs of 60 frames, counting an 8-bit frame: each counted
+/// row widened to 16 bits first (`widened`, as the PiSP input pass did before Q2) or read as it
+/// is (`add_row_u8`).
+fn per_frame_u8(frame: &[u8], stats: &mut BayerStats, out: &mut Statistics, widened: bool) -> f64 {
+    let mut row = vec![0u16; W];
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let start = Instant::now();
+        for _ in 0..60 {
+            stats.reset();
+            for y in 0..H {
+                if !stats.wants(y) {
+                    continue;
+                }
+                let bytes = std::hint::black_box(&frame[y * W..][..W]);
+                if widened {
+                    for (v, &b) in row.iter_mut().zip(bytes) {
+                        *v = u16::from(b);
+                    }
+                    stats.add_row(y, std::hint::black_box(&row));
+                } else {
+                    stats.add_row_u8(y, bytes);
+                }
+            }
+            stats.finish_into(out);
+        }
+        best = best.min(start.elapsed().as_nanos() as f64 / 60.0);
+    }
+    best
+}
+
+/// Q2: the PiSP route's statistics on an 8-bit (RAW8) 1280x800 stream, the counted rows widened
+/// first against read as they are, at the service's default sampling (every other quad of
+/// every fourth quad row) and every quad row.
+#[test]
+#[ignore = "a measurement: run in release on the board"]
+fn raw8_stats_cost() {
+    let frame: Vec<u8> = (0..W * H)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let mut out = Statistics::default();
+    for (rows, cols) in [(2, 2), (4, 2)] {
+        let mut config = BayerStatsConfig::new(W as u32, H as u32, Cfa::Bggr, 8);
+        config.row_step = rows;
+        config.col_step = cols;
+        let mut stats = BayerStats::new(config, 16);
+        let widened = per_frame_u8(&frame, &mut stats, &mut out, true);
+        let direct = per_frame_u8(&frame, &mut stats, &mut out, false);
+        let share = |ns: f64| ns / 8_333_333.0 * 100.0;
+        println!(
+            "raw8_stats_cost 1280x800 RAW8 step {rows}x{cols}: widened {:.0} us/frame ({:.2}% of a core \
+             at 120 fps), as bytes {:.0} us/frame ({:.2}%)",
+            widened / 1e3,
+            share(widened),
+            direct / 1e3,
+            share(direct),
+        );
+    }
+}

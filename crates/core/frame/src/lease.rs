@@ -8,7 +8,7 @@ use crate::copies::COPY_INTO;
 use crate::entry::FrameEntry;
 use crate::layout::{Layouts, PlaneLayout};
 use crate::memory::{BufferMemory, CpuAccess, MemoryKind};
-use crate::pool::{AcquireError, Shared, Slot};
+use crate::pool::{AcquireError, Shared, Slot, SlotCore};
 use crate::sync::{Arc, Ordering};
 
 /// A hold on one frame in a [`crate::FramePool`] buffer.
@@ -31,11 +31,53 @@ impl<M> FrameLease<M> {
         &self.shared.slots[self.index]
     }
 
+    /// The pool, for an [`crate::ErasedLease`] made from this lease.
+    #[cfg(not(all(
+        feature = "critical-section",
+        any(not(target_has_atomic = "ptr"), styx_portable_atomic)
+    )))]
+    pub(crate) fn shared(&self) -> &Arc<Shared<M>> {
+        &self.shared
+    }
+
+    /// Ends an open write window, so an erased share sees the written bytes.
+    #[cfg(not(all(
+        feature = "critical-section",
+        any(not(target_has_atomic = "ptr"), styx_portable_atomic)
+    )))]
+    pub(crate) fn finish_write_for_share(&self) {
+        self.finish_write();
+    }
+
     /// The frame's entry: identity, timestamp, format and plane layout.
     pub fn entry(&self) -> &FrameEntry {
         // SAFETY: the entry is written only by `acquire` before this lease existed or through
         // `&mut self` while this lease is the only one; this `&self` borrow excludes the latter.
         unsafe { &*self.slot().entry.get() }
+    }
+
+    /// Which frame of its buffer this is: different on every acquire of the buffer and every
+    /// [`FrameLease::renew`], the same for every share of one frame. Counts up from 1 per buffer;
+    /// with the buffer ([`FrameLease::buffer_index`] of [`FrameLease::pool`]) it names one frame
+    /// where the entry's id, its timestamp and the buffer's address all repeat.
+    pub fn generation(&self) -> u64 {
+        // SAFETY: as for `entry`: written by `acquire` before this lease existed, or by `renew`
+        // through `&mut self` while this lease is the only one.
+        unsafe { *self.slot().generation.get() }
+    }
+
+    /// Starts a new frame in this buffer, while this is the only lease: a new
+    /// [`FrameLease::generation`], as an acquire gives, for a producer that refills a frame it
+    /// kept (or took back) instead of acquiring the buffer anew. `false`, changing nothing, when
+    /// the frame is shared.
+    pub fn renew(&mut self) -> bool {
+        if !self.is_sole_owner() {
+            return false;
+        }
+        // SAFETY: this lease is the only one and `&mut self` stops it sharing, so nothing else
+        // reads the generation.
+        unsafe { *self.slot().generation.get() += 1 };
+        true
     }
 
     /// The frame's identity ([`FrameEntry::id`]).
@@ -85,6 +127,28 @@ impl<M> FrameLease<M> {
     /// Leases on this frame now, this one included.
     pub fn holders(&self) -> u32 {
         self.slot().refs.load(Ordering::Acquire)
+    }
+
+    /// The frame's progress when the lease was made at the frame's start, before the buffer was
+    /// whole ([`crate::FramePool::acquire_started`]): rows final so far, and whether it completed
+    /// or failed. `None` for a lease made over a complete frame. Every share sees the same.
+    pub fn progress(&self) -> Option<crate::FrameProgressRef<'_>> {
+        let progress = &self.slot().progress;
+        progress
+            .has_progress()
+            .then_some(crate::FrameProgressRef { progress })
+    }
+
+    /// The producer: every row of the frame is final now. `false` when the lease has no progress
+    /// or it had already ended (complete and failed are final). Wakes every wait.
+    pub fn complete_progress(&self) -> bool {
+        self.slot().progress.end(true)
+    }
+
+    /// The producer: the frame will not complete. `false` when the lease has no progress or it
+    /// had already ended. Wakes every wait.
+    pub fn fail_progress(&self) -> bool {
+        self.slot().progress.end(false)
     }
 
     /// Whether this is the only lease: then the frame may be written.
@@ -147,18 +211,8 @@ impl<M> FrameLease<M> {
     /// last open window on the buffer closes). `None` when the memory is not mapped here.
     pub fn read(&self) -> Option<CpuRead<'_, M>> {
         self.finish_write();
-        let slot = self.slot();
-        let ptr = slot.memory().cpu_ptr()?;
-        slot.readers.begin(slot.memory());
-        // SAFETY: `BufferMemory` promises `len` valid bytes at `ptr` while the pool holds the
-        // memory, which outlives this borrow of the lease. Writes need `&mut` on the only lease,
-        // which this `&self` borrow excludes, so the bytes do not change while the slice lives.
-        let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), slot.memory().len()) };
-        Some(CpuRead {
-            slot,
-            bytes,
-            layouts: &self.entry().layouts,
-        })
+        // SAFETY: this lease holds the slot, and `&self` excludes a write through it.
+        unsafe { CpuRead::open(&self.slot().core, &self.entry().layouts) }
     }
 
     /// The planes for writing, while this is the only lease and the memory is mapped writable.
@@ -322,14 +376,37 @@ impl fmt::Display for SetError {
 #[cfg(feature = "std")]
 impl std::error::Error for SetError {}
 
-/// An open CPU read of a frame's planes.
-pub struct CpuRead<'a, M> {
-    slot: &'a Slot<M>,
+/// An open CPU read of a frame's planes (`M` is the lease's metadata type; an
+/// [`crate::ErasedLease`]'s read has none).
+pub struct CpuRead<'a, M = ()> {
+    slot: &'a SlotCore,
     bytes: &'a [u8],
     layouts: &'a Layouts,
+    _meta: core::marker::PhantomData<&'a M>,
 }
 
 impl<'a, M> CpuRead<'a, M> {
+    /// Opens a read window on `slot` (`None` when its memory is not mapped here).
+    ///
+    /// # Safety
+    ///
+    /// A lease holds the slot for `'a`, and nothing writes the buffer while that lease is shared
+    /// or borrowed for `'a` (a write needs `&mut` on the only lease).
+    pub(crate) unsafe fn open(slot: &'a SlotCore, layouts: &'a Layouts) -> Option<Self> {
+        let ptr = slot.memory().cpu_ptr()?;
+        slot.readers.begin(slot.memory());
+        // SAFETY: `BufferMemory` promises `len` valid bytes at `ptr` while the pool holds the
+        // memory, which outlives the lease the caller holds; the caller's contract excludes a
+        // write while the slice lives.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), slot.memory().len()) };
+        Some(Self {
+            slot,
+            bytes,
+            layouts,
+            _meta: core::marker::PhantomData,
+        })
+    }
+
     pub fn planes(&self) -> usize {
         self.layouts.len()
     }

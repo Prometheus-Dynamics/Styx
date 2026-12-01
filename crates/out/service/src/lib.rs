@@ -20,6 +20,16 @@
 //! `last_error`). Nothing turns a camera off by itself unless the config sets `auto_off_after`.
 //! A manual `stop` ends a camera until a manual `start`.
 //!
+//! # A recording as a camera
+//!
+//! With the `replay` feature, `[camera.<id>] replay = "<file.styxrec>"` serves a `styx-record`
+//! recording as camera `<id>`: no scan lists it and no backend owns it (`owner=replay`). Its
+//! frames are paced to their recorded spacing and stamped on `CLOCK_MONOTONIC` from when it opens,
+//! published like any camera's; controls are refused. Its end stops the camera, or with
+//! `replay_repeat` it plays again at once. The decoding is the recording's own: frames come from
+//! its pool as it read them, and no image type crosses the socket. With `replay-png` a folder of
+//! PNG images is served the same way, each decoded at the source into a frame buffer.
+//!
 //! # Shutdown and a sensor left started
 //!
 //! SIGTERM and SIGINT end the process through [`Service::shutdown`] (see `main.rs`): every camera's
@@ -64,18 +74,24 @@ pub mod config;
 pub mod control;
 mod isp;
 pub mod isp_switch;
+pub mod mode;
 pub mod outlet;
+#[cfg(feature = "replay")]
+mod replay;
 pub mod service;
 pub mod slot;
+#[cfg(test)]
+mod test_alloc;
 pub mod worker;
 
 pub use aaa::AaaStatus;
 pub use access::Access;
 pub use config::{
     CameraConfig, Config, ConfigError, Force, GroupSpec, IspMode, IspOutputSpec, IspPlan,
-    StatsSampling,
+    ListedBackends, StatsSampling,
 };
+pub use mode::{ModeAsk, ModeLine};
 pub use outlet::{Discard, Outlet, Outlets};
-pub use service::{Daemon, Deps, Error, Listers, Nothing, Service};
+pub use service::{Daemon, Deps, Error, Listers, Nothing, SCAN_CLIENT_NAME, Service};
 pub use service::{camera_socket, isp_socket};
 pub use slot::{CameraStatus, FrameSummary, Health, IspStatus, Publish, State};

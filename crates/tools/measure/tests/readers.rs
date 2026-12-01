@@ -45,6 +45,46 @@ fn finish(child: Child) -> (bool, String) {
     )
 }
 
+/// A reader whose stderr is read up to its "reader stalled" line ([`wait_stalled`]); the rest
+/// is read when it ends ([`finish_stalled`]).
+struct Stalled {
+    child: Child,
+    stderr: std::io::BufReader<std::process::ChildStderr>,
+    read: String,
+}
+
+/// Reads the reader's stderr up to its "reader stalled" line. Panics when the reader ends first.
+fn wait_stalled(mut child: Child) -> Stalled {
+    use std::io::BufRead;
+    let mut stderr = std::io::BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut read = String::new();
+    loop {
+        let before = read.len();
+        let n = stderr
+            .read_line(&mut read)
+            .expect("read the reader's stderr");
+        assert!(n > 0, "the reader ended before it stalled: {read}");
+        if read[before..].starts_with("reader stalled:") {
+            return Stalled {
+                child,
+                stderr,
+                read,
+            };
+        }
+    }
+}
+
+/// [`finish`] for a [`Stalled`] reader: its exit, and its stdout and whole stderr.
+fn finish_stalled(mut stalled: Stalled) -> (bool, String) {
+    use std::io::Read;
+    stalled
+        .stderr
+        .read_to_string(&mut stalled.read)
+        .expect("read the reader's stderr");
+    let (ok, stdout) = finish(stalled.child);
+    (ok, format!("{stdout}{}", stalled.read))
+}
+
 fn json(report: &Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(report).expect("the report")).expect("json")
 }
@@ -103,20 +143,24 @@ fn keep_and_stall_readers_against_the_share_of_two() {
 
     // The pair: a reader keeping 2 beside a stalled reader holding 1 of its own (3 distinct, one
     // past the share). The stalled reader holds the oldest frame and is the one cut; the reader
-    // keeping 2 runs on.
+    // keeping 2 runs on. The keeper starts once the stalled reader holds its frame: a reader's
+    // first frame is the newest published, so every frame the keeper reads is that one or newer,
+    // and the stalled reader's is the oldest whenever the share is exceeded. Started the other way
+    // round, a keeper slow to read (a loaded machine) still held two frames older than the one the
+    // stalled reader took, and it was the one cut (Q13: 2 in 40 starved runs).
+    let stalled = wait_stalled(measure(
+        &socket,
+        &control,
+        &report("pair-stall"),
+        &["--stall-after", "1", "--seconds", "3"],
+    ));
     let keeper = measure(
         &socket,
         &control,
         &report("pair-keep"),
         &["--keep", "2", "--seconds", "2.5"],
     );
-    let stalled = measure(
-        &socket,
-        &control,
-        &report("pair-stall"),
-        &["--stall-after", "1", "--seconds", "2.5"],
-    );
-    let (stalled_ok, stalled_text) = finish(stalled);
+    let (stalled_ok, stalled_text) = finish_stalled(stalled);
     let (keeper_ok, keeper_text) = finish(keeper);
     assert!(!stalled_ok, "the stalled reader is cut: {stalled_text}");
     assert!(

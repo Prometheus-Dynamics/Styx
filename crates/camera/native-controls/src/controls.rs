@@ -7,7 +7,7 @@ use lemnos_contract_camera_sensor::{
 use std::collections::VecDeque;
 
 use lemnos_core::Status;
-use styx_controls::{Control, ControlValue, FrameMetadata, Update};
+use styx_controls::{Control, ControlValue, FrameHops, FrameMetadata, Update};
 
 use crate::clamp::{Clamp, ClampReason, ExposureReport};
 use crate::error::{Error, Limit};
@@ -124,6 +124,10 @@ pub struct NativeControls {
     /// Set when the sensor refused a post's landing (`post_values_at`: `NOT_SUPPORTED`), so its
     /// posts were made without a landing from the sensor. Then no report can be tied to a frame.
     landings_refused: bool,
+    /// Whether the sensor takes a post for a frame and writes it in time itself
+    /// (`post_values_for`): until it refuses one with `NOT_SUPPORTED`, each request not yet due is
+    /// posted ahead as soon as it is made (see [`NativeControls::post_ahead`]).
+    frame_posts: bool,
     /// The values the camera started with: its defaults.
     initial: Initial,
 }
@@ -352,6 +356,7 @@ impl NativeControls {
             gain_applied_milli: None,
             reports: VecDeque::with_capacity(REPORTS),
             landings_refused: false,
+            frame_posts: true,
             initial,
             limits,
         })
@@ -413,6 +418,17 @@ impl NativeControls {
             gain_applied_milli: self.gain_applied_milli,
             gain_clamp: self.gain_clamp.clone(),
         }
+    }
+
+    /// Whether `report` is exposure as it stands now ([`Self::exposure_report`]), compared in
+    /// place: a caller checking every frame for a change clones no clamp text to do it.
+    pub fn exposure_report_is(&self, report: &ExposureReport) -> bool {
+        report.requested_us == self.exposure_requested_us
+            && report.applied_us == self.exposure_applied_us
+            && report.clamp.as_ref() == self.exposure_clamp.as_ref()
+            && report.gain_requested_milli == self.gain_requested_milli
+            && report.gain_applied_milli == self.gain_applied_milli
+            && report.gain_clamp.as_ref() == self.gain_clamp.as_ref()
     }
 
     /// The clamp the driver reported for `control` (exposure or gain) on the last request, if it
@@ -531,7 +547,69 @@ impl NativeControls {
     ) -> Result<(), Error> {
         self.frame = Some(frame);
         self.post_due(sensor, frame)?;
+        self.post_ahead(sensor, frame)?;
         self.read_report(sensor, frame)
+    }
+
+    /// Posts ahead every pending request whose post frame is still to come, to a sensor that holds
+    /// a post for its frame and writes it itself in the frame that lands it (`post_values_for`):
+    /// a caller held off the CPU past that frame's start cannot push it late, which a post made in
+    /// the post frame itself could (its write ending in the next frame, by the landing rule).
+    /// Controls with the same frame and delay go in one post, as `post_due` groups them. A sensor
+    /// that answers `NOT_SUPPORTED` is posted to in the post frame from then on; `BUSY` (it holds
+    /// all it can) leaves the rest for the next frame; `INVALID_ARGUMENT` (its write frame has
+    /// passed) leaves that one to `post_due`.
+    fn post_ahead<S: CameraSensor + ?Sized>(
+        &mut self,
+        sensor: &mut S,
+        at: u64,
+    ) -> Result<(), Error> {
+        if !self.frame_posts {
+            return Ok(());
+        }
+        for i in 0..LANES {
+            let delay = self.lanes[i].delay;
+            let mut index = 0;
+            while let Some((frame, code)) = self.lanes[i].pending_at(index) {
+                if frame.saturating_sub(u64::from(delay)) <= at {
+                    index += 1;
+                    continue;
+                }
+                let mut picked: [Option<u32>; LANES] = [None; LANES];
+                picked[i] = Some(code);
+                for (j, lane) in self.lanes.iter().enumerate().skip(i + 1) {
+                    if lane.delay == delay {
+                        picked[j] = lane.pending_for(frame);
+                    }
+                }
+                let values = FrameValues {
+                    identity: frame,
+                    controls: Controls {
+                        exposure: picked[EXPOSURE],
+                        analogue_gain: picked[GAIN],
+                        digital_gain: None,
+                        frame_length: picked[FRAME_LENGTH],
+                    },
+                };
+                match sensor.post_values_for(frame, values) {
+                    Ok(_) => {
+                        for (j, lane) in self.lanes.iter_mut().enumerate() {
+                            if picked[j].is_some() {
+                                lane.sent_ahead(frame);
+                            }
+                        }
+                    }
+                    Err(Status::NOT_SUPPORTED) => {
+                        self.frame_posts = false;
+                        return Ok(());
+                    }
+                    Err(Status::BUSY) => return Ok(()),
+                    Err(Status::INVALID_ARGUMENT) => index += 1,
+                    Err(status) => return Err(Error::Sensor(status)),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reads the driver's report of what is in force, for `frame`: it is observed, and kept for the
@@ -663,6 +741,7 @@ impl NativeControls {
             }
         }
         let actual = self.post_due(sensor, at)?;
+        self.post_ahead(sensor, at)?;
         // A value posted now lands where the sensor says its launch puts it, which is the answer
         // for it (the frame is a prediction only for a value posted in a later frame).
         for landing in landings.items.iter_mut().flatten() {
@@ -689,7 +768,18 @@ impl NativeControls {
         let mut actual = [None; LANES];
         let mut due: [Option<(u64, u32)>; LANES] = [None; LANES];
         for (lane, slot) in self.lanes.iter_mut().zip(due.iter_mut()) {
+            // Values the sensor holds land on their frames as this frame's posts would.
+            lane.land_sent(at);
             *slot = lane.take_due(at);
+            // A late request (its post frame has passed) posted now lands on `at + delay`: when a
+            // newer value sent ahead lands after its frame and by then, that one is in force and
+            // this one is superseded, as a pending one would have been.
+            if let Some((frame, _)) = *slot
+                && lane.sent_between(frame, at.saturating_add(u64::from(lane.delay)))
+            {
+                lane.supersede();
+                *slot = None;
+            }
         }
         let mut sent = [false; LANES];
         for i in 0..LANES {
@@ -799,6 +889,7 @@ impl NativeControls {
             lux: None,
             colour_temperature_k: None,
             achieved_fps_milli: self.limits.rate_of(fl),
+            hops: FrameHops::default(),
         }
     }
 

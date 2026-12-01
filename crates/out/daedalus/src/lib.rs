@@ -15,6 +15,9 @@
 //! Without the feature this crate is empty, and no Daedalus crate is built.
 
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
+mod foreign;
+
+#[cfg(all(feature = "daedalus", target_os = "linux"))]
 mod value;
 
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
@@ -27,10 +30,15 @@ mod gpu;
 pub mod fault;
 
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
+pub use foreign::{
+    FRAME_VERSION, FrameBufferC, FrameEntryC, FrameInterface, FramePlaneC, FrameTable, MAX_PLANES,
+    MEMORY_DMABUF, MEMORY_GPU, MEMORY_HOST, MEMORY_MEMFD,
+};
+#[cfg(all(feature = "daedalus", target_os = "linux"))]
 pub use gpu::{
     GpuOptions, fault_status, fault_text, group_of_node, open_error_status, open_error_status_with,
 };
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
 pub use ring::{latest_value, next_value};
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
-pub use value::{FRAME_KEY, StyxFrame, dmabuf_memory};
+pub use value::{FRAME_KEY, StyxFrame, dmabuf_memory, with_frames, with_plugin_frames};

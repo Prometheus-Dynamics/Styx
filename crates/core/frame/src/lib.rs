@@ -35,6 +35,11 @@ mod copies;
 #[cfg(feature = "std")]
 pub mod dma_case;
 mod entry;
+#[cfg(not(all(
+    feature = "critical-section",
+    any(not(target_has_atomic = "ptr"), styx_portable_atomic)
+)))]
+mod erased;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 mod fd;
 mod layout;
@@ -43,14 +48,21 @@ mod memory;
 #[cfg(feature = "std")]
 pub mod not_run;
 mod pool;
+mod progress;
 mod sync;
 
 pub use copies::{COPY_INTO, CopyCounter, copy_counters};
 pub use entry::FrameEntry;
+#[cfg(not(all(
+    feature = "critical-section",
+    any(not(target_has_atomic = "ptr"), styx_portable_atomic)
+)))]
+pub use erased::ErasedLease;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 pub use fd::FdMemory;
 pub use layout::{Layouts, PlaneLayout, packed_layouts};
 pub use lease::{CopyError, CpuRead, FrameLease, Plane, PlaneMut, PlanesMut, SetError};
 pub use memory::{BufferMemory, CpuAccess, HostMemory, MemoryKind};
 pub use pool::{AcquireError, BufferSize, FramePool, PoolError, PoolStats};
+pub use progress::{FrameProgressRef, ProgressState, ProgressWait, SliceTiming};
 pub use styx_format::{MAX_PLANES, MediaFormat};

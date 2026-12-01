@@ -91,6 +91,7 @@ fn metadata(i: usize) -> FrameMetadata {
         },
         colour_temperature_k: Some(5_600),
         achieved_fps_milli: 0,
+        hops: styx_controls::FrameHops::default(),
     }
 }
 

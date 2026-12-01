@@ -231,8 +231,9 @@ impl Link {
         }
         match reader.next_frame() {
             Ok(frame) => frame,
-            // The producer closed its ring cleanly: the end of its stream, which is normal.
-            Err(ReadError::Ended(StreamEnd::Closed)) => {
+            // The producer closed its ring cleanly, or the camera goes on in another shape (a mode or
+            // output change): the end of this stream, which is normal. It connects again.
+            Err(ReadError::Ended(StreamEnd::Closed | StreamEnd::Reconfigured)) => {
                 self.ended(now);
                 None
             }
@@ -298,7 +299,9 @@ fn pass(reader: &mut Reader, learner: &mut Learner) -> Pass {
                 Err(err) => return Pass::Failed(err.to_string()),
             },
             Ok(None) => return Pass::Pending,
-            Err(ReadError::Ended(StreamEnd::Closed)) => return Pass::Ended,
+            Err(ReadError::Ended(StreamEnd::Closed | StreamEnd::Reconfigured)) => {
+                return Pass::Ended;
+            }
             Err(err @ ReadError::Ended(StreamEnd::ConsumerFault)) => {
                 return Pass::Cut(err.to_string());
             }

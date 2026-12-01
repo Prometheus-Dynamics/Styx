@@ -72,6 +72,12 @@ The neutral settings mapped into the Lemnos library's PiSP front and back end co
 - the denoise blocks (temporal denoise follows exposure) and sharpening;
 - the YCbCr conversion of each output, and two outputs (full size, and output 1 as a 2x2 box).
 
+`LiveIsp::set_outputs` changes the two outputs on the open ISP. It waits for the jobs in flight,
+then stops the ISP, sets the outputs and starts it again on the same streams. A change the
+streams' buffers cannot hold is refused before anything stops. The session is kept: opening the
+ISP again ends its streams and opens new ones, and the readers of the processed sockets connect
+again.
+
 The layouts and tiling are the library's. A block the library does not carry is refused
 (`PispError::Unsupported`), never written here. A setting the back end has a block for, but whose
 values no source Styx may use gives a meaning, is left out of the frame and named
@@ -124,8 +130,15 @@ isp_second = "NV12:640x400"  # output 1, published too (default: not published)
 - **Left out:** `isp_left_out=` names each setting the ISP in force does not apply, and why.
 - **Frames made against frames asked:** `isp_made=<made>/<asked>`. While frames go without a
   picture, `isp_short=` says why, with the ISP's measured time per frame against the camera's
-  frame interval, for example a soft ISP at 16.6 ms per frame on a 120 fps camera.
+  frame interval, for example a soft ISP at 16.6 ms per frame on a 120 fps camera. Of the frames
+  skipped (`isp_skipped=`), `isp_start_skipped=` counts those of an attempt's start, skipped
+  while its ISP thread opened the ISP and before its first picture: a count of every frame made
+  from the start expects `asked - isp_start_skipped` pictures.
 - **Sockets:** each output is published on its own socket (`isp0_socket=`, `isp1_socket=`).
+- **Changed at run time:** `isp <id> format=.. size=.. second=..` on the control socket changes
+  the outputs without a restart. Only the processed sockets end (`Reconfigured`), the back end
+  keeps its session, and 3A carries on (see
+  [ways-out.md](ways-out.md#run-time-output-changes)).
 - **The input copy:** the back end's input is one copy of the raw frame, counted at the copy site
   `pisp-be-input` with the bytes read and written.
 - **Pool size:** the ISP's hand-off takes buffers from the camera's pool. A pool too small for it

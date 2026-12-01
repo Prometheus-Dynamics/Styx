@@ -197,3 +197,78 @@ fn recording_cut_short_ends_at_its_last_whole_frame() {
         assert!(count < frames.len(), "cut {cut} kept every frame");
     }
 }
+
+/// `restamp_from`: the next frame gets the id and time asked for, the frames after it keep the
+/// recorded spacing in ids and in time, and the sensor time moves with them.
+#[test]
+fn restamped_frames_keep_their_spacing_on_the_new_timeline() {
+    let mut frames = samples(41);
+    for f in &mut frames {
+        f.meta.sensor_timestamp_ns = f.entry.timestamp_ns - 500;
+    }
+    let header = header_for(&frames);
+    let mut replay = Replay::new(Cursor::new(record_leases(&frames, &header))).unwrap();
+    // The first frame as recorded, then the rest restamped from the second on.
+    let first = replay.next_frame().unwrap().unwrap();
+    assert_same(&first, &frames[0]);
+    replay.restamp_from(5, 7_000_000);
+    let (id0, ns0) = (frames[1].entry.id, frames[1].entry.timestamp_ns);
+    for original in &frames[1..] {
+        let lease = replay.next_frame().unwrap().expect("a recorded frame");
+        let moved = |v: u64| v + 7_000_000 - ns0;
+        assert_eq!(lease.id(), original.entry.id - id0 + 5);
+        assert_eq!(lease.timestamp_ns(), moved(original.entry.timestamp_ns));
+        let meta = lease.meta();
+        assert_eq!(
+            meta.sensor_timestamp_ns,
+            moved(original.meta.sensor_timestamp_ns)
+        );
+        assert_eq!(meta.exposure_us, original.meta.exposure_us);
+        let span = original.entry.layouts.span().unwrap();
+        assert_eq!(&lease.read().unwrap().bytes()[..span], &original.data[..]);
+    }
+}
+
+/// `restart`: the recording plays again from its start out of the same pool (frames held from the
+/// first pass still take its buffers), its stamping starts again, and another recording's frame
+/// size is refused.
+#[test]
+fn a_restart_plays_again_from_the_same_pool() {
+    let frames = samples(43);
+    let header = header_for(&frames);
+    let bytes = record_leases(&frames, &header);
+    let mut replay = Replay::new(Cursor::new(bytes.clone())).unwrap();
+    replay.restamp_from(100, 1_000);
+    let mut held = Vec::new();
+    while let Some(lease) = replay.next_frame().unwrap() {
+        held.push(lease);
+    }
+    assert_eq!(held.len(), frames.len());
+    let last_id = held.last().unwrap().id();
+
+    // Again, holding every buffer but one: one frame is made, the rest are dropped, so the
+    // buffers are the first pass's.
+    let buffers = REPLAY_BUFFERS + LOOKAHEAD_FRAMES;
+    for _ in held.len()..buffers - 1 {
+        held.push(replay.pool().acquire(frames[0].entry).unwrap());
+    }
+    replay.restart(Cursor::new(bytes.clone())).unwrap();
+    replay.restamp_from(last_id + 1, 50_000);
+    let again = replay.next_frame().unwrap().expect("one free buffer");
+    assert_eq!(again.id(), last_id + 1);
+    assert_eq!(again.timestamp_ns(), 50_000);
+    assert!(replay.next_frame().unwrap().is_none());
+    assert_eq!(replay.dropped(), frames.len() as u64 - 1);
+    drop(held);
+
+    // Without a restamp, a restart plays the recording as recorded.
+    replay.restart(Cursor::new(bytes)).unwrap();
+    drop(again);
+    assert_same(&replay.next_frame().unwrap().unwrap(), &frames[0]);
+
+    // Another recording's frame size is refused.
+    let mut other = header.clone();
+    other.payload += 1;
+    let other = Recorder::new(Vec::new(), &other).unwrap().finish().unwrap();
+    assert!(replay.restart(Cursor::new(other)).is_err());
+}

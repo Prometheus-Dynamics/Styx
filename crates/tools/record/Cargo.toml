@@ -19,17 +19,24 @@ default = ["mcap-lz4"]
 # lz4-compressed MCAP chunks (the MCAP writer's usual compression), read on import and written
 # on export: a pure-Rust lz4 frame codec. Without it such a chunk is refused by name.
 mcap-lz4 = ["dep:lz4_flex"]
+# Folders of PNG images replayed as frames (`PngFolder`), decoded straight into the frame buffers
+# by the `png` crate alone. Off by default: a build without it carries no image decoder.
+png = ["dep:png"]
 
 [dependencies]
 styx-format = { path = "../../core/format" }
 styx-controls = { path = "../../core/controls" }
 styx-frame = { path = "../../core/frame" }
 lz4_flex = { version = "0.14.0", default-features = false, features = ["frame", "safe-encode", "safe-decode", "checked-decode"], optional = true }
+# Pinned exactly: crates.io `png` 0.18.1 (image-rs/image-png, MIT OR Apache-2.0), published
+# 2026-02-14, crate checksum sha256 60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61
+# (Cargo.lock checks it on every fetch).
+png = { version = "=0.18.1", default-features = false, optional = true }
 
 # The two clocks a declaration records (CLOCK_MONOTONIC and CLOCK_BOOTTIME), read without
 # `unsafe` in this crate.
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "time"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "time", "fs"] }
 
 [dev-dependencies]
 # Writes MCAP files the way the Styx recorder lays them out, so the importer is tested against
@@ -37,6 +44,9 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "time
 mcap = { version = "0.25", default-features = false, features = ["lz4"] }
 # Hand-made lz4 chunks for the refusal cases (the encoder, test only).
 lz4_flex = { version = "0.14.0" }
+# The PNG images the folder tests read (the encoder, test only; the same pinned crate).
+png = { version = "=0.18.1", default-features = false }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

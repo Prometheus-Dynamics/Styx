@@ -111,7 +111,7 @@ fn open_private(kept_imports: usize) -> Result<WgpuBackend, String> {
     }
     .backend()
     .with_bytes::<Words>()
-    .with_dmabuf::<StyxFrame>();
+    .with_dmabuf_foreign(<StyxFrame as daedalus::layers::types::Typed>::KEY, true);
     backend.start().map_err(|error| open_error_status(&error))?;
     if let Some(caps) = backend.caps() {
         println!("gpu: {:?} dma_heap={}", caps.adapter, caps.dma_heap);
@@ -157,7 +157,7 @@ fn cycle(kept_imports: usize) -> Option<(u64, u64)> {
                 *byte = pattern(round, buffer, at);
             }
             let value = Arc::new(StyxFrame::from_lease(lease, pool.buffer_size()).expect("a size"));
-            host.feed_typed("frame", Arc::clone(&value))
+            host.feed_foreign("frame", value.handle())
                 .expect("the frame is fed");
             let waited = host
                 .step_until_settled(std::time::Duration::from_secs(10))

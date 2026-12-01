@@ -101,6 +101,10 @@ pub struct Sensor {
     /// Answers `NOT_SUPPORTED` to `post_values_at` and writes nothing, as a sensor with no link to
     /// a frame counter does: the posts then have no landing from the sensor.
     pub refuse_landings: bool,
+    /// Takes `post_values_for` as a driver with frame-addressed posts does: the values are
+    /// written in frame `frame - delay` whatever frame the double is in when they are posted.
+    /// Off, it answers `NOT_SUPPORTED`, as a driver without them does.
+    pub frame_posts: bool,
 }
 
 impl Sensor {
@@ -119,6 +123,7 @@ impl Sensor {
             frame_length: Vec::new(),
             posts: Vec::new(),
             refuse_landings: false,
+            frame_posts: true,
         }
     }
 
@@ -210,6 +215,56 @@ impl CameraSensor for Sensor {
         ))
     }
 
+    /// Holds the post and writes it in frame `frame - delay`: the double has no clock of its own,
+    /// so it records the write at once with that frame's landing (`frame`), kept in landing order.
+    /// Refused as the contract says: `INVALID_ARGUMENT` for nothing posted, delays that differ, or
+    /// a write frame before the frame the double is in.
+    fn post_values_for(
+        &mut self,
+        frame: u64,
+        values: FrameValues,
+    ) -> Result<lemnos_contract_camera_sensor::Landing> {
+        if self.refuse_landings || !self.frame_posts {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let posted = [
+            values.controls.exposure,
+            values.controls.analogue_gain,
+            values.controls.frame_length,
+        ];
+        let mut delay = None;
+        for (lane, code) in posted.iter().enumerate() {
+            if code.is_some() {
+                if delay.is_some_and(|d| d != self.delays[lane]) {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                delay = Some(self.delays[lane]);
+            }
+        }
+        let delay = delay.ok_or(Status::INVALID_ARGUMENT)?;
+        let write_in = frame.checked_sub(delay).ok_or(Status::INVALID_ARGUMENT)?;
+        if write_in < self.frame {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let c = self.fit(values.controls);
+        let insert = |list: &mut Vec<(u64, u32)>, code: Option<u32>| {
+            if let Some(code) = code {
+                let at = list.partition_point(|&(first, _)| first <= frame);
+                list.insert(at, (frame, code));
+            }
+        };
+        insert(&mut self.exposure, c.exposure);
+        insert(&mut self.gain, c.analogue_gain);
+        insert(&mut self.frame_length, c.frame_length);
+        self.posts.push((write_in, values.identity));
+        let m = self.mode;
+        Ok(lemnos_contract_camera_sensor::landing_of(
+            write_in,
+            [m.exposure_delay, m.gain_delay, m.frame_length_delay],
+            &values.controls,
+        ))
+    }
+
     fn applied_landing(
         &mut self,
     ) -> core::result::Result<
@@ -296,15 +351,20 @@ impl CameraSensor for Sensor {
 
     fn post_values(&mut self, values: FrameValues) -> Result<()> {
         let c = self.fit(values.controls);
-        if let Some(e) = c.exposure {
-            self.exposure.push((self.frame + self.delays[0], e));
-        }
-        if let Some(g) = c.analogue_gain {
-            self.gain.push((self.frame + self.delays[1], g));
-        }
-        if let Some(fl) = c.frame_length {
-            self.frame_length.push((self.frame + self.delays[2], fl));
-        }
+        // In landing order: a frame-addressed post may already hold a later landing.
+        let insert = |list: &mut Vec<(u64, u32)>, first: u64, code: Option<u32>| {
+            if let Some(code) = code {
+                let at = list.partition_point(|&(f, _)| f <= first);
+                list.insert(at, (first, code));
+            }
+        };
+        insert(&mut self.exposure, self.frame + self.delays[0], c.exposure);
+        insert(&mut self.gain, self.frame + self.delays[1], c.analogue_gain);
+        insert(
+            &mut self.frame_length,
+            self.frame + self.delays[2],
+            c.frame_length,
+        );
         self.posts.push((self.frame, values.identity));
         Ok(())
     }

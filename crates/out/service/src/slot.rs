@@ -37,6 +37,12 @@ pub struct IspStatus {
     /// Raw frames an ISP made a picture for, since the service started. With `skipped`, the
     /// frames asked for are `made + skipped` (`isp_made=<made>/<asked>`).
     pub made: u64,
+    /// Of `skipped`, those of an attempt's start: skipped before its ISP thread made its first
+    /// picture, while it opens the ISP (`isp_start_skipped=`). A count of every frame made from
+    /// the start leaves these out: it expects `made + skipped - start_skipped` pictures.
+    pub start_skipped: u64,
+    /// An ISP made a picture this attempt (skips after it are not the start's).
+    pub pictured: bool,
     /// Why frames are going without a picture now, with the ISP's measured time a frame against
     /// the camera's frame interval (`isp_short=`); `None` while every frame gets one.
     pub short: Option<String>,
@@ -249,6 +255,9 @@ pub struct CameraStatus {
     pub health: Health,
     /// The backend that owns the camera now, if a scan has listed it.
     pub owner: Option<Backend>,
+    /// The camera is a recording the service replays (`replay`), not a device: no scan lists it
+    /// and no backend owns it.
+    pub replay: bool,
     /// Why that backend owns it, in one line (the chooser's reason).
     pub reason: Option<String>,
     pub state: State,
@@ -315,6 +324,16 @@ pub struct CameraStatus {
     /// The sensor mode a native camera runs in, and why it was chosen (`None` for the other
     /// backends, and before a native camera starts).
     pub mode: Option<Selection>,
+    /// The mode asked at run time (`mode`), `None` while the config's holds.
+    pub mode_asked: Option<crate::mode::ModeAsk>,
+    /// Run-time mode switches that started their new mode, since the service started.
+    pub switches: u64,
+    /// The processed outputs in force (`None` before the processed stream first opens).
+    pub isp_outputs: Option<crate::config::IspOutputs>,
+    /// Whether they were set at run time (`isp`), not the config's.
+    pub isp_outputs_asked: bool,
+    /// Run-time changes of the processed outputs that took, since the service started.
+    pub isp_changes: u64,
     /// Frames the backend delivered with zero bytes (every plane of the frame's layout is empty),
     /// since the service started. The frame is still counted in `frames` and given on.
     pub empty_frames: u64,
@@ -370,6 +389,23 @@ pub struct Slot {
     /// The 3A loop's controls and requests, shared by the control socket, the capture thread and
     /// the ISP thread (`aaa`).
     pub(crate) aaa: crate::aaa::Link,
+    /// `isp_short`'s text buffer while the status shows none: kept, not dropped, so the next
+    /// short frame writes into it instead of allocating on the ISP thread. Locked only with
+    /// `status` held.
+    isp_short_spare: Mutex<String>,
+    /// The sensor's modes, read each time a native camera opens (empty before, and for the other
+    /// backends).
+    pub(crate) modes: Mutex<Vec<crate::mode::ModeLine>>,
+    /// A V4L2 node's formats and sizes, probed each time the camera opens (empty before, and for
+    /// the other backends).
+    pub(crate) sizes: Mutex<Vec<crate::mode::SizeLine>>,
+    /// A run-time mode switch or output change is in progress: set by the control socket as it
+    /// asks, cleared by the worker or the ISP thread as it answers. A second is refused while it
+    /// is set.
+    pub(crate) switching: AtomicBool,
+    /// The processed outputs set at run time (`isp`), `None` while the config's hold. Kept
+    /// through failures and returns, until the service restarts.
+    pub(crate) isp_outputs: Mutex<Option<crate::config::IspOutputs>>,
 }
 
 /// A request to a camera's worker thread.
@@ -405,6 +441,9 @@ pub enum Command {
     /// A reader answered its handshake: attach it to the publisher of the generation it was
     /// planned on. Any other generation is closed.
     Attach(u64, Accepted),
+    /// Switch the sensor mode at run time (`mode`). The control socket has checked it against the
+    /// listed modes and set [`Slot::switching`]; the worker answers and clears it.
+    Mode(crate::mode::Switch),
 }
 
 /// Writes `text` into `slot`, reusing its buffer.
@@ -433,7 +472,11 @@ impl Slot {
             publish_dropped: 0,
             health: Health::Unknown,
             owner: None,
-            reason: None,
+            replay: settings.replay.is_some(),
+            reason: settings
+                .replay
+                .as_ref()
+                .map(|path| format!("replay of {}", path.display())),
             state: State::Absent,
             starts: 0,
             failures: 0,
@@ -460,6 +503,11 @@ impl Slot {
             keep: KeepWindow::default(),
             rate_window: RateWindow::new(),
             mode: None,
+            mode_asked: None,
+            switches: 0,
+            isp_outputs: None,
+            isp_outputs_asked: false,
+            isp_changes: 0,
             empty_frames: 0,
             exposure: None,
             controls: Arc::new(ControlsInfo::unreported()),
@@ -479,6 +527,11 @@ impl Slot {
             wake: AtomicBool::new(false),
             isp_route: Mutex::new(None),
             aaa: crate::aaa::Link::default(),
+            isp_short_spare: Mutex::new(String::with_capacity(crate::isp::SHORT_TEXT_ROOM)),
+            modes: Mutex::new(Vec::new()),
+            sizes: Mutex::new(Vec::new()),
+            switching: AtomicBool::new(false),
+            isp_outputs: Mutex::new(None),
         }
     }
 
@@ -617,8 +670,15 @@ impl Slot {
 
     pub(crate) fn set_socket(&self, socket: Option<PathBuf>, publish: Publish) {
         let mut status = lock(&self.status);
+        // A socket bound after the worker's producer started (a source that opens at once, as a
+        // replay does) leaves its `publishing` standing: the producer is what publishes.
+        let started = socket.is_some()
+            && matches!(publish, Publish::Waiting)
+            && matches!(status.publish, Publish::Publishing);
         status.socket = socket;
-        status.publish = publish;
+        if !started {
+            status.publish = publish;
+        }
     }
 
     pub(crate) fn set_publish(&self, publish: Publish) {
@@ -670,6 +730,63 @@ impl Slot {
         let mut status = lock(&self.status);
         status.lemnos_skipped = skipped;
         status.lemnos_at_limit = at_limit;
+    }
+
+    /// The mode asked at run time; `None` for the config's.
+    pub(crate) fn mode_asked(&self) -> Option<crate::mode::ModeAsk> {
+        lock(&self.status).mode_asked
+    }
+
+    pub(crate) fn set_mode_asked(&self, ask: Option<crate::mode::ModeAsk>) {
+        lock(&self.status).mode_asked = ask;
+    }
+
+    /// Notes `text` as the last error, with no failure counted.
+    pub(crate) fn note_error(&self, text: String) {
+        lock(&self.status).last_error = Some(text);
+    }
+
+    /// The processed outputs set at run time, `None` for the config's.
+    pub(crate) fn isp_outputs_asked(&self) -> Option<crate::config::IspOutputs> {
+        *lock(&self.isp_outputs)
+    }
+
+    /// Sets the run-time processed outputs (`None`: the config's again).
+    pub(crate) fn set_isp_outputs_asked(&self, outputs: Option<crate::config::IspOutputs>) {
+        *lock(&self.isp_outputs) = outputs;
+        lock(&self.status).isp_outputs_asked = outputs.is_some();
+    }
+
+    /// The processed outputs the ISP opened with; `changed` when a run-time change took.
+    pub(crate) fn isp_outputs_in_force(&self, outputs: crate::config::IspOutputs, changed: bool) {
+        let mut status = lock(&self.status);
+        status.isp_outputs = Some(outputs);
+        if changed {
+            status.isp_changes += 1;
+        }
+    }
+
+    /// A switch started its new mode.
+    pub(crate) fn switched(&self) {
+        lock(&self.status).switches += 1;
+    }
+
+    /// The sensor's modes, as the camera listed them when it last opened.
+    pub(crate) fn set_modes(&self, modes: Vec<crate::mode::ModeLine>) {
+        *lock(&self.modes) = modes;
+    }
+
+    pub(crate) fn modes(&self) -> Vec<crate::mode::ModeLine> {
+        lock(&self.modes).clone()
+    }
+
+    /// A V4L2 node's sizes, as its probe listed them when the camera last opened.
+    pub(crate) fn set_sizes(&self, sizes: Vec<crate::mode::SizeLine>) {
+        *lock(&self.sizes) = sizes;
+    }
+
+    pub(crate) fn sizes(&self) -> Vec<crate::mode::SizeLine> {
+        lock(&self.sizes).clone()
     }
 
     /// The mode choice a native camera started with.
@@ -749,8 +866,9 @@ impl Slot {
         status.isp.active = None;
         status.isp.to_soft = 0;
         status.isp.to_pisp = 0;
+        status.isp.pictured = false;
         status.isp.input_form = None;
-        status.isp.short = None;
+        self.keep_isp_short(&mut status);
         status.isp.fallback = None;
         status.isp.left_out = None;
     }
@@ -807,7 +925,11 @@ impl Slot {
     }
 
     pub(crate) fn isp_skipped(&self) {
-        lock(&self.status).isp.skipped += 1;
+        let mut status = lock(&self.status);
+        status.isp.skipped += 1;
+        if !status.isp.pictured {
+            status.isp.start_skipped += 1;
+        }
     }
 
     /// One raw frame through the ISP thread: made (a picture) or skipped.
@@ -815,17 +937,37 @@ impl Slot {
         let mut status = lock(&self.status);
         if made {
             status.isp.made += 1;
+            status.isp.pictured = true;
         } else {
             status.isp.skipped += 1;
+            if !status.isp.pictured {
+                status.isp.start_skipped += 1;
+            }
         }
     }
 
     /// Why frames go without a picture (`None`: every frame gets one again).
+    /// The text goes into the buffer it had before (`isp_short_spare` while none is shown): a
+    /// frame that goes short after a clear allocates nothing.
     pub(crate) fn isp_short(&self, why: Option<&str>) {
         let mut status = lock(&self.status);
         match why {
-            Some(text) => set_text(&mut status.isp.short, text),
-            None => status.isp.short = None,
+            Some(text) => {
+                let shown = status
+                    .isp
+                    .short
+                    .get_or_insert_with(|| std::mem::take(&mut *lock(&self.isp_short_spare)));
+                shown.clear();
+                shown.push_str(text);
+            }
+            None => self.keep_isp_short(&mut status),
+        }
+    }
+
+    /// Clears the shown `isp_short`, keeping its buffer for the next.
+    fn keep_isp_short(&self, status: &mut CameraStatus) {
+        if let Some(text) = status.isp.short.take() {
+            *lock(&self.isp_short_spare) = text;
         }
     }
 
@@ -1025,5 +1167,35 @@ mod tests {
         assert_eq!(status.frames, 4);
         assert_eq!(status.empty_frames, 2);
         assert_eq!(status.last_frame.map(|f| f.id), Some(4));
+    }
+
+    #[test]
+    fn skips_before_an_attempts_first_picture_are_the_starts_and_later_ones_are_not() {
+        let slot = Slot::new(
+            "cam".to_string(),
+            CameraConfig::default(),
+            std::sync::mpsc::channel().0,
+        );
+        // Attempt 1: the hand-off full twice and one frame no ISP made while the ISP opens, then
+        // pictures, then a skip in steady state.
+        slot.isp_starting(IspMode::default());
+        slot.isp_skipped();
+        slot.isp_skipped();
+        slot.isp_frame(false);
+        slot.isp_frame(true);
+        slot.isp_frame(true);
+        slot.isp_skipped();
+        slot.isp_frame(false);
+        let isp = slot.snapshot().isp;
+        assert_eq!((isp.made, isp.skipped, isp.start_skipped), (2, 5, 3));
+        // Attempt 2: its start's skips are counted again, on top.
+        slot.isp_starting(IspMode::default());
+        slot.isp_skipped();
+        slot.isp_frame(true);
+        slot.isp_skipped();
+        let isp = slot.snapshot().isp;
+        assert_eq!((isp.made, isp.skipped, isp.start_skipped), (3, 7, 4));
+        // What a count of every frame made from the start expects.
+        assert_eq!(isp.made + isp.skipped - isp.start_skipped, 6);
     }
 }

@@ -12,6 +12,8 @@ mod discovery;
 mod hold;
 #[path = "sim_chain.rs"]
 mod sim_chain;
+#[path = "starts.rs"]
+mod starts;
 #[path = "stride.rs"]
 mod stride;
 #[path = "zero_copy.rs"]

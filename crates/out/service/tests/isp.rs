@@ -26,7 +26,7 @@ use lemnos_host::board::parse;
 use lemnos_host::{Options, entry};
 use lemnos_sim::SimBoard;
 use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
-use styx_controls::MadeBy;
+use styx_controls::{FrameMetadata, HOP_COUNT, Hop, MadeBy};
 use styx_format::FourCc;
 use styx_native_run::Clock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
@@ -200,7 +200,7 @@ impl Rig {
             Deps {
                 clock: clock.clone(),
                 listers: Listers {
-                    native: Arc::new(styx_service::Daemon { socket: lemnos }),
+                    native: Arc::new(styx_service::Daemon::new(lemnos)),
                     libcamera: Arc::new(Nothing),
                     v4l2: Arc::new(Nothing),
                 },
@@ -366,6 +366,7 @@ fn largest_gap(frames: &[Took]) -> u64 {
 }
 
 fn reset_back_end() {
+    pisp_be::set_gate(false);
     pisp_be::refuse_next(0);
     pisp_be::refuse_outputs(false);
     pisp_be::clear_ran();
@@ -384,6 +385,16 @@ fn the_processed_stream_on_the_simulated_back_end() {
     nine_buffers_run_the_isp_at_a_hand_off_of_one_and_leave_raw_readers_a_frame();
     reset_back_end();
     eight_buffers_refuse_the_isp_by_name_and_the_raw_stream_runs();
+    reset_back_end();
+    every_frame_carries_its_hop_stamps_in_order();
+    reset_back_end();
+    the_outputs_of_one_job_share_the_entry_id();
+    reset_back_end();
+    the_outputs_change_at_run_time_and_only_the_processed_sockets_end();
+    reset_back_end();
+    the_soft_isp_refuses_a_size_it_does_not_make_and_nothing_changes();
+    reset_back_end();
+    a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames();
 }
 
 /// Case 1: `auto` with a back end. Frames on isp0 are the back end's, in output 0's format and
@@ -740,4 +751,331 @@ fn next_raw(reader: &mut Reader) -> styx_socket::Frame {
         assert!(Instant::now() < deadline, "no raw frame within 5 s");
         std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// The hop stamps of a published frame's metadata, in [`Hop::ALL`] order.
+fn hops(frame: &styx_socket::Frame) -> [Option<u64>; HOP_COUNT] {
+    let meta = FrameMetadata::from_bytes(frame.user()).expect("a version 3 metadata blob");
+    Hop::ALL.map(|hop| meta.hops.get(hop))
+}
+
+/// The next frame on `reader`, held, waiting up to five seconds.
+fn next_on(reader: &mut Reader) -> styx_socket::Frame {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(frame) = reader.next_frame().expect("the stream stays up") {
+            return frame;
+        }
+        assert!(Instant::now() < deadline, "no frame within 5 s");
+        let _ = reader.wait(Some(Duration::from_millis(5)));
+    }
+}
+
+/// Case 9: hop stamps (PV's per-stage latency). A raw frame carries the sensor's time, its
+/// dequeue and its queueing, in that order, and no ISP stamp; a processed frame on either output,
+/// of the back end or of the soft ISP, carries all four in order, its sensor and dequeue stamps
+/// the raw frame's. Every stamp is on `CLOCK_MONOTONIC` and not in the future.
+fn every_frame_carries_its_hop_stamps_in_order() {
+    let in_order = |stamps: &[u64]| stamps.windows(2).all(|w| w[0] <= w[1]);
+    for (isp, made) in [("auto", MadeBy::Pisp), ("soft", MadeBy::Soft)] {
+        let rig = Rig::start(&format!("isp = \"{isp}\"\nisp_second = \"NV12:160x20\"\n"));
+        let want = if made == MadeBy::Pisp { "pisp" } else { "soft" };
+        rig.wait_for(want, |l| field(l, "isp") == Some(want));
+        let mut raw = rig.raw_reader();
+        let mut outs = [rig.isp_reader(0), rig.isp_reader(1)];
+        for _ in 0..10 {
+            let frame = next_on(&mut raw);
+            let [sensor, dequeued, isp_done, queued] = hops(&frame);
+            let now = styx_socket::clock_ns();
+            let (sensor, dequeued, queued) = (
+                sensor.expect("raw: the sensor's time"),
+                dequeued.expect("raw: dequeued"),
+                queued.expect("raw: queued"),
+            );
+            assert_eq!(isp_done, None, "raw: no ISP stamp");
+            assert_eq!(
+                sensor,
+                frame.lease().timestamp_ns(),
+                "raw: the frame's own time"
+            );
+            assert!(
+                in_order(&[sensor, dequeued, queued, now]),
+                "raw: {:?}",
+                hops(&frame)
+            );
+            for (k, out) in outs.iter_mut().enumerate() {
+                let frame = next_on(out);
+                assert_eq!(MadeBy::of(frame.user()), Some(made), "{isp} output {k}");
+                let stamps = hops(&frame);
+                let all: Vec<u64> = stamps
+                    .iter()
+                    .map(|s| s.unwrap_or_else(|| panic!("{isp} output {k}: {stamps:?}")))
+                    .collect();
+                assert!(
+                    in_order(&[all[0], all[1], all[2], all[3], styx_socket::clock_ns()]),
+                    "{isp} output {k}: {stamps:?}"
+                );
+            }
+        }
+        println!("proof: case 9 {isp} {}", rig.line());
+        reset_back_end();
+    }
+}
+
+/// Case 10: the outputs of one ISP job share the entry id (PV pairs pyramid levels by it). Frames
+/// read from isp0 and isp1, on the back end and on the soft ISP: the ids seen on both name the
+/// same job, so for each the entry time and the metadata (sensor time, hops of the raw frame) are
+/// the same on both outputs; and the outputs keep in step, most ids being seen on both.
+fn the_outputs_of_one_job_share_the_entry_id() {
+    for (isp, want) in [("auto", "pisp"), ("soft", "soft")] {
+        let rig = Rig::start(&format!("isp = \"{isp}\"\nisp_second = \"NV12:160x20\"\n"));
+        rig.wait_for(want, |l| field(l, "isp") == Some(want));
+        let mut first = rig.isp_reader(0);
+        let mut second = rig.isp_reader(1);
+        let entry = |frame: &styx_socket::Frame| {
+            let meta = FrameMetadata::from_bytes(frame.user()).expect("metadata");
+            let sensor = meta.hops.get(Hop::Sensor);
+            (
+                frame.lease().id(),
+                frame.lease().timestamp_ns(),
+                meta.sensor_timestamp_ns,
+                sensor,
+            )
+        };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for _ in 0..30 {
+            a.push(entry(&next_on(&mut first)));
+            b.push(entry(&next_on(&mut second)));
+        }
+        let shared: Vec<_> = a
+            .iter()
+            .filter_map(|x| b.iter().find(|y| y.0 == x.0).map(|y| (x, y)))
+            .collect();
+        assert!(
+            shared.len() >= 20,
+            "{isp}: ids on both outputs {} of 30: {a:?} {b:?}",
+            shared.len()
+        );
+        for (x, y) in &shared {
+            assert_eq!(x, y, "{isp}: id {} names one job on both outputs", x.0);
+        }
+        println!(
+            "proof: case 10 {isp}: {} of 30 ids on both outputs, each the same job",
+            shared.len()
+        );
+        reset_back_end();
+    }
+}
+
+/// Reads `reader` until its stream ends; the end must be `Reconfigured`.
+fn until_reconfigured(reader: &mut Reader, which: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match reader.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(e) => {
+                assert!(
+                    e.is_reconfigured(),
+                    "{which} ended as {e}, not reconfigured"
+                );
+                return;
+            }
+        }
+        assert!(Instant::now() < deadline, "{which} did not end within 5 s");
+    }
+}
+
+/// Case 11: `isp <cam> size=.. second=off` on the back end. The answer names the outputs, the
+/// new generation and the 3A loop; both processed sockets end as reconfigured; a new isp0 reader
+/// takes frames at the new size; the raw reader never sees an end. A second output larger than the
+/// first and a format the ISP has no layout for are refused, and the outputs in force run on.
+fn the_outputs_change_at_run_time_and_only_the_processed_sockets_end() {
+    let rig = Rig::start("isp = \"auto\"\nisp_second = \"NV12:160x20\"\n");
+    let line = rig.wait_for("isp=pisp", |l| field(l, "isp") == Some("pisp"));
+    let line = if field(&line, "isp_out0") == Some("-") {
+        rig.wait_for("isp_out0", |l| field(l, "isp_out0") != Some("-"))
+    } else {
+        line
+    };
+    assert_eq!(field(&line, "isp_out0"), Some("NV12:raw"), "{line}");
+    assert_eq!(field(&line, "isp_out1"), Some("NV12:160x20"), "{line}");
+    assert_eq!(field(&line, "isp_out_asked"), Some("no"), "{line}");
+    assert_eq!(field(&line, "isp_changes"), Some("0"), "{line}");
+    let mut first = rig.isp_reader(0);
+    let mut second = rig.isp_reader(1);
+    let mut raw = rig.raw_reader();
+    for _ in 0..5 {
+        assert_eq!(take(&mut first).expect("isp0").width, 320);
+        take(&mut second).expect("isp1");
+        next_raw(&mut raw);
+    }
+
+    // Refused: nothing changes, and the readers read on.
+    let answer = ask(&rig.control, &format!("isp {CAMERA} second=NV12:640x80"));
+    assert_eq!(
+        answer,
+        [
+            "err isp: the second output (640x80) is larger than the first (320x40); nothing changed (output0=NV12:raw output1=NV12:160x20 in force)"
+        ]
+    );
+    let answer = ask(&rig.control, &format!("isp {CAMERA} format=ZZZZ"));
+    assert_eq!(answer.len(), 1, "{answer:?}");
+    assert!(
+        answer[0].starts_with("err isp: ")
+            && answer[0]
+                .ends_with("nothing changed (output0=NV12:raw output1=NV12:160x20 in force)"),
+        "{answer:?}"
+    );
+    for _ in 0..5 {
+        assert_eq!(take(&mut first).expect("isp0 after a refusal").width, 320);
+        take(&mut second).expect("isp1 after a refusal");
+    }
+    assert_eq!(field(&rig.line(), "isp_changes"), Some("0"));
+
+    // Changed: output 0 to half size, output 1 off.
+    let answer = ask(
+        &rig.control,
+        &format!("isp {CAMERA} size=160x20 second=off"),
+    );
+    assert_eq!(answer.len(), 2, "{answer:?}");
+    assert_eq!(answer[1], "ok");
+    let parsed = styx_service::control::parse_isp_answer(&answer[0]).expect("an isp line");
+    assert_eq!(parsed.state, "changed", "{answer:?}");
+    assert_eq!(parsed.output0, "NV12:160x20");
+    assert_eq!(parsed.output1, None);
+    assert_eq!(parsed.generations.len(), 1, "{answer:?}");
+    assert_eq!(parsed.aaa.as_deref(), Some("off"), "no 3A on this camera");
+    until_reconfigured(&mut first, "isp0");
+    until_reconfigured(&mut second, "isp1");
+    let mut again = rig.isp_reader(0);
+    for _ in 0..10 {
+        let took = take(&mut again).expect("isp0 at the new size");
+        assert_eq!(
+            (took.code, took.width, took.height),
+            (FourCc::NV12, 160, 20)
+        );
+        assert_eq!(took.made_by, MadeBy::Pisp, "{}", rig.line());
+    }
+    // The raw socket never ended: its reader takes frames on, with no gap past the change.
+    let before = next_raw(&mut raw).lease().id();
+    for _ in 0..10 {
+        let id = next_raw(&mut raw).lease().id();
+        assert!(id > before);
+    }
+    let line = rig.line();
+    assert_eq!(field(&line, "isp"), Some("pisp"), "{line}");
+    assert_eq!(field(&line, "isp_out0"), Some("NV12:160x20"), "{line}");
+    assert_eq!(field(&line, "isp_out1"), Some("off"), "{line}");
+    assert_eq!(field(&line, "isp_out_asked"), Some("yes"), "{line}");
+    assert_eq!(field(&line, "isp_changes"), Some("1"), "{line}");
+    // Asking what is in force changes nothing.
+    assert_eq!(
+        ask(&rig.control, &format!("isp {CAMERA} size=160x20")),
+        ["unchanged output0=NV12:160x20 output1=off", "ok"]
+    );
+    println!("proof: case 11 {line}");
+}
+
+/// Case 12: the soft ISP alone. A size it does not make (not full or half) is refused by its own
+/// check and the outputs in force run on; half size is made.
+fn the_soft_isp_refuses_a_size_it_does_not_make_and_nothing_changes() {
+    let rig = Rig::start("isp = \"soft\"\nisp_format = \"RGB3\"\n");
+    rig.wait_for("isp=soft", |l| field(l, "isp") == Some("soft"));
+    let mut first = rig.isp_reader(0);
+    assert_eq!(take(&mut first).expect("isp0").width, 320);
+    let answer = ask(&rig.control, &format!("isp {CAMERA} size=100x10"));
+    assert_eq!(answer.len(), 1, "{answer:?}");
+    assert!(
+        answer[0].starts_with("err isp: soft ISP: ")
+            && answer[0].ends_with("nothing changed (output0=RGB3:raw output1=off in force)"),
+        "{answer:?}"
+    );
+    for _ in 0..5 {
+        assert_eq!(take(&mut first).expect("isp0 after a refusal").width, 320);
+    }
+    let answer = ask(&rig.control, &format!("isp {CAMERA} size=160x20"));
+    assert!(
+        answer[0].starts_with("isp-changed output0=RGB3:160x20 output1=off generation="),
+        "{answer:?}"
+    );
+    until_reconfigured(&mut first, "isp0");
+    let mut again = rig.isp_reader(0);
+    for _ in 0..5 {
+        let took = take(&mut again).expect("isp0 at half size");
+        assert_eq!(
+            (took.code, took.width, took.height),
+            (FourCc::new(*b"RGB3"), 160, 20)
+        );
+        assert_eq!(took.made_by, MadeBy::Soft);
+    }
+    let line = rig.line();
+    assert_eq!(field(&line, "isp_changes"), Some("1"), "{line}");
+    println!("proof: case 12 {line}");
+}
+
+/// Case 13: the back end stops answering (the simulated ISP's gate holds its jobs past the job
+/// timeout), so it is closed and the soft ISP makes the frames. Once it answers again, the try
+/// after the delay opens it again on the same lemnosd, and its jobs complete: the camera switches
+/// back (TODO D10: the reopen used to lose the jobs' completions).
+fn a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames() {
+    let rig = Rig::start(
+        "isp = \"auto\"\nisp_refusals = 1\nisp_retry_start_ms = 100\nisp_retry_cap_ms = 400\n",
+    );
+    rig.wait_for("isp=pisp", |l| field(l, "isp") == Some("pisp"));
+    let mut reader = rig.isp_reader(0);
+    assert!(
+        take_while(&mut reader, 5, |_| false)
+            .iter()
+            .all(|t| t.made_by == MadeBy::Pisp)
+    );
+    pisp_be::set_gate(true);
+    let line = rig.wait_for("the switch to soft", |l| field(l, "isp") == Some("soft"));
+    assert!(
+        field(&line, "isp_reason").is_some_and(|r| r.contains("stalled")),
+        "the back end stopped answering: {line}"
+    );
+    take_while(&mut reader, 5, |_| false);
+    pisp_be::set_gate(false);
+    rig.clock.advance(Duration::from_millis(100));
+    // The reopened back end has new buffers: its producers are made again, and readers connect
+    // again (as at case 2's reopen).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match reader.next_frame() {
+            Ok(_) => {
+                assert!(Instant::now() < deadline, "isp0 was not made again");
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(e) => {
+                assert!(
+                    matches!(e, ReadError::Ended(_)),
+                    "isp0 ended at the reopen: {e}"
+                );
+                break;
+            }
+        }
+    }
+    let mut reader = rig.isp_reader(0);
+    let seen = take_while(&mut reader, 300, |got| {
+        got.iter()
+            .rev()
+            .take(10)
+            .filter(|t| t.made_by == MadeBy::Pisp)
+            .count()
+            == 10
+    });
+    let line = rig.wait_for("the switch back", |l| field(l, "isp") == Some("pisp"));
+    assert_eq!(field(&line, "isp_switches"), Some("1/1"), "{line}");
+    assert!(
+        seen.iter()
+            .rev()
+            .take(10)
+            .all(|t| t.made_by == MadeBy::Pisp),
+        "the reopened back end makes the frames: {:?}",
+        made_by_runs(&seen)
+    );
+    println!("proof: case 13 {line}");
 }

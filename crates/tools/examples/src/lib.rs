@@ -152,9 +152,7 @@ pub fn with_first_camera<R>(
     run: impl FnOnce(&mut dyn Capture, &Selected) -> R,
 ) -> Result<R, String> {
     let native: Box<dyn NativeLister> = match lab.lemnos_socket() {
-        Some(socket) => Box::new(Daemon {
-            socket: socket.to_path_buf(),
-        }),
+        Some(socket) => Box::new(Daemon::new(socket.to_path_buf())),
         None => Box::new(Nothing),
     };
     let (libcamera, v4l2): (Box<dyn LibcameraLister>, Box<dyn V4l2Lister>) = if lab.is_sim() {
@@ -278,9 +276,7 @@ pub fn start_service(
     }
     let config = ServiceConfig::parse(&text).map_err(|e| e.to_string())?;
     let native: Arc<dyn NativeLister + Send + Sync> = match lab.lemnos_socket() {
-        Some(socket) => Arc::new(Daemon {
-            socket: socket.to_path_buf(),
-        }),
+        Some(socket) => Arc::new(Daemon::new(socket.to_path_buf())),
         None => Arc::new(Nothing),
     };
     let (libcamera, v4l2): (

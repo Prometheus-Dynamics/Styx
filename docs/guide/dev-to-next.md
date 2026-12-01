@@ -107,11 +107,11 @@ marked **unchanged**, **renamed** (old → new), **removed** (with what replaces
 
 ### Daedalus
 
-- `next` builds against Daedalus rev `0ceb8b085ee8d904a5c168b957d8d371f3257bd0`, from Daedalus's
+- `next` builds against Daedalus rev `05b18546d55f0e16e26c335935ff971dbbc9be6a`, from Daedalus's
   `next` branch. The package is `daedalus`, not `daedalus-rs`, and has no `daedalus-data`.
 - **HeliOS must build against exactly that source.** This is Cargo's rule, not the ABI's:
   - `styx-daedalus` is linked into the consumer's own process.
-  - `StyxFrame` implements `Typed` and `DmaBufBacked` from Styx's copy of Daedalus.
+  - `StyxFrame` implements `Typed` and `ForeignTyped` from Styx's copy of Daedalus.
   - A different rev or branch is a different crate, and its traits are not those.
   - Pin the same rev, or `[patch]` both to one checkout.
 - **The plugin ABI** (`daedalus-abi`, for plugins loaded at run time) is looser. It needs:
@@ -123,7 +123,7 @@ marked **unchanged**, **renamed** (old → new), **removed** (with what replaces
 
 | Group | `dev` | `next` | |
 |---|---|---|---|
-| Daedalus bridge | `StyxFramesPlugin`, `frame_payload`, `FRAME_TYPE_KEY`, `FrameDescriptor`, `FrameLease` | `styx_daedalus` (feature `daedalus`) has `StyxFrame` (`from_lease(lease, size)`, `from_ring(frame)`), `FRAME_KEY` (`"styx:frame"`), `dmabuf_memory()` to add to a plan, and `next_value` / `latest_value` from a ring reader. There is nothing to register: `StyxFrame` is an opaque `Typed` value. `FrameDescriptor`'s fields are `StyxFrame`'s methods. `FrameLease` is now `styx_frame::FrameLease`. | renamed |
+| Daedalus bridge | `StyxFramesPlugin`, `frame_payload`, `FRAME_TYPE_KEY`, `FrameDescriptor`, `FrameLease` | `styx_daedalus` (feature `daedalus`) has `StyxFrame` (`from_lease(lease, size)`, `from_ring(frame)`), `FRAME_KEY` (`"styx:frame"`), `dmabuf_memory()` to add to a plan, and `next_value` / `latest_value` from a ring reader. There is nothing to register: `StyxFrame` is a foreign handle of interface `styx:frame` v2 (`FrameInterface`), readable in place by a plugin built apart (`entry`, `buffer`, `bytes`, `meta`); in the build that made it, `lease()` gives the frame's `ErasedLease`. Making one allocates nothing in steady state; a producer refilling one output frame takes it back with `try_reclaim::<M>()` (the writable `FrameLease`, renewed) and makes it again with `from_lease`. A frame's identity across reuse is `generation()` (`entry().generation` across a plugin), new on every acquire of a buffer, where a `Weak` to the frame was the key before. `FrameDescriptor`'s fields are `StyxFrame`'s methods (`format` and `buffer_index` are `Option`: `None` across a plugin). `FrameLease` is now `styx_frame::FrameLease`. | renamed |
 | Frames over IPC | `FrameClient` | `styx_socket::Reader` (`connect`, `connect_with`, `next_frame`, `latest`, `next_event`, `wait`, `stats`). Find the paths with `styx_service::camera_socket(dir, id)` and `isp_socket(dir, id, k)`. | renamed |
 | Camera service | `CameraService`, `CameraServiceHandle`, `SERVICE_FRAME_RATE` | `styx-service`: one process holds every camera, set up by its TOML file. The rate is `fps_milli` for each camera. | removed |
 | Controls over IPC | `ControlClient` and its builder, `ControlDescriptor`, `ControlTarget`, `StandardControl`, `ControlRefusal`, `ControlEvent`, `AppliedControl`, `ClientEvent`, `IpcError` | `styx_control_client::ControlClient` (below), over the control socket's line protocol (`styx_service::control`). `StandardControl` becomes `styx_controls::Control`, and `ControlRefusal` becomes `styx_control_client::Error` (its `ErrorKind`) or `styx_select::Refusal`. | renamed |
@@ -149,7 +149,7 @@ marked **unchanged**, **renamed** (old → new), **removed** (with what replaces
 | `codec-turbojpeg` | `styx-decode/turbojpeg` (on by default) |
 | `replay-mcap`, `replay-softisp` | `styx-record` (MCAP import and export are always in) and `styx-soft` |
 | `replay-mcap-lz4` | `styx-record/mcap-lz4` (on by default): lz4 chunks on import and export |
-| `replay-png` | not carried (see below) |
+| `replay-png` | `styx-record/png` (`PngFolder`); in the service, `styx-service/replay-png` |
 | `async`, `tracing` | not carried: the APIs block (`poll`, `wait`), and Styx logs nothing through `tracing` |
 
 ### Controls by name
@@ -243,7 +243,10 @@ yet).
     "Recording sensor data" below.
   - **Pacing** (consumer's job): sleep to the timestamps, or run as fast as possible.
   - **Into a graph** (exists on next): `StyxFrame::from_lease`.
-  - **Into the service as a camera** (gap): no replay source exists.
+  - **Into the service as a camera** (exists on next, feature `replay`): `[camera.<id>]
+    replay = "<file.styxrec>"` serves the recording as camera `<id>` (`owner=replay`), paced to
+    its spacing and stamped on `CLOCK_MONOTONIC` from the open; `replay_repeat = true` plays it
+    on. Readers attach to its socket as to any camera's.
   - **MCAP** (exists on next): `import_mcap` converts an MCAP file into `styxrec`, frames and
     data topics (`/helios/imu` etc. become channels, BOOTTIME times moved by `/styx/clock`).
     Losses are counted in `ImportStats::losses`: attachments, other metadata records, data
@@ -257,11 +260,14 @@ yet).
     HeliOS's recorder writes by default.
     - This is the `mcap-lz4` feature of `styx-record`, on by default: a pure-Rust decoder, read
       side only.
-    - It costs 27 KB in a stripped x86_64 release binary that imports. The camera service does
-      not link `styx-record`, so it costs the service nothing.
+    - It costs 27 KB in a stripped x86_64 release binary that imports. The camera service links
+      `styx-record` only with its `replay` feature, and without `mcap-lz4`.
     - A decompressed chunk must have the size it states, and its CRC when it gives one.
     - zstd chunks are still refused by name.
-  - **PNG** (gap): PNG replay is not carried.
+  - **PNG** (exists on next, feature `png` of `styx-record`): `PngFolder::open(folder,
+    fps_milli)` plays a folder's `.png` images in name order, decoded by the `png` crate alone
+    into the frame buffers: grey images as `GREY`, colour as `RGB3` (dev gave RGB24 always). The
+    service serves a folder named by `replay` with its `replay-png` feature.
 - **Preview** (exists on next, renamed):
   - `styx_preview::Preview` takes a share of each frame, encodes a small JPEG on its own thread,
     and publishes the JPEGs as a ring. It does this without a copy and without waiting.
@@ -320,6 +326,10 @@ These names come from a survey of HeliOS's own code (backend, at its `dev`).
   - `styx_socket::Reader::next_frame` returns `Ok(Some(frame))`, `Ok(None)` (nothing new; wait
     with `wait(timeout)`), or `Err(ReadError)`.
   - `ReadError::Ended(StreamEnd::ConsumerFault)` means drop every held frame and reconnect.
+  - `ReadError::Ended(StreamEnd::Reconfigured)` means the camera switched mode or output: reconnect
+    on the same socket path for the new format. Test it with `ReadError::is_reconfigured()` (or
+    `StreamEnd::is_reconfigured()`); every other `Ended` is a stop. A reader that maps every
+    `Ended` to "the camera stopped" turns a mode switch into a stop.
   - `next_event` also gives the producer's state changes.
 - **Tests** that start a `CameraService` with a `VirtualSourceConfig`: start `styx_service::Service`
   on a `styx_sim::SimRig` (see above), or read a `styx_sim::SimCamera` in process.
@@ -361,8 +371,12 @@ rec.finish()?;
 - Per sample: 42 ns at 24 B on the x86_64 host (55 ns at 48 B, 178 ns at 256 B). Wake the
   recorder thread once per batch and write it with `sample_batch`, not once per sample: a
   1 kHz channel beside 120 fps cost +0.60% of a core sent per sample, +0.09% in batches of 8.
-- The recorder blocks its thread when the disk holds a write (TODO RECORD-WRITEBACK). Frames
-  that pile up in front of it are dropped by whatever queues them, not by the recorder.
+- `Recorder` blocks its thread when the disk holds a write. On a camera's thread use
+  `QueuedRecorder::create(path, &header, WriteBehind::for_this_machine().0)` (log the rule
+  the second half gives): the same calls, which never wait for the disk; what does not fit
+  its queue is dropped, counted in `stats()` and written as a gap in the recording
+  (docs/guide/tools.md). Declare channels before the frames start: a declaration waits for
+  room.
 
 Reading it back:
 

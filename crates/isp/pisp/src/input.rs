@@ -191,8 +191,8 @@ pub fn fill<M, N>(
 }
 
 /// [`fill`], handing the rows `stats` counts to it on the way (the samples as the pass has them:
-/// the unpacked RAW10 row, or the 8- or 16-bit row read once more from the input just written,
-/// still in cache). The frame's statistics come from the one pass, with no second read of the
+/// the unpacked RAW10 row, the 8-bit row as it is, or the 16-bit row read once more from the
+/// input just written, still in cache). The frame's statistics come from the one pass, with no second read of the
 /// frame. `stats` is not reset here: the caller resets it per frame and finishes it after.
 pub fn fill_with_stats<M, N>(
     form: InputForm,
@@ -233,11 +233,11 @@ pub fn fill_with_stats<M, N>(
         match form {
             InputForm::Bayer8 => {
                 b.copy_from_slice(a);
-                if counted {
-                    for (v, &byte) in row[..width].iter_mut().zip(a) {
-                        *v = u16::from(byte);
-                    }
+                // Counted from the bytes as they are: no widening copy of the row.
+                if counted && let Some(s) = stats.as_deref_mut() {
+                    s.add_row_u8(y, &a[..width]);
                 }
+                continue;
             }
             InputForm::Bayer16 => {
                 b.copy_from_slice(a);

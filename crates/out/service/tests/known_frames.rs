@@ -310,6 +310,45 @@ fn a_scene_beyond_the_curves_warm_end_goes_the_right_way_and_says_so() {
     }
 }
 
+/// A grey scene under a light just past the curve's warm end: 2435 K on the curve's last segment
+/// carried on (2860 K reads 0.9514 / 0.4156, 2960 K 0.9289 / 0.4372, so 2435 K reads 1.047 /
+/// 0.324), as 3A proof 2's room light was. The auto mode's range (from 2500 K) carries the curve on
+/// past its last measured point, so the data chooses that light and the estimate stands; the scene
+/// is still outside the tuning's colour range, and both routes say so (proof 2: `awb_outside`
+/// stayed `-` at 2435 K).
+#[test]
+fn a_light_just_past_the_curves_warm_end_is_said_to_be_outside() {
+    let lens = shading();
+    let frame = Raw::new(|x, y| {
+        let t = table_at(&lens, x, y);
+        let g = 0.12;
+        [g * 1.047 / t[0], g / t[1], g * 0.324 / t[2]]
+    });
+    for route in [Route::Pisp, Route::Soft] {
+        let p = run(route, &frame, Duration::from_millis(5), 30);
+        let [r, _, b] = p.colour_gains;
+        println!(
+            "{route:?}: ct {:.0} gains r {r:.3} b {b:.3} outside {:?}",
+            p.colour_temperature, p.awb.outside
+        );
+        let (mr, mb) = p
+            .awb
+            .outside
+            .expect("past the warm end: outside the tuning's colour range, said");
+        // Past the warm end's 0.9514 / 0.4156: redder, less blue. (The routes' means differ in
+        // B/G, the soft route's statistics reading the blue lower.)
+        assert!(
+            mr > 0.9514 && mb < 0.4156,
+            "{route:?}: the scene's mean {mr:.3}/{mb:.3}"
+        );
+        assert!(
+            (p.colour_temperature - 2435.0).abs() < 100.0,
+            "{route:?}: {:.0} K, the light is 2435 K",
+            p.colour_temperature
+        );
+    }
+}
+
 /// A grey of known level L at exposure E, 1x, through a lens shaded as the tuning says (L in the
 /// centre, darker towards the corners): the tuning's AE asks the top of the histogram for 0.5 (its
 /// constraint, the stronger push on a flat grey: the mean target is 0.16), so it asks for

@@ -1,5 +1,6 @@
-//! Shared test code: the simulated board, lemnosd in this process, and the service in this
-//! process on the simulated camera. Test code only. Not every test binary uses every helper.
+//! Shared test code: lemnosd in this process (Lemnos's camera simulation, or the simulated board
+//! with styx-sim's PiSP back end for the ISP measurement), and the service in this process on the
+//! simulated camera. Test code only. Not every test binary uses every helper.
 
 #![allow(dead_code)]
 
@@ -10,6 +11,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::Sim;
+use lemnos_camera_sim::synth::SynthSensor;
 use lemnos_host::board::parse;
 use lemnos_host::{Options, entry};
 use lemnos_sim::SimBoard;
@@ -62,24 +65,31 @@ pub fn test_dir(_name: &str) -> tempfile::TempDir {
         .expect("a scratch folder")
 }
 
-/// lemnosd in this process on the one-camera simulated board.
-pub fn daemon(socket: &Path) -> LemnosDaemon {
-    let config = DaemonConfig {
-        socket: socket.to_path_buf(),
-        name: "styx-measure-test".to_string(),
-        board: parse(&sim::board(Some("csi0"))).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    LemnosDaemon::start(config).expect("start lemnosd")
+/// A running instance of Lemnos's camera simulation with one synthetic camera (`cam0-sensor`),
+/// reached at the test's socket path (a link to the instance's own socket, removed on drop).
+pub struct Daemon {
+    _sim: Sim,
+    link: PathBuf,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.link);
+    }
+}
+
+/// lemnosd in this process with one synthetic camera (`lemnos-camera-sim`), at `socket`.
+pub fn daemon(socket: &Path) -> Daemon {
+    let sim = Sim::builder()
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start the simulation");
+    let _ = std::fs::remove_file(socket);
+    std::os::unix::fs::symlink(sim.socket(), socket).expect("link the instance's socket");
+    Daemon {
+        _sim: sim,
+        link: socket.to_path_buf(),
+    }
 }
 
 /// lemnosd in this process on the one-camera simulated board with the simulated PiSP back end,
@@ -126,9 +136,7 @@ pub fn start_service_with(dir: &Path, lemnos_socket: &Path, camera_keys: &str) -
     let deps = Deps {
         clock: Arc::new(Recorder::default()),
         listers: Listers {
-            native: Arc::new(styx_service::Daemon {
-                socket: lemnos_socket.to_path_buf(),
-            }),
+            native: Arc::new(styx_service::Daemon::new(lemnos_socket.to_path_buf())),
             libcamera: Arc::new(NoV4l2),
             v4l2: Arc::new(NoV4l2),
         },

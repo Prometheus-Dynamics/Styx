@@ -7,15 +7,22 @@
 //!
 //! | Request | Answer |
 //! |---|---|
-//! | `list` | one `control socket=.. mode=.. group=.. gid=..` line for the control socket (its effective mode and group, see `access`), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp0_socket=.. isp1_socket=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
+//! | `list` | one `control socket=.. mode=.. group=.. gid=..` line for the control socket (its effective mode and group, see `access`), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
 //! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. value=..` line per standard control the camera has, one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
 //! | `frame <id>` | `frame id=.. timestamp_ns=.. exposure_us=.. gain_milli=..` for the last frame, then `ok` (`err` before any frame) |
 //! | `set <id> <control> <value> <frame>` | `ok` once the backend took the update. `<value>` is a number, `auto`, `on` or `off`. The update applies from `<frame>`. With `aaa`, `<control>` may also be one of the 3A loop's (`ae`, `ev`, `ae_exposure_max_us`, `ae_gain_max`, `awb`, `red_gain`, `blue_gain`, `colour_temperature`, `flicker`: from the next frame the loop processes); `exposure` and `gain` with a number are manual from `<frame>`, and `auto` gives them back to the loop |
 //! | `start <id>` / `stop <id>` | `ok`. Starts or stops the camera by hand |
+//! | `modes <id>` | one `mode <i> <W>x<H> max_fps=.. bits=.. format=..[ current]` line per sensor mode (`max_fps` is its shortest frame's rate), then `ok`. A native camera lists them once it has opened. A V4L2 camera lists its node's formats and sizes once it has opened: a `mode` line per listed size (`max_fps` is the shortest interval's rate) and a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..[ current]` line per stepwise or continuous range (`max_fps` at its smallest size); `-` is a value the driver or the format does not give (no interval, a compressed format's bits). A recording and libcamera answer `err` |
+//! | `mode <id> <W>x<H>[@fps] [format]` | a run-time mode switch (see `mode`): `switched mode=.. size=.. fps=.. format=.. generation=.. aaa=<seeded\|cold\|off>` once the new mode's first frame is published, then `ok`; on a camera not streaming, `pending size=.. fps=.. format=..` then `ok` (its next start takes it). Refused (`err`, nothing changes) for a size, format or rate no listed mode has, for a recording, and while a switch is in progress (`is switching`); a mode that does not start answers `err mode .. did not start: <why>; back on <mode before>` and the camera streams on in the mode before |
+//! | `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off]` | a run-time change of the processed outputs (see `isp`): keys left out stay as they are. `isp-changed output0=.. output1=.. generation=<g0>[,<g1>] aaa=<kept\|off>` once the new outputs run, then `ok`; `unchanged ..` then `ok` when nothing differs; on a camera whose processed stream is not running, `pending output0=.. output1=..` then `ok` (its next start takes them). Only the processed sockets end (`Reconfigured`); the raw socket and 3A carry on. Refused (`err`, nothing changes) on a camera with no processed stream, for a second output larger than the first, for outputs the ISP in force cannot make (`err isp: <why>; nothing changed (<outputs in force>)`), and while a switch is in progress (`is switching`). Outputs that pass the check but do not start answer `err isp .. did not start: <why>; back on <outputs before>`. The change lasts until the service restarts; the config file is not rewritten |
 //!
-//! `mode` is the sensor mode's index (`-` when none), `format` its frame format, `bits` its bit
+//! `mode_asked` is the mode asked at run time (`-` for the config's) and `switches` the switches
+//! that started their new mode. `isp_out0` and `isp_out1` are the processed outputs in force
+//! (`<fourcc>:<W>x<H>`, `<fourcc>:raw` for the sensor's size, `off`; `-` before the processed
+//! stream first opens), `isp_out_asked` whether they were asked at run time with `isp`, and
+//! `isp_changes` the run-time output changes that took effect. `mode` is the sensor mode's index (`-` when none), `format` its frame format, `bits` its bit
 //! depth, `mode_reason` one word (`exact`, `rate_clamped_to_ceiling`, `rate_clamped_to_floor`,
 //! `depth_lowered_for_rate`) and `mode_text` the reason in a sentence. `exposure_requested` and
 //! `exposure_applied` are the exposure asked for and the exposure the sensor reports in force, in
@@ -95,17 +102,45 @@ pub const MAX_LINE: usize = 256;
 pub const MAX_TOKENS: usize = 8;
 /// The longest camera id a request may name.
 pub const MAX_ID: usize = 128;
-/// How long a connection may sit idle, and how long a camera may take to answer a `set`.
-const IDLE: Duration = Duration::from_secs(2);
+/// How long a connection may sit idle (a test may shorten it: `Service::set_control_idle`), and
+/// how long a camera may take to answer a `set`.
+pub(crate) const IDLE: Duration = Duration::from_secs(2);
 const ANSWER: Duration = Duration::from_secs(2);
 
-/// Accepts connections until shutdown. Connections are served one at a time: the protocol is
-/// small and the answers are quick.
+/// Connections served at once. One more is answered `err` and closed.
+pub const MAX_CONNECTIONS: usize = 8;
+/// How long a `mode` request waits for the camera's answer: the new mode's start, or its return
+/// to the mode before (the worker bounds the start, `mode::START_BOUND` plus the mode's frame
+/// period, after the camera opens).
+pub const SWITCH_ANSWER: Duration = Duration::from_secs(20);
+
+/// Accepts connections until shutdown, each on a thread of its own, at most [`MAX_CONNECTIONS`]
+/// at once: a `mode` switch waits for its new mode's first frame, and the other requests (a
+/// second switch among them, refused as `is switching`) are answered meanwhile.
 pub(crate) fn serve(listener: &UnixListener, shared: &Arc<Shared>) {
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !shared.shutdown.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = connection(stream, shared);
+            Ok((mut stream, _)) => {
+                if open.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                    open.fetch_sub(1, Ordering::AcqRel);
+                    let _ = writeln!(
+                        stream,
+                        "err the control socket is busy: at most {MAX_CONNECTIONS} connections"
+                    );
+                    continue;
+                }
+                let shared = Arc::clone(shared);
+                let count = Arc::clone(&open);
+                let spawned = std::thread::Builder::new()
+                    .name("styx-control".to_string())
+                    .spawn(move || {
+                        let _ = connection(stream, &shared);
+                        count.fetch_sub(1, Ordering::AcqRel);
+                    });
+                if spawned.is_err() {
+                    open.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -114,8 +149,9 @@ pub(crate) fn serve(listener: &UnixListener, shared: &Arc<Shared>) {
 
 fn connection(stream: UnixStream, shared: &Arc<Shared>) -> io::Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(IDLE))?;
-    stream.set_write_timeout(Some(IDLE))?;
+    let idle = Duration::from_millis(shared.control_idle_ms.load(Ordering::Relaxed));
+    stream.set_read_timeout(Some(idle))?;
+    stream.set_write_timeout(Some(idle))?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream.take(0));
     loop {
@@ -213,6 +249,14 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
             })
         }
         ("frame", [id]) => with_slot(shared, id, frame),
+        ("modes", [id]) => with_slot(shared, id, modes),
+        ("isp", [id, keys @ ..]) if !keys.is_empty() => {
+            with_slot(shared, id, |slot| change_isp(slot, keys))
+        }
+        ("mode", [id, size]) => with_slot(shared, id, |slot| switch_mode(slot, size, None)),
+        ("mode", [id, size, format]) => {
+            with_slot(shared, id, |slot| switch_mode(slot, size, Some(format)))
+        }
         ("start", [id]) => with_slot(shared, id, |slot| {
             slot.wake.store(true, Ordering::Release);
             let _ = slot.commands.send(Command::Start);
@@ -347,6 +391,211 @@ fn ask_worker(
         Ok(Ok(())) => vec!["ok".to_string()],
         Ok(Err(e)) => vec![format!("err {}", one_line(&e))],
         Err(_) => vec!["err the camera did not answer".to_string()],
+    }
+}
+
+/// `modes <id>`: the sensor's modes (or a V4L2 node's sizes), the one in force marked `current`.
+fn modes(slot: &Slot) -> Vec<String> {
+    if slot.settings.replay.is_some() {
+        return vec![recording(slot)];
+    }
+    let listed = slot.modes();
+    let sizes = slot.sizes();
+    if listed.is_empty() && !sizes.is_empty() {
+        // A V4L2 node: its sizes, with the one it runs marked (the config's, or the mode asked at
+        // run time).
+        let asked = slot.mode_asked();
+        let format = asked
+            .and_then(|a| a.format)
+            .or_else(|| slot.settings.format.as_deref()?.parse().ok());
+        let size = asked
+            .map(|a| (a.width, a.height))
+            .or(slot.settings.width.zip(slot.settings.height));
+        let running = format.zip(size).map(|(f, (w, h))| (f, w, h));
+        let mut out: Vec<String> = sizes.iter().map(|s| s.line(running)).collect();
+        out.push("ok".to_string());
+        return out;
+    }
+    if listed.is_empty() {
+        let status = slot.snapshot();
+        return vec![match status.owner {
+            Some(styx_select::Backend::Native) | None => format!(
+                "err camera {} has not listed its modes: it has not opened yet",
+                clip(&slot.id)
+            ),
+            Some(owner) => format!(
+                "err camera {} ({owner}) does not list its modes",
+                clip(&slot.id)
+            ),
+        }];
+    }
+    let current = slot.snapshot().mode.map(|m| m.mode);
+    let mut out: Vec<String> = listed
+        .iter()
+        .map(|m| m.line(current == Some(m.index)))
+        .collect();
+    out.push("ok".to_string());
+    out
+}
+
+fn recording(slot: &Slot) -> String {
+    format!(
+        "err camera {} is a recording; it has the one mode it was recorded at",
+        clip(&slot.id)
+    )
+}
+
+/// `mode <id> <W>x<H>[@fps] [format]`: a run-time mode switch (see `mode`). Checked against the
+/// listed modes first; one switch at a time on a camera.
+fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
+    if slot.settings.replay.is_some() {
+        return vec![recording(slot)];
+    }
+    let ask = match crate::mode::ModeAsk::parse(size, format) {
+        Ok(ask) => ask,
+        Err(why) => return vec![format!("err {}", one_line(&why))],
+    };
+    let listed = slot.modes();
+    if !listed.is_empty()
+        && let Err(why) = crate::mode::check(&listed, &ask)
+    {
+        return vec![format!("err {}", one_line(&why))];
+    }
+    if slot.snapshot().owner == Some(styx_select::Backend::V4l2) {
+        let sizes = slot.sizes();
+        if sizes.is_empty() {
+            return vec![format!(
+                "err camera {} has not listed its sizes: it has not opened yet",
+                clip(&slot.id)
+            )];
+        }
+        // A format left out keeps the one in force.
+        let running = slot
+            .mode_asked()
+            .and_then(|a| a.format)
+            .or_else(|| slot.settings.format.as_deref()?.parse().ok());
+        if let Err(why) = crate::mode::check_sizes(&sizes, &ask, running) {
+            return vec![format!("err {}", one_line(&why))];
+        }
+    }
+    if slot
+        .switching
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return vec![format!("err camera {} is switching", clip(&slot.id))];
+    }
+    let (tx, rx) = mpsc::channel();
+    let switch = crate::mode::Switch {
+        ask,
+        previous: slot.mode_asked(),
+        reply: Some(tx),
+        seeded: false,
+    };
+    slot.wake.store(true, Ordering::Release);
+    if slot.commands.send(Command::Mode(switch)).is_err() {
+        slot.switching.store(false, Ordering::Release);
+        return vec!["err the camera's worker has ended".to_string()];
+    }
+    // The worker clears `switching` as it answers; a request that stops waiting leaves it set
+    // until then, so no second switch starts under the first.
+    match rx.recv_timeout(SWITCH_ANSWER) {
+        Ok(Ok(text)) => vec![text, "ok".to_string()],
+        Ok(Err(why)) => vec![format!("err {}", one_line(&why))],
+        Err(_) => vec!["err the camera did not answer".to_string()],
+    }
+}
+
+/// `isp <id> [format=<fourcc>] [size=<W>x<H>|raw] [second=<fourcc>:<W>x<H>|off]`: the processed
+/// outputs changed at run time. Keys left out keep the outputs in force. Checked by the ISP in
+/// force before anything changes; one change (or mode switch) at a time on a camera.
+fn change_isp(slot: &Slot, keys: &[&str]) -> Vec<String> {
+    use crate::config::{IspOutputSpec, IspOutputs};
+    let plan = match slot.settings.isp_plan() {
+        Ok(Some(plan)) => plan,
+        _ => {
+            return vec![format!(
+                "err camera {} has no processed stream (isp is not set)",
+                clip(&slot.id)
+            )];
+        }
+    };
+    let current = slot.isp_outputs_asked().unwrap_or_else(|| plan.outputs());
+    let mut asked = current;
+    let code = |text: &str| {
+        text.parse::<styx_format::FourCc>()
+            .map_err(|_| format!("err {} is not a four-character code", clip(text)))
+    };
+    let size = |text: &str| {
+        text.split_once('x')
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .ok_or_else(|| format!("err {} is not <W>x<H>", clip(text)))
+    };
+    for key in keys {
+        let parsed: Result<(), String> = match key.split_once('=') {
+            Some(("format", v)) => code(v).map(|c| asked.output0.code = c),
+            Some(("size", "raw")) => {
+                asked.output0.size = None;
+                Ok(())
+            }
+            Some(("size", v)) => size(v).map(|s| asked.output0.size = Some(s)),
+            Some(("second", "off")) => {
+                asked.output1 = None;
+                Ok(())
+            }
+            Some(("second", v)) => match v.split_once(':') {
+                Some((f, s)) => code(f).and_then(|c| {
+                    size(s).map(|s| {
+                        asked.output1 = Some(IspOutputSpec {
+                            code: c,
+                            size: Some(s),
+                        });
+                    })
+                }),
+                None => Err(format!(
+                    "err second={} is not <fourcc>:<W>x<H> or off",
+                    clip(v)
+                )),
+            },
+            _ => Err(format!(
+                "err isp takes format=, size= and second=, not {}",
+                clip(key)
+            )),
+        };
+        if let Err(why) = parsed {
+            return vec![why];
+        }
+    }
+    let asked: IspOutputs = asked;
+    if asked == current {
+        return vec![format!("unchanged {asked}"), "ok".to_string()];
+    }
+    if slot
+        .switching
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return vec![format!("err camera {} is switching", clip(&slot.id))];
+    }
+    let (tx, rx) = mpsc::channel();
+    if !slot.route_isp(crate::isp::IspSocket::Outputs { asked, reply: tx }) {
+        // No processed stream runs now: its next start takes the outputs.
+        slot.set_isp_outputs_asked(Some(asked));
+        slot.switching.store(false, Ordering::Release);
+        return vec![format!("pending {asked}"), "ok".to_string()];
+    }
+    match rx.recv_timeout(SWITCH_ANSWER) {
+        Ok(Ok(text)) => vec![text, "ok".to_string()],
+        Ok(Err(why)) => vec![format!("err {}", one_line(&why))],
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            // The ISP thread ended with the change unread: nothing changed, and nobody else
+            // clears the flag.
+            slot.switching.store(false, Ordering::Release);
+            vec!["err the processed stream ended before the change; nothing changed".to_string()]
+        }
+        // The ISP thread clears the flag when it answers.
+        Err(mpsc::RecvTimeoutError::Timeout) => vec!["err the camera did not answer".to_string()],
     }
 }
 
@@ -608,9 +857,11 @@ fn copy_lines() -> Vec<String> {
 }
 
 fn camera_line(status: &CameraStatus) -> String {
-    let owner = status
-        .owner
-        .map_or_else(|| "-".to_string(), |b| b.to_string());
+    let owner = match status.owner {
+        _ if status.replay => "replay".to_string(),
+        Some(backend) => backend.to_string(),
+        None => "-".to_string(),
+    };
     let milli = |v: Option<u32>| v.map_or_else(|| "none".to_string(), |v| v.to_string());
     let requested = milli(status.requested_milli);
     let achieved = status
@@ -710,7 +961,7 @@ fn camera_line(status: &CameraStatus) -> String {
         ),
     };
     format!(
-        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_made={} isp_short={} isp_fallback={} isp_left_out={} isp_switches={} isp_published={} isp_dropped={} isp_readers={} isp0_socket={} isp1_socket={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} isp_reason_at={} isp_reason={} last_error={}",
+        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={} isp_short={} isp_fallback={} isp_left_out={} isp_switches={} isp_published={} isp_dropped={} isp_readers={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} isp_reason_at={} isp_reason={} last_error={}",
         clip(&status.id),
         status.state,
         owner,
@@ -745,6 +996,10 @@ fn camera_line(status: &CameraStatus) -> String {
         bits,
         mode_reason,
         mode_text,
+        status
+            .mode_asked
+            .map_or_else(|| "-".to_string(), |a| a.to_string().replace(' ', "_")),
+        status.switches,
         recovery,
         status.empty_frames,
         exposure_requested,
@@ -764,6 +1019,7 @@ fn camera_line(status: &CameraStatus) -> String {
         isp.input_form.unwrap_or("-"),
         isp.refused,
         isp.skipped,
+        isp.start_skipped,
         format_args!("{}/{}", isp.made, isp.made + isp.skipped),
         word(&isp.short),
         word(&isp.fallback),
@@ -774,6 +1030,21 @@ fn camera_line(status: &CameraStatus) -> String {
         format_args!("{}/{}", isp.readers[0], isp.readers[1]),
         isp_socket(0),
         isp_socket(1),
+        status
+            .isp_outputs
+            .map_or_else(|| "-".to_string(), |o| o.output0.to_string()),
+        status.isp_outputs.map_or_else(
+            || "-".to_string(),
+            |o| o
+                .output1
+                .map_or_else(|| "off".to_string(), |s| s.to_string())
+        ),
+        if status.isp_outputs_asked {
+            "yes"
+        } else {
+            "no"
+        },
+        status.isp_changes,
         aaa_running(status),
         aaa_word(aaa.running && aaa.ae, || match aaa.ae_settled {
             Some(true) => "settled".to_string(),
@@ -819,6 +1090,226 @@ fn camera_line(status: &CameraStatus) -> String {
 // (the C surface, the measure tool) uses these instead of splitting the lines itself. Unknown line
 // kinds and unknown fields are skipped, so a later addition to the service does not break an older
 // client. A field the line does not carry, or carries as `-`, is `None`.
+
+/// One line of a `modes` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeEntry {
+    pub index: u16,
+    pub width: u32,
+    pub height: u32,
+    /// The rate of the mode's shortest frame, in milli-fps; 0 when not known (`-`: a V4L2 size
+    /// whose driver gives no interval).
+    pub max_fps_milli: u32,
+    /// The bit depth; 0 when not known (`-`: a compressed V4L2 format).
+    pub bits: u8,
+    /// The frame format (`None` when the service writes `none`).
+    pub format: Option<String>,
+    /// The mode in force.
+    pub current: bool,
+}
+
+/// Reads a `mode <i> <W>x<H> max_fps=.. bits=.. format=..[ current]` line; `None` for another.
+pub fn parse_mode_line(line: &str) -> Option<ModeEntry> {
+    let mut words = line.split_ascii_whitespace();
+    if words.next()? != "mode" {
+        return None;
+    }
+    let index = words.next()?.parse().ok()?;
+    let (w, h) = words.next()?.split_once('x')?;
+    let mut entry = ModeEntry {
+        index,
+        width: w.parse().ok()?,
+        height: h.parse().ok()?,
+        max_fps_milli: 0,
+        bits: 0,
+        format: None,
+        current: false,
+    };
+    for word in words {
+        match word.split_once('=') {
+            // `-`: not known (a V4L2 node that gives no interval, a compressed format).
+            Some(("max_fps", "-")) | Some(("bits", "-")) => {}
+            Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
+            Some(("bits", v)) => entry.bits = v.parse().ok()?,
+            Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
+            None if word == "current" => entry.current = true,
+            _ => {}
+        }
+    }
+    Some(entry)
+}
+
+/// A `range` line of `modes`: a V4L2 node's stepwise or continuous sizes in one format (a
+/// continuous range has a step of 1). A size inside it on its step grid is the node's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeEntry {
+    pub index: u16,
+    pub min: (u32, u32),
+    pub max: (u32, u32),
+    pub step: (u32, u32),
+    /// The rate of the shortest interval at the smallest size, in milli-fps; 0 when not known.
+    pub max_fps_milli: u32,
+    /// Significant bits per sample; 0 when not known.
+    pub bits: u8,
+    pub format: Option<String>,
+    /// The size in force is in this range.
+    pub current: bool,
+}
+
+/// Reads a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..[
+/// current]` line; `None` for another.
+pub fn parse_range_line(line: &str) -> Option<RangeEntry> {
+    let mut words = line.split_ascii_whitespace();
+    if words.next()? != "range" {
+        return None;
+    }
+    let index = words.next()?.parse().ok()?;
+    let size = |w: &str| -> Option<(u32, u32)> {
+        let (a, b) = w.split_once('x')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    };
+    let mut entry = RangeEntry {
+        index,
+        min: size(words.next()?)?,
+        max: size(words.next()?)?,
+        step: (1, 1),
+        max_fps_milli: 0,
+        bits: 0,
+        format: None,
+        current: false,
+    };
+    for word in words {
+        match word.split_once('=') {
+            Some(("step", v)) => entry.step = size(v)?,
+            Some(("max_fps", "-")) | Some(("bits", "-")) => {}
+            Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
+            Some(("bits", v)) => entry.bits = v.parse().ok()?,
+            Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
+            None if word == "current" => entry.current = true,
+            _ => {}
+        }
+    }
+    Some(entry)
+}
+
+/// `a.bbb` frames a second as milli-fps.
+fn milli_of(text: &str) -> Option<u32> {
+    let (whole, frac) = text.split_once('.').unwrap_or((text, "0"));
+    let frac: u32 = format!("{frac:0<3}").get(..3)?.parse().ok()?;
+    whole
+        .parse::<u32>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(frac)
+}
+
+/// The answer line to a `mode` switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchAnswer {
+    /// The camera was not streaming: its next start takes the mode (`pending`).
+    pub pending: bool,
+    /// The sensor mode chosen (`None` when pending, or when the backend has no mode index).
+    pub mode: Option<u16>,
+    pub width: u32,
+    pub height: u32,
+    /// The rate the mode runs at (switched) or the rate asked (pending), in milli-fps.
+    pub fps_milli: Option<u32>,
+    pub format: Option<String>,
+    /// The new producer's generation on the frame socket (`None` when not publishing).
+    pub generation: Option<u64>,
+    /// The 3A loop's start: `seeded`, `cold` or `off` (`None` when pending).
+    pub aaa: Option<String>,
+}
+
+/// Reads a `switched ...` or `pending ...` line; `None` for another.
+pub fn parse_switch_answer(line: &str) -> Option<SwitchAnswer> {
+    let mut words = line.split_ascii_whitespace();
+    let pending = match words.next()? {
+        "switched" => false,
+        "pending" => true,
+        _ => return None,
+    };
+    let mut answer = SwitchAnswer {
+        pending,
+        mode: None,
+        width: 0,
+        height: 0,
+        fps_milli: None,
+        format: None,
+        generation: None,
+        aaa: None,
+    };
+    for word in words {
+        let Some((key, value)) = word.split_once('=') else {
+            continue;
+        };
+        let text = (value != "-" && value != "none").then(|| value.to_string());
+        match key {
+            "mode" => answer.mode = value.parse().ok(),
+            "size" => {
+                let (w, h) = value.split_once('x')?;
+                answer.width = w.parse().ok()?;
+                answer.height = h.parse().ok()?;
+            }
+            "fps" => answer.fps_milli = milli_of(value),
+            "format" => answer.format = text,
+            "generation" => answer.generation = value.parse().ok(),
+            "aaa" => answer.aaa = text,
+            _ => {}
+        }
+    }
+    Some(answer)
+}
+
+/// The answer line to an `isp` output change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IspAnswer {
+    /// `changed` (the new outputs run), `unchanged` (nothing differed) or `pending` (the processed
+    /// stream was not running; its next start takes them).
+    pub state: String,
+    /// Output 0: `<fourcc>:<W>x<H>`, or `<fourcc>:raw` for the sensor's size.
+    pub output0: String,
+    /// Output 1, `None` when off.
+    pub output1: Option<String>,
+    /// The new producers' generations on the processed sockets, output 0 first (empty unless
+    /// changed).
+    pub generations: Vec<u64>,
+    /// The 3A loop across the change: `kept` or `off` (`None` unless changed).
+    pub aaa: Option<String>,
+}
+
+/// Reads an `isp-changed ...`, `unchanged ...` or `pending ...` line; `None` for another.
+pub fn parse_isp_answer(line: &str) -> Option<IspAnswer> {
+    let mut words = line.split_ascii_whitespace();
+    let state = match words.next()? {
+        "isp-changed" => "changed",
+        "unchanged" => "unchanged",
+        "pending" => "pending",
+        _ => return None,
+    };
+    let mut answer = IspAnswer {
+        state: state.to_string(),
+        output0: String::new(),
+        output1: None,
+        generations: Vec::new(),
+        aaa: None,
+    };
+    for word in words {
+        let Some((key, value)) = word.split_once('=') else {
+            continue;
+        };
+        match key {
+            "output0" => answer.output0 = value.to_string(),
+            "output1" => answer.output1 = (value != "off").then(|| value.to_string()),
+            "generation" => {
+                answer.generations = value.split(',').filter_map(|g| g.parse().ok()).collect();
+            }
+            "aaa" => answer.aaa = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    (!answer.output0.is_empty()).then_some(answer)
+}
 
 /// One `camera <id> key=value ...` line of a `list` answer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -871,6 +1362,11 @@ pub struct CameraLine {
     pub contract_mismatch: Option<String>,
     /// The camera's controls count (`controls_seq=`): read `controls` again when it moves.
     pub controls_seq: Option<u64>,
+    /// The mode asked at run time (`mode_asked=`, `<W>x<H>[@fps][_format]`), `None` for the
+    /// config's.
+    pub mode_asked: Option<String>,
+    /// Run-time mode switches that started their new mode (`switches=`).
+    pub switches: Option<u64>,
     /// The ISP that made the last processed frame (`isp=`: `pisp`, `soft`, `none`).
     pub isp: Option<String>,
     /// The config's `isp` (`isp_asked=`).
@@ -881,6 +1377,9 @@ pub struct CameraLine {
     pub isp_refused: Option<u64>,
     /// Raw frames the processed stream has no picture for (`isp_skipped=`).
     pub isp_skipped: Option<u64>,
+    /// Of those, the ones skipped at an attempt's start, before its ISP made a picture
+    /// (`isp_start_skipped=`).
+    pub isp_start_skipped: Option<u64>,
     /// Raw frames an ISP made a picture for, and those asked for (`isp_made=<made>/<asked>`).
     pub isp_made: Option<(u64, u64)>,
     /// Why frames go without a picture now (`isp_short=`, one word: spaces are `_`).
@@ -897,6 +1396,13 @@ pub struct CameraLine {
     pub isp_readers: Option<(u64, u64)>,
     /// The processed sockets (`isp0_socket=`, `isp1_socket=`).
     pub isp_sockets: [Option<PathBuf>; 2],
+    /// The processed outputs in force (`isp_out0=<fourcc>:<W>x<H>|<fourcc>:raw`,
+    /// `isp_out1=<fourcc>:<W>x<H>|off`); `None` before the processed stream first opens.
+    pub isp_outputs: [Option<String>; 2],
+    /// Whether the outputs were asked at run time with `isp` (`isp_out_asked=yes|no`).
+    pub isp_outputs_asked: Option<bool>,
+    /// Run-time output changes that took effect (`isp_changes=`).
+    pub isp_changes: Option<u64>,
     /// The 3A loop on the processed stream (`isp_3a=`): `none` without it, else what it moves
     /// (`ae`, `awb`, `ae,awb`, or `manual` when both are held).
     pub isp_3a: Option<String>,
@@ -1044,11 +1550,14 @@ pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
             "discontinuities" => camera.discontinuities = number,
             "contract_mismatch" => camera.contract_mismatch = text,
             "controls_seq" => camera.controls_seq = number,
+            "mode_asked" => camera.mode_asked = text,
+            "switches" => camera.switches = number,
             "isp" => camera.isp = text,
             "isp_asked" => camera.isp_asked = text,
             "isp_form" => camera.isp_form = text,
             "isp_refused" => camera.isp_refused = number,
             "isp_skipped" => camera.isp_skipped = number,
+            "isp_start_skipped" => camera.isp_start_skipped = number,
             "isp_made" => camera.isp_made = pair(value),
             "isp_short" => camera.isp_short = text,
             "isp_fallback" => camera.isp_fallback = text,
@@ -1058,6 +1567,10 @@ pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
             "isp_readers" => camera.isp_readers = pair(value),
             "isp0_socket" => camera.isp_sockets[0] = text.map(PathBuf::from),
             "isp1_socket" => camera.isp_sockets[1] = text.map(PathBuf::from),
+            "isp_out0" => camera.isp_outputs[0] = text,
+            "isp_out1" => camera.isp_outputs[1] = text,
+            "isp_out_asked" => camera.isp_outputs_asked = Some(value == "yes"),
+            "isp_changes" => camera.isp_changes = number,
             "isp_3a" => camera.isp_3a = text,
             "ae_state" => camera.ae_state = text,
             "wb_gains" => camera.wb_gains = pair(value),
@@ -1434,6 +1947,120 @@ mod tests {
     use super::*;
     use crate::config::CameraConfig;
     use crate::slot::Slot;
+    use styx_format::FourCc;
+
+    /// A slot whose worker is the test: the commands come back on the receiver.
+    fn slot_with_worker(id: &str) -> (Arc<Slot>, mpsc::Receiver<Command>) {
+        let (tx, rx) = mpsc::channel();
+        let settings = CameraConfig {
+            width: Some(320),
+            height: Some(40),
+            ..CameraConfig::default()
+        };
+        (Arc::new(Slot::new(id.to_string(), settings, tx)), rx)
+    }
+
+    #[test]
+    fn a_second_switch_while_one_is_in_progress_is_refused_and_the_first_is_answered() {
+        let (slot, worker) = slot_with_worker("cam0");
+        let first = {
+            let slot = Arc::clone(&slot);
+            std::thread::spawn(move || switch_mode(&slot, "640x40", None))
+        };
+        // The first switch reaches the worker, which has not answered yet.
+        let Ok(Command::Mode(asked)) = worker.recv_timeout(Duration::from_secs(5)) else {
+            panic!("the worker gets the first switch");
+        };
+        assert_eq!(asked.ask.to_string(), "640x40");
+        assert_eq!(
+            switch_mode(&slot, "320x40", None),
+            vec!["err camera cam0 is switching".to_string()],
+            "a second switch is refused, not queued"
+        );
+        assert!(
+            worker.try_recv().is_err(),
+            "nothing reached the worker for the second switch"
+        );
+        // The worker answers the first and clears the flag; a switch after it is taken.
+        let reply = asked.reply.expect("the first waits for its answer");
+        slot.switching.store(false, Ordering::Release);
+        reply
+            .send(Ok("switched mode=1 size=640x40".to_string()))
+            .expect("the first still waits");
+        assert_eq!(
+            first.join().expect("the first switch"),
+            vec!["switched mode=1 size=640x40".to_string(), "ok".to_string()]
+        );
+        let again = {
+            let slot = Arc::clone(&slot);
+            std::thread::spawn(move || switch_mode(&slot, "320x40", None))
+        };
+        let Ok(Command::Mode(asked)) = worker.recv_timeout(Duration::from_secs(5)) else {
+            panic!("a switch after the first reaches the worker");
+        };
+        slot.switching.store(false, Ordering::Release);
+        let _ = asked.reply.expect("waits").send(Err("refused".to_string()));
+        assert_eq!(
+            again.join().expect("joined"),
+            vec!["err refused".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_switch_is_checked_against_the_listed_modes_and_a_recording_has_none() {
+        let (slot, worker) = slot_with_worker("cam0");
+        slot.set_modes(vec![crate::mode::ModeLine {
+            index: 0,
+            width: 320,
+            height: 40,
+            bit_depth: 10,
+            format: Some(FourCc::new(*b"pRAA")),
+            max_fps_milli: 119_990,
+            line_time_ps: 9_100_000,
+            frame_offset_ps: 0,
+            frame_length_min: 916,
+        }]);
+        let refused = switch_mode(&slot, "800x600", None);
+        assert_eq!(refused.len(), 1);
+        assert!(
+            refused[0].starts_with("err no mode 800x600; modes: 320x40@119.990 pRAA"),
+            "{refused:?}"
+        );
+        let refused = switch_mode(&slot, "320x40@240", None);
+        assert!(
+            refused[0].contains("the fastest 320x40 runs at 119.990"),
+            "{refused:?}"
+        );
+        assert!(switch_mode(&slot, "320x40", Some("YUYV"))[0].starts_with("err no mode"));
+        assert!(switch_mode(&slot, "320", None)[0].starts_with("err a mode is"));
+        assert!(
+            worker.try_recv().is_err(),
+            "no refused switch reached the worker"
+        );
+        assert!(!slot.switching.load(Ordering::Acquire));
+        assert_eq!(
+            modes(&slot),
+            vec![
+                "mode 0 320x40 max_fps=119.990 bits=10 format=pRAA".to_string(),
+                "ok".to_string()
+            ]
+        );
+
+        let (tx, _rx) = mpsc::channel();
+        let replay = Slot::new(
+            "rec".to_string(),
+            CameraConfig {
+                replay: Some(PathBuf::from("/nonexistent.styxrec")),
+                ..CameraConfig::default()
+            },
+            tx,
+        );
+        let refusal = vec![
+            "err camera rec is a recording; it has the one mode it was recorded at".to_string(),
+        ];
+        assert_eq!(switch_mode(&replay, "320x40", None), refusal);
+        assert_eq!(modes(&replay), refusal);
+    }
 
     fn slot(id: &str) -> Slot {
         let (tx, _rx) = mpsc::channel();
@@ -1442,6 +2069,158 @@ mod tests {
             ..CameraConfig::default()
         };
         Slot::new(id.to_string(), settings, tx)
+    }
+
+    #[test]
+    fn isp_refuses_before_anything_changes_and_a_stopped_stream_takes_it_at_its_next_start() {
+        // No processed stream on the camera: refused.
+        let plain = slot("lemnos:cam0");
+        assert_eq!(
+            change_isp(&plain, &["size=160x20"]),
+            ["err camera lemnos:cam0 has no processed stream (isp is not set)"]
+        );
+        let (tx, _rx) = mpsc::channel();
+        let slot = Slot::new(
+            "lemnos:cam1".to_string(),
+            CameraConfig {
+                fps_milli: Some(60_000),
+                isp: Some(crate::config::IspMode::Soft),
+                ..CameraConfig::default()
+            },
+            tx,
+        );
+        // Words it does not take.
+        for (keys, why) in [
+            (
+                &["width=3"][..],
+                "err isp takes format=, size= and second=, not width=3",
+            ),
+            (&["size=3"][..], "err 3 is not <W>x<H>"),
+            (&["size=0x4"][..], "err 0x4 is not <W>x<H>"),
+            (
+                &["format=TOOLONG"][..],
+                "err TOOLONG is not a four-character code",
+            ),
+            (
+                &["second=160x20"][..],
+                "err second=160x20 is not <fourcc>:<W>x<H> or off",
+            ),
+        ] {
+            assert_eq!(change_isp(&slot, keys), [why], "{keys:?}");
+        }
+        // The config's outputs, asked again: nothing to do.
+        assert_eq!(
+            change_isp(&slot, &["second=off"]),
+            ["unchanged output0=NV12:raw output1=off", "ok"]
+        );
+        // A switch in progress refuses it.
+        slot.switching.store(true, Ordering::Release);
+        assert_eq!(
+            change_isp(&slot, &["size=160x20"]),
+            ["err camera lemnos:cam1 is switching"]
+        );
+        slot.switching.store(false, Ordering::Release);
+        // No ISP thread: kept for the next start, and listed as asked.
+        assert_eq!(
+            change_isp(&slot, &["format=RGB3", "size=160x20"]),
+            ["pending output0=RGB3:160x20 output1=off", "ok"]
+        );
+        assert!(!slot.switching.load(Ordering::Acquire));
+        assert_eq!(
+            slot.isp_outputs_asked().map(|o| o.to_string()).as_deref(),
+            Some("output0=RGB3:160x20 output1=off")
+        );
+        let cam = parse_camera_line(&camera_line(&slot.snapshot())).expect("a camera line");
+        assert_eq!(cam.isp_outputs_asked, Some(true));
+        assert_eq!(cam.isp_changes, Some(0));
+        // The next ask starts from the asked outputs, not the config's.
+        assert_eq!(
+            change_isp(&slot, &["second=GREY:80x10"]),
+            ["pending output0=RGB3:160x20 output1=GREY:80x10", "ok"]
+        );
+    }
+
+    /// `parse_mode_line` as it was before V4L2 sizes were listed: what a client built then reads.
+    fn old_parse_mode_line(line: &str) -> Option<ModeEntry> {
+        let mut words = line.split_ascii_whitespace();
+        if words.next()? != "mode" {
+            return None;
+        }
+        let index = words.next()?.parse().ok()?;
+        let (w, h) = words.next()?.split_once('x')?;
+        let mut entry = ModeEntry {
+            index,
+            width: w.parse().ok()?,
+            height: h.parse().ok()?,
+            max_fps_milli: 0,
+            bits: 0,
+            format: None,
+            current: false,
+        };
+        for word in words {
+            match word.split_once('=') {
+                Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
+                Some(("bits", v)) => entry.bits = v.parse().ok()?,
+                Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
+                None if word == "current" => entry.current = true,
+                _ => {}
+            }
+        }
+        Some(entry)
+    }
+
+    #[test]
+    fn a_v4l2_modes_answer_reads_in_full_and_an_old_client_skips_what_it_does_not_know() {
+        let answer = [
+            "mode 0 640x480 max_fps=30.000 bits=8 format=YUYV current",
+            "mode 1 1280x720 max_fps=- bits=8 format=YUYV",
+            "range 2 16x16 1920x1080 step=16x8 max_fps=60.000 bits=- format=MJPG",
+            "ok",
+        ];
+        let modes: Vec<ModeEntry> = answer.iter().filter_map(|l| parse_mode_line(l)).collect();
+        assert_eq!(modes.len(), 2);
+        assert_eq!((modes[0].max_fps_milli, modes[0].bits), (30_000, 8));
+        assert!(modes[0].current);
+        assert_eq!(modes[1].max_fps_milli, 0, "`-` reads as not known");
+        let ranges: Vec<RangeEntry> = answer.iter().filter_map(|l| parse_range_line(l)).collect();
+        assert_eq!(
+            ranges,
+            [RangeEntry {
+                index: 2,
+                min: (16, 16),
+                max: (1920, 1080),
+                step: (16, 8),
+                max_fps_milli: 60_000,
+                bits: 0,
+                format: Some("MJPG".to_string()),
+                current: false,
+            }]
+        );
+        // A client built before: the `range` line and the line with a `-` are passed over, the
+        // rest read as before, and the answer as a whole is still read.
+        let old: Vec<ModeEntry> = answer
+            .iter()
+            .filter_map(|l| old_parse_mode_line(l))
+            .collect();
+        assert_eq!(old, modes[..1]);
+    }
+
+    #[test]
+    fn an_isp_answer_reads_back() {
+        let changed =
+            parse_isp_answer("isp-changed output0=NV12:160x20 output1=off generation=4,3 aaa=kept")
+                .expect("an isp line");
+        assert_eq!(changed.state, "changed");
+        assert_eq!(changed.output0, "NV12:160x20");
+        assert_eq!(changed.output1, None);
+        assert_eq!(changed.generations, [4, 3]);
+        assert_eq!(changed.aaa.as_deref(), Some("kept"));
+        let pending =
+            parse_isp_answer("pending output0=NV12:raw output1=GREY:80x10").expect("an isp line");
+        assert_eq!(pending.state, "pending");
+        assert_eq!(pending.output1.as_deref(), Some("GREY:80x10"));
+        assert!(pending.generations.is_empty());
+        assert_eq!(parse_isp_answer("switched mode=0 size=320x40"), None);
     }
 
     #[test]
@@ -1471,7 +2250,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- isp_reason_at=- isp_reason=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
+                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- isp_reason_at=- isp_reason=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
             ),
             "{line}"
         );
@@ -1502,7 +2281,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- isp_reason_at=- isp_reason=- last_error=frame stream cam0: the marks page"
+                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- isp_reason_at=- isp_reason=- last_error=frame stream cam0: the marks page"
             ),
             "the fields come before the free text: {line}"
         );

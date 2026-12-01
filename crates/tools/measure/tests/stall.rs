@@ -155,9 +155,7 @@ fn start(name: &str) -> (tempfile::TempDir, SimRig, Service) {
     let deps = Deps {
         clock: Arc::new(SystemClock::default()),
         listers: Listers {
-            native: Arc::new(styx_service::Daemon {
-                socket: rig.socket().to_path_buf(),
-            }),
+            native: Arc::new(styx_service::Daemon::new(rig.socket().to_path_buf())),
             libcamera: Arc::new(NoLister),
             v4l2: Arc::new(NoLister),
         },

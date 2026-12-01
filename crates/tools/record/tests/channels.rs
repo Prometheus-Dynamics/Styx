@@ -62,6 +62,7 @@ fn items(bytes: Vec<u8>) -> (Vec<Got>, Replay<Cursor<Vec<u8>>>) {
             Item::Sample(s) => {
                 Got::Sample(s.channel.get(), s.timestamp_ns, s.data.to_vec(), s.late)
             }
+            other => panic!("a gap in a recording made with no drops: {other:?}"),
         });
     }
     (out, replay)
@@ -212,6 +213,7 @@ fn samples_between_frames_by_the_documented_loop() {
                 checked += 1;
             }
             Item::Sample(_) => {}
+            other => panic!("a gap in a recording made with no drops: {other:?}"),
         }
     }
     assert_eq!(checked, frames.len());
@@ -274,8 +276,8 @@ fn versions_outside_the_range_are_refused_by_number() {
         .unwrap()
         .finish()
         .unwrap();
-    assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 2);
-    for version in [0u16, 3] {
+    assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 3);
+    for version in [0u16, 4] {
         let mut bad = bytes.clone();
         bad[8..10].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(

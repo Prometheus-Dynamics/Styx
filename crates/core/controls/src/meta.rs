@@ -3,16 +3,102 @@
 use crate::control::{Control, ControlValue, Rect};
 
 /// Version of the metadata's byte layout (see [`FrameMetadata::to_bytes`]). Version 2 adds the
-/// achieved frame rate at the end. [`FrameMetadata::from_bytes`] reads version 1 too (its frames
-/// have no achieved rate: 0), and refuses any other.
-pub const WIRE_VERSION: u8 = 2;
+/// achieved frame rate at the end, version 3 the hop stamps ([`FrameHops`]) after it.
+/// [`FrameMetadata::from_bytes`] reads versions 1 and 2 too (their frames have no hop stamps, and
+/// version 1's no achieved rate: 0), and refuses any other.
+pub const WIRE_VERSION: u8 = 3;
 
 /// Bytes of one control's value on the wire: a tag, then 17 bytes of payload.
 const VALUE_BYTES: usize = 18;
 /// Bytes of a version 1 blob: the length [`FrameMetadata::from_bytes`] still reads.
 pub const WIRE_BYTES_V1: usize = 32 + Control::COUNT * VALUE_BYTES;
-/// Bytes of [`FrameMetadata::to_bytes`]'s output, and the length of a version 2 blob.
-pub const WIRE_BYTES: usize = WIRE_BYTES_V1 + 4;
+/// Bytes of a version 2 blob: the length [`FrameMetadata::from_bytes`] still reads.
+pub const WIRE_BYTES_V2: usize = WIRE_BYTES_V1 + 4;
+/// Bytes of [`FrameMetadata::to_bytes`]'s output, and the length of a version 3 blob.
+pub const WIRE_BYTES: usize = WIRE_BYTES_V2 + HOP_COUNT * 8;
+
+/// A step a frame passes between the sensor and its readers, each stamped once in its metadata
+/// ([`FrameHops`]) on `CLOCK_MONOTONIC`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hop {
+    /// The sensor's time for the frame, as the backend gives it (native: the receiver's stamp,
+    /// V4L2: the driver's monotonic stamp, libcamera: `SensorTimestamp`). Absent when the backend
+    /// has no time of its own for the frame (a stamp on arrival is not one).
+    Sensor,
+    /// Styx took the frame from the backend (the capture adapter's dequeue).
+    Dequeued,
+    /// An ISP finished the picture (the service's PiSP job or soft ISP). Absent on a raw frame.
+    IspDone,
+    /// The service handed the frame to its readers (just before it publishes it on a socket).
+    Queued,
+}
+
+/// Hops in a [`FrameHops`].
+pub const HOP_COUNT: usize = 4;
+
+impl Hop {
+    /// Every hop, in the order a frame passes them.
+    pub const ALL: [Self; HOP_COUNT] = [Self::Sensor, Self::Dequeued, Self::IspDone, Self::Queued];
+
+    /// The hop's position in [`Hop::ALL`] and on the wire.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Sensor => 0,
+            Self::Dequeued => 1,
+            Self::IspDone => 2,
+            Self::Queued => 3,
+        }
+    }
+
+    /// Stamps this hop at `ns` in `blob`, a [`FrameMetadata::to_bytes`] output, in place: for a
+    /// stamp taken after the blob was written (the service's `Queued`, per output). Does nothing to
+    /// a blob that is not a version 3 one.
+    pub fn stamp(self, blob: &mut [u8], ns: u64) {
+        if blob.len() == WIRE_BYTES && blob[0] == WIRE_VERSION {
+            let at = WIRE_BYTES_V2 + self.index() * 8;
+            blob[at..at + 8].copy_from_slice(&ns.to_le_bytes());
+        }
+    }
+
+    /// The name a tool gives it (`sensor`, `dequeued`, `isp_done`, `queued`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sensor => "sensor",
+            Self::Dequeued => "dequeued",
+            Self::IspDone => "isp_done",
+            Self::Queued => "queued",
+        }
+    }
+}
+
+/// A frame's hop stamps: `CLOCK_MONOTONIC` nanoseconds per [`Hop`], each absent until stamped
+/// (and absent for good where the step cannot give a time). Plain data, `Copy`, no heap. On the
+/// wire an absent stamp is 0, so a stamp of 0 reads as absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FrameHops {
+    ns: [u64; HOP_COUNT],
+}
+
+impl FrameHops {
+    /// The stamp of `hop`, `None` when it was not stamped.
+    pub const fn get(&self, hop: Hop) -> Option<u64> {
+        match self.ns[hop.index()] {
+            0 => None,
+            ns => Some(ns),
+        }
+    }
+
+    /// Stamps `hop` at `ns` (0 leaves it absent).
+    pub const fn set(&mut self, hop: Hop, ns: u64) {
+        self.ns[hop.index()] = ns;
+    }
+
+    /// Every hop with its stamp, in order.
+    pub fn iter(&self) -> impl Iterator<Item = (Hop, Option<u64>)> + '_ {
+        Hop::ALL.into_iter().map(|hop| (hop, self.get(hop)))
+    }
+}
 
 /// What made a frame's pixels, as wire byte 1 of the metadata says ([`MadeBy::of`]): the camera's
 /// own frame (0), or a picture an ISP made from it. Written over a blob from
@@ -97,6 +183,8 @@ pub struct FrameMetadata {
     /// The frame rate this frame was captured at, in thousandths of a frame per second, as the
     /// backend reports it (native: the frame length over the line time). 0 when unknown.
     pub achieved_fps_milli: u32,
+    /// When the frame passed each step from the sensor to its readers ([`Hop`]), where known.
+    pub hops: FrameHops,
 }
 
 impl FrameMetadata {
@@ -115,14 +203,19 @@ impl FrameMetadata {
     /// gain (u32), digital gain (u32), lux (present byte, then f32 bits), colour temperature
     /// (present byte, then u32), then each control in [`Control::index`] order as a tag (0 auto,
     /// 1 manual, 2 flag, 3 crop) and 17 bytes of payload (a u32, a flag byte, or a crop's present
-    /// byte and four u32s), zero where unused; then (version 2) the achieved frame rate (u32).
+    /// byte and four u32s), zero where unused; then (version 2) the achieved frame rate (u32); then
+    /// (version 3) each hop stamp in [`Hop::ALL`] order (u64, 0 when absent).
     pub fn to_bytes(&self, out: &mut [u8]) -> usize {
         let Some(out) = out.get_mut(..WIRE_BYTES) else {
             return 0;
         };
         out.fill(0);
         out[0] = WIRE_VERSION;
-        out[WIRE_BYTES_V1..WIRE_BYTES].copy_from_slice(&self.achieved_fps_milli.to_le_bytes());
+        out[WIRE_BYTES_V1..WIRE_BYTES_V2].copy_from_slice(&self.achieved_fps_milli.to_le_bytes());
+        for (k, ns) in self.hops.ns.iter().enumerate() {
+            let at = WIRE_BYTES_V2 + k * 8;
+            out[at..at + 8].copy_from_slice(&ns.to_le_bytes());
+        }
         out[2..10].copy_from_slice(&self.sensor_timestamp_ns.to_le_bytes());
         out[10..14].copy_from_slice(&self.exposure_us.to_le_bytes());
         out[14..18].copy_from_slice(&self.analogue_gain_milli.to_le_bytes());
@@ -163,15 +256,27 @@ impl FrameMetadata {
         WIRE_BYTES
     }
 
-    /// Reads metadata written by [`FrameMetadata::to_bytes`], version 2, or version 1 (whose frames
-    /// have no achieved rate: `achieved_fps_milli` is 0). `None` for another length, another
+    /// Reads metadata written by [`FrameMetadata::to_bytes`], version 3, or versions 2 and 1 (whose
+    /// frames have no hop stamps, and version 1's no achieved rate: `achieved_fps_milli` is 0).
+    /// `None` for another length, another
     /// version, a made-by byte this version does not know ([`MadeBy`]), or a tag or flag this
     /// version does not know.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let achieved_fps_milli = match (bytes.len(), bytes.first()) {
+        let achieved = || {
+            Some(u32::from_le_bytes(
+                bytes[WIRE_BYTES_V1..WIRE_BYTES_V2].try_into().ok()?,
+            ))
+        };
+        let mut hops = FrameHops::default();
+        let achieved_fps_milli: u32 = match (bytes.len(), bytes.first()) {
             (WIRE_BYTES, Some(&WIRE_VERSION)) => {
-                u32::from_le_bytes(bytes[WIRE_BYTES_V1..WIRE_BYTES].try_into().ok()?)
+                for (k, ns) in hops.ns.iter_mut().enumerate() {
+                    let at = WIRE_BYTES_V2 + k * 8;
+                    *ns = u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?);
+                }
+                achieved()?
             }
+            (WIRE_BYTES_V2, Some(&2)) => achieved()?,
             (WIRE_BYTES_V1, Some(&1)) => 0,
             _ => return None,
         };
@@ -222,6 +327,7 @@ impl FrameMetadata {
             lux,
             colour_temperature_k,
             achieved_fps_milli,
+            hops,
         })
     }
 }
@@ -250,21 +356,75 @@ mod wire_tests {
             lux: Some(312.5),
             colour_temperature_k: Some(5_600),
             achieved_fps_milli: 119_880,
+            hops: {
+                let mut hops = FrameHops::default();
+                hops.set(Hop::Sensor, 1_000);
+                hops.set(Hop::Dequeued, 2_000);
+                hops.set(Hop::Queued, 4_000);
+                hops
+            },
         }
+    }
+
+    #[test]
+    fn a_version_two_blob_still_reads_and_its_hops_are_absent() {
+        let meta = sample();
+        let mut v3 = [0_u8; WIRE_BYTES];
+        meta.to_bytes(&mut v3);
+        let mut v2 = v3[..WIRE_BYTES_V2].to_vec();
+        v2[0] = 2;
+        let read = FrameMetadata::from_bytes(&v2).expect("version 2 reads");
+        assert_eq!(
+            FrameMetadata {
+                hops: FrameHops::default(),
+                ..meta
+            },
+            read
+        );
+        assert!(read.hops.iter().all(|(_, ns)| ns.is_none()));
+        // A version 2 byte on a version 3 length, and the other way round, are refused.
+        let mut wrong = v3;
+        wrong[0] = 2;
+        assert_eq!(FrameMetadata::from_bytes(&wrong), None);
+        v2[0] = WIRE_VERSION;
+        assert_eq!(FrameMetadata::from_bytes(&v2), None);
+    }
+
+    #[test]
+    fn hop_stamps_round_trip_and_an_unstamped_hop_reads_absent() {
+        let meta = sample();
+        let mut out = [0_u8; WIRE_BYTES];
+        meta.to_bytes(&mut out);
+        let read = FrameMetadata::from_bytes(&out).expect("reads");
+        assert_eq!(read.hops.get(Hop::Sensor), Some(1_000));
+        assert_eq!(read.hops.get(Hop::Dequeued), Some(2_000));
+        assert_eq!(read.hops.get(Hop::IspDone), None);
+        assert_eq!(read.hops.get(Hop::Queued), Some(4_000));
+        let mut stamped = out;
+        Hop::IspDone.stamp(&mut stamped, 3_000);
+        let read = FrameMetadata::from_bytes(&stamped).expect("reads");
+        assert_eq!(read.hops.get(Hop::IspDone), Some(3_000));
+        assert_eq!(read.hops.get(Hop::Queued), Some(4_000));
+        let mut short = [0_u8; 8];
+        Hop::Queued.stamp(&mut short, 1);
+        assert_eq!(short, [0; 8]);
+        let names: [&str; HOP_COUNT] = Hop::ALL.map(Hop::name);
+        assert_eq!(names, ["sensor", "dequeued", "isp_done", "queued"]);
     }
 
     #[test]
     fn a_version_one_blob_still_reads_and_its_achieved_rate_is_unknown() {
         let meta = sample();
-        let mut v2 = [0_u8; WIRE_BYTES];
-        meta.to_bytes(&mut v2);
-        let mut v1 = v2[..WIRE_BYTES_V1].to_vec();
+        let mut v3 = [0_u8; WIRE_BYTES];
+        meta.to_bytes(&mut v3);
+        let mut v1 = v3[..WIRE_BYTES_V1].to_vec();
         v1[0] = 1;
         let read = FrameMetadata::from_bytes(&v1).expect("version 1 reads");
         assert_eq!(read.achieved_fps_milli, 0);
         assert_eq!(
             FrameMetadata {
                 achieved_fps_milli: 0,
+                hops: FrameHops::default(),
                 ..meta
             },
             read

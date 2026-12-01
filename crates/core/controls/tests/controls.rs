@@ -72,7 +72,10 @@ fn manual_ranges_accept_both_ends_and_refuse_outside() {
                 control.name()
             );
         }
-        assert!(control.validate(ControlValue::Manual(max + 1)).is_err());
+        // A range open at the top (the frame rate: its mode bounds it) has no value past it.
+        if let Some(above) = max.checked_add(1) {
+            assert!(control.validate(ControlValue::Manual(above)).is_err());
+        }
     }
 }
 

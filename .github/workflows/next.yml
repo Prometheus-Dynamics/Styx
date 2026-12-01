@@ -22,14 +22,62 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # rust-toolchain.toml selects the toolchain and its components.
-      - uses: dtolnay/rust-toolchain@stable
+      # The toolchain is rust-toolchain.toml's pin, with its components and targets, and the
+      # default too: nothing else. `dtolnay/rust-toolchain@stable` installed and defaulted the
+      # current stable, which no build used (the pin overrides it in the checkout), yet its version
+      # is in rust-cache's key: every stable point release moved the key and left a cold cache
+      # (1.100.0 -> 1.100.1, run 46062199446: clippy past its bound compiling every dependency).
+      - name: Rust toolchain (the pin in rust-toolchain.toml)
+        run: |
+          read -r pin components targets < <(python3 -c '
+          import tomllib
+          t = tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]
+          print(t["channel"], ",".join(t.get("components", [])) or "-", ",".join(t.get("targets", [])) or "-")')
+          args=(--profile minimal --no-self-update)
+          [ "$components" = - ] || args+=(--component "$components")
+          [ "$targets" = - ] || args+=(--target "$targets")
+          rustup toolchain install "$pin" "${args[@]}"
+          rustup default "$pin"
+          # Every other toolchain goes (the image's preinstalled stable): rust-cache hashes every
+          # installed rustc, so an image update moved the key with no change here (run
+          # 46063480763 listed 1.100.0 beside the pin).
+          rustup toolchain list | awk '{print $1}' | while read -r tc; do
+            case "$tc" in "$pin"-*) ;; *) rustup toolchain uninstall "$tc" ;; esac
+          done
+      # The active rustc is the pin, in the checkout and outside it (the default), or the job stops.
+      - name: The active rustc is the pin
+        run: |
+          pin=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          here=$(rustc -vV | sed -n 's/^release: //p')
+          default=$(cd / && rustc -vV | sed -n 's/^release: //p')
+          rustc -vV
+          [ "$here" = "$pin" ] && [ "$default" = "$pin" ] || {
+            echo "::error::active rustc $here (default $default), rust-toolchain.toml pins $pin"; exit 1; }
+          # The pin is the only toolchain installed (rust-cache's key hashes each one).
+          rustup toolchain list
+          others=$(rustup toolchain list | awk '{print $1}' | grep -v "^$pin-" || true)
+          [ -z "$others" ] || { echo "::error::toolchains beside the pin $pin: $others"; exit 1; }
       # The cache's key is made from the committed lock file and the manifests: the build uses
       # exactly that lock (the gate runs every cargo step with --locked). The root manifest (its
       # profiles change every artifact) is in the key too.
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
         with:
           key: ${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+      # The workspace crates' compiles go through sccache on the Actions cache, keyed by content
+      # (rust-cache keeps only the dependencies and cleans the workspace's units, so every push
+      # compiled all 52 crates: 259-348 s of a 346-461 s gate step, 2026-11-27). Measured on a
+      # branch against the same runs: gate 218-256 s for no change, a leaf and styx-format.
+      # The action is pinned by commit, and the binary it installs is checked before any use.
+      # RUSTC_WRAPPER is set on the gate step only: rust-cache's key hashes the RUST* variables,
+      # and a wrapper leaves cargo's fingerprints alone, so the dependencies still restore.
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+        with:
+          version: v0.19.0
+      - name: sccache binary
+        run: |
+          echo "0b44834be857e21b026f7db49a7762023fedb5eb5ed60725a66f698d8d79a34b  $SCCACHE_PATH" | sha256sum -c -
+          "$SCCACHE_PATH" --version
       # The gate runs its tests under cargo-nextest (scripts/gate.sh, .config/nextest.toml).
       - uses: taiki-e/install-action@v2
         with:
@@ -54,6 +102,12 @@ jobs:
             libpipewire-0.3-dev libspa-0.2-dev libclang-dev \
             pipewire pipewire-bin wireplumber gstreamer1.0-pipewire dbus \
             meson ninja-build pkg-config python3-yaml python3-ply python3-jinja2 libyaml-dev
+          # apt leaves its lock and partial/ owned by root: the cache's save (tar as the runner
+          # user) failed on them every run, so the archives were never saved and every run
+          # downloaded the packages again (20 misses in 20 runs, 2026-11-27). Only the .debs are
+          # kept.
+          sudo rm -rf ~/apt-archives/partial ~/apt-archives/lock
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
       - uses: actions/cache@v4
         with:
           path: ~/libcamera-prefix
@@ -63,6 +117,47 @@ jobs:
           ./scripts/ci-libcamera.sh "$HOME/libcamera-prefix"
           echo "PKG_CONFIG_PATH=$HOME/libcamera-prefix/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$HOME/libcamera-prefix/lib" >> "$GITHUB_ENV"
+      # A cold cache (no entry for this key: a new pin, lock or manifest) is seeded before the
+      # gate, after the system libraries it links and outside the gate's bounds: every compile the
+      # gate does on CI, in the target directory it does it in (scripts/gate.sh). host:all in
+      # target/: clippy and the test build with all features, and the C library for c_proof in
+      # target/debug/c-proof. host:default in target/default: clippy and the default-only crates'
+      # test build. The bare lanes in target/bare: each no_std crate on each target, and
+      # styx-frame's portable-atomic tests. The first seed built target/ only, so host:default's
+      # clippy compiled every dependency again on one build job: 221 s of its 230 s bound, 64 CPU-s
+      # (run 46063480763). The gate then runs on them warm, and its green run saves them under the
+      # key. A warm run (an exact hit) skips this.
+      - name: Dependency seed (a cold cache only)
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: |
+          t=$PWD/target
+          seed() { local s=$SECONDS; "${@:2}"; echo "seed: $1: $((SECONDS - s)) s"; }
+          seed "host:all clippy, all features" cargo clippy --locked --workspace --all-targets --all-features --quiet
+          seed "host:all test build, all features" cargo test --locked --workspace --all-features --no-run --quiet
+          seed "host:all C library for c_proof" env CARGO_TARGET_DIR="$t/debug/c-proof" \
+            cargo build --locked -p styx-capi --lib --quiet
+          crates=()
+          names=$(python3 scripts/test-layout.py default-only-crates)
+          for c in $names; do crates+=(-p "$c"); done
+          [ "${#crates[@]}" -gt 0 ] || { echo "::error::no default-only crates listed"; exit 1; }
+          seed "host:default clippy, default features" env CARGO_TARGET_DIR="$t/default" \
+            cargo clippy --locked --workspace --all-targets --quiet
+          seed "host:default test build, default-only crates" env CARGO_TARGET_DIR="$t/default" \
+            cargo test --locked "${crates[@]}" --no-run --quiet
+          mapfile -t nostd < <(grep -l '^no_std = true' crates/*/*/Cargo.toml | xargs -r -n1 dirname | xargs -r -n1 basename)
+          [ "${#nostd[@]}" -gt 0 ] || { echo "::error::no no_std crates listed"; exit 1; }
+          s=$SECONDS
+          for target in thumbv7em-none-eabihf riscv32imac-unknown-none-elf riscv32imc-unknown-none-elf; do
+            cas=1; rustc --print cfg --target "$target" | grep -q '^target_has_atomic="ptr"$' || cas=0
+            for c in "${nostd[@]}"; do
+              f=(); [ "$cas" = 1 ] || ! grep -q '^critical-section = ' crates/*/"$c"/Cargo.toml || f=(--features critical-section)
+              CARGO_TARGET_DIR="$t/bare" cargo check --locked -q -p "styx-$c" --no-default-features "${f[@]}" --target "$target"
+            done
+          done
+          echo "seed: bare no_std checks: $((SECONDS - s)) s"
+          seed "bare portable-atomic test build" env CARGO_TARGET_DIR="$t/bare" RUSTFLAGS="--cfg styx_portable_atomic" \
+            cargo test --locked -q -p styx-frame --features critical-section --no-run \
+            --target "$(rustc -vV | sed -n 's/^host: //p')"
       # The proofs with a real PipeWire consumer need a daemon and a session manager. The gate
       # then refuses to pass them over (STYX_REQUIRE_PIPEWIRE), as it does the C caller's proof
       # (STYX_REQUIRE_CC: the runner has a C compiler). The local gate's other required needs are
@@ -75,8 +170,14 @@ jobs:
       # reported in the job summary (scripts/gate.sh), not failed and not green as tested.
       - run: ./scripts/gate.sh
         env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
           STYX_REQUIRE_DMA_HEAP: "0"
           STYX_REQUIRE_PIPEWIRE: "1"
           STYX_REQUIRE_CC: "1"
           STYX_REQUIRE_GPU: "0"
           STYX_REQUIRE_VIVID: "0"
+      # Every run shows its hit rate.
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats

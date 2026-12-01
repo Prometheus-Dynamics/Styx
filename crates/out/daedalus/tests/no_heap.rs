@@ -99,7 +99,7 @@ fn open_gpu() -> Result<WgpuBackend, String> {
     };
     let backend = WgpuBackend::open(options)
         .with_bytes::<Words>()
-        .with_dmabuf::<StyxFrame>();
+        .with_dmabuf_foreign(<StyxFrame as daedalus::layers::types::Typed>::KEY, true);
     backend
         .start()
         .map_err(|error| format!("no usable GPU device: {error}"))?;
@@ -147,7 +147,7 @@ fn run_one(gpu: &WgpuBackend, pool: &styx_frame::FramePool<()>, id: u64) -> Vec<
 
     let mut loaded = LoadedHost::load(planned, LoadOptions::default()).expect("the graph loads");
     let host = loaded.host();
-    host.feed_typed("frame", Arc::clone(&value))
+    host.feed_foreign("frame", value.handle())
         .expect("the frame is fed");
     let waited = host
         .step_until_settled(std::time::Duration::from_secs(10))
