@@ -462,6 +462,8 @@ impl CameraIsp for SimPisp {
             statistics_layout: 0,
             statistics_bytes: 0,
             input_lend: LEND.load(Ordering::SeqCst),
+            // One upstream, the one front end, when it lends.
+            lent_sources: u8::from(LEND.load(Ordering::SeqCst)),
         })
     }
 
