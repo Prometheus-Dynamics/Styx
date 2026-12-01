@@ -359,6 +359,7 @@ fn the_3a_loop_on_the_simulated_camera() {
     pisp_back_end_counts_statistics_in_its_input_pass_and_allocates_nothing();
     a_full_tuning_stays_on_the_back_end_and_names_what_it_leaves_out();
     an_output_change_on_the_back_end_keeps_the_loop_where_it_settled();
+    a_mode_switch_on_the_back_end_opens_it_again_in_the_new_mode();
 }
 
 /// A run-time mode switch (`mode`) with the loop running: the answer says the loop starts the new
@@ -695,4 +696,51 @@ fn an_output_change_on_the_back_end_keeps_the_loop_where_it_settled() {
         assert_eq!(field(&after, key), field(&before, key), "{key}: {after}");
     }
     assert_eq!(field(&after, "isp_changes"), Some("1"), "{after}");
+}
+
+/// A run-time mode switch with `isp = "auto"`: the new attempt opens the back end again on the
+/// same lemnosd, and it makes the new mode's frames, with no fall to the soft ISP (TODO D10: the
+/// reopen used to lose the jobs' completions, and the camera ran on the soft ISP after a switch).
+fn a_mode_switch_on_the_back_end_opens_it_again_in_the_new_mode() {
+    pisp_be::refuse_next(0);
+    pisp_be::refuse_outputs(false);
+    let rig = Rig::start("isp = \"auto\"\n");
+    rig.wait_for("the loop on the back end", |l| {
+        field(l, "isp") == Some("pisp") && field(l, "isp_3a") == Some("ae,awb")
+    });
+    let mut reader = rig.isp_reader();
+    take(&mut reader);
+    let answer = ask(&rig.control, &format!("mode {CAMERA} 640x40"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    assert!(
+        answer[0].starts_with("switched mode=1 size=640x40 "),
+        "{answer:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let end = loop {
+        match reader.next_frame() {
+            Ok(_) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the processed socket did not end"
+                );
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(e) => break e,
+        }
+    };
+    assert!(end.is_reconfigured(), "{end}");
+    let mut reader = rig.isp_reader();
+    for _ in 0..30 {
+        take(&mut reader);
+    }
+    let line = rig.line();
+    assert_eq!(field(&line, "mode"), Some("1"), "{line}");
+    assert_eq!(field(&line, "isp"), Some("pisp"), "{line}");
+    assert_eq!(field(&line, "isp_fallback"), Some("-"), "{line}");
+    assert!(
+        field(&line, "isp_switches").is_some_and(|s| s.starts_with("0/")),
+        "never on the soft ISP after the switch: {line}"
+    );
+    assert_eq!(field(&line, "isp_refused"), Some("0"), "{line}");
 }

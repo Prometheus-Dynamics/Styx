@@ -74,9 +74,9 @@ The neutral settings mapped into the Lemnos library's PiSP front and back end co
 
 `LiveIsp::set_outputs` changes the two outputs on the open ISP. It waits for the jobs in flight,
 then stops the ISP, sets the outputs and starts it again on the same streams. A change the
-streams' buffers cannot hold is refused before anything stops. Opening the ISP again instead
-ends its streams and opens new ones on the same lemnosd, and the jobs after that can lose their
-completions (tested on the simulated ISP), so a run-time change never reopens it.
+streams' buffers cannot hold is refused before anything stops. The session is kept: opening the
+ISP again ends its streams and opens new ones, and the readers of the processed sockets connect
+again.
 
 The layouts and tiling are the library's. A block the library does not carry is refused
 (`PispError::Unsupported`), never written here. A setting the back end has a block for, but whose

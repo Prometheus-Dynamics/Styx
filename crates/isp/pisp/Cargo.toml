@@ -54,7 +54,8 @@ name = "live_outputs"
 path = "tests/live_outputs.rs"
 
 [[test]]
-# Ignored until Lemnos fixes the reopen (TODO D10): the back end opened again after a stop.
+# Its own process: the sim ISP's job record and knobs are process-wide. The back end opened again
+# after a stop (TODO D10).
 name = "live_reopen"
 path = "tests/live_reopen.rs"
 

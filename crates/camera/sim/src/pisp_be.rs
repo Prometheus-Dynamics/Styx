@@ -173,12 +173,46 @@ struct Slots {
 }
 
 impl Slots {
+    /// Gives up what is held when it is of a consumer that has gone (each held buffer published
+    /// with no bytes: the host drops a buffer of an earlier epoch), then takes what came back. A
+    /// consumer that opens the stream again starts a new epoch: the buffers the driver held
+    /// before are not its, and a frame published into one is lost.
     fn take(&mut self, stream: &mut StreamHandle) -> Result<()> {
+        // Asked before any buffer is taken, so everything held is of one consumer's time.
+        if self.held != 0
+            && !stream
+                .buffer_current(self.held.trailing_zeros())
+                .map_err(|_| Status::IO)?
+        {
+            self.give_up(stream)?;
+        }
         while let Some(b) = stream.next_buffer().map_err(|_| Status::IO)? {
             if b < 64 {
                 self.held |= 1 << b;
             }
+            if !stream.buffer_current(b).map_err(|_| Status::IO)? {
+                // Taken across a consumer's change: given up with the rest, used only if it
+                // comes back.
+                self.give_up(stream)?;
+            }
         }
+        Ok(())
+    }
+
+    fn give_up(&mut self, stream: &mut StreamHandle) -> Result<()> {
+        let mut held = self.held;
+        while held != 0 {
+            let buffer = held.trailing_zeros();
+            held &= held - 1;
+            stream
+                .publish(StreamFrame {
+                    buffer,
+                    bytes: 0,
+                    ..Default::default()
+                })
+                .map_err(|_| Status::IO)?;
+        }
+        self.held = 0;
         Ok(())
     }
     fn has(&self, b: u32) -> bool {

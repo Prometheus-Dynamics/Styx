@@ -366,6 +366,7 @@ fn largest_gap(frames: &[Took]) -> u64 {
 }
 
 fn reset_back_end() {
+    pisp_be::set_gate(false);
     pisp_be::refuse_next(0);
     pisp_be::refuse_outputs(false);
     pisp_be::clear_ran();
@@ -392,6 +393,8 @@ fn the_processed_stream_on_the_simulated_back_end() {
     the_outputs_change_at_run_time_and_only_the_processed_sockets_end();
     reset_back_end();
     the_soft_isp_refuses_a_size_it_does_not_make_and_nothing_changes();
+    reset_back_end();
+    a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames();
 }
 
 /// Case 1: `auto` with a back end. Frames on isp0 are the back end's, in output 0's format and
@@ -1011,4 +1014,68 @@ fn the_soft_isp_refuses_a_size_it_does_not_make_and_nothing_changes() {
     let line = rig.line();
     assert_eq!(field(&line, "isp_changes"), Some("1"), "{line}");
     println!("proof: case 12 {line}");
+}
+
+/// Case 13: the back end stops answering (the simulated ISP's gate holds its jobs past the job
+/// timeout), so it is closed and the soft ISP makes the frames. Once it answers again, the try
+/// after the delay opens it again on the same lemnosd, and its jobs complete: the camera switches
+/// back (TODO D10: the reopen used to lose the jobs' completions).
+fn a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames() {
+    let rig = Rig::start(
+        "isp = \"auto\"\nisp_refusals = 1\nisp_retry_start_ms = 100\nisp_retry_cap_ms = 400\n",
+    );
+    rig.wait_for("isp=pisp", |l| field(l, "isp") == Some("pisp"));
+    let mut reader = rig.isp_reader(0);
+    assert!(
+        take_while(&mut reader, 5, |_| false)
+            .iter()
+            .all(|t| t.made_by == MadeBy::Pisp)
+    );
+    pisp_be::set_gate(true);
+    let line = rig.wait_for("the switch to soft", |l| field(l, "isp") == Some("soft"));
+    assert!(
+        field(&line, "isp_reason").is_some_and(|r| r.contains("stalled")),
+        "the back end stopped answering: {line}"
+    );
+    take_while(&mut reader, 5, |_| false);
+    pisp_be::set_gate(false);
+    rig.clock.advance(Duration::from_millis(100));
+    // The reopened back end has new buffers: its producers are made again, and readers connect
+    // again (as at case 2's reopen).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match reader.next_frame() {
+            Ok(_) => {
+                assert!(Instant::now() < deadline, "isp0 was not made again");
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+            Err(e) => {
+                assert!(
+                    matches!(e, ReadError::Ended(_)),
+                    "isp0 ended at the reopen: {e}"
+                );
+                break;
+            }
+        }
+    }
+    let mut reader = rig.isp_reader(0);
+    let seen = take_while(&mut reader, 300, |got| {
+        got.iter()
+            .rev()
+            .take(10)
+            .filter(|t| t.made_by == MadeBy::Pisp)
+            .count()
+            == 10
+    });
+    let line = rig.wait_for("the switch back", |l| field(l, "isp") == Some("pisp"));
+    assert_eq!(field(&line, "isp_switches"), Some("1/1"), "{line}");
+    assert!(
+        seen.iter()
+            .rev()
+            .take(10)
+            .all(|t| t.made_by == MadeBy::Pisp),
+        "the reopened back end makes the frames: {:?}",
+        made_by_runs(&seen)
+    );
+    println!("proof: case 13 {line}");
 }

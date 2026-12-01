@@ -1,7 +1,7 @@
-//! The back end opened again after a stop, on the same lemnosd: each open must run jobs. Today the
-//! jobs after a reopen lose their completions (the driver runs and publishes them, the reopened
-//! consumer never gets them), so this is ignored until Lemnos fixes it (TODO D10). Run it with
-//! `--ignored` to check.
+//! The back end opened again after a stop, on the same lemnosd: each open must run jobs. A driver
+//! that kept the buffers it held for the consumer before published the new jobs' frames into
+//! buffers of an earlier epoch, and the reopened consumer never got them (TODO D10: the simulated
+//! ISP gives such buffers up first, as Lemnos's own drivers do).
 //!
 //! Its own process: the sim ISP's job record and knobs are process-wide.
 
@@ -123,7 +123,6 @@ fn one_job(live: &mut LiveIsp, pool: &FramePool<()>, identity: u64, what: &str) 
 }
 
 #[test]
-#[ignore = "Lemnos: a stream opened again loses the driver's publishes (TODO D10)"]
 fn the_back_end_runs_jobs_after_a_stop_and_an_open_on_the_same_client_and_on_a_new_one() {
     let (_dir, _service, socket) = start();
     let client = Client::connect(&socket, "styx-pisp-reopen").expect("connect");

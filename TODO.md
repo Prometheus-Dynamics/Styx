@@ -50,17 +50,13 @@ Turning 3A results into ISP jobs, and the software and GPU ISPs for chips withou
 - [x] [D7](docs/prs/D7.md) GPU ISP (wave 7; needs D6)
 - [x] [D8](docs/prs/D8.md) Stills and DNG (wave 7; needs D6, B2)
 - [x] [D9](docs/prs/D9.md) Sizes consumers ask for (wave 7; needs D2, D6)
-- [ ] D10 Back end reopened after a stop loses its jobs' completions (Lemnos; found 2026-11-30 in
-  ISP-OUTPUT-RUNTIME). `LiveIsp::open` after `stop` on the same lemnosd: the driver runs and
-  publishes, the reopened consumer never gets the frames (same client, a new client, and with a
-  lease held). Reproducer: `cargo test -p styx-pisp --test live_reopen -- --ignored`. Sent to
-  Lemnos via the coordinator. Two Styx paths reopen and are exposed until then; re-test both once
-  Lemnos fixes it, and drop the `#[ignore]`:
-  - a run-time mode switch (`mode`) with `isp = "auto"` or `"pisp"`: the new attempt opens the
-    back end again (the landed test runs `isp = "soft"`);
-  - the ISP thread's reopen after a back end that stopped answering (`Stage::reopen`).
-  The run-time output change does not reopen: `LiveIsp::set_outputs` keeps the session. No other
-  workaround in Styx.
+- [x] D10 Back end reopened after a stop lost its jobs' completions (found 2026-11-30 in
+  ISP-OUTPUT-RUNTIME). The cause was Styx's simulated ISP (`styx_sim::pisp_be`), not Lemnos:
+  it kept the buffers it held for the consumer before, and published new frames into buffers of
+  an earlier epoch, which reach no one. It now gives them up first (`buffer_current`, then a
+  publish of 0 bytes), as Lemnos's be and fe drivers do. Tested: `styx-pisp --test live_reopen`,
+  a mode switch on `isp = "auto"` (`styx-service --test aaa`), and a back end that stopped
+  answering opened again (`styx-service --test isp`, case 13); each failed before the fix.
 
 ## E. Encode and decode
 
