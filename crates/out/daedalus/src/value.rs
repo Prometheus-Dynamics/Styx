@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use daedalus::layers::types::{TypeExpr, TypeKey, Typed};
+use daedalus::layers::types::{CopyRule, TypeExpr, TypeKey, Typed};
 use daedalus_abi::ForeignTyped;
 use daedalus_abi::{ForeignHandle, ForeignInterfaceMismatch, ForeignRef, SharedForeign};
 use daedalus_dmabuf::{DmaBufMemory, LentDmaBuf, lent_dmabuf};
@@ -278,6 +278,11 @@ impl Typed for StyxFrame {
     // A frame holds a lease, which has no `Typed` impl of its own, so the derive can't describe
     // it. The core never looks inside an opaque value, so this is all Daedalus needs.
     const EXPR: TypeExpr = TypeExpr::Opaque(TypeKey::new(FRAME_KEY));
+    // A frame is a lease on one ring buffer: a copy of it would be a second frame with the same id
+    // and none of the ring's accounting. Every graph that would copy or convert one is refused
+    // when it is planned (`CopyRefused`, naming the node and the port); a handoff, an import and
+    // a read in place are not copies, so a frame still moves and is read as it is.
+    const COPY: CopyRule = CopyRule::Refused;
 }
 
 impl ForeignTyped for StyxFrame {

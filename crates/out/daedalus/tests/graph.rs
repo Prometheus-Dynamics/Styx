@@ -129,6 +129,9 @@ fn make_u64_handoff(_: &CompileCx<'_>) -> Result<Step, Refusal> {
 /// other space has to be moved into it. With `import`, it lists the dma-buf import a GPU offers.
 struct Device {
     import: bool,
+    /// The frame's move to the device costs a copy (a device that can't import a dma-buf and
+    /// would copy the frame's bytes into its own memory).
+    copy: bool,
 }
 
 impl Backend for Device {
@@ -154,13 +157,17 @@ impl Backend for Device {
             cost: TransferCost::Copy,
             make: make_u64_handoff,
         }];
-        if self.import {
+        if self.import || self.copy {
             moves.push(Transfer {
                 id: IMPORT_ID,
                 key: Some(StyxFrame::KEY),
                 from: Cow::Borrowed(daedalus_dmabuf::SPACE),
                 to: Cow::Borrowed(DEVICE),
-                cost: TransferCost::Import,
+                cost: if self.copy {
+                    TransferCost::Copy
+                } else {
+                    TransferCost::Import
+                },
                 make: make_frame_handoff,
             });
         }
@@ -259,7 +266,11 @@ fn plan_with(
 
 #[test]
 fn the_planner_inserts_the_device_import_when_one_is_listed() {
-    let planned = plan_with(&Device { import: true }).expect("the graph plans");
+    let planned = plan_with(&Device {
+        import: true,
+        copy: false,
+    })
+    .expect("the graph plans");
     let moves: Vec<&str> = planned
         .stitched
         .transfers
@@ -275,12 +286,47 @@ fn the_planner_inserts_the_device_import_when_one_is_listed() {
 
 #[test]
 fn the_planner_refuses_the_frame_when_no_move_reaches_the_device() {
-    let err = plan_with(&Device { import: false }).expect_err("no plan");
+    let err = plan_with(&Device {
+        import: false,
+        copy: false,
+    })
+    .expect_err("no plan");
     let text = err.to_string();
     println!("refusal: {text}");
     assert!(text.contains("frame"), "{text}");
     assert!(text.contains("dmabuf"), "{text}");
     assert!(text.contains(DEVICE), "{text}");
+}
+
+/// `styx:frame` refuses a copy (`CopyRule::Refused`): a graph whose only way to the device copies
+/// the frame is refused when it is planned, as `CopyRefused` naming the consumer and its port,
+/// where the same graph with an import plans and runs (above and below).
+#[test]
+fn a_graph_that_would_copy_the_frame_is_refused_at_plan_naming_the_port() {
+    assert_eq!(
+        <StyxFrame as Typed>::COPY,
+        daedalus::layers::types::CopyRule::Refused
+    );
+    let err = plan_with(&Device {
+        import: false,
+        copy: true,
+    })
+    .expect_err("a copy of a frame is refused");
+    let text = err.to_string();
+    println!("refusal: {text}");
+    let refused: Vec<_> = err
+        .diagnostics()
+        .into_iter()
+        .filter(|d| d.code == daedalus::layers::planner::diagnostic::Code::CopyRefused)
+        .collect();
+    assert_eq!(refused.len(), 1, "{text}");
+    assert_eq!(
+        refused[0].node.as_deref(),
+        Some("styx_test.frame_check"),
+        "{text}"
+    );
+    assert_eq!(refused[0].port.as_deref(), Some("frame"), "{text}");
+    assert!(text.contains("styx:frame"), "{text}");
 }
 
 #[test]
@@ -290,7 +336,11 @@ fn a_producer_and_a_consumer_of_styx_frame_run_and_the_buffers_come_back() {
     };
     *pool_slot().lock().unwrap() = Some(pool);
 
-    let planned = plan_with(&Device { import: true }).expect("the graph plans");
+    let planned = plan_with(&Device {
+        import: true,
+        copy: false,
+    })
+    .expect("the graph plans");
     let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("the graph loads");
     for seq in 0..5u32 {
         let io = host.host();
