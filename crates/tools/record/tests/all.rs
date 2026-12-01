@@ -22,5 +22,7 @@ mod queued;
 mod record_replay;
 #[path = "refusals.rs"]
 mod refusals;
+#[path = "segments.rs"]
+mod segments;
 #[path = "sync_range.rs"]
 mod sync_range;

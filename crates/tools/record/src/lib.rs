@@ -20,6 +20,8 @@
 //!   ([`Recorder::sample`]). [`Replay::next_item`] hands frames and samples back in timestamp
 //!   order. A producer on `CLOCK_BOOTTIME` converts with [`ClockPair`] /
 //!   [`monotonic_from_boottime`].
+//! - [`Segments`] writes a recording across format changes (a camera's run-time mode switch): one
+//!   file per stretch of one format, each finished at its last whole frame.
 //! - [`import_mcap`] reads an MCAP recording written in the Styx layout (ROS 2 CDR messages) and
 //!   writes it as `styxrec`, its other topics as data channels. [`export_mcap`] writes a
 //!   `styxrec` recording back out as MCAP (lz4 chunks by default), its data channels as MCAP
@@ -51,6 +53,7 @@ mod png_folder;
 mod queued;
 mod recorder;
 mod replay;
+mod segments;
 
 pub use channel::{Channel, ChannelId, ChannelSpec, Sample, SourceClock};
 pub use clock::{ClockPair, monotonic_from_boottime};
@@ -66,3 +69,4 @@ pub use recorder::Recorder;
 pub use replay::{
     Gap, Item, LOOKAHEAD_FRAMES, LOOKAHEAD_SAMPLE_BYTES, LOOKAHEAD_SAMPLES, REPLAY_BUFFERS, Replay,
 };
+pub use segments::{SegmentSource, Segments};

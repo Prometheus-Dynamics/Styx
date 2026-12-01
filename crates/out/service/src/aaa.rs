@@ -32,7 +32,9 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use styx_aaa::{CameraConfig, ControlDelays, Controls, Flicker, FrameMetadata, Statistics, Tuning};
+use styx_aaa::{
+    CameraConfig, ControlDelays, Controls, Flicker, FrameMetadata, Statistics, Tuning, WarmStart,
+};
 use styx_controller::Controller;
 use styx_controls::{Control, ControlValue, Update};
 use styx_select::SensorTiming;
@@ -90,6 +92,8 @@ pub struct AaaStatus {
     /// The tuning in use, or why the loop does not run.
     pub tuning: Option<String>,
     pub reason: Option<String>,
+    /// The loop started from what it had settled on before a run-time mode switch (`mode`).
+    pub seeded: bool,
 }
 
 /// The loop's controls and its requests, shared by the control socket, the capture thread and the
@@ -117,6 +121,9 @@ struct LinkState {
     posted_gain: bool,
     /// The newest frame a posted request of the loop is for (its values may be queued up to it).
     newest_target: u64,
+    /// What the loop had settled on when its ISP thread last ended, for a mode switch's next
+    /// attempt to start from (see `mode`). The worker drops it before any other attempt.
+    warm: Option<WarmStart>,
 }
 
 fn lock(m: &Mutex<LinkState>) -> std::sync::MutexGuard<'_, LinkState> {
@@ -280,6 +287,21 @@ impl Link {
     }
 
     /// The capture thread: the sensor's ranges and delays, when they change.
+    /// Keeps what the loop settled on, as its ISP thread ends.
+    pub(crate) fn keep_warm(&self, warm: Option<WarmStart>) {
+        lock(&self.state).warm = warm;
+    }
+
+    /// Whether the loop has kept what it settled on.
+    pub(crate) fn has_warm(&self) -> bool {
+        lock(&self.state).warm.is_some()
+    }
+
+    /// What the loop settled on before, once: a mode switch's attempt starts from it.
+    pub(crate) fn take_warm(&self) -> Option<WarmStart> {
+        lock(&self.state).warm.take()
+    }
+
     pub(crate) fn set_timing(&self, timing: Option<SensorTiming>) {
         let mut s = lock(&self.state);
         if s.timing != timing {
@@ -438,12 +460,22 @@ pub(crate) struct Aaa {
     /// How many frames past the one processed the loop's requests are for (its last request's).
     lead: u64,
     status: AaaStatus,
+    /// Where the first controller starts from: what the loop settled on before a mode switch.
+    seed: Option<WarmStart>,
 }
 
 impl Aaa {
     /// A loop with `tuning`, built once the capture thread has said the sensor's timing.
     /// `every` and `rows`: the statistics' sampling as it runs (see [`AaaStatus::stats_every`]).
-    pub(crate) fn new(tuning: Tuning, described: String, every: u32, rows: u32) -> Self {
+    /// `seed`: what the loop settled on before a mode switch, for the first controller to start
+    /// from (converted to the new mode by the controller's warm start).
+    pub(crate) fn new(
+        tuning: Tuning,
+        described: String,
+        every: u32,
+        rows: u32,
+        seed: Option<WarmStart>,
+    ) -> Self {
         Self {
             tuning,
             controller: None,
@@ -467,8 +499,10 @@ impl Aaa {
                 stats_every: every.max(1),
                 stats_rows: rows,
                 tuning: Some(described),
+                seeded: seed.is_some(),
                 ..AaaStatus::default()
             },
+            seed,
         }
     }
 
@@ -524,7 +558,11 @@ impl Aaa {
         };
         if self.built_for != Some((timing, fps)) || self.controller.is_none() {
             // A new rate or mode: the loop starts again from what it had settled on.
-            let warm = self.controller.as_ref().and_then(Controller::warm_state);
+            let warm = self
+                .controller
+                .as_ref()
+                .and_then(Controller::warm_state)
+                .or_else(|| self.seed.take());
             let Some(config) = camera_config(&timing, fps) else {
                 self.note("the sensor's ranges give no exposure for the rate");
                 return false;
@@ -595,6 +633,14 @@ impl Aaa {
         true
     }
 
+    /// What the loop has settled on, for a later attempt to start from.
+    pub(crate) fn warm(&self) -> Option<WarmStart> {
+        self.controller
+            .as_ref()
+            .and_then(Controller::warm_state)
+            .or(self.seed)
+    }
+
     fn note(&mut self, why: &str) {
         if self.status.reason.as_deref() != Some(why) {
             self.status.reason = Some(why.to_string());
@@ -651,7 +697,7 @@ mod tests {
     /// after it too, and none before it.
     #[test]
     fn the_statistics_are_due_on_one_frame_in_every_and_a_missed_one_leaves_the_next_due() {
-        let mut aaa = Aaa::new(Tuning::default(), "defaults".into(), 4, 4);
+        let mut aaa = Aaa::new(Tuning::default(), "defaults".into(), 4, 4, None);
         assert_eq!((aaa.status().stats_every, aaa.status().stats_rows), (4, 4));
         // The first frame made takes them; then one in 4.
         let mut taken = Vec::new();
@@ -670,7 +716,7 @@ mod tests {
         aaa.made(true);
         assert!(!aaa.due());
         // Every frame.
-        let mut every = Aaa::new(Tuning::default(), "defaults".into(), 1, 2);
+        let mut every = Aaa::new(Tuning::default(), "defaults".into(), 1, 2, None);
         for _ in 0..3 {
             assert!(every.due());
             every.made(true);
@@ -833,7 +879,7 @@ mod tests {
     fn a_dark_frame_raises_exposure_and_the_request_names_a_frame_after_the_delays() {
         let link = Link::default();
         link.set_timing(Some(timing()));
-        let mut aaa = Aaa::new(Tuning::default(), "defaults".into(), 1, 2);
+        let mut aaa = Aaa::new(Tuning::default(), "defaults".into(), 1, 2, None);
         let mut settings = IspSettings::neutral(0.0);
         // A dark, grey frame: every zone at 2% of full scale.
         let mut acc = styx_aaa::StatsAccumulator::new(4, 4, 64, 0.99);

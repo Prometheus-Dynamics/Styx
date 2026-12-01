@@ -324,6 +324,10 @@ pub struct CameraStatus {
     /// The sensor mode a native camera runs in, and why it was chosen (`None` for the other
     /// backends, and before a native camera starts).
     pub mode: Option<Selection>,
+    /// The mode asked at run time (`mode`), `None` while the config's holds.
+    pub mode_asked: Option<crate::mode::ModeAsk>,
+    /// Run-time mode switches that started their new mode, since the service started.
+    pub switches: u64,
     /// Frames the backend delivered with zero bytes (every plane of the frame's layout is empty),
     /// since the service started. The frame is still counted in `frames` and given on.
     pub empty_frames: u64,
@@ -383,6 +387,12 @@ pub struct Slot {
     /// short frame writes into it instead of allocating on the ISP thread. Locked only with
     /// `status` held.
     isp_short_spare: Mutex<String>,
+    /// The sensor's modes, read each time a native camera opens (empty before, and for the other
+    /// backends).
+    pub(crate) modes: Mutex<Vec<crate::mode::ModeLine>>,
+    /// A run-time mode switch is in progress: set by the control socket as it asks, cleared by the
+    /// worker as it answers. A second switch is refused while it is set.
+    pub(crate) switching: AtomicBool,
 }
 
 /// A request to a camera's worker thread.
@@ -418,6 +428,9 @@ pub enum Command {
     /// A reader answered its handshake: attach it to the publisher of the generation it was
     /// planned on. Any other generation is closed.
     Attach(u64, Accepted),
+    /// Switch the sensor mode at run time (`mode`). The control socket has checked it against the
+    /// listed modes and set [`Slot::switching`]; the worker answers and clears it.
+    Mode(crate::mode::Switch),
 }
 
 /// Writes `text` into `slot`, reusing its buffer.
@@ -477,6 +490,8 @@ impl Slot {
             keep: KeepWindow::default(),
             rate_window: RateWindow::new(),
             mode: None,
+            mode_asked: None,
+            switches: 0,
             empty_frames: 0,
             exposure: None,
             controls: Arc::new(ControlsInfo::unreported()),
@@ -497,6 +512,8 @@ impl Slot {
             isp_route: Mutex::new(None),
             aaa: crate::aaa::Link::default(),
             isp_short_spare: Mutex::new(String::with_capacity(crate::isp::SHORT_TEXT_ROOM)),
+            modes: Mutex::new(Vec::new()),
+            switching: AtomicBool::new(false),
         }
     }
 
@@ -695,6 +712,34 @@ impl Slot {
         let mut status = lock(&self.status);
         status.lemnos_skipped = skipped;
         status.lemnos_at_limit = at_limit;
+    }
+
+    /// The mode asked at run time; `None` for the config's.
+    pub(crate) fn mode_asked(&self) -> Option<crate::mode::ModeAsk> {
+        lock(&self.status).mode_asked
+    }
+
+    pub(crate) fn set_mode_asked(&self, ask: Option<crate::mode::ModeAsk>) {
+        lock(&self.status).mode_asked = ask;
+    }
+
+    /// Notes `text` as the last error, with no failure counted.
+    pub(crate) fn note_error(&self, text: String) {
+        lock(&self.status).last_error = Some(text);
+    }
+
+    /// A switch started its new mode.
+    pub(crate) fn switched(&self) {
+        lock(&self.status).switches += 1;
+    }
+
+    /// The sensor's modes, as the camera listed them when it last opened.
+    pub(crate) fn set_modes(&self, modes: Vec<crate::mode::ModeLine>) {
+        *lock(&self.modes) = modes;
+    }
+
+    pub(crate) fn modes(&self) -> Vec<crate::mode::ModeLine> {
+        lock(&self.modes).clone()
     }
 
     /// The mode choice a native camera started with.

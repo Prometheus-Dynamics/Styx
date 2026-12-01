@@ -28,6 +28,7 @@ use styx_socket::{Accepted, HandshakePlan, Producer, StreamEnd};
 use styx_v4l2::StreamConfig;
 
 use crate::config::CameraConfig;
+use crate::mode::{ModeLine, START_BOUND, Switch};
 use crate::outlet::Outlet;
 use crate::service::Shared;
 use crate::slot::{Command, FAULT_DEVICE_FAILED, Health, KeepWindow, Publish, Slot, State};
@@ -138,6 +139,8 @@ pub(crate) enum Ended {
     Stopped,
     /// The camera failed. `delivered` is whether any frame came from this attempt.
     Fault { text: String, delivered: bool },
+    /// A run-time mode switch (`mode`): the camera opens again in the mode it asks.
+    Switch(Switch),
 }
 
 /// The worker loop for one camera. Runs until shutdown.
@@ -146,6 +149,8 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
     let mut failures: u32 = 0;
     let mut paused: Option<State> = None;
     let mut publisher: Publisher = None;
+    // A run-time mode switch not yet proven by a published frame of its mode.
+    let mut switch: Option<Switch> = None;
     while !shared.shutdown.load(Ordering::Acquire) {
         if let Some(state) = paused {
             match commands.recv_timeout(IDLE_WAIT) {
@@ -167,6 +172,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                     let _ = reply.send(None);
                 }
                 Ok(Command::Attach(..)) => {}
+                Ok(Command::Mode(asked)) => store(slot, asked, &mut switch),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -175,7 +181,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
 
         // Commands that came in while the camera was waiting.
         slot.wake.store(false, Ordering::Release);
-        match drain(commands, slot, &mut publisher) {
+        match drain(commands, slot, &mut publisher, &mut switch) {
             Drained::Idle => {}
             Drained::Stop => {
                 release(&mut publisher, slot, None);
@@ -212,12 +218,20 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                     let _ = reply.send(None);
                 }
                 Ok(Command::Attach(..)) => {}
+                Ok(Command::Mode(asked)) => store(slot, asked, &mut switch),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             continue;
         };
         slot.set_state(State::Backoff);
+        // Only a mode switch's attempt starts the 3A loop from what it settled on before.
+        match switch.as_mut() {
+            Some(asked) => asked.seeded = slot.aaa.has_warm(),
+            None => {
+                let _ = slot.aaa.take_warm();
+            }
+        }
         let ended = attempt(
             slot,
             commands,
@@ -225,12 +239,35 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
             outlet.as_mut(),
             &source,
             &mut publisher,
+            &mut switch,
         );
         match ended {
+            Ended::Switch(asked) => {
+                // The camera's sockets end as reconfigured: their readers connect again, on the
+                // same paths, for the new mode's frames. A switch not yet proven keeps the mode
+                // before it as the one to go back to.
+                release(&mut publisher, slot, Some(StreamEnd::Reconfigured));
+                let previous = switch.take().map_or(asked.previous, |old| old.previous);
+                slot.set_mode_asked(Some(asked.ask));
+                switch = Some(Switch { previous, ..asked });
+            }
             Ended::Stopped => {
                 release(&mut publisher, slot, None);
                 paused = Some(State::Stopped);
                 slot.set_state(State::Stopped);
+                // A switch someone waits for did not start; one stored for the next start stays.
+                if switch.as_ref().is_some_and(|s| s.reply.is_some())
+                    && let Some(asked) = switch.take()
+                {
+                    revert(slot, asked, "the camera was stopped");
+                }
+            }
+            Ended::Fault { text, .. } if switch.is_some() => {
+                // The new mode did not start: back to the mode before, at once, with no backoff
+                // and no failure counted against the camera (the mode was refused, not the camera).
+                if let Some(asked) = switch.take() {
+                    revert(slot, asked, &text);
+                }
             }
             Ended::Fault { text, delivered } => {
                 if delivered {
@@ -268,7 +305,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                 let delay = shared.backoff.delay(failures);
                 slot.backing_off(delay);
                 slot.wake.store(false, Ordering::Release);
-                match drain(commands, slot, &mut publisher) {
+                match drain(commands, slot, &mut publisher, &mut switch) {
                     Drained::Idle => {}
                     Drained::Stop => {
                         release(&mut publisher, slot, None);
@@ -292,7 +329,12 @@ enum Drained {
 
 /// Reads the commands waiting now. A `Set` with no camera running is refused; `Start` has no
 /// effect on a running camera.
-fn drain(commands: &Receiver<Command>, slot: &Slot, publisher: &mut Publisher) -> Drained {
+fn drain(
+    commands: &Receiver<Command>,
+    slot: &Slot,
+    publisher: &mut Publisher,
+    switch: &mut Option<Switch>,
+) -> Drained {
     loop {
         match commands.try_recv() {
             Ok(Command::Stop) => return Drained::Stop,
@@ -312,10 +354,141 @@ fn drain(commands: &Receiver<Command>, slot: &Slot, publisher: &mut Publisher) -
             Ok(Command::Attach(planned, accepted)) => {
                 attach_reader(publisher, planned, accepted, slot)
             }
+            // Not streaming now: the mode is kept for the next start.
+            Ok(Command::Mode(asked)) => store(slot, asked, switch),
             Err(TryRecvError::Empty) => return Drained::Idle,
             Err(TryRecvError::Disconnected) => return Drained::Gone,
         }
     }
+}
+
+/// A switch asked while the camera is not streaming: the mode is kept for the next start, and
+/// answered at once (`pending`). That start proves it, or goes back to the mode before.
+fn store(slot: &Slot, asked: Switch, switch: &mut Option<Switch>) {
+    let previous = switch.take().map_or(asked.previous, |old| old.previous);
+    slot.set_mode_asked(Some(asked.ask));
+    if let Some(reply) = &asked.reply {
+        let ask = asked.ask;
+        let _ = reply.send(Ok(format!(
+            "pending size={}x{} fps={} format={}",
+            ask.width,
+            ask.height,
+            ask.fps_milli
+                .map_or_else(|| "-".to_string(), crate::mode::fps_text),
+            ask.format
+                .map_or_else(|| "-".to_string(), |f| f.to_string())
+        )));
+    }
+    *switch = Some(Switch {
+        ask: asked.ask,
+        previous,
+        reply: None,
+        seeded: false,
+    });
+    slot.switching.store(false, Ordering::Release);
+}
+
+/// A switch whose mode did not start: the mode before it again, and the answer says why.
+fn revert(slot: &Slot, asked: Switch, why: &str) {
+    slot.set_mode_asked(asked.previous);
+    let back = asked
+        .previous
+        .map_or_else(|| config_mode(&slot.settings), |a| a.to_string());
+    let why = why.replace(['\n', '\r'], " ");
+    let text = format!("mode {} did not start: {why}; back on {back}", asked.ask);
+    eprintln!("styx-service: camera {}: {text}", slot.id);
+    slot.note_error(text.clone());
+    if let Some(reply) = asked.reply {
+        let _ = reply.send(Err(text));
+    }
+    slot.switching.store(false, Ordering::Release);
+}
+
+/// The config's mode, as a switch's refusal names it.
+fn config_mode(settings: &CameraConfig) -> String {
+    match (settings.width, settings.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => {
+            let mut text = format!("the config's mode {w}x{h}");
+            if let Some(fps) = settings.fps_milli {
+                text.push_str(&format!("@{}", crate::mode::fps_text(fps)));
+            }
+            text
+        }
+        _ => "the config's mode".to_string(),
+    }
+}
+
+/// A switch's new mode published its first frame: the answer, with the mode the camera chose.
+fn switched(slot: &Slot, asked: Switch, generation: Option<u64>) {
+    slot.switched();
+    let status = slot.snapshot();
+    let (index, fps, format) = match &status.mode {
+        Some(chosen) => (
+            chosen.mode.to_string(),
+            chosen.achieved_fps_milli,
+            chosen.format.to_string(),
+        ),
+        None => (
+            "-".to_string(),
+            status.achieved_milli.unwrap_or(0),
+            asked
+                .ask
+                .format
+                .map_or_else(|| "-".to_string(), |f| f.to_string()),
+        ),
+    };
+    let aaa = if slot.settings.aaa != Some(true) {
+        "off"
+    } else if asked.seeded {
+        "seeded"
+    } else {
+        "cold"
+    };
+    let generation = generation.map_or_else(|| "none".to_string(), |g| g.to_string());
+    let text = format!(
+        "switched mode={index} size={}x{} fps={} format={format} generation={generation} aaa={aaa}",
+        asked.ask.width,
+        asked.ask.height,
+        crate::mode::fps_text(fps)
+    );
+    eprintln!("styx-service: camera {}: switched to {text}", slot.id);
+    if let Some(reply) = asked.reply {
+        let _ = reply.send(Ok(text));
+    }
+    slot.switching.store(false, Ordering::Release);
+}
+
+/// The settings an attempt opens the camera with: the config's, with a run-time mode in place of
+/// its size, rate and format. A native camera's rule picks the depth for the mode asked, and a
+/// format left out of the switch is left to it; the other backends keep the config's format then.
+fn effective(slot: &Slot, native: bool) -> CameraConfig {
+    let mut settings = slot.settings.clone();
+    if let Some(ask) = slot.mode_asked() {
+        settings.width = Some(ask.width);
+        settings.height = Some(ask.height);
+        settings.fps_milli = ask.fps_milli;
+        let format = ask.format.map(|f| f.to_string());
+        if native {
+            settings.format = format;
+            settings.bit_depth = None;
+        } else if format.is_some() {
+            settings.format = format;
+        }
+    }
+    settings
+}
+
+/// The sensor's modes, read through its contract (empty when it does not answer).
+fn read_modes(client: &Client, camera: &Camera) -> Vec<ModeLine> {
+    let Ok(mut sensor) = client.open::<dyn CameraSensor>(&camera.sensor().name) else {
+        return Vec::new();
+    };
+    let Ok(info) = sensor.info() else {
+        return Vec::new();
+    };
+    (0..info.modes)
+        .map_while(|index| sensor.mode(index).ok().map(|m| ModeLine::of(index, &m)))
+        .collect()
 }
 
 /// What a worker opens: the camera a scan selected, or a recording (`replay`).
@@ -332,13 +505,18 @@ fn attempt(
     outlet: &mut dyn Outlet,
     source: &Source<'_>,
     publisher: &mut Publisher,
+    switch: &mut Option<Switch>,
 ) -> Ended {
     let opened = match source {
         Source::Camera(selection) => open(selection, slot, shared, |capture, reports| {
-            pump(capture, slot, commands, shared, outlet, reports, publisher)
+            pump(
+                capture, slot, commands, shared, outlet, reports, publisher, switch,
+            )
         }),
         Source::Replay(path) => open_replay(path, slot, |capture| {
-            pump(capture, slot, commands, shared, outlet, None, publisher)
+            pump(
+                capture, slot, commands, shared, outlet, None, publisher, switch,
+            )
         }),
     };
     match opened {
@@ -361,7 +539,7 @@ fn open<R>(
     run: impl FnOnce(&mut dyn Capture, Option<&Reports>) -> R,
 ) -> Result<R, String> {
     use styx_select::Backend;
-    let settings = &slot.settings;
+    let settings = &effective(slot, selection.owner == Backend::Native);
     match selection.owner {
         Backend::Native => {
             let socket = shared
@@ -386,6 +564,7 @@ fn open<R>(
                 .find(|c| c.name() == selection.key)
                 .ok_or_else(|| format!("native camera {} is not on the daemon", selection.key))?;
             slot.set_health(native_health(camera.health(), camera.reason()));
+            slot.set_modes(read_modes(&client, camera));
             // The rate is the request as given. A rate above the chosen mode's ceiling is answered
             // with the ceiling, and the status says so (the mode choice). With no `fps_milli` the
             // request asks for no rate (0): the chosen mode runs at its own, its shortest frame.
@@ -634,6 +813,7 @@ fn note_requested(slot: &Slot, updates: &[Update]) {
 ///
 /// With a processed stream asked for (`isp`), the camera's ISP thread runs beside this loop for the
 /// attempt and is offered each frame (see `isp`); it ends with the attempt.
+#[allow(clippy::too_many_arguments)]
 fn pump(
     capture: &mut dyn Capture,
     slot: &Slot,
@@ -642,11 +822,12 @@ fn pump(
     outlet: &mut dyn Outlet,
     reports: Option<&Reports>,
     publisher: &mut Publisher,
+    switch: &mut Option<Switch>,
 ) -> Ended {
     // The config was checked at start: a plan that does not parse here is no processed stream.
     let Ok(Some(plan)) = slot.settings.isp_plan() else {
         return pump_frames(
-            capture, slot, commands, shared, outlet, reports, publisher, None,
+            capture, slot, commands, shared, outlet, reports, publisher, None, switch,
         );
     };
     let (feed, frames) = crate::isp::handoff();
@@ -677,6 +858,7 @@ fn pump(
             reports,
             publisher,
             isp.is_ok().then_some(&feed),
+            switch,
         );
         // The feed goes first, so the ISP thread ends and gives its raw frames back before the
         // capture stops.
@@ -695,8 +877,15 @@ fn pump_frames(
     reports: Option<&Reports>,
     publisher: &mut Publisher,
     isp: Option<&crate::isp::Feed>,
+    switch: &mut Option<Switch>,
 ) -> Ended {
     slot.started();
+    // A switch's new mode has a bound for its first published frame: past it, the attempt ends
+    // and the worker goes back to the mode before.
+    let started_at = shared.clock.now();
+    let bound = switch
+        .as_ref()
+        .map(|asked| START_BOUND + crate::mode::period(&slot.modes(), &asked.ask));
     // The camera opened (again): its controls are read now, and the count moves.
     let mut controls_generation = capture.controls_generation();
     slot.set_controls_info(capture.controls_info());
@@ -823,6 +1012,9 @@ fn pump_frames(
                     }
                 }
                 slot.set_rate(capture.rate());
+                if let Some(asked) = switch.take() {
+                    switched(slot, asked, publisher.as_ref().map(|held| held.generation));
+                }
             }
             Ok(None) => {}
             Err(error) => {
@@ -831,6 +1023,15 @@ fn pump_frames(
                     delivered,
                 };
             }
+        }
+        if let Some(bound) = bound
+            && switch.is_some()
+            && shared.clock.now().saturating_sub(started_at) >= bound
+        {
+            break Ended::Fault {
+                text: format!("no frame within {} ms", bound.as_millis()),
+                delivered,
+            };
         }
         if aaa {
             post_aaa(capture, slot, last_id, &mut manual);
@@ -913,6 +1114,10 @@ fn pump_frames(
                 // Attached between frames: a table entry and a doorbell, nothing more.
                 Ok(Command::Attach(planned, accepted)) => {
                     attach_reader(publisher, planned, accepted, slot);
+                }
+                Ok(Command::Mode(asked)) => {
+                    stop = Some(Ended::Switch(asked));
+                    break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {

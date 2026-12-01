@@ -54,7 +54,7 @@ use styx_lemnos::{Client, DeviceEntry};
 use styx_pisp::back_end::image_layouts;
 use styx_pisp::{Ended, Geometry, InputForm, LiveIsp, Output, PispError};
 use styx_settings::IspSettings;
-use styx_socket::{Accepted, HandshakePlan, IspActive, IspState, Producer};
+use styx_socket::{Accepted, HandshakePlan, IspActive, IspState, Producer, StreamEnd};
 use styx_soft::{Options, SoftIspStage, StatsConfig};
 
 use crate::config::{IspMode, IspPlan};
@@ -281,7 +281,23 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     }
     ctx.slot.set_isp_route(None);
     if let Some(stage) = stage {
-        stage.close();
+        // What the 3A loop settled on, for a mode switch's next attempt (the worker drops it
+        // before any other attempt).
+        ctx.slot
+            .aaa
+            .keep_warm(stage.aaa.as_ref().and_then(crate::aaa::Aaa::warm));
+        // A switch in progress ends the processed sockets as reconfigured: their readers connect
+        // again for the new format.
+        let end = if ctx
+            .slot
+            .switching
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            StreamEnd::Reconfigured
+        } else {
+            StreamEnd::Closed
+        };
+        stage.close(end);
     }
     ctx.slot.isp_stopped();
 }
@@ -670,6 +686,7 @@ impl Stage {
                 found.describe(),
                 plan.stats.every,
                 stats_rows(plan.stats.rows, height),
+                ctx.slot.aaa.take_warm(),
             )
         });
         let mut stage = Self {
@@ -1089,7 +1106,10 @@ impl Stage {
         made
     }
 
-    fn close(mut self) {
+    fn close(mut self, end: StreamEnd) {
+        for out in &mut self.outs {
+            out.producer.end(end);
+        }
         self.outs.clear();
         if let Some(live) = self.live.take() {
             let _ = live.stop();

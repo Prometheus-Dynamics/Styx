@@ -89,5 +89,10 @@ name = "aaa"
 path = "tests/aaa.rs"
 
 [[test]]
+# Its own process: it sets styx-sim's process-wide receiver start refusals.
+name = "mode"
+path = "tests/mode.rs"
+
+[[test]]
 name = "all"
 path = "tests/all.rs"

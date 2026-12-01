@@ -51,6 +51,36 @@ A line protocol on `<socket_dir>/control.sock` (the full table is in
 | `getd` / `setd <id> <device-id> ...` | a device control in the device's own units |
 | `frame <id>` | the last frame's id, timestamp, exposure and gain |
 | `start <id>` / `stop <id>` | the manual on and off |
+| `modes <id>` | the sensor's modes: size, bit depth, format and the rate of each mode's shortest frame, the one in force marked `current` |
+| `mode <id> <W>x<H>[@fps] [format]` | switches the sensor mode at run time; answered once the new mode's first frame is published |
+
+### Run-time mode switches
+
+`mode` names a listed size exactly, and optionally a rate and a format. A rate is taken when the
+whole-line frame nearest to it fits the mode, so `@60` runs a mode whose shortest frame gives
+59.984.
+
+- **Refusals:** a size, format or rate no listed mode has, a recording served as a camera, and a
+  second switch while one is in progress (`is switching`, never queued). Nothing changes on a
+  refusal.
+- **The switch:** the camera's frame sockets end with `StreamEnd::Reconfigured`, raw and
+  processed. The camera opens again in the new mode on the same socket paths, and readers
+  connect again. No ring ever holds frames of two formats. A reader built before this end
+  reads it as `Unknown` and connects again as well.
+- **A mode that does not start** goes back to the mode before. This covers a refused start, and
+  no first frame within 2 s plus the mode's frame period. It answers
+  `err mode .. did not start: <why>; back on <mode>`. No failure is counted.
+- **A camera not streaming** keeps the mode for its next start (`pending`).
+- **3A** keeps the controls asked. The loop starts the new mode from what it had settled on,
+  converted to the new mode's limits (`aaa=seeded`).
+- **Kept until restart:** the mode asked holds through failures and returns. The config file is
+  never written.
+
+A consumer that records across a switch uses `styx_record::Segments`. It ends a file at its last
+whole frame and opens the next in the new format.
+
+The control socket serves up to 8 connections at once, so other requests are answered while a
+switch waits for its first frame.
 
 ### The frame sockets
 

@@ -69,6 +69,9 @@ impl core::fmt::Display for ReadError {
             Self::Ended(StreamEnd::DeviceFailed) => {
                 f.write_str("the stream ended because the device failed for good")
             }
+            Self::Ended(StreamEnd::Reconfigured) => f.write_str(
+                "the stream ended because the camera was reconfigured (a mode or output change): connect again for the new format",
+            ),
             Self::Ended(StreamEnd::Unknown(code)) => {
                 write!(f, "the stream ended, kind unknown (end code {code})")
             }

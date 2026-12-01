@@ -326,6 +326,8 @@ These names come from a survey of HeliOS's own code (backend, at its `dev`).
   - `styx_socket::Reader::next_frame` returns `Ok(Some(frame))`, `Ok(None)` (nothing new; wait
     with `wait(timeout)`), or `Err(ReadError)`.
   - `ReadError::Ended(StreamEnd::ConsumerFault)` means drop every held frame and reconnect.
+  - `ReadError::Ended(StreamEnd::Reconfigured)` means the camera switched mode or output: reconnect
+    for the new format.
   - `next_event` also gives the producer's state changes.
 - **Tests** that start a `CameraService` with a `VirtualSourceConfig`: start `styx_service::Service`
   on a `styx_sim::SimRig` (see above), or read a `styx_sim::SimCamera` in process.

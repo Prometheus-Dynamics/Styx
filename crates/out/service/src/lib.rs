@@ -74,6 +74,7 @@ pub mod config;
 pub mod control;
 mod isp;
 pub mod isp_switch;
+pub mod mode;
 pub mod outlet;
 #[cfg(feature = "replay")]
 mod replay;
@@ -89,6 +90,7 @@ pub use config::{
     CameraConfig, Config, ConfigError, Force, GroupSpec, IspMode, IspOutputSpec, IspPlan,
     StatsSampling,
 };
+pub use mode::{ModeAsk, ModeLine};
 pub use outlet::{Discard, Outlet, Outlets};
 pub use service::{Daemon, Deps, Error, Listers, Nothing, Service};
 pub use service::{camera_socket, isp_socket};

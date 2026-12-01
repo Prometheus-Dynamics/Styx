@@ -355,8 +355,53 @@ fn shots_through(reader: &mut Reader, id: u64, more: usize) -> Vec<Shot> {
 #[test]
 fn the_3a_loop_on_the_simulated_camera() {
     manual_values_win_from_their_frame_and_auto_gives_them_back();
+    a_mode_switch_starts_the_loop_from_what_it_settled_on_and_ends_the_processed_socket();
     pisp_back_end_counts_statistics_in_its_input_pass_and_allocates_nothing();
     a_full_tuning_stays_on_the_back_end_and_names_what_it_leaves_out();
+}
+
+/// A run-time mode switch (`mode`) with the loop running: the answer says the loop starts the new
+/// mode from what it had settled on (`aaa=seeded`), and the processed socket ends as reconfigured
+/// beside the raw one, so its readers connect again for the new size.
+fn a_mode_switch_starts_the_loop_from_what_it_settled_on_and_ends_the_processed_socket() {
+    let rig = Rig::start("isp = \"soft\"\n");
+    rig.wait_for("AE raising the exposure or gain", |l| {
+        field(l, "exposure_requested").and_then(|v| v.parse::<u64>().ok()) > Some(1000)
+            || field(l, "gain_requested").and_then(|v| v.parse::<u64>().ok()) > Some(1000)
+    });
+    let mut isp = rig.isp_reader();
+    take(&mut isp);
+    let answer = ask(&rig.control, &format!("mode {CAMERA} 640x40"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    assert!(
+        answer[0].starts_with("switched mode=1 size=640x40 "),
+        "{answer:?}"
+    );
+    assert_eq!(field(&answer[0], "aaa"), Some("seeded"), "{answer:?}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let end = loop {
+        match isp.next_frame() {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the processed socket did not end"
+                );
+                let _ = isp.wait(Some(Duration::from_millis(5)));
+            }
+            Err(end) => break end,
+        }
+    };
+    assert_eq!(
+        end,
+        styx_socket::ReadError::Ended(styx_socket::StreamEnd::Reconfigured)
+    );
+    drop(isp);
+    let mut isp = rig.isp_reader();
+    take(&mut isp);
+    rig.wait_for("the loop running in the new mode", |l| {
+        field(l, "isp_3a") == Some("ae,awb") && field(l, "mode") == Some("1")
+    });
 }
 
 /// `isp = "auto"` with a full module tuning stays on the back end: the setting the back end has

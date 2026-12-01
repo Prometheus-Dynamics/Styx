@@ -220,8 +220,9 @@ impl Source {
                 let _ = reader.wait(Some(wait));
                 None
             }
-            // The producer closed its ring: the end of its stream, which is normal, not a failure.
-            Err(ReadError::Ended(StreamEnd::Closed)) => {
+            // The producer closed its ring, or the camera goes on in another shape (a mode or output
+            // change): the end of this stream, which is normal, not a failure. It connects again.
+            Err(ReadError::Ended(StreamEnd::Closed | StreamEnd::Reconfigured)) => {
                 self.ended(now);
                 None
             }
