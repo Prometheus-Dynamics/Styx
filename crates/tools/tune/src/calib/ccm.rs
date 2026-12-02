@@ -12,6 +12,32 @@
 use crate::colour::{WB_GREYS, delta_e76, delta_e2000, linear_srgb_to_lab, macbeth_linear};
 use crate::linalg::{IDENTITY, Mat3, levenberg_marquardt, lstsq, mul_vec};
 
+/// Per-row L2 norm (RMS noise gain) above which a colour matrix triggers a warning.
+pub const WARN_NOISE_GAIN: f64 = 2.5;
+/// Per-row L1 norm (worst-case peak gain) above which a colour matrix triggers a warning.
+pub const WARN_L1_GAIN: f64 = 4.0;
+
+/// Per-row L2 norm of `m`: RMS noise amplification of each output channel (R, G, B) assuming
+/// independent equal-variance input noise (`[1.0, 1.0, 1.0]` for the identity matrix).
+pub fn row_noise_gain(m: &Mat3) -> [f64; 3] {
+    std::array::from_fn(|r| {
+        let i = r * 3;
+        (m[i] * m[i] + m[i + 1] * m[i + 1] + m[i + 2] * m[i + 2]).sqrt()
+    })
+}
+
+/// Largest per-row L1 norm `|r0| + |r1| + |r2|` of `m` (`1.0` for the identity matrix).
+pub fn max_l1_gain(m: &Mat3) -> f64 {
+    (0..3)
+        .map(|r| m[r * 3].abs() + m[r * 3 + 1].abs() + m[r * 3 + 2].abs())
+        .fold(0.0, f64::max)
+}
+
+/// Largest absolute entry of `m`.
+pub fn max_abs_coeff(m: &Mat3) -> f64 {
+    m.iter().map(|v| v.abs()).fold(0.0, f64::max)
+}
+
 /// A matrix fitted to one chart.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CcmFit {
@@ -33,6 +59,43 @@ pub struct CcmFit {
     pub used: usize,
     /// Mean ΔE with the identity matrix (the white balanced camera colours as they are).
     pub identity_de: f64,
+    /// Per-row L2 norm (RMS noise amplification on R, G, B).
+    pub noise_gain: [f64; 3],
+    /// Largest per-row L1 norm (peak noise/cross-talk amplification).
+    pub max_l1_gain: f64,
+}
+
+impl CcmFit {
+    /// Largest per-row RMS noise amplification across R, G, B.
+    pub fn max_noise_gain(&self) -> f64 {
+        self.noise_gain.iter().copied().fold(0.0, f64::max)
+    }
+
+    /// Warning text when this matrix amplifies noise heavily or hits the coefficient bound
+    /// (common with NoIR / IR-contaminated lenses), `None` for a well-conditioned matrix.
+    pub fn noise_warning(&self, max_coefficient: f64) -> Option<String> {
+        let max_abs = max_abs_coeff(&self.ccm);
+        let max_rms = self.max_noise_gain();
+        let clamped = max_abs >= max_coefficient - 0.05;
+        if !clamped && max_rms <= WARN_NOISE_GAIN && self.max_l1_gain <= WARN_L1_GAIN {
+            return None;
+        }
+        let reason = if clamped {
+            format!(
+                "hit coefficient bound {:.2} (max |c|={max_abs:.2}, RMS noise gain {max_rms:.2}x, max L1 {:.2}x)",
+                max_coefficient, self.max_l1_gain
+            )
+        } else {
+            format!(
+                "high noise amplification (max |c|={max_abs:.2}, RMS noise gain {max_rms:.2}x, max L1 {:.2}x)",
+                self.max_l1_gain
+            )
+        };
+        Some(format!(
+            "colour matrix at {:.0} K {reason} — check for IR contamination (NoIR lens) or tighten with --max-ccm / --ccm-reg",
+            self.ct
+        ))
+    }
 }
 
 /// White balance gains `(R, B)` that make the chart's middle greys neutral.
@@ -71,6 +134,19 @@ pub fn fit(
     usable: &[bool; 24],
     max_coefficient: f64,
 ) -> Option<CcmFit> {
+    fit_regularized(ct, rgb, usable, max_coefficient, 0.0)
+}
+
+/// Like [`fit`], with an optional Tikhonov ridge weight (`regularization > 0`) pulling the matrix
+/// toward the identity to limit noise amplification on low-separation or IR-contaminated sensors.
+pub fn fit_regularized(
+    ct: f64,
+    rgb: &[[f64; 3]; 24],
+    usable: &[bool; 24],
+    max_coefficient: f64,
+    regularization: f64,
+) -> Option<CcmFit> {
+    let reg = regularization.max(0.0);
     let (wr, wb) = grey_gains(rgb)?;
     let cam: Vec<[f64; 3]> = rgb.iter().map(|p| [p[0] * wr, p[1], p[2] * wb]).collect();
     let reference = macbeth_linear();
@@ -102,6 +178,15 @@ pub fn fit(
             m0[row * 3 + 2] = 1.0 - k[0] - k[1];
         }
     }
+    // If the unconstrained linear seed exceeds the coefficient bound (e.g. heavy IR crosstalk),
+    // pull it back along the line to IDENTITY so LM starts inside the feasible region.
+    let peak = max_abs_coeff(&m0);
+    if peak > max_coefficient && peak > 1.0 {
+        let alpha = ((max_coefficient - 1.0) / (peak - 1.0)).clamp(0.0, 1.0);
+        for k in 0..9 {
+            m0[k] = IDENTITY[k] + alpha * (m0[k] - IDENTITY[k]);
+        }
+    }
     let to_m = |p: &[f64]| -> Mat3 {
         [
             p[0],
@@ -119,7 +204,8 @@ pub fn fit(
     let residuals = |p: &[f64]| -> Vec<f64> {
         let m = to_m(p);
         let s = p[6].exp();
-        let mut out = Vec::with_capacity(used.len() * 3 + 9);
+        let extra = if reg > 0.0 { 18 } else { 9 };
+        let mut out = Vec::with_capacity(used.len() * 3 + extra);
         for &i in &used {
             let lab = linear_srgb_to_lab(mul_vec(&m, cam[i].map(|v| v * s)));
             out.extend((0..3).map(|k| lab[k] - ref_lab[i][k]));
@@ -127,8 +213,12 @@ pub fn fit(
         // The saturation constraint: coefficients beyond the bound cost heavily.
         out.extend(
             m.iter()
-                .map(|v| 50.0 * (v.abs() - max_coefficient).max(0.0)),
+                .map(|v| 500.0 * (v.abs() - max_coefficient).max(0.0)),
         );
+        // Optional ridge regularisation toward IDENTITY to cap noise amplification.
+        if reg > 0.0 {
+            out.extend((0..9).map(|k| reg * (m[k] - IDENTITY[k])));
+        }
         out
     };
     let x0 = [m0[0], m0[1], m0[3], m0[4], m0[6], m0[7], scale0.ln()];
@@ -153,9 +243,10 @@ pub fn fit(
         50,
     );
     let identity_de = de_stats(&IDENTITY, &cam, &mask, ident[0].exp()).1;
+    let rounded = ccm.map(|v| (v * 1e5).round() / 1e5);
     Some(CcmFit {
         ct,
-        ccm: ccm.map(|v| (v * 1e5).round() / 1e5),
+        ccm: rounded,
         wb: (wr, wb),
         mean_de,
         max_de,
@@ -163,6 +254,8 @@ pub fn fit(
         patch_de,
         used: used.len(),
         identity_de,
+        noise_gain: row_noise_gain(&rounded),
+        max_l1_gain: max_l1_gain(&rounded),
     })
 }
 
@@ -215,5 +308,78 @@ mod tests {
             f.identity_de
         );
         assert!((f.wb.0 * 0.6 - 1.0).abs() < 0.02, "{:?}", f.wb);
+        assert!(f.noise_warning(4.0).is_none(), "{:?}", f.noise_gain);
+    }
+
+    #[test]
+    fn noise_metrics_and_warnings_flag_high_amplification_matrices() {
+        assert_eq!(row_noise_gain(&IDENTITY), [1.0, 1.0, 1.0]);
+        assert_eq!(max_l1_gain(&IDENTITY), 1.0);
+        // NoIR-like matrix with heavy IR cross-talk compensation.
+        let noir: Mat3 = [3.05, -2.46, 0.41, -0.50, 2.20, -0.70, 0.20, -3.20, 4.00];
+        let rms = row_noise_gain(&noir);
+        assert!(
+            (rms[0] - (3.05f64.powi(2) + 2.46f64.powi(2) + 0.41f64.powi(2)).sqrt()).abs() < 1e-9
+        );
+        assert!(rms[2] > 5.0, "{rms:?}");
+        assert!((max_l1_gain(&noir) - 7.40).abs() < 1e-9);
+        let fit = CcmFit {
+            ct: 5000.0,
+            ccm: noir,
+            wb: (1.0, 1.0),
+            mean_de: 2.0,
+            max_de: 5.0,
+            mean_de2000: 1.5,
+            patch_de: [0.0; 24],
+            used: 24,
+            identity_de: 15.0,
+            noise_gain: rms,
+            max_l1_gain: max_l1_gain(&noir),
+        };
+        let warn = fit.noise_warning(4.0).expect("must warn on NoIR-like CCM");
+        assert!(
+            warn.contains("IR contamination") && warn.contains("--max-ccm"),
+            "{warn}"
+        );
+    }
+
+    #[test]
+    fn ir_contaminated_chart_warns_and_regularization_reduces_noise_gain() {
+        // Simulate heavy IR washout (NoIR lens): 80% achromatic IR leak mixed equally into R, G, B.
+        let rgb: [[f64; 3]; 24] = std::array::from_fn(|i| {
+            let r = macbeth_linear()[i];
+            let lum = 0.33 * (r[0] + r[1] + r[2]);
+            [
+                0.20 * r[0] + 0.80 * lum,
+                0.20 * r[1] + 0.80 * lum,
+                0.20 * r[2] + 0.80 * lum,
+            ]
+        });
+        let usable = [true; 24];
+        let free = fit_regularized(5000.0, &rgb, &usable, 4.0, 0.0).unwrap();
+        assert!(
+            free.noise_warning(4.0).is_some(),
+            "heavy IR washout should trigger noise warning: gain={:?} l1={}",
+            free.noise_gain,
+            free.max_l1_gain
+        );
+        let capped = fit_regularized(5000.0, &rgb, &usable, 2.0, 0.0).unwrap();
+        assert!(
+            max_abs_coeff(&capped.ccm) <= 2.05,
+            "max_coefficient=2.0 should cap entries: {:?}",
+            capped.ccm
+        );
+        assert!(capped.max_noise_gain() < free.max_noise_gain());
+        let reg = fit_regularized(5000.0, &rgb, &usable, 4.0, 10.0).unwrap();
+        assert!(
+            reg.max_noise_gain() < free.max_noise_gain(),
+            "regularisation must reduce RMS noise gain: {} vs {}",
+            reg.max_noise_gain(),
+            free.max_noise_gain()
+        );
+        for row in 0..3 {
+            let sum = reg.ccm[row * 3] + reg.ccm[row * 3 + 1] + reg.ccm[row * 3 + 2];
+            assert!((sum - 1.0).abs() < 1e-4, "row {row} sum {sum}");
+        }
     }
 }

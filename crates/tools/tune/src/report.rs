@@ -115,6 +115,11 @@ pub fn text(c: &Calibration) -> String {
                 m[r * 3 + 2]
             );
         }
+        let _ = writeln!(
+            o,
+            "  noise gain: RMS [{:.2}x, {:.2}x, {:.2}x], max L1 {:.2}x",
+            f.noise_gain[0], f.noise_gain[1], f.noise_gain[2], f.max_l1_gain
+        );
         let worst = (0..24)
             .max_by(|&a, &b| f.patch_de[a].total_cmp(&f.patch_de[b]))
             .unwrap_or(0);

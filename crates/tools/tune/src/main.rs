@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! styx-tune calibrate <session.toml> [--name NAME] [--out DIR] [--base FILE]
-//!                     [--grid WxH] [--description TEXT]
+//!                     [--grid WxH] [--max-ccm N] [--ccm-reg LAMBDA] [--description TEXT]
 //! styx-tune synth <DIR>
 //! ```
 //!
@@ -20,7 +20,7 @@ use styx_tune::synth::{SensorModel, session};
 use styx_tune::{Tuning, output, report};
 
 const USAGE: &str = "usage:
-  styx-tune calibrate <session.toml> [--name NAME] [--out DIR] [--base FILE] [--grid WxH] [--description TEXT]
+  styx-tune calibrate <session.toml> [--name NAME] [--out DIR] [--base FILE] [--grid WxH] [--max-ccm N] [--ccm-reg LAMBDA] [--description TEXT]
   styx-tune synth <DIR>";
 
 fn main() -> ExitCode {
@@ -74,6 +74,24 @@ fn calibrate(args: &[String]) -> Result<(), String> {
                     .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
                     .ok_or("--grid takes WxH, e.g. 16x12")?;
                 opts.grid = (w, h);
+            }
+            "--max-ccm" => {
+                let v = value("--max-ccm")?;
+                let bound: f64 = v
+                    .parse()
+                    .ok()
+                    .filter(|n: &f64| n.is_finite() && *n >= 1.0)
+                    .ok_or("--max-ccm takes a finite number >= 1.0, e.g. 2.0")?;
+                opts.max_ccm_coefficient = bound;
+            }
+            "--ccm-reg" => {
+                let v = value("--ccm-reg")?;
+                let reg: f64 = v
+                    .parse()
+                    .ok()
+                    .filter(|n: &f64| n.is_finite() && *n >= 0.0)
+                    .ok_or("--ccm-reg takes a finite number >= 0.0, e.g. 5.0")?;
+                opts.ccm_regularization = reg;
             }
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             other => {

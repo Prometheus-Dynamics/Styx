@@ -35,6 +35,9 @@ pub struct Options {
     pub luminance_strength: f64,
     /// Largest magnitude of a colour matrix coefficient.
     pub max_ccm_coefficient: f64,
+    /// Tikhonov ridge weight pulling fitted colour matrices toward the identity (0 = off;
+    /// try 2..10 for NoIR / IR-contaminated lenses to curb noise amplification).
+    pub ccm_regularization: f64,
     /// Black level when there are no dark shots and the files state none, normalised.
     pub black_level: f64,
     /// Description written into the tuning.
@@ -47,6 +50,7 @@ impl Default for Options {
             grid: (32, 32),
             luminance_strength: 0.8,
             max_ccm_coefficient: 4.0,
+            ccm_regularization: 0.0,
             black_level: 4096.0 / 65536.0,
             description: None,
         }
@@ -261,8 +265,19 @@ pub fn calibrate(shots: &[Shot], base: &Tuning, opts: &Options) -> Result<Calibr
                         lux = Some(lux_reference(p, (wr, wb), l));
                     }
                 }
-                match ccm::fit(ct, &rgb, &usable, opts.max_ccm_coefficient) {
-                    Some(f) => ccms.push(f),
+                match ccm::fit_regularized(
+                    ct,
+                    &rgb,
+                    &usable,
+                    opts.max_ccm_coefficient,
+                    opts.ccm_regularization,
+                ) {
+                    Some(f) => {
+                        if let Some(warn) = f.noise_warning(opts.max_ccm_coefficient) {
+                            notes.push(format!("{}: {warn}", s.name));
+                        }
+                        ccms.push(f);
+                    }
                     None => notes.push(format!(
                         "{}: too few usable patches for a colour matrix",
                         s.name
