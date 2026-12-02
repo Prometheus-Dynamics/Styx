@@ -247,7 +247,11 @@ fn a_switch_ends_the_socket_as_reconfigured_and_readers_connect_again_to_the_new
         ReadError::Ended(StreamEnd::Reconfigured)
     );
     drop(reader);
-    let mut reader = fixture.reader();
+    // Single immediate reconnect after `Reconfigured` (no retry loop): must not close before offer.
+    let stream = UnixStream::connect(camera_socket(fixture.dir.path(), CAM))
+        .expect("raw socket exists after Reconfigured");
+    let mut reader = Reader::connect(stream)
+        .expect("first raw reconnect after mode switch must receive the new offer");
     assert_eq!(next_width(&mut reader), 640);
 
     let status = fixture.status().expect("listed");

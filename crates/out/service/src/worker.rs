@@ -917,6 +917,11 @@ fn pump_frames(
     let mut unpublishable = false;
     let mut window = KeepWindow::default();
     // The 3A loop runs on the ISP thread; its sensor requests are posted here, between frames.
+    // Handshakes that arrived on the raw socket during a mode switch before the new mode's first
+    // frame created its producer: answered as soon as the producer is made, or closed with `None`
+    // if the attempt ends or is unpublishable. Never pushed to in steady state.
+    const MAX_PENDING_HANDSHAKES: usize = 32;
+    let mut pending_handshakes: Vec<Sender<Option<(u64, HandshakePlan)>>> = Vec::new();
     let aaa = isp.is_some() && slot.settings.aaa == Some(true);
     let ended = loop {
         if shared.shutdown.load(Ordering::Acquire) {
@@ -994,10 +999,16 @@ fn pump_frames(
                                 generation,
                             });
                             slot.set_publish(Publish::Publishing);
+                            for reply in pending_handshakes.drain(..) {
+                                answer_handshake(publisher, reply);
+                            }
                         }
                         Err(error) => {
                             unpublishable = true;
                             slot.set_publish(Publish::NotPublishable(error.to_string()));
+                            for reply in pending_handshakes.drain(..) {
+                                let _ = reply.send(None);
+                            }
                         }
                     }
                 }
@@ -1127,7 +1138,20 @@ fn pump_frames(
                     let _ = reply.send(result);
                 }
                 // The plan is made here, on the producer's thread; it is run elsewhere.
-                Ok(Command::Handshake(reply)) => answer_handshake(publisher, reply),
+                // During a mode switch before the first frame creates the new producer, hold the
+                // handshake briefly so a reader reconnecting on `Reconfigured` is not closed
+                // before its offer.
+                Ok(Command::Handshake(reply)) => {
+                    if publisher.is_none()
+                        && !unpublishable
+                        && switch.is_some()
+                        && pending_handshakes.len() < MAX_PENDING_HANDSHAKES
+                    {
+                        pending_handshakes.push(reply);
+                    } else {
+                        answer_handshake(publisher, reply);
+                    }
+                }
                 // Attached between frames: a table entry and a doorbell, nothing more.
                 Ok(Command::Attach(planned, accepted)) => {
                     attach_reader(publisher, planned, accepted, slot);
@@ -1147,6 +1171,9 @@ fn pump_frames(
             break ended;
         }
     };
+    for reply in pending_handshakes.drain(..) {
+        let _ = reply.send(None);
+    }
     // A stopped camera's producer goes first: its readers see their connection end, and the
     // buffers it held go back before the capture is stopped. A failed one is kept by the caller,
     // stalled, through the backoff.
