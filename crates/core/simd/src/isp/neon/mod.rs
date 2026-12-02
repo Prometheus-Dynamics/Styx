@@ -25,6 +25,34 @@ pub(super) fn unpack_raw10_row(
     done(unsafe { bayer::unpack(src, dst, width, false) })
 }
 
+pub(super) fn unpack_raw10_hi_le_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized `src`/`dst` for `width`.
+    done(unsafe { bayer::unpack_raw10_hi_le(src, dst, width) })
+}
+
+pub(super) fn widen_u8_hi_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized `src`/`dst` for `width`.
+    done(unsafe { bayer::widen_u8_hi(src, dst, width) })
+}
+
+pub(super) fn shl_u16_le_row(
+    src: &[u16],
+    dst: &mut [u8],
+    shift: u32,
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized `src`/`dst` for `width`.
+    done(unsafe { bayer::shl_u16_le(src, dst, shift, width) })
+}
+
 pub(super) fn unpack_raw12_row(
     src: &[u8],
     dst: &mut [u16],

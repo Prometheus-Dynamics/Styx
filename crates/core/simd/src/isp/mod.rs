@@ -357,6 +357,37 @@ pub fn unpack_raw10_row(src: &[u8], dst: &mut [u16], width: usize) -> SimdBacken
     })
 }
 
+/// See [`scalar::unpack_raw10_hi_le_row`]. `src` holds at least [`raw10_bytes`]`(width)` bytes
+/// and `dst` holds at least `width * 2` bytes.
+pub fn unpack_raw10_hi_le_row(src: &[u8], dst: &mut [u8], width: usize) -> SimdBackend {
+    let (src, dst) = (&src[..raw10_bytes(width)], &mut dst[..width * 2]);
+    let outcome = leaf!(unpack_raw10_hi_le_row(src, dst, width));
+    finish(outcome, width, |d, n| {
+        debug_assert_eq!(d % 4, 0);
+        scalar::unpack_raw10_hi_le_row(&src[d / 4 * 5..], &mut dst[d * 2..], n)
+    })
+}
+
+/// See [`scalar::widen_u8_hi_row`]. `src` holds at least `width` bytes and `dst` at least
+/// `width * 2` bytes.
+pub fn widen_u8_hi_row(src: &[u8], dst: &mut [u8], width: usize) -> SimdBackend {
+    let (src, dst) = (&src[..width], &mut dst[..width * 2]);
+    let outcome = leaf!(widen_u8_hi_row(src, dst, width));
+    finish(outcome, width, |d, n| {
+        scalar::widen_u8_hi_row(&src[d..], &mut dst[d * 2..], n)
+    })
+}
+
+/// See [`scalar::shl_u16_le_row`]. `src` holds at least `width` samples and `dst` at least
+/// `width * 2` bytes.
+pub fn shl_u16_le_row(src: &[u16], dst: &mut [u8], shift: u32, width: usize) -> SimdBackend {
+    let (src, dst) = (&src[..width], &mut dst[..width * 2]);
+    let outcome = leaf!(shl_u16_le_row(src, dst, shift, width));
+    finish(outcome, width, |d, n| {
+        scalar::shl_u16_le_row(&src[d..], &mut dst[d * 2..], shift, n)
+    })
+}
+
 /// See [`scalar::unpack_raw12_row`]. `src` holds at least [`raw12_bytes`]`(width)` bytes.
 pub fn unpack_raw12_row(src: &[u8], dst: &mut [u16], width: usize) -> SimdBackend {
     let (src, dst) = (&src[..raw12_bytes(width)], &mut dst[..width]);

@@ -19,6 +19,48 @@ pub fn unpack_raw10_row(src: &[u8], dst: &mut [u16], width: usize) {
     }
 }
 
+/// CSI-2 packed RAW10 unpacked directly to top-aligned little-endian 16-bit bytes
+/// (`(sample << 6).to_le_bytes()`), as the PiSP back end reads 16-bit Bayer input.
+pub fn unpack_raw10_hi_le_row(src: &[u8], dst: &mut [u8], width: usize) {
+    for (x, pair) in dst[..width * 2]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let group = x / 4 * 5;
+        let lane = x % 4;
+        let high = src[group + lane];
+        let low = ((src[group + 4] >> (2 * lane)) & 3) << 6;
+        *pair = [low, high];
+    }
+}
+
+/// 8-bit samples widened into top-aligned little-endian 16-bit bytes (`[0, v]`, i.e.
+/// `(u16::from(v) << 8).to_le_bytes()`).
+pub fn widen_u8_hi_row(src: &[u8], dst: &mut [u8], width: usize) {
+    for (pair, &v) in dst[..width * 2]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(&src[..width])
+    {
+        *pair = [0, v];
+    }
+}
+
+/// 16-bit samples shifted left by `shift` bits and stored as little-endian bytes.
+pub fn shl_u16_le_row(src: &[u16], dst: &mut [u8], shift: u32, width: usize) {
+    for (pair, &v) in dst[..width * 2]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(&src[..width])
+    {
+        *pair = v.wrapping_shl(shift).to_le_bytes();
+    }
+}
+
 /// CSI-2 packed RAW12: two pixels in three bytes, the first two holding bits 11..4 and the
 /// third their bits 3..0 (pixel 0 in the low nibble).
 pub fn unpack_raw12_row(src: &[u8], dst: &mut [u16], width: usize) {

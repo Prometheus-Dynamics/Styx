@@ -38,10 +38,14 @@ unsafe fn green_mask(kind: RowKind) -> uint16x8_t {
 const RAW10_HIGH: [u8; 16] = [
     0, 0xFF, 1, 0xFF, 2, 0xFF, 3, 0xFF, 5, 0xFF, 6, 0xFF, 7, 0xFF, 8, 0xFF,
 ];
+const RAW10_HIGH_HI: [u8; 16] = [
+    0xFF, 0, 0xFF, 1, 0xFF, 2, 0xFF, 3, 0xFF, 5, 0xFF, 6, 0xFF, 7, 0xFF, 8,
+];
 const RAW10_LOW: [u8; 16] = [
     4, 0xFF, 4, 0xFF, 4, 0xFF, 4, 0xFF, 9, 0xFF, 9, 0xFF, 9, 0xFF, 9, 0xFF,
 ];
 const RAW10_SHIFT: [i16; 8] = [0, -2, -4, -6, 0, -2, -4, -6];
+const RAW10_HI_SHIFT: [i16; 8] = [6, 4, 2, 0, 6, 4, 2, 0];
 const RAW12_HIGH: [u8; 16] = [
     0, 0xFF, 1, 0xFF, 3, 0xFF, 4, 0xFF, 6, 0xFF, 7, 0xFF, 9, 0xFF, 10, 0xFF,
 ];
@@ -78,6 +82,72 @@ pub(in crate::isp) unsafe fn unpack(
             st(dst, x, vorrq_u16(high, vandq_u16(low, mask)));
             x += 8;
             off += step;
+        }
+    }
+    x
+}
+
+/// # Safety
+/// NEON must be available (always on AArch64); `dst` holds `width * 2` bytes.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn unpack_raw10_hi_le(src: &[u8], dst: &mut [u8], width: usize) -> usize {
+    let (mut x, mut off) = (0, 0);
+    // SAFETY: 16 bytes read at `off` and 16 bytes (8 pixels) written at `2 * x`, both checked.
+    unsafe {
+        let hi_t = vld1q_u8(RAW10_HIGH_HI.as_ptr());
+        let lo_t = vld1q_u8(RAW10_LOW.as_ptr());
+        let sh = vld1q_s16(RAW10_HI_SHIFT.as_ptr());
+        let mask = vdupq_n_u16(0x00C0);
+        while x + 8 <= width && off + 16 <= src.len() {
+            let v = vld1q_u8(src.as_ptr().add(off));
+            let high = vreinterpretq_u16_u8(vqtbl1q_u8(v, hi_t));
+            let low = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, lo_t)), sh);
+            let out = vreinterpretq_u8_u16(vorrq_u16(high, vandq_u16(low, mask)));
+            vst1q_u8(dst.as_mut_ptr().add(x * 2), out);
+            x += 8;
+            off += 10;
+        }
+    }
+    x
+}
+
+/// # Safety
+/// NEON must be available (always on AArch64); `src` holds `width` bytes, `dst` `width * 2` bytes.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn widen_u8_hi(src: &[u8], dst: &mut [u8], width: usize) -> usize {
+    let mut x = 0;
+    // SAFETY: 16 bytes read at `x` and 32 bytes written at `2 * x`, `x + 16 <= width`.
+    unsafe {
+        let zero = vdupq_n_u8(0);
+        while x + 16 <= width {
+            let v = vld1q_u8(src.as_ptr().add(x));
+            let lo = vzip1q_u8(zero, v);
+            let hi = vzip2q_u8(zero, v);
+            vst1q_u8(dst.as_mut_ptr().add(x * 2), lo);
+            vst1q_u8(dst.as_mut_ptr().add(x * 2 + 16), hi);
+            x += 16;
+        }
+    }
+    x
+}
+
+/// # Safety
+/// NEON must be available (always on AArch64); `src` holds `width` samples, `dst` `width * 2` bytes.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn shl_u16_le(
+    src: &[u16],
+    dst: &mut [u8],
+    shift: u32,
+    width: usize,
+) -> usize {
+    let mut x = 0;
+    // SAFETY: 8 u16 samples read at `x` and 16 bytes written at `2 * x`, `x + 8 <= width`.
+    unsafe {
+        let sh = vdupq_n_s16((shift & 15) as i16);
+        while x + 8 <= width {
+            let v = vshlq_u16(ld(src, x), sh);
+            vst1q_u8(dst.as_mut_ptr().add(x * 2), vreinterpretq_u8_u16(v));
+            x += 8;
         }
     }
     x

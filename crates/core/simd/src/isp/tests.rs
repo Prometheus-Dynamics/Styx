@@ -954,3 +954,114 @@ fn luma_bins_match() {
         });
     }
 }
+
+#[test]
+fn unpack_raw10_hi_le_matches() {
+    for width in widths() {
+        let src: Vec<u8> = words(raw10_bytes(width), width as u64 + 77, 255)
+            .into_iter()
+            .map(|v| v as u8)
+            .collect();
+        let mut want = vec![0xA5u8; width * 2 + 16];
+        scalar::unpack_raw10_hi_le_row(&src, &mut want[..width * 2], width);
+        // Cross-check against unpack_raw10_row << 6.
+        let mut raw = vec![0u16; width];
+        scalar::unpack_raw10_row(&src, &mut raw, width);
+        for (i, &s) in raw.iter().enumerate() {
+            assert_eq!(
+                &want[i * 2..i * 2 + 2],
+                &(s << 6).to_le_bytes(),
+                "width {width} px {i}"
+            );
+        }
+        for runner in runners() {
+            let mut got = vec![0xA5u8; width * 2 + 16];
+            let done = match runner {
+                Runner::Oracle => unreachable!(),
+                Runner::Dispatch => {
+                    unpack_raw10_hi_le_row(&src, &mut got[..width * 2], width);
+                    width
+                }
+                _ => leaf_call!(
+                    runner,
+                    unpack_raw10_hi_le_row(&src, &mut got[..width * 2], width)
+                ),
+            };
+            assert_eq!(
+                &got[..done * 2],
+                &want[..done * 2],
+                "{runner:?} width {width}"
+            );
+            assert!(
+                got[done * 2..].iter().all(|&b| b == 0xA5),
+                "{runner:?} width {width} overwrote guard"
+            );
+        }
+    }
+}
+
+#[test]
+fn widen_u8_hi_matches() {
+    for width in widths() {
+        let src: Vec<u8> = words(width, width as u64 + 91, 255)
+            .into_iter()
+            .map(|v| v as u8)
+            .collect();
+        let mut want = vec![0xA5u8; width * 2 + 16];
+        scalar::widen_u8_hi_row(&src, &mut want[..width * 2], width);
+        for runner in runners() {
+            let mut got = vec![0xA5u8; width * 2 + 16];
+            let done = match runner {
+                Runner::Oracle => unreachable!(),
+                Runner::Dispatch => {
+                    widen_u8_hi_row(&src, &mut got[..width * 2], width);
+                    width
+                }
+                _ => leaf_call!(runner, widen_u8_hi_row(&src, &mut got[..width * 2], width)),
+            };
+            assert_eq!(
+                &got[..done * 2],
+                &want[..done * 2],
+                "{runner:?} width {width}"
+            );
+            assert!(
+                got[done * 2..].iter().all(|&b| b == 0xA5),
+                "{runner:?} width {width} overwrote guard"
+            );
+        }
+    }
+}
+
+#[test]
+fn shl_u16_le_matches() {
+    for shift in [0u32, 4, 6, 8] {
+        for width in widths() {
+            let src = words(width, width as u64 * 11 + u64::from(shift), 1023);
+            let mut want = vec![0xA5u8; width * 2 + 16];
+            scalar::shl_u16_le_row(&src, &mut want[..width * 2], shift, width);
+            for runner in runners() {
+                let mut got = vec![0xA5u8; width * 2 + 16];
+                let done = match runner {
+                    Runner::Oracle => unreachable!(),
+                    Runner::Dispatch => {
+                        shl_u16_le_row(&src, &mut got[..width * 2], shift, width);
+                        width
+                    }
+                    _ => leaf_call!(
+                        runner,
+                        shl_u16_le_row(&src, &mut got[..width * 2], shift, width)
+                    ),
+                };
+                assert_eq!(
+                    &got[..done * 2],
+                    &want[..done * 2],
+                    "{runner:?} shift {shift} width {width}"
+                );
+                assert!(
+                    got[done * 2..].iter().all(|&b| b == 0xA5),
+                    "{runner:?} shift {shift} width {width} overwrote guard"
+                );
+            }
+        }
+    }
+}

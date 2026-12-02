@@ -331,6 +331,9 @@ pub(in crate::isp) unsafe fn interleave_rgb_ssse3(
 const RAW10_HIGH: [u8; 16] = [
     0, 0x80, 1, 0x80, 2, 0x80, 3, 0x80, 5, 0x80, 6, 0x80, 7, 0x80, 8, 0x80,
 ];
+const RAW10_HIGH_HI: [u8; 16] = [
+    0x80, 0, 0x80, 1, 0x80, 2, 0x80, 3, 0x80, 5, 0x80, 6, 0x80, 7, 0x80, 8,
+];
 const RAW10_LOW: [u8; 16] = [
     4, 0x80, 4, 0x80, 4, 0x80, 4, 0x80, 9, 0x80, 9, 0x80, 9, 0x80, 9, 0x80,
 ];
@@ -409,4 +412,151 @@ pub(in crate::isp) unsafe fn unpack_avx2(
         }
     }
     x
+}
+
+/// Eight RAW10 pixels unpacked directly into top-aligned 16-bit LE (`sample << 6`), per 128-bit
+/// half: high bytes land straight in bits 15..8 and low 2 bits land straight in bits 7..6.
+#[inline(always)]
+unsafe fn unpack8_raw10_hi<V: Vx>(v: V) -> V {
+    // SAFETY: a register-only vector operation; feature checked by caller.
+    unsafe {
+        let high = V::shuffle_bytes(v, &RAW10_HIGH_HI);
+        let low = V::mullo16(
+            V::shuffle_bytes(v, &RAW10_LOW),
+            V::splat64(64 | 16 << 16 | 4 << 32 | 1 << 48),
+        );
+        V::or(high, V::and(low, V::splat16(0x00C0)))
+    }
+}
+
+/// # Safety
+/// SSSE3 must be available; `src` holds the packed row, `dst` `width * 2` bytes.
+#[target_feature(enable = "ssse3")]
+pub(in crate::isp) unsafe fn unpack_raw10_hi_le_ssse3(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> usize {
+    let (mut x, mut off) = (0, 0);
+    // SAFETY: 16 bytes read at `off` and 16 bytes written at `2 * x`, both checked.
+    unsafe {
+        while x + 8 <= width && off + 16 <= src.len() {
+            let v = unpack8_raw10_hi::<__m128i>(_mm_loadu_si128(src.as_ptr().add(off).cast()));
+            _mm_storeu_si128(dst.as_mut_ptr().add(x * 2).cast(), v);
+            x += 8;
+            off += 10;
+        }
+    }
+    x
+}
+
+/// # Safety
+/// AVX2 must be available; as [`unpack_raw10_hi_le_ssse3`].
+#[target_feature(enable = "avx2")]
+pub(in crate::isp) unsafe fn unpack_raw10_hi_le_avx2(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> usize {
+    let (mut x, mut off) = (0, 0);
+    // SAFETY: 16 bytes read at `off` and `off + 10`, 32 bytes written at `2 * x`, all checked.
+    unsafe {
+        while x + 16 <= width && off + 26 <= src.len() {
+            let p = src.as_ptr().add(off);
+            let v = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
+                _mm_loadu_si128(p.add(10).cast()),
+            );
+            _mm256_storeu_si256(
+                dst.as_mut_ptr().add(x * 2).cast(),
+                unpack8_raw10_hi::<__m256i>(v),
+            );
+            x += 16;
+            off += 20;
+        }
+    }
+    x
+}
+
+/// # Safety
+/// SSE2 must be available; `src` holds `width` bytes, `dst` `width * 2` bytes.
+#[target_feature(enable = "sse2")]
+pub(in crate::isp) unsafe fn widen_u8_hi_sse2(src: &[u8], dst: &mut [u8], width: usize) -> usize {
+    let mut x = 0;
+    // SAFETY: 16 bytes read at `x` and 32 bytes written at `2 * x`, `x + 16 <= width`.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        while x + 16 <= width {
+            let v = _mm_loadu_si128(src.as_ptr().add(x).cast());
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(x * 2).cast(),
+                _mm_unpacklo_epi8(zero, v),
+            );
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(x * 2 + 16).cast(),
+                _mm_unpackhi_epi8(zero, v),
+            );
+            x += 16;
+        }
+    }
+    x
+}
+
+/// # Safety
+/// AVX2 must be available; `src` holds `width` bytes, `dst` `width * 2` bytes.
+#[target_feature(enable = "avx2")]
+pub(in crate::isp) unsafe fn widen_u8_hi_avx2(src: &[u8], dst: &mut [u8], width: usize) -> usize {
+    let mut x = 0;
+    // SAFETY: 16 bytes read at `x` and 32 bytes written at `2 * x`, `x + 16 <= width`.
+    unsafe {
+        while x + 16 <= width {
+            let v = _mm_loadu_si128(src.as_ptr().add(x).cast());
+            let wide = _mm256_slli_epi16::<8>(_mm256_cvtepu8_epi16(v));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(x * 2).cast(), wide);
+            x += 16;
+        }
+    }
+    x
+}
+
+#[inline(always)]
+unsafe fn shl_u16_le<V: Vx>(src: &[u16], dst: &mut [u8], shift: u32, width: usize) -> usize {
+    let n = V::BYTES / 2;
+    let mut x = 0;
+    // SAFETY: `n` samples read at `x` and `2 * n` bytes written at `2 * x`, `x + n <= width`.
+    unsafe {
+        let count = _mm_cvtsi32_si128((shift & 15) as i32);
+        while x + n <= width {
+            let v = V::sll16(V::load(src.as_ptr().add(x).cast()), count);
+            V::store(dst.as_mut_ptr().add(x * 2), v);
+            x += n;
+        }
+    }
+    x
+}
+
+/// # Safety
+/// SSE2 must be available; `src` holds `width` samples, `dst` `width * 2` bytes.
+#[target_feature(enable = "sse2")]
+pub(in crate::isp) unsafe fn shl_u16_le_sse2(
+    src: &[u16],
+    dst: &mut [u8],
+    shift: u32,
+    width: usize,
+) -> usize {
+    // SAFETY: forwarded from the caller.
+    unsafe { shl_u16_le::<__m128i>(src, dst, shift, width) }
+}
+
+/// # Safety
+/// AVX2 must be available; `src` holds `width` samples, `dst` `width * 2` bytes.
+#[target_feature(enable = "avx2")]
+pub(in crate::isp) unsafe fn shl_u16_le_avx2(
+    src: &[u16],
+    dst: &mut [u8],
+    shift: u32,
+    width: usize,
+) -> usize {
+    // SAFETY: forwarded from the caller.
+    unsafe { shl_u16_le::<__m256i>(src, dst, shift, width) }
 }

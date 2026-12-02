@@ -63,6 +63,31 @@ pub(super) fn unpack_raw10_row(
     blocks(width, 8, |n| unsafe { bayer::unpack(src, dst, n, false) })
 }
 
+pub(super) fn unpack_raw10_hi_le_row(
+    _src: &[u8],
+    _dst: &mut [u8],
+    _width: usize,
+) -> Option<(SimdBackend, usize)> {
+    None
+}
+
+pub(super) fn widen_u8_hi_row(
+    _src: &[u8],
+    _dst: &mut [u8],
+    _width: usize,
+) -> Option<(SimdBackend, usize)> {
+    None
+}
+
+pub(super) fn shl_u16_le_row(
+    _src: &[u16],
+    _dst: &mut [u8],
+    _shift: u32,
+    _width: usize,
+) -> Option<(SimdBackend, usize)> {
+    None
+}
+
 pub(super) fn unpack_raw12_row(
     src: &[u8],
     dst: &mut [u16],

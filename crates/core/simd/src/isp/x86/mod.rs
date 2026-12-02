@@ -68,6 +68,58 @@ pub(super) fn unpack_raw10_row(
     unpack(f, src, dst, width, false)
 }
 
+pub(super) fn unpack_raw10_hi_le_row(
+    f: X86FeatureSet,
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    if f.avx2 && width >= 16 {
+        // SAFETY: AVX2 detected; the leaf bounds-checks its loads against `src`.
+        return done(SimdBackend::X86Avx2, unsafe {
+            color::unpack_raw10_hi_le_avx2(src, dst, width)
+        });
+    }
+    if f.ssse3 {
+        // SAFETY: SSSE3 detected; as above.
+        return done(SimdBackend::X86Ssse3, unsafe {
+            color::unpack_raw10_hi_le_ssse3(src, dst, width)
+        });
+    }
+    None
+}
+
+pub(super) fn widen_u8_hi_row(
+    f: X86FeatureSet,
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    pick!(
+        f,
+        width,
+        16,
+        color::widen_u8_hi_avx2(src, dst, width),
+        color::widen_u8_hi_sse2(src, dst, width)
+    )
+}
+
+pub(super) fn shl_u16_le_row(
+    f: X86FeatureSet,
+    src: &[u16],
+    dst: &mut [u8],
+    shift: u32,
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    pick!(
+        f,
+        width,
+        16,
+        color::shl_u16_le_avx2(src, dst, shift, width),
+        color::shl_u16_le_sse2(src, dst, shift, width)
+    )
+}
+
 pub(super) fn unpack_raw12_row(
     f: X86FeatureSet,
     src: &[u8],

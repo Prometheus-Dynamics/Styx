@@ -234,10 +234,8 @@ pub fn fill_with_stats<M, N>(
         match form {
             InputForm::Bayer8 => {
                 // The back end reads 16-bit samples in the top bits (`(u16::from(v) << 8)` in
-                // little-endian is `[0, v]`, which auto-vectorises to NEON zip1/zip2 with zero).
-                for (pair, &v) in b.as_chunks_mut::<2>().0.iter_mut().zip(&a[..width]) {
-                    *pair = [0, v];
-                }
+                // little-endian is `[0, v]`, widened via NEON zip1/zip2 or AVX2/SSE2).
+                styx_simd::isp::widen_u8_hi_row(a, b, width);
                 // Counted from the 8-bit bytes as they are: no second read of the widened row.
                 if counted && let Some(s) = stats.as_deref_mut() {
                     s.add_row_u8(y, &a[..width]);
@@ -253,10 +251,14 @@ pub fn fill_with_stats<M, N>(
                 }
             }
             InputForm::Raw10Unpacked => {
-                styx_simd::isp::unpack_raw10_row(a, row, width);
-                for (pair, sample) in b.as_chunks_mut::<2>().0.iter_mut().zip(&row[..width]) {
-                    // The back end reads 16-bit samples in the top bits.
-                    *pair = (sample << 6).to_le_bytes();
+                if counted {
+                    styx_simd::isp::unpack_raw10_row(a, row, width);
+                    styx_simd::isp::shl_u16_le_row(row, b, 6, width);
+                } else {
+                    // Single fused SIMD pass straight into the PiSP input buffer (skips the
+                    // intermediate `row` buffer completely on uncounted rows).
+                    styx_simd::isp::unpack_raw10_hi_le_row(a, b, width);
+                    continue;
                 }
             }
         }
@@ -484,5 +486,95 @@ mod tests {
         let r = Resolution::new(W, H).expect("non-empty");
         let err = InputForm::of(&MediaFormat::with_defaults(FourCc::NV12, r)).unwrap_err();
         assert!(err.to_string().contains("not Bayer"), "{err}");
+    }
+
+    #[test]
+    #[ignore = "timed: run with --release --ignored --nocapture"]
+    fn pisp_input_pass_cost() {
+        use std::time::Instant;
+        let (w, h) = (1280u32, 800u32);
+        let r = Resolution::new(w, h).expect("non-empty");
+        let raw_pool: FramePool<()> =
+            FramePool::host(2, BufferSize::new(3 * 1024 * 1024, 0)).expect("raw pool");
+        let dst_pool: FramePool<()> =
+            FramePool::host(2, BufferSize::new(3 * 1024 * 1024, 0)).expect("dst pool");
+        let mut dst = dst_pool
+            .acquire(FrameEntry::new(
+                1,
+                0,
+                MediaFormat::with_defaults(FourCc::BG16, r),
+                packed_layouts(FourCc::BG16, w, h, Some(16), None).expect("layout"),
+            ))
+            .expect("dst");
+        let mut row = vec![0u16; w as usize];
+
+        let report = |label: &str, mut samples_ns: Vec<u64>| {
+            samples_ns.sort_unstable();
+            let n = samples_ns.len();
+            let avg = samples_ns.iter().sum::<u64>() as f64 / n as f64;
+            let pct = |p: usize| samples_ns[(n - 1) * p / 100] as f64;
+            println!(
+                "{label}: AVG {:.1} us | P50 {:.1} us | P90 {:.1} us | P99 {:.1} us | MAX {:.1} us (n={n})",
+                avg / 1e3,
+                pct(50) / 1e3,
+                pct(90) / 1e3,
+                pct(99) / 1e3,
+                samples_ns[n - 1] as f64 / 1e3,
+            );
+        };
+
+        for (name, code) in [
+            ("BGGR8 (144fps)", FourCc::BGGR),
+            ("pBAA10 (120fps)", FourCc::BGGR10P),
+        ] {
+            let fmt = MediaFormat::with_defaults(code, r);
+            let form = InputForm::of(&fmt).expect("form");
+            let layouts = packed_layouts(code, w, h, Some(16), None).expect("layout");
+            let mut src = raw_pool
+                .acquire(FrameEntry::new(1, 0, fmt, layouts))
+                .expect("src");
+            {
+                let mut p = src.write().expect("w");
+                for (i, b) in p.bytes().iter_mut().enumerate() {
+                    *b = (i.wrapping_mul(2_654_435_761) >> 13) as u8;
+                }
+            }
+            let mut cfg = form.stats_config(&fmt).expect("stats");
+            cfg.row_step = 4;
+            cfg.col_step = 2;
+            let mut stats = BayerStats::new(cfg, 16);
+
+            // Warmup + timed uncounted (3 of 4 frames with aaa_stats_every=4, or 100% with aaa=off)
+            for _ in 0..20 {
+                let _ = fill_with_stats(form, &src, &mut dst, &mut row, None).expect("fill");
+            }
+            let mut times = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let t0 = Instant::now();
+                std::hint::black_box(
+                    fill_with_stats(form, &src, &mut dst, &mut row, None).expect("fill"),
+                );
+                times.push(t0.elapsed().as_nanos() as u64);
+            }
+            report(&format!("{name} uncounted"), times);
+
+            // Warmup + timed counted (1 of 4 frames with aaa_stats_every=4, row_step=4)
+            for _ in 0..20 {
+                stats.reset();
+                let _ = fill_with_stats(form, &src, &mut dst, &mut row, Some(&mut stats))
+                    .expect("fill");
+            }
+            let mut times = Vec::with_capacity(200);
+            for _ in 0..200 {
+                stats.reset();
+                let t0 = Instant::now();
+                std::hint::black_box(
+                    fill_with_stats(form, &src, &mut dst, &mut row, Some(&mut stats))
+                        .expect("fill"),
+                );
+                times.push(t0.elapsed().as_nanos() as u64);
+            }
+            report(&format!("{name} counted(4x2)"), times);
+        }
     }
 }
