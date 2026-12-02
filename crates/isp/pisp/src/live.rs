@@ -407,9 +407,9 @@ impl<M> LiveIsp<M> {
     }
 
     /// Takes receiver frames of `raw`'s format: each is put into the input buffer in one pass
-    /// ([`crate::input`]: an 8-bit or 16-bit Bayer row copy, or CSI-2 RAW10 unpacked to 16-bit),
-    /// counted in [`crate::PISP_BE_INPUT`]. The geometry's input must be the form's image (see
-    /// [`InputForm::image`]). Allocates the scratch row once.
+    /// ([`crate::input`]: 8-bit Bayer widened to 16-bit, 16-bit Bayer copied, or CSI-2 RAW10
+    /// unpacked to 16-bit), counted in [`crate::PISP_BE_INPUT`]. The geometry's input must be the
+    /// form's image (see [`InputForm::image`]). Allocates the scratch row once.
     pub fn set_input_form(&mut self, raw: &MediaFormat) -> Result<InputForm, PispError> {
         let form = InputForm::of(raw)?;
         let want = form.image(raw)?;
@@ -424,14 +424,11 @@ impl<M> LiveIsp<M> {
                 raw.resolution.height
             )));
         }
-        let content = match form {
-            InputForm::Bayer8 => raw.code,
-            InputForm::Bayer16 | InputForm::Raw10Unpacked => match InputForm::bayer(raw)? {
-                BayerOrder::Rggb => FourCc::RG16,
-                BayerOrder::Grbg => FourCc::GR16,
-                BayerOrder::Gbrg => FourCc::GB16,
-                _ => FourCc::BG16,
-            },
+        let content = match InputForm::bayer(raw)? {
+            BayerOrder::Rggb => FourCc::RG16,
+            BayerOrder::Grbg => FourCc::GR16,
+            BayerOrder::Gbrg => FourCc::GB16,
+            _ => FourCc::BG16,
         };
         self.input_media = Some(MediaFormat::with_defaults(content, raw.resolution));
         self.row = vec![0; raw.resolution.width.get() as usize];

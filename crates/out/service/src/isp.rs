@@ -11,10 +11,11 @@
 //! ([`styx_soft::SoftIspStage`]) and publishes output 0 on `<camera socket>.isp0.sock` and, when
 //! `isp_second` is set, output 1 on `.isp1.sock`.
 //!
-//! - **The copy.** The back end does not read CSI-2 packed raw, so each raw frame is put into a
-//!   back-end input buffer in one pass ([`styx_pisp::input`]: an 8-bit row copy, or RAW10
-//!   unpacked to 16-bit), counted at site `pisp-be-input` with the bytes read and written. The
-//!   outputs are not copied: they are published from the back end's own buffers.
+//! - **The copy.** The back end does not read CSI-2 packed raw or uncompressed 8-bit Bayer, so
+//!   each raw frame is put into a back-end input buffer in one pass ([`styx_pisp::input`]: 8-bit
+//!   Bayer widened to 16-bit, or RAW10 unpacked to 16-bit), counted at site `pisp-be-input` with
+//!   the bytes read and written. The outputs are not copied: they are published from the back
+//!   end's own buffers.
 //! - **One producer per output across a switch.** Each output's pool holds the back end's output
 //!   buffers (mirrored by descriptor, read-only) and the soft ISP's own buffers, so a picture from
 //!   either goes out on the same producer and its readers stay connected when the camera switches

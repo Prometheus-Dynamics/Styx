@@ -1,11 +1,13 @@
 //! The back end's raw input from a receiver's frame: the one pass that puts a raw frame into a
 //! back-end input buffer, and what it costs.
 //!
-//! The back end reads 8-bit and 16-bit Bayer (and its own 10-bit and compressed forms), not CSI-2
-//! packed raw: on the reference board the front end does that decode. With the receiver feeding
-//! Styx directly, the pass into the input buffer is also the conversion:
+//! The back end reads 16-bit Bayer (and its own 10-bit and compressed forms), not CSI-2 packed
+//! raw or uncompressed 8-bit Bayer (which stalls the back-end hardware): on the reference board
+//! the front end does that decode. With the receiver feeding Styx directly, the pass into the
+//! input buffer is also the conversion:
 //!
-//! - **8-bit Bayer** (`BA81`, `GBRG`, `GRBG`, `RGGB`): rows copied as they are into an 8-bit input.
+//! - **8-bit Bayer** (`BA81`, `BGGR`, `GBRG`, `GRBG`, `RGGB`): each row widened into 16-bit
+//!   samples in the top bits (`v << 8`, little-endian `[0, v]`).
 //! - **16-bit Bayer** (a 16-bit container): rows copied as they are into a 16-bit input (the
 //!   samples must already be in the top bits, as the back end reads them).
 //! - **CSI-2 RAW10** (`pBAA` and its orders): each row unpacked with the soft ISP's own unpack
@@ -74,7 +76,7 @@ pub static PISP_BE_INPUT: InputCounter = InputCounter::new();
 /// How a raw frame becomes the back end's input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputForm {
-    /// 8-bit Bayer rows copied.
+    /// 8-bit Bayer rows widened to 16-bit, samples in the top bits.
     Bayer8,
     /// 16-bit Bayer rows copied.
     Bayer16,
@@ -109,7 +111,7 @@ impl InputForm {
     /// The name the status gives this form.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Bayer8 => "bayer8-copy",
+            Self::Bayer8 => "bayer8-to-bayer16",
             Self::Bayer16 => "bayer16-copy",
             Self::Raw10Unpacked => "raw10-unpack-to-bayer16",
         }
@@ -124,10 +126,9 @@ impl InputForm {
         let mut image = ImageFormatConfig {
             width: dim(r.width.get(), "width")?,
             height: dim(r.height.get(), "height")?,
-            format: match self {
-                Self::Bayer8 => styx_lemnos::pisp::uapi::image_format::BPS_8,
-                Self::Bayer16 | Self::Raw10Unpacked => formats::BAYER16,
-            },
+            // Uncompressed 8-bit Bayer input stalls the PiSP back end (Lemnos prepare rejects it
+            // and `set_input` lays out `BAYER16`), so all three forms feed 16-bit Bayer.
+            format: formats::BAYER16,
             stride: 0,
             stride2: 0,
         };
@@ -217,7 +218,7 @@ pub fn fill_with_stats<M, N>(
         .ok_or_else(|| PispError::Job("the input buffer has no plane".into()))?;
     let short = || PispError::Job("a row runs past its buffer".into());
     let (row_in, row_out) = match form {
-        InputForm::Bayer8 => (width, width),
+        InputForm::Bayer8 => (width, width * 2),
         InputForm::Bayer16 => (width * 2, width * 2),
         InputForm::Raw10Unpacked => (width.div_ceil(4) * 5, width * 2),
     };
@@ -232,8 +233,12 @@ pub fn fill_with_stats<M, N>(
         let counted = stats.as_deref().filter(|s| s.wants(y)).is_some();
         match form {
             InputForm::Bayer8 => {
-                b.copy_from_slice(a);
-                // Counted from the bytes as they are: no widening copy of the row.
+                // The back end reads 16-bit samples in the top bits (`(u16::from(v) << 8)` in
+                // little-endian is `[0, v]`, which auto-vectorises to NEON zip1/zip2 with zero).
+                for (pair, &v) in b.as_chunks_mut::<2>().0.iter_mut().zip(&a[..width]) {
+                    *pair = [0, v];
+                }
+                // Counted from the 8-bit bytes as they are: no second read of the widened row.
                 if counted && let Some(s) = stats.as_deref_mut() {
                     s.add_row_u8(y, &a[..width]);
                 }
@@ -288,17 +293,12 @@ mod tests {
         lease
     }
 
-    fn input(pool: &FramePool<()>, form: InputForm) -> FrameLease<()> {
-        let code = if form == InputForm::Bayer8 {
-            FourCc::RGGB
-        } else {
-            FourCc::RG16
-        };
-        lease(pool, code, &[])
+    fn input(pool: &FramePool<()>, _form: InputForm) -> FrameLease<()> {
+        lease(pool, FourCc::RG16, &[])
     }
 
     #[test]
-    fn eight_bit_bayer_is_copied_row_by_row_and_counted() {
+    fn eight_bit_bayer_is_widened_to_top_bits_and_counted() {
         let pool = FramePool::host(2, BufferSize::new(4096, 0)).expect("pool");
         // Rows at a 16-byte stride: 8 samples then padding.
         let mut raw = vec![0u8; 32];
@@ -307,30 +307,78 @@ mod tests {
                 raw[y * 16 + x] = (y * 8 + x) as u8 + 1;
             }
         }
-        let form = InputForm::of(&MediaFormat::with_defaults(
-            FourCc::RGGB,
-            Resolution::new(W, H).expect("non-empty"),
-        ))
-        .expect("a form");
+        let format =
+            MediaFormat::with_defaults(FourCc::RGGB, Resolution::new(W, H).expect("non-empty"));
+        let form = InputForm::of(&format).expect("a form");
         assert_eq!(form, InputForm::Bayer8);
+        assert_eq!(form.name(), "bayer8-to-bayer16");
+        assert_eq!(form.image(&format).expect("image").format, formats::BAYER16);
         let src = lease(&pool, FourCc::RGGB, &raw);
         let mut dst = input(&pool, form);
-        let before = (PISP_BE_INPUT.passes(), PISP_BE_INPUT.bytes_read());
+        let before = (
+            PISP_BE_INPUT.passes(),
+            PISP_BE_INPUT.bytes_read(),
+            PISP_BE_INPUT.bytes_written(),
+        );
         let mut row = vec![0u16; 8];
         assert_eq!(
             fill(form, &src, &mut dst, &mut row).expect("filled"),
-            (16, 16)
+            (16, 32)
         );
         assert!(PISP_BE_INPUT.passes() > before.0);
         assert!(PISP_BE_INPUT.bytes_read() >= before.1 + 16);
+        assert!(PISP_BE_INPUT.bytes_written() >= before.2 + 32);
         let read = dst.read().expect("readable");
         let plane = read.plane(0).expect("plane");
         for y in 0..2 {
-            assert_eq!(
-                plane.row_bytes(y, 8).expect("row"),
-                &raw[y * 16..y * 16 + 8]
-            );
+            let got = plane.row_bytes(y, 16).expect("row");
+            let want: Vec<u8> = raw[y * 16..y * 16 + 8]
+                .iter()
+                .flat_map(|&v| [0, v])
+                .collect();
+            assert_eq!(got, want.as_slice(), "row {y}");
         }
+    }
+
+    #[test]
+    fn eight_bit_bggr_builds_a_valid_pisp_back_end_geometry() {
+        let raw = MediaFormat::with_defaults(
+            FourCc::BGGR,
+            Resolution::new(1280, 800).expect("non-empty"),
+        );
+        let form = InputForm::of(&raw).expect("BGGR is Bayer8");
+        assert_eq!(form, InputForm::Bayer8);
+        let input = form.image(&raw).expect("input image");
+        assert_eq!(input.format, formats::BAYER16);
+        assert_eq!(input.stride, 2560);
+        let out0 = crate::Output {
+            media: MediaFormat::with_defaults(
+                FourCc::NV12,
+                Resolution::new(1280, 800).expect("non-empty"),
+            ),
+            stride_align: 16,
+        };
+        let out1 = crate::Output {
+            media: MediaFormat::with_defaults(
+                FourCc::NV12,
+                Resolution::new(640, 400).expect("non-empty"),
+            ),
+            stride_align: 16,
+        };
+        let geometry = crate::Geometry {
+            input,
+            bayer: InputForm::bayer(&raw).expect("bayer order"),
+            outputs: [out0, out1],
+            tdn: None,
+            slice_at: None,
+        };
+        let builder = crate::BackEndBuilder::new(&geometry)
+            .expect("8-bit BGGR widened to BAYER16 must prepare cleanly on PiSP BE");
+        assert_eq!(
+            builder.config().config.input_format.format,
+            formats::BAYER16
+        );
+        assert_eq!(builder.config().config.input_format.stride, 2560);
     }
 
     #[test]
