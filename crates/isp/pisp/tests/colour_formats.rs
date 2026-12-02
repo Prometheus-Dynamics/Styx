@@ -199,3 +199,40 @@ fn sharpening_scales_the_library_defaults_and_unit_factors_keep_them() {
         "the kernels are the library's"
     );
 }
+
+#[test]
+fn a_non_half_second_output_gets_a_default_resample_filter() {
+    // Switching a camera from 1280x800 to 1280x720 while output 1 stays at 640x400: output 1 is
+    // not an exact 2x2 half-size box, and its scale factors (2.0x, 1.8x) stay under smart resize's
+    // trapezoid threshold, so Branch::One needs its own default resample filter.
+    let mut inp = ImageFormatConfig {
+        width: 1280,
+        height: 720,
+        format: formats::BAYER16,
+        stride: 0,
+        stride2: 0,
+    };
+    compute_stride_align(&mut inp, 16);
+    let g = Geometry {
+        input: inp,
+        bayer: BayerOrder::Bggr,
+        outputs: [
+            output(FourCc::NV12, 1280, 720, ColorSpace::Bt601, ColorRange::Full),
+            output(FourCc::NV12, 640, 400, ColorSpace::Bt601, ColorRange::Full),
+        ],
+        tdn: None,
+        slice_at: None,
+    };
+    let b =
+        BackEndBuilder::new(&g).expect("1280x720 input with 640x400 output 1 must prepare cleanly");
+    let cfg = &b.config().config;
+    assert_ne!(
+        cfg.global.rgb_enables & rgb_enable::resample(1),
+        0,
+        "output 1 resampler enabled"
+    );
+    assert!(
+        cfg.resample[1].coef.iter().any(|&v| v != 0),
+        "output 1 resampler filter populated"
+    );
+}

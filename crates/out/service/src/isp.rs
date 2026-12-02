@@ -265,6 +265,7 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     let mut asked: Option<(IspOutputs, crate::mode::SwitchReply)> = None;
     loop {
         if let Some(why) = frames.refused() {
+            eprintln!("styx-service: camera {}: isp down: {why}", ctx.slot.id);
             ctx.slot.isp_down(&why, styx_socket::clock_ns());
             break;
         }
@@ -290,6 +291,7 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
                         Err(reason) => {
                             // No processed stream for this attempt: the reason is the status.
                             down = true;
+                            eprintln!("styx-service: camera {}: isp down: {reason}", ctx.slot.id);
                             ctx.slot.isp_down(&reason, styx_socket::clock_ns());
                         }
                     }

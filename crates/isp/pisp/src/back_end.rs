@@ -412,9 +412,10 @@ fn apply(
 /// The YCbCr conversion around sharpening and false colour is libpisp's full-range BT.601
 /// (`jpeg`), as dev has it. Debinning is off, both directions included (its filter coefficients
 /// are the library's, as dev writes them); demosaic and false colour run with their defaults;
-/// tone mapping, saturation control, chromatic aberration and HOG are off. Output 0's resampler
-/// filter is the library's Lanczos 3 coefficients with the resampler off (smart resize writes
-/// its own when it turns on); output 1 is the box filter ([`set_box_half`]).
+/// tone mapping, saturation control, chromatic aberration and HOG are off. Both outputs'
+/// resampler filters start at the library's Lanczos 3 coefficients (smart resize keeps them when
+/// it turns on for ratios <= 2.1x, or writes a trapezoid above that); exact 2x2 half-size output 1
+/// replaces its filter with the box filter ([`set_box_half`]).
 fn set_blocks_with_defaults(be: &mut BackEnd, bayer: BayerOrder) -> Result<(), PispError> {
     be.set_ycbcr_encoding(Some(Encoding::Jpeg));
     be.set_debin(None)
@@ -432,6 +433,7 @@ fn set_blocks_with_defaults(be: &mut BackEnd, bayer: BayerOrder) -> Result<(), P
     be.set_sharpen(Some(defaults::SHARPEN_DEFAULT))
         .map_err(|e| PispError::Config(format!("sharpen: {e}")))?;
     be.set_resample_default(Branch::Zero, ResampleFilter::Lanczos3);
+    be.set_resample_default(Branch::One, ResampleFilter::Lanczos3);
     be.set_sat_control(None);
     be.set_tonemap(None)
         .map_err(|e| PispError::Config(format!("tone map: {e}")))?;
