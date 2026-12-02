@@ -117,6 +117,10 @@ const HISTORY: u32 = 8;
 const STRIDE_ALIGN: u32 = 16;
 /// How long the ISP thread waits for a frame before it looks at its readers again.
 const FRAME_WAIT: Duration = Duration::from_millis(20);
+/// Most readers held waiting for the first frame's [`Stage::open`] before excess ones are closed.
+const MAX_PENDING_HANDSHAKES: usize = 32;
+
+type HandshakeReply = Sender<Option<(u64, HandshakePlan)>>;
 
 /// A reader on a processed socket, routed to the ISP thread.
 #[derive(Debug)]
@@ -263,13 +267,17 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     let mut plan = ctx.plan;
     // A run-time output change waiting for the next raw frame (it needs the frame's format).
     let mut asked: Option<(IspOutputs, crate::mode::SwitchReply)> = None;
+    // Readers that connected while this attempt is still opening its stage (e.g. immediately after
+    // a mode switch's `Reconfigured` or `switched` reply): answered once `Stage::open` finishes,
+    // or closed with `None` if it fails or the thread ends. Never pushed to in steady state.
+    let mut pending: Vec<(usize, HandshakeReply)> = Vec::new();
     loop {
         if let Some(why) = frames.refused() {
             eprintln!("styx-service: camera {}: isp down: {why}", ctx.slot.id);
             ctx.slot.isp_down(&why, styx_socket::clock_ns());
             break;
         }
-        serve_readers(&sockets, stage.as_mut(), &mut asked);
+        serve_readers(&sockets, stage.as_mut(), down, &mut pending, &mut asked);
         match frames.recv_timeout(FRAME_WAIT) {
             Ok(raw) => {
                 if let Some((outputs, reply)) = asked.take() {
@@ -287,12 +295,18 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
                         Ok(opened) => {
                             ctx.slot.isp_outputs_in_force(plan.outputs(), false);
                             stage = Some(opened);
+                            for (output, reply) in pending.drain(..) {
+                                let _ = reply.send(handshake_answer(stage.as_ref(), output));
+                            }
                         }
                         Err(reason) => {
                             // No processed stream for this attempt: the reason is the status.
                             down = true;
                             eprintln!("styx-service: camera {}: isp down: {reason}", ctx.slot.id);
                             ctx.slot.isp_down(&reason, styx_socket::clock_ns());
+                            for (_, reply) in pending.drain(..) {
+                                let _ = reply.send(None);
+                            }
                         }
                     }
                 }
@@ -306,6 +320,9 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
         }
     }
     ctx.slot.set_isp_route(None);
+    for (_, reply) in pending.drain(..) {
+        let _ = reply.send(None);
+    }
     // A change that came in after the last frame: nothing was changed.
     if let Some((_, reply)) = asked.take() {
         let _ = reply.send(Err(
@@ -337,24 +354,34 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     ctx.slot.isp_stopped();
 }
 
+fn handshake_answer(stage: Option<&Stage>, output: usize) -> Option<(u64, HandshakePlan)> {
+    stage
+        .and_then(|s| s.outs.iter().find(|o| o.k == output))
+        .and_then(|o| {
+            o.producer
+                .handshake_plan()
+                .ok()
+                .map(|plan| (o.generation, plan))
+        })
+}
+
 fn serve_readers(
     sockets: &Receiver<IspSocket>,
     mut stage: Option<&mut Stage>,
+    down: bool,
+    pending: &mut Vec<(usize, HandshakeReply)>,
     asked: &mut Option<(IspOutputs, crate::mode::SwitchReply)>,
 ) {
     loop {
         match sockets.try_recv() {
             Ok(IspSocket::Handshake { output, reply }) => {
-                let answer = stage
-                    .as_deref()
-                    .and_then(|s| s.outs.iter().find(|o| o.k == output))
-                    .and_then(|o| {
-                        o.producer
-                            .handshake_plan()
-                            .ok()
-                            .map(|plan| (o.generation, plan))
-                    });
-                let _ = reply.send(answer);
+                if stage.is_some() {
+                    let _ = reply.send(handshake_answer(stage.as_deref(), output));
+                } else if !down && pending.len() < MAX_PENDING_HANDSHAKES {
+                    pending.push((output, reply));
+                } else {
+                    let _ = reply.send(None);
+                }
             }
             Ok(IspSocket::Attach {
                 output,

@@ -483,7 +483,7 @@ fn serve_camera_socket(path: &Path, slot: &Slot, tx: &mpsc::Sender<Command>, sha
 
 /// Accepts readers on processed socket `k` of a camera (see `isp`) until shutdown, as
 /// [`serve_camera_socket`] does for the raw one. A reader that connects while no ISP thread runs
-/// is closed, and connects again.
+/// is closed, except during a mode switch when the new ISP thread is about to attach.
 fn serve_isp_socket(path: &Path, slot: &Slot, k: usize, shared: &Shared) {
     let Some(listener) = bind_retrying(path, shared, |why| {
         slot.set_isp_socket(k, None);
@@ -496,10 +496,27 @@ fn serve_isp_socket(path: &Path, slot: &Slot, k: usize, shared: &Shared) {
         &listener,
         shared,
         |reply| {
-            // No ISP thread: answered `None` at once, and the reader connects again.
-            let unanswered = reply.clone();
-            if !slot.route_isp(IspSocket::Handshake { output: k, reply }) {
-                let _ = unanswered.send(None);
+            // During a mode switch, the old ISP thread drops its route before the new attempt
+            // spawns its replacement. Wait briefly while `switching` is set so a reader that
+            // reconnects immediately on `StreamEnd::Reconfigured` reaches the new ISP thread
+            // instead of closing before its offer.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let unanswered = reply.clone();
+                if slot.route_isp(IspSocket::Handshake {
+                    output: k,
+                    reply: reply.clone(),
+                }) {
+                    break;
+                }
+                if !slot.switching.load(Ordering::Acquire)
+                    || shared.shutdown.load(Ordering::Acquire)
+                    || std::time::Instant::now() >= deadline
+                {
+                    let _ = unanswered.send(None);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
             true
         },

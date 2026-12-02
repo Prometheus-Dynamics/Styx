@@ -730,7 +730,13 @@ fn a_mode_switch_on_the_back_end_opens_it_again_in_the_new_mode() {
         }
     };
     assert!(end.is_reconfigured(), "{end}");
-    let mut reader = rig.isp_reader();
+    // Reconnecting once right after `StreamEnd::Reconfigured` (with no retry loop) must succeed:
+    // the listener waits through the switch and the new ISP thread holds handshakes until
+    // `Stage::open` finishes rather than closing before its offer.
+    let stream = UnixStream::connect(isp_socket(&rig.socket_dir, CAMERA, 0))
+        .expect("isp0 socket exists after Reconfigured");
+    let mut reader = Reader::connect(stream)
+        .expect("first reconnect after mode switch must receive the new offer");
     for _ in 0..30 {
         take(&mut reader);
     }
