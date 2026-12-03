@@ -124,6 +124,12 @@ impl<M> FrameLease<M> {
         self.slot().memory().kind()
     }
 
+    /// Whether CPU reads of this frame's mapping are uncached or write-combined
+    /// ([`BufferMemory::cpu_uncached`]).
+    pub fn is_cpu_uncached(&self) -> bool {
+        self.slot().memory().cpu_uncached()
+    }
+
     /// Leases on this frame now, this one included.
     pub fn holders(&self) -> u32 {
         self.slot().refs.load(Ordering::Acquire)

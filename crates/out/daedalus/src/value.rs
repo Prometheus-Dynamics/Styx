@@ -257,6 +257,17 @@ impl StyxFrame {
         }
     }
 
+    /// Whether CPU reads of this frame's mapping are uncached or write-combined (hinting that a
+    /// multi-pass CPU consumer should copy sequentially once into cached memory). Uses the
+    /// underlying [`styx_frame::BufferMemory::cpu_uncached`] in the build that made the frame, and
+    /// falls back to `self.memory_kind() == MemoryKind::Dmabuf` across a plugin boundary.
+    pub fn is_cpu_uncached(&self) -> bool {
+        self.lease().map_or_else(
+            || self.memory_kind() == MemoryKind::Dmabuf,
+            ErasedLease::is_cpu_uncached,
+        )
+    }
+
     /// The length Daedalus imports the dma-buf with.
     pub fn import_len(&self) -> u64 {
         self.buffer().import_len

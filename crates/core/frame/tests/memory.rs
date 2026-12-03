@@ -128,3 +128,54 @@ fn empty_caller_memory_wrappers_are_safe() {
     assert!(shared.is_empty());
     assert!(shared.cpu_ptr().is_some());
 }
+
+#[test]
+fn uncached_hint_defaults_by_memory_kind_and_can_be_overridden() {
+    let host_pool: FramePool<()> = FramePool::from_memory(HostMemory::new(64)).unwrap();
+    let host_lease = host_pool.acquire(grey_entry(10, 8, 8)).unwrap();
+    assert!(!host_lease.is_cpu_uncached());
+    #[cfg(not(styx_portable_atomic))]
+    assert!(!host_lease.erase().is_cpu_uncached());
+
+    struct UncachedHost(HostMemory);
+    // SAFETY: delegates directly to `HostMemory`.
+    unsafe impl BufferMemory for UncachedHost {
+        fn kind(&self) -> MemoryKind {
+            self.0.kind()
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn cpu_ptr(&self) -> Option<core::ptr::NonNull<u8>> {
+            self.0.cpu_ptr()
+        }
+        fn cpu_writable(&self) -> bool {
+            self.0.cpu_writable()
+        }
+        fn cpu_uncached(&self) -> bool {
+            true
+        }
+    }
+
+    let custom_pool: FramePool<()> =
+        FramePool::from_memory(UncachedHost(HostMemory::new(64))).unwrap();
+    let custom_lease = custom_pool.acquire(grey_entry(11, 8, 8)).unwrap();
+    assert!(custom_lease.is_cpu_uncached());
+    #[cfg(not(styx_portable_atomic))]
+    assert!(custom_lease.erase().is_cpu_uncached());
+
+    #[cfg(all(feature = "linux", target_os = "linux"))]
+    {
+        let fd = lemnos_linux_sys::dma_buf::sealed_memfd(c"styx-uncached-hint", 64).unwrap();
+        let memfd = styx_frame::FdMemory::memfd(fd, 64, true).unwrap();
+        assert!(!memfd.cpu_uncached(), "memfd defaults to cached");
+        let memfd_uncached = memfd.with_uncached(true);
+        assert!(memfd_uncached.cpu_uncached(), "with_uncached overrides");
+
+        let fd2 = lemnos_linux_sys::dma_buf::sealed_memfd(c"styx-dmabuf-unmapped", 64).unwrap();
+        let dmabuf = styx_frame::FdMemory::dmabuf_unmapped(fd2, 64);
+        assert!(dmabuf.cpu_uncached(), "dma-buf defaults to uncached");
+        let dmabuf_cached = dmabuf.with_uncached(false);
+        assert!(!dmabuf_cached.cpu_uncached(), "with_uncached overrides");
+    }
+}

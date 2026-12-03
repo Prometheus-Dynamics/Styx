@@ -54,6 +54,13 @@ pub unsafe trait BufferMemory: Send + Sync {
         false
     }
 
+    /// Whether CPU reads of this mapping are uncached or write-combined (so repeated or
+    /// random-access CPU reads are slow and a consumer should copy once sequentially into cached
+    /// memory). Defaults to `true` for [`MemoryKind::Dmabuf`] and `false` otherwise.
+    fn cpu_uncached(&self) -> bool {
+        self.kind() == MemoryKind::Dmabuf
+    }
+
     /// The start of a CPU access (dma-buf: `DMA_BUF_IOCTL_SYNC` START). Default nothing.
     fn begin_cpu(&self, _access: CpuAccess) {}
 
@@ -82,6 +89,7 @@ impl fmt::Debug for dyn BufferMemory {
             .field("len", &self.len())
             .field("mapped", &self.cpu_ptr().is_some())
             .field("writable", &self.cpu_writable())
+            .field("uncached", &self.cpu_uncached())
             .finish()
     }
 }

@@ -26,6 +26,7 @@ pub struct FdMemory {
     /// Where the buffer starts in the mapping (the mapping begins at an aligned offset).
     lead: usize,
     writable: bool,
+    uncached: bool,
     sync_errors: AtomicUsize,
 }
 
@@ -91,8 +92,16 @@ impl FdMemory {
             offset: 0,
             lead: 0,
             writable,
+            uncached: kind == MemoryKind::Dmabuf,
             sync_errors: AtomicUsize::new(0),
         }
+    }
+
+    /// Override the [`BufferMemory::cpu_uncached`] hint (defaults to `true` for dma-buf and
+    /// `false` for memfd).
+    pub fn with_uncached(mut self, uncached: bool) -> Self {
+        self.uncached = uncached;
+        self
     }
 
     /// Sync calls the kernel refused.
@@ -125,6 +134,7 @@ impl fmt::Debug for FdMemory {
             .field("kind", &self.kind)
             .field("len", &self.len)
             .field("mapped", &self.mapping.is_some())
+            .field("uncached", &self.uncached)
             .finish()
     }
 }
@@ -151,6 +161,10 @@ unsafe impl BufferMemory for FdMemory {
 
     fn cpu_writable(&self) -> bool {
         self.mapping.is_some() && self.writable
+    }
+
+    fn cpu_uncached(&self) -> bool {
+        self.uncached
     }
 
     fn begin_cpu(&self, access: CpuAccess) {

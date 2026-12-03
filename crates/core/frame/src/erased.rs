@@ -118,6 +118,12 @@ impl ErasedLease {
         self.core().memory().kind()
     }
 
+    /// Whether CPU reads of this frame's mapping are uncached or write-combined
+    /// ([`BufferMemory::cpu_uncached`]).
+    pub fn is_cpu_uncached(&self) -> bool {
+        self.core().memory().cpu_uncached()
+    }
+
     /// Leases on this frame now, typed and erased, this one included.
     pub fn holders(&self) -> u32 {
         self.core().refs.load(Ordering::Acquire)

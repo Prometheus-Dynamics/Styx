@@ -134,3 +134,30 @@ fn the_buffer_goes_back_only_when_the_last_reference_drops() {
     assert!(pool.is_free(0), "the last reference returned the buffer");
     assert!(pool.acquire(support::entry(5)).is_ok());
 }
+
+#[test]
+fn uncached_hint_flows_through_styx_frame() {
+    let host_pool: FramePool<()> = FramePool::host(1, support::SIZE).unwrap();
+    let host_frame =
+        StyxFrame::from_lease(host_pool.acquire(support::entry(1)).unwrap(), support::SIZE)
+            .unwrap();
+    assert!(!host_frame.is_cpu_uncached(), "host frames are cached");
+
+    let len = support::SIZE.allocation().unwrap();
+    let fd =
+        lemnos_linux_sys::dma_buf::sealed_memfd(c"styx-daedalus-uncached", len as u64).unwrap();
+    let mem = styx_frame::FdMemory::memfd(fd, len, true)
+        .unwrap()
+        .with_uncached(true);
+    let pool: FramePool<()> = FramePool::new(
+        support::SIZE,
+        [Box::new(mem) as Box<dyn styx_frame::BufferMemory>],
+    )
+    .unwrap();
+    let frame =
+        StyxFrame::from_lease(pool.acquire(support::entry(2)).unwrap(), support::SIZE).unwrap();
+    assert!(
+        frame.is_cpu_uncached(),
+        "custom uncached hint reaches StyxFrame"
+    );
+}
