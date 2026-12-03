@@ -48,6 +48,18 @@ impl SliceTiming {
         clock: zero,
     };
 
+    /// Timing for a frame whose row progress is driven explicitly by the producer via
+    /// [`crate::FrameLease::advance_progress`] and [`crate::FrameLease::complete_progress`]
+    /// rather than estimated from a sensor line clock.
+    pub const fn explicit(rows: u32) -> Self {
+        Self {
+            start_ns: 0,
+            line_ns: 0,
+            rows,
+            clock: zero,
+        }
+    }
+
     /// Rows final at `now`: whole rows since the start, less the one in flight, and never the
     /// last one while the frame runs.
     pub fn rows_at(&self, now: u64) -> u32 {
@@ -103,6 +115,7 @@ pub enum ProgressWait {
 /// just moved 0 to 1), and read only through a lease; `state` orders the ends.
 pub(crate) struct SlotProgress {
     state: AtomicU32,
+    explicit_rows: AtomicU32,
     timing: UnsafeCell<SliceTiming>,
     #[cfg(feature = "std")]
     lock: std::sync::Mutex<()>,
@@ -114,6 +127,7 @@ impl SlotProgress {
     pub(crate) const fn new() -> Self {
         Self {
             state: AtomicU32::new(NONE),
+            explicit_rows: AtomicU32::new(0),
             timing: UnsafeCell::new(SliceTiming::EMPTY),
             #[cfg(feature = "std")]
             lock: std::sync::Mutex::new(()),
@@ -128,6 +142,7 @@ impl SlotProgress {
     ///
     /// The caller holds the slot alone (its `refs` just moved 0 to 1) and no lease exists yet.
     pub(crate) unsafe fn reset(&self, timing: Option<SliceTiming>) {
+        self.explicit_rows.store(0, Ordering::Relaxed);
         match timing {
             None => self.state.store(NONE, Ordering::Release),
             Some(timing) => {
@@ -136,6 +151,30 @@ impl SlotProgress {
                 self.state.store(RUNNING, Ordering::Release);
             }
         }
+    }
+
+    /// Producer reports at least `rows` rows are final while the frame runs (clamped below the
+    /// final row until [`Self::end`] completes the frame). Returns `true` if the reported count
+    /// increased and wakes every waiting consumer.
+    pub(crate) fn advance(&self, rows: u32) -> bool {
+        if self.state.load(Ordering::Acquire) != RUNNING {
+            return false;
+        }
+        let cap = self.timing().rows.saturating_sub(1);
+        let target = rows.min(cap);
+        let prev = self.explicit_rows.fetch_max(target, Ordering::AcqRel);
+        let advanced = target > prev;
+        if advanced {
+            #[cfg(feature = "std")]
+            {
+                let _held = self
+                    .lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.changed.notify_all();
+            }
+        }
+        advanced
     }
 
     /// Running to `end`; `false` when there was no progress or it had already ended.
@@ -214,7 +253,9 @@ impl FrameProgressRef<'_> {
         let timing = self.timing();
         match self.state() {
             ProgressState::Complete => timing.rows,
-            ProgressState::Running | ProgressState::Failed => timing.rows_at((timing.clock)()),
+            ProgressState::Running | ProgressState::Failed => timing
+                .rows_at((timing.clock)())
+                .max(self.progress.explicit_rows.load(Ordering::Acquire)),
         }
     }
 

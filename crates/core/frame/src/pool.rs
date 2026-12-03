@@ -260,11 +260,27 @@ impl<M> FramePool<M> {
     /// what the buffer's last frame left; set it with [`FrameLease::meta_mut`]. The buffer's bytes
     /// are what its last frame left too: nothing is cleared.
     pub fn acquire(&self, entry: FrameEntry) -> Result<FrameLease<M>, AcquireError> {
+        self.acquire_with(entry, None)
+    }
+
+    /// [`FramePool::acquire`] for a frame whose rows are delivered progressively via
+    /// [`FrameLease::advance_progress`] and [`FrameLease::complete_progress`] /
+    /// [`FrameLease::fail_progress`]. Allocates nothing.
+    pub fn acquire_progressive(&self, entry: FrameEntry) -> Result<FrameLease<M>, AcquireError> {
+        let rows = entry.format.resolution.height.get();
+        self.acquire_with(entry, Some(crate::SliceTiming::explicit(rows)))
+    }
+
+    fn acquire_with(
+        &self,
+        entry: FrameEntry,
+        timing: Option<crate::SliceTiming>,
+    ) -> Result<FrameLease<M>, AcquireError> {
         let count = self.shared.slots.len();
         let start = self.shared.next.load(Ordering::Relaxed);
         for step in 0..count {
             let index = (start + step) % count;
-            match self.take(index, entry, None) {
+            match self.take(index, entry, timing) {
                 Err(AcquireError::Held { .. }) => continue,
                 Ok(lease) => {
                     self.shared
@@ -320,6 +336,18 @@ impl<M> FramePool<M> {
             self.shared.misses.fetch_add(1, Ordering::Relaxed);
         }
         taken
+    }
+
+    /// [`FramePool::acquire_at`] for a frame whose rows are driven explicitly via
+    /// [`FrameLease::advance_progress`] and [`FrameLease::complete_progress`] /
+    /// [`FrameLease::fail_progress`]. Allocates nothing.
+    pub fn acquire_progressive_at(
+        &self,
+        index: usize,
+        entry: FrameEntry,
+    ) -> Result<FrameLease<M>, AcquireError> {
+        let rows = entry.format.resolution.height.get();
+        self.acquire_started(index, entry, crate::SliceTiming::explicit(rows))
     }
 
     fn take(

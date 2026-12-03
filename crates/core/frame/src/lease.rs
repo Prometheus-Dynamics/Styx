@@ -137,13 +137,40 @@ impl<M> FrameLease<M> {
     }
 
     /// The frame's progress when the lease was made at the frame's start, before the buffer was
-    /// whole ([`crate::FramePool::acquire_started`]): rows final so far, and whether it completed
-    /// or failed. `None` for a lease made over a complete frame. Every share sees the same.
+    /// whole ([`crate::FramePool::acquire_started`], [`crate::FramePool::acquire_progressive`]):
+    /// rows final so far, and whether it completed or failed. `None` for a lease made over a
+    /// complete frame. Every share sees the same.
     pub fn progress(&self) -> Option<crate::FrameProgressRef<'_>> {
         let progress = &self.slot().progress;
         progress
             .has_progress()
             .then_some(crate::FrameProgressRef { progress })
+    }
+
+    /// Rows ready to read from the top of the frame. Returns the frame's full height for a
+    /// complete frame, or [`crate::FrameProgressRef::rows`] for a frame in progress.
+    pub fn rows_ready(&self) -> u32 {
+        self.progress().map_or_else(
+            || self.entry().format.resolution.height.get(),
+            |progress| progress.rows(),
+        )
+    }
+
+    /// Waits up to `timeout` until at least `at_least` rows are ready, or the frame completes or
+    /// fails. Returns [`crate::ProgressWait::Complete`] immediately for a complete frame.
+    #[cfg(feature = "std")]
+    pub fn wait_rows(&self, at_least: u32, timeout: std::time::Duration) -> crate::ProgressWait {
+        self.progress()
+            .map_or(crate::ProgressWait::Complete, |progress| {
+                progress.wait(at_least, timeout)
+            })
+    }
+
+    /// The producer: at least `rows` top-to-bottom rows are now final in the buffer (clamped below
+    /// the frame's height until [`FrameLease::complete_progress`] marks the frame whole). Returns
+    /// `true` if the count increased and wakes waiting consumers.
+    pub fn advance_progress(&self, rows: u32) -> bool {
+        self.slot().progress.advance(rows)
     }
 
     /// The producer: every row of the frame is final now. `false` when the lease has no progress

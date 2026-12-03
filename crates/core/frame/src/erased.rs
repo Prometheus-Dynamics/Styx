@@ -170,6 +170,24 @@ impl ErasedLease {
             .then_some(crate::FrameProgressRef { progress })
     }
 
+    /// Rows ready to read from the top of the frame, as [`FrameLease::rows_ready`].
+    pub fn rows_ready(&self) -> u32 {
+        self.progress().map_or_else(
+            || self.entry().format.resolution.height.get(),
+            |progress| progress.rows(),
+        )
+    }
+
+    /// Waits up to `timeout` until at least `at_least` rows are ready, as
+    /// [`FrameLease::wait_rows`].
+    #[cfg(feature = "std")]
+    pub fn wait_rows(&self, at_least: u32, timeout: std::time::Duration) -> crate::ProgressWait {
+        self.progress()
+            .map_or(crate::ProgressWait::Complete, |progress| {
+                progress.wait(at_least, timeout)
+            })
+    }
+
     /// Another erased share: one atomic increment.
     pub fn share(&self) -> Self {
         self.core().refs.fetch_add(1, Ordering::Relaxed);

@@ -43,6 +43,8 @@ pub use gpu::{GpuOptions, group_of_node, open_error_status, open_error_status_wi
 pub use gpu::{fault_code_text, fault_status, fault_text};
 #[cfg(all(feature = "ring", target_os = "linux"))]
 pub use ring::{latest_value, next_value};
+#[cfg(all(feature = "daedalus", target_os = "linux"))]
+pub use styx_frame::{FrameProgressRef, ProgressState, ProgressWait};
 #[cfg(all(feature = "wgpu", target_os = "linux"))]
 pub use value::with_frames;
 #[cfg(all(feature = "plugin", target_os = "linux"))]

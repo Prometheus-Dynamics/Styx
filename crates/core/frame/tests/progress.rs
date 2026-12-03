@@ -111,3 +111,63 @@ fn a_wait_for_rows_sleeps_until_they_land_by_time() {
     let w = lease.progress().unwrap().wait(7, Duration::from_millis(1));
     assert_eq!(w, ProgressWait::TimedOut);
 }
+
+#[test]
+fn explicit_row_progress_wakes_wait_rows_and_resets_on_reacquire() {
+    let pool: FramePool = FramePool::host(1, BufferSize::new(64, 0)).unwrap();
+
+    // Complete frames report full height immediately without waiting.
+    let complete = pool.acquire(grey(10)).unwrap();
+    assert!(complete.progress().is_none());
+    assert_eq!(complete.rows_ready(), 8);
+    assert_eq!(
+        complete.wait_rows(8, Duration::ZERO),
+        ProgressWait::Complete
+    );
+    #[cfg(not(styx_portable_atomic))]
+    {
+        let erased = complete.erase();
+        assert_eq!(erased.rows_ready(), 8);
+        assert_eq!(erased.wait_rows(8, Duration::ZERO), ProgressWait::Complete);
+    }
+    drop(complete);
+
+    // Progressive frame driven explicitly by the producer.
+    let producer = pool.acquire_progressive(grey(11)).unwrap();
+    let consumer = producer.share();
+    assert_eq!(consumer.rows_ready(), 0);
+
+    let waiter = thread::spawn(move || {
+        let started = Instant::now();
+        let first = consumer.wait_rows(4, Duration::from_secs(20));
+        let done = consumer.wait_rows(8, Duration::from_secs(20));
+        (first, done, consumer.rows_ready(), started.elapsed())
+    });
+
+    thread::sleep(Duration::from_millis(25));
+    assert!(producer.advance_progress(2));
+    assert!(!producer.advance_progress(1), "monotonic: cannot regress");
+    assert!(producer.advance_progress(4));
+    assert_eq!(producer.rows_ready(), 4);
+    assert!(producer.advance_progress(100), "clamps to height - 1");
+    assert_eq!(producer.rows_ready(), 7);
+    assert!(!producer.advance_progress(100), "already at cap");
+
+    thread::sleep(Duration::from_millis(25));
+    assert!(producer.complete_progress());
+    assert!(!producer.advance_progress(7), "no advance after completion");
+
+    let (first, done, final_rows, took) = waiter.join().unwrap();
+    assert!(
+        matches!(first, ProgressWait::Rows(r) if r >= 4),
+        "{first:?}"
+    );
+    assert_eq!(done, ProgressWait::Complete);
+    assert_eq!(final_rows, 8);
+    assert!(took < Duration::from_secs(10), "woken without timeout");
+    drop(producer);
+
+    // Re-acquiring the slot clears explicit_rows back to 0.
+    let next = pool.acquire_progressive(grey(12)).unwrap();
+    assert_eq!(next.rows_ready(), 0);
+}

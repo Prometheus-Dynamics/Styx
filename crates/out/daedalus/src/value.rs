@@ -272,6 +272,35 @@ impl StyxFrame {
     pub fn import_len(&self) -> u64 {
         self.buffer().import_len
     }
+
+    /// The frame's row progress when handed out before completion
+    /// ([`styx_frame::FrameLease::progress`]). `None` for a complete frame or a frame created in
+    /// another build.
+    pub fn progress(&self) -> Option<styx_frame::FrameProgressRef<'_>> {
+        self.lease().and_then(ErasedLease::progress)
+    }
+
+    /// Rows ready to read from the top of the frame. Returns the full frame height for complete
+    /// frames (and across plugin boundaries), or the rows final so far for a progressive/sliced
+    /// frame.
+    pub fn rows_ready(&self) -> u32 {
+        self.lease()
+            .map_or_else(|| self.entry().height, ErasedLease::rows_ready)
+    }
+
+    /// Waits up to `timeout` until at least `at_least` rows are ready, or the frame completes or
+    /// fails. Returns [`styx_frame::ProgressWait::Complete`] immediately for complete frames (and
+    /// across plugin boundaries).
+    pub fn wait_rows(
+        &self,
+        at_least: u32,
+        timeout: std::time::Duration,
+    ) -> styx_frame::ProgressWait {
+        self.lease()
+            .map_or(styx_frame::ProgressWait::Complete, |lease| {
+                lease.wait_rows(at_least, timeout)
+            })
+    }
 }
 
 impl fmt::Debug for StyxFrame {

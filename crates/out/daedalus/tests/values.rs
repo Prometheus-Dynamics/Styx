@@ -161,3 +161,41 @@ fn uncached_hint_flows_through_styx_frame() {
         "custom uncached hint reaches StyxFrame"
     );
 }
+
+#[test]
+fn row_progress_flows_through_styx_frame() {
+    use std::time::Duration;
+    use styx_daedalus::ProgressWait;
+
+    let pool: FramePool<()> = FramePool::host(1, support::SIZE).unwrap();
+    let complete =
+        StyxFrame::from_lease(pool.acquire(support::entry(1)).unwrap(), support::SIZE).unwrap();
+    assert!(complete.progress().is_none());
+    assert_eq!(complete.rows_ready(), 64);
+    assert_eq!(
+        complete.wait_rows(64, Duration::ZERO),
+        ProgressWait::Complete
+    );
+    drop(complete);
+
+    let producer = pool.acquire_progressive(support::entry(2)).unwrap();
+    let frame = StyxFrame::from_lease(producer.share(), support::SIZE).unwrap();
+    assert!(frame.progress().is_some());
+    assert_eq!(frame.rows_ready(), 0);
+
+    let handle = std::thread::spawn(move || {
+        let mid = frame.wait_rows(32, Duration::from_secs(10));
+        let end = frame.wait_rows(64, Duration::from_secs(10));
+        (mid, end, frame.rows_ready())
+    });
+
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(producer.advance_progress(32));
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(producer.complete_progress());
+
+    let (mid, end, rows) = handle.join().unwrap();
+    assert!(matches!(mid, ProgressWait::Rows(r) if r >= 32), "{mid:?}");
+    assert_eq!(end, ProgressWait::Complete);
+    assert_eq!(rows, 64);
+}
