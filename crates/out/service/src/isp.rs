@@ -906,12 +906,15 @@ impl Stage {
                 Some(PathBuf::from(styx_tuning::BUNDLED_DIR)),
             );
             let found = search.find(ctx.slot.settings.tuning.as_deref());
+            let width = format.resolution.width.get();
             let height = format.resolution.height.get();
+            let col_step = if active == IspActive::Pisp { 2 } else { 1 };
+            let (row_step, _) = stats_steps(plan.stats.rows, width, height, col_step);
             crate::aaa::Aaa::new(
                 found.tuning.clone(),
                 found.describe(),
                 plan.stats.every,
-                stats_rows(plan.stats.rows, height),
+                row_step,
                 ctx.slot.aaa.take_warm(),
             )
         });
@@ -1159,12 +1162,16 @@ impl Stage {
         let Some(live) = self.live.as_mut() else {
             return;
         };
-        let rows = self.aaa.as_ref().map_or(1, |a| a.status().stats_rows);
+        let rows = self.plan.stats.rows;
+        let width = self.raw.resolution.width.get();
+        let height = self.raw.resolution.height.get();
         let config = live
             .input_form()
             .and_then(|form| form.stats_config(&self.raw).ok())
             .map(|mut c| {
-                c.row_step = rows;
+                let (row_step, col_step) = stats_steps(rows, width, height, c.col_step);
+                c.row_step = row_step;
+                c.col_step = col_step;
                 c
             });
         live.count_statistics(config.map(|c| styx_aaa::BayerStats::new(c, 0)));
@@ -1353,17 +1360,56 @@ fn soft_options(aaa: bool, width: u32, height: u32, rows: u32) -> Options {
             zones_x: (width / 2).clamp(1, 32),
             zones_y: (height / 2).clamp(1, 32),
             histogram_bins: 128,
-            row_step: stats_rows(rows, height),
+            row_step: stats_steps(rows, width, height, 1).0,
             ..StatsConfig::default()
         }),
         ..Options::default()
     }
 }
 
-/// The statistics' quad row step for `rows` (`aaa_stats_rows`) on a frame `height` rows high:
-/// at most the step that leaves every one of 32 zone rows a counted row.
-fn stats_rows(rows: u32, height: u32) -> u32 {
-    rows.min((height / 2 / 32).max(1)).max(1)
+/// Minimum counted quads per zone on a 32x32 grid so AWB (`min_pixels = 16`) and ALSC
+/// (`min_count = 10`) see every zone even when a few pixels saturate.
+const MIN_QUADS_PER_ZONE: u32 = 20;
+
+/// Minimum counted quads in any of `zones` zones along an axis of `quads` quads stepped by `step`,
+/// using the same `i * zones / quads` mapping as `styx_aaa::BayerStats`.
+fn min_axis_per_zone(quads: u32, zones: u32, step: u32) -> u32 {
+    let zones = zones.clamp(1, 32) as usize;
+    let quads = quads as usize;
+    let step = step.max(1) as usize;
+    if quads == 0 {
+        return 0;
+    }
+    let mut counts = [0u32; 32];
+    let mut i = 0;
+    while i < quads {
+        counts[i * zones / quads] += 1;
+        i += step;
+    }
+    counts[..zones].iter().copied().min().unwrap_or(0)
+}
+
+/// The statistics' `(row_step, col_step)` for `rows` (`aaa_stats_rows`) and default `max_col_step`
+/// on a `width` × `height` frame: never coarser than asked, every one of 32 zone rows gets at
+/// least one counted row, and on smaller frames `col_step` is tightened first (horizontal work is
+/// on rows already in cache) then `row_step` until every 32×32 zone has at least
+/// [`MIN_QUADS_PER_ZONE`] counted quads (or `(1, 1)` on frames too small to reach it).
+fn stats_steps(rows: u32, width: u32, height: u32, max_col_step: u32) -> (u32, u32) {
+    let quad_cols = width / 2;
+    let quad_rows = height / 2;
+    let mut row_step = rows.min((quad_rows / 32).max(1)).max(1);
+    let mut col_step = max_col_step.max(1);
+    let enough = |r: u32, c: u32| {
+        min_axis_per_zone(quad_cols, 32, c).saturating_mul(min_axis_per_zone(quad_rows, 32, r))
+            >= MIN_QUADS_PER_ZONE
+    };
+    while col_step > 1 && !enough(row_step, col_step) {
+        col_step -= 1;
+    }
+    while row_step > 1 && !enough(row_step, col_step) {
+        row_step -= 1;
+    }
+    (row_step, col_step)
 }
 
 /// The raw statistics' black level: the settings' (normalised), in the counted samples' units.
@@ -1615,5 +1661,52 @@ mod pace_tests {
         assert_eq!(dims(&half, 1280, 800), (640, 400));
         assert_eq!(dims(&half, 1280, 720), (640, 360));
         assert_eq!(dims(&half, 640, 400), (320, 200));
+    }
+
+    #[test]
+    fn stats_steps_keeps_awb_and_alsc_zones_populated_on_640x400_and_fast_on_720p_800p() {
+        // 1280x800 and 1280x720 keep the fast default (row_step=4, col_step=2).
+        assert_eq!(stats_steps(4, 1280, 800, 2), (4, 2));
+        assert_eq!(stats_steps(4, 1280, 720, 2), (4, 2));
+        // 640x400 tightens col_step to 1 and row_step to 3 so every 32x32 zone has >= 20 quads.
+        assert_eq!(stats_steps(4, 640, 400, 2), (3, 1));
+        assert_eq!(stats_steps(4, 640, 400, 1), (3, 1));
+        // Tiny test frames floor cleanly at (1, 1).
+        assert_eq!(stats_steps(4, 320, 40, 2), (1, 1));
+
+        // End-to-end BayerStats verification across all 1024 (32x32) zones for 640x400, 1280x720,
+        // and 1280x800: every single zone meets AWB min_pixels (>= 16) and MIN_QUADS_PER_ZONE (>= 20).
+        for (w, h) in [(640, 400), (1280, 720), (1280, 800)] {
+            let mut cfg = styx_aaa::BayerStatsConfig::new(w, h, styx_aaa::Cfa::Bggr, 10);
+            let (row_step, col_step) = stats_steps(4, w, h, cfg.col_step);
+            cfg.row_step = row_step;
+            cfg.col_step = col_step;
+            let mut acc = styx_aaa::BayerStats::new(cfg, 64);
+            let row = vec![256u16; w as usize];
+            for y in 0..h as usize {
+                if acc.wants(y) {
+                    acc.add_row(y, &row);
+                }
+            }
+            let mut stats = styx_aaa::Statistics::new(
+                styx_aaa::ZoneGrid::new(0, 0),
+                None,
+                styx_aaa::Histogram::default(),
+                None,
+            );
+            acc.finish_into(&mut stats);
+            assert_eq!(stats.colour.zones.len(), 32 * 32);
+            let min_counted = stats
+                .colour
+                .zones
+                .iter()
+                .map(|z| z.counted)
+                .min()
+                .unwrap_or(0);
+            assert!(
+                min_counted >= 20,
+                "{w}x{h} (row_step={row_step}, col_step={col_step}) min_counted={min_counted} < 20"
+            );
+        }
     }
 }
