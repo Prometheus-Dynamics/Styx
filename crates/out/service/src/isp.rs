@@ -1113,6 +1113,8 @@ impl Stage {
         if made {
             self.show_fallback_and_left_out(ctx.slot, route);
             self.aaa_step(ctx, raw);
+        } else {
+            self.aaa_sync_controls(ctx, raw);
         }
         self.show(ctx.slot);
     }
@@ -1198,27 +1200,51 @@ impl Stage {
         aaa.soft_counted = false;
         aaa.made(counted);
         if counted {
-            let fps = ctx.slot.settings.fps_milli.unwrap_or(0);
-            if aaa.step(&ctx.slot.aaa, raw.id(), raw.meta(), fps, &mut self.settings) {
-                if let Some(soft) = self.soft.as_mut()
-                    && crate::aaa::moved(&self.soft_applied, &self.settings)
-                {
-                    match soft.apply(&self.settings) {
-                        Ok(()) => self.soft_applied.clone_from(&self.settings),
-                        Err(e) => {
-                            self.reason.clear();
-                            self.reason.push_str("soft ISP: settings: ");
-                            self.reason.push_str(&e.to_string());
-                            self.reason_at_ns = styx_socket::clock_ns();
-                        }
-                    }
-                }
-                if let Some(live) = self.live.as_mut() {
-                    set_stats_black(live, &self.settings);
-                }
+            self.apply_aaa_step(ctx, raw);
+        }
+        if let Some(aaa) = self.aaa.as_ref() {
+            ctx.slot.set_aaa(aaa.status());
+        }
+    }
+
+    /// When a frame was refused (`!made`), still pick up any control changes on `ctx.slot.aaa`
+    /// using the retained statistics so a setting update can never permanently stall the ISP loop.
+    fn aaa_sync_controls(&mut self, ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) {
+        if self
+            .aaa
+            .as_ref()
+            .is_some_and(|aaa| aaa.has_control_changes(&ctx.slot.aaa))
+        {
+            self.apply_aaa_step(ctx, raw);
+            if let Some(aaa) = self.aaa.as_ref() {
+                ctx.slot.set_aaa(aaa.status());
             }
         }
-        ctx.slot.set_aaa(aaa.status());
+    }
+
+    fn apply_aaa_step(&mut self, ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) {
+        let Some(aaa) = self.aaa.as_mut() else {
+            return;
+        };
+        let fps = ctx.slot.settings.fps_milli.unwrap_or(0);
+        if aaa.step(&ctx.slot.aaa, raw.id(), raw.meta(), fps, &mut self.settings) {
+            if let Some(soft) = self.soft.as_mut()
+                && crate::aaa::moved(&self.soft_applied, &self.settings)
+            {
+                match soft.apply(&self.settings) {
+                    Ok(()) => self.soft_applied.clone_from(&self.settings),
+                    Err(e) => {
+                        self.reason.clear();
+                        self.reason.push_str("soft ISP: settings: ");
+                        self.reason.push_str(&e.to_string());
+                        self.reason_at_ns = styx_socket::clock_ns();
+                    }
+                }
+            }
+            if let Some(live) = self.live.as_mut() {
+                set_stats_black(live, &self.settings);
+            }
+        }
     }
 
     /// Opens the back end again for a try, after it was lost (or never opened).

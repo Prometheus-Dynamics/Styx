@@ -399,6 +399,16 @@ fn apply(
     be.set_ccm(s.ccm);
     fill_gamma_points(s.gamma.as_ref(), gamma);
     be.set_gamma_curve(gamma);
+    // Lemnos's `prepare_into` refuses an all-zero gamma LUT as an unconfigured block. When
+    // brightness/contrast collapses the whole curve to black (for example `brightness = -1.0`),
+    // raise the final knot by 1 LSB on the 16-bit scale (still 0 in 8-bit) with matching slope
+    // from the previous knot so the curve stays monotonic and valid while outputting black.
+    let lut = &mut be.config_mut().gamma.lut;
+    if lut.iter().all(|&v| v == 0) {
+        let last = lut.len() - 1;
+        lut[last - 1] |= 1 << 16;
+        lut[last] = 1;
+    }
     // The tone curve is always on: the library's template leaves its block enable off.
     let rgb = be.config().global.rgb_enables | rgb_enable::GAMMA;
     be.config_mut().global.rgb_enables = rgb;
@@ -544,4 +554,77 @@ fn set_box_half(be: &mut BackEnd) {
     be.set_resample_filter(Branch::One, &styx_lemnos::pisp::be::ops::BOX2);
     rgb |= rgb_enable::resample(1);
     be.config_mut().global.rgb_enables = rgb;
+}
+
+#[cfg(test)]
+mod gamma_tests {
+    use super::*;
+    use std::time::Duration;
+    use styx_aaa::algos::Contrast;
+    use styx_aaa::tuning::ContrastTuning;
+    use styx_aaa::{Algorithm, FrameMetadata, Params, StatsAccumulator};
+    use styx_format::{FourCc, Resolution};
+
+    #[test]
+    fn extreme_brightness_and_contrast_curves_prepare_cleanly_for_pisp() {
+        let res = Resolution::new(640, 400).expect("non-empty");
+        let raw = MediaFormat::with_defaults(FourCc::BGGR10P, res);
+        let out_media = MediaFormat::with_defaults(FourCc::NV12, res);
+        let input = crate::InputForm::of(&raw)
+            .expect("form")
+            .image(&raw)
+            .expect("image");
+        let output = Output {
+            media: out_media,
+            stride_align: 64,
+        };
+        let geometry = Geometry {
+            input,
+            bayer: BayerOrder::Bggr,
+            outputs: [output, output],
+            tdn: None,
+            slice_at: None,
+        };
+        let mut builder = BackEndBuilder::new(&geometry).expect("builder");
+
+        let mut acc = StatsAccumulator::new(4, 4, 64, 0.99);
+        for zy in 0..4 {
+            for zx in 0..4 {
+                acc.add(zx, zy, 0.25, 0.25, 0.25);
+            }
+        }
+        let stats = acc.finish();
+        let mut contrast_algo = Contrast::new(ContrastTuning::default());
+
+        for (brightness, contrast) in [
+            (-1.0, 1.0),
+            (-0.98, 1.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (-0.5, 0.0),
+        ] {
+            let mut meta = FrameMetadata::new(1, Duration::from_millis(4), 1.0, Duration::ZERO);
+            meta.controls.brightness = brightness;
+            meta.controls.contrast = contrast;
+            let mut params = Params::default();
+            contrast_algo.process(&stats, &meta, &mut params);
+
+            let mut settings = IspSettings::neutral(0.0);
+            settings.gamma = params.gamma;
+            builder.update(&settings, 4000.0).unwrap_or_else(|e| {
+                panic!("pisp prepare failed for brightness={brightness}, contrast={contrast}: {e}")
+            });
+            let lut = &builder.config().config.gamma.lut;
+            assert!(
+                lut.iter().any(|&v| v != 0),
+                "gamma LUT must stay non-zero for PiSP (brightness={brightness}, contrast={contrast})"
+            );
+            if brightness == -1.0 {
+                // Still black (<= 1 LSB on the 16-bit scale -> 0 in 8-bit) and monotonic.
+                assert!(lut.iter().all(|&v| (v & 0xffff) <= 1), "{lut:?}");
+                assert_eq!(lut[lut.len() - 2] >> 16, 1);
+                assert_eq!(lut[lut.len() - 1] & 0xffff, 1);
+            }
+        }
+    }
 }

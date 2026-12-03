@@ -380,6 +380,11 @@ impl Link {
         due(*manual_gain, posted_gain, Control::Gain);
     }
 
+    /// Current sequence counter of the link's controls (increments on every `set` or `manual`).
+    fn seq(&self) -> u64 {
+        lock(&self.state).seq
+    }
+
     /// The ISP thread: the controls, copied into `into` when they changed since `seen`; the
     /// sensor's timing; and the manual exposure and gain with the frame each is manual from.
     fn read(&self, seen: &mut u64, into: &mut Controls) -> Read {
@@ -532,6 +537,11 @@ impl Aaa {
         } else {
             self.since.saturating_add(1)
         };
+    }
+
+    /// Whether any control on `link` changed since the last [`Self::step`].
+    pub(crate) fn has_control_changes(&self, link: &Link) -> bool {
+        link.seq() != self.seen
     }
 
     /// The status as the loop has it now.
@@ -967,12 +977,16 @@ mod tests {
         };
 
         let mut neutral = IspSettings::neutral(0.0);
+        assert!(aaa.has_control_changes(&link));
         assert!(aaa.step(&link, 1, &raw, 120_000, &mut neutral));
+        assert!(!aaa.has_control_changes(&link));
         let y0 = neutral.gamma.as_ref().expect("gamma").eval(0.18);
 
         link.set("brightness", "0.25").expect("brightness +0.25");
+        assert!(aaa.has_control_changes(&link));
         let mut brighter = neutral.clone();
         assert!(aaa.step(&link, 2, &raw, 120_000, &mut brighter));
+        assert!(!aaa.has_control_changes(&link));
         let y_hi = brighter.gamma.as_ref().expect("gamma").eval(0.18);
         assert!(moved(&neutral, &brighter), "gamma shift marks ISP dirty");
         assert!(
@@ -989,5 +1003,15 @@ mod tests {
             ((y0 - y_lo) - 0.25).abs() < 0.01,
             "expected -0.25 gamma shift: {y0} -> {y_lo}"
         );
+
+        // Extreme -1.0 and +1.0 step cleanly and mark changes for recovery.
+        for (frame, val) in [(4, "-1.0"), (5, "1.0"), (6, "0.0")] {
+            link.set("brightness", val).expect(val);
+            assert!(aaa.has_control_changes(&link));
+            let mut next = darker.clone();
+            assert!(aaa.step(&link, frame, &raw, 120_000, &mut next));
+            assert!(!aaa.has_control_changes(&link));
+            darker = next;
+        }
     }
 }
