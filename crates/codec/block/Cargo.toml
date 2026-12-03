@@ -32,8 +32,6 @@ lemnosd = { workspace = true }
 lemnos-host = { workspace = true }
 lemnos-sim = { workspace = true }
 lemnos-hal = { workspace = true, features = ["std", "mock"] }
-# Stream memory for the simulated boards, and whether this host has a dma-heap.
-styx-sim = { path = "../../camera/sim" }
 
 [lints]
 workspace = true

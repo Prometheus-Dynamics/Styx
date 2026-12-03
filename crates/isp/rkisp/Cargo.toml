@@ -21,11 +21,7 @@ lemnos-core = { workspace = true, features = ["std"] }
 [dev-dependencies]
 tempfile = { workspace = true }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-# The simulated backend: lemnosd in this process with a simulated job ISP (test only).
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
-styx-sim = { path = "../../camera/sim" }
+lemnos-camera-sim = { workspace = true }
 
 [lints]
 workspace = true

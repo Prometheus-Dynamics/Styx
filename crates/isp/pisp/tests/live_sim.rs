@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lemnos_camera_sim::{Memory as SimMemory, Pace, Sim};
+use lemnos_camera_sim::{Memory as SimMemory, Pace, Sim, SimBuffers};
 use lemnos_contract_camera_isp::{CameraIsp, IspInput};
 use lemnos_contract_camera_receiver::BayerOrder as ContractBayer;
 use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
@@ -19,7 +19,15 @@ use styx_lemnos::{Client, DeviceEntry};
 use styx_pisp::pisp::format::{compute_stride_align, formats};
 use styx_pisp::pisp::uapi::{BayerOrder, ImageFormatConfig};
 use styx_pisp::{Geometry, IspSettings, LiveIsp, LiveJob, Output, PispError};
-use styx_sim::memory::dma_buf_case;
+
+fn dma_buf_case(case: &str) -> bool {
+    if SimBuffers::dma_heap().is_some() {
+        true
+    } else {
+        styx_frame::dma_case::unavailable(case, "this host has no usable dma-heap");
+        false
+    }
+}
 
 /// Frames the first case posts, and the frames the busy case adds.
 const FRAMES: u64 = 12;

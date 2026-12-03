@@ -9,7 +9,7 @@
 //! which the session maps writable and writes each bitstream into. The second run needs a
 //! dma-heap this user may allocate from (see `styx_frame::dma_case` for a host without one).
 
-use crate::sim;
+use crate::sim::{self, Memory, dma_buf_case};
 
 use std::time::Duration;
 
@@ -20,7 +20,6 @@ use styx_codec_api::{CodecError, Decoder, FourCc};
 use styx_format::{MediaFormat, Resolution};
 use styx_frame::{FrameEntry, Layouts, MemoryKind, PlaneLayout, copy_counters, packed_layouts};
 use styx_lemnos::Client;
-use styx_sim::memory::{Memory, dma_buf_case};
 
 #[test]
 fn decode_jobs_run_on_the_simulated_block_and_the_pictures_come_back_with_no_copies() {

@@ -21,17 +21,55 @@
 //! serve wait for the next job after it publishes a completion, so a test can post the next job
 //! at the moment it chooses.
 
+use std::fs::File;
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
+use lemnos_host::board::{DEFAULT_HEAP, parse};
 use lemnos_host::{Options, entry};
 use lemnos_sim::SimBoard;
 use lemnosd::{Config as ServiceConfig, Service};
 use styx_block::hevc;
-use styx_sim::memory::Memory;
+
+/// What a simulated board's streams are made of.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Memory {
+    #[default]
+    Shared,
+    DmaBuf,
+}
+
+impl Memory {
+    pub const fn line(self) -> &'static str {
+        match self {
+            Self::Shared => "",
+            Self::DmaBuf => "memory = \"dma-buf\"\n",
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn dma_buf_case(case: &str) -> bool {
+    let path = format!("/dev/dma_heap/{DEFAULT_HEAP}");
+    let res = File::open(&path)
+        .map_err(|e| format!("{path} is not openable here: {e}"))
+        .and_then(|heap| {
+            lemnos_linux_sys::dma_heap::allocate(heap.as_fd(), 4096)
+                .map(drop)
+                .map_err(|e| format!("{path} gives no buffer: {e}"))
+        });
+    match res {
+        Ok(()) => true,
+        Err(why) => {
+            styx_frame::dma_case::unavailable(case, &why);
+            false
+        }
+    }
+}
 
 use lemnos_contract_codec_block::work::Work;
 use lemnos_contract_codec_block::{

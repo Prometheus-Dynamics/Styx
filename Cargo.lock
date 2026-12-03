@@ -4084,7 +4084,6 @@ dependencies = [
  "styx-frame",
  "styx-h264",
  "styx-lemnos",
- "styx-sim",
  "tempfile",
 ]
 
@@ -4380,18 +4379,15 @@ dependencies = [
 name = "styx-k230"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
  "lemnos-contract-camera-isp",
  "lemnos-core",
- "lemnos-host",
- "lemnos-sim",
- "lemnosd",
  "serde_json",
  "styx-aaa",
  "styx-format",
  "styx-frame",
  "styx-lemnos",
  "styx-settings",
- "styx-sim",
  "styx-soft",
  "tempfile",
 ]
@@ -4593,7 +4589,6 @@ dependencies = [
  "styx-frame",
  "styx-lemnos",
  "styx-settings",
- "styx-sim",
  "styx-simd",
  "tempfile",
 ]
@@ -4635,18 +4630,15 @@ dependencies = [
 name = "styx-rkisp"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
  "lemnos-contract-camera-isp",
  "lemnos-core",
- "lemnos-host",
- "lemnos-sim",
- "lemnosd",
  "serde_json",
  "styx-aaa",
  "styx-format",
  "styx-frame",
  "styx-lemnos",
  "styx-settings",
- "styx-sim",
  "tempfile",
 ]
 
@@ -4659,13 +4651,13 @@ dependencies = [
  "lemnos-hal",
  "lemnos-host",
  "lemnos-linux-stream",
+ "lemnos-linux-sys",
  "lemnos-sim",
  "lemnosd",
  "styx-codec-api",
  "styx-format",
  "styx-frame",
  "styx-lemnos",
- "styx-sim",
  "styx-simd",
  "tempfile",
 ]
@@ -4734,18 +4726,6 @@ dependencies = [
  "serde_json",
  "styx-aaa",
  "styx-format",
-]
-
-[[package]]
-name = "styx-sim"
-version = "2.0.2-dev"
-dependencies = [
- "lemnos-contract-camera-isp",
- "lemnos-core",
- "lemnos-hal",
- "lemnos-host",
- "lemnos-linux-sys",
- "styx-frame",
 ]
 
 [[package]]

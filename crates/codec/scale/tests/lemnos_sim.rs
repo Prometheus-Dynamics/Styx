@@ -4,7 +4,7 @@
 //! converter opens its job stream, writes the input image, posts the job and takes the completion;
 //! every output is compared with the software path's scalar reference.
 
-use crate::sim;
+use crate::sim::{self, Memory, dma_buf_case};
 use crate::support;
 
 use std::path::PathBuf;
@@ -17,7 +17,6 @@ use lemnosd::{Config, Service};
 use styx_codec_api::{CodecKind, Converter, Implementation, Registry, Request, Verdict};
 use styx_format::FourCc;
 use styx_scale::{Lemnos, Path, Software, reason, register_lemnos, register_software};
-use styx_sim::memory::{Memory, dma_buf_case};
 
 const CLIENT: &str = "styx-scale-test";
 

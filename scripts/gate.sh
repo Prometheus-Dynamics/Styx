@@ -726,9 +726,8 @@ checks_lane() {
   fi
   # One lock per outside repository: crates name git dependencies through the workspace only.
   step "git dependencies are named in the workspace only" 60 no_match -n -E '(git|rev) = ' crates/*/*/Cargo.toml
-  # One simulated camera: the sensor, receiver and ISP drivers are defined in styx-sim only (S0/X15);
-  # a test needs one from `styx_sim::paced` (free-running) or `styx_sim::SimCamera` (lock-step).
-  step "one definition of the simulated camera drivers" 60 sim_drivers_outside_sim
+  # No simulated camera/ISP drivers in Styx (S1/S3): tests use Lemnos's `lemnos-camera-sim`.
+  step "no simulated camera/ISP drivers in crates/" 60 sim_drivers_outside_sim
   # Every tests/*.rs file is built: a crate that lists its test binaries (tests/all.rs) leaves none out.
   step "every test file is in a test binary" 60 python3 scripts/test-layout.py files
   # A merged test binary runs its tests as threads of one process under cargo test. A file in one

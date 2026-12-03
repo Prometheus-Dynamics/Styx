@@ -7,14 +7,52 @@
 //! software path checks the protocol, the layout and the copies, not a second implementation of
 //! the arithmetic.
 
+use std::fs::File;
+use std::os::fd::AsFd;
+
 use lemnos_contract_image_scaler::{
     Counters, Filter as JobFilter, ImageScaler, JOB_BYTES, MAX_STREAM_NAME, ScaleJob, ScalerInfo,
 };
 use lemnos_core::{Config, Decode, Lifecycle, Reader, Result, Status, StreamHandle, driver};
 use lemnos_hal::blocks::StreamFrame;
+use lemnos_host::board::DEFAULT_HEAP;
 use styx_format::{FourCc, plane_geometry};
 use styx_scale::{Filter, Path, layout, resample};
-use styx_sim::memory::Memory;
+
+/// What a simulated board's streams are made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Memory {
+    #[default]
+    Shared,
+    DmaBuf,
+}
+
+impl Memory {
+    pub const fn line(self) -> &'static str {
+        match self {
+            Self::Shared => "",
+            Self::DmaBuf => "memory = \"dma-buf\"\n",
+        }
+    }
+}
+
+pub fn dma_buf_case(case: &str) -> bool {
+    let path = format!("/dev/dma_heap/{DEFAULT_HEAP}");
+    let res = File::open(&path)
+        .map_err(|e| format!("{path} is not openable here: {e}"))
+        .and_then(|heap| {
+            lemnos_linux_sys::dma_heap::allocate(heap.as_fd(), 4096)
+                .map(drop)
+                .map_err(|e| format!("{path} gives no buffer: {e}"))
+        });
+    match res {
+        Ok(()) => true,
+        Err(why) => {
+            styx_frame::dma_case::unavailable(case, &why);
+            false
+        }
+    }
+}
 
 /// The formats the simulated scaler takes. R8 is left out, so a test can see a refused format.
 pub const FORMATS: [FourCc; 7] = [
