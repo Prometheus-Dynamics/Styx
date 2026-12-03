@@ -52,8 +52,8 @@ const LEAD: u64 = ISSUE_LATENCY as u64 + 2;
 /// matrix, curve and tables).
 pub(crate) const SETTLE: f64 = 1.0 / 512.0;
 
-/// The names of the controls only the 3A loop has, as `set` and `controls` take them.
-pub const NAMES: [&str; 9] = [
+/// The names of the controls the 3A loop exposes, as `set` and `controls` take them.
+pub const NAMES: [&str; 10] = [
     "ae",
     "ev",
     "ae_exposure_max_us",
@@ -63,6 +63,7 @@ pub const NAMES: [&str; 9] = [
     "blue_gain",
     "colour_temperature",
     "flicker",
+    "brightness",
 ];
 
 /// What the status says the loop is doing (`isp_3a`, `ae_state`, `awb_gains`, ...).
@@ -223,6 +224,16 @@ impl Link {
                     _ => return Err(bad(name, "off, 50, 60 or auto")),
                 };
             }
+            "brightness" => {
+                c.brightness = match value {
+                    "auto" => 0.0,
+                    v => v
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+                        .ok_or_else(|| bad(name, "a value from -1 to 1, or auto"))?,
+                };
+            }
             _ => return Err(format!("no control named {name}")),
         }
         s.seq += 1;
@@ -272,6 +283,7 @@ impl Link {
             "blue_gain" => opt(c.colour_gains.map(|g| (g.1 * 1000.0).round() as u64)),
             "colour_temperature" => opt(c.colour_temperature.map(|k| k.round() as u64)),
             "flicker" => flicker_name(c.flicker).to_string(),
+            "brightness" => format!("{:.2}", c.brightness),
             _ => "-".to_string(),
         }
     }
@@ -824,14 +836,26 @@ mod tests {
             ("red_gain", "1800"),
             ("blue_gain", "1500"),
             ("flicker", "50"),
+            ("brightness", "-0.5"),
         ] {
             link.set(name, value).expect(name);
             assert_eq!(
                 link.shown(name),
-                if name == "ev" { "-1.50" } else { value },
+                match name {
+                    "ev" => "-1.50",
+                    "brightness" => "-0.50",
+                    _ => value,
+                },
                 "{name}"
             );
         }
+        link.set("brightness", "0.5").expect("brightness +0.5");
+        assert_eq!(link.shown("brightness"), "0.50");
+        link.set("brightness", "0").expect("brightness 0");
+        assert_eq!(link.shown("brightness"), "0.00");
+        link.set("brightness", "-0.25").expect("brightness -0.25");
+        link.set("brightness", "auto").expect("brightness auto");
+        assert_eq!(link.shown("brightness"), "0.00");
         assert_eq!(link.shown("awb"), "off", "manual gains turn AWB off");
         link.set("colour_temperature", "auto").expect("auto");
         link.set("red_gain", "auto").expect("auto");
@@ -848,6 +872,10 @@ mod tests {
             ("ae_gain_max", "0"),
             ("flicker", "55"),
             ("colour_temperature", "100"),
+            ("brightness", "-1.5"),
+            ("brightness", "1.5"),
+            ("brightness", "nan"),
+            ("brightness", "inf"),
             ("nope", "1"),
         ] {
             assert!(link.set(name, value).is_err(), "{name} {value}");
@@ -917,5 +945,49 @@ mod tests {
         assert!(us <= 8000, "within the frame: {us}");
         // AE runs (a scene this dark pins it at its limits, which counts as settled).
         assert!(aaa.status().ae && aaa.status().ae_settled.is_some());
+    }
+
+    #[test]
+    fn brightness_shifts_the_gamma_curve_through_the_loop_even_with_ae_off() {
+        let link = Link::default();
+        link.set_timing(Some(timing()));
+        link.set("ae", "off").expect("ae off");
+        let mut aaa = Aaa::new(Tuning::default(), "defaults".into(), 1, 2, None);
+        let mut acc = styx_aaa::StatsAccumulator::new(4, 4, 64, 0.99);
+        for zy in 0..4 {
+            for zx in 0..4 {
+                acc.add(zx, zy, 0.25, 0.25, 0.25);
+            }
+        }
+        aaa.stats = acc.finish();
+        let raw = styx_controls::FrameMetadata {
+            exposure_us: 4000,
+            analogue_gain_milli: 1000,
+            ..styx_controls::FrameMetadata::default()
+        };
+
+        let mut neutral = IspSettings::neutral(0.0);
+        assert!(aaa.step(&link, 1, &raw, 120_000, &mut neutral));
+        let y0 = neutral.gamma.as_ref().expect("gamma").eval(0.18);
+
+        link.set("brightness", "0.25").expect("brightness +0.25");
+        let mut brighter = neutral.clone();
+        assert!(aaa.step(&link, 2, &raw, 120_000, &mut brighter));
+        let y_hi = brighter.gamma.as_ref().expect("gamma").eval(0.18);
+        assert!(moved(&neutral, &brighter), "gamma shift marks ISP dirty");
+        assert!(
+            ((y_hi - y0) - 0.25).abs() < 0.01,
+            "expected +0.25 gamma shift: {y0} -> {y_hi}"
+        );
+
+        link.set("brightness", "-0.25").expect("brightness -0.25");
+        let mut darker = brighter.clone();
+        assert!(aaa.step(&link, 3, &raw, 120_000, &mut darker));
+        let y_lo = darker.gamma.as_ref().expect("gamma").eval(0.18);
+        assert!(moved(&brighter, &darker), "gamma shift marks ISP dirty");
+        assert!(
+            ((y0 - y_lo) - 0.25).abs() < 0.01,
+            "expected -0.25 gamma shift: {y0} -> {y_lo}"
+        );
     }
 }

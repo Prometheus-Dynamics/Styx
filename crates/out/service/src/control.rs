@@ -12,7 +12,7 @@
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
 //! | `frame <id>` | `frame id=.. timestamp_ns=.. exposure_us=.. gain_milli=..` for the last frame, then `ok` (`err` before any frame) |
-//! | `set <id> <control> <value> <frame>` | `ok` once the backend took the update. `<value>` is a number, `auto`, `on` or `off`. The update applies from `<frame>`. With `aaa`, `<control>` may also be one of the 3A loop's (`ae`, `ev`, `ae_exposure_max_us`, `ae_gain_max`, `awb`, `red_gain`, `blue_gain`, `colour_temperature`, `flicker`: from the next frame the loop processes); `exposure` and `gain` with a number are manual from `<frame>`, and `auto` gives them back to the loop |
+//! | `set <id> <control> <value> <frame>` | `ok` once the backend took the update. `<value>` is a number, `auto`, `on` or `off`. The update applies from `<frame>`. With `aaa`, `<control>` may also be one of the 3A loop's (`ae`, `ev`, `ae_exposure_max_us`, `ae_gain_max`, `awb`, `red_gain`, `blue_gain`, `colour_temperature`, `flicker`, `brightness`: from the next frame the loop processes); `exposure` and `gain` with a number are manual from `<frame>`, and `auto` gives them back to the loop |
 //! | `start <id>` / `stop <id>` | `ok`. Starts or stops the camera by hand |
 //! | `modes <id>` | one `mode <i> <W>x<H> max_fps=.. bits=.. format=..[ current]` line per sensor mode (`max_fps` is its shortest frame's rate), then `ok`. A native camera lists them once it has opened. A V4L2 camera lists its node's formats and sizes once it has opened: a `mode` line per listed size (`max_fps` is the shortest interval's rate) and a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..[ current]` line per stepwise or continuous range (`max_fps` at its smallest size); `-` is a value the driver or the format does not give (no interval, a compressed format's bits). A recording and libcamera answer `err` |
 //! | `mode <id> <W>x<H>[@fps] [format]` | a run-time mode switch (see `mode`): `switched mode=.. size=.. fps=.. format=.. generation=.. aaa=<seeded\|cold\|off>` once the new mode's first frame is published, then `ok`; on a camera not streaming, `pending size=.. fps=.. format=..` then `ok` (its next start takes it). Refused (`err`, nothing changes) for a size, format or rate no listed mode has, for a recording, and while a switch is in progress (`is switching`); a mode that does not start answers `err mode .. did not start: <why>; back on <mode before>` and the camera streams on in the mode before |
@@ -271,48 +271,25 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
             let Some(frame) = frame.parse::<u64>().ok() else {
                 return vec!["err the frame must be a number".to_string()];
             };
-            if crate::aaa::NAMES.contains(control) {
+            let standard = control_named(control);
+            if crate::aaa::NAMES.contains(control) && standard.is_none() {
                 return with_slot(shared, id, |slot| set_aaa(slot, control, value));
             }
-            let Some(control) = control_named(control) else {
+            if crate::aaa::NAMES.contains(control) {
+                return with_slot(shared, id, |slot| {
+                    if slot.settings.aaa == Some(true) {
+                        return set_aaa(slot, control, value);
+                    }
+                    set_standard(slot, standard.expect("checked"), value, frame)
+                });
+            }
+            let Some(control) = standard else {
                 return vec![format!("err no control named {}", clip(control))];
             };
-            let Some(value) = parse_value(value) else {
-                return vec!["err the value must be a number, auto, on or off".to_string()];
-            };
-            let update = Update {
-                control,
-                value,
-                frame,
-            };
-            with_slot(shared, id, |slot| {
-                let (info, _) = slot.controls_info();
-                let Some(standard) = info.standard(control) else {
-                    return vec![format!("err the camera has no control {}", control.name())];
-                };
-                let looped = slot.settings.aaa == Some(true)
-                    && matches!(control, Control::Exposure | Control::Gain);
-                if looped && value == ControlValue::Auto {
-                    // Back to the 3A loop: nothing to post.
-                    return match slot.aaa.manual(control, value, frame) {
-                        Ok(_) => {
-                            slot.controls_changed();
-                            vec!["ok".to_string()]
-                        }
-                        Err(e) => vec![format!("err {}", one_line(&e))],
-                    };
-                }
-                if let Err(refusal) = standard.check(value) {
-                    return vec![format!("err {refusal}")];
-                }
-                if looped && let Err(e) = slot.aaa.manual(control, value, frame) {
-                    return vec![format!("err {}", one_line(&e))];
-                }
-                set(slot, update)
-            })
+            with_slot(shared, id, |slot| set_standard(slot, control, value, frame))
         }
         ("help", []) => vec![
-            "list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, awb, red_gain, blue_gain, colour_temperature, flicker"
+            "list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, awb, red_gain, blue_gain, colour_temperature, flicker, brightness"
                 .to_string(),
             "ok".to_string(),
         ],
@@ -334,6 +311,40 @@ fn with_slot(shared: &Arc<Shared>, id: &str, f: impl FnOnce(&Slot) -> Vec<String
         Some(slot) => f(&slot),
         None => vec![format!("err no camera {}", clip(id))],
     }
+}
+
+fn set_standard(slot: &Slot, control: Control, value: &str, frame: u64) -> Vec<String> {
+    let Some(value) = parse_value(value) else {
+        return vec!["err the value must be a number, auto, on or off".to_string()];
+    };
+    let update = Update {
+        control,
+        value,
+        frame,
+    };
+    let (info, _) = slot.controls_info();
+    let Some(standard) = info.standard(control) else {
+        return vec![format!("err the camera has no control {}", control.name())];
+    };
+    let looped =
+        slot.settings.aaa == Some(true) && matches!(control, Control::Exposure | Control::Gain);
+    if looped && value == ControlValue::Auto {
+        // Back to the 3A loop: nothing to post.
+        return match slot.aaa.manual(control, value, frame) {
+            Ok(_) => {
+                slot.controls_changed();
+                vec!["ok".to_string()]
+            }
+            Err(e) => vec![format!("err {}", one_line(&e))],
+        };
+    }
+    if let Err(refusal) = standard.check(value) {
+        return vec![format!("err {refusal}")];
+    }
+    if looped && let Err(e) = slot.aaa.manual(control, value, frame) {
+        return vec![format!("err {}", one_line(&e))];
+    }
+    set(slot, update)
 }
 
 /// `set` of one of the 3A loop's own controls (`aaa::NAMES`): from the next frame the loop takes.
@@ -362,6 +373,7 @@ fn aaa_lines(slot: &Slot) -> impl Iterator<Item = String> + '_ {
             "ae_exposure_max_us" => ("us", "unknown", "auto", "true"),
             "ae_gain_max" | "red_gain" | "blue_gain" => ("milli", "unknown", "auto", "true"),
             "colour_temperature" => ("K", "1000..20000", "auto", "true"),
+            "brightness" => ("-", "-1..1", "0.00", "true"),
             _ => ("-", "off|50|60|auto", "off", "true"),
         };
         format!(
@@ -610,6 +622,10 @@ fn controls(slot: &Slot) -> Vec<String> {
     out.push(format!("seq {seq}"));
     let looped = slot.settings.aaa == Some(true);
     for standard in &info.standard {
+        if looped && standard.control == Control::Brightness {
+            // Driven by the 3A loop's gamma curve (`aaa_lines`) while `aaa` runs.
+            continue;
+        }
         let mut standard = *standard;
         let value = match current {
             // With the 3A loop, exposure and gain left to it read `auto`.

@@ -479,6 +479,7 @@ fn manual_values_win_from_their_frame_and_auto_gives_them_back() {
         "blue_gain",
         "colour_temperature",
         "flicker",
+        "brightness",
     ] {
         assert!(
             controls
@@ -487,6 +488,26 @@ fn manual_values_win_from_their_frame_and_auto_gives_them_back() {
             "{name} is listed: {controls:?}"
         );
     }
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} brightness 0.5 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} brightness -0.5 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} brightness 0 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} brightness auto 0")),
+        vec!["ok"]
+    );
+    assert!(
+        ask(&rig.control, &format!("set {CAMERA} brightness 1.5 0"))[0].starts_with("err "),
+        "out-of-range brightness is refused"
+    );
     let exposure = controls
         .iter()
         .find(|l| l.starts_with("control exposure "))
