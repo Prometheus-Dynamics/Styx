@@ -2,8 +2,6 @@
 //! binary per file links the crate and its dependencies once per file).
 //! scripts/test-layout.py fails the gate when a tests/*.rs file is in no binary.
 
-mod sim;
-
 #[path = "decode.rs"]
 mod decode;
 #[path = "h264_decode.rs"]
@@ -14,3 +12,5 @@ mod h264_streams;
 mod h264_streams_sim;
 #[path = "live.rs"]
 mod live;
+#[path = "race.rs"]
+mod race;

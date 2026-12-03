@@ -219,3 +219,60 @@ fn a_device_bound_again_resumes_on_the_same_mode_with_the_asked_controls() {
     frames(&mut session, 4);
     assert_eq!(session.status().stall, None);
 }
+
+/// End-to-end check on Lemnos's real `ov9282` (monochrome) and `ov4688` (4MP BGGR10) sensor
+/// drivers over `lemnos-camera-sim`: `styx_native_run::Session` discovers each sensor, selects
+/// the right format (`Y10P` for mono, `pBAA` for BGGR10), starts the chain, and delivers frames.
+#[test]
+fn ov9282_monochrome_and_ov4688_bggr10_stream_through_native_session() {
+    use styx_format::FourCc;
+
+    let cases: &[(&str, u32, u32, u32, BayerOrder, FourCc)] = &[
+        ("ov9282", 1280, 800, 60_000, BayerOrder::Mono, FourCc::Y10P),
+        (
+            "ov4688",
+            2688,
+            1520,
+            30_000,
+            BayerOrder::Bggr,
+            FourCc::BGGR10P,
+        ),
+    ];
+
+    for &(driver, width, height, fps_milli, bayer, want_fourcc) in cases {
+        let sim = Sim::builder()
+            .pace(Pace::Real)
+            .memory(Memory::Memfd)
+            .sensor_driver(driver)
+            .start()
+            .unwrap_or_else(|e| panic!("start {driver} sim: {e}"));
+        let (client, cam) = camera(&sim);
+
+        let req = Request {
+            width,
+            height,
+            fps_milli,
+            bit_depth: Some(10),
+            format: None,
+            bayer: Some(bayer),
+        };
+        let clock = SystemClock::default();
+        let mut session = Session::new(&client, &cam, req, Policy::default(), &clock)
+            .with_controls(Initial {
+                exposure_us: 8_000,
+                gain_milli: 1_000,
+                frame_rate_milli: fps_milli,
+            });
+        session
+            .start()
+            .unwrap_or_else(|e| panic!("start {driver} session: {e}"));
+        let sel = session.selection().expect("selection in force");
+        assert_eq!(sel.format, want_fourcc, "{driver}: selected format");
+        assert_eq!(sel.bit_depth, 10, "{driver}: selected bit depth");
+        frames(&mut session, 3);
+        session.stop().expect("stop session");
+        drop(session);
+        drop(client);
+        drop(sim);
+    }
+}

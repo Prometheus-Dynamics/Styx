@@ -42,7 +42,7 @@ use styx_h264::{ParameterSets, SHAPE};
 
 use crate::decoder::Session;
 use crate::link::Link;
-use crate::vepu540;
+use lemnos_driver_rkvenc::vepu541_h264::vepu540;
 
 /// The name the encoder registers under.
 pub const NAME: &str = "h264-rkvenc";
@@ -63,11 +63,7 @@ pub const MISSING: [&str; 0] = [];
 
 /// A buffer the block writes for its own use: the register that names it, and its size for a
 /// `width` x `height` picture.
-#[derive(Clone, Copy, Debug)]
-pub struct Scratch {
-    pub register: AddressReg,
-    pub bytes: fn(width: u32, height: u32) -> u32,
-}
+pub use lemnos_driver_rkvenc::vepu541_h264::vepu540::ScratchSpec as Scratch;
 
 /// Callback that applies picture-size-dependent L1 and L2 hardware defaults to a [`RegisterSet`].
 pub type DefaultsFn = fn(&mut RegisterSet, u32, u32) -> Result<(), SetError>;

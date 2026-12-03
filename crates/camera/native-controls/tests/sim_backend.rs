@@ -13,14 +13,16 @@
 
 use crate::common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{START, code_for_milli, code_for_us, shown_us};
-use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::synth::{SynthSensor, decode_embedded};
 use lemnos_camera_sim::{Memory, Pace, Sim};
 use lemnos_contract_camera_receiver::{CameraReceiver, Packing};
-use lemnos_contract_camera_sensor::CameraSensor;
+use lemnos_contract_camera_sensor::{CameraSensor, EmbeddedData};
 use lemnos_contract_sim_camera::{LAW_BLACK64, SimCamera as SimControl};
+use lemnos_linux_stream::LinuxStreams;
 use styx_controls::{Control, ControlValue, Update};
 use styx_format::FourCc;
 use styx_frame::FrameLease;
@@ -100,9 +102,14 @@ fn mean(samples: &[u16]) -> f64 {
     samples.iter().map(|&s| f64::from(s)).sum::<f64>() / samples.len() as f64
 }
 
-/// Runs the schedule on a synthetic sensor with `delays`, and checks every frame.
+/// Runs the schedule on a synthetic sensor with `delays` and embedded registers enabled, and
+/// checks every frame against pixel brightness, `FrameMetadata`, `sim.camera/1` latched codes,
+/// and the receiver's `embedded` register stream (`"LEMB"` v1).
 fn run(delays: [u8; 3]) {
-    let sensor_cfg = SynthSensor::default().delays(delays).expect("valid delays");
+    let sensor_cfg = SynthSensor::default()
+        .delays(delays)
+        .expect("valid delays")
+        .embedded_registers();
     let sim = Sim::builder()
         .pace(Pace::Lockstep)
         .memory(Memory::Memfd)
@@ -126,6 +133,19 @@ fn run(delays: [u8; 3]) {
     assert_eq!(sim_info.law, LAW_BLACK64, "rendering law is LEMNOS-BLACK64");
     let black = f64::from(sim_info.black);
 
+    let sensor_info = sensor.info().expect("sensor info");
+    assert_eq!(
+        sensor_info.embedded_data,
+        EmbeddedData::Registers,
+        "synthetic sensor advertises embedded registers"
+    );
+    let mut emb_name = [0u8; 32];
+    let emb_len = receiver
+        .embedded_stream(&mut emb_name)
+        .expect("embedded_stream");
+    let emb_stream_name = std::str::from_utf8(&emb_name[..emb_len]).expect("utf8 stream name");
+    assert_eq!(emb_stream_name, "embedded");
+
     let mode = sensor.mode(0).expect("mode 0");
     assert_eq!(mode.exposure_delay, delays[0]);
     assert_eq!(mode.gain_delay, delays[1]);
@@ -146,6 +166,13 @@ fn run(delays: [u8; 3]) {
         layout.height,
     )
     .expect("open frame stream");
+    let mut embedded = client
+        .open_stream(
+            chain.receiver.index,
+            emb_stream_name,
+            Arc::new(LinuxStreams),
+        )
+        .expect("open embedded stream");
     receiver.start().expect("receiver start");
     sensor.start().expect("sensor start");
 
@@ -237,6 +264,33 @@ fn run(delays: [u8; 3]) {
             "frame {k}: gain code latched by the sensor"
         );
 
+        // S2: prove the control schedule directly against the sensor's embedded registers stream.
+        let emb = embedded
+            .next_frame(Duration::from_secs(10))
+            .expect("embedded next_frame")
+            .expect("embedded buffer arrived");
+        assert_eq!(emb.sequence(), k, "frame {k}: embedded sequence");
+        assert_eq!(
+            emb.timestamp_ns(),
+            lease.timestamp_ns(),
+            "frame {k}: embedded timestamp matches frame"
+        );
+        let reg = decode_embedded(embedded.bytes(&emb)).expect("decode LEMB v1 embedded registers");
+        assert_eq!(reg.sequence, k, "frame {k}: embedded reg sequence");
+        assert_eq!(
+            reg.exposure, want_exp_code,
+            "frame {k}: embedded exposure matches control schedule"
+        );
+        assert_eq!(
+            reg.analogue_gain, want_gain_code,
+            "frame {k}: embedded gain matches control schedule"
+        );
+        assert_eq!(
+            reg.line_time_ps, mode.line_time_ps,
+            "frame {k}: embedded line_time_ps"
+        );
+        embedded.release(emb).expect("release embedded buffer");
+
         let native = controls.metadata(k, lease.timestamp_ns());
         assert!(
             shown_us(u64::from(want_exp_code)).contains(&native.exposure_us),
@@ -274,6 +328,7 @@ fn run(delays: [u8; 3]) {
     );
     let _ = sensor.stop();
     let _ = receiver.stop();
+    drop(embedded);
     drop(frames);
     drop((sensor, receiver, control, client));
     drop(sim);

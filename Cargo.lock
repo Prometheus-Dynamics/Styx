@@ -4096,6 +4096,7 @@ dependencies = [
 name = "styx-block"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
  "lemnos-client",
  "lemnos-contract-codec-block",
  "lemnos-core",
@@ -4103,16 +4104,12 @@ dependencies = [
  "lemnos-driver-rk-mpp",
  "lemnos-driver-rkvenc",
  "lemnos-hal",
- "lemnos-host",
  "lemnos-linux-sys",
- "lemnos-sim",
- "lemnosd",
  "styx-codec-api",
  "styx-format",
  "styx-frame",
  "styx-h264",
  "styx-lemnos",
- "tempfile",
 ]
 
 [[package]]
@@ -4505,6 +4502,7 @@ dependencies = [
  "lemnos-contract-camera-sensor",
  "lemnos-contract-sim-camera",
  "lemnos-core",
+ "lemnos-linux-stream",
  "styx-controls",
  "styx-format",
  "styx-frame",
@@ -4609,8 +4607,10 @@ dependencies = [
  "lemnos-client",
  "lemnos-contract-camera-isp",
  "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
  "lemnos-contract-isp-pisp",
  "lemnos-core",
+ "lemnos-linux-stream",
  "serde_json",
  "styx-aaa",
  "styx-format",
@@ -4674,14 +4674,10 @@ dependencies = [
 name = "styx-scale"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
  "lemnos-contract-image-scaler",
  "lemnos-core",
- "lemnos-hal",
- "lemnos-host",
  "lemnos-linux-stream",
- "lemnos-linux-sys",
- "lemnos-sim",
- "lemnosd",
  "styx-codec-api",
  "styx-format",
  "styx-frame",

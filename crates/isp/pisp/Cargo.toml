@@ -26,6 +26,8 @@ lemnos-contract-isp-pisp = { workspace = true }
 tempfile = { workspace = true }
 serde_json = "1"
 lemnos-camera-sim = { workspace = true }
+lemnos-contract-camera-sensor = { workspace = true }
+lemnos-linux-stream = { workspace = true }
 
 [lints]
 workspace = true

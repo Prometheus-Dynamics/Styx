@@ -1,26 +1,21 @@
-//! The live session's buffer ordering, on the simulated block.
+//! The live session's buffer ordering, on Lemnos's per-instance simulated `codec.block/1` block
+//! (`lemnos-camera-sim`).
 //!
-//! Lemnos's rule (`docs/streams.md`, "job-driven streams", at the pinned rev): a returned buffer is
-//! reusable in a job from the moment the consumer releases it, and the block takes returned buffers
-//! back before it judges a job that names one. So a job posted right after a release may name the
-//! buffer just released and is served; a job that names a buffer the consumer still holds is
-//! refused, and that refusal is reported at once and counted, never posted again.
+//! Lemnos's rule (`docs/streams.md`, "job-driven streams"): a returned buffer is reusable in a job
+//! from the moment the consumer releases it, and the block takes returned buffers back before it
+//! judges a job that names one. So a job posted right after a release may name the buffer just
+//! released and is served; a job that names a buffer the consumer still holds is refused, and that
+//! refusal is reported at once and counted, never posted again.
 //!
-//! The simulated block takes returned buffers back before each job it reads, as the real server
-//! does. Its [`sim::AWAIT_JOBS`] makes a serve wait for the job after its completion, so the next
-//! job is always read after the return, in the same serve as the completion. Its
-//! [`sim::STALE_REFRESH`] switch is the OLD behaviour (one look per serve): with it on, a job that
-//! names a buffer returned after that look is refused, and the test shows that refusal reported at
-//! once.
-//!
-//! The tests share the simulated block's switches and job log, so they run one at a time.
+//! Each test owns its own [`Sim`] instance (no process-wide statics).
 
-mod sim;
-
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use lemnos_camera_sim::codec::CodecJob;
+use lemnos_camera_sim::{Memory, Sim};
 use lemnos_contract_codec_block::JobStatus;
+use styx_block::hevc;
 use styx_block::live::CODEC_TAG;
 use styx_block::{HevcDecoder, LiveSession, Session};
 use styx_codec_api::{CodecError, Decoder, FourCc};
@@ -28,19 +23,16 @@ use styx_format::{MediaFormat, Resolution};
 use styx_frame::{FrameEntry, Layouts, PlaneLayout, packed_layouts};
 use styx_lemnos::Client;
 
-static SERIAL: Mutex<()> = Mutex::new(());
+const STREAM: &[u8] = include_bytes!("../src/hevc/fixtures/idr320.h265");
 
-/// Holds the tests' turn and resets the simulated block's switches and job log.
-fn turn() -> MutexGuard<'static, ()> {
-    let guard = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-    sim::STALE_REFRESH.store(false, Ordering::SeqCst);
-    sim::AWAIT_JOBS.store(0, Ordering::SeqCst);
-    sim::REFUSE_JOBS.store(0, Ordering::SeqCst);
-    sim::JOBS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
-    guard
+fn idr_access_unit() -> Vec<u8> {
+    let (_, raw) = hevc::nal_units(STREAM)
+        .map(|nal| (nal.unit_type, nal.raw.to_vec()))
+        .find(|(unit_type, _)| *unit_type == 19)
+        .expect("the fixture has an IDR slice");
+    let mut au = vec![0, 0, 1];
+    au.extend_from_slice(&raw);
+    au
 }
 
 /// The session, shared between the decoder (which owns a boxed [`Session`]) and the test, which
@@ -56,17 +48,24 @@ impl Session for Shared {
     }
 }
 
-/// What one run of decodes saw: each decode's result, and the session's counters at the end.
+/// What one run of decodes saw: each decode's result, the session's counters, and the jobs the
+/// block recorded.
 struct Run {
     results: Vec<Result<(), CodecError>>,
     refusals: u64,
     posts_refused: u64,
+    jobs: Vec<CodecJob>,
 }
 
-/// Decodes each bitstream on one session over the simulated block, in order.
-fn decode_each(name: &str, bitstreams: &[Vec<u8>]) -> Run {
-    let (_dir, service, socket) = sim::start(name, sim::Memory::Shared);
-    let client = Client::connect(&socket, "styx-block-test").expect("connect");
+/// Decodes each bitstream on one session over a per-instance simulated codec block, in order.
+fn decode_each(configure: impl FnOnce(&Sim), bitstreams: &[Vec<u8>]) -> Run {
+    let sim = Sim::builder()
+        .memory(Memory::Memfd)
+        .codec()
+        .start()
+        .expect("start simulated codec block");
+    configure(&sim);
+    let client = Client::connect(sim.socket(), "styx-block-test").expect("connect");
     let device = client
         .find(CODEC_TAG)
         .expect("list")
@@ -85,9 +84,7 @@ fn decode_each(name: &str, bitstreams: &[Vec<u8>]) -> Run {
             .map(|s| Box::new(s) as Box<dyn Session>)
             .ok_or_else(|| CodecError::Unavailable("the test's one session is in use".into()))
     });
-    decoder
-        .set_parameter_sets(sim::STREAM)
-        .expect("parameter sets");
+    decoder.set_parameter_sets(STREAM).expect("parameter sets");
 
     let bitstream = MediaFormat::with_defaults(FourCc::HEVC, Resolution::new(320, 240).unwrap());
     let picture = MediaFormat::with_defaults(FourCc::NV12, Resolution::new(320, 240).unwrap());
@@ -111,31 +108,31 @@ fn decode_each(name: &str, bitstreams: &[Vec<u8>]) -> Run {
         let session = session.lock().unwrap_or_else(PoisonError::into_inner);
         (session.refusals(), session.posts_refused())
     };
+    let jobs = sim.codec_jobs();
     drop(decoder);
     drop(session);
     drop(pool);
     drop(client);
-    service.stop();
+    drop(sim);
     Run {
         results,
         refusals,
         posts_refused,
+        jobs,
     }
 }
 
 /// Two IDR access units: the fixture's, as the live test decodes them.
 fn two_frames() -> Vec<Vec<u8>> {
-    let au = sim::idr_access_unit();
+    let au = idr_access_unit();
     vec![au.clone(), au]
 }
 
 #[test]
 fn a_job_naming_a_buffer_released_just_before_the_post_is_accepted_with_no_retry() {
-    let _turn = turn();
     // Each completion is released, and only then does the next job get posted and read: the
     // second job may name the first job's result, which the block takes back before judging it.
-    sim::AWAIT_JOBS.store(1, Ordering::SeqCst);
-    let run = decode_each("race-served", &two_frames());
+    let run = decode_each(|sim| sim.codec_await_jobs(1), &two_frames());
     assert!(
         run.results.iter().all(Result::is_ok),
         "decodes: {:?}",
@@ -143,27 +140,29 @@ fn a_job_naming_a_buffer_released_just_before_the_post_is_accepted_with_no_retry
     );
     assert_eq!((run.refusals, run.posts_refused), (0, 0), "nothing refused");
 
-    let jobs = sim::JOBS.lock().unwrap_or_else(PoisonError::into_inner);
-    assert_eq!(jobs.len(), 2, "one job per frame, no retry");
-    assert!(jobs.iter().all(|job| job.outcome == JobStatus::Done));
+    assert_eq!(run.jobs.len(), 2, "one job per frame, no retry");
+    assert!(run.jobs.iter().all(|job| job.outcome == JobStatus::Done));
     // The second job names the buffer the first job's completion released.
-    let released = jobs[0].result;
+    let released = run.jobs[0].result;
     assert!(
-        jobs[1].refs.iter().any(|r| r.buffer == released),
+        run.jobs[1].refs.iter().any(|r| r.buffer == released),
         "job 2 names buffer {released}, released before its post: {:?}",
-        jobs[1].refs
+        run.jobs[1].refs
     );
 }
 
 #[test]
 fn a_job_naming_a_buffer_the_block_has_not_taken_back_is_refused_at_once_and_counted() {
-    let _turn = turn();
     // The old once-per-serve look: the block takes returned buffers back once per serve, so a
     // job that names a buffer released after that look is refused. The session must report that
     // refusal at once, count it, and not post the job again.
-    sim::STALE_REFRESH.store(true, Ordering::SeqCst);
-    sim::AWAIT_JOBS.store(1, Ordering::SeqCst);
-    let run = decode_each("race-stale", &two_frames());
+    let run = decode_each(
+        |sim| {
+            sim.codec_set_stale_refresh(true);
+            sim.codec_await_jobs(1);
+        },
+        &two_frames(),
+    );
     assert!(
         matches!(run.results[1], Err(CodecError::Rejected(_))),
         "the refusal is reported to the caller at once: {:?}",
@@ -180,8 +179,7 @@ fn a_job_naming_a_buffer_the_block_has_not_taken_back_is_refused_at_once_and_cou
         "and counted as a posted job the block refused"
     );
 
-    let jobs = sim::JOBS.lock().unwrap_or_else(PoisonError::into_inner);
-    let outcomes: Vec<JobStatus> = jobs.iter().map(|job| job.outcome).collect();
+    let outcomes: Vec<JobStatus> = run.jobs.iter().map(|job| job.outcome).collect();
     assert_eq!(
         outcomes,
         vec![JobStatus::Done, JobStatus::Refused],
@@ -191,11 +189,9 @@ fn a_job_naming_a_buffer_the_block_has_not_taken_back_is_refused_at_once_and_cou
 
 #[test]
 fn a_refusal_the_block_gives_is_reported_and_not_posted_again() {
-    let _turn = turn();
     // The block refuses the first job whatever it names: the refusal is the block's answer and
     // is reported at once, counted, and the job is not posted again.
-    sim::REFUSE_JOBS.store(1, Ordering::SeqCst);
-    let run = decode_each("race-genuine", &two_frames()[..1]);
+    let run = decode_each(|sim| sim.codec_refuse_jobs(1), &two_frames()[..1]);
     assert!(
         matches!(run.results[0], Err(CodecError::Rejected(_))),
         "a refusal is reported: {:?}",
@@ -203,7 +199,6 @@ fn a_refusal_the_block_gives_is_reported_and_not_posted_again() {
     );
     assert_eq!((run.refusals, run.posts_refused), (1, 1), "counted once");
 
-    let jobs = sim::JOBS.lock().unwrap_or_else(PoisonError::into_inner);
-    assert_eq!(jobs.len(), 1, "the job is not posted again");
-    assert_eq!(jobs[0].outcome, JobStatus::Refused);
+    assert_eq!(run.jobs.len(), 1, "the job is not posted again");
+    assert_eq!(run.jobs[0].outcome, JobStatus::Refused);
 }

@@ -23,23 +23,15 @@ lemnos-driver-rkvenc = { workspace = true }
 styx-h264 = { path = "../h264" }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 # The rk-mpp block on its played kernel: what Lemnos's own encoder tests run jobs on.
 lemnos-driver-rk-mpp = { workspace = true, features = ["played", "device"] }
 lemnos-driver-codec-jobs = { workspace = true }
-# The simulated backend: lemnosd in this process, its board and the test driver (test only).
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
 lemnos-hal = { workspace = true, features = ["std", "mock"] }
+# Lemnos's simulated codec.block/1 block (`Sim::builder().codec()`), per-instance, no globals.
+lemnos-camera-sim = { workspace = true }
 
 [lints]
 workspace = true
-
-[[test]]
-# Its own process: it sets the sim block's process-wide refusal and stall switches, which every simulated block reads.
-name = "race"
-path = "tests/race.rs"
 
 [[test]]
 # Its own process: it installs a counting global allocator to show a frame allocates nothing.

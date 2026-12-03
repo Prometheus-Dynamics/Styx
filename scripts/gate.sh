@@ -680,11 +680,11 @@ no_match() {
   grep "$@" || s=$?
   [ "$s" = 1 ] || { [ "$s" = 0 ] || echo "gate: grep failed (status $s)" >&2; return 1; }
 }
-# Refuse any Styx-side simulated sensor, receiver, or PiSP ISP driver definition (S1: camera
-# simulation lives in Lemnos's `lemnos-camera-sim`).
+# Refuse any Styx-side simulated sensor, receiver, ISP, codec, or scaler driver definition
+# (S1/S2/S3: camera, ISP, codec, and scaler simulation lives in Lemnos's `lemnos-camera-sim`).
 sim_drivers_outside_sim() {
   local out s=0
-  out=$(grep -rn -E '#\[driver\("sim-(sensor|receiver|isp)"' crates --include=*.rs) || s=$?
+  out=$(grep -rn -E '#\[driver\("sim-(sensor|receiver|isp|codec|scaler)"' crates --include=*.rs) || s=$?
   [ "$s" -le 1 ] || { echo "gate: grep failed (status $s)" >&2; return 1; }
   [ -z "$out" ] || { echo "$out"; return 1; }
 }

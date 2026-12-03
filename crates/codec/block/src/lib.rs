@@ -31,7 +31,6 @@ pub mod hevc;
 pub mod link;
 pub mod live;
 pub mod rkvenc;
-mod vepu540;
 pub mod work;
 
 pub use decoder::{HevcDecoder, Session, candidate, descriptor};

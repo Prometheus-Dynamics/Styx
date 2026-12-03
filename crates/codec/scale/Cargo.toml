@@ -21,12 +21,8 @@ lemnos-linux-stream = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# The simulated backend: lemnosd in this process, with a simulated image.scaler driver (test only).
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
-lemnos-hal = { workspace = true, features = ["std"] }
-lemnos-linux-sys = { workspace = true }
+# Lemnos's simulated image.scaler/1 block (`Sim::builder().scaler()`), in process (test only).
+lemnos-camera-sim = { workspace = true }
 
 [lints]
 workspace = true
