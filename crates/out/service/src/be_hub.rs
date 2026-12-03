@@ -2,7 +2,7 @@
 //!
 //! Lemnos exposes one PiSP back-end hardware block (`pisp-be`) through one set of streams and one
 //! FIFO job ring. When multiple cameras in the service share the same back-end device (e.g. dual
-//! cameras on a CM5 board, or `lemnos-camera-sim` with `shared_back_end`), this hub keeps a
+//! cameras on a dual-camera board, or `lemnos-camera-sim` with `shared_back_end`), this hub keeps a
 //! single open [`LiveIsp`] session per `(lemnos_socket, device.name)` and schedules jobs across
 //! attached cameras in strict round-robin turns:
 //!
