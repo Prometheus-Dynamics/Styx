@@ -51,13 +51,14 @@ use styx_format::{MediaFormat, Resolution};
 use styx_frame::{
     BufferMemory, BufferSize, FdMemory, FrameEntry, FrameLease, FramePool, Layouts, MemoryKind,
 };
-use styx_lemnos::{Client, DeviceEntry};
+use styx_lemnos::DeviceEntry;
 use styx_pisp::back_end::image_layouts;
-use styx_pisp::{BackEndBuilder, Ended, Geometry, InputForm, LiveIsp, Output, PispError};
+use styx_pisp::{BackEndBuilder, Geometry, InputForm, Output};
 use styx_settings::IspSettings;
 use styx_socket::{Accepted, HandshakePlan, IspActive, IspState, Producer, StreamEnd};
 use styx_soft::{Options, SoftIspStage, StatsConfig};
 
+use crate::be_hub::{BackEndHandle, BackEndHub};
 use crate::config::{IspMode, IspOutputs, IspPlan};
 use crate::isp_switch::{Route, Switcher};
 use crate::slot::Slot;
@@ -107,8 +108,6 @@ pub(crate) fn hold_for(buffers: usize, base: usize) -> Result<IspHold, String> {
 }
 /// The soft ISP's buffers per output.
 const SOFT_BUFFERS: usize = 4;
-/// How long a back-end job may take before the back end is counted as stalled.
-const JOB_TIMEOUT: Duration = Duration::from_millis(500);
 /// The ring's history, in entries, for each processed socket.
 const HISTORY: u32 = 8;
 /// Output rows are aligned to this many bytes, for the back end and the soft ISP alike: the back
@@ -250,6 +249,8 @@ pub(crate) struct Context<'a> {
     pub lemnos_socket: Option<PathBuf>,
     /// The camera's ISP devices, in link order (native cameras; empty for the others).
     pub isps: Vec<DeviceEntry>,
+    /// Shared PiSP back-end hub for fair scheduling across cameras sharing one back end.
+    pub back_ends: Arc<BackEndHub>,
     /// The policy's clock (the service's, injected in tests).
     pub now: &'a (dyn Fn() -> Duration + Sync),
     /// Where the 3A loop's tuning is searched first (the config's `tuning_dirs`).
@@ -315,7 +316,11 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
                 }
                 frames.done(raw);
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(stage) = stage.as_mut() {
+                    stage.release_outputs();
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -476,8 +481,8 @@ fn change_outputs(
         Some(_) => Some(back_end_geometry(&s.raw, &made)?),
         None => None,
     };
-    if let (Some(live), Some(g)) = (s.live.as_mut(), geometry.as_ref())
-        && let Err(e) = live.set_outputs(g)
+    if let (Some(be), Some(g)) = (s.be.as_mut(), geometry.as_ref())
+        && let Err(e) = be.set_outputs(&s.raw, g)
     {
         let why = format!("pisp: {e}");
         let back = outputs(&old, &s.raw).and_then(|o| {
@@ -564,15 +569,43 @@ impl Out {
         Hop::Queued.stamp(blob, styx_socket::clock_ns());
         let dropped = self.producer.publish_with(lease, blob).is_err();
         self.producer.reclaim();
+        self.release();
         let stats = self.producer.stats();
         slot.isp_published(self.k, dropped, stats.readers);
+    }
+
+    /// Recomputes `keep` and `reserve` for `members` cameras sharing `self.be` back-end buffers so
+    /// every active camera keeps its newest frame while leaving buffers free for alternating jobs.
+    fn apply_be_share(&mut self, members: usize) {
+        let buffers = self.pool.buffers();
+        let be_share = self.be / members.max(1);
+        let smaller = [be_share, self.soft]
+            .into_iter()
+            .filter(|&n| n > 0)
+            .min()
+            .unwrap_or(1);
+        let hold = smaller.saturating_sub(1).max(1);
+        let target_reserve = buffers.saturating_sub(hold);
+        let target_keep = crate::worker::keep_for(buffers, target_reserve);
+        // Shrink `keep` first if needed so `set_reserve` is never clamped by the old `keep`.
+        if target_keep < self.producer.keep() {
+            self.producer.set_keep(target_keep);
+        }
+        let reserve = self.producer.set_reserve(target_reserve);
+        self.producer
+            .set_keep(crate::worker::keep_for(buffers, reserve));
+        self.producer.reclaim();
+        self.release();
     }
 }
 
 /// Why a back-end frame did not complete.
-enum BeMiss {
-    /// No free buffer: nothing was posted.
+pub(crate) enum BeMiss {
+    /// No free buffer or turn timeout: nothing was posted.
     NotPosted,
+    /// Transient job end (`busy` or `identity-mismatch`): skip/fallback this frame without closing
+    /// the back end or switching off the stream.
+    Transient(String),
     /// The back end refused the job or could not take the frame, for this reason.
     Refused(String),
     /// The back end stopped answering: the session is closed.
@@ -586,9 +619,14 @@ struct Stage {
     mode: IspMode,
     settings: IspSettings,
     raw: MediaFormat,
-    client: Option<Client>,
     geometry: Option<Geometry>,
-    live: Option<LiveIsp<FrameMetadata>>,
+    be: Option<BackEndHandle>,
+    /// Last observed member count on `be` (to adjust each `Out`'s share of back-end buffers).
+    be_members: usize,
+    /// This camera's own raw statistics accumulator for the back-end input pass.
+    be_stats: Option<styx_aaa::BayerStats>,
+    /// Whether `be_stats` was populated on the current frame.
+    be_stats_counted: bool,
     soft: Option<SoftIspStage>,
     switcher: Option<Switcher>,
     outs: Vec<Out>,
@@ -851,7 +889,6 @@ impl Stage {
         };
 
         // The back end, unless the plan asks for the soft ISP alone.
-        let mut client = None;
         let mut geometry = None;
         let be = if plan.mode == IspMode::Soft {
             Err("isp = \"soft\"".to_string())
@@ -859,29 +896,26 @@ impl Stage {
             match back_end_geometry(&format, &outputs) {
                 Ok(g) => {
                     geometry = Some(g);
-                    open_back_end(ctx, &format, &g).map(|(c, live)| {
-                        client = Some(c);
-                        live
-                    })
+                    open_back_end(ctx, &format, &g)
                 }
                 Err(e) => Err(e),
             }
         };
 
-        let (live, soft, switcher, active, reason) = match (plan.mode, be, soft) {
-            (IspMode::Pisp, Ok(live), _) => (Some(live), None, None, IspActive::Pisp, None),
+        let (be, soft, switcher, active, reason) = match (plan.mode, be, soft) {
+            (IspMode::Pisp, Ok(be), _) => (Some(be), None, None, IspActive::Pisp, None),
             (IspMode::Pisp, Err(why), _) => return Err(why),
             (IspMode::Soft, _, Ok(soft)) => (None, Some(soft), None, IspActive::Soft, None),
             (IspMode::Soft, _, Err(why)) => return Err(why),
-            (_, Ok(live), Ok(soft)) => (
-                Some(live),
+            (_, Ok(be), Ok(soft)) => (
+                Some(be),
                 Some(soft),
                 Some(Switcher::new(plan.policy)),
                 IspActive::Pisp,
                 None,
             ),
             // The back end without a soft fallback: it runs, and a refused frame is skipped.
-            (_, Ok(live), Err(why)) => (Some(live), None, None, IspActive::Pisp, Some(why)),
+            (_, Ok(be), Err(why)) => (Some(be), None, None, IspActive::Pisp, Some(why)),
             (_, Err(why), Ok(soft)) => (
                 None,
                 Some(soft),
@@ -918,6 +952,7 @@ impl Stage {
                 ctx.slot.aaa.take_warm(),
             )
         });
+        let be_members = be.as_ref().map_or(1, BackEndHandle::members);
         let mut stage = Self {
             plan,
             mode: plan.mode,
@@ -928,9 +963,11 @@ impl Stage {
             aaa,
             settings,
             raw: format,
-            client,
             geometry,
-            live,
+            be,
+            be_members,
+            be_stats: None,
+            be_stats_counted: false,
             soft,
             switcher,
             outs: Vec::new(),
@@ -946,8 +983,8 @@ impl Stage {
         if let Some(why) = reason {
             stage.note(&why);
         }
-        if let Some(live) = &stage.live
-            && let Some(form) = live.input_form()
+        if let Some(be) = &stage.be
+            && let Some(form) = be.input_form()
         {
             ctx.slot.isp_form(form.name());
         }
@@ -958,6 +995,8 @@ impl Stage {
     /// One producer per published output, over the back end's buffers and the soft ISP's.
     fn build_outs(&mut self, outputs: &[Output]) -> Result<(), String> {
         self.outs.clear();
+        let members = self.be.as_ref().map_or(1, BackEndHandle::members);
+        self.be_members = members;
         for (k, output) in outputs.iter().enumerate() {
             let layouts = layouts_of(output)?;
             let span = layouts
@@ -965,7 +1004,7 @@ impl Stage {
                 .ok_or_else(|| format!("isp: output {k} has no size"))?;
             let mut memories: Vec<Box<dyn BufferMemory>> = Vec::new();
             let mut be = 0;
-            if let Some(pool) = self.live.as_ref().and_then(|l| l.output_pool(k)) {
+            if let Some(pool) = self.be.as_ref().and_then(|b| b.output_pool(k)) {
                 for i in 0..pool.buffers() {
                     memories.push(mirror(&pool, i)?);
                 }
@@ -977,17 +1016,10 @@ impl Stage {
             }
             let pool = FramePool::new(BufferSize::new(span, 0), memories)
                 .map_err(|e| format!("isp: output {k} pool: {e:?}"))?;
-            let buffers = pool.buffers();
-            let mut producer = Producer::with_pool(pool.clone(), HISTORY)
+            let producer = Producer::with_pool(pool.clone(), HISTORY)
                 .map_err(|e| format!("isp: output {k} producer: {e}"))?;
-            // The ring and its readers together hold at most one buffer less than the smaller
-            // part of the pool, so the ISP in force always has one to write.
-            let smaller = [be, soft].into_iter().filter(|&n| n > 0).min().unwrap_or(1);
-            let hold = smaller.saturating_sub(1).max(1);
-            let reserve = producer.set_reserve(buffers.saturating_sub(hold));
-            producer.set_keep(crate::worker::keep_for(buffers, reserve));
             let generation = crate::worker::next_generation();
-            self.outs.push(Out {
+            let mut out = Out {
                 k,
                 media: output.media,
                 layouts,
@@ -997,9 +1029,28 @@ impl Stage {
                 shadow: (0..be).map(|_| None).collect(),
                 producer,
                 generation,
-            });
+            };
+            out.apply_be_share(members);
+            self.outs.push(out);
         }
         Ok(())
+    }
+
+    /// Reclaims any returned output buffers and adjusts this camera's back-end buffer share if
+    /// another camera attached to or detached from the shared back end.
+    fn release_outputs(&mut self) {
+        let members = self.be.as_ref().map_or(1, BackEndHandle::members);
+        if members != self.be_members {
+            self.be_members = members;
+            for out in &mut self.outs {
+                out.apply_be_share(members);
+            }
+            return;
+        }
+        for out in &mut self.outs {
+            out.producer.reclaim();
+            out.release();
+        }
     }
 
     fn note(&mut self, reason: &str) {
@@ -1043,9 +1094,7 @@ impl Stage {
 
     /// One raw frame through the ISP the policy picks.
     fn frame(&mut self, ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) {
-        for out in &mut self.outs {
-            out.release();
-        }
+        self.release_outputs();
         let now = nanos((ctx.now)());
         let started = styx_socket::clock_ns();
         let route = match (self.mode, self.switcher.as_mut()) {
@@ -1056,16 +1105,19 @@ impl Stage {
         // The 3A loop's statistics on this frame or not (`aaa_stats_every`): the back end's
         // input pass counts them only when due, as does the soft ISP's pass.
         let due = self.aaa.as_ref().is_some_and(crate::aaa::Aaa::due);
-        if let Some(live) = self.live.as_mut() {
-            live.count_next(due);
-        }
+        self.be_stats_counted = false;
         let made = match route {
             Route::Soft => self.soft_frame(raw, ctx.slot),
             Route::Pisp | Route::PispTry => {
-                if self.live.is_none() && route == Route::PispTry {
+                if (route == Route::PispTry && self.be.is_none())
+                    || self
+                        .be
+                        .as_ref()
+                        .is_some_and(BackEndHandle::session_reopened)
+                {
                     self.reopen(ctx);
                 }
-                match self.be_frame(raw, ctx.slot) {
+                match self.be_frame(raw, ctx.slot, due) {
                     Ok(()) => {
                         if let Some(switcher) = self.switcher.as_mut() {
                             switcher.completed(now);
@@ -1083,6 +1135,15 @@ impl Stage {
                             switcher.try_not_posted();
                         }
                         // Made by the soft ISP when there is one, so the stream keeps the frame.
+                        self.soft.is_some() && self.soft_frame(raw, ctx.slot)
+                    }
+                    Err(BeMiss::Transient(reason)) => {
+                        // Transient `busy` or `identity-mismatch`: keep the back-end stream open
+                        // and do not trip the fatal refusal switcher.
+                        self.note(&reason);
+                        if let Some(switcher) = self.switcher.as_mut() {
+                            switcher.try_not_posted();
+                        }
                         self.soft.is_some() && self.soft_frame(raw, ctx.slot)
                     }
                     Err(BeMiss::Refused(reason) | BeMiss::Broken(reason)) => {
@@ -1141,8 +1202,8 @@ impl Stage {
                 slot.isp_fallback(None);
             }
         }
-        let left_out = match (self.active, self.live.as_ref()) {
-            (IspActive::Pisp, Some(live)) => live.left_out(),
+        let left_out = match (self.active, self.be.as_ref()) {
+            (IspActive::Pisp, Some(be)) => be.left_out(),
             _ => styx_pisp::LeftOut::default(),
         };
         if left_out != self.left_out_shown {
@@ -1155,19 +1216,19 @@ impl Stage {
         }
     }
 
-    /// With the 3A loop, has the back end count raw statistics in its input pass (at the black
-    /// level of the settings in force).
+    /// With the 3A loop, creates this camera's raw statistics accumulator for the back-end input
+    /// pass (at the black level of the settings in force).
     fn count_statistics(&mut self) {
         if self.aaa.is_none() {
             return;
         }
-        let Some(live) = self.live.as_mut() else {
+        let Some(be) = self.be.as_ref() else {
             return;
         };
         let rows = self.plan.stats.rows;
         let width = self.raw.resolution.width.get();
         let height = self.raw.resolution.height.get();
-        let config = live
+        let config = be
             .input_form()
             .and_then(|form| form.stats_config(&self.raw).ok())
             .map(|mut c| {
@@ -1176,8 +1237,8 @@ impl Stage {
                 c.col_step = col_step;
                 c
             });
-        live.count_statistics(config.map(|c| styx_aaa::BayerStats::new(c, 0)));
-        set_stats_black(live, &self.settings);
+        self.be_stats = config.map(|c| styx_aaa::BayerStats::new(c, 0));
+        set_stats_black(self.be_stats.as_mut(), &self.settings);
     }
 
     /// The 3A loop's step on the frame just published, when its ISP gathered statistics: the
@@ -1187,16 +1248,20 @@ impl Stage {
             return;
         };
         let counted = match self.active {
-            IspActive::Pisp => match self.live.as_ref().and_then(|l| l.raw_statistics(raw.id())) {
-                Some(stats) => {
+            IspActive::Pisp => {
+                if self.be_stats_counted
+                    && let Some(stats) = self.be_stats.as_ref()
+                {
                     stats.finish_into(&mut aaa.stats);
                     true
+                } else {
+                    false
                 }
-                None => false,
-            },
+            }
             IspActive::Soft => aaa.soft_counted,
             _ => false,
         };
+        self.be_stats_counted = false;
         aaa.soft_counted = false;
         aaa.made(counted);
         if counted {
@@ -1241,27 +1306,32 @@ impl Stage {
                     }
                 }
             }
-            if let Some(live) = self.live.as_mut() {
-                set_stats_black(live, &self.settings);
-            }
+            set_stats_black(self.be_stats.as_mut(), &self.settings);
         }
     }
 
-    /// Opens the back end again for a try, after it was lost (or never opened).
+    /// Opens (or resyncs with) the back end after it was lost or reopened by a peer camera.
     fn reopen(&mut self, ctx: &Context<'_>) {
         let Some(geometry) = self.geometry else {
             return;
         };
-        match open_back_end(ctx, &self.raw, &geometry) {
-            Ok((client, live)) => {
-                self.client = Some(client);
-                self.live = Some(live);
-                self.count_statistics();
-                if let Ok(outputs) = outputs(&self.plan, &self.raw) {
+        let reopened = match self.be.as_mut() {
+            Some(be) => be.ensure_open(&self.raw, &geometry),
+            None => open_back_end(ctx, &self.raw, &geometry).map(|be| {
+                self.be = Some(be);
+                true
+            }),
+        };
+        match reopened {
+            Ok(changed) => {
+                if self.be_stats.is_none() {
+                    self.count_statistics();
+                }
+                if changed && let Ok(outputs) = outputs(&self.plan, &self.raw) {
                     let published = self.outs.len();
                     // New back-end buffers: the producers are made again (readers reconnect).
                     if let Err(why) = self.build_outs(&outputs[..published]) {
-                        self.live = None;
+                        self.be = None;
                         self.note(&why);
                     }
                 }
@@ -1272,30 +1342,24 @@ impl Stage {
 
     /// The frame through the back end, published on every output. The raw lease stays held
     /// until the job ends, so a refused frame can still be made by the soft ISP.
-    fn be_frame(&mut self, raw: &FrameLease<FrameMetadata>, slot: &Slot) -> Result<(), BeMiss> {
-        let Some(live) = self.live.as_mut() else {
+    fn be_frame(
+        &mut self,
+        raw: &FrameLease<FrameMetadata>,
+        slot: &Slot,
+        count_stats: bool,
+    ) -> Result<(), BeMiss> {
+        let (Some(be), Some(geometry)) = (self.be.as_mut(), self.geometry.as_ref()) else {
             return Err(BeMiss::Refused("the back end is not open".to_string()));
         };
         let exposure = f64::from(raw.meta().exposure_us);
-        match live.post(raw.id(), &self.settings, exposure, raw) {
-            Ok(()) => {}
-            Err(PispError::Busy(_)) => return Err(BeMiss::NotPosted),
-            Err(e) => return Err(BeMiss::Refused(format!("pisp: {e}"))),
-        }
-        let job = match live.wait_any() {
-            Ok(Some(Ended::Done(job))) => job,
-            Ok(Some(Ended::Refused { reason, .. })) => {
-                return Err(BeMiss::Refused(format!("pisp: job ended: {reason}")));
-            }
-            Ok(None) => return Err(BeMiss::Refused("pisp: the job was not in flight".into())),
-            Err(e) => {
-                // A back end that stopped answering is closed; a later try opens it again.
-                if let Some(live) = self.live.take() {
-                    let _ = live.stop();
-                }
-                return Err(BeMiss::Broken(format!("pisp: {e}")));
-            }
+        let stats = if count_stats {
+            self.be_stats.as_mut()
+        } else {
+            None
         };
+        let counted = stats.is_some();
+        let job = be.run_job(raw, geometry, &self.settings, exposure, stats)?;
+        self.be_stats_counted = counted;
         let mut meta = *raw.meta();
         meta.hops.set(Hop::IspDone, styx_socket::clock_ns());
         let len = meta.to_bytes(&mut self.blob);
@@ -1371,9 +1435,9 @@ impl Stage {
             out.producer.end(end);
         }
         self.outs.clear();
-        if let Some(live) = self.live.take() {
-            let _ = live.stop();
-        }
+        // Dropping `self.be` detaches this camera from the shared back end, stopping the device
+        // only if no other camera remains attached.
+        self.be = None;
     }
 }
 
@@ -1439,8 +1503,8 @@ fn stats_steps(rows: u32, width: u32, height: u32, max_col_step: u32) -> (u32, u
 }
 
 /// The raw statistics' black level: the settings' (normalised), in the counted samples' units.
-fn set_stats_black(live: &mut LiveIsp<FrameMetadata>, settings: &IspSettings) {
-    if let Some(stats) = live.statistics_mut() {
+fn set_stats_black(stats: Option<&mut styx_aaa::BayerStats>, settings: &IspSettings) {
+    if let Some(stats) = stats {
         let max = f64::from((1u32 << stats.config().bits) - 1);
         stats.set_black((settings.black_level.clamp(0.0, 1.0) * max).round() as u32);
     }
@@ -1458,35 +1522,18 @@ fn back_end_geometry(raw: &MediaFormat, outputs: &[Output; 2]) -> Result<Geometr
     })
 }
 
-/// Opens the first of the camera's ISPs that takes the geometry, with its input form set.
+/// Attaches to the first of the camera's ISPs that takes the geometry (sharing an open session
+/// when another camera already uses that physical back end).
 fn open_back_end(
     ctx: &Context<'_>,
     raw: &MediaFormat,
     geometry: &Geometry,
-) -> Result<(Client, LiveIsp<FrameMetadata>), String> {
-    if ctx.isps.is_empty() {
-        return Err("pisp: the camera's chain has no ISP".to_string());
-    }
+) -> Result<BackEndHandle, String> {
     let socket = ctx
         .lemnos_socket
         .as_ref()
         .ok_or("pisp: no lemnos_socket in the config")?;
-    let client = Client::connect(socket, crate::worker::CLIENT_NAME)
-        .map_err(|e| format!("pisp: lemnos: {e}"))?;
-    let mut refusals = Vec::new();
-    for device in &ctx.isps {
-        match LiveIsp::open(&client, device, geometry, JOB_TIMEOUT) {
-            Ok(mut live) => match live.set_input_form(raw) {
-                Ok(_) => return Ok((client, live)),
-                Err(e) => {
-                    let _ = live.stop();
-                    refusals.push(format!("{}: {e}", device.name));
-                }
-            },
-            Err(e) => refusals.push(format!("{}: {e}", device.name)),
-        }
-    }
-    Err(format!("pisp: {}", refusals.join("; ")))
+    ctx.back_ends.attach(socket, &ctx.isps, raw, geometry)
 }
 
 fn nanos(d: Duration) -> u64 {

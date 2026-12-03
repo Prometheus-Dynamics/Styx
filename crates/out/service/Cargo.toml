@@ -62,6 +62,8 @@ lemnos-sim = { workspace = true }
 lemnos-hal = { workspace = true, features = ["std"] }
 lemnos-core = { workspace = true, features = ["std"] }
 lemnos-contract-camera-isp = { workspace = true }
+lemnos-camera-sim = { workspace = true }
+lemnos-contract-sim-camera = { workspace = true }
 tempfile = { workspace = true }
 # A recording to serve (`replay`): written by the recorder.
 styx-record = { path = "../../tools/record", default-features = false }

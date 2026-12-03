@@ -4694,10 +4694,12 @@ dependencies = [
 name = "styx-service"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
  "lemnos-client",
  "lemnos-contract-camera-isp",
  "lemnos-contract-camera-receiver",
  "lemnos-contract-camera-sensor",
+ "lemnos-contract-sim-camera",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-host",

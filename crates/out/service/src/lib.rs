@@ -70,6 +70,7 @@
 
 pub mod aaa;
 pub mod access;
+mod be_hub;
 pub mod config;
 pub mod control;
 mod isp;

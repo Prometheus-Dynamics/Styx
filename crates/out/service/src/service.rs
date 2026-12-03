@@ -69,6 +69,8 @@ pub(crate) struct Shared {
     pub(crate) scan_wake: Mutex<()>,
     pub(crate) scan_cv: Condvar,
     pub(crate) workers: Mutex<Vec<JoinHandle<()>>>,
+    /// Shared PiSP back-end hub: alternates back-end jobs fairly across cameras sharing one device.
+    pub(crate) back_ends: Arc<crate::be_hub::BackEndHub>,
     /// How long a control connection may sit idle, in milliseconds ([`crate::control::IDLE`]
     /// unless a test shortened it with [`Service::set_control_idle`]).
     pub(crate) control_idle_ms: AtomicU64,
@@ -148,6 +150,7 @@ impl Service {
             scan_wake: Mutex::new(()),
             scan_cv: Condvar::new(),
             workers: Mutex::new(Vec::new()),
+            back_ends: Arc::new(crate::be_hub::BackEndHub::new()),
             control_idle_ms: AtomicU64::new(crate::control::IDLE.as_millis() as u64),
         });
         for id in &config.cameras {

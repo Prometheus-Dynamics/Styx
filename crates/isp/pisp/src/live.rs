@@ -79,6 +79,7 @@ pub enum Ended {
         identity: u64,
         timestamp_ns: u64,
         reason: String,
+        code: styx_lemnos::JobReason,
         input: Option<FrameLease<()>>,
     },
 }
@@ -109,6 +110,8 @@ pub struct LiveIsp<M = ()> {
     input_layouts: Layouts,
     output_media: [MediaFormat; 2],
     output_layouts: [Layouts; 2],
+    geometry: Geometry,
+    raw_format: Option<MediaFormat>,
     builder: BackEndBuilder,
     flights: Vec<Flight<M>>,
     input_busy: Vec<bool>,
@@ -270,6 +273,8 @@ impl<M> LiveIsp<M> {
             input_layouts: image_layouts(&input)?,
             output_media,
             output_layouts,
+            geometry: *geometry,
+            raw_format: None,
             builder,
             flights: Vec::new(),
             input_busy: vec![false; input_buffers],
@@ -368,8 +373,129 @@ impl<M> LiveIsp<M> {
             .start()
             .map_err(|e| setup(format!("set_outputs: start: {e:?}")))?;
         self.builder = builder;
+        self.geometry = *geometry;
         self.output_media = media;
         self.output_layouts = [layouts[0].expect("set"), layouts[1].expect("set")];
+        Ok(())
+    }
+
+    /// The geometry this ISP is currently configured for.
+    pub const fn active_geometry(&self) -> &Geometry {
+        &self.geometry
+    }
+
+    /// Bytes each buffer of output `k` holds, for checking whether another geometry fits the open
+    /// stream.
+    pub fn output_buffer_bytes(&self, k: usize) -> Option<usize> {
+        self.outputs.get(k).map(JobStream::buffer_bytes)
+    }
+
+    /// Reconfigures both input and outputs to `geometry` and `raw` on the same open ISP session
+    /// (a no-op when they already match; calls [`Self::set_outputs`] when only outputs differ).
+    pub fn set_geometry(
+        &mut self,
+        geometry: &Geometry,
+        raw: &MediaFormat,
+    ) -> Result<(), PispError> {
+        if self.geometry == *geometry && self.raw_format == Some(*raw) {
+            return Ok(());
+        }
+        let same_input = self.geometry.input == geometry.input
+            && self.geometry.bayer == geometry.bayer
+            && self.geometry.tdn == geometry.tdn
+            && self.geometry.slice_at == geometry.slice_at;
+        if same_input {
+            if self.geometry != *geometry {
+                self.set_outputs(geometry)?;
+            }
+            if self.raw_format != Some(*raw) {
+                self.set_input_form(raw)?;
+            }
+            return Ok(());
+        }
+        let builder = BackEndBuilder::new(geometry)?;
+        let input_bytes = image_bytes(&geometry.input)?;
+        if self.input.buffer_bytes() < input_bytes as usize {
+            return Err(setup(format!(
+                "input stream: buffers of {} bytes, a frame takes {input_bytes}",
+                self.input.buffer_bytes()
+            )));
+        }
+        let mut out_layouts = [None, None];
+        for (k, layout) in out_layouts.iter_mut().enumerate() {
+            let bytes = image_bytes(&builder.image(k))?;
+            if self.outputs[k].buffer_bytes() < bytes as usize {
+                return Err(setup(format!(
+                    "output {k} needs {bytes} bytes, the stream's buffers hold {}",
+                    self.outputs[k].buffer_bytes()
+                )));
+            }
+            *layout = Some(builder.layouts(k)?);
+        }
+        let input_layouts = image_layouts(&geometry.input)?;
+        while !self.flights.is_empty() {
+            self.wait_any()?;
+        }
+        self.isp
+            .stop()
+            .map_err(|e| setup(format!("set_geometry: stop: {e:?}")))?;
+        let input = geometry.input;
+        let apply = |isp: &mut lemnos_core::Bound<dyn CameraIsp, lemnos_client::RemoteCaller>,
+                     g: &Geometry,
+                     b: &BackEndBuilder|
+         -> Result<(), PispError> {
+            isp.set_input(IspInput {
+                width: u32::from(g.input.width),
+                height: u32::from(g.input.height),
+                bit_depth: if g.input.format & image_format::BPS_MASK == image_format::BPS_8 {
+                    8
+                } else {
+                    16
+                },
+                bayer: contract_bayer(g.bayer)?,
+            })
+            .map_err(|e| setup(format!("set_input: {e:?}")))?;
+            for k in 0..2 {
+                let image = b.image(k);
+                let out: OutputLayout = isp
+                    .set_output(
+                        OUTPUTS[k],
+                        IspOutput {
+                            width: u32::from(image.width),
+                            height: u32::from(image.height),
+                            fourcc: g.outputs[k].media.code.to_u32(),
+                            pad_bytes: 0,
+                        },
+                    )
+                    .map_err(|e| setup(format!("set_output {k}: {e:?}")))?;
+                let bytes = image_bytes(&image)?;
+                if u64::from(out.size) < bytes {
+                    return Err(setup(format!(
+                        "output {k} needs {bytes} bytes, the ISP gives {}",
+                        out.size
+                    )));
+                }
+            }
+            Ok(())
+        };
+        let _ = input;
+        if let Err(e) = apply(&mut self.isp, geometry, &builder) {
+            let restored = apply(&mut self.isp, &self.geometry, &self.builder)
+                .and_then(|()| self.isp.start().map_err(|e| setup(format!("start: {e:?}"))));
+            return Err(match restored {
+                Ok(()) => setup(format!("{e}; the geometry before runs")),
+                Err(again) => setup(format!("{e}; the geometry before did not start: {again}")),
+            });
+        }
+        self.isp
+            .start()
+            .map_err(|e| setup(format!("set_geometry: start: {e:?}")))?;
+        self.builder = builder;
+        self.geometry = *geometry;
+        self.input_layouts = input_layouts;
+        self.output_media = [geometry.outputs[0].media, geometry.outputs[1].media];
+        self.output_layouts = [out_layouts[0].expect("set"), out_layouts[1].expect("set")];
+        self.set_input_form(raw)?;
         Ok(())
     }
 
@@ -431,6 +557,7 @@ impl<M> LiveIsp<M> {
             _ => FourCc::BG16,
         };
         self.input_media = Some(MediaFormat::with_defaults(content, raw.resolution));
+        self.raw_format = Some(*raw);
         self.row = vec![0; raw.resolution.width.get() as usize];
         self.form = Some(form);
         Ok(form)
@@ -510,6 +637,31 @@ impl<M> LiveIsp<M> {
         exposure: f64,
         raw: &FrameLease<M>,
     ) -> Result<(), PispError> {
+        self.post_inner(identity, settings, exposure, raw, None)
+    }
+
+    /// As [`Self::post`], accumulating raw statistics into `external_stats` instead of the
+    /// session's own accumulator (for callers sharing one [`LiveIsp`] across multiple cameras, each
+    /// with its own 3A loop).
+    pub fn post_with_stats(
+        &mut self,
+        identity: u64,
+        settings: &IspSettings,
+        exposure: f64,
+        raw: &FrameLease<M>,
+        external_stats: Option<&mut BayerStats>,
+    ) -> Result<(), PispError> {
+        self.post_inner(identity, settings, exposure, raw, Some(external_stats))
+    }
+
+    fn post_inner(
+        &mut self,
+        identity: u64,
+        settings: &IspSettings,
+        exposure: f64,
+        raw: &FrameLease<M>,
+        external_stats: Option<Option<&mut BayerStats>>,
+    ) -> Result<(), PispError> {
         let starve = |this: &mut Self, why: &'static str| {
             this.starved += 1;
             PispError::Busy(why)
@@ -545,7 +697,7 @@ impl<M> LiveIsp<M> {
             .is_some_and(|upstream| raw.is_of(upstream));
         if !lend {
             // The raw frame, copied into the input buffer: the one copy the sequence needs.
-            self.copy_input(input, identity, raw)?;
+            self.copy_input(input, identity, raw, external_stats)?;
         }
         let lent_buffer = lend.then(|| raw.buffer_index() as u32);
         let posted = self.post_job(identity, config, input, outputs, lent_buffer)?;
@@ -615,6 +767,13 @@ impl<M> LiveIsp<M> {
         reason: styx_lemnos::JobReason,
     ) -> Result<Option<Ended>, PispError> {
         let Some(at) = self.flights.iter().position(|f| f.identity == identity) else {
+            if matches!(
+                reason,
+                styx_lemnos::JobReason::Busy | styx_lemnos::JobReason::IdentityMismatch
+            ) {
+                // Transient/stale job end on a shared ring: keep the stream alive.
+                return Ok(None);
+            }
             return Err(setup(format!(
                 "output 0: job {identity} ended ({reason}) and no job in flight has that identity"
             )));
@@ -641,6 +800,7 @@ impl<M> LiveIsp<M> {
             identity,
             timestamp_ns: flight.timestamp_ns,
             reason: reason.to_string(),
+            code: reason,
             input,
         }))
     }
@@ -659,7 +819,7 @@ impl<M> LiveIsp<M> {
                 .lent
                 .take()
                 .expect("an owed copy keeps its lease");
-            self.copy_input(input, identity, &raw)?;
+            self.copy_input(input, identity, &raw, None)?;
             if !self.post_job(identity, config, input, outputs, None)? {
                 // The ring is full: kept owed, with the frame, for the next look.
                 self.flights[at].lent = Some(raw);
@@ -865,6 +1025,7 @@ impl<M> LiveIsp<M> {
         input: usize,
         identity: u64,
         raw: &FrameLease<M>,
+        external_stats: Option<Option<&mut BayerStats>>,
     ) -> Result<(), PispError> {
         let entry = FrameEntry::new(
             identity,
@@ -880,11 +1041,15 @@ impl<M> LiveIsp<M> {
                 .acquire_at(input, entry)
                 .map_err(|e| setup(format!("input buffer {input}: {e}")))?;
             self.stats_of = None;
-            let mut stats = self.stats.as_mut().filter(|_| !self.stats_skip);
+            let is_external = external_stats.is_some();
+            let mut stats = match external_stats {
+                Some(ext) => ext,
+                None => self.stats.as_mut().filter(|_| !self.stats_skip),
+            };
             if let Some(s) = stats.as_deref_mut() {
                 s.reset();
             }
-            let counting = stats.is_some();
+            let counting = !is_external && stats.is_some();
             crate::input::fill_with_stats(form, raw, &mut dst, &mut self.row, stats)?;
             if counting {
                 self.stats_of = Some(identity);

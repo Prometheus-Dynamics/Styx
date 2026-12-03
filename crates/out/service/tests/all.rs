@@ -2,6 +2,8 @@
 //! binary per file links the crate and its dependencies once per file).
 //! scripts/test-layout.py fails the gate when a tests/*.rs file is in no binary.
 
+#[path = "be_fairness.rs"]
+mod be_fairness;
 #[path = "known_frames.rs"]
 mod known_frames;
 #[cfg(feature = "preview")]
