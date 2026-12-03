@@ -313,10 +313,13 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   40 starved runs (logs/gap/g-12.log): the consumer took 21 of its buffers in the 60 s limit, the
   stall cycles normal (3 each), one link failure (ENOENT) at the start. Not reproduced
   (2026-11-28, 40 more starved runs, the same setup as Q16: logs/pw/p-*.log): 40 passed in
-  1.4-3.7 s (median 1.7). The diagnostics are kept: the assert now gives the time taken and the
-  producer's attempts and empty-ring count, each buffer the time it was let go (`at_ms`), and the
-  proof line the last one's time, so a next failure shows whether the consumer was slow or the
-  producer had nothing to hand. Open until it shows again.
+  1.4-3.7 s (median 1.7). On 2026-12-03, the startup producer-not-yet-bound ENOENT race noted in
+  Q18 was fixed across `crates/bridge/pipewire/tests/{common/mod.rs,reconnect.rs,ended.rs}`
+  (each producer now creates its `Producer` and binds its `UnixListener` before signalling ready
+  and starting the node, matching Q18's `reconnect.rs`), and `stalled.rs` now asserts
+  `status.link.failures == 0` (5/5 runs green in 1.34-1.55 s, full `styx-pipewire` suite 22/22
+  green). The Q17 diagnostics (`at_ms`, `attempts`, `no_buffer`, `status`) stay in place until the
+  21-of-30 stall is ever seen again.
 - [x] Q18 `styx-gst` `reconnect` `the_source_keeps_running_across_its_producer_going_away_and_coming_back`
   failed at `crates/bridge/gst/tests/reconnect.rs:136` ("frames from the first producer: 0",
   6.17 s) in a gate at load 27-53, nice 10 (2026-11-29, logs/ffs-gate1.log; the change gated was

@@ -50,16 +50,18 @@ fn producer(
     done: Arc<AtomicBool>,
     how: fn(&mut Producer),
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let _ = std::fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).expect("bind");
-        listener.set_nonblocking(true).expect("nonblocking");
+    let (listening, ready) = std::sync::mpsc::channel();
+    let handle = thread::spawn(move || {
         let mut producer = Producer::new(ProducerConfig {
             payload: PAYLOAD,
             buffers: 4,
             history: 8,
         })
         .expect("producer");
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let _ = listening.send(());
         let mut accepted = false;
         let mut id = 1_u64;
         let mut ended = false;
@@ -91,7 +93,11 @@ fn producer(
         drop(producer);
         drop(listener);
         let _ = std::fs::remove_file(&socket);
-    })
+    });
+    ready
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the producer listens on its socket");
+    handle
 }
 
 /// Drives a link until `frames` frames have come, ends the producer, and drives on until the link

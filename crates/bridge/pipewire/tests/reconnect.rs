@@ -75,18 +75,20 @@ fn start_producer(socket: &Path) -> Producer30 {
     let socket = socket.to_path_buf();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
+    let (listening, ready) = std::sync::mpsc::channel();
     let thread = thread::spawn(move || {
-        let _ = fs::remove_file(&socket);
-        let listener = UnixListener::bind(&socket).expect("bind the producer socket");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
         let mut producer = Producer::new(ProducerConfig {
             payload: PAYLOAD,
             buffers: BUFFERS,
             history: 8,
         })
         .expect("producer");
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).expect("bind the producer socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let _ = listening.send(());
         let mut id = 1_u64;
         while !flag.load(Ordering::Acquire) {
             while let Ok((stream, _)) = listener.accept() {
@@ -109,6 +111,9 @@ fn start_producer(socket: &Path) -> Producer30 {
         drop(listener);
         let _ = fs::remove_file(&socket);
     });
+    ready
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the producer listens on its socket");
     Producer30 { stop, thread }
 }
 

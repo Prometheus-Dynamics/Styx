@@ -395,6 +395,11 @@ fn proof(name: &str, stall: u64, buffers: u32, until_resent: bool) {
         taken.len(),
         shared.started.elapsed().as_millis()
     );
+    assert_eq!(
+        status.link.failures, 0,
+        "the producer is bound before the node starts, so the link connects on its first try: \
+         {status:?}"
+    );
     // A step forward of more than one is skipped frames; a step back is an older frame handed
     // over after a newer one, and a step of none a frame handed over again. Each was whole, as
     // checked when it was taken and again before it was let go.

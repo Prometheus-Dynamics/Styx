@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -142,19 +143,21 @@ impl Rig {
         let stop = Arc::new(AtomicBool::new(false));
         let attempts = Arc::new(AtomicU64::new(0));
         let no_buffer = Arc::new(AtomicU64::new(0));
+        let (listening, ready) = mpsc::channel();
         let producer = {
             let (socket, stop) = (socket.clone(), stop.clone());
             let (attempts, no_buffer) = (attempts.clone(), no_buffer.clone());
             thread::spawn(move || {
-                let _ = fs::remove_file(&socket);
-                let listener = UnixListener::bind(&socket).expect("bind the producer socket");
-                listener.set_nonblocking(true).expect("nonblocking");
                 let mut producer = Producer::new(ProducerConfig {
                     payload: (width * height) as usize * 3 / 2,
                     buffers: buffers as usize,
                     history: 8,
                 })
                 .expect("producer");
+                let _ = fs::remove_file(&socket);
+                let listener = UnixListener::bind(&socket).expect("bind the producer socket");
+                listener.set_nonblocking(true).expect("nonblocking");
+                let _ = listening.send(());
                 let mut id = 1_u64;
                 while !stop.load(Ordering::Acquire) {
                     while let Ok((stream, _)) = listener.accept() {
@@ -168,9 +171,14 @@ impl Rig {
                     id += 1;
                     thread::sleep(period);
                 }
+                drop(producer);
+                drop(listener);
                 let _ = fs::remove_file(&socket);
             })
         };
+        ready
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the producer listens on its socket");
         let control = Arc::new(Control::new());
         let node = {
             let control = control.clone();
