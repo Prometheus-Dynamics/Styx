@@ -409,6 +409,7 @@ pub fn orion_refusal_fault(refusal: &OrionRefusal) -> StyxFault {
 /// The fault for a frame socket's handshake refused by layout
 /// ([`styx_socket::SocketError::Layout`]): [`FaultCode::LayoutRefused`], with the structure and both
 /// values. `None` for any other handshake error, which the caller reports with its own code.
+#[cfg(feature = "ring")]
 pub fn socket_fault(error: &styx_socket::SocketError) -> Option<StyxFault> {
     match error {
         styx_socket::SocketError::Layout {
@@ -439,7 +440,7 @@ pub fn device_fault(words: &str) -> StyxFault {
 /// The fault for a GPU that did not open: no access to its nodes is [`FaultCode::NoGpuAccess`],
 /// and every other reason is a device failure. The detail is the error's own text, and the status
 /// line that names the group.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "wgpu", target_os = "linux"))]
 pub fn open_fault(error: &daedalus_wgpu::OpenError) -> StyxFault {
     use daedalus_wgpu::OpenError;
     match error {

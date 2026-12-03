@@ -14,6 +14,7 @@ publish = false
 # dependencies; the feature names them here, as the example's nodes need.
 daedalus = [
     "styx-daedalus/daedalus",
+    "styx-daedalus/ring",
     "dep:daedalus",
     "dep:daedalus-abi",
     "dep:daedalus-backend",

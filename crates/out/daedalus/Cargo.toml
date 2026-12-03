@@ -10,19 +10,22 @@ repository.workspace = true
 
 [features]
 default = []
-# Daedalus values. The Daedalus crates are git dependencies at one rev (see the crate notes in
-# docs/prs/F4.md); a default build fetches none of them.
+# Daedalus values on the CPU: `StyxFrame`, foreign interface `styx:frame` v2, `dmabuf_memory`, and
+# Styx fault codes. Pulls neither `daedalus-wgpu`/`wgpu` nor `styx-socket` (shared-memory ring).
 daedalus = [
     "dep:daedalus",
     "dep:daedalus-dmabuf",
     "dep:daedalus-types",
     "dep:daedalus-abi",
-    "dep:daedalus-loader",
-    "dep:daedalus-wgpu",
     "dep:styx-format",
-    "dep:styx-socket",
     "dep:styx-controls",
 ]
+# GPU / wgpu backend integration (`GpuOptions`, `with_frames`, `open_error_status`).
+wgpu = ["daedalus", "dep:daedalus-wgpu"]
+# Cross-process shared-memory ring frames (`StyxFrame::from_ring`, `next_value`, `latest_value`).
+ring = ["daedalus", "dep:styx-socket"]
+# Loaded plugin backend integration (`with_plugin_frames`).
+plugin = ["daedalus", "dep:daedalus-loader"]
 # Orion's own refusals (`ClientError::Revision`, `ClientError::Level`) mapped to their fault codes.
 orion = ["dep:orion"]
 

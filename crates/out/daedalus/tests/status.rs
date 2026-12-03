@@ -8,8 +8,11 @@ use std::time::Duration;
 use daedalus::prelude::*;
 use daedalus_cpu::CpuBackend;
 use daedalus_cpu_author::{Ctx, Fault};
+#[cfg(feature = "wgpu")]
 use daedalus_wgpu::OpenError;
-use styx_daedalus::{fault_status, fault_text, open_error_status_with};
+#[cfg(feature = "wgpu")]
+use styx_daedalus::open_error_status_with;
+use styx_daedalus::{fault_status, fault_text};
 
 #[node(id = "styx_test.fail_long", inputs(x), outputs(out))]
 fn fail_long(x: i64) -> Result<i64, &'static str> {
@@ -204,6 +207,7 @@ fn the_cut_flag_is_shown_after_the_reason() {
     assert_eq!(fault_text("a reason", true), "a reason (cut)");
 }
 
+#[cfg(feature = "wgpu")]
 #[test]
 fn a_refused_gpu_node_is_named_with_the_group_that_owns_it() {
     // The error as Daedalus builds it when this user is refused the GPU's nodes.
@@ -218,6 +222,7 @@ fn a_refused_gpu_node_is_named_with_the_group_that_owns_it() {
     );
 }
 
+#[cfg(feature = "wgpu")]
 #[test]
 fn a_refused_gpu_node_with_no_known_group_says_so() {
     let error = OpenError::NoAccess("/dev/dri/renderD128".into());
@@ -228,6 +233,7 @@ fn a_refused_gpu_node_with_no_known_group_says_so() {
     );
 }
 
+#[cfg(feature = "wgpu")]
 #[test]
 fn another_open_error_keeps_its_own_text() {
     let text = open_error_status_with(&OpenError::NoAdapter, |_| None);

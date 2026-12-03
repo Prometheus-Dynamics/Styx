@@ -7,7 +7,7 @@
 //! reason recorded, when the dma-heap can't be opened or no usable device opens.
 //! `STYX_DAEDALUS_ADAPTER` names the adapter (a substring of its name) to run on; by default
 //! the backend's best one (see `open_gpu`).
-#![cfg(all(feature = "daedalus", target_os = "linux"))]
+#![cfg(all(feature = "wgpu", target_os = "linux"))]
 
 use crate::support;
 

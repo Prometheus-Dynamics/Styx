@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 default = []
 daedalus = [
     "styx-daedalus/daedalus",
+    "styx-daedalus/plugin",
     "dep:daedalus",
     "dep:daedalus-abi",
     "dep:daedalus-cpu",

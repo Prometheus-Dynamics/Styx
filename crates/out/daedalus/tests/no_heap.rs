@@ -8,7 +8,7 @@
 //! whichever way they arrived. It reports whether the first frame was imported or copied on this
 //! machine; it does not assert which, since that depends on the device. It does not run, with the
 //! reason recorded, when the dma-heap can't be opened or no usable device opens.
-#![cfg(all(feature = "daedalus", target_os = "linux"))]
+#![cfg(all(feature = "wgpu", target_os = "linux"))]
 
 use crate::support;
 

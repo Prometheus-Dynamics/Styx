@@ -20,6 +20,7 @@ use daedalus_abi::{
 use daedalus_dmabuf::{BytesInterface, BytesTable, DmaBufInterface, DmaBufTable, NO_DMABUF};
 use styx_controls::FrameMetadata;
 use styx_frame::{CpuAccess, ErasedLease, MemoryKind};
+#[cfg(feature = "ring")]
 use styx_socket::Frame;
 
 /// The interface's version. Bump it with any change to the records below or to [`MAX_PLANES`].
@@ -115,6 +116,7 @@ pub(crate) struct Held {
     /// Declared first, so the share is let go before the ring's hold.
     pub(crate) lease: ErasedLease,
     /// Held only to be dropped: the producer keeps the buffer while this lives.
+    #[cfg(feature = "ring")]
     #[allow(dead_code, reason = "held for its drop")]
     ring: Option<Frame>,
     pub(crate) import_len: u64,
@@ -123,10 +125,21 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    pub(crate) fn new(lease: ErasedLease, ring: Option<Frame>, import_len: u64) -> Self {
+    pub(crate) fn from_lease(lease: ErasedLease, import_len: u64) -> Self {
         Self {
             lease,
-            ring,
+            #[cfg(feature = "ring")]
+            ring: None,
+            import_len,
+            bracket: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(feature = "ring")]
+    pub(crate) fn from_ring(lease: ErasedLease, ring: Frame, import_len: u64) -> Self {
+        Self {
+            lease,
+            ring: Some(ring),
             import_len,
             bracket: AtomicBool::new(false),
         }
@@ -134,7 +147,14 @@ impl Held {
 
     /// Whether this holds a ring's frame.
     pub(crate) fn has_ring(&self) -> bool {
-        self.ring.is_some()
+        #[cfg(feature = "ring")]
+        {
+            self.ring.is_some()
+        }
+        #[cfg(not(feature = "ring"))]
+        {
+            false
+        }
     }
 
     pub(crate) fn entry(&self) -> FrameEntryC {

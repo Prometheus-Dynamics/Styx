@@ -21,7 +21,7 @@
 //! shader must read each frame's pattern, so a read from the descriptor's start would fail. The
 //! dma-heap cases do not run, with the reason recorded, when a GPU device can't open; a missing
 //! heap is `styx_frame::dma_case`'s (fails under `STYX_REQUIRE_DMA_HEAP=1`, else recorded as not run).
-#![cfg(all(feature = "daedalus", target_os = "linux"))]
+#![cfg(all(feature = "wgpu", target_os = "linux"))]
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex, PoisonError};

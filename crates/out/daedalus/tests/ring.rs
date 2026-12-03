@@ -1,6 +1,6 @@
 //! Frames from the shared ring as `styx:frame` values. The producer and the reader are a real
 //! pair over a Unix socket; the value holds the reader's ring hold until it drops.
-#![cfg(all(feature = "daedalus", target_os = "linux"))]
+#![cfg(all(feature = "ring", target_os = "linux"))]
 
 use crate::support;
 

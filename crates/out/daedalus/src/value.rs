@@ -8,6 +8,7 @@ use daedalus_abi::{ForeignHandle, ForeignInterfaceMismatch, ForeignRef, SharedFo
 use daedalus_dmabuf::{DmaBufMemory, LentDmaBuf, lent_dmabuf};
 use std::sync::atomic::Ordering;
 use styx_frame::{BufferSize, ErasedLease, FrameLease, MediaFormat, MemoryKind};
+#[cfg(feature = "ring")]
 use styx_socket::Frame;
 
 use crate::foreign::{
@@ -39,14 +40,15 @@ impl StyxFrame {
         size: BufferSize,
     ) -> Option<Self> {
         let import_len = u64::try_from(size.allocation()?).ok()?;
-        Some(Self::made(Held::new(lease.erase(), None, import_len)))
+        Some(Self::made(Held::from_lease(lease.erase(), import_len)))
     }
 
     /// A frame a ring reader holds. The import length is the buffer's own length. The value keeps
     /// the ring's hold, so the producer keeps the buffer while the graph has the value.
+    #[cfg(feature = "ring")]
     pub fn from_ring(frame: Frame) -> Self {
         let import_len = frame.lease().memory().len() as u64;
-        Self::made(Held::new(frame.lease().erase(), Some(frame), import_len))
+        Self::made(Held::from_ring(frame.lease().erase(), frame, import_len))
     }
 
     fn made(held: Held) -> Self {
@@ -309,6 +311,7 @@ pub fn dmabuf_memory() -> DmaBufMemory {
 }
 
 /// `backend`, also importing `styx:frame` values' dma-bufs (`daedalus:dmabuf`, read-only).
+#[cfg(feature = "wgpu")]
 pub fn with_frames(backend: daedalus_wgpu::WgpuBackend) -> daedalus_wgpu::WgpuBackend {
     backend.with_dmabuf_foreign(StyxFrame::KEY, true)
 }
@@ -317,6 +320,7 @@ pub fn with_frames(backend: daedalus_wgpu::WgpuBackend) -> daedalus_wgpu::WgpuBa
 /// reaches the plugin's nodes as it is, by reference, and one it gives back is the same frame. The
 /// listing is what refuses, when the graph is planned, a plugin built before Daedalus had foreign
 /// cells (it could not read a frame), naming the node, the port and the type.
+#[cfg(feature = "plugin")]
 pub fn with_plugin_frames(
     backend: daedalus_loader::PluginBackend,
 ) -> daedalus_loader::PluginBackend {

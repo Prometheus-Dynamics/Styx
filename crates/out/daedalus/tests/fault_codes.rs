@@ -11,13 +11,18 @@ use std::ptr::NonNull;
 use daedalus::prelude::*;
 use daedalus_abi::{StepCx, StepEnd, keep_detail};
 use daedalus_cpu_author::{Ctx, Fault};
+#[cfg(feature = "wgpu")]
 use daedalus_wgpu::OpenError;
 use lemnos_linux_sys::dma_buf;
 use styx_daedalus::StyxFrame;
+#[cfg(feature = "wgpu")]
+use styx_daedalus::fault::open_fault;
+#[cfg(feature = "ring")]
+use styx_daedalus::fault::socket_fault;
 use styx_daedalus::fault::{
     FaultCode, OrionRefusal, StyxFault, TABLE, check_bytes, check_format, check_frame,
-    check_planes, check_writable, device_fault, fail, layout_fault, open_fault, orion_fault,
-    orion_refusal_fault, socket_fault,
+    check_planes, check_writable, device_fault, fail, layout_fault, orion_fault,
+    orion_refusal_fault,
 };
 use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{BufferMemory, BufferSize, FdMemory, FramePool, MemoryKind};
@@ -86,6 +91,7 @@ fn a_layout_refusal_at_attach_is_layout_refused() {
 
 /// A layout refusal from the real handshake type: the socket's `SocketError::Layout` is what a
 /// frame socket's attach returns, so the code is produced from it, not from words.
+#[cfg(feature = "ring")]
 #[test]
 fn a_socket_handshake_layout_refusal_is_layout_refused_with_both_values() {
     let error = styx_socket::SocketError::Layout {
@@ -249,6 +255,7 @@ fn a_step_that_writes_a_read_only_mapping_is_stream_read_only() {
     assert!(detail.contains("mapped for reading only"), "{detail}");
 }
 
+#[cfg(feature = "wgpu")]
 #[test]
 fn a_refused_gpu_is_no_gpu_access_with_the_nodes_and_the_error_text() {
     // Constructed: this user can open the GPU here, so the refusal is made as Daedalus makes it.
@@ -270,14 +277,17 @@ fn a_refused_gpu_is_no_gpu_access_with_the_nodes_and_the_error_text() {
 
 #[test]
 fn a_device_failure_is_device_failed_with_the_devices_words() {
-    let error = OpenError::Device("the queue was lost".into());
-    let (code, _, detail) = step_fault(&open_fault(&error));
-    assert_eq!(code, FaultCode::DeviceFailed as u32);
-    assert_eq!(code, 6);
-    assert!(
-        detail.contains("no adapter gave a device: the queue was lost"),
-        "{detail}"
-    );
+    #[cfg(feature = "wgpu")]
+    {
+        let error = OpenError::Device("the queue was lost".into());
+        let (code, _, detail) = step_fault(&open_fault(&error));
+        assert_eq!(code, FaultCode::DeviceFailed as u32);
+        assert_eq!(code, 6);
+        assert!(
+            detail.contains("no adapter gave a device: the queue was lost"),
+            "{detail}"
+        );
+    }
 
     // A job the device refused, as a step reports it.
     let (code, _, detail) = step_fault(&device_fault("the job was refused: device gone"));

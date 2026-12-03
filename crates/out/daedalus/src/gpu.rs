@@ -2,9 +2,11 @@
 //! node that faulted, reads as in Styx's own logs.
 
 use daedalus::layers::host::FaultDetail;
+#[cfg(feature = "wgpu")]
 use daedalus_wgpu::{DEFAULT_KEPT_IMPORTS, OpenError, Options, WgpuBackend};
 
 /// What Styx sets on a Daedalus GPU device. Everything not named here is Daedalus's default.
+#[cfg(feature = "wgpu")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuOptions {
     /// The adapter, by name, as [`Options::adapter`] takes it. `None` picks the default.
@@ -15,6 +17,7 @@ pub struct GpuOptions {
     pub kept_imports: usize,
 }
 
+#[cfg(feature = "wgpu")]
 impl Default for GpuOptions {
     fn default() -> Self {
         Self {
@@ -24,6 +27,7 @@ impl Default for GpuOptions {
     }
 }
 
+#[cfg(feature = "wgpu")]
 impl GpuOptions {
     /// Daedalus's options for a device opened with these.
     pub fn to_wgpu(&self) -> Options {
@@ -86,6 +90,7 @@ pub fn fault_status(
 
 /// The status line for a GPU that did not open, with the group a refused node belongs to looked up
 /// by `group_of` (see [`group_of_node`]).
+#[cfg(feature = "wgpu")]
 pub fn open_error_status_with(
     error: &OpenError,
     group_of: impl Fn(&str) -> Option<String>,
@@ -107,6 +112,7 @@ pub fn open_error_status_with(
 }
 
 /// The status line for a GPU that did not open, naming the group of any refused node.
+#[cfg(feature = "wgpu")]
 pub fn open_error_status(error: &OpenError) -> String {
     open_error_status_with(error, group_of_node)
 }
@@ -114,6 +120,7 @@ pub fn open_error_status(error: &OpenError) -> String {
 /// The group that owns a device node, by its name in `/etc/group`. Daedalus names the refused nodes
 /// and not the group, so the group is the node's own: `None` when the node can't be read, and the
 /// number when no group has it.
+#[cfg(feature = "wgpu")]
 pub fn group_of_node(node: &str) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let gid = std::fs::metadata(node).ok()?.gid();

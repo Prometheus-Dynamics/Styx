@@ -11,7 +11,7 @@
 //! The ring's buffers are memfd (the producer maps its own memfd; `styx-socket` offers no dma-buf
 //! pool), so the frames are memfd frames in both processes. The copy counters of `styx-frame` are
 //! read in both processes and must be zero.
-#![cfg(all(feature = "daedalus", target_os = "linux"))]
+#![cfg(all(feature = "ring", target_os = "linux"))]
 
 use crate::support;
 

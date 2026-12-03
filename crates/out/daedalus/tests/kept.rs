@@ -6,7 +6,7 @@
 //! Either way every frame must arrive with its own bytes: the kept import is an optimisation, and a
 //! smaller bound costs imports and nothing else. Each run uses a device of its own (a named adapter),
 //! since a device shared by the process keeps the bound it was opened with.
-#![cfg(all(feature = "daedalus", target_os = "linux"))]
+#![cfg(all(feature = "wgpu", target_os = "linux"))]
 
 use std::sync::Arc;
 

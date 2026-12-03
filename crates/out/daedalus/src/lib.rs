@@ -6,11 +6,14 @@
 //! location of `daedalus-dmabuf`). Daedalus learns the frame's bytes and their length, never its
 //! format: sampling a frame as a texture by format is Styx's own node, not this crate's.
 //!
-//! - **In process**: a [`StyxFrame`] is made from a [`FrameLease`](styx_frame::FrameLease) and the
-//!   pool's [`BufferSize`](styx_frame::BufferSize), and handed to a graph as a host input.
-//! - **Out of process**: [`next_value`] and [`latest_value`] take the next frame from a
-//!   [`styx_socket::Reader`] as a `styx:frame` value, so a graph in another process holds the
+//! - **In process** (`daedalus` feature): a [`StyxFrame`] is made from a
+//!   [`FrameLease`](styx_frame::FrameLease) and the pool's [`BufferSize`](styx_frame::BufferSize),
+//!   and handed to a graph as a host input. Pulls neither `wgpu` nor the shared-memory ring.
+//! - **Out of process** (`ring` feature): `next_value` and `latest_value` take the next frame from
+//!   a `styx_socket::Reader` as a `styx:frame` value, so a graph in another process holds the
 //!   ring's buffer until the value drops.
+//! - **GPU / plugin backends**: `wgpu` adds `with_frames`, `GpuOptions` and `open_error_status`;
+//!   `plugin` adds `with_plugin_frames`.
 //!
 //! Without the feature this crate is empty, and no Daedalus crate is built.
 
@@ -20,7 +23,7 @@ mod foreign;
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
 mod value;
 
-#[cfg(all(feature = "daedalus", target_os = "linux"))]
+#[cfg(all(feature = "ring", target_os = "linux"))]
 mod ring;
 
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
@@ -34,11 +37,15 @@ pub use foreign::{
     FRAME_VERSION, FrameBufferC, FrameEntryC, FrameInterface, FramePlaneC, FrameTable, MAX_PLANES,
     MEMORY_DMABUF, MEMORY_GPU, MEMORY_HOST, MEMORY_MEMFD,
 };
+#[cfg(all(feature = "wgpu", target_os = "linux"))]
+pub use gpu::{GpuOptions, group_of_node, open_error_status, open_error_status_with};
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
-pub use gpu::{
-    GpuOptions, fault_status, fault_text, group_of_node, open_error_status, open_error_status_with,
-};
-#[cfg(all(feature = "daedalus", target_os = "linux"))]
+pub use gpu::{fault_code_text, fault_status, fault_text};
+#[cfg(all(feature = "ring", target_os = "linux"))]
 pub use ring::{latest_value, next_value};
+#[cfg(all(feature = "wgpu", target_os = "linux"))]
+pub use value::with_frames;
+#[cfg(all(feature = "plugin", target_os = "linux"))]
+pub use value::with_plugin_frames;
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
-pub use value::{FRAME_KEY, StyxFrame, dmabuf_memory, with_frames, with_plugin_frames};
+pub use value::{FRAME_KEY, StyxFrame, dmabuf_memory};
