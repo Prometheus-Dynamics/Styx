@@ -13,6 +13,7 @@
 //! to 20. The encoder's tables are made again on that change only. (A frame the encoder cannot
 //! take never gets here: [`crate::Preview::offer`] refuses it.)
 
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -135,14 +136,7 @@ impl OrionOut {
             self.encoder = JpegEncoder::new(lower);
         }
     }
-}
-
-impl Output for OrionOut {
-    fn tick(&self) -> Option<Duration> {
-        Some(TICK)
-    }
-
-    fn service(&mut self, _attach: Vec<UnixStream>, closing: &dyn Fn() -> bool) -> u64 {
+    fn service_connection(&mut self, closing: &dyn Fn() -> bool) -> u64 {
         let Some(live) = &self.live else {
             if Instant::now() < self.retry_at || closing() {
                 return 0;
@@ -159,6 +153,22 @@ impl Output for OrionOut {
         self.live = None;
         self.retry_at = Instant::now() + self.backoff;
         1
+    }
+}
+
+impl Output for OrionOut {
+    fn tick(&self) -> Option<Duration> {
+        Some(TICK)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn service(&mut self, _attach: Vec<UnixStream>, closing: &dyn Fn() -> bool) -> u64 {
+        self.service_connection(closing)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn service(&mut self, closing: &dyn Fn() -> bool) -> u64 {
+        self.service_connection(closing)
     }
 
     fn wanted(&self) -> bool {

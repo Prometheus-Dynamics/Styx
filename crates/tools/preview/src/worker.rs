@@ -2,16 +2,22 @@
 //! output, and runs what the output needs between frames (readers attaching to a ring, an Orion
 //! connection kept). It is the only thread that touches the output.
 
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
 
 use styx_frame::FrameLease;
+#[cfg(target_os = "linux")]
 use styx_jpeg::JpegEncoder;
+#[cfg(target_os = "linux")]
 use styx_socket::{Limits, Producer};
 
-use crate::encode::{Failure, encode_publish};
+use crate::encode::Failure;
+#[cfg(target_os = "linux")]
+use crate::encode::encode_publish;
 use crate::header::FrameMeta;
+#[cfg(target_os = "linux")]
 use crate::scale::Downscale;
 use crate::{Shared, lock};
 
@@ -23,7 +29,12 @@ pub(crate) trait Output {
     }
     /// Between frames: accepts `attach` and keeps the output alive. Returns failures to count.
     /// `closing` says whether the preview is being dropped (a reconnect stops on it).
+    #[cfg(target_os = "linux")]
     fn service(&mut self, attach: Vec<UnixStream>, closing: &dyn Fn() -> bool) -> u64;
+    /// Between frames: keeps the output alive. Returns failures to count.
+    /// `closing` says whether the preview is being dropped (a reconnect stops on it).
+    #[cfg(not(target_os = "linux"))]
+    fn service(&mut self, closing: &dyn Fn() -> bool) -> u64;
     /// Whether anyone takes previews now. A frame taken while nobody does is dropped unencoded.
     fn wanted(&self) -> bool {
         true
@@ -42,6 +53,7 @@ pub(crate) trait Output {
 }
 
 /// The preview's own shared ring (`styx-socket`).
+#[cfg(target_os = "linux")]
 pub(crate) struct Ring {
     pub(crate) producer: Producer,
     pub(crate) encoder: JpegEncoder,
@@ -49,6 +61,7 @@ pub(crate) struct Ring {
     pub(crate) capacity: usize,
 }
 
+#[cfg(target_os = "linux")]
 impl Output for Ring {
     fn service(&mut self, attach: Vec<UnixStream>, _closing: &dyn Fn() -> bool) -> u64 {
         let mut failures = 0;
@@ -87,6 +100,7 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
     mut output: O,
 ) {
     loop {
+        #[cfg(target_os = "linux")]
         let (taken, sockets) = {
             let mut state = lock(&shared.state);
             loop {
@@ -125,7 +139,48 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
             (taken, std::mem::take(&mut state.attach))
         };
 
+        #[cfg(not(target_os = "linux"))]
+        let taken = {
+            let mut state = lock(&shared.state);
+            loop {
+                if state.closing {
+                    return;
+                }
+                if state.latest.is_some() {
+                    break;
+                }
+                match output.tick() {
+                    None => {
+                        state = shared
+                            .wake
+                            .wait(state)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    Some(tick) => {
+                        let (next, timeout) = shared
+                            .wake
+                            .wait_timeout(state, tick)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state = next;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let sequence = state.stats.published;
+            // Every offered frame before this one that was not published.
+            let dropped = state.stats.offered.saturating_sub(sequence + 1);
+            state
+                .latest
+                .take()
+                .map(|(frame, keep, meta)| (frame, keep, meta, sequence, dropped))
+        };
+
+        #[cfg(target_os = "linux")]
         let failures = output.service(sockets, &|| lock(&shared.state).closing);
+        #[cfg(not(target_os = "linux"))]
+        let failures = output.service(&|| lock(&shared.state).closing);
 
         // The frame and what keeps it alive are released together, once it is published or dropped.
         let outcome = taken.map(|(frame, _keep, meta, sequence, dropped)| {
@@ -148,9 +203,15 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
                     state.stats.jpeg_bytes += bytes as u64;
                     state.stats.encode_ns += elapsed.as_nanos() as u64;
                 }
+                #[cfg(target_os = "linux")]
                 Err(Failure::NoBuffer) => state.stats.no_buffer += 1,
                 Err(Failure::TooBig) => state.stats.too_big += 1,
+                #[cfg(target_os = "linux")]
                 Err(Failure::Refused | Failure::Encode | Failure::Publish) => {
+                    state.stats.failed += 1;
+                }
+                #[cfg(not(target_os = "linux"))]
+                Err(Failure::Refused | Failure::Publish) => {
                     state.stats.failed += 1;
                 }
             },

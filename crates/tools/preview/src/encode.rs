@@ -2,21 +2,32 @@
 //! preview's planes, made once), the JPEG is written straight into a buffer of the output, and the
 //! buffer is published. No copy of the source.
 
-use styx_format::{FourCc, MediaFormat, Resolution};
-use styx_frame::{FrameEntry, FrameLease, Layouts, PlaneLayout};
-use styx_jpeg::{JpegEncoder, PlanarInput};
+use styx_format::FourCc;
+#[cfg(target_os = "linux")]
+use styx_format::{MediaFormat, Resolution};
+use styx_frame::FrameLease;
+#[cfg(target_os = "linux")]
+use styx_frame::{FrameEntry, Layouts, PlaneLayout};
+#[cfg(target_os = "linux")]
+use styx_jpeg::JpegEncoder;
+use styx_jpeg::PlanarInput;
+#[cfg(target_os = "linux")]
 use styx_socket::{BeginError, Producer};
 
-use crate::scale::{Downscale, dims};
+use crate::scale::Downscale;
+#[cfg(target_os = "linux")]
+use crate::scale::dims;
 
 /// Why one frame did not reach the output.
 #[derive(Debug)]
 pub(crate) enum Failure {
     /// Every buffer of the output ring is in use: the frame is dropped and counted.
+    #[cfg(target_os = "linux")]
     NoBuffer,
     /// The frame's format or planes are not ones the encoder takes.
     Refused,
     /// The output's buffer could not be written.
+    #[cfg(target_os = "linux")]
     Encode,
     /// The JPEG did not fit the output's buffer or size limit. (The only way the encoder fails:
     /// a frame it cannot take was refused on offer.)
@@ -79,6 +90,7 @@ pub(crate) fn with_input<M, R>(
 }
 
 /// Encodes `frame` into a buffer of `producer`'s ring and publishes it. The bytes written.
+#[cfg(target_os = "linux")]
 pub(crate) fn encode_publish<M>(
     producer: &mut Producer,
     encoder: &mut JpegEncoder,

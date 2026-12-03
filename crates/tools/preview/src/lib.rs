@@ -26,16 +26,19 @@
 //! Serving to a browser (MJPEG, WebSocket) is the application's job: a reader of the ring gets the
 //! JPEG bytes in place.
 //!
-//! Linux only: the output ring is a Linux shared-memory layout (`styx-socket`).
+//! On Linux, [`Preview::new`] publishes to a shared-memory ring (`styx-socket`). On all
+//! platforms, the header codec ([`PreviewHeader`], [`FrameMeta`]) and the Orion topic preview
+//! (feature `orion`, [`Preview::orion`]) are available.
 
-#![cfg(target_os = "linux")]
-
+#[cfg(any(target_os = "linux", feature = "orion"))]
 mod encode;
 mod header;
 mod rate;
+#[cfg(any(target_os = "linux", feature = "orion"))]
 mod scale;
 #[cfg(feature = "orion")]
 mod topic;
+#[cfg(any(target_os = "linux", feature = "orion"))]
 mod worker;
 
 #[cfg(feature = "orion")]
@@ -45,12 +48,17 @@ pub use header::{FrameMeta, HEADER_LEN, MAGIC, PreviewHeader, VERSION};
 pub use topic::{MAX_JPEG_BYTES, OrionTarget};
 
 use std::fmt;
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+#[cfg(any(target_os = "linux", feature = "orion"))]
+use std::thread;
+use std::thread::JoinHandle;
 
 use styx_frame::FrameLease;
+#[cfg(target_os = "linux")]
 use styx_jpeg::JpegEncoder;
+#[cfg(target_os = "linux")]
 use styx_socket::{Producer, ProducerConfig, SocketError};
 
 use rate::RateCap;
@@ -144,6 +152,7 @@ pub enum PreviewError {
     /// The configuration is not usable (the reason says which value).
     Config(&'static str),
     /// The output ring could not be made.
+    #[cfg(target_os = "linux")]
     Ring(SocketError),
     /// The worker thread could not start.
     Thread(std::io::Error),
@@ -153,6 +162,7 @@ impl fmt::Display for PreviewError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(why) => write!(f, "preview configuration: {why}"),
+            #[cfg(target_os = "linux")]
             Self::Ring(err) => write!(f, "preview ring: {err}"),
             Self::Thread(err) => write!(f, "preview thread: {err}"),
         }
@@ -214,6 +224,7 @@ struct State<M, K> {
     /// The newest frame not yet taken by the worker, with what keeps it alive.
     latest: Option<(FrameLease<M>, K, FrameMeta)>,
     /// Readers handed to the worker, to be accepted between frames.
+    #[cfg(target_os = "linux")]
     attach: Vec<UnixStream>,
     cap: RateCap,
     max_width: u32,
@@ -241,6 +252,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
     ///
     /// [`PreviewError::Config`] for a value out of range, [`PreviewError::Ring`] if the ring can't
     /// be made, [`PreviewError::Thread`] if the thread can't start.
+    #[cfg(target_os = "linux")]
     pub fn new(config: PreviewConfig) -> Result<Self, PreviewError> {
         check(&config)?;
         let (jpeg_width, jpeg_height) = config.jpeg_size();
@@ -297,6 +309,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
 
     /// The shared state and the worker thread, which makes its output with `make` (an output
     /// need not be `Send`: it lives on that thread).
+    #[cfg(any(target_os = "linux", feature = "orion"))]
     fn start<O: worker::Output>(
         config: &PreviewConfig,
         make: impl FnOnce() -> O + Send + 'static,
@@ -304,6 +317,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 latest: None,
+                #[cfg(target_os = "linux")]
                 attach: Vec::new(),
                 cap: RateCap::new(config.max_fps),
                 max_width: config.max_width,
@@ -359,6 +373,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
     /// Hands a reader's socket to the output ring. The worker runs the handshake between frames
     /// (the reader must be connecting on its end, see `styx_socket::Reader::connect`); a reader
     /// that does not answer holds the worker for up to five seconds.
+    #[cfg(target_os = "linux")]
     pub fn attach(&self, socket: UnixStream) {
         lock(&self.shared.state).attach.push(socket);
         self.shared.wake.notify_one();
@@ -399,6 +414,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Drop for Preview<M, K> {
 }
 
 /// The values a preview of any output refuses.
+#[cfg(any(target_os = "linux", feature = "orion"))]
 fn check(config: &PreviewConfig) -> Result<(), PreviewError> {
     if config.max_width == 0 || config.max_height == 0 {
         return Err(PreviewError::Config("the largest frame has no pixels"));
@@ -416,6 +432,7 @@ fn check(config: &PreviewConfig) -> Result<(), PreviewError> {
 
 /// The payload of one output buffer for frames up to `width` by `height`: three bytes per pixel
 /// covers a JPEG at any quality with room to spare.
+#[cfg(target_os = "linux")]
 fn jpeg_capacity(width: u32, height: u32) -> usize {
     (width as usize * height as usize * 3).max(1) + 4096
 }

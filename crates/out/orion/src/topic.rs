@@ -5,12 +5,14 @@
 
 use core::fmt;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use orion::Orion;
 use orion::topics::{FieldId, OnSubscribe, Publisher, Subscriber, TopicDecl};
 use shm_sample_time::SampleTime;
+#[cfg(target_os = "linux")]
 use styx_socket::{Reader, SocketError};
 
 use crate::advert::{Advert, AdvertError, MAX_LEN};
@@ -30,6 +32,7 @@ pub enum OrionError {
     /// The socket the record names could not be reached.
     Io(io::Error),
     /// The producer's handshake failed.
+    #[cfg(target_os = "linux")]
     Socket(SocketError),
     /// The ring's entries are too small for Orion's buffer topic header: the topic cannot be
     /// declared over this ring.
@@ -38,8 +41,8 @@ pub enum OrionError {
     /// replaced its pool.
     Frames(&'static str),
     /// The publisher cut this subscriber off: it held a frame the publisher's reserve needed, or
-    /// went over its limits. What it held may be reused; a read through [`crate::OrionFrame::read`]
-    /// in the middle of it comes back [`styx_socket::Torn`]. Subscribe again to go on.
+    /// went over its limits. What it held may be reused; a read through `OrionFrame::read`
+    /// in the middle of it comes back `styx_socket::Torn`. Subscribe again to go on.
     CutOff,
     /// A frame pool refused its buffers.
     Pool(styx_frame::PoolError),
@@ -51,6 +54,7 @@ impl fmt::Display for OrionError {
             Self::Orion(err) => write!(f, "orion: {err}"),
             Self::Advert(err) => write!(f, "{err}"),
             Self::Io(err) => write!(f, "frame socket: {err}"),
+            #[cfg(target_os = "linux")]
             Self::Socket(err) => write!(f, "{err}"),
             Self::Shape => {
                 f.write_str("the ring's entries are too small for an Orion buffer topic")
@@ -100,6 +104,7 @@ impl From<io::Error> for OrionError {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl From<SocketError> for OrionError {
     fn from(err: SocketError) -> Self {
         Self::Socket(err)
@@ -181,6 +186,7 @@ impl Discovered {
     ///
     /// [`OrionError::Io`] when the socket is not there, [`OrionError::Socket`] when the handshake
     /// fails.
+    #[cfg(target_os = "linux")]
     pub fn connect(&self) -> Result<Reader, OrionError> {
         let stream = UnixStream::connect(&self.advert.socket)?;
         Ok(Reader::connect(stream)?)

@@ -18,11 +18,13 @@ styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame" }
 styx-jpeg = { path = "../../codec/jpeg" }
 styx-simd = { path = "../../core/simd" }
-styx-socket = { path = "../../out/socket" }
 orion = { workspace = true, optional = true, features = ["topics"] }
 shm-sample-time = { workspace = true, optional = true }
 
-[dev-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+styx-socket = { path = "../../out/socket" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 shm-ring = { workspace = true }
 # The in-process comm core the Orion test starts, as styx-orion's tests do.
 orion-broker = { workspace = true }

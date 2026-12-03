@@ -4,6 +4,8 @@
 //! Its own binary with one test: allocations are counted on every thread named `styx-preview`,
 //! and the other binary's tests run their own.
 
+#![cfg(target_os = "linux")]
+
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};

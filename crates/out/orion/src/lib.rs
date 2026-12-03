@@ -16,27 +16,26 @@
 //! - Reach: a socket is on one board. A ring on another board needs a carrier Orion does not
 //!   have yet.
 //!
-//! The record codec is always built. The Orion client is behind the `orion` feature, which is
-//! off by default. Linux only, like the ring it names.
-
-#![cfg(target_os = "linux")]
+//! The record codec ([`Advert`]) is always built. With the `orion` feature (off by default),
+//! [`advertise`] and [`discover`] build on all platforms; connecting to a ring socket and adopting
+//! a ring as an Orion buffer topic are Linux only, like the ring itself.
 
 mod advert;
 
 pub use advert::{Advert, AdvertError, MAX_LEN, MAX_SOCKET, VERSION};
 
-#[cfg(feature = "orion")]
+#[cfg(all(target_os = "linux", feature = "orion"))]
 mod adopt;
-#[cfg(feature = "orion")]
+#[cfg(all(target_os = "linux", feature = "orion"))]
 mod meta;
-#[cfg(feature = "orion")]
+#[cfg(all(target_os = "linux", feature = "orion"))]
 mod reader;
 #[cfg(feature = "orion")]
 mod topic;
 
-#[cfg(feature = "orion")]
+#[cfg(all(target_os = "linux", feature = "orion"))]
 pub use adopt::{Published, publish};
-#[cfg(feature = "orion")]
+#[cfg(all(target_os = "linux", feature = "orion"))]
 pub use reader::{OrionFrame, Subscription, subscribe};
 #[cfg(feature = "orion")]
 pub use topic::{Advertisement, Discovered, OrionError, advertise, discover};

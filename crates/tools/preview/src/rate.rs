@@ -17,6 +17,7 @@ pub struct RateCap {
 
 impl RateCap {
     /// A cap at `max_fps`. The caller checks that `max_fps` is finite and positive.
+    #[cfg(any(target_os = "linux", feature = "orion", test))]
     pub fn new(max_fps: f64) -> Self {
         let interval_ns = (1_000_000_000.0 / max_fps).round() as u64;
         let interval_ns = interval_ns.max(1);
