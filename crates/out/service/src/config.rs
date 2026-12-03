@@ -79,7 +79,11 @@
 //! isp_second = "NV12:640x0"     # output 1, published too (default: none published): <fmt>:<W>x<H>,
 //!                               # <fmt>:<W>x0 (fit width <= W keeping raw aspect, even-rounded,
 //!                               # never upscaling), or <fmt>:half (exact half of raw); the outputs
-//!                               # of one ISP job share the entry id (the raw frame's): pair by it
+//!                               # of one ISP job share the entry id (the raw frame's): pair by it.
+//!                               # Output 1 is published before output 0 so paired consumers never
+//!                               # wait. isp_second on the soft route delays isp0 by output 1's
+//!                               # time; it is for consumers that want a second stream, not for
+//!                               # pyramids.
 //! isp_refusals = 3       # auto: back-end refusals in a row that switch to the soft ISP
 //! isp_retry_start_ms = 250      # auto: the first wait before the back end is tried again
 //! isp_retry_cap_ms = 5000       # auto: the longest wait between tries (at most 10000)
@@ -199,7 +203,12 @@ pub struct CameraConfig {
     /// Output 0's size, `<width>x<height>` (default: the raw frame's).
     #[serde(default)]
     pub isp_size: Option<String>,
-    /// Output 1, `<format>:<width>x<height>`, published on its own socket. Default: none.
+    /// Output 1, `<format>:<width>x<height>`, `<format>:<width>x0`, or `<format>:half`, published
+    /// on its own socket before output 0 for each frame (so paired consumers never wait). Default:
+    /// none.
+    ///
+    /// isp_second on the soft route delays isp0 by output 1's time; it is for consumers that want
+    /// a second stream, not for pyramids.
     #[serde(default)]
     pub isp_second: Option<String>,
     /// `auto`: back-end refusals in a row that switch the camera to the soft ISP (default 3).

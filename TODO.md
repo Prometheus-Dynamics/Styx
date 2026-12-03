@@ -127,7 +127,7 @@ Ordered by the coordinator; parked rows are recorded, not worked.
 
 - [x] P1 (GAP 1) `styx-control-client`: the control socket's client, out of `styx-capi` (next 9ebbf67c).
 - [x] P2 (GAP 5) lz4 MCAP chunks on import, `styx-record` feature `mcap-lz4` (next 593d5b18).
-- [ ] P3 isp_second as a companion of the isp0 frame in `styx-daedalus`. Design accepted; **build when Eidos PYRAMID-ONCE reaches its hardware-level step** (the coordinator says when).
+- [x] P3 isp_second as a companion of the isp0 frame in `styx-daedalus`: `StyxFrame::from_lease_with_second` / `from_ring_with_second` / `StyxFrame::second()` (zero-allocation in-build clone + `styx:frame_second` v1 foreign interface across plugins), `PairedFeed` (`next_value`, `latest_value`, `wait`, `PairedStats { paired, second_missing, unpaired }`, at most 1 unmatched `isp1` frame, never waits, independent ring holds), GPU nodes import `isp0` only, and `styx-service` publishes output 1 before output 0 on both PiSP and soft routes (documented in `config.rs` and `docs/guide/isp.md`). Proven in `crates/out/daedalus/tests/paired.rs`, `foreign.rs` (zero steady-state allocs), and `crates/out/service/tests/isp.rs` case 10 (`queued1 <= queued0`).
   - Pyramids are Eidos's (owner ruling 2026-11-21), so Styx builds no levels, scaler or pyramid type.
   - `StyxFrame::second()` gives the isp1 frame with the same id, held by the isp0 value for its Arc lifetime.
   - A `PairedFeed` pairs isp0 and isp1 by id.

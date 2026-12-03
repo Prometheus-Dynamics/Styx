@@ -135,6 +135,10 @@ isp_second = "NV12:640x400"  # output 1, published too (default: not published)
   while its ISP thread opened the ISP and before its first picture: a count of every frame made
   from the start expects `asked - isp_start_skipped` pictures.
 - **Sockets:** each output is published on its own socket (`isp0_socket=`, `isp1_socket=`).
+  Output 1 is published before output 0 for each frame so a paired consumer
+  (`styx_daedalus::PairedFeed`) finds `isp1` already queued when `isp0` arrives and never holds
+  back (free on PiSP). `isp_second` on the soft route delays `isp0` by output 1's time; it is for
+  consumers that want a second stream, not for pyramids.
 - **Changed at run time:** `isp <id> format=.. size=.. second=..` on the control socket changes
   the outputs without a restart. Only the processed sockets end (`Reconfigured`), the back end
   keeps its session, and 3A carries on (see

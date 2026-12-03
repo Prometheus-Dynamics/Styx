@@ -872,11 +872,15 @@ fn the_outputs_of_one_job_share_the_entry_id() {
         let entry = |frame: &styx_socket::Frame| {
             let meta = FrameMetadata::from_bytes(frame.user()).expect("metadata");
             let sensor = meta.hops.get(Hop::Sensor);
+            let queued = meta.hops.get(Hop::Queued).expect("queued hop");
             (
-                frame.lease().id(),
-                frame.lease().timestamp_ns(),
-                meta.sensor_timestamp_ns,
-                sensor,
+                (
+                    frame.lease().id(),
+                    frame.lease().timestamp_ns(),
+                    meta.sensor_timestamp_ns,
+                    sensor,
+                ),
+                queued,
             )
         };
         let (mut a, mut b) = (Vec::new(), Vec::new());
@@ -886,7 +890,7 @@ fn the_outputs_of_one_job_share_the_entry_id() {
         }
         let shared: Vec<_> = a
             .iter()
-            .filter_map(|x| b.iter().find(|y| y.0 == x.0).map(|y| (x, y)))
+            .filter_map(|x| b.iter().find(|y| y.0.0 == x.0.0).map(|y| (x, y)))
             .collect();
         assert!(
             shared.len() >= 20,
@@ -894,7 +898,18 @@ fn the_outputs_of_one_job_share_the_entry_id() {
             shared.len()
         );
         for (x, y) in &shared {
-            assert_eq!(x, y, "{isp}: id {} names one job on both outputs", x.0);
+            assert_eq!(
+                x.0, y.0,
+                "{isp}: id {} names one job on both outputs",
+                x.0.0
+            );
+            assert!(
+                y.1 <= x.1,
+                "{isp}: id {} output 1 must be queued before output 0 (isp1={} > isp0={})",
+                x.0.0,
+                y.1,
+                x.1
+            );
         }
         println!(
             "proof: case 10 {isp}: {} of 30 ids on both outputs, each the same job",

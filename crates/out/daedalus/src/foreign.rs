@@ -23,8 +23,13 @@ use styx_frame::{CpuAccess, ErasedLease, MemoryKind};
 #[cfg(feature = "ring")]
 use styx_socket::Frame;
 
+use crate::value::StyxFrame;
+
 /// The interface's version. Bump it with any change to the records below or to [`MAX_PLANES`].
 pub const FRAME_VERSION: u32 = 2;
+
+/// The companion-frame interface's version (`styx:frame_second`).
+pub const SECOND_FRAME_VERSION: u32 = 1;
 
 /// Planes a frame's entry carries at most (`styx_format::MAX_PLANES`).
 pub const MAX_PLANES: usize = styx_format::MAX_PLANES;
@@ -110,8 +115,26 @@ foreign_interface! {
 
 const _: () = assert!(FRAME_VERSION == 2, "the interface above says version 2");
 
-/// What a frame's handle owns: a share of the frame, and the ring's hold for a frame read from a
-/// ring. Dropping the last holder drops this, which lets both go.
+foreign_interface! {
+    /// Optional companion frame (the paired `isp1` frame of an `isp0` frame), key
+    /// `styx:frame_second`, version [`SECOND_FRAME_VERSION`].
+    pub interface SecondFrameInterface("styx:frame_second", version = 1);
+    /// The functions of a frame's companion interface. Each takes the handle's data pointer.
+    pub struct SecondFrameTable {
+        /// Writes a retained `ForeignHandle` to the companion frame into `out` and returns `true`;
+        /// returns `false` (leaving `out` uninitialised) when the frame carries no companion.
+        pub second: unsafe extern "C" fn(*const c_void, *mut MaybeUninit<ForeignHandle>) -> bool,
+    }
+}
+
+const _: () = assert!(
+    SECOND_FRAME_VERSION == 1,
+    "the interface above says version 1"
+);
+
+/// What a frame's handle owns: a share of the frame, the ring's hold for a frame read from a
+/// ring, and an optional companion frame (`isp1` paired with `isp0`). Dropping the last holder drops
+/// this, which lets every held buffer go.
 pub(crate) struct Held {
     /// Declared first, so the share is let go before the ring's hold.
     pub(crate) lease: ErasedLease,
@@ -119,27 +142,40 @@ pub(crate) struct Held {
     #[cfg(feature = "ring")]
     #[allow(dead_code, reason = "held for its drop")]
     ring: Option<Frame>,
+    /// Optional companion frame (e.g. `isp1` paired with `isp0`), held for this frame's lifetime.
+    pub(crate) second: Option<StyxFrame>,
     pub(crate) import_len: u64,
     /// Whether the CPU read bracket is open (opened by the first `bytes`).
     bracket: AtomicBool,
 }
 
 impl Held {
-    pub(crate) fn from_lease(lease: ErasedLease, import_len: u64) -> Self {
+    pub(crate) fn from_lease_with_second(
+        lease: ErasedLease,
+        import_len: u64,
+        second: Option<StyxFrame>,
+    ) -> Self {
         Self {
             lease,
             #[cfg(feature = "ring")]
             ring: None,
+            second,
             import_len,
             bracket: AtomicBool::new(false),
         }
     }
 
     #[cfg(feature = "ring")]
-    pub(crate) fn from_ring(lease: ErasedLease, ring: Frame, import_len: u64) -> Self {
+    pub(crate) fn from_ring_with_second(
+        lease: ErasedLease,
+        ring: Frame,
+        import_len: u64,
+        second: Option<StyxFrame>,
+    ) -> Self {
         Self {
             lease,
             ring: Some(ring),
+            second,
             import_len,
             bracket: AtomicBool::new(false),
         }
@@ -330,13 +366,34 @@ extern "C" fn bytes_lent(data: *const c_void, len: *mut usize) -> *const u8 {
 
 pub(crate) static BYTES_TABLE: BytesTable = BytesTable { ptr: bytes_lent };
 
-// Every function of `FRAME_TABLE`, `DMABUF_TABLE` and `BYTES_TABLE` takes the data of a handle
-// made by `handle` below (the only handles made with these tables), which is a live `Held` while
-// the handle is held. The handle is a set (`daedalus:interfaces` v1).
+unsafe extern "C" fn second_frame(
+    data: *const c_void,
+    out: *mut MaybeUninit<ForeignHandle>,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    // SAFETY: the set's tables are called with its handle's data, a live `Held`.
+    let Some(second) = unsafe { held(data) }.second.as_ref() else {
+        return false;
+    };
+    // SAFETY: `out` is a valid non-null slot for a `ForeignHandle`, written once before returning `true`.
+    unsafe { (*out).write(second.handle()) };
+    true
+}
+
+pub(crate) static SECOND_TABLE: SecondFrameTable = SecondFrameTable {
+    second: second_frame,
+};
+
+// Every function of `FRAME_TABLE`, `DMABUF_TABLE`, `BYTES_TABLE` and `SECOND_TABLE` takes the data
+// of a handle made by `handle` below (the only handles made with these tables), which is a live
+// `Held` while the handle is held. The handle is a set (`daedalus:interfaces` v1).
 daedalus_abi::provide_foreign_set!(Held: [
     FrameInterface = &FRAME_TABLE,
     DmaBufInterface = &DMABUF_TABLE,
     BytesInterface = &BYTES_TABLE,
+    SecondFrameInterface = &SECOND_TABLE,
 ]);
 
 /// The owner of one frame's `Held`, recycled: a handle's count on it, the `Held` while a handle

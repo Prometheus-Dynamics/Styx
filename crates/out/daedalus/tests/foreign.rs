@@ -18,7 +18,7 @@ use daedalus_abi::{ForeignHandle, ProvideForeign, SharedForeign, foreign_interfa
 use styx_controls::FrameMetadata;
 use styx_daedalus::{
     FRAME_VERSION, FrameBufferC, FrameEntryC, FrameInterface, FramePlaneC, FrameTable, MAX_PLANES,
-    MEMORY_DMABUF, MEMORY_HOST, StyxFrame,
+    MEMORY_DMABUF, MEMORY_HOST, SECOND_FRAME_VERSION, SecondFrameTable, StyxFrame,
 };
 use styx_frame::FramePool;
 
@@ -88,6 +88,9 @@ fn the_records_keep_their_layout() {
     assert_eq!(align_of::<FrameBufferC>(), 8);
     assert_eq!(offset_of!(FrameBufferC, fd), 0);
     assert_eq!(offset_of!(FrameBufferC, kind), 4);
+
+    assert_eq!(SECOND_FRAME_VERSION, 1);
+    assert_eq!(size_of::<SecondFrameTable>(), size_of::<usize>());
     assert_eq!(offset_of!(FrameBufferC, read_only), 8);
     assert_eq!(offset_of!(FrameBufferC, reserved), 12);
     assert_eq!(offset_of!(FrameBufferC, offset), 16);
@@ -519,4 +522,52 @@ fn a_frames_handle_lends_its_dma_buf_or_its_bytes_through_daedalus_interfaces() 
         lent_memory(frame.shared().handle()),
         Ok(LentMemory::DmaBuf(_))
     ));
+}
+
+#[test]
+fn pairing_and_reading_second_allocates_nothing_in_steady_state() {
+    let pool0: FramePool<()> = FramePool::host(4, support::SIZE).unwrap();
+    let pool1: FramePool<()> = FramePool::host(4, support::SIZE).unwrap();
+
+    // Warm the recycled owner pool and Daedalus's pooled records with headroom for concurrent
+    // tests in the same binary under `cargo test`.
+    let warmed: Vec<StyxFrame> = (0..4u64)
+        .map(|id| {
+            let s =
+                StyxFrame::from_lease(pool1.acquire(support::entry(id)).unwrap(), support::SIZE)
+                    .unwrap();
+            StyxFrame::from_lease_with_second(
+                pool0.acquire(support::entry(id)).unwrap(),
+                support::SIZE,
+                Some(s),
+            )
+            .unwrap()
+        })
+        .collect();
+    for f in &warmed {
+        let got = f.second().expect("companion");
+        assert_eq!(got.id(), f.id());
+    }
+    drop(warmed);
+
+    let before = allocations();
+    for id in 10..60u64 {
+        let s = StyxFrame::from_lease(pool1.acquire(support::entry(id)).unwrap(), support::SIZE)
+            .unwrap();
+        let f = StyxFrame::from_lease_with_second(
+            pool0.acquire(support::entry(id)).unwrap(),
+            support::SIZE,
+            Some(s),
+        )
+        .unwrap();
+        let got = f.second().expect("companion");
+        assert_eq!(got.id(), id);
+        drop(got);
+        drop(f);
+    }
+    assert_eq!(
+        allocations() - before,
+        0,
+        "pairing and reading second() allocates nothing in steady state"
+    );
 }

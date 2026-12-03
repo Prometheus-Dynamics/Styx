@@ -1,5 +1,6 @@
 //! The `styx:frame` value: a Styx frame's buffer, held, and its dma-buf.
 
+use core::mem::MaybeUninit;
 use std::fmt;
 
 use daedalus::layers::types::{CopyRule, TypeExpr, TypeKey, Typed};
@@ -13,7 +14,7 @@ use styx_socket::Frame;
 
 use crate::foreign::{
     FRAME_TABLE, FrameBufferC, FrameEntryC, FrameInterface, Held, MEMORY_DMABUF, MEMORY_GPU,
-    MEMORY_MEMFD, handle, owner_refs,
+    MEMORY_MEMFD, SecondFrameInterface, handle, owner_refs,
 };
 
 /// The type key of a frame: the name of `styx:frame` across a graph.
@@ -39,16 +40,43 @@ impl StyxFrame {
         lease: FrameLease<M>,
         size: BufferSize,
     ) -> Option<Self> {
+        Self::from_lease_with_second(lease, size, None)
+    }
+
+    /// Like [`StyxFrame::from_lease`], attaching an optional companion frame (for example `isp1`
+    /// paired with `isp0`) held for this frame's lifetime and read with [`StyxFrame::second`].
+    pub fn from_lease_with_second<M: Send + Sync + 'static>(
+        lease: FrameLease<M>,
+        size: BufferSize,
+        second: Option<StyxFrame>,
+    ) -> Option<Self> {
         let import_len = u64::try_from(size.allocation()?).ok()?;
-        Some(Self::made(Held::from_lease(lease.erase(), import_len)))
+        Some(Self::made(Held::from_lease_with_second(
+            lease.erase(),
+            import_len,
+            second,
+        )))
     }
 
     /// A frame a ring reader holds. The import length is the buffer's own length. The value keeps
     /// the ring's hold, so the producer keeps the buffer while the graph has the value.
     #[cfg(feature = "ring")]
     pub fn from_ring(frame: Frame) -> Self {
+        Self::from_ring_with_second(frame, None)
+    }
+
+    /// Like [`StyxFrame::from_ring`], attaching an optional companion frame (for example the
+    /// `isp1` frame with the same id) held for this frame's lifetime and read with
+    /// [`StyxFrame::second`].
+    #[cfg(feature = "ring")]
+    pub fn from_ring_with_second(frame: Frame, second: Option<StyxFrame>) -> Self {
         let import_len = frame.lease().memory().len() as u64;
-        Self::made(Held::from_ring(frame.lease().erase(), frame, import_len))
+        Self::made(Held::from_ring_with_second(
+            frame.lease().erase(),
+            frame,
+            import_len,
+            second,
+        ))
     }
 
     fn made(held: Held) -> Self {
@@ -168,6 +196,31 @@ impl StyxFrame {
     /// [`StyxFrame::buffer`] and [`StyxFrame::bytes`].
     pub fn lease(&self) -> Option<&ErasedLease> {
         self.held().map(|held| &held.lease)
+    }
+
+    /// The companion frame paired with this one (for example the `isp1` frame with the same id as
+    /// an `isp0` frame), held by this frame for its lifetime. `None` when no companion was
+    /// attached.
+    ///
+    /// A GPU node moves only the outer frame (`isp0`), not the companion. In the build that made
+    /// the frame this clones the companion handle in place with one atomic increment and no
+    /// allocation; across a plugin boundary it reads the companion through
+    /// [`crate::SecondFrameInterface`].
+    pub fn second(&self) -> Option<StyxFrame> {
+        if let Some(held) = self.held() {
+            return held.second.clone();
+        }
+        let view = self.0.view::<SecondFrameInterface>().ok()?;
+        let mut slot = MaybeUninit::<ForeignHandle>::uninit();
+        // SAFETY: `view` is this handle's `SecondFrameInterface`, called with its data and a
+        // writable slot; the function initializes `slot` iff it returns `true`.
+        let present = unsafe { (view.vtable().second)(view.data(), &mut slot) };
+        if !present {
+            return None;
+        }
+        // SAFETY: `second` returned `true`, so `slot` holds a valid retained `ForeignHandle`.
+        let handle = unsafe { slot.assume_init() };
+        Self::checked(SharedForeign::new(handle)).ok()
     }
 
     /// The frame's entry, through the interface: id, time, FourCC, size and planes.

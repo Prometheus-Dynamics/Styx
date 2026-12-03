@@ -17,6 +17,8 @@ mod graph;
 mod kept;
 #[path = "no_heap.rs"]
 mod no_heap;
+#[path = "paired.rs"]
+mod paired;
 #[path = "process.rs"]
 mod process;
 #[path = "ring.rs"]

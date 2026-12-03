@@ -35,14 +35,15 @@ pub mod fault;
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
 pub use foreign::{
     FRAME_VERSION, FrameBufferC, FrameEntryC, FrameInterface, FramePlaneC, FrameTable, MAX_PLANES,
-    MEMORY_DMABUF, MEMORY_GPU, MEMORY_HOST, MEMORY_MEMFD,
+    MEMORY_DMABUF, MEMORY_GPU, MEMORY_HOST, MEMORY_MEMFD, SECOND_FRAME_VERSION,
+    SecondFrameInterface, SecondFrameTable,
 };
 #[cfg(all(feature = "wgpu", target_os = "linux"))]
 pub use gpu::{GpuOptions, group_of_node, open_error_status, open_error_status_with};
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
 pub use gpu::{fault_code_text, fault_status, fault_text};
 #[cfg(all(feature = "ring", target_os = "linux"))]
-pub use ring::{latest_value, next_value};
+pub use ring::{PairedFeed, PairedStats, latest_value, next_value};
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
 pub use styx_frame::{FrameProgressRef, ProgressState, ProgressWait};
 #[cfg(all(feature = "wgpu", target_os = "linux"))]

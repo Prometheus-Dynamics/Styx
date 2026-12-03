@@ -1365,7 +1365,10 @@ impl Stage {
         let len = meta.to_bytes(&mut self.blob);
         MadeBy::Pisp.mark(&mut self.blob[..len]);
         let [o0, o1] = job.outputs;
-        for (k, lease) in [(0, o0), (1, o1)] {
+        // Publish output 1 before output 0 so a paired consumer (e.g. `styx_daedalus::PairedFeed`)
+        // always finds `isp1` for frame `id` already queued when `isp0` arrives, without waiting.
+        // Free on PiSP: both outputs complete together in one hardware job.
+        for (k, lease) in [(1, o1), (0, o0)] {
             let Some(out) = self.outs.iter_mut().find(|o| o.k == k) else {
                 continue;
             };
@@ -1397,7 +1400,9 @@ impl Stage {
             .filter(|aaa| aaa.due())
             .map(|aaa| &mut aaa.stats);
         let mut counted = false;
-        for out in &mut self.outs {
+        // Publish output 1 before output 0 so `isp1` is already queued when `isp0` arrives and a
+        // paired consumer never waits. On the soft route this delays `isp0` by output 1's time.
+        for out in self.outs.iter_mut().rev() {
             let Some(index) = (out.be..out.be + out.soft).find(|&i| out.pool.is_free(i)) else {
                 slot.isp_published(out.k, true, out.producer.stats().readers);
                 continue;
