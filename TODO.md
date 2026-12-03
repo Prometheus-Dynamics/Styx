@@ -106,7 +106,7 @@ Rulings of 2026-11-14 (the user): H2's camera capture (H2a) and H4 are dropped, 
 - [ ] ~~[H4](docs/prs/H4.md) Cubie A7~~ dropped 2026-11-14: no camera or cable, none will be bought.
 - [ ] [H5](docs/prs/H5.md) USB camera (wave 6; needs B4, B6, E4, F1; board run). **Blocked (hardware):** no USB webcam on either Raze.
 - [ ] [H6](docs/prs/H6.md) libcamera camera on a Pi (wave 6; needs B5, F1; board run). **Blocked (hardware):** a stock Pi with a camera module, not on the bench.
-- [ ] [H7](docs/prs/H7.md) Docs, lock, hand-over (wave 8; needs H1, H5, G5, F6, F7, G4). Docs half done (2bcf96b2), lock done. **Blocked:** the board-run table needs H1.
+- [ ] [H7](docs/prs/H7.md) Docs, lock, hand-over (wave 8; needs H1, H5, G5, F6, F7, G4). Docs refreshed (2bcf96b2, and 2026-12-03 guide/board-runs refresh for Q1, Q2, Q8, RECORD-SYNC-RANGE, BE-FAIRNESS, S1/S3, P3, H2b, OV9282/OV4688), lock done. **Blocked:** the board-run table needs H1's dev column ruling.
 
 ## S. The simulated camera: Styx's copies go as Lemnos's lands
 

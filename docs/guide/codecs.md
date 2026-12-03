@@ -20,7 +20,7 @@ carries the same decisions. The registry logs nothing; the caller logs what it w
 | Scaler, software | `styx-scale` (`Software`) | any resize; exact conversions within a format family | native | host |
 | Scaler, hardware | `styx-scale` (`Lemnos`) | resize, same format in and out, on a Lemnos `image.scaler/1` device (RGA, G2D) | native | untested on board |
 | HEVC / H.264 decode | `styx-block` | Annex B → NV12, on a Lemnos `codec.block/1` stateless decoder | native | untested on board |
-| H.264 encode, rkvenc | `styx-block` (`rkvenc`) | NV12 → H.264 IDR, on the `rk-mpp:rkvenc` block (VEPU540 class) | native | not usable until Lemnos supplies the VEPU540 encodings; untested on board |
+| H.264 encode, rkvenc | `styx-block` (`rkvenc`) | NV12 → H.264 IDR, on the `rk-mpp:rkvenc` block (VEPU540 class) | native | VEPU540 encodings wired (`H2b`), proven on played kernel; untested on board |
 | FFmpeg | `styx-ffmpeg` (feature `ffmpeg`) | MJPG ↔ I420; DRM PRIME frames from a hardware decoder | FFmpeg | host |
 
 ## Styx's own encoders
@@ -66,15 +66,15 @@ the slice's syntax values and the QP.
   offset. The block reads the picture and writes the slice in place; Styx writes only the
   parameter sets at the start of the output. A frame allocates nothing.
 - **Each frame is an IDR** (all intra, CAVLC, deblocking on), with `idr_pic_id` alternating.
-- **Not usable until Lemnos supplies the VEPU540 encodings.** The layout gives each field's place,
-  not what its values mean. `EncoderFacts` holds what the encoder needs (`rkvenc::MISSING` lists
-  the six facts asked of Lemnos), and `vepu540_facts()` has none, so the registry candidate does
-  not build and its decision says why.
+- **VEPU540 encodings (`H2b`):** `vepu540_facts()` carries all six VEPU540 encodings, scratch sizing
+  (`RFPW_H`/`RFPW_B`/`DSPW`), `pic_d8_m1`/`pic_fill`, `ADR_SRC2`, and L1/L2 intra defaults from
+  Lemnos `b4c78b43` (`vepu541_h264::vepu540`). `rkvenc::MISSING` is empty and the registry
+  candidate builds cleanly.
 - **What the gate proves:** the job's shape (every register Styx sets, every buffer reference on
   the leases, the read-back window), zero copy, no per-frame allocation, and the parameter set
-  bytes, on rk-mpp's played kernel with the facts filled by test values. Not the encoded picture:
-  the played kernel runs no encoder, and a stand-in puts the slice's length in the read-back.
-- Untested on board.
+  bytes, on rk-mpp's played kernel with the wired VEPU540 facts. Not the encoded picture: the
+  played kernel runs no encoder, and a stand-in puts the slice's length in the read-back.
+- **Untested on board** (ZERO 3E hardware encode run owed).
 
 ## FFmpeg, for coverage: `styx-ffmpeg`
 

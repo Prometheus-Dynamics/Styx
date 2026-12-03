@@ -35,6 +35,10 @@ restart always is in `crates/out/service/systemd/styx-service.service`.
   first stopped cleanly (two of two). A
   sensor left streaming by a SIGKILL is stopped and started again once at the next start, and
   counted (`recoveries`).
+- **Shared PiSP back end (`BE-FAIRNESS`):** when multiple cameras share one physical PiSP back end
+  on the same `(lemnos_socket, device)`, the service shares one open `LiveIsp` through
+  `BackEndHub` with fair round-robin turns across active cameras and zero wait for paused, stalled,
+  or departed peers.
 - **Access:** every socket gets `socket_group` and `socket_mode` (default: the service's group,
   `660`), whatever the umask.
 
@@ -218,6 +222,8 @@ Orion names a ring and never carries a frame:
   told (`OrionError::CutOff`). Its held frame then reads as torn.
 
 A socket is on one board; a ring on another board needs a carrier Orion does not have yet.
+`Advert`, `advertise`, and `discover` also build on Windows and macOS; Unix ring sockets and
+`publish` are Linux-only.
 
 ## Daedalus: `styx-daedalus` (feature `daedalus`)
 
@@ -227,13 +233,20 @@ drops the value, and its dma-buf, which Daedalus moves without reading.
 - **In process:** make a `StyxFrame` from a `FrameLease` and hand it to the graph as a host input.
 - **Out of process:** `next_value` and `latest_value` take ring frames from a
   `styx_socket::Reader` as `styx:frame` values.
+- **Paired secondary output (`isp_second`, `P3`):** `StyxFrame::from_lease_with_second` and
+  `from_ring_with_second` attach an `isp1` companion read via `StyxFrame::second()` (zero-alloc
+  in-build clone; `styx:frame_second` v1 foreign interface across plugins). `PairedFeed` pairs
+  `isp0` and `isp1` sockets by frame id with independent ring holds, keeps at most one unmatched
+  `isp1` frame, never waits, and counts `paired` / `second_missing` / `unpaired` in `PairedStats`.
+  `styx-service` publishes output 1 before output 0 so `isp1` is ready when `isp0` arrives.
 - **In a loaded plugin:** a plugin built apart (a library the host loads from a file) takes the
   same value: its nodes read the frame through its handle where the host's pool put it, and a
   frame it gives back is the host's own, never a copy. List the type on the plugin's backend with
   `with_plugin_frames(PluginBackend::new(plugin, 0))`. A node given a handle that is not a
   `styx:frame` of its version (an older Styx's frame) faults, naming both, and the host goes on.
 
-The planner imports the dma-buf into a GPU device in place where the device lists that move.
+The planner imports the dma-buf into a GPU device in place where the device lists that move
+(for paired frames, GPU nodes import `isp0` only).
 
 ## Several cameras: `styx-group`
 

@@ -247,7 +247,9 @@ were dropped only in some disk runs, with or without the channel, when the disk 
 
 Reading the camera's ring, use `offer_held` with the `Frame` itself, so its hold lasts as long as
 the preview's share. Serving MJPEG or WebSocket to a browser is the application's job: a reader
-of the preview ring gets the JPEG bytes in place.
+of the preview ring gets the JPEG bytes in place. `PreviewHeader`, JPEG encoding, and Orion
+preview topics (`feature = "orion"`) also build on Windows and macOS; Unix ring sockets are
+Linux-only.
 
 ## Controls from another process: `styx-control-client`
 

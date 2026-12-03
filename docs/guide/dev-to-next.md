@@ -7,7 +7,7 @@ page only maps one onto the other. Why the rebuild was done is in [`../design.md
 
 | `dev` | On `next` | Notes |
 |---|---|---|
-| `styx` (the facade: capture, IPC server, planner, replay, metrics, HTTP preview, simulators, 3D engine) | no facade. Its parts went to task crates: `styx-select`, `styx-service`, `styx-socket`, `styx-outputs`, `styx-record`, `styx-counters`, `styx-preview`, `styx-sim`, `styx-group` | the route planner and cost model, the HTTP preview and metrics servers, netcam, the minifb window, the Bevy simulator and the second simulator are not carried |
+| `styx` (the facade: capture, IPC server, planner, replay, metrics, HTTP preview, simulators, 3D engine) | no facade. Its parts went to task crates: `styx-select`, `styx-service`, `styx-socket`, `styx-outputs`, `styx-record`, `styx-counters`, `styx-preview`, `styx-group` (simulation moved to Lemnos's `lemnos-camera-sim`) | the route planner and cost model, the HTTP preview and metrics servers, netcam, the minifb window, the Bevy simulator and the second simulator are not carried |
 | `styx-camerad` | `styx-service` | one process per board holding every camera (dev: one service per camera) |
 | `styx-capi` | `styx-capi` | rewritten, `include/styx.h` 1.0. Two sources: in process (native cameras) or over the service's sockets |
 | `styx-core-rs` | `styx-frame`, `styx-format`, `styx-controls`, `styx-simd`, `styx-math` | one `FrameLease` type, slimmed |
@@ -20,7 +20,7 @@ page only maps one onto the other. Why the rebuild was done is in [`../design.md
 | `styx-uvc` (usbfs) | `styx-native-usb` (Lemnos's `uvc` driver), or uvcvideo through `styx-v4l2` | MJPEG on the native USB path is not chosen yet |
 | `styx-hal`, `styx-runtime` | not carried | the `no_std` split stays: the gate checks `styx-frame`, `-format`, `-controls`, `-math`, `-simd`, `-settings`, `-aaa`, `-controller`, `-group`, `-dng` and `nostd-smoke` on Cortex-M and RISC-V targets with no std, and on `riscv32imc` (no compare-and-swap) with their `critical-section` feature, which takes styx-frame's counts and pool handle from portable-atomic (`styx-soft` builds without std too, outside that check); the camera runtime over embedded-hal is not carried |
 | `styx-algo` | `styx-aaa`, `styx-controller`, `styx-focus`, `styx-tuning` | the service runs the controller on a processed stream with `aaa = true` (see `isp.md`, 3A) |
-| `styx-pipeline` | `styx-controller` with `styx-native-controls` and an ISP crate | the closed loop runs in the service (`aaa = true`); not yet run on a board |
+| `styx-pipeline` | `styx-controller` with `styx-native-controls` and an ISP crate | the closed loop runs in the service (`aaa = true`); board-verified on Raze #1 CM5 (`Q1`/`Q2`, [board-runs.md](board-runs.md)) |
 | `styx-softisp` | `styx-soft` | same arithmetic |
 | `styx-gpuisp` | `styx-gpu` | bit for bit the soft ISP's integer arithmetic |
 | `styx-wgpu` (box-filter pyramid) | not carried | pyramids and crops are graph work (Daedalus) |
@@ -219,20 +219,18 @@ yet).
     - `isp_second` at half of `isp0`'s size is level 1.
     - On the PiSP that level is a 2x2 box, the same filter as the CPU's `Scale::Half`.
     - Each processed frame carries its raw frame's id and timestamp, so pair `isp0` and `isp1`
-      frames by id.
-  - **Three levels** (gap): HeliOS's features and maps ask for 3. A third half-size level is graph
-    work: a half-size box node over `styx:frame`, in Styx's Daedalus bridge or in the graph's own
-    library. Neither exists today.
-  - **Levels on request** (gap): there is no run-time "N levels" request either. Levels are config.
+      frames by id (`styx_daedalus::PairedFeed` / `StyxFrame::second()`, `P3`).
+  - **Three levels** (Eidos's): HeliOS's features and maps ask for 3; pyramids are Eidos's graph
+    work, not Styx's.
+  - **Levels on request** (parked): there is no run-time "N levels" request either. Levels are config.
 - **Virtual sources** (exists on next):
   - **Tests and the simulator, as a real service:**
-    - `styx_sim::SimRig::start()` runs a simulated Lemnos daemon with a simulated sensor and
-      receiver.
-    - Point the service's `lemnos_socket` at `rig.socket()`; the camera is then served exactly as
-      a board camera.
-    - `pause` and `run` stop and start frames; `inject_fault` injects faults.
+    - `lemnos-camera-sim` (`Sim::builder()`) runs `lemnosd` with real Lemnos sensor (`ov9782`,
+      `synth-sensor`), receiver (`sim-receiver`), and ISP (`pisp-be`, `k230isp`, `rkisp`) drivers
+      over simulated hardware (`styx-sim` has been removed, `S1`/`S3`).
+    - Point the service's `lemnos_socket` at the sim's socket; the camera is then served exactly as
+      a board camera, controlled via `sim.camera/1`.
     - The service's own tests do this.
-  - **In process:** `styx_sim::SimCamera`.
   - **A program feeding frames:** a V4L2 loopback named in `virtual_nodes`.
   - **Not carried:** a Rust API to push frames into the service as a camera.
 - **Playing a recording back** (`ReplayPacing`, PNG, lz4):
@@ -332,7 +330,7 @@ These names come from a survey of HeliOS's own code (backend, at its `dev`).
     `Ended` to "the camera stopped" turns a mode switch into a stop.
   - `next_event` also gives the producer's state changes.
 - **Tests** that start a `CameraService` with a `VirtualSourceConfig`: start `styx_service::Service`
-  on a `styx_sim::SimRig` (see above), or read a `styx_sim::SimCamera` in process.
+  on a `lemnos-camera-sim` `Sim` (see above), or open the simulated camera through `styx-native-run`.
 - **`peripherals_mem_probe`** (a `CameraService` with `CodecRegistry`): the service process's
   RSS is in `styx-measure`'s report (`--service-pid`).
 

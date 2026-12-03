@@ -3,6 +3,58 @@
 What has run on real hardware, with the figures recorded. Everything not listed here is tested on
 the host only (see the table in [README.md](README.md)).
 
+## Raze #1 CM5: mode 4, 3A and recording write-behind (2026-12-03)
+
+The board image is `pv1513` (Lemnos `e37e50c2`, carrying `FRAME-POST` and the `WINDOW_400` mode-4
+fix), with an OV9782 on the CSI receiver and the PiSP back end.
+
+### Mode 4 (640x400, 10-bit packed Bayer — `Q8`)
+
+Live-verified glass-clean on `pv1513` (Lemnos `e37e50c2` `WINDOW_400` 4-line optical black +
+`0x4509=0x00`, Styx `7333c330` 400p 3A `stats_steps`): zero empty odd rows and zero 2x2 grid
+(`qspread = 0.18-0.58`).
+
+### Frame-exact manual exposure (`Q1`)
+
+24 of 24 steps landed frame-exact on `F+0` (0 late, 0 early) via Lemnos `FRAME-POST`
+(`post_values_for`) and `NativeControls::post_ahead`:
+
+- Direct `NativeControls`: 6/6 on Mode 0 (1280x800 RAW10 @ 60 fps, 2000 <-> 14000 us) and 6/6 on
+  Mode 1 (1280x800 RAW8 @ 120 fps, 1000 <-> 7000 us).
+- Live `styx-service` (`isp = "pisp"`, `aaa = true`, `aaa_stats_every = 4`): 6/6 on Mode 0 and
+  6/6 on Mode 1. Both `meta.exposure_us` and measured raw/NV12 pixel mean stepped on `F+0`.
+
+### 3A and raw statistics CPU cost on PiSP (`Q2`, `<= 2%` bar)
+
+Passed. Measurements on Raze #1 CM5 (`AVG / P50 / P90 / P99 / MAX`; microbenchmarks over 300 frames
+after 30 warmup; live service over 10 s windows):
+
+| Path | Mode | Result | Share |
+|---|---|---|---|
+| `raw8_stats_cost` (`add_row_u8`, step 4x2) | 1280x800 RAW8 | 311.9 / 311.6 / 311.9 / 315.7 / 320.0 us | `0.94%` @ 120 fps every 4th (`0.47%` @ 60 fps) |
+| `raw_stats_cost` (step 4x2, counting) | 1280x800 RAW10 | 301.6 / 300.9 / 301.1 / 333.6 / 335.5 us | `0.90%` @ 120 fps every 4th |
+| Live `styx-service` PiSP, `aaa = false` (2.4 GHz fixed) | 1280x800 RAW8 @ 120 fps | `0.706 ms/frame` | `7.08%` ISP / `8.47%` process |
+| Live `styx-service` PiSP, `aaa = true, every = 4` (2.4 GHz fixed) | 1280x800 RAW8 @ 120 fps | `0.922 ms/frame` (was `1.504 ms`) | **`1.86%` ISP / `1.96%` process** marginal (was `3.39%`) |
+| Live `styx-service` PiSP, `aaa = true, every = 1` (2.4 GHz fixed) | 1280x800 RAW8 @ 120 fps | `1.415 ms/frame` (was `2.351 ms`) | `15.18%` ISP / `16.98%` process total |
+| Live `styx-service` PiSP, `aaa = true, every = 4` (`ondemand`) | 1280x800 RAW10 @ 60 fps | — | **`1.02%` ISP** marginal (`2.21%` ISP @ 120 fps RAW8) |
+
+### Recording write-behind on `/data` eMMC (`RECORD-SYNC-RANGE`)
+
+Measured on Raze #1 `/data` (ext4 eMMC, `WriteBehind::for_this_machine()` = 248 MiB, 1280x800 GREY
+at 120 fps, ~123 MB/s against ~55-60 MB/s sustained eMMC write bandwidth):
+
+- `QueuedRecorder` with `SyncMode::Fdatasync { every_bytes: 8 MiB }` (default): 0 upstream drops,
+  0 records over frame interval, `Dirty` max 7-9 MiB, caller `record()` MAX 0.66-0.73 ms, writer
+  `write_all()` MAX 3.8-4.8 ms, `sync()` P90 188.4-196.8 ms.
+- `SyncMode::SyncRange { every_bytes: 8 MiB }`: matched throughput and `Dirty` cap (7-9 MiB) and
+  caller `record()` MAX (0.70-0.73 ms), but had much wider writer tails (`write_all()` MAX
+  145.2-167.0 ms, `write_back()` P90 331.7-338.7 ms).
+- `plain` (`Recorder`, 10 s): 366 of 1200 upstream drops, 248 records over frame interval, `record()`
+  MAX 363.5 ms, `Dirty` max 351 MiB.
+
+`Fdatasync { every_bytes: 8 MiB }` stays the default; `SyncRange` stays opt-in. The full
+percentile table is in [tools.md](tools.md#recording-and-replay-styx-record).
+
 ## R-PASS: the camera service on a Raspberry Pi CM5 carrier (2026-11-22)
 
 The board image runs Lemnos `bbb3c420` (lemnosd, its kernel module and the board file), with no
@@ -12,8 +64,8 @@ PiSP front and back end. Each run was 9000 frames.
 **Modes:**
 - Mode 0: 1280x800, 10-bit packed Bayer. Asked 120.00, it runs at 119.967 fps (whole lines),
   and every run measured 119.966.
-- Mode 4: 640x400, 10-bit. Not used for figures: Lemnos's sensor table gives empty odd rows
-  there, and the fix is Lemnos's.
+- Mode 4: 640x400, 10-bit. Not used for figures in R-PASS (Lemnos's earlier sensor table gave
+  empty odd rows; fixed and verified glass-clean in `Q8` above).
 
 **Styx:** `next` `d3638daa`, then `9fce7b49` (stop order) for the last two passes.
 
@@ -46,8 +98,9 @@ Service memory: 2.9 MB resident with PiSP, 8.5 MB with the soft ISP.
 - `dev` beside it: `dev` reaches cameras only through V4L2 nodes, and this image gives the CSI
   receiver and the back end to Lemnos's module, so there are none.
 - Per-stage CPU counters: the profiler was not on hand.
-- White balance and exposure control: the service ran fixed exposure and gain with no 3A
-  (`isp_3a=none`), so the pictures carry the lamp's colour.
+- White balance and exposure control: R-PASS ran fixed exposure and gain with no 3A
+  (`isp_3a=none`), so its pictures carried the lamp's colour. Live 3A (`aaa = true`) was wired and
+  measured in the 2026-12-03 `Q1`/`Q2` run above.
 
 ## H1: the raw path, earlier passes (2026-11-13 and 2026-11-14)
 

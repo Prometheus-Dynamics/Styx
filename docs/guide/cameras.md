@@ -10,7 +10,7 @@ know which backend runs.
 | Native USB | `styx-native-usb` | a USB camera as a Lemnos `camera.frames/1` device | a running `lemnosd` with its `uvc` driver | none | untested on board |
 | V4L2 | `styx-v4l2` | any V4L2 capture node (uvcvideo webcams, other capture drivers) | nothing: Lemnos's `lemnos-v4l2` is used as a library, no `lemnosd` | the driver's | host (`vivid`) |
 | libcamera | `styx-libcamera` | any camera libcamera supports | the `libcamera` feature and libcamera's development files (pkg-config) | libcamera's | untested on a camera |
-| Simulated | `styx-sim` | a simulated sensor, receiver and ISP on Lemnos's simulated backend, in one process | nothing | Styx's own | the tests' camera |
+| Simulated | `lemnos-camera-sim` (Lemnos dev-dep) | real Lemnos sensor (`ov9782`, `synth-sensor`), receiver (`sim-receiver`), and ISP (`pisp-be`, `k230isp`, `rkisp`) drivers over simulated hardware, in one process | nothing | Styx's own | the tests' camera |
 
 ## Choosing the owner: `styx-select`
 
@@ -43,14 +43,18 @@ configures and starts the receiver and the sensor in the order the Lemnos contra
 drops the first frames, as many as the mode's `drop_frames` says. In the camera service:
 
 - `width` and `height` are the smallest acceptable mode; `format` (for example `pRAA`, 10-bit
-  RGGB packed) and `bit_depth` narrow the candidates. With neither set, the highest bit depth
-  that reaches `fps_milli` is taken.
+  RGGB packed, or `Y10P`/`GREY` for monochrome sensors) and `bit_depth` narrow the candidates.
+  With neither set, the highest bit depth that reaches `fps_milli` is taken. Monochrome
+  (`BayerOrder::Mono` -> `GREY`/`Y10P`/`Y12P`, e.g. OV9282) and 4MP Bayer (e.g. OV4688 2688x1520
+  BGGR10) modes are mapped here (both **untested on silicon**).
 - A rate above the mode's ceiling is answered with the ceiling. The status line says which mode
   was chosen and why (`mode_reason`), and which rate the sensor runs at (`achieved=`).
-- Exposure, gain and frame rate are posted for the frame they apply to: each is written the
-  sensor's own delay ahead, so the pair lands on one frame (`styx-native-controls`). A value past
-  the sensor's limit is posted as asked. The driver clamps it, and the status reports the value
-  applied and the clamp (`exposure_clamp`).
+- Exposure, gain and frame rate are posted for the frame they apply to (`FRAME-POST`
+  `post_values_for` via `NativeControls::post_ahead`, verified 24/24 frame-exact on `F+0` on
+  Raze #1 CM5 in [board-runs.md](board-runs.md)): each is written the sensor's own delay ahead,
+  so the pair lands on one frame (`styx-native-controls`). A value past the sensor's limit is
+  posted as asked. The driver clamps it, and the status reports the value applied and the clamp
+  (`exposure_clamp`).
 
 Failure rule: a camera that drops comes back. A failed start, or a stream that stops producing,
 is torn down and retried after a backoff that doubles from its first wait to a cap of 5 to 10 s.
@@ -96,13 +100,11 @@ H6.
 
 ## The simulated camera
 
-`styx_sim::SimCamera` runs the native path end to end in one process: `lemnosd` with simulated
-sensor, receiver and ISP drivers. Frames are rendered as 10-bit RGGB at the exposure and gain the
-sensor latched on that frame. The frame clock is lock-step, and control delays behave as the
-sensor contract says.
-
-`styx_sim::paced` is the same chain at the mode's frame rate, used by the tests, the examples'
-`--sim` and the service's simulated board. Only exposure and gain change the image.
+Styx's old `styx-sim` crate has been removed (`S1`, `S3`). Tests, the examples' `--sim`, and the
+service's simulated board run on Lemnos's `lemnos-camera-sim`, which runs the real Lemnos sensor
+(`ov9782`, `synth-sensor`), receiver (`sim-receiver`), and ISP (`pisp-be`, `k230isp`, `rkisp`)
+drivers over simulated hardware in one process, using `LAW_BLACK64` rendering, lock-step or paced
+clocks, and the `sim.camera/1` control contract. Only exposure and gain change the rendered image.
 
 ## Cameras coming and going: `styx-watch`
 

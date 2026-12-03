@@ -33,16 +33,17 @@ written and tested on the host (simulated hardware, or the host's own devices) a
 
 | Part | State |
 |---|---|
-| Native camera (CSI sensor through Lemnos) | run on a board: Raspberry Pi CM5 carrier, OV9782, 640x400 binned at 239.9 fps with 0 gaps, service CPU and RSS measured, reader hold limits checked (H1 pass 3) |
-| Camera service, frame socket, `styx-measure` | run on a board (the same pass) |
-| PiSP back end on the live stream (`isp = "pisp"`) | run on a board: the same carrier, 1280x800 10-bit at 119.967 fps, 9000 frames with 0 gaps, 10.35 ms median capture to reader ([board-runs.md](board-runs.md), R-PASS) |
+| Native camera (CSI sensor through Lemnos) | run on a board: Raspberry Pi CM5 carrier, OV9782 — 640x400 at 239.9 fps with 0 gaps (H1 pass 3), Mode 4 640x400 glass-clean (`Q8`), 24/24 frame-exact `F+0` manual exposure (`Q1`, [board-runs.md](board-runs.md)). OV9282 (mono) and OV4688 (4MP BGGR10) support & baseline tunings: **untested on silicon** |
+| Camera service, frame socket, `styx-measure` | run on a board (H1 pass 3, R-PASS, 2026-12-03 Raze #1) |
+| PiSP back end + 3A on the live stream (`isp = "pisp"`, `aaa = true`) | run on a board: 1280x800 10-bit at 119.967 fps, 9000 frames with 0 gaps, 10.35 ms median capture to reader (R-PASS); live 3A + raw stats `1.86%` ISP @ 120 fps RAW8 / `1.02%` @ 60 fps RAW10 (`Q2`, [board-runs.md](board-runs.md)) |
 | Soft ISP | run on a board, in the service (`isp = "soft"`) and in `styx-measure`'s reader (R-PASS) |
+| Recording (`styx-record`, `QueuedRecorder`) | run on a board: Raze #1 `/data` eMMC write-behind (`Fdatasync` default, `Dirty` 7-9 MiB, `record()` MAX 0.73 ms, 0 upstream drops; [tools.md](tools.md#recording-and-replay-styx-record)) |
 | GPU ISP | host (lavapipe, and a desktop GPU by hand) |
 | Rockchip, K230, ISP600 ISPs | untested on board |
 | Native USB, V4L2, libcamera | host (V4L2 on `vivid`); untested on board |
 | Hardware decode blocks, hardware scaler | untested on board |
-| Hardware H.264 encode (rkvenc) | not usable until Lemnos supplies the VEPU540 encodings; untested on board |
-| GStreamer, PipeWire, C API, Orion, Daedalus | host |
+| Hardware H.264 encode (rkvenc) | VEPU540 encodings wired from Lemnos (`H2b`), zero-copy/zero-alloc proven on played kernel; untested on board (ZERO 3E run owed) |
+| GStreamer, PipeWire, C API, Orion, Daedalus | host (`styx-daedalus` supports paired `isp0`+`isp1`; `styx-orion` advert/discovery and `styx-preview` also build on Windows and macOS) |
 
 ## Quick start: one camera to another process
 

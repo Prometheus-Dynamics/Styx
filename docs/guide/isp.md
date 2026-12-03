@@ -145,14 +145,18 @@ isp_second = "NV12:640x400"  # output 1, published too (default: not published)
   [ways-out.md](ways-out.md#run-time-output-changes)).
 - **The input copy:** the back end's input is one copy of the raw frame, counted at the copy site
   `pisp-be-input` with the bytes read and written.
+- **Shared PiSP back end (`BE-FAIRNESS`):** when several cameras share one physical PiSP back end
+  on the same `(lemnos_socket, device)`, `styx-service` shares a single open `LiveIsp` through
+  `BackEndHub`. Active cameras take fair round-robin turns with zero wait for paused, stalled, or
+  departed peers, and pool reserves adjust dynamically as peers join or leave.
 - **Pool size:** the ISP's hand-off takes buffers from the camera's pool. A pool too small for it
   is refused by name, and the raw stream still runs. With 9 buffers the raw reserve is 7, and raw
   readers together may hold one frame older than the newest. With 8 buffers `isp` is refused. The
   arithmetic is in `crates/out/service/src/isp.rs` (`hold_for`).
 
-The service runs no 3A yet (`isp_3a=none`). The processed stream uses neutral settings
-(`IspSettings::neutral(0.0)`): black level 0, unity gains, the identity colour matrix and the sRGB
-tone curve, until the controller is wired.
+Without `aaa = true`, the processed stream runs neutral settings (`IspSettings::neutral(0.0)`):
+black level 0, unity gains, identity colour matrix, and the sRGB tone curve. Setting `aaa = true`
+runs the 3A controller on the processed stream (see [3A](#3a) below).
 
 ## Outputs for several consumers: `styx-outputs`
 
@@ -204,9 +208,12 @@ stream's frames are not copied for them.
     A frame without them costs nothing extra. The loop steps on the frames that have them; the
     status says the sampling as it runs (`aaa_stats=<every>/<rows>`). At the defaults the loop
     settles from a dark start, and after the light steps four times brighter, within 0.1-0.17 s
-    on the simulated frames (`known_frames.rs`).
+    on the simulated frames (`known_frames.rs`). On Raze #1 CM5 (`Q2`, [board-runs.md](board-runs.md)),
+    live `styx-service` PiSP marginal stats+3A cost at `every = 4` is `1.86%` ISP thread (`1.96%`
+    process) at 120 fps RAW8 (2.4 GHz fixed) and `1.02%` ISP at 60 fps RAW10 (`ondemand`).
   - The step runs on the ISP thread after the frame is published. Its exposure and gain go
-    to the sensor through the native controls for a named frame; its `IspSettings` apply to the
+    to the sensor through the native controls for a named frame (`FRAME-POST` `post_values_for`,
+    verified 24/24 frame-exact on `F+0` on Raze #1 CM5 in `Q1`); its `IspSettings` apply to the
     next frame (never part of one). The frame rate stays as set.
   - Controls: `ae`, `ev`, `ae_exposure_max_us`, `ae_gain_max`, `awb`, `red_gain`, `blue_gain`,
     `colour_temperature` and `flicker`, set at run time on the control socket. A manual `exposure`
@@ -220,5 +227,13 @@ stream's frames are not copied for them.
     the picture further orange. The nearest point is 2860 K, which goes the right way as far as
     the tuning reaches.
   - Tuning: `tuning = "<sensor>.toml"`, searched in `tuning_dirs` first. The status says which
-    file ran (`aaa_tuning`) and why the loop stopped, if it did (`aaa_reason`).
+    file ran (`aaa_tuning`) and why the loop stopped, if it did (`aaa_reason`). Bundled baseline
+    tunings include `data/tuning/ov9282.toml` (monochrome) and `data/tuning/ov4688.toml` (4MP
+    BGGR10), both **untested on silicon**.
+  - Monochrome sensors: when a camera delivers a monochrome raw format (`GREY`, `R8`, `Y10P`,
+    `Y12P`, `Y16`, `R16`, or `monochrome = true` in tuning), `styx-aaa` locks AWB to `[1, 1, 1]`
+    and CCM to identity, suppresses colour-only denoise (`cdn`, `geq`), runs luminance-only LSC,
+    and gathers equal-weight luma stats (`Cfa::Mono`); `styx-pisp` disables demosaic, false-colour,
+    GEQ, and CDN; `styx-soft` bypasses Bayer demosaic and emits sharp pixel luma (or neutral `128`
+    chroma in `NV12`/`I420`).
   - A raw reader beside a processed one gets the same exposure and gain: they are the sensor's.
