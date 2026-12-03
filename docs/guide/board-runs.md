@@ -55,6 +55,27 @@ at 120 fps, ~123 MB/s against ~55-60 MB/s sustained eMMC write bandwidth):
 `Fdatasync { every_bytes: 8 MiB }` stays the default; `SyncRange` stays opt-in. The full
 percentile table is in [tools.md](tools.md#recording-and-replay-styx-record).
 
+### Stream reattach without standby (`Q9` / M33)
+
+Measured on Raze #1 CM5 (`cam0-receiver` `frames`, `standby = false`, 9 × 1.28 MB `linux,cma`
+dma-bufs). Every reattach detached the consumer stream without stopping the receiver or sensor,
+reattached a fresh stream (same client 0 ms gap, same client 50 ms detached gap, and new client
+50 ms detached gap), and verified the very first frame arrived in fresh dma-buf memory with
+strictly advancing sequence and timestamp, non-zero sampled rows, two gap-free follow-on frames,
+`rx_errors = 0`, and `Total 0 objects, 0 bytes` in `/sys/kernel/debug/dma_buf/bufinfo` after stop.
+All 110/110 live reattaches and 2/2 cold attaches passed (`AVG / P50 / P90 / P99 / MAX`, ms):
+
+| Mode & regime | Cycles | `attach` (open+alloc) | `wait_first_frame` | `total_reattach_to_f1` | `first_frame_age` |
+|---|---|---|---|---|---|
+| Mode 0 (1280x800 RAW10 @ 59.984 fps), cold attach (100 ms idle) | 1/1 | 3.200 | 13.059 | 16.259 | 7.618 |
+| Mode 0, same client 0 ms gap (`seq_delta = 2`) | 20/20 | 3.086 / 3.090 / 3.147 / 3.223 / 3.223 | 29.931 / 29.917 / 30.028 / 30.107 / 30.107 | 33.017 / 33.014 / 33.055 / 33.106 / 33.106 | 7.620 / 7.620 / 7.630 / 7.648 / 7.648 |
+| Mode 0, same client 50 ms gap (`seq_delta = 5`) | 20/20 | 3.014 / 3.032 / 3.068 / 3.149 / 3.149 | 29.973 / 29.994 / 30.142 / 30.202 / 30.202 | 32.986 / 33.024 / 33.093 / 33.099 / 33.099 | 7.621 / 7.620 / 7.630 / 7.645 / 7.645 |
+| Mode 0, new client 50 ms gap (`seq_delta = 5`) | 15/15 | 3.166 / 3.183 / 3.258 / 3.261 / 3.261 | 29.799 / 29.803 / 29.948 / 29.953 / 29.953 | 32.965 / 32.985 / 33.051 / 33.051 / 33.051 | 7.619 / 7.616 / 7.634 / 7.634 / 7.634 |
+| Mode 1 (1280x800 RAW8 @ 119.989 fps), cold attach (100 ms idle) | 1/1 | 3.138 | 15.229 | 18.366 | 6.369 |
+| Mode 1, same client 0 ms gap (`seq_delta = 3`) | 20/20 | 3.248 / 3.183 / 3.810 / 4.037 / 4.037 | 21.407 / 21.455 / 21.726 / 21.900 / 21.900 | 24.654 / 24.694 / 24.724 / 24.795 / 24.795 | 6.366 / 6.363 / 6.372 / 6.398 / 6.398 |
+| Mode 1, same client 50 ms gap (`seq_delta = 9`) | 20/20 | 3.091 / 3.120 / 3.172 / 3.185 / 3.185 | 21.579 / 21.569 / 21.778 / 21.861 / 21.861 | 24.670 / 24.692 / 24.704 / 24.776 / 24.776 | 6.361 / 6.363 / 6.365 / 6.374 / 6.374 |
+| Mode 1, new client 50 ms gap (`seq_delta = 9`) | 15/15 | 3.234 / 3.240 / 3.362 / 3.363 / 3.363 | 21.403 / 21.388 / 21.726 / 21.746 / 21.746 | 24.637 / 24.665 / 24.750 / 24.799 / 24.799 | 6.365 / 6.362 / 6.375 / 6.382 / 6.382 |
+
 ## R-PASS: the camera service on a Raspberry Pi CM5 carrier (2026-11-22)
 
 The board image runs Lemnos `bbb3c420` (lemnosd, its kernel module and the board file), with no
