@@ -85,7 +85,12 @@ hold frames, to check the producer's reserve rule from outside. A processed sock
     - The recording is durable at the end, not at each window.
     - rustix carries the call from `vendor/rustix` (upstream PR bytecodealliance/rustix#1718;
       `vendor/rustix/README-STYX.md`).
-    - It is not the default until the board measurement is in (TODO, RECORD-SYNC-RANGE).
+    - It stays opt-in: on Raze #1 `/data` eMMC (ext4, 2026-12-03), `Fdatasync { every_bytes: 8 MiB }`
+      matched `SyncRange` on throughput (`~55-60 MB/s`), `Dirty` cap (`7-9 MiB`), and caller
+      `record()` latency (`MAX 0.66-0.73 ms`, 0 stalls), while beating `SyncRange` decisively on
+      writer tails (`write_all` MAX `3.8-4.8 ms` vs `145.2-167.0 ms`; sync P90 `188.4-196.8 ms`
+      vs `331.7-338.7 ms`, MAX `299.6-441.9 ms` vs `407.4-551.5 ms`) and giving per-window
+      durability.
     `SyncMode::None` leaves writeback to the kernel.
   - Host, 1280x800 GREY at 120 fps with a 1 kHz channel, 10 s to NVMe (load 101 to 150, nice
     10; `channel_cost stream FILE 10 imu-batch plain|queued|queued-nosync`; `queued-range` is the
@@ -96,6 +101,20 @@ hold frames, to check the producer's reserve rule from outside. A processed sock
     | `Recorder` | 33 of 1200 | 98.3 ms | 1139 MiB |
     | queued, `fdatasync` every 8 MiB | 0 | 1.9 ms | 102 MiB (longest sync 82 ms) |
     | queued, no sync | 0 | 0.9 ms | 1169 MiB |
+
+  - Raze #1 CM5 `/data` eMMC (ext4, 2026-12-03, `WriteBehind::for_this_machine()` = 248 MiB,
+    `channel_cost stream /data/... 10|20 imu-batch plain|queued|queued-range`, 1280x800 GREY
+    120 fps `~123 MB/s` against `~55-60 MB/s` sustained eMMC write bandwidth):
+
+    | mode | frames written (queue drops) | `record()` AVG / P50 / P90 / P99 / MAX (ms) | `write_all()` AVG / P50 / P90 / P99 / MAX (ms) | `sync` / `write_back()` AVG / P50 / P90 / P99 / MAX (ms) | `Dirty` max |
+    | --- | --- | --- | --- | --- | --- |
+    | `queued` 10s #1 | 716/1200 (484) | 0.137 / 0.097 / 0.484 / 0.579 / 0.727 | 2.871 / 3.201 / 3.427 / 3.784 / 3.815 | 163.288 / 151.989 / 188.404 / 299.611 / 299.611 | 8 MiB |
+    | `queued` 10s #2 | 683/1200 (517) | 0.135 / 0.090 / 0.487 / 0.577 / 0.698 | 2.994 / 3.378 / 3.670 / 3.883 / 3.913 | 167.604 / 151.481 / 191.089 / 383.698 / 383.698 | 7 MiB |
+    | `queued` 20s | 1192/2400 (1208) | 0.089 / 0.002 / 0.190 / 0.547 / 0.659 | 2.749 / 3.192 / 3.510 / 3.787 / 4.782 | 168.968 / 157.039 / 196.751 / 353.357 / 441.881 | 9 MiB |
+    | `queued-range` 10s #1 | 644/1200 (556) | 0.133 / 0.089 / 0.486 / 0.564 / 0.719 | 3.290 / 3.100 / 3.510 / 3.701 / 145.552 | 164.214 / 137.834 / 338.726 / 551.456 / 551.456 | 9 MiB |
+    | `queued-range` 10s #2 | 688/1200 (512) | 0.135 / 0.094 / 0.483 / 0.580 / 0.699 | 3.361 / 3.115 / 3.482 / 3.782 / 145.202 | 158.953 / 137.988 / 337.798 / 501.669 / 501.669 | 8 MiB |
+    | `queued-range` 20s | 1222/2400 (1178) | 0.091 / 0.077 / 0.264 / 0.539 / 0.728 | 3.019 / 3.069 / 3.539 / 3.718 / 167.011 | 156.400 / 141.063 / 331.661 / 399.656 / 407.435 | 7 MiB |
+    | `plain` 10s | 834/1200 (366 upstream) | 6.862 / 0.809 / 23.843 / 31.724 / 363.462 (248 over interval) | — | — | 351 MiB |
 
   - A disk held 2.2 s at 120 fps of 20 KB frames through a 4 MiB queue (tests/queued.rs): the
     longest call 0.09 ms, 74 of 360 frames dropped, and the gaps name exactly those frames.

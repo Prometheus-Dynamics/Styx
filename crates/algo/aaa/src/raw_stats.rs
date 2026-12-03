@@ -89,15 +89,14 @@ impl BayerStatsConfig {
 }
 
 /// Rec.601 luma weights of R, mean G and B, in 1/1024.
-const LUMA_R: u64 = 306;
-const LUMA_G: u64 = 601;
-const LUMA_B: u64 = 117;
+const LUMA_R: u32 = 306;
+const LUMA_G: u32 = 601;
+const LUMA_B: u32 = 117;
 
 /// The accumulator. See the [module documentation](self).
 #[derive(Debug, Clone)]
 pub struct BayerStats {
     config: BayerStatsConfig,
-    quad_cols: usize,
     quad_rows: usize,
     /// The counted quads of a row, by zone column: `(first, end, zone column)` over counted-quad
     /// indices, in order.
@@ -162,7 +161,6 @@ impl BayerStats {
         let max = (1u32 << config.bits) - 1;
         let mut stats = Self {
             config,
-            quad_cols,
             quad_rows,
             segments,
             black: 0,
@@ -228,12 +226,11 @@ impl BayerStats {
         let step = self.config.col_step as usize;
         if y.is_multiple_of(2) {
             // Only the counted quads' samples: the lower row reads no others.
-            for (pair, qx) in self.upper.iter_mut().zip((0..self.quad_cols).step_by(step)) {
-                let x = 2 * qx;
-                if x + 1 >= width {
+            for (pair, chunk) in self.upper.iter_mut().zip(row[..width].chunks(2 * step)) {
+                let [a, b, ..] = *chunk else {
                     break;
-                }
-                *pair = [row[x].into() as u16, row[x + 1].into() as u16];
+                };
+                *pair = [a.into() as u16, b.into() as u16];
             }
             self.upper_y = Some(y);
             return;
@@ -382,30 +379,121 @@ fn run_quads<
     upper: &[[u16; 2]],
     row: &[S],
     step: usize,
-    (black, saturation, scale, bins): (u32, u32, u64, u64),
+    params: (u32, u32, u64, u64),
+    histogram: &mut [u64],
+) -> Run {
+    match step {
+        1 => run_quads_stride::<S, PR, PG0, PG1, PB, 2>(upper, row, params, histogram),
+        2 => run_quads_stride::<S, PR, PG0, PG1, PB, 4>(upper, row, params, histogram),
+        4 => run_quads_stride::<S, PR, PG0, PG1, PB, 8>(upper, row, params, histogram),
+        _ => run_quads_var::<S, PR, PG0, PG1, PB>(upper, row, step, params, histogram),
+    }
+}
+
+/// Compile-time-stride quad loop (`STRIDE == 2 * step`): chunking `row` by `STRIDE` eliminates
+/// per-quad bounds checks on `row` and keeps the pixel stride constant, while clamping `bin`
+/// against `histogram.len() - 1` eliminates the per-quad histogram bounds check.
+#[inline(always)]
+fn run_quads_stride<
+    S: Copy + Into<u32>,
+    const PR: usize,
+    const PG0: usize,
+    const PG1: usize,
+    const PB: usize,
+    const STRIDE: usize,
+>(
+    upper: &[[u16; 2]],
+    row: &[S],
+    (black, saturation, scale, _bins): (u32, u32, u64, u64),
     histogram: &mut [u64],
 ) -> Run {
     let mut run = Run::default();
-    for (i, &[u0, u1]) in upper.iter().enumerate() {
-        let x = 2 * i * step;
+    let Some(hist_last) = histogram.len().checked_sub(1) else {
+        return run;
+    };
+    let (chunks, rem) = row.as_chunks::<STRIDE>();
+    let n_chunks = upper.len().min(chunks.len());
+    for (&[u0, u1], chunk) in upper[..n_chunks].iter().zip(&chunks[..n_chunks]) {
         let s = [
             u32::from(u0),
             u32::from(u1),
-            row[x].into(),
-            row[x + 1].into(),
+            chunk[0].into(),
+            chunk[1].into(),
         ];
         let unclipped = s[0].max(s[1]).max(s[2]).max(s[3]) < saturation;
-        let less = |v: u32| u64::from(v.saturating_sub(black));
-        // c[1] holds both greens.
-        let c = [less(s[PR]), less(s[PG0]) + less(s[PG1]), less(s[PB])];
-        let y_sum = LUMA_R * c[0] + LUMA_G * c[1] / 2 + LUMA_B * c[2];
-        run.luma += y_sum;
-        let bin = ((y_sum * scale) >> 32).min(bins - 1);
-        histogram[bin as usize] += 1;
+        let c0 = s[PR].saturating_sub(black);
+        let c1 = s[PG0].saturating_sub(black) + s[PG1].saturating_sub(black);
+        let c2 = s[PB].saturating_sub(black);
+        let y_sum = LUMA_R * c0 + ((LUMA_G * c1) >> 1) + LUMA_B * c2;
+        run.luma += u64::from(y_sum);
+        let bin = (((u64::from(y_sum) * scale) >> 32) as usize).min(hist_last);
+        histogram[bin] += 1;
         if unclipped {
-            run.rgb[0] += c[0];
-            run.rgb[1] += c[1];
-            run.rgb[2] += c[2];
+            run.rgb[0] += u64::from(c0);
+            run.rgb[1] += u64::from(c1);
+            run.rgb[2] += u64::from(c2);
+            run.count += 1;
+        }
+    }
+    // Tail quad when `row.len()` is shorter than `n * STRIDE` (e.g. only the final 2 pixels exist).
+    if n_chunks < upper.len()
+        && let [b0, b1, ..] = *rem
+    {
+        let [u0, u1] = upper[n_chunks];
+        let s = [u32::from(u0), u32::from(u1), b0.into(), b1.into()];
+        let unclipped = s[0].max(s[1]).max(s[2]).max(s[3]) < saturation;
+        let c0 = s[PR].saturating_sub(black);
+        let c1 = s[PG0].saturating_sub(black) + s[PG1].saturating_sub(black);
+        let c2 = s[PB].saturating_sub(black);
+        let y_sum = LUMA_R * c0 + ((LUMA_G * c1) >> 1) + LUMA_B * c2;
+        run.luma += u64::from(y_sum);
+        let bin = (((u64::from(y_sum) * scale) >> 32) as usize).min(hist_last);
+        histogram[bin] += 1;
+        if unclipped {
+            run.rgb[0] += u64::from(c0);
+            run.rgb[1] += u64::from(c1);
+            run.rgb[2] += u64::from(c2);
+            run.count += 1;
+        }
+    }
+    run
+}
+
+#[inline(always)]
+fn run_quads_var<
+    S: Copy + Into<u32>,
+    const PR: usize,
+    const PG0: usize,
+    const PG1: usize,
+    const PB: usize,
+>(
+    upper: &[[u16; 2]],
+    row: &[S],
+    step: usize,
+    (black, saturation, scale, _bins): (u32, u32, u64, u64),
+    histogram: &mut [u64],
+) -> Run {
+    let mut run = Run::default();
+    let Some(hist_last) = histogram.len().checked_sub(1) else {
+        return run;
+    };
+    for (&[u0, u1], chunk) in upper.iter().zip(row.chunks(2 * step)) {
+        let [b0, b1, ..] = *chunk else {
+            break;
+        };
+        let s = [u32::from(u0), u32::from(u1), b0.into(), b1.into()];
+        let unclipped = s[0].max(s[1]).max(s[2]).max(s[3]) < saturation;
+        let c0 = s[PR].saturating_sub(black);
+        let c1 = s[PG0].saturating_sub(black) + s[PG1].saturating_sub(black);
+        let c2 = s[PB].saturating_sub(black);
+        let y_sum = LUMA_R * c0 + ((LUMA_G * c1) >> 1) + LUMA_B * c2;
+        run.luma += u64::from(y_sum);
+        let bin = (((u64::from(y_sum) * scale) >> 32) as usize).min(hist_last);
+        histogram[bin] += 1;
+        if unclipped {
+            run.rgb[0] += u64::from(c0);
+            run.rgb[1] += u64::from(c1);
+            run.rgb[2] += u64::from(c2);
             run.count += 1;
         }
     }

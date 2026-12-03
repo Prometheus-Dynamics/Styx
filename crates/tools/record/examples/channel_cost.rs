@@ -23,10 +23,10 @@
 //! the queue's drops, its high water, and the writer's longest write and sync.
 
 use std::fs::File;
-use std::io::BufWriter;
-use std::sync::Arc;
+use std::io::{self, BufWriter};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,8 +34,66 @@ use styx_controls::FrameMetadata;
 use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{BufferSize, FrameEntry, FrameLease, FramePool, packed_layouts};
 use styx_record::{
-    ChannelId, ChannelSpec, QueuedRecorder, Recorder, RecordingHeader, SyncMode, WriteBehind,
+    ChannelId, ChannelSpec, FileSink, QueuedRecorder, Recorder, RecordingHeader, Sink, SyncMode,
+    WriteBehind,
 };
+
+fn format_dist_ms(label: &str, samples: &mut [u64]) -> String {
+    if samples.is_empty() {
+        return format!("{label} (0 samples)");
+    }
+    samples.sort_unstable();
+    let n = samples.len();
+    let pct = |p: usize| -> f64 {
+        let idx = ((n * p).div_ceil(100)).saturating_sub(1).min(n - 1);
+        samples[idx] as f64 / 1e6
+    };
+    let avg = samples.iter().map(|&v| u128::from(v)).sum::<u128>() as f64 / n as f64 / 1e6;
+    format!(
+        "{label} (n={n}): AVG={avg:.3} P50={:.3} P90={:.3} P99={:.3} MAX={:.3} ms",
+        pct(50),
+        pct(90),
+        pct(99),
+        samples[n - 1] as f64 / 1e6,
+    )
+}
+
+#[derive(Default)]
+struct SinkTimings {
+    writes_ns: Vec<u64>,
+    syncs_ns: Vec<u64>,
+}
+
+struct TimedSink {
+    inner: FileSink,
+    timings: Arc<Mutex<SinkTimings>>,
+}
+
+impl Sink for TimedSink {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let t0 = monotonic_ns();
+        let r = self.inner.write_all(bytes);
+        let dt = monotonic_ns() - t0;
+        self.timings.lock().unwrap().writes_ns.push(dt);
+        r
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        let t0 = monotonic_ns();
+        let r = self.inner.sync();
+        let dt = monotonic_ns() - t0;
+        self.timings.lock().unwrap().syncs_ns.push(dt);
+        r
+    }
+
+    fn write_back(&mut self) -> io::Result<()> {
+        let t0 = monotonic_ns();
+        let r = self.inner.write_back();
+        let dt = monotonic_ns() - t0;
+        self.timings.lock().unwrap().syncs_ns.push(dt);
+        r
+    }
+}
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
@@ -220,6 +278,7 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu, which: Which) {
     let end = monotonic_ns() + seconds * 1_000_000_000;
 
     let path = path.to_owned();
+    let sink_timings = Arc::new(Mutex::new(SinkTimings::default()));
     let mut recorder = match which {
         Which::Plain => {
             let file = File::create(&path).unwrap();
@@ -243,8 +302,12 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu, which: Which) {
             if which == Which::QueuedNoSync {
                 how.sync = SyncMode::None;
             }
+            let sink = TimedSink {
+                inner: FileSink::create(&path).unwrap(),
+                timings: Arc::clone(&sink_timings),
+            };
             Rec::Queued(Box::new(
-                QueuedRecorder::create(&path, &header(span as u64), how).unwrap(),
+                QueuedRecorder::with_sink(sink, &header(span as u64), how).unwrap(),
             ))
         }
     };
@@ -265,12 +328,14 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu, which: Which) {
         let wall = monotonic_ns();
         let frame_ns = 1_000_000_000 / FPS;
         let (mut longest, mut over) = (0u64, 0u64);
+        let mut call_ns: Vec<u64> = Vec::with_capacity((seconds * FPS) as usize);
         for msg in rx {
             match msg {
                 Msg::Frame(lease) => {
                     let start = monotonic_ns();
                     recorder.record(&lease);
                     let took = monotonic_ns() - start;
+                    call_ns.push(took);
                     longest = longest.max(took);
                     over += u64::from(took > frame_ns);
                 }
@@ -287,7 +352,7 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu, which: Which) {
         let cpu = thread_cpu_ns() - cpu;
         let wall = monotonic_ns() - wall;
         let (frames, samples, queue) = recorder.finish();
-        (cpu, wall, frames, samples, longest, over, queue)
+        (cpu, wall, frames, samples, longest, over, queue, call_ns)
     });
 
     let imu_thread = (imu_mode != Imu::Off).then(|| {
@@ -347,7 +412,7 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu, which: Which) {
     if let Some(t) = imu_thread {
         t.join().unwrap();
     }
-    let (cpu, wall, frames, samples, longest, over, queue) = recorder.join().unwrap();
+    let (cpu, wall, frames, samples, longest, over, queue, mut call_ns) = recorder.join().unwrap();
     stop.store(true, Ordering::Relaxed);
     dirty.join().unwrap();
     println!(
@@ -365,6 +430,17 @@ fn stream(path: &str, seconds: u64, imu_mode: Imu, which: Which) {
         longest as f64 / 1e6,
         dirty_max.load(Ordering::Relaxed) >> 10,
     );
+    println!("  {}", format_dist_ms("record()", &mut call_ns));
+    let mut t = sink_timings.lock().unwrap();
+    if !t.writes_ns.is_empty() {
+        println!("  {}", format_dist_ms("sink.write_all()", &mut t.writes_ns));
+    }
+    if !t.syncs_ns.is_empty() {
+        println!(
+            "  {}",
+            format_dist_ms("sink.sync/write_back()", &mut t.syncs_ns)
+        );
+    }
 }
 
 fn main() {

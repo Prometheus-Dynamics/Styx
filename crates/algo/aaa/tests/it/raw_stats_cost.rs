@@ -28,29 +28,61 @@ fn unpack(row: &[u8], out: &mut [u16]) {
     }
 }
 
-/// Nanoseconds per frame, best of `runs` runs of `frames` frames.
-fn per_frame(frame: &[u8], stats: &mut BayerStats, out: &mut Statistics, unpacked: bool) -> f64 {
-    let (runs, frames) = (5, 60);
-    let mut row = vec![0u16; W];
-    let mut best = f64::MAX;
-    for _ in 0..runs {
-        let start = Instant::now();
-        for _ in 0..frames {
-            stats.reset();
-            for y in 0..H {
-                if !stats.wants(y) {
-                    continue;
-                }
-                if unpacked {
-                    unpack(&frame[y * STRIDE..][..STRIDE], &mut row);
-                }
-                stats.add_row(y, std::hint::black_box(&row));
-            }
-            stats.finish_into(out);
-        }
-        best = best.min(start.elapsed().as_nanos() as f64 / f64::from(frames));
+/// Summary statistics over per-frame durations (in ns), omitting min.
+struct StatsNs {
+    avg: f64,
+    p50: f64,
+    p90: f64,
+    p99: f64,
+    max: f64,
+}
+
+fn summarize(samples: &mut [u64]) -> StatsNs {
+    samples.sort_unstable();
+    let n = samples.len();
+    let pct = |p: usize| -> f64 {
+        let idx = ((n * p).div_ceil(100)).saturating_sub(1).min(n - 1);
+        samples[idx] as f64
+    };
+    let sum: u128 = samples.iter().map(|&v| u128::from(v)).sum();
+    StatsNs {
+        avg: sum as f64 / n as f64,
+        p50: pct(50),
+        p90: pct(90),
+        p99: pct(99),
+        max: samples[n - 1] as f64,
     }
-    best
+}
+
+/// Per-frame nanoseconds over 300 measured frames (after 30 warmup frames).
+fn per_frame(
+    frame: &[u8],
+    stats: &mut BayerStats,
+    out: &mut Statistics,
+    unpacked: bool,
+) -> StatsNs {
+    let (warmup, frames) = (30usize, 300usize);
+    let mut row = vec![0u16; W];
+    let mut samples = Vec::with_capacity(frames);
+    for i in 0..(warmup + frames) {
+        let start = Instant::now();
+        stats.reset();
+        for y in 0..H {
+            if !stats.wants(y) {
+                continue;
+            }
+            if unpacked {
+                unpack(&frame[y * STRIDE..][..STRIDE], &mut row);
+            }
+            stats.add_row(y, std::hint::black_box(&row));
+        }
+        stats.finish_into(out);
+        let ns = start.elapsed().as_nanos() as u64;
+        if i >= warmup {
+            samples.push(ns);
+        }
+    }
+    summarize(&mut samples)
 }
 
 #[test]
@@ -71,48 +103,63 @@ fn raw_stats_cost() {
         let raw_only = per_frame(&frame, &mut stats, &mut out, true);
         // At 120 fps a frame is 8.33 ms; a CPU core's share is cost / 8.33 ms, divided by N when
         // the loop meters every Nth frame.
-        let share = |ns: f64| ns / 8_333_333.0 * 100.0;
+        let share120 = |ns: f64| ns / 8_333_333.0 * 100.0;
         println!(
-            "raw_stats_cost 1280x800 RAW10 step {rows}x{cols}: counting {:.0} us/frame ({:.2}% of a core at 120 fps); \
-             raw-only with unpack {:.0} us/frame ({:.2}% every frame, {:.2}% every 4th)",
-            counting / 1e3,
-            share(counting),
-            raw_only / 1e3,
-            share(raw_only),
-            share(raw_only) / 4.0,
+            "raw_stats_cost 1280x800 RAW10 step {rows}x{cols}: counting AVG={:.1} P50={:.1} P90={:.1} P99={:.1} MAX={:.1} us ({:.2}% avg @120fps); \
+             raw-only+unpack AVG={:.1} P50={:.1} P90={:.1} P99={:.1} MAX={:.1} us ({:.2}% every frame, {:.2}% every 4th)",
+            counting.avg / 1e3,
+            counting.p50 / 1e3,
+            counting.p90 / 1e3,
+            counting.p99 / 1e3,
+            counting.max / 1e3,
+            share120(counting.avg),
+            raw_only.avg / 1e3,
+            raw_only.p50 / 1e3,
+            raw_only.p90 / 1e3,
+            raw_only.p99 / 1e3,
+            raw_only.max / 1e3,
+            share120(raw_only.avg),
+            share120(raw_only.avg) / 4.0,
         );
     }
 }
 
-/// Nanoseconds per frame, best of five runs of 60 frames, counting an 8-bit frame: each counted
-/// row widened to 16 bits first (`widened`, as the PiSP input pass did before Q2) or read as it
-/// is (`add_row_u8`).
-fn per_frame_u8(frame: &[u8], stats: &mut BayerStats, out: &mut Statistics, widened: bool) -> f64 {
+/// Per-frame nanoseconds over 300 measured frames (after 30 warmup frames), counting an 8-bit
+/// frame: each counted row widened to 16 bits first (`widened`, as the PiSP input pass did
+/// before Q2) or read as it is (`add_row_u8`).
+fn per_frame_u8(
+    frame: &[u8],
+    stats: &mut BayerStats,
+    out: &mut Statistics,
+    widened: bool,
+) -> StatsNs {
+    let (warmup, frames) = (30usize, 300usize);
     let mut row = vec![0u16; W];
-    let mut best = f64::MAX;
-    for _ in 0..5 {
+    let mut samples = Vec::with_capacity(frames);
+    for i in 0..(warmup + frames) {
         let start = Instant::now();
-        for _ in 0..60 {
-            stats.reset();
-            for y in 0..H {
-                if !stats.wants(y) {
-                    continue;
-                }
-                let bytes = std::hint::black_box(&frame[y * W..][..W]);
-                if widened {
-                    for (v, &b) in row.iter_mut().zip(bytes) {
-                        *v = u16::from(b);
-                    }
-                    stats.add_row(y, std::hint::black_box(&row));
-                } else {
-                    stats.add_row_u8(y, bytes);
-                }
+        stats.reset();
+        for y in 0..H {
+            if !stats.wants(y) {
+                continue;
             }
-            stats.finish_into(out);
+            let bytes = std::hint::black_box(&frame[y * W..][..W]);
+            if widened {
+                for (v, &b) in row.iter_mut().zip(bytes) {
+                    *v = u16::from(b);
+                }
+                stats.add_row(y, std::hint::black_box(&row));
+            } else {
+                stats.add_row_u8(y, bytes);
+            }
         }
-        best = best.min(start.elapsed().as_nanos() as f64 / 60.0);
+        stats.finish_into(out);
+        let ns = start.elapsed().as_nanos() as u64;
+        if i >= warmup {
+            samples.push(ns);
+        }
     }
-    best
+    summarize(&mut samples)
 }
 
 /// Q2: the PiSP route's statistics on an 8-bit (RAW8) 1280x800 stream, the counted rows widened
@@ -132,14 +179,26 @@ fn raw8_stats_cost() {
         let mut stats = BayerStats::new(config, 16);
         let widened = per_frame_u8(&frame, &mut stats, &mut out, true);
         let direct = per_frame_u8(&frame, &mut stats, &mut out, false);
-        let share = |ns: f64| ns / 8_333_333.0 * 100.0;
+        let share120 = |ns: f64| ns / 8_333_333.0 * 100.0;
+        let share60 = |ns: f64| ns / 16_666_667.0 * 100.0;
         println!(
-            "raw8_stats_cost 1280x800 RAW8 step {rows}x{cols}: widened {:.0} us/frame ({:.2}% of a core \
-             at 120 fps), as bytes {:.0} us/frame ({:.2}%)",
-            widened / 1e3,
-            share(widened),
-            direct / 1e3,
-            share(direct),
+            "raw8_stats_cost 1280x800 RAW8 step {rows}x{cols}:\n  \
+             widened:  AVG={:.1} P50={:.1} P90={:.1} P99={:.1} MAX={:.1} us/frame ({:.2}% @120fps, {:.2}% @60fps)\n  \
+             as bytes: AVG={:.1} P50={:.1} P90={:.1} P99={:.1} MAX={:.1} us/frame ({:.2}% @120fps, {:.2}% @60fps)",
+            widened.avg / 1e3,
+            widened.p50 / 1e3,
+            widened.p90 / 1e3,
+            widened.p99 / 1e3,
+            widened.max / 1e3,
+            share120(widened.avg),
+            share60(widened.avg),
+            direct.avg / 1e3,
+            direct.p50 / 1e3,
+            direct.p90 / 1e3,
+            direct.p99 / 1e3,
+            direct.max / 1e3,
+            share120(direct.avg),
+            share60(direct.avg),
         );
     }
 }
