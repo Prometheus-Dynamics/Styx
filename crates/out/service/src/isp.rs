@@ -716,9 +716,27 @@ impl Pace {
     }
 }
 
+/// Even-rounded half of `(w, h)`, at least `2x2` (valid for 4:2:0 chroma subsampling).
+fn half_size(w: u32, h: u32) -> (u32, u32) {
+    (((w / 2) & !1).max(2), ((h / 2) & !1).max(2))
+}
+
+/// Aspect-preserving even-rounded size fitting width `<= max_w` without upscaling.
+fn fit_width(raw_w: u32, raw_h: u32, max_w: u32) -> (u32, u32) {
+    if max_w >= raw_w {
+        return (raw_w, raw_h);
+    }
+    let out_w = (max_w & !1).max(2);
+    // Nearest even integer to `raw_h * out_w / raw_w`, clamped to `2..=raw_h`.
+    let pairs = (u64::from(raw_h) * u64::from(out_w) + u64::from(raw_w)) / (2 * u64::from(raw_w));
+    let out_h = ((pairs as u32) * 2).clamp(2, raw_h);
+    (out_w, out_h)
+}
+
 /// The output media and layouts a plan gives for raw frames of `raw`'s size: output 0, and
-/// output 1 (the configured one, or half size in output 0's format for the back end's second
-/// output, which is then not published).
+/// output 1 (the configured one — literal `<W>x<H>`, width-capped aspect-preserving `<W>x0`, or
+/// exact half `half` — or half size in output 0's format for the back end's second output, which
+/// is then not published).
 fn outputs(plan: &IspPlan, raw: &MediaFormat) -> Result<[Output; 2], String> {
     let (w, h) = (raw.resolution.width.get(), raw.resolution.height.get());
     let media = |code, (w, h): (u32, u32)| {
@@ -728,7 +746,14 @@ fn outputs(plan: &IspPlan, raw: &MediaFormat) -> Result<[Output; 2], String> {
     };
     let o0 = media(plan.output0.code, plan.output0.size.unwrap_or((w, h)))?;
     let o1 = match plan.output1 {
-        Some(spec) => media(spec.code, spec.size.unwrap_or((w / 2, h / 2)))?,
+        Some(spec) => {
+            let size = match spec.size {
+                None => half_size(w, h),
+                Some((max_w, 0)) => fit_width(w, h, max_w),
+                Some(exact) => exact,
+            };
+            media(spec.code, size)?
+        }
         None => media(plan.output0.code, ((w / 2).max(2), (h / 2).max(2)))?,
     };
     Ok([o0, o1].map(|media| Output {
@@ -1538,5 +1563,57 @@ mod pace_tests {
         for id in 1..100u64 {
             assert!(pace.frame(id, id * 8 * MS, 3 * MS, true, "pisp").is_none());
         }
+    }
+
+    #[test]
+    fn second_output_preserves_aspect_for_fit_width_and_half() {
+        use crate::config::{IspOutputSpec, StatsSampling};
+        let plan_with = |size: Option<(u32, u32)>| IspPlan {
+            mode: IspMode::Pisp,
+            output0: IspOutputSpec {
+                code: styx_format::FourCc::NV12,
+                size: None,
+            },
+            output1: Some(IspOutputSpec {
+                code: styx_format::FourCc::NV12,
+                size,
+            }),
+            policy: crate::isp_switch::SwitchPolicy::default(),
+            stats: StatsSampling::default(),
+        };
+        let raw_of = |w, h| {
+            MediaFormat::with_defaults(
+                styx_format::FourCc::BGGR10P,
+                Resolution::new(w, h).expect("non-empty"),
+            )
+        };
+        let dims = |plan: &IspPlan, w, h| {
+            let raw = raw_of(w, h);
+            let made = outputs(plan, &raw).expect("outputs");
+            let g = back_end_geometry(&raw, &made).expect("geometry");
+            BackEndBuilder::new(&g).expect("pisp builder accepts aspect-preserving output 1");
+            (
+                made[1].media.resolution.width.get(),
+                made[1].media.resolution.height.get(),
+            )
+        };
+
+        // `<fmt>:<W>x0`: width-capped, aspect-preserving, even-rounded, never upscales.
+        let fit640 = plan_with(Some((640, 0)));
+        assert_eq!(dims(&fit640, 1280, 800), (640, 400));
+        assert_eq!(dims(&fit640, 1280, 720), (640, 360));
+        assert_eq!(dims(&fit640, 640, 400), (640, 400));
+        assert_eq!(dims(&fit640, 320, 240), (320, 240));
+        assert_eq!(dims(&fit640, 1920, 1080), (640, 360));
+        assert_eq!(dims(&fit640, 1600, 1200), (640, 480));
+        // Odd height rounding: nearest even integer.
+        assert_eq!(fit_width(1000, 333, 500), (500, 166));
+        assert_eq!(fit_width(1000, 335, 500), (500, 168));
+
+        // `<fmt>:half`: exact even-rounded half of raw.
+        let half = plan_with(None);
+        assert_eq!(dims(&half, 1280, 800), (640, 400));
+        assert_eq!(dims(&half, 1280, 720), (640, 360));
+        assert_eq!(dims(&half, 640, 400), (320, 200));
     }
 }

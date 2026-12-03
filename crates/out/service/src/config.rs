@@ -76,7 +76,9 @@
 //! isp = "auto"           # auto | pisp | soft | none
 //! isp_format = "NV12"    # output 0's format (default NV12)
 //! isp_size = "1280x800"  # output 0's size (default: the raw frame's)
-//! isp_second = "NV12:640x400"   # output 1, published too (default: none published); the outputs
+//! isp_second = "NV12:640x0"     # output 1, published too (default: none published): <fmt>:<W>x<H>,
+//!                               # <fmt>:<W>x0 (fit width <= W keeping raw aspect, even-rounded,
+//!                               # never upscaling), or <fmt>:half (exact half of raw); the outputs
 //!                               # of one ISP job share the entry id (the raw frame's): pair by it
 //! isp_refusals = 3       # auto: back-end refusals in a row that switch to the soft ISP
 //! isp_retry_start_ms = 250      # auto: the first wait before the back end is tried again
@@ -359,8 +361,21 @@ impl IspMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IspOutputSpec {
     pub code: styx_format::FourCc,
-    /// `None`: the raw frame's size.
+    /// For output 0, `None` means the raw frame's size. For output 1, `None` means exact half of
+    /// the raw frame (`<fmt>:half`), and `Some((w, 0))` fits width `<= w` preserving aspect ratio
+    /// with even rounding and no upscaling (`<fmt>:<W>x0`).
     pub size: Option<(u32, u32)>,
+}
+
+impl IspOutputSpec {
+    /// Formats this spec as output 1 (`<fmt>:half` when `size` is `None`, `<fmt>:<W>x<H>` or
+    /// `<fmt>:<W>x0` otherwise).
+    pub(crate) fn display_second(&self) -> String {
+        match self.size {
+            Some((w, h)) => format!("{}:{w}x{h}", self.code),
+            None => format!("{}:half", self.code),
+        }
+    }
 }
 
 /// A camera's processed outputs: output 0, and output 1 when it is published. The config's
@@ -385,7 +400,7 @@ impl std::fmt::Display for IspOutputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "output0={}", self.output0)?;
         match self.output1 {
-            Some(o) => write!(f, " output1={o}"),
+            Some(o) => write!(f, " output1={}", o.display_second()),
             None => f.write_str(" output1=off"),
         }
     }
@@ -426,6 +441,24 @@ fn parse_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.split_once('x')?;
     let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Parses output 1's size part: `"half"` (`None`), `"<W>x0"` with `W >= 2` (width-capped
+/// aspect-preserving, no upscaling), or `"<W>x<H>"` with `W > 0 && H > 0`.
+pub(crate) fn parse_second_size(text: &str) -> Option<Option<(u32, u32)>> {
+    let text = text.trim();
+    if text == "half" {
+        return Some(None);
+    }
+    let (w, h) = text.split_once('x')?;
+    let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    if w > 0 && h > 0 {
+        Some(Some((w, h)))
+    } else if w >= 2 && h == 0 {
+        Some(Some((w, 0)))
+    } else {
+        None
+    }
 }
 
 impl CameraConfig {
@@ -566,13 +599,13 @@ impl CameraConfig {
         let output1 = match &self.isp_second {
             Some(text) => {
                 let (fmt, size) = text.split_once(':').ok_or_else(|| {
-                    format!("isp_second: {text:?} is not <format>:<width>x<height>")
+                    format!("isp_second: {text:?} is not <format>:<width>x<height>, <format>:<width>x0 or <format>:half")
                 })?;
                 Some(IspOutputSpec {
                     code: code(fmt, "isp_second")?,
-                    size: Some(parse_size(size).ok_or_else(|| {
-                        format!("isp_second: {text:?} is not <format>:<width>x<height>")
-                    })?),
+                    size: parse_second_size(size).ok_or_else(|| {
+                        format!("isp_second: {text:?} is not <format>:<width>x<height>, <format>:<width>x0 or <format>:half")
+                    })?,
                 })
             }
             None => None,
@@ -1055,6 +1088,12 @@ mod tests {
             ("isp = \"auto\"\nisp_size = \"320\"\n", "isp_size"),
             ("isp = \"soft\"\nisp_second = \"NV12\"\n", "isp_second"),
             (
+                "isp = \"auto\"\nisp_second = \"NV12:0x400\"\n",
+                "isp_second",
+            ),
+            ("isp = \"auto\"\nisp_second = \"NV12:0x0\"\n", "isp_second"),
+            ("isp = \"auto\"\nisp_second = \"NV12:1x0\"\n", "isp_second"),
+            (
                 "isp = \"auto\"\nisp_retry_cap_ms = 20000\n",
                 "isp_retry_cap_ms",
             ),
@@ -1068,5 +1107,40 @@ mod tests {
             assert!(err.to_string().contains(named), "{err}");
         }
         assert!(Config::parse("socket_dir = \"/x\"\n[camera.\"a\"]\nisp = \"gpu\"\n").is_err());
+
+        // Aspect-preserving isp_second forms: `<fmt>:half` and `<fmt>:<W>x0`.
+        let half = Config::parse(
+            "socket_dir = \"/x\"\n[camera.\"a\"]\nisp = \"auto\"\nisp_second = \"NV12:half\"\n",
+        )
+        .expect("half parses");
+        let half_plan = half.camera["a"].isp_plan().expect("valid").expect("plan");
+        assert_eq!(
+            half_plan.output1,
+            Some(IspOutputSpec {
+                code: styx_format::FourCc::NV12,
+                size: None,
+            })
+        );
+        assert_eq!(
+            half_plan.outputs().to_string(),
+            "output0=NV12:raw output1=NV12:half"
+        );
+
+        let fit = Config::parse(
+            "socket_dir = \"/x\"\n[camera.\"a\"]\nisp = \"auto\"\nisp_second = \"NV12:640x0\"\n",
+        )
+        .expect("fit parses");
+        let fit_plan = fit.camera["a"].isp_plan().expect("valid").expect("plan");
+        assert_eq!(
+            fit_plan.output1,
+            Some(IspOutputSpec {
+                code: styx_format::FourCc::NV12,
+                size: Some((640, 0)),
+            })
+        );
+        assert_eq!(
+            fit_plan.outputs().to_string(),
+            "output0=NV12:raw output1=NV12:640x0"
+        );
     }
 }

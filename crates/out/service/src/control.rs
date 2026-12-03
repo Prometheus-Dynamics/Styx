@@ -546,15 +546,19 @@ fn change_isp(slot: &Slot, keys: &[&str]) -> Vec<String> {
             }
             Some(("second", v)) => match v.split_once(':') {
                 Some((f, s)) => code(f).and_then(|c| {
-                    size(s).map(|s| {
-                        asked.output1 = Some(IspOutputSpec {
-                            code: c,
-                            size: Some(s),
-                        });
-                    })
+                    crate::config::parse_second_size(s)
+                        .ok_or_else(|| {
+                            format!(
+                                "err second={} is not <fourcc>:<W>x<H>, <fourcc>:<W>x0, <fourcc>:half or off",
+                                clip(v)
+                            )
+                        })
+                        .map(|s| {
+                            asked.output1 = Some(IspOutputSpec { code: c, size: s });
+                        })
                 }),
                 None => Err(format!(
-                    "err second={} is not <fourcc>:<W>x<H> or off",
+                    "err second={} is not <fourcc>:<W>x<H>, <fourcc>:<W>x0, <fourcc>:half or off",
                     clip(v)
                 )),
             },
@@ -1038,7 +1042,7 @@ fn camera_line(status: &CameraStatus) -> String {
             || "-".to_string(),
             |o| o
                 .output1
-                .map_or_else(|| "off".to_string(), |s| s.to_string())
+                .map_or_else(|| "off".to_string(), |s| s.display_second())
         ),
         if status.isp_outputs_asked {
             "yes"
@@ -2140,7 +2144,7 @@ mod tests {
             ),
             (
                 &["second=160x20"][..],
-                "err second=160x20 is not <fourcc>:<W>x<H> or off",
+                "err second=160x20 is not <fourcc>:<W>x<H>, <fourcc>:<W>x0, <fourcc>:half or off",
             ),
         ] {
             assert_eq!(change_isp(&slot, keys), [why], "{keys:?}");
@@ -2175,6 +2179,16 @@ mod tests {
             change_isp(&slot, &["second=GREY:80x10"]),
             ["pending output0=RGB3:160x20 output1=GREY:80x10", "ok"]
         );
+        // Aspect-preserving second output forms: `<fourcc>:half` and `<fourcc>:<W>x0`.
+        assert_eq!(
+            change_isp(&slot, &["second=NV12:half"]),
+            ["pending output0=RGB3:160x20 output1=NV12:half", "ok"]
+        );
+        assert_eq!(
+            change_isp(&slot, &["second=NV12:640x0"]),
+            ["pending output0=RGB3:160x20 output1=NV12:640x0", "ok"]
+        );
+        assert!(change_isp(&slot, &["second=NV12:0x400"])[0].starts_with("err "));
     }
 
     /// `parse_mode_line` as it was before V4L2 sizes were listed: what a client built then reads.
