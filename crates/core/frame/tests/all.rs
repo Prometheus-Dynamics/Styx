@@ -10,5 +10,7 @@ mod erased;
 mod fd;
 #[path = "lease.rs"]
 mod lease;
+#[path = "memory.rs"]
+mod memory;
 #[path = "progress.rs"]
 mod progress;

@@ -247,6 +247,12 @@ impl<M: Default> FramePool<M> {
             (0..count).map(|_| Box::new(HostMemory::new(len)) as Box<dyn BufferMemory>),
         )
     }
+
+    /// A one-buffer pool wrapping a single caller-supplied [`BufferMemory`] with no extra slack.
+    pub fn from_memory(memory: impl BufferMemory + 'static) -> Result<Self, PoolError> {
+        let size = BufferSize::new(memory.len(), 0);
+        Self::new(size, [Box::new(memory) as Box<dyn BufferMemory>])
+    }
 }
 
 impl<M> FramePool<M> {
