@@ -639,6 +639,9 @@ impl NativeControls {
                 self.gain_applied_milli = None;
                 self.gain_clamp = None;
             }
+            // A sensor settling after reset or recovery may answer BUSY: keep what was known and
+            // read again on the next frame.
+            Err(Status::BUSY) => {}
             Err(status) => return Err(Error::Sensor(status)),
         }
         Ok(())
@@ -759,7 +762,9 @@ impl NativeControls {
 
     /// Posts what is due in frame `at`: for each control the latest request whose post frame has
     /// come. Controls due in the same frame with the same frame and delay share one post, so they
-    /// land together; controls with different delays are posted in their own frames.
+    /// land together; controls with different delays are posted in their own frames. A sensor that
+    /// answers `BUSY` (for example settling after reset, or before its first frame start is
+    /// counted) leaves every unposted control pending so the next frame posts it.
     fn post_due<S: CameraSensor + ?Sized>(
         &mut self,
         sensor: &mut S,
@@ -782,6 +787,7 @@ impl NativeControls {
             }
         }
         let mut sent = [false; LANES];
+        let mut recorded = [false; LANES];
         for i in 0..LANES {
             let Some((frame, _)) = due[i] else { continue };
             if sent[i] {
@@ -814,16 +820,40 @@ impl NativeControls {
             // receiver's count, which may be past `at`), plus each control's delay. A sensor that
             // cannot say (no link to a frame counter) takes the post without a landing, and then
             // the schedule is Styx's own arithmetic and no report can be tied to a frame.
+            // `BUSY` defers this group and every remaining due group back into `pending` so the
+            // next frame posts them once the sensor is ready.
             let landed = match sensor.post_values_at(values) {
                 Ok(landing) => [
                     landing.exposure,
                     landing.analogue_gain,
                     landing.frame_length,
                 ],
+                Err(Status::BUSY) => {
+                    for (j, item) in due.iter().enumerate() {
+                        if !recorded[j]
+                            && let Some((f, code)) = *item
+                        {
+                            self.lanes[j].insert(f, code);
+                        }
+                    }
+                    return Ok(actual);
+                }
                 Err(Status::NOT_SUPPORTED) => {
                     self.landings_refused = true;
-                    sensor.post_values(values).map_err(Error::Sensor)?;
-                    [None; LANES]
+                    match sensor.post_values(values) {
+                        Ok(()) => [None; LANES],
+                        Err(Status::BUSY) => {
+                            for (j, item) in due.iter().enumerate() {
+                                if !recorded[j]
+                                    && let Some((f, code)) = *item
+                                {
+                                    self.lanes[j].insert(f, code);
+                                }
+                            }
+                            return Ok(actual);
+                        }
+                        Err(status) => return Err(Error::Sensor(status)),
+                    }
                 }
                 Err(status) => return Err(Error::Sensor(status)),
             };
@@ -832,6 +862,7 @@ impl NativeControls {
                     let landing = landed[lane_index].unwrap_or(at + u64::from(delay));
                     lane.record(landing, code);
                     actual[lane_index] = Some(landing);
+                    recorded[lane_index] = true;
                 }
             }
         }

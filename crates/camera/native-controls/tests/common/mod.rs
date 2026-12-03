@@ -105,6 +105,14 @@ pub struct Sensor {
     /// written in frame `frame - delay` whatever frame the double is in when they are posted.
     /// Off, it answers `NOT_SUPPORTED`, as a driver without them does.
     pub frame_posts: bool,
+    /// When set, `set_controls`, `post_values`, `post_values_at`, and `post_values_for` answer
+    /// `Status::BUSY` (simulating a sensor settling after reset or power-up).
+    pub busy: bool,
+    /// If non-zero, answers `Status::BUSY` after this many successful posts (decrementing toward
+    /// zero on each post, then failing once it reaches zero while `busy_after_posts` is `Some(0)`).
+    pub busy_after_posts: Option<usize>,
+    /// When set, `in_force` answers `Status::BUSY`.
+    pub busy_in_force: bool,
 }
 
 impl Sensor {
@@ -124,7 +132,23 @@ impl Sensor {
             posts: Vec::new(),
             refuse_landings: false,
             frame_posts: true,
+            busy: false,
+            busy_after_posts: None,
+            busy_in_force: false,
         }
+    }
+
+    fn check_post_busy(&mut self) -> Result<()> {
+        if self.busy {
+            return Err(Status::BUSY);
+        }
+        if let Some(remaining) = &mut self.busy_after_posts {
+            if *remaining == 0 {
+                return Err(Status::BUSY);
+            }
+            *remaining -= 1;
+        }
+        Ok(())
     }
 
     fn in_force(list: &[(u64, u32)], frame: u64) -> u32 {
@@ -227,6 +251,7 @@ impl CameraSensor for Sensor {
         if self.refuse_landings || !self.frame_posts {
             return Err(Status::NOT_SUPPORTED);
         }
+        self.check_post_busy()?;
         let posted = [
             values.controls.exposure,
             values.controls.analogue_gain,
@@ -275,6 +300,9 @@ impl CameraSensor for Sensor {
     }
 
     fn in_force(&mut self) -> core::result::Result<InForce, lemnos_core::Status> {
+        if self.busy_in_force {
+            return Err(Status::BUSY);
+        }
         let frame = self.frame;
         Ok(InForce {
             exposure_lines: (!self.exposure.is_empty())
@@ -336,6 +364,9 @@ impl CameraSensor for Sensor {
 
     /// Before streaming: the value is shown from frame 0.
     fn set_controls(&mut self, controls: Controls) -> Result<()> {
+        if self.busy {
+            return Err(Status::BUSY);
+        }
         let c = self.fit(controls);
         if let Some(e) = c.exposure {
             self.exposure = vec![(0, e)];
@@ -350,6 +381,7 @@ impl CameraSensor for Sensor {
     }
 
     fn post_values(&mut self, values: FrameValues) -> Result<()> {
+        self.check_post_busy()?;
         let c = self.fit(values.controls);
         // In landing order: a frame-addressed post may already hold a later landing.
         let insert = |list: &mut Vec<(u64, u32)>, first: u64, code: Option<u32>| {

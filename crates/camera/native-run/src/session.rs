@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lemnos_client::{Client, RemoteCaller};
 use lemnos_contract_camera_receiver::{CameraReceiver, MAX_STREAM_NAME, Packing};
@@ -246,6 +246,62 @@ fn restart_status(status: lemnos_core::Status, call: &str) -> Restart {
 /// How long a call waits before a restart that is not yet possible is tried again.
 const RESTART_RETRY: Duration = Duration::from_millis(10);
 
+/// How long a sensor call is retried when the sensor answers `BUSY` (for example settling after
+/// software reset or power-up). Long enough for a 5 ms reset or 15 ms power-up + reset settle
+/// with scheduling slack, and short enough that a sensor left streaming by a previous owner still
+/// fails promptly so the service can stop it.
+const BUSY_SETTLE_BOUND: Duration = Duration::from_millis(50);
+
+/// Step between retries while waiting out a sensor's `BUSY` settle.
+const BUSY_RETRY_STEP: Duration = Duration::from_millis(2);
+
+fn status_is_busy(status: &lemnos_core::Status) -> bool {
+    *status == lemnos_core::Status::BUSY
+}
+
+fn controls_is_busy(error: &styx_native_controls::Error) -> bool {
+    matches!(
+        error,
+        styx_native_controls::Error::Sensor(status) if *status == lemnos_core::Status::BUSY
+    )
+}
+
+/// Retries `op` while it returns a `BUSY` error, up to [`BUSY_SETTLE_BOUND`] (ending early if
+/// `stop` is raised). Any other error is returned at once.
+fn retry_busy<T, E>(
+    stop: &AtomicBool,
+    is_busy: impl Fn(&E) -> bool,
+    op: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    retry_busy_with(stop, BUSY_SETTLE_BOUND, BUSY_RETRY_STEP, is_busy, op)
+}
+
+fn retry_busy_with<T, E>(
+    stop: &AtomicBool,
+    bound: Duration,
+    step: Duration,
+    is_busy: impl Fn(&E) -> bool,
+    mut op: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let deadline = Instant::now() + bound;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_busy(&err) => {
+                if stop.load(Ordering::Acquire) {
+                    return Err(err);
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(err);
+                }
+                std::thread::sleep(left.min(step));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// The devices of a streaming camera, and its frames.
 struct Running {
     sensor: Sensor,
@@ -261,12 +317,21 @@ struct Running {
 impl Running {
     /// Writes the initial values, starts the receiver, then the sensor, then drops the mode's first
     /// frames. On a failure the caller stops both devices.
-    fn start(&mut self, drop_frames: u8, frame_timeout: Duration) -> Result<(), Fault> {
-        self.controls
-            .prepare(&mut self.sensor)
-            .map_err(|e| Fault::Retry(format!("initial controls: {e}")))?;
+    fn start(
+        &mut self,
+        drop_frames: u8,
+        frame_timeout: Duration,
+        stop: &AtomicBool,
+    ) -> Result<(), Fault> {
+        retry_busy(stop, controls_is_busy, || {
+            self.controls.prepare(&mut self.sensor)
+        })
+        .map_err(|e| Fault::Retry(format!("initial controls: {e}")))?;
         refused(self.receiver.start(), "receiver.start")?;
-        refused(self.sensor.start(), "sensor.start")?;
+        refused(
+            retry_busy(stop, status_is_busy, || self.sensor.start()),
+            "sensor.start",
+        )?;
         for dropped in 0..drop_frames {
             match self.frames.next(frame_timeout) {
                 Ok(Some(lease)) => {
@@ -537,10 +602,12 @@ impl<'a, C: Clock> Session<'a, C> {
     /// Asks the sensor for test pattern `code` (0 turns it off). Written now, and again at each
     /// start. A code past the sensor's patterns is refused by the sensor, and nothing is kept.
     pub fn set_test_pattern(&mut self, code: u16) -> Result<(), Error> {
+        let stop = &self.stop;
         let running = self.running.as_mut().ok_or(Error::NotStreaming)?;
-        running.sensor.set_test_pattern(code).map_err(|status| {
-            Error::Refused(format!("sensor.set_test_pattern refused: {status:?}"))
-        })?;
+        retry_busy(stop, status_is_busy, || {
+            running.sensor.set_test_pattern(code)
+        })
+        .map_err(|status| Error::Refused(format!("sensor.set_test_pattern refused: {status:?}")))?;
         self.test_pattern = code;
         Ok(())
     }
@@ -798,6 +865,7 @@ impl<'a, C: Clock> Session<'a, C> {
         let sensor_name = self.camera.sensor().name.clone();
         let client = self.client;
         let test_pattern = self.test_pattern;
+        let stop = &self.stop;
         let running = self
             .running
             .as_mut()
@@ -825,15 +893,13 @@ impl<'a, C: Clock> Session<'a, C> {
             .sensor
             .mode(index)
             .map_err(|status| restart_status(status, "sensor.mode on restart"))?;
-        running
-            .sensor
-            .select_mode(index)
+        retry_busy(stop, status_is_busy, || running.sensor.select_mode(index))
             .map_err(|status| restart_status(status, "sensor.select_mode"))?;
         if test_pattern != 0 {
-            running
-                .sensor
-                .set_test_pattern(test_pattern)
-                .map_err(|status| restart_status(status, "sensor.set_test_pattern"))?;
+            retry_busy(stop, status_is_busy, || {
+                running.sensor.set_test_pattern(test_pattern)
+            })
+            .map_err(|status| restart_status(status, "sensor.set_test_pattern"))?;
         }
         running
             .receiver
@@ -841,17 +907,20 @@ impl<'a, C: Clock> Session<'a, C> {
             .map_err(|status| restart_status(status, "receiver.configure"))?;
         // The sequence restarts at zero: the controls forget the old one and post what was asked.
         running.controls.restart();
-        running
-            .controls
-            .prepare(&mut running.sensor)
-            .map_err(|e| Restart::Failed(format!("controls on restart: {e}")))?;
+        retry_busy(stop, controls_is_busy, || {
+            running.controls.prepare(&mut running.sensor)
+        })
+        .map_err(|e| match e {
+            styx_native_controls::Error::Sensor(status) => {
+                restart_status(status, "sensor.set_controls on restart")
+            }
+            other => Restart::Failed(format!("controls on restart: {other}")),
+        })?;
         running
             .receiver
             .start()
             .map_err(|status| restart_status(status, "receiver.start"))?;
-        running
-            .sensor
-            .start()
+        retry_busy(stop, status_is_busy, || running.sensor.start())
             .map_err(|status| restart_status(status, "sensor.start"))?;
         Ok(())
     }
@@ -1035,10 +1104,16 @@ impl<'a, C: Clock> Session<'a, C> {
         let controls =
             NativeControls::new(&mode, initial).map_err(|e| Fault::Config(Error::Controls(e)))?;
 
-        refused(sensor.select_mode(index), "sensor.select_mode")?;
+        refused(
+            retry_busy(&self.stop, status_is_busy, || sensor.select_mode(index)),
+            "sensor.select_mode",
+        )?;
         if self.test_pattern != 0 {
+            let pattern = self.test_pattern;
             refused(
-                sensor.set_test_pattern(self.test_pattern),
+                retry_busy(&self.stop, status_is_busy, || {
+                    sensor.set_test_pattern(pattern)
+                }),
                 "sensor.set_test_pattern",
             )?;
         }
@@ -1071,7 +1146,7 @@ impl<'a, C: Clock> Session<'a, C> {
             controls,
             test_patterns: info.test_patterns,
         };
-        match running.start(mode.drop_frames, self.policy.frame_timeout) {
+        match running.start(mode.drop_frames, self.policy.frame_timeout, &self.stop) {
             Ok(()) => Ok(running),
             Err(fault) => Err(unwind(running, fault)),
         }
@@ -1250,5 +1325,107 @@ mod contract_tests {
     fn any_other_open_error_stays_a_retry() {
         let error = lemnos_client::Error::Disconnected;
         assert!(matches!(open_fault("cam0-sensor", error), Fault::Retry(_)));
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn transient_busy_settle_clears_and_succeeds() {
+        let stop = AtomicBool::new(false);
+        let settle_until = Instant::now() + Duration::from_millis(6);
+        let mut attempts = 0usize;
+        let result = retry_busy_with(
+            &stop,
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+            status_is_busy,
+            || {
+                attempts += 1;
+                if Instant::now() < settle_until {
+                    Err(lemnos_core::Status::BUSY)
+                } else {
+                    Ok("ready")
+                }
+            },
+        );
+        assert_eq!(result, Ok("ready"));
+        assert!(
+            attempts >= 2,
+            "should have retried across settle ({attempts})"
+        );
+    }
+
+    #[test]
+    fn persistent_busy_returns_busy_after_bound() {
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        let mut attempts = 0usize;
+        let result: Result<(), lemnos_core::Status> = retry_busy_with(
+            &stop,
+            Duration::from_millis(10),
+            Duration::from_millis(2),
+            status_is_busy,
+            || {
+                attempts += 1;
+                Err(lemnos_core::Status::BUSY)
+            },
+        );
+        assert_eq!(result, Err(lemnos_core::Status::BUSY));
+        assert!(attempts >= 2, "retried before giving up ({attempts})");
+        assert!(start.elapsed() >= Duration::from_millis(10));
+    }
+
+    #[test]
+    fn stop_cancels_busy_retry_at_once() {
+        let stop = AtomicBool::new(true);
+        let start = Instant::now();
+        let mut attempts = 0usize;
+        let result: Result<(), lemnos_core::Status> = retry_busy_with(
+            &stop,
+            Duration::from_millis(500),
+            Duration::from_millis(10),
+            status_is_busy,
+            || {
+                attempts += 1;
+                Err(lemnos_core::Status::BUSY)
+            },
+        );
+        assert_eq!(result, Err(lemnos_core::Status::BUSY));
+        assert_eq!(attempts, 1);
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn non_busy_error_returns_without_retrying() {
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0usize;
+        let result: Result<(), lemnos_core::Status> = retry_busy_with(
+            &stop,
+            Duration::from_millis(50),
+            Duration::from_millis(2),
+            status_is_busy,
+            || {
+                attempts += 1;
+                Err(lemnos_core::Status::IO)
+            },
+        );
+        assert_eq!(result, Err(lemnos_core::Status::IO));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn controls_is_busy_matches_only_sensor_busy() {
+        assert!(controls_is_busy(&styx_native_controls::Error::Sensor(
+            lemnos_core::Status::BUSY
+        )));
+        assert!(!controls_is_busy(&styx_native_controls::Error::Sensor(
+            lemnos_core::Status::IO
+        )));
+        assert!(!controls_is_busy(
+            &styx_native_controls::Error::NotStreaming
+        ));
     }
 }

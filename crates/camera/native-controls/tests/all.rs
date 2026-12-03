@@ -6,6 +6,8 @@ mod common;
 
 #[path = "attribution.rs"]
 mod attribution;
+#[path = "busy.rs"]
+mod busy;
 #[path = "clamp.rs"]
 mod clamp;
 #[path = "frame_rate.rs"]

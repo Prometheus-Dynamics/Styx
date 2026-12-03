@@ -22,6 +22,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use lemnos_contract_camera_isp::{
     CameraIsp, ConfigLayout, Counters as IspCounters, IspInfo, IspInput, IspOutput, OutputLayout,
@@ -41,6 +42,8 @@ use lemnos_core::{
 const SENSOR_KEYS: &[Key] = &[
     Key::optional("camera", Kind::Str),
     Key::optional("identity", Kind::Str),
+    Key::optional("settle_ms", Kind::Int),
+    Key::optional("drop_frames", Kind::Int),
 ];
 /// The settings the simulated receiver reads.
 const RECEIVER_KEYS: &[Key] = &[
@@ -339,9 +342,31 @@ pub struct SimSensor {
     clamped: u8,
     /// The name the kernel gives this sensor (`identity`), if the board says.
     identity: Option<String>,
+    /// Non-blocking settle duration after `start` and `stop` (`settle_ms` config), during which
+    /// sensor writes/mode calls answer `Status::BUSY`, as a driver settling after software reset
+    /// does.
+    settle: Duration,
+    settle_until: Option<Instant>,
+    /// Override for `Mode::drop_frames` (`drop_frames` config, default 2).
+    drop_frames: u8,
 }
 
 impl SimSensor {
+    fn check_settled(&self) -> Result<()> {
+        if self
+            .settle_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return Err(Status::BUSY);
+        }
+        Ok(())
+    }
+
+    fn arm_settle(&mut self) {
+        if !self.settle.is_zero() {
+            self.settle_until = Some(Instant::now() + self.settle);
+        }
+    }
     /// Writes a post during frame `written`: each control shows from `written` plus its delay.
     fn post_written(&mut self, values: FrameValues, written: u64) {
         let fit = self.fit(values.controls);
@@ -430,6 +455,8 @@ impl Lifecycle for SimSensor {
     fn start(_needs: SimSensorNeeds, cfg: &Config<'_>) -> Result<Self> {
         let clock = clock_named(cfg)?;
         clock.reset();
+        let settle_ms = cfg.int("settle_ms").unwrap_or(0).max(0) as u64;
+        let drop_frames = cfg.int("drop_frames").unwrap_or(2).clamp(0, 255) as u8;
         Ok(Self {
             selected: None,
             streaming: false,
@@ -438,6 +465,9 @@ impl Lifecycle for SimSensor {
             framed: cfg.str("camera").is_some(),
             clamped: 0,
             identity: cfg.str("identity").map(str::to_string),
+            settle: Duration::from_millis(settle_ms),
+            settle_until: None,
+            drop_frames,
         })
     }
 }
@@ -450,6 +480,7 @@ impl CameraSensor for SimSensor {
         &mut self,
         values: lemnos_contract_camera_sensor::FrameValues,
     ) -> core::result::Result<lemnos_contract_camera_sensor::Landing, lemnos_core::Status> {
+        self.check_settled()?;
         if !self.framed {
             return Err(Status::NOT_SUPPORTED);
         }
@@ -478,6 +509,7 @@ impl CameraSensor for SimSensor {
         frame: u64,
         values: lemnos_contract_camera_sensor::FrameValues,
     ) -> core::result::Result<lemnos_contract_camera_sensor::Landing, lemnos_core::Status> {
+        self.check_settled()?;
         if !self.framed {
             return Err(Status::NOT_SUPPORTED);
         }
@@ -580,10 +612,13 @@ impl CameraSensor for SimSensor {
     }
 
     fn mode(&mut self, index: u16) -> Result<Mode> {
-        mode(usize::from(index)).ok_or(Status::NOT_FOUND)
+        let mut m = mode(usize::from(index)).ok_or(Status::NOT_FOUND)?;
+        m.drop_frames = self.drop_frames;
+        Ok(m)
     }
 
     fn select_mode(&mut self, index: u16) -> Result<()> {
+        self.check_settled()?;
         if self.streaming {
             return Err(Status::BUSY);
         }
@@ -600,21 +635,25 @@ impl CameraSensor for SimSensor {
     }
 
     fn start(&mut self) -> Result<()> {
+        self.check_settled()?;
         if self.selected.is_none() {
             return Err(Status::INVALID_ARGUMENT);
         }
         log("sensor.start");
         self.streaming = true;
+        self.arm_settle();
         Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
         log("sensor.stop");
         self.streaming = false;
+        self.arm_settle();
         Ok(())
     }
 
     fn set_controls(&mut self, controls: Controls) -> Result<()> {
+        self.check_settled()?;
         if self.selected.is_none() {
             return Err(Status::INVALID_ARGUMENT);
         }
@@ -638,6 +677,7 @@ impl CameraSensor for SimSensor {
     /// A posted value is written during frame `identity` and shows from `identity` plus the mode's
     /// delay for each control (the frame clock puts it in force then).
     fn post_values(&mut self, values: FrameValues) -> Result<()> {
+        self.check_settled()?;
         if self.framed {
             self.post_written(values, values.identity);
         } else {
@@ -655,6 +695,7 @@ impl CameraSensor for SimSensor {
     }
 
     fn set_test_pattern(&mut self, code: u16) -> Result<()> {
+        self.check_settled()?;
         if code <= TEST_PATTERNS {
             Ok(())
         } else {
