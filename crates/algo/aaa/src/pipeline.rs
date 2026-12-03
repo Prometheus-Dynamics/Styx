@@ -48,6 +48,7 @@ pub struct Pipeline {
     algorithms: Vec<Box<dyn Algorithm>>,
     params: Params,
     sensitivity: f64,
+    monochrome: bool,
 }
 
 impl Default for Pipeline {
@@ -56,6 +57,7 @@ impl Default for Pipeline {
             algorithms: Vec::new(),
             params: Params::default(),
             sensitivity: 1.0,
+            monochrome: false,
         }
     }
 }
@@ -83,6 +85,7 @@ impl Pipeline {
     pub fn from_tuning(tuning: &Tuning) -> Result<Self> {
         tuning.validate()?;
         let mut p = Self::new();
+        p.monochrome = tuning.monochrome;
         p.push(BlackLevel::new(tuning.black_level.clone()));
         #[cfg(feature = "lux")]
         if let Some(lux) = &tuning.lux {
@@ -137,8 +140,12 @@ impl Pipeline {
         config.validate()?;
         self.params = Params::default();
         self.sensitivity = config.sensitivity;
+        let mut effective = config.clone();
+        if self.monochrome {
+            effective.monochrome = true;
+        }
         for a in &mut self.algorithms {
-            a.prepare(config)?;
+            a.prepare(&effective)?;
         }
         if let Some(w) = warm.filter(|w| w.is_valid()) {
             self.params.lux = w.lux;
@@ -169,5 +176,83 @@ impl Pipeline {
     /// produced a request).
     pub fn warm_state(&self) -> Option<WarmStart> {
         WarmStart::from_params(&self.params, self.sensitivity)
+    }
+}
+
+#[cfg(test)]
+mod mono_tests {
+    use core::time::Duration;
+
+    use super::*;
+    use crate::params::IDENTITY;
+    use crate::raw_stats::{BayerStats, BayerStatsConfig, Cfa};
+    use crate::stats::ZoneGrid;
+    use crate::tuning::{
+        CcmTuning, CdnTuning, CtCcm, DenoiseTuning, GeqTuning, SdnTuning, SharpenTuning,
+    };
+
+    #[test]
+    fn monochrome_pipeline_locks_wb_ccm_suppresses_colour_denoise_and_converges_ae() {
+        let tuning = Tuning {
+            monochrome: true,
+            ccm: Some(CcmTuning {
+                ccms: alloc::vec![CtCcm {
+                    ct: 4000.0,
+                    ccm: [1.5, -0.3, -0.2, -0.2, 1.4, -0.2, -0.1, -0.3, 1.4],
+                }],
+                saturation: None,
+            }),
+            denoise: Some(DenoiseTuning {
+                sdn: Some(SdnTuning::default()),
+                cdn: Some(CdnTuning::default()),
+                geq: Some(GeqTuning {
+                    offset: 200.0,
+                    slope: 0.01,
+                    strength: None,
+                }),
+                dpc: 1,
+                sharpen: Some(SharpenTuning::default()),
+                ..DenoiseTuning::default()
+            }),
+            ..Tuning::default()
+        };
+        let mut pipeline = Pipeline::from_tuning(&tuning).expect("mono tuning builds");
+        let config = CameraConfig::default();
+        let initial = pipeline.prepare(&config).expect("prepare").clone();
+        assert_eq!(initial.colour_gains, [1.0, 1.0, 1.0]);
+        assert_eq!(initial.ccm, IDENTITY);
+
+        // Even with biased RGB stats (simulating noise), AWB and CCM stay neutral/identity
+        // while AE adjusts exposure toward target luma.
+        let mut bayer = BayerStats::new(BayerStatsConfig::new(64, 64, Cfa::Mono, 10), 64);
+        let row = alloc::vec![64 + 80; 64];
+        for y in 0..64 {
+            bayer.add_row(y, &row);
+        }
+        let mut stats = Statistics::new(ZoneGrid::new(0, 0), None, Default::default(), None);
+        bayer.finish_into(&mut stats);
+        let mut meta =
+            FrameMetadata::new(1, Duration::from_millis(1), 1.0, Duration::from_millis(10));
+        meta.controls.saturation = 1.8;
+        meta.controls.colour_gains = Some((2.1, 1.7));
+        let p = pipeline.process(&stats, &meta);
+        assert_eq!(p.colour_gains, [1.0, 1.0, 1.0]);
+        assert!(!p.awb.auto);
+        assert!(p.awb.converged);
+        assert_eq!(p.awb.mode, "mono");
+        assert_eq!(p.ccm, IDENTITY);
+        #[cfg(feature = "denoise")]
+        {
+            assert!(p.denoise.sdn.is_some());
+            assert!(p.denoise.cdn.is_none());
+            assert!(p.denoise.geq.is_none());
+            assert_eq!(p.denoise.dpc, 1);
+            assert!(p.sharpen.is_some());
+        }
+        let req = p.sensor.expect("AE produces an exposure request");
+        assert!(
+            req.exposure > Duration::from_millis(1),
+            "dark mono frame raises exposure: {req:?}"
+        );
     }
 }

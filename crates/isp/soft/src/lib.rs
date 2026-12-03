@@ -94,7 +94,9 @@ mod stats;
 /// The row kernels (`styx-simd`'s `isp` module), under their old name.
 use styx_simd::isp as simd;
 
-pub use format::{BAYER_FOURCCS, CfaPattern, Channel, RawFormat, RawPacking, bayer_fourcc};
+pub use format::{
+    BAYER_FOURCCS, CfaPattern, Channel, RawFormat, RawPacking, bayer_fourcc, mono_fourcc,
+};
 pub use isp::{IspError, SoftIsp, Window, process};
 pub use output::{OutputBuffers, Scale};
 pub use params::{

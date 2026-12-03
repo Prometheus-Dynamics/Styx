@@ -67,7 +67,11 @@ impl HalfPrep {
             Arithmetic::Auto | Arithmetic::Int | Arithmetic::ApproxTone => false,
             Arithmetic::Half => true,
         };
-        if !wanted || format.packing.bit_depth() > 10 || params.demosaic != Demosaic::Bilinear {
+        if !wanted
+            || format.monochrome
+            || format.packing.bit_depth() > 10
+            || params.demosaic != Demosaic::Bilinear
+        {
             return None;
         }
         if let Some(p) = previous

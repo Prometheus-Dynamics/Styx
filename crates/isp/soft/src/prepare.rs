@@ -36,6 +36,7 @@ pub(crate) struct Prepared {
     pub width: usize,
     pub height: usize,
     pub pattern: CfaPattern,
+    pub monochrome: bool,
     pub demosaic: Demosaic,
     /// The per-pixel stages' tables.
     pub arith: Arith,
@@ -290,7 +291,11 @@ impl Prepared {
                 "gains must be finite and non-negative".into(),
             ));
         }
-        let channel_gains = wb.map(|g| g * digital);
+        let channel_gains = if format.monochrome {
+            [digital, digital, digital]
+        } else {
+            wb.map(|g| g * digital)
+        };
         let pattern = format.pattern;
         if let Some(ls) = &params.lens_shading {
             check_lens_shading(ls)?;
@@ -349,6 +354,7 @@ impl Prepared {
             width: w,
             height: h,
             pattern,
+            monochrome: format.monochrome,
             demosaic: params.demosaic,
             arith,
             yuv,
@@ -382,12 +388,24 @@ impl IntPrep {
         let full = ((1u32 << bits) - 1) as f32;
         let black_cells = params.black_level.map_or([0; 4], |b| b.cells());
         let pattern = format.pattern;
-        // Gain of CFA cell (x & 1, y & 1), with the black level's range loss made up.
-        let cell_gain = |x: usize, y: usize| {
-            let bl = black_cells[pattern.cell_at(x, y)] as f32;
-            channel_gains[pattern.channel_at(x, y).index()] * full / (full - bl)
+        let black = if format.monochrome {
+            [[black_cells[0]; 2]; 2]
+        } else {
+            [0, 1].map(|y| [0, 1].map(|x| black_cells[pattern.cell_at(x, y)]))
         };
-        let black = [0, 1].map(|y| [0, 1].map(|x| black_cells[pattern.cell_at(x, y)]));
+        let cell_gain = |x: usize, y: usize| {
+            let bl = if format.monochrome {
+                black_cells[0] as f32
+            } else {
+                black_cells[pattern.cell_at(x, y)] as f32
+            };
+            let ch = if format.monochrome {
+                1
+            } else {
+                pattern.channel_at(x, y).index()
+            };
+            channel_gains[ch] * full / (full - bl)
+        };
         let cells = [0, 1, 2, 3].map(|i| cell_gain(i & 1, i >> 1).to_bits());
         // Kept while the cell gains are the same and the grid is within `lsc_tolerance` of the
         // one the rows were built from (as the fp16 path keeps its lens shading).
@@ -415,16 +433,20 @@ impl IntPrep {
         };
         let skip = params.paths.skip_noops;
         // The identity matrix is left out (it maps every sample to itself, see `ccm_row`).
-        let ccm = params
-            .ccm
-            .map(|c| {
-                let mut m = [0i16; 9];
-                for (k, v) in c.m.iter().flatten().enumerate() {
-                    m[k] = (v * 4096.0).round() as i16;
-                }
-                m
-            })
-            .filter(|m| !(skip && *m == IDENTITY_Q12));
+        let ccm = if format.monochrome {
+            None
+        } else {
+            params
+                .ccm
+                .map(|c| {
+                    let mut m = [0i16; 9];
+                    for (k, v) in c.m.iter().flatten().enumerate() {
+                        m[k] = (v * 4096.0).round() as i16;
+                    }
+                    m
+                })
+                .filter(|m| !(skip && *m == IDENTITY_Q12))
+        };
         // Only when named: `Auto` is the exact table on every host. Never without feature
         // `poly-tone`.
         let poly_wanted =
@@ -458,7 +480,8 @@ impl IntPrep {
             GainRows::Flat(rows) => rows.iter().all(|r| r.iter().all(|&g| g == 4096)),
             GainRows::Shaded { .. } => false,
         };
-        let direct_u8 = params.paths.direct_u8
+        let direct_u8 = !format.monochrome
+            && params.paths.direct_u8
             && format.packing == RawPacking::U8
             && black == [[0; 2]; 2]
             && unit;
@@ -525,7 +548,11 @@ fn shaded_gains(
 ) {
     let (gw, gh) = (ls.width as usize, ls.height as usize);
     let (w, h) = (format.width as usize, format.height as usize);
-    let grids = [&ls.r, &ls.g, &ls.b];
+    let grids = if format.monochrome {
+        [&ls.g, &ls.g, &ls.g]
+    } else {
+        [&ls.r, &ls.g, &ls.b]
+    };
     grid_map_into(&mut s.x_map, w, gw);
     // Columns of each parity: their weights of the second grid node, and runs of them between
     // the same two grid nodes.

@@ -428,6 +428,12 @@ impl Worker {
             return;
         }
         match g.sample {
+            Sample::Full if p.monochrome => {
+                // Monochrome sensor: bypass the 3x3 Bayer luma filter so full spatial detail is kept.
+                let s = self.front(p, src, g, my as isize);
+                tone(ip, &self.slots[s][col..col + n], dst, n);
+                return;
+            }
             Sample::Full => {
                 let s = self.window::<3>(p, src, g, my);
                 let rows = s.map(|s| &self.slots[s][col - 1..]);
@@ -504,22 +510,36 @@ impl Worker {
         );
         let [r, g, bl] = &mut self.quad;
         let (t, b) = (&self.slots[t][PAD..], &self.slots[b][PAD..]);
-        match &p.arith {
-            Arith::Int(_) => drop(simd::quad_rgb_row(
-                t,
-                b,
-                [r, g, bl],
-                p.width / 2,
-                p.pattern.into(),
-            )),
-            Arith::Half(h) => half::quad_stats_row(
-                t,
-                b,
-                [r, g, bl],
-                p.width / 2,
-                p.pattern.into(),
-                h.stats_scale,
-            ),
+        if p.monochrome {
+            let quads = p.width / 2;
+            for i in 0..quads {
+                let sum = u32::from(t[2 * i])
+                    + u32::from(t[2 * i + 1])
+                    + u32::from(b[2 * i])
+                    + u32::from(b[2 * i + 1]);
+                let avg = ((sum + 2) >> 2) as u16;
+                r[i] = avg;
+                g[i] = avg;
+                bl[i] = avg;
+            }
+        } else {
+            match &p.arith {
+                Arith::Int(_) => drop(simd::quad_rgb_row(
+                    t,
+                    b,
+                    [r, g, bl],
+                    p.width / 2,
+                    p.pattern.into(),
+                )),
+                Arith::Half(h) => half::quad_stats_row(
+                    t,
+                    b,
+                    [r, g, bl],
+                    p.width / 2,
+                    p.pattern.into(),
+                    h.stats_scale,
+                ),
+            }
         }
         let acc = self.stats.as_mut().expect("checked above");
         acc.add_row(setup, qy, [&self.quad[0], &self.quad[1], &self.quad[2]]);
@@ -570,10 +590,23 @@ impl Worker {
                 }
             }
             OutputBuffers::Rgb24 { data, stride } => {
-                for i in 0..rows {
-                    let row = &mut data[i * stride..][..3 * ow];
-                    self.colour_row(p, src, g, o0 + i, 0, Dest::Packed(row));
-                    self.stats_after(p, src, g, o0 + i);
+                if p.monochrome {
+                    let mut tmp = core::mem::take(&mut self.rgb8[0][0]);
+                    for i in 0..rows {
+                        self.luma_row(p, src, g, o0 + i, &mut tmp[..ow]);
+                        let row = &mut data[i * stride..][..3 * ow];
+                        for (dst, &v) in row.as_chunks_mut::<3>().0.iter_mut().zip(&tmp[..ow]) {
+                            *dst = [v, v, v];
+                        }
+                        self.stats_after(p, src, g, o0 + i);
+                    }
+                    self.rgb8[0][0] = tmp;
+                } else {
+                    for i in 0..rows {
+                        let row = &mut data[i * stride..][..3 * ow];
+                        self.colour_row(p, src, g, o0 + i, 0, Dest::Packed(row));
+                        self.stats_after(p, src, g, o0 + i);
+                    }
                 }
             }
             OutputBuffers::Nv12 {
@@ -622,7 +655,18 @@ impl Worker {
             let (y0, y1) = y[i * y_stride..].split_at_mut(y_stride);
             let (y0, y1) = (&mut y0[..ow], &mut y1[..ow]);
             let u_row = &mut u[i / 2 * u_stride..];
-            if matches!(p.arith, Arith::Half(_)) {
+            if p.monochrome {
+                self.luma_row(p, src, g, o0 + i, y0);
+                self.stats_after(p, src, g, o0 + i);
+                self.luma_row(p, src, g, o0 + i + 1, y1);
+                match &mut v {
+                    None => u_row[..ow].fill(128),
+                    Some((v, v_stride)) => {
+                        u_row[..ow / 2].fill(128);
+                        v[i / 2 * *v_stride..][..ow / 2].fill(128);
+                    }
+                }
+            } else if matches!(p.arith, Arith::Half(_)) {
                 // fp16: the second row's kernel makes the pair's chroma. Each row's statistics
                 // straight after it, while its front rows are still in the ring.
                 self.colour_row(p, src, g, o0 + i, 0, Dest::Luma(y0));

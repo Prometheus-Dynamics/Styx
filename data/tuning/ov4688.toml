@@ -1,0 +1,63 @@
+# OV4688 baseline 4MP BGGR10 tuning — UNTESTED ON SILICON.
+#
+# Sensor facts (Lemnos drivers/ov4688, 65c4bc60): shared silicon ID 0x4688 with OV4689,
+# 4-lane MIPI CSI-2, 2688x1520 RAW10 BayerOrder::Bggr (BGGR10P) at 30/90 fps, 4-segment
+# analogue gain plus hardware digital gain.
+#
+# Baseline values only — not calibrated on hardware:
+# - Black level 0.0625 (64 / 1024 on 10-bit scale, 4096 / 65536): OmniVision 10-bit BLC default;
+#   replace with measured dark-frame black levels by gain once silicon is in hand.
+# - Grey-world AWB (bayes = false) and identity CCM until a colour chart is calibrated on silicon.
+# - Temporal denoise and lens shading stay off until measured on silicon.
+
+description = "ov4688 baseline 4MP BGGR10 (untested on silicon)"
+
+[black_level]
+r = 0.0625
+g = 0.0625
+b = 0.0625
+
+[agc]
+default_metering_mode = "centre-weighted"
+default_exposure_mode = "normal"
+default_constraint_mode = "normal"
+y_target = [0.0, 0.16, 1000.0, 0.165, 10000.0, 0.17]
+speed = 0.2
+full_step = 0.08
+startup_frames = 10
+convergence_frames = 6
+fast_reduce_threshold = 0.4
+base_ev = 1.0
+default_exposure_us = 5000.0
+default_analogue_gain = 1.0
+stable_region = 0.02
+desaturate = true
+max_digital_gain = 4.0
+
+[agc.exposure_modes.normal]
+exposure_us = [100.0, 8000.0, 16666.0, 33333.0, 66666.0]
+gain = [1.0, 1.5, 2.0, 4.0, 10.0]
+
+[agc.exposure_modes.short]
+exposure_us = [100.0, 3000.0, 6000.0, 11000.0, 33333.0]
+gain = [1.0, 1.5, 2.0, 4.0, 10.0]
+
+[agc.exposure_modes.long]
+exposure_us = [100.0, 10000.0, 33333.0, 66666.0, 120000.0]
+gain = [1.0, 1.5, 2.0, 4.0, 10.0]
+
+[awb]
+bayes = false
+
+[[ccm.ccms]]
+ct = 4000.0
+ccm = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+[denoise]
+dpc = 1
+
+[denoise.sdn]
+
+[denoise.cdn]
+
+[denoise.sharpen]

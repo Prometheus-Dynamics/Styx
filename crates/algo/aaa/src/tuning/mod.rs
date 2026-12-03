@@ -26,6 +26,11 @@ use crate::error::Result;
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "serde")]
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A camera's tuning. Absent sections use each algorithm's defaults (see
 /// [`crate::Pipeline::from_tuning`]).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -35,6 +40,10 @@ pub struct Tuning {
     /// Free-form description (sensor, lens, source of the data).
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub description: Option<String>,
+    /// Monochrome sensor (no colour filter array): bypasses AWB, locks neutral colour gains
+    /// and identity CCM, and disables colour-only denoise/GEQ/chroma shading.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+    pub monochrome: bool,
     /// Black level.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub black_level: Option<BlackLevelTuning>,

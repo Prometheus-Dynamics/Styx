@@ -167,6 +167,9 @@ pub struct BackEndBuilder {
     gamma: Vec<(u32, u32)>,
     /// The settings the last [`Self::update`] left out of the frame.
     left_out: LeftOut,
+    /// True when `geometry.bayer == BayerOrder::Greyscale`: suppresses colour-only blocks
+    /// (demosaic, false colour, GEQ, CDN), locks neutral WB gains and identity CCM.
+    monochrome: bool,
 }
 
 impl BackEndBuilder {
@@ -241,6 +244,7 @@ impl BackEndBuilder {
             tdn_last: None,
             gamma: Vec::with_capacity(65),
             left_out: LeftOut::default(),
+            monochrome: geometry.bayer == BayerOrder::Greyscale,
         })
     }
 
@@ -290,7 +294,7 @@ impl BackEndBuilder {
             }
         }
         let mut be = self.template.clone();
-        self.left_out = apply(&mut be, settings, &mut self.gamma)?;
+        self.left_out = apply(&mut be, settings, &mut self.gamma, self.monochrome)?;
         // Temporal denoise's state moves only for a frame that is made: a refusal below restores it.
         let before = self.tdn_last;
         let tdn = self.tdn_for(settings, exposure);
@@ -355,6 +359,7 @@ fn apply(
     be: &mut BackEnd,
     s: &IspSettings,
     gamma: &mut Vec<(u32, u32)>,
+    monochrome: bool,
 ) -> Result<LeftOut, PispError> {
     let mut left_out = LeftOut::default();
     be.set_black_levels(s.black_cfa().map(level16));
@@ -363,12 +368,17 @@ fn apply(
         left_out.insert(LeftOut::DPC);
     }
     be.set_dpc(None::<BeDpcConfig>);
-    be.set_geq(d.geq.map(|g| BeGeqConfig {
-        offset: field(g.offset, 16, 0),
-        slope_sharper: field(g.slope, 10, 10),
-        min: 0,
-        max: 0xffff,
-    }));
+    be.set_geq(
+        (!monochrome)
+            .then_some(d.geq)
+            .flatten()
+            .map(|g| BeGeqConfig {
+                offset: field(g.offset, 16, 0),
+                slope_sharper: field(g.slope, 10, 10),
+                min: 0,
+                max: 0xffff,
+            }),
+    );
     be.set_sdn(d.sdn.map(|s| BeSdnConfig {
         leakage: field(1.0 - s.strength, 8, 8) as u8,
         noise_constant: field(s.noise_constant, 16, 0),
@@ -377,11 +387,16 @@ fn apply(
         noise_slope2: field(s.noise_slope2, 16, 8),
         ..Default::default()
     }));
-    be.set_cdn(d.cdn.map(|c| BeCdnConfig {
-        thresh: field(c.threshold, 16, 0),
-        iir_strength: field(c.strength, 8, 8) as u8,
-        g_adjust: 0,
-    }));
+    be.set_cdn(
+        (!monochrome)
+            .then_some(d.cdn)
+            .flatten()
+            .map(|c| BeCdnConfig {
+                thresh: field(c.threshold, 16, 0),
+                iir_strength: field(c.strength, 8, 8) as u8,
+                g_adjust: 0,
+            }),
+    );
     match &s.sharpen {
         None => be.set_sharpen(Some(defaults::SHARPEN_DEFAULT)),
         Some(p) => be.set_sharpen(Some(sharpen_scaled(p))),
@@ -391,12 +406,23 @@ fn apply(
         let (w, h) = (ls.width as usize, ls.height as usize);
         let lsc =
             |t: &[f64]| resample_table(t, w, h).map_err(|e| PispError::Config(format!("{e}")));
-        let table = [lsc(&ls.r)?, lsc(&ls.g)?, lsc(&ls.b)?];
+        let table = if monochrome {
+            let g = lsc(&ls.g)?;
+            [g, g, g]
+        } else {
+            [lsc(&ls.r)?, lsc(&ls.g)?, lsc(&ls.b)?]
+        };
         be.set_lsc(pack_lut(&table), BeLscExtra::default());
     }
-    let g = s.channel_gains();
-    be.set_wb_gains(g[0], g[1], g[2]);
-    be.set_ccm(s.ccm);
+    if monochrome {
+        let dg = s.digital_gain * s.flicker;
+        be.set_wb_gains(dg, dg, dg);
+        be.set_ccm([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    } else {
+        let g = s.channel_gains();
+        be.set_wb_gains(g[0], g[1], g[2]);
+        be.set_ccm(s.ccm);
+    }
     fill_gamma_points(s.gamma.as_ref(), gamma);
     be.set_gamma_curve(gamma);
     // Lemnos's `prepare_into` refuses an all-zero gamma LUT as an unconfigured block. When
@@ -436,7 +462,8 @@ fn set_blocks_with_defaults(be: &mut BackEnd, bayer: BayerOrder) -> Result<(), P
     debin.v_enable = 0;
     let demosaic = (bayer != BayerOrder::Greyscale).then_some(defaults::DEMOSAIC_DEFAULT);
     be.set_demosaic(demosaic);
-    be.set_false_colour(Some(defaults::FALSE_COLOUR_DEFAULT));
+    let false_colour = (bayer != BayerOrder::Greyscale).then_some(defaults::FALSE_COLOUR_DEFAULT);
+    be.set_false_colour(false_colour);
     let mut combine = be.config().sh_fc_combine;
     combine.y_factor = defaults::SHFC_Y_FACTOR_DEFAULT;
     be.set_sh_fc_combine(combine);
@@ -626,5 +653,95 @@ mod gamma_tests {
                 assert_eq!(lut[lut.len() - 1] & 0xffff, 1);
             }
         }
+    }
+
+    #[test]
+    fn monochrome_raw_disables_colour_blocks_and_prepares_for_pisp() {
+        use styx_lemnos::pisp::uapi::bayer_enable;
+
+        for (code, expected_form, expected_bits) in [
+            (FourCc::Y10P, crate::InputForm::Raw10Unpacked, 10),
+            (FourCc::GREY, crate::InputForm::Bayer8, 8),
+        ] {
+            let res = Resolution::new(1280, 800).expect("non-empty");
+            let raw = MediaFormat::with_defaults(code, res);
+            let form = crate::InputForm::of(&raw).expect("mono form");
+            assert_eq!(form, expected_form);
+            let bayer = crate::InputForm::bayer(&raw).expect("mono bayer");
+            assert_eq!(bayer, BayerOrder::Greyscale);
+            let stats = form.stats_config(&raw).expect("mono stats");
+            assert_eq!(stats.cfa, styx_aaa::Cfa::Mono);
+            assert_eq!(stats.bits, expected_bits);
+
+            let input = form.image(&raw).expect("input image");
+            let out_media = MediaFormat::with_defaults(FourCc::NV12, res);
+            let output = Output {
+                media: out_media,
+                stride_align: 64,
+            };
+            let geometry = Geometry {
+                input,
+                bayer,
+                outputs: [output, output],
+                tdn: None,
+                slice_at: None,
+            };
+            let mut builder = BackEndBuilder::new(&geometry).expect("mono builder");
+            let mut settings = IspSettings::neutral(0.0625);
+            settings.wb = [1.8, 1.0, 2.2];
+            settings.digital_gain = 1.5;
+            settings.ccm = [1.4, -0.2, -0.2, -0.1, 1.2, -0.1, -0.2, -0.2, 1.4];
+            settings.denoise.geq = Some(styx_aaa::GeqParams {
+                offset: 100.0,
+                slope: 0.01,
+            });
+            settings.denoise.cdn = Some(styx_aaa::CdnParams {
+                threshold: 200.0,
+                strength: 0.5,
+            });
+            builder.update(&settings, 4000.0).expect("mono update");
+            let g = builder.config().config.global;
+            assert_eq!(g.bayer_enables & bayer_enable::GEQ, 0, "{code}");
+            assert_eq!(g.bayer_enables & bayer_enable::DEMOSAIC, 0, "{code}");
+            assert_eq!(g.bayer_enables & bayer_enable::CDN, 0, "{code}");
+            assert_eq!(g.rgb_enables & rgb_enable::FALSE_COLOUR, 0, "{code}");
+            // WB gains locked neutral (all equal to digital_gain), CCM locked identity.
+            let wb = builder.config().config.wbg;
+            assert_eq!(wb.gain_r, wb.gain_g, "{code}");
+            assert_eq!(wb.gain_b, wb.gain_g, "{code}");
+        }
+    }
+
+    #[test]
+    fn ov4688_4mp_bggr10_geometry_prepares_for_pisp() {
+        let full = Resolution::new(2688, 1520).expect("4MP");
+        let half = Resolution::new(1344, 760).expect("2MP");
+        let raw = MediaFormat::with_defaults(FourCc::BGGR10P, full);
+        let form = crate::InputForm::of(&raw).expect("bggr10p form");
+        assert_eq!(form, crate::InputForm::Raw10Unpacked);
+        assert_eq!(
+            crate::InputForm::bayer(&raw).expect("bggr"),
+            BayerOrder::Bggr
+        );
+        let geometry = Geometry {
+            input: form.image(&raw).expect("input"),
+            bayer: BayerOrder::Bggr,
+            outputs: [
+                Output {
+                    media: MediaFormat::with_defaults(FourCc::NV12, full),
+                    stride_align: 64,
+                },
+                Output {
+                    media: MediaFormat::with_defaults(FourCc::NV12, half),
+                    stride_align: 64,
+                },
+            ],
+            tdn: None,
+            slice_at: None,
+        };
+        let mut builder = BackEndBuilder::new(&geometry).expect("4MP builder");
+        builder
+            .update(&IspSettings::neutral(0.0625), 5000.0)
+            .expect("4MP update");
     }
 }

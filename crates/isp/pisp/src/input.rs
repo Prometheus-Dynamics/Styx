@@ -18,7 +18,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use styx_aaa::{BayerStats, BayerStatsConfig, Cfa};
-use styx_format::{BitDepth, CfaOrder, MediaFormat};
+use styx_format::{BitDepth, CfaOrder, FormatInfo, MediaFormat, PackedChannelOrder};
 use styx_frame::FrameLease;
 use styx_lemnos::pisp::format::{compute_stride_align, formats};
 use styx_lemnos::pisp::uapi::{BayerOrder, ImageFormatConfig};
@@ -84,6 +84,16 @@ pub enum InputForm {
     Raw10Unpacked,
 }
 
+/// Whether `info` describes a monochrome raw format (`GREY`, `R8`, `Y10P`, `Y12P`, `Y10`..`Y16`,
+/// `R16`).
+fn is_mono_raw(info: &FormatInfo) -> bool {
+    info.cfa.is_none()
+        && (info.csi2_bits.is_some()
+            || info
+                .packed
+                .is_some_and(|p| p.order == PackedChannelOrder::Luma))
+}
+
 impl InputForm {
     /// The form for receiver frames of `raw`'s format, or why the back end cannot take them.
     pub fn of(raw: &MediaFormat) -> Result<Self, PispError> {
@@ -91,9 +101,9 @@ impl InputForm {
             .code
             .info()
             .ok_or_else(|| PispError::Config(format!("raw format {} is unknown", raw.code)))?;
-        if info.cfa.is_none() {
+        if info.cfa.is_none() && !is_mono_raw(info) {
             return Err(PispError::Config(format!(
-                "raw format {} is not Bayer",
+                "raw format {} is not Bayer or monochrome raw",
                 raw.code
             )));
         }
@@ -136,33 +146,52 @@ impl InputForm {
         Ok(image)
     }
 
-    /// The back end's Bayer order for `raw`'s mosaic.
+    /// The back end's Bayer order for `raw`'s mosaic (or [`BayerOrder::Greyscale`] for monochrome).
     pub fn bayer(raw: &MediaFormat) -> Result<BayerOrder, PispError> {
-        let cfa =
-            raw.code.info().and_then(|info| info.cfa).ok_or_else(|| {
-                PispError::Config(format!("raw format {} is not Bayer", raw.code))
-            })?;
-        Ok(match cfa {
-            CfaOrder::Rggb => BayerOrder::Rggb,
-            CfaOrder::Grbg => BayerOrder::Grbg,
-            CfaOrder::Gbrg => BayerOrder::Gbrg,
-            CfaOrder::Bggr => BayerOrder::Bggr,
-        })
+        let info = raw
+            .code
+            .info()
+            .ok_or_else(|| PispError::Config(format!("raw format {} is unknown", raw.code)))?;
+        if let Some(cfa) = info.cfa {
+            return Ok(match cfa {
+                CfaOrder::Rggb => BayerOrder::Rggb,
+                CfaOrder::Grbg => BayerOrder::Grbg,
+                CfaOrder::Gbrg => BayerOrder::Gbrg,
+                CfaOrder::Bggr => BayerOrder::Bggr,
+            });
+        }
+        if is_mono_raw(info) {
+            return Ok(BayerOrder::Greyscale);
+        }
+        Err(PispError::Config(format!(
+            "raw format {} is not Bayer or monochrome raw",
+            raw.code
+        )))
     }
 
     /// The raw statistics [`fill_with_stats`] can count for frames of `raw` in this form: the
-    /// frame's size and mosaic, with the bits the pass hands over (8, 16, or the 10 of an unpacked
-    /// RAW10 row) and the default zones and sampling of [`BayerStatsConfig::new`].
+    /// frame's size and mosaic (or [`Cfa::Mono`] for monochrome), with the bits the pass hands
+    /// over (8, 16, or the 10 of an unpacked RAW10 row) and the default zones and sampling of
+    /// [`BayerStatsConfig::new`].
     pub fn stats_config(self, raw: &MediaFormat) -> Result<BayerStatsConfig, PispError> {
-        let cfa =
-            raw.code.info().and_then(|info| info.cfa).ok_or_else(|| {
-                PispError::Config(format!("raw format {} is not Bayer", raw.code))
-            })?;
-        let cfa = match cfa {
-            CfaOrder::Rggb => Cfa::Rggb,
-            CfaOrder::Grbg => Cfa::Grbg,
-            CfaOrder::Gbrg => Cfa::Gbrg,
-            CfaOrder::Bggr => Cfa::Bggr,
+        let info = raw
+            .code
+            .info()
+            .ok_or_else(|| PispError::Config(format!("raw format {} is unknown", raw.code)))?;
+        let cfa = if let Some(cfa) = info.cfa {
+            match cfa {
+                CfaOrder::Rggb => Cfa::Rggb,
+                CfaOrder::Grbg => Cfa::Grbg,
+                CfaOrder::Gbrg => Cfa::Gbrg,
+                CfaOrder::Bggr => Cfa::Bggr,
+            }
+        } else if is_mono_raw(info) {
+            Cfa::Mono
+        } else {
+            return Err(PispError::Config(format!(
+                "raw format {} is not Bayer or monochrome raw",
+                raw.code
+            )));
         };
         let bits = match self {
             Self::Bayer8 => 8,

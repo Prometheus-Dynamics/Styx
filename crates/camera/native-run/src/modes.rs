@@ -432,6 +432,9 @@ pub fn fourcc_for(mode: &Mode) -> Result<FourCc, ModeError> {
         (BayerOrder::Grbg, 12) => FourCc::GRBG12P,
         (BayerOrder::Gbrg, 12) => FourCc::GBRG12P,
         (BayerOrder::Bggr, 12) => FourCc::BGGR12P,
+        (BayerOrder::Mono, 8) => FourCc::GREY,
+        (BayerOrder::Mono, 10) => FourCc::Y10P,
+        (BayerOrder::Mono, 12) => FourCc::Y12P,
         (bayer, bit_depth) => return Err(ModeError::NoFourCc { bayer, bit_depth }),
     };
     Ok(code)
@@ -712,10 +715,22 @@ mod tests {
             Ok(FourCc::BGGR)
         );
         assert_eq!(
+            fourcc_for(&mode(1, 1, 1, BayerOrder::Mono, 8)),
+            Ok(FourCc::GREY)
+        );
+        assert_eq!(
             fourcc_for(&mode(1, 1, 1, BayerOrder::Mono, 10)),
+            Ok(FourCc::Y10P)
+        );
+        assert_eq!(
+            fourcc_for(&mode(1, 1, 1, BayerOrder::Mono, 12)),
+            Ok(FourCc::Y12P)
+        );
+        assert_eq!(
+            fourcc_for(&mode(1, 1, 1, BayerOrder::Mono, 14)),
             Err(ModeError::NoFourCc {
                 bayer: BayerOrder::Mono,
-                bit_depth: 10
+                bit_depth: 14
             })
         );
     }

@@ -126,6 +126,11 @@ pub struct CameraConfig {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub lens: Option<LensConfig>,
+    /// Monochrome sensor (no colour filter array): bypasses AWB estimation, holds neutral
+    /// unity colour gains and identity CCM, suppresses colour-only denoise/GEQ and adaptive
+    /// chroma lens shading.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub monochrome: bool,
 }
 
 /// A focus lens as AF sees it.
@@ -170,6 +175,7 @@ impl Default for CameraConfig {
             readout: Duration::ZERO,
             temporal_denoise: false,
             lens: None,
+            monochrome: false,
         }
     }
 }

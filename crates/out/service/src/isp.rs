@@ -944,8 +944,10 @@ impl Stage {
             let height = format.resolution.height.get();
             let col_step = if active == IspActive::Pisp { 2 } else { 1 };
             let (row_step, _) = stats_steps(plan.stats.rows, width, height, col_step);
+            let monochrome = styx_soft::mono_fourcc(format.code).is_some();
             crate::aaa::Aaa::new(
                 found.tuning.clone(),
+                monochrome,
                 found.describe(),
                 plan.stats.every,
                 row_step,

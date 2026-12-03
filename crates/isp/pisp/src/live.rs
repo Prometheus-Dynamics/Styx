@@ -554,7 +554,8 @@ impl<M> LiveIsp<M> {
             BayerOrder::Rggb => FourCc::RG16,
             BayerOrder::Grbg => FourCc::GR16,
             BayerOrder::Gbrg => FourCc::GB16,
-            _ => FourCc::BG16,
+            BayerOrder::Bggr => FourCc::BG16,
+            BayerOrder::Greyscale => FourCc::Y16,
         };
         self.input_media = Some(MediaFormat::with_defaults(content, raw.resolution));
         self.raw_format = Some(*raw);

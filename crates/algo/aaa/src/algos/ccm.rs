@@ -94,13 +94,17 @@ pub fn apply_saturation(ccm: &Matrix3, saturation: f64) -> Matrix3 {
 #[derive(Debug, Clone)]
 pub struct Ccm {
     tuning: CcmTuning,
+    monochrome: bool,
 }
 
 impl Ccm {
     /// A CCM algorithm.
     pub fn new(tuning: CcmTuning) -> Result<Self> {
         tuning.validate()?;
-        Ok(Self { tuning })
+        Ok(Self {
+            tuning,
+            monochrome: false,
+        })
     }
 }
 
@@ -109,15 +113,24 @@ impl Algorithm for Ccm {
         "ccm"
     }
 
-    fn prepare(&mut self, _: &CameraConfig) -> Result<()> {
+    fn prepare(&mut self, config: &CameraConfig) -> Result<()> {
+        self.monochrome = config.monochrome;
         Ok(())
     }
 
     fn initial(&self, params: &mut Params) {
-        params.ccm = self.tuning.matrix_for(params.colour_temperature);
+        params.ccm = if self.monochrome {
+            IDENTITY
+        } else {
+            self.tuning.matrix_for(params.colour_temperature)
+        };
     }
 
     fn process(&mut self, _: &Statistics, meta: &FrameMetadata, params: &mut Params) {
+        if self.monochrome {
+            params.ccm = IDENTITY;
+            return;
+        }
         let mut sat = meta.controls.saturation;
         if let Some(s) = &self.tuning.saturation {
             sat *= s.eval_clamped(meta.lux.unwrap_or(params.lux));

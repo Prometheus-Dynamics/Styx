@@ -267,6 +267,8 @@ pub struct Denoise {
     tuning: DenoiseTuning,
     /// Temporal denoise runs (else the "no TDN" values throughout).
     temporal: bool,
+    /// Monochrome sensor: suppresses colour-only CDN and Bayer GEQ blocks.
+    monochrome: bool,
     sdn_deviation: f64,
     sdn_strength: f64,
     sdn_deviation2: f64,
@@ -281,6 +283,7 @@ impl Denoise {
         let mut d = Self {
             tuning,
             temporal: false,
+            monochrome: false,
             sdn_deviation: 0.0,
             sdn_strength: 0.0,
             sdn_deviation2: 0.0,
@@ -329,6 +332,7 @@ impl Algorithm for Denoise {
     fn prepare(&mut self, config: &CameraConfig) -> Result<()> {
         // A new mode restarts the temporal average.
         self.temporal = config.temporal_denoise && self.tuning.tdn.is_some();
+        self.monochrome = config.monochrome;
         self.reset();
         Ok(())
     }
@@ -369,7 +373,9 @@ impl Algorithm for Denoise {
                 threshold: tdn.threshold,
             });
         }
-        if let Some(cdn) = t.cdn {
+        if !self.monochrome
+            && let Some(cdn) = t.cdn
+        {
             out.cdn = Some(CdnParams {
                 threshold: self.cdn_deviation * slope + constant,
                 strength: cdn.strength,
@@ -377,7 +383,9 @@ impl Algorithm for Denoise {
             let f = backoff;
             self.cdn_deviation = f * self.cdn_deviation + (1.0 - f) * cdn_dev;
         }
-        if let Some(geq) = &t.geq {
+        if !self.monochrome
+            && let Some(geq) = &t.geq
+        {
             let lux = meta.lux.unwrap_or(params.lux);
             let strength = geq.strength.as_ref().map_or(1.0, |p| p.eval_clamped(lux)) * gain;
             out.geq = Some(GeqParams {

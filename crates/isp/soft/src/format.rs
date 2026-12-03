@@ -111,13 +111,17 @@ impl RawPacking {
     }
 }
 
-/// A raw Bayer frame's layout.
+/// A raw frame's layout (Bayer mosaic or monochrome).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RawFormat {
     pub width: u32,
     pub height: u32,
     pub pattern: CfaPattern,
     pub packing: RawPacking,
+    /// True for a monochrome sensor (no colour filter array): bypasses Bayer demosaic,
+    /// white balance chroma gains, and colour correction matrix.
+    #[serde(default)]
+    pub monochrome: bool,
 }
 
 impl RawFormat {
@@ -127,19 +131,51 @@ impl RawFormat {
             height,
             pattern,
             packing,
+            monochrome: false,
         }
     }
 
-    /// The layout of a V4L2 Bayer pixel format of the given size, `None` for other formats.
+    /// A monochrome raw frame (no colour filter array).
+    pub fn mono(width: u32, height: u32, packing: RawPacking) -> Self {
+        Self {
+            width,
+            height,
+            pattern: CfaPattern::Rggb,
+            packing,
+            monochrome: true,
+        }
+    }
+
+    /// The layout of a V4L2 Bayer or monochrome raw pixel format of the given size, `None` for
+    /// other formats.
     pub fn from_fourcc(code: FourCc, width: u32, height: u32) -> Option<Self> {
-        let (pattern, packing) = bayer_fourcc(code)?;
-        Some(Self::new(width, height, pattern, packing))
+        if let Some((pattern, packing)) = bayer_fourcc(code) {
+            return Some(Self::new(width, height, pattern, packing));
+        }
+        let packing = mono_fourcc(code)?;
+        Some(Self::mono(width, height, packing))
     }
 
     /// The smallest row stride.
     pub fn min_stride(&self) -> usize {
         self.packing.row_bytes(self.width as usize)
     }
+}
+
+/// Packing of V4L2 monochrome raw formats (`GREY`, `R8`, `Y10`..`Y16`, `R16`, `Y10P`, `Y12P`).
+pub fn mono_fourcc(code: FourCc) -> Option<RawPacking> {
+    use RawPacking::*;
+    let le = |bits| U16Le { bits };
+    Some(match &code.to_u32().to_le_bytes() {
+        b"GREY" | b"R8  " => U8,
+        b"Y10 " => le(10),
+        b"Y12 " => le(12),
+        b"Y14 " => le(14),
+        b"Y16 " | b"R16 " => le(16),
+        b"Y10P" => Csi2Raw10,
+        b"Y12P" => Csi2Raw12,
+        _ => return None,
+    })
 }
 
 /// Pattern and packing of the V4L2 Bayer formats.
@@ -187,3 +223,134 @@ pub const BAYER_FOURCCS: [[u8; 4]; 33] = [
     *b"GR14", *b"RG14", *b"BG16", *b"BYR2", *b"GB16", *b"GR16", *b"RG16", *b"pBAA", *b"pGAA",
     *b"pgAA", *b"pRAA", *b"pBCC", *b"pGCC", *b"pgCC", *b"pRCC",
 ];
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+    use crate::{ColorMatrix, IspParams, OutputBuffers, Scale, SoftIsp, StatsConfig, WhiteBalance};
+
+    #[test]
+    fn monochrome_fourccs_parse_and_soft_isp_bypasses_demosaic_and_chroma() {
+        let f_y10p = RawFormat::from_fourcc(FourCc::Y10P, 1280, 800).expect("Y10P");
+        assert!(f_y10p.monochrome);
+        assert_eq!(f_y10p.packing, RawPacking::Csi2Raw10);
+        assert!(bayer_fourcc(FourCc::Y10P).is_none());
+
+        let f_grey = RawFormat::from_fourcc(FourCc::GREY, 16, 16).expect("GREY");
+        assert!(f_grey.monochrome);
+        assert_eq!(f_grey.packing, RawPacking::U8);
+
+        // Single bright pixel impulse in an 8-bit monochrome frame must NOT be blurred by Bayer demosaic.
+        let mut raw = vec![20u8; 16 * 16];
+        raw[5 * 16 + 7] = 240;
+
+        let params = IspParams {
+            tone: None,
+            white_balance: Some(WhiteBalance {
+                r: 2.0,
+                g: 1.0,
+                b: 0.5,
+            }),
+            ccm: Some(ColorMatrix {
+                m: [[1.5, -0.3, -0.2], [-0.2, 1.4, -0.2], [-0.1, -0.3, 1.4]],
+            }),
+            stats: Some(StatsConfig {
+                zones_x: 2,
+                zones_y: 2,
+                histogram_bins: 16,
+                row_step: 1,
+                ..StatsConfig::default()
+            }),
+            ..IspParams::default()
+        };
+        let mut isp = SoftIsp::new(f_grey, params).expect("mono SoftIsp");
+
+        let mut luma = vec![0u8; 16 * 16];
+        let stats = isp
+            .process(
+                &raw,
+                16,
+                Scale::Full,
+                OutputBuffers::Luma {
+                    data: &mut luma,
+                    stride: 16,
+                },
+            )
+            .expect("mono luma")
+            .expect("mono stats");
+        assert_eq!(luma[5 * 16 + 7], 240, "impulse kept sharp");
+        assert_eq!(luma[5 * 16 + 6], 20, "left neighbour unblurred");
+        assert_eq!(luma[5 * 16 + 8], 20, "right neighbour unblurred");
+        assert_eq!(luma[4 * 16 + 7], 20, "top neighbour unblurred");
+        assert_eq!(luma[6 * 16 + 7], 20, "bottom neighbour unblurred");
+        assert!(stats.zones.iter().all(|z| z.count > 0));
+        assert!(
+            stats
+                .zones
+                .iter()
+                .all(|z| z.r_sum == z.g_sum && z.b_sum == z.g_sum),
+            "mono stats stay neutral"
+        );
+
+        let mut rgb = vec![0u8; 16 * 16 * 3];
+        isp.process(
+            &raw,
+            16,
+            Scale::Full,
+            OutputBuffers::Rgb24 {
+                data: &mut rgb,
+                stride: 16 * 3,
+            },
+        )
+        .expect("mono rgb24");
+        assert!(
+            rgb.as_chunks::<3>()
+                .0
+                .iter()
+                .all(|p| p[0] == p[1] && p[1] == p[2])
+        );
+        assert_eq!(&rgb[(5 * 16 + 7) * 3..][..3], &[240, 240, 240]);
+
+        let mut y = vec![0u8; 16 * 16];
+        let mut uv = vec![0u8; 16 * 8];
+        isp.process(
+            &raw,
+            16,
+            Scale::Full,
+            OutputBuffers::Nv12 {
+                y: &mut y,
+                y_stride: 16,
+                uv: &mut uv,
+                uv_stride: 16,
+            },
+        )
+        .expect("mono nv12");
+        assert_eq!(y[5 * 16 + 7], 240);
+        assert!(uv.iter().all(|&c| c == 128), "NV12 chroma is neutral 128");
+    }
+
+    #[test]
+    fn ov4688_4mp_bggr10_builds_and_processes_in_soft_isp() {
+        let fmt = RawFormat::from_fourcc(FourCc::BGGR10P, 2688, 1520).expect("BGGR10P 4MP");
+        assert!(!fmt.monochrome);
+        assert_eq!(fmt.pattern, CfaPattern::Bggr);
+        assert_eq!(fmt.packing, RawPacking::Csi2Raw10);
+        assert_eq!(fmt.min_stride(), 2688 * 5 / 4);
+        let mut isp = SoftIsp::new(fmt, IspParams::default()).expect("4MP SoftIsp");
+        let raw = vec![0x80u8; fmt.min_stride() * 1520];
+        let mut luma = vec![0u8; 1344 * 760];
+        isp.process(
+            &raw,
+            fmt.min_stride(),
+            Scale::Half,
+            OutputBuffers::Luma {
+                data: &mut luma,
+                stride: 1344,
+            },
+        )
+        .expect("4MP half-scale luma");
+        assert!(luma.iter().all(|&v| v > 0));
+    }
+}

@@ -1,0 +1,57 @@
+# OV9282 baseline monochrome tuning — UNTESTED ON SILICON.
+#
+# Sensor facts (Lemnos drivers/ov9282, bcff5537): global shutter monochrome (BayerOrder::Mono),
+# 6 modes across 1280x800, 1280x720 and 640x400 in RAW10 (Y10P) and RAW8 (GREY).
+#
+# Baseline values only — not calibrated on hardware:
+# - monochrome = true: bypasses AWB estimation, locks neutral unity colour gains [1, 1, 1] and
+#   identity CCM, suppresses colour-only denoise (CDN), green equalisation (GEQ), demosaic,
+#   false-colour suppression and chroma lens shading.
+# - Black level 0.0625 (64 / 1024 on 10-bit scale, 4096 / 65536): OmniVision 10-bit BLC default;
+#   replace with measured dark-frame black levels by gain once silicon is in hand.
+# - Exposure profiles sized for high-rate global-shutter capture (60–120+ fps).
+# - Temporal denoise stays off until a dark-frame noise profile is measured on silicon.
+
+description = "ov9282 baseline monochrome (untested on silicon)"
+monochrome = true
+
+[black_level]
+r = 0.0625
+g = 0.0625
+b = 0.0625
+
+[agc]
+default_metering_mode = "centre-weighted"
+default_exposure_mode = "normal"
+default_constraint_mode = "normal"
+y_target = [0.0, 0.16, 1000.0, 0.165, 10000.0, 0.17]
+speed = 0.2
+full_step = 0.08
+startup_frames = 10
+convergence_frames = 6
+fast_reduce_threshold = 0.4
+base_ev = 1.0
+default_exposure_us = 2000.0
+default_analogue_gain = 1.0
+stable_region = 0.02
+desaturate = true
+max_digital_gain = 4.0
+
+[agc.exposure_modes.normal]
+exposure_us = [100.0, 4000.0, 8000.0, 16000.0, 33333.0]
+gain = [1.0, 1.5, 2.0, 4.0, 10.0]
+
+[agc.exposure_modes.short]
+exposure_us = [100.0, 2000.0, 4000.0, 8000.0, 16000.0]
+gain = [1.0, 1.5, 2.0, 4.0, 10.0]
+
+[agc.exposure_modes.long]
+exposure_us = [100.0, 10000.0, 30000.0, 60000.0, 100000.0]
+gain = [1.0, 1.5, 2.0, 4.0, 10.0]
+
+[denoise]
+dpc = 1
+
+[denoise.sdn]
+
+[denoise.sharpen]

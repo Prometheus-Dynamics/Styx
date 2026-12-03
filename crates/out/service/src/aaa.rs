@@ -425,7 +425,7 @@ fn flicker_name(f: Flicker) -> &'static str {
 
 /// The camera configuration the loop runs against: the sensor's limits at the rate in force (the
 /// rate is fixed: AE never lengthens a frame), its delays, and the frames it leaves unmetered.
-fn camera_config(timing: &SensorTiming, fps_milli: u32) -> Option<CameraConfig> {
+fn camera_config(timing: &SensorTiming, fps_milli: u32, monochrome: bool) -> Option<CameraConfig> {
     if fps_milli == 0 {
         return None;
     }
@@ -452,6 +452,7 @@ fn camera_config(timing: &SensorTiming, fps_milli: u32) -> Option<CameraConfig> 
             issue_latency: ISSUE_LATENCY,
         },
         unsettled_frames: UNSETTLED,
+        monochrome,
         ..CameraConfig::default()
     };
     config.validate().ok().map(|()| config)
@@ -460,6 +461,7 @@ fn camera_config(timing: &SensorTiming, fps_milli: u32) -> Option<CameraConfig> 
 /// The loop on the ISP thread: the controller, the frame's statistics and what it was built for.
 pub(crate) struct Aaa {
     tuning: Tuning,
+    monochrome: bool,
     controller: Option<Controller>,
     /// What the controller was built for: the sensor's timing and the rate.
     built_for: Option<(SensorTiming, u32)>,
@@ -488,6 +490,7 @@ impl Aaa {
     /// from (converted to the new mode by the controller's warm start).
     pub(crate) fn new(
         tuning: Tuning,
+        monochrome: bool,
         described: String,
         every: u32,
         rows: u32,
@@ -495,6 +498,7 @@ impl Aaa {
     ) -> Self {
         Self {
             tuning,
+            monochrome,
             controller: None,
             built_for: None,
             stats: Statistics::new(
@@ -585,7 +589,7 @@ impl Aaa {
                 .as_ref()
                 .and_then(Controller::warm_state)
                 .or_else(|| self.seed.take());
-            let Some(config) = camera_config(&timing, fps) else {
+            let Some(config) = camera_config(&timing, fps, self.monochrome) else {
                 self.note("the sensor's ranges give no exposure for the rate");
                 return false;
             };
@@ -719,7 +723,7 @@ mod tests {
     /// after it too, and none before it.
     #[test]
     fn the_statistics_are_due_on_one_frame_in_every_and_a_missed_one_leaves_the_next_due() {
-        let mut aaa = Aaa::new(Tuning::default(), "defaults".into(), 4, 4, None);
+        let mut aaa = Aaa::new(Tuning::default(), false, "defaults".into(), 4, 4, None);
         assert_eq!((aaa.status().stats_every, aaa.status().stats_rows), (4, 4));
         // The first frame made takes them; then one in 4.
         let mut taken = Vec::new();
@@ -738,7 +742,7 @@ mod tests {
         aaa.made(true);
         assert!(!aaa.due());
         // Every frame.
-        let mut every = Aaa::new(Tuning::default(), "defaults".into(), 1, 2, None);
+        let mut every = Aaa::new(Tuning::default(), false, "defaults".into(), 1, 2, None);
         for _ in 0..3 {
             assert!(every.due());
             every.made(true);
@@ -904,20 +908,26 @@ mod tests {
 
     #[test]
     fn the_loop_runs_within_the_rate_in_force_and_the_sensors_delays() {
-        let c = camera_config(&timing(), 120_000).expect("a config");
+        let c = camera_config(&timing(), 120_000, false).expect("a config");
         assert_eq!(c.exposure_limits.1, Duration::from_micros(8_000));
         assert_eq!(c.frame_duration_limits.0, c.frame_duration_limits.1);
         assert_eq!(c.frame_duration_limits.0, Duration::from_nanos(8_333_333));
         assert_eq!((c.delays.exposure, c.delays.analogue_gain), (2, 2));
         assert_eq!(c.analogue_gain_limits, (1.0, 15.5));
-        assert!(camera_config(&timing(), 0).is_none());
+        assert!(!c.monochrome);
+        assert!(
+            camera_config(&timing(), 120_000, true)
+                .expect("mono")
+                .monochrome
+        );
+        assert!(camera_config(&timing(), 0, false).is_none());
     }
 
     #[test]
     fn a_dark_frame_raises_exposure_and_the_request_names_a_frame_after_the_delays() {
         let link = Link::default();
         link.set_timing(Some(timing()));
-        let mut aaa = Aaa::new(Tuning::default(), "defaults".into(), 1, 2, None);
+        let mut aaa = Aaa::new(Tuning::default(), false, "defaults".into(), 1, 2, None);
         let mut settings = IspSettings::neutral(0.0);
         // A dark, grey frame: every zone at 2% of full scale.
         let mut acc = styx_aaa::StatsAccumulator::new(4, 4, 64, 0.99);
@@ -962,7 +972,7 @@ mod tests {
         let link = Link::default();
         link.set_timing(Some(timing()));
         link.set("ae", "off").expect("ae off");
-        let mut aaa = Aaa::new(Tuning::default(), "defaults".into(), 1, 2, None);
+        let mut aaa = Aaa::new(Tuning::default(), false, "defaults".into(), 1, 2, None);
         let mut acc = styx_aaa::StatsAccumulator::new(4, 4, 64, 0.99);
         for zy in 0..4 {
             for zx in 0..4 {

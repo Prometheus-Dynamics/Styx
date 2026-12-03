@@ -344,6 +344,13 @@ fn calibration_into(t: &AlscTuning, c: &CameraConfig, ct: f64, scratch: &mut Scr
     let Scratch {
         cal, table, axes, ..
     } = scratch;
+    if c.monochrome {
+        for dst in cal.iter_mut() {
+            dst.clear();
+            dst.resize(n, 1.0);
+        }
+        return;
+    }
     for (k, cals) in [&t.calibrations_cr, &t.calibrations_cb]
         .into_iter()
         .enumerate()
@@ -504,7 +511,8 @@ impl Alsc {
             lambda_bound: t.lambda_bound,
         };
         let scratch = &mut self.scratch;
-        if t.iterations() > 0
+        if !self.config.monochrome
+            && t.iterations() > 0
             && adaptive::zones_of_into(&stats.colour, t.grid, applied, &mut scratch.zones)
         {
             let [lr, lb] = &mut self.lambda;

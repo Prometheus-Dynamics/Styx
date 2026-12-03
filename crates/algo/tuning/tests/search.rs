@@ -249,6 +249,52 @@ fn the_module_tuning_in_the_install_is_its_converted_toml() {
 }
 
 #[test]
+fn the_bundled_ov9282_mono_and_ov4688_bggr10_baseline_tunings_load_and_build() {
+    for name in ["ov9282.toml", "ov9282.json"] {
+        let found = TuningSearch::new([], Some(bundled_install())).find(Some(name));
+        assert!(
+            matches!(
+                found.source,
+                Source::File { ref path, origin: Origin::Bundled } if path.ends_with("ov9282.toml")
+            ),
+            "{name}: {}",
+            found.describe()
+        );
+        assert!(found.skipped.is_empty(), "{}", found.describe());
+        assert!(found.tuning.monochrome);
+        assert!(found.tuning.awb.is_none());
+        let denoise = found.tuning.denoise.as_ref().expect("denoise");
+        assert!(denoise.sdn.is_some() && denoise.sharpen.is_some());
+        assert!(denoise.cdn.is_none() && denoise.geq.is_none());
+        let mut pipeline = styx_aaa::Pipeline::from_tuning(&found.tuning).expect("builds");
+        let init = pipeline
+            .prepare(&styx_aaa::CameraConfig::default())
+            .expect("prepares");
+        assert_eq!(init.colour_gains, [1.0, 1.0, 1.0]);
+    }
+
+    for name in ["ov4688.toml", "ov4688.json"] {
+        let found = TuningSearch::new([], Some(bundled_install())).find(Some(name));
+        assert!(
+            matches!(
+                found.source,
+                Source::File { ref path, origin: Origin::Bundled } if path.ends_with("ov4688.toml")
+            ),
+            "{name}: {}",
+            found.describe()
+        );
+        assert!(found.skipped.is_empty(), "{}", found.describe());
+        assert!(!found.tuning.monochrome);
+        assert!(!found.tuning.awb.as_ref().expect("awb").bayes);
+        assert!(found.tuning.ccm.is_some());
+        let mut pipeline = styx_aaa::Pipeline::from_tuning(&found.tuning).expect("builds");
+        pipeline
+            .prepare(&styx_aaa::CameraConfig::default())
+            .expect("prepares");
+    }
+}
+
+#[test]
 fn a_fixture_tuning_of_a_sensor_is_found_by_name() {
     let found = TuningSearch::new([data()], None).find(Some("fixturecam.toml"));
     assert_eq!(

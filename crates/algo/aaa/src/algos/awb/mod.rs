@@ -72,6 +72,7 @@ pub struct Awb {
     tuning: AwbTuning,
     curve: Option<CtCurve>,
     bayes: bool,
+    monochrome: bool,
     frame_count: u32,
     frames_seen: u32,
     unsettled_frames: u32,
@@ -114,6 +115,7 @@ impl Awb {
             tuning,
             curve,
             bayes,
+            monochrome: false,
             frame_count: 0,
             frames_seen: 0,
             unsettled_frames: 0,
@@ -139,7 +141,7 @@ impl Awb {
         self.frame_phase = 0;
         self.anchor = None;
         self.outside.set(None);
-        self.estimate = match (&self.curve, self.bayes) {
+        self.estimate = match (&self.curve, self.bayes && !self.monochrome) {
             (Some(c), true) => self.gains_for_ct(c, 4000.0),
             _ => (DEFAULT_CT, 1.0, 1.0),
         };
@@ -349,12 +351,13 @@ impl Algorithm for Awb {
 
     fn prepare(&mut self, config: &CameraConfig) -> Result<()> {
         self.unsettled_frames = config.unsettled_frames;
+        self.monochrome = config.monochrome;
         self.reset();
         Ok(())
     }
 
     fn warm_start(&mut self, warm: &WarmStart) {
-        if !warm.is_valid() {
+        if self.monochrome || !warm.is_valid() {
             return;
         }
         let g = warm.colour_gains;
@@ -370,6 +373,18 @@ impl Algorithm for Awb {
     }
 
     fn process(&mut self, stats: &Statistics, meta: &FrameMetadata, params: &mut Params) {
+        if self.monochrome {
+            // Monochrome sensors have no CFA: bypass AWB estimation and lock unity gains.
+            params.colour_gains = [1.0, 1.0, 1.0];
+            params.colour_temperature = DEFAULT_CT;
+            params.awb.auto = false;
+            params.awb.mode.clear();
+            params.awb.mode.push_str("mono");
+            params.awb.estimate = (DEFAULT_CT, 1.0, 1.0);
+            params.awb.converged = true;
+            params.awb.outside = None;
+            return;
+        }
         let auto;
         if let Some(m) = self.manual(meta) {
             // Manual values apply at once.
