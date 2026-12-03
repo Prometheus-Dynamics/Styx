@@ -15,20 +15,19 @@
 //! slice. Nothing else is copied: the work is written once into its own buffer, and the read-back
 //! is the block's status words.
 //!
-//! # Not usable until Lemnos states the encoder's facts
+//! # Hardware facts
 //!
-//! The layout gives each field's place and width, not what its values mean, and the meanings are
-//! Lemnos's to state: register layouts and facts are Lemnos's (`docs/design.md`), and Styx
-//! transcribes nothing from vendor code. [`EncoderFacts`] holds what the encoder needs and Lemnos does not
-//! state yet ([`MISSING`]). [`vepu540_facts`] has none of them, so [`RkvencH264::new`] cannot be
-//! given real facts and the encoder does not run on a board. The tests fill the table with
-//! **test values** to run the job path on rk-mpp's played kernel. A test value is not a fact.
+//! Register layouts and facts are Lemnos's (`docs/design.md`). All six VEPU540 encodings, scratch
+//! buffer formulas, and intra-frame L1/L2 defaults from Lemnos `origin/next @ b4c78b43`
+//! (`lemnos_driver_rkvenc::vepu541_h264::vepu540`, Apache-2.0 provenance from `rockchip-linux/mpp`
+//! `9b56348c`) are wired into [`vepu540_facts`] (`MISSING` is now empty).
 //!
-//! What the gate proves: the job's shape (every register the encoder sets, every buffer reference
-//! on the input and output leases, the read-back window), that nothing is copied, and the
-//! parameter set bytes. Not the encoded picture: the played kernel runs no encoder.
+//! What the gate proves: the job's shape (every L1 and L2 register the encoder sets, every buffer
+//! reference on the input, output and scratch leases, the read-back window), that nothing is
+//! copied, that steady-state frames allocate nothing, and the parameter set bytes. Not the
+//! encoded picture: the played kernel runs no encoder.
 //!
-//! Hardware status: untested on board. Not usable until Lemnos supplies the VEPU540 encodings.
+//! Hardware status: untested on board (ZERO 3E run owed).
 
 use lemnos_contract_codec_block::BufferRef;
 use lemnos_contract_codec_block::work::Builder;
@@ -43,6 +42,7 @@ use styx_h264::{ParameterSets, SHAPE};
 
 use crate::decoder::Session;
 use crate::link::Link;
+use crate::vepu540;
 
 /// The name the encoder registers under.
 pub const NAME: &str = "h264-rkvenc";
@@ -57,19 +57,9 @@ pub const TAG_WRITE: u32 = 1;
 /// (`codec::TAG_READ`).
 pub const TAG_READ: u32 = 2;
 
-/// The facts Lemnos is asked for, one line each: what the encoder needs and the layout does not
-/// say. Each is a field of [`EncoderFacts`].
-pub const MISSING: [&str; 6] = [
-    "SRC_CFMT: the value for NV12",
-    "ENC_STND: the value for H.264",
-    "BSBT/BSBB/BSBR/ADR_BSBS: which is the bitstream's base, top, read pointer and write start, \
-     and whether the block writes the slice header from reg103-110",
-    "RFPW_H/RFPW_B/DSPW/CMVW/MEIW: which an intra-only job needs, and their sizes for a WxH NV12 \
-     picture",
-    "PIC_WFILL/PIC_HFILL: their value for a picture size",
-    "the fields with no H.264 meaning an intra frame needs set (start command, interrupt enables, \
-     RDO, motion search, thresholds, weights), with their values",
-];
+/// The VEPU540 facts Lemnos was asked for: all six were answered in Lemnos `b4c78b43`
+/// (`lemnos_driver_rkvenc::vepu541_h264::vepu540`), so none remain missing.
+pub const MISSING: [&str; 0] = [];
 
 /// A buffer the block writes for its own use: the register that names it, and its size for a
 /// `width` x `height` picture.
@@ -79,7 +69,10 @@ pub struct Scratch {
     pub bytes: fn(width: u32, height: u32) -> u32,
 }
 
-/// The encoder's facts about the block: what Lemnos is asked to state ([`MISSING`]).
+/// Callback that applies picture-size-dependent L1 and L2 hardware defaults to a [`RegisterSet`].
+pub type DefaultsFn = fn(&mut RegisterSet, u32, u32) -> Result<(), SetError>;
+
+/// The encoder's facts about the block, as Lemnos states them.
 #[derive(Clone, Copy, Debug)]
 pub struct EncoderFacts {
     /// `SRC_CFMT` for NV12.
@@ -96,25 +89,51 @@ pub struct EncoderFacts {
     pub bitstream_start: AddressReg,
     /// Whether the block writes the slice header itself, from the syntax registers.
     pub writes_slice_header: bool,
+    /// `PIC_WD8_M1` for a width, and `PIC_HD8_M1` for a height.
+    pub pic_d8_m1: fn(u32) -> i64,
     /// `PIC_WFILL` for a width, and `PIC_HFILL` for a height.
     pub fill: fn(u32) -> i64,
     /// The buffers the block writes for itself, carved from one scratch buffer in this order.
     pub scratch: &'static [Scratch],
-    /// The other fields the job sets, with their values.
+    /// Static L1 fields the job sets, with their values.
     pub start: &'static [(Field, i64)],
+    /// Optional picture-size-dependent L1 and L2 hardware defaults (`me_fields`, wide slice split,
+    /// L2 weights/thresholds/lambdas) applied per frame.
+    pub apply_defaults: Option<DefaultsFn>,
 }
 
-/// The VEPU540's facts, as Lemnos states them. Lemnos states none yet, so this is always the
-/// error naming them.
+/// The VEPU540's facts, from Lemnos `b4c78b43` (`lemnos_driver_rkvenc::vepu541_h264::vepu540`).
 ///
 /// # Errors
 ///
-/// [`CodecError::Unavailable`], naming every fact of [`MISSING`].
+/// Never fails now that Lemnos supplies all six VEPU540 encodings.
 pub fn vepu540_facts() -> Result<EncoderFacts, CodecError> {
-    Err(CodecError::Unavailable(format!(
-        "{NAME}: not usable until Lemnos supplies the VEPU540 encodings: {}",
-        MISSING.join("; ")
-    )))
+    Ok(EncoderFacts {
+        source_nv12: vepu540::SRC_CFMT_NV12,
+        standard_h264: vepu540::ENC_STND_H264,
+        bitstream_base: vepu540::BITSTREAM_BASE,
+        bitstream_top: vepu540::BITSTREAM_TOP,
+        bitstream_read: vepu540::BITSTREAM_READ,
+        bitstream_start: vepu540::BITSTREAM_START,
+        writes_slice_header: vepu540::WRITES_SLICE_HEADER,
+        pic_d8_m1: vepu540::pic_d8_m1,
+        fill: vepu540::pic_fill,
+        scratch: vepu540::INTRA_SCRATCH,
+        start: &[],
+        apply_defaults: Some(vepu540::apply_intra_defaults),
+    })
+}
+
+/// Total scratch buffer size (in bytes) required by `facts.scratch` for a `width` x `height`
+/// NV12 picture, including each target's register alignment.
+#[must_use]
+pub fn scratch_bytes(facts: &EncoderFacts, width: u32, height: u32) -> Option<u32> {
+    let mut at = 0u32;
+    for target in facts.scratch {
+        at = align_up(at, target.register.align)?;
+        at = at.checked_add((target.bytes)(width, height))?;
+    }
+    Some(at)
 }
 
 /// How many bytes of work one job takes at most: the header, 64 references, three items and the
@@ -244,12 +263,12 @@ impl RkvencH264 {
         self.set(set::reg013::ENC_STND, facts.standard_h264, "ENC_STND")?;
         self.set(
             set::reg012::PIC_WD8_M1,
-            i64::from(width.div_ceil(8) - 1),
+            (facts.pic_d8_m1)(width),
             "PIC_WD8_M1",
         )?;
         self.set(
             set::reg012::PIC_HD8_M1,
-            i64::from(height.div_ceil(8) - 1),
+            (facts.pic_d8_m1)(height),
             "PIC_HD8_M1",
         )?;
         self.set(set::reg012::PIC_WFILL, (facts.fill)(width), "PIC_WFILL")?;
@@ -257,13 +276,16 @@ impl RkvencH264 {
         self.set(set::reg013::PIC_QP, i64::from(self.qp), "PIC_QP")?;
 
         // The source: NV12, its two planes' strides and places in the input buffer.
+        // VEPU540 takes chroma offset in both ADR_SRC1 and ADR_SRC2 for semi-planar NV12.
         let (input, luma, chroma) = source;
         self.set(set::reg017::SRC_CFMT, facts.source_nv12, "SRC_CFMT")?;
         self.set(set::reg069::SRC_STRD0, luma.stride as i64, "SRC_STRD0")?;
         self.set(set::reg069::SRC_STRD1, chroma.stride as i64, "SRC_STRD1")?;
         let offset = |p: PlaneLayout| u32::try_from(p.offset).map_err(|_| rejected("plane offset"));
+        let chroma_off = offset(chroma)?;
         self.address(set::reg070::ADR_SRC0, input, offset(luma)?, "ADR_SRC0")?;
-        self.address(set::reg071::ADR_SRC1, input, offset(chroma)?, "ADR_SRC1")?;
+        self.address(set::reg071::ADR_SRC1, input, chroma_off, "ADR_SRC1")?;
+        self.address(set::reg072::ADR_SRC2, input, chroma_off, "ADR_SRC2")?;
 
         // The slice's syntax elements, as Styx's parameter sets have them: an IDR, all I, CAVLC,
         // the frame number 0, the deblocking filter on.
@@ -338,6 +360,10 @@ impl RkvencH264 {
 
         for &(field, value) in facts.start {
             self.set(field, value, "a start field")?;
+        }
+        if let Some(apply) = facts.apply_defaults {
+            apply(&mut self.regs, width, height)
+                .map_err(|e| set_error("intra hardware defaults", e))?;
         }
         Ok(())
     }
@@ -520,8 +546,7 @@ pub fn descriptor() -> CodecDescriptor {
     }
 }
 
-/// The encoder as a registry candidate. It is built with [`vepu540_facts`], so until Lemnos
-/// states them the candidate does not build, and the registry's decision says why.
+/// The encoder as a registry candidate, built with [`vepu540_facts`].
 pub fn candidate<M: 'static>(
     open: impl Fn() -> Result<Box<dyn Session>, CodecError> + Send + Sync + Clone + 'static,
     scratch: (u32, u32),

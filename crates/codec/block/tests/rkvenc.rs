@@ -6,12 +6,12 @@
 //! the stream's. Each frame is one job, through `codec.block/1`'s job server and rk-mpp's
 //! `MppBlock`, which checks the work the way it does on a board.
 //!
-//! **The facts are test values** ([`test_facts`]): Lemnos has not stated the VEPU540's encodings
-//! (`styx_block::rkvenc::MISSING`), and a test value is not a fact. The played kernel runs no
-//! encoder, so the bitstream's length is put in the read-back by [`StandIn`], which stands in for
-//! the hardware and is marked as such. What this proves: the job's shape (every register the
-//! encoder sets and every buffer it names on the leases), that nothing is copied, that a frame
-//! allocates nothing on Styx's side, and the parameter set bytes. Not the encoded picture.
+//! Uses the real VEPU540 hardware facts ([`vepu540_facts`], from Lemnos `b4c78b43`). The played
+//! kernel runs no encoder, so the bitstream's length is put in the read-back by [`StandIn`], which
+//! stands in for the hardware and is marked as such. What this proves: the job's shape (every L1
+//! and L2 register the encoder sets and every buffer it names on the leases), that nothing is
+//! copied, that a frame allocates nothing on Styx's side, and the parameter set bytes. Not the
+//! encoded picture.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -27,16 +27,16 @@ use lemnos_driver_codec_jobs::{POLL_NS, Server};
 use lemnos_driver_rk_mpp::played::Kernel;
 use lemnos_driver_rk_mpp::{Block, Device, Message, MppBlock};
 use lemnos_driver_rkvenc::layout::{Field, Region};
-use lemnos_driver_rkvenc::vepu541_h264::{READ_BACK, ret, set};
+use lemnos_driver_rkvenc::vepu541_h264::{READ_BACK, l2, ret, set};
 use lemnos_hal::mock::MockStream;
 use lemnos_linux_sys::dma_buf::{self, sealed_memfd};
 use styx_block::Session;
 use styx_block::bitstream::{annexb_units, unescape};
 use styx_block::h264::ps::{parse_pps, parse_sps};
 use styx_block::rkvenc::{
-    self, EncoderFacts, MISSING, RkvencH264, Scratch, TAG_READ, TAG_WRITE, vepu540_facts,
+    self, EncoderFacts, MISSING, RkvencH264, TAG_READ, TAG_WRITE, scratch_bytes, vepu540_facts,
 };
-use styx_codec_api::{CodecError, CodecKind, Encoder, FourCc, Registry, Request, Verdict};
+use styx_codec_api::{CodecError, CodecKind, Encoder, FourCc, Registry, Request};
 use styx_format::{MediaFormat, Resolution};
 use styx_frame::{
     BufferMemory, BufferSize, FdMemory, FrameEntry, FramePool, Layouts, PlaneLayout, copy_counters,
@@ -146,7 +146,7 @@ impl Device for PlayedDevice {
 // The job stream: Styx's pool and Lemnos's mock stream over the same memfds.
 
 const BUFFERS: usize = 8;
-const BYTES: usize = 16 * 1024;
+const BYTES: usize = 32 * 1024;
 /// The stream buffers the test session keeps for the work and the result; no lease takes them.
 const WORK: u32 = 6;
 const RESULT: u32 = 7;
@@ -271,50 +271,10 @@ impl Rig {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The test values.
+// Helpers.
 
 const fn picture(width: u32, height: u32) -> u32 {
     width * height * 3 / 2
-}
-
-const fn quarter(width: u32, height: u32) -> u32 {
-    width * height / 4
-}
-
-/// The block's own writes, with sizes made up for a small picture. TEST VALUES.
-const TEST_SCRATCH: [Scratch; 3] = [
-    Scratch {
-        register: set::reg074::RFPW_H_ADDR,
-        bytes: picture,
-    },
-    Scratch {
-        register: set::reg075::RFPW_B_ADDR,
-        bytes: quarter,
-    },
-    Scratch {
-        register: set::reg080::DSPW_ADDR,
-        bytes: quarter,
-    },
-];
-
-/// One field with no H.264 meaning, set to a made-up value. TEST VALUES.
-const TEST_START: [(Field, i64); 1] = [(set::reg013::LOG2_CTU_NUM, 3)];
-
-/// **TEST VALUES, not facts.** Lemnos has stated none of these (`rkvenc::MISSING`); each is made
-/// up so that the job path runs, and none may leave this file.
-fn test_facts() -> EncoderFacts {
-    EncoderFacts {
-        source_nv12: 0,
-        standard_h264: 1,
-        bitstream_base: set::reg084::BSBB_ADDR,
-        bitstream_top: set::reg083::BSBT_ADDR,
-        bitstream_read: set::reg085::BSBR_ADDR,
-        bitstream_start: set::reg086::ADR_BSBS,
-        writes_slice_header: true,
-        fill: |size| i64::from(size.next_multiple_of(8) - size),
-        scratch: &TEST_SCRATCH,
-        start: &TEST_START,
-    }
 }
 
 const WIDTH: u32 = 64;
@@ -330,20 +290,36 @@ fn field(encoder: &RkvencH264, field: Field) -> u32 {
         .expect("a write-side field")
 }
 
+fn l2_field(encoder: &RkvencH264, field: Field) -> u32 {
+    let job = encoder.registers().codec_job().expect("job");
+    let run = job.l2.expect("L2 window populated");
+    field
+        .read(Region::L2, run.registers, 0)
+        .expect("an L2 field")
+}
+
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn the_encoder_refuses_to_build_without_lemnos_facts() {
-    let error = vepu540_facts().expect_err("Lemnos states no VEPU540 facts yet");
-    let CodecError::Unavailable(text) = &error else {
-        panic!("{error:?}");
-    };
-    assert!(text.contains("not usable until Lemnos supplies the VEPU540 encodings"));
-    for fact in MISSING {
-        assert!(text.contains(fact), "{fact}");
-    }
+fn vepu540_facts_build_and_select_in_registry() {
+    assert!(MISSING.is_empty());
+    let facts = vepu540_facts().expect("Lemnos VEPU540 facts are wired");
+    assert_eq!(facts.source_nv12, 6);
+    assert_eq!(facts.standard_h264, 0);
+    assert!(facts.writes_slice_header);
+    assert_eq!((facts.fill)(1080), 8);
+    assert_eq!((facts.fill)(1920), 0);
+    assert_eq!((facts.pic_d8_m1)(1080), 135);
+    assert_eq!((facts.pic_d8_m1)(1920), 239);
 
-    // The registry candidate is built with Lemnos's facts, so it does not build either.
+    // Scratch buffer sizing for 64x32 and 1920x1080 (RFPW_H + RFPW_B + DSPW, aligned).
+    assert_eq!(scratch_bytes(&facts, WIDTH, HEIGHT), Some(24_576));
+    assert_eq!(
+        scratch_bytes(&facts, 1920, 1080),
+        Some(40_960 + 3_179_520 + 131_072)
+    );
+
+    // The registry candidate builds with VEPU540 facts and is selected for NV12 -> H.264.
     let candidate = rkvenc::candidate::<usize>(
         || Err(CodecError::Unavailable("no block in this test".into())),
         (0, 0),
@@ -351,24 +327,18 @@ fn the_encoder_refuses_to_build_without_lemnos_facts() {
     );
     let mut registry = Registry::<usize>::new();
     registry.register(candidate);
-    let error = registry
+    let picked = registry
         .select(Request::new(CodecKind::Encoder, FourCc::NV12, FourCc::H264))
-        .expect_err("built without facts");
-    let [decision] = &error.decisions[..] else {
-        panic!("{error}");
-    };
-    let Verdict::Skipped(why) = &decision.verdict else {
-        panic!("{decision}");
-    };
-    assert!(why.contains("VEPU540"), "{why}");
+        .expect("VEPU540 candidate selects cleanly");
+    assert_eq!(picked.implementation().descriptor().name, rkvenc::NAME);
 
-    // A block that does not write the slice header is refused: this encoder writes none.
+    // A block that does not write the slice header is still refused.
     let mut rig = Rig::new();
-    let facts = EncoderFacts {
+    let no_hdr = EncoderFacts {
         writes_slice_header: false,
-        ..test_facts()
+        ..facts
     };
-    assert!(matches!(rig.encoder(facts), Err(CodecError::Rejected(_))));
+    assert!(matches!(rig.encoder(no_hdr), Err(CodecError::Rejected(_))));
 }
 
 #[test]
@@ -384,7 +354,8 @@ fn the_work_items_are_rk_mpps() {
 #[test]
 fn frames_run_as_jobs_on_the_leases_with_no_copy_and_no_allocation() {
     let mut rig = Rig::new();
-    let mut encoder = rig.encoder(test_facts()).expect("an encoder on test facts");
+    let facts = vepu540_facts().expect("VEPU540 facts");
+    let mut encoder = rig.encoder(facts).expect("an encoder on VEPU540 facts");
 
     // The block's own writes go to a buffer the caller holds for the encoder's life.
     let scratch_layout = Layouts::new(&[PlaneLayout::new(0, BYTES, BYTES)]).unwrap();
@@ -459,34 +430,52 @@ fn frames_run_as_jobs_on_the_leases_with_no_copy_and_no_allocation() {
         let uv = packed_layouts(FourCc::NV12, WIDTH, HEIGHT, None, None).unwrap()[1].offset as u32;
         assert_eq!(named(set::reg070::ADR_SRC0.word), Some((0, 0)));
         assert_eq!(named(set::reg071::ADR_SRC1.word), Some((0, uv)));
+        assert_eq!(named(set::reg072::ADR_SRC2.word), Some((0, uv)));
         assert_eq!(named(set::reg084::BSBB_ADDR.word), Some((1, 0)));
         assert_eq!(named(set::reg085::BSBR_ADDR.word), Some((1, 0)));
         assert_eq!(named(set::reg083::BSBT_ADDR.word), Some((1, room as u32)));
         assert_eq!(named(set::reg086::ADR_BSBS.word), Some((1, header as u32)));
+        // VEPU540 scratch layout for 64x32: RFPW_H=8192 @ 0, RFPW_B=7680 @ 8192, DSPW=8192 @ 16384.
         assert_eq!(
             named(set::reg074::RFPW_H_ADDR.word),
             Some((SCRATCH as u32, 0))
         );
         assert_eq!(
             named(set::reg075::RFPW_B_ADDR.word),
-            Some((SCRATCH as u32, 4096))
+            Some((SCRATCH as u32, 8192))
         );
         assert_eq!(
             named(set::reg080::DSPW_ADDR.word),
-            Some((SCRATCH as u32, 4096 + 1024))
+            Some((SCRATCH as u32, 16_384))
         );
-        assert_eq!(refs.len(), 9);
+        // CMVW and MEIW stay omitted (0) for intra-only H.264.
+        assert_eq!(named(set::reg078::CMVW_ADDR.word), None);
+        assert_eq!(named(set::reg082::MEIW_ADDR.word), None);
+        assert_eq!(refs.len(), 10);
 
-        // The registers Styx sets.
+        // The registers Styx sets: picture, syntax, and VEPU540 L1/L2 intra defaults.
+        assert_eq!(field(&encoder, set::reg013::ENC_STND), 0);
+        assert_eq!(field(&encoder, set::reg017::SRC_CFMT), 6);
         assert_eq!(field(&encoder, set::reg012::PIC_WD8_M1), WIDTH / 8 - 1);
         assert_eq!(field(&encoder, set::reg012::PIC_HD8_M1), HEIGHT / 8 - 1);
+        assert_eq!(field(&encoder, set::reg012::PIC_WFILL), 0);
+        assert_eq!(field(&encoder, set::reg012::PIC_HFILL), 0);
         assert_eq!(field(&encoder, set::reg013::PIC_QP), 30);
+        assert_eq!(field(&encoder, set::reg013::BS_SCP), 1);
+        assert_eq!(field(&encoder, set::reg013::CUR_FRM_REF), 1);
+        assert_eq!(field(&encoder, set::reg001::RKVENC_CMD), 1);
+        assert_eq!(field(&encoder, set::reg015::BSW_BUS_EDIN), 7);
+        assert_eq!(field(&encoder, set::reg016::VEPU540_DSPR_OTSD), 1);
+        assert_eq!(field(&encoder, set::reg023::SLI_CRS_EN), 1);
         assert_eq!(field(&encoder, set::reg069::SRC_STRD0), WIDTH);
         assert_eq!(field(&encoder, set::reg069::SRC_STRD1), WIDTH);
         assert_eq!(field(&encoder, set::reg103::NAL_UNIT_TYPE), 5);
         assert_eq!(field(&encoder, set::reg106::SLI_TYPE), 2);
         assert_eq!(field(&encoder, set::reg105::PIC_INIT_QP), 26);
-        assert_eq!(field(&encoder, set::reg013::LOG2_CTU_NUM), 3);
+        // L2 window populated with VEPU540 lambda/bias/ATR tables.
+        assert_eq!(l2_field(&encoder, l2::qnt_bias_comb::QNT_BIAS_I), 683);
+        assert_eq!(l2_field(&encoder, l2::wgt_qp_grpa::WGT_QP_GRPA[0]), 0x0e);
+        assert_eq!(l2_field(&encoder, l2::atr1_thd1_h264::ATR1_THD2), 49);
         idr.push(field(&encoder, set::reg107::IDR_PIC_ID));
     }
     // Two IDRs in a row differ in idr_pic_id.
@@ -507,9 +496,62 @@ fn frames_run_as_jobs_on_the_leases_with_no_copy_and_no_allocation() {
 }
 
 #[test]
+fn vepu540_non_macroblock_and_wide_frames_set_fill_and_slice_split() {
+    let facts = vepu540_facts().expect("VEPU540 facts");
+    let apply = facts.apply_defaults.expect("apply_defaults");
+
+    // 1920x1080: height is not a multiple of 16 -> pic_d8_m1(1080) == 135, pic_fill(1080) == 8,
+    // no wide slice split.
+    let mut regs = lemnos_driver_rkvenc::vepu541_h264::RegisterSet::new();
+    apply(&mut regs, 1920, 1080).expect("1080p defaults");
+    assert_eq!(
+        set::reg023::SLI_CRS_EN
+            .read(Region::Set, regs.words(), 0)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        set::reg087::SLI_SPLT
+            .read(Region::Set, regs.words(), 0)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        set::reg091::CME_LINEBUF_W
+            .read(Region::Set, regs.words(), 0)
+            .unwrap(),
+        30
+    );
+
+    // 2560x1440 (> 1920 wide): forced per-row slice split enabled and SLI_CRS_EN cleared.
+    regs.clear();
+    apply(&mut regs, 2560, 1440).expect("wide defaults");
+    assert_eq!(
+        set::reg087::SLI_SPLT
+            .read(Region::Set, regs.words(), 0)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        set::reg087::SLI_SPLT_CNUM_M1
+            .read(Region::Set, regs.words(), 0)
+            .unwrap(),
+        159
+    );
+    assert_eq!(
+        set::reg023::SLI_CRS_EN
+            .read(Region::Set, regs.words(), 0)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn inputs_the_block_cannot_take_are_refused_before_a_job() {
     let mut rig = Rig::new();
-    let mut encoder = rig.encoder(test_facts()).expect("an encoder on test facts");
+    let mut encoder = rig
+        .encoder(vepu540_facts().expect("VEPU540 facts"))
+        .expect("an encoder on VEPU540 facts");
     let bitstream =
         MediaFormat::with_defaults(FourCc::H264, Resolution::new(WIDTH, HEIGHT).unwrap());
     let yuyv = MediaFormat::with_defaults(FourCc::YUYV, Resolution::new(WIDTH, HEIGHT).unwrap());

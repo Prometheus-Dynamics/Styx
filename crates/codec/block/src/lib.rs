@@ -14,8 +14,8 @@
 //! - H.264 decodes by slice as well ([`h264`]): its parser, reference tracker and controls are
 //!   here, and its controls are Lemnos's V4L2 H.264 structures.
 //! - H.264 encodes on a Rockchip rkvenc block ([`rkvenc`]): Styx writes the parameter sets and
-//!   sets the slice's syntax values; the block codes the picture. Not usable until Lemnos states
-//!   the VEPU540's encodings ([`rkvenc::MISSING`]); untested on board.
+//!   sets the slice's syntax values; the block codes the picture. VEPU540 encodings are wired from
+//!   Lemnos `b4c78b43` (`vepu541_h264::vepu540`); untested on board (ZERO 3E run owed).
 //! - Each job is stamped by its decoder, a whole number of microseconds and unique ([`work::Stamps`]),
 //!   and a reference picture is named in the controls by its stamp, never as a slot.
 //!
@@ -31,6 +31,7 @@ pub mod hevc;
 pub mod link;
 pub mod live;
 pub mod rkvenc;
+mod vepu540;
 pub mod work;
 
 pub use decoder::{HevcDecoder, Session, candidate, descriptor};
