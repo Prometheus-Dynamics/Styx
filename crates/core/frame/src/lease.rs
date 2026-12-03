@@ -5,6 +5,7 @@ use core::fmt;
 use styx_format::{LayoutError, MediaFormat, plane_geometry};
 
 use crate::copies::COPY_INTO;
+use crate::crop::{CropError, CropRect};
 use crate::entry::FrameEntry;
 use crate::layout::{Layouts, PlaneLayout};
 use crate::memory::{BufferMemory, CpuAccess, MemoryKind};
@@ -218,7 +219,22 @@ impl<M> FrameLease<M> {
     pub fn read(&self) -> Option<CpuRead<'_, M>> {
         self.finish_write();
         // SAFETY: this lease holds the slot, and `&self` excludes a write through it.
-        unsafe { CpuRead::open(&self.slot().core, &self.entry().layouts) }
+        unsafe { CpuRead::open(&self.slot().core, self.entry().layouts) }
+    }
+
+    /// The [`FrameEntry`] for the sub-rectangle `rect` inside this frame's buffer (zero copy, zero
+    /// allocation). A sole owner can pass the result to [`FrameLease::set_entry`] to crop in place.
+    pub fn cropped_entry(&self, rect: CropRect) -> Result<FrameEntry, CropError> {
+        self.entry().cropped(rect)
+    }
+
+    /// Opens a zero-copy CPU read window over the sub-rectangle `rect` of this frame. Returns
+    /// `Ok(None)` when the buffer is not CPU-mapped.
+    pub fn read_cropped(&self, rect: CropRect) -> Result<Option<CpuRead<'_, M>>, CropError> {
+        let cropped = self.entry().cropped(rect)?;
+        self.finish_write();
+        // SAFETY: this lease holds the slot, and `&self` excludes a write through it.
+        Ok(unsafe { CpuRead::open(&self.slot().core, cropped.layouts) })
     }
 
     /// The planes for writing, while this is the only lease and the memory is mapped writable.
@@ -252,62 +268,86 @@ impl<M> FrameLease<M> {
     }
 
     /// Copies this frame's visible rows into `dst` (the only lease on its frame) and gives `dst`
-    /// this frame's id, timestamp and format, keeping `dst`'s plane layout. The one copy site in
-    /// this crate, counted in [`crate::COPY_INTO`]. Returns the bytes copied.
+    /// this frame's id, timestamp and format, keeping `dst`'s plane layout. Counted in
+    /// [`crate::COPY_INTO`]. Returns the bytes copied.
     pub fn copy_into<N>(&self, dst: &mut FrameLease<N>) -> Result<usize, CopyError> {
-        let src = self.read().ok_or(CopyError::NotReadable)?;
         let entry = *self.entry();
-        let dst_layouts = *dst.layouts();
-        if dst_layouts.len() != entry.layouts.len() {
-            return Err(CopyError::PlaneCount);
-        }
-        let resolution = entry.format.resolution;
-        let geometry = match plane_geometry(
-            entry.format.code,
-            resolution.width.get(),
-            resolution.height.get(),
-        ) {
-            Ok(geometry) => Some(geometry),
-            Err(LayoutError::Compressed(_)) => None,
-            Err(error) => return Err(CopyError::Layout(error)),
-        };
-        let mut copied = 0usize;
-        {
-            let mut out = dst.write().ok_or(CopyError::NotWritable)?;
-            for index in 0..entry.layouts.len() {
-                let from = src.plane(index).ok_or(CopyError::TooSmall)?;
-                let mut to = out.plane(index).ok_or(CopyError::TooSmall)?;
-                match geometry.as_ref().and_then(|g| g.get(index)) {
-                    Some(shape) => {
-                        for row in 0..shape.rows {
-                            let a = from
-                                .row_bytes(row, shape.row_bytes)
-                                .ok_or(CopyError::TooSmall)?;
-                            let b = to
-                                .row_bytes_mut(row, shape.row_bytes)
-                                .ok_or(CopyError::TooSmall)?;
-                            b.copy_from_slice(a);
-                        }
-                        copied += shape.row_bytes * shape.rows;
+        let src = self.read().ok_or(CopyError::NotReadable)?;
+        copy_from_read(src, entry, dst)
+    }
+
+    /// Copies the sub-rectangle `rect` of this frame sequentially into `dst` (the only lease on
+    /// its frame) and gives `dst` this frame's id, timestamp and cropped format, keeping `dst`'s
+    /// plane layout. Counted in [`crate::COPY_INTO`]. Returns the bytes copied.
+    pub fn crop_into<N>(
+        &self,
+        rect: CropRect,
+        dst: &mut FrameLease<N>,
+    ) -> Result<usize, CropCopyError> {
+        let cropped = self.entry().cropped(rect).map_err(CropCopyError::Crop)?;
+        self.finish_write();
+        // SAFETY: this lease holds the slot, and `&self` excludes a write through it.
+        let src: CpuRead<'_, M> = unsafe { CpuRead::open(&self.slot().core, cropped.layouts) }
+            .ok_or(CropCopyError::Copy(CopyError::NotReadable))?;
+        copy_from_read(src, cropped, dst).map_err(CropCopyError::Copy)
+    }
+}
+
+fn copy_from_read<M, N>(
+    src: CpuRead<'_, M>,
+    entry: FrameEntry,
+    dst: &mut FrameLease<N>,
+) -> Result<usize, CopyError> {
+    let dst_layouts = *dst.layouts();
+    if dst_layouts.len() != entry.layouts.len() {
+        return Err(CopyError::PlaneCount);
+    }
+    let resolution = entry.format.resolution;
+    let geometry = match plane_geometry(
+        entry.format.code,
+        resolution.width.get(),
+        resolution.height.get(),
+    ) {
+        Ok(geometry) => Some(geometry),
+        Err(LayoutError::Compressed(_)) => None,
+        Err(error) => return Err(CopyError::Layout(error)),
+    };
+    let mut copied = 0usize;
+    {
+        let mut out = dst.write().ok_or(CopyError::NotWritable)?;
+        for index in 0..entry.layouts.len() {
+            let from = src.plane(index).ok_or(CopyError::TooSmall)?;
+            let mut to = out.plane(index).ok_or(CopyError::TooSmall)?;
+            match geometry.as_ref().and_then(|g| g.get(index)) {
+                Some(shape) => {
+                    for row in 0..shape.rows {
+                        let a = from
+                            .row_bytes(row, shape.row_bytes)
+                            .ok_or(CopyError::TooSmall)?;
+                        let b = to
+                            .row_bytes_mut(row, shape.row_bytes)
+                            .ok_or(CopyError::TooSmall)?;
+                        b.copy_from_slice(a);
                     }
-                    None => {
-                        let data = from.data;
-                        to.data
-                            .get_mut(..data.len())
-                            .ok_or(CopyError::TooSmall)?
-                            .copy_from_slice(data);
-                        copied += data.len();
-                    }
+                    copied += shape.row_bytes * shape.rows;
+                }
+                None => {
+                    let data = from.data;
+                    to.data
+                        .get_mut(..data.len())
+                        .ok_or(CopyError::TooSmall)?
+                        .copy_from_slice(data);
+                    copied += data.len();
                 }
             }
         }
-        drop(src);
-        let mut moved = entry;
-        moved.layouts = dst_layouts;
-        dst.set_entry(moved).map_err(|_| CopyError::NotWritable)?;
-        COPY_INTO.record(copied);
-        Ok(copied)
     }
+    drop(src);
+    let mut moved = entry;
+    moved.layouts = dst_layouts;
+    dst.set_entry(moved).map_err(|_| CopyError::NotWritable)?;
+    COPY_INTO.record(copied);
+    Ok(copied)
 }
 
 impl<M> Clone for FrameLease<M> {
@@ -370,6 +410,25 @@ impl fmt::Display for CopyError {
 #[cfg(feature = "std")]
 impl std::error::Error for CopyError {}
 
+/// Why [`FrameLease::crop_into`] failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropCopyError {
+    Crop(CropError),
+    Copy(CopyError),
+}
+
+impl fmt::Display for CropCopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Crop(error) => write!(f, "{error}"),
+            Self::Copy(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::error::Error for CropCopyError {}
+
 impl fmt::Display for SetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -387,7 +446,7 @@ impl std::error::Error for SetError {}
 pub struct CpuRead<'a, M = ()> {
     slot: &'a SlotCore,
     bytes: &'a [u8],
-    layouts: &'a Layouts,
+    layouts: Layouts,
     _meta: core::marker::PhantomData<&'a M>,
 }
 
@@ -398,7 +457,7 @@ impl<'a, M> CpuRead<'a, M> {
     ///
     /// A lease holds the slot for `'a`, and nothing writes the buffer while that lease is shared
     /// or borrowed for `'a` (a write needs `&mut` on the only lease).
-    pub(crate) unsafe fn open(slot: &'a SlotCore, layouts: &'a Layouts) -> Option<Self> {
+    pub(crate) unsafe fn open(slot: &'a SlotCore, layouts: Layouts) -> Option<Self> {
         let ptr = slot.memory().cpu_ptr()?;
         slot.readers.begin(slot.memory());
         // SAFETY: `BufferMemory` promises `len` valid bytes at `ptr` while the pool holds the
@@ -411,6 +470,10 @@ impl<'a, M> CpuRead<'a, M> {
             layouts,
             _meta: core::marker::PhantomData,
         })
+    }
+
+    pub fn layouts(&self) -> &Layouts {
+        &self.layouts
     }
 
     pub fn planes(&self) -> usize {

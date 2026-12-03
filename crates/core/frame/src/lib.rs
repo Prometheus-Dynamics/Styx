@@ -32,6 +32,7 @@ extern crate alloc;
 extern crate std;
 
 mod copies;
+mod crop;
 #[cfg(feature = "std")]
 pub mod dma_case;
 mod entry;
@@ -52,6 +53,7 @@ mod progress;
 mod sync;
 
 pub use copies::{COPY_INTO, CopyCounter, copy_counters};
+pub use crop::{CropError, CropRect};
 pub use entry::FrameEntry;
 #[cfg(not(all(
     feature = "portable-atomic",
@@ -61,7 +63,9 @@ pub use erased::ErasedLease;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 pub use fd::FdMemory;
 pub use layout::{Layouts, PlaneLayout, packed_layouts};
-pub use lease::{CopyError, CpuRead, FrameLease, Plane, PlaneMut, PlanesMut, SetError};
+pub use lease::{
+    CopyError, CpuRead, CropCopyError, FrameLease, Plane, PlaneMut, PlanesMut, SetError,
+};
 #[cfg(target_has_atomic = "ptr")]
 pub use memory::SharedMemory;
 pub use memory::{BufferMemory, CpuAccess, HostMemory, MemoryKind, StaticMemory};

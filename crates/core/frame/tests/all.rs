@@ -3,6 +3,8 @@
 //! scripts/test-layout.py fails the gate when a tests/*.rs file is in no binary.
 
 // The erased share exists only where the pool's `Arc` is `alloc`'s (`src/erased.rs`).
+#[path = "crop.rs"]
+mod crop;
 #[cfg(not(styx_portable_atomic))]
 #[path = "erased.rs"]
 mod erased;

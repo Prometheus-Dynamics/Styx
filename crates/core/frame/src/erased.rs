@@ -15,6 +15,7 @@ use core::mem::ManuallyDrop;
 
 use styx_format::MediaFormat;
 
+use crate::crop::{CropError, CropRect};
 use crate::entry::FrameEntry;
 use crate::layout::Layouts;
 use crate::lease::{CpuRead, FrameLease};
@@ -143,7 +144,22 @@ impl ErasedLease {
     pub fn read(&self) -> Option<CpuRead<'_>> {
         // SAFETY: this share holds the slot, and while it lives no lease is the only one, so
         // nothing writes the buffer.
-        unsafe { CpuRead::open(self.core(), &self.entry().layouts) }
+        unsafe { CpuRead::open(self.core(), self.entry().layouts) }
+    }
+
+    /// The [`FrameEntry`] for the sub-rectangle `rect` inside this frame's buffer (zero copy, zero
+    /// allocation).
+    pub fn cropped_entry(&self, rect: CropRect) -> Result<FrameEntry, CropError> {
+        self.entry().cropped(rect)
+    }
+
+    /// Opens a zero-copy CPU read window over the sub-rectangle `rect` of this frame. Returns
+    /// `Ok(None)` when the buffer is not CPU-mapped.
+    pub fn read_cropped(&self, rect: CropRect) -> Result<Option<CpuRead<'_>>, CropError> {
+        let cropped = self.entry().cropped(rect)?;
+        // SAFETY: this share holds the slot, and while it lives no lease is the only one, so
+        // nothing writes the buffer.
+        Ok(unsafe { CpuRead::open(self.core(), cropped.layouts) })
     }
 
     /// The frame's progress, as [`FrameLease::progress`].
