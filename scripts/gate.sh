@@ -680,12 +680,12 @@ no_match() {
   grep "$@" || s=$?
   [ "$s" = 1 ] || { [ "$s" = 0 ] || echo "gate: grep failed (status $s)" >&2; return 1; }
 }
-# Every simulated camera driver definition outside styx-sim (the grep's errors fail it, as above).
+# Refuse any Styx-side simulated sensor, receiver, or PiSP ISP driver definition (S1: camera
+# simulation lives in Lemnos's `lemnos-camera-sim`).
 sim_drivers_outside_sim() {
   local out s=0
   out=$(grep -rn -E '#\[driver\("sim-(sensor|receiver|isp)"' crates --include=*.rs) || s=$?
   [ "$s" -le 1 ] || { echo "gate: grep failed (status $s)" >&2; return 1; }
-  out=$(awk '!/^crates\/camera\/sim\/src\// && NF' <<< "$out")
   [ -z "$out" ] || { echo "$out"; return 1; }
 }
 gate_selftest() {

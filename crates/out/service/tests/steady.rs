@@ -5,8 +5,6 @@
 //! own thread, once per frame, and records how many allocations that thread made since the frame
 //! before: the stream's next frame, the status update and the outlet call all sit in that window.
 
-use styx_sim::paced as sim;
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -14,10 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_controls::FrameMetadata;
 use styx_frame::FrameLease;
 use styx_native_run::SystemClock;
@@ -140,32 +136,13 @@ impl V4l2Lister for NoOthers {
     }
 }
 
-/// The board: one camera. Its frame clock is named by `camera`, the simulated devices' one setting.
-const BOARD: &str = "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"sim-cameras\"\n\
-     [[devices]]\nid = \"isp0\"\ndriver = \"sim-isp\"\n\
-     [[devices]]\nid = \"csi0\"\ndriver = \"sim-receiver\"\nlink = \"isp0\"\n\
-     config = { camera = \"steady-cam0\" }\n\
-     [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-     [[devices]]\nid = \"cam0-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi0\"\n\
-     config = { camera = \"steady-cam0\" }\n";
-
-fn daemon(socket: &std::path::Path) -> LemnosDaemon {
-    let config = DaemonConfig {
-        socket: socket.to_path_buf(),
-        name: "styx-service-steady".to_string(),
-        board: parse(BOARD).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    LemnosDaemon::start(config).expect("start lemnosd")
+fn daemon() -> Sim {
+    Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated camera")
 }
 
 #[test]
@@ -188,8 +165,8 @@ fn steady_at(fps_milli: u32) {
         .prefix("styx-steady-")
         .tempdir()
         .expect("a scratch folder");
-    let socket = dir.path().join("lemnos.sock");
-    let _lemnos = daemon(&socket);
+    let sim = daemon();
+    let socket = sim.socket().to_path_buf();
 
     let tally = Arc::new(Tally::default());
     let text = format!(

@@ -17,8 +17,11 @@ styx-settings = { path = "../settings" }
 styx-soft = { path = "../soft" }
 
 [dev-dependencies]
-# The simulated camera a still is taken from in the tests (lemnosd in this process).
-styx-sim = { path = "../../camera/sim" }
+styx-lemnos = { path = "../../core/lemnos" }
+lemnos-camera-sim = { workspace = true }
+lemnos-contract-camera-sensor = { workspace = true }
+lemnos-contract-camera-receiver = { workspace = true }
+lemnos-contract-sim-camera = { workspace = true }
 
 [lints]
 workspace = true

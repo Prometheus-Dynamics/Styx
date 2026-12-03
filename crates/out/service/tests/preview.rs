@@ -9,10 +9,8 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use orion::topics::FieldId;
 use orion::{Address, Orion};
 use orion_broker::{Broker, BrokerConfig};
@@ -22,7 +20,6 @@ use styx_preview::PreviewHeader;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
 use styx_service::control::parse_camera_line;
 use styx_service::{Config, Deps, Discard, Listers, Service};
-use styx_sim::paced as sim;
 
 const CAMERA: &str = "lemnos:cam0-sensor";
 const TOPIC: &str = "cam0.preview";
@@ -125,29 +122,15 @@ fn the_processed_stream_reaches_a_viewer_scaled_and_only_while_one_is_subscribed
     let (started, _stop) = comm_core(orion_socket.clone());
     started.recv().expect("the comm core starts");
 
-    let lemnos = dir.path().join("lemnosd.sock");
-    let board = sim::board_from(sim::Board {
-        sensor_link: Some("csi0"),
-        pisp_be: true,
-        receiver_buffers: Some(12),
-        ..sim::Board::default()
-    });
-    let _daemon = LemnosDaemon::start(DaemonConfig {
-        socket: lemnos.clone(),
-        name: "styx-preview-test".to_string(),
-        board: parse(&board).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<styx_sim::pisp_be::SimPisp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    })
-    .expect("start lemnosd");
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .receiver_buffers(12)
+        .synth(SynthSensor::default())
+        .pisp()
+        .start()
+        .expect("start simulated camera");
+    let lemnos = sim.socket().to_path_buf();
     // The paced camera's 320 x 40 frames, NV12 from the soft ISP, previewed 160 wide at 50 a
     // second (the camera runs at 120).
     let text = format!(

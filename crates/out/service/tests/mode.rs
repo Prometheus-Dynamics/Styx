@@ -1,23 +1,13 @@
-//! Run-time mode switches (`modes`, `mode`) on the simulated backend: `lemnosd` in this process on
-//! `lemnos-sim` with styx-sim's paced drivers, whose sensor has two modes (320x40 at 120 fps,
-//! 640x40 at 60 fps).
-//!
-//! Its own process: it sets styx-sim's process-wide receiver start refusals (`FAIL_STARTS`), which
-//! any other simulated receiver in the process would take.
-
-use styx_sim::paced as sim;
+//! Run-time mode switches (`modes`, `mode`) on Lemnos's simulated backend (`lemnos-camera-sim`),
+//! whose synthetic sensor has modes 320x40 at 120 fps and 640x40 at 60 fps.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
+use lemnos_camera_sim::synth::{SynthMode, SynthSensor};
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_native_run::SystemClock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
 use styx_service::{Config, Deps, Discard, Listers, Service, camera_socket};
@@ -26,39 +16,19 @@ use styx_socket::{ReadError, Reader, StreamEnd};
 const CAM: &str = "lemnos:cam0-sensor";
 const WAIT: Duration = Duration::from_secs(30);
 
-/// The tests share the process-wide start refusals: one at a time.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
-fn one_camera() -> String {
-    let n = sim::next_board();
-    format!(
-        "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"sim-mode\"\n\
-         [[devices]]\nid = \"isp0\"\ndriver = \"sim-isp\"\n\
-         [[devices]]\nid = \"csi0\"\ndriver = \"sim-receiver\"\nlink = \"isp0\"\n\
-         config = {{ camera = \"cam0-mode-{n}\" }}\n\
-         [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-         [[devices]]\nid = \"cam0-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi0\"\n\
-         config = {{ camera = \"cam0-mode-{n}\" }}\n"
-    )
-}
-
-fn daemon(socket: &Path) -> LemnosDaemon {
-    let config = DaemonConfig {
-        socket: socket.to_path_buf(),
-        name: "styx-service-mode-test".to_string(),
-        board: parse(&one_camera()).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    LemnosDaemon::start(config).expect("start lemnosd")
+fn daemon() -> Sim {
+    let sensor = SynthSensor::default()
+        .modes(vec![
+            SynthMode::new(320, 40, 120_000),
+            SynthMode::new(640, 40, 60_000),
+        ])
+        .expect("valid synthetic modes");
+    Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(sensor)
+        .start()
+        .expect("start simulated camera")
 }
 
 struct NoLister;
@@ -79,7 +49,7 @@ impl LibcameraLister for NoLister {
 struct Fixture {
     service: Service,
     dir: tempfile::TempDir,
-    _lemnos: LemnosDaemon,
+    sim: Sim,
 }
 
 impl Fixture {
@@ -88,8 +58,8 @@ impl Fixture {
             .prefix("styx-mode-")
             .tempdir()
             .expect("a scratch folder");
-        let lemnos_socket = dir.path().join("lemnos.sock");
-        let lemnos = daemon(&lemnos_socket);
+        let sim = daemon();
+        let lemnos_socket = sim.socket().to_path_buf();
         let text = format!(
             "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\
              [camera.\"{CAM}\"]\nfps_milli = 60000\n",
@@ -99,7 +69,7 @@ impl Fixture {
         let deps = Deps {
             clock: Arc::new(SystemClock::default()),
             listers: Listers {
-                native: Arc::new(styx_service::Daemon::new(lemnos_socket.clone())),
+                native: Arc::new(styx_service::Daemon::new(lemnos_socket)),
                 libcamera: Arc::new(NoLister),
                 v4l2: Arc::new(NoLister),
             },
@@ -107,11 +77,7 @@ impl Fixture {
         };
         let service =
             Service::start(Config::parse(&text).expect("config"), deps).expect("the service");
-        let fixture = Self {
-            service,
-            dir,
-            _lemnos: lemnos,
-        };
+        let fixture = Self { service, dir, sim };
         wait_until("camera 0 streams", || {
             fixture
                 .status()
@@ -212,7 +178,6 @@ fn end_of(reader: &mut Reader) -> ReadError {
 
 #[test]
 fn a_switch_ends_the_socket_as_reconfigured_and_readers_connect_again_to_the_new_mode() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let fixture = Fixture::start();
 
     let modes = fixture.ask(&format!("modes {CAM}"));
@@ -276,7 +241,6 @@ fn a_switch_ends_the_socket_as_reconfigured_and_readers_connect_again_to_the_new
 
 #[test]
 fn a_mode_the_sensor_lacks_is_refused_and_nothing_changes() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let fixture = Fixture::start();
     let mut reader = fixture.reader();
     assert_eq!(next_width(&mut reader), 320);
@@ -303,15 +267,14 @@ fn a_mode_the_sensor_lacks_is_refused_and_nothing_changes() {
 
 #[test]
 fn a_mode_that_does_not_start_goes_back_to_the_mode_before_and_streams_on() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let fixture = Fixture::start();
     let mut reader = fixture.reader();
     assert_eq!(next_width(&mut reader), 320);
 
     // The new mode's receiver start is refused once; the start after it (the old mode) is not.
-    sim::FAIL_STARTS.store(1, Ordering::Release);
+    fixture.sim.refuse_receiver_starts(1);
     let answer = fixture.ask(&format!("mode {CAM} 640x40"));
-    sim::FAIL_STARTS.store(0, Ordering::Release);
+    fixture.sim.refuse_receiver_starts(0);
     assert_eq!(answer.len(), 1, "{answer:?}");
     assert!(
         answer[0].starts_with("err mode 640x40 did not start: "),
@@ -340,7 +303,6 @@ fn a_mode_that_does_not_start_goes_back_to_the_mode_before_and_streams_on() {
 
 #[test]
 fn a_switch_on_a_stopped_camera_is_kept_for_its_next_start() {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let fixture = Fixture::start();
     assert_eq!(fixture.ask(&format!("stop {CAM}")), vec!["ok"]);
     wait_until("stopped", || {

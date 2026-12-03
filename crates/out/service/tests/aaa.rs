@@ -7,9 +7,6 @@
 //! own daemon and service; the cases run in order in one test (the back end's input counter and
 //! this binary's allocation count are process-wide).
 
-use styx_sim::paced as sim;
-use styx_sim::pisp_be;
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::backtrace::Backtrace;
 use std::cell::Cell;
@@ -21,10 +18,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
+use lemnos_camera_sim::synth::{SynthScene, SynthSensor};
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_controls::FrameMetadata;
 use styx_native_run::SystemClock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
@@ -143,7 +138,7 @@ impl LibcameraLister for Nothing {
 
 struct Rig {
     _dir: tempfile::TempDir,
-    _daemon: LemnosDaemon,
+    _sim: Sim,
     service: Option<Service>,
     control: PathBuf,
     socket_dir: PathBuf,
@@ -155,30 +150,15 @@ impl Rig {
             .prefix("styx-aaa-")
             .tempdir()
             .expect("a scratch folder");
-        let lemnos = dir.path().join("lemnosd.sock");
-        let board = sim::board_from(sim::Board {
-            sensor_link: Some("csi0"),
-            pisp_be: true,
-            receiver_buffers: Some(12),
-            camera: Some("aaa-cam"),
-            ..sim::Board::default()
-        });
-        let daemon = LemnosDaemon::start(DaemonConfig {
-            socket: lemnos.clone(),
-            name: "styx-aaa-test".to_string(),
-            board: parse(&board).expect("board"),
-            drivers: vec![
-                entry::<sim::SimSensor>(),
-                entry::<sim::SimReceiver>(),
-                entry::<pisp_be::SimPisp>(),
-            ],
-            backend: Box::new(SimBoard::new()),
-            options: Options {
-                call_deadline: Duration::from_millis(200),
-                ..Options::default()
-            },
-        })
-        .expect("start lemnosd");
+        let sim = Sim::builder()
+            .pace(Pace::Real)
+            .memory(Memory::Memfd)
+            .receiver_buffers(12)
+            .synth(SynthSensor::default().scene(SynthScene::Flat(0.0)))
+            .pisp()
+            .start()
+            .expect("start simulated camera with PiSP");
+        let lemnos = sim.socket().to_path_buf();
         let socket_dir = dir.path().join("styx");
         // A full module tuning (DPC, denoise, ALSC, ...), as a board runs, for a camera that names
         // it; the others find nothing for their name here and run the defaults.
@@ -217,7 +197,7 @@ impl Rig {
         let control = service.control_socket().to_path_buf();
         Self {
             _dir: dir,
-            _daemon: daemon,
+            _sim: sim,
             service: Some(service),
             control,
             socket_dir,
@@ -411,8 +391,6 @@ fn a_mode_switch_starts_the_loop_from_what_it_settled_on_and_ends_the_processed_
 /// (the first 3A board proof did, and the soft ISP then made every other frame). Every frame
 /// asked for is counted against those made.
 fn a_full_tuning_stays_on_the_back_end_and_names_what_it_leaves_out() {
-    pisp_be::refuse_next(0);
-    pisp_be::refuse_outputs(false);
     let rig = Rig::start("isp = \"auto\"\ntuning = \"full.toml\"\n");
     let line = rig.wait_for("the loop on the back end with the full tuning", |l| {
         field(l, "isp_3a") == Some("ae,awb") && field(l, "isp_left_out") != Some("-")
@@ -592,8 +570,6 @@ fn manual_values_win_from_their_frame_and_auto_gives_them_back() {
 /// The back end: the loop's statistics come from the input pass (no more bytes read or written per
 /// frame than without it), and once AE has settled the ISP thread allocates nothing per frame.
 fn pisp_back_end_counts_statistics_in_its_input_pass_and_allocates_nothing() {
-    pisp_be::refuse_next(0);
-    pisp_be::refuse_outputs(false);
     let rig = Rig::start("isp = \"auto\"\n");
     rig.wait_for("the loop on the back end", |l| {
         field(l, "isp") == Some("pisp") && field(l, "isp_3a") == Some("ae,awb")
@@ -673,8 +649,6 @@ fn take(reader: &mut Reader) -> u64 {
 /// loop is kept (`aaa=kept`), AE stays settled with the exposure it settled on, the back end stays
 /// in force, and the processed socket ends as reconfigured for its readers to connect again.
 fn an_output_change_on_the_back_end_keeps_the_loop_where_it_settled() {
-    pisp_be::refuse_next(0);
-    pisp_be::refuse_outputs(false);
     let rig = Rig::start("isp = \"auto\"\n");
     rig.wait_for("the loop on the back end", |l| {
         field(l, "isp") == Some("pisp") && field(l, "isp_3a") == Some("ae,awb")
@@ -723,8 +697,6 @@ fn an_output_change_on_the_back_end_keeps_the_loop_where_it_settled() {
 /// same lemnosd, and it makes the new mode's frames, with no fall to the soft ISP (TODO D10: the
 /// reopen used to lose the jobs' completions, and the camera ran on the soft ISP after a switch).
 fn a_mode_switch_on_the_back_end_opens_it_again_in_the_new_mode() {
-    pisp_be::refuse_next(0);
-    pisp_be::refuse_outputs(false);
     let rig = Rig::start("isp = \"auto\"\n");
     rig.wait_for("the loop on the back end", |l| {
         field(l, "isp") == Some("pisp") && field(l, "isp_3a") == Some("ae,awb")

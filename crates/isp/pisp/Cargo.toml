@@ -25,38 +25,16 @@ lemnos-contract-isp-pisp = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 serde_json = "1"
-# The simulated backend: lemnosd in this process with a simulated camera.isp/1 + isp.pisp/1 (test only).
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
-lemnos-hal = { workspace = true, features = ["std"] }
-# The simulated back end (`styx_sim::pisp_be`), stream memory for the simulated boards, and whether
-# this host has a dma-heap.
-styx-sim = { path = "../../camera/sim", features = ["pisp"] }
+lemnos-camera-sim = { workspace = true }
+styx-sim = { path = "../../camera/sim" }
 
 [lints]
 workspace = true
 
 [[test]]
-# Its own process: it sets and reads the sim ISP's process-wide job record and gate.
-name = "live_order"
-path = "tests/live_order.rs"
-
-[[test]]
-# Its own process: it reads the sim ISP's process-wide record of the jobs it ran.
+# Its own process: reads the process-wide `styx_frame::copy_counters()` across jobs.
 name = "live_sim"
 path = "tests/live_sim.rs"
-
-[[test]]
-# Its own process: the sim ISP's job record and knobs are process-wide.
-name = "live_outputs"
-path = "tests/live_outputs.rs"
-
-[[test]]
-# Its own process: the sim ISP's job record and knobs are process-wide. The back end opened again
-# after a stop (TODO D10).
-name = "live_reopen"
-path = "tests/live_reopen.rs"
 
 [[test]]
 name = "all"

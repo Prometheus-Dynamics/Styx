@@ -1,20 +1,16 @@
-//! Start and stop 100 times on the simulated backend.
+//! Start and stop 100 times on Lemnos's simulated backend.
 //!
-//! `lemnosd` runs in this process with the simulated sensor, receiver and ISP (see `sim/mod.rs`) on
-//! `lemnos-sim`. Each cycle goes through the real socket: it selects the mode, configures the
-//! receiver with the mode's link, starts receiver then sensor, drops the mode's first frames,
-//! streams, and stops sensor then receiver.
+//! `lemnos-camera-sim` runs `lemnosd` in this process with a synthetic sensor and receiver. Each
+//! cycle goes through the real socket: it selects the mode, configures the receiver with the
+//! mode's link, starts receiver then sensor, drops the mode's first frames, streams, and stops
+//! receiver then sensor, checked against `sim.camera/1`'s call log.
 
-use styx_sim::paced as sim;
-
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use lemnos_contract_camera_receiver::BayerOrder;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
+use lemnos_contract_sim_camera::{SimCamera as SimControl, read_log};
 use styx_lemnos::Client;
 use styx_native_run::{Initial, Policy, Request, Session, State, SystemClock};
 
@@ -25,40 +21,39 @@ const CONTROLS: Initial = Initial {
     frame_rate_milli: 60_000,
 };
 
-fn socket_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("styx-nrun-")
-        .tempdir()
-        .expect("a scratch folder")
-}
-
-fn start(name: &str, text: &str) -> (tempfile::TempDir, Service, PathBuf) {
-    let dir = socket_dir();
-    let folder = dir.path().join(name);
-    std::fs::create_dir_all(&folder).unwrap();
-    let socket = folder.join("sock");
-    let config = Config {
-        socket: socket.clone(),
-        name: "styx-native-run-test".to_string(),
-        board: parse(text).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    (dir, Service::start(config).expect("start lemnosd"), socket)
+fn take_lifecycle_log(control: &mut dyn SimControl) -> Vec<(String, String)> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut out = Vec::new();
+    loop {
+        let n = control.take_log(&mut buf).expect("take_log");
+        if n == 0 {
+            break;
+        }
+        for rec in read_log(&buf[..n]) {
+            let rec = rec.expect("log record");
+            if matches!(
+                rec.method,
+                "select_mode" | "configure" | "set_controls" | "start" | "stop"
+            ) {
+                out.push((rec.device.to_string(), rec.method.to_string()));
+            }
+        }
+    }
+    out
 }
 
 #[test]
 fn start_and_stop_100_times_on_the_simulated_backend() {
-    let (_dir, service, socket) = start("cycles", &sim::board(Some("csi0")));
-    let client = Client::connect(&socket, "styx-native-run-test").expect("connect");
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated camera");
+    let client = Client::connect(sim.socket(), "styx-native-run-test").expect("connect");
+    let mut control = client
+        .open::<dyn SimControl>("sim-control")
+        .expect("sim-control");
     let found = styx_native::discover(&client).expect("discover");
     assert!(found.refused.is_empty(), "refused: {:?}", found.refused);
     assert_eq!(found.cameras.len(), 1);
@@ -75,22 +70,26 @@ fn start_and_stop_100_times_on_the_simulated_backend() {
     let clock = SystemClock::default();
     let mut session =
         Session::new(&client, camera, request, Policy::default(), &clock).with_controls(CONTROLS);
-    let order = [
-        "sensor.select_mode",
-        "receiver.configure",
-        "sensor.set_controls",
-        "receiver.start",
-        "sensor.start",
-        "receiver.stop",
-        "sensor.stop",
-    ];
+    let order: Vec<(String, String)> = [
+        ("cam0-sensor", "select_mode"),
+        ("cam0-receiver", "configure"),
+        ("cam0-sensor", "set_controls"),
+        ("cam0-receiver", "start"),
+        ("cam0-sensor", "start"),
+        ("cam0-receiver", "stop"),
+        ("cam0-sensor", "stop"),
+    ]
+    .into_iter()
+    .map(|(d, m)| (d.to_string(), m.to_string()))
+    .collect();
+    let _ = take_lifecycle_log(&mut control);
 
     for cycle in 0..100 {
         session
             .start()
             .unwrap_or_else(|e| panic!("cycle {cycle}: start: {e}"));
         assert_eq!(session.status().state, State::Streaming, "cycle {cycle}");
-        assert_eq!(session.status().mode, Some(0), "cycle {cycle}");
+        assert_eq!(session.status().mode, Some(3), "cycle {cycle}");
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut seen = 0;
@@ -110,7 +109,11 @@ fn start_and_stop_100_times_on_the_simulated_backend() {
 
         session.stop().expect("stop");
         assert_eq!(session.status().state, State::Stopped, "cycle {cycle}");
-        assert_eq!(sim::take_log(), order, "cycle {cycle}: call order");
+        assert_eq!(
+            take_lifecycle_log(&mut control),
+            order,
+            "cycle {cycle}: call order"
+        );
     }
 
     let status = session.status();
@@ -120,6 +123,7 @@ fn start_and_stop_100_times_on_the_simulated_backend() {
         assert_eq!(counter.copies(), 0, "{} copied", counter.site());
     }
     drop(session);
+    drop(control);
     drop(client);
-    service.stop();
+    drop(sim);
 }

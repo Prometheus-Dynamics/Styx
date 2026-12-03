@@ -25,17 +25,7 @@ styx-socket = { path = "../../out/socket" }
 styx-counters = { path = "../../tools/counters" }
 
 [dev-dependencies]
-styx-sim = { path = "../../camera/sim" }
-# The simulated backend, as the camera service's tests run it: lemnosd in this process on
-# lemnos-sim (test code only, see tests/sim), and the service itself for the socket path.
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
-lemnos-hal = { workspace = true, features = ["std"] }
-lemnos-core = { workspace = true, features = ["std"] }
-lemnos-contract-camera-sensor = { workspace = true }
-lemnos-contract-camera-receiver = { workspace = true }
-lemnos-contract-camera-isp = { workspace = true }
+lemnos-camera-sim = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

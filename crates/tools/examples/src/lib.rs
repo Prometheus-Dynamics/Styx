@@ -7,10 +7,8 @@
 //! chooser picks the owner ([`styx_select::select`]), and the owner's capture is started
 //! ([`with_first_camera`]).
 //!
-//! The simulated drivers are `styx-sim`'s paced ones (`styx_sim::paced`, the same the crates'
-//! tests use); the examples use them through the Lemnos daemon, as the service does on a board.
-
-use styx_sim::paced as sim;
+//! The simulated camera is Lemnos's `lemnos-camera-sim` synthetic chain, reached through the
+//! Lemnos daemon socket as the service does on a board.
 
 use std::fs;
 use std::os::unix::net::UnixStream;
@@ -18,10 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as DaemonService};
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_format::{FourCc, Interval};
 use styx_lemnos::Client;
 use styx_libcamera::CaptureConfig;
@@ -70,11 +66,9 @@ impl std::fmt::Debug for Lab {
     }
 }
 
-/// The simulated backend: the daemon, then the directory of its socket. The daemon is declared
-/// first, so it stops before its directory goes.
+/// The simulated backend: Lemnos's in-process simulated daemon. Dropping it stops the daemon.
 struct SimHost {
-    _daemon: DaemonService,
-    _dir: DirGuard,
+    _sim: Sim,
 }
 
 type DirGuard = std::mem::DropGuard<PathBuf, fn(PathBuf)>;
@@ -96,37 +90,17 @@ impl Lab {
     }
 
     /// The simulated backend: `lemnosd` in this process, with one simulated camera
-    /// ([`SIM_CAMERA`]). `name` keeps this process's socket directory apart from others.
-    pub fn sim(name: &str) -> Result<Self, String> {
-        // Short: a camera's socket path under it must stay under 108 bytes in any TMPDIR.
-        let dir = std::env::temp_dir().join(format!("styx-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let guard = dir_guard(dir.clone());
-        let socket = dir.join("lemnos.sock");
-        let board = parse(&sim::board(Some("csi0"))).map_err(|e| format!("board: {e:?}"))?;
-        let config = DaemonConfig {
-            socket: socket.clone(),
-            name: NAME.to_string(),
-            board,
-            drivers: vec![
-                entry::<sim::SimSensor>(),
-                entry::<sim::SimReceiver>(),
-                entry::<sim::SimIsp>(),
-            ],
-            backend: Box::new(SimBoard::new()),
-            options: Options {
-                call_deadline: Duration::from_millis(200),
-                ..Options::default()
-            },
-        };
-        let daemon = DaemonService::start(config).map_err(|e| format!("lemnosd: {e:?}"))?;
+    /// ([`SIM_CAMERA`]).
+    pub fn sim(_name: &str) -> Result<Self, String> {
+        let sim = Sim::builder()
+            .pace(Pace::Real)
+            .memory(Memory::Memfd)
+            .synth(SynthSensor::default())
+            .start()?;
+        let socket = sim.socket().to_path_buf();
         Ok(Self {
             socket: Some(socket),
-            sim: Some(SimHost {
-                _daemon: daemon,
-                _dir: guard,
-            }),
+            sim: Some(SimHost { _sim: sim }),
         })
     }
 

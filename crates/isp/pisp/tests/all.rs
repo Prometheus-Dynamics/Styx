@@ -6,5 +6,11 @@
 mod colour_formats;
 #[path = "dev_golden.rs"]
 mod dev_golden;
+#[path = "live_order.rs"]
+mod live_order;
+#[path = "live_outputs.rs"]
+mod live_outputs;
+#[path = "live_reopen.rs"]
+mod live_reopen;
 #[path = "stats_jobs_slices.rs"]
 mod stats_jobs_slices;

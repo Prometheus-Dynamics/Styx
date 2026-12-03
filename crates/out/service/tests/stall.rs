@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, SensorFault, Sim};
 use styx_native_run::SystemClock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
 use styx_service::{Config, Deps, Discard, Listers, Service, camera_socket};
-use styx_sim::{Fault, SimRig};
 use styx_socket::{Carried, ProducerState, Reader};
 
 /// The sensor's reason for its failure, as the device gives it.
@@ -58,9 +59,9 @@ impl LibcameraLister for NoLister {
     }
 }
 
-/// The rig's daemon and the service on it, with the camera streaming.
+/// The simulated daemon and the service on it, with the camera streaming.
 struct Fixture {
-    rig: SimRig,
+    rig: Sim,
     service: Service,
     dir: tempfile::TempDir,
     control: PathBuf,
@@ -69,7 +70,12 @@ struct Fixture {
 impl Fixture {
     fn start() -> Self {
         let dir = test_dir();
-        let rig = SimRig::start().expect("the simulated camera");
+        let rig = Sim::builder()
+            .pace(Pace::Real)
+            .memory(Memory::Memfd)
+            .synth(SynthSensor::default())
+            .start()
+            .expect("start simulated camera");
         let text = format!(
             "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\
              [camera.\"{CAM}\"]\nfps_milli = 60000\n",
@@ -269,7 +275,7 @@ fn a_reader_stays_attached_through_a_transient_failure_and_is_told_the_stall_the
     let starts0 = number(&line0, "starts");
 
     // The sensor fails. The stream stays attached: one stall, then no frame while it lasts.
-    fixture.rig.inject_fault(Some(Fault::Failed(REASON)));
+    fixture.rig.sensor_fault(SensorFault::Failed(REASON));
     let stall = events(&mut reader, "the stall", |e| e.iter().any(is_stall));
     assert_eq!(stall.iter().filter(|e| is_stall(e)).count(), 1, "{stall:?}");
     assert!(
@@ -323,7 +329,7 @@ fn a_reader_stays_attached_through_a_transient_failure_and_is_told_the_stall_the
 
     // The sensor is healthy again: the return comes before the first frame after the stall, on
     // the same reader, and the sequence goes on.
-    fixture.rig.inject_fault(None);
+    fixture.rig.clear_sensor_fault();
     let back = events(&mut reader, "the return and frames after it", |e| {
         e.iter().any(is_return) && frames(e) >= 5
     });
@@ -367,15 +373,17 @@ fn a_reader_stays_attached_through_a_transient_failure_and_is_told_the_stall_the
 }
 
 #[test]
-fn a_failure_that_comes_back_lost_is_a_discontinuity_and_not_a_gap() {
+fn a_device_bound_again_stays_attached_and_resumes_without_a_gap() {
     let fixture = Fixture::start();
     let mut reader = connect(&fixture.camera_socket());
     events(&mut reader, "frames before the failure", |e| frames(e) >= 5);
     let line0 = fixture.line();
     let (starts0, disc0) = (number(&line0, "starts"), number(&line0, "discontinuities"));
 
-    // The device is bound again (a new instance): the stall, then Lost on the same reader.
-    fixture.rig.inject_fault(Some(Fault::Gone(REASON)));
+    // The device is gone then bound again: the stall, then the newly bound synthetic sensor
+    // resumes from its resume record (`Carried::Kept`, matching the real sensor driver) on the
+    // same reader without reopening the session.
+    fixture.rig.sensor_fault(SensorFault::Gone(REASON));
     let stall = events(&mut reader, "the stall", |e| e.iter().any(is_stall));
     assert_eq!(stall.iter().filter(|e| is_stall(e)).count(), 1, "{stall:?}");
     let during = fixture.wait("the camera to show retrying", |l| {
@@ -395,23 +403,26 @@ fn a_failure_that_comes_back_lost_is_a_discontinuity_and_not_a_gap() {
     );
     // The device is healthy again: the host's next bind revives it (a dead device stays dead while
     // the fault is in force), and the return follows.
-    fixture.rig.inject_fault(None);
-    let back = events(&mut reader, "the lost return", |e| e.iter().any(is_return));
-    assert_eq!(back, vec![Ev::Resumed(Carried::Lost)], "{back:?}");
+    fixture.rig.clear_sensor_fault();
+    let back = events(&mut reader, "the return", |e| e.iter().any(is_return));
+    assert!(
+        back.contains(&Ev::Resumed(Carried::Kept)),
+        "expected Resumed(Kept) in {back:?}"
+    );
     // Frames go on from the same reader.
     let more = events(&mut reader, "frames after the return", |e| frames(e) >= 5);
     assert!(frames(&more) >= 5, "{more:?}");
 
-    let line1 = fixture.wait("the lost return counted", |l| {
-        number(l, "discontinuities") == disc0 + 1
+    let line1 = fixture.wait("the return shown running", |l| {
+        field(l, "producer") == Some("running")
     });
     assert!(number(&line1, "skipped") >= stalled_skipped, "{line1}");
     assert_eq!(number(&line1, "starts"), starts0, "{line1}");
-    assert_eq!(field(&line1, "producer"), Some("running"), "{line1}");
+    assert_eq!(number(&line1, "discontinuities"), disc0, "{line1}");
     println!(
-        "proof: stall_lost reader_frames_after={} discontinuities={} skipped_in_stall={}",
+        "proof: stall_rebind reader_frames_after={} discontinuities={} skipped_in_stall={}",
         frames(&more),
-        disc0 + 1,
+        disc0,
         stalled_skipped
     );
     fixture.finish();
@@ -427,7 +438,7 @@ fn a_silent_camera_is_reported_by_name_and_its_return_is_kept_on_the_same_sessio
 
     // The camera stops making frames with no fault: the session stays, and after the bound the
     // status names the silence and the ring's readers are told of the stall.
-    fixture.rig.pause();
+    fixture.rig.receiver_silent(true);
     let stall = events(&mut reader, "the silence report", |e| {
         e.iter().any(is_stall)
     });
@@ -453,7 +464,7 @@ fn a_silent_camera_is_reported_by_name_and_its_return_is_kept_on_the_same_sessio
     assert_eq!(number(&during, "starts"), starts0, "no reopen: {during}");
 
     // The camera makes frames again: the return comes first on the same reader, then frames.
-    fixture.rig.run();
+    fixture.rig.receiver_silent(false);
     let back = events(&mut reader, "the return and frames after it", |e| {
         e.iter().any(is_return) && frames(e) >= 5
     });

@@ -4,48 +4,20 @@
 //! the process leaves, that the next start streams at once, and that a sensor a previous owner
 //! left started is stopped at start.
 
-use styx_sim::paced as sim;
-
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use lemnos_contract_camera_sensor::CameraSensor;
+use lemnos_contract_sim_camera::{SimCamera as SimControl, read_log};
 use lemnos_core::Status;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
 use styx_lemnos::Client;
 use styx_service::{Config, camera_socket};
 
 const CAMERAS: [&str; 2] = ["lemnos:cam0-sensor", "lemnos:cam1-sensor"];
-
-/// The simulator's call log is process-wide, so the tests in this file run one at a time.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-/// Two complete chains (sensor, receiver, ISP each) on one daemon. Each board names its cameras
-/// uniquely: the simulated sensors and receivers share a frame clock by that name, process-wide.
-fn two_cameras() -> String {
-    let n = sim::next_board();
-    format!(
-        "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"sim-cameras\"\n\
-         [[devices]]\nid = \"isp0\"\ndriver = \"sim-isp\"\n\
-         [[devices]]\nid = \"csi0\"\ndriver = \"sim-receiver\"\nlink = \"isp0\"\n\
-         config = {{ camera = \"cam0-{n}\" }}\n\
-         [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-         [[devices]]\nid = \"cam0-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi0\"\n\
-         config = {{ camera = \"cam0-{n}\" }}\n\
-         [[devices]]\nid = \"isp1\"\ndriver = \"sim-isp\"\n\
-         [[devices]]\nid = \"csi1\"\ndriver = \"sim-receiver\"\nlink = \"isp1\"\n\
-         config = {{ camera = \"cam1-{n}\" }}\n\
-         [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-         [[devices]]\nid = \"cam1-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi1\"\n\
-         config = {{ camera = \"cam1-{n}\" }}\n"
-    )
-}
 
 /// A scratch folder for one test, removed when the guard drops.
 fn test_dir() -> tempfile::TempDir {
@@ -55,31 +27,35 @@ fn test_dir() -> tempfile::TempDir {
         .expect("a scratch folder")
 }
 
-/// Starts lemnosd at `socket` with the board text.
-fn daemon(socket: &Path) -> LemnosDaemon {
-    let config = DaemonConfig {
-        socket: socket.to_path_buf(),
-        name: "styx-service-exit-test".to_string(),
-        board: parse(&two_cameras()).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    let daemon = LemnosDaemon::start(config).expect("start lemnosd");
-    // The daemon answers once its socket is up.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Client::connect(socket, "styx-service-exit-test").is_err() {
-        assert!(Instant::now() < deadline, "lemnosd is not answering");
-        std::thread::sleep(Duration::from_millis(10));
+/// Starts a two-camera simulated Lemnos daemon.
+fn daemon() -> Sim {
+    Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default())
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated cameras")
+}
+
+fn take_log(socket: &Path) -> Vec<(String, String)> {
+    let client = Client::connect(socket, "styx-service-exit-log").expect("connect");
+    let mut control = client
+        .open::<dyn SimControl>("sim-control")
+        .expect("sim-control");
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut out = Vec::new();
+    loop {
+        let n = control.take_log(&mut buf).expect("take_log");
+        if n == 0 {
+            break;
+        }
+        for rec in read_log(&buf[..n]) {
+            let rec = rec.expect("log record");
+            out.push((rec.device.to_string(), rec.method.to_string()));
+        }
     }
-    daemon
+    out
 }
 
 fn config_text(dir: &Path, lemnos_socket: &Path) -> String {
@@ -234,8 +210,10 @@ fn select_mode(lemnos_socket: &Path, sensor: &str) -> Result<(), Status> {
     device.select_mode(0)
 }
 
-fn count(log: &[String], entry: &str) -> usize {
-    log.iter().filter(|l| l.as_str() == entry).count()
+fn count(log: &[(String, String)], suffix: &str, method: &str) -> usize {
+    log.iter()
+        .filter(|(dev, m)| dev.ends_with(suffix) && m == method)
+        .count()
 }
 
 fn sockets_left(dir: &Path) -> Vec<PathBuf> {
@@ -249,15 +227,14 @@ fn sockets_left(dir: &Path) -> Vec<PathBuf> {
 /// A signal stops every camera through the contract before the process leaves, and the next start
 /// streams at once: no busy refusal and no backoff.
 fn stop_then_restart(signal: &str) {
-    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = test_dir();
-    let lemnos_socket = dir.path().join("lemnos.sock");
-    let _daemon = daemon(&lemnos_socket);
+    let sim = daemon();
+    let lemnos_socket = sim.socket().to_path_buf();
     let text = config_text(dir.path(), &lemnos_socket);
 
     let mut first = Process::spawn(dir.path(), &text, 1);
     wait_streaming(&first.control, &CAMERAS);
-    let _ = sim::take_log();
+    let _ = take_log(&lemnos_socket);
 
     first.signal(signal);
     let status = first.exit(Duration::from_secs(30));
@@ -265,13 +242,13 @@ fn stop_then_restart(signal: &str) {
 
     // Every camera's sensor and receiver were stopped through the contract, in this process's
     // simulator: one stop of each per camera.
-    let log = sim::take_log();
+    let log = take_log(&lemnos_socket);
     assert!(
-        count(&log, "sensor.stop") >= CAMERAS.len(),
+        count(&log, "-sensor", "stop") >= CAMERAS.len(),
         "sensor stops in {log:?}"
     );
     assert!(
-        count(&log, "receiver.stop") >= CAMERAS.len(),
+        count(&log, "-receiver", "stop") >= CAMERAS.len(),
         "receiver stops in {log:?}"
     );
     // Asked through the contract too: a sensor that is not streaming takes a mode.
@@ -320,10 +297,9 @@ fn sigint_stops_every_camera_and_the_next_start_streams_at_once() {
 /// receiver once through the contract, says so in its status, and streams.
 #[test]
 fn a_sensor_left_started_by_a_previous_owner_is_stopped_at_start_and_the_service_streams() {
-    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = test_dir();
-    let lemnos_socket = dir.path().join("lemnos.sock");
-    let _daemon = daemon(&lemnos_socket);
+    let sim = daemon();
+    let lemnos_socket = sim.socket().to_path_buf();
     let text = config_text(dir.path(), &lemnos_socket);
 
     // The previous owner: its sensor started by hand through the contract, no service.
@@ -340,7 +316,7 @@ fn a_sensor_left_started_by_a_previous_owner_is_stopped_at_start_and_the_service
         Err(Status::BUSY),
         "the sensor left by hand should be streaming"
     );
-    let _ = sim::take_log();
+    let _ = take_log(&lemnos_socket);
 
     let mut service = Process::spawn(dir.path(), &text, 1);
     wait_streaming(&service.control, &CAMERAS);
@@ -354,9 +330,9 @@ fn a_sensor_left_started_by_a_previous_owner_is_stopped_at_start_and_the_service
     let cam1 = line_of(&service.control, CAMERAS[1]).expect("listed");
     assert_eq!(field(&cam1, "recoveries"), Some("0"), "{cam1}");
 
-    let log = sim::take_log();
+    let log = take_log(&lemnos_socket);
     assert!(
-        count(&log, "sensor.stop") >= 1,
+        count(&log, "-sensor", "stop") >= 1,
         "the left sensor was not stopped: {log:?}"
     );
 

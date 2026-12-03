@@ -4069,14 +4069,7 @@ dependencies = [
 name = "styx-capi"
 version = "2.0.2-dev"
 dependencies = [
- "lemnos-contract-camera-isp",
- "lemnos-contract-camera-receiver",
- "lemnos-contract-camera-sensor",
- "lemnos-core",
- "lemnos-hal",
- "lemnos-host",
- "lemnos-sim",
- "lemnosd",
+ "lemnos-camera-sim",
  "styx-control-client",
  "styx-controls",
  "styx-counters",
@@ -4087,7 +4080,6 @@ dependencies = [
  "styx-native-run",
  "styx-select",
  "styx-service",
- "styx-sim",
  "styx-socket",
  "tempfile",
 ]
@@ -4135,14 +4127,17 @@ name = "styx-counters"
 version = "2.0.2-dev"
 dependencies = [
  "lemnos-camera-sim",
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-contract-sim-camera",
  "shm-ring",
  "styx-controls",
  "styx-format",
  "styx-frame",
+ "styx-lemnos",
  "styx-native-run",
  "styx-select",
  "styx-service",
- "styx-sim",
  "styx-socket",
  "tempfile",
 ]
@@ -4223,9 +4218,7 @@ dependencies = [
  "daedalus-registry",
  "daedalus-runner",
  "daedalus-types",
- "lemnos-host",
- "lemnos-sim",
- "lemnosd",
+ "lemnos-camera-sim",
  "styx-controls",
  "styx-daedalus",
  "styx-format",
@@ -4237,7 +4230,6 @@ dependencies = [
  "styx-native-run",
  "styx-select",
  "styx-service",
- "styx-sim",
  "styx-socket",
  "styx-v4l2",
  "tempfile",
@@ -4391,23 +4383,17 @@ dependencies = [
  "lemnos-contract-camera-isp",
  "lemnos-contract-camera-receiver",
  "lemnos-contract-camera-sensor",
- "lemnos-core",
  "lemnos-driver-isp600",
  "lemnos-driver-k230isp",
  "lemnos-driver-pisp",
  "lemnos-driver-rkisp",
- "lemnos-hal",
- "lemnos-host",
  "lemnos-linux-stream",
  "lemnos-linux-sys",
- "lemnos-sim",
  "lemnos-v4l2",
  "lemnos-wire",
- "lemnosd",
  "libc",
  "styx-format",
  "styx-frame",
- "styx-sim",
  "tempfile",
 ]
 
@@ -4435,14 +4421,6 @@ name = "styx-measure"
 version = "2.0.2-dev"
 dependencies = [
  "lemnos-camera-sim",
- "lemnos-contract-camera-isp",
- "lemnos-contract-camera-receiver",
- "lemnos-contract-camera-sensor",
- "lemnos-core",
- "lemnos-hal",
- "lemnos-host",
- "lemnos-sim",
- "lemnosd",
  "libc",
  "serde_json",
  "styx-aaa",
@@ -4453,7 +4431,6 @@ dependencies = [
  "styx-select",
  "styx-service",
  "styx-settings",
- "styx-sim",
  "styx-socket",
  "styx-soft",
  "styx-v4l2",
@@ -4464,49 +4441,45 @@ dependencies = [
 name = "styx-native"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
  "lemnos-client",
- "lemnos-contract-camera-isp",
  "lemnos-contract-camera-receiver",
  "lemnos-contract-camera-sensor",
  "lemnos-core",
- "lemnos-hal",
- "lemnos-host",
- "lemnos-sim",
- "lemnosd",
  "styx-lemnos",
- "styx-sim",
 ]
 
 [[package]]
 name = "styx-native-controls"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
+ "lemnos-contract-camera-receiver",
  "lemnos-contract-camera-sensor",
+ "lemnos-contract-sim-camera",
  "lemnos-core",
  "styx-controls",
- "styx-sim",
+ "styx-format",
+ "styx-frame",
+ "styx-lemnos",
 ]
 
 [[package]]
 name = "styx-native-run"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
  "lemnos-client",
- "lemnos-contract-camera-isp",
  "lemnos-contract-camera-receiver",
  "lemnos-contract-camera-sensor",
+ "lemnos-contract-sim-camera",
  "lemnos-core",
- "lemnos-hal",
- "lemnos-host",
- "lemnos-sim",
- "lemnosd",
  "styx-controls",
  "styx-format",
  "styx-frame",
  "styx-lemnos",
  "styx-native",
  "styx-native-controls",
- "styx-sim",
  "tempfile",
 ]
 
@@ -4585,15 +4558,12 @@ dependencies = [
 name = "styx-pisp"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
  "lemnos-client",
  "lemnos-contract-camera-isp",
  "lemnos-contract-camera-receiver",
  "lemnos-contract-isp-pisp",
  "lemnos-core",
- "lemnos-hal",
- "lemnos-host",
- "lemnos-sim",
- "lemnosd",
  "serde_json",
  "styx-aaa",
  "styx-format",
@@ -4701,11 +4671,7 @@ dependencies = [
  "lemnos-contract-camera-sensor",
  "lemnos-contract-sim-camera",
  "lemnos-core",
- "lemnos-hal",
- "lemnos-host",
  "lemnos-linux-sys",
- "lemnos-sim",
- "lemnosd",
  "orion",
  "orion-broker",
  "orion-server",
@@ -4728,7 +4694,6 @@ dependencies = [
  "styx-record",
  "styx-select",
  "styx-settings",
- "styx-sim",
  "styx-socket",
  "styx-soft",
  "styx-tuning",
@@ -4752,23 +4717,12 @@ dependencies = [
 name = "styx-sim"
 version = "2.0.2-dev"
 dependencies = [
- "lemnos-client",
  "lemnos-contract-camera-isp",
- "lemnos-contract-camera-receiver",
- "lemnos-contract-camera-sensor",
- "lemnos-contract-isp-pisp",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-host",
  "lemnos-linux-sys",
- "lemnos-sim",
- "lemnos-wire",
- "lemnosd",
- "styx-controls",
- "styx-format",
  "styx-frame",
- "styx-lemnos",
- "styx-pisp",
 ]
 
 [[package]]
@@ -4814,13 +4768,17 @@ dependencies = [
 name = "styx-still"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-contract-sim-camera",
  "styx-aaa",
  "styx-controls",
  "styx-dng",
  "styx-format",
  "styx-frame",
+ "styx-lemnos",
  "styx-settings",
- "styx-sim",
  "styx-soft",
 ]
 

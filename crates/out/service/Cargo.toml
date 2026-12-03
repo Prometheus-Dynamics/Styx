@@ -53,13 +53,6 @@ replay-png = ["replay", "styx-record/png"]
 preview = ["dep:styx-preview"]
 
 [dev-dependencies]
-# The simulated camera (SimRig): the stall and silence reports on a camera the service serves.
-styx-sim = { path = "../../camera/sim", features = ["pisp"] }
-# The simulated backend: lemnosd in this process, its drivers and board (test only).
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
-lemnos-hal = { workspace = true, features = ["std"] }
 lemnos-core = { workspace = true, features = ["std"] }
 lemnos-contract-camera-isp = { workspace = true }
 lemnos-camera-sim = { workspace = true }
@@ -80,30 +73,26 @@ png = { version = "=0.18.1", default-features = false }
 workspace = true
 
 [[test]]
+# Its own process: its PiSP back end increments the process-wide copy counter that service tests
+# assert is zero.
+name = "be_fairness"
+path = "tests/be_fairness.rs"
+
+[[test]]
+# Its own process: it counts the camera thread's allocations with its own global allocator.
 name = "steady"
 path = "tests/steady.rs"
 
 [[test]]
-# Its own process: it reads styx-sim's process-wide call log, which every simulated device in the process writes.
-name = "exit"
-path = "tests/exit.rs"
-
-[[test]]
-# Its own process: the simulated back end's knobs and the back end's input counter are
-# process-wide, and it counts the ISP thread's allocations with its own global allocator.
+# Its own process: it counts the ISP thread's allocations with its own global allocator, and reads
+# the process-wide back-end input copy counter.
 name = "isp"
 path = "tests/isp.rs"
 
 [[test]]
-# Its own process: the simulated back end's knobs are process-wide, and it counts the ISP
-# thread's allocations with its own global allocator.
+# Its own process: it counts the ISP thread's allocations with its own global allocator.
 name = "aaa"
 path = "tests/aaa.rs"
-
-[[test]]
-# Its own process: it sets styx-sim's process-wide receiver start refusals.
-name = "mode"
-path = "tests/mode.rs"
 
 [[test]]
 # Its own process, in nextest's `vivid` group: it serves vivid's capture node.

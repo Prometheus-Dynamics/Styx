@@ -1,24 +1,31 @@
-//! The delay proof on the simulated backend: `lemnosd` in this process on `lemnos-sim`, the
-//! simulated sensor through its `camera.sensor/1` contract, and frames read as leases.
+//! The delay proof on Lemnos's simulated backend: `lemnos-camera-sim` in lock-step mode, the
+//! synthetic sensor through its `camera.sensor/1` contract, and frames read as leases.
 //!
 //! The sensor's delays are non-zero and differ between runs (exposure 2 and gain 1, then exposure
 //! 1 and gain 2). Native controls posts each step during the frame its delay says before its
 //! target frame, and the simulated sensor latches each frame with the values that have landed on
-//! it. Every frame is checked two ways: its brightness against the exposure and gain in force
-//! on it, and its `FrameMetadata` against the same values. A step must show on its target frame,
+//! it. Every frame is checked two ways: its brightness above the black level (`SimInfo::black`
+//! under `LAW_BLACK64`) against the exposure and gain in force on it, and its `FrameMetadata` and
+//! `sim.camera/1` latched codes against the same values. A step must show on its target frame,
 //! not one earlier or later, 48 times for exposure, 48 for gain and 48 for the two posted
 //! together. The run is lock-step and deterministic, and the values cycle (4 exposures, 3 gains:
-//! the pairs repeat every 12 steps), so 48 steps are four full cycles of every transition. More
-//! steps would only repeat them: a race is proven by a test that drives it, not by repeats.
+//! the pairs repeat every 12 steps), so 48 steps are four full cycles of every transition.
 
 use crate::common;
 
 use std::time::Duration;
 
-use common::{START, code_for_milli, code_for_us, shown_us, us_for_code};
-use styx_controls::{Control, ControlValue, FrameMetadata, Update};
+use common::{START, code_for_milli, code_for_us, shown_us};
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
+use lemnos_contract_camera_receiver::{CameraReceiver, Packing};
+use lemnos_contract_camera_sensor::CameraSensor;
+use lemnos_contract_sim_camera::{LAW_BLACK64, SimCamera as SimControl};
+use styx_controls::{Control, ControlValue, Update};
+use styx_format::FourCc;
+use styx_frame::FrameLease;
+use styx_lemnos::{Client, find_chain, open_frames};
 use styx_native_controls::NativeControls;
-use styx_sim::{SensorTiming, SimCamera, SimFrame};
 
 /// Frames between two steps. More than the largest delay, so steps never share a post frame.
 const SPACING: u64 = 4;
@@ -72,8 +79,8 @@ fn schedule() -> Vec<Step> {
 }
 
 /// Decodes a frame's `pRAA` plane into 10-bit samples.
-fn samples(frame: &SimFrame) -> Vec<u16> {
-    let read = frame.lease().read().expect("mapped for the CPU");
+fn samples(lease: &FrameLease) -> Vec<u16> {
+    let read = lease.read().expect("mapped for the CPU");
     let plane = read.plane(0).expect("plane 0");
     let mut out = Vec::with_capacity(WIDTH * HEIGHT);
     for y in 0..HEIGHT {
@@ -93,21 +100,54 @@ fn mean(samples: &[u16]) -> f64 {
     samples.iter().map(|&s| f64::from(s)).sum::<f64>() / samples.len() as f64
 }
 
-/// Runs the schedule on a camera with `timing`, and checks every frame.
-fn run(timing: SensorTiming) {
-    let mut cam = SimCamera::start_with(styx_sim::Scene::Pattern, 0, timing)
-        .expect("start the simulated camera with its delays");
-    assert_eq!(
-        cam.timing(),
-        timing,
-        "the sensor reports the delays it was given"
-    );
-    let mode = cam.sensor().mode(0).expect("mode 0");
-    assert_eq!(mode.exposure_delay, timing.exposure_delay);
-    assert_eq!(mode.gain_delay, timing.gain_delay);
+/// Runs the schedule on a synthetic sensor with `delays`, and checks every frame.
+fn run(delays: [u8; 3]) {
+    let sensor_cfg = SynthSensor::default().delays(delays).expect("valid delays");
+    let sim = Sim::builder()
+        .pace(Pace::Lockstep)
+        .memory(Memory::Memfd)
+        .synth(sensor_cfg)
+        .start()
+        .expect("start simulated camera");
 
+    let client = Client::connect(sim.socket(), "styx-native-controls-test").expect("connect");
+    let chain = find_chain(&client.list().expect("list")).expect("chain");
+    let mut sensor = client
+        .open::<dyn CameraSensor>(&chain.sensor.name)
+        .expect("sensor contract");
+    let mut receiver = client
+        .open::<dyn CameraReceiver>(&chain.receiver.name)
+        .expect("receiver contract");
+    let mut control = client
+        .open::<dyn SimControl>("sim-control")
+        .expect("sim-control");
+
+    let sim_info = control.info().expect("sim info");
+    assert_eq!(sim_info.law, LAW_BLACK64, "rendering law is LEMNOS-BLACK64");
+    let black = f64::from(sim_info.black);
+
+    let mode = sensor.mode(0).expect("mode 0");
+    assert_eq!(mode.exposure_delay, delays[0]);
+    assert_eq!(mode.gain_delay, delays[1]);
+    assert_eq!(mode.frame_length_delay, delays[2]);
+
+    sensor.select_mode(0).expect("select_mode");
+    let layout = receiver
+        .configure(mode.link, Packing::Packed)
+        .expect("configure receiver");
     let mut controls = NativeControls::new(&mode, START).expect("native controls");
-    controls.prepare(cam.sensor()).expect("initial values");
+    controls.prepare(&mut sensor).expect("initial values");
+    let mut frames = open_frames(
+        &client,
+        chain.receiver.index,
+        "frames",
+        FourCc::RGGB10P,
+        layout.width,
+        layout.height,
+    )
+    .expect("open frame stream");
+    receiver.start().expect("receiver start");
+    sensor.start().expect("sensor start");
 
     let steps = schedule();
     let last = steps.last().expect("steps").target + 2;
@@ -132,7 +172,7 @@ fn run(timing: SensorTiming) {
 
     let ref_exposure_code = code_for_us(u64::from(START.exposure_us));
     let ref_gain_code = code_for_milli(u64::from(START.gain_milli));
-    let mut base_mean = None;
+    let mut base_signal = None;
     let mut request_at: std::collections::BTreeMap<u64, Vec<Step>> = Default::default();
     for step in &steps {
         // Requested three frames before its target, so both delays post it on time (3 > 2).
@@ -141,13 +181,15 @@ fn run(timing: SensorTiming) {
     let mut landed = 0u64;
 
     for k in 0..=last {
-        let frame = cam
+        let granted = control.grant(0).expect("grant frame");
+        assert_eq!(granted, k, "lock-step grant matches frame id");
+        let lease = frames
             .next(Duration::from_secs(10))
             .expect("next")
             .expect("a frame");
-        assert_eq!(frame.id(), k, "frames arrive in order");
+        assert_eq!(lease.id(), k, "frames arrive in order");
         // Frame k is read: the values written now are written during frame k.
-        controls.frame_start(cam.sensor(), k).expect("frame start");
+        controls.frame_start(&mut sensor, k).expect("frame start");
         let mut updates = Vec::new();
         for step in request_at.get(&k).into_iter().flatten() {
             if let Some(e) = step.exposure_us {
@@ -167,7 +209,7 @@ fn run(timing: SensorTiming) {
         }
         if !updates.is_empty() {
             let landings = controls
-                .request(cam.sensor(), &updates)
+                .request(&mut sensor, &updates)
                 .expect("request accepted");
             for landing in landings.iter() {
                 assert!(!landing.late(), "frame {k}: {landing:?} is late");
@@ -179,47 +221,45 @@ fn run(timing: SensorTiming) {
                 landed += 1;
             }
         }
-        // Check the frame that was read, against the schedule.
+        // Check the frame that was read, against the schedule and the sensor's latched codes.
         let n = k as usize;
-        let meta: &FrameMetadata = frame.meta();
         let e = exposure_us[n];
         let g = gain_milli[n];
+        let want_exp_code = code_for_us(u64::from(e)) as u32;
+        let want_gain_code = code_for_milli(u64::from(g)) as u32;
+        let latched = control.latched(0, k, 1_000).expect("latched codes");
         assert_eq!(
-            meta.exposure_us,
-            us_for_code(code_for_us(u64::from(e))) as u32,
-            "frame {k}: exposure from the sensor"
+            latched.exposure, want_exp_code,
+            "frame {k}: exposure code latched by the sensor"
         );
         assert_eq!(
-            meta.analogue_gain_milli, g,
-            "frame {k}: gain from the sensor"
-        );
-        let native = controls.metadata(k, frame.timestamp_ns());
-        // The driver reports exposure in whole lines, so native is the sensor's value to the line.
-        assert!(
-            shown_us(code_for_us(u64::from(e))).contains(&(native.exposure_us)),
-            "frame {k}: native exposure"
-        );
-        assert_eq!(
-            native.analogue_gain_milli, meta.analogue_gain_milli,
-            "frame {k}: native gain"
+            latched.analogue_gain, want_gain_code,
+            "frame {k}: gain code latched by the sensor"
         );
 
-        // The scene's brightness is a constant times the scale of the exposure and gain in force:
-        // frame 0 fixes the constant, and every later frame must match it.
-        let image_mean = mean(&samples(&frame));
-        let scale = code_for_us(u64::from(e)) as f64 / ref_exposure_code as f64
-            * code_for_milli(u64::from(g)) as f64
+        let native = controls.metadata(k, lease.timestamp_ns());
+        assert!(
+            shown_us(u64::from(want_exp_code)).contains(&native.exposure_us),
+            "frame {k}: native exposure {}",
+            native.exposure_us
+        );
+        assert_eq!(native.analogue_gain_milli, g, "frame {k}: native gain");
+
+        // Under LAW_BLACK64, the signal above `black` scales linearly with exposure * gain:
+        // frame 0 fixes the base signal, and every later frame must match it.
+        let image_mean = mean(&samples(&lease));
+        let scale = f64::from(want_exp_code) / ref_exposure_code as f64 * f64::from(want_gain_code)
             / ref_gain_code as f64;
-        let base = *base_mean.get_or_insert(image_mean / scale);
+        let base = *base_signal.get_or_insert((image_mean - black) / scale);
+        let expected = black + base * scale;
         assert!(
-            (image_mean - base * scale).abs() <= 1.0,
-            "frame {k}: mean {image_mean:.2}, expected {:.2} at exposure {e} us, gain {g} milli",
-            base * scale
+            (image_mean - expected).abs() <= 1.0,
+            "frame {k}: mean {image_mean:.2}, expected {expected:.2} (black {black}) at exposure {e} us, gain {g} milli",
         );
 
-        cam.release(frame);
+        frames.release(lease);
     }
-    assert_eq!(cam.held_drops(), 0, "no frame was dropped");
+    assert_eq!(frames.held_drops(), 0, "no frame was dropped");
     assert_eq!(
         landed,
         4 * STEPS,
@@ -227,27 +267,24 @@ fn run(timing: SensorTiming) {
     );
     eprintln!(
         "proof: delays exposure={} gain={} steps={} frames={} landings={landed} held_drops=0",
-        timing.exposure_delay,
-        timing.gain_delay,
+        delays[0],
+        delays[1],
         steps.len(),
         last + 1
     );
+    let _ = sensor.stop();
+    let _ = receiver.stop();
+    drop(frames);
+    drop((sensor, receiver, control, client));
+    drop(sim);
 }
 
 #[test]
 fn exposure_2_gain_1_steps_land_on_their_frame() {
-    run(SensorTiming {
-        exposure_delay: 2,
-        gain_delay: 1,
-        frame_length_delay: 2,
-    });
+    run([2, 1, 2]);
 }
 
 #[test]
 fn exposure_1_gain_2_steps_land_on_their_frame() {
-    run(SensorTiming {
-        exposure_delay: 1,
-        gain_delay: 2,
-        frame_length_delay: 2,
-    });
+    run([1, 2, 2]);
 }

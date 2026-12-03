@@ -1,47 +1,18 @@
-//! The back end opened again after a stop, on the same lemnosd: each open must run jobs. A driver
-//! that kept the buffers it held for the consumer before published the new jobs' frames into
-//! buffers of an earlier epoch, and the reopened consumer never got them (TODO D10: the simulated
-//! ISP gives such buffers up first, as Lemnos's own drivers do).
-//!
-//! Its own process: the sim ISP's job record and knobs are process-wide.
+//! The back end opened again after a stop, on the same lemnosd: each open must run jobs.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
 use styx_frame::{BufferSize, FrameEntry, FrameLease, FramePool, packed_layouts};
 use styx_lemnos::Client;
 use styx_pisp::pisp::format::{compute_stride_align, formats};
 use styx_pisp::pisp::uapi::{BayerOrder, ImageFormatConfig};
 use styx_pisp::{Geometry, IspSettings, LiveIsp, Output};
-use styx_sim::pisp_be as sim;
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
-
-fn start() -> (tempfile::TempDir, Service, PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix("styx-pisp-")
-        .tempdir()
-        .expect("a scratch folder");
-    let socket = dir.path().join("sock");
-    let config = Config {
-        socket: socket.clone(),
-        name: "styx-pisp-reopen".to_string(),
-        board: parse(&sim::board(styx_sim::memory::Memory::Shared)).expect("board"),
-        drivers: vec![entry::<sim::SimPisp>()],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(500),
-            ..Options::default()
-        },
-    };
-    (dir, Service::start(config).expect("start lemnosd"), socket)
-}
 
 fn input_image() -> ImageFormatConfig {
     let mut f = ImageFormatConfig {
@@ -74,7 +45,7 @@ fn geometry() -> Geometry {
         bayer: BayerOrder::Rggb,
         outputs: [
             output(FourCc::NV12, WIDTH, HEIGHT, ColorSpace::Bt601, 64),
-            output(FourCc::RGB3, 640, 400, ColorSpace::Srgb, 64),
+            output(FourCc::RGB3, 320, 200, ColorSpace::Srgb, 64),
         ],
         tdn: Some(input_image()),
         slice_at: None,
@@ -96,7 +67,6 @@ fn raw_frame(pool: &FramePool<()>, identity: u64) -> FrameLease<()> {
     lease
 }
 
-/// The first recorded settings of the controller's recording: any valid frame will do here.
 fn settings() -> (IspSettings, f64) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../algo/controller/tests/data/dev-expected.jsonl");
@@ -124,30 +94,35 @@ fn one_job(live: &mut LiveIsp, pool: &FramePool<()>, identity: u64, what: &str) 
 
 #[test]
 fn the_back_end_runs_jobs_after_a_stop_and_an_open_on_the_same_client_and_on_a_new_one() {
-    let (_dir, _service, socket) = start();
-    let client = Client::connect(&socket, "styx-pisp-reopen").expect("connect");
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .pisp()
+        .start()
+        .expect("start simulated PiSP");
+    let client = Client::connect(sim.socket(), "styx-pisp-reopen").expect("connect");
     let device = client
         .list()
         .expect("list")
         .into_iter()
-        .find(|d| d.name == "isp0")
-        .expect("the simulated ISP");
+        .find(|d| d.name == "cam0-isp")
+        .expect("the simulated PiSP back end");
     let pool: FramePool<()> =
         FramePool::host(4, BufferSize::new(input_len(), 0)).expect("raw pool");
 
     let mut live =
-        LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(2)).expect("open");
+        LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(5)).expect("open");
     one_job(&mut live, &pool, 0, "first open");
     live.stop().expect("stop");
 
     let mut live =
-        LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(2)).expect("open again");
+        LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(5)).expect("open again");
     one_job(&mut live, &pool, 1, "open again on the same client");
     live.stop().expect("stop");
     drop(client);
 
-    let client = Client::connect(&socket, "styx-pisp-reopen").expect("connect again");
-    let mut live = LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(2))
+    let client = Client::connect(sim.socket(), "styx-pisp-reopen").expect("connect again");
+    let mut live = LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(5))
         .expect("open on a new client");
     one_job(&mut live, &pool, 2, "open on a new client");
 
@@ -157,7 +132,7 @@ fn the_back_end_runs_jobs_after_a_stop_and_an_open_on_the_same_client_and_on_a_n
         .expect("post 3");
     let held = live.wait().expect("wait 3").expect("job 3");
     live.stop().expect("stop with an output held");
-    let mut live = LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(2))
+    let mut live = LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(5))
         .expect("open with an output held");
     one_job(
         &mut live,
@@ -171,7 +146,7 @@ fn the_back_end_runs_jobs_after_a_stop_and_an_open_on_the_same_client_and_on_a_n
     live.post(5, &settings, exposure, &raw_frame(&pool, 5))
         .expect("post 5");
     live.stop().expect("stop with a job in flight");
-    let mut live = LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(2))
+    let mut live = LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(5))
         .expect("open after a job in flight");
     one_job(
         &mut live,
@@ -180,4 +155,6 @@ fn the_back_end_runs_jobs_after_a_stop_and_an_open_on_the_same_client_and_on_a_n
         "open after a stop with a job in flight",
     );
     live.stop().expect("stop");
+    drop(client);
+    drop(sim);
 }

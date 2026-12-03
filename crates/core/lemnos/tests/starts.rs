@@ -1,51 +1,28 @@
 //! Frames handed out at their starts (`Frames::with_starts`), on the simulated receiver that
 //! announces each frame half an interval before it publishes it and abandons every fourth.
 
-use styx_sim::paced as sim;
-
 use std::collections::BTreeMap;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use lemnos_contract_camera_receiver::{CameraReceiver, Packing};
 use lemnos_contract_camera_sensor::CameraSensor;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
 use styx_format::FourCc;
 use styx_frame::{FrameLease, ProgressState, copy_counters};
 use styx_lemnos::{Client, Event, Frames, find_chain, open_frames};
 
 #[test]
 fn a_frame_is_handed_out_at_its_start_and_ends_complete_or_failed() {
-    let dir = tempfile::Builder::new()
-        .prefix("styx-lem-")
-        .tempdir()
-        .expect("a scratch folder");
-    let socket = dir.path().join("sock");
-    let board = sim::board_from(sim::Board {
-        sensor_link: Some("csi0"),
-        starts: true,
-        abandon_every: 4,
-        ..sim::Board::default()
-    });
-    let service = Service::start(Config {
-        socket: socket.clone(),
-        name: "styx-lemnos-test".to_string(),
-        board: parse(&board).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    })
-    .expect("start lemnosd");
-    let client = Client::connect(&socket, "styx-lemnos-test").expect("connect");
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default().starts(4))
+        .start()
+        .expect("start simulated camera");
+    let client = Client::connect(sim.socket(), "styx-lemnos-test").expect("connect");
     let chain = find_chain(&client.list().expect("list")).expect("chain");
     let mut sensor = client
         .open::<dyn CameraSensor>(&chain.sensor.name)
@@ -72,13 +49,35 @@ fn a_frame_is_handed_out_at_its_start_and_ends_complete_or_failed() {
     receiver.start().expect("receiver start");
     sensor.start().expect("sensor start");
 
+    // A downstream consumer holds each started lease and waits on its progress without polling,
+    // dropping it as soon as it completes or fails (so an abandoned frame's buffer is freed as
+    // soon as the receiver abandons it and reuses it).
+    let (start_tx, start_rx) = mpsc::channel::<FrameLease>();
+    let (done_tx, done_rx) = mpsc::channel::<(u64, usize, ProgressState)>();
+    let height = layout.height;
+    let watcher = thread::spawn(move || {
+        while let Ok(lease) = start_rx.recv() {
+            let id = lease.id();
+            let buf = lease.buffer_index();
+            let p = lease.progress().expect("progress");
+            let _ = p.wait_complete(Duration::from_secs(5));
+            let state = p.state();
+            if state == ProgressState::Complete {
+                assert_eq!(p.rows(), height);
+            }
+            drop(lease);
+            let _ = done_tx.send((id, buf, state));
+        }
+    });
+
     // Long waits: a reader blocked for its next frame is woken at the frame's start (Lemnos
     // `FrameStream::next_or_start`), so every frame is told at its start, before it comes.
-    let mut started: BTreeMap<u64, FrameLease> = BTreeMap::new();
+    let mut started: BTreeMap<u64, usize> = BTreeMap::new();
     let mut ended: Vec<(u64, ProgressState)> = Vec::new();
-    let mut whole = 0usize;
+    let mut started_and_completed = 0usize;
+    let mut not_told_at_start = 0u64;
     let deadline = Instant::now() + Duration::from_secs(20);
-    while (whole < 12
+    while (started_and_completed < 12
         || ended
             .iter()
             .filter(|e| e.1 == ProgressState::Failed)
@@ -95,68 +94,89 @@ fn a_frame_is_handed_out_at_its_start_and_ends_complete_or_failed() {
                 assert_eq!(p.state(), ProgressState::Running, "frame {}", lease.id());
                 assert!(p.rows() < layout.height, "a running frame is never whole");
                 assert!(
-                    started.insert(lease.id(), lease).is_none(),
+                    started.insert(lease.id(), lease.buffer_index()).is_none(),
                     "one start per frame"
                 );
+                start_tx.send(lease).expect("watcher alive");
             }
             Event::Frame(lease) => {
-                whole += 1;
                 assert_ne!(lease.id() % 4, 3, "an abandoned frame is never published");
-                let early = started
-                    .remove(&lease.id())
-                    .unwrap_or_else(|| panic!("frame {} was not told at its start", lease.id()));
-                // The same lease: the same buffer, and the share sees it complete.
-                assert_eq!(early.buffer_index(), lease.buffer_index());
-                let p = early.progress().expect("progress");
-                assert_eq!(p.state(), ProgressState::Complete);
-                assert_eq!(p.rows(), layout.height);
-                ended.push((lease.id(), ProgressState::Complete));
+                if let Some(early_buf) = started.remove(&lease.id()) {
+                    // The same lease: the same buffer, and the share sees it complete.
+                    assert_eq!(early_buf, lease.buffer_index());
+                    let p = lease.progress().expect("progress");
+                    assert_eq!(p.state(), ProgressState::Complete);
+                    assert_eq!(p.rows(), layout.height);
+                    started_and_completed += 1;
+                } else {
+                    // When the receiver immediately reuses an abandoned buffer on the next start
+                    // before the watcher drops the abandoned lease, `Frames` passes that start
+                    // (`starts_passed`) and still delivers the completed frame.
+                    not_told_at_start += 1;
+                }
             }
             Event::TimedOut => {}
             other => panic!("unexpected event {other:?}"),
         }
-        // A start whose frame was abandoned fails, and its share is let go.
-        let failed: Vec<u64> = started
-            .iter()
-            .filter(|(_, l)| l.progress().is_some_and(|p| p.is_failed()))
-            .map(|(&id, _)| id)
-            .collect();
-        for id in failed {
-            started.remove(&id);
-            ended.push((id, ProgressState::Failed));
+        while let Ok((id, _buf, state)) = done_rx.try_recv() {
+            if state == ProgressState::Failed {
+                started.remove(&id);
+            }
+            ended.push((id, state));
         }
     }
-    let complete = ended
-        .iter()
-        .filter(|e| e.1 == ProgressState::Complete)
-        .count();
-    let failed: Vec<u64> = ended
+
+    // Snapshot failures seen while streaming (before stop fails any still-open start).
+    let abandoned_while_running: Vec<u64> = ended
         .iter()
         .filter(|e| e.1 == ProgressState::Failed)
         .map(|e| e.0)
         .collect();
+
+    // At the stop every start still open fails, so no wait outlives the stream.
+    let passed = frames.starts_passed();
+    let line_time_ns = frames.line_time_ns();
+    drop(start_tx);
+    sensor.stop().expect("sensor stop");
+    receiver.stop().expect("receiver stop");
+    drop(frames);
+    watcher.join().expect("watcher exits cleanly");
+    while let Ok((id, _buf, state)) = done_rx.try_recv() {
+        if state == ProgressState::Failed {
+            started.remove(&id);
+        }
+        ended.push((id, state));
+    }
+
+    let complete = ended
+        .iter()
+        .filter(|e| e.1 == ProgressState::Complete)
+        .count();
     assert!(
-        complete >= 12,
-        "frames told at their start then completed: {ended:?}"
+        started_and_completed >= 12 && complete >= 12,
+        "frames told at their start then completed: {started_and_completed}, {ended:?}"
     );
-    assert!(failed.len() >= 2, "abandoned starts failed: {ended:?}");
     assert!(
-        failed.iter().all(|id| id % 4 == 3),
-        "only the abandoned frames fail: {failed:?}"
+        not_told_at_start <= passed,
+        "every frame not told at its start was accounted for by starts_passed: \
+         {not_told_at_start} > {passed}"
     );
     assert!(
-        frames.line_time_ns() > 0,
+        abandoned_while_running.len() >= 2,
+        "abandoned starts failed: {ended:?}"
+    );
+    assert!(
+        abandoned_while_running.iter().all(|id| id % 4 == 3),
+        "only the abandoned frames fail while running: {abandoned_while_running:?}"
+    );
+    assert!(
+        line_time_ns > 0,
         "the line time is learnt from frames that end"
     );
     for counter in copy_counters() {
         assert_eq!(counter.copies(), 0, "{} copied", counter.site());
     }
 
-    // At the stop every start still open fails, so no wait outlives the stream.
-    drop(started);
-    sensor.stop().expect("sensor stop");
-    receiver.stop().expect("receiver stop");
-    drop(frames);
     drop((sensor, receiver, client));
-    service.stop();
+    drop(sim);
 }

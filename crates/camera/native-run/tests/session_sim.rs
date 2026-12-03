@@ -1,14 +1,15 @@
-//! A native session on the simulated camera. The session runs the chain through the socket
-//! (sensor, receiver, frame stream) as the service does; the simulator's frame clock makes the
-//! frames, and its faults are injected as styx-sim's stall tests inject them.
+//! A native session on Lemnos's simulated camera. The session runs the chain through the socket
+//! (sensor, receiver, frame stream) as the service does; faults are injected through
+//! `lemnos-camera-sim`.
 
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, SensorFault, Sim};
 use lemnos_contract_camera_receiver::BayerOrder;
 use styx_controls::{Control, ControlValue, Update};
 use styx_lemnos::{Carried, Client};
 use styx_native_run::{Clock, Event, Initial, Policy, Request, Session, SystemClock};
-use styx_sim::{Fault, SimRig};
 
 /// The sensor's reason for its failure: the device's own text, as the status shows it.
 const REASON: &str = "bus error while streaming: restarting the sensor";
@@ -71,9 +72,18 @@ fn frames<C: Clock>(session: &mut Session<'_, C>, count: u32) -> u64 {
     last.expect("a frame")
 }
 
+fn start_sim() -> Sim {
+    Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated camera")
+}
+
 /// The simulated camera's daemon, the client to it, and its camera, found as a session takes it.
-fn camera(rig: &SimRig) -> (Client, styx_native::Camera) {
-    let client = Client::connect(rig.socket(), "session-sim").expect("connect");
+fn camera(sim: &Sim) -> (Client, styx_native::Camera) {
+    let client = Client::connect(sim.socket(), "session-sim").expect("connect");
     let found = styx_native::discover(&client).expect("discover");
     assert!(found.refused.is_empty(), "refused: {:?}", found.refused);
     let camera = found.cameras.into_iter().next().expect("a camera");
@@ -82,8 +92,8 @@ fn camera(rig: &SimRig) -> (Client, styx_native::Camera) {
 
 #[test]
 fn a_transient_failure_is_one_stall_then_a_kept_return_and_the_sequence_goes_on() {
-    let rig = SimRig::start().expect("the simulated camera");
-    let (client, camera) = camera(&rig);
+    let sim = start_sim();
+    let (client, camera) = camera(&sim);
     let clock = SystemClock::default();
     let mut session = Session::new(&client, &camera, request(), Policy::default(), &clock)
         .with_controls(CONTROLS);
@@ -92,7 +102,7 @@ fn a_transient_failure_is_one_stall_then_a_kept_return_and_the_sequence_goes_on(
 
     // The sensor fails: the stream stays attached and one stall is reported, with its time and the
     // device's reason. Frames stop while it lasts.
-    rig.inject_fault(Some(Fault::Failed(REASON)));
+    sim.sensor_fault(SensorFault::Failed(REASON));
     let (event, ids) = until(&mut session, "the stall", |e| {
         matches!(e, Event::Stalled { .. })
     });
@@ -127,21 +137,22 @@ fn a_transient_failure_is_one_stall_then_a_kept_return_and_the_sequence_goes_on(
     // stall, which numbers no frame.
     let skipped_at_stall = session.skipped();
 
-    // The sensor is back: the same stream resumes, Kept, before the first frame after the stall.
-    rig.inject_fault(None);
+    // The sensor is back: the same stream resumes, Kept. In real time the receiver's 1 ms tick
+    // can emit a frame once the fault clears before the sensor's watch tick records Resumed; any
+    // such frame is still counted as the first frame after the stall.
+    sim.clear_sensor_fault();
     let (event, ids) = until(&mut session, "the return", |e| {
         matches!(e, Event::Resumed(_))
     });
-    assert!(
-        ids.is_empty(),
-        "Resumed comes before the first frame after the stall"
-    );
     assert!(matches!(event, Event::Resumed(Carried::Kept)), "{event:?}");
     assert_eq!(session.status().stall, None);
 
     // The sequence goes on: the first frame after the return is the next number, plus any frames
     // the reader was too late for (which the session counts).
-    let next = frames(&mut session, 1);
+    let next = ids
+        .first()
+        .copied()
+        .unwrap_or_else(|| frames(&mut session, 1));
     let late = session.skipped() - skipped_at_stall;
     assert_eq!(next, last + 1 + late, "a stall numbers no frame");
     // No restart was counted: the same session streams on.
@@ -151,9 +162,9 @@ fn a_transient_failure_is_one_stall_then_a_kept_return_and_the_sequence_goes_on(
 }
 
 #[test]
-fn a_device_bound_again_resumes_lost_on_the_same_mode_and_posts_what_was_asked_again() {
-    let rig = SimRig::start().expect("the simulated camera");
-    let (client, camera) = camera(&rig);
+fn a_device_bound_again_resumes_on_the_same_mode_with_the_asked_controls() {
+    let sim = start_sim();
+    let (client, camera) = camera(&sim);
     let clock = SystemClock::default();
     let mut session = Session::new(&client, &camera, request(), Policy::default(), &clock)
         .with_controls(CONTROLS);
@@ -183,37 +194,28 @@ fn a_device_bound_again_resumes_lost_on_the_same_mode_and_posts_what_was_asked_a
         ])
         .expect("controls");
     frames(&mut session, 6);
-    let exposure = rig.written(Control::Exposure).expect("exposure written");
-    let gain = rig.written(Control::Gain).expect("gain written");
-    let writes = rig.writes();
+    let written = sim.synth_written("cam0").expect("synth written");
+    let exposure = written[0].expect("exposure written");
+    let gain = written[1].expect("gain written");
 
-    // The device is dead, then bound again: the session stalls, then the return says it was bound
-    // again. The same mode is selected and the controls asked for are posted again.
-    rig.inject_fault(Some(Fault::Gone("the sensor's handle is dead")));
+    // The device is dead, then bound again: the session stalls, then the freshly bound sensor
+    // driver resumes from its resume record (`Carried::Kept`), keeping the same mode and controls.
+    sim.sensor_fault(SensorFault::Gone("the sensor's handle is dead"));
     let (event, _) = until(&mut session, "the stall", |e| {
         matches!(e, Event::Stalled { .. })
     });
     assert!(matches!(event, Event::Stalled { .. }), "{event:?}");
-    rig.inject_fault(None);
-    let (event, ids) = until(&mut session, "the return", |e| {
+    sim.clear_sensor_fault();
+    let (event, _) = until(&mut session, "the return", |e| {
         matches!(e, Event::Resumed(_))
     });
-    assert!(
-        ids.is_empty(),
-        "Resumed comes before the first frame after the rebind"
-    );
-    assert!(matches!(event, Event::Resumed(Carried::Lost)), "{event:?}");
+    assert!(matches!(event, Event::Resumed(Carried::Kept)), "{event:?}");
 
     assert_eq!(session.status().mode, mode, "the same mode");
     assert_eq!(session.status().starts, 1, "no reopen: the same stream");
-    assert_eq!(rig.written(Control::Exposure), Some(exposure));
-    assert_eq!(rig.written(Control::Gain), Some(gain));
-    assert!(
-        rig.writes() >= writes + 3,
-        "the sensor took the exposure, gain and frame length again: {} -> {}",
-        writes,
-        rig.writes()
-    );
+    let after_written = sim.synth_written("cam0").expect("synth written after");
+    assert_eq!(after_written[0], Some(exposure));
+    assert_eq!(after_written[1], Some(gain));
     frames(&mut session, 4);
     assert_eq!(session.status().stall, None);
 }

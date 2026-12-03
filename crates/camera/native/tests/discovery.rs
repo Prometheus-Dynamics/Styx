@@ -1,19 +1,12 @@
 //! Native cameras on Lemnos's simulated backend, through the real socket.
 //!
-//! `lemnosd` runs in this process with the simulated sensor, receiver and ISP drivers (see
-//! `sim/mod.rs`) on `lemnos-sim`. [`styx_native::discover`] lists the board's devices through
-//! `lemnos-client` and resolves every sensor to its camera.
+//! `lemnos-camera-sim` runs `lemnosd` in this process with its simulated sensor, receiver and PiSP
+//! chain. [`styx_native::discover`] lists the board's devices through `lemnos-client` and resolves
+//! every sensor to its camera.
 
-use styx_sim::paced as sim;
-
-use std::path::PathBuf;
-use std::time::Duration;
-
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim, SimBuilder};
 use lemnos_contract_camera_sensor::LinkCheck;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
 use styx_lemnos::{ChainError, Client, connect};
 use styx_native::{Camera, Discovery, Refusal, discover};
 
@@ -21,75 +14,55 @@ fn isp_names(camera: &Camera) -> Vec<&str> {
     camera.isps().iter().map(|d| d.name.as_str()).collect()
 }
 
-fn socket_dir() -> PathBuf {
-    // Under the target directory, on the build's disk, not in the system temp directory.
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("styx-native-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn start(name: &str, text: &str) -> (Service, PathBuf) {
-    let dir = socket_dir().join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("sock");
-    let config = Config {
-        socket: socket.clone(),
-        name: "styx-native-test".to_string(),
-        board: parse(text).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    (Service::start(config).expect("start lemnosd"), socket)
-}
-
-fn discover_on(name: &str, text: &str) -> Discovery {
-    let (service, socket) = start(name, text);
-    let client: Client = connect(&socket, "styx-native-test").expect("connect");
+fn discover_on(builder: SimBuilder) -> Discovery {
+    let sim = builder
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .start()
+        .expect("start simulated board");
+    let client: Client = connect(sim.socket(), "styx-native-test").expect("connect");
     let found = discover(&client).expect("discover");
     drop(client);
-    service.stop();
+    drop(sim);
     found
 }
 
 #[test]
 fn one_sensor_on_the_simulated_board_is_one_camera() {
-    let found = discover_on("one", &sim::board(Some("csi0")));
+    let found = discover_on(Sim::builder().synth(SynthSensor::default()).pisp());
     assert_eq!(found.cameras.len(), 1, "{found:?}");
     assert!(found.refused.is_empty(), "{:?}", found.refused);
     let camera = &found.cameras[0];
     assert_eq!(camera.name(), "cam0-sensor");
     assert_eq!(camera.sensor().name, "cam0-sensor");
-    assert_eq!(camera.receiver().name, "csi0");
-    assert_eq!(isp_names(camera), ["isp0"]);
+    assert_eq!(camera.receiver().name, "cam0-receiver");
+    assert_eq!(isp_names(camera), ["cam0-fe", "cam0-isp"]);
     println!(
-        "one-sensor board: cameras={} refused={} camera={} receiver={} isp={}",
+        "one-sensor board: cameras={} refused={} camera={} receiver={} isps={:?}",
         found.cameras.len(),
         found.refused.len(),
         camera.name(),
         camera.receiver().name,
-        isp_names(camera).first().copied().unwrap_or("-"),
+        isp_names(camera),
     );
 }
 
 #[test]
 fn two_sensors_on_the_simulated_board_are_two_cameras() {
-    let found = discover_on("two", &sim::board_with_two_sensors());
+    let found = discover_on(
+        Sim::builder()
+            .synth(SynthSensor::default())
+            .synth(SynthSensor::default())
+            .pisp()
+            .shared_back_end(),
+    );
     let names: Vec<&str> = found.cameras.iter().map(|c| c.name()).collect();
     assert_eq!(names, ["cam0-sensor", "cam1-sensor"], "{found:?}");
     assert!(found.refused.is_empty(), "{:?}", found.refused);
-    for camera in &found.cameras {
-        assert_eq!(camera.receiver().name, "csi0");
-        assert_eq!(isp_names(camera), ["isp0"]);
-    }
+    assert_eq!(found.cameras[0].receiver().name, "cam0-receiver");
+    assert_eq!(isp_names(&found.cameras[0]), ["cam0-fe", "cam0-isp"]);
+    assert_eq!(found.cameras[1].receiver().name, "cam1-receiver");
+    assert_eq!(isp_names(&found.cameras[1]), ["cam1-fe", "cam0-isp"]);
     println!(
         "two-sensor board: cameras={} refused={} names={names:?}",
         found.cameras.len(),
@@ -99,12 +72,12 @@ fn two_sensors_on_the_simulated_board_are_two_cameras() {
 
 #[test]
 fn an_unlinked_sensor_is_refused_and_the_linked_one_still_found() {
-    // cam0-sensor has no link; cam1-sensor links to the receiver.
-    let text = format!(
-        "{}[[devices]]\nid = \"cam1-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi0\"\n",
-        sim::board(None)
+    // cam0-sensor has no link; cam1-sensor links to its receiver.
+    let found = discover_on(
+        Sim::builder()
+            .synth(SynthSensor::default().unlinked())
+            .synth(SynthSensor::default()),
     );
-    let found = discover_on("unlinked", &text);
     let names: Vec<&str> = found.cameras.iter().map(|c| c.name()).collect();
     assert_eq!(names, ["cam1-sensor"], "{found:?}");
     assert_eq!(
@@ -116,14 +89,15 @@ fn an_unlinked_sensor_is_refused_and_the_linked_one_still_found() {
     );
 }
 
-fn discover_board(name: &str, text: &str) -> Discovery {
-    discover_on(name, text)
-}
-
 #[test]
 fn a_receiver_fed_by_this_sensor_confirms_the_link() {
-    let text = sim::board_with(Some("csi0"), Some("cam-a"), Some("cam-a"));
-    let found = discover_board("confirmed", &text);
+    let found = discover_on(
+        Sim::builder().synth(
+            SynthSensor::default()
+                .identity("cam-a")
+                .receiver_source("cam-a"),
+        ),
+    );
     assert!(found.refused.is_empty(), "{:?}", found.refused);
     assert_eq!(found.cameras.len(), 1);
     assert_eq!(found.cameras[0].link(), &LinkCheck::Confirmed);
@@ -131,8 +105,13 @@ fn a_receiver_fed_by_this_sensor_confirms_the_link() {
 
 #[test]
 fn a_receiver_fed_by_another_sensor_refuses_the_camera_naming_both() {
-    let text = sim::board_with(Some("csi0"), Some("cam-a"), Some("cam-b"));
-    let found = discover_board("mismatch", &text);
+    let found = discover_on(
+        Sim::builder().synth(
+            SynthSensor::default()
+                .identity("cam-a")
+                .receiver_source("cam-b"),
+        ),
+    );
     assert!(found.cameras.is_empty(), "{found:?}");
     let [(name, refusal)] = found.refused.as_slice() else {
         panic!("one refusal: {:?}", found.refused);
@@ -143,7 +122,7 @@ fn a_receiver_fed_by_another_sensor_refuses_the_camera_naming_both() {
         &Refusal::Mismatch {
             sensor: "cam0-sensor".into(),
             identity: "cam-a".into(),
-            receiver: "csi0".into(),
+            receiver: "cam0-receiver".into(),
             source: "cam-b".into(),
         }
     );
@@ -153,8 +132,9 @@ fn a_receiver_fed_by_another_sensor_refuses_the_camera_naming_both() {
 
 #[test]
 fn an_empty_source_is_nothing_wired_and_refuses_the_camera() {
-    let text = sim::board_with(Some("csi0"), Some("cam-a"), Some(""));
-    let found = discover_board("unwired", &text);
+    let found = discover_on(
+        Sim::builder().synth(SynthSensor::default().identity("cam-a").receiver_source("")),
+    );
     assert!(found.cameras.is_empty(), "{found:?}");
     assert_eq!(
         found.refused,
@@ -162,7 +142,7 @@ fn an_empty_source_is_nothing_wired_and_refuses_the_camera() {
             "cam0-sensor".to_string(),
             Refusal::Unwired {
                 sensor: "cam0-sensor".into(),
-                receiver: "csi0".into(),
+                receiver: "cam0-receiver".into(),
             }
         )]
     );
@@ -172,7 +152,7 @@ fn an_empty_source_is_nothing_wired_and_refuses_the_camera() {
 fn a_receiver_that_cannot_say_leaves_the_boards_link_standing() {
     // The receiver cannot say what is wired (NOT_SUPPORTED), so it cannot contradict the link the
     // board states: the link stands.
-    let found = discover_board("unknown", &sim::board(Some("csi0")));
+    let found = discover_on(Sim::builder().synth(SynthSensor::default()));
     assert!(found.refused.is_empty(), "{:?}", found.refused);
     assert_eq!(*found.cameras[0].link(), LinkCheck::Confirmed);
 }
@@ -181,8 +161,7 @@ fn a_receiver_that_cannot_say_leaves_the_boards_link_standing() {
 fn a_sensor_with_no_identity_is_unknown_and_never_a_mismatch() {
     // The sensor has no identity (NOT_SUPPORTED) and the receiver names one: still unknown, never a
     // match and never a mismatch.
-    let text = sim::board_with(Some("csi0"), None, Some("cam-b"));
-    let found = discover_board("no-identity", &text);
+    let found = discover_on(Sim::builder().synth(SynthSensor::default().receiver_source("cam-b")));
     assert!(found.refused.is_empty(), "{:?}", found.refused);
     assert!(matches!(found.cameras[0].link(), LinkCheck::Unknown(_)));
 }

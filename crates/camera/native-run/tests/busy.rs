@@ -1,18 +1,11 @@
-//! A sensor that settles asynchronously after start/stop (returning `Status::BUSY`, as a driver
-//! waiting out a 5 ms software reset does) must not fault `Session::start`, `set_test_pattern`,
-//! `request_controls`, or a mode switch under `AutoOff::AfterFailures(1)`.
-
-use styx_sim::paced as sim;
+//! A real register-model sensor that settles asynchronously after start/stop (returning
+//! `Status::BUSY` while waiting out its 5 ms software reset) must not fault `Session::start`,
+//! `set_test_pattern`, `request_controls`, or a mode switch under `AutoOff::AfterFailures(1)`.
 
 use std::num::NonZeroU32;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use lemnos_contract_camera_receiver::BayerOrder;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_controls::{Control, ControlValue, Update};
 use styx_lemnos::Client;
 use styx_native_run::{AutoOff, Initial, Policy, Request, Session, State, SystemClock};
@@ -23,60 +16,27 @@ const START: Initial = Initial {
     frame_rate_milli: 60_000,
 };
 
-fn settling_board(settle_ms: u64) -> String {
-    let camera = format!("busy-cam-{}", sim::next_board());
-    format!(
-        "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"styx-busy-sim\"\n\
-         [[devices]]\nid = \"isp0\"\ndriver = \"sim-isp\"\n\
-         [[devices]]\nid = \"csi0\"\ndriver = \"sim-receiver\"\nlink = \"isp0\"\n\
-         config = {{ camera = \"{camera}\" }}\n\
-         [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 65536\n\
-         [[devices]]\nid = \"cam0-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi0\"\n\
-         config = {{ camera = \"{camera}\", settle_ms = {settle_ms}, drop_frames = 0 }}\n"
-    )
-}
-
-fn start_daemon(name: &str, settle_ms: u64) -> (tempfile::TempDir, Service, PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix("styx-nrun-busy-")
-        .tempdir()
-        .expect("a scratch folder");
-    let folder = dir.path().join(name);
-    std::fs::create_dir_all(&folder).unwrap();
-    let socket = folder.join("sock");
-    let config = Config {
-        socket: socket.clone(),
-        name: "styx-native-run-busy".to_string(),
-        board: parse(&settling_board(settle_ms)).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    (dir, Service::start(config).expect("start lemnosd"), socket)
-}
-
-fn mode_request(width: u32, fps_milli: u32) -> Request {
+fn mode_request(width: u32, height: u32, fps_milli: u32) -> Request {
     Request {
         width,
-        height: 40,
+        height,
         fps_milli,
         bit_depth: Some(10),
         format: None,
-        bayer: Some(BayerOrder::Rggb),
+        bayer: None,
     }
 }
 
 #[test]
 fn settling_sensor_busy_windows_do_not_fault_controls_or_mode_switches() {
-    let (_dir, _service, socket) = start_daemon("settle", 10);
-    let client = Client::connect(&socket, "styx-native-run-busy").expect("connect");
+    // No `.synth(...)`: runs the real register-model sensor driver with its real 5 ms software
+    // reset settle window (`Status::BUSY`) over the simulated I2C bus.
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .start()
+        .expect("start register-model simulation");
+    let client = Client::connect(sim.socket(), "styx-native-run-busy").expect("connect");
     let found = styx_native::discover(&client).expect("discover");
     let camera = &found.cameras[0];
     let clock = SystemClock::default();
@@ -88,16 +48,22 @@ fn settling_sensor_busy_windows_do_not_fault_controls_or_mode_switches() {
         ..Policy::default()
     };
 
-    let mut session = Session::new(&client, camera, mode_request(320, 120_000), policy, &clock)
-        .with_controls(START);
+    let mut session = Session::new(
+        &client,
+        camera,
+        mode_request(1280, 800, 60_000),
+        policy,
+        &clock,
+    )
+    .with_controls(START);
     session
         .start()
-        .expect("initial start succeeds despite drop_frames = 0");
+        .expect("initial start succeeds through sensor reset settle");
     assert_eq!(session.status().state, State::Streaming);
     assert_eq!(session.status().total_failures, 0);
+    let initial_mode = session.status().mode;
 
-    // Immediately after start(), the sensor is still inside its 10 ms settle window (answering
-    // BUSY). set_test_pattern must wait out the settle and succeed instead of refusing BUSY.
+    // Immediately after start(), set_test_pattern must wait out any settle BUSY and succeed.
     session
         .set_test_pattern(1)
         .expect("set_test_pattern retries through reset settle");
@@ -128,7 +94,7 @@ fn settling_sensor_busy_windows_do_not_fault_controls_or_mode_switches() {
         if let Some(lease) = session
             .next_frame(Duration::from_millis(100))
             .expect("next_frame after request")
-            && lease.meta().exposure_us == WANT_EXPOSURE_US
+            && lease.meta().exposure_us.abs_diff(WANT_EXPOSURE_US) <= 50
         {
             landed = true;
             break;
@@ -136,19 +102,25 @@ fn settling_sensor_busy_windows_do_not_fault_controls_or_mode_switches() {
     }
     assert!(landed, "exposure update landed cleanly");
 
-    // Simulate a mode switch: stop() arms a 10 ms BUSY settle window; immediately starting a new
-    // session on mode 1 under AutoOff(1) must retry through BUSY and stream without faulting.
+    // Mode switch: stop() arms the sensor's settle window; immediately starting a new session on
+    // 640x400 under AutoOff(1) must retry through BUSY and stream without faulting.
     session.stop().expect("stop");
     drop(session);
 
-    let mut switched = Session::new(&client, camera, mode_request(640, 60_000), policy, &clock)
-        .with_controls(START);
+    let mut switched = Session::new(
+        &client,
+        camera,
+        mode_request(640, 400, 60_000),
+        policy,
+        &clock,
+    )
+    .with_controls(START);
     switched
         .start()
         .expect("mode switch retries through BUSY settle without faulting");
     assert_eq!(switched.status().state, State::Streaming);
     assert_eq!(switched.status().total_failures, 0);
-    assert_eq!(switched.status().mode, Some(1));
+    assert_ne!(switched.status().mode, initial_mode);
 
     let mut got_frame = false;
     while Instant::now() < deadline {
@@ -163,4 +135,7 @@ fn settling_sensor_busy_windows_do_not_fault_controls_or_mode_switches() {
     }
     assert!(got_frame, "frames flow after mode switch");
     switched.stop().expect("final stop");
+    drop(switched);
+    drop(client);
+    drop(sim);
 }

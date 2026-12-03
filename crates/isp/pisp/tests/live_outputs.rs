@@ -1,46 +1,20 @@
 //! The outputs changed on the open back end (`LiveIsp::set_outputs`): the service's run-time output
 //! change keeps the ISP's session and streams. Jobs after the change make the new outputs; a change
 //! the streams cannot hold, or of the input, is refused and the outputs before run on.
-//!
-//! Its own process: the sim ISP's job record and knobs are process-wide.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
 use styx_frame::{BufferSize, FrameEntry, FrameLease, FramePool, packed_layouts};
 use styx_lemnos::Client;
 use styx_pisp::pisp::format::{compute_stride_align, formats};
 use styx_pisp::pisp::uapi::{BayerOrder, ImageFormatConfig};
 use styx_pisp::{Geometry, IspSettings, LiveIsp, LiveJob, Output};
-use styx_sim::pisp_be as sim;
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
-
-fn start() -> (tempfile::TempDir, Service, PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix("styx-pisp-")
-        .tempdir()
-        .expect("a scratch folder");
-    let socket = dir.path().join("sock");
-    let config = Config {
-        socket: socket.clone(),
-        name: "styx-pisp-outputs".to_string(),
-        board: parse(&sim::board(styx_sim::memory::Memory::Shared)).expect("board"),
-        drivers: vec![entry::<sim::SimPisp>()],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(500),
-            ..Options::default()
-        },
-    };
-    (dir, Service::start(config).expect("start lemnosd"), socket)
-}
 
 fn input_image() -> ImageFormatConfig {
     let mut f = ImageFormatConfig {
@@ -73,7 +47,7 @@ fn geometry() -> Geometry {
         bayer: BayerOrder::Rggb,
         outputs: [
             output(FourCc::NV12, WIDTH, HEIGHT, ColorSpace::Bt601, 64),
-            output(FourCc::RGB3, 640, 400, ColorSpace::Srgb, 64),
+            output(FourCc::RGB3, 320, 200, ColorSpace::Srgb, 64),
         ],
         tdn: Some(input_image()),
         slice_at: None,
@@ -95,7 +69,6 @@ fn raw_frame(pool: &FramePool<()>, identity: u64) -> FrameLease<()> {
     lease
 }
 
-/// The first recorded settings of the controller's recording: any valid frame will do here.
 fn settings() -> (IspSettings, f64) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../algo/controller/tests/data/dev-expected.jsonl");
@@ -149,22 +122,27 @@ fn with_outputs(o0: (FourCc, u32, u32), o1: (FourCc, u32, u32)) -> Geometry {
 
 #[test]
 fn the_outputs_change_on_the_open_isp_and_a_change_it_cannot_hold_leaves_them() {
-    let (_dir, _service, socket) = start();
-    let client = Client::connect(&socket, "styx-pisp-outputs").expect("connect");
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .pisp()
+        .start()
+        .expect("start simulated PiSP");
+    let client = Client::connect(sim.socket(), "styx-pisp-outputs").expect("connect");
     let device = client
         .list()
         .expect("list")
         .into_iter()
-        .find(|d| d.name == "isp0")
-        .expect("the simulated ISP");
+        .find(|d| d.name == "cam0-isp")
+        .expect("the simulated PiSP back end");
     let pool: FramePool<()> =
         FramePool::host(4, BufferSize::new(input_len(), 0)).expect("raw pool");
     let mut live =
-        LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(2)).expect("open");
+        LiveIsp::open(&client, &device, &geometry(), Duration::from_secs(5)).expect("open");
     let first = one_job(&mut live, &pool, 0, "before");
     assert_eq!(
         sizes(&first),
-        [(FourCc::NV12, WIDTH, HEIGHT), (FourCc::RGB3, 640, 400)]
+        [(FourCc::NV12, WIDTH, HEIGHT), (FourCc::RGB3, 320, 200)]
     );
     drop(first);
 
@@ -173,20 +151,20 @@ fn the_outputs_change_on_the_open_isp_and_a_change_it_cannot_hold_leaves_them() 
     let (settings, exposure) = settings();
     live.post(2, &settings, exposure, &raw_frame(&pool, 2))
         .expect("post 2");
-    let half = with_outputs((FourCc::NV12, 640, 400), (FourCc::RGB3, 640, 400));
+    let half = with_outputs((FourCc::NV12, 640, 400), (FourCc::RGB3, 320, 200));
     live.set_outputs(&half).expect("half-size outputs");
     assert_eq!(live.in_flight(), 0, "the job in flight was waited for");
     for identity in 3..8 {
         let job = one_job(&mut live, &pool, identity, "after");
         assert_eq!(
             sizes(&job),
-            [(FourCc::NV12, 640, 400), (FourCc::RGB3, 640, 400)]
+            [(FourCc::NV12, 640, 400), (FourCc::RGB3, 320, 200)]
         );
     }
     drop(held);
 
     // Larger than the streams' buffers: refused before anything stops.
-    let too_big = with_outputs((FourCc::RGB3, 4096, 4096), (FourCc::RGB3, 640, 400));
+    let too_big = with_outputs((FourCc::RGB3, 4096, 4096), (FourCc::RGB3, 320, 200));
     let refused = live
         .set_outputs(&too_big)
         .expect_err("larger than the stream's buffers");
@@ -200,9 +178,11 @@ fn the_outputs_change_on_the_open_isp_and_a_change_it_cannot_hold_leaves_them() 
     let job = one_job(&mut live, &pool, 8, "after the refusals");
     assert_eq!(
         sizes(&job),
-        [(FourCc::NV12, 640, 400), (FourCc::RGB3, 640, 400)],
+        [(FourCc::NV12, 640, 400), (FourCc::RGB3, 320, 200)],
         "the outputs before run on"
     );
     drop(job);
     live.stop().expect("stop");
+    drop(client);
+    drop(sim);
 }

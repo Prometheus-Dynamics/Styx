@@ -1,7 +1,5 @@
-//! The service on the simulated backend: `lemnosd` in this process on `lemnos-sim`, with two
-//! simulated cameras on one daemon, served through the control socket.
-
-use styx_sim::paced as sim;
+//! The service on Lemnos's simulated backend: `lemnos-camera-sim` in this process, with two
+//! synthetic cameras on one daemon, served through the control socket.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -13,11 +11,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::{SynthMode, SynthSensor};
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use lemnos_contract_camera_sensor::frame_length_for_fps_milli;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
 use styx_controls::FrameMetadata;
 use styx_frame::{FrameLease, copy_counters};
 use styx_native_run::Clock;
@@ -25,10 +21,10 @@ use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
 use styx_service::{Config, Deps, Discard, Listers, Outlet, Outlets, Service, camera_socket};
 use styx_socket::{ReadError, Reader, StreamEnd};
 
-/// Two complete chains (sensor, receiver, ISP each) on one daemon.
-/// Mode 0's shortest frame in the double (asked at 120 fps, the contract's whole line nearest that
-/// rate), and the exposure ceiling that frame gives: (frame - the mode's margin of 25 lines) at its
-/// 9.1 us line, rounded to the microsecond.
+/// Two complete chains (sensor and receiver each) on one daemon.
+/// Mode 0's shortest frame in the synthetic sensor (asked at 120 fps, the contract's whole line
+/// nearest that rate), and the exposure ceiling that frame gives: (frame - the mode's margin of 25
+/// lines) at its 9.1 us line, rounded to the microsecond.
 fn mode0_shortest() -> (u32, u32) {
     let (lines, _) =
         frame_length_for_fps_milli(9_100_000, 0, 1, u32::MAX, 120_000).expect("a frame");
@@ -39,25 +35,9 @@ fn mode0_shortest() -> (u32, u32) {
     )
 }
 
-/// Two cameras, each with its own receiver and ISP. Each call names its cameras' frame clocks
-/// uniquely, so the tests of this binary (which run in one process) do not share one.
+/// Placeholder kept so every test's `daemon(&socket, &two_cameras())` call site stays readable.
 fn two_cameras() -> String {
-    let n = sim::next_board();
-    format!(
-        "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"sim-cameras\"\n\
-         [[devices]]\nid = \"isp0\"\ndriver = \"sim-isp\"\n\
-         [[devices]]\nid = \"csi0\"\ndriver = \"sim-receiver\"\nlink = \"isp0\"\n\
-         config = {{ camera = \"cam0-{n}\" }}\n\
-         [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-         [[devices]]\nid = \"cam0-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi0\"\n\
-         config = {{ camera = \"cam0-{n}\" }}\n\
-         [[devices]]\nid = \"isp1\"\ndriver = \"sim-isp\"\n\
-         [[devices]]\nid = \"csi1\"\ndriver = \"sim-receiver\"\nlink = \"isp1\"\n\
-         config = {{ camera = \"cam1-{n}\" }}\n\
-         [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-         [[devices]]\nid = \"cam1-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi1\"\n\
-         config = {{ camera = \"cam1-{n}\" }}\n"
-    )
+    String::new()
 }
 
 /// A scratch folder for one test, removed when the guard drops.
@@ -68,24 +48,44 @@ fn test_dir() -> tempfile::TempDir {
         .expect("a scratch folder")
 }
 
-/// Starts lemnosd at `socket` with the board text.
-fn daemon(socket: &Path, text: &str) -> LemnosDaemon {
-    let config = DaemonConfig {
-        socket: socket.to_path_buf(),
-        name: "styx-service-test".to_string(),
-        board: parse(text).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    LemnosDaemon::start(config).expect("start lemnosd")
+/// A running simulated Lemnos daemon symlinked at the test's socket path (so dropping and
+/// restarting it reuses the same socket path).
+struct SimDaemon {
+    _sim: Sim,
+    link: PathBuf,
+}
+
+impl Drop for SimDaemon {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.link);
+    }
+}
+
+/// Two-mode synthetic sensor matching the service tests' expectations (320x40@120 and 640x40@60).
+fn sim_sensor() -> SynthSensor {
+    SynthSensor::default()
+        .modes(vec![
+            SynthMode::new(320, 40, 120_000),
+            SynthMode::new(640, 40, 60_000),
+        ])
+        .expect("valid synthetic modes")
+}
+
+/// Starts a two-camera simulated Lemnos daemon symlinked at `socket`.
+fn daemon(socket: &Path, _text: &str) -> SimDaemon {
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(sim_sensor())
+        .synth(sim_sensor())
+        .start()
+        .expect("start simulated cameras");
+    let _ = std::fs::remove_file(socket);
+    std::os::unix::fs::symlink(sim.socket(), socket).expect("symlink daemon socket");
+    SimDaemon {
+        _sim: sim,
+        link: socket.to_path_buf(),
+    }
 }
 
 /// A clock that records each backoff wait and returns after a short real pause, so a failing
@@ -1481,7 +1481,7 @@ fn a_native_cameras_controls_are_its_modes_ranges_with_its_test_patterns_and_a_c
             .iter()
             .map(|e| (e.value, e.label.clone()))
             .collect::<Vec<_>>(),
-        (0..=i64::from(sim::TEST_PATTERNS))
+        (0..=i64::from(lemnos_camera_sim::synth::TEST_PATTERNS))
             .map(|v| (v, None))
             .collect::<Vec<_>>()
     );

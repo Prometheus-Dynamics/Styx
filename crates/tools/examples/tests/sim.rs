@@ -3,10 +3,17 @@
 
 use std::process::{Command, Output};
 
-/// The built example `name`. `cargo test` builds the examples into `target/<profile>/examples`,
-/// next to this test's `deps` directory.
+/// The built example `name`. Cargo puts examples in `<target>/<profile>/examples`; under the
+/// classic layout `current_exe()` is in `<profile>/deps`, and under `build-dir-new-layout` it is
+/// in `<profile>/build/<pkg>/<hash>/out`, so walk ancestors to find `examples/<name>`.
 fn example(name: &str) -> String {
     let test = std::env::current_exe().expect("the test binary's path");
+    for ancestor in test.ancestors().skip(1) {
+        let candidate = ancestor.join("examples").join(name);
+        if candidate.is_file() {
+            return candidate.display().to_string();
+        }
+    }
     let profile = test
         .parent()
         .and_then(|deps| deps.parent())

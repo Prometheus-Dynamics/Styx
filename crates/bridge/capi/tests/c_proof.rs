@@ -11,36 +11,19 @@
 //! The C half does not run, with the reason recorded, when there is no C compiler; the Rust half
 //! always runs.
 
-use styx_sim::paced as sim;
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_native_run::SystemClock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
 use styx_service::{Config, Daemon, Deps, Discard, Listers, Service};
 
 /// The camera the proof opens: the first of the two simulated cameras.
 const CAMERA: &str = "lemnos:cam0-sensor";
-
-fn two_cameras() -> String {
-    "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"sim-cameras\"\n\
-     [[devices]]\nid = \"isp0\"\ndriver = \"sim-isp\"\n\
-     [[devices]]\nid = \"csi0\"\ndriver = \"sim-receiver\"\nlink = \"isp0\"\n\
-     [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-     [[devices]]\nid = \"cam0-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi0\"\n\
-     [[devices]]\nid = \"isp1\"\ndriver = \"sim-isp\"\n\
-     [[devices]]\nid = \"csi1\"\ndriver = \"sim-receiver\"\nlink = \"isp1\"\n\
-     [devices.streams.frames]\nbuffers = 8\nbuffer_bytes = 32000\n\
-     [[devices]]\nid = \"cam1-sensor\"\ndriver = \"sim-sensor\"\nlink = \"csi1\"\n"
-        .to_string()
-}
 
 fn test_dir(_name: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -49,23 +32,14 @@ fn test_dir(_name: &str) -> tempfile::TempDir {
         .expect("a scratch folder")
 }
 
-fn daemon(socket: &Path) -> LemnosDaemon {
-    let config = DaemonConfig {
-        socket: socket.to_path_buf(),
-        name: "styx-capi-test".to_string(),
-        board: parse(&two_cameras()).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    LemnosDaemon::start(config).expect("start lemnosd")
+fn daemon() -> Sim {
+    Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default())
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated cameras")
 }
 
 #[derive(Debug)]
@@ -410,14 +384,14 @@ fn deep(mode: &str, socket: &Path) {
             if i == 0 {
                 first = info.id;
                 size = (info.width, info.height);
-                // The buffer as a descriptor: the simulated camera's frames are a memfd.
+                // The buffer as a descriptor: the reference board declares dma-buf frames.
                 let (mut fd, mut offset, mut len, mut kind) = (-1, 0, 0, 0);
                 ok(
                     styx_frame_fd(frame, &mut fd, &mut offset, &mut len, &mut kind),
                     "styx_frame_fd",
                 );
                 assert!(fd >= 0 && len > 0, "a descriptor names the buffer");
-                assert_eq!((kind, info.memory_kind), (MEMORY_MEMFD, MEMORY_MEMFD));
+                assert_eq!((kind, info.memory_kind), (MEMORY_DMABUF, MEMORY_DMABUF));
             } else {
                 assert!(info.id > last, "frame ids are strictly in order");
                 gaps += info.id - last - 1;
@@ -677,17 +651,16 @@ fn gain_value(value: u32) -> styx_capi::StyxControlValue {
 #[test]
 fn the_c_surface_opens_the_simulated_camera_in_process_and_gets_ordered_frames() {
     let dir = test_dir("local");
-    let socket = dir.path().join("lemnos.sock");
-    let _lemnos = daemon(&socket);
-    c_caller(dir.path(), "local", &socket);
-    deep("local", &socket);
+    let sim = daemon();
+    c_caller(dir.path(), "local", sim.socket());
+    deep("local", sim.socket());
 }
 
 #[test]
 fn the_c_surface_opens_the_same_camera_over_the_service_socket_and_gets_ordered_frames() {
     let dir = test_dir("service");
-    let lemnos_socket = dir.path().join("lemnos.sock");
-    let _lemnos = daemon(&lemnos_socket);
+    let sim = daemon();
+    let lemnos_socket = sim.socket().to_path_buf();
 
     let text = format!(
         "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\

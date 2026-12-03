@@ -1,18 +1,24 @@
-//! Stills from the simulated camera: the DNG reads back with the frame's samples and tags, the
-//! processed picture is full size, and a standard reader opens the DNG when one is installed.
+//! Stills from Lemnos's simulated camera: the DNG reads back with the frame's samples and tags,
+//! the processed picture is full size, and a standard reader opens the DNG when one is installed.
 
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
+use lemnos_contract_camera_receiver::{CameraReceiver, Packing};
+use lemnos_contract_camera_sensor::CameraSensor;
+use lemnos_contract_sim_camera::SimCamera as SimControl;
 use styx_aaa::Tuning;
 use styx_aaa::tuning::{AwbTuning, CcmTuning, CtCcm};
+use styx_controls::FrameMetadata;
 use styx_dng::color::{Illuminant, ccm_from_color_matrix};
 use styx_dng::{CfaPattern, read_dng};
 use styx_format::FourCc;
 use styx_frame::FrameLease;
+use styx_lemnos::{Client, find_chain, open_frames};
 use styx_settings::IspSettings;
-use styx_sim::{Scene, SimCamera, SimFrame};
 use styx_still::{Context, StillRequest, serve};
 
 /// The simulated camera's mode 0: 320 by 40.
@@ -25,14 +31,76 @@ fn settings() -> IspSettings {
     isp
 }
 
-/// The first frame the camera gives (the stream's first frames can be late).
-fn first_frame(camera: &mut SimCamera) -> SimFrame {
-    for _ in 0..200 {
-        if let Some(frame) = camera.next(Duration::from_millis(100)).expect("frame") {
-            return frame;
-        }
+/// One captured frame from Lemnos's synthetic camera, with its dimensions and metadata.
+struct Captured {
+    lease: FrameLease,
+    meta: FrameMetadata,
+    width: u32,
+    height: u32,
+    _sim: Sim,
+}
+
+fn capture_frame() -> Captured {
+    let sim = Sim::builder()
+        .pace(Pace::Lockstep)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated camera");
+    let client = Client::connect(sim.socket(), "styx-still-test").expect("connect");
+    let chain = find_chain(&client.list().expect("list")).expect("chain");
+    let mut sensor = client
+        .open::<dyn CameraSensor>(&chain.sensor.name)
+        .expect("sensor");
+    let mut receiver = client
+        .open::<dyn CameraReceiver>(&chain.receiver.name)
+        .expect("receiver");
+    let mut control = client
+        .open::<dyn SimControl>("sim-control")
+        .expect("sim-control");
+    let mode = sensor.mode(MODE).expect("mode 0");
+    sensor.select_mode(MODE).expect("select_mode");
+    let layout = receiver
+        .configure(mode.link, Packing::Packed)
+        .expect("configure");
+    let mut frames = open_frames(
+        &client,
+        chain.receiver.index,
+        "frames",
+        FourCc::RGGB10P,
+        layout.width,
+        layout.height,
+    )
+    .expect("open frames");
+    receiver.start().expect("receiver start");
+    sensor.start().expect("sensor start");
+
+    let id = control.grant(0).expect("grant frame 0");
+    let lease = frames
+        .next(Duration::from_secs(5))
+        .expect("next frame")
+        .expect("a frame");
+    assert_eq!(lease.id(), id);
+    let latched = control.latched(0, id, 1_000).expect("latched");
+    let exposure_us =
+        (u64::from(latched.exposure) * u64::from(mode.line_time_ps) + 8_000_000) / 16_000_000;
+    let gain_milli = (u64::from(latched.analogue_gain) * 1_000 + 8) / 16;
+    let meta = FrameMetadata {
+        sensor_timestamp_ns: lease.timestamp_ns(),
+        exposure_us: exposure_us as u32,
+        analogue_gain_milli: gain_milli as u32,
+        digital_gain_milli: 1_000,
+        ..FrameMetadata::default()
+    };
+    let _ = sensor.stop();
+    let _ = receiver.stop();
+    Captured {
+        lease,
+        meta,
+        width: layout.width,
+        height: layout.height,
+        _sim: sim,
     }
-    panic!("the simulated camera gave no frame");
 }
 
 /// The frame's 10-bit samples, decoded here from `pRAA` (independently of the crate under test).
@@ -55,27 +123,26 @@ fn praa_samples(frame: &FrameLease<()>, width: u32, height: u32) -> Vec<u16> {
 
 #[test]
 fn a_raw_still_from_the_simulated_camera_reads_back_equal() {
-    let mut camera = SimCamera::start(Scene::Pattern, MODE).expect("simulated camera");
-    let frame = first_frame(&mut camera);
-    let (width, height) = (camera.width(), camera.height());
+    let cap = capture_frame();
+    let (width, height) = (cap.width, cap.height);
     let isp = settings();
     let tuning = Tuning::default();
     let ctx = Context {
         isp: &isp,
         tuning: &tuning,
-        model: "styx-sim",
-        unique_camera_model: "Styx styx-sim",
+        model: "synth-sim",
+        unique_camera_model: "Styx synth-sim",
     };
 
-    let still = serve(&StillRequest::raw(), frame.lease(), frame.meta(), &ctx).expect("a still");
-    assert_eq!(still.sequence, frame.id());
-    assert_eq!(still.timestamp_ns, frame.timestamp_ns());
+    let still = serve(&StillRequest::raw(), &cap.lease, &cap.meta, &ctx).expect("a still");
+    assert_eq!(still.sequence, cap.lease.id());
+    assert_eq!(still.timestamp_ns, cap.lease.timestamp_ns());
     assert!(still.picture.is_none());
     let bytes = still.dng.expect("a DNG");
     let file = read_dng(&bytes).expect("the DNG reads back");
 
     assert_eq!((file.width, file.height), (width, height));
-    assert_eq!(file.samples, praa_samples(frame.lease(), width, height));
+    assert_eq!(file.samples, praa_samples(&cap.lease, width, height));
     assert_eq!(file.cfa, Some(CfaPattern::Rggb));
     assert_eq!(file.white_level, vec![1023]);
     for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -86,10 +153,10 @@ fn a_raw_still_from_the_simulated_camera_reads_back_equal() {
         assert!((got - want).abs() < 1e-5, "neutral {neutral:?}");
     }
     let exposure = file.exposure_time.expect("an exposure time");
-    assert!((exposure - f64::from(frame.meta().exposure_us) / 1e6).abs() < 1e-9);
+    assert!((exposure - f64::from(cap.meta.exposure_us) / 1e6).abs() < 1e-9);
     assert_eq!(file.iso, Some(100));
-    assert_eq!(file.model.as_deref(), Some("styx-sim"));
-    assert_eq!(file.unique_camera_model.as_deref(), Some("Styx styx-sim"));
+    assert_eq!(file.model.as_deref(), Some("synth-sim"));
+    assert_eq!(file.unique_camera_model.as_deref(), Some("Styx synth-sim"));
     assert_eq!(file.baseline_exposure, Some(0.0));
     // No AWB curve in the tuning: one calibration, the shot's own CCM and neutral.
     assert_eq!(file.calibrations.len(), 1);
@@ -116,16 +183,15 @@ fn a_tuned_calibration_reads_back_as_its_ccm() {
         }),
         ..Tuning::default()
     };
-    let mut camera = SimCamera::start(Scene::Pattern, MODE).expect("simulated camera");
-    let frame = first_frame(&mut camera);
+    let cap = capture_frame();
     let isp = settings();
     let ctx = Context {
         isp: &isp,
         tuning: &tuning,
-        model: "styx-sim",
+        model: "synth-sim",
         unique_camera_model: "",
     };
-    let bytes = serve(&StillRequest::raw(), frame.lease(), frame.meta(), &ctx)
+    let bytes = serve(&StillRequest::raw(), &cap.lease, &cap.meta, &ctx)
         .expect("a still")
         .dng
         .expect("a DNG");
@@ -147,21 +213,20 @@ fn a_tuned_calibration_reads_back_as_its_ccm() {
 
 #[test]
 fn a_processed_still_is_a_full_size_picture() {
-    let mut camera = SimCamera::start(Scene::Pattern, MODE).expect("simulated camera");
-    let frame = first_frame(&mut camera);
-    let (width, height) = (camera.width(), camera.height());
+    let cap = capture_frame();
+    let (width, height) = (cap.width, cap.height);
     let isp = settings();
     let tuning = Tuning::default();
     let ctx = Context {
         isp: &isp,
         tuning: &tuning,
-        model: "styx-sim",
+        model: "synth-sim",
         unique_camera_model: "",
     };
     let rgb = serve(
         &StillRequest::processed(FourCc::RGB3),
-        frame.lease(),
-        frame.meta(),
+        &cap.lease,
+        &cap.meta,
         &ctx,
     )
     .expect("an RGB still")
@@ -176,8 +241,8 @@ fn a_processed_still_is_a_full_size_picture() {
 
     let nv12 = serve(
         &StillRequest::processed(FourCc::NV12),
-        frame.lease(),
-        frame.meta(),
+        &cap.lease,
+        &cap.meta,
         &ctx,
     )
     .expect("an NV12 still")
@@ -187,8 +252,8 @@ fn a_processed_still_is_a_full_size_picture() {
 
     let both = serve(
         &StillRequest::both(FourCc::RGB3),
-        frame.lease(),
-        frame.meta(),
+        &cap.lease,
+        &cap.meta,
         &ctx,
     )
     .expect("both");
@@ -201,18 +266,17 @@ fn a_processed_still_is_a_full_size_picture() {
 /// with the reason recorded, when neither is installed.
 #[test]
 fn a_still_opens_in_a_standard_reader() {
-    let mut camera = SimCamera::start(Scene::Pattern, MODE).expect("simulated camera");
-    let frame = first_frame(&mut camera);
-    let (width, height) = (camera.width(), camera.height());
+    let cap = capture_frame();
+    let (width, height) = (cap.width, cap.height);
     let isp = settings();
     let tuning = Tuning::default();
     let ctx = Context {
         isp: &isp,
         tuning: &tuning,
-        model: "styx-sim",
+        model: "synth-sim",
         unique_camera_model: "",
     };
-    let bytes = serve(&StillRequest::raw(), frame.lease(), frame.meta(), &ctx)
+    let bytes = serve(&StillRequest::raw(), &cap.lease, &cap.meta, &ctx)
         .expect("a still")
         .dng
         .expect("a DNG");

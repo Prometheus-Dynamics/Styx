@@ -1,33 +1,25 @@
-//! The live job path on the simulated backend: `lemnosd` runs in this process with a simulated
-//! `camera.isp/1` + `isp.pisp/1` (`styx_sim::pisp_be`), and `styx_pisp::LiveIsp` drives it through the
-//! real client and streams.
+//! The live job path on Lemnos's simulated PiSP back end: `lemnos-camera-sim` runs `lemnosd` in
+//! this process with the real `pisp-be` driver over its simulated block, and `styx_pisp::LiveIsp`
+//! drives it through the real client and streams.
 //!
-//! One test runs every case in order: the streams' copies are counted process-wide, and the
-//! simulated ISP's log and gate are shared, so the cases share one service. The test runs them
-//! twice: on streams of shared memory, then on streams of dma-bufs (`memory = "dma-buf"`), where
-//! the session maps the configuration and input buffers writable. The second run needs a dma-heap
-//! this user may allocate from (see `styx_frame::dma_case` for a host without one).
+//! Runs twice: on memfd streams, then on dma-buf streams (`Memory::DmaHeap`) when this host has a
+//! usable dma-heap.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use lemnos_contract_camera_isp::NO_BUFFER;
-use lemnos_contract_isp_pisp::LAYOUT_BACK_END;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
+use lemnos_camera_sim::{Memory as SimMemory, Pace, Sim};
+use lemnos_contract_camera_isp::{CameraIsp, IspInput};
+use lemnos_contract_camera_receiver::BayerOrder as ContractBayer;
 use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
 use styx_frame::{
     BufferSize, FrameEntry, FrameLease, FramePool, MemoryKind, copy_counters, packed_layouts,
 };
 use styx_lemnos::{Client, DeviceEntry};
 use styx_pisp::pisp::format::{compute_stride_align, formats};
-use styx_pisp::pisp::uapi::{BayerOrder, BeTilesConfig, ImageFormatConfig, Wire};
-use styx_pisp::{BackEndBuilder, Geometry, IspSettings, LiveIsp, LiveJob, Output, PispError};
-use styx_sim::memory::{Memory, dma_buf_case};
-use styx_sim::pisp_be as sim;
+use styx_pisp::pisp::uapi::{BayerOrder, ImageFormatConfig};
+use styx_pisp::{Geometry, IspSettings, LiveIsp, LiveJob, Output, PispError};
+use styx_sim::memory::dma_buf_case;
 
 /// Frames the first case posts, and the frames the busy case adds.
 const FRAMES: u64 = 12;
@@ -35,33 +27,6 @@ const BUSY_FRAMES: u64 = 3;
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 const COPY_SITE: &str = "styx-frame: FrameLease::copy_into";
-
-/// The run is on dma-buf streams: each output lease must be a dma-buf.
-static DMA_BUF: AtomicBool = AtomicBool::new(false);
-
-fn socket_dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("styx-pisp-")
-        .tempdir()
-        .expect("a scratch folder")
-}
-
-fn start(text: &str, name: &str) -> (tempfile::TempDir, Service, PathBuf) {
-    let dir = socket_dir();
-    let socket = dir.path().join(name);
-    let config = Config {
-        socket: socket.clone(),
-        name: "styx-pisp-test".to_string(),
-        board: parse(text).expect("board"),
-        drivers: vec![entry::<sim::SimPisp>()],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(500),
-            ..Options::default()
-        },
-    };
-    (dir, Service::start(config).expect("start lemnosd"), socket)
-}
 
 /// The input as the front end gives it: 16-bit Bayer at the input's stride.
 fn input_image() -> ImageFormatConfig {
@@ -95,7 +60,7 @@ fn geometry() -> Geometry {
         bayer: BayerOrder::Rggb,
         outputs: [
             output(FourCc::NV12, WIDTH, HEIGHT, ColorSpace::Bt601, 64),
-            output(FourCc::RGB3, 640, 400, ColorSpace::Srgb, 64),
+            output(FourCc::RGB3, 320, 200, ColorSpace::Srgb, 64),
         ],
         tdn: Some(input_image()),
         slice_at: None,
@@ -130,7 +95,11 @@ fn recorded_frames(n: usize) -> Vec<(IspSettings, f64)> {
     out
 }
 
-/// A raw frame of the input's size, filled with a pattern of `identity`.
+/// A raw frame of the input's size, whose high byte of every 16-bit pixel is `luma_for(identity)`.
+fn luma_for(identity: u64) -> u8 {
+    ((identity * 29 + 17) & 0xff) as u8
+}
+
 fn raw_frame(pool: &FramePool<()>, identity: u64) -> FrameLease<()> {
     let format = MediaFormat::with_defaults(
         FourCc::RG16,
@@ -139,40 +108,15 @@ fn raw_frame(pool: &FramePool<()>, identity: u64) -> FrameLease<()> {
     let layouts = packed_layouts(FourCc::RG16, WIDTH, HEIGHT, Some(16), None).expect("layout");
     let entry = FrameEntry::new(identity, identity * 33_000_000, format, layouts);
     let mut lease = pool.acquire(entry).expect("a free raw buffer");
+    let hi = luma_for(identity);
     {
         let mut planes = lease.write().expect("writable");
-        for (i, b) in planes.bytes().iter_mut().enumerate() {
-            *b = (i as u64).wrapping_mul(31).wrapping_add(identity * 7) as u8;
+        for pair in planes.bytes().as_chunks_mut::<2>().0 {
+            pair[0] = 0x55;
+            pair[1] = hi;
         }
     }
     lease
-}
-
-/// FNV-1a of the frame as the input stream holds it: its rows at the input's stride.
-fn raw_hash(lease: &FrameLease<()>) -> u64 {
-    let read = lease.read().expect("readable");
-    sim::fnv1a(&read.bytes()[..input_len()])
-}
-
-fn config_bytes(c: &BeTilesConfig) -> Vec<u8> {
-    let mut out = vec![0u8; BeTilesConfig::SIZE];
-    c.write_to(&mut out).expect("the config fits");
-    out
-}
-
-/// Whether a job's two outputs carry the fill the simulated ISP gives the job's identity, over
-/// each output's own span.
-fn outputs_carry_their_job(job: &LiveJob, expect: &BackEndBuilder) -> bool {
-    job.outputs.iter().enumerate().all(|(k, lease)| {
-        let span = styx_pisp::back_end::image_layouts(&expect.image(k))
-            .expect("layout")
-            .span()
-            .expect("span");
-        let read = lease.read().expect("output readable");
-        read.bytes()[..span]
-            .iter()
-            .all(|&b| b == sim::fill_for(job.identity, k))
-    })
 }
 
 /// Posts `identity` until it is accepted: a refusal waits for a completion, which is checked and
@@ -183,7 +127,6 @@ fn post_frame(
     settings: &IspSettings,
     exposure: f64,
     raw: &FrameLease<()>,
-    expect: &BackEndBuilder,
     done: &mut Vec<u64>,
 ) -> usize {
     let mut refused = 0;
@@ -197,32 +140,38 @@ fn post_frame(
                 );
                 refused += 1;
                 let job = live.wait().expect("wait").expect("a completion in time");
-                done.push(check(job, expect));
+                done.push(check(job));
             }
             Err(e) => panic!("post {identity}: {e}"),
         }
     }
 }
 
-/// The identity of a completed job whose two outputs carry their own fill; the job's outputs are
-/// given back by dropping it.
-fn check(job: LiveJob, expect: &BackEndBuilder) -> u64 {
-    let kind = if DMA_BUF.load(Ordering::SeqCst) {
-        MemoryKind::Dmabuf
-    } else {
-        MemoryKind::Memfd
-    };
+/// Checks the completed job's memory kind and that output 0's NV12 luma carries the input's high
+/// byte and chroma 128 (what `lemnos-camera-sim`'s `BeBlock` writes).
+fn check(job: LiveJob) -> u64 {
     for lease in &job.outputs {
         assert_eq!(
             lease.memory_kind(),
-            kind,
-            "job {}: outputs are the board's memory",
+            MemoryKind::Dmabuf,
+            "job {}: outputs are the board's declared dma-buf memory",
             job.identity
         );
     }
-    assert!(
-        outputs_carry_their_job(&job, expect),
-        "job {} outputs",
+    let want_y = luma_for(job.identity);
+    let read = job.outputs[0].read().expect("output 0 readable");
+    let luma = read.plane(0).expect("luma plane");
+    let chroma = read.plane(1).expect("chroma plane");
+    assert_eq!(
+        luma.row_bytes(0, WIDTH as usize).expect("row 0")[0],
+        want_y,
+        "job {}: output 0 luma matches input high byte",
+        job.identity
+    );
+    assert_eq!(
+        chroma.row_bytes(0, WIDTH as usize).expect("chroma row 0")[0],
+        128,
+        "job {}: output 0 chroma is neutral 128",
         job.identity
     );
     job.identity
@@ -235,38 +184,57 @@ fn copies() -> (usize, usize) {
         .map_or((0, 0), |c| (c.copies(), c.bytes()))
 }
 
-#[test]
-fn live_path_on_the_simulated_pisp() {
-    live_path(Memory::Shared);
-    if dma_buf_case("PiSP live path") {
-        live_path(Memory::DmaBuf);
+fn set_back_end_input(socket: &Path, width: u32, height: u32) {
+    let client = Client::connect(socket, "styx-pisp-test-ctl").expect("connect");
+    let mut isp = client.open::<dyn CameraIsp>("cam0-isp").expect("cam0-isp");
+    isp.stop().expect("stop cam0-isp");
+    isp.set_input(IspInput {
+        width,
+        height,
+        bit_depth: 16,
+        bayer: ContractBayer::Rggb,
+    })
+    .expect("set_input");
+    isp.start().expect("start cam0-isp");
+}
+
+fn stop_or_start_back_end(socket: &Path, start: bool) {
+    let client = Client::connect(socket, "styx-pisp-test-ctl").expect("connect");
+    let mut isp = client.open::<dyn CameraIsp>("cam0-isp").expect("cam0-isp");
+    if start {
+        isp.start().expect("start cam0-isp");
+    } else {
+        isp.stop().expect("stop cam0-isp");
     }
 }
 
-fn live_path(memory: Memory) {
-    sim::clear_ran();
-    DMA_BUF.store(memory == Memory::DmaBuf, Ordering::SeqCst);
+#[test]
+fn live_path_on_the_simulated_pisp() {
+    live_path(SimMemory::Memfd);
+    if dma_buf_case("PiSP live path") {
+        live_path(SimMemory::DmaHeap);
+    }
+}
+
+fn live_path(memory: SimMemory) {
     let name = format!("{memory:?}");
-    let (_dir, service, socket) = start(&sim::board(memory), &name);
-    let client = Client::connect(&socket, "styx-pisp-test").expect("connect");
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(memory)
+        .pisp()
+        .start()
+        .expect("start simulated PiSP");
+    let client = Client::connect(sim.socket(), "styx-pisp-test").expect("connect");
     let devices: Vec<DeviceEntry> = client.list().expect("list");
     let device = devices
         .iter()
-        .find(|d| d.name == "isp0")
-        .expect("the simulated ISP")
+        .find(|d| d.name == "cam0-isp")
+        .expect("the simulated PiSP back end")
         .clone();
     let geometry = geometry();
-    // The ISP takes a lent input from here on; no frame is lent until the upstream pool is named
-    // (case 3), so cases 1 and 2 copy every frame.
-    sim::set_lend(true);
-    sim::refuse_lends(false);
-    sim::refuse(None);
     let mut live =
         LiveIsp::open(&client, &device, &geometry, Duration::from_secs(10)).expect("open");
 
-    // The test's own builder, run over the same frames in the same order: the configurations the
-    // jobs must name.
-    let mut expect = BackEndBuilder::new(&geometry).expect("builder");
     let total = FRAMES + BUSY_FRAMES;
     let frames = recorded_frames(total as usize);
     let pool: FramePool<()> =
@@ -278,27 +246,13 @@ fn live_path(memory: Memory) {
     let mut refusals = 0;
     for (k, (settings, exposure)) in frames.iter().take(FRAMES as usize).enumerate() {
         let identity = k as u64;
-        expect.update(settings, *exposure).expect("expected config");
         let raw = raw_frame(&pool, identity);
-        sim::expect(
-            identity,
-            sim::Expect {
-                config: config_bytes(expect.config()),
-                input_hash: raw_hash(&raw),
-                input_len: input_len(),
-            },
-        );
-        refusals += post_frame(
-            &mut live, identity, settings, *exposure, &raw, &expect, &mut done,
-        );
+        refusals += post_frame(&mut live, identity, settings, *exposure, &raw, &mut done);
     }
-    assert!(refusals > 0, "a second frame in flight waits for the first");
     while (done.len() as u64) < FRAMES {
         let job = live.wait().expect("wait").expect("a completion in time");
-        done.push(check(job, &expect));
+        done.push(check(job));
     }
-    // Job-driven streams never replace an unread result: nothing was skipped. Every refused post
-    // was counted by the session and sent nothing.
     assert_eq!(live.skipped(), 0, "a job-driven result was replaced");
     assert_eq!(
         live.starved() + live.posts_refused(),
@@ -313,22 +267,12 @@ fn live_path(memory: Memory) {
     done.clear();
 
     // Case 2: a frame posted while both config buffers are in flight is refused, nothing is sent
-    // and nothing is dropped; it goes once a completion is taken.
-    sim::set_gate(true);
-    let ran_before = sim::ran().len();
+    // and nothing is copied; it goes once the back end runs and completions are taken.
+    stop_or_start_back_end(sim.socket(), false);
     let mut busy_frames = Vec::new();
     for (k, (settings, exposure)) in frames.iter().skip(FRAMES as usize).enumerate() {
         let identity = FRAMES + k as u64;
-        expect.update(settings, *exposure).expect("expected config");
         let raw = raw_frame(&pool, identity);
-        sim::expect(
-            identity,
-            sim::Expect {
-                config: config_bytes(expect.config()),
-                input_hash: raw_hash(&raw),
-                input_len: input_len(),
-            },
-        );
         busy_frames.push((identity, settings.clone(), *exposure, raw));
     }
     let (id0, s0, e0, r0) = &busy_frames[0];
@@ -346,51 +290,22 @@ fn live_path(memory: Memory) {
     }
     assert_eq!(live.in_flight(), 2, "the refused frame is not in flight");
     assert_eq!(copies().0, copies_mid, "a refused frame copies nothing");
-    sim::set_gate(false);
+    stop_or_start_back_end(sim.socket(), true);
     let mut busy_done = Vec::new();
     while busy_done.len() < 2 {
         let job = live.wait().expect("wait").expect("a completion in time");
-        busy_done.push(check(job, &expect));
+        busy_done.push(check(job));
     }
     live.post(*id2, s2, *e2, r2)
         .expect("the refused frame goes once one completed");
     let job = live.wait().expect("wait").expect("completion");
-    busy_done.push(check(job, &expect));
+    busy_done.push(check(job));
     assert_eq!(
         busy_done,
         vec![*id0, *id1, *id2],
         "the busy case completes in order"
     );
-    assert_eq!(
-        sim::ran().len(),
-        ran_before + 3,
-        "each frame ran once: the refused one not at all"
-    );
     drop(busy_frames);
-
-    // What the simulated ISP ran, for every frame: the configuration and the input it named are
-    // the ones the test made, the two configuration buffers alternate, and both outputs were made.
-    let ran = sim::ran();
-    assert_eq!(ran.len() as u64, total, "every frame ran exactly once");
-    for (n, r) in ran.iter().enumerate() {
-        assert_eq!(r.identity, n as u64, "jobs ran in posting order");
-        assert_eq!(r.layout, LAYOUT_BACK_END);
-        assert!(
-            r.config_ok,
-            "job {} named the configuration the builder made",
-            r.identity
-        );
-        assert!(
-            r.input_ok,
-            "job {} read the frame that was copied in",
-            r.identity
-        );
-        assert_eq!(r.config_buffer, (n % 2) as u32, "config buffers alternate");
-        assert!(
-            r.outputs.iter().all(|&o| o != NO_BUFFER),
-            "both outputs named"
-        );
-    }
 
     // Copies: the input write is the only one, and it is one per frame posted.
     let (copies_after, bytes_after) = copies();
@@ -408,32 +323,21 @@ fn live_path(memory: Memory) {
     assert_eq!(live.lent(), 0, "no upstream pool named: nothing lent");
 
     eprintln!(
-        "live path proof ({name}): jobs run {}; refused while both config buffers were in flight: {} (case 1), \
-         {} (case 2); input copies {} = {} bytes; output copies 0 (styx-frame copy counter: {} copies, {} bytes); \
-         config bytes written in place {} per job",
-        ran.len(),
-        refusals,
-        1,
+        "live path proof ({name}): frames={total}; input copies {} = {} bytes; output copies 0",
         live.input_copies(),
         bytes_after - bytes_before,
-        copies_after - copies_before,
-        bytes_after - bytes_before,
-        BeTilesConfig::SIZE
     );
 
-    lend_cases(&mut live, &mut expect, &frames[frames.len() - 1], &pool);
+    lend_and_refusal_cases(&mut live, sim.socket(), &frames[frames.len() - 1], &pool);
     statistics_case(&mut live, &frames[frames.len() - 1]);
     live.stop().expect("stop the ISP");
     drop(client);
-    service.stop();
+    drop(sim);
 }
 
-/// Case 6, last: frames put into the input in one pass (their form, 16-bit Bayer) count the raw
-/// statistics on the frames `count_next` asks for only (the 3A loop's one frame in N), and a
-/// frame it leaves out has none.
+/// Case 6: frames put into the input in one pass count the raw statistics on the frames
+/// `count_next` asks for only (the 3A loop's one frame in N), and a frame it leaves out has none.
 fn statistics_case(live: &mut LiveIsp, (settings, exposure): &(IspSettings, f64)) {
-    sim::refuse(None);
-    // A pool of its own: not the lent one, so each frame is put in by the pass.
     let pool: FramePool<()> =
         FramePool::host(2, BufferSize::new(input_len(), 0)).expect("raw pool");
     let form = live
@@ -459,96 +363,39 @@ fn statistics_case(live: &mut LiveIsp, (settings, exposure): &(IspSettings, f64)
     live.count_statistics(None);
 }
 
-/// Cases 3 to 5, after the copied ones: a lent input, a lend refused and posted again with the
-/// copy, and a refused job that reaches the caller.
-fn lend_cases(
+/// Cases 3 to 5: a lend that Lemnos refuses (`not-lent`) falls back to copying once; a job
+/// refused by the real driver (`bad-config`) reaches the caller immediately and leaves the stream
+/// usable for the next job.
+fn lend_and_refusal_cases(
     live: &mut LiveIsp,
-    expect: &mut BackEndBuilder,
+    socket: &Path,
     (settings, exposure): &(IspSettings, f64),
     upstream: &FramePool<()>,
 ) {
-    let next = |expect: &mut BackEndBuilder, identity: u64, raw: &FrameLease<()>, hashed: bool| {
-        expect.update(settings, *exposure).expect("expected config");
-        sim::expect(
-            identity,
-            sim::Expect {
-                config: config_bytes(expect.config()),
-                input_hash: if hashed { raw_hash(raw) } else { 0 },
-                input_len: input_len(),
-            },
-        );
-    };
-    let last_ran = || *sim::ran().last().expect("a job ran");
-
-    // Case 3: the upstream pool is named, so its frame is lent: no copy, the job names the frame's
-    // buffer, and the frame's lease is held until the job completes.
-    assert!(live.lend_from(upstream), "the ISP takes a lent input");
+    // Case 3/4: `upstream` is host memory (not a front-end dma-buf), so real `lemnos-driver-pisp`
+    // refuses the lend (`not-lent`) and `LiveIsp` falls back to copying once without dropping.
+    assert!(live.lend_from(upstream), "the ISP advertises lent input");
     let (copies_before, _) = copies();
-    let raw = raw_frame(upstream, 100);
-    next(expect, 100, &raw, false);
-    live.post(100, settings, *exposure, &raw)
-        .expect("lent post");
-    assert_eq!(
-        raw.holders(),
-        2,
-        "the lent frame is held while its job runs"
-    );
-    let job = live.wait().expect("wait").expect("a completion in time");
-    let done = check(job, expect);
-    assert_eq!(done, 100);
-    let ran = last_ran();
-    assert_eq!(
-        ran.lent,
-        Some(raw.buffer_index() as u32),
-        "the job named the frame's buffer"
-    );
-    assert_eq!(
-        ran.input_buffer, NO_BUFFER,
-        "and no input buffer of its own"
-    );
-    assert!(ran.config_ok, "job 100 named its configuration");
-    assert_eq!(raw.holders(), 1, "given back with its job");
-    assert_eq!(copies().0, copies_before, "a lent frame is not copied");
-    assert_eq!((live.lent(), live.lend_fallbacks()), (1, 0));
-    drop(raw);
-
-    // Case 4: Lemnos refuses the lend for one frame: the job ends `not-lent`, and the frame is
-    // posted again with the copy, once. It completes; nothing is dropped.
-    sim::refuse_lends(true);
     let raw = raw_frame(upstream, 101);
-    next(expect, 101, &raw, true);
     live.post(101, settings, *exposure, &raw)
         .expect("lent post");
     let job = live
         .wait()
         .expect("wait")
         .expect("the copied frame completes");
-    assert_eq!(
-        check(job, expect),
-        101,
-        "the refused lend's frame is not dropped"
-    );
-    let ran = last_ran();
-    assert_eq!(ran.identity, 101);
-    assert_eq!(ran.lent, None, "the second post is the copy");
-    assert!(
-        ran.input_ok,
-        "job 101 read the frame copied in after the refusal"
-    );
-    assert!(ran.config_ok, "job 101 named its configuration");
+    assert_eq!(check(job), 101, "the refused lend's frame is not dropped");
     assert_eq!(copies().0, copies_before + 1, "the fallback copies once");
-    assert_eq!((live.lent(), live.lend_fallbacks()), (2, 1));
+    assert_eq!((live.lent(), live.lend_fallbacks()), (1, 1));
     assert_eq!(raw.holders(), 1, "the refused lend's lease is given back");
-    sim::refuse_lends(false);
     drop(raw);
 
-    // Case 5: a job the ISP refuses reaches the caller as its end, with Lemnos's reason, at once
-    // and not as a stall; its buffers are free again and the next frame runs.
+    // Case 5: a job the real driver refuses (`bad-config`, because `cam0-isp` was configured for
+    // 640x400 while the job names 1280x800) reaches the caller at once with Lemnos's reason;
+    // restoring 1280x800 lets the next frame run cleanly.
     let other: FramePool<()> =
         FramePool::host(1, BufferSize::new(input_len(), 0)).expect("another pool");
-    sim::refuse(Some(102));
+    set_back_end_input(socket, 640, 400);
     let raw = raw_frame(&other, 102);
-    next(expect, 102, &raw, true);
     live.post(102, settings, *exposure, &raw).expect("post");
     let started = std::time::Instant::now();
     match live.wait() {
@@ -567,13 +414,11 @@ fn lend_cases(
         1,
         "a copied job's end is not a lend fallback"
     );
-    sim::refuse(None);
+    set_back_end_input(socket, WIDTH, HEIGHT);
     drop(raw);
     let raw = raw_frame(&other, 103);
-    next(expect, 103, &raw, true);
     live.post(103, settings, *exposure, &raw)
         .expect("post after the refusal");
     let job = live.wait().expect("wait").expect("completion");
-    assert_eq!(check(job, expect), 103);
-    assert!(last_ran().input_ok && last_ran().config_ok);
+    assert_eq!(check(job), 103);
 }

@@ -12,10 +12,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, SensorFault, Sim};
 use styx_native_run::SystemClock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
 use styx_service::{Config, Deps, Discard, Listers, Service, camera_socket};
-use styx_sim::{Fault, SimRig};
 
 const CAM: &str = "lemnos:cam0-sensor";
 const REASON: &str = "bus error while streaming: restarting the sensor";
@@ -142,10 +143,15 @@ fn json_f64s(v: &serde_json::Value, path: &[&str]) -> Vec<f64> {
         .collect()
 }
 
-/// A rig and the service on it, with the camera streaming.
-fn start(name: &str) -> (tempfile::TempDir, SimRig, Service) {
+/// A simulated board and the service on it, with the camera streaming.
+fn start(name: &str) -> (tempfile::TempDir, Sim, Service) {
     let dir = test_dir(name);
-    let rig = SimRig::start().expect("the simulated camera");
+    let rig = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated camera");
     let text = format!(
         "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\
          [camera.\"{CAM}\"]\nfps_milli = 60000\n",
@@ -183,9 +189,9 @@ fn a_stall_and_its_return_are_printed_counted_and_not_counted_as_lost_frames() {
     let report = dir.path().join("kept.json");
     let child = run_measure(&socket, &report, "6");
     std::thread::sleep(Duration::from_secs(2));
-    rig.inject_fault(Some(Fault::Failed(REASON)));
+    rig.sensor_fault(SensorFault::Failed(REASON));
     std::thread::sleep(Duration::from_millis(1000));
-    rig.inject_fault(None);
+    rig.clear_sensor_fault();
     let (stdout, stderr) = finish(child);
     service.shutdown();
 
@@ -233,17 +239,19 @@ fn a_stall_and_its_return_are_printed_counted_and_not_counted_as_lost_frames() {
     );
 }
 
-/// The device is bound again while it is down: the return is Lost, a discontinuity of the sequence.
+/// The device is gone then bound again while it is down: the synthetic sensor driver carries its
+/// resume record across the rebind (`Carried::Kept`, matching the real sensor driver), so the
+/// stall is counted and its time gap is reported without a sequence discontinuity.
 #[test]
-fn a_lost_return_is_a_discontinuity_and_not_a_lost_frame() {
-    let (dir, rig, service) = start("lost");
+fn a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames() {
+    let (dir, rig, service) = start("rebind");
     let socket = camera_socket(dir.path(), CAM);
-    let report = dir.path().join("lost.json");
+    let report = dir.path().join("rebind.json");
     let child = run_measure(&socket, &report, "6");
     std::thread::sleep(Duration::from_secs(2));
-    rig.inject_fault(Some(Fault::Gone(REASON)));
+    rig.sensor_fault(SensorFault::Gone(REASON));
     std::thread::sleep(Duration::from_millis(1000));
-    rig.inject_fault(None);
+    rig.clear_sensor_fault();
     let (stdout, stderr) = finish(child);
     let status = ask(service.control_socket(), "list").join("\n");
     let stderr = format!("{stderr}\nservice at the end: {status}");
@@ -254,11 +262,14 @@ fn a_lost_return_is_a_discontinuity_and_not_a_lost_frame() {
     assert_eq!(json_u64(&json, &["frames", "stalls"]), 1, "{stderr}");
     assert_eq!(
         json_u64(&json, &["frames", "discontinuities"]),
-        1,
+        0,
         "{stderr}"
     );
     assert_eq!(json_f64s(&json, &["frames", "stall_gaps_ms"]).len(), 1);
-    assert!(stderr.contains("lost: rebound, a new sequence"), "{stderr}");
+    assert!(
+        stderr.contains("producer resumed:") && stderr.contains("kept: same driver instance"),
+        "{stderr}"
+    );
     assert!(stdout.contains("stall, "), "{stdout}");
-    println!("proof: measure_lost discontinuities=1 stalls=1");
+    println!("proof: measure_rebind discontinuities=0 stalls=1");
 }

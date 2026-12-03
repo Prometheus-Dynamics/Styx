@@ -1,22 +1,13 @@
-//! The two stream ends a session cannot cause itself, provoked on the simulated backend: a
+//! The two stream ends a session cannot cause itself, provoked on Lemnos's simulated backend: a
 //! receiver the host turns off for good ends the stream as device-failed, and a receiver that
 //! ends its consumer for breaking the rules ends it as a consumer fault. Each comes back from the
 //! session as `Error::StreamEnded` with its kind, its words, and the session stopped.
-//!
-//! Both cases are in this one test because the simulator's switches are process-wide and a test
-//! binary runs its tests in parallel.
 
-use styx_sim::paced as sim;
-
-use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim, SimBuilder};
 use lemnos_contract_camera_receiver::BayerOrder;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
 use styx_lemnos::{Client, StreamEnd};
 use styx_native_run::{Error, Event, Initial, Policy, Request, Session, State, SystemClock};
 
@@ -35,37 +26,16 @@ const REQUEST: Request = Request {
     bayer: Some(BayerOrder::Rggb),
 };
 
-fn start(name: &str, text: &str) -> (tempfile::TempDir, Service, PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix("styx-nrun-")
-        .tempdir()
-        .expect("a scratch folder");
-    let folder = dir.path().join(name);
-    std::fs::create_dir_all(&folder).unwrap();
-    let socket = folder.join("sock");
-    let config = Config {
-        socket: socket.clone(),
-        name: "styx-native-run-test".to_string(),
-        board: parse(text).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    (dir, Service::start(config).expect("start lemnosd"), socket)
-}
-
-/// Runs a session on `text` until it streams, sets the fault with `provoke`, and returns the
+/// Runs a session on `builder` until it streams, sets the fault with `provoke`, and returns the
 /// session's error and status once its stream has ended.
-fn ended_by(name: &str, text: &str, provoke: impl FnOnce()) -> (Error, State, String) {
-    let (_dir, service, socket) = start(name, text);
-    let client = Client::connect(&socket, "styx-native-run-test").expect("connect");
+fn ended_by(name: &str, builder: SimBuilder, provoke: impl FnOnce(&Sim)) -> (Error, State, String) {
+    let sim = builder
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated camera");
+    let client = Client::connect(sim.socket(), "styx-native-run-test").expect("connect");
     let found = styx_native::discover(&client).expect("discover");
     let camera = &found.cameras[0];
     let clock = SystemClock::default();
@@ -92,7 +62,7 @@ fn ended_by(name: &str, text: &str, provoke: impl FnOnce()) -> (Error, State, St
         }
     }
 
-    provoke();
+    provoke(&sim);
     let deadline = Instant::now() + Duration::from_secs(10);
     let error = loop {
         assert!(Instant::now() < deadline, "{name}: the stream did not end");
@@ -103,7 +73,8 @@ fn ended_by(name: &str, text: &str, provoke: impl FnOnce()) -> (Error, State, St
     };
     let status = session.status().clone();
     drop(session);
-    drop(service);
+    drop(client);
+    drop(sim);
     (error, status.state, status.last_error.unwrap_or_default())
 }
 
@@ -111,15 +82,9 @@ fn ended_by(name: &str, text: &str, provoke: impl FnOnce()) -> (Error, State, St
 fn a_receiver_turned_off_ends_as_device_failed_and_a_faulted_consumer_as_consumer_fault() {
     // 1. The receiver is gone and its board entry allows one attempt: the host turns it off for good
     //    and ends its stream, device failed.
-    let board = sim::board_from(sim::Board {
-        sensor_link: Some("csi0"),
-        receiver_auto_off_after: Some(1),
-        ..sim::Board::default()
+    let (error, state, last) = ended_by("off", Sim::builder().auto_off_after(1), |sim| {
+        sim.receiver_gone("the receiver is gone");
     });
-    let (error, state, last) = ended_by("off", &board, || {
-        sim::GONE_RECEIVER.store(true, Ordering::SeqCst);
-    });
-    sim::GONE_RECEIVER.store(false, Ordering::SeqCst);
     match error {
         Error::StreamEnded { end, text } => {
             assert_eq!(end, StreamEnd::DeviceFailed);
@@ -132,8 +97,8 @@ fn a_receiver_turned_off_ends_as_device_failed_and_a_faulted_consumer_as_consume
 
     // 2. The receiver ends its consumer for breaking the rules: a consumer fault, which says the
     //    reader (Styx) is at fault, not the camera.
-    let (error, state, last) = ended_by("fault", &sim::board(Some("csi0")), || {
-        sim::FAULT_CONSUMER.store(true, Ordering::SeqCst);
+    let (error, state, last) = ended_by("fault", Sim::builder(), |sim| {
+        sim.fault_consumer();
     });
     match error {
         Error::StreamEnded { end, text } => {

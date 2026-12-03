@@ -2,48 +2,25 @@
 //! stream's buffers, read from the host's description before anything is taken. On the simulated
 //! camera, with the receiver's frame stream at 2, 4, 6 and 8 buffers.
 
-use styx_sim::paced as sim;
-
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use lemnos_contract_camera_receiver::{CameraReceiver, Packing};
 use lemnos_contract_camera_sensor::CameraSensor;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
 use styx_format::FourCc;
 use styx_lemnos::{Client, Error, Event, Frames, consumer_hold, find_chain, open_frames};
 
 /// The simulated board with each receiver's frame stream at `buffers` buffers.
-fn start(buffers: u32) -> (tempfile::TempDir, Service, PathBuf) {
-    let text = sim::board(Some("csi0")).replace(
-        "[devices.streams.frames]\nbuffers = 8\n",
-        &format!("[devices.streams.frames]\nbuffers = {buffers}\n"),
-    );
-    assert!(text.contains(&format!("buffers = {buffers}\n")), "{text}");
-    let dir = tempfile::Builder::new()
-        .prefix("styx-hold-")
-        .tempdir()
-        .expect("a scratch folder");
-    let socket = dir.path().join("sock");
-    let config = Config {
-        socket: socket.clone(),
-        name: "styx-lemnos-test".to_string(),
-        board: parse(&text).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    };
-    (dir, Service::start(config).expect("start lemnosd"), socket)
+fn start(buffers: u32) -> Sim {
+    Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .receiver_buffers(buffers)
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated camera")
 }
 
 /// The receiver's frame stream taken as a reader, and the sensor and receiver to start it with.
@@ -54,7 +31,7 @@ struct Camera {
     height: u32,
 }
 
-fn camera(socket: &PathBuf) -> Camera {
+fn camera(socket: &Path) -> Camera {
     let client = Client::connect(socket, "styx-lemnos-test").expect("connect");
     let devices = client.list().expect("list");
     let chain = find_chain(&devices).expect("chain");
@@ -99,8 +76,8 @@ fn the_policy_is_what_the_producer_keeps_half_and_at_least_two() {
 #[test]
 fn the_hold_is_declared_at_attach_for_4_6_and_8_buffers_and_frames_flow() {
     for (buffers, hold) in [(4, 2), (6, 3), (8, 4)] {
-        let (_dir, service, socket) = start(buffers);
-        let camera = camera(&socket);
+        let sim = start(buffers);
+        let camera = camera(sim.socket());
         let mut frames = take(&camera).expect("the stream is taken with its hold");
         assert_eq!(frames.buffers(), buffers as usize);
         assert_eq!(frames.hold(), Some(hold), "{buffers} buffers");
@@ -120,14 +97,14 @@ fn the_hold_is_declared_at_attach_for_4_6_and_8_buffers_and_frames_flow() {
         assert_eq!(frames.at_limit(), 0, "{buffers} buffers: never at the hold");
         drop(frames);
         drop(camera);
-        service.stop();
+        drop(sim);
     }
 }
 
 #[test]
 fn a_reader_past_its_hold_reads_no_frame_and_counts_it_until_it_gives_one_back() {
-    let (_dir, service, socket) = start(4);
-    let camera = camera(&socket);
+    let sim = start(4);
+    let camera = camera(sim.socket());
     let mut frames = take(&camera).expect("taken");
     assert_eq!(frames.hold(), Some(2));
     // Two leases kept: the reader holds all it declared.
@@ -162,13 +139,13 @@ fn a_reader_past_its_hold_reads_no_frame_and_counts_it_until_it_gives_one_back()
     drop(kept);
     drop(frames);
     drop(camera);
-    service.stop();
+    drop(sim);
 }
 
 #[test]
 fn a_stream_too_small_to_hold_one_is_refused_by_name_and_nothing_is_taken() {
-    let (_dir, service, socket) = start(2);
-    let camera = camera(&socket);
+    let sim = start(2);
+    let camera = camera(sim.socket());
     match take(&camera) {
         Err(error @ Error::NoHold { .. }) => {
             assert!(
@@ -181,5 +158,5 @@ fn a_stream_too_small_to_hold_one_is_refused_by_name_and_nothing_is_taken() {
         Ok(frames) => panic!("taken with hold {:?}", frames.hold()),
     }
     drop(camera);
-    service.stop();
+    drop(sim);
 }

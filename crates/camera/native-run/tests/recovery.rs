@@ -1,21 +1,15 @@
-//! A forced receiver fault recovers with capped backoff, on the simulated backend.
+//! A forced receiver fault recovers with capped backoff, on Lemnos's simulated backend.
 //!
 //! The clock is a fake: each backoff is recorded and returns at once, so the test checks the
-//! delays the session chose without waiting for them. Every fault switch is in this one test,
-//! because the switches are process-wide and the test binary runs its tests in parallel.
-
-use styx_sim::paced as sim;
+//! delays the session chose without waiting for them.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
 use lemnos_contract_camera_receiver::BayerOrder;
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config, Service};
 use styx_lemnos::{Carried, Client, StreamEnd};
 use styx_native_run::{AutoOff, Clock, Error, Event, Initial, Policy, Request, Session, State};
 
@@ -72,34 +66,13 @@ impl Clock for FakeClock {
     }
 }
 
-fn daemon_config(socket: &std::path::Path, text: &str) -> Config {
-    Config {
-        socket: socket.to_path_buf(),
-        name: "styx-native-run-test".to_string(),
-        board: parse(text).expect("board"),
-        drivers: vec![
-            entry::<sim::SimSensor>(),
-            entry::<sim::SimReceiver>(),
-            entry::<sim::SimIsp>(),
-        ],
-        backend: Box::new(SimBoard::new()),
-        options: Options {
-            call_deadline: Duration::from_millis(200),
-            ..Options::default()
-        },
-    }
-}
-
-fn start(name: &str, text: &str) -> (tempfile::TempDir, Service, PathBuf) {
-    let dir = tempfile::Builder::new()
-        .prefix("styx-nrun-")
-        .tempdir()
-        .expect("a scratch folder");
-    let folder = dir.path().join(name);
-    std::fs::create_dir_all(&folder).unwrap();
-    let socket = folder.join("sock");
-    let service = Service::start(daemon_config(&socket, text)).expect("start lemnosd");
-    (dir, service, socket)
+fn start_sim() -> Sim {
+    Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .synth(SynthSensor::default())
+        .start()
+        .expect("start simulated camera")
 }
 
 /// Polls `next_event` until `done` accepts an event. Returns that event and the ids of the frames
@@ -150,8 +123,8 @@ fn frames_flow<C: Clock>(session: &mut Session<'_, C>, want: usize, what: &str) 
 
 #[test]
 fn a_receiver_fault_recovers_with_capped_backoff() {
-    let (_dir, service, socket) = start("recover", &sim::board(Some("csi0")));
-    let client = Client::connect(&socket, "styx-native-run-test").expect("connect");
+    let sim = start_sim();
+    let client = Client::connect(sim.socket(), "styx-native-run-test").expect("connect");
     let found = styx_native::discover(&client).expect("discover");
     assert!(found.refused.is_empty(), "refused: {:?}", found.refused);
     let camera = &found.cameras[0];
@@ -173,7 +146,7 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
     let clock = FakeClock::default();
     let mut session =
         Session::new(&client, camera, request, policy, &clock).with_controls(CONTROLS);
-    sim::FAIL_STARTS.store(8, Ordering::SeqCst);
+    sim.refuse_receiver_starts(8);
     session
         .start()
         .expect("comes back after eight failed starts");
@@ -181,7 +154,6 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
         clock.waits(),
         ms(&[250, 500, 1000, 2000, 4000, 5000, 5000, 5000])
     );
-    assert_eq!(sim::FAIL_STARTS.load(Ordering::SeqCst), 0);
     let status = session.status().clone();
     assert_eq!(status.state, State::Streaming);
     assert_eq!(status.starts, 1);
@@ -205,7 +177,7 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
     // Frames made before the silence and not yet read are in flight: the receiver keeps making
     // them while nothing reads, so the silence starts with some still on their way.
     std::thread::sleep(Duration::from_millis(100));
-    sim::STALL_NOW.store(true, Ordering::SeqCst);
+    sim.receiver_silent(true);
     let (event, frames) = until(&mut session, "the silence report", |e| {
         matches!(e, Event::Stalled { .. })
     });
@@ -218,8 +190,7 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
     }
     // Frames made before the silence still arrive (the sleep above makes sure some are on their
     // way); a frame the camera made after the silence began is a fault.
-    let from = sim::STALLED_FROM.load(Ordering::SeqCst);
-    assert_ne!(from, u64::MAX, "the stall left a frame unmade");
+    let from = sim.first_unmade().expect("the stall left a frame unmade");
     let made_silent: Vec<u64> = frames.iter().copied().filter(|&id| id >= from).collect();
     assert!(
         made_silent.is_empty(),
@@ -238,7 +209,7 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
         session.status().stall
     );
     assert!(clock.waits().is_empty(), "a silence waits no backoff");
-    sim::STALL_NOW.store(false, Ordering::SeqCst);
+    sim.receiver_silent(false);
     let (event, frames) = until(&mut session, "the return", |e| {
         matches!(e, Event::Resumed(_))
     });
@@ -263,14 +234,13 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
     };
     let mut session =
         Session::new(&client, camera, request, policy, &clock).with_controls(CONTROLS);
-    sim::FAIL_STARTS.store(5, Ordering::SeqCst);
+    sim.refuse_receiver_starts(5);
     match session.start() {
         Err(Error::AutoOff { failures, .. }) => assert_eq!(failures, 3),
         other => panic!("expected auto-off, got {other:?}"),
     }
     assert_eq!(clock.waits(), ms(&[250, 500]));
     assert_eq!(session.status().state, State::Off);
-    assert_eq!(sim::FAIL_STARTS.load(Ordering::SeqCst), 2);
     clock.clear();
     session.start().expect("started again after auto-off");
     assert_eq!(clock.waits(), ms(&[250, 500]));
@@ -285,14 +255,14 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
     clock.cancel_after.set(Some(3));
     let mut session =
         Session::new(&client, camera, request, Policy::default(), &clock).with_controls(CONTROLS);
-    sim::FAIL_STARTS.store(100, Ordering::SeqCst);
+    sim.refuse_receiver_starts(100);
     match session.start() {
         Err(Error::Stopped) => {}
         other => panic!("expected a stop, got {other:?}"),
     }
     assert_eq!(clock.waits(), ms(&[250, 500, 1000]));
     assert_eq!(session.status().state, State::Stopped);
-    sim::FAIL_STARTS.store(0, Ordering::SeqCst);
+    sim.refuse_receiver_starts(0);
     session.start().expect("starts once the fault is gone");
     frames_flow(&mut session, 2, "after the manual restart");
     session.stop().expect("stop");
@@ -300,14 +270,14 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
 
     // 5. A real end: the daemon stops, and the host ends the stream (its ring says closed). The
     //    session returns `StreamEnded` with the kind, is stopped and holds nothing; the owner
-    //    reopens it. The reopen against a daemon that is not up yet backs off as a failed start does,
-    //    and streams once the daemon answers.
+    //    reopens it. The reopen against a new daemon backs off as a failed start does, and
+    //    streams once the daemon answers.
     let clock = FakeClock::default();
     let mut session =
         Session::new(&client, camera, request, Policy::default(), &clock).with_controls(CONTROLS);
     session.start().expect("start before the end");
     frames_flow(&mut session, 2, "before the end");
-    service.stop();
+    drop(sim);
     // A bound on the owner's waits: the stop must be the end, not a retry loop with no daemon.
     clock.cancel_after.set(Some(64));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -330,15 +300,14 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
     drop(session);
     drop(client);
 
-    let service = Service::start(daemon_config(&socket, &sim::board(Some("csi0"))))
-        .expect("the daemon starts again");
-    let client = Client::connect(&socket, "styx-native-run-test").expect("connect again");
+    let sim = start_sim();
+    let client = Client::connect(sim.socket(), "styx-native-run-test").expect("connect again");
     let found = styx_native::discover(&client).expect("discover again");
     let camera = &found.cameras[0];
     let clock = FakeClock::default();
     let mut session =
         Session::new(&client, camera, request, Policy::default(), &clock).with_controls(CONTROLS);
-    sim::FAIL_STARTS.store(2, Ordering::SeqCst);
+    sim.refuse_receiver_starts(2);
     session
         .start()
         .expect("the reopen streams after two refused starts");
@@ -347,5 +316,5 @@ fn a_receiver_fault_recovers_with_capped_backoff() {
     session.stop().expect("stop");
     drop(session);
     drop(client);
-    service.stop();
+    drop(sim);
 }

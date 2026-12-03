@@ -14,7 +14,12 @@ lemnos-contract-camera-sensor = { workspace = true }
 lemnos-core = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-styx-sim = { path = "../sim" }
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame" }
+styx-lemnos = { path = "../../core/lemnos" }
+lemnos-camera-sim = { workspace = true }
+lemnos-contract-camera-receiver = { workspace = true }
+lemnos-contract-sim-camera = { workspace = true }
 
 [lints]
 workspace = true

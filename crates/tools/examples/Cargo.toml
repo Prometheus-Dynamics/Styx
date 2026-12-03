@@ -49,11 +49,8 @@ daedalus-registry = { workspace = true, optional = true }
 daedalus-runner = { workspace = true, optional = true }
 daedalus-types = { workspace = true, optional = true }
 
-# The simulated backend: lemnosd in this process on lemnos-sim, with styx-sim's paced drivers.
-styx-sim = { path = "../../camera/sim" }
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
+# The simulated backend: lemnosd in this process via Lemnos's camera simulation.
+lemnos-camera-sim = { workspace = true }
 
 [[example]]
 name = "quickstart"

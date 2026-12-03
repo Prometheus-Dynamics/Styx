@@ -1,17 +1,11 @@
-//! The processed stream (`isp`) on the simulated backend: `lemnosd` in this process with the paced
-//! camera and the simulated PiSP back end (`styx_sim::pisp_be`) after its receiver, served by the
-//! service, read on `<camera socket>.isp0.sock` by a reader in this process.
+//! The processed stream (`isp`) on Lemnos's simulated backend: `lemnos-camera-sim` in this
+//! process with a synthetic camera and the real `pisp-be` driver over its simulated block, served
+//! by the service, read on `<camera socket>.isp0.sock` by a reader in this process.
 //!
-//! Its own binary and one test running the cases in order: the simulated back end's knobs
-//! (refusals, a refused geometry) and the back end's input counter are process-wide. Each case has
-//! its own daemon and service. The policy's clock is the test's (a manual clock), so the switch,
-//! the retry delays and their cap are stepped, not waited for.
-//!
-//! Not run here: a lent input (an FE upstream). The paced chain has no front end, so the copy path
-//! is the one that runs; the lend path is proven in styx-pisp's `live_sim` lend cases.
-
-use styx_sim::paced as sim;
-use styx_sim::pisp_be;
+//! Its own binary and one test running the cases in order: the back end's input copy counter and
+//! this binary's global allocator count are process-wide. Each case has its own daemon and
+//! service. The policy's clock is the test's (a manual clock), so the switch, the retry delays and
+//! their cap are stepped, not waited for.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -22,10 +16,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lemnos_host::board::parse;
-use lemnos_host::{Options, entry};
-use lemnos_sim::SimBoard;
-use lemnosd::{Config as DaemonConfig, Service as LemnosDaemon};
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
+use lemnos_client::{Client, RemoteCaller};
+use lemnos_contract_camera_isp::{CameraIsp, IspInput, IspOutput};
+use lemnos_contract_camera_receiver::BayerOrder;
+use lemnos_core::Bound;
 use styx_controls::{FrameMetadata, HOP_COUNT, Hop, MadeBy};
 use styx_format::FourCc;
 use styx_native_run::Clock;
@@ -145,7 +141,8 @@ impl LibcameraLister for Nothing {
 /// One case's daemon, service and folder.
 struct Rig {
     _dir: tempfile::TempDir,
-    _daemon: LemnosDaemon,
+    _sim: Sim,
+    lemnos: PathBuf,
     service: Option<Service>,
     control: PathBuf,
     socket_dir: PathBuf,
@@ -160,33 +157,23 @@ impl Rig {
 
     /// The rig with `buffers` in the receiver's pool.
     fn start_with(camera_keys: &str, buffers: u32) -> Self {
+        let sim = Sim::builder()
+            .pace(Pace::Real)
+            .memory(Memory::Memfd)
+            .receiver_buffers(buffers)
+            .synth(SynthSensor::default())
+            .pisp()
+            .start()
+            .expect("start simulated camera with PiSP");
+        Self::start_on(sim, camera_keys)
+    }
+
+    fn start_on(sim: Sim, camera_keys: &str) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("styx-isp-")
             .tempdir()
             .expect("a scratch folder");
-        let lemnos = dir.path().join("lemnosd.sock");
-        let board = sim::board_from(sim::Board {
-            sensor_link: Some("csi0"),
-            pisp_be: true,
-            receiver_buffers: Some(buffers),
-            ..sim::Board::default()
-        });
-        let daemon = LemnosDaemon::start(DaemonConfig {
-            socket: lemnos.clone(),
-            name: "styx-isp-test".to_string(),
-            board: parse(&board).expect("board"),
-            drivers: vec![
-                entry::<sim::SimSensor>(),
-                entry::<sim::SimReceiver>(),
-                entry::<pisp_be::SimPisp>(),
-            ],
-            backend: Box::new(SimBoard::new()),
-            options: Options {
-                call_deadline: Duration::from_millis(200),
-                ..Options::default()
-            },
-        })
-        .expect("start lemnosd");
+        let lemnos = sim.socket().to_path_buf();
         let socket_dir = dir.path().join("styx");
         let text = format!(
             "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\ncameras = [\"{CAMERA}\"]\nscan_ms = 100\n\
@@ -200,7 +187,7 @@ impl Rig {
             Deps {
                 clock: clock.clone(),
                 listers: Listers {
-                    native: Arc::new(styx_service::Daemon::new(lemnos)),
+                    native: Arc::new(styx_service::Daemon::new(lemnos.clone())),
                     libcamera: Arc::new(Nothing),
                     v4l2: Arc::new(Nothing),
                 },
@@ -211,7 +198,8 @@ impl Rig {
         let control = service.control_socket().to_path_buf();
         Self {
             _dir: dir,
-            _daemon: daemon,
+            _sim: sim,
+            lemnos,
             service: Some(service),
             control,
             socket_dir,
@@ -365,35 +353,67 @@ fn largest_gap(frames: &[Took]) -> u64 {
         .unwrap_or(0)
 }
 
-fn reset_back_end() {
-    pisp_be::set_gate(false);
-    pisp_be::refuse_next(0);
-    pisp_be::refuse_outputs(false);
-    pisp_be::clear_ran();
+/// Opens `cam0-isp` and starts it as another client so the service's open is refused (`Busy`).
+fn hold_back_end(socket: &Path) -> (Client, Bound<dyn CameraIsp, RemoteCaller>) {
+    let client = Client::connect(socket, "isp-test-holder").expect("connect");
+    let mut isp = client.open::<dyn CameraIsp>("cam0-isp").expect("cam0-isp");
+    isp.set_input(IspInput {
+        width: 320,
+        height: 40,
+        bit_depth: 16,
+        bayer: BayerOrder::Rggb,
+    })
+    .expect("set_input");
+    isp.set_output(
+        0,
+        IspOutput {
+            width: 320,
+            height: 40,
+            fourcc: u32::from_le_bytes(*b"NV12"),
+            pad_bytes: 0,
+        },
+    )
+    .expect("set_output");
+    isp.start().expect("start holder");
+    (client, isp)
+}
+
+/// Restarts `cam0-isp` with a different input geometry so real `lemnos-driver-pisp` refuses jobs
+/// built for `320x40` with `reason::BAD_CONFIG` (`bad-config`), or restores `320x40` so jobs
+/// complete again on the same open streams.
+fn set_back_end_input(socket: &Path, width: u32, height: u32) {
+    let client = Client::connect(socket, "isp-test-input").expect("connect");
+    let mut isp = client.open::<dyn CameraIsp>("cam0-isp").expect("cam0-isp");
+    isp.stop().expect("stop cam0-isp");
+    isp.set_input(IspInput {
+        width,
+        height,
+        bit_depth: 16,
+        bayer: BayerOrder::Rggb,
+    })
+    .expect("set_input");
+    isp.start().expect("start cam0-isp");
+}
+
+/// Stops `cam0-isp` so posted jobs stop completing until the service reopens it.
+fn stop_back_end(socket: &Path) {
+    let client = Client::connect(socket, "isp-test-stop").expect("connect");
+    let mut isp = client.open::<dyn CameraIsp>("cam0-isp").expect("cam0-isp");
+    isp.stop().expect("stop cam0-isp");
 }
 
 #[test]
 fn the_processed_stream_on_the_simulated_back_end() {
     back_end_frames_with_the_copy_counted_and_none_allocated();
-    reset_back_end();
     refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_back();
-    reset_back_end();
-    a_geometry_the_back_end_refuses_starts_on_soft_and_pisp_alone_has_no_stream();
-    reset_back_end();
+    a_busy_back_end_starts_on_soft_and_pisp_alone_has_no_stream();
     readers_on_both_sockets_and_raw_each_keep_their_own_reserve();
-    reset_back_end();
     nine_buffers_run_the_isp_at_a_hand_off_of_one_and_leave_raw_readers_a_frame();
-    reset_back_end();
     eight_buffers_refuse_the_isp_by_name_and_the_raw_stream_runs();
-    reset_back_end();
     every_frame_carries_its_hop_stamps_in_order();
-    reset_back_end();
     the_outputs_of_one_job_share_the_entry_id();
-    reset_back_end();
     the_outputs_change_at_run_time_and_only_the_processed_sockets_end();
-    reset_back_end();
     the_soft_isp_refuses_a_size_it_does_not_make_and_nothing_changes();
-    reset_back_end();
     a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames();
 }
 
@@ -478,7 +498,9 @@ fn refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_b
     let mut seen = take_while(&mut reader, 5, |_| false);
     assert!(seen.iter().all(|t| t.made_by == MadeBy::Pisp));
 
-    pisp_be::refuse_next(3);
+    // Change cam0-isp's configured input size to 640x40 so real lemnos-driver-pisp refuses every
+    // 320x40 job with `bad-config`.
+    set_back_end_input(&rig.lemnos, 640, 40);
     // Three refused jobs, then frames on the soft ISP: the clock does not move, so no try.
     seen.extend(take_while(&mut reader, 200, |got| {
         got.iter().filter(|t| t.made_by == MadeBy::Soft).count() >= 6
@@ -502,9 +524,8 @@ fn refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_b
     );
     assert!(page.reason().contains("bad-config"), "{}", page.reason());
 
-    // Tries: every one refused while refusals are left. The delay doubles 100 -> 200 -> 400 and
-    // holds at the cap.
-    pisp_be::refuse_next(u64::MAX);
+    // Tries: every one refused while cam0-isp still expects 640x40. The delay doubles
+    // 100 -> 200 -> 400 and holds at the cap.
     let ms = Duration::from_millis;
     for (refused, (delay, label)) in (3..).zip([
         (100, "first"),
@@ -530,8 +551,8 @@ fn refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_b
         "tries are not switches"
     );
 
-    // The back end takes jobs again: the next try completes and the camera switches back.
-    pisp_be::refuse_next(0);
+    // Restore cam0-isp's input to 320x40: the next try completes and the camera switches back.
+    set_back_end_input(&rig.lemnos, 320, 40);
     rig.clock.advance(ms(400));
     seen.extend(take_while(&mut reader, 300, |got| {
         got.iter()
@@ -608,18 +629,26 @@ fn made_by_runs(frames: &[Took]) -> Vec<(&'static str, usize)> {
     runs
 }
 
-/// Case 2 and 4: a back end that refuses the geometry at open. With `auto` the soft ISP runs from
-/// the first frame with the refusal as the reason, and once the back end takes the geometry a try
-/// opens it and the camera switches to it (the producers are made again over its buffers, so the
-/// reader connects again). With `pisp` there is no processed stream, the reason is shown, and the
-/// raw socket is unaffected.
-fn a_geometry_the_back_end_refuses_starts_on_soft_and_pisp_alone_has_no_stream() {
-    pisp_be::refuse_outputs(true);
+/// Case 2 and 4: a back end that is busy at open (held started by another client). With `auto` the
+/// soft ISP runs from the first frame with the refusal as the reason, and once the holder stops it
+/// a try opens it and the camera switches to it (the producers are made again over its buffers, so
+/// the reader connects again). With `pisp` there is no processed stream, the reason is shown, and
+/// the raw socket is unaffected.
+fn a_busy_back_end_starts_on_soft_and_pisp_alone_has_no_stream() {
     {
-        let rig = Rig::start("isp = \"auto\"\nisp_retry_start_ms = 100\n");
+        let sim = Sim::builder()
+            .pace(Pace::Real)
+            .memory(Memory::Memfd)
+            .receiver_buffers(12)
+            .synth(SynthSensor::default())
+            .pisp()
+            .start()
+            .expect("start simulated camera with PiSP");
+        let (holder_client, mut holder_isp) = hold_back_end(sim.socket());
+        let rig = Rig::start_on(sim, "isp = \"auto\"\nisp_retry_start_ms = 100\n");
         let line = rig.wait_for("isp=soft", |l| field(l, "isp") == Some("soft"));
         assert!(
-            field(&line, "isp_reason").is_some_and(|r| r.contains("set_output")),
+            field(&line, "isp_reason").is_some_and(|r| r != "-"),
             "the back end's refusal is the reason: {line}"
         );
         let mut reader = rig.isp_reader(0);
@@ -628,7 +657,8 @@ fn a_geometry_the_back_end_refuses_starts_on_soft_and_pisp_alone_has_no_stream()
             frames.iter().all(|t| t.made_by == MadeBy::Soft),
             "{frames:?}"
         );
-        pisp_be::refuse_outputs(false);
+        holder_isp.stop().expect("release cam0-isp");
+        drop((holder_isp, holder_client));
         rig.clock.advance(Duration::from_millis(100));
         let line = rig.wait_for("the back end opened", |l| field(l, "isp") == Some("pisp"));
         assert_eq!(field(&line, "isp_switches"), Some("0/1"), "{line}");
@@ -642,11 +672,19 @@ fn a_geometry_the_back_end_refuses_starts_on_soft_and_pisp_alone_has_no_stream()
             "{frames:?}"
         );
     }
-    pisp_be::refuse_outputs(true);
     {
-        let rig = Rig::start("isp = \"pisp\"\n");
+        let sim = Sim::builder()
+            .pace(Pace::Real)
+            .memory(Memory::Memfd)
+            .receiver_buffers(12)
+            .synth(SynthSensor::default())
+            .pisp()
+            .start()
+            .expect("start simulated camera with PiSP");
+        let (_holder_client, _holder_isp) = hold_back_end(sim.socket());
+        let rig = Rig::start_on(sim, "isp = \"pisp\"\n");
         let line = rig.wait_for("the reason", |l| {
-            field(l, "isp_reason").is_some_and(|r| r.contains("set_output"))
+            field(l, "isp_reason").is_some_and(|r| r != "-")
         });
         assert_eq!(field(&line, "isp"), Some("none"), "{line}");
         // The raw stream runs.
@@ -818,7 +856,6 @@ fn every_frame_carries_its_hop_stamps_in_order() {
             }
         }
         println!("proof: case 9 {isp} {}", rig.line());
-        reset_back_end();
     }
 }
 
@@ -863,7 +900,6 @@ fn the_outputs_of_one_job_share_the_entry_id() {
             "proof: case 10 {isp}: {} of 30 ids on both outputs, each the same job",
             shared.len()
         );
-        reset_back_end();
     }
 }
 
@@ -1031,14 +1067,16 @@ fn a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames() {
             .iter()
             .all(|t| t.made_by == MadeBy::Pisp)
     );
-    pisp_be::set_gate(true);
+    // Stop cam0-isp behind the service so its next posted job times out (`stalled`), closing the
+    // back end and switching to the soft ISP; after the retry delay the service reopens cam0-isp
+    // on the same lemnosd and switches back.
+    stop_back_end(&rig.lemnos);
     let line = rig.wait_for("the switch to soft", |l| field(l, "isp") == Some("soft"));
     assert!(
         field(&line, "isp_reason").is_some_and(|r| r.contains("stalled")),
         "the back end stopped answering: {line}"
     );
     take_while(&mut reader, 5, |_| false);
-    pisp_be::set_gate(false);
     rig.clock.advance(Duration::from_millis(100));
     // The reopened back end has new buffers: its producers are made again, and readers connect
     // again (as at case 2's reopen).

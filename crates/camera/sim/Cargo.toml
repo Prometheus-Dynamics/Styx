@@ -1,7 +1,6 @@
 [package]
-autotests = false
 name = "styx-sim"
-description = "A simulated Styx camera on Lemnos's simulated backend: lemnosd in this process with simulated sensor, receiver and ISP drivers, raw Bayer frames rendered at each frame's exposure and gain, and controls that land on the frame they name."
+description = "Remaining test helpers until S3 retires this crate: the simulated memory-fed job ISP for K230/RKISP tests (`job_isp`) and the dma-heap memory probe (`memory`)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,32 +8,12 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame", features = ["linux"] }
-styx-controls = { path = "../../core/controls" }
-styx-lemnos = { path = "../../core/lemnos" }
-lemnos-client = { workspace = true }
-lemnos-contract-camera-sensor = { workspace = true }
-lemnos-contract-camera-receiver = { workspace = true }
 lemnos-contract-camera-isp = { workspace = true }
-# The simulated backend and its daemon run in this process (see `drivers` and `camera`).
-lemnosd = { workspace = true }
 lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
 lemnos-linux-sys = { workspace = true }
 lemnos-core = { workspace = true, features = ["std"] }
 lemnos-hal = { workspace = true, features = ["std"] }
-# The simulated PiSP back end (`pisp_be`, feature `pisp`).
-styx-pisp = { path = "../../isp/pisp", optional = true }
-lemnos-contract-isp-pisp = { workspace = true, optional = true }
-lemnos-wire = { workspace = true, optional = true }
-
-[features]
-pisp = ["dep:styx-pisp", "dep:lemnos-contract-isp-pisp", "dep:lemnos-wire", "styx-lemnos/pisp"]
 
 [lints]
 workspace = true
-
-[[test]]
-name = "all"
-path = "tests/all.rs"

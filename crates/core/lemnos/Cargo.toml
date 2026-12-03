@@ -39,14 +39,7 @@ lemnos-driver-isp600 = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-styx-sim = { path = "../../camera/sim" }
 lemnos-camera-sim = { workspace = true }
-# The simulated backend: lemnosd in this process, its drivers and board (test only).
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
-lemnos-core = { workspace = true, features = ["std"] }
-lemnos-hal = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

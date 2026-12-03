@@ -22,33 +22,11 @@ lemnos-contract-camera-receiver = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-# The simulated backend: lemnosd in this process, its drivers and board (test only). Same pins as
-# styx-lemnos's and styx-native's dev-dependencies.
-lemnosd = { workspace = true }
-lemnos-host = { workspace = true }
-lemnos-sim = { workspace = true }
-lemnos-hal = { workspace = true, features = ["std"] }
-lemnos-contract-camera-isp = { workspace = true }
-# The simulated camera's daemon for the session tests (test only).
-styx-sim = { path = "../../camera/sim" }
+lemnos-camera-sim = { workspace = true }
+lemnos-contract-sim-camera = { workspace = true }
 
 [lints]
 workspace = true
-
-[[test]]
-# Its own process: it reads styx-sim's process-wide call log, which every simulated device in the process writes.
-name = "cycles"
-path = "tests/cycles.rs"
-
-[[test]]
-# Its own process: it sets styx-sim's process-wide fault switches, which every simulated device in the process reads.
-name = "recovery"
-path = "tests/recovery.rs"
-
-[[test]]
-# Its own process: it sets styx-sim's process-wide fault switches, which every simulated device in the process reads.
-name = "ends_sim"
-path = "tests/ends_sim.rs"
 
 [[test]]
 name = "all"
