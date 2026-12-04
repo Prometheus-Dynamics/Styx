@@ -1,6 +1,7 @@
 //! x86 leaves, chosen per call from the CPU's features (AVX2, then SSSE3, then SSE2). Each
 //! returns the pixels it handled; the dispatcher finishes the row with the scalar kernel.
 
+pub(super) mod jpeg;
 pub(super) mod rows;
 
 use super::{SimdBackend, X86FeatureSet};
@@ -285,4 +286,19 @@ pub(super) fn reverse_row(
         _ => return None,
     };
     (!range.is_empty()).then_some((backend, range))
+}
+
+pub(super) fn fdct_quant_band(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &[u16; 64],
+    out: &mut [i16],
+) -> Option<SimdBackend> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above; caller asserted band/out sizes and non-zero quant.
+        unsafe { jpeg::fdct_quant_avx2(band, stride, blocks, quant, out) };
+        return Some(SimdBackend::X86Avx2);
+    }
+    None
 }

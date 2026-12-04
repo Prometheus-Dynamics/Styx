@@ -468,8 +468,13 @@ fn stage_row(input: &PlanarInput<'_>, row: usize, pw: usize, strips: &mut [Vec<u
             for r in 0..8 {
                 let src = &uv[(8 * row + r).min(ch - 1) * uv_stride..][..2 * cw];
                 let (cb, cr) = (&mut cbs[r * pcw..][..pcw], &mut crs[r * pcw..][..pcw]);
-                for (i, &[u, v]) in src.as_chunks::<2>().0.iter().enumerate() {
-                    (cb[i], cr[i]) = (u, v);
+                for ((dst_u, dst_v), &[u, v]) in cb[..cw]
+                    .iter_mut()
+                    .zip(&mut cr[..cw])
+                    .zip(src.as_chunks::<2>().0)
+                {
+                    *dst_u = u;
+                    *dst_v = v;
                 }
                 pad_row(cb, cw);
                 pad_row(cr, cw);

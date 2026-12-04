@@ -7,7 +7,7 @@
 //!
 //! | Request | Answer |
 //! |---|---|
-//! | `list` | one `control socket=.. mode=.. group=.. gid=..` line for the control socket (its effective mode and group, see `access`), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
+//! | `list` | one `control socket=.. mode=.. group=.. gid=..` line for the control socket (its effective mode and group, see `access`), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
 //! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. value=..` line per standard control the camera has, one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
@@ -274,6 +274,12 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
             let Some(frame) = frame.parse::<u64>().ok() else {
                 return vec!["err the frame must be a number".to_string()];
             };
+            if matches!(
+                *control,
+                "preview_fps_milli" | "preview_max_width" | "preview_quality"
+            ) {
+                return with_slot(shared, id, |slot| set_preview_control(slot, control, value));
+            }
             let standard = control_named(control);
             if crate::aaa::NAMES.contains(control) && standard.is_none() {
                 return with_slot(shared, id, |slot| set_aaa(slot, control, value));
@@ -292,7 +298,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
             with_slot(shared, id, |slot| set_standard(slot, control, value, frame))
         }
         ("help", []) => vec![
-            "list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | isp <id> ... | set_preview <id> [fps_milli=N] [max_width=N] [quality=N] | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, awb, red_gain, blue_gain, colour_temperature, flicker, brightness, contrast, saturation"
+            "list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | isp <id> ... | set_preview <id> [fps_milli=N] [max_width=N] [quality=N] | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, exposure_mode, metering_mode, constraint_mode, awb, awb_mode, red_gain, blue_gain, colour_temperature, flicker, brightness, contrast, saturation, sharpness; with preview, set also takes preview_fps_milli, preview_max_width, preview_quality"
                 .to_string(),
             "ok".to_string(),
         ],
@@ -366,25 +372,99 @@ fn set_aaa(slot: &Slot, name: &str, value: &str) -> Vec<String> {
     }
 }
 
-/// The 3A loop's own controls as `control` lines: unit, range, default, whether `auto` is a value,
-/// and the value set now.
-fn aaa_lines(slot: &Slot) -> impl Iterator<Item = String> + '_ {
-    crate::aaa::NAMES.iter().map(move |&name| {
-        let (unit, range, default, auto) = match name {
-            "ae" | "awb" => ("-", "flag", "on", "false"),
-            "ev" => ("stops", "-8..8", "0.00", "false"),
-            "ae_exposure_max_us" => ("us", "unknown", "auto", "true"),
-            "ae_gain_max" | "red_gain" | "blue_gain" => ("milli", "unknown", "auto", "true"),
-            "colour_temperature" => ("K", "1000..20000", "auto", "true"),
-            "brightness" => ("-", "-1..1", "0.00", "true"),
-            "contrast" | "saturation" => ("-", "0..4", "1.00", "true"),
-            _ => ("-", "off|50|60|auto", "off", "true"),
-        };
+/// The 3A loop's own controls as `control` lines: unit, range, step, default, effective bounds,
+/// whether `auto` is a value, and the value set now.
+fn aaa_lines(slot: &Slot) -> Vec<String> {
+    slot.aaa
+        .control_specs()
+        .into_iter()
+        .map(|s| {
+            format!(
+                "control {} unit={} range={} step={} default={} effective={} auto={} access=read_write value={}",
+                s.name, s.unit, s.range, s.step, s.default, s.effective, s.auto, s.value
+            )
+        })
+        .collect()
+}
+
+/// Live preview stream controls as `control` lines, emitted only when the camera has a preview.
+#[cfg(feature = "preview")]
+fn preview_lines(slot: &Slot) -> Vec<String> {
+    use crate::config::PreviewPlan;
+    let Some(preview) = &slot.preview else {
+        return Vec::new();
+    };
+    let Ok(active) = preview.set(None, None, None) else {
+        return Vec::new();
+    };
+    vec![
         format!(
-            "control {name} unit={unit} range={range} step=unknown default={default} effective=unknown auto={auto} access=read_write value={}",
-            slot.aaa.shown(name)
-        )
-    })
+            "control preview_fps_milli unit=mHz range=1..{} step=1 default={} effective=1..{} auto=false access=read_write value={}",
+            PreviewPlan::MAX_FPS_MILLI,
+            PreviewPlan::DEFAULT_FPS_MILLI,
+            PreviewPlan::MAX_FPS_MILLI,
+            active.fps_milli
+        ),
+        format!(
+            "control preview_max_width unit=px range={}..{} step=2 default={} effective={}..{} auto=false access=read_write value={}",
+            PreviewPlan::MIN_WIDTH,
+            PreviewPlan::MAX_WIDTH,
+            PreviewPlan::DEFAULT_WIDTH,
+            PreviewPlan::MIN_WIDTH,
+            PreviewPlan::MAX_WIDTH,
+            active.max_width
+        ),
+        format!(
+            "control preview_quality unit=% range={}..{} step=1 default={} effective={}..{} auto=false access=read_write value={}",
+            PreviewPlan::MIN_QUALITY,
+            PreviewPlan::MAX_QUALITY,
+            PreviewPlan::DEFAULT_QUALITY,
+            PreviewPlan::MIN_QUALITY,
+            PreviewPlan::MAX_QUALITY,
+            active.quality
+        ),
+    ]
+}
+
+#[cfg(not(feature = "preview"))]
+fn preview_lines(_slot: &Slot) -> Vec<String> {
+    Vec::new()
+}
+
+/// `set` of one of the preview stream controls (`preview_fps_milli`, `preview_max_width`,
+/// `preview_quality`), delegating to the camera's live preview without dropping subscribers.
+#[cfg(feature = "preview")]
+fn set_preview_control(slot: &Slot, name: &str, value: &str) -> Vec<String> {
+    let Some(preview) = &slot.preview else {
+        return vec!["err the camera has no preview".to_string()];
+    };
+    let res = match name {
+        "preview_fps_milli" => match value.parse::<u32>() {
+            Ok(v) => preview.set(Some(v), None, None),
+            Err(_) => return vec![format!("err preview_fps_milli: bad number {}", clip(value))],
+        },
+        "preview_max_width" => match value.parse::<u32>() {
+            Ok(v) => preview.set(None, Some(v), None),
+            Err(_) => return vec![format!("err preview_max_width: bad number {}", clip(value))],
+        },
+        "preview_quality" => match value.parse::<u8>() {
+            Ok(v) => preview.set(None, None, Some(v)),
+            Err(_) => return vec![format!("err preview_quality: bad number {}", clip(value))],
+        },
+        _ => return vec![format!("err no control named {}", clip(name))],
+    };
+    match res {
+        Ok(_) => {
+            slot.controls_changed();
+            vec!["ok".to_string()]
+        }
+        Err(why) => vec![format!("err {}", one_line(&why))],
+    }
+}
+
+#[cfg(not(feature = "preview"))]
+fn set_preview_control(_slot: &Slot, _name: &str, _value: &str) -> Vec<String> {
+    vec!["err preview requires the preview feature".to_string()]
 }
 
 fn set(slot: &Slot, update: Update) -> Vec<String> {
@@ -452,13 +532,18 @@ fn change_preview(slot: &Slot, keys: &[&str]) -> Vec<String> {
         }
     }
     match preview.set(fps_milli, max_width, quality) {
-        Ok(active) => vec![
-            format!(
-                "preview topic={} fps_milli={} max_width={} quality={}",
-                active.topic, active.fps_milli, active.max_width, active.quality
-            ),
-            "ok".to_string(),
-        ],
+        Ok(active) => {
+            if fps_milli.is_some() || max_width.is_some() || quality.is_some() {
+                slot.controls_changed();
+            }
+            vec![
+                format!(
+                    "preview topic={} fps_milli={} max_width={} quality={}",
+                    active.topic, active.fps_milli, active.max_width, active.quality
+                ),
+                "ok".to_string(),
+            ]
+        }
         Err(why) => vec![format!("err {}", one_line(&why))],
     }
 }
@@ -687,10 +772,10 @@ fn controls(slot: &Slot) -> Vec<String> {
         if looped
             && matches!(
                 standard.control,
-                Control::Brightness | Control::Contrast | Control::Saturation
+                Control::Brightness | Control::Contrast | Control::Saturation | Control::Sharpness
             )
         {
-            // Driven by the 3A loop's gamma curve / CCM (`aaa_lines`) while `aaa` runs.
+            // Driven by the 3A loop's gamma curve / CCM / sharpen (`aaa_lines`) while `aaa` runs.
             continue;
         }
         let mut standard = *standard;
@@ -714,6 +799,7 @@ fn controls(slot: &Slot) -> Vec<String> {
     if looped {
         out.extend(aaa_lines(slot));
     }
+    out.extend(preview_lines(slot));
     for device in &info.device {
         out.extend(device_lines(device));
     }
@@ -1049,7 +1135,7 @@ fn camera_line(status: &CameraStatus) -> String {
         ),
     };
     format!(
-        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={} isp_short={} isp_fallback={} isp_left_out={} isp_switches={} isp_published={} isp_dropped={} isp_readers={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
+        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={} isp_short={} isp_fallback={} isp_left_out={} isp_switches={} isp_published={} isp_dropped={} isp_readers={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
         clip(&status.id),
         status.state,
         owner,
@@ -1175,6 +1261,9 @@ fn camera_line(status: &CameraStatus) -> String {
             .encode_ns
             .checked_div(preview.sent)
             .map_or_else(|| "-".to_string(), |ns| (ns / 1000).to_string()),
+        preview.bytes_per_sec,
+        preview.avg_frame_bytes,
+        preview.achieved_fps_milli,
         word(&preview.reason),
         if isp.reason.is_some() {
             isp.reason_at_ns.to_string()
@@ -1542,6 +1631,12 @@ pub struct CameraLine {
     pub preview_viewers: Option<u64>,
     /// The mean encode time per JPEG, µs (`preview_encode_us=`).
     pub preview_encode_us: Option<u64>,
+    /// Live windowed preview throughput, bytes per second (`preview_bytes_per_sec=`).
+    pub preview_bytes_per_sec: Option<u64>,
+    /// Mean published JPEG size over the live window, bytes (`preview_avg_frame_bytes=`).
+    pub preview_avg_frame_bytes: Option<u32>,
+    /// Live windowed preview publish rate, milli-fps (`preview_achieved_fps=`).
+    pub preview_achieved_fps_milli: Option<u32>,
     /// Why the preview could not be made (`preview_reason=`, one word).
     pub preview_reason: Option<String>,
     /// Readers on isp0 and isp1 (`isp_readers=a/b`).
@@ -1742,6 +1837,9 @@ pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
             "preview_failed" => camera.preview_failed = number,
             "preview_viewers" => camera.preview_viewers = number,
             "preview_encode_us" => camera.preview_encode_us = number,
+            "preview_bytes_per_sec" => camera.preview_bytes_per_sec = number,
+            "preview_avg_frame_bytes" => camera.preview_avg_frame_bytes = milli,
+            "preview_achieved_fps" => camera.preview_achieved_fps_milli = milli,
             "preview_reason" => camera.preview_reason = text,
             "isp_reason_at" => camera.isp_reason_at_ns = number,
             "isp_reason" => camera.isp_reason = text,
@@ -1928,27 +2026,43 @@ fn parse_control_line(line: &str) -> Option<ControlLine> {
         auto: None,
         access: Access::ReadWrite,
     };
-    let mut value = None;
+    let mut raw_value = None;
+    let mut raw_default = None;
     for word in words {
         let Some((key, text)) = word.split_once('=') else {
             continue;
         };
         match key {
-            "value" => value = parse_shown(text),
+            "value" => raw_value = Some(text),
             "unit" => parsed.unit = (text != "-").then(|| text.to_string()),
             "range" => {
                 parsed.range = parse_span(text);
                 parsed.range_text = (text != "unknown").then(|| text.to_string());
             }
             "step" => parsed.step = known(text),
-            "default" => parsed.default = (text != "unknown").then(|| parse_shown(text)).flatten(),
+            "default" => raw_default = Some(text),
             "effective" => parsed.effective = parse_pair(text),
             "auto" => parsed.auto = known(text),
             "access" => parsed.access = Access::from_name(text).unwrap_or_default(),
             _ => {}
         }
     }
-    parsed.value = value?;
+    let in_enum = |text: &str| {
+        parsed
+            .range_text
+            .as_deref()
+            .is_some_and(|r| r.contains('|') && r.split('|').any(|opt| opt == text))
+    };
+    parsed.default = raw_default.and_then(|text| {
+        (text != "unknown")
+            .then(|| {
+                parse_shown(text).or_else(|| in_enum(text).then(|| Shown::Text(text.to_string())))
+            })
+            .flatten()
+    });
+    parsed.value = raw_value.and_then(|text| {
+        parse_shown(text).or_else(|| in_enum(text).then(|| Shown::Text(text.to_string())))
+    })?;
     Some(parsed)
 }
 
@@ -2435,7 +2549,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_reason=- isp_reason_at=- isp_reason=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
+                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
             ),
             "{line}"
         );
@@ -2466,7 +2580,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_reason=- isp_reason_at=- isp_reason=- last_error=frame stream cam0: the marks page"
+                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- last_error=frame stream cam0: the marks page"
             ),
             "the fields come before the free text: {line}"
         );
@@ -2851,5 +2965,31 @@ mod tests {
             ..integer
         };
         assert_eq!(device_set(&rect, "1"), Err(kind));
+    }
+
+    #[test]
+    fn enum_control_lines_round_trip_and_unknown_tokens_remain_rejected() {
+        let line = "control awb_mode unit=- range=auto|cloudy|daylight|fluorescent step=unknown default=auto effective=unknown auto=false access=read_write value=daylight";
+        let parsed = parse_control_line(line).expect("enum control parses");
+        assert_eq!(parsed.name, "awb_mode");
+        assert_eq!(
+            parsed.range_text.as_deref(),
+            Some("auto|cloudy|daylight|fluorescent")
+        );
+        assert_eq!(parsed.default, Some(Shown::Value(ControlValue::Auto)));
+        assert_eq!(parsed.value, Shown::Text("daylight".into()));
+
+        let metering = "control metering_mode unit=- range=centre-weighted|matrix|spot step=unknown default=centre-weighted effective=unknown auto=false access=read_write value=spot";
+        let parsed_m = parse_control_line(metering).expect("metering_mode parses");
+        assert_eq!(
+            parsed_m.default,
+            Some(Shown::Text("centre-weighted".into()))
+        );
+        assert_eq!(parsed_m.value, Shown::Text("spot".into()));
+
+        // A bogus token not in any enum range is still refused.
+        let bogus = "control awb_mode unit=- range=auto|daylight step=unknown default=auto effective=unknown auto=false access=read_write value=banana";
+        assert_eq!(parse_control_line(bogus), None);
+        assert_eq!(parse_shown("banana"), None);
     }
 }

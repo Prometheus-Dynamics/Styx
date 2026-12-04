@@ -48,6 +48,24 @@ const fn int_field(name: &'static str) -> Field<'static> {
     }
 }
 
+const fn int_field_unit(name: &'static str, unit: &'static str) -> Field<'static> {
+    Field {
+        name,
+        ty: FieldType::Int,
+        unit,
+        type_name: "",
+    }
+}
+
+const fn float_field_unit(name: &'static str, unit: &'static str) -> Field<'static> {
+    Field {
+        name,
+        ty: FieldType::Float,
+        unit,
+        type_name: "",
+    }
+}
+
 const fn bool_field(name: &'static str) -> Field<'static> {
     Field {
         name,
@@ -65,7 +83,7 @@ pub const CAMERAS_FIELDS: [Field<'static>; 3] = [
 ];
 
 /// Fields of each camera's `styx.<camera>.status` topic.
-pub const CAMERA_STATUS_FIELDS: [Field<'static>; 11] = [
+pub const CAMERA_STATUS_FIELDS: [Field<'static>; 15] = [
     text_field("state"),
     text_field("owner"),
     text_field("health"),
@@ -77,6 +95,10 @@ pub const CAMERA_STATUS_FIELDS: [Field<'static>; 11] = [
     int_field("colour_temperature"),
     bool_field("recording"),
     text_field("last_error"),
+    int_field_unit("preview_bytes_per_sec", "B/s"),
+    float_field_unit("preview_mbps", "Mbps"),
+    int_field_unit("preview_avg_frame_bytes", "B"),
+    float_field_unit("preview_achieved_fps", "fps"),
 ];
 
 /// Configuration for [`ControlBridge`].
@@ -154,6 +176,9 @@ struct StatusSnapshot {
     colour_temperature: i64,
     recording: bool,
     last_error: String,
+    preview_bytes_per_sec: i64,
+    preview_avg_frame_bytes: i64,
+    preview_achieved_fps_milli: i64,
 }
 
 impl StatusSnapshot {
@@ -164,6 +189,7 @@ impl StatusSnapshot {
             "off" | "stopped" | "starting" => ResourceState::Pending,
             _ => ResourceState::Failed,
         };
+        let has_preview = line.preview.is_some();
         Self {
             resource_state,
             state,
@@ -177,6 +203,21 @@ impl StatusSnapshot {
             colour_temperature: i64::from(line.colour_temperature.unwrap_or(0)),
             recording,
             last_error: line.last_error.clone().unwrap_or_default(),
+            preview_bytes_per_sec: if has_preview {
+                i64::try_from(line.preview_bytes_per_sec.unwrap_or(0)).unwrap_or(i64::MAX)
+            } else {
+                0
+            },
+            preview_avg_frame_bytes: if has_preview {
+                i64::from(line.preview_avg_frame_bytes.unwrap_or(0))
+            } else {
+                0
+            },
+            preview_achieved_fps_milli: if has_preview {
+                i64::from(line.preview_achieved_fps_milli.unwrap_or(0))
+            } else {
+                0
+            },
         }
     }
 }
@@ -838,6 +879,12 @@ fn publish_status(publisher: &mut Publisher, s: &StatusSnapshot) -> Result<(), C
     publisher.publish(FieldId(8), time, &s.colour_temperature.to_le_bytes())?;
     publisher.publish(FieldId(9), time, &[u8::from(s.recording)])?;
     publisher.publish(FieldId(10), time, cut_utf8(&s.last_error, max).as_bytes())?;
+    let preview_mbps = s.preview_bytes_per_sec as f64 * 8.0 / 1_000_000.0;
+    let preview_fps = s.preview_achieved_fps_milli as f64 / 1000.0;
+    publisher.publish(FieldId(11), time, &s.preview_bytes_per_sec.to_le_bytes())?;
+    publisher.publish(FieldId(12), time, &preview_mbps.to_le_bytes())?;
+    publisher.publish(FieldId(13), time, &s.preview_avg_frame_bytes.to_le_bytes())?;
+    publisher.publish(FieldId(14), time, &preview_fps.to_le_bytes())?;
     Ok(())
 }
 

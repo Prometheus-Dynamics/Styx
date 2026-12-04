@@ -1429,9 +1429,52 @@ fn a_native_cameras_controls_are_its_modes_ranges_with_its_test_patterns_and_a_c
     let names: Vec<&str> = answer.standard.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         names,
-        ["exposure", "gain", "frame_rate"],
+        ["exposure", "gain", "frame_rate", "h_flip", "v_flip"],
         "only what the camera has"
     );
+    let h_flip = &answer.standard[3];
+    assert_eq!(h_flip.range, Some(Span::Flag));
+    assert_eq!(
+        h_flip.default,
+        Some(styx_service::control::Shown::Value(
+            styx_controls::ControlValue::Flag(false)
+        ))
+    );
+    assert_eq!(
+        h_flip.value,
+        styx_service::control::Shown::Value(styx_controls::ControlValue::Flag(false))
+    );
+    let v_flip = &answer.standard[4];
+    assert_eq!(v_flip.range, Some(Span::Flag));
+    assert_eq!(
+        v_flip.value,
+        styx_service::control::Shown::Value(styx_controls::ControlValue::Flag(false))
+    );
+    // Toggling sensor h_flip and v_flip updates the sensor, moves controls_seq, and reflects in controls.
+    let seq_before_flip = controls_seq_of(&control, cam);
+    assert_eq!(ask(&control, &format!("set {cam} h_flip on 0")), vec!["ok"]);
+    assert_eq!(ask(&control, &format!("set {cam} v_flip on 0")), vec!["ok"]);
+    wait_until(
+        "flips reflected in metadata",
+        Duration::from_secs(5),
+        || {
+            let a = controls_of(&control, cam);
+            a.standard[3].value
+                == styx_service::control::Shown::Value(styx_controls::ControlValue::Flag(true))
+                && a.standard[4].value
+                    == styx_service::control::Shown::Value(styx_controls::ControlValue::Flag(true))
+        },
+    );
+    assert!(controls_seq_of(&control, cam) > seq_before_flip);
+    assert_eq!(
+        ask(&control, &format!("set {cam} h_flip off 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        ask(&control, &format!("set {cam} v_flip off 0")),
+        vec!["ok"]
+    );
+    let answer = controls_of(&control, cam);
     let exposure = &answer.standard[0];
     assert_eq!(exposure.unit.as_deref(), Some("us"));
     assert_eq!(

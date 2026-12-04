@@ -210,6 +210,97 @@ pub struct PreviewStats {
     pub encode_ns: u64,
     /// Readers connected to the output ring now.
     pub readers: usize,
+    /// Live windowed preview throughput, in bytes per second (`0` when idle or fewer than two
+    /// recent frames).
+    pub bytes_per_sec: u64,
+    /// Mean published JPEG size over the live window, in bytes (`0` when idle).
+    pub avg_frame_bytes: u32,
+    /// Live windowed preview publish rate, in milli-fps (`0` when idle).
+    pub achieved_fps_milli: u32,
+}
+
+/// Fixed-size zero-allocation circular window tracking published preview frames over the last
+/// second so live bandwidth (`bytes_per_sec`), mean frame size, and achieved FPS are computed
+/// without touching the heap in steady state.
+const BW_WINDOW: usize = 128;
+const BW_SPAN_NS: u64 = 1_000_000_000;
+const BW_STALE_NS: u64 = 1_500_000_000;
+
+#[derive(Debug)]
+struct BandwidthWindow {
+    origin: std::time::Instant,
+    samples: [(u64, u32); BW_WINDOW],
+    count: u64,
+}
+
+impl BandwidthWindow {
+    fn new() -> Self {
+        Self {
+            origin: std::time::Instant::now(),
+            samples: [(0, 0); BW_WINDOW],
+            count: 0,
+        }
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.origin.elapsed().as_nanos() as u64
+    }
+
+    fn push(&mut self, bytes: u32) {
+        let now = self.now_ns();
+        self.samples[(self.count % BW_WINDOW as u64) as usize] = (now, bytes);
+        self.count += 1;
+    }
+
+    /// Returns `(bytes_per_sec, avg_frame_bytes, achieved_fps_milli)` over recent samples.
+    fn metrics(&self) -> (u64, u32, u32) {
+        let total = self.count.min(BW_WINDOW as u64) as usize;
+        if total == 0 {
+            return (0, 0, 0);
+        }
+        let now = self.now_ns();
+        let newest = self.samples[((self.count - 1) % BW_WINDOW as u64) as usize];
+        if now.saturating_sub(newest.0) > BW_STALE_NS {
+            return (0, 0, 0);
+        }
+        let cutoff = newest.0.saturating_sub(BW_SPAN_NS);
+        // Walk backwards from newest to oldest while samples fall inside the 1s window.
+        let mut oldest_t = newest.0;
+        let mut in_window = 0usize;
+        let mut total_bytes = 0u64;
+        let mut oldest_bytes = 0u32;
+        for back in 0..total {
+            let idx = ((self.count - 1 - back as u64) % BW_WINDOW as u64) as usize;
+            let (t, b) = self.samples[idx];
+            if back > 0 && t < cutoff {
+                // Keep at least two samples when the stream is slower than 1 fps (but still fresh).
+                if in_window >= 2 {
+                    break;
+                }
+            }
+            oldest_t = t;
+            oldest_bytes = b;
+            total_bytes += u64::from(b);
+            in_window += 1;
+        }
+        let avg_bytes = (total_bytes / in_window as u64) as u32;
+        if in_window < 2 {
+            return (0, avg_bytes, 0);
+        }
+        let span_ns = newest.0.saturating_sub(oldest_t);
+        if span_ns == 0 {
+            return (0, avg_bytes, 0);
+        }
+        // Exclude the oldest sample's bytes from the interval sum to match `(in_window - 1)`
+        // inter-frame periods without fencepost bias.
+        let span_bytes = total_bytes.saturating_sub(u64::from(oldest_bytes));
+        let bytes_per_sec = (u128::from(span_bytes) * 1_000_000_000 / u128::from(span_ns))
+            .min(u128::from(u64::MAX)) as u64;
+        let achieved_fps_milli = (u128::from((in_window - 1) as u64) * 1_000_000_000_000
+            / u128::from(span_ns))
+        .min(u128::from(u32::MAX)) as u32;
+        (bytes_per_sec, avg_bytes, achieved_fps_milli)
+    }
 }
 
 /// The state the offering thread and the worker share.
@@ -233,6 +324,7 @@ struct State<M, K> {
     pending_quality: Option<u8>,
     closing: bool,
     stats: PreviewStats,
+    bw: BandwidthWindow,
 }
 
 /// A camera preview: offer frames, attach readers, read JPEG frames from the ring.
@@ -328,6 +420,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
                 pending_quality: None,
                 closing: false,
                 stats: PreviewStats::default(),
+                bw: BandwidthWindow::new(),
             }),
             wake: Condvar::new(),
         });
@@ -385,7 +478,13 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
 
     /// Counts, now.
     pub fn stats(&self) -> PreviewStats {
-        lock(&self.shared.state).stats
+        let state = lock(&self.shared.state);
+        let mut stats = state.stats;
+        let (bytes_per_sec, avg_frame_bytes, achieved_fps_milli) = state.bw.metrics();
+        stats.bytes_per_sec = bytes_per_sec;
+        stats.avg_frame_bytes = avg_frame_bytes;
+        stats.achieved_fps_milli = achieved_fps_milli;
+        stats
     }
 
     /// The interval the rate cap enforces, in nanoseconds.

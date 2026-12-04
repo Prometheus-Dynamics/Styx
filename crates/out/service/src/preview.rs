@@ -172,6 +172,9 @@ impl CameraPreview {
             failed: stats.refused + stats.failed + stats.no_buffer,
             viewers: stats.readers as u64,
             encode_ns: stats.encode_ns,
+            bytes_per_sec: stats.bytes_per_sec,
+            avg_frame_bytes: stats.avg_frame_bytes,
+            achieved_fps_milli: stats.achieved_fps_milli,
             reason: None,
         }
     }

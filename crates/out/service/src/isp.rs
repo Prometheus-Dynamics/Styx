@@ -945,6 +945,8 @@ impl Stage {
             let col_step = if active == IspActive::Pisp { 2 } else { 1 };
             let (row_step, _) = stats_steps(plan.stats.rows, width, height, col_step);
             let monochrome = styx_soft::mono_fourcc(format.code).is_some();
+            ctx.slot.aaa.set_tuning_modes(&found.tuning, monochrome);
+            ctx.slot.controls_changed();
             crate::aaa::Aaa::new(
                 found.tuning.clone(),
                 monochrome,

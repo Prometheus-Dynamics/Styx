@@ -240,7 +240,7 @@ pub struct AckReply {
 }
 
 /// Summary of one camera in [`ListReply`] and the `styx.cameras` topic.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraSummary {
     pub id: String,
     pub resource: String,
@@ -269,6 +269,20 @@ pub struct CameraSummary {
     pub flicker: Option<String>,
     pub gain_requested: Option<u32>,
     pub gain_applied: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_topic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_viewers: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_encode_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_bytes_per_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_mbps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_avg_frame_bytes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_achieved_fps: Option<f64>,
     pub last_error: Option<String>,
     pub recording: bool,
 }
@@ -277,6 +291,13 @@ impl CameraSummary {
     /// Builds a summary from a `styx-service` [`CameraLine`] and current recording flag.
     #[must_use]
     pub fn from_line(line: &CameraLine, recording: bool) -> Self {
+        let has_preview = line.preview.is_some();
+        let preview_bytes_per_sec = has_preview.then(|| line.preview_bytes_per_sec.unwrap_or(0));
+        let preview_mbps = preview_bytes_per_sec.map(|bps| bps as f64 * 8.0 / 1_000_000.0);
+        let preview_avg_frame_bytes =
+            has_preview.then(|| line.preview_avg_frame_bytes.unwrap_or(0));
+        let preview_achieved_fps =
+            has_preview.then(|| f64::from(line.preview_achieved_fps_milli.unwrap_or(0)) / 1000.0);
         Self {
             id: line.id.clone(),
             resource: camera_resource_name(&line.id),
@@ -309,6 +330,13 @@ impl CameraSummary {
             flicker: line.flicker.clone(),
             gain_requested: line.gain_requested,
             gain_applied: line.gain_applied,
+            preview_topic: line.preview.clone(),
+            preview_viewers: has_preview.then(|| line.preview_viewers.unwrap_or(0)),
+            preview_encode_us: has_preview.then_some(line.preview_encode_us).flatten(),
+            preview_bytes_per_sec,
+            preview_mbps,
+            preview_avg_frame_bytes,
+            preview_achieved_fps,
             last_error: line.last_error.clone(),
             recording,
         }
@@ -336,7 +364,7 @@ impl From<&CopyLine> for CopySummary {
 }
 
 /// Reply for [`ACTION_LIST`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ListReply {
     pub cameras: Vec<CameraSummary>,
     pub copies: Vec<CopySummary>,

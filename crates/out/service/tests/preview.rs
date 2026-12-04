@@ -177,11 +177,41 @@ fn the_processed_stream_reaches_a_viewer_scaled_and_only_while_one_is_subscribed
     assert_eq!(jpeg[jpeg.len() - 2..], [0xFF, 0xD9], "a whole JPEG");
     wait_until("the viewer counted", || {
         let line = camera(&control);
-        line.preview_viewers == Some(1) && line.preview_sent >= Some(1)
+        line.preview_viewers == Some(1)
+            && line.preview_sent >= Some(2)
+            && line.preview_bytes_per_sec.unwrap_or(0) > 0
+            && line.preview_avg_frame_bytes.unwrap_or(0) > 0
+            && line.preview_achieved_fps_milli.unwrap_or(0) > 0
     });
     let line = camera(&control);
     assert_eq!(line.preview_too_big, Some(0));
     assert_eq!(line.preview_failed, Some(0), "{line:?}");
+
+    // Preview controls appear in `controls <id>` and can be set through `set` as well as `set_preview`.
+    let ctrls =
+        styx_service::control::parse_controls_answer(&ask(&control, &format!("controls {CAMERA}")));
+    for name in ["preview_fps_milli", "preview_max_width", "preview_quality"] {
+        assert!(
+            ctrls.standard.iter().any(|c| c.name == name),
+            "preview control {name} listed: {:?}",
+            ctrls.standard
+        );
+    }
+    assert_eq!(
+        ask(&control, &format!("set {CAMERA} preview_quality 72 0")),
+        vec!["ok"]
+    );
+    let after_set =
+        styx_service::control::parse_controls_answer(&ask(&control, &format!("controls {CAMERA}")));
+    let pq = after_set
+        .standard
+        .iter()
+        .find(|c| c.name == "preview_quality")
+        .expect("preview_quality");
+    assert_eq!(
+        pq.value,
+        styx_service::control::Shown::Value(styx_controls::ControlValue::Manual(72))
+    );
 
     // Tune preview live (width 160 -> 320, fps 120000 -> 15000, quality 60 -> 75) without
     // dropping the live subscriber.

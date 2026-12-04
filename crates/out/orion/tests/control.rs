@@ -519,6 +519,43 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     assert!(stopped_rec.written_bytes > 0);
     assert_eq!(stopped_rec.error, None);
 
+    // 11. Verify preview bandwidth telemetry mapping on CameraSummary (populated on the live
+    //     bridge camera that has `styx.test.preview`, and None on a camera without a preview).
+    let listed_final = client.list().expect("list");
+    let cam_entry = listed_final
+        .cameras
+        .iter()
+        .find(|c| c.id == CAMERA)
+        .expect("camera listed");
+    assert_eq!(
+        cam_entry.preview_topic.as_deref(),
+        Some("styx.test.preview")
+    );
+    assert!(cam_entry.preview_bytes_per_sec.is_some());
+    assert!(cam_entry.preview_mbps.is_some());
+    assert!(cam_entry.preview_avg_frame_bytes.is_some());
+    assert!(cam_entry.preview_achieved_fps.is_some());
+    let mut with_preview = styx_service::control::CameraLine {
+        id: "cam_prev".into(),
+        preview: Some("cam_prev.preview".into()),
+        preview_viewers: Some(1),
+        preview_encode_us: Some(950),
+        preview_bytes_per_sec: Some(1_500_000),
+        preview_avg_frame_bytes: Some(12_500),
+        preview_achieved_fps_milli: Some(120_000),
+        ..Default::default()
+    };
+    let summary = CameraSummary::from_line(&with_preview, false);
+    assert_eq!(summary.preview_topic.as_deref(), Some("cam_prev.preview"));
+    assert_eq!(summary.preview_bytes_per_sec, Some(1_500_000));
+    assert_eq!(summary.preview_mbps, Some(12.0));
+    assert_eq!(summary.preview_avg_frame_bytes, Some(12_500));
+    assert_eq!(summary.preview_achieved_fps, Some(120.0));
+    with_preview.preview = None;
+    let without_preview = CameraSummary::from_line(&with_preview, false);
+    assert_eq!(without_preview.preview_bytes_per_sec, None);
+    assert_eq!(without_preview.preview_mbps, None);
+
     // Prove the recorded .styxrec file is valid and replays real frames.
     let mut replay = Replay::open(&rec_path).expect("open recorded styxrec");
     let mut replayed = 0_u64;

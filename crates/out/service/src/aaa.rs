@@ -53,12 +53,16 @@ const LEAD: u64 = ISSUE_LATENCY as u64 + 2;
 pub(crate) const SETTLE: f64 = 1.0 / 512.0;
 
 /// The names of the controls the 3A loop exposes, as `set` and `controls` take them.
-pub const NAMES: [&str; 12] = [
+pub const NAMES: [&str; 17] = [
     "ae",
     "ev",
     "ae_exposure_max_us",
     "ae_gain_max",
+    "exposure_mode",
+    "metering_mode",
+    "constraint_mode",
     "awb",
+    "awb_mode",
     "red_gain",
     "blue_gain",
     "colour_temperature",
@@ -66,7 +70,35 @@ pub const NAMES: [&str; 12] = [
     "brightness",
     "contrast",
     "saturation",
+    "sharpness",
 ];
+
+/// Tuning-backed mode menus and sensor colour capability learned when the 3A tuning loads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TuningModes {
+    monochrome: bool,
+    exposure_modes: Vec<String>,
+    default_exposure_mode: String,
+    metering_modes: Vec<String>,
+    default_metering_mode: String,
+    constraint_modes: Vec<String>,
+    default_constraint_mode: String,
+    awb_modes: Vec<String>,
+    default_awb_mode: String,
+}
+
+/// Complete schema + live value of one 3A/ISP control reported by `controls <id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AaaControlSpec {
+    pub name: &'static str,
+    pub unit: &'static str,
+    pub range: String,
+    pub step: String,
+    pub default: String,
+    pub effective: String,
+    pub auto: bool,
+    pub value: String,
+}
 
 /// What the status says the loop is doing (`isp_3a`, `ae_state`, `awb_gains`, ...).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -106,10 +138,14 @@ pub(crate) struct Link {
     state: Mutex<LinkState>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct LinkState {
     /// The application's controls, and a count that moves on each change.
     controls: Controls,
+    /// ISP sharpening strength multiplier (`0.0..=4.0`, default `1.0`).
+    sharpness: f64,
+    /// Active tuning's available mode menus and monochrome flag.
+    modes: TuningModes,
     seq: u64,
     /// Manual exposure (us) and gain (thousandths), each with the frame it applies from.
     manual_exposure: Option<(u32, u64)>,
@@ -129,6 +165,25 @@ struct LinkState {
     warm: Option<WarmStart>,
 }
 
+impl Default for LinkState {
+    fn default() -> Self {
+        Self {
+            controls: Controls::default(),
+            sharpness: 1.0,
+            modes: TuningModes::default(),
+            seq: 0,
+            manual_exposure: None,
+            manual_gain: None,
+            pending: None,
+            timing: None,
+            posted_exposure: false,
+            posted_gain: false,
+            newest_target: 0,
+            warm: None,
+        }
+    }
+}
+
 fn lock(m: &Mutex<LinkState>) -> std::sync::MutexGuard<'_, LinkState> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -146,14 +201,63 @@ fn milli(text: &str, name: &str) -> Result<u32, String> {
 }
 
 impl Link {
+    /// Records the mode menus and colour capability of the active tuning so `controls <id>`
+    /// advertises only modes the tuning actually defines.
+    pub(crate) fn set_tuning_modes(&self, tuning: &Tuning, monochrome: bool) {
+        let mono = monochrome || tuning.monochrome;
+        let default_agc = styx_aaa::tuning::AgcTuning::default();
+        let agc = tuning.agc.as_ref().unwrap_or(&default_agc);
+        let exposure_modes: Vec<String> = agc.exposure_modes.keys().cloned().collect();
+        let metering_modes: Vec<String> = if agc.metering_modes.is_empty() {
+            // AGC builds in centre-weighted, matrix and spot when a tuning omits custom tables.
+            vec![
+                styx_aaa::metering::CENTRE_WEIGHTED.to_string(),
+                styx_aaa::metering::AVERAGE.to_string(),
+                styx_aaa::metering::SPOT.to_string(),
+            ]
+        } else {
+            agc.metering_modes.keys().cloned().collect()
+        };
+        let constraint_modes: Vec<String> = agc.constraint_modes.keys().cloned().collect();
+        let (awb_modes, default_awb_mode) = if mono {
+            (Vec::new(), String::new())
+        } else if let Some(awb) = tuning.awb.as_ref() {
+            (
+                awb.modes.keys().cloned().collect(),
+                awb.default_mode.clone(),
+            )
+        } else {
+            (Vec::new(), String::new())
+        };
+        let mut s = lock(&self.state);
+        s.modes = TuningModes {
+            monochrome: mono,
+            exposure_modes,
+            default_exposure_mode: agc.default_exposure_mode.clone(),
+            metering_modes,
+            default_metering_mode: agc.default_metering_mode.clone(),
+            constraint_modes,
+            default_constraint_mode: agc.default_constraint_mode.clone(),
+            awb_modes,
+            default_awb_mode,
+        };
+    }
+
     /// Sets one of the loop's own controls ([`NAMES`]) from its text. From the next frame the loop
     /// processes.
     pub(crate) fn set(&self, name: &str, value: &str) -> Result<(), String> {
         let mut s = lock(&self.state);
-        let c = &mut s.controls;
+        if s.modes.monochrome
+            && matches!(
+                name,
+                "awb" | "awb_mode" | "red_gain" | "blue_gain" | "colour_temperature" | "saturation"
+            )
+        {
+            return Err(format!("{name} is not supported on a monochrome camera"));
+        }
         match name {
             "ae" => {
-                c.ae_enable = match value {
+                s.controls.ae_enable = match value {
                     "on" => true,
                     "off" => false,
                     _ => return Err(bad(name, "on or off")),
@@ -165,46 +269,101 @@ impl Link {
                     .ok()
                     .filter(|v| v.is_finite() && v.abs() <= 8.0)
                     .ok_or_else(|| bad(name, "stops from -8 to 8"))?;
-                c.ev = ev;
+                s.controls.ev = ev;
             }
             "ae_exposure_max_us" => {
-                c.exposure_max = match value {
+                s.controls.exposure_max = match value {
                     "auto" => None,
                     v => Some(Duration::from_micros(u64::from(milli(v, name)?))),
                 };
             }
             "ae_gain_max" => {
-                c.gain_max = match value {
+                s.controls.gain_max = match value {
                     "auto" => None,
                     v => Some(f64::from(milli(v, name)?) / 1000.0),
                 };
             }
+            "exposure_mode" => {
+                if s.modes.exposure_modes.is_empty() {
+                    return Err("the camera tuning defines no exposure modes".to_string());
+                }
+                if value == "auto" && !s.modes.exposure_modes.iter().any(|m| m == "auto") {
+                    s.controls.exposure_mode = None;
+                } else if s.modes.exposure_modes.iter().any(|m| m == value) {
+                    s.controls.exposure_mode = Some(value.to_string());
+                } else {
+                    return Err(bad(name, &s.modes.exposure_modes.join(", ")));
+                }
+            }
+            "metering_mode" => {
+                if s.modes.metering_modes.is_empty() {
+                    return Err("the camera tuning defines no metering modes".to_string());
+                }
+                if value == "auto" && !s.modes.metering_modes.iter().any(|m| m == "auto") {
+                    s.controls.metering_mode = None;
+                } else if s.modes.metering_modes.iter().any(|m| m == value) {
+                    s.controls.metering_mode = Some(value.to_string());
+                } else {
+                    return Err(bad(name, &s.modes.metering_modes.join(", ")));
+                }
+            }
+            "constraint_mode" => {
+                if s.modes.constraint_modes.is_empty() {
+                    return Err("the camera tuning defines no constraint modes".to_string());
+                }
+                if value == "auto" && !s.modes.constraint_modes.iter().any(|m| m == "auto") {
+                    s.controls.constraint_mode = None;
+                } else if s.modes.constraint_modes.iter().any(|m| m == value) {
+                    s.controls.constraint_mode = Some(value.to_string());
+                } else {
+                    return Err(bad(name, &s.modes.constraint_modes.join(", ")));
+                }
+            }
             "awb" => {
-                c.awb_enable = match value {
+                s.controls.awb_enable = match value {
                     "on" => true,
                     "off" => false,
                     _ => return Err(bad(name, "on or off")),
                 };
-                if c.awb_enable {
-                    (c.colour_gains, c.colour_temperature) = (None, None);
+                if s.controls.awb_enable {
+                    (s.controls.colour_gains, s.controls.colour_temperature) = (None, None);
+                }
+            }
+            "awb_mode" => {
+                if s.modes.awb_modes.is_empty() {
+                    return Err("the camera tuning defines no AWB modes".to_string());
+                }
+                if s.modes.awb_modes.iter().any(|m| m == value) {
+                    s.controls.awb_mode = Some(value.to_string());
+                    s.controls.awb_enable = true;
+                    s.controls.colour_gains = None;
+                    s.controls.colour_temperature = None;
+                } else {
+                    return Err(bad(name, &s.modes.awb_modes.join(", ")));
                 }
             }
             "red_gain" | "blue_gain" => match value {
                 "auto" => {
-                    c.colour_gains = None;
-                    c.awb_enable = c.colour_temperature.is_none();
+                    s.controls.colour_gains = None;
+                    s.controls.awb_enable = s.controls.colour_temperature.is_none();
                 }
                 v => {
-                    let g = f64::from(milli(v, name)?) / 1000.0;
-                    let (r, b) = c.colour_gains.unwrap_or((1.0, 1.0));
-                    c.colour_gains = Some(if name == "red_gain" { (g, b) } else { (r, g) });
-                    c.awb_enable = false;
+                    let raw = v
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|g| (250..=8000).contains(g))
+                        .ok_or_else(|| bad(name, "milli-gain from 250 to 8000, or auto"))?;
+                    let g = f64::from(raw) / 1000.0;
+                    let (r, b) = s.controls.colour_gains.unwrap_or((1.0, 1.0));
+                    s.controls.colour_gains =
+                        Some(if name == "red_gain" { (g, b) } else { (r, g) });
+                    s.controls.awb_enable = false;
                 }
             },
             "colour_temperature" => match value {
                 "auto" => {
-                    c.colour_temperature = None;
-                    c.awb_enable = c.colour_gains.is_none();
+                    s.controls.colour_temperature = None;
+                    s.controls.awb_enable = s.controls.colour_gains.is_none();
                 }
                 v => {
                     let k = v
@@ -212,13 +371,13 @@ impl Link {
                         .ok()
                         .filter(|k| (1000..=20000).contains(k))
                         .ok_or_else(|| bad(name, "kelvin from 1000 to 20000, or auto"))?;
-                    c.colour_temperature = Some(f64::from(k));
-                    c.colour_gains = None;
-                    c.awb_enable = false;
+                    s.controls.colour_temperature = Some(f64::from(k));
+                    s.controls.colour_gains = None;
+                    s.controls.awb_enable = false;
                 }
             },
             "flicker" => {
-                c.flicker = match value {
+                s.controls.flicker = match value {
                     "off" => Flicker::Off,
                     "50" => Flicker::Mains50,
                     "60" => Flicker::Mains60,
@@ -227,7 +386,7 @@ impl Link {
                 };
             }
             "brightness" => {
-                c.brightness = match value {
+                s.controls.brightness = match value {
                     "auto" => 0.0,
                     v => v
                         .parse::<f64>()
@@ -237,7 +396,7 @@ impl Link {
                 };
             }
             "contrast" => {
-                c.contrast = match value {
+                s.controls.contrast = match value {
                     "auto" => 1.0,
                     v => v
                         .parse::<f64>()
@@ -247,7 +406,17 @@ impl Link {
                 };
             }
             "saturation" => {
-                c.saturation = match value {
+                s.controls.saturation = match value {
+                    "auto" => 1.0,
+                    v => v
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.0..=4.0).contains(v))
+                        .ok_or_else(|| bad(name, "a value from 0 to 4, or auto"))?,
+                };
+            }
+            "sharpness" => {
+                s.sharpness = match value {
                     "auto" => 1.0,
                     v => v
                         .parse::<f64>()
@@ -288,28 +457,241 @@ impl Link {
         Ok(manual.is_some())
     }
 
-    /// The value shown for one of the loop's controls ([`NAMES`]), and for exposure and gain
-    /// whether they are left to the loop.
-    pub(crate) fn shown(&self, name: &str) -> String {
+    /// The complete list of real 3A/ISP controls active for this camera's sensor and tuning,
+    /// with accurate ranges, steps, defaults, effective bounds, and current values.
+    pub(crate) fn control_specs(&self) -> Vec<AaaControlSpec> {
         let s = lock(&self.state);
         let c = &s.controls;
+        let m = &s.modes;
         let on = |b: bool| if b { "on" } else { "off" }.to_string();
         let opt = |v: Option<u64>| v.map_or_else(|| "auto".to_string(), |v| v.to_string());
-        match name {
-            "ae" => on(c.ae_enable),
-            "ev" => format!("{:.2}", c.ev),
-            "ae_exposure_max_us" => opt(c.exposure_max.map(|d| d.as_micros() as u64)),
-            "ae_gain_max" => opt(c.gain_max.map(|g| (g * 1000.0).round() as u64)),
-            "awb" => on(c.awb_enable),
-            "red_gain" => opt(c.colour_gains.map(|g| (g.0 * 1000.0).round() as u64)),
-            "blue_gain" => opt(c.colour_gains.map(|g| (g.1 * 1000.0).round() as u64)),
-            "colour_temperature" => opt(c.colour_temperature.map(|k| k.round() as u64)),
-            "flicker" => flicker_name(c.flicker).to_string(),
-            "brightness" => format!("{:.2}", c.brightness),
-            "contrast" => format!("{:.2}", c.contrast),
-            "saturation" => format!("{:.2}", c.saturation),
-            _ => "-".to_string(),
+        let (exp_range, exp_eff) = match s.timing {
+            Some(t) => (
+                format!("{}..{}", t.exposure_us.0, t.exposure_us.1),
+                format!("{}..{}", t.exposure_us.0, t.exposure_effective_max_us),
+            ),
+            None => ("unknown".to_string(), "unknown".to_string()),
+        };
+        let (gain_range, gain_eff) = match s.timing.and_then(|t| t.gain_milli) {
+            Some((lo, hi)) => (format!("{lo}..{hi}"), format!("{lo}..{hi}")),
+            None => ("unknown".to_string(), "unknown".to_string()),
+        };
+        let mut out = Vec::with_capacity(NAMES.len());
+        out.push(AaaControlSpec {
+            name: "ae",
+            unit: "-",
+            range: "flag".to_string(),
+            step: "unknown".to_string(),
+            default: "on".to_string(),
+            effective: "unknown".to_string(),
+            auto: false,
+            value: on(c.ae_enable),
+        });
+        out.push(AaaControlSpec {
+            name: "ev",
+            unit: "stops",
+            range: "-8..8".to_string(),
+            step: "unknown".to_string(),
+            default: "0.00".to_string(),
+            effective: "unknown".to_string(),
+            auto: false,
+            value: format!("{:.2}", c.ev),
+        });
+        out.push(AaaControlSpec {
+            name: "ae_exposure_max_us",
+            unit: "us",
+            range: exp_range,
+            step: "unknown".to_string(),
+            default: "auto".to_string(),
+            effective: exp_eff,
+            auto: true,
+            value: opt(c.exposure_max.map(|d| d.as_micros() as u64)),
+        });
+        out.push(AaaControlSpec {
+            name: "ae_gain_max",
+            unit: "milli",
+            range: gain_range,
+            step: "unknown".to_string(),
+            default: "auto".to_string(),
+            effective: gain_eff,
+            auto: true,
+            value: opt(c.gain_max.map(|g| (g * 1000.0).round() as u64)),
+        });
+        if !m.exposure_modes.is_empty() {
+            let def = if m.default_exposure_mode.is_empty() {
+                m.exposure_modes[0].clone()
+            } else {
+                m.default_exposure_mode.clone()
+            };
+            let val = c.exposure_mode.clone().unwrap_or_else(|| def.clone());
+            out.push(AaaControlSpec {
+                name: "exposure_mode",
+                unit: "-",
+                range: m.exposure_modes.join("|"),
+                step: "unknown".to_string(),
+                default: def,
+                effective: "unknown".to_string(),
+                auto: false,
+                value: val,
+            });
         }
+        if !m.metering_modes.is_empty() {
+            let def = if m.default_metering_mode.is_empty() {
+                m.metering_modes[0].clone()
+            } else {
+                m.default_metering_mode.clone()
+            };
+            let val = c.metering_mode.clone().unwrap_or_else(|| def.clone());
+            out.push(AaaControlSpec {
+                name: "metering_mode",
+                unit: "-",
+                range: m.metering_modes.join("|"),
+                step: "unknown".to_string(),
+                default: def,
+                effective: "unknown".to_string(),
+                auto: false,
+                value: val,
+            });
+        }
+        if !m.constraint_modes.is_empty() {
+            let def = if m.default_constraint_mode.is_empty() {
+                m.constraint_modes[0].clone()
+            } else {
+                m.default_constraint_mode.clone()
+            };
+            let val = c.constraint_mode.clone().unwrap_or_else(|| def.clone());
+            out.push(AaaControlSpec {
+                name: "constraint_mode",
+                unit: "-",
+                range: m.constraint_modes.join("|"),
+                step: "unknown".to_string(),
+                default: def,
+                effective: "unknown".to_string(),
+                auto: false,
+                value: val,
+            });
+        }
+        if !m.monochrome {
+            out.push(AaaControlSpec {
+                name: "awb",
+                unit: "-",
+                range: "flag".to_string(),
+                step: "unknown".to_string(),
+                default: "on".to_string(),
+                effective: "unknown".to_string(),
+                auto: false,
+                value: on(c.awb_enable),
+            });
+            if !m.awb_modes.is_empty() {
+                let def = if m.default_awb_mode.is_empty() {
+                    m.awb_modes[0].clone()
+                } else {
+                    m.default_awb_mode.clone()
+                };
+                let val = c.awb_mode.clone().unwrap_or_else(|| def.clone());
+                out.push(AaaControlSpec {
+                    name: "awb_mode",
+                    unit: "-",
+                    range: m.awb_modes.join("|"),
+                    step: "unknown".to_string(),
+                    default: def,
+                    effective: "unknown".to_string(),
+                    auto: false,
+                    value: val,
+                });
+            }
+            out.push(AaaControlSpec {
+                name: "red_gain",
+                unit: "milli",
+                range: "250..8000".to_string(),
+                step: "10".to_string(),
+                default: "auto".to_string(),
+                effective: "250..8000".to_string(),
+                auto: true,
+                value: opt(c.colour_gains.map(|g| (g.0 * 1000.0).round() as u64)),
+            });
+            out.push(AaaControlSpec {
+                name: "blue_gain",
+                unit: "milli",
+                range: "250..8000".to_string(),
+                step: "10".to_string(),
+                default: "auto".to_string(),
+                effective: "250..8000".to_string(),
+                auto: true,
+                value: opt(c.colour_gains.map(|g| (g.1 * 1000.0).round() as u64)),
+            });
+            out.push(AaaControlSpec {
+                name: "colour_temperature",
+                unit: "K",
+                range: "1000..20000".to_string(),
+                step: "50".to_string(),
+                default: "auto".to_string(),
+                effective: "1000..20000".to_string(),
+                auto: true,
+                value: opt(c.colour_temperature.map(|k| k.round() as u64)),
+            });
+        }
+        out.push(AaaControlSpec {
+            name: "flicker",
+            unit: "-",
+            range: "off|50|60|auto".to_string(),
+            step: "unknown".to_string(),
+            default: "off".to_string(),
+            effective: "unknown".to_string(),
+            auto: true,
+            value: flicker_name(c.flicker).to_string(),
+        });
+        out.push(AaaControlSpec {
+            name: "brightness",
+            unit: "-",
+            range: "-1..1".to_string(),
+            step: "unknown".to_string(),
+            default: "0.00".to_string(),
+            effective: "unknown".to_string(),
+            auto: true,
+            value: format!("{:.2}", c.brightness),
+        });
+        out.push(AaaControlSpec {
+            name: "contrast",
+            unit: "-",
+            range: "0..4".to_string(),
+            step: "unknown".to_string(),
+            default: "1.00".to_string(),
+            effective: "unknown".to_string(),
+            auto: true,
+            value: format!("{:.2}", c.contrast),
+        });
+        if !m.monochrome {
+            out.push(AaaControlSpec {
+                name: "saturation",
+                unit: "-",
+                range: "0..4".to_string(),
+                step: "unknown".to_string(),
+                default: "1.00".to_string(),
+                effective: "unknown".to_string(),
+                auto: true,
+                value: format!("{:.2}", c.saturation),
+            });
+        }
+        out.push(AaaControlSpec {
+            name: "sharpness",
+            unit: "-",
+            range: "0..4".to_string(),
+            step: "unknown".to_string(),
+            default: "1.00".to_string(),
+            effective: "unknown".to_string(),
+            auto: true,
+            value: format!("{:.2}", s.sharpness),
+        });
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown(&self, name: &str) -> String {
+        self.control_specs()
+            .into_iter()
+            .find(|c| c.name == name)
+            .map_or_else(|| "-".to_string(), |c| c.value)
     }
 
     /// Whether exposure (or gain) is left to the loop now.
@@ -421,6 +803,7 @@ impl Link {
             timing: s.timing,
             exposure: s.manual_exposure,
             gain: s.manual_gain,
+            sharpness: s.sharpness,
         }
     }
 
@@ -435,6 +818,7 @@ struct Read {
     timing: Option<SensorTiming>,
     exposure: Option<(u32, u64)>,
     gain: Option<(u32, u64)>,
+    sharpness: f64,
 }
 
 fn flicker_name(f: Flicker) -> &'static str {
@@ -662,6 +1046,20 @@ impl Aaa {
             link.request([exposure, gain]);
         }
         settings.clone_from(step.isp);
+        if read.sharpness == 0.0 {
+            settings.sharpen = None;
+        } else if (read.sharpness - 1.0).abs() > 1e-6 {
+            match settings.sharpen.as_mut() {
+                Some(sh) => sh.strength *= read.sharpness,
+                None => {
+                    settings.sharpen = Some(styx_aaa::SharpenParams {
+                        threshold: 1.0,
+                        strength: read.sharpness,
+                        limit: 1.0,
+                    });
+                }
+            }
+        }
         let c = &self.meta.controls;
         let p = step.params;
         let s = &mut self.status;
@@ -1060,6 +1458,117 @@ mod tests {
             assert!(aaa.step(&link, frame, &raw, 120_000, &mut next));
             assert!(!aaa.has_control_changes(&link));
             darker = next;
+        }
+    }
+
+    #[test]
+    fn tuning_modes_and_sharpness_only_expose_what_the_camera_and_tuning_support() {
+        let link = Link::default();
+        link.set_timing(Some(SensorTiming {
+            exposure_us: (10, 50_000),
+            exposure_effective_max_us: 8_200,
+            gain_milli: Some((1000, 15_500)),
+            frame_rate_milli: Some((1000, 120_000)),
+            delays: (2, 2, 2),
+        }));
+
+        // 1) Colour tuning with explicit AWB modes and AGC modes (mirrors real sensor tunings).
+        let mut tuning = Tuning::default();
+        let mut awb = styx_aaa::tuning::AwbTuning::default();
+        awb.modes.insert(
+            "auto".into(),
+            styx_aaa::tuning::AwbMode {
+                lo: 1700.0,
+                hi: 7700.0,
+            },
+        );
+        awb.modes.insert(
+            "daylight".into(),
+            styx_aaa::tuning::AwbMode {
+                lo: 5500.0,
+                hi: 6500.0,
+            },
+        );
+        tuning.awb = Some(awb);
+        link.set_tuning_modes(&tuning, false);
+
+        let specs = link.control_specs();
+        let find = |n: &str| specs.iter().find(|s| s.name == n);
+        assert_eq!(find("ae_exposure_max_us").unwrap().range, "10..50000");
+        assert_eq!(find("ae_exposure_max_us").unwrap().effective, "10..8200");
+        assert_eq!(find("ae_gain_max").unwrap().range, "1000..15500");
+        assert_eq!(find("red_gain").unwrap().range, "250..8000");
+        assert_eq!(find("red_gain").unwrap().step, "10");
+        assert_eq!(find("blue_gain").unwrap().range, "250..8000");
+        assert_eq!(find("colour_temperature").unwrap().range, "1000..20000");
+        assert_eq!(find("colour_temperature").unwrap().step, "50");
+        assert_eq!(find("awb_mode").unwrap().range, "auto|daylight");
+        assert_eq!(find("exposure_mode").unwrap().range, "long|normal|short");
+        assert_eq!(
+            find("metering_mode").unwrap().range,
+            "centre-weighted|matrix|spot"
+        );
+        assert_eq!(
+            find("constraint_mode").unwrap().range,
+            "highlight|normal|shadows"
+        );
+        assert_eq!(find("sharpness").unwrap().range, "0..4");
+        assert_eq!(find("sharpness").unwrap().value, "1.00");
+
+        link.set("awb_mode", "daylight").expect("valid awb_mode");
+        assert_eq!(link.shown("awb_mode"), "daylight");
+        assert!(link.set("awb_mode", "bogus").is_err());
+        link.set("exposure_mode", "short")
+            .expect("valid exposure_mode");
+        assert_eq!(link.shown("exposure_mode"), "short");
+        link.set("metering_mode", "spot")
+            .expect("valid metering_mode");
+        assert_eq!(link.shown("metering_mode"), "spot");
+        link.set("constraint_mode", "shadows")
+            .expect("valid constraint_mode");
+        assert_eq!(link.shown("constraint_mode"), "shadows");
+        link.set("sharpness", "2.5").expect("valid sharpness");
+        assert_eq!(link.shown("sharpness"), "2.50");
+        assert!(link.set("sharpness", "5.0").is_err());
+        assert!(link.set("red_gain", "100").is_err(), "below 250 refused");
+        assert!(link.set("red_gain", "9000").is_err(), "above 8000 refused");
+
+        // Sharpness actually drives IspSettings::sharpen through Aaa::step.
+        let mut aaa = Aaa::new(Tuning::default(), false, "defaults".into(), 1, 2, None);
+        let raw = styx_controls::FrameMetadata {
+            exposure_us: 1000,
+            analogue_gain_milli: 1000,
+            achieved_fps_milli: 120_000,
+            ..styx_controls::FrameMetadata::default()
+        };
+        let mut isp = IspSettings::neutral(0.0);
+        assert!(aaa.step(&link, 1, &raw, 120_000, &mut isp));
+        assert_eq!(isp.sharpen.expect("sharpen enabled").strength, 2.5);
+        link.set("sharpness", "0").expect("sharpness 0");
+        assert!(aaa.step(&link, 2, &raw, 120_000, &mut isp));
+        assert!(isp.sharpen.is_none(), "sharpness 0 disables sharpening");
+
+        // 2) Default tuning with no [awb.modes] must NOT invent awb_mode.
+        link.set_tuning_modes(&Tuning::default(), false);
+        assert!(link.control_specs().iter().all(|s| s.name != "awb_mode"));
+        assert!(link.set("awb_mode", "daylight").is_err());
+
+        // 3) Monochrome sensor must NOT expose colour-only controls.
+        link.set_tuning_modes(&tuning, true);
+        let mono_names: Vec<&str> = link.control_specs().iter().map(|s| s.name).collect();
+        for colour_only in [
+            "awb",
+            "awb_mode",
+            "red_gain",
+            "blue_gain",
+            "colour_temperature",
+            "saturation",
+        ] {
+            assert!(
+                !mono_names.contains(&colour_only),
+                "monochrome camera must not advertise {colour_only}: {mono_names:?}"
+            );
+            assert!(link.set(colour_only, "auto").is_err());
         }
     }
 }

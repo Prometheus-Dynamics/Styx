@@ -32,6 +32,10 @@ use crate::worker::Output;
 const PREVIEW: FieldId = FieldId(0);
 /// How often the session is serviced while no frame comes.
 const TICK: Duration = Duration::from_millis(250);
+/// Minimum interval between non-blocking Orion pumps during active streaming, avoiding a
+/// `pump(Duration::ZERO)` syscall on every single frame at 120 FPS while keeping subscriber
+/// discovery responsive.
+const PUMP_INTERVAL: Duration = Duration::from_millis(25);
 /// The longest wait between tries after Orion refused the topic.
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// After how long a preview counts as stale, ms.
@@ -69,6 +73,8 @@ pub(crate) struct OrionOut {
     /// When to try again after a refusal, and the wait after the next one.
     retry_at: Instant,
     backoff: Duration,
+    /// When the live Orion session was last pumped (throttles per-frame syscalls at high FPS).
+    last_pump: Instant,
     encoder: JpegEncoder,
     scale: Downscale,
     /// Header, then room for a JPEG of the size limit.
@@ -79,11 +85,13 @@ impl OrionOut {
     /// Made on the preview's thread. Connects on its first service.
     pub(crate) fn new(target: OrionTarget, quality: u8, scale: Downscale) -> Self {
         let sample = vec![0; HEADER_LEN + target.max_bytes];
+        let now = Instant::now();
         Self {
             target,
             live: None,
-            retry_at: Instant::now(),
+            retry_at: now,
             backoff: TICK,
+            last_pump: now.checked_sub(PUMP_INTERVAL).unwrap_or(now),
             encoder: JpegEncoder::new(quality),
             scale,
             sample,
@@ -143,6 +151,13 @@ impl OrionOut {
             }
             return u64::from(!self.connect(closing));
         };
+        let now = Instant::now();
+        // When no subscribers are connected yet, pump promptly so a newly subscribed viewer is
+        // picked up on the very next frame; once streaming to active viewers, throttle to 40 Hz.
+        if live.publisher.subscribers() > 0 && now.duration_since(self.last_pump) < PUMP_INTERVAL {
+            return 0;
+        }
+        self.last_pump = now;
         if live.orion.pump(Duration::ZERO).is_ok() {
             return 0;
         }

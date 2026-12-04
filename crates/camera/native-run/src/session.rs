@@ -312,6 +312,8 @@ struct Running {
     controls: NativeControls,
     /// The sensor's test pattern codes (`SensorInfo::test_patterns`; 0 is no pattern).
     test_patterns: u16,
+    /// Whether the sensor supports `CameraSensor::set_flips` (probed at start).
+    flips_supported: bool,
 }
 
 impl Running {
@@ -439,6 +441,8 @@ pub struct Session<'a, C: Clock> {
     exposure_sent: Option<ExposureReport>,
     /// The test pattern asked for (0: none), written at each start.
     test_pattern: u16,
+    /// Horizontal and vertical flip flags asked for, written at each start when supported.
+    flips: (bool, bool),
 }
 
 /// A dropped session stops its devices. Its frames are released with the stream.
@@ -489,6 +493,7 @@ impl<'a, C: Clock> Session<'a, C> {
             exposures: None,
             exposure_sent: None,
             test_pattern: 0,
+            flips: (false, false),
         }
     }
 
@@ -612,6 +617,34 @@ impl<'a, C: Clock> Session<'a, C> {
         Ok(())
     }
 
+    /// Whether the running sensor supports horizontal and vertical flips
+    /// (`CameraSensor::set_flips`). `false` while the session is not running or when the sensor
+    /// answered `NOT_SUPPORTED`.
+    pub fn flips_supported(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.flips_supported)
+    }
+
+    /// The horizontal and vertical flip flags currently asked for (`(h_flip, v_flip)`).
+    pub fn flips(&self) -> (bool, bool) {
+        self.flips
+    }
+
+    /// Sets horizontal and vertical sensor flips. Written now and reapplied across restarts.
+    /// Refused when the session is not streaming or the sensor does not support flips.
+    pub fn set_flips(&mut self, horizontal: bool, vertical: bool) -> Result<(), Error> {
+        let stop = &self.stop;
+        let running = self.running.as_mut().ok_or(Error::NotStreaming)?;
+        if !running.flips_supported {
+            return Err(Error::Refused("sensor does not support flips".to_string()));
+        }
+        retry_busy(stop, status_is_busy, || {
+            running.sensor.set_flips(horizontal, vertical)
+        })
+        .map_err(|status| Error::Refused(format!("sensor.set_flips refused: {status:?}")))?;
+        self.flips = (horizontal, vertical);
+        Ok(())
+    }
+
     /// What the session is doing, and the backoff if it is waiting.
     pub fn status(&self) -> &Status {
         &self.status
@@ -707,6 +740,12 @@ impl<'a, C: Clock> Session<'a, C> {
                     Ok(()) => {
                         let mut metadata: FrameMetadata =
                             running.controls.metadata(id, timestamp_ns);
+                        if running.flips_supported {
+                            metadata.controls[styx_controls::Control::HFlip.index()] =
+                                styx_controls::ControlValue::Flag(self.flips.0);
+                            metadata.controls[styx_controls::Control::VFlip.index()] =
+                                styx_controls::ControlValue::Flag(self.flips.1);
+                        }
                         // The receiver's own time is the sensor's; a time stamped on arrival is not.
                         if running.frames.time_from_producer() {
                             metadata.hops.set(Hop::Sensor, timestamp_ns);
@@ -865,6 +904,7 @@ impl<'a, C: Clock> Session<'a, C> {
         let sensor_name = self.camera.sensor().name.clone();
         let client = self.client;
         let test_pattern = self.test_pattern;
+        let flips = self.flips;
         let stop = &self.stop;
         let running = self
             .running
@@ -895,6 +935,12 @@ impl<'a, C: Clock> Session<'a, C> {
             .map_err(|status| restart_status(status, "sensor.mode on restart"))?;
         retry_busy(stop, status_is_busy, || running.sensor.select_mode(index))
             .map_err(|status| restart_status(status, "sensor.select_mode"))?;
+        if running.flips_supported {
+            retry_busy(stop, status_is_busy, || {
+                running.sensor.set_flips(flips.0, flips.1)
+            })
+            .map_err(|status| restart_status(status, "sensor.set_flips"))?;
+        }
         if test_pattern != 0 {
             retry_busy(stop, status_is_busy, || {
                 running.sensor.set_test_pattern(test_pattern)
@@ -1108,6 +1154,18 @@ impl<'a, C: Clock> Session<'a, C> {
             retry_busy(&self.stop, status_is_busy, || sensor.select_mode(index)),
             "sensor.select_mode",
         )?;
+        let (h_flip, v_flip) = self.flips;
+        let flips_supported = match retry_busy(&self.stop, status_is_busy, || {
+            sensor.set_flips(h_flip, v_flip)
+        }) {
+            Ok(_) => true,
+            Err(lemnos_core::Status::NOT_SUPPORTED) if !h_flip && !v_flip => false,
+            Err(status) => {
+                return Err(Fault::Retry(format!(
+                    "sensor.set_flips refused: {status:?}"
+                )));
+            }
+        };
         if self.test_pattern != 0 {
             let pattern = self.test_pattern;
             refused(
@@ -1145,6 +1203,7 @@ impl<'a, C: Clock> Session<'a, C> {
             selection,
             controls,
             test_patterns: info.test_patterns,
+            flips_supported,
         };
         match running.start(mode.drop_frames, self.policy.frame_timeout, &self.stop) {
             Ok(()) => Ok(running),

@@ -160,12 +160,99 @@ pub fn fdct_quant_band(
 ) -> SimdBackend {
     assert!(band.len() >= 7 * stride + 8 * blocks && out.len() >= 64 * blocks);
     assert!(quant.iter().all(|&q| q > 0), "a quantiser of zero");
-    #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
-    if let Some(b) = super::rvv::jpeg::fdct_quant(band, stride, blocks, quant, out) {
-        return b;
+    if blocks == 0 {
+        return SimdBackend::Scalar;
+    }
+    if super::policy() == super::SimdPolicy::Auto {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        if let Some(b) = super::x86::fdct_quant_band(band, stride, blocks, quant, out) {
+            return b;
+        }
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        if let Some(b) = super::neon::fdct_quant_band(band, stride, blocks, quant, out) {
+            return b;
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        if let Some(b) = super::rvv::jpeg::fdct_quant(band, stride, blocks, quant, out) {
+            return b;
+        }
+    }
+    fdct_quant_band_scalar(band, stride, blocks, quant, out);
+    SimdBackend::Scalar
+}
+
+/// Bit-exact scalar butterfly + precomputed reciprocal fallback for [`fdct_quant_band`].
+fn fdct_quant_band_scalar(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &[u16; 64],
+    out: &mut [i16],
+) {
+    let mut half = [0u32; 64];
+    let mut recip = [0u32; 64];
+    for k in 0..64 {
+        let q = quant[k];
+        if q <= 2050 {
+            half[k] = u32::from(q >> 1);
+            recip[k] = (((1u64 << 31) + u64::from(q) - 1) / u64::from(q)) as u32;
+        }
     }
     for i in 0..blocks {
-        fdct_quant_block(&band[8 * i..], stride, quant, &mut out[64 * i..64 * i + 64]);
+        let samples = &band[8 * i..];
+        let mut t = [[0i32; 8]; 8];
+        for (r, row) in t.iter_mut().enumerate() {
+            let s = &samples[r * stride..r * stride + 8];
+            let x0 = i32::from(s[0]) - 128;
+            let x1 = i32::from(s[1]) - 128;
+            let x2 = i32::from(s[2]) - 128;
+            let x3 = i32::from(s[3]) - 128;
+            let x4 = i32::from(s[4]) - 128;
+            let x5 = i32::from(s[5]) - 128;
+            let x6 = i32::from(s[6]) - 128;
+            let x7 = i32::from(s[7]) - 128;
+            let (e0, e1, e2, e3) = (x0 + x7, x1 + x6, x2 + x5, x3 + x4);
+            let (o0, o1, o2, o3) = (x0 - x7, x1 - x6, x2 - x5, x3 - x4);
+            let (ee0, ee1, eo0, eo1) = (e0 + e3, e1 + e2, e0 - e3, e1 - e2);
+            row[0] = (5793 * (ee0 + ee1) + (1 << 10)) >> 11;
+            row[4] = (5793 * (ee0 - ee1) + (1 << 10)) >> 11;
+            row[2] = (7568 * eo0 + 3135 * eo1 + (1 << 10)) >> 11;
+            row[6] = (3135 * eo0 - 7568 * eo1 + (1 << 10)) >> 11;
+            row[1] = (8035 * o0 + 6811 * o1 + 4551 * o2 + 1598 * o3 + (1 << 10)) >> 11;
+            row[3] = (6811 * o0 - 1598 * o1 - 8035 * o2 - 4551 * o3 + (1 << 10)) >> 11;
+            row[5] = (4551 * o0 - 8035 * o1 + 1598 * o2 + 6811 * o3 + (1 << 10)) >> 11;
+            row[7] = (1598 * o0 - 4551 * o1 + 6811 * o2 - 8035 * o3 + (1 << 10)) >> 11;
+        }
+        let dst = &mut out[64 * i..64 * i + 64];
+        for u in 0..8 {
+            let x0 = t[0][u];
+            let x1 = t[1][u];
+            let x2 = t[2][u];
+            let x3 = t[3][u];
+            let x4 = t[4][u];
+            let x5 = t[5][u];
+            let x6 = t[6][u];
+            let x7 = t[7][u];
+            let (e0, e1, e2, e3) = (x0 + x7, x1 + x6, x2 + x5, x3 + x4);
+            let (o0, o1, o2, o3) = (x0 - x7, x1 - x6, x2 - x5, x3 - x4);
+            let (ee0, ee1, eo0, eo1) = (e0 + e3, e1 + e2, e0 - e3, e1 - e2);
+            let f = [
+                (5793 * (ee0 + ee1) + (1 << 16)) >> 17,
+                (8035 * o0 + 6811 * o1 + 4551 * o2 + 1598 * o3 + (1 << 16)) >> 17,
+                (7568 * eo0 + 3135 * eo1 + (1 << 16)) >> 17,
+                (6811 * o0 - 1598 * o1 - 8035 * o2 - 4551 * o3 + (1 << 16)) >> 17,
+                (5793 * (ee0 - ee1) + (1 << 16)) >> 17,
+                (4551 * o0 - 8035 * o1 + 1598 * o2 + 6811 * o3 + (1 << 16)) >> 17,
+                (3135 * eo0 - 7568 * eo1 + (1 << 16)) >> 17,
+                (1598 * o0 - 4551 * o1 + 6811 * o2 - 8035 * o3 + (1 << 16)) >> 17,
+            ];
+            for (v, &fv) in f.iter().enumerate() {
+                let k = v * 8 + u;
+                let sign = fv >> 31;
+                let a = ((fv ^ sign) - sign) as u32;
+                let m = ((u64::from(a + half[k]) * u64::from(recip[k])) >> 31) as i32;
+                dst[k] = ((m ^ sign) - sign) as i16;
+            }
+        }
     }
-    SimdBackend::Scalar
 }

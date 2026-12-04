@@ -170,9 +170,44 @@ fn quantisation_rounds_half_away_from_zero() {
 }
 
 #[test]
-fn scalar_backend_reported_without_vectors() {
+fn fdct_quant_band_reports_expected_backend_and_matches_all_quant_edges() {
     let backend = fdct_quant_band(&[128; 64], 8, 1, &[1; 64], &mut [0; 64]);
-    assert!(matches!(backend, SimdBackend::Scalar | SimdBackend::Rvv));
+    assert!(matches!(
+        backend,
+        SimdBackend::Scalar | SimdBackend::X86Avx2 | SimdBackend::Neon | SimdBackend::Rvv
+    ));
+    // Verify exact bit-parity across extreme quantisers including q=1, q=2, q=255, q=2050,
+    // q=2051, q=65535 on high-contrast checkerboards and random blocks.
+    let edge_qs = [
+        1u16, 2, 3, 4, 7, 16, 63, 127, 255, 1024, 2049, 2050, 2051, 4096, 65535,
+    ];
+    let mut quant = [1u16; 64];
+    for (k, q) in quant.iter_mut().enumerate() {
+        *q = edge_qs[k % edge_qs.len()];
+    }
+    let blocks = 16usize;
+    let stride = blocks * 8;
+    let mut band = bytes(8 * stride, 0xCAFE);
+    // Block 0: max-contrast 0/255 checkerboard (hits |F| = 1024..1025).
+    for r in 0..8 {
+        for c in 0..8 {
+            band[r * stride + c] = if (r + c) % 2 == 0 { 255 } else { 0 };
+        }
+    }
+    // Block 1: all 255, Block 2: all 0.
+    for r in 0..8 {
+        for c in 0..8 {
+            band[r * stride + 8 + c] = 255;
+            band[r * stride + 16 + c] = 0;
+        }
+    }
+    let mut got = vec![0i16; 64 * blocks];
+    fdct_quant_band(&band, stride, blocks, &quant, &mut got);
+    for b in 0..blocks {
+        let mut want = [0i16; 64];
+        fdct_quant_block(&band[8 * b..], stride, &quant, &mut want);
+        assert_eq!(&got[64 * b..64 * b + 64], &want, "block {b} mismatch");
+    }
 }
 
 /// The real 8x8 DCT-II of JPEG, `F(v, u)` at index `8v + u`.

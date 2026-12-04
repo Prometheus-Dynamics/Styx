@@ -250,6 +250,7 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
                     state.stats.published += 1;
                     state.stats.jpeg_bytes += bytes as u64;
                     state.stats.encode_ns += elapsed.as_nanos() as u64;
+                    state.bw.push(bytes.min(u32::MAX as usize) as u32);
                 }
                 #[cfg(target_os = "linux")]
                 Err(Failure::NoBuffer) => state.stats.no_buffer += 1,

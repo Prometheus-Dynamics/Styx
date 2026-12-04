@@ -49,6 +49,21 @@ fn nothing_is_encoded_until_a_viewer_subscribes_then_each_sample_is_a_header_and
     assert!(stats.published >= 1);
     assert_eq!(stats.too_big, 0);
     assert_eq!(stats.readers, 1, "one subscriber");
+
+    // Feed additional frames with spacing so live bandwidth telemetry reports non-zero rates.
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(15));
+        id += 1;
+        feed(&mut producer, &mut reader, &preview, id);
+    }
+    wait_until("bandwidth telemetry populated", || {
+        let s = preview.stats();
+        s.published >= 4 && s.bytes_per_sec > 0 && s.avg_frame_bytes > 0 && s.achieved_fps_milli > 0
+    });
+    let live = preview.stats();
+    assert!(live.bytes_per_sec > 0, "{live:?}");
+    assert!(live.avg_frame_bytes > 0, "{live:?}");
+    assert!(live.achieved_fps_milli > 0, "{live:?}");
 }
 
 #[test]

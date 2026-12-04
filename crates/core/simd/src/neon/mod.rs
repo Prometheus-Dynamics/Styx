@@ -1,6 +1,7 @@
 //! AArch64 NEON leaves (NEON is part of the AArch64 baseline). Each returns the pixels it
 //! handled; the dispatcher finishes the row with the scalar kernel.
 
+pub(super) mod jpeg;
 pub(super) mod rows;
 
 use super::SimdBackend;
@@ -133,4 +134,16 @@ pub(super) fn reverse_row(
     // SAFETY: as above.
     let end = unsafe { rows::reverse(src, dst, width, bpp) };
     (end > 0).then_some((SimdBackend::Neon, 0..end))
+}
+
+pub(super) fn fdct_quant_band(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &[u16; 64],
+    out: &mut [i16],
+) -> Option<SimdBackend> {
+    // SAFETY: NEON is always available on AArch64; caller asserted band/out sizes and non-zero quant.
+    unsafe { jpeg::fdct_quant_neon(band, stride, blocks, quant, out) };
+    Some(SimdBackend::Neon)
 }

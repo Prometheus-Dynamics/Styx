@@ -86,6 +86,12 @@ pub struct PreviewStatus {
     pub viewers: u64,
     /// Encode time summed over the JPEGs published, ns.
     pub encode_ns: u64,
+    /// Live windowed preview throughput, in bytes per second (`0` when idle).
+    pub bytes_per_sec: u64,
+    /// Mean published JPEG size over the live window, in bytes (`0` when idle).
+    pub avg_frame_bytes: u32,
+    /// Live windowed preview publish rate, in milli-fps (`0` when idle).
+    pub achieved_fps_milli: u32,
     /// Why the config's preview could not be made.
     pub reason: Option<String>,
 }

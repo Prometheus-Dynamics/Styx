@@ -44,7 +44,7 @@ pub struct NativeCapture<'a, C: Clock> {
     /// The stall or return the last wait found, for the caller to take ([`Capture::take_edge`]).
     edge: Option<Edge>,
     /// What the controls answer was built from last, and the count that moves when it changes.
-    controls_seen: (Option<Ranges>, Option<u16>, u16),
+    controls_seen: (Option<Ranges>, Option<u16>, u16, bool, (bool, bool)),
     controls_generation: u64,
 }
 
@@ -65,20 +65,22 @@ impl<'a, C: Clock> NativeCapture<'a, C> {
             session,
             achieved_milli: 0,
             edge: None,
-            controls_seen: (None, None, 0),
+            controls_seen: (None, None, 0, false, (false, false)),
             controls_generation: 1,
         };
         capture.track_controls();
         Ok(capture)
     }
 
-    /// Moves the controls count when the mode's ranges, the frame length in force or the test
-    /// pattern changed. Plain values compared: nothing allocated.
+    /// Moves the controls count when the mode's ranges, the frame length in force, the test
+    /// pattern, or the flip state changed. Plain values compared: nothing allocated.
     fn track_controls(&mut self) {
         let seen = (
             self.session.ranges(),
             self.session.test_patterns(),
             self.session.test_pattern(),
+            self.session.flips_supported(),
+            self.session.flips(),
         );
         if seen != self.controls_seen {
             self.controls_seen = seen;
@@ -88,9 +90,15 @@ impl<'a, C: Clock> NativeCapture<'a, C> {
 }
 
 /// A native camera's controls: exposure, gain and frame rate with the ranges the selected mode gives
-/// (the sensor contract's `Mode`), and the sensor's test patterns as a numbered menu (the contract
-/// names none). Nothing else is settable on this path, so nothing else is listed.
-fn native_controls(ranges: Option<Ranges>, patterns: Option<u16>, pattern: u16) -> ControlsInfo {
+/// (the sensor contract's `Mode`), horizontal and vertical flips when the sensor supports
+/// `set_flips`, and the sensor's test patterns as a numbered menu (the contract names none).
+/// Nothing else is settable on this path, so nothing else is listed.
+fn native_controls(
+    ranges: Option<Ranges>,
+    patterns: Option<u16>,
+    pattern: u16,
+    flips_supported: bool,
+) -> ControlsInfo {
     let mut info = ControlsInfo::default();
     if let Some(r) = ranges {
         let manual = |(min, max): (u32, u32)| Span::Manual { min, max };
@@ -123,6 +131,19 @@ fn native_controls(ranges: Option<Ranges>, patterns: Option<u16>, pattern: u16) 
             auto: Some(false),
             access: Access::ReadWrite,
         });
+    }
+    if flips_supported {
+        for control in [Control::HFlip, Control::VFlip] {
+            info.standard.push(StandardInfo {
+                control,
+                range: Some(Span::Flag),
+                step: None,
+                default: Some(ControlValue::Flag(false)),
+                effective: None,
+                auto: Some(false),
+                access: Access::ReadWrite,
+            });
+        }
     }
     if let Some(count) = patterns.filter(|n| *n > 0) {
         info.device.push(DeviceInfo {
@@ -193,10 +214,41 @@ impl<C: Clock> Capture for NativeCapture<'_, C> {
     }
 
     fn set_controls(&mut self, updates: &[Update]) -> Result<(), CaptureError> {
+        let has_flip = updates
+            .iter()
+            .any(|u| matches!(u.control, Control::HFlip | Control::VFlip));
+        if !has_flip {
+            return self
+                .session
+                .request_controls(updates)
+                .map(|_| ())
+                .map_err(|e| CaptureError::Failed(e.to_string()));
+        }
+        let (mut h, mut v) = self.session.flips();
+        let mut rest = Vec::new();
+        for &u in updates {
+            match (u.control, u.value) {
+                (Control::HFlip, ControlValue::Flag(on)) => h = on,
+                (Control::VFlip, ControlValue::Flag(on)) => v = on,
+                (Control::HFlip | Control::VFlip, _) => {
+                    return Err(CaptureError::Failed(format!(
+                        "{} takes on or off",
+                        u.control.name()
+                    )));
+                }
+                _ => rest.push(u),
+            }
+        }
         self.session
-            .request_controls(updates)
-            .map(|_| ())
-            .map_err(|e| CaptureError::Failed(e.to_string()))
+            .set_flips(h, v)
+            .map_err(|e| CaptureError::Failed(e.to_string()))?;
+        self.track_controls();
+        if !rest.is_empty() {
+            self.session
+                .request_controls(&rest)
+                .map_err(|e| CaptureError::Failed(e.to_string()))?;
+        }
+        Ok(())
     }
 
     fn sensor_timing(&self) -> Option<SensorTiming> {
@@ -214,6 +266,7 @@ impl<C: Clock> Capture for NativeCapture<'_, C> {
             self.session.ranges(),
             self.session.test_patterns(),
             self.session.test_pattern(),
+            self.session.flips_supported(),
         )
     }
 
@@ -849,5 +902,18 @@ mod tests {
         );
         assert_eq!(gain.effective, Some((1_000, 16_000)));
         assert_eq!((gain.step, gain.auto), (None, Some(false)));
+    }
+
+    #[test]
+    fn native_controls_exposes_flips_only_when_supported() {
+        let without = native_controls(None, Some(7), 0, false);
+        assert!(without.standard.is_empty());
+        assert_eq!(without.device.len(), 1);
+
+        let with = native_controls(None, Some(7), 0, true);
+        let names: Vec<&str> = with.standard.iter().map(|c| c.control.name()).collect();
+        assert_eq!(names, ["h_flip", "v_flip"]);
+        assert_eq!(with.standard[0].range, Some(Span::Flag));
+        assert_eq!(with.standard[1].range, Some(Span::Flag));
     }
 }
