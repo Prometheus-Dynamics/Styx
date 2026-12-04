@@ -251,10 +251,18 @@ impl Held {
     }
 
     pub(crate) fn meta(&self, out: &mut [u8]) -> usize {
-        match self.lease.meta_any().downcast_ref::<FrameMetadata>() {
-            Some(meta) => meta.to_bytes(out),
-            None => 0,
+        if let Some(meta) = self.lease.meta_any().downcast_ref::<FrameMetadata>() {
+            return meta.to_bytes(out);
         }
+        #[cfg(feature = "ring")]
+        if let Some(ring) = self.ring.as_ref() {
+            let user = ring.user();
+            if !user.is_empty() && out.len() >= user.len() {
+                out[..user.len()].copy_from_slice(user);
+                return user.len();
+            }
+        }
+        0
     }
 }
 

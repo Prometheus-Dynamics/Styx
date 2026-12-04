@@ -64,3 +64,33 @@ fn the_latest_ring_frame_is_one_value_and_the_older_ones_are_passed_over() {
     drop(value);
     assert_eq!(reader.stats().held, 0);
 }
+
+#[test]
+fn a_ring_frame_exposes_its_user_metadata_through_the_frame_interface() {
+    let (mut producer, mut reader) = connected();
+    let mut lease = producer.begin(support::entry(42)).expect("a free buffer");
+    lease.write().expect("sole owner").bytes().fill(0x5A);
+
+    let meta = styx_controls::FrameMetadata {
+        exposure_us: 12_345,
+        analogue_gain_milli: 2_500,
+        ..Default::default()
+    };
+    let mut wire = [0_u8; styx_controls::WIRE_BYTES];
+    let len = meta.to_bytes(&mut wire);
+    producer
+        .publish_with(lease, &wire[..len])
+        .expect("published with metadata");
+
+    let value = next_value(&mut reader).unwrap().expect("a frame");
+    assert_eq!(
+        value.meta(&mut [0_u8; 8]),
+        0,
+        "buffer shorter than metadata writes nothing"
+    );
+    let mut out = [0_u8; styx_controls::WIRE_BYTES];
+    assert_eq!(value.meta(&mut out), len);
+    let decoded = styx_controls::FrameMetadata::from_bytes(&out[..len]).expect("decodes");
+    assert_eq!(decoded.exposure_us, 12_345);
+    assert_eq!(decoded.analogue_gain_milli, 2_500);
+}

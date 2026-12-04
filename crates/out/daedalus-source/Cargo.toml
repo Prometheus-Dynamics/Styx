@@ -1,0 +1,64 @@
+[package]
+autotests = false
+name = "styx-daedalus-source"
+description = "A Daedalus cdylib plugin exposing Styx shared-ring frame sockets as a zero-copy graph source (`styx.source`) and paired companion extractor (`styx.second`). Feature `daedalus`, off by default."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+# The cdylib is the plugin daedalusd / daedalus-loader loads from disk; the rlib lets in-process
+# hosts and tests name its nodes and config types directly.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+daedalus = [
+    "dep:styx-daedalus",
+    "styx-daedalus/daedalus",
+    "styx-daedalus/ring",
+    "styx-daedalus/plugin",
+    "dep:styx-socket",
+    "dep:daedalus",
+    "dep:daedalus-abi",
+    "dep:daedalus-cpu",
+    "dep:daedalus-cpu-author",
+    "dep:daedalus-cpu-plugin",
+    "dep:daedalus-registry",
+    "dep:daedalus-types",
+]
+
+[dependencies]
+styx-daedalus = { path = "../daedalus", optional = true }
+styx-socket = { path = "../socket", optional = true }
+daedalus = { workspace = true, features = ["std"], optional = true }
+daedalus-abi = { workspace = true, optional = true }
+daedalus-cpu = { workspace = true, optional = true }
+daedalus-cpu-author = { workspace = true, optional = true }
+daedalus-cpu-plugin = { workspace = true, optional = true }
+daedalus-registry = { workspace = true, optional = true }
+daedalus-types = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+styx-controls = { path = "../../core/controls" }
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame", features = ["linux"] }
+styx-socket = { path = "../socket" }
+daedalus = { workspace = true, features = ["std"] }
+daedalus-backend = { workspace = true }
+daedalus-loader = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]]
+# Its own process: installs a #[global_allocator] counting steady-state heap allocations per frame.
+name = "alloc"
+path = "tests/alloc.rs"
