@@ -32,7 +32,9 @@
 
 use std::time::{Duration, Instant};
 
-use lemnos_contract_camera_isp::{CameraIsp, IspInput, IspOutput, MAX_STREAM_NAME, OutputLayout};
+use lemnos_contract_camera_isp::{
+    CameraIsp, Counters, IspInput, IspOutput, MAX_LENT_SOURCES, MAX_STREAM_NAME, OutputLayout,
+};
 use lemnos_contract_camera_receiver::BayerOrder as ContractBayer;
 use lemnos_contract_isp_pisp::{IspPisp, LAYOUT_BACK_END, OUTPUT_BACK_END_0, OUTPUT_BACK_END_1};
 use styx_aaa::BayerStats;
@@ -127,8 +129,12 @@ pub struct LiveIsp<M = ()> {
     posts_refused: u64,
     /// Whether the ISP takes a lent input (`IspInfo::input_lend`).
     input_lend: bool,
-    /// The upstream output-0 pool whose frames are lent rather than copied ([`LiveIsp::lend_from`]).
-    upstream: Option<FramePool<M>>,
+    /// Number of upstream lend sources advertised by `IspInfo::lent_sources` (at least 1 when
+    /// `input_lend` is true, 0 otherwise).
+    lent_sources: u8,
+    /// Upstream output-0 pools whose frames are lent rather than copied, indexed by `lent_source`
+    /// ([`LiveIsp::lend_from`], [`LiveIsp::lend_from_source`]).
+    upstreams: [Option<FramePool<M>>; MAX_LENT_SOURCES],
     lent: u64,
     lend_fallbacks: u64,
     /// How raw frames go into the input buffer ([`LiveIsp::set_input_form`]); `None`: the raw is
@@ -259,10 +265,13 @@ impl<M> LiveIsp<M> {
             pisp.enable_temporal_denoise(false)
                 .map_err(|e| setup(format!("enable_temporal_denoise: {e:?}")))?;
         }
-        let input_lend = isp
-            .info()
-            .map_err(|e| setup(format!("info: {e:?}")))?
-            .input_lend;
+        let info = isp.info().map_err(|e| setup(format!("info: {e:?}")))?;
+        let input_lend = info.input_lend;
+        let lent_sources = if input_lend {
+            info.lent_sources.max(1).min(MAX_LENT_SOURCES as u8)
+        } else {
+            0
+        };
         isp.start().map_err(|e| setup(format!("start: {e:?}")))?;
         let output_media = [geometry.outputs[0].media, geometry.outputs[1].media];
         Ok(Self {
@@ -284,7 +293,8 @@ impl<M> LiveIsp<M> {
             starved: 0,
             posts_refused: 0,
             input_lend,
-            upstream: None,
+            lent_sources,
+            upstreams: [const { None }; MAX_LENT_SOURCES],
             lent: 0,
             lend_fallbacks: 0,
             form: None,
@@ -570,13 +580,34 @@ impl<M> LiveIsp<M> {
     }
 
     /// Lends raw frames from `upstream` (the output-0 pool of the device this ISP is linked
-    /// from) instead of copying them, when the ISP takes a lent input. Frames from any other pool
-    /// are still copied. Returns whether lending is on: `false` when the ISP takes no lent input.
+    /// from, source 0) instead of copying them, when the ISP takes a lent input. Frames from any
+    /// other pool are still copied. Returns whether lending is on: `false` when the ISP takes no
+    /// lent input.
     pub fn lend_from(&mut self, upstream: &FramePool<M>) -> bool {
-        if self.input_lend {
-            self.upstream = Some(upstream.clone());
+        self.lend_from_source(0, upstream)
+    }
+
+    /// Lends raw frames from `upstream` as `camera.isp/1` `lent_source = source` (0..[`Self::lent_sources`]).
+    /// Returns `false` when the ISP takes no lent input or `source` is out of range.
+    pub fn lend_from_source(&mut self, source: u8, upstream: &FramePool<M>) -> bool {
+        if !self.input_lend || source >= self.lent_sources {
+            return false;
         }
-        self.input_lend
+        self.upstreams[usize::from(source)] = Some(upstream.clone());
+        true
+    }
+
+    /// Number of upstream lend sources this ISP advertises (`0` when `input_lend` is false).
+    pub fn lent_sources(&self) -> u8 {
+        self.lent_sources
+    }
+
+    /// The ISP device's live counters (`jobs`, `dropped`, `errors`, `lent`, `last_lent_inode`,
+    /// `lent_by_source`).
+    pub fn counters(&mut self) -> Result<Counters, PispError> {
+        self.isp
+            .counters()
+            .map_err(|e| setup(format!("counters: {e:?}")))
     }
 
     /// Jobs posted with a lent input since the setup (each one not copied, unless it fell back).
@@ -692,16 +723,18 @@ impl<M> LiveIsp<M> {
         // The configuration, encoded straight into the config buffer.
         self.builder.update(settings, exposure)?;
         self.write_config(config, identity)?;
-        let lend = self
-            .upstream
-            .as_ref()
-            .is_some_and(|upstream| raw.is_of(upstream));
+        let lent_source = self.upstreams.iter().enumerate().find_map(|(src, pool)| {
+            pool.as_ref()
+                .is_some_and(|upstream| raw.is_of(upstream))
+                .then_some(src as u8)
+        });
+        let lend = lent_source.is_some();
         if !lend {
             // The raw frame, copied into the input buffer: the one copy the sequence needs.
             self.copy_input(input, identity, raw, external_stats)?;
         }
-        let lent_buffer = lend.then(|| raw.buffer_index() as u32);
-        let posted = self.post_job(identity, config, input, outputs, lent_buffer)?;
+        let lent_input = lent_source.map(|source| (source, raw.buffer_index() as u32));
+        let posted = self.post_job(identity, config, input, outputs, lent_input)?;
         if !posted {
             // Nothing was sent: the temporal average starts over with the next frame.
             self.builder.reset_tdn();
@@ -728,26 +761,28 @@ impl<M> LiveIsp<M> {
         Ok(())
     }
 
-    /// Encodes and posts the job for these buffers: the input is `lent_buffer` of the upstream
-    /// output 0 when it is given, else input buffer `input`. `Ok(false)` when the job ring is full.
+    /// Encodes and posts the job for these buffers: the input is `(source, buffer)` of the
+    /// upstream output 0 when it is given, else input buffer `input`. `Ok(false)` when the job
+    /// ring is full.
     fn post_job(
         &mut self,
         identity: u64,
         config: usize,
         input: usize,
         outputs: [usize; 2],
-        lent_buffer: Option<u32>,
+        lent_input: Option<(u8, u32)>,
     ) -> Result<bool, PispError> {
         let base = back_end_job(
             identity,
             config as u32,
-            lent_buffer.is_none().then_some(input as u32),
+            lent_input.is_none().then_some(input as u32),
             [Some(outputs[0] as u32), Some(outputs[1] as u32), None, None],
         );
-        let job = match lent_buffer {
-            Some(buffer) => lemnos_contract_camera_isp::IspJob {
+        let job = match lent_input {
+            Some((source, buffer)) => lemnos_contract_camera_isp::IspJob {
                 input_lent: true,
                 lent_buffer: buffer,
+                lent_source: source,
                 ..base
             },
             None => base,
