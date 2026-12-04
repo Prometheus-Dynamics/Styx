@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use lemnos_client::{DeviceHealth, DeviceState, RemoteCaller};
 use lemnos_contract_camera_frames::{CameraFrames, Counters, FrameFormat, MAX_STREAM_NAME};
 use lemnos_core::{Bound, Status};
-use styx_format::FourCc;
 use styx_frame::FrameLease;
 use styx_lemnos::{Client, Frames};
 
@@ -337,7 +336,7 @@ impl UsbCamera {
         let stream = std::str::from_utf8(&stream_name[..n])
             .map_err(|e| format!("{name}: stream name: {e}"))?;
 
-        let code = FourCc::new(format.fourcc.to_le_bytes());
+        let code = crate::choice::canonical_fourcc(format.fourcc);
         let frames = styx_lemnos::open_frames(
             &self.client,
             entry.index,

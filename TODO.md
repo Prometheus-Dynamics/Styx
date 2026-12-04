@@ -104,9 +104,9 @@ Rulings of 2026-11-14 (the user): H2's camera capture (H2a) and H4 are dropped, 
 - [ ] H2b ZERO 3E rk-mpp hardware encode fed synthetic frames. Off-board half complete: `styx-block::rkvenc` wires `lemnos_driver_rkvenc::vepu541_h264::vepu540` directly (Lemnos `daa163ae`; local `vepu540.rs` transcription retired), `vepu540_facts()` has all six encodings, scratch sizing (`RFPW_H`/`RFPW_B`/`DSPW`), `pic_d8_m1`/`pic_fill`, `ADR_SRC2`, and L1/L2 intra defaults (`MISSING` empty, 0 copies / 0 steady-state allocations on `MppBlock` played kernel). **Blocked:** ZERO 3E board run (untested on board).
 - [ ] [H3](docs/prs/H3.md) K230D AI-CAM, built-in camera (wave 7; needs D4, F1; board run). Not started. **Blocked:** a K230D board slot (queued after M1/M2/DEBT).
 - [ ] ~~[H4](docs/prs/H4.md) Cubie A7~~ dropped 2026-11-14: no camera or cable, none will be bought.
-- [ ] [H5](docs/prs/H5.md) USB camera (wave 6; needs B4, B6, E4, F1; board run). **Blocked (hardware):** no USB webcam on either Raze.
+- [x] [H5](docs/prs/H5.md) USB camera (wave 6; needs B4, B6, E4, F1; board run). **Closed (2026-12-03):** recorded in `testing/board-runs/H5.md` and `docs/guide/board-runs.md` on Raze #1 CM5 (`Creative Live! Cam Sync V3`, `041e:40a3`). V4L2 (`styx-service` + `styx-measure` + `styx-control-client`): 12 modes, 11 standard + 14 device controls, `640×480 YUYV` 150/150 frames @ `19.994 fps` (`0` copies, `0` drops), manual exposure readback + `ErrorKind::Range` refusal + live `switch_mode` to `1280×720 MJPG` (150/150 frames, `0` copies). Native Lemnos `uvc` (`camera.frames/1` + `styx-native-usb`): caught & fixed UVC `YUY2` (`0x32595559`) -> `FourCc::YUYV` normalization; streamed 150/150 live `640×480 YUYV` frames @ `20.006 fps` (`0` drops, `0` errors, `0` copies, `first_frame_ms = 487.64 ms`).
 - [ ] [H6](docs/prs/H6.md) libcamera camera on a Pi (wave 6; needs B5, F1; board run). **Queued (2026-12-03):** user approved a CM5 Raze test image with `libcamera` included (dispatched to Gaia) to run `H6` on real hardware.
-- [ ] [H7](docs/prs/H7.md) Docs, lock, hand-over (wave 8; needs H1, H5, G5, F6, F7, G4). Docs refreshed (2bcf96b2, and 2026-12-03 guide/board-runs refresh for H1, Q1, Q2, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, RECORD-SYNC-RANGE, BE-FAIRNESS, S1/S2/S3, P3, H2b, OV9282/OV4688), lock done, `H1` closed (`testing/board-runs/H1.md`). Closes once `H5` (`testing/board-runs/H5.md`, waiting on USB webcam) lands.
+- [x] [H7](docs/prs/H7.md) Docs, lock, hand-over (wave 8; needs H1, H5, G5, F6, F7, G4). **Closed (2026-12-03):** all prerequisites (`H1`, `H5`, `G5`, `F6`, `F7`, `G4`) merged and board-verified; lock and guides (`docs/guide/README.md`, `docs/guide/board-runs.md`, `testing/board-runs/H1.md`, `testing/board-runs/H5.md`) refreshed.
 
 ## S. The simulated camera: Styx's copies go as Lemnos's lands
 
@@ -173,7 +173,6 @@ Written and green off-board; each needs its target hardware to close.
 - Q3 (fix 3): `awb_outside=` is set under a light past the tuning's warm end (now `1712.1 K` in calibrated `ov9782.toml`; Raze #2's warm lamp now settles on-curve at `1844 K` with `awb_outside=-`). Off-board `known_frames` covers both `isp=pisp` and `isp=soft`.
 - H2b: ZERO 3E rk-mpp encode board run (off-board VEPU540 complete on Lemnos `daa163ae`, untested on board).
 - H3: K230D built-in camera (a K230D slot).
-- H5: USB webcam dual-path (V4L2 + Lemnos native `uvc`) once webcam is attached.
 - H6: `libcamera` on CM5 once Gaia builds the test image with `libcamera`.
 
 ## Q. Proof 2's misses (Raze #2, 2026-11-23) and the remaining list's open rows

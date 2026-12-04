@@ -3,6 +3,26 @@
 What has run on real hardware, with the figures recorded. Everything not listed here is tested on
 the host only (see the table in [README.md](README.md)).
 
+## Raze #1 CM5: H5 USB webcam dual-path V4L2 + Lemnos native `uvc` (2026-12-03)
+
+Full report: [`testing/board-runs/H5.md`](../../testing/board-runs/H5.md). Creative Live! Cam Sync
+V3 (`041e:40a3`, USB port `3-1`, `/dev/video0`) on Raze #1 (`7.3.5-v8`, `aarch64`), tested on both
+paths with system `lemnosd`/`styx-service`/`photonvision` untouched:
+
+- **V4L2 (`styx-v4l2` + `styx-service` + `styx-measure`):** 12 modes (6 `MJPG` @ 30 fps, 6 `YUYV`),
+  11 standard + 14 device controls; `640×480 YUYV` delivered `150/150` frames at `19.994 fps`
+  (ceiling `20.000 fps`), `0` gaps/drops/copies, reader CPU `30.7 us/frame`, service CPU
+  `333.3 us/frame` (`4.53 MiB` RSS). Verified manual exposure (`10000 us` readback), brightness
+  `controls_seq` increment, out-of-range refusal (`ErrorKind::Range`), live `switch_mode` to
+  `1280×720 MJPG` (`generation = 2`, `150/150` frames, `0` copies, `29.989 fps` reader rate), and
+  rate-ceiling refusal on `640×480 YUYV @ 30 fps`.
+- **Native Lemnos `uvc` (`camera.frames/1` + `styx-native-usb::UsbCamera`):** private `lemnosd`
+  bound `webcam` (`uvc`) in `1 ms`, listing `47` descriptor modes (`36 MJPG` + `11 YUY2`). Caught
+  and fixed UVC `YUY2` (`0x32595559`) -> `FourCc::YUYV` normalization in `styx-native-usb`; streamed
+  `150/150` live `640×480 YUYV` frames (`614,400` bytes, `0` drops, `0` errors, `0` copies,
+  `20.006 fps`, intervals `47.953 / 48.056 / 52.053 / 52.066 ms`, `first_frame_ms = 487.64 ms`),
+  and cleanly rebound `uvcvideo` afterwards.
+
 ## Raze #2 CM5: H1 native 120 fps PiSP, Q5 stop bound, Q10 FE->BE zero-copy lend (2026-12-03)
 
 Full report: [`testing/board-runs/H1.md`](../../testing/board-runs/H1.md). Image

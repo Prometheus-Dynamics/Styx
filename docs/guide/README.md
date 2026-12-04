@@ -40,7 +40,8 @@ written and tested on the host (simulated hardware, or the host's own devices) a
 | Recording (`styx-record`, `QueuedRecorder`) | run on a board: Raze #1 `/data` eMMC write-behind (`Fdatasync` default, `Dirty` 7-9 MiB, `record()` MAX 0.73 ms, 0 upstream drops; [tools.md](tools.md#recording-and-replay-styx-record)) |
 | GPU ISP | host (lavapipe, and a desktop GPU by hand) |
 | Rockchip, K230, ISP600 ISPs | untested on board |
-| Native USB, V4L2, libcamera | host (V4L2 on `vivid`); untested on board |
+| Native USB (`styx-native-usb`), V4L2 (`styx-v4l2`) | run on a board (`H5` closed, `testing/board-runs/H5.md`, 2026-12-03 Raze #1 CM5): Creative Live! Cam Sync V3 (`041e:40a3`) 640×480 `YUYV` 150/150 frames @ `19.994 fps` (V4L2) and `20.006 fps` (native Lemnos `uvc`), `0` drops, `0` copies; V4L2 controls + `1280×720 MJPG` mode switch |
+| libcamera | host; untested on board (`H6` queued) |
 | Hardware decode blocks, hardware scaler | untested on board |
 | Hardware H.264 encode (rkvenc) | VEPU540 encodings wired from Lemnos (`H2b`), zero-copy/zero-alloc proven on played kernel; untested on board (ZERO 3E run owed) |
 | GStreamer, PipeWire, C API, Orion, Daedalus | host (`styx-daedalus` supports paired `isp0`+`isp1`; `styx-orion` advert/discovery and `styx-preview` also build on Windows and macOS) |

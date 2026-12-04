@@ -33,6 +33,19 @@ pub struct Choice {
     pub format: FrameFormat,
 }
 
+/// Normalizes a UVC wire fourcc to Styx's canonical [`FourCc`].
+///
+/// UVC uncompressed descriptors carry the GUID prefix `YUY2` (`0x32595559`), which is byte-for-byte
+/// identical to V4L2/Styx's `YUYV` (`0x56595559`).
+pub(crate) fn canonical_fourcc(raw: u32) -> FourCc {
+    let bytes = raw.to_le_bytes();
+    if &bytes == b"YUY2" {
+        FourCc::YUYV
+    } else {
+        FourCc::new(bytes)
+    }
+}
+
 /// The bytes one frame of `format` takes at its size, or `None` when it has no size this
 /// crate can lay out.
 fn frame_bytes(code: FourCc, width: u32, height: u32) -> Option<usize> {
@@ -54,7 +67,7 @@ pub fn choose(formats: &[FrameFormat], pref: &Preference) -> Option<Choice> {
         .iter()
         .enumerate()
         .filter_map(|(index, format)| {
-            let code = FourCc::new(format.fourcc.to_le_bytes());
+            let code = canonical_fourcc(format.fourcc);
             let rank = pref.codes.iter().position(|c| *c == code)?;
             if code.is_compressed() || format.width == 0 || format.height == 0 {
                 return None;
@@ -172,5 +185,16 @@ mod tests {
     fn a_frame_size_the_camera_cannot_hold_is_skipped() {
         let formats = [fmt(b"YUYV", 640, 480, 30_000, 1000)];
         assert_eq!(choose(&formats, &Preference::default()), None);
+    }
+
+    #[test]
+    fn uvc_yuy2_is_normalized_to_yuyv() {
+        let formats = [
+            fmt(b"MJPG", 1920, 1080, 30_000, 4_147_789),
+            fmt(b"YUY2", 640, 480, 20_000, 614_400),
+        ];
+        let choice = choose(&formats, &Preference::default()).expect("YUY2 chosen as YUYV");
+        assert_eq!(choice.index, 1);
+        assert_eq!(canonical_fourcc(choice.format.fourcc), FourCc::YUYV);
     }
 }
