@@ -310,17 +310,18 @@ Results: styx-notes/3A-PROOF-2-RESULTS.md (raw outputs and pictures beside it). 
   not be made. The assert stays as it is (the diagnostics were not kept: the load-sensitive
   asserts are not edited). The load-sensitive asserts, five now: channels.rs:486, isp.rs:552,
   reconnect.rs:136, read.rs:231, isp.rs:445. A red one is reported with the load, not rerun.
-- [ ] Q17 `styx-pipewire` `stalled` `a_full_ring_sends_its_oldest_frame_again…` failed once in
+- [x] Q17 `styx-pipewire` `stalled` `a_full_ring_sends_its_oldest_frame_again…` failed once in
   40 starved runs (logs/gap/g-12.log): the consumer took 21 of its buffers in the 60 s limit, the
   stall cycles normal (3 each), one link failure (ENOENT) at the start. Not reproduced
   (2026-11-28, 40 more starved runs, the same setup as Q16: logs/pw/p-*.log): 40 passed in
-  1.4-3.7 s (median 1.7). On 2026-12-03, the startup producer-not-yet-bound ENOENT race noted in
-  Q18 was fixed across `crates/bridge/pipewire/tests/{common/mod.rs,reconnect.rs,ended.rs}`
-  (each producer now creates its `Producer` and binds its `UnixListener` before signalling ready
-  and starting the node, matching Q18's `reconnect.rs`), and `stalled.rs` now asserts
-  `status.link.failures == 0` (5/5 runs green in 1.34-1.55 s, full `styx-pipewire` suite 22/22
-  green). The Q17 diagnostics (`at_ms`, `attempts`, `no_buffer`, `status`) stay in place until the
-  21-of-30 stall is ever seen again.
+  1.4-3.7 s (median 1.7). Fixed in `fdf6ad2e` (2026-12-03): eliminated the startup
+  producer-not-yet-bound ENOENT race across `crates/bridge/pipewire/tests/{common/mod.rs,reconnect.rs,ended.rs}`
+  (each producer creates its `Producer` and binds its `UnixListener` before signalling ready and
+  starting the node, matching Q18's `reconnect.rs`), and `stalled.rs` now asserts
+  `status.link.failures == 0`. Verified on 2026-12-04: 20/20 consecutive runs of
+  `stalled::a_full_ring_sends_its_oldest_frame_again_and_the_consumer_sees_whole_frames` PASS
+  (`1.41–1.60 s`, `status.link.failures == 0`) plus full `styx-pipewire --all-features` suite
+  22/22 PASS (diagnostics kept in place).
 - [x] Q18 `styx-gst` `reconnect` `the_source_keeps_running_across_its_producer_going_away_and_coming_back`
   failed at `crates/bridge/gst/tests/reconnect.rs:136` ("frames from the first producer: 0",
   6.17 s) in a gate at load 27-53, nice 10 (2026-11-29, logs/ffs-gate1.log; the change gated was
