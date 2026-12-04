@@ -20,8 +20,8 @@ use styx_soft::{Options, SoftIspStage, StatsConfig};
 
 const W: u32 = 1280;
 const H: u32 = 800;
-/// RAW10 black level, the tuning's (4172.8 of 65536 is 65.1 of 1023).
-const BLACK: f64 = 4172.8 / 65536.0;
+/// RAW10 black level, the tuning's green channel (0.062657 of full scale is 64.1 of 1023).
+const BLACK: f64 = 0.06265737915039063;
 const FRAME: Duration = Duration::from_nanos(8_335_625);
 
 fn tuning() -> Tuning {
@@ -263,19 +263,20 @@ fn a_known_light_on_the_curve_gives_its_gains_on_both_routes() {
     }
 }
 
-/// The board's scene (3A proof 1's raw frame): a grey reading R/G 1.37 and B/G 0.22 in the
-/// centre, far beyond the curve's warm end (0.95 / 0.42), dim (2.5% of full scale at 5 ms), through
-/// a lens that darkens the corners as the tuning's luminance table says but shades no colour (the
-/// tuning's colour tables then redden the corners further, as on the board). The prior alone chose
-/// 6155 K there and gains [1.70, 1, 1.49]: the wrong way. Both routes now go the right way (red
-/// down to the curve's end, blue up) and say the scene is outside the tuning.
+/// A scene far beyond the curve's warm end (1712.1 K reads R/G 1.5107, B/G 0.2842): a grey reading
+/// R/G 2.1 and B/G 0.14 in the centre, dim (2.5% of full scale at 5 ms), through a lens that
+/// darkens the corners as the tuning's luminance table says but shades no colour (the tuning's
+/// colour tables then redden the corners further, as on the board). The prior alone chose a
+/// daylight answer on such a scene (the wrong way, turning it further orange). Both routes now go
+/// the right way (red down to the curve's warm end, blue up) and say the scene is outside the
+/// tuning.
 #[test]
 fn a_scene_beyond_the_curves_warm_end_goes_the_right_way_and_says_so() {
     let lens = shading();
     let frame = Raw::new(|x, y| {
         let t = table_at(&lens, x, y)[1];
         let g = 0.025;
-        [g * 1.37 / t, g / t, g * 0.22 / t]
+        [g * 2.1 / t, g / t, g * 0.14 / t]
     });
     for route in [Route::Pisp, Route::Soft] {
         let p = run(route, &frame, Duration::from_micros(5035), 30);
@@ -284,45 +285,44 @@ fn a_scene_beyond_the_curves_warm_end_goes_the_right_way_and_says_so() {
             "{route:?}: ct {:.0} gains r {r:.3} b {b:.3} outside {:?}",
             p.colour_temperature, p.awb.outside
         );
-        // The mean said is of the zones as the tables leave them: redder than the centre's 1.37,
+        // The mean said is of the zones as the tables leave them: redder than the centre's 2.1,
         // as the colour tables redden the corners the lens did not.
         let (mr, mb) = p
             .awb
             .outside
             .expect("outside the tuning's colour range, said");
         assert!(
-            (1.37..1.9).contains(&mr) && (mb - 0.22).abs() < 0.03,
+            (2.1..3.0).contains(&mr) && (0.08..0.20).contains(&mb),
             "{route:?}: the scene's mean {mr:.3}/{mb:.3}"
         );
         assert!(
-            r < 1.1,
+            r < 0.8,
             "{route:?}: red gain {r:.3} (the scene is red: not up)"
         );
         assert!(
-            b > 2.3,
+            b > 3.0,
             "{route:?}: blue gain {b:.3} (the scene lacks blue: up)"
         );
         assert!(
-            p.colour_temperature < 3000.0,
+            p.colour_temperature < 2000.0,
             "{route:?}: {:.0} K",
             p.colour_temperature
         );
     }
 }
 
-/// A grey scene under a light just past the curve's warm end: 2435 K on the curve's last segment
-/// carried on (2860 K reads 0.9514 / 0.4156, 2960 K 0.9289 / 0.4372, so 2435 K reads 1.047 /
-/// 0.324), as 3A proof 2's room light was. The auto mode's range (from 2500 K) carries the curve on
-/// past its last measured point, so the data chooses that light and the estimate stands; the scene
-/// is still outside the tuning's colour range, and both routes say so (proof 2: `awb_outside`
-/// stayed `-` at 2435 K).
+/// A grey scene under a light just past the curve's warm end: carried on past 1712.1 K (1712.1 K
+/// reads 1.5107 / 0.2842, 2734.5 K reads 1.3134 / 0.2541, so past the warm end reads ~1.74 /
+/// 0.32). The auto mode's range (from 1700 K) carries the curve on past its last measured point,
+/// so the data chooses that light and the estimate stands; the scene is still outside the tuning's
+/// colour range, and both routes say so (proof 2: `awb_outside` stayed `-` past the warm end).
 #[test]
 fn a_light_just_past_the_curves_warm_end_is_said_to_be_outside() {
     let lens = shading();
     let frame = Raw::new(|x, y| {
         let t = table_at(&lens, x, y);
         let g = 0.12;
-        [g * 1.047 / t[0], g / t[1], g * 0.324 / t[2]]
+        [g * 1.74 / t[0], g / t[1], g * 0.32 / t[2]]
     });
     for route in [Route::Pisp, Route::Soft] {
         let p = run(route, &frame, Duration::from_millis(5), 30);
@@ -335,15 +335,14 @@ fn a_light_just_past_the_curves_warm_end_is_said_to_be_outside() {
             .awb
             .outside
             .expect("past the warm end: outside the tuning's colour range, said");
-        // Past the warm end's 0.9514 / 0.4156: redder, less blue. (The routes' means differ in
-        // B/G, the soft route's statistics reading the blue lower.)
+        // Past the warm end's 1.5107 / 0.2842: redder.
         assert!(
-            mr > 0.9514 && mb < 0.4156,
+            mr > 1.5107 && mb < 0.35,
             "{route:?}: the scene's mean {mr:.3}/{mb:.3}"
         );
         assert!(
-            (p.colour_temperature - 2435.0).abs() < 100.0,
-            "{route:?}: {:.0} K, the light is 2435 K",
+            p.colour_temperature < 1712.1,
+            "{route:?}: {:.0} K, past the 1712.1 K warm end",
             p.colour_temperature
         );
     }

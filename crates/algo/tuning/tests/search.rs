@@ -237,14 +237,34 @@ fn the_module_tuning_in_the_install_is_its_converted_toml() {
             found.describe()
         );
         assert!(found.skipped.is_empty(), "{}", found.describe());
-        // The measured black level (4172.8 of 65536 at 1x) and its table by gain.
+        // Calibrated OV9782 NoIR black level, lux, AWB warm end, and noise/GEQ profile.
         let black = found.tuning.black_level.as_ref().expect("a black level");
-        assert!((black.g - 4172.8 / 65536.0).abs() < 1e-9, "{}", black.g);
-        let gains: Vec<f64> = black.by_gain.iter().map(|b| b.gain).collect();
-        assert_eq!(gains, [1.0, 2.0, 4.0, 7.75, 10.0, 15.88]);
-        assert!((black.by_gain[1].g - 4106.45 / 65536.0).abs() < 1e-9);
-        assert!(found.tuning.agc.is_some() && found.tuning.awb.is_some());
-        assert!(found.tuning.ccm.is_some() && found.tuning.alsc.is_some());
+        assert!((black.r - 0.06294720395406087).abs() < 1e-9, "{}", black.r);
+        assert!((black.g - 0.06265737915039063).abs() < 1e-9, "{}", black.g);
+        assert!((black.b - 0.06236672083536784).abs() < 1e-9, "{}", black.b);
+        assert!(black.by_gain.is_empty());
+        let lux = found.tuning.lux.as_ref().expect("lux calibration");
+        assert!(
+            (lux.reference_lux - 21.45).abs() < 1e-9,
+            "{}",
+            lux.reference_lux
+        );
+        let awb = found.tuning.awb.as_ref().expect("awb tuning");
+        assert!((awb.ct_curve[0][0] - 1712.1).abs() < 1e-6);
+        assert!((awb.modes["auto"].lo - 1700.0).abs() < 1e-6);
+        let denoise = found.tuning.denoise.as_ref().expect("denoise tuning");
+        assert!((denoise.noise.reference_constant - 15.42).abs() < 1e-9);
+        assert!((denoise.noise.reference_slope - 3.002).abs() < 1e-9);
+        let geq = denoise.geq.as_ref().expect("geq tuning");
+        assert!((geq.offset - 143.0).abs() < 1e-9);
+        assert!((geq.slope - 0.03137).abs() < 1e-9);
+        assert!(
+            found.tuning.agc.is_some() && found.tuning.ccm.is_some() && found.tuning.alsc.is_some()
+        );
+        let mut pipeline = styx_aaa::Pipeline::from_tuning(&found.tuning).expect("builds");
+        pipeline
+            .prepare(&styx_aaa::CameraConfig::default())
+            .expect("prepares");
     }
 }
 

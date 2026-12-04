@@ -227,9 +227,11 @@ stream's frames are not copied for them.
     the picture further orange. The nearest point is 2860 K, which goes the right way as far as
     the tuning reaches.
   - Tuning: `tuning = "<sensor>.toml"`, searched in `tuning_dirs` first. The status says which
-    file ran (`aaa_tuning`) and why the loop stopped, if it did (`aaa_reason`). Bundled baseline
-    tunings include `data/tuning/ov9282.toml` (monochrome) and `data/tuning/ov4688.toml` (4MP
-    BGGR10), both **untested on silicon**.
+    file ran (`aaa_tuning`) and why the loop stopped, if it did (`aaa_reason`). `data/tuning/ov9782.toml`
+    carries the hardware-calibrated OV9782 NoIR low-noise tuning (measured per-channel black level,
+    lux reference, indoor AWB down to 1712 K blended with stock daylight, noise profile, GEQ, and
+    identity CCM). Bundled baseline tunings also include `data/tuning/ov9282.toml` (monochrome) and
+    `data/tuning/ov4688.toml` (4MP BGGR10), both **untested on silicon**.
   - Monochrome sensors: when a camera delivers a monochrome raw format (`GREY`, `R8`, `Y10P`,
     `Y12P`, `Y16`, `R16`, or `monochrome = true` in tuning), `styx-aaa` locks AWB to `[1, 1, 1]`
     and CCM to identity, suppresses colour-only denoise (`cdn`, `geq`), runs luminance-only LSC,

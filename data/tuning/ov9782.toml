@@ -1,79 +1,30 @@
-# OV9782 module tuning, converted (not hand-edited). Regenerate rather than edit.
+# OV9782 NoIR module tuning, calibrated from hardware measurements and blended with the stock
+# Raspberry Pi OV9782 tuning (`data/tuning/ov9782.json`).
 #
-# Sources:
-#   data/tuning/ov9782.json (Raspberry Pi tuning, version 2)   sha256 7282fd8277bc6e0ae5601ec464e23a831bbbded2bc500befbf09c1c97dcfee9a
-#   = dev crates/pipeline/tuning/ov9782.json                    sha256 7282fd8277bc6e0ae5601ec464e23a831bbbded2bc500befbf09c1c97dcfee9a
-#   dev crates/pipeline/tuning/ov9782.overlay.json (measured)   sha256 2217c6fdd99b62181cb28523b164454befc579f33af08c78ebae1cc5abf022ce
-# Converter: dev's importer (styx-algo Tuning::from_rpi_json_str_with_overlay, dev e74369a1,
-#   tuning code last changed 09e90d1e) -> dev TOML -> serde into next's styx_aaa::Tuning
-#   (validated) -> styx-tune output::to_toml_string. dev's TOML and this body are identical.
-# Overlay (measured 2026-10-13): black level 4172.8 at 1x (of 65536: 0.063671875), by gain
-#   1x 4172.8, 2x 4106.45, 4x 4114.99, 7.75x 4117.76, 10x 4116.05, 15.88x 4096.43.
-# Not converted (no Styx equivalent): rpi.denoise.hdr, rpi.denoise.night,
-#   rpi.agc.channels[1..3], rpi.hdr, rpi.sync.
-# Colour (AWB curve, CCMs, lens shading) is the JSON's, not a chart calibration of this module.
+# Base (stock `data/tuning/ov9782.json`, sha256 7282fd8277bc6e0ae5601ec464e23a831bbbded2bc500befbf09c1c97dcfee9a):
+#   AGC, ALSC, contrast/gamma, SDN, CDN, TDN, sharpen, DPC, and daylight AWB (3603..7580 K).
+# Calibrated measurements (OV9782 NoIR module, ColorChecker 24 + spectroradiometer):
+#   - [black_level]: measured per-channel dark black levels (r 0.06295, g 0.06266, b 0.06237).
+#   - [lux]: measured reference exposure 16400 us, gain 2.5x, 21.45 lux, Y 0.10390.
+#   - [awb]: measured indoor warm points (1712.1 K, 2734.5 K, 2770.1 K) blended with stock
+#     daylight points (3603..7580 K); auto mode range widened to 1700..7700 K.
+#   - [[ccm.ccms]]: identity CCM (4000 K) to avoid IR noise amplification on NoIR optics.
+#   - [denoise.noise]: measured noise profile (constant 15.42, slope 3.002).
+#   - [denoise.geq]: measured green equalisation (offset 143.0, slope 0.03137).
 
-description = "converted from a Raspberry Pi tuning"
+description = "OV9782 NoIR low-noise tuning (measured black level, noise profile, lux & indoor AWB blended with stock daylight curve; identity CCM to avoid IR noise amplification)"
 
 [black_level]
-r = 0.063671875
-g = 0.063671875
-b = 0.063671875
-
-[[black_level.by_gain]]
-gain = 1.0
-r = 0.063671875
-g = 0.063671875
-b = 0.063671875
-gr = 0.063671875
-gb = 0.063671875
-
-[[black_level.by_gain]]
-gain = 2.0
-r = 0.06265945434570312
-g = 0.06265945434570312
-b = 0.06265945434570312
-gr = 0.06265945434570312
-gb = 0.06265945434570312
-
-[[black_level.by_gain]]
-gain = 4.0
-r = 0.06278976440429687
-g = 0.06278976440429687
-b = 0.06278976440429687
-gr = 0.06278976440429687
-gb = 0.06278976440429687
-
-[[black_level.by_gain]]
-gain = 7.75
-r = 0.06283203125
-g = 0.06283203125
-b = 0.06283203125
-gr = 0.06283203125
-gb = 0.06283203125
-
-[[black_level.by_gain]]
-gain = 10.0
-r = 0.06280593872070313
-g = 0.06280593872070313
-b = 0.06280593872070313
-gr = 0.06280593872070313
-gb = 0.06280593872070313
-
-[[black_level.by_gain]]
-gain = 15.88
-r = 0.06250656127929688
-g = 0.06250656127929688
-b = 0.06250656127929688
-gr = 0.06250656127929688
-gb = 0.06250656127929688
+r = 0.06294720395406087
+g = 0.06265737915039063
+b = 0.06236672083536784
 
 [lux]
-reference_exposure_us = 21965.0
-reference_gain = 1.0
+reference_exposure_us = 16400.0
+reference_gain = 2.5
 reference_aperture = 1.0
-reference_lux = 800.0
-reference_y = 0.17486572265625
+reference_lux = 21.45
+reference_y = 0.10389953055132327
 
 [agc]
 default_metering_mode = "centre-weighted"
@@ -139,7 +90,7 @@ y_target = [0.0, 0.17, 1000.0, 0.17]
 
 [awb]
 bayes = true
-ct_curve = [[2860.0, 0.9514, 0.4156], [2960.0, 0.9289, 0.4372], [3603.0, 0.8305, 0.5251], [4650.0, 0.6756, 0.6433], [5858.0, 0.6193, 0.6807], [7580.0, 0.5019, 0.7495]]
+ct_curve = [[1712.1, 1.5107, 0.2842], [2734.5, 1.3134, 0.2541], [2770.1, 1.2292, 0.2688], [3603.0, 0.8305, 0.5251], [4650.0, 0.6756, 0.6433], [5858.0, 0.6193, 0.6807], [7580.0, 0.5019, 0.7495]]
 default_mode = "auto"
 frame_period = 10
 startup_frames = 10
@@ -175,7 +126,7 @@ lux = 1500.0
 prior = [2000.0, 0.0, 4000.0, 1.0, 6000.0, 6.0, 6500.0, 7.0, 7000.0, 1.0, 13000.0, 1.0]
 
 [awb.modes.auto]
-lo = 2500.0
+lo = 1700.0
 hi = 7700.0
 
 [awb.modes.cloudy]
@@ -254,8 +205,8 @@ gamma_curve = [0.0, 0.0, 0.007812619211108568, 0.03842221713588159, 0.0156252384
 dpc = 1
 
 [denoise.noise]
-reference_constant = 0.0
-reference_slope = 5.38
+reference_constant = 15.42
+reference_slope = 3.002
 
 [denoise.sdn]
 deviation = 0.6
@@ -274,8 +225,8 @@ deviation = 1.0
 threshold = 0.08
 
 [denoise.geq]
-offset = 239.0
-slope = 0.00766
+offset = 143.0
+slope = 0.03137
 
 [denoise.sharpen]
 threshold = 0.65
