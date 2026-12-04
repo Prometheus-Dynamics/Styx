@@ -26,6 +26,8 @@ pub use advert::{Advert, AdvertError, MAX_LEN, MAX_SOCKET, VERSION};
 
 #[cfg(all(target_os = "linux", feature = "orion"))]
 mod adopt;
+#[cfg(all(target_os = "linux", feature = "control"))]
+pub mod control;
 #[cfg(all(target_os = "linux", feature = "orion"))]
 mod meta;
 #[cfg(all(target_os = "linux", feature = "orion"))]

@@ -3333,16 +3333,31 @@ name = "orion"
 version = "1.0.1-dev"
 source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=d409789edcb06b9c86aefb013ddec79c149b50a3#d409789edcb06b9c86aefb013ddec79c149b50a3"
 dependencies = [
+ "orion-actions",
  "orion-buffers",
  "orion-connect",
  "orion-identity",
  "orion-msg-peers",
  "orion-msg-session",
  "orion-msg-topics",
+ "orion-provider",
+ "orion-records",
  "orion-topics",
  "orion-types",
  "orion-wire",
  "shm-ring",
+]
+
+[[package]]
+name = "orion-actions"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=d409789edcb06b9c86aefb013ddec79c149b50a3#d409789edcb06b9c86aefb013ddec79c149b50a3"
+dependencies = [
+ "orion-check",
+ "orion-connect",
+ "orion-msg-actions",
+ "orion-types",
+ "orion-wire",
 ]
 
 [[package]]
@@ -3445,6 +3460,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-msg-actions"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=d409789edcb06b9c86aefb013ddec79c149b50a3#d409789edcb06b9c86aefb013ddec79c149b50a3"
+dependencies = [
+ "orion-check",
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
 name = "orion-msg-peers"
 version = "1.0.1-dev"
 source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=d409789edcb06b9c86aefb013ddec79c149b50a3#d409789edcb06b9c86aefb013ddec79c149b50a3"
@@ -3494,6 +3520,32 @@ dependencies = [
  "orion-identity",
  "sha2 0.11.1",
  "x25519-dalek",
+]
+
+[[package]]
+name = "orion-provider"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=d409789edcb06b9c86aefb013ddec79c149b50a3#d409789edcb06b9c86aefb013ddec79c149b50a3"
+dependencies = [
+ "orion-actions",
+ "orion-connect",
+ "orion-msg-records",
+ "orion-msg-topics",
+ "orion-records",
+ "orion-topics",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-records"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=d409789edcb06b9c86aefb013ddec79c149b50a3#d409789edcb06b9c86aefb013ddec79c149b50a3"
+dependencies = [
+ "orion-connect",
+ "orion-msg-records",
+ "orion-types",
+ "orion-wire",
 ]
 
 [[package]]
@@ -4558,17 +4610,27 @@ dependencies = [
 name = "styx-orion"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-camera-sim",
  "lemnos-linux-sys",
  "orion",
  "orion-broker",
  "orion-broker-buffers",
  "orion-server",
  "orion-unix",
+ "orion-wire",
+ "serde",
+ "serde_json",
  "shm-ring-buffers",
  "shm-ring-holds",
  "shm-sample-time",
+ "styx-control-client",
+ "styx-controls",
  "styx-format",
  "styx-frame",
+ "styx-native-run",
+ "styx-record",
+ "styx-select",
+ "styx-service",
  "styx-socket",
  "tempfile",
  "tokio",

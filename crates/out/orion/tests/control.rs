@@ -1,0 +1,429 @@
+//! End-to-end proof of the `styx-orion` control bridge (`styx.*`):
+//!
+//! Spins up:
+//! - an in-process Orion comm core (`Broker`, `BrokerBuffers`, `RecordService`, `ActionService`),
+//! - a real `styx-service` backed by `lemnos-camera-sim` (`SynthSensor` + PiSP ISP + 3A),
+//! - `styx_orion::control::ControlBridge` mirroring the service onto `styx.*`.
+//!
+//! Proves over real Orion RPCs, topics and provider records:
+//! - `styx.list`, `styx.cameras` topic, `orion.resources("styx.")` and `styx.<cam>.status` topic,
+//! - `styx.modes` & `styx.switch_mode` (plus invalid-mode refusal),
+//! - `styx.controls` & `styx.set_control` (AE, exposure, gain, AWB, colour_temperature, plus
+//!   out-of-range refusal carrying `Outcome::Rejected` + `code::RANGE`),
+//! - `styx.set_isp_outputs` (reconfiguring processed ISP output 1 at run time),
+//! - `styx.record.start`, `styx.record.status`, `styx.record.stop` producing a valid `.styxrec`
+//!   recording verified by `styx_record::Replay`, plus busy refusal on double-start,
+//! - `styx.stop` & `styx.start` manual camera control and resource state transitions,
+//! - per-camera resource actions (`Target::Resource("styx.<cam>")`).
+
+#![cfg(all(target_os = "linux", feature = "control"))]
+
+use crate::common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use lemnos_camera_sim::synth::SynthSensor;
+use lemnos_camera_sim::{Memory, Pace, Sim};
+use orion::actions::{ActionCall, Outcome, Target};
+use orion::provider::ResourceState;
+use orion::topics::FieldId;
+use orion::{Address, Orion};
+use styx_native_run::Clock;
+use styx_orion::control::{
+    BridgeCallError, BridgeConfig, CameraSummary, ControlBridge, ControlBridgeClient,
+    ControlsReply, IspSecondAsk, ModesReply, SetIspOutputsAsk, StreamKind, SwitchModeAsk,
+    TOPIC_CAMERAS, camera_resource_name, code,
+};
+use styx_record::Replay;
+use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
+use styx_service::{Config, Deps, Discard, Listers, Service};
+
+const CAMERA: &str = "lemnos:cam0-sensor";
+
+#[derive(Debug)]
+struct RealClock(Instant);
+
+impl RealClock {
+    fn new() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Clock for RealClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    fn wait(&self, duration: Duration, cancel: &AtomicBool) {
+        let end = Instant::now() + duration;
+        while !cancel.load(Ordering::Acquire) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NoLister;
+
+impl V4l2Lister for NoLister {
+    fn list_v4l2(&self) -> Result<Vec<Listed>, ListError> {
+        Ok(Vec::new())
+    }
+}
+
+impl LibcameraLister for NoLister {
+    fn list_libcamera(&self) -> Result<Vec<Listed>, ListError> {
+        Ok(Vec::new())
+    }
+}
+
+fn wait_until<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(val) = f() {
+            return val;
+        }
+        assert!(Instant::now() < deadline, "condition timed out");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
+    let dir = common::dir("control");
+    let orion_socket = dir.path().join("orion.sock");
+    let rec_path = dir.path().join("capture.styxrec");
+
+    // 1. Start in-process Orion comm core with topics, records, and actions.
+    let (started, stop_comm) = common::comm_core(orion_socket.clone());
+    started.recv().expect("comm core started");
+
+    // 2. Start simulated native camera with PiSP ISP + real styx-service.
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .receiver_buffers(12)
+        .synth(SynthSensor::default())
+        .pisp()
+        .start()
+        .expect("start simulated camera with PiSP");
+
+    let socket_dir = dir.path().join("styx");
+    let cfg_text = format!(
+        "socket_dir = \"{}\"\n\
+         lemnos_socket = \"{}\"\n\
+         cameras = [\"{CAMERA}\"]\n\
+         scan_ms = 50\n\
+         [camera.\"{CAMERA}\"]\n\
+         width = 320\n\
+         height = 40\n\
+         fps_milli = 60000\n\
+         isp = \"auto\"\n\
+         isp_format = \"NV12\"\n\
+         isp_second = \"NV12:160x20\"\n\
+         aaa = true\n",
+        socket_dir.display(),
+        sim.socket().display()
+    );
+    let service = Service::start(
+        Config::parse(&cfg_text).expect("parse service config"),
+        Deps {
+            clock: Arc::new(RealClock::new()),
+            listers: Listers {
+                native: Arc::new(styx_service::Daemon::new(sim.socket().to_path_buf())),
+                libcamera: Arc::new(NoLister),
+                v4l2: Arc::new(NoLister),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start styx-service");
+    let control_socket = service.control_socket().to_path_buf();
+
+    // 3. Start ControlBridge in its own thread.
+    let bridge_stop = Arc::new(AtomicBool::new(false));
+    let bridge_ready = Arc::new(AtomicBool::new(false));
+    let bridge_thread = {
+        let orion_socket = orion_socket.clone();
+        let control_socket = control_socket.clone();
+        let stop = Arc::clone(&bridge_stop);
+        let ready = Arc::clone(&bridge_ready);
+        thread::spawn(move || {
+            let orion =
+                Orion::connect(&Address::Local(orion_socket), "styx-bridge").expect("bridge orion");
+            let mut cfg = BridgeConfig::new(control_socket);
+            cfg.poll_interval = Duration::from_millis(50);
+            let mut bridge = ControlBridge::start(orion, cfg).expect("start control bridge");
+            ready.store(true, Ordering::Release);
+            bridge.run(&stop).expect("run control bridge");
+        })
+    };
+    wait_until(Duration::from_secs(5), || {
+        bridge_ready.load(Ordering::Acquire).then_some(())
+    });
+
+    // 4. Connect an Orion caller client and wait for cam0 to stream with ISP sockets ready.
+    let caller_orion =
+        Orion::connect(&Address::Local(orion_socket), "caller").expect("caller orion");
+    let client = ControlBridgeClient::local(caller_orion.clone());
+
+    let cam_summary = wait_until(Duration::from_secs(15), || {
+        let list = client.list().ok()?;
+        let cam = list.cameras.into_iter().find(|c| c.id == CAMERA)?;
+        (cam.state.as_deref() == Some("streaming")
+            && cam.socket.is_some()
+            && cam.isp0_socket.is_some()
+            && cam.frames.unwrap_or(0) >= 3)
+            .then_some(cam)
+    });
+    assert_eq!(cam_summary.owner.as_deref(), Some("native"));
+    assert_eq!(cam_summary.resource, camera_resource_name(CAMERA));
+    assert!(cam_summary.isp1_socket.is_some());
+
+    // 5. Verify mirrored Orion provider resource and `styx.cameras` + `styx.<cam>.status` topics.
+    let resources = wait_until(Duration::from_secs(5), || {
+        let found = caller_orion.resources("styx.").ok()?;
+        let cam_res = found.iter().find(|r| r.name == cam_summary.resource)?;
+        (cam_res.state == ResourceState::Ready).then_some(found)
+    });
+    let cam_res = resources
+        .iter()
+        .find(|r| r.name == cam_summary.resource)
+        .expect("camera resource mirrored");
+    assert_eq!(cam_res.kind, "styx.camera");
+    assert!(
+        cam_res
+            .labels
+            .iter()
+            .any(|(k, v)| k == "styx.camera_id" && v == CAMERA)
+    );
+    assert!(
+        cam_res
+            .topics
+            .iter()
+            .any(|t| t == &format!("{}.status", cam_summary.resource))
+    );
+    assert!(
+        cam_res
+            .actions
+            .iter()
+            .any(|a| a == &format!("{}.set_control", cam_summary.resource))
+    );
+
+    let mut cam_sub = caller_orion
+        .subscribe(TOPIC_CAMERAS)
+        .expect("subscribe styx.cameras");
+    let cameras_json = wait_until(Duration::from_secs(5), || {
+        let _ = cam_sub.wait(Duration::from_millis(50));
+        cam_sub
+            .latest(FieldId(2))
+            .and_then(|s| std::str::from_utf8(s.payload).ok().map(str::to_owned))
+    });
+    let parsed_cams: Vec<CameraSummary> =
+        serde_json::from_str(&cameras_json).expect("decode styx.cameras json");
+    assert_eq!(parsed_cams.len(), 1);
+    assert_eq!(parsed_cams[0].id, CAMERA);
+
+    // 6. Verify `styx.modes` & per-camera resource action `styx.<cam>.modes`.
+    let modes = client.modes(CAMERA).expect("styx.modes");
+    assert!(!modes.modes.is_empty(), "sim sensor must list modes");
+    assert!(modes.modes.iter().any(|m| m.current));
+
+    let res_target = Target::Resource(cam_summary.resource.parse().expect("resource name"));
+    let mut res_run = caller_orion
+        .run(&ActionCall {
+            name: &format!("{}.modes", cam_summary.resource),
+            target: res_target.clone(),
+            args: b"{}",
+            deadline_ms: 5_000,
+            detached: false,
+        })
+        .expect("run per-camera modes action");
+    let res_fin = res_run.finish(Duration::from_secs(5)).expect("finish");
+    assert_eq!(res_fin.outcome, Outcome::Succeeded);
+    let res_modes: ModesReply = serde_json::from_slice(&res_fin.output).expect("decode modes");
+    assert_eq!(res_modes, modes);
+
+    // 7. Verify `styx.controls` & `styx.set_control` (AE, exposure, gain, AWB, colour_temperature)
+    //    plus out-of-range refusal.
+    let controls_before = client.controls(CAMERA).expect("styx.controls");
+    assert!(
+        controls_before
+            .standard
+            .iter()
+            .any(|c| c.name == "exposure"),
+        "expected exposure control in {:?}",
+        controls_before.standard
+    );
+    let seq_before = controls_before.seq.unwrap_or(0);
+
+    client
+        .set_named(CAMERA, "ae", "off", 0)
+        .expect("disable AE");
+    client
+        .set_named(CAMERA, "exposure", "5000", 0)
+        .expect("set manual exposure");
+    client
+        .set_named(CAMERA, "gain", "2000", 0)
+        .expect("set manual gain");
+    client
+        .set_named(CAMERA, "awb", "off", 0)
+        .expect("disable AWB");
+    client
+        .set_named(CAMERA, "colour_temperature", "4500", 0)
+        .expect("set colour temperature");
+
+    let controls_after: ControlsReply = wait_until(Duration::from_secs(5), || {
+        let c = client.controls(CAMERA).ok()?;
+        (c.seq.unwrap_or(0) > seq_before).then_some(c)
+    });
+    assert!(controls_after.seq.unwrap_or(0) > seq_before);
+
+    // Out-of-range value must come back cleanly as Rejected with code::RANGE.
+    let range_err = client
+        .set_named(CAMERA, "exposure", "999999999", 0)
+        .expect_err("out-of-range exposure must be rejected");
+    match range_err {
+        BridgeCallError::Action {
+            outcome,
+            code: err_code,
+            ..
+        } => {
+            assert_eq!(outcome, Outcome::Rejected);
+            assert_eq!(err_code, code::RANGE);
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+
+    // 8. Verify `styx.set_isp_outputs`: disable second output, then re-enable it.
+    let isp_off = client
+        .set_isp_outputs(&SetIspOutputsAsk {
+            camera: CAMERA.to_owned(),
+            format: None,
+            size: None,
+            second: Some(IspSecondAsk::Off),
+        })
+        .expect("disable ISP output 1");
+    assert_eq!(isp_off.state, "changed");
+    assert_eq!(isp_off.output1, None);
+
+    let isp_on = client
+        .set_isp_outputs(&SetIspOutputsAsk {
+            camera: CAMERA.to_owned(),
+            format: None,
+            size: None,
+            second: Some(IspSecondAsk::Enabled {
+                format: "NV12".to_owned(),
+                width: 160,
+                height: 20,
+            }),
+        })
+        .expect("re-enable ISP output 1");
+    assert_eq!(isp_on.state, "changed");
+    assert_eq!(isp_on.output1.as_deref(), Some("NV12:160x20"));
+
+    // 9. Verify `styx.switch_mode`: switch to another listed mode (if >1) or current mode, and
+    //    verify an impossible mode is rejected cleanly.
+    let target_mode = modes
+        .modes
+        .iter()
+        .find(|m| !m.current)
+        .unwrap_or(&modes.modes[0]);
+    let switched = client
+        .switch_mode(&SwitchModeAsk {
+            camera: CAMERA.to_owned(),
+            width: target_mode.width,
+            height: target_mode.height,
+            fps_milli: 0,
+            format: target_mode.format.clone(),
+        })
+        .expect("switch_mode");
+    assert!(!switched.pending);
+    assert_eq!(
+        (switched.width, switched.height),
+        (target_mode.width, target_mode.height)
+    );
+
+    let bad_mode = client
+        .switch_mode(&SwitchModeAsk {
+            camera: CAMERA.to_owned(),
+            width: 9999,
+            height: 9999,
+            fps_milli: 0,
+            format: None,
+        })
+        .expect_err("bogus mode must be rejected");
+    assert!(matches!(bad_mode, BridgeCallError::Action { .. }));
+
+    // 10. Verify `styx.record.start`, `styx.record.status`, `styx.record.stop` + replay check.
+    let started_rec = client
+        .record_start(CAMERA, StreamKind::Isp0, &rec_path.display().to_string())
+        .expect("start recording isp0");
+    assert!(started_rec.active);
+    assert_eq!(started_rec.camera, CAMERA);
+    assert_eq!(started_rec.stream, StreamKind::Isp0);
+
+    // Concurrent second start on the same camera must be rejected with BUSY.
+    let dup_err = client
+        .record_start(CAMERA, StreamKind::Raw, &rec_path.display().to_string())
+        .expect_err("second recording on same camera must be rejected");
+    match dup_err {
+        BridgeCallError::Action {
+            outcome,
+            code: err_code,
+            ..
+        } => {
+            assert_eq!(outcome, Outcome::Rejected);
+            assert_eq!(err_code, code::BUSY);
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+
+    // Wait for several frames to be written.
+    let active_status = wait_until(Duration::from_secs(5), || {
+        let list = client.record_status(Some(CAMERA)).ok()?;
+        let st = list.recordings.into_iter().next()?;
+        (st.active && st.frames >= 5).then_some(st)
+    });
+    assert!(active_status.frames >= 5);
+
+    let stopped_rec = client.record_stop(CAMERA).expect("stop recording");
+    assert!(!stopped_rec.active);
+    assert!(stopped_rec.frames >= 5);
+    assert!(stopped_rec.written_bytes > 0);
+    assert_eq!(stopped_rec.error, None);
+
+    // Prove the recorded .styxrec file is valid and replays real frames.
+    let mut replay = Replay::open(&rec_path).expect("open recorded styxrec");
+    let mut replayed = 0_u64;
+    while let Some(_frame) = replay.next_frame().expect("replay frame") {
+        replayed += 1;
+    }
+    assert_eq!(replayed, stopped_rec.frames);
+    assert!(!replay.truncated());
+
+    // 11. Verify `styx.stop` and `styx.start` manual camera control.
+    client.stop(CAMERA).expect("styx.stop");
+    wait_until(Duration::from_secs(5), || {
+        let found = caller_orion.resources("styx.").ok()?;
+        let cam_res = found.iter().find(|r| r.name == cam_summary.resource)?;
+        (cam_res.state == ResourceState::Pending).then_some(())
+    });
+
+    client.start(CAMERA).expect("styx.start");
+    wait_until(Duration::from_secs(10), || {
+        let found = caller_orion.resources("styx.").ok()?;
+        let cam_res = found.iter().find(|r| r.name == cam_summary.resource)?;
+        (cam_res.state == ResourceState::Ready).then_some(())
+    });
+
+    // Clean teardown.
+    bridge_stop.store(true, Ordering::Release);
+    bridge_thread.join().expect("bridge thread exits cleanly");
+    drop(service);
+    drop(sim);
+    let _ = stop_comm.send(());
+}

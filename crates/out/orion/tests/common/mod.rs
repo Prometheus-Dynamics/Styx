@@ -2,6 +2,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(feature = "control")]
+mod control_services;
+
 use std::path::PathBuf;
 use std::sync::mpsc;
 
@@ -51,6 +54,11 @@ pub fn comm_core(socket: PathBuf) -> (mpsc::Receiver<()>, tokio::sync::oneshot::
             let broker = Broker::new("board".parse().expect("name"), config);
             comm.add_service(BrokerBuffers::new(&broker, anyone));
             comm.add_service(broker);
+            #[cfg(feature = "control")]
+            {
+                comm.add_service(control_services::RecordService::default());
+                comm.add_service(control_services::ActionService::default());
+            }
             let unix = UnixCarrier::bind(&socket, Some(0o600), &[]).expect("socket");
             tokio::task::spawn_local({
                 let comm = comm.clone();

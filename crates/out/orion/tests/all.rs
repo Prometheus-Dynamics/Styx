@@ -9,5 +9,7 @@ mod common;
 mod adopt;
 #[path = "advert.rs"]
 mod advert;
+#[path = "control.rs"]
+mod control;
 #[path = "orion.rs"]
 mod orion;

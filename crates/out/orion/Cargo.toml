@@ -19,27 +19,52 @@ orion = [
   "dep:shm-ring-buffers",
   "dep:shm-ring-holds",
 ]
+# The control bridge: mirror styx-service cameras onto Orion (`styx.*` resources, topics and actions)
+# and manage recordings (`styx.record.*`).
+control = [
+  "orion",
+  "orion/provider",
+  "orion/actions",
+  "orion/records",
+  "dep:serde",
+  "dep:serde_json",
+  "dep:styx-control-client",
+  "dep:styx-controls",
+  "dep:styx-record",
+  "dep:styx-select",
+  "dep:styx-service",
+]
 
 [dependencies]
 styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame", optional = true }
 shm-sample-time = { workspace = true, optional = true }
 orion = { workspace = true, optional = true, features = ["topics", "buffers"] }
+serde = { version = "1", default-features = false, features = ["derive", "std"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 styx-socket = { path = "../socket", optional = true }
 shm-ring-buffers = { workspace = true, optional = true }
 shm-ring-holds = { workspace = true, optional = true }
 styx-frame = { path = "../../core/frame", features = ["linux"], optional = true }
+styx-control-client = { path = "../control-client", optional = true }
+styx-controls = { path = "../../core/controls", optional = true }
+styx-record = { path = "../../tools/record", optional = true }
+styx-select = { path = "../../camera/select", optional = true }
+styx-service = { path = "../service", optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile = { workspace = true }
 lemnos-linux-sys = { workspace = true }
+lemnos-camera-sim = { workspace = true }
+styx-native-run = { path = "../../camera/native-run" }
 # The in-process comm core the Orion tests start, as Orion's own tests do.
 orion-broker = { workspace = true }
 orion-broker-buffers = { workspace = true }
 orion-server = { workspace = true }
 orion-unix = { workspace = true }
+orion-wire = { workspace = true }
 tokio = { version = "1.53.2", default-features = false, features = ["rt", "macros", "net", "time", "sync"] }
 
 [lints]
