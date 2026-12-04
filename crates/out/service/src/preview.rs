@@ -8,16 +8,26 @@
 //! on arrival. The preview holds at most two of the output's buffers at once (the newest frame
 //! waiting, and the one being encoded), at the preview's rate.
 
+use std::sync::Mutex;
+
 use styx_controls::FrameMetadata;
 use styx_frame::FrameLease;
 use styx_preview::{FrameMeta, OrionAddress, OrionTarget, Preview, PreviewConfig};
 
 use crate::config::{CameraConfig, PreviewPlan};
+use crate::control::PreviewAnswer;
 use crate::slot::PreviewStatus;
 
 /// The largest processed frame a preview takes, each way: its scaling planes are made for it
 /// once. A larger frame is refused and counted (`preview_failed`).
 const MAX_SOURCE: u32 = 4096;
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveTuning {
+    fps_milli: u32,
+    max_width: u32,
+    quality: u8,
+}
 
 /// A camera's preview and which output it shows.
 #[derive(Debug)]
@@ -25,6 +35,7 @@ pub(crate) struct CameraPreview {
     preview: Preview<()>,
     output: usize,
     topic: String,
+    tuning: Mutex<ActiveTuning>,
 }
 
 impl CameraPreview {
@@ -62,6 +73,76 @@ impl CameraPreview {
             preview,
             output: plan.output,
             topic: plan.topic.clone(),
+            tuning: Mutex::new(ActiveTuning {
+                fps_milli: plan.fps_milli,
+                max_width: plan.max_width,
+                quality: plan.quality,
+            }),
+        })
+    }
+
+    /// Updates runtime preview pacing (`fps_milli`), downscale width (`max_width`), and/or JPEG
+    /// `quality`, returning the active preview settings. Passing all `None` reads the current
+    /// settings without changing them.
+    pub(crate) fn set(
+        &self,
+        fps_milli: Option<u32>,
+        max_width: Option<u32>,
+        quality: Option<u8>,
+    ) -> Result<PreviewAnswer, String> {
+        if let Some(fps) = fps_milli
+            && !(1..=PreviewPlan::MAX_FPS_MILLI).contains(&fps)
+        {
+            return Err(format!(
+                "preview.fps_milli must be 1..={}",
+                PreviewPlan::MAX_FPS_MILLI
+            ));
+        }
+        if let Some(w) = max_width
+            && !(PreviewPlan::MIN_WIDTH..=PreviewPlan::MAX_WIDTH).contains(&w)
+        {
+            return Err(format!(
+                "preview.max_width must be {}..={}",
+                PreviewPlan::MIN_WIDTH,
+                PreviewPlan::MAX_WIDTH
+            ));
+        }
+        if let Some(q) = quality
+            && !(PreviewPlan::MIN_QUALITY..=PreviewPlan::MAX_QUALITY).contains(&q)
+        {
+            return Err(format!(
+                "preview.quality must be {}..={}",
+                PreviewPlan::MIN_QUALITY,
+                PreviewPlan::MAX_QUALITY
+            ));
+        }
+        let mut active = self
+            .tuning
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if fps_milli.is_some() || max_width.is_some() || quality.is_some() {
+            self.preview
+                .set_params(
+                    fps_milli.map(|fps| f64::from(fps) / 1000.0),
+                    max_width,
+                    quality,
+                )
+                .map_err(|e| e.to_string())?;
+            if let Some(fps) = fps_milli {
+                active.fps_milli = fps;
+            }
+            if let Some(w) = max_width {
+                active.max_width = w;
+            }
+            if let Some(q) = quality {
+                active.quality = q;
+            }
+        }
+        Ok(PreviewAnswer {
+            topic: self.topic.clone(),
+            fps_milli: active.fps_milli,
+            max_width: active.max_width,
+            quality: active.quality,
         })
     }
 

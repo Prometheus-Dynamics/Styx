@@ -5,12 +5,12 @@
 //! Styx-specific binary codec.
 
 use serde::{Deserialize, Serialize};
-use styx_control_client::{Error as ControlError, ErrorKind, IspAsk, ModeListing};
+use styx_control_client::{Error as ControlError, ErrorKind, IspAsk, ModeListing, PreviewAsk};
 use styx_controls::{ControlValue, DeviceKind};
 use styx_select::{Access, Span};
 use styx_service::control::{
     CameraLine, ControlLine, ControlsAnswer, CopyLine, DeviceLine, IspAnswer, Listing, ModeEntry,
-    RangeEntry, Shown, SwitchAnswer,
+    PreviewAnswer, RangeEntry, Shown, SwitchAnswer,
 };
 
 /// Resource kind for a mirrored Styx camera.
@@ -32,6 +32,8 @@ pub const ACTION_CONTROLS: &str = "styx.controls";
 pub const ACTION_SET_CONTROL: &str = "styx.set_control";
 /// Action name: configure a camera's processed ISP outputs.
 pub const ACTION_SET_ISP_OUTPUTS: &str = "styx.set_isp_outputs";
+/// Action name: tune a camera's runtime preview pacing, width, and/or JPEG quality.
+pub const ACTION_SET_PREVIEW: &str = "styx.set_preview";
 /// Action name: start a camera manually.
 pub const ACTION_START: &str = "styx.start";
 /// Action name: stop a camera manually.
@@ -470,6 +472,55 @@ impl From<IspAnswer> for SetIspOutputsReply {
             output1: answer.output1,
             generations: answer.generations,
             aaa: answer.aaa,
+        }
+    }
+}
+
+/// Arguments for [`ACTION_SET_PREVIEW`]; omitted fields keep the current preview setting.
+/// Omitting all optional fields returns the active preview settings unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPreviewAsk {
+    #[serde(default)]
+    pub camera: String,
+    /// Preview frame-rate cap in milli-fps (`1..=120000`).
+    #[serde(default)]
+    pub fps_milli: Option<u32>,
+    /// Maximum preview width in pixels (`16..=1920`).
+    #[serde(default)]
+    pub max_width: Option<u32>,
+    /// JPEG quality (`1..=100`).
+    #[serde(default)]
+    pub quality: Option<u8>,
+}
+
+impl SetPreviewAsk {
+    /// Converts to [`PreviewAsk`] for `styx-control-client`.
+    #[must_use]
+    pub const fn to_client_ask(&self) -> PreviewAsk {
+        PreviewAsk {
+            fps_milli: self.fps_milli,
+            max_width: self.max_width,
+            quality: self.quality,
+        }
+    }
+}
+
+/// Reply for [`ACTION_SET_PREVIEW`]: the active preview topic and settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPreviewReply {
+    pub topic: String,
+    pub fps_milli: u32,
+    pub max_width: u32,
+    pub quality: u8,
+}
+
+impl From<PreviewAnswer> for SetPreviewReply {
+    fn from(answer: PreviewAnswer) -> Self {
+        Self {
+            topic: answer.topic,
+            fps_milli: answer.fps_milli,
+            max_width: answer.max_width,
+            quality: answer.quality,
         }
     }
 }

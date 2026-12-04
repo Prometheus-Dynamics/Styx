@@ -15,11 +15,12 @@ use styx_service::control::CameraLine;
 use crate::control::record::RecordingManager;
 use crate::control::wire::{
     ACTION_CONTROLS, ACTION_LIST, ACTION_MODES, ACTION_RECORD_START, ACTION_RECORD_STATUS,
-    ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_START, ACTION_STOP,
-    ACTION_SWITCH_MODE, AckReply, CameraAsk, CameraSummary, ControlsReply, ListReply,
-    MAX_REPLY_BYTES, ModesReply, RESOURCE_KIND, RecordStartAsk, RecordStatusAsk,
-    RecordStatusListReply, SetControlAsk, SetControlTarget, SetIspOutputsAsk, SetIspOutputsReply,
-    SwitchModeAsk, SwitchModeReply, TOPIC_CAMERAS, camera_resource_name, code, map_control_error,
+    ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_SET_PREVIEW,
+    ACTION_START, ACTION_STOP, ACTION_SWITCH_MODE, AckReply, CameraAsk, CameraSummary,
+    ControlsReply, ListReply, MAX_REPLY_BYTES, ModesReply, RESOURCE_KIND, RecordStartAsk,
+    RecordStatusAsk, RecordStatusListReply, SetControlAsk, SetControlTarget, SetIspOutputsAsk,
+    SetIspOutputsReply, SetPreviewAsk, SetPreviewReply, SwitchModeAsk, SwitchModeReply,
+    TOPIC_CAMERAS, camera_resource_name, code, map_control_error,
 };
 
 /// Maximum payload bytes per field on `styx.cameras`.
@@ -228,7 +229,7 @@ impl ControlBridge {
         let node = orion.welcomed().node;
         let target = Target::Node(node);
 
-        let decls: [(&str, &str); 11] = [
+        let decls: [(&str, &str); 12] = [
             (ACTION_LIST, "List Styx cameras and copy counters (JSON)"),
             (
                 ACTION_MODES,
@@ -249,6 +250,10 @@ impl ControlBridge {
             (
                 ACTION_SET_ISP_OUTPUTS,
                 "Configure a camera's processed ISP outputs (format, size, second)",
+            ),
+            (
+                ACTION_SET_PREVIEW,
+                "Tune a camera's live preview fps_milli, max_width, and/or quality",
             ),
             (ACTION_START, "Start a camera manually"),
             (ACTION_STOP, "Stop a camera manually"),
@@ -459,6 +464,10 @@ impl ControlBridge {
                 "Set exposure, gain, AE, AWB, ISP or device control",
             ),
             ("set_isp_outputs", "Configure processed ISP outputs"),
+            (
+                "set_preview",
+                "Tune live preview fps_milli, max_width, and/or quality",
+            ),
             ("start", "Start the camera manually"),
             ("stop", "Stop the camera manually"),
             ("record.start", "Start recording this camera to .styxrec"),
@@ -506,6 +515,7 @@ impl ControlBridge {
             Some("controls") => self.act_controls(args, resource_cam.as_deref()),
             Some("set_control") => self.act_set_control(args, resource_cam.as_deref()),
             Some("set_isp_outputs") => self.act_set_isp_outputs(args, resource_cam.as_deref()),
+            Some("set_preview") => self.act_set_preview(args, resource_cam.as_deref()),
             Some("start") => self.act_start(args, resource_cam.as_deref()),
             Some("stop") => self.act_stop(args, resource_cam.as_deref()),
             Some("record.start") => self.act_record_start(args, resource_cam.as_deref()),
@@ -528,6 +538,7 @@ impl ControlBridge {
                     "switch_mode"
                         | "set_control"
                         | "set_isp_outputs"
+                        | "set_preview"
                         | "start"
                         | "stop"
                         | "record.start"
@@ -648,6 +659,24 @@ impl ControlBridge {
         }
         match self.client.set_isp_outputs(&ask.camera, &ask.as_isp_ask()) {
             Ok(answer) => json_ok(&SetIspOutputsReply::from(answer)),
+            Err(err) => err_reply(map_control_error(&err)),
+        }
+    }
+
+    fn act_set_preview(
+        &mut self,
+        args: &[u8],
+        default_cam: Option<&str>,
+    ) -> (Outcome, u32, Vec<u8>, String) {
+        let mut ask: SetPreviewAsk = match parse_json(args) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if let Err(e) = fill_camera(&mut ask.camera, default_cam) {
+            return e;
+        }
+        match self.client.set_preview(&ask.camera, &ask.to_client_ask()) {
+            Ok(answer) => json_ok(&SetPreviewReply::from(answer)),
             Err(err) => err_reply(map_control_error(&err)),
         }
     }

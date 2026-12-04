@@ -229,6 +229,8 @@ struct State<M, K> {
     cap: RateCap,
     max_width: u32,
     max_height: u32,
+    pending_scale_width: Option<u32>,
+    pending_quality: Option<u8>,
     closing: bool,
     stats: PreviewStats,
 }
@@ -322,6 +324,8 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
                 cap: RateCap::new(config.max_fps),
                 max_width: config.max_width,
                 max_height: config.max_height,
+                pending_scale_width: None,
+                pending_quality: None,
                 closing: false,
                 stats: PreviewStats::default(),
             }),
@@ -387,6 +391,50 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
     /// The interval the rate cap enforces, in nanoseconds.
     pub fn interval_ns(&self) -> u64 {
         lock(&self.shared.state).cap.interval_ns()
+    }
+
+    /// Updates runtime preview pacing (`max_fps`), downscale target width (`scale_width`, `0` =
+    /// no downscale), and/or JPEG `quality` (`1..=100`) without restarting the preview or
+    /// dropping connected subscribers.
+    ///
+    /// # Errors
+    ///
+    /// [`PreviewError::Config`] if `max_fps` is not finite and positive or `quality` is outside
+    /// `1..=100`.
+    pub fn set_params(
+        &self,
+        max_fps: Option<f64>,
+        scale_width: Option<u32>,
+        quality: Option<u8>,
+    ) -> Result<(), PreviewError> {
+        if let Some(fps) = max_fps
+            && !(fps.is_finite() && fps > 0.0)
+        {
+            return Err(PreviewError::Config(
+                "max_fps must be finite and above zero",
+            ));
+        }
+        if let Some(q) = quality
+            && !(1..=100).contains(&q)
+        {
+            return Err(PreviewError::Config("quality is 1 to 100"));
+        }
+        let mut state = lock(&self.shared.state);
+        if let Some(fps) = max_fps {
+            state.cap = RateCap::new(fps);
+        }
+        if let Some(w) = scale_width {
+            state.pending_scale_width = Some(w);
+        }
+        if let Some(q) = quality {
+            state.pending_quality = Some(q);
+        }
+        let wake = scale_width.is_some() || quality.is_some();
+        drop(state);
+        if wake {
+            self.shared.wake.notify_one();
+        }
+        Ok(())
     }
 }
 

@@ -220,6 +220,22 @@ impl Output for OrionOut {
         Ok(len)
     }
 
+    fn apply_tune(
+        &mut self,
+        scale_width: Option<u32>,
+        quality: Option<u8>,
+        max_width: u32,
+        max_height: u32,
+    ) {
+        if let Some(w) = scale_width {
+            self.scale
+                .set_max(w as usize, max_width as usize, max_height as usize);
+        }
+        if let Some(q) = quality {
+            self.encoder = JpegEncoder::new(q);
+        }
+    }
+
     fn readers(&self) -> usize {
         self.live
             .as_ref()

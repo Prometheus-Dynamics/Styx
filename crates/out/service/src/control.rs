@@ -253,6 +253,9 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
         ("isp", [id, keys @ ..]) if !keys.is_empty() => {
             with_slot(shared, id, |slot| change_isp(slot, keys))
         }
+        ("set_preview", [id, keys @ ..]) => {
+            with_slot(shared, id, |slot| change_preview(slot, keys))
+        }
         ("mode", [id, size]) => with_slot(shared, id, |slot| switch_mode(slot, size, None)),
         ("mode", [id, size, format]) => {
             with_slot(shared, id, |slot| switch_mode(slot, size, Some(format)))
@@ -289,7 +292,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
             with_slot(shared, id, |slot| set_standard(slot, control, value, frame))
         }
         ("help", []) => vec![
-            "list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, awb, red_gain, blue_gain, colour_temperature, flicker, brightness, contrast, saturation"
+            "list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | isp <id> ... | set_preview <id> [fps_milli=N] [max_width=N] [quality=N] | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, awb, red_gain, blue_gain, colour_temperature, flicker, brightness, contrast, saturation"
                 .to_string(),
             "ok".to_string(),
         ],
@@ -405,6 +408,64 @@ fn ask_worker(
         Ok(Err(e)) => vec![format!("err {}", one_line(&e))],
         Err(_) => vec!["err the camera did not answer".to_string()],
     }
+}
+
+/// `set_preview <id> [fps_milli=N] [max_width=N] [quality=N]`: updates runtime preview pacing,
+/// downscale target width, and/or JPEG quality without dropping viewers, returning the active
+/// settings. Passing no keys reads the active settings.
+#[cfg(feature = "preview")]
+fn change_preview(slot: &Slot, keys: &[&str]) -> Vec<String> {
+    let Some(preview) = &slot.preview else {
+        return vec!["err the camera has no preview".to_string()];
+    };
+    let (mut fps_milli, mut max_width, mut quality) = (None, None, None);
+    for &item in keys {
+        let Some((key, value)) = item.split_once('=') else {
+            return vec![format!(
+                "err set_preview takes key=value, got {}",
+                clip(item)
+            )];
+        };
+        match key {
+            "fps_milli" => match value.parse::<u32>() {
+                Ok(v) => fps_milli = Some(v),
+                Err(_) => {
+                    return vec![format!("err preview.fps_milli: bad number {}", clip(value))];
+                }
+            },
+            "max_width" => match value.parse::<u32>() {
+                Ok(v) => max_width = Some(v),
+                Err(_) => {
+                    return vec![format!("err preview.max_width: bad number {}", clip(value))];
+                }
+            },
+            "quality" => match value.parse::<u8>() {
+                Ok(v) => quality = Some(v),
+                Err(_) => return vec![format!("err preview.quality: bad number {}", clip(value))],
+            },
+            other => {
+                return vec![format!(
+                    "err set_preview takes fps_milli, max_width or quality, not {}",
+                    clip(other)
+                )];
+            }
+        }
+    }
+    match preview.set(fps_milli, max_width, quality) {
+        Ok(active) => vec![
+            format!(
+                "preview topic={} fps_milli={} max_width={} quality={}",
+                active.topic, active.fps_milli, active.max_width, active.quality
+            ),
+            "ok".to_string(),
+        ],
+        Err(why) => vec![format!("err {}", one_line(&why))],
+    }
+}
+
+#[cfg(not(feature = "preview"))]
+fn change_preview(_slot: &Slot, _keys: &[&str]) -> Vec<String> {
+    vec!["err preview requires the preview feature".to_string()]
 }
 
 /// `modes <id>`: the sensor's modes (or a V4L2 node's sizes), the one in force marked `current`.
@@ -1348,6 +1409,42 @@ pub fn parse_isp_answer(line: &str) -> Option<IspAnswer> {
         }
     }
     (!answer.output0.is_empty()).then_some(answer)
+}
+
+/// The answer line to `set_preview`: the active preview topic and tuning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewAnswer {
+    pub topic: String,
+    pub fps_milli: u32,
+    pub max_width: u32,
+    pub quality: u8,
+}
+
+/// Reads a `preview topic=.. fps_milli=.. max_width=.. quality=..` line; `None` for another.
+pub fn parse_preview_answer(line: &str) -> Option<PreviewAnswer> {
+    let mut words = line.split_ascii_whitespace();
+    if words.next()? != "preview" {
+        return None;
+    }
+    let (mut topic, mut fps_milli, mut max_width, mut quality) = (None, None, None, None);
+    for word in words {
+        let Some((key, value)) = word.split_once('=') else {
+            continue;
+        };
+        match key {
+            "topic" => topic = Some(value.to_string()),
+            "fps_milli" => fps_milli = value.parse().ok(),
+            "max_width" => max_width = value.parse().ok(),
+            "quality" => quality = value.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(PreviewAnswer {
+        topic: topic.filter(|t| !t.is_empty())?,
+        fps_milli: fps_milli?,
+        max_width: max_width?,
+        quality: quality?,
+    })
 }
 
 /// One `camera <id> key=value ...` line of a `list` answer.

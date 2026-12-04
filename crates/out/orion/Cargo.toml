@@ -61,6 +61,7 @@ tempfile = { workspace = true }
 lemnos-linux-sys = { workspace = true }
 lemnos-camera-sim = { workspace = true }
 styx-native-run = { path = "../../camera/native-run" }
+styx-service = { path = "../service", features = ["preview"] }
 # The in-process comm core the Orion tests start, as Orion's own tests do.
 orion-broker = { workspace = true }
 orion-broker-buffers = { workspace = true }

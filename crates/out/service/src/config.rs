@@ -265,7 +265,7 @@ pub struct CameraConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewSettings {
-    /// Previews per second at most, in thousandths (1..=30000, default 2000).
+    /// Previews per second at most, in thousandths (1..=120000, default 2000).
     #[serde(default)]
     pub fps_milli: Option<u32>,
     /// The JPEG's width at most: a wider frame is averaged down by a whole factor (16..=1920,
@@ -306,9 +306,13 @@ pub struct PreviewPlan {
 
 impl PreviewPlan {
     pub const DEFAULT_FPS_MILLI: u32 = 2_000;
-    pub const MAX_FPS_MILLI: u32 = 30_000;
+    pub const MAX_FPS_MILLI: u32 = 120_000;
+    pub const MIN_WIDTH: u32 = 16;
     pub const DEFAULT_WIDTH: u32 = 640;
+    pub const MAX_WIDTH: u32 = 1920;
+    pub const MIN_QUALITY: u8 = 1;
     pub const DEFAULT_QUALITY: u8 = 60;
+    pub const MAX_QUALITY: u8 = 100;
     pub const DEFAULT_BYTES: u32 = 65_536;
     pub const MAX_BYTES: u32 = 98_304;
 }
@@ -525,13 +529,13 @@ impl CameraConfig {
             "max_width",
             p.max_width,
             PreviewPlan::DEFAULT_WIDTH,
-            16..=1920,
+            PreviewPlan::MIN_WIDTH..=PreviewPlan::MAX_WIDTH,
         )?;
         let quality = ranged(
             "quality",
             p.quality.map(u32::from),
             u32::from(PreviewPlan::DEFAULT_QUALITY),
-            1..=100,
+            u32::from(PreviewPlan::MIN_QUALITY)..=u32::from(PreviewPlan::MAX_QUALITY),
         )? as u8;
         let max_bytes = ranged(
             "max_bytes",
@@ -984,7 +988,7 @@ mod tests {
                 orion: None,
             }))
         );
-        refused("fps_milli = 30001\n", "preview.fps_milli");
+        refused("fps_milli = 120001\n", "preview.fps_milli");
         refused("fps_milli = 0\n", "preview.fps_milli");
         refused("max_bytes = 98305\n", "preview.max_bytes");
         refused("quality = 0\n", "preview.quality");
@@ -993,7 +997,7 @@ mod tests {
         refused("topic = \"a/b\"\n", "preview.topic");
         refused("orion = \"nope://x\"\n", "preview.orion");
         refused("orion = \"serial:/dev/ttyACM0\"\n", "serial");
-        assert!(parse("orion = \"orion+tcp://10.0.0.2\"\nfps_milli = 30000\n").is_ok());
+        assert!(parse("orion = \"orion+tcp://10.0.0.2\"\nfps_milli = 120000\n").is_ok());
         // A preview shows the processed stream.
         let raw = Config::parse("socket_dir = \"/x\"\n[camera.c]\n[camera.c.preview]\n");
         assert!(

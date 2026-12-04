@@ -48,6 +48,14 @@ pub(crate) trait Output {
         sequence: u64,
         dropped: u64,
     ) -> Result<usize, Failure>;
+    /// Applies a runtime tuning change (`scale_width` and/or JPEG `quality`) on the worker thread.
+    fn apply_tune(
+        &mut self,
+        scale_width: Option<u32>,
+        quality: Option<u8>,
+        max_width: u32,
+        max_height: u32,
+    );
     /// The readers or subscribers now.
     fn readers(&self) -> usize;
 }
@@ -89,6 +97,22 @@ impl Output for Ring {
         )
     }
 
+    fn apply_tune(
+        &mut self,
+        scale_width: Option<u32>,
+        quality: Option<u8>,
+        max_width: u32,
+        max_height: u32,
+    ) {
+        if let Some(w) = scale_width {
+            self.scale
+                .set_max(w as usize, max_width as usize, max_height as usize);
+        }
+        if let Some(q) = quality {
+            self.encoder = JpegEncoder::new(q);
+        }
+    }
+
     fn readers(&self) -> usize {
         self.producer.stats().readers
     }
@@ -101,13 +125,17 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
 ) {
     loop {
         #[cfg(target_os = "linux")]
-        let (taken, sockets) = {
+        let (taken, sockets, tune) = {
             let mut state = lock(&shared.state);
             loop {
                 if state.closing {
                     return;
                 }
-                if state.latest.is_some() || !state.attach.is_empty() {
+                if state.latest.is_some()
+                    || !state.attach.is_empty()
+                    || state.pending_scale_width.is_some()
+                    || state.pending_quality.is_some()
+                {
                     break;
                 }
                 match output.tick() {
@@ -136,17 +164,26 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
                 .latest
                 .take()
                 .map(|(frame, keep, meta)| (frame, keep, meta, sequence, dropped));
-            (taken, std::mem::take(&mut state.attach))
+            let tune = (
+                state.pending_scale_width.take(),
+                state.pending_quality.take(),
+                state.max_width,
+                state.max_height,
+            );
+            (taken, std::mem::take(&mut state.attach), tune)
         };
 
         #[cfg(not(target_os = "linux"))]
-        let taken = {
+        let (taken, tune) = {
             let mut state = lock(&shared.state);
             loop {
                 if state.closing {
                     return;
                 }
-                if state.latest.is_some() {
+                if state.latest.is_some()
+                    || state.pending_scale_width.is_some()
+                    || state.pending_quality.is_some()
+                {
                     break;
                 }
                 match output.tick() {
@@ -171,11 +208,22 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
             let sequence = state.stats.published;
             // Every offered frame before this one that was not published.
             let dropped = state.stats.offered.saturating_sub(sequence + 1);
-            state
+            let taken = state
                 .latest
                 .take()
-                .map(|(frame, keep, meta)| (frame, keep, meta, sequence, dropped))
+                .map(|(frame, keep, meta)| (frame, keep, meta, sequence, dropped));
+            let tune = (
+                state.pending_scale_width.take(),
+                state.pending_quality.take(),
+                state.max_width,
+                state.max_height,
+            );
+            (taken, tune)
         };
+
+        if tune.0.is_some() || tune.1.is_some() {
+            output.apply_tune(tune.0, tune.1, tune.2, tune.3);
+        }
 
         #[cfg(target_os = "linux")]
         let failures = output.service(sockets, &|| lock(&shared.state).closing);

@@ -147,6 +147,22 @@ impl Downscale {
         }
     }
 
+    /// Updates the maximum preview width (`0`: no scaling). Only grows the scratch planes when
+    /// the new width needs more bytes than already allocated (control-path only, never in steady
+    /// state).
+    pub(crate) fn set_max(&mut self, max: usize, max_width: usize, max_height: usize) {
+        self.max = max;
+        if max == 0 || max_width <= max {
+            return;
+        }
+        let need = max * (max_height / 2);
+        if self.luma.len() < need {
+            self.luma.resize(need, 0);
+            self.chroma_u.resize(need / 2, 0);
+            self.chroma_v.resize(need / 4, 0);
+        }
+    }
+
     /// `input` scaled to the preview's width, in these planes, or `None` when it already fits.
     /// Allocates nothing.
     pub(crate) fn apply<'a>(&'a mut self, input: &PlanarInput<'_>) -> Option<PlanarInput<'a>> {

@@ -124,9 +124,16 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
          isp = \"auto\"\n\
          isp_format = \"NV12\"\n\
          isp_second = \"NV12:160x20\"\n\
-         aaa = true\n",
+         aaa = true\n\
+         [camera.\"{CAMERA}\".preview]\n\
+         fps_milli = 60000\n\
+         max_width = 160\n\
+         quality = 60\n\
+         topic = \"styx.test.preview\"\n\
+         orion = \"unix:{}\"\n",
         socket_dir.display(),
-        sim.socket().display()
+        sim.socket().display(),
+        orion_socket.display(),
     );
     let service = Service::start(
         Config::parse(&cfg_text).expect("parse service config"),
@@ -345,6 +352,64 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
         .set_named(CAMERA, "exposure", "999999999", 0)
         .expect_err("out-of-range exposure must be rejected");
     match range_err {
+        BridgeCallError::Action {
+            outcome,
+            code: err_code,
+            ..
+        } => {
+            assert_eq!(outcome, Outcome::Rejected);
+            assert_eq!(err_code, code::RANGE);
+        }
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+
+    // 8b. Verify `styx.set_preview` query + runtime tuning (fps_milli, max_width, quality) +
+    //     out-of-range refusal.
+    let preview_initial = client
+        .set_preview(&styx_orion::control::SetPreviewAsk {
+            camera: CAMERA.to_owned(),
+            ..Default::default()
+        })
+        .expect("query initial preview settings");
+    assert_eq!(preview_initial.topic, "styx.test.preview");
+    assert_eq!(preview_initial.fps_milli, 60_000);
+    assert_eq!(preview_initial.max_width, 160);
+    assert_eq!(preview_initial.quality, 60);
+
+    let preview_tuned = client
+        .set_preview(&styx_orion::control::SetPreviewAsk {
+            camera: CAMERA.to_owned(),
+            fps_milli: Some(120_000),
+            max_width: Some(320),
+            quality: Some(75),
+        })
+        .expect("tune preview live");
+    assert_eq!(preview_tuned.topic, "styx.test.preview");
+    assert_eq!(preview_tuned.fps_milli, 120_000);
+    assert_eq!(preview_tuned.max_width, 320);
+    assert_eq!(preview_tuned.quality, 75);
+
+    // Partial update preserves untouched fields.
+    let preview_limited = client
+        .set_preview(&styx_orion::control::SetPreviewAsk {
+            camera: CAMERA.to_owned(),
+            fps_milli: Some(15_000),
+            max_width: None,
+            quality: None,
+        })
+        .expect("limit preview fps only");
+    assert_eq!(preview_limited.fps_milli, 15_000);
+    assert_eq!(preview_limited.max_width, 320);
+    assert_eq!(preview_limited.quality, 75);
+
+    let preview_range_err = client
+        .set_preview(&styx_orion::control::SetPreviewAsk {
+            camera: CAMERA.to_owned(),
+            fps_milli: Some(120_001),
+            ..Default::default()
+        })
+        .expect_err("fps above 120_000 must be rejected");
+    match preview_range_err {
         BridgeCallError::Action {
             outcome,
             code: err_code,

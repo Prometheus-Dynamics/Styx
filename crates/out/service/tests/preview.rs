@@ -131,12 +131,12 @@ fn the_processed_stream_reaches_a_viewer_scaled_and_only_while_one_is_subscribed
         .start()
         .expect("start simulated camera");
     let lemnos = sim.socket().to_path_buf();
-    // The paced camera's 320 x 40 frames, NV12 from the soft ISP, previewed 160 wide at 30 a
-    // second (the camera runs at 120).
+    // The paced camera's 320 x 40 frames, NV12 from the soft ISP, previewed 160 wide at 120 a
+    // second (matching the camera rate).
     let text = format!(
         "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\ncameras = [\"{CAMERA}\"]\nscan_ms = 100\n\
          [camera.\"{CAMERA}\"]\nwidth = 320\nheight = 40\nfps_milli = 120000\nisp = \"soft\"\n\
-         [camera.\"{CAMERA}\".preview]\nfps_milli = 30000\nmax_width = 160\ntopic = \"{TOPIC}\"\n\
+         [camera.\"{CAMERA}\".preview]\nfps_milli = 120000\nmax_width = 160\ntopic = \"{TOPIC}\"\n\
          orion = \"unix:{}\"\n",
         dir.path().join("styx").display(),
         lemnos.display(),
@@ -182,5 +182,39 @@ fn the_processed_stream_reaches_a_viewer_scaled_and_only_while_one_is_subscribed
     let line = camera(&control);
     assert_eq!(line.preview_too_big, Some(0));
     assert_eq!(line.preview_failed, Some(0), "{line:?}");
+
+    // Tune preview live (width 160 -> 320, fps 120000 -> 15000, quality 60 -> 75) without
+    // dropping the live subscriber.
+    let tuned = ask(
+        &control,
+        &format!("set_preview {CAMERA} fps_milli=15000 max_width=320 quality=75"),
+    );
+    assert_eq!(
+        tuned.last().map(String::as_str),
+        Some("ok"),
+        "set_preview failed: {tuned:?}"
+    );
+    let parsed = styx_service::control::parse_preview_answer(&tuned[0]).expect("preview answer");
+    assert_eq!(parsed.topic, TOPIC);
+    assert_eq!(parsed.fps_milli, 15_000);
+    assert_eq!(parsed.max_width, 320);
+    assert_eq!(parsed.quality, 75);
+
+    // Out-of-range fps is refused cleanly without disrupting active settings.
+    let bad = ask(&control, &format!("set_preview {CAMERA} fps_milli=120001"));
+    assert!(bad[0].starts_with("err "), "{bad:?}");
+
+    // Wait for a newly encoded frame at full 320x40 on the SAME subscriber.
+    wait_until("resized preview frame on same subscriber", || {
+        let _ = subscriber.wait(Duration::from_millis(20));
+        let Some(sample) = subscriber.latest(FieldId(0)) else {
+            return false;
+        };
+        let Some((hdr, _)) = PreviewHeader::read(sample.payload) else {
+            return false;
+        };
+        hdr.width == 320 && hdr.height == 40
+    });
+
     service.shutdown();
 }

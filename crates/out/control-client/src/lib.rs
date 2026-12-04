@@ -37,10 +37,10 @@ use styx_controls::{Control, ControlValue};
 use styx_select::{ControlsInfo, DeviceInfo, Refusal, StandardInfo};
 use styx_service::control::{
     CameraLine, ControlLine, ControlsAnswer, DeviceLine, Listing, MAX_ID, MAX_LINE, SWITCH_ANSWER,
-    Shown, parse_controls_answer, parse_isp_answer, parse_list, parse_mode_line, parse_range_line,
-    parse_switch_answer,
+    Shown, parse_controls_answer, parse_isp_answer, parse_list, parse_mode_line,
+    parse_preview_answer, parse_range_line, parse_switch_answer,
 };
-pub use styx_service::control::{IspAnswer, ModeEntry, RangeEntry, SwitchAnswer};
+pub use styx_service::control::{IspAnswer, ModeEntry, PreviewAnswer, RangeEntry, SwitchAnswer};
 
 /// A `modes` answer whole: the listed modes (or sizes) and a V4L2 node's size ranges.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -59,6 +59,18 @@ pub struct IspAsk<'a> {
     pub size: Option<Option<(u32, u32)>>,
     /// Output 1: `Some(None)` turns it off; `Some(Some((fourcc, w, h)))` sets it.
     pub second: Option<Option<(&'a str, u32, u32)>>,
+}
+
+/// Runtime preview settings asked of [`ControlClient::set_preview`]; `None` fields keep the
+/// current setting. Passing all `None` queries the active settings without changing them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreviewAsk {
+    /// Preview frame-rate cap in milli-fps (`1..=120000`).
+    pub fps_milli: Option<u32>,
+    /// Maximum preview width in pixels (`16..=1920`).
+    pub max_width: Option<u32>,
+    /// JPEG quality (`1..=100`).
+    pub quality: Option<u8>,
 }
 
 /// The most answer lines one request may have. A `controls` answer has one line per control and per
@@ -142,12 +154,14 @@ impl Error {
         let kind = if why.starts_with("no camera")
             || why.starts_with("the camera has no control")
             || why.starts_with("the camera has no device control")
+            || why.starts_with("the camera has no preview")
             || why.starts_with("no frame yet")
         {
             ErrorKind::NotFound
         } else if why.starts_with("OutOfRange")
             || why.starts_with("NotStep")
             || why.starts_with("NoEntry")
+            || (why.starts_with("preview.") && why.contains("must be "))
         {
             ErrorKind::Range
         } else if why.starts_with("the control is ") {
@@ -156,7 +170,7 @@ impl Error {
             ErrorKind::Invalid
         } else if why.contains("not streaming") || why.contains("absent") || why.contains("ended") {
             ErrorKind::Stopped
-        } else if why.contains("unsupported") {
+        } else if why.contains("unsupported") || why.starts_with("preview requires ") {
             ErrorKind::Unsupported
         } else {
             ErrorKind::Service
@@ -500,6 +514,28 @@ impl ControlClient {
             .iter()
             .find_map(|line| parse_isp_answer(line))
             .ok_or_else(|| Error::new(ErrorKind::Protocol, "the answer has no isp line"))
+    }
+
+    /// Tunes runtime preview pacing, width, and/or quality (`set_preview <id> [fps_milli=..]
+    /// [max_width=..] [quality=..]`) without restarting the service or dropping subscribers.
+    /// Passing all `None` reads the active settings.
+    pub fn set_preview(&mut self, id: &str, ask: &PreviewAsk) -> Result<PreviewAnswer, Error> {
+        word(id, "camera id")?;
+        let mut request = format!("set_preview {id}");
+        if let Some(fps) = ask.fps_milli {
+            request.push_str(&format!(" fps_milli={fps}"));
+        }
+        if let Some(w) = ask.max_width {
+            request.push_str(&format!(" max_width={w}"));
+        }
+        if let Some(q) = ask.quality {
+            request.push_str(&format!(" quality={q}"));
+        }
+        let lines = self.ask(&request)?;
+        lines
+            .iter()
+            .find_map(|line| parse_preview_answer(line))
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "the answer has no preview line"))
     }
 
     /// Starts the camera by hand.
