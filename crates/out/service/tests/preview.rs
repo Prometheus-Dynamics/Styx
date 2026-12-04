@@ -131,12 +131,12 @@ fn the_processed_stream_reaches_a_viewer_scaled_and_only_while_one_is_subscribed
         .start()
         .expect("start simulated camera");
     let lemnos = sim.socket().to_path_buf();
-    // The paced camera's 320 x 40 frames, NV12 from the soft ISP, previewed 160 wide at 50 a
+    // The paced camera's 320 x 40 frames, NV12 from the soft ISP, previewed 160 wide at 30 a
     // second (the camera runs at 120).
     let text = format!(
         "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\ncameras = [\"{CAMERA}\"]\nscan_ms = 100\n\
          [camera.\"{CAMERA}\"]\nwidth = 320\nheight = 40\nfps_milli = 120000\nisp = \"soft\"\n\
-         [camera.\"{CAMERA}\".preview]\nfps_milli = 5000\nmax_width = 160\ntopic = \"{TOPIC}\"\n\
+         [camera.\"{CAMERA}\".preview]\nfps_milli = 30000\nmax_width = 160\ntopic = \"{TOPIC}\"\n\
          orion = \"unix:{}\"\n",
         dir.path().join("styx").display(),
         lemnos.display(),

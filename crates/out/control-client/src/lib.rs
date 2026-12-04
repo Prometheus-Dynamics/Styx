@@ -690,12 +690,16 @@ pub fn value_of(answer: &ControlsAnswer, control: Control) -> Result<ControlValu
                 format!("the camera has no control {}", control.name()),
             )
         })?;
-    match line.value {
-        Shown::Value(value) => Ok(value),
+    match &line.value {
+        Shown::Value(value) => Ok(*value),
         Shown::NoFrame => Err(Error::new(ErrorKind::NotFound, "no frame yet, so no value")),
         Shown::Rect => Err(Error::new(
             ErrorKind::Unsupported,
             "a crop is not read through the control socket",
+        )),
+        Shown::Text(text) => Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("control {} has non-integer value {text}", control.name()),
         )),
     }
 }

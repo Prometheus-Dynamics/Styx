@@ -458,6 +458,8 @@ fn manual_values_win_from_their_frame_and_auto_gives_them_back() {
         "colour_temperature",
         "flicker",
         "brightness",
+        "contrast",
+        "saturation",
     ] {
         assert!(
             controls
@@ -466,6 +468,43 @@ fn manual_values_win_from_their_frame_and_auto_gives_them_back() {
             "{name} is listed: {controls:?}"
         );
     }
+    let parsed = styx_service::control::parse_controls_answer(&controls);
+    for name in [
+        "ae",
+        "ev",
+        "ae_exposure_max_us",
+        "ae_gain_max",
+        "awb",
+        "red_gain",
+        "blue_gain",
+        "colour_temperature",
+        "flicker",
+        "brightness",
+        "contrast",
+        "saturation",
+    ] {
+        assert!(
+            parsed.standard.iter().any(|c| c.name == name),
+            "parse_controls_answer preserved {name}: {:?}",
+            parsed.standard
+        );
+    }
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} contrast 1.5 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} contrast auto 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} saturation 1.25 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} saturation auto 0")),
+        vec!["ok"]
+    );
     assert_eq!(
         ask(&rig.control, &format!("set {CAMERA} brightness 0.5 0")),
         vec!["ok"]

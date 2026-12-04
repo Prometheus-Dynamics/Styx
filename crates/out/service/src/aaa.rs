@@ -53,7 +53,7 @@ const LEAD: u64 = ISSUE_LATENCY as u64 + 2;
 pub(crate) const SETTLE: f64 = 1.0 / 512.0;
 
 /// The names of the controls the 3A loop exposes, as `set` and `controls` take them.
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 12] = [
     "ae",
     "ev",
     "ae_exposure_max_us",
@@ -64,6 +64,8 @@ pub const NAMES: [&str; 10] = [
     "colour_temperature",
     "flicker",
     "brightness",
+    "contrast",
+    "saturation",
 ];
 
 /// What the status says the loop is doing (`isp_3a`, `ae_state`, `awb_gains`, ...).
@@ -234,6 +236,26 @@ impl Link {
                         .ok_or_else(|| bad(name, "a value from -1 to 1, or auto"))?,
                 };
             }
+            "contrast" => {
+                c.contrast = match value {
+                    "auto" => 1.0,
+                    v => v
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.0..=4.0).contains(v))
+                        .ok_or_else(|| bad(name, "a value from 0 to 4, or auto"))?,
+                };
+            }
+            "saturation" => {
+                c.saturation = match value {
+                    "auto" => 1.0,
+                    v => v
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.0..=4.0).contains(v))
+                        .ok_or_else(|| bad(name, "a value from 0 to 4, or auto"))?,
+                };
+            }
             _ => return Err(format!("no control named {name}")),
         }
         s.seq += 1;
@@ -284,6 +306,8 @@ impl Link {
             "colour_temperature" => opt(c.colour_temperature.map(|k| k.round() as u64)),
             "flicker" => flicker_name(c.flicker).to_string(),
             "brightness" => format!("{:.2}", c.brightness),
+            "contrast" => format!("{:.2}", c.contrast),
+            "saturation" => format!("{:.2}", c.saturation),
             _ => "-".to_string(),
         }
     }
@@ -851,6 +875,8 @@ mod tests {
             ("blue_gain", "1500"),
             ("flicker", "50"),
             ("brightness", "-0.5"),
+            ("contrast", "1.5"),
+            ("saturation", "1.25"),
         ] {
             link.set(name, value).expect(name);
             assert_eq!(
@@ -858,11 +884,17 @@ mod tests {
                 match name {
                     "ev" => "-1.50",
                     "brightness" => "-0.50",
+                    "contrast" => "1.50",
+                    "saturation" => "1.25",
                     _ => value,
                 },
                 "{name}"
             );
         }
+        link.set("contrast", "auto").expect("contrast auto");
+        assert_eq!(link.shown("contrast"), "1.00");
+        link.set("saturation", "auto").expect("saturation auto");
+        assert_eq!(link.shown("saturation"), "1.00");
         link.set("brightness", "0.5").expect("brightness +0.5");
         assert_eq!(link.shown("brightness"), "0.50");
         link.set("brightness", "0").expect("brightness 0");
@@ -890,6 +922,12 @@ mod tests {
             ("brightness", "1.5"),
             ("brightness", "nan"),
             ("brightness", "inf"),
+            ("contrast", "-0.1"),
+            ("contrast", "4.5"),
+            ("contrast", "nan"),
+            ("saturation", "-0.1"),
+            ("saturation", "4.5"),
+            ("saturation", "inf"),
             ("nope", "1"),
         ] {
             assert!(link.set(name, value).is_err(), "{name} {value}");

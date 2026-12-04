@@ -483,6 +483,7 @@ pub enum ControlValueSummary {
     Manual { value: u32 },
     Flag { value: bool },
     Rect,
+    Text { value: String },
 }
 
 impl From<&Shown> for ControlValueSummary {
@@ -494,6 +495,9 @@ impl From<&Shown> for ControlValueSummary {
             Shown::Value(ControlValue::Manual(value)) => Self::Manual { value: *value },
             Shown::Value(ControlValue::Flag(value)) => Self::Flag { value: *value },
             Shown::Value(ControlValue::Crop(_)) => Self::Rect,
+            Shown::Text(value) => Self::Text {
+                value: value.clone(),
+            },
         }
     }
 }
@@ -524,6 +528,8 @@ pub struct StandardControlSummary {
     pub value: ControlValueSummary,
     pub unit: Option<String>,
     pub range: Option<SpanSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range_text: Option<String>,
     pub step: Option<u32>,
     pub default: Option<ControlValueSummary>,
     pub effective: Option<(u32, u32)>,
@@ -538,6 +544,7 @@ impl From<&ControlLine> for StandardControlSummary {
             value: ControlValueSummary::from(&line.value),
             unit: line.unit.clone(),
             range: line.range.map(SpanSummary::from),
+            range_text: line.range_text.clone(),
             step: line.step,
             default: line.default.as_ref().map(ControlValueSummary::from),
             effective: line.effective,

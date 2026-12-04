@@ -247,17 +247,44 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     let res_modes: ModesReply = serde_json::from_slice(&res_fin.output).expect("decode modes");
     assert_eq!(res_modes, modes);
 
-    // 7. Verify `styx.controls` & `styx.set_control` (AE, exposure, gain, AWB, colour_temperature)
-    //    plus out-of-range refusal.
+    // 7. Verify `styx.controls` & `styx.set_control` (exposure, gain, all 12 3A/ISP controls
+    //    including float controls ev/brightness/contrast/saturation) plus out-of-range refusal.
     let controls_before = client.controls(CAMERA).expect("styx.controls");
-    assert!(
-        controls_before
-            .standard
-            .iter()
-            .any(|c| c.name == "exposure"),
-        "expected exposure control in {:?}",
-        controls_before.standard
-    );
+    for expected in [
+        "exposure",
+        "gain",
+        "ae",
+        "ev",
+        "ae_exposure_max_us",
+        "ae_gain_max",
+        "awb",
+        "red_gain",
+        "blue_gain",
+        "colour_temperature",
+        "flicker",
+        "brightness",
+        "contrast",
+        "saturation",
+    ] {
+        assert!(
+            controls_before.standard.iter().any(|c| c.name == expected),
+            "expected {expected} control in {:?}",
+            controls_before.standard
+        );
+    }
+    let brightness = controls_before
+        .standard
+        .iter()
+        .find(|c| c.name == "brightness")
+        .expect("brightness");
+    assert_eq!(brightness.range_text.as_deref(), Some("-1..1"));
+    let flicker = controls_before
+        .standard
+        .iter()
+        .find(|c| c.name == "flicker")
+        .expect("flicker");
+    assert_eq!(flicker.range_text.as_deref(), Some("off|50|60|auto"));
+
     let seq_before = controls_before.seq.unwrap_or(0);
 
     client
@@ -275,12 +302,43 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     client
         .set_named(CAMERA, "colour_temperature", "4500", 0)
         .expect("set colour temperature");
+    client
+        .set_named(CAMERA, "brightness", "0.25", 0)
+        .expect("set brightness");
+    client
+        .set_named(CAMERA, "contrast", "1.5", 0)
+        .expect("set contrast");
+    client
+        .set_named(CAMERA, "saturation", "1.25", 0)
+        .expect("set saturation");
 
     let controls_after: ControlsReply = wait_until(Duration::from_secs(5), || {
         let c = client.controls(CAMERA).ok()?;
         (c.seq.unwrap_or(0) > seq_before).then_some(c)
     });
     assert!(controls_after.seq.unwrap_or(0) > seq_before);
+    let got_contrast = controls_after
+        .standard
+        .iter()
+        .find(|c| c.name == "contrast")
+        .expect("contrast after set");
+    assert_eq!(
+        got_contrast.value,
+        styx_orion::control::ControlValueSummary::Text {
+            value: "1.50".to_owned()
+        }
+    );
+    let got_saturation = controls_after
+        .standard
+        .iter()
+        .find(|c| c.name == "saturation")
+        .expect("saturation after set");
+    assert_eq!(
+        got_saturation.value,
+        styx_orion::control::ControlValueSummary::Text {
+            value: "1.25".to_owned()
+        }
+    );
 
     // Out-of-range value must come back cleanly as Rejected with code::RANGE.
     let range_err = client

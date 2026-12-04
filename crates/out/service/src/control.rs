@@ -289,7 +289,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
             with_slot(shared, id, |slot| set_standard(slot, control, value, frame))
         }
         ("help", []) => vec![
-            "list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, awb, red_gain, blue_gain, colour_temperature, flicker, brightness"
+            "list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, awb, red_gain, blue_gain, colour_temperature, flicker, brightness, contrast, saturation"
                 .to_string(),
             "ok".to_string(),
         ],
@@ -374,6 +374,7 @@ fn aaa_lines(slot: &Slot) -> impl Iterator<Item = String> + '_ {
             "ae_gain_max" | "red_gain" | "blue_gain" => ("milli", "unknown", "auto", "true"),
             "colour_temperature" => ("K", "1000..20000", "auto", "true"),
             "brightness" => ("-", "-1..1", "0.00", "true"),
+            "contrast" | "saturation" => ("-", "0..4", "1.00", "true"),
             _ => ("-", "off|50|60|auto", "off", "true"),
         };
         format!(
@@ -622,8 +623,13 @@ fn controls(slot: &Slot) -> Vec<String> {
     out.push(format!("seq {seq}"));
     let looped = slot.settings.aaa == Some(true);
     for standard in &info.standard {
-        if looped && standard.control == Control::Brightness {
-            // Driven by the 3A loop's gamma curve (`aaa_lines`) while `aaa` runs.
+        if looped
+            && matches!(
+                standard.control,
+                Control::Brightness | Control::Contrast | Control::Saturation
+            )
+        {
+            // Driven by the 3A loop's gamma curve / CCM (`aaa_lines`) while `aaa` runs.
             continue;
         }
         let mut standard = *standard;
@@ -1713,6 +1719,9 @@ pub struct ControlLine {
     /// The control's documented unit (`-` for none).
     pub unit: Option<String>,
     pub range: Option<Span>,
+    /// Raw `range=` token when not `unknown` (preserves signed float ranges such as `-8..8` or
+    /// `-1..1` and enum ranges such as `off|50|60|auto` that do not fit [`Span`]).
+    pub range_text: Option<String>,
     pub step: Option<u32>,
     pub default: Option<Shown>,
     pub effective: Option<(u32, u32)>,
@@ -1728,6 +1737,8 @@ pub enum Shown {
     /// `rect`: a crop, which the answer does not give a number for.
     Rect,
     Value(ControlValue),
+    /// A finite non-`u32` numeric value shown by a 3A/ISP control (for example `-0.50` or `1.25`).
+    Text(String),
 }
 
 /// One `device` line of a `controls` (or `getd`) answer with its `entry` lines: a control the camera
@@ -1813,6 +1824,7 @@ fn parse_control_line(line: &str) -> Option<ControlLine> {
         value: Shown::NoFrame,
         unit: None,
         range: None,
+        range_text: None,
         step: None,
         default: None,
         effective: None,
@@ -1827,7 +1839,10 @@ fn parse_control_line(line: &str) -> Option<ControlLine> {
         match key {
             "value" => value = parse_shown(text),
             "unit" => parsed.unit = (text != "-").then(|| text.to_string()),
-            "range" => parsed.range = parse_span(text),
+            "range" => {
+                parsed.range = parse_span(text);
+                parsed.range_text = (text != "unknown").then(|| text.to_string());
+            }
             "step" => parsed.step = known(text),
             "default" => parsed.default = (text != "unknown").then(|| parse_shown(text)).flatten(),
             "effective" => parsed.effective = parse_pair(text),
@@ -1924,7 +1939,13 @@ fn parse_shown(text: &str) -> Option<Shown> {
         "auto" => Shown::Value(ControlValue::Auto),
         "on" => Shown::Value(ControlValue::Flag(true)),
         "off" => Shown::Value(ControlValue::Flag(false)),
-        number => Shown::Value(ControlValue::Manual(number.parse().ok()?)),
+        number => match number.parse::<u32>() {
+            Ok(v) => Shown::Value(ControlValue::Manual(v)),
+            Err(_) if number.parse::<f64>().is_ok_and(f64::is_finite) => {
+                Shown::Text(number.to_string())
+            }
+            Err(_) => return None,
+        },
     })
 }
 

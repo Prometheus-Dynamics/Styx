@@ -26,6 +26,7 @@ control = [
   "orion/provider",
   "orion/actions",
   "orion/records",
+  "dep:lemnos-linux-sys",
   "dep:serde",
   "dep:serde_json",
   "dep:styx-control-client",
@@ -44,6 +45,7 @@ serde = { version = "1", default-features = false, features = ["derive", "std"],
 serde_json = { version = "1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+lemnos-linux-sys = { workspace = true, optional = true }
 styx-socket = { path = "../socket", optional = true }
 shm-ring-buffers = { workspace = true, optional = true }
 shm-ring-holds = { workspace = true, optional = true }
@@ -69,6 +71,11 @@ tokio = { version = "1.53.2", default-features = false, features = ["rt", "macro
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "styx-orion-bridge"
+path = "src/bin/styx-orion-bridge.rs"
+required-features = ["control"]
 
 [[test]]
 name = "all"
