@@ -33,9 +33,9 @@ written and tested on the host (simulated hardware, or the host's own devices) a
 
 | Part | State |
 |---|---|
-| Native camera (CSI sensor through Lemnos) | run on a board: Raspberry Pi CM5 carrier, OV9782 — 640x400 at 239.9 fps with 0 gaps (H1 pass 3), Mode 4 640x400 glass-clean (`Q8`), 24/24 frame-exact `F+0` manual exposure (`Q1`, [board-runs.md](board-runs.md)). OV9282 (mono) and OV4688 (4MP BGGR10) support & baseline tunings: **untested on silicon** |
-| Camera service, frame socket, `styx-measure` | run on a board (H1 pass 3, R-PASS, 2026-12-03 Raze #1) |
-| PiSP back end + 3A on the live stream (`isp = "pisp"`, `aaa = true`) | run on a board: 1280x800 10-bit at 119.967 fps, 9000 frames with 0 gaps, 10.35 ms median capture to reader (R-PASS); live 3A + raw stats `1.86%` ISP @ 120 fps RAW8 / `1.02%` @ 60 fps RAW10 (`Q2`, [board-runs.md](board-runs.md)) |
+| Native camera (CSI sensor through Lemnos) | run on a board: Raspberry Pi CM5 carrier, OV9782 — `H1` closed (`testing/board-runs/H1.md`), 1280×800 RAW10 at `119.967 fps` (`0` gaps/drops), Mode 4 640×400 glass-clean (`Q8`) and rate-ceiling/omitted-rate (`Q7`), 24/24 frame-exact `F+0` manual exposure (`Q1`), 110/110 live reattaches (`Q9`), 56/56 stops inside `bound_us` (`Q5`, [board-runs.md](board-runs.md)). OV9282 (mono) and OV4688 (4MP BGGR10) support & baseline tunings: **untested on silicon** |
+| Camera service, frame socket, `styx-measure` | run on a board (`H1`, `Q4`, `Q6`, R-PASS, 2026-12-03 Raze #1 & Raze #2) |
+| PiSP front end + back end + 3A (`isp = "pisp"`, `aaa = true`) | run on a board: 1280×800 RAW10 at `119.967 fps` with calibrated `ov9782.toml` (`Q11`), `NV12:raw` + `NV12:half`, `11.403 ms` median capture to reader (`H1`); live 3A + raw stats `1.86%` ISP @ 120 fps RAW8 / `1.02%` @ 60 fps RAW10 (`Q2`); live FE -> BE zero-copy dma-buf lend `300/300` frames, `0` copies, `2.462 ms` avg BE job (`Q10`, [board-runs.md](board-runs.md)) |
 | Soft ISP | run on a board, in the service (`isp = "soft"`) and in `styx-measure`'s reader (R-PASS) |
 | Recording (`styx-record`, `QueuedRecorder`) | run on a board: Raze #1 `/data` eMMC write-behind (`Fdatasync` default, `Dirty` 7-9 MiB, `record()` MAX 0.73 ms, 0 upstream drops; [tools.md](tools.md#recording-and-replay-styx-record)) |
 | GPU ISP | host (lavapipe, and a desktop GPU by hand) |

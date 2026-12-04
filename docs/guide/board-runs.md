@@ -3,6 +3,40 @@
 What has run on real hardware, with the figures recorded. Everything not listed here is tested on
 the host only (see the table in [README.md](README.md)).
 
+## Raze #2 CM5: H1 native 120 fps PiSP, Q5 stop bound, Q10 FE->BE zero-copy lend (2026-12-03)
+
+Full report: [`testing/board-runs/H1.md`](../../testing/board-runs/H1.md). Image
+`raze-bench-76ed357a` (kernel `7.3.5-v8`, Lemnos `46143a55` with `3ecdd067` 20.5 ms idle-stop fix,
+`ondemand` CPU governor), Styx `next` (`e9139f31`, calibrated `data/tuning/ov9782.toml`). Legacy
+`dev` / V4L2 column dropped by user ruling (2026-12-03).
+
+- **Native 120 fps PiSP + dual outputs + calibrated 3A (`H1`, `Q4`, `Q6`, `Q11`):**
+  1280×800 RAW10 (`pBAA`) at `119.967 fps` (`isp = "pisp"`, `NV12:raw` + `NV12:half`, `aaa = true`,
+  `ov9782.toml`, `aaa_stats_every = 4`): `0` gaps / drops / stalls across `3236` raw / `3234` ISP
+  frames (`isp_skipped = 2`, `isp_start_skipped = 2`, `isp_made = 3234/3236`). End-to-end latency
+  (`P50 / P99 / MAX`, sensor -> reader): `isp0` `11.403 / 12.976 / 15.809 ms`, `isp1`
+  `11.403 / 12.714 / 14.317 ms`, `raw` `7.799 / 8.782 / 10.444 ms`. Service CPU `1.337 ms/frame`
+  (`16.0%` of 1 core), RSS `4.31 MiB` (`8` threads); reader CPU `19.2 us/frame` (`0` copies, RSS
+  `0.91 MiB`). Symlinked `--socket` + `--control` lookup (`Q6`) populated `service_camera`
+  (`note: null`). Calibrated `ov9782.toml` (`Q11`) settled Raze #2's warm bench lamp on-curve
+  (`ae_state = settled`, `ct = 1844 K`, `wb_gains = 674/3445`, `awb_outside = -`).
+- **Mode 4 high-rate check (`Q7`):** `640x400` 10-bit `pBAA` accepted `fps_milli = 259787` (clamped
+  to sensor ceiling `223.809 fps`, measured `223.804 fps`) and omitted `fps_milli` (`223.809 fps`
+  exact, `requested = none`), each logging its mode and rate at start.
+- **Receiver stop bound (`Q5`, `bound_us = 250000 us`):** `56/56` `Session` start/stop cycles PASS
+  (`0` over bound, `0` pinned, `Total 0 objects, 0 bytes` in dma-buf `bufinfo`).
+  - `stop=acked` (`n=31`): `stop_us` AVG `4.871` / P50 `6.000` / P90 `7.000` / P99 `7.000` / MAX `7.000 us` (`Session::stop()` wall `2.507 / 2.498 / 2.849 / 2.903 / 2.903 ms`).
+  - `stop=idle` (`n=25`): `stop_us` AVG `22,859.360` / P50 `22,563.000` / P90 `26,875.000` / P99 `27,629.000` / MAX `27,629.000 us` (`Session::stop()` wall `25.316 / 25.295 / 29.695 / 29.786 / 29.786 ms`).
+  - `styx-service` stops: `stop=acked` `8–9 us`, `stop=idle` `20.856–23.573 ms`.
+- **Live PiSP FE -> BE zero-copy dma-buf lend (`Q10` / `L-34`):** `300/300` frames at 60 fps
+  (`1280x800 BYR2` -> `NV12 1280x800` + `NV12 640x400`) with `live_be.lent() = 300`,
+  `input_copies = 0`, `lend_fallbacks = 0`, `be_counters.lent_by_source = [300, 0, 0, 0]`,
+  `last_lent_inode = 899 == expected_fe_inode = 899`, `300/300` real FE hardware `RawStatistics`
+  parsed into `styx_aaa::Statistics`, BE lent job latency AVG `2.462` / P50 `2.782` / P90 `2.810` /
+  P99 `2.870` / MAX `2.888 ms`, FE frame period AVG `16.671` / P50 `16.671` / P90 `16.672` /
+  P99 `16.672` / MAX `16.674 ms`, plus refused-lend fallback (`lend_fallbacks = 1`,
+  `input_copies = 1`, `dropped = 0`) and `0` dma-bufs after stop.
+
 ## Raze #1 CM5: mode 4, 3A and recording write-behind (2026-12-03)
 
 The board image is `pv1513` (Lemnos `e37e50c2`, carrying `FRAME-POST` and the `WINDOW_400` mode-4
