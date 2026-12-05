@@ -501,15 +501,7 @@ fn manual_values_win_from_their_frame_and_auto_gives_them_back() {
         vec!["ok"]
     );
     assert_eq!(
-        ask(&rig.control, &format!("set {CAMERA} contrast auto 0")),
-        vec!["ok"]
-    );
-    assert_eq!(
         ask(&rig.control, &format!("set {CAMERA} saturation 1.25 0")),
-        vec!["ok"]
-    );
-    assert_eq!(
-        ask(&rig.control, &format!("set {CAMERA} saturation auto 0")),
         vec!["ok"]
     );
     assert_eq!(
@@ -524,14 +516,25 @@ fn manual_values_win_from_their_frame_and_auto_gives_them_back() {
         ask(&rig.control, &format!("set {CAMERA} brightness 0 0")),
         vec!["ok"]
     );
-    assert_eq!(
-        ask(&rig.control, &format!("set {CAMERA} brightness auto 0")),
-        vec!["ok"]
-    );
     assert!(
         ask(&rig.control, &format!("set {CAMERA} brightness 1.5 0"))[0].starts_with("err "),
         "out-of-range brightness is refused"
     );
+    // The picture controls have no auto: listed auto=false, and an auto set is answered at once
+    // with a refusal that says so.
+    let listed = ask(&rig.control, &format!("controls {CAMERA}"));
+    for name in ["brightness", "contrast", "saturation", "sharpness"] {
+        let line = listed
+            .iter()
+            .find(|l| l.starts_with(&format!("control {name} ")))
+            .unwrap_or_else(|| panic!("{name} listed: {listed:?}"));
+        assert_eq!(field(line, "auto"), Some("false"), "{line}");
+        let answer = ask(&rig.control, &format!("set {CAMERA} {name} auto 0"));
+        assert!(
+            answer.len() == 1 && answer[0].starts_with(&format!("err {name} has no auto: ")),
+            "{name} auto is refused: {answer:?}"
+        );
+    }
     let exposure = controls
         .iter()
         .find(|l| l.starts_with("control exposure "))

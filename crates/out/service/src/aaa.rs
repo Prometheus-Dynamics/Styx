@@ -196,6 +196,25 @@ fn bad(name: &str, what: &str) -> String {
     format!("{name} takes {what}")
 }
 
+/// A picture control's value (brightness, contrast, saturation, sharpness): a number in `range`.
+/// These have no auto (the controls list says `auto=false`), so `auto` is refused, not taken as
+/// the default.
+fn picture(
+    name: &str,
+    value: &str,
+    range: std::ops::RangeInclusive<f64>,
+    what: &str,
+) -> Result<f64, String> {
+    if value == "auto" {
+        return Err(format!("{name} has no auto: it takes {what}"));
+    }
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && range.contains(v))
+        .ok_or_else(|| bad(name, what))
+}
+
 fn milli(text: &str, name: &str) -> Result<u32, String> {
     text.parse::<u32>()
         .ok()
@@ -290,9 +309,7 @@ impl Link {
                 if s.modes.exposure_modes.is_empty() {
                     return Err("the camera tuning defines no exposure modes".to_string());
                 }
-                if value == "auto" && !s.modes.exposure_modes.iter().any(|m| m == "auto") {
-                    s.controls.exposure_mode = None;
-                } else if s.modes.exposure_modes.iter().any(|m| m == value) {
+                if s.modes.exposure_modes.iter().any(|m| m == value) {
                     s.controls.exposure_mode = Some(value.to_string());
                 } else {
                     return Err(bad(name, &s.modes.exposure_modes.join(", ")));
@@ -302,9 +319,7 @@ impl Link {
                 if s.modes.metering_modes.is_empty() {
                     return Err("the camera tuning defines no metering modes".to_string());
                 }
-                if value == "auto" && !s.modes.metering_modes.iter().any(|m| m == "auto") {
-                    s.controls.metering_mode = None;
-                } else if s.modes.metering_modes.iter().any(|m| m == value) {
+                if s.modes.metering_modes.iter().any(|m| m == value) {
                     s.controls.metering_mode = Some(value.to_string());
                 } else {
                     return Err(bad(name, &s.modes.metering_modes.join(", ")));
@@ -314,9 +329,7 @@ impl Link {
                 if s.modes.constraint_modes.is_empty() {
                     return Err("the camera tuning defines no constraint modes".to_string());
                 }
-                if value == "auto" && !s.modes.constraint_modes.iter().any(|m| m == "auto") {
-                    s.controls.constraint_mode = None;
-                } else if s.modes.constraint_modes.iter().any(|m| m == value) {
+                if s.modes.constraint_modes.iter().any(|m| m == value) {
                     s.controls.constraint_mode = Some(value.to_string());
                 } else {
                     return Err(bad(name, &s.modes.constraint_modes.join(", ")));
@@ -389,44 +402,16 @@ impl Link {
                 };
             }
             "brightness" => {
-                s.controls.brightness = match value {
-                    "auto" => 0.0,
-                    v => v
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite() && (-1.0..=1.0).contains(v))
-                        .ok_or_else(|| bad(name, "a value from -1 to 1, or auto"))?,
-                };
+                s.controls.brightness = picture(name, value, -1.0..=1.0, "a value from -1 to 1")?;
             }
             "contrast" => {
-                s.controls.contrast = match value {
-                    "auto" => 1.0,
-                    v => v
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite() && (0.0..=4.0).contains(v))
-                        .ok_or_else(|| bad(name, "a value from 0 to 4, or auto"))?,
-                };
+                s.controls.contrast = picture(name, value, 0.0..=4.0, "a value from 0 to 4")?;
             }
             "saturation" => {
-                s.controls.saturation = match value {
-                    "auto" => 1.0,
-                    v => v
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite() && (0.0..=4.0).contains(v))
-                        .ok_or_else(|| bad(name, "a value from 0 to 4, or auto"))?,
-                };
+                s.controls.saturation = picture(name, value, 0.0..=4.0, "a value from 0 to 4")?;
             }
             "sharpness" => {
-                s.sharpness = match value {
-                    "auto" => 1.0,
-                    v => v
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite() && (0.0..=4.0).contains(v))
-                        .ok_or_else(|| bad(name, "a value from 0 to 4, or auto"))?,
-                };
+                s.sharpness = picture(name, value, 0.0..=4.0, "a value from 0 to 4")?;
             }
             _ => return Err(format!("no control named {name}")),
         }
@@ -657,7 +642,7 @@ impl Link {
             step: "unknown".to_string(),
             default: "0.00".to_string(),
             effective: "unknown".to_string(),
-            auto: true,
+            auto: false,
             value: format!("{:.2}", c.brightness),
         });
         out.push(AaaControlSpec {
@@ -667,7 +652,7 @@ impl Link {
             step: "unknown".to_string(),
             default: "1.00".to_string(),
             effective: "unknown".to_string(),
-            auto: true,
+            auto: false,
             value: format!("{:.2}", c.contrast),
         });
         if !m.monochrome {
@@ -678,7 +663,7 @@ impl Link {
                 step: "unknown".to_string(),
                 default: "1.00".to_string(),
                 effective: "unknown".to_string(),
-                auto: true,
+                auto: false,
                 value: format!("{:.2}", c.saturation),
             });
         }
@@ -689,7 +674,7 @@ impl Link {
             step: "unknown".to_string(),
             default: "1.00".to_string(),
             effective: "unknown".to_string(),
-            auto: true,
+            auto: false,
             value: format!("{:.2}", s.sharpness),
         });
         out
@@ -1488,17 +1473,29 @@ mod tests {
                 "{name}"
             );
         }
-        link.set("contrast", "auto").expect("contrast auto");
-        assert_eq!(link.shown("contrast"), "1.00");
-        link.set("saturation", "auto").expect("saturation auto");
-        assert_eq!(link.shown("saturation"), "1.00");
+        // The picture controls have no auto: the list says so, and an auto set is refused
+        // without changing the value.
+        for name in ["brightness", "contrast", "saturation", "sharpness"] {
+            let spec = link
+                .control_specs()
+                .into_iter()
+                .find(|c| c.name == name)
+                .expect(name);
+            assert!(!spec.auto, "{name} lists auto=false");
+            let before = link.shown(name);
+            let refused = link.set(name, "auto").expect_err(name);
+            assert!(
+                refused.starts_with(&format!("{name} has no auto: it takes a value from ")),
+                "{refused}"
+            );
+            assert_eq!(link.shown(name), before, "{name} unchanged");
+        }
         link.set("brightness", "0.5").expect("brightness +0.5");
         assert_eq!(link.shown("brightness"), "0.50");
         link.set("brightness", "0").expect("brightness 0");
         assert_eq!(link.shown("brightness"), "0.00");
         link.set("brightness", "-0.25").expect("brightness -0.25");
-        link.set("brightness", "auto").expect("brightness auto");
-        assert_eq!(link.shown("brightness"), "0.00");
+        assert_eq!(link.shown("brightness"), "-0.25");
         assert_eq!(link.shown("awb"), "off", "manual gains turn AWB off");
         link.set("colour_temperature", "auto").expect("auto");
         link.set("red_gain", "auto").expect("auto");

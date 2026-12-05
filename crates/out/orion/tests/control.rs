@@ -363,6 +363,36 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
         other => panic!("unexpected error variant: {other:?}"),
     }
 
+    // 8a. The Cameras page's auto set on a control with no auto (Atlas on the board, round 8):
+    //     listed auto=false, refused at once with the reason, and the bridge answers the next
+    //     set as usual.
+    for name in ["brightness", "contrast", "saturation", "sharpness"] {
+        let listed = controls_after
+            .standard
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name} listed"));
+        assert_eq!(listed.auto, Some(false), "{name} has no auto");
+    }
+    for name in ["brightness", "saturation"] {
+        let ask: styx_orion::control::SetControlAsk = serde_json::from_str(&format!(
+            r#"{{"camera":"{CAMERA}","name":"{name}","value":{{"kind":"auto"}}}}"#
+        ))
+        .expect("the Cameras page shape");
+        match client.set_control(&ask) {
+            Err(BridgeCallError::Action {
+                outcome, detail, ..
+            }) => {
+                assert_eq!(outcome, Outcome::Rejected, "{name}: {detail}");
+                assert!(detail.contains(&format!("{name} has no auto")), "{detail}");
+            }
+            other => panic!("{name} auto must be refused, got {other:?}"),
+        }
+    }
+    client
+        .set_named(CAMERA, "awb", "on", 0)
+        .expect("the bridge answers after the refusals");
+
     // 8b. Verify `styx.set_preview` query + runtime tuning (fps_milli, max_width, quality) +
     //     out-of-range refusal.
     let preview_initial = client

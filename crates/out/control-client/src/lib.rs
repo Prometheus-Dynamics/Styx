@@ -24,8 +24,9 @@
 //!
 //! Refusals come back typed: [`ErrorKind::Range`] for a value outside the camera's range or steps,
 //! [`ErrorKind::Access`] for a read-only, grabbed or disabled control, [`ErrorKind::NotFound`] for
-//! a camera or control the service does not have, with the service's text (and the camera's
-//! numbers) in [`Error::message`].
+//! a camera or control the service does not have, [`ErrorKind::Invalid`] for a value the control
+//! does not take (`auto` on a control with no auto among them), with the service's text (and the
+//! camera's numbers) in [`Error::message`].
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -166,11 +167,19 @@ impl Error {
             ErrorKind::Range
         } else if why.starts_with("the control is ") {
             ErrorKind::Access
-        } else if why.starts_with("the value is the wrong kind") || why.starts_with("no control") {
+        } else if why.starts_with("the value is the wrong kind")
+            || why.starts_with("no control")
+            // The 3A loop's refusals: `<name> has no auto: it takes ...`, `<name> takes ...`.
+            || why.contains(" has no auto")
+            || why.contains(" takes ")
+        {
             ErrorKind::Invalid
         } else if why.contains("not streaming") || why.contains("absent") || why.contains("ended") {
             ErrorKind::Stopped
-        } else if why.contains("unsupported") || why.starts_with("preview requires ") {
+        } else if why.contains("unsupported")
+            || why.contains("not supported")
+            || why.starts_with("preview requires ")
+        {
             ErrorKind::Unsupported
         } else {
             ErrorKind::Service
@@ -884,6 +893,15 @@ mod tests {
             ("no frame yet", ErrorKind::NotFound),
             ("camera is absent, not streaming", ErrorKind::Stopped),
             ("unsupported by this backend: x", ErrorKind::Unsupported),
+            (
+                "brightness has no auto: it takes a value from -1 to 1",
+                ErrorKind::Invalid,
+            ),
+            ("ae takes on or off", ErrorKind::Invalid),
+            (
+                "saturation is not supported on a monochrome camera",
+                ErrorKind::Unsupported,
+            ),
             ("something new", ErrorKind::Service),
         ] {
             assert_eq!(Error::from_service(text).kind, kind, "{text}");
