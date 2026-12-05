@@ -59,22 +59,19 @@ fn one() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// This crate's own library, which cargo builds beside the test, or the one
-/// `STYX_DAEDALUS_FIXTURE` names: a fixture built at another Daedalus pin, to check that a plugin
-/// built at the pin before a move still loads in a host at the new one.
+/// This crate's own library, which cargo builds with the test (`support::cdylib` says where), or
+/// the one `STYX_DAEDALUS_FIXTURE` names: a fixture built at another Daedalus pin, to check that a
+/// plugin built at the pin before a move still loads in a host at the new one.
 fn library() -> PathBuf {
     if let Some(path) = std::env::var_os("STYX_DAEDALUS_FIXTURE") {
         return PathBuf::from(path);
     }
-    let exe = std::env::current_exe().expect("the test's own path");
-    let name = format!(
-        "{}styx_daedalus_fixture{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    let path = exe.parent().expect("a directory").join(name);
-    assert!(path.exists(), "{} was not built", path.display());
-    path
+    support::cdylib::find("styx_daedalus_fixture").unwrap_or_else(|| {
+        panic!(
+            "libstyx_daedalus_fixture.so was not built: none in the target folder of {:?}",
+            std::env::current_exe().ok()
+        )
+    })
 }
 
 fn plugin() -> Arc<Plugin> {

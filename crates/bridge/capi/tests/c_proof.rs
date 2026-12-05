@@ -78,9 +78,16 @@ fn cc() -> Option<&'static str> {
 /// overwrite the workspace's styx-capi and every later build would link it again. Cargo finds it
 /// current when nothing changed.
 fn staticlib() -> PathBuf {
+    // The test is in `<profile>/deps`, or in `<profile>/build/<package>/<hash>/out` where cargo
+    // keeps a folder per build unit: the profile directory holds the first `deps` or `build`.
     let exe = std::env::current_exe().expect("test binary");
     let profile = exe
-        .parent()
+        .ancestors()
+        .skip(1)
+        .find(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name == "deps" || name == "build")
+        })
         .and_then(Path::parent)
         .expect("the target profile directory")
         .to_path_buf();
@@ -474,8 +481,8 @@ unsafe fn name_of(call: impl Fn(*mut u8, usize, *mut usize) -> i32) -> Result<St
 }
 
 /// The camera's controls through the C surface, the same on both paths: the simulated sensor's own
-/// ranges, its test-pattern menu (numbered, unlabelled), a device set read back with the count
-/// moving, and refusals by status with the camera's numbers.
+/// ranges, its test-pattern menu (numbered; named by the service, unlabelled in process), a device
+/// set read back with the count moving, and refusals by status with the camera's numbers.
 fn controls_proof(mode: &str, camera: *mut styx_capi::Camera) {
     use styx_capi::*;
     // SAFETY: `camera` is open; every answer is freed once; buffers and out-pointers are locals.
@@ -485,7 +492,8 @@ fn controls_proof(mode: &str, camera: *mut styx_capi::Camera) {
         let mut seq = 0;
         ok(styx_controls_seq(controls, &mut seq), "seq");
 
-        // The standard controls are the camera's: exposure, gain and frame rate, nothing generic.
+        // The standard controls are the camera's: exposure, gain and frame rate, and the two
+        // flips the sensor has; nothing generic.
         let mut count = 0;
         ok(
             styx_controls_standard_count(controls, &mut count),
@@ -496,7 +504,11 @@ fn controls_proof(mode: &str, camera: *mut styx_capi::Camera) {
                 name_of(|b, c, l| styx_controls_standard_name(controls, i, b, c, l)).expect("name")
             })
             .collect();
-        assert_eq!(names, ["exposure", "gain", "frame_rate"], "{mode}");
+        assert_eq!(
+            names,
+            ["exposure", "gain", "frame_rate", "h_flip", "v_flip"],
+            "{mode}"
+        );
         let gain_at = names.iter().position(|n| n == "gain").unwrap();
         let mut gain = StyxControlInfo::default();
         ok(
@@ -549,11 +561,23 @@ fn controls_proof(mode: &str, camera: *mut styx_capi::Camera) {
             let mut value = -1;
             ok(styx_controls_entry(controls, at, k, &mut value), "entry");
             assert_eq!(value, k as i64);
-            assert_eq!(
-                name_of(|b, c, l| styx_controls_entry_label(controls, at, k, b, c, l)),
-                Err(E_NOT_FOUND),
-                "{mode}: the sensor names no test pattern"
-            );
+            let label = name_of(|b, c, l| styx_controls_entry_label(controls, at, k, b, c, l));
+            if mode == "service" {
+                // The service names the entries: a tuning's labels, and without a tuning (as
+                // here) "Off" and "Pattern N".
+                let named = if k == 0 {
+                    "Off".to_string()
+                } else {
+                    format!("Pattern {k}")
+                };
+                assert_eq!(label, Ok(named), "{mode}: the service names the patterns");
+            } else {
+                assert_eq!(
+                    label,
+                    Err(E_NOT_FOUND),
+                    "{mode}: the sensor names no test pattern"
+                );
+            }
         }
         let mut value = 0;
         assert_eq!(

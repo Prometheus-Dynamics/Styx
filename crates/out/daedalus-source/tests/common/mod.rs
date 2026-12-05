@@ -33,42 +33,19 @@ pub fn entry(id: u64, w: u32, h: u32) -> FrameEntry {
     )
 }
 
-/// Locates a compiled workspace `cdylib` (`lib<crate_stem>.so`) across standard Cargo target
-/// layouts and Cargo 1.100's split `build/<pkg>/<hash>/out` layout.
+/// Where cargo put a workspace plugin library: one finder for every test that loads one.
+#[path = "../../../daedalus/tests/support/cdylib.rs"]
+mod cdylib;
+
+/// A compiled workspace `cdylib` (`lib<crate_stem>.so`), or `None` when it was not built.
 pub fn find_cdylib(crate_stem: &str) -> Option<PathBuf> {
-    let filename = format!(
-        "{}{crate_stem}{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    let exe = std::env::current_exe().ok()?;
-    // 1. Directly beside the test binary (standard Cargo `target/<profile>/deps/`).
-    if let Some(parent) = exe.parent() {
-        let direct = parent.join(&filename);
-        if direct.exists() {
-            return Some(direct);
-        }
-        if let Some(grandparent) = parent.parent() {
-            let up = grandparent.join(&filename);
-            if up.exists() {
-                return Some(up);
-            }
-        }
-    }
-    // 2. Walk ancestors up to the profile directory (`target/debug` or `target/release`).
-    for ancestor in exe.ancestors() {
-        let candidate = ancestor.join(&filename);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    None
+    cdylib::find(crate_stem)
 }
 
 pub fn source_cdylib() -> PathBuf {
     find_cdylib("styx_daedalus_source").unwrap_or_else(|| {
         panic!(
-            "libstyx_daedalus_source.so was not built beside {:?}",
+            "libstyx_daedalus_source.so was not built: none in the target folder of {:?}",
             std::env::current_exe().ok()
         )
     })

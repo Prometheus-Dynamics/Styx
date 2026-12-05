@@ -2,6 +2,8 @@
 //! camera would hand them. A heap that can't be opened is `styx_frame::dma_case`'s to judge.
 #![allow(dead_code)]
 
+pub mod cdylib;
+
 use std::fs::OpenOptions;
 use std::os::fd::AsFd;
 
