@@ -69,7 +69,7 @@ the product needs, never by parity with `dev`.
 Checked against the code on 2026-12-04. Read the code before relying on any line here; fix this
 section when it goes stale.
 
-- Toolchain 1.100.1 (`rust-toolchain.toml`). Pins: Lemnos `5f54787b`, Daedalus `9d783c9b`, Orion
+- Toolchain 1.100.1 (`rust-toolchain.toml`). Pins: Lemnos `5f54787b`, Daedalus `169ee56d`, Orion
   `51b190b1`.
 - Frame metadata is wire v3 (`crates/core/controls/src/meta.rs`, `WIRE_VERSION = 3`; the C header
   `STYX_METADATA_BYTES` is 410). Each frame carries hop stamps (`FrameHops`, `Hop::Sensor`,
