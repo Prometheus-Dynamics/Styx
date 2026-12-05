@@ -8,7 +8,7 @@ outside blocks, listed in `docs/design.md`.
 
 Each row is on the coordinator's word, in this order. The full text of each is in its section below.
 
-1. Pins: done in round 2. Lemnos `553b481c`, Daedalus `826cbeca`, Orion `6dff3e2f` (which pins
+1. Pins: done in round 3. Lemnos `16b8e448`, Daedalus `826cbeca`, Orion `1e566d56` (which pins
    that Lemnos: `styx-orion` hands Orion the shared-ring types, so both take them from one
    Lemnos, and `scripts/one-shm.py` checks it).
 2. `PV-REPIN-CHAIN` (section F): after the pins.
