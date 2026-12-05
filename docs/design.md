@@ -6,7 +6,8 @@ ISP. It keeps **libcamera, V4L2 and FFmpeg for coverage**: if a camera works wit
 V4L2, it works in Styx, and native drivers are added over time. Every backend gives the same frame
 type, controls and metadata, so an app never knows which one is running.
 
-`dev` is the frozen reference. Proposal page with the full map:
+`next` is the live line; `dev` is the older library, kept as a reference. Proposal page with the
+full map:
 https://claude.ai/artifact/JEUHSEReogrkXEWXy2X6pC
 How it fits with Lemnos, Orion and Daedalus: https://claude.ai/artifact/X2xUNjzcFukqAUWbRVKXBN
 
@@ -27,7 +28,7 @@ a software and a GPU ISP, its own encoders). What is wrong is underneath and aro
 ## The shape
 
 ```
-             apps: HeliOS, Eidos graphs, tools, GStreamer, PipeWire, C programs
+       apps: HeliOS, Atlas's UI, Eidos graphs, tools, GStreamer, PipeWire, C programs
                                       |
         in process  |  the shared ring (other processes; Orion optional)
                                       |
@@ -98,11 +99,35 @@ camera service all use it.
 | In process | apps and tools | a call returning a `FrameLease` |
 | Shared ring | other processes, with or without Orion | the camera service hands each reader the buffers, the ring and a doorbell once over a Unix socket; one entry per frame; readers hold by marks; Styx drops, never waits. No Orion needed |
 | Orion (feature `orion`) | other boards, browsers, graphs elsewhere | the same ring, registered as an Orion buffer topic. Orion adds discovery and reach, never a second path |
-| Daedalus (feature `daedalus`) | graphs | Styx registers `FrameLease` as its own value (`#[derive(Type)]`, `styx:frame`) in a plain dma-buf memory location, per Daedalus `docs/foreign-values.md`. In process, frames are handed in directly; out of process, a Styx ring reader node takes them from the shared ring (Orion has no Daedalus bridge) |
+| Daedalus (feature `daedalus`) | graphs | a frame is a foreign value, `styx:frame` (`StyxFrame`), in a plain dma-buf memory location, per Daedalus `docs/foreign-values.md`. It is never copied to cross a graph or plugin boundary. In process, frames are handed in directly; in `daedalusd`, the source plugin (`libstyx_daedalus_source.so`, node `styx.source`) reads a camera's frame socket |
 
-The camera service is its own process, one per board, holding every camera. Preview, counters and
-recording are consumers of frames, published as topics, not parts of the library. The GPU ISP takes
-an optional GPU-lease hook the product fills (Lemnos `gpu-lease/1`).
+The camera service is its own process, one per board, holding every camera. Counters and recording
+are consumers of frames. The GPU ISP takes an optional GPU-lease hook the product fills (Lemnos
+`gpu-lease/1`).
+
+## Preview and controls for a user interface
+
+A user interface (Atlas's, on a desktop or served by a board) needs a picture and the camera's
+controls, and it talks over Orion. Styx gives it both, and serves no browser itself:
+
+- **Preview.** `[camera.<id>.preview]` in the service (feature `preview`) takes a share of one
+  processed output, scales it down and encodes small JPEGs at a capped rate (up to 120 fps),
+  published as an Orion topic. Nothing is encoded while the topic has no subscriber. The rate,
+  width and quality change live (`set_preview`). Turning the topic into MJPEG or a WebSocket for a
+  browser is the application's job.
+- **Controls.** `styx-orion`'s control bridge (feature `control`, binary `styx-orion-bridge`)
+  mirrors the service's control socket onto Orion as `styx.*` resources, topics and actions: the
+  camera list and status, controls, mode switches, ISP outputs, preview settings and recording.
+  The control socket stays the one source; the bridge is a client of it.
+
+## Small boards
+
+Microcontroller boards run Styx's `no_std` crates: formats, the frame type, and kernels in
+`styx-simd` for their cameras and screens (packed YUV and RGB565 conversion, downscaling,
+statistics, drawing). They have no shared memory with a PC, so `styx-wire` carries a frame in
+chunks over a byte link (serial, or an Orion bytes topic) and puts it together in a `FramePool` on
+the other side as an ordinary `FrameLease`. That copy is by design, and counted. The firmware
+itself lives in HeliOS `boards/`.
 
 ## Tuning
 
@@ -125,12 +150,13 @@ wins over a bundled one of the same name. Styx's code names no module.
 ## Rules
 
 See `AGENTS.md`. In short: no library needs another to work (Orion, Daedalus, libcamera and
-FFmpeg are features); one frame type; steady state allocates and copies nothing; no product or
-board names in code; failure rule; native first, coverage second.
+FFmpeg are features); one frame type; steady state allocates and copies nothing; nothing solved
+for one named product when the general thing can be built, with tuning and chip facts as data;
+failure rule; native first, coverage second.
 
 ## Outside blocks
 
-Asked of those repos on 2026-11-11. A PR that needs one waits for it; don't work around it.
+Asked of those repos on 2026-11-11. Kept as the record of what Styx stands on.
 
 | Id | Item | Stops |
 |---|---|---|

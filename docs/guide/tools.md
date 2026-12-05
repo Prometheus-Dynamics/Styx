@@ -251,6 +251,27 @@ of the preview ring gets the JPEG bytes in place. `PreviewHeader`, JPEG encoding
 preview topics (`feature = "orion"`) also build on Windows and macOS; Unix ring sockets are
 Linux-only.
 
+### A camera's preview in the service
+
+`[camera.<id>.preview]` (styx-service feature `preview`; the camera needs `isp`) has the service
+run a `Preview` on one processed output and publish it as an Orion topic, one sample per JPEG (a
+header with the frame's size, time, sequence, dropped count, delivered rate, exposure and gain,
+then the JPEG). Nothing is encoded while the topic has no subscriber. Every key is optional:
+
+| Key | Meaning | Range, default |
+|---|---|---|
+| `fps_milli` | previews per second at most, in thousandths | 1 to 120000, default 2000 |
+| `max_width` | the JPEG's width at most; a wider frame is averaged down by a whole factor | 16 to 1920, default 640 |
+| `quality` | JPEG quality; a JPEG over `max_bytes` lowers it by 10 for the next, down to 20 | 1 to 100, default 60 |
+| `max_bytes` | the largest JPEG | 1024 to 98304, default 65536 |
+| `output` | the processed output shown; its format must be NV12, I420 or GREY | 0 or 1, default 0 |
+| `topic` | the topic's name | default `styx.<camera id>.preview` |
+| `orion` | the comm core's address | default Orion's own socket |
+
+The rate, width and quality change while the camera runs, with no restart: `set_preview <id>
+<key>=<value> ...` on the control socket, `ControlClient`'s call of the same name, or the
+`styx.set_preview` action over Orion.
+
 ## Controls from another process: `styx-control-client`
 
 `ControlClient` speaks the camera service's control socket (the protocol is in

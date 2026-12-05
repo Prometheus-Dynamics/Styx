@@ -6,9 +6,9 @@
 //! `exposure_delay`, `gain_delay` and `frame_length_delay` say. Each frame is rendered as one
 //! brightness value, exposure code times gain code, so the image shows which values were in force.
 //!
-//! `styx-sim` is the simulated sensor for the backend proof in `sim_backend.rs`; this double keeps
-//! the arithmetic of each test independent of the daemon. Its gain law is `Linear`, set by the test
-//! (the contract has no gain law at the lock).
+//! Lemnos's `lemnos-camera-sim` is the simulated sensor for the backend proof in `sim_backend.rs`;
+//! this double keeps the arithmetic of each test independent of the daemon. Its gain law is
+//! `Linear`, set by the test (the contract has no gain law at the lock).
 #![allow(dead_code)] // each test binary uses part of this.
 
 use lemnos_contract_camera_sensor::{

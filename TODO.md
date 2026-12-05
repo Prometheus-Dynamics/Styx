@@ -1,7 +1,26 @@
-# Styx `next`: the PR list
+# Styx `next`: what is open, and the record
 
-Every PR has a brief in `docs/prs/`. `python3 scripts/pr-status.py` shows what is ready.
-Needs named `X<n>` are outside blocks, listed in `docs/design.md`.
+Work lands on `next` directly. Sections A to H are the record of how `next` was built: each row
+has a brief in `docs/prs/`, and `python3 scripts/pr-status.py` lists them. Needs named `X<n>` are
+outside blocks, listed in `docs/design.md`.
+
+## Open now (2026-12-04)
+
+Each row is on the coordinator's word, in this order. The full text of each is in its section below.
+
+1. Pins: Lemnos, Daedalus and Orion move together when the coordinator sends their revisions
+   (now `daa163ae`, `842656fe`, `d409789e`).
+2. `PV-REPIN-CHAIN` (section F): after the pins.
+3. H6: libcamera on a CM5. Waits on Gaia's `cm5-libcamera` image and a board slot. The kit is
+   staged outside the repository.
+4. Q3: the white-balance "outside" check under a warm lamp. Waits on a board slot.
+5. H2b: ZERO 3E hardware encode. The off-board half is done; waits on the board.
+6. H3: K230D camera. Not started; waits on a K230D slot.
+
+Round 1 of 2026-12-04, landed: the plugin tests find their library in cargo 1.100's build layout
+and the C proof follows the controls (ten tests red since `ed278c84`); the licence is
+GPL-2.0-or-later; the docs describe the current shape; the gate's names check covers the general
+layers only.
 
 ## A. Foundation
 
@@ -81,7 +100,7 @@ The camera service and every way a frame leaves it.
 - [x] [F5](docs/prs/F5.md) Multi-camera grouping (wave 2; needs A1)
 - [x] [F6](docs/prs/F6.md) C API (wave 6; needs F1, F2)
 - [x] [F7](docs/prs/F7.md) GStreamer and PipeWire (wave 3; needs F2)
-- [ ] PV-REPIN-CHAIN (coordinator 2026-11-30; later row): photon-styx on Styx next with typed `StreamEnd::Reconfigured` and the control client's `mode_listing`, `switch_mode` and `set_isp_outputs`. The chain is Styx next, then an Eidos commit whose lock pins that Styx, then photon-styx pinned to both (it hands Styx frames to Eidos, so one Styx rev). Until then, photonvision branch `styx/photon-styx-reconfigured` (d72d1079, off the pv2027 pin 7543730c) talks to the newer service with the pinned crates (Styx 48186131, Eidos 1e1d0a3c): `Unknown(4)` for Reconfigured, and `modes`, `mode` and `isp` as control-socket lines. It also runs unchanged against the old service. Image and live-service checks are the coordinator's.
+- [ ] PV-REPIN-CHAIN (coordinator 2026-11-30; later row). **State 2026-12-04:** Eidos's step was done against Styx `765fe56a`; Styx has moved since, so the chain starts again from the Styx commit that carries the round-2 pins: that Styx, then an Eidos commit whose lock pins it, then photon-styx pinned to both. On the coordinator's word. The row as written 2026-11-30: photon-styx on Styx next with typed `StreamEnd::Reconfigured` and the control client's `mode_listing`, `switch_mode` and `set_isp_outputs`. The chain is Styx next, then an Eidos commit whose lock pins that Styx, then photon-styx pinned to both (it hands Styx frames to Eidos, so one Styx rev). Until then, photonvision branch `styx/photon-styx-reconfigured` (d72d1079, off the pv2027 pin 7543730c) talks to the newer service with the pinned crates (Styx 48186131, Eidos 1e1d0a3c): `Unknown(4)` for Reconfigured, and `modes`, `mode` and `isp` as control-socket lines. It also runs unchanged against the old service. Image and live-service checks are the coordinator's.
 
 ## G. Tools
 

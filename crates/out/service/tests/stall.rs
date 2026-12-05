@@ -1,4 +1,4 @@
-//! The service's stall and silence reports on a simulated camera (`SimRig`, styx-sim): a reader
+//! The service's stall and silence reports on a simulated camera (`lemnos-camera-sim`): a reader
 //! attached to a camera's socket stays attached through a failure, is told of the stall and of its
 //! return in order, and the status line says retrying and then running again.
 //!

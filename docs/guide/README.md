@@ -15,8 +15,9 @@ reads any other the same way.
 - [isp.md](isp.md): turning raw frames into pictures (soft ISP, GPU ISP, PiSP, Rockchip, K230,
   ISP600), the neutral settings every ISP reads, outputs, stills, and 3A.
 - [ways-out.md](ways-out.md): the camera service and its frame sockets, then every reader of
-  them (in-process Rust, other processes, C, GStreamer, PipeWire, Orion, Daedalus) and
-  multi-camera grouping.
+  them (in-process Rust, other processes, C, GStreamer, PipeWire, Orion and its `styx.*` control
+  bridge, Daedalus and the source plugin for `daedalusd`), frames from small boards
+  (`styx-wire`), and multi-camera grouping.
 - [codecs.md](codecs.md): encoders, decoders and converters (Styx's own JPEG and H.264, MJPEG
   decode, scaling, hardware decode and encode blocks, FFmpeg for coverage).
 - [tools.md](tools.md): `styx-measure`, recording and replay, previews, calibration
@@ -45,6 +46,8 @@ written and tested on the host (simulated hardware, or the host's own devices) a
 | Hardware decode blocks, hardware scaler | untested on board |
 | Hardware H.264 encode (rkvenc) | VEPU540 encodings wired from Lemnos (`H2b`), zero-copy/zero-alloc proven on played kernel; untested on board (ZERO 3E run owed) |
 | GStreamer, PipeWire, C API, Orion, Daedalus | host (`styx-daedalus` supports paired `isp0`+`isp1`; `styx-orion` advert/discovery and `styx-preview` also build on Windows and macOS) |
+| Preview topic in the service, `styx-orion-bridge`, `styx-daedalus-source` | host; no board run recorded here |
+| `styx-wire`, the MCU kernels in `styx-simd` | host; the firmware that runs them is in HeliOS `boards/` |
 
 ## Quick start: one camera to another process
 

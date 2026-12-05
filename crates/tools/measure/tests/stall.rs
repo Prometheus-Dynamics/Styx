@@ -1,4 +1,4 @@
-//! `styx-measure read` on a camera that stalls and comes back (styx-sim's `SimRig`, served by the
+//! `styx-measure read` on a camera that stalls and comes back (`lemnos-camera-sim`, served by the
 //! service in this process): the stall and the return are printed and counted, the time across the
 //! stall is reported as `stall, <ms>`, and no frame is counted lost from it. A Lost return is a
 //! discontinuity.

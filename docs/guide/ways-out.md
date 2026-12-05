@@ -14,7 +14,10 @@ camera -> styx-service -> frame socket (styx-socket ring) -> styx_socket::Reader
                                                           -> styxsrc (GStreamer)
                                                           -> PipeWire Video/Source node
                                                           -> styx-daedalus (graph values)
+                                                          -> styx.source (plugin in daedalusd)
                                     Orion topic names it  -> discover, then read the ring
+                       -> preview topic (small JPEGs over Orion, for a user interface)
+        control socket -> styx-control-client, and styx-orion-bridge (styx.* over Orion)
 ```
 
 ## The camera service: `styx-service`
@@ -225,6 +228,23 @@ A socket is on one board; a ring on another board needs a carrier Orion does not
 `Advert`, `advertise`, and `discover` also build on Windows and macOS; Unix ring sockets and
 `publish` are Linux-only.
 
+### Controls over Orion: `styx-orion-bridge` (feature `control`)
+
+A user interface talks over Orion, so the bridge mirrors the service's control socket there. It
+is a client of that socket (`--control-socket`, default `/run/styx/control.sock`), not a second
+source of truth:
+
+- **Resources and topics:** each camera is a `styx.camera` resource named `styx.<camera>`, with a
+  status topic; `styx.cameras` lists them.
+- **Actions:** `styx.list`, `styx.controls`, `styx.set_control`, `styx.modes`,
+  `styx.switch_mode`, `styx.set_isp_outputs`, `styx.set_preview`, `styx.start`, `styx.stop`, and
+  recording to a `.styxrec` file with `styx.record.start`, `styx.record.stop` and
+  `styx.record.status`.
+- **Failure rule:** when Orion is away or restarts, the bridge retries with a backoff of 250 ms
+  to 5 s and never gives up.
+
+`ControlBridgeClient` is the Rust caller's side of the same actions.
+
 ## Daedalus: `styx-daedalus` (feature `daedalus`)
 
 A frame is the `styx:frame` value of a Daedalus graph: the frame's buffer, held until the graph
@@ -247,6 +267,38 @@ drops the value, and its dma-buf, which Daedalus moves without reading.
 
 The planner imports the dma-buf into a GPU device in place where the device lists that move
 (for paired frames, GPU nodes import `isp0` only).
+
+### In `daedalusd`: the source plugin (`styx-daedalus-source`)
+
+`libstyx_daedalus_source.so` (crate `styx-daedalus-source`, feature `daedalus`) is the plugin a
+stock `daedalusd` loads to get a camera into a graph with no pixel copy and no allocation per
+frame:
+
+- `styx.source` connects to a camera's frame socket (`socket`, and `second_socket` for the paired
+  `isp1` stream) and gives `styx:frame` values. It reconnects with a capped backoff when the
+  service starts late, restarts, or ends the stream for a mode or output change.
+- `styx.second` takes the paired `isp1` frame out of a `styx.source` frame.
+
+The plugin declares `styx:frame` itself, so a host lists nothing for it, in any load order with
+other plugins.
+
+## Small boards: `styx-wire` and the MCU kernels
+
+A microcontroller board shares no memory with a PC, so its frames cross a byte link (a serial
+port, or an Orion bytes topic) in chunks. This is the one way out that copies pixels, by design,
+and it counts the copy:
+
+- **Board side (`no_std`, no allocation):** `FrameDescriptor`, `ChunkHeader` and `FrameChunks`
+  write a fixed 40-byte little-endian header and a chunk of the frame into a buffer the caller
+  gives; `StaticFrameAssembler` puts incoming packets together in a caller's framebuffer.
+- **PC side (feature `frame`):** `FrameReceiver` and `WireAssembler` put the chunks together in a
+  `FramePool` made once and give an ordinary `FrameLease`. Each copy is counted
+  (`COPY_WIRE_IN`). Feature `socket` (Linux) adds `SocketBridge` onto a `styx-socket` ring.
+- The carrier reads none of the bytes.
+
+`styx_simd::mcu` and `styx_simd::isp` hold the `no_std` kernels those boards run: packed YUV and
+RGB565 conversion, downscaling, statistics and drawing, with no allocation. The firmware that
+uses them lives in HeliOS `boards/`.
 
 ## Several cameras: `styx-group`
 
