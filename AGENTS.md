@@ -52,17 +52,17 @@ the product needs, never by parity with `dev`.
   ([`docs/gate.md`](docs/gate.md)); say so before starting a long run.
 - A red is read and given a named cause. Never rerun it unchanged in hope.
 - Tests wait on state, not on the clock.
-- Heavy jobs stay within the cores they are given: `taskset -c 6-31`, `-j 13`, nice 10. Don't
-  start a second build beside your own.
-- Start warm. Cargo keys every workspace crate's build on the worktree's absolute path, so a new
-  worktree path compiles the whole workspace. Keep worktrees at fixed paths and reuse one, with its
-  `CARGO_TARGET_DIR`: `scripts/area.sh wt NAME` makes or reuses `<area>/wt/NAME`, and
-  `eval "$(scripts/area.sh env NAME)"` sets its target and limits (the area is `$STYX_AREA`,
-  default `/mnt/nvme-wd/styx`).
+- One tree, one warm build folder. All edits, builds, commits and the push to `next` happen in
+  `/mnt/nvme-wd/agy/wt/styx`; make no other worktree or clone. Cargo keys every workspace crate's
+  build on the tree's absolute path, so another path compiles the whole workspace.
+- Every build and test goes through `/mnt/nvme-wd/coordinator/bin/run.sh styx <command>`, run
+  from inside the tree: the build folder `/mnt/nvme-wd/agy/target/styx`, 6 jobs, the lowest CPU
+  and disk priority, temp files off `/tmp`. Narrow runs (`-p <crate>`), one build at a time.
+- Nothing big on the hard disk (`/run/media/...`), in `/tmp` (it is RAM) or under `~/.cache`.
 - A fail-before proof that edits a file and restores it leaves a new file time, and cargo then
   rebuilds everything downstream of that file. Don't put the old time back (`touch -r`): cargo
-  judges a build current by file times, and would keep the build of the edited file. Run the
-  "before" side in a second kept worktree at the base commit instead, or take the rebuild.
+  judges a build current by file times, and would keep the build of the edited file. Take the
+  rebuild.
 
 ## Where the lines stand
 
@@ -150,9 +150,8 @@ section when it goes stale.
 - Never push tags. Never force-push `next` or `dev`. Don't change `dev`. Releases, tags and
   version bumps are the user's.
 - Don't estimate how long anything will take. Describe size by scope and risk.
-- Builds and scratch go in the area (`scripts/area.sh setup`), never the Github HDD. Each worktree
-  has its own `CARGO_TARGET_DIR`. Nothing you rely on lives only in the area: tooling, board steps
-  and evidence are committed.
+- Nothing you rely on lives only in a build folder: tooling, board steps and evidence are
+  committed.
 - Licence: GPL-2.0-or-later (`LICENSE`). Third-party and vendored code keeps its own licence and
   notice.
 
