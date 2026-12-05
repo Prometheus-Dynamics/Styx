@@ -59,7 +59,7 @@ gst::plugin_define!(
     "Styx frames from the shared ring",
     plugin_init,
     env!("CARGO_PKG_VERSION"),
-    "MIT",
+    "GPL",
     "styx-gst",
     "styx",
     "https://github.com/Prometheus-Dynamics/Styx"
