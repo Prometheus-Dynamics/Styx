@@ -13,6 +13,16 @@
 #   - [denoise.geq]: measured green equalisation (offset 143.0, slope 0.03137).
 
 description = "OV9782 NoIR low-noise tuning (measured black level, noise profile, lux & indoor AWB blended with stock daylight curve; identity CCM to avoid IR noise amplification)"
+test_patterns = [
+    "Off",
+    "Color Bars",
+    "Color Bars (Fade Down)",
+    "Color Bars (Fade Left)",
+    "Color Bars (Fade Up)",
+    "Random Data",
+    "Squares",
+    "Black",
+]
 
 [black_level]
 r = 0.06294720395406087

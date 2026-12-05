@@ -1511,7 +1511,8 @@ fn a_native_cameras_controls_are_its_modes_ranges_with_its_test_patterns_and_a_c
     assert_eq!(min, fps_milli_of(9_100_000, 0, 52_000).expect("rate"));
     assert!(max >= 60_000, "the mode runs at 60 fps: {rate:?}");
 
-    // The test patterns: a numbered menu (the contract names none), entry 0 no pattern.
+    // The test patterns: human-readable menu labels (fallback "Off" / "Pattern N" when no tuning
+    // provides sensor-specific names).
     assert_eq!(answer.device.len(), 1, "{:?}", answer.device);
     let pattern = &answer.device[0];
     assert_eq!(pattern.id, styx_select::NATIVE_TEST_PATTERN);
@@ -1525,7 +1526,14 @@ fn a_native_cameras_controls_are_its_modes_ranges_with_its_test_patterns_and_a_c
             .map(|e| (e.value, e.label.clone()))
             .collect::<Vec<_>>(),
         (0..=i64::from(lemnos_camera_sim::synth::TEST_PATTERNS))
-            .map(|v| (v, None))
+            .map(|v| {
+                let label = if v == 0 {
+                    "Off".to_string()
+                } else {
+                    format!("Pattern {v}")
+                };
+                (v, Some(label))
+            })
             .collect::<Vec<_>>()
     );
     assert_eq!(answer.seq, Some(controls_seq_of(&control, cam)));

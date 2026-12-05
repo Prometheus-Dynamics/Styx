@@ -538,6 +538,20 @@ impl<'a, C: Clock> Session<'a, C> {
         self
     }
 
+    /// Sets the test pattern written at each start (`0`: none).
+    #[must_use]
+    pub fn with_test_pattern(mut self, code: u16) -> Self {
+        self.test_pattern = code;
+        self
+    }
+
+    /// Sets the horizontal and vertical flip flags written at each start when supported.
+    #[must_use]
+    pub fn with_flips(mut self, horizontal: bool, vertical: bool) -> Self {
+        self.flips = (horizontal, vertical);
+        self
+    }
+
     /// Posts controls to the running camera, each for the frame it applies from. Returns where each
     /// is predicted to land. The frame a value is written on is the last frame the session
     /// delivered (see `styx_native_controls`): a value written after frame `n` is delivered with

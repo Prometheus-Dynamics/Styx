@@ -322,3 +322,222 @@ fn a_switch_on_a_stopped_camera_is_kept_for_its_next_start() {
     assert_eq!(field(&status, "mode_asked"), Some("640x40"), "{status}");
     fixture.service.shutdown();
 }
+
+#[test]
+fn mode_switch_preserves_flips_test_pattern_manual_controls_and_tuning_labels() {
+    let dir = tempfile::Builder::new()
+        .prefix("styx-mode-preserve-")
+        .tempdir()
+        .expect("a scratch folder");
+    let sim = daemon();
+    let lemnos_socket = sim.socket().to_path_buf();
+    let tuning_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data/tuning");
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\ntuning_dirs = [\"{}\"]\n\
+         [camera.\"{CAM}\"]\nwidth = 640\nheight = 40\nfps_milli = 60000\ntuning = \"ov9782.toml\"\n",
+        dir.path().display(),
+        lemnos_socket.display(),
+        tuning_dir.display(),
+    );
+    let deps = Deps {
+        clock: Arc::new(SystemClock::default()),
+        listers: Listers {
+            native: Arc::new(styx_service::Daemon::new(lemnos_socket)),
+            libcamera: Arc::new(NoLister),
+            v4l2: Arc::new(NoLister),
+        },
+        outlets: Arc::new(Discard),
+    };
+    let service = Service::start(Config::parse(&text).expect("config"), deps).expect("service");
+    let fixture = Fixture { service, dir, sim };
+    wait_until("camera streams in mode 1", || {
+        fixture
+            .status()
+            .is_some_and(|l| field(&l, "state") == Some("streaming"))
+            && fixture.frames() > 0
+    });
+
+    // Tuning-backed human-readable labels for `test_pattern` appear in `controls` and `getd`.
+    let before_ctrl =
+        styx_service::control::parse_controls_answer(&fixture.ask(&format!("controls {CAM}")));
+    let pat = before_ctrl
+        .device
+        .iter()
+        .find(|d| d.id == styx_select::NATIVE_TEST_PATTERN)
+        .expect("test_pattern device control");
+    assert_eq!(pat.menu[0].label.as_deref(), Some("Off"));
+    assert_eq!(pat.menu[1].label.as_deref(), Some("Color Bars"));
+    assert_eq!(pat.menu[2].label.as_deref(), Some("Color Bars (Fade Down)"));
+    let getd = styx_service::control::parse_controls_answer(&fixture.ask(&format!("getd {CAM} 1")));
+    assert_eq!(getd.device[0].menu[1].label.as_deref(), Some("Color Bars"));
+
+    // Set flips, test pattern and manual exposure/gain before switching to the faster mode.
+    assert_eq!(fixture.ask(&format!("set {CAM} h_flip on 0")), vec!["ok"]);
+    assert_eq!(fixture.ask(&format!("set {CAM} v_flip on 0")), vec!["ok"]);
+    assert_eq!(fixture.ask(&format!("setd {CAM} 1 2")), vec!["ok"]);
+    assert_eq!(
+        fixture.ask(&format!("set {CAM} exposure 3000 0")),
+        vec!["ok"]
+    );
+    assert_eq!(fixture.ask(&format!("set {CAM} gain 2000 0")), vec!["ok"]);
+
+    // Switch from 640x40@60 (mode 1) to 320x40@120 (mode 0, no fps specified -> fastest).
+    let answer = fixture.ask(&format!("mode {CAM} 320x40"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+
+    wait_until(
+        "flips, test_pattern and manual controls preserved after switch",
+        || {
+            let ctrl = styx_service::control::parse_controls_answer(
+                &fixture.ask(&format!("controls {CAM}")),
+            );
+            let h_flip = ctrl.standard.iter().find(|c| c.name == "h_flip");
+            let v_flip = ctrl.standard.iter().find(|c| c.name == "v_flip");
+            let exp = ctrl.standard.iter().find(|c| c.name == "exposure");
+            let gain = ctrl.standard.iter().find(|c| c.name == "gain");
+            let pat = ctrl
+                .device
+                .iter()
+                .find(|d| d.id == styx_select::NATIVE_TEST_PATTERN);
+            let exp_ok = matches!(
+                exp.map(|c| &c.value),
+                Some(styx_service::control::Shown::Value(styx_controls::ControlValue::Manual(us)))
+                    if us.abs_diff(3000) <= 200
+            );
+            let gain_ok = matches!(
+                gain.map(|c| &c.value),
+                Some(styx_service::control::Shown::Value(styx_controls::ControlValue::Manual(g)))
+                    if g.abs_diff(2000) <= 100
+            );
+            matches!(
+                h_flip.map(|c| &c.value),
+                Some(styx_service::control::Shown::Value(
+                    styx_controls::ControlValue::Flag(true)
+                ))
+            ) && matches!(
+                v_flip.map(|c| &c.value),
+                Some(styx_service::control::Shown::Value(
+                    styx_controls::ControlValue::Flag(true)
+                ))
+            ) && exp_ok
+                && gain_ok
+                && pat.and_then(|p| p.value) == Some(2)
+                && pat
+                    .and_then(|p| p.menu.get(2))
+                    .and_then(|e| e.label.as_deref())
+                    == Some("Color Bars (Fade Down)")
+        },
+    );
+    fixture.service.shutdown();
+}
+
+#[test]
+fn mode_switch_with_aaa_preserves_controls_and_seeds_warm_start() {
+    let dir = tempfile::Builder::new()
+        .prefix("styx-mode-aaa-")
+        .tempdir()
+        .expect("a scratch folder");
+    let sensor = SynthSensor::default()
+        .modes(vec![
+            SynthMode::new(320, 40, 120_000),
+            SynthMode::new(640, 40, 60_000),
+        ])
+        .expect("valid synthetic modes");
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .receiver_buffers(12)
+        .synth(sensor)
+        .start()
+        .expect("start simulated camera");
+    let lemnos_socket = sim.socket().to_path_buf();
+    let tuning_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../data/tuning");
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\ntuning_dirs = [\"{}\"]\n\
+         [camera.\"{CAM}\"]\nwidth = 640\nheight = 40\nfps_milli = 60000\n\
+         isp = \"soft\"\naaa = true\ntuning = \"ov9782.toml\"\n",
+        dir.path().display(),
+        lemnos_socket.display(),
+        tuning_dir.display(),
+    );
+    let deps = Deps {
+        clock: Arc::new(SystemClock::default()),
+        listers: Listers {
+            native: Arc::new(styx_service::Daemon::new(lemnos_socket)),
+            libcamera: Arc::new(NoLister),
+            v4l2: Arc::new(NoLister),
+        },
+        outlets: Arc::new(Discard),
+    };
+    let service = Service::start(Config::parse(&text).expect("config"), deps).expect("service");
+    let fixture = Fixture { service, dir, sim };
+    wait_until("3A running in mode 1", || {
+        fixture
+            .status()
+            .is_some_and(|l| field(&l, "isp_3a") == Some("ae,awb"))
+            && fixture.frames() >= 8
+    });
+
+    assert_eq!(fixture.ask(&format!("set {CAM} h_flip on 0")), vec!["ok"]);
+    assert_eq!(fixture.ask(&format!("set {CAM} awb off 0")), vec!["ok"]);
+    assert_eq!(
+        fixture.ask(&format!("set {CAM} red_gain 1600 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        fixture.ask(&format!("set {CAM} blue_gain 1400 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        fixture.ask(&format!("set {CAM} sharpness 2.0 0")),
+        vec!["ok"]
+    );
+    assert_eq!(
+        fixture.ask(&format!("set {CAM} exposure 3000 0")),
+        vec!["ok"]
+    );
+
+    // Switch to fast mode (320x40@120) and verify seeded 3A + preserved manual exposure, flips & WB.
+    let answer = fixture.ask(&format!("mode {CAM} 320x40"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    assert!(
+        answer[0].contains("aaa=seeded"),
+        "expected seeded 3A warm start on mode switch: {answer:?}"
+    );
+
+    wait_until("3A and manual controls preserved after mode switch", || {
+        let lines = fixture.ask(&format!("controls {CAM}"));
+        let has = |prefix: &str, suffix: &str| {
+            lines
+                .iter()
+                .any(|l| l.starts_with(prefix) && l.ends_with(suffix))
+        };
+        let ctrl = styx_service::control::parse_controls_answer(&lines);
+        let h_flip_ok = matches!(
+            ctrl.standard
+                .iter()
+                .find(|c| c.name == "h_flip")
+                .map(|c| &c.value),
+            Some(styx_service::control::Shown::Value(
+                styx_controls::ControlValue::Flag(true)
+            ))
+        );
+        let exp_ok = matches!(
+            ctrl.standard
+                .iter()
+                .find(|c| c.name == "exposure")
+                .map(|c| &c.value),
+            Some(styx_service::control::Shown::Value(styx_controls::ControlValue::Manual(us)))
+                if us.abs_diff(3000) <= 200
+        );
+        h_flip_ok
+            && exp_ok
+            && has("control awb ", "value=off")
+            && has("control red_gain ", "value=1600")
+            && has("control blue_gain ", "value=1400")
+            && has("control sharpness ", "value=2.00")
+    });
+    fixture.service.shutdown();
+}

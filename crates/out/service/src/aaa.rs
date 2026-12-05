@@ -154,6 +154,8 @@ struct LinkState {
     pending: Option<[Update; 2]>,
     /// The sensor's ranges and delays, from the capture thread.
     timing: Option<SensorTiming>,
+    /// Active sensor flip flags `(h_flip, v_flip)`, for lens shading orientation.
+    flips: (bool, bool),
     /// Whether the capture thread has posted the manual exposure and gain for their own frames
     /// (see [`Link::take_manual`]).
     posted_exposure: bool,
@@ -176,6 +178,7 @@ impl Default for LinkState {
             manual_gain: None,
             pending: None,
             timing: None,
+            flips: (false, false),
             posted_exposure: false,
             posted_gain: false,
             newest_target: 0,
@@ -449,8 +452,14 @@ impl Link {
         match control {
             // The loop takes it as fixed only for the frames it asks for from `frame` (see
             // `Aaa::step`): its requests for earlier frames stay its own.
-            Control::Exposure => s.manual_exposure = manual.map(|v| (v, frame)),
-            Control::Gain => s.manual_gain = manual.map(|v| (v, frame)),
+            Control::Exposure => {
+                s.manual_exposure = manual.map(|v| (v, frame));
+                s.posted_exposure = false;
+            }
+            Control::Gain => {
+                s.manual_gain = manual.map(|v| (v, frame));
+                s.posted_gain = false;
+            }
             other => return Err(format!("{} is not the loop's", other.name())),
         }
         s.seq += 1;
@@ -720,11 +729,67 @@ impl Link {
         lock(&self.state).warm.take()
     }
 
-    pub(crate) fn set_timing(&self, timing: Option<SensorTiming>) {
+    /// Reads the kept warm start without consuming it, so the capture side can seed the new mode's
+    /// initial sensor exposure and gain before the ISP thread opens.
+    pub(crate) fn peek_warm(&self) -> Option<WarmStart> {
+        lock(&self.state).warm
+    }
+
+    /// Manual exposure (us) and gain (milli) currently fixed on the loop, if any.
+    pub(crate) fn manual_values(&self) -> (Option<u32>, Option<u32>) {
+        let s = lock(&self.state);
+        (
+            s.manual_exposure.map(|(v, _)| v),
+            s.manual_gain.map(|(v, _)| v),
+        )
+    }
+
+    /// Resets per-stream scheduling state at the start of a new capture attempt (mode switch or
+    /// reconnect), before frame 0 reaches the ISP thread:
+    /// - installs the new mode's `timing` and `flips` so frame 0 builds the controller once for
+    ///   the right limits;
+    /// - drops any stale sensor request (`pending`) and resets `newest_target` (new streams start
+    ///   at frame 0);
+    /// - rebases active manual exposure/gain to frame 0 so manual overrides hold immediately on
+    ///   the new stream instead of waiting for the previous stream's high frame number.
+    pub(crate) fn begin_stream(
+        &self,
+        timing: Option<SensorTiming>,
+        flips: (bool, bool),
+        initial_applied: bool,
+    ) {
+        let mut s = lock(&self.state);
+        s.timing = timing;
+        s.flips = flips;
+        s.pending = None;
+        s.newest_target = 0;
+        if let Some((v, _)) = s.manual_exposure {
+            s.manual_exposure = Some((v, 0));
+        }
+        if let Some((v, _)) = s.manual_gain {
+            s.manual_gain = Some((v, 0));
+        }
+        s.posted_exposure = initial_applied && s.manual_exposure.is_some();
+        s.posted_gain = initial_applied && s.manual_gain.is_some();
+    }
+
+    /// Updates the active sensor flip flags so lens shading matches the flipped frame.
+    pub(crate) fn set_flips(&self, flips: (bool, bool)) {
+        let mut s = lock(&self.state);
+        if s.flips != flips {
+            s.flips = flips;
+            s.seq += 1;
+        }
+    }
+
+    /// Updates the sensor's timing; returns `true` when it changed.
+    pub(crate) fn set_timing(&self, timing: Option<SensorTiming>) -> bool {
         let mut s = lock(&self.state);
         if s.timing != timing {
             s.timing = timing;
+            return true;
         }
+        false
     }
 
     /// The capture thread: the loop's newest request, with a manual value in place of the loop's
@@ -792,7 +857,8 @@ impl Link {
     }
 
     /// The ISP thread: the controls, copied into `into` when they changed since `seen`; the
-    /// sensor's timing; and the manual exposure and gain with the frame each is manual from.
+    /// sensor's timing and flips; and the manual exposure and gain with the frame each is manual
+    /// from.
     fn read(&self, seen: &mut u64, into: &mut Controls) -> Read {
         let s = lock(&self.state);
         if s.seq != *seen {
@@ -801,6 +867,7 @@ impl Link {
         }
         Read {
             timing: s.timing,
+            flips: s.flips,
             exposure: s.manual_exposure,
             gain: s.manual_gain,
             sharpness: s.sharpness,
@@ -816,6 +883,7 @@ impl Link {
 /// What the ISP thread reads from the link each frame.
 struct Read {
     timing: Option<SensorTiming>,
+    flips: (bool, bool),
     exposure: Option<(u32, u64)>,
     gain: Option<(u32, u64)>,
     sharpness: f64,
@@ -832,8 +900,14 @@ fn flicker_name(f: Flicker) -> &'static str {
 }
 
 /// The camera configuration the loop runs against: the sensor's limits at the rate in force (the
-/// rate is fixed: AE never lengthens a frame), its delays, and the frames it leaves unmetered.
-fn camera_config(timing: &SensorTiming, fps_milli: u32, monochrome: bool) -> Option<CameraConfig> {
+/// rate is fixed: AE never lengthens a frame), its delays, flip orientation, and the frames it
+/// leaves unmetered.
+fn camera_config(
+    timing: &SensorTiming,
+    fps_milli: u32,
+    monochrome: bool,
+    flips: (bool, bool),
+) -> Option<CameraConfig> {
     if fps_milli == 0 {
         return None;
     }
@@ -860,10 +934,69 @@ fn camera_config(timing: &SensorTiming, fps_milli: u32, monochrome: bool) -> Opt
             issue_latency: ISSUE_LATENCY,
         },
         unsettled_frames: UNSETTLED,
+        hflip: flips.0,
+        vflip: flips.1,
         monochrome,
         ..CameraConfig::default()
     };
     config.validate().ok().map(|()| config)
+}
+
+/// Applies the user sharpness multiplier (`0.0` off, `1.0` as tuned, otherwise scaled) to `settings`.
+fn apply_sharpness(settings: &mut IspSettings, sharpness: f64) {
+    if sharpness == 0.0 {
+        settings.sharpen = None;
+    } else if (sharpness - 1.0).abs() > 1e-6 {
+        match settings.sharpen.as_mut() {
+            Some(sh) => sh.strength *= sharpness,
+            None => {
+                settings.sharpen = Some(styx_aaa::SharpenParams {
+                    threshold: 1.0,
+                    strength: sharpness,
+                    limit: 1.0,
+                });
+            }
+        }
+    }
+}
+
+/// Whether a sensor's actual exposure/gain is already close enough to a start request (accounting
+/// for whole-line exposure and fractional analogue-gain quantization).
+fn sensor_close(asked: u32, actual: u32, abs_tol: u32) -> bool {
+    let diff = asked.abs_diff(actual);
+    diff <= abs_tol || u64::from(diff) * 50 <= u64::from(asked.max(actual))
+}
+
+/// When `Controller::start()` produced a sensor request that differs from what the sensor is
+/// already running on `raw`, posts it on `link` for `id + lead`. `Controller::process()` suppresses
+/// requests that repeat `start()`'s `last_request`, so posting here guarantees a warm-started or
+/// AE-off stream actually moves the sensor instead of leaving it at a mismatched exposure/gain with
+/// permanent digital gain compensation.
+fn maybe_post_start(
+    start: &styx_controller::Start,
+    raw: &styx_controls::FrameMetadata,
+    id: u64,
+    lead: u64,
+    link: &Link,
+) {
+    let Some(u) = start.updates else {
+        return;
+    };
+    let (ControlValue::Manual(exp_us), ControlValue::Manual(gain_milli)) =
+        (u.exposure.value, u.gain.value)
+    else {
+        return;
+    };
+    if sensor_close(exp_us, raw.exposure_us, 20)
+        && sensor_close(gain_milli, raw.analogue_gain_milli, 65)
+    {
+        return;
+    }
+    let mut exposure = u.exposure;
+    let mut gain = u.gain;
+    exposure.frame = id + lead;
+    gain.frame = id + lead;
+    link.request([exposure, gain]);
 }
 
 /// The loop on the ISP thread: the controller, the frame's statistics and what it was built for.
@@ -871,8 +1004,8 @@ pub(crate) struct Aaa {
     tuning: Tuning,
     monochrome: bool,
     controller: Option<Controller>,
-    /// What the controller was built for: the sensor's timing and the rate.
-    built_for: Option<(SensorTiming, u32)>,
+    /// What the controller was built for: the sensor's timing, the rate and the active flips.
+    built_for: Option<(SensorTiming, u32, (bool, bool))>,
     /// The statistics of the frame being processed, filled by the ISP that made it.
     pub(crate) stats: Statistics,
     /// The soft ISP filled [`Self::stats`] for the frame just made.
@@ -961,6 +1094,57 @@ impl Aaa {
         &self.status
     }
 
+    /// Seeds `settings` (black level, warm-started white balance, lens shading, CCM, gamma,
+    /// sharpness) before frame 0 is processed and before `be_stats` chooses its black level. Also
+    /// starts the controller once for the new mode's timing so frame 0 does not render with neutral
+    /// `black_level = 0` or rebuild a second time on the next metered frame.
+    pub(crate) fn initial_settings(
+        &mut self,
+        link: &Link,
+        id: u64,
+        raw: &styx_controls::FrameMetadata,
+        fps_milli: u32,
+        settings: &mut IspSettings,
+    ) {
+        let read = link.read(&mut self.seen, &mut self.meta.controls);
+        let fps = if raw.achieved_fps_milli != 0 {
+            raw.achieved_fps_milli
+        } else {
+            fps_milli
+        };
+        if let Some(timing) = read.timing
+            && let Some(config) = camera_config(&timing, fps, self.monochrome, read.flips)
+            && let Ok(mut c) = Controller::new(&self.tuning, config)
+        {
+            c.set_warm_start(self.seed.take());
+            if let Ok(start) = c.start() {
+                maybe_post_start(&start, raw, id, self.lead, link);
+                settings.clone_from(&start.isp);
+                apply_sharpness(settings, read.sharpness);
+                if !self.monochrome
+                    && !self.meta.controls.awb_enable
+                    && let Some((r, b)) = self.meta.controls.colour_gains
+                {
+                    settings.wb = [r, 1.0, b];
+                }
+                self.controller = Some(c);
+                self.built_for = Some((timing, fps, read.flips));
+                self.first = Some(id);
+                return;
+            }
+        }
+        // Fallback when sensor timing is not yet known: still apply the tuning's black level so
+        // frame 0 and its raw statistics do not start at black = 0.
+        if let Some(bl) = &self.tuning.black_level {
+            let min = bl.r.min(bl.g).min(bl.b);
+            settings.black_level = min;
+            if (bl.r - min).abs() > 1e-9 || (bl.g - min).abs() > 1e-9 || (bl.b - min).abs() > 1e-9 {
+                settings.black_channels = Some([bl.r, bl.g, bl.g, bl.b]);
+            }
+        }
+        apply_sharpness(settings, read.sharpness);
+    }
+
     /// One frame's step: `raw` is the frame [`Self::stats`] were taken from (id and metadata). The
     /// controller runs, its request is left on `link`, and `settings` takes the settings for the
     /// next frame. Returns whether it ran.
@@ -990,23 +1174,33 @@ impl Aaa {
             self.note("waiting for the sensor's ranges");
             return false;
         };
-        if self.built_for != Some((timing, fps)) || self.controller.is_none() {
-            // A new rate or mode: the loop starts again from what it had settled on.
+        if self.built_for != Some((timing, fps, read.flips)) || self.controller.is_none() {
+            // A new rate, flip orientation or mode: the loop starts again from what it had settled on.
             let warm = self
                 .controller
                 .as_ref()
                 .and_then(Controller::warm_state)
                 .or_else(|| self.seed.take());
-            let Some(config) = camera_config(&timing, fps, self.monochrome) else {
+            let Some(config) = camera_config(&timing, fps, self.monochrome, read.flips) else {
                 self.note("the sensor's ranges give no exposure for the rate");
                 return false;
             };
             match Controller::new(&self.tuning, config) {
                 Ok(mut c) => {
                     c.set_warm_start(warm);
-                    self.controller = Some(c);
-                    self.built_for = Some((timing, fps));
-                    self.first = None;
+                    match c.start() {
+                        Ok(start) => {
+                            maybe_post_start(&start, raw, id, self.lead, link);
+                            self.controller = Some(c);
+                            self.built_for = Some((timing, fps, read.flips));
+                            self.first = Some(id);
+                        }
+                        Err(e) => {
+                            self.note(&format!("the tuning does not start: {e}"));
+                            self.controller = None;
+                            return false;
+                        }
+                    }
                 }
                 Err(e) => {
                     self.note(&format!("the tuning does not run: {e}"));
@@ -1046,20 +1240,7 @@ impl Aaa {
             link.request([exposure, gain]);
         }
         settings.clone_from(step.isp);
-        if read.sharpness == 0.0 {
-            settings.sharpen = None;
-        } else if (read.sharpness - 1.0).abs() > 1e-6 {
-            match settings.sharpen.as_mut() {
-                Some(sh) => sh.strength *= read.sharpness,
-                None => {
-                    settings.sharpen = Some(styx_aaa::SharpenParams {
-                        threshold: 1.0,
-                        strength: read.sharpness,
-                        limit: 1.0,
-                    });
-                }
-            }
-        }
+        apply_sharpness(settings, read.sharpness);
         let c = &self.meta.controls;
         let p = step.params;
         let s = &mut self.status;
@@ -1344,19 +1525,18 @@ mod tests {
 
     #[test]
     fn the_loop_runs_within_the_rate_in_force_and_the_sensors_delays() {
-        let c = camera_config(&timing(), 120_000, false).expect("a config");
+        let c = camera_config(&timing(), 120_000, false, (false, false)).expect("a config");
         assert_eq!(c.exposure_limits.1, Duration::from_micros(8_000));
         assert_eq!(c.frame_duration_limits.0, c.frame_duration_limits.1);
         assert_eq!(c.frame_duration_limits.0, Duration::from_nanos(8_333_333));
         assert_eq!((c.delays.exposure, c.delays.analogue_gain), (2, 2));
         assert_eq!(c.analogue_gain_limits, (1.0, 15.5));
         assert!(!c.monochrome);
-        assert!(
-            camera_config(&timing(), 120_000, true)
-                .expect("mono")
-                .monochrome
-        );
-        assert!(camera_config(&timing(), 0, false).is_none());
+        assert!(!c.hflip && !c.vflip);
+        let flipped = camera_config(&timing(), 120_000, true, (true, true)).expect("mono+flipped");
+        assert!(flipped.monochrome);
+        assert!(flipped.hflip && flipped.vflip);
+        assert!(camera_config(&timing(), 0, false, (false, false)).is_none());
     }
 
     #[test]
@@ -1570,5 +1750,136 @@ mod tests {
             );
             assert!(link.set(colour_only, "auto").is_err());
         }
+    }
+
+    #[test]
+    fn begin_stream_clears_stale_pending_resets_newest_target_and_rebases_manual() {
+        let link = Link::default();
+        link.set_timing(Some(timing()));
+        // Simulate an active stream at frame 5000 with an in-flight loop request and manual override.
+        link.request([
+            Update {
+                control: Control::Exposure,
+                value: ControlValue::Manual(7_000),
+                frame: 5_004,
+            },
+            Update {
+                control: Control::Gain,
+                value: ControlValue::Manual(1_200),
+                frame: 5_004,
+            },
+        ]);
+        let _ = link.take_request(); // advances newest_target to 5004
+        link.request([
+            Update {
+                control: Control::Exposure,
+                value: ControlValue::Manual(7_500),
+                frame: 5_008,
+            },
+            Update {
+                control: Control::Gain,
+                value: ControlValue::Manual(1_300),
+                frame: 5_008,
+            },
+        ]);
+        link.manual(Control::Exposure, ControlValue::Manual(3_000), 4_990)
+            .expect("manual exposure");
+        let mut out = Vec::new();
+        link.take_manual(&mut out);
+        assert!(!out.is_empty());
+
+        // Switch to a new mode whose frame IDs restart at 0 and whose max exposure is shorter.
+        let fast_timing = SensorTiming {
+            exposure_us: (10, 40_000),
+            exposure_effective_max_us: 4_200,
+            gain_milli: Some((1000, 15_500)),
+            frame_rate_milli: Some((15_000, 213_000)),
+            delays: (2, 2, 2),
+        };
+        link.begin_stream(Some(fast_timing), (true, false), false);
+
+        // Stale pending request from frame 5008 must be cleared.
+        assert!(link.take_request().is_none());
+        // Manual value is preserved, rebased to frame 0, and newest_target was reset (only 1 update).
+        assert_eq!(link.manual_values(), (Some(3_000), None));
+        link.take_manual(&mut out);
+        assert_eq!(out.len(), 1, "must not spam frames 0..=5004: {out:?}");
+        assert_eq!(out[0].frame, 0);
+        assert_eq!(out[0].value, ControlValue::Manual(3_000));
+
+        // A subsequent manual set must clear `posted_exposure` so it fires again.
+        link.manual(Control::Exposure, ControlValue::Manual(2_500), 12)
+            .expect("second manual exposure");
+        link.take_manual(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].frame, 12);
+        assert_eq!(out[0].value, ControlValue::Manual(2_500));
+    }
+
+    #[test]
+    fn initial_settings_seeds_black_level_warm_wb_and_posts_mismatched_start_request() {
+        let mut tuning = Tuning::default();
+        tuning.black_level = Some(styx_aaa::tuning::BlackLevelTuning {
+            r: 0.0625,
+            g: 0.0625,
+            b: 0.0625,
+            ..Default::default()
+        });
+        let warm = WarmStart {
+            total_exposure: 0.008, // e.g. 8 ms @ 1.0x in a slower mode
+            sensitivity: 1.0,
+            exposure: Duration::from_micros(8_000),
+            analogue_gain: 1.0,
+            ae_locked: true,
+            colour_gains: [1.85, 1.0, 1.35],
+            colour_temperature: 4200.0,
+            awb_converged: true,
+            lux: 150.0,
+            flicker_detected: None,
+        };
+        let fast_timing = SensorTiming {
+            exposure_us: (10, 40_000),
+            exposure_effective_max_us: 4_200,
+            gain_milli: Some((1000, 15_500)),
+            frame_rate_milli: Some((15_000, 213_000)),
+            delays: (2, 2, 2),
+        };
+        let link = Link::default();
+        link.set("ae", "off").expect("ae off");
+        link.begin_stream(Some(fast_timing), (false, false), true);
+
+        let mut aaa = Aaa::new(tuning, false, "test".into(), 1, 2, Some(warm));
+        let mut settings = IspSettings::neutral(0.0);
+        // Sensor arrives at 4200 us, 1.0x gain (not yet bumped to ~1.9x for the shorter frame).
+        let raw = styx_controls::FrameMetadata {
+            exposure_us: 4_200,
+            analogue_gain_milli: 1_000,
+            achieved_fps_milli: 213_000,
+            ..styx_controls::FrameMetadata::default()
+        };
+        aaa.initial_settings(&link, 0, &raw, 213_000, &mut settings);
+
+        assert!(
+            (settings.black_level - 0.0625).abs() < 1e-6,
+            "frame 0 must carry the tuning's black level, not 0: {}",
+            settings.black_level
+        );
+        assert!(
+            settings.wb[0] > 1.5 && settings.wb[2] > 1.2,
+            "frame 0 must carry warm-started WB gains: {:?}",
+            settings.wb
+        );
+        // Because Controller::start() re-split 0.008 s into (<= 4200 us, ~1.9x) while the sensor
+        // reported 1.0x, the start request MUST be posted so AE-off does not stay stuck at 1.0x.
+        let posted = link
+            .take_request()
+            .expect("warm start request must be posted when sensor differs");
+        let ControlValue::Manual(gain_milli) = posted[1].value else {
+            panic!("gain update");
+        };
+        assert!(
+            gain_milli >= 1_700,
+            "expected raised analogue gain to match warm total exposure, got {gain_milli}"
+        );
     }
 }

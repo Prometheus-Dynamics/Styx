@@ -214,7 +214,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
                 let (info, _) = slot.controls_info();
                 match info.device(device) {
                     Some(control) => {
-                        let mut out = device_lines(control);
+                        let mut out = device_lines(control, &slot.test_pattern_labels());
                         out.push("ok".to_string());
                         out
                     }
@@ -800,8 +800,9 @@ fn controls(slot: &Slot) -> Vec<String> {
         out.extend(aaa_lines(slot));
     }
     out.extend(preview_lines(slot));
+    let test_pattern_labels = slot.test_pattern_labels();
     for device in &info.device {
-        out.extend(device_lines(device));
+        out.extend(device_lines(device, &test_pattern_labels));
     }
     out.push("ok".to_string());
     out
@@ -882,7 +883,7 @@ fn device_numbers(info: &DeviceInfo) -> [String; 5] {
 }
 
 /// A device control's line and its menu's entry lines.
-fn device_lines(info: &DeviceInfo) -> Vec<String> {
+fn device_lines(info: &DeviceInfo, test_pattern_labels: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(1 + info.menu.len());
     let [min, max, default, effective, value] = device_numbers(info);
     out.push(format!(
@@ -901,7 +902,25 @@ fn device_lines(info: &DeviceInfo) -> Vec<String> {
         one_line(&info.name),
     ));
     for entry in &info.menu {
-        out.push(match &entry.label {
+        let label = match &entry.label {
+            Some(label) => Some(label.clone()),
+            None if info.id == styx_select::NATIVE_TEST_PATTERN && entry.value >= 0 => {
+                let idx = entry.value as usize;
+                test_pattern_labels
+                    .get(idx)
+                    .filter(|s| !s.is_empty())
+                    .cloned()
+                    .or_else(|| {
+                        Some(if entry.value == 0 {
+                            "Off".to_string()
+                        } else {
+                            format!("Pattern {}", entry.value)
+                        })
+                    })
+            }
+            None => None,
+        };
+        out.push(match label.as_deref() {
             Some(label) => format!(
                 "entry {:#010x} {} {}",
                 info.id,

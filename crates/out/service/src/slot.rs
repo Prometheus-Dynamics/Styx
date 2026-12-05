@@ -402,6 +402,17 @@ impl CameraStatus {
     }
 }
 
+/// User-requested native sensor controls and tuning metadata kept across mode switches and
+/// restarts until the service stops.
+#[derive(Debug, Default)]
+struct NativePrefs {
+    flips: (bool, bool),
+    test_pattern: u16,
+    manual_exposure_us: Option<u32>,
+    manual_gain_milli: Option<u32>,
+    test_pattern_labels: Vec<String>,
+}
+
 /// One camera's slot: its settings, its current selection, its status and its command queue.
 #[derive(Debug)]
 pub struct Slot {
@@ -435,6 +446,8 @@ pub struct Slot {
     /// The processed outputs set at run time (`isp`), `None` while the config's hold. Kept
     /// through failures and returns, until the service restarts.
     pub(crate) isp_outputs: Mutex<Option<crate::config::IspOutputs>>,
+    /// User-set native sensor controls and tuning-supplied menu labels, kept across mode switches.
+    native_prefs: Mutex<NativePrefs>,
     /// The camera's preview (`preview`), made with the slot.
     #[cfg(feature = "preview")]
     pub(crate) preview: Option<crate::preview::CameraPreview>,
@@ -572,6 +585,7 @@ impl Slot {
             sizes: Mutex::new(Vec::new()),
             switching: AtomicBool::new(false),
             isp_outputs: Mutex::new(None),
+            native_prefs: Mutex::new(NativePrefs::default()),
             #[cfg(feature = "preview")]
             preview,
         }
@@ -1104,6 +1118,57 @@ impl Slot {
     /// The last frame's control values, for `controls`.
     pub fn current_controls(&self) -> Option<[ControlValue; Control::COUNT]> {
         lock(&self.status).last_frame.map(|f| f.controls)
+    }
+
+    /// Horizontal and vertical sensor flip flags asked for at run time.
+    pub(crate) fn flips(&self) -> (bool, bool) {
+        lock(&self.native_prefs).flips
+    }
+
+    pub(crate) fn set_h_flip(&self, on: bool) {
+        lock(&self.native_prefs).flips.0 = on;
+    }
+
+    pub(crate) fn set_v_flip(&self, on: bool) {
+        lock(&self.native_prefs).flips.1 = on;
+    }
+
+    /// Native test pattern code asked for at run time (`0`: none).
+    pub(crate) fn test_pattern(&self) -> u16 {
+        lock(&self.native_prefs).test_pattern
+    }
+
+    pub(crate) fn set_test_pattern(&self, code: u16) {
+        lock(&self.native_prefs).test_pattern = code;
+    }
+
+    /// Manual exposure (us) and gain (milli) set while 3A is off, kept across mode switches.
+    pub(crate) fn manual_exposure_gain(&self) -> (Option<u32>, Option<u32>) {
+        let p = lock(&self.native_prefs);
+        (p.manual_exposure_us, p.manual_gain_milli)
+    }
+
+    pub(crate) fn set_manual_exposure(&self, us: Option<u32>) {
+        lock(&self.native_prefs).manual_exposure_us = us;
+    }
+
+    pub(crate) fn set_manual_gain(&self, milli: Option<u32>) {
+        lock(&self.native_prefs).manual_gain_milli = milli;
+    }
+
+    /// Tuning-supplied labels for native test pattern menu entries, indexed by code.
+    pub(crate) fn test_pattern_labels(&self) -> Vec<String> {
+        lock(&self.native_prefs).test_pattern_labels.clone()
+    }
+
+    /// Records tuning-supplied test pattern labels. Returns `true` if they changed.
+    pub(crate) fn set_test_pattern_labels(&self, labels: Vec<String>) -> bool {
+        let mut p = lock(&self.native_prefs);
+        if p.test_pattern_labels == labels {
+            return false;
+        }
+        p.test_pattern_labels = labels;
+        true
     }
 }
 

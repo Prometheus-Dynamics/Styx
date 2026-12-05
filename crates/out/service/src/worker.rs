@@ -34,7 +34,7 @@ use crate::service::Shared;
 use crate::slot::{Command, FAULT_DEVICE_FAILED, Health, KeepWindow, Publish, Slot, State};
 use lemnos_client::DeviceHealth;
 use lemnos_contract_camera_receiver::CameraReceiver;
-use lemnos_contract_camera_sensor::CameraSensor;
+use lemnos_contract_camera_sensor::{CameraSensor, Mode as SensorMode};
 use lemnos_core::Status as LemnosStatus;
 
 /// The client name the service gives the Lemnos daemon.
@@ -487,16 +487,94 @@ fn effective(slot: &Slot, native: bool) -> CameraConfig {
 }
 
 /// The sensor's modes, read through its contract (empty when it does not answer).
-fn read_modes(client: &Client, camera: &Camera) -> Vec<ModeLine> {
+fn read_modes(client: &Client, camera: &Camera) -> (Vec<ModeLine>, Vec<SensorMode>) {
     let Ok(mut sensor) = client.open::<dyn CameraSensor>(&camera.sensor().name) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Ok(info) = sensor.info() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    (0..info.modes)
-        .map_while(|index| sensor.mode(index).ok().map(|m| ModeLine::of(index, &m)))
-        .collect()
+    let mut lines = Vec::with_capacity(usize::from(info.modes));
+    let mut raw = Vec::with_capacity(usize::from(info.modes));
+    for index in 0..info.modes {
+        let Ok(mode) = sensor.mode(index) else {
+            break;
+        };
+        lines.push(ModeLine::of(index, &mode));
+        raw.push(mode);
+    }
+    (lines, raw)
+}
+
+/// Re-splits a previous mode's settled total exposure (`seconds * gain`) against the target
+/// mode's exposure ceiling and analogue gain range so frame 0 after a mode switch keeps the same
+/// brightness without digital gain spikes.
+fn split_warm_for_mode(
+    warm: styx_aaa::WarmStart,
+    modes: &[SensorMode],
+    request: &Request,
+) -> (Option<u32>, Option<u32>) {
+    let Ok(selection) = styx_native_run::select_mode(modes, request) else {
+        return (None, None);
+    };
+    let Some(mode) = modes.get(usize::from(selection.mode)) else {
+        return (None, None);
+    };
+    let probe = Initial {
+        exposure_us: DEFAULT_EXPOSURE_US,
+        gain_milli: DEFAULT_GAIN_MILLI,
+        frame_rate_milli: selection.achieved_fps_milli,
+    };
+    let Ok(nc) = styx_native_controls::NativeControls::new(mode, probe) else {
+        return (None, None);
+    };
+    let ranges = nc.ranges();
+    let min_us = ranges.exposure_us.0.max(1);
+    let max_us = ranges.exposure_effective_max_us.max(min_us);
+    let (gain_lo, gain_hi) = ranges.gain_milli.unwrap_or((1_000, 16_000));
+    let desired_us = (warm.exposure.as_secs_f64() * 1e6).round();
+    let exp_us = (desired_us as u32).clamp(min_us, max_us);
+    let gain = warm.total_exposure / (f64::from(exp_us) * 1e-6);
+    let gain_milli = (gain * 1000.0).round() as u32;
+    let gain_milli = gain_milli.clamp(gain_lo.max(1), gain_hi.max(gain_lo.max(1)));
+    (Some(exp_us), Some(gain_milli))
+}
+
+/// Initial native sensor controls for an attempt: active manual overrides win, then the previous
+/// mode's warm-started total exposure re-split for the target mode's limits, then the config's
+/// defaults.
+fn initial_for_native(
+    slot: &Slot,
+    settings: &CameraConfig,
+    modes: &[SensorMode],
+    request: &Request,
+) -> Initial {
+    let fps = settings.fps_milli.unwrap_or(0);
+    let aaa_on = slot.settings.aaa == Some(true);
+    let (manual_exp, manual_gain) = if aaa_on {
+        slot.aaa.manual_values()
+    } else {
+        slot.manual_exposure_gain()
+    };
+    let (warm_exp, warm_gain) = if aaa_on {
+        slot.aaa
+            .peek_warm()
+            .filter(styx_aaa::WarmStart::is_valid)
+            .map_or((None, None), |w| split_warm_for_mode(w, modes, request))
+    } else {
+        (None, None)
+    };
+    Initial {
+        exposure_us: manual_exp
+            .or(warm_exp)
+            .or(settings.exposure_us)
+            .unwrap_or(DEFAULT_EXPOSURE_US),
+        gain_milli: manual_gain
+            .or(warm_gain)
+            .or(settings.gain_milli)
+            .unwrap_or(DEFAULT_GAIN_MILLI),
+        frame_rate_milli: fps,
+    }
 }
 
 /// What a worker opens: the camera a scan selected, or a recording (`replay`).
@@ -548,8 +626,18 @@ fn open<R>(
 ) -> Result<R, String> {
     use styx_select::Backend;
     let settings = &effective(slot, selection.owner == Backend::Native);
+    slot.set_requested(settings.fps_milli);
     match selection.owner {
         Backend::Native => {
+            if slot.settings.tuning.is_some() && slot.test_pattern_labels().is_empty() {
+                let found = crate::isp::find_tuning(
+                    &shared.config.tuning_dirs,
+                    slot.settings.tuning.as_deref(),
+                );
+                if !found.tuning.test_patterns.is_empty() {
+                    slot.set_test_pattern_labels(found.tuning.test_patterns);
+                }
+            }
             let socket = shared
                 .lemnos_socket
                 .as_ref()
@@ -572,7 +660,8 @@ fn open<R>(
                 .find(|c| c.name() == selection.key)
                 .ok_or_else(|| format!("native camera {} is not on the daemon", selection.key))?;
             slot.set_health(native_health(camera.health(), camera.reason()));
-            slot.set_modes(read_modes(&client, camera));
+            let (mode_lines, raw_modes) = read_modes(&client, camera);
+            slot.set_modes(mode_lines);
             // The rate is the request as given. A rate above the chosen mode's ceiling is answered
             // with the ceiling, and the status says so (the mode choice). With no `fps_milli` the
             // request asks for no rate (0): the chosen mode runs at its own, its shortest frame.
@@ -598,17 +687,17 @@ fn open<R>(
                 bit_depth: settings.bit_depth,
                 bayer: None,
             };
-            let initial = Initial {
-                exposure_us: settings.exposure_us.unwrap_or(DEFAULT_EXPOSURE_US),
-                gain_milli: settings.gain_milli.unwrap_or(DEFAULT_GAIN_MILLI),
-                frame_rate_milli: fps,
-            };
+            let initial = initial_for_native(slot, settings, &raw_modes, &request);
+            let flips = slot.flips();
+            let test_pattern = slot.test_pattern();
             let clock: &dyn Clock = &*shared.clock;
             let (choices, chosen) = channel();
             let (exposure_sink, exposures) = channel();
             let session = || {
                 Session::new(&client, camera, request, native_policy(shared), clock)
                     .with_controls(initial)
+                    .with_flips(flips.0, flips.1)
+                    .with_test_pattern(test_pattern)
                     .with_selection_sink(choices.clone())
                     .with_exposure_sink(exposure_sink.clone())
             };
@@ -806,11 +895,35 @@ pub(crate) struct Reports {
     isps: Vec<styx_lemnos::DeviceEntry>,
 }
 
-/// Records a frame-rate control the camera accepted as the rate asked for, so the status shows it.
-fn note_requested(slot: &Slot, updates: &[Update]) {
+/// Records standard controls accepted by the camera so status (`requested_milli`) and subsequent
+/// mode switches / restarts preserve them (flips, manual exposure/gain when 3A is off).
+fn note_applied_controls(slot: &Slot, updates: &[Update], aaa: bool) {
     for update in updates {
-        if let (Control::FrameRate, ControlValue::Manual(milli)) = (update.control, update.value) {
-            slot.set_requested(Some(milli));
+        match (update.control, update.value) {
+            (Control::FrameRate, ControlValue::Manual(milli)) => {
+                slot.set_requested(Some(milli));
+            }
+            (Control::HFlip, ControlValue::Flag(on)) => {
+                slot.set_h_flip(on);
+                slot.aaa.set_flips(slot.flips());
+            }
+            (Control::VFlip, ControlValue::Flag(on)) => {
+                slot.set_v_flip(on);
+                slot.aaa.set_flips(slot.flips());
+            }
+            (Control::Exposure, ControlValue::Manual(us)) if !aaa => {
+                slot.set_manual_exposure(Some(us));
+            }
+            (Control::Exposure, ControlValue::Auto) if !aaa => {
+                slot.set_manual_exposure(None);
+            }
+            (Control::Gain, ControlValue::Manual(milli)) if !aaa => {
+                slot.set_manual_gain(Some(milli));
+            }
+            (Control::Gain, ControlValue::Auto) if !aaa => {
+                slot.set_manual_gain(None);
+            }
+            _ => {}
         }
     }
 }
@@ -904,6 +1017,14 @@ fn pump_frames(
     let bound = switch
         .as_ref()
         .map(|asked| START_BOUND + crate::mode::period(&slot.modes(), &asked.ask));
+    let is_native = reports.is_some();
+    // Reset per-stream 3A scheduling state and install the new mode's timing & flips BEFORE frame
+    // 0 can reach the ISP thread (`isp.offer`), so the controller starts once with the new mode's
+    // ranges and no stale requests or old frame numbers leak across a mode switch.
+    if slot.settings.aaa == Some(true) {
+        slot.aaa
+            .begin_stream(capture.sensor_timing(), slot.flips(), is_native);
+    }
     // The camera opened (again): its controls are read now, and the count moves.
     let mut controls_generation = capture.controls_generation();
     slot.set_controls_info(capture.controls_info());
@@ -1119,7 +1240,7 @@ fn pump_frames(
                 Ok(Command::Set { updates, reply }) => {
                     let result = set(capture, &updates);
                     if result.is_ok() {
-                        note_requested(slot, &updates);
+                        note_applied_controls(slot, &updates, aaa);
                         controls_moved(capture, slot, &mut controls_generation);
                     }
                     let _ = reply.send(result);
@@ -1127,6 +1248,12 @@ fn pump_frames(
                 Ok(Command::SetDevice { id, value, reply }) => {
                     let result = capture.set_device(id, value).map_err(|e| describe(&e));
                     if result.is_ok() {
+                        if is_native
+                            && id == styx_select::NATIVE_TEST_PATTERN
+                            && let Ok(code) = u16::try_from(value)
+                        {
+                            slot.set_test_pattern(code);
+                        }
                         controls_moved(capture, slot, &mut controls_generation);
                     }
                     let _ = reply.send(result);
@@ -1233,7 +1360,9 @@ fn apply_edge(publisher: &mut Publisher, slot: &Slot, edge: Edge) {
 /// loop's from the frame it was set for: see `aaa::Link::take_request`). A request the backend
 /// refuses is the loop's reason in the status; the next one is posted as usual.
 fn post_aaa(capture: &mut dyn Capture, slot: &Slot, at: Option<u64>, manual: &mut Vec<Update>) {
-    slot.aaa.set_timing(capture.sensor_timing());
+    if slot.aaa.set_timing(capture.sensor_timing()) {
+        slot.controls_changed();
+    }
     if let Some(updates) = slot.aaa.take_request()
         && let Err(e) = capture.set_controls(&updates)
     {
@@ -1287,6 +1416,97 @@ mod tests {
         assert_eq!(
             native_health(DeviceHealth::Failed, ""),
             Health::Failed("no reason given".to_string())
+        );
+    }
+
+    #[test]
+    fn warm_start_resplits_total_exposure_for_shorter_fast_mode() {
+        use lemnos_contract_camera_receiver::{BayerOrder, LinkConfig};
+        use lemnos_contract_camera_sensor::{GainLaw, GainRange, Rect};
+
+        let make_mode = |width: u32, height: u32, fl_min: u32, line_time_ps: u32| SensorMode {
+            link: LinkConfig {
+                lanes: 2,
+                virtual_channel: 0,
+                data_type: 0x2b,
+                bit_depth: 10,
+                continuous_clock: true,
+                width,
+                height,
+                pixel_rate_hz: 160_000_000,
+                link_rate_mbps: 800,
+            },
+            bayer: BayerOrder::Bggr,
+            max_fps_milli: lemnos_contract_camera_sensor::fps_milli_of(line_time_ps, 0, fl_min)
+                .unwrap_or(0),
+            line_time_ps,
+            line_length: 1456,
+            frame_length_min: fl_min,
+            frame_length_max: 52_000,
+            exposure_min: 16,
+            exposure_margin: 25,
+            exposure_fraction_bits: 4,
+            analogue_gain: GainRange {
+                min: 0x10,
+                max: 0xff,
+                unity: 0x10,
+                step: 1,
+                law: GainLaw::Linear,
+            },
+            digital_gain: GainRange::default(),
+            crop: Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            binning_x: 1,
+            binning_y: 1,
+            black_level: 64,
+            drop_frames: 0,
+            exposure_delay: 2,
+            gain_delay: 2,
+            frame_length_delay: 2,
+            readout_ps: 0,
+            frame_offset_ps: 0,
+        };
+        // Full mode ~120 fps (~8.3 ms frame) and fast 640x400 mode ~213 fps (~4.7 ms frame).
+        let modes = [
+            make_mode(1280, 800, 910, 9_100_000),
+            make_mode(640, 400, 514, 9_100_000),
+        ];
+        let warm = styx_aaa::WarmStart {
+            total_exposure: 0.008, // 8000 us @ 1.0x in 1280x800
+            sensitivity: 1.0,
+            exposure: Duration::from_micros(8_000),
+            analogue_gain: 1.0,
+            ae_locked: true,
+            colour_gains: [1.5, 1.0, 1.2],
+            colour_temperature: 4500.0,
+            awb_converged: true,
+            lux: 200.0,
+            flicker_detected: None,
+        };
+        let req = Request {
+            width: 640,
+            height: 400,
+            fps_milli: 0,
+            format: None,
+            bit_depth: None,
+            bayer: None,
+        };
+        let (exp_us, gain_milli) = split_warm_for_mode(warm, &modes, &req);
+        let exp_us = exp_us.expect("exposure");
+        let gain_milli = gain_milli.expect("gain");
+        assert!(exp_us <= 4_500, "clamped to fast mode frame: {exp_us}");
+        assert!(
+            gain_milli >= 1_700,
+            "gain raised to keep brightness: {gain_milli}"
+        );
+        let product = (f64::from(exp_us) * 1e-6) * (f64::from(gain_milli) / 1000.0);
+        assert!(
+            (product - 0.008).abs() / 0.008 < 0.02,
+            "total exposure preserved: {product}"
         );
     }
 }

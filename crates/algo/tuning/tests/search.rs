@@ -261,6 +261,19 @@ fn the_module_tuning_in_the_install_is_its_converted_toml() {
         assert!(
             found.tuning.agc.is_some() && found.tuning.ccm.is_some() && found.tuning.alsc.is_some()
         );
+        assert_eq!(
+            found.tuning.test_patterns,
+            vec![
+                "Off",
+                "Color Bars",
+                "Color Bars (Fade Down)",
+                "Color Bars (Fade Left)",
+                "Color Bars (Fade Up)",
+                "Random Data",
+                "Squares",
+                "Black",
+            ]
+        );
         let mut pipeline = styx_aaa::Pipeline::from_tuning(&found.tuning).expect("builds");
         pipeline
             .prepare(&styx_aaa::CameraConfig::default())
@@ -283,6 +296,9 @@ fn the_bundled_ov9282_mono_and_ov4688_bggr10_baseline_tunings_load_and_build() {
         assert!(found.skipped.is_empty(), "{}", found.describe());
         assert!(found.tuning.monochrome);
         assert!(found.tuning.awb.is_none());
+        assert_eq!(found.tuning.test_patterns.len(), 8);
+        assert_eq!(found.tuning.test_patterns[0], "Off");
+        assert_eq!(found.tuning.test_patterns[1], "Bars");
         let denoise = found.tuning.denoise.as_ref().expect("denoise");
         assert!(denoise.sdn.is_some() && denoise.sharpen.is_some());
         assert!(denoise.cdn.is_none() && denoise.geq.is_none());
@@ -307,6 +323,16 @@ fn the_bundled_ov9282_mono_and_ov4688_bggr10_baseline_tunings_load_and_build() {
         assert!(!found.tuning.monochrome);
         assert!(!found.tuning.awb.as_ref().expect("awb").bayes);
         assert!(found.tuning.ccm.is_some());
+        assert_eq!(
+            found.tuning.test_patterns,
+            vec![
+                "Off",
+                "Color Bars (Type 1)",
+                "Color Bars (Type 2)",
+                "Color Bars (Type 3)",
+                "Color Bars (Type 4)",
+            ]
+        );
         let mut pipeline = styx_aaa::Pipeline::from_tuning(&found.tuning).expect("builds");
         pipeline
             .prepare(&styx_aaa::CameraConfig::default())

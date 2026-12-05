@@ -848,6 +848,22 @@ fn soft_buffer(len: usize) -> Result<Box<dyn BufferMemory>, String> {
         .map_err(|e| format!("isp: soft buffer: {e}"))
 }
 
+/// Searches the configured tuning directories, `STYX_TUNING_PATH`, `/etc/styx/tuning`, and the
+/// bundled directory for `requested`.
+pub(crate) fn find_tuning(tuning_dirs: &[PathBuf], requested: Option<&str>) -> styx_tuning::Found {
+    let env = std::env::var_os(styx_tuning::TUNING_PATH_ENV);
+    let search = styx_tuning::TuningSearch::new(
+        tuning_dirs
+            .iter()
+            .cloned()
+            .chain(env.iter().flat_map(std::env::split_paths))
+            .filter(|p| !p.as_os_str().is_empty())
+            .chain([PathBuf::from(styx_tuning::ADDED_DIR)]),
+        Some(PathBuf::from(styx_tuning::BUNDLED_DIR)),
+    );
+    search.find(requested)
+}
+
 impl Stage {
     /// Sets the ISP up for frames like `raw`, or says why there is no processed stream.
     fn open(
@@ -856,7 +872,7 @@ impl Stage {
         raw: &FrameLease<FrameMetadata>,
     ) -> Result<Self, String> {
         let format = *raw.format();
-        let settings = IspSettings::neutral(0.0);
+        let mut settings = IspSettings::neutral(0.0);
         let outputs = outputs(&plan, &format)?;
         let published = 1 + usize::from(plan.output1.is_some());
         let now_ns = nanos((ctx.now)());
@@ -902,7 +918,7 @@ impl Stage {
             }
         };
 
-        let (be, soft, switcher, active, reason) = match (plan.mode, be, soft) {
+        let (be, mut soft, switcher, active, reason) = match (plan.mode, be, soft) {
             (IspMode::Pisp, Ok(be), _) => (Some(be), None, None, IspActive::Pisp, None),
             (IspMode::Pisp, Err(why), _) => return Err(why),
             (IspMode::Soft, _, Ok(soft)) => (None, Some(soft), None, IspActive::Soft, None),
@@ -926,26 +942,16 @@ impl Stage {
             (_, Err(be), Err(soft)) => return Err(format!("{be}; {soft}")),
         };
 
-        let aaa = (ctx.slot.settings.aaa == Some(true)).then(|| {
-            // The config's `tuning_dirs` first, then the system's search (`STYX_TUNING_PATH`,
-            // `/etc/styx/tuning`, the bundled tunings).
-            let env = std::env::var_os(styx_tuning::TUNING_PATH_ENV);
-            let search = styx_tuning::TuningSearch::new(
-                ctx.tuning_dirs
-                    .iter()
-                    .cloned()
-                    .chain(env.iter().flat_map(std::env::split_paths))
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .chain([PathBuf::from(styx_tuning::ADDED_DIR)]),
-                Some(PathBuf::from(styx_tuning::BUNDLED_DIR)),
-            );
-            let found = search.find(ctx.slot.settings.tuning.as_deref());
+        let mut aaa = (ctx.slot.settings.aaa == Some(true)).then(|| {
+            let found = find_tuning(ctx.tuning_dirs, ctx.slot.settings.tuning.as_deref());
             let width = format.resolution.width.get();
             let height = format.resolution.height.get();
             let col_step = if active == IspActive::Pisp { 2 } else { 1 };
             let (row_step, _) = stats_steps(plan.stats.rows, width, height, col_step);
             let monochrome = styx_soft::mono_fourcc(format.code).is_some();
             ctx.slot.aaa.set_tuning_modes(&found.tuning, monochrome);
+            ctx.slot
+                .set_test_pattern_labels(found.tuning.test_patterns.clone());
             ctx.slot.controls_changed();
             crate::aaa::Aaa::new(
                 found.tuning.clone(),
@@ -956,11 +962,21 @@ impl Stage {
                 ctx.slot.aaa.take_warm(),
             )
         });
+        let mut soft_applied = settings.clone();
+        if let Some(aaa) = aaa.as_mut() {
+            let fps = ctx.slot.settings.fps_milli.unwrap_or(0);
+            aaa.initial_settings(&ctx.slot.aaa, raw.id(), raw.meta(), fps, &mut settings);
+            if let Some(soft) = soft.as_mut()
+                && soft.apply(&settings).is_ok()
+            {
+                soft_applied.clone_from(&settings);
+            }
+        }
         let be_members = be.as_ref().map_or(1, BackEndHandle::members);
         let mut stage = Self {
             plan,
             mode: plan.mode,
-            soft_applied: settings.clone(),
+            soft_applied,
             pace: Pace::default(),
             fallback_shown: false,
             left_out_shown: styx_pisp::LeftOut::default(),

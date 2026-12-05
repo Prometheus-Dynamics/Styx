@@ -7,6 +7,7 @@
 //! temperatures in kelvin.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 pub use crate::algos::af::tuning::{AfRangeTuning, AfRanges, AfSpeedTuning, AfSpeeds, AfTuning};
 pub use crate::algos::agc::tuning::{AgcTuning, Bound, Constraint, ExposureProfile, MeteringMode};
@@ -44,6 +45,13 @@ pub struct Tuning {
     /// and identity CCM, and disables colour-only denoise/GEQ/chroma shading.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
     pub monochrome: bool,
+    /// Human-readable labels for the sensor's test pattern menu entries, indexed by code
+    /// (`0` is off / live image, `1..` are the sensor's patterns). Empty when unspecified.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub test_patterns: Vec<String>,
     /// Black level.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub black_level: Option<BlackLevelTuning>,
