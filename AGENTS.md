@@ -70,7 +70,7 @@ Checked against the code on 2026-12-04. Read the code before relying on any line
 section when it goes stale.
 
 - Toolchain 1.100.1 (`rust-toolchain.toml`). Pins: Lemnos `5f54787b`, Daedalus `567bbc52`, Orion
-  `967c5c10`.
+  `9ca5c35c`.
 - Frame metadata is wire v3 (`crates/core/controls/src/meta.rs`, `WIRE_VERSION = 3`; the C header
   `STYX_METADATA_BYTES` is 410). Each frame carries hop stamps (`FrameHops`, `Hop::Sensor`,
   `Dequeued`, `IspDone`, `Queued`), `CLOCK_MONOTONIC` ns, 0 when absent. v1 and v2 blobs still
