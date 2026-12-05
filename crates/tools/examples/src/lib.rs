@@ -27,8 +27,8 @@ use styx_select::adapters::{LibcameraCapture, NativeCapture, V4l2Capture};
 use styx_select::listing::{LibcameraLister, ListError, Listed, NativeLister, V4l2Lister};
 use styx_select::real::{Libcamera, Probe};
 use styx_select::{Backend, Capture, Config as SelectConfig, Selected, select};
-use styx_service::camera_socket;
 use styx_service::{Config as ServiceConfig, Daemon, Deps, Discard, Listers, Nothing, Service};
+use styx_service::{camera_socket, isp_socket};
 use styx_socket::Reader;
 use styx_v4l2::StreamConfig;
 
@@ -305,9 +305,14 @@ impl Served {
 /// Starts a camera service on `camera` in a directory of this process's own, named `name`. See
 /// [`start_service`].
 pub fn serve(lab: &Lab, name: &str, camera: &str, format: Option<&str>) -> Result<Served, String> {
-    // Short: a camera's socket path under it (cameras/<camera>-<hash>.sock) must stay under 108
-    // bytes in any TMPDIR.
-    let dir = std::env::temp_dir().join(format!("styx-{name}-{}s", std::process::id()));
+    // A camera's socket path under it (cameras/<camera>-<hash>.sock, and .isp<k>.sock) must stay
+    // under 108 bytes, the room in a Unix socket address. Under a long TMPDIR it would not, and
+    // the folder goes in /tmp instead: it holds sockets only.
+    let leaf = format!("styx-{name}-{}s", std::process::id());
+    let mut dir = std::env::temp_dir().join(&leaf);
+    if isp_socket(&dir, camera, 0).as_os_str().len() >= 108 {
+        dir = Path::new("/tmp").join(&leaf);
+    }
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let guard = dir_guard(dir.clone());
