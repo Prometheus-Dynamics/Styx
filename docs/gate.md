@@ -8,7 +8,7 @@ LANE-SELECT.
 
 | lane:variant | what runs |
 |---|---|
-| `host:checks` | format, no product names, git dependencies in the workspace only, one simulated camera, test files in binaries, shared state, one shm source |
+| `host:checks` | format, no product names in the general layers (`core`, `algo`, `isp`, `codec`), git dependencies in the workspace only, one simulated camera, test files in binaries, shared state, one shm source |
 | `host:all` | clippy and tests with all features (nextest, then the doctests), the test-group filter check |
 | `host:default` | clippy with default features; the tests of the crates whose tests can differ under default features (build, list, the default-only tests) |
 | `bare:thumbv7em`, `bare:riscv32imac` | the no_std check of every no_std crate for that target |

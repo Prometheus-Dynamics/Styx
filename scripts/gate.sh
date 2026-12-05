@@ -720,9 +720,11 @@ checks_lane() {
     # cargo fmt reads no dependency (and takes no --locked). Slowest green: 13 s.
     step format 60 cargo fmt --all --check
   fi
-  # Styx's code names no product, board or camera module. Those live in data.
-  if compgen -G "crates/*/*/src" > /dev/null; then
-    step "no product names in code" 60 no_match -rn -i -E '\b(raze|helios|photonvision|systemcore|roborio|ov9782|cm5)\b' crates/*/*/src
+  # Names in code are allowed, but not in the layers under every backend: the frame type, formats
+  # and kernels (core), 3A and tuning (algo), the ISPs and the codecs. A name there means something
+  # was solved for one product. Those facts live in data.
+  if compgen -G "crates/core/*/src" > /dev/null; then
+    step "no product names in the general layers" 60 no_match -rn -i -E '\b(raze|helios|photonvision|systemcore|roborio|ov9782|cm5)\b' crates/core/*/src crates/algo/*/src crates/isp/*/src crates/codec/*/src
   fi
   # One lock per outside repository: crates name git dependencies through the workspace only.
   step "git dependencies are named in the workspace only" 60 no_match -n -E '(git|rev) = ' crates/*/*/Cargo.toml
