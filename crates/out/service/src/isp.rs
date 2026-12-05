@@ -438,7 +438,8 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
     }
     let back_end = stage.map_or(plan.mode != IspMode::Soft, |s| s.geometry.is_some());
     if back_end {
-        let geometry = back_end_geometry(raw, &made)?;
+        let tdn = stage.is_some_and(|s| s.geometry.is_some_and(|g| g.tdn.is_some()));
+        let geometry = back_end_geometry(raw, &made, tdn)?;
         BackEndBuilder::new(&geometry).map_err(|e| format!("pisp: {e}"))?;
     }
     let soft_alone = stage.map_or(plan.mode == IspMode::Soft, |s| s.geometry.is_none());
@@ -485,7 +486,7 @@ fn change_outputs(
     }
     s.outs.clear();
     let geometry = match s.geometry {
-        Some(_) => Some(back_end_geometry(&s.raw, &made)?),
+        Some(g) => Some(back_end_geometry(&s.raw, &made, g.tdn.is_some())?),
         None => None,
     };
     if let (Some(be), Some(g)) = (s.be.as_mut(), geometry.as_ref())
@@ -707,6 +708,18 @@ struct Stage {
     fallback_shown: bool,
     /// The settings the status shows left out now (`isp_left_out`).
     left_out_shown: styx_pisp::LeftOut,
+    /// `isp_temporal_denoise` is on (the default).
+    tdn_asked: bool,
+    /// Why temporal denoise does not run now, as `isp_left_out` shows it.
+    tdn_shown: Option<&'static str>,
+}
+
+/// Whether the back end's temporal denoise runs: the back end makes the frames, it opened with
+/// temporal denoise's buffers, and no other camera shares it.
+fn tdn_runs(active: IspActive, geometry: Option<&Geometry>, be: Option<&BackEndHandle>) -> bool {
+    active == IspActive::Pisp
+        && geometry.is_some_and(|g| g.tdn.is_some())
+        && be.is_some_and(|be| be.members() == 1)
 }
 
 /// Frames without a picture keep `isp_short` set for this many frames after the last one.
@@ -1023,15 +1036,31 @@ impl Stage {
             .map_err(|e| format!("soft ISP: {e}"))
         };
 
-        // The back end, unless the plan asks for the soft ISP alone.
+        // The back end, unless the plan asks for the soft ISP alone: with temporal denoise's
+        // buffers when asked, and without them when it opens only so.
+        let tdn_asked = ctx.slot.settings.isp_temporal_denoise != Some(false);
         let mut geometry = None;
+        let mut tdn_refused = None;
         let be = if plan.mode == IspMode::Soft {
             Err("isp = \"soft\"".to_string())
         } else {
-            match back_end_geometry(&format, &outputs) {
+            match back_end_geometry(&format, &outputs, tdn_asked) {
                 Ok(g) => {
                     geometry = Some(g);
-                    open_back_end(ctx, &format, &g)
+                    match open_back_end(ctx, &format, &g) {
+                        Err(why) if g.tdn.is_some() => {
+                            let plain = Geometry { tdn: None, ..g };
+                            match open_back_end(ctx, &format, &plain) {
+                                Ok(be) => {
+                                    geometry = Some(plain);
+                                    tdn_refused = Some(why);
+                                    Ok(be)
+                                }
+                                Err(_) => Err(why),
+                            }
+                        }
+                        opened => opened,
+                    }
                 }
                 Err(e) => Err(e),
             }
@@ -1083,6 +1112,7 @@ impl Stage {
         });
         let mut soft_applied = settings.clone();
         if let Some(aaa) = aaa.as_mut() {
+            aaa.set_temporal(tdn_runs(active, geometry.as_ref(), be.as_ref()));
             let fps = ctx.slot.settings.fps_milli.unwrap_or(0);
             aaa.initial_settings(&ctx.slot.aaa, raw.id(), raw.meta(), fps, &mut settings);
             if let Some(soft) = soft.as_mut()
@@ -1100,6 +1130,8 @@ impl Stage {
             pace: Pace::default(),
             fallback_shown: false,
             left_out_shown: styx_pisp::LeftOut::default(),
+            tdn_asked,
+            tdn_shown: None,
             aaa,
             settings,
             raw: format,
@@ -1122,6 +1154,10 @@ impl Stage {
         stage.count_statistics();
         if let Some(why) = reason {
             stage.note(&why);
+        } else if let Some(why) = tdn_refused {
+            stage.note(&format!(
+                "the back end opened without temporal denoise; with it: {why}"
+            ));
         }
         if let Some(be) = &stage.be
             && let Some(form) = be.input_form()
@@ -1354,13 +1390,26 @@ impl Stage {
             (IspActive::Pisp, Some(be)) => be.left_out(),
             _ => styx_pisp::LeftOut::default(),
         };
-        if left_out != self.left_out_shown {
-            self.left_out_shown = left_out;
-            if left_out.is_empty() {
-                slot.isp_left_out(None);
-            } else {
-                slot.isp_left_out(Some(&left_out.to_string()));
+        let tdn = match (self.active, self.tdn_asked) {
+            (IspActive::Pisp, true) if self.geometry.is_some_and(|g| g.tdn.is_none()) => {
+                Some(TDN_NOT_OPENED)
             }
+            (IspActive::Pisp, true) if self.be.as_ref().is_some_and(|be| be.members() > 1) => {
+                Some(TDN_SHARED)
+            }
+            _ => None,
+        };
+        if left_out != self.left_out_shown || tdn != self.tdn_shown {
+            self.left_out_shown = left_out;
+            self.tdn_shown = tdn;
+            let mut text = left_out.to_string();
+            if let Some(why) = tdn {
+                if !text.is_empty() {
+                    text.push_str(", ");
+                }
+                text.push_str(why);
+            }
+            slot.isp_left_out((!text.is_empty()).then_some(text.as_str()));
         }
     }
 
@@ -1439,6 +1488,11 @@ impl Stage {
         let Some(aaa) = self.aaa.as_mut() else {
             return;
         };
+        aaa.set_temporal(tdn_runs(
+            self.active,
+            self.geometry.as_ref(),
+            self.be.as_ref(),
+        ));
         let fps = ctx.slot.settings.fps_milli.unwrap_or(0);
         if aaa.step(&ctx.slot.aaa, raw.id(), raw.meta(), fps, &mut self.settings) {
             if let Some(soft) = self.soft.as_mut()
@@ -1496,10 +1550,18 @@ impl Stage {
         slot: &Slot,
         count_stats: bool,
     ) -> Result<(), BeMiss> {
+        // Temporal denoise scales its average by each frame's exposure (time x gain x flicker
+        // correction) to the last; 0 runs the frame without it.
+        let exposure = if tdn_runs(IspActive::Pisp, self.geometry.as_ref(), self.be.as_ref()) {
+            let m = raw.meta();
+            f64::from(m.exposure_us) * f64::from(m.analogue_gain_milli.max(1)) / 1000.0
+                * self.settings.flicker
+        } else {
+            0.0
+        };
         let (Some(be), Some(geometry)) = (self.be.as_mut(), self.geometry.as_ref()) else {
             return Err(BeMiss::Refused("the back end is not open".to_string()));
         };
-        let exposure = f64::from(raw.meta().exposure_us);
         let stats = if count_stats {
             self.be_stats.as_mut()
         } else {
@@ -1687,17 +1749,29 @@ fn set_stats_black(stats: Option<&mut styx_aaa::BayerStats>, settings: &IspSetti
     }
 }
 
-/// The back end's geometry for raw frames of `raw`'s format and these outputs.
-fn back_end_geometry(raw: &MediaFormat, outputs: &[Output; 2]) -> Result<Geometry, String> {
+/// The back end's geometry for raw frames of `raw`'s format and these outputs, with temporal
+/// denoise's two buffers (in the input's format) when `tdn`.
+fn back_end_geometry(
+    raw: &MediaFormat,
+    outputs: &[Output; 2],
+    tdn: bool,
+) -> Result<Geometry, String> {
     let form = InputForm::of(raw).map_err(|e| format!("pisp: {e}"))?;
+    let input = form.image(raw).map_err(|e| format!("pisp: {e}"))?;
     Ok(Geometry {
-        input: form.image(raw).map_err(|e| format!("pisp: {e}"))?,
+        input,
         bayer: InputForm::bayer(raw).map_err(|e| format!("pisp: {e}"))?,
         outputs: *outputs,
-        tdn: None,
+        tdn: tdn.then_some(input),
         slice_at: None,
     })
 }
+
+/// Why the back end's temporal denoise is asked for and does not run, for `isp_left_out`.
+const TDN_NOT_OPENED: &str =
+    "denoise.tdn (the back end did not open with temporal denoise buffers)";
+const TDN_SHARED: &str =
+    "denoise.tdn (another camera shares the back end, and one average would mix them)";
 
 /// Attaches to the first of the camera's ISPs that takes the geometry (sharing an open session
 /// when another camera already uses that physical back end).
@@ -1887,7 +1961,7 @@ mod pace_tests {
         let dims = |plan: &IspPlan, w, h| {
             let raw = raw_of(w, h);
             let made = outputs(plan, &raw).expect("outputs");
-            let g = back_end_geometry(&raw, &made).expect("geometry");
+            let g = back_end_geometry(&raw, &made, false).expect("geometry");
             BackEndBuilder::new(&g).expect("pisp builder accepts aspect-preserving output 1");
             (
                 made[1].media.resolution.width.get(),

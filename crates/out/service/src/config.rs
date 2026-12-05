@@ -86,6 +86,9 @@
 //!                               # pyramids.
 //! isp_rotation = 0       # the processed pictures turned clockwise: 0, 90, 180 or 270 (default 0);
 //!                               # a turn is one counted pass per picture, NV12, I420 or GREY
+//! isp_temporal_denoise = true   # the back end's temporal denoise, when the tuning has
+//!                               # [denoise.tdn] and the camera has the back end to itself
+//!                               # (default true)
 //! isp_refusals = 3       # auto: back-end refusals in a row that switch to the soft ISP
 //! isp_retry_start_ms = 250      # auto: the first wait before the back end is tried again
 //! isp_retry_cap_ms = 5000       # auto: the longest wait between tries (at most 10000)
@@ -219,6 +222,13 @@ pub struct CameraConfig {
     /// and GREY outputs. Changed at run time by the `rotation` control.
     #[serde(default)]
     pub isp_rotation: Option<u32>,
+    /// The PiSP back end's temporal denoise (default true): each frame's noise averaged with the
+    /// frames before it, scaled by their exposure ratio, which cuts the grain of a high gain. It
+    /// runs when the tuning has `[denoise.tdn]`, the back end makes the frames and no other camera
+    /// shares that back end (one average would mix them); otherwise `isp_left_out` says why. The
+    /// 3A loop sets spatial denoise to match. The soft ISP has none.
+    #[serde(default)]
+    pub isp_temporal_denoise: Option<bool>,
     /// `auto`: back-end refusals in a row that switch the camera to the soft ISP (default 3).
     #[serde(default)]
     pub isp_refusals: Option<u32>,

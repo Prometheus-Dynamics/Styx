@@ -10,6 +10,7 @@
 //!    holds its full 60 fps rate uninterrupted.
 //! 3. Resuming `cam1` restores dual-camera sharing on the same open back end.
 
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -43,6 +44,26 @@ fn wait_for_isp_reader(path: &Path, timeout: Duration) -> Reader {
         );
         thread::sleep(Duration::from_millis(15));
     }
+}
+
+/// `camera`'s status line from the control socket's `list`.
+fn status_line(control: &Path, camera: &str) -> String {
+    let mut stream = UnixStream::connect(control).expect("connect to the control socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    writeln!(stream, "list").expect("send");
+    let prefix = format!("camera {camera} ");
+    let mut found = String::new();
+    for answer in BufReader::new(stream).lines() {
+        let answer = answer.expect("read the answer");
+        if answer.starts_with(&prefix) {
+            found = answer;
+        } else if answer == "ok" || answer.starts_with("err") {
+            break;
+        }
+    }
+    found
 }
 
 fn next_frame(reader: &mut Reader, timeout: Duration) -> bool {
@@ -164,6 +185,15 @@ fn dual_cameras_share_pisp_back_end_fairly_and_pausing_cam1_holds_cam0_rate() {
         lo * 3 >= hi * 2,
         "shared back end should alternate fairly without starving either camera: cam0={dual0}, cam1={dual1}"
     );
+    // One temporal denoise average serves one camera: on a shared back end it does not run, and
+    // each camera's status says why.
+    for camera in [CAM0, CAM1] {
+        let line = status_line(service.control_socket(), camera);
+        assert!(
+            line.contains("denoise.tdn_(another_camera_shares_the_back_end"),
+            "temporal denoise named as left out on a shared back end: {line}"
+        );
+    }
 
     // Phase 2: pause cam1 — nothing is posted for cam1 and cam0 holds its full 60 fps rate.
     let client = Client::connect(sim.socket(), "be-fairness-test").expect("connect lemnos");

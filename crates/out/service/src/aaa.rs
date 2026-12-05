@@ -907,6 +907,7 @@ fn camera_config(
     fps_milli: u32,
     monochrome: bool,
     flips: (bool, bool),
+    temporal: bool,
 ) -> Option<CameraConfig> {
     if fps_milli == 0 {
         return None;
@@ -937,6 +938,7 @@ fn camera_config(
         hflip: flips.0,
         vflip: flips.1,
         monochrome,
+        temporal_denoise: temporal,
         ..CameraConfig::default()
     };
     config.validate().ok().map(|()| config)
@@ -1003,9 +1005,13 @@ fn maybe_post_start(
 pub(crate) struct Aaa {
     tuning: Tuning,
     monochrome: bool,
+    /// The back end's temporal denoise runs on the frames: spatial denoise takes its tuned "with
+    /// TDN" values and the settings carry the temporal ones (see [`Self::set_temporal`]).
+    temporal: bool,
     controller: Option<Controller>,
-    /// What the controller was built for: the sensor's timing, the rate and the active flips.
-    built_for: Option<(SensorTiming, u32, (bool, bool))>,
+    /// What the controller was built for: the sensor's timing, the rate, the active flips and
+    /// whether temporal denoise runs.
+    built_for: Option<(SensorTiming, u32, (bool, bool), bool)>,
     /// The statistics of the frame being processed, filled by the ISP that made it.
     pub(crate) stats: Statistics,
     /// The soft ISP filled [`Self::stats`] for the frame just made.
@@ -1040,6 +1046,7 @@ impl Aaa {
         Self {
             tuning,
             monochrome,
+            temporal: false,
             controller: None,
             built_for: None,
             stats: Statistics::new(
@@ -1066,6 +1073,13 @@ impl Aaa {
             },
             seed,
         }
+    }
+
+    /// Whether the back end's temporal denoise runs on the frames. A change builds the controller
+    /// again on the next step, from what it had settled on (its warm start), so spatial and colour
+    /// denoise move to the values tuned for it and the settings carry the temporal ones or none.
+    pub(crate) fn set_temporal(&mut self, on: bool) {
+        self.temporal = on;
     }
 
     /// The frame about to be made takes the statistics: one in [`Self::new`]'s `every`, counted
@@ -1113,7 +1127,8 @@ impl Aaa {
             fps_milli
         };
         if let Some(timing) = read.timing
-            && let Some(config) = camera_config(&timing, fps, self.monochrome, read.flips)
+            && let Some(config) =
+                camera_config(&timing, fps, self.monochrome, read.flips, self.temporal)
             && let Ok(mut c) = Controller::new(&self.tuning, config)
         {
             c.set_warm_start(self.seed.take());
@@ -1128,7 +1143,7 @@ impl Aaa {
                     settings.wb = [r, 1.0, b];
                 }
                 self.controller = Some(c);
-                self.built_for = Some((timing, fps, read.flips));
+                self.built_for = Some((timing, fps, read.flips, self.temporal));
                 self.first = Some(id);
                 return;
             }
@@ -1174,14 +1189,17 @@ impl Aaa {
             self.note("waiting for the sensor's ranges");
             return false;
         };
-        if self.built_for != Some((timing, fps, read.flips)) || self.controller.is_none() {
+        let built = (timing, fps, read.flips, self.temporal);
+        if self.built_for != Some(built) || self.controller.is_none() {
             // A new rate, flip orientation or mode: the loop starts again from what it had settled on.
             let warm = self
                 .controller
                 .as_ref()
                 .and_then(Controller::warm_state)
                 .or_else(|| self.seed.take());
-            let Some(config) = camera_config(&timing, fps, self.monochrome, read.flips) else {
+            let Some(config) =
+                camera_config(&timing, fps, self.monochrome, read.flips, self.temporal)
+            else {
                 self.note("the sensor's ranges give no exposure for the rate");
                 return false;
             };
@@ -1192,7 +1210,7 @@ impl Aaa {
                         Ok(start) => {
                             maybe_post_start(&start, raw, id, self.lead, link);
                             self.controller = Some(c);
-                            self.built_for = Some((timing, fps, read.flips));
+                            self.built_for = Some(built);
                             self.first = Some(id);
                         }
                         Err(e) => {
@@ -1525,7 +1543,7 @@ mod tests {
 
     #[test]
     fn the_loop_runs_within_the_rate_in_force_and_the_sensors_delays() {
-        let c = camera_config(&timing(), 120_000, false, (false, false)).expect("a config");
+        let c = camera_config(&timing(), 120_000, false, (false, false), false).expect("a config");
         assert_eq!(c.exposure_limits.1, Duration::from_micros(8_000));
         assert_eq!(c.frame_duration_limits.0, c.frame_duration_limits.1);
         assert_eq!(c.frame_duration_limits.0, Duration::from_nanos(8_333_333));
@@ -1533,10 +1551,15 @@ mod tests {
         assert_eq!(c.analogue_gain_limits, (1.0, 15.5));
         assert!(!c.monochrome);
         assert!(!c.hflip && !c.vflip);
-        let flipped = camera_config(&timing(), 120_000, true, (true, true)).expect("mono+flipped");
+        let flipped =
+            camera_config(&timing(), 120_000, true, (true, true), false).expect("mono+flipped");
         assert!(flipped.monochrome);
         assert!(flipped.hflip && flipped.vflip);
-        assert!(camera_config(&timing(), 0, false, (false, false)).is_none());
+        assert!(camera_config(&timing(), 0, false, (false, false), false).is_none());
+        assert!(!c.temporal_denoise);
+        let temporal =
+            camera_config(&timing(), 120_000, false, (false, false), true).expect("temporal");
+        assert!(temporal.temporal_denoise);
     }
 
     #[test]

@@ -118,6 +118,7 @@ isp_format = "NV12"          # output 0 (default NV12)
 isp_size = "1280x800"        # output 0's size (default: the raw frame's)
 isp_second = "NV12:640x400"  # output 1, published too (default: not published)
 isp_rotation = 90            # 0 | 90 | 180 | 270, clockwise (default 0)
+isp_temporal_denoise = true  # the back end's temporal denoise (default true)
 ```
 
 - **Which ISP:** `auto` takes the PiSP back end when the camera's chain has one that takes the
@@ -150,6 +151,14 @@ isp_rotation = 90            # 0 | 90 | 180 | 270, clockwise (default 0)
   buffer of the output's own, counted at the copy site `styx-service: rotate`; at 0 nothing is
   turned or copied. Turned formats: NV12, I420 and GREY. `set <id> rotation <degrees> 0` (or
   `isp <id> rotation=<degrees>`) changes it at run time like any output change (`Reconfigured`).
+- **Temporal denoise (`isp_temporal_denoise`, default on):** the back end opens with temporal
+  denoise's two buffers and averages each frame with the ones before, scaled by their exposure
+  ratio (exposure time x gain x flicker correction). It runs when the tuning has `[denoise.tdn]`,
+  the back end makes the frames and no other camera shares that back end (one average would mix
+  them). The 3A loop then sets spatial and colour denoise to their "with TDN" values; when it
+  does not run they take their "no TDN" ones. When asked for and not running, `isp_left_out`
+  names `denoise.tdn` and why. A back end that does not open with the buffers opens without
+  them, and `isp_reason` gives its answer. Untested on board.
 - **Colour or mono (control `colour`):** `set <id> colour mono 0` makes the processed outputs
   luma only: the ISP's colour matrix is projected onto Rec.709 luma where each ISP uses it, so
   every output carries neutral chroma. No copy, no reconnect; `colour` brings colour back. Not

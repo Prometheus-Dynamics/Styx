@@ -415,6 +415,13 @@ fn a_full_tuning_stays_on_the_back_end_and_names_what_it_leaves_out() {
         field(&line, "isp_left_out").is_some_and(|t| t.starts_with("denoise.dpc_(")),
         "DPC named as left out: {line}"
     );
+    // The tuning has `[denoise.tdn]`, the back end opened with temporal denoise's buffers and no
+    // other camera shares it: temporal denoise is not named as left out, and every frame asked
+    // for is still made (a job the block refused would be counted below).
+    assert!(
+        field(&line, "isp_left_out").is_some_and(|t| !t.contains("denoise.tdn")),
+        "temporal denoise runs: {line}"
+    );
     let (made, asked) = field(&line, "isp_made")
         .and_then(|v| v.split_once('/'))
         .map(|(a, b)| (a.parse::<u64>().unwrap(), b.parse::<u64>().unwrap()))
