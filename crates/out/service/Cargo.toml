@@ -18,6 +18,8 @@ styx-native-controls = { path = "../../camera/native-controls" }
 styx-native-run = { path = "../../camera/native-run" }
 styx-select = { path = "../../camera/select" }
 styx-socket = { path = "../socket" }
+# Turning the processed pictures (`isp_rotation`): the rotate kernels.
+styx-simd = { path = "../../core/simd" }
 # The processed stream (`isp`): the PiSP back end, the soft ISP and their settings.
 styx-pisp = { path = "../../isp/pisp" }
 styx-soft = { path = "../../isp/soft" }

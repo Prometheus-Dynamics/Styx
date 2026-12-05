@@ -136,8 +136,19 @@ pub enum SetControlTarget {
     DeviceReal { id: u32, value: f32 },
 }
 
-/// Arguments for [`ACTION_SET_CONTROL`].
+/// Arguments for [`ACTION_SET_CONTROL`]. Three forms are taken:
+///
+/// - tagged: `{"camera", "kind": "named", "name", "value": "<text>"}`, `{"camera", "kind":
+///   "device", "id", "value": <int>}` or `{"camera", "kind": "device_real", "id", "value":
+///   <float>}`;
+/// - by name: `{"camera", "name", "value": {"kind": "bool"|"int"|"float"|"text"|"auto", "value"}}`
+///   or with a bare value (`true`, `12`, `1.5`, `"mono"`);
+/// - by device id: `{"camera", "id", "value": ...}` the same way.
+///
+/// A bool is `on` or `off`, a number its decimal text, `auto` the word. `frame` is optional
+/// everywhere.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SetControlWire")]
 pub struct SetControlAsk {
     #[serde(default)]
     pub camera: String,
@@ -146,6 +157,142 @@ pub struct SetControlAsk {
     /// Frame number from which the update applies (0 = immediate / next frame).
     #[serde(default)]
     pub frame: u64,
+}
+
+/// What [`SetControlAsk`] is read from.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum SetControlWire {
+    Tagged {
+        #[serde(default)]
+        camera: String,
+        #[serde(flatten)]
+        target: SetControlTarget,
+        #[serde(default)]
+        frame: u64,
+    },
+    Named {
+        #[serde(default)]
+        camera: String,
+        name: String,
+        value: ValueWire,
+        #[serde(default)]
+        frame: u64,
+    },
+    Device {
+        #[serde(default)]
+        camera: String,
+        id: u32,
+        value: ValueWire,
+        #[serde(default)]
+        frame: u64,
+    },
+}
+
+/// A control's value: tagged (`{"kind", "value"}`) or bare.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ValueWire {
+    Tagged(TaggedValue),
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+enum TaggedValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Auto,
+}
+
+impl ValueWire {
+    /// The value as `set` takes it: `on`/`off`, a number, a word, or `auto`.
+    fn text(self) -> String {
+        match self {
+            Self::Tagged(TaggedValue::Bool(b)) | Self::Bool(b) => {
+                if b { "on" } else { "off" }.to_string()
+            }
+            Self::Tagged(TaggedValue::Int(n)) | Self::Int(n) => n.to_string(),
+            Self::Tagged(TaggedValue::Float(x)) | Self::Float(x) => x.to_string(),
+            Self::Tagged(TaggedValue::Text(t)) | Self::Text(t) => t,
+            Self::Tagged(TaggedValue::Auto) => "auto".to_string(),
+        }
+    }
+}
+
+impl TryFrom<SetControlWire> for SetControlAsk {
+    type Error = String;
+
+    fn try_from(wire: SetControlWire) -> Result<Self, String> {
+        Ok(match wire {
+            SetControlWire::Tagged {
+                camera,
+                target,
+                frame,
+            } => Self {
+                camera,
+                target,
+                frame,
+            },
+            SetControlWire::Named {
+                camera,
+                name,
+                value,
+                frame,
+            } => Self {
+                camera,
+                target: SetControlTarget::Named {
+                    name,
+                    value: value.text(),
+                },
+                frame,
+            },
+            SetControlWire::Device {
+                camera,
+                id,
+                value,
+                frame,
+            } => {
+                let target = match value {
+                    ValueWire::Tagged(TaggedValue::Float(x)) | ValueWire::Float(x) => {
+                        SetControlTarget::DeviceReal {
+                            id,
+                            value: x as f32,
+                        }
+                    }
+                    ValueWire::Tagged(TaggedValue::Bool(b)) | ValueWire::Bool(b) => {
+                        SetControlTarget::Device {
+                            id,
+                            value: i64::from(b),
+                        }
+                    }
+                    ValueWire::Tagged(TaggedValue::Int(n)) | ValueWire::Int(n) => {
+                        SetControlTarget::Device { id, value: n }
+                    }
+                    ValueWire::Tagged(TaggedValue::Text(t)) | ValueWire::Text(t) => {
+                        let value = t
+                            .trim()
+                            .parse::<i64>()
+                            .map_err(|_| format!("device control {id}: {t:?} is not a number"))?;
+                        SetControlTarget::Device { id, value }
+                    }
+                    ValueWire::Tagged(TaggedValue::Auto) => {
+                        return Err(format!("device control {id} takes a number, not auto"));
+                    }
+                };
+                Self {
+                    camera,
+                    target,
+                    frame,
+                }
+            }
+        })
+    }
 }
 
 /// Output 0 size choice for [`SetIspOutputsAsk`].
@@ -812,5 +959,97 @@ const fn device_kind_name(kind: DeviceKind) -> &'static str {
         DeviceKind::Float => "float",
         DeviceKind::Rect => "rect",
         DeviceKind::Other => "other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(json: &str) -> SetControlAsk {
+        serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"))
+    }
+
+    fn named(json: &str) -> (String, String) {
+        match ask(json).target {
+            SetControlTarget::Named { name, value } => (name, value),
+            other => panic!("{json}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_cameras_page_shape_is_read_by_name() {
+        let pairs = [
+            (
+                r#"{"camera":"c","name":"rotation","value":{"kind":"int","value":90}}"#,
+                ("rotation", "90"),
+            ),
+            (
+                r#"{"camera":"c","name":"colour","value":{"kind":"text","value":"mono"}}"#,
+                ("colour", "mono"),
+            ),
+            (
+                r#"{"camera":"c","name":"h_flip","value":{"kind":"bool","value":true}}"#,
+                ("h_flip", "on"),
+            ),
+            (
+                r#"{"camera":"c","name":"ev","value":{"kind":"float","value":-0.5}}"#,
+                ("ev", "-0.5"),
+            ),
+            (
+                r#"{"camera":"c","name":"exposure","value":{"kind":"auto"}}"#,
+                ("exposure", "auto"),
+            ),
+            (
+                r#"{"camera":"c","name":"exposure","value":"auto"}"#,
+                ("exposure", "auto"),
+            ),
+            (r#"{"camera":"c","name":"gain","value":4}"#, ("gain", "4")),
+        ];
+        for (json, (name, value)) in pairs {
+            assert_eq!(named(json), (name.to_string(), value.to_string()), "{json}");
+            assert_eq!(ask(json).camera, "c");
+        }
+    }
+
+    #[test]
+    fn the_tagged_shape_still_reads() {
+        let a =
+            ask(r#"{"camera":"c","kind":"named","name":"saturation","value":"1.25","frame":7}"#);
+        assert_eq!(a.frame, 7);
+        assert_eq!(
+            a.target,
+            SetControlTarget::Named {
+                name: "saturation".to_string(),
+                value: "1.25".to_string()
+            }
+        );
+        let d = ask(r#"{"camera":"c","kind":"device","id":9963776,"value":3}"#);
+        assert_eq!(
+            d.target,
+            SetControlTarget::Device {
+                id: 9_963_776,
+                value: 3
+            }
+        );
+    }
+
+    #[test]
+    fn device_controls_are_read_by_id() {
+        let int = ask(r#"{"camera":"c","id":12,"value":{"kind":"int","value":5}}"#);
+        assert_eq!(int.target, SetControlTarget::Device { id: 12, value: 5 });
+        let flag = ask(r#"{"camera":"c","id":12,"value":{"kind":"bool","value":true}}"#);
+        assert_eq!(flag.target, SetControlTarget::Device { id: 12, value: 1 });
+        let real = ask(r#"{"camera":"c","id":12,"value":{"kind":"float","value":0.5}}"#);
+        assert_eq!(
+            real.target,
+            SetControlTarget::DeviceReal { id: 12, value: 0.5 }
+        );
+        assert!(
+            serde_json::from_str::<SetControlAsk>(
+                r#"{"camera":"c","id":12,"value":{"kind":"auto"}}"#
+            )
+            .is_err()
+        );
     }
 }

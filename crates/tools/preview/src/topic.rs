@@ -226,6 +226,7 @@ impl Output for OrionOut {
             dropped,
             meta,
             jpeg_len: len as u32,
+            capture_wall_ns: wall_clock_of(frame.timestamp_ns()),
         }
         .write(head);
         let live = self.live.as_mut().ok_or(Failure::Publish)?;
@@ -256,4 +257,17 @@ impl Output for OrionOut {
             .as_ref()
             .map_or(0, |live| live.publisher.subscribers() as usize)
     }
+}
+
+/// `monotonic_ns` (`CLOCK_MONOTONIC`) on the wall clock (`CLOCK_REALTIME` ns since 1970): the wall
+/// clock now, less the time since. 0 for 0, or a wall clock before 1970.
+fn wall_clock_of(monotonic_ns: u64) -> u64 {
+    if monotonic_ns == 0 {
+        return 0;
+    }
+    let since = SampleTime::now().as_nanos().saturating_sub(monotonic_ns);
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .saturating_sub(since)
 }

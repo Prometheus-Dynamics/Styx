@@ -60,7 +60,7 @@ A line protocol on `<socket_dir>/control.sock` (the full table is in
 | `start <id>` / `stop <id>` | the manual on and off |
 | `modes <id>` | the sensor's modes: size, bit depth, format and the rate of each mode's shortest frame, the one in force marked `current`. A V4L2 camera lists its node's formats and sizes: a `mode` line per listed size, a `range` line per stepwise or continuous range (see below) |
 | `mode <id> <W>x<H>[@fps] [format]` | switches the sensor mode, or a V4L2 node's size, at run time; answered once the new mode's first frame is published |
-| `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off]` | changes the processed outputs at run time; keys left out stay as they are |
+| `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off] [rotation=0\|90\|180\|270]` | changes the processed outputs at run time; keys left out stay as they are |
 
 ### Run-time mode switches
 
@@ -117,8 +117,8 @@ reconfigured, and the node opens again in the new size. What it takes:
 ### Run-time output changes
 
 `isp` changes a camera's processed outputs: output 0's format (`format=`) and size (`size=`,
-`raw` for the sensor's), and output 1 (`second=<fourcc>:<W>x<H>`, or `off`). Keys left out keep
-the outputs in force.
+`raw` for the sensor's), output 1 (`second=<fourcc>:<W>x<H>`, or `off`) and the clockwise turn of
+both (`rotation=`, also the control `rotation`). Keys left out keep the outputs in force.
 
 - **Checked first:** the ISP in force must make the outputs. The back end's library takes the
   geometry, the soft ISP makes full or half size, and each output has a layout. A second output
@@ -240,6 +240,11 @@ source of truth:
   `styx.switch_mode`, `styx.set_isp_outputs`, `styx.set_preview`, `styx.start`, `styx.stop`, and
   recording to a `.styxrec` file with `styx.record.start`, `styx.record.stop` and
   `styx.record.status`.
+- **`styx.set_control`** takes `{camera, name, value, frame?}` or `{camera, id, value, frame?}`
+  (a device control). `value` is `{"kind": "bool"|"int"|"float"|"text"|"auto", "value": ..}` or
+  a bare JSON value; the old `{camera, kind: "named", name, value: "<text>"}` still reads. The
+  value set reads back from `styx.controls` (`value=`). Cameras with a processed stream also list
+  `rotation` (`0|90|180|270`) and `colour` (`colour|mono`).
 - **Failure rule:** when Orion is away or restarts, the bridge retries with a backoff of 250 ms
   to 5 s and never gives up.
 

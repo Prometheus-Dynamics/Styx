@@ -62,6 +62,7 @@ use crate::be_hub::{BackEndHandle, BackEndHub};
 use crate::config::{IspMode, IspOutputs, IspPlan};
 use crate::isp_switch::{Route, Switcher};
 use crate::slot::Slot;
+use crate::turn::Rotation;
 
 /// Raw frames waiting for the ISP thread at most.
 pub(crate) const HANDOFF: usize = 2;
@@ -419,6 +420,12 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
     let published = 1 + usize::from(plan.output1.is_some());
     for output in &made[..published] {
         layouts_of(output)?;
+        if plan.rotation != Rotation::R0 && !crate::turn::turns(output.media.code) {
+            return Err(format!(
+                "rotation {} turns NV12, I420 or GREY outputs, not {}",
+                plan.rotation, output.media.code
+            ));
+        }
     }
     if published == 2 {
         let (first, second) = (&made[0].media.resolution, &made[1].media.resolution);
@@ -537,6 +544,18 @@ struct Out {
     shadow: Vec<Option<FrameLease<()>>>,
     producer: Producer<()>,
     generation: u64,
+    /// With a rotation, the turned pictures' buffers: the producer publishes from these, and the
+    /// ISP's picture is let go as soon as it is turned.
+    turn: Option<Turn>,
+}
+
+/// An output's turned pictures (see `turn`): the rotation, the turned format and layouts, and the
+/// pool the producer publishes from.
+struct Turn {
+    rotation: Rotation,
+    media: MediaFormat,
+    layouts: Layouts,
+    pool: FramePool<()>,
 }
 
 impl Out {
@@ -554,7 +573,9 @@ impl Out {
     }
 
     /// Publishes the picture with its metadata `blob`, stamped [`Hop::Queued`] now, and offers it
-    /// to the camera's preview (`meta` is the raw frame's) when it shows this output.
+    /// to the camera's preview (`meta` is the raw frame's) when it shows this output. With a
+    /// rotation the picture is turned first, into a buffer of the turn's pool, and the ISP's
+    /// buffer is let go; with no turned buffer free the picture is dropped and counted.
     fn publish(
         &mut self,
         lease: FrameLease<()>,
@@ -562,6 +583,37 @@ impl Out {
         slot: &Slot,
         #[cfg_attr(not(feature = "preview"), allow(unused_variables))] meta: &FrameMetadata,
     ) {
+        let lease = match &self.turn {
+            None => lease,
+            Some(turn) => {
+                let turned = (0..turn.pool.buffers())
+                    .find(|&i| turn.pool.is_free(i))
+                    .and_then(|i| {
+                        let entry = FrameEntry::new(
+                            lease.id(),
+                            lease.timestamp_ns(),
+                            turn.media,
+                            turn.layouts,
+                        );
+                        turn.pool.acquire_at(i, entry).ok()
+                    })
+                    .and_then(|mut out| {
+                        crate::turn::turn(&lease, &mut out, &turn.layouts, turn.rotation)
+                            .ok()
+                            .map(|()| out)
+                    });
+                drop(lease);
+                match turned {
+                    Some(out) => out,
+                    None => {
+                        self.producer.reclaim();
+                        self.release();
+                        slot.isp_published(self.k, true, self.producer.stats().readers);
+                        return;
+                    }
+                }
+            }
+        };
         #[cfg(feature = "preview")]
         if let Some(preview) = &slot.preview {
             preview.offer(self.k, &lease, meta);
@@ -577,9 +629,14 @@ impl Out {
     /// Recomputes `keep` and `reserve` for `members` cameras sharing `self.be` back-end buffers so
     /// every active camera keeps its newest frame while leaving buffers free for alternating jobs.
     fn apply_be_share(&mut self, members: usize) {
-        let buffers = self.pool.buffers();
-        let be_share = self.be / members.max(1);
-        let smaller = [be_share, self.soft]
+        // A turned output publishes from its turn's pool, whose buffers are all its own: the
+        // back end's buffers are let go as soon as each picture is turned.
+        let (buffers, be, soft) = match &self.turn {
+            Some(turn) => (turn.pool.buffers(), 0, turn.pool.buffers()),
+            None => (self.pool.buffers(), self.be, self.soft),
+        };
+        let be_share = be / members.max(1);
+        let smaller = [be_share, soft]
             .into_iter()
             .filter(|&n| n > 0)
             .min()
@@ -642,6 +699,8 @@ struct Stage {
     /// they moved: see `aaa::moved`).
     aaa: Option<crate::aaa::Aaa>,
     soft_applied: IspSettings,
+    /// Whether the soft ISP has the luma-only colour matrix now (`Slot::mono`).
+    soft_mono: bool,
     /// The ISP's pace against the camera's, for `isp_short`.
     pace: Pace,
     /// Whether the status shows a soft fallback now (`isp_fallback`).
@@ -848,6 +907,66 @@ fn soft_buffer(len: usize) -> Result<Box<dyn BufferMemory>, String> {
         .map_err(|e| format!("isp: soft buffer: {e}"))
 }
 
+/// Output `k`'s turned pictures: the turned format and layouts, and [`SOFT_BUFFERS`] buffers of
+/// their size.
+fn turn_for(k: usize, output: &Output, rotation: Rotation) -> Result<Turn, String> {
+    if !crate::turn::turns(output.media.code) {
+        return Err(format!(
+            "isp: rotation {rotation} turns NV12, I420 or GREY outputs, not {} (output {k})",
+            output.media.code
+        ));
+    }
+    let media = crate::turn::turned(output.media, rotation)
+        .ok_or_else(|| format!("isp: output {k} turned has no size"))?;
+    let turned = Output {
+        media,
+        stride_align: output.stride_align,
+    };
+    let layouts = layouts_of(&turned)?;
+    let span = layouts
+        .span()
+        .ok_or_else(|| format!("isp: output {k} turned has no size"))?;
+    let memories = (0..SOFT_BUFFERS)
+        .map(|_| soft_buffer(span))
+        .collect::<Result<Vec<_>, _>>()?;
+    let pool = FramePool::new(BufferSize::new(span, 0), memories)
+        .map_err(|e| format!("isp: output {k} turned pool: {e:?}"))?;
+    Ok(Turn {
+        rotation,
+        media,
+        layouts,
+        pool,
+    })
+}
+
+/// `ccm` with every row the luma of its output (Rec. 709 weights, the primaries the matrix aims
+/// at): red, green and blue come out equal, so the ISP's YUV has neutral chroma and its RGB is
+/// grey, on every ISP that applies the matrix.
+fn luma_only(ccm: &styx_aaa::Matrix3) -> styx_aaa::Matrix3 {
+    const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
+    let row: [f64; 3] =
+        std::array::from_fn(|c| LUMA[0] * ccm[c] + LUMA[1] * ccm[3 + c] + LUMA[2] * ccm[6 + c]);
+    [
+        row[0], row[1], row[2], row[0], row[1], row[2], row[0], row[1], row[2],
+    ]
+}
+
+/// Gives the soft ISP `settings`, with the luma-only colour matrix when `mono`. `settings` is
+/// as it was on return.
+fn soft_apply(
+    soft: &mut SoftIspStage,
+    settings: &mut IspSettings,
+    mono: bool,
+) -> Result<(), String> {
+    let colour = settings.ccm;
+    if mono {
+        settings.ccm = luma_only(&colour);
+    }
+    let applied = soft.apply(settings).map_err(|e| e.to_string());
+    settings.ccm = colour;
+    applied
+}
+
 /// Searches the configured tuning directories, `STYX_TUNING_PATH`, `/etc/styx/tuning`, and the
 /// bundled directory for `requested`.
 pub(crate) fn find_tuning(tuning_dirs: &[PathBuf], requested: Option<&str>) -> styx_tuning::Found {
@@ -977,6 +1096,7 @@ impl Stage {
             plan,
             mode: plan.mode,
             soft_applied,
+            soft_mono: false,
             pace: Pace::default(),
             fallback_shown: false,
             left_out_shown: styx_pisp::LeftOut::default(),
@@ -1036,7 +1156,14 @@ impl Stage {
             }
             let pool = FramePool::new(BufferSize::new(span, 0), memories)
                 .map_err(|e| format!("isp: output {k} pool: {e:?}"))?;
-            let producer = Producer::with_pool(pool.clone(), HISTORY)
+            let turn = match self.plan.rotation {
+                Rotation::R0 => None,
+                rotation => Some(turn_for(k, output, rotation)?),
+            };
+            let published = turn
+                .as_ref()
+                .map_or_else(|| pool.clone(), |t| t.pool.clone());
+            let producer = Producer::with_pool(published, HISTORY)
                 .map_err(|e| format!("isp: output {k} producer: {e}"))?;
             let generation = crate::worker::next_generation();
             let mut out = Out {
@@ -1049,6 +1176,7 @@ impl Stage {
                 shadow: (0..be).map(|_| None).collect(),
                 producer,
                 generation,
+                turn,
             };
             out.apply_be_share(members);
             self.outs.push(out);
@@ -1316,7 +1444,7 @@ impl Stage {
             if let Some(soft) = self.soft.as_mut()
                 && crate::aaa::moved(&self.soft_applied, &self.settings)
             {
-                match soft.apply(&self.settings) {
+                match soft_apply(soft, &mut self.settings, self.soft_mono) {
                     Ok(()) => self.soft_applied.clone_from(&self.settings),
                     Err(e) => {
                         self.reason.clear();
@@ -1378,7 +1506,15 @@ impl Stage {
             None
         };
         let counted = stats.is_some();
-        let job = be.run_job(raw, geometry, &self.settings, exposure, stats)?;
+        // `colour = mono`: this job's colour matrix gives every channel the luma; the 3A loop's
+        // own matrix stays in `settings` for the next.
+        let colour = self.settings.ccm;
+        if slot.mono.load(std::sync::atomic::Ordering::Relaxed) {
+            self.settings.ccm = luma_only(&colour);
+        }
+        let job = be.run_job(raw, geometry, &self.settings, exposure, stats);
+        self.settings.ccm = colour;
+        let job = job?;
         self.be_stats_counted = counted;
         let mut meta = *raw.meta();
         meta.hops.set(Hop::IspDone, styx_socket::clock_ns());
@@ -1407,6 +1543,22 @@ impl Stage {
 
     /// The frame through the soft ISP, published on every output. `false` when it was not made.
     fn soft_frame(&mut self, raw: &FrameLease<FrameMetadata>, slot: &Slot) -> bool {
+        let mono = slot.mono.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(soft) = self.soft.as_mut()
+            && mono != self.soft_mono
+        {
+            // The colour control moved: the soft ISP takes the settings in force with or without
+            // the luma-only matrix. Only on a change.
+            match soft_apply(soft, &mut self.settings, mono) {
+                Ok(()) => self.soft_mono = mono,
+                Err(e) => {
+                    self.reason.clear();
+                    self.reason.push_str("soft ISP: settings: ");
+                    self.reason.push_str(&e);
+                    self.reason_at_ns = styx_socket::clock_ns();
+                }
+            }
+        }
         let Some(stage) = self.soft.as_mut() else {
             return false;
         };
@@ -1722,6 +1874,7 @@ mod pace_tests {
                 code: styx_format::FourCc::NV12,
                 size,
             }),
+            rotation: Rotation::R0,
             policy: crate::isp_switch::SwitchPolicy::default(),
             stats: StatsSampling::default(),
         };

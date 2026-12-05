@@ -256,7 +256,18 @@ Linux-only.
 `[camera.<id>.preview]` (styx-service feature `preview`; the camera needs `isp`) has the service
 run a `Preview` on one processed output and publish it as an Orion topic, one sample per JPEG (a
 header with the frame's size, time, sequence, dropped count, delivered rate, exposure and gain,
-then the JPEG). Nothing is encoded while the topic has no subscriber. Every key is optional:
+then the JPEG). Nothing is encoded while the topic has no subscriber.
+
+The header (`PreviewHeader`, version 2, 64 bytes; its length is at bytes 6..8, so read past it by
+that length) carries the capture time twice: bytes 16..24 on the board's `CLOCK_MONOTONIC`, and
+bytes 56..64 (`capture_wall_ns`) on its wall clock (`CLOCK_REALTIME`, 0 when unknown). Latency
+from capture to display:
+
+- on the board: monotonic now minus bytes 16..24;
+- anywhere else: `wall_now + offset_ns - capture_wall_ns`, with `offset_ns` from Orion's clock
+  (`Orion::clock()`, the board's wall clock minus the client's).
+
+A version-1 header (56 bytes) still reads, with `capture_wall_ns` 0. Every key is optional:
 
 | Key | Meaning | Range, default |
 |---|---|---|

@@ -443,6 +443,9 @@ pub struct Slot {
     /// asks, cleared by the worker or the ISP thread as it answers. A second is refused while it
     /// is set.
     pub(crate) switching: AtomicBool,
+    /// The processed pictures in luma only (the `colour` control set to `mono`): the ISP's colour
+    /// matrix gives every channel the picture's luma, so its YUV has neutral chroma. No copy.
+    pub(crate) mono: AtomicBool,
     /// The processed outputs set at run time (`isp`), `None` while the config's hold. Kept
     /// through failures and returns, until the service restarts.
     pub(crate) isp_outputs: Mutex<Option<crate::config::IspOutputs>>,
@@ -584,6 +587,7 @@ impl Slot {
             modes: Mutex::new(Vec::new()),
             sizes: Mutex::new(Vec::new()),
             switching: AtomicBool::new(false),
+            mono: AtomicBool::new(false),
             isp_outputs: Mutex::new(None),
             native_prefs: Mutex::new(NativePrefs::default()),
             #[cfg(feature = "preview")]

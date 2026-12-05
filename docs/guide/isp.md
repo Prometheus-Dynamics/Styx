@@ -117,6 +117,7 @@ isp = "auto"                 # auto | pisp | soft | none
 isp_format = "NV12"          # output 0 (default NV12)
 isp_size = "1280x800"        # output 0's size (default: the raw frame's)
 isp_second = "NV12:640x400"  # output 1, published too (default: not published)
+isp_rotation = 90            # 0 | 90 | 180 | 270, clockwise (default 0)
 ```
 
 - **Which ISP:** `auto` takes the PiSP back end when the camera's chain has one that takes the
@@ -143,6 +144,16 @@ isp_second = "NV12:640x400"  # output 1, published too (default: not published)
   the outputs without a restart. Only the processed sockets end (`Reconfigured`), the back end
   keeps its session, and 3A carries on (see
   [ways-out.md](ways-out.md#run-time-output-changes)).
+- **Rotation (`isp_rotation`, control `rotation`):** the processed pictures are turned clockwise
+  by 0, 90, 180 or 270 degrees in Styx, so every processed reader and the preview see the same
+  turned picture. A quarter turn swaps the outputs' width and height. The turn is one pass into a
+  buffer of the output's own, counted at the copy site `styx-service: rotate`; at 0 nothing is
+  turned or copied. Turned formats: NV12, I420 and GREY. `set <id> rotation <degrees> 0` (or
+  `isp <id> rotation=<degrees>`) changes it at run time like any output change (`Reconfigured`).
+- **Colour or mono (control `colour`):** `set <id> colour mono 0` makes the processed outputs
+  luma only: the ISP's colour matrix is projected onto Rec.709 luma where each ISP uses it, so
+  every output carries neutral chroma. No copy, no reconnect; `colour` brings colour back. Not
+  kept across a service restart.
 - **The input copy:** the back end's input is one copy of the raw frame, counted at the copy site
   `pisp-be-input` with the bytes read and written.
 - **Shared PiSP back end (`BE-FAIRNESS`):** when several cameras share one physical PiSP back end

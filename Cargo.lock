@@ -4904,6 +4904,7 @@ dependencies = [
  "styx-record",
  "styx-select",
  "styx-settings",
+ "styx-simd",
  "styx-socket",
  "styx-soft",
  "styx-tuning",

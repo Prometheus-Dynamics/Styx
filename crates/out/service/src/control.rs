@@ -13,10 +13,12 @@
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
 //! | `frame <id>` | `frame id=.. timestamp_ns=.. exposure_us=.. gain_milli=..` for the last frame, then `ok` (`err` before any frame) |
 //! | `set <id> <control> <value> <frame>` | `ok` once the backend took the update. `<value>` is a number, `auto`, `on` or `off`. The update applies from `<frame>`. With `aaa`, `<control>` may also be one of the 3A loop's (`ae`, `ev`, `ae_exposure_max_us`, `ae_gain_max`, `awb`, `red_gain`, `blue_gain`, `colour_temperature`, `flicker`, `brightness`: from the next frame the loop processes); `exposure` and `gain` with a number are manual from `<frame>`, and `auto` gives them back to the loop |
+//! | `set <id> rotation <0\|90\|180\|270> 0` | the processed pictures turned clockwise (`isp <id> rotation=..`; the processed sockets end as reconfigured), then `ok` |
+//! | `set <id> colour <colour\|mono> 0` | the processed pictures in colour or in luma only (the ISP's colour matrix; no copy, no reconnect), then `ok` |
 //! | `start <id>` / `stop <id>` | `ok`. Starts or stops the camera by hand |
 //! | `modes <id>` | one `mode <i> <W>x<H> max_fps=.. bits=.. format=..[ current]` line per sensor mode (`max_fps` is its shortest frame's rate), then `ok`. A native camera lists them once it has opened. A V4L2 camera lists its node's formats and sizes once it has opened: a `mode` line per listed size (`max_fps` is the shortest interval's rate) and a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..[ current]` line per stepwise or continuous range (`max_fps` at its smallest size); `-` is a value the driver or the format does not give (no interval, a compressed format's bits). A recording and libcamera answer `err` |
 //! | `mode <id> <W>x<H>[@fps] [format]` | a run-time mode switch (see `mode`): `switched mode=.. size=.. fps=.. format=.. generation=.. aaa=<seeded\|cold\|off>` once the new mode's first frame is published, then `ok`; on a camera not streaming, `pending size=.. fps=.. format=..` then `ok` (its next start takes it). Refused (`err`, nothing changes) for a size, format or rate no listed mode has, for a recording, and while a switch is in progress (`is switching`); a mode that does not start answers `err mode .. did not start: <why>; back on <mode before>` and the camera streams on in the mode before |
-//! | `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off]` | a run-time change of the processed outputs (see `isp`): keys left out stay as they are. `isp-changed output0=.. output1=.. generation=<g0>[,<g1>] aaa=<kept\|off>` once the new outputs run, then `ok`; `unchanged ..` then `ok` when nothing differs; on a camera whose processed stream is not running, `pending output0=.. output1=..` then `ok` (its next start takes them). Only the processed sockets end (`Reconfigured`); the raw socket and 3A carry on. Refused (`err`, nothing changes) on a camera with no processed stream, for a second output larger than the first, for outputs the ISP in force cannot make (`err isp: <why>; nothing changed (<outputs in force>)`), and while a switch is in progress (`is switching`). Outputs that pass the check but do not start answer `err isp .. did not start: <why>; back on <outputs before>`. The change lasts until the service restarts; the config file is not rewritten |
+//! | `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off] [rotation=<0\|90\|180\|270>]` | a run-time change of the processed outputs (see `isp`): keys left out stay as they are. `isp-changed output0=.. output1=.. generation=<g0>[,<g1>] aaa=<kept\|off>` once the new outputs run, then `ok`; `unchanged ..` then `ok` when nothing differs; on a camera whose processed stream is not running, `pending output0=.. output1=..` then `ok` (its next start takes them). Only the processed sockets end (`Reconfigured`); the raw socket and 3A carry on. Refused (`err`, nothing changes) on a camera with no processed stream, for a second output larger than the first, for outputs the ISP in force cannot make (`err isp: <why>; nothing changed (<outputs in force>)`), and while a switch is in progress (`is switching`). Outputs that pass the check but do not start answer `err isp .. did not start: <why>; back on <outputs before>`. The change lasts until the service restarts; the config file is not rewritten |
 //!
 //! `mode_asked` is the mode asked at run time (`-` for the config's) and `switches` the switches
 //! that started their new mode. `isp_out0` and `isp_out1` are the processed outputs in force
@@ -279,6 +281,12 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
                 "preview_fps_milli" | "preview_max_width" | "preview_quality"
             ) {
                 return with_slot(shared, id, |slot| set_preview_control(slot, control, value));
+            }
+            if *control == "rotation" {
+                return with_slot(shared, id, |slot| set_rotation(slot, value));
+            }
+            if *control == "colour" {
+                return with_slot(shared, id, |slot| set_colour(slot, value));
             }
             let standard = control_named(control);
             if crate::aaa::NAMES.contains(control) && standard.is_none() {
@@ -721,8 +729,11 @@ fn change_isp(slot: &Slot, keys: &[&str]) -> Vec<String> {
                     clip(v)
                 )),
             },
+            Some(("rotation", v)) => crate::turn::Rotation::parse(v)
+                .map(|r| asked.rotation = r)
+                .ok_or_else(|| format!("err rotation={} is not 0, 90, 180 or 270", clip(v))),
             _ => Err(format!(
-                "err isp takes format=, size= and second=, not {}",
+                "err isp takes format=, size=, second= and rotation=, not {}",
                 clip(key)
             )),
         };
@@ -760,6 +771,63 @@ fn change_isp(slot: &Slot, keys: &[&str]) -> Vec<String> {
         // The ISP thread clears the flag when it answers.
         Err(mpsc::RecvTimeoutError::Timeout) => vec!["err the camera did not answer".to_string()],
     }
+}
+
+/// `set <id> rotation <degrees> <frame>`: the processed pictures turned (`isp <id> rotation=..`).
+/// The frame is not used: a turn changes the outputs' size, so it starts with the next picture.
+fn set_rotation(slot: &Slot, value: &str) -> Vec<String> {
+    let mut answer = change_isp(slot, &[&format!("rotation={value}")]);
+    if answer.last().is_some_and(|l| l == "ok") {
+        slot.controls_changed();
+        // `set` answers `ok` alone; the change's line is `isp`'s.
+        answer = vec!["ok".to_string()];
+    }
+    answer
+}
+
+/// `set <id> colour <colour|mono> <frame>`: the processed pictures in colour or in luma only,
+/// from the next picture made.
+fn set_colour(slot: &Slot, value: &str) -> Vec<String> {
+    if !matches!(slot.settings.isp_plan(), Ok(Some(_))) {
+        return vec![format!(
+            "err camera {} has no processed stream (isp is not set)",
+            clip(&slot.id)
+        )];
+    }
+    let mono = match value {
+        "colour" | "color" => false,
+        "mono" => true,
+        _ => return vec!["err colour takes colour or mono".to_string()],
+    };
+    slot.mono.store(mono, Ordering::Relaxed);
+    slot.controls_changed();
+    vec!["ok".to_string()]
+}
+
+/// The processed stream's own controls as `control` lines (`rotation`, `colour`), when the camera
+/// has one: menus, with the value in force.
+fn processed_lines(slot: &Slot) -> Vec<String> {
+    let Ok(Some(plan)) = slot.settings.isp_plan() else {
+        return Vec::new();
+    };
+    let rotation = slot
+        .isp_outputs_asked()
+        .map_or(plan.rotation, |o| o.rotation);
+    let colour = if slot.mono.load(Ordering::Relaxed) {
+        "mono"
+    } else {
+        "colour"
+    };
+    vec![
+        format!(
+            "control rotation unit=deg range={} step=unknown default={} effective=unknown auto=false access=read_write value={rotation}",
+            crate::turn::Rotation::MENU,
+            plan.rotation
+        ),
+        format!(
+            "control colour unit=- range=colour|mono step=unknown default=colour effective=unknown auto=false access=read_write value={colour}"
+        ),
+    ]
 }
 
 fn controls(slot: &Slot) -> Vec<String> {
@@ -800,6 +868,7 @@ fn controls(slot: &Slot) -> Vec<String> {
         out.extend(aaa_lines(slot));
     }
     out.extend(preview_lines(slot));
+    out.extend(processed_lines(slot));
     let test_pattern_labels = slot.test_pattern_labels();
     for device in &info.device {
         out.extend(device_lines(device, &test_pattern_labels));
@@ -1024,6 +1093,7 @@ fn copy_lines() -> Vec<String> {
         .iter()
         .copied()
         .chain(styx_v4l2::copy_counters().iter().copied())
+        .chain(std::iter::once(&crate::turn::ROTATE))
         .map(|c| {
             // The site is last, as free text: it may hold spaces.
             format!(
@@ -2401,7 +2471,11 @@ mod tests {
         for (keys, why) in [
             (
                 &["width=3"][..],
-                "err isp takes format=, size= and second=, not width=3",
+                "err isp takes format=, size=, second= and rotation=, not width=3",
+            ),
+            (
+                &["rotation=45"][..],
+                "err rotation=45 is not 0, 90, 180 or 270",
             ),
             (&["size=3"][..], "err 3 is not <W>x<H>"),
             (&["size=0x4"][..], "err 0x4 is not <W>x<H>"),

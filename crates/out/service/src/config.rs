@@ -84,6 +84,8 @@
 //!                               # wait. isp_second on the soft route delays isp0 by output 1's
 //!                               # time; it is for consumers that want a second stream, not for
 //!                               # pyramids.
+//! isp_rotation = 0       # the processed pictures turned clockwise: 0, 90, 180 or 270 (default 0);
+//!                               # a turn is one counted pass per picture, NV12, I420 or GREY
 //! isp_refusals = 3       # auto: back-end refusals in a row that switch to the soft ISP
 //! isp_retry_start_ms = 250      # auto: the first wait before the back end is tried again
 //! isp_retry_cap_ms = 5000       # auto: the longest wait between tries (at most 10000)
@@ -211,6 +213,12 @@ pub struct CameraConfig {
     /// a second stream, not for pyramids.
     #[serde(default)]
     pub isp_second: Option<String>,
+    /// The processed pictures turned clockwise, in degrees: 0, 90, 180 or 270 (default 0). Every
+    /// processed socket and the preview carry the turned picture; a quarter turn swaps width and
+    /// height. A turn is one pass per picture, counted (`styx-service: rotate`), for NV12, I420
+    /// and GREY outputs. Changed at run time by the `rotation` control.
+    #[serde(default)]
+    pub isp_rotation: Option<u32>,
     /// `auto`: back-end refusals in a row that switch the camera to the soft ISP (default 3).
     #[serde(default)]
     pub isp_refusals: Option<u32>,
@@ -398,6 +406,8 @@ impl IspOutputSpec {
 pub struct IspOutputs {
     pub output0: IspOutputSpec,
     pub output1: Option<IspOutputSpec>,
+    /// The pictures turned clockwise (see [`CameraConfig::isp_rotation`]).
+    pub rotation: crate::turn::Rotation,
 }
 
 impl std::fmt::Display for IspOutputSpec {
@@ -413,8 +423,12 @@ impl std::fmt::Display for IspOutputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "output0={}", self.output0)?;
         match self.output1 {
-            Some(o) => write!(f, " output1={}", o.display_second()),
-            None => f.write_str(" output1=off"),
+            Some(o) => write!(f, " output1={}", o.display_second())?,
+            None => f.write_str(" output1=off")?,
+        }
+        match self.rotation {
+            crate::turn::Rotation::R0 => Ok(()),
+            r => write!(f, " rotation={r}"),
         }
     }
 }
@@ -425,6 +439,7 @@ impl IspPlan {
         IspOutputs {
             output0: self.output0,
             output1: self.output1,
+            rotation: self.rotation,
         }
     }
 
@@ -434,6 +449,7 @@ impl IspPlan {
         Self {
             output0: outputs.output0,
             output1: outputs.output1,
+            rotation: outputs.rotation,
             ..self
         }
     }
@@ -445,6 +461,8 @@ pub struct IspPlan {
     pub mode: IspMode,
     pub output0: IspOutputSpec,
     pub output1: Option<IspOutputSpec>,
+    /// The pictures turned clockwise.
+    pub rotation: crate::turn::Rotation,
     pub policy: crate::isp_switch::SwitchPolicy,
     /// The 3A loop's statistics.
     pub stats: StatsSampling,
@@ -623,6 +641,11 @@ impl CameraConfig {
             }
             None => None,
         };
+        let rotation = match self.isp_rotation {
+            None => crate::turn::Rotation::R0,
+            Some(d) => crate::turn::Rotation::from_degrees(d)
+                .ok_or_else(|| format!("isp_rotation: {d} is not 0, 90, 180 or 270"))?,
+        };
         let defaults = crate::isp_switch::SwitchPolicy::default();
         let ms = std::time::Duration::from_millis;
         let policy = crate::isp_switch::SwitchPolicy::new(
@@ -653,6 +676,7 @@ impl CameraConfig {
             mode,
             output0,
             output1,
+            rotation,
             policy,
             stats,
         }))

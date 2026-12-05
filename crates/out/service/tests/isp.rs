@@ -415,6 +415,8 @@ fn the_processed_stream_on_the_simulated_back_end() {
     the_outputs_change_at_run_time_and_only_the_processed_sockets_end();
     the_soft_isp_refuses_a_size_it_does_not_make_and_nothing_changes();
     a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames();
+    rotation_turns_the_processed_pictures_on_both_isps();
+    colour_mono_gives_neutral_chroma_with_no_reconnect();
 }
 
 /// Case 1: `auto` with a back end. Frames on isp0 are the back end's, in output 0's format and
@@ -1131,4 +1133,162 @@ fn a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames() {
         made_by_runs(&seen)
     );
     println!("proof: case 13 {line}");
+}
+
+/// The `control <name> ..` line of `controls <camera>`.
+fn control_line(control: &Path, name: &str) -> String {
+    let answer = ask(control, &format!("controls {CAMERA}"));
+    let prefix = format!("control {name} ");
+    answer
+        .into_iter()
+        .find(|l| l.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("no {name} control"))
+}
+
+/// The `copy` line of site `site` in `list`.
+fn copies_at(control: &Path, site: &str) -> u64 {
+    let answer = ask(control, "list");
+    let line = answer
+        .iter()
+        .find(|l| l.starts_with("copy ") && l.ends_with(&format!("site={site}")))
+        .unwrap_or_else(|| panic!("no copy line for {site}: {answer:?}"));
+    number(line, "copies")
+}
+
+/// Case 14: `set <cam> rotation <deg> 0` on the back end and on the soft ISP. The processed
+/// sockets end as reconfigured and come back turned: a quarter turn swaps width and height, a half
+/// keeps them; each turned picture is counted at the rotate site; the `rotation` control reads the
+/// turn back; a rotation that is not a right angle is refused and changes nothing; 0 turns nothing.
+fn rotation_turns_the_processed_pictures_on_both_isps() {
+    for (keys, isp, made_by) in [
+        (
+            "isp = \"auto\"\nisp_second = \"NV12:160x20\"\n",
+            "pisp",
+            MadeBy::Pisp,
+        ),
+        ("isp = \"soft\"\n", "soft", MadeBy::Soft),
+    ] {
+        let rig = Rig::start(keys);
+        rig.wait_for(isp, |l| field(l, "isp") == Some(isp));
+        let rotation = control_line(&rig.control, "rotation");
+        assert!(rotation.contains(" range=0|90|180|270 "), "{rotation}");
+        assert!(rotation.ends_with(" value=0"), "{rotation}");
+        let mut first = rig.isp_reader(0);
+        let took = take(&mut first).expect("isp0");
+        assert_eq!((took.width, took.height), (320, 40));
+
+        assert_eq!(
+            ask(&rig.control, &format!("set {CAMERA} rotation 45 0")),
+            ["err rotation=45 is not 0, 90, 180 or 270"]
+        );
+        assert_eq!(take(&mut first).expect("isp0 after a refusal").width, 320);
+
+        let before = copies_at(&rig.control, "styx-service: rotate");
+        assert_eq!(
+            ask(&rig.control, &format!("set {CAMERA} rotation 90 0")),
+            ["ok"]
+        );
+        until_reconfigured(&mut first, "isp0");
+        let mut turned = rig.isp_reader(0);
+        for _ in 0..5 {
+            let took = take(&mut turned).expect("isp0 turned");
+            assert_eq!(
+                (took.code, took.width, took.height),
+                (FourCc::NV12, 40, 320)
+            );
+            assert_eq!(took.made_by, made_by, "{}", rig.line());
+        }
+        assert!(control_line(&rig.control, "rotation").ends_with(" value=90"));
+        assert!(copies_at(&rig.control, "styx-service: rotate") >= before + 5);
+        if isp == "pisp" {
+            // Output 1 is turned too.
+            let mut second = rig.isp_reader(1);
+            let took = take(&mut second).expect("isp1 turned");
+            assert_eq!((took.width, took.height), (20, 160));
+        }
+
+        assert_eq!(
+            ask(&rig.control, &format!("set {CAMERA} rotation 180 0")),
+            ["ok"]
+        );
+        until_reconfigured(&mut turned, "isp0");
+        let mut half = rig.isp_reader(0);
+        assert_eq!(take(&mut half).expect("isp0 half turned").width, 320);
+
+        assert_eq!(
+            ask(&rig.control, &format!("set {CAMERA} rotation 0 0")),
+            ["ok"]
+        );
+        until_reconfigured(&mut half, "isp0");
+        let mut plain = rig.isp_reader(0);
+        take(&mut plain).expect("isp0 unturned");
+        let at = copies_at(&rig.control, "styx-service: rotate");
+        for _ in 0..5 {
+            assert_eq!(take(&mut plain).expect("isp0 unturned").height, 40);
+        }
+        assert_eq!(
+            copies_at(&rig.control, "styx-service: rotate"),
+            at,
+            "0 copies nothing"
+        );
+        println!("proof: case 14 {isp} {}", rig.line());
+    }
+}
+
+/// Whether every chroma sample of the NV12 frame on `reader` is neutral (128, give or take one).
+fn neutral_chroma(reader: &mut Reader) -> bool {
+    let frame = next_on(reader);
+    let lease = frame.lease();
+    let read = lease.read().expect("a readable frame");
+    let format = lease.format();
+    let (w, h) = (
+        format.resolution.width.get() as usize,
+        format.resolution.height.get() as usize,
+    );
+    let uv = read.plane(1).expect("NV12's chroma plane");
+    (0..h / 2).all(|row| {
+        uv.row_bytes(row, w)
+            .expect("a chroma row")
+            .iter()
+            .all(|&c| c.abs_diff(128) <= 1)
+    })
+}
+
+/// Case 15: `set <cam> colour mono 0` on the soft ISP. From a later frame every chroma sample is
+/// neutral, on the same reader (no reconnect); `colour` reads the choice back; `colour` again
+/// gives colour back; another word is refused.
+fn colour_mono_gives_neutral_chroma_with_no_reconnect() {
+    let rig = Rig::start("isp = \"soft\"\n");
+    rig.wait_for("isp=soft", |l| field(l, "isp") == Some("soft"));
+    assert!(control_line(&rig.control, "colour").ends_with(" value=colour"));
+    let mut reader = rig.isp_reader(0);
+    assert!(
+        (0..10).any(|_| !neutral_chroma(&mut reader)),
+        "the synthetic picture has colour to take away"
+    );
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} colour sepia 0")),
+        ["err colour takes colour or mono"]
+    );
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} colour mono 0")),
+        ["ok"]
+    );
+    assert!(control_line(&rig.control, "colour").ends_with(" value=mono"));
+    assert!(
+        (0..30).any(|_| neutral_chroma(&mut reader)),
+        "no neutral picture within 30 frames of mono"
+    );
+    for _ in 0..5 {
+        assert!(neutral_chroma(&mut reader), "a colour picture after mono");
+    }
+    assert_eq!(
+        ask(&rig.control, &format!("set {CAMERA} colour colour 0")),
+        ["ok"]
+    );
+    assert!(
+        (0..30).any(|_| !neutral_chroma(&mut reader)),
+        "no colour picture within 30 frames of colour"
+    );
+    println!("proof: case 15 {}", rig.line());
 }
