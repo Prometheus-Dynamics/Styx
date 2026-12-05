@@ -8,8 +8,9 @@ outside blocks, listed in `docs/design.md`.
 
 Each row is on the coordinator's word, in this order. The full text of each is in its section below.
 
-1. Pins: Lemnos, Daedalus and Orion move together when the coordinator sends their revisions
-   (now `daa163ae`, `842656fe`, `d409789e`).
+1. Pins: Daedalus is at `826cbeca` (round 2). Lemnos (`daa163ae`) moves to `553b481c` in one
+   commit with Orion (`d409789e`), once an Orion revision pins that Lemnos: `styx-orion` hands
+   Orion the shared-ring types, so both must take them from one Lemnos (`scripts/one-shm.py`).
 2. `PV-REPIN-CHAIN` (section F): after the pins.
 3. H6: libcamera on a CM5. Waits on Gaia's `cm5-libcamera` image and a board slot. The kit is
    staged outside the repository.
