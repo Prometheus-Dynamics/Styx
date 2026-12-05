@@ -165,6 +165,10 @@ struct LinkState {
     /// What the loop had settled on when its ISP thread last ended, for a mode switch's next
     /// attempt to start from (see `mode`). The worker drops it before any other attempt.
     warm: Option<WarmStart>,
+    /// The red and blue gains in force on the loop's last step, as multiples of green's: AWB's
+    /// when it runs, the colour temperature's when that is set. A manual `red_gain` or
+    /// `blue_gain` keeps the other one at this value.
+    wb_in_force: Option<(f64, f64)>,
 }
 
 impl Default for LinkState {
@@ -183,6 +187,7 @@ impl Default for LinkState {
             posted_gain: false,
             newest_target: 0,
             warm: None,
+            wb_in_force: None,
         }
     }
 }
@@ -370,7 +375,13 @@ impl Link {
                         .filter(|g| (250..=8000).contains(g))
                         .ok_or_else(|| bad(name, "milli-gain from 250 to 8000, or auto"))?;
                     let g = f64::from(raw) / 1000.0;
-                    let (r, b) = s.controls.colour_gains.unwrap_or((1.0, 1.0));
+                    // The other gain stays as it is in force: the last manual one, else AWB's
+                    // (or the set colour temperature's) on the loop's last step.
+                    let (r, b) = s
+                        .controls
+                        .colour_gains
+                        .or(s.wb_in_force)
+                        .unwrap_or((1.0, 1.0));
                     s.controls.colour_gains =
                         Some(if name == "red_gain" { (g, b) } else { (r, g) });
                     s.controls.awb_enable = false;
@@ -863,6 +874,11 @@ impl Link {
     fn request(&self, updates: [Update; 2]) {
         lock(&self.state).pending = Some(updates);
     }
+
+    /// The ISP thread: the red and blue gains in force on this step, as multiples of green's.
+    fn in_force(&self, gains: (f64, f64)) {
+        lock(&self.state).wb_in_force = Some(gains);
+    }
 }
 
 /// What the ISP thread reads from the link each frame.
@@ -1253,6 +1269,9 @@ impl Aaa {
         s.flicker = flicker_name(c.flicker);
         s.ae_settled = s.ae.then_some(p.ae.locked);
         let g = p.colour_gains[1].max(1e-6);
+        if !self.monochrome {
+            link.in_force((p.colour_gains[0] / g, p.colour_gains[2] / g));
+        }
         s.wb_milli = Some((
             (p.colour_gains[0] / g * 1000.0).round() as u32,
             (p.colour_gains[2] / g * 1000.0).round() as u32,
@@ -1601,6 +1620,69 @@ mod tests {
         assert!(us <= 8000, "within the frame: {us}");
         // AE runs (a scene this dark pins it at its limits, which counts as settled).
         assert!(aaa.status().ae && aaa.status().ae_settled.is_some());
+    }
+
+    #[test]
+    fn a_manual_red_or_blue_gain_keeps_the_other_at_the_gain_in_force() {
+        let link = Link::default();
+        link.set_timing(Some(timing()));
+        // A colour tuning with an AWB curve (the bundled one), so AWB's gains are not 1.
+        let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../data/tuning");
+        let found = styx_tuning::TuningSearch::new([bundled], None).find(Some("ov9782.toml"));
+        assert!(!found.is_fallback(), "{}", found.describe());
+        let mut aaa = Aaa::new(found.tuning, false, "ov9782".into(), 1, 2, None);
+        let mut settings = IspSettings::neutral(0.0);
+        // A warm scene: AWB settles on gains other than 1.
+        let mut acc = styx_aaa::StatsAccumulator::new(4, 4, 64, 0.99);
+        for zy in 0..4 {
+            for zx in 0..4 {
+                acc.add(zx, zy, 0.30, 0.20, 0.10);
+            }
+        }
+        aaa.stats = acc.finish();
+        let raw = styx_controls::FrameMetadata {
+            exposure_us: 1000,
+            analogue_gain_milli: 1000,
+            ..styx_controls::FrameMetadata::default()
+        };
+        for id in 1000..1012 {
+            assert!(aaa.step(&link, id, &raw, 120_000, &mut settings));
+        }
+        assert!(aaa.status().awb, "AWB on");
+        let (_, b) = aaa.status().wb_milli.expect("AWB's gains");
+        assert_ne!(
+            b, 1000,
+            "AWB's blue gain is not 1: the test means something"
+        );
+        assert_eq!(link.shown("red_gain"), "auto");
+
+        // Red alone: blue stays at AWB's gain in force, not 1.0.
+        link.set("red_gain", "2000").expect("red");
+        assert_eq!(link.shown("blue_gain"), b.to_string(), "blue kept at AWB's");
+        assert_eq!(link.shown("red_gain"), "2000");
+        assert_eq!(link.shown("awb"), "off");
+        // The loop applies both: red as set, blue as it was.
+        aaa.step(&link, 1012, &raw, 120_000, &mut settings);
+        let wb = |v: f64| (v / settings.wb[1] * 1000.0).round() as u32;
+        assert_eq!((wb(settings.wb[0]), wb(settings.wb[2])), (2000, b));
+
+        // Blue alone next: red stays at its last manual value.
+        link.set("blue_gain", "1500").expect("blue");
+        assert_eq!(
+            (link.shown("red_gain"), link.shown("blue_gain")),
+            ("2000".to_string(), "1500".to_string())
+        );
+
+        // Back to AWB, then blue alone: red stays at AWB's.
+        link.set("awb", "on").expect("awb on");
+        aaa.step(&link, 1013, &raw, 120_000, &mut settings);
+        let (r_now, _) = aaa.status().wb_milli.expect("AWB's gains");
+        link.set("blue_gain", "900").expect("blue");
+        assert_eq!(
+            link.shown("red_gain"),
+            r_now.to_string(),
+            "red kept at AWB's"
+        );
     }
 
     #[test]
