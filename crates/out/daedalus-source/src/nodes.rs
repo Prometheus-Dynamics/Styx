@@ -15,6 +15,46 @@ const RETRY_FIRST: Duration = Duration::from_millis(250);
 /// Maximum reconnect delay (Styx failure rule: never give up, capped at 5 to 10 s).
 const RETRY_CAP: Duration = Duration::from_secs(5);
 
+struct Backoff {
+    delay: Duration,
+    next_try: Option<Instant>,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            delay: RETRY_FIRST,
+            next_try: None,
+        }
+    }
+}
+
+impl Backoff {
+    fn reset(&mut self) {
+        self.delay = RETRY_FIRST;
+        self.next_try = None;
+    }
+
+    fn schedule(&mut self) {
+        let wait = self.delay;
+        self.next_try = Some(Instant::now() + wait);
+        self.delay = (wait * 2).min(RETRY_CAP);
+    }
+
+    fn ready(&self) -> bool {
+        self.next_try.is_none_or(|at| Instant::now() >= at)
+    }
+}
+
+fn connect_reader(path: &str) -> Option<Reader> {
+    let stream = UnixStream::connect(path).ok()?;
+    Reader::connect(stream).ok()
+}
+
+fn is_immediate_reconnect(err: &ReadError) -> bool {
+    err.is_reconfigured() || matches!(err, ReadError::PoolChanged { .. })
+}
+
 /// Configuration for [`SOURCE_NODE`] (`styx.source`).
 #[derive(Clone, Debug, PartialEq, Eq, NodeConfig, Type)]
 #[type_key("styx:source_config")]
@@ -80,71 +120,40 @@ struct Connected {
 /// Holds the live shared-ring reader(s) across ticks so steady-state frame reads perform zero
 /// pixel copies and zero heap allocations. Dropping this state closes the reader(s) and releases
 /// all ring holds immediately.
+#[derive(Default)]
 pub struct SourceState {
     connected: Option<Connected>,
-    retry_delay: Duration,
-    next_try: Option<Instant>,
+    backoff: Backoff,
 }
 
 impl std::fmt::Debug for SourceState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SourceState")
             .field("connected", &self.connected.is_some())
-            .field("retry_delay", &self.retry_delay)
+            .field("retry_delay", &self.backoff.delay)
             .finish_non_exhaustive()
     }
 }
 
-impl Default for SourceState {
-    fn default() -> Self {
-        Self {
-            connected: None,
-            retry_delay: RETRY_FIRST,
-            next_try: None,
-        }
-    }
-}
-
 impl SourceState {
-    fn reset_backoff(&mut self) {
-        self.retry_delay = RETRY_FIRST;
-        self.next_try = None;
-    }
-
-    fn schedule_retry(&mut self) {
-        let wait = self.retry_delay;
-        self.next_try = Some(Instant::now() + wait);
-        self.retry_delay = (wait * 2).min(RETRY_CAP);
-    }
-
     fn connect(&mut self, config: &SourceConfig) -> bool {
-        if let Some(at) = self.next_try
-            && Instant::now() < at
-        {
+        if !self.backoff.ready() {
             return false;
         }
-        let Ok(stream0) = UnixStream::connect(&config.socket) else {
-            self.schedule_retry();
-            return false;
-        };
-        let Ok(reader0) = Reader::connect(stream0) else {
-            self.schedule_retry();
+        let Some(reader0) = connect_reader(&config.socket) else {
+            self.backoff.schedule();
             return false;
         };
         let feed = if config.second_socket.is_empty() {
             Feed::Single(Box::new(reader0))
         } else {
-            let Ok(stream1) = UnixStream::connect(&config.second_socket) else {
-                self.schedule_retry();
-                return false;
-            };
-            let Ok(reader1) = Reader::connect(stream1) else {
-                self.schedule_retry();
+            let Some(reader1) = connect_reader(&config.second_socket) else {
+                self.backoff.schedule();
                 return false;
             };
             Feed::Paired(Box::new(PairedFeed::new(reader0, reader1)))
         };
-        self.reset_backoff();
+        self.backoff.reset();
         self.connected = Some(Connected {
             socket: config.socket.clone(),
             second_socket: config.second_socket.clone(),
@@ -189,7 +198,7 @@ fn source(
     });
     if path_changed {
         state.connected = None;
-        state.reset_backoff();
+        state.backoff.reset();
     }
 
     if state.connected.is_none() && !state.connect(config) {
@@ -227,8 +236,17 @@ fn source(
     let conn = state.connected.as_mut().expect("connected above");
     let mut result = read_once(&mut conn.feed, config.latest);
     if matches!(result, Ok(None)) && config.wait_ms > 0 {
-        wait_once(&mut conn.feed, Duration::from_millis(config.wait_ms));
-        result = read_once(&mut conn.feed, config.latest);
+        let deadline = Instant::now() + Duration::from_millis(config.wait_ms);
+        while matches!(result, Ok(None)) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            wait_once(&mut conn.feed, remaining);
+            result = read_once(&mut conn.feed, config.latest);
+        }
     }
 
     match result {
@@ -253,15 +271,15 @@ fn source(
         }
         Ok(None) => Ok(None),
         Err(err) => {
-            let immediate = err.is_reconfigured() || matches!(err, ReadError::PoolChanged { .. });
+            let immediate = is_immediate_reconnect(&err);
             state.connected = None;
             ctx.metric(SourceMetric::Reconnects, 1);
             if immediate {
-                state.reset_backoff();
+                state.backoff.reset();
                 // Try reattaching immediately when the producer reconfigured in place.
                 let _ = state.connect(config);
             } else {
-                state.schedule_retry();
+                state.backoff.schedule();
             }
             Ok(None)
         }
@@ -353,66 +371,35 @@ struct ConnectedStereo {
 /// Holds the live left and right shared-ring readers across ticks so steady-state stereo pairing
 /// performs zero pixel copies and zero heap allocations. Dropping this state closes both readers
 /// and releases all ring holds immediately.
+#[derive(Default)]
 pub struct StereoSourceState {
     connected: Option<ConnectedStereo>,
-    retry_delay: Duration,
-    next_try: Option<Instant>,
+    backoff: Backoff,
 }
 
 impl std::fmt::Debug for StereoSourceState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StereoSourceState")
             .field("connected", &self.connected.is_some())
-            .field("retry_delay", &self.retry_delay)
+            .field("retry_delay", &self.backoff.delay)
             .finish_non_exhaustive()
     }
 }
 
-impl Default for StereoSourceState {
-    fn default() -> Self {
-        Self {
-            connected: None,
-            retry_delay: RETRY_FIRST,
-            next_try: None,
-        }
-    }
-}
-
 impl StereoSourceState {
-    fn reset_backoff(&mut self) {
-        self.retry_delay = RETRY_FIRST;
-        self.next_try = None;
-    }
-
-    fn schedule_retry(&mut self) {
-        let wait = self.retry_delay;
-        self.next_try = Some(Instant::now() + wait);
-        self.retry_delay = (wait * 2).min(RETRY_CAP);
-    }
-
     fn connect(&mut self, config: &StereoSourceConfig) -> bool {
-        if let Some(at) = self.next_try
-            && Instant::now() < at
-        {
+        if !self.backoff.ready() {
             return false;
         }
-        let Ok(stream_l) = UnixStream::connect(&config.left_socket) else {
-            self.schedule_retry();
+        let Some(reader_l) = connect_reader(&config.left_socket) else {
+            self.backoff.schedule();
             return false;
         };
-        let Ok(reader_l) = Reader::connect(stream_l) else {
-            self.schedule_retry();
+        let Some(reader_r) = connect_reader(&config.right_socket) else {
+            self.backoff.schedule();
             return false;
         };
-        let Ok(stream_r) = UnixStream::connect(&config.right_socket) else {
-            self.schedule_retry();
-            return false;
-        };
-        let Ok(reader_r) = Reader::connect(stream_r) else {
-            self.schedule_retry();
-            return false;
-        };
-        self.reset_backoff();
+        self.backoff.reset();
         self.connected = Some(ConnectedStereo {
             left_socket: config.left_socket.clone(),
             right_socket: config.right_socket.clone(),
@@ -459,7 +446,7 @@ fn stereo_source(
     });
     if path_changed {
         state.connected = None;
-        state.reset_backoff();
+        state.backoff.reset();
     }
 
     if state.connected.is_none() && !state.connect(config) {
@@ -518,14 +505,14 @@ fn stereo_source(
         }
         Ok(None) => Ok((None, None)),
         Err(err) => {
-            let immediate = err.is_reconfigured() || matches!(err, ReadError::PoolChanged { .. });
+            let immediate = is_immediate_reconnect(&err);
             state.connected = None;
             ctx.metric(StereoSourceMetric::Reconnects, 1);
             if immediate {
-                state.reset_backoff();
+                state.backoff.reset();
                 let _ = state.connect(config);
             } else {
-                state.schedule_retry();
+                state.backoff.schedule();
             }
             Ok((None, None))
         }

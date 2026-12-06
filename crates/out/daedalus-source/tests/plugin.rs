@@ -585,3 +585,170 @@ fn stereo_source_wait_ms_wakes_on_second_camera_doorbell() {
     drop((fl, fr));
     let _rings = producer_thread.join().expect("producer");
 }
+
+#[test]
+fn stereo_source_survives_single_camera_stall_and_brownout_without_leaking_buffers() {
+    use styx_socket::{Carried, StreamEnd};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_l = dir.path().join("left_brownout.sock");
+    let sock_r = dir.path().join("right_brownout.sock");
+    let mut ring_l = common::TestRing::bind(sock_l.clone(), common::W0, common::H0, 8);
+    let mut ring_r = common::TestRing::bind(sock_r.clone(), common::W0, common::H0, 8);
+    // Tight keep+reserve budget: holding stale frames across wrap-around would cut off the reader.
+    ring_l.producer.set_keep(2);
+    ring_l.producer.set_reserve(4);
+    ring_r.producer.set_keep(2);
+    ring_r.producer.set_reserve(4);
+
+    let max_skew_ns = 4_000_000u64;
+    let (_set, registry, backends) = load_source_in_set();
+    let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 40);
+    let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
+    let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
+    let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan");
+    let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("load");
+
+    let accept_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut ok_l, mut ok_r) = (false, false);
+        while !(ok_l && ok_r) {
+            if !ok_l {
+                ok_l = ring_l.accept_pending();
+            }
+            if !ok_r {
+                ok_r = ring_r.accept_pending();
+            }
+            assert!(Instant::now() < deadline, "stereo_source never connected");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (ring_l, ring_r)
+    });
+    host.step().expect("connect tick");
+    let (mut ring_l, mut ring_r) = accept_thread.join().expect("accepted");
+
+    let copies_before = total_copies();
+
+    // 1. Baseline aligned pair.
+    ring_l.publish_at(1, 10_000_000, 0x11, 1000);
+    ring_l.producer.reclaim();
+    ring_r.publish_at(101, 10_500_000, 0x22, 1000);
+    ring_r.producer.reclaim();
+    host.step().expect("baseline tick");
+    let fl = take_frame(&mut host, "left");
+    let fr = take_frame(&mut host, "right");
+    assert_eq!((fl.id(), fr.id()), (1, 101));
+    drop((fl, fr));
+
+    // 2. Single-camera stall (`right` enters Retrying while `left` keeps streaming 20 frames):
+    //    - `stereo_source` drops any pending left frame so 0 buffers remain pinned on `left`,
+    //    - `wait_ms = 40` sleeps cleanly on `right`'s stalled doorbell (no busy-spin, no early
+    //      wakeup from `left`'s frames),
+    //    - `left` reclaims every buffer with zero reserve cutoffs.
+    ring_l.publish_at(2, 20_000_000, 0x12, 1000);
+    ring_l.producer.reclaim();
+    ring_r.producer.stall(25_000_000);
+
+    let streamer = std::thread::spawn(move || {
+        for i in 0..20u64 {
+            ring_l.publish_at(3 + i, (30 + i * 10) * 1_000_000, 0x30 + i as u8, 1000);
+            ring_l.producer.reclaim();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (ring_l, ring_r)
+    });
+
+    let t0 = Instant::now();
+    host.step().expect("stalled wait tick");
+    let waited = t0.elapsed();
+    assert!(try_take_frame(&mut host, "left").is_none());
+    assert!(try_take_frame(&mut host, "right").is_none());
+    assert!(
+        waited >= Duration::from_millis(30),
+        "wait_ms=40 must sleep on stalled doorbell rather than returning immediately ({waited:?})"
+    );
+
+    let (mut ring_l, mut ring_r) = streamer.join().expect("streamer");
+    assert_eq!(
+        ring_l.producer.stats().cut_off_for_reserve,
+        0,
+        "healthy left ring must never cut off stereo_source during right stall"
+    );
+
+    // 3. `right` resumes and publishes an aligned pair: recovers on the very next tick with zero
+    //    stale backlog from the stall window.
+    ring_r.producer.resume(Carried::Kept);
+    ring_l.publish_at(30, 300_000_000, 0x55, 1000);
+    ring_l.producer.reclaim();
+    ring_r.publish_at(130, 300_600_000, 0x66, 1000);
+    ring_r.producer.reclaim();
+    host.step().expect("post-resume tick");
+    let fl = take_frame(&mut host, "left");
+    let fr = take_frame(&mut host, "right");
+    assert_eq!(fl.id(), 30);
+    assert_eq!(fr.id(), 130);
+    assert!(fl.bytes().unwrap().iter().all(|&b| b == 0x55));
+    assert!(fr.bytes().unwrap().iter().all(|&b| b == 0x66));
+    drop((fl, fr));
+
+    // 4. Hard single-camera failure (`DeviceFailed`) + restart: stereo_source drops both readers,
+    //    releases all holds on `left`, backs off, reconnects once `right` returns, and resumes.
+    ring_r.rebind_with_end(StreamEnd::DeviceFailed);
+    ring_r.producer.set_keep(2);
+    ring_r.producer.set_reserve(4);
+    host.step().expect("detect right DeviceFailed");
+    assert!(try_take_frame(&mut host, "left").is_none());
+    assert!(try_take_frame(&mut host, "right").is_none());
+
+    // Healthy `left` keeps streaming freely while `stereo_source` is detached & backing off.
+    for i in 0..10u64 {
+        ring_l.publish_at(40 + i, (400 + i * 10) * 1_000_000, 0x70, 1000);
+        ring_l.producer.reclaim();
+    }
+    assert_eq!(ring_l.producer.stats().cut_off_for_reserve, 0);
+
+    // Reconnect after the 250 ms initial backoff.
+    let reaccept = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut ok_l, mut ok_r) = (false, false);
+        while !(ok_l && ok_r) {
+            if !ok_l {
+                ok_l = ring_l.accept_pending();
+            }
+            if !ok_r {
+                ok_r = ring_r.accept_pending();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stereo_source never reconnected after DeviceFailed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (ring_l, ring_r)
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !reaccept.is_finished() {
+        host.step().expect("backoff retry tick");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for backoff reconnect"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (mut ring_l, mut ring_r) = reaccept.join().expect("reaccepted");
+
+    ring_l.publish_at(60, 600_000_000, 0x99, 1400);
+    ring_l.producer.reclaim();
+    ring_r.publish_at(160, 600_400_000, 0xAA, 1400);
+    ring_r.producer.reclaim();
+    host.step().expect("post-brownout reconnect tick");
+    let fl = take_frame(&mut host, "left");
+    let fr = take_frame(&mut host, "right");
+    assert_eq!(fl.id(), 60);
+    assert_eq!(fr.id(), 160);
+    assert!(fl.bytes().unwrap().iter().all(|&b| b == 0x99));
+    assert!(fr.bytes().unwrap().iter().all(|&b| b == 0xAA));
+    drop((fl, fr));
+
+    assert_eq!(total_copies(), copies_before, "zero pixel copies");
+}

@@ -6,20 +6,37 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::time::Duration;
 
-use styx_socket::{Frame, ReadError, Reader};
+use styx_socket::{Frame, Next, ProducerState, ReadError, Reader};
 
 use crate::value::StyxFrame;
+
+/// Pulls the next frame from `reader` while acknowledging `Stalled` / `Resumed` producer state
+/// edges via [`Reader::next_event`]. Acknowledging stall edges ensures a subsequent
+/// [`Reader::wait`] sleeps on the kernel doorbell instead of waking immediately in a spin loop
+/// while the producer is retrying.
+fn poll_frame(reader: &mut Reader) -> Result<Option<Frame>, ReadError> {
+    loop {
+        match reader.next_event()? {
+            Next::Frame(frame) => return Ok(Some(frame)),
+            Next::Stalled(_) | Next::Resumed { .. } => continue,
+            Next::Idle => return Ok(None),
+        }
+    }
+}
 
 /// The next frame the reader has, as a value. The value holds the frame's buffer and the ring's
 /// hold on it until it drops, so the producer keeps the buffer while the graph has the value.
 pub fn next_value(reader: &mut Reader) -> Result<Option<StyxFrame>, ReadError> {
-    Ok(reader.next_frame()?.map(StyxFrame::from_ring))
+    Ok(poll_frame(reader)?.map(StyxFrame::from_ring))
 }
 
 /// The newest frame the reader has, as a value; older ones are passed over and counted as
 /// superseded, as [`Reader::latest`] does.
 pub fn latest_value(reader: &mut Reader) -> Result<Option<StyxFrame>, ReadError> {
-    Ok(reader.latest()?.map(StyxFrame::from_ring))
+    if let Some(frame) = reader.latest()? {
+        return Ok(Some(StyxFrame::from_ring(frame)));
+    }
+    Ok(poll_frame(reader)?.map(StyxFrame::from_ring))
 }
 
 /// Pairing counters reported by [`PairedFeed::stats`].
@@ -79,7 +96,12 @@ impl PairedFeed {
     /// Takes the next `isp0` frame and pairs it with the same-id `isp1` frame if already queued,
     /// never waiting on `isp1`.
     pub fn next_value(&mut self) -> Result<Option<StyxFrame>, ReadError> {
-        let Some(f0) = self.isp0.next_frame()? else {
+        let Some(f0) = poll_frame(&mut self.isp0)? else {
+            if !matches!(self.isp0.producer(), ProducerState::Running)
+                && self.pending_second.take().is_some()
+            {
+                self.stats.unpaired += 1;
+            }
             return Ok(None);
         };
         let second = self
@@ -92,8 +114,19 @@ impl PairedFeed {
     /// [`Reader::latest`] does) and pairs it with the same-id `isp1` frame if already queued,
     /// dropping any older `isp1` frames as [`PairedStats::unpaired`]. Never waits on `isp1`.
     pub fn latest_value(&mut self) -> Result<Option<StyxFrame>, ReadError> {
-        let Some(f0) = self.isp0.latest()? else {
-            return Ok(None);
+        let f0 = match self.isp0.latest()? {
+            Some(frame) => frame,
+            None => match poll_frame(&mut self.isp0)? {
+                Some(frame) => frame,
+                None => {
+                    if !matches!(self.isp0.producer(), ProducerState::Running)
+                        && self.pending_second.take().is_some()
+                    {
+                        self.stats.unpaired += 1;
+                    }
+                    return Ok(None);
+                }
+            },
         };
         let second = self
             .take_second_for(f0.lease().id())?
@@ -262,6 +295,13 @@ impl StereoFeed {
         self.max_skew_ns = max_skew_ns;
     }
 
+    /// Whether either camera's producer is currently stalled (not [`ProducerState::Running`]).
+    #[must_use]
+    pub fn stalled(&self) -> bool {
+        !matches!(self.left.producer(), ProducerState::Running)
+            || !matches!(self.right.producer(), ProducerState::Running)
+    }
+
     /// Takes the next chronological aligned `(left, right)` pair within `max_skew_ns`, dropping
     /// any strictly older unmatched frames so the lagging stream catches up. Non-blocking.
     pub fn next_pair(&mut self) -> Result<Option<(StyxFrame, StyxFrame)>, ReadError> {
@@ -276,6 +316,9 @@ impl StereoFeed {
     ///
     /// Stops draining as soon as either ring has no further queued frames, so a returned pair
     /// holds at most one buffer on each ring without pinning an extra unmatched frame ahead.
+    /// If one camera falls silently behind by more than one frame while the other keeps streaming,
+    /// the pending frame on the healthy ring slides forward to the newest frame so older buffers
+    /// are never pinned across wrap-around.
     pub fn latest_pair(&mut self) -> Result<Option<(StyxFrame, StyxFrame)>, ReadError> {
         const MAX_DRAIN: usize = 64;
         let mut best: Option<(Frame, Frame)> = None;
@@ -304,15 +347,53 @@ impl StereoFeed {
                 }
             }
         }
+        if best.is_none() {
+            if self.pending_left.is_some()
+                && self.pending_right.is_none()
+                && self.left.pending() > 1
+            {
+                let superseded_before = self.left.stats().superseded;
+                if let Some(newer) = self.left.latest()? {
+                    let extra = self
+                        .left
+                        .stats()
+                        .superseded
+                        .saturating_sub(superseded_before);
+                    self.pending_left = Some(newer);
+                    self.stats.left_dropped += 1 + extra;
+                }
+            } else if self.pending_right.is_some()
+                && self.pending_left.is_none()
+                && self.right.pending() > 1
+            {
+                let superseded_before = self.right.stats().superseded;
+                if let Some(newer) = self.right.latest()? {
+                    let extra = self
+                        .right
+                        .stats()
+                        .superseded
+                        .saturating_sub(superseded_before);
+                    self.pending_right = Some(newer);
+                    self.stats.right_dropped += 1 + extra;
+                }
+            }
+        }
         Ok(best.map(|(l, r)| (StyxFrame::from_ring(l), StyxFrame::from_ring(r))))
     }
 
     /// Waits on the missing ring's doorbell up to `timeout` without busy-polling.
     ///
-    /// When a pending left frame is held waiting for its right companion, sleeps on `right`'s
-    /// doorbell; otherwise sleeps on `left`'s doorbell.
+    /// When one camera is stalled (`Retrying`), sleeps on the stalled camera's doorbell so the
+    /// healthy camera's frames do not wake the waiter until the stalled camera recovers. Otherwise,
+    /// sleeps on `right` when holding a pending `left` frame, or on `left`.
     pub fn wait(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
-        if self.pending_left.is_some() && self.pending_right.is_none() {
+        let left_stalled = !matches!(self.left.producer(), ProducerState::Running);
+        let right_stalled = !matches!(self.right.producer(), ProducerState::Running);
+        if right_stalled && !left_stalled {
+            self.right.wait(timeout).map(|_| ())
+        } else if left_stalled && !right_stalled {
+            self.left.wait(timeout).map(|_| ())
+        } else if self.pending_left.is_some() && self.pending_right.is_none() {
             self.right.wait(timeout).map(|_| ())
         } else {
             self.left.wait(timeout).map(|_| ())
@@ -355,12 +436,22 @@ impl StereoFeed {
     fn next_pair_frames(&mut self) -> Result<Option<(Frame, Frame)>, ReadError> {
         loop {
             if self.pending_left.is_none() {
-                self.pending_left = self.left.next_frame()?;
+                self.pending_left = poll_frame(&mut self.left)?;
             }
             if self.pending_right.is_none() {
-                self.pending_right = self.right.next_frame()?;
+                self.pending_right = poll_frame(&mut self.right)?;
             }
             if self.pending_left.is_none() || self.pending_right.is_none() {
+                if self.stalled() {
+                    // Release any frame held on the healthy camera while its partner is stalled
+                    // so zero ring buffers remain pinned across a brownout or camera restart.
+                    if self.pending_left.take().is_some() {
+                        self.stats.left_dropped += 1;
+                    }
+                    if self.pending_right.take().is_some() {
+                        self.stats.right_dropped += 1;
+                    }
+                }
                 return Ok(None);
             }
             let left = self.pending_left.take().expect("checked above");

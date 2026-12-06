@@ -132,7 +132,11 @@ impl TestRing {
     }
 
     pub fn rebind_same_path(&mut self) {
-        self.producer.end(StreamEnd::Reconfigured);
+        self.rebind_with_end(StreamEnd::Reconfigured);
+    }
+
+    pub fn rebind_with_end(&mut self, end: StreamEnd) {
+        self.producer.end(end);
         let _ = std::fs::remove_file(&self.path);
         let listener = UnixListener::bind(&self.path).expect("rebind ring socket");
         listener.set_nonblocking(true).expect("nonblocking");

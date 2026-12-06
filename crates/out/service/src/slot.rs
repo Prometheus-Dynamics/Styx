@@ -1047,18 +1047,41 @@ impl Slot {
         }
     }
 
-    /// One raw frame through the ISP thread: made (a picture) or skipped.
-    pub(crate) fn isp_frame(&self, made: bool) {
+    /// Records one raw frame through the ISP thread together with any output publication outcomes
+    /// (`[output 0, output 1]` as `Some((dropped, readers))`) under a single `status` lock.
+    pub(crate) fn isp_record_frame(&self, made: bool, published: [Option<(bool, usize)>; 2]) {
         let mut status = lock(&self.status);
-        if made {
-            status.isp.made += 1;
-            status.isp.pictured = true;
-        } else {
-            status.isp.skipped += 1;
-            if !status.isp.pictured {
-                status.isp.start_skipped += 1;
+        let isp = &mut status.isp;
+        for (k, outcome) in published.into_iter().enumerate() {
+            if let Some((dropped, readers)) = outcome
+                && let (Some(pub_count), Some(lost), Some(now)) = (
+                    isp.published.get_mut(k),
+                    isp.dropped.get_mut(k),
+                    isp.readers.get_mut(k),
+                )
+            {
+                if dropped {
+                    *lost += 1;
+                } else {
+                    *pub_count += 1;
+                }
+                *now = readers;
             }
         }
+        if made {
+            isp.made += 1;
+            isp.pictured = true;
+        } else {
+            isp.skipped += 1;
+            if !isp.pictured {
+                isp.start_skipped += 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn isp_frame(&self, made: bool) {
+        self.isp_record_frame(made, [None, None]);
     }
 
     /// Why frames go without a picture (`None`: every frame gets one again).
@@ -1110,23 +1133,6 @@ impl Slot {
 
     pub(crate) fn isp_form(&self, form: &'static str) {
         lock(&self.status).isp.input_form = Some(form);
-    }
-
-    pub(crate) fn isp_published(&self, k: usize, dropped: bool, readers: usize) {
-        let mut status = lock(&self.status);
-        let isp = &mut status.isp;
-        if let (Some(published), Some(lost), Some(now)) = (
-            isp.published.get_mut(k),
-            isp.dropped.get_mut(k),
-            isp.readers.get_mut(k),
-        ) {
-            if dropped {
-                *lost += 1;
-            } else {
-                *published += 1;
-            }
-            *now = readers;
-        }
     }
 
     /// The ISP in force, the switches and the last reason (refusals are counted by

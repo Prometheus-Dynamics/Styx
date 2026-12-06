@@ -576,14 +576,15 @@ impl Out {
     /// Publishes the picture with its metadata `blob`, stamped [`Hop::Queued`] now, and offers it
     /// to the camera's preview (`meta` is the raw frame's) when it shows this output. With a
     /// rotation the picture is turned first, into a buffer of the turn's pool, and the ISP's
-    /// buffer is let go; with no turned buffer free the picture is dropped and counted.
+    /// buffer is let go; with no turned buffer free the picture is dropped and counted. Returns
+    /// `(dropped, readers)` so the caller can coalesce status updates under one lock per frame.
     fn publish(
         &mut self,
         lease: FrameLease<()>,
         blob: &mut [u8],
-        slot: &Slot,
+        #[cfg_attr(not(feature = "preview"), allow(unused_variables))] slot: &Slot,
         #[cfg_attr(not(feature = "preview"), allow(unused_variables))] meta: &FrameMetadata,
-    ) {
+    ) -> (bool, usize) {
         let lease = match &self.turn {
             None => lease,
             Some(turn) => {
@@ -609,8 +610,7 @@ impl Out {
                     None => {
                         self.producer.reclaim();
                         self.release();
-                        slot.isp_published(self.k, true, self.producer.stats().readers);
-                        return;
+                        return (true, self.producer.stats().readers);
                     }
                 }
             }
@@ -623,8 +623,7 @@ impl Out {
         let dropped = self.producer.publish_with(lease, blob).is_err();
         self.producer.reclaim();
         self.release();
-        let stats = self.producer.stats();
-        slot.isp_published(self.k, dropped, stats.readers);
+        (dropped, self.producer.stats().readers)
     }
 
     /// Recomputes `keep` and `reserve` for `members` cameras sharing `self.be` back-end buffers so
@@ -1290,8 +1289,9 @@ impl Stage {
         // input pass counts them only when due, as does the soft ISP's pass.
         let due = self.aaa.as_ref().is_some_and(crate::aaa::Aaa::due);
         self.be_stats_counted = false;
+        let mut published = [None; 2];
         let made = match route {
-            Route::Soft => self.soft_frame(raw, ctx.slot),
+            Route::Soft => self.soft_frame(raw, ctx.slot, &mut published),
             Route::Pisp | Route::PispTry => {
                 if (route == Route::PispTry && self.be.is_none())
                     || self
@@ -1301,7 +1301,7 @@ impl Stage {
                 {
                     self.reopen(ctx);
                 }
-                match self.be_frame(raw, ctx.slot, due) {
+                match self.be_frame(raw, ctx.slot, due, &mut published) {
                     Ok(()) => {
                         if let Some(switcher) = self.switcher.as_mut() {
                             switcher.completed(now);
@@ -1319,7 +1319,7 @@ impl Stage {
                             switcher.try_not_posted();
                         }
                         // Made by the soft ISP when there is one, so the stream keeps the frame.
-                        self.soft.is_some() && self.soft_frame(raw, ctx.slot)
+                        self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
                     }
                     Err(BeMiss::Transient(reason)) => {
                         // Transient `busy` or `identity-mismatch`: keep the back-end stream open
@@ -1328,7 +1328,7 @@ impl Stage {
                         if let Some(switcher) = self.switcher.as_mut() {
                             switcher.try_not_posted();
                         }
-                        self.soft.is_some() && self.soft_frame(raw, ctx.slot)
+                        self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
                     }
                     Err(BeMiss::Refused(reason) | BeMiss::Broken(reason)) => {
                         self.refused += 1;
@@ -1337,13 +1337,13 @@ impl Stage {
                             switcher.refused(now, &reason);
                         }
                         ctx.slot.isp_refused();
-                        self.soft.is_some() && self.soft_frame(raw, ctx.slot)
+                        self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
                     }
                 }
             }
         };
         let work = styx_socket::clock_ns().saturating_sub(started);
-        ctx.slot.isp_frame(made);
+        ctx.slot.isp_record_frame(made, published);
         let isp = if self.active == IspActive::Pisp {
             "pisp"
         } else {
@@ -1549,6 +1549,7 @@ impl Stage {
         raw: &FrameLease<FrameMetadata>,
         slot: &Slot,
         count_stats: bool,
+        published: &mut [Option<(bool, usize)>; 2],
     ) -> Result<(), BeMiss> {
         // Temporal denoise scales its average by each frame's exposure (time x gain x flicker
         // correction) to the last; 0 runs the frame without it.
@@ -1591,12 +1592,15 @@ impl Stage {
                 continue;
             };
             let index = lease.buffer_index();
-            match out.pool.acquire_at(index, out.entry(raw)) {
-                Ok(published) => {
+            let outcome = match out.pool.acquire_at(index, out.entry(raw)) {
+                Ok(frame) => {
                     out.shadow[index] = Some(lease);
-                    out.publish(published, &mut self.blob[..len], slot, &meta);
+                    out.publish(frame, &mut self.blob[..len], slot, &meta)
                 }
-                Err(_) => slot.isp_published(k, true, out.producer.stats().readers),
+                Err(_) => (true, out.producer.stats().readers),
+            };
+            if let Some(entry) = published.get_mut(k) {
+                *entry = Some(outcome);
             }
         }
         self.active = IspActive::Pisp;
@@ -1604,7 +1608,12 @@ impl Stage {
     }
 
     /// The frame through the soft ISP, published on every output. `false` when it was not made.
-    fn soft_frame(&mut self, raw: &FrameLease<FrameMetadata>, slot: &Slot) -> bool {
+    fn soft_frame(
+        &mut self,
+        raw: &FrameLease<FrameMetadata>,
+        slot: &Slot,
+        published: &mut [Option<(bool, usize)>; 2],
+    ) -> bool {
         let mono = slot.mono.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(soft) = self.soft.as_mut()
             && mono != self.soft_mono
@@ -1638,7 +1647,9 @@ impl Stage {
         // paired consumer never waits. On the soft route this delays `isp0` by output 1's time.
         for out in self.outs.iter_mut().rev() {
             let Some(index) = (out.be..out.be + out.soft).find(|&i| out.pool.is_free(i)) else {
-                slot.isp_published(out.k, true, out.producer.stats().readers);
+                if let Some(entry) = published.get_mut(out.k) {
+                    *entry = Some((true, out.producer.stats().readers));
+                }
                 continue;
             };
             let Ok(mut lease) = out.pool.acquire_at(index, out.entry(raw)) else {
@@ -1656,7 +1667,10 @@ impl Stage {
                 continue;
             }
             Hop::IspDone.stamp(&mut self.blob[..len], styx_socket::clock_ns());
-            out.publish(lease, &mut self.blob[..len], slot, raw.meta());
+            let outcome = out.publish(lease, &mut self.blob[..len], slot, raw.meta());
+            if let Some(entry) = published.get_mut(out.k) {
+                *entry = Some(outcome);
+            }
             counted |= gathering;
             made = true;
         }
