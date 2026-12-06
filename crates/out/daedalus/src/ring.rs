@@ -1,5 +1,6 @@
-//! A ring reader's frames as `styx:frame` values, and [`PairedFeed`] for pairing `isp0` and
-//! `isp1` ring readers by frame id.
+//! A ring reader's frames as `styx:frame` values, [`PairedFeed`] for pairing `isp0` and `isp1`
+//! ring readers by frame id, and [`StereoFeed`] for pairing two independent camera rings by
+//! `CLOCK_MONOTONIC` timestamp skew.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -177,6 +178,209 @@ impl PairedFeed {
                     self.stats.second_missing += 1;
                     return Ok(None);
                 }
+            }
+        }
+    }
+}
+
+/// Pairing counters reported by [`StereoFeed::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StereoStats {
+    /// Timestamp-aligned `(left, right)` pairs matched within `max_skew_ns`.
+    pub paired: u64,
+    /// Left frames dropped because `right` was newer by more than `max_skew_ns`.
+    pub left_dropped: u64,
+    /// Right frames dropped because `left` was newer by more than `max_skew_ns`.
+    pub right_dropped: u64,
+    /// Older aligned pairs discarded by [`StereoFeed::latest_pair`] when a newer pair was ready.
+    pub superseded: u64,
+    /// Absolute timestamp skew `|t_left - t_right|` (nanoseconds) of the last matched pair.
+    pub last_skew_ns: u64,
+}
+
+/// Pairs frames from two independent Styx camera ring readers (`left` and `right`) by
+/// `CLOCK_MONOTONIC` capture timestamp skew (`|t_left - t_right| <= max_skew_ns`) with zero pixel
+/// copies and zero steady-state heap allocations.
+///
+/// The two rings remain separate with independent buffer pools and reserves. At most one unmatched
+/// frame is ever held across the two rings (never both simultaneously, since holding both either
+/// pairs them or drops the older one immediately).
+pub struct StereoFeed {
+    left: Reader,
+    right: Reader,
+    max_skew_ns: u64,
+    pending_left: Option<Frame>,
+    pending_right: Option<Frame>,
+    stats: StereoStats,
+}
+
+impl fmt::Debug for StereoFeed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StereoFeed")
+            .field("max_skew_ns", &self.max_skew_ns)
+            .field(
+                "pending_left_ns",
+                &self
+                    .pending_left
+                    .as_ref()
+                    .map(|frame| frame.lease().timestamp_ns()),
+            )
+            .field(
+                "pending_right_ns",
+                &self
+                    .pending_right
+                    .as_ref()
+                    .map(|frame| frame.lease().timestamp_ns()),
+            )
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StereoFeed {
+    /// Creates a stereo feed pairing `left` and `right` frames whose `CLOCK_MONOTONIC` timestamps
+    /// differ by at most `max_skew_ns` nanoseconds (inclusive).
+    pub fn new(left: Reader, right: Reader, max_skew_ns: u64) -> Self {
+        Self {
+            left,
+            right,
+            max_skew_ns,
+            pending_left: None,
+            pending_right: None,
+            stats: StereoStats::default(),
+        }
+    }
+
+    /// Maximum allowed `|t_left - t_right|` skew in nanoseconds.
+    #[must_use]
+    pub fn max_skew_ns(&self) -> u64 {
+        self.max_skew_ns
+    }
+
+    /// Updates the maximum allowed timestamp skew in nanoseconds without reconnecting.
+    pub fn set_max_skew_ns(&mut self, max_skew_ns: u64) {
+        self.max_skew_ns = max_skew_ns;
+    }
+
+    /// Takes the next chronological aligned `(left, right)` pair within `max_skew_ns`, dropping
+    /// any strictly older unmatched frames so the lagging stream catches up. Non-blocking.
+    pub fn next_pair(&mut self) -> Result<Option<(StyxFrame, StyxFrame)>, ReadError> {
+        Ok(self
+            .next_pair_frames()?
+            .map(|(l, r)| (StyxFrame::from_ring(l), StyxFrame::from_ring(r))))
+    }
+
+    /// Takes the newest aligned `(left, right)` pair currently queued across both rings within
+    /// `max_skew_ns`, dropping older aligned pairs as [`StereoStats::superseded`] and stale
+    /// unmatched frames as [`StereoStats::left_dropped`] / [`StereoStats::right_dropped`].
+    ///
+    /// Stops draining as soon as either ring has no further queued frames, so a returned pair
+    /// holds at most one buffer on each ring without pinning an extra unmatched frame ahead.
+    pub fn latest_pair(&mut self) -> Result<Option<(StyxFrame, StyxFrame)>, ReadError> {
+        const MAX_DRAIN: usize = 64;
+        let mut best: Option<(Frame, Frame)> = None;
+        for _ in 0..MAX_DRAIN {
+            if best.is_some() {
+                let has_left = self.pending_left.is_some() || self.left.pending() > 0;
+                let has_right = self.pending_right.is_some() || self.right.pending() > 0;
+                if !has_left || !has_right {
+                    break;
+                }
+            }
+            match self.next_pair_frames() {
+                Ok(Some(pair)) => {
+                    if best.replace(pair).is_some() {
+                        self.stats.superseded += 1;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    if best.is_some() {
+                        // Deliver the valid matched pair already held; ring errors are sticky
+                        // and will be reported on the next call.
+                        break;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(best.map(|(l, r)| (StyxFrame::from_ring(l), StyxFrame::from_ring(r))))
+    }
+
+    /// Waits on the missing ring's doorbell up to `timeout` without busy-polling.
+    ///
+    /// When a pending left frame is held waiting for its right companion, sleeps on `right`'s
+    /// doorbell; otherwise sleeps on `left`'s doorbell.
+    pub fn wait(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        if self.pending_left.is_some() && self.pending_right.is_none() {
+            self.right.wait(timeout).map(|_| ())
+        } else {
+            self.left.wait(timeout).map(|_| ())
+        }
+    }
+
+    /// Pairing statistics accumulated so far.
+    #[must_use]
+    pub fn stats(&self) -> StereoStats {
+        self.stats
+    }
+
+    /// Borrows the left camera's ring reader.
+    pub fn left(&self) -> &Reader {
+        &self.left
+    }
+
+    /// Mutably borrows the left camera's ring reader.
+    pub fn left_mut(&mut self) -> &mut Reader {
+        &mut self.left
+    }
+
+    /// Borrows the right camera's ring reader.
+    pub fn right(&self) -> &Reader {
+        &self.right
+    }
+
+    /// Mutably borrows the right camera's ring reader.
+    pub fn right_mut(&mut self) -> &mut Reader {
+        &mut self.right
+    }
+
+    /// Drops any pending unmatched frame and returns the underlying `(left, right)` readers.
+    pub fn into_readers(mut self) -> (Reader, Reader) {
+        self.pending_left = None;
+        self.pending_right = None;
+        (self.left, self.right)
+    }
+
+    fn next_pair_frames(&mut self) -> Result<Option<(Frame, Frame)>, ReadError> {
+        loop {
+            if self.pending_left.is_none() {
+                self.pending_left = self.left.next_frame()?;
+            }
+            if self.pending_right.is_none() {
+                self.pending_right = self.right.next_frame()?;
+            }
+            if self.pending_left.is_none() || self.pending_right.is_none() {
+                return Ok(None);
+            }
+            let left = self.pending_left.take().expect("checked above");
+            let right = self.pending_right.take().expect("checked above");
+            let tl = left.lease().timestamp_ns();
+            let tr = right.lease().timestamp_ns();
+            let skew = tl.abs_diff(tr);
+            if skew <= self.max_skew_ns {
+                self.stats.paired += 1;
+                self.stats.last_skew_ns = skew;
+                return Ok(Some((left, right)));
+            }
+            if tl < tr {
+                drop(left);
+                self.pending_right = Some(right);
+                self.stats.left_dropped += 1;
+            } else {
+                drop(right);
+                self.pending_left = Some(left);
+                self.stats.right_dropped += 1;
             }
         }
     }

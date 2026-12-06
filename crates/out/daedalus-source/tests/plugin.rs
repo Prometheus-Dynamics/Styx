@@ -68,6 +68,7 @@ fn plugin_auto_declares_styx_frame_and_config_has_no_faults() {
     let (mut set, mut registry, mut backends) = load_source_in_set();
     assert!(registry.entry("styx.source").is_some());
     assert!(registry.entry("styx.second").is_some());
+    assert!(registry.entry("styx.stereo_source").is_some());
     assert_eq!(set.foreign_types(), [TypeKey::new(FRAME_KEY)]);
 
     let taken = set
@@ -371,4 +372,216 @@ fn cross_plugin_chain_works_in_both_load_orders_when_fixture_is_built() {
         }
         assert_eq!(total_copies(), copies_before);
     }
+}
+
+fn try_take_frame(host: &mut LoadedHost, port: &str) -> Option<StyxFrame> {
+    let val = host.host().take_value(port).expect("take_value")?;
+    let handle = val.foreign_handle().expect("foreign value");
+    Some(StyxFrame::checked(SharedForeign::new(handle.clone())).expect("valid styx:frame handle"))
+}
+
+fn stereo_graph_json(
+    left: &std::path::Path,
+    right: &std::path::Path,
+    max_skew_ns: u64,
+    latest: bool,
+    wait_ms: u64,
+) -> String {
+    format!(
+        r#"{{
+          "format": "daedalus.graph",
+          "schema_version": 1,
+          "graph": {{
+            "nodes": [
+              {{"id": "host", "kind": "host_bridge",
+                "port_types": {{"left": "styx:frame", "right": "styx:frame"}}}},
+              {{"id": "styx.stereo_source",
+                "consts": {}}}
+            ],
+            "edges": [
+              {{"from": {{"node": 1, "port": "left"}}, "to": {{"node": 0, "port": "left"}}}},
+              {{"from": {{"node": 1, "port": "right"}}, "to": {{"node": 0, "port": "right"}}}}
+            ]
+          }}
+        }}"#,
+        common::stereo_source_consts_json(left, right, max_skew_ns, latest, wait_ms)
+    )
+}
+
+#[test]
+fn stereo_source_pairs_within_skew_drops_stale_and_reconnects_with_zero_copies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_l = dir.path().join("left.sock");
+    let sock_r = dir.path().join("right.sock");
+    let mut ring_l = common::TestRing::bind(sock_l.clone(), common::W0, common::H0, 8);
+    let mut ring_r = common::TestRing::bind(sock_r.clone(), common::W0, common::H0, 8);
+
+    let max_skew_ns = 4_000_000u64;
+    let (_set, registry, backends) = load_source_in_set();
+    let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 0);
+    let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
+    let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
+    let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan stereo graph");
+    let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("load stereo host");
+
+    let accept_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut ok_l, mut ok_r) = (false, false);
+        while !(ok_l && ok_r) {
+            if !ok_l {
+                ok_l = ring_l.accept_pending();
+            }
+            if !ok_r {
+                ok_r = ring_r.accept_pending();
+            }
+            assert!(Instant::now() < deadline, "stereo_source never connected");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (ring_l, ring_r)
+    });
+    host.step().expect("connect tick");
+    let (mut ring_l, mut ring_r) = accept_thread.join().expect("accepted");
+
+    let copies_before = total_copies();
+
+    // 1. Skew > max_skew_ns (10 ms vs 20 ms -> 10 ms > 4 ms): older left frame is dropped,
+    //    nothing emitted until left catches up to right@20ms.
+    ring_l.publish_at(1, 10_000_000, 0x11, 1000);
+    ring_r.publish_at(101, 20_000_000, 0x22, 1000);
+    host.step().expect("skewed tick");
+    assert!(try_take_frame(&mut host, "left").is_none());
+    assert!(try_take_frame(&mut host, "right").is_none());
+
+    // Left catches up at 21.5 ms (skew = 1.5 ms <= 4 ms): pairs with pending right@20ms!
+    ring_l.publish_at(2, 21_500_000, 0x33, 1200);
+    host.step().expect("aligned tick");
+    let fl = take_frame(&mut host, "left");
+    let fr = take_frame(&mut host, "right");
+    assert_eq!(fl.id(), 2);
+    assert_eq!(fr.id(), 101);
+    assert!(fl.entry().timestamp_ns.abs_diff(fr.entry().timestamp_ns) <= max_skew_ns);
+    assert!(fl.bytes().unwrap().iter().all(|&b| b == 0x33));
+    assert!(fr.bytes().unwrap().iter().all(|&b| b == 0x22));
+    drop((fl, fr));
+
+    // 2. latest=true drop-old semantics: queue 3 aligned pairs (30ms, 40ms, 50ms) PLUS an
+    //    extra unmatched left frame at 60ms (left 1 frame ahead of right). One step must return
+    //    the newest aligned pair (50ms) without losing left@60ms for the next tick!
+    ring_l.publish_at(3, 30_000_000, 0x41, 1000);
+    ring_r.publish_at(103, 30_800_000, 0x51, 1000);
+    ring_l.publish_at(4, 40_000_000, 0x42, 1000);
+    ring_r.publish_at(104, 40_500_000, 0x52, 1000);
+    ring_l.publish_at(5, 50_000_000, 0x43, 1000);
+    ring_r.publish_at(105, 50_900_000, 0x53, 1000);
+    ring_l.publish_at(6, 60_000_000, 0x44, 1000);
+
+    host.step().expect("latest pair tick");
+    let fl = take_frame(&mut host, "left");
+    let fr = take_frame(&mut host, "right");
+    assert_eq!(fl.id(), 5, "latest=true must deliver newest aligned left");
+    assert_eq!(
+        fr.id(),
+        105,
+        "latest=true must deliver newest aligned right"
+    );
+    assert!(fl.bytes().unwrap().iter().all(|&b| b == 0x43));
+    assert!(fr.bytes().unwrap().iter().all(|&b| b == 0x53));
+    drop((fl, fr));
+
+    // Now right@60.2ms arrives: pairs immediately with left@60ms on the very next tick.
+    ring_r.publish_at(106, 60_200_000, 0x54, 1000);
+    host.step().expect("follow-up tick");
+    let fl = take_frame(&mut host, "left");
+    let fr = take_frame(&mut host, "right");
+    assert_eq!(fl.id(), 6);
+    assert_eq!(fr.id(), 106);
+    assert!(fl.entry().timestamp_ns.abs_diff(fr.entry().timestamp_ns) <= max_skew_ns);
+    drop((fl, fr));
+
+    // 3. Reconfiguration on the right socket triggers automatic reconnect of the stereo pair.
+    ring_r.rebind_same_path();
+    let reaccept = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut ok_l, mut ok_r) = (false, false);
+        while !(ok_l && ok_r) {
+            if !ok_l {
+                ok_l = ring_l.accept_pending();
+            }
+            if !ok_r {
+                ok_r = ring_r.accept_pending();
+            }
+            assert!(Instant::now() < deadline, "stereo_source never reconnected");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (ring_l, ring_r)
+    });
+    host.step().expect("detect reconfigured + reconnect");
+    let (mut ring_l, mut ring_r) = reaccept.join().expect("reaccepted");
+
+    ring_l.publish_at(7, 70_000_000, 0x77, 1500);
+    ring_r.publish_at(107, 70_300_000, 0x88, 1500);
+    host.step().expect("post-reconnect tick");
+    let fl = take_frame(&mut host, "left");
+    let fr = take_frame(&mut host, "right");
+    assert_eq!(fl.id(), 7);
+    assert_eq!(fr.id(), 107);
+    assert!(fl.bytes().unwrap().iter().all(|&b| b == 0x77));
+    assert!(fr.bytes().unwrap().iter().all(|&b| b == 0x88));
+    drop((fl, fr));
+
+    assert_eq!(total_copies(), copies_before, "zero pixel copies");
+    drop(host);
+    // Both producers reclaim all buffers cleanly after StereoSourceState drops.
+    ring_l.publish_at(99, 99_000_000, 0xAA, 1000);
+    ring_r.publish_at(199, 99_000_000, 0xBB, 1000);
+}
+
+#[test]
+fn stereo_source_wait_ms_wakes_on_second_camera_doorbell() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_l = dir.path().join("left_wait.sock");
+    let sock_r = dir.path().join("right_wait.sock");
+    let mut ring_l = common::TestRing::bind(sock_l.clone(), common::W0, common::H0, 8);
+    let mut ring_r = common::TestRing::bind(sock_r.clone(), common::W0, common::H0, 8);
+
+    let (_set, registry, backends) = load_source_in_set();
+    let graph_json = stereo_graph_json(&sock_l, &sock_r, 4_000_000, true, 500);
+    let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
+    let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
+    let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan");
+    let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("load");
+
+    let producer_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut ok_l, mut ok_r) = (false, false);
+        while !(ok_l && ok_r) {
+            if !ok_l {
+                ok_l = ring_l.accept_pending();
+            }
+            if !ok_r {
+                ok_r = ring_r.accept_pending();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Publish left first, then right 5 ms later while stereo_source is waiting on wait_ms.
+        std::thread::sleep(Duration::from_millis(5));
+        ring_l.publish_at(10, 100_000_000, 0xA1, 1000);
+        std::thread::sleep(Duration::from_millis(5));
+        ring_r.publish_at(20, 101_000_000, 0xB2, 1000);
+        (ring_l, ring_r)
+    });
+
+    // Single tick connects, waits for left, then waits for right, and emits the aligned pair.
+    host.step().expect("blocking stereo wait tick");
+    let fl = take_frame(&mut host, "left");
+    let fr = take_frame(&mut host, "right");
+    assert_eq!(fl.id(), 10);
+    assert_eq!(fr.id(), 20);
+    assert_eq!(
+        fl.entry().timestamp_ns.abs_diff(fr.entry().timestamp_ns),
+        1_000_000
+    );
+    drop((fl, fr));
+    let _rings = producer_thread.join().expect("producer");
 }

@@ -1,7 +1,7 @@
 //! Daedalus `cdylib` plugin for ingesting Styx shared-memory frame sockets into any Daedalus host
 //! or stock `daedalusd` with zero pixel copies and zero steady-state heap allocations.
 //!
-//! When built with `--features daedalus` on Linux, `libstyx_daedalus_source.so` exports two nodes
+//! When built with `--features daedalus` on Linux, `libstyx_daedalus_source.so` exports three nodes
 //! via `daedalus_cpu_plugin::export_nodes!`, which automatically declares `styx:frame` in
 //! `PluginDef::foreign_types` so `daedalus_loader::PluginSet` propagates it across all loaded
 //! plugins in any load order:
@@ -13,6 +13,10 @@
 //!   startup delay, `StreamEnd::Reconfigured`, or producer restart.
 //! - `styx.second`: extracts the paired `isp1` companion [`styx_daedalus::StyxFrame`] from a
 //!   paired `styx.source` frame with zero copies.
+//! - `styx.stereo_source`: connects to two independent Styx camera frame sockets (`left_socket`,
+//!   `right_socket`) via [`styx_daedalus::StereoFeed`] and emits timestamp-aligned `(left, right)`
+//!   [`styx_daedalus::StyxFrame`] pairs bounded by `max_skew_ns` with zero extra copies and
+//!   `latest` drop-old semantics.
 //!
 //! Without the `daedalus` feature this crate is empty, and no Daedalus crate is built.
 
@@ -20,4 +24,7 @@
 mod nodes;
 
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
-pub use nodes::{NODES, SECOND_NODE, SOURCE_NODE, SourceConfig, SourceState};
+pub use nodes::{
+    NODES, SECOND_NODE, SOURCE_NODE, STEREO_SOURCE_NODE, SourceConfig, SourceState,
+    StereoSourceConfig, StereoSourceState,
+};

@@ -755,6 +755,14 @@ impl Reader {
         })
     }
 
+    /// Frames currently queued in the ring that this reader has not taken yet.
+    #[must_use]
+    pub fn pending(&self) -> u64 {
+        self.buffers
+            .pending()
+            .saturating_add(u64::from(self.held_back.is_some()))
+    }
+
     /// Why the producer cut this reader off, as a `shm_ring_buffers::page::cut` reason (`HELD`
     /// for a reader that held a buffer the producer had to take back), or zero while it has not.
     #[must_use]

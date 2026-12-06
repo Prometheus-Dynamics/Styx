@@ -182,4 +182,126 @@ fn paired_cdylib_source_allocates_nothing_and_copies_nothing_in_steady_state() {
         "steady-state paired cdylib source allocated {steady_allocs} times over 50 frames"
     );
     assert_eq!(copies_after, copies_before, "zero pixel copies");
+
+    drop(host);
+    drop(ring0);
+    drop(ring1);
+    stereo_cdylib_source_allocates_nothing_and_copies_nothing(&registry, &backends);
+}
+
+fn stereo_cdylib_source_allocates_nothing_and_copies_nothing(
+    registry: &Registry,
+    backends: &[Arc<dyn Backend>],
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_l = dir.path().join("stereo_l.sock");
+    let sock_r = dir.path().join("stereo_r.sock");
+    let mut ring_l = common::TestRing::bind(sock_l.clone(), common::W0, common::H0, 8);
+    let mut ring_r = common::TestRing::bind(sock_r.clone(), common::W0, common::H0, 8);
+
+    let graph_json = format!(
+        r#"{{
+          "format": "daedalus.graph",
+          "schema_version": 1,
+          "graph": {{
+            "nodes": [
+              {{"id": "host", "kind": "host_bridge",
+                "port_types": {{"left": "styx:frame", "right": "styx:frame"}}}},
+              {{"id": "styx.stereo_source",
+                "consts": {}}}
+            ],
+            "edges": [
+              {{"from": {{"node": 1, "port": "left"}}, "to": {{"node": 0, "port": "left"}}}},
+              {{"from": {{"node": 1, "port": "right"}}, "to": {{"node": 0, "port": "right"}}}}
+            ]
+          }}
+        }}"#,
+        common::stereo_source_consts_json(&sock_l, &sock_r, 4_000_000, true, 0)
+    );
+    let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
+    let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
+    let planned = plan(&graph, registry, &refs, &Config::default()).expect("plan");
+    let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("load");
+
+    let accept_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut ok_l, mut ok_r) = (false, false);
+        while !(ok_l && ok_r) {
+            if !ok_l {
+                ok_l = ring_l.accept_pending();
+            }
+            if !ok_r {
+                ok_r = ring_r.accept_pending();
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (ring_l, ring_r)
+    });
+    host.step().expect("connect stereo");
+    let (mut ring_l, mut ring_r) = accept_thread.join().expect("accept stereo");
+
+    // Warm up handle pools.
+    for id in 1..=16u64 {
+        let ts = id * 8_333_333;
+        ring_l.publish_at(id, ts, id as u8, 1000);
+        ring_r.publish_at(id, ts + 250_000, id as u8, 1000);
+        host.step().expect("warmup stereo step");
+        let vl = host.host().take_value("left").expect("left").expect("left");
+        let vr = host
+            .host()
+            .take_value("right")
+            .expect("right")
+            .expect("right");
+        let fl = StyxFrame::checked(SharedForeign::new(
+            vl.foreign_handle().expect("foreign left").clone(),
+        ))
+        .expect("fl");
+        let fr = StyxFrame::checked(SharedForeign::new(
+            vr.foreign_handle().expect("foreign right").clone(),
+        ))
+        .expect("fr");
+        assert_eq!((fl.id(), fr.id()), (id, id));
+    }
+
+    let copies_before: usize = copy_counters().iter().map(|c| c.copies()).sum();
+    ALLOCS.store(0, Ordering::SeqCst);
+
+    for id in 17..=66u64 {
+        let ts = id * 8_333_333;
+        ring_l.publish_at(id, ts, id as u8, 1000);
+        ring_r.publish_at(id, ts + 250_000, id as u8, 1000);
+
+        COUNTING.store(true, Ordering::SeqCst);
+        host.step().expect("steady stereo step");
+        let vl = host.host().take_value("left").expect("left").expect("left");
+        let vr = host
+            .host()
+            .take_value("right")
+            .expect("right")
+            .expect("right");
+        let fl = StyxFrame::checked(SharedForeign::new(
+            vl.foreign_handle().expect("foreign left").clone(),
+        ))
+        .expect("fl");
+        let fr = StyxFrame::checked(SharedForeign::new(
+            vr.foreign_handle().expect("foreign right").clone(),
+        ))
+        .expect("fr");
+        let ok = fl.id() == id && fr.id() == id;
+        drop(fl);
+        drop(fr);
+        drop(vl);
+        drop(vr);
+        COUNTING.store(false, Ordering::SeqCst);
+        assert!(ok);
+    }
+
+    let steady_allocs = ALLOCS.load(Ordering::SeqCst);
+    let copies_after: usize = copy_counters().iter().map(|c| c.copies()).sum();
+    assert_eq!(
+        steady_allocs, 0,
+        "steady-state stereo cdylib source allocated {steady_allocs} times over 50 frames"
+    );
+    assert_eq!(copies_after, copies_before, "zero pixel copies");
 }

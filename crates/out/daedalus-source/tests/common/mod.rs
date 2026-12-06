@@ -99,9 +99,25 @@ impl TestRing {
 
     /// Publishes one frame filled with `fill_byte` and optional metadata.
     pub fn publish(&mut self, id: u64, fill_byte: u8, exposure_us: u32) {
+        self.publish_at(
+            id,
+            id.saturating_mul(16_666_667) + 1_000_000,
+            fill_byte,
+            exposure_us,
+        );
+    }
+
+    /// Publishes one frame with an explicit `CLOCK_MONOTONIC` timestamp in nanoseconds.
+    pub fn publish_at(&mut self, id: u64, timestamp_ns: u64, fill_byte: u8, exposure_us: u32) {
+        let format = MediaFormat::with_defaults(
+            FourCc::GREY,
+            Resolution::new(self.width, self.height).expect("non-zero resolution"),
+        );
+        let layouts = packed_layouts(FourCc::GREY, self.width, self.height, None, None)
+            .expect("packed layouts");
         let mut lease = self
             .producer
-            .begin(entry(id, self.width, self.height))
+            .begin(FrameEntry::new(id, timestamp_ns, format, layouts))
             .expect("buffer free");
         lease.write().expect("sole owner").bytes().fill(fill_byte);
         let meta = FrameMetadata {
@@ -158,6 +174,33 @@ pub fn source_consts_json(
             json_escape(s1)
         ));
     }
+    format!(
+        r#"{{"config": {{"type": "struct", "value": [{}]}}}}"#,
+        fields.join(", ")
+    )
+}
+
+/// Formats the `"consts"` JSON object for a `styx.stereo_source` node's `config` input.
+pub fn stereo_source_consts_json(
+    left: &Path,
+    right: &Path,
+    max_skew_ns: u64,
+    latest: bool,
+    wait_ms: u64,
+) -> String {
+    let fields = [
+        format!(
+            r#"{{"name": "left_socket", "value": {{"type": "str", "value": "{}"}}}}"#,
+            json_escape(left)
+        ),
+        format!(
+            r#"{{"name": "right_socket", "value": {{"type": "str", "value": "{}"}}}}"#,
+            json_escape(right)
+        ),
+        format!(r#"{{"name": "max_skew_ns", "value": {{"type": "int", "value": {max_skew_ns}}}}}"#),
+        format!(r#"{{"name": "latest", "value": {{"type": "bool", "value": {latest}}}}}"#),
+        format!(r#"{{"name": "wait_ms", "value": {{"type": "int", "value": {wait_ms}}}}}"#),
+    ];
     format!(
         r#"{{"config": {{"type": "struct", "value": [{}]}}}}"#,
         fields.join(", ")
