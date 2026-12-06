@@ -367,3 +367,379 @@ fn identity_mismatch_and_busy_job_ends_do_not_drop_the_pisp_stream() {
     }
     live.stop().expect("stop cleanly");
 }
+
+fn ask_control(control: &Path, line: &str) -> Vec<String> {
+    let mut stream = UnixStream::connect(control).expect("connect to the control socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("timeout");
+    writeln!(stream, "{line}").expect("send");
+    let mut reader = BufReader::new(stream);
+    let mut out = Vec::new();
+    loop {
+        let mut answer = String::new();
+        let n = reader.read_line(&mut answer).expect("read the answer");
+        assert!(n > 0, "control socket closed before answering {line:?}");
+        let answer = answer.trim_end().to_string();
+        let last = answer == "ok" || answer.starts_with("err");
+        out.push(answer);
+        if last {
+            return out;
+        }
+    }
+}
+
+fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split_ascii_whitespace()
+        .find_map(|w| w.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+}
+
+fn wait_status(control: &Path, camera: &str, what: &str, ok: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let line = status_line(control, camera);
+        if ok(&line) {
+            return line;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what} on {camera}: {line}"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn isp_made_count(line: &str) -> u64 {
+    field(line, "isp_made")
+        .and_then(|v| v.split('/').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+fn parse_wb(line: &str) -> (u32, u32) {
+    let raw = field(line, "wb_gains").expect("wb_gains present");
+    let (r, b) = raw.split_once('/').expect("wb_gains r/b");
+    (
+        r.parse().expect("wb red gain"),
+        b.parse().expect("wb blue gain"),
+    )
+}
+
+fn parse_u32_field(line: &str, key: &str) -> u32 {
+    field(line, key)
+        .unwrap_or_else(|| panic!("{key} present in {line}"))
+        .parse()
+        .unwrap_or_else(|e| panic!("{key} integer in {line}: {e}"))
+}
+
+fn sample_luma(reader: &mut Reader) -> f64 {
+    // Drain any buffered frames so we measure a fresh frame reflecting current 3A state.
+    while let Ok(Some(_)) = reader.next_frame() {}
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Some(frame)) = reader.next_frame()
+            && let Ok(mean) = frame.read(|lease| {
+                let width = lease.format().resolution.width.get() as usize;
+                let height = lease.format().resolution.height.get() as usize;
+                let view = lease.read().expect("cpu read");
+                let y_plane = view.plane(0).expect("y plane");
+                let mut sum = 0u64;
+                for y in 0..height {
+                    for &px in y_plane.row_bytes(y, width).expect("y row") {
+                        sum += u64::from(px);
+                    }
+                }
+                sum as f64 / (width * height) as f64
+            })
+        {
+            return mean;
+        }
+        assert!(Instant::now() < deadline, "timed out reading ISP frame");
+        let _ = reader.wait(Some(Duration::from_millis(20)));
+    }
+}
+
+fn assert_within_pct(label: &str, before: f64, after: f64, pct: f64) {
+    let diff = (after - before).abs();
+    let bound = before.abs().max(1.0) * (pct / 100.0);
+    assert!(
+        diff <= bound,
+        "{label} drifted more than {pct}%: before={before:.2}, after={after:.2}"
+    );
+}
+
+#[test]
+fn shared_back_end_tdn_toggle_preserves_warm_3a_without_stuck_digital_gain() {
+    let make_sensor = || {
+        SynthSensor::default()
+            .modes(vec![SynthMode::new(64, 64, 60_000)])
+            .expect("valid mode")
+    };
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .receiver_buffers(12)
+        .synth(make_sensor())
+        .synth(make_sensor())
+        .pisp()
+        .shared_back_end()
+        .start()
+        .expect("lemnos-camera-sim with shared PiSP back end starts");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tuning_dir = dir.path().join("tuning");
+    std::fs::create_dir(&tuning_dir).expect("tuning dir");
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../data/tuning/ov9782.toml"
+        ),
+        tuning_dir.join("full.toml"),
+    )
+    .expect("copy tuning");
+
+    let toml = format!(
+        "socket_dir = {dir:?}\n\
+         lemnos_socket = {lemnos:?}\n\
+         scan_ms = 50\n\
+         tuning_dirs = [{tuning:?}]\n\
+         cameras = [{CAM0:?}, {CAM1:?}]\n\
+         [camera.{CAM0:?}]\n\
+         width = 64\n\
+         height = 64\n\
+         fps_milli = 60000\n\
+         isp = \"pisp\"\n\
+         aaa = true\n\
+         aaa_stats_every = 1\n\
+         tuning = \"full.toml\"\n\
+         [camera.{CAM1:?}]\n\
+         width = 64\n\
+         height = 64\n\
+         fps_milli = 60000\n\
+         isp = \"pisp\"\n\
+         aaa = true\n\
+         aaa_stats_every = 1\n\
+         tuning = \"full.toml\"\n",
+        dir = dir.path(),
+        lemnos = sim.socket(),
+        tuning = tuning_dir,
+    );
+    let config = Config::parse(&toml).expect("valid config");
+    let deps = Deps {
+        clock: Arc::new(SystemClock::default()),
+        listers: Listers {
+            native: Arc::new(Daemon::new(sim.socket().to_path_buf())),
+            libcamera: Arc::new(Nothing),
+            v4l2: Arc::new(Nothing),
+        },
+        outlets: Arc::new(Discard),
+    };
+    let service = Service::start(config, deps).expect("service starts");
+    let control = service.control_socket().to_path_buf();
+
+    // Stop cam1 first so cam0 runs solo with compressed TDN active and settles 3A.
+    let ans = ask_control(&control, &format!("stop {CAM1}"));
+    assert_eq!(
+        ans.last().map(String::as_str),
+        Some("ok"),
+        "stop cam1: {ans:?}"
+    );
+    wait_status(&control, CAM1, "cam1 stopped", |l| {
+        field(l, "state") == Some("stopped")
+    });
+
+    let mut reader0 =
+        wait_for_isp_reader(&isp_socket(dir.path(), CAM0, 0), Duration::from_secs(10));
+
+    // Phase 1: solo cam0 — TDN active (not left out), 3A settled on PiSP.
+    let solo_line = wait_status(&control, CAM0, "solo cam0 settled with TDN", |l| {
+        field(l, "isp") == Some("pisp")
+            && field(l, "isp_3a") == Some("ae,awb")
+            && field(l, "ae_state") == Some("settled")
+            && field(l, "isp_refused") == Some("0")
+            && !l.contains("denoise.tdn")
+            && isp_made_count(l) >= 20
+    });
+    let exp1 = parse_u32_field(&solo_line, "exposure_applied");
+    let gain1 = parse_u32_field(&solo_line, "gain_applied");
+    let wb1 = parse_wb(&solo_line);
+    let luma1 = sample_luma(&mut reader0);
+    let made1 = isp_made_count(&solo_line);
+    eprintln!(
+        "TDN-TOGGLE phase 1 (solo TDN on): exp={exp1}us gain={gain1} wb={wb1:?} luma={luma1:.1}"
+    );
+    assert!(
+        exp1 > 0 && gain1 >= 1000,
+        "settled sensor exposure/gain: {solo_line}"
+    );
+    assert!(
+        wb1.0 != 1000 && wb1.1 != 1000,
+        "AWB should settle away from neutral before TDN toggle: {solo_line}"
+    );
+    assert!(
+        (20.0..=220.0).contains(&luma1),
+        "settled output luma should be mid-range, got {luma1:.1}"
+    );
+
+    // Phase 2: start cam1 — shared back end toggles TDN off and warm-rebuilds cam0's 3A controller.
+    let ans = ask_control(&control, &format!("start {CAM1}"));
+    assert_eq!(
+        ans.last().map(String::as_str),
+        Some("ok"),
+        "start cam1: {ans:?}"
+    );
+    wait_status(&control, CAM1, "cam1 running on shared PiSP", |l| {
+        field(l, "isp") == Some("pisp") && isp_made_count(l) >= 5
+    });
+    // Check immediately when TDN turns off (before a cold start could re-converge).
+    let transition_off = wait_status(&control, CAM0, "cam0 TDN left out on shared BE", |l| {
+        field(l, "isp") == Some("pisp")
+            && field(l, "isp_refused") == Some("0")
+            && l.contains("denoise.tdn_(another_camera_shares_the_back_end")
+    });
+    let wb_t2 = parse_wb(&transition_off);
+    let exp_t2 = parse_u32_field(&transition_off, "exposure_applied");
+    let gain_t2 = parse_u32_field(&transition_off, "gain_applied");
+    assert_within_pct(
+        "wb red at TDN-off transition",
+        f64::from(wb1.0),
+        f64::from(wb_t2.0),
+        10.0,
+    );
+    assert_within_pct(
+        "wb blue at TDN-off transition",
+        f64::from(wb1.1),
+        f64::from(wb_t2.1),
+        10.0,
+    );
+    assert_within_pct(
+        "total exposure at TDN-off transition",
+        f64::from(exp1) * f64::from(gain1),
+        f64::from(exp_t2) * f64::from(gain_t2),
+        15.0,
+    );
+
+    let shared_line = wait_status(
+        &control,
+        CAM0,
+        "cam0 steady on shared BE with 3A settled",
+        |l| {
+            field(l, "isp") == Some("pisp")
+                && field(l, "isp_refused") == Some("0")
+                && field(l, "ae_state") == Some("settled")
+                && l.contains("denoise.tdn_(another_camera_shares_the_back_end")
+                && isp_made_count(l) >= made1 + 20
+        },
+    );
+    let exp2 = parse_u32_field(&shared_line, "exposure_applied");
+    let gain2 = parse_u32_field(&shared_line, "gain_applied");
+    let wb2 = parse_wb(&shared_line);
+    let luma2 = sample_luma(&mut reader0);
+    let made2 = isp_made_count(&shared_line);
+    eprintln!(
+        "TDN-TOGGLE phase 2 (shared TDN off): exp={exp2}us gain={gain2} wb={wb2:?} luma={luma2:.1}"
+    );
+    assert_within_pct(
+        "wb red (solo->shared)",
+        f64::from(wb1.0),
+        f64::from(wb2.0),
+        10.0,
+    );
+    assert_within_pct(
+        "wb blue (solo->shared)",
+        f64::from(wb1.1),
+        f64::from(wb2.1),
+        10.0,
+    );
+    assert_within_pct(
+        "total exposure (solo->shared)",
+        f64::from(exp1) * f64::from(gain1),
+        f64::from(exp2) * f64::from(gain2),
+        15.0,
+    );
+    assert!(
+        (luma2 - luma1).abs() <= 10.0,
+        "output luma jumped after TDN off (stuck digital gain?): before={luma1:.1}, after={luma2:.1}"
+    );
+
+    // Phase 3: stop cam1 — cam0 regains solo back end, TDN resets and resumes with zero refusals.
+    let ans = ask_control(&control, &format!("stop {CAM1}"));
+    assert_eq!(
+        ans.last().map(String::as_str),
+        Some("ok"),
+        "stop cam1 again: {ans:?}"
+    );
+    wait_status(&control, CAM1, "cam1 stopped again", |l| {
+        field(l, "state") == Some("stopped")
+    });
+    let transition_on = wait_status(&control, CAM0, "cam0 TDN resumed solo", |l| {
+        field(l, "isp") == Some("pisp")
+            && field(l, "isp_refused") == Some("0")
+            && !l.contains("denoise.tdn")
+    });
+    let wb_t3 = parse_wb(&transition_on);
+    let exp_t3 = parse_u32_field(&transition_on, "exposure_applied");
+    let gain_t3 = parse_u32_field(&transition_on, "gain_applied");
+    assert_within_pct(
+        "wb red at TDN-on transition",
+        f64::from(wb1.0),
+        f64::from(wb_t3.0),
+        10.0,
+    );
+    assert_within_pct(
+        "wb blue at TDN-on transition",
+        f64::from(wb1.1),
+        f64::from(wb_t3.1),
+        10.0,
+    );
+    assert_within_pct(
+        "total exposure at TDN-on transition",
+        f64::from(exp1) * f64::from(gain1),
+        f64::from(exp_t3) * f64::from(gain_t3),
+        15.0,
+    );
+
+    let resumed_line = wait_status(
+        &control,
+        CAM0,
+        "cam0 TDN resumed solo and 3A settled",
+        |l| {
+            field(l, "isp") == Some("pisp")
+                && field(l, "isp_refused") == Some("0")
+                && field(l, "ae_state") == Some("settled")
+                && !l.contains("denoise.tdn")
+                && isp_made_count(l) >= made2 + 20
+        },
+    );
+    let exp3 = parse_u32_field(&resumed_line, "exposure_applied");
+    let gain3 = parse_u32_field(&resumed_line, "gain_applied");
+    let wb3 = parse_wb(&resumed_line);
+    let luma3 = sample_luma(&mut reader0);
+    eprintln!(
+        "TDN-TOGGLE phase 3 (solo TDN resumed): exp={exp3}us gain={gain3} wb={wb3:?} luma={luma3:.1}"
+    );
+    assert_within_pct(
+        "wb red (solo->resumed)",
+        f64::from(wb1.0),
+        f64::from(wb3.0),
+        10.0,
+    );
+    assert_within_pct(
+        "wb blue (solo->resumed)",
+        f64::from(wb1.1),
+        f64::from(wb3.1),
+        10.0,
+    );
+    assert_within_pct(
+        "total exposure (solo->resumed)",
+        f64::from(exp1) * f64::from(gain1),
+        f64::from(exp3) * f64::from(gain3),
+        15.0,
+    );
+    assert!(
+        (luma3 - luma1).abs() <= 10.0,
+        "output luma jumped after TDN resumed (stuck digital gain?): before={luma1:.1}, after={luma3:.1}"
+    );
+
+    service.shutdown();
+}
