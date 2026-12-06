@@ -151,6 +151,23 @@ const STRIPE_MARGIN: u16 = 32;
 /// ratio register holds up to 4).
 const TDN_MAX_RATIO: f64 = 4.0;
 
+/// Whether two [`IspSettings`] produce the same back-end hardware configuration (every field read
+/// by [`apply`] and [`BackEndBuilder::update`], ignoring `from_frame`, `histogram_weights` and
+/// `flicker_bands` which is already folded into `lens_shading`).
+fn same_be_settings(a: &IspSettings, b: &IspSettings) -> bool {
+    a.black_level == b.black_level
+        && a.black_channels == b.black_channels
+        && a.wb == b.wb
+        && a.digital_gain == b.digital_gain
+        && a.flicker == b.flicker
+        && a.ccm == b.ccm
+        && a.gamma == b.gamma
+        && a.lens_shading == b.lens_shading
+        && a.denoise == b.denoise
+        && a.sharpen == b.sharpen
+        && a.outputs == b.outputs
+}
+
 /// See the [module documentation](self).
 #[derive(Debug)]
 pub struct BackEndBuilder {
@@ -170,6 +187,12 @@ pub struct BackEndBuilder {
     /// True when `geometry.bayer == BayerOrder::Greyscale`: suppresses colour-only blocks
     /// (demosaic, false colour, GEQ, CDN), locks neutral WB gains and identity CCM.
     monochrome: bool,
+    /// Last settings prepared into `self.config` (reused in place via `clone_from`, zero alloc).
+    cached_settings: Option<IspSettings>,
+    /// Last quantized TDN parameters `(ratio_field, read)` prepared into `self.config`.
+    cached_tdn: Option<Option<(u16, bool)>>,
+    #[cfg(test)]
+    builds: u64,
 }
 
 impl BackEndBuilder {
@@ -245,6 +268,10 @@ impl BackEndBuilder {
             gamma: Vec::with_capacity(65),
             left_out: LeftOut::default(),
             monochrome: geometry.bayer == BayerOrder::Greyscale,
+            cached_settings: None,
+            cached_tdn: None,
+            #[cfg(test)]
+            builds: 0,
         })
     }
 
@@ -272,6 +299,7 @@ impl BackEndBuilder {
     /// Lets temporal denoise start its average over with the next frame.
     pub fn reset_tdn(&mut self) {
         self.tdn_last = None;
+        self.cached_tdn = None;
     }
 
     /// Maps `settings` for a frame exposed for `exposure` (exposure time x analogue gain x
@@ -281,23 +309,40 @@ impl BackEndBuilder {
     /// `settings.outputs`, when given, must name the outputs this builder was made for (the
     /// colour space and range are part of the YCbCr conversion, so a change needs a new builder).
     pub fn update(&mut self, settings: &IspSettings, exposure: f64) -> Result<(), PispError> {
+        // Temporal denoise's state moves only for a frame that is made: a refusal below restores it.
+        let before = self.tdn_last;
+        let tdn = self.tdn_for(settings, exposure);
+        let tdn_key = tdn.map(|(ratio, read)| (field(ratio, 16, 14), read));
+        if self.cached_tdn == Some(tdn_key)
+            && self
+                .cached_settings
+                .as_ref()
+                .is_some_and(|cached| same_be_settings(cached, settings))
+        {
+            return Ok(());
+        }
         for (i, given) in settings.outputs.iter().enumerate() {
             let Some(made) = self.outputs.get(i) else {
+                self.tdn_last = before;
                 return Err(PispError::Config(format!(
                     "settings name output {i}, which this builder does not make"
                 )));
             };
             if given != made {
+                self.tdn_last = before;
                 return Err(PispError::Config(format!(
                     "settings' output {i} is {given:?}; the builder was made for {made:?}"
                 )));
             }
         }
         let mut be = self.template.clone();
-        self.left_out = apply(&mut be, settings, &mut self.gamma, self.monochrome)?;
-        // Temporal denoise's state moves only for a frame that is made: a refusal below restores it.
-        let before = self.tdn_last;
-        let tdn = self.tdn_for(settings, exposure);
+        let left_out = match apply(&mut be, settings, &mut self.gamma, self.monochrome) {
+            Ok(left_out) => left_out,
+            Err(e) => {
+                self.tdn_last = before;
+                return Err(e);
+            }
+        };
         match tdn {
             Some((ratio, read)) => {
                 let t = settings.denoise.tdn.expect("temporal denoise settings");
@@ -316,6 +361,16 @@ impl BackEndBuilder {
         if let Err(e) = be.prepare_into(&mut self.config) {
             self.tdn_last = before;
             return Err(prepare_error(e));
+        }
+        self.left_out = left_out;
+        match &mut self.cached_settings {
+            Some(cached) => cached.clone_from(settings),
+            None => self.cached_settings = Some(settings.clone()),
+        }
+        self.cached_tdn = Some(tdn_key);
+        #[cfg(test)]
+        {
+            self.builds += 1;
         }
         Ok(())
     }
@@ -743,5 +798,92 @@ mod gamma_tests {
         builder
             .update(&IspSettings::neutral(0.0625), 5000.0)
             .expect("4MP update");
+    }
+
+    #[test]
+    fn compressed_tdn_sets_compress_decompress_blocks_and_reuses_steady_config() {
+        use styx_lemnos::pisp::format::{compute_stride_align, formats};
+        use styx_lemnos::pisp::uapi::bayer_enable;
+
+        let full = Resolution::new(1280, 800).expect("1280x800");
+        let half = Resolution::new(640, 400).expect("640x400");
+        let raw = MediaFormat::with_defaults(FourCc::BGGR10P, full);
+        let form = crate::InputForm::of(&raw).expect("form");
+        let input = form.image(&raw).expect("input");
+        let mut tdn = ImageFormatConfig {
+            width: input.width,
+            height: input.height,
+            format: formats::PISP_COMP1,
+            stride: 0,
+            stride2: 0,
+        };
+        compute_stride_align(&mut tdn, 64);
+        assert_eq!(tdn.stride, 1280);
+
+        let geometry = Geometry {
+            input,
+            bayer: BayerOrder::Bggr,
+            outputs: [
+                Output {
+                    media: MediaFormat::with_defaults(FourCc::NV12, full),
+                    stride_align: 64,
+                },
+                Output {
+                    media: MediaFormat::with_defaults(FourCc::NV12, half),
+                    stride_align: 64,
+                },
+            ],
+            tdn: Some(tdn),
+            slice_at: None,
+        };
+        let mut builder = BackEndBuilder::new(&geometry).expect("compressed TDN builder");
+        let mut settings = IspSettings::neutral(0.0625);
+        settings.denoise.tdn = Some(styx_aaa::TdnParams {
+            noise_constant: 15.0,
+            noise_slope: 3.0,
+            threshold: 0.5,
+        });
+
+        // Frame 0: TDN reset (writes compressed average, does not read/decompress).
+        builder.update(&settings, 8000.0).expect("frame 0");
+        let en0 = builder.config().config.global.bayer_enables;
+        assert_ne!(en0 & bayer_enable::TDN_COMPRESS, 0);
+        assert_ne!(en0 & bayer_enable::TDN_OUTPUT, 0);
+        assert_eq!(en0 & bayer_enable::TDN_INPUT, 0);
+        assert_eq!(en0 & bayer_enable::TDN_DECOMPRESS, 0);
+        assert_eq!(builder.builds, 1);
+
+        // Frame 1: reads and writes compressed average.
+        builder.update(&settings, 8000.0).expect("frame 1");
+        let en1 = builder.config().config.global.bayer_enables;
+        assert_ne!(en1 & bayer_enable::TDN_INPUT, 0);
+        assert_ne!(en1 & bayer_enable::TDN_DECOMPRESS, 0);
+        assert_ne!(en1 & bayer_enable::TDN_COMPRESS, 0);
+        assert_eq!(builder.builds, 2);
+
+        // Frame 2: identical settings (only `from_frame` moved) + same exposure -> cache hit.
+        settings.from_frame = 2;
+        builder.update(&settings, 8000.0).expect("frame 2");
+        assert_eq!(
+            builder.builds, 2,
+            "steady-state unchanged settings must skip BeTilesConfig rebuild"
+        );
+
+        // Frame 3: WB change invalidates cache.
+        settings.wb = [1.5, 1.0, 1.3];
+        builder.update(&settings, 8000.0).expect("frame 3");
+        assert_eq!(builder.builds, 3);
+
+        // Frame 4: exposure ratio change invalidates cache.
+        builder.update(&settings, 4000.0).expect("frame 4");
+        assert_eq!(builder.builds, 4);
+
+        // Refused job -> reset_tdn forces reset = 1 (TDN_INPUT clear) on next frame.
+        builder.reset_tdn();
+        builder.update(&settings, 4000.0).expect("frame 5");
+        assert_eq!(builder.builds, 5);
+        let en5 = builder.config().config.global.bayer_enables;
+        assert_eq!(en5 & bayer_enable::TDN_INPUT, 0);
+        assert_eq!(en5 & bayer_enable::TDN_DECOMPRESS, 0);
     }
 }

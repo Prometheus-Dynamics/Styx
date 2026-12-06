@@ -1750,7 +1750,8 @@ fn set_stats_black(stats: Option<&mut styx_aaa::BayerStats>, settings: &IspSetti
 }
 
 /// The back end's geometry for raw frames of `raw`'s format and these outputs, with temporal
-/// denoise's two buffers (in the input's format) when `tdn`.
+/// denoise's two buffers (8-bit PiSP compressed mode 1, 64-byte aligned stride: half the memory
+/// traffic of uncompressed 16-bit Bayer) when `tdn`.
 fn back_end_geometry(
     raw: &MediaFormat,
     outputs: &[Output; 2],
@@ -1758,11 +1759,22 @@ fn back_end_geometry(
 ) -> Result<Geometry, String> {
     let form = InputForm::of(raw).map_err(|e| format!("pisp: {e}"))?;
     let input = form.image(raw).map_err(|e| format!("pisp: {e}"))?;
+    let tdn = tdn.then(|| {
+        let mut image = styx_lemnos::pisp::uapi::ImageFormatConfig {
+            width: input.width,
+            height: input.height,
+            format: styx_lemnos::pisp::format::formats::PISP_COMP1,
+            stride: 0,
+            stride2: 0,
+        };
+        styx_lemnos::pisp::format::compute_stride_align(&mut image, 64);
+        image
+    });
     Ok(Geometry {
         input,
         bayer: InputForm::bayer(raw).map_err(|e| format!("pisp: {e}"))?,
         outputs: *outputs,
-        tdn: tdn.then_some(input),
+        tdn,
         slice_at: None,
     })
 }

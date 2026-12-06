@@ -258,11 +258,12 @@ impl<M> LiveIsp<M> {
         let input_buffers = input_stream.buffers();
         let out_buffers = [outputs[0].buffers(), outputs[1].buffers()];
 
-        if geometry.tdn.is_some() {
+        if let Some(tdn) = geometry.tdn {
             let mut pisp = client
                 .open::<dyn IspPisp>(&device.name)
                 .map_err(|e| setup(format!("{}: isp.pisp/1: {e:?}", device.name)))?;
-            pisp.enable_temporal_denoise(false)
+            let compressed = image_format::is_compressed(tdn.format);
+            pisp.enable_temporal_denoise(compressed)
                 .map_err(|e| setup(format!("enable_temporal_denoise: {e:?}")))?;
         }
         let info = isp.info().map_err(|e| setup(format!("info: {e:?}")))?;
@@ -831,6 +832,9 @@ impl<M> LiveIsp<M> {
             }
             None => None,
         };
+        // A refused job did not write its temporal average, so the next job must reset TDN
+        // instead of reading an uninitialised or stale average.
+        self.builder.reset_tdn();
         self.free(&flight);
         Ok(Some(Ended::Refused {
             identity,
