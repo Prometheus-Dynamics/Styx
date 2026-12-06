@@ -178,6 +178,7 @@ struct CachedConfig {
     settings: Option<IspSettings>,
     tdn: Option<Option<(u16, bool)>>,
     left_out: LeftOut,
+    generation: u64,
 }
 
 impl CachedConfig {
@@ -187,6 +188,7 @@ impl CachedConfig {
             settings: None,
             tdn: None,
             left_out: LeftOut::default(),
+            generation: 0,
         }
     }
 }
@@ -198,6 +200,8 @@ pub struct BackEndBuilder {
     cache: [CachedConfig; CACHE_SLOTS],
     /// Index in `cache` holding the config for the last [`Self::update`] (or template at init).
     active: usize,
+    /// Monotonic generation stamped on each freshly prepared `BeTilesConfig`.
+    next_generation: u64,
     /// The two outputs' images as the configuration has them (sizes, FourCc format, strides).
     images: [ImageFormatConfig; 2],
     /// The geometry's outputs, which the settings' `outputs` must agree with.
@@ -279,10 +283,12 @@ impl BackEndBuilder {
             .clone()
             .prepare_into(&mut cache[0].config)
             .map_err(prepare_error)?;
+        cache[0].generation = 1;
         Ok(Self {
             template,
             cache,
             active: 0,
+            next_generation: 2,
             images,
             outputs: [o0.media, o1.media],
             tdn_on: geometry.tdn.is_some(),
@@ -309,6 +315,13 @@ impl BackEndBuilder {
     /// The config as of the last [`Self::update`] (the template's before the first).
     pub fn config(&self) -> &BeTilesConfig {
         &self.cache[self.active].config
+    }
+
+    /// Monotonic generation identifying the exact bytes currently in [`Self::config`]. Unchanged
+    /// on cache hits, so callers with persistent read-only config DMA buffers can skip
+    /// re-serializing and syncing when a buffer already holds this generation.
+    pub fn config_generation(&self) -> u64 {
+        self.cache[self.active].generation
     }
 
     /// The settings the last [`Self::update`] left out of the frame (empty before one).
@@ -402,6 +415,8 @@ impl BackEndBuilder {
             None => slot.settings = Some(settings.clone()),
         }
         slot.tdn = Some(tdn_key);
+        slot.generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
         self.active = target;
         self.left_out = left_out;
         #[cfg(test)]

@@ -115,6 +115,14 @@ pub struct LiveIsp<M = ()> {
     geometry: Geometry,
     raw_format: Option<MediaFormat>,
     builder: BackEndBuilder,
+    /// Generation of the serialized `BeTilesConfig` currently stored in each read-only config
+    /// buffer (`None` until written or after a geometry change).
+    config_gen: [Option<u64>; CONFIG_BUFFERS],
+    /// Most recently used config buffer index (avoided on miss so alternating cameras keep both
+    /// config DMA buffers hot).
+    last_config: usize,
+    /// Number of times a config buffer was written and DMA-synced.
+    config_writes: u64,
     flights: Vec<Flight<M>>,
     input_busy: Vec<bool>,
     output_busy: [Vec<bool>; 2],
@@ -286,6 +294,9 @@ impl<M> LiveIsp<M> {
             geometry: *geometry,
             raw_format: None,
             builder,
+            config_gen: [None; CONFIG_BUFFERS],
+            last_config: 0,
+            config_writes: 0,
             flights: Vec::new(),
             input_busy: vec![false; input_buffers],
             output_busy: [vec![false; out_buffers[0]], vec![false; out_buffers[1]]],
@@ -384,6 +395,7 @@ impl<M> LiveIsp<M> {
             .start()
             .map_err(|e| setup(format!("set_outputs: start: {e:?}")))?;
         self.builder = builder;
+        self.config_gen = [None; CONFIG_BUFFERS];
         self.geometry = *geometry;
         self.output_media = media;
         self.output_layouts = [layouts[0].expect("set"), layouts[1].expect("set")];
@@ -502,6 +514,7 @@ impl<M> LiveIsp<M> {
             .start()
             .map_err(|e| setup(format!("set_geometry: start: {e:?}")))?;
         self.builder = builder;
+        self.config_gen = [None; CONFIG_BUFFERS];
         self.geometry = *geometry;
         self.input_layouts = input_layouts;
         self.output_media = [geometry.outputs[0].media, geometry.outputs[1].media];
@@ -631,6 +644,12 @@ impl<M> LiveIsp<M> {
         self.input_copies
     }
 
+    /// Times a config DMA buffer was written and synced (skipped when a free config buffer already
+    /// holds the active cached [`BackEndBuilder::config_generation`]).
+    pub fn config_writes(&self) -> u64 {
+        self.config_writes
+    }
+
     /// Frames not posted since the setup because a buffer this session picks (config, input or
     /// output) was not free. Nothing was sent and nothing was dropped from the ISP's output: a job
     /// that is posted always gets its buffers.
@@ -699,7 +718,7 @@ impl<M> LiveIsp<M> {
             this.starved += 1;
             PispError::Busy(why)
         };
-        let Some(config) =
+        let Some(fallback_config) =
             (0..CONFIG_BUFFERS).find(|c| !self.flights.iter().any(|f| f.config == *c))
         else {
             return Err(starve(self, "both config buffers are in flight"));
@@ -721,9 +740,27 @@ impl<M> LiveIsp<M> {
         if self.flights.len() >= CONFIG_BUFFERS {
             return Err(starve(self, "both config buffers are in flight"));
         }
-        // The configuration, encoded straight into the config buffer.
+        // Build or reuse the cached BeTilesConfig, then prefer a free config DMA buffer that
+        // already holds this exact generation (config buffers are read-only to Lemnos/PiSP). On a
+        // miss, prefer an unused or non-MRU free buffer so alternating dual cameras keep both
+        // config DMA buffers warm without evicting each other.
         self.builder.update(settings, exposure)?;
-        self.write_config(config, identity)?;
+        let generation = self.builder.config_generation();
+        let is_free_cfg = |c: usize| !self.flights.iter().any(|f| f.config == c);
+        let config = (0..CONFIG_BUFFERS)
+            .find(|&c| self.config_gen[c] == Some(generation) && is_free_cfg(c))
+            .or_else(|| {
+                (0..CONFIG_BUFFERS).find(|&c| self.config_gen[c].is_none() && is_free_cfg(c))
+            })
+            .or_else(|| (0..CONFIG_BUFFERS).find(|&c| c != self.last_config && is_free_cfg(c)))
+            .unwrap_or(fallback_config);
+        if self.config_gen[config] != Some(generation) {
+            self.config_gen[config] = None;
+            self.write_config(config, identity)?;
+            self.config_gen[config] = Some(generation);
+            self.config_writes += 1;
+        }
+        self.last_config = config;
         let lent_source = self.upstreams.iter().enumerate().find_map(|(src, pool)| {
             pool.as_ref()
                 .is_some_and(|upstream| raw.is_of(upstream))
@@ -911,8 +948,13 @@ impl<M> LiveIsp<M> {
                 return Err(self.stalled());
             }
             self.post_owed_copies()?;
+            let wait0 = if self.flights.iter().any(|f| f.done[0].is_none()) {
+                POLL
+            } else {
+                Duration::ZERO
+            };
             match self.outputs[0]
-                .next_completion(POLL)
+                .next_completion(wait0)
                 .map_err(|e| PispError::Sink(format!("output 0: {e}")))?
             {
                 Some(Completion::Frame(held)) => self.complete(0, held)?,
@@ -923,8 +965,14 @@ impl<M> LiveIsp<M> {
                 }
                 None => {}
             }
+            let wait1 =
+                if !self.flights.is_empty() && !self.flights.iter().any(|f| f.done[0].is_none()) {
+                    POLL
+                } else {
+                    Duration::ZERO
+                };
             if let Some(held) = self.outputs[1]
-                .wait(Duration::ZERO)
+                .wait(wait1)
                 .map_err(|e| PispError::Sink(format!("output 1: {e}")))?
             {
                 self.complete(1, held)?;

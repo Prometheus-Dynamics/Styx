@@ -355,7 +355,8 @@ fn identity_mismatch_and_busy_job_ends_do_not_drop_the_pisp_stream() {
     );
     assert_eq!(live.lend_fallbacks(), 1, "counted the lend fallback");
 
-    // 2. Subsequent normal frames keep completing cleanly on the exact same open stream.
+    // 2. Subsequent normal frames keep completing cleanly on the exact same open stream and
+    //    reuse the cached read-only config DMA buffer without re-serializing or re-syncing.
     for id in 102..106 {
         let frame = raw_pool.acquire(raw_entry(id)).unwrap();
         live.post(id, &settings, 10_000.0, &frame).expect("post");
@@ -365,6 +366,34 @@ fn identity_mismatch_and_busy_job_ends_do_not_drop_the_pisp_stream() {
             "job {id} completed: {ended:?}"
         );
     }
+    assert_eq!(
+        live.config_writes(),
+        1,
+        "steady unchanged settings must write the config DMA buffer once across 5 jobs"
+    );
+
+    // 3. Two alternating camera settings populate both config DMA buffers once and then run
+    //    alternating jobs with zero further config DMA writes.
+    let mut cam_a = IspSettings::neutral(0.0625);
+    cam_a.wb = [1.4, 1.0, 1.8];
+    let mut cam_b = IspSettings::neutral(0.0625);
+    cam_b.wb = [1.2, 1.0, 2.0];
+    for step in 0..8u64 {
+        let id = 200 + step;
+        let s = if step % 2 == 0 { &cam_a } else { &cam_b };
+        let frame = raw_pool.acquire(raw_entry(id)).unwrap();
+        live.post(id, s, 0.0, &frame).expect("post alternating");
+        let ended = live.wait_any().expect("wait_any alternating");
+        assert!(
+            matches!(ended, Some(Ended::Done(ref j)) if j.identity == id),
+            "alternating job {id} completed: {ended:?}"
+        );
+    }
+    assert_eq!(
+        live.config_writes(),
+        3,
+        "alternating cam_a/cam_b must populate the two config DMA buffers once each (1 + 2 = 3)"
+    );
     live.stop().expect("stop cleanly");
 }
 
