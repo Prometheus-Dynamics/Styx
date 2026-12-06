@@ -50,6 +50,7 @@ pub use topic::{MAX_JPEG_BYTES, OrionTarget};
 use std::fmt;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 #[cfg(any(target_os = "linux", feature = "orion"))]
 use std::thread;
@@ -308,6 +309,17 @@ impl BandwidthWindow {
 struct Shared<M, K> {
     state: Mutex<State<M, K>>,
     wake: Condvar,
+    /// Immutable source size bounds from [`PreviewConfig`], checked lock-free on the idle path.
+    max_width: u32,
+    max_height: u32,
+    /// Whether the worker's output currently wants frames (`true` for a ring output,
+    /// `subscribers > 0` for Orion). While `false`, `offer_held_meta` drops frames lock-free
+    /// without sharing buffers or waking the worker thread.
+    wanted: AtomicBool,
+    /// Valid frames dropped lock-free while `wanted == false` (counted in `offered` and `idle`).
+    idle_fast: AtomicU64,
+    /// Invalid frames refused lock-free while `wanted == false` (counted in `offered` and `refused`).
+    refused_fast: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -367,7 +379,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
             ),
             capacity,
         };
-        Self::start(&config, move || output)
+        Self::start(&config, true, move || output)
     }
 
     /// A preview published as the Orion topic `target` (see the `topic` module): one sample per
@@ -396,7 +408,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
             config.max_height as usize,
         );
         let quality = config.quality;
-        Self::start(&config, move || {
+        Self::start(&config, false, move || {
             topic::OrionOut::new(target, quality, scale)
         })
     }
@@ -406,6 +418,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
     #[cfg(any(target_os = "linux", feature = "orion"))]
     fn start<O: worker::Output>(
         config: &PreviewConfig,
+        initially_wanted: bool,
         make: impl FnOnce() -> O + Send + 'static,
     ) -> Result<Self, PreviewError> {
         let shared = Arc::new(Shared {
@@ -423,6 +436,11 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
                 bw: BandwidthWindow::new(),
             }),
             wake: Condvar::new(),
+            max_width: config.max_width,
+            max_height: config.max_height,
+            wanted: AtomicBool::new(initially_wanted),
+            idle_fast: AtomicU64::new(0),
+            refused_fast: AtomicU64::new(0),
         });
         let worker = thread::Builder::new()
             .name("styx-preview".into())
@@ -446,6 +464,17 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
 
     /// [`Self::offer_held`], with what the camera says about the frame for the preview's header.
     pub fn offer_held_meta(&self, keep: K, frame: &FrameLease<M>, meta: FrameMeta) -> Offer {
+        if !self.shared.wanted.load(Ordering::Acquire) {
+            let format = frame.format();
+            let fits = format.resolution.width.get() <= self.shared.max_width
+                && format.resolution.height.get() <= self.shared.max_height;
+            if !fits || !styx_jpeg::INPUTS.contains(&format.code) {
+                self.shared.refused_fast.fetch_add(1, Ordering::Relaxed);
+                return Offer::Refused;
+            }
+            self.shared.idle_fast.fetch_add(1, Ordering::Relaxed);
+            return Offer::Queued;
+        }
         let mut state = lock(&self.shared.state);
         state.stats.offered += 1;
         let format = frame.format();
@@ -480,6 +509,11 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
     pub fn stats(&self) -> PreviewStats {
         let state = lock(&self.shared.state);
         let mut stats = state.stats;
+        let idle_fast = self.shared.idle_fast.load(Ordering::Relaxed);
+        let refused_fast = self.shared.refused_fast.load(Ordering::Relaxed);
+        stats.offered = stats.offered.saturating_add(idle_fast + refused_fast);
+        stats.idle = stats.idle.saturating_add(idle_fast);
+        stats.refused = stats.refused.saturating_add(refused_fast);
         let (bytes_per_sec, avg_frame_bytes, achieved_fps_milli) = state.bw.metrics();
         stats.bytes_per_sec = bytes_per_sec;
         stats.avg_frame_bytes = avg_frame_bytes;

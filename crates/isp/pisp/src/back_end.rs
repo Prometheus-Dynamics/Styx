@@ -168,11 +168,36 @@ fn same_be_settings(a: &IspSettings, b: &IspSettings) -> bool {
         && a.outputs == b.outputs
 }
 
+/// Two-entry config cache so dual-camera stereo sharing one PiSP back end keeps both cameras'
+/// steady-state [`BeTilesConfig`] hot without thrashing on alternating jobs.
+const CACHE_SLOTS: usize = 2;
+
+#[derive(Debug)]
+struct CachedConfig {
+    config: Box<BeTilesConfig>,
+    settings: Option<IspSettings>,
+    tdn: Option<Option<(u16, bool)>>,
+    left_out: LeftOut,
+}
+
+impl CachedConfig {
+    fn empty() -> Self {
+        Self {
+            config: Box::<BeTilesConfig>::default(),
+            settings: None,
+            tdn: None,
+            left_out: LeftOut::default(),
+        }
+    }
+}
+
 /// See the [module documentation](self).
 #[derive(Debug)]
 pub struct BackEndBuilder {
     template: BackEnd,
-    config: Box<BeTilesConfig>,
+    cache: [CachedConfig; CACHE_SLOTS],
+    /// Index in `cache` holding the config for the last [`Self::update`] (or template at init).
+    active: usize,
     /// The two outputs' images as the configuration has them (sizes, FourCc format, strides).
     images: [ImageFormatConfig; 2],
     /// The geometry's outputs, which the settings' `outputs` must agree with.
@@ -187,10 +212,6 @@ pub struct BackEndBuilder {
     /// True when `geometry.bayer == BayerOrder::Greyscale`: suppresses colour-only blocks
     /// (demosaic, false colour, GEQ, CDN), locks neutral WB gains and identity CCM.
     monochrome: bool,
-    /// Last settings prepared into `self.config` (reused in place via `clone_from`, zero alloc).
-    cached_settings: Option<IspSettings>,
-    /// Last quantized TDN parameters `(ratio_field, read)` prepared into `self.config`.
-    cached_tdn: Option<Option<(u16, bool)>>,
     #[cfg(test)]
     builds: u64,
 }
@@ -253,14 +274,15 @@ impl BackEndBuilder {
             be.set_max_stripe_height(line.saturating_sub(STRIPE_MARGIN));
         }
         let template = be;
-        let mut config = Box::<BeTilesConfig>::default();
+        let mut cache = [CachedConfig::empty(), CachedConfig::empty()];
         template
             .clone()
-            .prepare_into(&mut config)
+            .prepare_into(&mut cache[0].config)
             .map_err(prepare_error)?;
         Ok(Self {
             template,
-            config,
+            cache,
+            active: 0,
             images,
             outputs: [o0.media, o1.media],
             tdn_on: geometry.tdn.is_some(),
@@ -268,8 +290,6 @@ impl BackEndBuilder {
             gamma: Vec::with_capacity(65),
             left_out: LeftOut::default(),
             monochrome: geometry.bayer == BayerOrder::Greyscale,
-            cached_settings: None,
-            cached_tdn: None,
             #[cfg(test)]
             builds: 0,
         })
@@ -288,7 +308,7 @@ impl BackEndBuilder {
 
     /// The config as of the last [`Self::update`] (the template's before the first).
     pub fn config(&self) -> &BeTilesConfig {
-        &self.config
+        &self.cache[self.active].config
     }
 
     /// The settings the last [`Self::update`] left out of the frame (empty before one).
@@ -299,7 +319,9 @@ impl BackEndBuilder {
     /// Lets temporal denoise start its average over with the next frame.
     pub fn reset_tdn(&mut self) {
         self.tdn_last = None;
-        self.cached_tdn = None;
+        for slot in &mut self.cache {
+            slot.tdn = None;
+        }
     }
 
     /// Maps `settings` for a frame exposed for `exposure` (exposure time x analogue gain x
@@ -313,13 +335,17 @@ impl BackEndBuilder {
         let before = self.tdn_last;
         let tdn = self.tdn_for(settings, exposure);
         let tdn_key = tdn.map(|(ratio, read)| (field(ratio, 16, 14), read));
-        if self.cached_tdn == Some(tdn_key)
-            && self
-                .cached_settings
-                .as_ref()
-                .is_some_and(|cached| same_be_settings(cached, settings))
-        {
-            return Ok(());
+        for (i, slot) in self.cache.iter().enumerate() {
+            if slot.tdn == Some(tdn_key)
+                && slot
+                    .settings
+                    .as_ref()
+                    .is_some_and(|cached| same_be_settings(cached, settings))
+            {
+                self.active = i;
+                self.left_out = slot.left_out;
+                return Ok(());
+            }
         }
         for (i, given) in settings.outputs.iter().enumerate() {
             let Some(made) = self.outputs.get(i) else {
@@ -358,16 +384,26 @@ impl BackEndBuilder {
             }
             None => be.set_tdn(None, false),
         }
-        if let Err(e) = be.prepare_into(&mut self.config) {
+        // Evict the non-active slot once the active slot is populated so two alternating cameras
+        // sharing one back end never evict each other.
+        let target = if self.cache[self.active].settings.is_some() {
+            1 - self.active
+        } else {
+            self.active
+        };
+        if let Err(e) = be.prepare_into(&mut self.cache[target].config) {
             self.tdn_last = before;
             return Err(prepare_error(e));
         }
-        self.left_out = left_out;
-        match &mut self.cached_settings {
+        let slot = &mut self.cache[target];
+        slot.left_out = left_out;
+        match &mut slot.settings {
             Some(cached) => cached.clone_from(settings),
-            None => self.cached_settings = Some(settings.clone()),
+            None => slot.settings = Some(settings.clone()),
         }
-        self.cached_tdn = Some(tdn_key);
+        slot.tdn = Some(tdn_key);
+        self.active = target;
+        self.left_out = left_out;
         #[cfg(test)]
         {
             self.builds += 1;
@@ -395,7 +431,7 @@ impl BackEndBuilder {
     /// The frame split at row `line`: the first job runs once the rows up to `line` are in, the
     /// rest at the frame's end. `None` when the library cannot split it there.
     pub fn split(&self, line: u32) -> Option<SplitJobs> {
-        split_tiles(&self.config, line)
+        split_tiles(self.config(), line)
     }
 }
 
@@ -885,5 +921,61 @@ mod gamma_tests {
         let en5 = builder.config().config.global.bayer_enables;
         assert_eq!(en5 & bayer_enable::TDN_INPUT, 0);
         assert_eq!(en5 & bayer_enable::TDN_DECOMPRESS, 0);
+    }
+
+    #[test]
+    fn dual_alternating_settings_hit_two_slot_cache_without_thrashing() {
+        let mut input = ImageFormatConfig {
+            width: 320,
+            height: 240,
+            format: styx_lemnos::pisp::format::formats::BAYER16,
+            stride: 0,
+            stride2: 0,
+        };
+        compute_stride_align(&mut input, 64);
+        let out = |w, h| Output {
+            media: MediaFormat::new(
+                FourCc::NV12,
+                Resolution::new(w, h).unwrap(),
+                ColorSpace::Bt709,
+                ColorRange::Limited,
+            ),
+            stride_align: 16,
+        };
+        let geometry = Geometry {
+            input,
+            bayer: BayerOrder::Rggb,
+            outputs: [out(320, 240), out(160, 120)],
+            tdn: None,
+            slice_at: None,
+        };
+        let mut builder = BackEndBuilder::new(&geometry).expect("builder");
+        let mut cam0 = IspSettings::neutral(0.0625);
+        cam0.wb = [1.4, 1.0, 1.8];
+        let mut cam1 = IspSettings::neutral(0.0625);
+        cam1.wb = [1.2, 1.0, 2.1];
+
+        // First frame for each camera populates the two cache slots.
+        builder.update(&cam0, 0.0).expect("cam0 frame 0");
+        let gain0 = builder.config().config.wbg.gain_r;
+        builder.update(&cam1, 0.0).expect("cam1 frame 0");
+        let gain1 = builder.config().config.wbg.gain_r;
+        assert_ne!(gain0, gain1);
+        assert_eq!(builder.builds, 2);
+
+        // Alternating 20 more frames between cam0 and cam1 hits the 2-slot cache every time.
+        for f in 1..=20u64 {
+            cam0.from_frame = f;
+            builder.update(&cam0, 0.0).expect("cam0 steady");
+            assert_eq!(builder.config().config.wbg.gain_r, gain0);
+
+            cam1.from_frame = f;
+            builder.update(&cam1, 0.0).expect("cam1 steady");
+            assert_eq!(builder.config().config.wbg.gain_r, gain1);
+        }
+        assert_eq!(
+            builder.builds, 2,
+            "two alternating cameras on one shared PiSP back end must not thrash config cache"
+        );
     }
 }

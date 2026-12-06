@@ -5,6 +5,7 @@
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use styx_frame::FrameLease;
@@ -123,6 +124,17 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
     shared: &Arc<Shared<M, K>>,
     mut output: O,
 ) {
+    // Establish the initial output connection / wanted state immediately on start so an idle
+    // Orion preview declares its topic without waiting a full tick.
+    #[cfg(target_os = "linux")]
+    let init_failures = output.service(Vec::new(), &|| lock(&shared.state).closing);
+    #[cfg(not(target_os = "linux"))]
+    let init_failures = output.service(&|| lock(&shared.state).closing);
+    shared.wanted.store(output.wanted(), Ordering::Release);
+    if init_failures > 0 {
+        lock(&shared.state).stats.failed += init_failures;
+    }
+
     loop {
         #[cfg(target_os = "linux")]
         let (taken, sockets, tune) = {
@@ -159,7 +171,11 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
             }
             let sequence = state.stats.published;
             // Every offered frame before this one that was not published.
-            let dropped = state.stats.offered.saturating_sub(sequence + 1);
+            let offered = state.stats.offered.saturating_add(
+                shared.idle_fast.load(Ordering::Relaxed)
+                    + shared.refused_fast.load(Ordering::Relaxed),
+            );
+            let dropped = offered.saturating_sub(sequence + 1);
             let taken = state
                 .latest
                 .take()
@@ -207,7 +223,11 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
             }
             let sequence = state.stats.published;
             // Every offered frame before this one that was not published.
-            let dropped = state.stats.offered.saturating_sub(sequence + 1);
+            let offered = state.stats.offered.saturating_add(
+                shared.idle_fast.load(Ordering::Relaxed)
+                    + shared.refused_fast.load(Ordering::Relaxed),
+            );
+            let dropped = offered.saturating_sub(sequence + 1);
             let taken = state
                 .latest
                 .take()
@@ -230,9 +250,12 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
         #[cfg(not(target_os = "linux"))]
         let failures = output.service(&|| lock(&shared.state).closing);
 
+        let wanted = output.wanted();
+        shared.wanted.store(wanted, Ordering::Release);
+
         // The frame and what keeps it alive are released together, once it is published or dropped.
         let outcome = taken.map(|(frame, _keep, meta, sequence, dropped)| {
-            if !output.wanted() {
+            if !wanted {
                 return None;
             }
             let started = std::time::Instant::now();

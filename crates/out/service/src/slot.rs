@@ -7,7 +7,10 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use styx_controls::{Control, ControlValue, FrameMetadata, Update};
+#[cfg(test)]
+use styx_controls::FrameMetadata;
+use styx_controls::{Control, ControlValue, Update};
+#[cfg(test)]
 use styx_frame::FrameLease;
 use styx_lemnos::LayoutRefusal;
 use styx_native_run::{ExposureReport, Selection};
@@ -657,6 +660,23 @@ impl Slot {
         }
     }
 
+    /// Clears transient layout/contract refusal state and transitions `Retrying` back to
+    /// `Streaming` under a single lock acquisition.
+    pub(crate) fn streaming_clean(&self) {
+        let mut status = lock(&self.status);
+        status.layout_refused = None;
+        status.contract_mismatch = None;
+        if matches!(
+            status.fault,
+            Some(FAULT_LAYOUT_REFUSED | FAULT_CONTRACT_MISMATCH)
+        ) {
+            status.fault = None;
+        }
+        if status.state == State::Retrying {
+            status.state = State::Streaming;
+        }
+    }
+
     /// The camera failed and retries from `since_ns`: its readers stay attached, told `Retrying`.
     pub(crate) fn stalled(&self, since_ns: u64) {
         lock(&self.status).producer_since_ns = Some(since_ns);
@@ -784,13 +804,6 @@ impl Slot {
         lock(&self.status).requested_milli = milli;
     }
 
-    /// The backend's rate, as it reports it now.
-    pub(crate) fn set_rate(&self, rate: RateReport) {
-        let mut status = lock(&self.status);
-        status.achieved_milli = rate.achieved_milli;
-        status.rate_clamped = rate.clamped;
-    }
-
     /// The Lemnos reader's skipped-frame and at-limit counts, as the capture reports them.
     pub(crate) fn set_lemnos_counts(&self, skipped: u64, at_limit: u64) {
         let mut status = lock(&self.status);
@@ -869,16 +882,52 @@ impl Slot {
         lock(&self.status).keep = keep;
     }
 
-    pub(crate) fn published(&self, dropped: bool) {
+    /// Called once per delivered frame on the capture thread: coalesces frame counters, rate
+    /// window, publish outcome, reader count, keep window and backend rate under one status lock
+    /// acquisition (zero allocations).
+    pub(crate) fn record_frame(
+        &self,
+        summary: FrameSummary,
+        empty: bool,
+        achieved_meta_milli: u32,
+        published: Option<(bool, usize)>,
+        keep: Option<KeepWindow>,
+        rate: RateReport,
+    ) {
         let mut status = lock(&self.status);
-        if dropped {
-            status.publish_dropped += 1;
-        } else {
-            status.published += 1;
+        if let Some(last) = status.last_frame
+            && summary.id > last.id + 1
+        {
+            status.skipped += summary.id - last.id - 1;
         }
+        status.frames += 1;
+        if empty {
+            status.empty_frames += 1;
+        }
+        status.rate_window.push(summary.timestamp_ns);
+        status.measured_milli = status.rate_window.measured_milli();
+        status.achieved_meta_milli = (achieved_meta_milli != 0).then_some(achieved_meta_milli);
+        status.last_frame = Some(summary);
+        if status.state != State::Streaming && status.state != State::Retrying {
+            status.state = State::Streaming;
+        }
+        if let Some((dropped, readers)) = published {
+            if dropped {
+                status.publish_dropped += 1;
+            } else {
+                status.published += 1;
+            }
+            status.readers = readers;
+        }
+        if let Some(window) = keep {
+            status.keep = window;
+        }
+        status.achieved_milli = rate.achieved_milli;
+        status.rate_clamped = rate.clamped;
     }
 
     /// Called for every frame. Takes the status lock and writes numbers; nothing is allocated.
+    #[cfg(test)]
     pub(crate) fn frame(&self, lease: &FrameLease<FrameMetadata>) {
         let id = lease.id();
         let meta = lease.meta();

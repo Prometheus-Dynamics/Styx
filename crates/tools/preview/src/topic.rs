@@ -30,8 +30,9 @@ use crate::worker::Output;
 
 /// The topic's one field: header and JPEG.
 const PREVIEW: FieldId = FieldId(0);
-/// How often the session is serviced while no frame comes.
-const TICK: Duration = Duration::from_millis(250);
+/// How often the session is serviced while idle or between frames: keeps subscriber discovery
+/// responsive without waking the worker thread on every 120 FPS frame.
+const TICK: Duration = Duration::from_millis(50);
 /// Minimum interval between non-blocking Orion pumps during active streaming, avoiding a
 /// `pump(Duration::ZERO)` syscall on every single frame at 120 FPS while keeping subscriber
 /// discovery responsive.

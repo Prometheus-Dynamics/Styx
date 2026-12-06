@@ -1463,9 +1463,9 @@ impl Stage {
         aaa.made(counted);
         if counted {
             self.apply_aaa_step(ctx, raw);
-        }
-        if let Some(aaa) = self.aaa.as_ref() {
-            ctx.slot.set_aaa(aaa.status());
+            if let Some(aaa) = self.aaa.as_ref() {
+                ctx.slot.set_aaa(aaa.status());
+            }
         }
     }
 

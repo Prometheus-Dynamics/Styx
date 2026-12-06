@@ -31,7 +31,9 @@ use crate::config::CameraConfig;
 use crate::mode::{ModeLine, START_BOUND, Switch};
 use crate::outlet::Outlet;
 use crate::service::Shared;
-use crate::slot::{Command, FAULT_DEVICE_FAILED, Health, KeepWindow, Publish, Slot, State};
+use crate::slot::{
+    Command, FAULT_DEVICE_FAILED, FrameSummary, Health, KeepWindow, Publish, Slot, State,
+};
 use lemnos_client::DeviceHealth;
 use lemnos_contract_camera_receiver::CameraReceiver;
 use lemnos_contract_camera_sensor::{CameraSensor, Mode as SensorMode};
@@ -1038,6 +1040,8 @@ fn pump_frames(
     let mut replacing = publisher.is_some();
     let mut unpublishable = false;
     let mut window = KeepWindow::default();
+    let mut lemnos_counts = (0_u64, 0_u64);
+    let mut streaming_clean = false;
     // The 3A loop runs on the ISP thread; its sensor requests are posted here, between frames.
     // Handshakes that arrived on the raw socket during a mode switch before the new mode's first
     // frame created its producer: answered as soon as the producer is made, or closed with `None`
@@ -1069,7 +1073,11 @@ fn pump_frames(
             }
         }
         let next = capture.next_frame(FRAME_WAIT);
-        slot.set_lemnos_counts(capture.lemnos_skipped(), capture.lemnos_at_limit());
+        let counts = (capture.lemnos_skipped(), capture.lemnos_at_limit());
+        if counts != lemnos_counts {
+            lemnos_counts = counts;
+            slot.set_lemnos_counts(counts.0, counts.1);
+        }
         match next {
             Ok(Some(lease)) => {
                 delivered = true;
@@ -1134,21 +1142,31 @@ fn pump_frames(
                         }
                     }
                 }
-                slot.frame(&lease);
+                let meta = lease.meta();
+                let summary = FrameSummary {
+                    id: lease.id(),
+                    timestamp_ns: lease.timestamp_ns(),
+                    exposure_us: meta.exposure_us,
+                    gain_milli: meta.analogue_gain_milli,
+                    controls: meta.controls,
+                };
+                let achieved_meta_milli = meta.achieved_fps_milli;
+                let empty = lease.layouts().iter().all(|plane| plane.len == 0);
                 outlet.frame(&slot.id, &lease);
                 if let Some(isp) = isp {
                     isp.offer(&lease, slot);
                 }
+                let mut published_update = None;
+                let mut keep_update = None;
                 if let Some(held) = publisher.as_mut() {
                     let producer = &mut held.producer;
                     let mut blob = [0_u8; WIRE_BYTES];
                     let len = lease.meta().to_bytes(&mut blob);
                     Hop::Queued.stamp(&mut blob[..len], styx_socket::clock_ns());
                     let dropped = producer.publish_with(lease, &blob[..len]).is_err();
-                    slot.published(dropped);
                     producer.reclaim();
                     let stats = producer.stats();
-                    slot.set_readers(stats.readers);
+                    published_update = Some((dropped, stats.readers));
                     if window.reclaimed != stats.reclaimed
                         || window.reserve_cuts != stats.cut_off_for_reserve
                         || window.kept != stats.kept
@@ -1158,10 +1176,17 @@ fn pump_frames(
                         window.reserve_cuts = stats.cut_off_for_reserve;
                         window.kept = stats.kept;
                         window.bound_unmet = stats.bound_unmet;
-                        slot.set_keep(window);
+                        keep_update = Some(window);
                     }
                 }
-                slot.set_rate(capture.rate());
+                slot.record_frame(
+                    summary,
+                    empty,
+                    achieved_meta_milli,
+                    published_update,
+                    keep_update,
+                    capture.rate(),
+                );
                 if let Some(asked) = switch.take() {
                     switched(slot, asked, publisher.as_ref().map(|held| held.generation));
                 }
@@ -1197,15 +1222,17 @@ fn pump_frames(
         }
         match capture.status() {
             Status::Streaming => {
-                slot.layout_refused(None);
-                slot.set_contract(None);
-                slot.resumed();
+                if !streaming_clean {
+                    slot.streaming_clean();
+                    streaming_clean = true;
+                }
             }
             Status::Retrying {
                 reason,
                 layout,
                 contract,
             } => {
+                streaming_clean = false;
                 slot.layout_refused(layout);
                 slot.set_contract(contract);
                 slot.retrying(reason);
