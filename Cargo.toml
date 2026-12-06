@@ -99,9 +99,27 @@ opt-level = 1
 debug = false
 
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = true
 codegen-units = 1
 strip = true
+
+# Hot pixel/SIMD/ISP/JPEG/3A crates stay at opt-level = 3 for maximum 120 FPS throughput while
+# control/config/wire/ring-glue crates stay at opt-level = "s" for flash size and I-cache fit.
+[profile.release.package.styx-simd]
+opt-level = 3
+[profile.release.package.styx-soft]
+opt-level = 3
+[profile.release.package.styx-jpeg]
+opt-level = 3
+[profile.release.package.styx-aaa]
+opt-level = 3
+[profile.release.package.styx-pisp]
+opt-level = 3
+[profile.release.package.styx-preview]
+opt-level = 3
+[profile.release.package.lemnos-driver-pisp]
+opt-level = 3
 
 # rustix 1.1.6 (the latest release) has no `sync_file_range`; vendor/rustix is 1.1.6 with upstream PR
 # bytecodealliance/rustix#1718's source change applied (vendor/rustix/README.md). styx-record's

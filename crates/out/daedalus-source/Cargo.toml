@@ -19,7 +19,6 @@ daedalus = [
     "dep:styx-daedalus",
     "styx-daedalus/daedalus",
     "styx-daedalus/ring",
-    "styx-daedalus/plugin",
     "dep:styx-socket",
     "dep:daedalus",
     "dep:daedalus-abi",

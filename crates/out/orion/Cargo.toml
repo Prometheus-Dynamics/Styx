@@ -52,7 +52,7 @@ shm-ring-holds = { workspace = true, optional = true }
 styx-frame = { path = "../../core/frame", features = ["linux"], optional = true }
 styx-control-client = { path = "../control-client", optional = true }
 styx-controls = { path = "../../core/controls", optional = true }
-styx-record = { path = "../../tools/record", optional = true }
+styx-record = { path = "../../tools/record", default-features = false, optional = true }
 styx-select = { path = "../../camera/select", optional = true }
 styx-service = { path = "../service", optional = true }
 
