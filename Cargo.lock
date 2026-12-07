@@ -4405,8 +4405,11 @@ dependencies = [
  "styx-daedalus",
  "styx-format",
  "styx-frame",
+ "styx-jpeg",
  "styx-socket",
  "tempfile",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

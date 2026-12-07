@@ -69,6 +69,7 @@ fn plugin_auto_declares_styx_frame_and_config_has_no_faults() {
     assert!(registry.entry("styx.source").is_some());
     assert!(registry.entry("styx.second").is_some());
     assert!(registry.entry("styx.stereo_source").is_some());
+    assert!(registry.entry("styx.mjpeg_source").is_some());
     assert_eq!(set.foreign_types(), [TypeKey::new(FRAME_KEY)]);
 
     let taken = set
@@ -751,4 +752,213 @@ fn stereo_source_survives_single_camera_stall_and_brownout_without_leaking_buffe
     drop((fl, fr));
 
     assert_eq!(total_copies(), copies_before, "zero pixel copies");
+}
+
+fn encode_solid_jpeg(width: usize, height: usize, luma: u8) -> Vec<u8> {
+    let y = vec![luma; width * height];
+    let mut encoder = styx_jpeg::JpegEncoder::new(85);
+    let mut out = vec![0u8; width * height * 3 + 4096];
+    let len = encoder
+        .encode_fixed(
+            &styx_jpeg::PlanarInput::Gray {
+                y: &y,
+                width,
+                height,
+                stride: width,
+            },
+            &mut out,
+        )
+        .expect("encode solid JPEG");
+    out.truncate(len);
+    out
+}
+
+fn mjpeg_graph_json(url: &str, output_format: &str, latest: bool, wait_ms: u64) -> String {
+    format!(
+        r#"{{
+          "format": "daedalus.graph",
+          "schema_version": 1,
+          "graph": {{
+            "nodes": [
+              {{"id": "host", "kind": "host_bridge",
+                "port_types": {{"frame": "styx:frame"}}}},
+              {{"id": "styx.mjpeg_source",
+                "consts": {}}}
+            ],
+            "edges": [
+              {{"from": {{"node": 1, "port": "frame"}}, "to": {{"node": 0, "port": "frame"}}}}
+            ]
+          }}
+        }}"#,
+        common::mjpeg_source_consts_json(url, output_format, latest, wait_ms)
+    )
+}
+
+#[test]
+fn mjpeg_source_streams_multipart_http_grey_and_rgb24_and_reconnects() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use styx_format::FourCc;
+
+    let (w, h) = (64usize, 32usize);
+    let dark = encode_solid_jpeg(w, h, 40);
+    let bright = encode_solid_jpeg(w, h, 220);
+
+    // Ephemeral HTTP MJPEG server:
+    // - Conn 1 serves multipart/x-mixed-replace WITH Content-Length (dark frame), then closes
+    //   to exercise automatic reconnect.
+    // - Conn 2 serves multipart/x-mixed-replace WITHOUT Content-Length (boundary-delimited
+    //   bright frames) so both multipart framing modes are proved end-to-end.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral http server");
+    let addr = listener.local_addr().expect("local addr");
+    let server = std::thread::spawn(move || {
+        // Connection 1: Content-Length multipart + clean close.
+        if let Ok((mut s1, _)) = listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s1.read(&mut req);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n\
+                 --frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                dark.len()
+            );
+            let _ = s1.write_all(hdr.as_bytes());
+            let _ = s1.write_all(&dark);
+            let _ = s1.write_all(b"\r\n--frame--\r\n");
+            let _ = s1.flush();
+        }
+        // Connection 2: boundary-delimited multipart without Content-Length.
+        if let Ok((mut s2, _)) = listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s2.read(&mut req);
+            let _ = s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=\"--mjpg\"\r\n\r\n",
+            );
+            for _ in 0..8 {
+                if s2
+                    .write_all(b"--mjpg\r\nContent-Type: image/jpeg\r\n\r\n")
+                    .is_err()
+                    || s2.write_all(&bright).is_err()
+                    || s2.write_all(b"\r\n").is_err()
+                {
+                    break;
+                }
+                let _ = s2.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let url = format!("http://{addr}/stream.mjpg");
+    let (_set, registry, backends) = load_source_in_set();
+    let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
+
+    // 1. Default `"grey"` format: receives dark frame from Conn 1, then reconnects automatically
+    //    and receives bright frame from Conn 2.
+    let graph = GraphDoc::parse(&mjpeg_graph_json(&url, "grey", false, 50))
+        .expect("parse")
+        .graph;
+    let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan mjpeg graph");
+    let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("load mjpeg host");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let f1 = loop {
+        host.step().expect("step dark");
+        if let Some(f) = try_take_frame(&mut host, "frame") {
+            break f;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never received Conn 1 MJPEG frame"
+        );
+    };
+    assert_eq!(f1.entry().fourcc, u32::from_le_bytes(FourCc::GREY.bytes()));
+    assert_eq!((f1.entry().width, f1.entry().height), (w as u32, h as u32));
+    assert!(f1.entry().timestamp_ns > 0, "CLOCK_MONOTONIC timestamp set");
+    let bytes1 = f1.bytes().expect("grey bytes");
+    assert_eq!(bytes1.len(), w * h);
+    let mean1 = bytes1.iter().map(|&b| u64::from(b)).sum::<u64>() / bytes1.len() as u64;
+    assert!(mean1 < 80, "expected dark frame (~40), got mean {mean1}");
+    let id1 = f1.id();
+    drop(f1);
+
+    // Wait for automatic reconnect to Conn 2 (bright frame).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let f2 = loop {
+        host.step().expect("step bright");
+        if let Some(f) = try_take_frame(&mut host, "frame") {
+            let bytes = f.bytes().expect("grey bytes");
+            let mean = bytes.iter().map(|&b| u64::from(b)).sum::<u64>() / bytes.len() as u64;
+            if mean > 180 {
+                break f;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never reconnected to Conn 2 MJPEG stream"
+        );
+    };
+    assert!(f2.id() > id1, "monotonic frame id across reconnect");
+    assert_eq!(f2.entry().fourcc, u32::from_le_bytes(FourCc::GREY.bytes()));
+    drop(f2);
+    drop(host);
+    server.join().expect("server thread");
+
+    // 2. `"rgb24"` output format from single-frame `image/jpeg` snapshot endpoint.
+    let snap_listener = TcpListener::bind("127.0.0.1:0").expect("bind snapshot server");
+    let snap_addr = snap_listener.local_addr().expect("snap addr");
+    let snap_jpeg = encode_solid_jpeg(w, h, 160);
+    let snap_server = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = snap_listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+                snap_jpeg.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(&snap_jpeg);
+            let _ = s.flush();
+        }
+    });
+    let snap_url = format!("http://{snap_addr}/snapshot");
+    let graph_rgb = GraphDoc::parse(&mjpeg_graph_json(&snap_url, "rgb24", true, 50))
+        .expect("parse rgb24")
+        .graph;
+    let planned_rgb = plan(&graph_rgb, &registry, &refs, &Config::default()).expect("plan rgb24");
+    let mut host_rgb = LoadedHost::load(planned_rgb, LoadOptions::default()).expect("load rgb24");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let frgb = loop {
+        host_rgb.step().expect("step rgb24");
+        if let Some(f) = try_take_frame(&mut host_rgb, "frame") {
+            break f;
+        }
+        assert!(Instant::now() < deadline, "never received rgb24 snapshot");
+    };
+    assert_eq!(
+        frgb.entry().fourcc,
+        u32::from_le_bytes(FourCc::RG24.bytes())
+    );
+    assert_eq!(frgb.bytes().expect("rgb24 bytes").len(), w * h * 3);
+    drop(frgb);
+    drop(host_rgb);
+    snap_server.join().expect("snap server");
+
+    // 3. Offline URL: `step()` never panics or hangs past wait_ms.
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+        l.local_addr().expect("addr").port()
+    };
+    let offline_url = format!("http://127.0.0.1:{closed_port}/stream.mjpg");
+    let graph_off = GraphDoc::parse(&mjpeg_graph_json(&offline_url, "grey", true, 10))
+        .expect("parse offline")
+        .graph;
+    let planned_off = plan(&graph_off, &registry, &refs, &Config::default()).expect("plan offline");
+    let mut host_off = LoadedHost::load(planned_off, LoadOptions::default()).expect("load offline");
+    let t0 = Instant::now();
+    host_off.step().expect("offline step does not fault");
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "offline step must not block on network connect"
+    );
+    assert!(try_take_frame(&mut host_off, "frame").is_none());
 }

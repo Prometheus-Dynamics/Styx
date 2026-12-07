@@ -19,7 +19,11 @@ daedalus = [
     "dep:styx-daedalus",
     "styx-daedalus/daedalus",
     "styx-daedalus/ring",
+    "dep:styx-format",
+    "dep:styx-frame",
     "dep:styx-socket",
+    "dep:zune-core",
+    "dep:zune-jpeg",
     "dep:daedalus",
     "dep:daedalus-abi",
     "dep:daedalus-cpu",
@@ -31,7 +35,11 @@ daedalus = [
 
 [dependencies]
 styx-daedalus = { path = "../daedalus", optional = true }
+styx-format = { path = "../../core/format", optional = true }
+styx-frame = { path = "../../core/frame", optional = true }
 styx-socket = { path = "../socket", optional = true }
+zune-core = { version = "0.5.3", optional = true }
+zune-jpeg = { version = "0.5.15", optional = true }
 daedalus = { workspace = true, features = ["std"], optional = true }
 daedalus-abi = { workspace = true, optional = true }
 daedalus-cpu = { workspace = true, optional = true }
@@ -45,6 +53,7 @@ tempfile = { workspace = true }
 styx-controls = { path = "../../core/controls" }
 styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame", features = ["linux"] }
+styx-jpeg = { path = "../../codec/jpeg" }
 styx-socket = { path = "../socket" }
 daedalus = { workspace = true, features = ["std"] }
 daedalus-backend = { workspace = true }

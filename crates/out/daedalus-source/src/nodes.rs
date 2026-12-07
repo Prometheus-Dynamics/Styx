@@ -10,6 +10,8 @@ use daedalus_registry::NodeRecord;
 use styx_daedalus::{PairedFeed, StereoFeed, StyxFrame, fault, latest_value, next_value};
 use styx_socket::{ReadError, Reader};
 
+use crate::mjpeg::{HttpUrl, MjpegClient, OutputFormat};
+
 /// Initial reconnect delay when a camera socket is absent or refused.
 const RETRY_FIRST: Duration = Duration::from_millis(250);
 /// Maximum reconnect delay (Styx failure rule: never give up, capped at 5 to 10 s).
@@ -519,7 +521,160 @@ fn stereo_source(
     }
 }
 
+/// Configuration for [`MJPEG_SOURCE_NODE`] (`styx.mjpeg_source`).
+#[derive(Clone, Debug, PartialEq, Eq, NodeConfig, Type)]
+#[type_key("styx:mjpeg_source_config")]
+pub struct MjpegSourceConfig {
+    /// HTTP/1.1 MJPEG stream URL (e.g. `http://host:5800` or `http://host:1182/stream.mjpg`).
+    #[port(
+        default = "",
+        description = "HTTP/1.1 MJPEG stream URL (multipart/x-mixed-replace or JPEG snapshot)"
+    )]
+    pub url: String,
+    /// Decoded pixel format: `"grey"` (`GREY`, default for fast vision) or `"rgb24"` (`RG24`).
+    #[port(
+        default = "grey",
+        description = "Decoded output format: \"grey\" (default) or \"rgb24\""
+    )]
+    pub output_format: String,
+    /// When `true` (default), drops older decoded frames and delivers the newest frame; when
+    /// `false`, delivers decoded frames in FIFO order.
+    #[port(
+        default = true,
+        description = "Deliver newest decoded frame (true) or FIFO queue (false)"
+    )]
+    pub latest: bool,
+    /// Bounded wait in milliseconds when no decoded frame is immediately queued.
+    #[port(
+        default = 16,
+        min = 0,
+        max = 5000,
+        unit = "ms",
+        description = "Max wait when no decoded frame is ready (0 = non-blocking)"
+    )]
+    pub wait_ms: u64,
+}
+
+impl Default for MjpegSourceConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            output_format: "grey".to_string(),
+            latest: true,
+            wait_ms: 16,
+        }
+    }
+}
+
+struct ActiveMjpeg {
+    url: String,
+    format: OutputFormat,
+    client: MjpegClient,
+    last_dropped: u64,
+    last_decode_errors: u64,
+    last_reconnects: u64,
+}
+
+/// Persistent per-node state for [`MJPEG_SOURCE_NODE`] (`styx.mjpeg_source`).
+///
+/// Owns the background HTTP reader and JPEG decoder thread. Dropping this state stops and joins
+/// the reader thread and releases all pooled frames cleanly.
+#[derive(Default)]
+pub struct MjpegSourceState {
+    active: Option<ActiveMjpeg>,
+}
+
+impl std::fmt::Debug for MjpegSourceState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MjpegSourceState")
+            .field("active", &self.active.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reads and decodes frames from a remote HTTP/1.1 MJPEG camera stream into pooled `styx:frame`
+/// handles stamped with `CLOCK_MONOTONIC`, never blocking `step()` on network I/O.
+#[node(
+    id = "styx.mjpeg_source",
+    summary = "Read and decode an HTTP/1.1 MJPEG stream into pooled styx:frame handles",
+    inputs(config = MjpegSourceConfig),
+    outputs(frame),
+    state(MjpegSourceState),
+    metrics(
+        delivered = "count",
+        dropped = "count",
+        decode_errors = "count",
+        reconnects = "count"
+    )
+)]
+fn mjpeg_source(
+    config: &MjpegSourceConfig,
+    state: &mut MjpegSourceState,
+    ctx: &Ctx,
+) -> Result<Option<StyxFrame>, Fault> {
+    if config.url.trim().is_empty() {
+        return Err(Fault {
+            code: fault::FaultCode::Other as u32,
+            reason: "styx.mjpeg_source: url is empty",
+        });
+    }
+    let parsed_url = HttpUrl::parse(&config.url).map_err(|reason| Fault {
+        code: fault::FaultCode::Other as u32,
+        reason,
+    })?;
+    let format = OutputFormat::parse(&config.output_format).map_err(|reason| Fault {
+        code: fault::FaultCode::Other as u32,
+        reason,
+    })?;
+
+    let restart = state
+        .active
+        .as_ref()
+        .is_none_or(|a| a.url != config.url || a.format != format);
+    if restart {
+        // Drop any previous worker cleanly before starting the replacement.
+        state.active = None;
+        state.active = Some(ActiveMjpeg {
+            url: config.url.clone(),
+            format,
+            client: MjpegClient::start(parsed_url, format),
+            last_dropped: 0,
+            last_decode_errors: 0,
+            last_reconnects: 0,
+        });
+    }
+
+    let active = state.active.as_mut().expect("active initialized above");
+    let (frame, stats) = active.client.pop(config.latest, config.wait_ms);
+    let dd = stats.dropped.saturating_sub(active.last_dropped);
+    let de = stats
+        .decode_errors
+        .saturating_sub(active.last_decode_errors);
+    let dr = stats.reconnects.saturating_sub(active.last_reconnects);
+    active.last_dropped = stats.dropped;
+    active.last_decode_errors = stats.decode_errors;
+    active.last_reconnects = stats.reconnects;
+    if dd > 0 {
+        ctx.metric(MjpegSourceMetric::Dropped, dd);
+    }
+    if de > 0 {
+        ctx.metric(MjpegSourceMetric::DecodeErrors, de);
+    }
+    if dr > 0 {
+        ctx.metric(MjpegSourceMetric::Reconnects, dr);
+    }
+    if frame.is_some() {
+        ctx.metric(MjpegSourceMetric::Delivered, 1);
+    }
+    Ok(frame)
+}
+
 /// Every node exported by `styx-daedalus-source`.
-pub const NODES: [&NodeRecord; 3] = [&SOURCE_NODE, &SECOND_NODE, &STEREO_SOURCE_NODE];
+pub const NODES: [&NodeRecord; 4] = [
+    &SOURCE_NODE,
+    &SECOND_NODE,
+    &STEREO_SOURCE_NODE,
+    &MJPEG_SOURCE_NODE,
+];
 
 daedalus_cpu_plugin::export_nodes!("styx-daedalus-source", NODES);

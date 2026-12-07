@@ -210,3 +210,25 @@ pub fn stereo_source_consts_json(
         fields.join(", ")
     )
 }
+
+/// Formats the `"consts"` JSON object for a `styx.mjpeg_source` node's `config` input.
+pub fn mjpeg_source_consts_json(
+    url: &str,
+    output_format: &str,
+    latest: bool,
+    wait_ms: u64,
+) -> String {
+    let escaped = url.replace('\\', "\\\\").replace('"', "\\\"");
+    let fields = [
+        format!(r#"{{"name": "url", "value": {{"type": "str", "value": "{escaped}"}}}}"#),
+        format!(
+            r#"{{"name": "output_format", "value": {{"type": "str", "value": "{output_format}"}}}}"#
+        ),
+        format!(r#"{{"name": "latest", "value": {{"type": "bool", "value": {latest}}}}}"#),
+        format!(r#"{{"name": "wait_ms", "value": {{"type": "int", "value": {wait_ms}}}}}"#),
+    ];
+    format!(
+        r#"{{"config": {{"type": "struct", "value": [{}]}}}}"#,
+        fields.join(", ")
+    )
+}
