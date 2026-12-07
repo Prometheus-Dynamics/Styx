@@ -1696,3 +1696,131 @@ fn a_lemnos_board_lists_only_native_cameras_on_one_kept_connection() {
     assert_eq!(Counted::asked(&named.libcamera), 0);
     assert_eq!(named.daemon.connects(), 1);
 }
+
+#[test]
+fn native_and_v4l2_usb_camera_discover_and_hotplug_simultaneously() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use styx_native_run::SystemClock;
+    use styx_select::listing::{Anchor, Backend};
+    use styx_service::Nothing;
+
+    struct ToggleUsb {
+        plugged: Arc<AtomicBool>,
+    }
+
+    impl V4l2Lister for ToggleUsb {
+        fn list_v4l2(&self) -> Result<Vec<Listed>, ListError> {
+            if !self.plugged.load(Ordering::Acquire) {
+                return Ok(Vec::new());
+            }
+            Ok(vec![Listed {
+                key: "/dev/video-nonexistent-test".to_string(),
+                anchors: vec![
+                    Anchor::Usb {
+                        port: "xhci-hcd.0-1".to_string(),
+                        ids: None,
+                    },
+                    Anchor::VideoNode(PathBuf::from("/dev/video-nonexistent-test")),
+                ],
+                virtual_node: false,
+            }])
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("dir");
+    let lemnos = dir.path().join("lemnos.sock");
+    let _daemon = daemon(&lemnos, "");
+    let plugged = Arc::new(AtomicBool::new(false));
+    let text = format!(
+        "socket_dir = \"{}\"\n\
+         lemnos_socket = \"{}\"\n\
+         backends = [\"native\", \"v4l2\"]\n\
+         scan_ms = 20\n\
+         [camera.\"lemnos:cam0-sensor\"]\n\
+         force = \"native\"\n\
+         width = 320\n\
+         height = 40\n",
+        dir.path().display(),
+        lemnos.display(),
+    );
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(styx_service::Daemon::new(lemnos)),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(ToggleUsb {
+                    plugged: Arc::clone(&plugged),
+                }),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start");
+
+    // 1. Native CSI camera streams while no USB camera is plugged yet.
+    wait_until("native cam0 streaming", Duration::from_secs(10), || {
+        service.statuses().iter().any(|s| {
+            s.id == "lemnos:cam0-sensor" && s.owner == Some(Backend::Native) && s.frames >= 1
+        })
+    });
+    assert!(
+        service.scan_errors().is_empty(),
+        "{}",
+        service.scan_errors()
+    );
+
+    // 2. Hot-plug USB UVC camera: selected as V4L2 without disturbing native cam0.
+    plugged.store(true, Ordering::Release);
+    wait_until(
+        "usb camera discovered as v4l2",
+        Duration::from_secs(10),
+        || {
+            service
+                .statuses()
+                .iter()
+                .any(|s| s.id == "usb:xhci-hcd.0-1" && s.owner == Some(Backend::V4l2))
+        },
+    );
+    assert!(
+        service.scan_errors().is_empty(),
+        "{}",
+        service.scan_errors()
+    );
+
+    // Native camera still streaming cleanly alongside the V4L2 camera.
+    let cam0_frames = service
+        .statuses()
+        .iter()
+        .find(|s| s.id == "lemnos:cam0-sensor")
+        .expect("cam0")
+        .frames;
+    wait_until(
+        "native cam0 keeps streaming",
+        Duration::from_secs(10),
+        || {
+            service
+                .statuses()
+                .iter()
+                .find(|s| s.id == "lemnos:cam0-sensor")
+                .is_some_and(|s| s.frames > cam0_frames)
+        },
+    );
+
+    // 3. Unplug USB camera: selection clears cleanly while native cam0 continues.
+    plugged.store(false, Ordering::Release);
+    wait_until(
+        "usb camera absent after unplug",
+        Duration::from_secs(10),
+        || {
+            service
+                .statuses()
+                .iter()
+                .find(|s| s.id == "usb:xhci-hcd.0-1")
+                .is_some_and(|s| s.reason.is_none())
+        },
+    );
+
+    service.shutdown();
+}

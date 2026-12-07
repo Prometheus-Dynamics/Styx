@@ -269,20 +269,26 @@ pub struct CameraConfig {
     /// With `replay`: play the recording again at its end, without a gap (default false).
     #[serde(default)]
     pub replay_repeat: Option<bool>,
-    /// A small JPEG preview of the processed stream as an Orion topic, for a viewer on the
-    /// board or a PC (`[camera.<id>.preview]`, see [`PreviewSettings`]). Needs `isp` and the
-    /// `preview` feature; without the feature it is refused by name.
+    /// A small JPEG preview of the camera's stream as an Orion topic, for a viewer on the board or
+    /// a PC (`[camera.<id>.preview]`, see [`PreviewSettings`]). Shows the processed ISP output when
+    /// `isp` is set, or the raw stream (`YUYV`, `NV12`, `I420`, `GREY`, `MJPG`) when `isp` is
+    /// absent or `"none"`. Needs the `preview` feature; without the feature it is refused by name.
     #[serde(default)]
     pub preview: Option<PreviewSettings>,
 }
 
-/// `[camera.<id>.preview]`: the camera's processed frames, scaled down and encoded as baseline
-/// JPEG at a capped rate, one per sample of an Orion topic (a header with the frame's size, time,
-/// sequence, dropped count, delivered rate, exposure and gain, then the JPEG). Nothing is
-/// encoded while the topic has no subscribers. Every key is optional.
+/// `[camera.<id>.preview]` or `[default_preview]`: the camera's frames, scaled down and encoded as
+/// baseline JPEG (or wrapped directly when already `MJPG`) at a capped rate, one per sample of an
+/// Orion topic (a header with the frame's size, time, sequence, dropped count, delivered rate,
+/// exposure and gain, then the JPEG). Nothing is encoded while the topic has no subscribers. Every
+/// key is optional.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreviewSettings {
+    /// Set to `false` on a per-camera `[camera.<id>.preview]` to opt that camera out of
+    /// `[default_preview]`. Default `true`.
+    #[serde(default)]
+    pub enabled: Option<bool>,
     /// Previews per second at most, in thousandths (1..=120000, default 2000).
     #[serde(default)]
     pub fps_milli: Option<u32>,
@@ -526,13 +532,13 @@ impl CameraConfig {
         let Some(p) = &self.preview else {
             return Ok(None);
         };
+        if p.enabled == Some(false) {
+            return Ok(None);
+        }
         if !cfg!(feature = "preview") {
             return Err(
                 "preview needs a styx-service built with its `preview` feature".to_string(),
             );
-        }
-        if self.isp.unwrap_or_default() == IspMode::None {
-            return Err("preview: it shows the processed stream; set isp".to_string());
         }
         let ranged =
             |key: &str, value: Option<u32>, default: u32, range: std::ops::RangeInclusive<u32>| {
@@ -572,18 +578,16 @@ impl CameraConfig {
             1024..=PreviewPlan::MAX_BYTES,
         )?;
         let output = ranged("output", p.output.map(u32::from), 0, 0..=1)? as usize;
-        if output == 1 && self.isp_second.is_none() {
+        if output == 1
+            && (self.isp.unwrap_or_default() == IspMode::None || self.isp_second.is_none())
+        {
             return Err("preview.output = 1: the camera has no isp_second".to_string());
         }
         let topic = p
             .topic
             .clone()
             .unwrap_or_else(|| format!("styx.{camera}.preview"));
-        let name_ok = !topic.is_empty()
-            && topic.len() <= 63
-            && topic
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'));
+        let name_ok = is_valid_preview_topic(&topic);
         if !name_ok {
             return Err(format!(
                 "preview.topic {topic:?}: 1 to 63 of A-Z a-z 0-9 . _ - : (set preview.topic when the camera's id has other characters)"
@@ -749,9 +753,56 @@ pub struct Config {
     /// Failures in a row after which a camera turns itself off. Absent: never.
     #[serde(default)]
     pub auto_off_after: Option<NonZeroU32>,
+    /// Default Orion preview applied to every camera (including dynamically discovered USB/V4L2
+    /// cameras) that does not configure its own `[camera.<id>.preview]`. Set `enabled = false` in
+    /// a camera's own `[camera.<id>.preview]` to opt that camera out.
+    #[serde(default)]
+    pub default_preview: Option<PreviewSettings>,
     /// Per-camera settings, by camera id.
     #[serde(default)]
     pub camera: BTreeMap<String, CameraConfig>,
+}
+
+fn is_valid_preview_topic(topic: &str) -> bool {
+    !topic.is_empty()
+        && topic.len() <= 63
+        && topic
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+/// Builds a valid Orion preview topic `styx.<camera>.preview` for a dynamically discovered camera
+/// inheriting `[default_preview]`, replacing any disallowed characters with `_` and truncating
+/// with a short FNV-1a suffix if the result would exceed 63 bytes.
+fn default_preview_topic(camera: &str) -> String {
+    let direct = format!("styx.{camera}.preview");
+    if is_valid_preview_topic(&direct) {
+        return direct;
+    }
+    let clean: String = camera
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':') {
+                b as char
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches('_');
+    let base = if trimmed.is_empty() { "cam" } else { trimmed };
+    let candidate = format!("styx.{base}.preview");
+    if candidate.len() <= 63 {
+        return candidate;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in camera.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    // "styx." (5) + prefix (41) + "-" (1) + 8 hex (8) + ".preview" (8) = 63 bytes.
+    let prefix = &base[..base.len().min(41)];
+    format!("styx.{prefix}-{:08x}.preview", hash as u32)
 }
 
 fn default_scan_ms() -> u64 {
@@ -844,6 +895,25 @@ impl Config {
                 message,
             })?;
         }
+        if let Some(default_preview) = &self.default_preview {
+            if default_preview.topic.is_some() {
+                return Err(ConfigError::Preview {
+                    camera: "*".to_string(),
+                    message: "default_preview.topic cannot be set: each camera needs its own topic"
+                        .to_string(),
+                });
+            }
+            let probe = CameraConfig {
+                preview: Some(default_preview.clone()),
+                ..CameraConfig::default()
+            };
+            probe
+                .preview_plan("default")
+                .map_err(|message| ConfigError::Preview {
+                    camera: "*".to_string(),
+                    message,
+                })?;
+        }
         for (camera, settings) in &self.camera {
             if let Some(format) = &settings.format
                 && format.parse::<styx_format::FourCc>().is_err()
@@ -871,6 +941,22 @@ impl Config {
                 })?;
         }
         Ok(())
+    }
+
+    /// Effective per-camera settings for `id`: `[camera.<id>]` when present (otherwise defaults),
+    /// inheriting `[default_preview]` (with an auto-sanitized topic name) when the camera does not
+    /// define its own `[camera.<id>.preview]`.
+    pub fn camera_settings(&self, id: &str) -> CameraConfig {
+        let mut settings = self.camera.get(id).cloned().unwrap_or_default();
+        if settings.preview.is_none()
+            && let Some(default_preview) = &self.default_preview
+            && default_preview.enabled != Some(false)
+        {
+            let mut inherited = default_preview.clone();
+            inherited.topic = Some(default_preview_topic(id));
+            settings.preview = Some(inherited);
+        }
+        settings
     }
 
     /// The backends whose listers run on a scan. `backends` when set; else the global `force`'s
@@ -1032,11 +1118,55 @@ mod tests {
         refused("orion = \"nope://x\"\n", "preview.orion");
         refused("orion = \"serial:/dev/ttyACM0\"\n", "serial");
         assert!(parse("orion = \"orion+tcp://10.0.0.2\"\nfps_milli = 120000\n").is_ok());
-        // A preview shows the processed stream.
-        let raw = Config::parse("socket_dir = \"/x\"\n[camera.c]\n[camera.c.preview]\n");
+        // A preview without isp previews the raw stream (e.g. V4L2 YUYV/MJPG); output = 1 still
+        // needs isp_second.
+        let raw = Config::parse("socket_dir = \"/x\"\n[camera.c]\n[camera.c.preview]\n")
+            .expect("raw preview parses without isp");
+        assert_eq!(
+            raw.camera["c"]
+                .preview_plan("c")
+                .expect("plan")
+                .expect("some")
+                .topic,
+            "styx.c.preview"
+        );
+        let raw_out1 =
+            Config::parse("socket_dir = \"/x\"\n[camera.c]\n[camera.c.preview]\noutput = 1\n");
         assert!(
-            matches!(&raw, Err(ConfigError::Preview { message, .. }) if message.contains("set isp")),
-            "{raw:?}"
+            matches!(&raw_out1, Err(ConfigError::Preview { message, .. }) if message.contains("isp_second")),
+            "{raw_out1:?}"
+        );
+        // [default_preview] applies to dynamic cameras and sanitizes non-topic characters, while
+        // per-camera `enabled = false` opts out and explicit `default_preview.topic` is refused.
+        let def = Config::parse(
+            "socket_dir = \"/x\"\n\
+             [default_preview]\n\
+             fps_milli = 15000\n\
+             max_width = 640\n\
+             [camera.off.preview]\n\
+             enabled = false\n",
+        )
+        .expect("default_preview parses");
+        let usb_plan = def
+            .camera_settings("usb:xhci-hcd.0-1")
+            .preview_plan("usb:xhci-hcd.0-1")
+            .expect("usb plan")
+            .expect("inherited");
+        assert_eq!(usb_plan.topic, "styx.usb:xhci-hcd.0-1.preview");
+        assert_eq!(usb_plan.fps_milli, 15_000);
+        let dev_plan = def
+            .camera_settings("/dev/video2")
+            .preview_plan("/dev/video2")
+            .expect("dev plan")
+            .expect("inherited");
+        assert_eq!(dev_plan.topic, "styx.dev_video2.preview");
+        assert_eq!(def.camera_settings("off").preview_plan("off"), Ok(None));
+        let bad_def = Config::parse(
+            "socket_dir = \"/x\"\n[default_preview]\ntopic = \"styx.shared.preview\"\n",
+        );
+        assert!(
+            matches!(&bad_def, Err(ConfigError::Preview { .. })),
+            "{bad_def:?}"
         );
         // A camera id with characters a topic cannot have needs its own topic name.
         let odd = Config::parse(

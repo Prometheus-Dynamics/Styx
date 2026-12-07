@@ -14,11 +14,11 @@ use styx_controls::FrameMetadata;
 use styx_frame::FrameLease;
 use styx_preview::{FrameMeta, OrionAddress, OrionTarget, Preview, PreviewConfig};
 
-use crate::config::{CameraConfig, PreviewPlan};
+use crate::config::{CameraConfig, IspMode, PreviewPlan};
 use crate::control::PreviewAnswer;
 use crate::slot::PreviewStatus;
 
-/// The largest processed frame a preview takes, each way: its scaling planes are made for it
+/// The largest source frame a preview takes, each way: its scaling planes are made for it
 /// once. A larger frame is refused and counted (`preview_failed`).
 const MAX_SOURCE: u32 = 4096;
 
@@ -29,10 +29,18 @@ struct ActiveTuning {
     quality: u8,
 }
 
+/// Whether the preview reads frames from the ISP thread (`FrameLease<()>`) or directly from the
+/// raw capture thread (`FrameLease<FrameMetadata>`, e.g. V4L2 `YUYV`/`MJPG` without an ISP).
+#[derive(Debug)]
+enum PreviewSource {
+    Isp(Preview<()>),
+    Raw(Preview<FrameMetadata>),
+}
+
 /// A camera's preview and which output it shows.
 #[derive(Debug)]
 pub(crate) struct CameraPreview {
-    preview: Preview<()>,
+    source: PreviewSource,
     output: usize,
     topic: String,
     tuning: Mutex<ActiveTuning>,
@@ -45,10 +53,11 @@ impl CameraPreview {
         let Some(plan) = settings.preview_plan(id)? else {
             return Ok(None);
         };
-        Self::with_plan(&plan).map(Some)
+        let raw = settings.isp.unwrap_or_default() == IspMode::None;
+        Self::with_plan(&plan, raw).map(Some)
     }
 
-    fn with_plan(plan: &PreviewPlan) -> Result<Self, String> {
+    fn with_plan(plan: &PreviewPlan, raw: bool) -> Result<Self, String> {
         let address = match &plan.orion {
             Some(text) => text
                 .parse::<OrionAddress>()
@@ -59,18 +68,19 @@ impl CameraPreview {
             .max_fps(f64::from(plan.fps_milli) / 1000.0)
             .quality(plan.quality)
             .scale_width(plan.max_width);
-        let preview = Preview::orion(
-            config,
-            OrionTarget {
-                address,
-                program: format!("styx-{}", plan.topic),
-                topic: plan.topic.clone(),
-                max_bytes: plan.max_bytes as usize,
-            },
-        )
-        .map_err(|e| e.to_string())?;
+        let target = OrionTarget {
+            address,
+            program: format!("styx-{}", plan.topic),
+            topic: plan.topic.clone(),
+            max_bytes: plan.max_bytes as usize,
+        };
+        let source = if raw {
+            PreviewSource::Raw(Preview::orion(config, target).map_err(|e| e.to_string())?)
+        } else {
+            PreviewSource::Isp(Preview::orion(config, target).map_err(|e| e.to_string())?)
+        };
         Ok(Self {
-            preview,
+            source,
             output: plan.output,
             topic: plan.topic.clone(),
             tuning: Mutex::new(ActiveTuning {
@@ -121,13 +131,12 @@ impl CameraPreview {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if fps_milli.is_some() || max_width.is_some() || quality.is_some() {
-            self.preview
-                .set_params(
-                    fps_milli.map(|fps| f64::from(fps) / 1000.0),
-                    max_width,
-                    quality,
-                )
-                .map_err(|e| e.to_string())?;
+            let max_fps = fps_milli.map(|fps| f64::from(fps) / 1000.0);
+            match &self.source {
+                PreviewSource::Isp(preview) => preview.set_params(max_fps, max_width, quality),
+                PreviewSource::Raw(preview) => preview.set_params(max_fps, max_width, quality),
+            }
+            .map_err(|e| e.to_string())?;
             if let Some(fps) = fps_milli {
                 active.fps_milli = fps;
             }
@@ -146,24 +155,44 @@ impl CameraPreview {
         })
     }
 
-    /// Offers the frame just published on output `k`, when it is the one shown.
+    /// Offers the frame just published on ISP output `k`, when it is the one shown.
     pub(crate) fn offer(&self, k: usize, lease: &FrameLease<()>, meta: &FrameMetadata) {
         if k != self.output {
             return;
         }
-        let _ = self.preview.offer_meta(
-            lease,
-            FrameMeta {
-                delivered_fps_milli: meta.achieved_fps_milli,
-                exposure_us: meta.exposure_us,
-                gain_milli: meta.analogue_gain_milli,
-            },
-        );
+        if let PreviewSource::Isp(preview) = &self.source {
+            let _ = preview.offer_meta(
+                lease,
+                FrameMeta {
+                    delivered_fps_milli: meta.achieved_fps_milli,
+                    exposure_us: meta.exposure_us,
+                    gain_milli: meta.analogue_gain_milli,
+                },
+            );
+        }
+    }
+
+    /// Offers a raw capture frame (used when the camera has no ISP, e.g. V4L2 `YUYV`/`MJPG`).
+    pub(crate) fn offer_raw(&self, lease: &FrameLease<FrameMetadata>) {
+        if let PreviewSource::Raw(preview) = &self.source {
+            let meta = lease.meta();
+            let _ = preview.offer_meta(
+                lease,
+                FrameMeta {
+                    delivered_fps_milli: meta.achieved_fps_milli,
+                    exposure_us: meta.exposure_us,
+                    gain_milli: meta.analogue_gain_milli,
+                },
+            );
+        }
     }
 
     /// The counts for the status.
     pub(crate) fn status(&self) -> PreviewStatus {
-        let stats = self.preview.stats();
+        let stats = match &self.source {
+            PreviewSource::Isp(preview) => preview.stats(),
+            PreviewSource::Raw(preview) => preview.stats(),
+        };
         PreviewStatus {
             topic: Some(self.topic.clone()),
             sent: stats.published,

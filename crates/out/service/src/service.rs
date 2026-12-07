@@ -373,7 +373,7 @@ fn ensure_slot(shared: &Arc<Shared>, id: &str) -> std::io::Result<Arc<Slot>> {
         return Ok(Arc::clone(slot));
     }
     let (tx, rx): (mpsc::Sender<Command>, Receiver<Command>) = mpsc::channel();
-    let settings: CameraConfig = shared.config.camera.get(id).cloned().unwrap_or_default();
+    let settings: CameraConfig = shared.config.camera_settings(id);
     let slot = Arc::new(Slot::new(id.to_string(), settings, tx));
     let socket_path = camera_socket(&shared.config.socket_dir, id);
     let socket_slot = Arc::clone(&slot);

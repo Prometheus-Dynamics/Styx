@@ -20,10 +20,11 @@ use std::time::{Duration, Instant};
 use orion::topics::{FieldId, OnSubscribe, Publisher, TopicDecl};
 use orion::{Address, Orion};
 use shm_sample_time::SampleTime;
+use styx_format::FourCc;
 use styx_frame::FrameLease;
 use styx_jpeg::JpegEncoder;
 
-use crate::encode::{Failure, with_input};
+use crate::encode::{Failure, passthrough_mjpeg, with_input};
 use crate::header::{FrameMeta, HEADER_LEN, PreviewHeader};
 use crate::scale::{Downscale, dims};
 use crate::worker::Output;
@@ -204,20 +205,25 @@ impl Output for OrionOut {
             return Err(Failure::Publish);
         }
         let (head, body) = self.sample.split_at_mut(HEADER_LEN);
-        let encoder = &mut self.encoder;
-        // The only failure left is a JPEG that does not fit the limit: the input was checked.
-        let encoded = with_input(frame, &mut self.scale, |input| {
-            let len = encoder
-                .encode_fixed(input, body)
-                .map_err(|_| Failure::TooBig)?;
-            Ok((dims(input), len))
-        });
-        let ((width, height), len) = match encoded {
-            Err(Failure::TooBig) => {
-                self.lower_quality();
-                return Err(Failure::TooBig);
+        let ((width, height), len) = if frame.format().code == FourCc::MJPG {
+            // Wrap an already-encoded MJPEG frame directly in SPV1 with zero re-encoding.
+            passthrough_mjpeg(frame, body)?
+        } else {
+            let encoder = &mut self.encoder;
+            // The only failure left is a JPEG that does not fit the limit: the input was checked.
+            let encoded = with_input(frame, &mut self.scale, |input| {
+                let len = encoder
+                    .encode_fixed(input, body)
+                    .map_err(|_| Failure::TooBig)?;
+                Ok((dims(input), len))
+            });
+            match encoded {
+                Err(Failure::TooBig) => {
+                    self.lower_quality();
+                    return Err(Failure::TooBig);
+                }
+                other => other?,
             }
-            other => other?,
         };
         PreviewHeader {
             width: width as u32,

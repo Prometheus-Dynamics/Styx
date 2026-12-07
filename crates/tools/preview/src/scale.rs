@@ -230,6 +230,137 @@ impl Downscale {
             }
         }
     }
+
+    /// Converts packed 4:2:2 `YUYV` (`Y0 U Y1 V`) into planar `I420` in these scratch planes,
+    /// downscaling by the preview's width factor in the same pass. Grows the scratch planes at
+    /// most once if needed; steady-state frames allocate nothing.
+    pub(crate) fn yuyv_to_i420<'a>(
+        &'a mut self,
+        data: &[u8],
+        stride: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<PlanarInput<'a>> {
+        if width < 2 || height < 2 || stride < width * 2 {
+            return None;
+        }
+        let need_src = (height - 1).checked_mul(stride)?.checked_add(width * 2)?;
+        if data.len() < need_src {
+            return None;
+        }
+        let k = factor(width, self.max);
+        let (dw, dh) = if k == 1 {
+            (width & !1, height & !1)
+        } else {
+            target((width, height), self.max)
+        };
+        if dw < 2 || dh < 2 {
+            return None;
+        }
+        let cw = dw / 2;
+        let ch = dh / 2;
+        if self.luma.len() < dw * dh {
+            self.luma.resize(dw * dh, 0);
+        }
+        if self.chroma_u.len() < cw * ch {
+            self.chroma_u.resize(cw * ch, 0);
+        }
+        if self.chroma_v.len() < cw * ch {
+            self.chroma_v.resize(cw * ch, 0);
+        }
+        let luma = &mut self.luma[..dw * dh];
+        let cu = &mut self.chroma_u[..cw * ch];
+        let cv = &mut self.chroma_v[..cw * ch];
+
+        if k == 1 {
+            for cy in 0..ch {
+                let r0 = &data[(cy * 2) * stride..];
+                let r1 = &data[(cy * 2 + 1) * stride..];
+                let y_off0 = (cy * 2) * dw;
+                let y_off1 = (cy * 2 + 1) * dw;
+                let c_off = cy * cw;
+                for cx in 0..cw {
+                    let s = cx * 4;
+                    luma[y_off0 + cx * 2] = r0[s];
+                    luma[y_off0 + cx * 2 + 1] = r0[s + 2];
+                    luma[y_off1 + cx * 2] = r1[s];
+                    luma[y_off1 + cx * 2 + 1] = r1[s + 2];
+                    cu[c_off + cx] = ((u16::from(r0[s + 1]) + u16::from(r1[s + 1]) + 1) >> 1) as u8;
+                    cv[c_off + cx] = ((u16::from(r0[s + 3]) + u16::from(r1[s + 3]) + 1) >> 1) as u8;
+                }
+            }
+        } else {
+            let y_area = (k * k) as u32;
+            let y_half = y_area / 2;
+            let y_recip = if k <= 16 {
+                ((1_u64 << 24) + u64::from(y_area) - 1) / u64::from(y_area)
+            } else {
+                0
+            };
+            for oy in 0..dh {
+                let dst_row = &mut luma[oy * dw..(oy + 1) * dw];
+                for (ox, dst) in dst_row.iter_mut().enumerate() {
+                    let mut sum = 0_u32;
+                    for dy in 0..k {
+                        let row = &data[(oy * k + dy) * stride..];
+                        for dx in 0..k {
+                            sum += u32::from(row[(ox * k + dx) * 2]);
+                        }
+                    }
+                    *dst = if y_recip != 0 {
+                        ((u64::from(sum + y_half) * y_recip) >> 24) as u8
+                    } else {
+                        ((sum + y_half) / y_area) as u8
+                    };
+                }
+            }
+            // Each output chroma sample spans `2*k` source rows and `k` YUYV macropixels (`2*k`
+            // luma pixels, `k` U/V pairs per row).
+            let c_area = (2 * k * k) as u32;
+            let c_half = c_area / 2;
+            let c_recip = if k <= 11 {
+                ((1_u64 << 24) + u64::from(c_area) - 1) / u64::from(c_area)
+            } else {
+                0
+            };
+            for cy in 0..ch {
+                let u_row = &mut cu[cy * cw..(cy + 1) * cw];
+                let v_row = &mut cv[cy * cw..(cy + 1) * cw];
+                for cx in 0..cw {
+                    let mut sum_u = 0_u32;
+                    let mut sum_v = 0_u32;
+                    for dy in 0..(2 * k) {
+                        let row = &data[(cy * 2 * k + dy) * stride..];
+                        for dx in 0..k {
+                            let s = (cx * k + dx) * 4;
+                            sum_u += u32::from(row[s + 1]);
+                            sum_v += u32::from(row[s + 3]);
+                        }
+                    }
+                    u_row[cx] = if c_recip != 0 {
+                        ((u64::from(sum_u + c_half) * c_recip) >> 24) as u8
+                    } else {
+                        ((sum_u + c_half) / c_area) as u8
+                    };
+                    v_row[cx] = if c_recip != 0 {
+                        ((u64::from(sum_v + c_half) * c_recip) >> 24) as u8
+                    } else {
+                        ((sum_v + c_half) / c_area) as u8
+                    };
+                }
+            }
+        }
+
+        Some(PlanarInput::I420 {
+            y: luma,
+            u: cu,
+            v: cv,
+            width: dw,
+            height: dh,
+            y_stride: dw,
+            c_stride: cw,
+        })
+    }
 }
 
 /// The width and height of `input`.
@@ -350,5 +481,58 @@ mod tests {
                 assert_eq!(got, want, "mismatch ch={ch} k={k}");
             }
         }
+    }
+
+    #[test]
+    fn yuyv_to_i420_converts_at_unit_scale_and_downscales_cleanly() {
+        // 8x4 uniform YUYV: Y=180, U=90, V=200.
+        let (w, h) = (8usize, 4usize);
+        let stride = w * 2;
+        let mut src = vec![0u8; h * stride];
+        for row in 0..h {
+            for pair in 0..(w / 2) {
+                let s = row * stride + pair * 4;
+                src[s] = 180;
+                src[s + 1] = 90;
+                src[s + 2] = 180;
+                src[s + 3] = 200;
+            }
+        }
+        // k = 1 (max = 8): keeps 8x4.
+        let mut scale = Downscale::new(8, 16, 16);
+        let PlanarInput::I420 {
+            y,
+            u,
+            v,
+            width,
+            height,
+            y_stride,
+            c_stride,
+        } = scale.yuyv_to_i420(&src, stride, w, h).expect("k=1")
+        else {
+            panic!("expected I420");
+        };
+        assert_eq!((width, height, y_stride, c_stride), (8, 4, 8, 4));
+        assert!(y.iter().all(|&b| b == 180));
+        assert!(u.iter().all(|&b| b == 90));
+        assert!(v.iter().all(|&b| b == 200));
+
+        // k = 2 (max = 4): scales 8x4 -> 4x2.
+        let mut scale2 = Downscale::new(4, 16, 16);
+        let PlanarInput::I420 {
+            y,
+            u,
+            v,
+            width,
+            height,
+            ..
+        } = scale2.yuyv_to_i420(&src, stride, w, h).expect("k=2")
+        else {
+            panic!("expected I420");
+        };
+        assert_eq!((width, height), (4, 2));
+        assert!(y.iter().all(|&b| b == 180));
+        assert!(u.iter().all(|&b| b == 90));
+        assert!(v.iter().all(|&b| b == 200));
     }
 }

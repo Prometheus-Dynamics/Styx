@@ -17,7 +17,7 @@ use orion_broker::{Broker, BrokerConfig};
 use orion_server::{Admits, Comm, Limits as CommLimits, Policy, Security};
 use orion_unix::UnixCarrier;
 use styx_preview::PreviewHeader;
-use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
+use styx_select::listing::{LibcameraLister, ListError, Listed, NativeLister, V4l2Lister};
 use styx_service::control::parse_camera_line;
 use styx_service::{Config, Deps, Discard, Listers, Service};
 
@@ -29,6 +29,12 @@ struct Nothing;
 
 impl V4l2Lister for Nothing {
     fn list_v4l2(&self) -> Result<Vec<Listed>, ListError> {
+        Ok(Vec::new())
+    }
+}
+
+impl NativeLister for Nothing {
+    fn list_native(&self) -> Result<Vec<Listed>, ListError> {
         Ok(Vec::new())
     }
 }
@@ -245,6 +251,104 @@ fn the_processed_stream_reaches_a_viewer_scaled_and_only_while_one_is_subscribed
         };
         hdr.width == 320 && hdr.height == 40
     });
+
+    service.shutdown();
+}
+
+#[cfg(feature = "replay")]
+#[test]
+fn default_preview_serves_raw_yuyv_camera_without_isp() {
+    use styx_controls::FrameMetadata;
+    use styx_format::{FourCc, MediaFormat, Resolution};
+    use styx_frame::{BufferSize, FrameEntry, FramePool, packed_layouts};
+    use styx_record::{Recorder, RecordingHeader};
+
+    let dir = tempfile::Builder::new()
+        .prefix("styx-raw-preview-")
+        .tempdir()
+        .expect("scratch dir");
+    let orion_socket = dir.path().join("orion.sock");
+    let (started, _stop) = comm_core(orion_socket.clone());
+    started.recv().expect("comm core starts");
+
+    // Write a short YUYV 1280x480 recording simulating a raw USB UVC stereo stream (no ISP).
+    let rec_path = dir.path().join("uvc.styxrec");
+    let (w, h) = (1280u32, 480u32);
+    let format = MediaFormat::with_defaults(FourCc::YUYV, Resolution::new(w, h).unwrap());
+    let layouts = packed_layouts(FourCc::YUYV, w, h, None, None).expect("yuyv layouts");
+    let span = layouts.span().expect("span");
+    let pool: FramePool<FrameMetadata> =
+        FramePool::host(2, BufferSize::new(span, 0)).expect("pool");
+    let header = RecordingHeader {
+        device: "usb:0".into(),
+        keys: Vec::new(),
+        backend: "v4l2".into(),
+        format,
+        interval: None,
+        payload: span as u64,
+    };
+    let mut rec = Recorder::create(&rec_path, &header).expect("create rec");
+    for i in 0..4u64 {
+        let mut lease = pool
+            .acquire(FrameEntry::new(i, (i + 1) * 10_000_000, format, layouts))
+            .expect("lease");
+        if let Some(mut wr) = lease.write() {
+            wr.bytes()[..span].fill(0x80);
+        }
+        rec.record(&lease).expect("record frame");
+    }
+    rec.finish().expect("finish rec");
+
+    // No `isp` and no `[camera."usb:0".preview]`: inherited from `[default_preview]`.
+    let text = format!(
+        "socket_dir = \"{}\"\n\
+         scan_ms = 100\n\
+         [default_preview]\n\
+         fps_milli = 60000\n\
+         max_width = 640\n\
+         quality = 60\n\
+         orion = \"unix:{}\"\n\
+         [camera.\"usb:0\"]\n\
+         replay = \"{}\"\n\
+         replay_repeat = true\n",
+        dir.path().join("styx").display(),
+        orion_socket.display(),
+        rec_path.display(),
+    );
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(styx_native_run::SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(Nothing),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(Nothing),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start service");
+    let control = service.control_socket().to_path_buf();
+
+    let viewer = Orion::connect(&Address::Local(orion_socket), "viewer").expect("viewer");
+    let mut sub = viewer.subscribe("styx.usb:0.preview").expect("subscribe");
+    wait_until("raw YUYV preview sample via default_preview", || {
+        let _ = sub.wait(Duration::from_millis(20));
+        sub.latest(FieldId(0)).is_some()
+    });
+    let sample = sub.latest(FieldId(0)).expect("sample");
+    let (hdr, jpeg) = PreviewHeader::read(sample.payload).expect("spv1 header");
+    assert_eq!((hdr.width, hdr.height), (640, 240));
+    assert_eq!(jpeg[..2], [0xFF, 0xD8]);
+    assert_eq!(jpeg[jpeg.len() - 2..], [0xFF, 0xD9]);
+
+    let line = ask(&control, "list")
+        .into_iter()
+        .find(|l| l.starts_with("camera usb:0 "))
+        .and_then(|l| parse_camera_line(&l))
+        .expect("usb:0 camera line");
+    assert_eq!(line.preview.as_deref(), Some("styx.usb:0.preview"));
+    assert!(line.preview_sent.unwrap_or(0) >= 1, "{line:?}");
 
     service.shutdown();
 }

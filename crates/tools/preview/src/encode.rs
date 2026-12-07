@@ -81,12 +81,40 @@ pub(crate) fn with_input<M, R>(
                 stride: y.stride,
             }
         }
+        FourCc::YUYV => {
+            let yuyv = plane(0)?;
+            let scaled = scale
+                .yuyv_to_i420(yuyv.data, yuyv.stride, width, height)
+                .ok_or(Failure::Refused)?;
+            return f(&scaled);
+        }
         _ => return Err(Failure::Refused),
     };
     match scale.apply(&input) {
         Some(scaled) => f(&scaled),
         None => f(&input),
     }
+}
+
+/// Copies an already-encoded `MJPG` frame directly into `dst` with zero re-encoding.
+/// Returns `((width, height), jpeg_len)`.
+pub(crate) fn passthrough_mjpeg<M>(
+    frame: &FrameLease<M>,
+    dst: &mut [u8],
+) -> Result<((usize, usize), usize), Failure> {
+    let format = *frame.format();
+    let width = format.resolution.width.get() as usize;
+    let height = format.resolution.height.get() as usize;
+    let read = frame.read().ok_or(Failure::Refused)?;
+    let src = read.plane(0).ok_or(Failure::Refused)?.data;
+    if src.is_empty() {
+        return Err(Failure::Refused);
+    }
+    if src.len() > dst.len() {
+        return Err(Failure::TooBig);
+    }
+    dst[..src.len()].copy_from_slice(src);
+    Ok(((width, height), src.len()))
 }
 
 /// Encodes `frame` into a buffer of `producer`'s ring and publishes it. The bytes written.
@@ -99,6 +127,29 @@ pub(crate) fn encode_publish<M>(
     capacity: usize,
 ) -> Result<usize, Failure> {
     let format = *frame.format();
+    if format.code == FourCc::MJPG {
+        let jpeg = |len| {
+            let layouts = Layouts::new(&[PlaneLayout::new(0, len, len)]).ok_or(Failure::Encode)?;
+            Ok(FrameEntry::new(
+                frame.id(),
+                frame.timestamp_ns(),
+                MediaFormat::new(FourCc::MJPG, format.resolution, format.color, format.range),
+                layouts,
+            ))
+        };
+        let mut out = producer.begin(jpeg(capacity)?).map_err(|err| match err {
+            BeginError::NoFreeBuffer => Failure::NoBuffer,
+            BeginError::Frame(_) => Failure::Refused,
+        })?;
+        let len = {
+            let mut planes = out.write().ok_or(Failure::Encode)?;
+            let dst = planes.plane(0).ok_or(Failure::Encode)?;
+            passthrough_mjpeg(frame, dst.data)?.1
+        };
+        out.set_entry(jpeg(len)?).map_err(|_| Failure::Encode)?;
+        producer.publish(out).map_err(|_| Failure::Publish)?;
+        return Ok(len);
+    }
     with_input(frame, scale, |input| {
         let (w, h) = dims(input);
         let resolution = Resolution::new(w as u32, h as u32).ok_or(Failure::Refused)?;

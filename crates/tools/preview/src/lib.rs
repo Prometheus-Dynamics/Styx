@@ -172,6 +172,13 @@ impl fmt::Display for PreviewError {
 
 impl std::error::Error for PreviewError {}
 
+/// Whether `code` can be previewed (encoded to JPEG or passed through as JPEG).
+#[must_use]
+pub fn accepts(code: styx_format::FourCc) -> bool {
+    styx_jpeg::INPUTS.contains(&code)
+        || matches!(code, styx_format::FourCc::YUYV | styx_format::FourCc::MJPG)
+}
+
 /// What [`Preview::offer`] did with a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offer {
@@ -468,7 +475,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
             let format = frame.format();
             let fits = format.resolution.width.get() <= self.shared.max_width
                 && format.resolution.height.get() <= self.shared.max_height;
-            if !fits || !styx_jpeg::INPUTS.contains(&format.code) {
+            if !fits || !accepts(format.code) {
                 self.shared.refused_fast.fetch_add(1, Ordering::Relaxed);
                 return Offer::Refused;
             }
@@ -480,7 +487,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
         let format = frame.format();
         let fits = format.resolution.width.get() <= state.max_width
             && format.resolution.height.get() <= state.max_height;
-        if !fits || !styx_jpeg::INPUTS.contains(&format.code) {
+        if !fits || !accepts(format.code) {
             state.stats.refused += 1;
             return Offer::Refused;
         }

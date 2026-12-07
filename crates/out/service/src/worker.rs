@@ -747,16 +747,40 @@ fn open<R>(
         Backend::V4l2 => {
             // The node's formats and sizes for `modes`, probed before the stream opens it. A probe
             // that fails leaves the last list; the stream's own open says what is wrong.
-            if let Ok(Some(device)) = styx_v4l2::probe_node(std::path::Path::new(&selection.key)) {
-                slot.set_sizes(crate::mode::SizeLine::of(&device));
+            let probed = styx_v4l2::probe_node(std::path::Path::new(&selection.key))
+                .ok()
+                .flatten();
+            if let Some(device) = probed.as_ref() {
+                slot.set_sizes(crate::mode::SizeLine::of(device));
             }
-            let code = format_of(selection, settings)?;
-            let (width, height) = size_of(selection, settings)?;
+            let explicit_size =
+                settings.width.is_some_and(|w| w > 0) && settings.height.is_some_and(|h| h > 0);
+            let (code, width, height, chosen_interval) =
+                if settings.format.is_some() && explicit_size {
+                    let code = format_of(selection, settings)?;
+                    let (width, height) = size_of(selection, settings)?;
+                    (code, width, height, None)
+                } else if let Some(device) = probed.as_ref()
+                    && let Some(chosen) = choose_v4l2_mode(device, settings, &selection.id)?
+                {
+                    eprintln!(
+                        "styx-service: camera {}: v4l2 auto mode {} {}x{}",
+                        slot.id, chosen.code, chosen.width, chosen.height
+                    );
+                    (chosen.code, chosen.width, chosen.height, chosen.interval)
+                } else {
+                    let code = format_of(selection, settings)?;
+                    let (width, height) = size_of(selection, settings)?;
+                    (code, width, height, None)
+                };
             let mut config = StreamConfig::new(code, width, height);
             if let Some(buffers) = settings.buffers {
                 config.buffers = buffers;
             }
-            config.interval = settings.fps_milli.and_then(|fps| Interval::new(1_000, fps));
+            config.interval = settings
+                .fps_milli
+                .and_then(|fps| Interval::new(1_000, fps))
+                .or(chosen_interval);
             let mut capture =
                 V4l2Capture::start(&selection.key, config).map_err(|e| e.to_string())?;
             Ok(run(&mut capture, None))
@@ -886,6 +910,200 @@ fn size_of(selection: &Selected, settings: &CameraConfig) -> Result<(u32, u32), 
             selection.id, selection.owner
         )),
     }
+}
+
+/// Format preference for automatic V4L2 mode choice (lower is preferred). Uncompressed YUV/grey
+/// formats come first, followed by RGB, then decodable MJPG, then anything else.
+fn v4l2_format_rank(code: FourCc) -> u8 {
+    match code {
+        FourCc::YUYV => 0,
+        FourCc::NV12 | FourCc::I420 | FourCc::YU12 => 1,
+        FourCc::GREY | FourCc::R8 => 2,
+        FourCc::RG24 | FourCc::BGR3 => 3,
+        FourCc::MJPG => 4,
+        _ => 5,
+    }
+}
+
+/// Fastest frame rate (milli-fps) and corresponding shortest interval offered by `intervals`.
+fn fastest_interval(intervals: &styx_v4l2::Intervals) -> (Option<u32>, Option<Interval>) {
+    let to_fps = |i: Interval| {
+        u32::try_from(u64::from(i.denominator.get()) * 1_000 / u64::from(i.numerator.get())).ok()
+    };
+    match intervals {
+        styx_v4l2::Intervals::Discrete(list) => list
+            .iter()
+            .copied()
+            .filter_map(|i| to_fps(i).map(|fps| (fps, i)))
+            .max_by_key(|&(fps, _)| fps)
+            .map_or((None, None), |(fps, i)| (Some(fps), Some(i))),
+        styx_v4l2::Intervals::Stepwise { min, .. }
+        | styx_v4l2::Intervals::Continuous { min, .. } => (to_fps(*min), Some(*min)),
+        styx_v4l2::Intervals::Unknown => (None, None),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct V4l2Mode {
+    code: FourCc,
+    width: u32,
+    height: u32,
+    interval: Option<Interval>,
+}
+
+/// Picks a V4L2 mode from a probed device when the config omits `format`, `width`, or `height`
+/// (for example a hot-plugged USB camera with no `[camera.<id>]` block).
+///
+/// Prefers uncompressed `YUYV` (then NV12/I420/GREY/RGB) over `MJPG`, unless no uncompressed
+/// format offers a usable wide side-by-side stereo mode (`width >= 2 * height` at `>= 15 fps`)
+/// while `MJPG` does. Within the chosen format, prefers usable frame rates (`>= 25 fps`, then
+/// `>= 15 fps`), wide modes when offered, and the largest resolution up to `2560x960`.
+fn choose_v4l2_mode(
+    device: &styx_v4l2::Device,
+    settings: &CameraConfig,
+    camera_id: &str,
+) -> Result<Option<V4l2Mode>, String> {
+    const MAX_AUTO_PIXELS: u64 = 2560 * 960;
+    const USABLE_FPS_MILLI: u32 = 15_000;
+    const SMOOTH_FPS_MILLI: u32 = 25_000;
+
+    let want_code = settings
+        .format
+        .as_deref()
+        .map(|text| {
+            text.parse::<FourCc>().map_err(|_| {
+                format!("camera {camera_id}: format {text:?} is not a four-character code")
+            })
+        })
+        .transpose()?;
+    let want_w = settings.width.filter(|&w| w > 0);
+    let want_h = settings.height.filter(|&h| h > 0);
+
+    #[derive(Clone, Copy)]
+    struct Candidate {
+        code: FourCc,
+        rank: u8,
+        width: u32,
+        height: u32,
+        fps_milli: Option<u32>,
+        interval: Option<Interval>,
+    }
+
+    let snap = |val: u32, lo: u32, hi: u32, step: u32| -> u32 {
+        let clamped = val.clamp(lo, hi);
+        let step = step.max(1);
+        lo + ((clamped - lo) / step) * step
+    };
+
+    let mut candidates = Vec::new();
+    for fmt in &device.formats {
+        if want_code.is_some_and(|c| c != fmt.code) {
+            continue;
+        }
+        let rank = v4l2_format_rank(fmt.code);
+        match &fmt.sizes {
+            styx_v4l2::Sizes::Discrete(sizes) => {
+                for s in sizes {
+                    if s.width == 0 || s.height == 0 {
+                        continue;
+                    }
+                    if want_w.is_some_and(|w| w != s.width) || want_h.is_some_and(|h| h != s.height)
+                    {
+                        continue;
+                    }
+                    let (fps_milli, interval) = fastest_interval(&s.intervals);
+                    candidates.push(Candidate {
+                        code: fmt.code,
+                        rank,
+                        width: s.width,
+                        height: s.height,
+                        fps_milli,
+                        interval,
+                    });
+                }
+            }
+            styx_v4l2::Sizes::Stepwise(r) | styx_v4l2::Sizes::Continuous(r) => {
+                let w = snap(want_w.unwrap_or(640), r.min.0, r.max.0, r.step.0);
+                let h = snap(want_h.unwrap_or(480), r.min.1, r.max.1, r.step.1);
+                if w > 0 && h > 0 {
+                    let (fps_milli, interval) = fastest_interval(&r.intervals_at_min);
+                    candidates.push(Candidate {
+                        code: fmt.code,
+                        rank,
+                        width: w,
+                        height: h,
+                        fps_milli,
+                        interval,
+                    });
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let is_wide = |c: &Candidate| c.width >= c.height.saturating_mul(2);
+    let is_usable = |c: &Candidate| c.fps_milli.is_none_or(|fps| fps >= USABLE_FPS_MILLI);
+
+    // If the camera exposes a wide stereo mode (`width >= 2 * height`) at usable FPS only in MJPG
+    // (not in any uncompressed format), select MJPG rather than falling back to a single-eye mode.
+    let force_mjpg_wide = want_code.is_none()
+        && want_w.is_none()
+        && want_h.is_none()
+        && !candidates
+            .iter()
+            .any(|c| c.rank <= 3 && is_wide(c) && is_usable(c))
+        && candidates
+            .iter()
+            .any(|c| c.code == FourCc::MJPG && is_wide(c) && is_usable(c));
+
+    let chosen_code = if force_mjpg_wide {
+        FourCc::MJPG
+    } else {
+        // Prefer the highest-ranked format that offers at least one usable-FPS mode; if none do,
+        // take the highest-ranked format overall.
+        candidates
+            .iter()
+            .filter(|c| is_usable(c))
+            .min_by_key(|c| c.rank)
+            .or_else(|| candidates.iter().min_by_key(|c| c.rank))
+            .map(|c| c.code)
+            .expect("candidates non-empty")
+    };
+
+    let best = candidates
+        .into_iter()
+        .filter(|c| c.code == chosen_code)
+        .max_by_key(|c| {
+            let rate_tier: u8 = match c.fps_milli {
+                Some(fps) if fps >= SMOOTH_FPS_MILLI => 2,
+                Some(fps) if fps >= USABLE_FPS_MILLI => 1,
+                None => 1,
+                Some(_) => 0,
+            };
+            let pixels = u64::from(c.width) * u64::from(c.height);
+            let within_cap = pixels <= MAX_AUTO_PIXELS;
+            let pixel_score = if within_cap {
+                pixels
+            } else {
+                u64::MAX - pixels
+            };
+            (
+                rate_tier,
+                is_wide(c),
+                within_cap,
+                pixel_score,
+                c.fps_milli.unwrap_or(0),
+            )
+        });
+
+    Ok(best.map(|c| V4l2Mode {
+        code: c.code,
+        width: c.width,
+        height: c.height,
+        interval: c.interval,
+    }))
 }
 
 /// What a native session reports while it runs: the mode each start chose, and the exposure
@@ -1155,6 +1373,11 @@ fn pump_frames(
                 outlet.frame(&slot.id, &lease);
                 if let Some(isp) = isp {
                     isp.offer(&lease, slot);
+                } else {
+                    #[cfg(feature = "preview")]
+                    if let Some(preview) = &slot.preview {
+                        preview.offer_raw(&lease);
+                    }
                 }
                 let mut published_update = None;
                 let mut keep_update = None;
@@ -1558,5 +1781,145 @@ mod keep_tests {
         assert_eq!(keep_for(16, 4), 8);
         // The camera needs all of them: one frame is still kept.
         assert_eq!(keep_for(4, 4), 1);
+    }
+
+    fn make_device(formats: Vec<styx_v4l2::Format>) -> styx_v4l2::Device {
+        styx_v4l2::Device {
+            path: std::path::PathBuf::from("/dev/video0"),
+            card: "USB Camera".into(),
+            driver: "uvcvideo".into(),
+            bus_info: "usb-0000:00:14.0-1".into(),
+            queue: styx_v4l2::Queue::Single,
+            input: None,
+            formats,
+            controls: Vec::new(),
+            raw_controls: Vec::new(),
+            virtual_node: false,
+            errors: Vec::new(),
+        }
+    }
+
+    fn discrete_size(width: u32, height: u32, fps: &[u32]) -> styx_v4l2::Size {
+        styx_v4l2::Size {
+            width,
+            height,
+            intervals: styx_v4l2::Intervals::Discrete(
+                fps.iter()
+                    .map(|&f| Interval::new(1, f).expect("fps"))
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn v4l2_auto_mode_prefers_uncompressed_yuyv_at_smooth_fps() {
+        let dev = make_device(vec![
+            styx_v4l2::Format {
+                code: FourCc::YUYV,
+                description: "YUYV".into(),
+                sizes: styx_v4l2::Sizes::Discrete(vec![
+                    discrete_size(1920, 1080, &[5]),
+                    discrete_size(640, 480, &[30]),
+                ]),
+            },
+            styx_v4l2::Format {
+                code: FourCc::MJPG,
+                description: "MJPG".into(),
+                sizes: styx_v4l2::Sizes::Discrete(vec![discrete_size(1920, 1080, &[30])]),
+            },
+        ]);
+        let chosen = choose_v4l2_mode(&dev, &CameraConfig::default(), "usb:1")
+            .expect("ok")
+            .expect("mode");
+        assert_eq!(
+            (chosen.code, chosen.width, chosen.height),
+            (FourCc::YUYV, 640, 480)
+        );
+        assert_eq!(chosen.interval, Interval::new(1, 30));
+    }
+
+    #[test]
+    fn v4l2_auto_mode_prefers_wide_yuyv_stereo_when_usable_else_wide_mjpg() {
+        // Case A: YUYV has a usable wide stereo mode -> prefers uncompressed YUYV wide mode.
+        let dev_yuyv_wide = make_device(vec![
+            styx_v4l2::Format {
+                code: FourCc::YUYV,
+                description: "YUYV".into(),
+                sizes: styx_v4l2::Sizes::Discrete(vec![
+                    discrete_size(640, 480, &[30]),
+                    discrete_size(1280, 480, &[30]),
+                ]),
+            },
+            styx_v4l2::Format {
+                code: FourCc::MJPG,
+                description: "MJPG".into(),
+                sizes: styx_v4l2::Sizes::Discrete(vec![
+                    discrete_size(2560, 720, &[60]),
+                    discrete_size(1280, 480, &[60]),
+                ]),
+            },
+        ]);
+        let chosen = choose_v4l2_mode(&dev_yuyv_wide, &CameraConfig::default(), "usb:1")
+            .expect("ok")
+            .expect("mode");
+        assert_eq!(
+            (chosen.code, chosen.width, chosen.height),
+            (FourCc::YUYV, 1280, 480)
+        );
+
+        // Case B: YUYV only has narrow 640x480 or 5fps wide; MJPG has 2560x720@60 -> picks MJPG.
+        let dev_mjpg_wide = make_device(vec![
+            styx_v4l2::Format {
+                code: FourCc::YUYV,
+                description: "YUYV".into(),
+                sizes: styx_v4l2::Sizes::Discrete(vec![
+                    discrete_size(640, 480, &[30]),
+                    discrete_size(2560, 720, &[5]),
+                ]),
+            },
+            styx_v4l2::Format {
+                code: FourCc::MJPG,
+                description: "MJPG".into(),
+                sizes: styx_v4l2::Sizes::Discrete(vec![
+                    discrete_size(1280, 480, &[60]),
+                    discrete_size(2560, 720, &[60]),
+                ]),
+            },
+        ]);
+        let chosen = choose_v4l2_mode(&dev_mjpg_wide, &CameraConfig::default(), "usb:1")
+            .expect("ok")
+            .expect("mode");
+        assert_eq!(
+            (chosen.code, chosen.width, chosen.height),
+            (FourCc::MJPG, 2560, 720)
+        );
+        assert_eq!(chosen.interval, Interval::new(1, 60));
+    }
+
+    #[test]
+    fn v4l2_auto_mode_honors_partial_config_overrides() {
+        let dev = make_device(vec![
+            styx_v4l2::Format {
+                code: FourCc::YUYV,
+                description: "YUYV".into(),
+                sizes: styx_v4l2::Sizes::Discrete(vec![discrete_size(1280, 480, &[30])]),
+            },
+            styx_v4l2::Format {
+                code: FourCc::MJPG,
+                description: "MJPG".into(),
+                sizes: styx_v4l2::Sizes::Discrete(vec![discrete_size(2560, 720, &[60])]),
+            },
+        ]);
+        let cfg = CameraConfig {
+            format: Some("MJPG".into()),
+            ..CameraConfig::default()
+        };
+        let chosen = choose_v4l2_mode(&dev, &cfg, "usb:1")
+            .expect("ok")
+            .expect("mode");
+        assert_eq!(
+            (chosen.code, chosen.width, chosen.height),
+            (FourCc::MJPG, 2560, 720)
+        );
     }
 }

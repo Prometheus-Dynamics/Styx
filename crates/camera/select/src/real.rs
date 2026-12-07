@@ -67,8 +67,36 @@ impl LibcameraLister for Libcamera {
     }
 }
 
-/// The V4L2 capture nodes. Virtual nodes are listed from sysfs and never opened. Each other
-/// `videoN` node is fully probed once, to learn whether it is a capture node (sysfs does not say).
+/// Drivers of SoC CSI receivers, ISPs and hardware codecs that expose V4L2 nodes for a
+/// media-controller pipeline or Lemnos rather than standalone V4L2 cameras. Skipped from sysfs
+/// before opening the node so enabling `v4l2` alongside `native` never touches them.
+#[must_use]
+pub fn is_pipeline_driver(driver: &str) -> bool {
+    matches!(
+        driver,
+        "rp1-cfe"
+            | "pispbe"
+            | "rpi-hevc-dec"
+            | "bcm2835-isp"
+            | "bcm2835-codec"
+            | "unicam"
+            | "bcm2835-unicam"
+            | "rkisp"
+            | "rkisp1"
+            | "rkcif"
+            | "rkvdec"
+            | "rkvenc"
+            | "hantro-vpu"
+            | "rockchip-vpu"
+            | "cedrus"
+            | "v4l2-mem2mem"
+            | "vicodec"
+    )
+}
+
+/// The V4L2 capture nodes. Virtual nodes are listed from sysfs and never opened. Known SoC
+/// CSI/ISP/codec pipeline nodes are skipped from sysfs without opening. Each other `videoN` node
+/// is fully probed once, to learn whether it is a capture node (sysfs does not say).
 #[derive(Debug)]
 pub struct Probe;
 
@@ -82,6 +110,9 @@ impl V4l2Lister for Probe {
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("video"));
             if !is_video {
+                continue;
+            }
+            if node.driver.as_deref().is_some_and(is_pipeline_driver) {
                 continue;
             }
             if node.virtual_node {
@@ -99,6 +130,9 @@ impl V4l2Lister for Probe {
             let Ok(Some(device)) = styx_v4l2::probe_node(&node.path) else {
                 continue;
             };
+            if is_pipeline_driver(&device.driver) {
+                continue;
+            }
             let mut anchors = vec![Anchor::VideoNode(device.path.clone())];
             if let Some(sysfs) = node.device_path.clone() {
                 anchors.push(Anchor::Sysfs(sysfs));
@@ -116,5 +150,26 @@ impl V4l2Lister for Probe {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pipeline_driver;
+
+    #[test]
+    fn pipeline_driver_filter_skips_soc_csi_isp_and_codecs_but_keeps_uvc() {
+        for driver in [
+            "rp1-cfe",
+            "pispbe",
+            "rpi-hevc-dec",
+            "rkisp1",
+            "v4l2-mem2mem",
+        ] {
+            assert!(is_pipeline_driver(driver), "should skip {driver}");
+        }
+        for driver in ["uvcvideo", "gspca_main", "vivid", "v4l2loopback"] {
+            assert!(!is_pipeline_driver(driver), "should keep {driver}");
+        }
     }
 }
