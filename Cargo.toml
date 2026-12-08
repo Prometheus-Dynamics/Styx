@@ -16,60 +16,60 @@ repository = "https://github.com/Prometheus-Dynamics/Styx"
 [workspace.dependencies]
 # Locked by commit. Moving a lock is its own PR. Every git dependency is named here and nowhere
 # else: crates use `workspace = true` (the gate checks).
-lemnos-client = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-linux-sys = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-camera-sensor = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-camera-receiver = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-camera-isp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-camera-frames = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-isp-pisp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-codec-block = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-image-scaler = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-lens = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-isp-isp600 = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-core = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-driver-isp600 = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e", default-features = false }
-lemnos-driver-k230isp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e", default-features = false }
-lemnos-driver-pisp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e", default-features = false }
-lemnos-driver-rkisp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e", default-features = false }
-lemnos-driver-rkvenc = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-driver-rk-mpp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e", default-features = false }
-lemnos-driver-codec-jobs = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-hal = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-host = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-linux-stream = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-sim = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-camera-sim = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-contract-sim-camera = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-v4l2 = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnos-wire = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-lemnosd = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e", default-features = false }
+lemnos-client = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-linux-sys = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-camera-sensor = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-camera-receiver = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-camera-isp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-camera-frames = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-isp-pisp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-codec-block = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-image-scaler = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-lens = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-isp-isp600 = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-core = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-driver-isp600 = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479", default-features = false }
+lemnos-driver-k230isp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479", default-features = false }
+lemnos-driver-pisp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479", default-features = false }
+lemnos-driver-rkisp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479", default-features = false }
+lemnos-driver-rkvenc = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-driver-rk-mpp = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479", default-features = false }
+lemnos-driver-codec-jobs = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-hal = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-host = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-linux-stream = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-sim = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-camera-sim = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-contract-sim-camera = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-v4l2 = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnos-wire = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+lemnosd = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479", default-features = false }
 # The shared ring: a standalone family hosted in the Lemnos repository (X5).
-shm-sample-time = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-shm-ring = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-shm-ring-doorbell = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-shm-ring-buffers = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-shm-ring-holds = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-shm-fdpass = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "1a2d0373bb64b4e3acdcb91f28f89a82308d043e" }
-daedalus = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-dmabuf = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-abi = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-cpu-plugin = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-registry = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-runner = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-wgpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-daedalus-wgpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "0bca3c8225b6a7ed02c21ce79a81bc3baf9b27d6" }
-orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd", default-features = false }
-orion-broker = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd" }
-orion-broker-buffers = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd" }
-orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd" }
-orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd" }
-orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd" }
+shm-sample-time = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+shm-ring = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+shm-ring-doorbell = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+shm-ring-buffers = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+shm-ring-holds = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+shm-fdpass = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
+daedalus = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-dmabuf = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-abi = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-cpu-plugin = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-registry = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-runner = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-wgpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+daedalus-wgpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "7d1cf8abe8a5c464e95123cdb47f5b175a02d93a" }
+orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805", default-features = false }
+orion-broker = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
+orion-broker-buffers = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
+orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
+orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
+orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
 # Tests only: a test's own scratch folder, removed when the test ends (passed or panicked). Never
 # a normal dependency: no product code writes temporary files.
 tempfile = "3"
