@@ -649,10 +649,57 @@ impl Reader {
     ///
     /// As [`Reader::next_frame`].
     pub fn latest(&mut self) -> Result<Option<Frame>, ReadError> {
-        let mut newest: Option<Frame> = None;
+        let mut newest: Option<Frame> = self.held_back.take();
         let mut budget = self.buffers.pending().saturating_add(1);
         while budget > 0 {
             budget -= 1;
+            // Fast path: when more than one unread entry sits in the ring, advance directly over
+            // older valid entries without decoding metadata, zeroing UserBytes, acquiring a
+            // FrameLease, or reading CLOCK_MONOTONIC.
+            if self.buffers.pending() > 1 {
+                match self.buffers.next() {
+                    NextBatch::Frame(batch) => {
+                        if batch.held.len() == 1 {
+                            drop(batch);
+                            if let Some(older) = newest.take() {
+                                drop(older);
+                                self.counters.superseded += 1;
+                            }
+                            self.counters.superseded += 1;
+                            continue;
+                        }
+                        if let Some(frame) = admit(&self.frames, &mut self.counters, batch)
+                            && let Some(older) = newest.replace(frame)
+                        {
+                            drop(older);
+                            self.counters.superseded += 1;
+                        }
+                        continue;
+                    }
+                    NextBatch::NoBuffers(_) => {
+                        self.counters.no_buffers += 1;
+                        continue;
+                    }
+                    NextBatch::Skipped(_) => continue,
+                    NextBatch::Empty => break,
+                    NextBatch::Limited => {
+                        self.counters.limited += 1;
+                        break;
+                    }
+                    NextBatch::CutOff => {
+                        if newest.is_some() {
+                            break;
+                        }
+                        return Err(ReadError::Ended(StreamEnd::ConsumerFault));
+                    }
+                    NextBatch::PoolChanged { generation } => {
+                        if newest.is_some() {
+                            break;
+                        }
+                        return Err(ReadError::PoolChanged { generation });
+                    }
+                }
+            }
             let frame = match self.next_frame() {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,

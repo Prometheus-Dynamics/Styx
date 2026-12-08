@@ -1373,12 +1373,20 @@ fn pump_frames(
                 outlet.frame(&slot.id, &lease);
                 if let Some(isp) = isp {
                     isp.offer(&lease, slot);
-                } else {
-                    #[cfg(feature = "preview")]
-                    if let Some(preview) = &slot.preview {
-                        preview.offer_raw(&lease);
-                    }
                 }
+                #[cfg(feature = "preview")]
+                let raw_preview_share = if isp.is_none() {
+                    match &slot.preview {
+                        Some(preview) if preview.wants_raw() => Some(lease.share()),
+                        Some(preview) => {
+                            preview.offer_raw(&lease);
+                            None
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let mut published_update = None;
                 let mut keep_update = None;
                 if let Some(held) = publisher.as_mut() {
@@ -1388,19 +1396,27 @@ fn pump_frames(
                     Hop::Queued.stamp(&mut blob[..len], styx_socket::clock_ns());
                     let dropped = producer.publish_with(lease, &blob[..len]).is_err();
                     producer.reclaim();
-                    let stats = producer.stats();
-                    published_update = Some((dropped, stats.readers));
-                    if window.reclaimed != stats.reclaimed
-                        || window.reserve_cuts != stats.cut_off_for_reserve
-                        || window.kept != stats.kept
-                        || window.bound_unmet != stats.bound_unmet
+                    let readers = producer.reader_count();
+                    let reclaimed = producer.reclaimed_count();
+                    let reserve_cuts = producer.cut_off_for_reserve_count();
+                    let kept = producer.kept_now();
+                    let bound_unmet = producer.bound_unmet_count();
+                    published_update = Some((dropped, readers));
+                    if window.reclaimed != reclaimed
+                        || window.reserve_cuts != reserve_cuts
+                        || window.kept != kept
+                        || window.bound_unmet != bound_unmet
                     {
-                        window.reclaimed = stats.reclaimed;
-                        window.reserve_cuts = stats.cut_off_for_reserve;
-                        window.kept = stats.kept;
-                        window.bound_unmet = stats.bound_unmet;
+                        window.reclaimed = reclaimed;
+                        window.reserve_cuts = reserve_cuts;
+                        window.kept = kept;
+                        window.bound_unmet = bound_unmet;
                         keep_update = Some(window);
                     }
+                }
+                #[cfg(feature = "preview")]
+                if let (Some(preview), Some(share)) = (&slot.preview, raw_preview_share) {
+                    preview.offer_raw(&share);
                 }
                 slot.record_frame(
                     summary,

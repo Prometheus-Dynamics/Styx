@@ -155,6 +155,17 @@ impl CameraPreview {
         })
     }
 
+    /// Whether the preview wants frames from ISP output `k` (lock-free check).
+    pub(crate) fn wants_isp(&self, k: usize) -> bool {
+        k == self.output
+            && matches!(&self.source, PreviewSource::Isp(preview) if preview.is_wanted())
+    }
+
+    /// Whether the preview wants raw capture frames (lock-free check).
+    pub(crate) fn wants_raw(&self) -> bool {
+        matches!(&self.source, PreviewSource::Raw(preview) if preview.is_wanted())
+    }
+
     /// Offers the frame just published on ISP output `k`, when it is the one shown.
     pub(crate) fn offer(&self, k: usize, lease: &FrameLease<()>, meta: &FrameMetadata) {
         if k != self.output {

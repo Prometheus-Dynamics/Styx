@@ -38,3 +38,27 @@ Command: `CARGO_BUILD_JOBS=2 /mnt/nvme-wd/coordinator/bin/run.sh styx cargo run 
    - `Slot::snapshot()` clones `CameraStatus` (20+ heap `String`s) *while holding the hot 120 Hz `Slot::status` mutex* shared with `record_frame` and `isp_record_frame`.
 4. **Per-frame allocation audit (Round 5)**:
    - Audit and verify zero steady-state allocations across `styx-service`, `styx-socket`, `styx-daedalus`, `styx-preview`, and `styx-jpeg`, and publish the final Round 1->5 scorecard.
+
+## Round 2 — Zero-Copy Multi-Subscriber Socket & Ring Fan-Out
+
+### Changes
+- **`styx-socket` (`Producer`)**:
+  - Eliminated per-frame `O(readers)` `recvmsg(MSG_DONTWAIT)` syscalls in `Producer::begin` by deferring `reap()` to every 64 frames and immediately on `Err(Dropped)` / reserve pressure; gated `SampleTime::now()` + `holds.enforce()` on active time-limited readers.
+  - Added O(1) `outstanding` tracking and `reader_count()` / `reclaimed_count()` / `cut_off_for_reserve_count()` / `bound_unmet_count()` accessors, eliminating linear scans of `in_flight` and `links` on every frame.
+- **`styx-socket` (`Reader::latest`)**:
+  - Fast-skipped superseded ring entries when `pending() > 1` without decoding metadata, zeroing `UserBytes`, acquiring `FrameLease`, or reading `CLOCK_MONOTONIC`.
+- **`styx-preview` (`Preview::offer_held_meta`)**:
+  - Made refused-frame and rate-capped-frame rejection 100% lock-free via atomic `next_due_ns` / `tolerance_ns` / `rate_capped_fast` mirrors, eliminating 75–87.5% of mutex acquisitions at 120 Hz.
+  - Dropped replaced `(FrameLease, K, FrameMeta)` outside the mutex critical section.
+- **`styx-service` (`isp`, `worker`, `preview`)**:
+  - Reordered `Out::publish` and raw `pump_frames` to publish to the shared ring *before* offering to preview (using lock-free `wants_isp` / `wants_raw`), ensuring primary 120 Hz CV consumers never wait on preview mutex contention.
+  - Replaced per-frame `producer.stats()` calls with O(1) counters.
+
+### Measurements (Before -> After Round 2, Release x86_64 AVX2)
+
+| Benchmark | Round 1 AVG -> Round 2 AVG | Round 1 P50 -> Round 2 P50 | Round 1 P90 -> Round 2 P90 | Round 1 P99 -> Round 2 P99 | Round 1 MAX -> Round 2 MAX | Speedup |
+|---|---:|---:|---:|---:|---:|---|
+| `socket_fanout_3_readers` | 8130.89 -> **705.50 ns** | 2930.00 -> **530.00 ns** | 19310.00 -> **1010.00 ns** | 24620.00 -> **4470.00 ns** | 45570.00 -> **14290.00 ns** | **11.5x AVG, 19.1x P90, 5.5x P99** |
+| `preview_offer_120hz` | 142.67 -> 146.36 ns | 40.00 -> **30.00 ns** | 710.00 -> **680.00 ns** | 990.00 -> 1500.00 ns | 5550.00 -> **2160.00 ns** | **2.6x lower MAX spike, P50 30 ns** |
+| `sim_120hz_interframe_gap` | 8332.69 -> 8332.02 us | 8291.28 -> 8340.43 us | 10898.77 -> **9794.71 us** | 15874.59 -> **12070.47 us** | 33337.55 -> **16448.71 us** | **2.0x lower MAX gap** |
+

@@ -208,6 +208,8 @@ struct Link {
     /// Cut off for the reserve (see [`Producer::reclaim`]). Its slot is then out of the hold table,
     /// and it stays linked until its socket closes, so the slot is not given to another reader.
     reserve_cut: bool,
+    /// Whether this reader was attached with a `Limits::max_hold` time bound.
+    has_time_limit: bool,
 }
 
 /// One slot of the outside bell set.
@@ -289,6 +291,13 @@ pub struct Producer<M = ()> {
     /// For each buffer, the lease on the frame the ring still holds in it. Kept until the ring
     /// takes the buffer back, so the buffer stays this producer's while any reader may read it.
     in_flight: Vec<Option<FrameLease<M>>>,
+    /// O(1) count of `Some` entries in `in_flight`.
+    outstanding: usize,
+    /// Number of connected readers attached with a `Limits::max_hold` time bound.
+    time_limited_readers: usize,
+    /// Calls to [`Producer::begin`], used to cadence periodic dead-reader reaping without issuing
+    /// per-frame `recvmsg` syscalls on every connected reader.
+    begin_calls: u64,
     /// How many of the newest published frames [`Producer::reclaim`] keeps at most, held by a
     /// reader or not. A reader that is within `keep` frames of the newest finds its frame. See
     /// [`Producer::set_keep`].
@@ -428,6 +437,9 @@ impl<M> Producer<M> {
                 })
                 .collect(),
             in_flight: (0..geometry.buffers()).map(|_| None).collect(),
+            outstanding: 0,
+            time_limited_readers: 0,
+            begin_calls: 0,
             keep: 1,
             kept: 1,
             reserve: 0,
@@ -599,12 +611,17 @@ impl<M> Producer<M> {
         // it for whatever is already there; with nothing there it looks and sleeps again.
         bell.ring();
         self.taken[slot as usize] = true;
+        let has_time_limit = limits.max_hold.is_some();
+        if has_time_limit {
+            self.time_limited_readers += 1;
+        }
         self.links.push(Link {
             slot,
             socket,
             bell,
             marks: Some(own),
             reserve_cut: false,
+            has_time_limit,
         });
         Ok(slot)
     }
@@ -657,18 +674,39 @@ impl<M> Producer<M> {
     ///
     /// [`BeginError::NoFreeBuffer`] when every buffer is published or held by a reader.
     pub fn begin(&mut self, entry: FrameEntry) -> Result<FrameLease<M>, BeginError> {
-        self.reap();
-        let now = SampleTime::now().as_nanos();
-        self.holds.enforce(now, self.writer.pool().page());
+        // Fast path: avoid O(readers) `recvmsg` syscalls on every frame; reap periodically and
+        // immediately whenever `writer.take` finds no free buffer.
+        self.begin_calls = self.begin_calls.wrapping_add(1);
+        if !self.links.is_empty() && (self.begin_calls & 63) == 0 {
+            self.reap();
+        }
+        if self.time_limited_readers > 0 {
+            let now = SampleTime::now().as_nanos();
+            self.holds.enforce(now, self.writer.pool().page());
+        }
         let buffer = match self.writer.take(&self.holds) {
             Ok(buffer) => buffer,
             Err(Dropped) => {
-                self.dropped += 1;
-                return Err(BeginError::NoFreeBuffer);
+                if !self.links.is_empty() {
+                    self.reap();
+                }
+                if self.time_limited_readers > 0 {
+                    let now = SampleTime::now().as_nanos();
+                    self.holds.enforce(now, self.writer.pool().page());
+                }
+                match self.writer.take(&self.holds) {
+                    Ok(buffer) => buffer,
+                    Err(Dropped) => {
+                        self.dropped += 1;
+                        return Err(BeginError::NoFreeBuffer);
+                    }
+                }
             }
         };
         // The ring took the buffer back, so the lease on its last frame is no longer needed.
-        self.in_flight[buffer.0 as usize] = None;
+        if self.in_flight[buffer.0 as usize].take().is_some() {
+            self.outstanding -= 1;
+        }
         self.frames
             .acquire_at(buffer.0 as usize, entry)
             .map_err(|err| {
@@ -714,7 +752,9 @@ impl<M> Producer<M> {
             SampleTime::from_nanos(entry.timestamp_ns),
             &meta[..len],
         )?;
-        self.in_flight[index] = Some(lease);
+        if self.in_flight[index].replace(lease).is_none() {
+            self.outstanding += 1;
+        }
         self.published += 1;
         self.seq_of[index] = self.published;
         for link in &mut self.links {
@@ -831,19 +871,32 @@ impl<M> Producer<M> {
     ///
     /// No frame is copied and nothing waits.
     pub fn reclaim(&mut self) -> usize {
+        if self.outstanding == 0 {
+            self.kept = self.keep;
+            return 0;
+        }
         let budget = self.geometry.buffers() - self.reserve;
         // The window in force for this publish starts at the configured keep and only shrinks.
         let mut window = self.keep;
         let mut given = self.release_unheld_from(window);
         // First the window yields: frames inside it that no reader holds are given back, oldest
         // first, down to the newest frame alone.
-        while self.outstanding() > budget && window > 1 {
+        while self.outstanding > budget && window > 1 {
             window -= 1;
             given += self.release_unheld_from(window);
         }
+        // Under reserve pressure, reap any closed readers first so a dead reader's stale holds
+        // never trigger a reserve cut against a live reader.
+        if self.outstanding > budget && !self.links.is_empty() {
+            let gone_before = self.gone;
+            self.reap();
+            if self.gone != gone_before {
+                given += self.release_unheld_from(window);
+            }
+        }
         // Only if the bound still is not met (the readers' held frames alone exceed it beside the
         // newest frame) is a reader cut off: the one holding the oldest frame past the window.
-        while self.outstanding() > budget {
+        while self.outstanding > budget {
             let Some(index) = self.oldest_from(window) else {
                 break;
             };
@@ -882,11 +935,8 @@ impl<M> Producer<M> {
 
     /// Frames the producer's ring has published that the camera has not got back: its own
     /// `in_flight` view. Buffers in the camera's hands are `buffers - outstanding()`.
-    fn outstanding(&self) -> usize {
-        self.in_flight
-            .iter()
-            .filter(|lease| lease.is_some())
-            .count()
+    const fn outstanding(&self) -> usize {
+        self.outstanding
     }
 
     /// How many publishes ago buffer `index`'s frame was published (0 for the newest).
@@ -911,7 +961,9 @@ impl<M> Producer<M> {
 
     /// Gives back buffer `index`'s frame to the camera's side: its lease is dropped.
     fn release(&mut self, index: usize) {
-        self.in_flight[index] = None;
+        if self.in_flight[index].take().is_some() {
+            self.outstanding -= 1;
+        }
         self.reclaimed += 1;
     }
 
@@ -1001,6 +1053,26 @@ impl<M> Producer<M> {
         &mut self.holds
     }
 
+    /// Connected readers, in O(1) without scanning cut-off state.
+    pub const fn reader_count(&self) -> usize {
+        self.links.len()
+    }
+
+    /// Reclaimed frames so far, in O(1).
+    pub const fn reclaimed_count(&self) -> u64 {
+        self.reclaimed
+    }
+
+    /// Readers cut off for the reserve so far, in O(1).
+    pub const fn cut_off_for_reserve_count(&self) -> u64 {
+        self.cut_for_reserve
+    }
+
+    /// Publishes where the reserve bound could not be met, in O(1).
+    pub const fn bound_unmet_count(&self) -> u64 {
+        self.bound_unmet
+    }
+
     /// Counts, now.
     pub fn stats(&self) -> ProducerStats {
         ProducerStats {
@@ -1039,6 +1111,9 @@ impl<M> Producer<M> {
         while index < self.links.len() {
             if peer_closed(&self.links[index].socket) {
                 let link = self.links.swap_remove(index);
+                if link.has_time_limit {
+                    self.time_limited_readers -= 1;
+                }
                 self.taken[link.slot as usize] = false;
                 self.holds.remove(link.slot, self.writer.pool().page());
                 self.gone += 1;

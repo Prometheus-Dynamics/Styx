@@ -615,15 +615,28 @@ impl Out {
                 }
             }
         };
+        // Publish to the shared ring FIRST so primary 120 Hz CV consumers wake immediately without
+        // waiting on preview mutex/condvar contention; share for preview only when viewers exist.
+        // When idle, `preview.offer` takes only the lock-free atomic idle-counter path.
         #[cfg(feature = "preview")]
-        if let Some(preview) = &slot.preview {
-            preview.offer(self.k, &lease, meta);
-        }
+        let preview_share = match &slot.preview {
+            Some(preview) if preview.wants_isp(self.k) => Some(lease.share()),
+            Some(preview) => {
+                preview.offer(self.k, &lease, meta);
+                None
+            }
+            None => None,
+        };
         Hop::Queued.stamp(blob, styx_socket::clock_ns());
         let dropped = self.producer.publish_with(lease, blob).is_err();
         self.producer.reclaim();
         self.release();
-        (dropped, self.producer.stats().readers)
+        let readers = self.producer.reader_count();
+        #[cfg(feature = "preview")]
+        if let (Some(preview), Some(share)) = (&slot.preview, preview_share) {
+            preview.offer(self.k, &share, meta);
+        }
+        (dropped, readers)
     }
 
     /// Recomputes `keep` and `reserve` for `members` cameras sharing `self.be` back-end buffers so

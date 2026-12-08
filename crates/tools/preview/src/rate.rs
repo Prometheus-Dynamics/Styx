@@ -33,6 +33,16 @@ impl RateCap {
         self.interval_ns
     }
 
+    /// The jitter tolerance (one eighth of an interval), in nanoseconds.
+    pub const fn tolerance_ns(&self) -> u64 {
+        self.tolerance_ns
+    }
+
+    /// The next due timestamp, or `None` before the first frame.
+    pub const fn next_due_ns(&self) -> Option<u64> {
+        self.next_due_ns
+    }
+
     /// Whether the frame stamped `timestamp_ns` is encoded. Dropped frames cost nothing else.
     pub fn admit(&mut self, timestamp_ns: u64) -> bool {
         let Some(due) = self.next_due_ns else {

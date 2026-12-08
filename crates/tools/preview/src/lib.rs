@@ -325,8 +325,14 @@ struct Shared<M, K> {
     wanted: AtomicBool,
     /// Valid frames dropped lock-free while `wanted == false` (counted in `offered` and `idle`).
     idle_fast: AtomicU64,
-    /// Invalid frames refused lock-free while `wanted == false` (counted in `offered` and `refused`).
+    /// Invalid frames refused lock-free (counted in `offered` and `refused`).
     refused_fast: AtomicU64,
+    /// Valid frames dropped lock-free by the rate cap (counted in `offered` and `rate_capped`).
+    rate_capped_fast: AtomicU64,
+    /// Lock-free mirror of `state.cap.next_due_ns` (`0` = not yet initialized / first frame due).
+    next_due_ns: AtomicU64,
+    /// Lock-free mirror of `state.cap.tolerance_ns`.
+    tolerance_ns: AtomicU64,
 }
 
 #[derive(Debug)]
@@ -428,12 +434,14 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
         initially_wanted: bool,
         make: impl FnOnce() -> O + Send + 'static,
     ) -> Result<Self, PreviewError> {
+        let cap = RateCap::new(config.max_fps);
+        let tolerance_ns = cap.tolerance_ns();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 latest: None,
                 #[cfg(target_os = "linux")]
                 attach: Vec::new(),
-                cap: RateCap::new(config.max_fps),
+                cap,
                 max_width: config.max_width,
                 max_height: config.max_height,
                 pending_scale_width: None,
@@ -448,6 +456,9 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
             wanted: AtomicBool::new(initially_wanted),
             idle_fast: AtomicU64::new(0),
             refused_fast: AtomicU64::new(0),
+            rate_capped_fast: AtomicU64::new(0),
+            next_due_ns: AtomicU64::new(0),
+            tolerance_ns: AtomicU64::new(tolerance_ns),
         });
         let worker = thread::Builder::new()
             .name("styx-preview".into())
@@ -469,36 +480,55 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
         self.offer_held_meta(keep, frame, FrameMeta::default())
     }
 
+    /// Whether the preview output currently wants frames (lock-free atomic load).
+    #[must_use]
+    pub fn is_wanted(&self) -> bool {
+        self.shared.wanted.load(Ordering::Acquire)
+    }
+
     /// [`Self::offer_held`], with what the camera says about the frame for the preview's header.
     pub fn offer_held_meta(&self, keep: K, frame: &FrameLease<M>, meta: FrameMeta) -> Offer {
+        let format = frame.format();
+        let fits = format.resolution.width.get() <= self.shared.max_width
+            && format.resolution.height.get() <= self.shared.max_height;
+        if !fits || !accepts(format.code) {
+            self.shared.refused_fast.fetch_add(1, Ordering::Relaxed);
+            return Offer::Refused;
+        }
         if !self.shared.wanted.load(Ordering::Acquire) {
-            let format = frame.format();
-            let fits = format.resolution.width.get() <= self.shared.max_width
-                && format.resolution.height.get() <= self.shared.max_height;
-            if !fits || !accepts(format.code) {
-                self.shared.refused_fast.fetch_add(1, Ordering::Relaxed);
-                return Offer::Refused;
-            }
             self.shared.idle_fast.fetch_add(1, Ordering::Relaxed);
             return Offer::Queued;
         }
-        let mut state = lock(&self.shared.state);
-        state.stats.offered += 1;
-        let format = frame.format();
-        let fits = format.resolution.width.get() <= state.max_width
-            && format.resolution.height.get() <= state.max_height;
-        if !fits || !accepts(format.code) {
-            state.stats.refused += 1;
-            return Offer::Refused;
+        let ts = frame.timestamp_ns();
+        let due = self.shared.next_due_ns.load(Ordering::Acquire);
+        if due != 0 {
+            let tol = self.shared.tolerance_ns.load(Ordering::Relaxed);
+            if ts.saturating_add(tol) < due {
+                self.shared.rate_capped_fast.fetch_add(1, Ordering::Relaxed);
+                return Offer::RateCapped;
+            }
         }
-        if !state.cap.admit(frame.timestamp_ns()) {
-            state.stats.rate_capped += 1;
-            return Offer::RateCapped;
-        }
-        if state.latest.replace((frame.share(), keep, meta)).is_some() {
-            state.stats.replaced += 1;
-        }
-        drop(state);
+        let replaced = {
+            let mut state = lock(&self.shared.state);
+            state.stats.offered += 1;
+            if !state.cap.admit(ts) {
+                state.stats.rate_capped += 1;
+                return Offer::RateCapped;
+            }
+            if let Some(next_due) = state.cap.next_due_ns() {
+                self.shared
+                    .next_due_ns
+                    .store(next_due.max(1), Ordering::Release);
+            }
+            let prev = state.latest.replace((frame.share(), keep, meta));
+            if prev.is_some() {
+                state.stats.replaced += 1;
+            }
+            prev
+        };
+        // Drop any replaced FrameLease/keep outside the mutex so the worker thread is never
+        // blocked during buffer release.
+        drop(replaced);
         self.shared.wake.notify_one();
         Offer::Queued
     }
@@ -518,9 +548,13 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
         let mut stats = state.stats;
         let idle_fast = self.shared.idle_fast.load(Ordering::Relaxed);
         let refused_fast = self.shared.refused_fast.load(Ordering::Relaxed);
-        stats.offered = stats.offered.saturating_add(idle_fast + refused_fast);
+        let rate_capped_fast = self.shared.rate_capped_fast.load(Ordering::Relaxed);
+        stats.offered = stats
+            .offered
+            .saturating_add(idle_fast + refused_fast + rate_capped_fast);
         stats.idle = stats.idle.saturating_add(idle_fast);
         stats.refused = stats.refused.saturating_add(refused_fast);
+        stats.rate_capped = stats.rate_capped.saturating_add(rate_capped_fast);
         let (bytes_per_sec, avg_frame_bytes, achieved_fps_milli) = state.bw.metrics();
         stats.bytes_per_sec = bytes_per_sec;
         stats.avg_frame_bytes = avg_frame_bytes;
@@ -561,7 +595,12 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
         }
         let mut state = lock(&self.shared.state);
         if let Some(fps) = max_fps {
-            state.cap = RateCap::new(fps);
+            let cap = RateCap::new(fps);
+            self.shared
+                .tolerance_ns
+                .store(cap.tolerance_ns(), Ordering::Relaxed);
+            self.shared.next_due_ns.store(0, Ordering::Release);
+            state.cap = cap;
         }
         if let Some(w) = scale_width {
             state.pending_scale_width = Some(w);

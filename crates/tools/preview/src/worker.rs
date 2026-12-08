@@ -173,7 +173,8 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
             // Every offered frame before this one that was not published.
             let offered = state.stats.offered.saturating_add(
                 shared.idle_fast.load(Ordering::Relaxed)
-                    + shared.refused_fast.load(Ordering::Relaxed),
+                    + shared.refused_fast.load(Ordering::Relaxed)
+                    + shared.rate_capped_fast.load(Ordering::Relaxed),
             );
             let dropped = offered.saturating_sub(sequence + 1);
             let taken = state
@@ -225,7 +226,8 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
             // Every offered frame before this one that was not published.
             let offered = state.stats.offered.saturating_add(
                 shared.idle_fast.load(Ordering::Relaxed)
-                    + shared.refused_fast.load(Ordering::Relaxed),
+                    + shared.refused_fast.load(Ordering::Relaxed)
+                    + shared.rate_capped_fast.load(Ordering::Relaxed),
             );
             let dropped = offered.saturating_sub(sequence + 1);
             let taken = state
