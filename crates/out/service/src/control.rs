@@ -81,10 +81,11 @@
 //!   client sets (by either name), a range that moved, the camera opened again.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::fmt::{self, Write as _};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -185,11 +186,12 @@ impl ControlPool {
     }
 
     fn worker_loop(&self, shared: &Arc<Shared>) {
+        let mut scratch = ConnScratch::new();
         let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             while let Some(stream) = q.streams.pop_front() {
                 drop(q);
-                let _ = connection(stream, shared);
+                let _ = connection(stream, shared, &mut scratch);
                 self.open.fetch_sub(1, Ordering::AcqRel);
                 q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             }
@@ -205,6 +207,24 @@ impl ControlPool {
             q.idle -= 1;
         }
         q.workers -= 1;
+    }
+}
+
+/// Reusable per-worker I/O buffers: eliminates per-connection `BufReader`/`BufWriter` heap
+/// allocations and `UnixStream::try_clone` (`dup` + `close`) syscalls on periodic `list` polling.
+struct ConnScratch {
+    read_buf: [u8; 512],
+    line: Vec<u8>,
+    write_buf: String,
+}
+
+impl ConnScratch {
+    fn new() -> Self {
+        Self {
+            read_buf: [0u8; 512],
+            line: Vec::with_capacity(MAX_LINE + 1),
+            write_buf: String::with_capacity(4096),
+        }
     }
 }
 
@@ -227,37 +247,122 @@ pub(crate) fn serve(listener: &UnixListener, shared: &Arc<Shared>) {
     pool.wake.notify_all();
 }
 
-fn connection(stream: UnixStream, shared: &Arc<Shared>) -> io::Result<()> {
+fn connection(
+    mut stream: UnixStream,
+    shared: &Arc<Shared>,
+    scratch: &mut ConnScratch,
+) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let idle = Duration::from_millis(shared.control_idle_ms.load(Ordering::Relaxed));
     stream.set_read_timeout(Some(idle))?;
     stream.set_write_timeout(Some(idle))?;
-    let mut writer = BufWriter::with_capacity(8192, stream.try_clone()?);
-    let mut reader = BufReader::new(stream.take(0));
-    let mut line = Vec::with_capacity(MAX_LINE + 1);
+    let mut pos = 0usize;
+    let mut len = 0usize;
     loop {
-        reader.get_mut().set_limit(MAX_LINE as u64 + 1);
-        line.clear();
-        let read = reader.read_until(b'\n', &mut line)?;
-        if read == 0 {
+        scratch.line.clear();
+        let limit = MAX_LINE + 1;
+        while scratch.line.len() < limit {
+            if pos < len {
+                let avail = &scratch.read_buf[pos..len];
+                let take = (limit - scratch.line.len()).min(avail.len());
+                if let Some(nl) = avail[..take].iter().position(|&b| b == b'\n') {
+                    scratch.line.extend_from_slice(&avail[..=nl]);
+                    pos += nl + 1;
+                    break;
+                }
+                scratch.line.extend_from_slice(&avail[..take]);
+                pos += take;
+            } else {
+                pos = 0;
+                len = 0;
+                loop {
+                    match stream.read(&mut scratch.read_buf) {
+                        Ok(0) => {
+                            if scratch.line.is_empty() {
+                                return Ok(());
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            len = n;
+                            break;
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if len == 0 {
+                    break;
+                }
+            }
+        }
+        if scratch.line.last() != Some(&b'\n') {
+            // Either the line is too long or the peer stopped mid-line. Answer, signal EOF on our
+            // write half, and briefly drain any remaining bytes of the peer's in-flight write
+            // (e.g. a split `writeln!` trailing `\n`) so the peer receives our `err` reply cleanly
+            // instead of hitting `EPIPE` before reading it.
+            scratch.write_buf.clear();
+            let _ = writeln!(
+                scratch.write_buf,
+                "err request is longer than {MAX_LINE} bytes"
+            );
+            stream.write_all(scratch.write_buf.as_bytes())?;
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut drained = 0usize;
+            while drained < 4096 {
+                match stream.read(&mut scratch.read_buf) {
+                    Ok(0) => break,
+                    Ok(n) => drained += n,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
             return Ok(());
         }
-        if line.last() != Some(&b'\n') {
-            // Either the line is too long or the peer stopped mid-line. Answer and hang up.
-            writeln!(writer, "err request is longer than {MAX_LINE} bytes")?;
-            writer.flush()?;
-            return Ok(());
+        scratch.line.pop();
+        scratch.write_buf.clear();
+        match std::str::from_utf8(&scratch.line) {
+            Ok(text) if is_list_request(text) => {
+                write_list(shared, &mut scratch.write_buf);
+            }
+            Ok(text) => {
+                for answer in dispatch(text, shared) {
+                    scratch.write_buf.push_str(&answer);
+                    scratch.write_buf.push('\n');
+                }
+            }
+            Err(_) => {
+                scratch.write_buf.push_str("err request is not UTF-8\n");
+            }
         }
-        line.pop();
-        let lines = match std::str::from_utf8(&line) {
-            Ok(text) => dispatch(text, shared),
-            Err(_) => vec!["err request is not UTF-8".to_string()],
-        };
-        for answer in lines {
-            writeln!(writer, "{answer}")?;
-        }
-        writer.flush()?;
+        stream.write_all(scratch.write_buf.as_bytes())?;
     }
+}
+
+fn is_list_request(line: &str) -> bool {
+    if line.len() > MAX_LINE {
+        return false;
+    }
+    let mut words = line.split_ascii_whitespace();
+    words.next() == Some("list") && words.next().is_none()
+}
+
+fn write_list(shared: &Arc<Shared>, out: &mut String) {
+    write_control_line(out, shared);
+    out.push('\n');
+    {
+        let slots = shared
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in slots.values() {
+            write_camera_line(out, &slot.snapshot());
+            out.push('\n');
+        }
+    }
+    write_copy_lines(out);
+    out.push_str("ok\n");
 }
 
 /// Answers one request line.
@@ -265,11 +370,16 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
     if line.len() > MAX_LINE {
         return vec![format!("err request is longer than {MAX_LINE} bytes")];
     }
-    let words: Vec<&str> = line.split_ascii_whitespace().collect();
-    if words.len() > MAX_TOKENS {
-        return vec![format!("err at most {MAX_TOKENS} words")];
+    let mut words = [""; MAX_TOKENS];
+    let mut count = 0usize;
+    for word in line.split_ascii_whitespace() {
+        if count == MAX_TOKENS {
+            return vec![format!("err at most {MAX_TOKENS} words")];
+        }
+        words[count] = word;
+        count += 1;
     }
-    let Some((&verb, args)) = words.split_first() else {
+    let Some((&verb, args)) = words[..count].split_first() else {
         return vec!["err empty request".to_string()];
     };
     match (verb, args) {
@@ -1157,213 +1267,408 @@ fn frame(slot: &Slot) -> Vec<String> {
 }
 
 /// The control socket's effective mode and group. The group is its name when `/etc/group` has one.
-fn control_line(shared: &Shared) -> String {
-    format!(
+fn write_control_line(out: &mut String, shared: &Shared) {
+    let _ = write!(
+        out,
         "control socket={} mode={:04o} group={} gid={}",
-        clip(&shared.control_socket.display().to_string()),
+        ClippedDisplay(shared.control_socket.display()),
         shared.access.socket_mode,
         shared.access.group,
         shared.access.gid,
-    )
+    );
+}
+
+fn control_line(shared: &Shared) -> String {
+    let mut out = String::with_capacity(128);
+    write_control_line(&mut out, shared);
+    out
 }
 
 /// The copy counters of this process: every site where a frame's bytes are copied.
-fn copy_lines() -> Vec<String> {
-    styx_frame::copy_counters()
+fn write_copy_lines(out: &mut String) {
+    for c in styx_frame::copy_counters()
         .iter()
         .copied()
         .chain(styx_v4l2::copy_counters().iter().copied())
         .chain(std::iter::once(&crate::turn::ROTATE))
-        .map(|c| {
-            // The site is last, as free text: it may hold spaces.
-            format!(
-                "copy copies={} bytes={} site={}",
-                c.copies(),
-                c.bytes(),
-                c.site()
-            )
-        })
-        .chain(std::iter::once({
-            // The back end's input pass reads one form and writes another: both are given
-            // (`bytes` is what was written into the input buffers).
-            let input = &styx_pisp::PISP_BE_INPUT;
-            format!(
-                "copy copies={} bytes={} bytes_read={} site={}",
-                input.passes(),
-                input.bytes_written(),
-                input.bytes_read(),
-                input.site()
-            )
-        }))
-        .collect()
+    {
+        // The site is last, as free text: it may hold spaces.
+        let _ = writeln!(
+            out,
+            "copy copies={} bytes={} site={}",
+            c.copies(),
+            c.bytes(),
+            c.site()
+        );
+    }
+    // The back end's input pass reads one form and writes another: both are given
+    // (`bytes` is what was written into the input buffers).
+    let input = &styx_pisp::PISP_BE_INPUT;
+    let _ = writeln!(
+        out,
+        "copy copies={} bytes={} bytes_read={} site={}",
+        input.passes(),
+        input.bytes_written(),
+        input.bytes_read(),
+        input.site()
+    );
 }
 
-fn camera_line(status: &CameraStatus) -> String {
-    use core::fmt::NumBuffer;
+fn copy_lines() -> Vec<String> {
+    let mut out = Vec::new();
+    for c in styx_frame::copy_counters()
+        .iter()
+        .copied()
+        .chain(styx_v4l2::copy_counters().iter().copied())
+        .chain(std::iter::once(&crate::turn::ROTATE))
+    {
+        out.push(format!(
+            "copy copies={} bytes={} site={}",
+            c.copies(),
+            c.bytes(),
+            c.site()
+        ));
+    }
+    let input = &styx_pisp::PISP_BE_INPUT;
+    out.push(format!(
+        "copy copies={} bytes={} bytes_read={} site={}",
+        input.passes(),
+        input.bytes_written(),
+        input.bytes_read(),
+        input.site()
+    ));
+    out
+}
 
-    let (
-        mut b_req,
-        mut b_ach,
-        mut b_meta,
-        mut b_meas,
-        mut b_last_id,
-        mut b_delay,
-        mut b_fault,
-        mut b_exp_req,
-        mut b_exp_app,
-        mut b_gain_req,
-        mut b_gain_app,
-        mut b_mode,
-        mut b_bits,
-        mut b_ct,
-    ) = (
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-        NumBuffer::new(),
-    );
-    let owner = match status.owner {
-        _ if status.replay => "replay".to_string(),
-        Some(backend) => backend.to_string(),
-        None => "-".to_string(),
-    };
-    let requested = status
-        .requested_milli
-        .map_or("none", |v| v.format_into(&mut b_req));
-    let achieved = status
-        .achieved_milli
-        .map_or("unknown", |v| v.format_into(&mut b_ach));
-    let achieved_meta = status
-        .achieved_meta_milli
-        .map_or("none", |v| v.format_into(&mut b_meta));
-    let measured = status
-        .measured_milli
-        .map_or("none", |v| v.format_into(&mut b_meas));
-    let reason = status
-        .rate_reason()
-        .map_or_else(|| "-".to_string(), |r| r.replace(' ', "_"));
+struct Clipped<'a>(&'a str);
+
+impl fmt::Display for Clipped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const LIMIT: usize = 200;
+        if self.0.len() <= LIMIT {
+            return f.write_str(self.0);
+        }
+        let mut end = LIMIT;
+        while !self.0.is_char_boundary(end) {
+            end -= 1;
+        }
+        f.write_str(&self.0[..end])?;
+        f.write_str("...")
+    }
+}
+
+struct ClippedDisplay<T>(T);
+
+impl<T: fmt::Display> fmt::Display for ClippedDisplay<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Writer<'a, 'b> {
+            out: &'a mut fmt::Formatter<'b>,
+            written: usize,
+            clipped: bool,
+        }
+        impl fmt::Write for Writer<'_, '_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                const LIMIT: usize = 200;
+                if self.clipped {
+                    return Ok(());
+                }
+                if self.written + s.len() <= LIMIT {
+                    self.written += s.len();
+                    return self.out.write_str(s);
+                }
+                let mut end = LIMIT - self.written;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.out.write_str(&s[..end])?;
+                self.out.write_str("...")?;
+                self.clipped = true;
+                Ok(())
+            }
+        }
+        let mut w = Writer {
+            out: f,
+            written: 0,
+            clipped: false,
+        };
+        write!(w, "{}", self.0)
+    }
+}
+
+struct OneLine<'a>(&'a str);
+
+impl fmt::Display for OneLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const LIMIT: usize = 200;
+        let mut written = 0usize;
+        for c in self.0.chars() {
+            let mapped = if c.is_control() { ' ' } else { c };
+            let len = mapped.len_utf8();
+            if written + len > LIMIT {
+                return f.write_str("...");
+            }
+            f.write_char(mapped)?;
+            written += len;
+        }
+        Ok(())
+    }
+}
+
+struct OneLineWord<'a>(&'a str);
+
+impl fmt::Display for OneLineWord<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const LIMIT: usize = 200;
+        let mut written = 0usize;
+        for c in self.0.chars() {
+            let mapped = if c.is_control() || c == ' ' { '_' } else { c };
+            let len = mapped.len_utf8();
+            if written + len > LIMIT {
+                return f.write_str("...");
+            }
+            f.write_char(mapped)?;
+            written += len;
+        }
+        Ok(())
+    }
+}
+
+struct OptOneLine<'a>(Option<&'a str>);
+
+impl fmt::Display for OptOneLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(s) => OneLine(s).fmt(f),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+struct OptOneLineWord<'a>(Option<&'a str>);
+
+impl fmt::Display for OptOneLineWord<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(s) => OneLineWord(s).fmt(f),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+struct OptSpacesAsUnderscore<'a>(Option<&'a str>);
+
+impl fmt::Display for OptSpacesAsUnderscore<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(s) = self.0 else {
+            return f.write_str("-");
+        };
+        let mut first = true;
+        for part in s.split(' ') {
+            if !first {
+                f.write_char('_')?;
+            }
+            f.write_str(part)?;
+            first = false;
+        }
+        Ok(())
+    }
+}
+
+struct DisplayWord<T>(T);
+
+impl<T: fmt::Display> fmt::Display for DisplayWord<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct SpaceToUnderscore<'a, 'b>(&'a mut fmt::Formatter<'b>);
+        impl fmt::Write for SpaceToUnderscore<'_, '_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                let mut first = true;
+                for part in s.split(' ') {
+                    if !first {
+                        self.0.write_char('_')?;
+                    }
+                    self.0.write_str(part)?;
+                    first = false;
+                }
+                Ok(())
+            }
+        }
+        write!(SpaceToUnderscore(f), "{}", self.0)
+    }
+}
+
+struct OptDisplay<T>(Option<T>, &'static str);
+
+impl<T: fmt::Display> fmt::Display for OptDisplay<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(v) => v.fmt(f),
+            None => f.write_str(self.1),
+        }
+    }
+}
+
+struct OptDisplayWord<T>(Option<T>);
+
+impl<T: fmt::Display> fmt::Display for OptDisplayWord<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(v) => DisplayWord(v).fmt(f),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+struct OptPath<'a>(Option<&'a Path>);
+
+impl fmt::Display for OptPath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(p) => p.display().fmt(f),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+struct OwnerDisplay<'a>(&'a CameraStatus);
+
+impl fmt::Display for OwnerDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.replay {
+            f.write_str("replay")
+        } else if let Some(backend) = self.0.owner {
+            backend.fmt(f)
+        } else {
+            f.write_str("-")
+        }
+    }
+}
+
+struct ProducerDisplay(Option<u64>);
+
+impl fmt::Display for ProducerDisplay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(since) => write!(f, "retrying:{since}"),
+            None => f.write_str("running"),
+        }
+    }
+}
+
+/// The layout refusal as the line writes it: `ring` or `marks`, then the found and the expected
+/// values in decimal, separated by `:`.
+struct DisplayLayout(Option<LayoutRefusal>);
+
+impl fmt::Display for DisplayLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(refusal) = self.0 else {
+            return f.write_str("-");
+        };
+        let which = match refusal.which {
+            SharedLayout::Ring => "ring",
+            SharedLayout::Marks => "marks",
+        };
+        write!(f, "{which}:{}:{}", refusal.found, refusal.expected)
+    }
+}
+
+struct RateReasonWord<'a>(&'a CameraStatus);
+
+impl fmt::Display for RateReasonWord<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.0.requested_milli, self.0.achieved_milli) {
+            (Some(asked), Some(got)) if asked != got => {
+                let why = if self.0.rate_clamped {
+                    "clamped_to_the_sensor_mode's_frame_length_limit"
+                } else {
+                    "the_frame_length_is_whole_lines,_so_the_rate_rounds"
+                };
+                write!(f, "asked_{asked}_milli-fps,_runs_at_{got}:_{why}")
+            }
+            (Some(_), None) => f.write_str("the_backend_does_not_report_its_rate"),
+            _ => f.write_str("-"),
+        }
+    }
+}
+
+struct IspOut1(Option<crate::config::IspOutputs>);
+
+impl fmt::Display for IspOut1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(o) = self.0 else {
+            return f.write_str("-");
+        };
+        match o.output1 {
+            None => f.write_str("off"),
+            Some(s) => match s.size {
+                Some((w, h)) => write!(f, "{}:{w}x{h}", s.code),
+                None => write!(f, "{}:half", s.code),
+            },
+        }
+    }
+}
+
+struct OptPairSlash<T>(Option<(T, T)>);
+
+impl<T: fmt::Display> fmt::Display for OptPairSlash<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some((a, b)) => write!(f, "{a}/{b}"),
+            None => f.write_str("-"),
+        }
+    }
+}
+
+fn write_camera_line(out: &mut String, status: &CameraStatus) {
     let keep = status.keep;
-    let last_id = status
-        .last_frame
-        .map_or("-", |f| f.id.format_into(&mut b_last_id));
-    let delay = status
-        .next_delay
-        .map_or("-", |d| d.as_millis().format_into(&mut b_delay));
-    let recovery = status
-        .last_recovery
-        .as_deref()
-        .map_or_else(|| "-".to_string(), |r| r.replace(' ', "_"));
-    let error = status
-        .last_error
-        .as_deref()
-        .map_or_else(|| "-".to_string(), one_line);
-    // The producer's state: `running`, or `retrying:<since_ns>` (CLOCK_MONOTONIC nanoseconds).
-    let producer = status.producer_since_ns.map_or_else(
-        || "running".to_string(),
-        |since| format!("retrying:{since}"),
-    );
-    // The contract another build's that refuses the camera, by name (one word; `-` when none).
-    let contract_mismatch = status
-        .contract_mismatch
-        .as_ref()
-        .map_or_else(|| "-".to_string(), |c| c.replace(' ', "_"));
-    // The layout refusal as `<ring|marks>:<found>:<expected>`, and the fault code number.
-    let layout_refused = status
-        .layout_refused
-        .map_or_else(|| "-".to_string(), |r| format_layout(&r));
-    let fault = status.fault.map_or("-", |f| f.format_into(&mut b_fault));
-    let socket = status
-        .socket
-        .as_ref()
-        .map_or_else(|| "-".to_string(), |p| p.display().to_string());
-    // Free text in this line is one word (spaces become `_`), except `last_error`, which is last.
-    let publish = status.publish.to_string().replace(' ', "_");
-    let (exposure_requested, exposure_applied, exposure_clamp) = match &status.exposure {
-        Some(exposure) => (
-            exposure.requested_us.format_into(&mut b_exp_req),
-            exposure
-                .applied_us
-                .map_or("unknown", |us| us.format_into(&mut b_exp_app)),
-            exposure
-                .clamp
-                .as_ref()
-                .map_or_else(|| "-".to_string(), |c| one_line(&c.text).replace(' ', "_")),
-        ),
-        None => ("-", "-", "-".to_string()),
-    };
-    let (gain_requested, gain_applied, gain_clamp) = match &status.exposure {
-        Some(e) => (
-            e.gain_requested_milli.format_into(&mut b_gain_req),
-            e.gain_applied_milli
-                .map_or("unknown", |m| m.format_into(&mut b_gain_app)),
-            e.gain_clamp
-                .as_ref()
-                .map_or_else(|| "-".to_string(), |c| one_line(&c.text).replace(' ', "_")),
-        ),
-        None => ("-", "-", "-".to_string()),
-    };
     let aaa = &status.aaa;
     let isp = &status.isp;
-    let isp_socket = |k: usize| {
-        isp.sockets[k]
-            .as_ref()
-            .map_or_else(|| "-".to_string(), |p| p.display().to_string())
-    };
-    let word = |text: &Option<String>| {
-        text.as_deref()
-            .map_or_else(|| "-".to_string(), |r| one_line(r).replace(' ', "_"))
-    };
-    let isp_reason = word(&isp.reason);
     let preview = &status.preview;
-    let (mode, format, bits, mode_reason, mode_text) = match &status.mode {
-        Some(chosen) => (
-            chosen.mode.format_into(&mut b_mode),
-            chosen.format.to_string(),
-            chosen.bit_depth.format_into(&mut b_bits),
-            chosen.reason.name(),
-            one_line(&chosen.text).replace(' ', "_"),
-        ),
-        None => ("-", "-".to_string(), "-", "-", "-".to_string()),
-    };
-    let colour_temperature = if aaa.running {
-        aaa.colour_temperature
-            .map_or("-", |k| k.format_into(&mut b_ct))
+    let ae_state = if aaa.running && aaa.ae {
+        match aaa.ae_settled {
+            Some(true) => "settled",
+            Some(false) => "converging",
+            None => "off",
+        }
     } else {
         "-"
     };
-    format!(
-        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={} isp_short={} isp_fallback={} isp_left_out={} isp_switches={} isp_published={} isp_dropped={} isp_readers={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
-        clip(&status.id),
+    let wb_gains = if aaa.running { aaa.wb_milli } else { None };
+    let colour_temperature = if aaa.running {
+        aaa.colour_temperature
+    } else {
+        None
+    };
+    let awb_outside = if aaa.running {
+        aaa.awb_outside_milli
+    } else {
+        None
+    };
+    let aaa_stats = aaa.running.then_some((aaa.stats_every, aaa.stats_rows));
+    let flicker = aaa.running.then_some(aaa.flicker);
+    let _ = write!(
+        out,
+        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={}/{} isp_short={} isp_fallback={} isp_left_out={} isp_switches={}/{} isp_published={}/{} isp_dropped={}/{} isp_readers={}/{} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
+        Clipped(&status.id),
         status.state,
-        owner,
+        OwnerDisplay(status),
         status.starts,
         status.failures,
         status.total_failures,
         status.recoveries,
         status.frames,
         status.skipped,
-        last_id,
-        delay,
-        socket,
-        publish,
+        OptDisplay(status.last_frame.map(|f| f.id), "-"),
+        OptDisplay(status.next_delay.map(|d| d.as_millis()), "-"),
+        OptPath(status.socket.as_deref()),
+        DisplayWord(&status.publish),
         status.readers,
         status.published,
         status.publish_dropped,
-        status.health.to_string().replace(' ', "_"),
-        requested,
-        achieved,
-        achieved_meta,
-        measured,
+        DisplayWord(&status.health),
+        OptDisplay(status.requested_milli, "none"),
+        OptDisplay(status.achieved_milli, "unknown"),
+        OptDisplay(status.achieved_meta_milli, "none"),
+        OptDisplay(status.measured_milli, "none"),
         status.rate_clamped,
         keep.keep,
         keep.kept,
@@ -1371,29 +1676,35 @@ fn camera_line(status: &CameraStatus) -> String {
         keep.hardware_reserve,
         keep.reclaimed,
         keep.reserve_cuts,
-        reason,
-        mode,
-        format,
-        bits,
-        mode_reason,
-        mode_text,
-        status
-            .mode_asked
-            .map_or_else(|| "-".to_string(), |a| a.to_string().replace(' ', "_")),
+        RateReasonWord(status),
+        OptDisplay(status.mode.as_ref().map(|c| c.mode), "-"),
+        OptDisplay(status.mode.as_ref().map(|c| c.format), "-"),
+        OptDisplay(status.mode.as_ref().map(|c| c.bit_depth), "-"),
+        status.mode.as_ref().map_or("-", |c| c.reason.name()),
+        OptOneLineWord(status.mode.as_ref().map(|c| c.text.as_str())),
+        OptDisplayWord(status.mode_asked.as_ref()),
         status.switches,
-        recovery,
+        OptSpacesAsUnderscore(status.last_recovery.as_deref()),
         status.empty_frames,
-        exposure_requested,
-        exposure_applied,
-        exposure_clamp,
+        OptDisplay(status.exposure.as_ref().map(|e| e.requested_us), "-"),
+        match &status.exposure {
+            Some(e) => OptDisplay(e.applied_us, "unknown"),
+            None => OptDisplay(None, "-"),
+        },
+        OptOneLineWord(
+            status
+                .exposure
+                .as_ref()
+                .and_then(|e| e.clamp.as_ref().map(|c| c.text.as_str()))
+        ),
         status.lemnos_skipped,
         status.lemnos_at_limit,
-        producer,
-        layout_refused,
-        fault,
+        ProducerDisplay(status.producer_since_ns),
+        DisplayLayout(status.layout_refused),
+        OptDisplay(status.fault, "-"),
         keep.bound_unmet,
         status.discontinuities,
-        contract_mismatch,
+        OptSpacesAsUnderscore(status.contract_mismatch.as_deref()),
         status.controls_seq,
         isp.active.map_or("none", |a| a.name()),
         isp.asked.name(),
@@ -1401,25 +1712,23 @@ fn camera_line(status: &CameraStatus) -> String {
         isp.refused,
         isp.skipped,
         isp.start_skipped,
-        format_args!("{}/{}", isp.made, isp.made + isp.skipped),
-        word(&isp.short),
-        word(&isp.fallback),
-        word(&isp.left_out),
-        format_args!("{}/{}", isp.to_soft, isp.to_pisp),
-        format_args!("{}/{}", isp.published[0], isp.published[1]),
-        format_args!("{}/{}", isp.dropped[0], isp.dropped[1]),
-        format_args!("{}/{}", isp.readers[0], isp.readers[1]),
-        isp_socket(0),
-        isp_socket(1),
-        status
-            .isp_outputs
-            .map_or_else(|| "-".to_string(), |o| o.output0.to_string()),
-        status.isp_outputs.map_or_else(
-            || "-".to_string(),
-            |o| o
-                .output1
-                .map_or_else(|| "off".to_string(), |s| s.display_second())
-        ),
+        isp.made,
+        isp.made + isp.skipped,
+        OptOneLineWord(isp.short.as_deref()),
+        OptOneLineWord(isp.fallback.as_deref()),
+        OptOneLineWord(isp.left_out.as_deref()),
+        isp.to_soft,
+        isp.to_pisp,
+        isp.published[0],
+        isp.published[1],
+        isp.dropped[0],
+        isp.dropped[1],
+        isp.readers[0],
+        isp.readers[1],
+        OptPath(isp.sockets[0].as_deref()),
+        OptPath(isp.sockets[1].as_deref()),
+        OptDisplay(status.isp_outputs.map(|o| o.output0), "-"),
+        IspOut1(status.isp_outputs),
         if status.isp_outputs_asked {
             "yes"
         } else {
@@ -1427,33 +1736,28 @@ fn camera_line(status: &CameraStatus) -> String {
         },
         status.isp_changes,
         aaa_running(status),
-        aaa_word(aaa.running && aaa.ae, || match aaa.ae_settled {
-            Some(true) => "settled".to_string(),
-            Some(false) => "converging".to_string(),
-            None => "off".to_string(),
-        }),
-        aaa_word(aaa.running, || match aaa.wb_milli {
-            Some((r, b)) => format!("{r}/{b}"),
-            None => "-".to_string(),
-        }),
-        colour_temperature,
-        aaa_word(aaa.running, || match aaa.awb_outside_milli {
-            Some((r, b)) => format!("{r}/{b}"),
-            None => "-".to_string(),
-        }),
-        aaa_word(aaa.running, || {
-            format!("{}/{}", aaa.stats_every, aaa.stats_rows)
-        }),
-        aaa_word(aaa.running, || aaa.flicker.to_string()),
-        gain_requested,
-        gain_applied,
-        gain_clamp,
-        aaa.tuning
-            .as_deref()
-            .map_or_else(|| "-".to_string(), |t| one_line(t).replace(' ', "_")),
-        aaa.reason
-            .as_deref()
-            .map_or_else(|| "-".to_string(), |t| one_line(t).replace(' ', "_")),
+        ae_state,
+        OptPairSlash(wb_gains),
+        OptDisplay(colour_temperature, "-"),
+        OptPairSlash(awb_outside),
+        OptPairSlash(aaa_stats),
+        OptDisplay(flicker, "-"),
+        OptDisplay(
+            status.exposure.as_ref().map(|e| e.gain_requested_milli),
+            "-"
+        ),
+        match &status.exposure {
+            Some(e) => OptDisplay(e.gain_applied_milli, "unknown"),
+            None => OptDisplay(None, "-"),
+        },
+        OptOneLineWord(
+            status
+                .exposure
+                .as_ref()
+                .and_then(|e| e.gain_clamp.as_ref().map(|c| c.text.as_str()))
+        ),
+        OptOneLineWord(aaa.tuning.as_deref()),
+        OptOneLineWord(aaa.reason.as_deref()),
         preview.topic.as_deref().unwrap_or("-"),
         preview.sent,
         preview.idle,
@@ -1461,22 +1765,27 @@ fn camera_line(status: &CameraStatus) -> String {
         preview.failed,
         preview.viewers,
         // The mean per JPEG published.
-        preview
-            .encode_ns
-            .checked_div(preview.sent)
-            .map_or_else(|| "-".to_string(), |ns| (ns / 1000).to_string()),
+        OptDisplay(
+            preview
+                .encode_ns
+                .checked_div(preview.sent)
+                .map(|ns| ns / 1000),
+            "-"
+        ),
         preview.bytes_per_sec,
         preview.avg_frame_bytes,
         preview.achieved_fps_milli,
-        word(&preview.reason),
-        if isp.reason.is_some() {
-            isp.reason_at_ns.to_string()
-        } else {
-            "-".to_string()
-        },
-        isp_reason,
-        error,
-    )
+        OptOneLineWord(preview.reason.as_deref()),
+        OptDisplay(isp.reason.is_some().then_some(isp.reason_at_ns), "-"),
+        OptOneLineWord(isp.reason.as_deref()),
+        OptOneLine(status.last_error.as_deref()),
+    );
+}
+
+fn camera_line(status: &CameraStatus) -> String {
+    let mut out = String::with_capacity(1536);
+    write_camera_line(&mut out, status);
+    out
 }
 
 // Reading the answers: the client side of this protocol, next to the formatting above. A client
@@ -1943,11 +2252,6 @@ fn aaa_running(status: &CameraStatus) -> &'static str {
     }
 }
 
-/// A 3A field: its word while the loop runs, `-` otherwise.
-fn aaa_word(running: bool, word: impl FnOnce() -> String) -> String {
-    if running { word() } else { "-".to_string() }
-}
-
 /// One camera line. The free text `last_error` is everything after its key.
 pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
     let (head, last_error) = match line.find(" last_error=") {
@@ -2060,17 +2364,7 @@ fn pair(value: &str) -> Option<(u64, u64)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
-/// The layout refusal as the line writes it: `ring` or `marks`, then the found and the expected
-/// values in decimal, separated by `:`.
-fn format_layout(refusal: &LayoutRefusal) -> String {
-    let which = match refusal.which {
-        SharedLayout::Ring => "ring",
-        SharedLayout::Marks => "marks",
-    };
-    format!("{which}:{}:{}", refusal.found, refusal.expected)
-}
-
-/// Reads [`format_layout`]'s text; `-` and anything else is `None`.
+/// Reads [`DisplayLayout`]'s text; `-` and anything else is `None`.
 fn parse_layout(value: &str) -> Option<LayoutRefusal> {
     let mut parts = value.split(':');
     let which = match parts.next()? {
@@ -3199,5 +3493,58 @@ mod tests {
         let bogus = "control awb_mode unit=- range=auto|daylight step=unknown default=auto effective=unknown auto=false access=read_write value=banana";
         assert_eq!(parse_control_line(bogus), None);
         assert_eq!(parse_shown("banana"), None);
+    }
+
+    #[test]
+    fn zero_alloc_display_adapters_match_string_helpers() {
+        let exact_200 = "a".repeat(200);
+        let over_200 = "a".repeat(201);
+        let utf8_edge = format!("{}éé", "x".repeat(199));
+        let with_ctrl_and_spaces = format!("hello\nworld\r\t{} end", "b ".repeat(120));
+        let samples = [
+            "",
+            "plain",
+            "two words",
+            "line1\nline2\r\tline3",
+            &exact_200,
+            &over_200,
+            &utf8_edge,
+            &with_ctrl_and_spaces,
+        ];
+        for s in samples {
+            assert_eq!(Clipped(s).to_string(), clip(s), "Clipped({s:?})");
+            assert_eq!(
+                ClippedDisplay(s).to_string(),
+                clip(s),
+                "ClippedDisplay({s:?})"
+            );
+            assert_eq!(OneLine(s).to_string(), one_line(s), "OneLine({s:?})");
+            assert_eq!(
+                OneLineWord(s).to_string(),
+                one_line(s).replace(' ', "_"),
+                "OneLineWord({s:?})"
+            );
+            assert_eq!(
+                DisplayWord(s).to_string(),
+                s.replace(' ', "_"),
+                "DisplayWord({s:?})"
+            );
+        }
+        let mut status = slot("cam0").snapshot();
+        for (req, ach, clamped) in [
+            (None, None, false),
+            (Some(60_000), None, false),
+            (Some(60_000), Some(60_000), false),
+            (Some(60_000), Some(59_940), false),
+            (Some(120_000), Some(60_000), true),
+        ] {
+            status.requested_milli = req;
+            status.achieved_milli = ach;
+            status.rate_clamped = clamped;
+            let expected = status
+                .rate_reason()
+                .map_or_else(|| "-".to_string(), |r| r.replace(' ', "_"));
+            assert_eq!(RateReasonWord(&status).to_string(), expected);
+        }
     }
 }

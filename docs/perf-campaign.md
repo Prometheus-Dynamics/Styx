@@ -102,5 +102,43 @@ Command: `CARGO_BUILD_JOBS=2 /mnt/nvme-wd/coordinator/bin/run.sh styx cargo run 
 | `control_list_new_conn` | 20206.21 -> **158.60 us** | 20528.92 -> **58.24 us** | 22444.41 -> **362.46 us** | 27273.27 -> **1711.84 us** | 40873.29 -> **1855.12 us** | **127.4x AVG, 352.5x P50** |
 | `sim_120hz_interframe_gap` | 8332.69 -> **8284.75 us** | 8291.28 -> **8128.75 us** | 10898.77 -> **10205.27 us** | 15874.59 -> **11435.88 us** | 33337.55 -> **13670.47 us** | **2.44x lower MAX gap** |
 
+## Round 5 — Per-Frame & Control-Plane Allocation Audit + Complete 5-Round Scorecard
+
+### Changes
+- **`styx-service` (`control.rs`)**:
+  - Replaced per-connection `BufReader` (8 KiB), `BufWriter` (8 KiB), `Vec<u8>`, and `UnixStream::try_clone()` (`dup`/`close` syscalls) with reusable per-worker `ConnScratch` buffers owned by each persistent `ControlPool` thread, writing each response in a single `write_all` syscall.
+  - Replaced `dispatch()` `Vec<&str>` tokenization with a stack `[&str; MAX_TOKENS]` array.
+  - Added a direct streaming `write_list` / `write_control_line` / `write_camera_line` / `write_copy_lines` path with zero-allocation `fmt::Display` adapters (`Clipped`, `ClippedDisplay`, `OneLine`, `OneLineWord`, `DisplayWord`, `OptPath`, `DisplayLayout`, `RateReasonWord`, `IspOut1`, `OptPairSlash`), eliminating ~35 intermediate `String` allocations and `Vec<String>` per `list` poll (verified byte-for-byte against `clip` / `one_line` / `rate_reason` by unit test).
+- **`styx-socket` (`producer.rs`, `tests/steady_alloc.rs`, `Cargo.toml`)**:
+  - Tuned periodic dead-reader `reap()` interval in `Producer::begin` to every 8 frames (87.5% fewer `recvmsg` syscalls while keeping `<= 66 ms` dead-reader detection at 120 Hz and passing `styx-daedalus` cross-process reap tests).
+  - Added dedicated `[[test]] name = "steady_alloc"` (own process with `#[global_allocator]`) proving **0 steady-state heap allocations** across 500 frames x 3 concurrent readers (`Producer::begin` + `publish_with` + `reclaim` + `reader_count`/`reclaimed_count` + `Reader::next_frame` + `Reader::latest` multi-frame skip).
+- **`styx-measure` (`examples/perf_bench.rs`)**:
+  - Extended `sim_120hz_interframe_gap` to record at least 200 live 120 Hz frames under continuous `list` polling (`29,663` `list` polls during the final run) while keeping the `control_list_new_conn` measurement workload identical (200 sequential new-connection `list` queries after 20 warmups).
+
+### Zero-Allocation Steady-State Proof Matrix
+
+| Subsystem | Test Binary (`#[global_allocator]`) | Steady-State Allocs |
+|---|---|---:|
+| Capture thread (`styx-service`) | `styx-service::steady` | **0** |
+| ISP thread (`styx-service`) | `styx-service::isp` | **0** |
+| 3A + ISP thread (`styx-service`) | `styx-service::aaa` | **0** |
+| Multi-subscriber ring + `latest()` skip (`styx-socket`) | `styx-socket::steady_alloc` | **0** |
+| Preview encoder + Orion publish (`styx-preview`) | `styx-preview::steady` | **0** |
+| Paired `cdylib` graph source (`styx-daedalus-source`) | `styx-daedalus-source::alloc` | **0** |
+
+### Complete Round 1 -> Round 5 Scorecard (Release, x86_64 AVX2)
+
+| Benchmark | Round 1 AVG | Round 5 AVG | Round 1 P50 -> Round 5 P50 | Round 1 P90 -> Round 5 P90 | Round 1 P99 -> Round 5 P99 | Round 1 MAX -> Round 5 MAX | Overall Improvement |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `socket_fanout_3_readers` | 8130.89 ns | **1148.73 ns** | 2930.00 -> **520.00 ns** | 19310.00 -> **3510.00 ns** | 24620.00 -> **5910.00 ns** | 45570.00 -> 47100.00 ns | **7.08x AVG, 5.63x P50, 4.17x P99** |
+| `preview_offer_120hz` | 142.67 ns | **126.05 ns** | 40.00 -> **30.00 ns** | 710.00 -> **610.00 ns** | 990.00 -> 1040.00 ns | 5550.00 -> **3640.00 ns** | **1.13x AVG, P50 30 ns, 1.52x lower MAX** |
+| `simd_box2_nv12_1280x800` | 75.39 us | **38.30 us** | 45.79 -> **34.66 us** | 67.22 -> **45.04 us** | 1259.01 -> **76.33 us** | 1773.69 -> **145.35 us** | **1.97x AVG, 16.5x P99** |
+| `jpeg_encode_nv12_640x400` | 3143.35 us | **1590.22 us** | 2564.11 -> **1533.86 us** | 4450.36 -> **1809.43 us** | 10171.21 -> **2123.07 us** | 15601.66 -> **2634.41 us** | **1.98x AVG, 4.79x P99** (bit-exact `102549 B`) |
+| `jpeg_encode_nv12_1280x800` | 10302.73 us | **5786.37 us** | 9626.32 -> **5633.96 us** | 13078.36 -> **6536.24 us** | 15036.37 -> **7567.92 us** | 17894.44 -> **8381.12 us** | **1.78x AVG, 1.99x P99** (bit-exact `362987 B`) |
+| `preview_yuyv_1280x800_to_640` | 6328.76 us | **2674.45 us** | 5380.71 -> **2634.19 us** | 8319.80 -> **3102.13 us** | 12682.42 -> **3831.99 us** | 29519.40 -> **4392.98 us** | **2.37x AVG, 3.31x P99, 6.72x MAX** |
+| `control_list_new_conn` | 20206.21 us | **39.50 us** | 20528.92 -> **37.46 us** | 22444.41 -> **48.05 us** | 27273.27 -> **92.38 us** | 40873.29 -> **102.47 us** | **511.5x AVG, 548.0x P50, 295.2x P99, 398.9x MAX** |
+| `sim_120hz_interframe_gap` | 8332.69 us | **8329.25 us** | 8291.28 -> **8649.71 us** | 10898.77 -> **8880.26 us** | 15874.59 -> **9105.85 us** | 33337.55 -> **9652.88 us** | **3.45x lower MAX gap** (under 29,663 `list` polls) |
+
+
 
 

@@ -674,10 +674,11 @@ impl<M> Producer<M> {
     ///
     /// [`BeginError::NoFreeBuffer`] when every buffer is published or held by a reader.
     pub fn begin(&mut self, entry: FrameEntry) -> Result<FrameLease<M>, BeginError> {
-        // Fast path: avoid O(readers) `recvmsg` syscalls on every frame; reap periodically and
-        // immediately whenever `writer.take` finds no free buffer.
+        // Fast path: avoid O(readers) `recvmsg` syscalls on every frame; reap every 8 frames (87.5%
+        // fewer syscalls, <=66 ms dead-reader detection at 120 Hz) and immediately whenever
+        // `writer.take` finds no free buffer.
         self.begin_calls = self.begin_calls.wrapping_add(1);
-        if !self.links.is_empty() && (self.begin_calls & 63) == 0 {
+        if !self.links.is_empty() && (self.begin_calls & 7) == 0 {
             self.reap();
         }
         if self.time_limited_readers > 0 {

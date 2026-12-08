@@ -589,7 +589,9 @@ fn bench_control_list_under_stream() {
     let stream = UnixStream::connect(&cam_sock).expect("connect cam");
     let mut reader = Reader::connect(stream).expect("reader");
     let stop = Arc::new(AtomicBool::new(false));
+    let frames_seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let s1 = Arc::clone(&stop);
+    let f1 = Arc::clone(&frames_seen);
     let reader_thread = thread::spawn(move || {
         let mut gaps = Vec::with_capacity(512);
         let mut last: Option<Instant> = None;
@@ -599,6 +601,7 @@ fn bench_control_list_under_stream() {
                     let now = Instant::now();
                     if let Some(prev) = last {
                         gaps.push(now.duration_since(prev).as_nanos() as u64);
+                        f1.fetch_add(1, Ordering::Relaxed);
                     }
                     last = Some(now);
                     drop(f);
@@ -615,9 +618,13 @@ fn bench_control_list_under_stream() {
     // Wait until a few frames flow.
     thread::sleep(Duration::from_millis(150));
 
-    // Issue 200 sequential `list` queries (new connection per request, matching ControlClient).
+    // Issue 200 sequential `list` queries (new connection per request, matching ControlClient),
+    // then keep polling `list` until at least 200 inter-frame gaps are recorded at 120 Hz so the
+    // inter-frame P99/MAX has high statistical confidence even when `list` is sub-100 us.
     let mut list_times = Vec::with_capacity(200);
-    for i in 0..220 {
+    let mut i = 0usize;
+    let poll_deadline = Instant::now() + Duration::from_secs(5);
+    while i < 220 || (frames_seen.load(Ordering::Relaxed) < 200 && Instant::now() < poll_deadline) {
         let t0 = Instant::now();
         let mut sock = UnixStream::connect(&control_path).expect("connect control");
         writeln!(sock, "list").expect("write");
@@ -632,9 +639,10 @@ fn bench_control_list_under_stream() {
             }
         }
         let dt = t0.elapsed().as_nanos() as u64;
-        if i >= 20 {
+        if (20..220).contains(&i) {
             list_times.push(dt);
         }
+        i += 1;
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -646,7 +654,12 @@ fn bench_control_list_under_stream() {
     print_row("control_list_new_conn", &sl, "us", "");
     if !gaps.is_empty() {
         let sg = summarize(&mut gaps);
-        print_row("sim_120hz_interframe_gap", &sg, "us", "");
+        print_row(
+            "sim_120hz_interframe_gap",
+            &sg,
+            "us",
+            &format!("list_polls={i}"),
+        );
     }
 }
 

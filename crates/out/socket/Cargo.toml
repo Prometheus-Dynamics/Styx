@@ -25,5 +25,10 @@ lemnos-linux-sys = { workspace = true }
 workspace = true
 
 [[test]]
+# Its own process: it counts steady-state allocations with its own global allocator.
+name = "steady_alloc"
+path = "tests/steady_alloc.rs"
+
+[[test]]
 name = "all"
 path = "tests/all.rs"
