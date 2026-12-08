@@ -41,12 +41,12 @@ lux = []
 
 [dependencies]
 serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"], optional = true }
-serde_json = { version = "1.0.151", default-features = false, features = ["alloc", "float_roundtrip"], optional = true }
+serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "float_roundtrip"], optional = true }
 thiserror = { version = "2.0.21", default-features = false }
 styx-math = { path = "../../core/math", default-features = false }
 
 [dev-dependencies]
-serde_json = { version = "1.0.151", features = ["float_roundtrip"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 serde = { version = "1.0.229", features = ["derive"] }
 
 [lints]
