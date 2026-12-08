@@ -62,3 +62,25 @@ Command: `CARGO_BUILD_JOBS=2 /mnt/nvme-wd/coordinator/bin/run.sh styx cargo run 
 | `preview_offer_120hz` | 142.67 -> 146.36 ns | 40.00 -> **30.00 ns** | 710.00 -> **680.00 ns** | 990.00 -> 1500.00 ns | 5550.00 -> **2160.00 ns** | **2.6x lower MAX spike, P50 30 ns** |
 | `sim_120hz_interframe_gap` | 8332.69 -> 8332.02 us | 8291.28 -> 8340.43 us | 10898.77 -> **9794.71 us** | 15874.59 -> **12070.47 us** | 33337.55 -> **16448.71 us** | **2.0x lower MAX gap** |
 
+## Round 3 — SIMD / NEON Pixel Conversion & Fast JPEG Encoding
+
+### Changes
+- **`styx-simd` (`deinterleave_uv_row`)**:
+  - Added `deinterleave_uv_row` with AArch64 NEON (`vld2q_u8` 16 pairs/iter), x86 AVX2 (32 pairs/iter) + SSSE3 (16 pairs/iter), and scalar oracle + parity tests across widths `0..=97`.
+- **`styx-jpeg` (`encoder.rs`, `entropy.rs`)**:
+  - Wired `styx_simd::deinterleave_uv_row` into `stage_row` for `PlanarInput::Nv12` (replacing the scalar UV byte loop).
+  - Packed `HuffCodes` into a single 1 KiB L1-resident `[u32; 256]` array (`(len << 16) | code`).
+  - Added a 512-byte stack staging buffer in `BitWriter` with register-resident `acc`/`bits`/`pos` across each 64-coefficient block and branchless `magnitude` (exact bit-for-bit JPEG output preserved).
+- **`styx-preview` (`scale.rs`)**:
+  - Accelerated `Downscale::yuyv_to_i420` `k == 1` with `styx_simd::yuyv_luma_row` + `yuyv_chroma_row` + `deinterleave_uv_row`, and `k == 2` (1280x800 -> 640x400) with SIMD `yuyv_luma_row` + `box2_row` + shift-only `>> 3` 4-row chroma averaging (reusing scratch row buffers with zero steady-state allocations).
+  - Added shift-only `>> 4` fast path for `resample(k == 4, ch == 2)` (4x NV12 chroma downscale).
+
+### Measurements (Round 1 -> Round 3, Release x86_64 AVX2)
+
+| Benchmark | Round 1 AVG -> Round 3 AVG | Round 1 P50 -> Round 3 P50 | Round 1 P90 -> Round 3 P90 | Round 1 P99 -> Round 3 P99 | Speedup |
+|---|---:|---:|---:|---:|---|
+| `jpeg_encode_nv12_640x400` | 3143.35 -> **2238.31 us** | 2564.11 -> **2057.32 us** | 4450.36 -> **2642.78 us** | 10171.21 -> **4984.95 us** | **1.40x AVG, 2.04x P99** |
+| `jpeg_encode_nv12_1280x800` | 10302.73 -> **7408.29 us** | 9626.32 -> **7312.23 us** | 13078.36 -> **8151.40 us** | 15036.37 -> **9162.57 us** | **1.39x AVG, 1.64x P99** |
+| `preview_yuyv_1280x800_to_640` | 6328.76 -> **3335.27 us** | 5380.71 -> **2951.96 us** | 8319.80 -> **4121.93 us** | 12682.42 -> **6677.80 us** | **1.90x AVG, 1.82x P50** |
+
+

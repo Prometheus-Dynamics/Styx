@@ -711,6 +711,60 @@ pub(crate) unsafe fn reverse_sse2(src: &[u8], dst: &mut [u8], width: usize, bpp:
     }
 }
 
+const DEINTERLEAVE_UV: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15];
+
+/// # Safety
+/// SSSE3 must be available; `src` holds `2 * pairs` bytes and `u`/`v` each hold `pairs` bytes.
+#[target_feature(enable = "ssse3")]
+pub(crate) unsafe fn deinterleave_uv_ssse3(
+    src: &[u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 16;
+    // SAFETY: SSSE3 enabled by caller; each block reads 32 bytes from `src` and writes 16 bytes to
+    // `u` and `v`.
+    unsafe {
+        let shuf = mask(DEINTERLEAVE_UV);
+        for i in 0..blocks {
+            let s = src.as_ptr().add(i * 32);
+            let a = _mm_shuffle_epi8(load(s), shuf);
+            let b = _mm_shuffle_epi8(load(s.add(16)), shuf);
+            store(u.as_mut_ptr().add(i * 16), _mm_unpacklo_epi64(a, b));
+            store(v.as_mut_ptr().add(i * 16), _mm_unpackhi_epi64(a, b));
+        }
+    }
+    blocks * 16
+}
+
+/// # Safety
+/// AVX2 must be available; `src` holds `2 * pairs` bytes and `u`/`v` each hold `pairs` bytes.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn deinterleave_uv_avx2(
+    src: &[u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 32;
+    // SAFETY: AVX2 enabled by caller; each block reads 64 bytes from `src` and writes 32 bytes to
+    // `u` and `v`.
+    unsafe {
+        let shuf = _mm256_broadcastsi128_si256(mask(DEINTERLEAVE_UV));
+        for i in 0..blocks {
+            let s = src.as_ptr().add(i * 64);
+            let a = _mm256_shuffle_epi8(_mm256_loadu_si256(s.cast()), shuf);
+            let b = _mm256_shuffle_epi8(_mm256_loadu_si256(s.add(32).cast()), shuf);
+            let u_vec = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_unpacklo_epi64(a, b));
+            let v_vec = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_unpackhi_epi64(a, b));
+            _mm256_storeu_si256(u.as_mut_ptr().add(i * 32).cast(), u_vec);
+            _mm256_storeu_si256(v.as_mut_ptr().add(i * 32).cast(), v_vec);
+        }
+    }
+    blocks * 32
+}
+
 const REV_BYTES: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
 
 /// # Safety

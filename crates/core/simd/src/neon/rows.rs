@@ -300,6 +300,30 @@ pub(crate) unsafe fn box2_uv(top: &[u8], bottom: &[u8], dst: &mut [u8], pairs: u
     blocks * 16
 }
 
+/// Deinterleaves `pairs` `(U, V)` pairs (`2 * pairs` bytes) into `u` and `v` via `vld2q_u8`.
+///
+/// # Safety
+/// NEON must be available (always on AArch64); `src` holds `2 * pairs` bytes and `u`/`v` each hold
+/// `pairs` bytes.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn deinterleave_uv(
+    src: &[u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 16;
+    for i in 0..blocks {
+        // SAFETY: block `i` covers 16 pairs (32 bytes of `src`, 16 bytes each of `u` and `v`).
+        unsafe {
+            let uv = vld2q_u8(src.as_ptr().add(i * 32));
+            vst1q_u8(u.as_mut_ptr().add(i * 16), uv.0);
+            vst1q_u8(v.as_mut_ptr().add(i * 16), uv.1);
+        }
+    }
+    blocks * 16
+}
+
 /// Reverse whole blocks from the start of the source row into the end of `dst`; returns the
 /// source pixels done.
 ///

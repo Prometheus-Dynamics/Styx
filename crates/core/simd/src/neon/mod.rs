@@ -125,6 +125,16 @@ pub(super) fn box2_uv_row(
     done(unsafe { rows::box2_uv(top, bottom, dst, pairs) })
 }
 
+pub(super) fn deinterleave_uv_row(
+    src: &[u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of the AArch64 baseline; caller sized slices for `pairs`.
+    done(unsafe { rows::deinterleave_uv(src, u, v, pairs) })
+}
+
 pub(super) fn reverse_row(
     src: &[u8],
     dst: &mut [u8],

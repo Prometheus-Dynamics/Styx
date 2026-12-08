@@ -88,6 +88,53 @@ fn resample(
         }
         return;
     }
+    if k == 4 && ch == 2 {
+        for oy in 0..dh {
+            let r0 = &src[(oy * 4) * stride..];
+            let r1 = &src[(oy * 4 + 1) * stride..];
+            let r2 = &src[(oy * 4 + 2) * stride..];
+            let r3 = &src[(oy * 4 + 3) * stride..];
+            let out = &mut dst[oy * dw * 2..(oy + 1) * dw * 2];
+            for (ox, d) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let x = ox * 8;
+                let su = u32::from(r0[x])
+                    + u32::from(r0[x + 2])
+                    + u32::from(r0[x + 4])
+                    + u32::from(r0[x + 6])
+                    + u32::from(r1[x])
+                    + u32::from(r1[x + 2])
+                    + u32::from(r1[x + 4])
+                    + u32::from(r1[x + 6])
+                    + u32::from(r2[x])
+                    + u32::from(r2[x + 2])
+                    + u32::from(r2[x + 4])
+                    + u32::from(r2[x + 6])
+                    + u32::from(r3[x])
+                    + u32::from(r3[x + 2])
+                    + u32::from(r3[x + 4])
+                    + u32::from(r3[x + 6]);
+                let sv = u32::from(r0[x + 1])
+                    + u32::from(r0[x + 3])
+                    + u32::from(r0[x + 5])
+                    + u32::from(r0[x + 7])
+                    + u32::from(r1[x + 1])
+                    + u32::from(r1[x + 3])
+                    + u32::from(r1[x + 5])
+                    + u32::from(r1[x + 7])
+                    + u32::from(r2[x + 1])
+                    + u32::from(r2[x + 3])
+                    + u32::from(r2[x + 5])
+                    + u32::from(r2[x + 7])
+                    + u32::from(r3[x + 1])
+                    + u32::from(r3[x + 3])
+                    + u32::from(r3[x + 5])
+                    + u32::from(r3[x + 7]);
+                d[0] = ((su + 8) >> 4) as u8;
+                d[1] = ((sv + 8) >> 4) as u8;
+            }
+        }
+        return;
+    }
     let area = (k * k) as u32;
     let half = area / 2;
     // Exact fixed-point reciprocal for k <= 16 (area <= 256): n < 256 * area and rem < area so
@@ -124,6 +171,10 @@ pub(crate) struct Downscale {
     luma: Vec<u8>,
     chroma_u: Vec<u8>,
     chroma_v: Vec<u8>,
+    /// Reusable single-row scratch buffers for SIMD YUYV luma/chroma conversion (grown at most once).
+    yuyv_row0: Vec<u8>,
+    yuyv_row1: Vec<u8>,
+    yuyv_uv: Vec<u8>,
 }
 
 impl Downscale {
@@ -144,6 +195,9 @@ impl Downscale {
             luma: vec![0; dw * dh],
             chroma_u: vec![0; dw * dh / 2],
             chroma_v: vec![0; dw * dh / 4],
+            yuyv_row0: Vec::new(),
+            yuyv_row1: Vec::new(),
+            yuyv_uv: Vec::new(),
         }
     }
 
@@ -273,20 +327,78 @@ impl Downscale {
         let cv = &mut self.chroma_v[..cw * ch];
 
         if k == 1 {
+            if self.yuyv_uv.len() < dw {
+                self.yuyv_uv.resize(dw, 0);
+            }
+            let uv_row = &mut self.yuyv_uv[..dw];
             for cy in 0..ch {
                 let r0 = &data[(cy * 2) * stride..];
                 let r1 = &data[(cy * 2 + 1) * stride..];
                 let y_off0 = (cy * 2) * dw;
                 let y_off1 = (cy * 2 + 1) * dw;
                 let c_off = cy * cw;
-                for cx in 0..cw {
-                    let s = cx * 4;
-                    luma[y_off0 + cx * 2] = r0[s];
-                    luma[y_off0 + cx * 2 + 1] = r0[s + 2];
-                    luma[y_off1 + cx * 2] = r1[s];
-                    luma[y_off1 + cx * 2 + 1] = r1[s + 2];
-                    cu[c_off + cx] = ((u16::from(r0[s + 1]) + u16::from(r1[s + 1]) + 1) >> 1) as u8;
-                    cv[c_off + cx] = ((u16::from(r0[s + 3]) + u16::from(r1[s + 3]) + 1) >> 1) as u8;
+                styx_simd::yuyv_luma_row(r0, &mut luma[y_off0..y_off0 + dw], dw);
+                styx_simd::yuyv_luma_row(r1, &mut luma[y_off1..y_off1 + dw], dw);
+                styx_simd::yuyv_chroma_row(r0, r1, uv_row, dw);
+                styx_simd::deinterleave_uv_row(
+                    uv_row,
+                    &mut cu[c_off..c_off + cw],
+                    &mut cv[c_off..c_off + cw],
+                    cw,
+                );
+            }
+        } else if k == 2 {
+            let src_y = dw * 2;
+            if self.yuyv_row0.len() < src_y {
+                self.yuyv_row0.resize(src_y, 0);
+            }
+            if self.yuyv_row1.len() < src_y {
+                self.yuyv_row1.resize(src_y, 0);
+            }
+            let y0 = &mut self.yuyv_row0[..src_y];
+            let y1 = &mut self.yuyv_row1[..src_y];
+            for oy in 0..dh {
+                let r0 = &data[(oy * 2) * stride..];
+                let r1 = &data[(oy * 2 + 1) * stride..];
+                styx_simd::yuyv_luma_row(r0, y0, src_y);
+                styx_simd::yuyv_luma_row(r1, y1, src_y);
+                styx_simd::box2_row(y0, y1, &mut luma[oy * dw..(oy + 1) * dw], dw);
+            }
+            // Shift-only 4-row x 2-macropixel chroma box average (`area = 8`, `(sum + 4) >> 3`).
+            let row_bytes = cw * 8;
+            for cy in 0..ch {
+                let r0 = &data[(cy * 4) * stride..][..row_bytes];
+                let r1 = &data[(cy * 4 + 1) * stride..][..row_bytes];
+                let r2 = &data[(cy * 4 + 2) * stride..][..row_bytes];
+                let r3 = &data[(cy * 4 + 3) * stride..][..row_bytes];
+                let u_row = &mut cu[cy * cw..(cy + 1) * cw];
+                let v_row = &mut cv[cy * cw..(cy + 1) * cw];
+                for (((((du, dv), s0), s1), s2), s3) in u_row
+                    .iter_mut()
+                    .zip(v_row.iter_mut())
+                    .zip(r0.as_chunks::<8>().0)
+                    .zip(r1.as_chunks::<8>().0)
+                    .zip(r2.as_chunks::<8>().0)
+                    .zip(r3.as_chunks::<8>().0)
+                {
+                    let sum_u = u16::from(s0[1])
+                        + u16::from(s0[5])
+                        + u16::from(s1[1])
+                        + u16::from(s1[5])
+                        + u16::from(s2[1])
+                        + u16::from(s2[5])
+                        + u16::from(s3[1])
+                        + u16::from(s3[5]);
+                    let sum_v = u16::from(s0[3])
+                        + u16::from(s0[7])
+                        + u16::from(s1[3])
+                        + u16::from(s1[7])
+                        + u16::from(s2[3])
+                        + u16::from(s2[7])
+                        + u16::from(s3[3])
+                        + u16::from(s3[7]);
+                    *du = ((sum_u + 4) >> 3) as u8;
+                    *dv = ((sum_v + 4) >> 3) as u8;
                 }
             }
         } else {

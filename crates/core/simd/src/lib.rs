@@ -471,6 +471,27 @@ pub fn box2_uv_row(top: &[u8], bottom: &[u8], dst: &mut [u8], pairs: usize) -> S
     })
 }
 
+/// Splits `pairs` interleaved `(U, V)` pairs (`2 * pairs` bytes) into separate `u[..pairs]` and
+/// `v[..pairs]` planes.
+pub fn deinterleave_uv_row(src: &[u8], u: &mut [u8], v: &mut [u8], pairs: usize) -> SimdBackend {
+    let (src, u, v) = (&src[..pairs * 2], &mut u[..pairs], &mut v[..pairs]);
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::deinterleave_uv_row(src, u, v, pairs);
+        }
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::deinterleave_uv_row(src, u, v, pairs);
+        }
+    }
+    finish(outcome, pairs, |d, n| {
+        scalar::deinterleave_uv_row(&src[d * 2..], &mut u[d..], &mut v[d..], n)
+    })
+}
+
 /// Pixel order reversed (`dst[i] = src[width - 1 - i]`) for 1- to 4-byte pixels.
 pub fn reverse_row(src: &[u8], dst: &mut [u8], width: usize, bpp: usize) -> SimdBackend {
     let (src, dst) = (&src[..width * bpp], &mut dst[..width * bpp]);

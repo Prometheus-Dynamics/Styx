@@ -260,6 +260,28 @@ pub(super) fn box2_uv_row(
     None
 }
 
+pub(super) fn deinterleave_uv_row(
+    src: &[u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    let f = X86FeatureSet::detect();
+    if f.avx2 && pairs >= 32 {
+        // SAFETY: AVX2 detected above; caller sized slices for `pairs`.
+        return done(SimdBackend::X86Avx2, unsafe {
+            rows::deinterleave_uv_avx2(src, u, v, pairs)
+        });
+    }
+    if f.ssse3 && pairs >= 16 {
+        // SAFETY: SSSE3 detected above; caller sized slices for `pairs`.
+        return done(SimdBackend::X86Ssse3, unsafe {
+            rows::deinterleave_uv_ssse3(src, u, v, pairs)
+        });
+    }
+    None
+}
+
 pub(super) fn reverse_row(
     src: &[u8],
     dst: &mut [u8],

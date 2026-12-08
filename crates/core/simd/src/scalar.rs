@@ -285,6 +285,19 @@ pub fn box2_uv_row(top: &[u8], bottom: &[u8], dst: &mut [u8], pairs: usize) {
     }
 }
 
+/// Splits `pairs` interleaved `(U, V)` pairs (`2 * pairs` bytes) into separate `u[..pairs]` and
+/// `v[..pairs]` planes.
+pub fn deinterleave_uv_row(src: &[u8], u: &mut [u8], v: &mut [u8], pairs: usize) {
+    for ((du, dv), &[su, sv]) in u[..pairs]
+        .iter_mut()
+        .zip(&mut v[..pairs])
+        .zip(src[..pairs * 2].as_chunks::<2>().0)
+    {
+        *du = su;
+        *dv = sv;
+    }
+}
+
 /// Pixel order reversed: `dst[i] = src[width - 1 - i]` for `bpp`-byte pixels.
 pub fn reverse_row(src: &[u8], dst: &mut [u8], width: usize, bpp: usize) {
     for (i, d) in dst[..width * bpp].chunks_exact_mut(bpp).enumerate() {

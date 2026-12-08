@@ -324,6 +324,18 @@ fn scalar_box2_swar_matches_naive_oracle() {
     }
 }
 
+#[test]
+fn deinterleave_uv_row_matches_scalar_oracle() {
+    for pairs in widths() {
+        let src = bytes(pairs * 2, 73);
+        let (mut gu, mut gv) = (vec![0xaa; pairs], vec![0x55; pairs]);
+        let (mut wu, mut wv) = (vec![0; pairs], vec![0; pairs]);
+        let _ = deinterleave_uv_row(&src, &mut gu, &mut gv, pairs);
+        scalar::deinterleave_uv_row(&src, &mut wu, &mut wv, pairs);
+        assert_eq!((&gu, &gv), (&wu, &wv), "deinterleave_uv pairs {pairs}");
+    }
+}
+
 #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
 mod x86_leaves {
     use super::super::x86::rows;
@@ -421,6 +433,25 @@ mod x86_leaves {
                 |s, d, w| unsafe { rows::swap_rb32_ssse3(s, d, w) },
                 scalar::swap_rb32_row,
             );
+            for pairs in widths() {
+                let src = bytes(pairs * 2, 41);
+                let (mut gu, mut gv) = (vec![0xaa; pairs], vec![0x55; pairs]);
+                let (mut wu, mut wv) = (vec![0; pairs], vec![0; pairs]);
+                // SAFETY: SSSE3 detected above; buffers sized for `pairs`.
+                let done = unsafe { rows::deinterleave_uv_ssse3(&src, &mut gu, &mut gv, pairs) };
+                scalar::deinterleave_uv_row(
+                    &src[done * 2..],
+                    &mut gu[done..],
+                    &mut gv[done..],
+                    pairs - done,
+                );
+                scalar::deinterleave_uv_row(&src, &mut wu, &mut wv, pairs);
+                assert_eq!(
+                    (&gu, &gv),
+                    (&wu, &wv),
+                    "deinterleave_uv ssse3 pairs {pairs}"
+                );
+            }
             check_row(
                 "swap_rb24 ssse3",
                 3,

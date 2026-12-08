@@ -49,38 +49,69 @@ impl ByteSink for Fixed<'_> {
     }
 }
 
-/// Code and length of every symbol of one table (T.81 Annex C).
+/// Packed code and length of every symbol of one table (T.81 Annex C):
+/// `(u32::from(len) << 16) | u32::from(code)` fits in one 1 KiB L1-resident array.
 #[derive(Debug)]
 pub(crate) struct HuffCodes {
-    code: [u16; 256],
-    len: [u8; 256],
+    packed: [u32; 256],
 }
 
 impl HuffCodes {
     pub(crate) fn new(spec: &HuffSpec) -> Self {
-        let mut out = Self {
-            code: [0; 256],
-            len: [0; 256],
-        };
+        let mut packed = [0u32; 256];
         let (mut code, mut k) = (0u16, 0);
         for (len, &count) in (1u8..).zip(&spec.bits) {
             for _ in 0..count {
                 let sym = usize::from(spec.vals[k]);
-                (out.code[sym], out.len[sym]) = (code, len);
+                packed[sym] = (u32::from(len) << 16) | u32::from(code);
                 code += 1;
                 k += 1;
             }
             code <<= 1;
         }
-        out
+        Self { packed }
     }
 }
 
+/// Scratch buffer capacity in [`BitWriter`]; flushed before writing past `SCRATCH_FLUSH`.
+const SCRATCH_CAP: usize = 512;
+const SCRATCH_FLUSH: usize = SCRATCH_CAP - 16;
+
 /// Bits written most significant first into a sink, a 0x00 after every 0xFF.
+///
+/// Stages encoded bytes in a 512-byte stack buffer so `block` keeps `acc`, `bits`, and `pos` in
+/// registers across all 64 coefficients without aliasing through `&mut S` on every 4-byte drain.
 pub(crate) struct BitWriter<'a, S: ByteSink> {
     out: &'a mut S,
     acc: u64,
     bits: u32,
+    buf: [u8; SCRATCH_CAP],
+    pos: usize,
+}
+
+/// Writes 4 big-endian bytes with JPEG 0xFF byte-stuffing into `buf[pos..]`, returning the new
+/// position. Caller ensures `pos + 8 <= buf.len()`.
+#[inline(always)]
+fn emit32_stuffed(buf: &mut [u8; SCRATCH_CAP], mut pos: usize, w: u32) -> usize {
+    let inv = !w;
+    if (inv.wrapping_sub(0x0101_0101) & w & 0x8080_8080) == 0 {
+        let bytes = w.to_be_bytes();
+        buf[pos] = bytes[0];
+        buf[pos + 1] = bytes[1];
+        buf[pos + 2] = bytes[2];
+        buf[pos + 3] = bytes[3];
+        pos + 4
+    } else {
+        for byte in w.to_be_bytes() {
+            buf[pos] = byte;
+            pos += 1;
+            if byte == 0xFF {
+                buf[pos] = 0;
+                pos += 1;
+            }
+        }
+        pos
+    }
 }
 
 impl<'a, S: ByteSink> BitWriter<'a, S> {
@@ -89,55 +120,35 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             out,
             acc: 0,
             bits: 0,
+            buf: [0u8; SCRATCH_CAP],
+            pos: 0,
         }
     }
 
-    /// The low `len` bits of `value` (at most 32 at a time).
-    #[inline(always)]
-    fn put(&mut self, value: u32, len: u32) {
-        self.acc = (self.acc << len) | u64::from(value);
-        self.bits += len;
-        if self.bits >= 32 {
-            self.drain32();
-        }
-    }
-
-    /// Emits 4 whole bytes from the top of `acc` with SWAR 0xFF detection: when none of the 4
-    /// bytes is 0xFF (~98.4% of words), writes all 4 bytes in a single sink call.
-    #[inline(always)]
-    fn drain32(&mut self) {
-        self.bits -= 32;
-        let w = (self.acc >> self.bits) as u32;
-        let inv = !w;
-        if (inv.wrapping_sub(0x0101_0101) & w & 0x8080_8080) == 0 {
-            self.out.push_bytes(&w.to_be_bytes());
-        } else {
-            let mut buf = [0u8; 8];
-            let mut n = 0;
-            for byte in w.to_be_bytes() {
-                buf[n] = byte;
-                n += 1;
-                if byte == 0xFF {
-                    buf[n] = 0;
-                    n += 1;
-                }
-            }
-            self.out.push_bytes(&buf[..n]);
-        }
+    #[inline(never)]
+    fn flush_buf(&mut self, pos: usize) -> usize {
+        self.out.push_bytes(&self.buf[..pos]);
+        0
     }
 
     /// Emits any remaining whole bytes (less than 4).
     #[inline]
     fn drain_bytes(&mut self) {
+        let mut pos = self.pos;
+        if pos >= SCRATCH_FLUSH {
+            pos = self.flush_buf(pos);
+        }
         while self.bits >= 8 {
             self.bits -= 8;
             let byte = (self.acc >> self.bits) as u8;
+            self.buf[pos] = byte;
+            pos += 1;
             if byte == 0xFF {
-                self.out.push_bytes(&[0xFF, 0]);
-            } else {
-                self.out.push_bytes(&[byte]);
+                self.buf[pos] = 0;
+                pos += 1;
             }
         }
+        self.pos = pos;
     }
 
     /// Pads the last byte with one bits (T.81 F.1.2.3), leaving the stream on a byte boundary.
@@ -149,32 +160,55 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             self.bits += pad;
             self.drain_bytes();
         }
+        if self.pos > 0 {
+            self.out.push_bytes(&self.buf[..self.pos]);
+            self.pos = 0;
+        }
     }
 
     /// A marker, written as it is (after [`Self::flush`]).
     pub(crate) fn marker(&mut self, marker: u8) {
         debug_assert_eq!(self.bits, 0, "a marker on a byte boundary only");
+        debug_assert_eq!(self.pos, 0, "scratch flushed before marker");
         self.out.push_bytes(&[0xFF, marker]);
-    }
-
-    /// `symbol`'s code followed by `extra`'s low `size` bits.
-    #[inline(always)]
-    fn symbol(&mut self, table: &HuffCodes, symbol: u8, extra: u32, size: u32) {
-        let s = usize::from(symbol);
-        let len = u32::from(table.len[s]);
-        self.put((u32::from(table.code[s]) << size) | extra, len + size);
     }
 
     /// One block of quantised coefficients (natural order), its DC coded against `pred`
     /// (updated).
+    #[inline]
     pub(crate) fn block(&mut self, coefs: &[i16], pred: &mut i16, dc: &HuffCodes, ac: &HuffCodes) {
         let coefs: &[i16; 64] = coefs.try_into().expect("an 8x8 block has 64 coefficients");
+        let mut acc = self.acc;
+        let mut bits = self.bits;
+        let mut pos = self.pos;
+
+        macro_rules! emit_sym {
+            ($table:expr, $sym:expr, $extra:expr, $size:expr) => {{
+                let entry = $table.packed[usize::from($sym)];
+                let hlen = entry >> 16;
+                let hcode = entry & 0xFFFF;
+                let n = hlen + $size;
+                acc = (acc << n) | u64::from((hcode << $size) | $extra);
+                bits += n;
+                if bits >= 32 {
+                    bits -= 32;
+                    let w = (acc >> bits) as u32;
+                    if pos >= SCRATCH_FLUSH {
+                        self.out.push_bytes(&self.buf[..pos]);
+                        pos = 0;
+                    }
+                    pos = emit32_stuffed(&mut self.buf, pos, w);
+                }
+            }};
+        }
+
         // Baseline: DC differences fit 11 bits, AC values 10.
         let value = i32::from(coefs[0]).clamp(-2047, 2047);
         let diff = value - i32::from(*pred);
         *pred = value as i16;
         let (size, extra) = magnitude(diff);
-        self.symbol(dc, size as u8, extra, size);
+        emit_sym!(dc, size as u8, extra, size);
+
         let mut run = 0u32;
         for &k in &ZIGZAG[1..] {
             let raw = coefs[usize::from(k)];
@@ -184,23 +218,29 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             }
             let v = i32::from(raw).clamp(-1023, 1023);
             while run >= 16 {
-                self.symbol(ac, 0xF0, 0, 0);
+                emit_sym!(ac, 0xF0u8, 0u32, 0u32);
                 run -= 16;
             }
             let (size, extra) = magnitude(v);
-            self.symbol(ac, ((run << 4) | size) as u8, extra, size);
+            emit_sym!(ac, ((run << 4) | size) as u8, extra, size);
             run = 0;
         }
         if run > 0 {
-            self.symbol(ac, 0x00, 0, 0);
+            emit_sym!(ac, 0x00u8, 0u32, 0u32);
         }
+
+        self.acc = acc;
+        self.bits = bits;
+        self.pos = pos;
     }
 }
 
-/// The size category of `v` and its extra bits (negative values one less, T.81 F.1.2.1).
-#[inline]
+/// Branchless size category of `v` and its extra bits (negative values one less, T.81 F.1.2.1).
+#[inline(always)]
 fn magnitude(v: i32) -> (u32, u32) {
-    let size = v.unsigned_abs().bit_width();
-    let extra = if v < 0 { v - 1 } else { v } as u32 & ((1u32 << size) - 1);
+    let mask = v >> 31;
+    let abs = ((v ^ mask) - mask) as u32;
+    let size = abs.bit_width();
+    let extra = v.wrapping_add(mask) as u32 & ((1u32 << size) - 1);
     (size, extra)
 }
