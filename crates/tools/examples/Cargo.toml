@@ -13,6 +13,7 @@ publish = false
 # example prints how to turn it on and exits 0. The Daedalus crates are the workspace's git
 # dependencies; the feature names them here, as the example's nodes need.
 daedalus = [
+    "dep:styx-daedalus",
     "styx-daedalus/daedalus",
     "styx-daedalus/ring",
     "dep:daedalus",
@@ -27,7 +28,7 @@ daedalus = [
 
 [dependencies]
 styx-controls = { path = "../../core/controls" }
-styx-daedalus = { path = "../../out/daedalus" }
+styx-daedalus = { path = "../../out/daedalus", optional = true }
 styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame", features = ["linux"] }
 styx-jpeg = { path = "../../codec/jpeg" }

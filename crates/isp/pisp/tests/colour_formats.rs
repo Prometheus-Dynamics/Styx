@@ -142,9 +142,9 @@ fn settings_outputs_must_be_the_builders_outputs() {
         )
         .media,
     ];
-    assert!(matches!(b.update(&s, 0.01), Err(PispError::Config(_))));
+    std::assert_matches!(b.update(&s, 0.01), Err(PispError::Config(_)));
     s.outputs = vec![g.outputs[0].media, g.outputs[1].media, g.outputs[1].media];
-    assert!(matches!(b.update(&s, 0.01), Err(PispError::Config(_))));
+    std::assert_matches!(b.update(&s, 0.01), Err(PispError::Config(_)));
 }
 
 #[test]
@@ -169,10 +169,7 @@ fn the_formats_the_back_end_writes_are_the_table_and_others_are_refused() {
         ColorSpace::Bt601,
         ColorRange::Full,
     ));
-    assert!(matches!(
-        BackEndBuilder::new(&g),
-        Err(PispError::Unsupported(_))
-    ));
+    std::assert_matches!(BackEndBuilder::new(&g), Err(PispError::Unsupported(_)));
 }
 
 #[test]

@@ -87,53 +87,53 @@ fn every_truncated_header_is_refused() {
 fn wrong_magic_and_version_are_refused() {
     let (mut bytes, _) = recording();
     bytes[0] = b'X';
-    assert!(matches!(
+    std::assert_matches!(
         Replay::new(Cursor::new(bytes.clone())),
         Err(RecordError::NotARecording)
-    ));
+    );
     bytes[0] = b'S';
     bytes[8..10].copy_from_slice(&4u16.to_le_bytes());
-    assert!(matches!(
+    std::assert_matches!(
         Replay::new(Cursor::new(bytes)),
         Err(RecordError::UnsupportedVersion(4))
-    ));
+    );
 }
 
 #[test]
 fn oversized_header_length_is_refused_before_allocation() {
     let (mut bytes, _) = recording();
     bytes[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(matches!(
+    std::assert_matches!(
         Replay::new(Cursor::new(bytes)),
         Err(RecordError::TooLarge("header"))
-    ));
+    );
 }
 
 #[test]
 fn damaged_header_fails_its_checksum() {
     let (mut bytes, _) = recording();
     bytes[20] ^= 0x40;
-    assert!(matches!(
+    std::assert_matches!(
         Replay::new(Cursor::new(bytes)),
         Err(RecordError::Corrupt("header checksum"))
-    ));
+    );
 }
 
 #[test]
 fn bad_payload_values_are_refused_even_with_a_valid_checksum() {
     let (bytes, _) = recording();
-    assert!(matches!(
+    std::assert_matches!(
         Replay::new(Cursor::new(with_payload(bytes.clone(), 0))),
         Err(RecordError::Corrupt("zero payload"))
-    ));
-    assert!(matches!(
+    );
+    std::assert_matches!(
         Replay::new(Cursor::new(with_payload(bytes.clone(), 1 << 40))),
         Err(RecordError::TooLarge("payload"))
-    ));
-    assert!(matches!(
+    );
+    std::assert_matches!(
         Replay::new(Cursor::new(with_payload(bytes, u64::MAX))),
         Err(RecordError::TooLarge("payload"))
-    ));
+    );
 }
 
 #[test]
@@ -145,10 +145,10 @@ fn oversized_string_in_header_is_refused() {
         crc32(&bytes[14..14 + u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize]);
     let end = 14 + u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
     bytes[end..end + 4].copy_from_slice(&crc.to_le_bytes());
-    assert!(matches!(
+    std::assert_matches!(
         Replay::new(Cursor::new(bytes)),
         Err(RecordError::TooLarge("string"))
-    ));
+    );
 }
 
 #[test]
@@ -159,45 +159,39 @@ fn plane_running_past_its_buffer_is_refused() {
     let crafted = with_frame_header(bytes, header_end, |h| {
         h[47..55].copy_from_slice(&(1u64 << 40).to_le_bytes());
     });
-    assert!(matches!(
+    std::assert_matches!(
         first_frame_error(crafted),
         RecordError::Corrupt("plane runs past the frame buffer")
-    ));
+    );
 }
 
 #[test]
 fn zero_planes_and_too_many_planes_are_refused() {
     let (bytes, header_end) = recording();
     let zero = with_frame_header(bytes.clone(), header_end, |h| h[30] = 0);
-    assert!(matches!(
-        first_frame_error(zero),
-        RecordError::Corrupt("plane count")
-    ));
+    std::assert_matches!(first_frame_error(zero), RecordError::Corrupt("plane count"));
     let many = with_frame_header(bytes, header_end, |h| h[30] = 9);
-    assert!(matches!(
-        first_frame_error(many),
-        RecordError::Corrupt("plane count")
-    ));
+    std::assert_matches!(first_frame_error(many), RecordError::Corrupt("plane count"));
 }
 
 #[test]
 fn damaged_frame_fails_its_checksum() {
     let (mut bytes, header_end) = recording();
     bytes[header_end + 6] ^= 0x01;
-    assert!(matches!(
+    std::assert_matches!(
         first_frame_error(bytes),
         RecordError::Corrupt("frame checksum")
-    ));
+    );
 }
 
 #[test]
 fn oversized_and_empty_frame_headers_are_refused() {
     let (mut bytes, header_end) = recording();
     bytes[header_end + 1..header_end + 5].copy_from_slice(&(1u32 << 30).to_le_bytes());
-    assert!(matches!(
+    std::assert_matches!(
         first_frame_error(bytes.clone()),
         RecordError::TooLarge("frame header")
-    ));
+    );
     bytes[header_end + 1..header_end + 5].copy_from_slice(&0u32.to_le_bytes());
     assert!(
         first_frame_error(bytes)
@@ -210,10 +204,10 @@ fn oversized_and_empty_frame_headers_are_refused() {
 fn unknown_record_tag_is_refused() {
     let (mut bytes, header_end) = recording();
     bytes[header_end] = 7;
-    assert!(matches!(
+    std::assert_matches!(
         first_frame_error(bytes),
         RecordError::Corrupt("unknown record tag")
-    ));
+    );
 }
 
 #[test]

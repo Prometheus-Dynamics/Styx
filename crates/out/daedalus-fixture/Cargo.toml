@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 daedalus = [
+    "dep:styx-daedalus",
     "styx-daedalus/daedalus",
     "styx-daedalus/plugin",
     "dep:daedalus",
@@ -28,7 +29,7 @@ daedalus = [
 ]
 
 [dependencies]
-styx-daedalus = { path = "../daedalus" }
+styx-daedalus = { path = "../daedalus", optional = true }
 daedalus = { workspace = true, features = ["std"], optional = true }
 daedalus-abi = { workspace = true, optional = true }
 daedalus-cpu = { workspace = true, optional = true }

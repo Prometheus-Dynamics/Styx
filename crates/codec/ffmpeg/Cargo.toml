@@ -13,12 +13,17 @@ default = []
 # The FFmpeg backend. Off by default. Nothing links at build time: the libraries are opened with
 # dlopen when a codec is first used, and a machine without them skips the candidates with a reason.
 # DRM PRIME frames as FFmpeg hands them out: dma-bufs in styx-frame, linux only.
-ffmpeg = ["styx-frame/linux"]
+ffmpeg = [
+    "dep:styx-codec-api",
+    "dep:styx-format",
+    "dep:styx-frame",
+    "styx-frame/linux",
+]
 
 [dependencies]
-styx-codec-api = { path = "../codec-api" }
-styx-format = { path = "../../core/format" }
-styx-frame = { path = "../../core/frame" }
+styx-codec-api = { path = "../codec-api", optional = true }
+styx-format = { path = "../../core/format", optional = true }
+styx-frame = { path = "../../core/frame", optional = true }
 
 [lints]
 workspace = true

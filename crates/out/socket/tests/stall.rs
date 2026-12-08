@@ -135,12 +135,12 @@ fn a_stall_that_begins_and_ends_between_two_calls_is_silent() {
     let mut reader = attach(&mut producer, "silent");
     producer.stall(now_ns());
     producer.resume(Carried::Kept);
-    assert!(matches!(reader.next_event().expect("live"), Next::Idle));
+    std::assert_matches!(reader.next_event().expect("live"), Next::Idle);
     publish(&mut producer, 1);
-    assert!(matches!(
+    std::assert_matches!(
         reader.next_event().expect("live"),
         Next::Frame(frame) if frame.lease().id() == 1
-    ));
+    );
 }
 
 #[test]
@@ -155,11 +155,11 @@ fn a_reader_attaching_during_a_stall_reads_retrying_at_once() {
     );
     let mut seen = Vec::new();
     // Its first call reports the stall it is in; the next waits, silent.
-    assert!(matches!(
+    std::assert_matches!(
         reader.next_event().expect("live"),
         Next::Stalled(ProducerState::Retrying { since_ns }) if since_ns == since
-    ));
-    assert!(matches!(reader.next_event().expect("live"), Next::Idle));
+    );
+    std::assert_matches!(reader.next_event().expect("live"), Next::Idle);
     producer.resume(Carried::Lost);
     match reader.next_event().expect("live") {
         Next::Resumed { state } => seen.push(Seen::Resumed(state)),
@@ -222,17 +222,14 @@ fn a_device_rebound_during_a_stall_is_resumed_as_lost() {
     let mut producer = producer();
     let mut reader = attach(&mut producer, "lost");
     producer.stall(now_ns());
-    assert!(matches!(
-        reader.next_event().expect("live"),
-        Next::Stalled(_)
-    ));
+    std::assert_matches!(reader.next_event().expect("live"), Next::Stalled(_));
     producer.resume(Carried::Lost);
-    assert!(matches!(
+    std::assert_matches!(
         reader.next_event().expect("live"),
         Next::Resumed {
             state: Carried::Lost
         }
-    ));
+    );
 }
 
 #[test]
@@ -246,20 +243,20 @@ fn stalling_twice_keeps_the_first_time_and_resuming_twice_is_silent() {
         producer.producer_state(),
         ProducerState::Retrying { since_ns: first }
     );
-    assert!(matches!(
+    std::assert_matches!(
         reader.next_event().expect("live"),
         Next::Stalled(ProducerState::Retrying { since_ns }) if since_ns == first
-    ));
+    );
     producer.resume(Carried::Kept);
     producer.resume(Carried::Lost);
     assert_eq!(producer.producer_state(), ProducerState::Running);
-    assert!(matches!(
+    std::assert_matches!(
         reader.next_event().expect("live"),
         Next::Resumed {
             state: Carried::Kept
         }
-    ));
-    assert!(matches!(reader.next_event().expect("live"), Next::Idle));
+    );
+    std::assert_matches!(reader.next_event().expect("live"), Next::Idle);
 }
 
 /// A producer that resumes and publishes the moment its reader has been told of a stall, against

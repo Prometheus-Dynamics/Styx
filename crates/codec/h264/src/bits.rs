@@ -37,7 +37,7 @@ impl Bits {
     /// `ue(v)`.
     pub(super) fn ue(&mut self, v: u32) {
         let x = u64::from(v) + 1;
-        let len = 64 - x.leading_zeros();
+        let len = x.bit_width();
         self.put(0, len - 1);
         if len > 32 {
             self.put((x >> 32) as u32, len - 32);

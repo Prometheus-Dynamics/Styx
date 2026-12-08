@@ -318,7 +318,7 @@ impl CameraCounters {
 
 /// The age histogram's bucket: `i` for ages in `[2^i, 2^(i+1))` ns, saturating at the last.
 fn bucket(age_ns: u64) -> usize {
-    let log2 = 63 - (age_ns | 1).leading_zeros() as usize;
+    let log2 = (age_ns | 1).bit_width() as usize - 1;
     log2.min(AGE_BUCKETS - 1)
 }
 

@@ -1119,26 +1119,66 @@ fn copy_lines() -> Vec<String> {
 }
 
 fn camera_line(status: &CameraStatus) -> String {
+    use core::fmt::NumBuffer;
+
+    let (
+        mut b_req,
+        mut b_ach,
+        mut b_meta,
+        mut b_meas,
+        mut b_last_id,
+        mut b_delay,
+        mut b_fault,
+        mut b_exp_req,
+        mut b_exp_app,
+        mut b_gain_req,
+        mut b_gain_app,
+        mut b_mode,
+        mut b_bits,
+        mut b_ct,
+    ) = (
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+        NumBuffer::new(),
+    );
     let owner = match status.owner {
         _ if status.replay => "replay".to_string(),
         Some(backend) => backend.to_string(),
         None => "-".to_string(),
     };
-    let milli = |v: Option<u32>| v.map_or_else(|| "none".to_string(), |v| v.to_string());
-    let requested = milli(status.requested_milli);
+    let requested = status
+        .requested_milli
+        .map_or("none", |v| v.format_into(&mut b_req));
     let achieved = status
         .achieved_milli
-        .map_or_else(|| "unknown".to_string(), |v| v.to_string());
+        .map_or("unknown", |v| v.format_into(&mut b_ach));
+    let achieved_meta = status
+        .achieved_meta_milli
+        .map_or("none", |v| v.format_into(&mut b_meta));
+    let measured = status
+        .measured_milli
+        .map_or("none", |v| v.format_into(&mut b_meas));
     let reason = status
         .rate_reason()
         .map_or_else(|| "-".to_string(), |r| r.replace(' ', "_"));
     let keep = status.keep;
     let last_id = status
         .last_frame
-        .map_or_else(|| "-".to_string(), |f| f.id.to_string());
+        .map_or("-", |f| f.id.format_into(&mut b_last_id));
     let delay = status
         .next_delay
-        .map_or_else(|| "-".to_string(), |d| d.as_millis().to_string());
+        .map_or("-", |d| d.as_millis().format_into(&mut b_delay));
     let recovery = status
         .last_recovery
         .as_deref()
@@ -1161,9 +1201,7 @@ fn camera_line(status: &CameraStatus) -> String {
     let layout_refused = status
         .layout_refused
         .map_or_else(|| "-".to_string(), |r| format_layout(&r));
-    let fault = status
-        .fault
-        .map_or_else(|| "-".to_string(), |f| f.to_string());
+    let fault = status.fault.map_or("-", |f| f.format_into(&mut b_fault));
     let socket = status
         .socket
         .as_ref()
@@ -1172,27 +1210,27 @@ fn camera_line(status: &CameraStatus) -> String {
     let publish = status.publish.to_string().replace(' ', "_");
     let (exposure_requested, exposure_applied, exposure_clamp) = match &status.exposure {
         Some(exposure) => (
-            exposure.requested_us.to_string(),
+            exposure.requested_us.format_into(&mut b_exp_req),
             exposure
                 .applied_us
-                .map_or_else(|| "unknown".to_string(), |us| us.to_string()),
+                .map_or("unknown", |us| us.format_into(&mut b_exp_app)),
             exposure
                 .clamp
                 .as_ref()
                 .map_or_else(|| "-".to_string(), |c| one_line(&c.text).replace(' ', "_")),
         ),
-        None => ("-".to_string(), "-".to_string(), "-".to_string()),
+        None => ("-", "-", "-".to_string()),
     };
     let (gain_requested, gain_applied, gain_clamp) = match &status.exposure {
         Some(e) => (
-            e.gain_requested_milli.to_string(),
+            e.gain_requested_milli.format_into(&mut b_gain_req),
             e.gain_applied_milli
-                .map_or_else(|| "unknown".to_string(), |m| m.to_string()),
+                .map_or("unknown", |m| m.format_into(&mut b_gain_app)),
             e.gain_clamp
                 .as_ref()
                 .map_or_else(|| "-".to_string(), |c| one_line(&c.text).replace(' ', "_")),
         ),
-        None => ("-".to_string(), "-".to_string(), "-".to_string()),
+        None => ("-", "-", "-".to_string()),
     };
     let aaa = &status.aaa;
     let isp = &status.isp;
@@ -1209,19 +1247,19 @@ fn camera_line(status: &CameraStatus) -> String {
     let preview = &status.preview;
     let (mode, format, bits, mode_reason, mode_text) = match &status.mode {
         Some(chosen) => (
-            chosen.mode.to_string(),
+            chosen.mode.format_into(&mut b_mode),
             chosen.format.to_string(),
-            chosen.bit_depth.to_string(),
-            chosen.reason.name().to_string(),
+            chosen.bit_depth.format_into(&mut b_bits),
+            chosen.reason.name(),
             one_line(&chosen.text).replace(' ', "_"),
         ),
-        None => (
-            "-".to_string(),
-            "-".to_string(),
-            "-".to_string(),
-            "-".to_string(),
-            "-".to_string(),
-        ),
+        None => ("-", "-".to_string(), "-", "-", "-".to_string()),
+    };
+    let colour_temperature = if aaa.running {
+        aaa.colour_temperature
+            .map_or("-", |k| k.format_into(&mut b_ct))
+    } else {
+        "-"
     };
     format!(
         "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={} isp_short={} isp_fallback={} isp_left_out={} isp_switches={} isp_published={} isp_dropped={} isp_readers={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
@@ -1244,8 +1282,8 @@ fn camera_line(status: &CameraStatus) -> String {
         status.health.to_string().replace(' ', "_"),
         requested,
         achieved,
-        milli(status.achieved_meta_milli),
-        milli(status.measured_milli),
+        achieved_meta,
+        measured,
         status.rate_clamped,
         keep.keep,
         keep.kept,
@@ -1318,10 +1356,7 @@ fn camera_line(status: &CameraStatus) -> String {
             Some((r, b)) => format!("{r}/{b}"),
             None => "-".to_string(),
         }),
-        aaa_word(aaa.running, || {
-            aaa.colour_temperature
-                .map_or_else(|| "-".to_string(), |k| k.to_string())
-        }),
+        colour_temperature,
         aaa_word(aaa.running, || match aaa.awb_outside_milli {
             Some((r, b)) => format!("{r}/{b}"),
             None => "-".to_string(),

@@ -54,7 +54,7 @@ fn mulhrs(a: i16, b: i16) -> i16 {
 #[inline(always)]
 pub fn segment(x: u16) -> (usize, i16) {
     let v = x.min(WORK_MAX) + OFFSET;
-    let e = (15 - v.leading_zeros()).min(11);
+    let e = (v.bit_width() - 1).min(11);
     let t = (u32::from(v) << (14 - e)) - (1 << 14);
     (2 * (e as usize - 5) + (t >> 13).min(1) as usize, t as i16)
 }

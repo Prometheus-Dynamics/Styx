@@ -59,9 +59,15 @@ struct TurnState {
     last_ran: Option<u64>,
 }
 
-struct TurnGuard<'a> {
-    queue: &'a TurnQueue,
-    member: u64,
+type TurnGuard<'a> = core::mem::DropGuard<(&'a TurnQueue, u64), fn((&'a TurnQueue, u64))>;
+
+fn release_turn((queue, member): (&TurnQueue, u64)) {
+    let mut s = lock(&queue.state);
+    if s.holder == Some(member) {
+        s.holder = None;
+        s.last_ran = Some(member);
+        queue.cv.notify_all();
+    }
 }
 
 impl TurnQueue {
@@ -81,10 +87,7 @@ impl TurnQueue {
         let mut s = lock(&self.state);
         if s.holder.is_none() && s.waiters.is_empty() {
             s.holder = Some(member);
-            return Some(TurnGuard {
-                queue: self,
-                member,
-            });
+            return Some(core::mem::DropGuard::new((self, member), release_turn));
         }
         if !s.waiters.contains(&member) {
             s.waiters.push_back(member);
@@ -94,10 +97,7 @@ impl TurnQueue {
             if s.holder.is_none() && s.waiters.front() == Some(&member) {
                 s.waiters.pop_front();
                 s.holder = Some(member);
-                return Some(TurnGuard {
-                    queue: self,
-                    member,
-                });
+                return Some(core::mem::DropGuard::new((self, member), release_turn));
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -121,17 +121,6 @@ impl TurnQueue {
         if let Some(pos) = s.waiters.iter().position(|&id| id == member) {
             s.waiters.remove(pos);
             self.cv.notify_all();
-        }
-    }
-}
-
-impl Drop for TurnGuard<'_> {
-    fn drop(&mut self) {
-        let mut s = lock(&self.queue.state);
-        if s.holder == Some(self.member) {
-            s.holder = None;
-            s.last_ran = Some(self.member);
-            self.queue.cv.notify_all();
         }
     }
 }

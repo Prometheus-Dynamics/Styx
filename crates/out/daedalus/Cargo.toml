@@ -17,6 +17,7 @@ daedalus = [
     "dep:daedalus-dmabuf",
     "dep:daedalus-types",
     "dep:daedalus-abi",
+    "dep:styx-frame",
     "dep:styx-format",
     "dep:styx-controls",
 ]
@@ -30,7 +31,7 @@ plugin = ["daedalus", "dep:daedalus-loader"]
 orion = ["dep:orion"]
 
 [dependencies]
-styx-frame = { path = "../../core/frame" }
+styx-frame = { path = "../../core/frame", optional = true }
 styx-socket = { path = "../socket", optional = true }
 daedalus = { workspace = true, features = ["std"], optional = true }
 daedalus-dmabuf = { workspace = true, optional = true }

@@ -420,7 +420,7 @@ impl Writer {
 
     fn ue(&mut self, value: u32) -> &mut Self {
         let v = u64::from(value) + 1;
-        let len = 64 - v.leading_zeros();
+        let len = v.bit_width();
         self.u(len - 1, 0).u(len, v)
     }
 

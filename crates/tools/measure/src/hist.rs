@@ -83,7 +83,7 @@ fn bin_of(value: u64) -> usize {
     if value < 64 {
         return value as usize;
     }
-    let msb = 63 - value.leading_zeros() as usize; // >= 6
+    let msb = value.bit_width() as usize - 1; // >= 6
     let shift = msb - 5;
     let sub = ((value >> shift) & 31) as usize;
     64 + (msb - 6) * 32 + sub

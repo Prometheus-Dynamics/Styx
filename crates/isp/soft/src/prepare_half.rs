@@ -35,7 +35,7 @@ pub(crate) struct HalfPrep {
     /// Without feature `fp16` no `HalfPrep` can exist (this field has no value): the fp16
     /// paths still compile, but every match arm on `Arith::Half` is dead and drops out.
     #[cfg(not(feature = "fp16"))]
-    never: core::convert::Infallible,
+    never: !,
 }
 
 /// Lens shading without the channel gains (those change every frame; these only when the

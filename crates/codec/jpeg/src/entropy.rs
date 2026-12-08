@@ -200,7 +200,7 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
 /// The size category of `v` and its extra bits (negative values one less, T.81 F.1.2.1).
 #[inline]
 fn magnitude(v: i32) -> (u32, u32) {
-    let size = 32 - v.unsigned_abs().leading_zeros();
+    let size = v.unsigned_abs().bit_width();
     let extra = if v < 0 { v - 1 } else { v } as u32 & ((1u32 << size) - 1);
     (size, extra)
 }

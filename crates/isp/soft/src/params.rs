@@ -1,5 +1,7 @@
 //! Pipeline parameters: plain data, serde-able, one optional block per stage.
 
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};

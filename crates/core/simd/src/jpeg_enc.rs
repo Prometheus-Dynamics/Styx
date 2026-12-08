@@ -902,8 +902,7 @@ fn encode_block(
     let mut base_k = 0usize;
     loop {
         while mask != 0 {
-            #[allow(clippy::manual_isolate_lowest_one)]
-            let lsb = mask & mask.wrapping_neg();
+            let lsb = mask.isolate_lowest_one();
             let bit =
                 usize::from(DEBRUIJN_CTZ[(lsb.wrapping_mul(0x077C_B531) >> 27) as usize & 0x1F]);
             mask &= mask - 1;

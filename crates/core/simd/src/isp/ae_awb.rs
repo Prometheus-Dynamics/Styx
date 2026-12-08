@@ -2002,7 +2002,7 @@ const fn isqrt_u64_nodiv(n: u64) -> u32 {
     if n == 0 {
         return 0;
     }
-    let shift = (63 - n.leading_zeros()) & !1;
+    let shift = (n.bit_width() - 1) & !1;
     let mut bit = 1u64 << shift;
     let mut rem = n;
     let mut res = 0u64;

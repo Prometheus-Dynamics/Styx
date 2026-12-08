@@ -153,7 +153,7 @@ fn lambda(qp: u8) -> u32 {
 /// Bits of `se(v)`.
 fn se_bits(v: i32) -> u32 {
     let k = if v > 0 { 2 * v - 1 } else { -2 * v } as u32;
-    2 * (32 - (k + 1).leading_zeros()) - 1
+    2 * (k + 1).bit_width() - 1
 }
 
 fn median(a: i32, b: i32, c: i32) -> i32 {

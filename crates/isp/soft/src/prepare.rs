@@ -623,7 +623,10 @@ fn shaded_gains(
 /// `out[k] = q12(g (a[k] (1 - t[k]) + b[k] t[k]))`.
 fn q12_row(out: &mut [u16], a: &[f32], b: &[f32], t: &[f32], g: f32) {
     for (((d, &a), &b), &t) in out.iter_mut().zip(a).zip(b).zip(t) {
-        *d = q12(g * (a * (1.0 - t) + b * t));
+        let interp = a
+            .algebraic_mul(1.0_f32.algebraic_sub(t))
+            .algebraic_add(b.algebraic_mul(t));
+        *d = q12(g.algebraic_mul(interp));
     }
 }
 
