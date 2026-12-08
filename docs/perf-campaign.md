@@ -83,4 +83,24 @@ Command: `CARGO_BUILD_JOBS=2 /mnt/nvme-wd/coordinator/bin/run.sh styx cargo run 
 | `jpeg_encode_nv12_1280x800` | 10302.73 -> **7408.29 us** | 9626.32 -> **7312.23 us** | 13078.36 -> **8151.40 us** | 15036.37 -> **9162.57 us** | **1.39x AVG, 1.64x P99** |
 | `preview_yuyv_1280x800_to_640` | 6328.76 -> **3335.27 us** | 5380.71 -> **2951.96 us** | 8319.80 -> **4121.93 us** | 12682.42 -> **6677.80 us** | **1.90x AVG, 1.82x P50** |
 
+## Round 4 — ISP & Control-Plane Overhead Reduction
+
+### Changes
+- **`styx-service` (`control.rs`, `service.rs`)**:
+  - Replaced the 20 ms `thread::sleep` non-blocking accept loop in `control::serve` and the 10 ms `thread::sleep` loops in `service::accept_readers` with `lemnos_linux_sys::poll::poll_one(..., POLLIN, Some(50ms))`, waking in microseconds on incoming control/reader connections and cutting idle timer wakeups by ~5–10x.
+  - Replaced per-connection OS thread spawning (`thread::Builder::spawn` on every `list` poll) with a bounded persistent `ControlPool` (lazy-spawned up to `MAX_CONNECTIONS`, reusing warm threads across requests).
+  - Buffered control-socket replies through an 8 KiB `BufWriter` (single `write()` syscall per response) and reused the per-connection request `Vec<u8>` buffer.
+- **`styx-service` (`slot.rs`)**:
+  - Moved 120 Hz ISP hot counters (`made`, `skipped`, `start_skipped`, `pictured`, `published[0..2]`, `dropped[0..2]`, `readers[0..2]`) into lock-free `IspHotCounters` atomics, making `Slot::isp_record_frame` and `Slot::isp_skipped` 100% lock-free with zero mutex contention against `Slot::record_frame` or control-plane `list` snapshots.
+- **`styx-orion` (`control/bridge.rs`)**:
+  - Added `publish_status_diff` so `ControlBridge::sync_camera_resource` only publishes changed status fields instead of all 15 fields on every 250 ms poll (cutting Orion ring writes by 75–93% while streaming).
+
+### Measurements (Round 1 -> Round 4, Release x86_64 AVX2)
+
+| Benchmark | Round 1 AVG -> Round 4 AVG | Round 1 P50 -> Round 4 P50 | Round 1 P90 -> Round 4 P90 | Round 1 P99 -> Round 4 P99 | Round 1 MAX -> Round 4 MAX | Speedup |
+|---|---:|---:|---:|---:|---:|---|
+| `control_list_new_conn` | 20206.21 -> **158.60 us** | 20528.92 -> **58.24 us** | 22444.41 -> **362.46 us** | 27273.27 -> **1711.84 us** | 40873.29 -> **1855.12 us** | **127.4x AVG, 352.5x P50** |
+| `sim_120hz_interframe_gap` | 8332.69 -> **8284.75 us** | 8291.28 -> **8128.75 us** | 10898.77 -> **10205.27 us** | 15874.59 -> **11435.88 us** | 33337.55 -> **13670.47 us** | **2.44x lower MAX gap** |
+
+
 

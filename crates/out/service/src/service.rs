@@ -568,11 +568,14 @@ fn accept_readers(
     ask: impl Fn(mpsc::Sender<Option<(u64, styx_socket::HandshakePlan)>>) -> bool,
     attach: impl Fn(u64, styx_socket::Accepted) -> bool,
 ) {
+    use lemnos_linux_sys::poll::{POLLIN, poll_one};
+    use std::os::fd::AsFd;
+
     while !shared.shutdown.load(Ordering::Acquire) {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(_) => {
-                std::thread::sleep(Duration::from_millis(10));
+                let _ = poll_one(listener.as_fd(), POLLIN, Some(Duration::from_millis(50)));
                 continue;
             }
         };

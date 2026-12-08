@@ -80,13 +80,16 @@
 //! - `controls_seq=` on the camera's `list` line moves on every change: one move for each value any
 //!   client sets (by either name), a range that moved, the camera opened again.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::Duration;
+
+use lemnos_linux_sys::poll::{POLLIN, poll_one};
 
 use styx_controls::{Control, ControlValue, DeviceKind, Rect, Update};
 use styx_lemnos::{LayoutRefusal, SharedLayout};
@@ -116,37 +119,112 @@ pub const MAX_CONNECTIONS: usize = 8;
 /// period, after the camera opens).
 pub const SWITCH_ANSWER: Duration = Duration::from_secs(20);
 
-/// Accepts connections until shutdown, each on a thread of its own, at most [`MAX_CONNECTIONS`]
-/// at once: a `mode` switch waits for its new mode's first frame, and the other requests (a
-/// second switch among them, refused as `is switching`) are answered meanwhile.
-pub(crate) fn serve(listener: &UnixListener, shared: &Arc<Shared>) {
-    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    while !shared.shutdown.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                if open.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
-                    open.fetch_sub(1, Ordering::AcqRel);
-                    let _ = writeln!(
-                        stream,
-                        "err the control socket is busy: at most {MAX_CONNECTIONS} connections"
-                    );
-                    continue;
-                }
-                let shared = Arc::clone(shared);
-                let count = Arc::clone(&open);
-                let spawned = std::thread::Builder::new()
-                    .name("styx-control".to_string())
-                    .spawn(move || {
-                        let _ = connection(stream, &shared);
-                        count.fetch_sub(1, Ordering::AcqRel);
-                    });
-                if spawned.is_err() {
-                    open.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+struct ControlQueue {
+    streams: VecDeque<UnixStream>,
+    idle: usize,
+    workers: usize,
+}
+
+/// Bounded pool of persistent control-socket worker threads: reuses warm threads across
+/// short-lived `list`/control connections (eliminating OS thread spawn/teardown churn on periodic
+/// polling) while still allowing up to [`MAX_CONNECTIONS`] concurrent connections.
+struct ControlPool {
+    queue: Mutex<ControlQueue>,
+    wake: Condvar,
+    open: AtomicUsize,
+}
+
+impl ControlPool {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(ControlQueue {
+                streams: VecDeque::with_capacity(MAX_CONNECTIONS),
+                idle: 0,
+                workers: 0,
+            }),
+            wake: Condvar::new(),
+            open: AtomicUsize::new(0),
         }
     }
+
+    fn dispatch(self: &Arc<Self>, mut stream: UnixStream, shared: &Arc<Shared>) {
+        if self.open.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+            self.open.fetch_sub(1, Ordering::AcqRel);
+            let _ = writeln!(
+                stream,
+                "err the control socket is busy: at most {MAX_CONNECTIONS} connections"
+            );
+            return;
+        }
+        let spawn = {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.streams.push_back(stream);
+            if q.streams.len() > q.idle && q.workers < MAX_CONNECTIONS {
+                q.workers += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if spawn {
+            let pool = Arc::clone(self);
+            let shared = Arc::clone(shared);
+            let spawned = std::thread::Builder::new()
+                .name("styx-control".to_string())
+                .spawn(move || pool.worker_loop(&shared));
+            if spawned.is_err() {
+                let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                q.workers -= 1;
+                if q.workers == 0 && q.streams.pop_back().is_some() {
+                    self.open.fetch_sub(1, Ordering::AcqRel);
+                }
+                return;
+            }
+        }
+        self.wake.notify_one();
+    }
+
+    fn worker_loop(&self, shared: &Arc<Shared>) {
+        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            while let Some(stream) = q.streams.pop_front() {
+                drop(q);
+                let _ = connection(stream, shared);
+                self.open.fetch_sub(1, Ordering::AcqRel);
+                q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            }
+            if shared.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            q.idle += 1;
+            let (guard, _) = self
+                .wake
+                .wait_timeout(q, Duration::from_millis(50))
+                .unwrap_or_else(PoisonError::into_inner);
+            q = guard;
+            q.idle -= 1;
+        }
+        q.workers -= 1;
+    }
+}
+
+/// Accepts connections until shutdown using `poll` (sub-10 us wakeup, no 20 ms sleep jitter),
+/// dispatching to a warm worker pool of at most [`MAX_CONNECTIONS`] threads: a `mode` switch waits
+/// for its new mode's first frame while other requests are answered in parallel.
+pub(crate) fn serve(listener: &UnixListener, shared: &Arc<Shared>) {
+    let pool = Arc::new(ControlPool::new());
+    while !shared.shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => pool.dispatch(stream, shared),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let _ = poll_one(listener.as_fd(), POLLIN, Some(Duration::from_millis(50)));
+            }
+            Err(_) => {
+                let _ = poll_one(listener.as_fd(), POLLIN, Some(Duration::from_millis(20)));
+            }
+        }
+    }
+    pool.wake.notify_all();
 }
 
 fn connection(stream: UnixStream, shared: &Arc<Shared>) -> io::Result<()> {
@@ -154,11 +232,12 @@ fn connection(stream: UnixStream, shared: &Arc<Shared>) -> io::Result<()> {
     let idle = Duration::from_millis(shared.control_idle_ms.load(Ordering::Relaxed));
     stream.set_read_timeout(Some(idle))?;
     stream.set_write_timeout(Some(idle))?;
-    let mut writer = stream.try_clone()?;
+    let mut writer = BufWriter::with_capacity(8192, stream.try_clone()?);
     let mut reader = BufReader::new(stream.take(0));
+    let mut line = Vec::with_capacity(MAX_LINE + 1);
     loop {
         reader.get_mut().set_limit(MAX_LINE as u64 + 1);
-        let mut line = Vec::new();
+        line.clear();
         let read = reader.read_until(b'\n', &mut line)?;
         if read == 0 {
             return Ok(());
@@ -166,6 +245,7 @@ fn connection(stream: UnixStream, shared: &Arc<Shared>) -> io::Result<()> {
         if line.last() != Some(&b'\n') {
             // Either the line is too long or the peer stopped mid-line. Answer and hang up.
             writeln!(writer, "err request is longer than {MAX_LINE} bytes")?;
+            writer.flush()?;
             return Ok(());
         }
         line.pop();

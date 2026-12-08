@@ -476,7 +476,7 @@ impl ControlBridge {
                 existing.resource.set_state(snapshot.resource_state)?;
             }
             if existing.last != snapshot {
-                publish_status(&mut existing.status, &snapshot)?;
+                publish_status_diff(&mut existing.status, &existing.last, &snapshot)?;
                 existing.last = snapshot;
             }
             return Ok(());
@@ -885,6 +885,61 @@ fn publish_status(publisher: &mut Publisher, s: &StatusSnapshot) -> Result<(), C
     publisher.publish(FieldId(12), time, &preview_mbps.to_le_bytes())?;
     publisher.publish(FieldId(13), time, &s.preview_avg_frame_bytes.to_le_bytes())?;
     publisher.publish(FieldId(14), time, &preview_fps.to_le_bytes())?;
+    Ok(())
+}
+
+fn publish_status_diff(
+    publisher: &mut Publisher,
+    prev: &StatusSnapshot,
+    s: &StatusSnapshot,
+) -> Result<(), ControlBridgeError> {
+    let time = SampleTime::now();
+    let max = STATUS_MAX_PAYLOAD as usize;
+    if prev.state != s.state {
+        publisher.publish(FieldId(0), time, cut_utf8(&s.state, max).as_bytes())?;
+    }
+    if prev.owner != s.owner {
+        publisher.publish(FieldId(1), time, cut_utf8(&s.owner, max).as_bytes())?;
+    }
+    if prev.health != s.health {
+        publisher.publish(FieldId(2), time, cut_utf8(&s.health, max).as_bytes())?;
+    }
+    if prev.frames != s.frames {
+        publisher.publish(FieldId(3), time, &s.frames.to_le_bytes())?;
+    }
+    if prev.controls_seq != s.controls_seq {
+        publisher.publish(FieldId(4), time, &s.controls_seq.to_le_bytes())?;
+    }
+    if prev.isp != s.isp {
+        publisher.publish(FieldId(5), time, cut_utf8(&s.isp, max).as_bytes())?;
+    }
+    if prev.isp_3a != s.isp_3a {
+        publisher.publish(FieldId(6), time, cut_utf8(&s.isp_3a, max).as_bytes())?;
+    }
+    if prev.ae_state != s.ae_state {
+        publisher.publish(FieldId(7), time, cut_utf8(&s.ae_state, max).as_bytes())?;
+    }
+    if prev.colour_temperature != s.colour_temperature {
+        publisher.publish(FieldId(8), time, &s.colour_temperature.to_le_bytes())?;
+    }
+    if prev.recording != s.recording {
+        publisher.publish(FieldId(9), time, &[u8::from(s.recording)])?;
+    }
+    if prev.last_error != s.last_error {
+        publisher.publish(FieldId(10), time, cut_utf8(&s.last_error, max).as_bytes())?;
+    }
+    if prev.preview_bytes_per_sec != s.preview_bytes_per_sec {
+        let preview_mbps = s.preview_bytes_per_sec as f64 * 8.0 / 1_000_000.0;
+        publisher.publish(FieldId(11), time, &s.preview_bytes_per_sec.to_le_bytes())?;
+        publisher.publish(FieldId(12), time, &preview_mbps.to_le_bytes())?;
+    }
+    if prev.preview_avg_frame_bytes != s.preview_avg_frame_bytes {
+        publisher.publish(FieldId(13), time, &s.preview_avg_frame_bytes.to_le_bytes())?;
+    }
+    if prev.preview_achieved_fps_milli != s.preview_achieved_fps_milli {
+        let preview_fps = s.preview_achieved_fps_milli as f64 / 1000.0;
+        publisher.publish(FieldId(14), time, &preview_fps.to_le_bytes())?;
+    }
     Ok(())
 }
 

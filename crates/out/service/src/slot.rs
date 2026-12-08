@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -417,6 +417,19 @@ struct NativePrefs {
 }
 
 /// One camera's slot: its settings, its current selection, its status and its command queue.
+/// Lock-free per-frame ISP counters updated on the 120 Hz ISP and capture threads so they never
+/// contend with `Slot::status` mutex acquisitions from control-socket `list` snapshots.
+#[derive(Debug, Default)]
+struct IspHotCounters {
+    made: AtomicU64,
+    skipped: AtomicU64,
+    start_skipped: AtomicU64,
+    pictured: AtomicBool,
+    published: [AtomicU64; 2],
+    dropped: [AtomicU64; 2],
+    readers: [AtomicUsize; 2],
+}
+
 #[derive(Debug)]
 pub struct Slot {
     pub id: String,
@@ -424,6 +437,7 @@ pub struct Slot {
     /// The backend's listing for this camera, `None` while no scan lists it.
     pub selection: Mutex<Option<Selected>>,
     pub status: Mutex<CameraStatus>,
+    isp_hot: IspHotCounters,
     pub commands: Sender<Command>,
     /// Set to end a backoff wait early (a control request, or shutdown).
     pub wake: AtomicBool,
@@ -582,6 +596,7 @@ impl Slot {
             settings,
             selection: Mutex::new(None),
             status: Mutex::new(status),
+            isp_hot: IspHotCounters::default(),
             commands,
             wake: AtomicBool::new(false),
             isp_route: Mutex::new(None),
@@ -600,8 +615,16 @@ impl Slot {
 
     /// A copy of the camera's status.
     pub fn snapshot(&self) -> CameraStatus {
-        #[allow(unused_mut)]
         let mut status = lock(&self.status).clone();
+        status.isp.made = self.isp_hot.made.load(Ordering::Relaxed);
+        status.isp.skipped = self.isp_hot.skipped.load(Ordering::Relaxed);
+        status.isp.start_skipped = self.isp_hot.start_skipped.load(Ordering::Relaxed);
+        status.isp.pictured = self.isp_hot.pictured.load(Ordering::Relaxed);
+        for k in 0..2 {
+            status.isp.published[k] = self.isp_hot.published[k].load(Ordering::Relaxed);
+            status.isp.dropped[k] = self.isp_hot.dropped[k].load(Ordering::Relaxed);
+            status.isp.readers[k] = self.isp_hot.readers[k].load(Ordering::Relaxed);
+        }
         #[cfg(feature = "preview")]
         if let Some(preview) = &self.preview {
             status.preview = preview.status();
@@ -976,6 +999,7 @@ impl Slot {
 
     /// An attempt's ISP thread starts: this attempt's switches start from zero.
     pub(crate) fn isp_starting(&self, asked: IspMode) {
+        self.isp_hot.pictured.store(false, Ordering::Release);
         let mut status = lock(&self.status);
         status.isp.asked = asked;
         status.isp.active = None;
@@ -997,6 +1021,8 @@ impl Slot {
     }
 
     pub(crate) fn isp_stopped(&self) {
+        self.isp_hot.readers[0].store(0, Ordering::Relaxed);
+        self.isp_hot.readers[1].store(0, Ordering::Relaxed);
         let mut status = lock(&self.status);
         status.isp.active = None;
         status.isp.readers = [0; 2];
@@ -1040,41 +1066,34 @@ impl Slot {
     }
 
     pub(crate) fn isp_skipped(&self) {
-        let mut status = lock(&self.status);
-        status.isp.skipped += 1;
-        if !status.isp.pictured {
-            status.isp.start_skipped += 1;
+        self.isp_hot.skipped.fetch_add(1, Ordering::Relaxed);
+        if !self.isp_hot.pictured.load(Ordering::Acquire) {
+            self.isp_hot.start_skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Records one raw frame through the ISP thread together with any output publication outcomes
-    /// (`[output 0, output 1]` as `Some((dropped, readers))`) under a single `status` lock.
+    /// (`[output 0, output 1]` as `Some((dropped, readers))`) completely lock-free via atomics.
     pub(crate) fn isp_record_frame(&self, made: bool, published: [Option<(bool, usize)>; 2]) {
-        let mut status = lock(&self.status);
-        let isp = &mut status.isp;
         for (k, outcome) in published.into_iter().enumerate() {
-            if let Some((dropped, readers)) = outcome
-                && let (Some(pub_count), Some(lost), Some(now)) = (
-                    isp.published.get_mut(k),
-                    isp.dropped.get_mut(k),
-                    isp.readers.get_mut(k),
-                )
-            {
+            if let Some((dropped, readers)) = outcome {
                 if dropped {
-                    *lost += 1;
+                    self.isp_hot.dropped[k].fetch_add(1, Ordering::Relaxed);
                 } else {
-                    *pub_count += 1;
+                    self.isp_hot.published[k].fetch_add(1, Ordering::Relaxed);
                 }
-                *now = readers;
+                self.isp_hot.readers[k].store(readers, Ordering::Relaxed);
             }
         }
         if made {
-            isp.made += 1;
-            isp.pictured = true;
+            self.isp_hot.made.fetch_add(1, Ordering::Relaxed);
+            if !self.isp_hot.pictured.load(Ordering::Relaxed) {
+                self.isp_hot.pictured.store(true, Ordering::Release);
+            }
         } else {
-            isp.skipped += 1;
-            if !isp.pictured {
-                isp.start_skipped += 1;
+            self.isp_hot.skipped.fetch_add(1, Ordering::Relaxed);
+            if !self.isp_hot.pictured.load(Ordering::Acquire) {
+                self.isp_hot.start_skipped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
