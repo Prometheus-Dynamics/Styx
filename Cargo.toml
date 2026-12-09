@@ -51,25 +51,25 @@ shm-ring-doorbell = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git",
 shm-ring-buffers = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
 shm-ring-holds = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
 shm-fdpass = { git = "https://github.com/Prometheus-Dynamics/Lemnos.git", rev = "79ad3f3c539b2bc716cdc4b8df5d3f8b85b2a479" }
-daedalus = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-dmabuf = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-abi = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-cpu-plugin = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-registry = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-runner = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-wgpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-daedalus-wgpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "b0068fbc5ff4af1e08465a95166dc348cd913c69" }
-orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "fd4bcac2db14d62e8f1105835bcd408bc1af57ed", default-features = false }
-orion-broker = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "fd4bcac2db14d62e8f1105835bcd408bc1af57ed" }
-orion-broker-buffers = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "fd4bcac2db14d62e8f1105835bcd408bc1af57ed" }
-orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "fd4bcac2db14d62e8f1105835bcd408bc1af57ed" }
-orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "fd4bcac2db14d62e8f1105835bcd408bc1af57ed" }
-orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "fd4bcac2db14d62e8f1105835bcd408bc1af57ed" }
+daedalus = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-dmabuf = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-abi = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-cpu-plugin = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-registry = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-runner = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-wgpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+daedalus-wgpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "d60aa54e76a31fd1e077ad2e74c6a65d8a7a65b0" }
+orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "8b48714bad54f23275adcc2c09cd466f845b6c2e", default-features = false }
+orion-broker = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "8b48714bad54f23275adcc2c09cd466f845b6c2e" }
+orion-broker-buffers = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "8b48714bad54f23275adcc2c09cd466f845b6c2e" }
+orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "8b48714bad54f23275adcc2c09cd466f845b6c2e" }
+orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "8b48714bad54f23275adcc2c09cd466f845b6c2e" }
+orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "8b48714bad54f23275adcc2c09cd466f845b6c2e" }
 # Tests only: a test's own scratch folder, removed when the test ends (passed or panicked). Never
 # a normal dependency: no product code writes temporary files.
 tempfile = "3"
