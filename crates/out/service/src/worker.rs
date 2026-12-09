@@ -424,19 +424,32 @@ fn config_mode(settings: &CameraConfig) -> String {
 fn switched(slot: &Slot, asked: Switch, generation: Option<u64>) {
     slot.switched();
     let status = slot.snapshot();
+    let measured = || {
+        status
+            .achieved_milli
+            .filter(|&m| m > 0)
+            .map_or_else(|| "-".to_string(), crate::mode::fps_text)
+    };
     let (index, fps, format) = match &status.mode {
+        // A V4L2 mode names no rate when the driver keeps its own (`achieved_fps_milli` 0), nor a
+        // line when the driver lists no size that holds it (`u16::MAX`).
         Some(chosen) => (
-            chosen.mode.to_string(),
-            crate::mode::fps_text(chosen.achieved_fps_milli),
+            if chosen.mode == u16::MAX {
+                "-".to_string()
+            } else {
+                chosen.mode.to_string()
+            },
+            if chosen.achieved_fps_milli == 0 {
+                measured()
+            } else {
+                crate::mode::fps_text(chosen.achieved_fps_milli)
+            },
             chosen.format.to_string(),
         ),
         // A V4L2 node: its rate is known once frames have been counted, `-` until then.
         None => (
             "-".to_string(),
-            status
-                .achieved_milli
-                .filter(|&m| m > 0)
-                .map_or_else(|| "-".to_string(), crate::mode::fps_text),
+            measured(),
             // A format left out keeps the config's (`effective`).
             asked.ask.format.map_or_else(
                 || {
@@ -750,16 +763,17 @@ fn open<R>(
             let probed = styx_v4l2::probe_node(std::path::Path::new(&selection.key))
                 .ok()
                 .flatten();
-            if let Some(device) = probed.as_ref() {
-                slot.set_sizes(crate::mode::SizeLine::of(device));
-            }
+            let lines = probed
+                .as_ref()
+                .map(crate::mode::SizeLine::of)
+                .unwrap_or_default();
             let explicit_size =
                 settings.width.is_some_and(|w| w > 0) && settings.height.is_some_and(|h| h > 0);
-            let (code, width, height, chosen_interval) =
+            let (code, width, height, chosen_interval, how) =
                 if settings.format.is_some() && explicit_size {
                     let code = format_of(selection, settings)?;
                     let (width, height) = size_of(selection, settings)?;
-                    (code, width, height, None)
+                    (code, width, height, None, "configured")
                 } else if let Some(device) = probed.as_ref()
                     && let Some(chosen) = choose_v4l2_mode(device, settings, &selection.id)?
                 {
@@ -767,11 +781,17 @@ fn open<R>(
                         "styx-service: camera {}: v4l2 auto mode {} {}x{}",
                         slot.id, chosen.code, chosen.width, chosen.height
                     );
-                    (chosen.code, chosen.width, chosen.height, chosen.interval)
+                    (
+                        chosen.code,
+                        chosen.width,
+                        chosen.height,
+                        chosen.interval,
+                        "chosen automatically",
+                    )
                 } else {
                     let code = format_of(selection, settings)?;
                     let (width, height) = size_of(selection, settings)?;
-                    (code, width, height, None)
+                    (code, width, height, None, "configured")
                 };
             let mut config = StreamConfig::new(code, width, height);
             if let Some(buffers) = settings.buffers {
@@ -781,8 +801,19 @@ fn open<R>(
                 .fps_milli
                 .and_then(|fps| Interval::new(1_000, fps))
                 .or(chosen_interval);
+            let chosen = v4l2_selection(
+                &lines,
+                (code, width, height),
+                settings.fps_milli,
+                config.interval,
+                how,
+            );
+            if probed.is_some() {
+                slot.set_sizes(lines);
+            }
             let mut capture =
                 V4l2Capture::start(&selection.key, config).map_err(|e| e.to_string())?;
+            slot.set_mode(chosen);
             Ok(run(&mut capture, None))
         }
     }
@@ -909,6 +940,46 @@ fn size_of(selection: &Selected, settings: &CameraConfig) -> Result<(u32, u32), 
             "camera {} needs width and height in the config for {}",
             selection.id, selection.owner
         )),
+    }
+}
+
+/// The status of a V4L2 stream's mode: its line in `modes` (`u16::MAX` when the driver lists no
+/// size that holds it), format, bits and rate, with `how` it was picked in the text.
+fn v4l2_selection(
+    lines: &[crate::mode::SizeLine],
+    (code, width, height): (FourCc, u32, u32),
+    requested_fps_milli: Option<u32>,
+    interval: Option<Interval>,
+    how: &str,
+) -> Selection {
+    let line = lines.iter().find(|line| {
+        line.format == code
+            && (line.min.0..=line.max.0).contains(&width)
+            && (line.min.1..=line.max.1).contains(&height)
+    });
+    let achieved_fps_milli = interval.map_or(0, |i| {
+        u32::try_from(u64::from(i.denominator.get()) * 1_000 / u64::from(i.numerator.get()))
+            .unwrap_or(u32::MAX)
+    });
+    let rate = if achieved_fps_milli == 0 {
+        "the driver's default rate".to_string()
+    } else {
+        format!(
+            "{}.{:03} fps",
+            achieved_fps_milli / 1000,
+            achieved_fps_milli % 1000
+        )
+    };
+    Selection {
+        mode: line.map_or(u16::MAX, |line| line.index),
+        format: code,
+        // A compressed format has no sample depth of its own; its pictures are 8-bit.
+        bit_depth: line.and_then(|line| line.bits).unwrap_or(8),
+        requested_fps_milli: requested_fps_milli.unwrap_or(0),
+        achieved_fps_milli,
+        readout_ps: 0,
+        reason: styx_native_run::Reason::Exact,
+        text: format!("v4l2 {how}: {code} {width}x{height} at {rate}"),
     }
 }
 

@@ -11,7 +11,7 @@
 //! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. value=..` line per standard control the camera has, one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
-//! | `frame <id>` | `frame id=.. timestamp_ns=.. exposure_us=.. gain_milli=..` for the last frame, then `ok` (`err` before any frame) |
+//! | `frame <id>` | `frame id=.. timestamp_ns=.. exposure_us=.. gain_milli=.. format=..` for the last frame (`format` is the mode's, `-` before one is known), then `ok` (`err` before any frame) |
 //! | `set <id> <control> <value> <frame>` | `ok` once the backend took the update. `<value>` is a number, `auto`, `on` or `off`. The update applies from `<frame>`. With `aaa`, `<control>` may also be one of the 3A loop's (`ae`, `ev`, `ae_exposure_max_us`, `ae_gain_max`, `awb`, `red_gain`, `blue_gain`, `colour_temperature`, `flicker`, `brightness`: from the next frame the loop processes); `exposure` and `gain` with a number are manual from `<frame>`, and `auto` gives them back to the loop |
 //! | `set <id> rotation <0\|90\|180\|270> 0` | the processed pictures turned clockwise (`isp <id> rotation=..`; the processed sockets end as reconfigured), then `ok` |
 //! | `set <id> colour <colour\|mono> 0` | the processed pictures in colour or in luma only (the ISP's colour matrix; no copy, no reconnect), then `ok` |
@@ -1254,11 +1254,16 @@ fn parse_device_id(text: &str) -> Option<u32> {
 }
 
 fn frame(slot: &Slot) -> Vec<String> {
-    match slot.snapshot().last_frame {
+    let status = slot.snapshot();
+    match status.last_frame {
         Some(f) => vec![
             format!(
-                "frame id={} timestamp_ns={} exposure_us={} gain_milli={}",
-                f.id, f.timestamp_ns, f.exposure_us, f.gain_milli
+                "frame id={} timestamp_ns={} exposure_us={} gain_milli={} format={}",
+                f.id,
+                f.timestamp_ns,
+                f.exposure_us,
+                f.gain_milli,
+                OptDisplay(status.mode.as_ref().map(|c| c.format), "-")
             ),
             "ok".to_string(),
         ],
@@ -1677,7 +1682,14 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
         keep.reclaimed,
         keep.reserve_cuts,
         RateReasonWord(status),
-        OptDisplay(status.mode.as_ref().map(|c| c.mode), "-"),
+        OptDisplay(
+            status
+                .mode
+                .as_ref()
+                .map(|c| c.mode)
+                .filter(|&m| m != u16::MAX),
+            "-"
+        ),
         OptDisplay(status.mode.as_ref().map(|c| c.format), "-"),
         OptDisplay(status.mode.as_ref().map(|c| c.bit_depth), "-"),
         status.mode.as_ref().map_or("-", |c| c.reason.name()),

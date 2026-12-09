@@ -246,6 +246,30 @@ fn modes_lists_a_v4l2_nodes_sizes_with_the_one_it_runs_marked() {
     );
     println!("proof: v4l2 modes on {}: {answer:?}", device.path.display());
 
+    // The camera's status names the mode it runs and its format (DEV-ROUND-1: a V4L2 camera's
+    // line said `mode=- format=- bits=-`), and so does its last frame.
+    let listed = ask(&control, "list");
+    let line = listed
+        .iter()
+        .find(|l| l.starts_with(&format!("camera {id} ")))
+        .unwrap_or_else(|| panic!("no line for {id}: {listed:?}"));
+    assert!(
+        !line.contains(" mode=- ")
+            && line.contains(" format=YUYV ")
+            && line.contains(" mode_text=v4l2"),
+        "{line}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let frame = loop {
+        let answer = ask(&control, &format!("frame {id}"));
+        if answer.last().map(String::as_str) == Some("ok") {
+            break answer;
+        }
+        assert!(Instant::now() < deadline, "no frame: {answer:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(frame[0].ends_with(" format=YUYV"), "{frame:?}");
+
     // A size the node does not list is refused with words, and the camera runs on.
     let mut frames = reader(dir.path(), &id);
     assert_eq!(next_size(&mut frames), (width, height));
@@ -272,8 +296,11 @@ fn modes_lists_a_v4l2_nodes_sizes_with_the_one_it_runs_marked() {
     let (w2, h2) = (sizes[1].width, sizes[1].height);
     let switched = ask(&control, &format!("mode {id} {w2}x{h2}"));
     assert_eq!(switched.len(), 2, "{switched:?}");
+    // The mode is the size's line in `modes`; the rate is the driver's, `-` until counted.
     assert!(
-        switched[0].starts_with(&format!("switched mode=- size={w2}x{h2} fps=-"))
+        switched[0].starts_with("switched mode=")
+            && !switched[0].starts_with("switched mode=-")
+            && switched[0].contains(&format!(" size={w2}x{h2} "))
             && switched[0].contains(" format=YUYV "),
         "{switched:?}"
     );
