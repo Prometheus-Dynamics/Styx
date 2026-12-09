@@ -81,17 +81,21 @@ pub struct SourceConfig {
         description = "Deliver newest frame (true) or every queued frame in order (false)"
     )]
     pub latest: bool,
-    /// Bounded wait on the ring doorbell in milliseconds when no frame is immediately ready.
-    /// Zero polls non-blockingly.
+    /// Bounded wait on the ring doorbell in milliseconds when no frame is immediately ready. The
+    /// doorbell ends the wait as soon as a frame comes, so a longer bound adds no delay. Zero
+    /// polls non-blockingly: a host that steps the graph in a loop then spins a core.
     #[port(
-        default = 0,
+        default = 16,
         min = 0,
         max = 5000,
         unit = "ms",
-        description = "Max ring doorbell wait when no frame is ready (0 = non-blocking)"
+        description = "Max ring doorbell wait when no frame is ready (0 = non-blocking, spins under auto-step)"
     )]
     pub wait_ms: u64,
 }
+
+/// The default `wait_ms` of the ring sources: two frame periods at 120 fps, one at 60 fps.
+const DEFAULT_WAIT_MS: u64 = 16;
 
 impl Default for SourceConfig {
     fn default() -> Self {
@@ -99,7 +103,7 @@ impl Default for SourceConfig {
             socket: String::new(),
             second_socket: String::new(),
             latest: true,
-            wait_ms: 0,
+            wait_ms: DEFAULT_WAIT_MS,
         }
     }
 }
@@ -336,15 +340,27 @@ pub struct StereoSourceConfig {
     )]
     pub latest: bool,
     /// Bounded wait on the ring doorbells in milliseconds when no aligned pair is immediately
-    /// ready. Zero polls non-blockingly.
+    /// ready. A doorbell ends the wait as soon as a frame comes. Zero polls non-blockingly: a host
+    /// that steps the graph in a loop then spins a core.
     #[port(
-        default = 0,
+        default = 16,
         min = 0,
         max = 5000,
         unit = "ms",
-        description = "Max ring doorbell wait when no stereo pair is ready (0 = non-blocking)"
+        description = "Max ring doorbell wait when no stereo pair is ready (0 = non-blocking, spins under auto-step)"
     )]
     pub wait_ms: u64,
+    /// Frames each camera may keep waiting for its partner (1 to 4). One pairs a partner that
+    /// comes less than one of its frame periods late; a later partner (a USB camera beside a CSI
+    /// one) needs 2. Each waiting frame is a buffer held on that camera's ring: a ring cuts off a
+    /// reader that holds more than its reserve leaves, so raise this only for rings that allow it.
+    #[port(
+        default = 1,
+        min = 1,
+        max = 4,
+        description = "Frames each camera keeps waiting for its partner (2 for a partner over one frame period late; each holds a ring buffer)"
+    )]
+    pub history: u64,
 }
 
 impl Default for StereoSourceConfig {
@@ -354,7 +370,8 @@ impl Default for StereoSourceConfig {
             right_socket: String::new(),
             max_skew_ns: DEFAULT_MAX_SKEW_NS,
             latest: true,
-            wait_ms: 0,
+            wait_ms: DEFAULT_WAIT_MS,
+            history: 1,
         }
     }
 }
@@ -467,6 +484,8 @@ fn stereo_source(
 
     let conn = state.connected.as_mut().expect("connected above");
     conn.feed.set_max_skew_ns(config.max_skew_ns);
+    conn.feed
+        .set_history(usize::try_from(config.history).unwrap_or(usize::MAX));
     let mut result = read_once(&mut conn.feed, config.latest);
     if matches!(result, Ok(None)) && config.wait_ms > 0 {
         let deadline = Instant::now() + Duration::from_millis(config.wait_ms);

@@ -216,7 +216,7 @@ fn stereo_cdylib_source_allocates_nothing_and_copies_nothing(
             ]
           }}
         }}"#,
-        common::stereo_source_consts_json(&sock_l, &sock_r, 4_000_000, true, 0)
+        common::stereo_source_consts_json(&sock_l, &sock_r, 4_000_000, true, 0, 1)
     );
     let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
     let graph = GraphDoc::parse(&graph_json).expect("parse").graph;

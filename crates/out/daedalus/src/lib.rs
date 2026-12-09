@@ -43,7 +43,9 @@ pub use gpu::{GpuOptions, group_of_node, open_error_status, open_error_status_wi
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
 pub use gpu::{fault_code_text, fault_status, fault_text};
 #[cfg(all(feature = "ring", target_os = "linux"))]
-pub use ring::{PairedFeed, PairedStats, StereoFeed, StereoStats, latest_value, next_value};
+pub use ring::{
+    PairedFeed, PairedStats, STEREO_HISTORY_MAX, StereoFeed, StereoStats, latest_value, next_value,
+};
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
 pub use styx_frame::{FrameProgressRef, ProgressState, ProgressWait};
 #[cfg(all(feature = "wgpu", target_os = "linux"))]

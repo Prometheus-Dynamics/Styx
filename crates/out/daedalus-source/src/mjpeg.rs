@@ -416,12 +416,10 @@ fn run_worker(url: HttpUrl, format: OutputFormat, shared: Arc<Shared>) {
     let mut decoder = DecoderPool::new(format);
     let mut jpeg_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut delay = RETRY_FIRST;
-    let mut ever_connected = false;
 
     while !shared.stop.load(Ordering::Acquire) {
         match stream_once(&url, &mut decoder, &mut jpeg_buf, &shared) {
             StreamOutcome::SnapshotDelivered => {
-                ever_connected = true;
                 delay = RETRY_FIRST;
             }
             StreamOutcome::Reconnect { had_frames } => {
@@ -429,12 +427,10 @@ fn run_worker(url: HttpUrl, format: OutputFormat, shared: Arc<Shared>) {
                     break;
                 }
                 if had_frames {
-                    ever_connected = true;
                     delay = RETRY_FIRST;
                 }
-                if ever_connected || had_frames {
-                    record_reconnect(&shared);
-                }
+                // Every retry counts, a server never reached included: the backoff stays visible.
+                record_reconnect(&shared);
                 sleep_stop(&shared, delay);
                 delay = (delay * 2).min(RETRY_CAP);
             }
@@ -921,5 +917,27 @@ mod tests {
             Some(&[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9][..])
         );
         assert_eq!(trim_jpeg_markers(&[0x00, 0x01]), None);
+    }
+
+    /// A server never reached still counts its retries, so the backoff shows in `reconnects`.
+    #[test]
+    fn counts_retries_to_a_server_never_reached() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("addr").port()
+        };
+        let url = HttpUrl::parse(&format!("http://127.0.0.1:{port}/stream.mjpg")).expect("url");
+        let client = MjpegClient::start(url, OutputFormat::parse("grey").expect("format"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut reconnects = 0;
+        while reconnects < 2 && Instant::now() < deadline {
+            let (frame, stats) = client.pop(true, 50);
+            assert!(frame.is_none());
+            reconnects = stats.reconnects;
+        }
+        assert!(
+            reconnects >= 2,
+            "{reconnects} retries counted in 3 s to a refused port"
+        );
     }
 }

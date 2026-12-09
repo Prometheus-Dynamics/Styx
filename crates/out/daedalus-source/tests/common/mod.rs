@@ -191,6 +191,7 @@ pub fn stereo_source_consts_json(
     max_skew_ns: u64,
     latest: bool,
     wait_ms: u64,
+    history: u64,
 ) -> String {
     let fields = [
         format!(
@@ -204,6 +205,7 @@ pub fn stereo_source_consts_json(
         format!(r#"{{"name": "max_skew_ns", "value": {{"type": "int", "value": {max_skew_ns}}}}}"#),
         format!(r#"{{"name": "latest", "value": {{"type": "bool", "value": {latest}}}}}"#),
         format!(r#"{{"name": "wait_ms", "value": {{"type": "int", "value": {wait_ms}}}}}"#),
+        format!(r#"{{"name": "history", "value": {{"type": "int", "value": {history}}}}}"#),
     ];
     format!(
         r#"{{"config": {{"type": "struct", "value": [{}]}}}}"#,

@@ -221,9 +221,10 @@ impl PairedFeed {
 pub struct StereoStats {
     /// Timestamp-aligned `(left, right)` pairs matched within `max_skew_ns`.
     pub paired: u64,
-    /// Left frames dropped because `right` was newer by more than `max_skew_ns`.
+    /// Left frames let go unpaired: no right frame within `max_skew_ns` can still come for them,
+    /// or a closer left frame was kept for the right frame expected next.
     pub left_dropped: u64,
-    /// Right frames dropped because `left` was newer by more than `max_skew_ns`.
+    /// Right frames let go unpaired, as [`StereoStats::left_dropped`] for the right camera.
     pub right_dropped: u64,
     /// Older aligned pairs discarded by [`StereoFeed::latest_pair`] when a newer pair was ready.
     pub superseded: u64,
@@ -231,40 +232,212 @@ pub struct StereoStats {
     pub last_skew_ns: u64,
 }
 
+/// The most frames a camera of a [`StereoFeed`] may keep waiting for a partner
+/// ([`StereoFeed::set_history`]).
+pub const STEREO_HISTORY_MAX: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Eye {
+    Left,
+    Right,
+}
+
+/// One camera of a [`StereoFeed`]: its reader, the frames it keeps waiting for a partner (oldest
+/// first), and its frame times so far.
+struct EyeState {
+    reader: Reader,
+    waiting: [Option<Frame>; STEREO_HISTORY_MAX],
+    /// How many of `waiting` may be used, 1 to [`STEREO_HISTORY_MAX`].
+    depth: usize,
+    /// The newest frame time seen on this camera.
+    last_ns: Option<u64>,
+    /// The camera's frame period, estimated from its frame times; 0 until two frames are seen.
+    period_ns: u64,
+}
+
+impl EyeState {
+    fn new(reader: Reader) -> Self {
+        Self {
+            reader,
+            waiting: [const { None }; STEREO_HISTORY_MAX],
+            depth: 1,
+            last_ns: None,
+            period_ns: 0,
+        }
+    }
+
+    fn running(&self) -> bool {
+        matches!(self.reader.producer(), ProducerState::Running)
+    }
+
+    /// Follows the frame period from successive frame times. A gap of more than 1.5 periods (a
+    /// dropped frame, a stall) is passed over, so the period stays the camera's own.
+    fn observe(&mut self, t: u64) {
+        if let Some(last) = self.last_ns
+            && t > last
+        {
+            let delta = t - last;
+            if self.period_ns == 0 {
+                self.period_ns = delta;
+            } else if delta < self.period_ns + self.period_ns / 2 {
+                self.period_ns = (self.period_ns * 3 + delta) / 4;
+            }
+        }
+        if self.last_ns.is_none_or(|last| t > last) {
+            self.last_ns = Some(t);
+        }
+    }
+
+    fn waiting_len(&self) -> usize {
+        self.waiting.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// Lets go every waiting frame older than `before_ns`; returns how many.
+    fn drop_older_than(&mut self, before_ns: u64) -> u64 {
+        let mut dropped = 0;
+        for slot in &mut self.waiting {
+            if slot
+                .as_ref()
+                .is_some_and(|frame| frame.lease().timestamp_ns() < before_ns)
+            {
+                *slot = None;
+                dropped += 1;
+            }
+        }
+        self.compact();
+        dropped
+    }
+
+    /// Lets go every waiting frame; returns how many.
+    fn clear(&mut self) -> u64 {
+        let mut dropped = 0;
+        for slot in &mut self.waiting {
+            if slot.take().is_some() {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    /// The waiting frame closest in time to `t` within `max_skew_ns`, taken out.
+    fn take_match(&mut self, t: u64, max_skew_ns: u64) -> Option<Frame> {
+        let mut best: Option<(usize, u64)> = None;
+        for (i, slot) in self.waiting.iter().enumerate() {
+            if let Some(frame) = slot {
+                let skew = frame.lease().timestamp_ns().abs_diff(t);
+                if skew <= max_skew_ns && best.is_none_or(|(_, b)| skew < b) {
+                    best = Some((i, skew));
+                }
+            }
+        }
+        let (i, _) = best?;
+        let frame = self.waiting[i].take();
+        self.compact();
+        frame
+    }
+
+    /// Keeps the waiting frames in time order with the empty slots last.
+    fn compact(&mut self) {
+        let mut write = 0;
+        for read in 0..STEREO_HISTORY_MAX {
+            if self.waiting[read].is_some() {
+                if read != write {
+                    self.waiting.swap(read, write);
+                }
+                write += 1;
+            }
+        }
+    }
+
+    /// Adds `frame`, the newest of this camera, to the waiting frames. The partner's frames are
+    /// expected at `partner_last_ns + k * partner_period_ns` (slot `k`, 1 the next to come); one
+    /// frame waits per slot, the closest to its time, for the first `depth` slots. A frame for a
+    /// later slot waits only once the oldest waiting frame's partner is overdue (its slot more than
+    /// `depth` slots back), and then takes the oldest's place. With the partner's period not known
+    /// yet, only the newest frame waits. Returns how many frames were let go.
+    fn push_waiting(
+        &mut self,
+        frame: Frame,
+        partner_last_ns: Option<u64>,
+        partner_period_ns: u64,
+    ) -> u64 {
+        let t = frame.lease().timestamp_ns();
+        let len = self.waiting_len();
+        let (Some(base), true) = (partner_last_ns, partner_period_ns > 0) else {
+            let dropped = self.clear();
+            self.waiting[0] = Some(frame);
+            return dropped;
+        };
+        let period = partner_period_ns;
+        let slot = |x: u64| ((x.saturating_sub(base) + period / 2) / period).max(1);
+        let k = slot(t);
+        if let Some(newest) = len.checked_sub(1).and_then(|i| self.waiting[i].as_ref()) {
+            let prev = newest.lease().timestamp_ns();
+            if slot(prev) == k {
+                let target = base + k * period;
+                // The new frame takes the slot only when it is closer to the expected time.
+                if t.abs_diff(target) < prev.abs_diff(target) {
+                    self.waiting[len - 1] = Some(frame);
+                }
+                return 1;
+            }
+        }
+        if len < self.depth {
+            self.waiting[len] = Some(frame);
+            return 0;
+        }
+        let oldest_slot = self.waiting[0]
+            .as_ref()
+            .map_or(k, |frame| slot(frame.lease().timestamp_ns()));
+        if k.saturating_sub(oldest_slot) <= self.depth as u64 {
+            // Every waiting frame's partner can still come first: this one goes.
+            return 1;
+        }
+        self.waiting[0] = None;
+        self.compact();
+        let len = self.waiting_len();
+        self.waiting[len] = Some(frame);
+        1
+    }
+}
+
 /// Pairs frames from two independent Styx camera ring readers (`left` and `right`) by
 /// `CLOCK_MONOTONIC` capture timestamp skew (`|t_left - t_right| <= max_skew_ns`) with zero pixel
 /// copies and zero steady-state heap allocations.
 ///
-/// The two rings remain separate with independent buffer pools and reserves. At most one unmatched
-/// frame is ever held across the two rings (never both simultaneously, since holding both either
-/// pairs them or drops the older one immediately).
+/// The two cameras need not run at one rate or reach the rings at one delay: a USB camera's frame
+/// comes tens of milliseconds after its capture time, while a CSI camera's frame of that moment
+/// is already out. So each camera keeps frames waiting for a partner, at most one for each
+/// partner frame expected next (the partner's newest time plus whole periods), and lets a frame
+/// go as soon as no partner within the skew can still come for it: the partner has a newer frame
+/// past the skew. The rings stay separate, each with its own pool and reserve.
+///
+/// How many frames may wait ([`StereoFeed::set_history`], 1 by default) is bounded by the ring:
+/// a ring cuts off a reader whose held frames, with the frames its consumers still hold and the
+/// ring's own newest frame, pass `buffers - reserve`. One waiting frame pairs a partner that comes
+/// less than one of its own periods late; a partner later than that needs two.
 pub struct StereoFeed {
-    left: Reader,
-    right: Reader,
+    left: EyeState,
+    right: EyeState,
     max_skew_ns: u64,
-    pending_left: Option<Frame>,
-    pending_right: Option<Frame>,
     stats: StereoStats,
 }
 
 impl fmt::Debug for StereoFeed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let times = |eye: &EyeState| {
+            let mut out = [None; STEREO_HISTORY_MAX];
+            for (o, slot) in out.iter_mut().zip(&eye.waiting) {
+                *o = slot.as_ref().map(|frame| frame.lease().timestamp_ns());
+            }
+            out
+        };
         f.debug_struct("StereoFeed")
             .field("max_skew_ns", &self.max_skew_ns)
-            .field(
-                "pending_left_ns",
-                &self
-                    .pending_left
-                    .as_ref()
-                    .map(|frame| frame.lease().timestamp_ns()),
-            )
-            .field(
-                "pending_right_ns",
-                &self
-                    .pending_right
-                    .as_ref()
-                    .map(|frame| frame.lease().timestamp_ns()),
-            )
+            .field("left_waiting_ns", &times(&self.left))
+            .field("right_waiting_ns", &times(&self.right))
+            .field("left_period_ns", &self.left.period_ns)
+            .field("right_period_ns", &self.right.period_ns)
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
@@ -275,11 +448,9 @@ impl StereoFeed {
     /// differ by at most `max_skew_ns` nanoseconds (inclusive).
     pub fn new(left: Reader, right: Reader, max_skew_ns: u64) -> Self {
         Self {
-            left,
-            right,
+            left: EyeState::new(left),
+            right: EyeState::new(right),
             max_skew_ns,
-            pending_left: None,
-            pending_right: None,
             stats: StereoStats::default(),
         }
     }
@@ -295,41 +466,42 @@ impl StereoFeed {
         self.max_skew_ns = max_skew_ns;
     }
 
+    /// How many frames each camera may keep waiting for a partner.
+    #[must_use]
+    pub fn history(&self) -> usize {
+        self.left.depth
+    }
+
+    /// Sets how many frames each camera may keep waiting for a partner, clamped to 1 to
+    /// [`STEREO_HISTORY_MAX`]. Frames past a smaller depth are let go (oldest first) as the next
+    /// frames come.
+    pub fn set_history(&mut self, depth: usize) {
+        let depth = depth.clamp(1, STEREO_HISTORY_MAX);
+        self.left.depth = depth;
+        self.right.depth = depth;
+    }
+
     /// Whether either camera's producer is currently stalled (not [`ProducerState::Running`]).
     #[must_use]
     pub fn stalled(&self) -> bool {
-        !matches!(self.left.producer(), ProducerState::Running)
-            || !matches!(self.right.producer(), ProducerState::Running)
+        !self.left.running() || !self.right.running()
     }
 
-    /// Takes the next chronological aligned `(left, right)` pair within `max_skew_ns`, dropping
-    /// any strictly older unmatched frames so the lagging stream catches up. Non-blocking.
+    /// Takes the next chronological aligned `(left, right)` pair within `max_skew_ns`, letting go
+    /// of frames that can no longer pair. Non-blocking.
     pub fn next_pair(&mut self) -> Result<Option<(StyxFrame, StyxFrame)>, ReadError> {
         Ok(self
             .next_pair_frames()?
             .map(|(l, r)| (StyxFrame::from_ring(l), StyxFrame::from_ring(r))))
     }
 
-    /// Takes the newest aligned `(left, right)` pair currently queued across both rings within
-    /// `max_skew_ns`, dropping older aligned pairs as [`StereoStats::superseded`] and stale
-    /// unmatched frames as [`StereoStats::left_dropped`] / [`StereoStats::right_dropped`].
-    ///
-    /// Stops draining as soon as either ring has no further queued frames, so a returned pair
-    /// holds at most one buffer on each ring without pinning an extra unmatched frame ahead.
-    /// If one camera falls silently behind by more than one frame while the other keeps streaming,
-    /// the pending frame on the healthy ring slides forward to the newest frame so older buffers
-    /// are never pinned across wrap-around.
+    /// Takes the newest aligned `(left, right)` pair the queued frames give within
+    /// `max_skew_ns`, dropping older aligned pairs as [`StereoStats::superseded`]. Frames that
+    /// can still pair stay waiting (at most [`StereoFeed::history`] a camera).
     pub fn latest_pair(&mut self) -> Result<Option<(StyxFrame, StyxFrame)>, ReadError> {
         const MAX_DRAIN: usize = 64;
         let mut best: Option<(Frame, Frame)> = None;
         for _ in 0..MAX_DRAIN {
-            if best.is_some() {
-                let has_left = self.pending_left.is_some() || self.left.pending() > 0;
-                let has_right = self.pending_right.is_some() || self.right.pending() > 0;
-                if !has_left || !has_right {
-                    break;
-                }
-            }
             match self.next_pair_frames() {
                 Ok(Some(pair)) => {
                     if best.replace(pair).is_some() {
@@ -347,56 +519,35 @@ impl StereoFeed {
                 }
             }
         }
-        if best.is_none() {
-            if self.pending_left.is_some()
-                && self.pending_right.is_none()
-                && self.left.pending() > 1
-            {
-                let superseded_before = self.left.stats().superseded;
-                if let Some(newer) = self.left.latest()? {
-                    let extra = self
-                        .left
-                        .stats()
-                        .superseded
-                        .saturating_sub(superseded_before);
-                    self.pending_left = Some(newer);
-                    self.stats.left_dropped += 1 + extra;
-                }
-            } else if self.pending_right.is_some()
-                && self.pending_left.is_none()
-                && self.right.pending() > 1
-            {
-                let superseded_before = self.right.stats().superseded;
-                if let Some(newer) = self.right.latest()? {
-                    let extra = self
-                        .right
-                        .stats()
-                        .superseded
-                        .saturating_sub(superseded_before);
-                    self.pending_right = Some(newer);
-                    self.stats.right_dropped += 1 + extra;
-                }
-            }
-        }
         Ok(best.map(|(l, r)| (StyxFrame::from_ring(l), StyxFrame::from_ring(r))))
     }
 
-    /// Waits on the missing ring's doorbell up to `timeout` without busy-polling.
+    /// Waits on a ring's doorbell up to `timeout` without busy-polling.
     ///
     /// When one camera is stalled (`Retrying`), sleeps on the stalled camera's doorbell so the
-    /// healthy camera's frames do not wake the waiter until the stalled camera recovers. Otherwise,
-    /// sleeps on `right` when holding a pending `left` frame, or on `left`.
+    /// healthy camera's frames do not wake the waiter until the stalled camera recovers. When the
+    /// two cameras run at clearly different rates (periods more than a quarter apart), sleeps on
+    /// the faster one: the slower camera's frames come late, and the faster camera's frames of
+    /// their moment must be taken before its ring gives their buffers back. Otherwise sleeps on
+    /// the camera with no frame waiting.
     pub fn wait(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
-        let left_stalled = !matches!(self.left.producer(), ProducerState::Running);
-        let right_stalled = !matches!(self.right.producer(), ProducerState::Running);
-        if right_stalled && !left_stalled {
-            self.right.wait(timeout).map(|_| ())
+        let left_stalled = !self.left.running();
+        let right_stalled = !self.right.running();
+        let (pl, pr) = (self.left.period_ns, self.right.period_ns);
+        let eye = if right_stalled && !left_stalled {
+            Eye::Right
         } else if left_stalled && !right_stalled {
-            self.left.wait(timeout).map(|_| ())
-        } else if self.pending_left.is_some() && self.pending_right.is_none() {
-            self.right.wait(timeout).map(|_| ())
+            Eye::Left
+        } else if pl > 0 && pr > 0 && pl.abs_diff(pr) > pl.max(pr) / 4 {
+            if pl < pr { Eye::Left } else { Eye::Right }
+        } else if self.left.waiting_len() > 0 && self.right.waiting_len() == 0 {
+            Eye::Right
         } else {
-            self.left.wait(timeout).map(|_| ())
+            Eye::Left
+        };
+        match eye {
+            Eye::Left => self.left.reader.wait(timeout).map(|_| ()),
+            Eye::Right => self.right.reader.wait(timeout).map(|_| ()),
         }
     }
 
@@ -408,71 +559,123 @@ impl StereoFeed {
 
     /// Borrows the left camera's ring reader.
     pub fn left(&self) -> &Reader {
-        &self.left
+        &self.left.reader
     }
 
     /// Mutably borrows the left camera's ring reader.
     pub fn left_mut(&mut self) -> &mut Reader {
-        &mut self.left
+        &mut self.left.reader
     }
 
     /// Borrows the right camera's ring reader.
     pub fn right(&self) -> &Reader {
-        &self.right
+        &self.right.reader
     }
 
     /// Mutably borrows the right camera's ring reader.
     pub fn right_mut(&mut self) -> &mut Reader {
-        &mut self.right
+        &mut self.right.reader
     }
 
-    /// Drops any pending unmatched frame and returns the underlying `(left, right)` readers.
+    /// Drops any waiting unmatched frames and returns the underlying `(left, right)` readers.
     pub fn into_readers(mut self) -> (Reader, Reader) {
-        self.pending_left = None;
-        self.pending_right = None;
-        (self.left, self.right)
+        self.left.clear();
+        self.right.clear();
+        (self.left.reader, self.right.reader)
+    }
+
+    fn eyes(&mut self, eye: Eye) -> (&mut EyeState, &mut EyeState) {
+        match eye {
+            Eye::Left => (&mut self.left, &mut self.right),
+            Eye::Right => (&mut self.right, &mut self.left),
+        }
+    }
+
+    fn count_dropped(&mut self, eye: Eye, n: u64) {
+        match eye {
+            Eye::Left => self.stats.left_dropped += n,
+            Eye::Right => self.stats.right_dropped += n,
+        }
     }
 
     fn next_pair_frames(&mut self) -> Result<Option<(Frame, Frame)>, ReadError> {
         loop {
-            if self.pending_left.is_none() {
-                self.pending_left = poll_frame(&mut self.left)?;
+            // The camera behind in time is read first, so frames are taken close to time order.
+            let left_first = match (self.left.last_ns, self.right.last_ns) {
+                (Some(l), Some(r)) => l <= r,
+                (None, Some(_)) => true,
+                (Some(_), None) => false,
+                (None, None) => true,
+            };
+            let order = if left_first {
+                [Eye::Left, Eye::Right]
+            } else {
+                [Eye::Right, Eye::Left]
+            };
+            let mut taken = None;
+            for eye in order {
+                let reader = match eye {
+                    Eye::Left => &mut self.left.reader,
+                    Eye::Right => &mut self.right.reader,
+                };
+                if let Some(frame) = poll_frame(reader)? {
+                    taken = Some((eye, frame));
+                    break;
+                }
             }
-            if self.pending_right.is_none() {
-                self.pending_right = poll_frame(&mut self.right)?;
-            }
-            if self.pending_left.is_none() || self.pending_right.is_none() {
+            let Some((eye, frame)) = taken else {
                 if self.stalled() {
-                    // Release any frame held on the healthy camera while its partner is stalled
-                    // so zero ring buffers remain pinned across a brownout or camera restart.
-                    if self.pending_left.take().is_some() {
-                        self.stats.left_dropped += 1;
-                    }
-                    if self.pending_right.take().is_some() {
-                        self.stats.right_dropped += 1;
-                    }
+                    // Release every frame held while a partner is stalled, so no ring buffer stays
+                    // pinned across a brownout or camera restart.
+                    let l = self.left.clear();
+                    let r = self.right.clear();
+                    self.stats.left_dropped += l;
+                    self.stats.right_dropped += r;
                 }
                 return Ok(None);
-            }
-            let left = self.pending_left.take().expect("checked above");
-            let right = self.pending_right.take().expect("checked above");
-            let tl = left.lease().timestamp_ns();
-            let tr = right.lease().timestamp_ns();
-            let skew = tl.abs_diff(tr);
-            if skew <= self.max_skew_ns {
-                self.stats.paired += 1;
-                self.stats.last_skew_ns = skew;
-                return Ok(Some((left, right)));
-            }
-            if tl < tr {
-                drop(left);
-                self.pending_right = Some(right);
-                self.stats.left_dropped += 1;
-            } else {
-                drop(right);
-                self.pending_left = Some(left);
-                self.stats.right_dropped += 1;
+            };
+            if let Some(pair) = self.offer(eye, frame) {
+                return Ok(Some(pair));
             }
         }
+    }
+
+    /// Takes in `frame`, the newest of camera `eye`: pairs it with the partner's closest waiting
+    /// frame within the skew, or keeps it waiting if a partner frame can still come for it.
+    fn offer(&mut self, eye: Eye, frame: Frame) -> Option<(Frame, Frame)> {
+        let max_skew_ns = self.max_skew_ns;
+        let t = frame.lease().timestamp_ns();
+        let (own, partner) = self.eyes(eye);
+        own.observe(t);
+        if let Some(mate) = partner.take_match(t, max_skew_ns) {
+            let skew = mate.lease().timestamp_ns().abs_diff(t);
+            self.stats.paired += 1;
+            self.stats.last_skew_ns = skew;
+            return Some(match eye {
+                Eye::Left => (frame, mate),
+                Eye::Right => (mate, frame),
+            });
+        }
+        // Partner frames older than this one by more than the skew can pair with nothing that
+        // comes later on this camera.
+        let stale = partner.drop_older_than(t.saturating_sub(max_skew_ns));
+        let partner_eye = match eye {
+            Eye::Left => Eye::Right,
+            Eye::Right => Eye::Left,
+        };
+        self.count_dropped(partner_eye, stale);
+        let (own, partner) = self.eyes(eye);
+        // The partner has a frame newer than this one by more than the skew: every partner frame
+        // still to come is newer yet, so this one can never pair.
+        if partner
+            .last_ns
+            .is_some_and(|last| last > t.saturating_add(max_skew_ns))
+        {
+            self.count_dropped(eye, 1);
+            return None;
+        }
+        let dropped = own.push_waiting(frame, partner.last_ns, partner.period_ns);
+        self.count_dropped(eye, dropped);
+        None
     }
 }

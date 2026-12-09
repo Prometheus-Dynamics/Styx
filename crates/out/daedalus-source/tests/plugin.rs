@@ -151,9 +151,17 @@ fn single_socket_source_streams_frames_through_loaded_cdylib_with_zero_copies() 
     }
 
     assert_eq!(total_copies(), copies_before, "zero pixel copies");
+    assert_eq!(ring0.producer.readers().len(), 1);
     drop(host);
-    // Producer reclaims all buffers once host (and SourceState) drops.
-    ring0.publish(99, 0xAA, 5000);
+    // Producer reclaims all buffers once host (and SourceState) drops, and the reader's socket is
+    // closed: the producer finds it gone within 8 frames.
+    for id in 99..107 {
+        ring0.publish(id, 0xAA, 5000);
+    }
+    assert!(
+        ring0.producer.readers().is_empty(),
+        "dropping the host left the reader connected"
+    );
 }
 
 #[test]
@@ -387,6 +395,7 @@ fn stereo_graph_json(
     max_skew_ns: u64,
     latest: bool,
     wait_ms: u64,
+    history: u64,
 ) -> String {
     format!(
         r#"{{
@@ -405,7 +414,7 @@ fn stereo_graph_json(
             ]
           }}
         }}"#,
-        common::stereo_source_consts_json(left, right, max_skew_ns, latest, wait_ms)
+        common::stereo_source_consts_json(left, right, max_skew_ns, latest, wait_ms, history)
     )
 }
 
@@ -419,7 +428,7 @@ fn stereo_source_pairs_within_skew_drops_stale_and_reconnects_with_zero_copies()
 
     let max_skew_ns = 4_000_000u64;
     let (_set, registry, backends) = load_source_in_set();
-    let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 0);
+    let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 0, 1);
     let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
     let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
     let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan stereo graph");
@@ -537,6 +546,140 @@ fn stereo_source_pairs_within_skew_drops_stale_and_reconnects_with_zero_copies()
     ring_r.publish_at(199, 99_000_000, 0xBB, 1000);
 }
 
+/// The Raze #2 case of DEV-ROUND-1: a CSI camera at 120 fps whose frames are out 1 ms after their
+/// time, and a USB camera at about 20 fps whose frames are out 34 to 81 ms after their time, so
+/// the CSI frame of a USB frame's moment is several frames old when the USB frame comes. The left
+/// ring is shaped like an ISP output: `left_buffers`, of which readers may hold all but
+/// `left_reserve`, and it keeps 2.
+///
+/// Returns `(pairs, right frames, reserve cuts on the left ring)`.
+fn late_partner_run(left_buffers: usize, left_reserve: usize, history: u64) -> (u64, u64, u64) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_l = dir.path().join("left_late.sock");
+    let sock_r = dir.path().join("right_late.sock");
+    let mut ring_l = common::TestRing::bind(sock_l.clone(), common::W0, common::H0, left_buffers);
+    let mut ring_r = common::TestRing::bind(sock_r.clone(), common::W0, common::H0, 4);
+    ring_l.producer.set_keep(2);
+    ring_l.producer.set_reserve(left_reserve);
+
+    let max_skew_ns = 4_000_000u64;
+    let (_set, registry, backends) = load_source_in_set();
+    let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 0, history);
+    let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
+    let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
+    let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan");
+    let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("load");
+
+    let accept_thread = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut ok_l, mut ok_r) = (false, false);
+        while !(ok_l && ok_r) {
+            if !ok_l {
+                ok_l = ring_l.accept_pending();
+            }
+            if !ok_r {
+                ok_r = ring_r.accept_pending();
+            }
+            assert!(Instant::now() < deadline, "stereo_source never connected");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (ring_l, ring_r)
+    });
+    host.step().expect("connect tick");
+    let (mut ring_l, mut ring_r) = accept_thread.join().expect("accepted");
+
+    // (arrival time, is_left, frame time), in arrival order, over 3 s.
+    const BASE: u64 = 1_000_000_000;
+    const LEFT_PERIOD: u64 = 8_333_333;
+    const RIGHT_PERIOD: u64 = 49_600_000;
+    const LAGS_MS: [u64; 6] = [34, 81, 52, 67, 45, 76];
+    let mut events: Vec<(u64, bool, u64)> = Vec::new();
+    for i in 0..360u64 {
+        let t = BASE + i * LEFT_PERIOD;
+        events.push((t + 1_000_000, true, t));
+    }
+    let mut rights = 0u64;
+    for j in 0..58u64 {
+        let t = BASE + 100_000_000 + j * RIGHT_PERIOD;
+        let arrival = t + LAGS_MS[(j % 6) as usize] * 1_000_000;
+        if arrival < BASE + 360 * LEFT_PERIOD {
+            events.push((arrival, false, t));
+            rights += 1;
+        }
+    }
+    events.sort_by_key(|&(arrival, is_left, _)| (arrival, !is_left));
+
+    let copies_before = total_copies();
+    let (mut left_id, mut right_id) = (0u64, 1000u64);
+    let mut pairs = 0u64;
+    // The graph keeps the pair it was given until the next step, as a consumer would.
+    let mut previous: Option<(StyxFrame, StyxFrame)> = None;
+    for (_, is_left, t) in events {
+        if is_left {
+            left_id += 1;
+            ring_l.publish_at(left_id, t, 0x10, 1000);
+            ring_l.producer.reclaim();
+        } else {
+            right_id += 1;
+            ring_r.publish_at(right_id, t, 0x20, 1000);
+            ring_r.producer.reclaim();
+        }
+        host.step().expect("tick");
+        let fl = try_take_frame(&mut host, "left");
+        let fr = try_take_frame(&mut host, "right");
+        match (fl, fr) {
+            (Some(fl), Some(fr)) => {
+                let skew = fl.entry().timestamp_ns.abs_diff(fr.entry().timestamp_ns);
+                assert!(skew <= max_skew_ns, "pair skew {skew} ns over the limit");
+                pairs += 1;
+                previous = Some((fl, fr));
+            }
+            (None, None) => {}
+            _ => panic!("stereo_source gave one side without the other"),
+        }
+    }
+    drop(previous);
+
+    assert_eq!(total_copies(), copies_before, "zero pixel copies");
+    drop(host);
+    let cuts = ring_l.producer.stats().cut_off_for_reserve;
+    eprintln!(
+        "late partner: history {history}: {pairs} pairs of {rights} right frames, {cuts} cuts"
+    );
+    (pairs, rights, cuts)
+}
+
+/// History 2 on a ring whose readers may hold 4: a right frame pairs whenever a left frame lies
+/// within 4 ms of it. 120 fps puts one within 4.17 ms, so all but about 4 % can pair.
+#[test]
+fn stereo_source_history_two_pairs_a_partner_up_to_two_periods_late() {
+    let (pairs, rights, cuts) = late_partner_run(6, 2, 2);
+    assert_eq!(
+        cuts, 0,
+        "the left reader held more than the ring's reserve allows"
+    );
+    assert!(
+        pairs * 100 >= rights * 85,
+        "only {pairs} pairs from {rights} right frames"
+    );
+}
+
+/// History 1 (the default) on a ring whose readers may hold 3: never cut off, and a right frame
+/// pairs when it comes less than about one of its periods late (34 and 45 ms of the six delays,
+/// with 49.6 ms frames, and some of the others). Before history it paired none.
+#[test]
+fn stereo_source_history_one_stays_within_a_tight_ring_and_pairs_a_partner_under_a_period_late() {
+    let (pairs, rights, cuts) = late_partner_run(4, 1, 1);
+    assert_eq!(
+        cuts, 0,
+        "the left reader held more than the ring's reserve allows"
+    );
+    assert!(
+        pairs * 3 >= rights,
+        "only {pairs} pairs from {rights} right frames"
+    );
+}
+
 #[test]
 fn stereo_source_wait_ms_wakes_on_second_camera_doorbell() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -546,7 +689,7 @@ fn stereo_source_wait_ms_wakes_on_second_camera_doorbell() {
     let mut ring_r = common::TestRing::bind(sock_r.clone(), common::W0, common::H0, 8);
 
     let (_set, registry, backends) = load_source_in_set();
-    let graph_json = stereo_graph_json(&sock_l, &sock_r, 4_000_000, true, 500);
+    let graph_json = stereo_graph_json(&sock_l, &sock_r, 4_000_000, true, 500, 1);
     let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
     let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
     let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan");
@@ -604,7 +747,7 @@ fn stereo_source_survives_single_camera_stall_and_brownout_without_leaking_buffe
 
     let max_skew_ns = 4_000_000u64;
     let (_set, registry, backends) = load_source_in_set();
-    let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 40);
+    let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 40, 1);
     let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
     let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
     let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan");
