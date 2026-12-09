@@ -104,5 +104,143 @@ With two CSI cameras, cam0 settled, then `start cam1`, wait 10 s, `stop cam1`:
 
 ## Results
 
-Write them under this file's name in `testing/board-runs/` (heliOS head, slot name, raw `camera`
-lines, numbers), and send Styx the path.
+Run by HeliOS on Raze #2, 2026-12-09. HeliOS `9b075e68` (dev.1221), slot
+`helios-raze-2026.1.0-dev.1221-9b075e68`, Styx pin `e5f697e2`. Graphs went into daedalusd's default
+session with `daedalus-ctl` (`--node-metrics --telemetry detailed --auto-step --unmerged`), with only
+apriltag-live running beside them. The raw `camera` lines came from a static client on
+`control.sock`. CPU is per-second `/proc` over 60 s, as a share of the whole board (4 cores).
+
+Baseline, apriltag-live only:
+
+- Board CPU: avg 18.43, P50 18.36, P90 20.05, P99 20.6, max 20.65.
+- styx-service: avg 3.50, max 3.74.
+- daedalusd: avg 2.24, max 2.5.
+- cam0 runs at 119.96 fps. The USB camera (1bcf:0b15) runs at 19.77 to 20.67 fps.
+- Copies: only `pisp-be-input` counts. The other three sites stayed at 0 through every item.
+
+Raw lines before item 1, shortened:
+
+```
+camera lemnos:cam0-sensor state=streaming owner=native starts=1 frames=366819 readers=0 measured=119964 keep=2 kept=2 buffers=9 reserve=7 mode=0 format=pBAA bits=10 mode_reason=exact … isp_refused=0 isp_readers=0/2
+camera usb:xhci-hcd.1-1 state=streaming owner=v4l2 starts=1 frames=61957 skipped=29764 readers=2 measured=19769 keep=2 kept=2 buffers=4 reserve=2 mode=- format=- bits=- mode_reason=- isp=none
+```
+
+### 1. stereo_source: FAIL
+
+Setup: `left_socket` was cam0's isp1 and `right_socket` the USB camera. `max_skew_ns` 4000000,
+`latest` true, `wait_ms` 0, and each output went into a `styx.second`.
+
+Pairing, over 60 s:
+
+- delivered was 0.02/s (6 pairs in about 3 min), against 20.7/s from the USB camera.
+- left_dropped was 122/s and right_dropped 20.5/s: every right frame was dropped.
+- reconnects stayed at 0.
+- On the few pairs that formed, skew_ns averaged 1.01 ms, max 3.25 ms.
+
+Clock check: both `frame` reads sent in one write, five times (cam0 / USB, ns):
+
+```
+2981824024627 / 2981759242000
+2982224131998 / 2982159250000
+2982640927540 / 2982559263000
+2983057704063 / 2983023261000
+2983474489290 / 2983423263000
+```
+
+Both cameras are on one clock. The USB stamp has microsecond resolution. The USB camera's newest
+frame is 34 to 81 ms older than cam0's newest. cam0 keeps 2 buffers, about 16 ms at 120 fps, so
+the cam0 frame from a USB frame's moment is gone by the time the USB frame lands. The pairs don't
+thin out; they never form.
+
+`wait_ms` 0 busy-spins:
+
+- The source steps 1.84 M times/s, and daedalusd uses 26.8% of the board, one whole core.
+- Board CPU averaged 40.17 (P99 52.99), against 18.43 at idle. styx-service was at 3.03.
+
+Brownouts:
+
+- USB camera stopped for 10 s, then started: no fault. reconnects went 0→1, and right frames were
+  back 2 to 4 s after the start. cam0 stayed at 119.97 throughout, with readers 0, kept 2,
+  buffers 9, reserve 7 and isp_refused 0.
+- cam0 stopped for 10 s, then started: no fault. reconnects went 1→2, left frames were back 2 to
+  4 s after the start, and apriltag-live returned to 120.
+
+Readers left behind after a source goes away:
+
+- cam0's isp_readers was 0/2 before item 1 and 0/9 just before cam0 was stopped. The restart reset
+  it to 0/2.
+- The USB camera still showed readers=2 25 s after the stereo run stopped, with no graph reading
+  it.
+- After HeliOS's own stereo-depth-live (a `styx.source` on the USB socket) stopped, the USB camera
+  still showed readers=1.
+- A camera restart clears these counts.
+
+### 2. USB UVC beside CSI: PARTLY
+
+Config: backends native and v4l2, force=native for cam0. `[default_preview]` was `fps_milli=15000`,
+`max_width=640`, `quality=60`, `max_bytes=98304`. Both cameras were streaming.
+
+Mode report: FAIL.
+
+- The USB camera's line says `mode=- format=- bits=- mode_reason=-`. The `frame` line has no format
+  either.
+- `modes` offers: 0 1280x480 MJPG 30, 1 2560x720 MJPG 30, 2 640x240 MJPG 30, 3 1280x480 YUYV 15,
+  4 2560x720 YUYV 5, 5 640x240 YUYV 30.
+- At 20.2 fps the stream can only be MJPG, or 640x240 YUYV.
+
+Devices: PASS. styx-service has exactly one device open, `/dev/video0`, driver uvcvideo (3-1:1.0).
+No rp1-cfe or pispbe node is open.
+
+Preview over Orion for 60 s: FAIL on rate.
+
+- preview_achieved_fps was 10.00 against the 15 asked for: a 20.2 fps source gives every other
+  frame.
+- preview_encode_us was 1676, so frames were re-encoded, not passed through. A 640 `max_width`
+  under a 2560-wide MJPG needs a re-encode.
+- preview_bytes_per_sec was 215964, about 21586 B per frame.
+- The watcher measured 10.08 fps, with gaps P50 100 ms, P99 101 ms, max 106 ms.
+- CPU while watched: board 19.75 avg (P99 33.08), styx-service 3.91. Unwatched: board 18.61,
+  styx-service 3.50.
+
+Hotplug in software (USB 3-1 `authorized=0` for 10.5 s, then 1): PASS.
+
+- The entry stayed and went to `state=retrying`.
+- It was streaming within 2 s of the replug, and the preview resumed on the same topic
+  (preview_sent 1318→1333 at +2 s). starts stayed at 2.
+- cam0 delivered 1253 frames in the 10.5 s, measured 119.96, with discontinuities 0 and
+  isp_refused 0. No per-frame gap trace was taken.
+
+### 3. mjpeg_source: PASS on delivery, with notes
+
+Setup: url `http://127.0.0.1:5800/stream.mjpg` (HeliOS's stream, 119.9 fps, about 13 KB a frame),
+grey, `latest`, `wait_ms` 16, feeding `eidos:detectors.apriltag_pose`.
+
+Over 60 s:
+
+- delivered 122.0/s, with decode_errors 0, dropped 0 and faults 0.
+- apriltag_pose ran at 120/s: detect avg 0.31 ms, step P99 0.72 ms. No tag was in view.
+- MJPEG In step time: avg 7.98, P50 7.86, P99 9.44, max 13.8 ms. Most of that is waiting for the
+  next frame at 8.3 ms, not decoding. The sheet's "P99 under one frame period" counted the wait,
+  and the wait alone is a frame period.
+- CPU: board 30.13 avg (P99 42.6). styx-service used 8.82, the 120 fps encode of the stream it
+  serves. daedalusd used 7.79.
+
+Offline (graph on an unserved port for 20 s, then a forwarder to the stream started):
+
+- Step time avg 16.08, P99 15.7, max 16.65 ms: PASS. No fault.
+- Frames were back 4 to 5 s after the server came up: PASS.
+- reconnects stayed at 0 throughout, because failed connects aren't counted.
+
+Other findings:
+
+- A plain `daedalus-ctl stop` hung for more than 120 s after the forwarder went away. `--immediate`
+  stopped it.
+- `daedalus-ctl reload <run> <graph>` with only `url` changed answered "reload panicked in the
+  host: invalid node id". HeliOS has reported this to Daedalus.
+
+### 4. TDN blip: not applicable
+
+Raze #2 has one CSI sensor (OV9782 on cam0), and the USB camera has no ISP.
+
+All the test graphs were deleted afterwards. Raze #2 runs apriltag-live alone until it is
+reflashed to dev.1223.
