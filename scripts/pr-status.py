@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Shows which planned PRs are merged, open, ready to start, or blocked.
 
-Reads docs/prs/*.md for each PR's needs, and GitHub for pr/<id> branches into next.
+Reads docs/prs/*.md for each PR's needs, and GitHub for pr/<id> branches into dev.
 """
 import json
 import pathlib
@@ -37,7 +37,7 @@ def read_briefs():
 def github_state():
     try:
         out = subprocess.run(
-            ["gh", "pr", "list", "--repo", REPO, "--base", "next", "--state", "all",
+            ["gh", "pr", "list", "--repo", REPO, "--base", "dev", "--state", "all",
              "--limit", "1000", "--json", "headRefName,state"],
             capture_output=True, text=True, check=True,
         ).stdout

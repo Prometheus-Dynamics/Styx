@@ -1,11 +1,12 @@
-# Working on Styx `next`
+# Working on Styx `dev`
 
-`next` is the live line of Styx: a native-first media system, with libcamera, V4L2 and FFmpeg kept
+`dev` is the live line of Styx: a native-first media system, with libcamera, V4L2 and FFmpeg kept
 for coverage. Read [`docs/design.md`](docs/design.md) first, then the user guide in
 [`docs/guide/`](docs/guide/README.md).
 
-`dev` is the older library. Nothing here changes it, and `next` is judged by what it does and what
-the product needs, never by parity with `dev`.
+The native-first rebuild was made on a `next` branch and moved to `dev` on 2026-12-07; the older
+library is `dev`'s history before that. `dev` is judged by what it does and what the product
+needs, never by parity with the older library.
 
 ## If you are picking this up
 
@@ -16,9 +17,9 @@ the product needs, never by parity with `dev`.
 
 ## Working a change
 
-- Work lands on `next` directly: a fast-forward push, no force. Something needed from another
-  repository goes through the coordinator.
-- Read Lemnos, Daedalus and Orion `next` at the commits locked in the root `Cargo.toml`. Lemnos
+- Work lands on `dev` directly: `git push origin HEAD:dev`, a fast-forward, no force. Something
+  needed from another repository goes through the coordinator.
+- Read Lemnos, Daedalus and Orion at the commits locked in the root `Cargo.toml`. Lemnos
   `docs/design.md` (Cameras, The frame stream) and its `contracts/camera-*` set the native path's
   order and types. Daedalus `docs/foreign-values.md` says how a value another library owns becomes
   a graph value: in one build an `Owner::Typed` `Arc`, and otherwise a `ForeignHandle`
@@ -46,13 +47,13 @@ the product needs, never by parity with `dev`.
 
 - A local pass is enough to land. GitHub CI is not waited on; it matters for a release.
 - Run what the change touches, and no more: `scripts/check.sh` (the crates that differ from
-  `origin/next`, or the crates named), or `cargo nextest run -p <crate>` for a test-only change.
+  `origin/dev`, or the crates named), or `cargo nextest run -p <crate>` for a test-only change.
   No all-lanes run and no emulated-architecture run unless the change is to that architecture.
   A docs-only or licence-only commit costs no run. `scripts/gate.sh` is the full gate
   ([`docs/gate.md`](docs/gate.md)); say so before starting a long run.
 - A red is read and given a named cause. Never rerun it unchanged in hope.
 - Tests wait on state, not on the clock.
-- One tree, one warm build folder. All edits, builds, commits and the push to `next` happen in
+- One tree, one warm build folder. All edits, builds, commits and the push to `dev` happen in
   `/mnt/nvme-wd/agy/wt/styx`; make no other worktree or clone. Cargo keys every workspace crate's
   build on the tree's absolute path, so another path compiles the whole workspace.
 - Every build and test goes through `/mnt/nvme-wd/coordinator/bin/run.sh styx <command>`, run
@@ -148,7 +149,7 @@ section when it goes stale.
 - Boards you can't reach are marked `untested on board`. Don't hold work back for one.
 - Timings count only when measured on the board named.
 - Never claim something works without having run it. Report failures with their output.
-- Never push tags. Never force-push `next` or `dev`. Don't change `dev`. Releases, tags and
+- Never push tags. Never force-push `dev`. Releases, tags and
   version bumps are the user's.
 - Don't estimate how long anything will take. Describe size by scope and risk.
 - Nothing you rely on lives only in a build folder: tooling, board steps and evidence are

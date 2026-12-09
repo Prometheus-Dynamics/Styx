@@ -16,14 +16,14 @@ scripts/release-check.sh, scripts/land.sh. Lanes and their variants:
 A lane name alone means all its variants; `all` means every variant. When host:default and
 host:all both run, the default-only list check runs too.
 
-Selection. Every file changed since `git merge-base origin/next HEAD` (committed, staged,
+Selection. Every file changed since `git merge-base origin/dev HEAD` (committed, staged,
 unstaged, untracked) selects lanes: by scripts/gate-lanes.map (first matching pattern), else a
 file of a crate selects host:all; host:default as well when it holds code compiled only without a
 feature (scripts/affected.py's rule), or when the crate or one built with it builds with a crate whose
 code or dependencies change with a feature (builds_differently_by_feature); bare as well when the crate is no_std or a no_std crate
 depends on it. Documentation that no code or script reads selects host:checks; any other file
 host:all. host:checks always runs. The default also holds every variant more than DRIFT_COMMITS
-commits or DRIFT_DAYS days behind on origin/next, and every blocked variant the change selects
+commits or DRIFT_DAYS days behind on origin/dev, and every blocked variant the change selects
 (a red catch-up): those cannot be dropped. `--lanes` adds lanes; `--drop LANE:REASON` removes a
 default lane and records it as not run with the reason. Unknown lane names fail.
 
@@ -47,9 +47,9 @@ the tested tree. `gate.sh --trailer` prints the commit trailers of the current t
 
 `gate.py verify-push` (scripts/land.sh) compares code only: documentation no code or script
 names is left out of every comparison, and a push that changes only such documentation needs no
-gate and no trailers. Otherwise the newest commit since origin/next with trailers carries the gate;
+gate and no trailers. Otherwise the newest commit since origin/dev with trailers carries the gate;
 it refuses when there is none, when its trailers differ from the green record of their tree, or
-when the pushed tree differs from that tree in code other than files origin/next moved and the
+when the pushed tree differs from that tree in code other than files origin/dev moved and the
 change did not touch.
 
 No gate runs when its result is known: with only such documentation changed since the base, or
@@ -58,7 +58,7 @@ nothing, `gate.sh` (and check.sh) says so and exits 0 with no run and no record.
 
 Behind. `lanes-behind.sh [REV]` reads the trailers of REV's first-parent history and the
 catch-up records: per variant, the last commit it passed at and how far REV is past it.
-`gate.sh --catch-up`, on a clean detached checkout of origin/next while nothing lands, runs the
+`gate.sh --catch-up`, on a clean detached checkout of origin/dev while nothing lands, runs the
 behind variants; a red one is bisected over its behind range and blocked until a gate passes it.
 
 Release. `release-check.sh COMMIT` refuses unless every variant passed at exactly COMMIT. It
@@ -93,7 +93,7 @@ LANES = {
     "bare": ["thumbv7em", "riscv32imac", "riscv32imc"],
 }
 ALL = [f"{lane}:{v}" for lane, vs in LANES.items() for v in vs]
-UPSTREAM = os.environ.get("STYX_GATE_UPSTREAM", "origin/next")
+UPSTREAM = os.environ.get("STYX_GATE_UPSTREAM", "origin/dev")
 DRIFT_COMMITS = 10
 DRIFT_DAYS = 3
 STATUS_OK = ("passed", "reused")

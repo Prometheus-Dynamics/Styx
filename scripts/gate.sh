@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The check every PR into next must pass: the lanes a change needs, and a record of what ran.
+# The check every change into dev must pass: the lanes a change needs, and a record of what ran.
 #   scripts/gate.sh [--lanes LIST] [--drop LANE:REASON]... [--dry-run]
-#   scripts/gate.sh --catch-up     the behind lanes, on a clean detached checkout of origin/next
+#   scripts/gate.sh --catch-up     the behind lanes, on a clean detached checkout of origin/dev
 #   scripts/gate.sh --trailer      the commit trailers of this tree's green run
 # scripts/gate.py picks the lanes (docs/gate.md has the short form) and runs this script again with
 # STYX_GATE_SELECTED set; the steps below run only for the selected lanes. CI runs every lane.

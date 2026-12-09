@@ -120,7 +120,7 @@ list is empty, `host:all/tests` and `host:all/doctests` when every crate reused 
 
 ## What runs by default
 
-The files changed since `git merge-base origin/next HEAD` (committed or not, untracked included)
+The files changed since `git merge-base origin/dev HEAD` (committed or not, untracked included)
 pick the lanes:
 
 - `scripts/gate-lanes.map` first: build files, the toolchain, `.cargo/`, `.config/` and the gate's
@@ -133,7 +133,7 @@ pick the lanes:
   depends on it.
 - Documentation that no code or script reads selects `host:checks`; any other file `host:all`.
 - `host:checks` always runs.
-- A variant more than 10 commits or 3 days behind on `origin/next`, and a blocked variant the
+- A variant more than 10 commits or 3 days behind on `origin/dev`, and a blocked variant the
   change selects, are always included and cannot be dropped.
 
 `--lanes LIST` adds lanes; `--drop LANE:REASON` (or `LANE:VARIANT:REASON`) drops a default lane
@@ -237,9 +237,9 @@ moved since reads its tree again.
 
 `scripts/land.sh` pushes to `next`. It compares code only: documentation that no code or script
 names is left out of every comparison, so a push that changes only such documentation needs no
-gate and no trailers. Otherwise the newest commit since `origin/next` with the trailers carries the
+gate and no trailers. Otherwise the newest commit since `origin/dev` with the trailers carries the
 gate, and it refuses when there is none, when the trailers differ from the green record of their
-tree, or when the pushed tree differs from the tested one in code other than files `origin/next`
+tree, or when the pushed tree differs from the tested one in code other than files `origin/dev`
 moved and the change did not touch. It pushes only a fast-forward. A gate whose files changed
 while it ran records nothing.
 
@@ -250,7 +250,7 @@ nothing, `scripts/gate.sh` and `scripts/check.sh` say so and exit 0 with no run 
 ## Behind, catch-up, release
 
 `scripts/lanes-behind.sh [REV]` prints, per variant, the last commit it passed at.
-`scripts/gate.sh --catch-up` (on a clean detached checkout of `origin/next`, when nothing lands)
+`scripts/gate.sh --catch-up` (on a clean detached checkout of `origin/dev`, when nothing lands)
 runs the behind variants there; a red one is bisected over its behind range and blocked until a
 gate passes it.
 
@@ -259,7 +259,7 @@ it read the disk beside the gate's own git calls. The repository's other git com
 
 The trailers come from the first-parent log, which is git's longest read in a gate when the repository
 is on a slow disk. Outside CI the parsed log is kept in `<area>/cache/gate-first-parent.json`
-(`STYX_GATE_FIRST_PARENT_CACHE`), keyed by its tip commit: a gate reads only `<tip>..origin/next`,
+(`STYX_GATE_FIRST_PARENT_CACHE`), keyed by its tip commit: a gate reads only `<tip>..origin/dev`,
 and the whole log again when the tip is not on that first-parent line (a rewind, a side line, a
 commit git no longer has) or the file cannot be read. `scripts/gate.py first-parent-log` shows a read.
 
@@ -270,7 +270,7 @@ part of the user's tagging step and never runs a gate.
 
 `scripts/check.sh [CRATE...]` is `scripts/gate.sh --narrow`: the lanes the change selects, with the
 tests narrowed to the crates that reach the changed (or named) ones and the doctests left out when
-no changed file holds one. Lanes behind on `origin/next` are not added. It records no gate, only
+no changed file holds one. Lanes behind on `origin/dev` are not added. It records no gate, only
 the keys of crates whose runs were green, which a later gate can reuse. Green there is not the gate.
 
 Continuous integration runs every lane, reuses nothing and records nothing.

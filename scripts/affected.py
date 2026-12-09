@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The workspace crates owning the files that differ from a revision (default: origin/next),
+"""The workspace crates owning the files that differ from a revision (default: origin/dev),
 untracked files included, one package name per line. scripts/gate.py uses its rules for which
 changed files hold code compiled only without a feature (host:default) and doctests.
 
@@ -96,7 +96,7 @@ def holds_doctest(path):
 
 def main():
     args = sys.argv[1:]
-    rev = args[0] if args else "origin/next"
+    rev = args[0] if args else "origin/dev"
     meta = json.loads(subprocess.run(
         ["cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"],
         check=True, capture_output=True, text=True,

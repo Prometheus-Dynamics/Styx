@@ -3,7 +3,7 @@
 # logs, at fixed paths so a worktree and its target stay warm from one item to the next.
 #
 #   scripts/area.sh setup          make <area>/{wt,target-sv,cache,logs}
-#   scripts/area.sh wt NAME        the worktree <area>/wt/NAME on a branch pr/NAME from origin/next:
+#   scripts/area.sh wt NAME        the worktree <area>/wt/NAME on a branch pr/NAME from origin/dev:
 #                                  made when absent, reused (switched to a new branch) when clean
 #   scripts/area.sh env NAME       the environment a build or gate in that worktree runs with, as
 #                                  shell lines for `eval "$(scripts/area.sh env NAME)"`
@@ -46,10 +46,10 @@ case ${1:-} in
     git -C "$repo" fetch -q origin
     if [ -d "$wt" ]; then
       [ -z "$(git -C "$wt" status --porcelain)" ] || die "$wt has changes: land or keep them first"
-      git -C "$wt" switch -q -C "pr/$name" origin/next
+      git -C "$wt" switch -q -C "pr/$name" origin/dev
       echo "area: reused $wt on pr/$name at $(git -C "$wt" rev-parse --short HEAD)"
     else
-      git -C "$repo" worktree add -q -B "pr/$name" "$wt" origin/next
+      git -C "$repo" worktree add -q -B "pr/$name" "$wt" origin/dev
       echo "area: made $wt on pr/$name at $(git -C "$wt" rev-parse --short HEAD)"
     fi
     ;;

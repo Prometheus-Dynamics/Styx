@@ -7,8 +7,8 @@ Each directory under <targets-root> is a target directory when it holds a deps/ 
 (<profile>/deps, or <triple>/<profile>/deps). Its
 worktree is read from the dependency files Cargo wrote next to its final artifacts
 (<profile>/*.d name the sources they were built from, by absolute path). It is prunable when:
-  - its worktree no longer exists, or the worktree's branch is merged into origin/next
-    (every commit of it is in origin/next) and the worktree has no uncommitted change; and
+  - its worktree no longer exists, or the worktree's branch is merged into origin/dev
+    (every commit of it is in origin/dev) and the worktree has no uncommitted change; and
   - nothing in it was written for --idle-minutes (default 60): a build in progress is left alone.
 A directory whose worktree cannot be told, or that belongs to another repository, is kept and
 listed as such. Nothing is deleted without --delete.
@@ -91,9 +91,9 @@ def verdict(worktree):
     if git(worktree, "status", "--porcelain").stdout.strip():
         return None, "uncommitted changes"
     head = git(worktree, "rev-parse", "HEAD").stdout.strip()
-    merged = git(worktree, "merge-base", "--is-ancestor", head, "origin/next").returncode == 0
+    merged = git(worktree, "merge-base", "--is-ancestor", head, "origin/dev").returncode == 0
     if merged:
-        return "branch merged into origin/next", ""
+        return "branch merged into origin/dev", ""
     return None, "branch not merged"
 
 
