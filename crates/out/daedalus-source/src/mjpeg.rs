@@ -919,6 +919,72 @@ mod tests {
         assert_eq!(trim_jpeg_markers(&[0x00, 0x01]), None);
     }
 
+    /// A server that accepts and then goes silent, mid-picture and before its headers: a step
+    /// still returns within its `wait_ms`, the silent stream is given up after `STALL_TIMEOUT` and
+    /// connected again (counted), and a stop (the client dropped) returns within one read timeout.
+    #[test]
+    fn a_stalled_server_blocks_neither_the_step_nor_the_stop() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = thread::spawn(move || {
+            let mut held = Vec::new();
+            for (n, conn) in listener.incoming().enumerate() {
+                let Ok(mut conn) = conn else { break };
+                if n == 0 {
+                    // Headers and the start of a picture, then nothing.
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n\
+                          --frame\r\nContent-Type: image/jpeg\r\nContent-Length: 1000\r\n\r\n\xff\xd8\xff",
+                    );
+                }
+                // Every connection stays open and silent.
+                held.push(conn);
+                if held.len() >= 2 {
+                    break;
+                }
+            }
+            // Keep the silent sockets open until the test is done with them.
+            thread::sleep(Duration::from_secs(10));
+            drop(held);
+        });
+        let url = HttpUrl::parse(&format!("http://127.0.0.1:{port}/stream.mjpg")).expect("url");
+        let client = MjpegClient::start(url, OutputFormat::parse("grey").expect("format"));
+        let started = Instant::now();
+        let mut slowest = Duration::ZERO;
+        let mut reconnects = 0;
+        while started.elapsed() < STALL_TIMEOUT + Duration::from_secs(2) && reconnects == 0 {
+            let step = Instant::now();
+            let (frame, stats) = client.pop(true, 16);
+            slowest = slowest.max(step.elapsed());
+            assert!(frame.is_none());
+            reconnects = stats.reconnects;
+        }
+        assert!(
+            slowest < Duration::from_millis(100),
+            "a step took {slowest:?} with wait_ms 16"
+        );
+        assert!(
+            reconnects >= 1,
+            "the silent stream was not given up within {:?}",
+            started.elapsed()
+        );
+        // The second connection is silent before its headers: the stop still returns at once.
+        thread::sleep(Duration::from_millis(300));
+        let stop = Instant::now();
+        drop(client);
+        let stopped = stop.elapsed();
+        assert!(
+            stopped < READ_TIMEOUT * 3,
+            "the stop took {stopped:?} with the stream silent"
+        );
+        eprintln!(
+            "stalled server: slowest step {slowest:?}, given up after {:?}, stop {stopped:?}",
+            started.elapsed()
+        );
+        drop(server);
+    }
+
     /// A server never reached still counts its retries, so the backoff shows in `reconnects`.
     #[test]
     fn counts_retries_to_a_server_never_reached() {
