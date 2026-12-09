@@ -1,14 +1,12 @@
 //! A Styx frame as a foreign value: interface `styx:frame` v2. Its records are pinned, a handle of
 //! another interface is refused naming both, a frame read through the table is the lease's own
 //! (descriptor, offset, planes, bytes; nothing copied), the buffer goes back on the last release
-//! and only then, making frames allocates nothing in steady state (refilled through
-//! `try_reclaim` or acquired anew), and each frame of a buffer has a generation of its own.
+//! and only then, and each frame of a buffer has a generation of its own. That making frames
+//! allocates nothing in steady state is `tests/steady_alloc.rs`, in a process of its own.
 #![cfg(all(feature = "daedalus", target_os = "linux"))]
 
 use crate::support;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{align_of, offset_of, size_of};
 use std::os::fd::AsRawFd;
@@ -21,45 +19,6 @@ use styx_daedalus::{
     MEMORY_DMABUF, MEMORY_HOST, SECOND_FRAME_VERSION, SecondFrameTable, StyxFrame,
 };
 use styx_frame::FramePool;
-
-struct Counting;
-
-thread_local! {
-    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
-}
-
-// SAFETY: forwards every call to `System` unchanged; it only counts this thread's allocations.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
-        // SAFETY: the caller's contract for `alloc` is passed on as it is.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
-        // SAFETY: as for `alloc`.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
-        // SAFETY: as for `alloc`.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: as for `alloc`.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static COUNTING: Counting = Counting;
-
-fn allocations() -> u64 {
-    ALLOCATIONS.with(Cell::get)
-}
 
 #[test]
 fn the_records_keep_their_layout() {
@@ -345,67 +304,6 @@ fn a_frame_of_another_build_is_read_through_its_table_with_no_lease() {
 }
 
 #[test]
-fn making_frames_allocates_nothing_in_steady_state() {
-    const FRAMES: u64 = 64;
-    let pool: FramePool<()> = FramePool::host(2, support::SIZE).unwrap();
-    let entry = support::entry(0);
-    let make = |id: u64| {
-        let mut entry = entry;
-        entry.id = id;
-        let lease = pool.acquire(entry).unwrap();
-        let frame = StyxFrame::from_lease(lease, pool.buffer_size()).unwrap();
-        let share = frame.shared().clone();
-        std::hint::black_box((frame.entry(), frame.buffer(), frame.bytes().is_some()));
-        drop(frame);
-        drop(share);
-    };
-    for id in 0..8 {
-        make(id);
-    }
-    let before = allocations();
-    for id in 0..FRAMES {
-        make(id);
-    }
-    let made = allocations() - before;
-    // The handle's owner is recycled and its record is Daedalus's pooled one.
-    assert_eq!(made, 0, "{made} allocations for {FRAMES} frames");
-}
-
-#[test]
-fn a_refilled_output_frame_allocates_nothing_in_steady_state() {
-    const FRAMES: u64 = 64;
-    let pool: FramePool<()> = FramePool::host(1, support::SIZE).unwrap();
-    let lease = pool.acquire(support::entry(0)).unwrap();
-    let mut out = Some(StyxFrame::from_lease(lease, pool.buffer_size()).unwrap());
-    // One tick of a producer that keeps one output frame: takes it back once the graph let it go,
-    // refills it, and hands it on again; the graph's holder reads it and lets go.
-    let mut tick = |id: u64| {
-        let frame = out.take().unwrap();
-        let mut lease = frame
-            .try_reclaim::<()>()
-            .expect("the producer's frame alone");
-        let mut entry = *lease.entry();
-        entry.id = id;
-        lease.set_entry(entry).unwrap();
-        lease.write().unwrap().bytes()[0] = id as u8;
-        let frame = StyxFrame::from_lease(lease, pool.buffer_size()).unwrap();
-        let reader = frame.shared().clone();
-        std::hint::black_box((frame.entry(), frame.bytes().map(|b| b[0])));
-        drop(reader);
-        out = Some(frame);
-    };
-    for id in 0..8 {
-        tick(id);
-    }
-    let before = allocations();
-    for id in 8..8 + FRAMES {
-        tick(id);
-    }
-    let made = allocations() - before;
-    assert_eq!(made, 0, "{made} allocations for {FRAMES} refills");
-}
-
-#[test]
 fn a_frame_is_reclaimed_only_from_its_only_holder() {
     let pool: FramePool<()> = FramePool::host(1, support::SIZE).unwrap();
     let lease = pool.acquire(support::entry(1)).unwrap();
@@ -522,52 +420,4 @@ fn a_frames_handle_lends_its_dma_buf_or_its_bytes_through_daedalus_interfaces() 
         lent_memory(frame.shared().handle()),
         Ok(LentMemory::DmaBuf(_))
     ));
-}
-
-#[test]
-fn pairing_and_reading_second_allocates_nothing_in_steady_state() {
-    let pool0: FramePool<()> = FramePool::host(4, support::SIZE).unwrap();
-    let pool1: FramePool<()> = FramePool::host(4, support::SIZE).unwrap();
-
-    // Warm the recycled owner pool and Daedalus's pooled records with headroom for concurrent
-    // tests in the same binary under `cargo test`.
-    let warmed: Vec<StyxFrame> = (0..4u64)
-        .map(|id| {
-            let s =
-                StyxFrame::from_lease(pool1.acquire(support::entry(id)).unwrap(), support::SIZE)
-                    .unwrap();
-            StyxFrame::from_lease_with_second(
-                pool0.acquire(support::entry(id)).unwrap(),
-                support::SIZE,
-                Some(s),
-            )
-            .unwrap()
-        })
-        .collect();
-    for f in &warmed {
-        let got = f.second().expect("companion");
-        assert_eq!(got.id(), f.id());
-    }
-    drop(warmed);
-
-    let before = allocations();
-    for id in 10..60u64 {
-        let s = StyxFrame::from_lease(pool1.acquire(support::entry(id)).unwrap(), support::SIZE)
-            .unwrap();
-        let f = StyxFrame::from_lease_with_second(
-            pool0.acquire(support::entry(id)).unwrap(),
-            support::SIZE,
-            Some(s),
-        )
-        .unwrap();
-        let got = f.second().expect("companion");
-        assert_eq!(got.id(), id);
-        drop(got);
-        drop(f);
-    }
-    assert_eq!(
-        allocations() - before,
-        0,
-        "pairing and reading second() allocates nothing in steady state"
-    );
 }

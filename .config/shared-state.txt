@@ -3,4 +3,3 @@
 # scripts/test-layout.py shared-state fails a flagged file not listed here (give it its own
 # [[test]] with the reason in Cargo.toml instead) and a line naming a file it does not flag.
 crates/out/service/tests/socket_access.rs reads the process's own uid, gid and groups from /proc/self/status, which no test changes
-crates/out/daedalus/tests/foreign.rs its global allocator forwards every call to System and counts only the calling thread's allocations, so another test's thread neither changes its count nor is changed by it

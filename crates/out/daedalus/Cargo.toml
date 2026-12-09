@@ -71,3 +71,9 @@ path = "tests/offset.rs"
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[[test]]
+# Its own process: its own #[global_allocator], and frame handles take their owners from a
+# process-wide free list that other tests' frames would take from beside it.
+name = "steady_alloc"
+path = "tests/steady_alloc.rs"
