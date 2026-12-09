@@ -564,7 +564,7 @@ fn late_partner_run(left_buffers: usize, left_reserve: usize, history: u64) -> (
 
     let max_skew_ns = 4_000_000u64;
     let (_set, registry, backends) = load_source_in_set();
-    let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 0, history);
+    let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 1, history);
     let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
     let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
     let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan");

@@ -82,20 +82,31 @@ pub struct SourceConfig {
     )]
     pub latest: bool,
     /// Bounded wait on the ring doorbell in milliseconds when no frame is immediately ready. The
-    /// doorbell ends the wait as soon as a frame comes, so a longer bound adds no delay. Zero
-    /// polls non-blockingly: a host that steps the graph in a loop then spins a core.
+    /// doorbell ends the wait as soon as a frame comes, so a longer bound adds no delay. Zero is
+    /// the default bound: a host that steps the graph in a loop must not spin a core.
     #[port(
         default = 16,
         min = 0,
         max = 5000,
         unit = "ms",
-        description = "Max ring doorbell wait when no frame is ready (0 = non-blocking, spins under auto-step)"
+        description = "Max ring doorbell wait when no frame is ready (0 = the default, 16)"
     )]
     pub wait_ms: u64,
 }
 
-/// The default `wait_ms` of the ring sources: two frame periods at 120 fps, one at 60 fps.
+/// The default `wait_ms` of the sources: two frame periods at 120 fps, one at 60 fps.
 const DEFAULT_WAIT_MS: u64 = 16;
+
+/// The wait a step makes: `wait_ms`, or the default for 0. A source never returns at once with
+/// nothing, since a host that steps the graph in a loop would then spin a core (DEV-ROUND-1:
+/// 1.84 M steps/s, a whole core of Raze #2).
+const fn step_wait_ms(wait_ms: u64) -> u64 {
+    if wait_ms == 0 {
+        DEFAULT_WAIT_MS
+    } else {
+        wait_ms
+    }
+}
 
 impl Default for SourceConfig {
     fn default() -> Self {
@@ -241,8 +252,8 @@ fn source(
 
     let conn = state.connected.as_mut().expect("connected above");
     let mut result = read_once(&mut conn.feed, config.latest);
-    if matches!(result, Ok(None)) && config.wait_ms > 0 {
-        let deadline = Instant::now() + Duration::from_millis(config.wait_ms);
+    if matches!(result, Ok(None)) {
+        let deadline = Instant::now() + Duration::from_millis(step_wait_ms(config.wait_ms));
         while matches!(result, Ok(None)) {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
@@ -340,14 +351,13 @@ pub struct StereoSourceConfig {
     )]
     pub latest: bool,
     /// Bounded wait on the ring doorbells in milliseconds when no aligned pair is immediately
-    /// ready. A doorbell ends the wait as soon as a frame comes. Zero polls non-blockingly: a host
-    /// that steps the graph in a loop then spins a core.
+    /// ready. A doorbell ends the wait as soon as a frame comes. Zero is the default bound.
     #[port(
         default = 16,
         min = 0,
         max = 5000,
         unit = "ms",
-        description = "Max ring doorbell wait when no stereo pair is ready (0 = non-blocking, spins under auto-step)"
+        description = "Max ring doorbell wait when no stereo pair is ready (0 = the default, 16)"
     )]
     pub wait_ms: u64,
     /// Frames each camera may keep waiting for its partner (1 to 4). One pairs a partner that
@@ -487,8 +497,8 @@ fn stereo_source(
     conn.feed
         .set_history(usize::try_from(config.history).unwrap_or(usize::MAX));
     let mut result = read_once(&mut conn.feed, config.latest);
-    if matches!(result, Ok(None)) && config.wait_ms > 0 {
-        let deadline = Instant::now() + Duration::from_millis(config.wait_ms);
+    if matches!(result, Ok(None)) {
+        let deadline = Instant::now() + Duration::from_millis(step_wait_ms(config.wait_ms));
         while matches!(result, Ok(None)) {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
@@ -563,13 +573,14 @@ pub struct MjpegSourceConfig {
         description = "Deliver newest decoded frame (true) or FIFO queue (false)"
     )]
     pub latest: bool,
-    /// Bounded wait in milliseconds when no decoded frame is immediately queued.
+    /// Bounded wait in milliseconds when no decoded frame is immediately queued. Zero is the
+    /// default bound.
     #[port(
         default = 16,
         min = 0,
         max = 5000,
         unit = "ms",
-        description = "Max wait when no decoded frame is ready (0 = non-blocking)"
+        description = "Max wait when no decoded frame is ready (0 = the default, 16)"
     )]
     pub wait_ms: u64,
 }
@@ -580,7 +591,7 @@ impl Default for MjpegSourceConfig {
             url: String::new(),
             output_format: "grey".to_string(),
             latest: true,
-            wait_ms: 16,
+            wait_ms: DEFAULT_WAIT_MS,
         }
     }
 }
@@ -664,7 +675,9 @@ fn mjpeg_source(
     }
 
     let active = state.active.as_mut().expect("active initialized above");
-    let (frame, stats) = active.client.pop(config.latest, config.wait_ms);
+    let (frame, stats) = active
+        .client
+        .pop(config.latest, step_wait_ms(config.wait_ms));
     let dd = stats.dropped.saturating_sub(active.last_dropped);
     let de = stats
         .decode_errors
