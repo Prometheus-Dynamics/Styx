@@ -69,6 +69,6 @@ pub use lease::{
 #[cfg(target_has_atomic = "ptr")]
 pub use memory::SharedMemory;
 pub use memory::{BufferMemory, CpuAccess, HostMemory, MemoryKind, StaticMemory};
-pub use pool::{AcquireError, BufferSize, FramePool, PoolError, PoolStats};
+pub use pool::{AcquireError, BufferSize, FramePool, FreeHook, PoolError, PoolStats};
 pub use progress::{FrameProgressRef, ProgressState, ProgressWait, SliceTiming};
 pub use styx_format::{MAX_PLANES, MediaFormat};

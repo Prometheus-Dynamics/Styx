@@ -4951,6 +4951,7 @@ dependencies = [
 name = "styx-v4l2"
 version = "2.0.2-dev"
 dependencies = [
+ "lemnos-linux-sys",
  "styx-controls",
  "styx-format",
  "styx-frame",

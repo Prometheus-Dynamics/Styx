@@ -368,3 +368,42 @@ fn buffers_first_seen_at_run_time_are_registered_once() {
     );
     assert_eq!(pool.stats().buffers, 2);
 }
+
+/// The free hook: called once per arming, by the drop of a buffer's last lease, never while the hook is not armed, and not for a drop that leaves a share.
+#[test]
+fn the_free_hook_is_called_once_per_arming_by_the_last_lease_dropped() {
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&calls);
+    let pool: FramePool = FramePool::with_free_hook(
+        BufferSize::new(64, 0),
+        2,
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        pool.register(Box::new(HostMemory::new(64))).unwrap();
+    }
+    let count = || calls.load(Ordering::Relaxed);
+
+    // Not armed: no call.
+    drop(pool.acquire(grey(1, 8, 8)).unwrap());
+    assert_eq!(count(), 0);
+
+    // Armed: a drop that leaves a share calls nothing; the last one calls once.
+    let lease = pool.acquire(grey(2, 8, 8)).unwrap();
+    let share = lease.share();
+    assert!(pool.arm_free_hook());
+    drop(lease);
+    assert_eq!(count(), 0);
+    drop(share);
+    assert_eq!(count(), 1);
+    // The arming is spent.
+    drop(pool.acquire(grey(3, 8, 8)).unwrap());
+    assert_eq!(count(), 1);
+
+    // A pool without a hook cannot be armed.
+    let plain: FramePool = FramePool::host(1, BufferSize::new(64, 0)).unwrap();
+    assert!(!plain.arm_free_hook());
+}

@@ -14,6 +14,8 @@ styx-frame = { path = "../../core/frame", features = ["linux"] }
 styx-controls = { path = "../../core/controls" }
 # Lemnos's V4L2 library as a plain library, through styx-lemnos's re-export (no lemnosd).
 styx-lemnos = { path = "../../core/lemnos", features = ["v4l2"] }
+# The eventfd the frame pool signals when a buffer comes back, and the poll on it beside the node.
+lemnos-linux-sys = { workspace = true }
 
 [lints]
 workspace = true

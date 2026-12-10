@@ -163,3 +163,28 @@ fn an_erased_share_has_its_frames_generation() {
         assert_eq!(erased.share().generation(), lease.generation());
     }
 }
+
+/// An erased share that is a buffer's last holder calls the pool's armed free hook when dropped,
+/// as a typed lease does.
+#[test]
+fn the_last_erased_share_dropped_calls_the_armed_free_hook() {
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&calls);
+    let pool: FramePool<u32> = FramePool::with_free_hook(
+        BufferSize::new(64, 0),
+        1,
+        Box::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        }),
+    )
+    .unwrap();
+    pool.register(Box::new(HostMemory::new(64))).unwrap();
+    let lease = pool.acquire(grey(1)).unwrap();
+    let erased: ErasedLease = lease.erase();
+    assert!(pool.arm_free_hook());
+    drop(lease);
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "a share is left");
+    drop(erased);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(pool.is_free(0));
+}

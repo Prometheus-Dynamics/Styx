@@ -29,11 +29,17 @@ pub(crate) trait SlotSource: Send + Sync {
     fn meta_any(&self, index: usize) -> &dyn Any;
     /// `TypeId::of::<M>()` of the pool's `Shared<M>`: implemented for `Shared<M>` alone.
     fn meta_type(&self) -> TypeId;
+    /// A buffer's last share was just dropped ([`Shared::came_free`]).
+    fn came_free(&self);
 }
 
 impl<M: Send + Sync + 'static> SlotSource for Shared<M> {
     fn core(&self, index: usize) -> &SlotCore {
         &self.slots[index].core
+    }
+
+    fn came_free(&self) {
+        Shared::came_free(self);
     }
 
     fn meta_any(&self, index: usize) -> &dyn Any {
@@ -224,7 +230,9 @@ impl Clone for ErasedLease {
 impl Drop for ErasedLease {
     fn drop(&mut self) {
         // Release: whoever takes the buffer next sees every access made through this share.
-        self.core().refs.fetch_sub(1, Ordering::Release);
+        if self.core().refs.fetch_sub(1, Ordering::Release) == 1 {
+            self.shared.came_free();
+        }
     }
 }
 

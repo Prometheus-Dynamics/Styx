@@ -122,6 +122,34 @@ pub(crate) struct Shared<M> {
     next: AtomicUsize,
     acquired: AtomicUsize,
     misses: AtomicUsize,
+    /// What to call when a buffer comes free while armed ([`FramePool::with_free_hook`]).
+    free: Option<FreeSignal>,
+}
+
+/// Called when a buffer of a pool comes free (the last lease on it is dropped) while the pool's
+/// free hook is armed ([`FramePool::arm_free_hook`]). It runs on the thread that dropped the
+/// lease, so it should only wake someone (an eventfd write).
+pub type FreeHook = Box<dyn Fn() + Send + Sync>;
+
+/// A pool's free hook and whether it is armed.
+pub(crate) struct FreeSignal {
+    armed: AtomicBool,
+    hook: FreeHook,
+}
+
+impl<M> Shared<M> {
+    /// A buffer's last lease was just dropped: calls the free hook if it is armed, once.
+    #[inline]
+    pub(crate) fn came_free(&self) {
+        if let Some(free) = &self.free {
+            // Pairs with the fence in `arm_free_hook`: either the arming thread sees the buffer
+            // free when it looks after arming, or this sees the hook armed.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if free.armed.load(Ordering::Relaxed) && free.armed.swap(false, Ordering::Relaxed) {
+                (free.hook)();
+            }
+        }
+    }
 }
 
 /// One buffer's slot: everything about it that does not depend on the metadata type ([`SlotCore`]),
@@ -211,6 +239,32 @@ impl<M: Default> FramePool<M> {
     /// appear while it runs (a decoder's output dma-bufs). Each is given once with
     /// [`FramePool::register`]. Every slot is allocated here; registering allocates nothing.
     pub fn with_capacity(size: BufferSize, capacity: usize) -> Result<Self, PoolError> {
+        Self::build(size, capacity, None)
+    }
+
+    /// As [`FramePool::with_capacity`], with a hook called when a buffer comes free while armed
+    /// ([`FramePool::arm_free_hook`]): for a producer that sleeps until it can give a buffer back
+    /// to whoever fills it, woken by the consumer that let it go instead of a timer.
+    pub fn with_free_hook(
+        size: BufferSize,
+        capacity: usize,
+        hook: FreeHook,
+    ) -> Result<Self, PoolError> {
+        Self::build(
+            size,
+            capacity,
+            Some(FreeSignal {
+                armed: AtomicBool::new(false),
+                hook,
+            }),
+        )
+    }
+
+    fn build(
+        size: BufferSize,
+        capacity: usize,
+        free: Option<FreeSignal>,
+    ) -> Result<Self, PoolError> {
         size.allocation().ok_or(PoolError::SizeOverflow)?;
         let slots: Vec<Slot<M>> = (0..capacity)
             .map(|_| Slot {
@@ -235,6 +289,7 @@ impl<M: Default> FramePool<M> {
                 next: AtomicUsize::new(0),
                 acquired: AtomicUsize::new(0),
                 misses: AtomicUsize::new(0),
+                free,
             }),
         })
     }
@@ -417,6 +472,20 @@ impl<M> FramePool<M> {
         slot.ready.store(true, Ordering::Release);
         slot.refs.store(0, Ordering::Release);
         Ok(index)
+    }
+
+    /// Arms the free hook ([`FramePool::with_free_hook`]): the next buffer whose last lease is
+    /// dropped calls it, once. A buffer that came free before this call does not, so look again
+    /// ([`FramePool::is_free`]) after arming and before sleeping. `false` when the pool has no
+    /// hook.
+    pub fn arm_free_hook(&self) -> bool {
+        let Some(free) = &self.shared.free else {
+            return false;
+        };
+        free.armed.store(true, Ordering::Relaxed);
+        // Pairs with the fence in `Shared::came_free`.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        true
     }
 
     /// Whether buffer `index` is registered and no lease holds it: a producer checks this before

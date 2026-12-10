@@ -388,7 +388,9 @@ impl<M> Drop for FrameLease<M> {
         self.finish_write();
         // Release: whoever takes the buffer next (an acquire on `refs`) sees every access made
         // through this lease.
-        self.slot().refs.fetch_sub(1, Ordering::Release);
+        if self.slot().refs.fetch_sub(1, Ordering::Release) == 1 {
+            self.shared.came_free();
+        }
     }
 }
 

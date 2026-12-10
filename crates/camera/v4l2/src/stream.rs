@@ -8,6 +8,7 @@
 //! straight back to the driver; the copy is counted.
 
 use std::fmt;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -26,23 +27,21 @@ use styx_lemnos::v4l2::v4l2::{
 };
 use styx_lemnos::v4l2::{Events, Fraction, Mapping, monotonic_now};
 
+use lemnos_linux_sys::eventfd;
+use lemnos_linux_sys::poll::{Ready, Wait, poll_ready_into};
+
 use crate::controls::{StandardControl, Table};
 use crate::{Error, RawControl, layout, probe, record_mmap_copy};
 
 /// How long the worker waits for a frame before it looks at its commands again.
 const POLL: Duration = Duration::from_millis(50);
-/// The waits after a frame, while no buffer has come back to queue again: a frame's consumer
-/// gives the oldest it keeps back a little after the frame (the service's ring, at its publish),
-/// and the driver must have that buffer before its next frame starts, or loses that frame (a USB
-/// camera's frame stays in the driver for its whole period, so it starts at once). 16 ms in all;
-/// then the worker waits for the next frame as before.
-const REQUEUE_WAITS: [Duration; 5] = [
-    Duration::from_millis(1),
-    Duration::from_millis(1),
-    Duration::from_millis(2),
-    Duration::from_millis(4),
-    Duration::from_millis(8),
-];
+/// The fewest buffers the driver should have queued: the one it fills, and the one for the frame
+/// after. With fewer, a buffer that comes back between frames is queued at once: the worker is
+/// woken by it ([`Session::freed`]), not by the next frame. A frame's consumer gives the oldest it
+/// keeps back a little after the frame (the service's ring, at its publish), and the driver must
+/// have that buffer before its next frame starts, or loses that frame (a USB camera's frame stays
+/// in the driver for its whole period, so it starts at once).
+const QUEUED_SPARE: usize = 2;
 /// `V4L2_BUF_FLAG_TIMESTAMP_MASK`, and its `MONOTONIC` value.
 const TIMESTAMP_MASK: u32 = 0xE000;
 const TIMESTAMP_MONOTONIC: u32 = 0x2000;
@@ -453,6 +452,9 @@ struct Session {
     maps: Vec<Mapping>,
     /// Whether each buffer is queued with the driver.
     queued: Vec<bool>,
+    /// For DMABUF delivery: an eventfd the pool's free hook signals when a frame's last lease is
+    /// dropped while the driver is short of buffers, so the worker queues it again at once.
+    freed: Option<Arc<OwnedFd>>,
     delivery: Delivery,
     note: String,
 }
@@ -580,12 +582,13 @@ impl Session {
         } else {
             export_pool(&dev, buf_type, &lengths, shape.payload)
         };
-        let (delivery, note, pool, maps) = match exported {
-            Ok(pool) => (
+        let (delivery, note, pool, maps, freed) = match exported {
+            Ok((pool, freed)) => (
                 Delivery::Dmabuf,
                 "every buffer exports as a dma-buf; frames are not copied".to_string(),
                 pool,
                 Vec::new(),
+                Some(freed),
             ),
             Err(why) => {
                 let (pool, maps) = copied_pool(&dev, buf_type, count, shape.payload)?;
@@ -594,6 +597,7 @@ impl Session {
                     format!("buffers do not export as dma-bufs ({why}); frames are copied"),
                     pool,
                     maps,
+                    None,
                 )
             }
         };
@@ -610,6 +614,7 @@ impl Session {
             pool,
             maps,
             queued: vec![false; count],
+            freed,
             delivery,
             note,
         };
@@ -641,6 +646,48 @@ impl Session {
             }
         }
         Ok(queued)
+    }
+
+    /// Queues the free dma-buf buffers, and when the driver is still short of them
+    /// ([`QUEUED_SPARE`]), arms the pool's free hook so the next buffer given back wakes the
+    /// worker ([`Session::freed`]). Looks again after arming: a buffer given back between the
+    /// first look and the arming woke no one.
+    fn requeue_or_arm(&mut self) -> Result<(), Error> {
+        self.requeue_free()?;
+        if self.freed.is_none() || self.queued.iter().filter(|q| **q).count() >= QUEUED_SPARE {
+            return Ok(());
+        }
+        self.pool.arm_free_hook();
+        self.requeue_free()?;
+        Ok(())
+    }
+
+    /// Waits up to `timeout` for a frame or, with DMABUF delivery, a buffer given back
+    /// ([`Session::freed`], drained here).
+    fn wait(&self, timeout: Duration) -> Result<(), Error> {
+        let Some(freed) = &self.freed else {
+            let ready = self.dev.wait_readable(Some(timeout))?;
+            if ready.hangup {
+                return Err(Error::Lost("the device went away".into()));
+            }
+            return Ok(());
+        };
+        let mut ready = [Ready::default(); 2];
+        poll_ready_into(
+            &[
+                (self.dev.as_fd(), Wait::READABLE),
+                (freed.as_fd(), Wait::READABLE),
+            ],
+            Some(timeout),
+            &mut ready,
+        )?;
+        if ready[0].hangup {
+            return Err(Error::Lost("the device went away".into()));
+        }
+        if ready[1].readable {
+            eventfd::drain(freed.as_fd());
+        }
+        Ok(())
     }
 
     /// The bytes of a frame from a buffer with `used` bytes, or `None` for a frame to drop.
@@ -739,16 +786,22 @@ fn describe(code: &[u8; 4], width: u32, height: u32) -> String {
     format!("{} {width}x{height}", String::from_utf8_lossy(code))
 }
 
-/// A pool whose buffers are the driver's dma-bufs, one per buffer, registered in index order.
+/// A pool whose buffers are the driver's dma-bufs, one per buffer, registered in index order, and
+/// the eventfd its free hook signals ([`Session::freed`]).
 fn export_pool(
     dev: &VideoDevice,
     buf_type: BufType,
     lengths: &[usize],
     payload: usize,
-) -> Result<FramePool<FrameMetadata>, String> {
-    let pool =
-        FramePool::<FrameMetadata>::with_capacity(BufferSize::new(payload, 0), lengths.len())
-            .map_err(|e| e.to_string())?;
+) -> Result<(FramePool<FrameMetadata>, Arc<OwnedFd>), String> {
+    let freed = Arc::new(eventfd::create().map_err(|e| format!("eventfd: {e}"))?);
+    let signal = Arc::clone(&freed);
+    let pool = FramePool::<FrameMetadata>::with_free_hook(
+        BufferSize::new(payload, 0),
+        lengths.len(),
+        Box::new(move || eventfd::signal(signal.as_fd())),
+    )
+    .map_err(|e| e.to_string())?;
     for (index, &length) in lengths.iter().enumerate() {
         let fd = dev
             .export_buffer_with(buf_type, index as u32, 0, DmaBufAccess::ReadOnly)
@@ -759,7 +812,7 @@ fn export_pool(
             return Err(format!("buffer {index} registered at {at}"));
         }
     }
-    Ok(pool)
+    Ok((pool, freed))
 }
 
 /// A pool of heap buffers for copying frames out of the mapped driver buffers.
@@ -1089,9 +1142,6 @@ impl Env {
 
     /// Takes frames off an open session until it faults or the stream stops.
     fn pump(&mut self, session: &mut Session) -> Next {
-        // The short waits taken since the last frame (`REQUEUE_WAITS`), or all of them once a
-        // buffer was queued again since it.
-        let mut requeue_waits = REQUEUE_WAITS.len();
         loop {
             loop {
                 match self.commands.try_recv() {
@@ -1116,33 +1166,16 @@ impl Env {
             if changed {
                 self.read_controls(session);
             }
-            match session.requeue_free() {
-                Ok(0) => {}
-                Ok(_) => requeue_waits = REQUEUE_WAITS.len(),
-                Err(error) => return Next::Fault(error),
+            if let Err(error) = session.requeue_or_arm() {
+                return Next::Fault(error);
             }
-            let wait = match REQUEUE_WAITS.get(requeue_waits) {
-                Some(&short) => {
-                    requeue_waits += 1;
-                    short
-                }
-                None => POLL,
-            };
-            match session.dev.wait_readable(Some(wait)) {
-                Ok(ready) if ready.hangup => {
-                    return Next::Fault(Error::Lost("the device went away".into()));
-                }
-                Ok(_) => {}
-                Err(error) => return Next::Fault(error.into()),
+            if let Err(error) = session.wait(POLL) {
+                return Next::Fault(error);
             }
             loop {
                 match session.dev.dequeue(session.buf_type, Memory::Mmap) {
                     Ok(Some(done)) => match self.deliver(session, done) {
-                        Ok(Flow::Continue) => {
-                            if session.delivery == Delivery::Dmabuf {
-                                requeue_waits = 0;
-                            }
-                        }
+                        Ok(Flow::Continue) => {}
                         Ok(Flow::Gone) => {
                             session.stop();
                             return Next::Stop;
