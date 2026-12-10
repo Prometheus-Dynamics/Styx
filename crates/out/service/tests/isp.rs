@@ -714,8 +714,9 @@ fn made_by_runs(frames: &[Took]) -> Vec<(&'static str, usize)> {
 /// Case 2 and 4: a back end that is busy at open (held started by another client). With `auto` the
 /// soft ISP runs from the first frame with the refusal as the reason, and once the holder stops it
 /// a try opens it and the camera switches to it (the producers are made again over its buffers, so
-/// the reader connects again). With `pisp` there is no processed stream, the reason is shown, and
-/// the raw socket is unaffected.
+/// the reader connects again). With `pisp` there is no processed stream: the raw socket is
+/// unaffected, the camera's state says so with the reason, and the back end is tried until it
+/// opens, with nothing restarted (on a Raze, 2026-12-10, it was tried once and never again).
 fn a_busy_back_end_starts_on_soft_and_pisp_alone_has_no_stream() {
     {
         let sim = Sim::builder()
@@ -763,7 +764,7 @@ fn a_busy_back_end_starts_on_soft_and_pisp_alone_has_no_stream() {
             .pisp()
             .start()
             .expect("start simulated camera with PiSP");
-        let (_holder_client, _holder_isp) = hold_back_end(sim.socket());
+        let (holder_client, mut holder_isp) = hold_back_end(sim.socket());
         let rig = Rig::start_on(sim, "isp = \"pisp\"\n");
         let line = rig.wait_for("the reason", |l| {
             field(l, "isp_reason").is_some_and(|r| r != "-")
@@ -782,6 +783,20 @@ fn a_busy_back_end_starts_on_soft_and_pisp_alone_has_no_stream() {
             "no processed stream to read"
         );
         assert_eq!(field(&rig.line(), "isp_published"), Some("0/0"));
+        let line = rig.wait_for("raw-only", |l| field(l, "state") == Some("raw-only"));
+        assert!(
+            field(&line, "health").is_some_and(|h| h.contains("no_processed_picture")),
+            "{line}"
+        );
+        let starts = number(&line, "starts");
+        holder_isp.stop().expect("release cam0-isp");
+        drop((holder_isp, holder_client));
+        let line = rig.stepping_until("the pictures", Duration::from_secs(1), |l| {
+            field(l, "isp") == Some("pisp") && field(l, "state") == Some("streaming")
+        });
+        assert_eq!(number(&line, "starts"), starts, "nothing restarted: {line}");
+        let mut pictures = rig.isp_reader(0);
+        assert!(take(&mut pictures).is_ok());
     }
 }
 

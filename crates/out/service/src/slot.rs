@@ -169,6 +169,9 @@ pub enum State {
     Absent,
     /// Frames flow.
     Streaming,
+    /// Raw frames flow and the processed stream asked for does not: its ISP has made no picture
+    /// for a while (the health says why, and the ISP is tried again).
+    RawOnly,
     /// The backend is retrying on its own (its own message is in `last_error`).
     Retrying,
     /// Stopped because its consumers keep every buffer it could fill (`last_error` says since
@@ -198,6 +201,7 @@ impl fmt::Display for State {
         f.write_str(match self {
             State::Absent => "absent",
             State::Streaming => "streaming",
+            State::RawOnly => "raw-only",
             State::Retrying => "retrying",
             State::Held => "held",
             State::Backoff => "backoff",
@@ -478,6 +482,9 @@ struct IspHotCounters {
     aaa_alive_ns: AtomicU64,
     /// When the last frame arrived (`CLOCK_MONOTONIC` ns), stamped by the capture thread.
     frame_at_ns: AtomicU64,
+    /// When the frame last made into a processed picture came, or pictures came due (0: no
+    /// processed stream asked for, or no frame yet).
+    picture_at_ns: AtomicU64,
 }
 
 /// The longest silence a streaming camera's health accepts before it says `failed`: the larger of
@@ -716,6 +723,8 @@ impl Slot {
     /// bound is `failed (no frame for N ms since frame X)`, whatever its backend last said (a
     /// worker held in a call cannot say); a camera whose 3A loop was asked for and has not stepped
     /// on counted statistics within its bound is `degraded (3A asked for and not running: ..)`.
+    /// One whose raw frames flow with no processed picture within the same bound, where one was
+    /// asked for, is [`State::RawOnly`].
     /// The worker's own health stands otherwise. Plain arithmetic on the snapshot: no lock held.
     pub(crate) fn judge(&self, status: &mut CameraStatus, now_ns: u64) {
         if status.state != State::Streaming {
@@ -739,6 +748,20 @@ impl Slot {
                 ));
                 return;
             }
+        }
+        let picture_at = self.isp_hot.picture_at_ns.load(Ordering::Relaxed);
+        let unseen = frame_at.saturating_sub(picture_at);
+        if picture_at != 0 && unseen > SILENT_MIN_NS.max(SILENT_PERIODS * period_ns) {
+            status.state = State::RawOnly;
+            if !matches!(status.health, Health::Failed(_)) {
+                let reason = status.isp.reason.as_deref();
+                status.health = Health::Degraded(format!(
+                    "no processed picture for {} ms: {}",
+                    unseen / 1_000_000,
+                    reason.unwrap_or("the ISP gives no reason")
+                ));
+            }
+            return;
         }
         if let Some(why) = self.aaa_not_running(status, now_ns, period_ns)
             && !matches!(status.health, Health::Failed(_))
@@ -782,7 +805,7 @@ impl Slot {
     /// was asked for and is not running ([`Slot::judge`]).
     pub(crate) fn aaa_running_now(&self) -> Result<(), String> {
         let status = self.snapshot();
-        if status.state != State::Streaming {
+        if !matches!(status.state, State::Streaming | State::RawOnly) {
             return Ok(());
         }
         let period_ns = status
@@ -849,6 +872,7 @@ impl Slot {
     }
 
     pub(crate) fn resumed(&self) {
+        self.isp_picture_again();
         let mut status = lock(&self.status);
         if matches!(status.state, State::Retrying | State::Held) {
             status.state = State::Streaming;
@@ -858,6 +882,9 @@ impl Slot {
     /// Clears transient layout/contract refusal state and transitions `Retrying` back to
     /// `Streaming` under a single lock acquisition.
     pub(crate) fn streaming_clean(&self) {
+        if lock(&self.status).state == State::Retrying {
+            self.isp_picture_again();
+        }
         let mut status = lock(&self.status);
         status.layout_refused = None;
         status.contract_mismatch = None;
@@ -1198,6 +1225,7 @@ impl Slot {
     /// An attempt's ISP thread starts: this attempt's switches start from zero.
     pub(crate) fn isp_starting(&self, asked: IspMode) {
         self.isp_hot.pictured.store(false, Ordering::Release);
+        self.isp_hot.picture_at_ns.store(0, Ordering::Relaxed);
         let mut status = lock(&self.status);
         status.isp.asked = asked;
         status.isp.active = None;
@@ -1210,8 +1238,31 @@ impl Slot {
         status.isp.left_out = None;
     }
 
-    /// No processed stream this attempt, for `reason`.
+    /// The processed stream is asked for and raw frames flow from `at_ns`: pictures are due.
+    pub(crate) fn isp_picture_expected(&self, at_ns: u64) {
+        let _ = self.isp_hot.picture_at_ns.compare_exchange(
+            0,
+            at_ns,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// A processed picture was made of the frame that came at `at_ns`.
+    pub(crate) fn isp_picture(&self, at_ns: u64) {
+        self.isp_hot.picture_at_ns.store(at_ns, Ordering::Relaxed);
+    }
+
+    /// The camera came back from a stall: pictures are due from now, if any are.
+    fn isp_picture_again(&self) {
+        if self.isp_hot.picture_at_ns.load(Ordering::Relaxed) != 0 {
+            self.isp_picture(styx_socket::clock_ns());
+        }
+    }
+
+    /// No processed stream, for `reason`.
     pub(crate) fn isp_down(&self, reason: &str, at_ns: u64) {
+        self.isp_picture_expected(at_ns);
         let mut status = lock(&self.status);
         status.isp.active = None;
         set_text(&mut status.isp.reason, reason);

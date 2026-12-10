@@ -1321,6 +1321,7 @@ fn pump(
         lemnos_socket: shared.lemnos_socket.clone(),
         isps: reports.map(|r| r.isps.clone()).unwrap_or_default(),
         back_ends: std::sync::Arc::clone(&shared.back_ends),
+        backoff: shared.backoff,
         now: &now,
         tuning_dirs: &shared.config.tuning_dirs,
     };

@@ -191,7 +191,7 @@ impl Watcher {
                     status.total_failures - seen.total_failures,
                     reason(status)
                 ));
-            } else if status.state != State::Streaming
+            } else if !matches!(status.state, State::Streaming | State::RawOnly)
                 && error.as_deref().map(shape) != seen.error.as_deref().map(shape)
                 && let Some(error) = &error
             {
@@ -236,9 +236,9 @@ fn health_line(health: &Health) -> String {
     health.to_string()
 }
 
-/// `: <last error>` for a camera not streaming, with its failures in a row.
+/// `: <last error>` for a camera with no frames, with its failures in a row.
 fn reason(status: &CameraStatus) -> String {
-    if status.state == State::Streaming {
+    if matches!(status.state, State::Streaming | State::RawOnly) {
         return String::new();
     }
     let mut out = String::new();

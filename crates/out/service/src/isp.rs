@@ -257,10 +257,35 @@ pub(crate) struct Context<'a> {
     pub isps: Vec<DeviceEntry>,
     /// Shared PiSP back-end hub for fair scheduling across cameras sharing one back end.
     pub back_ends: Arc<BackEndHub>,
+    /// How long to wait between tries to open the ISP.
+    pub backoff: styx_native_run::Backoff,
     /// The policy's clock (the service's, injected in tests).
     pub now: &'a (dyn Fn() -> Duration + Sync),
     /// Where the 3A loop's tuning is searched first (the config's `tuning_dirs`).
     pub tuning_dirs: &'a [PathBuf],
+}
+
+/// When something that failed to open is tried again: after the service's backoff, for as long as
+/// it fails.
+#[derive(Debug, Default)]
+struct Retry {
+    failures: u32,
+    due: Option<Duration>,
+}
+
+impl Retry {
+    fn failing(&self) -> bool {
+        self.due.is_some()
+    }
+
+    fn due(&self, now: Duration) -> bool {
+        self.due.is_none_or(|due| now >= due)
+    }
+
+    fn failed(&mut self, now: Duration, backoff: styx_native_run::Backoff) {
+        self.failures = self.failures.saturating_add(1);
+        self.due = Some(now + backoff.delay(self.failures));
+    }
 }
 
 /// The ISP thread: runs until the capture thread drops its [`Feed`].
@@ -269,7 +294,9 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     ctx.slot.set_isp_route(Some(tx));
     ctx.slot.isp_starting(ctx.plan.mode);
     let mut stage: Option<Stage> = None;
-    let mut down = false;
+    let mut retry = Retry::default();
+    let mut said = String::new();
+    let mut expected = false;
     // The outputs in force: the config's, or the ones set at run time.
     let mut plan = ctx.plan;
     // A run-time output change waiting for the next raw frame (it needs the frame's format).
@@ -284,13 +311,23 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
             ctx.slot.isp_down(&why, styx_socket::clock_ns());
             break;
         }
-        serve_readers(&sockets, stage.as_mut(), down, &mut pending, &mut asked);
+        serve_readers(
+            &sockets,
+            stage.as_mut(),
+            retry.failing(),
+            &mut pending,
+            &mut asked,
+        );
         match frames.recv_timeout(FRAME_WAIT) {
             Ok(raw) => {
+                if !expected {
+                    expected = true;
+                    ctx.slot.isp_picture_expected(styx_socket::clock_ns());
+                }
                 if let Some((outputs, reply)) = asked.take() {
                     let answer = change_outputs(ctx, &mut stage, &mut plan, outputs, &raw);
                     if answer.is_ok() {
-                        down = false;
+                        retry = Retry::default();
                     }
                     // Cleared before the answer: the asker's next control call must not find the
                     // camera still switching (a race seen in the gate at load 41 and 65).
@@ -299,19 +336,33 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
                         .store(false, std::sync::atomic::Ordering::Release);
                     let _ = reply.send(answer);
                 }
-                if stage.is_none() && !down {
+                if stage.is_none() && retry.due((ctx.now)()) {
                     match Stage::open(ctx, plan, &raw) {
                         Ok(opened) => {
                             ctx.slot.isp_outputs_in_force(plan.outputs(), false);
                             stage = Some(opened);
+                            if retry.failing() {
+                                eprintln!(
+                                    "styx-service: camera {}: isp up after {} refused tries",
+                                    ctx.slot.id, retry.failures
+                                );
+                            }
+                            retry = Retry::default();
+                            said.clear();
                             for (output, reply) in pending.drain(..) {
                                 let _ = reply.send(handshake_answer(stage.as_ref(), output));
                             }
                         }
                         Err(reason) => {
-                            // No processed stream for this attempt: the reason is the status.
-                            down = true;
-                            eprintln!("styx-service: camera {}: isp down: {reason}", ctx.slot.id);
+                            // No processed stream until a try opens it: the reason is the status.
+                            retry.failed((ctx.now)(), ctx.backoff);
+                            if reason != said {
+                                eprintln!(
+                                    "styx-service: camera {}: isp down, trying again: {reason}",
+                                    ctx.slot.id
+                                );
+                                said.clone_from(&reason);
+                            }
                             ctx.slot.isp_down(&reason, styx_socket::clock_ns());
                             for (_, reply) in pending.drain(..) {
                                 let _ = reply.send(None);
@@ -714,6 +765,8 @@ struct Stage {
     raw: MediaFormat,
     geometry: Option<Geometry>,
     be: Option<BackEndHandle>,
+    /// Tries to open a back end that was lost.
+    reopen_retry: Retry,
     /// Last observed member count on `be` (to adjust each `Out`'s share of back-end buffers).
     be_members: usize,
     /// This camera's own raw statistics accumulator for the back-end input pass.
@@ -1210,6 +1263,7 @@ impl Stage {
             be_stats_counted: false,
             soft,
             switcher,
+            reopen_retry: Retry::default(),
             outs: Vec::new(),
             blob: [0; WIRE_BYTES],
             active,
@@ -1376,13 +1430,17 @@ impl Stage {
         let made = match route {
             Route::Soft => self.soft_frame(raw, ctx.slot, &mut published),
             Route::Pisp | Route::PispTry => {
-                if (route == Route::PispTry && self.be.is_none())
-                    || self
-                        .be
-                        .as_ref()
-                        .is_some_and(BackEndHandle::session_reopened)
-                {
-                    self.reopen(ctx);
+                // With no switcher to pace them, tries of a back end that is gone come here too.
+                let lost = match self.be.as_ref() {
+                    Some(be) => be.session_reopened(),
+                    None => route == Route::PispTry || self.switcher.is_none(),
+                };
+                if lost && self.reopen_retry.due((ctx.now)()) {
+                    if self.reopen(ctx) {
+                        self.reopen_retry = Retry::default();
+                    } else {
+                        self.reopen_retry.failed((ctx.now)(), ctx.backoff);
+                    }
                 }
                 match self.be_frame(raw, ctx.slot, due, &mut published) {
                     Ok(()) => {
@@ -1429,6 +1487,9 @@ impl Stage {
         };
         let work = styx_socket::clock_ns().saturating_sub(started);
         ctx.slot.isp_record_frame(made, published);
+        if made {
+            ctx.slot.isp_picture(started);
+        }
         let isp = if self.active == IspActive::Pisp {
             "pisp"
         } else {
@@ -1599,9 +1660,10 @@ impl Stage {
     }
 
     /// Opens (or resyncs with) the back end after it was lost or reopened by a peer camera.
-    fn reopen(&mut self, ctx: &Context<'_>) {
+    /// Whether it is open now.
+    fn reopen(&mut self, ctx: &Context<'_>) -> bool {
         let Some(geometry) = self.geometry else {
-            return;
+            return false;
         };
         let reopened = match self.be.as_mut() {
             Some(be) => be.ensure_open(&self.raw, &geometry),
@@ -1621,10 +1683,15 @@ impl Stage {
                     if let Err(why) = self.build_outs(&outputs[..published]) {
                         self.be = None;
                         self.note(&why);
+                        return false;
                     }
                 }
+                true
             }
-            Err(why) => self.note(&why),
+            Err(why) => {
+                self.note(&why);
+                false
+            }
         }
     }
 

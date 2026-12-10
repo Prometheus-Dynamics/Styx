@@ -93,6 +93,7 @@ pub fn collect(seq: u64, taken_ns: u64, status: &CameraStatus, entry: &Entry) ->
             State::Stopped => CameraState::Stopped,
             State::Off => CameraState::Off,
             State::Held => CameraState::Held,
+            State::RawOnly => CameraState::RawOnly,
         },
         health,
         health_reason: Text::new(&health_reason),

@@ -196,8 +196,9 @@ impl StatusSnapshot {
     fn from_line(line: &CameraLine, recording: bool) -> Self {
         let state = line.state.clone().unwrap_or_default();
         let resource_state = match state.as_str() {
-            // A held camera works: its consumers have its buffers.
-            "streaming" | "held" => ResourceState::Ready,
+            // A held camera works: its consumers have its buffers. A raw-only one gives frames,
+            // and its health says the pictures are missing.
+            "streaming" | "held" | "raw-only" => ResourceState::Ready,
             "off" | "stopped" | "starting" => ResourceState::Pending,
             _ => ResourceState::Failed,
         };
