@@ -191,8 +191,8 @@ typedef struct styx_open_options {
 } styx_open_options;
 
 /* The version of Styx's inter-process surface (styx-ipc): the control socket's protocol, the frame
- * sockets and their state pages, as the control socket's `version` request says it. A minor only
- * adds; a major may break. */
+ * sockets and their state pages, as the control socket's `version` request says it. From the
+ * first release a minor only adds and a major may break; until then it stays 2.0. */
 #define STYX_IPC_MAJOR 2
 #define STYX_IPC_MINOR 0
 #define STYX_IPC_VERSION "2.0"

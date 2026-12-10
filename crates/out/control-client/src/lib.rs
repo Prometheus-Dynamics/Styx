@@ -368,8 +368,9 @@ impl ControlClient {
             })
     }
 
-    /// The service's `styx-ipc` version (`version`): `(major, minor)`. A minor only adds; a client
-    /// built for an older minor of the same major works unchanged. A service before 2.0 has no
+    /// The service's `styx-ipc` version (`version`): `(major, minor)`. From the first release a
+    /// minor only adds, and a client built for an older minor of the same major works unchanged;
+    /// until then the version stays 2.0. A service before 2.0 has no
     /// `version` request, and its refusal of an unknown request is the error.
     pub fn ipc_version(&mut self) -> Result<(u16, u16), Error> {
         let lines = self.ask("version")?;

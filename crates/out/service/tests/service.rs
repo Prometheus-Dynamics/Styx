@@ -2012,14 +2012,16 @@ fn ipc_version(text: &str) -> (u16, u16) {
 }
 
 /// styx-ipc: the inter-process surface (the control socket's requests and answers, the frame
-/// sockets, their state pages, the metadata record) as this build has it, against the surface
-/// held in `tests/styx-ipc.surface` for the version named on its first line. A removed or
-/// changed item without a major bump fails; an added one without a minor bump fails; a bump with
-/// the surface unchanged fails (the held surface is stale). `STYX_IPC_WRITE=1` writes the surface
-/// held for this build's version, after a bump. The version is the same in the control socket's
-/// answers, `styx_socket::IPC_VERSION` and the C header.
+/// sockets, their state pages, the metadata record) as this build has it. The version is the same
+/// in the control socket's answers, `styx_socket::IPC_VERSION` and the C header.
+///
+/// Until a release, the version does not move (the user's ruling, 2026-12-09: nothing is
+/// released): a change to the surface updates `tests/styx-ipc.surface` in the same commit
+/// (`STYX_IPC_WRITE=1`), and the test fails only when the two differ. A release keeps its surface
+/// as `tests/styx-ipc.released`; from then, a removed or changed item since the release without a
+/// major bump fails, and an added one without a minor bump.
 #[test]
-fn the_ipc_surface_changes_only_as_its_version_promises() {
+fn the_ipc_surface_is_held_and_its_version_agrees_everywhere() {
     let dir = test_dir();
     let lemnos_socket = dir.path().join("lemnos.sock");
     let _lemnos = daemon(&lemnos_socket, &two_cameras());
@@ -2127,64 +2129,83 @@ fn the_ipc_surface_changes_only_as_its_version_promises() {
     keys_of("set applied", &applied[0], &mut items);
     service.shutdown();
 
-    // Against the surface held for its version.
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/styx-ipc.surface");
-    let now = (styx_socket::IPC_MAJOR, styx_socket::IPC_MINOR);
-    if std::env::var_os("STYX_IPC_WRITE").is_some() {
-        let mut text = format!("styx-ipc {}\n", styx_socket::IPC_VERSION);
+    // Against the surface held now (`tests/styx-ipc.surface`): every change to the surface updates
+    // it in the same commit (`STYX_IPC_WRITE=1`). Nothing is released, so the version does not
+    // move. From the first release, the released surface is kept beside it
+    // (`tests/styx-ipc.released`), and the bump rules hold against that.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let surface_text = |version: &str| {
+        let mut text = format!("styx-ipc {version}\n");
         for item in &items {
             text.push_str(item);
             text.push('\n');
         }
-        std::fs::write(path, text).expect("write the surface");
+        text
+    };
+    let current = format!("{dir}/styx-ipc.surface");
+    if std::env::var_os("STYX_IPC_WRITE").is_some() {
+        std::fs::write(&current, surface_text(styx_socket::IPC_VERSION))
+            .expect("write the surface");
     }
-    let held = std::fs::read_to_string(path).expect("tests/styx-ipc.surface");
-    let mut lines = held.lines();
-    let held_version = ipc_version(
-        lines
-            .next()
-            .and_then(|l| l.strip_prefix("styx-ipc "))
-            .expect("the held surface's first line names its version"),
-    );
-    let held: std::collections::BTreeSet<String> = lines.map(str::to_string).collect();
+    let read = |path: &str| {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut lines = text.lines();
+        let version = ipc_version(
+            lines
+                .next()
+                .and_then(|l| l.strip_prefix("styx-ipc "))
+                .expect("a held surface's first line names its version"),
+        );
+        let held: std::collections::BTreeSet<String> = lines.map(str::to_string).collect();
+        Some((version, held))
+    };
+    let now = (styx_socket::IPC_MAJOR, styx_socket::IPC_MINOR);
+    let (held_version, held) = read(&current).expect("tests/styx-ipc.surface");
     let removed: Vec<&String> = held.difference(&items).collect();
     let added: Vec<&String> = items.difference(&held).collect();
     println!(
-        "styx-ipc checked: {}.{} against the surface held for {}.{} ({} items, {} removed or \
-         changed, {} added)",
+        "styx-ipc checked: {}.{} ({} items; against the held surface: {} removed or changed, {} \
+         added)",
         now.0,
         now.1,
-        held_version.0,
-        held_version.1,
         items.len(),
         removed.len(),
         added.len()
     );
-    if !removed.is_empty() {
-        assert!(
-            now.0 > held_version.0,
-            "styx-ipc {}.{}: removed or changed without a major bump: {removed:#?}",
-            now.0,
-            now.1
+    assert_eq!(now, held_version, "the held surface names another version");
+    assert!(
+        removed.is_empty() && added.is_empty(),
+        "the surface changed: update tests/styx-ipc.surface in the same commit \
+         (STYX_IPC_WRITE=1).\nremoved or changed: {removed:#?}\nadded: {added:#?}"
+    );
+
+    // The promise, once a release exists: against the released surface.
+    if let Some((released_version, released)) = read(&format!("{dir}/styx-ipc.released")) {
+        let removed: Vec<&String> = released.difference(&items).collect();
+        let added: Vec<&String> = items.difference(&released).collect();
+        println!(
+            "styx-ipc checked against the released {}.{}: {} removed or changed, {} added",
+            released_version.0,
+            released_version.1,
+            removed.len(),
+            added.len()
         );
-    } else if !added.is_empty() {
-        assert!(
-            now.0 > held_version.0 || (now.0 == held_version.0 && now.1 > held_version.1),
-            "styx-ipc {}.{}: added without a minor bump: {added:#?}",
-            now.0,
-            now.1
-        );
-    } else {
-        assert_eq!(
-            now, held_version,
-            "the surface is unchanged since {held_version:?}: no bump is needed (or the held \
-             surface is stale: STYX_IPC_WRITE=1)"
-        );
-    }
-    if now != held_version {
-        panic!(
-            "styx-ipc is {}.{}, the held surface {}.{}: write it (STYX_IPC_WRITE=1)",
-            now.0, now.1, held_version.0, held_version.1
-        );
+        if !removed.is_empty() {
+            assert!(
+                now.0 > released_version.0,
+                "styx-ipc {}.{}: removed or changed since the release without a major bump: \
+                 {removed:#?}",
+                now.0,
+                now.1
+            );
+        } else if !added.is_empty() {
+            assert!(
+                now.0 > released_version.0
+                    || (now.0 == released_version.0 && now.1 > released_version.1),
+                "styx-ipc {}.{}: added since the release without a minor bump: {added:#?}",
+                now.0,
+                now.1
+            );
+        }
     }
 }

@@ -3,10 +3,12 @@
 //! answers. It is published by the control socket (`version`, and `ipc=` on `list`'s control
 //! line), here, and in the C header (`STYX_IPC_MAJOR`, `STYX_IPC_MINOR`, `STYX_IPC_VERSION`).
 //!
-//! The promise: a minor version only adds (a request, an answer's key, a state word); a reader of
-//! an older minor of the same major keeps working. A major version may remove or change anything.
-//! The service's tests hold the surface as of each version and fail a change that removes or
-//! changes an item without a major bump, or adds one without a minor bump.
+//! The promise, from the first release: a minor version only adds (a request, an answer's key, a
+//! state word); a reader of an older minor of the same major keeps working. A major version may
+//! remove or change anything. Nothing is released yet, so the version stays at 2.0 and does not
+//! move until a release is cut: the service's tests hold the surface as it is now
+//! (`tests/styx-ipc.surface`, updated in the same commit as any change to it), and from a release
+//! on, they fail a change since the released surface that the bump does not allow.
 
 use crate::state;
 use crate::wire;
