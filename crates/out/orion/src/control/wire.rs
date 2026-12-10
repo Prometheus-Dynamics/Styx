@@ -432,6 +432,41 @@ pub struct CameraSummary {
     pub preview_achieved_fps: Option<f64>,
     pub last_error: Option<String>,
     pub recording: bool,
+    /// The raw ring: buffers, the reserve the camera keeps, frames given back from the keep
+    /// window, and readers cut off for the reserve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffers: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaimed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_cuts: Option<u64>,
+    /// The mode in force: its index (none for a V4L2 format with no index), format, bits, why it
+    /// was picked and its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bits: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_text: Option<String>,
+    /// Each processed output's ring while it is up: buffers, reserve, readers cut off for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp0_buffers: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp0_reserve: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp0_reserve_cuts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp1_buffers: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp1_reserve: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isp1_reserve_cuts: Option<u64>,
 }
 
 impl CameraSummary {
@@ -486,6 +521,21 @@ impl CameraSummary {
             preview_achieved_fps,
             last_error: line.last_error.clone(),
             recording,
+            buffers: line.buffers,
+            reserve: line.reserve,
+            reclaimed: line.reclaimed,
+            reserve_cuts: line.reserve_cuts,
+            mode: line.mode,
+            format: line.format.clone(),
+            bits: line.bits,
+            mode_reason: line.mode_reason.clone(),
+            mode_text: line.mode_text.clone(),
+            isp0_buffers: line.isp_buffers[0],
+            isp0_reserve: line.isp_reserve[0],
+            isp0_reserve_cuts: line.isp_reserve_cuts[0],
+            isp1_buffers: line.isp_buffers[1],
+            isp1_reserve: line.isp_reserve[1],
+            isp1_reserve_cuts: line.isp_reserve_cuts[1],
         }
     }
 }

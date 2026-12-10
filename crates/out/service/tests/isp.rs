@@ -723,6 +723,28 @@ fn readers_on_both_sockets_and_raw_each_keep_their_own_reserve() {
     }
     let line = rig.line();
     assert_eq!(field(&line, "isp_readers"), Some("2/1"), "{line}");
+    // Each output's ring is in the status: its buffers, a reserve under them, and no reader of
+    // these, which each take every frame, cut off for it.
+    for key in ["isp_buffers", "isp_reserve", "isp_reserve_cuts"] {
+        let value = field(&line, key).unwrap_or("-");
+        assert!(
+            value.split('/').all(|v| v.parse::<u64>().is_ok()),
+            "{key}={value}: {line}"
+        );
+    }
+    let per = |key| -> Vec<u64> {
+        field(&line, key)
+            .unwrap_or("-")
+            .split('/')
+            .filter_map(|v| v.parse().ok())
+            .collect()
+    };
+    let (buffers, reserve) = (per("isp_buffers"), per("isp_reserve"));
+    assert!(
+        buffers.iter().zip(&reserve).all(|(b, r)| r < b),
+        "reserve under buffers: {line}"
+    );
+    assert_eq!(per("isp_reserve_cuts"), [0, 0], "{line}");
     println!("proof: case 6 {line}");
 }
 

@@ -544,6 +544,8 @@ struct Out {
     soft: usize,
     shadow: Vec<Option<FrameLease<()>>>,
     producer: Producer<()>,
+    /// The producer's readers cut off for the reserve, as the status last carried it.
+    cuts_shown: u64,
     generation: u64,
     /// With a rotation, the turned pictures' buffers: the producer publishes from these, and the
     /// ISP's picture is let go as soon as it is turned.
@@ -560,6 +562,15 @@ struct Turn {
 }
 
 impl Out {
+    /// The published ring: its pool's buffers (the turn's with a rotation) and the reserve.
+    fn shape(&self) -> (usize, usize) {
+        let buffers = self
+            .turn
+            .as_ref()
+            .map_or_else(|| self.pool.buffers(), |t| t.pool.buffers());
+        (buffers, self.producer.reserve())
+    }
+
     /// Gives back each back-end buffer whose frame the producer and its readers have let go.
     fn release(&mut self) {
         for (i, held) in self.shadow.iter_mut().enumerate() {
@@ -582,7 +593,7 @@ impl Out {
         &mut self,
         lease: FrameLease<()>,
         blob: &mut [u8],
-        #[cfg_attr(not(feature = "preview"), allow(unused_variables))] slot: &Slot,
+        slot: &Slot,
         #[cfg_attr(not(feature = "preview"), allow(unused_variables))] meta: &FrameMetadata,
     ) -> (bool, usize) {
         let lease = match &self.turn {
@@ -635,6 +646,11 @@ impl Out {
         #[cfg(feature = "preview")]
         if let (Some(preview), Some(share)) = (&slot.preview, preview_share) {
             preview.offer(self.k, &share, meta);
+        }
+        let cuts = self.producer.cut_off_for_reserve_count();
+        if cuts != self.cuts_shown {
+            self.cuts_shown = cuts;
+            slot.isp_reserve_cuts(self.k, cuts);
         }
         (dropped, readers)
     }
@@ -708,6 +724,9 @@ struct Stage {
     reason_at_ns: u64,
     /// What the state page last carried: (active, to_soft, to_pisp, refused, reason time).
     shown: Option<(IspActive, u64, u64, u64, u64)>,
+    /// The outputs were made or their share of the back end moved: the status's ring buffers and
+    /// reserve are shown at the next `show`.
+    shapes_moved: bool,
     /// The 3A loop (`aaa`), and the settings the soft ISP has now (it takes new ones only when
     /// they moved: see `aaa::moved`).
     aaa: Option<crate::aaa::Aaa>,
@@ -1161,6 +1180,7 @@ impl Stage {
             reason: String::new(),
             reason_at_ns: 0,
             shown: None,
+            shapes_moved: true,
         };
         stage.build_outs(&outputs[..published])?;
         stage.count_statistics();
@@ -1183,6 +1203,7 @@ impl Stage {
     /// One producer per published output, over the back end's buffers and the soft ISP's.
     fn build_outs(&mut self, outputs: &[Output]) -> Result<(), String> {
         self.outs.clear();
+        self.shapes_moved = true;
         let members = self.be.as_ref().map_or(1, BackEndHandle::members);
         self.be_members = members;
         for (k, output) in outputs.iter().enumerate() {
@@ -1223,6 +1244,7 @@ impl Stage {
                 soft,
                 shadow: (0..be).map(|_| None).collect(),
                 producer,
+                cuts_shown: 0,
                 generation,
                 turn,
             };
@@ -1238,6 +1260,7 @@ impl Stage {
         let members = self.be.as_ref().map_or(1, BackEndHandle::members);
         if members != self.be_members {
             self.be_members = members;
+            self.shapes_moved = true;
             for out in &mut self.outs {
                 out.apply_be_share(members);
             }
@@ -1257,6 +1280,16 @@ impl Stage {
 
     /// The status and every output's state page, when something changed.
     fn show(&mut self, slot: &Slot) {
+        if self.shapes_moved {
+            self.shapes_moved = false;
+            let mut shapes = [None; 2];
+            for out in &self.outs {
+                if let Some(shape) = shapes.get_mut(out.k) {
+                    *shape = Some(out.shape());
+                }
+            }
+            slot.isp_ring_shapes(shapes);
+        }
         let (to_soft, to_pisp) = self.switcher.as_ref().map_or((0, 0), Switcher::switches);
         let now = (
             self.active,

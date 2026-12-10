@@ -20,6 +20,15 @@ use styx_socket::{Accepted, HandshakePlan};
 use crate::config::{CameraConfig, IspMode};
 use crate::isp::IspSocket;
 
+/// One processed output's ring: its buffers, the reserve the camera keeps of them, and the
+/// readers cut off for that reserve (`isp_buffers=`, `isp_reserve=`, `isp_reserve_cuts=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IspRing {
+    pub buffers: usize,
+    pub reserve: usize,
+    pub reserve_cuts: u64,
+}
+
 /// A camera's processed stream, as the status shows it (see `isp`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IspStatus {
@@ -66,6 +75,8 @@ pub struct IspStatus {
     pub readers: [usize; 2],
     /// Each processed socket, once made.
     pub sockets: [Option<PathBuf>; 2],
+    /// Each processed output's ring while its stream is up.
+    pub rings: [Option<IspRing>; 2],
     /// How raw frames go into the back end's input (`raw10-unpack-to-bayer16`, ...), while the
     /// back end is open.
     pub input_form: Option<&'static str>,
@@ -428,6 +439,11 @@ struct IspHotCounters {
     published: [AtomicU64; 2],
     dropped: [AtomicU64; 2],
     readers: [AtomicUsize; 2],
+    /// Each processed output's readers cut off for the reserve, stored only when it changes.
+    reserve_cuts: [AtomicU64; 2],
+    /// Each processed output's ring buffers (0: not up) and reserve, stored only when they change.
+    ring_buffers: [AtomicUsize; 2],
+    ring_reserve: [AtomicUsize; 2],
 }
 
 #[derive(Debug)]
@@ -624,6 +640,12 @@ impl Slot {
             status.isp.published[k] = self.isp_hot.published[k].load(Ordering::Relaxed);
             status.isp.dropped[k] = self.isp_hot.dropped[k].load(Ordering::Relaxed);
             status.isp.readers[k] = self.isp_hot.readers[k].load(Ordering::Relaxed);
+            let buffers = self.isp_hot.ring_buffers[k].load(Ordering::Relaxed);
+            status.isp.rings[k] = (buffers > 0).then(|| IspRing {
+                buffers,
+                reserve: self.isp_hot.ring_reserve[k].load(Ordering::Relaxed),
+                reserve_cuts: self.isp_hot.reserve_cuts[k].load(Ordering::Relaxed),
+            });
         }
         #[cfg(feature = "preview")]
         if let Some(preview) = &self.preview {
@@ -1023,6 +1045,8 @@ impl Slot {
     pub(crate) fn isp_stopped(&self) {
         self.isp_hot.readers[0].store(0, Ordering::Relaxed);
         self.isp_hot.readers[1].store(0, Ordering::Relaxed);
+        self.isp_hot.ring_buffers[0].store(0, Ordering::Relaxed);
+        self.isp_hot.ring_buffers[1].store(0, Ordering::Relaxed);
         let mut status = lock(&self.status);
         status.isp.active = None;
         status.isp.readers = [0; 2];
@@ -1063,6 +1087,25 @@ impl Slot {
     pub(crate) fn aaa_refused(&self, why: &str) {
         let mut status = lock(&self.status);
         set_text(&mut status.aaa.reason, why);
+    }
+
+    /// The processed outputs' ring buffers and reserve, `None` for an output that is not up. The
+    /// ISP thread calls it only when they change: when it makes its outputs, and when the back
+    /// end's share moves.
+    /// Output `k`'s readers cut off for the reserve: the ISP thread calls it only when the count
+    /// moves.
+    pub(crate) fn isp_reserve_cuts(&self, k: usize, cuts: u64) {
+        if let Some(at) = self.isp_hot.reserve_cuts.get(k) {
+            at.store(cuts, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn isp_ring_shapes(&self, shapes: [Option<(usize, usize)>; 2]) {
+        for (k, shape) in shapes.into_iter().enumerate() {
+            let (buffers, reserve) = shape.unwrap_or((0, 0));
+            self.isp_hot.ring_reserve[k].store(reserve, Ordering::Relaxed);
+            self.isp_hot.ring_buffers[k].store(buffers, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn isp_skipped(&self) {

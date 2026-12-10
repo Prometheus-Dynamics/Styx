@@ -565,6 +565,51 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     assert!(cam_entry.preview_mbps.is_some());
     assert!(cam_entry.preview_avg_frame_bytes.is_some());
     assert!(cam_entry.preview_achieved_fps.is_some());
+    assert!(
+        cam_entry.buffers.is_some() && cam_entry.reserve.is_some(),
+        "the raw ring reaches styx.list: {cam_entry:?}"
+    );
+    // The ring and mode fields reach the summary from the service's list line, raw and per
+    // processed output (an output that is not up is none).
+    let line = styx_service::control::parse_camera_line(
+        "camera cam_r buffers=8 reserve=2 reclaimed=40 reserve_cuts=1 mode=3 format=YUYV bits=8 \
+         mode_reason=exact mode_text=v4l2_chosen_automatically isp_buffers=6/- isp_reserve=3/- \
+         isp_reserve_cuts=0/- last_error=-",
+    )
+    .expect("a camera line");
+    let rings = CameraSummary::from_line(&line, false);
+    assert_eq!(
+        (
+            rings.buffers,
+            rings.reserve,
+            rings.reclaimed,
+            rings.reserve_cuts
+        ),
+        (Some(8), Some(2), Some(40), Some(1))
+    );
+    assert_eq!(
+        (rings.mode, rings.format.as_deref(), rings.bits),
+        (Some(3), Some("YUYV"), Some(8))
+    );
+    assert_eq!(
+        rings.mode_text.as_deref(),
+        Some("v4l2_chosen_automatically")
+    );
+    assert_eq!(
+        (
+            rings.isp0_buffers,
+            rings.isp0_reserve,
+            rings.isp0_reserve_cuts
+        ),
+        (Some(6), Some(3), Some(0))
+    );
+    assert_eq!((rings.isp1_buffers, rings.isp1_reserve), (None, None));
+    let json = serde_json::to_string(&rings).expect("json");
+    assert!(
+        json.contains("\"isp0_reserve\":3") && !json.contains("isp1_reserve"),
+        "{json}"
+    );
+
     let mut with_preview = styx_service::control::CameraLine {
         id: "cam_prev".into(),
         preview: Some("cam_prev.preview".into()),
