@@ -275,6 +275,17 @@ pub struct ReaderInfo {
     pub pid: Option<i32>,
 }
 
+/// A reader cut off for the reserve, as it was then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CutReader {
+    /// The process that connected, when the kernel says.
+    pub pid: Option<i32>,
+    /// How many frames older than the newest it held.
+    pub held: usize,
+    /// How many of those all the ring's readers together may hold ([`Producer::hold_room`]).
+    pub room: usize,
+}
+
 /// Publishes frames to any number of readers in other processes.
 ///
 /// `M` is the pool's metadata type (`()` for [`Producer::new`]). A producer over a camera's pool
@@ -317,6 +328,8 @@ pub struct Producer<M = ()> {
     taken: [bool; MAX_READERS as usize],
     /// Readers cut off for the reserve, in total.
     cut_for_reserve: u64,
+    /// The last of them.
+    last_cut: Option<CutReader>,
     /// Publishes after which the reserve could not be kept (see [`ProducerStats::bound_unmet`]).
     bound_unmet: u64,
     /// Adopters' slots cut off for the reserve (see [`ProducerStats::adopter_cuts`]).
@@ -449,6 +462,7 @@ impl<M> Producer<M> {
             reserve: 0,
             taken: [false; MAX_READERS as usize],
             cut_for_reserve: 0,
+            last_cut: None,
             bound_unmet: 0,
             adopter_cuts: 0,
             seq_of: vec![0; geometry.buffers()],
@@ -510,8 +524,8 @@ impl<M> Producer<M> {
         self.reserve
     }
 
-    /// How many frames one reader may hold, past the newest frame, before the reserve cuts it
-    /// off: `buffers - reserve - 1`. Readers read it on the state page
+    /// How many frames the readers may hold, past the newest frame, before the reserve cuts one
+    /// off: `buffers - reserve - 1`, all of it for a reader on its own. Readers read it on the state page
     /// ([`crate::Reader::hold_room`]).
     pub fn hold_room(&self) -> usize {
         self.geometry
@@ -882,8 +896,9 @@ impl<M> Producer<M> {
     /// to the newest frame alone. Only if the bound is still not met is a reader cut off: the one
     /// holding the oldest frame past the window, whose marks leave the hold table. It is told
     /// through the pool page and woken, and reads [`crate::ReadError::Ended`] with
-    /// [`StreamEnd::ConsumerFault`]. So a reader may hold up to `buffers - reserve - 1` frames
-    /// older than the newest, and holding more cuts it off.
+    /// [`StreamEnd::ConsumerFault`]. So the readers together may hold up to
+    /// `buffers - reserve - 1` frames older than the newest ([`Producer::hold_room`]), and holding
+    /// more cuts one off ([`Producer::last_cut`] says which).
     ///
     /// A mark an adopter wrote straight into the hold table ([`Producer::holds_mut`]) has no link
     /// here, so if the frame is still held after the readers holding it are cut, the hold table's
@@ -1004,6 +1019,7 @@ impl<M> Producer<M> {
     fn cut_off_holders(&mut self, index: usize) {
         let buffer = BufferIndex(index as u32);
         let buffers = self.geometry.buffers() as u32;
+        let room = self.hold_room();
         for link in &mut self.links {
             if link.reserve_cut || self.holds.is_cut_off(link.slot) {
                 continue;
@@ -1014,6 +1030,15 @@ impl<M> Producer<M> {
             if !own.held(buffer) {
                 continue;
             }
+            let older =
+                |&b: &u32| self.seq_of[b as usize] != self.published && own.held(BufferIndex(b));
+            self.last_cut = Some(CutReader {
+                pid: lemnos_linux_sys::unix::peer_cred(link.socket.as_fd())
+                    .ok()
+                    .map(|peer| peer.pid),
+                held: (0..buffers).filter(older).count(),
+                room,
+            });
             self.holds.remove(link.slot, self.writer.pool().page());
             // A reader holding a buffer the producer must take back holds past what it may: HELD.
             page::cut_off(
@@ -1094,6 +1119,11 @@ impl<M> Producer<M> {
     /// Readers cut off for the reserve so far, in O(1).
     pub const fn cut_off_for_reserve_count(&self) -> u64 {
         self.cut_for_reserve
+    }
+
+    /// The last reader cut off for the reserve, in O(1).
+    pub const fn last_cut(&self) -> Option<CutReader> {
+        self.last_cut
     }
 
     /// Publishes where the reserve bound could not be met, in O(1).

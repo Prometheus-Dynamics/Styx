@@ -228,7 +228,8 @@ impl Source {
             }
             // The producer cut this reader off for holding frames too long: not a camera failure.
             Err(err @ ReadError::Ended(StreamEnd::ConsumerFault)) => {
-                self.cut(now, err.to_string());
+                let why = reader.why(err);
+                self.cut(now, why);
                 None
             }
             Err(err) => {

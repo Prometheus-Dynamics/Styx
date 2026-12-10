@@ -627,9 +627,9 @@ fn record_loop(
             Ok(None) => {
                 let _ = reader.wait(Some(Duration::from_millis(25)));
             }
-            Err(ReadError::Ended(end)) => {
+            Err(err @ ReadError::Ended(_)) => {
                 if !stop.load(Ordering::Acquire) {
-                    counters.set_error(format!("stream ended: {end:?}"));
+                    counters.set_error(reader.why(err));
                 }
                 break;
             }

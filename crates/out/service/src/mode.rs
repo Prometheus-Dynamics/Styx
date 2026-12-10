@@ -1,8 +1,9 @@
 //! Sensor modes at run time: `modes <id>` lists them, `mode <id> <W>x<H>[@fps] [format]` switches.
 //!
 //! - **The list** is the sensor's own, read through the Lemnos sensor contract each time a native
-//!   camera opens: each mode's size, bit depth, frame format and the fastest rate its shortest
-//!   frame gives (frame length over line time, never a nominal rate).
+//!   camera opens: each mode's size, bit depth, frame format and the rates its shortest and
+//!   longest frames give (frame length over line time, never a nominal rate). A V4L2 size has the
+//!   rates its driver lists.
 //! - **A switch** names a listed size exactly, and optionally a rate and a format. A size no mode
 //!   has, a format no mode of that size has, or a rate above the mode's fastest is refused, and
 //!   nothing changes. On a camera that streams, the switch ends the camera's frame sockets with
@@ -21,7 +22,8 @@ use std::fmt;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use lemnos_contract_camera_sensor::{Mode, frame_length_for_fps_milli};
+use lemnos_contract_camera_sensor::{Mode, fps_milli_of, frame_length_for_fps_milli};
+use styx_control_proto::Rates;
 use styx_format::FourCc;
 
 /// How long a switch waits for the new mode's first published frame, before the mode's frame
@@ -117,6 +119,8 @@ pub struct ModeLine {
     pub format: Option<FourCc>,
     /// The rate of the mode's shortest frame, in milli-fps.
     pub max_fps_milli: u32,
+    /// The rate of its longest, in milli-fps; `None` when the sensor gives no longest.
+    pub min_fps_milli: Option<u32>,
     /// The mode's line time, frame offset and shortest frame (in lines): a rate asked is reached
     /// when the whole-line frame nearest to it is no shorter.
     pub line_time_ps: u32,
@@ -133,6 +137,12 @@ impl ModeLine {
             bit_depth: mode.link.bit_depth,
             format: styx_native_run::fourcc_for(mode).ok(),
             max_fps_milli: styx_native_run::fastest_fps_milli(mode),
+            min_fps_milli: (mode.frame_length_max > 0)
+                .then(|| {
+                    let longest = mode.frame_length_max.max(mode.frame_length_min);
+                    fps_milli_of(mode.line_time_ps, mode.frame_offset_ps, longest)
+                })
+                .flatten(),
             line_time_ps: mode.line_time_ps,
             frame_offset_ps: mode.frame_offset_ps,
             frame_length_min: mode.frame_length_min,
@@ -158,8 +168,15 @@ impl ModeLine {
         let format = self
             .format
             .map_or_else(|| "none".to_string(), |f| f.to_string());
+        let rates = match self.min_fps_milli {
+            Some(min) => Rates::Range {
+                min,
+                max: self.max_fps_milli,
+            },
+            None => Rates::Unknown,
+        };
         format!(
-            "mode {} {}x{} max_fps={} bits={} format={}{}",
+            "mode {} {}x{} max_fps={} bits={} format={} rates={rates}{}",
             self.index,
             self.width,
             self.height,
@@ -174,7 +191,7 @@ impl ModeLine {
 /// One of a V4L2 node's frame sizes, or a range of them, as `modes` lists it: a `mode` line for a
 /// size the driver lists (`VIDIOC_ENUM_FRAMESIZES` discrete), a `range` line for a stepwise or
 /// continuous range (not expanded into each step; continuous is a step of 1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SizeLine {
     pub index: u16,
     pub format: FourCc,
@@ -184,9 +201,8 @@ pub struct SizeLine {
     pub max: (u32, u32),
     /// A range's step; `None` for a listed size.
     pub step: Option<(u32, u32)>,
-    /// The rate of the shortest interval the driver gives (at a range's smallest size), in
-    /// milli-fps; `None` when it gives none.
-    pub max_fps_milli: Option<u32>,
+    /// The rates of the intervals the driver gives (at a range's smallest size).
+    pub rates: Rates,
     /// Significant bits per sample, as Styx knows the format; `None` for a compressed format or
     /// one Styx has no table entry for.
     pub bits: Option<u8>,
@@ -198,8 +214,7 @@ impl SizeLine {
         let mut out = Vec::new();
         for format in &device.formats {
             let bits = format.code.info().map(|i| i.sample_bits).filter(|&b| b > 0);
-            let fastest = |i: &styx_v4l2::Intervals| styx_v4l2::rate_range_milli(i).map(|r| r.1);
-            let mut push = |min, max, step, max_fps_milli| {
+            let mut push = |min, max, step, intervals| {
                 let index = u16::try_from(out.len()).unwrap_or(u16::MAX);
                 out.push(Self {
                     index,
@@ -207,7 +222,7 @@ impl SizeLine {
                     min,
                     max,
                     step,
-                    max_fps_milli,
+                    rates: rates_of(intervals),
                     bits,
                 });
             };
@@ -215,24 +230,30 @@ impl SizeLine {
                 styx_v4l2::Sizes::Discrete(sizes) => {
                     for size in sizes {
                         let at = (size.width, size.height);
-                        push(at, at, None, fastest(&size.intervals));
+                        push(at, at, None, &size.intervals);
                     }
                 }
                 styx_v4l2::Sizes::Stepwise(range) => push(
                     range.min,
                     range.max,
                     Some((range.step.0.max(1), range.step.1.max(1))),
-                    fastest(&range.intervals_at_min),
+                    &range.intervals_at_min,
                 ),
-                styx_v4l2::Sizes::Continuous(range) => push(
-                    range.min,
-                    range.max,
-                    Some((1, 1)),
-                    fastest(&range.intervals_at_min),
-                ),
+                styx_v4l2::Sizes::Continuous(range) => {
+                    push(range.min, range.max, Some((1, 1)), &range.intervals_at_min)
+                }
             }
         }
         out
+    }
+
+    /// The fastest of its rates, in milli-fps; `None` when the driver gives none.
+    pub(crate) fn max_fps_milli(&self) -> Option<u32> {
+        match &self.rates {
+            Rates::Unknown => None,
+            Rates::Listed(rates) => rates.iter().copied().max(),
+            Rates::Range { max, .. } => Some(*max),
+        }
     }
 
     /// Whether this line has `format` at `width`x`height`: the listed size, or a size inside the
@@ -254,12 +275,15 @@ impl SizeLine {
 
     /// The line `modes` answers with; `current` when the camera runs `format` at that size.
     pub(crate) fn line(&self, running: Option<(FourCc, u32, u32)>) -> String {
-        let fps = self.max_fps_milli.map_or_else(|| "-".to_string(), fps_text);
+        let fps = self
+            .max_fps_milli()
+            .map_or_else(|| "-".to_string(), fps_text);
         let bits = self.bits.map_or_else(|| "-".to_string(), |b| b.to_string());
         let current = running.is_some_and(|(f, w, h)| self.holds(f, w, h));
         let tail = format!(
-            "max_fps={fps} bits={bits} format={}{}",
+            "max_fps={fps} bits={bits} format={} rates={}{}",
             self.format,
+            self.rates,
             if current { " current" } else { "" }
         );
         match self.step {
@@ -269,6 +293,24 @@ impl SizeLine {
                 self.index, self.min.0, self.min.1, self.max.0, self.max.1
             ),
         }
+    }
+}
+
+/// The rates of a driver's intervals, fastest first.
+fn rates_of(intervals: &styx_v4l2::Intervals) -> Rates {
+    if let styx_v4l2::Intervals::Discrete(list) = intervals {
+        let mut rates: Vec<u32> = list.iter().filter_map(styx_v4l2::rate_milli).collect();
+        rates.sort_unstable_by(|a, b| b.cmp(a));
+        rates.dedup();
+        return if rates.is_empty() {
+            Rates::Unknown
+        } else {
+            Rates::Listed(rates)
+        };
+    }
+    match styx_v4l2::rate_range_milli(intervals) {
+        Some((min, max)) => Rates::Range { min, max },
+        None => Rates::Unknown,
     }
 }
 
@@ -333,7 +375,7 @@ pub(crate) fn check_sizes(
     };
     // The rate: a listed size's fastest interval bounds it. A range gives its intervals at its
     // smallest size only, so a rate there is the driver's to take or round.
-    if let (Some(fps), None, Some(max)) = (ask.fps_milli, line.step, line.max_fps_milli)
+    if let (Some(fps), None, Some(max)) = (ask.fps_milli, line.step, line.max_fps_milli())
         && fps > max
     {
         return Err(format!(
@@ -458,7 +500,7 @@ mod tests {
                 min: (640, 480),
                 max: (640, 480),
                 step: None,
-                max_fps_milli: Some(30_000),
+                rates: Rates::Listed(vec![30_000]),
                 bits: Some(8),
             },
             SizeLine {
@@ -467,7 +509,10 @@ mod tests {
                 min: (16, 16),
                 max: (1920, 1080),
                 step: Some((16, 8)),
-                max_fps_milli: Some(60_000),
+                rates: Rates::Range {
+                    min: 1_000,
+                    max: 60_000,
+                },
                 bits: None,
             },
         ];
@@ -537,13 +582,13 @@ mod tests {
         assert_eq!(
             text,
             [
-                "mode 0 640x480 max_fps=30.000 bits=8 format=YUYV current",
-                "mode 1 1280x720 max_fps=- bits=8 format=YUYV",
-                "range 2 16x16 1920x1080 step=16x8 max_fps=60.000 bits=- format=MJPG",
+                "mode 0 640x480 max_fps=30.000 bits=8 format=YUYV rates=30.000,15.000 current",
+                "mode 1 1280x720 max_fps=- bits=8 format=YUYV rates=-",
+                "range 2 16x16 1920x1080 step=16x8 max_fps=60.000 bits=- format=MJPG rates=1.000..60.000",
             ]
         );
         // The range holds a size on its grid only, in its own format.
-        let range = lines[2];
+        let range = &lines[2];
         assert!(range.holds(FourCc::new(*b"MJPG"), 1280, 720));
         assert!(!range.holds(FourCc::new(*b"MJPG"), 1281, 720));
         assert!(!range.holds(FourCc::new(*b"MJPG"), 1280, 2000));
@@ -565,6 +610,7 @@ mod tests {
             bit_depth: 10,
             format: Some(format.parse().unwrap()),
             max_fps_milli: fps_milli_of(9_100_000, 0, min).unwrap(),
+            min_fps_milli: fps_milli_of(9_100_000, 0, 52_000),
             line_time_ps: 9_100_000,
             frame_offset_ps: 0,
             frame_length_min: min,

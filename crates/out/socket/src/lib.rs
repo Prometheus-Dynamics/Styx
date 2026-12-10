@@ -40,8 +40,8 @@
 //!   so the camera always has its reserve free. A held frame takes precedence over the window: the
 //!   window shrinks first ([`Producer::kept_now`]), and a reader is cut off only if the bound is
 //!   still not met, the one holding the oldest frame past the window ([`Producer::set_reserve`],
-//!   [`Producer::reclaim`]). A reader may hold up to `buffers - reserve - 1` frames older than the
-//!   newest.
+//!   [`Producer::reclaim`]). The readers together may hold up to `buffers - reserve - 1` frames
+//!   older than the newest, the number [`Reader::hold_room`] gives.
 //! - **Cut while reading**: an adopter's mark (written straight into the hold table) is cut off
 //!   through the hold table when the reserve needs its frame ([`ProducerStats::adopter_cuts`]). A
 //!   reader cut off while it uses a frame's bytes may see the buffer reused under it:
@@ -71,8 +71,8 @@ use core::fmt;
 pub use geometry::Geometry;
 pub use ipc::{IPC_MAJOR, IPC_MINOR, IPC_VERSION, wire_surface as ipc_wire_surface};
 pub use producer::{
-    Accepted, BeginError, BellId, HANDSHAKE_TIMEOUT, HandshakePlan, OUTSIDE_BELLS, Producer,
-    ProducerConfig, ProducerStats, ReaderInfo,
+    Accepted, BeginError, BellId, CutReader, HANDSHAKE_TIMEOUT, HandshakePlan, OUTSIDE_BELLS,
+    Producer, ProducerConfig, ProducerStats, ReaderInfo,
 };
 pub use reader::{Frame, Next, ReadError, Reader, ReaderStats, Start, Torn};
 pub use shm_ring_holds::Limits;

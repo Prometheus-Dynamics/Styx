@@ -167,6 +167,9 @@ fn a_reader_holding_the_four_oldest_frames_is_cut_off_when_its_frame_leaves_the_
                 "the holder is cut off on the publish that takes its oldest frame out of the window"
             );
             assert!(producer.readers()[0].cut_off && producer.readers()[0].for_reserve);
+            let cut = producer.last_cut().expect("who was cut off");
+            assert_eq!(cut.pid, Some(std::process::id() as i32));
+            assert_eq!((cut.held, cut.room), (KEEP, BUFFERS - RESERVE - 1));
         }
     }
     let stats = producer.stats();

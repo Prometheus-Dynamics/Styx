@@ -709,6 +709,9 @@ impl Out {
         if cuts != self.cuts_shown {
             self.cuts_shown = cuts;
             slot.isp_reserve_cuts(self.k, cuts);
+            if let Some(cut) = self.producer.last_cut() {
+                slot.cut_reader(["isp0", "isp1"][self.k], cut);
+            }
         }
         (dropped, readers)
     }

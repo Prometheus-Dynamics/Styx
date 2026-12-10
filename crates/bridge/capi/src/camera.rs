@@ -615,7 +615,10 @@ impl RemoteLink {
                     // A cut-off reader: its frames are no longer valid to read; release them first.
                     return Err(Fail::new(
                         E_STOPPED,
-                        format!("{e}; release every frame you hold, then open the camera again"),
+                        format!(
+                            "{}; release every frame you hold, then open the camera again",
+                            self.reader.why(e)
+                        ),
                     ));
                 }
                 Err(e) => {

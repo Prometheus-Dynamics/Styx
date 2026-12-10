@@ -761,10 +761,22 @@ impl Reader {
     }
 
     /// How many frames this reader may hold, past the ring's newest frame, before the producer's
-    /// reserve cuts it off ([`crate::Producer::hold_room`]); `None` from a producer that does not
+    /// reserve cuts it off, the frames the ring's other readers hold among them ([`crate::Producer::hold_room`]); `None` from a producer that does not
     /// say. A frame the reader's consumers still hold counts.
     pub fn hold_room(&self) -> Option<usize> {
         self.producer.room()
+    }
+
+    /// `error` in words, for a log or a user. A reader cut off for holding frames is told how many
+    /// it may hold, a number `error` alone does not have.
+    pub fn why(&self, error: ReadError) -> String {
+        match (error, self.hold_room()) {
+            (ReadError::Ended(StreamEnd::ConsumerFault), Some(room)) => format!(
+                "the camera cut this reader off: it held frames while the camera needed their \
+                 buffers. Its readers together may hold {room} older than the newest"
+            ),
+            _ => error.to_string(),
+        }
     }
 
     /// Which ISP makes the stream's pictures, as the producer's state page says now (all zero for

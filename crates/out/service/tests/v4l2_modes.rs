@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use styx_format::FourCc;
 use styx_native_run::SystemClock;
 use styx_select::{Anchor, ListError, Listed, V4l2Lister};
+use styx_service::control::Rates;
 use styx_service::{Config, Deps, Discard, Listers, Nothing, Service, camera_socket};
 use styx_socket::{ReadError, Reader, StreamEnd};
-use styx_v4l2::{Device, Queue, Sizes, probe, probe_input, probe_node};
+use styx_v4l2::{Device, Intervals, Queue, Sizes, probe, probe_input, probe_node, rate_milli};
 
 /// The tests on the machine's capture devices run one at a time across every test run: the same
 /// lock as styx-v4l2's vivid tests (`$XDG_RUNTIME_DIR/styx-v4l2-devices.lock`).
@@ -598,5 +599,120 @@ fn the_status_says_the_rate_the_driver_gave() {
         (word("requested="), word("achieved=")),
         ("30000".to_string(), "30000".to_string())
     );
+    service.shutdown();
+}
+
+/// `modes` lists every rate the driver lists for a size, a switch takes each of them, and the
+/// frames a reader gets come at that rate. The camera is configured at 30: a switch to another
+/// rate is what its reader sees, not only what the status says.
+#[test]
+fn every_rate_listed_for_a_size_is_one_a_switch_runs_at() {
+    let _guard = device_lock();
+    let Some(device) = vivid() else {
+        styx_frame::not_run::not_run(
+            "vivid",
+            "styx-service the rates of a mode",
+            "no vivid capture node on this machine",
+        );
+        return;
+    };
+    let yuyv = device
+        .formats
+        .iter()
+        .find(|f| f.code == FourCc::YUYV)
+        .expect("vivid's webcam input offers YUYV");
+    let Sizes::Discrete(sizes) = &yuyv.sizes else {
+        panic!("vivid's webcam input lists discrete YUYV sizes");
+    };
+    let size = sizes
+        .iter()
+        .max_by_key(|s| match &s.intervals {
+            Intervals::Discrete(list) => list.len(),
+            _ => 0,
+        })
+        .expect("a size");
+    let Intervals::Discrete(intervals) = &size.intervals else {
+        panic!("vivid's webcam input lists discrete intervals");
+    };
+    let mut expected: Vec<u32> = intervals.iter().filter_map(rate_milli).collect();
+    expected.sort_unstable_by(|a, b| b.cmp(a));
+    expected.dedup();
+    assert!(
+        expected.len() > 2,
+        "vivid offers several rates: {expected:?}"
+    );
+    let (width, height) = (size.width, size.height);
+
+    let id = Anchor::VideoNode(device.path.clone()).name();
+    let dir = tempfile::Builder::new()
+        .prefix("styx-v4l2-rates-")
+        .tempdir()
+        .expect("a scratch folder");
+    let text = format!(
+        "socket_dir = \"{}\"\nscan_ms = 100\n[camera.\"{id}\"]\nformat = \"YUYV\"\n\
+         width = {width}\nheight = {height}\nfps_milli = 30000\n",
+        dir.path().display()
+    );
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(Nothing),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(One(device.path.clone())),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start the service");
+    let control = service.control_socket().to_path_buf();
+    next_size(&mut reader(dir.path(), &id));
+    let current = ask(&control, &format!("modes {id}"))
+        .iter()
+        .filter_map(|l| styx_service::control::parse_mode_line(l))
+        .find(|m| m.current)
+        .expect("the mode in force");
+    assert_eq!(current.rates, Rates::Listed(expected.clone()));
+    assert_eq!(current.max_fps_milli, expected[0]);
+
+    for rate in expected {
+        // Several frames of the slowest rates take seconds: the switch is checked at every rate,
+        // the frames at those of ten a second and more.
+        let text = format!("{}.{:03}", rate / 1000, rate % 1000);
+        let said = ask(&control, &format!("mode {id} {width}x{height}@{text}"));
+        assert!(
+            said[0].starts_with("switched ") && said[0].contains(&format!(" fps={text} ")),
+            "{text}: {said:?}"
+        );
+        if rate < 10_000 {
+            continue;
+        }
+        let mut frames = reader(dir.path(), &id);
+        let (mut first, mut last) = (None, (0, 0));
+        let deadline = Instant::now() + WAIT;
+        // A second of them: what the machine's load moves a frame's time by is a little of that.
+        while first.is_none_or(|(_, at)| last.1 < at + 1_000_000_000) {
+            match frames.next_frame() {
+                Ok(Some(frame)) => {
+                    last = (frame.lease().id(), frame.lease().timestamp_ns());
+                    first.get_or_insert(last);
+                }
+                Ok(None) => {
+                    assert!(Instant::now() < deadline, "no frames at {text}");
+                    let _ = frames.wait(Some(Duration::from_millis(5)));
+                }
+                Err(e) => panic!("the reader at {text}: {e}"),
+            }
+        }
+        // A frame the driver missed is a gap in the ids, so a busy machine does not slow this.
+        let (id0, t0) = first.expect("a first frame");
+        let seen = (last.0 - id0) as f64 * 1e12 / (last.1 - t0) as f64;
+        assert!(
+            (seen - f64::from(rate)).abs() < f64::from(rate) * 0.15,
+            "asked {text} and the frames come at {seen:.0} milli-fps"
+        );
+        println!("proof: {text} asked, {seen:.0} milli-fps seen");
+    }
     service.shutdown();
 }

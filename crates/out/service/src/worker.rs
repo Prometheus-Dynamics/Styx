@@ -850,9 +850,15 @@ fn open<R>(
                 };
             let mut config = StreamConfig::new(code, width, height);
             config.buffers = settings.buffers.unwrap_or(V4L2_BUFFERS);
+            // The rate asked as the driver lists it (`1001/30000` for 29.970), else as asked.
             config.interval = settings
                 .fps_milli
-                .and_then(|fps| Interval::new(1_000, fps))
+                .and_then(|fps| {
+                    probed
+                        .as_ref()
+                        .and_then(|device| listed_interval(device, code, (width, height), fps))
+                        .or_else(|| Interval::new(1_000, fps))
+                })
                 .or(chosen_interval);
             let mut capture =
                 V4l2Capture::start(&selection.key, config).map_err(|e| e.to_string())?;
@@ -949,7 +955,9 @@ fn replay_mode<'a>(
             min: size,
             max: size,
             step: None,
-            max_fps_milli,
+            rates: max_fps_milli.map_or(styx_control_proto::Rates::Unknown, |milli| {
+                styx_control_proto::Rates::Listed(vec![milli])
+            }),
             bits: format.code.info().map(|i| i.sample_bits).filter(|&b| b > 0),
         });
     }
@@ -972,9 +980,9 @@ fn replay_mode<'a>(
             found.ok_or_else(|| format!("the recordings have no mode {ask}"))?
         }
     };
-    let line = lines[chosen];
+    let line = &lines[chosen];
     let asked_milli = asked.and_then(|ask| ask.fps_milli);
-    let rate_milli = asked_milli.or(line.max_fps_milli);
+    let rate_milli = asked_milli.or(line.max_fps_milli());
     let at = v4l2_selection(
         &lines,
         (line.format, line.min.0, line.min.1),
@@ -1150,9 +1158,7 @@ fn v4l2_format_rank(code: FourCc) -> u8 {
 
 /// Fastest frame rate (milli-fps) and corresponding shortest interval offered by `intervals`.
 fn fastest_interval(intervals: &styx_v4l2::Intervals) -> (Option<u32>, Option<Interval>) {
-    let to_fps = |i: Interval| {
-        u32::try_from(u64::from(i.denominator.get()) * 1_000 / u64::from(i.numerator.get())).ok()
-    };
+    let to_fps = |i: Interval| styx_v4l2::rate_milli(&i);
     match intervals {
         styx_v4l2::Intervals::Discrete(list) => list
             .iter()
@@ -1164,6 +1170,27 @@ fn fastest_interval(intervals: &styx_v4l2::Intervals) -> (Option<u32>, Option<In
         | styx_v4l2::Intervals::Continuous { min, .. } => (to_fps(*min), Some(*min)),
         styx_v4l2::Intervals::Unknown => (None, None),
     }
+}
+
+/// The interval the driver lists for `code` at `size` that runs at `fps_milli`, as `modes` lists
+/// that rate.
+fn listed_interval(
+    device: &styx_v4l2::Device,
+    code: FourCc,
+    size: (u32, u32),
+    fps_milli: u32,
+) -> Option<Interval> {
+    let format = device.formats.iter().find(|f| f.code == code)?;
+    let styx_v4l2::Sizes::Discrete(sizes) = &format.sizes else {
+        return None;
+    };
+    let at = sizes.iter().find(|s| (s.width, s.height) == size)?;
+    let styx_v4l2::Intervals::Discrete(list) = &at.intervals else {
+        return None;
+    };
+    list.iter()
+        .copied()
+        .find(|i| styx_v4l2::rate_milli(i) == Some(fps_milli))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1640,6 +1667,11 @@ fn pump_frames(
                         || window.kept != kept
                         || window.bound_unmet != bound_unmet
                     {
+                        if window.reserve_cuts != reserve_cuts
+                            && let Some(cut) = producer.last_cut()
+                        {
+                            slot.cut_reader("raw", cut);
+                        }
                         window.reclaimed = reclaimed;
                         window.reserve_cuts = reserve_cuts;
                         window.kept = kept;

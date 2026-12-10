@@ -4,6 +4,7 @@
 //! Unknown line kinds and unknown fields are skipped, so a later addition to the service does not
 //! break an older client. A field the line does not carry, or carries as `-`, is `None`.
 
+use std::fmt;
 use std::path::PathBuf;
 
 use styx_controls::{ControlValue, DeviceKind, Rect};
@@ -72,6 +73,65 @@ impl Applied {
     }
 }
 
+/// The frame rates a mode runs at, in milli-fps (`rates=` on a `modes` line). A `mode` switch takes
+/// any of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Rates {
+    /// The driver gives none (`-`).
+    #[default]
+    Unknown,
+    /// Exactly these, fastest first (a USB camera's list: `30.000,15.000`).
+    Listed(Vec<u32>),
+    /// Every rate from the slowest to the fastest (`1.000..60.000`). A CSI sensor's rates are one
+    /// line of its frame apart, and a driver's own step may be coarser than a thousandth: it runs
+    /// the nearest it has, and the switch's answer says which.
+    Range { min: u32, max: u32 },
+}
+
+impl Rates {
+    /// Reads a `rates=` value; `None` for one this build does not read.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text == "-" {
+            return Some(Self::Unknown);
+        }
+        if let Some((min, max)) = text.split_once("..") {
+            return Some(Self::Range {
+                min: milli_of(min)?,
+                max: milli_of(max)?,
+            });
+        }
+        text.split(',')
+            .map(milli_of)
+            .collect::<Option<_>>()
+            .map(Self::Listed)
+    }
+}
+
+impl fmt::Display for Rates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let one = |f: &mut fmt::Formatter<'_>, milli: u32| {
+            write!(f, "{}.{:03}", milli / 1000, milli % 1000)
+        };
+        match self {
+            Self::Unknown => f.write_str("-"),
+            Self::Listed(rates) => {
+                for (i, rate) in rates.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    one(f, *rate)?;
+                }
+                Ok(())
+            }
+            Self::Range { min, max } => {
+                one(f, *min)?;
+                f.write_str("..")?;
+                one(f, *max)
+            }
+        }
+    }
+}
+
 /// One line of a `modes` answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeEntry {
@@ -85,11 +145,13 @@ pub struct ModeEntry {
     pub bits: u8,
     /// The frame format (`None` when the service writes `none`).
     pub format: Option<String>,
+    /// The rates it runs at; [`Rates::Unknown`] also from a service that does not write them.
+    pub rates: Rates,
     /// The mode in force.
     pub current: bool,
 }
 
-/// Reads a `mode <i> <W>x<H> max_fps=.. bits=.. format=..[ current]` line; `None` for another.
+/// Reads a `mode <i> <W>x<H> max_fps=.. bits=.. format=.. rates=..[ current]` line; `None` for another.
 pub fn parse_mode_line(line: &str) -> Option<ModeEntry> {
     let mut words = line.split_ascii_whitespace();
     if words.next()? != "mode" {
@@ -104,6 +166,7 @@ pub fn parse_mode_line(line: &str) -> Option<ModeEntry> {
         max_fps_milli: 0,
         bits: 0,
         format: None,
+        rates: Rates::Unknown,
         current: false,
     };
     for word in words {
@@ -113,6 +176,7 @@ pub fn parse_mode_line(line: &str) -> Option<ModeEntry> {
             Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
             Some(("bits", v)) => entry.bits = v.parse().ok()?,
             Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
+            Some(("rates", v)) => entry.rates = Rates::parse(v).unwrap_or_default(),
             None if word == "current" => entry.current = true,
             _ => {}
         }
@@ -133,12 +197,15 @@ pub struct RangeEntry {
     /// Significant bits per sample; 0 when not known.
     pub bits: u8,
     pub format: Option<String>,
+    /// The rates at the smallest size; [`Rates::Unknown`] also from a service that does not write
+    /// them.
+    pub rates: Rates,
     /// The size in force is in this range.
     pub current: bool,
 }
 
-/// Reads a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..[
-/// current]` line; `None` for another.
+/// Reads a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..
+/// rates=..[ current]` line; `None` for another.
 pub fn parse_range_line(line: &str) -> Option<RangeEntry> {
     let mut words = line.split_ascii_whitespace();
     if words.next()? != "range" {
@@ -157,6 +224,7 @@ pub fn parse_range_line(line: &str) -> Option<RangeEntry> {
         max_fps_milli: 0,
         bits: 0,
         format: None,
+        rates: Rates::Unknown,
         current: false,
     };
     for word in words {
@@ -166,6 +234,7 @@ pub fn parse_range_line(line: &str) -> Option<RangeEntry> {
             Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
             Some(("bits", v)) => entry.bits = v.parse().ok()?,
             Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
+            Some(("rates", v)) => entry.rates = Rates::parse(v).unwrap_or_default(),
             None if word == "current" => entry.current = true,
             _ => {}
         }
@@ -374,6 +443,9 @@ pub struct CameraLine {
     pub reclaimed: Option<u64>,
     /// Readers cut off for the reserve (`reserve_cuts=`).
     pub reserve_cuts: Option<u64>,
+    /// The last reader cut off for the reserve, of the raw ring or a processed one's
+    /// (`cut_reader=`), since the service started.
+    pub cut_reader: Option<CutReader>,
     /// The mode in force: its index (`mode=`, `None` for a V4L2 format with no index), format,
     /// bits, why it was picked (one word) and its text (spaces are `_`).
     pub mode: Option<u16>,
@@ -585,6 +657,7 @@ pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
             "reserve" => camera.reserve = number,
             "reclaimed" => camera.reclaimed = number,
             "reserve_cuts" => camera.reserve_cuts = number,
+            "cut_reader" => camera.cut_reader = CutReader::parse(value),
             "mode" => camera.mode = value.parse().ok(),
             "format" => camera.format = text,
             "bits" => camera.bits = value.parse().ok(),
@@ -666,6 +739,52 @@ fn pair(value: &str) -> Option<(u64, u64)> {
 }
 
 /// `<ring|marks>:<found>:<expected>`; `-` and anything else is `None`.
+/// A reader the camera cut off: it held frames while the camera needed their buffers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutReader {
+    /// The ring it read: `raw`, `isp0` or `isp1`.
+    pub ring: String,
+    /// Its process, when known.
+    pub pid: Option<i32>,
+    /// How many frames older than the newest it held.
+    pub held: u64,
+    /// How many of those the ring's readers together may hold.
+    pub room: u64,
+    /// The process's name; empty when it had gone.
+    pub name: String,
+}
+
+impl CutReader {
+    /// Reads a `cut_reader=` value, `<ring>:<pid>:<held>/<room>:<name>`.
+    pub fn parse(value: &str) -> Option<Self> {
+        let mut parts = value.splitn(4, ':');
+        let ring = parts.next()?.to_string();
+        let pid = match parts.next()? {
+            "-" => None,
+            pid => Some(pid.parse().ok()?),
+        };
+        let (held, room) = parts.next()?.split_once('/')?;
+        Some(Self {
+            ring,
+            pid,
+            held: held.parse().ok()?,
+            room: room.parse().ok()?,
+            name: parts.next()?.to_string(),
+        })
+    }
+}
+
+impl fmt::Display for CutReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:", self.ring)?;
+        match self.pid {
+            Some(pid) => write!(f, "{pid}")?,
+            None => f.write_str("-")?,
+        }
+        write!(f, ":{}/{}:{}", self.held, self.room, self.name)
+    }
+}
+
 fn parse_layout(value: &str) -> Option<LayoutRefused> {
     let mut parts = value.split(':');
     let which = match parts.next()? {

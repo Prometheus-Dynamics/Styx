@@ -1410,6 +1410,32 @@ fn a_reader_that_never_lets_go_is_cut_off_for_the_reserve_and_the_camera_keeps_s
     assert_eq!(field(&status, "publish"), Some("publishing"), "{status}");
     assert_eq!(field(&status, "publish_dropped"), Some("0"), "{status}");
     assert_eq!(field(&status, "reserve_cuts"), Some("1"), "{status}");
+    // The status names the reader cut off: this process, with what it held and may hold.
+    let cut = field(&status, "cut_reader")
+        .and_then(styx_service::control::CutReader::parse)
+        .unwrap_or_else(|| panic!("no reader named in {status}"));
+    let room = hoard - 1;
+    assert_eq!(
+        (cut.ring.as_str(), cut.pid, cut.held, cut.room),
+        (
+            "raw",
+            Some(std::process::id() as i32),
+            hoard as u64,
+            room as u64
+        ),
+        "{status}"
+    );
+    let comm = std::fs::read_to_string("/proc/self/comm").expect("comm");
+    assert_eq!(cut.name, comm.trim().replace(' ', "_"), "{status}");
+    // The reader itself is told the number it may hold.
+    let end = hoarder.next_frame().expect_err("cut off");
+    assert!(
+        hoarder
+            .why(end)
+            .contains(&format!("may hold {room} older than the newest")),
+        "{}",
+        hoarder.why(end)
+    );
     let number = |key: &str| -> usize {
         field(&status, key)
             .and_then(|v| v.parse().ok())

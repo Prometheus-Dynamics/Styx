@@ -557,21 +557,24 @@ pub(crate) fn intervals_of(
     }
 }
 
+/// The frame rate of one interval, in millihertz.
+pub fn rate_milli(interval: &Interval) -> Option<u32> {
+    let per = u64::from(interval.denominator.get()) * 1000 / u64::from(interval.numerator.get());
+    u32::try_from(per).ok()
+}
+
 /// The frame rates the intervals allow, in millihertz: the longest interval's rate up to the
 /// shortest's. `None` when the driver did not say.
 pub fn rate_range_milli(intervals: &Intervals) -> Option<(u32, u32)> {
-    let milli = |i: &Interval| {
-        u32::try_from(u64::from(i.denominator.get()) * 1000 / u64::from(i.numerator.get())).ok()
-    };
     let (shortest, longest) = match intervals {
         Intervals::Discrete(list) => {
-            let rates: Vec<u32> = list.iter().filter_map(milli).collect();
+            let rates: Vec<u32> = list.iter().filter_map(rate_milli).collect();
             return Some((*rates.iter().min()?, *rates.iter().max()?));
         }
         Intervals::Stepwise { min, max, .. } | Intervals::Continuous { min, max } => (min, max),
         Intervals::Unknown => return None,
     };
-    Some((milli(longest)?, milli(shortest)?))
+    Some((rate_milli(longest)?, rate_milli(shortest)?))
 }
 
 /// A driver's interval as a format-crate interval; a zero numerator or denominator is no interval.

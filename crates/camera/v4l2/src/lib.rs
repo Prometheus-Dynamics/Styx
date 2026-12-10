@@ -28,7 +28,8 @@ pub use error::Error;
 pub use holders::{Holder, holders};
 pub use probe::{
     Device, DeviceMenuItem, Format, Intervals, Listing, Node, Opener, Prober, Queue, RawControl,
-    Size, SizeRange, Sizes, System, probe, probe_card, probe_input, probe_node, rate_range_milli,
+    Size, SizeRange, Sizes, System, probe, probe_card, probe_input, probe_node, rate_milli,
+    rate_range_milli,
 };
 pub use stream::{
     ANSWER_WAIT, Delivery, NodeControls, STOP_WAIT, State, Status, Stream, StreamConfig,

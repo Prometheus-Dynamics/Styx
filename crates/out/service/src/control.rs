@@ -10,7 +10,7 @@
 //! | `claim <id> <uid> <name>` | `ok`. From root only: until the connection ends, only the account `<uid>` may change the camera (see `claims`); the camera's `list` line says `claimed_by=<name>`. A claim on the camera before it gives way. The connection may stay idle and does not count to [`MAX_CONNECTIONS`] |
 //! | `unclaim <id>` | `ok`. From root only: ends the claim on the camera, whoever made it |
 //! | `version` | `version styx-ipc=<major>.<minor> styx=<crate version>`, then `ok`. `styx-ipc` is the version of the service's inter-process surface (this protocol, the frame sockets, their state pages): from the first release a minor only adds and a major may break; until then it stays 2.0 (`styx_socket::IPC_VERSION`) |
-//! | `list` | one `control socket=.. mode=.. group=.. gid=.. ipc=..` line for the control socket (its effective mode and group, see `access`; `ipc` is `styx-ipc`, as `version` says), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. claimed_by=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
+//! | `list` | one `control socket=.. mode=.. group=.. gid=.. ipc=..` line for the control socket (its effective mode and group, see `access`; `ipc` is `styx-ipc`, as `version` says), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. cut_reader=<ring>:<pid>:<held>/<room>:<name> rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. claimed_by=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
 //! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. [asked=..] value=..` line per standard control the camera has (`value` is the one in force; `asked` is the one last set, given when the two differ: the camera takes the nearest it can, and a set takes a few frames to land), one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
@@ -19,7 +19,7 @@
 //! | `set <id> rotation <0\|90\|180\|270> 0` | the processed pictures turned clockwise (`isp <id> rotation=..`; the processed sockets end as reconfigured), then `ok` |
 //! | `set <id> colour <colour\|mono> 0` | the processed pictures in colour or in luma only (the ISP's colour matrix; no copy, no reconnect), then `ok` |
 //! | `start <id>` / `stop <id>` | `ok`. Starts or stops the camera by hand |
-//! | `modes <id>` | one `mode <i> <W>x<H> max_fps=.. bits=.. format=..[ current]` line per sensor mode (`max_fps` is its shortest frame's rate), then `ok`. A native camera lists them once it has opened. A V4L2 camera lists its node's formats and sizes once it has opened: a `mode` line per listed size (`max_fps` is the shortest interval's rate) and a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..[ current]` line per stepwise or continuous range (`max_fps` at its smallest size); `-` is a value the driver or the format does not give (no interval, a compressed format's bits). A recording and libcamera answer `err` |
+//! | `modes <id>` | one `mode <i> <W>x<H> max_fps=.. bits=.. format=.. rates=..[ current]` line per sensor mode (`max_fps` is its shortest frame's rate), then `ok`. `rates` is every rate the mode runs at, and a `mode` switch takes any of them: a list, fastest first (`30.000,15.000`), or all from the slowest to the fastest (`1.000..60.000`), or `-` where the driver gives none. A native camera lists them once it has opened. A V4L2 camera lists its node's formats and sizes once it has opened: a `mode` line per listed size (`max_fps` is the shortest interval's rate) and a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=.. rates=..[ current]` line per stepwise or continuous range (`max_fps` and `rates` at its smallest size); `-` is a value the driver or the format does not give (no interval, a compressed format's bits). A recording and libcamera answer `err` |
 //! | `mode <id> <W>x<H>[@fps] [format]` | a run-time mode switch (see `mode`): `switched mode=.. size=.. fps=.. format=.. generation=.. aaa=<seeded\|cold\|off>` once the new mode's first frame is published, then `ok`; on a camera not streaming, `pending size=.. fps=.. format=..` then `ok` (its next start takes it). Refused (`err`, nothing changes) for a size, format or rate no listed mode has, for a recording, and while a switch is in progress (`is switching`); a mode that does not start answers `err mode .. did not start: <why>; back on <mode before>` and the camera streams on in the mode before |
 //! | `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off] [rotation=<0\|90\|180\|270>]` | a run-time change of the processed outputs (see `isp`): keys left out stay as they are. `isp-changed output0=.. output1=.. generation=<g0>[,<g1>] aaa=<kept\|off>` once the new outputs run, then `ok`; `unchanged ..` then `ok` when nothing differs; on a camera whose processed stream is not running, `pending output0=.. output1=..` then `ok` (its next start takes them). Only the processed sockets end (`Reconfigured`); the raw socket and 3A carry on. Refused (`err`, nothing changes) on a camera with no processed stream, for a second output larger than the first, for outputs the ISP in force cannot make (`err isp: <why>; nothing changed (<outputs in force>)`), and while a switch is in progress (`is switching`). Outputs that pass the check but do not start answer `err isp .. did not start: <why>; back on <outputs before>`. The change lasts until the service restarts; the config file is not rewritten |
 //!
@@ -1808,6 +1808,7 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
     let aaa = &status.aaa;
     let isp = &status.isp;
     let preview = &status.preview;
+    let cut_reader = status.cut_reader.as_ref().map(ToString::to_string);
     let ae_state = if aaa.running && aaa.ae {
         match aaa.ae_settled {
             Some(true) => "settled",
@@ -1832,7 +1833,7 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
     let flicker = aaa.running.then_some(aaa.flicker);
     let _ = write!(
         out,
-        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} claimed_by={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={}/{} isp_short={} isp_fallback={} isp_left_out={} isp_switches={}/{} isp_published={}/{} isp_dropped={}/{} isp_readers={}/{} isp_buffers={} isp_reserve={} isp_reserve_cuts={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
+        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} cut_reader={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} claimed_by={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={}/{} isp_short={} isp_fallback={} isp_left_out={} isp_switches={}/{} isp_published={}/{} isp_dropped={}/{} isp_readers={}/{} isp_buffers={} isp_reserve={} isp_reserve_cuts={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
         Clipped(&status.id),
         status.state,
         OwnerDisplay(status),
@@ -1861,6 +1862,7 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
         keep.hardware_reserve,
         keep.reclaimed,
         keep.reserve_cuts,
+        OptOneLineWord(cut_reader.as_deref()),
         RateReasonWord(status),
         OptDisplay(
             status
@@ -2121,6 +2123,7 @@ mod tests {
             bit_depth: 10,
             format: Some(FourCc::new(*b"pRAA")),
             max_fps_milli: 119_990,
+            min_fps_milli: Some(2_113),
             line_time_ps: 9_100_000,
             frame_offset_ps: 0,
             frame_length_min: 916,
@@ -2146,7 +2149,8 @@ mod tests {
         assert_eq!(
             modes(&slot),
             vec![
-                "mode 0 320x40 max_fps=119.990 bits=10 format=pRAA".to_string(),
+                "mode 0 320x40 max_fps=119.990 bits=10 format=pRAA rates=2.113..119.990"
+                    .to_string(),
                 "ok".to_string()
             ]
         );
@@ -2274,6 +2278,7 @@ mod tests {
             max_fps_milli: 0,
             bits: 0,
             format: None,
+            rates: Rates::Unknown,
             current: false,
         };
         for word in words {
@@ -2293,15 +2298,17 @@ mod tests {
     #[test]
     fn a_v4l2_modes_answer_reads_in_full_and_an_old_client_skips_what_it_does_not_know() {
         let answer = [
-            "mode 0 640x480 max_fps=30.000 bits=8 format=YUYV current",
-            "mode 1 1280x720 max_fps=- bits=8 format=YUYV",
-            "range 2 16x16 1920x1080 step=16x8 max_fps=60.000 bits=- format=MJPG",
+            "mode 0 640x480 max_fps=30.000 bits=8 format=YUYV rates=30.000,15.000 current",
+            "mode 1 1280x720 max_fps=- bits=8 format=YUYV rates=-",
+            "range 2 16x16 1920x1080 step=16x8 max_fps=60.000 bits=- format=MJPG rates=1.000..60.000",
             "ok",
         ];
         let modes: Vec<ModeEntry> = answer.iter().filter_map(|l| parse_mode_line(l)).collect();
         assert_eq!(modes.len(), 2);
         assert_eq!((modes[0].max_fps_milli, modes[0].bits), (30_000, 8));
         assert!(modes[0].current);
+        assert_eq!(modes[0].rates, Rates::Listed(vec![30_000, 15_000]));
+        assert_eq!(modes[1].rates, Rates::Unknown);
         assert_eq!(modes[1].max_fps_milli, 0, "`-` reads as not known");
         let ranges: Vec<RangeEntry> = answer.iter().filter_map(|l| parse_range_line(l)).collect();
         assert_eq!(
@@ -2314,6 +2321,10 @@ mod tests {
                 max_fps_milli: 60_000,
                 bits: 0,
                 format: Some("MJPG".to_string()),
+                rates: Rates::Range {
+                    min: 1_000,
+                    max: 60_000,
+                },
                 current: false,
             }]
         );
@@ -2323,7 +2334,13 @@ mod tests {
             .iter()
             .filter_map(|l| old_parse_mode_line(l))
             .collect();
-        assert_eq!(old, modes[..1]);
+        assert_eq!(
+            old,
+            [ModeEntry {
+                rates: Rates::Unknown,
+                ..modes[0].clone()
+            }]
+        );
     }
 
     #[test]

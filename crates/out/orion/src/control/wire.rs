@@ -7,8 +7,8 @@
 use serde::{Deserialize, Serialize};
 use styx_control_client::{Error as ControlError, ErrorKind, IspAsk, ModeListing, PreviewAsk};
 use styx_control_proto::{
-    Access, CameraLine, ControlLine, ControlsAnswer, CopyLine, DeviceLine, IspAnswer, Listing,
-    ModeEntry, PreviewAnswer, RangeEntry, Shown, Span, SwitchAnswer,
+    Access, CameraLine, ControlLine, ControlsAnswer, CopyLine, CutReader, DeviceLine, IspAnswer,
+    Listing, ModeEntry, PreviewAnswer, RangeEntry, Rates, Shown, Span, SwitchAnswer,
 };
 use styx_controls::{ControlValue, DeviceKind};
 
@@ -485,6 +485,9 @@ pub struct CameraSummary {
     pub reclaimed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserve_cuts: Option<u64>,
+    /// The last reader cut off for the reserve, of any of the camera's rings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_reader: Option<CutReaderSummary>,
     /// The mode in force: its index (none for a V4L2 format with no index), format, bits, why it
     /// was picked and its text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -569,6 +572,7 @@ impl CameraSummary {
             reserve: line.reserve,
             reclaimed: line.reclaimed,
             reserve_cuts: line.reserve_cuts,
+            cut_reader: line.cut_reader.as_ref().map(CutReaderSummary::from),
             mode: line.mode,
             format: line.format.clone(),
             bits: line.bits,
@@ -580,6 +584,33 @@ impl CameraSummary {
             isp1_buffers: line.isp_buffers[1],
             isp1_reserve: line.isp_reserve[1],
             isp1_reserve_cuts: line.isp_reserve_cuts[1],
+        }
+    }
+}
+
+/// A reader the camera cut off, in [`CameraSummary`]: it held frames while the camera needed their
+/// buffers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutReaderSummary {
+    /// The ring it read: `raw`, `isp0` or `isp1`.
+    pub ring: String,
+    /// Its process's name (empty when it had gone) and number.
+    pub name: String,
+    pub pid: Option<i32>,
+    /// How many frames older than the newest it held, and how many of those the ring's readers
+    /// together may hold.
+    pub held: u64,
+    pub room: u64,
+}
+
+impl From<&CutReader> for CutReaderSummary {
+    fn from(cut: &CutReader) -> Self {
+        Self {
+            ring: cut.ring.clone(),
+            name: cut.name.clone(),
+            pid: cut.pid,
+            held: cut.held,
+            room: cut.room,
         }
     }
 }
@@ -634,6 +665,13 @@ pub struct ModeSummary {
     pub max_fps_milli: u32,
     pub bits: u8,
     pub format: Option<String>,
+    /// The rates it runs at, fastest first, in milli-fps: a mode switch takes any of them. Empty
+    /// when it runs at any in `rate_range_milli`, or when the driver gives none.
+    #[serde(default)]
+    pub rates_milli: Vec<u32>,
+    /// The slowest and fastest of its rates, every one between them one it runs at.
+    #[serde(default)]
+    pub rate_range_milli: Option<(u32, u32)>,
     pub current: bool,
 }
 
@@ -646,6 +684,14 @@ impl From<&ModeEntry> for ModeSummary {
             max_fps_milli: entry.max_fps_milli,
             bits: entry.bits,
             format: entry.format.clone(),
+            rates_milli: match &entry.rates {
+                Rates::Listed(rates) => rates.clone(),
+                Rates::Range { .. } | Rates::Unknown => Vec::new(),
+            },
+            rate_range_milli: match entry.rates {
+                Rates::Range { min, max } => Some((min, max)),
+                Rates::Listed(_) | Rates::Unknown => None,
+            },
             current: entry.current,
         }
     }
@@ -661,6 +707,13 @@ pub struct RangeSummary {
     pub max_fps_milli: u32,
     pub bits: u8,
     pub format: Option<String>,
+    /// The rates it runs at, fastest first, in milli-fps: a mode switch takes any of them. Empty
+    /// when it runs at any in `rate_range_milli`, or when the driver gives none.
+    #[serde(default)]
+    pub rates_milli: Vec<u32>,
+    /// The slowest and fastest of its rates, every one between them one it runs at.
+    #[serde(default)]
+    pub rate_range_milli: Option<(u32, u32)>,
     pub current: bool,
 }
 
@@ -674,6 +727,14 @@ impl From<&RangeEntry> for RangeSummary {
             max_fps_milli: entry.max_fps_milli,
             bits: entry.bits,
             format: entry.format.clone(),
+            rates_milli: match &entry.rates {
+                Rates::Listed(rates) => rates.clone(),
+                Rates::Range { .. } | Rates::Unknown => Vec::new(),
+            },
+            rate_range_milli: match entry.rates {
+                Rates::Range { min, max } => Some((min, max)),
+                Rates::Listed(_) | Rates::Unknown => None,
+            },
             current: entry.current,
         }
     }

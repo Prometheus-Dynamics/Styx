@@ -169,11 +169,16 @@ The rest of the system reads frames through this ring.
   `connect_with(Start::NextNew)` starts with the next one published.
 - **The producer never waits:** with no free buffer a frame is dropped and counted. A reader too
   slow for the ring's history loses frames, and counts them as skipped.
-- **Holds:** a reader holds a frame for as long as it keeps its `Frame`. The camera keeps a
-  reserve of free buffers (`hardware_reserve`, default half the pool, at least 2). All readers
-  together may hold `buffers - hardware_reserve - 1` frames older than the newest. Past that, the
-  ring's window of recent frames shrinks first. Only if that is not enough is the reader holding
-  the oldest frame cut off, and it is told so (`ReadError::Ended(ConsumerFault)`).
+- **How many frames you may hold:** ask `Reader::hold_room()`. It is the number of frames older
+  than the newest that all the readers of the ring may hold between them:
+  `buffers - hardware_reserve - 1`. A USB camera with Styx's defaults has eight buffers and keeps
+  four, so the number is **3**. A frame is held for as long as anything keeps its `Frame`: a
+  queue, a slow encoder, a copy of the handle in another thread.
+- **What happens past that:** the ring's window of recent frames shrinks first. If that is not
+  enough, the reader holding the oldest frame is cut off: its next read gives
+  `ReadError::Ended(ConsumerFault)`, and `Reader::why` says the number. It must drop its frames
+  and connect again. A reader that is cut off over and over loses frames each time and looks like
+  a camera with a low frame rate. The camera's status says who it was (`cut_reader=`).
 - **Limits:** `Limits` caps the buffers one reader may hold and for how long.
 - **Torn reads:** a reader cut off while it uses a frame's bytes may see the buffer reused under
   it. `Frame::read` re-checks the buffer after the use and returns `Torn` instead of the value,
@@ -182,7 +187,9 @@ The rest of the system reads frames through this ring.
 - **A service that dies**, killed or not, ends its readers' streams: they connect again.
 
 The status line per camera shows the window and the cuts: `keep=`, `kept=`, `buffers=`,
-`reserve=`, `reserve_cuts=` and `bound_unmet=`.
+`reserve=`, `reserve_cuts=` and `bound_unmet=`. `cut_reader=<ring>:<pid>:<held>/<room>:<name>` is
+the last reader cut off: `raw:4120:4/3:java` held four frames older than the newest where three
+may be held.
 
 ## C: `styx-capi`
 

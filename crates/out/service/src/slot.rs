@@ -7,6 +7,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use styx_control_proto::CutReader;
 #[cfg(test)]
 use styx_controls::FrameMetadata;
 use styx_controls::{Control, ControlValue, Update};
@@ -387,6 +388,8 @@ pub struct CameraStatus {
     pub measured_milli: Option<u32>,
     /// The frame ring's keep window, pool size, hardware reserve and reclaimed count.
     pub keep: KeepWindow,
+    /// The last reader cut off for holding frames the camera needed, since the service started.
+    pub cut_reader: Option<CutReader>,
     /// The capture timestamps the measured rate is taken over.
     pub rate_window: RateWindow,
     /// The sensor mode a native camera runs in, and why it was chosen (`None` for the other
@@ -648,6 +651,7 @@ impl Slot {
             achieved_meta_milli: None,
             measured_milli: None,
             keep: KeepWindow::default(),
+            cut_reader: None,
             rate_window: RateWindow::new(),
             mode: None,
             mode_asked: None,
@@ -1376,9 +1380,6 @@ impl Slot {
         set_text(&mut status.aaa.reason, why);
     }
 
-    /// The processed outputs' ring buffers and reserve, `None` for an output that is not up. The
-    /// ISP thread calls it only when they change: when it makes its outputs, and when the back
-    /// end's share moves.
     /// Output `k`'s readers cut off for the reserve: the ISP thread calls it only when the count
     /// moves.
     pub(crate) fn isp_reserve_cuts(&self, k: usize, cuts: u64) {
@@ -1387,6 +1388,25 @@ impl Slot {
         }
     }
 
+    /// A reader cut off for the reserve, from `ring` (`raw`, `isp0` or `isp1`). Called only when
+    /// one is: it reads the reader's name.
+    pub(crate) fn cut_reader(&self, ring: &'static str, cut: styx_socket::CutReader) {
+        let name = cut
+            .pid
+            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+            .unwrap_or_default();
+        lock(&self.status).cut_reader = Some(CutReader {
+            ring: ring.to_string(),
+            pid: cut.pid,
+            held: cut.held as u64,
+            room: cut.room as u64,
+            name: name.trim().to_string(),
+        });
+    }
+
+    /// The processed outputs' ring buffers and reserve, `None` for an output that is not up. The
+    /// ISP thread calls it only when they change: when it makes its outputs, and when the back
+    /// end's share moves.
     pub(crate) fn isp_ring_shapes(&self, shapes: [Option<(usize, usize)>; 2]) {
         for (k, shape) in shapes.into_iter().enumerate() {
             let (buffers, reserve) = shape.unwrap_or((0, 0));

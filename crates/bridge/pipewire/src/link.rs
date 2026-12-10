@@ -239,7 +239,8 @@ impl Link {
             }
             // Cut off for holding frames too long: not a camera failure.
             Err(err @ ReadError::Ended(StreamEnd::ConsumerFault)) => {
-                self.cut(now, err.to_string());
+                let why = reader.why(err);
+                self.cut(now, why);
                 None
             }
             Err(err) => {
@@ -303,7 +304,7 @@ fn pass(reader: &mut Reader, learner: &mut Learner) -> Pass {
                 return Pass::Ended;
             }
             Err(err @ ReadError::Ended(StreamEnd::ConsumerFault)) => {
-                return Pass::Cut(err.to_string());
+                return Pass::Cut(reader.why(err));
             }
             Err(err) => return Pass::Failed(err.to_string()),
         }
