@@ -420,6 +420,14 @@ fn drain(
 fn store(slot: &Slot, asked: Switch, switch: &mut Option<Switch>) {
     let previous = switch.take().map_or(asked.previous, |old| old.previous);
     slot.set_mode_asked(Some(asked.ask));
+    *switch = Some(Switch {
+        ask: asked.ask,
+        previous,
+        reply: None,
+        seeded: false,
+    });
+    // Cleared before the answer: the asker's next request must not find the camera still switching.
+    slot.switching.store(false, Ordering::Release);
     if let Some(reply) = &asked.reply {
         let ask = asked.ask;
         let _ = reply.send(Ok(format!(
@@ -432,13 +440,6 @@ fn store(slot: &Slot, asked: Switch, switch: &mut Option<Switch>) {
                 .map_or_else(|| "-".to_string(), |f| f.to_string())
         )));
     }
-    *switch = Some(Switch {
-        ask: asked.ask,
-        previous,
-        reply: None,
-        seeded: false,
-    });
-    slot.switching.store(false, Ordering::Release);
 }
 
 /// A switch whose mode did not start: the mode before it again, and the answer says why.
@@ -451,10 +452,11 @@ fn revert(slot: &Slot, asked: Switch, why: &str) {
     let text = format!("mode {} did not start: {why}; back on {back}", asked.ask);
     eprintln!("styx-service: camera {}: {text}", slot.id);
     slot.note_error(text.clone());
+    // Cleared before the answer: the asker's next request must not find the camera still switching.
+    slot.switching.store(false, Ordering::Release);
     if let Some(reply) = asked.reply {
         let _ = reply.send(Err(text));
     }
-    slot.switching.store(false, Ordering::Release);
 }
 
 /// The config's mode, as a switch's refusal names it.
@@ -526,10 +528,11 @@ fn switched(slot: &Slot, asked: Switch, generation: Option<u64>) {
         asked.ask.width, asked.ask.height,
     );
     eprintln!("styx-service: camera {}: switched to {text}", slot.id);
+    // Cleared before the answer: the asker's next request must not find the camera still switching.
+    slot.switching.store(false, Ordering::Release);
     if let Some(reply) = asked.reply {
         let _ = reply.send(Ok(text));
     }
-    slot.switching.store(false, Ordering::Release);
 }
 
 /// The settings an attempt opens the camera with: the config's, with a run-time mode in place of

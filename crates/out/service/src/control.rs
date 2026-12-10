@@ -1035,7 +1035,7 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
         slot.switching.store(false, Ordering::Release);
         return vec!["err the camera's worker has ended".to_string()];
     }
-    // The worker clears `switching` as it answers; a request that stops waiting leaves it set
+    // The worker clears `switching` before it answers; a request that stops waiting leaves it set
     // until then, so no second switch starts under the first.
     match rx.recv_timeout(SWITCH_ANSWER) {
         Ok(Ok(text)) => vec![text, "ok".to_string()],
