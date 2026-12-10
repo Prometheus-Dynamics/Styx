@@ -41,6 +41,13 @@ use lemnos_core::Status as LemnosStatus;
 
 /// The client name the service gives the Lemnos daemon.
 pub const CLIENT_NAME: &str = "styx-service";
+/// The longest this worker waits for one lemnosd call. Calls answer in milliseconds on the board.
+/// Above lemnosd's own deadline (2 s), so its answer comes first, with its words: `BUSY` for a call
+/// that met a busy lane and never started (nothing applied; asked again next frame) or
+/// `TIMED_OUT` for one that ran and did not finish. Only a stuck lemnosd meets this one; then, as
+/// on `TIMED_OUT`, what the call applied is unknown, and the camera halts and starts again, posting
+/// everything asked from the start.
+pub const LEMNOS_CALL_DEADLINE: Duration = Duration::from_millis(2500);
 /// How long a frame wait lasts. Commands are read between waits, so this bounds their latency.
 const FRAME_WAIT: Duration = Duration::from_millis(100);
 /// How long an idle, stopped or turned-off worker waits for a command before it looks again.
@@ -659,6 +666,10 @@ fn open<R>(
                 .ok_or("a native camera needs lemnos_socket in the config")?;
             let client =
                 Client::connect(socket, CLIENT_NAME).map_err(|e| format!("lemnos: {e}"))?;
+            // Every call this worker makes to lemnosd answers within the deadline: a call that
+            // meets a stalled lane fails into the camera's backoff with its reason, and the worker
+            // reads its commands again, instead of waiting out the client's own 5 s.
+            client.set_timeout(LEMNOS_CALL_DEADLINE);
             let found = discover(&client).map_err(|e| format!("lemnos discovery: {e}"))?;
             // A camera whose device contract is another build's is refused at discovery: its status
             // names the contract and the sentence, and the worker backs off like any failure.
@@ -1315,6 +1326,8 @@ fn pump_frames(
     if slot.settings.aaa == Some(true) {
         slot.aaa
             .begin_stream(capture.sensor_timing(), slot.flips(), is_native);
+        // The loop's bound to show it runs starts with the stream.
+        slot.aaa_alive(styx_socket::clock_ns());
     }
     // The camera opened (again): its controls are read now, and the count moves.
     let mut controls_generation = capture.controls_generation();

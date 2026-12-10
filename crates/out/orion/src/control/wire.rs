@@ -386,6 +386,39 @@ pub struct AckReply {
     pub ok: bool,
 }
 
+/// `set_control`'s reply: `ok`, and when the value was outside what the mode allows now
+/// (`effective`), the value applied at its nearest bound. A reader of [`AckReply`] reads it too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetControlReply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<AppliedReply>,
+}
+
+/// A value applied at the nearest bound of what the mode allows now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedReply {
+    /// The value applied, in the control's unit (exposure: microseconds).
+    pub value: u32,
+    /// The value asked for.
+    pub asked: u32,
+    /// `ceiling` or `floor`.
+    pub clamp: String,
+    /// What the mode allows now, `[lo, hi]`.
+    pub effective: [u32; 2],
+}
+
+impl From<styx_control_client::Applied> for AppliedReply {
+    fn from(a: styx_control_client::Applied) -> Self {
+        Self {
+            value: a.value,
+            asked: a.asked,
+            clamp: a.clamp,
+            effective: [a.effective.0, a.effective.1],
+        }
+    }
+}
+
 /// Summary of one camera in [`ListReply`] and the `styx.cameras` topic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraSummary {

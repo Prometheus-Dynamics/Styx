@@ -109,8 +109,19 @@ pub struct NativeControls {
     /// The exposure the driver reports in force, in microseconds. `None` until a report says, and
     /// after a request until the next one.
     exposure_applied_us: Option<u32>,
-    /// The clamp the driver reported for exposure, if it clamped the last request.
+    /// The clamp of the last exposure request: Styx's own (`exposure_fitted`), or the driver's.
     exposure_clamp: Option<Clamp>,
+    /// The last exposure request was past what the frame in force allows, and Styx posted the
+    /// nearest value it takes instead ([`NativeControls::request`]): the driver's report then says
+    /// nothing was clamped, and the clamp stands until the next exposure request.
+    exposure_fitted: bool,
+    /// The last frame whose report was read, and the last frame a post went to the sensor in.
+    /// The report is read only when something can have changed it (see `report_due`).
+    report_read: Option<u64>,
+    posted_in: Option<u64>,
+    /// The last frame a call met a busy sensor (`BUSY`: its service's lane was busy for the call's
+    /// whole deadline, and nothing was applied). The frame's other calls wait for the next frame.
+    busy_in: Option<u64>,
     /// The gain asked for last, in thousandths.
     gain_requested_milli: u32,
     /// The clamp the driver reported for gain, if it clamped the last request.
@@ -168,6 +179,9 @@ pub struct Delays {
 
 /// Frames whose reports are kept for their metadata.
 const REPORTS: usize = 256;
+
+/// The longest run of frames a settled camera goes without reading the driver's report.
+const REPORT_EVERY: u64 = 64;
 
 /// The sensor's mode, as the controls use it: the line time, the exposure's fraction bits, the gain
 /// codes and law, and the frame lengths the mode names (for the error of a zero rate).
@@ -351,6 +365,10 @@ impl NativeControls {
             exposure_requested_us: initial.exposure_us,
             exposure_applied_us: None,
             exposure_clamp: None,
+            exposure_fitted: false,
+            report_read: None,
+            posted_in: None,
+            busy_in: None,
             gain_requested_milli: initial.gain_milli,
             gain_clamp: None,
             gain_applied_milli: None,
@@ -470,6 +488,8 @@ impl NativeControls {
     /// known until the posts land on the new sequence.
     pub fn restart(&mut self) {
         self.frame = None;
+        self.report_read = None;
+        self.posted_in = None;
         self.reports.clear();
         self.exposure_applied_us = None;
         self.exposure_clamp = None;
@@ -498,7 +518,7 @@ impl NativeControls {
         match in_force.exposure_lines {
             Some(lines) => {
                 let applied = self.limits.exposure_us_of_lines(lines);
-                let clamped = in_force.clamped & CLAMP_EXPOSURE != 0;
+                let clamped = in_force.clamped & CLAMP_EXPOSURE != 0 || self.exposure_fitted;
                 self.exposure_applied_us = Some(applied);
                 self.exposure_clamp = clamp_report(
                     self.exposure_clamp.take(),
@@ -511,7 +531,10 @@ impl NativeControls {
             }
             None => {
                 self.exposure_applied_us = None;
-                self.exposure_clamp = None;
+                // A fitted exposure's clamp is Styx's own, known before any report.
+                if !self.exposure_fitted {
+                    self.exposure_clamp = None;
+                }
             }
         }
         match in_force.analogue_gain {
@@ -547,8 +570,34 @@ impl NativeControls {
     ) -> Result<(), Error> {
         self.frame = Some(frame);
         self.post_due(sensor, frame)?;
-        self.post_ahead(sensor, frame)?;
-        self.read_report(sensor, frame)
+        // A busy sensor's other calls this frame would each wait out the same busy lane.
+        if self.busy_in != Some(frame) {
+            self.post_ahead(sensor, frame)?;
+        }
+        if self.busy_in != Some(frame) && self.report_due(frame) {
+            self.read_report(sensor, frame)?;
+        }
+        Ok(())
+    }
+
+    /// Whether frame `frame`'s start reads the driver's report. The values in force change only by
+    /// Styx's own posts, so the report is read while a post can still change it: a post went out
+    /// in this frame or the last, a posted value lands on this frame or later, or nothing has been read
+    /// since the start. Otherwise once every [`REPORT_EVERY`] frames, to see a change from
+    /// outside (a driver's own reset). Each read is a call to the sensor's service; this keeps a
+    /// settled camera from making one per frame.
+    fn report_due(&self, frame: u64) -> bool {
+        let Some(read) = self.report_read else {
+            return true;
+        };
+        self.posted_in.is_some_and(|p| p + 1 >= frame)
+            || self
+                .lanes
+                .iter()
+                .any(|lane| !lane.settled_at(frame.saturating_sub(1)))
+            || self.exposure_applied_us.is_none()
+            || self.gain_applied_milli.is_none()
+            || frame.saturating_sub(read) >= REPORT_EVERY
     }
 
     /// Posts ahead every pending request whose post frame is still to come, to a sensor that holds
@@ -593,6 +642,7 @@ impl NativeControls {
                 };
                 match sensor.post_values_for(frame, values) {
                     Ok(_) => {
+                        self.posted_in = Some(at);
                         for (j, lane) in self.lanes.iter_mut().enumerate() {
                             if picked[j].is_some() {
                                 lane.sent_ahead(frame);
@@ -603,7 +653,10 @@ impl NativeControls {
                         self.frame_posts = false;
                         return Ok(());
                     }
-                    Err(Status::BUSY) => return Ok(()),
+                    Err(Status::BUSY) => {
+                        self.busy_in = Some(at);
+                        return Ok(());
+                    }
                     Err(Status::INVALID_ARGUMENT) => index += 1,
                     Err(status) => return Err(Error::Sensor(status)),
                 }
@@ -619,6 +672,7 @@ impl NativeControls {
         sensor: &mut S,
         frame: u64,
     ) -> Result<(), Error> {
+        self.report_read = Some(frame);
         match sensor.in_force() {
             Ok(in_force) => {
                 let in_force = attributed(in_force, self.known_at(frame));
@@ -639,9 +693,12 @@ impl NativeControls {
                 self.gain_applied_milli = None;
                 self.gain_clamp = None;
             }
-            // A sensor settling after reset or recovery may answer BUSY: keep what was known and
-            // read again on the next frame.
-            Err(Status::BUSY) => {}
+            // A sensor settling after reset or recovery, or one whose lane was busy, answers BUSY:
+            // keep what was known and read again on the next frame.
+            Err(Status::BUSY) => {
+                self.busy_in = Some(frame);
+                self.report_read = None;
+            }
             Err(status) => return Err(Error::Sensor(status)),
         }
         Ok(())
@@ -659,11 +716,16 @@ impl NativeControls {
     /// current frame or earlier), and otherwise in the frame that is its delay before it. Returns
     /// where each is predicted to land.
     ///
-    /// Nothing is fitted here. A value the sensor cannot take exactly, an exposure past what its
-    /// frame allows, a gain past its codes, a frame length past the mode's, is posted as asked: the
-    /// driver clamps it and reports the clamp and the applied value on its next report
-    /// ([`NativeControls::observe`]), and [`NativeControls::exposure_report`] and
-    /// [`NativeControls::clamp`] show that report.
+    /// An exposure past what its frame allows (the frame length asked in the same request, else
+    /// the newest one asked for, less the margin) or under the mode's minimum is fitted here: the
+    /// nearest value is posted, its landing says `clamped`, and the clamp is reported at once
+    /// ([`NativeControls::exposure_report`]), so a value no frame can take never reaches the sensor
+    /// and is not posted again on every request that repeats it. A gain past its codes or a frame
+    /// length past the mode's is posted as asked: the driver clamps it and its next report says so
+    /// ([`NativeControls::observe`]).
+    ///
+    /// A value the control already holds from its frame on (asked for, sent or in force) is not
+    /// posted again: its landing is the frame asked for.
     ///
     /// Refused, with nothing posted: a control with no sensor value here, a value outside the
     /// generic range, an automatic value, a duplicate, and a frame rate of zero.
@@ -724,23 +786,98 @@ impl NativeControls {
             landings.len += 1;
         }
 
-        // A request changes what is asked, so what the driver reported for it is not known until
-        // its next report.
-        if let Some(us) = exposure_us {
-            self.exposure_requested_us = us;
+        // The exposure is fitted to the frame it lands in: the frame length asked with it, else the
+        // longer of the one in force and the newest asked for (a shorter one on its way clamps it
+        // in the driver when it lands), within the mode's.
+        let mut fitted: Option<Clamp> = None;
+        if let (Some(us), Some((frame, code))) = (exposure_us, asked[EXPOSURE]) {
+            let l = &self.limits;
+            let lines = match asked[FRAME_LENGTH] {
+                Some((_, lines)) => lines,
+                None => self
+                    .rate
+                    .lines
+                    .max(self.lanes[FRAME_LENGTH].last_requested()),
+            };
+            let lines = if l.fl_min != 0 && l.fl_max >= l.fl_min {
+                lines.clamp(l.fl_min, l.fl_max)
+            } else {
+                lines
+            };
+            let ceiling = u32::try_from(
+                u64::from(lines.saturating_sub(l.exposure_margin)) << l.fraction_bits,
+            )
+            .unwrap_or(u32::MAX)
+            .max(l.exposure_min);
+            let (fit, reason) = if code > ceiling {
+                (ceiling, Some(ClampReason::Ceiling))
+            } else if code < l.exposure_min {
+                (l.exposure_min, Some(ClampReason::Floor))
+            } else {
+                (code, None)
+            };
+            if let Some(reason) = reason {
+                asked[EXPOSURE] = Some((frame, fit));
+                fitted = Some(Clamp::new(
+                    Control::Exposure,
+                    us,
+                    l.exposure_us(fit),
+                    Some(lines),
+                    reason,
+                ));
+                if let Some(landing) = landings
+                    .items
+                    .iter_mut()
+                    .flatten()
+                    .find(|l| l.control == Control::Exposure)
+                {
+                    landing.clamped = true;
+                }
+            }
         }
-        if exposure_us.is_some() || asked[FRAME_LENGTH].is_some() {
-            self.exposure_applied_us = None;
-            self.exposure_clamp = None;
-        }
-        if let Some(milli) = gain_milli {
-            self.gain_requested_milli = milli;
-            self.gain_applied_milli = None;
-            self.gain_clamp = None;
-        }
+
+        let mut changed = [false; LANES];
         for (lane, asked) in asked.into_iter().enumerate() {
             if let Some((frame, code)) = asked {
+                if self.lanes[lane].holds(frame, code) {
+                    // Held already: nothing to post, and the answer is its own frame.
+                    now[lane] = false;
+                    if let Some(landing) = landings
+                        .items
+                        .iter_mut()
+                        .flatten()
+                        .find(|l| lane_of(l.control) == Some(lane))
+                    {
+                        landing.frame = frame;
+                    }
+                    continue;
+                }
                 self.lanes[lane].insert(frame, code);
+                changed[lane] = true;
+            }
+        }
+
+        // A request that changes what is asked leaves what the driver reported unknown until its
+        // next report; a fitted exposure's clamp is known now. One that repeats what is held
+        // changes nothing.
+        if let Some(us) = exposure_us {
+            let same = us == self.exposure_requested_us && fitted.is_some() == self.exposure_fitted;
+            self.exposure_requested_us = us;
+            self.exposure_fitted = fitted.is_some();
+            if !same {
+                self.exposure_clamp = fitted.clone();
+            }
+        }
+        if changed[EXPOSURE] || changed[FRAME_LENGTH] {
+            self.exposure_applied_us = None;
+            self.exposure_clamp = fitted;
+        }
+        if let Some(milli) = gain_milli {
+            let same = milli == self.gain_requested_milli;
+            self.gain_requested_milli = milli;
+            if changed[GAIN] || !same {
+                self.gain_applied_milli = None;
+                self.gain_clamp = None;
             }
         }
         let actual = self.post_due(sensor, at)?;
@@ -756,7 +893,9 @@ impl NativeControls {
             }
         }
         // A value posted now for the current frame (a delay of zero) is in the report of that frame.
-        self.read_report(sensor, at)?;
+        if self.posted_in == Some(at) {
+            self.read_report(sensor, at)?;
+        }
         Ok(landings)
     }
 
@@ -829,6 +968,7 @@ impl NativeControls {
                     landing.frame_length,
                 ],
                 Err(Status::BUSY) => {
+                    self.busy_in = Some(at);
                     for (j, item) in due.iter().enumerate() {
                         if !recorded[j]
                             && let Some((f, code)) = *item
@@ -843,6 +983,7 @@ impl NativeControls {
                     match sensor.post_values(values) {
                         Ok(()) => [None; LANES],
                         Err(Status::BUSY) => {
+                            self.busy_in = Some(at);
                             for (j, item) in due.iter().enumerate() {
                                 if !recorded[j]
                                     && let Some((f, code)) = *item
@@ -857,6 +998,7 @@ impl NativeControls {
                 }
                 Err(status) => return Err(Error::Sensor(status)),
             };
+            self.posted_in = Some(at);
             for (lane_index, lane) in self.lanes.iter_mut().enumerate() {
                 if let Some(code) = picked[lane_index] {
                     let landing = landed[lane_index].unwrap_or(at + u64::from(delay));
@@ -879,12 +1021,25 @@ impl NativeControls {
             self.lanes[GAIN].value_at(frame),
             self.lanes[FRAME_LENGTH].value_at(frame),
         );
-        let report = self
-            .reports
-            .iter()
-            .rev()
-            .find(|&&(f, _)| f == frame)
-            .map(|&(_, in_force)| in_force);
+        // The newest report at or before the frame: the report is read only when something can
+        // have changed (see `report_due`), so a frame without its own read has the last one, for
+        // each control nothing has landed on since.
+        let report =
+            self.reports
+                .iter()
+                .rev()
+                .find(|&&(f, _)| f <= frame)
+                .map(|&(read, in_force)| {
+                    let same = |lane: usize| {
+                        self.lanes[lane].value_at(read) == self.lanes[lane].value_at(frame)
+                    };
+                    InForce {
+                        exposure_lines: in_force.exposure_lines.filter(|_| same(EXPOSURE)),
+                        analogue_gain: in_force.analogue_gain.filter(|_| same(GAIN)),
+                        frame_length: in_force.frame_length.filter(|_| same(FRAME_LENGTH)),
+                        clamped: in_force.clamped,
+                    }
+                });
         // The scheduled exposure is exact. The driver reports whole lines: where its report names the
         // scheduled line, the exact value stands (the line is the same); where it names another, a
         // clamp, the driver's line is the value in force.

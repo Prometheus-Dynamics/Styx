@@ -45,8 +45,10 @@ fn nothing_is_encoded_until_a_viewer_subscribes_then_each_sample_is_a_header_and
     assert_eq!(header.jpeg_len as usize, jpeg.len());
     assert!(jpeg.len() <= 64 * 1024);
     assert!(is_jpeg(jpeg), "a whole JPEG");
+    // The sample is visible to the subscriber as soon as it is sent; the worker counts it under
+    // its lock just after. Wait for the count, not only the sample.
+    wait_until("the publish counted", || preview.stats().published >= 1);
     let stats = preview.stats();
-    assert!(stats.published >= 1);
     assert_eq!(stats.too_big, 0);
     assert_eq!(stats.readers, 1, "one subscriber");
 

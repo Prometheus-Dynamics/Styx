@@ -113,6 +113,8 @@ pub struct Sensor {
     pub busy_after_posts: Option<usize>,
     /// When set, `in_force` answers `Status::BUSY`.
     pub busy_in_force: bool,
+    /// Calls of `in_force`, answered or not: each is a call to the sensor's service.
+    pub reads: u64,
 }
 
 impl Sensor {
@@ -135,6 +137,7 @@ impl Sensor {
             busy: false,
             busy_after_posts: None,
             busy_in_force: false,
+            reads: 0,
         }
     }
 
@@ -300,6 +303,7 @@ impl CameraSensor for Sensor {
     }
 
     fn in_force(&mut self) -> core::result::Result<InForce, lemnos_core::Status> {
+        self.reads += 1;
         if self.busy_in_force {
             return Err(Status::BUSY);
         }

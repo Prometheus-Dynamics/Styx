@@ -135,7 +135,7 @@ fn a_frame_rate_asked_inside_the_frame_lengths_keeps_the_exposure_it_holds() {
 }
 
 #[test]
-fn a_running_request_past_the_ceiling_is_posted_as_asked_and_applied_clamped() {
+fn a_running_request_past_the_ceiling_is_fitted_to_it_before_the_post_and_reported_clamped() {
     let mode = board_mode(7_583_000);
     let (mut controls, mut sensor) = streaming(&mode, start(5_000, 240_000), 5);
     let landings = controls
@@ -149,7 +149,18 @@ fn a_running_request_past_the_ceiling_is_posted_as_asked_and_applied_clamped() {
         )
         .expect("clamped, not refused");
     assert_eq!(landings.len(), 1);
-    // The request is posted as asked; the double (the driver) clamps it to the frame's ceiling.
+    assert!(
+        landings.iter().all(|l| l.clamped),
+        "the answer says it was clamped"
+    );
+    // Fitted before the post: the frame's ceiling, 915 lines less the margin, goes to the sensor,
+    // and the clamp is known at once, before any report.
+    assert_eq!(
+        controls
+            .clamp(Control::Exposure)
+            .map(|c| (c.requested, c.applied)),
+        Some((20_000, 6_749))
+    );
     assert_eq!(
         sensor.exposure.last().map(|&(_, code)| code),
         Some(890 << 4)
@@ -207,4 +218,104 @@ fn the_gain_range_is_clamped_both_ways() {
         controls.frame_start(&mut sensor, k).unwrap();
     }
     assert!(controls.clamp(Control::Gain).is_none(), "2.0x is a code");
+}
+
+/// The Raze #2 hang's pattern (2026-12-10): a manual 157 709 us exposure at 120 fps, repeated by
+/// the 3A loop on every frame with its gain. The value no frame can take is fitted once and posted
+/// once; a repeat of what the sensor already holds posts nothing; and a settled camera reads the
+/// driver's report only every 64 frames, not on every frame start.
+#[test]
+fn a_loop_repeating_an_exposure_past_the_ceiling_posts_it_once_and_reads_the_report_rarely() {
+    let mode = board_mode(7_583_000);
+    let (mut controls, mut sensor) = streaming(&mode, start(5_000, 240_000), 5);
+    let (posts_before, reads_before) = (sensor.posts.len(), sensor.reads);
+    for k in 6..=205 {
+        controls
+            .request(
+                &mut sensor,
+                &[
+                    Update {
+                        control: Control::Exposure,
+                        value: ControlValue::Manual(157_709),
+                        frame: k + 2,
+                    },
+                    Update {
+                        control: Control::Gain,
+                        value: ControlValue::Manual(1_000),
+                        frame: k + 2,
+                    },
+                ],
+            )
+            .expect("fitted, not refused");
+        sensor.frame = k + 1;
+        controls.frame_start(&mut sensor, k + 1).unwrap();
+    }
+    let posts = sensor.posts.len() - posts_before;
+    let reads = sensor.reads - reads_before;
+    assert_eq!(
+        sensor
+            .exposure
+            .iter()
+            .filter(|&&(_, code)| code == 890 << 4)
+            .count(),
+        1,
+        "the fitted exposure is posted once: {:?}",
+        sensor.exposure
+    );
+    assert!(posts <= 1, "200 frames of the same request: {posts} posts");
+    assert!(
+        reads <= 8,
+        "200 settled frames: {reads} reads of the report"
+    );
+    let report = controls.exposure_report();
+    assert_eq!(report.requested_us, 157_709);
+    assert_eq!(report.applied_us, Some(6_749));
+    let clamp = report.clamp.expect("the clamp stands");
+    assert_eq!(clamp.reason, ClampReason::Ceiling);
+    assert_eq!(controls.metadata(205, 0).exposure_us, 6_749);
+}
+
+/// lemnosd refuses a call that waited for a busy lane its whole deadline with `BUSY` (nothing
+/// applied). The frame's other calls would wait out the same lane: a frame whose post met `BUSY`
+/// makes no other call, and the value is posted on a later frame once the sensor takes it.
+#[test]
+fn a_post_refused_busy_ends_the_frames_calls_and_is_posted_once_the_sensor_takes_it() {
+    let mode = board_mode(7_583_000);
+    let (mut controls, mut sensor) = streaming(&mode, start(5_000, 240_000), 5);
+    sensor.busy = true;
+    controls
+        .request(
+            &mut sensor,
+            &[Update {
+                control: Control::Exposure,
+                value: ControlValue::Manual(3_000),
+                frame: 6,
+            }],
+        )
+        .expect("a busy sensor is not a fault");
+    let reads = sensor.reads;
+    sensor.frame = 6;
+    controls.frame_start(&mut sensor, 6).unwrap();
+    assert_eq!(
+        sensor.reads, reads,
+        "no report read in a frame a post met BUSY"
+    );
+    sensor.busy = false;
+    for k in 7..=10 {
+        sensor.frame = k;
+        controls.frame_start(&mut sensor, k).unwrap();
+    }
+    assert!(
+        sensor
+            .exposure
+            .iter()
+            .any(|&(_, code)| code == controls_code(3_000)),
+        "posted once the sensor takes it: {:?}",
+        sensor.exposure
+    );
+}
+
+/// 3 000 us in sixteenths of a 7.583 us line, as the controls round it.
+fn controls_code(us: u32) -> u32 {
+    ((u64::from(us) * 1_000_000 * 16 + 7_583_000 / 2) / 7_583_000) as u32
 }

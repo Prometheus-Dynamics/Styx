@@ -16,11 +16,11 @@ use crate::control::record::RecordingManager;
 use crate::control::wire::{
     ACTION_CONTROLS, ACTION_LIST, ACTION_MODES, ACTION_RECORD_START, ACTION_RECORD_STATUS,
     ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_SET_PREVIEW,
-    ACTION_START, ACTION_STOP, ACTION_SWITCH_MODE, AckReply, CameraAsk, CameraSummary,
-    ControlsReply, ListReply, MAX_REPLY_BYTES, ModesReply, RESOURCE_KIND, RecordStartAsk,
-    RecordStatusAsk, RecordStatusListReply, SetControlAsk, SetControlTarget, SetIspOutputsAsk,
-    SetIspOutputsReply, SetPreviewAsk, SetPreviewReply, SwitchModeAsk, SwitchModeReply,
-    TOPIC_CAMERAS, camera_resource_name, code, map_control_error,
+    ACTION_START, ACTION_STOP, ACTION_SWITCH_MODE, AckReply, AppliedReply, CameraAsk,
+    CameraSummary, ControlsReply, ListReply, MAX_REPLY_BYTES, ModesReply, RESOURCE_KIND,
+    RecordStartAsk, RecordStatusAsk, RecordStatusListReply, SetControlAsk, SetControlReply,
+    SetControlTarget, SetIspOutputsAsk, SetIspOutputsReply, SetPreviewAsk, SetPreviewReply,
+    SwitchModeAsk, SwitchModeReply, TOPIC_CAMERAS, camera_resource_name, code, map_control_error,
 };
 
 /// Maximum payload bytes per field on `styx.cameras`.
@@ -671,17 +671,23 @@ impl ControlBridge {
         }
         let result = match &ask.target {
             SetControlTarget::Named { name, value } => {
-                self.client.set_named(&ask.camera, name, value, ask.frame)
+                self.client
+                    .set_named_applied(&ask.camera, name, value, ask.frame)
             }
-            SetControlTarget::Device { id, value } => {
-                self.client.set_device(&ask.camera, *id, *value)
-            }
-            SetControlTarget::DeviceReal { id, value } => {
-                self.client.set_device_real(&ask.camera, *id, *value)
-            }
+            SetControlTarget::Device { id, value } => self
+                .client
+                .set_device(&ask.camera, *id, *value)
+                .map(|()| None),
+            SetControlTarget::DeviceReal { id, value } => self
+                .client
+                .set_device_real(&ask.camera, *id, *value)
+                .map(|()| None),
         };
         match result {
-            Ok(()) => json_ok(&AckReply { ok: true }),
+            Ok(applied) => json_ok(&SetControlReply {
+                ok: true,
+                applied: applied.map(AppliedReply::from),
+            }),
             Err(err) => err_reply(map_control_error(&err)),
         }
     }

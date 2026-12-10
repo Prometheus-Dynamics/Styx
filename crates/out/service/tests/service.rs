@@ -448,15 +448,20 @@ fn a_set_past_the_frame_is_answered_ok_and_applied_clamped_with_the_reason() {
     assert_eq!(field(&line, "exposure_clamp"), Some("-"), "{line}");
     assert_eq!(field(&line, "exposure_applied"), Some("4996"), "{line}");
 
-    // 20 ms, a few frames on: past the frame's ceiling. The answer is ok, not an error.
+    // 20 ms, a few frames on: past the frame's ceiling. The answer is ok, not an error, and says
+    // what was applied: the ceiling of the frame in force.
     let last: u64 = field(&line, "last_id")
         .and_then(|v| v.parse().ok())
         .expect("last_id");
     let frame = last + 30;
-    assert_eq!(
-        ask(&control, &format!("set {cam} exposure 20000 {frame}")),
-        vec!["ok"]
+    let answer = ask(&control, &format!("set {cam} exposure 20000 {frame}"));
+    assert_eq!(answer.len(), 2, "{answer:?}");
+    assert!(
+        answer[0].starts_with("applied exposure=")
+            && answer[0].contains(" asked=20000 clamp=ceiling "),
+        "{answer:?}"
     );
+    assert_eq!(answer[1], "ok");
     wait_until("the clamp in status", Duration::from_secs(20), || {
         line_of(&control, cam).is_some_and(|l| field(&l, "exposure_requested") == Some("20000"))
     });
@@ -1822,5 +1827,166 @@ fn native_and_v4l2_usb_camera_discover_and_hotplug_simultaneously() {
         },
     );
 
+    service.shutdown();
+}
+
+/// A `controls` line's `key=lo..hi` span.
+fn span(line: &str, key: &str) -> Option<(u32, u32)> {
+    let (lo, hi) = field(line, key)?.split_once("..")?;
+    Some((lo.parse().ok()?, hi.parse().ok()?))
+}
+
+/// One `set`, with the time it took to answer. Every answer comes within the control socket's
+/// own wait (2 s) and some slack, and is `ok` or a named `err`: never "did not answer".
+fn timed_set(control: &Path, cam: &str, name: &str, value: u64) -> Vec<String> {
+    let started = Instant::now();
+    let answer = ask(control, &format!("set {cam} {name} {value} 0"));
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(2_500),
+        "set {name} {value} answered in {took:?}: {answer:?}"
+    );
+    let last = answer.last().map(String::as_str).unwrap_or("");
+    assert!(
+        last == "ok" || (last.starts_with("err ") && !last.contains("did not answer")),
+        "set {name} {value}: {answer:?}"
+    );
+    answer
+}
+
+/// The Raze #2 hang (2026-12-10) as a sweep: every numeric control of a native camera, in each of
+/// its modes, with the stream running: its lowest and highest effective value, past its effective
+/// bound (applied at the bound, and the answer says so), past its range (refused), and a fast run
+/// of changes. Each call answers in time, what was set reads back, and frames keep coming.
+#[test]
+fn every_control_at_its_bounds_past_them_and_in_a_fast_run_answers_in_time_reads_back_and_frames_flow()
+ {
+    let dir = test_dir();
+    let lemnos_socket = dir.path().join("lemnos.sock");
+    let _lemnos = daemon(&lemnos_socket, &two_cameras());
+    let recorder = Arc::new(Recorder::default());
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\
+         [camera.\"lemnos:cam0-sensor\"]\nwidth = 320\nheight = 40\nfps_milli = 120000\n\
+         exposure_us = 5000\n\
+         [camera.\"lemnos:cam1-sensor\"]\nfps_milli = 60000\n",
+        dir.path().display(),
+        lemnos_socket.display()
+    );
+    let service = start_service(&text, recorder, &lemnos_socket);
+    let control = service.control_socket().to_path_buf();
+    let cam = "lemnos:cam0-sensor";
+    wait_until("camera 0 streaming", Duration::from_secs(20), || {
+        state_of(&control, cam) == "streaming" && frames_of(&control, cam) > 30
+    });
+    let modes: Vec<String> = ask(&control, &format!("modes {cam}"))
+        .into_iter()
+        .filter_map(|l| {
+            let mut words = l.split_ascii_whitespace();
+            (words.next() == Some("mode")).then(|| words.nth(1).map(str::to_string))?
+        })
+        .collect();
+    assert!(!modes.is_empty(), "the camera lists its modes");
+    for size in &modes {
+        let switched = ask(&control, &format!("mode {cam} {size}"));
+        assert_eq!(
+            switched.last().map(String::as_str),
+            Some("ok"),
+            "{size}: {switched:?}"
+        );
+        wait_until(
+            &format!("{size} streaming"),
+            Duration::from_secs(20),
+            || state_of(&control, cam) == "streaming",
+        );
+        let lines = ask(&control, &format!("controls {cam}"));
+        let line = |name: &str| {
+            lines
+                .iter()
+                .find(|l| l.starts_with(&format!("control {name} ")))
+                .cloned()
+                .unwrap_or_else(|| panic!("{size}: no control {name}: {lines:?}"))
+        };
+        for (name, applied_key) in [
+            ("exposure", "exposure_applied"),
+            ("gain", "gain_applied"),
+            ("frame_rate", "achieved"),
+        ] {
+            let spec = line(name);
+            let (range_lo, range_hi) = span(&spec, "range").expect("a range");
+            let (lo, hi) = span(&spec, "effective").expect("an effective range");
+            let reads_back = |value: u32| {
+                // Within one line of exposure, one gain code, or 1 % of a rate.
+                let near = |got: u32| {
+                    let slack = (value / 100).max(match name {
+                        "exposure" => 20,
+                        "gain" => 70,
+                        _ => 1,
+                    });
+                    got.abs_diff(value) <= slack
+                };
+                wait_until(
+                    &format!("{size}: {name} {value} reads back"),
+                    Duration::from_secs(10),
+                    || {
+                        line_of(&control, cam)
+                            .and_then(|l| field(&l, applied_key).and_then(|v| v.parse().ok()))
+                            .is_some_and(near)
+                    },
+                );
+            };
+            for value in [lo, hi] {
+                let answer = timed_set(&control, cam, name, u64::from(value));
+                assert_eq!(answer, ["ok"], "{size}: {name} {value}");
+                reads_back(value);
+            }
+            if hi < range_hi {
+                let past = hi
+                    .saturating_add(1)
+                    .max(range_hi.min(hi.saturating_mul(30)));
+                let answer = timed_set(&control, cam, name, u64::from(past));
+                assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+                assert!(
+                    answer[0]
+                        .starts_with(&format!("applied {name}={hi} asked={past} clamp=ceiling")),
+                    "{size}: {name} {past} past the effective {hi}: {answer:?}"
+                );
+                reads_back(hi);
+            }
+            if lo > range_lo {
+                let answer = timed_set(&control, cam, name, u64::from(range_lo));
+                assert!(
+                    answer[0]
+                        .starts_with(&format!("applied {name}={lo} asked={range_lo} clamp=floor")),
+                    "{size}: {name} {range_lo} under the effective {lo}: {answer:?}"
+                );
+            }
+            let answer = timed_set(&control, cam, name, u64::from(range_hi) + 1);
+            assert!(
+                answer.last().is_some_and(|l| l.starts_with("err ")),
+                "{size}: {name} past its range is refused: {answer:?}"
+            );
+            // A fast run: 40 changes back to back across the effective range.
+            let frames_before = frames_of(&control, cam);
+            for k in 0..40u32 {
+                let value = lo + (hi - lo) / 40 * k;
+                timed_set(&control, cam, name, u64::from(value));
+            }
+            let end = (lo + hi) / 2;
+            assert_eq!(timed_set(&control, cam, name, u64::from(end)), ["ok"]);
+            reads_back(end);
+            wait_until(
+                &format!("{size}: frames keep coming after {name}"),
+                Duration::from_secs(10),
+                || frames_of(&control, cam) > frames_before + 10,
+            );
+            if name == "frame_rate" {
+                assert_eq!(timed_set(&control, cam, name, u64::from(hi)), ["ok"]);
+            }
+        }
+        let line = line_of(&control, cam).expect("listed");
+        assert_eq!(field(&line, "state"), Some("streaming"), "{line}");
+        assert_eq!(field(&line, "health"), Some("healthy"), "{line}");
+    }
     service.shutdown();
 }

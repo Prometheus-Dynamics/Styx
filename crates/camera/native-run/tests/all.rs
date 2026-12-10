@@ -16,3 +16,5 @@ mod ends_sim;
 mod recovery;
 #[path = "session_sim.rs"]
 mod session_sim;
+#[path = "stalled_calls.rs"]
+mod stalled_calls;

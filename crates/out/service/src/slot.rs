@@ -444,7 +444,22 @@ struct IspHotCounters {
     /// Each processed output's ring buffers (0: not up) and reserve, stored only when they change.
     ring_buffers: [AtomicUsize; 2],
     ring_reserve: [AtomicUsize; 2],
+    /// When the 3A loop last showed it is alive (`CLOCK_MONOTONIC` ns): the stream's start, the
+    /// ISP stage's open, each step on counted statistics. 0: not asked for yet.
+    aaa_alive_ns: AtomicU64,
+    /// When the last frame arrived (`CLOCK_MONOTONIC` ns), stamped by the capture thread.
+    frame_at_ns: AtomicU64,
 }
+
+/// The longest silence a streaming camera's health accepts before it says `failed`: the larger of
+/// this and [`SILENT_PERIODS`] frame periods.
+pub const SILENT_MIN_NS: u64 = 2_000_000_000;
+pub const SILENT_PERIODS: u64 = 10;
+/// The longest a 3A loop asked for may go without a step on counted statistics before the health
+/// names it: the larger of this and [`AAA_SILENT_PERIODS`] frame periods (statistics may come every
+/// few frames).
+pub const AAA_SILENT_MIN_NS: u64 = 2_000_000_000;
+pub const AAA_SILENT_PERIODS: u64 = 30;
 
 #[derive(Debug)]
 pub struct Slot {
@@ -632,6 +647,7 @@ impl Slot {
     /// A copy of the camera's status.
     pub fn snapshot(&self) -> CameraStatus {
         let mut status = lock(&self.status).clone();
+        self.judge(&mut status, styx_socket::clock_ns());
         status.isp.made = self.isp_hot.made.load(Ordering::Relaxed);
         status.isp.skipped = self.isp_hot.skipped.load(Ordering::Relaxed);
         status.isp.start_skipped = self.isp_hot.start_skipped.load(Ordering::Relaxed);
@@ -652,6 +668,98 @@ impl Slot {
             status.preview = preview.status();
         }
         status
+    }
+
+    /// Health from progress, at `now_ns`: a streaming camera whose last frame is older than its
+    /// bound is `failed (no frame for N ms since frame X)`, whatever its backend last said (a
+    /// worker held in a call cannot say); a camera whose 3A loop was asked for and has not stepped
+    /// on counted statistics within its bound is `degraded (3A asked for and not running: ..)`.
+    /// The worker's own health stands otherwise. Plain arithmetic on the snapshot: no lock held.
+    pub(crate) fn judge(&self, status: &mut CameraStatus, now_ns: u64) {
+        if status.state != State::Streaming {
+            return;
+        }
+        let period_ns = status
+            .measured_milli
+            .or(status.requested_milli)
+            .filter(|&milli| milli != 0)
+            .map_or(0, |milli| 1_000_000_000_000 / u64::from(milli));
+        let frame_at = self.isp_hot.frame_at_ns.load(Ordering::Relaxed);
+        if frame_at != 0
+            && let Some(last) = status.last_frame
+        {
+            let silent = now_ns.saturating_sub(frame_at);
+            if silent > SILENT_MIN_NS.max(SILENT_PERIODS * period_ns) {
+                status.health = Health::Failed(format!(
+                    "no frame for {} ms since frame {}",
+                    silent / 1_000_000,
+                    last.id
+                ));
+                return;
+            }
+        }
+        if let Some(why) = self.aaa_not_running(status, now_ns, period_ns)
+            && !matches!(status.health, Health::Failed(_))
+        {
+            status.health = Health::Degraded(why);
+        }
+    }
+
+    /// Why the 3A loop asked for is not running, at `now_ns`, if it is not: no step on counted
+    /// statistics within its bound since the stream started, with the loop's or the ISP's reason.
+    fn aaa_not_running(
+        &self,
+        status: &CameraStatus,
+        now_ns: u64,
+        period_ns: u64,
+    ) -> Option<String> {
+        if self.settings.aaa != Some(true) {
+            return None;
+        }
+        let alive = self.isp_hot.aaa_alive_ns.load(Ordering::Relaxed);
+        if alive == 0 {
+            return None;
+        }
+        let quiet = now_ns.saturating_sub(alive);
+        if quiet <= AAA_SILENT_MIN_NS.max(AAA_SILENT_PERIODS * period_ns) {
+            return None;
+        }
+        let reason = status
+            .aaa
+            .reason
+            .as_deref()
+            .or(status.isp.reason.as_deref())
+            .unwrap_or("no statistics from the ISP");
+        Some(format!(
+            "3A asked for and not running: no step for {} ms: {reason}",
+            quiet / 1_000_000
+        ))
+    }
+
+    /// The 3A loop's state now, for a `set` of one of its controls: `Err` with the reason when it
+    /// was asked for and is not running ([`Slot::judge`]).
+    pub(crate) fn aaa_running_now(&self) -> Result<(), String> {
+        let status = self.snapshot();
+        if status.state != State::Streaming {
+            return Ok(());
+        }
+        let period_ns = status
+            .measured_milli
+            .or(status.requested_milli)
+            .filter(|&milli| milli != 0)
+            .map_or(0, |milli| 1_000_000_000_000 / u64::from(milli));
+        match self.aaa_not_running(&status, styx_socket::clock_ns(), period_ns) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
+    }
+
+    /// The 3A loop showed it is alive now: the stream started, its ISP stage opened, or it stepped
+    /// on counted statistics.
+    pub(crate) fn aaa_alive(&self, now_ns: u64) {
+        self.isp_hot
+            .aaa_alive_ns
+            .store(now_ns.max(1), Ordering::Relaxed);
     }
 
     /// The current selection.
@@ -939,6 +1047,9 @@ impl Slot {
         keep: Option<KeepWindow>,
         rate: RateReport,
     ) {
+        self.isp_hot
+            .frame_at_ns
+            .store(styx_socket::clock_ns(), Ordering::Relaxed);
         let mut status = lock(&self.status);
         if let Some(last) = status.last_frame
             && summary.id > last.id + 1
@@ -1310,6 +1421,87 @@ mod tests {
         s.achieved_milli = achieved;
         s.rate_clamped = clamped;
         s
+    }
+
+    /// The Raze #2 hang (2026-12-10): frames stopped at 235645 and the list still said
+    /// `health=healthy`, because only the worker, held in a call, could say otherwise. The health
+    /// now follows the last frame's age, judged by whoever reads it.
+    #[test]
+    fn a_streaming_camera_whose_frames_stopped_is_failed_with_the_age_and_the_last_frame() {
+        let slot = Slot::new(
+            "cam".to_string(),
+            CameraConfig::default(),
+            std::sync::mpsc::channel().0,
+        );
+        {
+            let mut status = lock(&slot.status);
+            status.state = State::Streaming;
+            status.health = Health::Healthy;
+            status.requested_milli = Some(120_000);
+            status.last_frame = Some(FrameSummary {
+                id: 235_645,
+                timestamp_ns: 0,
+                exposure_us: 0,
+                gain_milli: 0,
+                controls: [ControlValue::Auto; Control::COUNT],
+            });
+        }
+        let at = 10_000_000_000;
+        slot.isp_hot.frame_at_ns.store(at, Ordering::Relaxed);
+        let mut status = lock(&slot.status).clone();
+        // Inside the bound (2 s; ten 120 fps periods are less): healthy.
+        slot.judge(&mut status, at + 1_900_000_000);
+        assert_eq!(status.health, Health::Healthy);
+        slot.judge(&mut status, at + 2_500_000_000);
+        assert_eq!(
+            status.health,
+            Health::Failed("no frame for 2500 ms since frame 235645".to_string())
+        );
+        // A camera retrying says why itself: the age is not judged.
+        let mut status = lock(&slot.status).clone();
+        status.state = State::Retrying;
+        slot.judge(&mut status, at + 60_000_000_000);
+        assert_eq!(status.health, Health::Healthy);
+    }
+
+    /// HeliOS's ask (2026-12-10): a worker that streamed without 3A after lemnosd's lane went bad
+    /// said nothing. A loop asked for with no step on counted statistics within its bound is a
+    /// named state, and its controls refuse a set.
+    #[test]
+    fn a_3a_loop_asked_for_without_a_step_is_degraded_with_the_reason() {
+        let settings = CameraConfig {
+            aaa: Some(true),
+            ..CameraConfig::default()
+        };
+        let slot = Slot::new("cam".to_string(), settings, std::sync::mpsc::channel().0);
+        let at = 10_000_000_000;
+        {
+            let mut status = lock(&slot.status);
+            status.state = State::Streaming;
+            status.health = Health::Healthy;
+            status.requested_milli = Some(120_000);
+            status.isp.reason = Some("isp0: the back end did not answer".to_string());
+        }
+        slot.aaa_alive(at);
+        slot.isp_hot
+            .frame_at_ns
+            .store(at + 2_900_000_000, Ordering::Relaxed);
+        let mut status = lock(&slot.status).clone();
+        slot.judge(&mut status, at + 1_000_000_000);
+        assert_eq!(status.health, Health::Healthy);
+        slot.judge(&mut status, at + 3_000_000_000);
+        assert_eq!(
+            status.health,
+            Health::Degraded(
+                "3A asked for and not running: no step for 3000 ms: isp0: the back end did not answer"
+                    .to_string()
+            )
+        );
+        // A step brings it back.
+        slot.aaa_alive(at + 3_000_000_000);
+        let mut status = lock(&slot.status).clone();
+        slot.judge(&mut status, at + 3_100_000_000);
+        assert_eq!(status.health, Health::Healthy);
     }
 
     #[test]

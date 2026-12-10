@@ -12,7 +12,7 @@
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
 //! | `frame <id>` | `frame id=.. timestamp_ns=.. exposure_us=.. gain_milli=.. format=..` for the last frame (`format` is the mode's, `-` before one is known), then `ok` (`err` before any frame) |
-//! | `set <id> <control> <value> <frame>` | `ok` once the backend took the update. `<value>` is a number, `auto`, `on` or `off`. The update applies from `<frame>`. With `aaa`, `<control>` may also be one of the 3A loop's (`ae`, `ev`, `ae_exposure_max_us`, `ae_gain_max`, `awb`, `red_gain`, `blue_gain`, `colour_temperature`, `flicker`, `brightness`: from the next frame the loop processes); `exposure` and `gain` with a number are manual from `<frame>`, and `auto` gives them back to the loop |
+//! | `set <id> <control> <value> <frame>` | `ok` once the backend took the update; a value inside the control's `range` and outside its `effective` (what the mode allows now) is applied at the nearest bound, and an `applied <control>=<value> asked=<value> clamp=<ceiling\|floor> effective=<lo>..<hi>` line comes before the `ok`. A 3A loop control while the loop asked for is not running is refused with the reason. `<value>` is a number, `auto`, `on` or `off`. The update applies from `<frame>`. With `aaa`, `<control>` may also be one of the 3A loop's (`ae`, `ev`, `ae_exposure_max_us`, `ae_gain_max`, `awb`, `red_gain`, `blue_gain`, `colour_temperature`, `flicker`, `brightness`: from the next frame the loop processes); `exposure` and `gain` with a number are manual from `<frame>`, and `auto` gives them back to the loop |
 //! | `set <id> rotation <0\|90\|180\|270> 0` | the processed pictures turned clockwise (`isp <id> rotation=..`; the processed sockets end as reconfigured), then `ok` |
 //! | `set <id> colour <colour\|mono> 0` | the processed pictures in colour or in luma only (the ISP's colour matrix; no copy, no reconnect), then `ok` |
 //! | `start <id>` / `stop <id>` | `ok`. Starts or stops the camera by hand |
@@ -548,10 +548,30 @@ fn set_standard(slot: &Slot, control: Control, value: &str, frame: u64) -> Vec<S
     if let Err(refusal) = standard.check(value) {
         return vec![format!("err {refusal}")];
     }
+    // A value inside the control's range and outside what the mode allows now (its effective
+    // range: for exposure, the frame in force less the margin) is applied at the nearest bound, and
+    // the answer says so before its `ok`: `applied <control>=<value> asked=<value> clamp=<why>
+    // effective=<lo>..<hi>`. The value itself goes as asked: the backend fits it the same way and
+    // its report shows what is in force.
+    let applied = match (value, standard.effective) {
+        (ControlValue::Manual(asked), Some((lo, hi))) if asked > hi || asked < lo => Some(format!(
+            "applied {}={} asked={asked} clamp={} effective={lo}..{hi}",
+            control.name(),
+            asked.clamp(lo, hi),
+            if asked > hi { "ceiling" } else { "floor" },
+        )),
+        _ => None,
+    };
     if looped && let Err(e) = slot.aaa.manual(control, value, frame) {
         return vec![format!("err {}", one_line(&e))];
     }
-    set(slot, update)
+    let mut answer = set(slot, update);
+    if let Some(line) = applied
+        && answer.first().is_some_and(|l| l == "ok")
+    {
+        answer.insert(0, line);
+    }
+    answer
 }
 
 /// `set` of one of the 3A loop's own controls (`aaa::NAMES`): from the next frame the loop takes.
@@ -560,6 +580,11 @@ fn set_aaa(slot: &Slot, name: &str, value: &str) -> Vec<String> {
         return vec![format!(
             "err {name} is a 3A control and the camera does not run the 3A loop (aaa)"
         )];
+    }
+    // Asked for and not running (its ISP gives no statistics, the sensor's device not answering):
+    // the set is refused with the reason, not taken as if the loop would act on it.
+    if let Err(why) = slot.aaa_running_now() {
+        return vec![format!("err {name}: {}", one_line(&why))];
     }
     match slot.aaa.set(name, value) {
         Ok(()) => {

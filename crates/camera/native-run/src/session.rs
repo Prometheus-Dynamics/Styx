@@ -674,6 +674,10 @@ impl<'a, C: Clock> Session<'a, C> {
     /// (see the module's failure rule) until it streams, the policy turns the session off, or a
     /// stop is requested.
     ///
+    /// Only this first start waits out its backoffs in the call. A fault once streaming does not:
+    /// [`Session::next_event`] makes one attempt per call when the backoff is out, so the owner's
+    /// thread reads its commands and shows the `Backoff` state, with its reason, between attempts.
+    ///
     /// Clears a stop request and the failure count, so a stopped or turned-off session can be
     /// started again.
     pub fn start(&mut self) -> Result<(), Error> {
@@ -681,7 +685,15 @@ impl<'a, C: Clock> Session<'a, C> {
         if self.running.is_none() {
             self.status.consecutive_failures = 0;
         }
-        self.bring_up()
+        loop {
+            self.bring_up()?;
+            if self.running.is_some() {
+                return Ok(());
+            }
+            // The backoff just scheduled, waited whole.
+            let delay = self.status.next_delay.unwrap_or_default();
+            self.clock.wait(delay, &self.stop);
+        }
     }
 
     /// Manual off: stops the receiver, then the sensor, and ends any backoff in progress.
@@ -724,7 +736,10 @@ impl<'a, C: Clock> Session<'a, C> {
     /// <reason>`, and frames resume on the same stream when the camera is back. A return that
     /// lost what it was given selects, posts and starts again on the same stream. A stream that
     /// ends for good stops the session and returns [`Error::StreamEnded`]: the owner reopens it.
-    /// Other faults are backed off and the camera starts again inside this call (see `fault`).
+    /// Other faults halt the camera and schedule its next start (see `fault`): while it backs off,
+    /// each call waits at most `timeout` and answers [`Event::Idle`], and the call that finds the
+    /// backoff out makes one attempt. The state ([`Session::status`]) says `Backoff`, with the
+    /// reason, meanwhile.
     pub fn next_event(&mut self, timeout: Duration) -> Result<Event, Error> {
         if let Some(lease) = self.parked.take() {
             return Ok(Event::Frame(lease));
@@ -734,7 +749,7 @@ impl<'a, C: Clock> Session<'a, C> {
         }
         let polled = match self.running.as_mut() {
             Some(running) => running.frames.next_event(timeout),
-            None => return Err(Error::NotStreaming),
+            None => return self.retry_step(timeout),
         };
         match polled {
             Ok(FrameEvent::Frame(mut lease)) => {
@@ -1037,6 +1052,8 @@ impl<'a, C: Clock> Session<'a, C> {
     }
 
     /// Stops the devices after a fault, backs off, and starts again.
+    /// Halts the camera and schedules its next start (the backoff is waited out by
+    /// [`Session::next_event`], a call at a time, never here).
     fn fault(&mut self, text: String) -> Result<(), Error> {
         self.silenced = false;
         self.parked = None;
@@ -1047,15 +1064,37 @@ impl<'a, C: Clock> Session<'a, C> {
             },
             None => text,
         };
-        self.backoff_after(text)?;
-        self.bring_up()
+        self.backoff_after(text)
     }
 
+    /// No camera running: in a backoff, waits for its end (at most `timeout`), then makes one
+    /// attempt. `Idle` either way; the frames come on the next call.
+    fn retry_step(&mut self, timeout: Duration) -> Result<Event, Error> {
+        if self.stop.load(Ordering::Acquire) {
+            self.status.state = State::Stopped;
+            return Err(Error::Stopped);
+        }
+        if self.status.state != State::Backoff {
+            return Err(Error::NotStreaming);
+        }
+        let now = self.clock.now();
+        let at = self.status.retry_at.unwrap_or(now);
+        if now < at {
+            self.clock.wait((at - now).min(timeout), &self.stop);
+            if self.clock.now() < at {
+                return Ok(Event::Idle);
+            }
+        }
+        self.bring_up()?;
+        Ok(Event::Idle)
+    }
+
+    /// One attempt to start the camera (see [`Session::start`]).
     fn bring_up(&mut self) -> Result<(), Error> {
         if self.running.is_some() {
             return Ok(());
         }
-        loop {
+        {
             if self.stop.load(Ordering::Acquire) {
                 self.status.state = State::Stopped;
                 return Err(Error::Stopped);
@@ -1079,32 +1118,33 @@ impl<'a, C: Clock> Session<'a, C> {
                     self.silenced = false;
                     self.exposure_sent = None;
                     self.report_exposure();
-                    return Ok(());
+                    Ok(())
                 }
                 Err(Fault::Permanent(e)) => {
                     self.status.state = State::Stopped;
                     self.status.last_error = Some(e.to_string());
-                    return Err(Error::Mode(e));
+                    Err(Error::Mode(e))
                 }
-                Err(Fault::Retry(text)) => self.backoff_after(text)?,
+                Err(Fault::Retry(text)) => self.backoff_after(text),
                 Err(Fault::Layout { refusal, text }) => {
                     self.status.layout = Some(refusal);
-                    self.backoff_after(text)?;
+                    self.backoff_after(text)
                 }
                 Err(Fault::Contract { contract, text }) => {
                     self.status.contract = Some(contract);
-                    self.backoff_after(text)?;
+                    self.backoff_after(text)
                 }
                 Err(Fault::Config(e)) => {
                     self.status.state = State::Stopped;
                     self.status.last_error = Some(e.to_string());
-                    return Err(e);
+                    Err(e)
                 }
             }
         }
     }
 
-    /// Counts a failure, then either turns the session off (policy) or waits out the backoff.
+    /// Counts a failure, then either turns the session off (policy) or schedules the next attempt
+    /// after the backoff (`retry_at`; [`Session::next_event`] waits it out a call at a time).
     fn backoff_after(&mut self, text: String) -> Result<(), Error> {
         self.status.total_failures += 1;
         self.status.consecutive_failures += 1;
@@ -1129,7 +1169,6 @@ impl<'a, C: Clock> Session<'a, C> {
         self.status.state = State::Backoff;
         self.status.next_delay = Some(delay);
         self.status.retry_at = Some(self.clock.now() + delay);
-        self.clock.wait(delay, &self.stop);
         Ok(())
     }
 

@@ -11,10 +11,10 @@ use serde::de::DeserializeOwned;
 use crate::control::wire::{
     ACTION_CONTROLS, ACTION_LIST, ACTION_MODES, ACTION_RECORD_START, ACTION_RECORD_STATUS,
     ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_SET_PREVIEW,
-    ACTION_START, ACTION_STOP, ACTION_SWITCH_MODE, AckReply, CameraAsk, ControlsReply, ListReply,
-    ModesReply, RecordStartAsk, RecordStatusAsk, RecordStatusListReply, RecordStatusReply,
-    SetControlAsk, SetControlTarget, SetIspOutputsAsk, SetIspOutputsReply, SetPreviewAsk,
-    SetPreviewReply, StreamKind, SwitchModeAsk, SwitchModeReply,
+    ACTION_START, ACTION_STOP, ACTION_SWITCH_MODE, AckReply, AppliedReply, CameraAsk,
+    ControlsReply, ListReply, ModesReply, RecordStartAsk, RecordStatusAsk, RecordStatusListReply,
+    RecordStatusReply, SetControlAsk, SetControlReply, SetControlTarget, SetIspOutputsAsk,
+    SetIspOutputsReply, SetPreviewAsk, SetPreviewReply, StreamKind, SwitchModeAsk, SwitchModeReply,
 };
 
 /// Default timeout for a `styx.*` Orion action call.
@@ -128,8 +128,17 @@ impl ControlBridgeClient {
 
     /// Sets a standard, 3A/ISP named, or device control (`styx.set_control`).
     pub fn set_control(&self, ask: &SetControlAsk) -> Result<(), BridgeCallError> {
-        let _: AckReply = self.call(ACTION_SET_CONTROL, ask)?;
-        Ok(())
+        self.set_control_applied(ask).map(|_| ())
+    }
+
+    /// [`Self::set_control`], with the value applied when it was outside what the mode allows now
+    /// and the service applied its nearest bound (`None`: applied as asked).
+    pub fn set_control_applied(
+        &self,
+        ask: &SetControlAsk,
+    ) -> Result<Option<AppliedReply>, BridgeCallError> {
+        let reply: SetControlReply = self.call(ACTION_SET_CONTROL, ask)?;
+        Ok(reply.applied)
     }
 
     /// Convenience helper: sets a named control (`exposure`, `gain`, `ae`, `awb`, `ev`,

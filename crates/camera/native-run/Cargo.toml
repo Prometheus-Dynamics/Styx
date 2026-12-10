@@ -24,6 +24,7 @@ lemnos-contract-camera-receiver = { workspace = true }
 tempfile = { workspace = true }
 lemnos-camera-sim = { workspace = true }
 lemnos-contract-sim-camera = { workspace = true }
+lemnos-linux-sys = { workspace = true }
 
 [lints]
 workspace = true

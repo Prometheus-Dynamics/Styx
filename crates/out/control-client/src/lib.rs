@@ -376,8 +376,20 @@ impl ControlClient {
         value: ControlValue,
         frame: u64,
     ) -> Result<(), Error> {
+        self.set_applied(id, control, value, frame).map(|_| ())
+    }
+
+    /// [`ControlClient::set`], with what was applied when the value was outside what the mode
+    /// allows now and the service applied the nearest bound (`None`: applied as asked).
+    pub fn set_applied(
+        &mut self,
+        id: &str,
+        control: Control,
+        value: ControlValue,
+        frame: u64,
+    ) -> Result<Option<Applied>, Error> {
         let text = value_text(value)?;
-        self.set_named(id, control.name(), &text, frame)
+        self.set_named_applied(id, control.name(), &text, frame)
     }
 
     /// Sets a control by its name on the socket, for the names that are not standard controls
@@ -390,11 +402,23 @@ impl ControlClient {
         value: &str,
         frame: u64,
     ) -> Result<(), Error> {
+        self.set_named_applied(id, name, value, frame).map(|_| ())
+    }
+
+    /// [`ControlClient::set_named`], with what was applied when the service applied the nearest
+    /// bound of what the mode allows now (`None`: applied as asked).
+    pub fn set_named_applied(
+        &mut self,
+        id: &str,
+        name: &str,
+        value: &str,
+        frame: u64,
+    ) -> Result<Option<Applied>, Error> {
         word(id, "camera id")?;
         word(name, "control name")?;
         word(value, "value")?;
-        self.ask(&format!("set {id} {name} {value} {frame}"))
-            .map(|_| ())
+        let lines = self.ask(&format!("set {id} {name} {value} {frame}"))?;
+        Ok(lines.iter().find_map(|line| Applied::parse(line)))
     }
 
     /// Sets device control `device` to `value`, in the device's units.
@@ -981,5 +1005,69 @@ mod tests {
         );
         assert_eq!(client.options().poll, MIN_POLL);
         assert_eq!(client.options().retry_cap, Duration::from_secs(2));
+    }
+}
+
+/// A `set` the service applied at the nearest bound of what the mode allows now, from its
+/// `applied <control>=<value> asked=<value> clamp=<ceiling|floor> effective=<lo>..<hi>` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    /// The control's name.
+    pub control: String,
+    /// The value applied, in the control's unit.
+    pub value: u32,
+    /// The value asked for.
+    pub asked: u32,
+    /// `ceiling` or `floor`.
+    pub clamp: String,
+    /// What the mode allows now.
+    pub effective: (u32, u32),
+}
+
+impl Applied {
+    /// Reads an `applied` line; `None` for any other line.
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut words = line.strip_prefix("applied ")?.split(' ');
+        let (control, value) = words.next()?.split_once('=')?;
+        let mut applied = Applied {
+            control: control.to_string(),
+            value: value.parse().ok()?,
+            asked: 0,
+            clamp: String::new(),
+            effective: (0, 0),
+        };
+        for word in words {
+            match word.split_once('=')? {
+                ("asked", v) => applied.asked = v.parse().ok()?,
+                ("clamp", v) => applied.clamp = v.to_string(),
+                ("effective", v) => {
+                    let (lo, hi) = v.split_once("..")?;
+                    applied.effective = (lo.parse().ok()?, hi.parse().ok()?);
+                }
+                _ => {}
+            }
+        }
+        Some(applied)
+    }
+}
+
+#[cfg(test)]
+mod applied_tests {
+    use super::Applied;
+
+    #[test]
+    fn an_applied_line_reads_back_and_other_lines_do_not() {
+        assert_eq!(
+            Applied::parse("applied exposure=8099 asked=157709 clamp=ceiling effective=9..8099"),
+            Some(Applied {
+                control: "exposure".to_string(),
+                value: 8099,
+                asked: 157_709,
+                clamp: "ceiling".to_string(),
+                effective: (9, 8099),
+            })
+        );
+        assert_eq!(Applied::parse("ok"), None);
+        assert_eq!(Applied::parse("applied nonsense"), None);
     }
 }

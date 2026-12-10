@@ -287,10 +287,12 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
                     if answer.is_ok() {
                         down = false;
                     }
-                    let _ = reply.send(answer);
+                    // Cleared before the answer: the asker's next control call must not find the
+                    // camera still switching (a race seen in the gate at load 41 and 65).
                     ctx.slot
                         .switching
                         .store(false, std::sync::atomic::Ordering::Release);
+                    let _ = reply.send(answer);
                 }
                 if stage.is_none() && !down {
                     match Stage::open(ctx, plan, &raw) {
@@ -331,12 +333,12 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     }
     // A change that came in after the last frame: nothing was changed.
     if let Some((_, reply)) = asked.take() {
-        let _ = reply.send(Err(
-            "the processed stream ended before the change; nothing changed".to_string(),
-        ));
         ctx.slot
             .switching
             .store(false, std::sync::atomic::Ordering::Release);
+        let _ = reply.send(Err(
+            "the processed stream ended before the change; nothing changed".to_string(),
+        ));
     }
     if let Some(stage) = stage {
         // What the 3A loop settled on, for a mode switch's next attempt (the worker drops it
@@ -1510,6 +1512,7 @@ impl Stage {
         aaa.soft_counted = false;
         aaa.made(counted);
         if counted {
+            ctx.slot.aaa_alive(styx_socket::clock_ns());
             self.apply_aaa_step(ctx, raw);
             if let Some(aaa) = self.aaa.as_ref() {
                 ctx.slot.set_aaa(aaa.status());

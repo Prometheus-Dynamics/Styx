@@ -4626,6 +4626,7 @@ dependencies = [
  "lemnos-contract-camera-sensor",
  "lemnos-contract-sim-camera",
  "lemnos-core",
+ "lemnos-linux-sys",
  "styx-controls",
  "styx-format",
  "styx-frame",

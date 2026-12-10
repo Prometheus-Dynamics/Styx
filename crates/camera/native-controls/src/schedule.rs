@@ -155,6 +155,17 @@ impl Lane {
             .map_or(0, |&(_, code)| code)
     }
 
+    /// Whether `code` is already the value this lane gives frame `frame` and every frame after it:
+    /// the newest value asked for (pending, sent ahead, or posted and landed) is `code`, from a
+    /// frame at or before `frame`. A request for it would post nothing new.
+    pub(crate) fn holds(&self, frame: u64, code: u32) -> bool {
+        let newest = [self.pending.last(), self.sent.last(), self.history.back()]
+            .into_iter()
+            .flatten()
+            .max_by_key(|&&(f, _)| f);
+        newest.is_some_and(|&(f, c)| c == code && f <= frame)
+    }
+
     /// The code last asked for: the newest request still pending, else the newest value posted.
     pub(crate) fn last_requested(&self) -> u32 {
         let newest = match (self.pending.last(), self.sent.last()) {
