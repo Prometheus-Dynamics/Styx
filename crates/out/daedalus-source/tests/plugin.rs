@@ -164,6 +164,112 @@ fn single_socket_source_streams_frames_through_loaded_cdylib_with_zero_copies() 
     );
 }
 
+/// A graph of one `styx.source`.
+fn source_graph_json(consts: &str) -> String {
+    format!(
+        r#"{{
+          "format": "daedalus.graph",
+          "schema_version": 1,
+          "graph": {{
+            "nodes": [
+              {{"id": "host", "kind": "host_bridge",
+                "port_types": {{"frame": "styx:frame"}}}},
+              {{"id": "styx.source", "consts": {consts}}}
+            ],
+            "edges": [
+              {{"from": {{"node": 1, "port": "frame"}}, "to": {{"node": 0, "port": "frame"}}}}
+            ]
+          }}
+        }}"#
+    )
+}
+
+/// How many times `host` steps in half a second, and the time its thread spent on the CPU.
+fn steps_in_half_a_second(host: &mut LoadedHost) -> (u32, Duration) {
+    let on_cpu = || {
+        let text = std::fs::read_to_string("/proc/thread-self/schedstat").expect("schedstat");
+        let ns = text.split(' ').next().and_then(|ns| ns.parse().ok());
+        Duration::from_nanos(ns.expect("the thread's time on the CPU"))
+    };
+    let (start, cpu) = (Instant::now(), on_cpu());
+    let mut steps = 0;
+    while start.elapsed() < Duration::from_millis(500) {
+        host.step().expect("step");
+        steps += 1;
+    }
+    (steps, on_cpu() - cpu)
+}
+
+/// A host steps its graph in a loop. A source with no frame to give waits in its step, whatever
+/// the reason there is none: no camera there, or one whose frames it may hold no more of.
+#[test]
+fn a_source_with_no_frame_to_give_waits_for_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock = dir.path().join("cam.sock");
+    let (_set, registry, backends) = load_source_in_set();
+    let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
+    let load = |json: &str| {
+        let graph = GraphDoc::parse(json).expect("parse graph").graph;
+        let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan");
+        LoadedHost::load(planned, LoadOptions::default()).expect("load host")
+    };
+    let waits = |what: &str, host: &mut LoadedHost| {
+        let (steps, cpu) = steps_in_half_a_second(host);
+        println!("{what}: {steps} steps in 0.5 s, {cpu:?} on the CPU");
+        // Each waits 16 ms: 31 steps.
+        assert!(steps < 100, "{what}: {steps} steps in 0.5 s");
+        assert!(cpu < Duration::from_millis(250), "{what}: {cpu:?} of 0.5 s");
+    };
+
+    // No camera: no socket at all.
+    let single = source_graph_json(&common::source_consts_json(&sock, None, true, 0));
+    waits("no socket", &mut load(&single));
+    let gone = dir.path().join("gone.sock");
+    waits(
+        "no sockets, stereo",
+        &mut load(&stereo_graph_json(&sock, &gone, 0, true, 0, 1)),
+    );
+
+    // A camera that has a frame, and a reader that may hold no more.
+    let mut ring = common::TestRing::bind(sock, common::W0, common::H0, 8);
+    let mut host = load(&single);
+    let accept = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ring.accept_pending() {
+            assert!(Instant::now() < deadline, "styx.source never connected");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        ring
+    });
+    host.step().expect("connect");
+    let mut ring = accept.join().expect("accepted");
+    let held: Vec<StyxFrame> = (1..=4)
+        .map(|id| {
+            ring.publish(id, 1, 1000);
+            host.step().expect("step");
+            take_frame(&mut host, "frame")
+        })
+        .collect();
+    ring.publish(5, 1, 1000);
+    waits("at its limit of frames held", &mut host);
+    drop(held);
+
+    // A camera that ended, and one whose service answers nothing.
+    for _ in 0..3 {
+        host.step().expect("step");
+        drop(try_take_frame(&mut host, "frame"));
+    }
+    ring.producer.end(styx_socket::StreamEnd::Closed);
+    drop(ring);
+    waits("a camera that ended", &mut host);
+    let silent = dir.path().join("silent.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&silent).expect("bind");
+    let single = source_graph_json(&common::source_consts_json(&silent, None, true, 0));
+    let mut host = load(&single);
+    host.step().expect("a step that ends");
+    waits("a service that answers nothing", &mut host);
+}
+
 #[test]
 fn paired_source_delivers_isp0_and_isp1_across_cdylib_and_reconnects() {
     let dir = tempfile::tempdir().expect("tempdir");

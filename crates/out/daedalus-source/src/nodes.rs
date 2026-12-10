@@ -43,13 +43,49 @@ impl Backoff {
         self.delay = (wait * 2).min(RETRY_CAP);
     }
 
-    fn ready(&self) -> bool {
-        self.next_try.is_none_or(|at| Instant::now() >= at)
+    /// Waits for the next try, for a step's `wait_ms` at most. Whether it is time for it: a step
+    /// with no camera waits as one with no frame does.
+    fn ready(&self, wait_ms: u64) -> bool {
+        let Some(at) = self.next_try else {
+            return true;
+        };
+        let left = at.saturating_duration_since(Instant::now());
+        let wait = left.min(Duration::from_millis(step_wait_ms(wait_ms)));
+        std::thread::sleep(wait);
+        wait == left
+    }
+}
+
+/// How long a camera's service may take to answer a connection. It answers at once; the graph's
+/// step waits on this, so one that does not is tried again later.
+const ANSWER: Duration = Duration::from_secs(1);
+
+/// Reads from `feed`, waiting up to a step's `wait_ms` for something to read.
+fn read_or_wait<F, T>(
+    feed: &mut F,
+    wait_ms: u64,
+    read: impl Fn(&mut F) -> Result<Option<T>, ReadError>,
+    wait: impl Fn(&mut F, Duration) -> std::io::Result<()>,
+) -> Result<Option<T>, ReadError> {
+    if let Some(got) = read(feed)? {
+        return Ok(Some(got));
+    }
+    let deadline = Instant::now() + Duration::from_millis(step_wait_ms(wait_ms));
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let _ = wait(feed, deadline - now);
+        if let Some(got) = read(feed)? {
+            return Ok(Some(got));
+        }
     }
 }
 
 fn connect_reader(path: &str) -> Option<Reader> {
     let stream = UnixStream::connect(path).ok()?;
+    stream.set_read_timeout(Some(ANSWER)).ok()?;
     Reader::connect(stream).ok()
 }
 
@@ -154,7 +190,7 @@ impl std::fmt::Debug for SourceState {
 
 impl SourceState {
     fn connect(&mut self, config: &SourceConfig) -> bool {
-        if !self.backoff.ready() {
+        if !self.backoff.ready(config.wait_ms) {
             return false;
         }
         let Some(reader0) = connect_reader(&config.socket) else {
@@ -242,29 +278,17 @@ fn source(
     };
 
     let wait_once = |feed: &mut Feed, timeout: Duration| match feed {
-        Feed::Single(reader) => {
-            let _ = reader.wait(Some(timeout));
-        }
-        Feed::Paired(paired) => {
-            let _ = paired.wait(Some(timeout));
-        }
+        Feed::Single(reader) => reader.wait(Some(timeout)).map(|_| ()),
+        Feed::Paired(paired) => paired.wait(Some(timeout)),
     };
 
     let conn = state.connected.as_mut().expect("connected above");
-    let mut result = read_once(&mut conn.feed, config.latest);
-    if matches!(result, Ok(None)) {
-        let deadline = Instant::now() + Duration::from_millis(step_wait_ms(config.wait_ms));
-        while matches!(result, Ok(None)) {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if remaining.is_zero() {
-                break;
-            }
-            wait_once(&mut conn.feed, remaining);
-            result = read_once(&mut conn.feed, config.latest);
-        }
-    }
+    let result = read_or_wait(
+        &mut conn.feed,
+        config.wait_ms,
+        |feed| read_once(feed, config.latest),
+        wait_once,
+    );
 
     match result {
         Ok(Some(frame)) => {
@@ -428,7 +452,7 @@ impl std::fmt::Debug for StereoSourceState {
 
 impl StereoSourceState {
     fn connect(&mut self, config: &StereoSourceConfig) -> bool {
-        if !self.backoff.ready() {
+        if !self.backoff.ready(config.wait_ms) {
             return false;
         }
         let Some(reader_l) = connect_reader(&config.left_socket) else {
@@ -518,20 +542,12 @@ fn stereo_source(
     conn.feed.set_max_skew_ns(config.max_skew_ns);
     conn.feed
         .set_history(usize::try_from(config.history).unwrap_or(usize::MAX));
-    let mut result = read_once(&mut conn.feed, config.latest);
-    if matches!(result, Ok(None)) {
-        let deadline = Instant::now() + Duration::from_millis(step_wait_ms(config.wait_ms));
-        while matches!(result, Ok(None)) {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            if remaining.is_zero() {
-                break;
-            }
-            let _ = conn.feed.wait(Some(remaining));
-            result = read_once(&mut conn.feed, config.latest);
-        }
-    }
+    let result = read_or_wait(
+        &mut conn.feed,
+        config.wait_ms,
+        |feed| read_once(feed, config.latest),
+        |feed, timeout| feed.wait(Some(timeout)),
+    );
 
     let stats = conn.feed.stats();
     let dl = stats.left_dropped.saturating_sub(conn.last_left_dropped);
