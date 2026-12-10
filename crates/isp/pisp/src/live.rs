@@ -30,6 +30,7 @@
 //! Untested on board (H1). The sequence is the README's; the simulated backend tests check it
 //! against a simulated ISP that parses the job with the contract's codec (`tests/live_sim.rs`).
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lemnos_contract_camera_isp::{
@@ -127,6 +128,8 @@ pub struct LiveIsp<M = ()> {
     input_busy: Vec<bool>,
     output_busy: [Vec<bool>; 2],
     timeout: Duration,
+    /// The clock the timeout is measured on ([`Self::set_clock`]); `None`: wall time.
+    clock: Option<JobClock>,
     input_copies: usize,
     /// Frames this session did not post because a buffer Styx picks was not free (the config, the
     /// input or an output). Nothing was sent, so the ISP never saw them (see [`LiveIsp::post`]).
@@ -172,6 +175,19 @@ impl<M> std::fmt::Debug for LiveIsp<M> {
             .finish()
     }
 }
+
+/// A clock for the job timeout ([`LiveIsp::set_clock`]): monotonic time since some start.
+pub type JobClock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+/// The longest a [`LiveIsp::wait`] waits on a clock of its own ([`LiveIsp::set_clock`]), in wall
+/// time: a stopped clock (a test's) ends a stalled wait here instead of never.
+pub const WALL_CAP: Duration = Duration::from_secs(10);
+/// How many looks of a wait on its own clock go by between reads of that clock: each look waits
+/// up to 2 ms for a completion, so the timeout is kept within 8 ms.
+const CLOCK_EVERY: u32 = 4;
+/// How many looks of a wait on its own clock go by between looks at [`WALL_CAP`] (at least every
+/// 128 ms).
+const WALL_CAP_EVERY: u32 = 64;
 
 impl<M> LiveIsp<M> {
     /// Sets up `device` (a `camera.isp/1` device with the PiSP back end) for `geometry`, and
@@ -301,6 +317,7 @@ impl<M> LiveIsp<M> {
             input_busy: vec![false; input_buffers],
             output_busy: [vec![false; out_buffers[0]], vec![false; out_buffers[1]]],
             timeout,
+            clock: None,
             input_copies: 0,
             starved: 0,
             posts_refused: 0,
@@ -933,18 +950,39 @@ impl<M> LiveIsp<M> {
         }
     }
 
+    /// Measures the job timeout on `clock` (monotonic time since some start) in place of wall
+    /// time: a service's own clock, which a test steps, so a busy machine never makes a job
+    /// late. A wait still ends at [`WALL_CAP`] of wall time, so a clock that never moves cannot
+    /// keep it waiting for good.
+    pub fn set_clock(&mut self, clock: JobClock) {
+        self.clock = Some(clock);
+    }
+
     /// As [`Self::wait`], but a refused job is returned as [`Ended::Refused`] with its input, not
     /// as an error, so the caller can make that frame another way.
     pub fn wait_any(&mut self) -> Result<Option<Ended>, PispError> {
         if self.flights.is_empty() {
             return Ok(None);
         }
-        let deadline = Instant::now() + self.timeout;
+        let wall = Instant::now();
+        let started = self.clock.as_ref().map(|now| now());
+        let mut looks = 0u32;
         loop {
             if let Some(done) = self.take_done() {
                 return Ok(Some(Ended::Done(done)));
             }
-            if Instant::now() >= deadline {
+            looks = looks.wrapping_add(1);
+            let late = match (&self.clock, started) {
+                // The clock is read one look in `CLOCK_EVERY` (a look waits up to 2 ms, so the
+                // timeout is kept within 8 ms), and the wall cap one look in `WALL_CAP_EVERY`.
+                (Some(now), Some(started)) => {
+                    (looks.is_multiple_of(CLOCK_EVERY)
+                        && now().saturating_sub(started) >= self.timeout)
+                        || (looks.is_multiple_of(WALL_CAP_EVERY) && wall.elapsed() >= WALL_CAP)
+                }
+                _ => wall.elapsed() >= self.timeout,
+            };
+            if late {
                 return Err(self.stalled());
             }
             self.post_owed_copies()?;

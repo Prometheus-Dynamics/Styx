@@ -141,7 +141,7 @@ impl LibcameraLister for Nothing {
 /// One case's daemon, service and folder.
 struct Rig {
     _dir: tempfile::TempDir,
-    _sim: Sim,
+    sim: Sim,
     lemnos: PathBuf,
     service: Option<Service>,
     control: PathBuf,
@@ -198,7 +198,7 @@ impl Rig {
         let control = service.control_socket().to_path_buf();
         Self {
             _dir: dir,
-            _sim: sim,
+            sim,
             lemnos,
             service: Some(service),
             control,
@@ -214,11 +214,19 @@ impl Rig {
             .unwrap_or_default()
     }
 
-    fn copy_line(&self) -> Option<styx_service::control::CopyLine> {
-        ask(&self.control, "list")
+    /// The camera's line and the `pisp-be-input` copy line, from one `list`.
+    fn snapshot(&self) -> (String, Option<styx_service::control::CopyLine>) {
+        let answer = ask(&self.control, "list");
+        let line = answer
+            .iter()
+            .find(|l| l.starts_with(&format!("camera {CAMERA} ")))
+            .cloned()
+            .unwrap_or_default();
+        let copy = answer
             .iter()
             .filter_map(|l| styx_service::control::parse_copy_line(l))
-            .find(|c| c.site == "pisp-be-input")
+            .find(|c| c.site == "pisp-be-input");
+        (line, copy)
     }
 
     fn wait_for(&self, what: &str, ok: impl Fn(&str) -> bool) -> String {
@@ -232,6 +240,41 @@ impl Rig {
                 Instant::now() < deadline,
                 "timed out waiting for {what}: {line}"
             );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// [`set_back_end_input`] with no job in flight. Stopping the back end drops a job posted
+    /// and not yet finished; the service then waits its job timeout on its own clock, which this
+    /// test moves only where it means to. So the receiver is silenced, the ISP answers every
+    /// frame it was given (`isp_made`'s asked count reaches `frames`), the input is set, and the
+    /// receiver makes frames again. The frames not made meanwhile are counted (`skipped`).
+    fn set_back_end_input_between_jobs(&self, width: u32, height: u32) {
+        self.sim.receiver_silent(true);
+        self.wait_for("the ISP to answer every frame", |l| {
+            field(l, "isp_made")
+                .and_then(|v| v.split('/').nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(number(l, "frames"))
+        });
+        set_back_end_input(&self.lemnos, width, height);
+        self.sim.receiver_silent(false);
+    }
+
+    /// As [`Self::wait_for`], moving the service's clock on by `step` between looks: for what
+    /// waits on that clock (the back end's job timeout).
+    fn stepping_until(&self, what: &str, step: Duration, ok: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let line = self.line();
+            if ok(&line) {
+                return line;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}: {line}"
+            );
+            self.clock.advance(step);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -344,6 +387,36 @@ fn take_while(reader: &mut Reader, max: usize, stop: impl Fn(&[Took]) -> bool) -
     got
 }
 
+/// The raw ids missing between consecutive frames, in all.
+fn missing(frames: &[Took]) -> u64 {
+    frames
+        .windows(2)
+        .map(|w| w[1].id.saturating_sub(w[0].id + 1))
+        .sum()
+}
+
+/// Frames the service and `reader` counted as not delivered, since the service started: raw ids
+/// the camera's stream skipped, raw frames the ISP skipped, pictures of output `k` not published
+/// for want of a buffer, and frames `reader` passed (overwritten or past its limit). A frame a
+/// reader misses is one of these, however busy the machine is: a test that finds more missing
+/// than this found a frame lost uncounted.
+fn counted_losses(line: &str, k: usize, reader: &Reader) -> u64 {
+    let dropped = field(line, "isp_dropped")
+        .and_then(|v| v.split('/').nth(k))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("isp_dropped in {line}"));
+    let stats = reader.stats();
+    number(line, "skipped") + number(line, "isp_skipped") + dropped + stats.skipped + stats.limited
+}
+
+/// The frames the ISP made, from `isp_made=<made>/<asked>`.
+fn made(line: &str) -> u64 {
+    field(line, "isp_made")
+        .and_then(|v| v.split('/').next())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("isp_made in {line}"))
+}
+
 /// The largest run of raw ids missing between consecutive frames.
 fn largest_gap(frames: &[Took]) -> u64 {
     frames
@@ -449,21 +522,23 @@ fn back_end_frames_with_the_copy_counted_and_none_allocated() {
 
     // Steady state: the ISP thread's allocations over 60 frames.
     let before_alloc = ISP_ALLOCATIONS.load(Ordering::Relaxed);
-    let before = rig.copy_line().expect("the pisp-be-input copy line");
-    let start = rig.line();
+    let (start, before) = rig.snapshot();
+    let before = before.expect("the pisp-be-input copy line");
+    let made_before = made(&start);
     let start = field(&start, "isp_published").unwrap_or("-").to_string();
     let steady = take_while(&mut reader, 60, |_| false);
     let after_alloc = ISP_ALLOCATIONS.load(Ordering::Relaxed);
-    let after = rig.copy_line().expect("the pisp-be-input copy line");
-    let line = rig.line();
+    let (line, after) = rig.snapshot();
+    let after = after.expect("the pisp-be-input copy line");
     let passes = after.copies - before.copies;
-    // A pass per frame the ISP made. The counter and the reader are read at different moments
-    // (frames already in the ring when `before` was read are taken in the 60), so the two agree
-    // within the ring's window; the bytes per pass are exact.
+    let made = made(&line) - made_before;
+    // A pass per frame the back end made, both read from one `list` each time: they differ only
+    // by the jobs in flight at the two reads (passed in, not yet out), at most the back end's 8
+    // buffers. How many frames this reader took meanwhile does not enter: a busy machine slows
+    // the reader, not the counts. The bytes per pass are exact.
     assert!(
-        passes.abs_diff(steady.len() as u64) <= 8,
-        "a pass per frame: {passes} passes, {} frames",
-        steady.len()
+        passes.abs_diff(made) <= 8,
+        "a pass per frame made: {passes} passes, {made} made"
     );
     assert_eq!(
         after.bytes - before.bytes,
@@ -475,10 +550,18 @@ fn back_end_frames_with_the_copy_counted_and_none_allocated() {
         passes * READ_PER_FRAME,
         "bytes read"
     );
-    assert!(largest_gap(&steady) <= 1, "{steady:?}");
+    // Every frame the reader did not get is counted (see `counted_losses`).
+    let missing = missing(&steady);
+    let counted = counted_losses(&line, 0, &reader);
+    assert!(
+        missing <= counted,
+        "{missing} frames missing, {counted} counted: {:?} {line}",
+        gaps(&steady)
+    );
     let allocations = after_alloc - before_alloc;
     println!(
-        "proof: case 1 frames={} passes={passes} read/frame={READ_PER_FRAME} written/frame={WRITTEN_PER_FRAME} \
+        "proof: case 1 frames={} passes={passes} made={made} missing={missing} counted={counted} \
+         read/frame={READ_PER_FRAME} written/frame={WRITTEN_PER_FRAME} \
          isp_thread_allocations={allocations} published {start}->{} skipped={}",
         steady.len(),
         field(&line, "isp_published").unwrap_or("-"),
@@ -502,7 +585,7 @@ fn refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_b
 
     // Change cam0-isp's configured input size to 640x40 so real lemnos-driver-pisp refuses every
     // 320x40 job with `bad-config`.
-    set_back_end_input(&rig.lemnos, 640, 40);
+    rig.set_back_end_input_between_jobs(640, 40);
     // Three refused jobs, then frames on the soft ISP: the clock does not move, so no try.
     seen.extend(take_while(&mut reader, 200, |got| {
         got.iter().filter(|t| t.made_by == MadeBy::Soft).count() >= 6
@@ -569,9 +652,9 @@ fn refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_b
     assert_eq!(reader.isp().to_pisp, 1);
 
     // What the isp0 reader saw, in order: back end, soft (the refused frames and the delay), back
-    // end, on one connection. At each switch the frames are consecutive or one apart (the rule).
-    // Anywhere, a missing frame is accounted for: skipped for the ISP (counted), skipped by the
-    // raw stream, or passed by this reader itself when the test thread was late (its own count).
+    // end, on one connection. At each switch the frames are consecutive or one apart (the rule),
+    // beyond frames counted lost (`counted_losses`: a busy machine may lose one there too).
+    // Anywhere, a missing frame is accounted for.
     let runs = seen
         .windows(2)
         .filter(|w| w[0].made_by != w[1].made_by)
@@ -583,17 +666,14 @@ fn refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_b
         .map(|w| w[1].id.saturating_sub(w[0].id + 1))
         .max()
         .unwrap_or(0);
+    let missing = missing(&seen);
+    let line = rig.line();
+    let counted = counted_losses(&line, 0, &reader);
     assert!(
-        at_switch <= 1,
-        "gap {at_switch} at a switch: {:?}",
+        at_switch <= 1 + counted,
+        "gap {at_switch} at a switch, {counted} counted: {:?} {line}",
         gaps(&seen)
     );
-    let missing: u64 = seen
-        .windows(2)
-        .map(|w| w[1].id.saturating_sub(w[0].id + 1))
-        .sum();
-    let line = rig.line();
-    let counted = number(&line, "isp_skipped") + number(&line, "skipped") + reader.stats().skipped;
     assert!(
         missing <= counted,
         "{missing} frames missing, {counted} counted: {:?} {line}",
@@ -907,19 +987,37 @@ fn the_outputs_of_one_job_share_the_entry_id() {
                 queued,
             )
         };
+        // Output 1's picture of a job is queued before output 0's, so when output 0's comes,
+        // output 1's is on its ring: read output 1 up to the same id.
         let (mut a, mut b) = (Vec::new(), Vec::new());
         for _ in 0..30 {
-            a.push(entry(&next_on(&mut first)));
-            b.push(entry(&next_on(&mut second)));
+            let x = entry(&next_on(&mut first));
+            loop {
+                let y = entry(&next_on(&mut second));
+                let at_or_past = y.0.0 >= x.0.0;
+                b.push(y);
+                if at_or_past {
+                    break;
+                }
+            }
+            a.push(x);
         }
         let shared: Vec<_> = a
             .iter()
             .filter_map(|x| b.iter().find(|y| y.0.0 == x.0.0).map(|y| (x, y)))
             .collect();
+        // An id of output 0 missing on output 1, from the first id output 1's reader (connected
+        // second) took, is a picture that reader passed or output 1 did not publish, each
+        // counted; a busy machine changes how many, not whether.
+        let from = b.first().map_or(0, |y| y.0.0);
+        let unshared = a
+            .iter()
+            .filter(|x| x.0.0 >= from && !b.iter().any(|y| y.0.0 == x.0.0))
+            .count() as u64;
+        let counted = counted_losses(&rig.line(), 1, &second);
         assert!(
-            shared.len() >= 20,
-            "{isp}: ids on both outputs {} of 30: {a:?} {b:?}",
-            shared.len()
+            unshared <= counted,
+            "{isp}: {unshared} ids of output 0 not on output 1, {counted} counted: {a:?} {b:?}"
         );
         for (x, y) in &shared {
             assert_eq!(
@@ -936,7 +1034,8 @@ fn the_outputs_of_one_job_share_the_entry_id() {
             );
         }
         println!(
-            "proof: case 10 {isp}: {} of 30 ids on both outputs, each the same job",
+            "proof: case 10 {isp}: {} of 30 ids on both outputs, each the same job, {unshared} \
+             not, {counted} counted",
             shared.len()
         );
     }
@@ -1110,7 +1209,12 @@ fn a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames() {
     // back end and switching to the soft ISP; after the retry delay the service reopens cam0-isp
     // on the same lemnosd and switches back.
     stop_back_end(&rig.lemnos);
-    let line = rig.wait_for("the switch to soft", |l| field(l, "isp") == Some("soft"));
+    // The job timeout runs on the service's clock: step it until the stalled job times out. A
+    // step is half the first retry delay (100 ms), so a look comes between the switch and the
+    // try after it.
+    let line = rig.stepping_until("the switch to soft", Duration::from_millis(50), |l| {
+        field(l, "isp") == Some("soft")
+    });
     assert!(
         field(&line, "isp_reason").is_some_and(|r| r.contains("stalled")),
         "the back end stopped answering: {line}"

@@ -27,12 +27,14 @@ use styx_controls::FrameMetadata;
 use styx_format::MediaFormat;
 use styx_frame::{FrameLease, FramePool};
 use styx_lemnos::{Client, DeviceEntry, JobReason};
+use styx_pisp::live::JobClock;
 use styx_pisp::{Ended, Geometry, InputForm, LeftOut, LiveIsp, LiveJob, PispError};
 use styx_settings::IspSettings;
 
 use crate::isp::BeMiss;
 
-/// How long a back-end job may take before the back end is counted as stalled.
+/// How long a back-end job may take before the back end is counted as stalled, on the service's
+/// clock (a test's steps; [`LiveIsp::set_clock`]).
 pub(crate) const JOB_TIMEOUT: Duration = Duration::from_millis(500);
 /// Brief pause before retrying a single `busy` job end once (covers Lemnos's 1 ms buffer-return
 /// poll tick when two cameras hand output buffers back tightly).
@@ -126,15 +128,20 @@ impl TurnQueue {
 }
 
 /// Service-wide registry of shared PiSP back ends, keyed by `(lemnos_socket, device_name)`.
-#[derive(Default)]
 pub(crate) struct BackEndHub {
     devices: Mutex<BTreeMap<(PathBuf, String), Arc<SharedBackEnd>>>,
     next_member: AtomicU64,
+    /// The clock each session's job timeout ([`JOB_TIMEOUT`]) is measured on: the service's.
+    clock: JobClock,
 }
 
 impl BackEndHub {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn new(clock: JobClock) -> Self {
+        Self {
+            devices: Mutex::new(BTreeMap::new()),
+            next_member: AtomicU64::new(0),
+            clock,
+        }
     }
 
     /// Attaches a camera to the first back-end device in `isps` that accepts `raw` and `geometry`,
@@ -167,11 +174,13 @@ impl BackEndHub {
     fn get_or_create(&self, socket: &Path, device: &DeviceEntry) -> Arc<SharedBackEnd> {
         let key = (socket.to_path_buf(), device.name.clone());
         let mut map = lock(&self.devices);
-        Arc::clone(
-            map.entry(key).or_insert_with(|| {
-                Arc::new(SharedBackEnd::new(socket.to_path_buf(), device.clone()))
-            }),
-        )
+        Arc::clone(map.entry(key).or_insert_with(|| {
+            Arc::new(SharedBackEnd::new(
+                socket.to_path_buf(),
+                device.clone(),
+                Arc::clone(&self.clock),
+            ))
+        }))
     }
 
     fn prune_if_empty(&self, shared: &Arc<SharedBackEnd>) {
@@ -202,6 +211,7 @@ struct SharedState {
 pub(crate) struct SharedBackEnd {
     socket: PathBuf,
     device: DeviceEntry,
+    clock: JobClock,
     turns: TurnQueue,
     state: Mutex<SharedState>,
     members: AtomicUsize,
@@ -209,10 +219,11 @@ pub(crate) struct SharedBackEnd {
 }
 
 impl SharedBackEnd {
-    fn new(socket: PathBuf, device: DeviceEntry) -> Self {
+    fn new(socket: PathBuf, device: DeviceEntry, clock: JobClock) -> Self {
         Self {
             socket,
             device,
+            clock,
             turns: TurnQueue::new(),
             state: Mutex::new(SharedState {
                 session: None,
@@ -233,6 +244,7 @@ impl SharedBackEnd {
             .map_err(|e| format!("lemnos: {e}"))?;
         let mut live = LiveIsp::open(&client, &self.device, geometry, JOB_TIMEOUT)
             .map_err(|e| format!("{e}"))?;
+        live.set_clock(Arc::clone(&self.clock));
         if let Err(e) = live.set_input_form(raw) {
             let _ = live.stop();
             return Err(format!("{e}"));

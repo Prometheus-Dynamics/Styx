@@ -135,6 +135,13 @@ impl Service {
         let listener = access::bind(&socket, &access).map_err(Error::Socket)?;
         listener.set_nonblocking(true).map_err(Error::Socket)?;
 
+        // The back ends' job timeout runs on the service's clock, as its retry waits do: a test
+        // steps it, so a busy machine never makes a simulated back end's job late.
+        let job_clock = {
+            let clock = Arc::clone(&deps.clock);
+            let now: styx_pisp::live::JobClock = Arc::new(move || clock.now());
+            now
+        };
         let shared = Arc::new(Shared {
             shutdown: AtomicBool::new(false),
             clock: deps.clock,
@@ -150,7 +157,7 @@ impl Service {
             scan_wake: Mutex::new(()),
             scan_cv: Condvar::new(),
             workers: Mutex::new(Vec::new()),
-            back_ends: Arc::new(crate::be_hub::BackEndHub::new()),
+            back_ends: Arc::new(crate::be_hub::BackEndHub::new(job_clock)),
             control_idle_ms: AtomicU64::new(crate::control::IDLE.as_millis() as u64),
         });
         for id in &config.cameras {

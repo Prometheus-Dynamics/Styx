@@ -1380,7 +1380,9 @@ impl Stage {
                         self.refused += 1;
                         self.note(&reason);
                         if let Some(switcher) = self.switcher.as_mut() {
-                            switcher.refused(now, &reason);
+                            // Stamped when the back end failed, not when the frame came: a stall
+                            // fails a job timeout later, and the retry delay runs from then.
+                            switcher.refused(nanos((ctx.now)()), &reason);
                         }
                         ctx.slot.isp_refused();
                         self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
