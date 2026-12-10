@@ -6,6 +6,8 @@
 mod exit;
 #[path = "known_frames.rs"]
 mod known_frames;
+#[path = "manual_hold.rs"]
+mod manual_hold;
 #[path = "mode.rs"]
 mod mode;
 #[cfg(feature = "preview")]

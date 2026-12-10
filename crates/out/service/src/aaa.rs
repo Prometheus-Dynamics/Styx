@@ -53,6 +53,10 @@ const LEAD: u64 = ISSUE_LATENCY as u64 + 2;
 pub(crate) const SETTLE: f64 = 1.0 / 512.0;
 
 /// The names of the controls the 3A loop exposes, as `set` and `controls` take them.
+/// The most frames a manual exposure or gain is posted for at once ([`Link::take_manual`]): more
+/// than any control delay the loop asks ahead by.
+const MANUAL_AHEAD: u64 = 6;
+
 pub const NAMES: [&str; 17] = [
     "ae",
     "ev",
@@ -824,7 +828,14 @@ impl Link {
     /// the manual value on F+1 on the board. Requests after this carry the manual value
     /// ([`Self::take_request`]). It is posted as soon as it is set: the controls' schedule holds
     /// it for its frame (a sensor with frame-addressed posts writes it in time itself).
-    pub(crate) fn take_manual(&self, out: &mut Vec<Update>) {
+    ///
+    /// Only frames from `at` (the newest frame read) on: a frame before it has begun, and a value
+    /// posted for it changes nothing. A set names frame 0 for "from the next frame", and the loop's
+    /// newest request may be thousands of frames past it: posting each of those, one request of
+    /// sensor calls apiece, on the thread that reads the frames, stopped the frames for 31 s on
+    /// Raze #2 (2026-12-10 05:54:58). The loop asks only a few frames ahead (its control delays),
+    /// so at most [`MANUAL_AHEAD`] go out, the newest kept.
+    pub(crate) fn take_manual(&self, out: &mut Vec<Update>, at: u64) {
         out.clear();
         let mut s = lock(&self.state);
         let newest = s.newest_target;
@@ -834,7 +845,10 @@ impl Link {
                 return;
             }
             *posted = true;
-            for frame in from..=newest.max(from) {
+            let start = from.max(at);
+            let end = newest.max(start);
+            let start = start.max(end.saturating_sub(MANUAL_AHEAD - 1));
+            for frame in start..=end {
                 out.push(Update {
                     control,
                     value: ControlValue::Manual(value),
@@ -1412,7 +1426,7 @@ mod tests {
                     }
                 }
             }
-            link.take_manual(&mut manual);
+            link.take_manual(&mut manual, at);
             for u in &manual {
                 queued.insert(u.frame, u.value);
             }
@@ -1499,7 +1513,7 @@ mod tests {
             );
             assert!(link.is_auto(Control::Exposure) && link.is_auto(Control::Gain));
             let mut posts = Vec::new();
-            link.take_manual(&mut posts);
+            link.take_manual(&mut posts, 0);
             assert!(posts.is_empty(), "no manual value left to post: {posts:?}");
             link.request([
                 update(Control::Exposure, 9000, 120),
@@ -1953,7 +1967,7 @@ mod tests {
         link.manual(Control::Exposure, ControlValue::Manual(3_000), 4_990)
             .expect("manual exposure");
         let mut out = Vec::new();
-        link.take_manual(&mut out);
+        link.take_manual(&mut out, 4_990);
         assert!(!out.is_empty());
 
         // Switch to a new mode whose frame IDs restart at 0 and whose max exposure is shorter.
@@ -1970,7 +1984,7 @@ mod tests {
         assert!(link.take_request().is_none());
         // Manual value is preserved, rebased to frame 0, and newest_target was reset (only 1 update).
         assert_eq!(link.manual_values(), (Some(3_000), None));
-        link.take_manual(&mut out);
+        link.take_manual(&mut out, 0);
         assert_eq!(out.len(), 1, "must not spam frames 0..=5004: {out:?}");
         assert_eq!(out[0].frame, 0);
         assert_eq!(out[0].value, ControlValue::Manual(3_000));
@@ -1978,10 +1992,79 @@ mod tests {
         // A subsequent manual set must clear `posted_exposure` so it fires again.
         link.manual(Control::Exposure, ControlValue::Manual(2_500), 12)
             .expect("second manual exposure");
-        link.take_manual(&mut out);
+        link.take_manual(&mut out, 0);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].frame, 12);
         assert_eq!(out[0].value, ControlValue::Manual(2_500));
+    }
+
+    /// The C2 stall on Raze #2: a manual exposure from frame 0 (a set's "from the next frame")
+    /// while the loop's newest request is thousands of frames on. Only frames from the newest read
+    /// go out, at most `MANUAL_AHEAD` of them, the newest kept; and once.
+    #[test]
+    fn a_manual_value_from_frame_0_goes_out_for_the_frames_ahead_not_every_frame_since() {
+        let link = Link::default();
+        link.request([
+            update(Control::Exposure, 5000, 11_829),
+            update(Control::Gain, 1000, 11_829),
+        ]);
+        let _ = link.take_request();
+        link.manual(Control::Exposure, ControlValue::Manual(157_709), 0)
+            .expect("manual exposure");
+        let mut out = Vec::new();
+        link.take_manual(&mut out, 11_826);
+        let frames: Vec<u64> = out.iter().map(|u| u.frame).collect();
+        assert_eq!(frames, (11_826..=11_829).collect::<Vec<_>>(), "{out:?}");
+        link.take_manual(&mut out, 11_827);
+        assert!(out.is_empty(), "posted once: {out:?}");
+        // A loop far ahead of the frames read: the newest MANUAL_AHEAD frames.
+        link.manual(Control::Exposure, ControlValue::Manual(9_000), 0)
+            .expect("manual exposure");
+        link.take_manual(&mut out, 100);
+        assert_eq!(out.len() as u64, MANUAL_AHEAD, "{out:?}");
+        assert_eq!(out.last().map(|u| u.frame), Some(11_829));
+    }
+
+    /// A stream up for days: the loop's newest frame in the tens of millions (a day at 120 fps is
+    /// 10,368,000 frames), a set from frame 0. The work is the same few updates, made at once.
+    #[test]
+    fn a_manual_value_on_a_stream_up_for_days_is_the_same_few_updates() {
+        for newest in [10_368_000u64, 41_472_000, u64::MAX / 2] {
+            let link = Link::default();
+            link.request([
+                update(Control::Exposure, 5000, newest),
+                update(Control::Gain, 1000, newest),
+            ]);
+            let _ = link.take_request();
+            link.manual(Control::Exposure, ControlValue::Manual(157_709), 0)
+                .expect("manual exposure");
+            link.manual(Control::Gain, ControlValue::Manual(8_000), 0)
+                .expect("manual gain");
+            let mut out = Vec::new();
+            let started = std::time::Instant::now();
+            link.take_manual(&mut out, newest - 3);
+            let took = started.elapsed();
+            let frames: Vec<(Control, u64)> = out.iter().map(|u| (u.control, u.frame)).collect();
+            let want: Vec<(Control, u64)> = [Control::Exposure, Control::Gain]
+                .into_iter()
+                .flat_map(|c| (newest - 3..=newest).map(move |f| (c, f)))
+                .collect();
+            assert_eq!(frames, want, "newest {newest}");
+            assert!(
+                out.capacity() < 64,
+                "newest {newest}: {} kept",
+                out.capacity()
+            );
+            assert!(
+                took < std::time::Duration::from_millis(10),
+                "newest {newest}: {took:?}"
+            );
+            // The frames read far behind the loop: still at most MANUAL_AHEAD a control.
+            link.manual(Control::Exposure, ControlValue::Manual(9_000), 0)
+                .expect("manual exposure");
+            link.take_manual(&mut out, 0);
+            assert_eq!(out.len() as u64, MANUAL_AHEAD, "newest {newest}");
+        }
     }
 
     #[test]

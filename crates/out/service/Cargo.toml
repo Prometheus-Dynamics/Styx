@@ -58,6 +58,8 @@ preview = ["dep:styx-preview"]
 lemnos-core = { workspace = true, features = ["std"] }
 lemnos-contract-camera-isp = { workspace = true }
 lemnos-camera-sim = { workspace = true }
+# The proxy that holds the daemon's answers (`manual_hold`): descriptors pass through it.
+lemnos-linux-sys = { workspace = true }
 lemnos-contract-sim-camera = { workspace = true }
 tempfile = { workspace = true }
 # A recording to serve (`replay`): written by the recorder.

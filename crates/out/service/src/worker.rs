@@ -1579,8 +1579,12 @@ fn pump_frames(
                 };
             }
         }
+        // Commands between frames. One that talks to the sensor (a set) ends the turn: the next
+        // waits for the next pass, after the next frame is read. A burst of sets is then spread over
+        // frames, and never stops the frames for the sum of their calls.
         let mut stop = None;
-        loop {
+        let mut sensor_work = false;
+        while !sensor_work {
             match commands.try_recv() {
                 Ok(Command::Stop) => {
                     stop = Some(Ended::Stopped);
@@ -1588,6 +1592,7 @@ fn pump_frames(
                 }
                 Ok(Command::Start) => {}
                 Ok(Command::Set { updates, reply }) => {
+                    sensor_work = true;
                     let result = set(capture, &updates);
                     if result.is_ok() {
                         note_applied_controls(slot, &updates, aaa);
@@ -1596,6 +1601,7 @@ fn pump_frames(
                     let _ = reply.send(result);
                 }
                 Ok(Command::SetDevice { id, value, reply }) => {
+                    sensor_work = true;
                     let result = capture.set_device(id, value).map_err(|e| describe(&e));
                     if result.is_ok() {
                         if is_native
@@ -1609,6 +1615,7 @@ fn pump_frames(
                     let _ = reply.send(result);
                 }
                 Ok(Command::SetDeviceReal { id, value, reply }) => {
+                    sensor_work = true;
                     let result = capture.set_device_real(id, value).map_err(|e| describe(&e));
                     if result.is_ok() {
                         controls_moved(capture, slot, &mut controls_generation);
@@ -1719,9 +1726,9 @@ fn post_aaa(capture: &mut dyn Capture, slot: &Slot, at: Option<u64>, manual: &mu
         slot.aaa_refused(&describe(&e));
     }
     // A manual exposure or gain, posted for its own frame (and those after it the loop already
-    // asked for), one frame at a time: a request takes each control once.
-    if at.is_some() {
-        slot.aaa.take_manual(manual);
+    // asked for, from the newest read on), one frame at a time: a request takes each control once.
+    if let Some(at) = at {
+        slot.aaa.take_manual(manual, at);
         for update in manual.iter() {
             if let Err(e) = capture.set_controls(core::slice::from_ref(update)) {
                 slot.aaa_refused(&describe(&e));
