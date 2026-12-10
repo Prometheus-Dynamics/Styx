@@ -316,6 +316,8 @@ struct Running {
     sensor: Sensor,
     receiver: Receiver,
     frames: Frames,
+    /// The connection to Lemnos this was opened on ([`Client::generation`]).
+    connection: u64,
     mode: u16,
     selection: Selection,
     controls: NativeControls,
@@ -915,7 +917,14 @@ impl<'a, C: Clock> Session<'a, C> {
                 frames.oversize_drops(),
             ));
         }
-        let open = self.client.is_connected();
+        // A connection lost and made again is open too, and the camera's stream went with the first.
+        let open = match (self.client.is_connected(), &self.running) {
+            (false, _) => "closed",
+            (true, Some(running)) if running.connection != self.client.generation() => {
+                "open, made again since the camera was opened"
+            }
+            (true, _) => "open",
+        };
         let asked = std::time::Instant::now();
         let mut answer = |what: &str, answer: Result<String, String>| {
             let ms = asked.elapsed().as_millis();
@@ -924,28 +933,28 @@ impl<'a, C: Clock> Session<'a, C> {
             out.push(format!("daemon {what} (after {ms} ms): {text}"));
             failed
         };
-        if answer(
-            "connection",
-            Ok(if open { "open" } else { "closed" }.to_string()),
-        ) || answer(
-            "health",
-            self.client
-                .health()
-                .map(|h| format!("{h:?}"))
-                .map_err(|e| e.to_string()),
-        ) || answer(
-            "devices",
-            self.client
-                .list()
-                .map(|devices| {
-                    devices
-                        .iter()
-                        .map(|d| format!("{} {:?} {:?}", d.name, d.health, d.reason))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .map_err(|e| e.to_string()),
-        ) {
+        if answer("connection", Ok(open.to_string()))
+            || answer(
+                "health",
+                self.client
+                    .health()
+                    .map(|h| format!("{h:?}"))
+                    .map_err(|e| e.to_string()),
+            )
+            || answer(
+                "devices",
+                self.client
+                    .list()
+                    .map(|devices| {
+                        devices
+                            .iter()
+                            .map(|d| format!("{} {:?} {:?}", d.name, d.health, d.reason))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .map_err(|e| e.to_string()),
+            )
+        {
             return out;
         }
         answer(
@@ -1363,6 +1372,7 @@ impl<'a, C: Clock> Session<'a, C> {
             height: layout.height,
             stride: layout.stride,
         };
+        let connection = self.client.generation();
         let frames = open_frames_at(self.client, self.camera.receiver().index, stream, geometry)
             .map_err(|e| stream_fault(e, &format!("frame stream {stream}")))?;
 
@@ -1370,6 +1380,7 @@ impl<'a, C: Clock> Session<'a, C> {
             sensor,
             receiver,
             frames,
+            connection,
             mode: index,
             selection,
             controls,

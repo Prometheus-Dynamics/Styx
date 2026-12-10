@@ -34,7 +34,8 @@ struct Present {
 pub(crate) struct Native {
     client: Client,
     present: Vec<Present>,
-    connected: bool,
+    /// The connection being listed ([`Client::generation`]), while there is one.
+    connection: Option<u64>,
     dirty: bool,
     backoff: Backoff,
     reason: Option<String>,
@@ -45,7 +46,7 @@ impl Native {
         Self {
             client,
             present: Vec::new(),
-            connected: false,
+            connection: None,
             dirty: true,
             backoff: Backoff::default(),
             reason: None,
@@ -61,14 +62,14 @@ impl Native {
         now: Instant,
     ) {
         let _ = self.client.wait_job_event(slice);
-        let connected = self.client.is_connected();
-        if connected != self.connected {
-            self.connected = connected;
-            if connected {
-                self.dirty = true;
-            } else {
-                self.drop_all(registry, out);
-            }
+        // Which connection, not only whether: one lost and made again since the last look is
+        // connected at both, and what the first one listed went with it.
+        let generation = self.client.generation();
+        let connection = self.client.is_connected().then_some(generation);
+        if connection != self.connection {
+            self.drop_all(registry, out);
+            self.connection = connection;
+            self.dirty = true;
         }
         let mut seen = 0;
         while !out.is_full() {
@@ -85,14 +86,14 @@ impl Native {
         if seen >= RESYNC_AT {
             self.dirty = true;
         }
-        if self.connected && self.dirty && self.backoff.due(now) {
+        if self.connection.is_some() && self.dirty && self.backoff.due(now) {
             self.relist(registry, out, now);
         }
     }
 
     /// Whether the source is listing, waiting for the service, or retrying a failed listing.
     pub(crate) fn status(&self, now: Instant) -> SourceStatus {
-        if !self.connected {
+        if self.connection.is_none() {
             return SourceStatus::Waiting;
         }
         match &self.reason {

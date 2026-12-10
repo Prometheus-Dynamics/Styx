@@ -61,10 +61,15 @@ fn daemon(socket: &Path) -> Daemon {
 /// A watcher on lemnosd at `socket`, with no sysfs nodes and no uevent socket: only native
 /// cameras, so every event is the simulated backend's.
 fn watch_of(socket: &Path, dir: &Path) -> Watch {
+    watch_with(Client::connecting(socket, NAME), dir)
+}
+
+/// [`watch_of`], with a client of the test's.
+fn watch_with(client: Client, dir: &Path) -> Watch {
     let empty = dir.join("no-video");
     fs::create_dir_all(&empty).expect("empty class dir");
     Watch::new(WatchConfig {
-        client: Some(Client::connecting(socket, NAME)),
+        client: Some(client),
         class_dir: empty,
         dev_dir: dir.join("dev"),
         netlink: false,
@@ -168,6 +173,41 @@ fn add_and_remove_give_events_in_order() {
     assert_eq!(watch.lost(), 0);
     drop(lemnos);
     drop(watch);
+}
+
+/// A daemon that is gone and back between two looks: the client is connected at both, and what the
+/// first connection listed went with it.
+#[test]
+fn a_connection_lost_and_made_again_between_two_looks_is_noticed() {
+    let _serial = serial();
+    let dir = test_dir();
+    let socket = dir.path().join("lemnos.sock");
+    let client = Client::connecting(&socket, NAME);
+    let mut watch = watch_with(client.clone(), dir.path());
+    let lemnos = daemon(&socket);
+    let within = Duration::from_secs(20);
+    until(&mut watch, within, "both arrive", |seen| {
+        has(seen, Kind::Arrived, CAM0) && has(seen, Kind::Arrived, CAM1)
+    });
+
+    // The test's copy of the client makes the connection again while the watch is not looking.
+    let generation = client.generation();
+    drop(lemnos);
+    let lemnos = daemon(&socket);
+    let deadline = Instant::now() + within;
+    while client.generation() == generation || !client.is_connected() {
+        assert!(Instant::now() < deadline, "the client connects again");
+        let _ = client.wait_job_event(Duration::from_millis(10));
+    }
+
+    let seen = until(&mut watch, within, "both leave and return", |seen| {
+        [CAM0, CAM1]
+            .iter()
+            .all(|cam| has(seen, Kind::Left, cam) && has(seen, Kind::Arrived, cam))
+    });
+    assert_eq!(seen.len(), 4, "{:?}", labels(&seen));
+    assert_eq!(watch.cameras().len(), 2);
+    drop(lemnos);
 }
 
 #[test]
