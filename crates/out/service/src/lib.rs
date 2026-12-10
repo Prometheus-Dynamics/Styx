@@ -75,6 +75,7 @@ pub mod config;
 pub mod control;
 mod isp;
 pub mod isp_switch;
+pub mod journal;
 pub mod mode;
 pub mod outlet;
 #[cfg(feature = "preview")]

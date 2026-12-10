@@ -104,5 +104,11 @@ name = "v4l2_modes"
 path = "tests/v4l2_modes.rs"
 
 [[test]]
+# Its own process: the journal's record of lines is the process's, and other tests' cameras write
+# to it.
+name = "journal"
+path = "tests/journal.rs"
+
+[[test]]
 name = "all"
 path = "tests/all.rs"

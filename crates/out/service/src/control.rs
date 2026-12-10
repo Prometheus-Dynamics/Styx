@@ -717,8 +717,18 @@ fn ask_worker(
     }
     match rx.recv_timeout(ANSWER) {
         Ok(Ok(())) => vec!["ok".to_string()],
-        Ok(Err(e)) => vec![format!("err {}", one_line(&e))],
-        Err(_) => vec!["err the camera did not answer".to_string()],
+        Ok(Err(e)) => {
+            crate::journal::note(&slot.id, "control write refused", &one_line(&e));
+            vec![format!("err {}", one_line(&e))]
+        }
+        Err(_) => {
+            crate::journal::note(
+                &slot.id,
+                "control write",
+                &format!("the camera did not answer within {} ms", ANSWER.as_millis()),
+            );
+            vec!["err the camera did not answer".to_string()]
+        }
     }
 }
 
@@ -892,8 +902,21 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
     // until then, so no second switch starts under the first.
     match rx.recv_timeout(SWITCH_ANSWER) {
         Ok(Ok(text)) => vec![text, "ok".to_string()],
-        Ok(Err(why)) => vec![format!("err {}", one_line(&why))],
-        Err(_) => vec!["err the camera did not answer".to_string()],
+        Ok(Err(why)) => {
+            crate::journal::note(&slot.id, "mode switch refused", &one_line(&why));
+            vec![format!("err {}", one_line(&why))]
+        }
+        Err(_) => {
+            crate::journal::note(
+                &slot.id,
+                "mode switch",
+                &format!(
+                    "the camera did not answer within {} ms",
+                    SWITCH_ANSWER.as_millis()
+                ),
+            );
+            vec!["err the camera did not answer".to_string()]
+        }
     }
 }
 
@@ -993,7 +1016,17 @@ fn change_isp(slot: &Slot, keys: &[&str]) -> Vec<String> {
             vec!["err the processed stream ended before the change; nothing changed".to_string()]
         }
         // The ISP thread clears the flag when it answers.
-        Err(mpsc::RecvTimeoutError::Timeout) => vec!["err the camera did not answer".to_string()],
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            crate::journal::note(
+                &slot.id,
+                "isp change",
+                &format!(
+                    "the camera did not answer within {} ms",
+                    SWITCH_ANSWER.as_millis()
+                ),
+            );
+            vec!["err the camera did not answer".to_string()]
+        }
     }
 }
 

@@ -108,6 +108,7 @@ pub struct Service {
     socket: PathBuf,
     supervisor: Option<JoinHandle<()>>,
     server: Option<JoinHandle<()>>,
+    journal: Option<JoinHandle<()>>,
 }
 
 impl fmt::Debug for Service {
@@ -176,6 +177,13 @@ impl Service {
             .name("styx-scan".to_string())
             .spawn(move || supervise(&scan_shared, &listers))
             .map_err(Error::Io)?;
+        // The journal: every camera's state, health and faults as lines on stderr, read from
+        // their status on a thread of its own (no frame path, no scan, no control client).
+        let journal_shared = Arc::clone(&shared);
+        let journal = std::thread::Builder::new()
+            .name("styx-journal".to_string())
+            .spawn(move || crate::journal::watch(&journal_shared))
+            .map_err(Error::Io)?;
         let server_shared = Arc::clone(&shared);
         let server = std::thread::Builder::new()
             .name("styx-control".to_string())
@@ -186,6 +194,7 @@ impl Service {
             socket,
             supervisor: Some(supervisor),
             server: Some(server),
+            journal: Some(journal),
         })
     }
 
@@ -232,6 +241,9 @@ impl Service {
             let _ = handle.join();
         }
         if let Some(handle) = self.server.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.journal.take() {
             let _ = handle.join();
         }
         let workers: Vec<_> = lock(&self.shared.workers).drain(..).collect();
