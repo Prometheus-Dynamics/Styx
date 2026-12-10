@@ -34,11 +34,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 mod font8x8;
 pub mod h264;
 pub mod isp;
+pub mod jfif;
 pub mod jpeg;
 mod jpeg_enc;
 pub mod mcu;
 pub mod scalar;
 
+pub use jfif::JfifMatrix;
 pub use scalar::{ColorLayout, YuvMatrix};
 
 #[cfg(all(feature = "neon", target_arch = "aarch64"))]
@@ -377,31 +379,6 @@ pub fn yuyv_chroma_row(a: &[u8], b: &[u8], dst: &mut [u8], width: usize) -> Simd
     })
 }
 
-/// The 32-bit Arm and RISC-V vector leaf's result for the YUV → RGB rows (pixel pairs done).
-/// These cover the targets the x86 and AArch64 leaves do not: 32-bit Arm and RISC-V vectors.
-macro_rules! yuv_leaf {
-    ($name:ident($($arg:expr),* $(,)?)) => {{
-        #[allow(unused_mut, unused_assignments)]
-        let mut outcome: Option<(SimdBackend, usize)> = None;
-        if vector_enabled() {
-        #[cfg(all(
-            feature = "neon",
-            feature = "std",
-            target_arch = "arm",
-            target_os = "linux"
-        ))]
-        {
-            outcome = neon32::$name($($arg),*);
-        }
-        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
-        {
-            outcome = rvv::$name($($arg),*);
-        }
-        }
-        outcome
-    }};
-}
-
 /// NV12 → RGB24 ([`YuvMatrix`]): `width` luma bytes and `width.div_ceil(2)` UV pairs.
 pub fn nv12_rgb_row(
     y: &[u8],
@@ -415,7 +392,7 @@ pub fn nv12_rgb_row(
         &uv[..width.div_ceil(2) * 2],
         &mut dst[..width * 3],
     );
-    let outcome = yuv_leaf!(nv12_rgb_row(y, uv, dst, width, m));
+    let outcome = leaf!(nv12_rgb_row(y, uv, dst, width, m));
     finish(outcome, width, |d, n| {
         scalar::nv12_rgb_row(&y[d..], &uv[d..], &mut dst[d * 3..], n, m)
     })
@@ -433,7 +410,7 @@ pub fn i420_rgb_row(
 ) -> SimdBackend {
     let half = width.div_ceil(2);
     let (y, u, v, dst) = (&y[..width], &u[..half], &v[..half], &mut dst[..width * 3]);
-    let outcome = yuv_leaf!(i420_rgb_row(y, u, v, dst, width, m));
+    let outcome = leaf!(i420_rgb_row(y, u, v, dst, width, m));
     finish(outcome, width, |d, n| {
         scalar::i420_rgb_row(&y[d..], &u[d / 2..], &v[d / 2..], &mut dst[d * 3..], n, m)
     })
@@ -442,7 +419,7 @@ pub fn i420_rgb_row(
 /// YUYV → RGB24 ([`YuvMatrix`]): `width.div_ceil(2)` 4-byte groups.
 pub fn yuyv_rgb_row(src: &[u8], dst: &mut [u8], width: usize, m: &YuvMatrix) -> SimdBackend {
     let (src, dst) = (&src[..width.div_ceil(2) * 4], &mut dst[..width * 3]);
-    let outcome = yuv_leaf!(yuyv_rgb_row(src, dst, width, m));
+    let outcome = leaf!(yuyv_rgb_row(src, dst, width, m));
     finish(outcome, width, |d, n| {
         scalar::yuyv_rgb_row(&src[d * 2..], &mut dst[d * 3..], n, m)
     })

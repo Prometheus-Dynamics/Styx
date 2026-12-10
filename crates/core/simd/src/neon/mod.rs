@@ -1,8 +1,10 @@
 //! AArch64 NEON leaves (NEON is part of the AArch64 baseline). Each returns the pixels it
 //! handled; the dispatcher finishes the row with the scalar kernel.
 
+pub(super) mod jfif;
 pub(super) mod jpeg;
 pub(super) mod rows;
+pub(super) mod yuv;
 
 use super::SimdBackend;
 
@@ -156,4 +158,56 @@ pub(super) fn fdct_quant_band(
     // SAFETY: NEON is always available on AArch64; caller asserted band/out sizes and non-zero quant.
     unsafe { jpeg::fdct_quant_neon(band, stride, blocks, quant, out) };
     Some(SimdBackend::Neon)
+}
+
+pub(super) fn jfif_luma_row(
+    y: &mut [u8],
+    cb: &[u8],
+    cr: &[u8],
+    m: &super::JfifMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; the dispatcher sized the chroma for the luma.
+    done(unsafe { jfif::luma(y, cb, cr, m) })
+}
+
+pub(super) fn jfif_chroma_row(
+    cb: &mut [u8],
+    cr: &mut [u8],
+    m: &super::JfifMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; the dispatcher sized both rows alike.
+    done(unsafe { jfif::chroma(cb, cr, m) })
+}
+
+pub(super) fn nv12_rgb_row(
+    y: &[u8],
+    uv: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; the dispatcher sized the rows for `width`.
+    done(unsafe { yuv::nv12_rgb(y, uv, dst, width, m) })
+}
+
+pub(super) fn i420_rgb_row(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; the dispatcher sized the rows for `width`.
+    done(unsafe { yuv::i420_rgb(y, u, v, dst, width, m) })
+}
+
+pub(super) fn yuyv_rgb_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; the dispatcher sized the rows for `width`.
+    done(unsafe { yuv::yuyv_rgb(src, dst, width, m) })
 }

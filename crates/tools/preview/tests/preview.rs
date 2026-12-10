@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use styx_preview::{Offer, Preview, PreviewConfig};
 use styx_socket::{Frame, Reader};
 
-use common::{connect, is_jpeg, next_frame, now_ns, publish, size, source};
+use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
+use styx_frame::{FrameEntry, packed_layouts};
+
+use common::{assert_black_and_white, connect, is_jpeg, next_frame, now_ns, publish, size, source};
 
 const WIDTH: u32 = 128;
 const HEIGHT: u32 = 96;
@@ -111,6 +114,55 @@ fn sixty_fps_source_previews_at_fifteen_as_jpeg_frames() {
     assert_eq!(stats.replaced, 0, "{stats:?}");
     assert_eq!(stats.readers, 1, "{stats:?}");
     assert!(stats.jpeg_bytes > 0, "{stats:?}");
+}
+
+/// An ISP's limited-range black and white reach the viewer as black and white, on a JPEG labelled
+/// as one is, at the frame's own size and scaled down.
+#[test]
+fn black_and_white_reach_the_viewer_as_black_and_white() {
+    for scale in [0, WIDTH / 2] {
+        let mut ring = source(WIDTH, HEIGHT, 4);
+        let mut input = connect(&mut ring);
+        let config = PreviewConfig::new(WIDTH, HEIGHT).scale_width(scale);
+        let preview = Preview::<(), Frame>::new(config).expect("preview");
+        let (ours, theirs) = UnixStream::pair().expect("pair");
+        preview.attach(ours);
+        let mut output = Reader::connect(theirs).expect("output reader");
+        wait_until("the viewer attached", || preview.stats().readers == 1);
+
+        let size = Resolution::new(WIDTH, HEIGHT).expect("size");
+        let format = MediaFormat::with_defaults(FourCc::NV12, size);
+        assert_eq!(
+            (format.color, format.range),
+            (ColorSpace::Bt709, ColorRange::Limited),
+            "what an ISP makes"
+        );
+        let layouts = packed_layouts(FourCc::NV12, WIDTH, HEIGHT, None, None).expect("layouts");
+        let mut lease = ring
+            .begin(FrameEntry::new(1, now_ns(), format, layouts))
+            .expect("a buffer");
+        {
+            let mut planes = lease.write().expect("sole owner");
+            planes.plane(1).expect("chroma").data.fill(128);
+            let luma = planes.plane(0).expect("luma");
+            for (i, y) in luma.data.iter_mut().enumerate() {
+                let right = i % luma.stride >= WIDTH as usize / 2;
+                *y = if right { 235 } else { 16 };
+            }
+        }
+        ring.publish(lease).expect("publish");
+        assert_eq!(offer(&preview, next_frame(&mut input)), Offer::Queued);
+
+        let jpeg = next_frame(&mut output);
+        let label = jpeg.lease().format();
+        assert_eq!(
+            (label.color, label.range),
+            (ColorSpace::Srgb, ColorRange::Full)
+        );
+        let read = jpeg.lease().read().expect("readable");
+        let data = read.plane(0).expect("one plane").data;
+        assert_black_and_white(data);
+    }
 }
 
 #[test]

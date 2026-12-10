@@ -73,6 +73,17 @@ impl HuffCodes {
     }
 }
 
+/// The place in the zigzag scan of each coefficient in natural order: [`ZIGZAG`] the other way.
+const PLACES: [u8; 64] = {
+    let mut places = [0; 64];
+    let mut place = 0;
+    while place < 64 {
+        places[ZIGZAG[place] as usize] = place as u8;
+        place += 1;
+    }
+    places
+};
+
 /// Scratch buffer capacity in [`BitWriter`]; flushed before writing past `SCRATCH_FLUSH`.
 const SCRATCH_CAP: usize = 512;
 const SCRATCH_FLUSH: usize = SCRATCH_CAP - 16;
@@ -209,23 +220,39 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
         let (size, extra) = magnitude(diff);
         emit_sym!(dc, size as u8, extra, size);
 
-        let mut run = 0u32;
-        for &k in &ZIGZAG[1..] {
-            let raw = coefs[usize::from(k)];
-            if raw == 0 {
-                run += 1;
-                continue;
+        // The AC coefficients that are not zero, a bit at each one's place in the scan. Most are
+        // zero, so the block is looked over four at a time, and only these are visited.
+        let mut scan = 0u64;
+        for (four, places) in coefs
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(PLACES.as_chunks::<4>().0)
+        {
+            if *four != [0; 4] {
+                for (&c, &place) in four.iter().zip(places) {
+                    scan |= u64::from(c != 0) << place;
+                }
             }
-            let v = i32::from(raw).clamp(-1023, 1023);
+        }
+        scan &= !1;
+
+        let mut last = 0;
+        while scan != 0 {
+            let place = scan.trailing_zeros();
+            scan &= scan - 1;
+            let mut run = place - last - 1;
+            last = place;
+            let v = i32::from(coefs[usize::from(ZIGZAG[(place & 63) as usize])]);
+            let v = v.clamp(-1023, 1023);
             while run >= 16 {
                 emit_sym!(ac, 0xF0u8, 0u32, 0u32);
                 run -= 16;
             }
             let (size, extra) = magnitude(v);
             emit_sym!(ac, ((run << 4) | size) as u8, extra, size);
-            run = 0;
         }
-        if run > 0 {
+        if last < 63 {
             emit_sym!(ac, 0x00u8, 0u32, 0u32);
         }
 

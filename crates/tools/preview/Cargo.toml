@@ -26,6 +26,7 @@ styx-socket = { path = "../../out/socket" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 shm-ring = { workspace = true }
+zune-jpeg = "0.5.15"
 # The in-process comm core the Orion test starts, as styx-orion's tests do.
 orion-broker = { workspace = true }
 orion-server = { workspace = true }

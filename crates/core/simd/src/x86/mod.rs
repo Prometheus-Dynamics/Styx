@@ -1,8 +1,10 @@
 //! x86 leaves, chosen per call from the CPU's features (AVX2, then SSSE3, then SSE2). Each
 //! returns the pixels it handled; the dispatcher finishes the row with the scalar kernel.
 
+pub(super) mod jfif;
 pub(super) mod jpeg;
 pub(super) mod rows;
+pub(super) mod yuv;
 
 use super::{SimdBackend, X86FeatureSet};
 
@@ -321,6 +323,83 @@ pub(super) fn fdct_quant_band(
         // SAFETY: AVX2 was detected above; caller asserted band/out sizes and non-zero quant.
         unsafe { jpeg::fdct_quant_avx2(band, stride, blocks, quant, out) };
         return Some(SimdBackend::X86Avx2);
+    }
+    None
+}
+
+pub(super) fn jfif_luma_row(
+    y: &mut [u8],
+    cb: &[u8],
+    cr: &[u8],
+    m: &super::JfifMatrix,
+) -> Option<(SimdBackend, usize)> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above; the dispatcher sized the chroma for the luma.
+        return done(SimdBackend::X86Avx2, unsafe {
+            jfif::luma_avx2(y, cb, cr, m)
+        });
+    }
+    None
+}
+
+pub(super) fn jfif_chroma_row(
+    cb: &mut [u8],
+    cr: &mut [u8],
+    m: &super::JfifMatrix,
+) -> Option<(SimdBackend, usize)> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above; the dispatcher sized both rows alike.
+        return done(SimdBackend::X86Avx2, unsafe {
+            jfif::chroma_avx2(cb, cr, m)
+        });
+    }
+    None
+}
+
+pub(super) fn nv12_rgb_row(
+    y: &[u8],
+    uv: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above, and the dispatcher sized the rows for `width` pixels.
+        return done(SimdBackend::X86Avx2, unsafe {
+            yuv::nv12_rgb_avx2(y, uv, dst, width, m)
+        });
+    }
+    None
+}
+
+pub(super) fn i420_rgb_row(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above, and the dispatcher sized the rows for `width` pixels.
+        return done(SimdBackend::X86Avx2, unsafe {
+            yuv::i420_rgb_avx2(y, u, v, dst, width, m)
+        });
+    }
+    None
+}
+
+pub(super) fn yuyv_rgb_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above, and the dispatcher sized the rows for `width` pixels.
+        return done(SimdBackend::X86Avx2, unsafe {
+            yuv::yuyv_rgb_avx2(src, dst, width, m)
+        });
     }
     None
 }

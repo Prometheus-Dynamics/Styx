@@ -25,7 +25,9 @@ carries the same decisions. The registry logs nothing; the caller logs what it w
 
 ## Styx's own encoders
 
-- **`styx-jpeg`:** baseline JFIF with the Annex K tables. Restart markers after every MCU row
+- **`styx-jpeg`:** baseline JFIF with the Annex K tables. A JPEG's colour is always full-range
+  BT.601, so `StyxJpegEncoder` converts a frame with any other label to that; a user of the bare
+  `JpegEncoder` says what its planes are with `set_source`. Restart markers after every MCU row
   (`with_restart_rows`) make each row a slice that decodes on its own. `encode_blocks` codes DCT
   blocks computed elsewhere to the same bytes.
 - **`styx-h264`:** Constrained Baseline with CAVLC, one slice and one reference frame. The motion

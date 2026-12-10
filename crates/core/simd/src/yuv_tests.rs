@@ -29,7 +29,10 @@ fn bytes(len: usize, seed: u64) -> Vec<u8> {
 
 /// Whether this target has a YUV → RGB leaf that runs here.
 fn has_leaf() -> bool {
-    (cfg!(target_arch = "arm") && strongest_backend() == SimdBackend::Neon) || has_rvv()
+    cfg!(target_arch = "aarch64")
+        || strongest_backend() == SimdBackend::Neon
+        || X86FeatureSet::detect().avx2
+        || has_rvv()
 }
 
 /// The three rows over `y`, `u`, `v` (one chroma per pixel pair) against the oracle.
@@ -170,5 +173,49 @@ fn a_labels_matrix_is_its_standards() {
                 want * 256.0
             );
         }
+    }
+}
+
+/// Every colour a display can show comes out within 1 of the published equations, in floating
+/// point: `R = Y + 2(1 - Kr) Cr`, `B = Y + 2(1 - Kb) Cb`, and `G` from what is left of `Y`.
+/// (ffmpeg's swscale is within 1 of the rows too.)
+#[test]
+fn a_pixel_is_within_one_of_the_published_equations() {
+    for (m, (kr, kb), full) in [
+        (YuvMatrix::BT601_LIMITED, (0.299, 0.114), false),
+        (YuvMatrix::BT601_FULL, (0.299, 0.114), true),
+        (YuvMatrix::BT709, (0.2126, 0.0722), false),
+        (YuvMatrix::BT709_FULL, (0.2126, 0.0722), true),
+        (YuvMatrix::BT2020, (0.2627, 0.0593), false),
+        (YuvMatrix::BT2020_FULL, (0.2627, 0.0593), true),
+    ] {
+        let mut colours = 0;
+        for y in (0..=255u8).step_by(3) {
+            for u in (0..=255u8).step_by(3) {
+                for v in (0..=255u8).step_by(3) {
+                    let (l, c) = if full {
+                        (f64::from(y) / 255.0, 255.0)
+                    } else {
+                        ((f64::from(y) - 16.0) / 219.0, 224.0)
+                    };
+                    let (cb, cr) = ((f64::from(u) - 128.0) / c, (f64::from(v) - 128.0) / c);
+                    let (r, b) = (l + 2.0 * (1.0 - kr) * cr, l + 2.0 * (1.0 - kb) * cb);
+                    let g = (l - kr * r - kb * b) / (1.0 - kr - kb);
+                    let want = [r, g, b];
+                    if want.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                        continue;
+                    }
+                    colours += 1;
+                    for (got, want) in m.rgb(y, u, v).iter().zip(want) {
+                        assert!(
+                            (f64::from(*got) - want * 255.0).abs() <= 1.0,
+                            "{m:?} {y} {u} {v}: {got} for {}",
+                            want * 255.0
+                        );
+                    }
+                }
+            }
+        }
+        assert!(colours > 50_000, "{colours} colours");
     }
 }

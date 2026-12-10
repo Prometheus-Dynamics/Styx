@@ -6,19 +6,25 @@
 //! padding, or NV12's interleaved chroma, is copied into a strip kept between images. A steady
 //! stream of one size therefore allocates nothing and copies only what the format forces.
 //!
+//! A JPEG's colour is full-range BT.601. Planes of another matrix or range
+//! ([`JpegEncoder::set_source`]) have each row copied into the strip and converted there.
+//!
 //! The two stages are separate so that a GPU can supply the middle one: [`JpegEncoder::quant`]
 //! gives the quantisers, [`JpegEncoder::encode_blocks`] codes blocks computed elsewhere in the
 //! [`CoefficientGrid`] layout. The GPU kernels that match these bytes are a later change.
 
 use styx_codec_api::CodecError;
+use styx_format::{ColorRange, ColorSpace};
 use styx_simd::SimdBackend;
+use styx_simd::jfif::{JfifMatrix, jfif_chroma_row, jfif_luma_row};
 use styx_simd::jpeg::fdct_quant_band;
 
 use crate::entropy::{BitWriter, ByteSink, Fixed, HuffCodes};
 use crate::tables::{HUFF, ZIGZAG, quant_tables};
 
 /// Planar pixels to encode. Each plane holds its rows `stride` bytes apart; chroma of 4:2:0 is
-/// `width.div_ceil(2)` by `height.div_ceil(2)`. Colour is JFIF (full-range BT.601) YCbCr.
+/// `width.div_ceil(2)` by `height.div_ceil(2)`. Colour is JFIF (full-range BT.601) YCbCr, unless
+/// [`JpegEncoder::set_source`] says what it is.
 #[derive(Clone, Copy, Debug)]
 pub enum PlanarInput<'a> {
     /// Three planes: Y, then Cb and Cr.
@@ -140,6 +146,8 @@ pub struct JpegEncoder {
     quant: [[u16; 64]; 2],
     huff: [HuffCodes; 4],
     restart_rows: bool,
+    /// What the planes' colour is.
+    source: (ColorSpace, ColorRange),
     /// One MCU row of Y, Cb and Cr samples, padded to whole MCUs, where padding is needed.
     strips: [Vec<u8>; 3],
     /// Their quantised coefficients, 64 a block, natural order.
@@ -179,6 +187,7 @@ impl JpegEncoder {
             quant: quant_tables(quality),
             huff: HUFF.each_ref().map(HuffCodes::new),
             restart_rows: false,
+            source: (ColorSpace::Bt601, ColorRange::Full),
             strips: Default::default(),
             coefs: Default::default(),
             backend: SimdBackend::Scalar,
@@ -190,6 +199,13 @@ impl JpegEncoder {
     pub fn with_restart_rows(mut self, on: bool) -> Self {
         self.restart_rows = on;
         self
+    }
+
+    /// What colour the planes given from now on are: the frame's label. They are full-range BT.601
+    /// until this says otherwise, as a JPEG's are, and anything else is converted to that. Grey is
+    /// converted only when it is labelled limited-range.
+    pub fn set_source(&mut self, color: ColorSpace, range: ColorRange) {
+        self.source = (color, range);
     }
 
     pub fn quality(&self) -> u8 {
@@ -295,11 +311,19 @@ impl JpegEncoder {
                 self.coefs[c].resize(cw * 8, 0);
             }
         }
+        let convert = if gray {
+            JfifMatrix::for_grey(self.source.1)
+        } else {
+            JfifMatrix::for_color(self.source.0, self.source.1)
+        };
         let mut preds = [0i16; 3];
         let mut bits = BitWriter::new(&mut *sink);
         for row in 0..rows {
-            stage_row(input, row, pw, &mut self.strips);
-            let samples = row_samples(input, row, pw, &self.strips);
+            stage_row(input, row, pw, convert.is_some(), &mut self.strips);
+            if let Some(matrix) = &convert {
+                convert_row(gray, pw, matrix, &mut self.strips);
+            }
+            let samples = row_samples(input, row, pw, convert.is_some(), &self.strips);
             let [yq, cq] = &self.quant;
             let luma = samples.luma;
             let mut backend = SimdBackend::Scalar;
@@ -426,8 +450,9 @@ fn chroma_direct(input: &PlanarInput<'_>, row: usize, pw: usize) -> bool {
 }
 
 /// Copies into the strips what the row needs copied: padded luma (or grey), padded I420 chroma,
-/// and NV12's chroma split into Cb and Cr. Whole rows are left where they are.
-fn stage_row(input: &PlanarInput<'_>, row: usize, pw: usize, strips: &mut [Vec<u8>; 3]) {
+/// and NV12's chroma split into Cb and Cr. Whole rows are left where they are, unless `all` of
+/// them are to be copied.
+fn stage_row(input: &PlanarInput<'_>, row: usize, pw: usize, all: bool, strips: &mut [Vec<u8>; 3]) {
     let (w, h) = input.size();
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let mcu = if input.is_gray() { 8 } else { 16 };
@@ -435,7 +460,7 @@ fn stage_row(input: &PlanarInput<'_>, row: usize, pw: usize, strips: &mut [Vec<u
     let [ys, cbs, crs] = strips;
     match *input {
         PlanarInput::Gray { y, stride, .. } => {
-            if !luma_direct(input, row, pw) {
+            if all || !luma_direct(input, row, pw) {
                 copy_rows(y, stride, (w, h), mcu * row, mcu, ys, pw);
             }
         }
@@ -447,10 +472,10 @@ fn stage_row(input: &PlanarInput<'_>, row: usize, pw: usize, strips: &mut [Vec<u
             c_stride,
             ..
         } => {
-            if !luma_direct(input, row, pw) {
+            if all || !luma_direct(input, row, pw) {
                 copy_rows(y, y_stride, (w, h), mcu * row, mcu, ys, pw);
             }
-            if !chroma_direct(input, row, pw) {
+            if all || !chroma_direct(input, row, pw) {
                 copy_rows(u, c_stride, (cw, ch), 8 * row, 8, cbs, pcw);
                 copy_rows(v, c_stride, (cw, ch), 8 * row, 8, crs, pcw);
             }
@@ -462,7 +487,7 @@ fn stage_row(input: &PlanarInput<'_>, row: usize, pw: usize, strips: &mut [Vec<u
             uv_stride,
             ..
         } => {
-            if !luma_direct(input, row, pw) {
+            if all || !luma_direct(input, row, pw) {
                 copy_rows(y, y_stride, (w, h), mcu * row, mcu, ys, pw);
             }
             for r in 0..8 {
@@ -476,17 +501,37 @@ fn stage_row(input: &PlanarInput<'_>, row: usize, pw: usize, strips: &mut [Vec<u
     }
 }
 
-/// The samples of MCU row `row`: the input's own rows where they are whole, else the strips.
+/// The MCU row in the strips from the source's colour to a JPEG's.
+fn convert_row(gray: bool, pw: usize, matrix: &JfifMatrix, strips: &mut [Vec<u8>; 3]) {
+    let [ys, cbs, crs] = strips;
+    let cw = pw / 2;
+    for (r, y) in ys.chunks_exact_mut(pw).enumerate() {
+        // Both luma rows of a chroma row read it before it is converted below.
+        let (cb, cr) = if gray {
+            (&[][..], &[][..])
+        } else {
+            (&cbs[r / 2 * cw..][..cw], &crs[r / 2 * cw..][..cw])
+        };
+        jfif_luma_row(y, cb, cr, matrix);
+    }
+    if !gray {
+        jfif_chroma_row(cbs, crs, matrix);
+    }
+}
+
+/// The samples of MCU row `row`: the input's own rows where they are whole, else the strips, as
+/// they are when `all` rows were copied there.
 fn row_samples<'a>(
     input: &PlanarInput<'a>,
     row: usize,
     pw: usize,
+    all: bool,
     strips: &'a [Vec<u8>; 3],
 ) -> RowSamples<'a> {
     let mcu = if input.is_gray() { 8 } else { 16 };
     let pcw = pw / 2;
     let luma_from = |src: &'a [u8], stride: usize| {
-        if luma_direct(input, row, pw) {
+        if !all && luma_direct(input, row, pw) {
             Samples {
                 data: &src[mcu * row * stride..],
                 stride,
@@ -512,7 +557,7 @@ fn row_samples<'a>(
             ..
         } => {
             let chroma = |src: &'a [u8], strip: &'a [u8]| {
-                if chroma_direct(input, row, pw) {
+                if !all && chroma_direct(input, row, pw) {
                     Samples {
                         data: &src[8 * row * c_stride..],
                         stride: c_stride,

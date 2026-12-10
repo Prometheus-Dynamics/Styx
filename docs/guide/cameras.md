@@ -113,7 +113,7 @@ place to look: a reader turns YUV into RGB with the matrix the label names
 | The same, declaring nothing (or sRGB, as most webcams do) | BT.601, limited | UVC's default, V4L2's, and what OpenCV and cscore assume |
 | Native USB (Lemnos) YUV | BT.601, limited | its contract declares no colour |
 | libcamera YUV | the colour space libcamera settled on; BT.601, limited, if it has none | |
-| MJPEG, from anywhere | sRGB, full | JFIF: full-range BT.601, whatever the node declares |
+| MJPEG, from anywhere, and Styx's own JPEGs (the preview) | sRGB, full | JFIF: full-range BT.601, whatever the node declares |
 | RGB | sRGB, full (limited if the driver says so) | no matrix |
 | Grey | unknown, full (limited if the driver says so) | no colour; the range is the luma's |
 | Raw (Bayer) | unknown, full | colour comes from the ISP |

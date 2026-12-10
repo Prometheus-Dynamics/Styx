@@ -210,6 +210,7 @@ impl Output for OrionOut {
             passthrough_mjpeg(frame, body)?
         } else {
             let encoder = &mut self.encoder;
+            encoder.set_source(frame.format().color, frame.format().range);
             // The only failure left is a JPEG that does not fit the limit: the input was checked.
             let encoded = with_input(frame, &mut self.scale, |input| {
                 let len = encoder

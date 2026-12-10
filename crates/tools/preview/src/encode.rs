@@ -150,6 +150,7 @@ pub(crate) fn encode_publish<M>(
         producer.publish(out).map_err(|_| Failure::Publish)?;
         return Ok(len);
     }
+    encoder.set_source(format.color, format.range);
     with_input(frame, scale, |input| {
         let (w, h) = dims(input);
         let resolution = Resolution::new(w as u32, h as u32).ok_or(Failure::Refused)?;
@@ -158,7 +159,7 @@ pub(crate) fn encode_publish<M>(
             Ok(FrameEntry::new(
                 frame.id(),
                 frame.timestamp_ns(),
-                MediaFormat::new(FourCc::MJPG, resolution, format.color, format.range),
+                MediaFormat::with_defaults(FourCc::MJPG, resolution),
                 layouts,
             ))
         };

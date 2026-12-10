@@ -2,14 +2,13 @@
 //!
 //! Each converter reads its input planes with their strides (a packed plane whose length is
 //! exactly its rows is read tightly; a longer one by its stride), writes the output rows of a
-//! packed output lease, and allocates nothing. Scalar rows: see [`crate::yuv`].
+//! packed output lease, and allocates nothing. The rows are
+//! `styx-simd`'s, with the matrix the frame's colour label picks ([`YuvMatrix::for_color`]).
 
 use styx_codec_api::{Backend, Codec, CodecDescriptor, CodecError, CodecKind, Converter};
 use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
 use styx_frame::{CpuRead, FrameEntry, FrameLease, Plane, packed_layouts};
-use styx_simd::YuvMatrix;
-
-use crate::yuv::{i420_rgb_row, nv12_rgb_row, yuyv_rgb_row};
+use styx_simd::{YuvMatrix, i420_rgb_row, nv12_rgb_row, yuyv_rgb_row};
 
 /// Which source format a converter reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

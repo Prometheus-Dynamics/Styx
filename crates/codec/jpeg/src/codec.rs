@@ -166,6 +166,7 @@ impl<M> Encoder<M> for StyxJpegEncoder {
             .plane(0)
             .ok_or_else(|| CodecError::Rejected("output frame has no plane".into()))?;
         let mut sink = Fixed::new(dst.data);
+        self.jpeg.set_source(format.color, format.range);
         self.jpeg.run(&pixels, &mut sink)?;
         let len = sink
             .written()
@@ -175,7 +176,7 @@ impl<M> Encoder<M> for StyxJpegEncoder {
         let entry = FrameEntry::new(
             input.id(),
             input.timestamp_ns(),
-            MediaFormat::new(FourCc::MJPG, format.resolution, format.color, format.range),
+            MediaFormat::with_defaults(FourCc::MJPG, format.resolution),
             layouts,
         );
         output

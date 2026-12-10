@@ -10,8 +10,8 @@ use orion::topics::FieldId;
 use orion::{Address, Orion};
 use styx_preview::PreviewHeader;
 
-use common::is_jpeg;
 use common::orion::{META, comm_core, feed, setup, wait_until};
+use common::{assert_black_and_white, is_jpeg};
 
 #[test]
 fn nothing_is_encoded_until_a_viewer_subscribes_then_each_sample_is_a_header_and_a_jpeg() {
@@ -135,7 +135,11 @@ fn yuyv_and_mjpg_frames_publish_spv1_samples_with_zero_mjpg_reencode() {
         let entry = FrameEntry::new(id, id * 20_000_000, format_yuyv, layouts);
         if let Ok(mut lease) = pool_yuyv.acquire(entry) {
             if let Some(mut wr) = lease.write() {
-                wr.bytes().fill(0x80);
+                // Limited-range black on the left, white on the right.
+                for (i, px) in wr.bytes().as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let right = i % w as usize >= w as usize / 2;
+                    *px = [if right { 235 } else { 16 }, 128];
+                }
             }
             preview_yuyv.offer_meta(&lease, META);
         }
@@ -147,6 +151,7 @@ fn yuyv_and_mjpg_frames_publish_spv1_samples_with_zero_mjpg_reencode() {
     assert_eq!((hdr.width, hdr.height), (640, 240));
     assert_eq!(hdr.meta, META);
     assert!(is_jpeg(jpeg), "valid JPEG from YUYV");
+    assert_black_and_white(jpeg);
     let captured_jpeg = jpeg.to_vec();
 
     // 2. MJPG passthrough: wrap the exact JPEG bytes straight into SPV1 with zero re-encode.

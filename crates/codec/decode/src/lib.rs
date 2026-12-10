@@ -15,7 +15,6 @@
 mod mjpeg;
 mod raw;
 mod turbo;
-mod yuv;
 
 pub use mjpeg::MjpegDecoder;
 pub use raw::{RawConverter, Source, Target};

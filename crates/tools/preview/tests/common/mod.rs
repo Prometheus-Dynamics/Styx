@@ -75,6 +75,28 @@ pub fn is_jpeg(bytes: &[u8]) -> bool {
     bytes.len() > 4 && bytes[..2] == [0xFF, 0xD8] && bytes[bytes.len() - 2..] == [0xFF, 0xD9]
 }
 
+/// The pixels of a JPEG at the middle of its left and of its right half, by a stock decoder.
+fn left_and_right(jpeg: &[u8]) -> [[u8; 3]; 2] {
+    let mut decoder = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg));
+    let pixels = decoder.decode().expect("a JPEG");
+    let info = decoder.info().expect("decoded");
+    let (w, h) = (usize::from(info.width), usize::from(info.height));
+    [w / 4, w * 3 / 4].map(|x| {
+        let at = (h / 2 * w + x) * 3;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    })
+}
+
+/// Asserts that a JPEG is black on its left and white on its right, to the 2 levels its
+/// quantisation may take.
+pub fn assert_black_and_white(jpeg: &[u8]) {
+    let [left, right] = left_and_right(jpeg);
+    assert!(
+        left.iter().all(|&v| v <= 2) && right.iter().all(|&v| v >= 253),
+        "black is {left:?} and white {right:?}"
+    );
+}
+
 /// A lease's width and height, as its format says.
 pub fn size(lease: &FrameLease<()>) -> (u32, u32) {
     let format = lease.format();

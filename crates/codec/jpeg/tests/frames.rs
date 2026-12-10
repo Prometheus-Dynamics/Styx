@@ -80,7 +80,9 @@ fn direct(frame: &FrameLease, code: FourCc) -> Vec<u8> {
         },
     };
     let mut out = Vec::new();
-    JpegEncoder::new(80).encode(&pixels, &mut out).unwrap();
+    let mut encoder = JpegEncoder::new(80);
+    encoder.set_source(frame.format().color, frame.format().range);
+    encoder.encode(&pixels, &mut out).unwrap();
     out
 }
 

@@ -5159,6 +5159,7 @@ dependencies = [
  "styx-socket",
  "tempfile",
  "tokio",
+ "zune-jpeg",
 ]
 
 [[package]]
