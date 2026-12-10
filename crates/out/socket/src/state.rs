@@ -45,6 +45,24 @@ const W_ISP_REFUSED: usize = 12;
 const W_ISP_REASON_AT: usize = 13;
 const W_ISP_REASON_LEN: usize = 14;
 const W_ISP_REASON: usize = 16;
+
+/// The words, by name, for the `styx-ipc` surface ([`crate::ipc::wire_surface`]).
+pub(crate) const WORDS: [(&str, usize); 14] = [
+    ("seq", W_SEQ),
+    ("edges", W_EDGES),
+    ("state", W_STATE),
+    ("since", W_SINCE),
+    ("recovery", W_RECOVERY),
+    ("room", W_ROOM),
+    ("isp_seq", W_ISP_SEQ),
+    ("isp_active", W_ISP_ACTIVE),
+    ("isp_to_soft", W_ISP_TO_SOFT),
+    ("isp_to_pisp", W_ISP_TO_PISP),
+    ("isp_refused", W_ISP_REFUSED),
+    ("isp_reason_at", W_ISP_REASON_AT),
+    ("isp_reason_len", W_ISP_REASON_LEN),
+    ("isp_reason", W_ISP_REASON),
+];
 /// The longest ISP reason the page holds, in bytes.
 pub const ISP_REASON_BYTES: usize = 64;
 /// How many times a reader retries a seqlock read the producer keeps interrupting. A producer

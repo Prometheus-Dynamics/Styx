@@ -58,6 +58,7 @@
 #![cfg(target_os = "linux")]
 
 mod geometry;
+mod ipc;
 mod producer;
 mod reader;
 mod state;
@@ -66,6 +67,7 @@ mod wire;
 use core::fmt;
 
 pub use geometry::Geometry;
+pub use ipc::{IPC_MAJOR, IPC_MINOR, IPC_VERSION, wire_surface as ipc_wire_surface};
 pub use producer::{
     Accepted, BeginError, BellId, HANDSHAKE_TIMEOUT, HandshakePlan, OUTSIDE_BELLS, Producer,
     ProducerConfig, ProducerStats, ReaderInfo,

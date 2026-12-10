@@ -190,6 +190,13 @@ typedef struct styx_open_options {
     uint32_t gain_milli;
 } styx_open_options;
 
+/* The version of Styx's inter-process surface (styx-ipc): the control socket's protocol, the frame
+ * sockets and their state pages, as the control socket's `version` request says it. A minor only
+ * adds; a major may break. */
+#define STYX_IPC_MAJOR 2
+#define STYX_IPC_MINOR 0
+#define STYX_IPC_VERSION "2.0"
+
 /* The metadata record's length in this library (styx-controls WIRE_BYTES). styx_frame_metadata_size
  * reports the same number at run time: allocate from that, not from this define. */
 #define STYX_METADATA_BYTES 410

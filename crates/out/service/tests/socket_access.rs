@@ -169,7 +169,7 @@ fn check_access(running: &Running, socket_mode: u32, dir_mode: u32, group: u32) 
         )),
         "{control}"
     );
-    assert!(control.ends_with(&format!(" gid={group}")), "{control}");
+    assert!(control.contains(&format!(" gid={group}")), "{control}");
     let camera = status
         .iter()
         .find(|line| line.starts_with("camera "))

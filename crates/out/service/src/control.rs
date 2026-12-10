@@ -7,7 +7,8 @@
 //!
 //! | Request | Answer |
 //! |---|---|
-//! | `list` | one `control socket=.. mode=.. group=.. gid=..` line for the control socket (its effective mode and group, see `access`), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
+//! | `version` | `version styx-ipc=<major>.<minor> styx=<crate version>`, then `ok`. `styx-ipc` is the version of the service's inter-process surface (this protocol, the frame sockets, their state pages): a minor only adds, a major may break (`styx_socket::IPC_VERSION`) |
+//! | `list` | one `control socket=.. mode=.. group=.. gid=.. ipc=..` line for the control socket (its effective mode and group, see `access`; `ipc` is `styx-ipc`, as `version` says), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
 //! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. value=..` line per standard control the camera has, one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
@@ -495,8 +496,16 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
             };
             with_slot(shared, id, |slot| set_standard(slot, control, value, frame))
         }
+        ("version", []) => vec![
+            format!(
+                "version styx-ipc={} styx={}",
+                styx_socket::IPC_VERSION,
+                env!("CARGO_PKG_VERSION")
+            ),
+            "ok".to_string(),
+        ],
         ("help", []) => vec![
-            "list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | isp <id> ... | set_preview <id> [fps_milli=N] [max_width=N] [quality=N] | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, exposure_mode, metering_mode, constraint_mode, awb, awb_mode, red_gain, blue_gain, colour_temperature, flicker, brightness, contrast, saturation, sharpness; with preview, set also takes preview_fps_milli, preview_max_width, preview_quality"
+            "version | list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | isp <id> ... | set_preview <id> [fps_milli=N] [max_width=N] [quality=N] | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, exposure_mode, metering_mode, constraint_mode, awb, awb_mode, red_gain, blue_gain, colour_temperature, flicker, brightness, contrast, saturation, sharpness; with preview, set also takes preview_fps_milli, preview_max_width, preview_quality"
                 .to_string(),
             "ok".to_string(),
         ],
@@ -1300,11 +1309,12 @@ fn frame(slot: &Slot) -> Vec<String> {
 fn write_control_line(out: &mut String, shared: &Shared) {
     let _ = write!(
         out,
-        "control socket={} mode={:04o} group={} gid={}",
+        "control socket={} mode={:04o} group={} gid={} ipc={}",
         ClippedDisplay(shared.control_socket.display()),
         shared.access.socket_mode,
         shared.access.group,
         shared.access.gid,
+        styx_socket::IPC_VERSION,
     );
 }
 

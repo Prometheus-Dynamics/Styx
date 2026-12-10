@@ -368,6 +368,23 @@ impl ControlClient {
             })
     }
 
+    /// The service's `styx-ipc` version (`version`): `(major, minor)`. A minor only adds; a client
+    /// built for an older minor of the same major works unchanged. A service before 2.0 has no
+    /// `version` request, and its refusal of an unknown request is the error.
+    pub fn ipc_version(&mut self) -> Result<(u16, u16), Error> {
+        let lines = self.ask("version")?;
+        lines
+            .iter()
+            .find_map(|line| {
+                let text = line
+                    .split_ascii_whitespace()
+                    .find_map(|w| w.strip_prefix("styx-ipc="))?;
+                let (major, minor) = text.split_once('.')?;
+                Some((major.parse().ok()?, minor.parse().ok()?))
+            })
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "no styx-ipc in the version answer"))
+    }
+
     /// Sets a standard control from frame `frame` on.
     pub fn set(
         &mut self,

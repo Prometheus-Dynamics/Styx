@@ -1990,3 +1990,201 @@ fn every_control_at_its_bounds_past_them_and_in_a_fast_run_answers_in_time_reads
     }
     service.shutdown();
 }
+
+/// The keys of an answer line's `key=value` words, as `answer <what> key=<key>` items.
+fn keys_of(what: &str, line: &str, items: &mut std::collections::BTreeSet<String>) {
+    for word in line.split_ascii_whitespace() {
+        if let Some((key, _)) = word.split_once('=')
+            && !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            items.insert(format!("answer {what} key={key}"));
+        }
+    }
+}
+
+/// `<major>.<minor>`.
+fn ipc_version(text: &str) -> (u16, u16) {
+    let (major, minor) = text.split_once('.').expect("major.minor");
+    (major.parse().expect("major"), minor.parse().expect("minor"))
+}
+
+/// styx-ipc: the inter-process surface (the control socket's requests and answers, the frame
+/// sockets, their state pages, the metadata record) as this build has it, against the surface
+/// held in `tests/styx-ipc.surface` for the version named on its first line. A removed or
+/// changed item without a major bump fails; an added one without a minor bump fails; a bump with
+/// the surface unchanged fails (the held surface is stale). `STYX_IPC_WRITE=1` writes the surface
+/// held for this build's version, after a bump. The version is the same in the control socket's
+/// answers, `styx_socket::IPC_VERSION` and the C header.
+#[test]
+fn the_ipc_surface_changes_only_as_its_version_promises() {
+    let dir = test_dir();
+    let lemnos_socket = dir.path().join("lemnos.sock");
+    let _lemnos = daemon(&lemnos_socket, &two_cameras());
+    let recorder = Arc::new(Recorder::default());
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\
+         [camera.\"lemnos:cam0-sensor\"]\nwidth = 320\nheight = 40\nfps_milli = 120000\n\
+         [camera.\"lemnos:cam1-sensor\"]\nfps_milli = 60000\n",
+        dir.path().display(),
+        lemnos_socket.display()
+    );
+    let service = start_service(&text, recorder, &lemnos_socket);
+    let control = service.control_socket().to_path_buf();
+    let cam = "lemnos:cam0-sensor";
+    wait_until("camera 0 streaming", Duration::from_secs(20), || {
+        state_of(&control, cam) == "streaming" && frames_of(&control, cam) > 5
+    });
+
+    // The version, as the control socket, the crate and the C header say it.
+    let version = ask(&control, "version");
+    assert_eq!(
+        version.last().map(String::as_str),
+        Some("ok"),
+        "{version:?}"
+    );
+    let said = field(&version[0], "styx-ipc").expect("styx-ipc in version");
+    assert_eq!(said, styx_socket::IPC_VERSION);
+    assert_eq!(
+        ipc_version(said),
+        (styx_socket::IPC_MAJOR, styx_socket::IPC_MINOR)
+    );
+    let list = ask(&control, "list");
+    assert_eq!(field(&list[0], "ipc"), Some(said), "{}", list[0]);
+    let header = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../bridge/capi/include/styx.h"
+    ))
+    .expect("styx.h");
+    let define = |name: &str| {
+        header
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("#define {name} ")))
+            .unwrap_or_else(|| panic!("{name} in styx.h"))
+            .trim()
+            .to_string()
+    };
+    assert_eq!(define("STYX_IPC_MAJOR"), styx_socket::IPC_MAJOR.to_string());
+    assert_eq!(define("STYX_IPC_MINOR"), styx_socket::IPC_MINOR.to_string());
+    assert_eq!(define("STYX_IPC_VERSION"), format!("\"{said}\""));
+
+    // The surface of this build.
+    let mut items = std::collections::BTreeSet::new();
+    items.extend(styx_socket::ipc_wire_surface());
+    items.insert(format!(
+        "metadata wire_version={}",
+        styx_controls::WIRE_VERSION
+    ));
+    items.insert(format!("metadata bytes={}", styx_controls::WIRE_BYTES));
+    for (verb, args) in [
+        ("version", ""),
+        ("help", ""),
+        ("list", ""),
+        ("controls", " nosuch"),
+        ("frame", " nosuch"),
+        ("modes", " nosuch"),
+        ("getd", " nosuch 0x1"),
+        ("setd", " nosuch 0x1 0"),
+        ("isp", " nosuch a=b"),
+        ("set_preview", " nosuch"),
+        ("mode", " nosuch 1x1"),
+        ("mode", " nosuch 1x1 pRAA"),
+        ("start", " nosuch"),
+        ("stop", " nosuch"),
+        ("set", " nosuch exposure 1 0"),
+    ] {
+        let answer = ask(&control, &format!("{verb}{args}"));
+        if !answer[0].starts_with("err unknown request") {
+            items.insert(format!(
+                "request {verb} words={}",
+                args.split_ascii_whitespace().count()
+            ));
+        }
+    }
+    keys_of("version", &version[0], &mut items);
+    keys_of("list control", &list[0], &mut items);
+    let camera = line_of(&control, cam).expect("listed");
+    keys_of("list camera", &camera, &mut items);
+    for line in ask(&control, &format!("controls {cam}")) {
+        if line.starts_with("control ") {
+            keys_of("controls control", &line, &mut items);
+        }
+    }
+    for line in ask(&control, &format!("modes {cam}")) {
+        if line.starts_with("mode ") {
+            keys_of("modes mode", &line, &mut items);
+        }
+    }
+    keys_of(
+        "frame",
+        &ask(&control, &format!("frame {cam}"))[0],
+        &mut items,
+    );
+    let applied = ask(&control, &format!("set {cam} exposure 400000 0"));
+    assert!(applied[0].starts_with("applied "), "{applied:?}");
+    keys_of("set applied", &applied[0], &mut items);
+    service.shutdown();
+
+    // Against the surface held for its version.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/styx-ipc.surface");
+    let now = (styx_socket::IPC_MAJOR, styx_socket::IPC_MINOR);
+    if std::env::var_os("STYX_IPC_WRITE").is_some() {
+        let mut text = format!("styx-ipc {}\n", styx_socket::IPC_VERSION);
+        for item in &items {
+            text.push_str(item);
+            text.push('\n');
+        }
+        std::fs::write(path, text).expect("write the surface");
+    }
+    let held = std::fs::read_to_string(path).expect("tests/styx-ipc.surface");
+    let mut lines = held.lines();
+    let held_version = ipc_version(
+        lines
+            .next()
+            .and_then(|l| l.strip_prefix("styx-ipc "))
+            .expect("the held surface's first line names its version"),
+    );
+    let held: std::collections::BTreeSet<String> = lines.map(str::to_string).collect();
+    let removed: Vec<&String> = held.difference(&items).collect();
+    let added: Vec<&String> = items.difference(&held).collect();
+    println!(
+        "styx-ipc checked: {}.{} against the surface held for {}.{} ({} items, {} removed or \
+         changed, {} added)",
+        now.0,
+        now.1,
+        held_version.0,
+        held_version.1,
+        items.len(),
+        removed.len(),
+        added.len()
+    );
+    if !removed.is_empty() {
+        assert!(
+            now.0 > held_version.0,
+            "styx-ipc {}.{}: removed or changed without a major bump: {removed:#?}",
+            now.0,
+            now.1
+        );
+    } else if !added.is_empty() {
+        assert!(
+            now.0 > held_version.0 || (now.0 == held_version.0 && now.1 > held_version.1),
+            "styx-ipc {}.{}: added without a minor bump: {added:#?}",
+            now.0,
+            now.1
+        );
+    } else {
+        assert_eq!(
+            now, held_version,
+            "the surface is unchanged since {held_version:?}: no bump is needed (or the held \
+             surface is stale: STYX_IPC_WRITE=1)"
+        );
+    }
+    if now != held_version {
+        panic!(
+            "styx-ipc is {}.{}, the held surface {}.{}: write it (STYX_IPC_WRITE=1)",
+            now.0, now.1, held_version.0, held_version.1
+        );
+    }
+}
