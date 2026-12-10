@@ -230,6 +230,27 @@ pub struct StereoStats {
     pub superseded: u64,
     /// Absolute timestamp skew `|t_left - t_right|` (nanoseconds) of the last matched pair.
     pub last_skew_ns: u64,
+    /// Each camera's frame-time jitter: how far each frame time lies from where the camera's
+    /// smoothed phase and period put it, `|t - expected|` in nanoseconds, summed over the frames
+    /// measured, with their count and the largest. A camera whose stamps jitter by more than the
+    /// skew pairs only some of its frames however many wait.
+    pub left_jitter_sum_ns: u64,
+    pub left_jitter_samples: u64,
+    pub left_jitter_max_ns: u64,
+    pub right_jitter_sum_ns: u64,
+    pub right_jitter_samples: u64,
+    pub right_jitter_max_ns: u64,
+}
+
+/// Which camera's read failed last, and whether its ring cut the reader off
+/// ([`StereoFeed::last_failure`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StereoFailure {
+    /// The left camera's read failed; otherwise the right's.
+    pub left: bool,
+    /// The ring cut the reader off (`StreamEnd::ConsumerFault`): it held more frames than the
+    /// ring's reserve allows.
+    pub cut_off: bool,
 }
 
 /// The most frames a camera of a [`StereoFeed`] may keep waiting for a partner
@@ -253,6 +274,10 @@ struct EyeState {
     last_ns: Option<u64>,
     /// The camera's frame period, estimated from its frame times; 0 until two frames are seen.
     period_ns: u64,
+    /// The camera's smoothed phase: where its newest frame time lies once the stamps' jitter is
+    /// averaged out. The partner's waiting frames are kept for this plus whole periods, so one
+    /// stamp's jitter does not move every later expected time.
+    phase_ns: Option<u64>,
 }
 
 impl EyeState {
@@ -263,6 +288,7 @@ impl EyeState {
             depth: 1,
             last_ns: None,
             period_ns: 0,
+            phase_ns: None,
         }
     }
 
@@ -272,7 +298,9 @@ impl EyeState {
 
     /// Follows the frame period from successive frame times. A gap of more than 1.5 periods (a
     /// dropped frame, a stall) is passed over, so the period stays the camera's own.
-    fn observe(&mut self, t: u64) {
+    /// Takes in a frame time: the period, the smoothed phase and the newest time. Returns the
+    /// frame's jitter, `|t - expected|`, once the phase is known.
+    fn observe(&mut self, t: u64) -> Option<u64> {
         if let Some(last) = self.last_ns
             && t > last
         {
@@ -286,6 +314,31 @@ impl EyeState {
         if self.last_ns.is_none_or(|last| t > last) {
             self.last_ns = Some(t);
         }
+        let period = self.period_ns;
+        let mut jitter = None;
+        match self.phase_ns {
+            Some(phase) if period > 0 && t > phase => {
+                let periods = ((t - phase + period / 2) / period).max(1);
+                let expected = phase + periods * period;
+                let off = t.abs_diff(expected);
+                if off > period / 3 {
+                    // Out of step (a restart, a long gap): take this frame's time as the phase.
+                    self.phase_ns = Some(t);
+                } else {
+                    // A quarter of the way to the stamp: the phase follows a drift and averages
+                    // out a stamp's jitter.
+                    self.phase_ns = Some(if t >= expected {
+                        expected + off / 4
+                    } else {
+                        expected - off / 4
+                    });
+                    jitter = Some(off);
+                }
+            }
+            Some(_) => {}
+            None => self.phase_ns = Some(t),
+        }
+        jitter
     }
 
     fn waiting_len(&self) -> usize {
@@ -421,6 +474,7 @@ pub struct StereoFeed {
     right: EyeState,
     max_skew_ns: u64,
     stats: StereoStats,
+    failure: Option<StereoFailure>,
 }
 
 impl fmt::Debug for StereoFeed {
@@ -452,7 +506,15 @@ impl StereoFeed {
             right: EyeState::new(right),
             max_skew_ns,
             stats: StereoStats::default(),
+            failure: None,
         }
+    }
+
+    /// Which camera's read failed last, and whether its ring cut the reader off; `None` before
+    /// any failure.
+    #[must_use]
+    pub fn last_failure(&self) -> Option<StereoFailure> {
+        self.failure
     }
 
     /// Maximum allowed `|t_left - t_right|` skew in nanoseconds.
@@ -618,9 +680,22 @@ impl StereoFeed {
                     Eye::Left => &mut self.left.reader,
                     Eye::Right => &mut self.right.reader,
                 };
-                if let Some(frame) = poll_frame(reader)? {
-                    taken = Some((eye, frame));
-                    break;
+                match poll_frame(reader) {
+                    Ok(Some(frame)) => {
+                        taken = Some((eye, frame));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.failure = Some(StereoFailure {
+                            left: eye == Eye::Left,
+                            cut_off: matches!(
+                                err,
+                                ReadError::Ended(styx_socket::StreamEnd::ConsumerFault)
+                            ),
+                        });
+                        return Err(err);
+                    }
                 }
             }
             let Some((eye, frame)) = taken else {
@@ -645,8 +720,28 @@ impl StereoFeed {
     fn offer(&mut self, eye: Eye, frame: Frame) -> Option<(Frame, Frame)> {
         let max_skew_ns = self.max_skew_ns;
         let t = frame.lease().timestamp_ns();
-        let (own, partner) = self.eyes(eye);
-        own.observe(t);
+        let jitter = match eye {
+            Eye::Left => self.left.observe(t),
+            Eye::Right => self.right.observe(t),
+        };
+        if let Some(jitter) = jitter {
+            let (sum, samples, max) = match eye {
+                Eye::Left => (
+                    &mut self.stats.left_jitter_sum_ns,
+                    &mut self.stats.left_jitter_samples,
+                    &mut self.stats.left_jitter_max_ns,
+                ),
+                Eye::Right => (
+                    &mut self.stats.right_jitter_sum_ns,
+                    &mut self.stats.right_jitter_samples,
+                    &mut self.stats.right_jitter_max_ns,
+                ),
+            };
+            *sum = sum.saturating_add(jitter);
+            *samples += 1;
+            *max = (*max).max(jitter);
+        }
+        let (_, partner) = self.eyes(eye);
         if let Some(mate) = partner.take_match(t, max_skew_ns) {
             let skew = mate.lease().timestamp_ns().abs_diff(t);
             self.stats.paired += 1;
@@ -674,7 +769,11 @@ impl StereoFeed {
             self.count_dropped(eye, 1);
             return None;
         }
-        let dropped = own.push_waiting(frame, partner.last_ns, partner.period_ns);
+        let dropped = own.push_waiting(
+            frame,
+            partner.phase_ns.or(partner.last_ns),
+            partner.period_ns,
+        );
         self.count_dropped(eye, dropped);
         None
     }

@@ -393,6 +393,8 @@ struct ConnectedStereo {
     last_left_dropped: u64,
     last_right_dropped: u64,
     last_superseded: u64,
+    /// The jitter sums and counts already reported, per camera.
+    last_jitter: [(u64, u64); 2],
 }
 
 /// Persistent per-node state for [`STEREO_SOURCE_NODE`] (`styx.stereo_source`).
@@ -436,6 +438,7 @@ impl StereoSourceState {
             last_left_dropped: 0,
             last_right_dropped: 0,
             last_superseded: 0,
+            last_jitter: [(0, 0); 2],
         });
         true
     }
@@ -455,7 +458,13 @@ impl StereoSourceState {
         right_dropped = "count",
         superseded = "count",
         skew_ns = "ns",
-        reconnects = "count"
+        reconnects = "count",
+        left_reconnects = "count",
+        right_reconnects = "count",
+        left_cut_off = "count",
+        right_cut_off = "count",
+        left_jitter_ns = "ns",
+        right_jitter_ns = "ns"
     )
 )]
 fn stereo_source(
@@ -527,6 +536,26 @@ fn stereo_source(
     if ds > 0 {
         ctx.metric(StereoSourceMetric::Superseded, ds);
     }
+    // Each camera's frame-time jitter: the mean over the frames measured since the last step.
+    let jitter = [
+        (stats.left_jitter_sum_ns, stats.left_jitter_samples),
+        (stats.right_jitter_sum_ns, stats.right_jitter_samples),
+    ];
+    for (k, (sum, samples)) in jitter.into_iter().enumerate() {
+        let (last_sum, last_samples) = conn.last_jitter[k];
+        if let Some(mean) = sum
+            .saturating_sub(last_sum)
+            .checked_div(samples.saturating_sub(last_samples))
+        {
+            let metric = if k == 0 {
+                StereoSourceMetric::LeftJitterNs
+            } else {
+                StereoSourceMetric::RightJitterNs
+            };
+            ctx.metric(metric, mean);
+        }
+        conn.last_jitter[k] = (sum, samples);
+    }
 
     match result {
         Ok(Some((left, right))) => {
@@ -537,6 +566,23 @@ fn stereo_source(
         Ok(None) => Ok((None, None)),
         Err(err) => {
             let immediate = is_immediate_reconnect(&err);
+            if let Some(failure) = conn.feed.last_failure() {
+                let (reconnect, cut) = if failure.left {
+                    (
+                        StereoSourceMetric::LeftReconnects,
+                        StereoSourceMetric::LeftCutOff,
+                    )
+                } else {
+                    (
+                        StereoSourceMetric::RightReconnects,
+                        StereoSourceMetric::RightCutOff,
+                    )
+                };
+                ctx.metric(reconnect, 1);
+                if failure.cut_off {
+                    ctx.metric(cut, 1);
+                }
+            }
             state.connected = None;
             ctx.metric(StereoSourceMetric::Reconnects, 1);
             if immediate {

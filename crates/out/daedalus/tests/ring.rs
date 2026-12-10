@@ -7,9 +7,9 @@ use crate::support;
 use std::os::unix::net::UnixStream;
 use std::thread;
 
-use styx_daedalus::{StyxFrame, latest_value, next_value};
-use styx_frame::MemoryKind;
-use styx_socket::{Limits, Producer, ProducerConfig, Reader};
+use styx_daedalus::{StereoFailure, StereoFeed, StyxFrame, latest_value, next_value};
+use styx_frame::{FrameEntry, MemoryKind};
+use styx_socket::{Limits, Producer, ProducerConfig, Reader, StreamEnd};
 
 fn connected() -> (Producer, Reader) {
     let mut producer = Producer::new(ProducerConfig {
@@ -22,6 +22,14 @@ fn connected() -> (Producer, Reader) {
     let reader = thread::spawn(move || Reader::connect(theirs).expect("a reader"));
     producer.accept(ours, Limits::default()).expect("accepted");
     (producer, reader.join().expect("the reader thread"))
+}
+
+fn publish_at(producer: &mut Producer, id: u64, t: u64) {
+    let e = support::entry(id);
+    let entry = FrameEntry::new(id, t, e.format, e.layouts);
+    let lease = producer.begin(entry).expect("a free buffer");
+    producer.publish(lease).expect("published");
+    producer.reclaim();
 }
 
 fn publish(producer: &mut Producer, id: u64) {
@@ -93,4 +101,59 @@ fn a_ring_frame_exposes_its_user_metadata_through_the_frame_interface() {
     let decoded = styx_controls::FrameMetadata::from_bytes(&out[..len]).expect("decodes");
     assert_eq!(decoded.exposure_us, 12_345);
     assert_eq!(decoded.analogue_gain_milli, 2_500);
+}
+
+/// A stereo feed measures each camera's frame-time jitter against its own smoothed phase and
+/// period, and names the camera whose read failed and whether its ring cut the reader off.
+#[test]
+fn a_stereo_feed_measures_each_cameras_jitter_and_names_the_side_that_failed() {
+    let (mut left, left_reader) = connected();
+    let (mut right, right_reader) = connected();
+    let mut feed = StereoFeed::new(left_reader, right_reader, 4_000_000);
+    // Left every 8 ms exactly; right every 48 ms, its stamps 2 ms early or late in turn.
+    let (left_period, right_period, wobble) = (8_000_000u64, 48_000_000u64, 2_000_000u64);
+    let base = 1_000_000_000u64;
+    let mut right_id = 1000;
+    for i in 0..120u64 {
+        let t = base + i * left_period;
+        publish_at(&mut left, i + 1, t);
+        if i % 6 == 0 {
+            let r = base + (i / 6) * right_period;
+            let r = if (i / 6) % 2 == 0 {
+                r - wobble
+            } else {
+                r + wobble
+            };
+            right_id += 1;
+            publish_at(&mut right, right_id, r);
+        }
+        while feed.next_pair().expect("no failure yet").is_some() {}
+    }
+    let stats = feed.stats();
+    assert!(stats.paired > 0, "{stats:?}");
+    assert_eq!(stats.left_jitter_max_ns, 0, "left is exact: {stats:?}");
+    let right_mean = stats.right_jitter_sum_ns / stats.right_jitter_samples.max(1);
+    // Stamps 2 ms either side of a steady phase: each lies about 2 ms from where the phase,
+    // which averages them, puts it.
+    assert!(
+        stats.right_jitter_samples >= 15 && (1_000_000..=4_000_000).contains(&right_mean),
+        "right jitter {right_mean} ns: {stats:?}"
+    );
+    assert_eq!(feed.last_failure(), None);
+
+    right.end(StreamEnd::ConsumerFault);
+    let failed = loop {
+        match feed.next_pair() {
+            Ok(_) => continue,
+            Err(_) => break feed.last_failure(),
+        }
+    };
+    assert_eq!(
+        failed,
+        Some(StereoFailure {
+            left: false,
+            cut_off: true
+        })
+    );
+    drop(left);
 }

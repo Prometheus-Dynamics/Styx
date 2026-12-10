@@ -553,7 +553,30 @@ fn stereo_source_pairs_within_skew_drops_stale_and_reconnects_with_zero_copies()
 /// `left_reserve`, and it keeps 2.
 ///
 /// Returns `(pairs, right frames, reserve cuts on the left ring)`.
-fn late_partner_run(left_buffers: usize, left_reserve: usize, history: u64) -> (u64, u64, u64) {
+fn late_partner_run(
+    left_buffers: usize,
+    left_reserve: usize,
+    history: u64,
+    jitter_ns: u64,
+) -> (u64, u64, u64) {
+    late_partner_run_long(
+        left_buffers,
+        left_reserve,
+        history,
+        jitter_ns,
+        1,
+        0x2545_f491_4f6c_dd1d,
+    )
+}
+
+fn late_partner_run_long(
+    left_buffers: usize,
+    left_reserve: usize,
+    history: u64,
+    jitter_ns: u64,
+    scale: u64,
+    seed0: u64,
+) -> (u64, u64, u64) {
     let dir = tempfile::tempdir().expect("tempdir");
     let sock_l = dir.path().join("left_late.sock");
     let sock_r = dir.path().join("right_late.sock");
@@ -594,15 +617,25 @@ fn late_partner_run(left_buffers: usize, left_reserve: usize, history: u64) -> (
     const RIGHT_PERIOD: u64 = 49_600_000;
     const LAGS_MS: [u64; 6] = [34, 81, 52, 67, 45, 76];
     let mut events: Vec<(u64, bool, u64)> = Vec::new();
-    for i in 0..360u64 {
+    for i in 0..360u64 * scale {
         let t = BASE + i * LEFT_PERIOD;
         events.push((t + 1_000_000, true, t));
     }
     let mut rights = 0u64;
-    for j in 0..58u64 {
-        let t = BASE + 100_000_000 + j * RIGHT_PERIOD;
+    // The right camera's stamps: its period plus jitter, uniform in +-jitter_ns.
+    let mut seed = seed0;
+    for j in 0..58u64 * scale {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let jitter = if jitter_ns == 0 {
+            0
+        } else {
+            seed % (2 * jitter_ns + 1)
+        };
+        let t = BASE + 100_000_000 + j * RIGHT_PERIOD + jitter - jitter_ns;
         let arrival = t + LAGS_MS[(j % 6) as usize] * 1_000_000;
-        if arrival < BASE + 360 * LEFT_PERIOD {
+        if arrival < BASE + 360 * scale * LEFT_PERIOD {
             events.push((arrival, false, t));
             rights += 1;
         }
@@ -653,7 +686,7 @@ fn late_partner_run(left_buffers: usize, left_reserve: usize, history: u64) -> (
 /// within 4 ms of it. 120 fps puts one within 4.17 ms, so all but about 4 % can pair.
 #[test]
 fn stereo_source_history_two_pairs_a_partner_up_to_two_periods_late() {
-    let (pairs, rights, cuts) = late_partner_run(6, 2, 2);
+    let (pairs, rights, cuts) = late_partner_run(6, 2, 2, 0);
     assert_eq!(
         cuts, 0,
         "the left reader held more than the ring's reserve allows"
@@ -669,7 +702,7 @@ fn stereo_source_history_two_pairs_a_partner_up_to_two_periods_late() {
 /// with 49.6 ms frames, and some of the others). Before history it paired none.
 #[test]
 fn stereo_source_history_one_stays_within_a_tight_ring_and_pairs_a_partner_under_a_period_late() {
-    let (pairs, rights, cuts) = late_partner_run(4, 1, 1);
+    let (pairs, rights, cuts) = late_partner_run(4, 1, 1, 0);
     assert_eq!(
         cuts, 0,
         "the left reader held more than the ring's reserve allows"
@@ -1104,4 +1137,27 @@ fn mjpeg_source_streams_multipart_http_grey_and_rgb24_and_reconnects() {
         "offline step must not block on network connect"
     );
     assert!(try_take_frame(&mut host_off, "frame").is_none());
+}
+
+/// A USB camera's stamps jitter: here up to 3 ms either side of its period. Waiting left frames
+/// are kept for where the right camera's smoothed phase puts its next frames, not for its newest
+/// stamp plus whole periods, which would carry that stamp's jitter into every later expected
+/// time. Measured on these two runs: 209 of 348 right frames paired from the newest stamp,
+/// 233 from the smoothed phase.
+#[test]
+fn stereo_source_history_two_keeps_pairing_a_partner_whose_stamps_jitter() {
+    let (mut pairs, mut rights) = (0, 0);
+    for seed in [0x2545_f491_4f6c_dd1d_u64, 0x9e37_79b9_7f4a_7c15] {
+        let (p, r, cuts) = late_partner_run_long(6, 2, 2, 3_000_000, 3, seed);
+        assert_eq!(
+            cuts, 0,
+            "the left reader held more than the ring's reserve allows"
+        );
+        pairs += p;
+        rights += r;
+    }
+    assert!(
+        pairs * 100 >= rights * 64,
+        "{pairs} of {rights} right frames paired with +-3 ms stamp jitter"
+    );
 }
