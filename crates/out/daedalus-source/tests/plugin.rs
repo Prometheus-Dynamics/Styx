@@ -722,8 +722,6 @@ fn stereo_replay(
 
     let copies_before = total_copies();
     let (mut pairs, mut lefts, mut rights) = (0u64, 0u64, 0u64);
-    // The graph keeps the pair it was given until the next step, as a consumer would.
-    let mut previous: Option<(StyxFrame, StyxFrame)> = None;
     for e in events {
         if e.left {
             lefts += 1;
@@ -737,18 +735,19 @@ fn stereo_replay(
         host.step().expect("tick");
         let fl = try_take_frame(&mut host, "left");
         let fr = try_take_frame(&mut host, "right");
-        match (fl, fr) {
+        // The step's pair is let go at the end of the step, before the next frame, as a board's
+        // graph lets it go once its nodes ran.
+        let _pair = match (fl, fr) {
             (Some(fl), Some(fr)) => {
                 let skew = fl.entry().timestamp_ns.abs_diff(fr.entry().timestamp_ns);
                 assert!(skew <= max_skew_ns, "pair skew {skew} ns over the limit");
                 pairs += 1;
-                previous = Some((fl, fr));
+                Some((fl, fr))
             }
-            (None, None) => {}
+            (None, None) => None,
             _ => panic!("stereo_source gave one side without the other"),
-        }
+        };
     }
-    drop(previous);
 
     assert_eq!(total_copies(), copies_before, "zero pixel copies");
     drop(host);
@@ -1280,4 +1279,45 @@ fn mjpeg_source_streams_multipart_http_grey_and_rgb24_and_reconnects() {
         "offline step must not block on network connect"
     );
     assert!(try_take_frame(&mut host_off, "frame").is_none());
+}
+
+/// Raze #2, Styx 735ba0c3, a 60 s stereo run at history 2 (HeliOS, 2026-12-09): 30 s of both
+/// cameras' frames as `styx-measure read --trace` took them, side by side with stereo_source.
+/// - left: cam0's isp1 output, 120 fps, 3600 frames, none lost; its ring 4 buffers, reserve 1.
+/// - right: the USB camera (uvcvideo, YUYV 640x240), set to 30 fps; it gave 601 frames, one id in
+///   three lost (a buffer queued again a frame late, fixed in afbdf608); its ring 4 buffers,
+///   reserve 2, keep 2.
+///
+/// stereo_source paired 15.19/s over those 30 s, at max_skew 4 ms.
+const RAZE2_LEFT: &str = include_str!("data/raze2-cam0-isp1.csv");
+const RAZE2_RIGHT: &str = include_str!("data/raze2-usb.csv");
+
+/// The board's frames, replayed through the loaded node, pair at the rate the board measured:
+/// the model a pairing change is judged on gives what the board gave. A synthetic model that
+/// did not (c9a76c6f) passed here and cost 75 % on the board.
+#[test]
+fn stereo_replay_of_raze2_traces_pairs_at_the_boards_rate() {
+    let mut events = read_trace(RAZE2_LEFT, true);
+    events.extend(read_trace(RAZE2_RIGHT, false));
+    sort_arrivals(&mut events);
+    let span_ns = events.last().expect("frames").arrival_ns - events[0].arrival_ns;
+    let left = RingShape {
+        buffers: 4,
+        reserve: 1,
+        keep: 2,
+    };
+    let right = RingShape {
+        buffers: 4,
+        reserve: 2,
+        keep: 2,
+    };
+    let replay = stereo_replay(&events, left, right, 2, 4_000_000);
+    let per_s = replay.pairs as f64 * 1e9 / span_ns as f64;
+    eprintln!("raze2 replay, history 2: {replay:?}, {per_s:.2} pairs/s (board 15.19)");
+    assert_eq!((replay.lefts, replay.rights), (3600, 601));
+    assert_eq!((replay.left_cuts, replay.right_cuts), (0, 0));
+    assert!(
+        (per_s - 15.19).abs() <= 15.19 * 0.03,
+        "{per_s:.2} pairs/s replayed, the board paired 15.19/s"
+    );
 }
