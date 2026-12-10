@@ -141,7 +141,7 @@ impl<O: Opener> Prober<O> {
     /// the node is not a capture node.
     pub fn probe_input(&self, path: &Path, input: u32) -> Result<Option<Device>, Error> {
         let dev = self.opener.open(path, true)?;
-        dev.set_input(input)?;
+        dev.set_input(input).map_err(|e| Error::from(e).on(path))?;
         let sys = SysInfo::read(&self.sysfs_dir_of(path));
         describe(&dev, path, &sys, Some(input))
     }

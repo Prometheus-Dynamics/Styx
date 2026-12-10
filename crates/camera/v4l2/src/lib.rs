@@ -17,12 +17,14 @@
 
 mod controls;
 mod error;
+mod holders;
 mod layout;
 mod probe;
 mod stream;
 
 pub use controls::{StandardControl, StandardRange};
 pub use error::Error;
+pub use holders::{Holder, holders};
 pub use probe::{
     Device, DeviceMenuItem, Format, Intervals, Listing, Node, Opener, Prober, Queue, RawControl,
     Size, SizeRange, Sizes, System, probe, probe_card, probe_input, probe_node, rate_range_milli,

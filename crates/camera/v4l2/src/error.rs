@@ -1,6 +1,7 @@
 //! The errors of the V4L2 backend.
 
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 use styx_controls::{Control, ValueError};
@@ -11,6 +12,12 @@ use styx_controls::{Control, ValueError};
 pub enum Error {
     /// A V4L2 call failed (open, ioctl, poll, mmap, export).
     Device(styx_lemnos::v4l2::Error),
+    /// The node is in use: the call that was refused, and which processes have the node open
+    /// ([`crate::holders`]), in words.
+    Busy {
+        source: styx_lemnos::v4l2::Error,
+        held_by: String,
+    },
     /// The device went away (hangup), or a buffer came back that was never queued.
     Lost(String),
     /// The node cannot do what was asked: no capture queue, a layout this crate does not build,
@@ -36,10 +43,28 @@ pub enum Error {
     DeviceValue(String),
 }
 
+/// The errno of a node in use.
+const EBUSY: i32 = 16;
+
+impl Error {
+    /// This error from the node at `path`: one for a node in use says which processes have it
+    /// open ([`Error::Busy`]).
+    pub(crate) fn on(self, path: &Path) -> Error {
+        match self {
+            Error::Device(source) if source.errno() == Some(EBUSY) => Error::Busy {
+                source,
+                held_by: crate::holders::held_by(path),
+            },
+            error => error,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Device(e) => write!(f, "v4l2: {e}"),
+            Error::Busy { source, held_by } => write!(f, "v4l2: {source}; {held_by}"),
             Error::Lost(why) => write!(f, "v4l2 device lost: {why}"),
             Error::Unsupported(why) => write!(f, "v4l2: {why}"),
             Error::FormatRefused { requested, got } => {
@@ -66,6 +91,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Device(e) => Some(e),
+            Error::Busy { source, .. } => Some(source),
             Error::Io(e) => Some(e),
             _ => None,
         }

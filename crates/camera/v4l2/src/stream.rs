@@ -564,7 +564,12 @@ impl Session {
         (table, NodeControls { devices, standard })
     }
 
+    /// Opens the node; one another program streams from is refused naming that program.
     fn open(path: &Path, config: &StreamConfig) -> Result<Session, Error> {
+        Self::open_node(path, config).map_err(|error| error.on(path))
+    }
+
+    fn open_node(path: &Path, config: &StreamConfig) -> Result<Session, Error> {
         let dev = VideoDevice::open(path)?;
         let (_queue, buf_type) = probe::queue_of(&dev)
             .ok_or_else(|| Error::Unsupported(format!("{}: not a capture node", path.display())))?;

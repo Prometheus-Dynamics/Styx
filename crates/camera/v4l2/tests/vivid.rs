@@ -70,6 +70,31 @@ fn skip(test: &str, why: &str) {
     styx_frame::not_run::not_run("vivid", &format!("styx-v4l2 vivid {test}"), why);
 }
 
+/// A node another program streams from is refused naming the process that has it: here this one,
+/// with a stream of its own. (A left-over bench held vivid and made the gate red with "Device or
+/// resource busy" alone.)
+#[test]
+fn a_busy_node_is_refused_naming_the_process_that_holds_it() {
+    let _guard = serial();
+    let Some(device) = vivid() else {
+        return skip("busy node", "no vivid capture node on this machine");
+    };
+    let config = yuyv_config(&device).expect("vivid offers discrete YUYV sizes");
+    let first = Stream::start(&device.path, config.clone()).expect("the first stream");
+    let refused = Stream::start(&device.path, config).expect_err("a second stream on the node");
+    let said = refused.to_string();
+    let holder = format!(
+        "; {} is open in pid {} (",
+        device.path.display(),
+        std::process::id()
+    );
+    assert!(
+        said.contains("busy") && said.contains(&holder) && said.contains(", this process)"),
+        "{said}"
+    );
+    first.stop().expect("the stream's thread ended");
+}
+
 #[test]
 fn vivid_controls_are_each_mapped_or_passthrough() {
     let _guard = serial();
