@@ -15,10 +15,15 @@
 //!   the back-end session or dropping the stream (`BeMiss::Transient`, with one short retry on
 //!   `busy` for buffer-return races).
 //! - **Steady state**: the turn queue is pre-allocated and the happy path allocates nothing.
+//! - **Bounded waits**: the back end's state is locked only by the turn's holder, and every turn
+//!   wait has a deadline ([`JOB_TIMEOUT`]). The holder may be in a Lemnos call; a camera whose wait
+//!   ends says which call holds the back end (`back end busy: <call> held it past 500 ms`), and a
+//!   camera leaving without the turn is noted as leaving and taken out by the holder as it lets go
+//!   of the state, rather than waiting on it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,6 +49,58 @@ const TURN_QUEUE_CAPACITY: usize = 8;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The Lemnos call the turn's holder is in, for a waiter's report ([`SharedBackEnd::busy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Call {
+    None = 0,
+    Open = 1,
+    SetGeometry = 2,
+    Post = 3,
+    Wait = 4,
+    Stop = 5,
+}
+
+impl Call {
+    fn of(word: u8) -> Self {
+        match word {
+            1 => Call::Open,
+            2 => Call::SetGeometry,
+            3 => Call::Post,
+            4 => Call::Wait,
+            5 => Call::Stop,
+            _ => Call::None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Call::None => "no call (the turn's holder is between calls)",
+            Call::Open => "open",
+            Call::SetGeometry => "set_geometry",
+            Call::Post => "post",
+            Call::Wait => "wait_any",
+            Call::Stop => "stop",
+        }
+    }
+}
+
+/// Marks the holder in `call` until dropped: one relaxed store each way, no clock read.
+struct Calling<'a>(&'a AtomicU8);
+
+impl<'a> Calling<'a> {
+    fn new(word: &'a AtomicU8, call: Call) -> Self {
+        word.store(call as u8, Ordering::Relaxed);
+        Self(word)
+    }
+}
+
+impl Drop for Calling<'_> {
+    fn drop(&mut self) {
+        self.0.store(Call::None as u8, Ordering::Relaxed);
+    }
 }
 
 /// Fair round-robin turn queue for one shared back-end device.
@@ -213,9 +270,53 @@ pub(crate) struct SharedBackEnd {
     device: DeviceEntry,
     clock: JobClock,
     turns: TurnQueue,
+    /// Locked only by the turn's holder ([`Self::locked`]).
     state: Mutex<SharedState>,
     members: AtomicUsize,
     generation: AtomicU64,
+    /// The Lemnos call the turn's holder is in ([`Call`]).
+    call: AtomicU8,
+    /// Members that left without getting the turn: taken out by the holder as it lets go of the
+    /// state ([`Locked`]'s drop). Locked briefly, never across a call.
+    leaving: Mutex<Vec<u64>>,
+    /// Whether `leaving` has any: the holder's one look on every release (a relaxed load), so
+    /// the lock is taken only when a camera left.
+    any_leaving: AtomicBool,
+}
+
+/// The back end's state, locked by the turn's holder. Letting go takes out the members that left
+/// meanwhile ([`SharedBackEnd::detach`]), and stops the session when none is left.
+struct Locked<'a> {
+    shared: &'a SharedBackEnd,
+    state: MutexGuard<'a, SharedState>,
+}
+
+impl core::ops::Deref for Locked<'_> {
+    type Target = SharedState;
+    fn deref(&self) -> &SharedState {
+        &self.state
+    }
+}
+
+impl core::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut SharedState {
+        &mut self.state
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        if !self.shared.any_leaving.load(Ordering::Acquire) {
+            return;
+        }
+        let mut leaving = lock(&self.shared.leaving);
+        self.shared.any_leaving.store(false, Ordering::Release);
+        for member in leaving.drain(..) {
+            self.state.attached.remove(&member);
+        }
+        drop(leaving);
+        self.shared.leave_if_empty(&mut self.state);
+    }
 }
 
 impl SharedBackEnd {
@@ -232,6 +333,9 @@ impl SharedBackEnd {
             }),
             members: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
+            call: AtomicU8::new(Call::None as u8),
+            leaving: Mutex::new(Vec::with_capacity(TURN_QUEUE_CAPACITY)),
+            any_leaving: AtomicBool::new(false),
         }
     }
 
@@ -239,7 +343,42 @@ impl SharedBackEnd {
         self.members.load(Ordering::Acquire)
     }
 
+    /// The state, for the turn's holder only: nobody else waits on this lock.
+    fn locked(&self) -> Locked<'_> {
+        Locked {
+            shared: self,
+            state: lock(&self.state),
+        }
+    }
+
+    /// Marks the holder in `call` until the mark drops.
+    fn calling(&self, call: Call) -> Calling<'_> {
+        Calling::new(&self.call, call)
+    }
+
+    /// What a camera whose turn wait of `waited` ended says: the call the holder is in.
+    fn busy(&self, waited: Duration) -> String {
+        format!(
+            "back end busy: {} held it past {} ms",
+            Call::of(self.call.load(Ordering::Relaxed)).name(),
+            waited.as_millis()
+        )
+    }
+
+    /// Counts the members left and stops the session when there are none.
+    fn leave_if_empty(&self, state: &mut SharedState) {
+        let remaining = state.attached.len();
+        self.members.store(remaining, Ordering::Release);
+        if remaining == 0
+            && let Some(session) = state.session.take()
+        {
+            let _call = self.calling(Call::Stop);
+            let _ = session.live.stop();
+        }
+    }
+
     fn open_live(&self, raw: &MediaFormat, geometry: &Geometry) -> Result<OpenSession, String> {
+        let _call = self.calling(Call::Open);
         let client = Client::connect(&self.socket, crate::worker::CLIENT_NAME)
             .map_err(|e| format!("lemnos: {e}"))?;
         let mut live = LiveIsp::open(&client, &self.device, geometry, JOB_TIMEOUT)
@@ -264,8 +403,8 @@ impl SharedBackEnd {
         let _turn = self
             .turns
             .acquire(member, JOB_TIMEOUT)
-            .ok_or_else(|| "timed out waiting for shared back end".to_string())?;
-        let mut s = lock(&self.state);
+            .ok_or_else(|| self.busy(JOB_TIMEOUT))?;
+        let mut s = self.locked();
         if s.session.is_none() {
             let session = self.open_live(raw, geometry)?;
             s.session = Some(session);
@@ -301,18 +440,30 @@ impl SharedBackEnd {
         })
     }
 
-    fn detach(&self, member: u64) {
+    /// Takes `member` out. With the turn, at once; without it in [`JOB_TIMEOUT`] (the holder is in
+    /// a call), the member is noted as leaving and the holder takes it out as it lets go of the
+    /// state: a leaving camera never waits on the holder's call. Returns whether it left at once.
+    fn detach(&self, member: u64) -> bool {
         self.turns.remove(member);
-        let _turn = self.turns.acquire(member, JOB_TIMEOUT);
-        let mut s = lock(&self.state);
+        let Some(_turn) = self.turns.acquire(member, JOB_TIMEOUT) else {
+            let mut leaving = lock(&self.leaving);
+            leaving.push(member);
+            self.any_leaving.store(true, Ordering::Release);
+            drop(leaving);
+            crate::journal::note(
+                &self.device.name,
+                "back end leave",
+                &format!(
+                    "a camera left the shared back end without its turn ({}); the holder takes it out",
+                    self.busy(JOB_TIMEOUT)
+                ),
+            );
+            return false;
+        };
+        let mut s = self.locked();
         s.attached.remove(&member);
-        let remaining = s.attached.len();
-        self.members.store(remaining, Ordering::Release);
-        if remaining == 0
-            && let Some(session) = s.session.take()
-        {
-            let _ = session.live.stop();
-        }
+        self.leave_if_empty(&mut s);
+        true
     }
 }
 
@@ -363,8 +514,8 @@ impl BackEndHandle {
             .shared
             .turns
             .acquire(self.member, JOB_TIMEOUT)
-            .ok_or_else(|| "pisp: timed out waiting for shared back end".to_string())?;
-        let mut s = lock(&self.shared.state);
+            .ok_or_else(|| format!("pisp: {}", self.shared.busy(JOB_TIMEOUT)))?;
+        let mut s = self.shared.locked();
         if s.session.is_none() {
             let session = self.shared.open_live(raw, geometry)?;
             s.session = Some(session);
@@ -390,10 +541,11 @@ impl BackEndHandle {
         let Some(_turn) = self.shared.turns.acquire(self.member, JOB_TIMEOUT) else {
             return Err(PispError::Busy("timed out waiting for shared back end"));
         };
-        let mut s = lock(&self.shared.state);
+        let mut s = self.shared.locked();
         let Some(session) = s.session.as_mut() else {
             return Ok(());
         };
+        let _call = self.shared.calling(Call::SetGeometry);
         session.live.set_geometry(geometry, raw)
     }
 
@@ -410,9 +562,14 @@ impl BackEndHandle {
         mut stats: Option<&mut BayerStats>,
     ) -> Result<LiveJob, BeMiss> {
         let Some(_turn) = self.shared.turns.acquire(self.member, JOB_TIMEOUT) else {
-            return Err(BeMiss::NotPosted);
+            // Said, not only skipped: which call holds the back end (the ISP's reason, the
+            // journal's line), and handled as a transient miss (the stream stays open).
+            return Err(BeMiss::Transient(format!(
+                "pisp: {}",
+                self.shared.busy(JOB_TIMEOUT)
+            )));
         };
-        let mut s = lock(&self.shared.state);
+        let mut s = self.shared.locked();
         let current_gen = self.shared.generation.load(Ordering::Acquire);
         if current_gen != self.generation {
             // The session was reopened by another camera; tell the caller to sync output pools.
@@ -421,7 +578,11 @@ impl BackEndHandle {
         let Some(session) = s.session.as_mut() else {
             return Err(BeMiss::Refused("the back end is not open".to_string()));
         };
-        if let Err(e) = session.live.set_geometry(geometry, raw.format()) {
+        let geometry_set = {
+            let _call = self.shared.calling(Call::SetGeometry);
+            session.live.set_geometry(geometry, raw.format())
+        };
+        if let Err(e) = geometry_set {
             return Err(BeMiss::Refused(format!("pisp: {e}")));
         }
 
@@ -431,16 +592,23 @@ impl BackEndHandle {
             s.next_job_id = s.next_job_id.wrapping_add(1).max(1);
             let session = s.session.as_mut().expect("checked open");
             let pass_stats = if attempt == 0 { stats.take() } else { None };
-            match session
-                .live
-                .post_with_stats(job_id, settings, exposure, raw, pass_stats)
-            {
+            let posted = {
+                let _call = self.shared.calling(Call::Post);
+                session
+                    .live
+                    .post_with_stats(job_id, settings, exposure, raw, pass_stats)
+            };
+            match posted {
                 Ok(()) => {}
                 Err(PispError::Busy(_)) => return Err(BeMiss::NotPosted),
                 Err(e) => return Err(BeMiss::Refused(format!("pisp: {e}"))),
             }
             self.left_out = session.live.left_out();
-            match session.live.wait_any() {
+            let ended = {
+                let _call = self.shared.calling(Call::Wait);
+                session.live.wait_any()
+            };
+            match ended {
                 Ok(Some(Ended::Done(job))) => return Ok(job),
                 Ok(Some(Ended::Refused {
                     reason,
@@ -470,6 +638,7 @@ impl BackEndHandle {
                 Err(e) => {
                     // Genuine stall or broken stream: stop and clear so a later try reopens it.
                     if let Some(broken) = s.session.take() {
+                        let _call = self.shared.calling(Call::Stop);
                         let _ = broken.live.stop();
                     }
                     self.shared.generation.fetch_add(1, Ordering::AcqRel);
@@ -483,7 +652,7 @@ impl BackEndHandle {
 
 impl Drop for BackEndHandle {
     fn drop(&mut self) {
-        self.shared.detach(self.member);
+        let _ = self.shared.detach(self.member);
     }
 }
 
@@ -544,6 +713,77 @@ mod tests {
         assert!(
             max_run <= 2,
             "expected fair alternation without starvation, got max consecutive run {max_run}: {log:?}"
+        );
+    }
+
+    fn shared_back_end() -> Arc<SharedBackEnd> {
+        let device = DeviceEntry {
+            index: 0,
+            name: "cam0-isp".to_string(),
+            driver: "pisp-be".to_string(),
+            tags: Vec::new(),
+            state: lemnos_client::DeviceState::Running,
+            health: lemnos_client::DeviceHealth::Ok,
+            reason: String::new(),
+            link: None,
+            jobs: Vec::new(),
+            refusal: Default::default(),
+        };
+        Arc::new(SharedBackEnd::new(
+            PathBuf::from("/nonexistent/lemnosd.sock"),
+            device,
+            Arc::new(|| Duration::ZERO),
+        ))
+    }
+
+    /// A camera leaving while the turn's holder is in a Lemnos call (here: held in `wait_any` for
+    /// four job timeouts) does not wait for the call: it gives up the turn after one
+    /// [`JOB_TIMEOUT`], is noted as leaving, and the holder takes it out as it lets go. A waiter
+    /// meanwhile is told which call holds the back end. Before, the leaving camera locked the
+    /// state behind the call and waited the whole call out.
+    #[test]
+    fn a_camera_leaving_while_the_holder_is_in_a_call_does_not_wait_for_the_call() {
+        let shared = shared_back_end();
+        {
+            let mut s = shared.locked();
+            s.attached.insert(1);
+            s.attached.insert(2);
+            shared.leave_if_empty(&mut s);
+        }
+        assert_eq!(shared.members(), 2);
+        let in_call = Arc::new(std::sync::Barrier::new(2));
+        let holder = {
+            let shared = Arc::clone(&shared);
+            let in_call = Arc::clone(&in_call);
+            thread::spawn(move || {
+                let _turn = shared.turns.acquire(1, JOB_TIMEOUT).expect("the turn");
+                let _state = shared.locked();
+                let _call = shared.calling(Call::Wait);
+                in_call.wait();
+                thread::sleep(JOB_TIMEOUT * 4);
+            })
+        };
+        in_call.wait();
+        assert_eq!(
+            shared.busy(JOB_TIMEOUT),
+            "back end busy: wait_any held it past 500 ms"
+        );
+
+        let started = Instant::now();
+        assert!(!shared.detach(2), "left without the turn");
+        let took = started.elapsed();
+        assert!(
+            took < JOB_TIMEOUT * 2,
+            "the leaving camera waited {took:?} for the holder's call"
+        );
+        assert_eq!(shared.members(), 2, "counted until the holder lets go");
+
+        holder.join().expect("the holder");
+        assert_eq!(shared.members(), 1, "taken out as the holder let go");
+        assert!(!shared.locked().attached.contains(&2));
+        assert_eq!(
+            shared.busy(JOB_TIMEOUT),
+            "back end busy: no call (the turn's holder is between calls) held it past 500 ms"
         );
     }
 
