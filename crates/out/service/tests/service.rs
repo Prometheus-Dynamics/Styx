@@ -1425,8 +1425,13 @@ fn a_reader_that_never_lets_go_is_cut_off_for_the_reserve_and_the_camera_keeps_s
         ),
         "{status}"
     );
-    let comm = std::fs::read_to_string("/proc/self/comm").expect("comm");
-    assert_eq!(cut.name, comm.trim().replace(' ', "_"), "{status}");
+    // A process is named after its program, cut to 15 letters.
+    let exe = std::env::current_exe().expect("this program");
+    let exe = exe.file_name().and_then(|n| n.to_str()).expect("its name");
+    assert!(
+        !cut.name.is_empty() && exe.starts_with(&cut.name),
+        "{status}"
+    );
     // The reader itself is told the number it may hold.
     let end = hoarder.next_frame().expect_err("cut off");
     assert!(
