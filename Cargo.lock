@@ -4588,6 +4588,7 @@ version = "2.0.2-dev"
 dependencies = [
  "lemnos-camera-sim",
  "styx-control-client",
+ "styx-control-proto",
  "styx-controls",
  "styx-counters",
  "styx-format",
@@ -4613,10 +4614,16 @@ dependencies = [
 name = "styx-control-client"
 version = "2.0.2-dev"
 dependencies = [
+ "styx-control-proto",
  "styx-controls",
- "styx-select",
- "styx-service",
  "tempfile",
+]
+
+[[package]]
+name = "styx-control-proto"
+version = "2.0.2-dev"
+dependencies = [
+ "styx-controls",
 ]
 
 [[package]]
@@ -5075,6 +5082,7 @@ dependencies = [
  "shm-ring-holds",
  "shm-sample-time",
  "styx-control-client",
+ "styx-control-proto",
  "styx-controls",
  "styx-format",
  "styx-frame",
@@ -5203,6 +5211,7 @@ dependencies = [
 name = "styx-select"
 version = "2.0.2-dev"
 dependencies = [
+ "styx-control-proto",
  "styx-controls",
  "styx-frame",
  "styx-lemnos",
@@ -5232,6 +5241,7 @@ dependencies = [
  "serde",
  "shm-ring",
  "styx-aaa",
+ "styx-control-proto",
  "styx-controller",
  "styx-controls",
  "styx-format",

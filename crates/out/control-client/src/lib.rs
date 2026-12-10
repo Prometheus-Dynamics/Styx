@@ -1,8 +1,8 @@
 //! A client of the camera service's control socket.
 //!
-//! The protocol is `styx-service`'s (its `control` module documents every request and answer);
-//! this crate speaks it and reads the answers with the service's own parsers, so a field the
-//! service adds later is skipped here rather than breaking a client.
+//! The protocol is `styx-service`'s (its `control` module documents every request and answer).
+//! This crate speaks it with styx-control-proto, which the service uses too, so a field the
+//! service adds later is skipped here rather than breaking a client. It links no camera code.
 //!
 //! - **One connection per request.** The service serves one connection at a time and hangs up on a
 //!   connection idle for 2 s, so a client that kept one open would hold every other client off and
@@ -34,45 +34,18 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use styx_controls::{Control, ControlValue};
-use styx_select::{ControlsInfo, DeviceInfo, Refusal, StandardInfo};
-use styx_service::control::{
-    CameraLine, ControlLine, ControlsAnswer, DeviceLine, Listing, MAX_ID, MAX_LINE, SWITCH_ANSWER,
-    Shown, parse_controls_answer, parse_isp_answer, parse_list, parse_mode_line,
-    parse_preview_answer, parse_range_line, parse_switch_answer,
+use styx_control_proto::request::{self, Unsendable};
+pub use styx_control_proto::request::{IspAsk, PreviewAsk};
+pub use styx_control_proto::{
+    Applied, IspAnswer, LastFrame, ModeEntry, ModeListing, PreviewAnswer, RangeEntry, SwitchAnswer,
 };
-pub use styx_service::control::{IspAnswer, ModeEntry, PreviewAnswer, RangeEntry, SwitchAnswer};
-
-/// A `modes` answer whole: the listed modes (or sizes) and a V4L2 node's size ranges.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ModeListing {
-    pub modes: Vec<ModeEntry>,
-    pub ranges: Vec<RangeEntry>,
-}
-
-/// The processed outputs asked of [`ControlClient::set_isp_outputs`]; a `None` field keeps the
-/// output in force.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct IspAsk<'a> {
-    /// Output 0's four-character code.
-    pub format: Option<&'a str>,
-    /// Output 0's size: `Some(None)` is the sensor's size (`size=raw`).
-    pub size: Option<Option<(u32, u32)>>,
-    /// Output 1: `Some(None)` turns it off; `Some(Some((fourcc, w, h)))` sets it.
-    pub second: Option<Option<(&'a str, u32, u32)>>,
-}
-
-/// Runtime preview settings asked of [`ControlClient::set_preview`]; `None` fields keep the
-/// current setting. Passing all `None` queries the active settings without changing them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PreviewAsk {
-    /// Preview frame-rate cap in milli-fps (`1..=120000`).
-    pub fps_milli: Option<u32>,
-    /// Maximum preview width in pixels (`16..=1920`).
-    pub max_width: Option<u32>,
-    /// JPEG quality (`1..=100`).
-    pub quality: Option<u8>,
-}
+use styx_control_proto::{
+    CameraLine, ControlLine, ControlsAnswer, ControlsInfo, DeviceInfo, DeviceLine, Listing,
+    Refusal, SWITCH_ANSWER, Shown, StandardInfo, parse_controls_answer, parse_frame_line,
+    parse_isp_answer, parse_list, parse_mode_line, parse_preview_answer, parse_range_line,
+    parse_switch_answer, parse_version_line,
+};
+use styx_controls::{Control, ControlValue};
 
 /// The most answer lines one request may have. A `controls` answer has one line per control and per
 /// menu entry: a webcam's is some 60 lines, a libcamera camera's a few hundred.
@@ -201,6 +174,16 @@ impl Error {
     }
 }
 
+impl From<Unsendable> for Error {
+    fn from(why: Unsendable) -> Self {
+        let kind = match why {
+            Unsendable::Malformed(_) => ErrorKind::Invalid,
+            Unsendable::Unsupported(_) => ErrorKind::Unsupported,
+        };
+        Self::new(kind, why.to_string())
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
@@ -208,18 +191,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-/// The answer to `frame <id>`: the last frame the camera made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LastFrame {
-    pub id: u64,
-    /// `CLOCK_MONOTONIC` nanoseconds.
-    pub timestamp_ns: u64,
-    /// The exposure the frame was made with, in microseconds (`None` when the line has none).
-    pub exposure_us: Option<u64>,
-    /// The analogue gain, in thousandths.
-    pub gain_milli: Option<u64>,
-}
 
 /// A client of one service's control socket. It holds no connection between calls.
 #[derive(Debug, Clone)]
@@ -268,12 +239,7 @@ impl ControlClient {
     /// Sends one request line and returns its answer lines, without the closing `ok`. An `err`
     /// answer is the [`Error`] of its text. The request must be one line the service takes.
     pub fn ask(&mut self, request: &str) -> Result<Vec<String>, Error> {
-        if request.len() > MAX_LINE || request.contains(['\n', '\r']) {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                format!("a request is one line of at most {MAX_LINE} bytes"),
-            ));
-        }
+        request::checked(request)?;
         if let Some(left) = self.retry_in() {
             return Err(Error::new(
                 ErrorKind::Unreachable,
@@ -315,12 +281,12 @@ impl ControlClient {
 
     /// Every camera the service has (`list`).
     pub fn list(&mut self) -> Result<Listing, Error> {
-        Ok(parse_list(&self.ask("list")?))
+        Ok(parse_list(&self.ask(request::LIST)?))
     }
 
     /// One camera's `list` line.
     pub fn camera(&mut self, id: &str) -> Result<CameraLine, Error> {
-        word(id, "camera id")?;
+        request::word(id, "camera id")?;
         self.list()?
             .cameras
             .into_iter()
@@ -335,8 +301,7 @@ impl ControlClient {
 
     /// A camera's controls (`controls <id>`) as the service's reader gives them.
     pub fn controls(&mut self, id: &str) -> Result<ControlsAnswer, Error> {
-        word(id, "camera id")?;
-        Ok(parse_controls_answer(&self.ask(&format!("controls {id}"))?))
+        Ok(parse_controls_answer(&self.ask(&request::controls(id)?)?))
     }
 
     /// A camera's controls read back into the in-process types, with the answer's `controls_seq`
@@ -353,8 +318,7 @@ impl ControlClient {
 
     /// Device control `device` (`getd`), in the device's units.
     pub fn device(&mut self, id: &str, device: u32) -> Result<DeviceInfo, Error> {
-        word(id, "camera id")?;
-        let lines = self.ask(&format!("getd {id} {device:#x}"))?;
+        let lines = self.ask(&request::getd(id, device)?)?;
         info_of(&parse_controls_answer(&lines))
             .1
             .device
@@ -373,16 +337,10 @@ impl ControlClient {
     /// until then the version stays 2.0. A service before 2.0 has no
     /// `version` request, and its refusal of an unknown request is the error.
     pub fn ipc_version(&mut self) -> Result<(u16, u16), Error> {
-        let lines = self.ask("version")?;
+        let lines = self.ask(request::VERSION)?;
         lines
             .iter()
-            .find_map(|line| {
-                let text = line
-                    .split_ascii_whitespace()
-                    .find_map(|w| w.strip_prefix("styx-ipc="))?;
-                let (major, minor) = text.split_once('.')?;
-                Some((major.parse().ok()?, minor.parse().ok()?))
-            })
+            .find_map(|line| parse_version_line(line))
             .ok_or_else(|| Error::new(ErrorKind::Protocol, "no styx-ipc in the version answer"))
     }
 
@@ -406,7 +364,7 @@ impl ControlClient {
         value: ControlValue,
         frame: u64,
     ) -> Result<Option<Applied>, Error> {
-        let text = value_text(value)?;
+        let text = request::value_text(value)?;
         self.set_named_applied(id, control.name(), &text, frame)
     }
 
@@ -432,18 +390,13 @@ impl ControlClient {
         value: &str,
         frame: u64,
     ) -> Result<Option<Applied>, Error> {
-        word(id, "camera id")?;
-        word(name, "control name")?;
-        word(value, "value")?;
-        let lines = self.ask(&format!("set {id} {name} {value} {frame}"))?;
+        let lines = self.ask(&request::set(id, name, value, frame)?)?;
         Ok(lines.iter().find_map(|line| Applied::parse(line)))
     }
 
     /// Sets device control `device` to `value`, in the device's units.
     pub fn set_device(&mut self, id: &str, device: u32, value: i64) -> Result<(), Error> {
-        word(id, "camera id")?;
-        self.ask(&format!("setd {id} {device:#x} {value}"))
-            .map(|_| ())
+        self.ask(&request::setd(id, device, value)?).map(|_| ())
     }
 
     /// Sets a float device control. A value that is not finite is the wrong kind.
@@ -451,29 +404,23 @@ impl ControlClient {
         if !value.is_finite() {
             return Err(Error::refusal(Refusal::Kind));
         }
-        word(id, "camera id")?;
-        self.ask(&format!(
-            "setd {id} {device:#x} {}",
-            styx_select::real_text(value)
-        ))
-        .map(|_| ())
+        self.ask(&request::setd_real(id, device, value)?)
+            .map(|_| ())
     }
 
     /// The camera's last frame (`frame <id>`). [`ErrorKind::NotFound`] before its first frame.
     pub fn frame(&mut self, id: &str) -> Result<LastFrame, Error> {
-        word(id, "camera id")?;
-        let lines = self.ask(&format!("frame {id}"))?;
+        let lines = self.ask(&request::frame(id)?)?;
         lines
             .iter()
-            .find_map(|line| parse_frame(line))
+            .find_map(|line| parse_frame_line(line))
             .ok_or_else(|| Error::new(ErrorKind::Protocol, "the answer has no frame line"))
     }
 
     /// The sensor's modes (`modes <id>`), the one in force marked `current`.
     pub fn modes(&mut self, id: &str) -> Result<Vec<ModeEntry>, Error> {
-        word(id, "camera id")?;
         Ok(self
-            .ask(&format!("modes {id}"))?
+            .ask(&request::modes(id)?)?
             .iter()
             .filter_map(|line| parse_mode_line(line))
             .collect())
@@ -483,8 +430,7 @@ impl ControlClient {
     /// (stepwise or continuous: a size on the range's step grid is the node's). [`Self::modes`]
     /// leaves the ranges out.
     pub fn mode_listing(&mut self, id: &str) -> Result<ModeListing, Error> {
-        word(id, "camera id")?;
-        let lines = self.ask(&format!("modes {id}"))?;
+        let lines = self.ask(&request::modes(id)?)?;
         Ok(ModeListing {
             modes: lines.iter().filter_map(|l| parse_mode_line(l)).collect(),
             ranges: lines.iter().filter_map(|l| parse_range_line(l)).collect(),
@@ -504,21 +450,12 @@ impl ControlClient {
         fps_milli: u32,
         format: Option<&str>,
     ) -> Result<SwitchAnswer, Error> {
-        word(id, "camera id")?;
-        let mut request = format!("mode {id} {width}x{height}");
-        if fps_milli != 0 {
-            request.push_str(&format!("@{}.{:03}", fps_milli / 1000, fps_milli % 1000));
-        }
-        if let Some(format) = format {
-            word(format, "format")?;
-            request.push(' ');
-            request.push_str(format);
-        }
+        let line = request::mode(id, width, height, fps_milli, format)?;
         let wait = self
             .options
             .timeout
             .max(SWITCH_ANSWER + Duration::from_secs(1));
-        let lines = self.ask_within(&request, wait)?;
+        let lines = self.ask_within(&line, wait)?;
         lines
             .iter()
             .find_map(|line| parse_switch_answer(line))
@@ -531,36 +468,12 @@ impl ControlClient {
     /// once as `pending` while the processed stream is not running. A refusal is an `Error` with
     /// the service's reason, and nothing changes.
     pub fn set_isp_outputs(&mut self, id: &str, ask: &IspAsk<'_>) -> Result<IspAnswer, Error> {
-        word(id, "camera id")?;
-        let mut request = format!("isp {id}");
-        if let Some(format) = ask.format {
-            word(format, "format")?;
-            request.push_str(&format!(" format={format}"));
-        }
-        match ask.size {
-            Some(Some((w, h))) => request.push_str(&format!(" size={w}x{h}")),
-            Some(None) => request.push_str(" size=raw"),
-            None => {}
-        }
-        match ask.second {
-            Some(Some((format, w, h))) => {
-                word(format, "format")?;
-                request.push_str(&format!(" second={format}:{w}x{h}"));
-            }
-            Some(None) => request.push_str(" second=off"),
-            None => {}
-        }
-        if request == format!("isp {id}") {
-            return Err(Error::new(
-                ErrorKind::Invalid,
-                "isp needs at least one of format, size and second",
-            ));
-        }
+        let line = request::isp(id, ask)?;
         let wait = self
             .options
             .timeout
             .max(SWITCH_ANSWER + Duration::from_secs(1));
-        let lines = self.ask_within(&request, wait)?;
+        let lines = self.ask_within(&line, wait)?;
         lines
             .iter()
             .find_map(|line| parse_isp_answer(line))
@@ -571,18 +484,7 @@ impl ControlClient {
     /// [max_width=..] [quality=..]`) without restarting the service or dropping subscribers.
     /// Passing all `None` reads the active settings.
     pub fn set_preview(&mut self, id: &str, ask: &PreviewAsk) -> Result<PreviewAnswer, Error> {
-        word(id, "camera id")?;
-        let mut request = format!("set_preview {id}");
-        if let Some(fps) = ask.fps_milli {
-            request.push_str(&format!(" fps_milli={fps}"));
-        }
-        if let Some(w) = ask.max_width {
-            request.push_str(&format!(" max_width={w}"));
-        }
-        if let Some(q) = ask.quality {
-            request.push_str(&format!(" quality={q}"));
-        }
-        let lines = self.ask(&request)?;
+        let lines = self.ask(&request::set_preview(id, ask)?)?;
         lines
             .iter()
             .find_map(|line| parse_preview_answer(line))
@@ -591,14 +493,12 @@ impl ControlClient {
 
     /// Starts the camera by hand.
     pub fn start(&mut self, id: &str) -> Result<(), Error> {
-        word(id, "camera id")?;
-        self.ask(&format!("start {id}")).map(|_| ())
+        self.ask(&request::start(id)?).map(|_| ())
     }
 
     /// Stops the camera by hand (the manual off).
     pub fn stop(&mut self, id: &str) -> Result<(), Error> {
-        word(id, "camera id")?;
-        self.ask(&format!("stop {id}")).map(|_| ())
+        self.ask(&request::stop(id)?).map(|_| ())
     }
 
     /// Waits until the camera's `controls_seq` is other than `seen` (the `seq` of the last
@@ -614,7 +514,7 @@ impl ControlClient {
         seen: u64,
         timeout: Duration,
     ) -> Result<Option<u64>, Error> {
-        word(id, "camera id")?;
+        request::word(id, "camera id")?;
         let deadline = Instant::now() + timeout;
         let mut answered = false;
         let mut last_error = None;
@@ -727,35 +627,6 @@ fn io(e: io::Error) -> Error {
     }
 }
 
-/// A word that goes into a request: no white space or control character, and an id no longer
-/// than the service takes.
-fn word<'a>(text: &'a str, what: &str) -> Result<&'a str, Error> {
-    if text.is_empty()
-        || text.len() > MAX_ID
-        || text.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(Error::new(
-            ErrorKind::Invalid,
-            format!("{what} {text:?} cannot be sent: one word of at most {MAX_ID} bytes"),
-        ));
-    }
-    Ok(text)
-}
-
-/// The wire text of a control value, as `set` takes it. A crop is not set by text.
-pub fn value_text(value: ControlValue) -> Result<String, Error> {
-    match value {
-        ControlValue::Auto => Ok("auto".to_string()),
-        ControlValue::Manual(v) => Ok(v.to_string()),
-        ControlValue::Flag(true) => Ok("on".to_string()),
-        ControlValue::Flag(false) => Ok("off".to_string()),
-        ControlValue::Crop(_) => Err(Error::new(
-            ErrorKind::Unsupported,
-            "a crop is not set through the control socket",
-        )),
-    }
-}
-
 /// A `controls` answer as the in-process types, with its count (0 when it has none).
 pub fn info_of(answer: &ControlsAnswer) -> (u64, ControlsInfo) {
     let info = ControlsInfo {
@@ -789,33 +660,6 @@ pub fn value_of(answer: &ControlsAnswer, control: Control) -> Result<ControlValu
             format!("control {} has non-integer value {text}", control.name()),
         )),
     }
-}
-
-fn parse_frame(line: &str) -> Option<LastFrame> {
-    let mut words = line.split_ascii_whitespace();
-    if words.next()? != "frame" {
-        return None;
-    }
-    let (mut id, mut timestamp_ns, mut exposure_us, mut gain_milli) = (None, None, None, None);
-    for word in words {
-        let Some((key, value)) = word.split_once('=') else {
-            continue;
-        };
-        let number = value.parse::<u64>().ok();
-        match key {
-            "id" => id = number,
-            "timestamp_ns" => timestamp_ns = number,
-            "exposure_us" => exposure_us = number,
-            "gain_milli" => gain_milli = number,
-            _ => {}
-        }
-    }
-    Some(LastFrame {
-        id: id?,
-        timestamp_ns: timestamp_ns?,
-        exposure_us,
-        gain_milli,
-    })
 }
 
 fn control_of(name: &str) -> Option<Control> {
@@ -886,7 +730,7 @@ mod tests {
 
     #[test]
     fn the_services_refusals_have_the_kinds_of_the_in_process_check() {
-        use styx_select::Access;
+        use styx_control_proto::Access;
         for (text, refused) in [
             (
                 "OutOfRange { min: 1000, max: 15938, value: 16000 }",
@@ -966,7 +810,7 @@ mod tests {
         let gain = info.standard(Control::Gain).expect("gain");
         assert_eq!(
             gain.range,
-            Some(styx_select::Span::Manual {
+            Some(styx_control_proto::Span::Manual {
                 min: 1_000,
                 max: 15_938
             })
@@ -983,31 +827,26 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_line_is_read_and_others_are_not() {
-        assert_eq!(
-            parse_frame("frame id=7 timestamp_ns=99 exposure_us=5000 gain_milli=2000 later=1"),
-            Some(LastFrame {
-                id: 7,
-                timestamp_ns: 99,
-                exposure_us: Some(5000),
-                gain_milli: Some(2000)
-            })
-        );
-        assert_eq!(parse_frame("frame timestamp_ns=99"), None);
-        assert_eq!(parse_frame("camera x"), None);
-    }
-
-    #[test]
     fn words_that_could_add_a_request_are_refused() {
-        for bad in ["", "a b", "a\nlist", "a\r", "a\tb", &"x".repeat(MAX_ID + 1)] {
+        for bad in [
+            "",
+            "a b",
+            "a\nlist",
+            "a\r",
+            "a\tb",
+            &"x".repeat(styx_control_proto::MAX_ID + 1),
+        ] {
             assert_eq!(
-                word(bad, "camera id").map_err(|e| e.kind),
+                request::word(bad, "camera id").map_err(|e| Error::from(e).kind),
                 Err(ErrorKind::Invalid),
                 "{bad:?}"
             );
         }
-        assert_eq!(word("lemnos:sensor0", "camera id"), Ok("lemnos:sensor0"));
-        assert_eq!(word("/dev/video2", "camera id"), Ok("/dev/video2"));
+        assert_eq!(
+            request::word("lemnos:sensor0", "camera id"),
+            Ok("lemnos:sensor0")
+        );
+        assert_eq!(request::word("/dev/video2", "camera id"), Ok("/dev/video2"));
     }
 
     #[test]
@@ -1023,69 +862,5 @@ mod tests {
         );
         assert_eq!(client.options().poll, MIN_POLL);
         assert_eq!(client.options().retry_cap, Duration::from_secs(2));
-    }
-}
-
-/// A `set` the service applied at the nearest bound of what the mode allows now, from its
-/// `applied <control>=<value> asked=<value> clamp=<ceiling|floor> effective=<lo>..<hi>` line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Applied {
-    /// The control's name.
-    pub control: String,
-    /// The value applied, in the control's unit.
-    pub value: u32,
-    /// The value asked for.
-    pub asked: u32,
-    /// `ceiling` or `floor`.
-    pub clamp: String,
-    /// What the mode allows now.
-    pub effective: (u32, u32),
-}
-
-impl Applied {
-    /// Reads an `applied` line; `None` for any other line.
-    pub fn parse(line: &str) -> Option<Self> {
-        let mut words = line.strip_prefix("applied ")?.split(' ');
-        let (control, value) = words.next()?.split_once('=')?;
-        let mut applied = Applied {
-            control: control.to_string(),
-            value: value.parse().ok()?,
-            asked: 0,
-            clamp: String::new(),
-            effective: (0, 0),
-        };
-        for word in words {
-            match word.split_once('=')? {
-                ("asked", v) => applied.asked = v.parse().ok()?,
-                ("clamp", v) => applied.clamp = v.to_string(),
-                ("effective", v) => {
-                    let (lo, hi) = v.split_once("..")?;
-                    applied.effective = (lo.parse().ok()?, hi.parse().ok()?);
-                }
-                _ => {}
-            }
-        }
-        Some(applied)
-    }
-}
-
-#[cfg(test)]
-mod applied_tests {
-    use super::Applied;
-
-    #[test]
-    fn an_applied_line_reads_back_and_other_lines_do_not() {
-        assert_eq!(
-            Applied::parse("applied exposure=8099 asked=157709 clamp=ceiling effective=9..8099"),
-            Some(Applied {
-                control: "exposure".to_string(),
-                value: 8099,
-                asked: 157_709,
-                clamp: "ceiling".to_string(),
-                effective: (9, 8099),
-            })
-        );
-        assert_eq!(Applied::parse("ok"), None);
-        assert_eq!(Applied::parse("applied nonsense"), None);
     }
 }

@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use styx_control_client::{ControlClient, Error, ErrorKind, Options};
+use styx_control_proto::parse_controls_answer;
 use styx_controls::{Control, ControlValue};
 use styx_select::{ControlsInfo, Refusal};
-use styx_service::control::parse_controls_answer;
 
 use crate::status::{
     E_ACCESS, E_INVALID, E_IO, E_NOT_FOUND, E_PROTOCOL, E_RANGE, E_STOPPED, E_UNSUPPORTED, Fail,
@@ -70,7 +70,7 @@ fn fail(error: Error) -> Fail {
 /// The cameras of a `list` answer, read by the service's own reader (unknown lines and fields are
 /// skipped there).
 pub(crate) fn entries(lines: &[String]) -> Vec<Entry> {
-    styx_service::control::parse_list(lines)
+    styx_control_proto::parse_list(lines)
         .cameras
         .into_iter()
         .map(|cam| Entry {
@@ -83,7 +83,7 @@ pub(crate) fn entries(lines: &[String]) -> Vec<Entry> {
 
 /// The wire text of a control value, as `set` takes it.
 pub(crate) fn value_text(value: ControlValue) -> Res<String> {
-    styx_control_client::value_text(value).map_err(fail)
+    styx_control_proto::request::value_text(value).map_err(|e| fail(e.into()))
 }
 
 /// A camera's refusal of a value, as a status: the same statuses the service's refusal text maps

@@ -19,12 +19,13 @@ styx-lemnos = { path = "../../core/lemnos" }
 styx-native = { path = "../../camera/native" }
 styx-native-run = { path = "../../camera/native-run" }
 styx-select = { path = "../../camera/select" }
-styx-service = { path = "../../out/service" }
+styx-control-proto = { path = "../../out/control-proto" }
 styx-control-client = { path = "../../out/control-client" }
 styx-socket = { path = "../../out/socket" }
 styx-counters = { path = "../../tools/counters" }
 
 [dev-dependencies]
+styx-service = { path = "../../out/service" }
 lemnos-camera-sim = { workspace = true }
 tempfile = { workspace = true }
 

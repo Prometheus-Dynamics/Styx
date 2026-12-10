@@ -1,4 +1,5 @@
-//! A camera's controls as the camera has them: what [`Capture::controls_info`] answers.
+//! A camera's controls as the camera has them: what styx-select's `Capture::controls_info`
+//! answers, and what a `controls` answer is read back into.
 //!
 //! Two lists, both from the camera, never from a generic table:
 //!
@@ -14,8 +15,6 @@
 //!
 //! What a backend cannot say is `None` (shown as `unknown`): no range, step or default is ever made
 //! up. Built when the camera opens and when its controls change, never per frame.
-//!
-//! [`Capture::controls_info`]: crate::Capture::controls_info
 
 use styx_controls::{Control, ControlValue, DeviceKind, Rect};
 

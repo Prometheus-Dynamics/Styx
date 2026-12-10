@@ -6,12 +6,11 @@
 
 use serde::{Deserialize, Serialize};
 use styx_control_client::{Error as ControlError, ErrorKind, IspAsk, ModeListing, PreviewAsk};
-use styx_controls::{ControlValue, DeviceKind};
-use styx_select::{Access, Span};
-use styx_service::control::{
-    CameraLine, ControlLine, ControlsAnswer, CopyLine, DeviceLine, IspAnswer, Listing, ModeEntry,
-    PreviewAnswer, RangeEntry, Shown, SwitchAnswer,
+use styx_control_proto::{
+    Access, CameraLine, ControlLine, ControlsAnswer, CopyLine, DeviceLine, IspAnswer, Listing,
+    ModeEntry, PreviewAnswer, RangeEntry, Shown, Span, SwitchAnswer,
 };
+use styx_controls::{ControlValue, DeviceKind};
 
 /// Resource kind for a mirrored Styx camera.
 pub const RESOURCE_KIND: &str = "styx.camera";

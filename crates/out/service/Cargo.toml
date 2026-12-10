@@ -9,6 +9,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+styx-control-proto = { path = "../control-proto" }
 styx-controls = { path = "../../core/controls" }
 styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame" }

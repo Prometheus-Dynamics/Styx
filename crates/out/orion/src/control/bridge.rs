@@ -10,7 +10,7 @@ use orion::actions::{ActionDecl, Admits, Outcome, Policy, Registration, Request,
 use orion::provider::{Resource, ResourceState};
 use orion::topics::{Field, FieldId, FieldType, OnSubscribe, Publisher, SampleTime, TopicDecl};
 use styx_control_client::{ControlClient, Options as ControlOptions};
-use styx_service::control::CameraLine;
+use styx_control_proto::CameraLine;
 
 use crate::control::record::RecordingManager;
 use crate::control::wire::{

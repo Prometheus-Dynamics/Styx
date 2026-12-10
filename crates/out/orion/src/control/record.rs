@@ -23,9 +23,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use orion::actions::Outcome;
+use styx_control_proto::CameraLine;
 use styx_controls::FrameMetadata;
 use styx_record::{FileSink, QueuedRecorder, RecordingHeader, SyncMode, WriteBehind};
-use styx_service::control::CameraLine;
 use styx_socket::{ReadError, Reader};
 
 use crate::control::wire::{RecordStatusReply, StreamKind, code};

@@ -353,6 +353,11 @@ The rate, width and quality change while the camera runs, with no restart: `set_
 
 `styx-capi`'s service source uses it.
 
+It links no camera code: below it are `styx-control-proto` and `styx-controls` alone. A program
+with a connection of its own (an async one, say) can use `styx-control-proto` by itself: `request`
+writes each request line, `answer` reads each answer into types, and `info` is a camera's controls
+as types. The service reads and writes the protocol with the same crate.
+
 ## Calibration: `styx-tune`
 
 Raw captures of standard targets go in, and a tuning file the tuning search finds comes out

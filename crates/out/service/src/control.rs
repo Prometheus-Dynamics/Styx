@@ -88,7 +88,7 @@ use std::fmt::{self, Write as _};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -96,23 +96,18 @@ use std::time::Duration;
 use lemnos_linux_sys::poll::{POLLIN, poll_one};
 use lemnos_linux_sys::unix::peer_cred;
 
+/// Reading the answers this module writes: the client's side of the protocol.
+pub use styx_control_proto::answer::*;
+use styx_control_proto::request::parse_value;
+pub use styx_control_proto::{MAX_ID, MAX_LINE, MAX_TOKENS, SWITCH_ANSWER};
 use styx_controls::{Control, ControlValue, DeviceKind, Rect, Update};
 use styx_lemnos::{LayoutRefusal, SharedLayout};
-use styx_select::{
-    Access, DeviceInfo, MenuEntry, Real, RealValues, RectValues, Refusal, Span, StandardInfo,
-    parse_real, real_text,
-};
+use styx_select::{DeviceInfo, Real, Refusal, Span, StandardInfo, parse_real, real_text};
 
 use crate::claims::{Caller, Change};
 use crate::service::Shared;
 use crate::slot::{CameraStatus, Command, Slot};
 
-/// The longest request line, in bytes, newline excluded.
-pub const MAX_LINE: usize = 256;
-/// The most words in a request.
-pub const MAX_TOKENS: usize = 8;
-/// The longest camera id a request may name.
-pub const MAX_ID: usize = 128;
 /// How long a connection may sit idle (a test may shorten it: `Service::set_control_idle`), and
 /// how long a camera may take to answer a `set`.
 pub(crate) const IDLE: Duration = Duration::from_secs(2);
@@ -130,10 +125,6 @@ static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
 
 /// Connections served at once. One more is answered `err` and closed.
 pub const MAX_CONNECTIONS: usize = 8;
-/// How long a `mode` request waits for the camera's answer: the new mode's start, or its return
-/// to the mode before (the worker bounds the start, `mode::START_BOUND` plus the mode's frame
-/// period, after the camera opens).
-pub const SWITCH_ANSWER: Duration = Duration::from_secs(20);
 
 struct ControlQueue {
     streams: VecDeque<UnixStream>,
@@ -1312,18 +1303,6 @@ fn rect_text(rect: Rect) -> String {
     format!("{},{},{}x{}", rect.x, rect.y, rect.width, rect.height)
 }
 
-fn parse_rect(text: &str) -> Option<Rect> {
-    let (x, rest) = text.split_once(',')?;
-    let (y, size) = rest.split_once(',')?;
-    let (width, height) = size.split_once('x')?;
-    Some(Rect {
-        x: x.parse().ok()?,
-        y: y.parse().ok()?,
-        width: width.parse().ok()?,
-        height: height.parse().ok()?,
-    })
-}
-
 /// A device line's min, max, default, effective and value as text, in the control's own form: an
 /// integer, a real (`real_text`), or a rectangle (`rect_text`).
 fn device_numbers(info: &DeviceInfo) -> [String; 5] {
@@ -1411,29 +1390,6 @@ fn device_lines(info: &DeviceInfo, test_pattern_labels: &[String]) -> Vec<String
     out
 }
 
-const KINDS: [(DeviceKind, &str); 9] = [
-    (DeviceKind::Integer, "integer"),
-    (DeviceKind::Integer64, "integer64"),
-    (DeviceKind::Boolean, "boolean"),
-    (DeviceKind::Menu, "menu"),
-    (DeviceKind::Bitmask, "bitmask"),
-    (DeviceKind::Button, "button"),
-    (DeviceKind::Other, "other"),
-    (DeviceKind::Float, "float"),
-    (DeviceKind::Rect, "rect"),
-];
-
-fn kind_name(kind: DeviceKind) -> &'static str {
-    KINDS
-        .iter()
-        .find(|(k, _)| *k == kind)
-        .map_or("other", |(_, name)| name)
-}
-
-pub(crate) fn kind_named(name: &str) -> Option<DeviceKind> {
-    KINDS.iter().find(|(_, n)| *n == name).map(|(k, _)| *k)
-}
-
 /// A `setd` value as the control takes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DeviceSet {
@@ -1462,14 +1418,6 @@ fn device_set(control: &DeviceInfo, text: &str) -> Result<DeviceSet, String> {
         .map_err(|_| "the value must be a number".to_string())?;
     control.check(value).map_err(|r| r.to_string())?;
     Ok(DeviceSet::Integer(value))
-}
-
-/// A device control id: decimal, or hex with `0x`.
-fn parse_device_id(text: &str) -> Option<u32> {
-    match text.strip_prefix("0x") {
-        Some(hex) => u32::from_str_radix(hex, 16).ok(),
-        None => text.parse().ok(),
-    }
 }
 
 fn frame(slot: &Slot) -> Vec<String> {
@@ -2036,472 +1984,6 @@ fn camera_line(status: &CameraStatus) -> String {
     out
 }
 
-// Reading the answers: the client side of this protocol, next to the formatting above. A client
-// (the C surface, the measure tool) uses these instead of splitting the lines itself. Unknown line
-// kinds and unknown fields are skipped, so a later addition to the service does not break an older
-// client. A field the line does not carry, or carries as `-`, is `None`.
-
-/// One line of a `modes` answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModeEntry {
-    pub index: u16,
-    pub width: u32,
-    pub height: u32,
-    /// The rate of the mode's shortest frame, in milli-fps; 0 when not known (`-`: a V4L2 size
-    /// whose driver gives no interval).
-    pub max_fps_milli: u32,
-    /// The bit depth; 0 when not known (`-`: a compressed V4L2 format).
-    pub bits: u8,
-    /// The frame format (`None` when the service writes `none`).
-    pub format: Option<String>,
-    /// The mode in force.
-    pub current: bool,
-}
-
-/// Reads a `mode <i> <W>x<H> max_fps=.. bits=.. format=..[ current]` line; `None` for another.
-pub fn parse_mode_line(line: &str) -> Option<ModeEntry> {
-    let mut words = line.split_ascii_whitespace();
-    if words.next()? != "mode" {
-        return None;
-    }
-    let index = words.next()?.parse().ok()?;
-    let (w, h) = words.next()?.split_once('x')?;
-    let mut entry = ModeEntry {
-        index,
-        width: w.parse().ok()?,
-        height: h.parse().ok()?,
-        max_fps_milli: 0,
-        bits: 0,
-        format: None,
-        current: false,
-    };
-    for word in words {
-        match word.split_once('=') {
-            // `-`: not known (a V4L2 node that gives no interval, a compressed format).
-            Some(("max_fps", "-")) | Some(("bits", "-")) => {}
-            Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
-            Some(("bits", v)) => entry.bits = v.parse().ok()?,
-            Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
-            None if word == "current" => entry.current = true,
-            _ => {}
-        }
-    }
-    Some(entry)
-}
-
-/// A `range` line of `modes`: a V4L2 node's stepwise or continuous sizes in one format (a
-/// continuous range has a step of 1). A size inside it on its step grid is the node's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RangeEntry {
-    pub index: u16,
-    pub min: (u32, u32),
-    pub max: (u32, u32),
-    pub step: (u32, u32),
-    /// The rate of the shortest interval at the smallest size, in milli-fps; 0 when not known.
-    pub max_fps_milli: u32,
-    /// Significant bits per sample; 0 when not known.
-    pub bits: u8,
-    pub format: Option<String>,
-    /// The size in force is in this range.
-    pub current: bool,
-}
-
-/// Reads a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=..[
-/// current]` line; `None` for another.
-pub fn parse_range_line(line: &str) -> Option<RangeEntry> {
-    let mut words = line.split_ascii_whitespace();
-    if words.next()? != "range" {
-        return None;
-    }
-    let index = words.next()?.parse().ok()?;
-    let size = |w: &str| -> Option<(u32, u32)> {
-        let (a, b) = w.split_once('x')?;
-        Some((a.parse().ok()?, b.parse().ok()?))
-    };
-    let mut entry = RangeEntry {
-        index,
-        min: size(words.next()?)?,
-        max: size(words.next()?)?,
-        step: (1, 1),
-        max_fps_milli: 0,
-        bits: 0,
-        format: None,
-        current: false,
-    };
-    for word in words {
-        match word.split_once('=') {
-            Some(("step", v)) => entry.step = size(v)?,
-            Some(("max_fps", "-")) | Some(("bits", "-")) => {}
-            Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
-            Some(("bits", v)) => entry.bits = v.parse().ok()?,
-            Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
-            None if word == "current" => entry.current = true,
-            _ => {}
-        }
-    }
-    Some(entry)
-}
-
-/// `a.bbb` frames a second as milli-fps.
-fn milli_of(text: &str) -> Option<u32> {
-    let (whole, frac) = text.split_once('.').unwrap_or((text, "0"));
-    let frac: u32 = format!("{frac:0<3}").get(..3)?.parse().ok()?;
-    whole
-        .parse::<u32>()
-        .ok()?
-        .checked_mul(1000)?
-        .checked_add(frac)
-}
-
-/// The answer line to a `mode` switch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SwitchAnswer {
-    /// The camera was not streaming: its next start takes the mode (`pending`).
-    pub pending: bool,
-    /// The sensor mode chosen (`None` when pending, or when the backend has no mode index).
-    pub mode: Option<u16>,
-    pub width: u32,
-    pub height: u32,
-    /// The rate the mode runs at (switched) or the rate asked (pending), in milli-fps.
-    pub fps_milli: Option<u32>,
-    pub format: Option<String>,
-    /// The new producer's generation on the frame socket (`None` when not publishing).
-    pub generation: Option<u64>,
-    /// The 3A loop's start: `seeded`, `cold` or `off` (`None` when pending).
-    pub aaa: Option<String>,
-}
-
-/// Reads a `switched ...` or `pending ...` line; `None` for another.
-pub fn parse_switch_answer(line: &str) -> Option<SwitchAnswer> {
-    let mut words = line.split_ascii_whitespace();
-    let pending = match words.next()? {
-        "switched" => false,
-        "pending" => true,
-        _ => return None,
-    };
-    let mut answer = SwitchAnswer {
-        pending,
-        mode: None,
-        width: 0,
-        height: 0,
-        fps_milli: None,
-        format: None,
-        generation: None,
-        aaa: None,
-    };
-    for word in words {
-        let Some((key, value)) = word.split_once('=') else {
-            continue;
-        };
-        let text = (value != "-" && value != "none").then(|| value.to_string());
-        match key {
-            "mode" => answer.mode = value.parse().ok(),
-            "size" => {
-                let (w, h) = value.split_once('x')?;
-                answer.width = w.parse().ok()?;
-                answer.height = h.parse().ok()?;
-            }
-            "fps" => answer.fps_milli = milli_of(value),
-            "format" => answer.format = text,
-            "generation" => answer.generation = value.parse().ok(),
-            "aaa" => answer.aaa = text,
-            _ => {}
-        }
-    }
-    Some(answer)
-}
-
-/// The answer line to an `isp` output change.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IspAnswer {
-    /// `changed` (the new outputs run), `unchanged` (nothing differed) or `pending` (the processed
-    /// stream was not running; its next start takes them).
-    pub state: String,
-    /// Output 0: `<fourcc>:<W>x<H>`, or `<fourcc>:raw` for the sensor's size.
-    pub output0: String,
-    /// Output 1, `None` when off.
-    pub output1: Option<String>,
-    /// The new producers' generations on the processed sockets, output 0 first (empty unless
-    /// changed).
-    pub generations: Vec<u64>,
-    /// The 3A loop across the change: `kept` or `off` (`None` unless changed).
-    pub aaa: Option<String>,
-}
-
-/// Reads an `isp-changed ...`, `unchanged ...` or `pending ...` line; `None` for another.
-pub fn parse_isp_answer(line: &str) -> Option<IspAnswer> {
-    let mut words = line.split_ascii_whitespace();
-    let state = match words.next()? {
-        "isp-changed" => "changed",
-        "unchanged" => "unchanged",
-        "pending" => "pending",
-        _ => return None,
-    };
-    let mut answer = IspAnswer {
-        state: state.to_string(),
-        output0: String::new(),
-        output1: None,
-        generations: Vec::new(),
-        aaa: None,
-    };
-    for word in words {
-        let Some((key, value)) = word.split_once('=') else {
-            continue;
-        };
-        match key {
-            "output0" => answer.output0 = value.to_string(),
-            "output1" => answer.output1 = (value != "off").then(|| value.to_string()),
-            "generation" => {
-                answer.generations = value.split(',').filter_map(|g| g.parse().ok()).collect();
-            }
-            "aaa" => answer.aaa = Some(value.to_string()),
-            _ => {}
-        }
-    }
-    (!answer.output0.is_empty()).then_some(answer)
-}
-
-/// The answer line to `set_preview`: the active preview topic and tuning.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreviewAnswer {
-    pub topic: String,
-    pub fps_milli: u32,
-    pub max_width: u32,
-    pub quality: u8,
-}
-
-/// Reads a `preview topic=.. fps_milli=.. max_width=.. quality=..` line; `None` for another.
-pub fn parse_preview_answer(line: &str) -> Option<PreviewAnswer> {
-    let mut words = line.split_ascii_whitespace();
-    if words.next()? != "preview" {
-        return None;
-    }
-    let (mut topic, mut fps_milli, mut max_width, mut quality) = (None, None, None, None);
-    for word in words {
-        let Some((key, value)) = word.split_once('=') else {
-            continue;
-        };
-        match key {
-            "topic" => topic = Some(value.to_string()),
-            "fps_milli" => fps_milli = value.parse().ok(),
-            "max_width" => max_width = value.parse().ok(),
-            "quality" => quality = value.parse().ok(),
-            _ => {}
-        }
-    }
-    Some(PreviewAnswer {
-        topic: topic.filter(|t| !t.is_empty())?,
-        fps_milli: fps_milli?,
-        max_width: max_width?,
-        quality: quality?,
-    })
-}
-
-/// One `camera <id> key=value ...` line of a `list` answer.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CameraLine {
-    pub id: String,
-    /// The camera's state word (`streaming`, `backoff`, ...).
-    pub state: Option<String>,
-    /// The owning backend (`native`, `libcamera`, `v4l2`), `None` before a scan lists it.
-    pub owner: Option<String>,
-    /// The camera's frame socket, when it is publishing.
-    pub socket: Option<PathBuf>,
-    pub frames: Option<u64>,
-    pub last_id: Option<u64>,
-    /// The publish state as one word (`waiting`, `publishing`, `not-publishable_(why)`).
-    pub publish: Option<String>,
-    /// The health as one word, as the service writes it (spaces are `_`).
-    pub health: Option<String>,
-    pub readers: Option<u64>,
-    pub published: Option<u64>,
-    /// The rate asked for, in milli-fps (`None` when nothing asks for one).
-    pub requested_milli: Option<u32>,
-    /// The backend's reported rate, in milli-fps (`None` when unknown).
-    pub achieved_milli: Option<u32>,
-    /// The achieved rate in the last frame's metadata, in milli-fps.
-    pub achieved_meta_milli: Option<u32>,
-    /// The rate measured from the capture timestamps, in milli-fps.
-    pub measured_milli: Option<u32>,
-    pub rate_clamped: Option<bool>,
-    /// Why the rates differ, as the service writes it (one word: spaces are `_`).
-    pub rate_reason: Option<String>,
-    /// The producer's state as one word: `running`, `retrying:<since_ns>` or `held:<since_ns>`.
-    pub producer: Option<String>,
-    /// The layout refusal in force, as its values (`layout_refused=<ring|marks>:<found>:<expected>`).
-    pub layout_refused: Option<LayoutRefusal>,
-    /// The fault code of the camera's last failure (the Daedalus fault table's number).
-    pub fault: Option<u32>,
-    /// The configured keep window (`keep=`), the most the window grows to.
-    pub keep: Option<u64>,
-    /// The keep window in force now (`kept=`).
-    pub kept: Option<u64>,
-    /// The raw ring's buffers, the reserve the camera keeps of them, and the frames the producer
-    /// gave back from its keep window (`buffers=`, `reserve=`, `reclaimed=`).
-    pub buffers: Option<u64>,
-    pub reserve: Option<u64>,
-    pub reclaimed: Option<u64>,
-    /// Readers cut off for the reserve (`reserve_cuts=`).
-    pub reserve_cuts: Option<u64>,
-    /// The mode in force: its index (`mode=`, `None` for a V4L2 format with no index), format,
-    /// bits, why it was picked (one word) and its text (spaces are `_`).
-    pub mode: Option<u16>,
-    pub format: Option<String>,
-    pub bits: Option<u8>,
-    pub mode_reason: Option<String>,
-    pub mode_text: Option<String>,
-    /// Publishes on which the reserve could not be kept (`bound_unmet=`) even after every holder of
-    /// the frame was cut off, adopters included. Zero on a working ring.
-    pub bound_unmet: Option<u64>,
-    /// Frame-stream discontinuities: each lost resume (the camera was bound again and the sequence
-    /// restarts). Not gaps: `skipped` does not count them.
-    pub discontinuities: Option<u64>,
-    /// The device contract another build's that refuses the camera, by name (`contract_mismatch=`).
-    pub contract_mismatch: Option<String>,
-    /// The camera's controls count (`controls_seq=`): read `controls` again when it moves.
-    pub controls_seq: Option<u64>,
-    /// Who the camera is claimed for (`claimed_by=`).
-    pub claimed_by: Option<String>,
-    /// The mode asked at run time (`mode_asked=`, `<W>x<H>[@fps][_format]`), `None` for the
-    /// config's.
-    pub mode_asked: Option<String>,
-    /// Run-time mode switches that started their new mode (`switches=`).
-    pub switches: Option<u64>,
-    /// The ISP that made the last processed frame (`isp=`: `pisp`, `soft`, `none`).
-    pub isp: Option<String>,
-    /// The config's `isp` (`isp_asked=`).
-    pub isp_asked: Option<String>,
-    /// How raw frames go into the back end's input (`isp_form=`).
-    pub isp_form: Option<String>,
-    /// Back-end jobs refused (`isp_refused=`).
-    pub isp_refused: Option<u64>,
-    /// Raw frames the processed stream has no picture for (`isp_skipped=`).
-    pub isp_skipped: Option<u64>,
-    /// Of those, the ones skipped at an attempt's start, before its ISP made a picture
-    /// (`isp_start_skipped=`).
-    pub isp_start_skipped: Option<u64>,
-    /// Raw frames an ISP made a picture for, and those asked for (`isp_made=<made>/<asked>`).
-    pub isp_made: Option<(u64, u64)>,
-    /// Why frames go without a picture now (`isp_short=`, one word: spaces are `_`).
-    pub isp_short: Option<String>,
-    /// Why `isp = "auto"` runs the soft ISP: the back end's refusal (`isp_fallback=`, one word).
-    pub isp_fallback: Option<String>,
-    /// Settings the ISP in force leaves out, each with why (`isp_left_out=`, one word).
-    pub isp_left_out: Option<String>,
-    /// Switches to the soft ISP and back (`isp_switches=<to_soft>/<to_pisp>`).
-    pub isp_switches: Option<(u64, u64)>,
-    /// Frames published on isp0 and isp1 (`isp_published=a/b`).
-    pub isp_published: Option<(u64, u64)>,
-    /// The preview's Orion topic (`preview=`), `None` without one.
-    pub preview: Option<String>,
-    /// JPEGs the preview published (`preview_sent=`).
-    pub preview_sent: Option<u64>,
-    /// Frames dropped unencoded with no subscriber (`preview_idle=`).
-    pub preview_idle: Option<u64>,
-    /// JPEGs over the size limit, not published (`preview_too_big=`).
-    pub preview_too_big: Option<u64>,
-    /// Frames refused or that failed to encode or publish (`preview_failed=`).
-    pub preview_failed: Option<u64>,
-    /// The topic's subscribers (`preview_viewers=`).
-    pub preview_viewers: Option<u64>,
-    /// The mean encode time per JPEG, µs (`preview_encode_us=`).
-    pub preview_encode_us: Option<u64>,
-    /// Live windowed preview throughput, bytes per second (`preview_bytes_per_sec=`).
-    pub preview_bytes_per_sec: Option<u64>,
-    /// Mean published JPEG size over the live window, bytes (`preview_avg_frame_bytes=`).
-    pub preview_avg_frame_bytes: Option<u32>,
-    /// Live windowed preview publish rate, milli-fps (`preview_achieved_fps=`).
-    pub preview_achieved_fps_milli: Option<u32>,
-    /// Why the preview could not be made (`preview_reason=`, one word).
-    pub preview_reason: Option<String>,
-    /// Readers on isp0 and isp1 (`isp_readers=a/b`).
-    pub isp_readers: Option<(u64, u64)>,
-    /// Each processed output's ring: buffers, reserve and readers cut off for the reserve
-    /// (`isp_buffers=a/b`, `isp_reserve=a/b`, `isp_reserve_cuts=a/b`; `None` for an output that
-    /// is not up).
-    pub isp_buffers: [Option<u64>; 2],
-    pub isp_reserve: [Option<u64>; 2],
-    pub isp_reserve_cuts: [Option<u64>; 2],
-    /// The processed sockets (`isp0_socket=`, `isp1_socket=`).
-    pub isp_sockets: [Option<PathBuf>; 2],
-    /// The processed outputs in force (`isp_out0=<fourcc>:<W>x<H>|<fourcc>:raw`,
-    /// `isp_out1=<fourcc>:<W>x<H>|off`); `None` before the processed stream first opens.
-    pub isp_outputs: [Option<String>; 2],
-    /// Whether the outputs were asked at run time with `isp` (`isp_out_asked=yes|no`).
-    pub isp_outputs_asked: Option<bool>,
-    /// Run-time output changes that took effect (`isp_changes=`).
-    pub isp_changes: Option<u64>,
-    /// The 3A loop on the processed stream (`isp_3a=`): `none` without it, else what it moves
-    /// (`ae`, `awb`, `ae,awb`, or `manual` when both are held).
-    pub isp_3a: Option<String>,
-    /// AE's state (`ae_state=`): `converging`, `settled`, or `-` when AE does not run.
-    pub ae_state: Option<String>,
-    /// The red and blue gains in force, in thousandths of green's (`wb_gains=<r>/<b>`).
-    pub wb_gains: Option<(u64, u64)>,
-    /// The colour temperature AWB estimates or the one set, in kelvin (`colour_temperature=`).
-    pub colour_temperature: Option<u32>,
-    /// The zones' mean R/G and B/G in thousandths while AWB finds the scene outside the
-    /// tuning's colour range (`awb_outside=<r/g>/<b/g>`; `-` while inside it).
-    pub awb_outside: Option<(u64, u64)>,
-    /// The loop's statistics on one frame in this many and one quad row in this many
-    /// (`aaa_stats=<every>/<rows>`).
-    pub aaa_stats: Option<(u64, u64)>,
-    /// Flicker avoidance (`flicker=`: `off`, `50`, `60`, `auto`).
-    pub flicker: Option<String>,
-    /// The analogue gain asked for last and the one the sensor reports in force, in thousandths
-    /// (`gain_requested=`, `gain_applied=`; `unknown` is `None`), and its clamp in a word.
-    pub gain_requested: Option<u32>,
-    pub gain_applied: Option<u32>,
-    pub gain_clamp: Option<String>,
-    /// The tuning the 3A loop runs (`aaa_tuning=`, one word) and why it does not run, if so
-    /// (`aaa_reason=`).
-    pub aaa_tuning: Option<String>,
-    pub aaa_reason: Option<String>,
-    /// When the ISP reason was noted, CLOCK_MONOTONIC ns (`isp_reason_at=`).
-    pub isp_reason_at_ns: Option<u64>,
-    /// Why the ISP in force is not the one asked for, or the last refusal (`isp_reason=`, one word:
-    /// spaces are `_`).
-    pub isp_reason: Option<String>,
-    /// The last failure's message: the free text at the end of the line.
-    pub last_error: Option<String>,
-}
-
-/// One `copy copies=.. bytes=.. site=..` line of a `list` answer: a site where frame bytes were
-/// copied, in the service's process.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CopyLine {
-    pub copies: u64,
-    /// Bytes written by the copies.
-    pub bytes: u64,
-    /// Bytes read, for a site whose copy changes the form (`bytes_read=`; `None` when the line
-    /// does not say: the same as `bytes`).
-    pub bytes_read: Option<u64>,
-    /// The site's name (free text: it may hold spaces).
-    pub site: String,
-}
-
-/// The lines of a `list` answer that a client reads. Anything else (the `ok`, an `err`, a kind a
-/// later service adds) is skipped.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Listing {
-    pub cameras: Vec<CameraLine>,
-    pub copies: Vec<CopyLine>,
-}
-
-/// Reads a `list` answer (its lines, with or without the closing `ok`).
-pub fn parse_list<S: AsRef<str>>(lines: &[S]) -> Listing {
-    let mut listing = Listing::default();
-    for line in lines {
-        let line = line.as_ref();
-        if line.starts_with("camera ") {
-            listing.cameras.extend(parse_camera_line(line));
-        } else if line.starts_with("copy ") {
-            listing.copies.extend(parse_copy_line(line));
-        }
-    }
-    listing
-}
-
 /// `isp_3a=`: `-` without a processed stream, `none` without the 3A loop, else what the loop
 /// moves (`ae`, `awb`, both as `ae,awb`, or `manual` when both are held).
 fn aaa_running(status: &CameraStatus) -> &'static str {
@@ -2520,448 +2002,8 @@ fn aaa_running(status: &CameraStatus) -> &'static str {
     }
 }
 
-/// One camera line. The free text `last_error` is everything after its key.
-pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
-    let (head, last_error) = match line.find(" last_error=") {
-        Some(at) => (&line[..at], Some(&line[at + " last_error=".len()..])),
-        None => (line, None),
-    };
-    let mut words = head.split_ascii_whitespace();
-    if words.next()? != "camera" {
-        return None;
-    }
-    let mut camera = CameraLine {
-        id: words.next()?.to_string(),
-        ..CameraLine::default()
-    };
-    let mut seen = Vec::new();
-    for word in words {
-        let Some((key, value)) = word.split_once('=') else {
-            continue;
-        };
-        if seen.contains(&key) {
-            continue;
-        }
-        seen.push(key);
-        let dash = value == "-";
-        let text = (!dash).then(|| value.to_string());
-        let number = value.parse::<u64>().ok();
-        let milli = value.parse::<u32>().ok();
-        match key {
-            "state" => camera.state = text,
-            "owner" => camera.owner = text,
-            "socket" => camera.socket = text.map(PathBuf::from),
-            "frames" => camera.frames = number,
-            "last_id" => camera.last_id = number,
-            "publish" => camera.publish = text,
-            "health" => camera.health = text,
-            "readers" => camera.readers = number,
-            "published" => camera.published = number,
-            "requested" => camera.requested_milli = milli,
-            "achieved" => camera.achieved_milli = milli,
-            "achieved_meta" => camera.achieved_meta_milli = milli,
-            "measured" => camera.measured_milli = milli,
-            "rate_clamped" => camera.rate_clamped = value.parse::<bool>().ok(),
-            "rate_reason" => camera.rate_reason = text,
-            "producer" => camera.producer = text,
-            "layout_refused" => camera.layout_refused = parse_layout(value),
-            "fault" => camera.fault = value.parse::<u32>().ok(),
-            "keep" => camera.keep = number,
-            "kept" => camera.kept = number,
-            "buffers" => camera.buffers = number,
-            "reserve" => camera.reserve = number,
-            "reclaimed" => camera.reclaimed = number,
-            "reserve_cuts" => camera.reserve_cuts = number,
-            "mode" => camera.mode = value.parse().ok(),
-            "format" => camera.format = text,
-            "bits" => camera.bits = value.parse().ok(),
-            "mode_reason" => camera.mode_reason = text,
-            "mode_text" => camera.mode_text = text,
-            "bound_unmet" => camera.bound_unmet = number,
-            "discontinuities" => camera.discontinuities = number,
-            "contract_mismatch" => camera.contract_mismatch = text,
-            "controls_seq" => camera.controls_seq = number,
-            "claimed_by" => camera.claimed_by = text,
-            "mode_asked" => camera.mode_asked = text,
-            "switches" => camera.switches = number,
-            "isp" => camera.isp = text,
-            "isp_asked" => camera.isp_asked = text,
-            "isp_form" => camera.isp_form = text,
-            "isp_refused" => camera.isp_refused = number,
-            "isp_skipped" => camera.isp_skipped = number,
-            "isp_start_skipped" => camera.isp_start_skipped = number,
-            "isp_made" => camera.isp_made = pair(value),
-            "isp_short" => camera.isp_short = text,
-            "isp_fallback" => camera.isp_fallback = text,
-            "isp_left_out" => camera.isp_left_out = text,
-            "isp_switches" => camera.isp_switches = pair(value),
-            "isp_published" => camera.isp_published = pair(value),
-            "isp_readers" => camera.isp_readers = pair(value),
-            "isp_buffers" => camera.isp_buffers = per_output(value),
-            "isp_reserve" => camera.isp_reserve = per_output(value),
-            "isp_reserve_cuts" => camera.isp_reserve_cuts = per_output(value),
-            "isp0_socket" => camera.isp_sockets[0] = text.map(PathBuf::from),
-            "isp1_socket" => camera.isp_sockets[1] = text.map(PathBuf::from),
-            "isp_out0" => camera.isp_outputs[0] = text,
-            "isp_out1" => camera.isp_outputs[1] = text,
-            "isp_out_asked" => camera.isp_outputs_asked = Some(value == "yes"),
-            "isp_changes" => camera.isp_changes = number,
-            "isp_3a" => camera.isp_3a = text,
-            "ae_state" => camera.ae_state = text,
-            "wb_gains" => camera.wb_gains = pair(value),
-            "colour_temperature" => camera.colour_temperature = milli,
-            "awb_outside" => camera.awb_outside = pair(value),
-            "aaa_stats" => camera.aaa_stats = pair(value),
-            "flicker" => camera.flicker = text,
-            "gain_requested" => camera.gain_requested = milli,
-            "gain_applied" => camera.gain_applied = milli,
-            "gain_clamp" => camera.gain_clamp = text,
-            "aaa_tuning" => camera.aaa_tuning = text,
-            "aaa_reason" => camera.aaa_reason = text,
-            "preview" => camera.preview = text,
-            "preview_sent" => camera.preview_sent = number,
-            "preview_idle" => camera.preview_idle = number,
-            "preview_too_big" => camera.preview_too_big = number,
-            "preview_failed" => camera.preview_failed = number,
-            "preview_viewers" => camera.preview_viewers = number,
-            "preview_encode_us" => camera.preview_encode_us = number,
-            "preview_bytes_per_sec" => camera.preview_bytes_per_sec = number,
-            "preview_avg_frame_bytes" => camera.preview_avg_frame_bytes = milli,
-            "preview_achieved_fps" => camera.preview_achieved_fps_milli = milli,
-            "preview_reason" => camera.preview_reason = text,
-            "isp_reason_at" => camera.isp_reason_at_ns = number,
-            "isp_reason" => camera.isp_reason = text,
-            _ => {}
-        }
-    }
-    camera.last_error = last_error.filter(|text| *text != "-").map(str::to_string);
-    Some(camera)
-}
-
-/// `<a>/<b>` as two numbers.
-/// Reads [`RingPair`]'s text: `a/b` with `-` for an output with none; `-` alone is neither.
-fn per_output(value: &str) -> [Option<u64>; 2] {
-    match value.split_once('/') {
-        Some((a, b)) => [a.parse().ok(), b.parse().ok()],
-        None => [None, None],
-    }
-}
-
-fn pair(value: &str) -> Option<(u64, u64)> {
-    let (a, b) = value.split_once('/')?;
-    Some((a.parse().ok()?, b.parse().ok()?))
-}
-
-/// Reads [`DisplayLayout`]'s text; `-` and anything else is `None`.
-fn parse_layout(value: &str) -> Option<LayoutRefusal> {
-    let mut parts = value.split(':');
-    let which = match parts.next()? {
-        "ring" => SharedLayout::Ring,
-        "marks" => SharedLayout::Marks,
-        _ => return None,
-    };
-    let found = parts.next()?.parse().ok()?;
-    let expected = parts.next()?.parse().ok()?;
-    Some(LayoutRefusal {
-        which,
-        found,
-        expected,
-    })
-}
-
-/// One copy line: `copy copies=.. bytes=.. site=<free text>`.
-pub fn parse_copy_line(line: &str) -> Option<CopyLine> {
-    let rest = line.strip_prefix("copy ")?;
-    let (head, site) = rest.split_once(" site=")?;
-    let (mut copies, mut bytes, mut bytes_read) = (None, None, None);
-    for word in head.split_ascii_whitespace() {
-        match word.split_once('=') {
-            Some(("copies", v)) => copies = v.parse().ok(),
-            Some(("bytes", v)) => bytes = v.parse().ok(),
-            Some(("bytes_read", v)) => bytes_read = v.parse().ok(),
-            _ => {}
-        }
-    }
-    Some(CopyLine {
-        copies: copies?,
-        bytes: bytes?,
-        bytes_read,
-        site: site.to_string(),
-    })
-}
-
-/// One `control` line of a `controls` answer: a standard control as this camera has it. A field
-/// shown as `unknown` (the backend cannot say) is `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlLine {
-    /// The control's name, as `Control::name` gives it.
-    pub name: String,
-    /// The value in force.
-    pub value: Shown,
-    /// The value asked for, when it is not the one in force.
-    pub asked: Option<Shown>,
-    /// The control's documented unit (`-` for none).
-    pub unit: Option<String>,
-    pub range: Option<Span>,
-    /// Raw `range=` token when not `unknown` (preserves signed float ranges such as `-8..8` or
-    /// `-1..1` and enum ranges such as `off|50|60|auto` that do not fit [`Span`]).
-    pub range_text: Option<String>,
-    pub step: Option<u32>,
-    pub default: Option<Shown>,
-    pub effective: Option<(u32, u32)>,
-    pub auto: Option<bool>,
-    pub access: Access,
-}
-
-/// A control's value as the `controls` answer shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Shown {
-    /// `-`: no frame has arrived, so there is no value yet.
-    NoFrame,
-    /// `rect`: a crop, which the answer does not give a number for.
-    Rect,
-    Value(ControlValue),
-    /// A finite non-`u32` numeric value shown by a 3A/ISP control (for example `-0.50` or `1.25`).
-    Text(String),
-}
-
-/// One `device` line of a `controls` (or `getd`) answer with its `entry` lines: a control the camera
-/// has, in the device's own units, by the backend's id. A field shown as `unknown` is `None`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceLine {
-    pub id: u32,
-    pub name: String,
-    pub kind: DeviceKind,
-    pub access: Access,
-    pub min: Option<i64>,
-    pub max: Option<i64>,
-    pub step: Option<u64>,
-    pub default: Option<i64>,
-    pub effective: Option<(i64, i64)>,
-    pub value: Option<i64>,
-    /// The standard control's name, when the device control is one.
-    pub standard: Option<String>,
-    pub menu: Vec<MenuEntry>,
-    /// A `kind=float` line's numbers (its integer fields are `None`).
-    pub real: Option<RealValues>,
-    /// A `kind=rect` line's rectangles (its integer fields are `None`).
-    pub rect: Option<RectValues>,
-}
-
-/// A whole `controls` answer: its count, the standard controls and the device controls.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ControlsAnswer {
-    /// The `seq` line: the camera's `controls_seq` when the answer was made.
-    pub seq: Option<u64>,
-    pub standard: Vec<ControlLine>,
-    pub device: Vec<DeviceLine>,
-}
-
-/// Reads a `controls` answer (its lines, with or without the closing `ok`): the `control` lines.
-pub fn parse_controls<S: AsRef<str>>(lines: &[S]) -> Vec<ControlLine> {
-    parse_controls_answer(lines).standard
-}
-
-/// Reads a whole `controls` or `getd` answer. Unknown line kinds and fields are skipped; an `entry`
-/// line belongs to the `device` line before it with the same id.
-pub fn parse_controls_answer<S: AsRef<str>>(lines: &[S]) -> ControlsAnswer {
-    let mut answer = ControlsAnswer::default();
-    for line in lines {
-        let line = line.as_ref();
-        let mut words = line.split_ascii_whitespace();
-        match words.next() {
-            Some("seq") => answer.seq = words.next().and_then(|n| n.parse().ok()),
-            Some("control") => answer.standard.extend(parse_control_line(line)),
-            Some("device") => answer.device.extend(parse_device_line(line)),
-            Some("entry") => {
-                let (Some(id), Some(value)) = (
-                    words.next().and_then(parse_device_id),
-                    words.next().and_then(|v| v.parse::<i64>().ok()),
-                ) else {
-                    continue;
-                };
-                let label = words.collect::<Vec<_>>().join(" ");
-                if let Some(device) = answer.device.last_mut().filter(|d| d.id == id) {
-                    device.menu.push(MenuEntry {
-                        value,
-                        label: (!label.is_empty()).then_some(label),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    answer
-}
-
-fn known<T: std::str::FromStr>(text: &str) -> Option<T> {
-    (text != "unknown").then(|| text.parse().ok()).flatten()
-}
-
-fn parse_control_line(line: &str) -> Option<ControlLine> {
-    let mut words = line.split_ascii_whitespace();
-    if words.next()? != "control" {
-        return None;
-    }
-    let mut parsed = ControlLine {
-        name: words.next()?.to_string(),
-        value: Shown::NoFrame,
-        asked: None,
-        unit: None,
-        range: None,
-        range_text: None,
-        step: None,
-        default: None,
-        effective: None,
-        auto: None,
-        access: Access::ReadWrite,
-    };
-    let mut raw_value = None;
-    let mut raw_default = None;
-    for word in words {
-        let Some((key, text)) = word.split_once('=') else {
-            continue;
-        };
-        match key {
-            "value" => raw_value = Some(text),
-            "asked" => parsed.asked = parse_shown(text),
-            "unit" => parsed.unit = (text != "-").then(|| text.to_string()),
-            "range" => {
-                parsed.range = parse_span(text);
-                parsed.range_text = (text != "unknown").then(|| text.to_string());
-            }
-            "step" => parsed.step = known(text),
-            "default" => raw_default = Some(text),
-            "effective" => parsed.effective = parse_pair(text),
-            "auto" => parsed.auto = known(text),
-            "access" => parsed.access = Access::from_name(text).unwrap_or_default(),
-            _ => {}
-        }
-    }
-    let in_enum = |text: &str| {
-        parsed
-            .range_text
-            .as_deref()
-            .is_some_and(|r| r.contains('|') && r.split('|').any(|opt| opt == text))
-    };
-    parsed.default = raw_default.and_then(|text| {
-        (text != "unknown")
-            .then(|| {
-                parse_shown(text).or_else(|| in_enum(text).then(|| Shown::Text(text.to_string())))
-            })
-            .flatten()
-    });
-    parsed.value = raw_value.and_then(|text| {
-        parse_shown(text).or_else(|| in_enum(text).then(|| Shown::Text(text.to_string())))
-    })?;
-    Some(parsed)
-}
-
-fn parse_device_line(line: &str) -> Option<DeviceLine> {
-    let (head, name) = match line.find(" name=") {
-        Some(at) => (&line[..at], line[at + " name=".len()..].to_string()),
-        None => (line, String::new()),
-    };
-    let mut words = head.split_ascii_whitespace();
-    if words.next()? != "device" {
-        return None;
-    }
-    let mut parsed = DeviceLine {
-        id: parse_device_id(words.next()?)?,
-        name,
-        kind: DeviceKind::Other,
-        access: Access::ReadWrite,
-        min: None,
-        max: None,
-        step: None,
-        default: None,
-        effective: None,
-        value: None,
-        standard: None,
-        menu: Vec::new(),
-        real: None,
-        rect: None,
-    };
-    // The numbers are read once the kind is known: an integer, a real or a rectangle.
-    let [mut min, mut max, mut default, mut effective, mut value] = [""; 5];
-    for word in words {
-        let Some((key, text)) = word.split_once('=') else {
-            continue;
-        };
-        match key {
-            "kind" => parsed.kind = kind_named(text).unwrap_or(DeviceKind::Other),
-            "access" => parsed.access = Access::from_name(text).unwrap_or_default(),
-            "min" => min = text,
-            "max" => max = text,
-            "step" => parsed.step = known(text),
-            "default" => default = text,
-            "effective" => effective = text,
-            "value" => value = text,
-            "standard" => parsed.standard = (text != "-").then(|| text.to_string()),
-            _ => {}
-        }
-    }
-    match parsed.kind {
-        DeviceKind::Float => {
-            let real = |t: &str| known::<f32>(t).filter(|v| v.is_finite()).map(Real);
-            parsed.real = Some(RealValues {
-                min: real(min),
-                max: real(max),
-                default: real(default),
-                effective: effective
-                    .split_once("..")
-                    .and_then(|(lo, hi)| real(lo).zip(real(hi))),
-                value: real(value),
-            });
-        }
-        DeviceKind::Rect => {
-            parsed.rect = Some(RectValues {
-                min: parse_rect(min),
-                max: parse_rect(max),
-                default: parse_rect(default),
-                value: parse_rect(value),
-            });
-        }
-        _ => {
-            parsed.min = known(min);
-            parsed.max = known(max);
-            parsed.default = known(default);
-            parsed.effective = parse_pair(effective);
-            parsed.value = known(value);
-        }
-    }
-    Some(parsed)
-}
-
-/// The `value=` word of a `controls` line, as `show` writes it.
-fn parse_shown(text: &str) -> Option<Shown> {
-    Some(match text {
-        "-" => Shown::NoFrame,
-        "rect" => Shown::Rect,
-        "auto" => Shown::Value(ControlValue::Auto),
-        "on" => Shown::Value(ControlValue::Flag(true)),
-        "off" => Shown::Value(ControlValue::Flag(false)),
-        number => match number.parse::<u32>() {
-            Ok(v) => Shown::Value(ControlValue::Manual(v)),
-            Err(_) if number.parse::<f64>().is_ok_and(f64::is_finite) => {
-                Shown::Text(number.to_string())
-            }
-            Err(_) => return None,
-        },
-    })
-}
-
 fn control_named(name: &str) -> Option<Control> {
     Control::ALL.into_iter().find(|c| c.name() == name)
-}
-
-fn parse_value(text: &str) -> Option<ControlValue> {
-    match text {
-        "auto" => Some(ControlValue::Auto),
-        "on" => Some(ControlValue::Flag(true)),
-        "off" => Some(ControlValue::Flag(false)),
-        number => number.parse::<u32>().ok().map(ControlValue::Manual),
-    }
 }
 
 fn show(value: ControlValue) -> String {
@@ -2980,25 +2022,6 @@ fn span(span: Span) -> String {
         Span::Flag => "flag".to_string(),
         Span::Rect => "rect".to_string(),
     }
-}
-
-fn parse_span(text: &str) -> Option<Span> {
-    match text {
-        "flag" => Some(Span::Flag),
-        "rect" => Some(Span::Rect),
-        _ => {
-            let (min, max) = text.split_once("..")?;
-            Some(Span::Manual {
-                min: min.parse().ok()?,
-                max: max.parse().ok()?,
-            })
-        }
-    }
-}
-
-fn parse_pair<T: std::str::FromStr>(text: &str) -> Option<(T, T)> {
-    let (lo, hi) = text.split_once("..")?;
-    Some((lo.parse().ok()?, hi.parse().ok()?))
 }
 
 /// Free text as one line, cut to a sane length.
@@ -3027,7 +2050,9 @@ mod tests {
     use super::*;
     use crate::config::CameraConfig;
     use crate::slot::Slot;
+    use std::path::PathBuf;
     use styx_format::FourCc;
+    use styx_select::{Access, MenuEntry, RealValues, RectValues};
 
     /// A slot whose worker is the test: the commands come back on the receiver.
     fn slot_with_worker(id: &str) -> (Arc<Slot>, mpsc::Receiver<Command>) {
@@ -3253,7 +2278,9 @@ mod tests {
         };
         for word in words {
             match word.split_once('=') {
-                Some(("max_fps", v)) => entry.max_fps_milli = milli_of(v)?,
+                Some(("max_fps", v)) => {
+                    entry.max_fps_milli = (v.parse::<f64>().ok()? * 1000.0).round() as u32;
+                }
                 Some(("bits", v)) => entry.bits = v.parse().ok()?,
                 Some(("format", v)) => entry.format = (v != "none").then(|| v.to_string()),
                 None if word == "current" => entry.current = true,
@@ -3382,8 +2409,8 @@ mod tests {
         let cam = parse_camera_line(&line).expect("a camera line");
         assert_eq!(
             cam.layout_refused,
-            Some(LayoutRefusal {
-                which: SharedLayout::Marks,
+            Some(LayoutRefused {
+                which: RefusedLayout::Marks,
                 found: 1,
                 expected: 2,
             })
@@ -3477,11 +2504,8 @@ mod tests {
             ControlValue::Flag(true),
             ControlValue::Flag(false),
         ] {
-            assert_eq!(parse_shown(&show(value)), Some(Shown::Value(value)));
+            assert_eq!(parse_value(&show(value)), Some(value));
         }
-        assert_eq!(parse_shown("-"), Some(Shown::NoFrame));
-        assert_eq!(parse_shown("rect"), Some(Shown::Rect));
-        assert_eq!(parse_shown("banana"), None);
     }
 
     #[test]
@@ -3760,32 +2784,6 @@ mod tests {
             ..integer
         };
         assert_eq!(device_set(&rect, "1"), Err(kind));
-    }
-
-    #[test]
-    fn enum_control_lines_round_trip_and_unknown_tokens_remain_rejected() {
-        let line = "control awb_mode unit=- range=auto|cloudy|daylight|fluorescent step=unknown default=auto effective=unknown auto=false access=read_write value=daylight";
-        let parsed = parse_control_line(line).expect("enum control parses");
-        assert_eq!(parsed.name, "awb_mode");
-        assert_eq!(
-            parsed.range_text.as_deref(),
-            Some("auto|cloudy|daylight|fluorescent")
-        );
-        assert_eq!(parsed.default, Some(Shown::Value(ControlValue::Auto)));
-        assert_eq!(parsed.value, Shown::Text("daylight".into()));
-
-        let metering = "control metering_mode unit=- range=centre-weighted|matrix|spot step=unknown default=centre-weighted effective=unknown auto=false access=read_write value=spot";
-        let parsed_m = parse_control_line(metering).expect("metering_mode parses");
-        assert_eq!(
-            parsed_m.default,
-            Some(Shown::Text("centre-weighted".into()))
-        );
-        assert_eq!(parsed_m.value, Shown::Text("spot".into()));
-
-        // A bogus token not in any enum range is still refused.
-        let bogus = "control awb_mode unit=- range=auto|daylight step=unknown default=auto effective=unknown auto=false access=read_write value=banana";
-        assert_eq!(parse_control_line(bogus), None);
-        assert_eq!(parse_shown("banana"), None);
     }
 
     #[test]

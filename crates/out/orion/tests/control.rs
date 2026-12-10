@@ -600,7 +600,7 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     );
     // The ring and mode fields reach the summary from the service's list line, raw and per
     // processed output (an output that is not up is none).
-    let line = styx_service::control::parse_camera_line(
+    let line = styx_control_proto::parse_camera_line(
         "camera cam_r buffers=8 reserve=2 reclaimed=40 reserve_cuts=1 mode=3 format=YUYV bits=8 \
          mode_reason=exact mode_text=v4l2_chosen_automatically isp_buffers=6/- isp_reserve=3/- \
          isp_reserve_cuts=0/- last_error=-",
@@ -639,7 +639,7 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
         "{json}"
     );
 
-    let mut with_preview = styx_service::control::CameraLine {
+    let mut with_preview = styx_control_proto::CameraLine {
         id: "cam_prev".into(),
         preview: Some("cam_prev.preview".into()),
         preview_viewers: Some(1),

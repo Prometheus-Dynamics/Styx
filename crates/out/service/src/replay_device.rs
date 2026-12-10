@@ -226,7 +226,7 @@ impl ReplayDeviceControl {
     /// The control, `declared` being the camera's standard ones.
     fn info(&self, declared: &ControlsInfo) -> Result<DeviceInfo, String> {
         let at = |why: &str| format!("device control {:#x} ({}): {why}", self.id, self.name);
-        let kind = match crate::control::kind_named(&self.kind) {
+        let kind = match styx_control_proto::kind_named(&self.kind) {
             Some(kind)
                 if !matches!(
                     kind,
