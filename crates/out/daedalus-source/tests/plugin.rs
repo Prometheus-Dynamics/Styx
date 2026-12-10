@@ -577,15 +577,124 @@ fn late_partner_run_long(
     scale: u64,
     seed0: u64,
 ) -> (u64, u64, u64) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let sock_l = dir.path().join("left_late.sock");
-    let sock_r = dir.path().join("right_late.sock");
-    let mut ring_l = common::TestRing::bind(sock_l.clone(), common::W0, common::H0, left_buffers);
-    let mut ring_r = common::TestRing::bind(sock_r.clone(), common::W0, common::H0, 4);
-    ring_l.producer.set_keep(2);
-    ring_l.producer.set_reserve(left_reserve);
+    let replay = stereo_replay(
+        &late_partner_events(jitter_ns, scale, seed0),
+        RingShape {
+            buffers: left_buffers,
+            reserve: left_reserve,
+            keep: 2,
+        },
+        RingShape {
+            buffers: 4,
+            reserve: 0,
+            keep: 1,
+        },
+        history,
+        4_000_000,
+    );
+    eprintln!(
+        "late partner: history {history}: {} pairs of {} right frames, {} cuts",
+        replay.pairs, replay.rights, replay.left_cuts
+    );
+    (replay.pairs, replay.rights, replay.left_cuts)
+}
 
-    let max_skew_ns = 4_000_000u64;
+/// The frames of [`late_partner_run_long`], in arrival order, over 3 s times `scale`: a left
+/// camera at 120 fps out 1 ms after its time, a right one every 49.6 ms (plus jitter, uniform in
+/// +-`jitter_ns`) out 34 to 81 ms after its time.
+fn late_partner_events(jitter_ns: u64, scale: u64, seed0: u64) -> Vec<Arrival> {
+    const BASE: u64 = 1_000_000_000;
+    const LEFT_PERIOD: u64 = 8_333_333;
+    const RIGHT_PERIOD: u64 = 49_600_000;
+    const LAGS_MS: [u64; 6] = [34, 81, 52, 67, 45, 76];
+    let mut events = Vec::new();
+    for i in 0..360u64 * scale {
+        let t = BASE + i * LEFT_PERIOD;
+        events.push(Arrival {
+            arrival_ns: t + 1_000_000,
+            left: true,
+            id: i + 1,
+            stamp_ns: t,
+        });
+    }
+    let mut seed = seed0;
+    for j in 0..58u64 * scale {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let jitter = if jitter_ns == 0 {
+            0
+        } else {
+            seed % (2 * jitter_ns + 1)
+        };
+        let t = BASE + 100_000_000 + j * RIGHT_PERIOD + jitter - jitter_ns;
+        let arrival = t + LAGS_MS[(j % 6) as usize] * 1_000_000;
+        if arrival < BASE + 360 * scale * LEFT_PERIOD {
+            events.push(Arrival {
+                arrival_ns: arrival,
+                left: false,
+                id: 1001 + j,
+                stamp_ns: t,
+            });
+        }
+    }
+    sort_arrivals(&mut events);
+    events
+}
+
+/// One frame of a stereo replay: when it reached its ring, which camera, its id and its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Arrival {
+    arrival_ns: u64,
+    left: bool,
+    id: u64,
+    stamp_ns: u64,
+}
+
+/// In arrival order; a left and a right frame that reached their rings at once go left first.
+fn sort_arrivals(events: &mut [Arrival]) {
+    events.sort_by_key(|e| (e.arrival_ns, !e.left, e.id));
+}
+
+/// A ring of a stereo replay: its buffers, the reserve readers must leave, the frames it keeps.
+#[derive(Debug, Clone, Copy)]
+struct RingShape {
+    buffers: usize,
+    reserve: usize,
+    keep: usize,
+}
+
+/// What a stereo replay paired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Replay {
+    pairs: u64,
+    lefts: u64,
+    rights: u64,
+    left_cuts: u64,
+    right_cuts: u64,
+}
+
+/// Publishes `events` in order on two rings shaped `left` and `right`, steps a loaded
+/// `stereo_source` (latest, `history`, `max_skew_ns`) once after each, and counts the pairs it
+/// gives. The node runs as on a board, through the plugin; only its wake-ups differ: it steps once
+/// per frame published here, where a board's steps on its doorbells (`wait_ms`).
+fn stereo_replay(
+    events: &[Arrival],
+    left: RingShape,
+    right: RingShape,
+    history: u64,
+    max_skew_ns: u64,
+) -> Replay {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_l = dir.path().join("left_replay.sock");
+    let sock_r = dir.path().join("right_replay.sock");
+    let mut ring_l = common::TestRing::bind(sock_l.clone(), common::W0, common::H0, left.buffers);
+    let mut ring_r = common::TestRing::bind(sock_r.clone(), common::W0, common::H0, right.buffers);
+    ring_l.producer.set_keep(left.keep);
+    ring_l.producer.set_reserve(left.reserve);
+    ring_r.producer.set_keep(right.keep);
+    ring_r.producer.set_reserve(right.reserve);
+
     let (_set, registry, backends) = load_source_in_set();
     let graph_json = stereo_graph_json(&sock_l, &sock_r, max_skew_ns, true, 1, history);
     let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
@@ -611,50 +720,18 @@ fn late_partner_run_long(
     host.step().expect("connect tick");
     let (mut ring_l, mut ring_r) = accept_thread.join().expect("accepted");
 
-    // (arrival time, is_left, frame time), in arrival order, over 3 s.
-    const BASE: u64 = 1_000_000_000;
-    const LEFT_PERIOD: u64 = 8_333_333;
-    const RIGHT_PERIOD: u64 = 49_600_000;
-    const LAGS_MS: [u64; 6] = [34, 81, 52, 67, 45, 76];
-    let mut events: Vec<(u64, bool, u64)> = Vec::new();
-    for i in 0..360u64 * scale {
-        let t = BASE + i * LEFT_PERIOD;
-        events.push((t + 1_000_000, true, t));
-    }
-    let mut rights = 0u64;
-    // The right camera's stamps: its period plus jitter, uniform in +-jitter_ns.
-    let mut seed = seed0;
-    for j in 0..58u64 * scale {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        let jitter = if jitter_ns == 0 {
-            0
-        } else {
-            seed % (2 * jitter_ns + 1)
-        };
-        let t = BASE + 100_000_000 + j * RIGHT_PERIOD + jitter - jitter_ns;
-        let arrival = t + LAGS_MS[(j % 6) as usize] * 1_000_000;
-        if arrival < BASE + 360 * scale * LEFT_PERIOD {
-            events.push((arrival, false, t));
-            rights += 1;
-        }
-    }
-    events.sort_by_key(|&(arrival, is_left, _)| (arrival, !is_left));
-
     let copies_before = total_copies();
-    let (mut left_id, mut right_id) = (0u64, 1000u64);
-    let mut pairs = 0u64;
+    let (mut pairs, mut lefts, mut rights) = (0u64, 0u64, 0u64);
     // The graph keeps the pair it was given until the next step, as a consumer would.
     let mut previous: Option<(StyxFrame, StyxFrame)> = None;
-    for (_, is_left, t) in events {
-        if is_left {
-            left_id += 1;
-            ring_l.publish_at(left_id, t, 0x10, 1000);
+    for e in events {
+        if e.left {
+            lefts += 1;
+            ring_l.publish_at(e.id, e.stamp_ns, 0x10, 1000);
             ring_l.producer.reclaim();
         } else {
-            right_id += 1;
-            ring_r.publish_at(right_id, t, 0x20, 1000);
+            rights += 1;
+            ring_r.publish_at(e.id, e.stamp_ns, 0x20, 1000);
             ring_r.producer.reclaim();
         }
         host.step().expect("tick");
@@ -675,11 +752,77 @@ fn late_partner_run_long(
 
     assert_eq!(total_copies(), copies_before, "zero pixel copies");
     drop(host);
-    let cuts = ring_l.producer.stats().cut_off_for_reserve;
-    eprintln!(
-        "late partner: history {history}: {pairs} pairs of {rights} right frames, {cuts} cuts"
-    );
-    (pairs, rights, cuts)
+    Replay {
+        pairs,
+        lefts,
+        rights,
+        left_cuts: ring_l.producer.stats().cut_off_for_reserve,
+        right_cuts: ring_r.producer.stats().cut_off_for_reserve,
+    }
+}
+
+/// The header of a `styx-measure read --trace` file: one frame a line, its id (the driver's
+/// sequence on V4L2), its capture time and when the reader had it, `CLOCK_MONOTONIC` ns.
+const TRACE_HEADER: &str = "id,capture_ns,reader_ns";
+
+/// Reads a `styx-measure` trace of one camera into replay frames, arriving when its reader had
+/// them.
+fn read_trace(text: &str, left: bool) -> Vec<Arrival> {
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some(TRACE_HEADER), "not a styx-measure trace");
+    lines
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let fields: Vec<u64> = line
+                .split(',')
+                .map(|f| f.parse().expect("a trace field is a number"))
+                .collect();
+            assert_eq!(fields.len(), 3, "a trace line has 3 fields: {line}");
+            Arrival {
+                arrival_ns: fields[2],
+                left,
+                id: fields[0],
+                stamp_ns: fields[1],
+            }
+        })
+        .collect()
+}
+
+/// Writes frames as a `styx-measure` trace.
+fn write_trace(events: &[Arrival]) -> String {
+    let mut out = format!("{TRACE_HEADER}\n");
+    for e in events {
+        out.push_str(&format!("{},{},{}\n", e.id, e.stamp_ns, e.arrival_ns));
+    }
+    out
+}
+
+/// A pair of `styx-measure` traces replays to what the frames in them give: the same frames, in
+/// the same order, pair the same. This is how a board's traces become a model: replayed, they
+/// must give the pair rate the board gave before a pairing change is judged on them.
+#[test]
+fn stereo_replay_of_measure_traces_pairs_as_the_frames_in_them() {
+    let events = late_partner_events(0, 1, 0x2545_f491_4f6c_dd1d);
+    let (lefts, rights): (Vec<Arrival>, Vec<Arrival>) = events.iter().partition(|e| e.left);
+    let mut traced = read_trace(&write_trace(&lefts), true);
+    traced.extend(read_trace(&write_trace(&rights), false));
+    sort_arrivals(&mut traced);
+    assert_eq!(traced, events);
+
+    let left = RingShape {
+        buffers: 6,
+        reserve: 2,
+        keep: 2,
+    };
+    let right = RingShape {
+        buffers: 4,
+        reserve: 0,
+        keep: 1,
+    };
+    let replayed = stereo_replay(&traced, left, right, 2, 4_000_000);
+    assert_eq!(replayed, stereo_replay(&events, left, right, 2, 4_000_000));
+    assert_eq!((replayed.lefts, replayed.rights), (360, 58));
+    assert!(replayed.pairs > 0, "{replayed:?}");
 }
 
 /// History 2 on a ring whose readers may hold 4: a right frame pairs whenever a left frame lies
