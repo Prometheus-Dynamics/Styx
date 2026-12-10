@@ -103,6 +103,8 @@ pub use params::{
     Arithmetic, BlackLevel, ChromaDenoise, ColorMatrix, Demosaic, Denoise, IspParams, LensShading,
     LumaDenoise, Paths, Sharpen, StatsConfig, ToneCurve, WhiteBalance, YuvMatrix,
 };
+#[cfg(feature = "std")]
+pub use pool::{NO_BAND, STALL_AFTER, Stall, StallReport};
 pub use settings::{Options, params_for};
 pub use stage::{SoftIspStage, StageError};
 pub use stats::{IspStats, ZoneStats, histogram_before_gains};

@@ -80,6 +80,11 @@ pub struct IspStatus {
     /// How raw frames go into the back end's input (`raw10-unpack-to-bayer16`, ...), while the
     /// back end is open.
     pub input_form: Option<&'static str>,
+    /// While a soft ISP frame is held up by its helper threads past `styx_soft::STALL_AFTER`:
+    /// who holds it, in which band, for how long (`soft ISP helper 2 in band 7 for 2000 ms`).
+    /// `None` otherwise. The journal says when it begins and ends; the status's `isp_short=`
+    /// carries it while it lasts.
+    pub stall: Option<String>,
 }
 
 /// Whether a camera's frames go to readers in other processes, and why not when they don't.
@@ -469,6 +474,9 @@ pub struct Slot {
     pub selection: Mutex<Option<Selected>>,
     pub status: Mutex<CameraStatus>,
     isp_hot: IspHotCounters,
+    /// [`IspStatus::stall`], written by the ISP thread's soft-ISP stall report (a callback that
+    /// outlives the borrow of this slot, hence its own `Arc`).
+    pub(crate) isp_stall: Arc<Mutex<Option<String>>>,
     pub commands: Sender<Command>,
     /// Set to end a backoff wait early (a control request, or shutdown).
     pub wake: AtomicBool,
@@ -628,6 +636,7 @@ impl Slot {
             selection: Mutex::new(None),
             status: Mutex::new(status),
             isp_hot: IspHotCounters::default(),
+            isp_stall: Arc::default(),
             commands,
             wake: AtomicBool::new(false),
             isp_route: Mutex::new(None),
@@ -652,6 +661,12 @@ impl Slot {
         status.isp.skipped = self.isp_hot.skipped.load(Ordering::Relaxed);
         status.isp.start_skipped = self.isp_hot.start_skipped.load(Ordering::Relaxed);
         status.isp.pictured = self.isp_hot.pictured.load(Ordering::Relaxed);
+        status.isp.stall = lock(&self.isp_stall).clone();
+        // A frame held up in the ISP is why frames go without a picture now (`isp_short=`); the
+        // ISP thread cannot say so itself while it waits.
+        if let Some(stall) = &status.isp.stall {
+            status.isp.short = Some(format!("held up: {stall}"));
+        }
         for k in 0..2 {
             status.isp.published[k] = self.isp_hot.published[k].load(Ordering::Relaxed);
             status.isp.dropped[k] = self.isp_hot.dropped[k].load(Ordering::Relaxed);

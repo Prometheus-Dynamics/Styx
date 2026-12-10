@@ -7,7 +7,7 @@ use crate::output::{Kind, OutputBuffers, Scale};
 use crate::params::{Arithmetic, IspParams};
 use crate::pipeline::{Geom, Source, Worker};
 #[cfg(feature = "std")]
-use crate::pool::Pool;
+use crate::pool::{Pool, StallReport};
 use crate::post::{self, Band, Crop};
 use crate::prepare::{Prepared, Spare};
 use crate::stats::{IspStats, StatsAccum};
@@ -73,7 +73,7 @@ pub enum IspError {
 macro_rules! run_jobs_of {
     ($self:ident, $threads:expr, $jobs:expr, $f:expr $(,)?) => {{
         #[cfg(feature = "std")]
-        run_jobs(&mut $self.pool, $threads, $jobs, $f);
+        run_jobs(&mut $self.pool, &$self.stall, $threads, $jobs, $f);
         #[cfg(not(feature = "std"))]
         run_jobs($threads, $jobs, $f);
     }};
@@ -104,6 +104,9 @@ pub struct SoftIsp {
     threads: usize,
     #[cfg(feature = "std")]
     pool: Option<Pool>,
+    /// Told of a frame whose helpers hold it up ([`SoftIsp::set_stall_report`]).
+    #[cfg(feature = "std")]
+    stall: Option<StallReport>,
     lsc_tolerance: f32,
     statistics: bool,
     /// Scratch of the output picture's stages (RGB, then the planes of two passes).
@@ -141,6 +144,8 @@ impl SoftIsp {
             threads: 1,
             #[cfg(feature = "std")]
             pool: None,
+            #[cfg(feature = "std")]
+            stall: None,
             lsc_tolerance: 0.0,
             statistics: true,
             post_scratch: PostScratch::default(),
@@ -155,6 +160,19 @@ impl SoftIsp {
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.set_threads(threads);
         self
+    }
+
+    /// Tells `report` of a frame whose helper threads hold it up past
+    /// [`crate::STALL_AFTER`]: which helpers, in which bands, for how long, every
+    /// [`crate::STALL_AFTER`] while it lasts and once when it ends (see [`crate::Stall`]). The
+    /// frame's call cannot return before its helpers are done with the frame; this is how the
+    /// wait is seen. `None` reports nothing.
+    #[cfg(feature = "std")]
+    pub fn set_stall_report(&mut self, report: Option<StallReport>) {
+        if let Some(pool) = &mut self.pool {
+            pool.set_report(report.clone());
+        }
+        self.stall = report;
     }
 
     #[cfg(feature = "std")]
@@ -614,16 +632,22 @@ impl SoftIsp {
             {
                 let pool = match &mut self.pool {
                     Some(pool) if pool.helpers() + 1 >= used => pool,
-                    slot => slot.insert(Pool::new(threads - 1)),
+                    slot => {
+                        let mut pool = Pool::new(threads - 1);
+                        pool.set_report(self.stall.clone());
+                        slot.insert(pool)
+                    }
                 };
                 // Bands are claimed in order by whichever thread is free.
                 let jobs = Mutex::new(outs.enumerate());
                 let workers = &*workers;
+                let pool = &*pool;
                 pool.run(used, &|t| {
                     let mut w = workers[t].lock().unwrap_or_else(|e| e.into_inner());
                     loop {
                         let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
                         let Some((k, out)) = job else { break };
+                        pool.claim(t, k);
                         let o0 = k * bands;
                         w.run_band(p, src, g, o0, bands.min(oh - o0), out);
                     }
@@ -664,6 +688,7 @@ impl SoftIsp {
 #[cfg(feature = "std")]
 fn run_jobs<T>(
     pool: &mut Option<Pool>,
+    stall: &Option<StallReport>,
     threads: usize,
     jobs: impl ExactSizeIterator<Item = T> + Send,
     f: impl Fn(T) + Sync,
@@ -675,7 +700,11 @@ fn run_jobs<T>(
     }
     let pool = match pool {
         Some(pool) if pool.helpers() + 1 >= used => pool,
-        slot => slot.insert(Pool::new(threads - 1)),
+        slot => {
+            let mut pool = Pool::new(threads - 1);
+            pool.set_report(stall.clone());
+            slot.insert(pool)
+        }
     };
     let jobs = Mutex::new(jobs);
     pool.run(used, &|_| {

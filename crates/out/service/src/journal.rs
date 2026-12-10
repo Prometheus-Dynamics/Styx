@@ -140,6 +140,7 @@ struct Seen {
     health: String,
     error: Option<String>,
     total_failures: u64,
+    isp_stall: Option<String>,
     limit: Limit,
 }
 
@@ -170,6 +171,7 @@ impl Watcher {
                         health,
                         error,
                         total_failures: status.total_failures,
+                        isp_stall: status.isp.stall.clone(),
                         limit: Limit::new(now),
                     },
                 );
@@ -198,6 +200,12 @@ impl Watcher {
             if shape(&health) != shape(&seen.health) {
                 said.push(format!("health {health}"));
             }
+            match (&seen.isp_stall, &status.isp.stall) {
+                (None, Some(now)) => said.push(format!("isp held up: {now}")),
+                (Some(was), None) => said.push(format!("isp held up, ended: {was}")),
+                _ => {}
+            }
+            seen.isp_stall.clone_from(&status.isp.stall);
             seen.state = status.state;
             seen.health = health;
             seen.error = error;
@@ -327,6 +335,29 @@ mod tests {
         back.health = Health::Healthy;
         assert_eq!(w.observe(&[back], t), vec!["camera cam0: health healthy"]);
         assert_eq!(w.observe(&[], t), vec!["camera cam0: no longer served"]);
+    }
+
+    #[test]
+    fn a_soft_isp_frame_held_up_is_a_line_as_it_begins_and_as_it_ends() {
+        let mut w = Watcher::default();
+        let t = Instant::now();
+        let mut s = status("cam0", State::Streaming, None, 0);
+        let _ = w.observe(&[s.clone()], t);
+        s.isp.stall = Some("soft ISP helper 2 in band 7 for 1000 ms".to_string());
+        assert_eq!(
+            w.observe(&[s.clone()], t),
+            vec!["camera cam0: isp held up: soft ISP helper 2 in band 7 for 1000 ms"]
+        );
+        s.isp.stall = Some("soft ISP helper 2 in band 7 for 2000 ms".to_string());
+        assert!(
+            w.observe(&[s.clone()], t).is_empty(),
+            "one line while it lasts"
+        );
+        s.isp.stall = None;
+        assert_eq!(
+            w.observe(&[s], t),
+            vec!["camera cam0: isp held up, ended: soft ISP helper 2 in band 7 for 2000 ms"]
+        );
     }
 
     #[test]

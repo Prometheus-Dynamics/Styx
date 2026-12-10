@@ -1029,6 +1029,32 @@ pub(crate) fn find_tuning(tuning_dirs: &[PathBuf], requested: Option<&str>) -> s
     search.find(requested)
 }
 
+/// The soft ISP's report of a frame its helpers hold up, into the slot's `isp.stall`: the ISP
+/// thread cannot return from the frame while a helper still works on it, so this is how the wait
+/// shows (the journal's watcher logs it as it begins and ends). Called on the ISP thread.
+fn stall_report(into: &std::sync::Arc<std::sync::Mutex<Option<String>>>) -> styx_soft::StallReport {
+    let into = std::sync::Arc::clone(into);
+    std::sync::Arc::new(move |stall: &styx_soft::Stall<'_>| {
+        let text = if stall.ended {
+            None
+        } else {
+            let mut text = String::from("soft ISP");
+            for (helper, band) in stall.stuck {
+                if *band == styx_soft::NO_BAND {
+                    text.push_str(&format!(" helper {helper}"));
+                } else {
+                    text.push_str(&format!(" helper {helper} in band {band}"));
+                }
+            }
+            text.push_str(&format!(" for {} ms", stall.waited.as_millis()));
+            Some(text)
+        };
+        *into
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = text;
+    })
+}
+
 impl Stage {
     /// Sets the ISP up for frames like `raw`, or says why there is no processed stream.
     fn open(
@@ -1066,6 +1092,10 @@ impl Stage {
                     plan.stats.rows,
                 ),
             )
+            .map(|mut stage| {
+                stage.set_stall_report(Some(stall_report(&ctx.slot.isp_stall)));
+                stage
+            })
             .map_err(|e| format!("soft ISP: {e}"))
         };
 
@@ -2110,5 +2140,41 @@ mod pace_tests {
                 "{w}x{h} (row_step={row_step}, col_step={col_step}) min_counted={min_counted} < 20"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    /// A soft ISP frame held up by a helper: the report puts who and where in the camera's
+    /// status (`isp.stall`, and `isp_short=` while it lasts), and its end takes it out.
+    #[test]
+    fn a_held_up_soft_isp_frame_is_in_the_status_while_it_lasts() {
+        let (commands, _) = std::sync::mpsc::channel();
+        let slot = Slot::new("cam0".to_string(), Default::default(), commands);
+        let report = stall_report(&slot.isp_stall);
+        report(&styx_soft::Stall {
+            waited: Duration::from_secs(2),
+            ended: false,
+            stuck: &[(2, 7), (3, styx_soft::NO_BAND)],
+        });
+        let status = slot.snapshot();
+        assert_eq!(
+            status.isp.stall.as_deref(),
+            Some("soft ISP helper 2 in band 7 helper 3 for 2000 ms")
+        );
+        assert_eq!(
+            status.isp.short.as_deref(),
+            Some("held up: soft ISP helper 2 in band 7 helper 3 for 2000 ms")
+        );
+        report(&styx_soft::Stall {
+            waited: Duration::from_secs(3),
+            ended: true,
+            stuck: &[],
+        });
+        let status = slot.snapshot();
+        assert_eq!(status.isp.stall, None);
+        assert_eq!(status.isp.short, None);
     }
 }

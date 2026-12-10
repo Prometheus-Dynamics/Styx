@@ -86,6 +86,12 @@ impl SoftIspStage {
         self.format
     }
 
+    /// See [`SoftIsp::set_stall_report`]: a frame its helper threads hold up is reported.
+    #[cfg(feature = "std")]
+    pub fn set_stall_report(&mut self, report: Option<crate::StallReport>) {
+        self.isp.set_stall_report(report);
+    }
+
     /// Applies `settings` to the following frames. Tables are rebuilt only for what changed.
     pub fn apply(&mut self, settings: &IspSettings) -> Result<(), StageError> {
         let mut params = params_for(&self.format, settings, &self.options);
