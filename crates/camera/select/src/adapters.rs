@@ -202,6 +202,10 @@ impl<C: Clock> Capture for NativeCapture<'_, C> {
                 self.edge = Some(Edge::Stalled { since_ns, text });
                 Ok(None)
             }
+            Event::Held { since_ns, text } => {
+                self.edge = Some(Edge::Held { since_ns, text });
+                Ok(None)
+            }
             Event::Resumed(carried) => {
                 self.edge = Some(Edge::Resumed { carried });
                 Ok(None)

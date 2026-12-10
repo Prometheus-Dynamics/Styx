@@ -341,7 +341,12 @@ pub enum Event<M = ()> {
     /// when the host did not say). Once for each failure the reader sees, before the frames after
     /// it. The stream stays attached: this is health, not an end.
     Stalled { since_ns: u64 },
-    /// The camera is back, once after a `Stalled` and before the first frame after it.
+    /// The camera has stopped because its consumer (this process, or a reader of what it
+    /// publishes) holds every buffer of the stream past the driver's bound, since `since_ns`.
+    /// Nothing failed on the device's side: frames resume, with a `Resumed`, once buffers are
+    /// given back. Once for each hold the reader sees; not a failure, and nothing to reopen.
+    Held { since_ns: u64 },
+    /// The camera is back, once after a `Stalled` or `Held` and before the first frame after it.
     Resumed(Carried),
     /// A job posted with `identity` ended without a frame, for `reason`: the block failed it, its
     /// time ran out, or it named a buffer that was not its own. Once per job, in stream order; the
@@ -1254,10 +1259,15 @@ impl<M> Frames<M> {
         let event = match next {
             Next::Frame(frame) => self.lease_for(frame).map(Event::Frame),
             Next::TimedOut => Ok(self.take_start().map_or(Event::TimedOut, Event::Started)),
+            Next::Stalled(ProducerState::HeldByConsumer { since_ns }) => {
+                Ok(Event::Held { since_ns })
+            }
             Next::Stalled(state) => Ok(Event::Stalled {
                 since_ns: match state {
                     ProducerState::Retrying { since_ns } => since_ns,
-                    ProducerState::Running | ProducerState::Unknown(_) => 0,
+                    ProducerState::Running
+                    | ProducerState::HeldByConsumer { .. }
+                    | ProducerState::Unknown(_) => 0,
                 },
             }),
             Next::Resumed { state } => Ok(Event::Resumed(state.into())),
@@ -1270,8 +1280,10 @@ impl<M> Frames<M> {
             }
             Next::Ended(end) => Ok(Event::Ended(end.into())),
         };
-        if matches!(event, Ok(Event::Stalled { .. } | Event::Ended(_)))
-            && let Some(starts) = &mut self.starts
+        if matches!(
+            event,
+            Ok(Event::Stalled { .. } | Event::Held { .. } | Event::Ended(_))
+        ) && let Some(starts) = &mut self.starts
         {
             starts.fail_all();
         }
@@ -1295,6 +1307,7 @@ impl<M> Frames<M> {
                 Event::TimedOut => return Ok(None),
                 Event::Started(_)
                 | Event::Stalled { .. }
+                | Event::Held { .. }
                 | Event::Resumed(_)
                 | Event::JobEnded { .. } => {}
                 Event::Ended(end) => return Err(Error::StreamEnded(end)),

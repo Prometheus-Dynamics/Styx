@@ -873,6 +873,8 @@ fn native_health(health: DeviceHealth, reason: &str) -> Health {
         DeviceHealth::Ok => Health::Healthy,
         DeviceHealth::Degraded => Health::Degraded(reason),
         DeviceHealth::Failed => Health::Failed(reason),
+        // Stopped by its consumer's hold: nothing of the device's own, so not a failure.
+        DeviceHealth::Held => Health::Degraded(format!("held by the consumer: {reason}")),
     }
 }
 
@@ -1690,6 +1692,22 @@ fn apply_edge(publisher: &mut Publisher, slot: &Slot, edge: Edge) {
             slot.stall_health(&text);
             slot.retrying(text);
         }
+        // Held by the consumer: the readers are told the producer is not running (since the
+        // hold), the health says held, degraded and not failed; no failure is counted, the state
+        // stays, nothing is retried or reopened. The return is an `Edge::Resumed`.
+        Edge::Held { since_ns, text } => {
+            let since_ns = if since_ns == 0 {
+                styx_socket::clock_ns()
+            } else {
+                since_ns
+            };
+            if let Some(held) = publisher.as_mut() {
+                held.producer.stall(since_ns);
+                slot.set_readers(held.producer.stats().readers);
+            }
+            slot.stalled(since_ns);
+            slot.held(text);
+        }
         Edge::Resumed { carried } => {
             let kept = carried == Carried::Kept;
             if let Some(held) = publisher.as_mut() {
@@ -1763,12 +1781,82 @@ fn describe(error: &CaptureError) -> String {
 mod tests {
     use super::*;
 
+    /// A camera held by its consumer is held in the status and health, degraded and not failed:
+    /// no failure counted, the state as it was, the producer's stall time kept; its return makes
+    /// it healthy again. A failure stall, for contrast, says failed and retrying.
+    #[test]
+    fn a_held_camera_is_degraded_and_named_held_never_failed_and_its_return_clears_it() {
+        let (commands, _) = std::sync::mpsc::channel();
+        let slot = Slot::new("cam0".to_string(), Default::default(), commands);
+        slot.started();
+        let mut publisher: Publisher = None;
+        let text = "held by the consumer since 7: the consumer holds every buffer of the stream \
+                    (4 held): no frame can be made until it gives one back";
+        apply_edge(
+            &mut publisher,
+            &slot,
+            Edge::Held {
+                since_ns: 7,
+                text: text.to_string(),
+            },
+        );
+        let status = slot.snapshot();
+        assert_eq!(status.health, Health::Degraded(text.to_string()));
+        assert_eq!(status.state, State::Streaming, "a hold is not a retry");
+        assert_eq!((status.failures, status.total_failures), (0, 0));
+        assert_eq!(status.last_error.as_deref(), Some(text));
+        assert_eq!(status.producer_since_ns, Some(7));
+
+        apply_edge(
+            &mut publisher,
+            &slot,
+            Edge::Resumed {
+                carried: Carried::Kept,
+            },
+        );
+        let status = slot.snapshot();
+        assert_eq!(status.health, Health::Healthy);
+        assert_eq!(status.state, State::Streaming);
+        assert_eq!(status.producer_since_ns, None);
+        assert_eq!(status.discontinuities, 0);
+
+        // A degraded health for another reason is not cleared by a return.
+        slot.set_health(Health::Degraded("link not confirmed".to_string()));
+        apply_edge(
+            &mut publisher,
+            &slot,
+            Edge::Resumed {
+                carried: Carried::Kept,
+            },
+        );
+        assert_eq!(
+            slot.snapshot().health,
+            Health::Degraded("link not confirmed".to_string())
+        );
+
+        apply_edge(
+            &mut publisher,
+            &slot,
+            Edge::Stalled {
+                since_ns: 9,
+                text: "camera failed, retrying since 9: bus error".to_string(),
+            },
+        );
+        let status = slot.snapshot();
+        assert!(matches!(status.health, Health::Failed(_)));
+        assert_eq!(status.state, State::Retrying);
+    }
+
     #[test]
     fn a_native_cameras_health_and_reason_are_shown_and_a_degraded_one_is_usable() {
         assert_eq!(native_health(DeviceHealth::Ok, "x"), Health::Healthy);
         assert_eq!(
             native_health(DeviceHealth::Degraded, "link not confirmed"),
             Health::Degraded("link not confirmed".to_string())
+        );
+        assert_eq!(
+            native_health(DeviceHealth::Held, "the consumer holds every buffer"),
+            Health::Degraded("held by the consumer: the consumer holds every buffer".to_string())
         );
         assert_eq!(
             native_health(DeviceHealth::Failed, ""),

@@ -477,6 +477,8 @@ pub struct Slot {
     /// [`IspStatus::stall`], written by the ISP thread's soft-ISP stall report (a callback that
     /// outlives the borrow of this slot, hence its own `Arc`).
     pub(crate) isp_stall: Arc<Mutex<Option<String>>>,
+    /// Health says held ([`Self::held`]) until the camera's return.
+    held: AtomicBool,
     pub commands: Sender<Command>,
     /// Set to end a backoff wait early (a control request, or shutdown).
     pub wake: AtomicBool,
@@ -637,6 +639,7 @@ impl Slot {
             status: Mutex::new(status),
             isp_hot: IspHotCounters::default(),
             isp_stall: Arc::default(),
+            held: AtomicBool::new(false),
             commands,
             wake: AtomicBool::new(false),
             isp_route: Mutex::new(None),
@@ -951,13 +954,24 @@ impl Slot {
         lock(&self.status).health = Health::Failed(text.to_string());
     }
 
-    /// The camera came back from a stall: a health that said failed is healthy again. A degraded
-    /// health (a reason the camera works with) is left as it was.
+    /// The camera came back from a stall: a health that said failed, or held, is healthy again.
+    /// A degraded health for another reason (one the camera works with) is left as it was.
     pub(crate) fn return_health(&self) {
+        let held = self.held.swap(false, Ordering::Relaxed);
         let mut status = lock(&self.status);
-        if matches!(status.health, Health::Failed(_)) {
+        if matches!(status.health, Health::Failed(_)) || held {
             status.health = Health::Healthy;
         }
+    }
+
+    /// The camera is stopped by its consumer's hold ([`crate::worker`]'s `Edge::Held`): health
+    /// degraded with `text` (`held by the consumer since <ns>: <reason>`), and the text is the
+    /// last error. Not a failure: no count, no state change, nothing retried.
+    pub(crate) fn held(&self, text: String) {
+        self.held.store(true, Ordering::Relaxed);
+        let mut status = lock(&self.status);
+        status.health = Health::Degraded(text.clone());
+        status.last_error = Some(text);
     }
 
     pub(crate) fn set_health(&self, health: Health) {

@@ -44,6 +44,11 @@ pub enum Edge {
     /// The camera failed and is being retried since `since_ns` (CLOCK_MONOTONIC nanoseconds). `text`
     /// is the status line: `camera failed, retrying since <ns>: <reason>`.
     Stalled { since_ns: u64, text: String },
+    /// The camera stopped because its consumer holds every buffer of the stream since `since_ns`
+    /// (CLOCK_MONOTONIC nanoseconds). Not a failure: nothing is retried or reopened, and a
+    /// `Resumed` follows once buffers go back. `text` is the status line: `held by the consumer
+    /// since <ns>: <reason>`.
+    Held { since_ns: u64, text: String },
     /// The camera is back. `Carried::Kept`: the same device carried on. `Carried::Lost`: the device
     /// was bound again and the frame sequence restarted, a discontinuity rather than a gap.
     Resumed { carried: Carried },

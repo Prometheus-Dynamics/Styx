@@ -70,6 +70,9 @@ pub struct Status {
     /// attached): `camera failed, retrying since <ns>: <reason>`, or `no frame for <ms>` when the
     /// stream has been silent past its bound (see [`Session::next_event`]). `None` while it runs.
     pub stall: Option<String>,
+    /// While the camera is stopped by its consumer's hold ([`Event::Held`]): `held by the consumer
+    /// since <ns>: <reason>`. Not a stall: no silence is named while it stands. `None` otherwise.
+    pub held: Option<String>,
     /// Silences the report named, since the session was made.
     pub silences: u64,
 }
@@ -89,6 +92,7 @@ impl Status {
             next_delay: None,
             retry_at: None,
             stall: None,
+            held: None,
             silences: 0,
         }
     }
@@ -105,6 +109,11 @@ pub enum Event {
     /// status says so. `text` is the status line: `camera failed, retrying since <ns>: <reason>`.
     /// Once for each failure the stream sees, and before any frame after it.
     Stalled { since_ns: u64, text: String },
+    /// The camera stopped because the consumer holds every buffer of its stream (Lemnos's
+    /// `HeldByConsumer`): nothing failed, nothing is reopened, and frames resume with a
+    /// `Resumed(Kept)` once buffers go back. `text` is the status line: `held by the consumer since
+    /// <ns>: <reason>`. Once for each hold.
+    Held { since_ns: u64, text: String },
     /// The camera is back. `Kept`: the same device carried on. `Lost`: the device was bound again;
     /// the session selected its mode, posted its controls and started again on the same frame
     /// stream, so the frame sequence restarts (a discontinuity, not a gap).
@@ -724,7 +733,7 @@ impl<'a, C: Clock> Session<'a, C> {
             match self.next_event(left)? {
                 Event::Frame(lease) => return Ok(Some(lease)),
                 Event::Idle => return Ok(None),
-                Event::Stalled { .. } | Event::Resumed(_) => {}
+                Event::Stalled { .. } | Event::Held { .. } | Event::Resumed(_) => {}
             }
         }
     }
@@ -789,6 +798,7 @@ impl<'a, C: Clock> Session<'a, C> {
                         // request announced: the status hears of it here.
                         self.report_exposure();
                         self.last_frame_at = Some(self.clock.now());
+                        self.status.held = None;
                         if self.silenced {
                             // The frames are back after a named silence: the return is told first,
                             // and this frame is given on the next call.
@@ -820,6 +830,10 @@ impl<'a, C: Clock> Session<'a, C> {
                     }
                     return Ok(Event::Idle);
                 }
+                // A camera held by its consumer is expected to be silent: no silence is named.
+                if self.status.held.is_some() {
+                    return Ok(Event::Idle);
+                }
                 // The no-frame report is report-only: it names the silence and tells the ring's
                 // readers, and it never ends or reopens the session. A reopen happens only on a real
                 // end of the stream or a fault the session's own calls found.
@@ -836,9 +850,11 @@ impl<'a, C: Clock> Session<'a, C> {
                 Ok(Event::Stalled { since_ns: 0, text })
             }
             Ok(FrameEvent::Stalled { since_ns }) => Ok(self.stalled(since_ns)),
+            Ok(FrameEvent::Held { since_ns }) => Ok(self.held(since_ns)),
             Ok(FrameEvent::Resumed(Carried::Kept)) => {
                 self.stall_without_reason = None;
                 self.status.stall = None;
+                self.status.held = None;
                 self.status.last_error = Some("camera back".to_string());
                 Ok(Event::Resumed(Carried::Kept))
             }
@@ -898,6 +914,19 @@ impl<'a, C: Clock> Session<'a, C> {
         self.status.stall = Some(text.clone());
         self.status.last_error = Some(text.clone());
         Event::Stalled { since_ns, text }
+    }
+
+    /// The camera stopped because its consumer holds every buffer of the stream, since `since_ns`.
+    /// The reason is the one Lemnos kept for it (`the consumer holds every buffer ...`). Not a
+    /// failure: no failure is counted, the state stays, and nothing is reopened.
+    fn held(&mut self, since_ns: u64) -> Event {
+        let reason = self
+            .sensor_reason(since_ns)
+            .unwrap_or_else(|| "the consumer holds every buffer of the stream".to_string());
+        let text = format!("held by the consumer since {since_ns}: {reason}");
+        self.status.held = Some(text.clone());
+        self.status.last_error = Some(text.clone());
+        Event::Held { since_ns, text }
     }
 
     /// Restarts the stream on the device bound again and gives the return once it has happened. A
@@ -1012,6 +1041,7 @@ impl<'a, C: Clock> Session<'a, C> {
             None => text,
         };
         self.status.stall = None;
+        self.status.held = None;
         self.silenced = false;
         self.parked = None;
         self.status.state = State::Stopped;
