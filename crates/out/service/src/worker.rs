@@ -1473,8 +1473,7 @@ fn pump_frames(
                 } else {
                     None
                 };
-                let mut published_update = None;
-                let mut keep_update = None;
+                slot.record_frame(summary, empty, achieved_meta_milli, capture.rate());
                 if let Some(held) = publisher.as_mut() {
                     let producer = &mut held.producer;
                     let mut blob = [0_u8; WIRE_BYTES];
@@ -1487,7 +1486,7 @@ fn pump_frames(
                     let reserve_cuts = producer.cut_off_for_reserve_count();
                     let kept = producer.kept_now();
                     let bound_unmet = producer.bound_unmet_count();
-                    published_update = Some((dropped, readers));
+                    let mut keep_update = None;
                     if window.reclaimed != reclaimed
                         || window.reserve_cuts != reserve_cuts
                         || window.kept != kept
@@ -1499,19 +1498,12 @@ fn pump_frames(
                         window.bound_unmet = bound_unmet;
                         keep_update = Some(window);
                     }
+                    slot.record_published(dropped, readers, keep_update);
                 }
                 #[cfg(feature = "preview")]
                 if let (Some(preview), Some(share)) = (&slot.preview, raw_preview_share) {
                     preview.offer_raw(&share);
                 }
-                slot.record_frame(
-                    summary,
-                    empty,
-                    achieved_meta_milli,
-                    published_update,
-                    keep_update,
-                    capture.rate(),
-                );
                 if let Some(asked) = switch.take() {
                     switched(slot, asked, publisher.as_ref().map(|held| held.generation));
                 }

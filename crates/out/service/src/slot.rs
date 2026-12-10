@@ -1064,16 +1064,18 @@ impl Slot {
         lock(&self.status).keep = keep;
     }
 
-    /// Called once per delivered frame on the capture thread: coalesces frame counters, rate
-    /// window, publish outcome, reader count, keep window and backend rate under one status lock
-    /// acquisition (zero allocations).
+    /// Called once per delivered frame on the capture thread, before the frame reaches any
+    /// reader: frame counters, rate window, the last frame (what `controls` answers from) and the
+    /// backend rate, under one status lock acquisition (zero allocations). A reader that has the
+    /// frame and asks for the camera's controls is answered from this frame or a later one, never
+    /// the one before (the capi proof's `get exposure` read back the frame before under load
+    /// while the summary was written after the publish). The publish outcome follows in
+    /// [`Self::record_published`].
     pub(crate) fn record_frame(
         &self,
         summary: FrameSummary,
         empty: bool,
         achieved_meta_milli: u32,
-        published: Option<(bool, usize)>,
-        keep: Option<KeepWindow>,
         rate: RateReport,
     ) {
         self.isp_hot
@@ -1096,19 +1098,23 @@ impl Slot {
         if status.state != State::Streaming && status.state != State::Retrying {
             status.state = State::Streaming;
         }
-        if let Some((dropped, readers)) = published {
-            if dropped {
-                status.publish_dropped += 1;
-            } else {
-                status.published += 1;
-            }
-            status.readers = readers;
+        status.achieved_milli = rate.achieved_milli;
+        status.rate_clamped = rate.clamped;
+    }
+
+    /// After [`Self::record_frame`], when the frame was offered to the ring: whether it was
+    /// published or dropped, the reader count and a changed keep window (zero allocations).
+    pub(crate) fn record_published(&self, dropped: bool, readers: usize, keep: Option<KeepWindow>) {
+        let mut status = lock(&self.status);
+        if dropped {
+            status.publish_dropped += 1;
+        } else {
+            status.published += 1;
         }
+        status.readers = readers;
         if let Some(window) = keep {
             status.keep = window;
         }
-        status.achieved_milli = rate.achieved_milli;
-        status.rate_clamped = rate.clamped;
     }
 
     /// Called for every frame. Takes the status lock and writes numbers; nothing is allocated.
