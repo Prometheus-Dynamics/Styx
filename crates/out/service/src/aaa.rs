@@ -2027,6 +2027,29 @@ mod tests {
 
     /// A stream up for days: the loop's newest frame in the tens of millions (a day at 120 fps is
     /// 10,368,000 frames), a set from frame 0. The work is the same few updates, made at once.
+    /// The frame left out of a set (every board caller: Atlas, the Orion bridge) arrives as 0, as
+    /// `set <id> exposure <value> 0` does: from the newest frame read on, never a frame already
+    /// read.
+    #[test]
+    fn a_manual_value_with_the_frame_left_out_goes_out_from_the_newest_frame_read() {
+        let link = Link::default();
+        link.request([
+            update(Control::Exposure, 5000, 5_002),
+            update(Control::Gain, 1000, 5_002),
+        ]);
+        let _ = link.take_request();
+        link.manual(Control::Exposure, ControlValue::Manual(157_709), 0)
+            .expect("manual exposure with no frame");
+        let mut out = Vec::new();
+        link.take_manual(&mut out, 5_000);
+        let frames: Vec<u64> = out.iter().map(|u| u.frame).collect();
+        assert_eq!(frames, vec![5_000, 5_001, 5_002], "{out:?}");
+        assert!(
+            out.iter().all(|u| u.frame >= 5_000),
+            "no frame already read"
+        );
+    }
+
     #[test]
     fn a_manual_value_on_a_stream_up_for_days_is_the_same_few_updates() {
         for newest in [10_368_000u64, 41_472_000, u64::MAX / 2] {

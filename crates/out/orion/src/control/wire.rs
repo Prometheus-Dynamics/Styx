@@ -146,7 +146,7 @@ pub enum SetControlTarget {
 /// - by device id: `{"camera", "id", "value": ...}` the same way.
 ///
 /// A bool is `on` or `off`, a number its decimal text, `auto` the word. `frame` is optional
-/// everywhere.
+/// everywhere: left out, it is [`FROM_NEWEST`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "SetControlWire")]
 pub struct SetControlAsk {
@@ -154,10 +154,18 @@ pub struct SetControlAsk {
     pub camera: String,
     #[serde(flatten)]
     pub target: SetControlTarget,
-    /// Frame number from which the update applies (0 = immediate / next frame).
+    /// The frame the update applies from. Left out (what every caller on a board sends) or 0, it
+    /// is [`FROM_NEWEST`]: from the newest frame read on, never a frame already read. A frame
+    /// already read means the same.
     #[serde(default)]
     pub frame: u64,
 }
+
+/// A set's frame when none is given, or 0: from the newest frame the camera read on, to the first
+/// frame the sensor can still take. Never one update per frame since frame 0: a manual exposure or
+/// gain under the 3A loop goes out for the frames from the newest read to the newest the loop
+/// asked for, at most 6 (the service's `aaa` `MANUAL_AHEAD`), once.
+pub const FROM_NEWEST: u64 = 0;
 
 /// What [`SetControlAsk`] is read from.
 #[derive(Debug, Deserialize)]
@@ -1058,6 +1066,21 @@ mod tests {
             SetControlTarget::Named { name, value } => (name, value),
             other => panic!("{json}: {other:?}"),
         }
+    }
+
+    /// Every board caller (Atlas's Cameras page, the bridge's own `set_named`) sends no frame:
+    /// in every shape that is [`FROM_NEWEST`], from the newest frame read on.
+    #[test]
+    fn a_set_with_the_frame_left_out_is_from_the_newest_frame() {
+        for json in [
+            r#"{"camera":"c","name":"exposure","value":157709}"#,
+            r#"{"camera":"c","name":"exposure","value":{"kind":"int","value":157709}}"#,
+            r#"{"camera":"c","id":10094850,"value":157709}"#,
+            r#"{"camera":"c","kind":"named","name":"exposure","value":"157709"}"#,
+        ] {
+            assert_eq!(ask(json).frame, FROM_NEWEST, "{json}");
+        }
+        assert_eq!(FROM_NEWEST, 0, "0 and a frame left out are one case");
     }
 
     #[test]
