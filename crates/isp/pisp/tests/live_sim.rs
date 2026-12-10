@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lemnos_camera_sim::{Memory as SimMemory, Pace, Sim, SimBuffers};
+use lemnos_client::RemoteCaller;
 use lemnos_contract_camera_isp::{CameraIsp, IspInput};
 use lemnos_contract_camera_receiver::BayerOrder as ContractBayer;
+use lemnos_core::Bound;
 use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
 use styx_frame::{
     BufferSize, FrameEntry, FrameLease, FramePool, MemoryKind, copy_counters, packed_layouts,
@@ -192,7 +194,12 @@ fn copies() -> (usize, usize) {
         .map_or((0, 0), |c| (c.copies(), c.bytes()))
 }
 
-fn set_back_end_input(socket: &Path, width: u32, height: u32) {
+/// The client is handed back, as [`stop_or_start_back_end`]'s is.
+fn set_back_end_input(
+    socket: &Path,
+    width: u32,
+    height: u32,
+) -> (Client, Bound<dyn CameraIsp, RemoteCaller>) {
     let client = Client::connect(socket, "styx-pisp-test-ctl").expect("connect");
     let mut isp = client.open::<dyn CameraIsp>("cam0-isp").expect("cam0-isp");
     isp.stop().expect("stop cam0-isp");
@@ -204,9 +211,14 @@ fn set_back_end_input(socket: &Path, width: u32, height: u32) {
     })
     .expect("set_input");
     isp.start().expect("start cam0-isp");
+    (client, isp)
 }
 
-fn stop_or_start_back_end(socket: &Path, start: bool) {
+/// The client is handed back: the back end stops when the client that started it goes away.
+fn stop_or_start_back_end(
+    socket: &Path,
+    start: bool,
+) -> (Client, Bound<dyn CameraIsp, RemoteCaller>) {
     let client = Client::connect(socket, "styx-pisp-test-ctl").expect("connect");
     let mut isp = client.open::<dyn CameraIsp>("cam0-isp").expect("cam0-isp");
     if start {
@@ -214,6 +226,7 @@ fn stop_or_start_back_end(socket: &Path, start: bool) {
     } else {
         isp.stop().expect("stop cam0-isp");
     }
+    (client, isp)
 }
 
 #[test]
@@ -276,7 +289,7 @@ fn live_path(memory: SimMemory) {
 
     // Case 2: a frame posted while both config buffers are in flight is refused, nothing is sent
     // and nothing is copied; it goes once the back end runs and completions are taken.
-    stop_or_start_back_end(sim.socket(), false);
+    drop(stop_or_start_back_end(sim.socket(), false));
     let mut busy_frames = Vec::new();
     for (k, (settings, exposure)) in frames.iter().skip(FRAMES as usize).enumerate() {
         let identity = FRAMES + k as u64;
@@ -298,7 +311,7 @@ fn live_path(memory: SimMemory) {
     }
     assert_eq!(live.in_flight(), 2, "the refused frame is not in flight");
     assert_eq!(copies().0, copies_mid, "a refused frame copies nothing");
-    stop_or_start_back_end(sim.socket(), true);
+    let _starter = stop_or_start_back_end(sim.socket(), true);
     let mut busy_done = Vec::new();
     while busy_done.len() < 2 {
         let job = live.wait().expect("wait").expect("a completion in time");
@@ -336,7 +349,8 @@ fn live_path(memory: SimMemory) {
         bytes_after - bytes_before,
     );
 
-    lend_and_refusal_cases(&mut live, sim.socket(), &frames[frames.len() - 1], &pool);
+    let _restarter =
+        lend_and_refusal_cases(&mut live, sim.socket(), &frames[frames.len() - 1], &pool);
     statistics_case(&mut live, &frames[frames.len() - 1]);
     live.stop().expect("stop the ISP");
     drop(client);
@@ -373,13 +387,13 @@ fn statistics_case(live: &mut LiveIsp, (settings, exposure): &(IspSettings, f64)
 
 /// Cases 3 to 5: a lend that Lemnos refuses (`not-lent`) falls back to copying once; a job
 /// refused by the real driver (`bad-config`) reaches the caller immediately and leaves the stream
-/// usable for the next job.
+/// usable for the next job. The client that started the back end last is handed back.
 fn lend_and_refusal_cases(
     live: &mut LiveIsp,
     socket: &Path,
     (settings, exposure): &(IspSettings, f64),
     upstream: &FramePool<()>,
-) {
+) -> (Client, Bound<dyn CameraIsp, RemoteCaller>) {
     // Case 3/4: `upstream` is host memory (not a front-end dma-buf), so real `lemnos-driver-pisp`
     // refuses the lend (`not-lent`) and `LiveIsp` falls back to copying once without dropping.
     assert!(live.lend_from(upstream), "the ISP advertises lent input");
@@ -402,7 +416,7 @@ fn lend_and_refusal_cases(
     // restoring 1280x800 lets the next frame run cleanly.
     let other: FramePool<()> =
         FramePool::host(1, BufferSize::new(input_len(), 0)).expect("another pool");
-    set_back_end_input(socket, 640, 400);
+    let _wrong = set_back_end_input(socket, 640, 400);
     let raw = raw_frame(&other, 102);
     live.post(102, settings, *exposure, &raw).expect("post");
     let started = std::time::Instant::now();
@@ -422,11 +436,12 @@ fn lend_and_refusal_cases(
         1,
         "a copied job's end is not a lend fallback"
     );
-    set_back_end_input(socket, WIDTH, HEIGHT);
+    let starter = set_back_end_input(socket, WIDTH, HEIGHT);
     drop(raw);
     let raw = raw_frame(&other, 103);
     live.post(103, settings, *exposure, &raw)
         .expect("post after the refusal");
     let job = live.wait().expect("wait").expect("completion");
     assert_eq!(check(job), 103);
+    starter
 }

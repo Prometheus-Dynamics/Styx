@@ -249,7 +249,11 @@ impl Rig {
     /// test moves only where it means to. So the receiver is silenced, the ISP answers every
     /// frame it was given (`isp_made`'s asked count reaches `frames`), the input is set, and the
     /// receiver makes frames again. The frames not made meanwhile are counted (`skipped`).
-    fn set_back_end_input_between_jobs(&self, width: u32, height: u32) {
+    fn set_back_end_input_between_jobs(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> (Client, Bound<dyn CameraIsp, RemoteCaller>) {
         self.sim.receiver_silent(true);
         self.wait_for("the ISP to answer every frame", |l| {
             field(l, "isp_made")
@@ -257,8 +261,9 @@ impl Rig {
                 .and_then(|v| v.parse::<u64>().ok())
                 == Some(number(l, "frames"))
         });
-        set_back_end_input(&self.lemnos, width, height);
+        let starter = set_back_end_input(&self.lemnos, width, height);
         self.sim.receiver_silent(false);
+        starter
     }
 
     /// As [`Self::wait_for`], moving the service's clock on by `step` between looks: for what
@@ -453,8 +458,13 @@ fn hold_back_end(socket: &Path) -> (Client, Bound<dyn CameraIsp, RemoteCaller>) 
 
 /// Restarts `cam0-isp` with a different input geometry so real `lemnos-driver-pisp` refuses jobs
 /// built for `320x40` with `reason::BAD_CONFIG` (`bad-config`), or restores `320x40` so jobs
-/// complete again on the same open streams.
-fn set_back_end_input(socket: &Path, width: u32, height: u32) {
+/// complete again on the same open streams. The client is handed back: the back end stops when the
+/// client that started it goes away.
+fn set_back_end_input(
+    socket: &Path,
+    width: u32,
+    height: u32,
+) -> (Client, Bound<dyn CameraIsp, RemoteCaller>) {
     let client = Client::connect(socket, "isp-test-input").expect("connect");
     let mut isp = client.open::<dyn CameraIsp>("cam0-isp").expect("cam0-isp");
     isp.stop().expect("stop cam0-isp");
@@ -466,6 +476,7 @@ fn set_back_end_input(socket: &Path, width: u32, height: u32) {
     })
     .expect("set_input");
     isp.start().expect("start cam0-isp");
+    (client, isp)
 }
 
 /// Stops `cam0-isp` so posted jobs stop completing until the service reopens it.
@@ -585,7 +596,7 @@ fn refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_b
 
     // Change cam0-isp's configured input size to 640x40 so real lemnos-driver-pisp refuses every
     // 320x40 job with `bad-config`.
-    rig.set_back_end_input_between_jobs(640, 40);
+    let _wrong = rig.set_back_end_input_between_jobs(640, 40);
     // Three refused jobs, then frames on the soft ISP: the clock does not move, so no try.
     seen.extend(take_while(&mut reader, 200, |got| {
         got.iter().filter(|t| t.made_by == MadeBy::Soft).count() >= 6
@@ -637,7 +648,7 @@ fn refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_b
     );
 
     // Restore cam0-isp's input to 320x40: the next try completes and the camera switches back.
-    set_back_end_input(&rig.lemnos, 320, 40);
+    let _right = set_back_end_input(&rig.lemnos, 320, 40);
     rig.clock.advance(ms(400));
     seen.extend(take_while(&mut reader, 300, |got| {
         got.iter()
