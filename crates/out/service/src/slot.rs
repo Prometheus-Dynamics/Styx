@@ -171,6 +171,9 @@ pub enum State {
     Streaming,
     /// The backend is retrying on its own (its own message is in `last_error`).
     Retrying,
+    /// Stopped because its consumers keep every buffer it could fill (`last_error` says since
+    /// when). Nothing failed: frames go on once buffers are given back.
+    Held,
     /// Waiting before the next attempt. `next_delay` is the wait.
     Backoff,
     /// Stopped by a control request. Waits for `start`.
@@ -179,12 +182,24 @@ pub enum State {
     Off,
 }
 
+impl State {
+    /// The state once a frame comes. One taken just before a failure or a hold was told does not
+    /// end it: the camera's return does.
+    const fn on_frame(self) -> Self {
+        match self {
+            Self::Retrying | Self::Held => self,
+            _ => Self::Streaming,
+        }
+    }
+}
+
 impl fmt::Display for State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             State::Absent => "absent",
             State::Streaming => "streaming",
             State::Retrying => "retrying",
+            State::Held => "held",
             State::Backoff => "backoff",
             State::Stopped => "stopped",
             State::Off => "off",
@@ -835,7 +850,7 @@ impl Slot {
 
     pub(crate) fn resumed(&self) {
         let mut status = lock(&self.status);
-        if status.state == State::Retrying {
+        if matches!(status.state, State::Retrying | State::Held) {
             status.state = State::Streaming;
         }
     }
@@ -982,12 +997,13 @@ impl Slot {
         }
     }
 
-    /// The camera is stopped by its consumer's hold ([`crate::worker`]'s `Edge::Held`): health
-    /// degraded with `text` (`held by the consumer since <ns>: <reason>`), and the text is the
-    /// last error. Not a failure: no count, no state change, nothing retried.
+    /// The camera is stopped by its consumer's hold ([`crate::worker`]'s `Edge::Held`): held, its
+    /// health degraded with `text` (`held by the consumer since <ns>: <reason>`), and the text is
+    /// the last error. Not a failure: no count, nothing retried.
     pub(crate) fn held(&self, text: String) {
         self.held.store(true, Ordering::Relaxed);
         let mut status = lock(&self.status);
+        status.state = State::Held;
         status.health = Health::Degraded(text.clone());
         status.last_error = Some(text);
     }
@@ -1113,9 +1129,7 @@ impl Slot {
         status.measured_milli = status.rate_window.measured_milli();
         status.achieved_meta_milli = (achieved_meta_milli != 0).then_some(achieved_meta_milli);
         status.last_frame = Some(summary);
-        if status.state != State::Streaming && status.state != State::Retrying {
-            status.state = State::Streaming;
-        }
+        status.state = status.state.on_frame();
         status.achieved_milli = rate.achieved_milli;
         status.rate_clamped = rate.clamped;
     }
@@ -1161,9 +1175,7 @@ impl Slot {
             gain_milli: meta.analogue_gain_milli,
             controls: meta.controls,
         });
-        if status.state != State::Streaming && status.state != State::Retrying {
-            status.state = State::Streaming;
-        }
+        status.state = status.state.on_frame();
     }
 
     pub(crate) fn set_isp_route(&self, route: Option<Sender<IspSocket>>) {

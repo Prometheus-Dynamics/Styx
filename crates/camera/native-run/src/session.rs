@@ -991,8 +991,9 @@ impl<'a, C: Clock> Session<'a, C> {
         let reason = self.sensor_reason(since_ns);
         self.stall_without_reason = reason.is_none().then_some(since_ns);
         let reason = reason.unwrap_or_else(|| "the device gave no reason".to_string());
-        // A silence named before is this stall's now.
+        // A silence named before is this stall's now, and a hold it ended is over.
         self.silenced = false;
+        self.status.held = None;
         let text = format!("camera failed, retrying since {since_ns}: {reason}");
         self.status.stall = Some(text.clone());
         self.status.last_error = Some(text.clone());
@@ -1006,6 +1007,10 @@ impl<'a, C: Clock> Session<'a, C> {
         let reason = self
             .sensor_reason(since_ns)
             .unwrap_or_else(|| "the consumer holds every buffer of the stream".to_string());
+        // A silence or a failure named before is this hold's now.
+        self.silenced = false;
+        self.stall_without_reason = None;
+        self.status.stall = None;
         let text = format!("held by the consumer since {since_ns}: {reason}");
         self.status.held = Some(text.clone());
         self.status.last_error = Some(text.clone());

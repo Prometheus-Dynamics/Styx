@@ -16,10 +16,11 @@ shm-ring-buffers = { workspace = true }
 shm-ring-doorbell = { workspace = true }
 shm-ring-holds = { workspace = true }
 shm-fdpass = { workspace = true }
+# Which process a reader is, as the kernel says.
+lemnos-linux-sys = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-lemnos-linux-sys = { workspace = true }
 
 [lints]
 workspace = true

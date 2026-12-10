@@ -1637,13 +1637,14 @@ impl fmt::Display for OwnerDisplay<'_> {
     }
 }
 
-struct ProducerDisplay(Option<u64>);
+struct ProducerDisplay(crate::State, Option<u64>);
 
 impl fmt::Display for ProducerDisplay {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Some(since) => write!(f, "retrying:{since}"),
-            None => f.write_str("running"),
+        match (self.0, self.1) {
+            (crate::State::Held, Some(since)) => write!(f, "held:{since}"),
+            (_, Some(since)) => write!(f, "retrying:{since}"),
+            (_, None) => f.write_str("running"),
         }
     }
 }
@@ -1811,7 +1812,7 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
         ),
         status.lemnos_skipped,
         status.lemnos_at_limit,
-        ProducerDisplay(status.producer_since_ns),
+        ProducerDisplay(status.state, status.producer_since_ns),
         DisplayLayout(status.layout_refused),
         OptDisplay(status.fault, "-"),
         keep.bound_unmet,
@@ -2193,7 +2194,7 @@ pub struct CameraLine {
     pub rate_clamped: Option<bool>,
     /// Why the rates differ, as the service writes it (one word: spaces are `_`).
     pub rate_reason: Option<String>,
-    /// The producer's state as one word: `running`, or `retrying:<since_ns>`.
+    /// The producer's state as one word: `running`, `retrying:<since_ns>` or `held:<since_ns>`.
     pub producer: Option<String>,
     /// The layout refusal in force, as its values (`layout_refused=<ring|marks>:<found>:<expected>`).
     pub layout_refused: Option<LayoutRefusal>,

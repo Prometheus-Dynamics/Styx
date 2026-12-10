@@ -5,9 +5,9 @@
 //!
 //! Words (u64, every access atomic): 0 reserved (zero); 1 seq, a seqlock: odd while the producer
 //! writes words 2 to 5, even when they are stable; 2 edges, the number of state changes this
-//! producer ever made; 3 state, 0 running and 1 retrying (other values pass through as
-//! [`ProducerState::Unknown`]); 4 since_ns, the CLOCK_MONOTONIC time of the edge to retrying (0
-//! while running); 5 recovery, set at each edge back to running: 0 kept (the same driver instance
+//! producer ever made; 3 state, 0 running, 1 retrying and 2 held (other values pass through as
+//! [`ProducerState::Unknown`]); 4 since_ns, the CLOCK_MONOTONIC time the state began (0 while
+//! running); 5 recovery, set at each edge back to running: 0 kept (the same driver instance
 //! came back), 1 lost (the device was rebound: a new instance). Other values read as lost, the
 //! conservative reading: a sequence discontinuity.
 //!
@@ -78,6 +78,13 @@ pub enum ProducerState {
     /// the CLOCK_MONOTONIC time of the failure, in nanoseconds.
     Retrying {
         /// When the retry began, CLOCK_MONOTONIC nanoseconds.
+        since_ns: u64,
+    },
+    /// The camera has stopped because its frames are held: its consumers keep every buffer it
+    /// could fill. Nothing failed, and the frames go on once buffers are given back. `since_ns`
+    /// is when that began, CLOCK_MONOTONIC nanoseconds.
+    Held {
+        /// When the hold began, CLOCK_MONOTONIC nanoseconds.
         since_ns: u64,
     },
     /// Another state value, passed through and never read as running.
@@ -261,7 +268,7 @@ impl StateWriter {
         self.state = state;
         self.recovery = recovery;
         let since = match state {
-            ProducerState::Retrying { since_ns } => since_ns,
+            ProducerState::Retrying { since_ns } | ProducerState::Held { since_ns } => since_ns,
             _ => 0,
         };
         self.publish(state, recovery, since);
@@ -313,6 +320,7 @@ impl StateWriter {
         let word = match state {
             ProducerState::Running => 0,
             ProducerState::Retrying { .. } => 1,
+            ProducerState::Held { .. } => 2,
             ProducerState::Unknown(code) => u64::from(code),
         };
         self.map.store(W_EDGES, self.edges, Ordering::Relaxed);
@@ -376,6 +384,7 @@ impl StateReader {
                 state: match word {
                     0 => ProducerState::Running,
                     1 => ProducerState::Retrying { since_ns },
+                    2 => ProducerState::Held { since_ns },
                     other => ProducerState::Unknown(other as u32),
                 },
                 recovery: Carried::from_code(recovery),

@@ -257,12 +257,13 @@ impl Session {
     fn stall_edge(&mut self, state: ProducerState) {
         self.stalls += 1;
         self.stall_started.get_or_insert_with(monotonic_ns);
-        let since = match state {
-            ProducerState::Retrying { since_ns } => since_ns,
-            _ => 0,
+        let (word, since) = match state {
+            ProducerState::Retrying { since_ns } => ("retrying", since_ns),
+            ProducerState::Held { since_ns } => ("held", since_ns),
+            _ => ("stopped", 0),
         };
         eprintln!(
-            "producer stalled: seen at {} ns, retrying since {since} ns (edge {})",
+            "producer stalled: seen at {} ns, {word} since {since} ns (edge {})",
             monotonic_ns(),
             self.stalls
         );

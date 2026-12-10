@@ -269,6 +269,10 @@ pub struct ReaderInfo {
     /// Whether the reader was cut off for the reserve (it held a frame past the keep window while
     /// the camera needed its buffer).
     pub for_reserve: bool,
+    /// How many of the producer's buffers it holds now.
+    pub holds: usize,
+    /// The process that connected, when the kernel says.
+    pub pid: Option<i32>,
 }
 
 /// Publishes frames to any number of readers in other processes.
@@ -813,10 +817,20 @@ impl<M> Producer<M> {
         if matches!(self.state.state(), ProducerState::Retrying { .. }) {
             return;
         }
-        if self
-            .state
-            .change(ProducerState::Retrying { since_ns }, self.state.recovery())
-        {
+        self.stop(ProducerState::Retrying { since_ns });
+    }
+
+    /// The camera has stopped because its consumers keep every buffer it could fill, since
+    /// `since_ns`: as [`Producer::stall`], and the readers are told `Held`.
+    pub fn hold(&mut self, since_ns: u64) {
+        if matches!(self.state.state(), ProducerState::Held { .. }) {
+            return;
+        }
+        self.stop(ProducerState::Held { since_ns });
+    }
+
+    fn stop(&mut self, state: ProducerState) {
+        if self.state.change(state, self.state.recovery()) {
             self.ring_all();
         }
     }
@@ -838,7 +852,7 @@ impl<M> Producer<M> {
         self.state.set_isp(isp);
     }
 
-    /// The producer's state now: running, or retrying since when.
+    /// The producer's state now: running, or retrying or held since when.
     pub fn producer_state(&self) -> ProducerState {
         self.state.state()
     }
@@ -1106,7 +1120,8 @@ impl<M> Producer<M> {
         }
     }
 
-    /// Each connected reader's slot and whether it has been cut off, and for which reason.
+    /// Each connected reader: its slot, its process, what it holds, and whether it has been cut
+    /// off and for which reason. Makes a system call for each, so it is not for every frame.
     pub fn readers(&self) -> Vec<ReaderInfo> {
         self.links
             .iter()
@@ -1114,6 +1129,14 @@ impl<M> Producer<M> {
                 slot: link.slot,
                 cut_off: self.is_cut(link),
                 for_reserve: link.reserve_cut,
+                holds: link.marks.as_ref().map_or(0, |marks| {
+                    (0..self.frames.buffers() as u32)
+                        .filter(|&buffer| !marks.holders_of(BufferIndex(buffer)).is_empty())
+                        .count()
+                }),
+                pid: lemnos_linux_sys::unix::peer_cred(link.socket.as_fd())
+                    .ok()
+                    .map(|peer| peer.pid),
             })
             .collect()
     }

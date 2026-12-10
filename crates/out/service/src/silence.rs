@@ -34,7 +34,7 @@ const PERIODS: u32 = 10;
 /// The most one wait adds to a silence.
 const TURN_MAX: Duration = Duration::from_millis(200);
 
-/// The files kept, and their bytes in all: the oldest go first.
+/// The files kept of each kind, and their bytes in all: the oldest go first.
 const FILES_MAX: usize = 64;
 const BYTES_MAX: u64 = 8 << 20;
 const FILE_MAX: usize = 256 << 10;
@@ -108,14 +108,38 @@ pub(crate) struct Evidence {
     pub detail: Vec<String>,
 }
 
-/// Looks at a silent camera: its status, `holders` of its buffers, what the backend says of
-/// itself and of the daemon behind it (one call, bounded by its deadline), and this process's
-/// threads and descriptors.
+/// What a record is of: a camera that went silent, or one its consumers hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Silence,
+    Held,
+}
+
+impl Kind {
+    /// What its files' names start with.
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Silence => "silence-",
+            Self::Held => "held-",
+        }
+    }
+
+    /// What its journal line says.
+    const fn says(self) -> &'static str {
+        match self {
+            Self::Silence => SILENT,
+            Self::Held => "held",
+        }
+    }
+}
+
+/// Looks at a camera that gives no frames (`what`): its status, `holders` of its buffers, what
+/// the backend says of itself and of the daemon behind it (one call, bounded by its deadline),
+/// and this process's threads and descriptors.
 pub(crate) fn evidence(
-    quiet: Duration,
-    bound: Duration,
+    what: &str,
     status: &CameraStatus,
-    holders: String,
+    holders: Vec<String>,
     capture: &dyn Capture,
 ) -> Evidence {
     let last = status.last_frame.as_ref().map_or_else(
@@ -124,9 +148,7 @@ pub(crate) fn evidence(
     );
     let mut facts = vec![
         format!(
-            "no frame for {} ms (bound {} ms), now {} ns, frames {}, last frame {last}",
-            quiet.as_millis(),
-            bound.as_millis(),
+            "{what}, now {} ns, frames {}, last frame {last}",
             styx_socket::clock_ns(),
             status.frames,
         ),
@@ -134,8 +156,8 @@ pub(crate) fn evidence(
             "state {}, starts {}, failures {} in a row and {} in all, last error {:?}",
             status.state, status.starts, status.failures, status.total_failures, status.last_error
         ),
-        holders,
     ];
+    facts.extend(holders);
     facts.extend(capture.diagnose());
     facts.push(descriptors());
     Evidence {
@@ -200,9 +222,20 @@ fn threads() -> Vec<String> {
     out
 }
 
+impl Evidence {
+    /// Keeps it: a journal line, and with a `dir` a file of it all.
+    pub(crate) fn keep(&self, dir: Option<&Path>, id: &str, kind: Kind) {
+        let facts = self.facts.join("; ");
+        crate::journal::line(&format!("camera {id}: {}: {facts}", kind.says()));
+        if let Some(dir) = dir {
+            keep(dir, id, kind, self);
+        }
+    }
+}
+
 /// Writes the evidence of camera `id` to a new file in `dir`, on a thread of its own: a slow disk
 /// holds up no camera. A file that cannot be written is a journal line.
-pub(crate) fn keep(dir: &Path, id: &str, evidence: &Evidence) {
+fn keep(dir: &Path, id: &str, kind: Kind, evidence: &Evidence) {
     let mut text = format!("camera {id}\n");
     for line in evidence.facts.iter().chain(&evidence.detail) {
         let _ = writeln!(text, "{line}");
@@ -213,7 +246,7 @@ pub(crate) fn keep(dir: &Path, id: &str, evidence: &Evidence) {
         .spawn({
             let id = id.clone();
             move || {
-                if let Err(e) = write(&dir, &id, &text) {
+                if let Err(e) = write(&dir, &id, kind, &text) {
                     crate::journal::note(
                         &id,
                         "evidence not kept",
@@ -228,7 +261,7 @@ pub(crate) fn keep(dir: &Path, id: &str, evidence: &Evidence) {
 }
 
 /// One file, and the oldest of the others removed past the bounds. One writer at a time.
-fn write(dir: &Path, id: &str, text: &str) -> std::io::Result<()> {
+fn write(dir: &Path, id: &str, kind: Kind, text: &str) -> std::io::Result<()> {
     static ONE: Mutex<u64> = Mutex::new(0);
     let mut count = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     *count += 1;
@@ -243,7 +276,8 @@ fn write(dir: &Path, id: &str, text: &str) -> std::io::Result<()> {
         .collect();
     // The process and its count keep the name new where a board's clock is not set.
     let path = dir.join(format!(
-        "silence-{seconds:010}-{}-{count}-{id}.txt",
+        "{}{seconds:010}-{}-{count}-{id}.txt",
+        kind.prefix(),
         std::process::id()
     ));
     let mut end = text.len().min(FILE_MAX);
@@ -251,17 +285,18 @@ fn write(dir: &Path, id: &str, text: &str) -> std::io::Result<()> {
         end -= 1;
     }
     std::fs::write(&path, &text[..end])?;
-    prune(dir, &path)
+    prune(dir, kind, &path)
 }
 
-/// Removes the oldest evidence files in `dir` past [`FILES_MAX`] and [`BYTES_MAX`], never `newest`.
-fn prune(dir: &Path, newest: &Path) -> std::io::Result<()> {
+/// Removes the oldest evidence files of one kind in `dir` past [`FILES_MAX`] and [`BYTES_MAX`],
+/// never `newest`.
+fn prune(dir: &Path, kind: Kind, newest: &Path) -> std::io::Result<()> {
     let mut files: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("silence-")
+        if name.starts_with(kind.prefix())
             && name.ends_with(".txt")
             && entry.path() != newest
             && let Ok(meta) = entry.metadata()
@@ -353,7 +388,7 @@ mod tests {
         std::fs::write(dir.path().join("other.txt"), "kept").expect("another file");
         for n in 0..FILES_MAX + 5 {
             let long = "x".repeat(2 * FILE_MAX);
-            write(dir.path(), &format!("cam:{n}"), &long).expect("write");
+            write(dir.path(), &format!("cam:{n}"), Kind::Silence, &long).expect("write");
         }
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .expect("read the folder")

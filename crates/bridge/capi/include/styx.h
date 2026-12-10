@@ -388,7 +388,7 @@ void styx_frame_release(styx_frame *frame);
 
 /* One camera's counters, decoded from styx-counters' record. Codes (plain integers):
  *   owner:   0 none, 1 native, 2 libcamera, 3 v4l2
- *   state:   0 absent, 1 streaming, 2 retrying, 3 backoff, 4 stopped, 5 off
+ *   state:   0 absent, 1 streaming, 2 retrying, 3 backoff, 4 stopped, 5 off, 6 held
  *   health:  0 unknown, 1 healthy, 2 degraded, 3 failed
  *   publish: 0 waiting, 1 publishing, 2 not publishable
  * drops[i] is the count for drop reason i: 0 pool_exhausted, 1 held_buffer, 2 ring_full,

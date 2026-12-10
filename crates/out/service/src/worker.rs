@@ -1384,6 +1384,7 @@ fn pump_frames(
     slot.set_controls_info(capture.controls_info());
     let mut delivered = false;
     let mut silence = crate::silence::Watch::default();
+    let mut hold_kept: Option<Duration> = None;
     let reopen_when_silent = slot.settings.reopen_when_silent != Some(false);
     // The newest frame's id, and the manual exposure and gain the 3A loop's capture side posts
     // (see `post_aaa`); room for the loop's lead in frames, so posting allocates nothing.
@@ -1574,17 +1575,16 @@ fn pump_frames(
                         // it out of the folder.
                         if delivered || status.failures == 0 {
                             let holders = holders(publisher, isp);
-                            let seen =
-                                crate::silence::evidence(quiet, bound, &status, holders, capture);
-                            crate::journal::line(&format!(
-                                "camera {}: {}: {}",
-                                slot.id,
-                                crate::silence::SILENT,
-                                seen.facts.join("; ")
-                            ));
-                            if let Some(dir) = &shared.config.diagnostics_dir {
-                                crate::silence::keep(dir, &slot.id, &seen);
-                            }
+                            let what = format!(
+                                "no frame for {} ms (bound {} ms)",
+                                quiet.as_millis(),
+                                bound.as_millis()
+                            );
+                            crate::silence::evidence(&what, &status, holders, capture).keep(
+                                shared.config.diagnostics_dir.as_deref(),
+                                &slot.id,
+                                crate::silence::Kind::Silence,
+                            );
                         }
                         break Ended::Silent { quiet, delivered };
                     }
@@ -1610,7 +1610,24 @@ fn pump_frames(
             post_aaa(capture, slot, last_id, &mut manual);
         }
         if let Some(edge) = capture.take_edge() {
+            let hold = match &edge {
+                Edge::Held { text, .. } => Some(text.clone()),
+                _ => None,
+            };
             apply_edge(publisher, slot, edge);
+            // Who holds the buffers, once a minute at most: a consumer may hold them often.
+            let now = shared.clock.now();
+            if let Some(text) = hold
+                && hold_kept.is_none_or(|at| now.saturating_sub(at) >= HOLD_KEPT_EVERY)
+            {
+                hold_kept = Some(now);
+                let holders = holders(publisher, isp);
+                crate::silence::evidence(&text, &slot.snapshot(), holders, capture).keep(
+                    shared.config.diagnostics_dir.as_deref(),
+                    &slot.id,
+                    crate::silence::Kind::Held,
+                );
+            }
         }
         // A range that moved (a frame rate changing exposure's ceiling, a restart): read again.
         let generation = capture.controls_generation();
@@ -1743,19 +1760,37 @@ fn pump_frames(
     ended
 }
 
-/// Who holds the camera's buffers now, for a silence's record.
-fn holders(publisher: &Publisher, isp: Option<&crate::isp::Feed>) -> String {
+/// The shortest time between two records of a camera held by its consumers.
+const HOLD_KEPT_EVERY: Duration = Duration::from_secs(60);
+
+/// Who holds the camera's buffers now, for the record of a silence or a hold: the counts, then
+/// each reader of the camera's frames.
+fn holders(publisher: &Publisher, isp: Option<&crate::isp::Feed>) -> Vec<String> {
     let isp = isp.map_or(0, crate::isp::Feed::outstanding);
     match publisher {
         Some(held) => {
             let ring = held.producer.stats();
-            format!(
+            let mut out = vec![format!(
                 "buffers: {} out of the camera's hands ({} kept by the ring, reserve {}), {isp} \
                  with the ISP; {} readers, {} cut off",
                 ring.outstanding, ring.kept, ring.reserve, ring.readers, ring.cut_off
-            )
+            )];
+            out.extend(held.producer.readers().into_iter().map(|reader| {
+                let name = reader.pid.map_or_else(String::new, |pid| {
+                    std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default()
+                });
+                format!(
+                    "reader {}: process {} ({}) holds {} buffers{}",
+                    reader.slot,
+                    reader.pid.unwrap_or(0),
+                    name.trim(),
+                    reader.holds,
+                    if reader.cut_off { ", cut off" } else { "" }
+                )
+            }));
+            out
         }
-        None => format!("buffers: not published, {isp} with the ISP"),
+        None => vec![format!("buffers: not published, {isp} with the ISP")],
     }
 }
 
@@ -1781,9 +1816,9 @@ fn apply_edge(publisher: &mut Publisher, slot: &Slot, edge: Edge) {
             slot.stall_health(&text);
             slot.retrying(text);
         }
-        // Held by the consumer: the readers are told the producer is not running (since the
-        // hold), the health says held, degraded and not failed; no failure is counted, the state
-        // stays, nothing is retried or reopened. The return is an `Edge::Resumed`.
+        // Held by the consumer: the readers are told so, the state is held and the health
+        // degraded, not failed; no failure is counted, nothing is retried or reopened. The return
+        // is an `Edge::Resumed`.
         Edge::Held { since_ns, text } => {
             let since_ns = if since_ns == 0 {
                 styx_socket::clock_ns()
@@ -1791,7 +1826,7 @@ fn apply_edge(publisher: &mut Publisher, slot: &Slot, edge: Edge) {
                 since_ns
             };
             if let Some(held) = publisher.as_mut() {
-                held.producer.stall(since_ns);
+                held.producer.hold(since_ns);
                 slot.set_readers(held.producer.stats().readers);
             }
             slot.stalled(since_ns);
@@ -1870,8 +1905,8 @@ fn describe(error: &CaptureError) -> String {
 mod tests {
     use super::*;
 
-    /// A camera held by its consumer is held in the status and health, degraded and not failed:
-    /// no failure counted, the state as it was, the producer's stall time kept; its return makes
+    /// A camera held by its consumer is held in the status, its health degraded and not failed:
+    /// no failure counted, the producer's stall time kept; its return makes
     /// it healthy again. A failure stall, for contrast, says failed and retrying.
     #[test]
     fn a_held_camera_is_degraded_and_named_held_never_failed_and_its_return_clears_it() {
@@ -1891,7 +1926,7 @@ mod tests {
         );
         let status = slot.snapshot();
         assert_eq!(status.health, Health::Degraded(text.to_string()));
-        assert_eq!(status.state, State::Streaming, "a hold is not a retry");
+        assert_eq!(status.state, State::Held);
         assert_eq!((status.failures, status.total_failures), (0, 0));
         assert_eq!(status.last_error.as_deref(), Some(text));
         assert_eq!(status.producer_since_ns, Some(7));

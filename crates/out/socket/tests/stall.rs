@@ -170,6 +170,55 @@ fn a_reader_attaching_during_a_stall_reads_retrying_at_once() {
 }
 
 #[test]
+fn a_held_camera_is_told_as_one_and_a_failure_meanwhile_is_told_too() {
+    let mut producer = producer();
+    let mut reader = attach(&mut producer, "held");
+    producer.hold(7);
+    assert_eq!(reader.producer(), ProducerState::Held { since_ns: 7 });
+    std::assert_matches!(
+        reader.next_event().expect("live"),
+        Next::Stalled(ProducerState::Held { since_ns: 7 })
+    );
+    // Told once, and said again it changes nothing.
+    producer.hold(8);
+    std::assert_matches!(reader.next_event().expect("live"), Next::Idle);
+    producer.stall(9);
+    std::assert_matches!(reader.next_event().expect("live"), Next::Resumed { .. });
+    std::assert_matches!(
+        reader.next_event().expect("live"),
+        Next::Stalled(ProducerState::Retrying { since_ns: 9 })
+    );
+    producer.resume(Carried::Kept);
+    std::assert_matches!(
+        reader.next_event().expect("live"),
+        Next::Resumed {
+            state: Carried::Kept
+        }
+    );
+}
+
+#[test]
+fn a_producer_says_which_process_each_reader_is_and_what_it_holds() {
+    let mut producer = producer();
+    let mut holder = attach(&mut producer, "holder");
+    let _other = attach(&mut producer, "other");
+    let mut held = Vec::new();
+    for id in 1..=2 {
+        publish(&mut producer, id);
+        held.push(holder.next_frame().expect("live").expect("a frame"));
+    }
+    let holds = |producer: &styx_socket::Producer| {
+        let readers = producer.readers();
+        let me = i32::try_from(std::process::id()).ok();
+        assert!(readers.iter().all(|r| r.pid == me), "{readers:?}");
+        readers.iter().map(|r| r.holds).collect::<Vec<_>>()
+    };
+    assert_eq!(holds(&producer), [2, 0]);
+    drop(held);
+    assert_eq!(holds(&producer), [0, 0]);
+}
+
+#[test]
 fn a_plain_frame_loop_sees_only_frames_through_a_stall() {
     let mut producer = producer();
     let mut reader = attach(&mut producer, "plain");

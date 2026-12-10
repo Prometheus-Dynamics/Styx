@@ -428,6 +428,73 @@ fn a_device_bound_again_stays_attached_and_resumes_without_a_gap() {
     fixture.finish();
 }
 
+/// A camera stopped by its consumers' hold is `held`: not streaming, not retrying, not failed. Its
+/// readers are told the same and stay on, the record says who holds what, and the hold's end is a
+/// return.
+#[test]
+fn a_held_camera_says_held_to_its_status_and_its_readers_and_goes_on_when_let_go() {
+    let fixture = Fixture::start();
+    let mut reader = connect(&fixture.camera_socket());
+    events(&mut reader, "frames before the hold", |e| frames(e) >= 5);
+    let line0 = fixture.line();
+
+    fixture.rig.receiver_held(true);
+    let hold = events(&mut reader, "the hold", |e| e.iter().any(is_stall));
+    let Some(Ev::Stalled(ProducerState::Held { since_ns })) = hold.last() else {
+        panic!("a hold is told as one: {hold:?}");
+    };
+    let during = fixture.wait("held", |l| field(l, "state") == Some("held"));
+    assert_eq!(
+        field(&during, "producer"),
+        Some(format!("held:{since_ns}").as_str()),
+        "{during}"
+    );
+    assert!(
+        rest(&during, "last_error").is_some_and(|e| e.starts_with("held by the consumer since ")),
+        "{during}"
+    );
+    assert!(
+        field(&during, "health").is_some_and(|h| h.starts_with("degraded")),
+        "{during}"
+    );
+    for key in ["starts", "failures", "total_failures"] {
+        assert_eq!(number(&during, key), number(&line0, key), "{key}: {during}");
+    }
+    let me = format!("process {} (", std::process::id());
+    let until = Instant::now() + WAIT;
+    while !styx_service::journal::recent().iter().any(|l| {
+        l.starts_with(&format!("camera {CAM}: held: held by the consumer since "))
+            && l.contains(&me)
+    }) {
+        assert!(
+            Instant::now() < until,
+            "no record of who holds it: {:?}",
+            styx_service::journal::recent()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Held well past the silence that reopens a camera that says nothing: it is not reopened.
+    let quiet = events_for(&mut reader, Duration::from_secs(4));
+    assert_eq!(quiet, [], "nothing comes while it is held");
+    assert_eq!(field(&fixture.line(), "state"), Some("held"));
+
+    fixture.rig.receiver_held(false);
+    let back = events(&mut reader, "the return and frames after it", |e| {
+        e.iter().any(is_return) && frames(e) >= 5
+    });
+    assert_eq!(back.first(), Some(&Ev::Resumed(Carried::Kept)), "{back:?}");
+    let after = fixture.wait("streaming again", |l| {
+        field(l, "state") == Some("streaming")
+    });
+    assert_eq!(field(&after, "producer"), Some("running"), "{after}");
+    assert_eq!(field(&after, "health"), Some("healthy"), "{after}");
+    assert_eq!(
+        number(&after, "starts"),
+        number(&line0, "starts"),
+        "{after}"
+    );
+}
+
 #[test]
 fn a_silent_camera_is_reported_by_name_and_its_return_is_kept_on_the_same_session() {
     let fixture = Fixture::start();
