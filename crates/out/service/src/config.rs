@@ -18,8 +18,11 @@
 //! # The Lemnos daemon that holds the native cameras. Without it no native camera is listed.
 //! lemnos_socket = "/run/lemnos/lemnosd.sock"
 //!
-//! # Cameras to serve, by their id (for example "lemnos:sensor0", "usb:0000:00:14.0-2",
-//! # "libcamera:...", "/dev/video2"). Empty means every camera found.
+//! # Cameras to serve, by name (for example "lemnos:sensor0", "usb:0000:00:14.0-2",
+//! # "libcamera:...", "sysfs:/sys/devices/...", "/dev/video2"). Empty means every camera found.
+//! # A camera is served under the name it has here or in `[camera.<name>]`, and under its most
+//! # stable one when neither names it. A node path is the least stable: after a reboot or a replug
+//! # it can be another camera's.
 //! cameras = []
 //!
 //! # Force every camera to one backend. A camera the backend does not list makes the scan fail
@@ -114,7 +117,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use styx_native_run::{Backoff, BackoffError};
-use styx_select::Backend;
+use styx_select::{Backend, Selected};
 
 /// The backend a camera may be forced to, as the config names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -734,7 +737,7 @@ pub struct Config {
     /// Virtual V4L2 nodes to use, by any of their names.
     #[serde(default)]
     pub virtual_nodes: Vec<String>,
-    /// The cameras to serve, by id. Empty serves every camera found.
+    /// The cameras to serve, by any of their names. Empty serves every camera found.
     #[serde(default)]
     pub cameras: Vec<String>,
     /// Directories of tuning files for the 3A loop, searched in order before `STYX_TUNING_PATH`,
@@ -957,6 +960,18 @@ impl Config {
             settings.preview = Some(inherited);
         }
         settings
+    }
+
+    /// The name `camera` is served under: the one the config uses (its id first, then `cameras`,
+    /// then a `[camera.<name>]`), or its id when the config does not name it.
+    pub(crate) fn served_as<'a>(&'a self, camera: &'a Selected) -> &'a str {
+        let mut names = self.cameras.iter().chain(self.camera.keys());
+        if names.clone().any(|name| *name == camera.id) {
+            return &camera.id;
+        }
+        names
+            .find(|name| camera.is_named(name))
+            .unwrap_or(&camera.id)
     }
 
     /// The backends whose listers run on a scan. `backends` when set; else the global `force`'s

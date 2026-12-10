@@ -94,6 +94,15 @@ pub struct Selected {
     pub reason: Reason,
     /// Every backend that lists the camera, in preference order.
     pub seen_by: Vec<Backend>,
+    /// Everything that names the camera, from every backend that lists it.
+    pub anchors: Vec<Anchor>,
+}
+
+impl Selected {
+    /// Whether `name` is one of the camera's names ([`Anchor::is_named`]), its id or another.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.id == name || self.anchors.iter().any(|a| a.is_named(name))
+    }
 }
 
 /// Why a camera was left out.
@@ -218,11 +227,11 @@ impl Cluster {
     fn names_include(&self, names: &[&str]) -> bool {
         self.anchors
             .iter()
-            .any(|a| names.contains(&a.name().as_str()))
+            .any(|a| names.iter().any(|name| a.is_named(name)))
     }
 
     fn has_name(&self, name: &str) -> bool {
-        self.anchors.iter().any(|a| a.name() == name)
+        self.anchors.iter().any(|a| a.is_named(name))
     }
 
     fn seen_by(&self) -> Vec<Backend> {
@@ -346,6 +355,7 @@ pub fn plan(
             key,
             reason,
             seen_by,
+            anchors: cluster.anchors.clone(),
         });
     }
     Ok(out)

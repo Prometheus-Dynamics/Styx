@@ -93,6 +93,15 @@ impl Anchor {
         }
     }
 
+    /// Whether `name` is this anchor's: [`Anchor::name`], or the bare path of a device node
+    /// (`/dev/video2` for `video:/dev/video2`).
+    pub fn is_named(&self, name: &str) -> bool {
+        match self {
+            Anchor::VideoNode(path) if name.starts_with('/') => path.as_os_str() == name,
+            _ => self.name() == name,
+        }
+    }
+
     /// Lower ranks name a camera first: Lemnos device, then USB port, then sysfs device, then
     /// libcamera id, then node path (node paths are the least stable).
     pub(crate) fn stable_rank(&self) -> u8 {

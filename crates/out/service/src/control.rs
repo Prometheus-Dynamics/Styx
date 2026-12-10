@@ -517,16 +517,22 @@ fn with_slot(shared: &Arc<Shared>, id: &str, f: impl FnOnce(&Slot) -> Vec<String
     if id.len() > MAX_ID {
         return vec![format!("err a camera id is at most {MAX_ID} bytes")];
     }
-    let slot = shared
+    let slots = shared
         .slots
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(id)
-        .cloned();
-    match slot {
-        Some(slot) => f(&slot),
-        None => vec![format!("err no camera {}", clip(id))],
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(slot) = slots.get(id).cloned() {
+        drop(slots);
+        return f(&slot);
     }
+    // Another name of a camera that is served: which name to use.
+    let served = slots
+        .values()
+        .find(|slot| slot.selected().is_some_and(|camera| camera.is_named(id)));
+    vec![match served {
+        Some(slot) => format!("err no camera {}: it is served as {}", clip(id), slot.id),
+        None => format!("err no camera {}", clip(id)),
+    }]
 }
 
 fn set_standard(slot: &Slot, control: Control, value: &str, frame: u64) -> Vec<String> {

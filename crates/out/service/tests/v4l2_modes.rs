@@ -324,3 +324,60 @@ fn modes_lists_a_v4l2_nodes_sizes_with_the_one_it_runs_marked() {
     );
     service.shutdown();
 }
+
+/// The machine's own lister and a config that names vivid by its device node: the camera streams
+/// under that name. (It was `absent`: only its sysfs name was the camera.)
+#[test]
+fn a_camera_named_by_its_device_path_streams_under_that_name() {
+    let _guard = device_lock();
+    let Some(device) = vivid() else {
+        styx_frame::not_run::not_run(
+            "vivid",
+            "styx-service camera by device path",
+            "no vivid capture node on this machine",
+        );
+        return;
+    };
+    let id = device.path.display().to_string();
+    let dir = tempfile::Builder::new()
+        .prefix("styx-v4l2-path-")
+        .tempdir()
+        .expect("a scratch folder");
+    let text = format!(
+        "socket_dir = \"{}\"\nscan_ms = 100\nbackends = [\"v4l2\"]\ncameras = [\"{id}\"]\n",
+        dir.path().display()
+    );
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(Nothing),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(styx_select::real::Probe),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start the service");
+    // Streaming first, so a node another program holds fails here with the camera's own words.
+    let deadline = Instant::now() + WAIT;
+    let listed = loop {
+        let listed = ask(service.control_socket(), "list");
+        if listed.iter().any(|l| l.contains(" state=streaming ")) {
+            break listed;
+        }
+        assert!(Instant::now() < deadline, "never streamed: {listed:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let (width, height) = next_size(&mut reader(dir.path(), &id));
+    assert!(width > 0 && height > 0);
+    let cameras: Vec<&String> = listed.iter().filter(|l| l.starts_with("camera ")).collect();
+    assert!(
+        cameras.len() == 1
+            && cameras[0].starts_with(&format!("camera {id} state=streaming owner=v4l2 ")),
+        "{listed:?}"
+    );
+    println!("proof: {id} streams {width}x{height}");
+    service.shutdown();
+}

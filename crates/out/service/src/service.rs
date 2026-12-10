@@ -325,7 +325,7 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
             .iter()
             .chain(&libcamera)
             .chain(&v4l2)
-            .any(|item| item.anchors.iter().any(|a| a.name() == name))
+            .any(|item| item.anchors.iter().any(|a| a.is_named(name)))
     };
     let config = &shared.config;
     let select_config = SelectConfig {
@@ -344,8 +344,11 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
             .collect(),
     };
     match styx_select::plan(native, libcamera, v4l2, &select_config) {
-        Ok(plan) => {
+        Ok(mut plan) => {
             let mut listed: BTreeSet<String> = BTreeSet::new();
+            for selected in &mut plan.cameras {
+                selected.id = config.served_as(selected).to_string();
+            }
             for selected in &plan.cameras {
                 if !config.cameras.is_empty() && !config.cameras.contains(&selected.id) {
                     continue;
@@ -374,6 +377,10 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
                     .is_some_and(|s| failed[backend_index(s.owner)]);
                 if !keep {
                     slot.set_selection(None);
+                    // The config names one camera twice: it is served under one of its names.
+                    if let Some(served) = plan.cameras.iter().find(|c| c.is_named(&slot.id)) {
+                        slot.note_error(format!("this camera is served as {}", served.id));
+                    }
                 }
             }
         }
@@ -737,6 +744,114 @@ impl V4l2Lister for Nothing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use styx_select::Anchor;
+
+    /// One camera a fake V4L2 lister lists, with the two names a device node's camera has.
+    struct OneNode;
+
+    impl V4l2Lister for OneNode {
+        fn list_v4l2(&self) -> Result<Vec<Listed>, ListError> {
+            Ok(vec![Listed {
+                key: "/dev/styx-no-such-node".to_string(),
+                anchors: vec![
+                    Anchor::VideoNode("/dev/styx-no-such-node".into()),
+                    Anchor::Sysfs("/sys/devices/styx-test".into()),
+                ],
+                virtual_node: false,
+            }])
+        }
+    }
+
+    /// The service over [`OneNode`] with `config` lines, once every camera has been scanned: each
+    /// camera's id, its owner and its last error.
+    fn scanned(config: &str) -> (tempfile::TempDir, Service) {
+        let dir = tempfile::tempdir().expect("a scratch folder");
+        let text = format!(
+            "socket_dir = \"{}\"\nscan_ms = 10\nbackends = [\"v4l2\"]\n{config}\n",
+            dir.path().display()
+        );
+        let service = Service::start(
+            Config::parse(&text).expect("config"),
+            Deps {
+                clock: Arc::new(styx_native_run::SystemClock::default()),
+                listers: Listers {
+                    native: Arc::new(Nothing),
+                    libcamera: Arc::new(Nothing),
+                    v4l2: Arc::new(OneNode),
+                },
+                outlets: Arc::new(crate::Discard),
+            },
+        )
+        .expect("start the service");
+        (dir, service)
+    }
+
+    /// Waits for the service's one camera that has an owner, and gives its status.
+    fn owned(service: &Service) -> CameraStatus {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let all = service.statuses();
+            if let Some(camera) = all.iter().find(|c| c.owner.is_some()) {
+                return camera.clone();
+            }
+            assert!(Instant::now() < until, "no camera was found: {all:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A camera named in the config by its device node is that camera, under that name. Before,
+    /// only its most stable name (`sysfs:...`) was it: the named one stayed `absent`, with nothing
+    /// said, though the config's own guide gives `/dev/video2` as a name.
+    #[test]
+    fn a_camera_named_by_its_device_path_is_the_camera_and_keeps_the_name() {
+        for named in ["/dev/styx-no-such-node", "video:/dev/styx-no-such-node"] {
+            let (_dir, service) = scanned(&format!("cameras = [\"{named}\"]"));
+            assert_eq!(owned(&service).id, named);
+            assert_eq!(service.statuses().len(), 1);
+        }
+        // Settings alone name it too, and a camera no one names has its stable name.
+        let (_dir, service) = scanned("[camera.\"/dev/styx-no-such-node\"]\nformat = \"YUYV\"");
+        assert_eq!(owned(&service).id, "/dev/styx-no-such-node");
+        let (_dir, service) = scanned("");
+        assert_eq!(owned(&service).id, "sysfs:/sys/devices/styx-test");
+    }
+
+    /// The config names the camera twice: one name is served and the other says which. A request
+    /// for a name that is not the one served is refused with the one that is.
+    #[test]
+    fn another_name_of_a_served_camera_says_which_name_to_use() {
+        let (_dir, service) =
+            scanned("cameras = [\"/dev/styx-no-such-node\", \"sysfs:/sys/devices/styx-test\"]");
+        let served = owned(&service);
+        assert_eq!(served.id, "sysfs:/sys/devices/styx-test", "its own id wins");
+        let said = "this camera is served as sysfs:/sys/devices/styx-test";
+        let until = Instant::now() + Duration::from_secs(20);
+        while !service
+            .statuses()
+            .iter()
+            .any(|c| c.id == "/dev/styx-no-such-node" && c.last_error.as_deref() == Some(said))
+        {
+            assert!(Instant::now() < until, "{:?}", service.statuses());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(service);
+
+        let (_dir, service) = scanned("");
+        owned(&service);
+        let mut control =
+            std::os::unix::net::UnixStream::connect(service.control_socket()).expect("connect");
+        control
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        std::io::Write::write_all(&mut control, b"controls /dev/styx-no-such-node\n").expect("ask");
+        let mut answer = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(control), &mut answer)
+            .expect("the answer");
+        assert_eq!(
+            answer.trim_end(),
+            "err no camera /dev/styx-no-such-node: it is served as sysfs:/sys/devices/styx-test"
+        );
+    }
 
     /// A thread held in a call without end does not hold the shutdown: the wait ends, the threads
     /// that had ended are joined, and the one held is named. Before, the join had no bound.

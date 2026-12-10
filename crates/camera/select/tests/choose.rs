@@ -352,6 +352,29 @@ fn a_virtual_node_is_chosen_when_config_names_it() {
     );
 }
 
+/// The config's guide names a virtual node by its path alone.
+#[test]
+fn a_virtual_node_named_by_its_path_alone_is_chosen() {
+    let config = Config {
+        virtual_nodes: vec!["/dev/video9".to_string()],
+        ..Config::default()
+    };
+    let p = plan(
+        vec![],
+        vec![],
+        vec![node("/dev/video9", vec![], true)],
+        &config,
+    )
+    .unwrap();
+    assert_eq!(
+        owner_of(&p, "video:/dev/video9"),
+        (Backend::V4l2, Reason::VirtualNamed)
+    );
+    assert!(p.cameras[0].is_named("/dev/video9"));
+    assert!(p.cameras[0].is_named("video:/dev/video9"));
+    assert!(!p.cameras[0].is_named("/dev/video90"));
+}
+
 #[test]
 fn a_virtual_node_is_never_merged_with_a_real_camera() {
     // A loopback node that carries the same sysfs device as a native camera stays its own entry.
