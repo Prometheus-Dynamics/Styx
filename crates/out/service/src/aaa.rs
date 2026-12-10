@@ -21,7 +21,7 @@
 //!   from then on every request of the loop that lands on `F` or later carries the manual value
 //!   (the capture thread replaces it before posting), so no automatic value lands after a manual
 //!   one. The loop is told too, and moves only what is left automatic. `ae off` holds both where
-//!   they are; `auto` gives a control back to the loop.
+//!   they are; `auto` gives a control back to the loop, and `ae on` gives both back.
 //! - **Start.** Frames are never withheld: the first frames carry the configured exposure and gain
 //!   (or the tuning's start values) and the ISP's neutral settings until the loop's first step;
 //!   the status says `ae_state=converging` until AE reports a lock.
@@ -289,6 +289,12 @@ impl Link {
                     "off" => false,
                     _ => return Err(bad(name, "on or off")),
                 };
+                // `ae on` gives exposure and gain back to the loop, as `awb on` gives the colour
+                // gains back: a manual value set before it (by any client) no longer goes out.
+                if s.controls.ae_enable {
+                    (s.manual_exposure, s.manual_gain) = (None, None);
+                    (s.posted_exposure, s.posted_gain) = (false, false);
+                }
             }
             "ev" => {
                 let ev = value
@@ -1462,6 +1468,66 @@ mod tests {
             link.take_request().expect("a request")[0].value,
             ControlValue::Manual(9000)
         );
+    }
+
+    /// `ae on` gives exposure and gain back to the loop, as `awb on` gives the colour gains
+    /// back: a manual value set before it, by this client or another, no longer goes out, whether
+    /// AE was off or on when it was set. A manual write after it fixes that one control again,
+    /// and the other stays the loop's.
+    #[test]
+    fn ae_on_gives_a_manual_exposure_and_gain_back_to_the_loop_and_a_later_write_fixes_one_again() {
+        for ae_off_first in [true, false] {
+            let link = Link::default();
+            if ae_off_first {
+                link.set("ae", "off").expect("ae off");
+            }
+            // Manual, then auto on.
+            assert_eq!(
+                link.manual(Control::Exposure, ControlValue::Manual(5000), 100),
+                Ok(true)
+            );
+            assert_eq!(
+                link.manual(Control::Gain, ControlValue::Manual(3000), 100),
+                Ok(true)
+            );
+            assert_eq!(link.manual_values(), (Some(5000), Some(3000)));
+            link.set("ae", "on").expect("ae on");
+            assert_eq!(
+                link.manual_values(),
+                (None, None),
+                "ae off first: {ae_off_first}"
+            );
+            assert!(link.is_auto(Control::Exposure) && link.is_auto(Control::Gain));
+            let mut posts = Vec::new();
+            link.take_manual(&mut posts);
+            assert!(posts.is_empty(), "no manual value left to post: {posts:?}");
+            link.request([
+                update(Control::Exposure, 9000, 120),
+                update(Control::Gain, 2000, 120),
+            ]);
+            let got = link.take_request().expect("a request");
+            assert_eq!(
+                (got[0].value, got[1].value),
+                (ControlValue::Manual(9000), ControlValue::Manual(2000)),
+                "the loop's own values go out"
+            );
+
+            // Auto, then a manual write: that control is fixed, the other stays the loop's.
+            assert_eq!(
+                link.manual(Control::Exposure, ControlValue::Manual(4000), 130),
+                Ok(true)
+            );
+            assert!(!link.is_auto(Control::Exposure) && link.is_auto(Control::Gain));
+            link.request([
+                update(Control::Exposure, 9000, 140),
+                update(Control::Gain, 2000, 140),
+            ]);
+            let got = link.take_request().expect("a request");
+            assert_eq!(
+                (got[0].value, got[1].value),
+                (ControlValue::Manual(4000), ControlValue::Manual(2000))
+            );
+        }
     }
 
     #[test]
