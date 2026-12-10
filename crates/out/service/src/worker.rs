@@ -825,7 +825,15 @@ fn open<R>(
             let mut capture =
                 V4l2Capture::start(&selection.key, config).map_err(|e| e.to_string())?;
             slot.set_mode(chosen);
-            Ok(run(&mut capture, None))
+            let ended = run(&mut capture, None);
+            if let Err(held) = capture.close() {
+                crate::journal::note(
+                    &slot.id,
+                    "stopped, its thread left behind",
+                    &held.to_string(),
+                );
+            }
+            Ok(ended)
         }
     }
 }

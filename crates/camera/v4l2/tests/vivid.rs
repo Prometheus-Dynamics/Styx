@@ -171,7 +171,7 @@ fn a_mapped_control_reaches_the_device_and_the_frame_metadata() {
     );
     let passthrough = stream.passthrough().count();
     println!("this stream lists {} passthrough controls", passthrough);
-    stream.stop();
+    stream.stop().expect("the stream's thread ended");
 }
 
 /// Frames are copied out of the mapped buffers: one copy per frame, of the frame's bytes, and the
@@ -346,7 +346,7 @@ fn a_disconnected_device_retries_with_capped_backoff_and_comes_back() {
         "after: reconnects={} frames after recovery={after} state={:?} control_errors={}",
         status.reconnects, status.state, status.control_errors
     );
-    stream.stop();
+    stream.stop().expect("the stream's thread ended");
     assert!(
         back,
         "the stream came back to Streaming within 20 s: {seen:?}"
@@ -554,7 +554,7 @@ fn the_streams_controls_are_the_nodes_own_and_follow_another_users_change() {
     other
         .set_control(BRIGHTNESS, Raw::Integer(128))
         .expect("brightness back to its default");
-    stream.stop();
+    stream.stop().expect("the stream's thread ended");
 }
 
 /// A consumer that keeps the newest frames, as the service's ring keeps 2, gives the oldest back

@@ -358,6 +358,18 @@ impl V4l2Capture {
             stream: Some(stream),
         })
     }
+
+    /// Stops the camera as [`Capture::stop`] does, and says when its thread is still held in a
+    /// call to the driver and was left there (the node stays open until the driver lets it go).
+    /// Idempotent.
+    pub fn close(&mut self) -> Result<(), CaptureError> {
+        match self.stream.take() {
+            Some(stream) => stream
+                .stop()
+                .map_err(|e| CaptureError::Failed(e.to_string())),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Capture for V4l2Capture {
@@ -422,8 +434,7 @@ impl Capture for V4l2Capture {
     }
 
     fn stop(&mut self) {
-        // Dropping the stream stops it and waits for its thread.
-        self.stream = None;
+        let _ = self.close();
     }
 }
 

@@ -1,6 +1,7 @@
 //! The errors of the V4L2 backend.
 
 use std::fmt;
+use std::time::Duration;
 
 use styx_controls::{Control, ValueError};
 
@@ -25,6 +26,9 @@ pub enum Error {
     Io(std::io::Error),
     /// The stream has stopped, so it takes no more commands.
     Stopped,
+    /// The stream's thread did not answer within this time: it is held in a call to the driver.
+    /// The command stays queued, so a set still takes effect when the driver lets the thread go.
+    NoAnswer(Duration),
     /// The node has no control with this id.
     NoDeviceControl(u32),
     /// A passthrough value the device control does not take: read-only, not settable, out of
@@ -47,6 +51,11 @@ impl fmt::Display for Error {
             }
             Error::Io(e) => write!(f, "v4l2: {e}"),
             Error::Stopped => f.write_str("v4l2 stream has stopped"),
+            Error::NoAnswer(waited) => write!(
+                f,
+                "v4l2: the driver holds the stream's thread: no answer within {} ms",
+                waited.as_millis()
+            ),
             Error::NoDeviceControl(id) => write!(f, "v4l2: no control with id {id:#010x}"),
             Error::DeviceValue(why) => write!(f, "v4l2 device control: {why}"),
         }

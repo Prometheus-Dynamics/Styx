@@ -35,6 +35,13 @@ use crate::{Error, RawControl, layout, probe, record_mmap_copy};
 
 /// How long the worker waits for a frame before it looks at its commands again.
 const POLL: Duration = Duration::from_millis(50);
+/// How long a command waits for the stream's thread: well past any control write a working device
+/// takes, and inside the service's own wait for its client's answer (2 s).
+pub const ANSWER_WAIT: Duration = Duration::from_secs(1);
+/// How long a stop waits for the stream's thread.
+pub const STOP_WAIT: Duration = Duration::from_secs(2);
+/// How often a stop looks whether the thread ended.
+const STOP_POLL: Duration = Duration::from_millis(1);
 /// The fewest buffers the driver should have queued: the one it fills, and the one for the frame
 /// after. With fewer, a buffer that comes back between frames is queued at once: the worker is
 /// woken by it ([`Session::freed`]), not by the next frame. A frame's consumer gives the oldest it
@@ -145,7 +152,8 @@ pub struct Status {
 
 /// A running stream: frames arrive on [`Stream::frames`] until the stream stops.
 ///
-/// Dropping the stream stops it and waits for its thread.
+/// Dropping the stream stops it and waits for its thread, [`STOP_WAIT`] at most ([`Stream::stop`]
+/// says whether it ended).
 pub struct Stream {
     format: MediaFormat,
     frames: Receiver<FrameLease<FrameMetadata>>,
@@ -240,15 +248,11 @@ impl Stream {
     /// Sets `control` to `value` now. Applies on the next frame the driver takes. While the
     /// device is lost, the value is kept and applied when it comes back.
     pub fn set_control(&self, control: Control, value: ControlValue) -> Result<(), Error> {
-        let (reply, answer) = mpsc::sync_channel(1);
-        self.commands
-            .send(Command::Set {
-                control,
-                value,
-                reply,
-            })
-            .map_err(|_| Error::Stopped)?;
-        answer.recv().map_err(|_| Error::Stopped)?
+        self.ask(|reply| Command::Set {
+            control,
+            value,
+            reply,
+        })
     }
 
     /// The node's controls as last read ([`NodeControls`]), and the count that moves whenever they
@@ -288,11 +292,7 @@ impl Stream {
     /// mapped one (its Styx control reports it in the frame metadata). Refused while the device is
     /// lost, since there is no device to ask.
     pub fn get_device_control(&self, id: u32) -> Result<i64, Error> {
-        let (reply, answer) = mpsc::sync_channel(1);
-        self.commands
-            .send(Command::GetDevice { id, reply })
-            .map_err(|_| Error::Stopped)?;
-        answer.recv().map_err(|_| Error::Stopped)?
+        self.ask(|reply| Command::GetDevice { id, reply })
     }
 
     /// Sets a control by its id on the device now, in the driver's units. A mapped control set this
@@ -300,34 +300,65 @@ impl Stream {
     /// values are not replayed after a reconnect: the caller sets them again if the device forgot
     /// them.
     pub fn set_device_control(&self, id: u32, value: i64) -> Result<(), Error> {
-        let (reply, answer) = mpsc::sync_channel(1);
-        self.commands
-            .send(Command::SetDevice { id, value, reply })
-            .map_err(|_| Error::Stopped)?;
-        answer.recv().map_err(|_| Error::Stopped)?
+        self.ask(|reply| Command::SetDevice { id, value, reply })
     }
 
-    /// Stops the stream and waits for its thread. Same as dropping it.
-    pub fn stop(self) {}
+    /// Sends the thread a command and waits [`ANSWER_WAIT`] for its answer: the thread answers
+    /// between frames, but a driver may hold it in a call without end, and the caller (the
+    /// camera's own thread) must not be held with it.
+    fn ask<T>(
+        &self,
+        command: impl FnOnce(SyncSender<Result<T, Error>>) -> Command,
+    ) -> Result<T, Error> {
+        let (reply, answer) = mpsc::sync_channel(1);
+        self.commands
+            .send(command(reply))
+            .map_err(|_| Error::Stopped)?;
+        match answer.recv_timeout(ANSWER_WAIT) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(Error::NoAnswer(ANSWER_WAIT)),
+            Err(RecvTimeoutError::Disconnected) => Err(Error::Stopped),
+        }
+    }
+
+    /// Stops the stream and waits for its thread, as dropping it does, and says whether the
+    /// thread ended: [`Error::NoAnswer`] when the driver still holds it after [`STOP_WAIT`]. The
+    /// thread is then left to end when the driver lets it go, and the node stays open until it
+    /// does.
+    pub fn stop(mut self) -> Result<(), Error> {
+        self.end()
+    }
 
     /// Stops the stream, waits for its thread, and returns its final status. After this the
     /// counts are settled: no frame is copied or delivered later, so counters read afterwards
-    /// (the copy counters, for one) match the status exactly.
+    /// (the copy counters, for one) match the status exactly. (A thread the driver holds past
+    /// [`STOP_WAIT`] is left: the state is then not [`State::Stopped`].)
     pub fn finish(mut self) -> Status {
-        let _ = self.commands.send(Command::Stop);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.end();
         self.status()
+    }
+
+    /// Asks the thread to stop and waits for it, [`STOP_WAIT`] at most.
+    fn end(&mut self) -> Result<(), Error> {
+        let _ = self.commands.send(Command::Stop);
+        let Some(worker) = self.worker.take() else {
+            return Ok(());
+        };
+        let until = Instant::now() + STOP_WAIT;
+        while !worker.is_finished() {
+            if Instant::now() >= until {
+                return Err(Error::NoAnswer(STOP_WAIT));
+            }
+            thread::sleep(STOP_POLL);
+        }
+        let _ = worker.join();
+        Ok(())
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Stop);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.end();
     }
 }
 
@@ -1280,6 +1311,97 @@ mod tests {
         assert_eq!(meta.exposure_us, 12_000);
         assert_eq!(meta.colour_temperature_k, Some(4_500));
         assert_eq!(meta.control(Control::Gain), ControlValue::Auto);
+    }
+
+    /// A stream whose thread a driver call holds: it reads no command until `release` is dropped,
+    /// then reads them to the stop. `taken` gets each command's name as it is read.
+    fn held_stream(release: Receiver<()>, taken: mpsc::Sender<&'static str>) -> Stream {
+        let (commands, orders) = mpsc::channel();
+        let (_frames, frames) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let _ = release.recv();
+            while let Ok(command) = orders.recv() {
+                let name = match command {
+                    Command::Set { .. } => "set",
+                    Command::GetDevice { .. } => "get device",
+                    Command::SetDevice { .. } => "set device",
+                    Command::Stop => "stop",
+                };
+                let _ = taken.send(name);
+                if name == "stop" {
+                    return;
+                }
+            }
+        });
+        Stream {
+            format: MediaFormat::with_defaults(
+                FourCc::new(*b"YUYV"),
+                Resolution::new(640, 480).expect("a size"),
+            ),
+            frames,
+            commands,
+            shared: Arc::new(Shared::new(
+                Delivery::Copied,
+                String::new(),
+                NodeControls::default(),
+            )),
+            devices: Vec::new(),
+            worker: Some(worker),
+        }
+    }
+
+    /// A driver that holds the stream's thread in a call holds neither the caller's commands
+    /// (each comes back refused after [`ANSWER_WAIT`]) nor its stop ([`STOP_WAIT`]). The commands
+    /// stay queued, so the thread takes them, and the stop, once the driver lets it go. Before,
+    /// every one of these waited without end, and the camera's own thread with it.
+    #[test]
+    fn a_driver_that_holds_the_thread_holds_neither_a_command_nor_the_stop() {
+        let (release, held) = mpsc::channel();
+        let (taken_tx, taken) = mpsc::channel();
+        let stream = held_stream(held, taken_tx);
+        let (done, answers) = mpsc::channel();
+        let caller = thread::spawn(move || {
+            let mut told = Vec::new();
+            let mut tell = |error: Option<Error>| {
+                told.push(error.map(|e| e.to_string()).unwrap_or_default());
+            };
+            tell(
+                stream
+                    .set_control(Control::Exposure, ControlValue::Manual(5_000))
+                    .err(),
+            );
+            tell(stream.get_device_control(1).err());
+            tell(stream.set_device_control(1, 2).err());
+            tell(stream.stop().err());
+            let _ = done.send(told);
+        });
+        let told = answers
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the caller came back while the driver held the thread");
+        let refused = |ms: u32| {
+            format!("v4l2: the driver holds the stream's thread: no answer within {ms} ms")
+        };
+        assert_eq!(
+            told,
+            [refused(1000), refused(1000), refused(1000), refused(2000)]
+        );
+        caller.join().expect("the caller");
+
+        drop(release);
+        let order: Vec<_> = taken.iter().collect();
+        assert_eq!(order, ["set", "get device", "set device", "stop"]);
+    }
+
+    /// A thread that ends as asked is joined, and dropping the stream does the same.
+    #[test]
+    fn a_stop_joins_a_thread_that_ends() {
+        let (release, held) = mpsc::channel();
+        let (taken_tx, taken) = mpsc::channel();
+        drop(release);
+        held_stream(held, taken_tx)
+            .stop()
+            .expect("the thread ended");
+        assert_eq!(taken.iter().collect::<Vec<_>>(), ["stop"]);
     }
 
     #[test]

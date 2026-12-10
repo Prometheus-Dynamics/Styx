@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use styx_native_run::Backoff;
 use styx_select::listing::{LibcameraLister, ListError, Listed, NativeLister, V4l2Lister};
@@ -225,8 +225,9 @@ impl Service {
         lock(&self.shared.scan_errors).clone()
     }
 
-    /// Stops every thread and returns once they have ended. Cameras are stopped as their threads
-    /// end; their devices are released.
+    /// Stops every thread and returns once they have ended, or after [`JOIN_WAIT`] with a journal
+    /// line for each one still running (held in a call to a device or a service). Cameras are
+    /// stopped as their threads end; their devices are released.
     pub fn shutdown(mut self) {
         self.stop_threads();
     }
@@ -237,18 +238,20 @@ impl Service {
         for slot in lock(&self.shared.slots).values() {
             slot.wake.store(true, Ordering::Release);
         }
-        if let Some(handle) = self.supervisor.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.server.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.journal.take() {
-            let _ = handle.join();
-        }
-        let workers: Vec<_> = lock(&self.shared.workers).drain(..).collect();
-        for handle in workers {
-            let _ = handle.join();
+        let mut handles: Vec<_> = [
+            self.supervisor.take(),
+            self.server.take(),
+            self.journal.take(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        handles.append(&mut lock(&self.shared.workers));
+        for left in join_all(handles, JOIN_WAIT) {
+            crate::journal::line(&format!(
+                "stopping: thread {left} has not ended in {} ms: left running",
+                JOIN_WAIT.as_millis()
+            ));
         }
         let _ = std::fs::remove_file(&self.socket);
     }
@@ -258,6 +261,28 @@ impl Drop for Service {
     fn drop(&mut self) {
         self.stop_threads();
     }
+}
+
+/// How long a shutdown waits for the service's threads, all of them together: past the 5 s one
+/// call to lemnosd may take.
+const JOIN_WAIT: Duration = Duration::from_secs(10);
+
+/// Joins `handles`, waiting `wait` in all; the names of the threads that had not ended by then,
+/// which run on.
+fn join_all(handles: Vec<JoinHandle<()>>, wait: Duration) -> Vec<String> {
+    let until = Instant::now() + wait;
+    let mut left = Vec::new();
+    for handle in handles {
+        while !handle.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            left.push(handle.thread().name().unwrap_or("unnamed").to_string());
+        }
+    }
+    left
 }
 
 /// The scan: list, choose, start workers, and wait for the next scan.
@@ -706,5 +731,42 @@ impl LibcameraLister for Nothing {
 impl V4l2Lister for Nothing {
     fn list_v4l2(&self) -> Result<Vec<Listed>, ListError> {
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread held in a call without end does not hold the shutdown: the wait ends, the threads
+    /// that had ended are joined, and the one held is named. Before, the join had no bound.
+    #[test]
+    fn a_shutdown_leaves_a_held_thread_after_the_wait_and_names_it() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let thread = |name: &str, body: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(body)
+                .expect("a thread")
+        };
+        let handles = vec![
+            thread(
+                "styx-camera:held",
+                Box::new(move || {
+                    let _ = held.recv();
+                }),
+            ),
+            thread("styx-camera:free", Box::new(|| {})),
+        ];
+        let (done, left) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _ = done.send(join_all(handles, Duration::from_millis(200)));
+        });
+        let left = left
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the shutdown came back with a thread still held");
+        assert_eq!(left, ["styx-camera:held"]);
+        drop(release);
+        waiter.join().expect("the waiter");
     }
 }
