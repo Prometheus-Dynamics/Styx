@@ -113,6 +113,10 @@ pub struct BridgeConfig {
     /// Who may invoke `styx.*` Orion actions. Defaults to local processes and granted operators
     /// (`Admits::LOCAL | Admits::OPERATOR`).
     pub policy: Policy,
+    /// The one directory `styx.record.start` writes in (`control::record::RecordingsDir`): a
+    /// path asked for is a file in it, and anything that leads out of it is refused. `None` (the
+    /// default) records nothing.
+    pub recordings: Option<PathBuf>,
 }
 
 impl BridgeConfig {
@@ -124,6 +128,7 @@ impl BridgeConfig {
             control_options: ControlOptions::default(),
             poll_interval: Duration::from_millis(250),
             policy: Policy::new(Admits::LOCAL.and(Admits::OPERATOR)),
+            recordings: None,
         }
     }
 }
@@ -242,6 +247,7 @@ pub struct ControlBridge {
     orion: Orion,
     client: ControlClient,
     recordings: RecordingManager,
+    recordings_dir: Option<PathBuf>,
     policy: Policy,
     poll_interval: Duration,
     last_poll: Option<Instant>,
@@ -335,6 +341,7 @@ impl ControlBridge {
             orion,
             client: ControlClient::with_options(config.control_socket, config.control_options),
             recordings: RecordingManager::new(),
+            recordings_dir: config.recordings,
             policy: config.policy,
             poll_interval: config.poll_interval,
             last_poll: None,
@@ -779,6 +786,7 @@ impl ControlBridge {
             ask.stream,
             PathBuf::from(&ask.path),
             ask.queue_bytes,
+            self.recordings_dir.as_deref(),
         ) {
             Ok(status) => json_ok(&status),
             Err(err) => (err.outcome, err.code, Vec::new(), err.detail),

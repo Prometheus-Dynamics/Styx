@@ -1,6 +1,10 @@
 //! `styx-orion-bridge`: mirrors `styx-service` onto Orion (`styx.cameras`, per-camera
 //! `styx.<camera>` resources & status topics, and `styx.*` control/mode/ISP/recording actions).
 //!
+//! Recordings (`styx.record.start`) are files in one recordings directory: `STATE_DIRECTORY`
+//! when systemd sets it (its first entry), otherwise `--recordings-dir`. A path outside it,
+//! through `..` or a symbolic link, is refused; with neither, nothing is recorded.
+//!
 //! Runs until SIGTERM or SIGINT. If Orion is unavailable or restarts, retries with capped
 //! exponential backoff (`250 ms` to `5 s`) and never gives up.
 
@@ -32,12 +36,21 @@ mod linux_main {
         orion: Address,
         poll_interval: Duration,
         program: String,
+        recordings: Option<PathBuf>,
     }
 
     fn usage() {
         eprintln!(
-            "usage: styx-orion-bridge [--control-socket PATH] [--orion ADDR] [--poll-ms MS] [--program NAME]"
+            "usage: styx-orion-bridge [--control-socket PATH] [--orion ADDR] [--poll-ms MS] [--program NAME] [--recordings-dir DIR]"
         );
+    }
+
+    /// The recordings directory: `STATE_DIRECTORY` (systemd's `StateDirectory=`, its first entry
+    /// when it lists several) when set, otherwise the configured one.
+    fn recordings_dir(configured: Option<PathBuf>) -> Option<PathBuf> {
+        std::env::var_os("STATE_DIRECTORY")
+            .and_then(|dirs| std::env::split_paths(&dirs).find(|dir| !dir.as_os_str().is_empty()))
+            .or(configured)
     }
 
     fn parse_args() -> Result<Option<Args>, String> {
@@ -45,6 +58,7 @@ mod linux_main {
         let mut orion = Address::default();
         let mut poll_ms = DEFAULT_POLL_MS;
         let mut program = DEFAULT_PROGRAM.to_owned();
+        let mut recordings = None;
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -90,6 +104,15 @@ mod linux_main {
                     }
                     program = val;
                 }
+                "--recordings-dir" => {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| "--recordings-dir requires a directory".to_owned())?;
+                    if val.is_empty() {
+                        return Err("--recordings-dir must not be empty".to_owned());
+                    }
+                    recordings = Some(PathBuf::from(val));
+                }
                 other => return Err(format!("unknown argument {other:?}")),
             }
         }
@@ -99,6 +122,7 @@ mod linux_main {
             orion,
             poll_interval: Duration::from_millis(poll_ms),
             program,
+            recordings: recordings_dir(recordings),
         }))
     }
 
@@ -149,10 +173,14 @@ mod linux_main {
         });
 
         eprintln!(
-            "styx-orion-bridge: control={} orion={:?} poll={}ms",
+            "styx-orion-bridge: control={} orion={:?} poll={}ms recordings={}",
             args.control_socket.display(),
             args.orion,
-            args.poll_interval.as_millis()
+            args.poll_interval.as_millis(),
+            args.recordings.as_deref().map_or_else(
+                || "none (nothing recorded)".to_owned(),
+                |d| d.display().to_string()
+            )
         );
 
         let mut backoff = RETRY_FIRST;
@@ -161,6 +189,7 @@ mod linux_main {
                 Ok(client) => {
                     let mut cfg = BridgeConfig::new(args.control_socket.clone());
                     cfg.poll_interval = args.poll_interval;
+                    cfg.recordings.clone_from(&args.recordings);
                     match ControlBridge::start(client, cfg) {
                         Ok(mut bridge) => {
                             backoff = RETRY_FIRST;

@@ -95,7 +95,9 @@ fn wait_until<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> T {
 fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     let dir = common::dir("control");
     let orion_socket = dir.path().join("orion.sock");
-    let rec_path = dir.path().join("capture.styxrec");
+    let recordings = dir.path().join("rec");
+    std::fs::create_dir(&recordings).expect("the recordings folder");
+    let rec_path = recordings.join("capture.styxrec");
 
     // 1. Start in-process Orion comm core with topics, records, and actions.
     let (started, stop_comm) = common::comm_core(orion_socket.clone());
@@ -158,11 +160,13 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
         let control_socket = control_socket.clone();
         let stop = Arc::clone(&bridge_stop);
         let ready = Arc::clone(&bridge_ready);
+        let recordings = recordings.clone();
         thread::spawn(move || {
             let orion =
                 Orion::connect(&Address::Local(orion_socket), "styx-bridge").expect("bridge orion");
             let mut cfg = BridgeConfig::new(control_socket);
             cfg.poll_interval = Duration::from_millis(50);
+            cfg.recordings = Some(recordings);
             let mut bridge = ControlBridge::start(orion, cfg).expect("start control bridge");
             ready.store(true, Ordering::Release);
             bridge.run(&stop).expect("run control bridge");
@@ -512,6 +516,31 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     assert!(matches!(bad_mode, BridgeCallError::Action { .. }));
 
     // 10. Verify `styx.record.start`, `styx.record.status`, `styx.record.stop` + replay check.
+    // A path out of the recordings directory is refused with its reason, and nothing is made.
+    for (asked, why) in [
+        ("../escape.styxrec".to_owned(), "`..`"),
+        (
+            dir.path().join("escape.styxrec").display().to_string(),
+            "outside",
+        ),
+    ] {
+        match client.record_start(CAMERA, StreamKind::Isp0, &asked) {
+            Err(BridgeCallError::Action {
+                outcome,
+                code: err_code,
+                detail,
+            }) => {
+                assert_eq!(
+                    (outcome, err_code),
+                    (Outcome::Rejected, code::ACCESS),
+                    "{asked}"
+                );
+                assert!(detail.contains(why), "{asked}: {detail}");
+            }
+            other => panic!("{asked}: {other:?}"),
+        }
+    }
+    assert!(!dir.path().join("escape.styxrec").exists());
     let started_rec = client
         .record_start(CAMERA, StreamKind::Isp0, &rec_path.display().to_string())
         .expect("start recording isp0");

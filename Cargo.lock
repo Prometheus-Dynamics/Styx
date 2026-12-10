@@ -4674,6 +4674,7 @@ dependencies = [
  "orion-server",
  "orion-unix",
  "orion-wire",
+ "rustix",
  "serde",
  "serde_json",
  "shm-ring-buffers",

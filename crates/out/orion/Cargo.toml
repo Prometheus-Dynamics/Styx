@@ -32,6 +32,7 @@ control = [
   "dep:styx-control-client",
   "dep:styx-controls",
   "dep:styx-record",
+  "dep:rustix",
   "dep:styx-select",
   "dep:styx-service",
 ]
@@ -53,6 +54,8 @@ styx-frame = { path = "../../core/frame", features = ["linux"], optional = true 
 styx-control-client = { path = "../control-client", optional = true }
 styx-controls = { path = "../../core/controls", optional = true }
 styx-record = { path = "../../tools/record", default-features = false, optional = true }
+# `openat2` beneath the recordings directory (`control::record::RecordingsDir`).
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"], optional = true }
 styx-select = { path = "../../camera/select", optional = true }
 styx-service = { path = "../service", optional = true }
 

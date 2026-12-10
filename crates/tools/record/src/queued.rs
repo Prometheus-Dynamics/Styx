@@ -63,12 +63,19 @@ pub struct FileSink {
 impl FileSink {
     /// Creates `path` (an existing file is truncated).
     pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
-        Ok(Self {
-            file: File::create(path)?,
+        Ok(Self::from_file(File::create(path)?))
+    }
+
+    /// Writes to `file`, opened for writing and empty (one its caller opened its own way: a
+    /// recording confined to a directory opens it beneath that directory's handle).
+    #[must_use]
+    pub const fn from_file(file: File) -> Self {
+        Self {
+            file,
             written: 0,
             dropped_to: 0,
             started_to: 0,
-        })
+        }
     }
 }
 
