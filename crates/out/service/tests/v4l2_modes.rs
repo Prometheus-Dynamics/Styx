@@ -450,3 +450,72 @@ fn a_reader_holding_all_it_may_is_never_cut_off() {
     );
     service.shutdown();
 }
+
+/// A driver takes the rate nearest the one asked. The camera's status says the rate the driver
+/// gave, at the start and after a switch, and why it is not the one asked.
+#[test]
+fn the_status_says_the_rate_the_driver_gave() {
+    let _guard = device_lock();
+    let Some(device) = vivid() else {
+        styx_frame::not_run::not_run(
+            "vivid",
+            "styx-service the rate a driver gave",
+            "no vivid capture node on this machine",
+        );
+        return;
+    };
+    let id = Anchor::VideoNode(device.path.clone()).name();
+    let dir = tempfile::Builder::new()
+        .prefix("styx-v4l2-rate-")
+        .tempdir()
+        .expect("a scratch folder");
+    let text = format!(
+        "socket_dir = \"{}\"\nscan_ms = 100\n[camera.\"{id}\"]\nformat = \"YUYV\"\n\
+         width = 1280\nheight = 720\nfps_milli = 47000\n",
+        dir.path().display()
+    );
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(Nothing),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(One(device.path.clone())),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start the service");
+    let word = |key: &str| {
+        let listed = ask(service.control_socket(), "list");
+        let line = listed
+            .iter()
+            .find(|l| l.starts_with("camera "))
+            .unwrap_or_else(|| panic!("{listed:?}"));
+        line.split(' ')
+            .find_map(|w| w.strip_prefix(key))
+            .unwrap_or_else(|| panic!("no {key} in {line}"))
+            .to_string()
+    };
+
+    let mut frames = reader(dir.path(), &id);
+    next_size(&mut frames);
+    assert_eq!(word("requested="), "47000");
+    let given = word("achieved=");
+    let rate: u32 = given.parse().unwrap_or_else(|_| panic!("{given}"));
+    assert_ne!(rate, 47000, "vivid has no such rate");
+    assert_eq!(
+        word("rate_reason="),
+        format!("asked_47000_milli-fps,_runs_at_{rate}:_the_driver's_rate_nearest_it")
+    );
+
+    let said = ask(service.control_socket(), &format!("mode {id} 1280x720@30"));
+    assert!(said[0].contains("fps=30.000"), "{said:?}");
+    next_size(&mut reader(dir.path(), &id));
+    assert_eq!(
+        (word("requested="), word("achieved=")),
+        ("30000".to_string(), "30000".to_string())
+    );
+    service.shutdown();
+}

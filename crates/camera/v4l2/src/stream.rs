@@ -274,6 +274,11 @@ impl Stream {
         self.shared.controls_generation.load(Ordering::Acquire)
     }
 
+    /// The frame rate in force ([`NodeControls::rate_milli`]): cheap enough to read every frame.
+    pub fn rate_milli(&self) -> Option<u32> {
+        Some(self.shared.rate_milli.load(Ordering::Relaxed)).filter(|&milli| milli != 0)
+    }
+
     /// Every control the node offers, as probed when the stream started: mapped to a Styx control
     /// or not. Nothing is left out; see [`RawControl::mapped`].
     pub fn device_controls(&self) -> &[RawControl] {
@@ -396,6 +401,10 @@ enum Command {
 pub struct NodeControls {
     pub devices: Vec<RawControl>,
     pub standard: Vec<StandardControl>,
+    /// The frame rate in force, as the driver has it (`VIDIOC_G_PARM`), in thousandths of a frame
+    /// a second. It may not be the one asked: a driver takes the nearest it has. `None` where the
+    /// driver does not say.
+    pub rate_milli: Option<u32>,
 }
 
 /// What the stream's consumers and the worker share.
@@ -410,6 +419,8 @@ struct Shared {
     /// The node's controls as last read, and the count that moves each time they are read again.
     controls: Mutex<Arc<NodeControls>>,
     controls_generation: AtomicU64,
+    /// [`NodeControls::rate_milli`], 0 for `None`: read every frame.
+    rate_milli: AtomicU32,
 }
 
 #[derive(Debug, Clone)]
@@ -432,6 +443,7 @@ impl Shared {
                 delivery,
                 note,
             }),
+            rate_milli: AtomicU32::new(controls.rate_milli.unwrap_or(0)),
             controls: Mutex::new(Arc::new(controls)),
             controls_generation: AtomicU64::new(1),
         }
@@ -439,6 +451,8 @@ impl Shared {
 
     /// Records the controls read now; the count moves when they differ from the last read.
     fn set_controls(&self, controls: NodeControls) {
+        self.rate_milli
+            .store(controls.rate_milli.unwrap_or(0), Ordering::Relaxed);
         let mut held = self.controls.lock().unwrap_or_else(PoisonError::into_inner);
         if **held != controls {
             *held = Arc::new(controls);
@@ -561,7 +575,16 @@ impl Session {
             self.media.resolution.height.get(),
         ));
         let standard = table.standard(&devices, rate);
-        (table, NodeControls { devices, standard })
+        let rate_milli = match table.read(&self.dev, self.buf_type, Control::FrameRate) {
+            Some(ControlValue::Manual(milli)) => Some(milli),
+            _ => None,
+        };
+        let controls = NodeControls {
+            devices,
+            standard,
+            rate_milli,
+        };
+        (table, controls)
     }
 
     /// Opens the node; one another program streams from is refused naming that program.

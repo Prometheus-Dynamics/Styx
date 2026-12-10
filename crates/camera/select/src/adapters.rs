@@ -423,6 +423,15 @@ impl Capture for V4l2Capture {
         }
     }
 
+    /// The rate the driver runs at. Its frame rate is the nearest the driver has, so there is no
+    /// limit to name as a clamp.
+    fn rate(&self) -> RateReport {
+        RateReport {
+            achieved_milli: self.stream.as_ref().and_then(Stream::rate_milli),
+            clamped: false,
+        }
+    }
+
     fn controls_info(&self) -> ControlsInfo {
         match &self.stream {
             Some(stream) => v4l2_controls(&stream.controls().1),
@@ -788,6 +797,7 @@ mod tests {
                 stepless,
             ],
             standard: Vec::new(),
+            rate_milli: None,
         };
         let info = v4l2_controls(&node);
         let ids: Vec<u32> = info.device.iter().map(|d| d.id).collect();

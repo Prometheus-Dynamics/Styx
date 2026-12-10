@@ -1656,12 +1656,11 @@ impl fmt::Display for RateReasonWord<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (self.0.requested_milli, self.0.achieved_milli) {
             (Some(asked), Some(got)) if asked != got => {
-                let why = if self.0.rate_clamped {
-                    "clamped_to_the_sensor_mode's_frame_length_limit"
-                } else {
-                    "the_frame_length_is_whole_lines,_so_the_rate_rounds"
-                };
-                write!(f, "asked_{asked}_milli-fps,_runs_at_{got}:_{why}")
+                write!(f, "asked_{asked}_milli-fps,_runs_at_{got}:")?;
+                for word in self.0.rate_why().split(' ') {
+                    write!(f, "_{word}")?;
+                }
+                Ok(())
             }
             (Some(_), None) => f.write_str("the_backend_does_not_report_its_rate"),
             _ => f.write_str("-"),

@@ -402,17 +402,24 @@ pub struct CameraStatus {
 }
 
 impl CameraStatus {
+    /// Why a camera's rate may differ from the one asked.
+    pub(crate) fn rate_why(&self) -> &'static str {
+        if self.owner == Some(Backend::V4l2) {
+            "the driver's rate nearest it"
+        } else if self.rate_clamped {
+            "clamped to the sensor mode's frame length limit"
+        } else {
+            "the frame length is whole lines, so the rate rounds"
+        }
+    }
+
     /// Why the achieved rate is not the requested one, in one line, when it is not. `None` when
     /// they agree, or when there is nothing to compare.
     pub fn rate_reason(&self) -> Option<String> {
         match (self.requested_milli, self.achieved_milli) {
             (None, _) => None,
             (Some(asked), Some(got)) if asked != got => {
-                let why = if self.rate_clamped {
-                    "clamped to the sensor mode's frame length limit"
-                } else {
-                    "the frame length is whole lines, so the rate rounds"
-                };
+                let why = self.rate_why();
                 Some(format!("asked {asked} milli-fps, runs at {got}: {why}"))
             }
             (Some(_), None) => Some("the backend does not report its rate".to_string()),

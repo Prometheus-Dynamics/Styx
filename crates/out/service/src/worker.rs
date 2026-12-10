@@ -854,18 +854,18 @@ fn open<R>(
                 .fps_milli
                 .and_then(|fps| Interval::new(1_000, fps))
                 .or(chosen_interval);
+            let mut capture =
+                V4l2Capture::start(&selection.key, config).map_err(|e| e.to_string())?;
             let chosen = v4l2_selection(
                 &lines,
                 (code, width, height),
                 settings.fps_milli,
-                config.interval,
+                capture.rate().achieved_milli,
                 how,
             );
             if probed.is_some() {
                 slot.set_sizes(lines);
             }
-            let mut capture =
-                V4l2Capture::start(&selection.key, config).map_err(|e| e.to_string())?;
             slot.set_mode(chosen);
             let ended = run(&mut capture, None);
             if let Err(held) = capture.close() {
@@ -1012,7 +1012,7 @@ fn v4l2_selection(
     lines: &[crate::mode::SizeLine],
     (code, width, height): (FourCc, u32, u32),
     requested_fps_milli: Option<u32>,
-    interval: Option<Interval>,
+    achieved_fps_milli: Option<u32>,
     how: &str,
 ) -> Selection {
     let line = lines.iter().find(|line| {
@@ -1020,10 +1020,7 @@ fn v4l2_selection(
             && (line.min.0..=line.max.0).contains(&width)
             && (line.min.1..=line.max.1).contains(&height)
     });
-    let achieved_fps_milli = interval.map_or(0, |i| {
-        u32::try_from(u64::from(i.denominator.get()) * 1_000 / u64::from(i.numerator.get()))
-            .unwrap_or(u32::MAX)
-    });
+    let achieved_fps_milli = achieved_fps_milli.unwrap_or(0);
     let rate = if achieved_fps_milli == 0 {
         "the driver's default rate".to_string()
     } else {
