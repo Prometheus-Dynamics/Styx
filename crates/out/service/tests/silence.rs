@@ -503,7 +503,9 @@ enum Away {
     Stopped,
 }
 
-fn a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(away: Away) {
+/// When the new daemon is at the socket's path: `ready` before the old one goes, so a lost
+/// connection is made again at once, with no look at it in between; else a moment after.
+fn a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(away: Away, ready: bool) {
     let first = Daemon::start();
     let fixture = Fixture::start(&first.socket, "");
     let line = fixture.frames_past("the first frames", WAIT, 0, 30);
@@ -511,12 +513,19 @@ fn a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(away: Away) {
     let before = number(&line, "frames");
 
     let second = Daemon::start();
+    // The client makes a connection again at once when it stood a second.
+    std::thread::sleep(Duration::from_millis(1_500));
+    if ready {
+        point(&fixture.link, &second.socket);
+    }
     let gone = Instant::now();
     match away {
         Away::Killed => first.kill(),
         Away::Stopped => first.stop(),
     }
-    point(&fixture.link, &second.socket);
+    if !ready {
+        point(&fixture.link, &second.socket);
+    }
 
     // The stream ends with the daemon's connection, so the end is known at once: the watch for
     // silence has no part in it.
@@ -538,7 +547,7 @@ fn a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(away: Away) {
     );
 
     println!(
-        "proof: {away:?}: the end known after {known:?}, frames after {:?}",
+        "proof: {away:?}, the new daemon ready {ready}: the end known after {known:?}, 30 frames after {:?}",
         gone.elapsed()
     );
     assert!(
@@ -549,9 +558,9 @@ fn a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(away: Away) {
     // The dead daemon's memory is given back: as many memfds and dma-bufs as a fresh start.
     let now = fixture.settled_fds();
     assert_eq!(
-        (now.memfd, now.dmabuf),
-        (fresh.memfd, fresh.dmabuf),
-        "memfds and dma-bufs after the restart against a fresh start's: {now:?} against {fresh:?}"
+        (now.memfd, now.dmabuf, now.socket),
+        (fresh.memfd, fresh.dmabuf, fresh.socket),
+        "memfds, dma-bufs and sockets after the restart against a fresh start's: {now:?} against {fresh:?}"
     );
 
     fixture.service.shutdown();
@@ -564,6 +573,8 @@ fn a_camera_resumes_on_a_new_daemon_after_its_daemon_is_killed_or_stopped() {
     if std::env::var_os(HOST_ENV).is_some() {
         return;
     }
-    a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(Away::Killed);
-    a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(Away::Stopped);
+    for ready in [false, true] {
+        a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(Away::Killed, ready);
+        a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(Away::Stopped, ready);
+    }
 }
