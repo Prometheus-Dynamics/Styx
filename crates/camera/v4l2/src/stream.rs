@@ -31,6 +31,18 @@ use crate::{Error, RawControl, layout, probe, record_mmap_copy};
 
 /// How long the worker waits for a frame before it looks at its commands again.
 const POLL: Duration = Duration::from_millis(50);
+/// The waits after a frame, while no buffer has come back to queue again: a frame's consumer
+/// gives the oldest it keeps back a little after the frame (the service's ring, at its publish),
+/// and the driver must have that buffer before its next frame starts, or loses that frame (a USB
+/// camera's frame stays in the driver for its whole period, so it starts at once). 16 ms in all;
+/// then the worker waits for the next frame as before.
+const REQUEUE_WAITS: [Duration; 5] = [
+    Duration::from_millis(1),
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(4),
+    Duration::from_millis(8),
+];
 /// `V4L2_BUF_FLAG_TIMESTAMP_MASK`, and its `MONOTONIC` value.
 const TIMESTAMP_MASK: u32 = 0xE000;
 const TIMESTAMP_MONOTONIC: u32 = 0x2000;
@@ -615,17 +627,20 @@ impl Session {
         Ok(())
     }
 
-    /// Queues every dma-buf buffer that no frame holds and the driver does not have.
-    fn requeue_free(&mut self) -> Result<(), Error> {
+    /// Queues every dma-buf buffer that no frame holds and the driver does not have. Returns how
+    /// many it queued.
+    fn requeue_free(&mut self) -> Result<usize, Error> {
         if self.delivery != Delivery::Dmabuf {
-            return Ok(());
+            return Ok(0);
         }
+        let mut queued = 0;
         for index in 0..self.queued.len() {
             if !self.queued[index] && self.pool.is_free(index) {
                 self.queue(index)?;
+                queued += 1;
             }
         }
-        Ok(())
+        Ok(queued)
     }
 
     /// The bytes of a frame from a buffer with `used` bytes, or `None` for a frame to drop.
@@ -1074,6 +1089,9 @@ impl Env {
 
     /// Takes frames off an open session until it faults or the stream stops.
     fn pump(&mut self, session: &mut Session) -> Next {
+        // The short waits taken since the last frame (`REQUEUE_WAITS`), or all of them once a
+        // buffer was queued again since it.
+        let mut requeue_waits = REQUEUE_WAITS.len();
         loop {
             loop {
                 match self.commands.try_recv() {
@@ -1098,10 +1116,19 @@ impl Env {
             if changed {
                 self.read_controls(session);
             }
-            if let Err(error) = session.requeue_free() {
-                return Next::Fault(error);
+            match session.requeue_free() {
+                Ok(0) => {}
+                Ok(_) => requeue_waits = REQUEUE_WAITS.len(),
+                Err(error) => return Next::Fault(error),
             }
-            match session.dev.wait_readable(Some(POLL)) {
+            let wait = match REQUEUE_WAITS.get(requeue_waits) {
+                Some(&short) => {
+                    requeue_waits += 1;
+                    short
+                }
+                None => POLL,
+            };
+            match session.dev.wait_readable(Some(wait)) {
                 Ok(ready) if ready.hangup => {
                     return Next::Fault(Error::Lost("the device went away".into()));
                 }
@@ -1111,7 +1138,11 @@ impl Env {
             loop {
                 match session.dev.dequeue(session.buf_type, Memory::Mmap) {
                     Ok(Some(done)) => match self.deliver(session, done) {
-                        Ok(Flow::Continue) => {}
+                        Ok(Flow::Continue) => {
+                            if session.delivery == Delivery::Dmabuf {
+                                requeue_waits = 0;
+                            }
+                        }
                         Ok(Flow::Gone) => {
                             session.stop();
                             return Next::Stop;

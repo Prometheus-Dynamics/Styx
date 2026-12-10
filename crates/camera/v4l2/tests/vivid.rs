@@ -556,3 +556,55 @@ fn the_streams_controls_are_the_nodes_own_and_follow_another_users_change() {
         .expect("brightness back to its default");
     stream.stop();
 }
+
+/// A consumer that keeps the newest frames, as the service's ring keeps 2, gives the oldest back
+/// on its own thread a little after each new frame comes (the ring's publish). With 3 buffers the
+/// driver then has none queued at the next frame unless that buffer is queued again before it:
+/// the stream must not wait for the next frame to do so. On Raze #2 a USB camera with 4 buffers,
+/// whose frame stays in the driver for its whole period, lost every third frame this way (30 fps
+/// sent, 20.2 delivered).
+#[test]
+fn a_buffer_given_back_between_frames_is_queued_again_before_the_next_frame() {
+    let _guard = serial();
+    let Some(device) = vivid() else {
+        return skip("requeue", "no vivid capture node on this machine");
+    };
+    let Some(mut config) = yuyv_config(&device) else {
+        return skip("requeue", "vivid lists no discrete YUYV size");
+    };
+    config.buffers = 3;
+    let stream = Stream::start(&device.path, config).expect("stream");
+    if stream.status().delivery != Delivery::Dmabuf {
+        return skip(
+            "requeue",
+            "vivid's buffers do not export: frames are copied",
+        );
+    }
+    let mut kept = std::collections::VecDeque::new();
+    let (mut first, mut last, mut gaps) = (None, 0u64, 0u64);
+    for _ in 0..60 {
+        let frame = stream
+            .frames()
+            .recv_timeout(Duration::from_secs(3))
+            .expect("a frame");
+        let id = frame.entry().id;
+        if first.is_none() {
+            first = Some(id);
+        } else {
+            gaps += id - last - 1;
+        }
+        last = id;
+        kept.push_back(frame);
+        // The ring's publish, a little after the frame came: the oldest of 3 goes back.
+        std::thread::sleep(Duration::from_millis(3));
+        if kept.len() > 2 {
+            kept.pop_front();
+        }
+    }
+    let first = first.expect("frames");
+    println!("requeue: ids {first}..={last}, {gaps} lost");
+    assert_eq!(
+        gaps, 0,
+        "frames {first}..={last}: {gaps} lost for want of a queued buffer"
+    );
+}
