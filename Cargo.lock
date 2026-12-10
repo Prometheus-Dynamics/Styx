@@ -3419,6 +3419,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-action-forward"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-connect",
+ "orion-dial",
+ "orion-msg-actions",
+ "orion-msg-session",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-action-list"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-check",
+ "orion-msg-actions",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
 name = "orion-actions"
 version = "1.0.1-dev"
 source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
@@ -3428,6 +3455,14 @@ dependencies = [
  "orion-msg-actions",
  "orion-types",
  "orion-wire",
+]
+
+[[package]]
+name = "orion-audit"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]
@@ -3468,6 +3503,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-broker-proxy"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-broker",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-wire",
+ "shm-ring",
+]
+
+[[package]]
 name = "orion-buffers"
 version = "1.0.1-dev"
 source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
@@ -3488,6 +3535,29 @@ source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b36
 dependencies = [
  "orion-types",
  "serde",
+]
+
+[[package]]
+name = "orion-comm-app"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-broker",
+ "orion-broker-buffers",
+ "orion-broker-proxy",
+ "orion-config",
+ "orion-hello",
+ "orion-keys",
+ "orion-log",
+ "orion-msg-peers",
+ "orion-relay",
+ "orion-server",
+ "orion-supervise",
+ "orion-types",
+ "orion-unix",
+ "orion-wire",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3514,6 +3584,93 @@ dependencies = [
  "rustix",
  "shm-fdpass",
  "socket2",
+ "tokio",
+]
+
+[[package]]
+name = "orion-dial"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-connect",
+ "orion-types",
+]
+
+[[package]]
+name = "orion-executors"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-records",
+ "orion-msg-workloads",
+ "orion-placement",
+ "orion-reply",
+ "orion-store",
+ "orion-types",
+ "orion-wire",
+ "orion-workloads",
+ "tracing",
+]
+
+[[package]]
+name = "orion-file-roots"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-check",
+ "orion-config",
+ "orion-connect",
+ "orion-file-store",
+ "orion-msg-actions",
+ "orion-msg-files",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "sha2",
+ "tracing",
+]
+
+[[package]]
+name = "orion-file-store"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-files",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "sha2",
+ "tracing",
+]
+
+[[package]]
+name = "orion-files-sink"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-files",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-hello"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-broker",
+ "orion-config",
+ "orion-keys",
+ "orion-msg-session",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-types",
+ "orion-wire",
+ "shm-ring",
+ "tracing",
 ]
 
 [[package]]
@@ -3531,11 +3688,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-keys"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom",
+ "orion-config",
+ "orion-identity",
+ "orion-msg-peers",
+ "orion-server",
+ "orion-types",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-log"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
 name = "orion-msg-actions"
 version = "1.0.1-dev"
 source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
 dependencies = [
  "orion-check",
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
+name = "orion-msg-files"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
  "orion-types",
  "orion-wire",
  "serde",
@@ -3583,6 +3774,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-msg-workloads"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
 name = "orion-net-handshake"
 version = "1.0.1-dev"
 source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
@@ -3591,6 +3792,78 @@ dependencies = [
  "orion-identity",
  "sha2",
  "x25519-dalek",
+]
+
+[[package]]
+name = "orion-node-app"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-action-forward",
+ "orion-action-list",
+ "orion-audit",
+ "orion-check",
+ "orion-config",
+ "orion-connect",
+ "orion-dial",
+ "orion-executors",
+ "orion-file-roots",
+ "orion-file-store",
+ "orion-files-sink",
+ "orion-msg-actions",
+ "orion-msg-files",
+ "orion-msg-peers",
+ "orion-msg-records",
+ "orion-msg-session",
+ "orion-msg-topics",
+ "orion-msg-workloads",
+ "orion-peer-links",
+ "orion-persist",
+ "orion-record-service",
+ "orion-reply",
+ "orion-resources",
+ "orion-store",
+ "orion-sync",
+ "orion-topics",
+ "orion-types",
+ "orion-wire",
+ "sha2",
+ "shm-ring",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-peer-links"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-connect",
+ "orion-dial",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "tracing",
+]
+
+[[package]]
+name = "orion-persist"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-records",
+ "orion-store",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-placement"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-types",
+ "orion-workloads",
 ]
 
 [[package]]
@@ -3609,12 +3882,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-record-service"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-check",
+ "orion-msg-records",
+ "orion-reply",
+ "orion-resources",
+ "orion-store",
+ "orion-types",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
 name = "orion-records"
 version = "1.0.1-dev"
 source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
 dependencies = [
  "orion-connect",
  "orion-msg-records",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-relay"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-actions",
+ "orion-msg-session",
+ "orion-server",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-reply"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-session",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-resources"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-records",
+ "orion-store",
  "orion-types",
  "orion-wire",
 ]
@@ -3636,9 +3957,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "orion-store"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-records",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
 name = "orion-supervise"
 version = "1.0.1-dev"
 source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+
+[[package]]
+name = "orion-sync"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-peers",
+ "orion-msg-records",
+ "orion-store",
+ "orion-types",
+ "orion-wire",
+ "tracing",
+]
 
 [[package]]
 name = "orion-topics"
@@ -3685,6 +4029,15 @@ dependencies = [
  "orion-types",
  "postcard",
  "serde",
+]
+
+[[package]]
+name = "orion-workloads"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=3d0c3d2692b363543fbfb8e67eb7d0eab766c870#3d0c3d2692b363543fbfb8e67eb7d0eab766c870"
+dependencies = [
+ "orion-msg-workloads",
+ "orion-types",
 ]
 
 [[package]]
@@ -4132,6 +4485,16 @@ source = "git+https://github.com/Prometheus-Dynamics/Lemnos.git?rev=a19ada098cad
 dependencies = [
  "libc",
  "serde",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
 ]
 
 [[package]]
@@ -4698,6 +5061,9 @@ dependencies = [
  "orion",
  "orion-broker",
  "orion-broker-buffers",
+ "orion-comm-app",
+ "orion-config",
+ "orion-node-app",
  "orion-server",
  "orion-unix",
  "orion-wire",
@@ -5141,6 +5507,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys",

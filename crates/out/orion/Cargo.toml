@@ -69,6 +69,9 @@ styx-service = { path = "../service", features = ["preview"] }
 orion-broker = { workspace = true }
 orion-broker-buffers = { workspace = true }
 orion-server = { workspace = true }
+orion-comm-app = { workspace = true, features = ["node", "buffers", "proxy"] }
+orion-config = { workspace = true }
+orion-node-app = { workspace = true }
 orion-unix = { workspace = true }
 orion-wire = { workspace = true }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "time", "sync"] }

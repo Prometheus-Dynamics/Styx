@@ -27,6 +27,8 @@ use crate::control::wire::{
 const CAMERAS_MAX_PAYLOAD: u32 = 32 * 1024;
 /// Maximum payload bytes per field on `styx.<camera>.status`.
 const STATUS_MAX_PAYLOAD: u32 = 256;
+/// A camera's `state` while `styx-service` does not answer.
+const UNREACHABLE: &str = "unreachable";
 /// History depth for latest-value state topics.
 const LATEST_HISTORY: u32 = 2;
 
@@ -125,7 +127,11 @@ impl BridgeConfig {
     pub fn new(control_socket: impl Into<PathBuf>) -> Self {
         Self {
             control_socket: control_socket.into(),
-            control_options: ControlOptions::default(),
+            // A service that was gone a while is found again within a second of its return.
+            control_options: ControlOptions {
+                retry_cap: Duration::from_secs(1),
+                ..ControlOptions::default()
+            },
             poll_interval: Duration::from_millis(250),
             policy: Policy::new(Admits::LOCAL.and(Admits::OPERATOR)),
             recordings: None,
@@ -255,6 +261,8 @@ pub struct ControlBridge {
     cameras_topic: Publisher,
     cameras_generation: i64,
     last_cameras_json: String,
+    /// The cameras as last listed, as `styx.cameras` says them.
+    summaries: Vec<CameraSummary>,
     mirrored: BTreeMap<String, MirroredCamera>,
     resource_to_camera: BTreeMap<String, String>,
 }
@@ -349,6 +357,7 @@ impl ControlBridge {
             cameras_topic,
             cameras_generation: 0,
             last_cameras_json: String::new(),
+            summaries: Vec::new(),
             mirrored: BTreeMap::new(),
             resource_to_camera: BTreeMap::new(),
         };
@@ -414,8 +423,9 @@ impl ControlBridge {
 
     /// Forces an immediate mirror refresh from `styx-service` onto Orion topics and resources.
     pub fn refresh_mirror(&mut self) -> Result<(), ControlBridgeError> {
-        let Ok(listing) = self.client.list() else {
-            return Ok(());
+        let listing = match self.client.list() {
+            Ok(listing) => listing,
+            Err(error) => return self.service_gone(&error.to_string()),
         };
 
         let mut seen_ids = Vec::with_capacity(listing.cameras.len());
@@ -444,7 +454,36 @@ impl ControlBridge {
             }
         }
 
-        let json = serde_json::to_string(&summaries).unwrap_or_else(|_| "[]".to_owned());
+        self.summaries = summaries;
+        self.publish_cameras()
+    }
+
+    /// `styx-service` does not answer, so nothing is known of its cameras: they stay listed, with
+    /// their actions (which say why they fail), and none reads ready until it answers again.
+    fn service_gone(&mut self, why: &str) -> Result<(), ControlBridgeError> {
+        for camera in self.mirrored.values_mut() {
+            if camera.last.state == UNREACHABLE {
+                continue;
+            }
+            let mut now = camera.last.clone();
+            now.resource_state = ResourceState::Failed;
+            now.state = UNREACHABLE.to_owned();
+            now.health = "failed".to_owned();
+            now.last_error = format!("styx-service: {why}");
+            camera.resource.set_state(now.resource_state)?;
+            publish_status_diff(&mut camera.status, &camera.last, &now)?;
+            camera.last = now;
+        }
+        for summary in &mut self.summaries {
+            summary.state = Some(UNREACHABLE.to_owned());
+        }
+        self.publish_cameras()
+    }
+
+    /// Publishes `styx.cameras` when what it lists has changed.
+    fn publish_cameras(&mut self) -> Result<(), ControlBridgeError> {
+        let summaries = &self.summaries;
+        let json = serde_json::to_string(summaries).unwrap_or_else(|_| "[]".to_owned());
         if json != self.last_cameras_json {
             self.cameras_generation += 1;
             let time = SampleTime::now();
