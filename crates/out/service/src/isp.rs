@@ -164,6 +164,11 @@ impl Feed {
         *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
     }
 
+    /// Raw frames the ISP holds now: waiting in the hand-off or in hand.
+    pub(crate) fn outstanding(&self) -> usize {
+        self.outstanding.load(Ordering::Acquire)
+    }
+
     /// Sets the hand-off depth once the pool is known; 0 sends the ISP nothing.
     pub(crate) fn set_depth(&self, depth: usize) {
         self.depth.store(depth.min(HANDOFF), Ordering::Release);

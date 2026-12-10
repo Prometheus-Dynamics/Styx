@@ -20,6 +20,11 @@
 //! `last_error`). Nothing turns a camera off by itself unless the config sets `auto_off_after`.
 //! A manual `stop` ends a camera until a manual `start`.
 //!
+//! A camera that streams and sends no frame for three seconds, with nothing said about why, has
+//! failed too: what the silence looked like is written to the journal (and to a file in
+//! `diagnostics_dir`), and the camera is opened again. `reopen_when_silent = false` on a camera
+//! leaves one that is silent by design alone.
+//!
 //! # A recording as a camera
 //!
 //! With the `replay` feature, `[camera.<id>] replay = "<file.styxrec>"` serves a `styx-record`
@@ -83,6 +88,7 @@ mod preview;
 #[cfg(feature = "replay")]
 mod replay;
 pub mod service;
+mod silence;
 pub mod slot;
 #[cfg(test)]
 mod test_alloc;

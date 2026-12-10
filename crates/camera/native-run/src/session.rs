@@ -835,8 +835,9 @@ impl<'a, C: Clock> Session<'a, C> {
                     return Ok(Event::Idle);
                 }
                 // The no-frame report is report-only: it names the silence and tells the ring's
-                // readers, and it never ends or reopens the session. A reopen happens only on a real
-                // end of the stream or a fault the session's own calls found.
+                // readers, and it never ends or reopens the session. The session reopens only on a
+                // real end of the stream or a fault its own calls found; a silence that lasts is its
+                // owner's to reopen ([`Session::expects_frames`] says whether it is one).
                 let since = self.last_frame_at.unwrap_or_default();
                 let silent_for = self.clock.now().saturating_sub(since);
                 if self.silenced || silent_for <= self.silence_bound() {
@@ -877,6 +878,86 @@ impl<'a, C: Clock> Session<'a, C> {
         }
     }
 
+    /// Whether a frame should be on its way now: the camera runs, and nothing but the session's own
+    /// report of a silence says why none comes. Not while Lemnos retries the camera or binds its
+    /// device again, nor while the consumer holds every buffer, nor in a backoff.
+    pub fn expects_frames(&self) -> bool {
+        self.running.is_some()
+            && !self.restart_owed
+            && self.status.held.is_none()
+            && (self.status.stall.is_none() || self.silenced)
+    }
+
+    /// What the session knows of a camera that went silent, one fact a string: its own state, its
+    /// frame stream's counters, and what the daemon answers now. The daemon is asked until a call
+    /// fails, so this waits at most one call's deadline.
+    pub fn diagnose(&self) -> Vec<String> {
+        let s = &self.status;
+        let mut out = vec![format!(
+            "session: state {:?}, starts {}, silences {}, failures {}, stall {:?}, held {:?}, \
+             exposure {:?}",
+            s.state, s.starts, s.silences, s.total_failures, s.stall, s.held, self.exposure_sent
+        )];
+        if let Some(running) = &self.running {
+            let frames = &running.frames;
+            let pool = frames.stats();
+            out.push(format!(
+                "frame stream: generation {}, {} of {} buffers in use here (hold {:?}), {} frames \
+                 taken, {} reads at the hold, {} frames too late, {} dropped held, {} too long",
+                frames.generation(),
+                pool.in_use,
+                pool.buffers,
+                frames.hold(),
+                pool.acquired,
+                frames.at_limit(),
+                frames.skipped(),
+                frames.held_drops(),
+                frames.oversize_drops(),
+            ));
+        }
+        let open = self.client.is_connected();
+        let asked = std::time::Instant::now();
+        let mut answer = |what: &str, answer: Result<String, String>| {
+            let ms = asked.elapsed().as_millis();
+            let failed = answer.is_err();
+            let text = answer.unwrap_or_else(|e| format!("no answer: {e}"));
+            out.push(format!("daemon {what} (after {ms} ms): {text}"));
+            failed
+        };
+        if answer(
+            "connection",
+            Ok(if open { "open" } else { "closed" }.to_string()),
+        ) || answer(
+            "health",
+            self.client
+                .health()
+                .map(|h| format!("{h:?}"))
+                .map_err(|e| e.to_string()),
+        ) || answer(
+            "devices",
+            self.client
+                .list()
+                .map(|devices| {
+                    devices
+                        .iter()
+                        .map(|d| format!("{} {:?} {:?}", d.name, d.health, d.reason))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .map_err(|e| e.to_string()),
+        ) {
+            return out;
+        }
+        answer(
+            "stalls",
+            self.client
+                .last_stalls()
+                .map(|stalls| format!("{stalls:?}"))
+                .map_err(|e| e.to_string()),
+        );
+        out
+    }
+
     /// The longest silence the report accepts before it names one: the larger of one second and four
     /// frame periods in force plus 450 ms (the frame period from the rate the camera runs at).
     fn silence_bound(&self) -> Duration {
@@ -910,6 +991,8 @@ impl<'a, C: Clock> Session<'a, C> {
         let reason = self.sensor_reason(since_ns);
         self.stall_without_reason = reason.is_none().then_some(since_ns);
         let reason = reason.unwrap_or_else(|| "the device gave no reason".to_string());
+        // A silence named before is this stall's now.
+        self.silenced = false;
         let text = format!("camera failed, retrying since {since_ns}: {reason}");
         self.status.stall = Some(text.clone());
         self.status.last_error = Some(text.clone());

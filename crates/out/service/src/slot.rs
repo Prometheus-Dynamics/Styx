@@ -964,6 +964,15 @@ impl Slot {
         }
     }
 
+    /// Frames came after the camera was reopened for a silence: a health that says so is over.
+    pub(crate) fn silence_over(&self) {
+        let mut status = lock(&self.status);
+        if matches!(&status.health, Health::Failed(why) if why.starts_with(crate::silence::SILENT))
+        {
+            status.health = Health::Healthy;
+        }
+    }
+
     /// The camera is stopped by its consumer's hold ([`crate::worker`]'s `Edge::Held`): health
     /// degraded with `text` (`held by the consumer since <ns>: <reason>`), and the text is the
     /// last error. Not a failure: no count, no state change, nothing retried.

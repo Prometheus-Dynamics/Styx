@@ -198,6 +198,11 @@ fn describe(path: &Path, error: &dyn std::fmt::Display) -> String {
 }
 
 impl Capture for ReplayCapture {
+    /// A recording's frames come when it says, however far apart.
+    fn expects_frames(&self) -> bool {
+        false
+    }
+
     fn next_frame(
         &mut self,
         timeout: Duration,

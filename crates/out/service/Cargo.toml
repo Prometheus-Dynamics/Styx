@@ -112,3 +112,9 @@ path = "tests/journal.rs"
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[[test]]
+# Its own process: it counts this process's open descriptors, and runs itself again as a child
+# that hosts the simulated daemon.
+name = "silence"
+path = "tests/silence.rs"

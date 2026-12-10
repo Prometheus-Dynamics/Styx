@@ -159,6 +159,20 @@ pub trait Capture {
         None
     }
 
+    /// Whether a frame should be on its way now: the camera streams, and nothing has said why it
+    /// would make none (a failure being retried, a hold by its consumer). A camera silent while
+    /// this is true has a fault nothing reported. The default: while it streams.
+    fn expects_frames(&self) -> bool {
+        self.status() == Status::Streaming
+    }
+
+    /// What the backend knows of a camera that went silent, one fact a string, for a record. May
+    /// ask the daemon behind it, so it waits up to one call's deadline: not for every frame. The
+    /// default knows nothing.
+    fn diagnose(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The change in the camera since the last call, if one came with the last `next_frame`
     /// (which then returned no frame). A backend without stalls says nothing.
     fn take_edge(&mut self) -> Option<Edge> {

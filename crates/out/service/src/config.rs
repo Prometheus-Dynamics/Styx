@@ -42,6 +42,10 @@
 //! # STYX_TUNING_PATH, /etc/styx/tuning and the bundled /usr/share/styx/tuning.
 //! tuning_dirs = ["/opt/board/tuning"]
 //!
+//! # Where a record is kept of each camera that went silent, before it is reopened: one text file
+//! # each, at most 64 files and 8 MiB, the oldest removed first. Absent: the journal alone.
+//! # diagnostics_dir = "/data/diagnostics/styx"
+//!
 //! # How often the cameras are listed again, in milliseconds.
 //! scan_ms = 2000
 //!
@@ -73,6 +77,9 @@
 //! buffers = 8            # V4L2 and libcamera: buffers requested (V4L2 default: 8)
 //! hardware_reserve = 4   # optional: pool buffers the camera keeps to stream (default: half, min 2);
 //!                        # all readers together may hold buffers - hardware_reserve - 1 frames older than the newest
+//!
+//! # reopen_when_silent = false # a camera that may send no frame for seconds by design (an
+//!                        # external trigger): it is not reopened for it
 //!
 //! # A processed stream beside the raw one (see `isp`). Absent or "none": raw only.
 //! [camera."lemnos:sensor1"]
@@ -199,6 +206,10 @@ pub struct CameraConfig {
     /// make room and grows back when the holds are released.
     #[serde(default)]
     pub hardware_reserve: Option<u32>,
+    /// Whether a camera that streams and sends no frame for 3 seconds (or ten frame periods) is
+    /// opened again (default true). False for one that is silent by design: an external trigger.
+    #[serde(default)]
+    pub reopen_when_silent: Option<bool>,
     /// Which ISP makes a processed stream beside the raw one: `auto` (the PiSP back end when the
     /// camera's chain has one that takes the geometry, else the soft ISP; refusals switch to the
     /// soft ISP and the back end is tried again), `pisp` (the back end or no processed stream),
@@ -744,6 +755,11 @@ pub struct Config {
     /// `/etc/styx/tuning` and the bundled `/usr/share/styx/tuning`.
     #[serde(default)]
     pub tuning_dirs: Vec<PathBuf>,
+    /// Where a record is kept of each camera that went silent, before it is reopened: one text
+    /// file each, at most 64 files and 8 MiB in all, the oldest removed first. Absent: the
+    /// journal alone.
+    #[serde(default)]
+    pub diagnostics_dir: Option<PathBuf>,
     /// How often the cameras are listed again, in milliseconds.
     #[serde(default = "default_scan_ms")]
     pub scan_ms: u64,

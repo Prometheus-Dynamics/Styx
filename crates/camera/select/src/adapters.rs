@@ -217,6 +217,14 @@ impl<C: Clock> Capture for NativeCapture<'_, C> {
         self.edge.take()
     }
 
+    fn expects_frames(&self) -> bool {
+        self.session.expects_frames()
+    }
+
+    fn diagnose(&self) -> Vec<String> {
+        self.session.diagnose()
+    }
+
     fn set_controls(&mut self, updates: &[Update]) -> Result<(), CaptureError> {
         let has_flip = updates
             .iter()

@@ -155,6 +155,8 @@ pub(crate) enum Ended {
     Stopped,
     /// The camera failed. `delivered` is whether any frame came from this attempt.
     Fault { text: String, delivered: bool },
+    /// The camera streamed and sent no frame for too long (see [`crate::silence`]).
+    Silent { quiet: Duration, delivered: bool },
     /// A run-time mode switch (`mode`): the camera opens again in the mode it asks.
     Switch(Switch),
 }
@@ -163,6 +165,8 @@ pub(crate) enum Ended {
 pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
     let mut outlet = shared.outlets.attach(&slot.id);
     let mut failures: u32 = 0;
+    // The failures in a row began with a silence: each says so until a frame comes.
+    let mut silent = false;
     let mut paused: Option<State> = None;
     let mut publisher: Publisher = None;
     // A run-time mode switch not yet proven by a published frame of its mode.
@@ -257,7 +261,33 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
             &mut publisher,
             &mut switch,
         );
+        let ended = match ended {
+            Ended::Silent { quiet, delivered } => {
+                silent = true;
+                Ended::Fault {
+                    text: crate::silence::text(quiet),
+                    delivered,
+                }
+            }
+            Ended::Fault {
+                text,
+                delivered: true,
+            } => {
+                silent = false;
+                Ended::Fault {
+                    text,
+                    delivered: true,
+                }
+            }
+            Ended::Stopped => {
+                silent = false;
+                Ended::Stopped
+            }
+            other => other,
+        };
         match ended {
+            // Said as the fault it is, above.
+            Ended::Silent { .. } => {}
             Ended::Switch(asked) => {
                 // The camera's sockets end as reconfigured: their readers connect again, on the
                 // same paths, for the new mode's frames. A switch not yet proven keeps the mode
@@ -290,6 +320,13 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                     failures = 0;
                 }
                 failures = failures.saturating_add(1);
+                let text = if silent {
+                    let text = crate::silence::reopening(failures, &text);
+                    slot.stall_health(&text);
+                    text
+                } else {
+                    text
+                };
                 if shared
                     .auto_off
                     .is_some_and(|limit: NonZeroU32| failures >= limit.get())
@@ -1348,6 +1385,8 @@ fn pump_frames(
     let mut controls_generation = capture.controls_generation();
     slot.set_controls_info(capture.controls_info());
     let mut delivered = false;
+    let mut silence = crate::silence::Watch::default();
+    let reopen_when_silent = slot.settings.reopen_when_silent != Some(false);
     // The newest frame's id, and the manual exposure and gain the 3A loop's capture side posts
     // (see `post_aaa`); room for the loop's lead in frames, so posting allocates nothing.
     let mut last_id: Option<u64> = None;
@@ -1397,7 +1436,11 @@ fn pump_frames(
         }
         match next {
             Ok(Some(lease)) => {
+                if !delivered {
+                    slot.silence_over();
+                }
                 delivered = true;
+                silence.frame();
                 last_id = Some(lease.id());
                 if replacing {
                     replacing = false;
@@ -1521,7 +1564,34 @@ fn pump_frames(
                     switched(slot, asked, publisher.as_ref().map(|held| held.generation));
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                let expected = reopen_when_silent && capture.expects_frames();
+                if let Some(quiet) = silence.waited(shared.clock.now(), expected) {
+                    let status = slot.snapshot();
+                    let rate = capture.rate().achieved_milli;
+                    let bound =
+                        silence.bound(rate.or(status.measured_milli).or(status.requested_milli));
+                    if quiet > bound {
+                        // The first of a run of reopens has the evidence; the others would push
+                        // it out of the folder.
+                        if delivered || status.failures == 0 {
+                            let holders = holders(publisher, isp);
+                            let seen =
+                                crate::silence::evidence(quiet, bound, &status, holders, capture);
+                            crate::journal::line(&format!(
+                                "camera {}: {}: {}",
+                                slot.id,
+                                crate::silence::SILENT,
+                                seen.facts.join("; ")
+                            ));
+                            if let Some(dir) = &shared.config.diagnostics_dir {
+                                crate::silence::keep(dir, &slot.id, &seen);
+                            }
+                        }
+                        break Ended::Silent { quiet, delivered };
+                    }
+                }
+            }
             Err(error) => {
                 break Ended::Fault {
                     text: describe(&error),
@@ -1673,6 +1743,22 @@ fn pump_frames(
         release(publisher, slot, None);
     }
     ended
+}
+
+/// Who holds the camera's buffers now, for a silence's record.
+fn holders(publisher: &Publisher, isp: Option<&crate::isp::Feed>) -> String {
+    let isp = isp.map_or(0, crate::isp::Feed::outstanding);
+    match publisher {
+        Some(held) => {
+            let ring = held.producer.stats();
+            format!(
+                "buffers: {} out of the camera's hands ({} kept by the ring, reserve {}), {isp} \
+                 with the ISP; {} readers, {} cut off",
+                ring.outstanding, ring.kept, ring.reserve, ring.readers, ring.cut_off
+            )
+        }
+        None => format!("buffers: not published, {isp} with the ISP"),
+    }
 }
 
 /// Applies a camera's stall or return to the producer its readers are on. A stall is health: the
