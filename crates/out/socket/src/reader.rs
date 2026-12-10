@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shm_fdpass as fdpass;
 use shm_ring::{FieldId, ReadMap, Reader as RingReader, SampleTime};
@@ -18,6 +18,7 @@ use styx_frame::{
 };
 
 use crate::geometry::Geometry;
+use crate::producer::peer_closed;
 use crate::state::{Carried, ProducerState, StateReader};
 use crate::wire::{
     ACK_LEN, OFFER_LEN, Offer, RECORD_LEN, Record, USER_MAX, VERSION, decode_meta, decode_offer,
@@ -26,6 +27,12 @@ use crate::wire::{
 use crate::{SocketError, StreamEnd};
 
 const FIELD: FieldId = FieldId(0);
+
+/// How long without a frame before a read looks whether the producer is still there, and how
+/// often it looks again.
+const QUIET: Duration = Duration::from_millis(100);
+/// How long a wait sleeps before it looks.
+const LOOK: Duration = Duration::from_millis(500);
 
 /// Where a reader starts in the ring. Chosen at connect, by [`Reader::connect_with`]; the
 /// default ([`Reader::connect`]) is [`Start::Newest`].
@@ -386,6 +393,10 @@ pub struct Reader {
     held_back: Option<Frame>,
     /// This reader's slot in the producer's hold table and pool page.
     slot: u32,
+    /// Since when no frame has come, or when the producer was last looked for since.
+    quiet_since: Option<Instant>,
+    /// The producer is gone: its socket closed.
+    gone: bool,
 }
 
 /// One thing [`Reader::next_event`] returns: a frame, or a change in the producer's state, or
@@ -596,6 +607,8 @@ impl Reader {
             told_edges: 0,
             held_back: None,
             slot,
+            quiet_since: None,
+            gone: false,
         })
     }
 
@@ -605,11 +618,13 @@ impl Reader {
     ///
     /// # Errors
     ///
-    /// [`ReadError::Ended`] with [`StreamEnd::ConsumerFault`] once the producer has cut this reader off.
+    /// [`ReadError::Ended`] with [`StreamEnd::ConsumerFault`] once the producer has cut this reader
+    /// off, and with [`StreamEnd::Closed`] once the producer's process is gone, however it went.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, ReadError> {
         if let Some(frame) = self.held_back.take() {
             return Ok(Some(frame));
         }
+        let mut last_look = false;
         loop {
             // The end code is read before the ring: a ring that has ended has published every frame
             // before its end, and a read after this load sees them all.
@@ -617,6 +632,7 @@ impl Reader {
             match self.buffers.next() {
                 NextBatch::Frame(batch) => {
                     if let Some(frame) = admit(&self.frames, &mut self.counters, batch) {
+                        self.quiet_since = None;
                         return Ok(Some(frame));
                     }
                 }
@@ -624,10 +640,18 @@ impl Reader {
                 NextBatch::NoBuffers(_) => self.counters.no_buffers += 1,
                 NextBatch::Skipped(_) => {}
                 NextBatch::Empty => {
-                    return match StreamEnd::from_code(ended) {
-                        None => Ok(None),
-                        Some(end) => Err(ReadError::Ended(end)),
-                    };
+                    if let Some(end) = StreamEnd::from_code(ended) {
+                        return Err(ReadError::Ended(end));
+                    }
+                    if !self.producer_gone() {
+                        return Ok(None);
+                    }
+                    // A killed producer writes no end. What it published last may have come
+                    // between the look at the ring and the look for it.
+                    if last_look {
+                        return Err(ReadError::Ended(StreamEnd::Closed));
+                    }
+                    last_look = true;
                 }
                 NextBatch::Limited => {
                     self.counters.limited += 1;
@@ -639,6 +663,20 @@ impl Reader {
                 }
             }
         }
+    }
+
+    /// Whether the producer's process is gone, looked for only when no frame has come for
+    /// [`QUIET`]: a stream that runs makes no system call for it.
+    fn producer_gone(&mut self) -> bool {
+        if !self.gone {
+            let now = Instant::now();
+            let since = *self.quiet_since.get_or_insert(now);
+            if now.duration_since(since) >= QUIET {
+                self.quiet_since = Some(now);
+                self.gone = peer_closed(&self.socket);
+            }
+        }
+        self.gone
     }
 
     /// The newest frame published, holding it, and every older one passed over on the way
@@ -784,20 +822,46 @@ impl Reader {
     }
 
     /// Sleeps until the producer rings this reader's doorbell, unless a frame is already queued or
-    /// a state change is owed to this reader (a stall to report, or a recovery to report).
+    /// a state change is owed to this reader (a stall to report, or a recovery to report). A
+    /// producer whose process is gone rings no more: a wait longer than half a second looks for
+    /// it, and ends when it is.
     ///
     /// # Errors
     ///
     /// If polling the doorbell fails.
     pub fn wait(&mut self, timeout: Option<Duration>) -> io::Result<Wake> {
+        if let Some(timeout) = timeout.filter(|t| *t <= LOOK) {
+            return self.sleep(timeout);
+        }
+        let deadline = timeout.map(|t| Instant::now() + t);
+        loop {
+            let left = deadline.map_or(LOOK, |d| d.saturating_duration_since(Instant::now()));
+            let wake = self.sleep(left.min(LOOK))?;
+            if wake != Wake::TimedOut {
+                return Ok(wake);
+            }
+            self.gone = self.gone || peer_closed(&self.socket);
+            if self.gone {
+                return Ok(Wake::Ready);
+            }
+            if deadline.is_some() && left <= LOOK {
+                return Ok(wake);
+            }
+        }
+    }
+
+    /// [`Reader::wait`] without a look for the producer.
+    fn sleep(&mut self, timeout: Duration) -> io::Result<Wake> {
+        let gone = self.gone;
         let buffers = &self.buffers;
         let producer = &self.producer;
         let told = self.told_stall;
         let told_edges = self.told_edges;
         let held_back = self.held_back.is_some();
         // An ended ring is ready at once: the next read reports the end.
-        self.doorbell.wait(timeout, || {
+        self.doorbell.wait(Some(timeout), || {
             held_back
+                || gone
                 || buffers.pending() > 0
                 || buffers.end() != 0
                 || if told {

@@ -1169,9 +1169,9 @@ fn file_identity(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
-/// Whether the peer has closed its end. A reader never sends after its answer, so anything it
+/// Whether the peer has closed its end. Neither side sends after the handshake, so anything it
 /// might send is left unread here; this only looks for end of stream.
-fn peer_closed(socket: &UnixStream) -> bool {
+pub(crate) fn peer_closed(socket: &UnixStream) -> bool {
     matches!(fdpass::recv(socket.as_fd(), &mut [], 0, true), Ok(None))
 }
 

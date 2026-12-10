@@ -12,6 +12,8 @@ mod dmabuf;
 mod ended;
 #[path = "keep.rs"]
 mod keep;
+#[path = "killed.rs"]
+mod killed;
 #[path = "pool.rs"]
 mod pool;
 #[path = "reader_sets.rs"]

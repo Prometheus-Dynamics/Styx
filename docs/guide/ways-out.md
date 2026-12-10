@@ -179,6 +179,7 @@ The rest of the system reads frames through this ring.
   it. `Frame::read` re-checks the buffer after the use and returns `Torn` instead of the value,
   and `Frame::check` checks at a hand-off.
 - **A reader that dies** loses its holds at once, and its buffers come back.
+- **A service that dies**, killed or not, ends its readers' streams: they connect again.
 
 The status line per camera shows the window and the cuts: `keep=`, `kept=`, `buffers=`,
 `reserve=`, `reserve_cuts=` and `bound_unmet=`.

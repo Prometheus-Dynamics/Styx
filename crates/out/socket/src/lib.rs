@@ -49,7 +49,9 @@
 //!   of the value ([`ReaderStats::torn`] counts them), and [`Frame::check`] checks at a hand-off.
 //!   On [`ReadError::Ended`] a reader drops every frame it holds.
 //! - **Death**: a reader whose socket closes (the process exits, or the reader is dropped) loses
-//!   its marks at once. Its buffers come back on the next [`Producer::begin`].
+//!   its marks at once. Its buffers come back on the next [`Producer::begin`]. A producer whose
+//!   process goes, killed or not, ends its readers' streams ([`StreamEnd::Closed`]) within a
+//!   tenth of a second of reading, or half a second of sleeping.
 //!
 //! Linux only: the ring is a Linux shared-memory layout. Everything here is a safe wrapper over
 //! Lemnos's `shm-*` crates and Styx's frame pool, except one `BufferMemory` wrapper in the reader
@@ -80,8 +82,8 @@ pub use wire::USER_MAX;
 /// learns one thing whichever ring it reads; [`StreamEnd::Reconfigured`] is the service's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamEnd {
-    /// The producer ended the stream on purpose: a clean stop, the camera removed, the service
-    /// going away. Every frame published has been delivered first.
+    /// The producer ended the stream on purpose (a clean stop, the camera removed, the service
+    /// going away), or its process was killed. Every frame published has been delivered first.
     Closed,
     /// The stream ended because THIS READER broke the rules: a hold kept too long, a bad mark.
     /// The producer cut the reader off for it. It is not a fault of the producer.
