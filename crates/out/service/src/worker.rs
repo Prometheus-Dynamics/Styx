@@ -889,14 +889,106 @@ fn open_replay(
     run: impl FnOnce(&mut dyn Capture) -> Ended,
 ) -> Result<Ended, String> {
     let repeat = slot.settings.replay_repeat.unwrap_or(false);
-    let fps_milli = slot.settings.fps_milli.unwrap_or(30_000);
-    let mut capture = crate::replay::ReplayCapture::open(path, repeat, fps_milli)?;
+    let fps_milli = slot.settings.fps_milli;
+    let open = |path: &std::path::Path, fps_milli: Option<u32>| {
+        let fps_milli = fps_milli.unwrap_or(crate::replay::FOLDER_RATE);
+        crate::replay::ReplayCapture::open(path, repeat, fps_milli)
+    };
+    let mut capture = match (&slot.settings.replay_device, &slot.replay_device) {
+        (Some(declared), Some(device)) => {
+            let (path, rate_milli) = replay_mode(path, declared, slot)?;
+            open(path, rate_milli)?.with_device(std::sync::Arc::clone(device), rate_milli)
+        }
+        _ => open(path, fps_milli)?,
+    };
     let ended = run(&mut capture);
     Ok(if capture.finished() {
         Ended::Stopped
     } else {
         ended
     })
+}
+
+/// The recording to play for the mode the camera is asked for, and its rate. Every mode `declared`
+/// is listed (`modes`), the camera's own recording at `path` first.
+#[cfg(feature = "replay")]
+fn replay_mode<'a>(
+    path: &'a std::path::Path,
+    declared: &'a crate::replay_device::ReplayDevice,
+    slot: &Slot,
+) -> Result<(&'a std::path::Path, Option<u32>), String> {
+    use crate::mode::SizeLine;
+    let recordings: Vec<(&std::path::Path, Option<u32>)> =
+        std::iter::once((path, slot.settings.fps_milli))
+            .chain(
+                declared
+                    .modes
+                    .iter()
+                    .map(|m| (m.replay.as_path(), m.fps_milli)),
+            )
+            .collect();
+    let mut lines: Vec<SizeLine> = Vec::with_capacity(recordings.len());
+    for (index, &(path, fps_milli)) in recordings.iter().enumerate() {
+        let (format, max_fps_milli) = crate::replay::probe(path, fps_milli)?;
+        let size = (
+            format.resolution.width.get(),
+            format.resolution.height.get(),
+        );
+        if lines.iter().any(|l| l.holds(format.code, size.0, size.1)) {
+            return Err(format!(
+                "replay {}: the camera already has a mode {}x{} {}",
+                path.display(),
+                size.0,
+                size.1,
+                format.code
+            ));
+        }
+        lines.push(SizeLine {
+            index: u16::try_from(index).unwrap_or(u16::MAX),
+            format: format.code,
+            min: size,
+            max: size,
+            step: None,
+            max_fps_milli,
+            bits: format.code.info().map(|i| i.sample_bits).filter(|&b| b > 0),
+        });
+    }
+    let asked = slot.mode_asked();
+    let chosen = match asked {
+        None => 0,
+        Some(ask) => {
+            let running = slot.snapshot().mode.map(|m| m.format);
+            let at = |code: FourCc| {
+                lines
+                    .iter()
+                    .position(|l| l.holds(code, ask.width, ask.height))
+            };
+            let found = match ask.format {
+                Some(code) => at(code),
+                None => running
+                    .and_then(at)
+                    .or_else(|| lines.iter().find_map(|l| at(l.format))),
+            };
+            found.ok_or_else(|| format!("the recordings have no mode {ask}"))?
+        }
+    };
+    let line = lines[chosen];
+    let asked_milli = asked.and_then(|ask| ask.fps_milli);
+    let rate_milli = asked_milli.or(line.max_fps_milli);
+    let at = v4l2_selection(
+        &lines,
+        (line.format, line.min.0, line.min.1),
+        asked_milli,
+        rate_milli,
+        "replayed",
+    );
+    let path = recordings[chosen].0;
+    slot.set_mode(Selection {
+        text: format!("replay of {}", path.display()),
+        ..at
+    });
+    slot.set_sizes(lines);
+    Ok((path, rate_milli))
 }
 
 /// Without the `replay` feature a recording is not served: the config check refuses it first.

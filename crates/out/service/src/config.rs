@@ -131,6 +131,8 @@ use serde::Deserialize;
 use styx_native_run::{Backoff, BackoffError};
 use styx_select::{Backend, Selected};
 
+pub use crate::replay_device::ReplayDevice;
+
 /// The backend a camera may be forced to, as the config names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -279,7 +281,8 @@ pub struct CameraConfig {
     /// A recording (`.styxrec`) served as this camera instead of a device: its frames, paced to
     /// their recorded spacing and stamped on the readers' `CLOCK_MONOTONIC` from when it opens,
     /// with ids from 0. A folder is a folder of PNG images (the `replay-png` feature), one frame
-    /// each in file-name order at `fps_milli` (30 a second without it). Controls are refused. The end of the recording stops the camera (a manual
+    /// each in file-name order at `fps_milli` (30 a second without it). Controls are refused
+    /// unless `replay_device` declares them. The end of the recording stops the camera (a manual
     /// `start` plays it again), or with `replay_repeat` it plays again at once, its ids and times
     /// carrying on. A file that cannot be read is a failure like any camera's: retried with the
     /// backoff. Needs the `replay` feature; without it the config is refused.
@@ -288,6 +291,11 @@ pub struct CameraConfig {
     /// With `replay`: play the recording again at its end, without a gap (default false).
     #[serde(default)]
     pub replay_repeat: Option<bool>,
+    /// With `replay`: the device the recording stands in for (`[camera.<id>.replay_device]`, see
+    /// [`ReplayDevice`]): the modes and controls it answers with. Absent: it has neither, and a
+    /// set or a switch is refused.
+    #[serde(default)]
+    pub replay_device: Option<ReplayDevice>,
     /// A small JPEG preview of the camera's stream as an Orion topic, for a viewer on the board or
     /// a PC (`[camera.<id>.preview]`, see [`PreviewSettings`]). Shows the processed ISP output when
     /// `isp` is set, or the raw stream (`YUYV`, `NV12`, `I420`, `GREY`, `MJPG`) when `isp` is
@@ -529,11 +537,14 @@ pub(crate) fn parse_second_size(text: &str) -> Option<Option<(u32, u32)>> {
 
 impl CameraConfig {
     /// Why this camera's `replay` keys cannot be used, if they cannot: `replay_repeat` without
-    /// `replay`, `replay` with `force` (a recording has no backend), or `replay` in a build
+    /// `replay`, a `replay_device` without it or that no camera could be, `replay` with `force` (a recording has no backend), or `replay` in a build
     /// without the `replay` feature.
     pub fn check_replay(&self) -> Result<(), String> {
         match (&self.replay, self.replay_repeat) {
             (None, Some(_)) => Err("replay_repeat needs replay".to_string()),
+            (None, None) if self.replay_device.is_some() => {
+                Err("replay_device needs replay".to_string())
+            }
             (None, None) => Ok(()),
             (Some(_), _) if self.force.is_some() => {
                 Err("replay serves a recording, not a backend's camera: drop force".to_string())
@@ -541,7 +552,11 @@ impl CameraConfig {
             (Some(_), _) if !cfg!(feature = "replay") => {
                 Err("replay needs a styx-service built with its `replay` feature".to_string())
             }
-            (Some(_), _) => Ok(()),
+            (Some(_), _) => self
+                .replay_device
+                .as_ref()
+                .map_or(Ok(()), |device| device.controls_info().map(drop))
+                .map_err(|why| format!("replay_device: {why}")),
         }
     }
 

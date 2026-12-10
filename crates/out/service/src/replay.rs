@@ -26,12 +26,16 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use styx_controls::{FrameMetadata, Update};
+use styx_format::MediaFormat;
 use styx_frame::{BufferMemory, FdMemory, FrameLease};
 use styx_record::{RecordError, Replay};
-use styx_select::{Capture, CaptureError, Status};
+use styx_select::{Capture, CaptureError, ControlsInfo, RateReport, Status};
+
+use crate::replay_device::{Device, Shared};
 
 /// The read buffer for a recording, as `Replay::open` makes it.
 const READ_BUFFER: usize = 1 << 20;
@@ -41,6 +45,9 @@ const ONE_FRAME_SPACING_NS: u64 = 33_333_333;
 /// thread was paused (a slow reader, a mode switch, a stopped process), and the frames due in the
 /// pause are not handed out back to back to catch up. Two frame spacings, at least this.
 const LATE_NS: u64 = 50_000_000;
+
+/// The rate of a folder of images whose config names none, in milli-fps.
+pub(crate) const FOLDER_RATE: u32 = 30_000;
 
 /// What a replay reads its frames from.
 enum Frames {
@@ -75,6 +82,23 @@ impl Frames {
             .map_err(|e| describe(path, &e))
     }
 
+    /// The frames' format, and the rate they were recorded at, in milli-fps, where it is known.
+    fn describe(&self) -> (MediaFormat, Option<u32>) {
+        match self {
+            Frames::Recording(replay) => {
+                let header = replay.header();
+                let rate = header.interval.and_then(|every| {
+                    let milli = u64::from(every.denominator.get()) * 1_000
+                        / u64::from(every.numerator.get());
+                    u32::try_from(milli).ok().filter(|milli| *milli > 0)
+                });
+                (header.format, rate)
+            }
+            #[cfg(feature = "replay-png")]
+            Frames::Png(folder) => (folder.format(), None),
+        }
+    }
+
     fn next_frame(&mut self) -> Result<Option<FrameLease<FrameMetadata>>, RecordError> {
         match self {
             Frames::Recording(replay) => replay.next_frame(),
@@ -107,6 +131,17 @@ impl Frames {
     }
 }
 
+/// The format of the recording or folder at `path`, and its rate: `fps_milli`, or the recording's
+/// own (`None` where it does not say; a folder without one runs at [`FOLDER_RATE`]).
+pub(crate) fn probe(
+    path: &Path,
+    fps_milli: Option<u32>,
+) -> Result<(MediaFormat, Option<u32>), String> {
+    let (format, own) = Frames::open(path, fps_milli.unwrap_or(FOLDER_RATE))?.describe();
+    let folder = path.is_dir().then_some(FOLDER_RATE);
+    Ok((format, fps_milli.or(own).or(folder)))
+}
+
 /// A recording, or a folder of images, read as a camera.
 pub(crate) struct ReplayCapture {
     path: PathBuf,
@@ -123,6 +158,15 @@ pub(crate) struct ReplayCapture {
     stopped: bool,
     /// Times the timeline moved to now after a pause (see [`LATE_NS`]).
     caught_up: u64,
+    /// The device the recording stands in for (`replay_device`).
+    device: Option<Shared>,
+    /// The rate the frames are handed out at, in place of their recorded spacing.
+    rate_milli: Option<u32>,
+}
+
+/// The time between frames at `rate_milli`.
+fn spacing(rate_milli: u32) -> u64 {
+    1_000_000_000_000 / u64::from(rate_milli.max(1))
 }
 
 impl ReplayCapture {
@@ -141,7 +185,39 @@ impl ReplayCapture {
             finished: false,
             stopped: false,
             caught_up: 0,
+            device: None,
+            rate_milli: None,
         })
+    }
+
+    /// The capture as `device`'s, at `rate_milli` where one is given.
+    pub(crate) fn with_device(mut self, device: Shared, rate_milli: Option<u32>) -> Self {
+        if let Some(milli) = rate_milli {
+            device
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .runs_at(milli);
+        }
+        self.device = Some(device);
+        self.rate_milli = rate_milli;
+        self
+    }
+
+    /// Runs `set` on the device the recording stands in for, and takes the frame rate it set.
+    fn set_on_device(
+        &mut self,
+        unsupported: &'static str,
+        set: impl FnOnce(&mut Device) -> Result<Option<u32>, CaptureError>,
+    ) -> Result<(), CaptureError> {
+        let device = self
+            .device
+            .as_ref()
+            .ok_or(CaptureError::Unsupported(unsupported))?;
+        let rate = set(&mut device.lock().unwrap_or_else(PoisonError::into_inner))?;
+        if rate.is_some() {
+            self.rate_milli = rate;
+        }
+        Ok(())
     }
 
     /// The recording ended and does not repeat: the camera is done, not failed.
@@ -154,6 +230,12 @@ impl ReplayCapture {
     fn read(&mut self) -> Result<Option<FrameLease<FrameMetadata>>, CaptureError> {
         let mut restarted = false;
         loop {
+            if let Some(milli) = self.rate_milli
+                && let Some((id, ns)) = self.last
+            {
+                self.replay
+                    .restamp_from(id.saturating_add(1), ns.saturating_add(spacing(milli)));
+            }
             let read = self
                 .replay
                 .next_frame()
@@ -238,13 +320,59 @@ impl Capture for ReplayCapture {
             self.last = Some((id, now));
             self.caught_up += 1;
         }
-        Ok(self.pending.take())
+        let mut frame = self.pending.take();
+        if let Some(device) = &self.device
+            && let Some(meta) = frame.as_mut().and_then(FrameLease::meta_mut)
+        {
+            device
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stamp(meta);
+            if let Some(milli) = self.rate_milli {
+                meta.achieved_fps_milli = milli;
+            }
+        }
+        Ok(frame)
     }
 
-    fn set_controls(&mut self, _updates: &[Update]) -> Result<(), CaptureError> {
-        Err(CaptureError::Unsupported(
-            "controls on a replayed recording",
-        ))
+    fn set_controls(&mut self, updates: &[Update]) -> Result<(), CaptureError> {
+        self.set_on_device("controls on a replayed recording", |device| {
+            device.set(updates)
+        })
+    }
+
+    fn set_device(&mut self, id: u32, value: i64) -> Result<(), CaptureError> {
+        self.set_on_device("device controls on a replayed recording", |device| {
+            device.set_device(id, value)
+        })
+    }
+
+    fn controls_info(&self) -> ControlsInfo {
+        self.device
+            .as_ref()
+            .map_or_else(ControlsInfo::unreported, |device| {
+                device
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .info()
+                    .clone()
+            })
+    }
+
+    fn controls_generation(&self) -> u64 {
+        self.device.as_ref().map_or(0, |device| {
+            device
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .generation()
+        })
+    }
+
+    fn rate(&self) -> RateReport {
+        RateReport {
+            achieved_milli: self.rate_milli,
+            clamped: false,
+        }
     }
 
     fn status(&self) -> Status {
@@ -265,7 +393,7 @@ impl Capture for ReplayCapture {
 mod tests {
     use super::*;
     use std::time::Instant;
-    use styx_format::{FourCc, MediaFormat, Resolution};
+    use styx_format::{FourCc, Resolution};
     use styx_frame::{BufferSize, FrameEntry, FramePool, packed_layouts};
     use styx_record::{Recorder, RecordingHeader};
 

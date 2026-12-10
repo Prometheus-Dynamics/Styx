@@ -548,6 +548,9 @@ pub struct Slot {
     /// The camera's preview (`preview`), made with the slot.
     #[cfg(feature = "preview")]
     pub(crate) preview: Option<crate::preview::CameraPreview>,
+    /// The device a recording stands in for (`replay_device`), with what was set on it.
+    #[cfg(feature = "replay")]
+    pub(crate) replay_device: Option<crate::replay_device::Shared>,
 }
 
 /// A request to a camera's worker thread.
@@ -669,6 +672,13 @@ impl Slot {
             status.preview.reason = Some(why);
             None
         });
+        // The config was checked at start: a declaration that cannot be used is none here.
+        #[cfg(feature = "replay")]
+        let replay_device = settings
+            .replay_device
+            .as_ref()
+            .and_then(|declared| crate::replay_device::Device::new(declared).ok())
+            .map(|device| Arc::new(Mutex::new(device)));
         Self {
             id,
             settings,
@@ -691,6 +701,8 @@ impl Slot {
             native_prefs: Mutex::new(NativePrefs::default()),
             #[cfg(feature = "preview")]
             preview,
+            #[cfg(feature = "replay")]
+            replay_device,
         }
     }
 

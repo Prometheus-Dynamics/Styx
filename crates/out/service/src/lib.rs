@@ -88,6 +88,7 @@ pub mod outlet;
 mod preview;
 #[cfg(feature = "replay")]
 mod replay;
+pub mod replay_device;
 pub mod service;
 mod silence;
 pub mod slot;

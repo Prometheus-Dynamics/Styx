@@ -12,12 +12,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use styx_controls::FrameMetadata;
+use styx_controls::{ControlValue, FrameMetadata};
 use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{BufferSize, FrameEntry, FrameLease, FramePool, packed_layouts};
 use styx_native_run::SystemClock;
 use styx_record::{Recorder, RecordingHeader};
 use styx_select::listing::{LibcameraLister, ListError, Listed, NativeLister, V4l2Lister};
+use styx_service::control::{ControlsAnswer, Shown, parse_controls_answer, parse_mode_line};
 use styx_service::{Config, Deps, Listers, Outlet, Outlets, Service, camera_socket};
 use styx_socket::Reader;
 
@@ -91,9 +92,13 @@ impl Outlets for LogAll {
 /// Writes a recording of `FRAMES` GREY frames to `path`: ids from 100, 20 ms apart, frame `i`
 /// filled with byte `i + 1` and exposure `1000 + i`.
 fn write_recording(path: &Path) {
+    write_recording_of(path, WIDTH, HEIGHT);
+}
+
+fn write_recording_of(path: &Path, width: u32, height: u32) {
     let code = FourCc::GREY;
-    let layouts = packed_layouts(code, WIDTH, HEIGHT, None, None).expect("layouts");
-    let format = MediaFormat::with_defaults(code, Resolution::new(WIDTH, HEIGHT).expect("size"));
+    let layouts = packed_layouts(code, width, height, None, None).expect("layouts");
+    let format = MediaFormat::with_defaults(code, Resolution::new(width, height).expect("size"));
     let span = layouts.span().expect("span");
     let header = RecordingHeader {
         device: "test".into(),
@@ -354,6 +359,237 @@ fn write_folder(folder: &Path, count: u8) {
             .expect("data");
         writer.finish().expect("finish");
     }
+}
+
+fn controls(control: &Path) -> ControlsAnswer {
+    parse_controls_answer(&ask(control, &format!("controls {CAM}")))
+}
+
+/// The value in force of standard control `name`, from the frames.
+fn value(control: &Path, name: &str) -> Shown {
+    let answer = controls(control);
+    answer
+        .standard
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| c.value.clone())
+        .expect("the control is listed")
+}
+
+/// Each mode listed as `(width, height, current)`.
+fn listed_modes(control: &Path) -> Vec<(u32, u32, bool)> {
+    ask(control, &format!("modes {CAM}"))
+        .iter()
+        .filter_map(|line| parse_mode_line(line))
+        .map(|mode| (mode.width, mode.height, mode.current))
+        .collect()
+}
+
+const DEVICE: &str = r#"
+[[camera.replayed.replay_device.control]]
+control = "exposure"
+min = 100
+max = 30000
+step = 100
+auto = true
+
+[[camera.replayed.replay_device.control]]
+control = "brightness"
+min = 0
+max = 1000
+default = 500
+
+[[camera.replayed.replay_device.control]]
+control = "frame_rate"
+min = 1000
+max = 100000
+
+[[camera.replayed.replay_device.control]]
+control = "power_line_frequency"
+min = 0
+max = 2
+
+[[camera.replayed.replay_device.device_control]]
+id = 0x00980900
+name = "Brightness"
+kind = "integer"
+min = -64
+max = 64
+standard = "brightness"
+
+[[camera.replayed.replay_device.device_control]]
+id = 0x00980918
+name = "Power Line Frequency"
+kind = "menu"
+default = 1
+standard = "power_line_frequency"
+entries = [
+    { value = 0, label = "Disabled" },
+    { value = 1, label = "50 Hz" },
+    { value = 2, label = "60 Hz" },
+]
+
+[[camera.replayed.replay_device.device_control]]
+id = 0x00980001
+name = "Firmware"
+kind = "integer"
+min = 0
+max = 9
+default = 3
+access = "read_only"
+"#;
+
+/// A recording that declares a device answers as that device would: its modes and controls are
+/// listed, a set shows on the frames after it and moves the device control that is the same one, a
+/// value no such device would take is refused, and a mode switch plays the mode's own recording
+/// and keeps what was set.
+#[test]
+fn a_recording_stands_in_for_a_device_with_modes_and_controls() {
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let (large, small) = (
+        dir.path().join("large.styxrec"),
+        dir.path().join("small.styxrec"),
+    );
+    write_recording(&large);
+    write_recording_of(&small, 32, 16);
+    let log: Log = Arc::default();
+    let service = start(
+        dir.path(),
+        &format!(
+            "replay = \"{}\"\nreplay_repeat = true\nfps_milli = 50000\n\
+             [[camera.{CAM}.replay_device.mode]]\nreplay = \"{}\"\nfps_milli = 100000\n{DEVICE}",
+            large.display(),
+            small.display()
+        ),
+        &log,
+    );
+    let control = service.control_socket().to_path_buf();
+    let control = control.as_path();
+    wait_until("a frame", || !seen(&log).is_empty());
+
+    // What it is.
+    assert_eq!(field(&status(control), "owner"), Some("replay"));
+    assert_eq!(
+        listed_modes(control),
+        [(WIDTH, HEIGHT, true), (32, 16, false)]
+    );
+    let answer = controls(control);
+    let exposure = answer
+        .standard
+        .iter()
+        .find(|c| c.name == "exposure")
+        .expect("exposure");
+    assert_eq!(exposure.effective, Some((100, 30_000)));
+    assert_eq!((exposure.step, exposure.auto), (Some(100), Some(true)));
+    assert_eq!(exposure.default, Some(Shown::Value(ControlValue::Auto)));
+    assert_eq!(exposure.value, Shown::Value(ControlValue::Auto));
+    let line = answer
+        .device
+        .iter()
+        .find(|d| d.id == 0x0098_0918)
+        .expect("the menu");
+    let labels: Vec<_> = line
+        .menu
+        .iter()
+        .map(|e| (e.value, e.label.clone()))
+        .collect();
+    assert_eq!(
+        labels,
+        [(0, "Disabled"), (1, "50 Hz"), (2, "60 Hz")].map(|(v, l)| (v, Some(l.to_string())))
+    );
+    assert_eq!(
+        value(control, "frame_rate"),
+        Shown::Value(ControlValue::Manual(50_000)),
+        "the mode's rate"
+    );
+
+    // A set is in the frames after it, and in `controls`.
+    let set = |text: &str| ask(control, &format!("set {CAM} {text} 0"));
+    assert_eq!(set("exposure 5000"), ["ok"]);
+    wait_until("the exposure on a frame", || {
+        seen(&log).last().is_some_and(|f| f.exposure_us == 5_000)
+    });
+    assert_eq!(
+        value(control, "exposure"),
+        Shown::Value(ControlValue::Manual(5_000))
+    );
+    assert_eq!(set("exposure auto"), ["ok"]);
+    wait_until("the exposure automatic again", || {
+        value(control, "exposure") == Shown::Value(ControlValue::Auto)
+    });
+    let seq = controls(control).seq;
+    assert_eq!(set("brightness 1000"), ["ok"]);
+    assert!(controls(control).seq > seq, "the count moves with a set");
+    let own = |id: u32| {
+        let answer = controls(control);
+        answer
+            .device
+            .iter()
+            .find(|d| d.id == id)
+            .and_then(|d| d.value)
+    };
+    assert_eq!(
+        own(0x0098_0900),
+        Some(64),
+        "the device's own brightness moved with it"
+    );
+
+    // The device's own controls.
+    let set_own = |text: &str| ask(control, &format!("setd {CAM} {text}"));
+    assert_eq!(set_own("0x00980918 2"), ["ok"]);
+    assert_eq!(own(0x0098_0918), Some(2));
+    wait_until("the standard one with it", || {
+        value(control, "power_line_frequency") == Shown::Value(ControlValue::Manual(2))
+    });
+
+    // Values no such device takes.
+    for (refused, why) in [
+        (set("exposure 5050"), "NotStep"),
+        (set("exposure 99"), "OutOfRange"),
+        (set("brightness auto"), "wrong kind"),
+        (set("gain 2000"), "no control gain"),
+        (set_own("0x00980918 3"), "NoEntry"),
+        (set_own("0x00980001 4"), "read_only"),
+    ] {
+        assert!(
+            refused[0].starts_with("err ") && refused[0].contains(why),
+            "{why}: {refused:?}"
+        );
+    }
+    let refused = ask(control, &format!("mode {CAM} 640x480"));
+    assert!(refused[0].contains("no size 640x480"), "{refused:?}");
+
+    // Another mode: its own recording, at its own rate, with what was set kept.
+    let switched = ask(control, &format!("mode {CAM} 32x16"));
+    assert!(
+        switched[0].starts_with("switched mode=1 size=32x16 fps=100"),
+        "{switched:?}"
+    );
+    assert_eq!(
+        listed_modes(control),
+        [(WIDTH, HEIGHT, false), (32, 16, true)]
+    );
+    assert_eq!(
+        value(control, "brightness"),
+        Shown::Value(ControlValue::Manual(1_000))
+    );
+    let after = seen(&log).len();
+    wait_until("frames of the new mode", || seen(&log).len() > after + 3);
+    let frames = seen(&log);
+    let last = &frames[frames.len() - 2..];
+    assert_eq!(last[1].ns - last[0].ns, 10_000_000, "100 fps");
+    let switched = ask(control, &format!("mode {CAM} {WIDTH}x{HEIGHT}@25"));
+    assert!(switched[0].contains("fps=25"), "{switched:?}");
+    // The frame rate paces the frames.
+    assert_eq!(set("frame_rate 100000"), ["ok"]);
+    wait_until("frames 10 ms apart", || {
+        let frames = seen(&log);
+        frames
+            .windows(2)
+            .last()
+            .is_some_and(|pair| pair[1].ns - pair[0].ns == 10_000_000)
+    });
+    service.shutdown();
 }
 
 #[cfg(feature = "replay-png")]

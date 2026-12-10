@@ -926,7 +926,7 @@ fn change_preview(_slot: &Slot, _keys: &[&str]) -> Vec<String> {
 
 /// `modes <id>`: the sensor's modes (or a V4L2 node's sizes), the one in force marked `current`.
 fn modes(slot: &Slot) -> Vec<String> {
-    if slot.settings.replay.is_some() {
+    if plain_recording(slot) {
         return vec![recording(slot)];
     }
     let listed = slot.modes();
@@ -941,7 +941,14 @@ fn modes(slot: &Slot) -> Vec<String> {
         let size = asked
             .map(|a| (a.width, a.height))
             .or(slot.settings.width.zip(slot.settings.height));
-        let running = format.zip(size).map(|(f, (w, h))| (f, w, h));
+        // A size neither names (the camera's own choice, a recording's) is the one it opened with.
+        let running = format.zip(size).map(|(f, (w, h))| (f, w, h)).or_else(|| {
+            let mode = slot.snapshot().mode?;
+            let line = sizes.iter().find(|s| s.index == mode.mode)?;
+            line.step
+                .is_none()
+                .then_some((line.format, line.min.0, line.min.1))
+        });
         let mut out: Vec<String> = sizes.iter().map(|s| s.line(running)).collect();
         out.push("ok".to_string());
         return out;
@@ -968,6 +975,11 @@ fn modes(slot: &Slot) -> Vec<String> {
     out
 }
 
+/// Whether the camera is a recording that declares no device (`replay_device`).
+fn plain_recording(slot: &Slot) -> bool {
+    slot.settings.replay.is_some() && slot.settings.replay_device.is_none()
+}
+
 fn recording(slot: &Slot) -> String {
     format!(
         "err camera {} is a recording; it has the one mode it was recorded at",
@@ -978,10 +990,10 @@ fn recording(slot: &Slot) -> String {
 /// `mode <id> <W>x<H>[@fps] [format]`: a run-time mode switch (see `mode`). Checked against the
 /// listed modes first; one switch at a time on a camera.
 fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
-    if slot.settings.replay.is_some() {
+    if plain_recording(slot) {
         return vec![recording(slot)];
     }
-    let ask = match crate::mode::ModeAsk::parse(size, format) {
+    let mut ask = match crate::mode::ModeAsk::parse(size, format) {
         Ok(ask) => ask,
         Err(why) => return vec![format!("err {}", one_line(&why))],
     };
@@ -991,7 +1003,9 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
     {
         return vec![format!("err {}", one_line(&why))];
     }
-    if slot.snapshot().owner == Some(styx_select::Backend::V4l2) {
+    if slot.snapshot().owner == Some(styx_select::Backend::V4l2)
+        || slot.settings.replay_device.is_some()
+    {
         let sizes = slot.sizes();
         if sizes.is_empty() {
             return vec![format!(
@@ -1003,10 +1017,13 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
         let running = slot
             .mode_asked()
             .and_then(|a| a.format)
-            .or_else(|| slot.settings.format.as_deref()?.parse().ok());
+            .or_else(|| slot.settings.format.as_deref()?.parse().ok())
+            .or_else(|| slot.snapshot().mode.map(|m| m.format));
         if let Err(why) = crate::mode::check_sizes(&sizes, &ask, running) {
             return vec![format!("err {}", one_line(&why))];
         }
+        // Named, so a camera that picks its own format does not pick another for the new size.
+        ask.format = ask.format.or(running);
     }
     if slot
         .switching
@@ -1413,7 +1430,7 @@ fn kind_name(kind: DeviceKind) -> &'static str {
         .map_or("other", |(_, name)| name)
 }
 
-fn kind_named(name: &str) -> Option<DeviceKind> {
+pub(crate) fn kind_named(name: &str) -> Option<DeviceKind> {
     KINDS.iter().find(|(_, n)| *n == name).map(|(k, _)| *k)
 }
 

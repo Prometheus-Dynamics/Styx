@@ -325,6 +325,81 @@ fn modes_lists_a_v4l2_nodes_sizes_with_the_one_it_runs_marked() {
     service.shutdown();
 }
 
+/// A camera the config says nothing of picks its own mode: `modes` marks it `current`, and a switch
+/// that names no format keeps the one it picked. (It was refused, `name a format; the camera's is
+/// not known`, while the camera streamed.)
+#[test]
+fn a_camera_that_picked_its_own_mode_switches_size_without_a_format_named() {
+    let _guard = device_lock();
+    let Some(device) = vivid() else {
+        styx_frame::not_run::not_run(
+            "vivid",
+            "styx-service a switch from an automatic mode",
+            "no vivid capture node on this machine",
+        );
+        return;
+    };
+    let id = Anchor::VideoNode(device.path.clone()).name();
+    let dir = tempfile::Builder::new()
+        .prefix("styx-v4l2-auto-")
+        .tempdir()
+        .expect("a scratch folder");
+    let text = format!("socket_dir = \"{}\"\nscan_ms = 100\n", dir.path().display());
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(Nothing),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(One(device.path.clone())),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start the service");
+    let control = service.control_socket().to_path_buf();
+    let deadline = Instant::now() + WAIT;
+    while !ask(&control, "list")
+        .iter()
+        .any(|l| l.contains(" state=streaming "))
+    {
+        assert!(Instant::now() < deadline, "never streamed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let modes = || -> Vec<_> {
+        ask(&control, &format!("modes {id}"))
+            .iter()
+            .filter_map(|l| styx_service::control::parse_mode_line(l))
+            .collect()
+    };
+    let listed = modes();
+    let current: Vec<_> = listed.iter().filter(|m| m.current).collect();
+    assert_eq!(current.len(), 1, "the mode it picked is marked: {listed:?}");
+    let current = current[0].clone();
+    let other = listed
+        .iter()
+        .find(|m| m.format == current.format && m.width != current.width)
+        .expect("another size in the format");
+    let switched = ask(
+        &control,
+        &format!("mode {id} {}x{}", other.width, other.height),
+    );
+    let format = current.format.as_deref().expect("a format");
+    assert!(
+        switched[0].starts_with("switched mode=")
+            && switched[0].contains(&format!(" size={}x{} ", other.width, other.height))
+            && switched[0].contains(&format!(" format={format} ")),
+        "{switched:?}"
+    );
+    let now: Vec<_> = modes().into_iter().filter(|m| m.current).collect();
+    assert!(
+        now.len() == 1 && (now[0].width, now[0].height) == (other.width, other.height),
+        "{now:?}"
+    );
+    service.shutdown();
+}
+
 /// The machine's own lister and a config that names vivid by its device node: the camera streams
 /// under that name. (It was `absent`: only its sysfs name was the camera.)
 #[test]

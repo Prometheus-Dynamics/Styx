@@ -183,13 +183,63 @@ replay_repeat = true   # play on at the end; without it the end stops the camera
 - Its frames come from memfd buffers the camera's socket shares, restamped from id 0 on
   `CLOCK_MONOTONIC` when it opens, and handed out at their recorded spacing. A repeat carries the
   ids and times on, one recorded interval after the last frame.
-- Controls are refused. A file that cannot be read backs off like a failing camera, naming it.
+- Controls and mode switches are refused, unless the camera declares a device (below). A file that
+  cannot be read backs off like a failing camera, naming it.
 - Without the feature, a config with `replay` is refused by name.
 - With `replay-png` as well, `replay` may name a folder of PNG images: one frame each, in file-name
   order, at the camera's `fps_milli` (30 a second without it). `styx_record::PngFolder` (feature
   `png` of styx-record) decodes them straight into the frame buffers: grey images as `GREY`,
   colour ones (RGB, RGBA, palette) as `RGB3`, 8 bits a sample. The first image fixes the size; a
   later one of another size, or a colour image in a grey folder, fails naming the file.
+
+#### A test camera: a recording with a device's modes and controls
+
+`replay_device` says which modes and controls the recording's camera has, so a program that shows
+or sets a camera's controls can be tested with no hardware. `controls`, `modes`, `set`, `setd` and
+`mode` answer as they do for a device, with the same refusals.
+
+```toml
+[camera.test]
+replay = "/data/images-1280x800"    # mode 0
+replay_repeat = true
+fps_milli = 60000
+
+[[camera.test.replay_device.mode]]  # one more mode: another recording, of another size or format
+replay = "/data/images-640x400"
+fps_milli = 120000
+
+[[camera.test.replay_device.control]]
+control = "exposure"                # a standard control, by the name `controls` gives it
+min = 100
+max = 30000
+step = 100
+auto = true                         # and `default`: a number, true or false (a flip), or "auto"
+
+[[camera.test.replay_device.control]]
+control = "power_line_frequency"
+min = 0
+max = 2
+
+[[camera.test.replay_device.device_control]]
+id = 0x00980918                     # a control of the device's own, by id
+name = "Power Line Frequency"
+kind = "menu"                       # integer, integer64, boolean, menu, bitmask or button
+default = 1
+standard = "power_line_frequency"   # the standard control it is: setting either moves both
+entries = [
+    { value = 0, label = "Disabled" },
+    { value = 1, label = "50 Hz" },
+    { value = 2, label = "60 Hz" },
+]
+```
+
+- A value set is in the metadata of the frames after it, and is kept through a stop and a mode
+  switch until the service ends. It changes no picture: a longer exposure is no brighter.
+- The frame rate is real: a mode's `fps_milli`, a switch's `@fps` and the `frame_rate` control pace
+  the frames. A mode without one runs as recorded (a folder: 30 a second).
+- `access` (`read_only`, `inactive`, `grabbed`, `disabled`) goes on either kind of control.
+- A declaration no camera could have (an unknown name, a default off its step) is refused when the
+  config is read, by name.
 
 ### The `styx-record` command
 
