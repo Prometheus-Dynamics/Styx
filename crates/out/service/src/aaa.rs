@@ -101,7 +101,10 @@ pub(crate) struct AaaControlSpec {
     pub default: String,
     pub effective: String,
     pub auto: bool,
+    /// The value in force.
     pub value: String,
+    /// The value set, when it is not the one in force.
+    pub asked: Option<String>,
 }
 
 /// What the status says the loop is doing (`isp_3a`, `ae_state`, `awb_gains`, ...).
@@ -491,6 +494,13 @@ impl Link {
             Some((lo, hi)) => (format!("{lo}..{hi}"), format!("{lo}..{hi}")),
             None => ("unknown".to_string(), "unknown".to_string()),
         };
+        // A limit above what the frame allows now is that: the loop asks for no more.
+        let asked = c.exposure_max.map(|d| d.as_micros() as u64);
+        let ceiling = s.timing.map(|t| u64::from(t.exposure_effective_max_us));
+        let exposure_max = match (asked, ceiling) {
+            (Some(asked), Some(ceiling)) if asked > ceiling => (Some(ceiling), Some(asked)),
+            _ => (asked, None),
+        };
         let mut out = Vec::with_capacity(NAMES.len());
         out.push(AaaControlSpec {
             name: "ae",
@@ -501,6 +511,7 @@ impl Link {
             effective: "unknown".to_string(),
             auto: false,
             value: on(c.ae_enable),
+            asked: None,
         });
         out.push(AaaControlSpec {
             name: "ev",
@@ -511,6 +522,7 @@ impl Link {
             effective: "unknown".to_string(),
             auto: false,
             value: format!("{:.2}", c.ev),
+            asked: None,
         });
         out.push(AaaControlSpec {
             name: "ae_exposure_max_us",
@@ -520,7 +532,8 @@ impl Link {
             default: "auto".to_string(),
             effective: exp_eff,
             auto: true,
-            value: opt(c.exposure_max.map(|d| d.as_micros() as u64)),
+            value: opt(exposure_max.0),
+            asked: exposure_max.1.map(|v| v.to_string()),
         });
         out.push(AaaControlSpec {
             name: "ae_gain_max",
@@ -531,6 +544,7 @@ impl Link {
             effective: gain_eff,
             auto: true,
             value: opt(c.gain_max.map(|g| (g * 1000.0).round() as u64)),
+            asked: None,
         });
         if !m.exposure_modes.is_empty() {
             let def = if m.default_exposure_mode.is_empty() {
@@ -548,6 +562,7 @@ impl Link {
                 effective: "unknown".to_string(),
                 auto: false,
                 value: val,
+                asked: None,
             });
         }
         if !m.metering_modes.is_empty() {
@@ -566,6 +581,7 @@ impl Link {
                 effective: "unknown".to_string(),
                 auto: false,
                 value: val,
+                asked: None,
             });
         }
         if !m.constraint_modes.is_empty() {
@@ -584,6 +600,7 @@ impl Link {
                 effective: "unknown".to_string(),
                 auto: false,
                 value: val,
+                asked: None,
             });
         }
         if !m.monochrome {
@@ -596,6 +613,7 @@ impl Link {
                 effective: "unknown".to_string(),
                 auto: false,
                 value: on(c.awb_enable),
+                asked: None,
             });
             if !m.awb_modes.is_empty() {
                 let def = if m.default_awb_mode.is_empty() {
@@ -613,6 +631,7 @@ impl Link {
                     effective: "unknown".to_string(),
                     auto: false,
                     value: val,
+                    asked: None,
                 });
             }
             out.push(AaaControlSpec {
@@ -624,6 +643,7 @@ impl Link {
                 effective: "250..8000".to_string(),
                 auto: true,
                 value: opt(c.colour_gains.map(|g| (g.0 * 1000.0).round() as u64)),
+                asked: None,
             });
             out.push(AaaControlSpec {
                 name: "blue_gain",
@@ -634,6 +654,7 @@ impl Link {
                 effective: "250..8000".to_string(),
                 auto: true,
                 value: opt(c.colour_gains.map(|g| (g.1 * 1000.0).round() as u64)),
+                asked: None,
             });
             out.push(AaaControlSpec {
                 name: "colour_temperature",
@@ -644,6 +665,7 @@ impl Link {
                 effective: "1000..20000".to_string(),
                 auto: true,
                 value: opt(c.colour_temperature.map(|k| k.round() as u64)),
+                asked: None,
             });
         }
         out.push(AaaControlSpec {
@@ -655,6 +677,7 @@ impl Link {
             effective: "unknown".to_string(),
             auto: true,
             value: flicker_name(c.flicker).to_string(),
+            asked: None,
         });
         out.push(AaaControlSpec {
             name: "brightness",
@@ -665,6 +688,7 @@ impl Link {
             effective: "unknown".to_string(),
             auto: false,
             value: format!("{:.2}", c.brightness),
+            asked: None,
         });
         out.push(AaaControlSpec {
             name: "contrast",
@@ -675,6 +699,7 @@ impl Link {
             effective: "unknown".to_string(),
             auto: false,
             value: format!("{:.2}", c.contrast),
+            asked: None,
         });
         if !m.monochrome {
             out.push(AaaControlSpec {
@@ -686,6 +711,7 @@ impl Link {
                 effective: "unknown".to_string(),
                 auto: false,
                 value: format!("{:.2}", c.saturation),
+                asked: None,
             });
         }
         out.push(AaaControlSpec {
@@ -697,6 +723,7 @@ impl Link {
             effective: "unknown".to_string(),
             auto: false,
             value: format!("{:.2}", s.sharpness),
+            asked: None,
         });
         out
     }
@@ -1859,6 +1886,18 @@ mod tests {
         assert_eq!(find("ae_exposure_max_us").unwrap().range, "10..50000");
         assert_eq!(find("ae_exposure_max_us").unwrap().effective, "10..8200");
         assert_eq!(find("ae_gain_max").unwrap().range, "1000..15500");
+        // A limit above what the frame allows now: the one in force, and the one asked beside it.
+        for (set, value, asked) in [
+            ("50000", "8200", Some("50000")),
+            ("8200", "8200", None),
+            ("auto", "auto", None),
+        ] {
+            link.set("ae_exposure_max_us", set).expect(set);
+            let specs = link.control_specs();
+            let max = specs.iter().find(|s| s.name == "ae_exposure_max_us");
+            let max = max.expect("the limit");
+            assert_eq!((max.value.as_str(), max.asked.as_deref()), (value, asked));
+        }
         assert_eq!(find("red_gain").unwrap().range, "250..8000");
         assert_eq!(find("red_gain").unwrap().step, "10");
         assert_eq!(find("blue_gain").unwrap().range, "250..8000");

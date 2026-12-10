@@ -509,6 +509,12 @@ fn the_status_says_the_rate_the_driver_gave() {
         word("rate_reason="),
         format!("asked_47000_milli-fps,_runs_at_{rate}:_the_driver's_rate_nearest_it")
     );
+    let controls = ask(service.control_socket(), &format!("controls {id}"));
+    assert!(
+        controls.iter().any(|l| l.starts_with("control frame_rate ")
+            && l.ends_with(&format!(" asked=47000 value={rate}"))),
+        "{controls:?}"
+    );
 
     let said = ask(service.control_socket(), &format!("mode {id} 1280x720@30"));
     assert!(said[0].contains("fps=30.000"), "{said:?}");

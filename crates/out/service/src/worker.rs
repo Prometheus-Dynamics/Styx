@@ -1250,6 +1250,7 @@ pub(crate) struct Reports {
 /// mode switches / restarts preserve them (flips, manual exposure/gain when 3A is off).
 fn note_applied_controls(slot: &Slot, updates: &[Update], aaa: bool) {
     for update in updates {
+        slot.note_asked(update.control, update.value);
         match (update.control, update.value) {
             (Control::FrameRate, ControlValue::Manual(milli)) => {
                 slot.set_requested(Some(milli));

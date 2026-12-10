@@ -14,10 +14,11 @@ use std::time::{Duration, Instant};
 use lemnos_camera_sim::synth::{SynthMode, SynthSensor};
 use lemnos_camera_sim::{Memory, Pace, Sim};
 use lemnos_contract_camera_sensor::frame_length_for_fps_milli;
-use styx_controls::FrameMetadata;
+use styx_controls::{ControlValue, FrameMetadata};
 use styx_frame::{FrameLease, copy_counters};
 use styx_native_run::Clock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
+use styx_service::control::{Shown, parse_controls};
 use styx_service::{Config, Deps, Discard, Listers, Outlet, Outlets, Service, camera_socket};
 use styx_socket::{ReadError, Reader, StreamEnd};
 
@@ -293,6 +294,62 @@ fn two_cameras_are_served_and_a_control_request_changes_exposure_on_one() {
     );
 
     assert_eq!(copies(), 0, "frames were copied");
+    service.shutdown();
+}
+
+/// A control's `value` is the one in force, and `asked` the one last set when the two differ: an
+/// exposure longer than the frame allows, as configured and as set, and a rate rounded to whole
+/// lines.
+#[test]
+fn a_control_says_the_value_in_force_and_the_one_asked() {
+    let dir = test_dir();
+    let lemnos_socket = dir.path().join("lemnos.sock");
+    let _lemnos = daemon(&lemnos_socket, &two_cameras());
+    let cam = "lemnos:cam0-sensor";
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\
+         [camera.\"{cam}\"]\nwidth = 320\nheight = 40\nfps_milli = 120000\nexposure_us = 12000\n",
+        dir.path().display(),
+        lemnos_socket.display()
+    );
+    let service = start_service(&text, Arc::new(Recorder::default()), &lemnos_socket);
+    let control = service.control_socket().to_path_buf();
+    let (_, ceiling) = mode0_shortest();
+    let line = |name: &str| {
+        ask(&control, &format!("controls {cam}"))
+            .into_iter()
+            .find(|l| l.starts_with(&format!("control {name} ")))
+            .unwrap_or_default()
+    };
+    let shows = |name: &str, value: u32, asked: Option<u32>| {
+        let what = format!("{name} {value}, asked {asked:?}");
+        let end = match asked {
+            Some(asked) => format!(" asked={asked} value={value}"),
+            None => format!(" access=read_write value={value}"),
+        };
+        wait_until(&what, Duration::from_secs(20), || {
+            line(name).ends_with(&end)
+        });
+        let parsed = parse_controls(&[line(name)]);
+        let shown = |v: u32| Shown::Value(ControlValue::Manual(v));
+        assert_eq!(parsed[0].value, shown(value), "{parsed:?}");
+        assert_eq!(parsed[0].asked, asked.map(shown), "{parsed:?}");
+    };
+    wait_until("streaming", Duration::from_secs(20), || {
+        state_of(&control, cam) == "streaming" && frames_of(&control, cam) > 30
+    });
+    // As configured.
+    shows("exposure", ceiling, Some(12_000));
+    // As set, and the answer to the set says the same.
+    let answer = ask(&control, &format!("set {cam} exposure 157709 0"));
+    assert!(
+        answer[0].starts_with(&format!("applied exposure={ceiling} asked=157709 ")),
+        "{answer:?}"
+    );
+    shows("exposure", ceiling, Some(157_709));
+    // One the frame allows is what is in force, and nothing else is said.
+    assert_eq!(ask(&control, &format!("set {cam} exposure 5000 0")), ["ok"]);
+    shows("exposure", 5_000, None);
     service.shutdown();
 }
 

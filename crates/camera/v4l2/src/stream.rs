@@ -197,6 +197,7 @@ impl Stream {
             commands: commands_rx,
             frames: frames_tx,
             wanted,
+            in_force: session.in_force(&wanted),
             table,
             devices: devices.clone(),
             attempt: 0,
@@ -684,6 +685,19 @@ impl Session {
         Ok(session)
     }
 
+    /// Every control as the driver has it now; one it does not say is as `wanted`.
+    fn in_force(&self, wanted: &[ControlValue; Control::COUNT]) -> [ControlValue; Control::COUNT] {
+        let mut now = *wanted;
+        for control in Control::ALL {
+            if let Some(value) = self.table.read(&self.dev, self.buf_type, control)
+                && !self.table.same(control, wanted[control.index()], value)
+            {
+                now[control.index()] = value;
+            }
+        }
+        now
+    }
+
     fn queue(&mut self, index: usize) -> Result<(), Error> {
         self.dev
             .queue(&QueueBuffer::mmap(self.buf_type, index as u32))?;
@@ -913,16 +927,16 @@ fn copy_frame(frame: &mut FrameLease<FrameMetadata>, src: &Mapping, len: usize) 
 }
 
 /// The metadata a frame carries: the controls in force, and what the frame says of itself.
-fn metadata(wanted: &[ControlValue; Control::COUNT], stamp: u64) -> FrameMetadata {
+fn metadata(in_force: &[ControlValue; Control::COUNT], stamp: u64) -> FrameMetadata {
     let mut meta = FrameMetadata {
-        controls: *wanted,
+        controls: *in_force,
         sensor_timestamp_ns: stamp,
         ..FrameMetadata::default()
     };
-    if let ControlValue::Manual(us) = wanted[Control::Exposure.index()] {
+    if let ControlValue::Manual(us) = in_force[Control::Exposure.index()] {
         meta.exposure_us = us;
     }
-    if let ControlValue::Manual(kelvin) = wanted[Control::WhiteBalance.index()] {
+    if let ControlValue::Manual(kelvin) = in_force[Control::WhiteBalance.index()] {
         meta.colour_temperature_k = Some(kelvin);
     }
     meta
@@ -963,7 +977,10 @@ struct Env {
     shared: Arc<Shared>,
     commands: Receiver<Command>,
     frames: SyncSender<FrameLease<FrameMetadata>>,
+    /// What was asked for, set again when the device comes back.
     wanted: [ControlValue; Control::COUNT],
+    /// What the driver has: what was asked, or the nearest it takes. Read when the controls are.
+    in_force: [ControlValue; Control::COUNT],
     table: Table,
     devices: Vec<RawControl>,
     attempt: u32,
@@ -1036,6 +1053,7 @@ impl Env {
         let (table, controls) = session.read_controls();
         self.table = table;
         self.devices.clone_from(&controls.devices);
+        self.in_force = session.in_force(&self.wanted);
         self.shared.set_controls(controls);
     }
 
@@ -1294,7 +1312,7 @@ impl Env {
             return Ok(Flow::Continue);
         };
         if let Some(meta) = frame.meta_mut() {
-            *meta = metadata(&self.wanted, stamp);
+            *meta = metadata(&self.in_force, stamp);
             if driver_stamp {
                 meta.hops.set(Hop::Sensor, stamp);
             }

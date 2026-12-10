@@ -9,7 +9,7 @@
 //! |---|---|
 //! | `version` | `version styx-ipc=<major>.<minor> styx=<crate version>`, then `ok`. `styx-ipc` is the version of the service's inter-process surface (this protocol, the frame sockets, their state pages): from the first release a minor only adds and a major may break; until then it stays 2.0 (`styx_socket::IPC_VERSION`) |
 //! | `list` | one `control socket=.. mode=.. group=.. gid=.. ipc=..` line for the control socket (its effective mode and group, see `access`; `ipc` is `styx-ipc`, as `version` says), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
-//! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. value=..` line per standard control the camera has, one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
+//! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. [asked=..] value=..` line per standard control the camera has (`value` is the one in force; `asked` is the one last set, given when the two differ: the camera takes the nearest it can, and a set takes a few frames to land), one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
 //! | `frame <id>` | `frame id=.. timestamp_ns=.. exposure_us=.. gain_milli=.. format=..` for the last frame (`format` is the mode's, `-` before one is known), then `ok` (`err` before any frame) |
@@ -554,6 +554,7 @@ fn set_standard(slot: &Slot, control: Control, value: &str, frame: u64) -> Vec<S
         // Back to the 3A loop: nothing to post.
         return match slot.aaa.manual(control, value, frame) {
             Ok(_) => {
+                slot.note_asked(control, value);
                 slot.controls_changed();
                 vec!["ok".to_string()]
             }
@@ -618,8 +619,16 @@ fn aaa_lines(slot: &Slot) -> Vec<String> {
         .into_iter()
         .map(|s| {
             format!(
-                "control {} unit={} range={} step={} default={} effective={} auto={} access=read_write value={}",
-                s.name, s.unit, s.range, s.step, s.default, s.effective, s.auto, s.value
+                "control {} unit={} range={} step={} default={} effective={} auto={} access=read_write{} value={}",
+                s.name,
+                s.unit,
+                s.range,
+                s.step,
+                s.default,
+                s.effective,
+                s.auto,
+                s.asked.map_or_else(String::new, |v| format!(" asked={v}")),
+                s.value
             )
         })
         .collect()
@@ -1110,6 +1119,7 @@ fn controls(slot: &Slot) -> Vec<String> {
             continue;
         }
         let mut standard = *standard;
+        let mut asked = None;
         let value = match current {
             // With the 3A loop, exposure and gain left to it read `auto`.
             _ if looped
@@ -1119,13 +1129,17 @@ fn controls(slot: &Slot) -> Vec<String> {
                 standard.auto = Some(true);
                 "auto".to_string()
             }
-            Some(values) => show(values[standard.control.index()]),
+            Some(values) => {
+                let value = values[standard.control.index()];
+                asked = slot.asked(standard.control, value);
+                show(value)
+            }
             None => "-".to_string(),
         };
         if looped && matches!(standard.control, Control::Exposure | Control::Gain) {
             standard.auto = Some(true);
         }
-        out.push(standard_line(&standard, &value));
+        out.push(standard_line(&standard, asked, &value));
     }
     if looped {
         out.extend(aaa_lines(slot));
@@ -1144,10 +1158,10 @@ fn unknown<T: ToString>(value: Option<T>) -> String {
     value.map_or_else(|| "unknown".to_string(), |v| v.to_string())
 }
 
-fn standard_line(info: &StandardInfo, value: &str) -> String {
+fn standard_line(info: &StandardInfo, asked: Option<ControlValue>, value: &str) -> String {
     let unit = info.control.spec().unit;
     format!(
-        "control {} unit={} range={} step={} default={} effective={} auto={} access={} value={}",
+        "control {} unit={} range={} step={} default={} effective={} auto={} access={}{} value={}",
         info.control.name(),
         if unit.is_empty() { "-" } else { unit },
         info.range.map_or_else(|| "unknown".to_string(), span),
@@ -1157,6 +1171,7 @@ fn standard_line(info: &StandardInfo, value: &str) -> String {
             .map_or_else(|| "unknown".to_string(), |(lo, hi)| format!("{lo}..{hi}")),
         unknown(info.auto),
         info.access.name(),
+        asked.map_or_else(String::new, |v| format!(" asked={}", show(v))),
         value,
     )
 }
@@ -2545,7 +2560,10 @@ pub fn parse_copy_line(line: &str) -> Option<CopyLine> {
 pub struct ControlLine {
     /// The control's name, as `Control::name` gives it.
     pub name: String,
+    /// The value in force.
     pub value: Shown,
+    /// The value asked for, when it is not the one in force.
+    pub asked: Option<Shown>,
     /// The control's documented unit (`-` for none).
     pub unit: Option<String>,
     pub range: Option<Span>,
@@ -2652,6 +2670,7 @@ fn parse_control_line(line: &str) -> Option<ControlLine> {
     let mut parsed = ControlLine {
         name: words.next()?.to_string(),
         value: Shown::NoFrame,
+        asked: None,
         unit: None,
         range: None,
         range_text: None,
@@ -2669,6 +2688,7 @@ fn parse_control_line(line: &str) -> Option<ControlLine> {
         };
         match key {
             "value" => raw_value = Some(text),
+            "asked" => parsed.asked = parse_shown(text),
             "unit" => parsed.unit = (text != "-").then(|| text.to_string()),
             "range" => {
                 parsed.range = parse_span(text);

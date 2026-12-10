@@ -437,6 +437,8 @@ struct NativePrefs {
     manual_exposure_us: Option<u32>,
     manual_gain_milli: Option<u32>,
     test_pattern_labels: Vec<String>,
+    /// The value each control was last set to (`Auto`: none, or left to the camera).
+    asked: std::collections::BTreeMap<usize, ControlValue>,
 }
 
 /// One camera's slot: its settings, its current selection, its status and its command queue.
@@ -1429,6 +1431,39 @@ impl Slot {
     pub(crate) fn manual_exposure_gain(&self) -> (Option<u32>, Option<u32>) {
         let p = lock(&self.native_prefs);
         (p.manual_exposure_us, p.manual_gain_milli)
+    }
+
+    /// Notes that `control` was set to `value`.
+    pub(crate) fn note_asked(&self, control: Control, value: ControlValue) {
+        lock(&self.native_prefs)
+            .asked
+            .insert(control.index(), value);
+    }
+
+    /// The value asked of `control`, when it is not `in_force`: a camera takes the nearest value
+    /// it can, and keeps it until it can do better or is asked for another. `None` for a control
+    /// left to the camera, and one nobody set.
+    pub(crate) fn asked(&self, control: Control, in_force: ControlValue) -> Option<ControlValue> {
+        let set = lock(&self.native_prefs)
+            .asked
+            .get(&control.index())
+            .copied();
+        let asked = match control {
+            Control::FrameRate => lock(&self.status).requested_milli.map(ControlValue::Manual),
+            // Not set, they run as configured: the native camera says what that asked.
+            Control::Exposure | Control::Gain if self.settings.aaa != Some(true) => {
+                let status = lock(&self.status);
+                let report = status.exposure.as_ref();
+                set.or(report.map(|r| {
+                    ControlValue::Manual(match control {
+                        Control::Exposure => r.requested_us,
+                        _ => r.gain_requested_milli,
+                    })
+                }))
+            }
+            _ => set,
+        };
+        asked.filter(|&asked| asked != ControlValue::Auto && asked != in_force)
     }
 
     pub(crate) fn set_manual_exposure(&self, us: Option<u32>) {

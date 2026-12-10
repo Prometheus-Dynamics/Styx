@@ -276,6 +276,17 @@ impl Table {
             .collect()
     }
 
+    /// Whether two values of `control` are one value of the driver's. Only for a control on a
+    /// scale of Styx's own (0 to 1000 for the driver's 0 to 255, say): there the difference is
+    /// the scale's, and the driver has what was asked.
+    pub(crate) fn same(&self, control: Control, a: ControlValue, b: ControlValue) -> bool {
+        let manual = matches!((a, b), (ControlValue::Manual(_), ControlValue::Manual(_)));
+        manual
+            && self.slot(control).is_ok_and(|slot| {
+                matches!(slot.scale, Scale::Linear { .. }) && raw_of(slot, a) == raw_of(slot, b)
+            })
+    }
+
     /// Sets `control` to `value` on the device. The value must be one the control takes.
     pub(crate) fn apply(
         &self,

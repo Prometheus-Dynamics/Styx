@@ -1,5 +1,6 @@
 styx-ipc 2.0
 answer controls control key=access
+answer controls control key=asked
 answer controls control key=auto
 answer controls control key=default
 answer controls control key=effective

@@ -842,7 +842,11 @@ impl From<Span> for SpanSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandardControlSummary {
     pub name: String,
+    /// The value in force.
     pub value: ControlValueSummary,
+    /// The value asked for, when it is not the one in force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<ControlValueSummary>,
     pub unit: Option<String>,
     pub range: Option<SpanSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -859,6 +863,7 @@ impl From<&ControlLine> for StandardControlSummary {
         Self {
             name: line.name.clone(),
             value: ControlValueSummary::from(&line.value),
+            asked: line.asked.as_ref().map(ControlValueSummary::from),
             unit: line.unit.clone(),
             range: line.range.map(SpanSummary::from),
             range_text: line.range_text.clone(),
