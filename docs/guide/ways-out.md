@@ -61,6 +61,18 @@ A line protocol on `<socket_dir>/control.sock` (the full table is in
 | `modes <id>` | the sensor's modes: size, bit depth, format and the rate of each mode's shortest frame, the one in force marked `current`. A V4L2 camera lists its node's formats and sizes: a `mode` line per listed size, a `range` line per stepwise or continuous range (see below) |
 | `mode <id> <W>x<H>[@fps] [format]` | switches the sensor mode, or a V4L2 node's size, at run time; answered once the new mode's first frame is published |
 | `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off] [rotation=0\|90\|180\|270]` | changes the processed outputs at run time; keys left out stay as they are |
+| `claim <id> <uid> <name>` / `unclaim <id>` | from root: only the account `<uid>` may change the camera, until the connection that claimed it ends, or `unclaim` (below) |
+
+### Who may change a camera
+
+Whoever may connect may read. `control_users` in the config names the accounts that may also
+change cameras, besides root; without it, whoever may connect. The kernel says which account
+connected, so there is nothing to pass.
+
+Root can claim a camera for one account. Until the claim ends, only that account may `set`,
+`setd`, `mode`, `isp` and `start` it; the others are refused with `err camera <id> is claimed by
+<name>`. `stop` and the preview's settings stay open to `control_users`. `list` and `styx.list` say
+`claimed_by`. The claim lasts as long as the connection that made it, which may stay idle.
 
 ### Run-time mode switches
 

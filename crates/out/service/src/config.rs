@@ -15,6 +15,11 @@
 //! # socket_group = "styx"
 //! # socket_mode = "660"
 //!
+//! # The accounts that may change cameras over the control socket (names in /etc/passwd, or uids),
+//! # besides root; the rest may only read. Absent: whoever may connect. See "Who may change a
+//! # camera" in docs/guide/ways-out.md.
+//! # control_users = ["styx"]
+//!
 //! # The Lemnos daemon that holds the native cameras. Without it no native camera is listed.
 //! lemnos_socket = "/run/lemnos/lemnosd.sock"
 //!
@@ -711,6 +716,14 @@ impl CameraConfig {
     }
 }
 
+/// An account as the config names it: a uid, or a name looked up in `/etc/passwd`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum UserSpec {
+    Uid(u32),
+    Name(String),
+}
+
 /// A socket group as the config names it: a number (`socket_group = 1001`), or a name looked up
 /// in `/etc/group` (`socket_group = "styx"`). A string of digits is a number too.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -735,6 +748,10 @@ pub struct Config {
     /// The mode of every socket, in octal (for example "660"). Default: "660".
     #[serde(default)]
     pub socket_mode: Option<String>,
+    /// The accounts that may change cameras over the control socket, besides root. Absent: whoever
+    /// may connect.
+    #[serde(default)]
+    pub control_users: Option<Vec<UserSpec>>,
     /// The Lemnos daemon for native cameras.
     #[serde(default)]
     pub lemnos_socket: Option<PathBuf>,
@@ -847,7 +864,7 @@ pub enum ConfigError {
     Backoff(BackoffError),
     /// A camera's format is not a four-character code.
     Format { camera: String, format: String },
-    /// A socket setting (`socket_group` or `socket_mode`) cannot be used.
+    /// A socket setting (`socket_group`, `socket_mode` or `control_users`) cannot be used.
     Socket { key: &'static str, message: String },
     /// A camera's `isp` keys cannot be used.
     Isp { camera: String, message: String },

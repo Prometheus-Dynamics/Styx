@@ -76,6 +76,7 @@
 pub mod aaa;
 pub mod access;
 mod be_hub;
+mod claims;
 pub mod config;
 pub mod control;
 mod isp;

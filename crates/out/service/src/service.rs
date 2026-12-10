@@ -62,6 +62,8 @@ pub(crate) struct Shared {
     pub(crate) config: Config,
     /// The group and modes every socket and socket directory gets.
     pub(crate) access: Access,
+    /// The accounts that may change cameras (see `claims`); `None`: whoever may connect.
+    pub(crate) control_users: Option<Vec<u32>>,
     pub(crate) control_socket: PathBuf,
     pub(crate) slots: Mutex<BTreeMap<String, Arc<Slot>>>,
     /// The last scan's errors, one line for the status. Empty when the scan worked.
@@ -129,6 +131,7 @@ impl Service {
             .backoff()
             .map_err(|e| Error::Config(ConfigError::Backoff(e)))?;
         let access = Access::resolve(&config).map_err(Error::Config)?;
+        let control_users = crate::claims::resolve(&config).map_err(Error::Config)?;
         access::make_dir(&config.socket_dir, &access).map_err(Error::Io)?;
         let socket = config.control_socket();
         let _ = std::fs::remove_file(&socket);
@@ -152,6 +155,7 @@ impl Service {
             outlets: deps.outlets,
             config: config.clone(),
             access,
+            control_users,
             control_socket: socket.clone(),
             slots: Mutex::new(BTreeMap::new()),
             scan_errors: Mutex::new(String::new()),
@@ -835,6 +839,110 @@ mod tests {
         assert_eq!(owned(&service).id, "/dev/styx-no-such-node");
         let (_dir, service) = scanned("");
         assert_eq!(owned(&service).id, "sysfs:/sys/devices/styx-test");
+    }
+
+    /// A connection to `service`'s control socket as the account `uid`.
+    struct As(std::io::BufReader<std::os::unix::net::UnixStream>);
+
+    impl As {
+        fn new(service: &Service, uid: u32) -> Self {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a pair");
+            ours.set_read_timeout(Some(Duration::from_secs(20)))
+                .expect("timeout");
+            let shared = Arc::clone(&service.shared);
+            std::thread::spawn(move || {
+                let mut scratch = crate::control::ConnScratch::new();
+                crate::control::serve_as(uid, theirs, &shared, &mut scratch);
+            });
+            Self(std::io::BufReader::new(ours))
+        }
+
+        /// The last line of the answer.
+        fn ask(&mut self, line: &str) -> String {
+            use std::io::{BufRead, Write};
+            writeln!(self.0.get_mut(), "{line}").expect("send");
+            loop {
+                let mut answer = String::new();
+                let n = self.0.read_line(&mut answer).expect("an answer");
+                assert!(n > 0, "hung up before answering {line}");
+                if answer.starts_with("ok") || answer.starts_with("err") {
+                    return answer.trim_end().to_string();
+                }
+            }
+        }
+    }
+
+    /// A camera claimed for one account is that account's to change until the claiming
+    /// connection ends, idle or not, however many connections claim.
+    #[test]
+    fn a_claimed_camera_is_one_accounts_until_the_claiming_connection_ends() {
+        const ADDON: u32 = 962;
+        const HELIOS: u32 = 900;
+        let (_dir, service) = scanned("cameras = [\"cam0\"]\ncontrol_users = [900]");
+        service.set_control_idle(Duration::from_millis(50));
+        let start = |uid| As::new(&service, uid).ask("start cam0");
+        let claimed_by = || {
+            let all = service.statuses();
+            let cam0 = all.iter().find(|c| c.id == "cam0").expect("cam0");
+            cam0.claimed_by.clone()
+        };
+        let until = |what: &str, ok: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !ok() {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert_eq!(start(HELIOS), "ok");
+        let refused = "err uid 962 may not change cameras (control_users)";
+        assert_eq!(start(ADDON), refused);
+        assert_eq!(As::new(&service, ADDON).ask("list"), "ok", "anyone reads");
+        assert_eq!(
+            As::new(&service, HELIOS).ask("claim cam0 900 helios"),
+            "err only root claims cameras"
+        );
+        assert_eq!(
+            As::new(&service, 0).ask("claim cam9 962 photonvision"),
+            "err no camera cam9"
+        );
+
+        let mut helper = As::new(&service, 0);
+        assert_eq!(helper.ask("claim cam0 962 photonvision"), "ok");
+        assert_eq!(claimed_by().as_deref(), Some("photonvision"));
+        // Idle for many times the hang-up of a connection that claims nothing.
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(start(ADDON), "ok");
+        assert_eq!(start(HELIOS), "err camera cam0 is claimed by photonvision");
+        assert_eq!(As::new(&service, HELIOS).ask("stop cam0"), "ok");
+        assert_eq!(As::new(&service, ADDON).ask("stop cam0"), "ok");
+        assert_eq!(
+            As::new(&service, 963).ask("stop cam0"),
+            refused.replace("962", "963")
+        );
+        assert_eq!(
+            helper.ask("list"),
+            "ok",
+            "the claiming connection still answers"
+        );
+
+        // Another claim takes its place, and the first connection's end does not end it.
+        let mut second = As::new(&service, 0);
+        assert_eq!(second.ask("claim cam0 963 other"), "ok");
+        drop(helper);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(claimed_by().as_deref(), Some("other"));
+        assert_eq!(start(ADDON), "err camera cam0 is claimed by other");
+        // Unclaimed by root on any connection, and then claimed again: the claim ends with the
+        // connection, at once.
+        assert_eq!(As::new(&service, 0).ask("unclaim cam0"), "ok");
+        assert_eq!(claimed_by(), None);
+        assert_eq!(start(HELIOS), "ok");
+        let mut third = As::new(&service, 0);
+        assert_eq!(third.ask("claim cam0 962 photonvision"), "ok");
+        drop(third);
+        until("the claim ends with its connection", &|| {
+            claimed_by().is_none()
+        });
     }
 
     /// The config names the camera twice: one name is served and the other says which. A request

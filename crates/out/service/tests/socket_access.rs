@@ -313,3 +313,43 @@ fn a_group_the_user_is_not_in_is_refused_at_start_up() {
     assert!(log.contains("socket_group"), "{log}");
     assert!(log.contains("must be in that group"), "{log}");
 }
+
+/// The account a request comes from is the one that connected, as the kernel says it.
+#[test]
+fn control_users_are_the_accounts_that_may_change_a_camera() {
+    let ask = |running: &Running, line: &str| {
+        let mut stream = UnixStream::connect(&running.control).expect("connect");
+        writeln!(stream, "{line}").expect("send");
+        let mut answers = BufReader::new(stream).lines().map(|l| l.expect("a line"));
+        answers
+            .find(|l| l.starts_with("ok") || l.starts_with("err"))
+            .expect("an answer")
+    };
+    let me = uid();
+    let start_mine = format!("start {CAMERA}");
+    for (users, want) in [
+        (String::new(), "ok".to_string()),
+        (format!("control_users = [{me}]\n"), "ok".to_string()),
+        (
+            "control_users = []\n".to_string(),
+            format!("err uid {me} may not change cameras (control_users)"),
+        ),
+    ] {
+        let dir = test_dir();
+        let running = start(dir.path(), &users, "077");
+        assert_eq!(ask(&running, "list"), "ok", "anyone reads: {users}");
+        if me == 0 {
+            styx_frame::not_run::not_run(
+                "unprivileged",
+                "an account outside control_users is refused",
+                "run as root, which always may",
+            );
+            return;
+        }
+        assert_eq!(ask(&running, &start_mine), want, "{users}");
+        assert_eq!(
+            ask(&running, &format!("claim {CAMERA} {me} mine")),
+            "err only root claims cameras"
+        );
+    }
+}

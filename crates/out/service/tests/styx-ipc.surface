@@ -23,6 +23,7 @@ answer list camera key=awb_outside
 answer list camera key=bits
 answer list camera key=bound_unmet
 answer list camera key=buffers
+answer list camera key=claimed_by
 answer list camera key=colour_temperature
 answer list camera key=contract_mismatch
 answer list camera key=controls_seq

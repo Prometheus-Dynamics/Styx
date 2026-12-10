@@ -17,6 +17,7 @@ use styx_native_run::{ExposureReport, Selection};
 use styx_select::{Backend, ControlsInfo, RateReport, Selected};
 use styx_socket::{Accepted, HandshakePlan};
 
+use crate::claims::Claim;
 use crate::config::{CameraConfig, IspMode};
 use crate::isp::IspSocket;
 
@@ -306,6 +307,8 @@ pub const FAULT_CONTRACT_MISMATCH: u32 = 12;
 pub struct CameraStatus {
     /// The camera's id (its best stable anchor, for example `lemnos:sensor0`).
     pub id: String,
+    /// Who the camera is claimed for, by the name the claim gave.
+    pub claimed_by: Option<String>,
     /// The camera's socket for readers in other processes.
     pub socket: Option<PathBuf>,
     /// Whether and how the camera's frames are published.
@@ -508,6 +511,8 @@ pub struct Slot {
     /// [`IspStatus::stall`], written by the ISP thread's soft-ISP stall report (a callback that
     /// outlives the borrow of this slot, hence its own `Arc`).
     pub(crate) isp_stall: Arc<Mutex<Option<String>>>,
+    /// Who the camera is claimed for.
+    claim: Mutex<Option<Claim>>,
     /// Health says held ([`Self::held`]) until the camera's return.
     held: AtomicBool,
     pub commands: Sender<Command>,
@@ -603,6 +608,7 @@ impl Slot {
         #[cfg_attr(not(feature = "preview"), allow(unused_mut))]
         let mut status = CameraStatus {
             id: id.clone(),
+            claimed_by: None,
             socket: None,
             publish: Publish::Waiting,
             readers: 0,
@@ -670,6 +676,7 @@ impl Slot {
             status: Mutex::new(status),
             isp_hot: IspHotCounters::default(),
             isp_stall: Arc::default(),
+            claim: Mutex::new(None),
             held: AtomicBool::new(false),
             commands,
             wake: AtomicBool::new(false),
@@ -685,6 +692,47 @@ impl Slot {
             #[cfg(feature = "preview")]
             preview,
         }
+    }
+
+    /// The claim on the camera.
+    pub(crate) fn claim(&self) -> Option<Claim> {
+        lock(&self.claim).clone()
+    }
+
+    /// Whether the claim on the camera was made by `connection`.
+    pub(crate) fn claimed_on(&self, connection: u64) -> bool {
+        lock(&self.claim)
+            .as_ref()
+            .is_some_and(|claim| claim.connection == connection)
+    }
+
+    /// Claims the camera, or ends its claim.
+    pub(crate) fn set_claim(&self, claim: Option<Claim>) {
+        self.change_claim(&mut lock(&self.claim), claim);
+    }
+
+    /// Ends the claim `connection` made, if it is the one on the camera.
+    pub(crate) fn release_claim(&self, connection: u64) {
+        let mut held = lock(&self.claim);
+        if held.as_ref().is_some_and(|c| c.connection == connection) {
+            self.change_claim(&mut held, None);
+        }
+    }
+
+    fn change_claim(&self, held: &mut Option<Claim>, claim: Option<Claim>) {
+        match (&claim, held.as_ref()) {
+            (Some(new), _) => eprintln!(
+                "styx-service: camera {}: claimed by {} (uid {})",
+                self.id, new.name, new.uid
+            ),
+            (None, Some(was)) => eprintln!(
+                "styx-service: camera {}: no longer claimed by {} (uid {})",
+                self.id, was.name, was.uid
+            ),
+            (None, None) => {}
+        }
+        lock(&self.status).claimed_by = claim.as_ref().map(|claim| claim.name.clone());
+        *held = claim;
     }
 
     /// A copy of the camera's status.

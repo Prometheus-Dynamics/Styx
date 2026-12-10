@@ -433,6 +433,9 @@ pub struct CameraSummary {
     pub id: String,
     pub resource: String,
     pub state: Option<String>,
+    /// Who the camera is claimed for: only that account may change it.
+    #[serde(default)]
+    pub claimed_by: Option<String>,
     pub owner: Option<String>,
     pub health: Option<String>,
     pub socket: Option<String>,
@@ -525,6 +528,7 @@ impl CameraSummary {
             id: line.id.clone(),
             resource: camera_resource_name(&line.id),
             state: line.state.clone(),
+            claimed_by: line.claimed_by.clone(),
             owner: line.owner.clone(),
             health: line.health.clone(),
             socket: line.socket.as_ref().map(|p| p.display().to_string()),

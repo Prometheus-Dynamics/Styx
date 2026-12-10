@@ -7,8 +7,10 @@
 //!
 //! | Request | Answer |
 //! |---|---|
+//! | `claim <id> <uid> <name>` | `ok`. From root only: until the connection ends, only the account `<uid>` may change the camera (see `claims`); the camera's `list` line says `claimed_by=<name>`. A claim on the camera before it gives way. The connection may stay idle and does not count to [`MAX_CONNECTIONS`] |
+//! | `unclaim <id>` | `ok`. From root only: ends the claim on the camera, whoever made it |
 //! | `version` | `version styx-ipc=<major>.<minor> styx=<crate version>`, then `ok`. `styx-ipc` is the version of the service's inter-process surface (this protocol, the frame sockets, their state pages): from the first release a minor only adds and a major may break; until then it stays 2.0 (`styx_socket::IPC_VERSION`) |
-//! | `list` | one `control socket=.. mode=.. group=.. gid=.. ipc=..` line for the control socket (its effective mode and group, see `access`; `ipc` is `styx-ipc`, as `version` says), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
+//! | `list` | one `control socket=.. mode=.. group=.. gid=.. ipc=..` line for the control socket (its effective mode and group, see `access`; `ipc` is `styx-ipc`, as `version` says), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. claimed_by=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
 //! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. [asked=..] value=..` line per standard control the camera has (`value` is the one in force; `asked` is the one last set, given when the two differ: the camera takes the nearest it can, and a set takes a few frames to land), one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
@@ -87,11 +89,12 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use lemnos_linux_sys::poll::{POLLIN, poll_one};
+use lemnos_linux_sys::unix::peer_cred;
 
 use styx_controls::{Control, ControlValue, DeviceKind, Rect, Update};
 use styx_lemnos::{LayoutRefusal, SharedLayout};
@@ -100,6 +103,7 @@ use styx_select::{
     parse_real, real_text,
 };
 
+use crate::claims::{Caller, Change};
 use crate::service::Shared;
 use crate::slot::{CameraStatus, Command, Slot};
 
@@ -113,6 +117,16 @@ pub const MAX_ID: usize = 128;
 /// how long a camera may take to answer a `set`.
 pub(crate) const IDLE: Duration = Duration::from_secs(2);
 const ANSWER: Duration = Duration::from_secs(2);
+
+/// The controls of `set` that are the preview's.
+pub(crate) const PREVIEW_CONTROLS: [&str; 3] =
+    ["preview_fps_milli", "preview_max_width", "preview_quality"];
+
+/// How often a connection kept for its claim is checked for a reason to end.
+const KEPT: Duration = Duration::from_millis(500);
+
+/// Numbers the connections.
+static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
 
 /// Connections served at once. One more is answered `err` and closed.
 pub const MAX_CONNECTIONS: usize = 8;
@@ -192,7 +206,7 @@ impl ControlPool {
         loop {
             while let Some(stream) = q.streams.pop_front() {
                 drop(q);
-                let _ = connection(stream, shared, &mut scratch);
+                serve_connection(stream, shared, &mut scratch);
                 self.open.fetch_sub(1, Ordering::AcqRel);
                 q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             }
@@ -213,14 +227,14 @@ impl ControlPool {
 
 /// Reusable per-worker I/O buffers: eliminates per-connection `BufReader`/`BufWriter` heap
 /// allocations and `UnixStream::try_clone` (`dup` + `close`) syscalls on periodic `list` polling.
-struct ConnScratch {
+pub(crate) struct ConnScratch {
     read_buf: [u8; 512],
     line: Vec<u8>,
     write_buf: String,
 }
 
 impl ConnScratch {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             read_buf: [0u8; 512],
             line: Vec::with_capacity(MAX_LINE + 1),
@@ -248,15 +262,73 @@ pub(crate) fn serve(listener: &UnixListener, shared: &Arc<Shared>) {
     pool.wake.notify_all();
 }
 
+/// Serves one connection of the pool's. One that claims a camera goes on on a thread of its own:
+/// it lasts as long as its claim, and the pool's threads are for the short ones.
+fn serve_connection(stream: UnixStream, shared: &Arc<Shared>, scratch: &mut ConnScratch) {
+    let uid = peer_cred(stream.as_fd()).map_or(crate::claims::NOBODY, |cred| cred.uid);
+    serve_as(uid, stream, shared, scratch);
+}
+
+/// [`serve_connection`] of the account `uid`.
+pub(crate) fn serve_as(
+    uid: u32,
+    stream: UnixStream,
+    shared: &Arc<Shared>,
+    scratch: &mut ConnScratch,
+) {
+    let caller = Caller {
+        uid,
+        connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
+    };
+    let Ok(Some(stream)) = connection(stream, shared, scratch, caller, false) else {
+        release_claims(shared, caller);
+        return;
+    };
+    let kept = Arc::clone(shared);
+    let spawned = std::thread::Builder::new()
+        .name("styx-claim".to_string())
+        .spawn(move || {
+            let _ = connection(stream, &kept, &mut ConnScratch::new(), caller, true);
+            release_claims(&kept, caller);
+        });
+    if spawned.is_err() {
+        release_claims(shared, caller);
+    }
+}
+
+/// Ends the claims `caller`'s connection made.
+fn release_claims(shared: &Shared, caller: Caller) {
+    for slot in slots(shared).values() {
+        slot.release_claim(caller.connection);
+    }
+}
+
+fn holds_a_claim(shared: &Shared, caller: Caller) -> bool {
+    slots(shared)
+        .values()
+        .any(|slot| slot.claimed_on(caller.connection))
+}
+
+fn slots(
+    shared: &Shared,
+) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Arc<Slot>>> {
+    shared.slots.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Answers `stream`'s requests until it ends (`None`). One that has claimed a camera is given back
+/// for a thread of its own, unless it is on it (`kept`).
 fn connection(
     mut stream: UnixStream,
     shared: &Arc<Shared>,
     scratch: &mut ConnScratch,
-) -> io::Result<()> {
+    caller: Caller,
+    kept: bool,
+) -> io::Result<Option<UnixStream>> {
     stream.set_nonblocking(false)?;
     let idle = Duration::from_millis(shared.control_idle_ms.load(Ordering::Relaxed));
-    stream.set_read_timeout(Some(idle))?;
+    stream.set_read_timeout(Some(if kept { KEPT.min(idle) } else { idle }))?;
     stream.set_write_timeout(Some(idle))?;
+    let mut claims = false;
     let mut pos = 0usize;
     let mut len = 0usize;
     loop {
@@ -276,11 +348,14 @@ fn connection(
             } else {
                 pos = 0;
                 len = 0;
+                if claims && !kept && scratch.line.is_empty() && holds_a_claim(shared, caller) {
+                    return Ok(Some(stream));
+                }
                 loop {
                     match stream.read(&mut scratch.read_buf) {
                         Ok(0) => {
                             if scratch.line.is_empty() {
-                                return Ok(());
+                                return Ok(None);
                             }
                             break;
                         }
@@ -289,6 +364,15 @@ fn connection(
                             break;
                         }
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        // Idle, which a connection that still holds a claim may be.
+                        Err(e)
+                            if kept
+                                && matches!(
+                                    e.kind(),
+                                    ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                )
+                                && !shared.shutdown.load(Ordering::Acquire)
+                                && holds_a_claim(shared, caller) => {}
                         Err(e) => return Err(e),
                     }
                 }
@@ -319,7 +403,7 @@ fn connection(
                     Err(_) => break,
                 }
             }
-            return Ok(());
+            return Ok(None);
         }
         scratch.line.pop();
         scratch.write_buf.clear();
@@ -328,7 +412,8 @@ fn connection(
                 write_list(shared, &mut scratch.write_buf);
             }
             Ok(text) => {
-                for answer in dispatch(text, shared) {
+                claims |= text.split_ascii_whitespace().next() == Some("claim");
+                for answer in dispatch(text, shared, caller) {
                     scratch.write_buf.push_str(&answer);
                     scratch.write_buf.push('\n');
                 }
@@ -367,7 +452,7 @@ fn write_list(shared: &Arc<Shared>, out: &mut String) {
 }
 
 /// Answers one request line.
-pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
+pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<String> {
     if line.len() > MAX_LINE {
         return vec![format!("err request is longer than {MAX_LINE} bytes")];
     }
@@ -383,7 +468,39 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
     let Some((&verb, args)) = words[..count].split_first() else {
         return vec!["err empty request".to_string()];
     };
+    if let Some((change, id)) = Change::of(verb, args)
+        && let Err(why) = {
+            let slot = slots(shared).get(id).cloned();
+            let claim = slot.as_ref().and_then(|slot| slot.claim());
+            crate::claims::may(
+                shared.control_users.as_deref(),
+                claim.as_ref(),
+                caller.uid,
+                change,
+            )
+            .map_err(|why| match claim {
+                Some(_) if change == Change::Camera => format!("camera {} is {why}", clip(id)),
+                _ => why,
+            })
+        }
+    {
+        return vec![format!("err {why}")];
+    }
     match (verb, args) {
+        ("claim", [id, uid, name]) => match crate::claims::asked(caller, uid, name) {
+            Ok(claim) => with_slot(shared, id, |slot| {
+                slot.set_claim(Some(claim));
+                vec!["ok".to_string()]
+            }),
+            Err(why) => vec![format!("err {why}")],
+        },
+        ("unclaim", [id]) => match crate::claims::root(caller) {
+            Ok(()) => with_slot(shared, id, |slot| {
+                slot.set_claim(None);
+                vec!["ok".to_string()]
+            }),
+            Err(why) => vec![format!("err {why}")],
+        },
         ("list", []) => {
             let mut out = vec![control_line(shared)];
             out.extend(
@@ -467,10 +584,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
             let Some(frame) = frame.parse::<u64>().ok() else {
                 return vec!["err the frame must be a number".to_string()];
             };
-            if matches!(
-                *control,
-                "preview_fps_milli" | "preview_max_width" | "preview_quality"
-            ) {
+            if PREVIEW_CONTROLS.contains(control) {
                 return with_slot(shared, id, |slot| set_preview_control(slot, control, value));
             }
             if *control == "rotation" {
@@ -505,7 +619,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>) -> Vec<String> {
             "ok".to_string(),
         ],
         ("help", []) => vec![
-            "version | list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | isp <id> ... | set_preview <id> [fps_milli=N] [max_width=N] [quality=N] | start <id> | stop <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, exposure_mode, metering_mode, constraint_mode, awb, awb_mode, red_gain, blue_gain, colour_temperature, flicker, brightness, contrast, saturation, sharpness; with preview, set also takes preview_fps_milli, preview_max_width, preview_quality"
+            "version | list | controls <id> | frame <id> | set <id> <control> <value> <frame> | getd <id> <device-id> | setd <id> <device-id> <value> | isp <id> ... | set_preview <id> [fps_milli=N] [max_width=N] [quality=N] | start <id> | stop <id> | claim <id> <uid> <name> | unclaim <id>; with aaa, set also takes ae, ev, ae_exposure_max_us, ae_gain_max, exposure_mode, metering_mode, constraint_mode, awb, awb_mode, red_gain, blue_gain, colour_temperature, flicker, brightness, contrast, saturation, sharpness; with preview, set also takes preview_fps_milli, preview_max_width, preview_quality"
                 .to_string(),
             "ok".to_string(),
         ],
@@ -1753,7 +1867,7 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
     let flicker = aaa.running.then_some(aaa.flicker);
     let _ = write!(
         out,
-        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={}/{} isp_short={} isp_fallback={} isp_left_out={} isp_switches={}/{} isp_published={}/{} isp_dropped={}/{} isp_readers={}/{} isp_buffers={} isp_reserve={} isp_reserve_cuts={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
+        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} claimed_by={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={}/{} isp_short={} isp_fallback={} isp_left_out={} isp_switches={}/{} isp_published={}/{} isp_dropped={}/{} isp_readers={}/{} isp_buffers={} isp_reserve={} isp_reserve_cuts={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} last_error={}",
         Clipped(&status.id),
         status.state,
         OwnerDisplay(status),
@@ -1819,6 +1933,7 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
         status.discontinuities,
         OptSpacesAsUnderscore(status.contract_mismatch.as_deref()),
         status.controls_seq,
+        status.claimed_by.as_deref().unwrap_or("-"),
         isp.active.map_or("none", |a| a.name()),
         isp.asked.name(),
         isp.input_form.unwrap_or("-"),
@@ -2228,6 +2343,8 @@ pub struct CameraLine {
     pub contract_mismatch: Option<String>,
     /// The camera's controls count (`controls_seq=`): read `controls` again when it moves.
     pub controls_seq: Option<u64>,
+    /// Who the camera is claimed for (`claimed_by=`).
+    pub claimed_by: Option<String>,
     /// The mode asked at run time (`mode_asked=`, `<W>x<H>[@fps][_format]`), `None` for the
     /// config's.
     pub mode_asked: Option<String>,
@@ -2447,6 +2564,7 @@ pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
             "discontinuities" => camera.discontinuities = number,
             "contract_mismatch" => camera.contract_mismatch = text,
             "controls_seq" => camera.controls_seq = number,
+            "claimed_by" => camera.claimed_by = text,
             "mode_asked" => camera.mode_asked = text,
             "switches" => camera.switches = number,
             "isp" => camera.isp = text,
@@ -3209,7 +3327,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp_buffers=- isp_reserve=- isp_reserve_cuts=- isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
+                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 claimed_by=- isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp_buffers=- isp_reserve=- isp_reserve_cuts=- isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
             ),
             "{line}"
         );
@@ -3240,7 +3358,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp_buffers=- isp_reserve=- isp_reserve_cuts=- isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- last_error=frame stream cam0: the marks page"
+                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 claimed_by=- isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp_buffers=- isp_reserve=- isp_reserve_cuts=- isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- last_error=frame stream cam0: the marks page"
             ),
             "the fields come before the free text: {line}"
         );
