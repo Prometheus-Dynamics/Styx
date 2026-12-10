@@ -427,13 +427,19 @@ fn ensure_slot(shared: &Arc<Shared>, id: &str) -> std::io::Result<Arc<Slot>> {
     let settings: CameraConfig = shared.config.camera_settings(id);
     let slot = Arc::new(Slot::new(id.to_string(), settings, tx));
     let socket_path = camera_socket(&shared.config.socket_dir, id);
+    // Made before the camera can start, so one that says it is publishing has its socket. One
+    // that cannot be made now is tried again on its thread.
+    let made = listen(&socket_path, shared).ok();
+    if made.is_some() {
+        slot.set_socket(Some(socket_path.clone()), Publish::Waiting);
+    }
     let socket_slot = Arc::clone(&slot);
     let socket_shared = Arc::clone(shared);
     let socket_tx = slot.commands.clone();
     let socket_handle = std::thread::Builder::new()
         .name(format!("styx-socket:{id}"))
         .spawn(move || {
-            serve_camera_socket(&socket_path, &socket_slot, &socket_tx, &socket_shared);
+            serve_camera_socket(made, &socket_path, &socket_slot, &socket_tx, &socket_shared);
         })?;
     // A processed stream's sockets, when the config asks for one (`isp`): output 0, and output 1
     // with `isp_second`.
@@ -519,13 +525,25 @@ fn listen(path: &Path, shared: &Shared) -> Result<std::os::unix::net::UnixListen
     Ok(listener)
 }
 
-fn serve_camera_socket(path: &Path, slot: &Slot, tx: &mpsc::Sender<Command>, shared: &Shared) {
-    let Some(listener) = bind_retrying(path, shared, |why| {
-        slot.set_socket(None, Publish::NotPublishable(why));
-    }) else {
-        return;
+fn serve_camera_socket(
+    made: Option<std::os::unix::net::UnixListener>,
+    path: &Path,
+    slot: &Slot,
+    tx: &mpsc::Sender<Command>,
+    shared: &Shared,
+) {
+    let listener = match made {
+        Some(listener) => listener,
+        None => {
+            let Some(listener) = bind_retrying(path, shared, |why| {
+                slot.set_socket(None, Publish::NotPublishable(why));
+            }) else {
+                return;
+            };
+            slot.set_socket(Some(path.to_path_buf()), Publish::Waiting);
+            listener
+        }
     };
-    slot.set_socket(Some(path.to_path_buf()), Publish::Waiting);
     accept_readers(
         &listener,
         shared,

@@ -2209,3 +2209,25 @@ fn the_ipc_surface_is_held_and_its_version_agrees_everywhere() {
         }
     }
 }
+
+/// A camera's socket is made before the camera can start, so a camera whose status says it is
+/// publishing has one to connect to. (Made on a thread of its own, it could come after: a reader
+/// on a loaded machine was told `publishing` and found no socket.)
+#[test]
+fn a_cameras_socket_is_there_before_the_camera_starts() {
+    let dir = test_dir();
+    let lemnos_socket = dir.path().join("lemnos.sock");
+    let cameras: Vec<String> = (0..20).map(|n| format!("lemnos:cam{n}-sensor")).collect();
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\ncameras = {cameras:?}\n",
+        dir.path().display(),
+        lemnos_socket.display()
+    );
+    let service = start_service(&text, Arc::new(Recorder::default()), &lemnos_socket);
+    let missing: Vec<&String> = cameras
+        .iter()
+        .filter(|id| !camera_socket(dir.path(), id).exists())
+        .collect();
+    assert!(missing.is_empty(), "no socket yet for {missing:?}");
+    service.shutdown();
+}
