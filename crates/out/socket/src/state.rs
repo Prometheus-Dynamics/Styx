@@ -11,6 +11,10 @@
 //! came back), 1 lost (the device was rebound: a new instance). Other values read as lost, the
 //! conservative reading: a sequence discontinuity.
 //!
+//! Word 6 is the hold room: how many frames one reader may hold, past the ring's newest frame,
+//! before the producer's reserve cuts it off (`buffers - reserve - 1`), plus one; 0 when the
+//! producer does not say (an older producer). Written alone, read alone.
+//!
 //! Words 8 to 23 are the ISP block, for a stream of pictures an ISP makes ([`IspState`]), under
 //! their own seqlock so a change of ISP never counts as a state edge: 8 seq; 9 active (0 none: the
 //! camera's own frames, 1 the PiSP back end, 2 the soft ISP); 10 switches to the soft ISP; 11
@@ -32,6 +36,7 @@ const W_EDGES: usize = 2;
 const W_STATE: usize = 3;
 const W_SINCE: usize = 4;
 const W_RECOVERY: usize = 5;
+const W_ROOM: usize = 6;
 const W_ISP_SEQ: usize = 8;
 const W_ISP_ACTIVE: usize = 9;
 const W_ISP_TO_SOFT: usize = 10;
@@ -245,6 +250,12 @@ impl StateWriter {
         true
     }
 
+    /// Writes the hold room (word 6): frames one reader may hold before the reserve cuts it off.
+    pub(crate) fn set_room(&self, room: usize) {
+        self.map
+            .store(W_ROOM, (room as u64).saturating_add(1), Ordering::Release);
+    }
+
     /// Writes the ISP block (its own seqlock; no state edge, no bell).
     pub(crate) fn set_isp(&self, isp: &IspState) {
         let seq = self.map.load(W_ISP_SEQ, Ordering::Relaxed);
@@ -361,6 +372,13 @@ impl StateReader {
 }
 
 impl StateReader {
+    /// The hold room the producer publishes (word 6), `None` when it publishes none.
+    pub(crate) fn room(&self) -> Option<usize> {
+        let word = self.map.load(W_ROOM, Ordering::Acquire);
+        word.checked_sub(1)
+            .map(|room| usize::try_from(room).unwrap_or(usize::MAX))
+    }
+
     /// A stable reading of the ISP block (its own seqlock).
     pub(crate) fn isp(&self) -> IspState {
         let mut last = IspState::default();

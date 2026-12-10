@@ -7,7 +7,9 @@ use crate::support;
 use std::os::unix::net::UnixStream;
 use std::thread;
 
-use styx_daedalus::{StereoFailure, StereoFeed, StyxFrame, latest_value, next_value};
+use styx_daedalus::{
+    AUTO_SKEW_FALLBACK_NS, StereoFailure, StereoFeed, StyxFrame, latest_value, next_value,
+};
 use styx_frame::{FrameEntry, MemoryKind};
 use styx_socket::{Limits, Producer, ProducerConfig, Reader, StreamEnd};
 
@@ -156,4 +158,72 @@ fn a_stereo_feed_measures_each_cameras_jitter_and_names_the_side_that_failed() {
         })
     );
     drop(left);
+}
+
+/// A ring says on its state page how many frames a reader may hold before its reserve cuts the
+/// reader off, and a stereo feed fits the frames each camera keeps waiting to it, saying so when
+/// that leaves a slot one frame.
+#[test]
+fn a_stereo_feed_fits_its_waiting_frames_to_each_rings_hold_room() {
+    let (mut left, left_reader) = connected();
+    let (right, right_reader) = connected();
+    // 3 buffers: a reader may hold 2 past the newest; with 1 kept back for the camera, 1.
+    assert_eq!(left_reader.hold_room(), Some(2));
+    left.set_keep(2);
+    assert_eq!(left.set_reserve(1), 1);
+    assert_eq!(left_reader.hold_room(), Some(1));
+    assert_eq!(right_reader.hold_room(), Some(2));
+
+    let mut feed = StereoFeed::new(left_reader, right_reader, 4_000_000);
+    feed.set_history(1);
+    assert_eq!(feed.waiting_room(), (1, 2));
+    assert!(feed.history_clamped(), "left has room for 1 of 2");
+    left.set_reserve(0);
+    feed.set_history(1);
+    assert_eq!(feed.waiting_room(), (2, 2));
+    assert!(!feed.history_clamped());
+    feed.set_history(2);
+    assert_eq!(feed.waiting_room(), (2, 2), "4 wanted, 2 allowed");
+    assert!(feed.history_clamped());
+    drop((left, right));
+}
+
+/// Asked for as 0, the skew limit follows the streams: half the faster camera's period plus its
+/// own stamp jitter. A limit asked for holds as it is.
+#[test]
+fn a_stereo_feed_skew_limit_of_0_follows_the_faster_cameras_period_and_jitter() {
+    let (mut left, left_reader) = connected();
+    let (mut right, right_reader) = connected();
+    let mut feed = StereoFeed::new(left_reader, right_reader, 0);
+    assert!(feed.max_skew_follows_streams());
+    assert_eq!(feed.max_skew_ns(), AUTO_SKEW_FALLBACK_NS, "no period yet");
+    // Left every 10 ms exactly; right every 40 ms, 2 ms early or late in turn.
+    let base = 1_000_000_000u64;
+    let mut right_id = 1000;
+    for i in 0..200u64 {
+        publish_at(&mut left, i + 1, base + i * 10_000_000);
+        if i % 4 == 0 {
+            let r = base + (i / 4) * 40_000_000;
+            right_id += 1;
+            publish_at(
+                &mut right,
+                right_id,
+                if (i / 4) % 2 == 0 {
+                    r - 2_000_000
+                } else {
+                    r + 2_000_000
+                },
+            );
+        }
+        while feed.next_pair().expect("no failure").is_some() {}
+    }
+    assert_eq!(
+        feed.max_skew_ns(),
+        5_000_000,
+        "half the left camera's 10 ms, its jitter 0; the right camera's jitter not added"
+    );
+    feed.set_max_skew_ns(3_000_000);
+    assert!(!feed.max_skew_follows_streams());
+    assert_eq!(feed.max_skew_ns(), 3_000_000);
+    drop((left, right));
 }

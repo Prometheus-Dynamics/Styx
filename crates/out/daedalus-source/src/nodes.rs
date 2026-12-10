@@ -314,9 +314,11 @@ fn second(frame: &StyxFrame) -> Option<StyxFrame> {
     frame.second()
 }
 
-/// Default maximum timestamp skew for stereo pairing (4 ms: under half a 120 fps frame period,
-/// preventing off-by-one frame mismatches while tolerating normal hardware/PiSP jitter).
-const DEFAULT_MAX_SKEW_NS: u64 = 4_000_000;
+/// Default maximum timestamp skew for stereo pairing: 0, the limit follows the streams (half the
+/// faster camera's frame period plus its own stamp jitter, `StereoFeed::max_skew_ns`). A fixed
+/// limit under half that period (the old 4 ms beside a 120 fps camera's 4.17) refuses pairs as
+/// close as the cameras can give.
+const DEFAULT_MAX_SKEW_NS: u64 = 0;
 
 /// Configuration for [`STEREO_SOURCE_NODE`] (`styx.stereo_source`).
 #[derive(Clone, Debug, PartialEq, Eq, NodeConfig, Type)]
@@ -335,12 +337,15 @@ pub struct StereoSourceConfig {
     )]
     pub right_socket: String,
     /// Maximum allowed `|t_left - t_right|` timestamp skew in nanoseconds to form a stereo pair.
+    /// 0 (the default) follows the streams: half the faster camera's measured frame period plus
+    /// its own stamp jitter, at most 20 ms (4 ms until a period is measured). The limit in force
+    /// is the `max_skew_ns` metric.
     #[port(
-        default = 4_000_000,
+        default = 0,
         min = 0,
         max = 500_000_000,
         unit = "ns",
-        description = "Max timestamp skew between left and right frames to form a stereo pair"
+        description = "Max timestamp skew between left and right frames to form a stereo pair (0 = half the faster camera's frame period plus its jitter, at most 20 ms)"
     )]
     pub max_skew_ns: u64,
     /// When `true` (default), drops stale frames and delivers the newest aligned stereo pair;
@@ -360,15 +365,19 @@ pub struct StereoSourceConfig {
         description = "Max ring doorbell wait when no stereo pair is ready (0 = the default, 16)"
     )]
     pub wait_ms: u64,
-    /// Frames each camera may keep waiting for its partner (1 to 4). One pairs a partner that
-    /// comes less than one of its frame periods late; a later partner (a USB camera beside a CSI
-    /// one) needs 2. Each waiting frame is a buffer held on that camera's ring: a ring cuts off a
-    /// reader that holds more than its reserve leaves, so raise this only for rings that allow it.
+    /// Partner frames each camera keeps frames waiting for (1 to 4). One pairs a partner that
+    /// comes less than one of its frame periods late; a partner that skips frames needs 2. Each
+    /// partner frame waited for keeps up to two frames, either side of its expected time, so the
+    /// frame nearest the partner is kept even when its stamps are uneven (a USB camera's). Each
+    /// waiting frame is a buffer held on that camera's ring, so the frames that wait are fitted
+    /// to the ring's hold room, a partner frame's second frame given up first: the
+    /// `left_wait_frames` and `right_wait_frames` metrics say how many, `history_clamped` when
+    /// the room cut them.
     #[port(
         default = 1,
         min = 1,
         max = 4,
-        description = "Frames each camera keeps waiting for its partner (2 for a partner over one frame period late; each holds a ring buffer)"
+        description = "Partner frames each camera keeps frames waiting for (2 for a partner that skips frames; up to two ring buffers held each, fitted to the ring)"
     )]
     pub history: u64,
 }
@@ -464,7 +473,11 @@ impl StereoSourceState {
         left_cut_off = "count",
         right_cut_off = "count",
         left_jitter_ns = "ns",
-        right_jitter_ns = "ns"
+        right_jitter_ns = "ns",
+        max_skew_ns = "ns",
+        left_wait_frames = "count",
+        right_wait_frames = "count",
+        history_clamped = "count"
     )
 )]
 fn stereo_source(
@@ -561,6 +574,14 @@ fn stereo_source(
         Ok(Some((left, right))) => {
             ctx.metric(StereoSourceMetric::Delivered, 1);
             ctx.metric(StereoSourceMetric::SkewNs, stats.last_skew_ns);
+            // The limit and the waiting room in force, beside each pair.
+            ctx.metric(StereoSourceMetric::MaxSkewNs, conn.feed.max_skew_ns());
+            let (left_room, right_room) = conn.feed.waiting_room();
+            ctx.metric(StereoSourceMetric::LeftWaitFrames, left_room as u64);
+            ctx.metric(StereoSourceMetric::RightWaitFrames, right_room as u64);
+            if conn.feed.history_clamped() {
+                ctx.metric(StereoSourceMetric::HistoryClamped, 1);
+            }
             Ok((Some(left), Some(right)))
         }
         Ok(None) => Ok((None, None)),

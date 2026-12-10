@@ -424,7 +424,7 @@ impl<M> Producer<M> {
         let ring = Ring::create(&geometry.ring_spec())?;
         let shm_pool = Pool::new(1, fds, descs)?;
         let writer = BufferWriter::new(ring.writer()?, FIELD, shm_pool);
-        Ok(Self {
+        let producer = Self {
             ring,
             writer,
             frames: pool,
@@ -455,7 +455,9 @@ impl<M> Producer<M> {
             dropped: 0,
             gone: 0,
             reclaimed: 0,
-        })
+        };
+        producer.state.set_room(producer.hold_room());
+        Ok(producer)
     }
 
     /// Sets the configured keep window: the most of the newest published frames that
@@ -500,7 +502,18 @@ impl<M> Producer<M> {
     /// off for it.
     pub fn set_reserve(&mut self, reserve: usize) -> usize {
         self.reserve = reserve.min(self.geometry.buffers().saturating_sub(self.keep));
+        self.state.set_room(self.hold_room());
         self.reserve
+    }
+
+    /// How many frames one reader may hold, past the newest frame, before the reserve cuts it
+    /// off: `buffers - reserve - 1`. Readers read it on the state page
+    /// ([`crate::Reader::hold_room`]).
+    pub fn hold_room(&self) -> usize {
+        self.geometry
+            .buffers()
+            .saturating_sub(self.reserve)
+            .saturating_sub(1)
     }
 
     /// The reserve in force (see [`Producer::set_reserve`]).

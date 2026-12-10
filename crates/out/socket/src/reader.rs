@@ -722,6 +722,13 @@ impl Reader {
         self.producer.snapshot().state
     }
 
+    /// How many frames this reader may hold, past the ring's newest frame, before the producer's
+    /// reserve cuts it off ([`crate::Producer::hold_room`]); `None` from a producer that does not
+    /// say. A frame the reader's consumers still hold counts.
+    pub fn hold_room(&self) -> Option<usize> {
+        self.producer.room()
+    }
+
     /// Which ISP makes the stream's pictures, as the producer's state page says now (all zero for
     /// a stream of the camera's own frames).
     pub fn isp(&self) -> crate::IspState {

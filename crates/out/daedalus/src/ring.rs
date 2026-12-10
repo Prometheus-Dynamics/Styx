@@ -257,6 +257,14 @@ pub struct StereoFailure {
 /// ([`StereoFeed::set_history`]).
 pub const STEREO_HISTORY_MAX: usize = 4;
 
+/// The most a [`StereoFeed`]'s skew limit that follows the streams may be: a camera whose period
+/// or stamps go wild does not pair frames this far apart ([`StereoFeed::max_skew_ns`]).
+pub const AUTO_SKEW_CAP_NS: u64 = 20_000_000;
+
+/// A [`StereoFeed`]'s skew limit that follows the streams, until a camera's frame period is known
+/// ([`StereoFeed::max_skew_ns`]).
+pub const AUTO_SKEW_FALLBACK_NS: u64 = 4_000_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Eye {
     Left,
@@ -268,8 +276,11 @@ enum Eye {
 struct EyeState {
     reader: Reader,
     waiting: [Option<Frame>; STEREO_HISTORY_MAX],
-    /// How many of `waiting` may be used, 1 to [`STEREO_HISTORY_MAX`].
+    /// How many partner frames ahead frames wait for (slots), 1 to [`STEREO_HISTORY_MAX`].
     depth: usize,
+    /// How many of `waiting` may be used: two a slot, at most [`STEREO_HISTORY_MAX`] and the
+    /// ring's hold room ([`Reader::hold_room`]); one a slot when the ring does not say.
+    frames: usize,
     /// The newest frame time seen on this camera.
     last_ns: Option<u64>,
     /// The camera's frame period, estimated from its frame times; 0 until two frames are seen.
@@ -280,6 +291,8 @@ struct EyeState {
     /// and waiting frames kept for one missed their partners on Raze #2 (3.55 pairs/s against
     /// 14.2/s from the newest stamp).
     phase_ns: Option<u64>,
+    /// The camera's stamp jitter lately: `|t - expected|` averaged over about 8 frames.
+    jitter_avg_ns: u64,
 }
 
 impl EyeState {
@@ -288,9 +301,11 @@ impl EyeState {
             reader,
             waiting: [const { None }; STEREO_HISTORY_MAX],
             depth: 1,
+            frames: 1,
             last_ns: None,
             period_ns: 0,
             phase_ns: None,
+            jitter_avg_ns: 0,
         }
     }
 
@@ -335,6 +350,7 @@ impl EyeState {
                         expected - off / 4
                     });
                     jitter = Some(off);
+                    self.jitter_avg_ns = (self.jitter_avg_ns * 7 + off) / 8;
                 }
             }
             Some(_) => {}
@@ -405,11 +421,16 @@ impl EyeState {
     }
 
     /// Adds `frame`, the newest of this camera, to the waiting frames. The partner's frames are
-    /// expected at `partner_last_ns + k * partner_period_ns` (slot `k`, 1 the next to come); one
-    /// frame waits per slot, the closest to its time, for the first `depth` slots. A frame for a
-    /// later slot waits only once the oldest waiting frame's partner is overdue (its slot more than
-    /// `depth` slots back), and then takes the oldest's place. With the partner's period not known
-    /// yet, only the newest frame waits. Returns how many frames were let go.
+    /// expected at `partner_last_ns + k * partner_period_ns` (slot `k`, 1 the next to come). For
+    /// each of the first `depth` slots up to two frames wait: the last at or before the expected
+    /// time and the first after it. The partner's real time is off the expected one by its own
+    /// stamps' unevenness (a USB camera's 32, 32, 36 ms), so the frame closest to the expected
+    /// time is not always the one closest to the partner; one of the two either side of it is,
+    /// while the expectation is off by less than this camera's period. At most `frames` wait in
+    /// all ([`StereoFeed::set_history`]). A frame for a later slot waits only once the oldest
+    /// waiting frame's partner is overdue (its slot more than `depth` slots back), and then takes
+    /// the oldest's place. With the partner's period not known yet, only the newest frame waits.
+    /// Returns how many frames were let go.
     fn push_waiting(
         &mut self,
         frame: Frame,
@@ -426,20 +447,64 @@ impl EyeState {
         let period = partner_period_ns;
         let slot = |x: u64| ((x.saturating_sub(base) + period / 2) / period).max(1);
         let k = slot(t);
+        let target = base + k * period;
         if let Some(newest) = len.checked_sub(1).and_then(|i| self.waiting[i].as_ref()) {
             let prev = newest.lease().timestamp_ns();
             if slot(prev) == k {
-                let target = base + k * period;
-                // The new frame takes the slot only when it is closer to the expected time.
-                if t.abs_diff(target) < prev.abs_diff(target) {
+                if t <= target {
+                    // Both at or before the expected time: the newer is closer.
                     self.waiting[len - 1] = Some(frame);
+                    return 1;
                 }
-                return 1;
+                if prev > target {
+                    // The slot has its first frame after the expected time: this one is farther.
+                    return 1;
+                }
+                // The first after the expected time: it waits beside the last before it, or,
+                // with no room for both, the closer of the two waits.
+                if len >= self.frames {
+                    if t.abs_diff(target) < prev.abs_diff(target) {
+                        self.waiting[len - 1] = Some(frame);
+                    }
+                    return 1;
+                }
+                self.waiting[len] = Some(frame);
+                return 0;
             }
         }
-        if len < self.depth {
+        if len < self.frames {
             self.waiting[len] = Some(frame);
             return 0;
+        }
+        // Full. A slot within `depth` that no frame waits for comes before a slot's second frame:
+        // a partner that skips a frame (a USB camera losing one) needs the later slot, and the
+        // second of two either side of an expected time only helps when that time is off.
+        let ts = |f: &Frame| f.lease().timestamp_ns();
+        if k <= self.depth as u64
+            && !self.waiting[..len]
+                .iter()
+                .flatten()
+                .any(|f| slot(ts(f)) == k)
+        {
+            let pair = (0..len.saturating_sub(1)).find_map(|i| {
+                let (a, b) = (self.waiting[i].as_ref()?, self.waiting[i + 1].as_ref()?);
+                let s = slot(ts(a));
+                (s == slot(ts(b))).then(|| {
+                    let target = base + s * period;
+                    if ts(a).abs_diff(target) > ts(b).abs_diff(target) {
+                        i
+                    } else {
+                        i + 1
+                    }
+                })
+            });
+            if let Some(farther) = pair {
+                self.waiting[farther] = None;
+                self.compact();
+                let len = self.waiting_len();
+                self.waiting[len] = Some(frame);
+                return 1;
+            }
         }
         let oldest_slot = self.waiting[0]
             .as_ref()
@@ -474,6 +539,7 @@ impl EyeState {
 pub struct StereoFeed {
     left: EyeState,
     right: EyeState,
+    /// The skew limit asked for; 0 follows the streams ([`StereoFeed::max_skew_ns`]).
     max_skew_ns: u64,
     stats: StereoStats,
     failure: Option<StereoFailure>,
@@ -489,7 +555,7 @@ impl fmt::Debug for StereoFeed {
             out
         };
         f.debug_struct("StereoFeed")
-            .field("max_skew_ns", &self.max_skew_ns)
+            .field("max_skew_ns", &self.max_skew_ns())
             .field("left_waiting_ns", &times(&self.left))
             .field("right_waiting_ns", &times(&self.right))
             .field("left_period_ns", &self.left.period_ns)
@@ -501,15 +567,19 @@ impl fmt::Debug for StereoFeed {
 
 impl StereoFeed {
     /// Creates a stereo feed pairing `left` and `right` frames whose `CLOCK_MONOTONIC` timestamps
-    /// differ by at most `max_skew_ns` nanoseconds (inclusive).
+    /// differ by at most `max_skew_ns` nanoseconds (inclusive); 0 follows the streams
+    /// ([`StereoFeed::max_skew_ns`]). Frames wait for one partner frame ahead, fitted to the rings
+    /// ([`StereoFeed::set_history`]).
     pub fn new(left: Reader, right: Reader, max_skew_ns: u64) -> Self {
-        Self {
+        let mut feed = Self {
             left: EyeState::new(left),
             right: EyeState::new(right),
             max_skew_ns,
             stats: StereoStats::default(),
             failure: None,
-        }
+        };
+        feed.set_history(1);
+        feed
     }
 
     /// Which camera's read failed last, and whether its ring cut the reader off; `None` before
@@ -519,30 +589,75 @@ impl StereoFeed {
         self.failure
     }
 
-    /// Maximum allowed `|t_left - t_right|` skew in nanoseconds.
+    /// The `|t_left - t_right|` limit in force, in nanoseconds. One asked for
+    /// ([`StereoFeed::set_max_skew_ns`]) holds as it is. Asked for as 0, it follows the streams:
+    /// half the faster camera's frame period, the farthest the nearest of its frames can be from
+    /// any time, plus that camera's own stamp jitter lately, at most [`AUTO_SKEW_CAP_NS`];
+    /// [`AUTO_SKEW_FALLBACK_NS`] until a camera's period is known.
     #[must_use]
     pub fn max_skew_ns(&self) -> u64 {
-        self.max_skew_ns
+        if self.max_skew_ns != 0 {
+            return self.max_skew_ns;
+        }
+        let faster = match (self.left.period_ns, self.right.period_ns) {
+            (0, 0) => return AUTO_SKEW_FALLBACK_NS,
+            (0, _) => &self.right,
+            (_, 0) => &self.left,
+            (l, r) if l <= r => &self.left,
+            _ => &self.right,
+        };
+        (faster.period_ns / 2 + faster.jitter_avg_ns).min(AUTO_SKEW_CAP_NS)
     }
 
-    /// Updates the maximum allowed timestamp skew in nanoseconds without reconnecting.
+    /// Whether the skew limit follows the streams (asked for as 0).
+    #[must_use]
+    pub fn max_skew_follows_streams(&self) -> bool {
+        self.max_skew_ns == 0
+    }
+
+    /// Updates the maximum allowed timestamp skew in nanoseconds without reconnecting; 0 follows
+    /// the streams ([`StereoFeed::max_skew_ns`]).
     pub fn set_max_skew_ns(&mut self, max_skew_ns: u64) {
         self.max_skew_ns = max_skew_ns;
     }
 
-    /// How many frames each camera may keep waiting for a partner.
+    /// How many partner frames ahead each camera keeps frames waiting for.
     #[must_use]
     pub fn history(&self) -> usize {
         self.left.depth
     }
 
-    /// Sets how many frames each camera may keep waiting for a partner, clamped to 1 to
-    /// [`STEREO_HISTORY_MAX`]. Frames past a smaller depth are let go (oldest first) as the next
-    /// frames come.
+    /// Sets how many partner frames ahead each camera keeps frames waiting for (slots), clamped
+    /// to 1 to [`STEREO_HISTORY_MAX`], and fits the frames that may wait to each ring: two a slot
+    /// (either side of the partner's expected time), at most [`STEREO_HISTORY_MAX`] and the ring's
+    /// hold room ([`Reader::hold_room`]), a slot's second frame given up first; one a slot when
+    /// the ring does not say. Frames past a smaller depth are let go (oldest first) as the next
+    /// frames come. Called again, it reads the rings' hold room again.
     pub fn set_history(&mut self, depth: usize) {
         let depth = depth.clamp(1, STEREO_HISTORY_MAX);
-        self.left.depth = depth;
-        self.right.depth = depth;
+        for eye in [&mut self.left, &mut self.right] {
+            eye.depth = depth;
+            eye.frames = match eye.reader.hold_room() {
+                Some(room) => (2 * depth).min(STEREO_HISTORY_MAX).min(room).max(1),
+                None => depth,
+            };
+        }
+    }
+
+    /// How many frames each camera may keep waiting, `(left, right)`, as
+    /// [`StereoFeed::set_history`] fit them to the rings.
+    #[must_use]
+    pub fn waiting_room(&self) -> (usize, usize) {
+        (self.left.frames, self.right.frames)
+    }
+
+    /// Whether a ring's hold room left a camera fewer waiting frames than two a slot: some slots
+    /// then wait with one frame, the one closest to the partner's expected time.
+    #[must_use]
+    pub fn history_clamped(&self) -> bool {
+        [&self.left, &self.right]
+            .iter()
+            .any(|eye| eye.frames < (2 * eye.depth).min(STEREO_HISTORY_MAX))
     }
 
     /// Whether either camera's producer is currently stalled (not [`ProducerState::Running`]).
@@ -720,7 +835,7 @@ impl StereoFeed {
     /// Takes in `frame`, the newest of camera `eye`: pairs it with the partner's closest waiting
     /// frame within the skew, or keeps it waiting if a partner frame can still come for it.
     fn offer(&mut self, eye: Eye, frame: Frame) -> Option<(Frame, Frame)> {
-        let max_skew_ns = self.max_skew_ns;
+        let max_skew_ns = self.max_skew_ns();
         let t = frame.lease().timestamp_ns();
         let jitter = match eye {
             Eye::Left => self.left.observe(t),
