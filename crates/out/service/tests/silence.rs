@@ -511,12 +511,19 @@ fn a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(away: Away) {
     let before = number(&line, "frames");
 
     let second = Daemon::start();
+    let gone = Instant::now();
     match away {
         Away::Killed => first.kill(),
         Away::Stopped => first.stop(),
     }
     point(&fixture.link, &second.socket);
 
+    // The stream ends with the daemon's connection, so the end is known at once: the watch for
+    // silence has no part in it.
+    fixture.wait("the end of the stream", RESUME, |l| {
+        field(l, "state") != Some("streaming") || number(l, "starts") >= 2
+    });
+    let known = gone.elapsed();
     let line = fixture.line();
     let from = number(&line, "frames").max(before);
     let resumed = fixture.frames_past(
@@ -528,6 +535,15 @@ fn a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(away: Away) {
     assert!(
         number(&resumed, "starts") >= 2,
         "the camera was started again on the new daemon: {resumed}"
+    );
+
+    println!(
+        "proof: {away:?}: the end known after {known:?}, frames after {:?}",
+        gone.elapsed()
+    );
+    assert!(
+        !fixture.dir.path().join("diagnostics").exists(),
+        "the end was known, not found by silence"
     );
 
     // The dead daemon's memory is given back: as many memfds and dma-bufs as a fresh start.
