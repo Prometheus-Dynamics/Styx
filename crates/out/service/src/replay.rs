@@ -10,6 +10,11 @@
 //! and its ids carrying on. Without it the end of the recording ends the capture
 //! ([`ReplayCapture::finished`]), which the worker takes as a stop.
 //!
+//! A replay that falls behind (its camera thread paused past [`LATE_NS`] or two frame spacings)
+//! does not catch up: the late frame comes out, and the frames after it are due from now on at
+//! their recorded spacing, so a pause of any length costs one late frame, never a burst of every
+//! frame due in it.
+//!
 //! A folder (with the `replay-png` feature) is a folder of PNG images (`styx_record::PngFolder`),
 //! one frame each in file-name order at the camera's `fps_milli` (30 a second without it), decoded
 //! at the source straight into the frame buffers. Without the feature a folder is refused by name.
@@ -32,6 +37,10 @@ use styx_select::{Capture, CaptureError, Status};
 const READ_BUFFER: usize = 1 << 20;
 /// The spacing a repeat takes after a recording of one frame: 30 frames a second.
 const ONE_FRAME_SPACING_NS: u64 = 33_333_333;
+/// How late a frame may come out before the replay's timeline moves to now: past this, the camera
+/// thread was paused (a slow reader, a mode switch, a stopped process), and the frames due in the
+/// pause are not handed out back to back to catch up. Two frame spacings, at least this.
+const LATE_NS: u64 = 50_000_000;
 
 /// What a replay reads its frames from.
 enum Frames {
@@ -112,6 +121,8 @@ pub(crate) struct ReplayCapture {
     /// The recording ended and does not repeat.
     finished: bool,
     stopped: bool,
+    /// Times the timeline moved to now after a pause (see [`LATE_NS`]).
+    caught_up: u64,
 }
 
 impl ReplayCapture {
@@ -129,6 +140,7 @@ impl ReplayCapture {
             spacing_ns: ONE_FRAME_SPACING_NS,
             finished: false,
             stopped: false,
+            caught_up: 0,
         })
     }
 
@@ -211,6 +223,15 @@ impl Capture for ReplayCapture {
                 return Ok(None);
             }
             std::thread::sleep(wait);
+        } else if now - due > self.spacing_ns.saturating_mul(2).max(LATE_NS)
+            && let Some((id, _)) = self.last
+        {
+            // Behind by a pause: the frames after this one are due from now, not from the
+            // timeline the pause left behind. O(1), whatever the pause's length.
+            self.replay
+                .restamp_from(id.saturating_add(1), now.saturating_add(self.spacing_ns));
+            self.last = Some((id, now));
+            self.caught_up += 1;
         }
         Ok(self.pending.take())
     }
@@ -232,5 +253,91 @@ impl Capture for ReplayCapture {
     fn stop(&mut self) {
         self.stopped = true;
         self.pending = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use styx_format::{FourCc, MediaFormat, Resolution};
+    use styx_frame::{BufferSize, FrameEntry, FramePool, packed_layouts};
+    use styx_record::{Recorder, RecordingHeader};
+
+    const SPACING_NS: u64 = 10_000_000;
+
+    fn write(path: &Path, frames: u64) {
+        let code = FourCc::GREY;
+        let layouts = packed_layouts(code, 16, 8, None, None).expect("layouts");
+        let format = MediaFormat::with_defaults(code, Resolution::new(16, 8).expect("size"));
+        let span = layouts.span().expect("span");
+        let header = RecordingHeader {
+            device: "test".into(),
+            keys: Vec::new(),
+            backend: "test".into(),
+            format,
+            interval: None,
+            payload: span as u64,
+        };
+        let pool: FramePool<FrameMetadata> =
+            FramePool::host(2, BufferSize::new(span, 0)).expect("pool");
+        let mut recorder = Recorder::create(path, &header).expect("recorder");
+        for i in 0..frames {
+            let entry = FrameEntry::new(i, 1_000_000_000 + i * SPACING_NS, format, layouts);
+            let lease = pool.acquire(entry).expect("a buffer");
+            recorder.record(&lease).expect("record");
+        }
+        recorder.finish().expect("finish");
+    }
+
+    /// Frames handed out with no wait at all: the burst a pause leaves.
+    fn burst(capture: &mut ReplayCapture) -> u64 {
+        let mut n = 0;
+        while let Some(lease) = capture.next_frame(Duration::ZERO).expect("a frame") {
+            drop(lease);
+            n += 1;
+        }
+        n
+    }
+
+    /// The camera thread paused for 600 ms (60 frame spacings): one late frame comes out, not the
+    /// 60 due in the pause, and the frames after it keep their recorded spacing from now on.
+    #[test]
+    fn a_replay_paused_for_a_while_hands_out_one_late_frame_not_every_frame_due_in_the_pause() {
+        let dir = tempfile::tempdir().expect("a scratch folder");
+        let path = dir.path().join("r.styxrec");
+        write(&path, 200);
+        let mut capture = ReplayCapture::open(&path, false, 0).expect("open");
+        // In step first: a frame each spacing.
+        for _ in 0..5 {
+            let lease = capture
+                .next_frame(Duration::from_secs(1))
+                .expect("a frame")
+                .expect("in time");
+            drop(lease);
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        let late = burst(&mut capture);
+        assert_eq!(
+            late, 1,
+            "one late frame after the pause, not the ones due in it"
+        );
+        assert_eq!(capture.caught_up, 1);
+        // Paced again: the next frame is one spacing away.
+        let started = Instant::now();
+        let lease = capture
+            .next_frame(Duration::from_secs(1))
+            .expect("a frame")
+            .expect("in time");
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(5) && waited < Duration::from_millis(200),
+            "the next frame keeps its spacing: {waited:?}"
+        );
+        let now = styx_socket::clock_ns();
+        assert!(
+            lease.timestamp_ns() <= now && now - lease.timestamp_ns() < 200_000_000,
+            "its time is now, not the timeline the pause left behind"
+        );
     }
 }
