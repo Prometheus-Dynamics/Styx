@@ -12,7 +12,7 @@ use crate::common;
 use std::time::{Duration, Instant};
 
 use styx_controls::{Control, ControlValue};
-use styx_format::FourCc;
+use styx_format::{ColorRange, ColorSpace, FourCc};
 use styx_lemnos::v4l2::v4l2::{BufType, VideoDevice};
 use styx_v4l2::{
     Delivery, Device, Queue, Sizes, State, Stream, StreamConfig, copy_counters, probe_input,
@@ -634,4 +634,65 @@ fn a_buffer_given_back_between_frames_is_queued_again_before_the_next_frame() {
         gaps < 10,
         "frames {first}..={last}: {gaps} gaps for want of a queued buffer"
     );
+}
+
+/// A stream's frames carry the colour the driver declares: vivid's webcam input is set to each of
+/// a camera's usual declarations, and left as it was found.
+#[test]
+fn frames_are_labelled_with_the_colour_the_driver_declares() {
+    use styx_lemnos::v4l2::v4l2::{ControlValue as Raw, Controls};
+    use {ColorRange as R, ColorSpace as C};
+
+    /// The settings found, put back.
+    struct Found(VideoDevice, Vec<(u32, i32)>);
+    impl Drop for Found {
+        fn drop(&mut self) {
+            for &(id, value) in &self.1 {
+                let _ = self.0.set_control(id, Raw::Integer(value));
+            }
+        }
+    }
+
+    let _guard = serial();
+    let Some(device) = vivid() else {
+        return skip("colour", "no vivid capture node on this machine");
+    };
+    let config = yuyv_config(&device).expect("vivid's webcam input lists a discrete YUYV size");
+    let other = VideoDevice::open(&device.path).expect("a second handle on the node");
+    let infos = other.query_controls().expect("query the controls");
+    // vivid's menus: the colorspace (2 sRGB, 1 Rec. 709), the encoding (0 default, 1 BT.601,
+    // 2 Rec. 709) and the quantization (0 default, 1 full, 2 limited).
+    let ids = ["Colorspace", "Y'CbCr Encoding", "Quantization"].map(|name| {
+        infos
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("vivid has {name}"))
+            .id
+    });
+    let found = ids.map(|id| {
+        let value = other.control(id).expect("read").as_i64().expect("a menu");
+        (id, i32::try_from(value).expect("a menu's index"))
+    });
+    let found = Found(other, found.to_vec());
+
+    for (set, want) in [
+        ([2, 0, 0], (C::Bt601, R::Limited)),
+        ([1, 0, 0], (C::Bt709, R::Limited)),
+        ([2, 2, 0], (C::Bt709, R::Limited)),
+        ([2, 1, 1], (C::Bt601, R::Full)),
+    ] {
+        for (id, value) in ids.into_iter().zip(set) {
+            found.0.set_control(id, Raw::Integer(value)).expect("set");
+        }
+        let stream = Stream::start(&device.path, config.clone()).expect("start");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let format = loop {
+            assert!(Instant::now() < deadline, "no frame in 10 s");
+            if let Ok(frame) = stream.frames().recv_timeout(Duration::from_secs(1)) {
+                break *frame.format();
+            }
+        };
+        assert_eq!((format.color, format.range), want, "declared {set:?}");
+        stream.stop().expect("the stream's thread ended");
+    }
 }

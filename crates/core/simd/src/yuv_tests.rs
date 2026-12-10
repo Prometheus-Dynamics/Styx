@@ -6,7 +6,14 @@ use super::*;
 
 const GUARD: u8 = 0xA7;
 
-const MATRICES: [YuvMatrix; 3] = [YuvMatrix::BT709, YuvMatrix::BT2020, YuvMatrix::BT601_FULL];
+const MATRICES: [YuvMatrix; 6] = [
+    YuvMatrix::BT709,
+    YuvMatrix::BT2020,
+    YuvMatrix::BT601_LIMITED,
+    YuvMatrix::BT709_FULL,
+    YuvMatrix::BT2020_FULL,
+    YuvMatrix::BT601_FULL,
+];
 
 fn bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
@@ -28,8 +35,9 @@ fn has_leaf() -> bool {
 /// The three rows over `y`, `u`, `v` (one chroma per pixel pair) against the oracle.
 fn check(y: &[u8], u: &[u8], v: &[u8], m: &YuvMatrix, vector: &mut bool) {
     let width = y.len();
-    let mut want = vec![0u8; width * 3];
-    scalar::i420_rgb_row(y, u, v, &mut want, width, m);
+    let want: Vec<u8> = (0..width)
+        .flat_map(|i| m.rgb(y[i], u[i / 2], v[i / 2]))
+        .collect();
     let uv: Vec<u8> = u.iter().zip(v).flat_map(|(&a, &b)| [a, b]).collect();
     let yuyv: Vec<u8> = (0..u.len())
         .flat_map(|p| [y[2 * p], u[p], *y.get(2 * p + 1).unwrap_or(&0), v[p]])
@@ -108,6 +116,59 @@ fn the_oracle_is_the_old_formula() {
                     assert_eq!(m.rgb(y as u8, u as u8, v as u8), old, "{y} {u} {v}");
                 }
             }
+        }
+    }
+}
+
+/// Each label's matrix is the one its standard's constants give: `kr` and `kb`, at full range or
+/// spread over the limited range's 219 luma and 224 chroma steps.
+#[test]
+fn a_labels_matrix_is_its_standards() {
+    use styx_format::{ColorRange, ColorSpace};
+    let standard = |kr: f64, kb: f64, full: bool| {
+        let kg = 1.0 - kr - kb;
+        let (l, c) = if full {
+            (1.0, 1.0)
+        } else {
+            (255.0 / 219.0, 255.0 / 224.0)
+        };
+        [
+            l,
+            2.0 * (1.0 - kr) * c,
+            2.0 * (1.0 - kb) * kb / kg * c,
+            2.0 * (1.0 - kr) * kr / kg * c,
+            2.0 * (1.0 - kb) * c,
+        ]
+    };
+    let (bt601, bt709, bt2020) = ((0.299, 0.114), (0.2126, 0.0722), (0.2627, 0.0593));
+    use {ColorRange as R, ColorSpace as C};
+    for (color, range, (kr, kb), full) in [
+        (C::Bt601, R::Limited, bt601, false),
+        (C::Bt601, R::Full, bt601, true),
+        (C::Bt601, R::Unknown, bt601, false),
+        (C::Bt709, R::Limited, bt709, false),
+        (C::Bt709, R::Full, bt709, true),
+        (C::Bt709, R::Unknown, bt709, false),
+        (C::Bt2020, R::Limited, bt2020, false),
+        (C::Bt2020, R::Full, bt2020, true),
+        (C::Bt2020, R::Unknown, bt2020, false),
+        (C::Srgb, R::Full, bt601, true),
+        (C::Srgb, R::Limited, bt601, false),
+        (C::Srgb, R::Unknown, bt601, true),
+        // Untagged: what OpenCV and cscore take it as.
+        (C::Unknown, R::Unknown, bt601, false),
+        (C::Unknown, R::Limited, bt601, false),
+        (C::Unknown, R::Full, bt601, true),
+    ] {
+        let m = YuvMatrix::for_color(color, range);
+        assert_eq!(m.y_offset, if full { 0 } else { 16 }, "{color:?} {range:?}");
+        let ours = [m.y_scale, m.r_v, m.g_u, m.g_v, m.b_u].map(f64::from);
+        for (ours, want) in ours.iter().zip(standard(kr, kb, full)) {
+            assert!(
+                (ours - want * 256.0).abs() < 1.0,
+                "{color:?} {range:?}: {m:?}, {ours} for {}",
+                want * 256.0
+            );
         }
     }
 }

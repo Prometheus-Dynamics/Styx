@@ -6,8 +6,8 @@ use crate::common;
 
 use common::*;
 use styx_codec_api::{CodecError, Converter};
-use styx_decode::{RawConverter, Source, Target, yuv::YuvMatrix};
-use styx_format::{ColorSpace, FourCc};
+use styx_decode::{RawConverter, Source, Target, YuvMatrix};
+use styx_format::{ColorRange, ColorSpace, FourCc};
 
 const COLORS: [ColorSpace; 5] = [
     ColorSpace::Srgb,
@@ -317,4 +317,47 @@ fn short_or_wrong_inputs_are_refused_without_panicking() {
         nv12.convert(&input, &mut out),
         Err(CodecError::Rejected(_))
     ));
+}
+
+/// The matrix follows the label's range as well as its colour; RGB comes out labelled as what it
+/// is, and luma keeps its frame's label.
+#[test]
+fn the_label_picks_the_matrix_and_the_output_is_labelled() {
+    use {ColorRange as R, ColorSpace as C};
+    let bytes = noise(16, 5);
+    for (color, range, old) in [
+        (C::Bt601, R::Limited, OLD_BT601_LIMITED),
+        (C::Bt601, R::Full, OLD_BT601_FULL),
+        (C::Bt709, R::Limited, OLD_BT709),
+        (C::Unknown, R::Unknown, OLD_BT601_LIMITED),
+    ] {
+        let p = pool(2, bytes.len());
+        let mut input = frame(&p, FourCc::YUYV, 4, 2, color, &[(0, 8, &bytes)]);
+        let mut entry = *input.entry();
+        entry.format.range = range;
+        input.set_entry(entry).expect("relabelled");
+        let at = |r: usize, c: usize, k: usize| bytes[r * 8 + 4 * (c / 2) + k];
+        let want: Vec<u8> = (0..8)
+            .flat_map(|i| {
+                let (r, c) = (i / 4, i % 4);
+                old_rgb(old, at(r, c, c % 2 * 2), at(r, c, 1), at(r, c, 3))
+            })
+            .collect();
+        let out_pool = pool(2, 24);
+        for (target, code, label) in [
+            (Target::Rgb24, FourCc::RG24, (C::Srgb, R::Full)),
+            (Target::Grey, FourCc::GREY, (color, range)),
+        ] {
+            let mut out = empty_output(&out_pool, code, 4, 2);
+            RawConverter::new(Source::Yuyv, target)
+                .unwrap()
+                .convert(&input, &mut out)
+                .expect("converts");
+            let format = *out.format();
+            assert_eq!((format.color, format.range), label, "{color:?} {range:?}");
+            if target == Target::Rgb24 {
+                assert_eq!(packed_rows(&out, 12, 2), want, "{color:?} {range:?}");
+            }
+        }
+    }
 }

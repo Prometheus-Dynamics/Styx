@@ -7,8 +7,9 @@
 use styx_codec_api::{Backend, Codec, CodecDescriptor, CodecError, CodecKind, Converter};
 use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
 use styx_frame::{CpuRead, FrameEntry, FrameLease, Plane, packed_layouts};
+use styx_simd::YuvMatrix;
 
-use crate::yuv::{YuvMatrix, i420_rgb_row, nv12_rgb_row, yuyv_rgb_row};
+use crate::yuv::{i420_rgb_row, nv12_rgb_row, yuyv_rgb_row};
 
 /// Which source format a converter reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +129,14 @@ impl<M> Converter<M> for RawConverter {
             .read()
             .ok_or_else(|| CodecError::Failed("input frame is not readable".into()))?;
         let rgb = self.target == Target::Rgb24;
-        let matrix = YuvMatrix::for_color(color);
+        let matrix = YuvMatrix::for_color(color, fmt.range);
+
+        // Luma keeps its frame's label; RGB is out of the matrix, so it is full-range sRGB.
+        let (out_color, out_range) = if rgb {
+            (ColorSpace::Srgb, ColorRange::Full)
+        } else {
+            (color, fmt.range)
+        };
 
         // Output first: sized and entered, then its rows are written.
         begin_output(
@@ -137,8 +145,8 @@ impl<M> Converter<M> for RawConverter {
             self.descriptor.output,
             w,
             h,
-            color,
-            fmt.range,
+            out_color,
+            out_range,
         )?;
         let mut planes = output
             .write()

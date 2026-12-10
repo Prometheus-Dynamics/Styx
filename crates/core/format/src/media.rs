@@ -128,7 +128,9 @@ impl MediaFormat {
         }
     }
 
-    /// `code`'s default colour space and range; unknown where the format has none.
+    /// `code`'s default colour space and range: what Styx's own ISPs make (YUV is limited-range
+    /// BT.709). Unknown where the format has none. A frame from a device that says nothing about
+    /// its colour is [`MediaFormat::undeclared`].
     pub fn with_defaults(code: FourCc, resolution: Resolution) -> Self {
         let info = code.info();
         Self::new(
@@ -138,5 +140,16 @@ impl MediaFormat {
                 .unwrap_or(ColorSpace::Unknown),
             info.map_or(ColorRange::Unknown, |i| i.default_range),
         )
+    }
+
+    /// The colour of a frame whose maker declares none: YUV is limited-range BT.601, as UVC
+    /// defines it and as OpenCV converts it; everything else is [`MediaFormat::with_defaults`].
+    pub fn undeclared(code: FourCc, resolution: Resolution) -> Self {
+        let mut format = Self::with_defaults(code, resolution);
+        if code.info().is_some_and(|i| i.is_yuv()) {
+            format.color = ColorSpace::Bt601;
+            format.range = ColorRange::Limited;
+        }
+        format
     }
 }

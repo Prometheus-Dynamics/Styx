@@ -8,6 +8,7 @@
 
 use std::ffi::c_uint;
 
+use crate::colour::Declared;
 use libcamera::controls::ControlId as Id;
 use libcamera::properties::PropertyId;
 pub use libcamera_sys::{
@@ -54,6 +55,7 @@ use libcamera_sys::{
     libcamera_camera_configuration_status, libcamera_control_type, libcamera_request_reuse_flag,
     libcamera_request_status as request_status, libcamera_stream_role,
 };
+use styx_format::{ColorRange, ColorSpace};
 
 pub type PixelFormat = libcamera_sys::libcamera_pixel_format_t;
 pub type Size = libcamera_sys::libcamera_size_t;
@@ -153,6 +155,35 @@ pub unsafe fn styx_stream_stride(config: *const StreamConfiguration) -> c_uint {
 pub unsafe fn styx_stream_frame_size(config: *const StreamConfiguration) -> c_uint {
     // SAFETY: the caller's contract; a field read.
     unsafe { (*config).frame_size }
+}
+
+/// What the stream's colour space says of its samples, `None` when libcamera has none for it.
+///
+/// # Safety
+/// `config` points at a live stream configuration.
+pub unsafe fn styx_stream_colour(config: *const StreamConfiguration) -> Option<Declared> {
+    use libcamera_sys::{
+        libcamera_color_space_range as range, libcamera_color_space_ycbcr_encoding as ycbcr,
+    };
+    // SAFETY: the caller's contract.
+    if !unsafe { libcamera_sys::libcamera_stream_configuration_has_color_space(config) } {
+        return None;
+    }
+    // SAFETY: the caller's contract; the configuration has a colour space.
+    let space = unsafe { libcamera_sys::libcamera_stream_configuration_get_color_space(config) };
+    Some(Declared {
+        matrix: match space.ycbcr_encoding {
+            ycbcr::LIBCAMERA_COLOR_SPACE_YCBCR_ENCODING_REC601 => Some(ColorSpace::Bt601),
+            ycbcr::LIBCAMERA_COLOR_SPACE_YCBCR_ENCODING_REC709 => Some(ColorSpace::Bt709),
+            ycbcr::LIBCAMERA_COLOR_SPACE_YCBCR_ENCODING_REC2020 => Some(ColorSpace::Bt2020),
+            _ => None,
+        },
+        range: if space.range == range::LIBCAMERA_COLOR_SPACE_RANGE_LIMITED {
+            ColorRange::Limited
+        } else {
+            ColorRange::Full
+        },
+    })
 }
 
 /// # Safety

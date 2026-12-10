@@ -376,6 +376,15 @@ pub(crate) fn lookup(code: FourCc) -> Option<&'static FormatInfo> {
 }
 
 impl FormatInfo {
+    /// Whether the samples are luma and chroma, which a YUV matrix turns into RGB.
+    pub const fn is_yuv(&self) -> bool {
+        use PackedChannelOrder::{Uyvy, Vyuy, Yuyv, Yvyu};
+        match self.packed {
+            Some(pixel) => matches!(pixel.order, Yuyv | Uyvy | Yvyu | Vyuy),
+            None => self.subsampling.is_some(),
+        }
+    }
+
     /// Bytes of the visible part of the first plane's row, `width` pixels wide (`None` for
     /// compressed formats).
     pub const fn first_plane_row_bytes(&self, width: usize) -> Option<usize> {

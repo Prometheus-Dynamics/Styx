@@ -1,6 +1,6 @@
 //! The frame processed at full size by the software ISP.
 
-use styx_format::{FourCc, MediaFormat, Resolution};
+use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
 use styx_frame::{BufferSize, FrameEntry, FrameLease, FramePool, packed_layouts};
 use styx_settings::IspSettings;
 use styx_soft::{Arithmetic, Demosaic, Options, SoftIspStage, YuvMatrix};
@@ -17,6 +17,16 @@ fn options() -> Options {
         arithmetic: Arithmetic::Auto,
         stats: None,
     }
+}
+
+/// The label of a picture of format `code`: YUV is [`options`]'s full-range BT.601.
+fn media(code: FourCc, resolution: Resolution) -> MediaFormat {
+    let mut media = MediaFormat::with_defaults(code, resolution);
+    if code.info().is_some_and(|i| i.is_yuv()) {
+        media.color = ColorSpace::Bt601;
+        media.range = ColorRange::Full;
+    }
+    media
 }
 
 /// `frame` processed with `isp` into a picture of format `code` at the frame's size.
@@ -41,7 +51,7 @@ pub(crate) fn picture<M>(
     let entry = FrameEntry::new(
         frame.id(),
         frame.timestamp_ns(),
-        MediaFormat::with_defaults(code, resolution),
+        media(code, resolution),
         layouts,
     );
     let mut out = pool

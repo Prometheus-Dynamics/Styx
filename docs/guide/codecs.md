@@ -43,7 +43,8 @@ Register the hardware first (`register_lemnos`), then the software (`register_so
   says why and the software is chosen. `reason` states it for a selection.
 - The hardware path copies the input into the stream's input buffer and the completion into the
   output. `Stats` counts both copies.
-- YUV to RGB is not here yet; it needs a colour matrix.
+- YUV to RGB is not here: `styx-decode`'s `RawConverter` does it, with the matrix the frame's
+  colour label names ([cameras.md](cameras.md#what-colour-a-frame-is)).
 
 ## Hardware decode: `styx-block`
 

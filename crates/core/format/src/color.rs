@@ -10,7 +10,8 @@ pub enum ColorSpace {
     Bt709,
     /// Rec. 2020.
     Bt2020,
-    /// Rec. 601 (JPEG's YCbCr).
+    /// Rec. 601: what a USB camera's YUV is unless it says otherwise (limited range), and JPEG's
+    /// YCbCr (full range).
     Bt601,
     /// Not known.
     Unknown,

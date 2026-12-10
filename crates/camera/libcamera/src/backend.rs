@@ -21,6 +21,7 @@ use styx_frame::{
     AcquireError, BufferMemory, BufferSize, FdMemory, FrameEntry, FrameLease, FramePool,
 };
 
+use crate::colour;
 use crate::controls::{
     self as map, Listed, TYPE_BOOL, TYPE_FLOAT, TYPE_INT32, TYPE_INT64, TYPE_RECTANGLE,
 };
@@ -905,7 +906,9 @@ impl Capture {
         }
         let resolution = Resolution::new(width, height)
             .ok_or_else(|| Error::Camera("zero-sized configuration".into()))?;
-        let format = MediaFormat::with_defaults(code, resolution);
+        // SAFETY: the configuration is live and validated.
+        let declared = unsafe { sys::styx_stream_colour(stream_config.as_ptr()) };
+        let format = colour::media(code, resolution, declared);
 
         // SAFETY: the configuration is live and validated; it is applied once.
         if unsafe { sys::libcamera_camera_configure(camera.0.as_ptr(), configuration.0.as_ptr()) }

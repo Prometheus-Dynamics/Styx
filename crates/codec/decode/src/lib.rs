@@ -15,10 +15,12 @@
 mod mjpeg;
 mod raw;
 mod turbo;
-pub mod yuv;
+mod yuv;
 
 pub use mjpeg::MjpegDecoder;
 pub use raw::{RawConverter, Source, Target};
+/// The matrix a frame's colour label picks ([`RawConverter`]).
+pub use styx_simd::YuvMatrix;
 
 use styx_codec_api::{Candidate, CodecDescriptor, Implementation, Registry};
 use styx_format::FourCc;

@@ -324,15 +324,25 @@ impl YuvMatrix {
     pub const BT709: Self = Self::limited(459, 55, 136, 541);
     /// Limited-range Rec.2020.
     pub const BT2020: Self = Self::limited(430, 48, 166, 549);
+    /// Full-range Rec.709.
+    pub const BT709_FULL: Self = Self::full(403, 48, 120, 475);
+    /// Full-range Rec.2020.
+    pub const BT2020_FULL: Self = Self::full(377, 42, 146, 482);
+    /// Limited-range Rec.601 (a USB camera's YUV, OpenCV's).
+    pub const BT601_LIMITED: Self = Self::limited(409, 100, 208, 516);
     /// Full-range Rec.601 (sYCC, JFIF).
-    pub const BT601_FULL: Self = Self {
-        y_offset: 0,
-        y_scale: 256,
-        r_v: 359,
-        g_u: 88,
-        g_v: 183,
-        b_u: 454,
-    };
+    pub const BT601_FULL: Self = Self::full(359, 88, 183, 454);
+
+    const fn full(r_v: u16, g_u: u16, g_v: u16, b_u: u16) -> Self {
+        Self {
+            y_offset: 0,
+            y_scale: 256,
+            r_v,
+            g_u,
+            g_v,
+            b_u,
+        }
+    }
 
     const fn limited(r_v: u16, g_u: u16, g_v: u16, b_u: u16) -> Self {
         Self {
@@ -345,15 +355,21 @@ impl YuvMatrix {
         }
     }
 
-    /// The matrix for a frame labelled `color`: `Srgb` YUV is full-range BT.601 (sYCC);
-    /// `Unknown` is far more likely limited-range BT.709 than full-range BT.601.
-    pub const fn for_color(color: styx_format::ColorSpace) -> Self {
-        use styx_format::ColorSpace;
-        match color {
-            ColorSpace::Bt709 | ColorSpace::Unknown => Self::BT709,
-            ColorSpace::Bt2020 => Self::BT2020,
-            // Rec. 601 as the format crate labels it is JPEG's YCbCr: full range, like sYCC.
-            ColorSpace::Srgb | ColorSpace::Bt601 => Self::BT601_FULL,
+    /// The matrix for a frame labelled `color` and `range`. `Srgb` YUV is sYCC: BT.601, full
+    /// range unless the label says limited. `Unknown` colour is BT.601, as OpenCV and cscore take
+    /// it, and an unknown range is limited; Styx's own cameras label every frame, so those are
+    /// other makers' frames.
+    pub const fn for_color(color: styx_format::ColorSpace, range: styx_format::ColorRange) -> Self {
+        use styx_format::{ColorRange, ColorSpace};
+        match (color, range) {
+            (ColorSpace::Bt709, ColorRange::Full) => Self::BT709_FULL,
+            (ColorSpace::Bt709, _) => Self::BT709,
+            (ColorSpace::Bt2020, ColorRange::Full) => Self::BT2020_FULL,
+            (ColorSpace::Bt2020, _) => Self::BT2020,
+            (ColorSpace::Srgb, ColorRange::Limited) => Self::BT601_LIMITED,
+            (ColorSpace::Srgb, _) => Self::BT601_FULL,
+            (ColorSpace::Bt601 | ColorSpace::Unknown, ColorRange::Full) => Self::BT601_FULL,
+            (ColorSpace::Bt601 | ColorSpace::Unknown, _) => Self::BT601_LIMITED,
         }
     }
 

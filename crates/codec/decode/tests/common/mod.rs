@@ -126,12 +126,12 @@ pub const OLD_BT601_LIMITED: Old = Old {
     bu: 516,
 };
 
-/// The reference matrix for a frame labelled `color`, as the decoders pick it.
+/// The reference matrix for a frame labelled `color` with no range, as the decoders pick it.
 pub fn old_for(color: ColorSpace) -> Old {
     match color {
-        ColorSpace::Bt709 | ColorSpace::Unknown => OLD_BT709,
+        ColorSpace::Bt709 => OLD_BT709,
         ColorSpace::Bt2020 => OLD_BT2020,
-        ColorSpace::Bt601 => OLD_BT601_LIMITED,
+        ColorSpace::Bt601 | ColorSpace::Unknown => OLD_BT601_LIMITED,
         ColorSpace::Srgb => OLD_BT601_FULL,
     }
 }

@@ -30,6 +30,7 @@ use styx_lemnos::v4l2::{Events, Fraction, Mapping, monotonic_now};
 use lemnos_linux_sys::eventfd;
 use lemnos_linux_sys::poll::{Ready, Wait, poll_ready_into};
 
+use crate::colour::Declared;
 use crate::controls::{StandardControl, Table};
 use crate::{Error, RawControl, layout, probe, record_mmap_copy};
 
@@ -521,6 +522,7 @@ struct Negotiated {
     height: u32,
     bytes_per_line: u32,
     size_image: u32,
+    colour: Declared,
 }
 
 impl Shape {
@@ -528,7 +530,7 @@ impl Shape {
         let code = FourCc::new(got.code);
         let resolution = Resolution::new(got.width, got.height)
             .ok_or_else(|| Error::Unsupported("the driver gave a zero-sized frame".into()))?;
-        let media = MediaFormat::with_defaults(code, resolution);
+        let media = got.colour.media(code, resolution);
         let size_image = got.size_image as usize;
         if code.is_compressed() {
             if size_image == 0 {
@@ -823,6 +825,11 @@ fn negotiate(
                 height: got.height,
                 bytes_per_line: plane.bytes_per_line,
                 size_image: plane.size_image,
+                colour: Declared {
+                    colorspace: got.colorspace,
+                    encoding: u32::from(got.ycbcr_enc),
+                    quantization: u32::from(got.quantization),
+                },
             }
         }
         _ => {
@@ -843,6 +850,11 @@ fn negotiate(
                 height: got.height,
                 bytes_per_line: got.bytes_per_line,
                 size_image: got.size_image,
+                colour: Declared {
+                    colorspace: got.colorspace,
+                    encoding: got.ycbcr_enc,
+                    quantization: got.quantization,
+                },
             }
         }
     };

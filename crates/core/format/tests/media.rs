@@ -49,6 +49,22 @@ fn formats_take_their_defaults() {
         (nv12.color, nv12.range),
         (ColorSpace::Bt709, ColorRange::Limited)
     );
+    for code in [FourCc::NV12, FourCc::I420, FourCc::YUYV, FourCc::UYVY] {
+        let f = MediaFormat::undeclared(code, size);
+        assert!(code.info().unwrap().is_yuv(), "{code}");
+        assert_eq!(
+            (f.color, f.range),
+            (ColorSpace::Bt601, ColorRange::Limited),
+            "{code}"
+        );
+    }
+    for code in [FourCc::RG24, FourCc::GREY, FourCc::BG10, FourCc::MJPG] {
+        assert!(!code.info().unwrap().is_yuv(), "{code}");
+        assert_eq!(
+            MediaFormat::undeclared(code, size),
+            MediaFormat::with_defaults(code, size)
+        );
+    }
     let rgb = MediaFormat::with_defaults(FourCc::RG24, size);
     assert_eq!((rgb.color, rgb.range), (ColorSpace::Srgb, ColorRange::Full));
     let raw = MediaFormat::with_defaults(FourCc::BG10, size);

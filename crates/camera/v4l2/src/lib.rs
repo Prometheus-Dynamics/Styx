@@ -15,6 +15,7 @@
 
 #![cfg(target_os = "linux")]
 
+mod colour;
 mod controls;
 mod error;
 mod holders;

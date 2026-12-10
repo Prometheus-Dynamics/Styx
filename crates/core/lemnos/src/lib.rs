@@ -772,7 +772,8 @@ fn open_frames_with<M: Default + Send + Sync>(
 ) -> Result<Frames<M>, Error> {
     let take = if writable { Take::Writable } else { Take::Held };
     let (taken, pool, hold) = open_mapped::<M>(client, device, stream, take)?;
-    let format = MediaFormat::with_defaults(
+    // The contract declares no colour. A camera that makes YUV itself is a USB one.
+    let format = MediaFormat::undeclared(
         geometry.code,
         styx_format::Resolution::new(geometry.width, geometry.height).ok_or(Error::NoBuffers)?,
     );

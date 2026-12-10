@@ -2114,6 +2114,46 @@ mod pace_tests {
         }
     }
 
+    /// A processed frame says the colour its ISP made: the PiSP is set up from the label, and the
+    /// software ISP's matrix is the label's.
+    #[test]
+    fn a_processed_frame_is_labelled_with_the_matrix_it_was_made_with() {
+        use crate::config::{IspOutputSpec, StatsSampling};
+        use styx_format::{ColorRange, ColorSpace, FourCc};
+        let plan = IspPlan {
+            mode: IspMode::Pisp,
+            output0: IspOutputSpec {
+                code: FourCc::NV12,
+                size: None,
+            },
+            output1: Some(IspOutputSpec {
+                code: FourCc::YUYV,
+                size: None,
+            }),
+            rotation: Rotation::R0,
+            policy: crate::isp_switch::SwitchPolicy::default(),
+            stats: StatsSampling::default(),
+        };
+        let raw = MediaFormat::with_defaults(
+            FourCc::BGGR10P,
+            Resolution::new(1280, 800).expect("non-empty"),
+        );
+        for made in outputs(&plan, &raw).expect("outputs") {
+            assert_eq!(
+                (made.media.color, made.media.range),
+                (ColorSpace::Bt709, ColorRange::Limited)
+            );
+            let encoding = made.encoding().expect("the back end has it").expect("YUV");
+            assert_eq!(format!("{encoding:?}"), "Rec709");
+        }
+        for aaa in [false, true] {
+            assert_eq!(
+                soft_options(aaa, 1280, 800, 4).yuv,
+                styx_soft::YuvMatrix::Bt709Limited
+            );
+        }
+    }
+
     #[test]
     fn second_output_preserves_aspect_for_fit_width_and_half() {
         use crate::config::{IspOutputSpec, StatsSampling};

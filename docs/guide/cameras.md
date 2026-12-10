@@ -98,6 +98,30 @@ dma-buf, handed out with no copy:
 Without the feature every call reports `Unavailable`. Not yet run on a camera: the board proof is
 H6.
 
+## What colour a frame is
+
+Every frame carries its colour (`MediaFormat`'s `color` and `range`), and that label is the one
+place to look: a reader turns YUV into RGB with the matrix the label names
+(`YuvMatrix::for_color(color, range)`) and never guesses from the size or the camera. The label is:
+
+| Where the frame comes from | Label | Why |
+|---|---|---|
+| Processed by the PiSP | BT.709, limited | the back end is set up from this label, so the pixels follow it |
+| Processed by the software or GPU ISP | BT.709, limited | the matrix it converts with |
+| A still's processed picture | BT.601, full | the matrix it converts with, as JPEG wants |
+| USB (V4L2) YUYV, UYVY, NV12, I420 | what the driver declares | its colorspace, encoding and quantization, by V4L2's own rules |
+| The same, declaring nothing (or sRGB, as most webcams do) | BT.601, limited | UVC's default, V4L2's, and what OpenCV and cscore assume |
+| Native USB (Lemnos) YUV | BT.601, limited | its contract declares no colour |
+| libcamera YUV | the colour space libcamera settled on; BT.601, limited, if it has none | |
+| MJPEG, from anywhere | sRGB, full | JFIF: full-range BT.601, whatever the node declares |
+| RGB | sRGB, full (limited if the driver says so) | no matrix |
+| Grey | unknown, full (limited if the driver says so) | no colour; the range is the luma's |
+| Raw (Bayer) | unknown, full | colour comes from the ISP |
+| H.264, H.265 | unknown | the stream's own headers say |
+| A replayed recording | the label it was recorded with | |
+
+`Unknown` on YUV is a frame Styx's cameras did not make. It converts as BT.601, limited.
+
 ## The simulated camera
 
 Styx's old `styx-sim` crate has been removed (`S1`, `S3`). Tests, the examples' `--sim`, and the

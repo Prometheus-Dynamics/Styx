@@ -4735,6 +4735,7 @@ dependencies = [
  "styx-codec-api",
  "styx-format",
  "styx-frame",
+ "styx-simd",
  "zune-core",
  "zune-jpeg",
 ]

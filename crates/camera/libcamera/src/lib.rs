@@ -30,6 +30,8 @@ use styx_frame::FrameLease;
 // Plane placement and the control mapping are plain arithmetic and tables: they build and are
 // tested with or without libcamera.
 #[cfg_attr(not(feature = "libcamera"), allow(dead_code))]
+mod colour;
+#[cfg_attr(not(feature = "libcamera"), allow(dead_code))]
 mod controls;
 #[cfg_attr(not(feature = "libcamera"), allow(dead_code))]
 mod planes;
