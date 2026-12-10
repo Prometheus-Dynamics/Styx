@@ -1321,3 +1321,111 @@ fn stereo_replay_of_raze2_traces_pairs_at_the_boards_rate() {
         "{per_s:.2} pairs/s replayed, the board paired 15.19/s"
     );
 }
+
+/// Raze #2, Styx afbdf608 (dev.1229), 30 s of each camera's frames as `styx-measure read --trace`
+/// took them during a stereo run at history 2 and one at history 1 (HeliOS, 2026-12-09): cam0's
+/// isp1 output at 120 fps (3600 and 3601 frames) and the USB camera at 30 fps (901 frames each),
+/// none lost on either side. stereo_source paired 22.49/s at history 2 and 23.45/s at history 1,
+/// at max_skew 4 ms; 861 and 874 of the right frames had a left frame within 4 ms.
+const RAZE2_AFBDF608: [(u64, &str, &str, f64); 2] = [
+    (
+        2,
+        include_str!("data/raze2-afbdf608-cam0-isp1-h2.csv"),
+        include_str!("data/raze2-afbdf608-usb-h2.csv"),
+        22.49,
+    ),
+    (
+        1,
+        include_str!("data/raze2-afbdf608-cam0-isp1-h1.csv"),
+        include_str!("data/raze2-afbdf608-usb-h1.csv"),
+        23.45,
+    ),
+];
+
+/// Right frames with a left frame within `max_skew_ns` of their time: the most pairs the frames
+/// allow.
+fn pairable(left: &[Arrival], right: &[Arrival], max_skew_ns: u64) -> usize {
+    let mut stamps: Vec<u64> = left.iter().map(|l| l.stamp_ns).collect();
+    stamps.sort_unstable();
+    right
+        .iter()
+        .filter(|r| {
+            let at = stamps.partition_point(|&t| t < r.stamp_ns);
+            [at.checked_sub(1), Some(at)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| stamps.get(i))
+                .any(|&t| t.abs_diff(r.stamp_ns) <= max_skew_ns)
+        })
+        .count()
+}
+
+/// Where the board's unpaired right frames go, after afbdf608 stopped the USB camera's losses.
+/// The frames replayed pair at the board's rate, about 6 pairs a second short of what the frames
+/// allow, and short at history 2 by more than at history 1, as on the board. The same frames with
+/// the right camera's stamps evened out pair all but a few the frames allow. So the pairs are lost
+/// in the choice of which left frame waits: one a slot, the closest to the time the right frame
+/// is expected, its newest time plus whole smoothed periods. The USB camera stamps its frames
+/// 32, 32 and 36 ms apart (a 4 ms grid, 100 ms each three frames), so that time is 1.3 or 2.7 ms
+/// off, twice that two slots ahead (history 2), and the left frame kept is often not the one
+/// within 4 ms: that one was let go.
+#[test]
+fn stereo_replay_of_raze2_afbdf608_traces_loses_pairs_to_the_usb_cameras_uneven_stamps() {
+    const MAX_SKEW_NS: u64 = 4_000_000;
+    let left_ring = RingShape {
+        buffers: 4,
+        reserve: 1,
+        keep: 2,
+    };
+    let right_ring = RingShape {
+        buffers: 4,
+        reserve: 2,
+        keep: 2,
+    };
+    for (history, left_csv, right_csv, board) in RAZE2_AFBDF608 {
+        let left = read_trace(left_csv, true);
+        let right = read_trace(right_csv, false);
+        let replay_of = |right: &[Arrival]| {
+            let mut events = left.clone();
+            events.extend(right.iter().copied());
+            sort_arrivals(&mut events);
+            let span_ns = events.last().expect("frames").arrival_ns - events[0].arrival_ns;
+            let replay = stereo_replay(&events, left_ring, right_ring, history, MAX_SKEW_NS);
+            (replay, replay.pairs as f64 * 1e9 / span_ns as f64)
+        };
+
+        let allowed = pairable(&left, &right, MAX_SKEW_NS) as u64;
+        let (replay, per_s) = replay_of(&right);
+        // The right camera's stamps, evened out over the same span.
+        let mut even = right.clone();
+        let (first, last) = (even[0].stamp_ns, even[even.len() - 1].stamp_ns);
+        let steps = (even.len() - 1) as u64;
+        for (k, frame) in even.iter_mut().enumerate() {
+            frame.stamp_ns = first + (last - first) * k as u64 / steps;
+        }
+        let even_allowed = pairable(&left, &even, MAX_SKEW_NS) as u64;
+        let (even_replay, even_per_s) = replay_of(&even);
+        eprintln!(
+            "raze2 afbdf608 replay, history {history}: {} pairs of {} right frames ({per_s:.2}/s, \
+             board {board}/s), {allowed} allowed; stamps evened: {} pairs ({even_per_s:.2}/s), \
+             {even_allowed} allowed",
+            replay.pairs, replay.rights, even_replay.pairs
+        );
+        assert_eq!(replay.rights, 901);
+        assert_eq!((replay.left_cuts, replay.right_cuts), (0, 0));
+        assert!(
+            (per_s - board).abs() <= board * 0.06,
+            "history {history}: {per_s:.2} pairs/s replayed, the board paired {board}/s"
+        );
+        assert!(
+            allowed - replay.pairs >= 150,
+            "history {history}: {} pairs of {allowed} allowed",
+            replay.pairs
+        );
+        assert!(
+            even_allowed - even_replay.pairs <= 5,
+            "history {history}, stamps evened: {} pairs of {even_allowed} allowed",
+            even_replay.pairs
+        );
+    }
+}
