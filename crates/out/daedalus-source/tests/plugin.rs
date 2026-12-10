@@ -1138,26 +1138,3 @@ fn mjpeg_source_streams_multipart_http_grey_and_rgb24_and_reconnects() {
     );
     assert!(try_take_frame(&mut host_off, "frame").is_none());
 }
-
-/// A USB camera's stamps jitter: here up to 3 ms either side of its period. Waiting left frames
-/// are kept for where the right camera's smoothed phase puts its next frames, not for its newest
-/// stamp plus whole periods, which would carry that stamp's jitter into every later expected
-/// time. Measured on these two runs: 209 of 348 right frames paired from the newest stamp,
-/// 233 from the smoothed phase.
-#[test]
-fn stereo_source_history_two_keeps_pairing_a_partner_whose_stamps_jitter() {
-    let (mut pairs, mut rights) = (0, 0);
-    for seed in [0x2545_f491_4f6c_dd1d_u64, 0x9e37_79b9_7f4a_7c15] {
-        let (p, r, cuts) = late_partner_run_long(6, 2, 2, 3_000_000, 3, seed);
-        assert_eq!(
-            cuts, 0,
-            "the left reader held more than the ring's reserve allows"
-        );
-        pairs += p;
-        rights += r;
-    }
-    assert!(
-        pairs * 100 >= rights * 64,
-        "{pairs} of {rights} right frames paired with +-3 ms stamp jitter"
-    );
-}

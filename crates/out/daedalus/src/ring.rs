@@ -274,9 +274,11 @@ struct EyeState {
     last_ns: Option<u64>,
     /// The camera's frame period, estimated from its frame times; 0 until two frames are seen.
     period_ns: u64,
-    /// The camera's smoothed phase: where its newest frame time lies once the stamps' jitter is
-    /// averaged out. The partner's waiting frames are kept for this plus whole periods, so one
-    /// stamp's jitter does not move every later expected time.
+    /// The camera's smoothed phase, for the jitter it reports ([`StereoStats`]): where its newest
+    /// frame time lies once its stamps' jitter is averaged out. Pairing does not use it: a camera
+    /// that drops frames unevenly (a USB camera set to 30 fps that gives 20) has no steady phase,
+    /// and waiting frames kept for one missed their partners on Raze #2 (3.55 pairs/s against
+    /// 14.2/s from the newest stamp).
     phase_ns: Option<u64>,
 }
 
@@ -769,11 +771,7 @@ impl StereoFeed {
             self.count_dropped(eye, 1);
             return None;
         }
-        let dropped = own.push_waiting(
-            frame,
-            partner.phase_ns.or(partner.last_ns),
-            partner.period_ns,
-        );
+        let dropped = own.push_waiting(frame, partner.last_ns, partner.period_ns);
         self.count_dropped(eye, dropped);
         None
     }
