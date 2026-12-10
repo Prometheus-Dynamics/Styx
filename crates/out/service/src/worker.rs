@@ -30,7 +30,7 @@ use styx_v4l2::StreamConfig;
 use crate::config::CameraConfig;
 use crate::mode::{ModeLine, START_BOUND, Switch};
 use crate::outlet::Outlet;
-use crate::service::Shared;
+use crate::service::{MAX_HELD, Shared};
 use crate::slot::{
     Command, FAULT_DEVICE_FAILED, FrameSummary, Health, KeepWindow, Publish, Slot, State,
 };
@@ -113,6 +113,13 @@ fn attach_reader(publisher: &mut Publisher, planned: u64, accepted: Accepted, sl
 const DEFAULT_EXPOSURE_US: u32 = 10_000;
 /// The sensor's analogue gain when the config does not give one (native cameras).
 const DEFAULT_GAIN_MILLI: u32 = 1_000;
+
+/// The buffers asked of a V4L2 driver when the config does not say: enough that a reader at its
+/// limit ([`MAX_HELD`] frames, the newest among them) is within what the camera's reserve leaves
+/// readers ([`default_reserve`]). With the stream's own default of four, readers together may keep
+/// one frame besides the newest: a reader that held two while it waited for the next was cut off
+/// and came back some 17 times a second.
+const V4L2_BUFFERS: u32 = 2 * MAX_HELD;
 
 /// The buffers a camera keeps to stream when the config does not say: half the pool's, at least
 /// two, and never more than the pool has. The frame ring holds the rest for readers, at most
@@ -805,9 +812,7 @@ fn open<R>(
                     (code, width, height, None, "configured")
                 };
             let mut config = StreamConfig::new(code, width, height);
-            if let Some(buffers) = settings.buffers {
-                config.buffers = buffers;
-            }
+            config.buffers = settings.buffers.unwrap_or(V4L2_BUFFERS);
             config.interval = settings
                 .fps_milli
                 .and_then(|fps| Interval::new(1_000, fps))
@@ -1959,6 +1964,13 @@ mod tests {
 #[cfg(test)]
 mod keep_tests {
     use super::*;
+
+    #[test]
+    fn a_reader_at_its_limit_and_the_driver_each_have_their_share_of_a_v4l2_cameras_buffers() {
+        let buffers = V4L2_BUFFERS as usize;
+        assert!(buffers - default_reserve(buffers) >= MAX_HELD as usize);
+        assert!(default_reserve(buffers) >= MAX_HELD as usize);
+    }
 
     #[test]
     fn the_default_reserve_is_half_the_pool_and_at_least_two() {

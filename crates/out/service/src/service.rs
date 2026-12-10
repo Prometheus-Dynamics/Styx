@@ -648,10 +648,13 @@ fn accept_readers(
     }
 }
 
+/// The frames one reader may hold at once.
+pub(crate) const MAX_HELD: u32 = 4;
+
 /// What each reader may hold of a camera's buffers at once. A reader over this is cut off by the
 /// producer (it reconnects). No time limit.
 const READER_LIMITS: Limits = Limits {
-    max_held: 4,
+    max_held: MAX_HELD,
     max_hold: None,
 };
 

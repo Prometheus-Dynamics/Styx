@@ -70,7 +70,7 @@
 //! height = 480
 //! format = "YUYV"        # V4L2 and libcamera: the pixel format's four-character code
 //! fps_milli = 30000
-//! buffers = 4            # V4L2 and libcamera: buffers requested
+//! buffers = 8            # V4L2 and libcamera: buffers requested (V4L2 default: 8)
 //! hardware_reserve = 4   # optional: pool buffers the camera keeps to stream (default: half, min 2);
 //!                        # all readers together may hold buffers - hardware_reserve - 1 frames older than the newest
 //!

@@ -381,3 +381,72 @@ fn a_camera_named_by_its_device_path_streams_under_that_name() {
     println!("proof: {id} streams {width}x{height}");
     service.shutdown();
 }
+
+/// A reader that holds as many frames as it may (four, the one it just took among them) takes
+/// frame after frame and is never cut off.
+/// (With four buffers asked of the driver, one that held two was cut off at its third frame, and
+/// came back some 17 times a second.)
+#[test]
+fn a_reader_holding_all_it_may_is_never_cut_off() {
+    const HELD: usize = 3;
+    let _guard = device_lock();
+    let Some(device) = vivid() else {
+        styx_frame::not_run::not_run(
+            "vivid",
+            "styx-service a reader at its limit",
+            "no vivid capture node on this machine",
+        );
+        return;
+    };
+    let id = Anchor::VideoNode(device.path.clone()).name();
+    let dir = tempfile::Builder::new()
+        .prefix("styx-v4l2-hold-")
+        .tempdir()
+        .expect("a scratch folder");
+    let text = format!(
+        "socket_dir = \"{}\"\nscan_ms = 100\n[camera.\"{id}\"]\nformat = \"YUYV\"\n\
+         width = 1280\nheight = 720\nfps_milli = 60000\n",
+        dir.path().display()
+    );
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(Nothing),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(One(device.path.clone())),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start the service");
+    let mut frames = reader(dir.path(), &id);
+    let mut held = std::collections::VecDeque::new();
+    let deadline = Instant::now() + WAIT;
+    let mut taken = 0;
+    while taken < 120 {
+        match frames.next_frame() {
+            Ok(Some(frame)) => {
+                taken += 1;
+                held.push_back(frame);
+                // Three stay held while the next is waited for: with it, four.
+                if held.len() > HELD {
+                    held.pop_front();
+                }
+            }
+            Ok(None) => {
+                assert!(Instant::now() < deadline, "{taken} frames in time");
+                let _ = frames.wait(Some(Duration::from_millis(5)));
+            }
+            Err(end) => panic!("cut off after {taken} frames: {end}"),
+        }
+    }
+    drop(held);
+    let listed = ask(service.control_socket(), "list");
+    assert!(
+        listed.iter().any(|l| l.contains(" reserve_cuts=0 ")),
+        "{listed:?}"
+    );
+    service.shutdown();
+}
