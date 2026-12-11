@@ -2,7 +2,7 @@
 //! against the per-pixel and per-block scalar oracle, and the integer DCT against the real one.
 
 use super::jpeg::*;
-use super::{ColorLayout, SimdBackend};
+use super::{ColorLayout, SimdBackend, strongest_backend};
 use std::vec::Vec;
 
 /// Deterministic random bytes.
@@ -39,9 +39,17 @@ fn colour_rows_match_the_per_pixel_oracle() {
             // One guard byte after each output row.
             let (mut yt, mut yb) = (vec![0xA7; width + 1], vec![0xA7; width + 1]);
             let (mut cb, mut cr) = (vec![0xA7; half + 1], vec![0xA7; half + 1]);
-            rgb_ycc420_rows(
+            let backend = rgb_ycc420_rows(
                 &top, &bottom, &mut yt, &mut yb, &mut cb, &mut cr, width, layout,
             );
+            let leaf = match strongest_backend() {
+                SimdBackend::Neon => cfg!(target_arch = "aarch64"),
+                SimdBackend::X86Avx2 => true,
+                _ => false,
+            };
+            if leaf && width >= 16 {
+                assert_eq!(backend, strongest_backend(), "{layout:?} width {width}");
+            }
             for x in 0..width {
                 let px = |row: &[u8]| (row[x * bpp + ro], row[x * bpp + go], row[x * bpp + bo]);
                 let ((r, g, b), (r2, g2, b2)) = (px(&top), px(&bottom));
@@ -68,6 +76,47 @@ fn colour_rows_match_the_per_pixel_oracle() {
                 [0xA7; 4],
                 "guard"
             );
+        }
+    }
+}
+
+/// Every value of each channel beside every other of the next: the sums' ends as well as their
+/// middle, through the vector step (16 pixels a row).
+#[test]
+fn colour_rows_match_the_oracle_for_every_value() {
+    for layout in LAYOUTS {
+        let bpp = layout.bytes_per_pixel();
+        let [ro, go, bo] = layout.rgb_offsets();
+        let mut row = [vec![0u8; 256 * bpp], vec![0u8; 256 * bpp]];
+        for (a, invert) in (0..=255u8).flat_map(|a| [(a, 0u8), (a, 0xFF)]) {
+            for (n, row) in row.iter_mut().enumerate() {
+                for x in 0..256 {
+                    let p = &mut row[x * bpp..][..bpp];
+                    p.fill(0x5A);
+                    (p[ro], p[go], p[bo]) = (a, (x as u8) ^ invert, a ^ invert ^ n as u8);
+                }
+            }
+            let (mut yt, mut yb) = ([0; 256], [0; 256]);
+            let (mut cb, mut cr) = ([0; 128], [0; 128]);
+            rgb_ycc420_rows(
+                &row[0], &row[1], &mut yt, &mut yb, &mut cb, &mut cr, 256, layout,
+            );
+            for x in 0..256 {
+                let px = |n: usize| {
+                    let p = &row[n][x * bpp..];
+                    luma(p[ro], p[go], p[bo])
+                };
+                assert_eq!((yt[x], yb[x]), (px(0), px(1)), "{layout:?} {a} {x}");
+            }
+            for i in 0..128 {
+                let sum = |o: usize| -> u32 {
+                    [2 * i, 2 * i + 1]
+                        .iter()
+                        .flat_map(|x| row.iter().map(move |r| u32::from(r[x * bpp + o])))
+                        .sum()
+                };
+                assert_eq!((cb[i], cr[i]), chroma(sum(ro), sum(go), sum(bo)), "{a} {i}");
+            }
         }
     }
 }

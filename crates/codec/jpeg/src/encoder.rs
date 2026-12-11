@@ -15,9 +15,9 @@
 
 use styx_codec_api::CodecError;
 use styx_format::{ColorRange, ColorSpace};
-use styx_simd::SimdBackend;
 use styx_simd::jfif::{JfifMatrix, jfif_chroma_row, jfif_luma_row};
-use styx_simd::jpeg::fdct_quant_band;
+use styx_simd::jpeg::{fdct_quant_band, rgb_ycc420_rows};
+use styx_simd::{ColorLayout, SimdBackend};
 
 use crate::entropy::{BitWriter, ByteSink, Fixed, HuffCodes};
 use crate::tables::{HUFF, ZIGZAG, quant_tables};
@@ -108,6 +108,76 @@ impl PlanarInput<'_> {
             ))
         }
     }
+}
+
+/// Packed colour pixels to encode ([`JpegEncoder::encode_rgb`]), their rows `stride` bytes apart.
+#[derive(Clone, Copy, Debug)]
+pub struct RgbInput<'a> {
+    pub pixels: &'a [u8],
+    /// Which bytes of a pixel are its red, green and blue.
+    pub layout: ColorLayout,
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+}
+
+impl RgbInput<'_> {
+    fn check(&self) -> Result<(), CodecError> {
+        let row = self.width * self.layout.bytes_per_pixel();
+        if (1..=65535).contains(&self.width)
+            && (1..=65535).contains(&self.height)
+            && self.stride >= row
+            && self.pixels.len() >= self.stride * (self.height - 1) + row
+        {
+            Ok(())
+        } else {
+            Err(CodecError::Rejected(
+                "jpeg input: size outside 1..=65535, or pixels smaller than their size".into(),
+            ))
+        }
+    }
+
+    /// MCU row `row` in the strips as the JPEG's own YCbCr, padded to `pw` by 16 pixels.
+    fn stage(&self, row: usize, pw: usize, strips: &mut [Vec<u8>; 3]) {
+        let (w, h) = (self.width, self.height);
+        let (cw, pcw) = (w.div_ceil(2), pw / 2);
+        let [ys, cbs, crs] = strips;
+        for r in 0..8 {
+            let first = 2 * (8 * row + r);
+            if first >= h {
+                // Past the last row: the one above again.
+                ys.copy_within((2 * r - 1) * pw..2 * r * pw, 2 * r * pw);
+                ys.copy_within((2 * r - 1) * pw..2 * r * pw, (2 * r + 1) * pw);
+                for c in [&mut *cbs, &mut *crs] {
+                    c.copy_within((r - 1) * pcw..r * pcw, r * pcw);
+                }
+                continue;
+            }
+            let pixels = |y: usize| &self.pixels[y * self.stride..];
+            let (top, bottom) = ys[2 * r * pw..][..2 * pw].split_at_mut(pw);
+            let (cb, cr) = (&mut cbs[r * pcw..][..pcw], &mut crs[r * pcw..][..pcw]);
+            rgb_ycc420_rows(
+                pixels(first),
+                pixels((first + 1).min(h - 1)),
+                top,
+                bottom,
+                cb,
+                cr,
+                w,
+                self.layout,
+            );
+            pad_row(top, w);
+            pad_row(bottom, w);
+            pad_row(cb, cw);
+            pad_row(cr, cw);
+        }
+    }
+}
+
+/// What [`JpegEncoder::run`] codes.
+pub(crate) enum Input<'a> {
+    Planar(&'a PlanarInput<'a>),
+    Rgb(&'a RgbInput<'a>),
 }
 
 /// Where the blocks of an image are, for [`JpegEncoder::encode_blocks`]: `width` blocks a row,
@@ -230,7 +300,7 @@ impl JpegEncoder {
     /// Encodes `input` into `out` (cleared first; its capacity reused).
     pub fn encode(&mut self, input: &PlanarInput<'_>, out: &mut Vec<u8>) -> Result<(), CodecError> {
         out.clear();
-        self.run(input, out)
+        self.run(Input::Planar(input), out)
     }
 
     /// Encodes `input` into the start of `out`, returning the bytes written. Fails, writing
@@ -241,9 +311,21 @@ impl JpegEncoder {
         out: &mut [u8],
     ) -> Result<usize, CodecError> {
         let mut sink = Fixed::new(out);
-        self.run(input, &mut sink)?;
+        self.run(Input::Planar(input), &mut sink)?;
         sink.written()
             .ok_or_else(|| CodecError::Rejected("the JPEG does not fit the output buffer".into()))
+    }
+
+    /// Encodes `input` into `out` (cleared first; its capacity reused), converting 16 of its rows
+    /// at a time to a JPEG's 4:2:0 YCbCr. The bytes are those [`Self::encode`] gives for the planes
+    /// [`rgb_ycc420_rows`] makes of it. [`Self::set_source`] does not bear on it.
+    pub fn encode_rgb(
+        &mut self,
+        input: &RgbInput<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        out.clear();
+        self.run(Input::Rgb(input), out)
     }
 
     /// Codes blocks computed elsewhere with [`Self::quant`], laid out as [`CoefficientGrid`]
@@ -291,12 +373,19 @@ impl JpegEncoder {
     /// Writes the JPEG of `input` to `sink` (the codec adapter's path, into a frame's plane).
     pub(crate) fn run<S: ByteSink>(
         &mut self,
-        input: &PlanarInput<'_>,
+        input: Input<'_>,
         sink: &mut S,
     ) -> Result<(), CodecError> {
-        input.check()?;
-        let (w, h) = input.size();
-        let gray = input.is_gray();
+        let ((w, h), gray) = match input {
+            Input::Planar(i) => {
+                i.check()?;
+                (i.size(), i.is_gray())
+            }
+            Input::Rgb(i) => {
+                i.check()?;
+                ((i.width, i.height), false)
+            }
+        };
         // MCU: 16x16 (four luma blocks, one each of Cb and Cr) or 8x8 grey.
         let mcu = if gray { 8 } else { 16 };
         let (pw, rows) = (w.next_multiple_of(mcu), h.div_ceil(mcu));
@@ -319,11 +408,19 @@ impl JpegEncoder {
         let mut preds = [0i16; 3];
         let mut bits = BitWriter::new(&mut *sink);
         for row in 0..rows {
-            stage_row(input, row, pw, convert.is_some(), &mut self.strips);
-            if let Some(matrix) = &convert {
-                convert_row(gray, pw, matrix, &mut self.strips);
-            }
-            let samples = row_samples(input, row, pw, convert.is_some(), &self.strips);
+            let samples = match input {
+                Input::Planar(input) => {
+                    stage_row(input, row, pw, convert.is_some(), &mut self.strips);
+                    if let Some(matrix) = &convert {
+                        convert_row(gray, pw, matrix, &mut self.strips);
+                    }
+                    row_samples(input, row, pw, convert.is_some(), &self.strips)
+                }
+                Input::Rgb(input) => {
+                    input.stage(row, pw, &mut self.strips);
+                    strip_samples(pw, &self.strips)
+                }
+            };
             let [yq, cq] = &self.quant;
             let luma = samples.luma;
             let mut backend = SimdBackend::Scalar;
@@ -516,6 +613,18 @@ fn convert_row(gray: bool, pw: usize, matrix: &JfifMatrix, strips: &mut [Vec<u8>
     }
     if !gray {
         jfif_chroma_row(cbs, crs, matrix);
+    }
+}
+
+/// The colour samples of an MCU row that is all in the strips.
+fn strip_samples(pw: usize, strips: &[Vec<u8>; 3]) -> RowSamples<'_> {
+    let at = |c: usize, stride: usize| Samples {
+        data: &strips[c],
+        stride,
+    };
+    RowSamples {
+        luma: at(0, pw),
+        chroma: Some([at(1, pw / 2), at(2, pw / 2)]),
     }
 }
 

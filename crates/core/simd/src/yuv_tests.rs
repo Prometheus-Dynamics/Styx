@@ -35,7 +35,7 @@ fn has_leaf() -> bool {
         || has_rvv()
 }
 
-/// The three rows over `y`, `u`, `v` (one chroma per pixel pair) against the oracle.
+/// The three rows, in both byte orders, over `y`, `u`, `v` (one chroma per pixel pair) against the oracle.
 fn check(y: &[u8], u: &[u8], v: &[u8], m: &YuvMatrix, vector: &mut bool) {
     let width = y.len();
     let want: Vec<u8> = (0..width)
@@ -46,12 +46,45 @@ fn check(y: &[u8], u: &[u8], v: &[u8], m: &YuvMatrix, vector: &mut bool) {
         .flat_map(|p| [y[2 * p], u[p], *y.get(2 * p + 1).unwrap_or(&0), v[p]])
         .collect();
     type Row<'a> = Box<dyn Fn(&mut [u8]) -> SimdBackend + 'a>;
-    let rows: [(&str, Row); 3] = [
-        ("nv12", Box::new(|d| nv12_rgb_row(y, &uv, d, width, m))),
-        ("i420", Box::new(|d| i420_rgb_row(y, u, v, d, width, m))),
-        ("yuyv", Box::new(|d| yuyv_rgb_row(&yuyv, d, width, m))),
+    let bgr: Vec<u8> = want
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b]| [b, g, r])
+        .collect();
+    let rows: [(&str, &[u8], Row); 6] = [
+        (
+            "nv12",
+            &want,
+            Box::new(|d| nv12_rgb_row(y, &uv, d, width, m)),
+        ),
+        (
+            "nv12 bgr",
+            &bgr,
+            Box::new(|d| nv12_bgr_row(y, &uv, d, width, m)),
+        ),
+        (
+            "i420",
+            &want,
+            Box::new(|d| i420_rgb_row(y, u, v, d, width, m)),
+        ),
+        (
+            "i420 bgr",
+            &bgr,
+            Box::new(|d| i420_bgr_row(y, u, v, d, width, m)),
+        ),
+        (
+            "yuyv",
+            &want,
+            Box::new(|d| yuyv_rgb_row(&yuyv, d, width, m)),
+        ),
+        (
+            "yuyv bgr",
+            &bgr,
+            Box::new(|d| yuyv_bgr_row(&yuyv, d, width, m)),
+        ),
     ];
-    for (name, row) in rows {
+    for (name, want, row) in rows {
         let mut got = vec![GUARD; width * 3 + 64];
         *vector |= row(&mut got[..width * 3]) != SimdBackend::Scalar;
         assert_eq!(got[..width * 3], want[..], "{name}: width {width}, {m:?}");

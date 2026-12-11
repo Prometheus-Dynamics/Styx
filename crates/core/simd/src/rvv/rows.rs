@@ -535,3 +535,39 @@ pub(super) unsafe fn yuyv_rgb(src: &[u8], dst: &mut [u8], pairs: usize, m: &YuvM
         )
     });
 }
+
+/// NV21 → RGB24 over pixel pairs.
+pub(super) unsafe fn nv21_rgb(y: &[u8], vu: &[u8], dst: &mut [u8], pairs: usize, m: &YuvMatrix) {
+    let (s, c, d) = (y.as_ptr(), vu.as_ptr(), dst.as_mut_ptr());
+    // SAFETY: `n <= left` pairs after `i` remain in every row (the module).
+    strips(pairs, |i, left| unsafe {
+        yuv_rgb_strip!(left, s.add(2 * i), d.add(6 * i), m, [
+            "vlseg2e8.v v4, ({c})",
+            "vlseg2e8.v v6, ({s})",
+            "vmv1r.v v0, v6",
+            "vmv1r.v v1, v5",
+            "vmv1r.v v2, v7",
+            "vmv1r.v v3, v4",
+        ], c = in(reg) c.add(2 * i))
+    });
+}
+
+/// YVYU → RGB24 over pixel pairs.
+pub(super) unsafe fn yvyu_rgb(src: &[u8], dst: &mut [u8], pairs: usize, m: &YuvMatrix) {
+    let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
+    // SAFETY: `n <= left` pairs after `i` remain in both rows (the module).
+    strips(pairs, |i, left| unsafe {
+        yuv_rgb_strip!(
+            left,
+            s.add(4 * i),
+            d.add(6 * i),
+            m,
+            [
+                "vlseg4e8.v v0, ({s})",
+                "vmv1r.v v4, v1",
+                "vmv1r.v v1, v3",
+                "vmv1r.v v3, v4",
+            ]
+        )
+    });
+}

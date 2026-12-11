@@ -143,3 +143,56 @@ pub(crate) unsafe fn yuyv_rgb_avx2(
     }
     width / 16 * 16
 }
+
+/// The bytes of each pair, swapped.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn swapped(v: __m128i) -> __m128i {
+    _mm_or_si128(_mm_slli_epi16::<8>(v), _mm_srli_epi16::<8>(v))
+}
+
+/// # Safety
+/// AVX2 must be available; the rows hold `width` pixels.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn nv21_rgb_avx2(
+    y: &[u8],
+    vu: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &YuvMatrix,
+) -> usize {
+    let f = Factors::of(m);
+    for i in 0..width / 16 {
+        // SAFETY: step `i` is pixels 16i..16i+16: 16 bytes of `y` and of `vu`, 48 of `dst`.
+        unsafe {
+            let luma = _mm_loadu_si128(y.as_ptr().add(16 * i).cast());
+            let chroma = _mm_loadu_si128(vu.as_ptr().add(16 * i).cast());
+            step(luma, swapped(chroma), dst.as_mut_ptr().add(48 * i), &f);
+        }
+    }
+    width / 16 * 16
+}
+
+/// # Safety
+/// AVX2 must be available; the rows hold `width` pixels.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn yvyu_rgb_avx2(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &YuvMatrix,
+) -> usize {
+    let f = Factors::of(m);
+    let even = _mm_set1_epi16(0xFF);
+    for i in 0..width / 16 {
+        // SAFETY: step `i` is pixels 16i..16i+16: 32 bytes of `src`, 48 of `dst`.
+        unsafe {
+            let a = _mm_loadu_si128(src.as_ptr().add(32 * i).cast());
+            let b = _mm_loadu_si128(src.as_ptr().add(32 * i + 16).cast());
+            let luma = _mm_packus_epi16(_mm_and_si128(a, even), _mm_and_si128(b, even));
+            let chroma = _mm_packus_epi16(_mm_srli_epi16::<8>(a), _mm_srli_epi16::<8>(b));
+            step(luma, swapped(chroma), dst.as_mut_ptr().add(48 * i), &f);
+        }
+    }
+    width / 16 * 16
+}

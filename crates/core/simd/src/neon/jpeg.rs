@@ -10,6 +10,8 @@
 
 use core::arch::aarch64::*;
 
+use crate::ColorLayout;
+
 /// Exact 8x8 `i16` in-register transpose across eight `int16x8_t` vectors (24 NEON instructions).
 #[inline]
 #[target_feature(enable = "neon")]
@@ -316,6 +318,134 @@ pub(crate) unsafe fn fdct_quant_neon(
                 let qlo = quant4(flo, half_lo[v], recip_lo[v]);
                 let qhi = quant4(fhi, half_hi[v], recip_hi[v]);
                 vst1q_s16(dst_base.add(8 * v), vcombine_s16(qlo, qhi));
+            }
+        }
+    }
+}
+
+/// 16 pixels of 3 (or, with `X32`, 4) bytes at `src`, as their first three bytes.
+///
+/// # Safety
+/// `src` holds them.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn load<const X32: bool>(src: *const u8) -> [uint8x16_t; 3] {
+    // SAFETY: the caller's 16 pixels.
+    unsafe {
+        if X32 {
+            let p = vld4q_u8(src);
+            [p.0, p.1, p.2]
+        } else {
+            let p = vld3q_u8(src);
+            [p.0, p.1, p.2]
+        }
+    }
+}
+
+/// The luma of 16 pixels ([`crate::jpeg::luma`]).
+#[inline]
+#[target_feature(enable = "neon")]
+fn luma([r, g, b]: [uint8x16_t; 3]) -> uint8x16_t {
+    let low = |v| vmovl_u8(vget_low_u8(v));
+    let high = |v| vmovl_high_u8(v);
+    let eight = |r: uint16x8_t, g: uint16x8_t, b: uint16x8_t| {
+        let lo = vmull_n_u16(vget_low_u16(r), 19595);
+        let lo = vmlal_n_u16(lo, vget_low_u16(g), 38470);
+        let lo = vmlal_n_u16(lo, vget_low_u16(b), 7471);
+        let hi = vmull_high_n_u16(r, 19595);
+        let hi = vmlal_high_n_u16(hi, g, 38470);
+        let hi = vmlal_high_n_u16(hi, b, 7471);
+        // The narrowing rounds by 2^15 and shifts by 16.
+        vmovn_u16(vrshrn_high_n_u32::<16>(vrshrn_n_u32::<16>(lo), hi))
+    };
+    vcombine_u8(
+        eight(low(r), low(g), low(b)),
+        eight(high(r), high(g), high(b)),
+    )
+}
+
+/// One chroma of eight blocks from their channel sums: `(2^15 a - k1 b - k2 c + bias) >> 18`
+/// ([`crate::jpeg::chroma`]).
+#[inline]
+#[target_feature(enable = "neon")]
+fn chroma(a: int16x8_t, b: int16x8_t, k1: i16, c: int16x8_t, k2: i16) -> uint8x8_t {
+    let bias = vdupq_n_s32((128 << 18) + (1 << 17) - 1);
+    let lo = vshll_n_s16::<15>(vget_low_s16(a));
+    let lo = vmlsl_n_s16(lo, vget_low_s16(b), k1);
+    let lo = vmlsl_n_s16(lo, vget_low_s16(c), k2);
+    let hi = vshll_high_n_s16::<15>(a);
+    let hi = vmlsl_high_n_s16(hi, b, k1);
+    let hi = vmlsl_high_n_s16(hi, c, k2);
+    // The sums' high halves (a shift of 16, with the bias), then the last two bits of it.
+    let v = vaddhn_high_s32(vaddhn_s32(lo, bias), hi, bias);
+    vshrn_n_u16::<2>(vreinterpretq_u16_s16(v))
+}
+
+/// [`crate::jpeg::rgb_ycc420_rows`], 16 pixels a step of pixels of 4 bytes with `X32`, else 3,
+/// in B, G, R order with `BGR`. Returns the pixels done.
+///
+/// # Safety
+/// NEON must be available; the rows hold `width` pixels, and the chroma rows half as many.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "neon")]
+unsafe fn rgb_ycc420_order<const X32: bool, const BGR: bool>(
+    top: &[u8],
+    bottom: &[u8],
+    y_top: &mut [u8],
+    y_bottom: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    width: usize,
+) -> usize {
+    let step = if X32 { 64 } else { 48 };
+    for i in 0..width / 16 {
+        // SAFETY: step `i` is pixels 16i..16i+16 of each row, and 8 of each chroma row.
+        unsafe {
+            let mut above = load::<X32>(top.as_ptr().add(step * i));
+            let mut below = load::<X32>(bottom.as_ptr().add(step * i));
+            if BGR {
+                above.reverse();
+                below.reverse();
+            }
+            vst1q_u8(y_top.as_mut_ptr().add(16 * i), luma(above));
+            vst1q_u8(y_bottom.as_mut_ptr().add(16 * i), luma(below));
+            let sum = |c: usize| vreinterpretq_s16_u16(vpadalq_u8(vpaddlq_u8(above[c]), below[c]));
+            let (r, g, b) = (sum(0), sum(1), sum(2));
+            vst1_u8(cb.as_mut_ptr().add(8 * i), chroma(b, r, 11059, g, 21709));
+            vst1_u8(cr.as_mut_ptr().add(8 * i), chroma(r, g, 27439, b, 5329));
+        }
+    }
+    width / 16 * 16
+}
+
+/// # Safety
+/// As [`rgb_ycc420_order`], with pixels of `layout`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn rgb_ycc420(
+    top: &[u8],
+    bottom: &[u8],
+    y_top: &mut [u8],
+    y_bottom: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    width: usize,
+    layout: ColorLayout,
+) -> usize {
+    // SAFETY: the caller's.
+    unsafe {
+        match layout {
+            ColorLayout::Rgb24 => {
+                rgb_ycc420_order::<false, false>(top, bottom, y_top, y_bottom, cb, cr, width)
+            }
+            ColorLayout::Bgr24 => {
+                rgb_ycc420_order::<false, true>(top, bottom, y_top, y_bottom, cb, cr, width)
+            }
+            ColorLayout::Rgba32 => {
+                rgb_ycc420_order::<true, false>(top, bottom, y_top, y_bottom, cb, cr, width)
+            }
+            ColorLayout::Bgra32 => {
+                rgb_ycc420_order::<true, true>(top, bottom, y_top, y_bottom, cb, cr, width)
             }
         }
     }

@@ -12,3 +12,5 @@ mod frames;
 mod policy;
 #[path = "reference_bytes.rs"]
 mod reference_bytes;
+#[path = "rgb.rs"]
+mod rgb;

@@ -373,6 +373,17 @@ impl YuvMatrix {
         }
     }
 
+    /// The matrix that gives blue, green, red when `u` and `v` are given the other way round.
+    pub(crate) const fn for_bgr(self) -> Self {
+        Self {
+            r_v: self.b_u,
+            g_u: self.g_v,
+            g_v: self.g_u,
+            b_u: self.r_v,
+            ..self
+        }
+    }
+
     /// One pixel.
     #[inline(always)]
     pub fn rgb(&self, y: u8, u: u8, v: u8) -> [u8; 3] {
@@ -395,6 +406,19 @@ pub fn nv12_rgb_row(y: &[u8], uv: &[u8], dst: &mut [u8], width: usize, m: &YuvMa
         .enumerate()
     {
         *d = m.rgb(l, uv[i / 2 * 2], uv[i / 2 * 2 + 1]);
+    }
+}
+
+/// NV21 (NV12 with each pair the other way round) → RGB24.
+pub fn nv21_rgb_row(y: &[u8], vu: &[u8], dst: &mut [u8], width: usize, m: &YuvMatrix) {
+    for (i, (d, &l)) in dst[..width * 3]
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(&y[..width])
+        .enumerate()
+    {
+        *d = m.rgb(l, vu[i / 2 * 2 + 1], vu[i / 2 * 2]);
     }
 }
 
@@ -422,5 +446,18 @@ pub fn yuyv_rgb_row(src: &[u8], dst: &mut [u8], width: usize, m: &YuvMatrix) {
     {
         let g = &src[i / 2 * 4..][..4];
         *d = m.rgb(g[i % 2 * 2], g[1], g[3]);
+    }
+}
+
+/// YVYU → RGB24: `width.div_ceil(2)` 4-byte Y0 V Y1 U groups.
+pub fn yvyu_rgb_row(src: &[u8], dst: &mut [u8], width: usize, m: &YuvMatrix) {
+    for (i, d) in dst[..width * 3]
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let g = &src[i / 2 * 4..][..4];
+        *d = m.rgb(g[i % 2 * 2], g[3], g[1]);
     }
 }

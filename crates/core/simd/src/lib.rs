@@ -425,6 +425,48 @@ pub fn yuyv_rgb_row(src: &[u8], dst: &mut [u8], width: usize, m: &YuvMatrix) -> 
     })
 }
 
+/// NV12 → BGR24: [`nv12_rgb_row`] with each pixel's bytes as B, G, R.
+pub fn nv12_bgr_row(
+    y: &[u8],
+    uv: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &YuvMatrix,
+) -> SimdBackend {
+    let (y, uv, dst) = (
+        &y[..width],
+        &uv[..width.div_ceil(2) * 2],
+        &mut dst[..width * 3],
+    );
+    let m = &m.for_bgr();
+    let outcome = leaf!(nv21_rgb_row(y, uv, dst, width, m));
+    finish(outcome, width, |d, n| {
+        scalar::nv21_rgb_row(&y[d..], &uv[d..], &mut dst[d * 3..], n, m)
+    })
+}
+
+/// I420 → BGR24: [`i420_rgb_row`] with each pixel's bytes as B, G, R.
+pub fn i420_bgr_row(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &YuvMatrix,
+) -> SimdBackend {
+    i420_rgb_row(y, v, u, dst, width, &m.for_bgr())
+}
+
+/// YUYV → BGR24: [`yuyv_rgb_row`] with each pixel's bytes as B, G, R.
+pub fn yuyv_bgr_row(src: &[u8], dst: &mut [u8], width: usize, m: &YuvMatrix) -> SimdBackend {
+    let (src, dst) = (&src[..width.div_ceil(2) * 4], &mut dst[..width * 3]);
+    let m = &m.for_bgr();
+    let outcome = leaf!(yvyu_rgb_row(src, dst, width, m));
+    finish(outcome, width, |d, n| {
+        scalar::yvyu_rgb_row(&src[d * 2..], &mut dst[d * 3..], n, m)
+    })
+}
+
 /// 2x2 box average of two rows into `width` outputs.
 pub fn box2_row(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usize) -> SimdBackend {
     let (top, bottom, dst) = (&top[..width * 2], &bottom[..width * 2], &mut dst[..width]);

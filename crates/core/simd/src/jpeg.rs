@@ -1,6 +1,6 @@
 //! The arithmetic of a baseline JPEG encoder: JFIF colour (RGB to YCbCr 4:2:0) and the forward
 //! DCT with quantisation of 8x8 blocks, in exact integer arithmetic. The scalar functions here
-//! are the oracle; every vector leaf (RVV) and the GPU's shader (`styx-gpuisp`) give the same
+//! are the oracle; every vector leaf (NEON, AVX2, RVV) and the GPU's shader (`styx-gpuisp`) give the same
 //! bytes and coefficients.
 //!
 //! Colour (full-range BT.601, as JFIF has it), with `Rs`, `Gs`, `Bs` the sums of a 2x2 block:
@@ -83,25 +83,38 @@ pub fn rgb_ycc420_rows(
     layout: ColorLayout,
 ) -> SimdBackend {
     let bpp = layout.bytes_per_pixel();
+    let (top, bottom) = (&top[..width * bpp], &bottom[..width * bpp]);
+    let (y_top, y_bottom) = (&mut y_top[..width], &mut y_bottom[..width]);
+    let (cb, cr) = (&mut cb[..width.div_ceil(2)], &mut cr[..width.div_ceil(2)]);
+    // The pixel pairs a vector leaf did.
     #[allow(unused_mut)]
-    let mut done = 0;
-    #[allow(unused_mut)]
-    let mut backend = SimdBackend::Scalar;
-    #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
-    let pairs = width / 2;
-    #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
-    if let Some(b) = super::rvv::jpeg::rgb_ycc420(
-        &top[..pairs * 2 * bpp],
-        &bottom[..pairs * 2 * bpp],
-        &mut y_top[..pairs * 2],
-        &mut y_bottom[..pairs * 2],
-        &mut cb[..pairs],
-        &mut cr[..pairs],
-        pairs,
-        layout,
-    ) {
-        (done, backend) = (pairs, b);
+    let mut leaf: Option<(SimdBackend, usize)> = None;
+    if super::vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            leaf = super::neon::rgb_ycc420(top, bottom, y_top, y_bottom, cb, cr, width, layout);
+        }
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            leaf = super::x86::rgb_ycc420(top, bottom, y_top, y_bottom, cb, cr, width, layout);
+        }
+        #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
+        {
+            let pairs = width / 2;
+            leaf = super::rvv::jpeg::rgb_ycc420(
+                &top[..pairs * 2 * bpp],
+                &bottom[..pairs * 2 * bpp],
+                &mut y_top[..pairs * 2],
+                &mut y_bottom[..pairs * 2],
+                &mut cb[..pairs],
+                &mut cr[..pairs],
+                pairs,
+                layout,
+            )
+            .map(|b| (b, pairs));
+        }
     }
+    let (backend, done) = leaf.unwrap_or((SimdBackend::Scalar, 0));
     let [ro, go, bo] = layout.rgb_offsets();
     for i in done..width.div_ceil(2) {
         let (mut rs, mut gs, mut bs) = (0, 0, 0);

@@ -157,3 +157,44 @@ pub(crate) unsafe fn yuyv_rgb(src: &[u8], dst: &mut [u8], width: usize, m: &YuvM
     }
     width / 16 * 16
 }
+
+/// # Safety
+/// NEON must be available; the rows hold `width` pixels.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn nv21_rgb(
+    y: &[u8],
+    vu: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &YuvMatrix,
+) -> usize {
+    let f = Factors::of(m);
+    for i in 0..width / 16 {
+        // SAFETY: step `i` is pixels 16i..16i+16: 16 bytes of `y` and of `vu`, 48 of `dst`.
+        unsafe {
+            let c = vld2_u8(vu.as_ptr().add(16 * i));
+            let luma = vld1q_u8(y.as_ptr().add(16 * i));
+            step(luma, c.1, c.0, dst.as_mut_ptr().add(48 * i), &f);
+        }
+    }
+    width / 16 * 16
+}
+
+/// # Safety
+/// NEON must be available; the rows hold `width` pixels.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn yvyu_rgb(src: &[u8], dst: &mut [u8], width: usize, m: &YuvMatrix) -> usize {
+    let f = Factors::of(m);
+    for i in 0..width / 16 {
+        // SAFETY: step `i` is pixels 16i..16i+16: 32 bytes of `src`, 48 of `dst`.
+        unsafe {
+            let p = vld4_u8(src.as_ptr().add(32 * i));
+            let luma = vzipq_u8(
+                vcombine_u8(p.0, vdup_n_u8(0)),
+                vcombine_u8(p.2, vdup_n_u8(0)),
+            );
+            step(luma.0, p.3, p.1, dst.as_mut_ptr().add(48 * i), &f);
+        }
+    }
+    width / 16 * 16
+}

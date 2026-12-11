@@ -210,3 +210,24 @@ pub(super) fn yuyv_rgb_row(
     // SAFETY: `available` detected NEON on this CPU, and the steps are sized for `width` pixels.
     blocks(width, 16, |n| unsafe { rows::yuyv_rgb(src, dst, n, m) })
 }
+
+pub(super) fn nv21_rgb_row(
+    y: &[u8],
+    vu: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `available` detected NEON on this CPU, and the steps are sized for `width` pixels.
+    blocks(width, 16, |n| unsafe { rows::nv21_rgb(y, vu, dst, n, m) })
+}
+
+pub(super) fn yvyu_rgb_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `available` detected NEON on this CPU, and the steps are sized for `width` pixels.
+    blocks(width, 16, |n| unsafe { rows::yvyu_rgb(src, dst, n, m) })
+}

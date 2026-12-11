@@ -211,3 +211,41 @@ pub(super) fn yuyv_rgb_row(
     // SAFETY: NEON is always available on AArch64; the dispatcher sized the rows for `width`.
     done(unsafe { yuv::yuyv_rgb(src, dst, width, m) })
 }
+
+pub(super) fn nv21_rgb_row(
+    y: &[u8],
+    vu: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; the dispatcher sized the rows for `width`.
+    done(unsafe { yuv::nv21_rgb(y, vu, dst, width, m) })
+}
+
+pub(super) fn yvyu_rgb_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; the dispatcher sized the rows for `width`.
+    done(unsafe { yuv::yvyu_rgb(src, dst, width, m) })
+}
+
+/// The pixel pairs done.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rgb_ycc420(
+    top: &[u8],
+    bottom: &[u8],
+    y_top: &mut [u8],
+    y_bottom: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    width: usize,
+    layout: super::ColorLayout,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; the dispatcher sized the rows for `width`.
+    let pixels = unsafe { jpeg::rgb_ycc420(top, bottom, y_top, y_bottom, cb, cr, width, layout) };
+    done(pixels / 2)
+}

@@ -403,3 +403,55 @@ pub(super) fn yuyv_rgb_row(
     }
     None
 }
+
+pub(super) fn nv21_rgb_row(
+    y: &[u8],
+    vu: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above, and the dispatcher sized the rows for `width` pixels.
+        return done(SimdBackend::X86Avx2, unsafe {
+            yuv::nv21_rgb_avx2(y, vu, dst, width, m)
+        });
+    }
+    None
+}
+
+pub(super) fn yvyu_rgb_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &super::YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above, and the dispatcher sized the rows for `width` pixels.
+        return done(SimdBackend::X86Avx2, unsafe {
+            yuv::yvyu_rgb_avx2(src, dst, width, m)
+        });
+    }
+    None
+}
+
+/// The pixel pairs done.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rgb_ycc420(
+    top: &[u8],
+    bottom: &[u8],
+    y_top: &mut [u8],
+    y_bottom: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    width: usize,
+    layout: super::ColorLayout,
+) -> Option<(SimdBackend, usize)> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above, and the dispatcher sized the rows for `width` pixels.
+        let pixels =
+            unsafe { jpeg::rgb_ycc420_avx2(top, bottom, y_top, y_bottom, cb, cr, width, layout) };
+        return done(SimdBackend::X86Avx2, pixels / 2);
+    }
+    None
+}

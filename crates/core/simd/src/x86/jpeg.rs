@@ -10,6 +10,9 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+use super::jfif::{bytes, pair, words};
+use crate::ColorLayout;
+
 /// Exact 8x8 `i32` in-register transpose across eight 256-bit AVX2 vectors.
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -208,4 +211,151 @@ pub(crate) unsafe fn fdct_quant_avx2(
             }
         }
     }
+}
+
+/// `GATHER[o][c]`: the shuffle that takes channel `c` of 16 pixels of `BPP` bytes from the `o`th
+/// 16 of their bytes (nothing, from those past the pixels).
+const fn gather(bpp: usize, offsets: [usize; 3]) -> [[[u8; 16]; 3]; 4] {
+    let mut masks = [[[0x80; 16]; 3]; 4];
+    let mut c = 0;
+    while c < 3 {
+        let mut i = 0;
+        while i < 16 {
+            let at = i * bpp + offsets[c];
+            masks[at / 16][c][i] = (at % 16) as u8;
+            i += 1;
+        }
+        c += 1;
+    }
+    masks
+}
+
+/// [`gather`] of each layout.
+static GATHER: [[[[u8; 16]; 3]; 4]; 4] = {
+    let layouts = [
+        ColorLayout::Rgb24,
+        ColorLayout::Bgr24,
+        ColorLayout::Rgba32,
+        ColorLayout::Bgra32,
+    ];
+    let mut all = [[[[0; 16]; 3]; 4]; 4];
+    let mut i = 0;
+    while i < 4 {
+        all[i] = gather(layouts[i].bytes_per_pixel(), layouts[i].rgb_offsets());
+        i += 1;
+    }
+    all
+};
+
+/// The R, G and B of 16 pixels of `bpp` bytes at `src`.
+///
+/// # Safety
+/// `src` holds them.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load(src: *const u8, bpp: usize, masks: &[[[u8; 16]; 3]; 4]) -> [__m128i; 3] {
+    let mut rgb = [_mm_setzero_si128(); 3];
+    for (o, masks) in masks[..bpp].iter().enumerate() {
+        // SAFETY: the `o`th 16 of the pixels' `16 bpp` bytes, and 16-byte arrays.
+        unsafe {
+            let v = _mm_loadu_si128(src.add(16 * o).cast());
+            for (c, m) in rgb.iter_mut().zip(masks) {
+                let m = _mm_loadu_si128(m.as_ptr().cast());
+                *c = _mm_or_si128(*c, _mm_shuffle_epi8(v, m));
+            }
+        }
+    }
+    rgb
+}
+
+/// The luma of 16 pixels ([`crate::jpeg::luma`]), green's factor in two halves.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn luma(rgb: [__m128i; 3]) -> __m128i {
+    let [r, g, b] = rgb.map(|v| _mm256_cvtepu8_epi16(v));
+    let (rg, gb) = (pair(19595, 19235), pair(19235, 7471));
+    let half = _mm256_set1_epi32(1 << 15);
+    let sum = |x: __m256i, y: __m256i| {
+        let s = _mm256_add_epi32(_mm256_madd_epi16(x, rg), _mm256_madd_epi16(y, gb));
+        _mm256_add_epi32(s, half)
+    };
+    bytes(words::<16>(
+        sum(_mm256_unpacklo_epi16(r, g), _mm256_unpacklo_epi16(g, b)),
+        sum(_mm256_unpackhi_epi16(r, g), _mm256_unpackhi_epi16(g, b)),
+    ))
+}
+
+/// The eight 32-bit `a[i] x + b[i] y` of words `a` and `b`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn weigh(a: __m128i, b: __m128i, (x, y): (i16, i16)) -> __m256i {
+    let pairs = _mm256_set_m128i(_mm_unpackhi_epi16(a, b), _mm_unpacklo_epi16(a, b));
+    _mm256_madd_epi16(pairs, pair(x, y))
+}
+
+/// Eight 32-bit sums with the chroma's bias, shifted right by 18, as bytes.
+///
+/// # Safety
+/// `dst` takes 8 bytes.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn put_chroma(sum: __m256i, dst: *mut u8) {
+    let bias = _mm256_set1_epi32((128 << 18) + (1 << 17) - 1);
+    let v = _mm256_srai_epi32::<18>(_mm256_add_epi32(sum, bias));
+    let v = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    // SAFETY: the caller's 8 bytes.
+    unsafe { _mm_storel_epi64(dst.cast(), _mm_packus_epi16(v, v)) };
+}
+
+/// [`crate::jpeg::rgb_ycc420_rows`], 16 pixels a step. Returns the pixels done.
+///
+/// # Safety
+/// AVX2 must be available; the rows hold `width` pixels of `layout`, and the chroma rows half as
+/// many.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn rgb_ycc420_avx2(
+    top: &[u8],
+    bottom: &[u8],
+    y_top: &mut [u8],
+    y_bottom: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    width: usize,
+    layout: ColorLayout,
+) -> usize {
+    let bpp = layout.bytes_per_pixel();
+    let masks = &GATHER[match layout {
+        ColorLayout::Rgb24 => 0,
+        ColorLayout::Bgr24 => 1,
+        ColorLayout::Rgba32 => 2,
+        ColorLayout::Bgra32 => 3,
+    }];
+    let ones = _mm_set1_epi8(1);
+    for i in 0..width / 16 {
+        // SAFETY: step `i` is pixels 16i..16i+16 of each row, and 8 of each chroma row.
+        unsafe {
+            let above = load(top.as_ptr().add(16 * bpp * i), bpp, masks);
+            let below = load(bottom.as_ptr().add(16 * bpp * i), bpp, masks);
+            _mm_storeu_si128(y_top.as_mut_ptr().add(16 * i).cast(), luma(above));
+            _mm_storeu_si128(y_bottom.as_mut_ptr().add(16 * i).cast(), luma(below));
+            let sum = |c: usize| {
+                _mm_add_epi16(
+                    _mm_maddubs_epi16(above[c], ones),
+                    _mm_maddubs_epi16(below[c], ones),
+                )
+            };
+            let (r, g, b) = (sum(0), sum(1), sum(2));
+            let zero = _mm_setzero_si128();
+            // 2^15 does not fit a word: -2^15 of the sum's negative.
+            let less = |v| _mm_sub_epi16(zero, v);
+            let blue = weigh(less(b), zero, (i16::MIN, 0));
+            let red = weigh(less(r), zero, (i16::MIN, 0));
+            let cbs = _mm256_add_epi32(weigh(r, g, (-11059, -21709)), blue);
+            let crs = _mm256_add_epi32(weigh(g, b, (-27439, -5329)), red);
+            put_chroma(cbs, cb.as_mut_ptr().add(8 * i));
+            put_chroma(crs, cr.as_mut_ptr().add(8 * i));
+        }
+    }
+    width / 16 * 16
 }

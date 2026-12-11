@@ -7,7 +7,7 @@ use styx_codec_api::{
 use styx_format::{FourCc, MediaFormat};
 use styx_frame::{FrameEntry, FrameLease, Layouts, PlaneLayout};
 
-use crate::encoder::{JpegEncoder, PlanarInput};
+use crate::encoder::{Input, JpegEncoder, PlanarInput};
 use crate::entropy::Fixed;
 
 /// The planar layouts the encoder takes.
@@ -167,7 +167,7 @@ impl<M> Encoder<M> for StyxJpegEncoder {
             .ok_or_else(|| CodecError::Rejected("output frame has no plane".into()))?;
         let mut sink = Fixed::new(dst.data);
         self.jpeg.set_source(format.color, format.range);
-        self.jpeg.run(&pixels, &mut sink)?;
+        self.jpeg.run(Input::Planar(&pixels), &mut sink)?;
         let len = sink
             .written()
             .ok_or_else(|| CodecError::Rejected("the JPEG does not fit the output frame".into()))?;

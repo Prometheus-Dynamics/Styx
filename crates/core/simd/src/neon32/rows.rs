@@ -430,3 +430,35 @@ pub(super) unsafe fn yuyv_rgb(src: &[u8], dst: &mut [u8], steps: usize, m: &YuvM
         );
     }
 }
+
+/// NV21 → RGB24, 16 pixels a step.
+pub(super) unsafe fn nv21_rgb(y: &[u8], vu: &[u8], dst: &mut [u8], steps: usize, m: &YuvMatrix) {
+    // SAFETY: per the module; 16 chroma bytes a step, as many as luma.
+    unsafe {
+        yuv_rgb_loop!(y.as_ptr(), dst.as_mut_ptr(), steps, m, [
+            "vld2.8 {{d0, d1}}, [{c}]!",
+            "vswp d0, d1",
+            "vld2.8 {{d2, d3}}, [{s}]!",
+        ], c = inout(reg) vu.as_ptr() => _);
+    }
+}
+
+/// YVYU → RGB24, 16 pixels (32 source bytes) a step: `vld4` splits Y0 V Y1 U.
+pub(super) unsafe fn yvyu_rgb(src: &[u8], dst: &mut [u8], steps: usize, m: &YuvMatrix) {
+    // SAFETY: per the module.
+    unsafe {
+        yuv_rgb_loop!(
+            src.as_ptr(),
+            dst.as_mut_ptr(),
+            steps,
+            m,
+            [
+                "vld4.8 {{d16, d17, d18, d19}}, [{s}]!",
+                "vmov d0, d19",
+                "vmov d1, d17",
+                "vmov d2, d16",
+                "vmov d3, d18",
+            ]
+        );
+    }
+}

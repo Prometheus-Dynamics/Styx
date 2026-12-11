@@ -212,3 +212,24 @@ pub(super) fn yuyv_rgb_row(
     // SAFETY: the V extension was detected before this leaf runs, and the rows are sized for `width` pixels.
     pairs(width, |n| unsafe { rows::yuyv_rgb(src, dst, n, m) })
 }
+
+pub(super) fn nv21_rgb_row(
+    y: &[u8],
+    vu: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: the V extension was detected before this leaf runs, and the rows are sized for `width` pixels.
+    pairs(width, |n| unsafe { rows::nv21_rgb(y, vu, dst, n, m) })
+}
+
+pub(super) fn yvyu_rgb_row(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    m: &YuvMatrix,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: the V extension was detected before this leaf runs, and the rows are sized for `width` pixels.
+    pairs(width, |n| unsafe { rows::yvyu_rgb(src, dst, n, m) })
+}
