@@ -502,6 +502,34 @@ fn the_processed_stream_on_the_simulated_back_end() {
     rotation_turns_the_processed_pictures_on_both_isps();
     colour_mono_gives_neutral_chroma_with_no_reconnect();
     a_camera_nobody_reads_is_closed_and_opens_for_its_first_reader();
+    an_isp1_readers_first_frame_from_a_closed_camera();
+}
+
+/// Case 17: the time an `isp1` reader waits for its first frame when it opens a closed camera
+/// (`close_unread_after_ms = 500`, the simulated 320x40 sensor at 120 fps, `auto` ISP), ten opens,
+/// each from the reader's connect to its first processed frame in hand. Printed for the record
+/// (`--nocapture`); bounded loosely.
+fn an_isp1_readers_first_frame_from_a_closed_camera() {
+    let rig =
+        Rig::start("isp = \"auto\"\nisp_second = \"NV12:160x20\"\nclose_unread_after_ms = 500\n");
+    let idle = |l: &str| field(l, "state") == Some("idle");
+    let path = isp_socket(&rig.socket_dir, CAMERA, 1);
+    let mut times = Vec::new();
+    for _ in 0..10 {
+        rig.stepping_until("the camera to close", Duration::from_millis(100), idle);
+        let asked = Instant::now();
+        let mut isp1 = Reader::connect(UnixStream::connect(&path).expect("connect to isp1"))
+            .expect("the isp1 reader that opened the camera is answered");
+        let took = take(&mut isp1).expect("an isp1 frame");
+        times.push(asked.elapsed());
+        assert_eq!((took.width, took.height), (160, 20));
+    }
+    times.sort();
+    let (median, max) = (times[times.len() / 2], times[times.len() - 1]);
+    println!(
+        "simulated PiSP camera, isp1 reader: first frame median {median:?}, max {max:?} of 10 opens"
+    );
+    assert!(max < Duration::from_secs(3), "{times:?}");
 }
 
 /// Case 16: `close_unread_after_ms`. Nobody reads the camera, so it starts closed: listed `idle`,

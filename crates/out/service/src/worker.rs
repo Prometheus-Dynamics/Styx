@@ -58,6 +58,9 @@ pub const CLIENT_NAME: &str = "styx-service";
 pub const LEMNOS_CALL_DEADLINE: Duration = Duration::from_millis(2500);
 /// How long a frame wait lasts. Commands are read between waits, so this bounds their latency.
 const FRAME_WAIT: Duration = Duration::from_millis(100);
+/// How often a camera closed for want of readers looks for a preview viewer or an outlet that
+/// wants it (a socket reader wakes it at once, [`Command::Wake`]).
+const IDLE_POLL: Duration = Duration::from_millis(20);
 /// How long an idle, stopped or turned-off worker waits for a command before it looks again.
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 /// Publishers made so far, in this process. A handshake plan is attached only to the publisher it
@@ -218,9 +221,9 @@ fn idle(
         if slot.newly_asked() || slot.read_elsewhere() || outlet.wanted() {
             return Idled::Open;
         }
-        match commands.recv_timeout(IDLE_WAIT) {
+        match commands.recv_timeout(IDLE_POLL) {
             Ok(Command::Stop) => return Idled::Stop,
-            Ok(Command::Start) => {}
+            Ok(Command::Start | Command::Wake) => {}
             Ok(
                 Command::Set { reply, .. }
                 | Command::SetDevice { reply, .. }
@@ -273,7 +276,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                     slot.reset_failures();
                     may_idle = true;
                 }
-                Ok(Command::Stop) => {}
+                Ok(Command::Stop | Command::Wake) => {}
                 Ok(
                     Command::Set { reply, .. }
                     | Command::SetDevice { reply, .. }
@@ -321,7 +324,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                     paused = Some(State::Stopped);
                     slot.set_state(State::Stopped);
                 }
-                Ok(Command::Start) => {}
+                Ok(Command::Start | Command::Wake) => {}
                 Ok(
                     Command::Set { reply, .. }
                     | Command::SetDevice { reply, .. }
@@ -527,7 +530,7 @@ fn drain(
     loop {
         match commands.try_recv() {
             Ok(Command::Stop) => return Drained::Stop,
-            Ok(Command::Start) => {}
+            Ok(Command::Start | Command::Wake) => {}
             Ok(
                 Command::Set { reply, .. }
                 | Command::SetDevice { reply, .. }
@@ -2030,7 +2033,7 @@ fn pump_frames(
                     stop = Some(Ended::Stopped);
                     break;
                 }
-                Ok(Command::Start) => {}
+                Ok(Command::Start | Command::Wake) => {}
                 Ok(Command::Set { updates, reply }) => {
                     sensor_work = true;
                     if !is_native {

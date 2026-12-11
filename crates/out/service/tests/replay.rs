@@ -424,6 +424,111 @@ fn a_replay_nobody_reads_is_closed_and_opens_for_its_first_reader() {
     service.shutdown();
 }
 
+/// Median and largest of `times`, for the record.
+#[cfg(feature = "replay-png")]
+fn median_max(times: &mut [Duration]) -> (Duration, Duration) {
+    times.sort();
+    (times[times.len() / 2], times[times.len() - 1])
+}
+
+/// Writes `count` RGB images of `width` x `height`: a gradient with noise in its low bits, so
+/// they decode as a camera's picture would, not as a flat field.
+#[cfg(feature = "replay-png")]
+fn write_rgb_folder(folder: &Path, count: u32, width: u32, height: u32) {
+    let mut seed = 0x2545_f491_u32;
+    for i in 0..count {
+        let mut data = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let noise = (seed & 7) as u8;
+                data.push(((x * 255 / width) as u8).wrapping_add(noise));
+                data.push(((y * 255 / height) as u8).wrapping_add(noise));
+                data.push((i as u8).wrapping_mul(40).wrapping_add(noise));
+            }
+        }
+        let file = std::io::BufWriter::new(
+            std::fs::File::create(folder.join(format!("{i:03}.png"))).expect("create"),
+        );
+        let mut encoder = png::Encoder::new(file, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("header");
+        writer.write_image_data(&data).expect("data");
+        writer.finish().expect("finish");
+    }
+}
+
+/// The time a raw reader waits for its first frame when it opens a closed replay: a folder of
+/// 1280x800 RGB PNG images, `close_unread_after_ms = 500`, ten opens, each from the reader's
+/// connect to its first frame in hand. Printed for the record (`--nocapture`); bounded loosely.
+#[cfg(feature = "replay-png")]
+#[test]
+fn a_raw_readers_first_frame_from_a_closed_1280x800_replay() {
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let folder = dir.path().join("walk");
+    std::fs::create_dir(&folder).expect("the folder");
+    write_rgb_folder(&folder, 3, 1280, 800);
+    let text = format!(
+        "socket_dir = \"{}\"\nscan_ms = 100\nclose_unread_after_ms = 500\n[camera.{CAM}]\n\
+         replay = \"{}\"\nreplay_repeat = true\nfps_milli = 30000\n",
+        dir.path().display(),
+        folder.display()
+    );
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(Nothing),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(Nothing),
+            },
+            outlets: Arc::new(styx_service::Discard),
+        },
+    )
+    .expect("start the service");
+    let control = service.control_socket().to_path_buf();
+    let socket = camera_socket(dir.path(), CAM);
+    let mut times = Vec::new();
+    for _ in 0..10 {
+        wait_until("the replay to close", || {
+            field(&status(&control), "state") == Some("idle")
+        });
+        let asked = Instant::now();
+        let mut reader = Reader::connect(UnixStream::connect(&socket).expect("connect"))
+            .expect("the reader that opened the replay is answered");
+        loop {
+            match reader.next_frame().expect("a frame or none") {
+                Some(frame) => {
+                    let format = frame.lease().format();
+                    assert_eq!(
+                        (
+                            format.resolution.width.get(),
+                            format.resolution.height.get()
+                        ),
+                        (1280, 800)
+                    );
+                    break;
+                }
+                None => {
+                    assert!(asked.elapsed() < Duration::from_secs(5), "no frame in 5 s");
+                    let _ = reader.wait(Some(Duration::from_millis(5)));
+                }
+            }
+        }
+        times.push(asked.elapsed());
+    }
+    let (median, max) = median_max(&mut times);
+    println!(
+        "replay 1280x800 PNG, raw reader: first frame median {median:?}, max {max:?} of 10 opens"
+    );
+    assert!(max < Duration::from_secs(3), "{times:?}");
+    service.shutdown();
+}
+
 #[test]
 fn a_recording_that_cannot_be_read_backs_off_and_names_the_file() {
     let dir = tempfile::tempdir().expect("a scratch folder");

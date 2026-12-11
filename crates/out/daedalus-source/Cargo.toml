@@ -58,6 +58,11 @@ styx-socket = { path = "../socket" }
 daedalus = { workspace = true, features = ["std"] }
 daedalus-backend = { workspace = true }
 daedalus-loader = { workspace = true }
+# A real camera service whose camera is closed until read (`idle_camera`): a replayed folder of
+# PNG images, the PNG encoder that writes them, and the service's clock.
+styx-service = { path = "../service", features = ["replay-png"] }
+styx-native-run = { path = "../../camera/native-run" }
+png = { version = "=0.18.1", default-features = false }
 
 [lints]
 workspace = true

@@ -6,3 +6,6 @@ mod common;
 
 #[path = "plugin.rs"]
 mod plugin;
+
+#[path = "idle_camera.rs"]
+mod idle_camera;

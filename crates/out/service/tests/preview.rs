@@ -255,6 +255,88 @@ fn the_processed_stream_reaches_a_viewer_scaled_and_only_while_one_is_subscribed
     service.shutdown();
 }
 
+/// The time a preview viewer waits for its first picture when it opens a closed camera
+/// (`close_unread_after_ms = 500`, the simulated 320x40 sensor at 120 fps, soft ISP, previews at
+/// 30 a second): ten opens, each from the subscribe to the first sample in hand. A viewer that
+/// leaves lets the camera close. Printed for the record (`--nocapture`); bounded loosely.
+#[test]
+fn a_preview_viewers_first_picture_from_a_closed_camera() {
+    let dir = tempfile::Builder::new()
+        .prefix("styx-preview-")
+        .tempdir()
+        .expect("a scratch folder");
+    let orion_socket = dir.path().join("orion.sock");
+    let (started, _stop) = comm_core(orion_socket.clone());
+    started.recv().expect("the comm core starts");
+    let sim = Sim::builder()
+        .pace(Pace::Real)
+        .memory(Memory::Memfd)
+        .receiver_buffers(12)
+        .synth(SynthSensor::default())
+        .pisp()
+        .start()
+        .expect("start simulated camera");
+    let lemnos = sim.socket().to_path_buf();
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\ncameras = [\"{CAMERA}\"]\nscan_ms = 100\n\
+         close_unread_after_ms = 500\n\
+         [camera.\"{CAMERA}\"]\nwidth = 320\nheight = 40\nfps_milli = 120000\nisp = \"soft\"\n\
+         [camera.\"{CAMERA}\".preview]\nfps_milli = 30000\nmax_width = 160\ntopic = \"{TOPIC}\"\n\
+         orion = \"unix:{}\"\n",
+        dir.path().join("styx").display(),
+        lemnos.display(),
+        orion_socket.display(),
+    );
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(styx_native_run::SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(styx_service::Daemon::new(lemnos)),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(Nothing),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start the service");
+    let control = service.control_socket().to_path_buf();
+    let viewer = Orion::connect(&Address::Local(orion_socket), "viewer").expect("viewer");
+    let mut times = Vec::new();
+    for _ in 0..10 {
+        wait_until("the camera to close", || {
+            camera(&control).state.as_deref() == Some("idle")
+        });
+        let asked = Instant::now();
+        let asked_ns = styx_socket::clock_ns();
+        let mut subscriber = viewer.subscribe(TOPIC).expect("subscribe");
+        // The topic keeps its last picture for a new subscriber: only one taken since counts.
+        loop {
+            let _ = subscriber.wait(Duration::from_millis(5));
+            let fresh = subscriber
+                .latest(FieldId(0))
+                .and_then(|sample| PreviewHeader::read(sample.payload))
+                .is_some_and(|(header, _)| header.timestamp_ns >= asked_ns);
+            if fresh {
+                break;
+            }
+            assert!(
+                asked.elapsed() < Duration::from_secs(5),
+                "no picture in 5 s"
+            );
+        }
+        times.push(asked.elapsed());
+        drop(subscriber);
+    }
+    times.sort();
+    let (median, max) = (times[times.len() / 2], times[times.len() - 1]);
+    println!(
+        "simulated camera, preview viewer: first picture median {median:?}, max {max:?} of 10 opens"
+    );
+    assert!(max < Duration::from_secs(3), "{times:?}");
+    service.shutdown();
+}
+
 #[cfg(feature = "replay")]
 #[test]
 fn default_preview_serves_raw_yuyv_camera_without_isp() {

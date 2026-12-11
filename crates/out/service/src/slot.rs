@@ -643,6 +643,9 @@ pub enum Command {
     /// Put the camera back to what the config starts it with, opening it again if anything set at
     /// run time stands. The reply comes once nothing does.
     Reset(Sender<()>),
+    /// A reader connected while the camera is closed for want of one: look again now. Nothing
+    /// else; a running or stopped camera ignores it.
+    Wake,
 }
 
 impl Slot {
@@ -650,6 +653,9 @@ impl Slot {
     pub(crate) fn reader_asked(&self) {
         self.asked.fetch_add(1, Ordering::AcqRel);
         self.wake.store(true, Ordering::Release);
+        if self.opening.load(Ordering::Acquire) {
+            let _ = self.commands.send(Command::Wake);
+        }
     }
 
     /// Whether a reader connected since the worker last looked; the look is taken.
