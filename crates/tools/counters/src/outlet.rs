@@ -106,6 +106,11 @@ impl Outlet for CountedOutlet {
             .record_frame(lease.id(), lease.timestamp_ns(), now_ns());
         self.inner.frame(camera, lease);
     }
+
+    /// Counting takes nothing: the camera is wanted when the outlet counted is.
+    fn wanted(&self) -> bool {
+        self.inner.wanted()
+    }
 }
 
 /// `CLOCK_MONOTONIC` now, in nanoseconds: the clock frame timestamps are on.

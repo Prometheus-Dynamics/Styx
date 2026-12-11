@@ -32,6 +32,14 @@ restart always is in `crates/out/service/systemd/styx-service.service`.
 - **Failure rule:** a camera that leaves or fails comes back. Its worker retries with a backoff
   that doubles from `backoff_first_ms` and holds at `backoff_cap_ms` (5 to 10 s). A manual `stop`
   ends a camera until a manual `start`. `auto_off_after` is the only automatic off.
+- **Closed when unread:** with `close_unread_after_ms` (service-wide, or per camera; 0 there
+  keeps that camera running), a camera that no raw or processed socket reader, preview viewer or
+  in-process outlet has taken frames from for that long is closed: its sensor stream, ISP and
+  replay decode stop, and `list` shows it `idle` (the Orion bridge lists it ready). The first
+  reader to connect opens it again: a raw reader is answered at the first frame, a processed one
+  once the ISP takes it, so one connect is enough. 3A starts from what it settled on before. It
+  starts closed when nobody reads it. A recording (`styx.record.start`) is a reader. A camera
+  that fails is retried as ever and closed by this rule once it streams.
 - **Shutdown:** SIGTERM and SIGINT stop every receiver, then its sensor, through the Lemnos
   contract. Receiver first is deliberate: stopped sensor first, a board's receiver waited for a
   frame end that never came and pinned its buffers until a reboot (two of two stops); receiver

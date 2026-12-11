@@ -162,6 +162,14 @@ impl CameraPreview {
     }
 
     /// Whether the preview wants raw capture frames (lock-free check).
+    /// Whether anyone views the preview now (its topic has subscribers): the camera is read.
+    pub(crate) fn wanted(&self) -> bool {
+        match &self.source {
+            PreviewSource::Isp(preview) => preview.is_wanted(),
+            PreviewSource::Raw(preview) => preview.is_wanted(),
+        }
+    }
+
     pub(crate) fn wants_raw(&self) -> bool {
         matches!(&self.source, PreviewSource::Raw(preview) if preview.is_wanted())
     }

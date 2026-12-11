@@ -7,6 +7,14 @@
 //! count, so a camera that streams and then drops starts again at the first wait. Nothing gives
 //! up on its own, except the configured `auto_off_after` policy, and a manual `stop` ends the
 //! camera until a manual `start`.
+//!
+//! A camera nobody reads (`close_unread_after_ms`): when no raw or processed socket reader,
+//! preview viewer or outlet has taken its frames for that long, the attempt ends
+//! ([`Ended::Unread`]) and the camera is closed (sensor, ISP and replay decode stop), shown
+//! `idle`. The first reader to connect, or a preview viewer, opens it again; a raw reader is kept
+//! waiting and answered at the first frame, a processed one waits for the ISP. It starts closed
+//! too when nobody reads it then. A camera that fails is retried as ever, read or not, and is
+//! closed by the same rule once it streams.
 
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +63,9 @@ const IDLE_WAIT: Duration = Duration::from_millis(100);
 /// Publishers made so far, in this process. A handshake plan is attached only to the publisher it
 /// was made by.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// How often a camera closed when unread looks for readers that left its sockets: one system
+/// call per reader each time.
+pub(crate) const REAP_EVERY_NS: u64 = 100_000_000;
 /// The ring's history, in entries, for each camera's socket.
 const HISTORY: u32 = 8;
 
@@ -162,11 +173,90 @@ pub(crate) enum Ended {
     /// Something set at run time stands and is to go ([`Command::Reset`]): the camera opens again
     /// as the config has it.
     Reset(Sender<()>),
+    /// Nobody read the camera for `close_unread_after_ms`: it is closed until someone does.
+    Unread,
+}
+
+/// How a wait for a camera nobody reads ended.
+enum Idled {
+    /// Someone reads it now: open it.
+    Open,
+    /// A manual stop.
+    Stop,
+    /// The service is going.
+    Gone,
+}
+
+/// Whether anyone takes the camera's frames now: a raw reader still attached to the held
+/// producer, a processed reader, a preview viewer, the outlet, or a reader that just connected.
+fn read_now(slot: &Slot, publisher: &Publisher, outlet: &dyn Outlet) -> bool {
+    // Every look is taken, so each is evaluated: a connect is seen once.
+    let asked = slot.newly_asked();
+    asked
+        || publisher
+            .as_ref()
+            .is_some_and(|held| held.producer.reader_count() > 0)
+        || slot.read_elsewhere()
+        || outlet.wanted()
+}
+
+/// Waits while nobody reads the camera, shown `idle`, reading commands meanwhile. A raw reader that
+/// connects is kept for the attempt that opens for it.
+fn idle(
+    slot: &Slot,
+    commands: &Receiver<Command>,
+    shared: &Shared,
+    outlet: &dyn Outlet,
+    switch: &mut Option<Switch>,
+) -> Idled {
+    slot.opening.store(true, Ordering::Release);
+    slot.set_state(State::Idle);
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return Idled::Gone;
+        }
+        if slot.newly_asked() || slot.read_elsewhere() || outlet.wanted() {
+            return Idled::Open;
+        }
+        match commands.recv_timeout(IDLE_WAIT) {
+            Ok(Command::Stop) => return Idled::Stop,
+            Ok(Command::Start) => {}
+            Ok(
+                Command::Set { reply, .. }
+                | Command::SetDevice { reply, .. }
+                | Command::SetDeviceReal { reply, .. },
+            ) => {
+                let _ = reply.send(Err(
+                    "camera is idle (nobody reads it), not streaming".to_string()
+                ));
+            }
+            Ok(Command::Handshake(reply)) => {
+                if let Err(reply) = slot.wait_for_open(reply) {
+                    let _ = reply.send(None);
+                }
+                return Idled::Open;
+            }
+            Ok(Command::Attach(..)) => {}
+            Ok(Command::Mode(asked)) => store(slot, asked, switch),
+            Ok(Command::Reset(reply)) => reset(slot, switch, &reply),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Idled::Gone,
+        }
+    }
 }
 
 /// The worker loop for one camera. Runs until shutdown.
 pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
     let mut outlet = shared.outlets.attach(&slot.id);
+    let close_unread = shared.config.close_unread(&slot.settings);
+    slot.watch_readers
+        .store(close_unread.is_some(), Ordering::Relaxed);
+    // Closed while nobody reads it: at the start, after a manual start, and after it went unread.
+    // Not after a failure: the camera is retried, and closed once it streams unread.
+    let mut may_idle = true;
+    // This attempt opens for a reader that came while it was closed: 3A starts from what it last
+    // settled on.
+    let mut from_idle = false;
     let mut failures: u32 = 0;
     // The failures in a row began with a silence: each says so until a frame comes.
     let mut silent = false;
@@ -181,6 +271,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                     paused = None;
                     failures = 0;
                     slot.reset_failures();
+                    may_idle = true;
                 }
                 Ok(Command::Stop) => {}
                 Ok(
@@ -249,14 +340,34 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
             }
             continue;
         };
+        if close_unread.is_some()
+            && std::mem::take(&mut may_idle)
+            && switch.as_ref().is_none_or(|asked| asked.reply.is_none())
+            && !read_now(slot, &publisher, outlet.as_ref())
+        {
+            release(&mut publisher, slot, None);
+            match idle(slot, commands, shared, outlet.as_ref(), &mut switch) {
+                Idled::Open => from_idle = true,
+                Idled::Stop => {
+                    slot.opening.store(false, Ordering::Release);
+                    paused = Some(State::Stopped);
+                    slot.set_state(State::Stopped);
+                    continue;
+                }
+                Idled::Gone => return,
+            }
+        }
         slot.set_state(State::Backoff);
-        // Only a mode switch's attempt starts the 3A loop from what it settled on before.
+        // A mode switch's attempt, and one opening for a reader after the camera sat unread,
+        // start the 3A loop from what it settled on before.
         match switch.as_mut() {
             Some(asked) => asked.seeded = slot.aaa.has_warm(),
+            None if from_idle => {}
             None => {
                 let _ = slot.aaa.take_warm();
             }
         }
+        from_idle = false;
         let ended = attempt(
             slot,
             commands,
@@ -266,6 +377,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
             &mut publisher,
             &mut switch,
         );
+        slot.opening.store(false, Ordering::Release);
         let ended = match ended {
             Ended::Silent { quiet, delivered } => {
                 silent = true;
@@ -301,6 +413,17 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                 let previous = switch.take().map_or(asked.previous, |old| old.previous);
                 slot.set_mode_asked(Some(asked.ask));
                 switch = Some(Switch { previous, ..asked });
+            }
+            Ended::Unread => {
+                // Nobody holds a link to it: the producer simply goes, and the camera with it.
+                release(&mut publisher, slot, None);
+                eprintln!(
+                    "styx-service: camera {}: nobody reads it: closed until a reader comes",
+                    slot.id
+                );
+                failures = 0;
+                slot.reset_failures();
+                may_idle = true;
             }
             Ended::Reset(reply) => {
                 release(&mut publisher, slot, Some(StreamEnd::Reconfigured));
@@ -1596,7 +1719,13 @@ fn pump_frames(
     // if the attempt ends or is unpublishable. Never pushed to in steady state.
     const MAX_PENDING_HANDSHAKES: usize = 32;
     let mut pending_handshakes: Vec<Sender<Option<(u64, HandshakePlan)>>> = Vec::new();
+    // Raw readers that came while the camera was closed for want of them wait the same way.
+    slot.take_waiting(&mut pending_handshakes);
     let aaa = isp.is_some() && slot.settings.aaa == Some(true);
+    // Closed when nobody reads it for this long (`close_unread_after_ms`); since when nobody has.
+    let close_unread = shared.config.close_unread(&slot.settings);
+    let mut unread_since: Option<Duration> = None;
+    let mut reaped_at = Duration::ZERO;
     let ended = loop {
         if shared.shutdown.load(Ordering::Acquire) {
             break Ended::Stopped;
@@ -1681,6 +1810,7 @@ fn pump_frames(
                                 generation,
                             });
                             slot.set_publish(Publish::Publishing);
+                            slot.opening.store(false, Ordering::Release);
                             for reply in pending_handshakes.drain(..) {
                                 answer_handshake(publisher, reply);
                             }
@@ -1807,6 +1937,26 @@ fn pump_frames(
         if aaa {
             post_aaa(capture, slot, last_id, &mut manual);
         }
+        if let Some(after) = close_unread {
+            let now = shared.clock.now();
+            // The producer is on the camera's pool: it sees a reader that left only under
+            // pressure, unless asked.
+            if now.saturating_sub(reaped_at) >= Duration::from_nanos(REAP_EVERY_NS)
+                && let Some(held) = publisher.as_mut()
+            {
+                reaped_at = now;
+                let readers = held.producer.reap_closed();
+                slot.set_readers(readers);
+            }
+            if read_now(slot, publisher, &*outlet) || switch.is_some() {
+                unread_since = None;
+            } else {
+                let since = *unread_since.get_or_insert(now);
+                if now.saturating_sub(since) >= after {
+                    break Ended::Unread;
+                }
+            }
+        }
         if let Some(edge) = capture.take_edge() {
             let hold = match &edge {
                 Edge::Held { text, .. } => Some(text.clone()),
@@ -1923,9 +2073,10 @@ fn pump_frames(
                 // handshake briefly so a reader reconnecting on `Reconfigured` is not closed
                 // before its offer.
                 Ok(Command::Handshake(reply)) => {
+                    let opening = switch.is_some() || slot.opening.load(Ordering::Acquire);
                     if publisher.is_none()
                         && !unpublishable
-                        && switch.is_some()
+                        && opening
                         && pending_handshakes.len() < MAX_PENDING_HANDSHAKES
                     {
                         pending_handshakes.push(reply);
@@ -1965,7 +2116,7 @@ fn pump_frames(
     // A stopped camera's producer goes first: its readers see their connection end, and the
     // buffers it held go back before the capture is stopped. A failed one is kept by the caller,
     // stalled, through the backoff.
-    if matches!(ended, Ended::Stopped) {
+    if matches!(ended, Ended::Stopped | Ended::Unread) {
         release(publisher, slot, None);
     }
     ended

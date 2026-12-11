@@ -330,6 +330,100 @@ fn a_repeating_recording_plays_on_and_a_reader_on_its_socket_takes_its_frames() 
     service.shutdown();
 }
 
+/// `close_unread_after_ms` on a replay: nobody reads it, so it starts closed (`idle`) and decodes
+/// nothing. A reader's one connect opens it and is answered at its first frame; once the reader
+/// leaves, it is closed again no sooner than the set time. An outlet that takes frames keeps a
+/// camera open with no reader.
+#[test]
+fn a_replay_nobody_reads_is_closed_and_opens_for_its_first_reader() {
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let file = dir.path().join("cam.styxrec");
+    write_recording(&file);
+    let text = format!(
+        "socket_dir = \"{}\"\nscan_ms = 100\nclose_unread_after_ms = 500\n[camera.{CAM}]\n\
+         replay = \"{}\"\nreplay_repeat = true\n",
+        dir.path().display(),
+        file.display()
+    );
+    let deps = |outlets: Arc<dyn Outlets>| Deps {
+        clock: Arc::new(SystemClock::default()),
+        listers: Listers {
+            native: Arc::new(Nothing),
+            libcamera: Arc::new(Nothing),
+            v4l2: Arc::new(Nothing),
+        },
+        outlets,
+    };
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        deps(Arc::new(styx_service::Discard)),
+    )
+    .expect("start the service");
+    let control = service.control_socket().to_path_buf();
+    let state = || status(&control);
+    wait_until("the unread replay to stay closed", || {
+        field(&state(), "state") == Some("idle")
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let line = state();
+    assert_eq!(field(&line, "state"), Some("idle"), "{line}");
+    assert_eq!(field(&line, "frames"), Some("0"), "{line}");
+
+    let socket = camera_socket(dir.path(), CAM);
+    let take = |reader: &mut Reader, n: usize| {
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut got = 0;
+        while got < n {
+            assert!(Instant::now() < until, "the reader took {got} frames");
+            match reader.next_frame().expect("a frame or none") {
+                Some(_) => got += 1,
+                None => {
+                    let _ = reader.wait(Some(Duration::from_millis(5)));
+                }
+            }
+        }
+    };
+    for start in 1..=2 {
+        let mut reader = Reader::connect(UnixStream::connect(&socket).expect("connect"))
+            .expect("the reader that opened the replay is answered");
+        take(&mut reader, 3);
+        let line = state();
+        assert_eq!(field(&line, "state"), Some("streaming"), "{line}");
+        assert_eq!(
+            field(&line, "starts"),
+            Some(start.to_string().as_str()),
+            "{line}"
+        );
+        drop(reader);
+        let left = Instant::now();
+        wait_until("the replay to close", || {
+            field(&state(), "state") == Some("idle")
+        });
+        assert!(
+            left.elapsed() >= Duration::from_millis(500),
+            "closed {:?} after its reader left",
+            left.elapsed()
+        );
+    }
+    service.shutdown();
+
+    // An outlet that takes frames (the default) reads the camera: it opens with no reader.
+    let log: Log = Arc::default();
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        deps(Arc::new(LogAll(Arc::clone(&log)))),
+    )
+    .expect("start the service");
+    let control = service.control_socket().to_path_buf();
+    wait_until("frames to the outlet", || {
+        seen(&log).len() > 2 * FRAMES as usize
+    });
+    let line = status(&control);
+    assert_eq!(field(&line, "state"), Some("streaming"), "{line}");
+    assert_eq!(field(&line, "starts"), Some("1"), "{line}");
+    service.shutdown();
+}
+
 #[test]
 fn a_recording_that_cannot_be_read_backs_off_and_names_the_file() {
     let dir = tempfile::tempdir().expect("a scratch folder");

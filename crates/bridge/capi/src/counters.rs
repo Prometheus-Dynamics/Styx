@@ -13,7 +13,7 @@ use crate::status::{E_PROTOCOL, Fail, Res};
 
 /// One camera's counters, as the header's `styx_counter_snapshot`. Codes are plain integers:
 /// `owner` 0 none, 1 native, 2 libcamera, 3 v4l2; `state` 0 absent, 1 streaming, 2 retrying,
-/// 3 backoff, 4 stopped, 5 off, 6 held, 7 raw-only; `health` 0 unknown, 1 healthy, 2 degraded, 3 failed; `publish`
+/// 3 backoff, 4 stopped, 5 off, 6 held, 7 raw-only, 8 idle; `health` 0 unknown, 1 healthy, 2 degraded, 3 failed; `publish`
 /// 0 waiting, 1 publishing, 2 not publishable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
@@ -66,6 +66,7 @@ impl From<&Snapshot> for CounterSnapshot {
                 CameraState::Off => 5,
                 CameraState::Held => 6,
                 CameraState::RawOnly => 7,
+                CameraState::Idle => 8,
             },
             health: match s.health {
                 Health::Unknown => 0,

@@ -501,6 +501,57 @@ fn the_processed_stream_on_the_simulated_back_end() {
     a_back_end_that_stops_answering_is_opened_again_and_makes_the_frames();
     rotation_turns_the_processed_pictures_on_both_isps();
     colour_mono_gives_neutral_chroma_with_no_reconnect();
+    a_camera_nobody_reads_is_closed_and_opens_for_its_first_reader();
+}
+
+/// Case 16: `close_unread_after_ms`. Nobody reads the camera, so it starts closed: listed `idle`,
+/// no frame made. A processed reader's first connect opens it and takes the ISP's frames; once it
+/// leaves, the camera closes again after the set time on the service's clock and makes no frame.
+/// A raw reader's first connect opens it again.
+fn a_camera_nobody_reads_is_closed_and_opens_for_its_first_reader() {
+    let rig = Rig::start("isp = \"auto\"\nclose_unread_after_ms = 500\n");
+    let idle = |l: &str| field(l, "state") == Some("idle");
+    let line = rig.wait_for("the unread camera to stay closed", idle);
+    assert_eq!(number(&line, "frames"), 0, "{line}");
+    assert_eq!(number(&line, "starts"), 0, "{line}");
+
+    // One connect: the reader waits for the camera to open and its ISP to answer.
+    let path = isp_socket(&rig.socket_dir, CAMERA, 0);
+    let mut isp = Reader::connect(UnixStream::connect(&path).expect("connect to isp0"))
+        .expect("the processed reader that opened the camera is answered");
+    take(&mut isp).expect("a processed frame");
+    let line = rig.line();
+    assert_eq!(field(&line, "state"), Some("streaming"), "{line}");
+    assert_eq!(number(&line, "starts"), 1, "{line}");
+
+    // Read, it stays open however long the clock runs.
+    rig.clock.advance(Duration::from_secs(5));
+    take(&mut isp).expect("a processed frame after the close time");
+    assert_eq!(field(&rig.line(), "state"), Some("streaming"));
+
+    drop(isp);
+    let line = rig.stepping_until("the camera to close", Duration::from_millis(100), idle);
+    let frames = number(&line, "frames");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        number(&rig.line(), "frames"),
+        frames,
+        "a closed camera made frames"
+    );
+
+    let path = camera_socket(&rig.socket_dir, CAMERA);
+    let mut raw = Reader::connect(UnixStream::connect(&path).expect("connect to the raw socket"))
+        .expect("the raw reader that opened the camera is answered");
+    next_raw(&mut raw);
+    let line = rig.line();
+    assert_eq!(field(&line, "state"), Some("streaming"), "{line}");
+    assert_eq!(number(&line, "starts"), 2, "{line}");
+    drop(raw);
+    rig.stepping_until(
+        "the camera to close again",
+        Duration::from_millis(100),
+        idle,
+    );
 }
 
 /// Case 1: `auto` with a back end. Frames on isp0 are the back end's, in output 0's format and

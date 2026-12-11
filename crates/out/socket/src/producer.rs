@@ -1171,6 +1171,17 @@ impl<M> Producer<M> {
             .collect()
     }
 
+    /// Removes every reader whose socket has closed, now, with the holds it left; the readers
+    /// left. One system call per reader. [`Producer::begin`] does this every eighth frame and
+    /// [`Producer::reclaim`] under reserve pressure only, so a producer on a pool it does not own
+    /// ([`Producer::with_pool`]) counts a reader that left until then unless this is called.
+    pub fn reap_closed(&mut self) -> usize {
+        if !self.links.is_empty() {
+            self.reap();
+        }
+        self.links.len()
+    }
+
     /// Drops the holds of every reader whose socket has closed. A reader that dies while it
     /// holds frames leaves its marks in its page; this removes them, so the buffers come back.
     fn reap(&mut self) {

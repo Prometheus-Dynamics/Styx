@@ -17,6 +17,13 @@ use styx_frame::FrameLease;
 pub trait Outlet: Send {
     /// A frame from camera `camera`.
     fn frame(&mut self, camera: &str, lease: &FrameLease<FrameMetadata>);
+
+    /// Whether this outlet takes the camera's frames now. A camera that no outlet, reader or
+    /// preview viewer takes is closed after `close_unread_after_ms`, and opened again when one
+    /// does. Asked between frames and while the camera is closed. Default: always.
+    fn wanted(&self) -> bool {
+        true
+    }
 }
 
 /// Makes each camera's outlet. Shared by the service's threads.
@@ -34,6 +41,10 @@ struct DiscardOutlet;
 
 impl Outlet for DiscardOutlet {
     fn frame(&mut self, _camera: &str, _lease: &FrameLease<FrameMetadata>) {}
+
+    fn wanted(&self) -> bool {
+        false
+    }
 }
 
 impl Outlets for Discard {

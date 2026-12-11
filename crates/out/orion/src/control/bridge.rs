@@ -197,8 +197,9 @@ impl StatusSnapshot {
         let state = line.state.clone().unwrap_or_default();
         let resource_state = match state.as_str() {
             // A held camera works: its consumers have its buffers. A raw-only one gives frames,
-            // and its health says the pictures are missing.
-            "streaming" | "held" | "raw-only" => ResourceState::Ready,
+            // and its health says the pictures are missing. An idle one is closed because nobody
+            // reads it, and opens for the first reader.
+            "streaming" | "held" | "raw-only" | "idle" => ResourceState::Ready,
             "off" | "stopped" | "starting" => ResourceState::Pending,
             _ => ResourceState::Failed,
         };

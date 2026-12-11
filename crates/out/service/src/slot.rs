@@ -185,6 +185,9 @@ pub enum State {
     Stopped,
     /// Turned off by the configured `auto_off_after` policy. Waits for `start`.
     Off,
+    /// Listed and closed because nobody reads it (`close_unread_after_ms`): it opens when a reader
+    /// connects or a preview viewer comes.
+    Idle,
 }
 
 impl State {
@@ -208,6 +211,7 @@ impl fmt::Display for State {
             State::Held => "held",
             State::Backoff => "backoff",
             State::Stopped => "stopped",
+            State::Idle => "idle",
             State::Off => "off",
         })
     }
@@ -577,7 +581,28 @@ pub struct Slot {
     pub(crate) replay_device: Option<crate::replay_device::Shared>,
     /// A repeating replay's ids per pass, as the replay found them (0 while unknown).
     pub(crate) replay_frames: Arc<AtomicU64>,
+    /// Readers that connected to any of the camera's sockets, raw or processed, since the service
+    /// started: one more is someone asking for frames (`close_unread_after_ms`).
+    pub(crate) asked: AtomicU64,
+    /// [`Self::asked`] as the worker last looked: a count past it is a reader it has not seen.
+    pub(crate) asked_seen: AtomicU64,
+    /// The camera is closed for want of readers, or opening for one, until its first frame is
+    /// published: a processed socket's reader waits for the ISP then instead of being turned away.
+    pub(crate) opening: AtomicBool,
+    /// The camera is closed when unread (`close_unread_after_ms`): its producers look for readers
+    /// that left every [`crate::worker::REAP_EVERY_NS`], so their counts are current.
+    pub(crate) watch_readers: AtomicBool,
+    /// Raw readers that connected while the camera was closed for want of readers: answered when
+    /// the camera it opens for publishes, so the reader that opened it is not turned away.
+    waiting: Mutex<Vec<HandshakeReply>>,
 }
+
+/// Where a reader's handshake plan is sent: the producer's generation and the plan, or `None`.
+pub(crate) type HandshakeReply = Sender<Option<(u64, HandshakePlan)>>;
+
+/// The most raw readers kept waiting for a closed camera to open; more are closed and connect
+/// again.
+const MAX_WAITING: usize = 32;
 
 /// A request to a camera's worker thread.
 #[derive(Debug)]
@@ -618,6 +643,54 @@ pub enum Command {
     /// Put the camera back to what the config starts it with, opening it again if anything set at
     /// run time stands. The reply comes once nothing does.
     Reset(Sender<()>),
+}
+
+impl Slot {
+    /// A reader connected to one of the camera's sockets.
+    pub(crate) fn reader_asked(&self) {
+        self.asked.fetch_add(1, Ordering::AcqRel);
+        self.wake.store(true, Ordering::Release);
+    }
+
+    /// Whether a reader connected since the worker last looked; the look is taken.
+    pub(crate) fn newly_asked(&self) -> bool {
+        let asked = self.asked.load(Ordering::Acquire);
+        self.asked_seen.swap(asked, Ordering::AcqRel) != asked
+    }
+
+    /// Keeps raw reader `reply` until the camera, opening for it, publishes. Given back when too
+    /// many wait already (the caller closes it).
+    pub(crate) fn wait_for_open(&self, reply: HandshakeReply) -> Result<(), HandshakeReply> {
+        let mut waiting = lock(&self.waiting);
+        if waiting.len() >= MAX_WAITING {
+            return Err(reply);
+        }
+        waiting.push(reply);
+        Ok(())
+    }
+
+    /// The raw readers kept waiting for the camera to open, handed to the attempt that opens it.
+    pub(crate) fn take_waiting(&self, into: &mut Vec<HandshakeReply>) {
+        into.append(&mut lock(&self.waiting));
+    }
+
+    /// Whether anyone besides the raw socket's readers takes the camera's frames now: a processed
+    /// socket's readers (as the ISP thread last counted them) or the preview's viewers.
+    pub(crate) fn read_elsewhere(&self) -> bool {
+        let isp = self
+            .isp_hot
+            .readers
+            .iter()
+            .any(|readers| readers.load(Ordering::Relaxed) > 0);
+        #[cfg(feature = "preview")]
+        let preview = self
+            .preview
+            .as_ref()
+            .is_some_and(crate::preview::CameraPreview::wanted);
+        #[cfg(not(feature = "preview"))]
+        let preview = false;
+        isp || preview
+    }
 }
 
 /// Writes `text` into `slot`, reusing its buffer.
@@ -738,6 +811,11 @@ impl Slot {
             #[cfg(feature = "replay")]
             replay_device,
             replay_frames: Arc::default(),
+            asked: AtomicU64::new(0),
+            asked_seen: AtomicU64::new(0),
+            opening: AtomicBool::new(false),
+            watch_readers: AtomicBool::new(false),
+            waiting: Mutex::new(Vec::new()),
         }
     }
 

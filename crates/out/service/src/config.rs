@@ -62,6 +62,13 @@
 //! # never: a camera that drops is served again. A turned-off camera waits for a manual `start`.
 //! # auto_off_after = 50
 //!
+//! # Close a camera nobody reads: its sensor, ISP and replay decode stop this many milliseconds
+//! # after the last of its readers (raw or processed socket), preview viewers and in-process
+//! # outlets leaves, and open again when one comes. The list shows it `idle` meanwhile. Absent:
+//! # every camera runs from the start, read or not. 500 through 3600000; a `[camera.<id>]`
+//! # `close_unread_after_ms` wins over this one, and 0 there keeps that camera running.
+//! # close_unread_after_ms = 5000
+//!
 //! # Per camera. The key is the camera's id. Sizes and rates are passed to the backend as given.
 //! [camera."lemnos:sensor0"]
 //! width = 1280
@@ -300,6 +307,9 @@ pub struct CameraConfig {
     /// characters. Any camera may have one.
     #[serde(default)]
     pub label: Option<String>,
+    /// This camera's `close_unread_after_ms`, over the service's: 0 keeps it running unread.
+    #[serde(default)]
+    pub close_unread_after_ms: Option<u64>,
     /// With `replay`: the device the recording stands in for (`[camera.<id>.replay_device]`, see
     /// [`ReplayDevice`]): the modes and controls it answers with. Absent: it has neither, and a
     /// set or a switch is refused.
@@ -834,6 +844,10 @@ pub struct Config {
     /// Failures in a row after which a camera turns itself off. Absent: never.
     #[serde(default)]
     pub auto_off_after: Option<NonZeroU32>,
+    /// Closes a camera nobody reads this many milliseconds after its last reader leaves, and opens
+    /// it again when one comes (see [`Config::close_unread`]). Absent: cameras run unread.
+    #[serde(default)]
+    pub close_unread_after_ms: Option<u64>,
     /// Default Orion preview applied to every camera (including dynamically discovered USB/V4L2
     /// cameras) that does not configure its own `[camera.<id>.preview]`. Set `enabled = false` in
     /// a camera's own `[camera.<id>.preview]` to opt that camera out.
@@ -886,6 +900,12 @@ fn default_preview_topic(camera: &str) -> String {
     format!("styx.{prefix}-{:08x}.preview", hash as u32)
 }
 
+/// The shortest `close_unread_after_ms`: a reader that connects while the camera opens has at
+/// least this long to attach before it is closed again.
+pub const CLOSE_UNREAD_MIN_MS: u64 = 500;
+/// The longest `close_unread_after_ms` (an hour).
+pub const CLOSE_UNREAD_MAX_MS: u64 = 3_600_000;
+
 fn default_scan_ms() -> u64 {
     2_000
 }
@@ -919,6 +939,8 @@ pub enum ConfigError {
     Label { camera: String, message: String },
     /// A camera's `preview` keys cannot be used.
     Preview { camera: String, message: String },
+    /// A `close_unread_after_ms` is out of range (`camera` is `*` for the service's own).
+    CloseUnread { camera: String, ms: u64 },
     /// `backends` names no backend.
     NoBackends,
 }
@@ -940,6 +962,16 @@ impl std::fmt::Display for ConfigError {
                     "config backends: names no backend, so no camera would be listed"
                 )
             }
+            ConfigError::CloseUnread { camera, ms } => write!(
+                f,
+                "camera {camera}: close_unread_after_ms = {ms}: must be {CLOSE_UNREAD_MIN_MS} \
+                 through {CLOSE_UNREAD_MAX_MS}{}",
+                if camera == "*" {
+                    ""
+                } else {
+                    ", or 0 to keep it running"
+                }
+            ),
             ConfigError::Isp { camera, message }
             | ConfigError::Replay { camera, message }
             | ConfigError::Label { camera, message }
@@ -970,6 +1002,25 @@ impl Config {
     /// The group is looked up when the service starts (see `access`).
     pub fn check(&self) -> Result<(), ConfigError> {
         self.backoff().map_err(ConfigError::Backoff)?;
+        if let Some(ms) = self.close_unread_after_ms
+            && !(CLOSE_UNREAD_MIN_MS..=CLOSE_UNREAD_MAX_MS).contains(&ms)
+        {
+            return Err(ConfigError::CloseUnread {
+                camera: "*".to_string(),
+                ms,
+            });
+        }
+        for (camera, settings) in &self.camera {
+            if let Some(ms) = settings.close_unread_after_ms
+                && ms != 0
+                && !(CLOSE_UNREAD_MIN_MS..=CLOSE_UNREAD_MAX_MS).contains(&ms)
+            {
+                return Err(ConfigError::CloseUnread {
+                    camera: camera.clone(),
+                    ms,
+                });
+            }
+        }
         if self.backends.as_ref().is_some_and(Vec::is_empty) {
             return Err(ConfigError::NoBackends);
         }
@@ -1031,6 +1082,16 @@ impl Config {
                 })?;
         }
         Ok(())
+    }
+
+    /// How long camera `settings` may go unread before it is closed: its own
+    /// `close_unread_after_ms`, else the service's. `None` keeps it running unread.
+    pub fn close_unread(&self, settings: &CameraConfig) -> Option<std::time::Duration> {
+        settings
+            .close_unread_after_ms
+            .or(self.close_unread_after_ms)
+            .filter(|&ms| ms > 0)
+            .map(std::time::Duration::from_millis)
     }
 
     /// Effective per-camera settings for `id`: `[camera.<id>]` when present (otherwise defaults),
@@ -1321,6 +1382,34 @@ mod tests {
         ] {
             assert!(
                 matches!(Config::parse(bad), Err(ConfigError::Label { .. })),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_camera_closes_unread_after_the_services_time_or_its_own() {
+        use std::time::Duration;
+        let config = Config::parse(
+            "socket_dir = \"/x\"\nclose_unread_after_ms = 5000\n[camera.a]\n\
+             [camera.b]\nclose_unread_after_ms = 0\n[camera.c]\nclose_unread_after_ms = 800\n",
+        )
+        .expect("parses");
+        let after = |id: &str| config.close_unread(&config.camera_settings(id));
+        assert_eq!(after("a"), Some(Duration::from_millis(5000)));
+        assert_eq!(after("b"), None, "0 keeps it running");
+        assert_eq!(after("c"), Some(Duration::from_millis(800)));
+        assert_eq!(after("unnamed"), Some(Duration::from_millis(5000)));
+        let plain = Config::parse("socket_dir = \"/x\"\n").expect("parses");
+        assert_eq!(plain.close_unread(&plain.camera_settings("a")), None);
+        for bad in [
+            "socket_dir = \"/x\"\nclose_unread_after_ms = 0\n",
+            "socket_dir = \"/x\"\nclose_unread_after_ms = 499\n",
+            "socket_dir = \"/x\"\nclose_unread_after_ms = 3600001\n",
+            "socket_dir = \"/x\"\n[camera.a]\nclose_unread_after_ms = 100\n",
+        ] {
+            assert!(
+                matches!(Config::parse(bad), Err(ConfigError::CloseUnread { .. })),
                 "{bad:?}"
             );
         }

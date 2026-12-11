@@ -16,7 +16,7 @@
 //! | 24 | 65 | `camera`: text, 64 bytes |
 //! | 89 | 1 | `owner` code (0 none, 1 native, 2 libcamera, 3 v4l2) |
 //! | 90 | 97 | `owner_reason`: text, 96 bytes |
-//! | 187 | 1 | `state` code (0 absent, 1 streaming, 2 retrying, 3 backoff, 4 stopped, 5 off, 6 held, 7 raw-only) |
+//! | 187 | 1 | `state` code (0 absent, 1 streaming, 2 retrying, 3 backoff, 4 stopped, 5 off, 6 held, 7 raw-only, 8 idle) |
 //! | 188 | 1 | `health` code (0 unknown, 1 healthy, 2 degraded, 3 failed) |
 //! | 189 | 65 | `health_reason`: text, 64 bytes |
 //! | 254 | 1 | `three_a` code (0: no 3A controller runs) |
@@ -166,6 +166,8 @@ pub enum CameraState {
     Off,
     Held,
     RawOnly,
+    /// Closed because nobody reads it (`close_unread_after_ms`); opens for a reader.
+    Idle,
 }
 
 /// The device's health, as its backend reports it.
@@ -316,6 +318,7 @@ pub fn read_snapshot(bytes: &[u8]) -> Result<Snapshot, SnapshotError> {
         5 => CameraState::Off,
         6 => CameraState::Held,
         7 => CameraState::RawOnly,
+        8 => CameraState::Idle,
         code => {
             return Err(SnapshotError::Code {
                 field: "state",
@@ -445,6 +448,7 @@ impl Snapshot {
             CameraState::Off => 5,
             CameraState::Held => 6,
             CameraState::RawOnly => 7,
+            CameraState::Idle => 8,
         });
         put.u8(match self.health {
             Health::Unknown => 0,

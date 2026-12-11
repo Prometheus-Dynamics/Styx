@@ -559,7 +559,10 @@ fn serve_camera_socket(
     accept_readers(
         &listener,
         shared,
-        |reply| tx.send(Command::Handshake(reply)).is_ok(),
+        |reply| {
+            slot.reader_asked();
+            tx.send(Command::Handshake(reply)).is_ok()
+        },
         |planned, accepted| tx.send(Command::Attach(planned, accepted)).is_ok(),
     );
     let _ = std::fs::remove_file(path);
@@ -580,8 +583,10 @@ fn serve_isp_socket(path: &Path, slot: &Slot, k: usize, shared: &Shared) {
         &listener,
         shared,
         |reply| {
+            slot.reader_asked();
             // During a mode switch, the old ISP thread drops its route before the new attempt
-            // spawns its replacement. Wait briefly while `switching` is set so a reader that
+            // spawns its replacement (and a camera closed for want of readers has none until it
+            // opens). Wait briefly while `switching` is set so a reader that
             // reconnects immediately on `StreamEnd::Reconfigured` reaches the new ISP thread
             // instead of closing before its offer.
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -593,7 +598,10 @@ fn serve_isp_socket(path: &Path, slot: &Slot, k: usize, shared: &Shared) {
                 }) {
                     break;
                 }
-                if !slot.switching.load(Ordering::Acquire)
+                // A camera closed for want of readers opens for this one: wait for its ISP.
+                let opening =
+                    slot.switching.load(Ordering::Acquire) || slot.opening.load(Ordering::Acquire);
+                if !opening
                     || shared.shutdown.load(Ordering::Acquire)
                     || std::time::Instant::now() >= deadline
                 {

@@ -604,6 +604,9 @@ struct Out {
     producer: Producer<()>,
     /// The producer's readers cut off for the reserve, as the status last carried it.
     cuts_shown: u64,
+    /// When readers that left were last looked for (`CLOCK_MONOTONIC` ns), while the camera is
+    /// closed when unread ([`Slot::watch_readers`]).
+    reaped_ns: u64,
     generation: u64,
     /// With a rotation, the turned pictures' buffers: the producer publishes from these, and the
     /// ISP's picture is let go as soon as it is turned.
@@ -696,10 +699,19 @@ impl Out {
             }
             None => None,
         };
-        Hop::Queued.stamp(blob, styx_socket::clock_ns());
+        let now_ns = styx_socket::clock_ns();
+        Hop::Queued.stamp(blob, now_ns);
         let dropped = self.producer.publish_with(lease, blob).is_err();
         self.producer.reclaim();
         self.release();
+        // A camera closed when unread counts its readers as they are: the producer, on the back
+        // end's pool, would see one that left only under pressure.
+        if slot.watch_readers.load(Ordering::Relaxed)
+            && now_ns.saturating_sub(self.reaped_ns) >= crate::worker::REAP_EVERY_NS
+        {
+            self.reaped_ns = now_ns;
+            self.producer.reap_closed();
+        }
         let readers = self.producer.reader_count();
         #[cfg(feature = "preview")]
         if let (Some(preview), Some(share)) = (&slot.preview, preview_share) {
@@ -1339,6 +1351,7 @@ impl Stage {
                 shadow: (0..be).map(|_| None).collect(),
                 producer,
                 cuts_shown: 0,
+                reaped_ns: 0,
                 generation,
                 turn,
             };
