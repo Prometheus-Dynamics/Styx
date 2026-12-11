@@ -342,13 +342,16 @@ fn default_preview_serves_raw_yuyv_camera_without_isp() {
     assert_eq!(jpeg[..2], [0xFF, 0xD8]);
     assert_eq!(jpeg[jpeg.len() - 2..], [0xFF, 0xD9]);
 
-    let line = ask(&control, "list")
-        .into_iter()
-        .find(|l| l.starts_with("camera usb:0 "))
-        .and_then(|l| parse_camera_line(&l))
-        .expect("usb:0 camera line");
-    assert_eq!(line.preview.as_deref(), Some("styx.usb:0.preview"));
-    assert!(line.preview_sent.unwrap_or(0) >= 1, "{line:?}");
+    // A picture is counted just after it goes out, so a viewer may have it first.
+    wait_until("the picture sent to be counted", || {
+        let line = ask(&control, "list")
+            .into_iter()
+            .find(|l| l.starts_with("camera usb:0 "))
+            .and_then(|l| parse_camera_line(&l))
+            .expect("usb:0 camera line");
+        assert_eq!(line.preview.as_deref(), Some("styx.usb:0.preview"));
+        line.preview_sent >= Some(1)
+    });
 
     service.shutdown();
 }
