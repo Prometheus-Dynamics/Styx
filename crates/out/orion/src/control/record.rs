@@ -4,6 +4,11 @@
 //! `isp0`, or `isp1`) and writes frames via [`styx_record::QueuedRecorder`] on a worker thread so
 //! recording never stalls the control bridge or the camera's producer.
 //!
+//! A recording may stop by itself ([`RecordLimits`]): at a length of the camera's time, measured
+//! on the frames' own timestamps from the first one, or before its frames' bytes would pass a
+//! size. Its status then says which (`ended`), and the camera's `recording` goes false as for a
+//! stop.
+//!
 //! Every recording is a file in one recordings directory ([`RecordingsDir`]): a path asked for
 //! is taken relative to it (an absolute one must name a place in it), and the file is opened
 //! beneath the directory's handle with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
@@ -25,7 +30,7 @@ use std::time::{Duration, Instant};
 use orion::actions::Outcome;
 use styx_control_proto::CameraLine;
 use styx_controls::FrameMetadata;
-use styx_record::{FileSink, QueuedRecorder, RecordingHeader, SyncMode, WriteBehind};
+use styx_record::{FileSink, Queued, QueuedRecorder, RecordingHeader, SyncMode, WriteBehind};
 use styx_socket::{ReadError, Reader};
 
 use crate::control::wire::{RecordStatusReply, StreamKind, code};
@@ -36,6 +41,32 @@ const DEFAULT_QUEUE_BYTES: usize = 16 << 20;
 const MIN_QUEUE_BYTES: usize = 512 << 10;
 /// How long `start` waits for the first frame to arrive on the socket to populate the header.
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(3);
+
+/// Where a recording stops by itself; `None` is no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecordLimits {
+    /// Seconds of the camera's time, from the first frame's timestamp.
+    pub seconds: Option<u64>,
+    /// The frames' bytes: the frame that would pass it is not recorded.
+    pub bytes: Option<u64>,
+}
+
+impl RecordLimits {
+    /// The limit a frame of `span` bytes at `ns` reaches, given the first frame's time and the
+    /// bytes taken so far: it is not recorded, and the recording ends.
+    fn reached(&self, first_ns: u64, ns: u64, taken: u64, span: u64) -> Option<&'static str> {
+        if self
+            .seconds
+            .is_some_and(|s| ns.saturating_sub(first_ns) >= s.saturating_mul(1_000_000_000))
+        {
+            return Some("max_seconds");
+        }
+        if self.bytes.is_some_and(|b| taken.saturating_add(span) > b) {
+            return Some("max_bytes");
+        }
+        None
+    }
+}
 
 /// Error returned by [`RecordingManager`] operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,6 +266,7 @@ struct SharedCounters {
     frames_dropped: AtomicU64,
     written_bytes: AtomicU64,
     error: Mutex<Option<String>>,
+    ended: Mutex<Option<&'static str>>,
 }
 
 impl SharedCounters {
@@ -245,6 +277,7 @@ impl SharedCounters {
             frames_dropped: AtomicU64::new(0),
             written_bytes: AtomicU64::new(0),
             error: Mutex::new(None),
+            ended: Mutex::new(None),
         }
     }
 
@@ -266,6 +299,11 @@ impl SharedCounters {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
+            ended: self
+                .ended
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .map(str::to_owned),
         }
     }
 }
@@ -341,6 +379,7 @@ impl RecordingManager {
         stream: StreamKind,
         path: PathBuf,
         queue_bytes: Option<usize>,
+        limits: RecordLimits,
         recordings: Option<&Path>,
     ) -> Result<RecordStatusReply, RecordActionError> {
         let camera = &camera_line.id;
@@ -417,6 +456,13 @@ impl RecordingManager {
         let payload = entry.layouts.span().ok_or_else(|| {
             RecordActionError::failed(code::SERVICE, "frame plane layout overflows")
         })?;
+        if limits.bytes.is_some_and(|b| (payload as u64) > b) {
+            return Err(RecordActionError::rejected(
+                code::RANGE,
+                format!("max_bytes is less than one frame ({payload} bytes)"),
+            ));
+        }
+        let first_ns = entry.timestamp_ns;
         let header = RecordingHeader {
             device: camera.clone(),
             keys: vec![format!("{camera}:{}", stream.as_str())],
@@ -445,7 +491,7 @@ impl RecordingManager {
                 RecordActionError::failed(code::SERVICE, format!("create {}: {e}", path.display()))
             })?;
 
-        record_socket_frame(&mut recorder, &first).map_err(|e| {
+        let taken = record_socket_frame(&mut recorder, &first).map_err(|e| {
             RecordActionError::failed(code::SERVICE, format!("record first frame: {e}"))
         })?;
         drop(first);
@@ -459,7 +505,12 @@ impl RecordingManager {
         let thread = std::thread::Builder::new()
             .name(format!("styx-orion-rec:{camera}"))
             .spawn(move || {
-                record_loop(reader, recorder, &worker_stop, &worker_counters);
+                let limit = Limit {
+                    limits,
+                    first_ns,
+                    taken,
+                };
+                record_loop(reader, recorder, limit, &worker_stop, &worker_counters);
             })
             .map_err(|e| {
                 RecordActionError::failed(code::SERVICE, format!("spawn recorder thread: {e}"))
@@ -571,10 +622,11 @@ fn wait_first_frame(reader: &mut Reader, wait: Duration) -> Result<styx_socket::
     }
 }
 
+/// Records `frame`; the bytes it adds to the recording (0 when the queue dropped it).
 fn record_socket_frame(
     recorder: &mut QueuedRecorder,
     frame: &styx_socket::Frame,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let meta = FrameMetadata::from_bytes(frame.user()).unwrap_or_default();
     frame
         .read(|lease| {
@@ -592,7 +644,10 @@ fn record_socket_frame(
                 .ok_or_else(|| "frame extends past its buffer".to_owned())?;
             recorder
                 .record_frame(lease.entry(), &meta, data)
-                .map(|_| ())
+                .map(|queued| match queued {
+                    Queued::Taken => span as u64,
+                    Queued::Dropped => 0,
+                })
                 .map_err(|e| e.to_string())
         })
         .map_err(|torn| torn.to_string())?
@@ -609,18 +664,42 @@ fn sync_counters(counters: &SharedCounters, recorder: &QueuedRecorder) {
         .store(stats.written_bytes, Ordering::Release);
 }
 
+/// A recording's limits, with what it has taken so far.
+struct Limit {
+    limits: RecordLimits,
+    first_ns: u64,
+    taken: u64,
+}
+
 fn record_loop(
     mut reader: Reader,
     mut recorder: QueuedRecorder,
+    mut limit: Limit,
     stop: &AtomicBool,
     counters: &SharedCounters,
 ) {
     while !stop.load(Ordering::Acquire) {
         match reader.next_frame() {
             Ok(Some(frame)) => {
-                if let Err(err) = record_socket_frame(&mut recorder, &frame) {
-                    counters.set_error(err);
+                let entry = frame.lease().entry();
+                let span = entry.layouts.span().unwrap_or(0) as u64;
+                if let Some(why) =
+                    limit
+                        .limits
+                        .reached(limit.first_ns, entry.timestamp_ns, limit.taken, span)
+                {
+                    *counters
+                        .ended
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(why);
                     break;
+                }
+                match record_socket_frame(&mut recorder, &frame) {
+                    Ok(taken) => limit.taken = limit.taken.saturating_add(taken),
+                    Err(err) => {
+                        counters.set_error(err);
+                        break;
+                    }
                 }
                 sync_counters(counters, &recorder);
             }
@@ -756,6 +835,31 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_is_reached_by_the_frame_that_would_pass_it() {
+        let none = RecordLimits::default();
+        assert_eq!(none.reached(0, u64::MAX, u64::MAX - 1, 1), None);
+        let time = RecordLimits {
+            seconds: Some(2),
+            bytes: None,
+        };
+        assert_eq!(time.reached(10, 10 + 1_999_999_999, 0, 1), None);
+        assert_eq!(
+            time.reached(10, 10 + 2_000_000_000, 0, 1),
+            Some("max_seconds")
+        );
+        let size = RecordLimits {
+            seconds: None,
+            bytes: Some(300),
+        };
+        assert_eq!(
+            size.reached(0, 0, 200, 100),
+            None,
+            "exactly the limit is kept"
+        );
+        assert_eq!(size.reached(0, 0, 201, 100), Some("max_bytes"));
+    }
+
+    #[test]
     fn with_no_recordings_directory_nothing_is_recorded() {
         let line: CameraLine = CameraLine::default();
         let err = RecordingManager::new()
@@ -764,6 +868,7 @@ mod tests {
                 StreamKind::Raw,
                 PathBuf::from("a.styxrec"),
                 None,
+                RecordLimits::default(),
                 None,
             )
             .expect_err("no directory");

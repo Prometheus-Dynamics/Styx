@@ -10,7 +10,7 @@ pub use bridge::{
     BridgeConfig, CAMERA_STATUS_FIELDS, CAMERAS_FIELDS, ControlBridge, ControlBridgeError,
 };
 pub use client::{BridgeCallError, ControlBridgeClient};
-pub use record::{RecordActionError, RecordingsDir};
+pub use record::{RecordActionError, RecordLimits, RecordingsDir};
 pub use wire::{
     ACTION_CONTROLS, ACTION_LIST, ACTION_MODES, ACTION_RECORD_START, ACTION_RECORD_STATUS,
     ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_SET_PREVIEW,

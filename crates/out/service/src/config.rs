@@ -171,6 +171,9 @@ impl ListedBackends {
     }
 }
 
+/// The longest `label`, in bytes.
+pub const LABEL_MAX: usize = 64;
+
 /// One camera's requested settings. Every field is optional.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -284,13 +287,19 @@ pub struct CameraConfig {
     /// each in file-name order at `fps_milli` (30 a second without it). Controls are refused
     /// unless `replay_device` declares them. The end of the recording stops the camera (a manual
     /// `start` plays it again), or with `replay_repeat` it plays again at once, its ids and times
-    /// carrying on. A file that cannot be read is a failure like any camera's: retried with the
+    /// carrying on: pass `k` of a recording of `N` ids starts at id `k·N` (`list` gives `N` as
+    /// `replay_frames`, see `crate::replay`). A file that cannot be read is a failure like any camera's: retried with the
     /// backoff. Needs the `replay` feature; without it the config is refused.
     #[serde(default)]
     pub replay: Option<PathBuf>,
     /// With `replay`: play the recording again at its end, without a gap (default false).
     #[serde(default)]
     pub replay_repeat: Option<bool>,
+    /// A name for people, shown as `label` in `list` (e.g. "replay: mapping walk-through", so a
+    /// client shows a recording as one). At most [`LABEL_MAX`] bytes, without `=` or control
+    /// characters. Any camera may have one.
+    #[serde(default)]
+    pub label: Option<String>,
     /// With `replay`: the device the recording stands in for (`[camera.<id>.replay_device]`, see
     /// [`ReplayDevice`]): the modes and controls it answers with. Absent: it has neither, and a
     /// set or a switch is refused.
@@ -536,6 +545,27 @@ pub(crate) fn parse_second_size(text: &str) -> Option<Option<(u32, u32)>> {
 }
 
 impl CameraConfig {
+    /// Why this camera's `label` cannot be used, if it cannot: empty, too long, or holding `=`
+    /// or a control character (it is written into `list` as it is).
+    pub fn check_label(&self) -> Result<(), String> {
+        let Some(label) = &self.label else {
+            return Ok(());
+        };
+        if label.trim().is_empty() {
+            return Err("label is empty".to_string());
+        }
+        if label.len() > LABEL_MAX {
+            return Err(format!(
+                "label is {} bytes, at most {LABEL_MAX}",
+                label.len()
+            ));
+        }
+        if label.contains('=') || label.chars().any(char::is_control) {
+            return Err("label holds `=` or a control character".to_string());
+        }
+        Ok(())
+    }
+
     /// Why this camera's `replay` keys cannot be used, if they cannot: `replay_repeat` without
     /// `replay`, a `replay_device` without it or that no camera could be, `replay` with `force` (a recording has no backend), or `replay` in a build
     /// without the `replay` feature.
@@ -885,6 +915,8 @@ pub enum ConfigError {
     Isp { camera: String, message: String },
     /// A camera's `replay` keys cannot be used.
     Replay { camera: String, message: String },
+    /// A camera's `label` cannot be shown.
+    Label { camera: String, message: String },
     /// A camera's `preview` keys cannot be used.
     Preview { camera: String, message: String },
     /// `backends` names no backend.
@@ -910,6 +942,7 @@ impl std::fmt::Display for ConfigError {
             }
             ConfigError::Isp { camera, message }
             | ConfigError::Replay { camera, message }
+            | ConfigError::Label { camera, message }
             | ConfigError::Preview { camera, message } => {
                 write!(f, "camera {camera}: {message}")
             }
@@ -981,6 +1014,12 @@ impl Config {
             settings
                 .check_replay()
                 .map_err(|message| ConfigError::Replay {
+                    camera: camera.clone(),
+                    message,
+                })?;
+            settings
+                .check_label()
+                .map_err(|message| ConfigError::Label {
                     camera: camera.clone(),
                     message,
                 })?;
@@ -1263,6 +1302,28 @@ mod tests {
             ),
             Err(ConfigError::Replay { .. })
         ));
+    }
+
+    #[test]
+    fn a_label_is_a_short_line_of_text() {
+        let config = Config::parse("socket_dir = \"/x\"\n[camera.r]\nlabel = \"replay: a walk\"\n")
+            .expect("a label parses");
+        assert_eq!(config.camera["r"].label.as_deref(), Some("replay: a walk"));
+        let too_long = format!(
+            "socket_dir = \"/x\"\n[camera.r]\nlabel = \"{}\"\n",
+            "a".repeat(65)
+        );
+        for bad in [
+            "socket_dir = \"/x\"\n[camera.r]\nlabel = \"a=b\"\n",
+            "socket_dir = \"/x\"\n[camera.r]\nlabel = \"two\\nlines\"\n",
+            "socket_dir = \"/x\"\n[camera.r]\nlabel = \" \"\n",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(Config::parse(bad), Err(ConfigError::Label { .. })),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

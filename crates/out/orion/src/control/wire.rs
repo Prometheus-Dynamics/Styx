@@ -377,6 +377,14 @@ pub struct RecordStartAsk {
     /// Optional bounded write-behind queue size in bytes (defaults to 16 MiB).
     #[serde(default)]
     pub queue_bytes: Option<usize>,
+    /// Stop by itself once this many seconds of the camera's time are recorded (from the first
+    /// frame's timestamp). `None` or 0: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<u64>,
+    /// Stop by itself before the frames' bytes would pass this many (the file adds a few dozen
+    /// bytes a frame). `None` or 0: no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 /// Arguments for [`ACTION_RECORD_STATUS`].
@@ -473,6 +481,13 @@ pub struct CameraSummary {
     pub preview_avg_frame_bytes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_achieved_fps: Option<f64>,
+    /// The config's name for people (`label`), absent without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// A repeating replay's ids per pass: pass `k` starts at id `k·N` (absent while unknown and
+    /// for a camera that is no replay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_frames: Option<u64>,
     pub last_error: Option<String>,
     pub recording: bool,
     /// The raw ring: buffers, the reserve the camera keeps, frames given back from the keep
@@ -566,6 +581,8 @@ impl CameraSummary {
             preview_mbps,
             preview_avg_frame_bytes,
             preview_achieved_fps,
+            label: line.label.clone(),
+            replay_frames: line.replay_frames,
             last_error: line.last_error.clone(),
             recording,
             buffers: line.buffers,
@@ -1045,6 +1062,10 @@ pub struct RecordStatusReply {
     pub frames_dropped: u64,
     pub written_bytes: u64,
     pub error: Option<String>,
+    /// Why the recording ended by itself (`max_seconds` or `max_bytes`); absent while it runs
+    /// and when it was stopped or failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<String>,
 }
 
 /// Reply for [`ACTION_RECORD_STATUS`].

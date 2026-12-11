@@ -54,6 +54,8 @@ pub struct PngFolder {
     read: u64,
     delivered: u64,
     dropped: u64,
+    /// The id the last frame read was given (handed out or skipped), since the start.
+    last_stamped: Option<u64>,
     restamp: Restamp,
 }
 
@@ -158,6 +160,7 @@ impl PngFolder {
             read: 0,
             delivered: 0,
             dropped: 0,
+            last_stamped: None,
             restamp: Restamp::Recorded,
         })
     }
@@ -192,6 +195,12 @@ impl PngFolder {
         self.dropped
     }
 
+    /// The id the last image read was given, handed out or skipped (as
+    /// [`crate::Replay::last_stamped`]).
+    pub fn last_stamped(&self) -> Option<u64> {
+        self.last_stamped
+    }
+
     /// Plays the folder again from its first image, from the same pool (the frames handed out
     /// stay valid). The ids and times start from 0 again, and so does the stamping
     /// ([`PngFolder::restamp_from`]).
@@ -210,6 +219,12 @@ impl PngFolder {
         };
     }
 
+    /// Moves the frames read from here on in time only, their ids keeping the offset they have
+    /// (as [`crate::Replay::retime_from`]).
+    pub fn retime_from(&mut self, first_ns: u64) {
+        self.restamp.retime(first_ns);
+    }
+
     /// The next image as a frame, or `None` after the last one. An image whose buffer is not free
     /// (every buffer is held) is skipped and counted in [`PngFolder::dropped`].
     pub fn next_frame(&mut self) -> Result<Option<FrameLease<FrameMetadata>>, RecordError> {
@@ -220,6 +235,7 @@ impl PngFolder {
             let mut entry = FrameEntry::new(n, n * self.interval_ns, self.format, self.layouts);
             let mut meta = FrameMetadata::default();
             self.restamp.apply(&mut entry, &mut meta);
+            self.last_stamped = Some(entry.id);
             let mut lease = match self.pool.acquire(entry) {
                 Ok(lease) => lease,
                 Err(AcquireError::Exhausted) => {

@@ -10,10 +10,18 @@
 //! and its ids carrying on. Without it the end of the recording ends the capture
 //! ([`ReplayCapture::finished`]), which the worker takes as a stop.
 //!
+//! Passes: every pass of a repeating replay has the same ids, moved by a whole number of passes.
+//! Its ids per pass, `N`, are the folder's images, or a recording's ids from its first frame to its
+//! last (gaps it has included), known when the first pass ends; the camera lists them as
+//! `replay_frames`. Pass `k` starts at id `k·N` and its frames are `k·N + i`, `i` the frame's place
+//! in the pass, so `id % N == 0` is the first frame of a pass: a consumer that must start over on
+//! each pass (a map, a track) starts over there. A frame skipped in a pass (every buffer held)
+//! leaves its id unused, and the next pass still starts on its multiple of `N`.
+//!
 //! A replay that falls behind (its camera thread paused past [`LATE_NS`] or two frame spacings)
 //! does not catch up: the late frame comes out, and the frames after it are due from now on at
 //! their recorded spacing, so a pause of any length costs one late frame, never a burst of every
-//! frame due in it.
+//! frame due in it. Only their times move: their ids are kept, so a pause never moves a pass.
 //!
 //! A folder (with the `replay-png` feature) is a folder of PNG images (`styx_record::PngFolder`),
 //! one frame each in file-name order at the camera's `fps_milli` (30 a second without it), decoded
@@ -26,7 +34,8 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use styx_controls::{FrameMetadata, Update};
@@ -129,6 +138,33 @@ impl Frames {
             Frames::Png(folder) => folder.restamp_from(id, ns),
         }
     }
+
+    /// The frames read from here on move in time only, keeping their ids.
+    fn retime_from(&mut self, ns: u64) {
+        match self {
+            Frames::Recording(replay) => replay.retime_from(ns),
+            #[cfg(feature = "replay-png")]
+            Frames::Png(folder) => folder.retime_from(ns),
+        }
+    }
+
+    /// The id the last frame read was given, handed out or skipped.
+    fn last_stamped(&self) -> Option<u64> {
+        match self {
+            Frames::Recording(replay) => replay.last_stamped(),
+            #[cfg(feature = "replay-png")]
+            Frames::Png(folder) => folder.last_stamped(),
+        }
+    }
+
+    /// The ids in one pass where they are known before the first pass ends: a folder's images.
+    fn ids_per_pass(&self) -> Option<u64> {
+        match self {
+            Frames::Recording(_) => None,
+            #[cfg(feature = "replay-png")]
+            Frames::Png(folder) => u64::try_from(folder.images()).ok().filter(|&n| n > 0),
+        }
+    }
 }
 
 /// The format of the recording or folder at `path`, and its rate: `fps_milli`, or the recording's
@@ -162,6 +198,12 @@ pub(crate) struct ReplayCapture {
     device: Option<Shared>,
     /// The rate the frames are handed out at, in place of their recorded spacing.
     rate_milli: Option<u32>,
+    /// Ids in one pass (see the module documentation), once known.
+    per_pass: Option<u64>,
+    /// The id the pass being read starts at: a multiple of `per_pass`.
+    pass_start: u64,
+    /// Where `per_pass` is shown (the camera's `replay_frames`; 0 while unknown).
+    shown: Option<Arc<AtomicU64>>,
 }
 
 /// The time between frames at `rate_milli`.
@@ -175,6 +217,7 @@ impl ReplayCapture {
     pub(crate) fn open(path: &Path, repeat: bool, fps_milli: u32) -> Result<Self, String> {
         let mut replay = Frames::open(path, fps_milli)?;
         replay.restamp_from(0, styx_socket::clock_ns());
+        let per_pass = replay.ids_per_pass();
         Ok(Self {
             path: path.to_path_buf(),
             repeat,
@@ -187,7 +230,23 @@ impl ReplayCapture {
             caught_up: 0,
             device: None,
             rate_milli: None,
+            per_pass,
+            pass_start: 0,
+            shown: None,
         })
+    }
+
+    /// Shows the ids per pass in `shown` (0 while unknown), now and when they become known.
+    pub(crate) fn show_passes_in(mut self, shown: Arc<AtomicU64>) -> Self {
+        shown.store(self.per_pass.unwrap_or(0), Ordering::Relaxed);
+        self.shown = Some(shown);
+        self
+    }
+
+    /// Ids in one pass, once known (see the module documentation).
+    #[cfg(test)]
+    pub(crate) fn ids_per_pass(&self) -> Option<u64> {
+        self.per_pass
     }
 
     /// The capture as `device`'s, at `rate_milli` where one is given.
@@ -230,11 +289,11 @@ impl ReplayCapture {
     fn read(&mut self) -> Result<Option<FrameLease<FrameMetadata>>, CaptureError> {
         let mut restarted = false;
         loop {
+            // At a set rate the times are the rate's; the ids keep their place in the pass.
             if let Some(milli) = self.rate_milli
-                && let Some((id, ns)) = self.last
+                && let Some((_, ns)) = self.last
             {
-                self.replay
-                    .restamp_from(id.saturating_add(1), ns.saturating_add(spacing(milli)));
+                self.replay.retime_from(ns.saturating_add(spacing(milli)));
             }
             let read = self
                 .replay
@@ -252,14 +311,28 @@ impl ReplayCapture {
                     return Ok(Some(lease));
                 }
                 None if self.repeat && !restarted => {
-                    let Some((id, ns)) = self.last else {
+                    let Some((handed, ns)) = self.last else {
                         return Ok(None);
                     };
+                    // The pass's last id, its frame handed out or skipped.
+                    let id = self.replay.last_stamped().map_or(handed, |s| s.max(handed));
                     self.replay
                         .restart(&self.path)
                         .map_err(|e| CaptureError::Failed(describe(&self.path, &e)))?;
+                    // The next pass starts on the next multiple of the ids per pass (the first
+                    // pass's ids, when nothing said them sooner), never below an id read.
+                    let first = self.pass_start;
+                    let n = *self
+                        .per_pass
+                        .get_or_insert_with(|| id.saturating_sub(first).saturating_add(1));
+                    if let Some(shown) = &self.shown {
+                        shown.store(n, Ordering::Relaxed);
+                    }
+                    let next = first.saturating_add(n).max((id / n).saturating_add(1) * n);
+                    self.pass_start = next;
+                    self.last = Some((next - 1, ns));
                     self.replay
-                        .restamp_from(id.saturating_add(1), ns.saturating_add(self.spacing_ns));
+                        .restamp_from(next, ns.saturating_add(self.spacing_ns));
                     restarted = true;
                 }
                 None => return Ok(None),
@@ -314,9 +387,9 @@ impl Capture for ReplayCapture {
             && let Some((id, _)) = self.last
         {
             // Behind by a pause: the frames after this one are due from now, not from the
-            // timeline the pause left behind. O(1), whatever the pause's length.
-            self.replay
-                .restamp_from(id.saturating_add(1), now.saturating_add(self.spacing_ns));
+            // timeline the pause left behind. O(1), whatever the pause's length. Their ids are
+            // kept: a pause moves no pass.
+            self.replay.retime_from(now.saturating_add(self.spacing_ns));
             self.last = Some((id, now));
             self.caught_up += 1;
         }
@@ -400,6 +473,11 @@ mod tests {
     const SPACING_NS: u64 = 10_000_000;
 
     fn write(path: &Path, frames: u64) {
+        write_ids(path, &(0..frames).collect::<Vec<_>>());
+    }
+
+    /// A recording of frames with these ids, each at its id's place on a 10 ms grid.
+    fn write_ids(path: &Path, ids: &[u64]) {
         let code = FourCc::GREY;
         let layouts = packed_layouts(code, 16, 8, None, None).expect("layouts");
         let format = MediaFormat::with_defaults(code, Resolution::new(16, 8).expect("size"));
@@ -415,7 +493,7 @@ mod tests {
         let pool: FramePool<FrameMetadata> =
             FramePool::host(2, BufferSize::new(span, 0)).expect("pool");
         let mut recorder = Recorder::create(path, &header).expect("recorder");
-        for i in 0..frames {
+        for &i in ids {
             let entry = FrameEntry::new(i, 1_000_000_000 + i * SPACING_NS, format, layouts);
             let lease = pool.acquire(entry).expect("a buffer");
             recorder.record(&lease).expect("record");
@@ -472,5 +550,44 @@ mod tests {
             lease.timestamp_ns() <= now && now - lease.timestamp_ns() < 200_000_000,
             "its time is now, not the timeline the pause left behind"
         );
+    }
+
+    /// A repeating recording whose ids have a gap (3 was dropped when it was recorded): pass `k`
+    /// is ids `6k + i` for each recorded place `i`, so `id % 6 == 0` is each pass's first frame.
+    /// A pause in the first pass (the replay catches up) moves times, never ids.
+    #[test]
+    fn a_repeating_replay_numbers_each_pass_from_a_multiple_of_its_ids_per_pass() {
+        let dir = tempfile::tempdir().expect("a scratch folder");
+        let path = dir.path().join("r.styxrec");
+        write_ids(&path, &[0, 1, 2, 4, 5]);
+        let shown = Arc::new(AtomicU64::new(u64::MAX));
+        let mut capture = ReplayCapture::open(&path, true, 0)
+            .expect("open")
+            .show_passes_in(Arc::clone(&shown));
+        assert_eq!(
+            shown.load(Ordering::Relaxed),
+            0,
+            "unknown before a pass ends"
+        );
+        let next = |capture: &mut ReplayCapture| {
+            capture
+                .next_frame(Duration::from_secs(1))
+                .expect("a frame")
+                .expect("in time")
+                .id()
+        };
+        let mut ids = vec![next(&mut capture), next(&mut capture)];
+        std::thread::sleep(Duration::from_millis(600));
+        while ids.len() < 15 {
+            ids.push(next(&mut capture));
+        }
+        assert!(capture.caught_up >= 1, "the pause was caught up");
+        assert_eq!(
+            ids,
+            [0, 1, 2, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17],
+            "each pass from a multiple of 6, its gap kept"
+        );
+        assert_eq!(capture.ids_per_pass(), Some(6));
+        assert_eq!(shown.load(Ordering::Relaxed), 6);
     }
 }

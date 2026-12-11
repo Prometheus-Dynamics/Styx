@@ -293,14 +293,21 @@ fn a_repeating_recording_plays_on_and_a_reader_on_its_socket_takes_its_frames() 
     let log: Log = Arc::default();
     let service = start(
         dir.path(),
-        &format!("replay = \"{}\"\nreplay_repeat = true\n", file.display()),
+        &format!(
+            "replay = \"{}\"\nreplay_repeat = true\nlabel = \"replay: a walk\"\n",
+            file.display()
+        ),
         &log,
     );
     let control = service.control_socket().to_path_buf();
 
-    // Three plays and more: the ids and the spacing run on across each repeat.
+    // Three plays and more: the ids and the spacing run on across each repeat, pass `k` from id
+    // `k·FRAMES`, and the list says how many ids a pass has, with the camera's label.
     wait_until("three plays", || seen(&log).len() as u64 > 3 * FRAMES);
     check_play(&seen(&log), 0);
+    let line = status(&control);
+    assert_eq!(field(&line, "replay_frames"), Some("5"), "{line}");
+    assert!(line.contains(" label=replay: a walk last_error="), "{line}");
 
     let socket = camera_socket(dir.path(), CAM);
     let mut reader = Reader::connect(UnixStream::connect(&socket).expect("connect"))
@@ -626,5 +633,8 @@ fn a_folder_of_png_images_is_served_at_the_cameras_rate_and_repeats() {
     let line = status(&control);
     assert_eq!(field(&line, "owner"), Some("replay"), "{line}");
     assert_eq!(field(&line, "state"), Some("streaming"), "{line}");
+    // A folder's ids per pass are its images, known from the start.
+    assert_eq!(field(&line, "replay_frames"), Some("5"), "{line}");
+    assert!(line.contains(" label=- last_error="), "{line}");
     service.shutdown();
 }

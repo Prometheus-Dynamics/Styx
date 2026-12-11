@@ -327,6 +327,10 @@ pub struct CameraStatus {
     /// The camera is a recording the service replays (`replay`), not a device: no scan lists it
     /// and no backend owns it.
     pub replay: bool,
+    /// The camera's `label` from the config: a name for people.
+    pub label: Option<String>,
+    /// A repeating replay's ids per pass (`crate::replay`), once known.
+    pub replay_frames: Option<u64>,
     /// Why that backend owns it, in one line (the chooser's reason).
     pub reason: Option<String>,
     pub state: State,
@@ -571,6 +575,8 @@ pub struct Slot {
     /// The device a recording stands in for (`replay_device`), with what was set on it.
     #[cfg(feature = "replay")]
     pub(crate) replay_device: Option<crate::replay_device::Shared>,
+    /// A repeating replay's ids per pass, as the replay found them (0 while unknown).
+    pub(crate) replay_frames: Arc<AtomicU64>,
 }
 
 /// A request to a camera's worker thread.
@@ -653,6 +659,8 @@ impl Slot {
             total_failures: 0,
             next_delay: None,
             last_error: None,
+            label: settings.label.clone(),
+            replay_frames: None,
             producer_since_ns: None,
             layout_refused: None,
             contract_mismatch: None,
@@ -729,6 +737,7 @@ impl Slot {
             preview,
             #[cfg(feature = "replay")]
             replay_device,
+            replay_frames: Arc::default(),
         }
     }
 
@@ -789,6 +798,7 @@ impl Slot {
     pub fn snapshot(&self) -> CameraStatus {
         let mut status = lock(&self.status).clone();
         self.judge(&mut status, styx_socket::clock_ns());
+        status.replay_frames = Some(self.replay_frames.load(Ordering::Relaxed)).filter(|&n| n > 0);
         status.isp.made = self.isp_hot.made.load(Ordering::Relaxed);
         status.isp.skipped = self.isp_hot.skipped.load(Ordering::Relaxed);
         status.isp.start_skipped = self.isp_hot.start_skipped.load(Ordering::Relaxed);

@@ -565,6 +565,12 @@ pub struct CameraLine {
     /// Why the ISP in force is not the one asked for, or the last refusal (`isp_reason=`, one word:
     /// spaces are `_`).
     pub isp_reason: Option<String>,
+    /// A repeating replay's ids per pass (`replay_frames=`): pass `k` starts at id `k·N`, so
+    /// `id % N == 0` is a pass's first frame. `None` while unknown and for a camera that is no
+    /// replay.
+    pub replay_frames: Option<u64>,
+    /// The config's name for people (`label=`, free text without `=`, just before `last_error=`).
+    pub label: Option<String>,
     /// The last failure's message: the free text at the end of the line.
     pub last_error: Option<String>,
 }
@@ -605,11 +611,16 @@ pub fn parse_list<S: AsRef<str>>(lines: &[S]) -> Listing {
     listing
 }
 
-/// One camera line. The free text `last_error` is everything after its key.
+/// One camera line. The free text `last_error` is everything after its key, and the free text
+/// `label` everything from its key to there (a label holds no `=`, so its key is the last one).
 pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
     let (head, last_error) = match line.find(" last_error=") {
         Some(at) => (&line[..at], Some(&line[at + " last_error=".len()..])),
         None => (line, None),
+    };
+    let (head, label) = match head.rfind(" label=") {
+        Some(at) => (&head[..at], Some(&head[at + " label=".len()..])),
+        None => (head, None),
     };
     let mut words = head.split_ascii_whitespace();
     if words.next()? != "camera" {
@@ -717,10 +728,12 @@ pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
             "preview_reason" => camera.preview_reason = text,
             "isp_reason_at" => camera.isp_reason_at_ns = number,
             "isp_reason" => camera.isp_reason = text,
+            "replay_frames" => camera.replay_frames = number,
             _ => {}
         }
     }
     camera.last_error = last_error.filter(|text| *text != "-").map(str::to_string);
+    camera.label = label.filter(|text| *text != "-").map(str::to_string);
     Some(camera)
 }
 
@@ -1208,6 +1221,25 @@ pub fn parse_version_line(line: &str) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_label_with_spaces_and_the_ids_per_pass_read_back() {
+        let cam = parse_camera_line(
+            "camera clip state=streaming replay_frames=240 label=replay: a walk last_error=no frames",
+        )
+        .expect("a camera line");
+        assert_eq!(cam.replay_frames, Some(240));
+        assert_eq!(cam.label.as_deref(), Some("replay: a walk"));
+        assert_eq!(cam.last_error.as_deref(), Some("no frames"));
+        assert_eq!(cam.state.as_deref(), Some("streaming"));
+        let cam =
+            parse_camera_line("camera c state=streaming replay_frames=- label=- last_error=-")
+                .expect("a camera line");
+        assert_eq!(
+            (cam.replay_frames, cam.label, cam.last_error),
+            (None, None, None)
+        );
+    }
 
     #[test]
     fn a_shown_value_reads_back_and_a_word_that_is_none_does_not() {

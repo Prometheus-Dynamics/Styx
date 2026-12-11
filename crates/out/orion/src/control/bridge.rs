@@ -12,7 +12,7 @@ use orion::topics::{Field, FieldId, FieldType, OnSubscribe, Publisher, SampleTim
 use styx_control_client::{ControlClient, Options as ControlOptions};
 use styx_control_proto::CameraLine;
 
-use crate::control::record::RecordingManager;
+use crate::control::record::{RecordLimits, RecordingManager};
 use crate::control::wire::{
     ACTION_CONTROLS, ACTION_LIST, ACTION_MODES, ACTION_RECORD_START, ACTION_RECORD_STATUS,
     ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_SET_PREVIEW,
@@ -827,6 +827,10 @@ impl ControlBridge {
             ask.stream,
             PathBuf::from(&ask.path),
             ask.queue_bytes,
+            RecordLimits {
+                seconds: ask.max_seconds.filter(|&s| s > 0),
+                bytes: ask.max_bytes.filter(|&b| b > 0),
+            },
             self.recordings_dir.as_deref(),
         ) {
             Ok(status) => json_ok(&status),

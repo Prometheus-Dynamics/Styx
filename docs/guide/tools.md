@@ -177,12 +177,20 @@ With styx-service's `replay` feature, a recording is a camera of the service:
 [camera.bench]
 replay = "/data/bench.styxrec"
 replay_repeat = true   # play on at the end; without it the end stops the camera
+label = "replay: bench walk"   # optional, any camera: shown as `label` in `list` and styx.list
 ```
 
 - No scan lists it and no backend owns it: its status line says `owner=replay`.
 - Its frames come from memfd buffers the camera's socket shares, restamped from id 0 on
   `CLOCK_MONOTONIC` when it opens, and handed out at their recorded spacing. A repeat carries the
   ids and times on, one recorded interval after the last frame.
+- Passes are numbered so a consumer can tell them apart: with `N` ids in one pass (a folder's
+  images, or a recording's ids from its first frame to its last, its gaps included), pass `k` is
+  ids `k·N + i`, `i` the frame's place in the pass. `id % N == 0` is the first frame of a pass, and
+  `list` gives `N` as `replay_frames` (from the start for a folder, from the end of the first pass
+  for a recording; `-` before). A frame skipped (every buffer held) leaves its id unused; a replay
+  that catches up after a pause moves its times, never its ids
+  (`a_repeating_replay_numbers_each_pass_from_a_multiple_of_its_ids_per_pass`).
 - Controls and mode switches are refused, unless the camera declares a device (below). A file that
   cannot be read backs off like a failing camera, naming it.
 - Without the feature, a config with `replay` is refused by name.

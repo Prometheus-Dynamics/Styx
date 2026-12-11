@@ -978,7 +978,8 @@ fn open_replay(
             open(path, rate_milli)?.with_device(std::sync::Arc::clone(device), rate_milli)
         }
         _ => open(path, fps_milli)?,
-    };
+    }
+    .show_passes_in(std::sync::Arc::clone(&slot.replay_frames));
     let ended = run(&mut capture);
     Ok(if capture.finished() {
         Ended::Stopped

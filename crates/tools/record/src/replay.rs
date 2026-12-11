@@ -145,6 +145,8 @@ pub struct Replay<R: Read> {
     peeked: Option<u8>,
     delivered: u64,
     dropped: u64,
+    /// The id the last frame read was given (handed out or skipped), since the start.
+    last_stamped: Option<u64>,
     samples: u64,
     late_samples: u64,
     ended: bool,
@@ -164,9 +166,22 @@ pub(crate) enum Restamp {
     From { id: u64, ns: u64 },
     /// Added to every frame's id, and to its times, as recorded.
     By { id: i128, ns: i128 },
+    /// The ids keep this offset; the next frame read is given this time and the times after it
+    /// keep their spacing from it (see [`Replay::retime_from`]).
+    Retime { id: i128, ns: u64 },
 }
 
 impl Restamp {
+    /// Moves the times of the frames read from here on: the next one to `ns`, the ids as they
+    /// are stamped now (a `From` not yet applied keeps its id).
+    pub(crate) fn retime(&mut self, ns: u64) {
+        *self = match *self {
+            Restamp::From { id, .. } => Restamp::From { id, ns },
+            Restamp::By { id, .. } | Restamp::Retime { id, .. } => Restamp::Retime { id, ns },
+            Restamp::Recorded => Restamp::Retime { id: 0, ns },
+        };
+    }
+
     /// Restamps a frame read as `entry` and `meta`, fixing the offsets on the first one.
     pub(crate) fn apply(&mut self, entry: &mut FrameEntry, meta: &mut FrameMetadata) {
         let (id, ns) = match *self {
@@ -180,6 +195,11 @@ impl Restamp {
                 by
             }
             Restamp::By { id, ns } => (id, ns),
+            Restamp::Retime { id, ns } => {
+                let by = (id, i128::from(ns) - i128::from(entry.timestamp_ns));
+                *self = Restamp::By { id: by.0, ns: by.1 };
+                by
+            }
         };
         let move_by =
             |v: u64, by: i128| u64::try_from((i128::from(v) + by).max(0)).unwrap_or(u64::MAX);
@@ -243,6 +263,14 @@ impl<R: Read> Replay<R> {
         };
     }
 
+    /// Moves the frames read from here on in time only: the next frame read gets timestamp
+    /// `first_ns` and the frames after it keep the recorded spacing from it, while every id keeps
+    /// the offset it has now (so a gap the recording has stays a gap). A replay served as a live
+    /// camera uses this after a pause, so its frames are due from now again without renumbering.
+    pub fn retime_from(&mut self, first_ns: u64) {
+        self.restamp.retime(first_ns);
+    }
+
     /// As [`Replay::new`], its buffers made by `make`, called once per buffer with the bytes each
     /// must hold at least: memory of the caller's kind (a memfd, so a replay published on a socket
     /// is read in other processes).
@@ -285,6 +313,7 @@ impl<R: Read> Replay<R> {
             peeked: None,
             delivered: 0,
             dropped: 0,
+            last_stamped: None,
             samples: 0,
             late_samples: 0,
             ended: false,
@@ -353,6 +382,13 @@ impl<R: Read> Replay<R> {
     /// Frames skipped because no buffer was free.
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// The id the last frame read was given, as restamped, whether it was handed out or skipped
+    /// because every buffer was held; `None` before the first. Kept across
+    /// [`Replay::restart`] until a frame is read again.
+    pub fn last_stamped(&self) -> Option<u64> {
+        self.last_stamped
     }
 
     /// Samples handed out so far by [`Replay::next_item`].
@@ -601,6 +637,7 @@ impl<R: Read> Replay<R> {
             return Ok(Record::End);
         };
         self.restamp.apply(&mut entry, &mut meta);
+        self.last_stamped = Some(entry.id);
         let span = entry
             .layouts
             .span()

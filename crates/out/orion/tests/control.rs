@@ -34,8 +34,8 @@ use orion::{Address, Orion};
 use styx_native_run::Clock;
 use styx_orion::control::{
     BridgeCallError, BridgeConfig, CameraSummary, ControlBridge, ControlBridgeClient,
-    ControlsReply, IspSecondAsk, ModesReply, SetIspOutputsAsk, StreamKind, SwitchModeAsk,
-    TOPIC_CAMERAS, camera_resource_name, code,
+    ControlsReply, IspSecondAsk, ModesReply, RecordStartAsk, SetIspOutputsAsk, StreamKind,
+    SwitchModeAsk, TOPIC_CAMERAS, camera_resource_name, code,
 };
 use styx_record::Replay;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
@@ -668,6 +668,47 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     }
     assert_eq!(replayed, stopped_rec.frames);
     assert!(!replay.truncated());
+
+    // A recording that stops by itself: before its frames' bytes would pass three frames, and
+    // after a second of the camera's time. Each says why it ended.
+    let span = replay.header().payload;
+    for (name, max_seconds, max_bytes, why) in [
+        ("limited-bytes.styxrec", None, Some(3 * span), "max_bytes"),
+        ("limited-time.styxrec", Some(1), None, "max_seconds"),
+    ] {
+        let path = recordings.join(name);
+        let started = client
+            .record_start_with(&RecordStartAsk {
+                camera: CAMERA.to_owned(),
+                stream: StreamKind::Isp0,
+                path: path.display().to_string(),
+                queue_bytes: None,
+                max_seconds,
+                max_bytes,
+            })
+            .expect("start a limited recording");
+        assert!(started.active);
+        let ended = wait_until(Duration::from_secs(10), || {
+            let list = client.record_status(Some(CAMERA)).ok()?;
+            let st = list.recordings.into_iter().next()?;
+            (!st.active).then_some(st)
+        });
+        assert_eq!(ended.ended.as_deref(), Some(why), "{ended:?}");
+        assert_eq!(ended.error, None, "{ended:?}");
+        let mut limited = Replay::open(&path).expect("open the limited recording");
+        let mut times = Vec::new();
+        while let Some(frame) = limited.next_frame().expect("replay frame") {
+            times.push(frame.timestamp_ns());
+        }
+        assert_eq!(times.len() as u64, ended.frames, "{why}");
+        if max_bytes.is_some() {
+            assert_eq!(ended.frames, 3, "three frames' bytes");
+        } else {
+            let length = times.last().expect("a frame") - times[0];
+            assert!(length < 1_000_000_000, "under a second: {length} ns");
+            assert!(ended.frames > 3, "{ended:?}");
+        }
+    }
 
     // 11. Verify `styx.stop` and `styx.start` manual camera control.
     client.stop(CAMERA).expect("styx.stop");

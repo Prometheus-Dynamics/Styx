@@ -209,8 +209,18 @@ impl ControlBridgeClient {
                 stream,
                 path: path.to_owned(),
                 queue_bytes: None,
+                max_seconds: None,
+                max_bytes: None,
             },
         )
+    }
+
+    /// Starts a recording as `ask` says (`styx.record.start`), limits included.
+    pub fn record_start_with(
+        &self,
+        ask: &RecordStartAsk,
+    ) -> Result<RecordStatusReply, BridgeCallError> {
+        self.call(ACTION_RECORD_START, ask)
     }
 
     /// Stops an active recording for `camera` (`styx.record.stop`).

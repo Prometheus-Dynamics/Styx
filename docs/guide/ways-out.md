@@ -269,6 +269,13 @@ source of truth:
   a bare JSON value; the old `{camera, kind: "named", name, value: "<text>"}` still reads. The
   value set reads back from `styx.controls` (`value=`). Cameras with a processed stream also list
   `rotation` (`0|90|180|270`) and `colour` (`colour|mono`).
+- **`styx.record.start`** takes `{camera, stream?: "raw"|"isp0"|"isp1", path, queue_bytes?,
+  max_seconds?, max_bytes?}`. The file is in the bridge's recordings folder (`StateDirectory=`, or
+  `--recordings-dir`; none, nothing is recorded), written behind the camera on its own thread. It
+  stops by itself after `max_seconds` of the frames' own time, or before its frames' bytes would
+  pass `max_bytes`; `styx.record.status` then says `ended: "max_seconds"` or `"max_bytes"`. It
+  plays back as is as a `replay` camera. Each camera's `styx.list` entry carries its `label` and,
+  for a repeating replay, `replay_frames`.
 - **Failure rule:** when Orion is away or restarts, the bridge retries with a backoff of 250 ms
   to 5 s and never gives up.
 
