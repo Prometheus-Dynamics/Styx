@@ -274,7 +274,8 @@ source of truth:
   `--recordings-dir`; none, nothing is recorded), written behind the camera on its own thread. It
   stops by itself after `max_seconds` of the frames' own time, or before its frames' bytes would
   pass `max_bytes`; `styx.record.status` then says `ended: "max_seconds"` or `"max_bytes"`. It
-  plays back as is as a `replay` camera. Each camera's `styx.list` entry carries its `label` and,
+  plays back as is as a `replay` camera. Each camera's `styx.list` entry carries its `label`, the
+  exposure in force (`exposure_applied`, µs, beside `gain_applied`) and,
   for a repeating replay, `replay_frames`.
 - **Failure rule:** when Orion is away or restarts, the bridge retries with a backoff of 250 ms
   to 5 s and never gives up.

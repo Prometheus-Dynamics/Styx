@@ -607,6 +607,23 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     )
     .expect("a camera line");
     let rings = CameraSummary::from_line(&line, false);
+    // The exposure in force reaches styx.list beside the gain.
+    let exposed = CameraSummary::from_line(
+        &styx_control_proto::parse_camera_line(
+            "camera cam_e exposure_requested=8000 exposure_applied=7980 gain_applied=4875 \
+             last_error=-",
+        )
+        .expect("a camera line"),
+        false,
+    );
+    assert_eq!(
+        (
+            exposed.exposure_requested,
+            exposed.exposure_applied,
+            exposed.gain_applied
+        ),
+        (Some(8000), Some(7980), Some(4875))
+    );
     assert_eq!(
         (
             rings.buffers,

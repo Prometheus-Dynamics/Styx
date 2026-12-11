@@ -556,6 +556,10 @@ pub struct CameraLine {
     pub gain_requested: Option<u32>,
     pub gain_applied: Option<u32>,
     pub gain_clamp: Option<String>,
+    /// The exposure asked for last and the one the sensor reports in force, in microseconds
+    /// (`exposure_requested=`, `exposure_applied=`; `unknown` and `-` are `None`).
+    pub exposure_requested: Option<u32>,
+    pub exposure_applied: Option<u32>,
     /// The tuning the 3A loop runs (`aaa_tuning=`, one word) and why it does not run, if so
     /// (`aaa_reason=`).
     pub aaa_tuning: Option<String>,
@@ -712,6 +716,8 @@ pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
             "flicker" => camera.flicker = text,
             "gain_requested" => camera.gain_requested = milli,
             "gain_applied" => camera.gain_applied = milli,
+            "exposure_requested" => camera.exposure_requested = milli,
+            "exposure_applied" => camera.exposure_applied = milli,
             "gain_clamp" => camera.gain_clamp = text,
             "aaa_tuning" => camera.aaa_tuning = text,
             "aaa_reason" => camera.aaa_reason = text,
@@ -1221,6 +1227,22 @@ pub fn parse_version_line(line: &str) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_exposure_in_force_reads_back_and_unknown_is_none() {
+        let cam = parse_camera_line(
+            "camera c exposure_requested=8000 exposure_applied=unknown gain_applied=4875 last_error=-",
+        )
+        .expect("a camera line");
+        assert_eq!(
+            (
+                cam.exposure_requested,
+                cam.exposure_applied,
+                cam.gain_applied
+            ),
+            (Some(8000), None, Some(4875))
+        );
+    }
 
     #[test]
     fn a_label_with_spaces_and_the_ids_per_pass_read_back() {

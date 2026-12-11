@@ -467,6 +467,12 @@ pub struct CameraSummary {
     pub flicker: Option<String>,
     pub gain_requested: Option<u32>,
     pub gain_applied: Option<u32>,
+    /// The exposure asked for last and the one the sensor reports in force, in microseconds
+    /// (absent until it reports, and for a camera without exposure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_requested: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_applied: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_topic: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -574,6 +580,8 @@ impl CameraSummary {
             flicker: line.flicker.clone(),
             gain_requested: line.gain_requested,
             gain_applied: line.gain_applied,
+            exposure_requested: line.exposure_requested,
+            exposure_applied: line.exposure_applied,
             preview_topic: line.preview.clone(),
             preview_viewers: has_preview.then(|| line.preview_viewers.unwrap_or(0)),
             preview_encode_us: has_preview.then_some(line.preview_encode_us).flatten(),
