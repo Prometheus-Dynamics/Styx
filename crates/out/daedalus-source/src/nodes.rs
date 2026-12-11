@@ -12,9 +12,12 @@ use styx_socket::{ReadError, Reader};
 
 use crate::mjpeg::{HttpUrl, MjpegClient, OutputFormat};
 
-/// Initial reconnect delay when a camera socket is absent or refused.
-const RETRY_FIRST: Duration = Duration::from_millis(250);
-/// Maximum reconnect delay (Styx failure rule: never give up, capped at 5 to 10 s).
+/// How long after a try that failed at once the next one is. A camera's socket is on this machine,
+/// so a try costs next to nothing, and the camera is back within this of its service.
+const RETRY: Duration = Duration::from_millis(250);
+/// A try that took this long held the graph's step, so those after it are further and further apart.
+const SLOW: Duration = Duration::from_millis(100);
+/// How far apart, at most (Styx failure rule: never give up, capped at 5 to 10 s).
 const RETRY_CAP: Duration = Duration::from_secs(5);
 
 struct Backoff {
@@ -25,7 +28,7 @@ struct Backoff {
 impl Default for Backoff {
     fn default() -> Self {
         Self {
-            delay: RETRY_FIRST,
+            delay: RETRY,
             next_try: None,
         }
     }
@@ -33,11 +36,17 @@ impl Default for Backoff {
 
 impl Backoff {
     fn reset(&mut self) {
-        self.delay = RETRY_FIRST;
+        self.delay = RETRY;
         self.next_try = None;
     }
 
-    fn schedule(&mut self) {
+    /// After a try that failed, having taken `took`.
+    fn schedule(&mut self, took: Duration) {
+        if took < SLOW {
+            self.delay = RETRY;
+            self.next_try = Some(Instant::now() + RETRY);
+            return;
+        }
         let wait = self.delay;
         self.next_try = Some(Instant::now() + wait);
         self.delay = (wait * 2).min(RETRY_CAP);
@@ -193,15 +202,16 @@ impl SourceState {
         if !self.backoff.ready(config.wait_ms) {
             return false;
         }
+        let began = Instant::now();
         let Some(reader0) = connect_reader(&config.socket) else {
-            self.backoff.schedule();
+            self.backoff.schedule(began.elapsed());
             return false;
         };
         let feed = if config.second_socket.is_empty() {
             Feed::Single(Box::new(reader0))
         } else {
             let Some(reader1) = connect_reader(&config.second_socket) else {
-                self.backoff.schedule();
+                self.backoff.schedule(began.elapsed());
                 return false;
             };
             Feed::Paired(Box::new(PairedFeed::new(reader0, reader1)))
@@ -320,7 +330,7 @@ fn source(
                 // Try reattaching immediately when the producer reconfigured in place.
                 let _ = state.connect(config);
             } else {
-                state.backoff.schedule();
+                state.backoff.schedule(Duration::ZERO);
             }
             Ok(None)
         }
@@ -455,12 +465,13 @@ impl StereoSourceState {
         if !self.backoff.ready(config.wait_ms) {
             return false;
         }
+        let began = Instant::now();
         let Some(reader_l) = connect_reader(&config.left_socket) else {
-            self.backoff.schedule();
+            self.backoff.schedule(began.elapsed());
             return false;
         };
         let Some(reader_r) = connect_reader(&config.right_socket) else {
-            self.backoff.schedule();
+            self.backoff.schedule(began.elapsed());
             return false;
         };
         self.backoff.reset();
@@ -626,7 +637,7 @@ fn stereo_source(
                 state.backoff.reset();
                 let _ = state.connect(config);
             } else {
-                state.backoff.schedule();
+                state.backoff.schedule(Duration::ZERO);
             }
             Ok((None, None))
         }
@@ -793,3 +804,44 @@ pub const NODES: [&NodeRecord; 4] = [
 ];
 
 daedalus_cpu_plugin::export_nodes!("styx-daedalus-source", NODES);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How long the source waits after each of `tries` failed connections to `socket`.
+    fn waits(socket: &str, tries: usize) -> Vec<Duration> {
+        let config = SourceConfig {
+            socket: socket.into(),
+            wait_ms: 5000,
+            ..SourceConfig::default()
+        };
+        let mut state = SourceState::default();
+        (0..tries)
+            .map(|_| {
+                assert!(!state.connect(&config), "nobody serves {socket}");
+                let next = state.backoff.next_try.expect("another try");
+                next.saturating_duration_since(Instant::now())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_absent_camera_is_tried_at_one_short_interval() {
+        for wait in waits("/nowhere/at/all.sock", 6) {
+            assert!(wait <= RETRY, "{wait:?}");
+        }
+    }
+
+    /// A service that takes the connection and says nothing holds the step for its whole wait, so
+    /// it is tried less and less often.
+    #[test]
+    fn a_camera_that_does_not_answer_is_tried_less_and_less() {
+        let path = std::env::temp_dir().join(format!("styx-silent-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _silent = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        let got = waits(path.to_str().unwrap(), 2);
+        std::fs::remove_file(&path).unwrap();
+        assert!(got[1] > RETRY, "{got:?}");
+    }
+}

@@ -9,7 +9,7 @@
 //! - `styx.source`: connects to a Styx camera frame socket (`socket`, plus optional companion
 //!   `second_socket` via [`styx_daedalus::PairedFeed`]) and emits [`styx_daedalus::StyxFrame`]
 //!   handles carrying `styx:frame` v2, `styx:frame_second` v1 (when paired), `daedalus:dmabuf`,
-//!   and `daedalus:bytes`. Reconnects automatically with capped backoff (never gives up) on
+//!   and `daedalus:bytes`. Tries again every quarter second (never gives up) on
 //!   startup delay, `StreamEnd::Reconfigured`, or producer restart.
 //! - `styx.second`: extracts the paired `isp1` companion [`styx_daedalus::StyxFrame`] from a
 //!   paired `styx.source` frame with zero copies.
