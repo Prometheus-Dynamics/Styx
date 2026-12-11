@@ -277,6 +277,9 @@ fn controls_is_busy(error: &styx_native_controls::Error) -> bool {
 
 /// Retries `op` while it returns a `BUSY` error, up to [`BUSY_SETTLE_BOUND`] (ending early if
 /// `stop` is raised). Any other error is returned at once.
+///
+/// The bound runs from the first `BUSY` answer, and only an `op` begun after it ends the retries.
+/// An answer that is slow to come (a busy machine) says nothing of how long the sensor settled.
 fn retry_busy<T, E>(
     stop: &AtomicBool,
     is_busy: impl Fn(&E) -> bool,
@@ -292,19 +295,19 @@ fn retry_busy_with<T, E>(
     is_busy: impl Fn(&E) -> bool,
     mut op: impl FnMut() -> Result<T, E>,
 ) -> Result<T, E> {
-    let deadline = Instant::now() + bound;
+    let mut deadline = None;
     loop {
+        let asked = Instant::now();
         match op() {
             Ok(value) => return Ok(value),
             Err(err) if is_busy(&err) => {
                 if stop.load(Ordering::Acquire) {
                     return Err(err);
                 }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+                if asked >= *deadline.get_or_insert_with(|| Instant::now() + bound) {
                     return Err(err);
                 }
-                std::thread::sleep(left.min(step));
+                std::thread::sleep(step);
             }
             Err(err) => return Err(err),
         }
@@ -1619,10 +1622,32 @@ mod busy_tests {
         assert!(start.elapsed() >= Duration::from_millis(10));
     }
 
+    /// An answer slower than the whole bound (a machine with no processor time to give) is still
+    /// followed by another try: the sensor has long settled by then.
+    #[test]
+    fn a_slow_busy_answer_is_tried_again() {
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0usize;
+        let result = retry_busy_with(
+            &stop,
+            Duration::from_millis(5),
+            Duration::from_millis(1),
+            status_is_busy,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    return Err(lemnos_core::Status::BUSY);
+                }
+                Ok("ready")
+            },
+        );
+        assert_eq!((result, attempts), (Ok("ready"), 2));
+    }
+
     #[test]
     fn stop_cancels_busy_retry_at_once() {
         let stop = AtomicBool::new(true);
-        let start = Instant::now();
         let mut attempts = 0usize;
         let result: Result<(), lemnos_core::Status> = retry_busy_with(
             &stop,
@@ -1636,7 +1661,6 @@ mod busy_tests {
         );
         assert_eq!(result, Err(lemnos_core::Status::BUSY));
         assert_eq!(attempts, 1);
-        assert!(start.elapsed() < Duration::from_millis(100));
     }
 
     #[test]

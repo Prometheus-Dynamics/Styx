@@ -11,6 +11,8 @@ use styx_controls::{Control, ControlValue, Update};
 use styx_lemnos::{Carried, Client};
 use styx_native_run::{Clock, Event, Initial, Policy, Request, Session, SystemClock};
 
+use crate::stepped;
+
 /// The sensor's reason for its failure: the device's own text, as the status shows it.
 const REASON: &str = "bus error while streaming: restarting the sensor";
 const WAIT: Duration = Duration::from_secs(10);
@@ -240,9 +242,7 @@ fn ov9282_monochrome_and_ov4688_bggr10_stream_through_native_session() {
     ];
 
     for &(driver, width, height, fps_milli, bayer, want_fourcc) in cases {
-        let sim = Sim::builder()
-            .pace(Pace::Real)
-            .memory(Memory::Memfd)
+        let sim = stepped::builder()
             .sensor_driver(driver)
             .start()
             .unwrap_or_else(|e| panic!("start {driver} sim: {e}"));
@@ -261,7 +261,7 @@ fn ov9282_monochrome_and_ov4688_bggr10_stream_through_native_session() {
             .with_controls(Initial {
                 exposure_us: 8_000,
                 gain_milli: 1_000,
-                frame_rate_milli: fps_milli,
+                frame_rate_milli: stepped::FRAME_RATE_MILLI,
             });
         session
             .start()
@@ -269,7 +269,8 @@ fn ov9282_monochrome_and_ov4688_bggr10_stream_through_native_session() {
         let sel = session.selection().expect("selection in force");
         assert_eq!(sel.format, want_fourcc, "{driver}: selected format");
         assert_eq!(sel.bit_depth, 10, "{driver}: selected bit depth");
-        frames(&mut session, 3);
+        let ids = [(); 3].map(|()| stepped::next_frame(&sim, &client, &mut session).id());
+        assert!(ids.is_sorted_by(|a, b| a < b), "{driver}: frames {ids:?}");
         session.stop().expect("stop session");
         drop(session);
         drop(client);

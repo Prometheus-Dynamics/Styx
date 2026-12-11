@@ -3,17 +3,18 @@
 //! `set_test_pattern`, `request_controls`, or a mode switch under `AutoOff::AfterFailures(1)`.
 
 use std::num::NonZeroU32;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_controls::{Control, ControlValue, Update};
 use styx_lemnos::Client;
 use styx_native_run::{AutoOff, Initial, Policy, Request, Session, State, SystemClock};
 
+use crate::stepped::{FRAME_RATE_MILLI, builder, next_frame};
+
 const START: Initial = Initial {
     exposure_us: 8_000,
     gain_milli: 1_000,
-    frame_rate_milli: 60_000,
+    frame_rate_milli: FRAME_RATE_MILLI,
 };
 
 fn mode_request(width: u32, height: u32, fps_milli: u32) -> Request {
@@ -31,11 +32,7 @@ fn mode_request(width: u32, height: u32, fps_milli: u32) -> Request {
 fn settling_sensor_busy_windows_do_not_fault_controls_or_mode_switches() {
     // No `.synth(...)`: runs the real register-model sensor driver with its real 5 ms software
     // reset settle window (`Status::BUSY`) over the simulated I2C bus.
-    let sim = Sim::builder()
-        .pace(Pace::Real)
-        .memory(Memory::Memfd)
-        .start()
-        .expect("start register-model simulation");
+    let sim = builder().start().expect("start register-model simulation");
     let client = Client::connect(sim.socket(), "styx-native-run-busy").expect("connect");
     let found = styx_native::discover(&client).expect("discover");
     let camera = &found.cameras[0];
@@ -69,17 +66,8 @@ fn settling_sensor_busy_windows_do_not_fault_controls_or_mode_switches() {
         .expect("set_test_pattern retries through reset settle");
     assert_eq!(session.test_pattern(), 1);
 
-    // Wait for a frame so controls have a live frame id, then post an exposure update.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let first_id = loop {
-        assert!(Instant::now() < deadline, "timed out waiting for frame 0");
-        if let Some(lease) = session
-            .next_frame(Duration::from_millis(100))
-            .expect("next_frame")
-        {
-            break lease.id();
-        }
-    };
+    // A frame, so controls have a live frame id, then an exposure update.
+    let first_id = next_frame(&sim, &client, &mut session).id();
     const WANT_EXPOSURE_US: u32 = 12_000;
     session
         .request_controls(&[Update {
@@ -88,18 +76,10 @@ fn settling_sensor_busy_windows_do_not_fault_controls_or_mode_switches() {
             frame: first_id,
         }])
         .expect("request_controls");
-
-    let mut landed = false;
-    while Instant::now() < deadline {
-        if let Some(lease) = session
-            .next_frame(Duration::from_millis(100))
-            .expect("next_frame after request")
-            && lease.meta().exposure_us.abs_diff(WANT_EXPOSURE_US) <= 50
-        {
-            landed = true;
-            break;
-        }
-    }
+    let landed = (0..10).any(|_| {
+        let lease = next_frame(&sim, &client, &mut session);
+        lease.meta().exposure_us.abs_diff(WANT_EXPOSURE_US) <= 50
+    });
     assert!(landed, "exposure update landed cleanly");
 
     // Mode switch: stop() arms the sensor's settle window; immediately starting a new session on
@@ -122,18 +102,8 @@ fn settling_sensor_busy_windows_do_not_fault_controls_or_mode_switches() {
     assert_eq!(switched.status().total_failures, 0);
     assert_ne!(switched.status().mode, initial_mode);
 
-    let mut got_frame = false;
-    while Instant::now() < deadline {
-        if switched
-            .next_frame(Duration::from_millis(100))
-            .expect("next_frame after switch")
-            .is_some()
-        {
-            got_frame = true;
-            break;
-        }
-    }
-    assert!(got_frame, "frames flow after mode switch");
+    // Frames flow after the switch.
+    next_frame(&sim, &client, &mut switched);
     switched.stop().expect("final stop");
     drop(switched);
     drop(client);
