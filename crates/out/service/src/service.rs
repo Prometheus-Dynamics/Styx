@@ -205,6 +205,14 @@ impl Service {
     /// Test only: how long a control connection may sit idle before the service hangs up
     /// (2 s otherwise). For a test of the hang-up that should not wait 2 s; it applies to
     /// connections accepted after the call.
+    /// What the control socket answers `line` from the account `uid` with. For tests: only root
+    /// claims a camera.
+    #[doc(hidden)]
+    pub fn ask_as(&self, uid: u32, line: &str) -> Vec<String> {
+        let caller = crate::claims::Caller { uid, connection: 0 };
+        crate::control::dispatch(line, &self.shared, caller)
+    }
+
     #[doc(hidden)]
     pub fn set_control_idle(&self, idle: Duration) {
         let ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX).max(1);
@@ -943,6 +951,84 @@ mod tests {
         until("the claim ends with its connection", &|| {
             claimed_by().is_none()
         });
+    }
+
+    /// What was set on a claimed camera goes when the claim is given back, and only then: the
+    /// claiming connection's end leaves it, for whoever claims it again in a moment.
+    #[test]
+    fn a_claims_settings_go_when_it_is_given_back_and_stay_when_its_connection_ends() {
+        const ADDON: u32 = 962;
+        let (_dir, service) = scanned("cameras = [\"cam0\"]");
+        let cam0 = || {
+            let all = service.statuses();
+            all.into_iter().find(|c| c.id == "cam0").expect("cam0")
+        };
+        let mode = |uid| {
+            assert_eq!(As::new(&service, uid).ask("mode cam0 640x480"), "ok");
+            assert!(cam0().mode_asked.is_some());
+        };
+        let claim = || {
+            let mut helper = As::new(&service, 0);
+            assert_eq!(helper.ask("claim cam0 962 photonvision"), "ok");
+            helper
+        };
+        let drop_claim = |helper| {
+            drop(helper);
+            let until = Instant::now() + Duration::from_secs(20);
+            while cam0().claimed_by.is_some() {
+                assert!(Instant::now() < until, "the claim ends");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let unclaim = || assert_eq!(As::new(&service, 0).ask("unclaim cam0"), "ok");
+
+        let helper = claim();
+        mode(ADDON);
+        unclaim();
+        assert_eq!(cam0().mode_asked, None, "given back: gone with the answer");
+        drop(helper);
+
+        // The claimer's connection ends, and it claims again: its mode stands.
+        let helper = claim();
+        mode(ADDON);
+        drop_claim(helper);
+        assert!(cam0().mode_asked.is_some(), "its connection ended");
+        let helper = claim();
+        assert!(cam0().mode_asked.is_some(), "claimed again");
+        unclaim();
+        assert_eq!(cam0().mode_asked, None);
+        drop(helper);
+
+        // It never claims again: the camera is still there to be given back, once.
+        let helper = claim();
+        mode(ADDON);
+        drop_claim(helper);
+        unclaim();
+        assert_eq!(cam0().mode_asked, None);
+        mode(0);
+        unclaim();
+        assert!(cam0().mode_asked.is_some(), "no claim's: nobody's to undo");
+
+        // Another account claims a camera the last one never gave back: it starts as the config has
+        // it.
+        let helper = claim();
+        mode(ADDON);
+        drop_claim(helper);
+        assert!(cam0().mode_asked.is_some());
+        let mut helper = As::new(&service, 0);
+        assert_eq!(helper.ask("claim cam0 963 tracker"), "ok");
+        assert_eq!(cam0().mode_asked, None);
+
+        // One turned off stays off.
+        let helper = claim();
+        assert_eq!(As::new(&service, 0).ask("stop cam0"), "ok");
+        unclaim();
+        let status = cam0();
+        assert_eq!(
+            (status.state, status.mode_asked),
+            (crate::State::Stopped, None)
+        );
+        drop(helper);
     }
 
     /// The config names the camera twice: one name is served and the other says which. A request

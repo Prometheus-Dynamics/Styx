@@ -455,7 +455,7 @@ impl CameraStatus {
 
 /// User-requested native sensor controls and tuning metadata kept across mode switches and
 /// restarts until the service stops.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct NativePrefs {
     flips: (bool, bool),
     test_pattern: u16,
@@ -464,6 +464,18 @@ struct NativePrefs {
     test_pattern_labels: Vec<String>,
     /// The value each control was last set to (`Auto`: none, or left to the camera).
     asked: std::collections::BTreeMap<usize, ControlValue>,
+}
+
+/// A device control's id and value.
+type DeviceValue = (u32, i64);
+
+/// The values of a device that keeps what is set on it.
+#[derive(Debug, Default)]
+struct DeviceValues {
+    /// As they were before the first set, while one stands.
+    before: Option<Vec<DeviceValue>>,
+    /// To set at the camera's next open.
+    restore: Option<Vec<DeviceValue>>,
 }
 
 /// One camera's slot: its settings, its current selection, its status and its command queue.
@@ -516,6 +528,11 @@ pub struct Slot {
     pub(crate) isp_stall: Arc<Mutex<Option<String>>>,
     /// Who the camera is claimed for.
     claim: Mutex<Option<Claim>>,
+    /// The account whose settings may stand: the one that claimed the camera last, until it is given
+    /// back (`unclaim`). It outlasts a claim that ends with its connection.
+    last_claimer: Mutex<Option<u32>>,
+    /// The device's own values, which outlast an open (a V4L2 node's).
+    device_values: Mutex<DeviceValues>,
     /// Health says held ([`Self::held`]) until the camera's return.
     held: AtomicBool,
     pub commands: Sender<Command>,
@@ -592,6 +609,9 @@ pub enum Command {
     /// Switch the sensor mode at run time (`mode`). The control socket has checked it against the
     /// listed modes and set [`Slot::switching`]; the worker answers and clears it.
     Mode(crate::mode::Switch),
+    /// Put the camera back to what the config starts it with, opening it again if anything set at
+    /// run time stands. The reply comes once nothing does.
+    Reset(Sender<()>),
 }
 
 /// Writes `text` into `slot`, reusing its buffer.
@@ -691,6 +711,8 @@ impl Slot {
             isp_hot: IspHotCounters::default(),
             isp_stall: Arc::default(),
             claim: Mutex::new(None),
+            last_claimer: Mutex::new(None),
+            device_values: Mutex::default(),
             held: AtomicBool::new(false),
             commands,
             wake: AtomicBool::new(false),
@@ -722,9 +744,21 @@ impl Slot {
             .is_some_and(|claim| claim.connection == connection)
     }
 
-    /// Claims the camera, or ends its claim.
-    pub(crate) fn set_claim(&self, claim: Option<Claim>) {
-        self.change_claim(&mut lock(&self.claim), claim);
+    /// Claims the camera. Whether another account's settings may stand, which never gave it back.
+    pub(crate) fn set_claim(&self, claim: Claim) -> bool {
+        let mut held = lock(&self.claim);
+        let uid = claim.uid;
+        self.change_claim(&mut held, Some(claim));
+        let last = lock(&self.last_claimer).replace(uid);
+        last.is_some_and(|was| was != uid)
+    }
+
+    /// Ends the camera's claim. Whether it was given back: it was claimed, or the settings of a
+    /// claim that ended with its connection stand.
+    pub(crate) fn unclaim(&self) -> bool {
+        let mut held = lock(&self.claim);
+        self.change_claim(&mut held, None);
+        lock(&self.last_claimer).take().is_some()
     }
 
     /// Ends the claim `connection` made, if it is the one on the camera.
@@ -1609,6 +1643,70 @@ impl Slot {
         asked.filter(|&asked| asked != ControlValue::Auto && asked != in_force)
     }
 
+    /// Whether anything set at run time stands: the mode, the controls, the 3A loop's, the
+    /// processed outputs (the rotation is one) or the colour. Not the preview's: it is the
+    /// viewer's own picture.
+    pub(crate) fn is_changed(&self) -> bool {
+        let prefs = {
+            let prefs = lock(&self.native_prefs);
+            *prefs
+                != NativePrefs {
+                    test_pattern_labels: prefs.test_pattern_labels.clone(),
+                    ..NativePrefs::default()
+                }
+        };
+        prefs
+            || self.mode_asked().is_some()
+            || self.isp_outputs_asked().is_some()
+            || self.mono.load(Ordering::Relaxed)
+            || self.aaa.is_changed()
+            || lock(&self.device_values).before.is_some()
+    }
+
+    /// Forgets everything set at run time ([`Self::is_changed`]): the camera's next open starts it
+    /// as the config does.
+    pub(crate) fn forget_changes(&self) {
+        {
+            let mut prefs = lock(&self.native_prefs);
+            *prefs = NativePrefs {
+                test_pattern_labels: std::mem::take(&mut prefs.test_pattern_labels),
+                ..NativePrefs::default()
+            };
+        }
+        self.set_mode_asked(None);
+        self.set_requested(self.settings.fps_milli);
+        self.set_isp_outputs_asked(None);
+        self.mono.store(false, Ordering::Relaxed);
+        self.aaa.forget_changes();
+        {
+            let mut values = lock(&self.device_values);
+            if let Some(before) = values.before.take() {
+                values.restore = Some(before);
+            }
+        }
+        #[cfg(feature = "replay")]
+        if let (Some(device), Some(declared)) = (&self.replay_device, &self.settings.replay_device)
+        {
+            lock(device).start_again(declared);
+        }
+        self.controls_changed();
+    }
+
+    /// Before a set on a device that keeps its values: keeps them as they are, if none are kept.
+    pub(crate) fn keep_device_values(&self) {
+        let mut values = lock(&self.device_values);
+        if values.before.is_none() {
+            let (info, _) = self.controls_info();
+            let values_of = |d: &styx_select::DeviceInfo| Some((d.id, d.value?));
+            values.before = Some(info.device.iter().filter_map(values_of).collect());
+        }
+    }
+
+    /// The device's values to set again, once.
+    pub(crate) fn take_device_restore(&self) -> Option<Vec<DeviceValue>> {
+        lock(&self.device_values).restore.take()
+    }
+
     pub(crate) fn set_manual_exposure(&self, us: Option<u32>) {
         lock(&self.native_prefs).manual_exposure_us = us;
     }
@@ -1650,6 +1748,87 @@ mod tests {
         s.achieved_milli = achieved;
         s.rate_clamped = clamped;
         s
+    }
+
+    /// Each thing a claim's holder can set at run time is known to be set, and goes.
+    #[test]
+    fn everything_set_at_run_time_is_known_and_forgotten() {
+        let settings = CameraConfig {
+            isp: Some(crate::config::IspMode::Soft),
+            aaa: Some(true),
+            fps_milli: Some(60_000),
+            ..CameraConfig::default()
+        };
+        let slot = Slot::new("cam".to_string(), settings, std::sync::mpsc::channel().0);
+        slot.set_test_pattern_labels(vec!["Off".to_string()]);
+        assert!(!slot.is_changed(), "as the config starts it");
+        let outputs = slot.settings.isp_plan().expect("a plan").expect("an ISP");
+        type Set<'a> = (&'a str, Box<dyn Fn(&Slot) + 'a>);
+        let sets: Vec<Set<'_>> = vec![
+            (
+                "mode",
+                Box::new(|s| {
+                    s.set_mode_asked(crate::mode::ModeAsk::parse("640x400@268", None).ok());
+                }),
+            ),
+            (
+                "rotation",
+                Box::new(|s| {
+                    s.set_isp_outputs_asked(Some(crate::config::IspOutputs {
+                        rotation: crate::turn::Rotation::parse("180").expect("a rotation"),
+                        ..outputs.outputs()
+                    }));
+                }),
+            ),
+            (
+                "colour",
+                Box::new(|s| s.mono.store(true, Ordering::Relaxed)),
+            ),
+            ("ev", Box::new(|s| s.aaa.set("ev", "1").expect("ev"))),
+            (
+                "sharpness",
+                Box::new(|s| s.aaa.set("sharpness", "2").expect("sharpness")),
+            ),
+            (
+                "exposure under the 3A loop",
+                Box::new(|s| {
+                    s.aaa
+                        .manual(Control::Exposure, ControlValue::Manual(20), 0)
+                        .map(drop)
+                        .expect("exposure");
+                }),
+            ),
+            (
+                "gain under the 3A loop",
+                Box::new(|s| {
+                    s.aaa
+                        .manual(Control::Gain, ControlValue::Manual(2_000), 0)
+                        .map(drop)
+                        .expect("gain");
+                }),
+            ),
+            ("exposure", Box::new(|s| s.set_manual_exposure(Some(20)))),
+            ("gain", Box::new(|s| s.set_manual_gain(Some(2_000)))),
+            ("flip", Box::new(|s| s.set_h_flip(true))),
+            ("test pattern", Box::new(|s| s.set_test_pattern(1))),
+            (
+                "frame rate",
+                Box::new(|s| {
+                    s.set_requested(Some(30_000));
+                    s.note_asked(Control::FrameRate, ControlValue::Manual(30_000));
+                }),
+            ),
+            ("a device's control", Box::new(Slot::keep_device_values)),
+        ];
+        for (what, set) in sets {
+            set(&slot);
+            assert!(slot.is_changed(), "{what}");
+            slot.forget_changes();
+            assert!(!slot.is_changed(), "{what} is forgotten");
+        }
+        assert_eq!(slot.aaa.manual_values(), (None, None));
+        assert_eq!(slot.snapshot().requested_milli, Some(60_000));
+        assert_eq!(slot.test_pattern_labels(), ["Off"], "the tuning's, not set");
     }
 
     /// The Raze #2 hang (2026-12-10): frames stopped at 235645 and the list still said

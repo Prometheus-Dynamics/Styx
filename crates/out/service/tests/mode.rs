@@ -541,3 +541,79 @@ fn mode_switch_with_aaa_preserves_controls_and_seeds_warm_start() {
     });
     fixture.service.shutdown();
 }
+
+/// A camera given back (`unclaim`) runs as the config starts it: its readers connect again, once,
+/// to the config's mode at the config's exposure. One nobody changed is not touched.
+#[test]
+fn a_camera_given_back_runs_as_the_config_starts_it() {
+    const ADDON: u32 = 962;
+    let fixture = Fixture::start();
+    let ask = |uid, line: &str| fixture.service.ask_as(uid, &format!("{line} "));
+    let claim = || assert_eq!(ask(0, &format!("claim {CAM} {ADDON} photonvision")), ["ok"]);
+    let unclaim = || assert_eq!(ask(0, &format!("unclaim {CAM}")), ["ok"]);
+    let shown = |key| {
+        let line = fixture.status().expect("listed");
+        field(&line, key).map(str::to_string).unwrap_or_default()
+    };
+    let exposure = shown("exposure_requested");
+    let mut reader = fixture.reader();
+    assert_eq!(next_width(&mut reader), 320);
+
+    // Nothing was set: the stream goes on.
+    claim();
+    unclaim();
+    let frames = fixture.frames();
+    wait_until("more frames", || fixture.frames() > frames + 10);
+    assert_eq!(shown("starts"), "1");
+    assert_eq!(next_width(&mut reader), 320);
+
+    claim();
+    let answer = ask(ADDON, &format!("mode {CAM} 640x40"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    let answer = ask(ADDON, &format!("set {CAM} exposure 1000 0"));
+    assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    wait_until("the exposure asked", || {
+        shown("exposure_requested") == "1000"
+    });
+    assert_ne!(exposure, "1000");
+    assert_eq!(
+        end_of(&mut reader),
+        ReadError::Ended(StreamEnd::Reconfigured)
+    );
+    let mut reader = fixture.reader();
+    assert_eq!(next_width(&mut reader), 640);
+
+    unclaim();
+    assert_eq!(shown("mode_asked"), "-", "with the answer");
+    assert_eq!(
+        end_of(&mut reader),
+        ReadError::Ended(StreamEnd::Reconfigured)
+    );
+    let mut reader = fixture.reader();
+    assert_eq!(next_width(&mut reader), 320);
+    wait_until("the config's exposure", || {
+        shown("exposure_requested") == exposure
+    });
+    assert_eq!(shown("mode"), "0");
+    assert_eq!(
+        shown("starts"),
+        "3",
+        "opened once for the mode, once for its return"
+    );
+    assert_eq!(shown("total_failures"), "0");
+
+    // Given back, it takes a set at once: whose camera it is now may set it up.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let answer = ask(0, &format!("set {CAM} exposure 2000 0"));
+        if answer.last().is_some_and(|l| l == "ok") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{answer:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    wait_until("the owner's exposure", || {
+        shown("exposure_requested") == "2000"
+    });
+    fixture.service.shutdown();
+}

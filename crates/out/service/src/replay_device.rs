@@ -362,6 +362,17 @@ impl Device {
         Ok(device)
     }
 
+    /// The device at its defaults again.
+    pub(crate) fn start_again(&mut self, declared: &ReplayDevice) {
+        if let Ok(device) = Self::new(declared) {
+            let generation = self.generation + 1;
+            *self = Self {
+                generation,
+                ..device
+            };
+        }
+    }
+
     pub(crate) fn info(&self) -> &ControlsInfo {
         &self.info
     }

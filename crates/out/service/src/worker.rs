@@ -159,6 +159,9 @@ pub(crate) enum Ended {
     Silent { quiet: Duration, delivered: bool },
     /// A run-time mode switch (`mode`): the camera opens again in the mode it asks.
     Switch(Switch),
+    /// Something set at run time stands and is to go ([`Command::Reset`]): the camera opens again
+    /// as the config has it.
+    Reset(Sender<()>),
 }
 
 /// The worker loop for one camera. Runs until shutdown.
@@ -193,6 +196,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                 }
                 Ok(Command::Attach(..)) => {}
                 Ok(Command::Mode(asked)) => store(slot, asked, &mut switch),
+                Ok(Command::Reset(reply)) => reset(slot, &mut switch, &reply),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -239,6 +243,7 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                 }
                 Ok(Command::Attach(..)) => {}
                 Ok(Command::Mode(asked)) => store(slot, asked, &mut switch),
+                Ok(Command::Reset(reply)) => reset(slot, &mut switch, &reply),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -296,6 +301,14 @@ pub(crate) fn run(slot: &Slot, commands: &Receiver<Command>, shared: &Shared) {
                 let previous = switch.take().map_or(asked.previous, |old| old.previous);
                 slot.set_mode_asked(Some(asked.ask));
                 switch = Some(Switch { previous, ..asked });
+            }
+            Ended::Reset(reply) => {
+                release(&mut publisher, slot, Some(StreamEnd::Reconfigured));
+                eprintln!(
+                    "styx-service: camera {}: given back: opening as the config has it",
+                    slot.id
+                );
+                reset(slot, &mut switch, &reply);
             }
             Ended::Stopped => {
                 release(&mut publisher, slot, None);
@@ -409,6 +422,7 @@ fn drain(
             }
             // Not streaming now: the mode is kept for the next start.
             Ok(Command::Mode(asked)) => store(slot, asked, switch),
+            Ok(Command::Reset(reply)) => reset(slot, switch, &reply),
             Err(TryRecvError::Empty) => return Drained::Idle,
             Err(TryRecvError::Disconnected) => return Drained::Gone,
         }
@@ -439,6 +453,58 @@ fn store(slot: &Slot, asked: Switch, switch: &mut Option<Switch>) {
             ask.format
                 .map_or_else(|| "-".to_string(), |f| f.to_string())
         )));
+    }
+}
+
+/// Forgets everything set at run time, a switch not yet proven with it, and answers.
+fn reset(slot: &Slot, switch: &mut Option<Switch>, reply: &Sender<()>) {
+    if let Some(asked) = switch.take()
+        && let Some(waiting) = asked.reply
+    {
+        // Cleared before the answer, as `store` does.
+        slot.switching.store(false, Ordering::Release);
+        let _ = waiting.send(Err(format!(
+            "mode {}: the camera was given back",
+            asked.ask
+        )));
+    }
+    slot.forget_changes();
+    let _ = reply.send(());
+}
+
+/// Sets a device's values back to `values`. One value can hold another back (an exposure, while
+/// the exposure is automatic): the numbers go first and then the menus and switches, and what did
+/// not take is tried again.
+fn restore_values(capture: &mut dyn Capture, slot: &Slot, values: &[(u32, i64)]) {
+    use styx_controls::DeviceKind;
+    use styx_select::Access;
+    let mut refused = None;
+    for _ in 0..3 {
+        let info = capture.controls_info();
+        let mut differ: Vec<(&styx_select::DeviceInfo, i64)> = values
+            .iter()
+            .filter_map(|&(id, value)| Some((info.device(id)?, value)))
+            .filter(|(d, value)| {
+                d.value != Some(*value)
+                    && d.kind != DeviceKind::Button
+                    && matches!(d.access, Access::ReadWrite | Access::Inactive)
+            })
+            .collect();
+        differ.sort_by_key(|(d, _)| matches!(d.kind, DeviceKind::Menu | DeviceKind::Boolean));
+        refused = None;
+        for (device, value) in &differ {
+            if let Err(e) = capture.set_device(device.id, *value)
+                && device.access == Access::ReadWrite
+            {
+                refused = Some(format!("{} = {value}: {}", device.name, describe(&e)));
+            }
+        }
+        if differ.is_empty() {
+            break;
+        }
+    }
+    if let Some(why) = refused {
+        crate::journal::note(&slot.id, "given back, a control kept its value", &why);
     }
 }
 
@@ -876,6 +942,9 @@ fn open<R>(
                 slot.set_sizes(lines);
             }
             slot.set_mode(chosen);
+            if let Some(values) = slot.take_device_restore() {
+                restore_values(&mut capture, slot, &values);
+            }
             let ended = run(&mut capture, None);
             if let Err(held) = capture.close() {
                 crate::journal::note(
@@ -1813,6 +1882,9 @@ fn pump_frames(
                 Ok(Command::Start) => {}
                 Ok(Command::Set { updates, reply }) => {
                     sensor_work = true;
+                    if !is_native {
+                        slot.keep_device_values();
+                    }
                     let result = set(capture, &updates);
                     if result.is_ok() {
                         note_applied_controls(slot, &updates, aaa);
@@ -1822,6 +1894,9 @@ fn pump_frames(
                 }
                 Ok(Command::SetDevice { id, value, reply }) => {
                     sensor_work = true;
+                    if !is_native {
+                        slot.keep_device_values();
+                    }
                     let result = capture.set_device(id, value).map_err(|e| describe(&e));
                     if result.is_ok() {
                         if is_native
@@ -1864,6 +1939,13 @@ fn pump_frames(
                 Ok(Command::Mode(asked)) => {
                     stop = Some(Ended::Switch(asked));
                     break;
+                }
+                Ok(Command::Reset(reply)) => {
+                    if switch.is_some() || slot.is_changed() {
+                        stop = Some(Ended::Reset(reply));
+                        break;
+                    }
+                    let _ = reply.send(());
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {

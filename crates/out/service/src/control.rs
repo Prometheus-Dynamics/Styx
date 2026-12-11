@@ -8,7 +8,7 @@
 //! | Request | Answer |
 //! |---|---|
 //! | `claim <id> <uid> <name>` | `ok`. From root only: until the connection ends, only the account `<uid>` may change the camera (see `claims`); the camera's `list` line says `claimed_by=<name>`. A claim on the camera before it gives way. The connection may stay idle and does not count to [`MAX_CONNECTIONS`] |
-//! | `unclaim <id>` | `ok`. From root only: ends the claim on the camera, whoever made it |
+//! | `unclaim <id>` | `ok`. From root only: ends the claim on the camera, whoever made it, and puts the camera back to what the config starts it with (see `claims`) |
 //! | `version` | `version styx-ipc=<major>.<minor> styx=<crate version>`, then `ok`. `styx-ipc` is the version of the service's inter-process surface (this protocol, the frame sockets, their state pages): from the first release a minor only adds and a major may break; until then it stays 2.0 (`styx_socket::IPC_VERSION`) |
 //! | `list` | one `control socket=.. mode=.. group=.. gid=.. ipc=..` line for the control socket (its effective mode and group, see `access`; `ipc` is `styx-ipc`, as `version` says), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. cut_reader=<ring>:<pid>:<held>/<room>:<name> rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. claimed_by=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
 //! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. [asked=..] value=..` line per standard control the camera has (`value` is the one in force; `asked` is the one last set, given when the two differ: the camera takes the nearest it can, and a set takes a few frames to land), one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
@@ -480,14 +480,18 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
     match (verb, args) {
         ("claim", [id, uid, name]) => match crate::claims::asked(caller, uid, name) {
             Ok(claim) => with_slot(shared, id, |slot| {
-                slot.set_claim(Some(claim));
+                if slot.set_claim(claim) {
+                    reset(slot);
+                }
                 vec!["ok".to_string()]
             }),
             Err(why) => vec![format!("err {why}")],
         },
         ("unclaim", [id]) => match crate::claims::root(caller) {
             Ok(()) => with_slot(shared, id, |slot| {
-                slot.set_claim(None);
+                if slot.unclaim() {
+                    reset(slot);
+                }
                 vec!["ok".to_string()]
             }),
             Err(why) => vec![format!("err {why}")],
@@ -824,6 +828,20 @@ fn set(slot: &Slot, update: Update) -> Vec<String> {
         updates: vec![update],
         reply,
     })
+}
+
+/// Puts a camera given back to what the config starts it with. Waits until nothing set at run time
+/// stands, so what the next request sets stays.
+fn reset(slot: &Slot) {
+    let (tx, rx) = mpsc::channel();
+    slot.wake.store(true, Ordering::Release);
+    if slot.commands.send(Command::Reset(tx)).is_ok() && rx.recv_timeout(ANSWER).is_err() {
+        crate::journal::note(
+            &slot.id,
+            "back to the config's settings",
+            &format!("the camera did not answer within {} ms", ANSWER.as_millis()),
+        );
+    }
 }
 
 /// Sends a command that answers, and waits for the answer.

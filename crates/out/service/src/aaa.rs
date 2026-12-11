@@ -752,6 +752,28 @@ impl Link {
         lock(&self.state).warm = warm;
     }
 
+    /// Whether a client has set any of the loop's controls, or the exposure or gain by hand.
+    pub(crate) fn is_changed(&self) -> bool {
+        let s = lock(&self.state);
+        s.controls != Controls::default()
+            || s.sharpness != LinkState::default().sharpness
+            || s.manual_exposure.is_some()
+            || s.manual_gain.is_some()
+    }
+
+    /// The loop as a service starts it: no control set, nothing settled on. What the tuning and
+    /// the sensor gave stays.
+    pub(crate) fn forget_changes(&self) {
+        let mut s = lock(&self.state);
+        *s = LinkState {
+            modes: std::mem::take(&mut s.modes),
+            seq: s.seq + 1,
+            timing: s.timing,
+            flips: (false, false),
+            ..LinkState::default()
+        };
+    }
+
     /// Whether the loop has kept what it settled on.
     pub(crate) fn has_warm(&self) -> bool {
         lock(&self.state).warm.is_some()

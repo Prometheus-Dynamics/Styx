@@ -716,3 +716,137 @@ fn every_rate_listed_for_a_size_is_one_a_switch_runs_at() {
     }
     service.shutdown();
 }
+
+/// A V4L2 node keeps what is set on it, through a close too: a camera given back (`unclaim`) gets
+/// the values from before the first set, one that another holds back (the gain, while it is
+/// automatic) among them, and its own size.
+#[test]
+fn a_camera_given_back_has_the_values_it_had() {
+    const ADDON: u32 = 962;
+    const BRIGHTNESS: u32 = 0x0098_0900;
+    const AUTOGAIN: u32 = 0x0098_0912;
+    const GAIN: u32 = 0x0098_0913;
+    let _guard = device_lock();
+    let Some(device) = vivid() else {
+        styx_frame::not_run::not_run(
+            "vivid",
+            "styx-service v4l2 camera given back",
+            "no vivid capture node on this machine",
+        );
+        return;
+    };
+    let yuyv = device.formats.iter().find(|f| f.code == FourCc::YUYV);
+    let Sizes::Discrete(sizes) = &yuyv.expect("YUYV").sizes else {
+        panic!("vivid's webcam input lists discrete YUYV sizes");
+    };
+    let (first, second) = (&sizes[0], &sizes[1]);
+    let id = Anchor::VideoNode(device.path.clone()).name();
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let text = format!(
+        "socket_dir = \"{}\"\nscan_ms = 100\n[camera.\"{id}\"]\nformat = \"YUYV\"\nwidth = {}\n\
+         height = {}\n",
+        dir.path().display(),
+        first.width,
+        first.height,
+    );
+    // What the node has when the service opens it: set here, and the driver's own again at the end,
+    // however the test ends.
+    let kept = [(AUTOGAIN, 0), (BRIGHTNESS, 90), (GAIN, 33)];
+    let config = styx_v4l2::StreamConfig::new(FourCc::YUYV, first.width, first.height);
+    let stream = styx_v4l2::Stream::start(&device.path, config.clone()).expect("open the node");
+    let own = [BRIGHTNESS, GAIN, AUTOGAIN].map(|id| {
+        let all = stream.device_controls();
+        (
+            id,
+            all.iter()
+                .find(|c| c.id == id)
+                .expect("vivid has it")
+                .default,
+        )
+    });
+    for (control, value) in kept {
+        stream.set_device_control(control, value).expect("set");
+    }
+    drop(stream);
+    let _own = PutBack(&device.path, config, own);
+    let service = Service::start(
+        Config::parse(&text).expect("config"),
+        Deps {
+            clock: Arc::new(SystemClock::default()),
+            listers: Listers {
+                native: Arc::new(Nothing),
+                libcamera: Arc::new(Nothing),
+                v4l2: Arc::new(One(device.path.clone())),
+            },
+            outlets: Arc::new(Discard),
+        },
+    )
+    .expect("start the service");
+    let line = || {
+        let listed = service.ask_as(0, "list");
+        let camera = listed.into_iter().find(|l| l.starts_with("camera "));
+        camera.unwrap_or_default()
+    };
+    let streaming = |what: &str, starts: &str| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let line = line();
+            if line.contains(" state=streaming ") && line.contains(&format!(" starts={starts} ")) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{what}: {line}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let value = |control: u32| -> i64 {
+        let answer = service.ask_as(0, &format!("getd {id} {control:#x}"));
+        let words = answer.first().expect("an answer").split_ascii_whitespace();
+        words
+            .filter_map(|w| w.strip_prefix("value="))
+            .find_map(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{answer:?}"))
+    };
+    streaming("the first frames", "1");
+    assert_eq!(kept.map(|(c, _)| (c, value(c))), kept);
+    let claim = format!("claim {id} {ADDON} photonvision");
+    assert_eq!(service.ask_as(0, &claim), ["ok"]);
+    let set = |line: &str| {
+        let answer = service.ask_as(ADDON, line);
+        assert_eq!(answer.last().map(String::as_str), Some("ok"), "{answer:?}");
+    };
+    set(&format!("setd {id} {BRIGHTNESS:#x} 200"));
+    set(&format!("setd {id} {GAIN:#x} 77"));
+    set(&format!("setd {id} {AUTOGAIN:#x} 1"));
+    set(&format!("mode {id} {}x{}", second.width, second.height));
+    assert_eq!(
+        next_size(&mut reader(dir.path(), &id)),
+        (second.width, second.height)
+    );
+    assert_eq!(service.ask_as(0, &format!("unclaim {id}")), ["ok"]);
+    streaming("the config's mode", "3");
+    assert_eq!(
+        next_size(&mut reader(dir.path(), &id)),
+        (first.width, first.height)
+    );
+    let back = kept.map(|(c, _)| (c, value(c)));
+    service.shutdown();
+    assert_eq!(back, kept);
+}
+
+/// Sets a node's controls when the test ends.
+struct PutBack<'a>(&'a Path, styx_v4l2::StreamConfig, [(u32, i64); 3]);
+
+impl Drop for PutBack<'_> {
+    fn drop(&mut self) {
+        match styx_v4l2::Stream::start(self.0, self.1.clone()) {
+            Ok(stream) => {
+                for (control, value) in self.2 {
+                    if let Err(e) = stream.set_device_control(control, value) {
+                        eprintln!("{control:#x} not put back: {e}");
+                    }
+                }
+            }
+            Err(e) => eprintln!("{} not put back: {e}", self.0.display()),
+        }
+    }
+}

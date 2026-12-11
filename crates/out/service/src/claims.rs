@@ -13,6 +13,14 @@
 //!   preview is the viewer's own picture.
 //! - **Claims** (`claim`, `unclaim`): root only. A claim ends with the connection that made it, with
 //!   `unclaim`, or when another claim takes its place.
+//!
+//! `unclaim` gives the camera back: what was set on it at run time (the mode, the controls, the 3A
+//! loop's, the processed outputs with the rotation, the colour) goes, whoever set it, and the
+//! camera is as the config starts it. It opens again for that, once, and only if something was set.
+//! A device that keeps its own values (a V4L2 node) gets those from before the first set. Left
+//! alone: the preview, and a camera that is off. A claim that ends with its connection changes
+//! nothing: whoever made it may be about to claim the camera again. An `unclaim` after it still
+//! gives the camera back, and so does a claim for another account.
 
 use crate::config::{Config, ConfigError, UserSpec};
 
