@@ -228,6 +228,26 @@ impl Limits {
         units::exposure_us(code, u64::from(self.line_time_ps), self.fraction_bits)
     }
 
+    /// `code` as the driver applies it in a frame of `lines` lines: at most the frame less the
+    /// margin, at least the mode's minimum. Unbounded when the frame length is unknown (0).
+    /// `lines` is the frame length as asked; the driver fits it to the mode's lengths first.
+    fn fit_exposure(&self, code: u32, lines: u32) -> u32 {
+        if lines == 0 {
+            return code;
+        }
+        let lines = if self.fl_min != 0 && self.fl_max >= self.fl_min {
+            lines.clamp(self.fl_min, self.fl_max)
+        } else {
+            lines
+        };
+        let ceiling = u32::try_from(
+            u64::from(lines.saturating_sub(self.exposure_margin)) << self.fraction_bits,
+        )
+        .unwrap_or(u32::MAX)
+        .max(self.exposure_min);
+        code.clamp(self.exposure_min, ceiling)
+    }
+
     /// The exposure code for `us`. Not bounded here: the driver clamps it to what its frame allows.
     fn exposure_code(&self, us: u32) -> u32 {
         u32::try_from(units::exposure_code(
@@ -1043,11 +1063,18 @@ impl NativeControls {
         // The scheduled exposure is exact. The driver reports whole lines: where its report names the
         // scheduled line, the exact value stands (the line is the same); where it names another, a
         // clamp, the driver's line is the value in force.
+        // With no report of it (none read yet, or the exposure still on its way when it was
+        // read), the scheduled code as the driver applies it: a start-up value is posted as asked
+        // and the driver fits it to the frame, so it never reads longer than the frame holds.
         let exposure_us = match report.and_then(|r| r.exposure_lines) {
             Some(lines) if lines != exposure_code >> self.limits.fraction_bits => {
                 self.limits.exposure_us_of_lines(lines)
             }
-            _ => self.limits.exposure_us(exposure_code),
+            _ => {
+                let lines = report.and_then(|r| r.frame_length).unwrap_or(fl);
+                self.limits
+                    .exposure_us(self.limits.fit_exposure(exposure_code, lines))
+            }
         };
         let (gain_milli, fl) = match report {
             Some(in_force) => (

@@ -319,3 +319,31 @@ fn a_post_refused_busy_ends_the_frames_calls_and_is_posted_once_the_sensor_takes
 fn controls_code(us: u32) -> u32 {
     ((u64::from(us) * 1_000_000 * 16 + 7_583_000 / 2) / 7_583_000) as u32
 }
+
+#[test]
+fn a_frame_read_while_a_new_exposure_is_on_its_way_never_shows_more_than_it_holds() {
+    // Started at 12 ms where the frame holds 8 099 us: the driver fitted it, and said so.
+    let mode = board_mode(9_100_000);
+    let (mut controls, mut sensor) = streaming(&mode, start(12_000, 240_000), 5);
+    assert_eq!(controls.metadata(5, 0).exposure_us, 8_099);
+    // A new exposure is asked: until it lands, the driver's reports leave the exposure out, and
+    // the frames read meanwhile show the start-up value as the driver applied it, not as asked.
+    controls
+        .request(
+            &mut sensor,
+            &[Update {
+                control: Control::Exposure,
+                value: ControlValue::Manual(5_000),
+                frame: 6,
+            }],
+        )
+        .unwrap();
+    let mut shown = Vec::new();
+    for k in 6..=12 {
+        sensor.frame = k;
+        controls.frame_start(&mut sensor, k).unwrap();
+        shown.push(controls.metadata(k, 0).exposure_us);
+    }
+    assert!(shown.iter().all(|&us| us <= 8_099), "{shown:?}");
+    assert_eq!(shown.last(), Some(&5_000), "{shown:?}");
+}
