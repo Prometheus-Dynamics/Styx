@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use crate::params::LensShading;
 use crate::stats::{Histogram, Statistics, ZoneGrid, rec601};
 #[cfg(not(feature = "std-core"))]
 use styx_math::Float as _;
@@ -97,18 +98,24 @@ fn builtin(name: &str, w: u32, h: u32) -> Vec<f64> {
 ///
 /// Ported from `computeInitialY` in Raspberry Pi's `agc_channel.cpp` (BSD-2-Clause,
 /// Copyright (C) 2023 Raspberry Pi Ltd).
+///
+/// `shade` (empty: none) holds each zone's lens shading gains (red, green, blue), for statistics
+/// taken before lens shading: the picture the ISP makes has them, so the zones are metered with
+/// them, and a zone clips at full scale after them. Luma zones take the green (luminance) gain.
 pub(crate) fn weighted_y(
     stats: &Statistics,
     weights: &[f64],
+    shade: &[[f64; 3]],
     use_luma: bool,
     wb: [f64; 3],
     gain: f64,
 ) -> f64 {
+    let shade_at = |i: usize| shade.get(i).copied().unwrap_or([1.0; 3]);
     if use_luma && let Some(l) = &stats.luma {
         let (mut sum, mut pixels) = (0.0, 0.0);
-        for (z, w) in l.zones.iter().zip(weights) {
+        for (i, (z, w)) in l.zones.iter().zip(weights).enumerate() {
             let n = f64::from(z.counted) * w;
-            sum += (z.y * w * gain).min(n);
+            sum += (z.y * shade_at(i)[1] * w * gain).min(n);
             pixels += n;
         }
         return if pixels == 0.0 { 0.0 } else { sum / pixels };
@@ -117,11 +124,12 @@ pub(crate) fn weighted_y(
         return histogram_y(&stats.histogram, gain);
     }
     let (mut r, mut g, mut b, mut pixels) = (0.0, 0.0, 0.0, 0.0);
-    for (z, w) in stats.colour.zones.iter().zip(weights) {
+    for (i, (z, w)) in stats.colour.zones.iter().zip(weights).enumerate() {
         let n = f64::from(z.counted) * w;
-        r += (z.r * w * gain).min(n);
-        g += (z.g * w * gain).min(n);
-        b += (z.b * w * gain).min(n);
+        let [sr, sg, sb] = shade_at(i);
+        r += (z.r * sr * w * gain).min(n);
+        g += (z.g * sg * w * gain).min(n);
+        b += (z.b * sb * w * gain).min(n);
         pixels += n;
     }
     if pixels == 0.0 {
@@ -136,6 +144,50 @@ pub(crate) fn weighted_y(
         (r, g, b) = (r * wb[0], g * wb[1], b * wb[2]);
     }
     rec601(r, g, b) / pixels
+}
+
+/// Lens shading gains (red, green, blue) for each zone of a `w × h` grid, into `out`: the mean of
+/// the table's cells whose centres lie in the zone, else the cell nearest the zone's centre.
+/// Cleared when the table is malformed or the grid empty (no shading: gains of 1).
+pub(crate) fn shading_into(l: &LensShading, w: u32, h: u32, out: &mut Vec<[f64; 3]>) {
+    out.clear();
+    let (lw, lh) = (l.width as usize, l.height as usize);
+    let cells = lw * lh;
+    if w == 0 || h == 0 || cells == 0 || [&l.r, &l.g, &l.b].iter().any(|t| t.len() != cells) {
+        return;
+    }
+    // The cells whose centres lie in zone `z` of `n` along an axis of `len` cells.
+    let span = |z: u32, n: u32, len: usize| {
+        let first = |z: u32| {
+            ((f64::from(z) * len as f64 / f64::from(n)) - 0.5)
+                .ceil()
+                .max(0.0)
+        };
+        let (a, b) = (first(z) as usize, (first(z + 1) as usize).min(len));
+        if a < b {
+            (a, b)
+        } else {
+            let c = (((f64::from(z) + 0.5) * len as f64 / f64::from(n)) as usize).min(len - 1);
+            (c, c + 1)
+        }
+    };
+    for zy in 0..h {
+        let (y0, y1) = span(zy, h, lh);
+        for zx in 0..w {
+            let (x0, x1) = span(zx, w, lw);
+            let mut sum = [0.0; 3];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = y * lw + x;
+                    sum[0] += l.r[i];
+                    sum[1] += l.g[i];
+                    sum[2] += l.b[i];
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as f64;
+            out.push(sum.map(|v| v / n));
+        }
+    }
 }
 
 /// Mean luma from the histogram alone: values below full scale / gain scale with the gain, the
@@ -211,14 +263,43 @@ mod tests {
         a.add(1, 0, 0.6, 0.6, 0.6);
         let s = a.finish();
         let w = [1.0, 1.0];
-        assert!((weighted_y(&s, &w, true, [1.0; 3], 1.0) - 0.35).abs() < 1e-12);
+        assert!((weighted_y(&s, &w, &[], true, [1.0; 3], 1.0) - 0.35).abs() < 1e-12);
         // Gain 2: 0.2 and 1.2 clipped to 1.0.
-        assert!((weighted_y(&s, &w, true, [1.0; 3], 2.0) - 0.6).abs() < 1e-12);
-        assert!((weighted_y(&s, &w, false, [1.0; 3], 2.0) - 0.6).abs() < 1e-12);
+        assert!((weighted_y(&s, &w, &[], true, [1.0; 3], 2.0) - 0.6).abs() < 1e-12);
+        assert!((weighted_y(&s, &w, &[], false, [1.0; 3], 2.0) - 0.6).abs() < 1e-12);
+        // Shading of 2 on the first zone: it meters 0.2, and at gain 2 it reaches 0.4.
+        let shade = [[2.0; 3], [1.0; 3]];
+        assert!((weighted_y(&s, &w, &shade, true, [1.0; 3], 1.0) - 0.4).abs() < 1e-12);
+        assert!((weighted_y(&s, &w, &shade, false, [1.0; 3], 2.0) - 0.7).abs() < 1e-12);
         let only_hist = Statistics {
             histogram: s.histogram.clone(),
             ..Default::default()
         };
         assert!(histogram_y(&only_hist.histogram, 1.0) > 0.3);
+    }
+
+    #[test]
+    fn shading_is_averaged_onto_the_metering_grid() {
+        // A 4x2 table onto 2x1 zones: each zone the mean of its four cells.
+        let l = LensShading {
+            width: 4,
+            height: 2,
+            r: vec![1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+            g: vec![1.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 2.0],
+            b: vec![1.0; 8],
+            generation: 0,
+        };
+        let mut out = Vec::new();
+        shading_into(&l, 2, 1, &mut out);
+        assert_eq!(out, [[1.5, 1.0, 1.0], [3.5, 2.0, 1.0]]);
+        // A grid finer than the table: each zone takes the cell nearest its centre.
+        shading_into(&l, 8, 2, &mut out);
+        assert_eq!(out.len(), 16);
+        assert_eq!(out[0], [1.0, 1.0, 1.0]);
+        assert_eq!(out[7], [4.0, 2.0, 1.0]);
+        // A malformed table is no shading.
+        let bad = LensShading { r: vec![1.0], ..l };
+        shading_into(&bad, 2, 1, &mut out);
+        assert!(out.is_empty());
     }
 }

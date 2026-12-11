@@ -312,3 +312,46 @@ fn a_metering_region_weighs_only_its_zones() {
     });
     assert!(total(quarter) < total(None) / 2.0);
 }
+
+/// Tables of `gain` everywhere on a 4x3 grid (the test frames' zones).
+fn shading(gain: f64) -> crate::params::LensShading {
+    crate::params::LensShading {
+        width: 4,
+        height: 3,
+        r: vec![gain; 12],
+        g: vec![gain; 12],
+        b: vec![gain; 12],
+        generation: 0,
+    }
+}
+
+/// The total exposure the first frame of luma `y` asks for, with `p`'s lens shading.
+fn first_total(y: f64, before_lsc: bool, p: &mut Params) -> f64 {
+    let mut agc = prepared(no_constraints());
+    let mut stats = grey(y);
+    stats.before_lsc = before_lsc;
+    agc.process(&stats, &meta(7, 10.0, 1.0), p);
+    let r = p.sensor.unwrap();
+    r.exposure.as_secs_f64() * r.analogue_gain * p.digital_gain
+}
+
+#[test]
+fn statistics_before_lens_shading_are_metered_with_its_gains() {
+    // Without shading, a frame at 0.08 asks for twice the exposure (target 0.16).
+    let plain = first_total(0.08, true, &mut Params::default());
+    assert!((plain / 0.020 - 1.0).abs() < 0.05, "{plain}");
+    // The ISP doubles every pixel with its lens shading: the picture is on target already.
+    let mut p = Params {
+        lens_shading: Some(shading(2.0)),
+        ..Params::default()
+    };
+    let shaded = first_total(0.08, true, &mut p);
+    assert!((shaded / 0.010 - 1.0).abs() < 0.05, "{shaded}");
+    // Statistics taken after lens shading already have it: the tables are not applied twice.
+    let mut p = Params {
+        lens_shading: Some(shading(2.0)),
+        ..Params::default()
+    };
+    let after = first_total(0.08, false, &mut p);
+    assert!((after / 0.020 - 1.0).abs() < 0.05, "{after}");
+}

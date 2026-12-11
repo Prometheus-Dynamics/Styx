@@ -34,6 +34,11 @@
 //!   ([`deflicker`]); while it does, the sensor is exposed with headroom for the brightest
 //!   frame and the ISP's digital gain makes up the rest.
 //!
+//! * Metering sees the picture the ISP makes: statistics taken before lens shading
+//!   ([`Statistics::before_lsc`]) are metered with the shading tables in use, zone by zone, as
+//!   AWB's are. Raspberry Pi's front end shades its statistics itself; without this a lens
+//!   with strong shading (the tables brighten the edges) comes out brighter than AE aims for.
+//!
 //! Per frame: meter the scene (weighted zone luma, iterated because saturated zones do not
 //! scale), apply the histogram constraints, compute the target total exposure relative to what
 //! actually produced this frame, damp small changes, split it into exposure time / analogue
@@ -95,6 +100,10 @@ pub struct Agc {
     weights: Option<ZoneWeights>,
     /// The metering mode's weights for the ISP's histogram, by mode name.
     histogram: Option<(String, ZoneGrid<f64>)>,
+    /// Lens shading gains per metering zone (empty: none), for statistics taken before lens
+    /// shading, and what they were made from: the tables' generation and size, and the grid's.
+    shade: Vec<[f64; 3]>,
+    shade_key: Option<(u64, u32, u32, u32, u32)>,
     frame_count: u32,
     /// Damped total exposure (seconds × gain), with digital gain.
     filtered: f64,
@@ -150,6 +159,8 @@ impl Agc {
             config: CameraConfig::default(),
             weights: None,
             histogram: None,
+            shade: Vec::new(),
+            shade_key: None,
             frame_count: 0,
             filtered: 0.0,
             frozen: None,
@@ -325,6 +336,28 @@ impl Agc {
         use_luma
     }
 
+    /// Makes `shade` the lens shading gains of the metering grid [`Self::metering_weights`]
+    /// made current: the tables in `p` when the statistics were taken before lens shading,
+    /// else none. Remade only when the tables or the grid change (always for tables of unknown
+    /// generation), into the same buffer.
+    fn shading(&mut self, stats: &Statistics, p: &Params) {
+        let Some(l) = p.lens_shading.as_ref().filter(|_| stats.before_lsc) else {
+            self.shade.clear();
+            self.shade_key = None;
+            return;
+        };
+        let (w, h) = match &self.weights {
+            Some((_, w, h, ..)) => (*w, *h),
+            None => (0, 0),
+        };
+        let key = (l.generation, l.width, l.height, w, h);
+        if l.generation != 0 && self.shade_key == Some(key) {
+            return;
+        }
+        metering::shading_into(l, w, h, &mut self.shade);
+        self.shade_key = Some(key);
+    }
+
     /// The zone weights [`Self::metering_weights`] made current.
     fn weight_values(&self) -> &[f64] {
         match &self.weights {
@@ -345,11 +378,12 @@ impl Agc {
         let mut target_y =
             (self.tuning.y_target.eval_clamped(lux) * ev_gain).min(EV_GAIN_Y_TARGET_LIMIT);
         let use_luma = self.metering_weights(stats, meta);
-        let weights = self.weight_values();
-        let measured = metering::weighted_y(stats, weights, use_luma, p.colour_gains, 1.0);
+        self.shading(stats, p);
+        let (weights, shade) = (self.weight_values(), self.shade.as_slice());
+        let measured = metering::weighted_y(stats, weights, shade, use_luma, p.colour_gains, 1.0);
         let mut gain = 1.0;
         for _ in 0..8 {
-            let y = metering::weighted_y(stats, weights, use_luma, p.colour_gains, gain);
+            let y = metering::weighted_y(stats, weights, shade, use_luma, p.colour_gains, gain);
             let extra = (target_y / (y + 0.001)).min(10.0);
             gain *= extra;
             if extra < 1.01 {
