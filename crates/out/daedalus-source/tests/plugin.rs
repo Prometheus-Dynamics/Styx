@@ -19,7 +19,7 @@ use daedalus::prelude::*;
 use daedalus_abi::SharedForeign;
 use daedalus_backend::Backend;
 use daedalus_loader::{Loader, PluginSet};
-use daedalus_types::TypeKey;
+use daedalus_types::{Literal, TypeKey};
 use styx_controls::FrameMetadata;
 use styx_daedalus::{AUTO_SKEW_CAP_NS, FRAME_KEY, StyxFrame};
 use styx_frame::copy_counters;
@@ -77,6 +77,76 @@ fn plugin_auto_declares_styx_frame_and_config_has_no_faults() {
         .expect("take out plugin");
     assert!(taken.library_closed);
     assert!(set.foreign_types().is_empty());
+}
+
+/// Every node the plugin registers has a short title a node editor shows (`#[node(label)]`),
+/// read back through the loaded library's declaration, not a title made from its id; and every
+/// ranged config field lists its limits and step.
+#[test]
+fn every_registered_node_has_a_title_and_its_ranges_reach_the_listing() {
+    let (_set, registry, _backends) = load_source_in_set();
+    let mut titles: Vec<(&str, &str)> = registry
+        .entries()
+        .map(|entry| (entry.decl.id, entry.decl.label))
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(
+        titles.len(),
+        styx_daedalus_source::NODES.len(),
+        "every node of NODES is registered: {titles:?}"
+    );
+    for (id, label) in &titles {
+        let last = id.rsplit('.').next().unwrap_or(id);
+        assert!(!label.trim().is_empty(), "{id} has no title");
+        assert!(
+            !label.to_lowercase().contains("styx") && !label.contains('.') && !label.contains('_'),
+            "{id}'s title {label:?} reads as an id"
+        );
+        assert_ne!(
+            label.to_lowercase(),
+            last.replace('_', " "),
+            "{id}'s title is its id"
+        );
+    }
+    assert_eq!(
+        titles,
+        [
+            ("styx.mjpeg_source", "Network Camera Input"),
+            ("styx.second", "Second Stream"),
+            ("styx.source", "Camera Input"),
+            ("styx.stereo_source", "Stereo Camera Input"),
+        ]
+    );
+
+    let ranged = [
+        ("styx.source", "wait_ms", 0, 5000, 1),
+        ("styx.stereo_source", "wait_ms", 0, 5000, 1),
+        ("styx.stereo_source", "max_skew_ns", 0, 500_000_000, 100_000),
+        ("styx.stereo_source", "history", 1, 4, 1),
+        ("styx.mjpeg_source", "wait_ms", 0, 5000, 1),
+    ];
+    for (id, field, min, max, step) in ranged {
+        let decl = registry.entry(id).expect(id).decl;
+        let port = decl
+            .config
+            .iter()
+            .flat_map(|config| config.fields.iter())
+            .find(|port| port.name == field)
+            .unwrap_or_else(|| panic!("{id} has no config field {field}"));
+        let int = |lit: &Option<Literal<'static>>| match lit {
+            Some(Literal::Int(v)) => Some(*v),
+            _ => None,
+        };
+        assert_eq!(
+            (
+                int(&port.rule.min),
+                int(&port.rule.max),
+                int(&port.rule.step)
+            ),
+            (Some(min), Some(max), Some(step)),
+            "{id}.{field}'s rule"
+        );
+    }
 }
 
 #[test]

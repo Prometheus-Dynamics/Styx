@@ -133,6 +133,7 @@ pub struct SourceConfig {
         default = 16,
         min = 0,
         max = 5000,
+        step = 1,
         unit = "ms",
         description = "Max ring doorbell wait when no frame is ready (0 = the default, 16)"
     )]
@@ -232,6 +233,7 @@ impl SourceState {
 /// as a zero-copy `styx:frame` foreign handle.
 #[node(
     id = "styx.source",
+    label = "Camera Input",
     summary = "Read frames from a Styx camera socket with zero copies",
     inputs(config = SourceConfig),
     outputs(frame),
@@ -340,6 +342,7 @@ fn source(
 /// Extracts the paired `isp1` companion frame from a `styx:frame` (zero copies).
 #[node(
     id = "styx.second",
+    label = "Second Stream",
     summary = "Extract the paired isp1 companion frame without copying",
     inputs(frame),
     outputs(second)
@@ -378,6 +381,7 @@ pub struct StereoSourceConfig {
         default = 0,
         min = 0,
         max = 500_000_000,
+        step = 100_000,
         unit = "ns",
         description = "Max timestamp skew between left and right frames to form a stereo pair (0 = half the faster camera's frame period plus its jitter, at most 20 ms)"
     )]
@@ -395,6 +399,7 @@ pub struct StereoSourceConfig {
         default = 16,
         min = 0,
         max = 5000,
+        step = 1,
         unit = "ms",
         description = "Max ring doorbell wait when no stereo pair is ready (0 = the default, 16)"
     )]
@@ -411,6 +416,7 @@ pub struct StereoSourceConfig {
         default = 1,
         min = 1,
         max = 4,
+        step = 1,
         description = "Partner frames each camera keeps frames waiting for (2 for a partner that skips frames; up to two ring buffers held each, fitted to the ring)"
     )]
     pub history: u64,
@@ -492,6 +498,7 @@ impl StereoSourceState {
 /// `max_skew_ns` as zero-copy `styx:frame` foreign handles.
 #[node(
     id = "styx.stereo_source",
+    label = "Stereo Camera Input",
     summary = "Read timestamp-paired left and right frames from two Styx camera sockets with zero copies",
     inputs(config = StereoSourceConfig),
     outputs(left, right),
@@ -673,6 +680,7 @@ pub struct MjpegSourceConfig {
         default = 16,
         min = 0,
         max = 5000,
+        step = 1,
         unit = "ms",
         description = "Max wait when no decoded frame is ready (0 = the default, 16)"
     )]
@@ -720,6 +728,7 @@ impl std::fmt::Debug for MjpegSourceState {
 /// handles stamped with `CLOCK_MONOTONIC`, never blocking `step()` on network I/O.
 #[node(
     id = "styx.mjpeg_source",
+    label = "Network Camera Input",
     summary = "Read and decode an HTTP/1.1 MJPEG stream into pooled styx:frame handles",
     inputs(config = MjpegSourceConfig),
     outputs(frame),
