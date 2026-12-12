@@ -10,7 +10,7 @@ use crate::control::{CameraLine, ask, camera_for_socket};
 use crate::decode::{BenchArgs, DecodeRunner, Engine};
 use crate::isp::{IspRunner, SoftIspArg};
 use crate::report::{CopySite, Process, Report, ServiceCamera};
-use crate::session::{Session, SessionError, Stop};
+use crate::session::{Roi, Session, SessionError, Stop};
 use styx_socket::Start;
 use styx_soft::params::Paths;
 
@@ -20,7 +20,7 @@ usage:
                     [--control <service control socket>] [--service-pid PID]
                     [--asked-fps FPS] [--soft-isp <FOURCC>[:WxH]] [--isp-variant <name>]
                     [--decode zune|turbojpeg]
-                    [--report <file.json>] [--trace <file.csv>] [--trace-frames N] [--start newest|next-new] [--hold N | --keep N | --stall-after N]
+                    [--report <file.json>] [--trace <file.csv>] [--trace-frames N] [--roi x,y,w,h] [--start newest|next-new] [--hold N | --keep N | --stall-after N]
   styx-measure status --control <service control socket>
   styx-measure decode <JPEG files or folders...> [--decoder zune|turbojpeg] [--rounds N]
 
@@ -70,8 +70,11 @@ pub struct ReadArgs {
     /// Frames to read and keep before the reader stops reading (stays attached).
     pub stall_after: Option<usize>,
     pub report: Option<PathBuf>,
-    /// Where to write the first frames one by one (`id,capture_ns,reader_ns`), if asked.
+    /// Where to write the first frames one by one (`id,capture_ns,reader_ns,sensor_ns,
+    /// exposure_us,roi_mean_milli`), if asked.
     pub trace: Option<PathBuf>,
+    /// The region whose mean byte each traced frame records (`--roi x,y,w,h`), if asked.
+    pub roi: Option<Roi>,
     /// How many frames the trace keeps.
     pub trace_frames: usize,
     pub service_pid: Option<u32>,
@@ -80,7 +83,7 @@ pub struct ReadArgs {
 
 #[derive(Debug, Clone)]
 pub enum Command {
-    Read(ReadArgs),
+    Read(Box<ReadArgs>),
     Status(PathBuf),
     Decode(BenchArgs),
     Help,
@@ -93,7 +96,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     };
     match verb.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
-        "read" => parse_read(rest).map(Command::Read),
+        "read" => parse_read(rest).map(|args| Command::Read(Box::new(args))),
         "decode" => parse_decode(rest).map(Command::Decode),
         "status" => {
             let mut control = None;
@@ -169,6 +172,7 @@ fn parse_read(rest: &[String]) -> Result<ReadArgs, String> {
     let mut report = None;
     let mut trace = None;
     let mut trace_frames = 20_000usize;
+    let mut roi = None;
     let mut service_pid = None;
     let mut asked_fps_milli = None;
     let mut it = rest.iter();
@@ -223,6 +227,7 @@ fn parse_read(rest: &[String]) -> Result<ReadArgs, String> {
             }
             "--isp-variant" => isp_variant = Some(Paths::parse(&text(&mut it, flag)?)?),
             "--decode" => decode = Some(text(&mut it, flag)?.parse::<Engine>()?),
+            "--roi" => roi = Some(text(&mut it, flag)?.parse::<Roi>()?),
             "--report" => report = Some(value(&mut it, flag)?),
             "--trace" => trace = Some(value(&mut it, flag)?),
             "--trace-frames" => {
@@ -247,6 +252,9 @@ fn parse_read(rest: &[String]) -> Result<ReadArgs, String> {
     }
     if frames.is_none() && seconds.is_none() {
         return Err("read: give --frames N or --seconds S".into());
+    }
+    if roi.is_some() && trace.is_none() {
+        return Err("read: --roi needs --trace (the region's mean is a trace column)".into());
     }
     if [hold > 0, keep > 0, stall_after.is_some()]
         .iter()
@@ -275,6 +283,7 @@ fn parse_read(rest: &[String]) -> Result<ReadArgs, String> {
         stall_after,
         report,
         trace,
+        roi,
         trace_frames,
         service_pid,
         asked_fps_milli,
@@ -352,9 +361,18 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCod
             Ok(report) => {
                 let _ = write!(out, "{}", report.table());
                 if let Some(path) = &read.trace {
-                    let mut csv = String::from("id,capture_ns,reader_ns\n");
-                    for [id, capture, now] in &report.frames.trace {
-                        csv.push_str(&format!("{id},{capture},{now}\n"));
+                    let mut csv = String::from(
+                        "id,capture_ns,reader_ns,sensor_ns,exposure_us,roi_mean_milli\n",
+                    );
+                    for row in &report.frames.trace {
+                        let roi = row
+                            .roi_mean_milli
+                            .map(|m| m.to_string())
+                            .unwrap_or_default();
+                        csv.push_str(&format!(
+                            "{},{},{},{},{},{roi}\n",
+                            row.id, row.capture_ns, row.reader_ns, row.sensor_ns, row.exposure_us
+                        ));
                     }
                     if let Err(e) = std::fs::write(path, csv) {
                         let _ = writeln!(err, "styx-measure: writing {}: {e}", path.display());
@@ -506,6 +524,9 @@ pub fn read_run(args: &ReadArgs) -> Result<Report, String> {
     }
     if args.trace.is_some() {
         session.stats.keep_trace(args.trace_frames);
+    }
+    if let Some(roi) = args.roi {
+        session.trace_roi(roi);
     }
     if args.hold > 0 {
         session.hold_first(args.hold);

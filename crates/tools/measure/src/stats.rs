@@ -45,15 +45,33 @@ pub struct FrameStats {
     /// wanted next was this old, less one frame period, when it came back for it. A frame the
     /// ring skipped is not in `latency` (the reader got a younger one instead); it is here.
     pub since_previous_capture_max: Option<u64>,
-    /// The first frames one by one, `[id, capture time, time the reader had it]` in ns, up to
-    /// the room reserved by [`FrameStats::keep_trace`]. Empty unless asked for.
-    pub trace: Vec<[u64; 3]>,
+    /// The first frames one by one ([`TraceRow`]), up to the room reserved by
+    /// [`FrameStats::keep_trace`]. Empty unless asked for.
+    pub trace: Vec<TraceRow>,
+    /// Whether the last frame recorded went into the trace ([`FrameStats::traced_last`]).
+    traced: bool,
     /// Frames and capture-to-reader latency by what made each frame (the metadata's made-by
     /// byte): the camera itself (a raw socket), or an ISP on a processed socket, back end or soft.
     /// The latency is the same clock as `latency`: the sensor's capture time to the reader.
     pub made_by: [MadeByStats; 3],
     /// Frames whose metadata named no maker this build reads.
     pub made_by_unknown: u64,
+}
+
+/// One traced frame (`--trace`): its id and times, and what its metadata and pixels said.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TraceRow {
+    pub id: u64,
+    /// The frame's time (the lease's): the exposure's middle where the camera knows it.
+    pub capture_ns: u64,
+    /// When the reader had the frame.
+    pub reader_ns: u64,
+    /// The receiver's own stamp (the metadata's `Sensor` hop), 0 when absent.
+    pub sensor_ns: u64,
+    /// The exposure in force on the frame, in microseconds (0 without metadata).
+    pub exposure_us: u32,
+    /// The mean byte of the `--roi` region of plane 0, in thousandths, when asked and readable.
+    pub roi_mean_milli: Option<u64>,
 }
 
 /// One maker's frames and their capture-to-reader latency (see [`FrameStats::made_by`]).
@@ -102,8 +120,19 @@ impl FrameStats {
             negative_latency: 0,
             since_previous_capture_max: None,
             trace: Vec::new(),
+            traced: false,
             made_by: Default::default(),
             made_by_unknown: 0,
+        }
+    }
+
+    /// The trace's row for the frame [`FrameStats::record`] took last, to fill in what the
+    /// metadata and the pixels say; `None` when that frame is not in the trace.
+    pub fn traced_last(&mut self) -> Option<&mut TraceRow> {
+        if self.traced {
+            self.trace.last_mut()
+        } else {
+            None
         }
     }
 
@@ -117,8 +146,14 @@ impl FrameStats {
     /// whether its metadata decoded.
     pub fn record(&mut self, id: u64, capture_ns: u64, now_ns: u64, metadata_ok: bool) {
         self.delivered += 1;
-        if self.trace.len() < self.trace.capacity() {
-            self.trace.push([id, capture_ns, now_ns]);
+        self.traced = self.trace.len() < self.trace.capacity();
+        if self.traced {
+            self.trace.push(TraceRow {
+                id,
+                capture_ns,
+                reader_ns: now_ns,
+                ..TraceRow::default()
+            });
         }
         if !metadata_ok {
             self.metadata_refused += 1;
@@ -273,7 +308,17 @@ mod tests {
         }
         assert_eq!(s.trace.capacity(), room);
         assert_eq!(s.trace.len(), room);
-        assert_eq!(s.trace[0], [2, 20, 25]);
-        assert_eq!(s.trace[1], [3, 30, 35]);
+        assert_eq!(
+            (s.trace[0].id, s.trace[0].capture_ns, s.trace[0].reader_ns),
+            (2, 20, 25)
+        );
+        assert_eq!(
+            (s.trace[1].id, s.trace[1].capture_ns, s.trace[1].reader_ns),
+            (3, 30, 35)
+        );
+        assert!(
+            s.traced_last().is_none(),
+            "the last frame is past the trace's room"
+        );
     }
 }

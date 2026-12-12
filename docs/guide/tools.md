@@ -9,7 +9,7 @@ and counters, and a figure the board does not report is `null`.
 styx-measure read --socket <camera frame socket> (--frames N | --seconds S)
                   [--control <service control socket>] [--service-pid PID]
                   [--soft-isp <FOURCC>[:WxH]] [--report <file.json>] [--trace <file.csv>]
-                  [--start newest|next-new] [--hold N | --keep N | --stall-after N]
+                  [--trace-frames N] [--roi x,y,w,h] [--start newest|next-new] [--hold N | --keep N | --stall-after N]
 styx-measure status --control <service control socket>
 ```
 
@@ -28,6 +28,12 @@ styx-measure status --control <service control socket>
 `--soft-isp` runs the software ISP in the reader. `--hold`, `--keep` and `--stall-after` make it
 hold frames, to check the producer's reserve rule from outside. A processed socket (`isp0`,
 `isp1`) finds its camera's status line by itself. The read loop allocates nothing per frame.
+
+`--trace` writes the first frames one by one: `id,capture_ns,reader_ns,sensor_ns,exposure_us,
+roi_mean_milli`. `capture_ns` is the frame's time, which is its exposure's middle on a native camera
+with `[timing]` in its tuning. `sensor_ns` is the receiver's stamp. `--roi` adds the mean byte of a
+region of plane 0 (bytes across, rows down), for the light-step proof in
+`testing/exposure-middle/`.
 
 `status` prints the service's `list` answer as it is.
 

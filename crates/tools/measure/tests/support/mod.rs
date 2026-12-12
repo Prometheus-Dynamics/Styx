@@ -112,8 +112,19 @@ pub fn start_service(dir: &Path, lemnos_socket: &Path) -> Service {
 
 /// As [`start_service`], with `camera_keys` added to the camera's table.
 pub fn start_service_with(dir: &Path, lemnos_socket: &Path, camera_keys: &str) -> Service {
+    start_service_keys(dir, lemnos_socket, "", camera_keys)
+}
+
+/// As [`start_service`], with `top_keys` added to the config's top level and `camera_keys` to the
+/// camera's table.
+pub fn start_service_keys(
+    dir: &Path,
+    lemnos_socket: &Path,
+    top_keys: &str,
+    camera_keys: &str,
+) -> Service {
     let text = format!(
-        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n{top_keys}\
          [camera.\"{CAMERA}\"]\nwidth = 320\nheight = 40\nfps_milli = 120000\nexposure_us = 4000\n{camera_keys}",
         dir.display(),
         lemnos_socket.display()

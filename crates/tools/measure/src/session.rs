@@ -8,7 +8,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use styx_controls::{FrameMetadata, MadeBy};
+use styx_controls::{FrameMetadata, Hop, MadeBy};
 use styx_socket::{
     Carried, Frame, Next, ProducerState, ReadError, Reader, ReaderStats, SocketError, Start,
     StreamEnd,
@@ -88,6 +88,8 @@ pub struct Session {
     isp: Option<IspRunner>,
     /// The MJPEG decoder run on each frame (`--decode`), when asked.
     decode: Option<DecodeRunner>,
+    /// The region whose mean each traced frame records (`--roi`), when asked.
+    roi: Option<Roi>,
     /// The ring's frame counts when the session started, so the report can show this run only.
     reader_start: ReaderStats,
     /// Producer stall edges seen: the camera retried, and came back. Each is printed when seen.
@@ -136,6 +138,7 @@ impl Session {
             metadata: None,
             isp,
             decode: None,
+            roi: None,
             reader_start,
             stalls: 0,
             resumes: 0,
@@ -180,6 +183,11 @@ impl Session {
     /// The reader's counts when the session started.
     pub fn reader_start(&self) -> ReaderStats {
         self.reader_start
+    }
+
+    /// Records the mean byte of `roi` in plane 0 on each traced frame (`--roi`).
+    pub fn trace_roi(&mut self, roi: Roi) {
+        self.roi = Some(roi);
     }
 
     /// Decodes every frame read as MJPEG with `runner` (`--decode`).
@@ -327,6 +335,15 @@ impl Session {
         }
         self.stats
             .record(lease.id(), lease.timestamp_ns(), now, metadata_ok);
+        if let Some(row) = self.stats.traced_last() {
+            if let Some(meta) = &self.metadata
+                && metadata_ok
+            {
+                row.sensor_ns = meta.hops.get(Hop::Sensor).unwrap_or(0);
+                row.exposure_us = meta.exposure_us;
+            }
+            row.roi_mean_milli = self.roi.and_then(|roi| roi.mean_milli(lease));
+        }
         self.stats
             .record_made_by(MadeBy::of(frame.user()), lease.timestamp_ns(), now);
         if let Some(isp) = self.isp.as_mut() {
@@ -346,5 +363,52 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+/// A region of a frame's plane 0, in bytes across and rows down (`--roi x,y,w,h`): for a raw
+/// frame, a patch whose mean byte follows the light on it (a packed format's bytes are not its
+/// pixels, but their mean still rises with the light).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Roi {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl std::str::FromStr for Roi {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bad = || format!("--roi {text}: expected x,y,width,height (bytes across, rows down)");
+        let mut parts = text.split(',').map(|p| p.trim().parse::<usize>());
+        let mut next = || parts.next().and_then(Result::ok).ok_or_else(bad);
+        let roi = Self {
+            x: next()?,
+            y: next()?,
+            width: next()?,
+            height: next()?,
+        };
+        if parts.next().is_some() || roi.width == 0 || roi.height == 0 {
+            return Err(bad());
+        }
+        Ok(roi)
+    }
+}
+
+impl Roi {
+    /// The mean byte of the region in `lease`'s plane 0, in thousandths. `None` when the frame
+    /// cannot be read by the CPU or the region is not inside the plane.
+    pub fn mean_milli(&self, lease: &styx_frame::FrameLease<()>) -> Option<u64> {
+        let read = lease.read()?;
+        let plane = read.plane(0)?;
+        let mut sum = 0u64;
+        for row in self.y..self.y.checked_add(self.height)? {
+            let bytes = plane.row_bytes(row, self.x.checked_add(self.width)?)?;
+            sum += bytes[self.x..].iter().map(|&b| u64::from(b)).sum::<u64>();
+        }
+        let count = u64::try_from(self.width * self.height).ok()?;
+        Some(sum * 1_000 / count)
     }
 }
