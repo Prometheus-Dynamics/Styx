@@ -329,7 +329,8 @@ impl StateWriter {
     }
 
     /// Writes the tone block (its own seqlock; no state edge, no bell): `curve`, or none.
-    pub(crate) fn set_tone(&self, curve: Option<&ToneCurve>) {
+    /// Returns the block's new sequence ([`StateReader::tone_seq`]'s count).
+    pub(crate) fn set_tone(&self, curve: Option<&ToneCurve>) -> u64 {
         let seq = self.map.load(W_TONE_SEQ, Ordering::Relaxed);
         self.map.store(W_TONE_SEQ, seq | 1, Ordering::Relaxed);
         <WriteMap as Mem>::fence(Ordering::Release);
@@ -348,8 +349,9 @@ impl StateWriter {
                 Ordering::Relaxed,
             );
         }
-        self.map
-            .store(W_TONE_SEQ, (seq | 1).wrapping_add(1), Ordering::Release);
+        let next = (seq | 1).wrapping_add(1);
+        self.map.store(W_TONE_SEQ, next, Ordering::Release);
+        next >> 1
     }
 
     /// The seqlock write: odd while the words change, even when stable.
@@ -455,8 +457,13 @@ impl StateReader {
     /// A stable reading of the tone block: the curve, or `None` when the producer gives none (or
     /// what it gives is no curve).
     pub(crate) fn tone(&self) -> Option<ToneCurve> {
+        self.tone_read().and_then(|(_, curve)| curve)
+    }
+
+    /// A stable reading of the tone block with the sequence it was read at
+    /// ([`StateReader::tone_seq`]'s count); `None` when no stable reading was had.
+    pub(crate) fn tone_read(&self) -> Option<(u64, Option<ToneCurve>)> {
         let mut knots = [[0_u16; 2]; MAX_TONE_KNOTS];
-        let mut last = None;
         for _ in 0..SNAPSHOT_TRIES {
             let before = self.map.load(W_TONE_SEQ, Ordering::Acquire);
             if before & 1 == 1 {
@@ -473,15 +480,15 @@ impl StateReader {
             }
             <ReadMap as Mem>::fence(Ordering::Acquire);
             let after = self.map.load(W_TONE_SEQ, Ordering::Relaxed);
-            last = usize::try_from(len)
-                .ok()
-                .and_then(|n| knots.get(..n))
-                .and_then(ToneCurve::new);
             if before == after {
-                return last;
+                let curve = usize::try_from(len)
+                    .ok()
+                    .and_then(|n| knots.get(..n))
+                    .and_then(ToneCurve::new);
+                return Some((before >> 1, curve));
             }
         }
-        last
+        None
     }
 
     /// A stable reading of the ISP block (its own seqlock).

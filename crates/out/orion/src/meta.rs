@@ -12,7 +12,7 @@
 //! | 8 to 11 | Format four-character code |
 //! | 12 to 15, 16 to 19 | Width, height |
 //! | 20, 21 | Colour byte (`styx_format::color_byte`: colour space, transfer), colour range code (0 full, 1 limited, 2 unknown) |
-//! | 22 | Planes |
+//! | 22, 23 | Planes, the tone stamp (`styx_socket::Frame::tone_seq`) |
 //! | 24 + 24 * plane | Each plane: offset, stride, length, each a `u64` |
 
 use core::num::NonZeroU32;

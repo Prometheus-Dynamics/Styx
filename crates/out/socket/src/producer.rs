@@ -341,6 +341,8 @@ pub struct Producer<M = ()> {
     kinds: Vec<MemoryKind>,
     /// The producer's state page: running or retrying, shared read-only with every reader.
     state: StateWriter,
+    /// The tone sequence's low byte, stamped on each frame published ([`Producer::set_tone`]).
+    tone_stamp: u8,
     geometry: Geometry,
     published: u64,
     dropped: u64,
@@ -468,6 +470,7 @@ impl<M> Producer<M> {
             seq_of: vec![0; geometry.buffers()],
             kinds,
             state: StateWriter::create()?,
+            tone_stamp: 0,
             geometry,
             published: 0,
             dropped: 0,
@@ -773,7 +776,7 @@ impl<M> Producer<M> {
         let index = lease.buffer_index();
         let entry = *lease.entry();
         let mut meta = [0_u8; META_MAX];
-        let len = encode_entry(&entry, user, &mut meta)
+        let len = encode_entry(&entry, self.tone_stamp, user, &mut meta)
             .ok_or(SocketError::Config("a frame's opaque metadata is too long"))?;
         // The frame's CPU write window ends before the ring names its buffer, so a dma-buf's sync
         // END is issued before any reader's START. A share taken and dropped at once ends the
@@ -870,8 +873,15 @@ impl<M> Producer<M> {
     /// made with to the state page every reader maps, or `None` for no curve. Call it when the
     /// curve changes, not per frame: no bell is rung, and a reader reads it when
     /// [`crate::Reader::tone_seq`] moves.
+    ///
+    /// Each frame published from now on is stamped with the curve's sequence, so a reader hands
+    /// a frame the curve only while the page still carries the one it was made with
+    /// ([`crate::Frame::tone`]): call it after the last frame made with the old curve is
+    /// published and before the first made with the new one.
     pub fn set_tone(&mut self, curve: Option<&styx_format::ToneCurve>) {
-        self.state.set_tone(curve);
+        // The low byte is the stamp: a frame meets a stamp of its own only after 256 more
+        // curves were written while it was held.
+        self.tone_stamp = self.state.set_tone(curve) as u8;
     }
 
     /// The producer's state now: running, or retrying or held since when.

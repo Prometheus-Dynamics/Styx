@@ -133,7 +133,11 @@ isp_temporal_denoise = true  # the back end's temporal denoise (default true)
   brightness and contrast in force, as up to 65 knots `[linear, code]` on a 16-bit scale
   (`styx_format::ToneCurve`). Each processed socket's state page carries the curve
   (`styx_socket::Reader::tone`, re-read when `Reader::tone_seq` moves), written when it changes
-  and never per frame, and `tone <id>` gives it. The per-frame contrast stretch is not in it.
+  and never per frame, and `tone <id>` gives it. Each frame is stamped with the curve in force
+  when it was published (ring entry byte 23), and `styx_socket::Frame::tone` and
+  `styx_daedalus::StyxFrame::tone` (in a plugin, through `styx:frame_tone`) give a frame its curve
+  only while the page still carries that one: a curve sent after the frame was made gives it
+  none, and the frame is taken as its transfer says. The per-frame contrast stretch is not in it.
   V4L2 and libcamera frames carry what the driver or libcamera declares, and `unknown` once a gamma
   control is moved from its default.
 - **Fallback, said out loud:** while `auto` runs the soft ISP because the back end refused,

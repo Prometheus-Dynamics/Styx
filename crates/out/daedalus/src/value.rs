@@ -13,8 +13,8 @@ use styx_frame::{BufferSize, ErasedLease, FrameLease, MediaFormat, MemoryKind};
 use styx_socket::Frame;
 
 use crate::foreign::{
-    FRAME_TABLE, FrameBufferC, FrameEntryC, FrameInterface, Held, MEMORY_DMABUF, MEMORY_GPU,
-    MEMORY_MEMFD, SecondFrameInterface, handle, owner_refs,
+    FRAME_TABLE, FrameBufferC, FrameEntryC, FrameInterface, FrameToneInterface, Held,
+    MEMORY_DMABUF, MEMORY_GPU, MEMORY_MEMFD, SecondFrameInterface, handle, owner_refs,
 };
 
 /// The type key of a frame: the name of `styx:frame` across a graph.
@@ -279,6 +279,67 @@ impl StyxFrame {
     /// frame, where [`StyxFrame::entry`] gives the FourCC and size. Daedalus never reads it.
     pub fn format(&self) -> Option<&MediaFormat> {
         self.lease().map(ErasedLease::format)
+    }
+
+    /// The frame's transfer, in any build (through `styx:frame_tone`); unknown for a frame of a
+    /// build that gives no tone interface.
+    pub fn transfer(&self) -> styx_format::Transfer {
+        if let Some(lease) = self.lease() {
+            return lease.format().transfer;
+        }
+        let Ok(view) = self.0.view::<FrameToneInterface>() else {
+            return styx_format::Transfer::Unknown;
+        };
+        // SAFETY: the table is the handle's own, called with its data while the handle is held.
+        let code = unsafe { (view.vtable().transfer)(view.data()) };
+        u8::try_from(code).map_or(
+            styx_format::Transfer::Unknown,
+            styx_format::Transfer::from_code,
+        )
+    }
+
+    /// The tone curve the frame was made with, for a frame labelled
+    /// [`styx_format::Transfer::Curve`] read from a camera's socket: `None` for a frame with no
+    /// curve, and when the camera has sent a later curve since this frame was made (take the
+    /// frame as its transfer says, then). Reads the producer's state page: call it when
+    /// [`StyxFrame::tone_seq`] moves, not on every frame.
+    pub fn tone(&self) -> Option<styx_format::ToneCurve> {
+        self.tone_parts().1
+    }
+
+    /// A stamp that moves each time the camera sends a curve: frames with the last frame's stamp
+    /// have its curve. 0 for a frame with no curve to give.
+    pub fn tone_seq(&self) -> u8 {
+        self.tone_parts().0
+    }
+
+    fn tone_parts(&self) -> (u8, Option<styx_format::ToneCurve>) {
+        if let Some(held) = self.held() {
+            return held.tone();
+        }
+        let Ok(view) = self.0.view::<FrameToneInterface>() else {
+            return (0, None);
+        };
+        let mut knots = [0_u16; 2 * styx_format::MAX_TONE_KNOTS];
+        let mut stamp = 0_u8;
+        // SAFETY: as for `transfer`, with room for every knot and a byte for the stamp.
+        let n = unsafe {
+            (view.vtable().tone)(
+                view.data(),
+                knots.as_mut_ptr(),
+                styx_format::MAX_TONE_KNOTS as u32,
+                &mut stamp,
+            )
+        } as usize;
+        let mut pairs = [[0_u16; 2]; styx_format::MAX_TONE_KNOTS];
+        for (pair, knot) in pairs.iter_mut().zip(knots.as_chunks::<2>().0) {
+            *pair = *knot;
+        }
+        let curve = pairs
+            .get(..n)
+            .filter(|p| !p.is_empty())
+            .and_then(styx_format::ToneCurve::new);
+        (stamp, curve)
     }
 
     /// Which frame of its buffer this is: new on every acquire of the buffer and every

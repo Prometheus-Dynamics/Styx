@@ -198,8 +198,12 @@ pub(crate) fn encode_meta(entry: &FrameEntry, out: &mut [u8; FRAME_META_MAX]) ->
 
 /// Writes a frame's entry: [`encode_meta`]'s part, then the opaque part as a length (u16) and its
 /// bytes. Returns the length written, or `None` when `user` is longer than [`USER_MAX`].
+///
+/// Byte 23 is the tone stamp: the low byte of the producer's tone sequence when the frame was
+/// published ([`crate::Producer::set_tone`]), 0 before any curve.
 pub(crate) fn encode_entry(
     entry: &FrameEntry,
+    tone: u8,
     user: &[u8],
     out: &mut [u8; META_MAX],
 ) -> Option<usize> {
@@ -208,10 +212,16 @@ pub(crate) fn encode_entry(
     }
     let mut frame = [0_u8; FRAME_META_MAX];
     let len = encode_meta(entry, &mut frame);
+    frame[23] = tone;
     out[..len].copy_from_slice(&frame[..len]);
     out[len..len + USER_LEN].copy_from_slice(&(user.len() as u16).to_le_bytes());
     out[len + USER_LEN..len + USER_LEN + user.len()].copy_from_slice(user);
     Some(len + USER_LEN + user.len())
+}
+
+/// The tone stamp [`encode_entry`] wrote (byte 23).
+pub(crate) fn decode_tone(bytes: &[u8]) -> u8 {
+    bytes.get(23).copied().unwrap_or(0)
 }
 
 /// The opaque part of a frame's entry, read back: the bytes a producer attached.

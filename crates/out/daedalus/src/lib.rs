@@ -34,9 +34,9 @@ pub mod fault;
 
 #[cfg(all(feature = "daedalus", target_os = "linux"))]
 pub use foreign::{
-    FRAME_VERSION, FrameBufferC, FrameEntryC, FrameInterface, FramePlaneC, FrameTable, MAX_PLANES,
-    MEMORY_DMABUF, MEMORY_GPU, MEMORY_HOST, MEMORY_MEMFD, SECOND_FRAME_VERSION,
-    SecondFrameInterface, SecondFrameTable,
+    FRAME_VERSION, FrameBufferC, FrameEntryC, FrameInterface, FramePlaneC, FrameTable,
+    FrameToneInterface, FrameToneTable, MAX_PLANES, MEMORY_DMABUF, MEMORY_GPU, MEMORY_HOST,
+    MEMORY_MEMFD, SECOND_FRAME_VERSION, SecondFrameInterface, SecondFrameTable, TONE_FRAME_VERSION,
 };
 #[cfg(all(feature = "wgpu", target_os = "linux"))]
 pub use gpu::{GpuOptions, group_of_node, open_error_status, open_error_status_with};

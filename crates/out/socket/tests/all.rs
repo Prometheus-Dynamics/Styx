@@ -24,5 +24,7 @@ mod reserve;
 mod ring;
 #[path = "stall.rs"]
 mod stall;
+#[path = "tone.rs"]
+mod tone;
 #[path = "version.rs"]
 mod version;

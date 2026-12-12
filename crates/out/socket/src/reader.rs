@@ -22,7 +22,7 @@ use crate::producer::peer_closed;
 use crate::state::{Carried, ProducerState, StateReader};
 use crate::wire::{
     ACK_LEN, OFFER_LEN, Offer, RECORD_LEN, Record, USER_MAX, VERSION, decode_meta, decode_offer,
-    decode_record, decode_user, version_of,
+    decode_record, decode_tone, decode_user, version_of,
 };
 use crate::{SocketError, StreamEnd};
 
@@ -143,6 +143,9 @@ pub struct Frame {
     lease: FrameLease<()>,
     held: Held<Arc<Marks>>,
     user: UserBytes,
+    /// The producer's state page, for [`Frame::tone`], and the tone stamp the frame came with.
+    page: Arc<StateReader>,
+    tone_stamp: u8,
 }
 
 /// The opaque bytes a producer attached to a frame, copied out of the ring entry (the ring's
@@ -159,6 +162,22 @@ impl core::fmt::Debug for UserBytes {
 }
 
 impl Frame {
+    /// The tone curve this frame was made with (`styx_format::Transfer::Curve`), read from the
+    /// producer's state page: `None` when the producer gives none, or when the page has moved on
+    /// to a curve sent after this frame was made. Reads the page; call it when
+    /// [`Frame::tone_seq`] differs from the last frame's, not on every frame.
+    pub fn tone(&self) -> Option<styx_format::ToneCurve> {
+        let (seq, curve) = self.page.tone_read()?;
+        curve.filter(|_| seq as u8 == self.tone_stamp)
+    }
+
+    /// The low byte of the producer's tone sequence when the frame was published: it moves
+    /// with each curve the producer sends, so a frame whose stamp is the last one's has the
+    /// last one's curve.
+    pub const fn tone_seq(&self) -> u8 {
+        self.tone_stamp
+    }
+
     /// The opaque bytes the producer attached to this frame ([`crate::Producer::publish_with`]),
     /// empty when it attached none. This crate does not read them.
     pub fn user(&self) -> &[u8] {
@@ -380,8 +399,8 @@ pub struct Reader {
     doorbell: Doorbell,
     geometry: Geometry,
     counters: Counters,
-    /// The producer's state page, read-only.
-    producer: StateReader,
+    /// The producer's state page, read-only (each frame keeps a count, for [`Frame::tone`]).
+    producer: Arc<StateReader>,
     /// Whether this reader has been told of the stall in force: [`Next::Stalled`] was returned
     /// and [`Next::Resumed`] is owed when the camera runs again.
     told_stall: bool,
@@ -484,7 +503,7 @@ impl Reader {
                 "the offer lacks the ring, the pool page or the state page",
             ));
         };
-        let producer = StateReader::new(state_fd)?;
+        let producer = Arc::new(StateReader::new(state_fd)?);
 
         // The buffer table: one record per buffer, in order. A record carries its descriptor
         // exactly when it is the first buffer that names it.
@@ -631,7 +650,9 @@ impl Reader {
             let ended = self.buffers.end();
             match self.buffers.next() {
                 NextBatch::Frame(batch) => {
-                    if let Some(frame) = admit(&self.frames, &mut self.counters, batch) {
+                    if let Some(frame) =
+                        admit(&self.frames, &self.producer, &mut self.counters, batch)
+                    {
                         self.quiet_since = None;
                         return Ok(Some(frame));
                     }
@@ -706,7 +727,8 @@ impl Reader {
                             self.counters.superseded += 1;
                             continue;
                         }
-                        if let Some(frame) = admit(&self.frames, &mut self.counters, batch)
+                        if let Some(frame) =
+                            admit(&self.frames, &self.producer, &mut self.counters, batch)
                             && let Some(older) = newest.replace(frame)
                         {
                             drop(older);
@@ -968,6 +990,7 @@ fn step_to_newest(ring: &mut RingReader) {
 /// hold is then dropped at once.
 fn admit(
     frames: &FramePool<()>,
+    page: &Arc<StateReader>,
     counters: &mut Counters,
     batch: Batch<'_, Arc<Marks>>,
 ) -> Option<Frame> {
@@ -979,6 +1002,7 @@ fn admit(
     } = batch;
     let decoded = decode_meta(meta);
     let user = decode_user(meta);
+    let tone_stamp = decode_tone(meta);
     let index = held.buffer(0).filter(|_| held.len() == 1);
     let (Some((id, format, layouts)), Some(user), Some(index)) = (decoded, user, index) else {
         counters.malformed += 1;
@@ -1004,5 +1028,7 @@ fn admit(
         lease,
         held,
         user,
+        page: Arc::clone(page),
+        tone_stamp,
     })
 }

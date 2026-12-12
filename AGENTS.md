@@ -107,7 +107,9 @@ section when it goes stale.
   `tests/foreign.rs`; a record change bumps `FRAME_VERSION`). A frame with a companion output also
   carries `styx:frame_second` v1 (`StyxFrame::second()`). It owns an `ErasedLease` and, for a ring
   frame, the ring's hold. No allocation per frame in steady state. In graphs it is
-  `Owner::Foreign`: its handle is a set of `styx:frame`, `daedalus:dmabuf` and `daedalus:bytes`.
+  `Owner::Foreign`: its handle is a set of `styx:frame`, `daedalus:dmabuf`, `daedalus:bytes`,
+  `styx:frame_second` and `styx:frame_tone` v1 (the transfer, and for a ring frame the tone curve
+  it was made with: `StyxFrame::transfer`, `tone`, `tone_seq`).
   It is never copied to cross a graph or plugin boundary. styx-daedalus's features: `daedalus`
   (CPU values only), `wgpu`, `ring`, `plugin`, `orion`.
 - Loaded plugins: `crates/out/daedalus-source` builds `libstyx_daedalus_source.so`, the plugin

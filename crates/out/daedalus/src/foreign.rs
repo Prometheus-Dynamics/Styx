@@ -30,6 +30,8 @@ pub const FRAME_VERSION: u32 = 2;
 
 /// The companion-frame interface's version (`styx:frame_second`).
 pub const SECOND_FRAME_VERSION: u32 = 1;
+/// The version of [`FrameToneInterface`].
+pub const TONE_FRAME_VERSION: u32 = 1;
 
 /// Planes a frame's entry carries at most (`styx_format::MAX_PLANES`).
 pub const MAX_PLANES: usize = styx_format::MAX_PLANES;
@@ -132,15 +134,36 @@ const _: () = assert!(
     "the interface above says version 1"
 );
 
+foreign_interface! {
+    /// A frame's transfer and tone curve, key `styx:frame_tone`, version [`TONE_FRAME_VERSION`]:
+    /// apart from `styx:frame`, so a plugin built before it reads frames as it did.
+    pub interface FrameToneInterface("styx:frame_tone", version = 1);
+    /// The functions of a frame's tone interface. Each takes the handle's data pointer.
+    pub struct FrameToneTable {
+        /// The frame's transfer, as `styx_format::Transfer::code` (0 unknown, 1 linear, 2 sRGB,
+        /// 3 BT.709, 4 curve).
+        pub transfer: unsafe extern "C" fn(*const c_void) -> u32,
+        /// Writes the frame's tone stamp at the `u8` pointer and, when the frame has its curve,
+        /// its knots as `linear, code` pairs of `u16` into the `u16` pointer, which holds
+        /// `2 * cap` of them. Returns the knots written: 0 when the frame has no curve, or a later
+        /// one is sent, or it does not fit (`styx_format::MAX_TONE_KNOTS` always does).
+        pub tone: unsafe extern "C" fn(*const c_void, *mut u16, u32, *mut u8) -> u32,
+    }
+}
+
+const _: () = assert!(
+    TONE_FRAME_VERSION == 1,
+    "the interface above says version 1"
+);
+
 /// What a frame's handle owns: a share of the frame, the ring's hold for a frame read from a
 /// ring, and an optional companion frame (`isp1` paired with `isp0`). Dropping the last holder drops
 /// this, which lets every held buffer go.
 pub(crate) struct Held {
     /// Declared first, so the share is let go before the ring's hold.
     pub(crate) lease: ErasedLease,
-    /// Held only to be dropped: the producer keeps the buffer while this lives.
+    /// The producer keeps the buffer while this lives; it also gives the frame's tone.
     #[cfg(feature = "ring")]
-    #[allow(dead_code, reason = "held for its drop")]
     ring: Option<Frame>,
     /// Optional companion frame (e.g. `isp1` paired with `isp0`), held for this frame's lifetime.
     pub(crate) second: Option<StyxFrame>,
@@ -248,6 +271,16 @@ impl Held {
         // share lives no lease may write the frame, and the read bracket opened above covers a
         // dma-buf until `Drop` ends it.
         Some(unsafe { core::slice::from_raw_parts(ptr.as_ptr(), memory.len()) })
+    }
+
+    /// The frame's tone stamp and the curve it was made with (`styx_socket::Frame::tone`): a
+    /// ring's frame only.
+    pub(crate) fn tone(&self) -> (u8, Option<styx_format::ToneCurve>) {
+        #[cfg(feature = "ring")]
+        if let Some(ring) = self.ring.as_ref() {
+            return (ring.tone_seq(), ring.tone());
+        }
+        (0, None)
     }
 
     pub(crate) fn meta(&self, out: &mut [u8]) -> usize {
@@ -394,7 +427,44 @@ pub(crate) static SECOND_TABLE: SecondFrameTable = SecondFrameTable {
     second: second_frame,
 };
 
-// Every function of `FRAME_TABLE`, `DMABUF_TABLE`, `BYTES_TABLE` and `SECOND_TABLE` takes the data
+unsafe extern "C" fn tone_transfer(data: *const c_void) -> u32 {
+    // SAFETY: as for `entry`.
+    u32::from(unsafe { held(data) }.lease.format().transfer.code())
+}
+
+unsafe extern "C" fn tone_knots(
+    data: *const c_void,
+    out: *mut u16,
+    cap: u32,
+    stamp: *mut u8,
+) -> u32 {
+    // SAFETY: as for `entry`.
+    let (seq, curve) = unsafe { held(data) }.tone();
+    if !stamp.is_null() {
+        // SAFETY: the caller's byte to write.
+        unsafe { stamp.write(seq) };
+    }
+    let Some(curve) = curve else {
+        return 0;
+    };
+    let knots = curve.knots();
+    if out.is_null() || (cap as usize) < knots.len() {
+        return 0;
+    }
+    // SAFETY: the caller lends `2 * cap` writable `u16`s at `out`, and `knots.len() <= cap`.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, 2 * knots.len()) };
+    for (pair, knot) in out.as_chunks_mut::<2>().0.iter_mut().zip(knots) {
+        *pair = *knot;
+    }
+    knots.len() as u32
+}
+
+pub(crate) static TONE_TABLE: FrameToneTable = FrameToneTable {
+    transfer: tone_transfer,
+    tone: tone_knots,
+};
+
+// Every function of `FRAME_TABLE`, `DMABUF_TABLE`, `BYTES_TABLE`, `SECOND_TABLE` and `TONE_TABLE` takes the data
 // of a handle made by `handle` below (the only handles made with these tables), which is a live
 // `Held` while the handle is held. The handle is a set (`daedalus:interfaces` v1).
 daedalus_abi::provide_foreign_set!(Held: [
@@ -402,6 +472,7 @@ daedalus_abi::provide_foreign_set!(Held: [
     DmaBufInterface = &DMABUF_TABLE,
     BytesInterface = &BYTES_TABLE,
     SecondFrameInterface = &SECOND_TABLE,
+    FrameToneInterface = &TONE_TABLE,
 ]);
 
 /// The owner of one frame's `Held`, recycled: a handle's count on it, the `Held` while a handle

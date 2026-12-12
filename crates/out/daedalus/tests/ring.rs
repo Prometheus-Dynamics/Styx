@@ -105,6 +105,71 @@ fn a_ring_frame_exposes_its_user_metadata_through_the_frame_interface() {
     assert_eq!(decoded.analogue_gain_milli, 2_500);
 }
 
+/// A ring frame's transfer and tone curve, in this build and through `styx:frame_tone` as a
+/// plugin reads them: the curve the frame was made with, and none once a later curve is sent.
+#[test]
+fn a_ring_frame_gives_its_transfer_and_curve_and_never_a_curve_sent_after_it() {
+    let (mut producer, mut reader) = connected();
+    let a = styx_format::ToneCurve::new(&[[0, 0], [16384, 30_000], [65535, 65535]]).unwrap();
+    let b = styx_format::ToneCurve::new(&[[0, 0], [16384, 40_000], [65535, 65535]]).unwrap();
+    let publish_curve = |producer: &mut Producer, id: u64| {
+        let e = support::entry(id);
+        let format = e.format.with_transfer(styx_format::Transfer::Curve);
+        let entry = FrameEntry::new(id, e.timestamp_ns, format, e.layouts);
+        let lease = producer.begin(entry).expect("a free buffer");
+        producer.publish(lease).expect("published");
+    };
+    // What a plugin reads: the tone interface's own calls.
+    let through_interface = |value: &StyxFrame| {
+        let view = value
+            .shared()
+            .view::<styx_daedalus::FrameToneInterface>()
+            .expect("a frame gives styx:frame_tone v1");
+        // SAFETY: the view is the handle's own, called with its data while the value is held.
+        let transfer = unsafe { (view.vtable().transfer)(view.data()) };
+        let mut knots = [0_u16; 2 * styx_format::MAX_TONE_KNOTS];
+        let mut stamp = 0_u8;
+        // SAFETY: as above, with room for every knot and a byte for the stamp.
+        let n = unsafe {
+            (view.vtable().tone)(
+                view.data(),
+                knots.as_mut_ptr(),
+                styx_format::MAX_TONE_KNOTS as u32,
+                &mut stamp,
+            )
+        } as usize;
+        (transfer, stamp, knots[..2 * n].to_vec())
+    };
+    let flat = |c: &styx_format::ToneCurve| c.knots().iter().flatten().copied().collect::<Vec<_>>();
+
+    producer.set_tone(Some(&a));
+    publish_curve(&mut producer, 1);
+    let with_a = next_value(&mut reader).unwrap().expect("a frame");
+    assert_eq!(with_a.transfer(), styx_format::Transfer::Curve);
+    assert_eq!(with_a.tone(), Some(a));
+    let (transfer, stamp, knots) = through_interface(&with_a);
+    assert_eq!(transfer, u32::from(styx_format::Transfer::Curve.code()));
+    assert_eq!((stamp, knots), (with_a.tone_seq(), flat(&a)));
+
+    producer.set_tone(Some(&b));
+    assert_eq!(with_a.tone(), None, "b was sent after the frame was made");
+    assert!(
+        through_interface(&with_a).2.is_empty(),
+        "nor through the interface"
+    );
+    publish_curve(&mut producer, 2);
+    let with_b = next_value(&mut reader).unwrap().expect("a frame");
+    assert_eq!(with_b.tone(), Some(b));
+    assert_ne!(with_b.tone_seq(), with_a.tone_seq());
+    assert_eq!(through_interface(&with_b).2, flat(&b));
+
+    // A frame from a lease (not a ring) has no curve to give.
+    let pool: styx_frame::FramePool<()> = styx_frame::FramePool::host(1, support::SIZE).unwrap();
+    let lease =
+        StyxFrame::from_lease(pool.acquire(support::entry(9)).unwrap(), support::SIZE).unwrap();
+    assert_eq!((lease.tone(), lease.tone_seq()), (None, 0));
+}
+
 /// A stereo feed measures each camera's frame-time jitter against its own smoothed phase and
 /// period, and names the camera whose read failed and whether its ring cut the reader off.
 #[test]
