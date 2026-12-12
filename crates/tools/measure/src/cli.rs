@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::clock::{cpu_of, memory_of, monotonic_ns, own_cpu_ns};
 use crate::control::{CameraLine, ask, camera_for_socket};
+use crate::decode::{BenchArgs, DecodeRunner, Engine};
 use crate::isp::{IspRunner, SoftIspArg};
 use crate::report::{CopySite, Process, Report, ServiceCamera};
 use crate::session::{Session, SessionError, Stop};
@@ -18,8 +19,10 @@ usage:
   styx-measure read --socket <camera frame socket> (--frames N | --seconds S)
                     [--control <service control socket>] [--service-pid PID]
                     [--asked-fps FPS] [--soft-isp <FOURCC>[:WxH]] [--isp-variant <name>]
+                    [--decode zune|turbojpeg]
                     [--report <file.json>] [--trace <file.csv>] [--trace-frames N] [--start newest|next-new] [--hold N | --keep N | --stall-after N]
   styx-measure status --control <service control socket>
+  styx-measure decode <JPEG files or folders...> [--decoder zune|turbojpeg] [--rounds N]
 
 read attaches to a camera's frame socket as a reader in this process and measures what it takes
 (see the crate's docs/board-run.md). status prints the service's `list` answer as it is.
@@ -34,6 +37,10 @@ RGB3, GREY) at full size, or at WxH (full or half of the raw size).
 --isp-variant: which equivalent row paths the software ISP takes: `current` (the default), `legacy`
 (the paths they replace), or a list such as `current,-direct-u8` (see styx_soft::params::Paths).
 The paths in effect are printed to stderr at the first frame.
+--decode: decode each MJPG frame into an RGB24 picture, as a consumer that needs pixels would, with
+zune-jpeg or turbojpeg (a styx-measure built with its `turbojpeg` feature, the library found).
+decode: decode the JPEG images (a folder's .jpg and .jpeg in name order) --rounds times (default 10)
+one after another on this thread, with no camera, and print the time and CPU of one decode.
 --hold N: keep the first N frames read and never release them. The frame being read is in hand
 too, so N + 1 count against the camera's hold bound (buffers - hardware_reserve - 1, shared by
 all readers): N = bound - 1 is never cut; N = bound is cut whenever this reader lags one frame.
@@ -52,6 +59,8 @@ pub struct ReadArgs {
     pub seconds: Option<f64>,
     pub soft_isp: Option<SoftIspArg>,
     pub isp_variant: Option<Paths>,
+    /// The MJPEG decoder to run on each frame (`--decode`).
+    pub decode: Option<Engine>,
     /// Where the reader starts: the newest kept frame at once (the default), or the next new one.
     pub start: Start,
     /// Frames to keep and never release (the first N read). 0: release every frame at once.
@@ -73,6 +82,7 @@ pub struct ReadArgs {
 pub enum Command {
     Read(ReadArgs),
     Status(PathBuf),
+    Decode(BenchArgs),
     Help,
 }
 
@@ -84,6 +94,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     match verb.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "read" => parse_read(rest).map(Command::Read),
+        "decode" => parse_decode(rest).map(Command::Decode),
         "status" => {
             let mut control = None;
             let mut it = rest.iter();
@@ -112,6 +123,37 @@ fn text(it: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String, Str
         .ok_or_else(|| format!("{flag} needs a value"))
 }
 
+fn parse_decode(rest: &[String]) -> Result<BenchArgs, String> {
+    let mut inputs = Vec::new();
+    let mut engine = Engine::Zune;
+    let mut rounds = 10u32;
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--decoder" => engine = text(&mut it, arg)?.parse()?,
+            "--rounds" => {
+                rounds = text(&mut it, arg)?
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("--rounds: a count above zero")?;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!("decode: unknown argument {flag}"));
+            }
+            path => inputs.push(PathBuf::from(path)),
+        }
+    }
+    if inputs.is_empty() {
+        return Err("decode: give JPEG files or a folder of them".into());
+    }
+    Ok(BenchArgs {
+        inputs,
+        engine,
+        rounds,
+    })
+}
+
 fn parse_read(rest: &[String]) -> Result<ReadArgs, String> {
     let mut socket = None;
     let mut control = None;
@@ -119,6 +161,7 @@ fn parse_read(rest: &[String]) -> Result<ReadArgs, String> {
     let mut seconds = None;
     let mut soft_isp = None;
     let mut isp_variant = None;
+    let mut decode = None;
     let mut start = Start::default();
     let mut hold = 0usize;
     let mut keep = 0usize;
@@ -179,6 +222,7 @@ fn parse_read(rest: &[String]) -> Result<ReadArgs, String> {
                 }
             }
             "--isp-variant" => isp_variant = Some(Paths::parse(&text(&mut it, flag)?)?),
+            "--decode" => decode = Some(text(&mut it, flag)?.parse::<Engine>()?),
             "--report" => report = Some(value(&mut it, flag)?),
             "--trace" => trace = Some(value(&mut it, flag)?),
             "--trace-frames" => {
@@ -224,6 +268,7 @@ fn parse_read(rest: &[String]) -> Result<ReadArgs, String> {
         seconds,
         soft_isp,
         isp_variant,
+        decode,
         start,
         hold,
         keep,
@@ -286,6 +331,20 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCod
             }
             Err(e) => {
                 let _ = writeln!(err, "styx-measure: control {}: {e}", control.display());
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Decode(bench)) => match crate::decode::bench(&bench) {
+            Ok(report) => {
+                let _ = write!(out, "{}", report.table());
+                if report.stats.errors > 0 {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(why) => {
+                let _ = writeln!(err, "styx-measure: decode: {why}");
                 ExitCode::FAILURE
             }
         },
@@ -442,6 +501,9 @@ pub fn read_run(args: &ReadArgs) -> Result<Report, String> {
         .map(|arg| IspRunner::new(arg).with_paths(paths));
     let mut session = Session::connect_with(&args.socket, isp, args.start)
         .map_err(|e: SessionError| e.to_string())?;
+    if let Some(engine) = args.decode {
+        session.decode_with(DecodeRunner::new(engine));
+    }
     if args.trace.is_some() {
         session.stats.keep_trace(args.trace_frames);
     }
@@ -545,6 +607,7 @@ pub fn read_run(args: &ReadArgs) -> Result<Report, String> {
             memory_end: svc_mem1,
         },
         isp: session.isp_stats(),
+        decode: session.decode_stats(),
         last_metadata: session.metadata.map(|m| format!("{m:?}")),
     })
 }

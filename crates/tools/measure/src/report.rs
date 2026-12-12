@@ -106,7 +106,29 @@ pub struct Report {
     pub own: Process,
     pub service: Process,
     pub isp: Option<IspStats>,
+    /// The MJPEG decoder's counts (`--decode`), its output `RG24 by <decoder>`.
+    pub decode: Option<IspStats>,
     pub last_metadata: Option<String>,
+}
+
+/// A stage run on each frame (the soft ISP, the decoder): its output, times and pool.
+fn stage_json(i: &IspStats) -> Json {
+    Json::Object(vec![
+        ("output", Json::Str(i.output.clone())),
+        ("width", Json::Int(u64::from(i.width))),
+        ("height", Json::Int(u64::from(i.height))),
+        ("frames", Json::Int(i.times.len())),
+        ("errors", Json::Int(i.errors)),
+        ("time_ns", hist_json(&i.times)),
+        (
+            "pool",
+            Json::Object(vec![
+                ("buffers", Json::Int(i.pool_buffers as u64)),
+                ("acquired", Json::Int(i.pool_acquired)),
+                ("misses", Json::Int(i.pool_misses)),
+            ]),
+        ),
+    ])
 }
 
 fn hist_json(h: &Histogram) -> Json {
@@ -307,22 +329,8 @@ impl Report {
                 ("service_start", memory_json(self.service.memory_start)),
                 ("service_end", memory_json(self.service.memory_end)),
             ])),
-            ("isp", match &self.isp {
-                None => Json::Null,
-                Some(i) => Json::Object(vec![
-                    ("output", Json::Str(i.output.clone())),
-                    ("width", Json::Int(u64::from(i.width))),
-                    ("height", Json::Int(u64::from(i.height))),
-                    ("frames", Json::Int(i.times.len())),
-                    ("errors", Json::Int(i.errors)),
-                    ("time_ns", hist_json(&i.times)),
-                    ("pool", Json::Object(vec![
-                        ("buffers", Json::Int(i.pool_buffers as u64)),
-                        ("acquired", Json::Int(i.pool_acquired)),
-                        ("misses", Json::Int(i.pool_misses)),
-                    ])),
-                ]),
-            }),
+            ("isp", self.isp.as_ref().map_or(Json::Null, stage_json)),
+            ("decode", self.decode.as_ref().map_or(Json::Null, stage_json)),
             ("service_camera", Json::Object(vec![
                 ("start", camera_json(&self.service_start)),
                 ("end", camera_json(&self.service_end)),
@@ -448,6 +456,30 @@ impl Report {
                 format!(
                     "{} buffers, {} acquired, {} misses, {} errors",
                     i.pool_buffers, i.pool_acquired, i.pool_misses, i.errors
+                ),
+            );
+        }
+        if let Some(d) = &self.decode {
+            row(
+                "decode time min/median/p99/max (ns)",
+                format!(
+                    "{} / {} / {} / {}",
+                    fmt_int(d.times.min()),
+                    fmt_int(d.times.median()),
+                    fmt_int(d.times.quantile(0.99)),
+                    fmt_int(d.times.max())
+                ),
+            );
+            row(
+                "decode output",
+                format!(
+                    "{} {}x{}: {} decoded, {} errors, {} pool misses",
+                    d.output,
+                    d.width,
+                    d.height,
+                    d.times.len(),
+                    d.errors,
+                    d.pool_misses
                 ),
             );
         }

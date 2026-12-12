@@ -199,6 +199,12 @@ label = "replay: bench walk"   # optional, any camera: shown as `label` in `list
   `png` of styx-record) decodes them straight into the frame buffers: grey images as `GREY`,
   colour ones (RGB, RGBA, palette) as `RGB3`, 8 bits a sample. The first image fixes the size; a
   later one of another size, or a colour image in a grey folder, fails naming the file.
+- `replay` may name a folder of JPEG images (`.jpg`, `.jpeg`) with the `replay` feature alone: an
+  MJPEG camera, as a USB camera in its MJPEG mode. Each image's bytes are one `MJPG` frame, in
+  file-name order at `fps_milli`, nothing decoded (`styx_record::JpegFolder`). The images are read
+  into memory when the camera opens (256 MiB at most); each frame is one copy of its image into a
+  frame buffer, the stand-in for a camera's transfer. The first image fixes the size; a later one
+  of another size fails naming the file. A folder holding any JPEG is read as JPEG.
 
 #### A test camera: a recording with a device's modes and controls
 

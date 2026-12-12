@@ -20,6 +20,8 @@
 //!   ([`Recorder::sample`]). [`Replay::next_item`] hands frames and samples back in timestamp
 //!   order. A producer on `CLOCK_BOOTTIME` converts with [`ClockPair`] /
 //!   [`monotonic_from_boottime`].
+//! - [`JpegFolder`]: a folder of JPEG images served as an MJPEG camera, each image one `MJPG`
+//!   frame, nothing decoded.
 //! - [`Segments`] writes a recording across format changes (a camera's run-time mode switch): one
 //!   file per stretch of one format, each finished at its last whole frame.
 //! - [`import_mcap`] reads an MCAP recording written in the Styx layout (ROS 2 CDR messages) and
@@ -44,6 +46,7 @@ mod clock;
 mod crc;
 mod error;
 pub mod format;
+mod jpeg_folder;
 mod mcap_export;
 mod mcap_import;
 mod mcap_write;
@@ -59,6 +62,7 @@ pub use channel::{Channel, ChannelId, ChannelSpec, Sample, SourceClock};
 pub use clock::{ClockPair, monotonic_from_boottime};
 pub use error::RecordError;
 pub use format::RecordingHeader;
+pub use jpeg_folder::{JPEG_FOLDER_MAX_BYTES, JpegFolder, holds_jpeg, is_jpeg_file, jpeg_size};
 pub use mcap_export::{ExportLosses, ExportOptions, ExportStats, export_mcap};
 pub use mcap_import::{ImportLosses, ImportStats, ImportedFrame, McapReader, import_mcap};
 pub use mcap_write::McapCompression;

@@ -221,3 +221,37 @@ fn replaying_frames_and_samples_allocates_nothing_after_warm_up() {
     assert!(samples > 17_000 && checksum > 0);
     assert_eq!(after - warm, 0, "allocations while replaying");
 }
+
+/// A folder of JPEG images replayed as an MJPEG camera: a frame is one copy of an image already
+/// in memory, so reading frames and restarting the folder allocate nothing after the first play.
+#[test]
+fn replaying_a_jpeg_folder_allocates_nothing_after_warm_up() {
+    let dir = tempfile::tempdir().expect("dir");
+    for n in 0..5u8 {
+        // SOI, a SOF0 header for 16x8, then bytes.
+        let mut image = vec![
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, 0, 8, 0, 16, 1, 1, 0x11, 0,
+        ];
+        image.extend(std::iter::repeat_n(n, 50 + usize::from(n) * 10));
+        image.extend_from_slice(&[0xFF, 0xD9]);
+        std::fs::write(dir.path().join(format!("{n}.jpg")), image).expect("write");
+    }
+    let mut folder = styx_record::JpegFolder::open(dir.path(), 30_000).expect("open");
+    let play = |folder: &mut styx_record::JpegFolder| {
+        let mut frames = 0;
+        while let Some(frame) = folder.next_frame().expect("read") {
+            drop(frame);
+            frames += 1;
+        }
+        folder.restart();
+        frames
+    };
+    assert_eq!(play(&mut folder), 5);
+    let warm = allocations();
+    let mut frames = 0;
+    for _ in 0..400 {
+        frames += play(&mut folder);
+    }
+    assert_eq!(frames, 2_000);
+    assert_eq!(allocations() - warm, 0, "allocations while replaying");
+}

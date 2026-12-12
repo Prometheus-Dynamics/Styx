@@ -23,9 +23,12 @@
 //! their recorded spacing, so a pause of any length costs one late frame, never a burst of every
 //! frame due in it. Only their times move: their ids are kept, so a pause never moves a pass.
 //!
-//! A folder (with the `replay-png` feature) is a folder of PNG images (`styx_record::PngFolder`),
-//! one frame each in file-name order at the camera's `fps_milli` (30 a second without it), decoded
-//! at the source straight into the frame buffers. Without the feature a folder is refused by name.
+//! A folder of JPEG images (`.jpg`, `.jpeg`) is an MJPEG camera (`styx_record::JpegFolder`): each
+//! image's bytes are one `MJPG` frame, in file-name order at the camera's `fps_milli` (30 a second
+//! without it), nothing decoded, as a USB camera in its MJPEG mode gives them. Any other folder
+//! (with the `replay-png` feature) is a folder of PNG images (`styx_record::PngFolder`), one frame
+//! each at the same rate, decoded at the source straight into the frame buffers. Without the
+//! feature a folder of PNG images is refused by name.
 //!
 //! Frames come out of the replay's own pool, memfd buffers the camera's socket shares with its
 //! readers, and a frame whose buffer is not free when it is read
@@ -63,14 +66,21 @@ enum Frames {
     /// A `styxrec` recording. Both variants are boxed (made once, at the open): their states differ
     /// in size by hundreds of bytes.
     Recording(Box<Replay<BufReader<File>>>),
+    /// A folder of JPEG images, an MJPEG camera.
+    Jpeg(Box<styx_record::JpegFolder>),
     /// A folder of PNG images.
     #[cfg(feature = "replay-png")]
     Png(Box<styx_record::PngFolder>),
 }
 
 impl Frames {
-    /// Opens `path`: a folder of PNG images at `fps_milli`, or a recording.
+    /// Opens `path`: a folder of JPEG or PNG images at `fps_milli`, or a recording.
     fn open(path: &Path, fps_milli: u32) -> Result<Self, String> {
+        if path.is_dir() && styx_record::holds_jpeg(path) {
+            return styx_record::JpegFolder::with_memory(path, fps_milli, memfd)
+                .map(|folder| Frames::Jpeg(Box::new(folder)))
+                .map_err(|e| describe(path, &e));
+        }
         if path.is_dir() {
             #[cfg(feature = "replay-png")]
             return styx_record::PngFolder::with_memory(path, fps_milli, memfd)
@@ -103,6 +113,7 @@ impl Frames {
                 });
                 (header.format, rate)
             }
+            Frames::Jpeg(folder) => (folder.format(), None),
             #[cfg(feature = "replay-png")]
             Frames::Png(folder) => (folder.format(), None),
         }
@@ -111,6 +122,7 @@ impl Frames {
     fn next_frame(&mut self) -> Result<Option<FrameLease<FrameMetadata>>, RecordError> {
         match self {
             Frames::Recording(replay) => replay.next_frame(),
+            Frames::Jpeg(folder) => folder.next_frame(),
             #[cfg(feature = "replay-png")]
             Frames::Png(folder) => folder.next_frame(),
         }
@@ -123,6 +135,10 @@ impl Frames {
                 let file = File::open(path)?;
                 replay.restart(BufReader::with_capacity(READ_BUFFER, file))
             }
+            Frames::Jpeg(folder) => {
+                folder.restart();
+                Ok(())
+            }
             #[cfg(feature = "replay-png")]
             Frames::Png(folder) => {
                 folder.restart();
@@ -134,6 +150,7 @@ impl Frames {
     fn restamp_from(&mut self, id: u64, ns: u64) {
         match self {
             Frames::Recording(replay) => replay.restamp_from(id, ns),
+            Frames::Jpeg(folder) => folder.restamp_from(id, ns),
             #[cfg(feature = "replay-png")]
             Frames::Png(folder) => folder.restamp_from(id, ns),
         }
@@ -143,6 +160,7 @@ impl Frames {
     fn retime_from(&mut self, ns: u64) {
         match self {
             Frames::Recording(replay) => replay.retime_from(ns),
+            Frames::Jpeg(folder) => folder.retime_from(ns),
             #[cfg(feature = "replay-png")]
             Frames::Png(folder) => folder.retime_from(ns),
         }
@@ -152,6 +170,7 @@ impl Frames {
     fn last_stamped(&self) -> Option<u64> {
         match self {
             Frames::Recording(replay) => replay.last_stamped(),
+            Frames::Jpeg(folder) => folder.last_stamped(),
             #[cfg(feature = "replay-png")]
             Frames::Png(folder) => folder.last_stamped(),
         }
@@ -161,6 +180,7 @@ impl Frames {
     fn ids_per_pass(&self) -> Option<u64> {
         match self {
             Frames::Recording(_) => None,
+            Frames::Jpeg(folder) => u64::try_from(folder.images()).ok().filter(|&n| n > 0),
             #[cfg(feature = "replay-png")]
             Frames::Png(folder) => u64::try_from(folder.images()).ok().filter(|&n| n > 0),
         }

@@ -15,6 +15,7 @@ use styx_socket::{
 };
 
 use crate::clock::monotonic_ns;
+use crate::decode::{DecodeError, DecodeRunner};
 use crate::isp::{IspError, IspRunner};
 use crate::stats::FrameStats;
 
@@ -35,6 +36,8 @@ pub enum SessionError {
     Wait(io::Error),
     /// The soft ISP failed to set up (a frame is not processed).
     Isp(IspError),
+    /// The decoder failed to set up (the frames are not JPEG, or no such decoder).
+    Decode(DecodeError),
 }
 
 impl fmt::Display for SessionError {
@@ -47,6 +50,7 @@ impl fmt::Display for SessionError {
             SessionError::Read(e) => write!(f, "{e}"),
             SessionError::Wait(e) => write!(f, "waiting for frames: {e}"),
             SessionError::Isp(e) => write!(f, "{e}"),
+            SessionError::Decode(e) => write!(f, "{e}"),
         }
     }
 }
@@ -82,6 +86,8 @@ pub struct Session {
     /// (`--stall-after N`): a stalled reader, for the reserve rule. It still sees its own cut-off.
     stall_after: Option<usize>,
     isp: Option<IspRunner>,
+    /// The MJPEG decoder run on each frame (`--decode`), when asked.
+    decode: Option<DecodeRunner>,
     /// The ring's frame counts when the session started, so the report can show this run only.
     reader_start: ReaderStats,
     /// Producer stall edges seen: the camera retried, and came back. Each is printed when seen.
@@ -129,6 +135,7 @@ impl Session {
             stall_after: None,
             metadata: None,
             isp,
+            decode: None,
             reader_start,
             stalls: 0,
             resumes: 0,
@@ -173,6 +180,16 @@ impl Session {
     /// The reader's counts when the session started.
     pub fn reader_start(&self) -> ReaderStats {
         self.reader_start
+    }
+
+    /// Decodes every frame read as MJPEG with `runner` (`--decode`).
+    pub fn decode_with(&mut self, runner: DecodeRunner) {
+        self.decode = Some(runner);
+    }
+
+    /// The decoder's counts, when one runs.
+    pub fn decode_stats(&self) -> Option<crate::stats::IspStats> {
+        self.decode.as_ref().map(DecodeRunner::stats)
     }
 
     /// The ISP's counts, when one runs.
@@ -318,6 +335,14 @@ impl Session {
                 && matches!(e, IspError::Setup(_) | IspError::Pool(_))
             {
                 return Err(SessionError::Isp(e));
+            }
+        }
+        if let Some(decode) = self.decode.as_mut() {
+            // A frame that does not decode is counted; the run goes on.
+            if let Err(e) = decode.process(lease)
+                && matches!(e, DecodeError::Setup(_) | DecodeError::Pool(_))
+            {
+                return Err(SessionError::Decode(e));
             }
         }
         Ok(())

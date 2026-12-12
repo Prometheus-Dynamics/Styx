@@ -10,6 +10,8 @@ mod channels;
 mod cli;
 #[path = "fuzz.rs"]
 mod fuzz;
+#[path = "jpeg_folder.rs"]
+mod jpeg_folder;
 #[path = "mcap_export.rs"]
 mod mcap_export;
 #[path = "mcap_import.rs"]

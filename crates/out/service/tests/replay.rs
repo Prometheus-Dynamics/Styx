@@ -837,3 +837,89 @@ fn a_folder_of_png_images_is_served_at_the_cameras_rate_and_repeats() {
     assert!(line.contains(" label=- last_error="), "{line}");
     service.shutdown();
 }
+
+/// A JPEG-shaped image of `WIDTH` x `HEIGHT`: SOI, a SOF0 header, then `tail` bytes of `seed`.
+/// Nothing decodes it: the service passes MJPEG bytes on as they are.
+fn jpeg_image(seed: u8, tail: usize) -> Vec<u8> {
+    let [h1, h0] = (HEIGHT as u16).to_be_bytes();
+    let [w1, w0] = (WIDTH as u16).to_be_bytes();
+    let mut b = vec![
+        0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 8, h1, h0, w1, w0, 1, 1, 0x11, 0,
+    ];
+    b.extend((0..tail).map(|i| seed.wrapping_add(i as u8)));
+    b.extend_from_slice(&[0xFF, 0xD9]);
+    b
+}
+
+/// A folder of JPEG images is an MJPEG camera (the `replay` feature alone): a reader on its socket
+/// takes `MJPG` frames whose bytes are the images', each its own length, in name order and
+/// repeating, at the camera's rate.
+#[test]
+fn a_folder_of_jpeg_images_is_an_mjpeg_camera_whose_frames_are_the_images_bytes() {
+    let dir = tempfile::tempdir().expect("a scratch folder");
+    let folder = dir.path().join("jpegs");
+    std::fs::create_dir(&folder).expect("the folder");
+    let images = [jpeg_image(10, 100), jpeg_image(20, 3), jpeg_image(30, 1000)];
+    for (i, image) in images.iter().enumerate() {
+        std::fs::write(folder.join(format!("{i:03}.jpg")), image).expect("write");
+    }
+    let log: Log = Arc::default();
+    let service = start(
+        dir.path(),
+        &format!(
+            "replay = \"{}\"\nreplay_repeat = true\nfps_milli = 50000\n",
+            folder.display()
+        ),
+        &log,
+    );
+    let control = service.control_socket().to_path_buf();
+    wait_until("two plays", || seen(&log).len() > 2 * images.len());
+    let frames = seen(&log);
+    let ns0 = frames[0].ns;
+    for (k, frame) in frames.iter().enumerate() {
+        assert_eq!(frame.id, k as u64);
+        assert_eq!(frame.ns, ns0 + k as u64 * SPACING_NS, "50 fps");
+        assert_eq!(frame.first_byte, 0xFF, "frame {k} starts as a JPEG");
+    }
+
+    let socket = camera_socket(dir.path(), CAM);
+    let mut reader = Reader::connect(UnixStream::connect(&socket).expect("connect"))
+        .expect("the handshake completes");
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut taken = 0;
+    while taken < 2 * images.len() {
+        assert!(Instant::now() < until, "the reader took {taken} frames");
+        match reader.next_frame().expect("a frame or none") {
+            Some(frame) => {
+                let lease = frame.lease();
+                assert_eq!(lease.format().code, FourCc::MJPG);
+                let res = lease.format().resolution;
+                assert_eq!((res.width.get(), res.height.get()), (WIDTH, HEIGHT));
+                let want = &images[(lease.id() % images.len() as u64) as usize];
+                let plane = lease.entry().layouts[0];
+                assert_eq!(
+                    plane.len,
+                    want.len(),
+                    "frame {}: its image's length",
+                    lease.id()
+                );
+                let read = lease.read().expect("readable");
+                assert_eq!(
+                    &read.bytes()[plane.offset..plane.offset + plane.len],
+                    want.as_slice(),
+                    "frame {}: its image's bytes",
+                    lease.id()
+                );
+                taken += 1;
+            }
+            None => {
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+        }
+    }
+    let line = status(&control);
+    assert_eq!(field(&line, "owner"), Some("replay"), "{line}");
+    assert_eq!(field(&line, "state"), Some("streaming"), "{line}");
+    assert_eq!(field(&line, "replay_frames"), Some("3"), "{line}");
+    service.shutdown();
+}

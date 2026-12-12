@@ -15,12 +15,22 @@ path = "src/lib.rs"
 name = "styx-measure"
 path = "src/main.rs"
 
+[features]
+default = []
+# `--decode turbojpeg`: MJPEG through the system libturbojpeg (styx-decode's feature). Without
+# it, or without the library, only zune-jpeg decodes.
+turbojpeg = ["styx-decode/turbojpeg"]
+
 [dependencies]
 libc = "0.2"
 styx-aaa = { path = "../../algo/aaa" }
+styx-codec-api = { path = "../../codec/codec-api" }
 styx-controls = { path = "../../core/controls" }
+styx-decode = { path = "../../codec/decode" }
 styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame" }
+# A JPEG's size from its frame header (no decoder, no MCAP codec).
+styx-record = { path = "../record", default-features = false }
 styx-settings = { path = "../../isp/settings" }
 styx-soft = { path = "../../isp/soft" }
 styx-socket = { path = "../../out/socket" }
@@ -28,7 +38,7 @@ styx-v4l2 = { path = "../../camera/v4l2" }
 
 [dev-dependencies]
 # The in-process service on the simulated camera (as crates/out/service's tests do).
-styx-service = { path = "../../out/service" }
+styx-service = { path = "../../out/service", features = ["replay"] }
 # The simulated backend: lemnosd in this process with Lemnos's synthetic camera + PiSP.
 lemnos-camera-sim = { workspace = true }
 styx-native-run = { path = "../../camera/native-run" }

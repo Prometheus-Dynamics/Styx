@@ -4,6 +4,8 @@
 
 mod support;
 
+#[path = "decode.rs"]
+mod decode;
 #[path = "ended.rs"]
 mod ended;
 #[path = "read.rs"]
