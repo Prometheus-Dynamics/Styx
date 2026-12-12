@@ -578,13 +578,16 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
         ("phase", [id, rest @ ..]) if !rest.is_empty() && rest.len() <= 2 => {
             let target = match rest {
                 ["off"] => None,
+                ["shared", period] => match period.parse::<u64>() {
+                    Ok(period_ns) if period_ns > 0 => {
+                        Some(styx_select::PhaseTarget::shared(period_ns))
+                    }
+                    _ => return vec!["err phase: shared <period_ns> (above 0)".to_string()],
+                },
                 [reference, period] => {
                     match (reference.parse::<u64>(), period.parse::<u64>()) {
                         (Ok(reference_ns), Ok(period_ns)) if period_ns > 0 => {
-                            Some(styx_select::PhaseTarget {
-                                reference_ns,
-                                period_ns,
-                            })
+                            Some(styx_select::PhaseTarget::monotonic(reference_ns, period_ns))
                         }
                         _ => {
                             return vec![
@@ -594,7 +597,12 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
                         }
                     }
                 }
-                _ => return vec!["err phase: <reference_ns> <period_ns>, or off".to_string()],
+                _ => {
+                    return vec![
+                        "err phase: <reference_ns> <period_ns>, shared <period_ns>, or off"
+                            .to_string(),
+                    ];
+                }
             };
             with_slot(shared, id, |slot| {
                 if slot.settings.phase_lock != Some(true) {

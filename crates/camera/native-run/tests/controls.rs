@@ -281,10 +281,7 @@ fn a_phase_target_brings_the_frames_onto_its_grid_and_holds_them() {
     }
     let period = (last - first) / 10;
     // Half a period off: the worst start.
-    let target = PhaseTarget {
-        reference_ns: last + period / 2,
-        period_ns: period,
-    };
+    let target = PhaseTarget::monotonic(last + period / 2, period);
     session.set_phase_target(Some(target));
     let error_of = |time: u64| -> i64 {
         let p = i128::from(period);
@@ -319,10 +316,7 @@ fn a_phase_target_brings_the_frames_onto_its_grid_and_holds_them() {
     );
     // A grid 100 ppm slower than the camera (two boards' crystals): held by steps of a line or
     // so, as the frames drift off it.
-    let slow = PhaseTarget {
-        reference_ns: target.reference_ns,
-        period_ns: period + period / 10_000,
-    };
+    let slow = PhaseTarget::monotonic(target.reference_ns, period + period / 10_000);
     session.set_phase_target(Some(slow));
     let drift_error = |time: u64| -> i64 {
         let p = i128::from(slow.period_ns);
@@ -345,6 +339,40 @@ fn a_phase_target_brings_the_frames_onto_its_grid_and_holds_them() {
         "phase: 100 ppm grid, held max {} ns, {} steps",
         held.iter().map(|e| e.abs()).max().unwrap_or(0),
         session.phase_status().nudges
+    );
+    // A grid in shared time (the wall clock time sync keeps the same on every board): exposure
+    // middles at whole periods of it, whatever this board's monotonic clock reads.
+    let shared = PhaseTarget::shared(period);
+    session.set_phase_target(Some(shared));
+    let wall_less_monotonic = || -> i64 {
+        let before = styx_lemnos::monotonic_ns();
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_nanos() as i64;
+        wall - (before / 2 + styx_lemnos::monotonic_ns() / 2) as i64
+    };
+    let shared_error = |time: u64| -> i64 {
+        let p = i128::from(period);
+        let mut e = (i128::from(time) + i128::from(wall_less_monotonic())).rem_euclid(p);
+        if e >= p - p / 2 {
+            e -= p;
+        }
+        i64::try_from(e).expect("fits")
+    };
+    let mut on_shared = Vec::new();
+    for _ in 0..400 {
+        on_shared.push(shared_error(next(&mut session)));
+    }
+    let held = &on_shared[on_shared.len() - 60..];
+    assert!(
+        held.iter().all(|e| e.abs() <= 40_000),
+        "held on the shared grid (within 40 us): {held:?}"
+    );
+    println!(
+        "phase: shared grid, start error {} ns, held max {} ns",
+        on_shared[0],
+        held.iter().map(|e| e.abs()).max().unwrap_or(0)
     );
     // Off: no more steps.
     session.set_phase_target(None);

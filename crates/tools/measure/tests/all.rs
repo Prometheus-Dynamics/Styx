@@ -14,5 +14,7 @@ mod read;
 mod readers;
 #[path = "stall.rs"]
 mod stall;
+#[path = "sync.rs"]
+mod sync;
 #[path = "trace.rs"]
 mod trace;

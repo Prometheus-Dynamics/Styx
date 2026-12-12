@@ -837,11 +837,18 @@ impl<'a, C: Clock> Session<'a, C> {
                                 moved = Some(middle);
                             }
                             // The phase lock steps on the frame's time (its exposure's middle
-                            // where known). A step the sensor does not take now (busy) is taken
-                            // again from the next frame's error.
+                            // where known), moved onto shared time for a shared grid. A step the
+                            // sensor does not take now (busy) is taken again from the next
+                            // frame's error.
+                            let time = match self.phase.target() {
+                                Some(target) if target.shared => metadata
+                                    .sensor_timestamp_ns
+                                    .saturating_add_signed(wall_less_monotonic_ns()),
+                                _ => metadata.sensor_timestamp_ns,
+                            };
                             if let Some((frame, lines)) = self.phase.step(
                                 id,
-                                metadata.sensor_timestamp_ns,
+                                time,
                                 running.controls.line_time_ps(),
                                 running.controls.frame_length_delay(),
                             ) && let Ok((landing, taken)) = running.controls.nudge_frame_length(
@@ -1764,4 +1771,16 @@ mod busy_tests {
             &styx_native_controls::Error::NotStreaming
         ));
     }
+}
+
+/// The wall clock less `CLOCK_MONOTONIC` now, ns: the monotonic clock read either side of the
+/// wall clock and their middle taken. What moves a frame's time onto shared time (the wall clock
+/// Orion's time sync keeps the same on every board).
+fn wall_less_monotonic_ns() -> i64 {
+    let before = styx_lemnos::monotonic_ns();
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+    let after = styx_lemnos::monotonic_ns();
+    wall.saturating_sub(i64::try_from(before / 2 + after / 2).unwrap_or(i64::MAX))
 }

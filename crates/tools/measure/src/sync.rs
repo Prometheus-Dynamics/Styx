@@ -236,3 +236,207 @@ mod tests {
         assert_eq!(c.period_ns(), 100);
     }
 }
+
+/// `styx-measure grid`: how far one camera's frames fall from a grid in shared time.
+///
+/// Shared time is the wall clock, which Orion's time sync keeps the same on every board: a
+/// frame's shared time is its `CLOCK_MONOTONIC` time plus the wall clock less the monotonic one,
+/// read as the frame is taken. The grid is every whole multiple of `period_ns` in shared time; a
+/// frame's error is its shared time less the nearest grid point. With `--lock on` the camera is
+/// first put on that grid through the service's `phase` request (its exposure middles at the grid
+/// points, sent in this board's monotonic time); `--lock off` takes it off.
+#[derive(Debug, Clone)]
+pub struct GridArgs {
+    pub socket: PathBuf,
+    pub period_ns: u64,
+    pub seconds: f64,
+    /// Seconds read and dropped before the run: the lock's slew after `--lock on`.
+    pub settle: f64,
+    pub lock: Option<(PathBuf, String, bool)>,
+    pub csv: Option<PathBuf>,
+}
+
+/// One camera's run against the grid.
+#[derive(Debug, Clone, Default)]
+pub struct GridRun {
+    pub camera: Camera,
+    /// Each frame's error from the grid, ns, in order.
+    pub errors: Vec<i64>,
+    /// The wall clock less the monotonic one at each frame, ns.
+    pub wall_offsets: Vec<i64>,
+    /// The `phase` request sent, and its answer.
+    pub sent: Option<(String, String)>,
+}
+
+/// `shared_ns` less the nearest whole multiple of `period_ns`.
+pub fn grid_error(shared_ns: i128, period_ns: u64) -> i64 {
+    let p = i128::from(period_ns.max(1));
+    let r = shared_ns.rem_euclid(p);
+    (if r > p / 2 { r - p } else { r }) as i64
+}
+
+/// The wall clock less the monotonic one now, ns: the monotonic clock read either side of the
+/// wall clock, and their middle taken.
+pub fn wall_minus_monotonic_ns() -> i64 {
+    let before = crate::clock::monotonic_ns();
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64);
+    let after = crate::clock::monotonic_ns();
+    wall - (before / 2 + after / 2) as i64
+}
+
+/// The first grid point after `monotonic_now`, in this board's monotonic time, for the given
+/// wall-less-monotonic offset.
+pub fn next_grid_point(monotonic_now: u64, wall_offset: i64, period_ns: u64) -> u64 {
+    let shared = i128::from(monotonic_now) + i128::from(wall_offset);
+    let p = i128::from(period_ns.max(1));
+    let next = (shared.div_euclid(p) + 1) * p;
+    (next - i128::from(wall_offset)) as u64
+}
+
+/// The run: the lock set or taken off if asked, the settle, then the frames.
+pub fn grid_run(args: &GridArgs) -> Result<GridRun, String> {
+    let mut out = GridRun::default();
+    if let Some((control, camera, on)) = &args.lock {
+        let request = if *on {
+            let at = next_grid_point(
+                crate::clock::monotonic_ns(),
+                wall_minus_monotonic_ns(),
+                args.period_ns,
+            );
+            format!("phase {camera} {at} {}", args.period_ns)
+        } else {
+            format!("phase {camera} off")
+        };
+        let answer = crate::control::ask(control, &request)
+            .map_err(|e| format!("{}: {e}", control.display()))?;
+        let last = answer.last().cloned().unwrap_or_default();
+        if last != "ok" {
+            return Err(format!("{request}: {}", answer.join(" | ")));
+        }
+        out.sent = Some((request, last));
+    }
+    let name = args.socket.display().to_string();
+    let stream = std::os::unix::net::UnixStream::connect(&args.socket)
+        .map_err(|e| format!("{name}: connect: {e}"))?;
+    let mut reader = Reader::connect(stream).map_err(|e| format!("{name}: handshake: {e}"))?;
+    out.camera.socket = name.clone();
+    let start = Instant::now();
+    let settle = Duration::from_secs_f64(args.settle);
+    let end = start + settle + Duration::from_secs_f64(args.seconds);
+    let mut last_id = None;
+    while Instant::now() < end {
+        match reader.next_frame() {
+            Ok(Some(frame)) => {
+                let lease = frame.lease();
+                let (id, t) = (lease.id(), lease.entry().timestamp_ns);
+                let offset = wall_minus_monotonic_ns();
+                if start.elapsed() < settle {
+                    continue;
+                }
+                if let Some(last) = last_id
+                    && id > last + 1
+                {
+                    out.camera.skipped += id - last - 1;
+                }
+                last_id = Some(id);
+                let mid = FrameMetadata::from_bytes(frame.user())
+                    .is_some_and(|m| m.hops.get(Hop::Exposure) == Some(t));
+                out.camera.mid_exposure += u64::from(mid);
+                out.camera.times.push(t);
+                out.wall_offsets.push(offset);
+                out.errors.push(grid_error(
+                    i128::from(t) + i128::from(offset),
+                    args.period_ns,
+                ));
+            }
+            Ok(None) => {
+                let _ = reader.wait(Some(Duration::from_millis(20)));
+            }
+            Err(e) => return Err(format!("{name}: {e}")),
+        }
+    }
+    Ok(out)
+}
+
+/// The run's report.
+pub fn grid_table(run: &GridRun, period_ns: u64) -> String {
+    let errors = Offsets {
+        ns: run.errors.clone(),
+        unpaired: 0,
+    };
+    let c = &run.camera;
+    let median = c.period_ns();
+    let jitter = Offsets {
+        ns: c
+            .times
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as i64 - median as i64)
+            .collect(),
+        unpaired: 0,
+    };
+    let (lo, hi) = (
+        run.wall_offsets.iter().min().copied().unwrap_or(0),
+        run.wall_offsets.iter().max().copied().unwrap_or(0),
+    );
+    let mut out = String::new();
+    if let Some((request, answer)) = &run.sent {
+        out.push_str(&format!("sent {request}: {answer}\n"));
+    }
+    out.push_str(&format!(
+        "camera {} frames={} skipped={} mid_exposure={} period_us={:.3} period_jitter_p99_us={:.1} period_jitter_worst_us={:.1}\n",
+        c.socket,
+        c.times.len(),
+        c.skipped,
+        c.mid_exposure,
+        median as f64 / 1e3,
+        jitter.abs_percentile(99) as f64 / 1e3,
+        jitter.worst() as f64 / 1e3,
+    ));
+    out.push_str(&format!(
+        "grid period_ns={period_ns} p50_us={:.1} p99_us={:.1} worst_us={:.1} mean_us={:.1} wall_offset_moved_us={:.1}\n",
+        errors.abs_percentile(50) as f64 / 1e3,
+        errors.abs_percentile(99) as f64 / 1e3,
+        errors.worst() as f64 / 1e3,
+        errors.mean() / 1e3,
+        (hi - lo) as f64 / 1e3,
+    ));
+    out
+}
+
+/// Each frame: its monotonic time, the wall offset and its error, ns.
+pub fn grid_csv(run: &GridRun) -> String {
+    let mut out = String::from("monotonic_ns,wall_offset_ns,error_ns\n");
+    for ((t, o), e) in run
+        .camera
+        .times
+        .iter()
+        .zip(&run.wall_offsets)
+        .zip(&run.errors)
+    {
+        out.push_str(&format!("{t},{o},{e}\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_error_is_its_distance_to_the_nearest_grid_point() {
+        assert_eq!(grid_error(1_000_000 * 3 + 10, 1_000_000), 10);
+        assert_eq!(grid_error(1_000_000 * 3 - 10, 1_000_000), -10);
+        assert_eq!(grid_error(500_001, 1_000_000), -499_999);
+        assert_eq!(grid_error(-10, 1_000_000), -10, "before the epoch too");
+    }
+
+    #[test]
+    fn the_next_grid_point_lands_on_the_grid_in_shared_time() {
+        let (now, offset, p) = (5_123_456_789_u64, 1_700_000_000_000_000_123_i64, 8_333_333);
+        let at = next_grid_point(now, offset, p);
+        assert!(at > now && at - now <= p);
+        assert_eq!(grid_error(i128::from(at) + i128::from(offset), p), 0);
+    }
+}

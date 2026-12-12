@@ -13,10 +13,37 @@
 /// The grid a camera's frames are put on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhaseTarget {
-    /// A time a frame's exposure middle should fall on, `CLOCK_MONOTONIC` ns on this board.
+    /// A time a frame's exposure middle should fall on: `CLOCK_MONOTONIC` ns on this board, or
+    /// with `shared`, ns of shared time.
     pub reference_ns: u64,
-    /// The grid's period, ns on this board's clock. Not 0.
+    /// The grid's period, ns. Not 0.
     pub period_ns: u64,
+    /// The grid is in shared time: the wall clock, which Orion's time sync keeps the same on
+    /// every board (`CLOCK_REALTIME`, ns since 1970). Each frame's time is moved onto it by the
+    /// wall clock less the monotonic one, read as the frame comes, so the grid holds while time
+    /// sync slews the wall clock. Boards locked to one shared grid line up with no messages
+    /// between them but the time sync.
+    pub shared: bool,
+}
+
+impl PhaseTarget {
+    /// A grid in this board's `CLOCK_MONOTONIC`.
+    pub const fn monotonic(reference_ns: u64, period_ns: u64) -> Self {
+        Self {
+            reference_ns,
+            period_ns,
+            shared: false,
+        }
+    }
+
+    /// Exposure middles at every whole multiple of `period_ns` of shared time.
+    pub const fn shared(period_ns: u64) -> Self {
+        Self {
+            reference_ns: 0,
+            period_ns,
+            shared: true,
+        }
+    }
 }
 
 /// What the phase lock is doing.
@@ -191,10 +218,7 @@ mod tests {
     fn a_half_period_error_closes_and_holds_within_a_line() {
         let period = 16_666_667;
         let mut lock = PhaseLock::default();
-        lock.set_target(Some(PhaseTarget {
-            reference_ns: 1_000_000_000,
-            period_ns: period,
-        }));
+        lock.set_target(Some(PhaseTarget::monotonic(1_000_000_000, period)));
         // 8 ms off the grid at the start, and the camera's crystal 50 ppm fast (0.83 us a frame).
         let errors = run(&mut lock, 1_000_000_000 + 8_000_000, period, -833, 300);
         assert!(errors[0].abs() > 7_000_000, "{}", errors[0]);
@@ -224,15 +248,9 @@ mod tests {
         let mut lock = PhaseLock::default();
         assert_eq!(lock.step(0, 5, LINE_PS, DELAY), None);
         assert_eq!(lock.status().state, PhaseState::Off);
-        lock.set_target(Some(PhaseTarget {
-            reference_ns: 0,
-            period_ns: 0,
-        }));
+        lock.set_target(Some(PhaseTarget::monotonic(0, 0)));
         assert_eq!(lock.target(), None, "a period of 0 is no grid");
-        lock.set_target(Some(PhaseTarget {
-            reference_ns: 0,
-            period_ns: 1_000_000,
-        }));
+        lock.set_target(Some(PhaseTarget::monotonic(0, 1_000_000)));
         // 300 us late on a 1 ms grid: shorten by the most a step allows.
         assert_eq!(
             lock.step(10, 300_000, LINE_PS, DELAY),
@@ -241,10 +259,7 @@ mod tests {
         lock.posted(12, -MAX_STEP_LINES);
         // 600 us late wraps to 400 us early: lengthen.
         let mut fresh = PhaseLock::default();
-        fresh.set_target(Some(PhaseTarget {
-            reference_ns: 0,
-            period_ns: 1_000_000,
-        }));
+        fresh.set_target(Some(PhaseTarget::monotonic(0, 1_000_000)));
         assert_eq!(
             fresh.step(10, 600_000, LINE_PS, DELAY),
             Some((12, MAX_STEP_LINES))

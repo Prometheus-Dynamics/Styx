@@ -24,12 +24,19 @@ usage:
   styx-measure status --control <service control socket>
   styx-measure sync --socket <camera frame socket> --socket <another> [--socket ...] --seconds S
                     [--csv <file.csv>]
+  styx-measure grid --socket <camera frame socket> --period-ns P --seconds S [--settle S]
+                    [--lock on|off --control <service control socket> --camera <id>] [--csv <file.csv>]
   styx-measure decode <JPEG files or folders...> [--decoder zune|turbojpeg] [--rounds N]
 
 sync reads two or more cameras' frame sockets at once and pairs each frame of the first with the
 nearest of each other camera (within half a frame period): the offset between their times (the
 exposure's middle on the native path), p50, p99 and worst of its size, and each camera's frames
 and skipped ids.
+grid measures one camera's frames against a grid in shared time (the wall clock Orion's time
+sync keeps the same on every board): each frame's time plus the wall-less-monotonic offset, less
+the nearest whole multiple of P ns; p50, p99 and worst, and the frame period's jitter. --lock on
+first puts the camera on that grid (the service's `phase` request), --lock off takes it off;
+--settle S (default 3) is read and dropped first.
 read attaches to a camera's frame socket as a reader in this process and measures what it takes
 (see the crate's docs/board-run.md). status prints the service's `list` answer as it is.
 
@@ -93,6 +100,7 @@ pub enum Command {
     Status(PathBuf),
     Decode(BenchArgs),
     Sync(crate::sync::SyncArgs),
+    Grid(crate::sync::GridArgs),
     Help,
 }
 
@@ -105,6 +113,61 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "read" => parse_read(rest).map(|args| Command::Read(Box::new(args))),
         "decode" => parse_decode(rest).map(Command::Decode),
+        "grid" => {
+            let (mut socket, mut period, mut seconds, mut settle, mut csv) =
+                (None, None, None, 3.0, None);
+            let (mut lock, mut control, mut camera) = (None, None, None);
+            let number = |it: &mut std::slice::Iter<'_, String>, flag: &str| {
+                text(it, flag)?
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|s| *s >= 0.0)
+                    .ok_or(format!("grid: {flag} is a number"))
+            };
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                match flag.as_str() {
+                    "--socket" => socket = Some(value(&mut it, flag)?),
+                    "--period-ns" => {
+                        period = Some(
+                            text(&mut it, flag)?
+                                .parse::<u64>()
+                                .ok()
+                                .filter(|p| *p > 0)
+                                .ok_or("grid: --period-ns is a number above 0")?,
+                        );
+                    }
+                    "--seconds" => seconds = Some(number(&mut it, flag)?),
+                    "--settle" => settle = number(&mut it, flag)?,
+                    "--csv" => csv = Some(value(&mut it, flag)?),
+                    "--control" => control = Some(value(&mut it, flag)?),
+                    "--camera" => camera = Some(text(&mut it, flag)?),
+                    "--lock" => {
+                        lock = Some(match text(&mut it, flag)?.as_str() {
+                            "on" => true,
+                            "off" => false,
+                            _ => return Err("grid: --lock on|off".to_string()),
+                        });
+                    }
+                    other => return Err(format!("grid: unknown argument {other}")),
+                }
+            }
+            let lock = match (lock, control, camera) {
+                (None, _, _) => None,
+                (Some(on), Some(control), Some(camera)) => Some((control, camera, on)),
+                _ => return Err("grid: --lock needs --control and --camera".to_string()),
+            };
+            Ok(Command::Grid(crate::sync::GridArgs {
+                socket: socket.ok_or("grid: --socket is required")?,
+                period_ns: period.ok_or("grid: --period-ns is required")?,
+                seconds: seconds
+                    .filter(|s| *s > 0.0)
+                    .ok_or("grid: --seconds S is required")?,
+                settle,
+                lock,
+                csv,
+            }))
+        }
         "sync" => {
             let (mut sockets, mut seconds, mut csv) = (Vec::new(), None, None);
             let mut it = rest.iter();
@@ -376,6 +439,23 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCod
             }
             Err(e) => {
                 let _ = writeln!(err, "styx-measure: control {}: {e}", control.display());
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Grid(grid)) => match crate::sync::grid_run(&grid) {
+            Ok(run) => {
+                let _ = write!(out, "{}", crate::sync::grid_table(&run, grid.period_ns));
+                if let Some(path) = &grid.csv {
+                    if let Err(e) = std::fs::write(path, crate::sync::grid_csv(&run)) {
+                        let _ = writeln!(err, "styx-measure: writing {}: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                    let _ = writeln!(out, "csv: {}", path.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                let _ = writeln!(err, "styx-measure: grid: {why}");
                 ExitCode::FAILURE
             }
         },
