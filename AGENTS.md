@@ -73,10 +73,11 @@ section when it goes stale.
 - Toolchain 1.100.1 (`rust-toolchain.toml`). Pins: Lemnos `79ad3f3c`, Daedalus `f5e7fbc3`, Orion
   `8b48714b`. Orion and Daedalus take the shm crates from Lemnos `79ad3f3c`, and every Lemnos crate
   is pinned at that one rev (`scripts/one-shm.py`).
-- Frame metadata is wire v4 (`crates/core/controls/src/meta.rs`, `WIRE_VERSION = 4`; the C header
+- Frame metadata is wire v3 (`crates/core/controls/src/meta.rs`, `WIRE_VERSION = 3`; the C header
   `STYX_METADATA_BYTES` is 418). Each frame carries hop stamps (`FrameHops`, `Hop::Exposure`,
-  `Sensor`, `Dequeued`, `IspDone`, `Queued`), `CLOCK_MONOTONIC` ns, 0 when absent. v1 to v3 blobs
-  still read.
+  `Sensor`, `Dequeued`, `IspDone`, `Queued`), `CLOCK_MONOTONIC` ns, 0 when absent. Only this
+  layout reads. Nothing is released: a format changes in place, with no version bump and no reader
+  kept for an old layout, until the first release.
 - Frame time: a native camera whose tuning has `[timing]` (shutter, `exposure_end_lines`,
   `stamp_delay_ns`) stamps each frame at its exposure's middle: the lease's time,
   `sensor_timestamp_ns` and `Hop::Exposure`; `Hop::Sensor` keeps the receiver's frame-start stamp
