@@ -215,6 +215,10 @@ stream's frames are not copied for them.
   then `/etc/styx/tuning`, then the bundled `/usr/share/styx/tuning`, then the generic tuning,
   then the defaults. It records every file it skipped and why. A Raspberry Pi JSON tuning is
   skipped with that reason; `styx-tune` writes Styx's TOML form.
+- **`[timing]` is unmeasured:** `exposure_end_lines` and `stamp_delay_ns` are 0 in every bundled
+  tuning, so a frame's time is the exposure's middle less whatever fixed offset the sensor and
+  receiver add; `testing/exposure-middle/RUN-SHEET.md` would measure that offset (a timed light
+  step on a white card) and is shelved until the bench changes.
 
 - **In the service:** `aaa = true` beside `isp` runs the loop on a native camera's processed
   stream (off by default: exposure and gain stay as set, and the ISP runs neutral settings).

@@ -95,7 +95,7 @@ int64 transform_ns
 int64 hook_ns
 int64 encode_ns
 uint8[] pyramid_levels       # companions of this frame, each on /styx/pyramid/<level>
-# Native sensor values (backend 3; zero otherwise). Absent in format version 1.
+# Native sensor values (backend 3; zero otherwise).
 uint64 native_exposure_ns
 float32 native_analog_gain
 float32 native_digital_gain
@@ -103,8 +103,7 @@ uint64 native_frame_duration_ns
 uint32 native_frame_length   # lines
 bool native_verified         # read back from the frame's embedded data, not predicted
 bool native_error            # the receiver flagged the frame
-# What the 3A loop knew of the frame (processed native captures). Absent in earlier version 2
-# recordings.
+# What the 3A loop knew of the frame (processed native captures).
 uint64 native_frame_end_ns   # its last row received, CLOCK_MONOTONIC; 0: unknown
 bool aaa_valid
 float32[3] aaa_colour_gains  # white balance (red, green, blue) the ISP applied
