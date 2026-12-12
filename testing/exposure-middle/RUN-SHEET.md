@@ -39,25 +39,41 @@ already fitted around the lens:
   the `ws2812-pio` driver (`/dev/leds0`). Lemnos's board file names it `status-ring` (Atlas
   `devices/raze/gaia/assets/rootfs/etc/lemnos/board.toml`).
 - **Pin:** none to connect. It is the ring's own data line, GPIO13, driven only by lemnosd.
-- **Colour and level:** all 16 LEDs full white (255, 255, 255) for "on", all 0 for "off". At 255
-  the SK6812's own PWM is on for the whole cycle, so a lit LED does not flicker.
+- **Colour and level: the least light that works, capped at 10% of full white.** The bench rule
+  keeps the LEDs dark during board work: full white on all 16 draws close to 1 A at 5 V, and the
+  supply browns out. So "on" is a few LED channels, and "off" is all 0.
+  - **Dim by count, never by level.** A channel below 255 is dimmed by the SK6812's own PWM
+    (about 1.1 kHz): the light comes in pulses about 0.9 ms apart, and an edge's place inside the
+    exposure is lost by up to a pulse period, which is far beyond this run's 10 µs. A channel at
+    255 is lit for the whole cycle and does not flicker. So "on" is a number of channels at 255
+    with all the others at 0, never a level between.
+  - **The smallest step** is one channel of one LED: 1/48 of full white, 2.1%. That is the floor;
+    nothing between 0 and that is steady light.
+  - **The steps:** green of LED 0 (2.1%), then green of LEDs 0 and 8 (4.2%), then green of LEDs
+    0, 4, 8, 12 (8.3%). That is the cap: a fifth channel would pass 10%. Green is the brightest
+    per milliamp of the three.
+  - **Current:** about 20 mA per channel at 5 V, from the ~1 A of full white over 48 channels
+    (an estimate, not measured). That is about 20 mA at the first step and 80 mA (0.4 W) at the
+    cap, on top of the ring's idle draw. Step 1 measures it.
 - **Where to put things (the user's hands, once):**
   - A matte white card (plain printer paper on card stock is enough), flat, square to the lens,
     3 cm in front of the case's front face, filling the picture.
   - The whole rig in the dark: a dark room, or a box over the Raze and the card. With the ring
     off, the frame must read near black.
   - Nothing touches the lens or the ring.
-  - The ring lights the card, and the card fills the frame, so the region (step 1) can be
-    anywhere in the middle of the picture.
+  - The lit LEDs light the card, and the card fills the frame. The region (step 1) goes where the
+    card is brightest.
 - **HeliOS off the ring for the run:** `PUT /v1/device/leds` with `{"enabled": false}` on
-  helios-api releases the ring to lemnosd's default. Put `{"enabled": true}` back in step 6.
+  helios-api, so HeliOS draws nothing on it. lemnosd's default look must also be dark (all 0)
+  between pulses. It stays off after the run (step 6).
 
 ### The writer: Lemnos, stamped
 
 Styx never drives the ring. Lemnos drives it, and gives each edge's time:
 
-- **What is asked of Lemnos:** a ring write of all-on or all-off, at 7.3 Hz (unrelated to the frame
-  rate) for the run's length. Each write is stamped on `CLOCK_MONOTONIC` immediately before and
+- **What is asked of Lemnos:** a ring write of the chosen "on" (step 1's channels at 255, all
+  others 0) or all 0, at 7.3 Hz (unrelated to the frame rate) for the run's length. The light is
+  on half the time, so the average draw is half the step's. Each write is stamped on `CLOCK_MONOTONIC` immediately before and
   after the write, and the stamps are given as `pulses.csv`, one `before_ns,after_ns,level` line
   per edge.
 - **The light's own delay after the write:** an SK6812 shows a new colour only when the line has
@@ -69,8 +85,8 @@ Styx never drives the ring. Lemnos drives it, and gives each edge's time:
   10 µs or better is wanted. A write that returns before the data has gone out leaves the delay
   to Lemnos's figure.
 - **A check the run makes on itself:** if the SK6812 waited for its PWM cycle (about 0.9 ms)
-  before showing a new colour, the errors at one exposure would scatter over up to 0.9 ms
-  instead of a few µs. `analyse.py` prints each exposure's min and max: a scatter of that size
+  before showing a new colour even at 255, the errors at one exposure would scatter over up to
+  0.9 ms instead of a few µs. `analyse.py` prints each exposure's min and max: a scatter of that size
   says the ring cannot be used at this bound. The fallback is the green status LED on top of the
   case (the CM5 activity LED, a plain LED on a GPIO), seen through a small mirror in front of the
   lens tilted so the camera sees its own top face. Lemnos would drive it the same way.
@@ -91,12 +107,25 @@ Styx never drives the ring. Lemnos drives it, and gives each edge's time:
    - Check the installed `ov9782.toml` has `[timing]` (`/etc/styx/tuning` or the bundled copy).
      Without it the frames carry no `Exposure` hop and this run cannot test anything.
    - Note the service's tuning path in the results.
-1. **Pick the region.**
-   - Have Lemnos set the ring all-on, take one frame, and check that the card is lit evenly in
-     the middle of the picture and is not clipped (below 255 at the exposures of step 3; lower
-     the ring's white below 255 only if it clips at 8 ms, and then watch for the PWM scatter).
+1. **Set the light, and pick the region.** Camera at 1000 µs and gain 1000 (step 2's
+   settings), ring dark.
+   - Take a frame dark, then have Lemnos light the first step (green of LED 0 at 255), take a
+     frame lit, and set the ring dark again. Use `styx-measure read --trace ... --roi` for a few
+     frames each way, or one raw frame each way.
    - The region: x in bytes across, y in rows down, in the raw plane (at RAW8 one byte is one
-     pixel). `600,380,80,40` is the middle of a 1280x800 frame.
+     pixel), 80x40 where the lit frame is brightest. `600,380,80,40` is the middle of a 1280x800
+     frame.
+   - **Clear** means the region mean lit less dark is at least 20 (of 255, RAW8) at 1000 µs.
+     If not, take the next step (two channels, then four) and check again. Stop at the first
+     step that is clear. Never go past four channels (8.3%).
+   - Not clear at four channels: keep four, and raise the analogue gain (`set cam0 gain <milli>
+     0`) instead, up to the mode's maximum, until it is. Gain costs no power.
+   - Also check the lit region mean at 8000 µs stays below 240 (not clipped). If it clips, go
+     back one step or lower the gain.
+   - **Current:** read the board's power monitor (lemnosd's `power` device, INA238) with the
+     ring dark and then held at the chosen step for 2 s. Write both readings, and the step and
+     gain chosen, in the results. If the difference is above 100 mA, stop and say so: the
+     estimate above is wrong and the step is too bright for the bench rule.
 2. **Set the camera.**
    - `set cam0 gain 1000 0` and `set cam0 exposure 1000 0` on the control socket. A manual value
      holds the AE loop.
@@ -124,9 +153,10 @@ Styx never drives the ring. Lemnos drives it, and gives each edge's time:
      whole lines into `exposure_end_lines` if it is over one line), rebuild, and run step 3 once
      more. The fixed part should then read within the edge bound of 0.
    - Commit the traces, pulses and the analysis output under `testing/board-runs/`.
-6. **Clean up.** Remove `/run/expmid`, set exposure and gain back (`set cam0 exposure auto 0`,
-   `set cam0 gain auto 0`), give the ring back to HeliOS (`{"enabled": true}`), take the card
-   away, and release the locks.
+6. **Clean up.** Set the ring dark (all 0) and check that it is. Remove `/run/expmid`, set exposure
+   and gain back (`set cam0 exposure auto 0`, `set cam0 gain auto 0`), take the card away, and
+   release the locks. Leave HeliOS's ring setting off (`enabled: false`): the bench rule keeps
+   the LEDs dark during board work. The coordinator turns it back on when board work is over.
 
 ## What a pass is
 
