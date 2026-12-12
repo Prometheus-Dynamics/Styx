@@ -24,3 +24,4 @@ pub mod json;
 pub mod report;
 pub mod session;
 pub mod stats;
+pub mod sync;

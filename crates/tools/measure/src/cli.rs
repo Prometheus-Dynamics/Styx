@@ -22,8 +22,14 @@ usage:
                     [--decode zune|turbojpeg]
                     [--report <file.json>] [--trace <file.csv>] [--trace-frames N] [--roi x,y,w,h] [--start newest|next-new] [--hold N | --keep N | --stall-after N]
   styx-measure status --control <service control socket>
+  styx-measure sync --socket <camera frame socket> --socket <another> [--socket ...] --seconds S
+                    [--csv <file.csv>]
   styx-measure decode <JPEG files or folders...> [--decoder zune|turbojpeg] [--rounds N]
 
+sync reads two or more cameras' frame sockets at once and pairs each frame of the first with the
+nearest of each other camera (within half a frame period): the offset between their times (the
+exposure's middle on the native path), p50, p99 and worst of its size, and each camera's frames
+and skipped ids.
 read attaches to a camera's frame socket as a reader in this process and measures what it takes
 (see the crate's docs/board-run.md). status prints the service's `list` answer as it is.
 
@@ -86,6 +92,7 @@ pub enum Command {
     Read(Box<ReadArgs>),
     Status(PathBuf),
     Decode(BenchArgs),
+    Sync(crate::sync::SyncArgs),
     Help,
 }
 
@@ -98,6 +105,35 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "read" => parse_read(rest).map(|args| Command::Read(Box::new(args))),
         "decode" => parse_decode(rest).map(Command::Decode),
+        "sync" => {
+            let (mut sockets, mut seconds, mut csv) = (Vec::new(), None, None);
+            let mut it = rest.iter();
+            while let Some(flag) = it.next() {
+                match flag.as_str() {
+                    "--socket" => sockets.push(value(&mut it, flag)?),
+                    "--seconds" => {
+                        seconds = Some(
+                            text(&mut it, flag)?
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|s| *s > 0.0)
+                                .ok_or("sync: --seconds is a number above 0")?,
+                        );
+                    }
+                    "--csv" => csv = Some(value(&mut it, flag)?),
+                    other => return Err(format!("sync: unknown argument {other}")),
+                }
+            }
+            if sockets.len() < 2 {
+                return Err("sync: two or more --socket".to_string());
+            }
+            let seconds = seconds.ok_or("sync: --seconds S is required")?;
+            Ok(Command::Sync(crate::sync::SyncArgs {
+                sockets,
+                seconds,
+                csv,
+            }))
+        }
         "status" => {
             let mut control = None;
             let mut it = rest.iter();
@@ -340,6 +376,23 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCod
             }
             Err(e) => {
                 let _ = writeln!(err, "styx-measure: control {}: {e}", control.display());
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Sync(sync)) => match crate::sync::run(&sync) {
+            Ok((cameras, offsets)) => {
+                let _ = write!(out, "{}", crate::sync::table(&cameras, &offsets));
+                if let Some(path) = &sync.csv {
+                    if let Err(e) = std::fs::write(path, crate::sync::csv(&cameras)) {
+                        let _ = writeln!(err, "styx-measure: writing {}: {e}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                    let _ = writeln!(out, "csv: {}", path.display());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                let _ = writeln!(err, "styx-measure: sync: {why}");
                 ExitCode::FAILURE
             }
         },
