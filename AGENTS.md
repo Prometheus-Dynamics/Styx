@@ -70,7 +70,7 @@ needs, never by parity with the older library.
 Checked against the code on 2026-12-04. Read the code before relying on any line here; fix this
 section when it goes stale.
 
-- Toolchain 1.100.1 (`rust-toolchain.toml`). Pins: Lemnos `79ad3f3c`, Daedalus `f5e7fbc3`, Orion
+- Toolchain 1.100.1 (`rust-toolchain.toml`). Pins: Lemnos `79ad3f3c`, Daedalus `e2c0a8fb`, Orion
   `8b48714b`. Orion and Daedalus take the shm crates from Lemnos `79ad3f3c`, and every Lemnos crate
   is pinned at that one rev (`scripts/one-shm.py`).
 - Frame metadata is wire v3 (`crates/core/controls/src/meta.rs`, `WIRE_VERSION = 3`; the C header
