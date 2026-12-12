@@ -598,7 +598,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
             with_slot(shared, id, |slot| {
                 if slot.settings.phase_lock != Some(true) {
                     return vec![format!(
-                        "err camera {}: phase lock is off in its config (phase_lock = true)",
+                        "err phase lock is not supported on camera {}: its config has no phase_lock = true",
                         slot.id
                     )];
                 }

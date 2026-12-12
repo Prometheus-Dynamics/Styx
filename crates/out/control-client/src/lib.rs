@@ -145,6 +145,7 @@ impl Error {
             // The 3A loop's refusals: `<name> has no auto: it takes ...`, `<name> takes ...`.
             || why.contains(" has no auto")
             || why.contains(" takes ")
+            || why.starts_with("phase: ")
         {
             ErrorKind::Invalid
         } else if why.contains("not streaming") || why.contains("absent") || why.contains("ended") {
@@ -491,6 +492,13 @@ impl ControlClient {
             .ok_or_else(|| Error::new(ErrorKind::Protocol, "the answer has no preview line"))
     }
 
+    /// Puts the camera's frames on the grid `reference_ns + k × period_ns` (the service's
+    /// `CLOCK_MONOTONIC`), or lets them run at their own phase (`None`): `phase`. Refused
+    /// ([`ErrorKind::Unsupported`]) unless the camera's config has `phase_lock = true`.
+    pub fn set_phase(&mut self, id: &str, grid: Option<(u64, u64)>) -> Result<(), Error> {
+        self.ask(&request::phase(id, grid)?).map(|_| ())
+    }
+
     /// Starts the camera by hand.
     pub fn start(&mut self, id: &str) -> Result<(), Error> {
         self.ask(&request::start(id)?).map(|_| ())
@@ -787,6 +795,14 @@ mod tests {
             (
                 "saturation is not supported on a monochrome camera",
                 ErrorKind::Unsupported,
+            ),
+            (
+                "phase lock is not supported on camera c: its config has no phase_lock = true",
+                ErrorKind::Unsupported,
+            ),
+            (
+                "phase: a reference and a period in ns (the period above 0), or off",
+                ErrorKind::Invalid,
             ),
             ("something new", ErrorKind::Service),
         ] {

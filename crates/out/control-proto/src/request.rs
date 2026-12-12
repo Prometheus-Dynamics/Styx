@@ -113,6 +113,17 @@ pub fn stop(id: &str) -> Result<String, Unsendable> {
     of("stop", id)
 }
 
+/// Puts the camera's frames on the grid `reference_ns + k × period_ns` (the service's
+/// `CLOCK_MONOTONIC`), or lets them run at their own phase (`None`). The camera's config must have
+/// `phase_lock = true`.
+pub fn phase(id: &str, grid: Option<(u64, u64)>) -> Result<String, Unsendable> {
+    let id = word(id, "camera id")?;
+    Ok(match grid {
+        Some((reference_ns, period_ns)) => format!("phase {id} {reference_ns} {period_ns}"),
+        None => format!("phase {id} off"),
+    })
+}
+
 /// Sets the control `name` (a standard one's name, or one of the 3A loop's) from frame `frame`
 /// on. `value` is as [`value_text`] writes it.
 pub fn set(id: &str, name: &str, value: &str, frame: u64) -> Result<String, Unsendable> {

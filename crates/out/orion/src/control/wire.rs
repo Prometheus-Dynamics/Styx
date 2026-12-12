@@ -33,6 +33,8 @@ pub const ACTION_SET_CONTROL: &str = "styx.set_control";
 pub const ACTION_SET_ISP_OUTPUTS: &str = "styx.set_isp_outputs";
 /// Action name: tune a camera's runtime preview pacing, width, and/or JPEG quality.
 pub const ACTION_SET_PREVIEW: &str = "styx.set_preview";
+/// Action name: put a camera's frames on a time grid, or take it away (`phase`).
+pub const ACTION_SET_PHASE: &str = "styx.set_phase";
 /// Action name: start a camera manually.
 pub const ACTION_START: &str = "styx.start";
 /// Action name: stop a camera manually.
@@ -395,7 +397,22 @@ pub struct RecordStatusAsk {
     pub camera: Option<String>,
 }
 
-/// Simple acknowledgment reply (`start`, `stop`, `set_control`).
+/// Arguments for [`ACTION_SET_PHASE`]: the grid `reference_ns + k × period_ns` in the camera's
+/// board's `CLOCK_MONOTONIC`, or both absent to let the camera run at its own phase. Refused
+/// ([`code::UNSUPPORTED`]) unless the camera's config has `phase_lock = true`. The reply is an
+/// [`AckReply`]; the lock's state is on the camera's status topic (`phase`, `phase_err_us`,
+/// `phase_nudges`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPhaseAsk {
+    #[serde(default)]
+    pub camera: String,
+    #[serde(default)]
+    pub reference_ns: Option<u64>,
+    #[serde(default)]
+    pub period_ns: Option<u64>,
+}
+
+/// Simple acknowledgment reply (`start`, `stop`, `set_control`, `set_phase`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckReply {
     pub ok: bool,
@@ -494,6 +511,14 @@ pub struct CameraSummary {
     /// for a camera that is no replay).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay_frames: Option<u64>,
+    /// The phase lock (`off`, `slewing`, `locked`), absent on a camera whose config has none; its
+    /// last error in microseconds and the steps it took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_err_us: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_nudges: Option<u64>,
     pub last_error: Option<String>,
     pub recording: bool,
     /// The raw ring: buffers, the reserve the camera keeps, frames given back from the keep
@@ -591,6 +616,9 @@ impl CameraSummary {
             preview_achieved_fps,
             label: line.label.clone(),
             replay_frames: line.replay_frames,
+            phase: line.phase.clone(),
+            phase_err_us: line.phase_err_us,
+            phase_nudges: line.phase_nudges,
             last_error: line.last_error.clone(),
             recording,
             buffers: line.buffers,

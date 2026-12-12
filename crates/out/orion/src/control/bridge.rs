@@ -15,12 +15,13 @@ use styx_control_proto::CameraLine;
 use crate::control::record::{RecordLimits, RecordingManager};
 use crate::control::wire::{
     ACTION_CONTROLS, ACTION_LIST, ACTION_MODES, ACTION_RECORD_START, ACTION_RECORD_STATUS,
-    ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_SET_PREVIEW,
-    ACTION_START, ACTION_STOP, ACTION_SWITCH_MODE, AckReply, AppliedReply, CameraAsk,
-    CameraSummary, ControlsReply, ListReply, MAX_REPLY_BYTES, ModesReply, RESOURCE_KIND,
+    ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_SET_PHASE,
+    ACTION_SET_PREVIEW, ACTION_START, ACTION_STOP, ACTION_SWITCH_MODE, AckReply, AppliedReply,
+    CameraAsk, CameraSummary, ControlsReply, ListReply, MAX_REPLY_BYTES, ModesReply, RESOURCE_KIND,
     RecordStartAsk, RecordStatusAsk, RecordStatusListReply, SetControlAsk, SetControlReply,
-    SetControlTarget, SetIspOutputsAsk, SetIspOutputsReply, SetPreviewAsk, SetPreviewReply,
-    SwitchModeAsk, SwitchModeReply, TOPIC_CAMERAS, camera_resource_name, code, map_control_error,
+    SetControlTarget, SetIspOutputsAsk, SetIspOutputsReply, SetPhaseAsk, SetPreviewAsk,
+    SetPreviewReply, SwitchModeAsk, SwitchModeReply, TOPIC_CAMERAS, camera_resource_name, code,
+    map_control_error,
 };
 
 /// Maximum payload bytes per field on `styx.cameras`.
@@ -85,7 +86,7 @@ pub const CAMERAS_FIELDS: [Field<'static>; 3] = [
 ];
 
 /// Fields of each camera's `styx.<camera>.status` topic.
-pub const CAMERA_STATUS_FIELDS: [Field<'static>; 15] = [
+pub const CAMERA_STATUS_FIELDS: [Field<'static>; 18] = [
     text_field("state"),
     text_field("owner"),
     text_field("health"),
@@ -101,6 +102,10 @@ pub const CAMERA_STATUS_FIELDS: [Field<'static>; 15] = [
     float_field_unit("preview_mbps", "Mbps"),
     int_field_unit("preview_avg_frame_bytes", "B"),
     float_field_unit("preview_achieved_fps", "fps"),
+    // The phase lock: `off`, `slewing`, `locked`, or empty on a camera whose config has none.
+    text_field("phase"),
+    int_field_unit("phase_err_us", "us"),
+    int_field("phase_nudges"),
 ];
 
 /// Configuration for [`ControlBridge`].
@@ -190,6 +195,9 @@ struct StatusSnapshot {
     preview_bytes_per_sec: i64,
     preview_avg_frame_bytes: i64,
     preview_achieved_fps_milli: i64,
+    phase: String,
+    phase_err_us: i64,
+    phase_nudges: i64,
 }
 
 impl StatusSnapshot {
@@ -232,6 +240,9 @@ impl StatusSnapshot {
             } else {
                 0
             },
+            phase: line.phase.clone().unwrap_or_default(),
+            phase_err_us: line.phase_err_us.unwrap_or(0),
+            phase_nudges: i64::try_from(line.phase_nudges.unwrap_or(0)).unwrap_or(i64::MAX),
         }
     }
 }
@@ -250,7 +261,7 @@ struct MirroredCamera {
 /// - Per-camera resources `styx.<camera>` (kind `styx.camera`) with labels, [`ResourceState`],
 ///   topic `styx.<camera>.status`, and per-camera actions `styx.<camera>.<verb>`.
 /// - Node-level actions `styx.list`, `styx.modes`, `styx.switch_mode`, `styx.controls`,
-///   `styx.set_control`, `styx.set_isp_outputs`, `styx.start`, `styx.stop`,
+///   `styx.set_control`, `styx.set_isp_outputs`, `styx.set_preview`, `styx.set_phase`, `styx.start`, `styx.stop`,
 ///   `styx.record.start`, `styx.record.stop`, `styx.record.status`.
 pub struct ControlBridge {
     orion: Orion,
@@ -287,7 +298,7 @@ impl ControlBridge {
         let node = orion.welcomed().node;
         let target = Target::Node(node);
 
-        let decls: [(&str, &str); 12] = [
+        let decls: [(&str, &str); 13] = [
             (ACTION_LIST, "List Styx cameras and copy counters (JSON)"),
             (
                 ACTION_MODES,
@@ -312,6 +323,10 @@ impl ControlBridge {
             (
                 ACTION_SET_PREVIEW,
                 "Tune a camera's live preview fps_milli, max_width, and/or quality",
+            ),
+            (
+                ACTION_SET_PHASE,
+                "Put a camera's frames on a time grid (reference_ns, period_ns), or off",
             ),
             (ACTION_START, "Start a camera manually"),
             (ACTION_STOP, "Stop a camera manually"),
@@ -558,6 +573,10 @@ impl ControlBridge {
                 "set_preview",
                 "Tune live preview fps_milli, max_width, and/or quality",
             ),
+            (
+                "set_phase",
+                "Put the frames on a time grid (reference_ns, period_ns), or off",
+            ),
             ("start", "Start the camera manually"),
             ("stop", "Stop the camera manually"),
             ("record.start", "Start recording this camera to .styxrec"),
@@ -606,6 +625,7 @@ impl ControlBridge {
             Some("set_control") => self.act_set_control(args, resource_cam.as_deref()),
             Some("set_isp_outputs") => self.act_set_isp_outputs(args, resource_cam.as_deref()),
             Some("set_preview") => self.act_set_preview(args, resource_cam.as_deref()),
+            Some("set_phase") => self.act_set_phase(args, resource_cam.as_deref()),
             Some("start") => self.act_start(args, resource_cam.as_deref()),
             Some("stop") => self.act_stop(args, resource_cam.as_deref()),
             Some("record.start") => self.act_record_start(args, resource_cam.as_deref()),
@@ -629,6 +649,7 @@ impl ControlBridge {
                         | "set_control"
                         | "set_isp_outputs"
                         | "set_preview"
+                        | "set_phase"
                         | "start"
                         | "stop"
                         | "record.start"
@@ -773,6 +794,39 @@ impl ControlBridge {
         }
         match self.client.set_preview(&ask.camera, &ask.to_client_ask()) {
             Ok(answer) => json_ok(&SetPreviewReply::from(answer)),
+            Err(err) => err_reply(map_control_error(&err)),
+        }
+    }
+
+    fn act_set_phase(
+        &mut self,
+        args: &[u8],
+        default_cam: Option<&str>,
+    ) -> (Outcome, u32, Vec<u8>, String) {
+        let mut ask: SetPhaseAsk = match parse_json(args) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if let Err(e) = fill_camera(&mut ask.camera, default_cam) {
+            return e;
+        }
+        let grid = match (ask.reference_ns, ask.period_ns) {
+            (Some(reference_ns), Some(period_ns)) if period_ns > 0 => {
+                Some((reference_ns, period_ns))
+            }
+            (None, None) => None,
+            _ => {
+                return (
+                    Outcome::Rejected,
+                    code::INVALID,
+                    Vec::new(),
+                    "set_phase: reference_ns and period_ns (above 0) together, or neither for off"
+                        .to_owned(),
+                );
+            }
+        };
+        match self.client.set_phase(&ask.camera, grid) {
+            Ok(()) => json_ok(&AckReply { ok: true }),
             Err(err) => err_reply(map_control_error(&err)),
         }
     }
@@ -945,6 +999,9 @@ fn publish_status(publisher: &mut Publisher, s: &StatusSnapshot) -> Result<(), C
     publisher.publish(FieldId(12), time, &preview_mbps.to_le_bytes())?;
     publisher.publish(FieldId(13), time, &s.preview_avg_frame_bytes.to_le_bytes())?;
     publisher.publish(FieldId(14), time, &preview_fps.to_le_bytes())?;
+    publisher.publish(FieldId(15), time, cut_utf8(&s.phase, max).as_bytes())?;
+    publisher.publish(FieldId(16), time, &s.phase_err_us.to_le_bytes())?;
+    publisher.publish(FieldId(17), time, &s.phase_nudges.to_le_bytes())?;
     Ok(())
 }
 
@@ -999,6 +1056,15 @@ fn publish_status_diff(
     if prev.preview_achieved_fps_milli != s.preview_achieved_fps_milli {
         let preview_fps = s.preview_achieved_fps_milli as f64 / 1000.0;
         publisher.publish(FieldId(14), time, &preview_fps.to_le_bytes())?;
+    }
+    if prev.phase != s.phase {
+        publisher.publish(FieldId(15), time, cut_utf8(&s.phase, max).as_bytes())?;
+    }
+    if prev.phase_err_us != s.phase_err_us {
+        publisher.publish(FieldId(16), time, &s.phase_err_us.to_le_bytes())?;
+    }
+    if prev.phase_nudges != s.phase_nudges {
+        publisher.publish(FieldId(17), time, &s.phase_nudges.to_le_bytes())?;
     }
     Ok(())
 }

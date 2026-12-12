@@ -573,6 +573,12 @@ pub struct CameraLine {
     /// `id % N == 0` is a pass's first frame. `None` while unknown and for a camera that is no
     /// replay.
     pub replay_frames: Option<u64>,
+    /// The phase lock (`phase=`: `off`, `slewing` or `locked`; `None` on a camera whose config has
+    /// none), its last error in microseconds (`phase_err_us=`, signed) and the steps taken
+    /// (`phase_nudges=`).
+    pub phase: Option<String>,
+    pub phase_err_us: Option<i64>,
+    pub phase_nudges: Option<u64>,
     /// The config's name for people (`label=`, free text without `=`, just before `last_error=`).
     pub label: Option<String>,
     /// The last failure's message: the free text at the end of the line.
@@ -735,6 +741,9 @@ pub fn parse_camera_line(line: &str) -> Option<CameraLine> {
             "isp_reason_at" => camera.isp_reason_at_ns = number,
             "isp_reason" => camera.isp_reason = text,
             "replay_frames" => camera.replay_frames = number,
+            "phase" => camera.phase = text,
+            "phase_err_us" => camera.phase_err_us = value.parse::<i64>().ok(),
+            "phase_nudges" => camera.phase_nudges = number,
             _ => {}
         }
     }

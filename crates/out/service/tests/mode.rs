@@ -696,7 +696,7 @@ fn phase_puts_the_frames_on_its_grid_only_where_the_config_allows_it() {
     assert!(
         answer
             .last()
-            .is_some_and(|l| l.contains("phase lock is off")),
+            .is_some_and(|l| l.contains("phase lock is not supported")),
         "{answer:?}"
     );
     let status = plain.status().expect("listed");

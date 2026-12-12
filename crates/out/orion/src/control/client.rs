@@ -10,11 +10,12 @@ use serde::de::DeserializeOwned;
 
 use crate::control::wire::{
     ACTION_CONTROLS, ACTION_LIST, ACTION_MODES, ACTION_RECORD_START, ACTION_RECORD_STATUS,
-    ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_SET_PREVIEW,
-    ACTION_START, ACTION_STOP, ACTION_SWITCH_MODE, AckReply, AppliedReply, CameraAsk,
-    ControlsReply, ListReply, ModesReply, RecordStartAsk, RecordStatusAsk, RecordStatusListReply,
-    RecordStatusReply, SetControlAsk, SetControlReply, SetControlTarget, SetIspOutputsAsk,
-    SetIspOutputsReply, SetPreviewAsk, SetPreviewReply, StreamKind, SwitchModeAsk, SwitchModeReply,
+    ACTION_RECORD_STOP, ACTION_SET_CONTROL, ACTION_SET_ISP_OUTPUTS, ACTION_SET_PHASE,
+    ACTION_SET_PREVIEW, ACTION_START, ACTION_STOP, ACTION_SWITCH_MODE, AckReply, AppliedReply,
+    CameraAsk, ControlsReply, ListReply, ModesReply, RecordStartAsk, RecordStatusAsk,
+    RecordStatusListReply, RecordStatusReply, SetControlAsk, SetControlReply, SetControlTarget,
+    SetIspOutputsAsk, SetIspOutputsReply, SetPhaseAsk, SetPreviewAsk, SetPreviewReply, StreamKind,
+    SwitchModeAsk, SwitchModeReply,
 };
 
 /// Default timeout for a `styx.*` Orion action call.
@@ -171,6 +172,12 @@ impl ControlBridgeClient {
     /// Tunes `camera`'s live preview pacing, width, and/or JPEG quality (`styx.set_preview`).
     pub fn set_preview(&self, ask: &SetPreviewAsk) -> Result<SetPreviewReply, BridgeCallError> {
         self.call(ACTION_SET_PREVIEW, ask)
+    }
+
+    /// Puts `camera`'s frames on a time grid, or takes it away (`styx.set_phase`).
+    pub fn set_phase(&self, ask: &SetPhaseAsk) -> Result<(), BridgeCallError> {
+        let _: AckReply = self.call(ACTION_SET_PHASE, ask)?;
+        Ok(())
     }
 
     /// Starts `camera` manually (`styx.start`).

@@ -2183,6 +2183,8 @@ fn the_ipc_surface_is_held_and_its_version_agrees_everywhere() {
         ("mode", " nosuch 1x1 pRAA"),
         ("start", " nosuch"),
         ("stop", " nosuch"),
+        ("phase", " nosuch off"),
+        ("phase", " nosuch 1 2"),
         ("set", " nosuch exposure 1 0"),
     ] {
         let answer = ask(&control, &format!("{verb}{args}"));

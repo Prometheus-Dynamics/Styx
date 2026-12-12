@@ -34,8 +34,8 @@ use orion::{Address, Orion};
 use styx_native_run::Clock;
 use styx_orion::control::{
     BridgeCallError, BridgeConfig, CameraSummary, ControlBridge, ControlBridgeClient,
-    ControlsReply, IspSecondAsk, ModesReply, RecordStartAsk, SetIspOutputsAsk, StreamKind,
-    SwitchModeAsk, TOPIC_CAMERAS, camera_resource_name, code,
+    ControlsReply, IspSecondAsk, ModesReply, RecordStartAsk, SetIspOutputsAsk, SetPhaseAsk,
+    StreamKind, SwitchModeAsk, TOPIC_CAMERAS, camera_resource_name, code,
 };
 use styx_record::Replay;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
@@ -127,6 +127,7 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
          isp_format = \"NV12\"\n\
          isp_second = \"NV12:160x20\"\n\
          aaa = true\n\
+         phase_lock = true\n\
          [camera.\"{CAMERA}\".preview]\n\
          fps_milli = 60000\n\
          max_width = 160\n\
@@ -396,6 +397,53 @@ fn orion_control_bridge_mirrors_service_controls_modes_isp_and_recording() {
     client
         .set_named(CAMERA, "awb", "on", 0)
         .expect("the bridge answers after the refusals");
+
+    // 8a. `styx.set_phase` (the config has `phase_lock = true`): a grid is taken and the lock's
+    //     state reaches the listing; half a grid is refused as invalid; off is taken.
+    assert_eq!(cam_summary.phase.as_deref(), Some("off"));
+    client
+        .set_phase(&SetPhaseAsk {
+            camera: CAMERA.to_owned(),
+            reference_ns: Some(1_000),
+            period_ns: Some(16_666_667),
+        })
+        .expect("a grid");
+    let phased = wait_until(Duration::from_secs(5), || {
+        let cam = client
+            .list()
+            .ok()?
+            .cameras
+            .into_iter()
+            .find(|c| c.id == CAMERA)?;
+        matches!(cam.phase.as_deref(), Some("slewing" | "locked")).then_some(cam)
+    });
+    assert!(phased.phase_err_us.is_some(), "{phased:?}");
+    match client
+        .set_phase(&SetPhaseAsk {
+            camera: CAMERA.to_owned(),
+            reference_ns: Some(1_000),
+            period_ns: None,
+        })
+        .expect_err("half a grid")
+    {
+        BridgeCallError::Action { code: c, .. } => assert_eq!(c, code::INVALID),
+        other => panic!("unexpected error variant: {other:?}"),
+    }
+    client
+        .set_phase(&SetPhaseAsk {
+            camera: CAMERA.to_owned(),
+            ..Default::default()
+        })
+        .expect("off");
+    wait_until(Duration::from_secs(5), || {
+        let cam = client
+            .list()
+            .ok()?
+            .cameras
+            .into_iter()
+            .find(|c| c.id == CAMERA)?;
+        (cam.phase.as_deref() == Some("off")).then_some(())
+    });
 
     // 8b. Verify `styx.set_preview` query + runtime tuning (fps_milli, max_width, quality) +
     //     out-of-range refusal.

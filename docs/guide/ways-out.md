@@ -269,9 +269,15 @@ source of truth:
 - **Resources and topics:** each camera is a `styx.camera` resource named `styx.<camera>`, with a
   status topic; `styx.cameras` lists them.
 - **Actions:** `styx.list`, `styx.controls`, `styx.set_control`, `styx.modes`,
-  `styx.switch_mode`, `styx.set_isp_outputs`, `styx.set_preview`, `styx.start`, `styx.stop`, and
-  recording to a `.styxrec` file with `styx.record.start`, `styx.record.stop` and
-  `styx.record.status`.
+  `styx.switch_mode`, `styx.set_isp_outputs`, `styx.set_preview`, `styx.set_phase`,
+  `styx.start`, `styx.stop`, and recording to a `.styxrec` file with `styx.record.start`,
+  `styx.record.stop` and `styx.record.status`.
+- **`styx.set_phase`** takes `{camera, reference_ns, period_ns}` (the grid `reference_ns + k ×
+  period_ns` in the board's `CLOCK_MONOTONIC`) or `{camera}` for off. It is refused (`unsupported`)
+  unless the camera's config has `phase_lock = true`. The status topic's `phase` (`off`,
+  `slewing`, `locked`), `phase_err_us` and `phase_nudges` say how the lock stands. A native camera
+  steps single frames by whole lines (at most 16 a frame) until each frame's exposure middle is on
+  the grid; two boards given one grid in their own clocks take their pictures together.
 - **`styx.set_control`** takes `{camera, name, value, frame?}` or `{camera, id, value, frame?}`
   (a device control). `value` is `{"kind": "bool"|"int"|"float"|"text"|"auto", "value": ..}` or
   a bare JSON value; the old `{camera, kind: "named", name, value: "<text>"}` still reads. The
