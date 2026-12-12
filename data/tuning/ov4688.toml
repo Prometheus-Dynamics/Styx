@@ -68,3 +68,10 @@ dpc = 1
 [denoise.cdn]
 
 [denoise.sharpen]
+
+# Where the exposure sits against the receiver's frame-start stamp: the frame's time becomes the
+# middle row's exposure middle (rolling shutter: each row's exposure ends at its readout). The
+# stamp delay is not measured (0). Untested on silicon.
+[timing]
+shutter = "rolling"
+stamp_delay_ns = 0

@@ -30,5 +30,6 @@ pub use modes::{
 pub use session::{Error, Event, Session, State, Status, StopHandle};
 pub use styx_lemnos::{LayoutRefusal, SharedLayout};
 pub use styx_native_controls::{
-    Clamp, ClampReason, Delays, ExposureReport, FrameRate, Initial, Landing, Landings, Ranges,
+    Clamp, ClampReason, Delays, ExposureReport, ExposureTiming, FrameRate, Initial, Landing,
+    Landings, Ranges, Shutter,
 };

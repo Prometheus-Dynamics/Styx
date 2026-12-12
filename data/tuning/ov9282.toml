@@ -65,3 +65,14 @@ dpc = 1
 [denoise.sdn]
 
 [denoise.sharpen]
+
+# Where the exposure sits against the receiver's frame-start stamp: the frame's time becomes the
+# middle of its exposure. Global shutter (OmniPixel3-GS): every row is exposed together and then
+# read out, so the exposure ends before the first line's readout. The two fixed parts below are
+# not from a measurement or a timing diagram Styx holds: 0 until a board run measures them
+# (testing/exposure-middle/RUN-SHEET.md). Until then the frame's time is the exposure's middle
+# less those two constants (the same every frame of a mode).
+[timing]
+shutter = "global"
+exposure_end_lines = 0
+stamp_delay_ns = 0

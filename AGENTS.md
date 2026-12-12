@@ -73,10 +73,16 @@ section when it goes stale.
 - Toolchain 1.100.1 (`rust-toolchain.toml`). Pins: Lemnos `79ad3f3c`, Daedalus `f5e7fbc3`, Orion
   `8b48714b`. Orion and Daedalus take the shm crates from Lemnos `79ad3f3c`, and every Lemnos crate
   is pinned at that one rev (`scripts/one-shm.py`).
-- Frame metadata is wire v3 (`crates/core/controls/src/meta.rs`, `WIRE_VERSION = 3`; the C header
-  `STYX_METADATA_BYTES` is 410). Each frame carries hop stamps (`FrameHops`, `Hop::Sensor`,
-  `Dequeued`, `IspDone`, `Queued`), `CLOCK_MONOTONIC` ns, 0 when absent. v1 and v2 blobs still
-  read.
+- Frame metadata is wire v4 (`crates/core/controls/src/meta.rs`, `WIRE_VERSION = 4`; the C header
+  `STYX_METADATA_BYTES` is 418). Each frame carries hop stamps (`FrameHops`, `Hop::Exposure`,
+  `Sensor`, `Dequeued`, `IspDone`, `Queued`), `CLOCK_MONOTONIC` ns, 0 when absent. v1 to v3 blobs
+  still read.
+- Frame time: a native camera whose tuning has `[timing]` (shutter, `exposure_end_lines`,
+  `stamp_delay_ns`) stamps each frame at its exposure's middle: the lease's time,
+  `sensor_timestamp_ns` and `Hop::Exposure`; `Hop::Sensor` keeps the receiver's frame-start stamp
+  and `FrameMetadata::exposure_offset_ns` is the step (`styx-native-controls` `ExposureTiming`).
+  Without `[timing]`, and on V4L2 and libcamera, the frame time is the backend's stamp. The
+  OV9782/OV9282 fixed parts are 0 until a board run measures them.
 - An ISP's outputs: `isp0` and `isp1` frames of one ISP job carry the same entry id (the raw
   frame's), so a consumer pairs them by id. The service publishes output 1 before output 0. Output
   1 on the PiSP back end is a hardware 2x2 box; a CPU-made frame says so in its MadeBy byte (Soft).

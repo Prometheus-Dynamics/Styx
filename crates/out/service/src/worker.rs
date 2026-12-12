@@ -875,6 +875,18 @@ fn attempt(
     }
 }
 
+/// The tuning's `[timing]` as the native controls take it.
+fn exposure_timing_of(t: styx_aaa::tuning::TimingTuning) -> styx_native_controls::ExposureTiming {
+    styx_native_controls::ExposureTiming {
+        shutter: match t.shutter {
+            styx_aaa::tuning::ShutterTuning::Global => styx_native_controls::Shutter::Global,
+            styx_aaa::tuning::ShutterTuning::Rolling => styx_native_controls::Shutter::Rolling,
+        },
+        exposure_end_lines: t.exposure_end_lines,
+        stamp_delay_ns: t.stamp_delay_ns,
+    }
+}
+
 /// Opens `selection` with its owner's capture and runs `run` on it. The capture (and the Lemnos
 /// client and camera it borrows) live for the call. Any error is text for the status.
 ///
@@ -890,12 +902,17 @@ fn open<R>(
     slot.set_requested(settings.fps_milli);
     match selection.owner {
         Backend::Native => {
-            if slot.settings.tuning.is_some() && slot.test_pattern_labels().is_empty() {
+            // The camera's tuning, when it names one: the test pattern labels, and the sensor's
+            // timing, which makes each frame's time its exposure's middle. Read at each open (not
+            // per frame), so an edited file counts from the next open.
+            let mut exposure_timing = None;
+            if slot.settings.tuning.is_some() {
                 let found = crate::isp::find_tuning(
                     &shared.config.tuning_dirs,
                     slot.settings.tuning.as_deref(),
                 );
-                if !found.tuning.test_patterns.is_empty() {
+                exposure_timing = found.tuning.timing.map(exposure_timing_of);
+                if slot.test_pattern_labels().is_empty() && !found.tuning.test_patterns.is_empty() {
                     slot.set_test_pattern_labels(found.tuning.test_patterns);
                 }
             }
@@ -963,6 +980,7 @@ fn open<R>(
                     .with_controls(initial)
                     .with_flips(flips.0, flips.1)
                     .with_test_pattern(test_pattern)
+                    .with_exposure_timing(exposure_timing)
                     .with_selection_sink(choices.clone())
                     .with_exposure_sink(exposure_sink.clone())
             };

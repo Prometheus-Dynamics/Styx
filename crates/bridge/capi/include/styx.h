@@ -199,7 +199,7 @@ typedef struct styx_open_options {
 
 /* The metadata record's length in this library (styx-controls WIRE_BYTES). styx_frame_metadata_size
  * reports the same number at run time: allocate from that, not from this define. */
-#define STYX_METADATA_BYTES 410
+#define STYX_METADATA_BYTES 418
 
 /* Memory kinds, as styx_frame_info.memory_kind and styx_frame_fd's kind. */
 #define STYX_MEMORY_HOST 0
@@ -370,7 +370,7 @@ styx_status styx_frame_plane(const styx_frame *frame, uint32_t index, styx_plane
 /* The size of the metadata record: what styx_frame_metadata writes. Thread-safe. */
 styx_status styx_frame_metadata_size(size_t *len);
 
-/* The metadata record in styx-controls' wire form (STYX_METADATA_BYTES long, version 3). buf must
+/* The metadata record in styx-controls' wire form (STYX_METADATA_BYTES long, version 4). buf must
  * hold it whole, or the call is STYX_E_INVALID; *len receives the record's length in any case.
  * Thread-safe with other frames. */
 styx_status styx_frame_metadata(const styx_frame *frame, uint8_t *buf, size_t cap, size_t *len);

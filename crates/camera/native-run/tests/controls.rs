@@ -141,3 +141,102 @@ fn controls_must_be_configured() {
     drop(client);
     drop(sim);
 }
+
+/// With the sensor's timing facts, each frame's time is its exposure's middle: the lease's time,
+/// the metadata's `sensor_timestamp_ns` and its `Exposure` hop agree, `Sensor` keeps the
+/// receiver's stamp, and the step between them is half the exposure in force plus the fixed
+/// delay, so it follows an exposure change on the frame the change lands on. Without the facts the
+/// frame's time is the receiver's stamp.
+#[test]
+fn with_the_sensor_s_timing_each_frame_s_time_is_its_exposure_s_middle() {
+    use styx_controls::Hop;
+    use styx_native_run::{ExposureTiming, Shutter};
+
+    const DELAY_NS: u32 = 1_000;
+    let timing = ExposureTiming {
+        shutter: Shutter::Global,
+        exposure_end_lines: 0,
+        stamp_delay_ns: DELAY_NS,
+    };
+    let sim = start();
+    let client = Client::connect(sim.socket(), "styx-native-run-test").expect("connect");
+    let found = styx_native::discover(&client).expect("discover");
+    let camera = &found.cameras[0];
+    let clock = SystemClock::default();
+    for with_timing in [true, false] {
+        let mut session = Session::new(&client, camera, request(), Policy::default(), &clock)
+            .with_controls(START)
+            .with_exposure_timing(with_timing.then_some(timing));
+        session.start().expect("start");
+        const STEP_US: u32 = 12_000;
+        let (mut seen, mut target, mut offsets) = (0, None, Vec::new());
+        while seen < 30 {
+            let Some(lease) = session
+                .next_frame(Duration::from_millis(500))
+                .expect("next_frame")
+            else {
+                continue;
+            };
+            let id = lease.id();
+            if target.is_none() && id >= 5 {
+                session
+                    .request_controls(&[Update {
+                        control: Control::Exposure,
+                        value: ControlValue::Manual(STEP_US),
+                        frame: id + 6,
+                    }])
+                    .expect("request accepted");
+                target = Some(id + 6);
+            }
+            let meta = lease.meta();
+            let stamp = meta
+                .hops
+                .get(Hop::Sensor)
+                .expect("the receiver's own stamp");
+            if with_timing {
+                let middle = meta.hops.get(Hop::Exposure).expect("an exposure stamp");
+                assert_eq!(lease.timestamp_ns(), middle, "frame {id}: the lease's time");
+                assert_eq!(
+                    meta.sensor_timestamp_ns, middle,
+                    "frame {id}: the metadata's"
+                );
+                let offset = meta.exposure_offset_ns().expect("an offset");
+                assert_eq!(i128::from(stamp) - i128::from(middle), i128::from(offset));
+                // Half the exposure in force (its code, not the rounded microseconds: within
+                // half a microsecond's half) and the fixed delay.
+                let want = i64::from(meta.exposure_us) * 500 + i64::from(DELAY_NS);
+                assert!(
+                    (offset - want).abs() <= 500,
+                    "frame {id}: offset {offset} ns for {} us exposed",
+                    meta.exposure_us
+                );
+                offsets.push((id, meta.exposure_us, offset));
+            } else {
+                assert_eq!(meta.hops.get(Hop::Exposure), None, "frame {id}: no timing");
+                assert_eq!(meta.exposure_offset_ns(), None);
+                assert_eq!(
+                    lease.timestamp_ns(),
+                    stamp,
+                    "frame {id}: the receiver's stamp"
+                );
+                assert_eq!(meta.sensor_timestamp_ns, stamp);
+            }
+            drop(lease);
+            seen += 1;
+        }
+        if with_timing {
+            let t = target.expect("requested");
+            let before = offsets.iter().filter(|o| o.0 < t).map(|o| o.2).max();
+            let after = offsets.iter().filter(|o| o.1 == STEP_US).map(|o| o.2).min();
+            let (before, after) = (before.expect("frames before"), after.expect("frames after"));
+            // 8 ms to 12 ms of exposure moves the middle 2 ms further back.
+            assert!(
+                (after - before - 2_000_000).abs() <= 1_000,
+                "the step follows the exposure: {offsets:?}"
+            );
+        }
+        session.stop().expect("stop");
+    }
+    drop(client);
+    drop(sim);
+}

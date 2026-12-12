@@ -617,3 +617,71 @@ fn a_camera_given_back_runs_as_the_config_starts_it() {
     });
     fixture.service.shutdown();
 }
+
+/// A native camera whose tuning names the sensor's timing (`[timing]`) publishes each frame at the
+/// middle of its exposure: the frame's time, the metadata's time and its `Exposure` stamp agree,
+/// and the step back from the receiver's stamp is half the exposure in force plus the stamp delay.
+#[test]
+fn a_camera_whose_tuning_names_the_sensor_timing_publishes_frames_at_their_exposure_middle() {
+    use styx_controls::{FrameMetadata, Hop};
+    let dir = tempfile::Builder::new()
+        .prefix("styx-mode-timing-")
+        .tempdir()
+        .expect("a scratch folder");
+    let tuning_dir = dir.path().join("tuning");
+    std::fs::create_dir(&tuning_dir).expect("a tuning folder");
+    std::fs::write(
+        tuning_dir.join("timed.toml"),
+        "[timing]\nshutter = \"global\"\nstamp_delay_ns = 2000\n",
+    )
+    .expect("a tuning file");
+    let sim = daemon();
+    let lemnos_socket = sim.socket().to_path_buf();
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\ntuning_dirs = [\"{}\"]\n\
+         [camera.\"{CAM}\"]\nfps_milli = 60000\ntuning = \"timed.toml\"\n",
+        dir.path().display(),
+        lemnos_socket.display(),
+        tuning_dir.display(),
+    );
+    let deps = Deps {
+        clock: Arc::new(SystemClock::default()),
+        listers: Listers {
+            native: Arc::new(styx_service::Daemon::new(lemnos_socket)),
+            libcamera: Arc::new(NoLister),
+            v4l2: Arc::new(NoLister),
+        },
+        outlets: Arc::new(Discard),
+    };
+    let service = Service::start(Config::parse(&text).expect("config"), deps).expect("service");
+    let fixture = Fixture { service, dir, sim };
+    wait_until("the camera streams", || {
+        fixture
+            .status()
+            .is_some_and(|l| field(&l, "state") == Some("streaming"))
+            && fixture.frames() > 0
+    });
+    let mut reader = fixture.reader();
+    let mut checked = 0;
+    let deadline = Instant::now() + WAIT;
+    while checked < 10 {
+        assert!(Instant::now() < deadline, "no frames in time");
+        let Some(frame) = reader.next_frame().expect("the reader") else {
+            let _ = reader.wait(Some(Duration::from_millis(5)));
+            continue;
+        };
+        let meta = FrameMetadata::from_bytes(frame.user()).expect("a metadata blob");
+        let middle = meta.hops.get(Hop::Exposure).expect("an exposure stamp");
+        assert_eq!(frame.lease().timestamp_ns(), middle, "the frame's time");
+        assert_eq!(meta.sensor_timestamp_ns, middle, "the metadata's time");
+        let offset = meta.exposure_offset_ns().expect("an offset");
+        let want = i64::from(meta.exposure_us) * 500 + 2_000;
+        assert!(
+            (offset - want).abs() <= 500,
+            "offset {offset} ns for {} us exposed",
+            meta.exposure_us
+        );
+        checked += 1;
+    }
+    fixture.service.shutdown();
+}

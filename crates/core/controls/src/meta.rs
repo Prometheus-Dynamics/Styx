@@ -3,10 +3,11 @@
 use crate::control::{Control, ControlValue, Rect};
 
 /// Version of the metadata's byte layout (see [`FrameMetadata::to_bytes`]). Version 2 adds the
-/// achieved frame rate at the end, version 3 the hop stamps ([`FrameHops`]) after it.
-/// [`FrameMetadata::from_bytes`] reads versions 1 and 2 too (their frames have no hop stamps, and
-/// version 1's no achieved rate: 0), and refuses any other.
-pub const WIRE_VERSION: u8 = 3;
+/// achieved frame rate at the end, version 3 the hop stamps ([`FrameHops`]) after it, version 4
+/// the [`Hop::Exposure`] stamp after those. [`FrameMetadata::from_bytes`] reads versions 1 to 3
+/// too (version 3's frames have no exposure stamp, version 2's no hop stamps, and version 1's no
+/// achieved rate: 0), and refuses any other.
+pub const WIRE_VERSION: u8 = 4;
 
 /// Bytes of one control's value on the wire: a tag, then 17 bytes of payload.
 const VALUE_BYTES: usize = 18;
@@ -14,13 +15,24 @@ const VALUE_BYTES: usize = 18;
 pub const WIRE_BYTES_V1: usize = 32 + Control::COUNT * VALUE_BYTES;
 /// Bytes of a version 2 blob: the length [`FrameMetadata::from_bytes`] still reads.
 pub const WIRE_BYTES_V2: usize = WIRE_BYTES_V1 + 4;
-/// Bytes of [`FrameMetadata::to_bytes`]'s output, and the length of a version 3 blob.
+/// Bytes of a version 3 blob (four hop stamps): the length [`FrameMetadata::from_bytes`] still reads.
+pub const WIRE_BYTES_V3: usize = WIRE_BYTES_V2 + 4 * 8;
+/// Bytes of [`FrameMetadata::to_bytes`]'s output, and the length of a version 4 blob.
 pub const WIRE_BYTES: usize = WIRE_BYTES_V2 + HOP_COUNT * 8;
 
 /// A step a frame passes between the sensor and its readers, each stamped once in its metadata
 /// ([`FrameHops`]) on `CLOCK_MONOTONIC`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hop {
+    /// The middle of the frame's exposure, worked out from the sensor's timing as it was set for
+    /// the frame (native: the exposure in force, the line time, the readout and where the
+    /// receiver's stamp falls in it; see `styx-native-controls`' `ExposureTiming`). When present it
+    /// is also the frame's time ([`FrameMetadata::sensor_timestamp_ns`] and the lease's), and
+    /// [`Hop::Sensor`] keeps the receiver's own stamp: [`FrameMetadata::exposure_offset_ns`] is
+    /// the difference. Absent when the backend does not know where the exposure sits; then the
+    /// frame's time is the backend's stamp as given. On a rolling-shutter sensor it is the middle
+    /// row's exposure middle.
+    Exposure,
     /// The sensor's time for the frame, as the backend gives it (native: the receiver's stamp,
     /// V4L2: the driver's monotonic stamp, libcamera: `SensorTimestamp`). Absent when the backend
     /// has no time of its own for the frame (a stamp on arrival is not one).
@@ -34,25 +46,33 @@ pub enum Hop {
 }
 
 /// Hops in a [`FrameHops`].
-pub const HOP_COUNT: usize = 4;
+pub const HOP_COUNT: usize = 5;
 
 impl Hop {
-    /// Every hop, in the order a frame passes them.
-    pub const ALL: [Self; HOP_COUNT] = [Self::Sensor, Self::Dequeued, Self::IspDone, Self::Queued];
+    /// Every hop, in the order a frame passes them (the exposure first).
+    pub const ALL: [Self; HOP_COUNT] = [
+        Self::Exposure,
+        Self::Sensor,
+        Self::Dequeued,
+        Self::IspDone,
+        Self::Queued,
+    ];
 
-    /// The hop's position in [`Hop::ALL`] and on the wire.
+    /// The hop's position on the wire and in a [`FrameHops`]: the order the hops were added in
+    /// (version 3's four, then version 4's [`Hop::Exposure`]), not [`Hop::ALL`]'s.
     pub const fn index(self) -> usize {
         match self {
             Self::Sensor => 0,
             Self::Dequeued => 1,
             Self::IspDone => 2,
             Self::Queued => 3,
+            Self::Exposure => 4,
         }
     }
 
     /// Stamps this hop at `ns` in `blob`, a [`FrameMetadata::to_bytes`] output, in place: for a
     /// stamp taken after the blob was written (the service's `Queued`, per output). Does nothing to
-    /// a blob that is not a version 3 one.
+    /// a blob that is not a version 4 one.
     pub fn stamp(self, blob: &mut [u8], ns: u64) {
         if blob.len() == WIRE_BYTES && blob[0] == WIRE_VERSION {
             let at = WIRE_BYTES_V2 + self.index() * 8;
@@ -60,9 +80,10 @@ impl Hop {
         }
     }
 
-    /// The name a tool gives it (`sensor`, `dequeued`, `isp_done`, `queued`).
+    /// The name a tool gives it (`exposure`, `sensor`, `dequeued`, `isp_done`, `queued`).
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Exposure => "exposure",
             Self::Sensor => "sensor",
             Self::Dequeued => "dequeued",
             Self::IspDone => "isp_done",
@@ -192,6 +213,16 @@ impl FrameMetadata {
     pub const fn control(&self, control: Control) -> ControlValue {
         self.controls[control.index()]
     }
+
+    /// How far the frame's time was moved back from the receiver's stamp to the middle of its
+    /// exposure, in nanoseconds: [`Hop::Sensor`] less [`Hop::Exposure`]. Negative where the
+    /// exposure's middle is after the stamp (a rolling shutter's short exposure). `None` when
+    /// either stamp is absent: the frame's time is then the backend's stamp as given.
+    pub fn exposure_offset_ns(&self) -> Option<i64> {
+        let sensor = i128::from(self.hops.get(Hop::Sensor)?);
+        let exposure = i128::from(self.hops.get(Hop::Exposure)?);
+        i64::try_from(sensor - exposure).ok()
+    }
 }
 
 impl FrameMetadata {
@@ -204,7 +235,8 @@ impl FrameMetadata {
     /// (present byte, then u32), then each control in [`Control::index`] order as a tag (0 auto,
     /// 1 manual, 2 flag, 3 crop) and 17 bytes of payload (a u32, a flag byte, or a crop's present
     /// byte and four u32s), zero where unused; then (version 2) the achieved frame rate (u32); then
-    /// (version 3) each hop stamp in [`Hop::ALL`] order (u64, 0 when absent).
+    /// each hop stamp in [`Hop::index`] order (u64, 0 when absent): version 3's four, then
+    /// (version 4) [`Hop::Exposure`].
     pub fn to_bytes(&self, out: &mut [u8]) -> usize {
         let Some(out) = out.get_mut(..WIRE_BYTES) else {
             return 0;
@@ -256,8 +288,9 @@ impl FrameMetadata {
         WIRE_BYTES
     }
 
-    /// Reads metadata written by [`FrameMetadata::to_bytes`], version 3, or versions 2 and 1 (whose
-    /// frames have no hop stamps, and version 1's no achieved rate: `achieved_fps_milli` is 0).
+    /// Reads metadata written by [`FrameMetadata::to_bytes`], version 4, or versions 3 to 1 (version
+    /// 3's frames have no exposure stamp, version 2's no hop stamps, and version 1's no achieved
+    /// rate: `achieved_fps_milli` is 0).
     /// `None` for another length, another
     /// version, a made-by byte this version does not know ([`MadeBy`]), or a tag or flag this
     /// version does not know.
@@ -268,12 +301,20 @@ impl FrameMetadata {
             ))
         };
         let mut hops = FrameHops::default();
+        let mut read_hops = |count: usize| -> Option<()> {
+            for (k, ns) in hops.ns.iter_mut().enumerate().take(count) {
+                let at = WIRE_BYTES_V2 + k * 8;
+                *ns = u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?);
+            }
+            Some(())
+        };
         let achieved_fps_milli: u32 = match (bytes.len(), bytes.first()) {
             (WIRE_BYTES, Some(&WIRE_VERSION)) => {
-                for (k, ns) in hops.ns.iter_mut().enumerate() {
-                    let at = WIRE_BYTES_V2 + k * 8;
-                    *ns = u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?);
-                }
+                read_hops(HOP_COUNT)?;
+                achieved()?
+            }
+            (WIRE_BYTES_V3, Some(&3)) => {
+                read_hops(4)?;
                 achieved()?
             }
             (WIRE_BYTES_V2, Some(&2)) => achieved()?,
@@ -409,7 +450,61 @@ mod wire_tests {
         Hop::Queued.stamp(&mut short, 1);
         assert_eq!(short, [0; 8]);
         let names: [&str; HOP_COUNT] = Hop::ALL.map(Hop::name);
-        assert_eq!(names, ["sensor", "dequeued", "isp_done", "queued"]);
+        assert_eq!(
+            names,
+            ["exposure", "sensor", "dequeued", "isp_done", "queued"]
+        );
+    }
+
+    #[test]
+    fn the_exposure_stamp_round_trips_and_gives_the_offset_from_the_sensor_stamp() {
+        let mut meta = sample();
+        assert_eq!(
+            meta.exposure_offset_ns(),
+            None,
+            "no exposure stamp: no offset"
+        );
+        meta.hops.set(Hop::Exposure, 400);
+        meta.sensor_timestamp_ns = 400;
+        let mut out = [0_u8; WIRE_BYTES];
+        assert_eq!(meta.to_bytes(&mut out), WIRE_BYTES);
+        let read = FrameMetadata::from_bytes(&out).expect("reads");
+        assert_eq!(read, meta);
+        assert_eq!(read.hops.get(Hop::Exposure), Some(400));
+        assert_eq!(read.exposure_offset_ns(), Some(600));
+        // A rolling shutter's short exposure: the middle after the stamp.
+        meta.hops.set(Hop::Exposure, 1_250);
+        assert_eq!(meta.exposure_offset_ns(), Some(-250));
+        // The service's late stamp lands in its own place on a version 4 blob.
+        Hop::Exposure.stamp(&mut out, 500);
+        let read = FrameMetadata::from_bytes(&out).expect("reads");
+        assert_eq!(read.hops.get(Hop::Exposure), Some(500));
+        assert_eq!(read.hops.get(Hop::Queued), Some(4_000));
+    }
+
+    #[test]
+    fn a_version_three_blob_still_reads_with_its_four_hops_and_no_exposure_stamp() {
+        let mut meta = sample();
+        meta.hops.set(Hop::Exposure, 400);
+        let mut v4 = [0_u8; WIRE_BYTES];
+        meta.to_bytes(&mut v4);
+        let mut v3 = v4[..WIRE_BYTES_V3].to_vec();
+        v3[0] = 3;
+        let read = FrameMetadata::from_bytes(&v3).expect("version 3 reads");
+        let mut want = meta;
+        want.hops.set(Hop::Exposure, 0);
+        assert_eq!(read, want);
+        assert_eq!(read.exposure_offset_ns(), None);
+        // A version 3 byte on a version 4 length, and the other way round, are refused, and the
+        // service's late stamp leaves a version 3 blob alone.
+        let mut wrong = v4;
+        wrong[0] = 3;
+        assert_eq!(FrameMetadata::from_bytes(&wrong), None);
+        let before = v3.clone();
+        Hop::Queued.stamp(&mut v3, 9);
+        assert_eq!(v3, before);
+        v3[0] = WIRE_VERSION;
+        assert_eq!(FrameMetadata::from_bytes(&v3), None);
     }
 
     #[test]

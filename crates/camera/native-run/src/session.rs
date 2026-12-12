@@ -15,7 +15,9 @@ use styx_lemnos::{
     Carried, Event as FrameEvent, Geometry, LayoutRefusal, StreamEnd, open_frames_at,
 };
 use styx_native::Camera;
-use styx_native_controls::{ExposureReport, FrameRate, Initial, Landings, NativeControls, Ranges};
+use styx_native_controls::{
+    ExposureReport, ExposureTiming, FrameRate, Initial, Landings, NativeControls, Ranges,
+};
 
 use crate::backoff::{AutoOff, Policy};
 use crate::clock::Clock;
@@ -457,6 +459,9 @@ pub struct Session<'a, C: Clock> {
     test_pattern: u16,
     /// Horizontal and vertical flip flags asked for, written at each start when supported.
     flips: (bool, bool),
+    /// Where the sensor's exposure sits against the receiver's stamp, given to each run's controls
+    /// ([`Session::with_exposure_timing`]).
+    exposure_timing: Option<ExposureTiming>,
 }
 
 /// A dropped session stops its devices. Its frames are released with the stream.
@@ -508,6 +513,7 @@ impl<'a, C: Clock> Session<'a, C> {
             exposure_sent: None,
             test_pattern: 0,
             flips: (false, false),
+            exposure_timing: None,
         }
     }
 
@@ -549,6 +555,18 @@ impl<'a, C: Clock> Session<'a, C> {
     #[must_use]
     pub fn with_controls(mut self, initial: Initial) -> Self {
         self.settings = Some(initial);
+        self
+    }
+
+    /// Sets where the sensor's exposure sits against the receiver's frame-start stamp (the
+    /// sensor's timing facts). With it, each frame whose time is the receiver's own takes the middle
+    /// of its exposure as its time: the lease's time and the metadata's `sensor_timestamp_ns` and
+    /// [`Hop::Exposure`] are that middle, and [`Hop::Sensor`] keeps the receiver's stamp, so the
+    /// metadata's `exposure_offset_ns` is the step. Without it (`None`, the default) the frame's
+    /// time is the receiver's stamp.
+    #[must_use]
+    pub fn with_exposure_timing(mut self, timing: Option<ExposureTiming>) -> Self {
+        self.exposure_timing = timing;
         self
     }
 
@@ -781,8 +799,8 @@ impl<'a, C: Clock> Session<'a, C> {
                         Ok(Event::Idle)
                     }
                     Ok(()) => {
-                        let mut metadata: FrameMetadata =
-                            running.controls.metadata(id, timestamp_ns);
+                        let (mut metadata, offset): (FrameMetadata, _) =
+                            running.controls.metadata_and_offset(id, timestamp_ns);
                         if running.flips_supported {
                             metadata.controls[styx_controls::Control::HFlip.index()] =
                                 styx_controls::ControlValue::Flag(self.flips.0);
@@ -790,14 +808,32 @@ impl<'a, C: Clock> Session<'a, C> {
                                 styx_controls::ControlValue::Flag(self.flips.1);
                         }
                         // The receiver's own time is the sensor's; a time stamped on arrival is not.
+                        // From the receiver's frame-start stamp and the sensor's timing, the frame's
+                        // time becomes its exposure's middle; `Sensor` keeps the stamp.
+                        let mut moved = None;
                         if running.frames.time_from_producer() {
                             metadata.hops.set(Hop::Sensor, timestamp_ns);
+                            if let Some(offset) = offset {
+                                let middle = timestamp_ns.saturating_add_signed(-offset);
+                                metadata.sensor_timestamp_ns = middle;
+                                metadata.hops.set(Hop::Exposure, middle);
+                                moved = Some(middle);
+                            }
                         }
                         metadata
                             .hops
                             .set(Hop::Dequeued, styx_lemnos::monotonic_ns());
                         if let Some(meta) = lease.meta_mut() {
                             *meta = metadata;
+                        }
+                        // The lease's time follows (the session hands the frame out only now, so
+                        // it is still the one holder; a share elsewhere keeps the stamp).
+                        if let Some(middle) = moved {
+                            let entry = styx_frame::FrameEntry {
+                                timestamp_ns: middle,
+                                ..*lease.entry()
+                            };
+                            let _ = lease.set_entry(entry);
                         }
                         // The driver's report at this frame may show a landing (or a clamp) that no
                         // request announced: the status hears of it here.
@@ -1330,8 +1366,9 @@ impl<'a, C: Clock> Session<'a, C> {
         if initial.frame_rate_milli == 0 {
             initial.frame_rate_milli = selection.achieved_fps_milli;
         }
-        let controls =
+        let mut controls =
             NativeControls::new(&mode, initial).map_err(|e| Fault::Config(Error::Controls(e)))?;
+        controls.set_exposure_timing(self.exposure_timing);
 
         refused(
             retry_busy(&self.stop, status_is_busy, || sensor.select_mode(index)),

@@ -13,6 +13,7 @@ use crate::clamp::{Clamp, ClampReason, ExposureReport};
 use crate::error::{Error, Limit};
 use crate::gain;
 use crate::schedule::Lane;
+use crate::timing::ExposureTiming;
 use crate::units;
 
 /// Lane indices: exposure, analogue gain, frame length (the frame rate's form on the sensor).
@@ -141,6 +142,9 @@ pub struct NativeControls {
     frame_posts: bool,
     /// The values the camera started with: its defaults.
     initial: Initial,
+    /// Where the sensor's exposure sits against the receiver's stamp, when known: then
+    /// [`NativeControls::exposure_offset_ns`] gives each frame's offset.
+    timing: Option<ExposureTiming>,
 }
 
 /// The ranges this camera's mode gives its controls, in styx-controls units: read off the mode the
@@ -193,6 +197,8 @@ struct Limits {
     /// every rate and frame length is the contract's with this offset, so a frame's period is
     /// `lines × line_time_ps + frame_offset_ps`.
     frame_offset_ps: u64,
+    /// The mode's readout span (the contract's `readout_ps`): `active lines × line time`.
+    readout_ps: u64,
     fraction_bits: u8,
     /// The analogue gain's codes and law (the contract's `GainRange`).
     gain: GainRange,
@@ -357,6 +363,7 @@ impl NativeControls {
         let limits = Limits {
             line_time_ps: mode.line_time_ps,
             frame_offset_ps: mode.frame_offset_ps,
+            readout_ps: mode.readout_ps,
             fraction_bits: mode.exposure_fraction_bits,
             gain: mode.analogue_gain,
             fl_min: mode.frame_length_min,
@@ -397,6 +404,7 @@ impl NativeControls {
             frame_posts: true,
             initial,
             limits,
+            timing: None,
         })
     }
 
@@ -1036,46 +1044,23 @@ impl NativeControls {
     /// that report; otherwise (no report, or a frame not yet started) they come from what was posted
     /// and the delays.
     pub fn metadata(&self, frame: u64, sensor_timestamp_ns: u64) -> FrameMetadata {
-        let (exposure_code, gain_code, fl) = (
-            self.lanes[EXPOSURE].value_at(frame),
+        self.metadata_and_offset(frame, sensor_timestamp_ns).0
+    }
+
+    /// [`NativeControls::metadata`] and [`NativeControls::exposure_offset_ns`] for `frame` at
+    /// once, reading the frame's report once.
+    pub fn metadata_and_offset(
+        &self,
+        frame: u64,
+        sensor_timestamp_ns: u64,
+    ) -> (FrameMetadata, Option<i64>) {
+        let (gain_code, fl) = (
             self.lanes[GAIN].value_at(frame),
             self.lanes[FRAME_LENGTH].value_at(frame),
         );
-        // The newest report at or before the frame: the report is read only when something can
-        // have changed (see `report_due`), so a frame without its own read has the last one, for
-        // each control nothing has landed on since.
-        let report =
-            self.reports
-                .iter()
-                .rev()
-                .find(|&&(f, _)| f <= frame)
-                .map(|&(read, in_force)| {
-                    let same = |lane: usize| {
-                        self.lanes[lane].value_at(read) == self.lanes[lane].value_at(frame)
-                    };
-                    InForce {
-                        exposure_lines: in_force.exposure_lines.filter(|_| same(EXPOSURE)),
-                        analogue_gain: in_force.analogue_gain.filter(|_| same(GAIN)),
-                        frame_length: in_force.frame_length.filter(|_| same(FRAME_LENGTH)),
-                        clamped: in_force.clamped,
-                    }
-                });
-        // The scheduled exposure is exact. The driver reports whole lines: where its report names the
-        // scheduled line, the exact value stands (the line is the same); where it names another, a
-        // clamp, the driver's line is the value in force.
-        // With no report of it (none read yet, or the exposure still on its way when it was
-        // read), the scheduled code as the driver applies it: a start-up value is posted as asked
-        // and the driver fits it to the frame, so it never reads longer than the frame holds.
-        let exposure_us = match report.and_then(|r| r.exposure_lines) {
-            Some(lines) if lines != exposure_code >> self.limits.fraction_bits => {
-                self.limits.exposure_us_of_lines(lines)
-            }
-            _ => {
-                let lines = report.and_then(|r| r.frame_length).unwrap_or(fl);
-                self.limits
-                    .exposure_us(self.limits.fit_exposure(exposure_code, lines))
-            }
-        };
+        let report = self.report_at(frame);
+        let exposure_code = self.exposure_code_at(frame, report);
+        let exposure_us = self.limits.exposure_us(exposure_code);
         let (gain_milli, fl) = match report {
             Some(in_force) => (
                 in_force.analogue_gain.map_or_else(
@@ -1093,7 +1078,7 @@ impl NativeControls {
         controls[Control::Exposure.index()] = ControlValue::Manual(exposure_us);
         controls[Control::Gain.index()] = ControlValue::Manual(gain_milli);
         controls[Control::FrameRate.index()] = ControlValue::Manual(self.limits.rate_of(fl));
-        FrameMetadata {
+        let meta = FrameMetadata {
             controls,
             sensor_timestamp_ns,
             exposure_us,
@@ -1103,6 +1088,81 @@ impl NativeControls {
             colour_temperature_k: None,
             achieved_fps_milli: self.limits.rate_of(fl),
             hops: FrameHops::default(),
+        };
+        (meta, self.offset_of(exposure_code))
+    }
+
+    /// Sets where the sensor's exposure sits against the receiver's stamp (the sensor's
+    /// `[timing]` facts), or forgets it (`None`): [`NativeControls::exposure_offset_ns`] answers
+    /// only with it.
+    pub fn set_exposure_timing(&mut self, timing: Option<ExposureTiming>) {
+        self.timing = timing;
+    }
+
+    /// How far before the receiver's frame-start stamp the middle of `frame`'s exposure is, in
+    /// nanoseconds (negative: after it), from the exposure in force on the frame (as
+    /// [`NativeControls::metadata`] reads it, in whole codes, not rounded to microseconds), the
+    /// mode's line time and readout, and the sensor's timing facts. `None` without the facts
+    /// ([`NativeControls::set_exposure_timing`]). Plain arithmetic: no allocation.
+    pub fn exposure_offset_ns(&self, frame: u64) -> Option<i64> {
+        self.timing?;
+        self.offset_of(self.exposure_code_at(frame, self.report_at(frame)))
+    }
+
+    /// The exposure offset for an exposure code in force, with the timing facts.
+    fn offset_of(&self, code: u32) -> Option<i64> {
+        let timing = self.timing?;
+        let l = &self.limits;
+        let exposure_ps =
+            (u128::from(code) * u128::from(l.line_time_ps)) >> u32::from(l.fraction_bits);
+        Some(timing.offset_ns(
+            u64::try_from(exposure_ps).unwrap_or(u64::MAX),
+            l.line_time_ps,
+            l.readout_ps,
+        ))
+    }
+
+    /// The newest report at or before `frame`, with each field kept only where nothing has landed
+    /// on its control since the report was read.
+    fn report_at(&self, frame: u64) -> Option<InForce> {
+        // The newest report at or before the frame: the report is read only when something can
+        // have changed (see `report_due`), so a frame without its own read has the last one, for
+        // each control nothing has landed on since.
+        self.reports
+            .iter()
+            .rev()
+            .find(|&&(f, _)| f <= frame)
+            .map(|&(read, in_force)| {
+                let same = |lane: usize| {
+                    self.lanes[lane].value_at(read) == self.lanes[lane].value_at(frame)
+                };
+                InForce {
+                    exposure_lines: in_force.exposure_lines.filter(|_| same(EXPOSURE)),
+                    analogue_gain: in_force.analogue_gain.filter(|_| same(GAIN)),
+                    frame_length: in_force.frame_length.filter(|_| same(FRAME_LENGTH)),
+                    clamped: in_force.clamped,
+                }
+            })
+    }
+
+    /// The exposure code in force on `frame` given its `report` ([`NativeControls::report_at`]).
+    fn exposure_code_at(&self, frame: u64, report: Option<InForce>) -> u32 {
+        let exposure_code = self.lanes[EXPOSURE].value_at(frame);
+        let fl = self.lanes[FRAME_LENGTH].value_at(frame);
+        // The scheduled exposure is exact. The driver reports whole lines: where its report names the
+        // scheduled line, the exact value stands (the line is the same); where it names another, a
+        // clamp, the driver's line is the value in force.
+        // With no report of it (none read yet, or the exposure still on its way when it was
+        // read), the scheduled code as the driver applies it: a start-up value is posted as asked
+        // and the driver fits it to the frame, so it never reads longer than the frame holds.
+        match report.and_then(|r| r.exposure_lines) {
+            Some(lines) if lines != exposure_code >> self.limits.fraction_bits => {
+                u32::try_from(u64::from(lines) << self.limits.fraction_bits).unwrap_or(u32::MAX)
+            }
+            _ => {
+                let lines = report.and_then(|r| r.frame_length).unwrap_or(fl);
+                self.limits.fit_exposure(exposure_code, lines)
+            }
         }
     }
 

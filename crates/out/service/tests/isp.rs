@@ -22,7 +22,7 @@ use lemnos_client::{Client, RemoteCaller};
 use lemnos_contract_camera_isp::{CameraIsp, IspInput, IspOutput};
 use lemnos_contract_camera_receiver::BayerOrder;
 use lemnos_core::Bound;
-use styx_controls::{FrameMetadata, HOP_COUNT, Hop, MadeBy};
+use styx_controls::{FrameMetadata, Hop, MadeBy};
 use styx_format::FourCc;
 use styx_native_run::Clock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
@@ -1000,10 +1000,16 @@ fn next_raw(reader: &mut Reader) -> styx_socket::Frame {
     }
 }
 
-/// The hop stamps of a published frame's metadata, in [`Hop::ALL`] order.
-fn hops(frame: &styx_socket::Frame) -> [Option<u64>; HOP_COUNT] {
+/// The stamps of the steps a published frame passed from the receiver on (every hop but
+/// [`Hop::Exposure`], which the rig's camera has no timing for), in order.
+fn hops(frame: &styx_socket::Frame) -> [Option<u64>; 4] {
     let meta = FrameMetadata::from_bytes(frame.user()).expect("a version 3 metadata blob");
-    Hop::ALL.map(|hop| meta.hops.get(hop))
+    assert_eq!(
+        meta.hops.get(Hop::Exposure),
+        None,
+        "no timing: no exposure stamp"
+    );
+    [Hop::Sensor, Hop::Dequeued, Hop::IspDone, Hop::Queued].map(|hop| meta.hops.get(hop))
 }
 
 /// The next frame on `reader`, held, waiting up to five seconds.

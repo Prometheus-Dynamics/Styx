@@ -80,6 +80,40 @@ pub struct Tuning {
     /// Autofocus (cameras with a focus lens; the generic defaults without a section).
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub af: Option<AfTuning>,
+    /// Where the sensor's exposure sits against the receiver's frame-start stamp: with it a native
+    /// camera's frame time is its exposure's middle. Without it the frame time is the stamp.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub timing: Option<TimingTuning>,
+}
+
+/// How the sensor's rows are exposed (the `[timing]` section's `shutter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum ShutterTuning {
+    /// Every row exposed together, then read out line by line.
+    Global,
+    /// Each row's exposure ends as that row is read.
+    Rolling,
+}
+
+/// The sensor's timing facts, `[timing]`: chip facts, not taste. A native camera's frame time
+/// moves from the receiver's frame-start stamp to the middle of the frame's exposure by
+/// `exposure / 2 + exposure_end_lines × line time + stamp_delay_ns` (global shutter) or
+/// `exposure / 2 − readout / 2 + stamp_delay_ns` (rolling: the middle row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
+pub struct TimingTuning {
+    /// The shutter.
+    pub shutter: ShutterTuning,
+    /// Global shutter: whole lines from the end of the exposure to the first line's readout.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exposure_end_lines: u32,
+    /// How long after the first line's readout began the receiver stamps the frame, in
+    /// nanoseconds (the frame-start packet's way and the interrupt).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stamp_delay_ns: u32,
 }
 
 impl Tuning {
