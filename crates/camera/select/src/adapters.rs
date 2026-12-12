@@ -169,6 +169,15 @@ fn native_controls(
 }
 
 impl<C: Clock> Capture for NativeCapture<'_, C> {
+    fn set_phase_target(&mut self, target: Option<crate::PhaseTarget>) -> Result<(), CaptureError> {
+        self.session.set_phase_target(target);
+        Ok(())
+    }
+
+    fn phase_status(&self) -> Option<crate::PhaseStatus> {
+        Some(self.session.phase_status())
+    }
+
     fn lemnos_skipped(&self) -> u64 {
         self.session.skipped()
     }

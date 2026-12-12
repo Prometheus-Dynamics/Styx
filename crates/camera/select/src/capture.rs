@@ -10,6 +10,7 @@ use std::time::Duration;
 use styx_controls::{FrameMetadata, Update};
 use styx_frame::FrameLease;
 use styx_lemnos::{Carried, LayoutRefusal};
+pub use styx_native_run::{PhaseState, PhaseStatus, PhaseTarget};
 
 use crate::controls::ControlsInfo;
 
@@ -206,6 +207,19 @@ pub trait Capture {
     fn set_device_real(&mut self, id: u32, value: f32) -> Result<(), CaptureError> {
         let _ = (id, value);
         Err(CaptureError::Unsupported("real device controls"))
+    }
+
+    /// Puts the camera's frames on a time grid (`reference_ns + k × period_ns`, this board's
+    /// `CLOCK_MONOTONIC`), or lets them run at their own phase (`None`): the phase lock of two
+    /// boards' cameras. The default is a backend that cannot move its frames' phase.
+    fn set_phase_target(&mut self, target: Option<PhaseTarget>) -> Result<(), CaptureError> {
+        let _ = target;
+        Err(CaptureError::Unsupported("phase lock"))
+    }
+
+    /// The phase lock's state, where the backend has one.
+    fn phase_status(&self) -> Option<PhaseStatus> {
+        None
     }
 
     /// Stops the camera. Idempotent.

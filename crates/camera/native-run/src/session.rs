@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+use crate::phase::{PhaseLock, PhaseStatus, PhaseTarget};
 use lemnos_client::{Client, RemoteCaller};
 use lemnos_contract_camera_receiver::{CameraReceiver, MAX_STREAM_NAME, Packing};
 use lemnos_contract_camera_sensor::{CameraSensor, Mode};
@@ -462,6 +463,8 @@ pub struct Session<'a, C: Clock> {
     /// Where the sensor's exposure sits against the receiver's stamp, given to each run's controls
     /// ([`Session::with_exposure_timing`]).
     exposure_timing: Option<ExposureTiming>,
+    /// The phase lock ([`Session::set_phase_target`]): off until a target is set.
+    phase: PhaseLock,
 }
 
 /// A dropped session stops its devices. Its frames are released with the stream.
@@ -514,6 +517,7 @@ impl<'a, C: Clock> Session<'a, C> {
             test_pattern: 0,
             flips: (false, false),
             exposure_timing: None,
+            phase: PhaseLock::default(),
         }
     }
 
@@ -568,6 +572,19 @@ impl<'a, C: Clock> Session<'a, C> {
     pub fn with_exposure_timing(mut self, timing: Option<ExposureTiming>) -> Self {
         self.exposure_timing = timing;
         self
+    }
+
+    /// Puts the camera's frames on `target`'s grid (stereo from two boards), or lets them run at
+    /// their own phase (`None`). Each frame whose time is the receiver's own is compared with the
+    /// grid, and single frames are lengthened or shortened by whole lines to close the error
+    /// ([`crate::phase`]). Holds across the session's restarts.
+    pub fn set_phase_target(&mut self, target: Option<PhaseTarget>) {
+        self.phase.set_target(target);
+    }
+
+    /// The phase lock's state.
+    pub fn phase_status(&self) -> PhaseStatus {
+        self.phase.status()
     }
 
     /// Sets the test pattern written at each start (`0`: none).
@@ -818,6 +835,21 @@ impl<'a, C: Clock> Session<'a, C> {
                                 metadata.sensor_timestamp_ns = middle;
                                 metadata.hops.set(Hop::Exposure, middle);
                                 moved = Some(middle);
+                            }
+                            // The phase lock steps on the frame's time (its exposure's middle
+                            // where known). A step the sensor does not take now (busy) is taken
+                            // again from the next frame's error.
+                            if let Some((frame, lines)) = self.phase.step(
+                                id,
+                                metadata.sensor_timestamp_ns,
+                                running.controls.line_time_ps(),
+                                running.controls.frame_length_delay(),
+                            ) && let Ok((landing, taken)) = running.controls.nudge_frame_length(
+                                &mut running.sensor,
+                                frame,
+                                lines,
+                            ) {
+                                self.phase.posted(landing, taken);
                             }
                         }
                         metadata

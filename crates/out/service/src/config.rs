@@ -118,6 +118,7 @@
 //! tuning = "<sensor>.toml"      # the tuning file it asks for (default: the generic one)
 //! aaa_stats_every = 4    # the loop's statistics on one frame in this many (1..=30, default 4)
 //! aaa_stats_rows = 4     # ... counted on one quad row in this many (1..=8, default 4)
+//! phase_lock = true      # `phase` may put the frames on a time grid (default false; native)
 //! ```
 //!
 //! Native cameras: `width` and `height` are the smallest mode that is acceptable, and `format` and
@@ -288,6 +289,12 @@ pub struct CameraConfig {
     /// [`StatsSampling::DEFAULT_ROWS`]; fewer where the frame has too few rows for every zone).
     #[serde(default)]
     pub aaa_stats_rows: Option<u32>,
+    /// Lets the control socket's `phase` put this camera's frames on a time grid (two boards'
+    /// stereo): single frames are lengthened or shortened by whole lines until each frame's
+    /// exposure middle falls on the grid. A native camera only. Default false: `phase` is refused
+    /// and the camera runs at its own phase.
+    #[serde(default)]
+    pub phase_lock: Option<bool>,
     /// A recording (`.styxrec`) served as this camera instead of a device: its frames, paced to
     /// their recorded spacing and stamped on the readers' `CLOCK_MONOTONIC` from when it opens,
     /// with ids from 0. A folder of JPEG images is an MJPEG camera, each image one `MJPG` frame;

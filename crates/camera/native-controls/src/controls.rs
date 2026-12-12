@@ -105,6 +105,9 @@ pub struct NativeControls {
     frame: Option<u64>,
     /// The frame rate: the request's own at first, then as the driver reports it in force.
     rate: FrameRate,
+    /// The frame length last asked for, in lines (the start's, then each frame rate request's):
+    /// what [`NativeControls::nudge_frame_length`] puts back after its one frame.
+    base_lines: u32,
     /// The exposure asked for last, in microseconds.
     exposure_requested_us: u32,
     /// The exposure the driver reports in force, in microseconds. `None` until a report says, and
@@ -388,6 +391,7 @@ impl NativeControls {
                 Lane::new(mode.frame_length_delay.into(), rate.lines),
             ],
             frame: None,
+            base_lines: rate.lines,
             rate,
             exposure_requested_us: initial.exposure_us,
             exposure_applied_us: None,
@@ -796,6 +800,7 @@ impl NativeControls {
                 _ => {
                     let frame_rate = self.limits.frame_rate(value)?;
                     asked[FRAME_LENGTH] = Some((frame, frame_rate.lines));
+                    self.base_lines = frame_rate.lines;
                     rate = Some(frame_rate);
                 }
             }
@@ -925,6 +930,65 @@ impl NativeControls {
             self.read_report(sensor, at)?;
         }
         Ok(landings)
+    }
+
+    /// Lengthens (`delta` > 0) or shortens frame `frame` by `delta` whole lines, and puts the frame
+    /// length last asked for back on the frame after it: one step of a phase lock, which moves
+    /// every later frame's start by `delta` lines. A shortening is bounded so the exposure asked
+    /// for still fits the frame (its lines and the mode's margin), and the length stays within the
+    /// mode's. Posted as a request is: now when `frame` is the frame length's delay away or less,
+    /// else ahead. Returns the frame the step lands on and the step taken in lines (0: the bounds
+    /// left none, and nothing was posted).
+    pub fn nudge_frame_length<S: CameraSensor + ?Sized>(
+        &mut self,
+        sensor: &mut S,
+        frame: u64,
+        delta: i32,
+    ) -> Result<(u64, i32), Error> {
+        let at = self.frame.ok_or(Error::NotStreaming)?;
+        let l = &self.limits;
+        let base = self.base_lines;
+        let unit = 1_u64 << l.fraction_bits;
+        let exposure_lines =
+            (u64::from(self.lanes[EXPOSURE].last_requested()) + unit - 1) >> l.fraction_bits;
+        let floor = (exposure_lines + u64::from(l.exposure_margin)).max(u64::from(l.fl_min));
+        let ceiling = if l.fl_max >= l.fl_min && l.fl_max != 0 {
+            u64::from(l.fl_max)
+        } else {
+            u64::from(u32::MAX)
+        };
+        let lines = (i64::from(base) + i64::from(delta))
+            .clamp(
+                i64::try_from(floor).unwrap_or(i64::MAX),
+                i64::try_from(ceiling).unwrap_or(i64::MAX),
+            )
+            .max(1);
+        let applied = i32::try_from(lines - i64::from(base)).unwrap_or(0);
+        if applied == 0 {
+            return Ok((frame, 0));
+        }
+        let lines = u32::try_from(lines).unwrap_or(base);
+        self.lanes[FRAME_LENGTH].insert(frame, lines);
+        self.lanes[FRAME_LENGTH].insert(frame + 1, base);
+        let delay = u64::from(self.lanes[FRAME_LENGTH].delay);
+        let actual = self.post_due(sensor, at)?;
+        self.post_ahead(sensor, at)?;
+        let landing = if frame.saturating_sub(delay) <= at {
+            actual[FRAME_LENGTH].unwrap_or(frame)
+        } else {
+            frame
+        };
+        Ok((landing, applied))
+    }
+
+    /// The mode's line time, in picoseconds.
+    pub fn line_time_ps(&self) -> u32 {
+        self.limits.line_time_ps
+    }
+
+    /// Frames from a frame length's post to the frame it shows on.
+    pub fn frame_length_delay(&self) -> u32 {
+        self.lanes[FRAME_LENGTH].delay
     }
 
     /// Posts what is due in frame `at`: for each control the latest request whose post frame has

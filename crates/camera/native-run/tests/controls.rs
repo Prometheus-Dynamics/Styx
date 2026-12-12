@@ -240,3 +240,125 @@ fn with_the_sensor_s_timing_each_frame_s_time_is_its_exposure_s_middle() {
     drop(client);
     drop(sim);
 }
+
+/// A phase target brings the frames onto its grid and holds them there: started half a period off,
+/// the session lengthens or shortens single frames by whole lines until each frame's time (its
+/// exposure's middle) is within a few lines of the grid, and the status says locked. The simulated
+/// sensor paces its frames by the frame length its registers hold, as the chip does.
+#[test]
+fn a_phase_target_brings_the_frames_onto_its_grid_and_holds_them() {
+    use styx_native_run::{ExposureTiming, PhaseState, PhaseTarget, Shutter};
+
+    let sim = start();
+    let client = Client::connect(sim.socket(), "styx-native-run-test").expect("connect");
+    let found = styx_native::discover(&client).expect("discover");
+    let camera = &found.cameras[0];
+    let clock = SystemClock::default();
+    let mut session = Session::new(&client, camera, request(), Policy::default(), &clock)
+        .with_controls(START)
+        .with_exposure_timing(Some(ExposureTiming {
+            shutter: Shutter::Global,
+            exposure_end_lines: 0,
+            stamp_delay_ns: 0,
+        }));
+    session.start().expect("start");
+    let next = |session: &mut Session<'_, &SystemClock>| loop {
+        if let Some(lease) = session
+            .next_frame(Duration::from_millis(500))
+            .expect("next_frame")
+        {
+            return lease.timestamp_ns();
+        }
+    };
+    // The camera's own period, from its frames (the exposure stays as started).
+    for _ in 0..5 {
+        next(&mut session);
+    }
+    let first = next(&mut session);
+    let mut last = first;
+    for _ in 0..10 {
+        last = next(&mut session);
+    }
+    let period = (last - first) / 10;
+    // Half a period off: the worst start.
+    let target = PhaseTarget {
+        reference_ns: last + period / 2,
+        period_ns: period,
+    };
+    session.set_phase_target(Some(target));
+    let error_of = |time: u64| -> i64 {
+        let p = i128::from(period);
+        let mut e = (i128::from(time) - i128::from(target.reference_ns)).rem_euclid(p);
+        if e >= p - p / 2 {
+            e -= p;
+        }
+        i64::try_from(e).expect("fits")
+    };
+    let start_error = error_of(next(&mut session));
+    assert!(
+        start_error.unsigned_abs() > period / 4,
+        "starts far off: {start_error} ns of {period}"
+    );
+    let mut errors = Vec::new();
+    for _ in 0..400 {
+        errors.push(error_of(next(&mut session)));
+    }
+    let settled = &errors[errors.len() - 60..];
+    assert!(
+        settled.iter().all(|e| e.abs() <= 40_000),
+        "held on the grid (within 40 us): {settled:?}"
+    );
+    let status = session.phase_status();
+    assert_eq!(status.state, PhaseState::Locked, "{status:?}");
+    assert!(status.nudges > 0, "{status:?}");
+    println!(
+        "phase: period {period} ns, start error {start_error} ns, settled max {} ns, {} steps, {} lines",
+        settled.iter().map(|e| e.abs()).max().unwrap_or(0),
+        status.nudges,
+        status.lines_moved
+    );
+    // A grid 100 ppm slower than the camera (two boards' crystals): held by steps of a line or
+    // so, as the frames drift off it.
+    let slow = PhaseTarget {
+        reference_ns: target.reference_ns,
+        period_ns: period + period / 10_000,
+    };
+    session.set_phase_target(Some(slow));
+    let drift_error = |time: u64| -> i64 {
+        let p = i128::from(slow.period_ns);
+        let mut e = (i128::from(time) - i128::from(slow.reference_ns)).rem_euclid(p);
+        if e >= p - p / 2 {
+            e -= p;
+        }
+        i64::try_from(e).expect("fits")
+    };
+    let mut drifting = Vec::new();
+    for _ in 0..300 {
+        drifting.push(drift_error(next(&mut session)));
+    }
+    let held = &drifting[drifting.len() - 120..];
+    assert!(
+        held.iter().all(|e| e.abs() <= 40_000),
+        "held on a grid 100 ppm off (within 40 us): {held:?}"
+    );
+    println!(
+        "phase: 100 ppm grid, held max {} ns, {} steps",
+        held.iter().map(|e| e.abs()).max().unwrap_or(0),
+        session.phase_status().nudges
+    );
+    // Off: no more steps.
+    session.set_phase_target(None);
+    for _ in 0..10 {
+        next(&mut session);
+    }
+    let status = session.phase_status();
+    assert_eq!(
+        (status.state, status.nudges),
+        (PhaseState::Off, 0),
+        "{status:?}"
+    );
+    session.stop().expect("stop");
+    drop(session);
+    drop(client);
+    drop(sim);
+}

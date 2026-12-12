@@ -685,3 +685,92 @@ fn a_camera_whose_tuning_names_the_sensor_timing_publishes_frames_at_their_expos
     }
     fixture.service.shutdown();
 }
+
+/// `phase` is refused on a camera whose config does not allow it; on one with `phase_lock = true`
+/// it puts the frames on the grid it names, `list` shows the lock (`phase=locked`), and `off`
+/// lets the camera run at its own phase again.
+#[test]
+fn phase_puts_the_frames_on_its_grid_only_where_the_config_allows_it() {
+    let plain = Fixture::start();
+    let answer = plain.ask(&format!("phase {CAM} 1000 16666667"));
+    assert!(
+        answer
+            .last()
+            .is_some_and(|l| l.contains("phase lock is off")),
+        "{answer:?}"
+    );
+    let status = plain.status().expect("listed");
+    assert_eq!(field(&status, "phase"), Some("-"), "{status}");
+    plain.service.shutdown();
+
+    let dir = tempfile::Builder::new()
+        .prefix("styx-mode-phase-")
+        .tempdir()
+        .expect("a scratch folder");
+    let sim = daemon();
+    let lemnos_socket = sim.socket().to_path_buf();
+    let text = format!(
+        "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\nscan_ms = 100\n\
+         [camera.\"{CAM}\"]\nfps_milli = 60000\nphase_lock = true\n",
+        dir.path().display(),
+        lemnos_socket.display(),
+    );
+    let deps = Deps {
+        clock: Arc::new(SystemClock::default()),
+        listers: Listers {
+            native: Arc::new(styx_service::Daemon::new(lemnos_socket)),
+            libcamera: Arc::new(NoLister),
+            v4l2: Arc::new(NoLister),
+        },
+        outlets: Arc::new(Discard),
+    };
+    let service = Service::start(Config::parse(&text).expect("config"), deps).expect("service");
+    let fixture = Fixture { service, dir, sim };
+    wait_until("the camera streams", || {
+        fixture
+            .status()
+            .is_some_and(|l| field(&l, "state") == Some("streaming"))
+            && fixture.frames() > 0
+    });
+    let status = fixture.status().expect("listed");
+    assert_eq!(field(&status, "phase"), Some("off"), "{status}");
+    // The camera's period, from its frames.
+    let mut reader = fixture.reader();
+    let mut times = Vec::new();
+    let deadline = Instant::now() + WAIT;
+    while times.len() < 12 {
+        assert!(Instant::now() < deadline, "no frames in time");
+        match reader.next_frame().expect("the reader") {
+            Some(frame) => times.push(frame.lease().timestamp_ns()),
+            None => {
+                let _ = reader.wait(Some(Duration::from_millis(5)));
+            }
+        }
+    }
+    let period = (times[11] - times[1]) / 10;
+    let reference = times[11] + period / 2;
+    for bad in ["x 5", "5 0", "5"] {
+        let answer = fixture.ask(&format!("phase {CAM} {bad}"));
+        assert!(
+            answer.last().is_some_and(|l| l.starts_with("err phase")),
+            "{bad}: {answer:?}"
+        );
+    }
+    assert_eq!(
+        fixture.ask(&format!("phase {CAM} {reference} {period}")),
+        vec!["ok"]
+    );
+    wait_until("the lock holds", || {
+        fixture.status().is_some_and(|l| {
+            field(&l, "phase") == Some("locked")
+                && field(&l, "phase_nudges").and_then(|n| n.parse::<u64>().ok()) > Some(0)
+        })
+    });
+    assert_eq!(fixture.ask(&format!("phase {CAM} off")), vec!["ok"]);
+    wait_until("the lock is off", || {
+        fixture
+            .status()
+            .is_some_and(|l| field(&l, "phase") == Some("off"))
+    });
+    fixture.service.shutdown();
+}

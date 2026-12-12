@@ -19,6 +19,7 @@ mod backoff;
 mod clock;
 mod frames;
 mod modes;
+pub mod phase;
 mod session;
 
 pub use backoff::{AutoOff, Backoff, BackoffError, Policy};
@@ -27,6 +28,7 @@ pub use frames::{Frames, Lease};
 pub use modes::{
     ModeError, Reason, Request, Selection, fastest_fps_milli, fourcc_for, frame_end_ns, select_mode,
 };
+pub use phase::{PhaseState, PhaseStatus, PhaseTarget};
 pub use session::{Error, Event, Session, State, Status, StopHandle};
 pub use styx_lemnos::{LayoutRefusal, SharedLayout};
 pub use styx_native_controls::{

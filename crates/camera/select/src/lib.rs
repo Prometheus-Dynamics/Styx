@@ -18,7 +18,10 @@ pub mod choose;
 pub mod listing;
 pub mod real;
 
-pub use capture::{Capture, CaptureError, Edge, RateReport, SensorTiming, Status};
+pub use capture::{
+    Capture, CaptureError, Edge, PhaseState, PhaseStatus, PhaseTarget, RateReport, SensorTiming,
+    Status,
+};
 pub use choose::{Config, Plan, Reason, Scope, SelectError, Selected, Skip, Skipped, plan, select};
 pub use listing::{Anchor, Backend, LibcameraLister, ListError, Listed, NativeLister, V4l2Lister};
 pub use styx_control_proto::info as controls;

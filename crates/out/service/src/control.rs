@@ -10,7 +10,7 @@
 //! | `claim <id> <uid> <name>` | `ok`. From root only: until the connection ends, only the account `<uid>` may change the camera (see `claims`); the camera's `list` line says `claimed_by=<name>`. A claim on the camera before it gives way. The connection may stay idle and does not count to [`MAX_CONNECTIONS`] |
 //! | `unclaim <id>` | `ok`. From root only: ends the claim on the camera, whoever made it, and puts the camera back to what the config starts it with (see `claims`) |
 //! | `version` | `version styx-ipc=<major>.<minor> styx=<crate version>`, then `ok`. `styx-ipc` is the version of the service's inter-process surface (this protocol, the frame sockets, their state pages): from the first release a minor only adds and a major may break; until then it stays 2.0 (`styx_socket::IPC_VERSION`) |
-//! | `list` | one `control socket=.. mode=.. group=.. gid=.. ipc=..` line for the control socket (its effective mode and group, see `access`; `ipc` is `styx-ipc`, as `version` says), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. cut_reader=<ring>:<pid>:<held>/<room>:<name> rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. claimed_by=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. replay_frames=.. label=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
+//! | `list` | one `control socket=.. mode=.. group=.. gid=.. ipc=..` line for the control socket (its effective mode and group, see `access`; `ipc` is `styx-ipc`, as `version` says), then one `camera <id> state=.. owner=.. starts=.. failures=.. total_failures=.. recoveries=.. frames=.. skipped=.. last_id=.. next_delay_ms=.. socket=.. publish=.. readers=.. published=.. publish_dropped=.. health=.. requested=.. achieved=.. achieved_meta=.. measured=.. rate_clamped=.. keep=.. kept=.. buffers=.. reserve=.. reclaimed=.. reserve_cuts=.. cut_reader=<ring>:<pid>:<held>/<room>:<name> rate_reason=.. mode=.. format=.. bits=.. mode_reason=.. mode_text=.. mode_asked=.. switches=.. last_recovery=.. empty_frames=.. exposure_requested=.. exposure_applied=.. exposure_clamp=.. lemnos_skipped=.. lemnos_at_limit=.. producer=.. layout_refused=.. fault=.. bound_unmet=.. discontinuities=.. contract_mismatch=.. controls_seq=.. claimed_by=.. isp=.. isp_asked=.. isp_form=.. isp_refused=.. isp_skipped=.. isp_start_skipped=.. isp_made=<made>/<asked> isp_short=.. isp_fallback=.. isp_left_out=.. isp_switches=<to_soft>/<to_pisp> isp_published=a/b isp_dropped=a/b isp_readers=a/b isp_buffers=a/b isp_reserve=a/b isp_reserve_cuts=a/b isp0_socket=.. isp1_socket=.. isp_out0=.. isp_out1=.. isp_out_asked=.. isp_changes=.. isp_3a=.. ae_state=.. wb_gains=<r>/<b> colour_temperature=.. awb_outside=<r/g>/<b/g> aaa_stats=<every>/<rows> flicker=.. gain_requested=.. gain_applied=.. gain_clamp=.. aaa_tuning=.. aaa_reason=.. preview=<topic> preview_sent=.. preview_idle=.. preview_too_big=.. preview_failed=.. preview_viewers=.. preview_encode_us=<mean> preview_bytes_per_sec=.. preview_avg_frame_bytes=.. preview_achieved_fps=.. preview_reason=.. isp_reason_at=.. isp_reason=.. phase=.. phase_err_us=.. phase_nudges=.. replay_frames=.. label=.. last_error=..` line per camera, then one `copy copies=.. bytes=.. [bytes_read=..] site=..` line per copy site (the service's process; `bytes` is what was written, `bytes_read` is given where the copy changes the form; `site` is free text, last), then `ok` |
 //! | `controls <id>` | `seq <n>` (the camera's `controls_seq`), one `control <name> unit=.. range=.. step=.. default=.. effective=.. auto=.. access=.. [asked=..] value=..` line per standard control the camera has (`value` is the one in force; `asked` is the one last set, given when the two differ: the camera takes the nearest it can, and a set takes a few frames to land), one `device <id> kind=.. access=.. min=.. max=.. step=.. default=.. effective=.. value=.. standard=.. entries=.. name=..` line per device control (`name` is free text, last), each followed by its menu's `entry <id> <value> [<label>]` lines, then `ok` |
 //! | `getd <id> <device-id>` | that device control's `device` line and its `entry` lines, then `ok` |
 //! | `setd <id> <device-id> <value>` | `ok` once the backend took the value (the device's own units) |
@@ -19,6 +19,7 @@
 //! | `set <id> rotation <0\|90\|180\|270> 0` | the processed pictures turned clockwise (`isp <id> rotation=..`; the processed sockets end as reconfigured), then `ok` |
 //! | `set <id> colour <colour\|mono> 0` | the processed pictures in colour or in luma only (the ISP's colour matrix; no copy, no reconnect), then `ok` |
 //! | `start <id>` / `stop <id>` | `ok`. Starts or stops the camera by hand |
+//! | `phase <id> <reference_ns> <period_ns>` / `phase <id> off` | `ok`. On a camera whose config has `phase_lock = true` (refused otherwise): puts its frames on the grid `reference_ns + k × period_ns` (this board's `CLOCK_MONOTONIC`), each frame's exposure middle moved onto it by lengthening or shortening single frames by whole lines; `off` lets the camera run at its own phase. Holds across reopens until `off` or `reset`. `list` shows `phase=off\|slewing\|locked`, `phase_err_us` and `phase_nudges` |
 //! | `modes <id>` | one `mode <i> <W>x<H> max_fps=.. bits=.. format=.. rates=..[ current]` line per sensor mode (`max_fps` is its shortest frame's rate), then `ok`. `rates` is every rate the mode runs at, and a `mode` switch takes any of them: a list, fastest first (`30.000,15.000`), or all from the slowest to the fastest (`1.000..60.000`), or `-` where the driver gives none. A native camera lists them once it has opened. A V4L2 camera lists its node's formats and sizes once it has opened: a `mode` line per listed size (`max_fps` is the shortest interval's rate) and a `range <i> <minW>x<minH> <maxW>x<maxH> step=<sw>x<sh> max_fps=.. bits=.. format=.. rates=..[ current]` line per stepwise or continuous range (`max_fps` and `rates` at its smallest size); `-` is a value the driver or the format does not give (no interval, a compressed format's bits). A recording and libcamera answer `err` |
 //! | `mode <id> <W>x<H>[@fps] [format]` | a run-time mode switch (see `mode`): `switched mode=.. size=.. fps=.. format=.. generation=.. aaa=<seeded\|cold\|off>` once the new mode's first frame is published, then `ok`; on a camera not streaming, `pending size=.. fps=.. format=..` then `ok` (its next start takes it). Refused (`err`, nothing changes) for a size, format or rate no listed mode has, for a recording, and while a switch is in progress (`is switching`); a mode that does not start answers `err mode .. did not start: <why>; back on <mode before>` and the camera streams on in the mode before |
 //! | `isp <id> [format=<fourcc>] [size=<W>x<H>\|raw] [second=<fourcc>:<W>x<H>\|off] [rotation=<0\|90\|180\|270>]` | a run-time change of the processed outputs (see `isp`): keys left out stay as they are. `isp-changed output0=.. output1=.. generation=<g0>[,<g1>] aaa=<kept\|off>` once the new outputs run, then `ok`; `unchanged ..` then `ok` when nothing differs; on a camera whose processed stream is not running, `pending output0=.. output1=..` then `ok` (its next start takes them). Only the processed sockets end (`Reconfigured`); the raw socket and 3A carry on. Refused (`err`, nothing changes) on a camera with no processed stream, for a second output larger than the first, for outputs the ISP in force cannot make (`err isp: <why>; nothing changed (<outputs in force>)`), and while a switch is in progress (`is switching`). Outputs that pass the check but do not start answer `err isp .. did not start: <why>; back on <outputs before>`. The change lasts until the service restarts; the config file is not rewritten |
@@ -573,6 +574,38 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
             let _ = slot.commands.send(Command::Start);
             vec!["ok".to_string()]
         }),
+        ("phase", [id, rest @ ..]) if !rest.is_empty() && rest.len() <= 2 => {
+            let target = match rest {
+                ["off"] => None,
+                [reference, period] => {
+                    match (reference.parse::<u64>(), period.parse::<u64>()) {
+                        (Ok(reference_ns), Ok(period_ns)) if period_ns > 0 => {
+                            Some(styx_select::PhaseTarget {
+                                reference_ns,
+                                period_ns,
+                            })
+                        }
+                        _ => {
+                            return vec![
+                                "err phase: a reference and a period in ns (the period above 0), or off"
+                                    .to_string(),
+                            ];
+                        }
+                    }
+                }
+                _ => return vec!["err phase: <reference_ns> <period_ns>, or off".to_string()],
+            };
+            with_slot(shared, id, |slot| {
+                if slot.settings.phase_lock != Some(true) {
+                    return vec![format!(
+                        "err camera {}: phase lock is off in its config (phase_lock = true)",
+                        slot.id
+                    )];
+                }
+                slot.set_phase_target(target);
+                vec!["ok".to_string()]
+            })
+        }
         ("stop", [id]) => with_slot(shared, id, |slot| {
             slot.wake.store(true, Ordering::Release);
             let _ = slot.commands.send(Command::Stop);
@@ -1854,7 +1887,7 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
     let flicker = aaa.running.then_some(aaa.flicker);
     let _ = write!(
         out,
-        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} cut_reader={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} claimed_by={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={}/{} isp_short={} isp_fallback={} isp_left_out={} isp_switches={}/{} isp_published={}/{} isp_dropped={}/{} isp_readers={}/{} isp_buffers={} isp_reserve={} isp_reserve_cuts={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} replay_frames={} label={} last_error={}",
+        "camera {} state={} owner={} starts={} failures={} total_failures={} recoveries={} frames={} skipped={} last_id={} next_delay_ms={} socket={} publish={} readers={} published={} publish_dropped={} health={} requested={} achieved={} achieved_meta={} measured={} rate_clamped={} keep={} kept={} buffers={} reserve={} reclaimed={} reserve_cuts={} cut_reader={} rate_reason={} mode={} format={} bits={} mode_reason={} mode_text={} mode_asked={} switches={} last_recovery={} empty_frames={} exposure_requested={} exposure_applied={} exposure_clamp={} lemnos_skipped={} lemnos_at_limit={} producer={} layout_refused={} fault={} bound_unmet={} discontinuities={} contract_mismatch={} controls_seq={} claimed_by={} isp={} isp_asked={} isp_form={} isp_refused={} isp_skipped={} isp_start_skipped={} isp_made={}/{} isp_short={} isp_fallback={} isp_left_out={} isp_switches={}/{} isp_published={}/{} isp_dropped={}/{} isp_readers={}/{} isp_buffers={} isp_reserve={} isp_reserve_cuts={} isp0_socket={} isp1_socket={} isp_out0={} isp_out1={} isp_out_asked={} isp_changes={} isp_3a={} ae_state={} wb_gains={} colour_temperature={} awb_outside={} aaa_stats={} flicker={} gain_requested={} gain_applied={} gain_clamp={} aaa_tuning={} aaa_reason={} preview={} preview_sent={} preview_idle={} preview_too_big={} preview_failed={} preview_viewers={} preview_encode_us={} preview_bytes_per_sec={} preview_avg_frame_bytes={} preview_achieved_fps={} preview_reason={} isp_reason_at={} isp_reason={} phase={} phase_err_us={} phase_nudges={} replay_frames={} label={} last_error={}",
         Clipped(&status.id),
         status.state,
         OwnerDisplay(status),
@@ -1997,6 +2030,13 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
         OptOneLineWord(preview.reason.as_deref()),
         OptDisplay(isp.reason.is_some().then_some(isp.reason_at_ns), "-"),
         OptOneLineWord(isp.reason.as_deref()),
+        // The phase lock (`phase_lock`): `-` when the camera has none.
+        status.phase.map_or("-", |p| p.state.name()),
+        OptDisplay(
+            status.phase.and_then(|p| p.error_ns).map(|ns| ns / 1000),
+            "-"
+        ),
+        OptDisplay(status.phase.map(|p| p.nudges), "-"),
         OptDisplay(status.replay_frames, "-"),
         OptOneLine(status.label.as_deref()),
         OptOneLine(status.last_error.as_deref()),
@@ -2411,7 +2451,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 claimed_by=- isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp_buffers=- isp_reserve=- isp_reserve_cuts=- isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- replay_frames=- label=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
+                "fault=12 bound_unmet=0 discontinuities=0 contract_mismatch=camera.sensor/1 controls_seq=0 claimed_by=- isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp_buffers=- isp_reserve=- isp_reserve_cuts=- isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- phase=- phase_err_us=- phase_nudges=- replay_frames=- label=- last_error=this Styx and the board's Lemnos are different builds: contract camera.sensor/1"
             ),
             "{line}"
         );
@@ -2442,7 +2482,7 @@ mod tests {
         let line = camera_line(&slot.snapshot());
         assert!(
             line.contains(
-                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 claimed_by=- isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp_buffers=- isp_reserve=- isp_reserve_cuts=- isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- replay_frames=- label=- last_error=frame stream cam0: the marks page"
+                "layout_refused=marks:1:2 fault=1 bound_unmet=0 discontinuities=0 contract_mismatch=- controls_seq=0 claimed_by=- isp=none isp_asked=none isp_form=- isp_refused=0 isp_skipped=0 isp_start_skipped=0 isp_made=0/0 isp_short=- isp_fallback=- isp_left_out=- isp_switches=0/0 isp_published=0/0 isp_dropped=0/0 isp_readers=0/0 isp_buffers=- isp_reserve=- isp_reserve_cuts=- isp0_socket=- isp1_socket=- isp_out0=- isp_out1=- isp_out_asked=no isp_changes=0 isp_3a=- ae_state=- wb_gains=- colour_temperature=- awb_outside=- aaa_stats=- flicker=- gain_requested=- gain_applied=- gain_clamp=- aaa_tuning=- aaa_reason=- preview=- preview_sent=0 preview_idle=0 preview_too_big=0 preview_failed=0 preview_viewers=0 preview_encode_us=- preview_bytes_per_sec=0 preview_avg_frame_bytes=0 preview_achieved_fps=0 preview_reason=- isp_reason_at=- isp_reason=- phase=- phase_err_us=- phase_nudges=- replay_frames=- label=- last_error=frame stream cam0: the marks page"
             ),
             "the fields come before the free text: {line}"
         );

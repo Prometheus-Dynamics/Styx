@@ -1727,6 +1727,10 @@ fn pump_frames(
     // (see `post_aaa`); room for the loop's lead in frames, so posting allocates nothing.
     let mut last_id: Option<u64> = None;
     let mut manual: Vec<Update> = Vec::with_capacity(16);
+    // The phase lock (`phase_lock`): the grid's change count last given to this open's camera
+    // (none yet: the grid set before the open is given at its first frame).
+    let phase_lock = slot.settings.phase_lock == Some(true);
+    let mut phase_given: Option<u64> = None;
     // A producer held over from an earlier attempt belongs to the buffers that attempt had; the
     // first frame of this one ends it and publishes from a new pool.
     let mut replacing = publisher.is_some();
@@ -1770,7 +1774,17 @@ fn pump_frames(
                 slot.set_exposure(exposure);
             }
         }
+        if phase_lock && phase_given != Some(slot.phase_seq()) {
+            let (seq, target) = slot.phase_target();
+            if let Err(e) = capture.set_phase_target(target) {
+                slot.note_error(format!("phase: {e}"));
+            }
+            phase_given = Some(seq);
+        }
         let next = capture.next_frame(FRAME_WAIT);
+        if phase_lock {
+            slot.set_phase_status(capture.phase_status());
+        }
         let counts = (capture.lemnos_skipped(), capture.lemnos_at_limit());
         if counts != lemnos_counts {
             lemnos_counts = counts;

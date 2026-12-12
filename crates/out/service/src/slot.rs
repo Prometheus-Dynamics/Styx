@@ -335,6 +335,8 @@ pub struct CameraStatus {
     pub label: Option<String>,
     /// A repeating replay's ids per pass (`crate::replay`), once known.
     pub replay_frames: Option<u64>,
+    /// The phase lock's state, on a camera whose config allows one (`phase_lock`).
+    pub phase: Option<styx_select::PhaseStatus>,
     /// Why that backend owns it, in one line (the chooser's reason).
     pub reason: Option<String>,
     pub state: State,
@@ -472,6 +474,8 @@ struct NativePrefs {
     test_pattern_labels: Vec<String>,
     /// The value each control was last set to (`Auto`: none, or left to the camera).
     asked: std::collections::BTreeMap<usize, ControlValue>,
+    /// The grid the phase lock puts the frames on (`phase`), if one is set.
+    phase_target: Option<styx_select::PhaseTarget>,
 }
 
 /// A device control's id and value.
@@ -573,6 +577,8 @@ pub struct Slot {
     pub(crate) isp_outputs: Mutex<Option<crate::config::IspOutputs>>,
     /// User-set native sensor controls and tuning-supplied menu labels, kept across mode switches.
     native_prefs: Mutex<NativePrefs>,
+    /// Changes to [`NativePrefs::phase_target`] so far.
+    phase_seq: AtomicU64,
     /// The camera's preview (`preview`), made with the slot.
     #[cfg(feature = "preview")]
     pub(crate) preview: Option<crate::preview::CameraPreview>,
@@ -728,6 +734,7 @@ impl Slot {
             health: Health::Unknown,
             owner: None,
             replay: settings.replay.is_some(),
+            phase: (settings.phase_lock == Some(true)).then(styx_select::PhaseStatus::default),
             reason: settings
                 .replay
                 .as_ref()
@@ -812,6 +819,7 @@ impl Slot {
             mono: AtomicBool::new(false),
             isp_outputs: Mutex::new(None),
             native_prefs: Mutex::new(NativePrefs::default()),
+            phase_seq: AtomicU64::new(0),
             #[cfg(feature = "preview")]
             preview,
             #[cfg(feature = "replay")]
@@ -1676,6 +1684,29 @@ impl Slot {
         lock(&self.status).last_frame.map(|f| f.controls)
     }
 
+    /// Sets the phase lock's grid (`phase`), or takes it away (`None`); the worker gives it to the
+    /// camera from its next frame, and again after each open.
+    pub(crate) fn set_phase_target(&self, target: Option<styx_select::PhaseTarget>) {
+        lock(&self.native_prefs).phase_target = target;
+        self.phase_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The phase lock's grid, and the count of changes to it (for the worker to see a new one).
+    pub(crate) fn phase_target(&self) -> (u64, Option<styx_select::PhaseTarget>) {
+        let target = lock(&self.native_prefs).phase_target;
+        (self.phase_seq.load(Ordering::Acquire), target)
+    }
+
+    /// Changes to the phase lock's grid so far: one load, for each frame.
+    pub(crate) fn phase_seq(&self) -> u64 {
+        self.phase_seq.load(Ordering::Acquire)
+    }
+
+    /// The phase lock's state, from the camera (each frame, on a camera with `phase_lock`).
+    pub(crate) fn set_phase_status(&self, phase: Option<styx_select::PhaseStatus>) {
+        lock(&self.status).phase = phase;
+    }
+
     /// Horizontal and vertical sensor flip flags asked for at run time.
     pub(crate) fn flips(&self) -> (bool, bool) {
         lock(&self.native_prefs).flips
@@ -1767,6 +1798,7 @@ impl Slot {
                 ..NativePrefs::default()
             };
         }
+        self.phase_seq.fetch_add(1, Ordering::AcqRel);
         self.set_mode_asked(None);
         self.set_requested(self.settings.fps_milli);
         self.set_isp_outputs_asked(None);
