@@ -2,12 +2,14 @@
 """Board proof of the exposure-middle stamp: where each frame's exposure really was, against the
 time Styx gave the frame.
 
-    analyse.py trace.csv pulses.csv [--margin-us 1500]
+    analyse.py trace.csv pulses.csv [--margin-us 1500] [--light-delay-us 0]
 
 trace.csv  `styx-measure read --trace ... --roi x,y,w,h` on cam0 (columns id, capture_ns,
            reader_ns, sensor_ns, exposure_us, roi_mean_milli), the region on the LED.
 pulses.csv the LED's edges: `before_ns,after_ns,level` per line (CLOCK_MONOTONIC before and after
-           the write that set the line to `level`, 1 on, 0 off).
+           the write that set the light to `level`, 1 on, 0 off).
+--light-delay-us how long after the write the light changes (an addressable LED shows a new
+           colour only after its whole frame of data and its reset time): added to every edge.
 
 Global shutter: a frame exposed over [s, e] that an edge at T falls inside is lit for the part of
 [s, e] after T (rising) or before it (falling). Its region mean, between the dark and the lit
@@ -33,9 +35,13 @@ def main(argv):
     margin_ns = 1_500_000
     if "--margin-us" in argv:
         margin_ns = int(float(argv[argv.index("--margin-us") + 1]) * 1000)
+    light_delay_ns = 0
+    if "--light-delay-us" in argv:
+        light_delay_ns = int(float(argv[argv.index("--light-delay-us") + 1]) * 1000)
     frames = [r for r in load(argv[1]) if r["roi_mean_milli"]]
     with open(argv[2]) as f:
         edges = [tuple(int(x) for x in line.split(",")) for line in f if line[0].isdigit()]
+    edges = [(b + light_delay_ns, a + light_delay_ns, lv) for b, a, lv in edges]
     edges.sort()
     if not frames or not edges:
         print("no frames with a region mean, or no edges")
