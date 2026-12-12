@@ -255,6 +255,11 @@ fn live_path(memory: SimMemory) {
     let geometry = geometry();
     let mut live =
         LiveIsp::open(&client, &device, &geometry, Duration::from_secs(10)).expect("open");
+    // Each post wakes the back end's driver: it does not poll its job ring every 1 ms.
+    assert!(
+        live.jobs_ring(),
+        "{name}: the config stream's posts do not ring the job bell"
+    );
 
     let total = FRAMES + BUSY_FRAMES;
     let frames = recorded_frames(total as usize);

@@ -688,6 +688,13 @@ impl<M> LiveIsp<M> {
             + self.outputs.iter().map(JobStream::skipped).sum::<u64>()
     }
 
+    /// Whether each job this session posts rings the daemon's job bell, so the back end's driver
+    /// is woken by the post and does not look at its job ring every millisecond
+    /// ([`JobStream::jobs_ring`] of the config stream, the one the driver reads posts from).
+    pub fn jobs_ring(&self) -> bool {
+        self.config.jobs_ring()
+    }
+
     /// Jobs posted and not yet complete.
     pub fn in_flight(&self) -> usize {
         self.flights.len()

@@ -1469,6 +1469,13 @@ impl<M> JobStream<M> {
         self.taken.stream().skipped()
     }
 
+    /// Whether each [`post`](Self::post) rings the daemon's job bell (Lemnos `docs/wire.md`, "The
+    /// job bell"), so its driver sleeps until a job comes instead of looking at the ring on a
+    /// timer. The client asks for the bell on every open from a daemon that announces it.
+    pub fn jobs_ring(&self) -> bool {
+        self.taken.stream().jobs_ring()
+    }
+
     /// Bytes in each buffer, as the stream's open reply gives them.
     pub fn buffer_bytes(&self) -> usize {
         self.taken.stream().layout().buffer_bytes as usize
