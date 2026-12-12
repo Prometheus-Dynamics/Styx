@@ -76,6 +76,7 @@ fn sync_pairs_two_cameras_and_reports_their_offset() {
         .for_each(|c| c.join().expect("camera thread"));
     let (cameras, offsets) = result.expect("the run");
     assert!(cameras[0].times.len() > 50, "{:?}", cameras[0].times.len());
+    assert_eq!(cameras[0].metadata_refused, cameras[0].times.len() as u64);
     assert_eq!(cameras[0].period_ns(), PERIOD);
     let o = &offsets[0];
     assert!(o.ns.len() + 1 >= cameras[0].times.len().min(cameras[1].times.len()));
@@ -111,9 +112,54 @@ fn grid_measures_a_camera_against_whole_periods_of_shared_time() {
     cam.join().expect("camera thread");
     let run = result.expect("the run");
     assert!(run.errors.len() > 50);
+    assert_eq!(run.camera.metadata_refused, run.errors.len() as u64);
     // The wall clock less the monotonic one is read at each frame: unless time sync slews the
     // wall clock meanwhile, it is the same within its read's own spread.
     for e in &run.errors {
         assert!((e - 1_500).abs() < 50_000, "error {e} ns");
+    }
+}
+
+#[test]
+fn shared_grid_reports_the_stamp_from_the_installed_tuning() {
+    use crate::support::{
+        CAMERA, daemon, socket_of, start_service_keys, test_dir, wait_publishing,
+    };
+
+    // Replacing the service alone leaves a tuning from before [timing] in place.
+    let current = include_str!("../../../../data/tuning/ov9782.toml");
+    let (older, _) = current.split_once("\n[timing]").expect("bundled timing");
+    for (file, timed) in [(older, false), (current, true)] {
+        let dir = test_dir("grid");
+        let lemnos = dir.path().join("lemnos.sock");
+        let _daemon = daemon(&lemnos);
+        std::fs::write(dir.path().join("sensor.toml"), file).unwrap();
+        let service = start_service_keys(
+            dir.path(),
+            &lemnos,
+            &format!("tuning_dirs = [\"{}\"]\n", dir.path().display()),
+            "tuning = \"sensor.toml\"\nphase_lock = true\n",
+        );
+        wait_publishing(&service);
+        let run = grid_run(&GridArgs {
+            socket: socket_of(dir.path()),
+            period_ns: PERIOD,
+            seconds: 0.3,
+            settle: 0.0,
+            lock: Some((service.control_socket().to_owned(), CAMERA.into(), true)),
+            csv: None,
+        })
+        .expect("grid on the simulated camera");
+        service.shutdown();
+        assert_eq!(
+            run.sent,
+            Some((format!("phase {CAMERA} shared {PERIOD}"), "ok".into()))
+        );
+        let n = run.camera.times.len() as u64;
+        assert!(n > 0);
+        assert_eq!(
+            (run.camera.mid_exposure, run.camera.sensor_stamp),
+            if timed { (n, 0) } else { (0, n) }
+        );
     }
 }

@@ -42,6 +42,83 @@ fn initial(frame_rate_milli: u32) -> Initial {
 }
 
 #[test]
+fn phase_step_restores_one_frame_after_the_actual_landing() {
+    let m = Mode {
+        frame_offset_ps: 9_100_000,
+        ..mode(910, 9_100_000)
+    };
+    let mut sensor = common::Sensor::new(&m);
+    let mut controls = NativeControls::new(&m, initial(120_000)).unwrap();
+    controls.prepare(&mut sensor).unwrap();
+    let base = controls.initial_rate().lines;
+    assert_eq!(base, 915);
+    // Frame 10 has just been delivered, but the receiver counted frame 11 before the
+    // write completed. With two frames of delay this changes frame 13, not frame 12.
+    sensor.frame = 11;
+    controls.frame_start(&mut sensor, 10).unwrap();
+    assert_eq!(
+        controls.nudge_frame_length(&mut sensor, 12, -16).unwrap(),
+        (13, -5)
+    );
+    assert_eq!(&sensor.frame_length[1..], &[(13, base - 5), (14, base)]);
+
+    // On the next frame the previous restore has already been sent for 14. A new step
+    // landing there must win both on the sensor and in the schedule used for metadata.
+    sensor.frame = 12;
+    controls.frame_start(&mut sensor, 11).unwrap();
+    assert_eq!(
+        controls.nudge_frame_length(&mut sensor, 13, 16).unwrap(),
+        (14, 16)
+    );
+    assert_eq!(&sensor.frame_length[3..], &[(14, base + 16), (15, base)]);
+    for (frame, lines) in [(12, base), (13, base - 5), (14, base + 16), (15, base)] {
+        sensor.frame = frame + 1;
+        controls.frame_start(&mut sensor, frame).unwrap();
+        assert_eq!(
+            controls.metadata(frame, 0).achieved_fps_milli,
+            fps_milli_of(m.line_time_ps, m.frame_offset_ps, lines).unwrap(),
+            "frame {frame}"
+        );
+    }
+}
+
+#[test]
+fn phase_step_on_a_busy_sensor_neither_counts_nor_leaks_into_later_frames() {
+    let m = mode(910, 7_583_333);
+    let mut sensor = common::Sensor::new(&m);
+    let mut controls = NativeControls::new(&m, initial(120_000)).unwrap();
+    controls.prepare(&mut sensor).unwrap();
+    controls.frame_start(&mut sensor, 0).unwrap();
+    sensor.busy = true;
+    assert_eq!(
+        controls.nudge_frame_length(&mut sensor, 2, 16).unwrap().1,
+        0
+    );
+    sensor.busy = false;
+    sensor.frame = 1;
+    controls.frame_start(&mut sensor, 1).unwrap();
+    assert!(sensor.posts.is_empty());
+}
+
+#[test]
+fn phase_step_never_reverses_direction_for_an_exposure_clamped_at_start() {
+    let m = mode(910, 7_583_333);
+    let mut sensor = common::Sensor::new(&m);
+    let start = Initial {
+        exposure_us: 12_000,
+        ..initial(120_000)
+    };
+    let mut controls = NativeControls::new(&m, start).unwrap();
+    controls.prepare(&mut sensor).unwrap();
+    controls.frame_start(&mut sensor, 0).unwrap();
+    assert_eq!(
+        controls.nudge_frame_length(&mut sensor, 2, -16).unwrap().1,
+        0
+    );
+    assert!(sensor.posts.is_empty());
+}
+
+#[test]
 fn a_mode_whose_shortest_frame_is_114_80_fps_gives_114_80_when_120_is_asked() {
     // 1000 lines of 8.710801 ms each: 1e15 / (1000 * 8_710_801) = 114.800 fps.
     let m = mode(1_000, 8_710_801);

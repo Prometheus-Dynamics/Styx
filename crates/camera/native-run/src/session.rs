@@ -802,9 +802,10 @@ impl<'a, C: Clock> Session<'a, C> {
         };
         match polled {
             Ok(FrameEvent::Frame(mut lease)) => {
-                let (id, timestamp_ns) = (lease.id(), lease.timestamp_ns());
                 let running = self.running.as_mut().ok_or(Error::NotStreaming)?;
-                let posted = running.controls.frame_start(&mut running.sensor, id);
+                let posted = running
+                    .controls
+                    .frame_start(&mut running.sensor, lease.id());
                 match posted {
                     // The sensor is down (its device is being retried, or its handle is the old
                     // instance's): the frame is dropped, and the stall, or the return, comes from the
@@ -816,64 +817,15 @@ impl<'a, C: Clock> Session<'a, C> {
                         Ok(Event::Idle)
                     }
                     Ok(()) => {
-                        let (mut metadata, offset): (FrameMetadata, _) =
-                            running.controls.metadata_and_offset(id, timestamp_ns);
-                        if running.flips_supported {
-                            metadata.controls[styx_controls::Control::HFlip.index()] =
-                                styx_controls::ControlValue::Flag(self.flips.0);
-                            metadata.controls[styx_controls::Control::VFlip.index()] =
-                                styx_controls::ControlValue::Flag(self.flips.1);
-                        }
-                        // The receiver's own time is the sensor's; a time stamped on arrival is not.
-                        // From the receiver's frame-start stamp and the sensor's timing, the frame's
-                        // time becomes its exposure's middle; `Sensor` keeps the stamp.
-                        let mut moved = None;
-                        if running.frames.time_from_producer() {
-                            metadata.hops.set(Hop::Sensor, timestamp_ns);
-                            if let Some(offset) = offset {
-                                let middle = timestamp_ns.saturating_add_signed(-offset);
-                                metadata.sensor_timestamp_ns = middle;
-                                metadata.hops.set(Hop::Exposure, middle);
-                                moved = Some(middle);
-                            }
-                            // The phase lock steps on the frame's time (its exposure's middle
-                            // where known), moved onto shared time for a shared grid. A step the
-                            // sensor does not take now (busy) is taken again from the next
-                            // frame's error.
-                            let time = match self.phase.target() {
-                                Some(target) if target.shared => metadata
-                                    .sensor_timestamp_ns
-                                    .saturating_add_signed(wall_less_monotonic_ns()),
-                                _ => metadata.sensor_timestamp_ns,
-                            };
-                            if let Some((frame, lines)) = self.phase.step(
-                                id,
-                                time,
-                                running.controls.line_time_ps(),
-                                running.controls.frame_length_delay(),
-                            ) && let Ok((landing, taken)) = running.controls.nudge_frame_length(
-                                &mut running.sensor,
-                                frame,
-                                lines,
-                            ) {
-                                self.phase.posted(landing, taken);
-                            }
-                        }
-                        metadata
-                            .hops
-                            .set(Hop::Dequeued, styx_lemnos::monotonic_ns());
-                        if let Some(meta) = lease.meta_mut() {
-                            *meta = metadata;
-                        }
-                        // The lease's time follows (the session hands the frame out only now, so
-                        // it is still the one holder; a share elsewhere keeps the stamp).
-                        if let Some(middle) = moved {
-                            let entry = styx_frame::FrameEntry {
-                                timestamp_ns: middle,
-                                ..*lease.entry()
-                            };
-                            let _ = lease.set_entry(entry);
-                        }
+                        stamp_frame(
+                            &mut lease,
+                            &mut running.controls,
+                            &mut running.sensor,
+                            &mut self.phase,
+                            running.frames.time_from_producer(),
+                            running.flips_supported.then_some(self.flips),
+                            wall_less_monotonic_ns,
+                        );
                         // The driver's report at this frame may show a landing (or a clamp) that no
                         // request announced: the status hears of it here.
                         self.report_exposure();
@@ -1772,6 +1724,74 @@ mod busy_tests {
         ));
     }
 }
+
+/// Attach the controls for this frame and feed its timestamp back to the sensor.
+/// Read the clock offset only when the camera is following a shared grid.
+fn stamp_frame<S: CameraSensor + ?Sized>(
+    lease: &mut Lease,
+    controls: &mut NativeControls,
+    sensor: &mut S,
+    phase: &mut PhaseLock,
+    from_producer: bool,
+    flips: Option<(bool, bool)>,
+    wall_offset_ns: impl FnOnce() -> i64,
+) {
+    let (id, timestamp_ns) = (lease.id(), lease.timestamp_ns());
+    let (mut metadata, offset): (FrameMetadata, _) = controls.metadata_and_offset(id, timestamp_ns);
+    if let Some((horizontal, vertical)) = flips {
+        metadata.controls[styx_controls::Control::HFlip.index()] =
+            styx_controls::ControlValue::Flag(horizontal);
+        metadata.controls[styx_controls::Control::VFlip.index()] =
+            styx_controls::ControlValue::Flag(vertical);
+    }
+    // Preserve the receiver stamp even when timing places the exposure's middle
+    // elsewhere. A timestamp taken on arrival cannot drive phase lock.
+    let mut moved = None;
+    if from_producer {
+        metadata.hops.set(Hop::Sensor, timestamp_ns);
+        if let Some(offset) = offset {
+            let middle = timestamp_ns.saturating_add_signed(-offset);
+            metadata.sensor_timestamp_ns = middle;
+            metadata.hops.set(Hop::Exposure, middle);
+            moved = Some(middle);
+        }
+        // Feedback uses the same time as the lease. A busy sensor gets a fresh
+        // correction from the next frame's error.
+        let time = match phase.target() {
+            Some(target) if target.shared => metadata
+                .sensor_timestamp_ns
+                .saturating_add_signed(wall_offset_ns()),
+            _ => metadata.sensor_timestamp_ns,
+        };
+        if let Some((frame, lines)) = phase.step(
+            id,
+            time,
+            controls.line_time_ps(),
+            controls.frame_length_delay(),
+        ) && let Ok((landing, taken)) = controls.nudge_frame_length(sensor, frame, lines)
+        {
+            phase.posted(landing, taken);
+        }
+    }
+    metadata
+        .hops
+        .set(Hop::Dequeued, styx_lemnos::monotonic_ns());
+    if let Some(meta) = lease.meta_mut() {
+        *meta = metadata;
+    }
+    // The session still owns the lease exclusively until it hands the frame out.
+    if let Some(middle) = moved {
+        let entry = styx_frame::FrameEntry {
+            timestamp_ns: middle,
+            ..*lease.entry()
+        };
+        let _ = lease.set_entry(entry);
+    }
+}
+
+#[cfg(test)]
+#[path = "phase_pair.rs"]
+mod phase_pair;
 
 /// The wall clock less `CLOCK_MONOTONIC` now, ns: the monotonic clock read either side of the
 /// wall clock and their middle taken. What moves a frame's time onto shared time (the wall clock

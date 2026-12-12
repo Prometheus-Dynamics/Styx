@@ -3,6 +3,12 @@
 What has run on real hardware, with the figures recorded. Everything not listed here is tested on
 the host only (see the table in [README.md](README.md)).
 
+## Raze #1 shared camera grid (2026-12-12)
+
+The [saved comparison](../../testing/board-runs/phase-grid.md) showed no convergence with
+Styx `24ea64ff`. Neither run confirmed mid-exposure timestamps. The later local changes to
+frame-length scheduling and timestamp reporting are untested on board.
+
 ## Raze #1 CM5: H5 USB webcam dual-path V4L2 + Lemnos native `uvc` (2026-12-03)
 
 Full report: [`testing/board-runs/H5.md`](../../testing/board-runs/H5.md). Creative Live! Cam Sync

@@ -2302,6 +2302,31 @@ fn describe(error: &CaptureError) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_older_installed_tuning_can_shadow_the_bundled_exposure_timing() {
+        let installed = tempfile::tempdir().unwrap();
+        let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../data/tuning");
+        let file = "ov9782.toml";
+        let current = std::fs::read_to_string(bundled.join(file)).unwrap();
+        let (older, _) = current.split_once("\n[timing]").expect("bundled timing");
+        std::fs::write(installed.path().join(file), older).unwrap();
+        let dirs = [installed.path().to_owned(), bundled];
+        let selected = crate::isp::find_tuning(&dirs, Some(file));
+        assert!(!selected.is_fallback());
+        assert!(selected.tuning.timing.is_none());
+
+        let selected = crate::isp::find_tuning(&dirs[1..], Some(file));
+        let timing = exposure_timing_of(selected.tuning.timing.expect("sensor timing"));
+        assert_eq!(timing.shutter, styx_native_controls::Shutter::Global);
+        // Increasing the exposure by 2 ms moves its middle 1 ms earlier, independent
+        // of the fixed part of the receiver delay.
+        assert_eq!(
+            timing.offset_ns(7_500_000_000, 9_100_000, 0)
+                - timing.offset_ns(5_500_000_000, 9_100_000, 0),
+            1_000_000
+        );
+    }
+
     /// A camera held by its consumer is held in the status, its health degraded and not failed:
     /// no failure counted, the producer's stall time kept; its return makes
     /// it healthy again. A failure stall, for contrast, says failed and retrying.

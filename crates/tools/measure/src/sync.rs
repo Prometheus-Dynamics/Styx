@@ -1,8 +1,8 @@
 //! `styx-measure sync`: how far apart two or more cameras of one board take their frames.
 //!
 //! Each camera's frame socket is read in its own thread for the run, and each frame's time is
-//! kept: on the native path that is the middle of its exposure (`Hop::Exposure` set), otherwise
-//! the receiver's stamp, and the report says which. Every frame of the first camera is paired with
+//! kept. The report distinguishes a matching exposure middle from a receiver stamp or a time
+//! the metadata cannot confirm. Every frame of the first camera is paired with
 //! the frame of each other camera nearest in time, within half the first camera's frame period;
 //! the offset is the other camera's time less the first's. Frame counters (ids skipped) come from
 //! the frames' own ids.
@@ -30,11 +30,44 @@ pub struct Camera {
     pub times: Vec<u64>,
     /// Frames whose time is their exposure's middle.
     pub mid_exposure: u64,
+    /// Frames with the receiver's time and no exposure stamp.
+    pub sensor_stamp: u64,
+    /// Frames with readable metadata but neither timing hop.
+    pub unstamped: u64,
+    /// Frames whose exposure (or, without one, receiver) stamp disagrees with the entry.
+    pub stamp_mismatch: u64,
+    /// Frames without decodable metadata.
+    pub metadata_refused: u64,
     /// Ids skipped between frames read: frames this reader never saw.
     pub skipped: u64,
 }
 
 impl Camera {
+    fn record(&mut self, time: u64, user: &[u8]) {
+        self.times.push(time);
+        let Some(meta) = FrameMetadata::from_bytes(user) else {
+            self.metadata_refused += 1;
+            return;
+        };
+        match (meta.hops.get(Hop::Exposure), meta.hops.get(Hop::Sensor)) {
+            (Some(t), _) if t == time => self.mid_exposure += 1,
+            (None, Some(t)) if t == time => self.sensor_stamp += 1,
+            (None, None) => self.unstamped += 1,
+            _ => self.stamp_mismatch += 1,
+        }
+    }
+
+    fn stamps(&self) -> String {
+        format!(
+            "mid_exposure={} sensor_stamp={} unstamped={} stamp_mismatch={} metadata_refused={}",
+            self.mid_exposure,
+            self.sensor_stamp,
+            self.unstamped,
+            self.stamp_mismatch,
+            self.metadata_refused
+        )
+    }
+
     /// The median time between frames, ns; 0 with fewer than two.
     pub fn period_ns(&self) -> u64 {
         let mut gaps: Vec<u64> = self.times.windows(2).map(|w| w[1] - w[0]).collect();
@@ -121,10 +154,7 @@ fn read(socket: PathBuf, run: Duration) -> Result<Camera, String> {
                     camera.skipped += id - last - 1;
                 }
                 last_id = Some(id);
-                let mid = FrameMetadata::from_bytes(frame.user())
-                    .is_some_and(|m| m.hops.get(Hop::Exposure) == Some(t));
-                camera.mid_exposure += u64::from(mid);
-                camera.times.push(t);
+                camera.record(t, frame.user());
             }
             Ok(None) => {
                 let _ = reader.wait(Some(Duration::from_millis(20)));
@@ -164,11 +194,11 @@ pub fn table(cameras: &[Camera], offsets: &[Offsets]) -> String {
     let mut out = String::new();
     for c in cameras {
         out.push_str(&format!(
-            "camera {} frames={} skipped={} mid_exposure={} period_us={:.1}\n",
+            "camera {} frames={} skipped={} {} period_us={:.1}\n",
             c.socket,
             c.times.len(),
             c.skipped,
-            c.mid_exposure,
+            c.stamps(),
             c.period_ns() as f64 / 1e3
         ));
     }
@@ -216,6 +246,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn receiver_time_is_distinct_from_an_unreadable_or_conflicting_stamp() {
+        let mut camera = Camera::default();
+        let mut meta = FrameMetadata::default();
+        let mut bytes = [0; styx_controls::WIRE_BYTES];
+        camera.record(10, &[]);
+        meta.to_bytes(&mut bytes);
+        camera.record(20, &bytes);
+        meta.hops.set(Hop::Sensor, 30);
+        meta.to_bytes(&mut bytes);
+        camera.record(30, &bytes);
+        meta.hops.set(Hop::Exposure, 40);
+        meta.hops.set(Hop::Sensor, 50);
+        meta.to_bytes(&mut bytes);
+        camera.record(40, &bytes);
+        camera.record(50, &bytes);
+        assert_eq!(camera.times, [10, 20, 30, 40, 50]);
+        assert_eq!(
+            camera.stamps(),
+            "mid_exposure=1 sensor_stamp=1 unstamped=1 stamp_mismatch=1 metadata_refused=1"
+        );
+    }
+
+    #[test]
     fn each_frame_pairs_with_the_nearest_within_half_a_period() {
         let first = [1_000, 2_000, 3_000, 4_000];
         let other = [1_030, 1_990, 3_400, 9_000];
@@ -244,7 +297,7 @@ mod tests {
 /// read as the frame is taken. The grid is every whole multiple of `period_ns` in shared time; a
 /// frame's error is its shared time less the nearest grid point. With `--lock on` the camera is
 /// first put on that grid through the service's `phase` request (its exposure middles at the grid
-/// points, sent in this board's monotonic time); `--lock off` takes it off.
+/// points: `phase <camera> shared <period>`); `--lock off` takes it off.
 #[derive(Debug, Clone)]
 pub struct GridArgs {
     pub socket: PathBuf,
@@ -300,12 +353,7 @@ pub fn grid_run(args: &GridArgs) -> Result<GridRun, String> {
     let mut out = GridRun::default();
     if let Some((control, camera, on)) = &args.lock {
         let request = if *on {
-            let at = next_grid_point(
-                crate::clock::monotonic_ns(),
-                wall_minus_monotonic_ns(),
-                args.period_ns,
-            );
-            format!("phase {camera} {at} {}", args.period_ns)
+            format!("phase {camera} shared {}", args.period_ns)
         } else {
             format!("phase {camera} off")
         };
@@ -341,10 +389,7 @@ pub fn grid_run(args: &GridArgs) -> Result<GridRun, String> {
                     out.camera.skipped += id - last - 1;
                 }
                 last_id = Some(id);
-                let mid = FrameMetadata::from_bytes(frame.user())
-                    .is_some_and(|m| m.hops.get(Hop::Exposure) == Some(t));
-                out.camera.mid_exposure += u64::from(mid);
-                out.camera.times.push(t);
+                out.camera.record(t, frame.user());
                 out.wall_offsets.push(offset);
                 out.errors.push(grid_error(
                     i128::from(t) + i128::from(offset),
@@ -385,11 +430,11 @@ pub fn grid_table(run: &GridRun, period_ns: u64) -> String {
         out.push_str(&format!("sent {request}: {answer}\n"));
     }
     out.push_str(&format!(
-        "camera {} frames={} skipped={} mid_exposure={} period_us={:.3} period_jitter_p99_us={:.1} period_jitter_worst_us={:.1}\n",
+        "camera {} frames={} skipped={} {} period_us={:.3} period_jitter_p99_us={:.1} period_jitter_worst_us={:.1}\n",
         c.socket,
         c.times.len(),
         c.skipped,
-        c.mid_exposure,
+        c.stamps(),
         median as f64 / 1e3,
         jitter.abs_percentile(99) as f64 / 1e3,
         jitter.worst() as f64 / 1e3,

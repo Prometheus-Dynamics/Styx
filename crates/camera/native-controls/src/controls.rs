@@ -937,8 +937,8 @@ impl NativeControls {
     /// every later frame's start by `delta` lines. A shortening is bounded so the exposure asked
     /// for still fits the frame (its lines and the mode's margin), and the length stays within the
     /// mode's. Posted as a request is: now when `frame` is the frame length's delay away or less,
-    /// else ahead. Returns the frame the step lands on and the step taken in lines (0: the bounds
-    /// left none, and nothing was posted).
+    /// else ahead. Returns the frame the step lands on and the step taken in lines (0 if the bounds
+    /// left none or the sensor was busy when the step was due).
     pub fn nudge_frame_length<S: CameraSensor + ?Sized>(
         &mut self,
         sensor: &mut S,
@@ -947,37 +947,42 @@ impl NativeControls {
     ) -> Result<(u64, i32), Error> {
         let at = self.frame.ok_or(Error::NotStreaming)?;
         let l = &self.limits;
-        let base = self.base_lines;
+        // The driver can clamp both the requested rate and the initial exposure. Measure a
+        // step from the frame length the mode can actually run. An exposure filling the frame
+        // leaves no room to shorten it, but must never turn a shortening into a lengthening.
+        let ceiling = if l.fl_max >= l.fl_min && l.fl_max != 0 {
+            l.fl_max
+        } else {
+            u32::MAX
+        };
+        let base = self.base_lines.clamp(l.fl_min.max(1), ceiling);
         let unit = 1_u64 << l.fraction_bits;
         let exposure_lines =
             (u64::from(self.lanes[EXPOSURE].last_requested()) + unit - 1) >> l.fraction_bits;
         let floor = (exposure_lines + u64::from(l.exposure_margin)).max(u64::from(l.fl_min));
-        let ceiling = if l.fl_max >= l.fl_min && l.fl_max != 0 {
-            u64::from(l.fl_max)
-        } else {
-            u64::from(u32::MAX)
-        };
-        let lines = (i64::from(base) + i64::from(delta))
-            .clamp(
-                i64::try_from(floor).unwrap_or(i64::MAX),
-                i64::try_from(ceiling).unwrap_or(i64::MAX),
-            )
-            .max(1);
-        let applied = i32::try_from(lines - i64::from(base)).unwrap_or(0);
-        if applied == 0 {
+        let floor = u32::try_from(floor).unwrap_or(base).clamp(1, base);
+        let lines = base.saturating_add_signed(delta).clamp(floor, ceiling);
+        let applied = i32::try_from(i64::from(lines) - i64::from(base)).unwrap_or(0);
+        let due = frame.saturating_sub(u64::from(self.frame_length_delay())) <= at;
+        if applied == 0 || (due && self.busy_in == Some(at)) {
             return Ok((frame, 0));
         }
-        let lines = u32::try_from(lines).unwrap_or(base);
         self.lanes[FRAME_LENGTH].insert(frame, lines);
-        self.lanes[FRAME_LENGTH].insert(frame + 1, base);
-        let delay = u64::from(self.lanes[FRAME_LENGTH].delay);
-        let actual = self.post_due(sensor, at)?;
-        self.post_ahead(sensor, at)?;
-        let landing = if frame.saturating_sub(delay) <= at {
-            actual[FRAME_LENGTH].unwrap_or(frame)
+        let landing = if due {
+            let Some(landing) = self.post_due(sensor, at)?[FRAME_LENGTH] else {
+                // BUSY puts an ordinary request back in the queue. Discard this transient
+                // step instead: the next timestamp gives the lock a fresh error to correct.
+                self.lanes[FRAME_LENGTH].take_due(at);
+                return Ok((frame, 0));
+            };
+            landing
         } else {
             frame
         };
+        // The receiver can be ahead of the frame just dequeued. Restoring on the requested
+        // frame + 1 can overwrite a late step in the very same sensor frame.
+        self.lanes[FRAME_LENGTH].insert(landing + 1, base);
+        self.post_ahead(sensor, at)?;
         Ok((landing, applied))
     }
 
@@ -1094,6 +1099,11 @@ impl NativeControls {
             for (lane_index, lane) in self.lanes.iter_mut().enumerate() {
                 if let Some(code) = picked[lane_index] {
                     let landing = landed[lane_index].unwrap_or(at + u64::from(delay));
+                    // A previous step's restore may already have been sent for this landing.
+                    // Record it first so it cannot shadow the newer write in frame metadata.
+                    if lane_index == FRAME_LENGTH && landing > at + u64::from(delay) {
+                        lane.land_sent(landing - u64::from(delay));
+                    }
                     lane.record(landing, code);
                     actual[lane_index] = Some(landing);
                     recorded[lane_index] = true;

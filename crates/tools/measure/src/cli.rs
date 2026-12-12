@@ -29,9 +29,10 @@ usage:
   styx-measure decode <JPEG files or folders...> [--decoder zune|turbojpeg] [--rounds N]
 
 sync reads two or more cameras' frame sockets at once and pairs each frame of the first with the
-nearest of each other camera (within half a frame period): the offset between their times (the
-exposure's middle on the native path), p50, p99 and worst of its size, and each camera's frames
-and skipped ids.
+nearest of each other camera (within half a frame period), reporting their offset, p50, p99 and
+worst of its size, and each camera's frames and skipped ids. Both sync and grid count matching
+exposure middles (mid_exposure) and receiver stamps (sensor_stamp). A native camera needs
+[timing] in its installed tuning to stamp exposure middles.
 grid measures one camera's frames against a grid in shared time (the wall clock Orion's time
 sync keeps the same on every board): each frame's time plus the wall-less-monotonic offset, less
 the nearest whole multiple of P ns; p50, p99 and worst, and the frame period's jitter. --lock on

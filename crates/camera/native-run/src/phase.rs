@@ -168,11 +168,13 @@ impl PhaseLock {
         if lines == 0 {
             return;
         }
-        // The oldest slot (or a free one) takes it.
+        // Two dequeues can catch up in one sensor frame. Frame length is an absolute
+        // write, so only the last step for that landing can move the following frame.
+        // Otherwise take a free slot or the oldest one.
         if let Some(slot) = self
             .in_flight
             .iter_mut()
-            .min_by_key(|(landing, _)| *landing)
+            .min_by_key(|(at, _)| (*at != landing, *at))
         {
             *slot = (landing, lines);
         }
@@ -187,6 +189,18 @@ mod tests {
 
     const LINE_PS: u32 = 7_583_333;
     const DELAY: u32 = 2;
+
+    #[test]
+    fn a_replaced_length_counts_only_once_in_the_predicted_phase() {
+        let mut lock = PhaseLock::default();
+        let period = 8_333_333;
+        lock.set_target(Some(PhaseTarget::shared(period)));
+        lock.posted(13, -5);
+        lock.posted(13, -2);
+        // Frame 12 is two lines late. The final write to frame 13 covers the full error.
+        assert_eq!(lock.step(12, 12 * period + 18_200, 9_100_000, DELAY), None);
+        assert_eq!(lock.status().error_ns, Some(18_200));
+    }
 
     /// A camera whose frame period is `period_ns + drift_ns` and whose steps land as asked: runs
     /// `frames` frames from `start_ns` under the lock and returns the errors.

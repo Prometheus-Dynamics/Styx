@@ -11,6 +11,9 @@ styx-measure read --socket <camera frame socket> (--frames N | --seconds S)
                   [--soft-isp <FOURCC>[:WxH]] [--report <file.json>] [--trace <file.csv>]
                   [--trace-frames N] [--roi x,y,w,h] [--start newest|next-new] [--hold N | --keep N | --stall-after N]
 styx-measure status --control <service control socket>
+styx-measure sync --socket <camera> --socket <another> --seconds S [--csv <file.csv>]
+styx-measure grid --socket <camera> --period-ns P --seconds S [--settle S]
+                  [--lock on|off --control <control socket> --camera <id>] [--csv <file.csv>]
 ```
 
 `read` attaches as a reader in its own process and measures:
@@ -36,6 +39,20 @@ region of plane 0 (bytes across, rows down), for the light-step proof in
 `testing/exposure-middle/`.
 
 `status` prints the service's `list` answer as it is.
+
+`sync` pairs each frame of the first camera with the nearest frame of each other camera within
+half a period. `grid` measures distance to the nearest whole multiple of the period in shared
+time. With `--lock on` it sends `phase <id> shared <period_ns>` so the service follows clock
+adjustments during the run. The lock stays on until disabled. A successful request confirms
+acceptance. Check the measured error and the service's phase status for convergence.
+
+Both tools use the published frame times. Check the counts before interpreting offsets as
+exposure alignment. `mid_exposure` counts matching exposure stamps. `sensor_stamp` counts
+receiver times without an exposure stamp. For a native camera, check the selected tuning
+file on the installation for `[timing]`, especially after a service-only update. Without
+timing facts the receiver stamp remains the frame time. `unstamped` means neither hop was
+present, `stamp_mismatch` means the expected hop disagreed with the frame time, and
+`metadata_refused` means missing or unreadable metadata.
 
 ## Recording and replay: `styx-record`
 
