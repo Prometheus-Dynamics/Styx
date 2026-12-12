@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use styx_controls::{Control, ControlValue, FrameMetadata, Hop};
-use styx_format::{FourCc, Interval, MediaFormat, Resolution};
+use styx_format::{FourCc, Interval, MediaFormat, Resolution, Transfer};
 use styx_frame::{
     BufferSize, FdMemory, FrameEntry, FrameLease, FramePool, HostMemory, Layouts, PlaneLayout,
 };
@@ -191,6 +191,8 @@ impl Stream {
             session.note.clone(),
             controls,
         ));
+        let in_force = session.in_force(&wanted);
+        let curve_moved = table.curve_moved(&in_force);
         let env = Env {
             path,
             config,
@@ -198,7 +200,8 @@ impl Stream {
             commands: commands_rx,
             frames: frames_tx,
             wanted,
-            in_force: session.in_force(&wanted),
+            in_force,
+            curve_moved,
             table,
             devices: devices.clone(),
             attempt: 0,
@@ -777,13 +780,19 @@ impl Session {
         }
     }
 
-    fn entry(&self, sequence: u32, stamp: u64, len: usize) -> FrameEntry {
+    /// The frame's entry. With the node's gamma control moved off its default (`curve_moved`),
+    /// the declared transfer is no longer the frame's: it is unknown.
+    fn entry(&self, sequence: u32, stamp: u64, len: usize, curve_moved: bool) -> FrameEntry {
         let layouts = match self.layouts {
             Some(layouts) => layouts,
             // A compressed frame is one plane of the bytes it took; `len <= payload` was checked.
             None => Layouts::new(&[PlaneLayout::new(0, len, len)]).unwrap_or(Layouts::EMPTY),
         };
-        FrameEntry::new(u64::from(sequence), stamp, self.media, layouts)
+        let mut media = self.media;
+        if curve_moved {
+            media.transfer = Transfer::Unknown;
+        }
+        FrameEntry::new(u64::from(sequence), stamp, media, layouts)
     }
 
     /// Stops the stream. The device closes when the session drops.
@@ -829,6 +838,7 @@ fn negotiate(
                     colorspace: got.colorspace,
                     encoding: u32::from(got.ycbcr_enc),
                     quantization: u32::from(got.quantization),
+                    transfer: u32::from(got.xfer_func),
                 },
             }
         }
@@ -854,6 +864,7 @@ fn negotiate(
                     colorspace: got.colorspace,
                     encoding: got.ycbcr_enc,
                     quantization: got.quantization,
+                    transfer: got.xfer_func,
                 },
             }
         }
@@ -993,6 +1004,9 @@ struct Env {
     wanted: [ControlValue; Control::COUNT],
     /// What the driver has: what was asked, or the nearest it takes. Read when the controls are.
     in_force: [ControlValue; Control::COUNT],
+    /// The node's gamma control is off its default in `in_force` (worked out with it, not per
+    /// frame): the frames' transfer is unknown.
+    curve_moved: bool,
     table: Table,
     devices: Vec<RawControl>,
     attempt: u32,
@@ -1066,6 +1080,7 @@ impl Env {
         self.table = table;
         self.devices.clone_from(&controls.devices);
         self.in_force = session.in_force(&self.wanted);
+        self.curve_moved = self.table.curve_moved(&self.in_force);
         self.shared.set_controls(controls);
     }
 
@@ -1304,7 +1319,7 @@ impl Env {
                 self.shared.arrival_stamped.fetch_add(1, Ordering::Relaxed);
                 duration_ns(monotonic_now()?)
             };
-            let entry = session.entry(done.sequence, stamp, len);
+            let entry = session.entry(done.sequence, stamp, len, self.curve_moved);
             frame = match session.delivery {
                 Delivery::Dmabuf => session.pool.acquire_at(index, entry).ok(),
                 Delivery::Copied => match session.pool.acquire(entry) {

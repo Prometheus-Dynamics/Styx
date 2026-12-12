@@ -204,6 +204,8 @@ pub(crate) struct Slot {
     span: Span,
     scale: Scale,
     shape: Shape,
+    /// The driver's default value.
+    default: i64,
 }
 
 impl Table {
@@ -244,6 +246,7 @@ impl Table {
                 },
                 scale: mapping.scale,
                 shape: mapping.shape,
+                default: info.default,
             });
         }
         Table {
@@ -274,6 +277,16 @@ impl Table {
             .into_iter()
             .filter(|&control| self.supports(control))
             .collect()
+    }
+
+    /// Whether the node's gamma control is set (`in_force`) to other than the driver's default:
+    /// then the driver's curve is not the one its format declares.
+    pub(crate) fn curve_moved(&self, in_force: &[ControlValue; Control::COUNT]) -> bool {
+        let gamma = Control::Gamma;
+        self.slot(gamma).is_ok_and(|slot| {
+            matches!(in_force[gamma.index()], ControlValue::Manual(_))
+                && raw_of(slot, in_force[gamma.index()]) != slot.default
+        })
     }
 
     /// Whether two values of `control` are one value of the driver's. Only for a control on a

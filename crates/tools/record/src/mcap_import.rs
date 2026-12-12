@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use styx_controls::FrameMetadata;
-use styx_format::{ColorSpace, FourCc, Interval, MediaFormat, Resolution};
+use styx_format::{ColorSpace, FourCc, Interval, MediaFormat, Resolution, Transfer};
 use styx_frame::{FrameEntry, Layouts, PlaneLayout, packed_layouts};
 
 use crate::cdr::Cdr;
@@ -598,6 +598,22 @@ fn header_from_map(map: &BTreeMap<String, String>) -> Result<RecordingHeader, Re
         .ok_or(RecordError::Corrupt("zero resolution"))?;
     let mut format = MediaFormat::with_defaults(FourCc::from(num("fourcc")?), resolution);
     format.color = ColorSpace::from_code(num("color")? as u8);
+    // A map with no transfer says nothing of it.
+    format.transfer = match map.get("transfer").map(String::as_str) {
+        None => Transfer::Unknown,
+        Some(name) => [
+            Transfer::Unknown,
+            Transfer::Linear,
+            Transfer::Srgb,
+            Transfer::Bt709,
+            Transfer::Curve,
+        ]
+        .into_iter()
+        .find(|t| t.name() == name)
+        .ok_or(RecordError::Corrupt(
+            "recording metadata names an unknown transfer",
+        ))?,
+    };
     let interval = match get("interval")?.split_once('/') {
         Some((n, d)) => Some(Interval {
             numerator: n
@@ -731,7 +747,7 @@ fn assemble(
     let resolution =
         Resolution::new(part.width, part.height).ok_or(RecordError::Corrupt("zero resolution"))?;
     let mut format = MediaFormat::with_defaults(code, resolution);
-    format.color = ColorSpace::from_code(part.color);
+    format.set_color_byte(part.color);
     let layouts = if compressed {
         Layouts::new(&[PlaneLayout::new(0, 0, data.len())]).ok_or(RecordError::Corrupt("layout"))?
     } else {

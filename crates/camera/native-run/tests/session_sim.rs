@@ -50,6 +50,12 @@ fn until<C: Clock>(
             .expect("next_event");
         if let Event::Frame(lease) = &event {
             ids.push(lease.id());
+            // The receiver's frames are the sensor's samples: linear light.
+            assert_eq!(
+                lease.format().transfer,
+                styx_format::Transfer::Linear,
+                "a raw frame's transfer"
+            );
         }
         if done(&event) {
             return (event, ids);

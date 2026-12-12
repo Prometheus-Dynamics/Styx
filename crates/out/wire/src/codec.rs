@@ -6,7 +6,7 @@
 //! | --- | --- | --- |
 //! | 0 | `version` | Protocol version ([`VERSION`] = 1) |
 //! | 1 | `flags` | Reserved (0 in v1) |
-//! | 2 | `color_space` | [`ColorSpace::code`] |
+//! | 2 | `color` | [`styx_format::color_byte`]: [`styx_format::ColorSpace::code`] low, [`styx_format::Transfer::code`] high |
 //! | 3 | `color_range` | 0 = `Unknown`, 1 = `Full`, 2 = `Limited` |
 //! | 4..6 | `chunk_index` | 0-based chunk index (`0..chunk_count`) |
 //! | 6..8 | `chunk_count` | Total chunks in the frame (`1..=MAX_CHUNKS`) |
@@ -21,8 +21,7 @@
 use core::fmt;
 
 use styx_format::{
-    ColorRange, ColorSpace, FourCc, LayoutError, MediaFormat, Resolution, plane_geometry,
-    plane_sizes,
+    ColorRange, FourCc, LayoutError, MediaFormat, Resolution, plane_geometry, plane_sizes,
 };
 
 /// Wire protocol version. Decoders refuse any other value.
@@ -287,7 +286,7 @@ impl ChunkHeader {
     pub(crate) fn write_bytes(&self, out: &mut [u8; HEADER_LEN]) {
         out[0] = VERSION;
         out[1] = 0;
-        out[2] = self.frame.format.color.code();
+        out[2] = self.frame.format.color_byte();
         out[3] = range_to_code(self.frame.format.range);
         out[4..6].copy_from_slice(&self.chunk_index.to_le_bytes());
         out[6..8].copy_from_slice(&self.chunk_count.to_le_bytes());
@@ -330,7 +329,7 @@ impl ChunkHeader {
         if flags != 0 {
             return Err(WireError::UnknownFlags(flags));
         }
-        let color = ColorSpace::from_code(packet[2]);
+        let (color, transfer) = styx_format::split_color_byte(packet[2]);
         let range = range_from_code(packet[3]);
         let chunk_index = u16::from_le_bytes([packet[4], packet[5]]);
         let chunk_count = u16::from_le_bytes([packet[6], packet[7]]);
@@ -347,7 +346,7 @@ impl ChunkHeader {
 
         let resolution = Resolution::new(width, height).ok_or(WireError::Zero)?;
         let frame = FrameDescriptor::new(
-            MediaFormat::new(code, resolution, color, range),
+            MediaFormat::new(code, resolution, color, range).with_transfer(transfer),
             stride,
             total_len,
         )?;

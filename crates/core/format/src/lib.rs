@@ -22,8 +22,9 @@ mod fourcc;
 mod geometry;
 mod info;
 mod media;
+mod tone;
 
-pub use color::{ColorRange, ColorSpace};
+pub use color::{ColorRange, ColorSpace, Transfer, color_byte, split_color_byte};
 pub use fourcc::{FourCc, ParseFourCcError};
 pub use geometry::{
     LayoutError, MAX_PLANES, PlaneGeometry, PlaneSize, Planes, plane_geometry, plane_sizes,
@@ -33,3 +34,4 @@ pub use info::{
     PackedPixel, Storage,
 };
 pub use media::{Interval, IntervalStepwise, MediaFormat, Resolution};
+pub use tone::{MAX_TONE_KNOTS, ToneCurve};

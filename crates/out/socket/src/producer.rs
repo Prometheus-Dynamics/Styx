@@ -866,6 +866,14 @@ impl<M> Producer<M> {
         self.state.set_isp(isp);
     }
 
+    /// Writes the tone curve this stream's frames labelled `styx_format::Transfer::Curve` are
+    /// made with to the state page every reader maps, or `None` for no curve. Call it when the
+    /// curve changes, not per frame: no bell is rung, and a reader reads it when
+    /// [`crate::Reader::tone_seq`] moves.
+    pub fn set_tone(&mut self, curve: Option<&styx_format::ToneCurve>) {
+        self.state.set_tone(curve);
+    }
+
     /// The producer's state now: running, or retrying or held since when.
     pub fn producer_state(&self) -> ProducerState {
         self.state.state()

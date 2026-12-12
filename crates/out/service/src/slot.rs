@@ -87,6 +87,13 @@ pub struct IspStatus {
     /// `None` otherwise. The journal says when it begins and ends; the status's `isp_short=`
     /// carries it while it lasts.
     pub stall: Option<String>,
+    /// The transfer the processed pictures carry (`tone <id>`), unknown before the stream is up.
+    pub transfer: styx_format::Transfer,
+    /// For [`styx_format::Transfer::Curve`], the curve, as each processed socket's state page
+    /// carries it.
+    pub tone: Option<styx_format::ToneCurve>,
+    /// Times the transfer or the curve changed since the service started.
+    pub tone_changes: u64,
 }
 
 /// Whether a camera's frames go to readers in other processes, and why not when they don't.
@@ -1634,6 +1641,18 @@ impl Slot {
 
     pub(crate) fn isp_refused(&self) {
         lock(&self.status).isp.refused += 1;
+    }
+
+    /// The transfer and curve the processed pictures carry from now on.
+    pub(crate) fn isp_tone(
+        &self,
+        transfer: styx_format::Transfer,
+        curve: Option<&styx_format::ToneCurve>,
+    ) {
+        let mut status = lock(&self.status);
+        status.isp.transfer = transfer;
+        status.isp.tone = curve.copied();
+        status.isp.tone_changes += 1;
     }
 
     pub(crate) fn isp_form(&self, form: &'static str) {

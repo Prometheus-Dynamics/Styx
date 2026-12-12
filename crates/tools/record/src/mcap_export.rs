@@ -198,6 +198,7 @@ pub(crate) fn header_to_map(header: &RecordingHeader) -> BTreeMap<String, String
         ("width".into(), format.resolution.width.to_string()),
         ("height".into(), format.resolution.height.to_string()),
         ("color".into(), format.color.code().to_string()),
+        ("transfer".into(), format.transfer.name().into()),
         (
             "interval".into(),
             header
@@ -273,7 +274,7 @@ fn encode_meta(
     w.string(&format.code.to_string());
     w.u32(format.resolution.width.get());
     w.u32(format.resolution.height.get());
-    w.u8(format.color.code());
+    w.u8(format.color_byte());
     w.u64(entry.timestamp_ns);
     w.u8(1); // CLOCK_MONOTONIC
     w.u8(backend);

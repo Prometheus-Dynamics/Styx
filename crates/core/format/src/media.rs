@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use crate::{ColorRange, ColorSpace, FourCc};
+use crate::{ColorRange, ColorSpace, FourCc, Transfer};
 
 /// A frame's width and height in pixels, both non-zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -103,7 +103,7 @@ impl IntervalStepwise {
     }
 }
 
-/// A frame format: code, size, colour space and range.
+/// A frame format: code, size, colour space, range and transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MediaFormat {
@@ -111,6 +111,10 @@ pub struct MediaFormat {
     pub resolution: Resolution,
     pub color: ColorSpace,
     pub range: ColorRange,
+    /// How the code values relate to light ([`Transfer`]); [`Transfer::Unknown`] unless the
+    /// frame's maker says.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub transfer: Transfer,
 }
 
 impl MediaFormat {
@@ -125,7 +129,25 @@ impl MediaFormat {
             resolution,
             color,
             range,
+            transfer: Transfer::Unknown,
         }
+    }
+
+    /// The same format with `transfer`.
+    #[must_use]
+    pub const fn with_transfer(mut self, transfer: Transfer) -> Self {
+        self.transfer = transfer;
+        self
+    }
+
+    /// The colour space and transfer as one byte ([`crate::color_byte`]).
+    pub const fn color_byte(&self) -> u8 {
+        crate::color_byte(self.color, self.transfer)
+    }
+
+    /// Sets the colour space and transfer from [`MediaFormat::color_byte`]'s byte.
+    pub fn set_color_byte(&mut self, byte: u8) {
+        (self.color, self.transfer) = crate::split_color_byte(byte);
     }
 
     /// `code`'s default colour space and range: what Styx's own ISPs make (YUV is limited-range

@@ -558,6 +558,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
             })
         }
         ("frame", [id]) => with_slot(shared, id, frame),
+        ("tone", [id]) => with_slot(shared, id, tone),
         ("modes", [id]) => with_slot(shared, id, modes),
         ("isp", [id, keys @ ..]) if !keys.is_empty() => {
             with_slot(shared, id, |slot| change_isp(slot, keys))
@@ -1490,6 +1491,31 @@ fn frame(slot: &Slot) -> Vec<String> {
         ],
         None => vec!["err no frame yet".to_string()],
     }
+}
+
+/// The transfer the camera's processed pictures carry and, for a curve, its knots (`linear:code`
+/// on the 16-bit scale, as `styx_format::ToneCurve` holds them). `changes` moves each time either
+/// changes.
+fn tone(slot: &Slot) -> Vec<String> {
+    let isp = slot.snapshot().isp;
+    if isp.asked == crate::config::IspMode::None {
+        return vec![format!(
+            "err camera {} has no processed stream: its config has no isp",
+            slot.id
+        )];
+    }
+    let mut line = format!(
+        "tone transfer={} changes={}",
+        isp.transfer.name(),
+        isp.tone_changes
+    );
+    if let Some(curve) = isp.tone {
+        line.push_str(" knots=");
+        for (i, [x, y]) in curve.knots().iter().enumerate() {
+            let _ = write!(line, "{}{x}:{y}", if i == 0 { "" } else { "," });
+        }
+    }
+    vec![line, "ok".to_string()]
 }
 
 /// The control socket's effective mode and group. The group is its name when `/etc/group` has one.

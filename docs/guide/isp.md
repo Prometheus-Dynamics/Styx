@@ -127,6 +127,15 @@ isp_temporal_denoise = true  # the back end's temporal denoise (default true)
   doubling to `isp_retry_cap_ms`). The status names the ISP in use and every refusal's reason
   (`isp=`, `isp_reason=`). Each frame's metadata says what made it: the camera, the PiSP or the
   soft ISP.
+- **Transfer:** every frame's format carries its transfer (`MediaFormat::transfer`, in the high
+  four bits of the colour byte on every wire and in recordings). Raw frames are `linear`. Without
+  the 3A loop both ISPs make `srgb`. With it they make `curve`: the tuning's gamma curve with the
+  brightness and contrast in force, as up to 65 knots `[linear, code]` on a 16-bit scale
+  (`styx_format::ToneCurve`). Each processed socket's state page carries the curve
+  (`styx_socket::Reader::tone`, re-read when `Reader::tone_seq` moves), written when it changes
+  and never per frame, and `tone <id>` gives it. The per-frame contrast stretch is not in it.
+  V4L2 and libcamera frames carry what the driver or libcamera declares, and `unknown` once a gamma
+  control is moved from its default.
 - **Fallback, said out loud:** while `auto` runs the soft ISP because the back end refused,
   `isp_fallback=` carries the refusal. It is `-` when the back end makes the frames.
 - **Left out:** `isp_left_out=` names each setting the ISP in force does not apply, and why.

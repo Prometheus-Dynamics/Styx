@@ -37,6 +37,7 @@ use styx_aaa::{
 };
 use styx_controller::Controller;
 use styx_controls::{Control, ControlValue, Update};
+use styx_format::{MAX_TONE_KNOTS, ToneCurve};
 use styx_select::SensorTiming;
 use styx_settings::IspSettings;
 
@@ -1145,6 +1146,43 @@ impl Aaa {
         }
     }
 
+    /// The brightness and contrast the loop applies now: with the tuning, they decide
+    /// [`Aaa::tone_curve`].
+    pub(crate) fn picture(&self) -> (f64, f64) {
+        (self.meta.controls.brightness, self.meta.controls.contrast)
+    }
+
+    /// The curve the ISP's pictures are made with, short of the per-frame contrast stretch: the
+    /// tuning's gamma curve (the contrast algorithm's default without one) with the brightness and
+    /// contrast controls in force, as the contrast algorithm composes them. `None` when it does
+    /// not fit a [`ToneCurve`] (more than its knots). The stretch, when the tuning turns it on,
+    /// moves the curve by a small affine part per frame that is not in it.
+    pub(crate) fn tone_curve(&self) -> Option<ToneCurve> {
+        let default;
+        let gamma = match &self.tuning.contrast {
+            Some(contrast) => &contrast.gamma_curve,
+            None => {
+                default = styx_aaa::tuning::ContrastTuning::default().gamma_curve;
+                &default
+            }
+        };
+        let (b, c) = self.picture();
+        let points = gamma.points();
+        if points.len() > MAX_TONE_KNOTS {
+            return None;
+        }
+        let mut knots = [(0.0, 0.0); MAX_TONE_KNOTS];
+        for (knot, &(x, y)) in knots.iter_mut().zip(points) {
+            let y = if b != 0.0 || c != 1.0 {
+                ((y - 0.5) * c + 0.5 + b).clamp(0.0, 1.0)
+            } else {
+                y
+            };
+            *knot = (x, y);
+        }
+        ToneCurve::from_unit_points(&knots[..points.len()])
+    }
+
     /// Whether the back end's temporal denoise runs on the frames. A change builds the controller
     /// again on the next step, from what it had settled on (its warm start), so spatial and colour
     /// denoise move to the values tuned for it and the settings carry the temporal ones or none.
@@ -1812,6 +1850,59 @@ mod tests {
             r_now.to_string(),
             "red kept at AWB's"
         );
+    }
+
+    #[test]
+    fn the_sent_curve_is_the_loops_gamma_and_moves_with_brightness_and_contrast() {
+        let link = Link::default();
+        link.set_timing(Some(timing()));
+        // The per-frame contrast stretch is left out of the sent curve (an affine part of at most
+        // `lo_max` / `hi_max` at the ends): off here, the sent curve is the one made, to rounding.
+        let tuning = Tuning {
+            contrast: Some(styx_aaa::tuning::ContrastTuning {
+                ce_enable: false,
+                ..styx_aaa::tuning::ContrastTuning::default()
+            }),
+            ..Tuning::default()
+        };
+        let mut aaa = Aaa::new(tuning, false, "defaults".into(), 1, 2, None);
+        let mut acc = styx_aaa::StatsAccumulator::new(4, 4, 64, 0.99);
+        for zy in 0..4 {
+            for zx in 0..4 {
+                acc.add(zx, zy, 0.25, 0.25, 0.25);
+            }
+        }
+        aaa.stats = acc.finish();
+        let raw = styx_controls::FrameMetadata {
+            exposure_us: 4000,
+            analogue_gain_milli: 1000,
+            ..styx_controls::FrameMetadata::default()
+        };
+        let mut settings = IspSettings::neutral(0.0);
+        let mut last = None;
+        for (frame, (name, value)) in [
+            ("brightness", "0"),
+            ("brightness", "0.2"),
+            ("contrast", "1.5"),
+            ("brightness", "-0.3"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            link.set(name, value).expect(value);
+            assert!(aaa.step(&link, frame as u64 + 1, &raw, 120_000, &mut settings));
+            let curve = aaa.tone_curve().expect("the default gamma fits");
+            let gamma = settings.gamma.as_ref().expect("gamma");
+            for x in [0.01, 0.05, 0.18, 0.5, 0.9] {
+                let (sent, made) = (curve.encode(x), gamma.eval(x));
+                assert!(
+                    (sent - made).abs() < 1e-4,
+                    "{name}={value}: at {x} sent {sent}, made with {made}"
+                );
+            }
+            assert_ne!(Some(curve), last, "{name}={value} moves the curve");
+            last = Some(curve);
+        }
     }
 
     #[test]

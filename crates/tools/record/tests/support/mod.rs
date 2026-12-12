@@ -108,8 +108,15 @@ pub fn samples(seed: u64) -> Vec<Sample> {
     let mjpg = FourCc::new(*b"MJPG");
     let shapes: Vec<(MediaFormat, Layouts)> = vec![
         packed(FourCc::GREY, 64, 32, Some(128), None),
-        packed(FourCc::NV12, 128, 64, Some(64), Some(64)),
-        packed(FourCc::YUYV, 96, 40, None, None),
+        // Two carry a transfer, so every path that keeps a frame's format keeps it too.
+        {
+            let (format, layouts) = packed(FourCc::NV12, 128, 64, Some(64), Some(64));
+            (format.with_transfer(styx_format::Transfer::Bt709), layouts)
+        },
+        {
+            let (format, layouts) = packed(FourCc::YUYV, 96, 40, None, None);
+            (format.with_transfer(styx_format::Transfer::Curve), layouts)
+        },
         (
             MediaFormat::with_defaults(mjpg, Resolution::new(640, 480).unwrap()),
             Layouts::new(&[PlaneLayout::new(0, 0, 300)]).unwrap(),

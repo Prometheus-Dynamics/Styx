@@ -1445,8 +1445,10 @@ impl<'a, C: Clock> Session<'a, C> {
             stride: layout.stride,
         };
         let connection = self.client.generation();
+        // The receiver's frames are the sensor's raw values: linear in light.
         let frames = open_frames_at(self.client, self.camera.receiver().index, stream, geometry)
-            .map_err(|e| stream_fault(e, &format!("frame stream {stream}")))?;
+            .map_err(|e| stream_fault(e, &format!("frame stream {stream}")))?
+            .with_transfer(styx_format::Transfer::Linear);
 
         let mut running = Running {
             sensor,

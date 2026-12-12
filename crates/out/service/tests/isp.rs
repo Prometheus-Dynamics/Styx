@@ -361,6 +361,7 @@ struct Took {
     code: FourCc,
     width: u32,
     height: u32,
+    transfer: styx_format::Transfer,
 }
 
 /// The next frame on `reader`, waiting up to five seconds.
@@ -376,6 +377,7 @@ fn take(reader: &mut Reader) -> Result<Took, ReadError> {
                 code: format.code,
                 width: format.resolution.width.get(),
                 height: format.resolution.height.get(),
+                transfer: format.transfer,
             });
         }
         assert!(Instant::now() < deadline, "no frame within 5 s");
@@ -609,6 +611,13 @@ fn back_end_frames_with_the_copy_counted_and_none_allocated() {
         IspActive::Pisp,
         "the state page names the ISP"
     );
+    // No 3A: the back end's gamma block is its sRGB curve, and no curve is sent.
+    assert!(
+        warm.iter()
+            .all(|t| t.transfer == styx_format::Transfer::Srgb),
+        "{warm:?}"
+    );
+    assert_eq!(reader.tone(), None);
 
     // Steady state: the ISP thread's allocations over 60 frames.
     let before_alloc = ISP_ALLOCATIONS.load(Ordering::Relaxed);
@@ -750,6 +759,11 @@ fn refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_b
         .filter(|w| w[0].made_by != w[1].made_by)
         .count();
     assert_eq!(runs, 2, "pisp -> soft -> pisp: {:?}", made_by_runs(&seen));
+    assert!(
+        seen.iter()
+            .all(|t| t.transfer == styx_format::Transfer::Srgb),
+        "both ISPs' frames say sRGB without 3A"
+    );
     let at_switch = seen
         .windows(2)
         .filter(|w| w[0].made_by != w[1].made_by)

@@ -996,6 +996,15 @@ impl<M> Frames<M> {
         self
     }
 
+    /// The same stream with its frames labelled `transfer` ([`MediaFormat::transfer`]): the
+    /// contract declares none, and the caller knows what the stream carries (a sensor's raw
+    /// values are [`styx_format::Transfer::Linear`]).
+    #[must_use]
+    pub fn with_transfer(mut self, transfer: styx_format::Transfer) -> Self {
+        self.format.transfer = transfer;
+        self
+    }
+
     /// Hands out each frame at its start as well, while it is still being written
     /// ([`Event::Started`]), when the stream says when frames begin (a receiver that knows its
     /// buffer at the start: Lemnos's frame-starts part). Nothing changes on a stream that does not,

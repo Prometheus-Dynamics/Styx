@@ -1,6 +1,7 @@
-//! A frame's colour label, from the colour space libcamera settled on for its stream.
+//! A frame's colour label, from the colour space libcamera settled on for its stream: its matrix,
+//! range and transfer function.
 
-use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
+use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution, Transfer};
 
 /// What the stream's colour space says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8,6 +9,8 @@ pub(crate) struct Declared {
     /// The YUV matrix, `None` where it names none.
     pub(crate) matrix: Option<ColorSpace>,
     pub(crate) range: ColorRange,
+    /// The transfer function libcamera names.
+    pub(crate) transfer: Transfer,
 }
 
 /// The format of frames of `code` declared so (`None`: libcamera says nothing).
@@ -23,6 +26,7 @@ pub(crate) fn media(
     let Some(info) = code.info() else {
         return media;
     };
+    media.transfer = declared.transfer;
     if info.is_yuv() {
         // A YUV stream whose space names no matrix keeps the undeclared one.
         if let Some(matrix) = declared.matrix {
@@ -50,14 +54,65 @@ mod tests {
             (Some(C::Bt2020), R::Limited, (C::Bt2020, R::Limited)),
             (None, R::Full, (C::Bt601, R::Limited)),
         ] {
-            let m = media(FourCc::NV12, size, Some(Declared { matrix, range }));
+            let m = media(
+                FourCc::NV12,
+                size,
+                Some(Declared {
+                    matrix,
+                    range,
+                    transfer: Transfer::Unknown,
+                }),
+            );
             assert_eq!((m.color, m.range), want, "{matrix:?} {range:?}");
-            let jpeg = media(FourCc::MJPG, size, Some(Declared { matrix, range }));
+            let jpeg = media(
+                FourCc::MJPG,
+                size,
+                Some(Declared {
+                    matrix,
+                    range,
+                    transfer: Transfer::Unknown,
+                }),
+            );
             assert_eq!((jpeg.color, jpeg.range), (C::Srgb, R::Full));
-            let grey = media(FourCc::GREY, size, Some(Declared { matrix, range }));
+            let grey = media(
+                FourCc::GREY,
+                size,
+                Some(Declared {
+                    matrix,
+                    range,
+                    transfer: Transfer::Unknown,
+                }),
+            );
             assert_eq!(grey.range, range);
         }
         let nothing = media(FourCc::YUYV, size, None);
         assert_eq!((nothing.color, nothing.range), (C::Bt601, R::Limited));
+    }
+
+    /// The transfer libcamera names is the frame's, for every kind of format; with no colour space
+    /// it is unknown.
+    #[test]
+    fn a_frame_carries_the_transfer_libcamera_names() {
+        let size = Resolution::new(640, 480).expect("a size");
+        for transfer in [
+            Transfer::Linear,
+            Transfer::Srgb,
+            Transfer::Bt709,
+            Transfer::Unknown,
+        ] {
+            let declared = Declared {
+                matrix: Some(ColorSpace::Bt709),
+                range: ColorRange::Limited,
+                transfer,
+            };
+            for code in [FourCc::NV12, FourCc::GREY, FourCc::BG10, FourCc::RG24] {
+                assert_eq!(
+                    media(code, size, Some(declared)).transfer,
+                    transfer,
+                    "{code}"
+                );
+            }
+        }
+        assert_eq!(media(FourCc::NV12, size, None).transfer, Transfer::Unknown);
     }
 }

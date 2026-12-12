@@ -118,7 +118,7 @@ fn frame_meta(s: &Sample) -> Vec<u8> {
     c.string(&format.code.to_string());
     c.u32(format.resolution.width.get());
     c.u32(format.resolution.height.get());
-    c.u8(format.color.code());
+    c.u8(format.color_byte());
     c.u64(s.entry.timestamp_ns);
     c.u8(1); // monotonic
     c.u8(3); // native
@@ -349,6 +349,7 @@ fn import_keeps_colour_and_compressed_frames() {
     while let Some(lease) = replay.next_frame().unwrap() {
         let original = &frames[seen];
         assert_eq!(lease.format().color, original.entry.format.color);
+        assert_eq!(lease.format().transfer, original.entry.format.transfer);
         assert_eq!(lease.format().code, original.entry.format.code);
         seen += 1;
     }

@@ -1,15 +1,20 @@
 //! A frame's colour label, from what the driver declares for its format (`struct v4l2_pix_format`'s
 //! colorspace, encoding and quantization). Where the driver leaves one to its default, V4L2's own
 //! rule decides it (`V4L2_MAP_YCBCR_ENC_DEFAULT`, `V4L2_MAP_QUANTIZATION_DEFAULT`): YUV is
-//! limited-range BT.601, which is also UVC's default.
+//! limited-range BT.601, which is also UVC's default. The transfer is the format's `xfer_func`,
+//! or where that is the default, `V4L2_MAP_XFER_FUNC_DEFAULT`'s rule; a sensor's raw mosaic with
+//! no transfer declared is linear.
 
-use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
+use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution, Transfer};
 
 /// `enum v4l2_colorspace`.
 const SMPTE240M: u32 = 2;
 const REC709: u32 = 3;
 const JPEG: u32 = 7;
+const SRGB: u32 = 8;
+const OPRGB: u32 = 9;
 const BT2020: u32 = 10;
+const RAW: u32 = 11;
 const DCI_P3: u32 = 12;
 
 /// What the driver declares, in V4L2's own codes (0: the default).
@@ -21,6 +26,8 @@ pub(crate) struct Declared {
     pub(crate) encoding: u32,
     /// `enum v4l2_quantization`.
     pub(crate) quantization: u32,
+    /// `enum v4l2_xfer_func`.
+    pub(crate) transfer: u32,
 }
 
 impl Declared {
@@ -30,6 +37,7 @@ impl Declared {
         let Some(info) = code.info() else {
             return media;
         };
+        media.transfer = self.transfer(info.cfa.is_some());
         if info.is_yuv() {
             media.color = self.matrix();
             media.range = self.range(match self.colorspace {
@@ -55,6 +63,25 @@ impl Declared {
                 BT2020 => ColorSpace::Bt2020,
                 _ => ColorSpace::Bt601,
             },
+        }
+    }
+
+    /// The transfer: the declared one, or the colorspace's default (`V4L2_MAP_XFER_FUNC_DEFAULT`).
+    /// A mosaic with none declared is a sensor's raw values, linear whatever the colorspace says.
+    /// opRGB, SMPTE 240M, DCI-P3 and SMPTE 2084, which Styx has no name for, are unknown.
+    fn transfer(self, mosaic: bool) -> Transfer {
+        match self.transfer {
+            1 => Transfer::Bt709,
+            2 => Transfer::Srgb,
+            5 => Transfer::Linear,
+            0 if mosaic => Transfer::Linear,
+            0 => match self.colorspace {
+                0 | OPRGB | SMPTE240M | DCI_P3 => Transfer::Unknown,
+                RAW => Transfer::Linear,
+                SRGB | JPEG => Transfer::Srgb,
+                _ => Transfer::Bt709,
+            },
+            _ => Transfer::Unknown,
         }
     }
 
@@ -114,6 +141,7 @@ mod tests {
                 colorspace,
                 encoding,
                 quantization,
+                transfer: 0,
             };
             for code in yuv {
                 let m = d.media(code, size);
@@ -134,9 +162,42 @@ mod tests {
             assert_eq!(d.media(FourCc::GREY, size).range, full, "{why}");
             assert_eq!(
                 d.media(FourCc::BG10, size),
-                MediaFormat::with_defaults(FourCc::BG10, size),
+                MediaFormat::with_defaults(FourCc::BG10, size).with_transfer(Transfer::Linear),
                 "{why}"
             );
+        }
+    }
+
+    /// The transfer each declaration gives: the declared one, else the colorspace's default; a
+    /// mosaic with none declared is linear. The declarations are (colorspace, xfer_func).
+    #[test]
+    fn a_frame_carries_the_transfer_its_driver_declares() {
+        use Transfer as T;
+        let size = Resolution::new(640, 480).expect("a size");
+        for ((colorspace, transfer), yuv, mosaic, why) in [
+            ((8, 0), T::Srgb, T::Linear, "sRGB, default transfer"),
+            ((7, 0), T::Srgb, T::Linear, "JPEG, default transfer"),
+            ((3, 0), T::Bt709, T::Linear, "Rec. 709, default transfer"),
+            ((1, 0), T::Bt709, T::Linear, "SMPTE 170M, default transfer"),
+            ((10, 0), T::Bt709, T::Linear, "BT.2020, default transfer"),
+            ((11, 0), T::Linear, T::Linear, "raw"),
+            ((0, 0), T::Unknown, T::Linear, "nothing declared"),
+            ((9, 0), T::Unknown, T::Linear, "opRGB"),
+            ((12, 0), T::Unknown, T::Linear, "DCI-P3"),
+            ((8, 1), T::Bt709, T::Bt709, "BT.709 declared"),
+            ((3, 2), T::Srgb, T::Srgb, "sRGB declared"),
+            ((8, 5), T::Linear, T::Linear, "none: linear"),
+            ((8, 7), T::Unknown, T::Unknown, "SMPTE 2084"),
+            ((8, 99), T::Unknown, T::Unknown, "a code nobody has defined"),
+        ] {
+            let d = Declared {
+                colorspace,
+                transfer,
+                ..Declared::default()
+            };
+            assert_eq!(d.media(FourCc::YUYV, size).transfer, yuv, "YUYV: {why}");
+            assert_eq!(d.media(FourCc::GREY, size).transfer, yuv, "GREY: {why}");
+            assert_eq!(d.media(FourCc::BG10, size).transfer, mosaic, "BG10: {why}");
         }
     }
 }

@@ -5,7 +5,7 @@
 //! MAGIC   = "STYXRCN1"
 //! header  = device:str keys:u16 key:str* backend:str format interval payload:u64
 //! str     = len:u16 utf8                       (at most MAX_STRING bytes, at most MAX_KEYS keys)
-//! format  = fourcc:u32 width:u32 height:u32 color:u8 range:u8
+//! format  = fourcc:u32 width:u32 height:u32 color:u8 range:u8   (color: styx_format::color_byte)
 //! interval = 0x00 | 0x01 numerator:u32 denominator:u32   (both nonzero)
 //! record  = 0x01 frame_len:u32 frame[frame_len] crc:u32 data[span]
 //!         | 0x02 channel_len:u32 channel[channel_len] crc:u32
@@ -58,7 +58,9 @@ use std::io::Read;
 use std::num::NonZeroU32;
 
 use styx_controls::{Control, ControlValue, FrameMetadata, Rect};
-use styx_format::{ColorRange, ColorSpace, FourCc, Interval, MAX_PLANES, MediaFormat, Resolution};
+use styx_format::{
+    ColorRange, ColorSpace, FourCc, Interval, MAX_PLANES, MediaFormat, Resolution, Transfer,
+};
 use styx_frame::{FrameEntry, Layouts, PlaneLayout};
 
 use crate::channel::{Channel, ChannelId, ChannelSpec, SourceClock};
@@ -143,19 +145,25 @@ fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), RecordError> {
     Ok(())
 }
 
-fn color_code(color: ColorSpace) -> u8 {
-    color.code()
+/// The colour space (low four bits) and transfer (high four) as one byte.
+fn color_code(format: &MediaFormat) -> u8 {
+    format.color_byte()
 }
 
-fn color_from(code: u8) -> Result<ColorSpace, RecordError> {
-    Ok(match code {
+fn color_from(code: u8) -> Result<(ColorSpace, Transfer), RecordError> {
+    let color = match code & 0x0f {
         0 => ColorSpace::Srgb,
         1 => ColorSpace::Bt709,
         2 => ColorSpace::Bt2020,
         3 => ColorSpace::Unknown,
         4 => ColorSpace::Bt601,
         _ => return Err(RecordError::Corrupt("unknown colour space")),
-    })
+    };
+    let transfer = Transfer::from_code(code >> 4);
+    if transfer.code() != code >> 4 {
+        return Err(RecordError::Corrupt("unknown transfer"));
+    }
+    Ok((color, transfer))
 }
 
 fn range_code(range: ColorRange) -> u8 {
@@ -179,7 +187,7 @@ fn put_format(out: &mut Vec<u8>, format: &MediaFormat) {
     out.extend_from_slice(&format.code.to_u32().to_le_bytes());
     out.extend_from_slice(&format.resolution.width.get().to_le_bytes());
     out.extend_from_slice(&format.resolution.height.get().to_le_bytes());
-    out.push(color_code(format.color));
+    out.push(color_code(format));
     out.push(range_code(format.range));
 }
 
@@ -189,9 +197,9 @@ fn get_format(p: &mut Parser<'_>) -> Result<MediaFormat, RecordError> {
     let height = p.u32()?;
     let resolution =
         Resolution::new(width, height).ok_or(RecordError::Corrupt("zero resolution"))?;
-    let color = color_from(p.u8()?)?;
+    let (color, transfer) = color_from(p.u8()?)?;
     let range = range_from(p.u8()?)?;
-    Ok(MediaFormat::new(code, resolution, color, range))
+    Ok(MediaFormat::new(code, resolution, color, range).with_transfer(transfer))
 }
 
 pub(crate) fn encode_header(header: &RecordingHeader) -> Result<Vec<u8>, RecordError> {
@@ -672,6 +680,23 @@ mod tests {
     fn header_round_trips() {
         let bytes = encode_header(&header()).unwrap();
         assert_eq!(decode_header(&bytes).unwrap(), header());
+    }
+
+    #[test]
+    fn a_header_keeps_its_transfer_and_refuses_an_unknown_one() {
+        let mut with = header();
+        with.format = with.format.with_transfer(Transfer::Srgb);
+        let bytes = encode_header(&with).unwrap();
+        assert_eq!(
+            decode_header(&bytes).unwrap().format.transfer,
+            Transfer::Srgb
+        );
+        assert_eq!(
+            color_from(0x41).unwrap(),
+            (ColorSpace::Bt709, Transfer::Curve)
+        );
+        assert!(color_from(0x50).is_err(), "transfer 5 is unknown");
+        assert!(color_from(0x05).is_err(), "colour space 5 is unknown");
     }
 
     #[test]

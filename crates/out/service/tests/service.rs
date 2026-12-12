@@ -2174,6 +2174,7 @@ fn the_ipc_surface_is_held_and_its_version_agrees_everywhere() {
         ("list", ""),
         ("controls", " nosuch"),
         ("frame", " nosuch"),
+        ("tone", " nosuch"),
         ("modes", " nosuch"),
         ("getd", " nosuch 0x1"),
         ("setd", " nosuch 0x1 0"),

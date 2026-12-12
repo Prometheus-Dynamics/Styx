@@ -183,7 +183,7 @@ pub(crate) fn encode_meta(entry: &FrameEntry, out: &mut [u8; FRAME_META_MAX]) ->
     out[8..12].copy_from_slice(&entry.format.code.bytes());
     out[12..16].copy_from_slice(&entry.format.resolution.width.get().to_le_bytes());
     out[16..20].copy_from_slice(&entry.format.resolution.height.get().to_le_bytes());
-    out[20] = entry.format.color.code();
+    out[20] = entry.format.color_byte();
     out[21] = range_code(entry.format.range);
     out[22] = planes as u8;
     out[23] = 0;
@@ -238,7 +238,6 @@ pub(crate) fn decode_meta(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts)> {
     let code = FourCc::new(bytes.get(8..12)?.try_into().ok()?);
     let width = NonZeroU32::new(read_u32(12)?)?;
     let height = NonZeroU32::new(read_u32(16)?)?;
-    let color = ColorSpace::from_code(bytes[20]);
     let range = range_from_code(bytes[21])?;
     let planes = usize::from(bytes[22]);
     if planes > MAX_PLANES || bytes.len() < HEADER + planes * PLANE {
@@ -254,7 +253,13 @@ pub(crate) fn decode_meta(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts)> {
         );
     }
     let layouts = Layouts::new(&items[..planes])?;
-    let format = MediaFormat::new(code, Resolution { width, height }, color, range);
+    let mut format = MediaFormat::new(
+        code,
+        Resolution { width, height },
+        ColorSpace::Unknown,
+        range,
+    );
+    format.set_color_byte(bytes[20]);
     Some((id, format, layouts))
 }
 
@@ -279,6 +284,17 @@ mod tests {
         assert_eq!(id, 42);
         assert_eq!(decoded, format);
         assert_eq!(planes, layouts);
+        for transfer in [
+            styx_format::Transfer::Linear,
+            styx_format::Transfer::Bt709,
+            styx_format::Transfer::Curve,
+        ] {
+            let format = format.with_transfer(transfer);
+            let entry = FrameEntry::new(42, 1_234_567, format, layouts);
+            let len = encode_meta(&entry, &mut out);
+            let (_, decoded, _) = decode_meta(&out[..len]).expect("decodes");
+            assert_eq!(decoded, format, "{transfer:?}");
+        }
     }
 
     #[test]

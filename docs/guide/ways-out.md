@@ -65,6 +65,7 @@ A line protocol on `<socket_dir>/control.sock` (the full table is in
 | `set <id> <control> <value> <frame>` | applies the value from that frame on |
 | `getd` / `setd <id> <device-id> ...` | a device control in the device's own units |
 | `frame <id>` | the last frame's id, timestamp, exposure and gain |
+| `tone <id>` | the transfer the processed frames carry (`unknown`, `linear`, `srgb`, `bt709`, `curve`), how often it changed, and for `curve` its knots `linear:code` on the 16-bit scale |
 | `start <id>` / `stop <id>` | the manual on and off |
 | `modes <id>` | the sensor's modes: size, bit depth, format and the rate of each mode's shortest frame, the one in force marked `current`. A V4L2 camera lists its node's formats and sizes: a `mode` line per listed size, a `range` line per stepwise or continuous range (see below) |
 | `mode <id> <W>x<H>[@fps] [format]` | switches the sensor mode, or a V4L2 node's size, at run time; answered once the new mode's first frame is published |

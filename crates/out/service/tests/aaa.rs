@@ -340,6 +340,92 @@ fn the_3a_loop_on_the_simulated_camera() {
     a_full_tuning_stays_on_the_back_end_and_names_what_it_leaves_out();
     an_output_change_on_the_back_end_keeps_the_loop_where_it_settled();
     a_mode_switch_on_the_back_end_opens_it_again_in_the_new_mode();
+    the_processed_stream_carries_its_curve_and_sends_it_again_when_brightness_moves();
+}
+
+/// Processed frames on the loop are labelled `curve`, and each processed socket's state page
+/// carries the curve (the tuning's gamma with the picture controls), as `tone` says it. A
+/// brightness or contrast change sends a new curve once: the page's sequence moves, the frames
+/// keep their label, and a setting that leaves the curve alone sends nothing.
+fn the_processed_stream_carries_its_curve_and_sends_it_again_when_brightness_moves() {
+    let rig = Rig::start("isp = \"soft\"\ntuning = \"full.toml\"\n");
+    rig.wait_for("the loop on the soft ISP", |l| {
+        field(l, "isp") == Some("soft")
+    });
+    let mut reader = rig.isp_reader();
+    let transfer = |reader: &mut Reader| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(frame) = reader.next_frame().expect("the processed stream stays up") {
+                return frame.lease().format().transfer;
+            }
+            assert!(Instant::now() < deadline, "no frame within 5 s");
+            let _ = reader.wait(Some(Duration::from_millis(5)));
+        }
+    };
+    // The curve on the page, once `tone` (the status, given it with the next frame) says the same.
+    let tone = |reader: &Reader| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let line = ask(&rig.control, &format!("tone {CAMERA}"));
+            assert_eq!(line.last().map(String::as_str), Some("ok"), "{line:?}");
+            let curve = reader.tone().expect("the page carries a curve");
+            let knots = curve
+                .knots()
+                .iter()
+                .map(|[x, y]| format!("{x}:{y}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            if field(&line[0], "knots") == Some(knots.as_str()) {
+                assert_eq!(field(&line[0], "transfer"), Some("curve"), "{line:?}");
+                let changes: u64 = field(&line[0], "changes").unwrap().parse().unwrap();
+                return (curve, changes);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tone says {line:?}, the page {knots}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert_eq!(transfer(&mut reader), styx_format::Transfer::Curve);
+    let (first, changes) = tone(&reader);
+    assert_eq!(first.knots().first(), Some(&[0, 0]));
+    let seq = reader.tone_seq();
+
+    // Nothing the curve leaves alone sends it again.
+    rig.set("saturation", "0.5", 0);
+    for _ in 0..10 {
+        let _ = take(&mut reader);
+    }
+    assert_eq!(reader.tone_seq(), seq, "saturation leaves the curve");
+    assert_eq!(tone(&reader), (first, changes));
+
+    for (control, value) in [("brightness", "0.2"), ("contrast", "1.5")] {
+        let seq = reader.tone_seq();
+        rig.set(control, value, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.tone_seq() == seq {
+            assert!(Instant::now() < deadline, "{control} sent no curve");
+            let _ = take(&mut reader);
+        }
+        let (moved, now) = tone(&reader);
+        assert_ne!(moved, first, "{control}={value}");
+        assert!(now > changes, "{control}={value}: changes {now}");
+        assert_eq!(transfer(&mut reader), styx_format::Transfer::Curve);
+        for _ in 0..10 {
+            let _ = take(&mut reader);
+        }
+        assert_eq!(
+            reader.tone_seq(),
+            seq + 1,
+            "{control}: sent once, not per frame"
+        );
+        println!(
+            "proof: {control}={value} sent the curve once: {:?}",
+            moved.knots()
+        );
+    }
 }
 
 /// A run-time mode switch (`mode`) with the loop running: the answer says the loop starts the new

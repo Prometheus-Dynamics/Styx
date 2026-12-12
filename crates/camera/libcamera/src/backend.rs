@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use styx_controls::{Control, ControlValue, FrameMetadata, Hop, Update};
-use styx_format::{MediaFormat, Resolution};
+use styx_format::{MediaFormat, Resolution, Transfer};
 use styx_frame::{
     AcquireError, BufferMemory, BufferSize, FdMemory, FrameEntry, FrameLease, FramePool,
 };
@@ -297,6 +297,9 @@ struct Inner {
     held: AtomicU64,
     dropped: AtomicU64,
     requeues: AtomicU64,
+    /// The camera's Gamma control was set: its curve is no longer the one its colour space
+    /// declares, so frames say their transfer is unknown.
+    curve_moved: AtomicBool,
 }
 
 // SAFETY: the raw pointers name libcamera objects that libcamera allows to be queued from any
@@ -363,6 +366,9 @@ impl Inner {
         // Styx took the completed request now.
         let dequeued_ns = clock_ns(libc::CLOCK_MONOTONIC) as u64;
         let mut entry = self.templates[k];
+        if self.curve_moved.load(Ordering::Relaxed) {
+            entry.format.transfer = Transfer::Unknown;
+        }
         entry.id = u64::from(sequence);
         entry.timestamp_ns = match boot_ns {
             Some(boot) => to_monotonic(boot as i128),
@@ -1027,6 +1033,7 @@ impl Capture {
             held: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             requeues: AtomicU64::new(0),
+            curve_moved: AtomicBool::new(false),
         });
         // SAFETY: `inner` is boxed, so its address is stable; it is disconnected before it drops.
         let callback = unsafe {
@@ -1198,10 +1205,19 @@ impl Capture {
         let writes = self.plan(update.control, update.value)?;
         let mut requested = self.inner.requested.lock().unwrap();
         for (id, value) in writes {
+            self.note_curve(id);
             upsert(&mut requested, id, value);
         }
         self.generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    /// Notes a write to control `id`: the Gamma control changes the camera's curve, so its frames
+    /// stop declaring a transfer from then on.
+    fn note_curve(&self, id: u32) {
+        if self.named("Gamma").is_some_and(|listed| listed.id == id) {
+            self.inner.curve_moved.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Every control the camera registers, mapped to a Styx control or a passthrough, with the
@@ -1292,6 +1308,7 @@ impl Capture {
                     )));
                 }
             };
+        self.note_curve(id);
         let mut requested = self.inner.requested.lock().unwrap();
         upsert(&mut requested, id, stored);
         self.generation.fetch_add(1, Ordering::Release);
@@ -1324,6 +1341,7 @@ impl Capture {
                 listed.name, real.min, real.max
             )));
         }
+        self.note_curve(id);
         let mut requested = self.inner.requested.lock().unwrap();
         upsert(&mut requested, id, Value::F32(value));
         self.generation.fetch_add(1, Ordering::Release);

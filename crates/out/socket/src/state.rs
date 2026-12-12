@@ -21,16 +21,24 @@
 //! switches back; 12 jobs the back end refused; 13 the time of the last reason (CLOCK_MONOTONIC
 //! ns, 0 before one); 14 the reason's length in bytes; 16 to 23 the reason's UTF-8 bytes (at most
 //! [`ISP_REASON_BYTES`], cut at a character boundary). A stream no ISP makes keeps them all zero.
+//!
+//! Words 24 to 58 are the tone block, the curve the stream's frames labelled
+//! `styx_format::Transfer::Curve` were made with ([`styx_format::ToneCurve`]), under their own
+//! seqlock: 24 seq, which only grows, so a reader that remembers it knows when to read the curve
+//! again; 25 the number of knots (0: no curve); 26 to 58 the knots, two to a word, each
+//! `linear | code << 16` in a word's low and then high half. Written when the curve changes, never
+//! per frame.
 
 use std::os::fd::OwnedFd;
 use std::sync::atomic::Ordering;
 
 use shm_ring::{Mem, MemMut, ReadMap, WriteMap, read_only, sealed_memfd};
+use styx_format::{MAX_TONE_KNOTS, ToneCurve};
 
 use crate::SocketError;
 
 /// The state page's size in bytes. The memory is rounded up to a page.
-const PAGE_BYTES: usize = 192;
+const PAGE_BYTES: usize = (W_TONE_KNOTS + TONE_WORDS) * 8;
 const W_SEQ: usize = 1;
 const W_EDGES: usize = 2;
 const W_STATE: usize = 3;
@@ -45,9 +53,14 @@ const W_ISP_REFUSED: usize = 12;
 const W_ISP_REASON_AT: usize = 13;
 const W_ISP_REASON_LEN: usize = 14;
 const W_ISP_REASON: usize = 16;
+const W_TONE_SEQ: usize = 24;
+const W_TONE_LEN: usize = 25;
+const W_TONE_KNOTS: usize = 26;
+/// Words the tone block's knots take: two to a word.
+const TONE_WORDS: usize = MAX_TONE_KNOTS.div_ceil(2);
 
 /// The words, by name, for the `styx-ipc` surface ([`crate::ipc::wire_surface`]).
-pub(crate) const WORDS: [(&str, usize); 14] = [
+pub(crate) const WORDS: [(&str, usize); 17] = [
     ("seq", W_SEQ),
     ("edges", W_EDGES),
     ("state", W_STATE),
@@ -62,6 +75,9 @@ pub(crate) const WORDS: [(&str, usize); 14] = [
     ("isp_reason_at", W_ISP_REASON_AT),
     ("isp_reason_len", W_ISP_REASON_LEN),
     ("isp_reason", W_ISP_REASON),
+    ("tone_seq", W_TONE_SEQ),
+    ("tone_len", W_TONE_LEN),
+    ("tone_knots", W_TONE_KNOTS),
 ];
 /// The longest ISP reason the page holds, in bytes.
 pub const ISP_REASON_BYTES: usize = 64;
@@ -312,6 +328,30 @@ impl StateWriter {
             .store(W_ISP_SEQ, (seq | 1).wrapping_add(1), Ordering::Release);
     }
 
+    /// Writes the tone block (its own seqlock; no state edge, no bell): `curve`, or none.
+    pub(crate) fn set_tone(&self, curve: Option<&ToneCurve>) {
+        let seq = self.map.load(W_TONE_SEQ, Ordering::Relaxed);
+        self.map.store(W_TONE_SEQ, seq | 1, Ordering::Relaxed);
+        <WriteMap as Mem>::fence(Ordering::Release);
+        let knots = curve.map_or(&[][..], ToneCurve::knots);
+        self.map
+            .store(W_TONE_LEN, knots.len() as u64, Ordering::Relaxed);
+        for i in 0..TONE_WORDS {
+            let word = |k: usize| {
+                knots
+                    .get(k)
+                    .map_or(0, |&[x, y]| u64::from(x) | u64::from(y) << 16)
+            };
+            self.map.store(
+                W_TONE_KNOTS + i,
+                word(2 * i) | word(2 * i + 1) << 32,
+                Ordering::Relaxed,
+            );
+        }
+        self.map
+            .store(W_TONE_SEQ, (seq | 1).wrapping_add(1), Ordering::Release);
+    }
+
     /// The seqlock write: odd while the words change, even when stable.
     fn publish(&self, state: ProducerState, recovery: Carried, since_ns: u64) {
         let seq = self.map.load(W_SEQ, Ordering::Relaxed);
@@ -406,6 +446,44 @@ impl StateReader {
             .map(|room| usize::try_from(room).unwrap_or(usize::MAX))
     }
 
+    /// The tone block's sequence: it moves each time the curve is written, so a reader that
+    /// remembers it reads the curve again only when it does. One load.
+    pub(crate) fn tone_seq(&self) -> u64 {
+        self.map.load(W_TONE_SEQ, Ordering::Acquire) >> 1
+    }
+
+    /// A stable reading of the tone block: the curve, or `None` when the producer gives none (or
+    /// what it gives is no curve).
+    pub(crate) fn tone(&self) -> Option<ToneCurve> {
+        let mut knots = [[0_u16; 2]; MAX_TONE_KNOTS];
+        let mut last = None;
+        for _ in 0..SNAPSHOT_TRIES {
+            let before = self.map.load(W_TONE_SEQ, Ordering::Acquire);
+            if before & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let len = self.map.load(W_TONE_LEN, Ordering::Relaxed);
+            for (i, pair) in knots.chunks_mut(2).enumerate() {
+                let word = self.map.load(W_TONE_KNOTS + i, Ordering::Relaxed);
+                for (k, knot) in pair.iter_mut().enumerate() {
+                    let half = word >> (32 * k);
+                    *knot = [half as u16, (half >> 16) as u16];
+                }
+            }
+            <ReadMap as Mem>::fence(Ordering::Acquire);
+            let after = self.map.load(W_TONE_SEQ, Ordering::Relaxed);
+            last = usize::try_from(len)
+                .ok()
+                .and_then(|n| knots.get(..n))
+                .and_then(ToneCurve::new);
+            if before == after {
+                return last;
+            }
+        }
+        last
+    }
+
     /// A stable reading of the ISP block (its own seqlock).
     pub(crate) fn isp(&self) -> IspState {
         let mut last = IspState::default();
@@ -487,6 +565,36 @@ mod tests {
             "",
             "a length past the block reads as none"
         );
+    }
+
+    #[test]
+    fn the_tone_block_round_trips_a_curve_moves_its_sequence_and_clears() {
+        let writer = StateWriter::create().expect("a state page");
+        let reader = StateReader::new(writer.reader_fd().expect("fd")).expect("map");
+        assert_eq!(reader.tone(), None);
+        let start = reader.tone_seq();
+        // The most knots, an odd count (the last word's high half unused), and two.
+        let full: Vec<[u16; 2]> = (0..MAX_TONE_KNOTS)
+            .map(|i| {
+                let x = (i * 65535 / (MAX_TONE_KNOTS - 1)) as u16;
+                [x, x / 2 + 7]
+            })
+            .collect();
+        for knots in [
+            &full[..],
+            &[[0, 0], [30_000, 40_000], [65535, 65535]],
+            &[[0, 10], [65535, 60_000]],
+        ] {
+            let curve = ToneCurve::new(knots).expect("a curve");
+            writer.set_tone(Some(&curve));
+            assert_eq!(reader.tone(), Some(curve));
+        }
+        assert_eq!(reader.tone_seq(), start + 3, "one move per write");
+        writer.set_tone(None);
+        assert_eq!(reader.tone(), None);
+        assert_eq!(reader.snapshot().edges, 0, "a curve is not a state edge");
+        writer.map.store(W_TONE_LEN, 200, Ordering::Relaxed);
+        assert_eq!(reader.tone(), None, "a count past the block reads as none");
     }
 
     #[test]

@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use styx_controls::{FrameMetadata, Hop, MadeBy, WIRE_BYTES};
-use styx_format::{MediaFormat, Resolution};
+use styx_format::{MediaFormat, Resolution, ToneCurve, Transfer};
 use styx_frame::{
     BufferMemory, BufferSize, FdMemory, FrameEntry, FrameLease, FramePool, Layouts, MemoryKind,
 };
@@ -641,6 +641,15 @@ impl Out {
         }
     }
 
+    /// Labels the output's pictures `transfer` and gives its readers `curve` (`None`: no curve).
+    fn set_tone(&mut self, transfer: Transfer, curve: Option<&ToneCurve>) {
+        self.media.transfer = transfer;
+        if let Some(turn) = &mut self.turn {
+            turn.media.transfer = transfer;
+        }
+        self.producer.set_tone(curve);
+    }
+
     fn entry(&self, raw: &FrameLease<FrameMetadata>) -> FrameEntry {
         FrameEntry::new(raw.id(), raw.timestamp_ns(), self.media, self.layouts)
     }
@@ -818,6 +827,12 @@ struct Stage {
     tdn_asked: bool,
     /// Why temporal denoise does not run now, as `isp_left_out` shows it.
     tdn_shown: Option<&'static str>,
+    /// The transfer and curve the outputs carry now ([`Stage::update_tone`]), and the loop's
+    /// brightness and contrast they were worked out for.
+    tone: Option<(Transfer, Option<ToneCurve>)>,
+    tone_picture: Option<(f64, f64)>,
+    /// The tone the status has not been given yet (`show` gives it, under the slot's lock).
+    tone_shown: Option<(Transfer, Option<ToneCurve>)>,
 }
 
 /// Whether the back end's temporal denoise runs: the back end makes the frames, it opened with
@@ -1287,8 +1302,12 @@ impl Stage {
             reason_at_ns: 0,
             shown: None,
             shapes_moved: true,
+            tone: None,
+            tone_picture: None,
+            tone_shown: None,
         };
         stage.build_outs(&outputs[..published])?;
+        stage.update_tone(true);
         stage.count_statistics();
         if let Some(why) = reason {
             stage.note(&why);
@@ -1387,6 +1406,9 @@ impl Stage {
 
     /// The status and every output's state page, when something changed.
     fn show(&mut self, slot: &Slot) {
+        if let Some((transfer, curve)) = self.tone_shown.take() {
+            slot.isp_tone(transfer, curve.as_ref());
+        }
         if self.shapes_moved {
             self.shapes_moved = false;
             let mut shapes = [None; 2];
@@ -1673,6 +1695,35 @@ impl Stage {
             }
             set_stats_black(self.be_stats.as_mut(), &self.settings);
         }
+        self.update_tone(false);
+    }
+
+    /// Gives every output the transfer its pictures have and, for a curve, the curve, when it
+    /// changed (or always, with `force`: new producers). Without the 3A loop both ISPs make
+    /// pictures through the sRGB curve. With it, through the tuning's curve with the brightness
+    /// and contrast in force ([`crate::aaa::Aaa::tone_curve`]), worked out again only when those
+    /// two move: nothing is done per frame but compare them.
+    fn update_tone(&mut self, force: bool) {
+        let picture = self.aaa.as_ref().map(crate::aaa::Aaa::picture);
+        if !force && self.tone.is_some() && picture == self.tone_picture {
+            return;
+        }
+        self.tone_picture = picture;
+        let wanted = match &self.aaa {
+            None => (Transfer::Srgb, None),
+            Some(aaa) => match aaa.tone_curve() {
+                Some(curve) => (Transfer::Curve, Some(curve)),
+                None => (Transfer::Unknown, None),
+            },
+        };
+        if !force && self.tone == Some(wanted) {
+            return;
+        }
+        self.tone = Some(wanted);
+        for out in &mut self.outs {
+            out.set_tone(wanted.0, wanted.1.as_ref());
+        }
+        self.tone_shown = Some(wanted);
     }
 
     /// Opens (or resyncs with) the back end after it was lost or reopened by a peer camera.
@@ -1701,6 +1752,7 @@ impl Stage {
                         self.note(&why);
                         return false;
                     }
+                    self.update_tone(true);
                 }
                 true
             }

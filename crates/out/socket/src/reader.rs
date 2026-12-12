@@ -785,6 +785,19 @@ impl Reader {
         self.producer.isp()
     }
 
+    /// The tone curve the stream's frames labelled `styx_format::Transfer::Curve` are made with,
+    /// as the producer's state page says now; `None` when it gives none. Read it again when
+    /// [`Reader::tone_seq`] moves.
+    pub fn tone(&self) -> Option<styx_format::ToneCurve> {
+        self.producer.tone()
+    }
+
+    /// A count that moves each time the producer writes its tone curve: one load, cheap enough
+    /// to check on every frame.
+    pub fn tone_seq(&self) -> u64 {
+        self.producer.tone_seq()
+    }
+
     /// The next thing this reader has: a frame, a change in the producer's state it is owed, or
     /// nothing new. The plain frame loop ([`Reader::next_frame`]) ignores stalls and keeps waiting
     /// through them; a reader that wants to show them calls this instead.

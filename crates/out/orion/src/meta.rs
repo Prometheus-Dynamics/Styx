@@ -11,7 +11,7 @@
 //! | 0 to 7 | The frame's id |
 //! | 8 to 11 | Format four-character code |
 //! | 12 to 15, 16 to 19 | Width, height |
-//! | 20, 21 | Colour space code, colour range code (0 full, 1 limited, 2 unknown) |
+//! | 20, 21 | Colour byte (`styx_format::color_byte`: colour space, transfer), colour range code (0 full, 1 limited, 2 unknown) |
 //! | 22 | Planes |
 //! | 24 + 24 * plane | Each plane: offset, stride, length, each a `u64` |
 
@@ -34,7 +34,6 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts)> {
     let code = FourCc::new(bytes.get(8..12)?.try_into().ok()?);
     let width = NonZeroU32::new(read_u32(12)?)?;
     let height = NonZeroU32::new(read_u32(16)?)?;
-    let color = ColorSpace::from_code(bytes[20]);
     let range = match bytes[21] {
         0 => ColorRange::Full,
         1 => ColorRange::Limited,
@@ -55,6 +54,12 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts)> {
         );
     }
     let layouts = Layouts::new(&items[..planes])?;
-    let format = MediaFormat::new(code, Resolution { width, height }, color, range);
+    let mut format = MediaFormat::new(
+        code,
+        Resolution { width, height },
+        ColorSpace::Unknown,
+        range,
+    );
+    format.set_color_byte(bytes[20]);
     Some((id, format, layouts))
 }

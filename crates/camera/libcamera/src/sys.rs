@@ -55,7 +55,7 @@ use libcamera_sys::{
     libcamera_camera_configuration_status, libcamera_control_type, libcamera_request_reuse_flag,
     libcamera_request_status as request_status, libcamera_stream_role,
 };
-use styx_format::{ColorRange, ColorSpace};
+use styx_format::{ColorRange, ColorSpace, Transfer};
 
 pub type PixelFormat = libcamera_sys::libcamera_pixel_format_t;
 pub type Size = libcamera_sys::libcamera_size_t;
@@ -163,7 +163,8 @@ pub unsafe fn styx_stream_frame_size(config: *const StreamConfiguration) -> c_ui
 /// `config` points at a live stream configuration.
 pub unsafe fn styx_stream_colour(config: *const StreamConfiguration) -> Option<Declared> {
     use libcamera_sys::{
-        libcamera_color_space_range as range, libcamera_color_space_ycbcr_encoding as ycbcr,
+        libcamera_color_space_range as range, libcamera_color_space_transfer_function as transfer,
+        libcamera_color_space_ycbcr_encoding as ycbcr,
     };
     // SAFETY: the caller's contract.
     if !unsafe { libcamera_sys::libcamera_stream_configuration_has_color_space(config) } {
@@ -182,6 +183,12 @@ pub unsafe fn styx_stream_colour(config: *const StreamConfiguration) -> Option<D
             ColorRange::Limited
         } else {
             ColorRange::Full
+        },
+        transfer: match space.transfer_function {
+            transfer::LIBCAMERA_COLOR_SPACE_TRANSFER_FUNCTION_LINEAR => Transfer::Linear,
+            transfer::LIBCAMERA_COLOR_SPACE_TRANSFER_FUNCTION_SRGB => Transfer::Srgb,
+            transfer::LIBCAMERA_COLOR_SPACE_TRANSFER_FUNCTION_REC709 => Transfer::Bt709,
+            _ => Transfer::Unknown,
         },
     })
 }
