@@ -42,7 +42,7 @@ region of plane 0 (bytes across, rows down), for the light-step proof in
 - **`Recorder`:** writes `styxrec`. That is a checksummed header (device, backend, format, buffer
   size), then one record per frame: identity, timestamp, format, planes and metadata, checksummed,
   followed by the frame's bytes as the producer wrote them.
-- **Data channels** (format version 2): streams of timestamped samples recorded beside the
+- **Data channels**: streams of timestamped samples recorded beside the
   frames, such as an IMU, a pose or a message from another process. Styx reads no sensors; the
   consumer that has the data writes it.
   - `Recorder::declare(ChannelSpec)` declares a channel once and returns its `ChannelId`. The
@@ -136,8 +136,8 @@ region of plane 0 (bytes across, rows down), for the light-step proof in
     documentation.
   - `channels()` / `channel_named` give the declarations. Those at the start of the file are
     read when it opens.
-  - Version 1 files (frames only) and version 2 files (no gap records) still read. A build
-    that reads an older version only refuses a newer file as `UnsupportedVersion(n)`.
+  - Only this build's version reads; any other is refused as `UnsupportedVersion(n)`. Nothing
+    is released, so the layout changes in place until the first release.
   - Neither path allocates once warm (tests/steady_state.rs counts).
 - **`export_mcap(&mut replay, out, ExportOptions)`:** writes a `styxrec` recording as MCAP for
   MCAP tools, in the Styx MCAP layout (`ros2` profile, CDR). Chunks are lz4 by default
@@ -337,7 +337,7 @@ from capture to display:
 - anywhere else: `wall_now + offset_ns - capture_wall_ns`, with `offset_ns` from Orion's clock
   (`Orion::clock()`, the board's wall clock minus the client's).
 
-A version-1 header (56 bytes) still reads, with `capture_wall_ns` 0. Every key is optional:
+Only this header reads: another version or length is not a preview. Every key is optional:
 
 | Key | Meaning | Range, default |
 |---|---|---|

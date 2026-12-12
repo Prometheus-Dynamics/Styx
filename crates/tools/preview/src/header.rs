@@ -15,11 +15,11 @@
 //! | 44..48 | exposure, µs (0: not known) |
 //! | 48..52 | analogue gain, thousandths (0: not known) |
 //! | 52..56 | JPEG length in bytes |
-//! | 56..64 | the same capture time on the board's wall clock, `CLOCK_REALTIME` ns since 1970 (0: not known); version 2 |
+//! | 56..64 | the same capture time on the board's wall clock, `CLOCK_REALTIME` ns since 1970 (0: not known) |
 //!
-//! The JPEG follows at once. A reader takes a newer version's header by its length and the fields
-//! it knows; a different magic is not a preview. Version 1's header is 56 bytes, without the wall
-//! clock time.
+//! The JPEG follows at once. A reader takes this layout only: another magic, version or length is
+//! not a preview. Nothing is released, so the layout changes in place at its version until the
+//! first release.
 //!
 //! Latency from capture to display: on the board, `CLOCK_MONOTONIC` now minus bytes 16..24. Off the
 //! board, a viewer moves its own wall clock onto the board's with Orion's clock comparison
@@ -32,8 +32,6 @@ pub const MAGIC: [u8; 4] = *b"SPV1";
 pub const VERSION: u16 = 2;
 /// The header's length in bytes.
 pub const HEADER_LEN: usize = 64;
-/// Version 1's length: the shortest header a reader takes.
-const V1_LEN: usize = 56;
 
 /// What a camera says about a frame, for the preview's header. Zero where not known.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -63,8 +61,7 @@ pub struct PreviewHeader {
     pub meta: FrameMeta,
     /// The JPEG's length in bytes.
     pub jpeg_len: u32,
-    /// The capture time on the board's wall clock, `CLOCK_REALTIME` ns since 1970 (0: not known,
-    /// or a version 1 header).
+    /// The capture time on the board's wall clock, `CLOCK_REALTIME` ns since 1970 (0: not known).
     pub capture_wall_ns: u64,
 }
 
@@ -92,10 +89,11 @@ impl PreviewHeader {
     }
 
     /// The header at the start of `sample` and the JPEG after it, or `None` when `sample` is not a
-    /// preview (another magic, too short, or a JPEG length past its end).
+    /// preview (another magic, version or header length, too short, or a JPEG length past its
+    /// end).
     #[must_use]
     pub fn read(sample: &[u8]) -> Option<(Self, &[u8])> {
-        let head: &[u8; V1_LEN] = sample.get(..V1_LEN)?.as_array()?;
+        let head: &[u8; HEADER_LEN] = sample.get(..HEADER_LEN)?.as_array()?;
         if head[0..4] != MAGIC {
             return None;
         }
@@ -104,18 +102,9 @@ impl PreviewHeader {
             |at: usize| u32::from_le_bytes(*head[at..at + 4].as_array::<4>().unwrap_or(&[0; 4]));
         let u64_at =
             |at: usize| u64::from_le_bytes(*head[at..at + 8].as_array::<8>().unwrap_or(&[0; 8]));
-        let len = usize::from(u16_at(6));
-        if len < V1_LEN || sample.len() < len {
+        if u16_at(4) != VERSION || usize::from(u16_at(6)) != HEADER_LEN {
             return None;
         }
-        let capture_wall_ns = if len >= HEADER_LEN {
-            sample
-                .get(56..64)
-                .and_then(|b| b.as_array::<8>())
-                .map_or(0, |b| u64::from_le_bytes(*b))
-        } else {
-            0
-        };
         let header = Self {
             width: u32_at(8),
             height: u32_at(12),
@@ -128,9 +117,9 @@ impl PreviewHeader {
                 gain_milli: u32_at(48),
             },
             jpeg_len: u32_at(52),
-            capture_wall_ns,
+            capture_wall_ns: u64_at(56),
         };
-        let jpeg = sample.get(len..len + header.jpeg_len as usize)?;
+        let jpeg = sample.get(HEADER_LEN..HEADER_LEN + header.jpeg_len as usize)?;
         Some((header, jpeg))
     }
 }
@@ -164,30 +153,6 @@ mod tests {
     }
 
     #[test]
-    fn a_version_1_header_still_reads_without_the_wall_clock_time() {
-        let header = PreviewHeader {
-            width: 16,
-            height: 8,
-            timestamp_ns: 99,
-            jpeg_len: 2,
-            capture_wall_ns: 5,
-            ..PreviewHeader::default()
-        };
-        let mut long = [0_u8; HEADER_LEN];
-        header.write(&mut long);
-        // Version 1: 56 bytes, then the JPEG.
-        let mut sample = [0_u8; V1_LEN + 2];
-        sample[..V1_LEN].copy_from_slice(&long[..V1_LEN]);
-        sample[4..6].copy_from_slice(&1_u16.to_le_bytes());
-        sample[6..8].copy_from_slice(&(V1_LEN as u16).to_le_bytes());
-        sample[V1_LEN..].copy_from_slice(&[0xAB, 0xCD]);
-        let (back, jpeg) = PreviewHeader::read(&sample).expect("a version 1 preview");
-        assert_eq!(back.timestamp_ns, 99);
-        assert_eq!(back.capture_wall_ns, 0);
-        assert_eq!(jpeg, &[0xAB, 0xCD]);
-    }
-
-    #[test]
     fn anything_else_is_not_a_preview() {
         assert!(PreviewHeader::read(b"short").is_none());
         let mut sample = [0_u8; HEADER_LEN];
@@ -200,6 +165,21 @@ mod tests {
         assert!(
             PreviewHeader::read(&sample).is_none(),
             "the JPEG runs past the end"
+        );
+        let mut good = [0_u8; HEADER_LEN];
+        PreviewHeader::default().write(&mut good);
+        assert!(PreviewHeader::read(&good).is_some());
+        let mut other_version = good;
+        other_version[4..6].copy_from_slice(&(VERSION - 1).to_le_bytes());
+        assert!(
+            PreviewHeader::read(&other_version).is_none(),
+            "another version"
+        );
+        let mut other_length = good;
+        other_length[6..8].copy_from_slice(&56_u16.to_le_bytes());
+        assert!(
+            PreviewHeader::read(&other_length).is_none(),
+            "another length"
         );
     }
 }

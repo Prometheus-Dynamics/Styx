@@ -8,9 +8,9 @@
 //! format  = fourcc:u32 width:u32 height:u32 color:u8 range:u8
 //! interval = 0x00 | 0x01 numerator:u32 denominator:u32   (both nonzero)
 //! record  = 0x01 frame_len:u32 frame[frame_len] crc:u32 data[span]
-//!         | 0x02 channel_len:u32 channel[channel_len] crc:u32        (version 2)
-//!         | 0x03 sample                                              (version 2)
-//!         | 0x04 gap_len:u32 gap[gap_len] crc:u32                    (version 3)
+//!         | 0x02 channel_len:u32 channel[channel_len] crc:u32
+//!         | 0x03 sample
+//!         | 0x04 gap_len:u32 gap[gap_len] crc:u32
 //! end     = 0x00                               (or the file simply ends)
 //! frame   = id:u64 timestamp_ns:u64 format planes:u8 plane[planes] metadata
 //! plane   = offset:u64 stride:u64 len:u64       (1 to 3 planes; each ends within payload)
@@ -27,10 +27,9 @@
 //!           channels:u16 (channel:u16 samples:u64 first_ns:u64 last_ns:u64)*
 //! ```
 //!
-//! Version 2 adds the channel and sample records; a version 1 file is a version 2 file without
-//! them. Version 3 adds the gap record; a version 2 file is a version 3 file without it. This
-//! build reads all three and writes version 3. A build that reads an older version only refuses
-//! a newer file as `UnsupportedVersion(n)`.
+//! This build reads and writes version 3 only; a file of any other version is refused as
+//! `UnsupportedVersion(n)`. Nothing is released, so the layout changes in place at its version
+//! until the first release.
 //!
 //! A gap record says what the recorder dropped before it: [`crate::QueuedRecorder`] drops a
 //! record when its queue is short (the disk is behind), and writes one gap record in the first
@@ -70,10 +69,8 @@ use crate::parse::Parser;
 
 /// The file's first eight bytes.
 pub const MAGIC: &[u8; 8] = b"STYXRCN1";
-/// The version this build writes.
+/// The version this build writes, and the only one it reads.
 pub const VERSION: u16 = 3;
-/// The oldest version this build reads (version 1: frames only).
-pub const MIN_VERSION: u16 = 1;
 /// Largest payload (one frame buffer) a recording may declare: 256 MiB.
 pub const MAX_PAYLOAD: u64 = 1 << 28;
 /// Largest header body.
@@ -627,8 +624,7 @@ fn to_usize(v: u64) -> Result<usize, RecordError> {
 }
 
 /// Reads the file's start: magic, version, header, checksum, and returns the header and the
-/// version. Refuses anything that is not a complete, checksummed header of a version this build
-/// reads ([`MIN_VERSION`] to [`VERSION`]).
+/// version. Refuses anything that is not a complete, checksummed header of [`VERSION`].
 pub(crate) fn read_header(source: &mut impl Read) -> Result<(RecordingHeader, u16), RecordError> {
     let mut fixed = [0u8; 14];
     if !crate::replay::read_full(source, &mut fixed)? {
@@ -638,7 +634,7 @@ pub(crate) fn read_header(source: &mut impl Read) -> Result<(RecordingHeader, u1
         return Err(RecordError::NotARecording);
     }
     let version = u16::from_le_bytes([fixed[8], fixed[9]]);
-    if !(MIN_VERSION..=VERSION).contains(&version) {
+    if version != VERSION {
         return Err(RecordError::UnsupportedVersion(version));
     }
     let len = u32::from_le_bytes([fixed[10], fixed[11], fixed[12], fixed[13]]) as usize;

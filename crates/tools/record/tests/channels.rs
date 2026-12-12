@@ -1,6 +1,6 @@
 //! Data channels: declarations and samples recorded beside frames, replayed in timestamp order
 //! within one frame of lookahead; late samples come out in file order, marked and counted;
-//! version 1 files still read; damaged or out-of-order channel records are refused.
+//! a file of another version is refused; damaged or out-of-order channel records are refused.
 
 use crate::support;
 
@@ -241,43 +241,15 @@ fn next_frame_reads_past_samples() {
     assert_eq!(replay.channels().len(), 1);
 }
 
-/// A version 1 file (frames only) reads as before; one with a version-2 record is refused.
 #[test]
-fn version_one_reads_and_holds_no_channels() {
-    let frames = samples(13);
-    let mut recorder = Recorder::new(Vec::new(), &header_for(&frames)).unwrap();
-    for f in &frames {
-        recorder.record_frame(&f.entry, &f.meta, &f.data).unwrap();
-    }
-    let mut bytes = recorder.finish().unwrap();
-    // The version is outside the header's checksum: a v2 recording with no channel records is
-    // byte for byte a v1 recording with the version set to 1.
-    bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
-    let (got, replay) = items(bytes);
-    assert_eq!(replay.version(), 1);
-    assert_eq!(got.len(), frames.len());
-    assert!(got.iter().all(|g| matches!(g, Got::Frame(_))));
-
-    let mut recorder = Recorder::new(Vec::new(), &header_for(&frames)).unwrap();
-    recorder.declare(imu()).unwrap();
-    let mut bytes = recorder.finish().unwrap();
-    bytes[8..10].copy_from_slice(&1u16.to_le_bytes());
-    let mut replay = Replay::new(Cursor::new(bytes)).unwrap();
-    assert!(matches!(
-        replay.next_item(),
-        Err(RecordError::Corrupt("unknown record tag"))
-    ));
-}
-
-#[test]
-fn versions_outside_the_range_are_refused_by_number() {
+fn a_file_of_another_version_is_refused_by_number() {
     let frames = samples(15);
     let bytes = Recorder::new(Vec::new(), &header_for(&frames))
         .unwrap()
         .finish()
         .unwrap();
     assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 3);
-    for version in [0u16, 4] {
+    for version in [0u16, 1, 2, 4] {
         let mut bad = bytes.clone();
         bad[8..10].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(

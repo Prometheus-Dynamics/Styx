@@ -321,9 +321,7 @@ impl<R: Read> Replay<R> {
             end_marker: false,
             restamp: Restamp::Recorded,
         };
-        if replay.version >= 2 {
-            replay.read_declarations()?;
-        }
+        replay.read_declarations()?;
         Ok(replay)
     }
 
@@ -352,7 +350,7 @@ impl<R: Read> Replay<R> {
         &self.header
     }
 
-    /// The recording's format version (1 to 3).
+    /// The recording's format version ([`crate::format::VERSION`], the only one read).
     pub fn version(&self) -> u16 {
         self.version
     }
@@ -625,9 +623,9 @@ impl<R: Read> Replay<R> {
                 Ok(Record::End)
             }
             TAG_FRAME => self.read_frame(),
-            TAG_CHANNEL if self.version >= 2 => self.read_channel(),
-            TAG_SAMPLE if self.version >= 2 => self.read_sample(),
-            TAG_GAP if self.version >= 3 => self.read_gap(),
+            TAG_CHANNEL => self.read_channel(),
+            TAG_SAMPLE => self.read_sample(),
+            TAG_GAP => self.read_gap(),
             _ => Err(RecordError::Corrupt("unknown record tag")),
         }
     }
