@@ -1,0 +1,35 @@
+[package]
+autotests = false
+name = "styx-socket"
+description = "Frames to other processes over the shared ring: the producer hands each reader the buffers, the ring and a doorbell once over a Unix socket, then one ring entry per frame. Readers hold by marks; the producer drops and never waits."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame", features = ["linux"] }
+shm-ring = { workspace = true }
+shm-ring-buffers = { workspace = true }
+shm-ring-doorbell = { workspace = true }
+shm-ring-holds = { workspace = true }
+shm-fdpass = { workspace = true }
+# Which process a reader is, as the kernel says.
+lemnos-linux-sys = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+# Its own process: it counts steady-state allocations with its own global allocator.
+name = "steady_alloc"
+path = "tests/steady_alloc.rs"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

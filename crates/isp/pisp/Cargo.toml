@@ -1,0 +1,42 @@
+[package]
+autotests = false
+name = "styx-pisp"
+description = "The PiSP (BCM2712 ISP) path: Styx's neutral ISP settings mapped into Lemnos's PiSP front and back end configuration, tiling, statistics layouts and ISP jobs on camera.isp/1 and isp.pisp/1."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-settings = { path = "../settings" }
+styx-aaa = { path = "../../algo/aaa", default-features = false, features = ["std-core"] }
+# The PiSP library (`pisp` feature): front and back end builders, tiling and statistics layouts.
+styx-lemnos = { path = "../../core/lemnos", features = ["pisp"] }
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame" }
+styx-simd = { path = "../../core/simd" }
+lemnos-core = { workspace = true }
+lemnos-client = { workspace = true }
+lemnos-contract-camera-isp = { workspace = true }
+lemnos-contract-camera-receiver = { workspace = true }
+lemnos-contract-isp-pisp = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+serde_json = "1"
+lemnos-camera-sim = { workspace = true }
+lemnos-contract-camera-sensor = { workspace = true }
+lemnos-linux-stream = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+# Its own process: reads the process-wide `styx_frame::copy_counters()` across jobs.
+name = "live_sim"
+path = "tests/live_sim.rs"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

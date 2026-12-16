@@ -1,0 +1,79 @@
+[package]
+autotests = false
+name = "styx-daedalus"
+description = "Styx frames as Daedalus values: FrameLease as the styx:frame value in the dma-buf memory location, moved to the GPU by the planner's transfers, and read from the shared ring by a graph in another process. Feature `daedalus`, off by default."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Daedalus values on the CPU: `StyxFrame`, foreign interface `styx:frame` v2, `dmabuf_memory`, and
+# Styx fault codes. Pulls neither `daedalus-wgpu`/`wgpu` nor `styx-socket` (shared-memory ring).
+daedalus = [
+    "dep:daedalus",
+    "dep:daedalus-dmabuf",
+    "dep:daedalus-types",
+    "dep:daedalus-abi",
+    "dep:styx-frame",
+    "dep:styx-format",
+    "dep:styx-controls",
+]
+# GPU / wgpu backend integration (`GpuOptions`, `with_frames`, `open_error_status`).
+wgpu = ["daedalus", "dep:daedalus-wgpu"]
+# Cross-process shared-memory ring frames (`StyxFrame::from_ring`, `next_value`, `latest_value`).
+ring = ["daedalus", "dep:styx-socket"]
+# Loaded plugin backend integration (`with_plugin_frames`).
+plugin = ["daedalus", "dep:daedalus-loader"]
+# Orion's own refusals (`ClientError::Revision`, `ClientError::Level`) mapped to their fault codes.
+orion = ["dep:orion"]
+
+[dependencies]
+styx-frame = { path = "../../core/frame", optional = true }
+styx-socket = { path = "../socket", optional = true }
+daedalus = { workspace = true, features = ["std"], optional = true }
+daedalus-dmabuf = { workspace = true, optional = true }
+daedalus-types = { workspace = true, optional = true }
+daedalus-wgpu = { workspace = true, optional = true }
+daedalus-abi = { workspace = true, optional = true }
+# A loaded plugin's backend, listing `styx:frame` as foreign (`with_plugin_frames`).
+daedalus-loader = { workspace = true, optional = true }
+styx-format = { path = "../../core/format", optional = true }
+# The frame metadata blob a frame's handle answers with (`styx:frame` v1 `meta`).
+styx-controls = { path = "../../core/controls", optional = true }
+orion = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+lemnos-linux-sys = { workspace = true }
+styx-frame = { path = "../../core/frame", features = ["linux"] }
+daedalus = { workspace = true, features = ["std"] }
+daedalus-backend = { workspace = true }
+daedalus-cpu = { workspace = true }
+daedalus-cpu-author = { workspace = true }
+daedalus-dmabuf = { workspace = true }
+daedalus-registry = { workspace = true }
+daedalus-runner = { workspace = true }
+daedalus-types = { workspace = true }
+# The GPU backend for the import test (tests/gpu.rs): the wgpu device and its shader authoring crate.
+daedalus-wgpu-author = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+# Its own process: it counts imports and uploads on the process's one shared device, which other GPU tests also use.
+name = "offset"
+path = "tests/offset.rs"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]]
+# Its own process: its own #[global_allocator], and frame handles take their owners from a
+# process-wide free list that other tests' frames would take from beside it.
+name = "steady_alloc"
+path = "tests/steady_alloc.rs"

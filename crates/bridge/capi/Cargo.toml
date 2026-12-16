@@ -1,0 +1,37 @@
+[package]
+autotests = false
+name = "styx-capi"
+description = "Styx's C surface: cameras, controls and frames from C, in process (through styx-select and the Lemnos daemon) or over the camera service's control socket and frame sockets. A versioned header (include/styx.h), opaque handles, a status on every call, no panic across the boundary. Built as an rlib, a cdylib and a staticlib."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+styx-controls = { path = "../../core/controls" }
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame", features = ["linux"] }
+styx-lemnos = { path = "../../core/lemnos" }
+styx-native = { path = "../../camera/native" }
+styx-native-run = { path = "../../camera/native-run" }
+styx-select = { path = "../../camera/select" }
+styx-control-proto = { path = "../../out/control-proto" }
+styx-control-client = { path = "../../out/control-client" }
+styx-socket = { path = "../../out/socket" }
+styx-counters = { path = "../../tools/counters" }
+
+[dev-dependencies]
+styx-service = { path = "../../out/service" }
+lemnos-camera-sim = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

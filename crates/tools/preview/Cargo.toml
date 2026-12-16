@@ -1,0 +1,48 @@
+[package]
+autotests = false
+name = "styx-preview"
+description = "Camera previews for user interfaces: a consumer of a camera's frames that encodes small JPEG frames at a capped rate with styx-jpeg and publishes them as its own shared ring (styx-socket). It never restarts the camera or takes its frames beyond the one it encodes; serving them to a browser is the application's job."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# The preview as an Orion topic: a header and a JPEG per sample, encoded only while subscribed.
+orion = ["dep:orion", "dep:shm-sample-time"]
+
+[dependencies]
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame" }
+styx-jpeg = { path = "../../codec/jpeg" }
+styx-simd = { path = "../../core/simd" }
+orion = { workspace = true, optional = true, features = ["topics"] }
+shm-sample-time = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+styx-socket = { path = "../../out/socket" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+shm-ring = { workspace = true }
+zune-jpeg = "0.5.15"
+# The in-process comm core the Orion test starts, as styx-orion's tests do.
+orion-broker = { workspace = true }
+orion-server = { workspace = true }
+orion-unix = { workspace = true }
+tempfile = { workspace = true }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "time", "sync"] }
+
+[lints]
+workspace = true
+
+[[test]]
+# Its own process: it counts allocations on every thread named `styx-preview`.
+name = "steady"
+path = "tests/steady.rs"
+required-features = ["orion"]
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

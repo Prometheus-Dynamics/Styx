@@ -1,0 +1,34 @@
+[package]
+autotests = false
+name = "styx-native-run"
+description = "Native camera sessions: picks a sensor mode, configures the receiver with its link, starts receiver then sensor, drops the mode's first frames, stops receiver then sensor, and comes back after a fault with capped backoff."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-native = { path = "../native" }
+styx-lemnos = { path = "../../core/lemnos" }
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame" }
+styx-controls = { path = "../../core/controls" }
+styx-native-controls = { path = "../native-controls" }
+lemnos-client = { workspace = true }
+lemnos-core = { workspace = true, features = ["std"] }
+lemnos-contract-camera-sensor = { workspace = true }
+lemnos-contract-camera-receiver = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+lemnos-camera-sim = { workspace = true }
+lemnos-contract-sim-camera = { workspace = true }
+lemnos-linux-sys = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

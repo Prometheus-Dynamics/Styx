@@ -1,0 +1,39 @@
+[package]
+autotests = false
+name = "styx-counters"
+description = "Per-camera counters for the camera service: frames, drops by reason, copies, frame age, achieved and requested rate, device health, backend, backoff. Updated on the frame path with atomics only; read as a fixed-layout little-endian snapshot published on a shared ring (a 'counters' topic per service) that any process reads with styx-socket."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+shm-ring = { workspace = true }
+styx-controls = { path = "../../core/controls" }
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame", features = ["linux"] }
+styx-select = { path = "../../camera/select" }
+styx-service = { path = "../../out/service" }
+styx-socket = { path = "../../out/socket" }
+
+[dev-dependencies]
+styx-lemnos = { path = "../../core/lemnos" }
+styx-native-run = { path = "../../camera/native-run" }
+# The simulated backend: lemnosd in this process with Lemnos's synthetic cameras.
+lemnos-camera-sim = { workspace = true }
+lemnos-contract-camera-sensor = { workspace = true }
+lemnos-contract-camera-receiver = { workspace = true }
+lemnos-contract-sim-camera = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "alloc"
+path = "tests/alloc.rs"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

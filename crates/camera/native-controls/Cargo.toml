@@ -1,0 +1,30 @@
+[package]
+autotests = false
+name = "styx-native-controls"
+description = "Native controls: posts exposure, gain and frame-rate updates to a camera.sensor/1 sensor for the frame each one applies to, staggered by the sensor's per-control delays, converts them to the sensor's codes within the sensor's own limits, and reports the values in force on each frame."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-controls = { path = "../../core/controls" }
+lemnos-contract-camera-sensor = { workspace = true }
+lemnos-core = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame" }
+styx-lemnos = { path = "../../core/lemnos" }
+lemnos-camera-sim = { workspace = true }
+lemnos-contract-camera-receiver = { workspace = true }
+lemnos-contract-sim-camera = { workspace = true }
+lemnos-linux-stream = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

@@ -1,0 +1,27 @@
+[package]
+name = "styx-native-usb"
+description = "USB cameras on the native path: Lemnos's camera.frames/1 devices as FrameLeases, with format choice, start and stop, and reattach after unplug or a service restart."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame", features = ["std", "linux"] }
+styx-lemnos = { path = "../../core/lemnos" }
+lemnos-client = { workspace = true }
+lemnos-core = { workspace = true, features = ["std"] }
+lemnos-contract-camera-frames = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# The simulated backend: lemnosd in this process with a simulated camera.frames/1 driver (test only).
+lemnosd = { workspace = true }
+lemnos-host = { workspace = true }
+lemnos-sim = { workspace = true }
+lemnos-hal = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

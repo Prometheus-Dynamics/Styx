@@ -1,0 +1,21 @@
+[package]
+name = "styx-native"
+description = "Native camera discovery: finds every camera.sensor/1 device on the Lemnos board with its receiver and ISP, by tag and link, through the Lemnos client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-lemnos = { path = "../../core/lemnos" }
+lemnos-client = { workspace = true }
+lemnos-core = { workspace = true, features = ["std"] }
+lemnos-contract-camera-sensor = { workspace = true }
+lemnos-contract-camera-receiver = { workspace = true }
+
+[dev-dependencies]
+lemnos-camera-sim = { workspace = true }
+
+[lints]
+workspace = true

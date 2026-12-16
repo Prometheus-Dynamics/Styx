@@ -1,0 +1,67 @@
+[package]
+autotests = false
+name = "styx-frame"
+description = "The Styx frame: buffers registered once, per-frame entries in them, read-only shares and counted copies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[package.metadata.styx]
+no_std = true
+
+[features]
+default = ["std"]
+# `std::error::Error` for the error types, and file descriptors on the memory trait (unix).
+std = ["styx-format/std"]
+# memfd and dma-buf memory on Linux: mapped through Lemnos's library crate, dma-buf CPU access
+# bracketed with its `DMA_BUF_IOCTL_SYNC` wrapper. Styx carries no ioctl of its own.
+linux = ["std", "dep:lemnos-linux-sys"]
+# A target with no compare-and-swap (riscv32imc, thumbv6m): uses portable-atomic and
+# portable-atomic-util without selecting a portable-atomic backend, so images whose HAL already
+# enables `portable-atomic/unsafe-assume-single-core` (which conflicts
+# with `portable-atomic/critical-section`) can build cleanly. On a target with compare-and-swap the
+# feature changes nothing and links nothing (the dependencies below are for no-CAS targets only), so
+# a workspace build with every feature is the same build. `--cfg styx_portable_atomic` puts a host
+# on the portable path, for the tests (scripts/gate.sh, lane bare:riscv32imc).
+portable-atomic = [
+  "dep:portable-atomic",
+  "dep:portable-atomic-util",
+]
+# Same as `portable-atomic`, plus `portable-atomic/critical-section` for images that supply
+# `critical_section::set_impl!`.
+critical-section = [
+  "portable-atomic",
+  "portable-atomic/critical-section",
+]
+
+[dependencies]
+styx-format = { path = "../format", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lemnos-linux-sys = { workspace = true, optional = true }
+
+# rustc sets `target_has_atomic` only where compare-and-swap exists.
+[target.'cfg(any(not(target_has_atomic = "ptr"), styx_portable_atomic))'.dependencies]
+portable-atomic = { version = "1.15", default-features = false, optional = true }
+portable-atomic-util = { version = "0.2.8", default-features = false, features = ["alloc"], optional = true }
+
+# The host's critical section (a global mutex) for the tests on the portable path.
+[target.'cfg(styx_portable_atomic)'.dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The dma-heap allocation of a read-only dma-buf in `tests/fd.rs` (the heap ioctl with O_RDONLY).
+libc = "0.2"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "steady_state"
+path = "tests/steady_state.rs"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

@@ -1,0 +1,32 @@
+[package]
+autotests = false
+name = "styx-scale"
+description = "Scalers and format converters for Styx: resize and channel or chroma-order conversion through Lemnos's image.scaler/1 contract when the chip has one, and a software path (SIMD rows where they fit, scalar elsewhere) otherwise, behind styx-codec-api's Converter trait."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame" }
+styx-codec-api = { path = "../codec-api" }
+styx-simd = { path = "../../core/simd" }
+styx-lemnos = { path = "../../core/lemnos" }
+lemnos-core = { workspace = true }
+lemnos-contract-image-scaler = { workspace = true }
+# The stream platform for mapping a Lemnos stream's buffers on Linux (the same rev as styx-lemnos).
+lemnos-linux-stream = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# Lemnos's simulated image.scaler/1 block (`Sim::builder().scaler()`), in process (test only).
+lemnos-camera-sim = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"

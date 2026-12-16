@@ -1,0 +1,121 @@
+[package]
+autotests = false
+name = "styx-service"
+description = "The camera service: one process per board holding every camera. Opens cameras through styx-select, runs each on its own thread with capped retries that never give up, answers control requests over a Unix socket, and hands each camera's frames to the ways out (a trait; none wired by default)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-control-proto = { path = "../control-proto" }
+styx-controls = { path = "../../core/controls" }
+styx-format = { path = "../../core/format" }
+styx-frame = { path = "../../core/frame" }
+styx-lemnos = { path = "../../core/lemnos" }
+styx-native = { path = "../../camera/native" }
+styx-native-controls = { path = "../../camera/native-controls" }
+styx-native-run = { path = "../../camera/native-run" }
+styx-select = { path = "../../camera/select" }
+styx-socket = { path = "../socket" }
+# Turning the processed pictures (`isp_rotation`): the rotate kernels.
+styx-simd = { path = "../../core/simd" }
+# The processed stream (`isp`): the PiSP back end, the soft ISP and their settings.
+styx-pisp = { path = "../../isp/pisp" }
+styx-soft = { path = "../../isp/soft" }
+styx-settings = { path = "../../isp/settings" }
+# The 3A loop (`aaa`): the algorithms, the loop over them, and the tuning search.
+styx-aaa = { path = "../../algo/aaa" }
+styx-controller = { path = "../../algo/controller" }
+styx-tuning = { path = "../../algo/tuning" }
+shm-ring = { workspace = true }
+lemnos-client = { workspace = true }
+lemnos-core = { workspace = true }
+lemnos-linux-sys = { workspace = true }
+lemnos-contract-camera-receiver = { workspace = true }
+lemnos-contract-camera-sensor = { workspace = true }
+styx-libcamera = { path = "../../camera/libcamera" }
+styx-v4l2 = { path = "../../camera/v4l2" }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = { version = "1.2", default-features = false, features = ["serde", "parse"] }
+# A recording served as a camera (`replay`): styx-record's reader, without its MCAP compression.
+styx-record = { path = "../../tools/record", default-features = false, optional = true }
+# The preview (`preview`): styx-preview's Orion output.
+styx-preview = { path = "../../tools/preview", features = ["orion"], optional = true }
+
+[features]
+# `[camera.<id>] replay = "<file.styxrec>"`: a recording served as a camera, paced to its own
+# timestamps. Without it such a config is refused by name.
+replay = ["dep:styx-record"]
+# `replay` naming a folder: its PNG images served as frames, decoded at the source into the frame
+# buffers by styx-record's `png` feature (the `png` crate). Without it a folder is refused.
+replay-png = ["replay", "styx-record/png"]
+# `[camera.<id>.preview]`: a small JPEG preview of the processed stream as an Orion topic
+# (styx-preview with its Orion output). Without it such a config is refused by name.
+preview = ["dep:styx-preview"]
+
+[dev-dependencies]
+lemnos-core = { workspace = true, features = ["std"] }
+lemnos-contract-camera-isp = { workspace = true }
+lemnos-camera-sim = { workspace = true }
+# The proxy that holds the daemon's answers (`manual_hold`): descriptors pass through it.
+lemnos-linux-sys = { workspace = true }
+lemnos-contract-sim-camera = { workspace = true }
+tempfile = { workspace = true }
+# A recording to serve (`replay`): written by the recorder.
+styx-record = { path = "../../tools/record", default-features = false }
+# The preview's viewer and the comm core it publishes to (`preview`), as styx-preview's tests start it.
+orion = { workspace = true, features = ["topics"] }
+orion-broker = { workspace = true }
+orion-server = { workspace = true }
+orion-unix = { workspace = true }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "time", "sync"] }
+# The PNG images a replayed folder holds (the encoder, test only; the same pinned crate).
+png = { version = "=0.18.1", default-features = false }
+
+[lints]
+workspace = true
+
+[[test]]
+# Its own process: its PiSP back end increments the process-wide copy counter that service tests
+# assert is zero.
+name = "be_fairness"
+path = "tests/be_fairness.rs"
+
+[[test]]
+# Its own process: it counts the camera thread's allocations with its own global allocator.
+name = "steady"
+path = "tests/steady.rs"
+
+[[test]]
+# Its own process: it counts the ISP thread's allocations with its own global allocator, and reads
+# the process-wide back-end input copy counter.
+name = "isp"
+path = "tests/isp.rs"
+
+[[test]]
+# Its own process: it counts the ISP thread's allocations with its own global allocator.
+name = "aaa"
+path = "tests/aaa.rs"
+
+[[test]]
+# Its own process, in nextest's `vivid` group: it serves vivid's capture node.
+name = "v4l2_modes"
+path = "tests/v4l2_modes.rs"
+
+[[test]]
+# Its own process: the journal's record of lines is the process's, and other tests' cameras write
+# to it.
+name = "journal"
+path = "tests/journal.rs"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[[test]]
+# Its own process: it counts this process's open descriptors, and runs itself again as a child
+# that hosts the simulated daemon.
+name = "silence"
+path = "tests/silence.rs"

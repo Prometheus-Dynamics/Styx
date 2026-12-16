@@ -1,0 +1,27 @@
+[package]
+name = "styx-focus"
+description = "Autofocus through the Lemnos lens/1 contract: styx-aaa's AF (contrast and PDAF) drives a focus lens, and the lens position is reported as the normalised Focus control."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-aaa = { path = "../aaa" }
+styx-controls = { path = "../../core/controls" }
+styx-lemnos = { path = "../../core/lemnos" }
+lemnos-client = { workspace = true }
+lemnos-core = { workspace = true, features = ["std"] }
+lemnos-contract-lens = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# The simulated backend: lemnosd in this process with a simulated lens driver (test only). Same
+# pins as styx-lemnos's dev-dependencies.
+lemnosd = { workspace = true }
+lemnos-host = { workspace = true }
+lemnos-sim = { workspace = true }
+
+[lints]
+workspace = true

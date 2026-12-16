@@ -1,0 +1,14 @@
+[package]
+name = "styx-control-proto"
+description = "The camera service's control protocol as text: the requests written, the answers read into types, and a camera's controls as those types. No service, no backend and no socket in it, so a client that only speaks the protocol links none of them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+styx-controls = { path = "../../core/controls" }
+
+[lints]
+workspace = true
