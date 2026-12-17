@@ -3,25 +3,31 @@
 //! No backend crate is changed. Where a backend lacks something the trait asks for, the adapter
 //! says so in its docs.
 
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+#[cfg(feature = "libcamera")]
+use std::sync::mpsc::{self, Receiver, SyncSender};
+#[cfg(any(feature = "v4l2", feature = "libcamera"))]
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use styx_controls::{Control, ControlValue, DeviceKind, FrameMetadata, Update};
 use styx_frame::FrameLease;
+#[cfg(feature = "libcamera")]
 use styx_libcamera::{
     Capture as LibcameraStream, CaptureConfig, DeviceEntry, Error as LibcameraError,
     StandardControl as LibcameraStandard, StandardRange as LibcameraRange,
 };
 use styx_native_run::{Clock, Event, Ranges, Session, State};
+#[cfg(feature = "v4l2")]
 use styx_v4l2::{
     NodeControls, RawControl, StandardControl, StandardRange, State as V4l2State, Stream,
     StreamConfig,
 };
 
 use crate::capture::{Capture, CaptureError, Edge, RateReport, SensorTiming, Status};
+#[cfg(feature = "libcamera")]
+use crate::controls::{Real, RealValues, RectValues};
 use crate::controls::{
-    Access, ControlsInfo, DeviceInfo, MenuEntry, NATIVE_TEST_PATTERN, Real, RealValues, RectValues,
-    Span, StandardInfo,
+    Access, ControlsInfo, DeviceInfo, MenuEntry, NATIVE_TEST_PATTERN, Span, StandardInfo,
 };
 
 impl<C: Clock> std::fmt::Debug for NativeCapture<'_, C> {
@@ -350,6 +356,7 @@ impl<C: Clock> Capture for NativeCapture<'_, C> {
     }
 }
 
+#[cfg(feature = "v4l2")]
 impl std::fmt::Debug for V4l2Capture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("V4l2Capture")
@@ -362,10 +369,12 @@ impl std::fmt::Debug for V4l2Capture {
 ///
 /// [`Update::frame`] is not honoured: `Stream::set_control` applies a value on the next frame the
 /// driver takes, and that is all the stream offers.
+#[cfg(feature = "v4l2")]
 pub struct V4l2Capture {
     stream: Option<Stream>,
 }
 
+#[cfg(feature = "v4l2")]
 impl V4l2Capture {
     /// Opens and starts the node at `path` (the listing's key) with `config`.
     pub fn start(path: &str, config: StreamConfig) -> Result<Self, CaptureError> {
@@ -389,6 +398,7 @@ impl V4l2Capture {
     }
 }
 
+#[cfg(feature = "v4l2")]
 impl Capture for V4l2Capture {
     fn next_frame(
         &mut self,
@@ -464,6 +474,7 @@ impl Capture for V4l2Capture {
     }
 }
 
+#[cfg(feature = "v4l2")]
 fn v4l2_access(read_only: bool, inactive: bool, grabbed: bool, disabled: bool) -> Access {
     // The strongest reason first: a disabled control is not there to set at all.
     if disabled {
@@ -479,6 +490,7 @@ fn v4l2_access(read_only: bool, inactive: bool, grabbed: bool, disabled: bool) -
     }
 }
 
+#[cfg(feature = "v4l2")]
 fn v4l2_standard(c: &StandardControl) -> StandardInfo {
     let range = c.range.map(|r| match r {
         StandardRange::Manual { min, max } => Span::Manual { min, max },
@@ -500,6 +512,7 @@ fn v4l2_standard(c: &StandardControl) -> StandardInfo {
     }
 }
 
+#[cfg(feature = "v4l2")]
 fn v4l2_device(raw: &RawControl) -> DeviceInfo {
     let control = raw.device_control();
     let menu = raw
@@ -534,6 +547,7 @@ fn v4l2_device(raw: &RawControl) -> DeviceInfo {
 /// the driver's 100 us units, normalised controls 0..1000 over the driver's range), and every
 /// driver control as the driver gives it, by its `V4L2_CID_*`. Control classes (headings) are left
 /// out: they are not controls.
+#[cfg(feature = "v4l2")]
 fn v4l2_controls(node: &NodeControls) -> ControlsInfo {
     ControlsInfo {
         standard: node.standard.iter().map(v4l2_standard).collect(),
@@ -546,6 +560,7 @@ fn v4l2_controls(node: &NodeControls) -> ControlsInfo {
     }
 }
 
+#[cfg(feature = "libcamera")]
 impl std::fmt::Debug for LibcameraCapture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LibcameraCapture")
@@ -560,11 +575,13 @@ impl std::fmt::Debug for LibcameraCapture {
 ///
 /// [`Update::frame`] is not honoured: libcamera's `set_control` applies from the next request
 /// queued.
+#[cfg(feature = "libcamera")]
 pub struct LibcameraCapture {
     camera: Option<LibcameraStream>,
     frames: Receiver<FrameLease<FrameMetadata>>,
 }
 
+#[cfg(feature = "libcamera")]
 impl LibcameraCapture {
     /// Opens camera `id` (the listing's key) with `config`.
     pub fn open(id: &str, config: CaptureConfig) -> Result<Self, CaptureError> {
@@ -583,6 +600,7 @@ impl LibcameraCapture {
     }
 }
 
+#[cfg(feature = "libcamera")]
 fn libcamera_error(e: LibcameraError) -> CaptureError {
     match e {
         LibcameraError::Unsupported(what) => CaptureError::Unsupported(what),
@@ -590,6 +608,7 @@ fn libcamera_error(e: LibcameraError) -> CaptureError {
     }
 }
 
+#[cfg(feature = "libcamera")]
 impl Capture for LibcameraCapture {
     fn next_frame(
         &mut self,
@@ -656,6 +675,7 @@ impl Capture for LibcameraCapture {
     }
 }
 
+#[cfg(feature = "libcamera")]
 fn libcamera_standard(c: &LibcameraStandard) -> StandardInfo {
     let range = c.range.map(|r| match r {
         LibcameraRange::Manual { min, max } => Span::Manual { min, max },
@@ -683,6 +703,7 @@ fn libcamera_standard(c: &LibcameraStandard) -> StandardInfo {
     }
 }
 
+#[cfg(feature = "libcamera")]
 fn libcamera_device(entry: &DeviceEntry) -> DeviceInfo {
     let control = &entry.control;
     // The integer fields are for the integer kinds; a float or rectangle control's numbers are in
@@ -740,6 +761,7 @@ fn libcamera_device(entry: &DeviceEntry) -> DeviceInfo {
 /// thousandths, normalised controls 0..1000 over the camera's float range), and every control it
 /// registers by libcamera's numeric id. A float or rectangle control's range is unknown on the
 /// device line (the standard line converts the floats it maps). libcamera has no step.
+#[cfg(feature = "libcamera")]
 fn libcamera_controls(standard: &[LibcameraStandard], device: &[DeviceEntry]) -> ControlsInfo {
     ControlsInfo {
         standard: standard.iter().map(libcamera_standard).collect(),
@@ -750,7 +772,11 @@ fn libcamera_controls(standard: &[LibcameraStandard], device: &[DeviceEntry]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use styx_v4l2::{ControlType, DeviceMenuItem};
+
+    #[cfg(feature = "v4l2")]
+    mod v4l2_tests {
+        use super::*;
+        use styx_v4l2::{ControlType, DeviceMenuItem};
 
     fn raw(id: u32, control_type: ControlType) -> RawControl {
         RawControl {
@@ -843,8 +869,13 @@ mod tests {
         assert_eq!(stepless.access, Access::Grabbed);
         assert_eq!(stepless.value, Some(5));
     }
+    }
 
-    fn entry(id: u32, name: &str, kind: DeviceKind, read_only: bool) -> DeviceEntry {
+    #[cfg(feature = "libcamera")]
+    mod libcamera_tests {
+        use super::*;
+
+        fn entry(id: u32, name: &str, kind: DeviceKind, read_only: bool) -> DeviceEntry {
         DeviceEntry {
             control: styx_controls::DeviceControl {
                 id,
@@ -944,6 +975,7 @@ mod tests {
         );
         assert_eq!(gain.effective, Some((1_000, 16_000)));
         assert_eq!((gain.step, gain.auto), (None, Some(false)));
+    }
     }
 
     #[test]

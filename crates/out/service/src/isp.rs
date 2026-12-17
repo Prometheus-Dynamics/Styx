@@ -39,30 +39,57 @@
 //! With `isp = "auto"` the [`Switcher`] picks the ISP per frame: a frame the back end refuses is
 //! made by the soft ISP, so its readers lose no frame to the refusal.
 
+#[cfg(feature = "pisp")]
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+#[cfg(any(feature = "pisp", feature = "soft"))]
+use std::sync::mpsc::TryRecvError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use styx_controls::{FrameMetadata, Hop, MadeBy, WIRE_BYTES};
+use styx_controls::FrameMetadata;
+#[cfg(any(feature = "pisp", feature = "soft"))]
+use styx_controls::{Hop, MadeBy, WIRE_BYTES};
+#[cfg(any(feature = "pisp", feature = "soft"))]
 use styx_format::{MediaFormat, Resolution, ToneCurve, Transfer};
-use styx_frame::{
-    BufferMemory, BufferSize, FdMemory, FrameEntry, FrameLease, FramePool, Layouts, MemoryKind,
-};
+use styx_frame::FrameLease;
+#[cfg(any(feature = "pisp", feature = "soft"))]
+use styx_frame::{BufferMemory, BufferSize, FdMemory, FrameEntry, FramePool, Layouts};
+#[cfg(feature = "pisp")]
+use styx_frame::MemoryKind;
 use styx_lemnos::DeviceEntry;
+#[cfg(feature = "pisp")]
 use styx_pisp::back_end::image_layouts;
+#[cfg(feature = "pisp")]
 use styx_pisp::{BackEndBuilder, Geometry, InputForm, Output};
+#[cfg(any(feature = "pisp", feature = "soft"))]
 use styx_settings::IspSettings;
-use styx_socket::{Accepted, HandshakePlan, IspActive, IspState, Producer, StreamEnd};
+use styx_socket::{Accepted, HandshakePlan};
+#[cfg(any(feature = "pisp", feature = "soft"))]
+use styx_socket::{IspActive, IspState, Producer, StreamEnd};
+#[cfg(feature = "soft")]
 use styx_soft::{Options, SoftIspStage, StatsConfig};
 
-use crate::be_hub::{BackEndHandle, BackEndHub};
-use crate::config::{IspMode, IspOutputs, IspPlan};
+#[cfg(feature = "pisp")]
+use crate::be_hub::BackEndHandle;
+use crate::be_hub::BackEndHub;
+#[cfg(any(feature = "pisp", feature = "soft"))]
+use crate::config::IspMode;
+use crate::config::{IspOutputs, IspPlan};
+#[cfg(any(feature = "pisp", feature = "soft"))]
 use crate::isp_switch::{Route, Switcher};
 use crate::slot::Slot;
+#[cfg(any(feature = "pisp", feature = "soft"))]
 use crate::turn::Rotation;
+
+#[cfg(all(not(feature = "pisp"), feature = "soft"))]
+#[derive(Clone, Copy)]
+struct Output {
+    media: MediaFormat,
+    stride_align: u32,
+}
 
 /// Raw frames waiting for the ISP thread at most.
 pub(crate) const HANDOFF: usize = 2;
@@ -118,7 +145,11 @@ const STRIDE_ALIGN: u32 = 16;
 /// How long the ISP thread waits for a frame before it looks at its readers again.
 const FRAME_WAIT: Duration = Duration::from_millis(20);
 /// Most readers held waiting for the first frame's [`Stage::open`] before excess ones are closed.
+#[cfg(any(feature = "pisp", feature = "soft"))]
 const MAX_PENDING_HANDSHAKES: usize = 32;
+/// Room for `isp_short`'s text, made when the ISP thread starts: the longest says about 150 bytes,
+/// so a frame that goes short under load never grows it on the ISP thread.
+pub(crate) const SHORT_TEXT_ROOM: usize = 256;
 
 type HandshakeReply = Sender<Option<(u64, HandshakePlan)>>;
 
@@ -274,21 +305,64 @@ struct Retry {
 }
 
 impl Retry {
+    #[cfg(any(feature = "pisp", feature = "soft"))]
     fn failing(&self) -> bool {
         self.due.is_some()
     }
 
+    #[cfg(any(feature = "pisp", feature = "soft"))]
     fn due(&self, now: Duration) -> bool {
         self.due.is_none_or(|due| now >= due)
     }
 
+    #[cfg(any(feature = "pisp", feature = "soft"))]
     fn failed(&mut self, now: Duration, backoff: styx_native_run::Backoff) {
         self.failures = self.failures.saturating_add(1);
         self.due = Some(now + backoff.delay(self.failures));
     }
 }
 
+#[cfg(not(any(feature = "pisp", feature = "soft")))]
+pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
+    let (tx, sockets) = std::sync::mpsc::channel();
+    ctx.slot.set_isp_route(Some(tx));
+    ctx.slot.isp_starting(ctx.plan.mode);
+    let reason = "isp: neither pisp nor soft ISP is enabled in this build";
+    let mut down_shown = false;
+    loop {
+        if let Some(why) = frames.refused() {
+            ctx.slot.isp_down(&why, styx_socket::clock_ns());
+            break;
+        }
+        while let Ok(msg) = sockets.try_recv() {
+            match msg {
+                IspSocket::Handshake { reply, .. } => {
+                    let _ = reply.send(None);
+                }
+                IspSocket::Outputs { reply, .. } => {
+                    let _ = reply.send(Err(reason.to_string()));
+                }
+                IspSocket::Attach { .. } => {}
+            }
+        }
+        match frames.recv_timeout(FRAME_WAIT) {
+            Ok(raw) => {
+                if !down_shown {
+                    down_shown = true;
+                    ctx.slot.isp_down(reason, styx_socket::clock_ns());
+                }
+                frames.done(raw);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    ctx.slot.set_isp_route(None);
+    ctx.slot.isp_stopped();
+}
+
 /// The ISP thread: runs until the capture thread drops its [`Feed`].
+#[cfg(any(feature = "pisp", feature = "soft"))]
 pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     let (tx, sockets) = std::sync::mpsc::channel();
     ctx.slot.set_isp_route(Some(tx));
@@ -399,6 +473,7 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     if let Some(stage) = stage {
         // What the 3A loop settled on, for a mode switch's next attempt (the worker drops it
         // before any other attempt).
+        #[cfg(feature = "aaa")]
         ctx.slot
             .aaa
             .keep_warm(stage.aaa.as_ref().and_then(crate::aaa::Aaa::warm));
@@ -418,7 +493,33 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
     ctx.slot.isp_stopped();
 }
 
-fn handshake_answer(stage: Option<&Stage>, output: usize) -> Option<(u64, HandshakePlan)> {
+/// Searches the configured tuning directories, `STYX_TUNING_PATH`, `/etc/styx/tuning`, and the
+/// bundled directory for `requested`.
+#[cfg(feature = "aaa")]
+pub(crate) fn find_tuning(tuning_dirs: &[PathBuf], requested: Option<&str>) -> styx_tuning::Found {
+    let env = std::env::var_os(styx_tuning::TUNING_PATH_ENV);
+    let search = styx_tuning::TuningSearch::new(
+        tuning_dirs
+            .iter()
+            .cloned()
+            .chain(env.iter().flat_map(std::env::split_paths))
+            .filter(|p| !p.as_os_str().is_empty())
+            .chain([PathBuf::from(styx_tuning::ADDED_DIR)]),
+        Some(PathBuf::from(styx_tuning::BUNDLED_DIR)),
+    );
+    search.find(requested)
+}
+
+#[cfg(feature = "pisp")]
+pub(crate) use pipeline::BeMiss;
+#[cfg(any(feature = "pisp", feature = "soft"))]
+use pipeline::{Stage, change_outputs, handshake_answer, serve_readers};
+
+#[cfg(any(feature = "pisp", feature = "soft"))]
+mod pipeline {
+    use super::*;
+
+pub(super) fn handshake_answer(stage: Option<&Stage>, output: usize) -> Option<(u64, HandshakePlan)> {
     stage
         .and_then(|s| s.outs.iter().find(|o| o.k == output))
         .and_then(|o| {
@@ -429,7 +530,7 @@ fn handshake_answer(stage: Option<&Stage>, output: usize) -> Option<(u64, Handsh
         })
 }
 
-fn serve_readers(
+pub(super) fn serve_readers(
     sockets: &Receiver<IspSocket>,
     mut stage: Option<&mut Stage>,
     down: bool,
@@ -494,13 +595,31 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
             ));
         }
     }
+    #[cfg(feature = "pisp")]
     let back_end = stage.map_or(plan.mode != IspMode::Soft, |s| s.geometry.is_some());
+    #[cfg(feature = "pisp")]
     if back_end {
         let tdn = stage.is_some_and(|s| s.geometry.is_some_and(|g| g.tdn.is_some()));
         let geometry = back_end_geometry(raw, &made, tdn)?;
         BackEndBuilder::new(&geometry).map_err(|e| format!("pisp: {e}"))?;
     }
-    let soft_alone = stage.map_or(plan.mode == IspMode::Soft, |s| s.geometry.is_none());
+    #[cfg(not(feature = "pisp"))]
+    if plan.mode == IspMode::Pisp {
+        return Err("pisp: back end is not enabled in this build".to_string());
+    }
+    #[cfg(feature = "soft")]
+    let soft_alone = stage.map_or(plan.mode == IspMode::Soft, |s| {
+        #[cfg(feature = "pisp")]
+        {
+            s.geometry.is_none()
+        }
+        #[cfg(not(feature = "pisp"))]
+        {
+            let _ = s;
+            true
+        }
+    });
+    #[cfg(feature = "soft")]
     if soft_alone
         && let Some(o) = made[..published]
             .iter()
@@ -511,6 +630,10 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
             o.media.code, o.media.resolution.width, o.media.resolution.height
         ));
     }
+    #[cfg(not(feature = "soft"))]
+    if plan.mode == IspMode::Soft {
+        return Err("soft ISP: not enabled in this build".to_string());
+    }
     Ok(())
 }
 
@@ -520,7 +643,7 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
 /// ([`LiveIsp::set_outputs`]), not opened again. The 3A loop, the ISP settings and the raw stream
 /// are the stage's and carry on. Outputs the back end does not take leave the outputs before.
 /// The answer line, or why not.
-fn change_outputs(
+pub(super) fn change_outputs(
     ctx: &Context<'_>,
     stage: &mut Option<Stage>,
     plan: &mut IspPlan,
@@ -543,10 +666,12 @@ fn change_outputs(
         out.producer.end(StreamEnd::Reconfigured);
     }
     s.outs.clear();
+    #[cfg(feature = "pisp")]
     let geometry = match s.geometry {
         Some(g) => Some(back_end_geometry(&s.raw, &made, g.tdn.is_some())?),
         None => None,
     };
+    #[cfg(feature = "pisp")]
     if let (Some(be), Some(g)) = (s.be.as_mut(), geometry.as_ref())
         && let Err(e) = be.set_outputs(&s.raw, g)
     {
@@ -563,7 +688,10 @@ fn change_outputs(
             old.outputs()
         ));
     }
-    s.geometry = geometry;
+    #[cfg(feature = "pisp")]
+    {
+        s.geometry = geometry;
+    }
     s.plan = new;
     if let Err(why) = s.build_outs(&made[..published]) {
         // The layouts were checked; a pool that is not made leaves no processed stream.
@@ -584,7 +712,10 @@ fn change_outputs(
         .map(|o| o.generation.to_string())
         .collect::<Vec<_>>()
         .join(",");
+    #[cfg(feature = "aaa")]
     let aaa = if s.aaa.is_some() { "kept" } else { "off" };
+    #[cfg(not(feature = "aaa"))]
+    let aaa = "off";
     s.show(ctx.slot);
     Ok(format!(
         "isp-changed {asked} generation={generations} aaa={aaa}"
@@ -770,6 +901,7 @@ impl Out {
 }
 
 /// Why a back-end frame did not complete.
+#[cfg(feature = "pisp")]
 pub(crate) enum BeMiss {
     /// No free buffer or turn timeout: nothing was posted.
     NotPosted,
@@ -783,22 +915,29 @@ pub(crate) enum BeMiss {
 }
 
 /// The ISP thread's state once the first raw frame has said the format.
-struct Stage {
+pub(super) struct Stage {
     /// The plan this stage was opened with (its outputs may be run-time ones).
     plan: IspPlan,
     mode: IspMode,
     settings: IspSettings,
     raw: MediaFormat,
+    #[cfg(feature = "pisp")]
     geometry: Option<Geometry>,
+    #[cfg(feature = "pisp")]
     be: Option<BackEndHandle>,
     /// Tries to open a back end that was lost.
+    #[cfg(feature = "pisp")]
     reopen_retry: Retry,
     /// Last observed member count on `be` (to adjust each `Out`'s share of back-end buffers).
+    #[cfg(feature = "pisp")]
     be_members: usize,
     /// This camera's own raw statistics accumulator for the back-end input pass.
+    #[cfg(feature = "pisp")]
     be_stats: Option<styx_aaa::BayerStats>,
     /// Whether `be_stats` was populated on the current frame.
+    #[cfg(feature = "pisp")]
     be_stats_counted: bool,
+    #[cfg(feature = "soft")]
     soft: Option<SoftIspStage>,
     switcher: Option<Switcher>,
     outs: Vec<Out>,
@@ -815,19 +954,25 @@ struct Stage {
     shapes_moved: bool,
     /// The 3A loop (`aaa`), and the settings the soft ISP has now (it takes new ones only when
     /// they moved: see `aaa::moved`).
-    aaa: Option<crate::aaa::Aaa>,
+    #[cfg(feature = "aaa")]
+    pub(super) aaa: Option<crate::aaa::Aaa>,
+    #[cfg(feature = "soft")]
     soft_applied: IspSettings,
     /// Whether the soft ISP has the luma-only colour matrix now (`Slot::mono`).
+    #[cfg(feature = "soft")]
     soft_mono: bool,
     /// The ISP's pace against the camera's, for `isp_short`.
     pace: Pace,
     /// Whether the status shows a soft fallback now (`isp_fallback`).
     fallback_shown: bool,
     /// The settings the status shows left out now (`isp_left_out`).
+    #[cfg(feature = "pisp")]
     left_out_shown: styx_pisp::LeftOut,
     /// `isp_temporal_denoise` is on (the default).
+    #[cfg(feature = "pisp")]
     tdn_asked: bool,
     /// Why temporal denoise does not run now, as `isp_left_out` shows it.
+    #[cfg(feature = "pisp")]
     tdn_shown: Option<&'static str>,
     /// The transfer and curve the outputs carry now ([`Stage::update_tone`]), and the loop's
     /// brightness and contrast they were worked out for.
@@ -839,6 +984,7 @@ struct Stage {
 
 /// Whether the back end's temporal denoise runs: the back end makes the frames, it opened with
 /// temporal denoise's buffers, and no other camera shares it.
+#[cfg(feature = "pisp")]
 fn tdn_runs(active: IspActive, geometry: Option<&Geometry>, be: Option<&BackEndHandle>) -> bool {
     active == IspActive::Pisp
         && geometry.is_some_and(|g| g.tdn.is_some())
@@ -863,10 +1009,6 @@ struct Pace {
     text: String,
 }
 
-/// Room for `isp_short`'s text, made when the ISP thread starts: the longest says about 150 bytes,
-/// so a frame that goes short under load never grows it on the ISP thread.
-pub(crate) const SHORT_TEXT_ROOM: usize = 256;
-
 impl Default for Pace {
     fn default() -> Self {
         Self {
@@ -874,7 +1016,7 @@ impl Default for Pace {
             interval_ns: 0.0,
             work_ns: 0.0,
             since_short: None,
-            text: String::with_capacity(SHORT_TEXT_ROOM),
+            text: String::with_capacity(super::SHORT_TEXT_ROOM),
         }
     }
 }
@@ -995,13 +1137,27 @@ fn outputs(plan: &IspPlan, raw: &MediaFormat) -> Result<[Output; 2], String> {
     }))
 }
 
+#[cfg(feature = "pisp")]
 fn layouts_of(output: &Output) -> Result<Layouts, String> {
     let image = output.image().map_err(|e| format!("isp: {e}"))?;
     image_layouts(&image).map_err(|e| format!("isp: {e}"))
 }
 
+#[cfg(not(feature = "pisp"))]
+fn layouts_of(output: &Output) -> Result<Layouts, String> {
+    styx_frame::packed_layouts(
+        output.media.code,
+        output.media.resolution.width.get(),
+        output.media.resolution.height.get(),
+        Some(output.stride_align as usize),
+        None,
+    )
+    .map_err(|e| format!("isp: {e}"))
+}
+
 /// Whether the soft ISP makes `media` from raw frames of `raw`'s size: full or half size, in a
 /// format it writes.
+#[cfg(feature = "soft")]
 fn soft_makes(media: &MediaFormat, raw: &MediaFormat) -> bool {
     let (w, h) = (raw.resolution.width.get(), raw.resolution.height.get());
     let (ow, oh) = (media.resolution.width.get(), media.resolution.height.get());
@@ -1014,6 +1170,7 @@ fn soft_makes(media: &MediaFormat, raw: &MediaFormat) -> bool {
 }
 
 /// A read-only mirror of buffer `index` of `pool`, by descriptor, for another pool.
+#[cfg(feature = "pisp")]
 fn mirror(pool: &FramePool<()>, index: usize) -> Result<Box<dyn BufferMemory>, String> {
     let memory = pool
         .memory(index)
@@ -1089,6 +1246,7 @@ fn luma_only(ccm: &styx_aaa::Matrix3) -> styx_aaa::Matrix3 {
 
 /// Gives the soft ISP `settings`, with the luma-only colour matrix when `mono`. `settings` is
 /// as it was on return.
+#[cfg(feature = "soft")]
 fn soft_apply(
     soft: &mut SoftIspStage,
     settings: &mut IspSettings,
@@ -1103,25 +1261,10 @@ fn soft_apply(
     applied
 }
 
-/// Searches the configured tuning directories, `STYX_TUNING_PATH`, `/etc/styx/tuning`, and the
-/// bundled directory for `requested`.
-pub(crate) fn find_tuning(tuning_dirs: &[PathBuf], requested: Option<&str>) -> styx_tuning::Found {
-    let env = std::env::var_os(styx_tuning::TUNING_PATH_ENV);
-    let search = styx_tuning::TuningSearch::new(
-        tuning_dirs
-            .iter()
-            .cloned()
-            .chain(env.iter().flat_map(std::env::split_paths))
-            .filter(|p| !p.as_os_str().is_empty())
-            .chain([PathBuf::from(styx_tuning::ADDED_DIR)]),
-        Some(PathBuf::from(styx_tuning::BUNDLED_DIR)),
-    );
-    search.find(requested)
-}
-
 /// The soft ISP's report of a frame its helpers hold up, into the slot's `isp.stall`: the ISP
 /// thread cannot return from the frame while a helper still works on it, so this is how the wait
 /// shows (the journal's watcher logs it as it begins and ends). Called on the ISP thread.
+#[cfg(feature = "soft")]
 fn stall_report(into: &std::sync::Arc<std::sync::Mutex<Option<String>>>) -> styx_soft::StallReport {
     let into = std::sync::Arc::clone(into);
     std::sync::Arc::new(move |stall: &styx_soft::Stall<'_>| {
@@ -1147,18 +1290,20 @@ fn stall_report(into: &std::sync::Arc<std::sync::Mutex<Option<String>>>) -> styx
 
 impl Stage {
     /// Sets the ISP up for frames like `raw`, or says why there is no processed stream.
-    fn open(
+    pub(super) fn open(
         ctx: &Context<'_>,
         plan: IspPlan,
         raw: &FrameLease<FrameMetadata>,
     ) -> Result<Self, String> {
         let format = *raw.format();
+        #[cfg_attr(not(feature = "aaa"), allow(unused_mut))]
         let mut settings = IspSettings::neutral(0.0);
         let outputs = outputs(&plan, &format)?;
         let published = 1 + usize::from(plan.output1.is_some());
         let now_ns = nanos((ctx.now)());
 
         // The soft ISP, unless the plan asks for the back end alone.
+        #[cfg(feature = "soft")]
         let soft = if plan.mode == IspMode::Pisp {
             Err("isp = \"pisp\": no soft fallback".to_string())
         } else if let Some(o) = outputs[..published]
@@ -1188,12 +1333,18 @@ impl Stage {
             })
             .map_err(|e| format!("soft ISP: {e}"))
         };
+        #[cfg(not(feature = "soft"))]
+        let soft: Result<(), String> = Err("soft ISP: not enabled in this build".to_string());
 
         // The back end, unless the plan asks for the soft ISP alone: with temporal denoise's
         // buffers when asked, and without them when it opens only so.
+        #[cfg(feature = "pisp")]
         let tdn_asked = ctx.slot.settings.isp_temporal_denoise != Some(false);
+        #[cfg(feature = "pisp")]
         let mut geometry = None;
+        #[cfg(feature = "pisp")]
         let mut tdn_refused = None;
+        #[cfg(feature = "pisp")]
         let be = if plan.mode == IspMode::Soft {
             Err("isp = \"soft\"".to_string())
         } else {
@@ -1218,7 +1369,10 @@ impl Stage {
                 Err(e) => Err(e),
             }
         };
+        #[cfg(not(feature = "pisp"))]
+        let be: Result<(), String> = Err("pisp: back end is not enabled in this build".to_string());
 
+        #[cfg(all(feature = "pisp", feature = "soft"))]
         let (be, mut soft, switcher, active, reason) = match (plan.mode, be, soft) {
             (IspMode::Pisp, Ok(be), _) => (Some(be), None, None, IspActive::Pisp, None),
             (IspMode::Pisp, Err(why), _) => return Err(why),
@@ -1242,14 +1396,40 @@ impl Stage {
             ),
             (_, Err(be), Err(soft)) => return Err(format!("{be}; {soft}")),
         };
+        #[cfg(all(feature = "pisp", not(feature = "soft")))]
+        let (be, switcher, active, reason) = match (plan.mode, be, soft) {
+            (IspMode::Pisp, Ok(be), _) => (Some(be), None, IspActive::Pisp, None),
+            (IspMode::Pisp, Err(why), _) => return Err(why),
+            (IspMode::Soft, _, Err(why)) => return Err(why),
+            (_, Ok(be), Err(why)) => (Some(be), None, IspActive::Pisp, Some(why)),
+            (_, Err(be), Err(soft)) => return Err(format!("{be}; {soft}")),
+            (_, _, Ok(_)) => unreachable!(),
+        };
+        #[cfg(all(not(feature = "pisp"), feature = "soft"))]
+        #[allow(unused_mut)]
+        let (mut soft, switcher, active, reason) = match (plan.mode, be, soft) {
+            (IspMode::Pisp, Err(why), _) => return Err(why),
+            (IspMode::Soft, _, Ok(soft)) => (Some(soft), None, IspActive::Soft, None),
+            (IspMode::Soft, _, Err(why)) => return Err(why),
+            (_, Err(why), Ok(soft)) => (
+                Some(soft),
+                Some(Switcher::starting_soft(plan.policy, now_ns, &why)),
+                IspActive::Soft,
+                Some(why),
+            ),
+            (_, Err(be), Err(soft)) => return Err(format!("{be}; {soft}")),
+            (_, Ok(_), _) => unreachable!(),
+        };
+        let _ = (now_ns,);
 
+        #[cfg(feature = "aaa")]
         let mut aaa = (ctx.slot.settings.aaa == Some(true)).then(|| {
             let found = find_tuning(ctx.tuning_dirs, ctx.slot.settings.tuning.as_deref());
             let width = format.resolution.width.get();
             let height = format.resolution.height.get();
             let col_step = if active == IspActive::Pisp { 2 } else { 1 };
             let (row_step, _) = stats_steps(plan.stats.rows, width, height, col_step);
-            let monochrome = styx_soft::mono_fourcc(format.code).is_some();
+            let monochrome = is_mono_fourcc(format.code);
             ctx.slot.aaa.set_tuning_modes(&found.tuning, monochrome);
             ctx.slot
                 .set_test_pattern_labels(found.tuning.test_patterns.clone());
@@ -1263,38 +1443,59 @@ impl Stage {
                 ctx.slot.aaa.take_warm(),
             )
         });
+        #[cfg(feature = "soft")]
+        #[allow(unused_mut)]
         let mut soft_applied = settings.clone();
+        #[cfg(feature = "aaa")]
         if let Some(aaa) = aaa.as_mut() {
+            #[cfg(feature = "pisp")]
             aaa.set_temporal(tdn_runs(active, geometry.as_ref(), be.as_ref()));
+            #[cfg(not(feature = "pisp"))]
+            aaa.set_temporal(false);
             let fps = ctx.slot.settings.fps_milli.unwrap_or(0);
             aaa.initial_settings(&ctx.slot.aaa, raw.id(), raw.meta(), fps, &mut settings);
+            #[cfg(feature = "soft")]
             if let Some(soft) = soft.as_mut()
                 && soft.apply(&settings).is_ok()
             {
                 soft_applied.clone_from(&settings);
             }
         }
+        #[cfg(feature = "pisp")]
         let be_members = be.as_ref().map_or(1, BackEndHandle::members);
         let mut stage = Self {
             plan,
             mode: plan.mode,
+            #[cfg(feature = "soft")]
             soft_applied,
+            #[cfg(feature = "soft")]
             soft_mono: false,
             pace: Pace::default(),
             fallback_shown: false,
+            #[cfg(feature = "pisp")]
             left_out_shown: styx_pisp::LeftOut::default(),
+            #[cfg(feature = "pisp")]
             tdn_asked,
+            #[cfg(feature = "pisp")]
             tdn_shown: None,
+            #[cfg(feature = "aaa")]
             aaa,
             settings,
             raw: format,
+            #[cfg(feature = "pisp")]
             geometry,
+            #[cfg(feature = "pisp")]
             be,
+            #[cfg(feature = "pisp")]
             be_members,
+            #[cfg(feature = "pisp")]
             be_stats: None,
+            #[cfg(feature = "pisp")]
             be_stats_counted: false,
+            #[cfg(feature = "soft")]
             soft,
             switcher,
+            #[cfg(feature = "pisp")]
             reopen_retry: Retry::default(),
             outs: Vec::new(),
             blob: [0; WIRE_BYTES],
@@ -1310,14 +1511,18 @@ impl Stage {
         };
         stage.build_outs(&outputs[..published])?;
         stage.update_tone(true);
+        #[cfg(feature = "pisp")]
         stage.count_statistics();
         if let Some(why) = reason {
             stage.note(&why);
-        } else if let Some(why) = tdn_refused {
+        }
+        #[cfg(feature = "pisp")]
+        if let Some(why) = tdn_refused {
             stage.note(&format!(
                 "the back end opened without temporal denoise; with it: {why}"
             ));
         }
+        #[cfg(feature = "pisp")]
         if let Some(be) = &stage.be
             && let Some(form) = be.input_form()
         {
@@ -1331,22 +1536,33 @@ impl Stage {
     fn build_outs(&mut self, outputs: &[Output]) -> Result<(), String> {
         self.outs.clear();
         self.shapes_moved = true;
+        #[cfg(feature = "pisp")]
         let members = self.be.as_ref().map_or(1, BackEndHandle::members);
-        self.be_members = members;
+        #[cfg(feature = "pisp")]
+        {
+            self.be_members = members;
+        }
+        #[cfg(not(feature = "pisp"))]
+        let members = 1usize;
         for (k, output) in outputs.iter().enumerate() {
             let layouts = layouts_of(output)?;
             let span = layouts
                 .span()
                 .ok_or_else(|| format!("isp: output {k} has no size"))?;
             let mut memories: Vec<Box<dyn BufferMemory>> = Vec::new();
+            #[allow(unused_mut)]
             let mut be = 0;
+            #[cfg(feature = "pisp")]
             if let Some(pool) = self.be.as_ref().and_then(|b| b.output_pool(k)) {
                 for i in 0..pool.buffers() {
                     memories.push(mirror(&pool, i)?);
                 }
                 be = pool.buffers();
             }
+            #[cfg(feature = "soft")]
             let soft = if self.soft.is_some() { SOFT_BUFFERS } else { 0 };
+            #[cfg(not(feature = "soft"))]
+            let soft = 0usize;
             for _ in 0..soft {
                 memories.push(soft_buffer(span)?);
             }
@@ -1384,15 +1600,18 @@ impl Stage {
 
     /// Reclaims any returned output buffers and adjusts this camera's back-end buffer share if
     /// another camera attached to or detached from the shared back end.
-    fn release_outputs(&mut self) {
-        let members = self.be.as_ref().map_or(1, BackEndHandle::members);
-        if members != self.be_members {
-            self.be_members = members;
-            self.shapes_moved = true;
-            for out in &mut self.outs {
-                out.apply_be_share(members);
+    pub(super) fn release_outputs(&mut self) {
+        #[cfg(feature = "pisp")]
+        {
+            let members = self.be.as_ref().map_or(1, BackEndHandle::members);
+            if members != self.be_members {
+                self.be_members = members;
+                self.shapes_moved = true;
+                for out in &mut self.outs {
+                    out.apply_be_share(members);
+                }
+                return;
             }
-            return;
         }
         for out in &mut self.outs {
             out.producer.reclaim();
@@ -1453,7 +1672,7 @@ impl Stage {
     }
 
     /// One raw frame through the ISP the policy picks.
-    fn frame(&mut self, ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) {
+    pub(super) fn frame(&mut self, ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) {
         self.release_outputs();
         let now = nanos((ctx.now)());
         let started = styx_socket::clock_ns();
@@ -1464,11 +1683,23 @@ impl Stage {
         };
         // The 3A loop's statistics on this frame or not (`aaa_stats_every`): the back end's
         // input pass counts them only when due, as does the soft ISP's pass.
+        #[cfg(feature = "aaa")]
         let due = self.aaa.as_ref().is_some_and(crate::aaa::Aaa::due);
-        self.be_stats_counted = false;
+        #[cfg(not(feature = "aaa"))]
+        let due = false;
+        #[cfg(feature = "pisp")]
+        {
+            self.be_stats_counted = false;
+        }
         let mut published = [None; 2];
+        #[cfg(not(feature = "pisp"))]
+        let _ = (ctx, due);
         let made = match route {
+            #[cfg(feature = "soft")]
             Route::Soft => self.soft_frame(raw, ctx.slot, &mut published),
+            #[cfg(not(feature = "soft"))]
+            Route::Soft => false,
+            #[cfg(feature = "pisp")]
             Route::Pisp | Route::PispTry => {
                 // With no switcher to pace them, tries of a back end that is gone come here too.
                 let lost = match self.be.as_ref() {
@@ -1500,7 +1731,12 @@ impl Stage {
                             switcher.try_not_posted();
                         }
                         // Made by the soft ISP when there is one, so the stream keeps the frame.
-                        self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
+                        #[cfg(feature = "soft")]
+                        {
+                            self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
+                        }
+                        #[cfg(not(feature = "soft"))]
+                        false
                     }
                     Err(BeMiss::Transient(reason)) => {
                         // Transient `busy` or `identity-mismatch`: keep the back-end stream open
@@ -1509,7 +1745,12 @@ impl Stage {
                         if let Some(switcher) = self.switcher.as_mut() {
                             switcher.try_not_posted();
                         }
-                        self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
+                        #[cfg(feature = "soft")]
+                        {
+                            self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
+                        }
+                        #[cfg(not(feature = "soft"))]
+                        false
                     }
                     Err(BeMiss::Refused(reason) | BeMiss::Broken(reason)) => {
                         self.refused += 1;
@@ -1520,9 +1761,23 @@ impl Stage {
                             switcher.refused(nanos((ctx.now)()), &reason);
                         }
                         ctx.slot.isp_refused();
-                        self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
+                        #[cfg(feature = "soft")]
+                        {
+                            self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
+                        }
+                        #[cfg(not(feature = "soft"))]
+                        false
                     }
                 }
+            }
+            #[cfg(not(feature = "pisp"))]
+            Route::Pisp | Route::PispTry => {
+                #[cfg(feature = "soft")]
+                {
+                    self.soft.is_some() && self.soft_frame(raw, ctx.slot, &mut published)
+                }
+                #[cfg(not(feature = "soft"))]
+                false
             }
         };
         let work = styx_socket::clock_ns().saturating_sub(started);
@@ -1543,8 +1798,10 @@ impl Stage {
         }
         if made {
             self.show_fallback_and_left_out(ctx.slot, route);
+            #[cfg(feature = "aaa")]
             self.aaa_step(ctx, raw);
         } else {
+            #[cfg(feature = "aaa")]
             self.aaa_sync_controls(ctx, raw);
         }
         self.show(ctx.slot);
@@ -1572,65 +1829,76 @@ impl Stage {
                 slot.isp_fallback(None);
             }
         }
-        let left_out = match (self.active, self.be.as_ref()) {
-            (IspActive::Pisp, Some(be)) => be.left_out(),
-            _ => styx_pisp::LeftOut::default(),
-        };
-        let tdn = match (self.active, self.tdn_asked) {
-            (IspActive::Pisp, true) if self.geometry.is_some_and(|g| g.tdn.is_none()) => {
-                Some(TDN_NOT_OPENED)
-            }
-            (IspActive::Pisp, true) if self.be.as_ref().is_some_and(|be| be.members() > 1) => {
-                Some(TDN_SHARED)
-            }
-            _ => None,
-        };
-        if left_out != self.left_out_shown || tdn != self.tdn_shown {
-            self.left_out_shown = left_out;
-            self.tdn_shown = tdn;
-            let mut text = left_out.to_string();
-            if let Some(why) = tdn {
-                if !text.is_empty() {
-                    text.push_str(", ");
+        #[cfg(feature = "pisp")]
+        {
+            let left_out = match (self.active, self.be.as_ref()) {
+                (IspActive::Pisp, Some(be)) => be.left_out(),
+                _ => styx_pisp::LeftOut::default(),
+            };
+            let tdn = match (self.active, self.tdn_asked) {
+                (IspActive::Pisp, true) if self.geometry.is_some_and(|g| g.tdn.is_none()) => {
+                    Some(TDN_NOT_OPENED)
                 }
-                text.push_str(why);
+                (IspActive::Pisp, true) if self.be.as_ref().is_some_and(|be| be.members() > 1) => {
+                    Some(TDN_SHARED)
+                }
+                _ => None,
+            };
+            if left_out != self.left_out_shown || tdn != self.tdn_shown {
+                self.left_out_shown = left_out;
+                self.tdn_shown = tdn;
+                let mut text = left_out.to_string();
+                if let Some(why) = tdn {
+                    if !text.is_empty() {
+                        text.push_str(", ");
+                    }
+                    text.push_str(why);
+                }
+                slot.isp_left_out((!text.is_empty()).then_some(text.as_str()));
             }
-            slot.isp_left_out((!text.is_empty()).then_some(text.as_str()));
         }
     }
 
     /// With the 3A loop, creates this camera's raw statistics accumulator for the back-end input
     /// pass (at the black level of the settings in force).
+    #[cfg(feature = "pisp")]
     fn count_statistics(&mut self) {
-        if self.aaa.is_none() {
-            return;
+        #[cfg(not(feature = "aaa"))]
+        return;
+        #[cfg(feature = "aaa")]
+        {
+            if self.aaa.is_none() {
+                return;
+            }
+            let Some(be) = self.be.as_ref() else {
+                return;
+            };
+            let rows = self.plan.stats.rows;
+            let width = self.raw.resolution.width.get();
+            let height = self.raw.resolution.height.get();
+            let config = be
+                .input_form()
+                .and_then(|form| form.stats_config(&self.raw).ok())
+                .map(|mut c| {
+                    let (row_step, col_step) = stats_steps(rows, width, height, c.col_step);
+                    c.row_step = row_step;
+                    c.col_step = col_step;
+                    c
+                });
+            self.be_stats = config.map(|c| styx_aaa::BayerStats::new(c, 0));
+            set_stats_black(self.be_stats.as_mut(), &self.settings);
         }
-        let Some(be) = self.be.as_ref() else {
-            return;
-        };
-        let rows = self.plan.stats.rows;
-        let width = self.raw.resolution.width.get();
-        let height = self.raw.resolution.height.get();
-        let config = be
-            .input_form()
-            .and_then(|form| form.stats_config(&self.raw).ok())
-            .map(|mut c| {
-                let (row_step, col_step) = stats_steps(rows, width, height, c.col_step);
-                c.row_step = row_step;
-                c.col_step = col_step;
-                c
-            });
-        self.be_stats = config.map(|c| styx_aaa::BayerStats::new(c, 0));
-        set_stats_black(self.be_stats.as_mut(), &self.settings);
     }
 
     /// The 3A loop's step on the frame just published, when its ISP gathered statistics: the
     /// settings for the next frame, and the loop's exposure and gain left for the capture thread.
+    #[cfg(feature = "aaa")]
     fn aaa_step(&mut self, ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) {
         let Some(aaa) = self.aaa.as_mut() else {
             return;
         };
         let counted = match self.active {
+            #[cfg(feature = "pisp")]
             IspActive::Pisp => {
                 if self.be_stats_counted
                     && let Some(stats) = self.be_stats.as_ref()
@@ -1644,7 +1912,10 @@ impl Stage {
             IspActive::Soft => aaa.soft_counted,
             _ => false,
         };
-        self.be_stats_counted = false;
+        #[cfg(feature = "pisp")]
+        {
+            self.be_stats_counted = false;
+        }
         aaa.soft_counted = false;
         aaa.made(counted);
         if counted {
@@ -1658,6 +1929,7 @@ impl Stage {
 
     /// When a frame was refused (`!made`), still pick up any control changes on `ctx.slot.aaa`
     /// using the retained statistics so a setting update can never permanently stall the ISP loop.
+    #[cfg(feature = "aaa")]
     fn aaa_sync_controls(&mut self, ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) {
         if self
             .aaa
@@ -1671,17 +1943,22 @@ impl Stage {
         }
     }
 
+    #[cfg(feature = "aaa")]
     fn apply_aaa_step(&mut self, ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) {
         let Some(aaa) = self.aaa.as_mut() else {
             return;
         };
+        #[cfg(feature = "pisp")]
         aaa.set_temporal(tdn_runs(
             self.active,
             self.geometry.as_ref(),
             self.be.as_ref(),
         ));
+        #[cfg(not(feature = "pisp"))]
+        aaa.set_temporal(false);
         let fps = ctx.slot.settings.fps_milli.unwrap_or(0);
         if aaa.step(&ctx.slot.aaa, raw.id(), raw.meta(), fps, &mut self.settings) {
+            #[cfg(feature = "soft")]
             if let Some(soft) = self.soft.as_mut()
                 && crate::aaa::moved(&self.soft_applied, &self.settings)
             {
@@ -1695,6 +1972,7 @@ impl Stage {
                     }
                 }
             }
+            #[cfg(feature = "pisp")]
             set_stats_black(self.be_stats.as_mut(), &self.settings);
         }
         self.update_tone(false);
@@ -1706,11 +1984,15 @@ impl Stage {
     /// and contrast in force ([`crate::aaa::Aaa::tone_curve`]), worked out again only when those
     /// two move: nothing is done per frame but compare them.
     fn update_tone(&mut self, force: bool) {
+        #[cfg(feature = "aaa")]
         let picture = self.aaa.as_ref().map(crate::aaa::Aaa::picture);
+        #[cfg(not(feature = "aaa"))]
+        let picture = None;
         if !force && self.tone.is_some() && picture == self.tone_picture {
             return;
         }
         self.tone_picture = picture;
+        #[cfg(feature = "aaa")]
         let wanted = match &self.aaa {
             None => (Transfer::Srgb, None),
             Some(aaa) => match aaa.tone_curve() {
@@ -1718,6 +2000,8 @@ impl Stage {
                 None => (Transfer::Unknown, None),
             },
         };
+        #[cfg(not(feature = "aaa"))]
+        let wanted = (Transfer::Srgb, None);
         if !force && self.tone == Some(wanted) {
             return;
         }
@@ -1730,6 +2014,7 @@ impl Stage {
 
     /// Opens (or resyncs with) the back end after it was lost or reopened by a peer camera.
     /// Whether it is open now.
+    #[cfg(feature = "pisp")]
     fn reopen(&mut self, ctx: &Context<'_>) -> bool {
         let Some(geometry) = self.geometry else {
             return false;
@@ -1767,6 +2052,7 @@ impl Stage {
 
     /// The frame through the back end, published on every output. The raw lease stays held
     /// until the job ends, so a refused frame can still be made by the soft ISP.
+    #[cfg(feature = "pisp")]
     fn be_frame(
         &mut self,
         raw: &FrameLease<FrameMetadata>,
@@ -1831,6 +2117,7 @@ impl Stage {
     }
 
     /// The frame through the soft ISP, published on every output. `false` when it was not made.
+    #[cfg(feature = "soft")]
     fn soft_frame(
         &mut self,
         raw: &FrameLease<FrameMetadata>,
@@ -1860,11 +2147,14 @@ impl Stage {
         MadeBy::Soft.mark(&mut self.blob[..len]);
         let mut made = false;
         // The 3A loop's statistics come with the first picture made (one per frame, on the frames due).
+        #[cfg(feature = "aaa")]
         let mut stats = self
             .aaa
             .as_mut()
             .filter(|aaa| aaa.due())
             .map(|aaa| &mut aaa.stats);
+        #[cfg(not(feature = "aaa"))]
+        let mut stats: Option<&mut styx_aaa::Statistics> = None;
         let mut counted = false;
         // Publish output 1 before output 0 so `isp1` is already queued when `isp0` arrives and a
         // paired consumer never waits. On the soft route this delays `isp0` by output 1's time.
@@ -1900,26 +2190,36 @@ impl Stage {
         if made {
             self.active = IspActive::Soft;
         }
+        #[cfg(feature = "aaa")]
         if let Some(aaa) = self.aaa.as_mut() {
             aaa.soft_counted = counted;
         }
         made
     }
 
-    fn close(mut self, end: StreamEnd) {
+    pub(super) fn close(mut self, end: StreamEnd) {
         for out in &mut self.outs {
             out.producer.end(end);
         }
         self.outs.clear();
         // Dropping `self.be` detaches this camera from the shared back end, stopping the device
         // only if no other camera remains attached.
-        self.be = None;
+        #[cfg(feature = "pisp")]
+        {
+            self.be = None;
+        }
     }
 }
 
-/// The soft ISP's choices: with the 3A loop, the statistics it meters, on the back end's grid
-/// (32x32 zones, one quad row in `rows`) so either route gives the loop the same zones; fewer on
-/// a frame with fewer quads than that.
+#[cfg(feature = "aaa")]
+fn is_mono_fourcc(code: styx_format::FourCc) -> bool {
+    matches!(
+        &code.to_u32().to_le_bytes(),
+        b"GREY" | b"R8  " | b"Y10 " | b"Y12 " | b"Y14 " | b"Y16 " | b"R16 " | b"Y10P" | b"Y12P"
+    )
+}
+
+#[cfg(feature = "soft")]
 fn soft_options(aaa: bool, width: u32, height: u32, rows: u32) -> Options {
     Options {
         stats: aaa.then(|| StatsConfig {
@@ -1979,6 +2279,7 @@ fn stats_steps(rows: u32, width: u32, height: u32, max_col_step: u32) -> (u32, u
 }
 
 /// The raw statistics' black level: the settings' (normalised), in the counted samples' units.
+#[cfg(all(feature = "pisp", feature = "aaa"))]
 fn set_stats_black(stats: Option<&mut styx_aaa::BayerStats>, settings: &IspSettings) {
     if let Some(stats) = stats {
         let max = f64::from((1u32 << stats.config().bits) - 1);
@@ -1989,6 +2290,7 @@ fn set_stats_black(stats: Option<&mut styx_aaa::BayerStats>, settings: &IspSetti
 /// The back end's geometry for raw frames of `raw`'s format and these outputs, with temporal
 /// denoise's two buffers (8-bit PiSP compressed mode 1, 64-byte aligned stride: half the memory
 /// traffic of uncompressed 16-bit Bayer) when `tdn`.
+#[cfg(feature = "pisp")]
 fn back_end_geometry(
     raw: &MediaFormat,
     outputs: &[Output; 2],
@@ -2017,13 +2319,16 @@ fn back_end_geometry(
 }
 
 /// Why the back end's temporal denoise is asked for and does not run, for `isp_left_out`.
+#[cfg(feature = "pisp")]
 const TDN_NOT_OPENED: &str =
     "denoise.tdn (the back end did not open with temporal denoise buffers)";
+#[cfg(feature = "pisp")]
 const TDN_SHARED: &str =
     "denoise.tdn (another camera shares the back end, and one average would mix them)";
 
 /// Attaches to the first of the camera's ISPs that takes the geometry (sharing an open session
 /// when another camera already uses that physical back end).
+#[cfg(feature = "pisp")]
 fn open_back_end(
     ctx: &Context<'_>,
     raw: &MediaFormat,
@@ -2186,6 +2491,7 @@ mod pace_tests {
 
     /// A processed frame says the colour its ISP made: the PiSP is set up from the label, and the
     /// software ISP's matrix is the label's.
+    #[cfg(all(feature = "pisp", feature = "soft"))]
     #[test]
     fn a_processed_frame_is_labelled_with_the_matrix_it_was_made_with() {
         use crate::config::{IspOutputSpec, StatsSampling};
@@ -2224,6 +2530,7 @@ mod pace_tests {
         }
     }
 
+    #[cfg(feature = "pisp")]
     #[test]
     fn second_output_preserves_aspect_for_fit_width_and_half() {
         use crate::config::{IspOutputSpec, StatsSampling};
@@ -2325,7 +2632,7 @@ mod pace_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "soft"))]
 mod stall_tests {
     use super::*;
 
@@ -2359,4 +2666,5 @@ mod stall_tests {
         assert_eq!(status.isp.stall, None);
         assert_eq!(status.isp.short, None);
     }
+}
 }

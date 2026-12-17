@@ -73,8 +73,16 @@
 //! - Orion and Daedalus ways out inside the service (see above). The [`Outlets`] trait is the hook.
 //! - Degraded health from a backend (see above).
 
+#[cfg(feature = "aaa")]
+pub mod aaa;
+#[cfg(not(feature = "aaa"))]
+#[path = "aaa_stub.rs"]
 pub mod aaa;
 pub mod access;
+#[cfg(feature = "pisp")]
+mod be_hub;
+#[cfg(not(feature = "pisp"))]
+#[path = "be_hub_stub.rs"]
 mod be_hub;
 mod claims;
 pub mod config;

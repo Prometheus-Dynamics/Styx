@@ -1560,12 +1560,12 @@ fn control_line(shared: &Shared) -> String {
 
 /// The copy counters of this process: every site where a frame's bytes are copied.
 fn write_copy_lines(out: &mut String) {
-    for c in styx_frame::copy_counters()
-        .iter()
-        .copied()
-        .chain(styx_v4l2::copy_counters().iter().copied())
-        .chain(std::iter::once(&crate::turn::ROTATE))
-    {
+    let frame = styx_frame::copy_counters().iter().copied();
+    #[cfg(feature = "v4l2")]
+    let v4l2 = styx_v4l2::copy_counters().iter().copied();
+    #[cfg(not(feature = "v4l2"))]
+    let v4l2 = std::iter::empty();
+    for c in frame.chain(v4l2).chain(std::iter::once(&crate::turn::ROTATE)) {
         // The site is last, as free text: it may hold spaces.
         let _ = writeln!(
             out,
@@ -1577,41 +1577,24 @@ fn write_copy_lines(out: &mut String) {
     }
     // The back end's input pass reads one form and writes another: both are given
     // (`bytes` is what was written into the input buffers).
-    let input = &styx_pisp::PISP_BE_INPUT;
-    let _ = writeln!(
-        out,
-        "copy copies={} bytes={} bytes_read={} site={}",
-        input.passes(),
-        input.bytes_written(),
-        input.bytes_read(),
-        input.site()
-    );
+    #[cfg(feature = "pisp")]
+    {
+        let input = &styx_pisp::PISP_BE_INPUT;
+        let _ = writeln!(
+            out,
+            "copy copies={} bytes={} bytes_read={} site={}",
+            input.passes(),
+            input.bytes_written(),
+            input.bytes_read(),
+            input.site()
+        );
+    }
 }
 
 fn copy_lines() -> Vec<String> {
-    let mut out = Vec::new();
-    for c in styx_frame::copy_counters()
-        .iter()
-        .copied()
-        .chain(styx_v4l2::copy_counters().iter().copied())
-        .chain(std::iter::once(&crate::turn::ROTATE))
-    {
-        out.push(format!(
-            "copy copies={} bytes={} site={}",
-            c.copies(),
-            c.bytes(),
-            c.site()
-        ));
-    }
-    let input = &styx_pisp::PISP_BE_INPUT;
-    out.push(format!(
-        "copy copies={} bytes={} bytes_read={} site={}",
-        input.passes(),
-        input.bytes_written(),
-        input.bytes_read(),
-        input.site()
-    ));
-    out
+    let mut out = String::new();
+    write_copy_lines(&mut out);
+    out.lines().map(str::to_owned).collect()
 }
 
 struct Clipped<'a>(&'a str);

@@ -15,6 +15,7 @@ use std::fmt;
 
 use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{CopyCounter, FrameLease, Layouts};
+#[cfg(feature = "simd")]
 use styx_simd::mcu;
 
 /// Every picture turned, and the bytes written.
@@ -134,6 +135,7 @@ pub fn turn(
             return Err("rotate: a plane is smaller than its size".to_string());
         }
         let (s, ss, d, ds) = (from.data, from.stride, &mut *to.data, to.stride);
+        #[cfg(feature = "simd")]
         match (rotation, bytes) {
             (Rotation::R0, _) => {
                 for row in 0..ph {
@@ -147,6 +149,30 @@ pub fn turn(
             (Rotation::R90, _) => mcu::rotate90_cw_rgb565(s, pw, ph, ss, d, ds),
             (Rotation::R270, _) => mcu::rotate270_ccw_rgb565(s, pw, ph, ss, d, ds),
             (Rotation::R180, _) => mcu::rotate180_rgb565(s, ss, d, ds, pw, ph),
+        }
+        #[cfg(not(feature = "simd"))]
+        match rotation {
+            Rotation::R0 => {
+                for row in 0..ph {
+                    d[row * ds..row * ds + pw * bytes]
+                        .copy_from_slice(&s[row * ss..row * ss + pw * bytes]);
+                }
+            }
+            Rotation::R90 | Rotation::R180 | Rotation::R270 => {
+                for y in 0..ph {
+                    for x in 0..pw {
+                        let (dx, dy) = match rotation {
+                            Rotation::R90 => (ph - 1 - y, x),
+                            Rotation::R180 => (pw - 1 - x, ph - 1 - y),
+                            Rotation::R270 => (y, pw - 1 - x),
+                            Rotation::R0 => unreachable!(),
+                        };
+                        let si = y * ss + x * bytes;
+                        let di = dy * ds + dx * bytes;
+                        d[di..di + bytes].copy_from_slice(&s[si..si + bytes]);
+                    }
+                }
+            }
         }
         written += tw * th * bytes;
     }

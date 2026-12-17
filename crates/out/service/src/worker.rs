@@ -22,17 +22,25 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::time::Duration;
 
 use styx_controls::{Control, ControlValue, FrameMetadata, Hop, Update, WIRE_BYTES};
-use styx_format::{FourCc, Interval};
+use styx_format::FourCc;
+#[cfg(feature = "v4l2")]
+use styx_format::Interval;
 use styx_lemnos::Carried;
 use styx_lemnos::Client;
+#[cfg(feature = "libcamera")]
 use styx_libcamera::CaptureConfig;
 use styx_native::{Camera, Refusal, discover};
 use styx_native_run::{
     AutoOff, Clock, ExposureReport, Initial, Policy, Request, Selection, Session,
 };
-use styx_select::adapters::{LibcameraCapture, NativeCapture, V4l2Capture};
+#[cfg(feature = "libcamera")]
+use styx_select::adapters::LibcameraCapture;
+use styx_select::adapters::NativeCapture;
+#[cfg(feature = "v4l2")]
+use styx_select::adapters::V4l2Capture;
 use styx_select::{Capture, CaptureError, Edge, Selected, Status};
 use styx_socket::{Accepted, HandshakePlan, Producer, StreamEnd};
+#[cfg(feature = "v4l2")]
 use styx_v4l2::StreamConfig;
 
 use crate::config::CameraConfig;
@@ -770,6 +778,7 @@ fn read_modes(client: &Client, camera: &Camera) -> (Vec<ModeLine>, Vec<SensorMod
 /// Re-splits a previous mode's settled total exposure (`seconds * gain`) against the target
 /// mode's exposure ceiling and analogue gain range so frame 0 after a mode switch keeps the same
 /// brightness without digital gain spikes.
+#[cfg(feature = "aaa")]
 fn split_warm_for_mode(
     warm: styx_aaa::WarmStart,
     modes: &[SensorMode],
@@ -817,6 +826,7 @@ fn initial_for_native(
     } else {
         slot.manual_exposure_gain()
     };
+    #[cfg(feature = "aaa")]
     let (warm_exp, warm_gain) = if aaa_on {
         slot.aaa
             .peek_warm()
@@ -825,6 +835,8 @@ fn initial_for_native(
     } else {
         (None, None)
     };
+    #[cfg(not(feature = "aaa"))]
+    let (warm_exp, warm_gain) = (None, None);
     Initial {
         exposure_us: manual_exp
             .or(warm_exp)
@@ -876,6 +888,7 @@ fn attempt(
 }
 
 /// The tuning's `[timing]` as the native controls take it.
+#[cfg(feature = "aaa")]
 fn exposure_timing_of(t: styx_aaa::tuning::TimingTuning) -> styx_native_controls::ExposureTiming {
     styx_native_controls::ExposureTiming {
         shutter: match t.shutter {
@@ -905,7 +918,9 @@ fn open<R>(
             // The camera's tuning, when it names one: the test pattern labels, and the sensor's
             // timing, which makes each frame's time its exposure's middle. Read at each open (not
             // per frame), so an edited file counts from the next open.
+            #[cfg_attr(not(feature = "aaa"), allow(unused_mut))]
             let mut exposure_timing = None;
+            #[cfg(feature = "aaa")]
             if slot.settings.tuning.is_some() {
                 let found = crate::isp::find_tuning(
                     &shared.config.tuning_dirs,
@@ -1012,6 +1027,9 @@ fn open<R>(
             };
             Ok(run(&mut capture, Some(&reports)))
         }
+        #[cfg(not(feature = "libcamera"))]
+        Backend::Libcamera => Err("libcamera backend is not enabled in this build".to_string()),
+        #[cfg(feature = "libcamera")]
         Backend::Libcamera => {
             let code = format_of(selection, settings)?;
             let (width, height) = size_of(selection, settings)?;
@@ -1025,6 +1043,9 @@ fn open<R>(
                 LibcameraCapture::open(&selection.key, config).map_err(|e| e.to_string())?;
             Ok(run(&mut capture, None))
         }
+        #[cfg(not(feature = "v4l2"))]
+        Backend::V4l2 => Err("v4l2 backend is not enabled in this build".to_string()),
+        #[cfg(feature = "v4l2")]
         Backend::V4l2 => {
             // The node's formats and sizes for `modes`, probed before the stream opens it. A probe
             // that fails leaves the last list; the stream's own open says what is wrong.
@@ -1298,6 +1319,7 @@ fn native_policy(shared: &Shared) -> Policy {
     }
 }
 
+#[cfg(any(feature = "v4l2", feature = "libcamera"))]
 fn format_of(selection: &Selected, settings: &CameraConfig) -> Result<FourCc, String> {
     let text = settings.format.as_deref().ok_or_else(|| {
         format!(
@@ -1313,6 +1335,7 @@ fn format_of(selection: &Selected, settings: &CameraConfig) -> Result<FourCc, St
     })
 }
 
+#[cfg(any(feature = "v4l2", feature = "libcamera"))]
 fn size_of(selection: &Selected, settings: &CameraConfig) -> Result<(u32, u32), String> {
     match (settings.width, settings.height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => Ok((w, h)),
@@ -1325,6 +1348,7 @@ fn size_of(selection: &Selected, settings: &CameraConfig) -> Result<(u32, u32), 
 
 /// The status of a V4L2 stream's mode: its line in `modes` (`u16::MAX` when the driver lists no
 /// size that holds it), format, bits and rate, with `how` it was picked in the text.
+#[cfg(feature = "v4l2")]
 fn v4l2_selection(
     lines: &[crate::mode::SizeLine],
     (code, width, height): (FourCc, u32, u32),
@@ -1362,6 +1386,7 @@ fn v4l2_selection(
 
 /// Format preference for automatic V4L2 mode choice (lower is preferred). Uncompressed YUV/grey
 /// formats come first, followed by RGB, then decodable MJPG, then anything else.
+#[cfg(feature = "v4l2")]
 fn v4l2_format_rank(code: FourCc) -> u8 {
     match code {
         FourCc::YUYV => 0,
@@ -1374,6 +1399,7 @@ fn v4l2_format_rank(code: FourCc) -> u8 {
 }
 
 /// Fastest frame rate (milli-fps) and corresponding shortest interval offered by `intervals`.
+#[cfg(feature = "v4l2")]
 fn fastest_interval(intervals: &styx_v4l2::Intervals) -> (Option<u32>, Option<Interval>) {
     let to_fps = |i: Interval| styx_v4l2::rate_milli(&i);
     match intervals {
@@ -1391,6 +1417,7 @@ fn fastest_interval(intervals: &styx_v4l2::Intervals) -> (Option<u32>, Option<In
 
 /// The interval the driver lists for `code` at `size` that runs at `fps_milli`, as `modes` lists
 /// that rate.
+#[cfg(feature = "v4l2")]
 fn listed_interval(
     device: &styx_v4l2::Device,
     code: FourCc,
@@ -1410,6 +1437,7 @@ fn listed_interval(
         .find(|i| styx_v4l2::rate_milli(i) == Some(fps_milli))
 }
 
+#[cfg(feature = "v4l2")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct V4l2Mode {
     code: FourCc,
@@ -1425,6 +1453,7 @@ struct V4l2Mode {
 /// format offers a usable wide side-by-side stereo mode (`width >= 2 * height` at `>= 15 fps`)
 /// while `MJPG` does. Within the chosen format, prefers usable frame rates (`>= 25 fps`, then
 /// `>= 15 fps`), wide modes when offered, and the largest resolution up to `2560x960`.
+#[cfg(feature = "v4l2")]
 fn choose_v4l2_mode(
     device: &styx_v4l2::Device,
     settings: &CameraConfig,
@@ -2303,6 +2332,7 @@ fn describe(error: &CaptureError) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "aaa")]
     #[test]
     fn an_older_installed_tuning_can_shadow_the_bundled_exposure_timing() {
         let installed = tempfile::tempdir().unwrap();
@@ -2411,6 +2441,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "aaa")]
     #[test]
     fn warm_start_resplits_total_exposure_for_shorter_fast_mode() {
         use lemnos_contract_camera_receiver::{BayerOrder, LinkConfig};
@@ -2532,7 +2563,11 @@ mod keep_tests {
         assert_eq!(keep_for(4, 4), 1);
     }
 
-    fn make_device(formats: Vec<styx_v4l2::Format>) -> styx_v4l2::Device {
+    #[cfg(feature = "v4l2")]
+    mod v4l2_tests {
+        use super::*;
+
+        fn make_device(formats: Vec<styx_v4l2::Format>) -> styx_v4l2::Device {
         styx_v4l2::Device {
             path: std::path::PathBuf::from("/dev/video0"),
             card: "USB Camera".into(),
@@ -2670,5 +2705,6 @@ mod keep_tests {
             (chosen.code, chosen.width, chosen.height),
             (FourCc::MJPG, 2560, 720)
         );
+    }
     }
 }

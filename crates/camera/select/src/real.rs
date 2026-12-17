@@ -52,6 +52,7 @@ pub struct Libcamera;
 
 impl LibcameraLister for Libcamera {
     fn list_libcamera(&self) -> Result<Vec<Listed>, ListError> {
+        #[cfg(feature = "libcamera")]
         match styx_libcamera::list_cameras() {
             Ok(cameras) => Ok(cameras
                 .into_iter()
@@ -64,6 +65,8 @@ impl LibcameraLister for Libcamera {
             Err(styx_libcamera::Error::Unavailable(_)) => Ok(Vec::new()),
             Err(e) => Err(ListError::new(Backend::Libcamera, e.to_string())),
         }
+        #[cfg(not(feature = "libcamera"))]
+        Ok(Vec::new())
     }
 }
 
@@ -101,6 +104,12 @@ pub fn is_pipeline_driver(driver: &str) -> bool {
 pub struct Probe;
 
 impl V4l2Lister for Probe {
+    #[cfg(not(feature = "v4l2"))]
+    fn list_v4l2(&self) -> Result<Vec<Listed>, ListError> {
+        Ok(Vec::new())
+    }
+
+    #[cfg(feature = "v4l2")]
     fn list_v4l2(&self) -> Result<Vec<Listed>, ListError> {
         let mut out = Vec::new();
         for node in styx_v4l2::probe().nodes {

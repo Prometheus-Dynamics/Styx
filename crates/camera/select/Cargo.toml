@@ -7,6 +7,11 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+default = ["v4l2", "libcamera"]
+v4l2 = ["dep:styx-v4l2"]
+libcamera = ["dep:styx-libcamera"]
+
 [dependencies]
 styx-control-proto = { path = "../../out/control-proto" }
 styx-controls = { path = "../../core/controls" }
@@ -14,8 +19,8 @@ styx-frame = { path = "../../core/frame" }
 styx-lemnos = { path = "../../core/lemnos" }
 styx-native = { path = "../native" }
 styx-native-run = { path = "../native-run" }
-styx-libcamera = { path = "../libcamera" }
-styx-v4l2 = { path = "../v4l2" }
+styx-libcamera = { path = "../libcamera", optional = true }
+styx-v4l2 = { path = "../v4l2", optional = true }
 
 [lints]
 workspace = true

@@ -141,11 +141,14 @@ impl Service {
 
         // The back ends' job timeout runs on the service's clock, as its retry waits do: a test
         // steps it, so a busy machine never makes a simulated back end's job late.
+        #[cfg(feature = "pisp")]
         let job_clock = {
             let clock = Arc::clone(&deps.clock);
             let now: styx_pisp::live::JobClock = Arc::new(move || clock.now());
             now
         };
+        #[cfg(not(feature = "pisp"))]
+        let job_clock = ();
         let shared = Arc::new(Shared {
             shutdown: AtomicBool::new(false),
             clock: deps.clock,

@@ -17,26 +17,26 @@ styx-lemnos = { path = "../../core/lemnos" }
 styx-native = { path = "../../camera/native" }
 styx-native-controls = { path = "../../camera/native-controls" }
 styx-native-run = { path = "../../camera/native-run" }
-styx-select = { path = "../../camera/select" }
+styx-select = { path = "../../camera/select", default-features = false }
 styx-socket = { path = "../socket" }
 # Turning the processed pictures (`isp_rotation`): the rotate kernels.
-styx-simd = { path = "../../core/simd" }
+styx-simd = { path = "../../core/simd", optional = true }
 # The processed stream (`isp`): the PiSP back end, the soft ISP and their settings.
-styx-pisp = { path = "../../isp/pisp" }
-styx-soft = { path = "../../isp/soft" }
-styx-settings = { path = "../../isp/settings" }
+styx-pisp = { path = "../../isp/pisp", optional = true }
+styx-soft = { path = "../../isp/soft", optional = true }
+styx-settings = { path = "../../isp/settings", optional = true }
 # The 3A loop (`aaa`): the algorithms, the loop over them, and the tuning search.
-styx-aaa = { path = "../../algo/aaa" }
-styx-controller = { path = "../../algo/controller" }
-styx-tuning = { path = "../../algo/tuning" }
+styx-aaa = { path = "../../algo/aaa", default-features = false, optional = true }
+styx-controller = { path = "../../algo/controller", optional = true }
+styx-tuning = { path = "../../algo/tuning", optional = true }
 shm-ring = { workspace = true }
 lemnos-client = { workspace = true }
 lemnos-core = { workspace = true }
 lemnos-linux-sys = { workspace = true }
 lemnos-contract-camera-receiver = { workspace = true }
 lemnos-contract-camera-sensor = { workspace = true }
-styx-libcamera = { path = "../../camera/libcamera" }
-styx-v4l2 = { path = "../../camera/v4l2" }
+styx-libcamera = { path = "../../camera/libcamera", optional = true }
+styx-v4l2 = { path = "../../camera/v4l2", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = { version = "1.2", default-features = false, features = ["serde", "parse"] }
 # A recording served as a camera (`replay`): styx-record's reader, without its MCAP compression.
@@ -45,6 +45,13 @@ styx-record = { path = "../../tools/record", default-features = false, optional 
 styx-preview = { path = "../../tools/preview", features = ["orion"], optional = true }
 
 [features]
+default = ["v4l2", "libcamera", "pisp", "soft", "simd", "aaa"]
+v4l2 = ["dep:styx-v4l2", "styx-select/v4l2"]
+libcamera = ["dep:styx-libcamera", "styx-select/libcamera"]
+pisp = ["dep:styx-pisp", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
+soft = ["dep:styx-soft", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
+simd = ["dep:styx-simd"]
+aaa = ["dep:styx-aaa", "styx-aaa/std", "dep:styx-controller", "dep:styx-tuning"]
 # `[camera.<id>] replay = "<file.styxrec>"`: a recording served as a camera, paced to its own
 # timestamps. Without it such a config is refused by name.
 replay = ["dep:styx-record"]

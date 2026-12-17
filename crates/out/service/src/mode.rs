@@ -210,6 +210,7 @@ pub struct SizeLine {
 
 impl SizeLine {
     /// The lines of a probed node: every format, in the driver's order, and each of its sizes.
+    #[cfg(feature = "v4l2")]
     pub(crate) fn of(device: &styx_v4l2::Device) -> Vec<Self> {
         let mut out = Vec::new();
         for format in &device.formats {
@@ -297,6 +298,7 @@ impl SizeLine {
 }
 
 /// The rates of a driver's intervals, fastest first.
+#[cfg(feature = "v4l2")]
 fn rates_of(intervals: &styx_v4l2::Intervals) -> Rates {
     if let styx_v4l2::Intervals::Discrete(list) = intervals {
         let mut rates: Vec<u32> = list.iter().filter_map(styx_v4l2::rate_milli).collect();
@@ -470,6 +472,7 @@ mod tests {
     use super::*;
     use lemnos_contract_camera_sensor::fps_milli_of;
 
+    #[cfg(feature = "v4l2")]
     fn node(formats: Vec<styx_v4l2::Format>) -> styx_v4l2::Device {
         styx_v4l2::Device {
             path: "/dev/video9".into(),
@@ -486,6 +489,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "v4l2")]
     fn per(fps: u32) -> styx_format::Interval {
         styx_format::Interval::new(1, fps).unwrap()
     }
@@ -545,6 +549,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "v4l2")]
     #[test]
     fn a_v4l2_node_lists_each_size_and_each_range_as_one_line() {
         let yuyv = styx_v4l2::Format {
