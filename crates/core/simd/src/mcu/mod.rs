@@ -7,6 +7,10 @@ use core::ops::Range;
 mod extra;
 #[cfg(feature = "mcu-extra")]
 pub use extra::*;
+#[cfg(all(feature = "neon", target_arch = "aarch64"))]
+mod neon;
+#[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+mod x86;
 
 #[inline(always)]
 fn band_rows(
@@ -93,6 +97,137 @@ fn flush_rgb565_tile(
 /// so N cores can rotate horizontal bands of the output in parallel via `split_at_mut`.
 /// Works identically for `RGBP` (LE) and `RGBR` (BE).
 #[allow(clippy::too_many_arguments)]
+fn scalar_tile_cw_rgb565(
+    src: &[u8],
+    src_h: usize,
+    src_stride: usize,
+    dst_stride: usize,
+    dst_band: &mut [u8],
+    start: usize,
+    dy0: usize,
+    tile_h: usize,
+    dx0: usize,
+    tile_w: usize,
+) {
+    let mut tile = [[0u16; 8]; 8];
+    #[allow(clippy::needless_range_loop)]
+    for c in 0..tile_w {
+        let sy = src_h - 1 - (dx0 + c);
+        let src_row = &src[sy * src_stride + dy0 * 2..];
+        for (r, px) in src_row[..tile_h * 2].as_chunks::<2>().0.iter().enumerate() {
+            tile[r][c] = u16::from_le_bytes(*px);
+        }
+    }
+    flush_rgb565_tile(
+        &tile,
+        tile_w,
+        tile_h,
+        dst_band,
+        dst_stride,
+        dx0,
+        dy0 - start,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scalar_tile_ccw_rgb565(
+    src: &[u8],
+    src_stride: usize,
+    dst_stride: usize,
+    sx_lo: usize,
+    dst_band: &mut [u8],
+    start: usize,
+    dy0: usize,
+    tile_h: usize,
+    dx0: usize,
+    tile_w: usize,
+) {
+    let mut tile = [[0u16; 8]; 8];
+    #[allow(clippy::needless_range_loop)]
+    for c in 0..tile_w {
+        let sy = dx0 + c;
+        let src_row = &src[sy * src_stride + sx_lo * 2..];
+        for (k, px) in src_row[..tile_h * 2].as_chunks::<2>().0.iter().enumerate() {
+            let r = tile_h - 1 - k;
+            tile[r][c] = u16::from_le_bytes(*px);
+        }
+    }
+    flush_rgb565_tile(
+        &tile,
+        tile_w,
+        tile_h,
+        dst_band,
+        dst_stride,
+        dx0,
+        dy0 - start,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scalar_tile_cw_r8(
+    src: &[u8],
+    src_h: usize,
+    src_stride: usize,
+    dst_stride: usize,
+    dst_band: &mut [u8],
+    start: usize,
+    dy0: usize,
+    tile_h: usize,
+    dx0: usize,
+    tile_w: usize,
+) {
+    let mut tile = [[0u8; 8]; 8];
+    #[allow(clippy::needless_range_loop)]
+    for c in 0..tile_w {
+        let sy = src_h - 1 - (dx0 + c);
+        let s_row = &src[sy * src_stride + dy0..sy * src_stride + dy0 + tile_h];
+        for r in 0..tile_h {
+            tile[r][c] = s_row[r];
+        }
+    }
+    for (r, tile_row) in tile[..tile_h].iter().enumerate() {
+        let d_off = (dy0 + r - start) * dst_stride + dx0;
+        dst_band[d_off..d_off + tile_w].copy_from_slice(&tile_row[..tile_w]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scalar_tile_ccw_r8(
+    src: &[u8],
+    src_stride: usize,
+    dst_stride: usize,
+    sx_lo: usize,
+    dst_band: &mut [u8],
+    start: usize,
+    dy0: usize,
+    tile_h: usize,
+    dx0: usize,
+    tile_w: usize,
+) {
+    let mut tile = [[0u8; 8]; 8];
+    #[allow(clippy::needless_range_loop)]
+    for c in 0..tile_w {
+        let sy = dx0 + c;
+        let s_row = &src[sy * src_stride + sx_lo..sy * src_stride + sx_lo + tile_h];
+        for r in 0..tile_h {
+            tile[r][c] = s_row[tile_h - 1 - r];
+        }
+    }
+    for (r, tile_row) in tile[..tile_h].iter().enumerate() {
+        let d_off = (dy0 + r - start) * dst_stride + dx0;
+        dst_band[d_off..d_off + tile_w].copy_from_slice(&tile_row[..tile_w]);
+    }
+}
+
+/// Cache-tiled 90° clockwise `RGB565` rotation over **output** rows `y_range` (`0..src_w`),
+/// using SSE2/NEON 8×8 register transposes when enabled and an 8×8 scalar tile fallback.
+///
+/// Maps source `(sx, sy)` of a `src_w × src_h` image (`src_stride >= src_w * 2`) to destination
+/// `(dx, dy) = (src_h - 1 - sy, sx)` in an output image of dimensions `src_h × src_w`
+/// (`dst_stride >= src_h * 2`). `dst_band` covers only rows `y_range` (`y_range.end <= src_w`),
+/// so N cores can rotate horizontal bands of the output in parallel via `split_at_mut`.
+/// Works identically for `RGBP` (LE) and `RGBR` (BE).
+#[allow(clippy::too_many_arguments)]
 pub fn rotate90_cw_rgb565_band(
     src: &[u8],
     src_w: usize,
@@ -105,34 +240,57 @@ pub fn rotate90_cw_rgb565_band(
     if src_w == 0 || src_h == 0 || y_range.is_empty() {
         return;
     }
+    assert!(y_range.end <= src_w && src_w * 2 <= src_stride && src_h * 2 <= dst_stride);
+    assert!(src.len() >= (src_h - 1) * src_stride + src_w * 2);
+    assert!(dst_band.len() >= (y_range.len() - 1) * dst_stride + src_h * 2);
+
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled()
+        && y_range.len() >= 8
+        && src_h >= 8
+        && crate::X86FeatureSet::detect().sse2
+    {
+        // SAFETY: SSE2 verified and slice bounds checked above.
+        unsafe {
+            x86::rotate90_cw_rgb565_band_sse2(
+                src,
+                src_h,
+                src_stride,
+                dst_band,
+                dst_stride,
+                y_range,
+                scalar_tile_cw_rgb565,
+            );
+        }
+        return;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() && y_range.len() >= 8 && src_h >= 8 {
+        // SAFETY: NEON is AArch64 baseline and slice bounds checked above.
+        unsafe {
+            neon::rotate90_cw_rgb565_band_neon(
+                src,
+                src_h,
+                src_stride,
+                dst_band,
+                dst_stride,
+                y_range,
+                scalar_tile_cw_rgb565,
+            );
+        }
+        return;
+    }
+
     let start = y_range.start;
     let end = y_range.end;
-    let mut tile = [[0u16; 8]; 8];
-
     let mut dy0 = start;
     while dy0 < end {
-        let tile_h = (end - dy0).min(8); // spans sx in dy0 .. dy0 + tile_h
+        let tile_h = (end - dy0).min(8);
         let mut dx0 = 0;
         while dx0 < src_h {
             let tile_w = (src_h - dx0).min(8);
-            // dx = src_h - 1 - sy  =>  sy = src_h - 1 - (dx0 + c)
-            // Read each source row `sy` sequentially across `sx = dy0 .. dy0 + tile_h`.
-            #[allow(clippy::needless_range_loop)]
-            for c in 0..tile_w {
-                let sy = src_h - 1 - (dx0 + c);
-                let src_row = &src[sy * src_stride + dy0 * 2..];
-                for (r, px) in src_row[..tile_h * 2].as_chunks::<2>().0.iter().enumerate() {
-                    tile[r][c] = u16::from_le_bytes(*px);
-                }
-            }
-            flush_rgb565_tile(
-                &tile,
-                tile_w,
-                tile_h,
-                dst_band,
-                dst_stride,
-                dx0,
-                dy0 - start,
+            scalar_tile_cw_rgb565(
+                src, src_h, src_stride, dst_stride, dst_band, start, dy0, tile_h, dx0, tile_w,
             );
             dx0 += 8;
         }
@@ -140,8 +298,7 @@ pub fn rotate90_cw_rgb565_band(
     }
 }
 
-/// Whole-frame cache-tiled 90° clockwise `RGB565` rotation (`src_w × src_h` → `src_h × src_w`),
-/// zero heap, zero `unsafe`.
+/// Whole-frame cache-tiled 90° clockwise `RGB565` rotation (`src_w × src_h` → `src_h × src_w`).
 pub fn rotate90_cw_rgb565(
     src: &[u8],
     src_w: usize,
@@ -153,8 +310,8 @@ pub fn rotate90_cw_rgb565(
     rotate90_cw_rgb565_band(src, src_w, src_h, src_stride, dst, dst_stride, 0..src_w);
 }
 
-/// Cache-tiled (8×8 stack tile = 128 B, zero heap, zero `unsafe`) 270° clockwise (90° CCW)
-/// `RGB565` rotation over **output** rows `y_range` (`0..src_w`).
+/// Cache-tiled 270° clockwise (90° CCW) `RGB565` rotation over **output** rows `y_range`
+/// (`0..src_w`), using SSE2/NEON 8×8 register transposes when enabled and scalar tile fallback.
 ///
 /// Maps source `(sx, sy)` of a `src_w × src_h` image (`src_stride >= src_w * 2`) to destination
 /// `(dx, dy) = (sy, src_w - 1 - sx)` in an output image of dimensions `src_h × src_w`
@@ -173,36 +330,60 @@ pub fn rotate270_ccw_rgb565_band(
     if src_w == 0 || src_h == 0 || y_range.is_empty() {
         return;
     }
+    assert!(y_range.end <= src_w && src_w * 2 <= src_stride && src_h * 2 <= dst_stride);
+    assert!(src.len() >= (src_h - 1) * src_stride + src_w * 2);
+    assert!(dst_band.len() >= (y_range.len() - 1) * dst_stride + src_h * 2);
+
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled()
+        && y_range.len() >= 8
+        && src_h >= 8
+        && crate::X86FeatureSet::detect().sse2
+    {
+        // SAFETY: SSE2 verified and slice bounds checked above.
+        unsafe {
+            x86::rotate270_ccw_rgb565_band_sse2(
+                src,
+                src_w,
+                src_h,
+                src_stride,
+                dst_band,
+                dst_stride,
+                y_range,
+                scalar_tile_ccw_rgb565,
+            );
+        }
+        return;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() && y_range.len() >= 8 && src_h >= 8 {
+        // SAFETY: NEON is AArch64 baseline and slice bounds checked above.
+        unsafe {
+            neon::rotate270_ccw_rgb565_band_neon(
+                src,
+                src_w,
+                src_h,
+                src_stride,
+                dst_band,
+                dst_stride,
+                y_range,
+                scalar_tile_ccw_rgb565,
+            );
+        }
+        return;
+    }
+
     let start = y_range.start;
     let end = y_range.end;
-    let mut tile = [[0u16; 8]; 8];
-
     let mut dy0 = start;
     while dy0 < end {
         let tile_h = (end - dy0).min(8);
-        // dy = src_w - 1 - sx  =>  sx ranges from sx_lo = src_w - (dy0 + tile_h) to sx_lo + tile_h
         let sx_lo = src_w - (dy0 + tile_h);
         let mut dx0 = 0;
         while dx0 < src_h {
             let tile_w = (src_h - dx0).min(8);
-            // dx = sy = dx0 + c; read each source row sequentially across sx_lo .. sx_lo + tile_h.
-            #[allow(clippy::needless_range_loop)]
-            for c in 0..tile_w {
-                let sy = dx0 + c;
-                let src_row = &src[sy * src_stride + sx_lo * 2..];
-                for (k, px) in src_row[..tile_h * 2].as_chunks::<2>().0.iter().enumerate() {
-                    let r = tile_h - 1 - k;
-                    tile[r][c] = u16::from_le_bytes(*px);
-                }
-            }
-            flush_rgb565_tile(
-                &tile,
-                tile_w,
-                tile_h,
-                dst_band,
-                dst_stride,
-                dx0,
-                dy0 - start,
+            scalar_tile_ccw_rgb565(
+                src, src_stride, dst_stride, sx_lo, dst_band, start, dy0, tile_h, dx0, tile_w,
             );
             dx0 += 8;
         }
@@ -211,7 +392,7 @@ pub fn rotate270_ccw_rgb565_band(
 }
 
 /// Whole-frame cache-tiled 270° clockwise (90° CCW) `RGB565` rotation (`src_w × src_h` →
-/// `src_h × src_w`), zero heap, zero `unsafe`.
+/// `src_h × src_w`).
 pub fn rotate270_ccw_rgb565(
     src: &[u8],
     src_w: usize,
@@ -223,8 +404,8 @@ pub fn rotate270_ccw_rgb565(
     rotate270_ccw_rgb565_band(src, src_w, src_h, src_stride, dst, dst_stride, 0..src_w);
 }
 
-/// Cache-tiled (8×8 stack tile = 64 B, zero heap, zero `unsafe`) 90° clockwise `R8` luma rotation
-/// over **output** rows `y_range` (`0..src_w`).
+/// Cache-tiled 90° clockwise `R8` luma rotation over **output** rows `y_range` (`0..src_w`),
+/// using SSE2 16×8 / NEON 8×8 register transposes when enabled and an 8×8 scalar tile fallback.
 ///
 /// Maps source `(sx, sy)` of a `src_w × src_h` image (`src_stride >= src_w`) to destination
 /// `(dx, dy) = (src_h - 1 - sy, sx)` in an output image of dimensions `src_h × src_w`
@@ -242,36 +423,66 @@ pub fn rotate90_cw_r8_band(
     if src_w == 0 || src_h == 0 || y_range.is_empty() {
         return;
     }
+    assert!(y_range.end <= src_w && src_w <= src_stride && src_h <= dst_stride);
+    assert!(src.len() >= (src_h - 1) * src_stride + src_w);
+    assert!(dst_band.len() >= (y_range.len() - 1) * dst_stride + src_h);
+
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled()
+        && y_range.len() >= 8
+        && src_h >= 8
+        && crate::X86FeatureSet::detect().sse2
+    {
+        // SAFETY: SSE2 verified and slice bounds checked above.
+        unsafe {
+            x86::rotate90_cw_r8_band_sse2(
+                src,
+                src_w,
+                src_h,
+                src_stride,
+                dst_band,
+                dst_stride,
+                y_range,
+                scalar_tile_cw_r8,
+            );
+        }
+        return;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() && y_range.len() >= 8 && src_h >= 8 {
+        // SAFETY: NEON is AArch64 baseline and slice bounds checked above.
+        unsafe {
+            neon::rotate90_cw_r8_band_neon(
+                src,
+                src_h,
+                src_stride,
+                dst_band,
+                dst_stride,
+                y_range,
+                scalar_tile_cw_r8,
+            );
+        }
+        return;
+    }
+
     let start = y_range.start;
     let end = y_range.end;
-    let mut tile = [[0u8; 8]; 8];
-
     let mut dy0 = start;
     while dy0 < end {
         let tile_h = (end - dy0).min(8);
         let mut dx0 = 0usize;
         while dx0 < src_h {
             let tile_w = (src_h - dx0).min(8);
-            #[allow(clippy::needless_range_loop)]
-            for c in 0..tile_w {
-                let sy = src_h - 1 - (dx0 + c);
-                let s_row = &src[sy * src_stride + dy0..sy * src_stride + dy0 + tile_h];
-                for r in 0..tile_h {
-                    tile[r][c] = s_row[r];
-                }
-            }
-            for (r, tile_row) in tile[..tile_h].iter().enumerate() {
-                let d_off = (dy0 + r - start) * dst_stride + dx0;
-                dst_band[d_off..d_off + tile_w].copy_from_slice(&tile_row[..tile_w]);
-            }
+            scalar_tile_cw_r8(
+                src, src_h, src_stride, dst_stride, dst_band, start, dy0, tile_h, dx0, tile_w,
+            );
             dx0 += 8;
         }
         dy0 += 8;
     }
 }
 
-/// Whole-frame 90° clockwise `R8` luma rotation (`src_w × src_h` → `src_h × src_w`) using 8×8
-/// 64-byte stack cache tiling, zero heap, zero `unsafe`.
+/// Whole-frame 90° clockwise `R8` luma rotation (`src_w × src_h` → `src_h × src_w`).
 pub fn rotate90_cw_r8(
     src: &[u8],
     src_w: usize,
@@ -283,8 +494,8 @@ pub fn rotate90_cw_r8(
     rotate90_cw_r8_band(src, src_w, src_h, src_stride, dst, dst_stride, 0..src_w);
 }
 
-/// Cache-tiled (8×8 stack tile = 64 B, zero heap, zero `unsafe`) 270° clockwise (90° CCW) `R8`
-/// luma rotation over **output** rows `y_range` (`0..src_w`).
+/// Cache-tiled 270° clockwise (90° CCW) `R8` luma rotation over **output** rows `y_range`
+/// (`0..src_w`), using SSE2 16×8 / NEON 8×8 register transposes when enabled and scalar fallback.
 ///
 /// Maps source `(sx, sy)` of a `src_w × src_h` image (`src_stride >= src_w`) to destination
 /// `(dx, dy) = (sy, src_w - 1 - sx)` in an output image of dimensions `src_h × src_w`
@@ -302,10 +513,51 @@ pub fn rotate270_ccw_r8_band(
     if src_w == 0 || src_h == 0 || y_range.is_empty() {
         return;
     }
+    assert!(y_range.end <= src_w && src_w <= src_stride && src_h <= dst_stride);
+    assert!(src.len() >= (src_h - 1) * src_stride + src_w);
+    assert!(dst_band.len() >= (y_range.len() - 1) * dst_stride + src_h);
+
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled()
+        && y_range.len() >= 8
+        && src_h >= 8
+        && crate::X86FeatureSet::detect().sse2
+    {
+        // SAFETY: SSE2 verified and slice bounds checked above.
+        unsafe {
+            x86::rotate270_ccw_r8_band_sse2(
+                src,
+                src_w,
+                src_h,
+                src_stride,
+                dst_band,
+                dst_stride,
+                y_range,
+                scalar_tile_ccw_r8,
+            );
+        }
+        return;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() && y_range.len() >= 8 && src_h >= 8 {
+        // SAFETY: NEON is AArch64 baseline and slice bounds checked above.
+        unsafe {
+            neon::rotate270_ccw_r8_band_neon(
+                src,
+                src_w,
+                src_h,
+                src_stride,
+                dst_band,
+                dst_stride,
+                y_range,
+                scalar_tile_ccw_r8,
+            );
+        }
+        return;
+    }
+
     let start = y_range.start;
     let end = y_range.end;
-    let mut tile = [[0u8; 8]; 8];
-
     let mut dy0 = start;
     while dy0 < end {
         let tile_h = (end - dy0).min(8);
@@ -313,26 +565,16 @@ pub fn rotate270_ccw_r8_band(
         let mut dx0 = 0usize;
         while dx0 < src_h {
             let tile_w = (src_h - dx0).min(8);
-            #[allow(clippy::needless_range_loop)]
-            for c in 0..tile_w {
-                let sy = dx0 + c;
-                let s_row = &src[sy * src_stride + sx_lo..sy * src_stride + sx_lo + tile_h];
-                for r in 0..tile_h {
-                    tile[r][c] = s_row[tile_h - 1 - r];
-                }
-            }
-            for (r, tile_row) in tile[..tile_h].iter().enumerate() {
-                let d_off = (dy0 + r - start) * dst_stride + dx0;
-                dst_band[d_off..d_off + tile_w].copy_from_slice(&tile_row[..tile_w]);
-            }
+            scalar_tile_ccw_r8(
+                src, src_stride, dst_stride, sx_lo, dst_band, start, dy0, tile_h, dx0, tile_w,
+            );
             dx0 += 8;
         }
         dy0 += 8;
     }
 }
 
-/// Whole-frame 270° clockwise (90° CCW) `R8` luma rotation (`src_w × src_h` → `src_h × src_w`)
-/// using 8×8 64-byte stack cache tiling, zero heap, zero `unsafe`.
+/// Whole-frame 270° clockwise (90° CCW) `R8` luma rotation (`src_w × src_h` → `src_h × src_w`).
 pub fn rotate270_ccw_r8(
     src: &[u8],
     src_w: usize,
@@ -344,17 +586,32 @@ pub fn rotate270_ccw_r8(
     rotate270_ccw_r8_band(src, src_w, src_h, src_stride, dst, dst_stride, 0..src_w);
 }
 
-/// Horizontal mirror of one `R8` row (`dst[x] = src[width - 1 - x]`), 4 pixels per 32-bit SWAR
-/// `swap_bytes()` step, zero `unsafe`.
+/// Horizontal mirror of one `R8` row (`dst[x] = src[width - 1 - x]`), using AVX2/NEON when
+/// enabled and 64-bit SWAR `swap_bytes()` for remainder / scalar fallback.
 pub fn flip_h_r8_row(src: &[u8], dst: &mut [u8], width: usize) {
-    let src = &src[..width];
-    let dst = &mut dst[..width];
-    let head_rem = width & 3;
-    let (dst_quads, dst_tail) = dst.as_chunks_mut::<4>();
-    let (src_quads, _) = src[head_rem..].as_chunks::<4>();
+    let mut src = &src[..width];
+    let mut dst = &mut dst[..width];
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled() && width >= 32 && crate::X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 verified and both slices hold `width` bytes.
+        let done = unsafe { x86::flip_h_r8_avx2(src, dst, width) };
+        src = &src[..width - done];
+        dst = &mut dst[done..];
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() && width >= 16 {
+        // SAFETY: NEON is AArch64 baseline and both slices hold `width` bytes.
+        let done = unsafe { neon::flip_h_r8_neon(src, dst, width) };
+        src = &src[..width - done];
+        dst = &mut dst[done..];
+    }
 
-    for (d, s) in dst_quads.iter_mut().zip(src_quads.iter().rev()) {
-        *d = u32::from_le_bytes(*s).swap_bytes().to_le_bytes();
+    let rem = src.len();
+    let head_rem = rem & 7;
+    let (dst_octs, dst_tail) = dst.as_chunks_mut::<8>();
+    let (src_octs, _) = src[head_rem..].as_chunks::<8>();
+    for (d, s) in dst_octs.iter_mut().zip(src_octs.iter().rev()) {
+        *d = u64::from_le_bytes(*s).swap_bytes().to_le_bytes();
     }
     for (i, d) in dst_tail.iter_mut().enumerate() {
         *d = src[head_rem - 1 - i];
@@ -418,21 +675,40 @@ pub fn rotate180_r8(
 }
 
 /// Horizontal mirror of one `RGB565` row (endian-agnostic: works for both `RGBP` LE and `RGBR`
-/// BE), 2 pixels per 32-bit SWAR `rotate_right(16)` step, zero `unsafe`.
+/// BE), using AVX2/NEON when enabled and 64-bit SWAR for remainder / scalar fallback.
 pub fn flip_h_rgb565_row(src: &[u8], dst: &mut [u8], width: usize) {
     let bytes = width * 2;
-    let src = &src[..bytes];
-    let dst = &mut dst[..bytes];
-    let head_rem_bytes = (width & 1) * 2;
-    let (dst_pairs, dst_tail) = dst.as_chunks_mut::<4>();
-    let (src_pairs, _) = src[head_rem_bytes..].as_chunks::<4>();
-
-    for (d, s) in dst_pairs.iter_mut().zip(src_pairs.iter().rev()) {
-        *d = u32::from_le_bytes(*s).rotate_right(16).to_le_bytes();
+    let mut src = &src[..bytes];
+    let mut dst = &mut dst[..bytes];
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled() && width >= 16 && crate::X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 verified and both slices hold `width * 2` bytes.
+        let done = unsafe { x86::flip_h_rgb565_avx2(src, dst, width) };
+        src = &src[..(width - done) * 2];
+        dst = &mut dst[done * 2..];
     }
-    if head_rem_bytes == 2 {
-        dst_tail[0] = src[0];
-        dst_tail[1] = src[1];
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() && width >= 8 {
+        // SAFETY: NEON is AArch64 baseline and both slices hold `width * 2` bytes.
+        let done = unsafe { neon::flip_h_rgb565_neon(src, dst, width) };
+        src = &src[..(width - done) * 2];
+        dst = &mut dst[done * 2..];
+    }
+
+    let rem_px = src.len() / 2;
+    let head_rem_bytes = (rem_px & 3) * 2;
+    let (dst_quads, dst_tail) = dst.as_chunks_mut::<8>();
+    let (src_quads, _) = src[head_rem_bytes..].as_chunks::<8>();
+    for (d, s) in dst_quads.iter_mut().zip(src_quads.iter().rev()) {
+        let r32 = u64::from_le_bytes(*s).rotate_right(32);
+        let rev = ((r32 >> 16) & 0x0000_FFFF_0000_FFFF) | ((r32 & 0x0000_FFFF_0000_FFFF) << 16);
+        *d = rev.to_le_bytes();
+    }
+    let rem_tail_px = rem_px & 3;
+    for i in 0..rem_tail_px {
+        let s_off = (rem_tail_px - 1 - i) * 2;
+        dst_tail[i * 2] = src[s_off];
+        dst_tail[i * 2 + 1] = src[s_off + 1];
     }
 }
 
