@@ -1,12 +1,9 @@
-//! `sync_file_range(2)` as rustix carries it (vendor/rustix, upstream bytecodealliance/rustix#1718),
-//! and `FileSink`'s write-back by windows on a real file: the file holds every byte written, and a
-//! queued recording paced by `SyncMode::SyncRange` replays whole.
-#![cfg(any(target_os = "linux", target_os = "android"))]
+//! `FileSink` write-back by windows (`sync_file_range(2)`) on a real file: the file holds every
+//! byte written, and a queued recording paced by `SyncMode::SyncRange` replays whole.
+#![cfg(target_os = "linux")]
 
-use std::io::Write as _;
 use std::path::PathBuf;
 
-use rustix::fs::{SyncFileRangeFlags, sync_file_range};
 use styx_controls::FrameMetadata;
 use styx_format::{FourCc, MediaFormat, Resolution};
 use styx_frame::{FrameEntry, packed_layouts};
@@ -16,36 +13,6 @@ use styx_record::{
 
 fn scratch(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name)
-}
-
-/// The call itself: start write-out of a range, wait for the whole file, no flags, a range past
-/// the end (all succeed), and a pipe (`ESPIPE`). The upstream PR's test, here because the
-/// published crate leaves its tests out.
-#[test]
-fn sync_file_range_starts_and_waits_and_refuses_a_pipe() {
-    let path = scratch("sync_file_range_call");
-    let mut file = std::fs::File::create(&path).unwrap();
-    file.write_all(&[7_u8; 3 * 4096]).unwrap();
-    sync_file_range(&file, 0, 4096, SyncFileRangeFlags::WRITE).unwrap();
-    sync_file_range(
-        &file,
-        0,
-        0,
-        SyncFileRangeFlags::WAIT_BEFORE
-            | SyncFileRangeFlags::WRITE
-            | SyncFileRangeFlags::WAIT_AFTER,
-    )
-    .unwrap();
-    sync_file_range(&file, 4096, 4096, SyncFileRangeFlags::empty()).unwrap();
-    sync_file_range(&file, 1 << 40, 4096, SyncFileRangeFlags::WRITE).unwrap();
-    drop(file);
-    std::fs::remove_file(&path).unwrap();
-
-    let (reader, _writer) = std::io::pipe().unwrap();
-    assert_eq!(
-        sync_file_range(&reader, 0, 0, SyncFileRangeFlags::WRITE),
-        Err(rustix::io::Errno::SPIPE)
-    );
 }
 
 /// `FileSink::write_back` between writes of uneven windows, a call with nothing new, then the

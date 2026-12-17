@@ -103,16 +103,16 @@ impl Sink for FileSink {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn write_back(&mut self) -> io::Result<()> {
-        use rustix::fs::{SyncFileRangeFlags as F, sync_file_range};
+        use crate::sync_range::{WAIT_AFTER, WAIT_BEFORE, WRITE, sync_file_range};
         // Start the window just written: queued for the disk, not waited for.
         if self.written > self.started_to {
             sync_file_range(
                 &self.file,
                 self.started_to,
                 self.written - self.started_to,
-                F::WRITE,
+                WRITE,
             )?;
         }
         // Wait for the window started last time, then drop it from the cache.
@@ -121,7 +121,7 @@ impl Sink for FileSink {
                 &self.file,
                 self.dropped_to,
                 len.get(),
-                F::WAIT_BEFORE | F::WRITE | F::WAIT_AFTER,
+                WAIT_BEFORE | WRITE | WAIT_AFTER,
             )?;
             // Advice only: a kernel that ignores it loses nothing.
             let _ = rustix::fs::fadvise(

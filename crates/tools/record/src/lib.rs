@@ -38,7 +38,7 @@
 //! metadata). A recording cut short mid-frame ends at its last whole frame and says so
 //! ([`Replay::truncated`]).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod cdr;
 mod channel;
@@ -57,6 +57,8 @@ mod queued;
 mod recorder;
 mod replay;
 mod segments;
+#[cfg(target_os = "linux")]
+mod sync_range;
 
 pub use channel::{Channel, ChannelId, ChannelSpec, Sample, SourceClock};
 pub use clock::{ClockPair, monotonic_from_boottime};

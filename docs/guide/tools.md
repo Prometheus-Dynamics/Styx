@@ -106,8 +106,7 @@ present, `stamp_mismatch` means the expected hop disagreed with the frame time, 
     - There is one `fdatasync` at the end.
     - Dirty pages stay near two windows.
     - The recording is durable at the end, not at each window.
-    - rustix carries the call from `vendor/rustix` (upstream PR bytecodealliance/rustix#1718;
-      `vendor/rustix/README-STYX.md`).
+    - On Linux `FileSink::write_back` calls `libc::sync_file_range` directly.
     - It stays opt-in: on Raze #1 `/data` eMMC (ext4, 2026-12-03), `Fdatasync { every_bytes: 8 MiB }`
       matched `SyncRange` on throughput (`~55-60 MB/s`), `Dirty` cap (`7-9 MiB`), and caller
       `record()` latency (`MAX 0.66-0.73 ms`, 0 stalls), while beating `SyncRange` decisively on
