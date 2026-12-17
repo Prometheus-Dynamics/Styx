@@ -247,12 +247,44 @@ impl StatusSnapshot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CameraLabelsKey {
+    id: String,
+    owner: Option<String>,
+    socket: Option<PathBuf>,
+    isp: Option<String>,
+    isp_sockets: [Option<PathBuf>; 2],
+    isp_outputs: [Option<String>; 2],
+}
+
+impl CameraLabelsKey {
+    fn from_line(cam: &CameraLine) -> Self {
+        Self {
+            id: cam.id.clone(),
+            owner: cam.owner.clone(),
+            socket: cam.socket.clone(),
+            isp: cam.isp.clone(),
+            isp_sockets: cam.isp_sockets.clone(),
+            isp_outputs: cam.isp_outputs.clone(),
+        }
+    }
+
+    fn matches(&self, cam: &CameraLine) -> bool {
+        self.id == cam.id
+            && self.owner == cam.owner
+            && self.socket == cam.socket
+            && self.isp == cam.isp
+            && self.isp_sockets == cam.isp_sockets
+            && self.isp_outputs == cam.isp_outputs
+    }
+}
+
 struct MirroredCamera {
     resource_name: String,
     resource: Resource,
     status: Publisher,
     last: StatusSnapshot,
-    labels_key: Vec<(String, String)>,
+    labels_key: CameraLabelsKey,
 }
 
 /// Bridges `styx-service` onto Orion under `styx.*`:
@@ -446,34 +478,38 @@ impl ControlBridge {
             Err(error) => return self.service_gone(&error.to_string()),
         };
 
-        let mut seen_ids = Vec::with_capacity(listing.cameras.len());
         let mut summaries = Vec::with_capacity(listing.cameras.len());
 
         for cam in &listing.cameras {
-            seen_ids.push(cam.id.clone());
             let recording = self.recordings.is_recording(&cam.id);
-            let summary = CameraSummary::from_line(cam, recording);
-            summaries.push(summary);
+            summaries.push(CameraSummary::from_line(cam, recording));
             self.sync_camera_resource(cam, recording)?;
         }
 
-        // Withdraw resources for cameras that disappeared.
-        let gone: Vec<String> = self
-            .mirrored
-            .keys()
-            .filter(|id| !seen_ids.iter().any(|seen| seen == *id))
-            .cloned()
-            .collect();
-        for id in gone {
-            if let Some(mut old) = self.mirrored.remove(&id) {
-                self.resource_to_camera.remove(&old.resource_name);
-                let _ = publish_gone(&mut old.status);
-                let _ = old.resource.withdraw();
+        // Withdraw resources for cameras that disappeared (zero allocations when none vanished).
+        if self.mirrored.keys().any(|id| {
+            !listing.cameras.iter().any(|cam| cam.id == *id)
+        }) {
+            let gone: Vec<String> = self
+                .mirrored
+                .keys()
+                .filter(|id| !listing.cameras.iter().any(|cam| cam.id == **id))
+                .cloned()
+                .collect();
+            for id in gone {
+                if let Some(mut old) = self.mirrored.remove(&id) {
+                    self.resource_to_camera.remove(&old.resource_name);
+                    let _ = publish_gone(&mut old.status);
+                    let _ = old.resource.withdraw();
+                }
             }
         }
 
-        self.summaries = summaries;
-        self.publish_cameras()
+        if summaries != self.summaries || self.last_cameras_json.is_empty() {
+            self.summaries = summaries;
+            self.publish_cameras()?;
+        }
+        Ok(())
     }
 
     /// `styx-service` does not answer, so nothing is known of its cameras: they stay listed, with
@@ -524,12 +560,11 @@ impl ControlBridge {
         recording: bool,
     ) -> Result<(), ControlBridgeError> {
         let snapshot = StatusSnapshot::from_line(cam, recording);
-        let labels = camera_labels(cam);
 
         let needs_republish = self
             .mirrored
             .get(&cam.id)
-            .is_some_and(|existing| existing.labels_key != labels);
+            .is_some_and(|existing| !existing.labels_key.matches(cam));
         if needs_republish && let Some(old) = self.mirrored.remove(&cam.id) {
             self.resource_to_camera.remove(&old.resource_name);
             let _ = old.resource.withdraw();
@@ -545,6 +580,9 @@ impl ControlBridge {
             }
             return Ok(());
         }
+
+        let labels_key = CameraLabelsKey::from_line(cam);
+        let labels = camera_labels(cam);
 
         let resource_name = camera_resource_name(&cam.id);
         let provider = self.orion.provider();
@@ -599,7 +637,7 @@ impl ControlBridge {
                 resource,
                 status,
                 last: snapshot,
-                labels_key: labels,
+                labels_key,
             },
         );
         Ok(())
