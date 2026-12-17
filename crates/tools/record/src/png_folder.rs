@@ -23,13 +23,10 @@ use std::path::{Path, PathBuf};
 
 use styx_controls::FrameMetadata;
 use styx_format::{FourCc, MediaFormat, Resolution};
-use styx_frame::{
-    AcquireError, BufferMemory, BufferSize, FrameEntry, FrameLease, FramePool, Layouts,
-    packed_layouts,
-};
+use styx_frame::{BufferMemory, FrameLease, FramePool, Layouts, packed_layouts};
 
 use crate::error::RecordError;
-use crate::replay::{LOOKAHEAD_FRAMES, REPLAY_BUFFERS, Restamp};
+use crate::folder::{FolderReplay, collect_images, heap_memory, image_error, interval_ns, make_pool};
 
 /// The read buffer for one image file.
 const READ_BUFFER: usize = 256 * 1024;
@@ -37,26 +34,15 @@ const READ_BUFFER: usize = 256 * 1024;
 /// Frames of a folder of PNG images, in file-name order (see the module docs).
 #[derive(Debug)]
 pub struct PngFolder {
-    folder: PathBuf,
+    replay: FolderReplay,
     files: Vec<PathBuf>,
-    next: usize,
-    format: MediaFormat,
     layouts: Layouts,
     /// Bytes a frame row holds: width times the channels of the frame's form.
     row_bytes: usize,
     /// The frames' channels: 1 (`GREY`) or 3 (`RGB3`).
     channels: usize,
-    interval_ns: u64,
-    pool: FramePool<FrameMetadata>,
     /// An image's decoded rows, when its form is not the frame's.
     scratch: Vec<u8>,
-    /// Frames read in this play, so the next one's id.
-    read: u64,
-    delivered: u64,
-    dropped: u64,
-    /// The id the last frame read was given (handed out or skipped), since the start.
-    last_stamped: Option<u64>,
-    restamp: Restamp,
 }
 
 /// What an image decodes to: its size, and its channels and the bytes of its rows.
@@ -66,9 +52,10 @@ struct Decoded {
     channels: usize,
 }
 
-/// A decoding failure, naming the file.
-fn image_error(path: &Path, what: impl std::fmt::Display) -> RecordError {
-    RecordError::Frame(format!("{}: {what}", path.display()))
+fn is_png_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
 /// The decoder for the image at `path`, 8 bits a sample, palettes expanded.
@@ -100,9 +87,7 @@ impl PngFolder {
     /// The PNG images (`.png`, any case) in `folder`, at `frame_rate_milli` thousandths of a frame a
     /// second, in heap buffers.
     pub fn open(folder: impl AsRef<Path>, frame_rate_milli: u32) -> Result<Self, RecordError> {
-        Self::with_memory(folder, frame_rate_milli, |len| {
-            Ok(Box::new(styx_frame::HostMemory::new(len)))
-        })
+        Self::with_memory(folder, frame_rate_milli, heap_memory)
     }
 
     /// As [`PngFolder::open`], its buffers made by `make`, called once per buffer with the bytes
@@ -113,22 +98,9 @@ impl PngFolder {
         mut make: impl FnMut(usize) -> io::Result<Box<dyn BufferMemory>>,
     ) -> Result<Self, RecordError> {
         let folder = folder.as_ref();
-        if frame_rate_milli == 0 {
-            return Err(RecordError::Frame("a frame rate of 0".to_string()));
-        }
-        let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
-            .map_err(|e| image_error(folder, e))?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("png"))
-            })
-            .collect();
-        files.sort();
-        let Some(first) = files.first() else {
-            return Err(image_error(folder, "no PNG images"));
-        };
+        let interval_ns = interval_ns(frame_rate_milli)?;
+        let files = collect_images(folder, is_png_file, "no PNG images")?;
+        let first = &files[0];
         let (_, decoded) = reader(first)?;
         let (code, channels) = match decoded.channels {
             1 | 2 => (FourCc::GREY, 1),
@@ -140,39 +112,25 @@ impl PngFolder {
         let layouts = packed_layouts(code, decoded.width, decoded.height, None, None)
             .map_err(|e| image_error(first, format!("{e:?}")))?;
         let span = layouts.span().ok_or(RecordError::TooLarge("image"))?;
-        let size = BufferSize::new(span, 0);
-        let len = size.allocation().ok_or(RecordError::TooLarge("image"))?;
-        let memories = (0..REPLAY_BUFFERS + LOOKAHEAD_FRAMES)
-            .map(|_| make(len))
-            .collect::<io::Result<Vec<_>>>()?;
-        let pool = FramePool::new(size, memories).map_err(|e| RecordError::Frame(e.to_string()))?;
+        let pool = make_pool(span, &mut make)?;
         Ok(Self {
-            folder: folder.to_path_buf(),
+            replay: FolderReplay::new(folder.to_path_buf(), format, interval_ns, pool),
             files,
-            next: 0,
-            format,
             layouts,
             row_bytes: decoded.width as usize * channels,
             channels,
-            interval_ns: 1_000_000_000_000 / u64::from(frame_rate_milli),
-            pool,
             scratch: Vec::new(),
-            read: 0,
-            delivered: 0,
-            dropped: 0,
-            last_stamped: None,
-            restamp: Restamp::Recorded,
         })
     }
 
     /// The frames' format: `GREY` or `RGB3`, the first image's size.
     pub fn format(&self) -> MediaFormat {
-        self.format
+        self.replay.format
     }
 
     /// The folder.
     pub fn folder(&self) -> &Path {
-        &self.folder
+        &self.replay.folder
     }
 
     /// The images, one frame each.
@@ -182,141 +140,119 @@ impl PngFolder {
 
     /// The pool the frames come from.
     pub fn pool(&self) -> &FramePool<FrameMetadata> {
-        &self.pool
+        &self.replay.pool
     }
 
     /// Frames handed out, in every play.
     pub fn delivered(&self) -> u64 {
-        self.delivered
+        self.replay.delivered
     }
 
     /// Images skipped because every buffer was held, in every play.
     pub fn dropped(&self) -> u64 {
-        self.dropped
+        self.replay.dropped
     }
 
     /// The id the last image read was given, handed out or skipped (as
     /// [`crate::Replay::last_stamped`]).
     pub fn last_stamped(&self) -> Option<u64> {
-        self.last_stamped
+        self.replay.last_stamped
     }
 
     /// Plays the folder again from its first image, from the same pool (the frames handed out
     /// stay valid). The ids and times start from 0 again, and so does the stamping
     /// ([`PngFolder::restamp_from`]).
     pub fn restart(&mut self) {
-        self.next = 0;
-        self.read = 0;
-        self.restamp = Restamp::Recorded;
+        self.replay.restart();
     }
 
     /// Stamps the frames read from here on onto another timeline: the next frame read gets id
     /// `first_id` and time `first_ns`, and every frame after it keeps the spacing from it.
     pub fn restamp_from(&mut self, first_id: u64, first_ns: u64) {
-        self.restamp = Restamp::From {
-            id: first_id,
-            ns: first_ns,
-        };
+        self.replay.restamp_from(first_id, first_ns);
     }
 
     /// Moves the frames read from here on in time only, their ids keeping the offset they have
     /// (as [`crate::Replay::retime_from`]).
     pub fn retime_from(&mut self, first_ns: u64) {
-        self.restamp.retime(first_ns);
+        self.replay.retime_from(first_ns);
     }
 
     /// The next image as a frame, or `None` after the last one. An image whose buffer is not free
     /// (every buffer is held) is skipped and counted in [`PngFolder::dropped`].
     pub fn next_frame(&mut self) -> Result<Option<FrameLease<FrameMetadata>>, RecordError> {
-        while let Some(path) = self.files.get(self.next).cloned() {
-            self.next += 1;
-            let n = self.read;
-            self.read += 1;
-            let mut entry = FrameEntry::new(n, n * self.interval_ns, self.format, self.layouts);
-            let mut meta = FrameMetadata::default();
-            self.restamp.apply(&mut entry, &mut meta);
-            self.last_stamped = Some(entry.id);
-            let mut lease = match self.pool.acquire(entry) {
-                Ok(lease) => lease,
-                Err(AcquireError::Exhausted) => {
-                    self.dropped += 1;
-                    continue;
-                }
-                Err(e) => return Err(RecordError::Frame(e.to_string())),
-            };
-            self.decode_into(&path, &mut lease)?;
-            *lease
-                .meta_mut()
-                .ok_or_else(|| RecordError::Frame("a new frame's metadata is shared".into()))? =
-                meta;
-            self.delivered += 1;
-            return Ok(Some(lease));
-        }
-        Ok(None)
+        let layouts = self.layouts;
+        let files = &self.files;
+        let format = self.replay.format;
+        let row_bytes = self.row_bytes;
+        let channels = self.channels;
+        let scratch = &mut self.scratch;
+        self.replay.next_frame(
+            files.len(),
+            |_| Ok(layouts),
+            |idx, lease| decode_into(&files[idx], format, row_bytes, channels, scratch, lease),
+        )
     }
+}
 
-    /// Decodes the image at `path` into `lease`'s buffer.
-    fn decode_into(
-        &mut self,
-        path: &Path,
-        lease: &mut FrameLease<FrameMetadata>,
-    ) -> Result<(), RecordError> {
-        let (mut reader, decoded) = reader(path)?;
-        let (width, height) = (
-            self.format.resolution.width.get(),
-            self.format.resolution.height.get(),
-        );
-        if (decoded.width, decoded.height) != (width, height) {
-            return Err(image_error(
-                path,
-                format!(
-                    "{}x{}, the folder's frames are {width}x{height}",
-                    decoded.width, decoded.height
-                ),
-            ));
-        }
-        if self.channels == 1 && decoded.channels > 2 {
-            return Err(image_error(
-                path,
-                "a colour image, the folder's frames are grey",
-            ));
-        }
-        let mut write = lease
-            .write()
-            .ok_or_else(|| RecordError::Frame("a new frame is shared".into()))?;
-        let frame = &mut write.bytes()[..self.row_bytes * height as usize];
-        if decoded.channels == self.channels {
-            reader.next_frame(frame).map_err(|e| image_error(path, e))?;
-            return Ok(());
-        }
-        let len = reader
-            .output_buffer_size()
-            .ok_or_else(|| image_error(path, "too large"))?;
-        if self.scratch.len() < len {
-            self.scratch.resize(len, 0);
-        }
-        let info = reader
-            .next_frame(&mut self.scratch[..len])
-            .map_err(|e| image_error(path, e))?;
-        let from = decoded.channels;
-        for (row, out) in self.scratch[..len]
-            .chunks_exact(info.line_size)
-            .zip(frame.chunks_exact_mut(self.row_bytes))
-        {
-            for (px, out) in row
-                .chunks_exact(from)
-                .zip(out.chunks_exact_mut(self.channels))
-            {
-                match (from, self.channels) {
-                    // Grey with alpha: the grey.
-                    (2, 1) => out[0] = px[0],
-                    // Grey, with or without alpha, spread to three channels.
-                    (1 | 2, _) => out.fill(px[0]),
-                    // RGBA: the colour.
-                    _ => out.copy_from_slice(&px[..3]),
-                }
+/// Decodes the image at `path` into `lease`'s buffer.
+fn decode_into(
+    path: &Path,
+    format: MediaFormat,
+    row_bytes: usize,
+    channels: usize,
+    scratch: &mut Vec<u8>,
+    lease: &mut FrameLease<FrameMetadata>,
+) -> Result<(), RecordError> {
+    let (mut reader, decoded) = reader(path)?;
+    let (width, height) = (format.resolution.width.get(), format.resolution.height.get());
+    if (decoded.width, decoded.height) != (width, height) {
+        return Err(image_error(
+            path,
+            format!(
+                "{}x{}, the folder's frames are {width}x{height}",
+                decoded.width, decoded.height
+            ),
+        ));
+    }
+    if channels == 1 && decoded.channels > 2 {
+        return Err(image_error(
+            path,
+            "a colour image, the folder's frames are grey",
+        ));
+    }
+    let mut write = lease
+        .write()
+        .ok_or_else(|| RecordError::Frame("a new frame is shared".into()))?;
+    let frame = &mut write.bytes()[..row_bytes * height as usize];
+    if decoded.channels == channels {
+        reader.next_frame(frame).map_err(|e| image_error(path, e))?;
+        return Ok(());
+    }
+    let len = reader
+        .output_buffer_size()
+        .ok_or_else(|| image_error(path, "too large"))?;
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    }
+    let info = reader
+        .next_frame(&mut scratch[..len])
+        .map_err(|e| image_error(path, e))?;
+    let from = decoded.channels;
+    for (row, out) in scratch[..len]
+        .chunks_exact(info.line_size)
+        .zip(frame.chunks_exact_mut(row_bytes))
+    {
+        for (px, out) in row.chunks_exact(from).zip(out.chunks_exact_mut(channels)) {
+            match (from, channels) {
+                // Grey with alpha: the grey.
+                (2, 1) => out[0] = px[0],
+                // Grey, with or without alpha, spread to three channels.
+                (1 | 2, _) => out.fill(px[0]),
+                // RGBA: the colour.
+                _ => out.copy_from_slice(&px[..3]),
             }
         }
-        Ok(())
     }
+    Ok(())
 }

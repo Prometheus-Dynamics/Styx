@@ -510,6 +510,16 @@ pub unsafe extern "C" fn styx_source_service(
     })
 }
 
+unsafe fn close_box<T>(ptr: *mut T) {
+    let _ = guard(|| {
+        if !ptr.is_null() {
+            // SAFETY: made with Box::into_raw, freed once (the caller's contract).
+            drop(unsafe { Box::from_raw(ptr) });
+        }
+        Ok(())
+    });
+}
+
 /// Frees a source. NULL is a no-op. Cameras opened from it stay open.
 ///
 /// # Safety
@@ -517,13 +527,8 @@ pub unsafe extern "C" fn styx_source_service(
 /// `source` is NULL or a source this library returned, not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn styx_source_close(source: *mut Source) {
-    let _ = guard(|| {
-        if !source.is_null() {
-            // SAFETY: a source this library made with Box::into_raw, freed once (the contract).
-            drop(unsafe { Box::from_raw(source) });
-        }
-        Ok(())
-    });
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { close_box(source) };
 }
 
 /// The number of cameras the source lists now.
@@ -614,13 +619,8 @@ pub unsafe extern "C" fn styx_camera_open(
 /// `camera` is NULL or a camera this library returned, not yet closed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn styx_camera_close(camera: *mut Camera) {
-    let _ = guard(|| {
-        if !camera.is_null() {
-            // SAFETY: made with Box::into_raw, freed once (the contract).
-            drop(unsafe { Box::from_raw(camera) });
-        }
-        Ok(())
-    });
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { close_box(camera) };
 }
 
 /// Sets control `name` (one of the names in `styx-controls`, as `exposure`) to `value`, applied
@@ -801,13 +801,8 @@ pub unsafe extern "C" fn styx_frame_fd(
 /// `frame` is NULL or a frame this library returned, not yet released.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn styx_frame_release(frame: *mut Frame) {
-    let _ = guard(|| {
-        if !frame.is_null() {
-            // SAFETY: made with Box::into_raw, released once (the contract).
-            drop(unsafe { Box::from_raw(frame) });
-        }
-        Ok(())
-    });
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { close_box(frame) };
 }
 
 /// The size of the metadata record, in bytes: what `styx_frame_metadata` writes into a buffer.
@@ -911,6 +906,37 @@ pub unsafe extern "C" fn styx_camera_controls(camera: *mut Camera, out: *mut *mu
     })
 }
 
+unsafe fn controls_put<T>(
+    controls: *const Controls,
+    out: *mut T,
+    mut pick: impl FnMut(&Controls) -> Res<T>,
+) -> i32 {
+    guard(|| {
+        // SAFETY: a live answer and writable out, per the caller's contract.
+        let controls = unsafe { handle(controls)? };
+        let value = pick(controls)?;
+        // SAFETY: out is writable, per the caller's contract.
+        unsafe { put(out, value) }
+    })
+}
+
+unsafe fn controls_text(
+    controls: *const Controls,
+    buf: *mut u8,
+    cap: usize,
+    len: *mut usize,
+    mut pick: impl FnMut(&Controls) -> Res<&[u8]>,
+) -> i32 {
+    guard(|| {
+        status::check_text_out(buf, cap, len)?;
+        // SAFETY: a live answer, per the caller's contract.
+        let controls = unsafe { handle(controls)? };
+        let bytes = pick(controls)?;
+        // SAFETY: buf and len are as the caller's contract says.
+        unsafe { write_bytes(bytes, buf, cap, len) }
+    })
+}
+
 /// Frees a controls answer. NULL is a no-op.
 ///
 /// # Safety
@@ -918,13 +944,8 @@ pub unsafe extern "C" fn styx_camera_controls(camera: *mut Camera, out: *mut *mu
 /// `controls` is NULL or an answer this library returned, not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn styx_controls_free(controls: *mut Controls) {
-    let _ = guard(|| {
-        if !controls.is_null() {
-            // SAFETY: made with Box::into_raw, freed once (the contract).
-            drop(unsafe { Box::from_raw(controls) });
-        }
-        Ok(())
-    });
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { close_box(controls) };
 }
 
 /// The camera's controls count when the answer was made. Ask for a new answer when it moves.
@@ -934,12 +955,8 @@ pub unsafe extern "C" fn styx_controls_free(controls: *mut Controls) {
 /// `controls` is a live answer; `out` is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn styx_controls_seq(controls: *const Controls, out: *mut u64) -> i32 {
-    guard(|| {
-        // SAFETY: a live answer, per the contract.
-        let controls = unsafe { handle(controls)? };
-        // SAFETY: out is writable, per the contract.
-        unsafe { put(out, controls.seq) }
-    })
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { controls_put(controls, out, |c| Ok(c.seq)) }
 }
 
 /// The number of standard controls the camera has (only those; a control it lacks is not listed).
@@ -952,12 +969,8 @@ pub unsafe extern "C" fn styx_controls_standard_count(
     controls: *const Controls,
     count: *mut usize,
 ) -> i32 {
-    guard(|| {
-        // SAFETY: a live answer, per the contract.
-        let controls = unsafe { handle(controls)? };
-        // SAFETY: count is writable, per the contract.
-        unsafe { put(count, controls.info.standard.len()) }
-    })
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { controls_put(controls, count, |c| Ok(c.info.standard.len())) }
 }
 
 /// Standard control `index`: its range, step, default, effective range, auto and access.
@@ -971,13 +984,8 @@ pub unsafe extern "C" fn styx_controls_standard(
     index: usize,
     out: *mut StyxControlInfo,
 ) -> i32 {
-    guard(|| {
-        // SAFETY: a live answer, per the contract.
-        let controls = unsafe { handle(controls)? };
-        let info = control_info_to_c(standard_at(controls, index)?);
-        // SAFETY: out is writable, per the contract.
-        unsafe { put(out, info) }
-    })
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { controls_put(controls, out, |c| Ok(control_info_to_c(standard_at(c, index)?))) }
 }
 
 /// Standard control `index`'s name, as `styx_camera_set_control` takes it.
@@ -994,14 +1002,12 @@ pub unsafe extern "C" fn styx_controls_standard_name(
     cap: usize,
     len: *mut usize,
 ) -> i32 {
-    guard(|| {
-        status::check_text_out(buf, cap, len)?;
-        // SAFETY: a live answer, per the contract.
-        let controls = unsafe { handle(controls)? };
-        let name = standard_at(controls, index)?.control.name();
-        // SAFETY: buf and len are as the contract says.
-        unsafe { write_bytes(name.as_bytes(), buf, cap, len) }
-    })
+    // SAFETY: forwarded from the caller's contract.
+    unsafe {
+        controls_text(controls, buf, cap, len, |c| {
+            Ok(standard_at(c, index)?.control.name().as_bytes())
+        })
+    }
 }
 
 /// The number of device controls: every control the camera has, by the backend's id.
@@ -1014,12 +1020,8 @@ pub unsafe extern "C" fn styx_controls_device_count(
     controls: *const Controls,
     count: *mut usize,
 ) -> i32 {
-    guard(|| {
-        // SAFETY: a live answer, per the contract.
-        let controls = unsafe { handle(controls)? };
-        // SAFETY: count is writable, per the contract.
-        unsafe { put(count, controls.info.device.len()) }
-    })
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { controls_put(controls, count, |c| Ok(c.info.device.len())) }
 }
 
 /// Device control `index`, in the device's own units.
@@ -1033,13 +1035,12 @@ pub unsafe extern "C" fn styx_controls_device(
     index: usize,
     out: *mut StyxDeviceInfo,
 ) -> i32 {
-    guard(|| {
-        // SAFETY: a live answer, per the contract.
-        let controls = unsafe { handle(controls)? };
-        let info = device_info_to_c(device_at(controls, index)?, &controls.info.standard);
-        // SAFETY: out is writable, per the contract.
-        unsafe { put(out, info) }
-    })
+    // SAFETY: forwarded from the caller's contract.
+    unsafe {
+        controls_put(controls, out, |c| {
+            Ok(device_info_to_c(device_at(c, index)?, &c.info.standard))
+        })
+    }
 }
 
 /// Device control `index`'s name, as the device gives it.
@@ -1055,14 +1056,12 @@ pub unsafe extern "C" fn styx_controls_device_name(
     cap: usize,
     len: *mut usize,
 ) -> i32 {
-    guard(|| {
-        status::check_text_out(buf, cap, len)?;
-        // SAFETY: a live answer, per the contract.
-        let controls = unsafe { handle(controls)? };
-        let name = device_at(controls, index)?.name.as_bytes();
-        // SAFETY: buf and len are as the contract says.
-        unsafe { write_bytes(name, buf, cap, len) }
-    })
+    // SAFETY: forwarded from the caller's contract.
+    unsafe {
+        controls_text(controls, buf, cap, len, |c| {
+            Ok(device_at(c, index)?.name.as_bytes())
+        })
+    }
 }
 
 /// Menu entry `entry` of device control `device`: the value that selects it.
@@ -1077,13 +1076,8 @@ pub unsafe extern "C" fn styx_controls_entry(
     entry: usize,
     out: *mut i64,
 ) -> i32 {
-    guard(|| {
-        // SAFETY: a live answer, per the contract.
-        let controls = unsafe { handle(controls)? };
-        let value = entry_at(controls, device, entry)?.value;
-        // SAFETY: out is writable, per the contract.
-        unsafe { put(out, value) }
-    })
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { controls_put(controls, out, |c| Ok(entry_at(c, device, entry)?.value)) }
 }
 
 /// Menu entry `entry`'s label. `E_NOT_FOUND` for an entry the device gives no name (show its
@@ -1101,17 +1095,16 @@ pub unsafe extern "C" fn styx_controls_entry_label(
     cap: usize,
     len: *mut usize,
 ) -> i32 {
-    guard(|| {
-        status::check_text_out(buf, cap, len)?;
-        // SAFETY: a live answer, per the contract.
-        let controls = unsafe { handle(controls)? };
-        let label = entry_at(controls, device, entry)?
-            .label
-            .as_deref()
-            .ok_or_else(|| Fail::new(E_NOT_FOUND, "the device gives this entry no name"))?;
-        // SAFETY: buf and len are as the contract says.
-        unsafe { write_bytes(label.as_bytes(), buf, cap, len) }
-    })
+    // SAFETY: forwarded from the caller's contract.
+    unsafe {
+        controls_text(controls, buf, cap, len, |c| {
+            entry_at(c, device, entry)?
+                .label
+                .as_deref()
+                .map(str::as_bytes)
+                .ok_or_else(|| Fail::new(E_NOT_FOUND, "the device gives this entry no name"))
+        })
+    }
 }
 
 /// Standard control `name` as the camera has it. `E_NOT_FOUND` when the camera does not have it.

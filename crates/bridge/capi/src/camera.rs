@@ -391,49 +391,37 @@ impl LocalLink {
             .map_err(|_| Fail::new(E_STOPPED, "the camera's worker has ended"))
     }
 
-    fn next(&mut self, timeout: Duration) -> Res<Option<FrameLease<FrameMetadata>>> {
+    fn ask<T>(&self, wait: Duration, make: impl FnOnce(Sender<T>) -> Command) -> Res<T> {
         let (reply, answer) = mpsc::channel();
-        self.send(Command::Next { timeout, reply })?;
+        self.send(make(reply))?;
         answer
-            .recv_timeout(timeout + IO_WAIT)
-            .map_err(|_| Fail::new(E_IO, "the camera did not answer"))?
+            .recv_timeout(wait)
+            .map_err(|_| Fail::new(E_IO, "the camera did not answer"))
+    }
+
+    fn next(&mut self, timeout: Duration) -> Res<Option<FrameLease<FrameMetadata>>> {
+        self.ask(timeout + IO_WAIT, |reply| Command::Next { timeout, reply })?
             .map_err(next_error)
     }
 
     fn set(&mut self, update: Update) -> Res<()> {
-        let (reply, answer) = mpsc::channel();
-        self.send(Command::Set { update, reply })?;
-        answer
-            .recv_timeout(IO_WAIT)
-            .map_err(|_| Fail::new(E_IO, "the camera did not answer"))?
+        self.ask(IO_WAIT, |reply| Command::Set { update, reply })?
             .map_err(set_error)
     }
 
     fn set_device(&mut self, id: u32, value: i64) -> Res<()> {
-        let (reply, answer) = mpsc::channel();
-        self.send(Command::SetDevice { id, value, reply })?;
-        answer
-            .recv_timeout(IO_WAIT)
-            .map_err(|_| Fail::new(E_IO, "the camera did not answer"))?
+        self.ask(IO_WAIT, |reply| Command::SetDevice { id, value, reply })?
             .map_err(set_error)
     }
 
     fn set_device_real(&mut self, id: u32, value: f32) -> Res<()> {
-        let (reply, answer) = mpsc::channel();
-        self.send(Command::SetDeviceReal { id, value, reply })?;
-        answer
-            .recv_timeout(IO_WAIT)
-            .map_err(|_| Fail::new(E_IO, "the camera did not answer"))?
+        self.ask(IO_WAIT, |reply| Command::SetDeviceReal { id, value, reply })?
             .map_err(set_error)
     }
 
     /// The camera's controls, as the worker last built them (again only when they moved).
     fn controls(&mut self) -> Res<Controls> {
-        let (reply, answer) = mpsc::channel();
-        self.send(Command::Controls { reply })?;
-        answer
-            .recv_timeout(IO_WAIT)
-            .map_err(|_| Fail::new(E_IO, "the camera did not answer"))
+        self.ask(IO_WAIT, |reply| Command::Controls { reply })
     }
 }
 

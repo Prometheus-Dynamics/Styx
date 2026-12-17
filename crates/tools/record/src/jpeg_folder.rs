@@ -16,16 +16,14 @@
 //! The frames carry no metadata.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use styx_controls::FrameMetadata;
 use styx_format::{FourCc, MediaFormat, Resolution};
-use styx_frame::{
-    AcquireError, BufferMemory, BufferSize, FrameEntry, FrameLease, FramePool, Layouts, PlaneLayout,
-};
+use styx_frame::{BufferMemory, FrameLease, FramePool, Layouts, PlaneLayout};
 
 use crate::error::RecordError;
-use crate::replay::{LOOKAHEAD_FRAMES, REPLAY_BUFFERS, Restamp};
+use crate::folder::{FolderReplay, collect_images, heap_memory, image_error, interval_ns, make_pool};
 
 /// The most image bytes a folder may hold in all: they are kept in memory.
 pub const JPEG_FOLDER_MAX_BYTES: usize = 256 << 20;
@@ -33,24 +31,8 @@ pub const JPEG_FOLDER_MAX_BYTES: usize = 256 << 20;
 /// Frames of a folder of JPEG images, in file-name order (see the module docs).
 #[derive(Debug)]
 pub struct JpegFolder {
-    folder: PathBuf,
+    replay: FolderReplay,
     images: Vec<Vec<u8>>,
-    next: usize,
-    format: MediaFormat,
-    interval_ns: u64,
-    pool: FramePool<FrameMetadata>,
-    /// Frames read in this play, so the next one's id.
-    read: u64,
-    delivered: u64,
-    dropped: u64,
-    /// The id the last frame read was given (handed out or skipped), since the start.
-    last_stamped: Option<u64>,
-    restamp: Restamp,
-}
-
-/// A failure, naming the file.
-fn image_error(path: &Path, what: impl std::fmt::Display) -> RecordError {
-    RecordError::Frame(format!("{}: {what}", path.display()))
 }
 
 /// Whether `path` names a JPEG image (`.jpg` or `.jpeg`, any case).
@@ -119,9 +101,7 @@ impl JpegFolder {
     /// The JPEG images in `folder`, at `frame_rate_milli` thousandths of a frame a second, in heap
     /// buffers.
     pub fn open(folder: impl AsRef<Path>, frame_rate_milli: u32) -> Result<Self, RecordError> {
-        Self::with_memory(folder, frame_rate_milli, |len| {
-            Ok(Box::new(styx_frame::HostMemory::new(len)))
-        })
+        Self::with_memory(folder, frame_rate_milli, heap_memory)
     }
 
     /// As [`JpegFolder::open`], its buffers made by `make`, called once per buffer with the bytes
@@ -132,18 +112,8 @@ impl JpegFolder {
         mut make: impl FnMut(usize) -> io::Result<Box<dyn BufferMemory>>,
     ) -> Result<Self, RecordError> {
         let folder = folder.as_ref();
-        if frame_rate_milli == 0 {
-            return Err(RecordError::Frame("a frame rate of 0".to_string()));
-        }
-        let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
-            .map_err(|e| image_error(folder, e))?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .filter(|p| is_jpeg_file(p))
-            .collect();
-        files.sort();
-        if files.is_empty() {
-            return Err(image_error(folder, "no JPEG images"));
-        }
+        let interval_ns = interval_ns(frame_rate_milli)?;
+        let files = collect_images(folder, is_jpeg_file, "no JPEG images")?;
         let mut images = Vec::with_capacity(files.len());
         let mut total = 0usize;
         let mut size = None;
@@ -177,35 +147,21 @@ impl JpegFolder {
             .ok_or_else(|| image_error(&files[0], "an empty image"))?;
         let format = MediaFormat::with_defaults(FourCc::MJPG, resolution);
         let largest = images.iter().map(Vec::len).max().unwrap_or(0);
-        let size = BufferSize::new(largest, 0);
-        let len = size.allocation().ok_or(RecordError::TooLarge("image"))?;
-        let memories = (0..REPLAY_BUFFERS + LOOKAHEAD_FRAMES)
-            .map(|_| make(len))
-            .collect::<io::Result<Vec<_>>>()?;
-        let pool = FramePool::new(size, memories).map_err(|e| RecordError::Frame(e.to_string()))?;
+        let pool = make_pool(largest, &mut make)?;
         Ok(Self {
-            folder: folder.to_path_buf(),
+            replay: FolderReplay::new(folder.to_path_buf(), format, interval_ns, pool),
             images,
-            next: 0,
-            format,
-            interval_ns: 1_000_000_000_000 / u64::from(frame_rate_milli),
-            pool,
-            read: 0,
-            delivered: 0,
-            dropped: 0,
-            last_stamped: None,
-            restamp: Restamp::Recorded,
         })
     }
 
     /// The frames' format: `MJPG`, the first image's size.
     pub fn format(&self) -> MediaFormat {
-        self.format
+        self.replay.format
     }
 
     /// The folder.
     pub fn folder(&self) -> &Path {
-        &self.folder
+        &self.replay.folder
     }
 
     /// The images, one frame each.
@@ -215,81 +171,60 @@ impl JpegFolder {
 
     /// The pool the frames come from.
     pub fn pool(&self) -> &FramePool<FrameMetadata> {
-        &self.pool
+        &self.replay.pool
     }
 
     /// Frames handed out, in every play.
     pub fn delivered(&self) -> u64 {
-        self.delivered
+        self.replay.delivered
     }
 
     /// Images skipped because every buffer was held, in every play.
     pub fn dropped(&self) -> u64 {
-        self.dropped
+        self.replay.dropped
     }
 
     /// The id the last image read was given, handed out or skipped.
     pub fn last_stamped(&self) -> Option<u64> {
-        self.last_stamped
+        self.replay.last_stamped
     }
 
     /// Plays the folder again from its first image (as [`crate::PngFolder::restart`]).
     pub fn restart(&mut self) {
-        self.next = 0;
-        self.read = 0;
-        self.restamp = Restamp::Recorded;
+        self.replay.restart();
     }
 
     /// Stamps the frames read from here on onto another timeline (as
     /// [`crate::PngFolder::restamp_from`]).
     pub fn restamp_from(&mut self, first_id: u64, first_ns: u64) {
-        self.restamp = Restamp::From {
-            id: first_id,
-            ns: first_ns,
-        };
+        self.replay.restamp_from(first_id, first_ns);
     }
 
     /// Moves the frames read from here on in time only (as [`crate::PngFolder::retime_from`]).
     pub fn retime_from(&mut self, first_ns: u64) {
-        self.restamp.retime(first_ns);
+        self.replay.retime_from(first_ns);
     }
 
     /// The next image as a frame, or `None` after the last one. An image whose buffer is not free
     /// (every buffer is held) is skipped and counted in [`JpegFolder::dropped`].
     pub fn next_frame(&mut self) -> Result<Option<FrameLease<FrameMetadata>>, RecordError> {
-        while let Some(image) = self.images.get(self.next) {
-            self.next += 1;
-            let n = self.read;
-            self.read += 1;
-            let len = image.len();
-            let layouts = Layouts::new(&[PlaneLayout::new(0, len, len)])
-                .ok_or_else(|| RecordError::Frame("one plane has no layout".into()))?;
-            let mut entry = FrameEntry::new(n, n * self.interval_ns, self.format, layouts);
-            let mut meta = FrameMetadata::default();
-            self.restamp.apply(&mut entry, &mut meta);
-            self.last_stamped = Some(entry.id);
-            let mut lease = match self.pool.acquire(entry) {
-                Ok(lease) => lease,
-                Err(AcquireError::Exhausted) => {
-                    self.dropped += 1;
-                    continue;
-                }
-                Err(e) => return Err(RecordError::Frame(e.to_string())),
-            };
-            {
+        let images = &self.images;
+        self.replay.next_frame(
+            images.len(),
+            |idx| {
+                let len = images[idx].len();
+                Layouts::new(&[PlaneLayout::new(0, len, len)])
+                    .ok_or_else(|| RecordError::Frame("one plane has no layout".into()))
+            },
+            |idx, lease| {
+                let image = &images[idx];
                 let mut write = lease
                     .write()
                     .ok_or_else(|| RecordError::Frame("a new frame is shared".into()))?;
-                write.bytes()[..len].copy_from_slice(image);
-            }
-            *lease
-                .meta_mut()
-                .ok_or_else(|| RecordError::Frame("a new frame's metadata is shared".into()))? =
-                meta;
-            self.delivered += 1;
-            return Ok(Some(lease));
-        }
-        Ok(None)
+                write.bytes()[..image.len()].copy_from_slice(image);
+                Ok(())
+            },
+        )
     }
 }
 

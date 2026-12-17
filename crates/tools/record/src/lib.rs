@@ -45,6 +45,7 @@ mod channel;
 mod clock;
 mod crc;
 mod error;
+mod folder;
 pub mod format;
 mod jpeg_folder;
 mod mcap_export;
