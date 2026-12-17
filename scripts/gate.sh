@@ -7,7 +7,7 @@
 # STYX_GATE_SELECTED set; the steps below run only for the selected lanes. CI runs every lane.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-# Every heavy run is at one nice level across the deps (STYX_NICE, default 10: the coordinator's
+# Every heavy run is at one nice level across the deps (STYX_NICE, default 10: the shared-host
 # rule of 2026-11-24, since mixed levels starve the lower ones). A process can raise its own nice
 # level, not lower it: started above it, the run says so and stays where it is.
 want=${STYX_NICE:-10}

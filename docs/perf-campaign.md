@@ -4,7 +4,7 @@ Target: eliminate spiky streaming (`120 -> 90 -> 120 -> 90` FPS dips) and reduce
 overhead across multi-subscriber capture, ISP, SIMD/JPEG preview, and control-plane polling.
 
 Benchmark harness: `crates/tools/measure/examples/perf_bench.rs`
-Command: `CARGO_BUILD_JOBS=2 /mnt/nvme-wd/coordinator/bin/run.sh styx cargo run --release --locked -p styx-measure --example perf_bench`
+Command: `CARGO_BUILD_JOBS=3 nice -n 10 cargo run --release --locked -p styx-measure --example perf_bench`
 
 ## Round 1 — Baseline Capture/ISP/Broadcast Latency & Jitter Audit
 

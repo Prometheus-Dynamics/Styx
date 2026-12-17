@@ -15,7 +15,7 @@ runbook (`raze-camera-runbook.md`, which is a draft and will change). Do not gue
 | `styx-service` | this PR, commit `<STYX_COMMIT>` | this run (step 3) | its PID |
 | `styx-measure read` | this PR, commit `<STYX_COMMIT>` | this run (step 5), exits itself at its frame count | exits; its PID if it hangs |
 
-Binaries: `/mnt/ssd-samsung/styx-targets/h1-kit/` (see its README.txt and SHA256SUMS). Check the
+Binaries: `$STYX_TARGETS_DIR/h1-kit/` (see its README.txt and SHA256SUMS). Check the
 hashes on the board before the run.
 
 Stop only processes this run started, by the PIDs it recorded. Never stop by name (no `pkill`,

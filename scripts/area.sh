@@ -8,7 +8,7 @@
 #   scripts/area.sh env NAME       the environment a build or gate in that worktree runs with, as
 #                                  shell lines for `eval "$(scripts/area.sh env NAME)"`
 #
-# The area is $STYX_AREA, default /mnt/nvme-wd/styx. A worktree's target is <area>/target-sv/NAME
+# The area is $STYX_AREA, default ${XDG_CACHE_HOME:-$HOME/.cache}/styx. A worktree's target is <area>/target-sv/NAME
 # (one per worktree: docs/gate.md), and the seeds of every target are <area>/target-sv/seeds
 # (scripts/cargo-seed.sh). On btrfs, target-sv is a subvolume of its own: with every dep's target
 # in one fs tree, the compilers queued on that tree's lock under load (docs/build-storage.md). Nothing in the area is the only copy of anything: tooling and
@@ -19,7 +19,7 @@
 # every dep: scripts/gate.sh and scripts/ab-target.sh set it themselves, styx_run for the rest. GPU tests run on the software Vulkan device only.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-area=${STYX_AREA:-/mnt/nvme-wd/styx}
+area=${STYX_AREA:-${XDG_CACHE_HOME:-$HOME/.cache}/styx}
 repo=$(git rev-parse --path-format=absolute --git-common-dir)
 repo=${repo%/.git}
 

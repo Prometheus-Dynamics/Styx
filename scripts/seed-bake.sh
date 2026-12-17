@@ -18,7 +18,7 @@
 # (CPUWeight 100: nothing here changes a weight). It takes no gate slot.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-area=${STYX_AREA:-/mnt/nvme-wd/styx}
+area=${STYX_AREA:-${XDG_CACHE_HOME:-$HOME/.cache}/styx}
 wt=$area/wt/seed-bake
 target=$area/target-sv/seed-bake
 export CARGO_TARGET_DIR=$target

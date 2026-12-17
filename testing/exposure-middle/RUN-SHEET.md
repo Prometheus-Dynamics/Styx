@@ -156,7 +156,7 @@ Styx never drives the ring. Lemnos drives it, and gives each edge's time:
 6. **Clean up.** Set the ring dark (all 0) and check that it is. Remove `/run/expmid`, set exposure
    and gain back (`set cam0 exposure auto 0`, `set cam0 gain auto 0`), take the card away, and
    release the locks. Leave HeliOS's ring setting off (`enabled: false`): the bench rule keeps
-   the LEDs dark during board work. The coordinator turns it back on when board work is over.
+   the LEDs dark during board work. Turn it back on when board work is over.
 
 ## What a pass is
 

@@ -24,7 +24,7 @@ pub const PAYLOAD: usize = (WIDTH * HEIGHT) as usize;
 /// A scratch folder for one test (`_name` says which, for the reader of the test only). Its name
 /// stays short: a camera's socket under it (`styx/cameras/<camera>-<hash>.isp0.sock`,
 /// 59 bytes) must fit a Unix socket path's 107 bytes under a long `TMPDIR`. Named
-/// `styx-orion-XXXXXX-control`, it did not under `/mnt/nvme-wd/t/styx/g.XXX/2/` (112 bytes).
+/// `styx-orion-XXXXXX-control`, it did not under a long `$TMPDIR` like `/path/to/work/t/styx/g.XXX/2/` (112 bytes).
 pub fn dir(_name: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("so")

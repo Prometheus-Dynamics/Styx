@@ -17,8 +17,8 @@ needs, never by parity with the older library.
 
 ## Working a change
 
-- Work lands on `dev` directly: `git push origin HEAD:dev`, a fast-forward, no force. Something
-  needed from another repository goes through the coordinator.
+- Work lands on `dev` directly: `git push origin HEAD:dev`, a fast-forward, no force. Changes
+  needed in another repository (Lemnos, Daedalus, Orion) are coordinated upstream.
 - Read Lemnos, Daedalus and Orion at the commits locked in the root `Cargo.toml`. Lemnos
   `docs/design.md` (Cameras, The frame stream) and its `contracts/camera-*` set the native path's
   order and types. Daedalus `docs/foreign-values.md` says how a value another library owns becomes
@@ -27,9 +27,8 @@ needs, never by parity with the older library.
   says what crosses a plugin boundary: plain data of 16 bytes or less in place, bytes by handle,
   anything else as its wire form. Orion `docs/design.md` (topics, buffers) says how a ring becomes
   a topic.
-- Moving a lock (a Lemnos, Daedalus or Orion revision in the root `Cargo.toml`) is its own commit,
-  on the coordinator's word: Styx and Orion must pin one Lemnos revision, or the shared-ring
-  crates are two different crates. `Cargo.lock` is committed and builds use `--locked`: a change
+- Moving a lock (a Lemnos, Daedalus or Orion revision in the root `Cargo.toml`) is its own commit:
+  Styx and Orion must pin one Lemnos revision, or the shared-ring crates are two different crates. `Cargo.lock` is committed and builds use `--locked`: a change
   to a manifest commits the lock change `cargo update --workspace` makes.
 - Add a crate by creating its directory under `crates/<folder>/`. Name it `styx-<directory>`.
 - A crate with two or more integration-test files builds them as one binary: `tests/all.rs` has a
@@ -53,12 +52,12 @@ needs, never by parity with the older library.
   ([`docs/gate.md`](docs/gate.md)); say so before starting a long run.
 - A red is read and given a named cause. Never rerun it unchanged in hope.
 - Tests wait on state, not on the clock.
-- One tree, one warm build folder. All edits, builds, commits and the push to `dev` happen in
-  `/mnt/nvme-wd/agy/wt/styx`; make no other worktree or clone. Cargo keys every workspace crate's
-  build on the tree's absolute path, so another path compiles the whole workspace.
-- Every build and test goes through `/mnt/nvme-wd/coordinator/bin/run.sh styx <command>`, run
-  from inside the tree: the build folder `/mnt/nvme-wd/agy/target/styx`, 6 jobs, the lowest CPU
-  and disk priority, temp files off `/tmp`. Narrow runs (`-p <crate>`), one build at a time.
+- One tree, one warm build folder. Keep edits and builds in `$REPO_ROOT` (`$CARGO_TARGET_DIR`,
+  default `target/`). Cargo keys every workspace crate's build on the tree's absolute path, so
+  switching paths recompiles the whole workspace.
+- Run builds and tests from `$REPO_ROOT` with bounded parallelism (e.g. `nice -n 10
+  CARGO_BUILD_JOBS=3`), keeping temp files off `/tmp` when RAM is tight. Narrow runs (`-p <crate>`),
+  one build at a time.
 - Nothing big on the hard disk (`/run/media/...`), in `/tmp` (it is RAM) or under `~/.cache`.
 - A fail-before proof that edits a file and restores it leaves a new file time, and cargo then
   rebuilds everything downstream of that file. Don't put the old time back (`touch -r`): cargo
@@ -168,7 +167,7 @@ section when it goes stale.
 
 ## Board runs
 
-Board runs happen only when the coordinator gives a board slot. Boards are flashed only through
+Board runs require a scheduled board slot. Boards are flashed only through
 Atlas. On the Raze, take `/run/lock/raze-gpu.lock` and `/run/lock/board-gpu.lock` (with `flock`)
 for the run. Never stop or restart `lemnosd`, never reboot the board, and write nothing on it
 outside `/run`. No PiSP back-end tests beside a live HeliOS: its jobs share the hardware. Results

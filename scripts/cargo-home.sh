@@ -22,11 +22,11 @@
 # lanes' own, and checks builds nothing.
 #
 # Each home's config.toml sets cargo offline and turns off its automatic cleaning of the package
-# cache. The area is $STYX_AREA (default /mnt/nvme-wd/styx; scripts/area.sh). Not in CI: CI keeps the
+# cache. The area is $STYX_AREA (default ${XDG_CACHE_HOME:-$HOME/.cache}/styx; scripts/area.sh). Not in CI: CI keeps the
 # runner's CARGO_HOME, which rust-cache restores and saves.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-area=${STYX_AREA:-/mnt/nvme-wd/styx}
+area=${STYX_AREA:-${XDG_CACHE_HOME:-$HOME/.cache}/styx}
 base=${STYX_CARGO_HOME_DIR:-$area/cache/cargo-home}
 lanes=$base.lanes
 LANES="main clippy default bare checks"

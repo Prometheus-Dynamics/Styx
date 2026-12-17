@@ -489,8 +489,10 @@ def first_parent_cache():
     (commits do not change; first_parent_log checks the cached tip on every read). None in CI."""
     if CI:
         return None
+    area = os.environ.get("STYX_AREA") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "styx")
     return os.environ.get("STYX_GATE_FIRST_PARENT_CACHE") or os.path.join(
-        os.environ.get("STYX_AREA") or "/mnt/nvme-wd/styx", "cache", "gate-first-parent.json")
+        area, "cache", "gate-first-parent.json")
 
 
 def first_parent_log(rev, root=ROOT, cache_path=None):
@@ -614,7 +616,9 @@ def gate_index(root=ROOT):
         return os.environ["STYX_GATE_INDEX"]
     real = os.path.realpath(root)
     name = f"{os.path.basename(real)}-{hashlib.sha256(real.encode()).hexdigest()[:8]}"
-    return os.path.join(os.environ.get("STYX_AREA") or "/mnt/nvme-wd/styx", "cache", name, "gate-index")
+    area = os.environ.get("STYX_AREA") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "styx")
+    return os.path.join(area, "cache", name, "gate-index")
 
 
 # HEAD and its tree when worktree_tree last hashed a checkout: {root: (commit, tree)}.
@@ -1141,7 +1145,9 @@ def hiding_allowed():
     """Scripts are hidden only in a gate worktree of the area (scripts/area.sh: <area>/wt/NAME),
     never in a checkout someone works in, and never as root (root reads a file with no
     permissions). Elsewhere every script is an input, as before the guard."""
-    area = os.path.realpath(os.environ.get("STYX_AREA") or "/mnt/nvme-wd/styx")
+    default_area = os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "styx")
+    area = os.path.realpath(os.environ.get("STYX_AREA") or default_area)
     return (os.path.realpath(ROOT).startswith(os.path.join(area, "wt") + os.sep)
             and os.geteuid() != 0 and not CI)
 
