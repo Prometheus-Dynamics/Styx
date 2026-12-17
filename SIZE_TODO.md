@@ -54,3 +54,39 @@ Branch: `dev`
   - `cargo nextest run --locked --workspace --all-features -j 3 --no-fail-fast`: `1,874` passed, `16` skipped, `1` failed (`styx-measure::all stall::a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames`, verified pre-existing on baseline `1a518b0`).
   - `cargo test --locked --workspace --doc --all-features`: all doctests passed.
   - `cargo test -p styx-service --no-default-features --features pisp,aaa,simd --lib`: passed.
+
+---
+
+## Round 2: Dependency, Feature & Public-Hygiene Audit (2026-12-17)
+
+### Checklist
+
+- [x] **1. Bump & dedupe dependencies (`Cargo.lock`)**
+  - Ran `cargo update` keeping all pinned git revisions intact (`Lemnos` `abcf8070`, `Daedalus` `14ee61df`, `Orion` `b1a557bc`); updated 20 crates.io packages (`autocfg`, `cc`, `cpufeatures`, `find-msvc-tools`, `hybrid-array`, `indexmap`, `mio`, `rustc-hash`, `serde`, `serde_core`, `serde_derive`, `socket2`, `tokio`, `tracing`, `tracing-attributes`, `tracing-core`, `version-compare`, `zlib-rs`, `zune-core`, `zune-jpeg`).
+  - Audited all `14` duplicate package names in `Cargo.lock` (`566` packages, `552` unique names) via `cargo tree -d` / `cargo tree -i`: all workspace crates already use `thiserror 2.0.21` and every duplicate edge originates in pinned upstream crates (`bindgen` `0.70.1`/`0.72.1`, `hashbrown` `0.16.1`/`0.17.2`, `itertools` `0.13.0`/`0.15.0`, `libloading` `0.8.9`/`0.9.1`, `miniz_oxide` `0.8.9`/`0.9.1`, `nom` `7.1.3`/`8.0.0`, `rustc-hash` `1.1.0`/`2.1.5`, `shlex` `1.3.0`/`2.0.1`, `syn` `2.0.119`/`3.0.10`, `system-deps` `7.0.8`/`9.0.1`, `thiserror`/`thiserror-impl` `1.0.69`/`2.0.21` via `libcamera =0.8.0`, `toml_datetime` `0.6.11`/`1.1.3` & `winnow` `0.5.40`/`1.0.5` via `libcamera -> num_enum -> proc-macro-crate -> toml_edit 0.19.15`).
+
+- [x] **2. External dependency feature cuts (`default-features = false`) & unused-dep check**
+  - Added 14 shared crates.io entries (`flate2`, `jpeg-decoder`, `libc`, `libm`, `lz4_flex`, `png`, `rustix`, `serde`, `serde_json`, `thiserror`, `tokio`, `toml`, `zune-core`, `zune-jpeg`) with `default-features = false` in root `Cargo.toml` `[workspace.dependencies]`.
+  - Converted all audited workspace crates (`crates/algo/{aaa,controller,tuning}`, `crates/core/{controls,format,frame,lemnos,math,simd}`, `crates/isp/{gpu,k230,pisp,rkisp,settings,soft}`, `crates/media/dng`, `crates/codec/{decode,jpeg}`, `crates/bridge/{gst,pipewire}`, `crates/camera/libcamera`, `crates/out/{daedalus-source,orion,service}`, `crates/tools/{measure,preview,record,tune}`) to `default-features = false` + minimal needed features while preserving SIMD/arch performance (`libm/arch`, `zune-jpeg` `x86`/`neon`).
+  - Checked `RUSTFLAGS="-W unused-crate-dependencies"` across `--workspace --all-features --lib --bins` and default features: only `styx-math` in `no_std` crates (`styx-aaa`, `styx-dng`, `styx-simd`) and example-target deps in `styx-examples` (`styx-daedalus`, `daedalus-cpu-author`, `styx-jpeg`) warn under host `std` lib checks; zero genuinely unused dependencies remain.
+
+- [x] **3. Internal `[features]` cut audit & bare-metal `no_std` verification**
+  - Verified `cargo check --locked` across:
+    - `styx-simd`: `--no-default-features`, default, `mcu-extra`, `ae-awb`, `bayer8`, `jpeg-enc`, `mcu-extra,ae-awb,bayer8,jpeg-enc`, and `--all-features`.
+    - `styx-service`: `--no-default-features`, `pisp,aaa,simd`, `v4l2`, `soft,aaa,simd`, default, and `--all-features`.
+    - `styx-soft --no-default-features`, plus all 12 `no_std = true` crates (`aaa`, `controller`, `controls`, `format`, `frame`, `math`, `nostd-smoke`, `simd`, `settings`, `dng`, `group`, `wire`) with `--no-default-features --target thumbv7em-none-eabihf`.
+    - Workspace scripts: `scripts/one-shm.py` (`7` shm crates, `169` Lemnos crates at `abcf8070`), `scripts/test-layout.py files`, and `scripts/test-layout.py shared-state`.
+  - Re-measured release/service binaries after Round 2:
+    - `styx-orion-bridge` (`control`, `--profile service`): `1,143,432` B -> **`1,122,336` B** (`-21,096` B / `-1.8%` from `serde` `alloc`-only + `serde_json` `default-features = false, features = ["alloc"]`).
+    - `libstyx_capi.so` (`--release`, `unwind`): `1,431,184` B -> **`1,430,816` B** (`-368` B).
+    - `styx-tune` (`--profile service`): `1,169,944` B -> **`1,169,800` B** (`-144` B).
+    - `styx-service` (`--no-default-features`, `--profile service`): `1,406,296` B -> **`1,406,248` B** (`-48` B); default `2,731,312` B; `pisp,aaa,simd` `2,307,992` B; `styx-record` `502,968` B.
+
+- [x] **4. Public-hygiene & anti-leak scrub**
+  - Scrubbed local machine paths, worktree/cache paths, target kit paths, internal coordination labels, and stale revision notes across `AGENTS.md`, `TODO.md`, `crates/isp/rkisp/Cargo.toml`, `crates/out/orion/tests/common/mod.rs`, `crates/tools/measure/docs/board-run.md`, `docs/perf-campaign.md`, `scripts/{ab-target.sh,area.sh,cargo-home.sh,gate.py,gate.sh,pr-status.py,seed-bake.sh}`, and `testing/exposure-middle/RUN-SHEET.md` in favor of portable env vars (`$REPO_ROOT`, `$STYX_AREA`, `$STYX_TARGETS_DIR`, `$TMPDIR`, `${XDG_CACHE_HOME:-$HOME/.cache}/styx`). Verified zero remaining matches across all non-binary tracked files.
+
+- [x] **5. Round 2 Verification**
+  - `cargo test --locked -p styx-service --no-default-features --features pisp,aaa,simd --lib`: `101` passed, `0` failed.
+  - `cargo test --locked -p styx-simd`: `75` passed + `1` policy (`0` failed); `--all-features`: `332` passed + `1` policy (`0` failed).
+  - `cargo test --locked --workspace --doc --all-features`: all doctests passed (`0` failed).
+  - `cargo nextest run --locked --workspace --all-features -j 3 --no-fail-fast`: `1,874` passed, `16` skipped, `1` failed (`styx-measure::all stall::a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames`, pre-existing on baseline).
