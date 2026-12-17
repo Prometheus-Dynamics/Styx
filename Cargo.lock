@@ -4953,7 +4953,6 @@ version = "2.0.0"
 dependencies = [
  "lemnos-camera-sim",
  "lemnos-client",
- "lemnos-contract-camera-frames",
  "lemnos-contract-camera-isp",
  "lemnos-contract-camera-receiver",
  "lemnos-contract-camera-sensor",
