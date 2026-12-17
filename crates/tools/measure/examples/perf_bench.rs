@@ -663,6 +663,298 @@ fn bench_control_list_under_stream() {
     }
 }
 
+/// Bench 5: `Preview::offer` when 0 watchers/readers are attached (must skip capture/encode/copy).
+fn bench_preview_idle_0_watchers() {
+    let (w, h) = (1280usize, 800usize);
+    let y_len = w * h;
+    let uv_len = w * h / 2;
+    let pool = FramePool::<()>::host(4, BufferSize::new(y_len + uv_len, 0)).expect("pool");
+    let media = MediaFormat::new(
+        FourCc::NV12,
+        Resolution::new(w as u32, h as u32).unwrap(),
+        ColorSpace::Bt601,
+        ColorRange::Full,
+    );
+    let layouts = Layouts::new(&[
+        PlaneLayout::new(0, w, y_len),
+        PlaneLayout::new(y_len, w, uv_len),
+    ])
+    .unwrap();
+    let mut frame = pool
+        .acquire_at(0, FrameEntry::new(1, 0, media, layouts))
+        .expect("lease");
+    {
+        let mut wr = frame.write().unwrap();
+        wr.plane(0).unwrap().data.fill(128);
+        wr.plane(1).unwrap().data.fill(128);
+    }
+
+    let preview = Preview::<()>::new(
+        PreviewConfig::new(w as u32, h as u32)
+            .max_fps(15.0)
+            .quality(70)
+            .scale_width(640),
+    )
+    .expect("preview");
+
+    let warmup = 60usize;
+    let iters = 1200usize;
+    let mut times = Vec::with_capacity(iters);
+    let mut ts = 1_000_000_000u64;
+    for i in 0..(warmup + iters) {
+        let offer_lease = pool
+            .acquire_at(1 + (i % 3), FrameEntry::new(i as u64, ts, media, layouts))
+            .unwrap_or_else(|_| frame.share());
+        let t0 = Instant::now();
+        let _ = preview.offer(&offer_lease);
+        let dt = t0.elapsed().as_nanos() as u64;
+        drop(offer_lease);
+        if i >= warmup {
+            times.push(dt);
+        }
+        ts += 8_333_333;
+    }
+    thread::sleep(Duration::from_millis(20));
+    let stats = preview.stats();
+    let s = summarize(&mut times);
+    print_row(
+        "preview_idle_0_watchers",
+        &s,
+        "ns",
+        &format!(
+            "pub={} off={} cap={} rep={}",
+            stats.published, stats.offered, stats.rate_capped, stats.replaced
+        ),
+    );
+}
+
+/// Bench 6: `styx-aaa` raw Bayer stats accumulation + Bayesian AWB / adaptive ALSC pipeline step.
+fn bench_aaa() {
+    use styx_aaa::tuning::{AlscCalibration, AlscTuning, AwbMode, AwbPrior, AwbTuning};
+    use styx_aaa::{
+        BayerStats, BayerStatsConfig, CameraConfig, Cfa, FrameMetadata, Pipeline, Pwl, Statistics,
+        Tuning,
+    };
+
+    let (w, h) = (1280usize, 800usize);
+    let mut bayer = BayerStats::new(BayerStatsConfig::new(w as u32, h as u32, Cfa::Rggb, 8), 16);
+    let mut frame = vec![0u8; w * h];
+    for y in 0..h {
+        let row = &mut frame[y * w..(y + 1) * w];
+        for (x, px) in row.iter_mut().enumerate() {
+            let v = 24u32 + (((x * 3 + y * 5) ^ (x >> 2)) & 0x7F) as u32;
+            *px = v as u8;
+        }
+    }
+    let mut stats = Statistics::default();
+    let mut times = Vec::with_capacity(200);
+    for i in 0..220 {
+        let t0 = Instant::now();
+        bayer.reset();
+        for y in 0..h {
+            if bayer.wants(y) {
+                bayer.add_row_u8(y, &frame[y * w..(y + 1) * w]);
+            }
+        }
+        bayer.finish_into(&mut stats);
+        let dt = t0.elapsed().as_nanos() as u64;
+        if i >= 20 {
+            times.push(dt);
+        }
+    }
+    let s = summarize(&mut times);
+    print_row(
+        "aaa_bayer_stats_1280x800",
+        &s,
+        "us",
+        &format!("quads={}", bayer.quads()),
+    );
+
+    // Prepare Bayesian AWB + 32x32 adaptive ALSC pipeline (forced every frame via startup_frames).
+    let mut modes = std::collections::BTreeMap::new();
+    modes.insert("auto".into(), AwbMode { lo: 2500.0, hi: 8000.0 });
+    let awb = AwbTuning {
+        bayes: true,
+        ct_curve: vec![
+            [2860.0, 0.9514, 0.4156],
+            [3603.0, 0.8305, 0.5251],
+            [4650.0, 0.6756, 0.6433],
+            [5858.0, 0.6193, 0.6807],
+            [7580.0, 0.5019, 0.7495],
+        ],
+        priors: vec![
+            AwbPrior {
+                lux: 0.0,
+                prior: Pwl::new(vec![(2000.0, 1.0), (3000.0, 0.0), (13000.0, 0.0)]).unwrap(),
+            },
+            AwbPrior {
+                lux: 800.0,
+                prior: Pwl::new(vec![(2000.0, 0.0), (6000.0, 2.0), (13000.0, 2.0)]).unwrap(),
+            },
+        ],
+        modes,
+        default_mode: "auto".into(),
+        frame_period: 1,
+        startup_frames: 500,
+        ..AwbTuning::default()
+    };
+    let ones = vec![1.0; 32 * 32];
+    let alsc = AlscTuning {
+        grid: (32, 32),
+        calibrations_cr: vec![
+            AlscCalibration { ct: 3000.0, table: ones.clone() },
+            AlscCalibration { ct: 6500.0, table: ones.clone() },
+        ],
+        calibrations_cb: vec![
+            AlscCalibration { ct: 3000.0, table: ones.clone() },
+            AlscCalibration { ct: 6500.0, table: ones },
+        ],
+        frame_period: 1,
+        startup_frames: 500,
+        n_iter: Some(80),
+        threshold: 1e-12,
+        ..AlscTuning::default()
+    };
+    let tuning = Tuning {
+        awb: Some(awb),
+        alsc: Some(alsc),
+        ..Tuning::default()
+    };
+    let mut pipeline = Pipeline::from_tuning(&tuning).expect("pipeline");
+    pipeline.prepare(&CameraConfig::default()).expect("prepare");
+    let mut meta = FrameMetadata::new(
+        1,
+        Duration::from_millis(10),
+        2.0,
+        Duration::from_micros(8333),
+    );
+    meta.lux = Some(300.0);
+
+    times.clear();
+    for i in 0..220 {
+        meta.frame = i as u64 + 1;
+        let t0 = Instant::now();
+        let params = pipeline.process(&stats, &meta);
+        std::hint::black_box(params.colour_gains);
+        let dt = t0.elapsed().as_nanos() as u64;
+        if i >= 20 {
+            times.push(dt);
+        }
+    }
+    let s = summarize(&mut times);
+    print_row("aaa_awb_alsc_step", &s, "us", "grid=32x32 n_iter=80");
+}
+
+/// Bench 7: `styx_simd::mcu` NV12 90° and 180° rotations at 1280x800 (`Y` R8 + `UV` RGB565).
+fn bench_simd_rotation() {
+    let (w, h) = (1280usize, 800usize);
+    let src_y = vec![0x5Au8; w * h];
+    let src_uv = vec![0x80u8; (w / 2) * (h / 2) * 2];
+    let mut dst_y = vec![0u8; w * h];
+    let mut dst_uv = vec![0u8; (w / 2) * (h / 2) * 2];
+
+    let mut times = Vec::with_capacity(200);
+    for i in 0..220 {
+        let t0 = Instant::now();
+        styx_simd::mcu::rotate90_cw_r8(&src_y, w, h, w, &mut dst_y, h);
+        styx_simd::mcu::rotate90_cw_rgb565(&src_uv, w / 2, h / 2, w, &mut dst_uv, h);
+        std::hint::black_box(dst_y[0]);
+        std::hint::black_box(dst_uv[0]);
+        let dt = t0.elapsed().as_nanos() as u64;
+        if i >= 20 {
+            times.push(dt);
+        }
+    }
+    let s = summarize(&mut times);
+    print_row("simd_rotate90_nv12_1280x800", &s, "us", "r8+rgb565");
+
+    times.clear();
+    for i in 0..220 {
+        let t0 = Instant::now();
+        styx_simd::mcu::rotate180_r8(&src_y, w, &mut dst_y, w, w, h);
+        styx_simd::mcu::rotate180_rgb565(&src_uv, w, &mut dst_uv, w, w / 2, h / 2);
+        std::hint::black_box(dst_y[0]);
+        std::hint::black_box(dst_uv[0]);
+        let dt = t0.elapsed().as_nanos() as u64;
+        if i >= 20 {
+            times.push(dt);
+        }
+    }
+    let s = summarize(&mut times);
+    print_row("simd_rotate180_nv12_1280x800", &s, "us", "r8+rgb565");
+}
+
+/// Bench 8: `styx_soft::SoftIsp` RAW10 1280x800 -> half NV12 + mono U8 stats pass.
+fn bench_soft_isp() {
+    use styx_soft::{CfaPattern, IspParams, OutputBuffers, RawFormat, RawPacking, Scale, SoftIsp};
+
+    let (w, h) = (1280u32, 800u32);
+    let fmt = RawFormat::new(w, h, CfaPattern::Rggb, RawPacking::Csi2Raw10);
+    let stride = fmt.min_stride();
+    let raw = vec![0x55u8; stride * h as usize];
+    let (ow, oh) = (w as usize / 2, h as usize / 2);
+    let mut y_out = vec![0u8; ow * oh];
+    let mut uv_out = vec![0u8; ow * oh / 2];
+
+    let mut isp = SoftIsp::new(fmt, IspParams::default()).expect("soft isp");
+    let mut times = Vec::with_capacity(150);
+    for i in 0..170 {
+        let t0 = Instant::now();
+        let stats = isp
+            .process(
+                &raw,
+                stride,
+                Scale::Half,
+                OutputBuffers::Nv12 {
+                    y: &mut y_out,
+                    y_stride: ow,
+                    uv: &mut uv_out,
+                    uv_stride: ow,
+                },
+            )
+            .expect("soft process");
+        if let Some(st) = stats {
+            isp.recycle_stats(st);
+        }
+        let dt = t0.elapsed().as_nanos() as u64;
+        if i >= 20 {
+            times.push(dt);
+        }
+    }
+    let s = summarize(&mut times);
+    print_row("soft_isp_raw10_nv12_half", &s, "us", "1280x800->640x400");
+
+    let mono_fmt = RawFormat::mono(w, h, RawPacking::U8);
+    let mono_stride = mono_fmt.min_stride();
+    let mono_raw = vec![0x66u8; mono_stride * h as usize];
+    let mut y_full = vec![0u8; w as usize * h as usize];
+    let mut mono_isp = SoftIsp::new(mono_fmt, IspParams::default()).expect("mono isp");
+    times.clear();
+    for i in 0..170 {
+        let t0 = Instant::now();
+        let stats = mono_isp
+            .process(
+                &mono_raw,
+                mono_stride,
+                Scale::Full,
+                OutputBuffers::Luma {
+                    data: &mut y_full,
+                    stride: w as usize,
+                },
+            )
+            .expect("mono process");
+        if let Some(st) = stats {
+            mono_isp.recycle_stats(st);
+        }
+        let dt = t0.elapsed().as_nanos() as u64;
+        if i >= 20 {
+            times.push(dt);
+        }
+    }
+    let s = summarize(&mut times);
+    print_row("soft_isp_mono_u8_luma_1280x800", &s, "us", "full+stats");
+}
+
 fn main() {
     println!(
         "{:<34} | {:>8} | {:>8} | {:>8} | {:>8} | {:>11} | notes",
@@ -671,6 +963,10 @@ fn main() {
     println!("{}", "-".repeat(108));
     bench_socket_fanout();
     bench_preview_offer_120hz();
+    bench_preview_idle_0_watchers();
     bench_simd_and_jpeg();
+    bench_aaa();
+    bench_simd_rotation();
+    bench_soft_isp();
     bench_control_list_under_stream();
 }
