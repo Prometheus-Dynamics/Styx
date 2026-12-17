@@ -226,6 +226,7 @@ pub(crate) struct ConnScratch {
     read_buf: [u8; 512],
     line: Vec<u8>,
     write_buf: String,
+    status: Option<CameraStatus>,
 }
 
 impl ConnScratch {
@@ -234,6 +235,7 @@ impl ConnScratch {
             read_buf: [0u8; 512],
             line: Vec::with_capacity(MAX_LINE + 1),
             write_buf: String::with_capacity(4096),
+            status: None,
         }
     }
 }
@@ -404,7 +406,7 @@ fn connection(
         scratch.write_buf.clear();
         match std::str::from_utf8(&scratch.line) {
             Ok(text) if is_list_request(text) => {
-                write_list(shared, &mut scratch.write_buf);
+                write_list(shared, &mut scratch.write_buf, &mut scratch.status);
             }
             Ok(text) => {
                 claims |= text.split_ascii_whitespace().next() == Some("claim");
@@ -429,7 +431,7 @@ fn is_list_request(line: &str) -> bool {
     words.next() == Some("list") && words.next().is_none()
 }
 
-fn write_list(shared: &Arc<Shared>, out: &mut String) {
+fn write_list(shared: &Arc<Shared>, out: &mut String, status_scratch: &mut Option<CameraStatus>) {
     write_control_line(out, shared);
     out.push('\n');
     {
@@ -438,7 +440,8 @@ fn write_list(shared: &Arc<Shared>, out: &mut String) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for slot in slots.values() {
-            write_camera_line(out, &slot.snapshot());
+            let status = slot.snapshot_into(status_scratch);
+            write_camera_line(out, status);
             out.push('\n');
         }
     }
@@ -1887,12 +1890,37 @@ impl<T: fmt::Display> fmt::Display for OptPairSlash<T> {
     }
 }
 
+struct OptOneLineDisplay<'a, T>(Option<&'a T>);
+
+impl<T: fmt::Display> fmt::Display for OptOneLineDisplay<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Adapter<'a, 'b>(&'a mut fmt::Formatter<'b>);
+        impl fmt::Write for Adapter<'_, '_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                for ch in s.chars() {
+                    let out = if matches!(ch, ' ' | '\n' | '\r' | '\t') {
+                        '_'
+                    } else {
+                        ch
+                    };
+                    self.0.write_char(out)?;
+                }
+                Ok(())
+            }
+        }
+        use fmt::Write as _;
+        match self.0 {
+            Some(v) => write!(Adapter(f), "{v}"),
+            None => f.write_str("-"),
+        }
+    }
+}
+
 fn write_camera_line(out: &mut String, status: &CameraStatus) {
     let keep = status.keep;
     let aaa = &status.aaa;
     let isp = &status.isp;
     let preview = &status.preview;
-    let cut_reader = status.cut_reader.as_ref().map(ToString::to_string);
     let ae_state = if aaa.running && aaa.ae {
         match aaa.ae_settled {
             Some(true) => "settled",
@@ -1946,7 +1974,7 @@ fn write_camera_line(out: &mut String, status: &CameraStatus) {
         keep.hardware_reserve,
         keep.reclaimed,
         keep.reserve_cuts,
-        OptOneLineWord(cut_reader.as_deref()),
+        OptOneLineDisplay(status.cut_reader.as_ref()),
         RateReasonWord(status),
         OptDisplay(
             status

@@ -732,6 +732,181 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn clone_opt_str(dst: &mut Option<String>, src: &Option<String>) {
+    match (dst, src) {
+        (Some(d), Some(s)) => d.clone_from(s),
+        (d, s) => *d = s.clone(),
+    }
+}
+
+fn clone_opt_path(dst: &mut Option<PathBuf>, src: &Option<PathBuf>) {
+    match (dst, src) {
+        (Some(d), Some(s)) => d.clone_from(s),
+        (d, s) => *d = s.clone(),
+    }
+}
+
+fn copy_camera_status(dst: &mut CameraStatus, src: &CameraStatus) {
+    let CameraStatus {
+        id,
+        claimed_by,
+        socket,
+        publish,
+        readers,
+        published,
+        publish_dropped,
+        health,
+        owner,
+        replay,
+        label,
+        replay_frames,
+        phase,
+        reason,
+        state,
+        starts,
+        failures,
+        total_failures,
+        next_delay,
+        last_error,
+        layout_refused,
+        contract_mismatch,
+        fault,
+        producer_since_ns,
+        recoveries,
+        last_recovery,
+        frames,
+        skipped,
+        discontinuities,
+        lemnos_skipped,
+        lemnos_at_limit,
+        last_frame,
+        requested_milli,
+        achieved_milli,
+        rate_clamped,
+        achieved_meta_milli,
+        measured_milli,
+        keep,
+        cut_reader,
+        rate_window,
+        mode,
+        mode_asked,
+        switches,
+        isp_outputs,
+        isp_outputs_asked,
+        isp_changes,
+        empty_frames,
+        exposure,
+        controls,
+        controls_seq,
+        isp,
+        aaa,
+        preview,
+    } = src;
+
+    dst.id.clone_from(id);
+    clone_opt_str(&mut dst.claimed_by, claimed_by);
+    clone_opt_path(&mut dst.socket, socket);
+    match (&mut dst.publish, publish) {
+        (Publish::NotPublishable(d), Publish::NotPublishable(s)) => d.clone_from(s),
+        (d, s) => *d = s.clone(),
+    }
+    dst.readers = *readers;
+    dst.published = *published;
+    dst.publish_dropped = *publish_dropped;
+    match (&mut dst.health, health) {
+        (Health::Degraded(d), Health::Degraded(s))
+        | (Health::Failed(d), Health::Failed(s)) => d.clone_from(s),
+        (d, s) => *d = s.clone(),
+    }
+    dst.owner = *owner;
+    dst.replay = *replay;
+    clone_opt_str(&mut dst.label, label);
+    dst.replay_frames = *replay_frames;
+    dst.phase = *phase;
+    clone_opt_str(&mut dst.reason, reason);
+    dst.state = *state;
+    dst.starts = *starts;
+    dst.failures = *failures;
+    dst.total_failures = *total_failures;
+    dst.next_delay = *next_delay;
+    clone_opt_str(&mut dst.last_error, last_error);
+    dst.layout_refused = *layout_refused;
+    clone_opt_str(&mut dst.contract_mismatch, contract_mismatch);
+    dst.fault = *fault;
+    dst.producer_since_ns = *producer_since_ns;
+    dst.recoveries = *recoveries;
+    clone_opt_str(&mut dst.last_recovery, last_recovery);
+    dst.frames = *frames;
+    dst.skipped = *skipped;
+    dst.discontinuities = *discontinuities;
+    dst.lemnos_skipped = *lemnos_skipped;
+    dst.lemnos_at_limit = *lemnos_at_limit;
+    dst.last_frame = *last_frame;
+    dst.requested_milli = *requested_milli;
+    dst.achieved_milli = *achieved_milli;
+    dst.rate_clamped = *rate_clamped;
+    dst.achieved_meta_milli = *achieved_meta_milli;
+    dst.measured_milli = *measured_milli;
+    dst.keep = *keep;
+    dst.cut_reader.clone_from(cut_reader);
+    dst.rate_window = *rate_window;
+    if dst.mode != *mode {
+        dst.mode.clone_from(mode);
+    }
+    dst.mode_asked = *mode_asked;
+    dst.switches = *switches;
+    dst.isp_outputs = *isp_outputs;
+    dst.isp_outputs_asked = *isp_outputs_asked;
+    dst.isp_changes = *isp_changes;
+    dst.empty_frames = *empty_frames;
+    if dst.exposure != *exposure {
+        dst.exposure.clone_from(exposure);
+    }
+    if !Arc::ptr_eq(&dst.controls, controls) {
+        dst.controls = Arc::clone(controls);
+    }
+    dst.controls_seq = *controls_seq;
+    dst.isp.asked = isp.asked;
+    dst.isp.active = isp.active;
+    clone_opt_str(&mut dst.isp.reason, &isp.reason);
+    dst.isp.reason_at_ns = isp.reason_at_ns;
+    dst.isp.refused = isp.refused;
+    dst.isp.skipped = isp.skipped;
+    dst.isp.made = isp.made;
+    dst.isp.start_skipped = isp.start_skipped;
+    dst.isp.pictured = isp.pictured;
+    clone_opt_str(&mut dst.isp.short, &isp.short);
+    clone_opt_str(&mut dst.isp.fallback, &isp.fallback);
+    clone_opt_str(&mut dst.isp.left_out, &isp.left_out);
+    dst.isp.to_soft = isp.to_soft;
+    dst.isp.to_pisp = isp.to_pisp;
+    dst.isp.published = isp.published;
+    dst.isp.dropped = isp.dropped;
+    dst.isp.readers = isp.readers;
+    clone_opt_path(&mut dst.isp.sockets[0], &isp.sockets[0]);
+    clone_opt_path(&mut dst.isp.sockets[1], &isp.sockets[1]);
+    dst.isp.rings = isp.rings;
+    dst.isp.input_form = isp.input_form;
+    clone_opt_str(&mut dst.isp.stall, &isp.stall);
+    dst.isp.transfer = isp.transfer;
+    dst.isp.tone = isp.tone;
+    dst.isp.tone_changes = isp.tone_changes;
+    if dst.aaa != *aaa {
+        dst.aaa.clone_from(aaa);
+    }
+    clone_opt_str(&mut dst.preview.topic, &preview.topic);
+    dst.preview.sent = preview.sent;
+    dst.preview.idle = preview.idle;
+    dst.preview.too_big = preview.too_big;
+    dst.preview.failed = preview.failed;
+    dst.preview.viewers = preview.viewers;
+    dst.preview.encode_ns = preview.encode_ns;
+    dst.preview.bytes_per_sec = preview.bytes_per_sec;
+    dst.preview.avg_frame_bytes = preview.avg_frame_bytes;
+    dst.preview.achieved_fps_milli = preview.achieved_fps_milli;
+    clone_opt_str(&mut dst.preview.reason, &preview.reason);
+}
+
 impl Slot {
     pub fn new(id: String, settings: CameraConfig, commands: Sender<Command>) -> Self {
         #[cfg_attr(not(feature = "preview"), allow(unused_mut))]
@@ -901,7 +1076,30 @@ impl Slot {
     /// A copy of the camera's status.
     pub fn snapshot(&self) -> CameraStatus {
         let mut status = lock(&self.status).clone();
-        self.judge(&mut status, styx_socket::clock_ns());
+        self.finish_snapshot(&mut status);
+        status
+    }
+
+    /// Reads the camera's status into `scratch`, reusing existing heap capacities across polls.
+    pub fn snapshot_into<'a>(&self, scratch: &'a mut Option<CameraStatus>) -> &'a CameraStatus {
+        let status = match scratch {
+            Some(dst) => {
+                let guard = lock(&self.status);
+                copy_camera_status(dst, &guard);
+                dst
+            }
+            None => {
+                let status = lock(&self.status).clone();
+                scratch.insert(status)
+            }
+        };
+        self.finish_snapshot(status);
+        status
+    }
+
+    fn finish_snapshot(&self, status: &mut CameraStatus) {
+        status.measured_milli = status.rate_window.measured_milli();
+        self.judge(status, styx_socket::clock_ns());
         status.replay_frames = Some(self.replay_frames.load(Ordering::Relaxed)).filter(|&n| n > 0);
         status.published = self.isp_hot.raw_published.load(Ordering::Relaxed);
         status.publish_dropped = self.isp_hot.raw_publish_dropped.load(Ordering::Relaxed);
@@ -911,7 +1109,10 @@ impl Slot {
         status.isp.skipped = self.isp_hot.skipped.load(Ordering::Relaxed);
         status.isp.start_skipped = self.isp_hot.start_skipped.load(Ordering::Relaxed);
         status.isp.pictured = self.isp_hot.pictured.load(Ordering::Relaxed);
-        status.isp.stall = lock(&self.isp_stall).clone();
+        {
+            let stall = lock(&self.isp_stall);
+            clone_opt_str(&mut status.isp.stall, &stall);
+        }
         // A frame held up in the ISP is why frames go without a picture now (`isp_short=`); the
         // ISP thread cannot say so itself while it waits.
         if let Some(stall) = &status.isp.stall {
@@ -932,7 +1133,6 @@ impl Slot {
         if let Some(preview) = &self.preview {
             status.preview = preview.status();
         }
-        status
     }
 
     /// Health from progress, at `now_ns`: a streaming camera whose last frame is older than its
@@ -1372,7 +1572,6 @@ impl Slot {
             status.empty_frames += 1;
         }
         status.rate_window.push(summary.timestamp_ns);
-        status.measured_milli = status.rate_window.measured_milli();
         status.achieved_meta_milli = (achieved_meta_milli != 0).then_some(achieved_meta_milli);
         status.last_frame = Some(summary);
         status.state = status.state.on_frame();
@@ -1422,7 +1621,6 @@ impl Slot {
             status.empty_frames += 1;
         }
         status.rate_window.push(lease.timestamp_ns());
-        status.measured_milli = status.rate_window.measured_milli();
         status.achieved_meta_milli =
             (meta.achieved_fps_milli != 0).then_some(meta.achieved_fps_milli);
         status.last_frame = Some(FrameSummary {

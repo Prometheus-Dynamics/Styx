@@ -1780,6 +1780,7 @@ fn pump_frames(
     let close_unread = shared.config.close_unread(&slot.settings);
     let mut unread_since: Option<Duration> = None;
     let mut reaped_at = Duration::ZERO;
+    let mut blob = [0_u8; WIRE_BYTES];
     let ended = loop {
         if shared.shutdown.load(Ordering::Acquire) {
             break Ended::Stopped;
@@ -1920,7 +1921,6 @@ fn pump_frames(
                 slot.record_frame(summary, empty, achieved_meta_milli, capture.rate());
                 if let Some(held) = publisher.as_mut() {
                     let producer = &mut held.producer;
-                    let mut blob = [0_u8; WIRE_BYTES];
                     let len = lease.meta().to_bytes(&mut blob);
                     Hop::Queued.stamp(&mut blob[..len], styx_socket::clock_ns());
                     let dropped = producer.publish_with(lease, &blob[..len]).is_err();
