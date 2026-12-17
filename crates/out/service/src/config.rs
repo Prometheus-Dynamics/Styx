@@ -781,21 +781,61 @@ impl CameraConfig {
     }
 }
 
+fn deserialize_id_or_name<'de, D, T>(
+    deserializer: D,
+    id: fn(u32) -> T,
+    name: fn(String) -> T,
+) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct IdOrName<T>(fn(u32) -> T, fn(String) -> T);
+    impl<'de, T> serde::de::Visitor<'de> for IdOrName<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a u32 id or name string")
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<T, E> {
+            u32::try_from(v).map(self.0).map_err(|_| E::custom("id out of u32 range"))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<T, E> {
+            u32::try_from(v).map(self.0).map_err(|_| E::custom("id out of u32 range"))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<T, E> {
+            Ok((self.1)(v.to_owned()))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<T, E> {
+            Ok((self.1)(v))
+        }
+    }
+    deserializer.deserialize_any(IdOrName(id, name))
+}
+
 /// An account as the config names it: a uid, or a name looked up in `/etc/passwd`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserSpec {
     Uid(u32),
     Name(String),
 }
 
+impl<'de> Deserialize<'de> for UserSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_id_or_name(deserializer, Self::Uid, Self::Name)
+    }
+}
+
 /// A socket group as the config names it: a number (`socket_group = 1001`), or a name looked up
 /// in `/etc/group` (`socket_group = "styx"`). A string of digits is a number too.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupSpec {
     Gid(u32),
     Name(String),
+}
+
+impl<'de> Deserialize<'de> for GroupSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_id_or_name(deserializer, Self::Gid, Self::Name)
+    }
 }
 
 /// The whole config file.

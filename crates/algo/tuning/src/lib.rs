@@ -271,7 +271,7 @@ fn load(path: &Path, skipped: &mut Vec<Skipped>) -> Option<Tuning> {
     if !is_toml {
         return skip(skipped, "unknown tuning format (expected .toml)".into());
     }
-    let tuning: Tuning = match toml::from_str(&text) {
+    let tuning: Tuning = match parse_toml(&text) {
         Ok(t) => t,
         Err(e) => return skip(skipped, format!("not styx-aaa TOML: {e}")),
     };
@@ -279,4 +279,11 @@ fn load(path: &Path, skipped: &mut Vec<Skipped>) -> Option<Tuning> {
         return skip(skipped, format!("invalid tuning: {e}"));
     }
     Some(tuning)
+}
+
+/// Parses a `styx-aaa` TOML tuning document without duplicating `toml::from_str::<Tuning>`
+/// monomorphization in callers that already depend on `styx-tuning`.
+#[inline(never)]
+pub fn parse_toml(text: &str) -> std::result::Result<Tuning, String> {
+    toml::from_str(text).map_err(|e| e.to_string())
 }

@@ -9,7 +9,7 @@
 use alloc::{format, vec, vec::Vec};
 
 #[cfg(feature = "serde")]
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::error::{AlgoError, Result};
 use crate::math::sort_keyed;
@@ -19,8 +19,8 @@ use crate::math::sort_keyed;
 /// Serialised as a flat list `[x0, y0, x1, y1, ...]` (the reference tuning form); a single
 /// number deserialises as a constant.
 #[derive(Debug, PartialEq, Default)]
-#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
-#[cfg_attr(feature = "serde", serde(try_from = "PwlRepr", into = "Vec<f64>"))]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+#[cfg_attr(feature = "serde", serde(into = "Vec<f64>"))]
 pub struct Pwl {
     points: Vec<(f64, f64)>,
 }
@@ -48,21 +48,40 @@ pub struct PwlScratch {
 }
 
 #[cfg(feature = "serde")]
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PwlRepr {
-    Constant(f64),
-    Flat(Vec<f64>),
-}
+impl<'de> serde::Deserialize<'de> for Pwl {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        struct PwlVisitor;
+        impl<'de> serde::de::Visitor<'de> for PwlVisitor {
+            type Value = Pwl;
 
-#[cfg(feature = "serde")]
-impl TryFrom<PwlRepr> for Pwl {
-    type Error = AlgoError;
-    fn try_from(r: PwlRepr) -> Result<Self> {
-        match r {
-            PwlRepr::Constant(y) => Pwl::new(vec![(0.0, y)]),
-            PwlRepr::Flat(v) => Pwl::from_flat(&v),
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a number or flat [x0, y0, ...] array")
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> core::result::Result<Pwl, E> {
+                Pwl::new(vec![(0.0, v)]).map_err(E::custom)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> core::result::Result<Pwl, E> {
+                self.visit_f64(v as f64)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> core::result::Result<Pwl, E> {
+                self.visit_f64(v as f64)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> core::result::Result<Pwl, A::Error> {
+                let mut flat = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(v) = seq.next_element::<f64>()? {
+                    flat.push(v);
+                }
+                Pwl::from_flat(&flat).map_err(serde::de::Error::custom)
+            }
         }
+        deserializer.deserialize_any(PwlVisitor)
     }
 }
 

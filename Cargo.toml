@@ -121,3 +121,10 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.lemnos-driver-pisp]
 opt-level = 3
+
+# Lean release profile for standalone Styx service and tool binaries (`styx-service`, `styx-tune`,
+# `styx-record`, `styx-orion-bridge`). Keeps `panic = "unwind"` in `[profile.release]` so C FFI
+# callers of `styx-capi` preserve `catch_unwind` safety.
+[profile.service]
+inherits = "release"
+panic = "abort"

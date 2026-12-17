@@ -108,7 +108,7 @@ fn calibrate(args: &[String]) -> Result<(), String> {
     let base = match base {
         Some(p) => {
             let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            toml::from_str::<Tuning>(&text).map_err(|e| format!("{}: {e}", p.display()))?
+            styx_tuning::parse_toml(&text).map_err(|e| format!("{}: {e}", p.display()))?
         }
         None => Tuning::default(),
     };

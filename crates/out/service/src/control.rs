@@ -667,7 +667,20 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
     }
 }
 
+#[inline(always)]
 fn with_slot(shared: &Arc<Shared>, id: &str, f: impl FnOnce(&Slot) -> Vec<String>) -> Vec<String> {
+    let mut f = Some(f);
+    with_slot_dyn(shared, id, &mut |slot| {
+        f.take().expect("with_slot callback called once")(slot)
+    })
+}
+
+#[inline(never)]
+fn with_slot_dyn(
+    shared: &Arc<Shared>,
+    id: &str,
+    f: &mut dyn FnMut(&Slot) -> Vec<String>,
+) -> Vec<String> {
     if id.len() > MAX_ID {
         return vec![format!("err a camera id is at most {MAX_ID} bytes")];
     }

@@ -118,7 +118,14 @@ pub(crate) fn last_error() -> String {
 
 /// Runs an entry point's body. Returns its status; a failure's message is kept for
 /// `styx_last_error`; a panic is `E_PANIC`.
+#[inline(always)]
 pub(crate) fn guard(body: impl FnOnce() -> Res<()>) -> i32 {
+    let mut body = Some(body);
+    guard_dyn(&mut || body.take().expect("guard body called once")())
+}
+
+#[inline(never)]
+fn guard_dyn(body: &mut dyn FnMut() -> Res<()>) -> i32 {
     let (status, message, layout) = match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(())) => return OK,
         Ok(Err(fail)) => (fail.status, fail.message, fail.layout),

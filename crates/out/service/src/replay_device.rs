@@ -73,12 +73,43 @@ pub struct ReplayControl {
 }
 
 /// A value in the config.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setting {
     Flag(bool),
     Number(u32),
     Word(String),
+}
+
+impl<'de> Deserialize<'de> for Setting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SettingVisitor;
+        impl<'de> serde::de::Visitor<'de> for SettingVisitor {
+            type Value = Setting;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean, u32 integer, or string")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Setting, E> {
+                Ok(Setting::Flag(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Setting, E> {
+                u32::try_from(v)
+                    .map(Setting::Number)
+                    .map_err(|_| E::custom("setting out of u32 range"))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Setting, E> {
+                u32::try_from(v)
+                    .map(Setting::Number)
+                    .map_err(|_| E::custom("setting out of u32 range"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Setting, E> {
+                Ok(Setting::Word(v.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Setting, E> {
+                Ok(Setting::Word(v))
+            }
+        }
+        deserializer.deserialize_any(SettingVisitor)
+    }
 }
 
 /// A control of the device's own, in its own units.
