@@ -21,10 +21,8 @@ isp600 = ["dep:lemnos-driver-isp600"]
 styx-format = { path = "../format" }
 styx-frame = { path = "../frame", features = ["linux"] }
 lemnos-client = { workspace = true }
-lemnos-contract-camera-sensor = { workspace = true }
 lemnos-contract-camera-receiver = { workspace = true }
 lemnos-contract-camera-isp = { workspace = true }
-lemnos-contract-camera-frames = { workspace = true }
 lemnos-linux-sys = { workspace = true }
 lemnos-linux-stream = { workspace = true }
 lemnos-wire = { workspace = true }
@@ -40,6 +38,7 @@ lemnos-driver-isp600 = { workspace = true, optional = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 lemnos-camera-sim = { workspace = true }
+lemnos-contract-camera-sensor = { workspace = true }
 
 [lints]
 workspace = true
