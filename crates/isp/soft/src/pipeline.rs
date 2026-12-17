@@ -512,15 +512,23 @@ impl Worker {
         let (t, b) = (&self.slots[t][PAD..], &self.slots[b][PAD..]);
         if p.monochrome {
             let quads = p.width / 2;
-            for i in 0..quads {
-                let sum = u32::from(t[2 * i])
-                    + u32::from(t[2 * i + 1])
-                    + u32::from(b[2 * i])
-                    + u32::from(b[2 * i + 1]);
+            let (t_pairs, _) = t[..quads * 2].as_chunks::<2>();
+            let (b_pairs, _) = b[..quads * 2].as_chunks::<2>();
+            for ((((tp, bp), r_out), g_out), b_out) in t_pairs
+                .iter()
+                .zip(b_pairs.iter())
+                .zip(&mut r[..quads])
+                .zip(&mut g[..quads])
+                .zip(&mut bl[..quads])
+            {
+                let sum = u32::from(tp[0])
+                    + u32::from(tp[1])
+                    + u32::from(bp[0])
+                    + u32::from(bp[1]);
                 let avg = ((sum + 2) >> 2) as u16;
-                r[i] = avg;
-                g[i] = avg;
-                bl[i] = avg;
+                *r_out = avg;
+                *g_out = avg;
+                *b_out = avg;
             }
         } else {
             match &p.arith {

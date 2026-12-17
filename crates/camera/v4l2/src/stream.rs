@@ -500,8 +500,9 @@ struct Session {
     pool: FramePool<FrameMetadata>,
     /// Mapped buffers, when frames are copied out of them. Empty for DMABUF delivery.
     maps: Vec<Mapping>,
-    /// Whether each buffer is queued with the driver.
+    /// Whether each buffer is queued with the driver, and how many are currently queued.
     queued: Vec<bool>,
+    queued_count: usize,
     /// For DMABUF delivery: an eventfd the pool's free hook signals when a frame's last lease is
     /// dropped while the driver is short of buffers, so the worker queues it again at once.
     freed: Option<Arc<OwnedFd>>,
@@ -679,6 +680,7 @@ impl Session {
             pool,
             maps,
             queued: vec![false; count],
+            queued_count: 0,
             freed,
             delivery,
             note,
@@ -706,14 +708,17 @@ impl Session {
     fn queue(&mut self, index: usize) -> Result<(), Error> {
         self.dev
             .queue(&QueueBuffer::mmap(self.buf_type, index as u32))?;
-        self.queued[index] = true;
+        if !self.queued[index] {
+            self.queued[index] = true;
+            self.queued_count += 1;
+        }
         Ok(())
     }
 
     /// Queues every dma-buf buffer that no frame holds and the driver does not have. Returns how
     /// many it queued.
     fn requeue_free(&mut self) -> Result<usize, Error> {
-        if self.delivery != Delivery::Dmabuf {
+        if self.delivery != Delivery::Dmabuf || self.queued_count == self.queued.len() {
             return Ok(0);
         }
         let mut queued = 0;
@@ -732,7 +737,7 @@ impl Session {
     /// first look and the arming woke no one.
     fn requeue_or_arm(&mut self) -> Result<(), Error> {
         self.requeue_free()?;
-        if self.freed.is_none() || self.queued.iter().filter(|q| **q).count() >= QUEUED_SPARE {
+        if self.freed.is_none() || self.queued_count >= QUEUED_SPARE {
             return Ok(());
         }
         self.pool.arm_free_hook();
@@ -1303,6 +1308,7 @@ impl Env {
             )));
         }
         session.queued[index] = false;
+        session.queued_count -= 1;
         let flags = done.flags.bits();
         let used = done.bytes_used();
         // Styx took the buffer from the driver now (before any copy).
@@ -1317,7 +1323,7 @@ impl Env {
                 duration_ns(done.timestamp)
             } else {
                 self.shared.arrival_stamped.fetch_add(1, Ordering::Relaxed);
-                duration_ns(monotonic_now()?)
+                dequeued_ns
             };
             let entry = session.entry(done.sequence, stamp, len, self.curve_moved);
             frame = match session.delivery {
