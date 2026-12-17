@@ -13,7 +13,7 @@ categories = ["no-std", "mathematics"]
 no_std = true
 
 [dependencies]
-libm = "0.2.16"
+libm = { workspace = true, features = ["arch"] }
 
 [lints]
 workspace = true

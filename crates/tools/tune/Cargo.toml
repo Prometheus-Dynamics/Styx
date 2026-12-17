@@ -15,12 +15,12 @@ name = "styx-tune"
 path = "src/main.rs"
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive", "std"] }
+serde = { workspace = true, features = ["derive", "alloc"] }
 styx-aaa = { path = "../../algo/aaa" }
 styx-soft = { path = "../../isp/soft" }
 styx-tuning = { path = "../../algo/tuning" }
-thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
-toml = { version = "1.2", default-features = false, features = ["serde", "parse", "display"] }
+thiserror = { workspace = true, features = ["std"] }
+toml = { workspace = true, features = ["serde", "parse", "display"] }
 
 [lints]
 workspace = true

@@ -22,7 +22,7 @@ default = []
 turbojpeg = ["styx-decode/turbojpeg"]
 
 [dependencies]
-libc = "0.2"
+libc = { workspace = true }
 styx-aaa = { path = "../../algo/aaa" }
 styx-codec-api = { path = "../../codec/codec-api" }
 styx-controls = { path = "../../core/controls" }
@@ -46,7 +46,7 @@ styx-select = { path = "../../camera/select" }
 styx-jpeg = { path = "../../codec/jpeg" }
 styx-preview = { path = "../preview" }
 styx-simd = { path = "../../core/simd" }
-serde_json = "1"
+serde_json = { workspace = true, features = ["alloc"] }
 tempfile = { workspace = true }
 
 [lints]

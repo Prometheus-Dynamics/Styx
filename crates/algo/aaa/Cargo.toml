@@ -40,15 +40,15 @@ flicker = []
 lux = []
 
 [dependencies]
-serde = { version = "1.0.229", default-features = false, features = ["derive", "alloc"], optional = true }
-serde_json = { version = "1.0.157", default-features = false, features = ["alloc", "float_roundtrip"], optional = true }
-thiserror = { version = "2.0.21", default-features = false }
+serde = { workspace = true, features = ["derive", "alloc"], optional = true }
+serde_json = { workspace = true, features = ["alloc", "float_roundtrip"], optional = true }
+thiserror = { workspace = true }
 styx-math = { path = "../../core/math", default-features = false }
 
 [dev-dependencies]
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
-serde = { version = "1.0.229", features = ["derive"] }
+flate2 = { workspace = true, features = ["zlib-rs"] }
+serde_json = { workspace = true, features = ["std", "float_roundtrip"] }
+serde = { workspace = true, features = ["derive", "alloc"] }
 
 [lints]
 workspace = true

@@ -15,8 +15,8 @@ styx-aaa = { path = "../../algo/aaa", default-features = false, features = ["std
 styx-settings = { path = "../settings" }
 styx-simd = { path = "../../core/simd" }
 styx-math = { path = "../../core/math", default-features = false }
-serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
-thiserror = { version = "2.0.21", default-features = false }
+serde = { workspace = true, features = ["derive", "alloc"] }
+thiserror = { workspace = true }
 
 [features]
 default = ["std", "neon", "x86", "rvv"]

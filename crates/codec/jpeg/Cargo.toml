@@ -15,8 +15,8 @@ styx-frame = { path = "../../core/frame" }
 styx-simd = { path = "../../core/simd" }
 
 [dev-dependencies]
-jpeg-decoder = { version = "0.3.2", default-features = false }
-zune-jpeg = "0.5.15"
+jpeg-decoder = { workspace = true }
+zune-jpeg = { workspace = true, features = ["x86", "neon", "std"] }
 
 [lints]
 workspace = true

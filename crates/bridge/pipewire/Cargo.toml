@@ -19,7 +19,7 @@ styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame", features = ["std", "linux"] }
 styx-socket = { path = "../../out/socket" }
 shm-fdpass = { workspace = true }
-pipewire = { version = "0.10.1", optional = true }
+pipewire = { version = "0.10.1", default-features = false, optional = true }
 
 [dev-dependencies]
 shm-ring = { workspace = true }

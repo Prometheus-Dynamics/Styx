@@ -74,6 +74,21 @@ orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "
 # Tests only: a test's own scratch folder, removed when the test ends (passed or panicked). Never
 # a normal dependency: no product code writes temporary files.
 tempfile = "3"
+# Shared crates.io dependencies: minimal features opt-in per crate.
+flate2 = { version = "1.1", default-features = false }
+jpeg-decoder = { version = "0.3.2", default-features = false }
+libc = { version = "0.2", default-features = false }
+libm = { version = "0.2.16", default-features = false }
+lz4_flex = { version = "0.14.2", default-features = false }
+png = { version = "=0.18.1", default-features = false }
+rustix = { version = "1.1.6", default-features = false }
+serde = { version = "1.0.229", default-features = false }
+serde_json = { version = "1.0.157", default-features = false }
+thiserror = { version = "2.0.21", default-features = false }
+tokio = { version = "1.54.1", default-features = false }
+toml = { version = "1.2", default-features = false }
+zune-core = { version = "0.5.4", default-features = false }
+zune-jpeg = { version = "0.5.15", default-features = false }
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

@@ -49,11 +49,11 @@ portable-atomic-util = { version = "0.2.8", default-features = false, features =
 
 # The host's critical section (a global mutex) for the tests on the portable path.
 [target.'cfg(styx_portable_atomic)'.dev-dependencies]
-critical-section = { version = "1.2", features = ["std"] }
+critical-section = { version = "1.2", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The dma-heap allocation of a read-only dma-buf in `tests/fd.rs` (the heap ioctl with O_RDONLY).
-libc = "0.2"
+libc = { workspace = true }
 
 [lints]
 workspace = true

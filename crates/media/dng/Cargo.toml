@@ -19,7 +19,7 @@ default = ["std"]
 std = ["thiserror/std"]
 
 [dependencies]
-thiserror = { version = "2.0.21", default-features = false }
+thiserror = { workspace = true }
 styx-math = { path = "../../core/math", default-features = false }
 
 [lints]

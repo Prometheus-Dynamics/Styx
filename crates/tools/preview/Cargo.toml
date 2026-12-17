@@ -26,13 +26,13 @@ styx-socket = { path = "../../out/socket" }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 shm-ring = { workspace = true }
-zune-jpeg = "0.5.15"
+zune-jpeg = { workspace = true, features = ["x86", "neon", "std"] }
 # The in-process comm core the Orion test starts, as styx-orion's tests do.
 orion-broker = { workspace = true }
 orion-server = { workspace = true }
 orion-unix = { workspace = true }
 tempfile = { workspace = true }
-tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "time", "sync"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "time", "sync"] }
 
 [lints]
 workspace = true
