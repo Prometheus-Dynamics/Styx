@@ -72,6 +72,10 @@ pub(crate) struct Ring {
 
 #[cfg(target_os = "linux")]
 impl Output for Ring {
+    fn tick(&self) -> Option<Duration> {
+        (self.producer.stats().readers > 0).then_some(Duration::from_millis(50))
+    }
+
     fn service(&mut self, attach: Vec<UnixStream>, _closing: &dyn Fn() -> bool) -> u64 {
         let mut failures = 0;
         for socket in attach {
@@ -79,7 +83,12 @@ impl Output for Ring {
                 failures += 1;
             }
         }
+        self.producer.reap_closed();
         failures
+    }
+
+    fn wanted(&self) -> bool {
+        self.producer.stats().readers > 0
     }
 
     fn emit<M>(
@@ -130,7 +139,16 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
     let init_failures = output.service(Vec::new(), &|| lock(&shared.state).closing);
     #[cfg(not(target_os = "linux"))]
     let init_failures = output.service(&|| lock(&shared.state).closing);
-    shared.wanted.store(output.wanted(), Ordering::Release);
+    {
+        let state = lock(&shared.state);
+        #[cfg(target_os = "linux")]
+        let has_attach = !state.attach.is_empty();
+        #[cfg(not(target_os = "linux"))]
+        let has_attach = false;
+        shared
+            .wanted
+            .store(output.wanted() || has_attach, Ordering::Release);
+    }
     if init_failures > 0 {
         lock(&shared.state).stats.failed += init_failures;
     }
@@ -253,7 +271,6 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
         let failures = output.service(&|| lock(&shared.state).closing);
 
         let wanted = output.wanted();
-        shared.wanted.store(wanted, Ordering::Release);
 
         // The frame and what keeps it alive are released together, once it is published or dropped.
         let outcome = taken.map(|(frame, _keep, meta, sequence, dropped)| {
@@ -266,6 +283,13 @@ pub(crate) fn run<M: Send + Sync + 'static, K: Send + 'static, O: Output>(
         });
 
         let mut state = lock(&shared.state);
+        #[cfg(target_os = "linux")]
+        let has_attach = !state.attach.is_empty();
+        #[cfg(not(target_os = "linux"))]
+        let has_attach = false;
+        shared
+            .wanted
+            .store(wanted || has_attach, Ordering::Release);
         state.stats.failed += failures;
         match outcome {
             None => {}

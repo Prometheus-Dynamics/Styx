@@ -392,7 +392,7 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
             ),
             capacity,
         };
-        Self::start(&config, true, move || output)
+        Self::start(&config, false, move || output)
     }
 
     /// A preview published as the Orion topic `target` (see the `topic` module): one sample per
@@ -557,7 +557,10 @@ impl<M: Send + Sync + 'static, K: Send + 'static> Preview<M, K> {
     /// that does not answer holds the worker for up to five seconds.
     #[cfg(target_os = "linux")]
     pub fn attach(&self, socket: UnixStream) {
-        lock(&self.shared.state).attach.push(socket);
+        let mut state = lock(&self.shared.state);
+        state.attach.push(socket);
+        self.shared.wanted.store(true, Ordering::Release);
+        drop(state);
         self.shared.wake.notify_one();
     }
 
