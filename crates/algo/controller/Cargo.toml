@@ -23,6 +23,7 @@ styx-controls = { path = "../../core/controls", default-features = false }
 styx-settings = { path = "../../isp/settings", default-features = false }
 
 [dev-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 styx-aaa = { path = "../aaa", features = ["std-core"] }
 

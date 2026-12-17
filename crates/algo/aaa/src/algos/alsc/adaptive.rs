@@ -295,9 +295,9 @@ mod tests {
     /// stand-ins for its array types): same colour ratios in, same gains out.
     #[test]
     fn matches_the_original_iterations() {
+        let gz: &[u8] = include_bytes!("../../../tests/data/alsc_gs_reference.json.gz");
         let data: serde_json::Value =
-            serde_json::from_str(include_str!("../../../tests/data/alsc_gs_reference.json"))
-                .unwrap();
+            serde_json::from_reader(flate2::read::GzDecoder::new(gz)).unwrap();
         let nums = |v: &serde_json::Value| -> Vec<f64> {
             v.as_array()
                 .unwrap()

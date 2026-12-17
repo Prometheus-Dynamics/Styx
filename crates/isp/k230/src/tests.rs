@@ -16,7 +16,7 @@ use crate::settings;
 
 const DEV_EXPECTED: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../algo/controller/tests/data/dev-expected.jsonl"
+    "/../../algo/controller/tests/data/dev-expected.jsonl.gz"
 );
 const GOLDEN_FRAMES: [(usize, &str); 3] = [
     (1, include_str!("../tests/data/dev-frame1.txt")),
@@ -60,7 +60,12 @@ fn hex(s: &str) -> Option<u32> {
 /// The settings dev's controller produced for frame `index` of the recording (line `index` of
 /// the expected output: line 0 is the start).
 fn dev_settings(index: usize) -> IspSettings {
-    let text = std::fs::read_to_string(DEV_EXPECTED).expect("dev's expected output");
+    use std::io::Read as _;
+    let file = std::fs::File::open(DEV_EXPECTED).expect("dev's expected output");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(file)
+        .read_to_string(&mut text)
+        .expect("valid gzip");
     let line = text.lines().nth(index).expect("a line");
     let value: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
     serde_json::from_value(value["isp"].clone()).expect("settings")

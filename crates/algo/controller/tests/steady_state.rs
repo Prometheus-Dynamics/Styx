@@ -12,7 +12,7 @@ use styx_controller::Controller;
 
 const RECORDING: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../aaa/tests/data/replay-sim.jsonl"
+    "/../aaa/tests/data/replay-sim.jsonl.gz"
 );
 const WARM_UP: usize = 16;
 
@@ -58,7 +58,8 @@ fn allocations() -> u64 {
 #[test]
 fn process_allocates_nothing_per_frame_after_warm_up() {
     let file = File::open(RECORDING).expect("the aaa recording");
-    let rec = Recording::read(BufReader::new(file)).expect("a recording");
+    let rec = Recording::read(BufReader::new(flate2::read::GzDecoder::new(file)))
+        .expect("a recording");
     assert!(rec.records.len() > WARM_UP, "the recording is long enough");
 
     let mut c = Controller::new(&Tuning::default(), rec.config.clone()).unwrap();

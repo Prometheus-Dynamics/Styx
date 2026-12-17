@@ -117,11 +117,15 @@ fn geometry() -> Geometry {
 }
 
 fn recording() -> Vec<serde_json::Value> {
+    use std::io::Read as _;
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../algo/controller/tests/data/dev-expected.jsonl");
-    std::fs::read_to_string(path)
-        .expect("the controller recording")
-        .lines()
+        .join("../../algo/controller/tests/data/dev-expected.jsonl.gz");
+    let file = std::fs::File::open(path).expect("the controller recording");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(file)
+        .read_to_string(&mut text)
+        .expect("valid gzip");
+    text.lines()
         .map(|l| serde_json::from_str(l).expect("a JSON line"))
         .collect()
 }
@@ -133,9 +137,15 @@ fn exposure(sensor: &serde_json::Value) -> f64 {
 }
 
 fn golden(index: usize) -> Vec<u8> {
+    use std::io::Read as _;
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("tests/data/dev-frame{index:03}.bin"));
-    std::fs::read(path).expect("a golden")
+        .join(format!("tests/data/dev-frame{index:03}.bin.gz"));
+    let file = std::fs::File::open(path).expect("a golden");
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(file)
+        .read_to_end(&mut out)
+        .expect("valid gzip");
+    out
 }
 
 /// Every frame's config bytes, by dev's index (see the module docs).

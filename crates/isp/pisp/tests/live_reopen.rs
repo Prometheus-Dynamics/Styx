@@ -68,10 +68,15 @@ fn raw_frame(pool: &FramePool<()>, identity: u64) -> FrameLease<()> {
 }
 
 fn settings() -> (IspSettings, f64) {
+    use std::io::Read as _;
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../algo/controller/tests/data/dev-expected.jsonl");
-    let first: serde_json::Value = std::fs::read_to_string(path)
-        .expect("the controller recording")
+        .join("../../algo/controller/tests/data/dev-expected.jsonl.gz");
+    let file = std::fs::File::open(path).expect("the controller recording");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(file)
+        .read_to_string(&mut text)
+        .expect("valid gzip");
+    let first: serde_json::Value = text
         .lines()
         .nth(1)
         .map(|l| serde_json::from_str(l).expect("a JSON line"))

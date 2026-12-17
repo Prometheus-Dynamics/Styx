@@ -1,9 +1,17 @@
 //! Shared set-up for the replay tests.
 #![allow(dead_code)]
 
+use std::io::Read as _;
 use std::time::Duration;
 
+use flate2::read::GzDecoder;
 use styx_aaa::{CameraConfig, ControlDelays, Tuning};
+
+pub fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    GzDecoder::new(bytes).read_to_end(&mut out).unwrap();
+    out
+}
 
 /// A 30-10 fps mode with the default delays (exposure 2, gain 1, frame length 2).
 pub fn config() -> CameraConfig {

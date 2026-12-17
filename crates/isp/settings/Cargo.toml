@@ -17,6 +17,7 @@ styx-aaa = { path = "../../algo/aaa", default-features = false, features = ["ser
 styx-format = { path = "../../core/format", default-features = false, features = ["serde"] }
 
 [dev-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [lints]

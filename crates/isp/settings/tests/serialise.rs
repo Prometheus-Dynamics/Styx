@@ -71,9 +71,17 @@ fn neutral_settings_serialise_as_the_controller_wrote_them() {
 fn controller_recorded_settings_parse_and_reserialise_unchanged() {
     // Every ISP settings object the controller wrote for the recorded replay (its start line and
     // each frame) must read as these settings and write back as the same JSON.
-    const RECORDED: &str = include_str!("../../../algo/controller/tests/data/dev-expected.jsonl");
+    const RECORDED_GZ: &[u8] = include_bytes!("../../../algo/controller/tests/data/dev-expected.jsonl.gz");
+    let recorded = {
+        use std::io::Read as _;
+        let mut s = String::new();
+        flate2::read::GzDecoder::new(RECORDED_GZ)
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
     let mut checked = 0;
-    for line in RECORDED.lines() {
+    for line in recorded.lines() {
         let v: serde_json::Value = serde_json::from_str(line).unwrap();
         let isp = v
             .get("isp")

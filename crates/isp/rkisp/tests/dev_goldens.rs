@@ -11,7 +11,8 @@ use styx_aaa::Statistics;
 use styx_rkisp::{Generation, Params, statistics};
 use styx_settings::IspSettings;
 
-const RECORDING: &str = include_str!("../../../algo/controller/tests/data/dev-expected.jsonl");
+const RECORDING_GZ: &[u8] =
+    include_bytes!("../../../algo/controller/tests/data/dev-expected.jsonl.gz");
 
 fn golden(name: &str) -> Vec<u8> {
     let path = format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -19,7 +20,12 @@ fn golden(name: &str) -> Vec<u8> {
 }
 
 fn frame_settings(frame: u32) -> (IspSettings, u32) {
-    for line in RECORDING.lines().skip(1) {
+    use std::io::Read as _;
+    let mut recording = String::new();
+    flate2::read::GzDecoder::new(RECORDING_GZ)
+        .read_to_string(&mut recording)
+        .expect("valid gzip");
+    for line in recording.lines().skip(1) {
         let v: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
         if v["frame"].as_u64() == Some(u64::from(frame)) {
             let s = serde_json::from_value(v["isp"].clone()).expect("settings");

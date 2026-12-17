@@ -206,8 +206,14 @@ fn hysteresis_keeps_the_side_chosen_through_noise() {
 
 #[test]
 fn the_recorded_tie_is_continuous() {
-    let tuning: Tuning = serde_json::from_str(include_str!("../data/tie-tuning.json")).unwrap();
-    let rec = Recording::read(include_str!("../data/awb-tie.jsonl").as_bytes()).unwrap();
+    let tuning: Tuning = serde_json::from_slice(&crate::common::gunzip(include_bytes!(
+        "../data/tie-tuning.json.gz"
+    )))
+    .unwrap();
+    let rec = Recording::read(std::io::BufReader::new(flate2::read::GzDecoder::new(
+        &include_bytes!("../data/awb-tie.jsonl.gz")[..],
+    )))
+    .unwrap();
     let r = &rec.records[0];
     let ks = factors(0.5, 1.5, 0.0005);
     let cts = sweep(&tuning, &r.stats, &r.meta, &ks);

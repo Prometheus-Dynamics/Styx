@@ -11,11 +11,11 @@ use styx_aaa::replay::{Recording, replay};
 
 use crate::common;
 
-const SIM: &[u8] = include_bytes!("../data/replay-sim.jsonl");
-const TIE: &[u8] = include_bytes!("../data/awb-tie-replay.jsonl");
+const SIM: &[u8] = include_bytes!("../data/replay-sim.jsonl.gz");
+const TIE: &[u8] = include_bytes!("../data/awb-tie-replay.jsonl.gz");
 
 fn recording(bytes: &[u8]) -> Recording {
-    Recording::read(BufReader::new(bytes)).unwrap()
+    Recording::read(BufReader::new(flate2::read::GzDecoder::new(bytes))).unwrap()
 }
 
 /// Every output's serialised form (floats print their shortest round-trip form, so `-0.0` and
@@ -58,8 +58,10 @@ fn replay_detects_a_different_tuning() {
 fn awb_tie_replay_matches_the_reference_bit_for_bit() {
     let rec = recording(TIE);
     assert_eq!(rec.records.len(), 1);
-    let tuning: styx_aaa::Tuning =
-        serde_json::from_str(include_str!("../data/tie-tuning.json")).unwrap();
+    let tuning: styx_aaa::Tuning = serde_json::from_slice(&common::gunzip(include_bytes!(
+        "../data/tie-tuning.json.gz"
+    )))
+    .unwrap();
     let mut p = Pipeline::from_tuning(&tuning).unwrap();
     let report = replay(&mut p, &rec).unwrap();
     assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
@@ -74,7 +76,7 @@ fn bad_files_report_lines() {
     .unwrap_err()
     .to_string();
     assert!(e.contains("line 1") && e.contains("version"), "{e}");
-    let mut bytes = SIM.to_vec();
+    let mut bytes = common::gunzip(SIM);
     bytes.extend_from_slice(b"{not json}\n");
     let e = Recording::read(BufReader::new(&bytes[..]))
         .unwrap_err()

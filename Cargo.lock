@@ -4577,6 +4577,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 name = "styx-aaa"
 version = "2.0.0"
 dependencies = [
+ "flate2",
  "serde",
  "serde_json",
  "styx-math",
@@ -4651,6 +4652,7 @@ dependencies = [
 name = "styx-controller"
 version = "2.0.0"
 dependencies = [
+ "flate2",
  "serde_json",
  "styx-aaa",
  "styx-controls",
@@ -4744,6 +4746,7 @@ dependencies = [
  "daedalus-loader",
  "daedalus-registry",
  "daedalus-types",
+ "flate2",
  "png",
  "styx-controls",
  "styx-daedalus",
@@ -4930,6 +4933,7 @@ dependencies = [
 name = "styx-k230"
 version = "2.0.0"
 dependencies = [
+ "flate2",
  "lemnos-camera-sim",
  "lemnos-contract-camera-isp",
  "lemnos-core",
@@ -5151,6 +5155,7 @@ dependencies = [
 name = "styx-pisp"
 version = "2.0.0"
 dependencies = [
+ "flate2",
  "lemnos-camera-sim",
  "lemnos-client",
  "lemnos-contract-camera-isp",
@@ -5208,6 +5213,7 @@ dependencies = [
 name = "styx-rkisp"
 version = "2.0.0"
 dependencies = [
+ "flate2",
  "lemnos-camera-sim",
  "lemnos-contract-camera-isp",
  "lemnos-core",
@@ -5299,6 +5305,7 @@ dependencies = [
 name = "styx-settings"
 version = "2.0.0"
 dependencies = [
+ "flate2",
  "serde",
  "serde_json",
  "styx-aaa",

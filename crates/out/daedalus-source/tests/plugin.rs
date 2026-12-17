@@ -1479,16 +1479,25 @@ fn mjpeg_source_streams_multipart_http_grey_and_rgb24_and_reconnects() {
 ///   reserve 2, keep 2.
 ///
 /// stereo_source paired 15.19/s over those 30 s, at max_skew 4 ms.
-const RAZE2_LEFT: &str = include_str!("data/raze2-cam0-isp1.csv");
-const RAZE2_RIGHT: &str = include_str!("data/raze2-usb.csv");
+const RAZE2_LEFT: &[u8] = include_bytes!("data/raze2-cam0-isp1.csv.gz");
+const RAZE2_RIGHT: &[u8] = include_bytes!("data/raze2-usb.csv.gz");
+
+fn gunzip_str(bytes: &[u8]) -> String {
+    use std::io::Read as _;
+    let mut s = String::new();
+    flate2::read::GzDecoder::new(bytes)
+        .read_to_string(&mut s)
+        .expect("valid gzip");
+    s
+}
 
 /// The board's frames, replayed through the loaded node, pair at the rate the board measured:
 /// the model a pairing change is judged on gives what the board gave. A synthetic model that
 /// did not (c9a76c6f) passed here and cost 75 % on the board.
 #[test]
 fn stereo_replay_of_raze2_traces_pairs_at_the_boards_rate() {
-    let mut events = read_trace(RAZE2_LEFT, true);
-    events.extend(read_trace(RAZE2_RIGHT, false));
+    let mut events = read_trace(&gunzip_str(RAZE2_LEFT), true);
+    events.extend(read_trace(&gunzip_str(RAZE2_RIGHT), false));
     sort_arrivals(&mut events);
     let span_ns = events.last().expect("frames").arrival_ns - events[0].arrival_ns;
     let left = RingShape {
@@ -1517,17 +1526,17 @@ fn stereo_replay_of_raze2_traces_pairs_at_the_boards_rate() {
 /// isp1 output at 120 fps (3600 and 3601 frames) and the USB camera at 30 fps (901 frames each),
 /// none lost on either side. stereo_source paired 22.49/s at history 2 and 23.45/s at history 1,
 /// at max_skew 4 ms; 861 and 874 of the right frames had a left frame within 4 ms.
-const RAZE2_AFBDF608: [(u64, &str, &str, f64); 2] = [
+const RAZE2_AFBDF608: [(u64, &[u8], &[u8], f64); 2] = [
     (
         2,
-        include_str!("data/raze2-afbdf608-cam0-isp1-h2.csv"),
-        include_str!("data/raze2-afbdf608-usb-h2.csv"),
+        include_bytes!("data/raze2-afbdf608-cam0-isp1-h2.csv.gz"),
+        include_bytes!("data/raze2-afbdf608-usb-h2.csv.gz"),
         22.49,
     ),
     (
         1,
-        include_str!("data/raze2-afbdf608-cam0-isp1-h1.csv"),
-        include_str!("data/raze2-afbdf608-usb-h1.csv"),
+        include_bytes!("data/raze2-afbdf608-cam0-isp1-h1.csv.gz"),
+        include_bytes!("data/raze2-afbdf608-usb-h1.csv.gz"),
         23.45,
     ),
 ];
@@ -1580,8 +1589,8 @@ fn stereo_replay_of_raze2_afbdf608_traces_pairs_what_the_frames_allow() {
         keep: 2,
     };
     for (run, left_csv, right_csv, board) in RAZE2_AFBDF608 {
-        let left = read_trace(left_csv, true);
-        let right = read_trace(right_csv, false);
+        let left = read_trace(&gunzip_str(left_csv), true);
+        let right = read_trace(&gunzip_str(right_csv), false);
         let replay_of = |right: &[Arrival], history: u64, max_skew_ns: u64| {
             let mut events = left.clone();
             events.extend(right.iter().copied());

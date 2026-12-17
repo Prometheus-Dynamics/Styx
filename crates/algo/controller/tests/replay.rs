@@ -15,15 +15,24 @@ use styx_controller::Controller;
 
 const RECORDING: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../aaa/tests/data/replay-sim.jsonl"
+    "/../aaa/tests/data/replay-sim.jsonl.gz"
 );
-const DEV_EXPECTED: &str = include_str!("data/dev-expected.jsonl");
+const DEV_EXPECTED: &[u8] = include_bytes!("data/dev-expected.jsonl.gz");
 
 #[test]
 fn replayed_statistics_give_devs_sensor_requests_and_settings() {
     let file = File::open(RECORDING).expect("the aaa recording");
-    let rec = Recording::read(BufReader::new(file)).expect("a recording");
-    let mut expected = DEV_EXPECTED
+    let rec = Recording::read(BufReader::new(flate2::read::GzDecoder::new(file)))
+        .expect("a recording");
+    let expected_text = {
+        use std::io::Read as _;
+        let mut s = String::new();
+        flate2::read::GzDecoder::new(DEV_EXPECTED)
+            .read_to_string(&mut s)
+            .expect("valid gzip");
+        s
+    };
+    let mut expected = expected_text
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).expect("a JSON line"));
 
