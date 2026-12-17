@@ -231,11 +231,20 @@ impl BayerStats {
         let step = self.config.col_step as usize;
         if y.is_multiple_of(2) {
             // Only the counted quads' samples: the lower row reads no others.
-            for (pair, chunk) in self.upper.iter_mut().zip(row[..width].chunks(2 * step)) {
-                let [a, b, ..] = *chunk else {
-                    break;
-                };
-                *pair = [a.into() as u16, b.into() as u16];
+            let upper = &mut self.upper;
+            let r = &row[..width];
+            match step {
+                1 => capture_upper_stride::<S, 2>(upper, r),
+                2 => capture_upper_stride::<S, 4>(upper, r),
+                4 => capture_upper_stride::<S, 8>(upper, r),
+                _ => {
+                    for (pair, chunk) in upper.iter_mut().zip(r.chunks(2 * step)) {
+                        let [a, b, ..] = *chunk else {
+                            break;
+                        };
+                        *pair = [a.into() as u16, b.into() as u16];
+                    }
+                }
             }
             self.upper_y = Some(y);
             return;
@@ -344,15 +353,18 @@ impl BayerStats {
     pub fn finish_into(&self, out: &mut Statistics) {
         let (w, h) = self.config.zones;
         let span = f64::from(self.max - self.black).max(1.0);
+        let inv_span = 1.0 / span;
+        let inv_2span = 0.5 / span;
+        let inv_y_span = 1.0 / (1024.0 * span);
         out.colour.width = w;
         out.colour.height = h;
         out.colour.zones.clear();
         out.colour
             .zones
             .extend(self.rgb.iter().zip(&self.count).map(|(s, &n)| ColourZone {
-                r: s[0] as f64 / span,
-                g: s[1] as f64 / (2.0 * span),
-                b: s[2] as f64 / span,
+                r: s[0] as f64 * inv_span,
+                g: s[1] as f64 * inv_2span,
+                b: s[2] as f64 * inv_span,
                 counted: n,
             }));
         let luma = out.luma.get_or_insert_with(|| ZoneGrid::new(0, 0));
@@ -361,7 +373,7 @@ impl BayerStats {
         luma.zones.clear();
         luma.zones
             .extend(self.luma.iter().zip(&self.quads).map(|(&y, &n)| LumaZone {
-                y: y as f64 / (1024.0 * span),
+                y: y as f64 * inv_y_span,
                 counted: n,
             }));
         out.histogram.set_bins(self.histogram.iter().copied());
@@ -369,6 +381,23 @@ impl BayerStats {
         out.pdaf = None;
         out.before_wb = true;
         out.before_lsc = true;
+    }
+}
+
+#[inline(always)]
+fn capture_upper_stride<S: Copy + Into<u32>, const STRIDE: usize>(
+    upper: &mut [[u16; 2]],
+    row: &[S],
+) {
+    let (chunks, rem) = row.as_chunks::<STRIDE>();
+    let n = upper.len().min(chunks.len());
+    for (pair, chunk) in upper[..n].iter_mut().zip(&chunks[..n]) {
+        *pair = [chunk[0].into() as u16, chunk[1].into() as u16];
+    }
+    if n < upper.len()
+        && let [a, b, ..] = *rem
+    {
+        upper[n] = [a.into() as u16, b.into() as u16];
     }
 }
 
@@ -415,6 +444,7 @@ fn accum_quad<
     histogram: &mut [u64],
 ) {
     let unclipped = s[0].max(s[1]).max(s[2]).max(s[3]) < saturation;
+    let mask = u64::from(unclipped).wrapping_neg();
     if MONO {
         let sum4 = s[0].saturating_sub(black)
             + s[1].saturating_sub(black)
@@ -424,13 +454,11 @@ fn accum_quad<
         run.luma += u64::from(y_sum);
         let bin = (((u64::from(y_sum) * scale) >> 32) as usize).min(hist_last);
         histogram[bin] += 1;
-        if unclipped {
-            let q = (sum4 + 2) >> 2;
-            run.rgb[0] += u64::from(q);
-            run.rgb[1] += u64::from((sum4 + 1) >> 1);
-            run.rgb[2] += u64::from(q);
-            run.count += 1;
-        }
+        let q = (sum4 + 2) >> 2;
+        run.rgb[0] += u64::from(q) & mask;
+        run.rgb[1] += u64::from((sum4 + 1) >> 1) & mask;
+        run.rgb[2] += u64::from(q) & mask;
+        run.count += u32::from(unclipped);
     } else {
         let c0 = s[PR].saturating_sub(black);
         let c1 = s[PG0].saturating_sub(black) + s[PG1].saturating_sub(black);
@@ -439,12 +467,10 @@ fn accum_quad<
         run.luma += u64::from(y_sum);
         let bin = (((u64::from(y_sum) * scale) >> 32) as usize).min(hist_last);
         histogram[bin] += 1;
-        if unclipped {
-            run.rgb[0] += u64::from(c0);
-            run.rgb[1] += u64::from(c1);
-            run.rgb[2] += u64::from(c2);
-            run.count += 1;
-        }
+        run.rgb[0] += u64::from(c0) & mask;
+        run.rgb[1] += u64::from(c1) & mask;
+        run.rgb[2] += u64::from(c2) & mask;
+        run.count += u32::from(unclipped);
     }
 }
 

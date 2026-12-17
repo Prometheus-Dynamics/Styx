@@ -66,42 +66,43 @@ fn cr_cb_into(zones: &[Zone], s: &Settings, cr: &mut Vec<f64>, cb: &mut Vec<f64>
     }
 }
 
-fn weight(ci: f64, cj: f64, sigma: f64) -> f64 {
+#[inline(always)]
+fn weight(ci: f64, cj: f64, neg_half_inv_sigma2: f64) -> f64 {
     if ci == INSUFFICIENT || cj == INSUFFICIENT {
         return 0.0;
     }
-    let d = (ci - cj) / sigma;
-    (-d * d / 2.0).exp()
+    let d = ci - cj;
+    (d * d * neg_half_inv_sigma2).exp()
 }
 
 /// Neighbour weights, `[above, right, below, left]` per zone, into `out`.
+/// Exploits symmetry (`w(i, j) == w(j, i)`) so each edge calls `exp` once.
 fn weights_into(out: &mut Vec<[f64; 4]>, c: &[f64], w: usize, sigma: f64) {
     let n = c.len();
     out.clear();
-    out.extend((0..n).map(|i| {
-        [
-            if i >= w {
-                weight(c[i], c[i - w], sigma)
-            } else {
-                0.0
-            },
-            if i % w < w - 1 {
-                weight(c[i], c[i + 1], sigma)
-            } else {
-                0.0
-            },
-            if i < n - w {
-                weight(c[i], c[i + w], sigma)
-            } else {
-                0.0
-            },
-            if i % w != 0 {
-                weight(c[i], c[i - 1], sigma)
-            } else {
-                0.0
-            },
-        ]
-    }));
+    out.resize(n, [0.0; 4]);
+    if w == 0 || n == 0 {
+        return;
+    }
+    let neg_half_inv_sigma2 = -0.5 / (sigma * sigma);
+    let h = n / w;
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let i = row + x;
+            let ci = c[i];
+            if x + 1 < w {
+                let wr = weight(ci, c[i + 1], neg_half_inv_sigma2);
+                out[i][1] = wr;
+                out[i + 1][3] = wr;
+            }
+            if y + 1 < h {
+                let wd = weight(ci, c[i + w], neg_half_inv_sigma2);
+                out[i][2] = wd;
+                out[i + w][0] = wd;
+            }
+        }
+    }
 }
 
 /// The sparse matrix `M` (`M λ = λ`), diagonal divided out, into `out`.
@@ -113,12 +114,13 @@ fn matrix_into(out: &mut Vec<[f64; 4]>, c: &[f64], wts: &[[f64; 4]], w: usize) {
         let has = [i >= w, i % w < w - 1, i < n - w, i % w != 0];
         let m = has.iter().filter(|&&h| h).count() as f64;
         let wt = wts[i];
-        let diagonal = (EPSILON + wt[0] + wt[1] + wt[2] + wt[3]) * c[i];
+        let inv_diag = 1.0 / ((EPSILON + wt[0] + wt[1] + wt[2] + wt[3]) * c[i]);
+        let eps_term = (EPSILON / m) * c[i];
         let nb = [i.wrapping_sub(w), i + 1, i + w, i.wrapping_sub(1)];
         let mut row = [0.0; 4];
         for k in 0..4 {
             if has[k] {
-                row[k] = (wt[k] * c[nb[k]] + EPSILON / m * c[i]) / diagonal;
+                row[k] = (wt[k] * c[nb[k]] + eps_term) * inv_diag;
             }
         }
         row
@@ -126,6 +128,7 @@ fn matrix_into(out: &mut Vec<[f64; 4]>, c: &[f64], wts: &[[f64; 4]], w: usize) {
 }
 
 /// One zone's new value from its neighbours (zero coefficients where there are none).
+#[inline(always)]
 fn zone(i: usize, m: &[[f64; 4]], l: &[f64], w: usize) -> f64 {
     let n = l.len();
     let mut v = 0.0;
@@ -150,18 +153,79 @@ fn sweep(m: &[[f64; 4]], omega: f64, l: &mut [f64], old: &mut [f64], w: usize, b
     let (lo, hi) = (1.0 - bound, 1.0 + bound);
     old.copy_from_slice(l);
     let n = l.len();
-    for i in 0..n {
-        l[i] = zone(i, m, l, w).clamp(lo, hi);
-    }
-    // The original then solves from the top down: the last zone again, then all of them.
-    for i in (0..n).rev() {
-        l[i] = zone(i, m, l, w).clamp(lo, hi);
+    if w >= 2 && n >= 2 * w && n.is_multiple_of(w) && m.len() == n {
+        let h = n / w;
+        // Forward pass: top row, disjoint interior rows, bottom row.
+        for i in 0..w {
+            l[i] = zone(i, m, l, w).clamp(lo, hi);
+        }
+        for y in 1..(h - 1) {
+            let row = y * w;
+            let (above_all, rest) = l.split_at_mut(row);
+            let (cur, below_all) = rest.split_at_mut(w);
+            let top = &above_all[row - w..row];
+            let bot = &below_all[..w];
+            let mr = &m[row..row + w];
+            let m0 = mr[0];
+            let mut left = (m0[0] * top[0] + m0[1] * cur[1] + m0[2] * bot[0]).clamp(lo, hi);
+            cur[0] = left;
+            for x in 1..(w - 1) {
+                let mx = mr[x];
+                let v = ((mx[0] * top[x] + mx[1] * cur[x + 1]) + mx[2] * bot[x]) + mx[3] * left;
+                left = v.clamp(lo, hi);
+                cur[x] = left;
+            }
+            let ml = mr[w - 1];
+            cur[w - 1] = ((ml[0] * top[w - 1] + ml[2] * bot[w - 1]) + ml[3] * left).clamp(lo, hi);
+        }
+        for i in (n - w)..n {
+            l[i] = zone(i, m, l, w).clamp(lo, hi);
+        }
+        // Backward pass: bottom row, disjoint interior rows in reverse, top row in reverse.
+        for i in ((n - w)..n).rev() {
+            l[i] = zone(i, m, l, w).clamp(lo, hi);
+        }
+        for y in (1..(h - 1)).rev() {
+            let row = y * w;
+            let (above_all, rest) = l.split_at_mut(row);
+            let (cur, below_all) = rest.split_at_mut(w);
+            let top = &above_all[row - w..row];
+            let bot = &below_all[..w];
+            let mr = &m[row..row + w];
+            let ml = mr[w - 1];
+            let mut right =
+                ((ml[0] * top[w - 1] + ml[2] * bot[w - 1]) + ml[3] * cur[w - 2]).clamp(lo, hi);
+            cur[w - 1] = right;
+            for x in (1..(w - 1)).rev() {
+                let mx = mr[x];
+                let v = ((mx[0] * top[x] + mx[1] * right) + mx[2] * bot[x]) + mx[3] * cur[x - 1];
+                right = v.clamp(lo, hi);
+                cur[x] = right;
+            }
+            let m0 = mr[0];
+            cur[0] = ((m0[0] * top[0] + m0[1] * right) + m0[2] * bot[0]).clamp(lo, hi);
+        }
+        for i in (0..w).rev() {
+            l[i] = zone(i, m, l, w).clamp(lo, hi);
+        }
+    } else {
+        for i in 0..n {
+            l[i] = zone(i, m, l, w).clamp(lo, hi);
+        }
+        // The original then solves from the top down: the last zone again, then all of them.
+        for i in (0..n).rev() {
+            l[i] = zone(i, m, l, w).clamp(lo, hi);
+        }
     }
     let mut max_diff = 0.0f64;
+    let mut best_abs = 0.0f64;
     for (v, o) in l.iter_mut().zip(old.iter()) {
         *v = o + (*v - o) * omega;
-        if (*v - o).abs() > max_diff.abs() {
-            max_diff = *v - o;
+        let d = *v - o;
+        let da = d.abs();
+        if da > best_abs {
+            best_abs = da;
+            max_diff = d;
         }
     }
     max_diff
