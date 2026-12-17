@@ -21,6 +21,15 @@ neon = ["dep:libc"]
 x86 = []
 # RISC-V vector (RVV 1.0) leaves, used when the kernel reports the V extension (Linux).
 rvv = ["std", "dep:libc"]
+# Opt-in bulk modules (not needed by default Styx capture/ISP/preview/codec paths):
+# Extra MCU 2D/HUD/BTC4x4/CV row & band kernels beyond the active rotate kernels.
+mcu-extra = []
+# AE/AWB statistics and HUD overlay kernels (`styx_simd::isp::ae_awb`).
+ae-awb = ["mcu-extra"]
+# Bayer8 & RAW10 -> RGB565/R8/BTC4x4 kernels (`styx_simd::isp::bayer8`).
+bayer8 = ["ae-awb", "mcu-extra"]
+# Baseline JPEG MCU-row encoder (`styx_simd::jpeg::{r8_to_jpeg, ...}`).
+jpeg-enc = []
 
 [target.'cfg(all(any(target_arch = "arm", target_arch = "riscv64"), target_os = "linux"))'.dependencies]
 libc = { version = "0.2", optional = true }

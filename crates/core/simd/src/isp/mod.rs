@@ -11,13 +11,16 @@ use alloc::boxed::Box;
 #[cfg(test)]
 use std::vec::Vec;
 
+#[cfg(feature = "ae-awb")]
 pub mod ae_awb;
+#[cfg(feature = "bayer8")]
 pub mod bayer8;
 pub mod f16;
 pub mod half;
 pub mod poly;
 pub mod scalar;
 
+#[cfg(feature = "jpeg-enc")]
 pub use crate::jpeg_enc::{
     jpeg_restart_interval_mcus, jpeg_stitch_restart_bands, jpeg_write_headers_with_dri,
     r8_jpeg_encode_mcu_rows_band, r8_jpeg_encode_mcu_rows_band_decimated, r8_to_jpeg,
@@ -25,6 +28,7 @@ pub use crate::jpeg_enc::{
     rgb565_jpeg_encode_mcu_rows_band_decimated, rgb565_le_to_jpeg, rgb565_le_to_jpeg_decimated,
     uyvy_jpeg_encode_mcu_rows_band, uyvy_to_jpeg, uyvy_to_jpeg_decimated,
 };
+#[cfg(feature = "mcu-extra")]
 pub use crate::mcu::{
     Affine2x3Q12, BRIEF256_PATCH_RADIUS, BTC4X4_DELTA_RECORD_BYTES, BatteryIconStyle, Blob,
     BlobConnectivity, BlobMoments, BlobOverlayStyle, Brief256, BriefMatch, BrightSpotQ4, Btc4x4,
@@ -103,6 +107,7 @@ pub use crate::mcu::{
     yuyv_to_rgb565_band, yuyv_to_rgb565_be_and_r8_band, yuyv_to_rgb565_be_and_r8_row,
     yuyv_to_rgb565_le_and_r8_band, yuyv_to_rgb565_le_and_r8_row,
 };
+#[cfg(feature = "ae-awb")]
 pub use ae_awb::{
     AeAwbStats, AeConfig, AeDecision, AePolicy, AePriority, AeState, AutoExposureConfig,
     AutoExposureController, AutoExposureOutput, BayerStats, BitplaneBbox, BitplaneBoundarySummary,
@@ -171,6 +176,7 @@ pub use ae_awb::{
     uyvy_to_rgb565_le_2x_band, uyvy_to_rgb565_le_4x_band, uyvy_to_rgb565_le_decimated_band,
     uyvy_to_rgb565_le_quarter_band, uyvy_to_rgb565_le_roi_scale_band, yuyv_to_btc4_5x_band,
 };
+#[cfg(feature = "bayer8")]
 pub use bayer8::{
     Bayer3aStats, Rgb565WbLut, VignetteModelQ8, bayer8_3a_stats_band, bayer8_crop_r8_band,
     bayer8_crop_rgb565_be_wb_band, bayer8_crop_rgb565_le_wb_band,

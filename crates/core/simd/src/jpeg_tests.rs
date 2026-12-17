@@ -336,8 +336,12 @@ fn float_dct(block: &[u8]) -> [f64; 64] {
     out
 }
 
-/// Strict ITU-T T.81 baseline JPEG decoder used to verify encoded bitstreams in tests.
-struct DecodedJpeg {
+#[cfg(feature = "jpeg-enc")]
+mod enc_tests {
+    use super::*;
+
+    /// Strict ITU-T T.81 baseline JPEG decoder used to verify encoded bitstreams in tests.
+    struct DecodedJpeg {
     width: usize,
     height: usize,
     components: usize,
@@ -870,7 +874,7 @@ fn loeffler_fdct_matches_exact_f64_dct() {
         for i in 0..64 {
             blk[i] = i32::from(raw[i]) - 128;
         }
-        super::jpeg_enc::fdct_8x8_loeffler(&mut blk);
+        crate::jpeg_enc::fdct_8x8_loeffler(&mut blk);
         let real = float_dct(&raw);
         for k in 0..64 {
             worst = worst.max((blk[k] as f64 / 8.0 - real[k]).abs());
@@ -880,7 +884,7 @@ fn loeffler_fdct_matches_exact_f64_dct() {
 
     // Flat block DC = 64 * (v - 128), all AC = 0.
     let mut flat = [200i32 - 128; 64];
-    super::jpeg_enc::fdct_8x8_loeffler(&mut flat);
+    crate::jpeg_enc::fdct_8x8_loeffler(&mut flat);
     assert_eq!(flat[0], 64 * 72);
     assert!(flat[1..].iter().all(|&c| c == 0));
 }
@@ -3199,4 +3203,5 @@ fn aan_fast_encode_block_quality_and_edge_cases() {
     let rn = uyvy_to_jpeg(&down, ow, oh, ow * 2, 65, &mut ref_jpeg).expect("uyvy ref");
     let dec_ref = decode_baseline_jpeg(&ref_jpeg[..rn]);
     assert!(psnr_db(&dec_ref.pixels, &dec.pixels) >= 42.0);
+}
 }

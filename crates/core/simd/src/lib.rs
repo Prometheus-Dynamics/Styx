@@ -31,11 +31,13 @@ use std::{boxed::Box, vec::Vec};
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "mcu-extra")]
 mod font8x8;
 pub mod h264;
 pub mod isp;
 pub mod jfif;
 pub mod jpeg;
+#[cfg(feature = "jpeg-enc")]
 mod jpeg_enc;
 pub mod mcu;
 pub mod scalar;

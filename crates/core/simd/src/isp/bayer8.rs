@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use styx_format::CfaOrder;
 
-use super::ae_awb::{GammaCurve, GammaLut};
+use super::ae_awb::{GammaCurve, GammaLut, gain_q8_u8};
 use crate::mcu::{
     Btc4x4, ColorGate, RgbI8NormMode, bresenham_init_u32, bresenham_step_u32, quant_affine_q8_byte,
 };
@@ -34,13 +34,6 @@ pub(crate) const fn cfa_flip_h(pattern: CfaOrder) -> CfaOrder {
         CfaOrder::Gbrg => CfaOrder::Bggr,
         CfaOrder::Bggr => CfaOrder::Gbrg,
     }
-}
-
-/// Applies a Q8 fixed-point gain (`256 == 1.0×`) to an 8-bit sample with rounding and saturation.
-#[inline(always)]
-pub(crate) const fn gain_q8_u8(sample: u8, gain_q8: u16) -> u8 {
-    let scaled = (sample as u32 * gain_q8 as u32 + 128) >> 8;
-    if scaled > 255 { 255 } else { scaled as u8 }
 }
 
 /// Byte-swaps both 16-bit halves of a 32-bit word (`[a0, a1, b0, b1]` ↔ `[a1, a0, b1, b0]`).

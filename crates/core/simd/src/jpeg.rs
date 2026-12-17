@@ -27,6 +27,7 @@
 
 use super::{ColorLayout, SimdBackend};
 
+#[cfg(feature = "jpeg-enc")]
 pub use crate::jpeg_enc::{
     jpeg_restart_interval_mcus, jpeg_stitch_restart_bands, jpeg_write_headers_with_dri,
     r8_jpeg_encode_mcu_rows_2x_band, r8_jpeg_encode_mcu_rows_4x_band,
