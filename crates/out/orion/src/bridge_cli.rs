@@ -51,10 +51,7 @@ mod linux_main {
             .or(configured)
     }
 
-    fn parse_args<I>(args: I) -> Result<Option<Args>, String>
-    where
-        I: Iterator<Item = OsString>,
-    {
+    fn parse_args(args: &mut dyn Iterator<Item = OsString>) -> Result<Option<Args>, String> {
         let mut control_socket = PathBuf::from(DEFAULT_CONTROL_SOCKET);
         let mut orion = Address::default();
         let mut poll_ms = DEFAULT_POLL_MS;
@@ -131,10 +128,8 @@ mod linux_main {
         }))
     }
 
-    pub fn run<I>(args: I) -> ExitCode
-    where
-        I: Iterator<Item = OsString>,
-    {
+    #[inline(never)]
+    pub fn run(args: &mut dyn Iterator<Item = OsString>) -> ExitCode {
         let args = match parse_args(args) {
             Ok(Some(args)) => args,
             Ok(None) => return ExitCode::SUCCESS,
@@ -255,7 +250,8 @@ where
 {
     #[cfg(target_os = "linux")]
     {
-        linux_main::run(args.into_iter().map(Into::into))
+        let mut iter = args.into_iter().map(Into::into);
+        linux_main::run(&mut iter)
     }
     #[cfg(not(target_os = "linux"))]
     {

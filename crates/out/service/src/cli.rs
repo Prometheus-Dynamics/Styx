@@ -20,7 +20,12 @@ where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
-    let mut args = args.into_iter().map(Into::into);
+    let mut iter = args.into_iter().map(Into::into);
+    run_args(&mut iter)
+}
+
+#[inline(never)]
+fn run_args(args: &mut dyn Iterator<Item = OsString>) -> ExitCode {
     let (Some(path), None) = (args.next(), args.next()) else {
         eprintln!("usage: styx-service CONFIG");
         return ExitCode::from(2);

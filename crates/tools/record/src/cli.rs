@@ -216,9 +216,15 @@ where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
+    let mut iter = args.into_iter().map(Into::into);
+    run_args(&mut iter)
+}
+
+#[inline(never)]
+fn run_args(args: &mut dyn Iterator<Item = OsString>) -> ExitCode {
     let mut args_vec = Vec::new();
     for raw in args {
-        match raw.into().into_string() {
+        match raw.into_string() {
             Ok(s) => args_vec.push(s),
             Err(_) => {
                 complain(format_args!("styx-record: arguments must be valid UTF-8"));

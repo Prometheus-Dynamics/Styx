@@ -525,7 +525,7 @@ impl ControlBridge {
             now.health = "failed".to_owned();
             now.last_error = format!("styx-service: {why}");
             camera.resource.set_state(now.resource_state)?;
-            publish_status_diff(&mut camera.status, &camera.last, &now)?;
+            publish_status_fields(&mut camera.status, Some(&camera.last), &now)?;
             camera.last = now;
         }
         for summary in &mut self.summaries {
@@ -575,7 +575,7 @@ impl ControlBridge {
                 existing.resource.set_state(snapshot.resource_state)?;
             }
             if existing.last != snapshot {
-                publish_status_diff(&mut existing.status, &existing.last, &snapshot)?;
+                publish_status_fields(&mut existing.status, Some(&existing.last), &snapshot)?;
                 existing.last = snapshot;
             }
             return Ok(());
@@ -626,7 +626,7 @@ impl ControlBridge {
         let resource = describing
             .publish(snapshot.resource_state)
             .map_err(|u| ControlBridgeError::from(u.error))?;
-        publish_status(&mut status, &snapshot)?;
+        publish_status_fields(&mut status, None, &snapshot)?;
 
         self.resource_to_camera
             .insert(resource_name.clone(), cam.id.clone());
@@ -643,6 +643,7 @@ impl ControlBridge {
         Ok(())
     }
 
+    #[inline(never)]
     fn handle_run(
         &mut self,
         call: u64,
@@ -700,6 +701,7 @@ impl ControlBridge {
         Ok(())
     }
 
+    #[inline(never)]
     fn act_list(&mut self) -> (Outcome, u32, Vec<u8>, String) {
         match self.client.list() {
             Ok(listing) => {
@@ -711,6 +713,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_modes(
         &mut self,
         args: &[u8],
@@ -726,6 +729,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_switch_mode(
         &mut self,
         args: &[u8],
@@ -750,6 +754,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_controls(
         &mut self,
         args: &[u8],
@@ -765,6 +770,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_set_control(
         &mut self,
         args: &[u8],
@@ -800,6 +806,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_set_isp_outputs(
         &mut self,
         args: &[u8],
@@ -818,6 +825,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_set_preview(
         &mut self,
         args: &[u8],
@@ -836,6 +844,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_set_phase(
         &mut self,
         args: &[u8],
@@ -869,6 +878,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_start(
         &mut self,
         args: &[u8],
@@ -884,6 +894,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_stop(
         &mut self,
         args: &[u8],
@@ -899,6 +910,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_record_start(
         &mut self,
         args: &[u8],
@@ -931,6 +943,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_record_stop(
         &mut self,
         args: &[u8],
@@ -946,6 +959,7 @@ impl ControlBridge {
         }
     }
 
+    #[inline(never)]
     fn act_record_status(
         &mut self,
         args: &[u8],
@@ -1017,91 +1031,65 @@ fn camera_labels(cam: &CameraLine) -> Vec<(String, String)> {
     labels
 }
 
-fn publish_status(publisher: &mut Publisher, s: &StatusSnapshot) -> Result<(), ControlBridgeError> {
-    let time = SampleTime::now();
-    let max = STATUS_MAX_PAYLOAD as usize;
-    publisher.publish(FieldId(0), time, cut_utf8(&s.state, max).as_bytes())?;
-    publisher.publish(FieldId(1), time, cut_utf8(&s.owner, max).as_bytes())?;
-    publisher.publish(FieldId(2), time, cut_utf8(&s.health, max).as_bytes())?;
-    publisher.publish(FieldId(3), time, &s.frames.to_le_bytes())?;
-    publisher.publish(FieldId(4), time, &s.controls_seq.to_le_bytes())?;
-    publisher.publish(FieldId(5), time, cut_utf8(&s.isp, max).as_bytes())?;
-    publisher.publish(FieldId(6), time, cut_utf8(&s.isp_3a, max).as_bytes())?;
-    publisher.publish(FieldId(7), time, cut_utf8(&s.ae_state, max).as_bytes())?;
-    publisher.publish(FieldId(8), time, &s.colour_temperature.to_le_bytes())?;
-    publisher.publish(FieldId(9), time, &[u8::from(s.recording)])?;
-    publisher.publish(FieldId(10), time, cut_utf8(&s.last_error, max).as_bytes())?;
-    let preview_mbps = s.preview_bytes_per_sec as f64 * 8.0 / 1_000_000.0;
-    let preview_fps = s.preview_achieved_fps_milli as f64 / 1000.0;
-    publisher.publish(FieldId(11), time, &s.preview_bytes_per_sec.to_le_bytes())?;
-    publisher.publish(FieldId(12), time, &preview_mbps.to_le_bytes())?;
-    publisher.publish(FieldId(13), time, &s.preview_avg_frame_bytes.to_le_bytes())?;
-    publisher.publish(FieldId(14), time, &preview_fps.to_le_bytes())?;
-    publisher.publish(FieldId(15), time, cut_utf8(&s.phase, max).as_bytes())?;
-    publisher.publish(FieldId(16), time, &s.phase_err_us.to_le_bytes())?;
-    publisher.publish(FieldId(17), time, &s.phase_nudges.to_le_bytes())?;
-    Ok(())
-}
-
-fn publish_status_diff(
+fn publish_status_fields(
     publisher: &mut Publisher,
-    prev: &StatusSnapshot,
+    prev: Option<&StatusSnapshot>,
     s: &StatusSnapshot,
 ) -> Result<(), ControlBridgeError> {
     let time = SampleTime::now();
     let max = STATUS_MAX_PAYLOAD as usize;
-    if prev.state != s.state {
+    if prev.is_none_or(|p| p.state != s.state) {
         publisher.publish(FieldId(0), time, cut_utf8(&s.state, max).as_bytes())?;
     }
-    if prev.owner != s.owner {
+    if prev.is_none_or(|p| p.owner != s.owner) {
         publisher.publish(FieldId(1), time, cut_utf8(&s.owner, max).as_bytes())?;
     }
-    if prev.health != s.health {
+    if prev.is_none_or(|p| p.health != s.health) {
         publisher.publish(FieldId(2), time, cut_utf8(&s.health, max).as_bytes())?;
     }
-    if prev.frames != s.frames {
+    if prev.is_none_or(|p| p.frames != s.frames) {
         publisher.publish(FieldId(3), time, &s.frames.to_le_bytes())?;
     }
-    if prev.controls_seq != s.controls_seq {
+    if prev.is_none_or(|p| p.controls_seq != s.controls_seq) {
         publisher.publish(FieldId(4), time, &s.controls_seq.to_le_bytes())?;
     }
-    if prev.isp != s.isp {
+    if prev.is_none_or(|p| p.isp != s.isp) {
         publisher.publish(FieldId(5), time, cut_utf8(&s.isp, max).as_bytes())?;
     }
-    if prev.isp_3a != s.isp_3a {
+    if prev.is_none_or(|p| p.isp_3a != s.isp_3a) {
         publisher.publish(FieldId(6), time, cut_utf8(&s.isp_3a, max).as_bytes())?;
     }
-    if prev.ae_state != s.ae_state {
+    if prev.is_none_or(|p| p.ae_state != s.ae_state) {
         publisher.publish(FieldId(7), time, cut_utf8(&s.ae_state, max).as_bytes())?;
     }
-    if prev.colour_temperature != s.colour_temperature {
+    if prev.is_none_or(|p| p.colour_temperature != s.colour_temperature) {
         publisher.publish(FieldId(8), time, &s.colour_temperature.to_le_bytes())?;
     }
-    if prev.recording != s.recording {
+    if prev.is_none_or(|p| p.recording != s.recording) {
         publisher.publish(FieldId(9), time, &[u8::from(s.recording)])?;
     }
-    if prev.last_error != s.last_error {
+    if prev.is_none_or(|p| p.last_error != s.last_error) {
         publisher.publish(FieldId(10), time, cut_utf8(&s.last_error, max).as_bytes())?;
     }
-    if prev.preview_bytes_per_sec != s.preview_bytes_per_sec {
+    if prev.is_none_or(|p| p.preview_bytes_per_sec != s.preview_bytes_per_sec) {
         let preview_mbps = s.preview_bytes_per_sec as f64 * 8.0 / 1_000_000.0;
         publisher.publish(FieldId(11), time, &s.preview_bytes_per_sec.to_le_bytes())?;
         publisher.publish(FieldId(12), time, &preview_mbps.to_le_bytes())?;
     }
-    if prev.preview_avg_frame_bytes != s.preview_avg_frame_bytes {
+    if prev.is_none_or(|p| p.preview_avg_frame_bytes != s.preview_avg_frame_bytes) {
         publisher.publish(FieldId(13), time, &s.preview_avg_frame_bytes.to_le_bytes())?;
     }
-    if prev.preview_achieved_fps_milli != s.preview_achieved_fps_milli {
+    if prev.is_none_or(|p| p.preview_achieved_fps_milli != s.preview_achieved_fps_milli) {
         let preview_fps = s.preview_achieved_fps_milli as f64 / 1000.0;
         publisher.publish(FieldId(14), time, &preview_fps.to_le_bytes())?;
     }
-    if prev.phase != s.phase {
+    if prev.is_none_or(|p| p.phase != s.phase) {
         publisher.publish(FieldId(15), time, cut_utf8(&s.phase, max).as_bytes())?;
     }
-    if prev.phase_err_us != s.phase_err_us {
+    if prev.is_none_or(|p| p.phase_err_us != s.phase_err_us) {
         publisher.publish(FieldId(16), time, &s.phase_err_us.to_le_bytes())?;
     }
-    if prev.phase_nudges != s.phase_nudges {
+    if prev.is_none_or(|p| p.phase_nudges != s.phase_nudges) {
         publisher.publish(FieldId(17), time, &s.phase_nudges.to_le_bytes())?;
     }
     Ok(())
@@ -1125,17 +1113,20 @@ fn cut_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
+#[inline(never)]
+fn json_parse_err(e: serde_json::Error) -> (Outcome, u32, Vec<u8>, String) {
+    (
+        Outcome::Rejected,
+        code::INVALID,
+        Vec::new(),
+        format!("invalid JSON arguments: {e}"),
+    )
+}
+
 fn parse_json<T: serde::de::DeserializeOwned>(
     args: &[u8],
 ) -> Result<T, (Outcome, u32, Vec<u8>, String)> {
-    serde_json::from_slice(args).map_err(|e| {
-        (
-            Outcome::Rejected,
-            code::INVALID,
-            Vec::new(),
-            format!("invalid JSON arguments: {e}"),
-        )
-    })
+    serde_json::from_slice(args).map_err(json_parse_err)
 }
 
 fn parse_camera_arg(
@@ -1172,8 +1163,9 @@ fn fill_camera(
     Ok(())
 }
 
-fn json_ok<T: serde::Serialize>(value: &T) -> (Outcome, u32, Vec<u8>, String) {
-    match serde_json::to_vec(value) {
+#[inline(never)]
+fn json_reply_result(res: Result<Vec<u8>, serde_json::Error>) -> (Outcome, u32, Vec<u8>, String) {
+    match res {
         Ok(bytes) if bytes.len() <= MAX_REPLY_BYTES => {
             (Outcome::Succeeded, 0, bytes, String::new())
         }
@@ -1194,6 +1186,10 @@ fn json_ok<T: serde::Serialize>(value: &T) -> (Outcome, u32, Vec<u8>, String) {
             format!("encode reply: {e}"),
         ),
     }
+}
+
+fn json_ok<T: serde::Serialize>(value: &T) -> (Outcome, u32, Vec<u8>, String) {
+    json_reply_result(serde_json::to_vec(value))
 }
 
 fn err_reply(mapped: (Outcome, u32, String)) -> (Outcome, u32, Vec<u8>, String) {

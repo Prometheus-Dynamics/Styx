@@ -33,10 +33,8 @@ impl Applet {
         }
     }
 
-    fn run<I>(self, args: I) -> ExitCode
-    where
-        I: IntoIterator<Item = OsString>,
-    {
+    #[inline(never)]
+    fn run(self, args: &mut dyn Iterator<Item = OsString>) -> ExitCode {
         match self {
             Self::Service => styx_service::cli::run(args),
             Self::OrionBridge => styx_orion::bridge_cli::run(args),
@@ -61,7 +59,7 @@ where
     if let Some(arg0) = iter.next()
         && let Some(applet) = Applet::from_argv0(&arg0)
     {
-        return applet.run(iter);
+        return applet.run(&mut iter);
     }
 
     let Some(sub) = iter.next() else {
@@ -79,7 +77,7 @@ where
             ExitCode::SUCCESS
         }
         other => match Applet::from_subcommand(other) {
-            Some(applet) => applet.run(iter),
+            Some(applet) => applet.run(&mut iter),
             None => {
                 eprintln!("styx: unknown applet {other:?}");
                 usage();
