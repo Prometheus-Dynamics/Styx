@@ -170,12 +170,6 @@ impl CameraPreview {
         }
     }
 
-    /// Whether the preview wants a raw capture frame at `timestamp_ns` (lock-free check of both
-    /// viewer presence and rate-cap schedule).
-    pub(crate) fn wants_raw_at(&self, timestamp_ns: u64) -> bool {
-        matches!(&self.source, PreviewSource::Raw(preview) if preview.wants_at(timestamp_ns))
-    }
-
     /// Offers the frame just published on ISP output `k`, when it is the one shown.
     pub(crate) fn offer(&self, k: usize, lease: &FrameLease<()>, meta: &FrameMetadata) {
         if k != self.output {

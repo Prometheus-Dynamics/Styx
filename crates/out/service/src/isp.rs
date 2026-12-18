@@ -43,11 +43,11 @@
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 #[cfg(any(feature = "pisp", feature = "soft"))]
-use std::sync::mpsc::TryRecvError;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use styx_controls::FrameMetadata;
 #[cfg(any(feature = "pisp", feature = "soft"))]
@@ -175,16 +175,30 @@ pub(crate) enum IspSocket {
     },
 }
 
-/// The capture thread's side: offers raw frames to the ISP thread.
+#[derive(Debug)]
+struct HandoffSlot {
+    pending: Option<FrameLease<FrameMetadata>>,
+    feed_closed: bool,
+    frames_closed: bool,
+}
+
+#[derive(Debug)]
+struct HandoffShared {
+    slot: Mutex<HandoffSlot>,
+    wake: Condvar,
+    /// Raw frames the ISP holds now: waiting in the hand-off or in hand.
+    outstanding: AtomicUsize,
+    /// Why `isp` is refused for this attempt ([`Feed::refuse`]); the ISP thread reports it and ends.
+    refused: Mutex<Option<String>>,
+}
+
+/// The capture thread's side: offers raw frames to the ISP thread through a 1-slot latest-frame
+/// hand-off that evicts any superseded older frame.
 #[derive(Debug)]
 pub(crate) struct Feed {
-    frames: SyncSender<FrameLease<FrameMetadata>>,
-    /// Raw frames the ISP holds now: waiting in the hand-off or in hand.
-    outstanding: Arc<AtomicUsize>,
+    shared: Arc<HandoffShared>,
     /// The hand-off depth for this attempt ([`hold_for`]); 0 until set, and while refused.
     depth: AtomicUsize,
-    /// Why `isp` is refused for this attempt ([`Feed::refuse`]); the ISP thread reports it and ends.
-    refused: Arc<Mutex<Option<String>>>,
 }
 
 impl Feed {
@@ -192,12 +206,17 @@ impl Feed {
     /// status and ends. The raw stream is unaffected.
     pub(crate) fn refuse(&self, why: String) {
         self.depth.store(0, Ordering::Release);
-        *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+        *self
+            .shared
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(why);
+        self.shared.wake.notify_all();
     }
 
     /// Raw frames the ISP holds now: waiting in the hand-off or in hand.
     pub(crate) fn outstanding(&self) -> usize {
-        self.outstanding.load(Ordering::Acquire)
+        self.shared.outstanding.load(Ordering::Acquire)
     }
 
     /// Sets the hand-off depth once the pool is known; 0 sends the ISP nothing.
@@ -205,48 +224,67 @@ impl Feed {
         self.depth.store(depth.min(HANDOFF), Ordering::Release);
     }
 
-    /// Offers `raw` to the ISP. A full hand-off (the depth waiting, plus the frame in hand) skips
-    /// it for the ISP (counted). Nothing is offered while the depth is 0.
+    /// Offers `raw` to the ISP's 1-slot latest-frame hand-off. If a previous unconsumed frame is
+    /// still waiting in the slot, it is evicted and counted (`isp_skipped`) so the ISP always gets
+    /// the newest frame. Nothing is offered while the depth is 0.
     pub(crate) fn offer(&self, raw: &FrameLease<FrameMetadata>, slot: &Slot) {
-        let depth = self.depth.load(Ordering::Acquire);
-        if depth == 0 {
+        if self.depth.load(Ordering::Acquire) == 0 {
             return;
         }
-        if self.outstanding.load(Ordering::Acquire) > depth {
+        let evicted = {
+            let mut guard = self
+                .shared
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.frames_closed {
+                return;
+            }
+            let prev = guard.pending.replace(raw.share());
+            if prev.is_none() {
+                self.shared.outstanding.fetch_add(1, Ordering::AcqRel);
+            }
+            prev
+        };
+        self.shared.wake.notify_one();
+        if let Some(evicted) = evicted {
+            drop(evicted);
             slot.isp_skipped();
-            return;
         }
-        self.outstanding.fetch_add(1, Ordering::AcqRel);
-        match self.frames.try_send(raw.share()) {
-            Ok(()) => {}
-            Err(TrySendError::Disconnected(_)) => {
-                self.outstanding.fetch_sub(1, Ordering::AcqRel);
-            }
-            Err(TrySendError::Full(_)) => {
-                self.outstanding.fetch_sub(1, Ordering::AcqRel);
-                slot.isp_skipped();
-            }
-        }
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.feed_closed = true;
+        drop(guard);
+        self.shared.wake.notify_all();
     }
 }
 
 /// The hand-off between the capture thread and the ISP thread.
 pub(crate) fn handoff() -> (Feed, Frames) {
-    let (frames, rx) = std::sync::mpsc::sync_channel(HANDOFF);
-    let outstanding = Arc::new(AtomicUsize::new(0));
-    let refused = Arc::new(Mutex::new(None));
+    let shared = Arc::new(HandoffShared {
+        slot: Mutex::new(HandoffSlot {
+            pending: None,
+            feed_closed: false,
+            frames_closed: false,
+        }),
+        wake: Condvar::new(),
+        outstanding: AtomicUsize::new(0),
+        refused: Mutex::new(None),
+    });
     (
         Feed {
-            frames,
-            outstanding: Arc::clone(&outstanding),
+            shared: Arc::clone(&shared),
             depth: AtomicUsize::new(0),
-            refused: Arc::clone(&refused),
         },
-        Frames {
-            rx,
-            outstanding,
-            refused,
-        },
+        Frames { shared },
     )
 }
 
@@ -254,28 +292,77 @@ pub(crate) fn handoff() -> (Feed, Frames) {
 /// ([`Frames::done`]).
 #[derive(Debug)]
 pub(crate) struct Frames {
-    rx: Receiver<FrameLease<FrameMetadata>>,
-    outstanding: Arc<AtomicUsize>,
-    refused: Arc<Mutex<Option<String>>>,
+    shared: Arc<HandoffShared>,
 }
 
 impl Frames {
     /// Why `isp` was refused for this attempt, once.
     fn refused(&self) -> Option<String> {
-        self.refused
+        self.shared
+            .refused
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
 
     fn recv_timeout(&self, wait: Duration) -> Result<FrameLease<FrameMetadata>, RecvTimeoutError> {
-        self.rx.recv_timeout(wait)
+        let deadline = Instant::now() + wait;
+        let mut guard = self
+            .shared
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(raw) = guard.pending.take() {
+                return Ok(raw);
+            }
+            if guard.feed_closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(RecvTimeoutError::Timeout);
+            };
+            if rem.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let (next, res) = self
+                .shared
+                .wake
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+            if res.timed_out() && guard.pending.is_none() {
+                return Err(if guard.feed_closed {
+                    RecvTimeoutError::Disconnected
+                } else {
+                    RecvTimeoutError::Timeout
+                });
+            }
+        }
     }
 
     /// The ISP let a raw frame go.
     fn done(&self, raw: FrameLease<FrameMetadata>) {
         drop(raw);
-        self.outstanding.fetch_sub(1, Ordering::AcqRel);
+        self.shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        let leftover = {
+            let mut guard = self
+                .shared
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.frames_closed = true;
+            guard.pending.take()
+        };
+        if let Some(leftover) = leftover {
+            drop(leftover);
+            self.shared.outstanding.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -2679,6 +2766,52 @@ mod stall_tests {
         let status = slot.snapshot();
         assert_eq!(status.isp.stall, None);
         assert_eq!(status.isp.short, None);
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn one_slot_handoff_evicts_superseded_older_frames_and_keeps_newest() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let slot = Slot::new("cam0".to_string(), Default::default(), tx);
+        let pool: FramePool<FrameMetadata> =
+            FramePool::host(4, BufferSize::new(64, 0)).expect("pool");
+        let fmt = MediaFormat::with_defaults(
+            styx_format::FourCc::GREY,
+            Resolution::new(4, 4).expect("size"),
+        );
+        let layouts = styx_frame::packed_layouts(styx_format::FourCc::GREY, 4, 4, None, None)
+            .expect("layouts");
+        let make = |id: u64| {
+            pool.acquire(FrameEntry::new(id, id * 1000, fmt, layouts))
+                .expect("acquire")
+        };
+
+        let (feed, frames) = handoff();
+        feed.set_depth(1);
+        for id in 1..=3 {
+            let f = make(id);
+            feed.offer(&f, &slot);
+        }
+        assert_eq!(feed.outstanding(), 1);
+        assert_eq!(slot.snapshot().isp.skipped, 2);
+
+        let got = frames
+            .recv_timeout(Duration::from_millis(50))
+            .expect("newest frame");
+        assert_eq!(got.id(), 3);
+        assert_eq!(feed.outstanding(), 1);
+        frames.done(got);
+        assert_eq!(feed.outstanding(), 0);
+
+        drop(feed);
+        assert!(matches!(
+            frames.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
     }
 }
 }

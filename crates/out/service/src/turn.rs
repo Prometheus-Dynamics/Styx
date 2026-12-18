@@ -75,10 +75,10 @@ impl fmt::Display for Rotation {
 
 /// How a format's planes are turned: per plane, (width divisor, height divisor, bytes a sample).
 fn planes_of(code: FourCc) -> Option<&'static [(usize, usize, usize)]> {
-    match code.to_string().as_str() {
-        "GREY" => Some(&[(1, 1, 1)]),
-        "NV12" => Some(&[(1, 1, 1), (2, 2, 2)]),
-        "YU12" | "I420" => Some(&[(1, 1, 1), (2, 2, 1), (2, 2, 1)]),
+    match code {
+        FourCc::GREY => Some(&[(1, 1, 1)]),
+        FourCc::NV12 => Some(&[(1, 1, 1), (2, 2, 2)]),
+        FourCc::YU12 | FourCc::I420 => Some(&[(1, 1, 1), (2, 2, 1), (2, 2, 1)]),
         _ => None,
     }
 }

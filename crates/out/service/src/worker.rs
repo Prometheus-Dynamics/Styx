@@ -1914,31 +1914,11 @@ fn pump_frames(
                 };
                 let achieved_meta_milli = meta.achieved_fps_milli;
                 let empty = lease.layouts().iter().all(|plane| plane.len == 0);
-                outlet.frame(&slot.id, &lease);
-                if let Some(isp) = isp {
-                    isp.offer(&lease, slot);
-                }
-                #[cfg(feature = "preview")]
-                let raw_preview_share = if isp.is_none() {
-                    match &slot.preview {
-                        Some(preview) if preview.wants_raw_at(lease.timestamp_ns()) => {
-                            Some(lease.share())
-                        }
-                        Some(preview) => {
-                            preview.offer_raw(&lease);
-                            None
-                        }
-                        None => None,
-                    }
-                } else {
-                    None
-                };
-                slot.record_frame(summary, empty, achieved_meta_milli, capture.rate());
                 if let Some(held) = publisher.as_mut() {
                     let producer = &mut held.producer;
-                    let len = lease.meta().to_bytes(&mut blob);
+                    let len = meta.to_bytes(&mut blob);
                     Hop::Queued.stamp(&mut blob[..len], styx_socket::clock_ns());
-                    let dropped = producer.publish_with(lease, &blob[..len]).is_err();
+                    let dropped = producer.publish_with(lease.share(), &blob[..len]).is_err();
                     producer.reclaim();
                     let readers = producer.reader_count();
                     let reclaimed = producer.reclaimed_count();
@@ -1963,9 +1943,16 @@ fn pump_frames(
                     }
                     slot.record_published(dropped, readers, reclaimed, keep_update);
                 }
+                if let Some(isp) = isp {
+                    isp.offer(&lease, slot);
+                }
+                slot.record_frame(summary, empty, achieved_meta_milli, capture.rate());
+                outlet.frame(&slot.id, &lease);
                 #[cfg(feature = "preview")]
-                if let (Some(preview), Some(share)) = (&slot.preview, raw_preview_share) {
-                    preview.offer_raw(&share);
+                if isp.is_none()
+                    && let Some(preview) = &slot.preview
+                {
+                    preview.offer_raw(&lease);
                 }
                 if let Some(asked) = switch.take() {
                     switched(slot, asked, publisher.as_ref().map(|held| held.generation));
