@@ -1,6 +1,6 @@
-# Styx `next`: the user guide
+# Styx: the user guide
 
-How to get frames out of a camera with Styx `next`: which backend owns a camera, what processes
+How to get frames out of a camera with Styx on `dev`: which backend owns a camera, what processes
 its frames, and every way the frames leave. [`../design.md`](../design.md) says why the
 pieces are shaped this way; this guide says how to use them.
 
@@ -20,11 +20,11 @@ reads any other the same way.
   (`styx-wire`), and multi-camera grouping.
 - [codecs.md](codecs.md): encoders, decoders and converters (Styx's own JPEG and H.264, MJPEG
   decode, scaling, hardware decode and encode blocks, FFmpeg for coverage).
-- [tools.md](tools.md): `styx-measure`, recording and replay, previews, calibration
+- [tools.md](tools.md): the `styx` multicall binary, `styx-measure`, recording and replay, previews, calibration
   (`styx-tune`), counters, DNG, and the examples.
 - [board-runs.md](board-runs.md): what has run on real hardware, and the figures.
-- [dev-to-next.md](dev-to-next.md): what each `dev` crate and tool becomes on `next`, and what
-  is not carried over. Replacing `dev` with `next` is the user's call; this page is the map.
+- [dev-to-next.md](dev-to-next.md): what each legacy crate and tool becomes on active `dev` (the historical `next` rebuild), and what
+  is not carried over.
 
 ## Where things run today
 

@@ -1,4 +1,23 @@
-# Tools: measuring, recording, previews, calibration, counters
+# Tools: `styx` multicall, measuring, recording, previews, calibration, counters
+
+## `styx`: multicall service & tool binary
+
+The `styx` binary (`crates/tools/styx`) bundles `styx-service`, `styx-orion-bridge`, and `styx-record` into a single executable to share common Rust dependencies on disk:
+
+```bash
+# Direct subcommand (or short alias)
+styx styx-service [ARGS...]       # alias: styx service ...
+styx styx-orion-bridge [ARGS...]  # alias: styx orion-bridge ...
+styx styx-record [ARGS...]        # alias: styx record ...
+
+# Symlink / hardlink argv[0] dispatch (no subcommand needed)
+ln -s styx styx-service && ./styx-service [ARGS...]
+ln -s styx styx-orion-bridge && ./styx-orion-bridge [ARGS...]
+ln -s styx styx-record && ./styx-record [ARGS...]
+```
+
+Build standalone service and tool binaries (including `styx`) with `--profile service` (`inherits = "release"`, `panic = "abort"` in `Cargo.toml`) to shed unwind tables while keeping `panic = "unwind"` in `[profile.release]` for `styx-capi`:
+- Measured `--profile service` vs `--release` savings: `styx-service` `3,068,096` B -> `2,730,704` B (`-11.0%`), `styx-tune` `1,305,392` B -> `1,169,944` B (`-10.4%`), `styx-orion-bridge` (`control`) `1,197,632` B -> `1,122,336` B (`-6.3%` after Round 2 feature cuts), and `styx-record` `520,824` B -> `500,976` B (`-3.8%`).
 
 ## `styx-measure`: what a reader gets
 
@@ -8,12 +27,16 @@ and counters, and a figure the board does not report is `null`.
 ```
 styx-measure read --socket <camera frame socket> (--frames N | --seconds S)
                   [--control <service control socket>] [--service-pid PID]
-                  [--soft-isp <FOURCC>[:WxH]] [--report <file.json>] [--trace <file.csv>]
+                  [--asked-fps FPS] [--soft-isp <FOURCC>[:WxH]] [--isp-variant <name>]
+                  [--decode zune|turbojpeg]
+                  [--report <file.json>] [--trace <file.csv>]
                   [--trace-frames N] [--roi x,y,w,h] [--start newest|next-new] [--hold N | --keep N | --stall-after N]
 styx-measure status --control <service control socket>
-styx-measure sync --socket <camera> --socket <another> --seconds S [--csv <file.csv>]
+styx-measure sync --socket <camera> --socket <another> [--socket ...] --seconds S [--csv <file.csv>]
 styx-measure grid --socket <camera> --period-ns P --seconds S [--settle S]
                   [--lock on|off --control <control socket> --camera <id>] [--csv <file.csv>]
+styx-measure decode <JPEG files or folders...> [--decoder zune|turbojpeg] [--rounds N]
+styx-measure --help | -h | help
 ```
 
 `read` attaches as a reader in its own process and measures:
@@ -28,9 +51,7 @@ styx-measure grid --socket <camera> --period-ns P --seconds S [--settle S]
 - **Copies:** copies per site, with the bytes read and written.
 - **Cost:** the reader's CPU per frame, and both processes' memory.
 
-`--soft-isp` runs the software ISP in the reader. `--hold`, `--keep` and `--stall-after` make it
-hold frames, to check the producer's reserve rule from outside. A processed socket (`isp0`,
-`isp1`) finds its camera's status line by itself. The read loop allocates nothing per frame.
+`--asked-fps` overrides the rate the camera was asked for (for example `120.00`; without it, the requested rate is read from the service status). `--soft-isp` runs the software ISP in the reader, and `--isp-variant` selects equivalent software-ISP row paths (`current`, `legacy`, or a comma-separated list such as `current,-direct-u8`). `--decode` decodes each `MJPG` frame into RGB24 using `zune` or `turbojpeg`. `decode` benchmarks standalone JPEG file(s) or a folder (`.jpg`/`.jpeg` in name order) across `--rounds` (default `10`) using `--decoder zune|turbojpeg` (default `zune`) without a camera. `--hold`, `--keep` and `--stall-after` make `read` hold frames, to check the producer's reserve rule from outside. A processed socket (`isp0`, `isp1`) finds its camera's status line by itself. The read loop allocates nothing per frame. Pass `-h` / `--help` / `help` to print the built-in usage summary.
 
 `--trace` writes the first frames one by one: `id,capture_ns,reader_ns,sensor_ns,exposure_us,
 roi_mean_milli`. `capture_ns` is the frame's time, which is its exposure's middle on a native camera

@@ -235,7 +235,7 @@ The commit a record names (HEAD, when its tree is the gate's) is decided from HE
 they were hashed (`STYX_GATE_HEAD`): at the end of a gate only the ref is read, and a HEAD that
 moved since reads its tree again.
 
-`scripts/land.sh` pushes to `next`. It compares code only: documentation that no code or script
+`scripts/land.sh` pushes to `dev`. It compares code only: documentation that no code or script
 names is left out of every comparison, so a push that changes only such documentation needs no
 gate and no trailers. Otherwise the newest commit since `origin/dev` with the trailers carries the
 gate, and it refuses when there is none, when the trailers differ from the green record of their

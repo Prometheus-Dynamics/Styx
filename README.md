@@ -4,11 +4,16 @@ A media system: cameras in, frames out, with image processing and codecs in betw
 on [Lemnos](https://github.com/Prometheus-Dynamics/Lemnos) drivers with Styx's own 3A and ISP, and
 libcamera, V4L2 and FFmpeg for coverage.
 
-This is the `next` branch, the live line. Start with [`docs/design.md`](docs/design.md) and
+`dev` is the active branch, carrying the clean-slate rebuild originally developed on `next`. Start with [`docs/design.md`](docs/design.md) and
 [`AGENTS.md`](AGENTS.md).
 
 Using it: the user guide is [`docs/guide/`](docs/guide/README.md): every camera backend, ISP and
-way out, the tools, what has run on real hardware, and what `next` replaces on `dev`.
+way out, the tools, what has run on real hardware, and what current `dev` replaced from the legacy line.
+
+## Binaries & Build Profiles
+
+- **Multicall `styx` binary (`crates/tools/styx`):** Dispatches `styx-service` (`service`), `styx-orion-bridge` (`orion-bridge`), and `styx-record` (`record`) from one shared executable either by `argv[0]` basename (when invoked via symlink/hardlink) or by explicit subcommand (`styx <applet> [ARGS...]`).
+- **`--profile service`:** Lean release profile (`inherits = "release"`, `panic = "abort"`) for standalone service and tool binaries (`cargo build --profile service -p styx ...`), reducing binary size vs `--release` (e.g., `styx-service` `3,068,096` B -> `2,730,704` B, `-11.0%`), while `[profile.release]` keeps `panic = "unwind"` for `styx-capi`.
 
 ## Licence
 

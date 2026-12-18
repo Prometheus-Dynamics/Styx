@@ -1,4 +1,4 @@
-# Styx `next`: the design
+# Styx: the design
 
 Styx is a media system: cameras in, frames out, with image processing and codecs in between. It is
 its own system, not a wrapper. It runs **native first**: on Lemnos drivers, with its own 3A and
@@ -6,7 +6,7 @@ ISP. It keeps **libcamera, V4L2 and FFmpeg for coverage**: if a camera works wit
 V4L2, it works in Styx, and native drivers are added over time. Every backend gives the same frame
 type, controls and metadata, so an app never knows which one is running.
 
-`next` is the live line; `dev` is the older library, kept as a reference. Proposal page with the
+`dev` is the active branch, carrying forward the clean-slate rebuild originally developed on `next` (replacing the older 251k-line legacy library). Proposal page with the
 full map:
 https://claude.ai/artifact/JEUHSEReogrkXEWXy2X6pC
 How it fits with Lemnos, Orion and Daedalus: https://claude.ai/artifact/X2xUNjzcFukqAUWbRVKXBN

@@ -1,7 +1,6 @@
-# From `dev` to `next`: what replaces what
+# Legacy Line to Active `dev` (Historical `next` Rebuild): What Replaces What
 
-`dev` stays as the frozen reference. Whether and when `next` replaces it is the user's call; this
-page only maps one onto the other. Why the rebuild was done is in [`../design.md`](../design.md).
+`dev` is now the active branch carrying the clean-slate rebuild originally developed on `next`. This page maps the older pre-rebuild legacy line onto current `dev`. Why the rebuild was done is in [`../design.md`](../design.md).
 
 ## Crates
 
