@@ -405,7 +405,7 @@ impl Capture for V4l2Capture {
         timeout: Duration,
     ) -> Result<Option<FrameLease<FrameMetadata>>, CaptureError> {
         let stream = self.stream.as_ref().ok_or(CaptureError::Stopped)?;
-        match stream.frames().recv_timeout(timeout) {
+        match stream.latest_frame(timeout) {
             Ok(lease) => Ok(Some(lease)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(CaptureError::Stopped),
@@ -618,7 +618,12 @@ impl Capture for LibcameraCapture {
             return Err(CaptureError::Stopped);
         }
         match self.frames.recv_timeout(timeout) {
-            Ok(lease) => Ok(Some(lease)),
+            Ok(mut lease) => {
+                while let Ok(newer) = self.frames.try_recv() {
+                    lease = newer;
+                }
+                Ok(Some(lease))
+            }
             Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(CaptureError::Stopped),
         }

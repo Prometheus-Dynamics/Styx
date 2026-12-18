@@ -230,6 +230,25 @@ impl Stream {
         &self.frames
     }
 
+    /// Waits up to `timeout` for a frame and drains any newer frames already queued, dropping
+    /// superseded leases immediately so their buffers return to the driver and counting each
+    /// drained frame in [`Status::dropped`].
+    pub fn latest_frame(
+        &self,
+        timeout: Duration,
+    ) -> Result<FrameLease<FrameMetadata>, RecvTimeoutError> {
+        let mut latest = self.frames.recv_timeout(timeout)?;
+        let mut skipped = 0u64;
+        while let Ok(newer) = self.frames.try_recv() {
+            latest = newer;
+            skipped += 1;
+        }
+        if skipped > 0 {
+            self.shared.dropped.fetch_add(skipped, Ordering::Relaxed);
+        }
+        Ok(latest)
+    }
+
     /// Where the stream is now.
     pub fn status(&self) -> Status {
         let live = self
@@ -1486,5 +1505,67 @@ mod tests {
     #[test]
     fn a_format_the_driver_changed_says_both_sides() {
         assert_eq!(describe(b"YUYV", 640, 480), "YUYV 640x480");
+    }
+
+    #[test]
+    fn latest_frame_drains_stale_backlog_releases_buffers_and_counts_drops() {
+        use styx_frame::{BufferSize, HostMemory};
+
+        let media = MediaFormat::with_defaults(
+            FourCc::new(*b"YUYV"),
+            Resolution::new(4, 2).expect("a size"),
+        );
+        let layouts = Layouts::new(&[PlaneLayout::new(0, 8, 16)]).expect("layouts");
+        let pool =
+            FramePool::<FrameMetadata>::with_capacity(BufferSize::new(16, 0), 4).expect("pool");
+        for _ in 0..4 {
+            pool.register(Box::new(HostMemory::new(16)))
+                .expect("register");
+        }
+        let (commands, orders) = mpsc::channel();
+        let (tx, frames) = mpsc::sync_channel(4);
+        let shared = Arc::new(Shared::new(
+            Delivery::Dmabuf,
+            String::new(),
+            NodeControls::default(),
+        ));
+        let worker = thread::spawn(move || {
+            while let Ok(cmd) = orders.recv() {
+                if matches!(cmd, Command::Stop) {
+                    break;
+                }
+            }
+        });
+        let stream = Stream {
+            format: media,
+            frames,
+            commands,
+            shared,
+            devices: Vec::new(),
+            worker: Some(worker),
+        };
+        for id in 10..=13u64 {
+            let entry = FrameEntry::new(id, id * 1000, media, layouts);
+            let lease = pool.acquire(entry).expect("free slot");
+            tx.send(lease).expect("send");
+        }
+        assert!(
+            !(0..4).any(|i| pool.is_free(i)),
+            "all 4 buffers are held in the channel before draining"
+        );
+
+        let got = stream
+            .latest_frame(Duration::from_millis(50))
+            .expect("latest frame");
+        assert_eq!(got.id(), 13);
+        assert_eq!(stream.status().dropped, 3);
+        let free_count = (0..4).filter(|&i| pool.is_free(i)).count();
+        assert_eq!(
+            free_count, 3,
+            "drained frames must release their buffers immediately"
+        );
+        drop(got);
+        assert_eq!((0..4).filter(|&i| pool.is_free(i)).count(), 4);
+        stream.stop().expect("stop");
     }
 }
