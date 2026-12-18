@@ -112,10 +112,10 @@ const ROW_TO_SCAN: [[u64; 256]; 8] = {
     lut
 };
 
-/// Precomputed AC magnitude `(size << 16) | extra` for clamped values `[-1023, 1023]`
-/// indexed by `(v + 1023) as usize`.
-const MAG_LUT: [u32; 2047] = {
-    let mut lut = [0u32; 2047];
+/// Precomputed AC magnitude `(size << 16) | extra` for values `[-1023, 1023]`
+/// indexed by `((v + 1023) as usize) & 2047` (slot 2047 unused, eliminates bounds checks).
+const MAG_LUT: [u32; 2048] = {
+    let mut lut = [0u32; 2048];
     let mut idx = 0i32;
     while idx < 2047 {
         let v = idx - 1023;
@@ -135,6 +135,8 @@ const MAG_LUT: [u32; 2047] = {
 /// block with zero per-coefficient buffer-capacity branches.
 pub(crate) const SCRATCH_CAP: usize = 4096;
 const SCRATCH_BLOCK_FLUSH: usize = 3584;
+/// Worst-case 4:2:0 MCU (6 blocks × 440 B = 2640 B) leaves 1456 B before `SCRATCH_CAP`.
+const SCRATCH_MCU_FLUSH: usize = 1408;
 const SCRATCH_FLUSH: usize = SCRATCH_CAP - 16;
 
 /// Reusable byte scratch owned by [`JpegEncoder`](crate::JpegEncoder) so no per-frame stack buffer
@@ -292,10 +294,125 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
     /// One block of quantised coefficients (natural order), its DC coded against `pred`
     /// (updated). Computes the non-zero mask via SIMD first.
     #[inline]
-    pub(crate) fn block(&mut self, coefs: &[i16], pred: &mut i16, dc: &HuffCodes, ac: &HuffCodes) {
+    pub(crate) fn block(&mut self, coefs: &[i16], pred: &mut i16, pair: &[HuffCodes; 2]) {
         let coefs: &[i16; 64] = coefs.try_into().expect("an 8x8 block has 64 coefficients");
         let nat_mask = styx_simd::jpeg::nonzero_mask_64(coefs);
-        self.block_with_mask(coefs, nat_mask, pred, dc, ac);
+        self.block_with_mask(coefs, nat_mask, pred, pair);
+    }
+
+    /// Encodes a full 4:2:0 MCU row of precomputed zig-zag blocks, keeping `pos`, `acc`, and
+    /// `free` in locals across all 6 blocks per MCU and checking scratch flush once per MCU.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn zigzag_row_420(
+        &mut self,
+        lh: &[HuffCodes; 2],
+        ch: &[HuffCodes; 2],
+        preds: &mut [i16; 3],
+        top: &[i16],
+        top_m: &[u64],
+        bottom: &[i16],
+        bottom_m: &[u64],
+        cb: &[i16],
+        cb_m: &[u64],
+        cr: &[i16],
+        cr_m: &[u64],
+        bw: usize,
+    ) {
+        let mut pos = self.pos;
+        let mut acc = self.acc;
+        let mut free = 64 - self.bits;
+        for x in 0..bw / 2 {
+            if pos >= SCRATCH_MCU_FLUSH {
+                pos = self.flush_buf(pos);
+            }
+            let buf = &mut *self.buf;
+            let x2 = 2 * x;
+            let mut pf = (pos as u64) | (u64::from(free) << 32);
+            (pf, acc) = block_zigzag_raw(
+                buf,
+                pf,
+                acc,
+                top[64 * x2..64 * x2 + 64].try_into().expect("64"),
+                top_m[x2],
+                &mut preds[0],
+                lh,
+            );
+            (pf, acc) = block_zigzag_raw(
+                buf,
+                pf,
+                acc,
+                top[64 * (x2 + 1)..64 * (x2 + 1) + 64]
+                    .try_into()
+                    .expect("64"),
+                top_m[x2 + 1],
+                &mut preds[0],
+                lh,
+            );
+            (pf, acc) = block_zigzag_raw(
+                buf,
+                pf,
+                acc,
+                bottom[64 * x2..64 * x2 + 64].try_into().expect("64"),
+                bottom_m[x2],
+                &mut preds[0],
+                lh,
+            );
+            (pf, acc) = block_zigzag_raw(
+                buf,
+                pf,
+                acc,
+                bottom[64 * (x2 + 1)..64 * (x2 + 1) + 64]
+                    .try_into()
+                    .expect("64"),
+                bottom_m[x2 + 1],
+                &mut preds[0],
+                lh,
+            );
+            (pf, acc) = block_zigzag_raw(
+                buf,
+                pf,
+                acc,
+                cb[64 * x..64 * x + 64].try_into().expect("64"),
+                cb_m[x],
+                &mut preds[1],
+                ch,
+            );
+            (pf, acc) = block_zigzag_raw(
+                buf,
+                pf,
+                acc,
+                cr[64 * x..64 * x + 64].try_into().expect("64"),
+                cr_m[x],
+                &mut preds[2],
+                ch,
+            );
+            pos = (pf & 0xFFFF_FFFF) as usize;
+            free = (pf >> 32) as u32;
+        }
+        self.acc = acc;
+        self.bits = 64 - free;
+        self.pos = pos;
+    }
+
+    /// One block of quantised coefficients (zig-zag order) with its precomputed 64-bit zig-zag
+    /// non-zero mask (`(scan_mask >> k) & 1 == 1` iff `coefs[k] != 0`).
+    #[inline]
+    pub(crate) fn block_zigzag_with_mask(
+        &mut self,
+        coefs: &[i16; 64],
+        scan_mask: u64,
+        pred: &mut i16,
+        pair: &[HuffCodes; 2],
+    ) {
+        let mut pos = self.pos;
+        if pos >= SCRATCH_BLOCK_FLUSH {
+            pos = self.flush_buf(pos);
+        }
+        let pf = (pos as u64) | (u64::from(64 - self.bits) << 32);
+        let (pf, acc) = block_zigzag_raw(self.buf, pf, self.acc, coefs, scan_mask, pred, pair);
+        self.pos = (pf & 0xFFFF_FFFF) as usize;
+        self.bits = 64 - (pf >> 32) as u32;
+        self.acc = acc;
     }
 
     /// One block of quantised coefficients (natural order) with its precomputed 64-bit natural
@@ -306,9 +423,9 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
         coefs: &[i16; 64],
         nat_mask: u64,
         pred: &mut i16,
-        dc: &HuffCodes,
-        ac: &HuffCodes,
+        pair: &[HuffCodes; 2],
     ) {
+        let [dc, ac] = pair;
         let mut pos = self.pos;
         if pos >= SCRATCH_BLOCK_FLUSH {
             pos = self.flush_buf(pos);
@@ -369,8 +486,7 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             scan &= scan - 1;
             let mut run = place - last - 1;
             last = place;
-            let v = i32::from(coefs[usize::from(ZIGZAG[(place & 63) as usize])]);
-            let v = v.clamp(-1023, 1023);
+            let v = i32::from(coefs[usize::from(ZIGZAG[(place & 63) as usize])]).clamp(-1023, 1023);
             if run >= 16 {
                 (pos, acc, free, run) = emit_zrl(buf, pos, acc, free, ac, run);
             }
@@ -387,6 +503,76 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
         self.bits = 64 - free;
         self.pos = pos;
     }
+}
+
+/// Non-inlined zig-zag block encoder keeping `coefs` in a register and avoiding 6x I-cache
+/// expansion across `zigzag_row_420`.
+#[inline(never)]
+fn block_zigzag_raw(
+    buf: &mut [u8; SCRATCH_CAP],
+    pos_free: u64,
+    mut acc: u64,
+    coefs: &[i16; 64],
+    scan_mask: u64,
+    pred: &mut i16,
+    pair: &[HuffCodes; 2],
+) -> (u64, u64) {
+    let [dc, ac] = pair;
+    let mut pos = (pos_free & 0xFFFF_FFFF) as usize;
+    let mut free = (pos_free >> 32) as u32;
+
+    macro_rules! emit_shifted {
+        ($table:expr, $sym:expr, $extra:expr) => {{
+            let entry = $table.shifted[usize::from($sym)];
+            let n = entry >> 27;
+            let code_bits = u64::from((entry & 0x07FF_FFFF) | $extra);
+            if n <= free {
+                free -= n;
+                acc |= code_bits << free;
+            } else {
+                let spill = n - free;
+                let full = acc | (code_bits >> spill);
+                pos = emit64_stuffed(buf, pos, full);
+                free = 64 - spill;
+                acc = code_bits << free;
+            }
+        }};
+    }
+
+    // Baseline: DC differences fit 11 bits, AC values 10.
+    let value = i32::from(coefs[0]).clamp(-2047, 2047);
+    let diff = value - i32::from(*pred);
+    *pred = value as i16;
+    let (size, extra) = magnitude(diff);
+    emit_shifted!(dc, size as u8, extra);
+
+    let mut scan = scan_mask & !1;
+    if scan == 0 {
+        emit_shifted!(ac, 0x00u8, 0u32);
+        return ((pos as u64) | (u64::from(free) << 32), acc);
+    }
+
+    let mut last = 0;
+    while scan != 0 {
+        let place = scan.trailing_zeros();
+        scan &= scan - 1;
+        let mut run = place - last - 1;
+        last = place;
+        let v = i32::from(coefs[(place & 63) as usize]);
+        debug_assert!((-1023..=1023).contains(&v));
+        if run >= 16 {
+            (pos, acc, free, run) = emit_zrl(buf, pos, acc, free, ac, run);
+        }
+        let mag = MAG_LUT[(v.wrapping_add(1023) as usize) & 2047];
+        let size = mag >> 16;
+        let extra = mag & 0xFFFF;
+        emit_shifted!(ac, ((run << 4) | size) as u8, extra);
+    }
+    if last < 63 {
+        emit_shifted!(ac, 0x00u8, 0u32);
+    }
+
+    ((pos as u64) | (u64::from(free) << 32), acc)
 }
 
 /// Branchless size category of `v` and its extra bits (negative values one less, T.81 F.1.2.1).

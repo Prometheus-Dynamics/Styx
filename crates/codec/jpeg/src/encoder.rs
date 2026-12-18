@@ -18,7 +18,7 @@ use styx_format::{ColorRange, ColorSpace};
 use styx_simd::jfif::{
     JfifMatrix, jfif_chroma_row, jfif_chroma_row_into, jfif_luma_row, jfif_luma_row_into,
 };
-use styx_simd::jpeg::{FdctQuant, fdct_quant_band_with_masks, rgb_ycc420_rows};
+use styx_simd::jpeg::{FdctQuant, fdct_quant_zigzag_band_with_masks, rgb_ycc420_rows};
 use styx_simd::{ColorLayout, SimdBackend};
 
 use crate::entropy::{BitScratch, BitWriter, ByteSink, Fixed, HuffCodes};
@@ -217,7 +217,7 @@ pub struct JpegEncoder {
     quality: u8,
     quant: [[u16; 64]; 2],
     quant_prep: [FdctQuant; 2],
-    huff: [HuffCodes; 4],
+    huff: [[HuffCodes; 2]; 2],
     restart_rows: bool,
     /// What the planes' colour is.
     source: (ColorSpace, ColorRange),
@@ -265,7 +265,10 @@ impl JpegEncoder {
             quality,
             quant,
             quant_prep,
-            huff: HUFF.each_ref().map(HuffCodes::new),
+            huff: [
+                [HuffCodes::new(&HUFF[0]), HuffCodes::new(&HUFF[1])],
+                [HuffCodes::new(&HUFF[2]), HuffCodes::new(&HUFF[3])],
+            ],
             restart_rows: false,
             source: (ColorSpace::Bt601, ColorRange::Full),
             strips: Default::default(),
@@ -441,7 +444,7 @@ impl JpegEncoder {
             let luma = samples.luma;
             let mut backend = SimdBackend::Scalar;
             for band in 0..mcu / 8 {
-                backend = fdct_quant_band_with_masks(
+                backend = fdct_quant_zigzag_band_with_masks(
                     &luma.data[band * 8 * luma.stride..],
                     luma.stride,
                     bw,
@@ -451,7 +454,7 @@ impl JpegEncoder {
                 );
             }
             if let Some([cb, cr]) = samples.chroma {
-                fdct_quant_band_with_masks(
+                fdct_quant_zigzag_band_with_masks(
                     cb.data,
                     cb.stride,
                     cw / 8,
@@ -459,7 +462,7 @@ impl JpegEncoder {
                     &mut self.coefs[1],
                     &mut self.masks[1],
                 );
-                fdct_quant_band_with_masks(
+                fdct_quant_zigzag_band_with_masks(
                     cr.data,
                     cr.stride,
                     cw / 8,
@@ -626,12 +629,19 @@ fn stage_row(input: &PlanarInput<'_>, row: usize, pw: usize, all: bool, strips: 
             if all || !luma_direct(input, row, pw) {
                 copy_rows(y, y_stride, (w, h), mcu * row, mcu, ys, pw);
             }
-            for r in 0..8 {
-                let src = &uv[(8 * row + r).min(ch - 1) * uv_stride..][..2 * cw];
-                let (cb, cr) = (&mut cbs[r * pcw..][..pcw], &mut crs[r * pcw..][..pcw]);
-                styx_simd::deinterleave_uv_row(src, &mut cb[..cw], &mut cr[..cw], cw);
-                pad_row(cb, cw);
-                pad_row(cr, cw);
+            if cw == pcw && uv_stride == 2 * cw && 8 * row + 8 <= ch {
+                let src = &uv[8 * row * uv_stride..][..8 * uv_stride];
+                styx_simd::deinterleave_uv_row(src, &mut cbs[..8 * cw], &mut crs[..8 * cw], 8 * cw);
+            } else {
+                for r in 0..8 {
+                    let src = &uv[(8 * row + r).min(ch - 1) * uv_stride..][..2 * cw];
+                    let (cb, cr) = (&mut cbs[r * pcw..][..pcw], &mut crs[r * pcw..][..pcw]);
+                    styx_simd::deinterleave_uv_row(src, &mut cb[..cw], &mut cr[..cw], cw);
+                    if cw < pcw {
+                        pad_row(cb, cw);
+                        pad_row(cr, cw);
+                    }
+                }
             }
         }
     }
@@ -839,16 +849,16 @@ fn row_samples<'a>(
 /// Cr bands of `bw / 2` blocks.
 fn code_mcu_row<S: ByteSink>(
     bits: &mut BitWriter<'_, S>,
-    huff: &[HuffCodes; 4],
+    huff: &[[HuffCodes; 2]; 2],
     preds: &mut [i16; 3],
     luma: &[i16],
     chroma: Option<(&[i16], &[i16])>,
     bw: usize,
 ) {
-    let [ldc, lac, cdc, cac] = huff;
+    let [lh, ch] = huff;
     let Some((cb, cr)) = chroma else {
         for x in 0..bw {
-            bits.block(block(luma, x), &mut preds[0], ldc, lac);
+            bits.block(block(luma, x), &mut preds[0], lh);
         }
         return;
     };
@@ -856,11 +866,11 @@ fn code_mcu_row<S: ByteSink>(
     let (top, bottom) = luma.split_at(bw * 64);
     for x in 0..bw / 2 {
         for band in [top, bottom] {
-            bits.block(block(band, 2 * x), &mut preds[0], ldc, lac);
-            bits.block(block(band, 2 * x + 1), &mut preds[0], ldc, lac);
+            bits.block(block(band, 2 * x), &mut preds[0], lh);
+            bits.block(block(band, 2 * x + 1), &mut preds[0], lh);
         }
-        bits.block(block(cb, x), &mut preds[1], cdc, cac);
-        bits.block(block(cr, x), &mut preds[2], cdc, cac);
+        bits.block(block(cb, x), &mut preds[1], ch);
+        bits.block(block(cr, x), &mut preds[2], ch);
     }
 }
 
@@ -871,45 +881,28 @@ struct BandCoefs<'a> {
     masks: &'a [u64],
 }
 
-/// One MCU row using precomputed non-zero bitmasks from `fdct_quant_band_with_masks`.
+/// One MCU row using precomputed zig-zag coefficients and bitmasks from
+/// `fdct_quant_zigzag_band_with_masks`.
 fn code_mcu_row_with_masks<S: ByteSink>(
     bits: &mut BitWriter<'_, S>,
-    huff: &[HuffCodes; 4],
+    huff: &[[HuffCodes; 2]; 2],
     preds: &mut [i16; 3],
     luma: BandCoefs<'_>,
     chroma: Option<[BandCoefs<'_>; 2]>,
     bw: usize,
 ) {
-    let [ldc, lac, cdc, cac] = huff;
+    let [lh, ch] = huff;
     let Some([cb, cr]) = chroma else {
         for (x, &mask) in luma.masks.iter().enumerate().take(bw) {
-            bits.block_with_mask(block_arr(luma.coefs, x), mask, &mut preds[0], ldc, lac);
+            bits.block_zigzag_with_mask(block_arr(luma.coefs, x), mask, &mut preds[0], lh);
         }
         return;
     };
     let (top, bottom) = luma.coefs.split_at(bw * 64);
     let (top_m, bottom_m) = luma.masks.split_at(bw);
-    for x in 0..bw / 2 {
-        let x2 = 2 * x;
-        bits.block_with_mask(block_arr(top, x2), top_m[x2], &mut preds[0], ldc, lac);
-        bits.block_with_mask(
-            block_arr(top, x2 + 1),
-            top_m[x2 + 1],
-            &mut preds[0],
-            ldc,
-            lac,
-        );
-        bits.block_with_mask(block_arr(bottom, x2), bottom_m[x2], &mut preds[0], ldc, lac);
-        bits.block_with_mask(
-            block_arr(bottom, x2 + 1),
-            bottom_m[x2 + 1],
-            &mut preds[0],
-            ldc,
-            lac,
-        );
-        bits.block_with_mask(block_arr(cb.coefs, x), cb.masks[x], &mut preds[1], cdc, cac);
-        bits.block_with_mask(block_arr(cr.coefs, x), cr.masks[x], &mut preds[2], cdc, cac);
-    }
+    bits.zigzag_row_420(
+        lh, ch, preds, top, top_m, bottom, bottom_m, cb.coefs, cb.masks, cr.coefs, cr.masks, bw,
+    );
 }
 
 /// Block `i` of a band's coefficients as a fixed 64-element reference.
