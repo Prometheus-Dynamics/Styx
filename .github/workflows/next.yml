@@ -11,6 +11,10 @@ on:
   pull_request:
     branches:
       - dev
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   workflow_dispatch:
 
 concurrency:
@@ -20,6 +24,9 @@ concurrency:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@v5
       # The toolchain is rust-toolchain.toml's pin, with its components and targets, and the
@@ -98,6 +105,7 @@ jobs:
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends -o Dir::Cache::Archives="$HOME/apt-archives" \
+            clang mold \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-tools \
             libpipewire-0.3-dev libspa-0.2-dev libclang-dev \
             pipewire pipewire-bin wireplumber gstreamer1.0-pipewire dbus \
