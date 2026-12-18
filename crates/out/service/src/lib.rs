@@ -85,6 +85,7 @@ mod be_hub;
 #[path = "be_hub_stub.rs"]
 mod be_hub;
 mod claims;
+pub mod cli;
 pub mod config;
 pub mod control;
 mod isp;

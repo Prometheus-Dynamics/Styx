@@ -42,6 +42,7 @@
 
 mod cdr;
 mod channel;
+pub mod cli;
 mod clock;
 mod crc;
 mod error;

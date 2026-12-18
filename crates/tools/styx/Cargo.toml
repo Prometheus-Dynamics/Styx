@@ -1,0 +1,41 @@
+[package]
+autotests = false
+name = "styx"
+description = "Multicall Styx binary dispatching styx-service, styx-orion-bridge, and styx-record by argv[0] basename or subcommand."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "styx"
+path = "src/main.rs"
+
+[features]
+default = ["v4l2", "libcamera", "pisp", "soft", "simd", "aaa", "mcap-lz4"]
+v4l2 = ["styx-service/v4l2"]
+libcamera = ["styx-service/libcamera"]
+pisp = ["styx-service/pisp"]
+soft = ["styx-service/soft"]
+simd = ["styx-service/simd"]
+aaa = ["styx-service/aaa"]
+replay = ["styx-service/replay"]
+replay-png = ["styx-service/replay-png"]
+preview = ["styx-service/preview"]
+mcap-lz4 = ["styx-record/mcap-lz4"]
+
+[dependencies]
+styx-orion = { path = "../../out/orion", features = ["control"] }
+styx-record = { path = "../../tools/record", default-features = false }
+styx-service = { path = "../../out/service", default-features = false }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
