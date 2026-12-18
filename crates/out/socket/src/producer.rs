@@ -20,8 +20,8 @@ use styx_frame::{
 use crate::geometry::Geometry;
 use crate::state::{Carried, ProducerState, StateWriter};
 use crate::wire::{
-    ACK_LEN, FRAME_META_MAX, MAX_DESCRIPTORS, META_MAX, Offer, Record, VERSION, encode_entry,
-    encode_offer, encode_record, version_of,
+    ACK_LEN, MAX_DESCRIPTORS, META_MAX, Offer, Record, VERSION, encode_entry, encode_offer,
+    encode_record, version_of,
 };
 use crate::{SocketError, StreamEnd};
 
@@ -344,6 +344,8 @@ pub struct Producer<M = ()> {
     /// The tone sequence's low byte, stamped on each frame published ([`Producer::set_tone`]).
     tone_stamp: u8,
     geometry: Geometry,
+    /// Reusable staging buffer for ring entry metadata encoding (avoids per-frame stack zeroing).
+    meta_scratch: [u8; META_MAX],
     published: u64,
     dropped: u64,
     gone: u64,
@@ -472,6 +474,7 @@ impl<M> Producer<M> {
             state: StateWriter::create()?,
             tone_stamp: 0,
             geometry,
+            meta_scratch: [0_u8; META_MAX],
             published: 0,
             dropped: 0,
             gone: 0,
@@ -775,9 +778,6 @@ impl<M> Producer<M> {
     pub fn publish_with(&mut self, lease: FrameLease<M>, user: &[u8]) -> Result<u64, SocketError> {
         let index = lease.buffer_index();
         let entry = *lease.entry();
-        // Fast path: typical camera metadata (0 or 56 bytes) avoids zeroing the full 634-byte
-        // `META_MAX` buffer on every frame.
-        const SMALL_META: usize = FRAME_META_MAX + 2 + 64;
         if user.len() > crate::wire::USER_MAX {
             return Err(SocketError::Config("a frame's opaque metadata is too long"));
         }
@@ -786,17 +786,11 @@ impl<M> Producer<M> {
         lease.finish_cpu_write();
         let time = SampleTime::from_nanos(entry.timestamp_ns);
         let buffers = [BufferIndex(index as u32)];
-        let seq = if user.len() <= 64 {
-            let mut small = [0_u8; SMALL_META];
-            let len = encode_entry(&entry, self.tone_stamp, user, &mut small)
-                .ok_or(SocketError::Config("a frame's opaque metadata is too long"))?;
-            self.writer.publish(&buffers, time, &small[..len])?
-        } else {
-            let mut large = [0_u8; META_MAX];
-            let len = encode_entry(&entry, self.tone_stamp, user, &mut large)
-                .ok_or(SocketError::Config("a frame's opaque metadata is too long"))?;
-            self.writer.publish(&buffers, time, &large[..len])?
-        };
+        let len = encode_entry(&entry, self.tone_stamp, user, &mut self.meta_scratch)
+            .ok_or(SocketError::Config("a frame's opaque metadata is too long"))?;
+        let seq = self
+            .writer
+            .publish(&buffers, time, &self.meta_scratch[..len])?;
         if self.in_flight[index].replace(lease).is_none() {
             self.outstanding += 1;
         }

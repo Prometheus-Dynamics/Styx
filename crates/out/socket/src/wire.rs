@@ -228,26 +228,8 @@ pub(crate) fn encode_entry(
     Some(total)
 }
 
-/// The tone stamp [`encode_entry`] wrote (byte 23).
-pub(crate) fn decode_tone(bytes: &[u8]) -> u8 {
-    bytes.get(23).copied().unwrap_or(0)
-}
-
-/// The opaque part of a frame's entry, read back: the bytes a producer attached.
-pub(crate) fn decode_user(bytes: &[u8]) -> Option<&[u8]> {
-    let planes = usize::from(*bytes.get(22)?);
-    let at = HEADER + planes * PLANE;
-    let len = usize::from(u16::from_le_bytes(
-        bytes.get(at..at + USER_LEN)?.try_into().ok()?,
-    ));
-    if len > USER_MAX {
-        return None;
-    }
-    bytes.get(at + USER_LEN..at + USER_LEN + len)
-}
-
-/// What [`encode_meta`] wrote, read back. `None` for bytes this build does not understand.
-pub(crate) fn decode_meta(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts)> {
+/// Decodes the fixed header and plane layouts, returning `(id, format, layouts, tone_stamp, end_of_meta)`.
+fn decode_meta_parts(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts, u8, usize)> {
     if bytes.len() < HEADER {
         return None;
     }
@@ -259,7 +241,9 @@ pub(crate) fn decode_meta(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts)> {
     let height = NonZeroU32::new(read_u32(16)?)?;
     let range = range_from_code(bytes[21])?;
     let planes = usize::from(bytes[22]);
-    if planes > MAX_PLANES || bytes.len() < HEADER + planes * PLANE {
+    let tone_stamp = bytes[23];
+    let user_at = HEADER + planes * PLANE;
+    if planes > MAX_PLANES || bytes.len() < user_at {
         return None;
     }
     let mut items = [PlaneLayout::default(); MAX_PLANES];
@@ -279,6 +263,26 @@ pub(crate) fn decode_meta(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts)> {
         range,
     );
     format.set_color_byte(bytes[20]);
+    Some((id, format, layouts, tone_stamp, user_at))
+}
+
+/// Reads a frame's entry in one pass: `(id, format, layouts, tone_stamp, user)`.
+pub(crate) fn decode_entry(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts, u8, &[u8])> {
+    let (id, format, layouts, tone_stamp, user_at) = decode_meta_parts(bytes)?;
+    let user_len = usize::from(u16::from_le_bytes(
+        bytes.get(user_at..user_at + USER_LEN)?.try_into().ok()?,
+    ));
+    if user_len > USER_MAX {
+        return None;
+    }
+    let user = bytes.get(user_at + USER_LEN..user_at + USER_LEN + user_len)?;
+    Some((id, format, layouts, tone_stamp, user))
+}
+
+/// What [`encode_meta`] wrote, read back. `None` for bytes this build does not understand.
+#[cfg(test)]
+pub(crate) fn decode_meta(bytes: &[u8]) -> Option<(u64, MediaFormat, Layouts)> {
+    let (id, format, layouts, _, _) = decode_meta_parts(bytes)?;
     Some((id, format, layouts))
 }
 
@@ -374,5 +378,29 @@ mod tests {
         bytes[22] = (MAX_PLANES + 1) as u8;
         assert!(decode_meta(&bytes).is_none());
         assert!(decode_meta(&bytes[..10]).is_none());
+    }
+
+    #[test]
+    fn entry_round_trips_tone_and_user_bytes() {
+        let format = MediaFormat::new(
+            FourCc::NV12,
+            Resolution::new(640, 480).expect("resolution"),
+            ColorSpace::Bt709,
+            ColorRange::Limited,
+        );
+        let layouts =
+            styx_frame::packed_layouts(FourCc::NV12, 640, 480, None, None).expect("layouts");
+        let entry = FrameEntry::new(7, 999, format, layouts);
+        let user = b"sensor-ts=1234";
+        let mut out = [0_u8; META_MAX];
+        let len = encode_entry(&entry, 5, user, &mut out).expect("encodes entry");
+        let (id, decoded, planes, tone, decoded_user) =
+            decode_entry(&out[..len]).expect("decodes entry");
+        assert_eq!(id, 7);
+        assert_eq!(decoded, format);
+        assert_eq!(planes, layouts);
+        assert_eq!(tone, 5);
+        assert_eq!(decoded_user, user);
+        assert!(decode_entry(&out[..HEADER + 2 * PLANE]).is_none());
     }
 }

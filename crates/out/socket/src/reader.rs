@@ -1,6 +1,7 @@
 //! The reader: a process that takes the producer's frames in place.
 
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
@@ -21,8 +22,8 @@ use crate::geometry::Geometry;
 use crate::producer::peer_closed;
 use crate::state::{Carried, ProducerState, StateReader};
 use crate::wire::{
-    ACK_LEN, OFFER_LEN, Offer, RECORD_LEN, Record, USER_MAX, VERSION, decode_meta, decode_offer,
-    decode_record, decode_tone, decode_user, version_of,
+    ACK_LEN, OFFER_LEN, Offer, RECORD_LEN, Record, USER_MAX, VERSION, decode_entry, decode_offer,
+    decode_record, version_of,
 };
 use crate::{SocketError, StreamEnd};
 
@@ -150,9 +151,32 @@ pub struct Frame {
 
 /// The opaque bytes a producer attached to a frame, copied out of the ring entry (the ring's
 /// slot is not the reader's to keep).
+///
+/// Only `bytes[..len]` is initialized so admitting a frame never zero-initializes unused tail
+/// bytes of [`USER_MAX`].
 struct UserBytes {
     len: usize,
-    bytes: [u8; USER_MAX],
+    bytes: [MaybeUninit<u8>; USER_MAX],
+}
+
+impl UserBytes {
+    #[inline]
+    fn from_slice(src: &[u8]) -> Self {
+        let len = src.len();
+        debug_assert!(len <= USER_MAX);
+        let mut bytes = [MaybeUninit::uninit(); USER_MAX];
+        bytes[..len].copy_from_slice(
+            // SAFETY: `&[u8]` and `&[MaybeUninit<u8>]` have identical size, alignment, and layout.
+            unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<MaybeUninit<u8>>(), len) },
+        );
+        Self { len, bytes }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `UserBytes::from_slice` initializes `self.bytes[..self.len]` with `self.len <= USER_MAX`.
+        unsafe { core::slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>(), self.len) }
+    }
 }
 
 impl core::fmt::Debug for UserBytes {
@@ -181,7 +205,7 @@ impl Frame {
     /// The opaque bytes the producer attached to this frame ([`crate::Producer::publish_with`]),
     /// empty when it attached none. This crate does not read them.
     pub fn user(&self) -> &[u8] {
-        &self.user.bytes[..self.user.len]
+        self.user.as_slice()
     }
 
     /// The ring's sequence number of the frame's entry.
@@ -1014,20 +1038,13 @@ fn admit(
         meta,
         held,
     } = batch;
-    let decoded = decode_meta(meta);
-    let user = decode_user(meta);
-    let tone_stamp = decode_tone(meta);
     let index = held.buffer(0).filter(|_| held.len() == 1);
-    let (Some((id, format, layouts)), Some(user), Some(index)) = (decoded, user, index) else {
+    let (Some((id, format, layouts, tone_stamp, user)), Some(index)) = (decode_entry(meta), index)
+    else {
         counters.malformed += 1;
         return None;
     };
-    let mut bytes = [0_u8; USER_MAX];
-    bytes[..user.len()].copy_from_slice(user);
-    let user = UserBytes {
-        len: user.len(),
-        bytes,
-    };
+    let user = UserBytes::from_slice(user);
     let entry = FrameEntry::new(id, time.as_nanos(), format, layouts);
     let Ok(lease) = frames.acquire_at(index.0 as usize, entry) else {
         counters.malformed += 1;
