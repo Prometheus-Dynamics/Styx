@@ -5,13 +5,11 @@
 //! own thread, once per frame, and records how many allocations that thread made since the frame
 //! before: the stream's next frame, the status update and the outlet call all sit in that window.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::common::allocations;
 use lemnos_camera_sim::synth::SynthSensor;
 use lemnos_camera_sim::{Memory, Pace, Sim};
 use styx_controls::FrameMetadata;
@@ -19,50 +17,6 @@ use styx_frame::FrameLease;
 use styx_native_run::SystemClock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
 use styx_service::{Config, Deps, Listers, Outlet, Outlets, Service};
-
-thread_local! {
-    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
-}
-
-fn allocations() -> u64 {
-    ALLOCATIONS.try_with(Cell::get).unwrap_or(0)
-}
-
-fn count() {
-    let _ = ALLOCATIONS.try_with(|c| c.set(c.get() + 1));
-}
-
-struct Counting;
-
-// SAFETY: every call forwards to the system allocator with the same arguments; the only addition
-// is a thread-local counter, which does not allocate (it is const-initialised).
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
-        // SAFETY: the caller upholds GlobalAlloc's contract for `layout`; forwarded unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from this allocator with `layout`; forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count();
-        // SAFETY: `ptr` and `layout` are the caller's, and `new_size` is the caller's; forwarded.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        count();
-        // SAFETY: as for `alloc`.
-        unsafe { System.alloc_zeroed(layout) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
 
 /// The counts seen by the outlet, shared with the test. Plain atomics: the outlet allocates
 /// nothing on the frame path.

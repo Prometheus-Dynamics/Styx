@@ -7,15 +7,14 @@
 //! service. The policy's clock is the test's (a manual clock), so the switch, the retry delays and
 //! their cap are stepped, not waited for.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::common::{isp_allocations, track_isp_allocations};
 use lemnos_camera_sim::synth::SynthSensor;
 use lemnos_camera_sim::{Memory, Pace, Sim};
 use lemnos_client::{Client, RemoteCaller};
@@ -28,69 +27,6 @@ use styx_native_run::Clock;
 use styx_select::listing::{LibcameraLister, ListError, Listed, V4l2Lister};
 use styx_service::{Config, Deps, Discard, Listers, Service, camera_socket, isp_socket};
 use styx_socket::{IspActive, ReadError, Reader};
-
-// Allocations are counted per thread, and summed for the camera's ISP thread (named
-// `styx-isp:<camera>`) so its steady state can be asserted.
-thread_local! {
-    static ISP_THREAD: Cell<u8> = const { Cell::new(0) };
-    static IN_ALLOC: Cell<bool> = const { Cell::new(false) };
-}
-static ISP_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
-
-fn on_isp_thread() -> bool {
-    ISP_THREAD
-        .try_with(|state| {
-            if state.get() == 0 {
-                // Looked up once per thread, with this counter off while it runs.
-                let isp = IN_ALLOC.try_with(|busy| {
-                    busy.set(true);
-                    let named = std::thread::current()
-                        .name()
-                        .is_some_and(|n| n.starts_with("styx-isp:"));
-                    busy.set(false);
-                    named
-                });
-                state.set(if isp.unwrap_or(false) { 1 } else { 2 });
-            }
-            state.get() == 1
-        })
-        .unwrap_or(false)
-}
-
-fn count() {
-    if IN_ALLOC.try_with(Cell::get).unwrap_or(true) {
-        return;
-    }
-    if on_isp_thread() {
-        ISP_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
-struct Counting;
-
-// SAFETY: every call forwards to the system allocator with the same arguments; the only addition
-// is a count kept in const-initialised thread-locals and an atomic, which do not allocate.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count();
-        // SAFETY: the caller upholds GlobalAlloc's contract for `layout`; forwarded unchanged.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from this allocator with `layout`; forwarded unchanged.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count();
-        // SAFETY: `ptr` and `layout` are the caller's, and `new_size` is the caller's; forwarded.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
 
 const CAMERA: &str = "lemnos:cam0-sensor";
 /// The paced camera's first mode: 320x40 CSI-2 RAW10.
@@ -490,6 +426,7 @@ fn stop_back_end(socket: &Path) {
 
 #[test]
 fn the_processed_stream_on_the_simulated_back_end() {
+    let _isp_alloc = track_isp_allocations();
     back_end_frames_with_the_copy_counted_and_none_allocated();
     refusals_switch_to_soft_with_no_gap_and_tries_double_to_the_cap_then_switch_back();
     a_busy_back_end_starts_on_soft_and_pisp_alone_has_no_stream();
@@ -620,13 +557,13 @@ fn back_end_frames_with_the_copy_counted_and_none_allocated() {
     assert_eq!(reader.tone(), None);
 
     // Steady state: the ISP thread's allocations over 60 frames.
-    let before_alloc = ISP_ALLOCATIONS.load(Ordering::Relaxed);
+    let before_alloc = isp_allocations();
     let (start, before) = rig.snapshot();
     let before = before.expect("the pisp-be-input copy line");
     let made_before = made(&start);
     let start = field(&start, "isp_published").unwrap_or("-").to_string();
     let steady = take_while(&mut reader, 60, |_| false);
-    let after_alloc = ISP_ALLOCATIONS.load(Ordering::Relaxed);
+    let after_alloc = isp_allocations();
     let (line, after) = rig.snapshot();
     let after = after.expect("the pisp-be-input copy line");
     let passes = after.copies - before.copies;

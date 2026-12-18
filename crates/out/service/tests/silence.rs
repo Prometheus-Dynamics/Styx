@@ -66,7 +66,12 @@ impl Daemon {
             .tempdir()
             .expect("a scratch folder");
         let mut child = Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["sim_host", "--exact", "--nocapture", "--test-threads=1"])
+            .args([
+                &own_test("sim_host"),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(HOST_ENV, "1")
             .env("TMPDIR", dir.path())
             .stdin(Stdio::piped())
@@ -177,6 +182,13 @@ fn ask(control: &Path, line: &str) -> Vec<String> {
         if last {
             return out;
         }
+    }
+}
+
+fn own_test(name: &str) -> String {
+    match module_path!().split_once("::") {
+        Some((_, module)) => format!("{module}::{name}"),
+        None => name.to_string(),
     }
 }
 
@@ -573,6 +585,7 @@ fn a_camera_resumes_on_a_new_daemon_after_its_daemon_is_killed_or_stopped() {
     if std::env::var_os(HOST_ENV).is_some() {
         return;
     }
+    let _alone = alone();
     for ready in [false, true] {
         a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(Away::Killed, ready);
         a_camera_resumes_on_a_new_daemon_after_its_daemon_goes(Away::Stopped, ready);

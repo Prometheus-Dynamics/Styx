@@ -2,4 +2,8 @@
 # still gets the state of its own test. One per line: <path from the repo root> <reason>.
 # scripts/test-layout.py shared-state fails a flagged file not listed here (give it its own
 # [[test]] with the reason in Cargo.toml instead) and a line naming a file it does not flag.
+crates/out/service/tests/aaa.rs reads process-wide ISP-thread allocations and backtrace records under an exclusive guard, and nextest runs each test in its own process
+crates/out/service/tests/be_fairness.rs shares the PiSP back-end copy counter with isp/aaa under an exclusive guard, and nextest runs each test in its own process
+crates/out/service/tests/isp.rs reads process-wide ISP-thread allocations under an exclusive guard, and nextest runs each test in its own process
+crates/out/service/tests/silence.rs reads /proc/self/fd under its per-test mutex, and nextest runs each test in its own process
 crates/out/service/tests/socket_access.rs reads the process's own uid, gid and groups from /proc/self/status, which no test changes

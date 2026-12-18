@@ -90,6 +90,7 @@ fn count_frames(reader: &mut Reader, stop: &AtomicBool, counter: &AtomicU64) {
 
 #[test]
 fn dual_cameras_share_pisp_back_end_fairly_and_pausing_cam1_holds_cam0_rate() {
+    let _isp_guard = crate::common::isp_exclusive();
     let make_sensor = || {
         SynthSensor::default()
             .modes(vec![SynthMode::new(64, 64, 60_000)])
@@ -275,6 +276,7 @@ fn dual_cameras_share_pisp_back_end_fairly_and_pausing_cam1_holds_cam0_rate() {
 
 #[test]
 fn identity_mismatch_and_busy_job_ends_do_not_drop_the_pisp_stream() {
+    let _isp_guard = crate::common::isp_exclusive();
     use styx_format::{ColorRange, ColorSpace, FourCc, MediaFormat, Resolution};
     use styx_frame::{BufferSize, FrameEntry, FramePool, packed_layouts};
     use styx_pisp::pisp::format::{compute_stride_align, formats};
@@ -499,6 +501,7 @@ fn assert_within_pct(label: &str, before: f64, after: f64, pct: f64) {
 
 #[test]
 fn shared_back_end_tdn_toggle_preserves_warm_3a_without_stuck_digital_gain() {
+    let _isp_guard = crate::common::isp_exclusive();
     let make_sensor = || {
         SynthSensor::default()
             .modes(vec![SynthMode::new(64, 64, 60_000)])
