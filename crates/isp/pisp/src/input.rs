@@ -229,7 +229,7 @@ pub fn fill_with_stats<M, N>(
     raw: &FrameLease<M>,
     dst: &mut FrameLease<N>,
     row: &mut [u16],
-    mut stats: Option<&mut BayerStats>,
+    stats: Option<&mut BayerStats>,
 ) -> Result<(usize, usize), PispError> {
     let width = raw.format().resolution.width.get() as usize;
     let height = raw.format().resolution.height.get() as usize;
@@ -242,7 +242,7 @@ pub fn fill_with_stats<M, N>(
     let mut out = dst
         .write()
         .ok_or_else(|| PispError::Job("the input buffer is not writable".into()))?;
-    let mut to = out
+    let to = out
         .plane(0)
         .ok_or_else(|| PispError::Job("the input buffer has no plane".into()))?;
     let short = || PispError::Job("a row runs past its buffer".into());
@@ -256,43 +256,69 @@ pub fn fill_with_stats<M, N>(
             "the scratch row is shorter than the frame".into(),
         ));
     }
-    for y in 0..height {
-        let a = from.row_bytes(y, row_in).ok_or_else(short)?;
-        let b = to.row_bytes_mut(y, row_out).ok_or_else(short)?;
-        let counted = stats.as_deref().filter(|s| s.wants(y)).is_some();
-        match form {
-            InputForm::Bayer8 => {
-                // The back end reads 16-bit samples in the top bits (`(u16::from(v) << 8)` in
-                // little-endian is `[0, v]`, widened via NEON zip1/zip2 or AVX2/SSE2).
-                styx_simd::isp::widen_u8_hi_row(a, b, width);
-                // Counted from the 8-bit bytes as they are: no second read of the widened row.
-                if counted && let Some(s) = stats.as_deref_mut() {
-                    s.add_row_u8(y, &a[..width]);
-                }
-                continue;
-            }
-            InputForm::Bayer16 => {
-                b.copy_from_slice(a);
-                if counted {
-                    for (v, pair) in row[..width].iter_mut().zip(a.as_chunks::<2>().0) {
-                        *v = u16::from_le_bytes(*pair);
+    if height > 0 {
+        if from.stride < row_in
+            || from.data.len() < (height - 1) * from.stride + row_in
+            || to.stride < row_out
+            || to.data.len() < (height - 1) * to.stride + row_out
+        {
+            return Err(short());
+        }
+        let from_data = from.data;
+        let from_stride = from.stride;
+        let to_data = &mut *to.data;
+        let to_stride = to.stride;
+        match stats {
+            None => {
+                for y in 0..height {
+                    let a = &from_data[y * from_stride..y * from_stride + row_in];
+                    let b = &mut to_data[y * to_stride..y * to_stride + row_out];
+                    match form {
+                        InputForm::Bayer8 => {
+                            styx_simd::isp::widen_u8_hi_row(a, b, width);
+                        }
+                        InputForm::Bayer16 => {
+                            b.copy_from_slice(a);
+                        }
+                        InputForm::Raw10Unpacked => {
+                            styx_simd::isp::unpack_raw10_hi_le_row(a, b, width);
+                        }
                     }
                 }
             }
-            InputForm::Raw10Unpacked => {
-                if counted {
-                    styx_simd::isp::unpack_raw10_row(a, row, width);
-                    styx_simd::isp::shl_u16_le_row(row, b, 6, width);
-                } else {
-                    // Single fused SIMD pass straight into the PiSP input buffer (skips the
-                    // intermediate `row` buffer completely on uncounted rows).
-                    styx_simd::isp::unpack_raw10_hi_le_row(a, b, width);
-                    continue;
+            Some(s) => {
+                for y in 0..height {
+                    let a = &from_data[y * from_stride..y * from_stride + row_in];
+                    let b = &mut to_data[y * to_stride..y * to_stride + row_out];
+                    let counted = s.wants(y);
+                    match form {
+                        InputForm::Bayer8 => {
+                            styx_simd::isp::widen_u8_hi_row(a, b, width);
+                            if counted {
+                                s.add_row_u8(y, &a[..width]);
+                            }
+                        }
+                        InputForm::Bayer16 => {
+                            b.copy_from_slice(a);
+                            if counted {
+                                for (v, pair) in row[..width].iter_mut().zip(a.as_chunks::<2>().0) {
+                                    *v = u16::from_le_bytes(*pair);
+                                }
+                                s.add_row(y, &row[..width]);
+                            }
+                        }
+                        InputForm::Raw10Unpacked => {
+                            if counted {
+                                styx_simd::isp::unpack_raw10_row(a, row, width);
+                                styx_simd::isp::shl_u16_le_row(row, b, 6, width);
+                                s.add_row(y, &row[..width]);
+                            } else {
+                                styx_simd::isp::unpack_raw10_hi_le_row(a, b, width);
+                            }
+                        }
+                    }
                 }
             }
-        }
-        if counted && let Some(s) = stats.as_deref_mut() {
-            s.add_row(y, &row[..width]);
         }
     }
     let (read, written) = (row_in * height, row_out * height);

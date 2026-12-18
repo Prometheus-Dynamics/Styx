@@ -124,6 +124,9 @@ pub struct LiveIsp<M = ()> {
     last_config: usize,
     /// Number of times a config buffer was written and DMA-synced.
     config_writes: u64,
+    /// Precomputed `FrameEntry` format/layouts for config DMA buffer writes.
+    config_format: MediaFormat,
+    config_layouts: Layouts,
     flights: Vec<Flight<M>>,
     input_busy: Vec<bool>,
     output_busy: [Vec<bool>; 2],
@@ -298,6 +301,16 @@ impl<M> LiveIsp<M> {
             0
         };
         isp.start().map_err(|e| setup(format!("start: {e:?}")))?;
+        let config_layouts = Layouts::new(&[PlaneLayout::new(
+            0,
+            BeTilesConfig::SIZE,
+            BeTilesConfig::SIZE,
+        )])
+        .ok_or_else(|| setup("config layout".to_string()))?;
+        let config_format = MediaFormat::with_defaults(
+            FourCc::GREY,
+            Resolution::new(BeTilesConfig::SIZE as u32, 1).expect("non-empty"),
+        );
         let output_media = [geometry.outputs[0].media, geometry.outputs[1].media];
         Ok(Self {
             isp,
@@ -313,7 +326,9 @@ impl<M> LiveIsp<M> {
             config_gen: [None; CONFIG_BUFFERS],
             last_config: 0,
             config_writes: 0,
-            flights: Vec::new(),
+            config_format,
+            config_layouts,
+            flights: Vec::with_capacity(CONFIG_BUFFERS),
             input_busy: vec![false; input_buffers],
             output_busy: [vec![false; out_buffers[0]], vec![false; out_buffers[1]]],
             timeout,
@@ -600,7 +615,7 @@ impl<M> LiveIsp<M> {
         };
         self.input_media = Some(MediaFormat::with_defaults(content, raw.resolution));
         self.raw_format = Some(*raw);
-        self.row = vec![0; raw.resolution.width.get() as usize];
+        self.row.resize(raw.resolution.width.get() as usize, 0);
         self.form = Some(form);
         Ok(form)
     }
@@ -742,9 +757,16 @@ impl<M> LiveIsp<M> {
             this.starved += 1;
             PispError::Busy(why)
         };
-        let Some(fallback_config) =
-            (0..CONFIG_BUFFERS).find(|c| !self.flights.iter().any(|f| f.config == *c))
-        else {
+        if self.flights.len() >= CONFIG_BUFFERS {
+            return Err(starve(self, "both config buffers are in flight"));
+        }
+        let mut cfg_busy = [false; CONFIG_BUFFERS];
+        for f in &self.flights {
+            if f.config < CONFIG_BUFFERS {
+                cfg_busy[f.config] = true;
+            }
+        }
+        let Some(fallback_config) = (0..CONFIG_BUFFERS).find(|&c| !cfg_busy[c]) else {
             return Err(starve(self, "both config buffers are in flight"));
         };
         let Some(input) = (0..self.input_busy.len())
@@ -761,22 +783,16 @@ impl<M> LiveIsp<M> {
             };
             *slot = free;
         }
-        if self.flights.len() >= CONFIG_BUFFERS {
-            return Err(starve(self, "both config buffers are in flight"));
-        }
         // Build or reuse the cached BeTilesConfig, then prefer a free config DMA buffer that
         // already holds this exact generation (config buffers are read-only to Lemnos/PiSP). On a
         // miss, prefer an unused or non-MRU free buffer so alternating dual cameras keep both
         // config DMA buffers warm without evicting each other.
         self.builder.update(settings, exposure)?;
         let generation = self.builder.config_generation();
-        let is_free_cfg = |c: usize| !self.flights.iter().any(|f| f.config == c);
         let config = (0..CONFIG_BUFFERS)
-            .find(|&c| self.config_gen[c] == Some(generation) && is_free_cfg(c))
-            .or_else(|| {
-                (0..CONFIG_BUFFERS).find(|&c| self.config_gen[c].is_none() && is_free_cfg(c))
-            })
-            .or_else(|| (0..CONFIG_BUFFERS).find(|&c| c != self.last_config && is_free_cfg(c)))
+            .find(|&c| !cfg_busy[c] && self.config_gen[c] == Some(generation))
+            .or_else(|| (0..CONFIG_BUFFERS).find(|&c| !cfg_busy[c] && self.config_gen[c].is_none()))
+            .or_else(|| (0..CONFIG_BUFFERS).find(|&c| !cfg_busy[c] && c != self.last_config))
             .unwrap_or(fallback_config);
         if self.config_gen[config] != Some(generation) {
             self.config_gen[config] = None;
@@ -785,11 +801,18 @@ impl<M> LiveIsp<M> {
             self.config_writes += 1;
         }
         self.last_config = config;
-        let lent_source = self.upstreams.iter().enumerate().find_map(|(src, pool)| {
-            pool.as_ref()
-                .is_some_and(|upstream| raw.is_of(upstream))
-                .then_some(src as u8)
-        });
+        let lent_source = (self.lent_sources > 0)
+            .then(|| {
+                self.upstreams[..usize::from(self.lent_sources)]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(src, pool)| {
+                        pool.as_ref()
+                            .is_some_and(|upstream| raw.is_of(upstream))
+                            .then_some(src as u8)
+                    })
+            })
+            .flatten();
         let lend = lent_source.is_some();
         if !lend {
             // The raw frame, copied into the input buffer: the one copy the sequence needs.
@@ -971,56 +994,61 @@ impl<M> LiveIsp<M> {
         if self.flights.is_empty() {
             return Ok(None);
         }
+        if let Some(done) = self.take_done() {
+            return Ok(Some(Ended::Done(done)));
+        }
         let wall = Instant::now();
         let started = self.clock.as_ref().map(|now| now());
         let mut looks = 0u32;
         loop {
-            if let Some(done) = self.take_done() {
+            if looks > 0
+                && let Some(done) = self.take_done()
+            {
                 return Ok(Some(Ended::Done(done)));
             }
-            looks = looks.wrapping_add(1);
-            let late = match (&self.clock, started) {
-                // The clock is read one look in `CLOCK_EVERY` (a look waits up to 2 ms, so the
-                // timeout is kept within 8 ms), and the wall cap one look in `WALL_CAP_EVERY`.
-                (Some(now), Some(started)) => {
-                    (looks.is_multiple_of(CLOCK_EVERY)
-                        && now().saturating_sub(started) >= self.timeout)
-                        || (looks.is_multiple_of(WALL_CAP_EVERY) && wall.elapsed() >= WALL_CAP)
-                }
-                _ => wall.elapsed() >= self.timeout,
-            };
-            if late {
-                return Err(self.stalled());
-            }
-            self.post_owed_copies()?;
-            let wait0 = if self.flights.iter().any(|f| f.done[0].is_none()) {
-                POLL
-            } else {
-                Duration::ZERO
-            };
-            match self.outputs[0]
-                .next_completion(wait0)
-                .map_err(|e| PispError::Sink(format!("output 0: {e}")))?
-            {
-                Some(Completion::Frame(held)) => self.complete(0, held)?,
-                Some(Completion::JobEnded { identity, reason }) => {
-                    if let Some(refused) = self.job_ended(identity, reason)? {
-                        return Ok(Some(refused));
+            if looks > 0 || self.timeout.is_zero() {
+                let late = match (&self.clock, started) {
+                    // The clock is read one look in `CLOCK_EVERY` (a look waits up to 2 ms, so the
+                    // timeout is kept within 8 ms), and the wall cap one look in `WALL_CAP_EVERY`.
+                    (Some(now), Some(started)) => {
+                        (looks.is_multiple_of(CLOCK_EVERY)
+                            && now().saturating_sub(started) >= self.timeout)
+                            || (looks.is_multiple_of(WALL_CAP_EVERY) && wall.elapsed() >= WALL_CAP)
                     }
-                }
-                None => {}
-            }
-            let wait1 =
-                if !self.flights.is_empty() && !self.flights.iter().any(|f| f.done[0].is_none()) {
-                    POLL
-                } else {
-                    Duration::ZERO
+                    _ => wall.elapsed() >= self.timeout,
                 };
-            if let Some(held) = self.outputs[1]
-                .wait(wait1)
-                .map_err(|e| PispError::Sink(format!("output 1: {e}")))?
-            {
-                self.complete(1, held)?;
+                if late {
+                    return Err(self.stalled());
+                }
+            }
+            looks = looks.wrapping_add(1);
+            self.post_owed_copies()?;
+            if self.flights.iter().any(|f| f.done[0].is_none()) {
+                match self.outputs[0]
+                    .next_completion(POLL)
+                    .map_err(|e| PispError::Sink(format!("output 0: {e}")))?
+                {
+                    Some(Completion::Frame(held)) => self.complete(0, held)?,
+                    Some(Completion::JobEnded { identity, reason }) => {
+                        if let Some(refused) = self.job_ended(identity, reason)? {
+                            return Ok(Some(refused));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            if self.flights.iter().any(|f| f.done[1].is_none()) {
+                let wait1 = if self.flights.iter().any(|f| f.done[0].is_none()) {
+                    Duration::ZERO
+                } else {
+                    POLL
+                };
+                if let Some(held) = self.outputs[1]
+                    .wait(wait1)
+                    .map_err(|e| PispError::Sink(format!("output 1: {e}")))?
+                {
+                    self.complete(1, held)?;
+                }
             }
         }
     }
@@ -1123,17 +1151,7 @@ impl<M> LiveIsp<M> {
 
     /// Writes the configuration the builder holds into config buffer `config`.
     fn write_config(&mut self, config: usize, identity: u64) -> Result<(), PispError> {
-        let layouts = Layouts::new(&[PlaneLayout::new(
-            0,
-            BeTilesConfig::SIZE,
-            BeTilesConfig::SIZE,
-        )])
-        .ok_or_else(|| setup("config layout".to_string()))?;
-        let format = MediaFormat::with_defaults(
-            FourCc::GREY,
-            Resolution::new(BeTilesConfig::SIZE as u32, 1).expect("non-empty"),
-        );
-        let entry = FrameEntry::new(identity, 0, format, layouts);
+        let entry = FrameEntry::new(identity, 0, self.config_format, self.config_layouts);
         let mut lease = self
             .config
             .pool()
@@ -1160,12 +1178,6 @@ impl<M> LiveIsp<M> {
         raw: &FrameLease<M>,
         external_stats: Option<Option<&mut BayerStats>>,
     ) -> Result<(), PispError> {
-        let entry = FrameEntry::new(
-            identity,
-            raw.timestamp_ns(),
-            *raw.format(),
-            self.input_layouts,
-        );
         if let (Some(form), Some(media)) = (self.form, self.input_media) {
             let entry = FrameEntry::new(identity, raw.timestamp_ns(), media, self.input_layouts);
             let mut dst = self
@@ -1190,6 +1202,12 @@ impl<M> LiveIsp<M> {
             self.input_copies += 1;
             return Ok(());
         }
+        let entry = FrameEntry::new(
+            identity,
+            raw.timestamp_ns(),
+            *raw.format(),
+            self.input_layouts,
+        );
         let mut dst = self
             .input
             .pool()

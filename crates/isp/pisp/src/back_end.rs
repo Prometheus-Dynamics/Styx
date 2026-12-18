@@ -6,7 +6,9 @@
 //! template holds no heap), and prepared into the builder's own config buffer, so a frame after
 //! the first allocates nothing here.
 
-use styx_aaa::{Pwl, SharpenParams};
+use std::sync::LazyLock;
+
+use styx_aaa::{LensShading, Pwl, SharpenParams};
 use styx_format::{ColorRange, ColorSpace, MediaFormat};
 use styx_frame::Layouts;
 use styx_settings::IspSettings;
@@ -18,7 +20,7 @@ use styx_lemnos::pisp::be::lsc::{pack_lut, resample_table};
 use styx_lemnos::pisp::be::{BackEnd, BeCacExtra, SplitJobs, split_tiles};
 use styx_lemnos::pisp::format::compute_stride_align;
 use styx_lemnos::pisp::uapi::{
-    BayerOrder, BeCdnConfig, BeCropConfig, BeDpcConfig, BeGeqConfig, BeLscExtra,
+    BayerOrder, BeCdnConfig, BeCropConfig, BeDpcConfig, BeGeqConfig, BeLscConfig, BeLscExtra,
     BeOutputFormatConfig, BeResampleExtra, BeSdnConfig, BeSharpenConfig, BeTdnConfig,
     BeTilesConfig, Branch, ImageFormatConfig, rgb_enable,
 };
@@ -168,6 +170,36 @@ fn same_be_settings(a: &IspSettings, b: &IspSettings) -> bool {
         && a.outputs == b.outputs
 }
 
+/// Copies only the fields read by [`same_be_settings`] and [`apply`], skipping
+/// `histogram_weights` and `flicker_bands` so they never allocate in the config cache.
+fn clone_be_settings_from(dst: &mut IspSettings, src: &IspSettings) {
+    dst.from_frame = src.from_frame;
+    dst.black_level = src.black_level;
+    dst.black_channels = src.black_channels;
+    dst.wb = src.wb;
+    dst.digital_gain = src.digital_gain;
+    dst.flicker = src.flicker;
+    dst.ccm = src.ccm;
+    dst.gamma.clone_from(&src.gamma);
+    dst.lens_shading.clone_from(&src.lens_shading);
+    dst.denoise = src.denoise;
+    dst.sharpen = src.sharpen;
+    dst.outputs.clone_from(&src.outputs);
+}
+
+static DEFAULT_GAMMA_POINTS: LazyLock<[(u32, u32); 65]> = LazyLock::new(|| {
+    let to16 = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u32;
+    std::array::from_fn(|i| {
+        let x = (f64::from(i as u32) / 64.0).powi(2);
+        let y = if x <= 0.003_130_8 {
+            12.92 * x
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        };
+        (to16(x), to16(y))
+    })
+});
+
 /// Two-entry config cache so dual-camera stereo sharing one PiSP back end keeps both cameras'
 /// steady-state [`BeTilesConfig`] hot without thrashing on alternating jobs.
 const CACHE_SLOTS: usize = 2;
@@ -213,6 +245,8 @@ pub struct BackEndBuilder {
     gamma: Vec<(u32, u32)>,
     /// The settings the last [`Self::update`] left out of the frame.
     left_out: LeftOut,
+    /// Cached resampled/packed lens-shading table so WB/exposure/gamma updates skip `resample_table`.
+    last_lsc: Option<(LensShading, BeLscConfig)>,
     /// True when `geometry.bayer == BayerOrder::Greyscale`: suppresses colour-only blocks
     /// (demosaic, false colour, GEQ, CDN), locks neutral WB gains and identity CCM.
     monochrome: bool,
@@ -277,6 +311,11 @@ impl BackEndBuilder {
             }
             be.set_max_stripe_height(line.saturating_sub(STRIPE_MARGIN));
         }
+        // Pre-populate the default sRGB gamma curve on the template so `s.gamma.is_none()`
+        // frames skip recomputing 65 `powf` calls on every config cache miss.
+        be.set_gamma_curve(&*DEFAULT_GAMMA_POINTS);
+        let rgb = be.config().global.rgb_enables | rgb_enable::GAMMA;
+        be.config_mut().global.rgb_enables = rgb;
         let template = be;
         let mut cache = [CachedConfig::empty(), CachedConfig::empty()];
         template
@@ -295,6 +334,7 @@ impl BackEndBuilder {
             tdn_last: None,
             gamma: Vec::with_capacity(65),
             left_out: LeftOut::default(),
+            last_lsc: None,
             monochrome: geometry.bayer == BayerOrder::Greyscale,
             #[cfg(test)]
             builds: 0,
@@ -375,7 +415,13 @@ impl BackEndBuilder {
             }
         }
         let mut be = self.template.clone();
-        let left_out = match apply(&mut be, settings, &mut self.gamma, self.monochrome) {
+        let left_out = match apply(
+            &mut be,
+            settings,
+            &mut self.gamma,
+            &mut self.last_lsc,
+            self.monochrome,
+        ) {
             Ok(left_out) => left_out,
             Err(e) => {
                 self.tdn_last = before;
@@ -410,10 +456,10 @@ impl BackEndBuilder {
         }
         let slot = &mut self.cache[target];
         slot.left_out = left_out;
-        match &mut slot.settings {
-            Some(cached) => cached.clone_from(settings),
-            None => slot.settings = Some(settings.clone()),
-        }
+        let cached = slot
+            .settings
+            .get_or_insert_with(|| IspSettings::neutral(0.0));
+        clone_be_settings_from(cached, settings);
         slot.tdn = Some(tdn_key);
         slot.generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
@@ -465,6 +511,7 @@ fn apply(
     be: &mut BackEnd,
     s: &IspSettings,
     gamma: &mut Vec<(u32, u32)>,
+    last_lsc: &mut Option<(LensShading, BeLscConfig)>,
     monochrome: bool,
 ) -> Result<LeftOut, PispError> {
     let mut left_out = LeftOut::default();
@@ -509,16 +556,32 @@ fn apply(
     }
     .map_err(|e| PispError::Config(format!("sharpen: {e}")))?;
     if let Some(ls) = &s.lens_shading {
-        let (w, h) = (ls.width as usize, ls.height as usize);
-        let lsc =
-            |t: &[f64]| resample_table(t, w, h).map_err(|e| PispError::Config(format!("{e}")));
-        let table = if monochrome {
-            let g = lsc(&ls.g)?;
-            [g, g, g]
+        let cached_lut = last_lsc
+            .as_ref()
+            .filter(|(prev, _)| prev == ls)
+            .map(|(_, cfg)| cfg);
+        if let Some(cfg) = cached_lut {
+            be.set_lsc(*cfg, BeLscExtra::default());
         } else {
-            [lsc(&ls.r)?, lsc(&ls.g)?, lsc(&ls.b)?]
-        };
-        be.set_lsc(pack_lut(&table), BeLscExtra::default());
+            let (w, h) = (ls.width as usize, ls.height as usize);
+            let lsc =
+                |t: &[f64]| resample_table(t, w, h).map_err(|e| PispError::Config(format!("{e}")));
+            let table = if monochrome {
+                let g = lsc(&ls.g)?;
+                [g, g, g]
+            } else {
+                [lsc(&ls.r)?, lsc(&ls.g)?, lsc(&ls.b)?]
+            };
+            let cfg = pack_lut(&table);
+            match last_lsc {
+                Some((prev, prev_cfg)) => {
+                    prev.clone_from(ls);
+                    *prev_cfg = cfg;
+                }
+                None => *last_lsc = Some((ls.clone(), cfg)),
+            }
+            be.set_lsc(cfg, BeLscExtra::default());
+        }
     }
     if monochrome {
         let dg = s.digital_gain * s.flicker;
@@ -529,21 +592,20 @@ fn apply(
         be.set_wb_gains(g[0], g[1], g[2]);
         be.set_ccm(s.ccm);
     }
-    fill_gamma_points(s.gamma.as_ref(), gamma);
-    be.set_gamma_curve(gamma);
-    // Lemnos's `prepare_into` refuses an all-zero gamma LUT as an unconfigured block. When
-    // brightness/contrast collapses the whole curve to black (for example `brightness = -1.0`),
-    // raise the final knot by 1 LSB on the 16-bit scale (still 0 in 8-bit) with matching slope
-    // from the previous knot so the curve stays monotonic and valid while outputting black.
-    let lut = &mut be.config_mut().gamma.lut;
-    if lut.iter().all(|&v| v == 0) {
-        let last = lut.len() - 1;
-        lut[last - 1] |= 1 << 16;
-        lut[last] = 1;
+    if let Some(curve) = s.gamma.as_ref().filter(|p| p.points().len() >= 2) {
+        fill_gamma_points(Some(curve), gamma);
+        be.set_gamma_curve(gamma);
+        // Lemnos's `prepare_into` refuses an all-zero gamma LUT as an unconfigured block. When
+        // brightness/contrast collapses the whole curve to black (for example `brightness = -1.0`),
+        // raise the final knot by 1 LSB on the 16-bit scale (still 0 in 8-bit) with matching slope
+        // from the previous knot so the curve stays monotonic and valid while outputting black.
+        let lut = &mut be.config_mut().gamma.lut;
+        if lut.iter().all(|&v| v == 0) {
+            let last = lut.len() - 1;
+            lut[last - 1] |= 1 << 16;
+            lut[last] = 1;
+        }
     }
-    // The tone curve is always on: the library's template leaves its block enable off.
-    let rgb = be.config().global.rgb_enables | rgb_enable::GAMMA;
-    be.config_mut().global.rgb_enables = rgb;
     Ok(left_out)
 }
 
@@ -652,15 +714,7 @@ pub fn fill_gamma_points(curve: Option<&Pwl>, points: &mut Vec<(u32, u32)>) {
         Some(p) if p.points().len() >= 2 => {
             points.extend(p.points().iter().map(|&(x, y)| (to16(x), to16(y))));
         }
-        _ => points.extend((0..=64).map(|i| {
-            let x = (f64::from(i) / 64.0).powi(2);
-            let y = if x <= 0.003_130_8 {
-                12.92 * x
-            } else {
-                1.055 * x.powf(1.0 / 2.4) - 0.055
-            };
-            (to16(x), to16(y))
-        })),
+        _ => points.extend_from_slice(&*DEFAULT_GAMMA_POINTS),
     }
 }
 
@@ -992,5 +1046,60 @@ mod gamma_tests {
             builder.builds, 2,
             "two alternating cameras on one shared PiSP back end must not thrash config cache"
         );
+    }
+
+    #[test]
+    fn lsc_cache_and_default_gamma_preserve_prepared_config_bytes() {
+        use styx_lemnos::pisp::uapi::Wire as _;
+
+        let mut input = ImageFormatConfig {
+            width: 320,
+            height: 240,
+            format: styx_lemnos::pisp::format::formats::BAYER16,
+            stride: 0,
+            stride2: 0,
+        };
+        compute_stride_align(&mut input, 64);
+        let out = |w, h| Output {
+            media: MediaFormat::new(
+                FourCc::NV12,
+                Resolution::new(w, h).unwrap(),
+                ColorSpace::Bt601,
+                ColorRange::Full,
+            ),
+            stride_align: 16,
+        };
+        let geometry = Geometry {
+            input,
+            bayer: BayerOrder::Rggb,
+            outputs: [out(320, 240), out(160, 120)],
+            tdn: None,
+            slice_at: None,
+        };
+        let mut cached = BackEndBuilder::new(&geometry).expect("cached builder");
+        let mut fresh = BackEndBuilder::new(&geometry).expect("fresh builder");
+
+        let mut s = IspSettings::neutral(0.0625);
+        s.lens_shading = Some(LensShading {
+            width: 4,
+            height: 4,
+            r: vec![1.2; 16],
+            g: vec![1.0; 16],
+            b: vec![1.3; 16],
+            generation: 1,
+        });
+        s.histogram_weights = Some(styx_aaa::ZoneGrid::new(4, 4));
+
+        // First call populates `last_lsc`; second call changes `wb` (cache miss, LSC cache hit).
+        cached.update(&s, 0.0).expect("populate");
+        s.wb = [1.5, 1.0, 1.7];
+        cached.update(&s, 0.0).expect("wb miss with lsc hit");
+        fresh.update(&s, 0.0).expect("fresh build");
+
+        let mut got = vec![0u8; BeTilesConfig::SIZE];
+        let mut want = vec![0u8; BeTilesConfig::SIZE];
+        cached.config().write_to(&mut got).expect("write cached");
+        fresh.config().write_to(&mut want).expect("write fresh");
+        assert_eq!(got, want);
     }
 }
