@@ -91,9 +91,11 @@ pub(super) unsafe fn front(
 ) {
     let bl = lanes16([black[0], black[1], black[0], black[1]]);
     let sh = lanes16([shift as u16; 4]);
-    // SAFETY: per the module.
+    let k = [bl, bl, sh, sh];
+    // SAFETY: per the module; `k` holds `d28..d31` loaded before the loop.
     unsafe {
         neon!([
+            "vld1.64 {{d28, d29, d30, d31}}, [{k}]",
             "vmvn.i16 q8, #0xF000",
         ], [
             "vld1.16 {{d0, d1}}, [{r}]",
@@ -110,8 +112,8 @@ pub(super) unsafe fn front(
         r = inout(reg) row.as_mut_ptr() => _,
         g = inout(reg) gains.as_ptr() => _,
         n = inout(reg) steps => _,
-        inout("d28") bl => _, inout("d29") bl => _,
-        inout("d30") sh => _, inout("d31") sh => _);
+        k = in(reg) k.as_ptr(),
+        out("d28") _, out("d29") _, out("d30") _, out("d31") _);
     }
 }
 
@@ -139,9 +141,10 @@ pub(super) unsafe fn demosaic_bilinear(
     let [r, g, b] = out;
     let (xo, yo) = xy(r, b, kind);
     let mask = green_mask(kind);
+    let k = [mask, mask];
     // SAFETY: per the module; each step reads columns -1..=8 of its block.
     unsafe {
-        neon!([], [
+        neon!(["vld1.64 {{d30, d31}}, [{k}]"], [
             "vld1.16 {{d0, d1}}, [{up}]",
             "add {up}, {up}, #2",
             "vld1.16 {{d2, d3}}, [{up}]",
@@ -185,7 +188,8 @@ pub(super) unsafe fn demosaic_bilinear(
         x = inout(reg) xo.as_mut_ptr() => _,
         y = inout(reg) yo.as_mut_ptr() => _,
         n = inout(reg) steps => _,
-        inout("d30") mask => _, inout("d31") mask => _);
+        k = in(reg) k.as_ptr(),
+        out("d30") _, out("d31") _);
     }
 }
 
@@ -201,10 +205,12 @@ pub(super) unsafe fn demosaic_mhc(
     let mask = green_mask(kind);
     // The kernel weights, for by-lane multiplies from d6 and d7.
     let (k0, k1) = (lanes16([10, 8, 2, 4]), lanes16([12, 3, 0, 0]));
+    let k = [k0, k1, mask, mask];
     // SAFETY: per the module; each step reads columns -2..=9 of its block (the outer rows only
     // column 0..=7, the inner ones -1..=8).
     unsafe {
         neon!([
+            "vld1.64 {{d28, d29, d30, d31}}, [{k}]",
             "vmov d6, d28",
             "vmov d7, d29",
             "vmvn.i16 q13, #0xF000",
@@ -307,8 +313,8 @@ pub(super) unsafe fn demosaic_mhc(
         x = inout(reg) xo.as_mut_ptr() => _,
         y = inout(reg) yo.as_mut_ptr() => _,
         n = inout(reg) steps => _,
-        inout("d28") k0 => _, inout("d29") k1 => _,
-        inout("d30") mask => _, inout("d31") mask => _);
+        k = in(reg) k.as_ptr(),
+        out("d28") _, out("d29") _, out("d30") _, out("d31") _);
     }
 }
 
@@ -325,10 +331,11 @@ pub(super) unsafe fn demosaic_edge(
     let [r, g, b] = out;
     let (xo, yo) = xy(r, b, kind);
     let mask = green_mask(kind);
+    let k = [mask, mask];
     // SAFETY: per the module; each step reads columns -2..=9 of its block (the outer rows only
     // column 0..=7, the inner ones -1..=8).
     unsafe {
-        neon!([], [
+        neon!(["vld1.64 {{d30, d31}}, [{k}]"], [
             // The centre row: w2 (q0), w1 (q1), c (q2), e1 (q3), e2 (q4).
             "vld1.16 {{d0, d1}}, [{c0}]",
             "add {c0}, {c0}, #2",
@@ -451,7 +458,8 @@ pub(super) unsafe fn demosaic_edge(
         x = inout(reg) xo.as_mut_ptr() => _,
         y = inout(reg) yo.as_mut_ptr() => _,
         n = inout(reg) steps => _,
-        inout("d30") mask => _, inout("d31") mask => _);
+        k = in(reg) k.as_ptr(),
+        out("d30") _, out("d31") _);
     }
 }
 

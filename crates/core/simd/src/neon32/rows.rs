@@ -10,9 +10,10 @@ use crate::{ColorLayout, YuvMatrix};
 
 /// The loop around one block: `body` runs with `{s}`, `{d}` advancing and `{n}` counting down.
 macro_rules! block_loop {
-    ($s:expr, $d:expr, $n:expr, [$($body:literal),* $(,)?] $(, $($extra:tt)*)?) => {
+    (pre [$($pre:literal),* $(,)?], $s:expr, $d:expr, $n:expr, [$($body:literal),* $(,)?] $(, $($extra:tt)*)?) => {
         asm!(
             ".fpu neon",
+            $($pre,)*
             "2:",
             $($body,)*
             "subs {n}, {n}, #1",
@@ -23,6 +24,9 @@ macro_rules! block_loop {
             $($($extra)*,)?
             options(nostack),
         )
+    };
+    ($s:expr, $d:expr, $n:expr, [$($body:literal),* $(,)?] $(, $($extra:tt)*)?) => {
+        block_loop!(pre [], $s, $d, $n, [$($body),*] $(, $($extra)*)?)
     };
 }
 
@@ -84,31 +88,34 @@ pub(super) unsafe fn rgb_to_luma(src: &[u8], dst: &mut [u8], steps: usize, layou
     for (o, k) in layout.rgb_offsets().into_iter().zip([77, 150, 29]) {
         c[o] = k;
     }
-    // SAFETY: per the module.
+    let k = [
+        f64::from_bits(u64::from(c[0]) * 0x0101_0101_0101_0101),
+        f64::from_bits(u64::from(c[1]) * 0x0101_0101_0101_0101),
+        f64::from_bits(u64::from(c[2]) * 0x0101_0101_0101_0101),
+    ];
+    // SAFETY: per the module; `k` holds 3 `f64` lanes loaded into `d28..d30` before the loop.
     unsafe {
         if layout.bytes_per_pixel() == 3 {
-            block_loop!(src.as_ptr(), dst.as_mut_ptr(), steps, [
+            block_loop!(pre ["vld1.64 {{d28, d29, d30}}, [{k}]"], src.as_ptr(), dst.as_mut_ptr(), steps, [
                 "vld3.8 {{d0, d1, d2}}, [{s}]!",
                 "vmull.u8 q8, d0, d28",
                 "vmlal.u8 q8, d1, d29",
                 "vmlal.u8 q8, d2, d30",
                 "vshrn.u16 d0, q8, #8",
                 "vst1.8 {{d0}}, [{d}]!",
-            ], inout("d28") f64::from_bits(u64::from(c[0]) * 0x0101_0101_0101_0101) => _,
-               inout("d29") f64::from_bits(u64::from(c[1]) * 0x0101_0101_0101_0101) => _,
-               inout("d30") f64::from_bits(u64::from(c[2]) * 0x0101_0101_0101_0101) => _,
+            ], k = in(reg) k.as_ptr(),
+               out("d28") _, out("d29") _, out("d30") _,
                out("q0") _, out("q1") _, out("q8") _);
         } else {
-            block_loop!(src.as_ptr(), dst.as_mut_ptr(), steps, [
+            block_loop!(pre ["vld1.64 {{d28, d29, d30}}, [{k}]"], src.as_ptr(), dst.as_mut_ptr(), steps, [
                 "vld4.8 {{d0, d1, d2, d3}}, [{s}]!",
                 "vmull.u8 q8, d0, d28",
                 "vmlal.u8 q8, d1, d29",
                 "vmlal.u8 q8, d2, d30",
                 "vshrn.u16 d0, q8, #8",
                 "vst1.8 {{d0}}, [{d}]!",
-            ], inout("d28") f64::from_bits(u64::from(c[0]) * 0x0101_0101_0101_0101) => _,
-               inout("d29") f64::from_bits(u64::from(c[1]) * 0x0101_0101_0101_0101) => _,
-               inout("d30") f64::from_bits(u64::from(c[2]) * 0x0101_0101_0101_0101) => _,
+            ], k = in(reg) k.as_ptr(),
+               out("d28") _, out("d29") _, out("d30") _,
                out("q0") _, out("q1") _, out("q8") _);
         }
     }

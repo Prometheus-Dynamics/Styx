@@ -196,9 +196,15 @@ fn bytes(v: u8) -> f64 {
 
 /// 16 pixels a step.
 pub(super) unsafe fn rgb_to_y(planes: [&[u8]; 3], dst: &mut [u8], steps: usize, c: &YuvCoeffs) {
-    // SAFETY: per the module.
+    let k = [
+        bytes(c.y[0] as u8),
+        bytes(c.y[1] as u8),
+        bytes(c.y[2] as u8),
+        bytes(c.y_offset as u8),
+    ];
+    // SAFETY: per the module; `k` holds `d28..d31` loaded before the loop.
     unsafe {
-        neon!([], [
+        neon!(["vld1.64 {{d28, d29, d30, d31}}, [{k}]"], [
             "vld1.8 {{d0, d1}}, [{r}]!",
             "vld1.8 {{d2, d3}}, [{g}]!",
             "vld1.8 {{d4, d5}}, [{b}]!",
@@ -219,8 +225,8 @@ pub(super) unsafe fn rgb_to_y(planes: [&[u8]; 3], dst: &mut [u8], steps: usize, 
         b = inout(reg) planes[2].as_ptr() => _,
         d = inout(reg) dst.as_mut_ptr() => _,
         n = inout(reg) steps => _,
-        inout("d28") bytes(c.y[0] as u8) => _, inout("d29") bytes(c.y[1] as u8) => _,
-        inout("d30") bytes(c.y[2] as u8) => _, inout("d31") bytes(c.y_offset as u8) => _);
+        k = in(reg) k.as_ptr(),
+        out("d28") _, out("d29") _, out("d30") _, out("d31") _);
     }
 }
 
@@ -237,12 +243,11 @@ pub(super) unsafe fn rgb_to_uv(
     interleaved: bool,
 ) {
     let row = |k: &[i16; 3]| lanes16([k[0] as u16, k[1] as u16, k[2] as u16, 0]);
-    let (ku, kv) = (row(&c.u), row(&c.v));
+    let k = [row(&c.u), row(&c.v)];
     macro_rules! uv {
         ([$($store:literal),*], $($v:tt)*) => {
             neon!([
-                "vmov d6, d28",
-                "vmov d7, d29",
+                "vld1.64 {{d6, d7}}, [{k}]",
                 "vmov.i16 q13, #128",
             ], [
                 // Rounded 2x2 means of R (q8), G (q9), B (q10).
@@ -284,7 +289,7 @@ pub(super) unsafe fn rgb_to_uv(
             u = inout(reg) u.as_mut_ptr() => _,
             $($v)*
             n = inout(reg) steps => _,
-            inout("d28") ku => _, inout("d29") kv => _)
+            k = in(reg) k.as_ptr())
         };
     }
     // SAFETY: per the module.

@@ -146,6 +146,7 @@ unsafe fn sigma_step(
     // SAFETY: per the module.
     unsafe {
         neon!([
+            "vld1.64 {{d28, d29, d30, d31}}, [{tbl}]",
             "vdup.16 d27, {s}",
             "vld1.16 {{d16, d17}}, [{th}]",
             // The middle row first: the centre between its two neighbours.
@@ -192,16 +193,20 @@ unsafe fn sigma_step(
         one = in(reg) 1usize,
         s = in(reg) i32::from(s),
         n = inout(reg) 1usize => _,
-        inout("d28") tables[0][0] => _, inout("d29") tables[0][1] => _,
-        inout("d30") tables[1][0] => _, inout("d31") tables[1][1] => _)
+        tbl = in(reg) tables.as_ptr(),
+        out("d28") _, out("d29") _, out("d30") _, out("d31") _)
     }
 }
 
 /// 8 samples a step; `d28` threshold, `d29` strength in all lanes.
 unsafe fn chroma(rows: [&[u8]; 3], dst: &mut [u8], t: i16, s: i16, steps: usize) {
-    // SAFETY: per the module.
+    let k = [lanes16([t as u16; 4]), lanes16([s as u16; 4])];
+    // SAFETY: per the module; `k` holds `d28..d29` loaded before the loop.
     unsafe {
-        neon!(["vdup.16 q13, d28[0]"], [
+        neon!([
+            "vld1.64 {{d28, d29}}, [{k}]",
+            "vdup.16 q13, d28[0]",
+        ], [
             "vld1.8 {{d0}}, [{u}], {one}",
             "vld1.8 {{d1}}, [{c}], {one}",
             "vld1.8 {{d2}}, [{d}], {one}",
@@ -247,7 +252,8 @@ unsafe fn chroma(rows: [&[u8]; 3], dst: &mut [u8], t: i16, s: i16, steps: usize)
         out = inout(reg) dst.as_mut_ptr() => _,
         one = in(reg) 1usize,
         n = inout(reg) steps => _,
-        inout("d28") lanes16([t as u16; 4]) => _, inout("d29") lanes16([s as u16; 4]) => _)
+        k = in(reg) k.as_ptr(),
+        out("d28") _, out("d29") _)
     }
 }
 
@@ -260,9 +266,15 @@ unsafe fn sharpen(
     limit: i16,
     steps: usize,
 ) {
-    // SAFETY: per the module.
+    let k = [
+        lanes16([thr as u16; 4]),
+        lanes16([limit as u16; 4]),
+        lanes16([amount as u16; 4]),
+    ];
+    // SAFETY: per the module; `k` holds `d28..d30` loaded before the loop.
     unsafe {
         neon!([
+            "vld1.64 {{d28, d29, d30}}, [{k}]",
             "vdup.16 q6, d28[0]",
             "vdup.16 q7, d29[0]",
             "vneg.s16 q12, q7",
@@ -316,8 +328,8 @@ unsafe fn sharpen(
         out = inout(reg) dst.as_mut_ptr() => _,
         one = in(reg) 1usize,
         n = inout(reg) steps => _,
-        inout("d28") lanes16([thr as u16; 4]) => _, inout("d29") lanes16([limit as u16; 4]) => _,
-        inout("d30") lanes16([amount as u16; 4]) => _)
+        k = in(reg) k.as_ptr(),
+        out("d28") _, out("d29") _, out("d30") _)
     }
 }
 
