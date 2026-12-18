@@ -155,6 +155,36 @@ pub fn yuyv_chroma_row(a: &[u8], b: &[u8], dst: &mut [u8], width: usize) {
     }
 }
 
+/// Fused 2-row YUYV (`Y0 U Y1 V`) to I420: extracts two luma rows (`2 * pairs` bytes each)
+/// and averages/deinterleaves one U/V chroma row (`pairs` bytes each) in a single pass.
+pub fn yuyv_to_i420_pair_row(
+    r0: &[u8],
+    r1: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) {
+    for (((((s0, s1), y0), y1), du), dv) in r0[..pairs * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(r1[..pairs * 4].as_chunks::<4>().0)
+        .zip(y0_dst[..pairs * 2].as_chunks_mut::<2>().0)
+        .zip(y1_dst[..pairs * 2].as_chunks_mut::<2>().0)
+        .zip(&mut u_dst[..pairs])
+        .zip(&mut v_dst[..pairs])
+    {
+        y0[0] = s0[0];
+        y0[1] = s0[2];
+        y1[0] = s1[0];
+        y1[1] = s1[2];
+        *du = (u16::from(s0[1]) + u16::from(s1[1])).div_ceil(2) as u8;
+        *dv = (u16::from(s0[3]) + u16::from(s1[3])).div_ceil(2) as u8;
+    }
+}
+
 /// Averages one 32-bit little-endian word from `top` (`[a0, a1, a2, a3]`) and `bottom`
 /// (`[c0, c1, c2, c3]`) into two output bytes `[out0, out1]` in bits `0..16` (bits `16..32`
 /// are unspecified; mask with `0xFFFF` or shift left by 16). Bit-exact with

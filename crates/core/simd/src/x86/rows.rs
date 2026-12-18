@@ -1195,3 +1195,113 @@ pub(crate) unsafe fn reverse_rgb_ssse3(src: &[u8], dst: &mut [u8], width: usize)
     }
     (5, 5 * (last + 1))
 }
+
+/// Fused 2-row YUYV (`Y0 U Y1 V`) to I420: 8 chroma pairs (16 luma pixels, 32 bytes per row)
+/// per step.
+///
+/// # Safety
+/// SSSE3 must be available; `r0`/`r1` hold `pairs * 4` bytes, `y0_dst`/`y1_dst` hold `pairs * 2`,
+/// `u_dst`/`v_dst` hold `pairs`.
+#[target_feature(enable = "ssse3")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn yuyv_to_i420_pair_ssse3(
+    r0: &[u8],
+    r1: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 8;
+    let lo = _mm_set1_epi16(0x00FF);
+    let split_mask = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    for i in 0..blocks {
+        // SAFETY: 32 bytes of `r0`/`r1` -> 16 bytes each of `y0_dst`/`y1_dst`, 8 bytes each of `u_dst`/`v_dst`.
+        unsafe {
+            let off = i * 32;
+            let p0 = r0.as_ptr().add(off);
+            let p1 = r1.as_ptr().add(off);
+            let a0 = load(p0);
+            let b0 = load(p0.add(16));
+            let a1 = load(p1);
+            let b1 = load(p1.add(16));
+
+            let y0 = _mm_packus_epi16(_mm_and_si128(a0, lo), _mm_and_si128(b0, lo));
+            let y1 = _mm_packus_epi16(_mm_and_si128(a1, lo), _mm_and_si128(b1, lo));
+            store(y0_dst.as_mut_ptr().add(i * 16), y0);
+            store(y1_dst.as_mut_ptr().add(i * 16), y1);
+
+            let uv_a = _mm_srli_epi16::<8>(_mm_avg_epu8(a0, a1));
+            let uv_b = _mm_srli_epi16::<8>(_mm_avg_epu8(b0, b1));
+            let uv = _mm_packus_epi16(uv_a, uv_b);
+            let split = _mm_shuffle_epi8(uv, split_mask);
+            _mm_storel_epi64(u_dst.as_mut_ptr().add(i * 8).cast(), split);
+            _mm_storel_epi64(
+                v_dst.as_mut_ptr().add(i * 8).cast(),
+                _mm_srli_si128::<8>(split),
+            );
+        }
+    }
+    blocks * 8
+}
+
+/// Fused 2-row YUYV (`Y0 U Y1 V`) to I420: 16 chroma pairs (32 luma pixels, 64 bytes per row)
+/// per step.
+///
+/// # Safety
+/// AVX2 must be available; slice lengths as in [`yuyv_to_i420_pair_ssse3`].
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn yuyv_to_i420_pair_avx2(
+    r0: &[u8],
+    r1: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 16;
+    let lo = _mm256_set1_epi16(0x00FF);
+    let split_mask = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+    ));
+    for i in 0..blocks {
+        // SAFETY: 64 bytes of `r0`/`r1` -> 32 bytes each of `y0_dst`/`y1_dst`, 16 bytes each of `u_dst`/`v_dst`.
+        unsafe {
+            let off = i * 64;
+            let p0 = r0.as_ptr().add(off);
+            let p1 = r1.as_ptr().add(off);
+            let a0 = _mm256_loadu_si256(p0.cast());
+            let b0 = _mm256_loadu_si256(p0.add(32).cast());
+            let a1 = _mm256_loadu_si256(p1.cast());
+            let b1 = _mm256_loadu_si256(p1.add(32).cast());
+
+            let y0 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(
+                _mm256_and_si256(a0, lo),
+                _mm256_and_si256(b0, lo),
+            ));
+            let y1 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(
+                _mm256_and_si256(a1, lo),
+                _mm256_and_si256(b1, lo),
+            ));
+            _mm256_storeu_si256(y0_dst.as_mut_ptr().add(i * 32).cast(), y0);
+            _mm256_storeu_si256(y1_dst.as_mut_ptr().add(i * 32).cast(), y1);
+
+            let uv_a = _mm256_srli_epi16::<8>(_mm256_avg_epu8(a0, a1));
+            let uv_b = _mm256_srli_epi16::<8>(_mm256_avg_epu8(b0, b1));
+            let uv = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(uv_a, uv_b));
+            let split = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(uv, split_mask));
+            _mm_storeu_si128(
+                u_dst.as_mut_ptr().add(i * 16).cast(),
+                _mm256_castsi256_si128(split),
+            );
+            _mm_storeu_si128(
+                v_dst.as_mut_ptr().add(i * 16).cast(),
+                _mm256_extracti128_si256::<1>(split),
+            );
+        }
+    }
+    blocks * 16
+}

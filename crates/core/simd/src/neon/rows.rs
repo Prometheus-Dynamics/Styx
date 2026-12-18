@@ -497,3 +497,33 @@ pub(crate) unsafe fn reverse(src: &[u8], dst: &mut [u8], width: usize, bpp: usiz
     }
     blocks * 16
 }
+
+/// # Safety
+/// NEON must be available (always on AArch64); `r0`/`r1` hold `pairs * 4` bytes,
+/// `y0_dst`/`y1_dst` hold `pairs * 2` bytes, `u_dst`/`v_dst` hold `pairs` bytes.
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn yuyv_to_i420_pair(
+    r0: &[u8],
+    r1: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 16;
+    for i in 0..blocks {
+        // SAFETY: 64 bytes of `r0`/`r1` -> 32 bytes each of `y0_dst`/`y1_dst`, 16 bytes each of `u_dst`/`v_dst`.
+        unsafe {
+            let off = i * 64;
+            let q0 = vld4q_u8(r0.as_ptr().add(off));
+            let q1 = vld4q_u8(r1.as_ptr().add(off));
+            vst2q_u8(y0_dst.as_mut_ptr().add(i * 32), uint8x16x2_t(q0.0, q0.2));
+            vst2q_u8(y1_dst.as_mut_ptr().add(i * 32), uint8x16x2_t(q1.0, q1.2));
+            vst1q_u8(u_dst.as_mut_ptr().add(i * 16), vrhaddq_u8(q0.1, q1.1));
+            vst1q_u8(v_dst.as_mut_ptr().add(i * 16), vrhaddq_u8(q0.3, q1.3));
+        }
+    }
+    blocks * 16
+}

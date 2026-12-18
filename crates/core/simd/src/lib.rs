@@ -615,6 +615,49 @@ pub fn yuyv_box2_chroma_row(
     })
 }
 
+/// Fused 2-row YUYV (`Y0 U Y1 V`) to I420: extracts two luma rows (`2 * pairs` bytes each)
+/// and averages/deinterleaves one U/V chroma row (`pairs` bytes each) in a single pass, matching
+/// [`yuyv_luma_row`], [`yuyv_chroma_row`], and [`deinterleave_uv_row`] bit for bit.
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_to_i420_pair_row(
+    r0: &[u8],
+    r1: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> SimdBackend {
+    let row_bytes = pairs * 4;
+    let luma_bytes = pairs * 2;
+    let (r0, r1) = (&r0[..row_bytes], &r1[..row_bytes]);
+    let (y0_dst, y1_dst) = (&mut y0_dst[..luma_bytes], &mut y1_dst[..luma_bytes]);
+    let (u_dst, v_dst) = (&mut u_dst[..pairs], &mut v_dst[..pairs]);
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::yuyv_to_i420_pair_row(r0, r1, y0_dst, y1_dst, u_dst, v_dst, pairs);
+        }
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::yuyv_to_i420_pair_row(r0, r1, y0_dst, y1_dst, u_dst, v_dst, pairs);
+        }
+    }
+    finish(outcome, pairs, |d, n| {
+        scalar::yuyv_to_i420_pair_row(
+            &r0[d * 4..],
+            &r1[d * 4..],
+            &mut y0_dst[d * 2..],
+            &mut y1_dst[d * 2..],
+            &mut u_dst[d..],
+            &mut v_dst[d..],
+            n,
+        )
+    })
+}
+
 /// Fused 4-row YUYV 2x2 box downscale directly to two I420 luma rows (`2 * pairs` bytes each)
 /// and one U/V chroma row (`pairs` bytes each), matching [`yuyv_box2_luma_row`] and
 /// [`yuyv_box2_chroma_row`] bit for bit.

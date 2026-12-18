@@ -298,6 +298,47 @@ fn dispatchers_match_the_oracle() {
         assert_eq!(qy1_got, qy1_want, "yuyv_box2_i420_quad y1 pairs {width}");
         assert_eq!(qu_got, qu_want, "yuyv_box2_i420_quad u pairs {width}");
         assert_eq!(qv_got, qv_want, "yuyv_box2_i420_quad v pairs {width}");
+
+        let (p0, p1) = (bytes(width * 4, 11), bytes(width * 4, 12));
+        let (mut py0_got, mut py1_got) = (vec![0xAA; width * 2], vec![0xBB; width * 2]);
+        let (mut py0_want, mut py1_want) = (vec![0; width * 2], vec![0; width * 2]);
+        let (mut pu_got, mut pv_got) = (vec![0xCC; width], vec![0xDD; width]);
+        let (mut pu_want, mut pv_want) = (vec![0; width], vec![0; width]);
+        yuyv_to_i420_pair_row(
+            &p0,
+            &p1,
+            &mut py0_got,
+            &mut py1_got,
+            &mut pu_got,
+            &mut pv_got,
+            width,
+        );
+        scalar::yuyv_to_i420_pair_row(
+            &p0,
+            &p1,
+            &mut py0_want,
+            &mut py1_want,
+            &mut pu_want,
+            &mut pv_want,
+            width,
+        );
+        assert_eq!(py0_got, py0_want, "yuyv_to_i420_pair y0 pairs {width}");
+        assert_eq!(py1_got, py1_want, "yuyv_to_i420_pair y1 pairs {width}");
+        assert_eq!(pu_got, pu_want, "yuyv_to_i420_pair u pairs {width}");
+        assert_eq!(pv_got, pv_want, "yuyv_to_i420_pair v pairs {width}");
+        // Must match the 3-step luma + chroma + deinterleave pipeline bit for bit.
+        let mut ref_y0 = vec![0; width * 2];
+        let mut ref_y1 = vec![0; width * 2];
+        let mut ref_uv = vec![0; width * 2];
+        let (mut ref_u, mut ref_v) = (vec![0; width], vec![0; width]);
+        yuyv_luma_row(&p0, &mut ref_y0, width * 2);
+        yuyv_luma_row(&p1, &mut ref_y1, width * 2);
+        yuyv_chroma_row(&p0, &p1, &mut ref_uv, width * 2);
+        deinterleave_uv_row(&ref_uv, &mut ref_u, &mut ref_v, width);
+        assert_eq!(py0_got, ref_y0);
+        assert_eq!(py1_got, ref_y1);
+        assert_eq!(pu_got, ref_u);
+        assert_eq!(pv_got, ref_v);
     }
 }
 

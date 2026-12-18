@@ -171,8 +171,6 @@ pub(crate) struct Downscale {
     luma: Vec<u8>,
     chroma_u: Vec<u8>,
     chroma_v: Vec<u8>,
-    /// Reusable scratch buffer for YUYV chroma conversion when `k == 1` (grown at most once).
-    yuyv_uv: Vec<u8>,
 }
 
 impl Downscale {
@@ -193,7 +191,6 @@ impl Downscale {
             luma: vec![0; dw * dh],
             chroma_u: vec![0; dw * dh / 2],
             chroma_v: vec![0; dw * dh / 4],
-            yuyv_uv: Vec::new(),
         }
     }
 
@@ -349,23 +346,20 @@ impl Downscale {
         let cv = &mut self.chroma_v[..cw * ch];
 
         if k == 1 {
-            if self.yuyv_uv.len() < dw {
-                self.yuyv_uv.resize(dw, 0);
-            }
-            let uv_row = &mut self.yuyv_uv[..dw];
+            // Single-pass 2-row fused YUYV -> two I420 luma rows + U/V chroma rows so `r0`/`r1`
+            // are read from memory once instead of twice.
+            let row_bytes = cw * 4;
             for cy in 0..ch {
-                let r0 = &data[(cy * 2) * stride..];
-                let r1 = &data[(cy * 2 + 1) * stride..];
-                let y_off0 = (cy * 2) * dw;
-                let y_off1 = (cy * 2 + 1) * dw;
-                let c_off = cy * cw;
-                styx_simd::yuyv_luma_row(r0, &mut luma[y_off0..y_off0 + dw], dw);
-                styx_simd::yuyv_luma_row(r1, &mut luma[y_off1..y_off1 + dw], dw);
-                styx_simd::yuyv_chroma_row(r0, r1, uv_row, dw);
-                styx_simd::deinterleave_uv_row(
-                    uv_row,
-                    &mut cu[c_off..c_off + cw],
-                    &mut cv[c_off..c_off + cw],
+                let r0 = &data[(cy * 2) * stride..][..row_bytes];
+                let r1 = &data[(cy * 2 + 1) * stride..][..row_bytes];
+                let (y0, y1) = luma[(cy * 2) * dw..(cy * 2 + 2) * dw].split_at_mut(dw);
+                styx_simd::yuyv_to_i420_pair_row(
+                    r0,
+                    r1,
+                    y0,
+                    y1,
+                    &mut cu[cy * cw..(cy + 1) * cw],
+                    &mut cv[cy * cw..(cy + 1) * cw],
                     cw,
                 );
             }

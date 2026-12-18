@@ -334,6 +334,32 @@ pub(super) fn yuyv_box2_chroma_row(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn yuyv_to_i420_pair_row(
+    r0: &[u8],
+    r1: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    let f = X86FeatureSet::detect();
+    if f.avx2 && pairs >= 16 {
+        // SAFETY: AVX2 detected; dispatcher sized all slices for `pairs`.
+        return done(SimdBackend::X86Avx2, unsafe {
+            rows::yuyv_to_i420_pair_avx2(r0, r1, y0_dst, y1_dst, u_dst, v_dst, pairs)
+        });
+    }
+    if f.ssse3 && pairs >= 8 {
+        // SAFETY: SSSE3 detected; dispatcher sized all slices for `pairs`.
+        return done(SimdBackend::X86Ssse3, unsafe {
+            rows::yuyv_to_i420_pair_ssse3(r0, r1, y0_dst, y1_dst, u_dst, v_dst, pairs)
+        });
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn yuyv_box2_i420_quad_row(
     r0: &[u8],
     r1: &[u8],
