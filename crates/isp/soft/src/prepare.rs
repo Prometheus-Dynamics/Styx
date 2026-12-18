@@ -1,7 +1,13 @@
 //! Parameters compiled into the fixed-point tables the row loop uses.
 
-use alloc::sync::Arc;
 use alloc::{format, vec::Vec};
+
+/// Shared handle for immutable prepared tables (`Arc` on atomic-pointer targets, `Rc` otherwise).
+#[cfg(target_has_atomic = "ptr")]
+pub(crate) type Shared<T> = alloc::sync::Arc<T>;
+/// Shared handle for immutable prepared tables (`Arc` on atomic-pointer targets, `Rc` otherwise).
+#[cfg(not(target_has_atomic = "ptr"))]
+pub(crate) type Shared<T> = alloc::rc::Rc<T>;
 
 use crate::format::{CfaPattern, RawFormat, RawPacking};
 use crate::params::ToneCurve;
@@ -63,7 +69,7 @@ pub(crate) struct IntPrep {
     /// `black[row parity][column parity]`.
     pub black: [[u16; 2]; 2],
     /// Shared with the previous tables when they are still valid ([`GainSource`]).
-    pub gains: Arc<GainRows>,
+    pub gains: Shared<GainRows>,
     /// What `gains` was built from.
     gain_src: GainSource,
     /// Luma routes read the source bytes directly: every sample is exactly 16 times its byte
@@ -74,11 +80,11 @@ pub(crate) struct IntPrep {
     pub luma_lut8: bool,
     /// Q12 colour matrix.
     pub ccm: Option<[i16; 9]>,
-    pub lut: Option<Arc<ToneLut>>,
+    pub lut: Option<Shared<ToneLut>>,
     /// The table as quadratics ([`Arithmetic::ApproxTone`]), when they fit it.
-    pub poly: Option<Arc<PolyTone>>,
+    pub poly: Option<Shared<PolyTone>>,
     /// The curve `lut` came from, and whether quadratics were wanted for it.
-    curve: (Option<Arc<ToneCurve>>, bool),
+    curve: (Option<Shared<ToneCurve>>, bool),
 }
 
 /// What [`IntPrep::gains`] was built from: the cell gains (channel gains with the black
@@ -87,7 +93,7 @@ pub(crate) struct IntPrep {
 #[derive(Clone, Debug)]
 struct GainSource {
     cells: [u32; 4],
-    grid: Option<Arc<LensShading>>,
+    grid: Option<Shared<LensShading>>,
 }
 
 /// Statistics geometry.
@@ -175,7 +181,7 @@ pub(crate) struct Scratch {
 /// Up to two tables held by nothing else: a table that comes and goes (a tone fit that fails
 /// on some curves) needs a second one while the current parameters have none.
 #[derive(Debug)]
-pub(crate) struct Spares<T>([Option<Arc<T>>; 2]);
+pub(crate) struct Spares<T>([Option<Shared<T>>; 2]);
 
 impl<T> Default for Spares<T> {
     fn default() -> Self {
@@ -184,14 +190,14 @@ impl<T> Default for Spares<T> {
 }
 
 impl<T> Spares<T> {
-    fn take(&mut self) -> Option<Arc<T>> {
+    fn take(&mut self) -> Option<Shared<T>> {
         self.0.iter_mut().find_map(Option::take)
     }
 
     /// Keeps `a` when nothing else holds it and there is room.
-    fn put(&mut self, a: Option<Arc<T>>) {
+    fn put(&mut self, a: Option<Shared<T>>) {
         if let Some(mut a) = a
-            && Arc::get_mut(&mut a).is_some()
+            && Shared::get_mut(&mut a).is_some()
             && let Some(slot) = self.0.iter_mut().find(|s| s.is_none())
         {
             *slot = Some(a);
@@ -225,15 +231,15 @@ impl Spare {
     }
 }
 
-/// The spare `Arc` (held by nothing else: [`Spare::keep`]), else a new one of `new`, and its
-/// value to write.
+/// The spare `Shared` handle (held by nothing else: [`Spare::keep`]), else a new one of `new`,
+/// and its value to write.
 pub(crate) fn writable<T>(
     spare: &mut Spares<T>,
     new: impl FnOnce() -> T,
     fill: impl FnOnce(&mut T),
-) -> Arc<T> {
-    let mut a = spare.take().unwrap_or_else(|| Arc::new(new()));
-    fill(Arc::get_mut(&mut a).expect("a spare is held by nothing else"));
+) -> Shared<T> {
+    let mut a = spare.take().unwrap_or_else(|| Shared::new(new()));
+    fill(Shared::get_mut(&mut a).expect("a spare is held by nothing else"));
     a
 }
 
@@ -418,7 +424,7 @@ impl IntPrep {
                 }
         });
         let (gains, gain_src) = match kept {
-            Some(p) => (Arc::clone(&p.gains), p.gain_src.clone()),
+            Some(p) => (Shared::clone(&p.gains), p.gain_src.clone()),
             None => {
                 let empty = || GainRows::Flat(Default::default());
                 let rows = writable(&mut spare.gains, empty, |rows| match &params.lens_shading {
@@ -806,7 +812,7 @@ mod tests {
             Prepared::new(&format, &params, prev, 0.002).unwrap()
         };
         let gains = |p: &Prepared| match &p.arith {
-            Arith::Int(i) => Arc::clone(&i.gains),
+            Arith::Int(i) => Shared::clone(&i.gains),
             Arith::Half(_) => panic!("integer arithmetic"),
         };
         let base = LensShading::radial(8, 6, 0.5);
@@ -816,7 +822,7 @@ mod tests {
         tiny.r[5] *= 1.0005;
         let p1 = build(&tiny, 1.0, Some(&p0));
         assert!(
-            Arc::ptr_eq(&gains(&p0), &gains(&p1)),
+            Shared::ptr_eq(&gains(&p0), &gains(&p1)),
             "a tiny change rebuilt the gains"
         );
         // 5 % on one node: rebuilt.
@@ -824,13 +830,13 @@ mod tests {
         big.r[5] *= 1.05;
         let p2 = build(&big, 1.0, Some(&p1));
         assert!(
-            !Arc::ptr_eq(&gains(&p1), &gains(&p2)),
+            !Shared::ptr_eq(&gains(&p1), &gains(&p2)),
             "a large change reused the gains"
         );
         // The same grid with another digital gain: the gains fold it in, so rebuilt.
         let p3 = build(&tiny, 1.5, Some(&p1));
         assert!(
-            !Arc::ptr_eq(&gains(&p1), &gains(&p3)),
+            !Shared::ptr_eq(&gains(&p1), &gains(&p3)),
             "new cell gains reused the gains"
         );
         // Flat gains (no lens shading) are shared as well.
@@ -841,6 +847,6 @@ mod tests {
         };
         let f0 = Prepared::new(&format, &flat, None, 0.0).unwrap();
         let f1 = Prepared::new(&format, &flat, Some(&f0), 0.0).unwrap();
-        assert!(Arc::ptr_eq(&gains(&f0), &gains(&f1)));
+        assert!(Shared::ptr_eq(&gains(&f0), &gains(&f1)));
     }
 }

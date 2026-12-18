@@ -4,12 +4,11 @@
 // Feature `fp16` (on with `std`); without it nothing here is made.
 #![cfg_attr(not(feature = "fp16"), allow(dead_code, unused_imports))]
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::format::RawFormat;
 use crate::params::{Arithmetic, ColorMatrix, Demosaic, IspParams, LensShading, ToneCurve};
-use crate::prepare::{Scratch, Spare, grid_map_into, writable};
+use crate::prepare::{Scratch, Shared, Spare, grid_map_into, writable};
 use crate::simd::half::{ColourCoeffs, HalfTone};
 use crate::simd::{RowKind, f16, half};
 
@@ -20,7 +19,7 @@ pub(crate) struct HalfPrep {
     /// fp16 channel gain (white balance, digital gain, the range above black stretched to
     /// 0..4080), `[row parity][column parity]`.
     pub gain: [[u16; 2]; 2],
-    pub lsc: Option<Arc<HalfLsc>>,
+    pub lsc: Option<Shared<HalfLsc>>,
     /// Bilinear colour coefficients for even and odd rows.
     pub colour: [ColourCoeffs; 2],
     /// The colour matrix for quads (fp16, row-major).
@@ -146,7 +145,7 @@ impl HalfPrep {
     }
 
     /// The lens shading rows and the curve, for [`Spare::keep`].
-    pub fn into_spare(self) -> (Option<Arc<HalfLsc>>, Option<ToneCurve>) {
+    pub fn into_spare(self) -> (Option<Shared<HalfLsc>>, Option<ToneCurve>) {
         (self.lsc, self.curve)
     }
 }
