@@ -21,7 +21,7 @@ use styx_simd::jfif::{
 use styx_simd::jpeg::{FdctQuant, fdct_quant_band_with_masks, rgb_ycc420_rows};
 use styx_simd::{ColorLayout, SimdBackend};
 
-use crate::entropy::{BitWriter, ByteSink, Fixed, HuffCodes};
+use crate::entropy::{BitScratch, BitWriter, ByteSink, Fixed, HuffCodes};
 use crate::tables::{HUFF, ZIGZAG, quant_tables};
 
 /// Planar pixels to encode. Each plane holds its rows `stride` bytes apart; chroma of 4:2:0 is
@@ -227,6 +227,8 @@ pub struct JpegEncoder {
     coefs: [Vec<i16>; 3],
     /// Precomputed 64-bit natural-order non-zero bitmasks per block (one per 8x8 block in `coefs`).
     masks: [Vec<u64>; 3],
+    /// Reusable entropy byte buffer kept across frames (zero per-frame allocations).
+    bit_scratch: BitScratch,
     backend: SimdBackend,
 }
 
@@ -269,6 +271,7 @@ impl JpegEncoder {
             strips: Default::default(),
             coefs: Default::default(),
             masks: Default::default(),
+            bit_scratch: BitScratch::new(),
             backend: SimdBackend::Scalar,
         }
     }
@@ -362,7 +365,7 @@ impl JpegEncoder {
         let restart = self.restart_rows.then_some(grid.width / (mcu / 8));
         self.headers(w, h, gray, restart, out);
         let mut preds = [0i16; 3];
-        let mut bits = BitWriter::new(out);
+        let mut bits = BitWriter::new(out, &mut self.bit_scratch);
         let band = grid.width * 64;
         let mcu_rows = grid.luma_rows / (mcu / 8);
         for row in 0..mcu_rows {
@@ -418,7 +421,7 @@ impl JpegEncoder {
             JfifMatrix::for_color(self.source.0, self.source.1)
         };
         let mut preds = [0i16; 3];
-        let mut bits = BitWriter::new(&mut *sink);
+        let mut bits = BitWriter::new(&mut *sink, &mut self.bit_scratch);
         for row in 0..rows {
             let samples = match input {
                 Input::Planar(input) => {

@@ -50,26 +50,30 @@ impl ByteSink for Fixed<'_> {
 }
 
 /// Packed code and length of every symbol of one table (T.81 Annex C):
-/// `(u32::from(len) << 16) | u32::from(code)` fits in one 1 KiB L1-resident array.
+/// `((u32::from(len) + (sym & 0xF)) << 27) | (u32::from(code) << (sym & 0xF))`,
+/// fitting in one 1 KiB L1-resident array for zero-shift AC and DC symbol emission.
 #[derive(Debug)]
 pub(crate) struct HuffCodes {
-    packed: [u32; 256],
+    shifted: [u32; 256],
 }
 
 impl HuffCodes {
     pub(crate) fn new(spec: &HuffSpec) -> Self {
-        let mut packed = [0u32; 256];
+        let mut shifted = [0u32; 256];
         let (mut code, mut k) = (0u16, 0);
         for (len, &count) in (1u8..).zip(&spec.bits) {
             for _ in 0..count {
                 let sym = usize::from(spec.vals[k]);
-                packed[sym] = (u32::from(len) << 16) | u32::from(code);
+                let size = (sym & 0x0F) as u32;
+                let total = u32::from(len) + size;
+                debug_assert!(total <= 27 && size <= 11);
+                shifted[sym] = (total << 27) | (u32::from(code) << size);
                 code += 1;
                 k += 1;
             }
             code <<= 1;
         }
-        Self { packed }
+        Self { shifted }
     }
 }
 
@@ -84,57 +88,151 @@ const PLACES: [u8; 64] = {
     places
 };
 
+/// Row-byte to zigzag scan-mask LUT: `ROW_TO_SCAN[row][byte]` maps the 8 natural-order bits of
+/// row `row` (skipping DC at `(row=0, col=0)`) directly into the 64-bit zigzag `scan` mask.
+const ROW_TO_SCAN: [[u64; 256]; 8] = {
+    let mut lut = [[0u64; 256]; 8];
+    let mut row = 0;
+    while row < 8 {
+        let mut b = 0;
+        while b < 256 {
+            let mut scan = 0u64;
+            let mut col = if row == 0 { 1 } else { 0 };
+            while col < 8 {
+                if (b & (1 << col)) != 0 {
+                    scan |= 1u64 << PLACES[row * 8 + col];
+                }
+                col += 1;
+            }
+            lut[row][b] = scan;
+            b += 1;
+        }
+        row += 1;
+    }
+    lut
+};
+
+/// Precomputed AC magnitude `(size << 16) | extra` for clamped values `[-1023, 1023]`
+/// indexed by `(v + 1023) as usize`.
+const MAG_LUT: [u32; 2047] = {
+    let mut lut = [0u32; 2047];
+    let mut idx = 0i32;
+    while idx < 2047 {
+        let v = idx - 1023;
+        let mask = v >> 31;
+        let abs = ((v ^ mask) - mask) as u32;
+        let size = abs.bit_width();
+        let extra = (v.wrapping_add(mask) as u32) & ((1u32 << size) - 1);
+        lut[idx as usize] = (size << 16) | extra;
+        idx += 1;
+    }
+    lut
+};
+
 /// Scratch buffer capacity in [`BitWriter`]. One worst-case 8x8 block (64 coeffs × 27 bits with
 /// 100% 0xFF byte stuffing + EOB) emits at most 440 bytes; flushing once per block when
-/// `pos >= SCRATCH_BLOCK_FLUSH` (512) guarantees `pos + 8 <= SCRATCH_CAP` for every symbol in the
+/// `pos >= SCRATCH_BLOCK_FLUSH` (3584) guarantees `pos + 16 <= SCRATCH_CAP` for every symbol in the
 /// block with zero per-coefficient buffer-capacity branches.
-const SCRATCH_CAP: usize = 1024;
-const SCRATCH_BLOCK_FLUSH: usize = 512;
+pub(crate) const SCRATCH_CAP: usize = 4096;
+const SCRATCH_BLOCK_FLUSH: usize = 3584;
 const SCRATCH_FLUSH: usize = SCRATCH_CAP - 16;
+
+/// Reusable byte scratch owned by [`JpegEncoder`](crate::JpegEncoder) so no per-frame stack buffer
+/// is zero-initialized or heap-allocated.
+pub(crate) struct BitScratch {
+    buf: Box<[u8; SCRATCH_CAP]>,
+}
+
+impl BitScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: Box::new([0u8; SCRATCH_CAP]),
+        }
+    }
+}
 
 /// Bits written most significant first into a sink, a 0x00 after every 0xFF.
 ///
-/// Stages encoded bytes in a 1024-byte stack buffer so `block` keeps `acc`, `bits`, and `pos` in
+/// Stages encoded bytes in a reusable 4 KiB buffer so `block` keeps `acc`, `bits`, and `pos` in
 /// registers across all 64 coefficients without aliasing through `&mut S` or checking flush bounds
 /// per symbol.
 pub(crate) struct BitWriter<'a, S: ByteSink> {
     out: &'a mut S,
     acc: u64,
     bits: u32,
-    buf: [u8; SCRATCH_CAP],
+    buf: &'a mut [u8; SCRATCH_CAP],
     pos: usize,
 }
 
-/// Writes 4 big-endian bytes with JPEG 0xFF byte-stuffing into `buf[pos..]`, returning the new
-/// position. Caller ensures `pos + 8 <= buf.len()`.
-#[inline(always)]
-fn emit32_stuffed(buf: &mut [u8; SCRATCH_CAP], mut pos: usize, w: u32) -> usize {
-    let inv = !w;
-    if (inv.wrapping_sub(0x0101_0101) & w & 0x8080_8080) == 0 {
-        if let Some(dst) = buf.get_mut(pos..pos + 4) {
-            dst.copy_from_slice(&w.to_be_bytes());
-        }
-        pos + 4
-    } else {
-        for byte in w.to_be_bytes() {
-            buf[pos] = byte;
+/// Cold byte-by-byte 0xFF stuffing path for a 64-bit word that contains at least one `0xFF` byte.
+#[cold]
+#[inline(never)]
+fn stuff64_slow(buf: &mut [u8; SCRATCH_CAP], mut pos: usize, w: u64) -> usize {
+    for byte in w.to_be_bytes() {
+        let p = pos.min(SCRATCH_CAP - 1);
+        buf[p] = byte;
+        pos += 1;
+        if byte == 0xFF {
+            let p2 = pos.min(SCRATCH_CAP - 1);
+            buf[p2] = 0;
             pos += 1;
-            if byte == 0xFF {
-                buf[pos] = 0;
-                pos += 1;
-            }
         }
-        pos
+    }
+    pos
+}
+
+/// Emits 8 big-endian bytes with JPEG `0xFF` byte stuffing into `buf[pos..]`.
+#[inline(always)]
+fn emit64_stuffed(buf: &mut [u8; SCRATCH_CAP], pos: usize, w: u64) -> usize {
+    let has_ff = (!w).wrapping_sub(0x0101_0101_0101_0101) & w & 0x8080_8080_8080_8080;
+    if has_ff != 0 {
+        stuff64_slow(buf, pos, w)
+    } else {
+        let p = pos.min(SCRATCH_CAP - 8);
+        buf[p..p + 8].copy_from_slice(&w.to_be_bytes());
+        pos + 8
     }
 }
 
+/// Cold ZRL (`0xF0`, 16-zero run) emitter so the hot AC loop avoids a second inline copy of the
+/// bit-packing and 0xFF-stuffing code. Takes `acc` and `free` by value so LLVM keeps them in
+/// registers across the entire hot AC loop without stack spills.
+#[cold]
+#[inline(never)]
+fn emit_zrl(
+    buf: &mut [u8; SCRATCH_CAP],
+    mut pos: usize,
+    mut acc: u64,
+    mut free: u32,
+    ac: &HuffCodes,
+    mut run: u32,
+) -> (usize, u64, u32, u32) {
+    let entry = ac.shifted[0xF0];
+    let n = entry >> 27;
+    let code = u64::from(entry & 0x07FF_FFFF);
+    while run >= 16 {
+        if n <= free {
+            free -= n;
+            acc |= code << free;
+        } else {
+            let spill = n - free;
+            let full = acc | (code >> spill);
+            pos = emit64_stuffed(buf, pos, full);
+            free = 64 - spill;
+            acc = code << free;
+        }
+        run -= 16;
+    }
+    (pos, acc, free, run)
+}
+
 impl<'a, S: ByteSink> BitWriter<'a, S> {
-    pub(crate) fn new(out: &'a mut S) -> Self {
+    pub(crate) fn new(out: &'a mut S, scratch: &'a mut BitScratch) -> Self {
         Self {
             out,
             acc: 0,
-            bits: 0,
-            buf: [0u8; SCRATCH_CAP],
+            bits: 0, // unused? We keep `bits` as `free` or `used`! Let's keep `bits` = used bits (0..=64) in MSB-aligned `acc`!
+            buf: &mut scratch.buf,
             pos: 0,
         }
     }
@@ -145,7 +243,7 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
         0
     }
 
-    /// Emits any remaining whole bytes (less than 4).
+    /// Emits any remaining whole bytes (less than 8) from MSB-aligned `self.acc`.
     #[inline]
     fn drain_bytes(&mut self) {
         let mut pos = self.pos;
@@ -153,12 +251,15 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             pos = self.flush_buf(pos);
         }
         while self.bits >= 8 {
+            let byte = (self.acc >> 56) as u8;
+            self.acc <<= 8;
             self.bits -= 8;
-            let byte = (self.acc >> self.bits) as u8;
-            self.buf[pos] = byte;
+            let p = pos.min(SCRATCH_CAP - 1);
+            self.buf[p] = byte;
             pos += 1;
             if byte == 0xFF {
-                self.buf[pos] = 0;
+                let p2 = pos.min(SCRATCH_CAP - 1);
+                self.buf[p2] = 0;
                 pos += 1;
             }
         }
@@ -170,10 +271,11 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
         self.drain_bytes();
         if self.bits > 0 {
             let pad = 8 - self.bits;
-            self.acc = (self.acc << pad) | u64::from((1u32 << pad) - 1);
-            self.bits += pad;
+            self.acc |= u64::from((1u32 << pad) - 1) << (64 - 8);
+            self.bits = 8;
             self.drain_bytes();
         }
+        self.acc = 0;
         if self.pos > 0 {
             self.out.push_bytes(&self.buf[..self.pos]);
             self.pos = 0;
@@ -212,20 +314,23 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             pos = self.flush_buf(pos);
         }
         let mut acc = self.acc;
-        let mut bits = self.bits;
+        let mut free = 64 - self.bits;
+        let buf = &mut *self.buf;
 
-        macro_rules! emit_sym {
-            ($table:expr, $sym:expr, $extra:expr, $size:expr) => {{
-                let entry = $table.packed[usize::from($sym)];
-                let hlen = entry >> 16;
-                let hcode = entry & 0xFFFF;
-                let n = hlen + $size;
-                acc = (acc << n) | u64::from((hcode << $size) | $extra);
-                bits += n;
-                if bits >= 32 {
-                    bits -= 32;
-                    let w = (acc >> bits) as u32;
-                    pos = emit32_stuffed(&mut self.buf, pos, w);
+        macro_rules! emit_shifted {
+            ($table:expr, $sym:expr, $extra:expr) => {{
+                let entry = $table.shifted[usize::from($sym)];
+                let n = entry >> 27;
+                let code_bits = u64::from((entry & 0x07FF_FFFF) | $extra);
+                if n <= free {
+                    free -= n;
+                    acc |= code_bits << free;
+                } else {
+                    let spill = n - free;
+                    let full = acc | (code_bits >> spill);
+                    pos = emit64_stuffed(buf, pos, full);
+                    free = 64 - spill;
+                    acc = code_bits << free;
                 }
             }};
         }
@@ -235,26 +340,28 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
         let diff = value - i32::from(*pred);
         *pred = value as i16;
         let (size, extra) = magnitude(diff);
-        emit_sym!(dc, size as u8, extra, size);
+        emit_shifted!(dc, size as u8, extra);
 
         // Fast path for DC-only blocks (very common in chroma and flat luma): never touch
         // `coefs[1..64]` or run the zigzag scan loop.
-        let mut ac_nat = nat_mask & !1;
-        if ac_nat == 0 {
-            emit_sym!(ac, 0x00u8, 0u32, 0u32);
+        if (nat_mask & !1) == 0 {
+            emit_shifted!(ac, 0x00u8, 0u32);
             self.acc = acc;
-            self.bits = bits;
+            self.bits = 64 - free;
             self.pos = pos;
             return;
         }
 
-        // Map only the non-zero natural-order positions into the 64-bit zigzag scan mask.
-        let mut scan = 0u64;
-        while ac_nat != 0 {
-            let k = ac_nat.trailing_zeros() as usize;
-            ac_nat &= ac_nat - 1;
-            scan |= 1u64 << PLACES[k];
-        }
+        // Map all 8 rows of natural-order non-zero bits into the 64-bit zigzag scan mask via
+        // 8 independent L1-resident byte lookups (no serial bit-scatter loop).
+        let mut scan = ROW_TO_SCAN[0][(nat_mask as u8) as usize]
+            | ROW_TO_SCAN[1][((nat_mask >> 8) as u8) as usize]
+            | ROW_TO_SCAN[2][((nat_mask >> 16) as u8) as usize]
+            | ROW_TO_SCAN[3][((nat_mask >> 24) as u8) as usize]
+            | ROW_TO_SCAN[4][((nat_mask >> 32) as u8) as usize]
+            | ROW_TO_SCAN[5][((nat_mask >> 40) as u8) as usize]
+            | ROW_TO_SCAN[6][((nat_mask >> 48) as u8) as usize]
+            | ROW_TO_SCAN[7][((nat_mask >> 56) as u8) as usize];
 
         let mut last = 0;
         while scan != 0 {
@@ -264,19 +371,20 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             last = place;
             let v = i32::from(coefs[usize::from(ZIGZAG[(place & 63) as usize])]);
             let v = v.clamp(-1023, 1023);
-            while run >= 16 {
-                emit_sym!(ac, 0xF0u8, 0u32, 0u32);
-                run -= 16;
+            if run >= 16 {
+                (pos, acc, free, run) = emit_zrl(buf, pos, acc, free, ac, run);
             }
-            let (size, extra) = magnitude(v);
-            emit_sym!(ac, ((run << 4) | size) as u8, extra, size);
+            let mag = MAG_LUT[(v + 1023) as usize];
+            let size = mag >> 16;
+            let extra = mag & 0xFFFF;
+            emit_shifted!(ac, ((run << 4) | size) as u8, extra);
         }
         if last < 63 {
-            emit_sym!(ac, 0x00u8, 0u32, 0u32);
+            emit_shifted!(ac, 0x00u8, 0u32);
         }
 
         self.acc = acc;
-        self.bits = bits;
+        self.bits = 64 - free;
         self.pos = pos;
     }
 }
