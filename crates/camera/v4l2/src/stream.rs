@@ -8,7 +8,7 @@
 //! straight back to the driver; the copy is counted.
 
 use std::fmt;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -159,6 +159,7 @@ pub struct Stream {
     format: MediaFormat,
     frames: Receiver<FrameLease<FrameMetadata>>,
     commands: mpsc::Sender<Command>,
+    cmd_wake: Option<Arc<OwnedFd>>,
     shared: Arc<Shared>,
     devices: Vec<RawControl>,
     worker: Option<JoinHandle<()>>,
@@ -185,6 +186,7 @@ impl Stream {
         let devices = session.devices.clone();
         let (frames_tx, frames_rx) = mpsc::sync_channel(session.queued.len().max(1));
         let (commands_tx, commands_rx) = mpsc::channel();
+        let cmd_wake = eventfd::create().ok().map(Arc::new);
         let (_, controls) = session.read_controls();
         let shared = Arc::new(Shared::new(
             session.delivery,
@@ -198,6 +200,7 @@ impl Stream {
             config,
             shared: Arc::clone(&shared),
             commands: commands_rx,
+            cmd_wake: cmd_wake.as_ref().map(Arc::clone),
             frames: frames_tx,
             wanted,
             in_force,
@@ -214,6 +217,7 @@ impl Stream {
             format,
             frames: frames_rx,
             commands: commands_tx,
+            cmd_wake,
             shared,
             devices,
             worker: Some(worker),
@@ -343,6 +347,9 @@ impl Stream {
         self.commands
             .send(command(reply))
             .map_err(|_| Error::Stopped)?;
+        if let Some(wake) = &self.cmd_wake {
+            eventfd::signal(wake.as_fd());
+        }
         match answer.recv_timeout(ANSWER_WAIT) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => Err(Error::NoAnswer(ANSWER_WAIT)),
@@ -370,6 +377,9 @@ impl Stream {
     /// Asks the thread to stop and waits for it, [`STOP_WAIT`] at most.
     fn end(&mut self) -> Result<(), Error> {
         let _ = self.commands.send(Command::Stop);
+        if let Some(wake) = &self.cmd_wake {
+            eventfd::signal(wake.as_fd());
+        }
         let Some(worker) = self.worker.take() else {
             return Ok(());
         };
@@ -764,32 +774,40 @@ impl Session {
         Ok(())
     }
 
-    /// Waits up to `timeout` for a frame or, with DMABUF delivery, a buffer given back
-    /// ([`Session::freed`], drained here).
-    fn wait(&self, timeout: Duration) -> Result<(), Error> {
-        let Some(freed) = &self.freed else {
-            let ready = self.dev.wait_readable(Some(timeout))?;
-            if ready.hangup {
-                return Err(Error::Lost("the device went away".into()));
-            }
-            return Ok(());
-        };
-        let mut ready = [Ready::default(); 2];
-        poll_ready_into(
-            &[
-                (self.dev.as_fd(), Wait::READABLE),
-                (freed.as_fd(), Wait::READABLE),
-            ],
-            Some(timeout),
-            &mut ready,
-        )?;
+    /// Waits up to `timeout` for a frame, a priority V4L2 event, a command wakeup, or (with
+    /// DMABUF delivery) a buffer given back ([`Session::freed`], drained here).
+    fn wait(&self, timeout: Duration, cmd_wake: Option<BorrowedFd<'_>>) -> Result<Ready, Error> {
+        let dev_wait = Wait::READABLE.union(Wait::PRIORITY);
+        let mut fds = [(self.dev.as_fd(), dev_wait); 3];
+        let mut count = 1;
+        let freed_idx = self.freed.as_ref().map(|freed| {
+            let idx = count;
+            fds[idx] = (freed.as_fd(), Wait::READABLE);
+            count += 1;
+            idx
+        });
+        let cmd_idx = cmd_wake.map(|wake| {
+            let idx = count;
+            fds[idx] = (wake, Wait::READABLE);
+            count += 1;
+            idx
+        });
+        let mut ready = [Ready::default(); 3];
+        poll_ready_into(&fds[..count], Some(timeout), &mut ready[..count])?;
         if ready[0].hangup {
             return Err(Error::Lost("the device went away".into()));
         }
-        if ready[1].readable {
+        if let (Some(idx), Some(freed)) = (freed_idx, &self.freed)
+            && ready[idx].readable
+        {
             eventfd::drain(freed.as_fd());
         }
-        Ok(())
+        if let (Some(idx), Some(wake)) = (cmd_idx, cmd_wake)
+            && ready[idx].readable
+        {
+            eventfd::drain(wake);
+        }
+        Ok(ready[0])
     }
 
     /// The bytes of a frame from a buffer with `used` bytes, or `None` for a frame to drop.
@@ -1023,6 +1041,7 @@ struct Env {
     config: StreamConfig,
     shared: Arc<Shared>,
     commands: Receiver<Command>,
+    cmd_wake: Option<Arc<OwnedFd>>,
     frames: SyncSender<FrameLease<FrameMetadata>>,
     /// What was asked for, set again when the device comes back.
     wanted: [ControlValue; Control::COUNT],
@@ -1286,32 +1305,37 @@ impl Env {
                     }
                 }
             }
-            // Another user of the node changed a control: read them again.
-            let mut changed = false;
-            while let Ok(Some(_event)) = session.dev.dequeue_event() {
-                changed = true;
-            }
-            if changed {
-                self.read_controls(session);
-            }
             if let Err(error) = session.requeue_or_arm() {
                 return Next::Fault(error);
             }
-            if let Err(error) = session.wait(POLL) {
-                return Next::Fault(error);
+            let wait = match session.wait(POLL, self.cmd_wake.as_deref().map(AsFd::as_fd)) {
+                Ok(ready) => ready,
+                Err(error) => return Next::Fault(error),
+            };
+            if wait.priority {
+                // Another user of the node changed a control: read them again.
+                let mut changed = false;
+                while let Ok(Some(_event)) = session.dev.dequeue_event() {
+                    changed = true;
+                }
+                if changed {
+                    self.read_controls(session);
+                }
             }
-            loop {
-                match session.dev.dequeue(session.buf_type, Memory::Mmap) {
-                    Ok(Some(done)) => match self.deliver(session, done) {
-                        Ok(Flow::Continue) => {}
-                        Ok(Flow::Gone) => {
-                            session.stop();
-                            return Next::Stop;
-                        }
-                        Err(error) => return Next::Fault(error),
-                    },
-                    Ok(None) => break,
-                    Err(error) => return Next::Fault(error.into()),
+            if wait.readable || wait.error {
+                loop {
+                    match session.dev.dequeue(session.buf_type, Memory::Mmap) {
+                        Ok(Some(done)) => match self.deliver(session, done) {
+                            Ok(Flow::Continue) => {}
+                            Ok(Flow::Gone) => {
+                                session.stop();
+                                return Next::Stop;
+                            }
+                            Err(error) => return Next::Fault(error),
+                        },
+                        Ok(None) => break,
+                        Err(error) => return Next::Fault(error.into()),
+                    }
                 }
             }
         }
@@ -1438,6 +1462,7 @@ mod tests {
             ),
             frames,
             commands,
+            cmd_wake: None,
             shared: Arc::new(Shared::new(
                 Delivery::Copied,
                 String::new(),
@@ -1540,6 +1565,7 @@ mod tests {
             format: media,
             frames,
             commands,
+            cmd_wake: None,
             shared,
             devices: Vec::new(),
             worker: Some(worker),
