@@ -43,6 +43,7 @@ jobs:
           args=(--profile minimal --no-self-update)
           [ "$components" = - ] || args+=(--component "$components")
           [ "$targets" = - ] || args+=(--target "$targets")
+          args+=(--target armv7-unknown-linux-gnueabihf)
           rustup toolchain install "$pin" "${args[@]}"
           rustup default "$pin"
           # Every other toolchain goes (the image's preinstalled stable): rust-cache hashes every
@@ -166,6 +167,11 @@ jobs:
           seed "bare portable-atomic test build" env CARGO_TARGET_DIR="$t/bare" RUSTFLAGS="--cfg styx_portable_atomic" \
             cargo test --locked -q -p styx-frame --features critical-section --no-run \
             --target "$(rustc -vV | sed -n 's/^host: //p')"
+          s=$SECONDS
+          CARGO_TARGET_DIR="$t/armv7" cargo check --locked -q -p styx-simd --lib --tests --all-features --target armv7-unknown-linux-gnueabihf
+          CARGO_TARGET_DIR="$t/armv7" cargo check --locked -q -p styx-simd --lib --no-default-features --features std,neon --target armv7-unknown-linux-gnueabihf
+          CARGO_TARGET_DIR="$t/armv7" cargo check --locked -q -p styx-soft -p styx-scale -p styx-jpeg --target armv7-unknown-linux-gnueabihf
+          echo "seed: armv7 neon32 checks: $((SECONDS - s)) s"
       # The proofs with a real PipeWire consumer need a daemon and a session manager. The gate
       # then refuses to pass them over (STYX_REQUIRE_PIPEWIRE), as it does the C caller's proof
       # (STYX_REQUIRE_CC: the runner has a C compiler). The local gate's other required needs are
@@ -185,6 +191,15 @@ jobs:
           STYX_REQUIRE_CC: "1"
           STYX_REQUIRE_GPU: "0"
           STYX_REQUIRE_VIVID: "0"
+      - name: Stock ARMv7 neon32 cross-checks
+        env:
+          RUSTC_WRAPPER: sccache
+          SCCACHE_GHA_ENABLED: "true"
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/armv7
+        run: |
+          cargo check --locked -p styx-simd --lib --tests --all-features --target armv7-unknown-linux-gnueabihf
+          cargo check --locked -p styx-simd --lib --no-default-features --features std,neon --target armv7-unknown-linux-gnueabihf
+          cargo check --locked -p styx-soft -p styx-scale -p styx-jpeg --target armv7-unknown-linux-gnueabihf
       # Every run shows its hit rate.
       - name: sccache stats
         if: always()
