@@ -11,6 +11,7 @@
 # - Temporal denoise and lens shading stay off until measured on silicon.
 
 description = "ov4688 baseline 4MP BGGR10 (untested on silicon)"
+bayer = "bggr"
 test_patterns = [
     "Off",
     "Color Bars (Type 1)",

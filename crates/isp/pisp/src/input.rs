@@ -82,6 +82,8 @@ pub enum InputForm {
     Bayer16,
     /// CSI-2 RAW10 rows unpacked to 16-bit, samples in the top bits.
     Raw10Unpacked,
+    /// CSI-2 RAW12 rows unpacked to 16-bit, samples in the top bits.
+    Raw12Unpacked,
 }
 
 /// Whether `info` describes a monochrome raw format (`GREY`, `R8`, `Y10P`, `Y12P`, `Y10`..`Y16`,
@@ -111,6 +113,7 @@ impl InputForm {
             (BitDepth::U8, None, 8) => Ok(Self::Bayer8),
             (BitDepth::U16, None, 16) => Ok(Self::Bayer16),
             (BitDepth::Packed, Some(10), _) => Ok(Self::Raw10Unpacked),
+            (BitDepth::Packed, Some(12), _) => Ok(Self::Raw12Unpacked),
             _ => Err(PispError::Config(format!(
                 "raw format {} ({} significant bits) has no back-end input form here",
                 raw.code, info.sample_bits
@@ -124,6 +127,7 @@ impl InputForm {
             Self::Bayer8 => "bayer8-to-bayer16",
             Self::Bayer16 => "bayer16-copy",
             Self::Raw10Unpacked => "raw10-unpack-to-bayer16",
+            Self::Raw12Unpacked => "raw12-unpack-to-bayer16",
         }
     }
 
@@ -197,6 +201,7 @@ impl InputForm {
             Self::Bayer8 => 8,
             Self::Bayer16 => 16,
             Self::Raw10Unpacked => 10,
+            Self::Raw12Unpacked => 12,
         };
         let r = raw.resolution;
         Ok(BayerStatsConfig::new(
@@ -250,6 +255,7 @@ pub fn fill_with_stats<M, N>(
         InputForm::Bayer8 => (width, width * 2),
         InputForm::Bayer16 => (width * 2, width * 2),
         InputForm::Raw10Unpacked => (width.div_ceil(4) * 5, width * 2),
+        InputForm::Raw12Unpacked => (width.div_ceil(2) * 3, width * 2),
     };
     if row.len() < width {
         return Err(PispError::Job(
@@ -283,6 +289,10 @@ pub fn fill_with_stats<M, N>(
                         InputForm::Raw10Unpacked => {
                             styx_simd::isp::unpack_raw10_hi_le_row(a, b, width);
                         }
+                        InputForm::Raw12Unpacked => {
+                            styx_simd::isp::unpack_raw12_row(a, row, width);
+                            styx_simd::isp::shl_u16_le_row(row, b, 4, width);
+                        }
                     }
                 }
             }
@@ -314,6 +324,13 @@ pub fn fill_with_stats<M, N>(
                                 s.add_row(y, &row[..width]);
                             } else {
                                 styx_simd::isp::unpack_raw10_hi_le_row(a, b, width);
+                            }
+                        }
+                        InputForm::Raw12Unpacked => {
+                            styx_simd::isp::unpack_raw12_row(a, row, width);
+                            styx_simd::isp::shl_u16_le_row(row, b, 4, width);
+                            if counted {
+                                s.add_row(y, &row[..width]);
                             }
                         }
                     }
@@ -479,6 +496,49 @@ mod tests {
                 .map(|p| u16::from_le_bytes(*p))
                 .collect();
             let want: Vec<u16> = samples.iter().map(|s| s << 6).collect();
+            assert_eq!(got, want, "row {y}");
+        }
+    }
+
+    #[test]
+    fn csi2_raw12_is_unpacked_with_its_samples_in_the_top_bits() {
+        let pool = FramePool::host(2, BufferSize::new(4096, 0)).expect("pool");
+        let samples: [u16; 8] = [0xfff, 0x001, 0x800, 0x555, 0, 1, 2, 3];
+        let mut row_bytes = [0u8; 12];
+        for (g, pair) in samples.chunks_exact(2).enumerate() {
+            let (s0, s1) = (pair[0], pair[1]);
+            row_bytes[g * 3] = (s0 >> 4) as u8;
+            row_bytes[g * 3 + 1] = (s1 >> 4) as u8;
+            row_bytes[g * 3 + 2] = ((s0 & 0x0f) as u8) | (((s1 & 0x0f) as u8) << 4);
+        }
+        let mut raw = vec![0u8; 32];
+        raw[..12].copy_from_slice(&row_bytes);
+        raw[16..28].copy_from_slice(&row_bytes);
+        let format =
+            MediaFormat::with_defaults(FourCc::GBRG12P, Resolution::new(W, H).expect("non-empty"));
+        let form = InputForm::of(&format).expect("a form");
+        assert_eq!(form, InputForm::Raw12Unpacked);
+        assert_eq!(form.image(&format).expect("image").format, formats::BAYER16);
+        let src = lease(&pool, FourCc::GBRG12P, &raw);
+        let mut dst = input(&pool, form);
+        let mut row = vec![0u16; 8];
+        // 12 bytes read and 16 written per row.
+        assert_eq!(
+            fill(form, &src, &mut dst, &mut row).expect("filled"),
+            (24, 32)
+        );
+        let read = dst.read().expect("readable");
+        let plane = read.plane(0).expect("plane");
+        for y in 0..2 {
+            let got: Vec<u16> = plane
+                .row_bytes(y, 16)
+                .expect("row")
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_le_bytes(*p))
+                .collect();
+            let want: Vec<u16> = samples.iter().map(|s| s << 4).collect();
             assert_eq!(got, want, "row {y}");
         }
     }

@@ -101,6 +101,7 @@ fn a_receiver_fed_by_this_sensor_confirms_the_link() {
     assert!(found.refused.is_empty(), "{:?}", found.refused);
     assert_eq!(found.cameras.len(), 1);
     assert_eq!(found.cameras[0].link(), &LinkCheck::Confirmed);
+    assert_eq!(found.cameras[0].identity(), Some("cam-a"));
 }
 
 #[test]

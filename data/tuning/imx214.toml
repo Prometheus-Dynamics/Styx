@@ -1,0 +1,76 @@
+# IMX214 baseline 13MP RGGB10 tuning — UNTESTED ON SILICON.
+#
+# Sensor facts: 4208x3120 rolling-shutter CMOS, 10-bit RAW10 (RGGB10P / pRAA) and RAW8 (RGGB),
+# native BayerOrder::Rggb, reciprocal analogue gain (512 / (512 - code), 1.0x..=8.0x) and Q8.8
+# hardware digital gain.
+#
+# Baseline values only — not calibrated on hardware:
+# - Black level 0.0625 (64 / 1024 on 10-bit scale, 4096 / 65536): 10-bit data pedestal default;
+#   replace with measured dark-frame black levels by gain once silicon is in hand.
+# - Grey-world AWB (bayes = false) and identity CCM until a colour chart is calibrated on silicon.
+# - Temporal denoise and lens shading stay off until measured on silicon.
+
+description = "imx214 baseline 13MP RGGB10 (untested on silicon)"
+bayer = "rggb"
+test_patterns = [
+    "Off",
+    "Solid Color",
+    "Color Bars",
+    "Grey Color Bars",
+    "PN9",
+]
+
+[black_level]
+r = 0.0625
+g = 0.0625
+b = 0.0625
+
+[agc]
+default_metering_mode = "centre-weighted"
+default_exposure_mode = "normal"
+default_constraint_mode = "normal"
+y_target = [0.0, 0.16, 1000.0, 0.165, 10000.0, 0.17]
+speed = 0.2
+full_step = 0.08
+startup_frames = 10
+convergence_frames = 6
+fast_reduce_threshold = 0.4
+base_ev = 1.0
+default_exposure_us = 10000.0
+default_analogue_gain = 1.0
+stable_region = 0.02
+desaturate = true
+max_digital_gain = 4.0
+
+[agc.exposure_modes.normal]
+exposure_us = [100.0, 10000.0, 20000.0, 33333.0, 66666.0]
+gain = [1.0, 1.5, 2.0, 4.0, 8.0]
+
+[agc.exposure_modes.short]
+exposure_us = [100.0, 4000.0, 8000.0, 16666.0, 33333.0]
+gain = [1.0, 1.5, 2.0, 4.0, 8.0]
+
+[agc.exposure_modes.long]
+exposure_us = [100.0, 15000.0, 33333.0, 66666.0, 120000.0]
+gain = [1.0, 1.5, 2.0, 4.0, 8.0]
+
+[awb]
+bayes = false
+
+[[ccm.ccms]]
+ct = 4000.0
+ccm = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+[denoise]
+dpc = 1
+
+[denoise.sdn]
+
+[denoise.cdn]
+
+[denoise.sharpen]
+
+# Rolling shutter: each row's exposure ends at its readout. Stamp delay is not measured (0).
+[timing]
+shutter = "rolling"
+stamp_delay_ns = 0

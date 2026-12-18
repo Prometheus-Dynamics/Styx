@@ -52,6 +52,13 @@ struct Rig {
 
 impl Rig {
     fn start(camera_keys: &str) -> Self {
+        Self::start_with_sensor(
+            SynthSensor::default().scene(SynthScene::Flat(0.0)),
+            camera_keys,
+        )
+    }
+
+    fn start_with_sensor(sensor: SynthSensor, camera_keys: &str) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("styx-aaa-")
             .tempdir()
@@ -60,7 +67,7 @@ impl Rig {
             .pace(Pace::Real)
             .memory(Memory::Memfd)
             .receiver_buffers(12)
-            .synth(SynthSensor::default().scene(SynthScene::Flat(0.0)))
+            .synth(sensor)
             .pisp()
             .start()
             .expect("start simulated camera with PiSP");
@@ -78,6 +85,14 @@ impl Rig {
             tuning.join("full.toml"),
         )
         .expect("the full tuning");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../data/tuning/imx219.toml"
+            ),
+            tuning.join("imx219.toml"),
+        )
+        .expect("the imx219 tuning");
         let text = format!(
             "socket_dir = \"{}\"\nlemnos_socket = \"{}\"\ncameras = [\"{CAMERA}\"]\nscan_ms = 100\n\
              tuning_dirs = [\"{}\"]\n\
@@ -248,6 +263,7 @@ fn the_3a_loop_on_the_simulated_camera() {
     an_output_change_on_the_back_end_keeps_the_loop_where_it_settled();
     a_mode_switch_on_the_back_end_opens_it_again_in_the_new_mode();
     the_processed_stream_carries_its_curve_and_sends_it_again_when_brightness_moves();
+    a_sensor_identity_resolves_its_tuning_without_explicit_config();
 }
 
 /// Processed frames on the loop are labelled `curve`, and each processed socket's state page
@@ -779,4 +795,30 @@ fn a_mode_switch_on_the_back_end_opens_it_again_in_the_new_mode() {
         "never on the soft ISP after the switch: {line}"
     );
     assert_eq!(field(&line, "isp_refused"), Some("0"), "{line}");
+}
+
+/// A native camera without an explicit `tuning` key resolves its sensor-model tuning from its
+/// Lemnos `camera.sensor/1` identity (e.g. `"imx219 10-0010"` -> `imx219.toml`).
+fn a_sensor_identity_resolves_its_tuning_without_explicit_config() {
+    let rig = Rig::start_with_sensor(
+        SynthSensor::default()
+            .scene(SynthScene::Flat(0.0))
+            .identity("imx219 10-0010")
+            .receiver_source("imx219 10-0010"),
+        "isp = \"soft\"\n",
+    );
+    let line = rig.wait_for("the loop resolves imx219.toml from sensor identity", |l| {
+        field(l, "isp") == Some("soft")
+            && field(l, "aaa_tuning").is_some_and(|t| t.contains("imx219.toml"))
+    });
+    assert!(
+        field(&line, "aaa_tuning").is_some_and(|t| t.contains("imx219.toml")),
+        "{line}"
+    );
+    let controls = ask(&rig.control, &format!("controls {CAMERA}"));
+    assert!(
+        controls.iter().any(|l| l.contains("name=test_pattern"))
+            && controls.iter().any(|l| l.contains("1 Solid Color")),
+        "expected imx219 test_pattern labels: {controls:?}"
+    );
 }

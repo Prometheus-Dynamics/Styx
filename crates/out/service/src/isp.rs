@@ -294,6 +294,10 @@ pub(crate) struct Context<'a> {
     pub now: &'a (dyn Fn() -> Duration + Sync),
     /// Where the 3A loop's tuning is searched first (the config's `tuning_dirs`).
     pub tuning_dirs: &'a [PathBuf],
+    /// Lemnos `camera.sensor/1` identity string, when reported by the native sensor.
+    pub sensor_identity: Option<String>,
+    /// Lemnos sensor device driver name, used as a fallback tuning key when `identity` is absent.
+    pub sensor_driver: Option<String>,
 }
 
 /// When something that failed to open is tried again: after the service's backoff, for as long as
@@ -494,9 +498,14 @@ pub(crate) fn run(ctx: &Context<'_>, frames: &Frames) {
 }
 
 /// Searches the configured tuning directories, `STYX_TUNING_PATH`, `/etc/styx/tuning`, and the
-/// bundled directory for `requested`.
+/// bundled directory for `requested`, or by hardware sensor model from `identity` / `driver`.
 #[cfg(feature = "aaa")]
-pub(crate) fn find_tuning(tuning_dirs: &[PathBuf], requested: Option<&str>) -> styx_tuning::Found {
+pub(crate) fn find_tuning_for_sensor(
+    tuning_dirs: &[PathBuf],
+    requested: Option<&str>,
+    identity: Option<&str>,
+    driver: Option<&str>,
+) -> styx_tuning::Found {
     let env = std::env::var_os(styx_tuning::TUNING_PATH_ENV);
     let search = styx_tuning::TuningSearch::new(
         tuning_dirs
@@ -507,7 +516,7 @@ pub(crate) fn find_tuning(tuning_dirs: &[PathBuf], requested: Option<&str>) -> s
             .chain([PathBuf::from(styx_tuning::ADDED_DIR)]),
         Some(PathBuf::from(styx_tuning::BUNDLED_DIR)),
     );
-    search.find(requested)
+    search.find_for_sensor(requested, identity, driver)
 }
 
 #[cfg(feature = "pisp")]
@@ -1424,7 +1433,12 @@ impl Stage {
 
         #[cfg(feature = "aaa")]
         let mut aaa = (ctx.slot.settings.aaa == Some(true)).then(|| {
-            let found = find_tuning(ctx.tuning_dirs, ctx.slot.settings.tuning.as_deref());
+            let found = find_tuning_for_sensor(
+                ctx.tuning_dirs,
+                ctx.slot.settings.tuning.as_deref(),
+                ctx.sensor_identity.as_deref(),
+                ctx.sensor_driver.as_deref(),
+            );
             let width = format.resolution.width.get();
             let height = format.resolution.height.get();
             let col_step = if active == IspActive::Pisp { 2 } else { 1 };

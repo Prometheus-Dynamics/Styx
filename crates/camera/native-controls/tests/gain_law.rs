@@ -61,3 +61,35 @@ fn a_mode_without_a_unity_code_or_a_zero_gain_is_refused_under_every_law() {
     assert!(matches!(code_to_gain(&no_unity, 16), Err(Error::Mode(_))));
     assert!(matches!(gain_to_code(&LINEAR, 0), Err(Error::Mode(_))));
 }
+
+#[test]
+fn reciprocal_and_decibel_laws_support_zero_unity_code() {
+    // Reciprocal with unity = 0 (e.g. 8-bit 256/(256-c), 0..=232).
+    let reciprocal_zero = GainRange {
+        min: 0,
+        max: 232,
+        unity: 0,
+        step: 1,
+        law: GainLaw::Reciprocal { full: 256 },
+    };
+    assert_eq!(code_to_gain(&reciprocal_zero, 0), Ok(1_000));
+    assert_eq!(gain_to_code(&reciprocal_zero, 1_000), Ok(0));
+    assert_eq!(gain_to_code(&reciprocal_zero, 2_000), Ok(128));
+    assert_eq!(code_to_gain(&reciprocal_zero, 128), Ok(2_000));
+    assert_eq!(code_to_gain(&reciprocal_zero, 232), Ok(10_667));
+
+    // Decibel with unity = 0 (e.g. 0.3 dB/step, 0..=240).
+    let decibel_zero = GainRange {
+        min: 0,
+        max: 240,
+        unity: 0,
+        step: 1,
+        law: GainLaw::Decibel {
+            milli_db_per_code: 300,
+        },
+    };
+    assert_eq!(code_to_gain(&decibel_zero, 0), Ok(1_000));
+    assert_eq!(gain_to_code(&decibel_zero, 1_000), Ok(0));
+    assert_eq!(gain_to_code(&decibel_zero, 2_000), Ok(20));
+    assert_eq!(code_to_gain(&decibel_zero, 20), Ok(1_995));
+}

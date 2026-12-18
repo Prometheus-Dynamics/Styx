@@ -21,9 +21,9 @@ pub use crate::algos::denoise::{
     TdnTuning,
 };
 pub use crate::algos::lux::LuxTuning;
-use crate::error::Result;
+use crate::error::{AlgoError, Result};
+use crate::raw_stats::Cfa;
 
-#[cfg(feature = "serde")]
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +41,13 @@ pub struct Tuning {
     /// Free-form description (sensor, lens, source of the data).
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub description: Option<String>,
+    /// Native colour filter array order (`rggb`, `grbg`, `gbrg`, `bggr`, or `mono`), when declared
+    /// by the sensor's tuning profile.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub bayer: Option<Cfa>,
     /// Monochrome sensor (no colour filter array): bypasses AWB, locks neutral colour gains
     /// and identity CCM, and disables colour-only denoise/GEQ/chroma shading.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
@@ -119,6 +126,16 @@ pub struct TimingTuning {
 impl Tuning {
     /// Check every section.
     pub fn validate(&self) -> Result<()> {
+        if self.monochrome && matches!(self.bayer, Some(b) if b != Cfa::Mono) {
+            return Err(AlgoError::tuning(
+                "monochrome tuning cannot declare a colour Bayer pattern",
+            ));
+        }
+        if !self.monochrome && self.bayer == Some(Cfa::Mono) {
+            return Err(AlgoError::tuning(
+                "bayer = \"mono\" requires monochrome = true",
+            ));
+        }
         if let Some(b) = &self.black_level {
             b.validate()?;
         }

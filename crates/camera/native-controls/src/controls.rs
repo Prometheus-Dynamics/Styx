@@ -360,9 +360,7 @@ impl NativeControls {
         if mode.line_time_ps == 0 {
             return Err(Error::Mode("line_time_ps is zero"));
         }
-        if mode.analogue_gain.unity == 0 {
-            return Err(Error::Mode("analogue gain has no unity code"));
-        }
+        gain::validate_range(&mode.analogue_gain)?;
         let limits = Limits {
             line_time_ps: mode.line_time_ps,
             frame_offset_ps: mode.frame_offset_ps,

@@ -32,6 +32,7 @@ use styx_lemnos::{Chain, ChainError, Error, SENSOR_TAG, find_chains};
 pub struct Camera {
     chain: Chain,
     link: LinkCheck,
+    identity: Option<String>,
 }
 
 impl Camera {
@@ -39,6 +40,7 @@ impl Camera {
         Self {
             chain,
             link: LinkCheck::Unknown("the receiver's source has not been read"),
+            identity: None,
         }
     }
 
@@ -83,6 +85,12 @@ impl Camera {
     /// not asked, as [`cameras`] does). A mismatch or nothing wired is refused by [`discover`], not carried here.
     pub fn link(&self) -> &LinkCheck {
         &self.link
+    }
+
+    /// The sensor's `camera.sensor/1` identity string, when read by [`discover`] (`None` when
+    /// the sensor answered `NOT_SUPPORTED` or was resolved offline by [`cameras`]).
+    pub fn identity(&self) -> Option<&str> {
+        self.identity.as_deref()
     }
 }
 
@@ -235,6 +243,7 @@ fn wiring(client: &Client, mut camera: Camera) -> Result<Camera, (String, Refusa
         )),
         (other, _) => {
             camera.link = other;
+            camera.identity = identity;
             Ok(camera)
         }
     }

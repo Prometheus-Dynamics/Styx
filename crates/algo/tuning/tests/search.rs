@@ -3,7 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use styx_tuning::{GENERIC_NAME, Origin, Source, TuningSearch};
+use styx_aaa::Cfa;
+use styx_tuning::{GENERIC_NAME, Origin, Source, TuningSearch, sensor_model_from_identity};
 
 fn data() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
@@ -294,6 +295,7 @@ fn the_bundled_ov9282_mono_and_ov4688_bggr10_baseline_tunings_load_and_build() {
             found.describe()
         );
         assert!(found.skipped.is_empty(), "{}", found.describe());
+        assert_eq!(found.tuning.bayer, Some(Cfa::Mono));
         assert!(found.tuning.monochrome);
         assert!(found.tuning.awb.is_none());
         assert_eq!(found.tuning.test_patterns.len(), 8);
@@ -320,6 +322,7 @@ fn the_bundled_ov9282_mono_and_ov4688_bggr10_baseline_tunings_load_and_build() {
             found.describe()
         );
         assert!(found.skipped.is_empty(), "{}", found.describe());
+        assert_eq!(found.tuning.bayer, Some(Cfa::Bggr));
         assert!(!found.tuning.monochrome);
         assert!(!found.tuning.awb.as_ref().expect("awb").bayes);
         assert!(found.tuning.ccm.is_some());
@@ -361,4 +364,104 @@ fn system_searches_the_board_directory_then_the_bundled_install() {
         s.bundled.as_deref(),
         Some(Path::new("/usr/share/styx/tuning"))
     );
+}
+
+#[test]
+fn the_bundled_imx214_imx415_imx219_ov5647_and_ov5640_tunings_load_and_build() {
+    let cases = [
+        ("imx214", Cfa::Rggb, 0.0625),
+        ("imx415", Cfa::Gbrg, 0.048828125),
+        ("imx219", Cfa::Rggb, 0.0625),
+        ("ov5647", Cfa::Bggr, 0.015625),
+        ("ov5640", Cfa::Bggr, 0.015625),
+    ];
+    for (model, expected_bayer, expected_blc) in cases {
+        let file = format!("{model}.toml");
+        let found = TuningSearch::new([], Some(bundled_install())).find(Some(&file));
+        assert!(
+            matches!(
+                found.source,
+                Source::File { ref path, origin: Origin::Bundled }
+                    if path.file_name().and_then(|n| n.to_str()) == Some(file.as_str())
+            ),
+            "{model}: {}",
+            found.describe()
+        );
+        assert!(found.skipped.is_empty(), "{model}: {}", found.describe());
+        assert_eq!(found.tuning.bayer, Some(expected_bayer), "{model}");
+        assert!(!found.tuning.monochrome, "{model}");
+        let black = found.tuning.black_level.as_ref().expect("black level");
+        assert!(
+            (black.r - expected_blc).abs() < 1e-9,
+            "{model}: {}",
+            black.r
+        );
+        let agc = found.tuning.agc.as_ref().expect("agc");
+        assert!(agc.exposure_modes.contains_key("normal"), "{model}");
+        let awb = found.tuning.awb.as_ref().expect("awb");
+        assert!(!awb.bayes, "{model}");
+        let ccm = found.tuning.ccm.as_ref().expect("ccm");
+        assert!(!ccm.ccms.is_empty(), "{model}");
+        assert!(found.tuning.timing.is_some(), "{model}");
+        let mut pipeline = styx_aaa::Pipeline::from_tuning(&found.tuning).expect("builds");
+        pipeline
+            .prepare(&styx_aaa::CameraConfig::default())
+            .expect("prepares");
+    }
+}
+
+#[test]
+fn sensor_identities_resolve_by_hardware_model_and_never_brand_name() {
+    let search = TuningSearch::new([], Some(bundled_install()));
+
+    for (identity, want) in [
+        ("imx214 10-001a", "imx214"),
+        ("sony,imx214", "imx214"),
+        ("imx415 2-001a", "imx415"),
+        ("imx415_4lane", "imx415"),
+        ("IMX219 10-0010", "imx219"),
+        ("arducam-imx219 10-0010", "imx219"),
+        ("ov5647 10-0036", "ov5647"),
+        ("ovti,ov5647", "ov5647"),
+        ("ov5640_mipi 1-003c", "ov5640"),
+    ] {
+        assert_eq!(
+            sensor_model_from_identity(identity).as_deref(),
+            Some(want),
+            "{identity}"
+        );
+        let found = search.find_for_sensor(None, Some(identity), None);
+        let want_file = format!("{want}.toml");
+        assert!(
+            matches!(
+                found.source,
+                Source::File { ref path, origin: Origin::Bundled }
+                    if path.file_name().and_then(|n| n.to_str()) == Some(want_file.as_str())
+            ),
+            "{identity}: {}",
+            found.describe()
+        );
+    }
+
+    // Driver fallback when sensor identity() is absent (NOT_SUPPORTED).
+    let found = search.find_for_sensor(None, None, Some("imx415"));
+    assert!(
+        matches!(
+            found.source,
+            Source::File { ref path, origin: Origin::Bundled } if path.ends_with("imx415.toml")
+        ),
+        "{}",
+        found.describe()
+    );
+
+    // Brand-only or generic names never match a sensor tuning and fall back to generic.toml.
+    for brand_only in ["raspicam", "arducam-v2", "cam0-sensor", "picamera"] {
+        assert_eq!(sensor_model_from_identity(brand_only), None, "{brand_only}");
+        let found = search.find_for_sensor(None, Some(brand_only), None);
+        assert!(
+            matches!(found.source, Source::Generic { .. }),
+            "{brand_only}: {}",
+            found.describe()
+        );
+    }
 }

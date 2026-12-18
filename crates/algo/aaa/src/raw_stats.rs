@@ -14,11 +14,16 @@
 
 use alloc::{vec, vec::Vec};
 
+#[cfg(feature = "serde")]
+use serde::{Deserialize, Serialize};
+
 use crate::stats::{ColourZone, LumaZone, Statistics, ZoneGrid};
 
 /// The Bayer order of the rows: the colours of the top-left quad, row by row, or `Mono` for a
 /// monochrome sensor with no colour filter array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
 pub enum Cfa {
     /// R G / G B.
     Rggb,

@@ -915,22 +915,6 @@ fn open<R>(
     slot.set_requested(settings.fps_milli);
     match selection.owner {
         Backend::Native => {
-            // The camera's tuning, when it names one: the test pattern labels, and the sensor's
-            // timing, which makes each frame's time its exposure's middle. Read at each open (not
-            // per frame), so an edited file counts from the next open.
-            #[cfg_attr(not(feature = "aaa"), allow(unused_mut))]
-            let mut exposure_timing = None;
-            #[cfg(feature = "aaa")]
-            if slot.settings.tuning.is_some() {
-                let found = crate::isp::find_tuning(
-                    &shared.config.tuning_dirs,
-                    slot.settings.tuning.as_deref(),
-                );
-                exposure_timing = found.tuning.timing.map(exposure_timing_of);
-                if slot.test_pattern_labels().is_empty() && !found.tuning.test_patterns.is_empty() {
-                    slot.set_test_pattern_labels(found.tuning.test_patterns);
-                }
-            }
             let socket = shared
                 .lemnos_socket
                 .as_ref()
@@ -956,6 +940,31 @@ fn open<R>(
                 .iter()
                 .find(|c| c.name() == selection.key)
                 .ok_or_else(|| format!("native camera {} is not on the daemon", selection.key))?;
+            let sensor_identity = camera.identity().map(str::to_owned);
+            let sensor_driver =
+                (!camera.sensor().driver.is_empty()).then(|| camera.sensor().driver.clone());
+            // The camera's tuning (explicit or resolved from its Lemnos `camera.sensor/1`
+            // identity/driver): the test pattern labels, and the sensor's timing, which makes each
+            // frame's time its exposure's middle. Read at each open (not per frame), so an edited
+            // file counts from the next open.
+            #[cfg_attr(not(feature = "aaa"), allow(unused_mut))]
+            let mut exposure_timing = None;
+            #[cfg(feature = "aaa")]
+            if slot.settings.tuning.is_some()
+                || sensor_identity.is_some()
+                || sensor_driver.is_some()
+            {
+                let found = crate::isp::find_tuning_for_sensor(
+                    &shared.config.tuning_dirs,
+                    slot.settings.tuning.as_deref(),
+                    sensor_identity.as_deref(),
+                    sensor_driver.as_deref(),
+                );
+                exposure_timing = found.tuning.timing.map(exposure_timing_of);
+                if slot.test_pattern_labels().is_empty() && !found.tuning.test_patterns.is_empty() {
+                    slot.set_test_pattern_labels(found.tuning.test_patterns);
+                }
+            }
             slot.set_health(native_health(camera.health(), camera.reason()));
             let (mode_lines, raw_modes) = read_modes(&client, camera);
             slot.set_modes(mode_lines);
@@ -1024,6 +1033,8 @@ fn open<R>(
                 modes: chosen,
                 exposures,
                 isps: camera.isps().to_vec(),
+                sensor_identity,
+                sensor_driver,
             };
             Ok(run(&mut capture, Some(&reports)))
         }
@@ -1609,6 +1620,8 @@ pub(crate) struct Reports {
     exposures: Receiver<ExposureReport>,
     /// The camera's ISP devices, in link order, for the processed stream.
     isps: Vec<styx_lemnos::DeviceEntry>,
+    sensor_identity: Option<String>,
+    sensor_driver: Option<String>,
 }
 
 /// Records standard controls accepted by the camera so status (`requested_milli`) and subsequent
@@ -1689,6 +1702,8 @@ fn pump(
         backoff: shared.backoff,
         now: &now,
         tuning_dirs: &shared.config.tuning_dirs,
+        sensor_identity: reports.and_then(|r| r.sensor_identity.clone()),
+        sensor_driver: reports.and_then(|r| r.sensor_driver.clone()),
     };
     let ctx = &ctx;
     std::thread::scope(|scope| {
@@ -2342,11 +2357,11 @@ mod tests {
         let (older, _) = current.split_once("\n[timing]").expect("bundled timing");
         std::fs::write(installed.path().join(file), older).unwrap();
         let dirs = [installed.path().to_owned(), bundled];
-        let selected = crate::isp::find_tuning(&dirs, Some(file));
+        let selected = crate::isp::find_tuning_for_sensor(&dirs, Some(file), None, None);
         assert!(!selected.is_fallback());
         assert!(selected.tuning.timing.is_none());
 
-        let selected = crate::isp::find_tuning(&dirs[1..], Some(file));
+        let selected = crate::isp::find_tuning_for_sensor(&dirs[1..], Some(file), None, None);
         let timing = exposure_timing_of(selected.tuning.timing.expect("sensor timing"));
         assert_eq!(timing.shutter, styx_native_controls::Shutter::Global);
         // Increasing the exposure by 2 ms moves its middle 1 ms earlier, independent

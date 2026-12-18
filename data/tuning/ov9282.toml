@@ -13,6 +13,7 @@
 # - Temporal denoise stays off until a dark-frame noise profile is measured on silicon.
 
 description = "ov9282 baseline monochrome (untested on silicon)"
+bayer = "mono"
 monochrome = true
 test_patterns = [
     "Off",

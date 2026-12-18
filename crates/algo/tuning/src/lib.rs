@@ -166,9 +166,38 @@ impl TuningSearch {
     /// The tuning named `name` (a sensor description's tuning file name, `None` for none), or the
     /// generic one, or the defaults. Says which, and passes over what did not load.
     pub fn find(&self, name: Option<&str>) -> Found {
+        self.find_candidates(name.map(str::to_owned), name.into_iter().collect())
+    }
+
+    /// Resolves a tuning file for a camera: explicit `requested` file name first, otherwise the
+    /// hardware sensor model extracted from Lemnos `camera.sensor/1` `identity` and/or `driver`
+    /// (`<model>.toml`), otherwise `generic.toml`, otherwise `styx-aaa` defaults.
+    pub fn find_for_sensor(
+        &self,
+        requested: Option<&str>,
+        identity: Option<&str>,
+        driver: Option<&str>,
+    ) -> Found {
+        if requested.is_some() {
+            return self.find(requested);
+        }
+        let mut names = Vec::new();
+        for raw in [identity, driver].into_iter().flatten() {
+            if let Some(model) = sensor_model_from_identity(raw) {
+                let file = format!("{model}.toml");
+                if !names.contains(&file) {
+                    names.push(file);
+                }
+            }
+        }
+        let asked = names.first().cloned();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.find_candidates(asked, refs)
+    }
+
+    fn find_candidates(&self, requested: Option<String>, names: Vec<&str>) -> Found {
         let mut skipped = Vec::new();
-        let requested = name.map(str::to_owned);
-        if let Some(name) = name {
+        for name in names {
             match plain_name(name) {
                 Err(reason) => skipped.push(Skipped {
                     path: PathBuf::from(name),
@@ -209,6 +238,30 @@ impl TuningSearch {
             skipped,
         }
     }
+}
+
+/// Extracts a hardware sensor model identifier from a `camera.sensor/1` `identity` or driver
+/// string (for example `"imx219 10-0010"`, `"sony,imx415"`, or `"ov5640_mipi"` -> `"imx219"`,
+/// `"imx415"`, `"ov5640"`).
+///
+/// Matches strictly hardware sensor IC model tokens (`1..=6` ASCII letters followed by at least 3
+/// digits), never brand names, bus addresses, or lane suffixes.
+pub fn sensor_model_from_identity(identity: &str) -> Option<String> {
+    identity
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_ascii_lowercase)
+        .find(|tok| is_sensor_model_token(tok))
+}
+
+fn is_sensor_model_token(token: &str) -> bool {
+    let letters = token.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if !(1..=6).contains(&letters) {
+        return false;
+    }
+    let rest = &token[letters..];
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && rest.bytes().filter(u8::is_ascii_digit).count() >= 3
 }
 
 /// Whether `name` is a plain file name: no directory part, not empty, not `.` or `..`.

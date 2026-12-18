@@ -16,25 +16,49 @@ use lemnos_contract_camera_sensor::{GainLaw, GainRange};
 
 use crate::error::Error;
 
+/// Checks that `range` can convert codes and gains under its [`GainLaw`].
+///
+/// An all-zero [`GainRange`] means the mode exposes no analogue gain, and a linear law requires a
+/// non-zero `unity` code (`gain = c / u`). Reciprocal and decibel laws allow `unity == 0` (used by
+/// sensors whose register code `0` is `1.0x` / `0.0 dB`).
+pub(crate) fn validate_range(range: &GainRange) -> Result<(), Error> {
+    if range.min == 0 && range.max == 0 && range.unity == 0 && range.step == 0 {
+        return Err(Error::Mode("analogue gain has no unity code"));
+    }
+    match range.law {
+        GainLaw::Linear => {
+            if range.unity == 0 {
+                return Err(Error::Mode("analogue gain has no unity code"));
+            }
+        }
+        GainLaw::Reciprocal { full } => {
+            if range.max >= full || range.unity >= full {
+                return Err(Error::Mode(
+                    "reciprocal gain law: the full code is not above the gain codes",
+                ));
+            }
+        }
+        GainLaw::Decibel { milli_db_per_code } => {
+            if milli_db_per_code == 0 {
+                return Err(Error::Mode("decibel gain law has zero step"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The sensor's gain code for `milli` thousandths of gain under the range's law, rounded to the
 /// nearest code and then to the nearest step counted from the lowest code. A gain the law gives no
 /// code for (zero, or a gain past a reciprocal law's full code) is refused. Does not check the
 /// range's bounds: the caller does.
 pub fn gain_to_code(range: &GainRange, milli: u32) -> Result<u32, Error> {
-    if range.unity == 0 {
-        return Err(Error::Mode("analogue gain has no unity code"));
-    }
+    validate_range(range)?;
     if milli == 0 {
         return Err(Error::Mode("a gain of zero has no code"));
     }
     let raw: f64 = match range.law {
         GainLaw::Linear => f64::from(milli) * f64::from(range.unity) / 1000.0,
         GainLaw::Reciprocal { full } => {
-            if range.max >= full {
-                return Err(Error::Mode(
-                    "reciprocal gain law: the full code is not above the gain codes",
-                ));
-            }
             let (full, unity, gain) = (
                 f64::from(full),
                 f64::from(range.unity),
@@ -57,9 +81,7 @@ pub fn gain_to_code(range: &GainRange, milli: u32) -> Result<u32, Error> {
 /// thousandth. The inverse of [`gain_to_code`]. A code the law does not give a gain for (a
 /// reciprocal law's full code or past it) is refused.
 pub fn code_to_gain(range: &GainRange, code: u32) -> Result<u32, Error> {
-    if range.unity == 0 {
-        return Err(Error::Mode("analogue gain has no unity code"));
-    }
+    validate_range(range)?;
     let milli: f64 = match range.law {
         GainLaw::Linear => f64::from(code) * 1000.0 / f64::from(range.unity),
         GainLaw::Reciprocal { full } => {
