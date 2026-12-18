@@ -267,6 +267,37 @@ fn dispatchers_match_the_oracle() {
         scalar::yuyv_box2_chroma_row(&c0, &c1, &c2, &c3, &mut cu_want, &mut cv_want, width);
         assert_eq!(cu_got, cu_want, "yuyv_box2_chroma u pairs {width}");
         assert_eq!(cv_got, cv_want, "yuyv_box2_chroma v pairs {width}");
+
+        let (mut qy0_got, mut qy1_got) = (vec![0xAA; width * 2], vec![0xBB; width * 2]);
+        let (mut qy0_want, mut qy1_want) = (vec![0; width * 2], vec![0; width * 2]);
+        let (mut qu_got, mut qv_got) = (vec![0xCC; width], vec![0xDD; width]);
+        let (mut qu_want, mut qv_want) = (vec![0; width], vec![0; width]);
+        yuyv_box2_i420_quad_row(
+            &c0,
+            &c1,
+            &c2,
+            &c3,
+            &mut qy0_got,
+            &mut qy1_got,
+            &mut qu_got,
+            &mut qv_got,
+            width,
+        );
+        scalar::yuyv_box2_i420_quad_row(
+            &c0,
+            &c1,
+            &c2,
+            &c3,
+            &mut qy0_want,
+            &mut qy1_want,
+            &mut qu_want,
+            &mut qv_want,
+            width,
+        );
+        assert_eq!(qy0_got, qy0_want, "yuyv_box2_i420_quad y0 pairs {width}");
+        assert_eq!(qy1_got, qy1_want, "yuyv_box2_i420_quad y1 pairs {width}");
+        assert_eq!(qu_got, qu_want, "yuyv_box2_i420_quad u pairs {width}");
+        assert_eq!(qv_got, qv_want, "yuyv_box2_i420_quad v pairs {width}");
     }
 }
 

@@ -932,6 +932,115 @@ pub(crate) unsafe fn yuyv_box2_chroma_avx2(
     blocks * 8
 }
 
+/// Fused 4-row YUYV 2x2 box downscale directly to two I420 luma rows and one U/V chroma row.
+///
+/// # Safety
+/// AVX2 must be available; each input row holds `8 * pairs` bytes, `y0_dst`/`y1_dst` hold
+/// `2 * pairs` bytes, and `u_dst`/`v_dst` hold `pairs` bytes.
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn yuyv_box2_i420_quad_avx2(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 8;
+    let mask = _mm256_set1_epi16(0x00FF);
+    let ones = _mm256_set1_epi16(1);
+    let two = _mm256_set1_epi32(2);
+    let four = _mm256_set1_epi32(4);
+    let split_mask = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    for i in 0..blocks {
+        // SAFETY: 64 bytes (8 output chroma pairs, 16 luma pixels) of each of the 4 rows ->
+        // 16 bytes each of `y0_dst` and `y1_dst`, 8 bytes each of `u_dst` and `v_dst`.
+        unsafe {
+            let off = i * 64;
+            let p0 = r0.as_ptr().add(off);
+            let p1 = r1.as_ptr().add(off);
+            let p2 = r2.as_ptr().add(off);
+            let p3 = r3.as_ptr().add(off);
+
+            let a0 = _mm256_loadu_si256(p0.cast());
+            let b0 = _mm256_loadu_si256(p0.add(32).cast());
+            let a1 = _mm256_loadu_si256(p1.cast());
+            let b1 = _mm256_loadu_si256(p1.add(32).cast());
+
+            let y0_a = _mm256_srli_epi32::<2>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_and_si256(a0, mask), ones),
+                    _mm256_madd_epi16(_mm256_and_si256(a1, mask), ones),
+                ),
+                two,
+            ));
+            let y0_b = _mm256_srli_epi32::<2>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_and_si256(b0, mask), ones),
+                    _mm256_madd_epi16(_mm256_and_si256(b1, mask), ones),
+                ),
+                two,
+            ));
+            let y0_16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(y0_a, y0_b));
+            let y0_8 = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0xD8>(
+                _mm256_packus_epi16(y0_16, y0_16),
+            ));
+            _mm_storeu_si128(y0_dst.as_mut_ptr().add(i * 16).cast(), y0_8);
+
+            let c01_a = _mm256_add_epi16(_mm256_srli_epi16::<8>(a0), _mm256_srli_epi16::<8>(a1));
+            let c01_b = _mm256_add_epi16(_mm256_srli_epi16::<8>(b0), _mm256_srli_epi16::<8>(b1));
+
+            let a2 = _mm256_loadu_si256(p2.cast());
+            let b2 = _mm256_loadu_si256(p2.add(32).cast());
+            let a3 = _mm256_loadu_si256(p3.cast());
+            let b3 = _mm256_loadu_si256(p3.add(32).cast());
+
+            let y1_a = _mm256_srli_epi32::<2>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_and_si256(a2, mask), ones),
+                    _mm256_madd_epi16(_mm256_and_si256(a3, mask), ones),
+                ),
+                two,
+            ));
+            let y1_b = _mm256_srli_epi32::<2>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_and_si256(b2, mask), ones),
+                    _mm256_madd_epi16(_mm256_and_si256(b3, mask), ones),
+                ),
+                two,
+            ));
+            let y1_16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(y1_a, y1_b));
+            let y1_8 = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0xD8>(
+                _mm256_packus_epi16(y1_16, y1_16),
+            ));
+            _mm_storeu_si128(y1_dst.as_mut_ptr().add(i * 16).cast(), y1_8);
+
+            let c23_a = _mm256_add_epi16(_mm256_srli_epi16::<8>(a2), _mm256_srli_epi16::<8>(a3));
+            let c23_b = _mm256_add_epi16(_mm256_srli_epi16::<8>(b2), _mm256_srli_epi16::<8>(b3));
+
+            let sum_a = _mm256_add_epi16(c01_a, c23_a);
+            let sw_a = _mm256_shufflelo_epi16::<0xD8>(_mm256_shufflehi_epi16::<0xD8>(sum_a));
+            let uv_a = _mm256_srli_epi32::<3>(_mm256_add_epi32(_mm256_madd_epi16(sw_a, ones), four));
+            let sum_b = _mm256_add_epi16(c01_b, c23_b);
+            let sw_b = _mm256_shufflelo_epi16::<0xD8>(_mm256_shufflehi_epi16::<0xD8>(sum_b));
+            let uv_b = _mm256_srli_epi32::<3>(_mm256_add_epi32(_mm256_madd_epi16(sw_b, ones), four));
+            let w = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(uv_a, uv_b));
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(w, w));
+            let split = _mm_shuffle_epi8(_mm256_castsi256_si128(packed), split_mask);
+            _mm_storel_epi64(u_dst.as_mut_ptr().add(i * 8).cast(), split);
+            _mm_storel_epi64(
+                v_dst.as_mut_ptr().add(i * 8).cast(),
+                _mm_srli_si128::<8>(split),
+            );
+        }
+    }
+    blocks * 8
+}
+
 /// Reverse the 8 16-bit lanes of `v`.
 #[inline(always)]
 unsafe fn rev_u16x8(v: __m128i) -> __m128i {

@@ -160,6 +160,85 @@ pub(crate) unsafe fn nonzero_mask_64_avx2(coefs: &[i16; 64]) -> u64 {
     }
 }
 
+const ZZ_MASKS: [[[u8; 16]; 8]; 8] = {
+    let mut masks = [[[0x80u8; 16]; 8]; 8];
+    let mut chunk = 0;
+    while chunk < 8 {
+        let mut lane = 0;
+        while lane < 8 {
+            let nat = crate::jpeg::ZIGZAG[8 * chunk + lane] as usize;
+            let row = nat / 8;
+            let col = nat % 8;
+            masks[chunk][row][2 * lane] = (2 * col) as u8;
+            masks[chunk][row][2 * lane + 1] = (2 * col + 1) as u8;
+            lane += 1;
+        }
+        chunk += 1;
+    }
+    masks
+};
+
+const ZZ_USED: [u8; 8] = {
+    let mut used = [0u8; 8];
+    let mut chunk = 0;
+    while chunk < 8 {
+        let mut lane = 0;
+        while lane < 8 {
+            let row = crate::jpeg::ZIGZAG[8 * chunk + lane] as usize / 8;
+            used[chunk] |= 1u8 << row;
+            lane += 1;
+        }
+        chunk += 1;
+    }
+    used
+};
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn zz_chunk<const CHUNK: usize>(pv: &[__m256i; 8]) -> __m256i {
+    let used = ZZ_USED[CHUNK];
+    let mut acc = _mm256_setzero_si256();
+    let mut first = true;
+    let mut row = 0;
+    while row < 8 {
+        if (used & (1 << row)) != 0 {
+            // SAFETY: `ZZ_MASKS[CHUNK][row]` is a 16-byte static array.
+            let shuf = unsafe {
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(ZZ_MASKS[CHUNK][row].as_ptr().cast()))
+            };
+            let part = _mm256_shuffle_epi8(pv[row], shuf);
+            acc = if first {
+                first = false;
+                part
+            } else {
+                _mm256_or_si256(acc, part)
+            };
+        }
+        row += 1;
+    }
+    acc
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn quant_row_x2(
+    col: (__m256i, __m256i),
+    v: usize,
+    half_ptr: *const u32,
+    recip_ptr: *const u32,
+) -> __m256i {
+    // SAFETY: caller guarantees `half_ptr` and `recip_ptr` hold 64 `u32` elements and `v < 8`.
+    unsafe {
+        let hl = _mm256_broadcastsi128_si256(_mm_loadu_si128(half_ptr.add(8 * v).cast()));
+        let hh = _mm256_broadcastsi128_si256(_mm_loadu_si128(half_ptr.add(8 * v + 4).cast()));
+        let rl = _mm256_broadcastsi128_si256(_mm_loadu_si128(recip_ptr.add(8 * v).cast()));
+        let rh = _mm256_broadcastsi128_si256(_mm_loadu_si128(recip_ptr.add(8 * v + 4).cast()));
+        let qlo = quant8_i32(col.0, hl, rl, _mm256_srli_epi64::<32>(rl));
+        let qhi = quant8_i32(col.1, hh, rh, _mm256_srli_epi64::<32>(rh));
+        _mm256_packs_epi32(qlo, qhi)
+    }
+}
+
 /// # Safety
 /// AVX2 must be available; `band.len() >= 7 * stride + 8 * blocks`, `out.len() >= 64 * blocks`,
 /// and `masks` (when `Some`) has at least `blocks` entries.
@@ -170,33 +249,44 @@ pub(crate) unsafe fn fdct_quant_avx2(
     blocks: usize,
     quant: &FdctQuant,
     out: &mut [i16],
-    mut masks: Option<&mut [u64]>,
+    masks: Option<&mut [u64]>,
 ) {
-    // Broadcast each 4-element half of row `v` across both 128-bit lanes so one `quant8_i32`
-    // quantises both blocks in parallel.
-    let mut half_lo = [_mm256_setzero_si256(); 8];
-    let mut half_hi = [_mm256_setzero_si256(); 8];
-    let mut recip_lo_e = [_mm256_setzero_si256(); 8];
-    let mut recip_lo_o = [_mm256_setzero_si256(); 8];
-    let mut recip_hi_e = [_mm256_setzero_si256(); 8];
-    let mut recip_hi_o = [_mm256_setzero_si256(); 8];
-    let half_ptr = quant.half.as_ptr();
-    let recip_ptr = quant.recip31.as_ptr();
-    for v in 0..8 {
-        // SAFETY: `quant.half` and `quant.recip31` each hold 64 `u32` elements (8 rows of 8).
-        unsafe {
-            let hl = _mm_loadu_si128(half_ptr.add(8 * v).cast());
-            let hh = _mm_loadu_si128(half_ptr.add(8 * v + 4).cast());
-            half_lo[v] = _mm256_broadcastsi128_si256(hl);
-            half_hi[v] = _mm256_broadcastsi128_si256(hh);
-            let rl = _mm256_broadcastsi128_si256(_mm_loadu_si128(recip_ptr.add(8 * v).cast()));
-            let rh = _mm256_broadcastsi128_si256(_mm_loadu_si128(recip_ptr.add(8 * v + 4).cast()));
-            recip_lo_e[v] = rl;
-            recip_lo_o[v] = _mm256_srli_epi64::<32>(rl);
-            recip_hi_e[v] = rh;
-            recip_hi_o[v] = _mm256_srli_epi64::<32>(rh);
+    // SAFETY: forwarded from caller.
+    unsafe {
+        match masks {
+            Some(m) => fdct_quant_avx2_inner::<true, false>(band, stride, blocks, quant, out, m),
+            None => fdct_quant_avx2_inner::<false, false>(band, stride, blocks, quant, out, &mut []),
         }
     }
+}
+
+/// # Safety
+/// AVX2 must be available; `band.len() >= 7 * stride + 8 * blocks`, `out.len() >= 64 * blocks`,
+/// and `masks.len() >= blocks`.
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn fdct_quant_zigzag_avx2(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &FdctQuant,
+    out: &mut [i16],
+    masks: &mut [u64],
+) {
+    // SAFETY: forwarded from caller.
+    unsafe { fdct_quant_avx2_inner::<true, true>(band, stride, blocks, quant, out, masks) };
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn fdct_quant_avx2_inner<const WITH_MASKS: bool, const ZIGZAG_OUT: bool>(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &FdctQuant,
+    out: &mut [i16],
+    masks: &mut [u64],
+) {
+    let half_ptr = quant.half.as_ptr();
+    let recip_ptr = quant.recip31.as_ptr();
 
     let c128 = _mm256_set1_epi16(128);
     let bias_row = _mm256_set1_epi32(1 << 10);
@@ -228,25 +318,60 @@ pub(crate) unsafe fn fdct_quant_avx2(
 
             let dst0 = out_ptr.add(64 * i);
             let dst1 = out_ptr.add(64 * (i + 1));
-            let mut packed = [_mm256_setzero_si256(); 8];
-            for v in 0..8 {
-                let qlo = quant8_i32(col_out[v].0, half_lo[v], recip_lo_e[v], recip_lo_o[v]);
-                let qhi = quant8_i32(col_out[v].1, half_hi[v], recip_hi_e[v], recip_hi_o[v]);
-                let pv = _mm256_packs_epi32(qlo, qhi);
-                packed[v] = pv;
-                _mm_storeu_si128(dst0.add(8 * v).cast(), _mm256_castsi256_si128(pv));
-                _mm_storeu_si128(dst1.add(8 * v).cast(), _mm256_extracti128_si256::<1>(pv));
-            }
-            if let Some(masks) = masks.as_deref_mut() {
-                let mut m0 = 0u64;
-                let mut m1 = 0u64;
-                for k in 0..4 {
-                    let z0 = _mm256_cmpeq_epi16(packed[2 * k], zero);
-                    let z1 = _mm256_cmpeq_epi16(packed[2 * k + 1], zero);
-                    let m = !(_mm256_movemask_epi8(_mm256_packs_epi16(z0, z1)) as u32);
-                    m0 |= u64::from(m & 0xFFFF) << (16 * k);
-                    m1 |= u64::from(m >> 16) << (16 * k);
+            let mut m0 = 0u64;
+            let mut m1 = 0u64;
+            if ZIGZAG_OUT {
+                let mut pv = [_mm256_setzero_si256(); 8];
+                for v in 0..8 {
+                    pv[v] = quant_row_x2(col_out[v], v, half_ptr, recip_ptr);
                 }
+                macro_rules! emit_zz_pair {
+                    ($k:literal, $c0:literal, $c1:literal) => {{
+                        let pv0 = zz_chunk::<$c0>(&pv);
+                        let pv1 = zz_chunk::<$c1>(&pv);
+                        _mm_storeu_si128(dst0.add(8 * $c0).cast(), _mm256_castsi256_si128(pv0));
+                        _mm_storeu_si128(
+                            dst1.add(8 * $c0).cast(),
+                            _mm256_extracti128_si256::<1>(pv0),
+                        );
+                        _mm_storeu_si128(dst0.add(8 * $c1).cast(), _mm256_castsi256_si128(pv1));
+                        _mm_storeu_si128(
+                            dst1.add(8 * $c1).cast(),
+                            _mm256_extracti128_si256::<1>(pv1),
+                        );
+                        if WITH_MASKS {
+                            let z0 = _mm256_cmpeq_epi16(pv0, zero);
+                            let z1 = _mm256_cmpeq_epi16(pv1, zero);
+                            let m = !(_mm256_movemask_epi8(_mm256_packs_epi16(z0, z1)) as u32);
+                            m0 |= u64::from(m & 0xFFFF) << (16 * $k);
+                            m1 |= u64::from(m >> 16) << (16 * $k);
+                        }
+                    }};
+                }
+                emit_zz_pair!(0, 0, 1);
+                emit_zz_pair!(1, 2, 3);
+                emit_zz_pair!(2, 4, 5);
+                emit_zz_pair!(3, 6, 7);
+            } else {
+                for k in 0..4 {
+                    let v0 = 2 * k;
+                    let v1 = v0 + 1;
+                    let pv0 = quant_row_x2(col_out[v0], v0, half_ptr, recip_ptr);
+                    let pv1 = quant_row_x2(col_out[v1], v1, half_ptr, recip_ptr);
+                    _mm_storeu_si128(dst0.add(8 * v0).cast(), _mm256_castsi256_si128(pv0));
+                    _mm_storeu_si128(dst1.add(8 * v0).cast(), _mm256_extracti128_si256::<1>(pv0));
+                    _mm_storeu_si128(dst0.add(8 * v1).cast(), _mm256_castsi256_si128(pv1));
+                    _mm_storeu_si128(dst1.add(8 * v1).cast(), _mm256_extracti128_si256::<1>(pv1));
+                    if WITH_MASKS {
+                        let z0 = _mm256_cmpeq_epi16(pv0, zero);
+                        let z1 = _mm256_cmpeq_epi16(pv1, zero);
+                        let m = !(_mm256_movemask_epi8(_mm256_packs_epi16(z0, z1)) as u32);
+                        m0 |= u64::from(m & 0xFFFF) << (16 * k);
+                        m1 |= u64::from(m >> 16) << (16 * k);
+                    }
+                }
+            }
+            if WITH_MASKS {
                 masks[i] = m0;
                 masks[i + 1] = m1;
             }
@@ -275,22 +400,47 @@ pub(crate) unsafe fn fdct_quant_avx2(
             let col_out = fdct_1d_x2::<17>(t, bias_col);
 
             let dst0 = out_ptr.add(64 * i);
-            let mut packed = [_mm256_setzero_si256(); 8];
-            for v in 0..8 {
-                let qlo = quant8_i32(col_out[v].0, half_lo[v], recip_lo_e[v], recip_lo_o[v]);
-                let qhi = quant8_i32(col_out[v].1, half_hi[v], recip_hi_e[v], recip_hi_o[v]);
-                let pv = _mm256_packs_epi32(qlo, qhi);
-                packed[v] = pv;
-                _mm_storeu_si128(dst0.add(8 * v).cast(), _mm256_castsi256_si128(pv));
-            }
-            if let Some(masks) = masks {
-                let mut m0 = 0u64;
-                for k in 0..4 {
-                    let z0 = _mm256_cmpeq_epi16(packed[2 * k], zero);
-                    let z1 = _mm256_cmpeq_epi16(packed[2 * k + 1], zero);
-                    let m = !(_mm256_movemask_epi8(_mm256_packs_epi16(z0, z1)) as u32);
-                    m0 |= u64::from(m & 0xFFFF) << (16 * k);
+            let mut m0 = 0u64;
+            if ZIGZAG_OUT {
+                let mut pv = [_mm256_setzero_si256(); 8];
+                for v in 0..8 {
+                    pv[v] = quant_row_x2(col_out[v], v, half_ptr, recip_ptr);
                 }
+                macro_rules! emit_zz_single {
+                    ($k:literal, $c0:literal, $c1:literal) => {{
+                        let pv0 = zz_chunk::<$c0>(&pv);
+                        let pv1 = zz_chunk::<$c1>(&pv);
+                        _mm_storeu_si128(dst0.add(8 * $c0).cast(), _mm256_castsi256_si128(pv0));
+                        _mm_storeu_si128(dst0.add(8 * $c1).cast(), _mm256_castsi256_si128(pv1));
+                        if WITH_MASKS {
+                            let z0 = _mm256_cmpeq_epi16(pv0, zero);
+                            let z1 = _mm256_cmpeq_epi16(pv1, zero);
+                            let m = !(_mm256_movemask_epi8(_mm256_packs_epi16(z0, z1)) as u32);
+                            m0 |= u64::from(m & 0xFFFF) << (16 * $k);
+                        }
+                    }};
+                }
+                emit_zz_single!(0, 0, 1);
+                emit_zz_single!(1, 2, 3);
+                emit_zz_single!(2, 4, 5);
+                emit_zz_single!(3, 6, 7);
+            } else {
+                for k in 0..4 {
+                    let v0 = 2 * k;
+                    let v1 = v0 + 1;
+                    let pv0 = quant_row_x2(col_out[v0], v0, half_ptr, recip_ptr);
+                    let pv1 = quant_row_x2(col_out[v1], v1, half_ptr, recip_ptr);
+                    _mm_storeu_si128(dst0.add(8 * v0).cast(), _mm256_castsi256_si128(pv0));
+                    _mm_storeu_si128(dst0.add(8 * v1).cast(), _mm256_castsi256_si128(pv1));
+                    if WITH_MASKS {
+                        let z0 = _mm256_cmpeq_epi16(pv0, zero);
+                        let z1 = _mm256_cmpeq_epi16(pv1, zero);
+                        let m = !(_mm256_movemask_epi8(_mm256_packs_epi16(z0, z1)) as u32);
+                        m0 |= u64::from(m & 0xFFFF) << (16 * k);
+                    }
+                }
+            }
+            if WITH_MASKS {
                 masks[i] = m0;
             }
         }

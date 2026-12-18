@@ -370,24 +370,22 @@ impl Downscale {
                 );
             }
         } else if k == 2 {
-            let row_luma_bytes = dw * 4;
-            for oy in 0..dh {
-                let r0 = &data[(oy * 2) * stride..][..row_luma_bytes];
-                let r1 = &data[(oy * 2 + 1) * stride..][..row_luma_bytes];
-                styx_simd::yuyv_box2_luma_row(r0, r1, &mut luma[oy * dw..(oy + 1) * dw], dw);
-            }
-            // Shift-only 4-row x 2-macropixel chroma box average (`area = 8`, `(sum + 4) >> 3`).
+            // Single-pass 4-row fused YUYV box2 -> two I420 luma rows + U/V chroma rows so the
+            // source frame is read from memory once instead of twice.
             let row_bytes = cw * 8;
             for cy in 0..ch {
                 let r0 = &data[(cy * 4) * stride..][..row_bytes];
                 let r1 = &data[(cy * 4 + 1) * stride..][..row_bytes];
                 let r2 = &data[(cy * 4 + 2) * stride..][..row_bytes];
                 let r3 = &data[(cy * 4 + 3) * stride..][..row_bytes];
-                styx_simd::yuyv_box2_chroma_row(
+                let (y0, y1) = luma[(cy * 2) * dw..(cy * 2 + 2) * dw].split_at_mut(dw);
+                styx_simd::yuyv_box2_i420_quad_row(
                     r0,
                     r1,
                     r2,
                     r3,
+                    y0,
+                    y1,
                     &mut cu[cy * cw..(cy + 1) * cw],
                     &mut cv[cy * cw..(cy + 1) * cw],
                     cw,

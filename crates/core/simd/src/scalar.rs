@@ -377,6 +377,24 @@ pub fn yuyv_box2_chroma_row(
     }
 }
 
+/// Fused 4-row YUYV 2x2 box downscale directly to two I420 luma rows and one U/V chroma row.
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_box2_i420_quad_row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) {
+    yuyv_box2_luma_row(r0, r1, y0_dst, pairs * 2);
+    yuyv_box2_luma_row(r2, r3, y1_dst, pairs * 2);
+    yuyv_box2_chroma_row(r0, r1, r2, r3, u_dst, v_dst, pairs);
+}
+
 /// Splits `pairs` interleaved `(U, V)` pairs (`2 * pairs` bytes) into separate `u[..pairs]` and
 /// `v[..pairs]` planes.
 pub fn deinterleave_uv_row(src: &[u8], u: &mut [u8], v: &mut [u8], pairs: usize) {

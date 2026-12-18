@@ -32,6 +32,8 @@ extern crate std;
 #[cfg(test)]
 use std::{boxed::Box, vec::Vec};
 
+#[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "mcu-extra")]
@@ -114,6 +116,7 @@ impl X86FeatureSet {
     /// feature). `is_x86_feature_detected!` caches its answer. Without `std` there is no run
     /// time detection: the features the target is compiled for (`-C target-feature`,
     /// `-C target-cpu`).
+    #[inline(always)]
     pub fn detect() -> Self {
         #[cfg(all(
             feature = "std",
@@ -121,13 +124,25 @@ impl X86FeatureSet {
             any(target_arch = "x86", target_arch = "x86_64")
         ))]
         {
+            static CACHED: AtomicU8 = AtomicU8::new(0);
+            let mut bits = CACHED.load(Ordering::Relaxed);
+            if bits == 0 {
+                bits = 0x10
+                    | u8::from(std::is_x86_feature_detected!("sse2"))
+                    | (u8::from(std::is_x86_feature_detected!("ssse3")) << 1)
+                    | (u8::from(std::is_x86_feature_detected!("avx2")) << 2)
+                    | (u8::from(
+                        std::is_x86_feature_detected!("avx512f")
+                            && std::is_x86_feature_detected!("avx512bw")
+                            && std::is_x86_feature_detected!("avx512vbmi"),
+                    ) << 3);
+                CACHED.store(bits, Ordering::Relaxed);
+            }
             Self {
-                sse2: std::is_x86_feature_detected!("sse2"),
-                ssse3: std::is_x86_feature_detected!("ssse3"),
-                avx2: std::is_x86_feature_detected!("avx2"),
-                avx512vbmi: std::is_x86_feature_detected!("avx512f")
-                    && std::is_x86_feature_detected!("avx512bw")
-                    && std::is_x86_feature_detected!("avx512vbmi"),
+                sse2: (bits & 1) != 0,
+                ssse3: (bits & 2) != 0,
+                avx2: (bits & 4) != 0,
+                avx512vbmi: (bits & 8) != 0,
             }
         }
         #[cfg(all(
@@ -593,6 +608,56 @@ pub fn yuyv_box2_chroma_row(
             &r1[d * 8..],
             &r2[d * 8..],
             &r3[d * 8..],
+            &mut u_dst[d..],
+            &mut v_dst[d..],
+            n,
+        )
+    })
+}
+
+/// Fused 4-row YUYV 2x2 box downscale directly to two I420 luma rows (`2 * pairs` bytes each)
+/// and one U/V chroma row (`pairs` bytes each), matching [`yuyv_box2_luma_row`] and
+/// [`yuyv_box2_chroma_row`] bit for bit.
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_box2_i420_quad_row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> SimdBackend {
+    let row_bytes = pairs * 8;
+    let luma_bytes = pairs * 2;
+    let (r0, r1, r2, r3) = (
+        &r0[..row_bytes],
+        &r1[..row_bytes],
+        &r2[..row_bytes],
+        &r3[..row_bytes],
+    );
+    let (y0_dst, y1_dst) = (&mut y0_dst[..luma_bytes], &mut y1_dst[..luma_bytes]);
+    let (u_dst, v_dst) = (&mut u_dst[..pairs], &mut v_dst[..pairs]);
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if vector_enabled() {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::yuyv_box2_i420_quad_row(
+                r0, r1, r2, r3, y0_dst, y1_dst, u_dst, v_dst, pairs,
+            );
+        }
+    }
+    finish(outcome, pairs, |d, n| {
+        scalar::yuyv_box2_i420_quad_row(
+            &r0[d * 8..],
+            &r1[d * 8..],
+            &r2[d * 8..],
+            &r3[d * 8..],
+            &mut y0_dst[d * 2..],
+            &mut y1_dst[d * 2..],
             &mut u_dst[d..],
             &mut v_dst[d..],
             n,

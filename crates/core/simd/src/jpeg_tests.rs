@@ -291,6 +291,37 @@ fn fdct_quant_band_reports_expected_backend_and_matches_all_quant_edges() {
     assert_eq!(&odd_out[..], &got[..64 * odd_blocks]);
     assert_eq!(&odd_masks[..], &got_masks[..odd_blocks]);
 
+    // Verify zig-zag FDCT + mask output matches natural output permuted by ZIGZAG for both even
+    // and odd block counts.
+    for nblocks in [blocks, odd_blocks] {
+        let mut zz_out = vec![0i16; 64 * nblocks];
+        let mut zz_masks = vec![0u64; nblocks];
+        crate::jpeg::fdct_quant_zigzag_band_with_masks(
+            &band,
+            stride,
+            nblocks,
+            &prepared,
+            &mut zz_out,
+            &mut zz_masks,
+        );
+        for b in 0..nblocks {
+            let mut want_zz = [0i16; 64];
+            for (k, &idx) in crate::jpeg::ZIGZAG.iter().enumerate() {
+                want_zz[k] = got[64 * b + usize::from(idx)];
+            }
+            assert_eq!(
+                &zz_out[64 * b..64 * b + 64],
+                &want_zz,
+                "zigzag block {b}/{nblocks} mismatch"
+            );
+            assert_eq!(
+                zz_masks[b],
+                crate::jpeg::nonzero_mask_64_scalar(&want_zz),
+                "zigzag mask {b}/{nblocks} mismatch"
+            );
+        }
+    }
+
     // Exhaustively verify the 30-bit NEON `sqdmulh` reciprocal formula for every possible
     // `|f| <= 1025` and every `q in 1..=2052`.
     for q in 1u16..=2052 {

@@ -333,6 +333,30 @@ pub(super) fn yuyv_box2_chroma_row(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn yuyv_box2_i420_quad_row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    y0_dst: &mut [u8],
+    y1_dst: &mut [u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    let f = X86FeatureSet::detect();
+    if f.avx2 && pairs >= 8 {
+        // SAFETY: AVX2 detected; dispatcher sized all slices for `pairs`.
+        return done(SimdBackend::X86Avx2, unsafe {
+            rows::yuyv_box2_i420_quad_avx2(
+                r0, r1, r2, r3, y0_dst, y1_dst, u_dst, v_dst, pairs,
+            )
+        });
+    }
+    None
+}
+
 pub(super) fn deinterleave_uv_row(
     src: &[u8],
     u: &mut [u8],
@@ -394,6 +418,22 @@ pub(super) fn fdct_quant_band(
     if X86FeatureSet::detect().avx2 {
         // SAFETY: AVX2 was detected above; caller asserted band/out/masks sizes.
         unsafe { jpeg::fdct_quant_avx2(band, stride, blocks, quant, out, masks) };
+        return Some(SimdBackend::X86Avx2);
+    }
+    None
+}
+
+pub(super) fn fdct_quant_zigzag_band(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &super::jpeg::FdctQuant,
+    out: &mut [i16],
+    masks: &mut [u64],
+) -> Option<SimdBackend> {
+    if X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 was detected above; caller asserted band/out/masks sizes.
+        unsafe { jpeg::fdct_quant_zigzag_avx2(band, stride, blocks, quant, out, masks) };
         return Some(SimdBackend::X86Avx2);
     }
     None

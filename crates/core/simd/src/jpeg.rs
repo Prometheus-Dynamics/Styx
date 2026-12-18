@@ -246,6 +246,56 @@ pub fn fdct_quant_band_with_masks(
     fdct_quant_band_inner(band, stride, blocks, quant, out, Some(&mut masks[..blocks]))
 }
 
+/// Natural (row-major) index of each coefficient in JPEG zig-zag scan order (ITU-T T.81 Fig. A.6).
+pub(crate) const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// Like [`fdct_quant_band_with_masks`], writing each block's quantised coefficients in JPEG
+/// zig-zag scan order (`out[64 * b + k]` is coefficient `ZIGZAG[k]`) and each block's 64-bit
+/// zig-zag-order non-zero bitmask into `masks[..blocks]`.
+pub fn fdct_quant_zigzag_band_with_masks(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &FdctQuant,
+    out: &mut [i16],
+    masks: &mut [u64],
+) -> SimdBackend {
+    assert!(band.len() >= 7 * stride + 8 * blocks && out.len() >= 64 * blocks);
+    assert!(masks.len() >= blocks);
+    if blocks == 0 {
+        return SimdBackend::Scalar;
+    }
+    if super::policy() == super::SimdPolicy::Auto {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        if let Some(b) = super::x86::fdct_quant_zigzag_band(
+            band,
+            stride,
+            blocks,
+            quant,
+            out,
+            &mut masks[..blocks],
+        ) {
+            return b;
+        }
+    }
+    let backend = fdct_quant_band_inner(band, stride, blocks, quant, out, None);
+    for (b, m) in masks.iter_mut().take(blocks).enumerate() {
+        let blk = &mut out[64 * b..64 * b + 64];
+        let mut nat = [0i16; 64];
+        nat.copy_from_slice(blk);
+        for (k, &idx) in ZIGZAG.iter().enumerate() {
+            blk[k] = nat[usize::from(idx)];
+        }
+        let arr: &[i16; 64] = (&*blk).try_into().expect("64 coefficients");
+        *m = nonzero_mask_64(arr);
+    }
+    backend
+}
+
 /// 64-bit natural-order non-zero bitmask for one 8x8 coefficient block (`(mask >> k) & 1 == 1`
 /// iff `coefs[k] != 0`).
 #[inline]
