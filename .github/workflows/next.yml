@@ -74,6 +74,7 @@ jobs:
         id: rust-cache
         with:
           key: ${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
       # The workspace crates' compiles go through sccache on the Actions cache, keyed by content
       # (rust-cache keeps only the dependencies and cleans the workspace's units, so every push
       # compiled all 52 crates: 259-348 s of a 346-461 s gate step, 2026-11-27). Measured on a
@@ -169,11 +170,6 @@ jobs:
           seed "bare portable-atomic test build" env CARGO_TARGET_DIR="$t/bare" RUSTFLAGS="--cfg styx_portable_atomic" \
             cargo test --locked -q -p styx-frame --features critical-section --no-run \
             --target "$(rustc -vV | sed -n 's/^host: //p')"
-          s=$SECONDS
-          CARGO_TARGET_DIR="$t/armv7" cargo check --locked -q -p styx-simd --lib --tests --all-features --target armv7-unknown-linux-gnueabihf
-          CARGO_TARGET_DIR="$t/armv7" cargo check --locked -q -p styx-simd --lib --no-default-features --features std,neon --target armv7-unknown-linux-gnueabihf
-          CARGO_TARGET_DIR="$t/armv7" cargo check --locked -q -p styx-soft -p styx-scale -p styx-jpeg --target armv7-unknown-linux-gnueabihf
-          echo "seed: armv7 neon32 checks: $((SECONDS - s)) s"
       # The proofs with a real PipeWire consumer need a daemon and a session manager. The gate
       # then refuses to pass them over (STYX_REQUIRE_PIPEWIRE), as it does the C caller's proof
       # (STYX_REQUIRE_CC: the runner has a C compiler). The local gate's other required needs are
