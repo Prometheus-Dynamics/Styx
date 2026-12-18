@@ -991,6 +991,35 @@ impl<M> LiveIsp<M> {
     /// As [`Self::wait`], but a refused job is returned as [`Ended::Refused`] with its input, not
     /// as an error, so the caller can make that frame another way.
     pub fn wait_any(&mut self) -> Result<Option<Ended>, PispError> {
+        let mut poller = LiveOutputPoller;
+        self.wait_any_with(&mut poller)
+    }
+
+    /// Which output stream to block on when neither has a completion immediately ready: `output 1`
+    /// if the oldest flight already completed `output 0` and only awaits `output 1` (preventing
+    /// head-of-line blocking behind a later flight's `output 0`), or when no flight awaits
+    /// `output 0`; otherwise `output 0`.
+    fn blocking_output(&self) -> Option<usize> {
+        let need0 = self.flights.iter().any(|f| f.done[0].is_none());
+        let need1 = self.flights.iter().any(|f| f.done[1].is_none());
+        if self
+            .flights
+            .first()
+            .is_some_and(|f| f.done[0].is_some() && f.done[1].is_none())
+            || (!need0 && need1)
+        {
+            Some(1)
+        } else if need0 {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    fn wait_any_with(
+        &mut self,
+        poller: &mut impl OutputPoller,
+    ) -> Result<Option<Ended>, PispError> {
         if self.flights.is_empty() {
             return Ok(None);
         }
@@ -1004,6 +1033,28 @@ impl<M> LiveIsp<M> {
             if looks > 0
                 && let Some(done) = self.take_done()
             {
+                return Ok(Some(Ended::Done(done)));
+            }
+            self.post_owed_copies()?;
+            // Drain any immediately ready completions on both outputs before sleeping on either.
+            while self.flights.iter().any(|f| f.done[0].is_none()) {
+                match poller.poll_0(&mut self.outputs[0], Duration::ZERO)? {
+                    Some(Completion::Frame(held)) => self.complete(0, held)?,
+                    Some(Completion::JobEnded { identity, reason }) => {
+                        if let Some(refused) = self.job_ended(identity, reason)? {
+                            return Ok(Some(refused));
+                        }
+                    }
+                    None => break,
+                }
+            }
+            while self.flights.iter().any(|f| f.done[1].is_none()) {
+                match poller.poll_1(&mut self.outputs[1], Duration::ZERO)? {
+                    Some(held) => self.complete(1, held)?,
+                    None => break,
+                }
+            }
+            if let Some(done) = self.take_done() {
                 return Ok(Some(Ended::Done(done)));
             }
             if looks > 0 || self.timeout.is_zero() {
@@ -1022,12 +1073,13 @@ impl<M> LiveIsp<M> {
                 }
             }
             looks = looks.wrapping_add(1);
-            self.post_owed_copies()?;
-            if self.flights.iter().any(|f| f.done[0].is_none()) {
-                match self.outputs[0]
-                    .next_completion(POLL)
-                    .map_err(|e| PispError::Sink(format!("output 0: {e}")))?
-                {
+            match self.blocking_output() {
+                Some(1) => {
+                    if let Some(held) = poller.poll_1(&mut self.outputs[1], POLL)? {
+                        self.complete(1, held)?;
+                    }
+                }
+                Some(0) => match poller.poll_0(&mut self.outputs[0], POLL)? {
                     Some(Completion::Frame(held)) => self.complete(0, held)?,
                     Some(Completion::JobEnded { identity, reason }) => {
                         if let Some(refused) = self.job_ended(identity, reason)? {
@@ -1035,20 +1087,8 @@ impl<M> LiveIsp<M> {
                         }
                     }
                     None => {}
-                }
-            }
-            if self.flights.iter().any(|f| f.done[1].is_none()) {
-                let wait1 = if self.flights.iter().any(|f| f.done[0].is_none()) {
-                    Duration::ZERO
-                } else {
-                    POLL
-                };
-                if let Some(held) = self.outputs[1]
-                    .wait(wait1)
-                    .map_err(|e| PispError::Sink(format!("output 1: {e}")))?
-                {
-                    self.complete(1, held)?;
-                }
+                },
+                _ => {}
             }
         }
     }
@@ -1261,4 +1301,192 @@ fn open_stream(
 ) -> Result<JobStream<()>, PispError> {
     open_job_stream::<()>(client, device.index, name)
         .map_err(|e| setup(format!("{role} stream {name}: {e}")))
+}
+
+trait OutputPoller {
+    fn poll_0(
+        &mut self,
+        stream: &mut JobStream<()>,
+        timeout: Duration,
+    ) -> Result<Option<Completion>, PispError>;
+    fn poll_1(
+        &mut self,
+        stream: &mut JobStream<()>,
+        timeout: Duration,
+    ) -> Result<Option<HeldFrame>, PispError>;
+}
+
+struct LiveOutputPoller;
+
+impl OutputPoller for LiveOutputPoller {
+    fn poll_0(
+        &mut self,
+        stream: &mut JobStream<()>,
+        timeout: Duration,
+    ) -> Result<Option<Completion>, PispError> {
+        stream
+            .next_completion(timeout)
+            .map_err(|e| PispError::Sink(format!("output 0: {e}")))
+    }
+
+    fn poll_1(
+        &mut self,
+        stream: &mut JobStream<()>,
+        timeout: Duration,
+    ) -> Result<Option<HeldFrame>, PispError> {
+        stream
+            .wait(timeout)
+            .map_err(|e| PispError::Sink(format!("output 1: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Output;
+    use lemnos_camera_sim::{Memory, Pace, Sim};
+    use styx_format::{ColorRange, ColorSpace};
+    use styx_frame::{BufferSize, packed_layouts};
+    use styx_lemnos::pisp::format::{compute_stride_align, formats};
+
+    struct RecordedPoller {
+        held1: Option<HeldFrame>,
+        waits: Vec<(usize, Duration)>,
+    }
+
+    impl OutputPoller for RecordedPoller {
+        fn poll_0(
+            &mut self,
+            _stream: &mut JobStream<()>,
+            timeout: Duration,
+        ) -> Result<Option<Completion>, PispError> {
+            self.waits.push((0, timeout));
+            assert!(
+                timeout.is_zero(),
+                "must not block on output 0 when flights[0] already has done[0] and awaits done[1]"
+            );
+            Ok(None)
+        }
+
+        fn poll_1(
+            &mut self,
+            _stream: &mut JobStream<()>,
+            timeout: Duration,
+        ) -> Result<Option<HeldFrame>, PispError> {
+            self.waits.push((1, timeout));
+            if timeout.is_zero() {
+                Ok(None)
+            } else {
+                Ok(self.held1.take())
+            }
+        }
+    }
+
+    #[test]
+    fn wait_any_waits_on_output1_without_head_of_line_blocking_on_output0() {
+        let (w, h) = (320u32, 240u32);
+        let mut input = ImageFormatConfig {
+            width: w as u16,
+            height: h as u16,
+            format: formats::BAYER16,
+            stride: 0,
+            stride2: 0,
+        };
+        compute_stride_align(&mut input, 16);
+        let output = |code, ow, oh, color| Output {
+            media: MediaFormat::new(
+                code,
+                Resolution::new(ow, oh).expect("non-empty"),
+                color,
+                ColorRange::Full,
+            ),
+            stride_align: 16,
+        };
+        let geometry = Geometry {
+            input,
+            bayer: BayerOrder::Rggb,
+            outputs: [
+                output(FourCc::NV12, w, h, ColorSpace::Bt601),
+                output(FourCc::RGB3, w / 2, h / 2, ColorSpace::Srgb),
+            ],
+            tdn: None,
+            slice_at: None,
+        };
+        let sim = Sim::builder()
+            .pace(Pace::Real)
+            .memory(Memory::Memfd)
+            .pisp()
+            .start()
+            .expect("start simulated PiSP");
+        let client = Client::connect(sim.socket(), "styx-pisp-hol-test").expect("connect");
+        let device = client
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|d| d.name == "cam0-isp")
+            .expect("cam0-isp");
+        let mut live =
+            LiveIsp::open(&client, &device, &geometry, Duration::from_secs(2)).expect("open");
+
+        let raw_len = input.stride as usize * h as usize;
+        let pool: FramePool<()> = FramePool::host(2, BufferSize::new(raw_len, 0)).expect("pool");
+        let raw_fmt =
+            MediaFormat::with_defaults(FourCc::RG16, Resolution::new(w, h).expect("non-empty"));
+        let raw_layouts = packed_layouts(FourCc::RG16, w, h, Some(16), None).expect("layouts");
+        let raw0 = pool
+            .acquire(FrameEntry::new(10, 10_000, raw_fmt, raw_layouts))
+            .expect("raw0");
+        let settings = IspSettings::neutral(0.0);
+        live.post(10, &settings, 0.01, &raw0).expect("post 10");
+
+        // Complete output 0 for flight 0, hold output 1's completion in the poller, and place a
+        // second flight awaiting output 0 behind it.
+        let held0 = match live.outputs[0]
+            .next_completion(Duration::from_secs(2))
+            .expect("poll output 0")
+            .expect("output 0 completion")
+        {
+            Completion::Frame(h) => h,
+            other => panic!("unexpected completion: {other:?}"),
+        };
+        live.complete(0, held0).expect("complete flight 0 output 0");
+        let held1 = live.outputs[1]
+            .wait(Duration::from_secs(2))
+            .expect("poll output 1")
+            .expect("output 1 completion");
+
+        let raw1 = pool
+            .acquire(FrameEntry::new(11, 20_000, raw_fmt, raw_layouts))
+            .expect("raw1");
+        live.post(11, &settings, 0.01, &raw1).expect("post 11");
+        assert_eq!(live.flights.len(), 2);
+        assert!(live.flights[0].done[0].is_some() && live.flights[0].done[1].is_none());
+        assert!(live.flights[1].done[0].is_none() && live.flights[1].done[1].is_none());
+        assert_eq!(live.blocking_output(), Some(1));
+
+        let mut poller = RecordedPoller {
+            held1: Some(held1),
+            waits: Vec::new(),
+        };
+        let ended = live
+            .wait_any_with(&mut poller)
+            .expect("wait_any_with")
+            .expect("flight 0 completed");
+        match ended {
+            Ended::Done(job) => assert_eq!(job.identity, 10),
+            other => panic!("expected Ended::Done(10), got {other:?}"),
+        }
+        assert_eq!(
+            poller.waits,
+            vec![(0, Duration::ZERO), (1, Duration::ZERO), (1, POLL)]
+        );
+        assert_eq!(live.flights.len(), 1);
+        assert_eq!(live.flights[0].identity, 11);
+
+        // Clean up remaining flight before stopping.
+        let _ = live.wait().expect("flight 1 wait");
+        live.stop().expect("stop");
+        drop(client);
+        drop(sim);
+    }
 }
