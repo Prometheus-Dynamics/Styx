@@ -155,3 +155,52 @@ fn registry_chooses_software_and_says_why() {
         .expect_err("no colour conversion");
     assert!(err.to_string().contains("no converter"), "{err}");
 }
+
+#[test]
+fn strided_outputs_and_reused_converter_match_scalar_reference() {
+    use styx_format::{MediaFormat, Resolution};
+    use styx_frame::{FrameEntry, packed_layouts};
+
+    let pool = support::pool(4);
+    for &(code_in, code_out) in &[
+        (FourCc::GREY, FourCc::GREY),
+        (FourCc::RG24, FourCc::RG24),
+        (FourCc::RG24, FourCc::BGRA),
+        (FourCc::NV12, FourCc::NV12),
+        (FourCc::NV12, FourCc::NV21),
+        (FourCc::NV12, FourCc::YU12),
+        (FourCc::NV21, FourCc::YU12),
+        (FourCc::YU12, FourCc::YU12),
+        (FourCc::YU12, FourCc::NV12),
+    ] {
+        let mut fast_sw = Software::new(code_in, code_out, Path::Fast);
+        let mut scalar_sw = Software::new(code_in, code_out, Path::Scalar);
+        // Exercise 1:1, 2:1 box, non-2:1 area, and bilinear in sequence on the same Software instance.
+        for ((iw, ih), (ow, oh)) in [
+            ((18u32, 12u32), (18u32, 12u32)),
+            ((36, 24), (18, 12)),
+            ((40, 24), (24, 16)),
+            ((18, 12), (30, 20)),
+        ] {
+            let input = support::frame(&pool, code_in, iw, ih, iw + ih);
+            let out_fmt = MediaFormat::with_defaults(code_out, Resolution::new(ow, oh).unwrap());
+            let strided = packed_layouts(code_out, ow, oh, Some(64), None).unwrap();
+            let mut out_fast = pool
+                .acquire(FrameEntry::new(1, 0, out_fmt, strided))
+                .unwrap();
+            out_fast.write().unwrap().bytes().fill(0xA5);
+            let mut out_scalar = pool
+                .acquire(FrameEntry::new(2, 0, out_fmt, strided))
+                .unwrap();
+            out_scalar.write().unwrap().bytes().fill(0x5A);
+
+            fast_sw.convert(&input, &mut out_fast).expect("fast");
+            scalar_sw.convert(&input, &mut out_scalar).expect("scalar");
+            assert_eq!(
+                support::visible(&out_fast),
+                support::visible(&out_scalar),
+                "{code_in} {iw}x{ih} -> {code_out} {ow}x{oh} strided"
+            );
+        }
+    }
+}

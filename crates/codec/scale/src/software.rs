@@ -2,9 +2,10 @@
 
 use styx_codec_api::{Backend, Codec, CodecDescriptor, CodecError, CodecKind, Converter};
 use styx_format::FourCc;
-use styx_frame::{CpuRead, FrameLease, Plane, PlanesMut};
+use styx_frame::{CpuRead, FrameLease, Layouts, Plane, PlaneMut, PlanesMut};
+use styx_simd::deinterleave_uv_row;
 
-use crate::kernel::{Path, convert_pixels, resample};
+use crate::kernel::{HorizTable, Path, convert_pixels, resample_cached};
 use crate::layout::{self, Kind, filter_for};
 
 /// The name the software converter is registered and reported under.
@@ -21,6 +22,8 @@ pub struct Software {
     chroma: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+    luma_x: HorizTable,
+    chroma_x: HorizTable,
 }
 
 impl Software {
@@ -34,6 +37,8 @@ impl Software {
             chroma: Vec::new(),
             u: Vec::new(),
             v: Vec::new(),
+            luma_x: HorizTable::default(),
+            chroma_x: HorizTable::default(),
         }
     }
 
@@ -60,9 +65,47 @@ pub fn describe(input: FourCc, output: FourCc) -> CodecDescriptor {
     }
 }
 
-fn plane<'a, M>(read: &CpuRead<'a, M>, index: usize) -> Result<Plane<'a>, CodecError> {
-    read.plane(index)
-        .ok_or_else(|| CodecError::Rejected(format!("the frame has no plane {index}")))
+fn plane_fits(len: usize, stride: usize, row_bytes: usize, rows: usize) -> bool {
+    rows == 0
+        || (stride >= row_bytes
+            && (rows - 1)
+                .checked_mul(stride)
+                .and_then(|o| o.checked_add(row_bytes))
+                .is_some_and(|need| len >= need))
+}
+
+fn plane<'a, M>(
+    read: &CpuRead<'a, M>,
+    index: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<Plane<'a>, CodecError> {
+    let p = read
+        .plane(index)
+        .ok_or_else(|| CodecError::Rejected(format!("the frame has no plane {index}")))?;
+    if !plane_fits(p.data.len(), p.stride, row_bytes, rows) {
+        return Err(CodecError::Rejected(format!(
+            "input plane {index} is too small"
+        )));
+    }
+    Ok(p)
+}
+
+fn plane_mut<'a>(
+    out: &'a mut PlanesMut<'_>,
+    index: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<PlaneMut<'a>, CodecError> {
+    let plane = out
+        .plane(index)
+        .ok_or_else(|| CodecError::Rejected(format!("the output has no plane {index}")))?;
+    if !plane_fits(plane.data.len(), plane.stride, row_bytes, rows) {
+        return Err(CodecError::Rejected(format!(
+            "output plane {index} is too small"
+        )));
+    }
+    Ok(plane)
 }
 
 fn put_plane(
@@ -72,16 +115,63 @@ fn put_plane(
     row_bytes: usize,
     rows: usize,
 ) -> Result<(), CodecError> {
-    let mut plane = out
-        .plane(index)
-        .ok_or_else(|| CodecError::Rejected(format!("the output has no plane {index}")))?;
+    let plane = plane_mut(out, index, row_bytes, rows)?;
     for r in 0..rows {
-        let dst = plane
-            .row_bytes_mut(r, row_bytes)
-            .ok_or_else(|| CodecError::Rejected(format!("output plane {index} is too small")))?;
-        dst.copy_from_slice(&packed[r * row_bytes..][..row_bytes]);
+        plane.data[r * plane.stride..][..row_bytes]
+            .copy_from_slice(&packed[r * row_bytes..][..row_bytes]);
     }
     Ok(())
+}
+
+fn disjoint_planar_uv<'a>(
+    out: &'a mut PlanesMut<'_>,
+    layouts: &Layouts,
+    cw: usize,
+    ch: usize,
+) -> Result<Option<(PlaneMut<'a>, PlaneMut<'a>)>, CodecError> {
+    let p1 = layouts
+        .get(1)
+        .ok_or_else(|| CodecError::Rejected("the output has no plane 1".to_string()))?;
+    let p2 = layouts
+        .get(2)
+        .ok_or_else(|| CodecError::Rejected("the output has no plane 2".to_string()))?;
+    let (Some(e1), Some(e2)) = (p1.end(), p2.end()) else {
+        return Err(CodecError::Rejected("output plane layout overflows".to_string()));
+    };
+    let bytes = out.bytes();
+    if e1 > bytes.len() || !plane_fits(p1.len, p1.stride, cw, ch) {
+        return Err(CodecError::Rejected("output plane 1 is too small".to_string()));
+    }
+    if e2 > bytes.len() || !plane_fits(p2.len, p2.stride, cw, ch) {
+        return Err(CodecError::Rejected("output plane 2 is too small".to_string()));
+    }
+    if e1 <= p2.offset {
+        let (left, right) = bytes.split_at_mut(p2.offset);
+        return Ok(Some((
+            PlaneMut {
+                data: &mut left[p1.offset..e1],
+                stride: p1.stride,
+            },
+            PlaneMut {
+                data: &mut right[..p2.len],
+                stride: p2.stride,
+            },
+        )));
+    }
+    if e2 <= p1.offset {
+        let (left, right) = bytes.split_at_mut(p1.offset);
+        return Ok(Some((
+            PlaneMut {
+                data: &mut right[..p1.len],
+                stride: p1.stride,
+            },
+            PlaneMut {
+                data: &mut left[p2.offset..e2],
+                stride: p2.stride,
+            },
+        )));
+    }
+    Ok(None)
 }
 
 fn size(buf: &mut Vec<u8>, len: usize) -> &mut [u8] {
@@ -122,6 +212,7 @@ impl<M> Converter<M> for Software {
         };
         let filter = filter_for(sw, sh, dw, dh);
         let path = self.path;
+        let out_layouts = *output.layouts();
         let read = input
             .read()
             .ok_or_else(|| CodecError::Failed("the input frame is not readable".to_string()))?;
@@ -131,33 +222,75 @@ impl<M> Converter<M> for Software {
 
         match (src_kind, dst_kind) {
             (Kind::Gray, Kind::Gray) => {
-                let p = plane(&read, 0)?;
-                let luma = size(&mut self.luma, dw * dh);
-                resample(path, filter, p.data, p.stride, (sw, sh), 1, luma, (dw, dh));
-                put_plane(&mut out, 0, &self.luma, dw, dh)?;
-            }
-            (Kind::Rgb(from), Kind::Rgb(to)) => {
-                let p = plane(&read, 0)?;
-                let ch = from.bpp();
-                let scaled = size(&mut self.luma, dw * dh * ch);
-                resample(
+                let p = plane(&read, 0, sw, sh)?;
+                let dst_plane = plane_mut(&mut out, 0, dw, dh)?;
+                resample_cached(
                     path,
                     filter,
                     p.data,
                     p.stride,
                     (sw, sh),
-                    ch,
-                    scaled,
+                    1,
+                    dst_plane.data,
+                    dst_plane.stride,
                     (dw, dh),
+                    &mut self.luma_x,
                 );
-                let mut plane_out = out
-                    .plane(0)
-                    .ok_or_else(|| CodecError::Rejected("the output has no plane 0".to_string()))?;
-                for r in 0..dh {
-                    let row = plane_out.row_bytes_mut(r, dw * to.bpp()).ok_or_else(|| {
-                        CodecError::Rejected("output plane 0 is too small".to_string())
-                    })?;
-                    convert_pixels(path, from, to, &self.luma[r * dw * ch..], row, dw);
+            }
+            (Kind::Rgb(from), Kind::Rgb(to)) => {
+                let ch = from.bpp();
+                let p = plane(&read, 0, sw * ch, sh)?;
+                if from == to {
+                    let dst_plane = plane_mut(&mut out, 0, dw * ch, dh)?;
+                    resample_cached(
+                        path,
+                        filter,
+                        p.data,
+                        p.stride,
+                        (sw, sh),
+                        ch,
+                        dst_plane.data,
+                        dst_plane.stride,
+                        (dw, dh),
+                        &mut self.luma_x,
+                    );
+                } else if sw == dw && sh == dh {
+                    let plane_out = plane_mut(&mut out, 0, dw * to.bpp(), dh)?;
+                    for r in 0..dh {
+                        convert_pixels(
+                            path,
+                            from,
+                            to,
+                            &p.data[r * p.stride..][..sw * ch],
+                            &mut plane_out.data[r * plane_out.stride..][..dw * to.bpp()],
+                            dw,
+                        );
+                    }
+                } else {
+                    let scaled = size(&mut self.luma, dw * dh * ch);
+                    resample_cached(
+                        path,
+                        filter,
+                        p.data,
+                        p.stride,
+                        (sw, sh),
+                        ch,
+                        scaled,
+                        dw * ch,
+                        (dw, dh),
+                        &mut self.luma_x,
+                    );
+                    let plane_out = plane_mut(&mut out, 0, dw * to.bpp(), dh)?;
+                    for r in 0..dh {
+                        convert_pixels(
+                            path,
+                            from,
+                            to,
+                            &self.luma[r * dw * ch..],
+                            &mut plane_out.data[r * plane_out.stride..][..dw * to.bpp()],
+                            dw,
+                        );
+                    }
                 }
             }
             (
@@ -165,43 +298,154 @@ impl<M> Converter<M> for Software {
                 to @ (Kind::SemiPlanar { .. } | Kind::Planar),
             ) => {
                 let (cw, ch_) = (dw / 2, dh / 2);
-                let luma = plane(&read, 0)?;
-                let scaled_luma = size(&mut self.luma, dw * dh);
-                resample(
+                let luma_in = plane(&read, 0, sw, sh)?;
+                let luma_out = plane_mut(&mut out, 0, dw, dh)?;
+                resample_cached(
                     path,
                     filter,
-                    luma.data,
-                    luma.stride,
+                    luma_in.data,
+                    luma_in.stride,
                     (sw, sh),
                     1,
-                    scaled_luma,
+                    luma_out.data,
+                    luma_out.stride,
                     (dw, dh),
+                    &mut self.luma_x,
                 );
-                // Chroma as interleaved U, V pairs, scaled at the chroma's own size.
-                match from {
-                    Kind::SemiPlanar { vu } => {
-                        let c = plane(&read, 1)?;
-                        let pairs = size(&mut self.chroma, cw * ch_ * 2);
-                        resample(
+
+                match (from, to) {
+                    (Kind::Planar, Kind::Planar) => {
+                        let u_src = plane(&read, 1, sw / 2, sh / 2)?;
+                        let u_out = plane_mut(&mut out, 1, cw, ch_)?;
+                        resample_cached(
                             path,
                             filter,
-                            c.data,
-                            c.stride,
+                            u_src.data,
+                            u_src.stride,
                             (sw / 2, sh / 2),
-                            2,
-                            pairs,
+                            1,
+                            u_out.data,
+                            u_out.stride,
                             (cw, ch_),
+                            &mut self.chroma_x,
                         );
-                        if vu {
-                            for pair in pairs.as_chunks_mut::<2>().0 {
-                                pair.swap(0, 1);
+                        let v_src = plane(&read, 2, sw / 2, sh / 2)?;
+                        let v_out = plane_mut(&mut out, 2, cw, ch_)?;
+                        resample_cached(
+                            path,
+                            filter,
+                            v_src.data,
+                            v_src.stride,
+                            (sw / 2, sh / 2),
+                            1,
+                            v_out.data,
+                            v_out.stride,
+                            (cw, ch_),
+                            &mut self.chroma_x,
+                        );
+                    }
+                    (Kind::SemiPlanar { vu: from_vu }, Kind::SemiPlanar { vu: to_vu }) => {
+                        let c_in = plane(&read, 1, sw, sh / 2)?;
+                        if from_vu == to_vu {
+                            let c_out = plane_mut(&mut out, 1, dw, ch_)?;
+                            resample_cached(
+                                path,
+                                filter,
+                                c_in.data,
+                                c_in.stride,
+                                (sw / 2, sh / 2),
+                                2,
+                                c_out.data,
+                                c_out.stride,
+                                (cw, ch_),
+                                &mut self.chroma_x,
+                            );
+                        } else {
+                            let pairs = size(&mut self.chroma, cw * ch_ * 2);
+                            resample_cached(
+                                path,
+                                filter,
+                                c_in.data,
+                                c_in.stride,
+                                (sw / 2, sh / 2),
+                                2,
+                                pairs,
+                                dw,
+                                (cw, ch_),
+                                &mut self.chroma_x,
+                            );
+                            let c_out = plane_mut(&mut out, 1, dw, ch_)?;
+                            for r in 0..ch_ {
+                                let dst_row = &mut c_out.data[r * c_out.stride..][..dw];
+                                let src_row = &self.chroma[r * dw..][..dw];
+                                for (dst_pair, src_pair) in dst_row
+                                    .as_chunks_mut::<2>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(src_row.as_chunks::<2>().0)
+                                {
+                                    dst_pair[0] = src_pair[1];
+                                    dst_pair[1] = src_pair[0];
+                                }
                             }
                         }
                     }
-                    _ => {
-                        let (u_src, v_src) = (plane(&read, 1)?, plane(&read, 2)?);
+                    (Kind::SemiPlanar { vu }, Kind::Planar) => {
+                        let c_in = plane(&read, 1, sw, sh / 2)?;
+                        let direct = sw == dw && sh == dh;
+                        let (src_bytes, src_stride) = if direct {
+                            (c_in.data, c_in.stride)
+                        } else {
+                            let pairs = size(&mut self.chroma, cw * ch_ * 2);
+                            resample_cached(
+                                path,
+                                filter,
+                                c_in.data,
+                                c_in.stride,
+                                (sw / 2, sh / 2),
+                                2,
+                                pairs,
+                                dw,
+                                (cw, ch_),
+                                &mut self.chroma_x,
+                            );
+                            (&*self.chroma, dw)
+                        };
+                        if let Some((u_out, v_out)) =
+                            disjoint_planar_uv(&mut out, &out_layouts, cw, ch_)?
+                        {
+                            for r in 0..ch_ {
+                                let pairs = &src_bytes[r * src_stride..][..dw];
+                                let u_row = &mut u_out.data[r * u_out.stride..][..cw];
+                                let v_row = &mut v_out.data[r * v_out.stride..][..cw];
+                                if vu {
+                                    deinterleave_uv_row(pairs, v_row, u_row, cw);
+                                } else {
+                                    deinterleave_uv_row(pairs, u_row, v_row, cw);
+                                }
+                            }
+                        } else {
+                            let u_buf = size(&mut self.u, cw * ch_);
+                            let v_buf = size(&mut self.v, cw * ch_);
+                            for r in 0..ch_ {
+                                let pairs = &src_bytes[r * src_stride..][..dw];
+                                let u_row = &mut u_buf[r * cw..][..cw];
+                                let v_row = &mut v_buf[r * cw..][..cw];
+                                if vu {
+                                    deinterleave_uv_row(pairs, v_row, u_row, cw);
+                                } else {
+                                    deinterleave_uv_row(pairs, u_row, v_row, cw);
+                                }
+                            }
+                            put_plane(&mut out, 1, &self.u, cw, ch_)?;
+                            put_plane(&mut out, 2, &self.v, cw, ch_)?;
+                        }
+                    }
+                    (Kind::Planar, Kind::SemiPlanar { vu }) => {
+                        let u_src = plane(&read, 1, sw / 2, sh / 2)?;
+                        let v_src = plane(&read, 2, sw / 2, sh / 2)?;
                         let u = size(&mut self.u, cw * ch_);
-                        resample(
+                        resample_cached(
                             path,
                             filter,
                             u_src.data,
@@ -209,10 +453,12 @@ impl<M> Converter<M> for Software {
                             (sw / 2, sh / 2),
                             1,
                             u,
+                            cw,
                             (cw, ch_),
+                            &mut self.chroma_x,
                         );
                         let v = size(&mut self.v, cw * ch_);
-                        resample(
+                        resample_cached(
                             path,
                             filter,
                             v_src.data,
@@ -220,57 +466,28 @@ impl<M> Converter<M> for Software {
                             (sw / 2, sh / 2),
                             1,
                             v,
+                            cw,
                             (cw, ch_),
+                            &mut self.chroma_x,
                         );
-                        let pairs = size(&mut self.chroma, cw * ch_ * 2);
-                        for (i, pair) in pairs.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                            pair[0] = self.u[i];
-                            pair[1] = self.v[i];
-                        }
-                    }
-                }
-                put_plane(&mut out, 0, &self.luma, dw, dh)?;
-                match to {
-                    Kind::SemiPlanar { vu } => {
-                        let mut plane_out = out.plane(1).ok_or_else(|| {
-                            CodecError::Rejected("the output has no plane 1".to_string())
-                        })?;
+                        let c_out = plane_mut(&mut out, 1, dw, ch_)?;
                         for r in 0..ch_ {
-                            let row = plane_out.row_bytes_mut(r, dw).ok_or_else(|| {
-                                CodecError::Rejected("output plane 1 is too small".to_string())
-                            })?;
-                            let pairs = &self.chroma[r * dw..][..dw];
-                            let dst_pairs = row.as_chunks_mut::<2>().0;
-                            for (dst_pair, src_pair) in
-                                dst_pairs.iter_mut().zip(pairs.as_chunks::<2>().0)
+                            let dst_row = &mut c_out.data[r * c_out.stride..][..dw];
+                            let u_row = &self.u[r * cw..][..cw];
+                            let v_row = &self.v[r * cw..][..cw];
+                            let (first, second) = if vu { (v_row, u_row) } else { (u_row, v_row) };
+                            for (dst_pair, (&a, &b)) in dst_row
+                                .as_chunks_mut::<2>()
+                                .0
+                                .iter_mut()
+                                .zip(first.iter().zip(second))
                             {
-                                if vu {
-                                    dst_pair[0] = src_pair[1];
-                                    dst_pair[1] = src_pair[0];
-                                } else {
-                                    *dst_pair = *src_pair;
-                                }
+                                dst_pair[0] = a;
+                                dst_pair[1] = b;
                             }
                         }
                     }
-                    _ => {
-                        for (index, offset) in [(1usize, 0usize), (2, 1)] {
-                            let mut plane_out = out.plane(index).ok_or_else(|| {
-                                CodecError::Rejected(format!("the output has no plane {index}"))
-                            })?;
-                            for r in 0..ch_ {
-                                let row = plane_out.row_bytes_mut(r, cw).ok_or_else(|| {
-                                    CodecError::Rejected(format!(
-                                        "output plane {index} is too small"
-                                    ))
-                                })?;
-                                let pairs = &self.chroma[r * dw..][..dw];
-                                for (i, sample) in row.iter_mut().enumerate() {
-                                    *sample = pairs[2 * i + offset];
-                                }
-                            }
-                        }
-                    }
+                    _ => unreachable!("outer arm matches 4:2:0 kinds"),
                 }
             }
             _ => {

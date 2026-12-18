@@ -29,9 +29,45 @@ pub enum Path {
     Scalar,
 }
 
+/// Precomputed 1D horizontal coordinates/weights for non-2:1 [`Filter::Area`] and
+/// [`Filter::Bilinear`], cached across frames of the same `(filter, sw, dw)`.
+#[derive(Debug, Default)]
+pub(crate) struct HorizTable {
+    dims: Option<(Filter, usize, usize)>,
+    area: Vec<(usize, usize)>,
+    bilinear: Vec<(usize, usize, u32)>,
+}
+
+impl HorizTable {
+    fn area_spans(&mut self, sw: usize, dw: usize) -> &[(usize, usize)] {
+        if self.dims != Some((Filter::Area, sw, dw)) {
+            self.area.clear();
+            self.area.reserve(dw);
+            for x in 0..dw {
+                self.area.push(block(x, sw, dw));
+            }
+            self.dims = Some((Filter::Area, sw, dw));
+        }
+        &self.area
+    }
+
+    fn bilinear_taps(&mut self, sw: usize, dw: usize) -> &[(usize, usize, u32)] {
+        if self.dims != Some((Filter::Bilinear, sw, dw)) {
+            self.bilinear.clear();
+            self.bilinear.reserve(dw);
+            for x in 0..dw {
+                self.bilinear.push(tap(x, sw, dw));
+            }
+            self.dims = Some((Filter::Bilinear, sw, dw));
+        }
+        &self.bilinear
+    }
+}
+
 /// Resamples a `sw` x `sh` plane of `ch`-byte samples, its rows `src_stride` bytes apart, into
-/// `dst`, a packed `dw` x `dh` plane of `ch`-byte samples. `dst` must hold `dw * dh * ch` bytes
-/// and `src` the rows named by `sw`, `sh` and `src_stride`.
+/// `dst`, a `dw` x `dh` plane of `ch`-byte samples with rows `dst_stride` bytes apart. `dst` must
+/// hold `(dh - 1) * dst_stride + dw * ch` bytes and `src` the rows named by `sw`, `sh` and
+/// `src_stride`.
 #[allow(clippy::too_many_arguments)]
 pub fn resample(
     path: Path,
@@ -41,16 +77,77 @@ pub fn resample(
     (sw, sh): (usize, usize),
     ch: usize,
     dst: &mut [u8],
+    dst_stride: usize,
     (dw, dh): (usize, usize),
 ) {
+    let mut local = HorizTable::default();
+    resample_cached(
+        path,
+        filter,
+        src,
+        src_stride,
+        (sw, sh),
+        ch,
+        dst,
+        dst_stride,
+        (dw, dh),
+        &mut local,
+    );
+}
+
+/// [`resample`] reusing a caller-owned [`HorizTable`] scratch cache.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resample_cached(
+    path: Path,
+    filter: Filter,
+    src: &[u8],
+    src_stride: usize,
+    (sw, sh): (usize, usize),
+    ch: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    (dw, dh): (usize, usize),
+    table: &mut HorizTable,
+) {
     debug_assert!(sw > 0 && sh > 0 && dw > 0 && dh > 0);
-    debug_assert!(dst.len() >= dw * dh * ch);
+    debug_assert!(src_stride >= sw * ch && dst_stride >= dw * ch);
+    debug_assert!(src.len() >= (sh - 1) * src_stride + sw * ch);
+    debug_assert!(dst.len() >= (dh - 1) * dst_stride + dw * ch);
+    if path == Path::Fast && sw == dw && sh == dh {
+        let row_bytes = dw * ch;
+        for y in 0..dh {
+            dst[y * dst_stride..][..row_bytes]
+                .copy_from_slice(&src[y * src_stride..][..row_bytes]);
+        }
+        return;
+    }
     match filter {
-        Filter::Area => area(path, src, src_stride, (sw, sh), ch, dst, (dw, dh)),
-        Filter::Bilinear => bilinear(src, src_stride, (sw, sh), ch, dst, (dw, dh)),
+        Filter::Area => area(
+            path,
+            src,
+            src_stride,
+            (sw, sh),
+            ch,
+            dst,
+            dst_stride,
+            (dw, dh),
+            table,
+        ),
+        Filter::Bilinear => bilinear(
+            path,
+            src,
+            src_stride,
+            (sw, sh),
+            ch,
+            dst,
+            dst_stride,
+            (dw, dh),
+            table,
+        ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn area(
     path: Path,
     src: &[u8],
@@ -58,7 +155,9 @@ fn area(
     (sw, sh): (usize, usize),
     ch: usize,
     dst: &mut [u8],
+    dst_stride: usize,
     (dw, dh): (usize, usize),
+    table: &mut HorizTable,
 ) {
     // The 2:1 case of one or two channels is the 2x2 box row kernel, which rounds the same way.
     if path == Path::Fast && sw == 2 * dw && sh == 2 * dh {
@@ -66,7 +165,7 @@ fn area(
             for y in 0..dh {
                 let top = &src[2 * y * src_stride..][..2 * dw];
                 let bottom = &src[(2 * y + 1) * src_stride..][..2 * dw];
-                box2_row(top, bottom, &mut dst[y * dw..][..dw], dw);
+                box2_row(top, bottom, &mut dst[y * dst_stride..][..dw], dw);
             }
             return;
         }
@@ -74,13 +173,49 @@ fn area(
             for y in 0..dh {
                 let top = &src[2 * y * src_stride..][..4 * dw];
                 let bottom = &src[(2 * y + 1) * src_stride..][..4 * dw];
-                box2_uv_row(top, bottom, &mut dst[y * dw * 2..][..dw * 2], dw);
+                box2_uv_row(top, bottom, &mut dst[y * dst_stride..][..dw * 2], dw);
             }
             return;
         }
     }
+    if path == Path::Fast {
+        let x_spans = table.area_spans(sw, dw);
+        for y in 0..dh {
+            let (y0, y1) = block(y, sh, dh);
+            let dst_row = &mut dst[y * dst_stride..][..dw * ch];
+            if ch == 1 {
+                for (x, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let n = ((y1 - y0) * (x1 - x0)) as u32;
+                    let mut sum = 0u32;
+                    for yy in y0..y1 {
+                        let row = &src[yy * src_stride..];
+                        for &v in &row[x0..x1] {
+                            sum += u32::from(v);
+                        }
+                    }
+                    dst_row[x] = ((sum + n / 2) / n) as u8;
+                }
+            } else {
+                for (x, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let n = ((y1 - y0) * (x1 - x0)) as u32;
+                    for c in 0..ch {
+                        let mut sum = 0u32;
+                        for yy in y0..y1 {
+                            let row = &src[yy * src_stride..];
+                            for xx in x0..x1 {
+                                sum += u32::from(row[xx * ch + c]);
+                            }
+                        }
+                        dst_row[x * ch + c] = ((sum + n / 2) / n) as u8;
+                    }
+                }
+            }
+        }
+        return;
+    }
     for y in 0..dh {
         let (y0, y1) = block(y, sh, dh);
+        let dst_row = &mut dst[y * dst_stride..][..dw * ch];
         for x in 0..dw {
             let (x0, x1) = block(x, sw, dw);
             let n = ((y1 - y0) * (x1 - x0)) as u32;
@@ -92,7 +227,7 @@ fn area(
                         sum += u32::from(row[xx * ch + c]);
                     }
                 }
-                dst[(y * dw + x) * ch + c] = ((sum + n / 2) / n) as u8;
+                dst_row[x * ch + c] = ((sum + n / 2) / n) as u8;
             }
         }
     }
@@ -118,16 +253,43 @@ fn tap(i: usize, s: usize, d: usize) -> (usize, usize, u32) {
     (i0, i1, (p & 255) as u32)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bilinear(
+    path: Path,
     src: &[u8],
     src_stride: usize,
     (sw, sh): (usize, usize),
     ch: usize,
     dst: &mut [u8],
+    dst_stride: usize,
     (dw, dh): (usize, usize),
+    table: &mut HorizTable,
 ) {
+    if path == Path::Fast {
+        let x_taps = table.bilinear_taps(sw, dw);
+        for y in 0..dh {
+            let (y0, y1, fy) = tap(y, sh, dh);
+            let row0 = &src[y0 * src_stride..];
+            let row1 = &src[y1 * src_stride..];
+            let dst_row = &mut dst[y * dst_stride..][..dw * ch];
+            for (x, &(x0, x1, fx)) in x_taps.iter().enumerate() {
+                for c in 0..ch {
+                    let a = u32::from(row0[x0 * ch + c]);
+                    let b = u32::from(row0[x1 * ch + c]);
+                    let cc = u32::from(row1[x0 * ch + c]);
+                    let d = u32::from(row1[x1 * ch + c]);
+                    let top = a * (256 - fx) + b * fx;
+                    let bottom = cc * (256 - fx) + d * fx;
+                    let v = (top * (256 - fy) + bottom * fy + 32768) >> 16;
+                    dst_row[x * ch + c] = v as u8;
+                }
+            }
+        }
+        return;
+    }
     for y in 0..dh {
         let (y0, y1, fy) = tap(y, sh, dh);
+        let dst_row = &mut dst[y * dst_stride..][..dw * ch];
         for x in 0..dw {
             let (x0, x1, fx) = tap(x, sw, dw);
             for c in 0..ch {
@@ -137,7 +299,7 @@ fn bilinear(
                 let top = a * (256 - fx) + b * fx;
                 let bottom = cc * (256 - fx) + d * fx;
                 let v = (top * (256 - fy) + bottom * fy + 32768) >> 16;
-                dst[(y * dw + x) * ch + c] = v as u8;
+                dst_row[x * ch + c] = v as u8;
             }
         }
     }
