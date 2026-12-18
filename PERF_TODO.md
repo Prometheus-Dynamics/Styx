@@ -54,3 +54,50 @@ Baseline and final results recorded on `dev` using `cargo run --release --locked
 - `cargo test --locked -p styx-measure --all-features --no-fail-fast`: unit tests **14/14 passed**, `isp` **1/1 passed**, `steady` **1/1 passed** (`the_read_loop_allocates_nothing_per_frame`), `all` **13/14 passed** (1 pre-existing failure also noted in `SIZE_TODO.md`: `stall::a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames`).
 - `cargo test --locked --workspace --doc --all-features`: **passed** (exit 0).
 - `cargo test --locked -p styx-service --no-default-features --features pisp,aaa,simd --lib`: **101 passed, 0 failed**.
+
+---
+
+## Round 2: Latency, CPU Burn, Multicall Binary Size & CI Audit
+
+Measured on `dev` (`x86_64` AVX2) before and after Round 2 commits using `cargo run --release --locked -p styx-measure --example perf_bench` and `--profile service` multicall `styx` builds.
+
+### Before vs. After Micro-Benchmarks (Round 2)
+
+| Benchmark | Before AVG (P50) | After AVG (P50) | Notes / Impact |
+|---|---:|---:|---|
+| `socket_fanout_3_readers` | 651.14 ns (310.00 ns) | 817.21 ns (340.00 ns) | `n=2000 drops=0`; `fast=465,med=6` → `fast=1029,med=301` |
+| `preview_offer_120hz` | 223.28 ns (30.00 ns) | 161.04 ns (30.00 ns) | **-27.9% AVG** (`n=1200 pub=150 cap=1102 rep=7`) |
+| `preview_idle_0_watchers` | 27.13 ns (30.00 ns) | 25.71 ns (30.00 ns) | `n=1200 pub=0 off=1260 cap=0 rep=0` |
+| `simd_box2_nv12_1280x800` | 208.94 us (51.24 us) | 34.20 us (32.84 us) | `n=300 backend=x86-avx2` (host load normalized) |
+| `jpeg_encode_nv12_640x400` | 971.07 us (807.08 us) | 568.99 us (559.00 us) | `n=300 bytes=102549 backend=x86-avx2` |
+| `jpeg_encode_nv12_1280x800` | 3416.48 us (3312.63 us) | 2142.04 us (2084.67 us) | `n=150 bytes=362987 backend=x86-avx2` |
+| `preview_yuyv_1280x800_to_640` | 1388.61 us (1281.92 us) | 763.08 us (748.15 us) | **-45.0% AVG / -41.6% P50** via single-pass AVX2 `yuyv_box2_{luma,chroma}_row` (`P90 1594.79 → 812.59 us`) |
+| `aaa_bayer_stats_1280x800` | 461.76 us (425.59 us) | 318.05 us (297.36 us) | `n=200 quads=64000` |
+| `aaa_awb_alsc_step` | 1342.01 us (1252.08 us) | 1019.96 us (942.50 us) | **-24.0% AVG / -24.7% P50** (branchless ALSC `matrix_into` + `Binned` `u32` cell counts) |
+| `simd_rotate90_nv12_1280x800` | 126.73 us (104.27 us) | 73.81 us (72.30 us) | `n=200 r8+rgb565` |
+| `simd_rotate180_nv12_1280x800` | 64.60 us (49.38 us) | 34.44 us (32.45 us) | `n=200 r8+rgb565` |
+| `soft_isp_raw10_nv12_half` | 339.57 us (314.05 us) | 210.93 us (193.03 us) | `n=150 1280x800->640x400` |
+| `soft_isp_mono_u8_luma_1280x800` | 524.96 us (581.18 us) | 336.77 us (311.56 us) | `n=150 full+stats` |
+| `control_list_new_conn` | 171.58 us (53.91 us) | 42.22 us (35.20 us) | `n=200` |
+| `sim_120hz_interframe_gap` | 8329.69 us (8241.80 us) | 8327.71 us (8663.55 us) | `n=200 list_polls=41778` |
+
+### Multicall `styx` Binary Size (Before vs. After Round 2)
+
+| Artifact | Before | After | Delta |
+|---|---:|---:|---:|
+| `styx` (`--profile service`, default) | 3,651,648 B | 3,636,432 B | **-15,216 B (-0.4%)** |
+| `styx` (`--profile service`, `--no-default-features --features pisp,aaa,simd`) | 3,200,560 B | 3,185,720 B | **-14,840 B (-0.5%)** |
+| `styx` (`--profile service`, `--no-default-features`) | 2,260,280 B | 2,245,624 B | **-14,656 B (-0.6%)** |
+
+### Round 2 Changes Summary
+- **`styx-socket` (`crates/out/socket`)**: Added single-pass `wire::decode_entry` header/tone/user decode, replaced per-frame `[0_u8; USER_MAX]` zeroing in `reader::admit` with uninitialized `[MaybeUninit<u8>; USER_MAX]` (`UserBytes`), and replaced per-publish stack `[0_u8; META_MAX]` zeroing with reusable `Producer::meta_scratch`.
+- **`styx-simd` + `styx-preview` (`crates/core/simd`, `crates/tools/preview`)**: Added scalar, SSE2, AVX2, and AArch64 NEON kernels for `yuyv_box2_luma_row` and 4-row `yuyv_box2_chroma_row` (`(sum + 4) >> 3`), eliminating intermediate luma scratch rows (`yuyv_row0`/`yuyv_row1`) and three-pass `k == 2` downscaling in `Downscale::yuyv_to_i420`.
+- **`styx-aaa` (`crates/algo/aaa`)**: Replaced per-zone `% w` integer divisions and neighbor-count filtering in `alsc::adaptive::matrix_into` with row-wise neighbor passes, and tracked `count: u32` in `awb::zones::Binned::Cell` to eliminate float-to-integer conversions in `fill` and `delta2_sum`.
+- **`styx-service` (`crates/out/service`)**: Eliminated 4 Hz `Watcher` heap string/status allocations in `journal::watch` via `Slot::snapshot_into` scratch reuse, allocation-free `shape_eq`, `Health` equality fast-path, and `generation` tracking; switched `isp.rs` fallback/turn reader count queries from `producer.stats().readers` to O(1) `producer.reader_count()`.
+- **`styx`, `styx-orion`, `styx-record`, `styx-service` binary size**: Outlined generic CLI entry points behind `&mut dyn Iterator<Item = OsString>` (`<styx::Applet>::run` dropped 39.5 KiB), deduplicated `publish_status` / `publish_status_diff` into `publish_status_fields` in `crates/out/orion/src/control/bridge.rs`, and outlined cold RPC handlers/JSON error paths (`<ControlBridge>::step` 80.6 KiB → 21.8 KiB).
+- **CI test-layout audit**: Verified `python3 scripts/test-layout.py files` and `shared-state` both pass. All 7 target crates (`crates/out/socket`, `crates/tools/record`, `crates/out/daedalus`, `crates/tools/measure`, `crates/camera/native-run`, `crates/camera/native-controls`, `crates/core/lemnos`) already consolidate via `autotests = false` + `tests/all.rs`; the remaining 4 two-file `tests/` directories (`controller`, `codec-api`, `outputs`, `group`) pair one integration file with a process-isolated `#[global_allocator]` test (`steady_state.rs` / `flow.rs`).
+
+### Round 2 Verification
+- `cargo nextest run --locked --workspace --all-features -j 3 --no-fail-fast`: **1880 passed, 1 failed, 16 skipped** across 135 binaries (only failure: known pre-existing `styx-measure::all stall::a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames`).
+- `cargo test --locked --workspace --doc --all-features`: **passed** (0 failures).
+- `cargo check --locked -p styx-simd --no-default-features`: **passed**.
