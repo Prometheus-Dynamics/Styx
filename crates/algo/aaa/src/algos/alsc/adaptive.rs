@@ -110,6 +110,43 @@ fn matrix_into(out: &mut Vec<[f64; 4]>, c: &[f64], wts: &[[f64; 4]], w: usize) {
     const EPSILON: f64 = 0.001;
     let n = c.len();
     out.clear();
+    if w == 0 || n == 0 {
+        return;
+    }
+    if w >= 2 && n.is_multiple_of(w) && n >= w {
+        let h = n / w;
+        out.resize(n, [0.0; 4]);
+        for y in 0..h {
+            let row = y * w;
+            let has_up = y > 0;
+            let has_dn = y + 1 < h;
+            let v_nb = usize::from(has_up) + usize::from(has_dn);
+            for x in 0..w {
+                let i = row + x;
+                let has_left = x > 0;
+                let has_right = x + 1 < w;
+                let m = (v_nb + usize::from(has_left) + usize::from(has_right)) as f64;
+                let wt = wts[i];
+                let ci = c[i];
+                let inv_diag = 1.0 / ((EPSILON + wt[0] + wt[1] + wt[2] + wt[3]) * ci);
+                let eps_term = (EPSILON / m) * ci;
+                let r = &mut out[i];
+                if has_up {
+                    r[0] = (wt[0] * c[i - w] + eps_term) * inv_diag;
+                }
+                if has_right {
+                    r[1] = (wt[1] * c[i + 1] + eps_term) * inv_diag;
+                }
+                if has_dn {
+                    r[2] = (wt[2] * c[i + w] + eps_term) * inv_diag;
+                }
+                if has_left {
+                    r[3] = (wt[3] * c[i - 1] + eps_term) * inv_diag;
+                }
+            }
+        }
+        return;
+    }
     out.extend((0..n).map(|i| {
         let has = [i >= w, i % w < w - 1, i < n - w, i % w != 0];
         let m = has.iter().filter(|&&h| h).count() as f64;

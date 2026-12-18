@@ -822,7 +822,7 @@ impl Out {
                     None => {
                         self.producer.reclaim();
                         self.release();
-                        return (true, self.producer.stats().readers);
+                        return (true, self.producer.reader_count());
                     }
                 }
             }
@@ -2106,7 +2106,7 @@ impl Stage {
                     out.shadow[index] = Some(lease);
                     out.publish(frame, &mut self.blob[..len], slot, &meta)
                 }
-                Err(_) => (true, out.producer.stats().readers),
+                Err(_) => (true, out.producer.reader_count()),
             };
             if let Some(entry) = published.get_mut(k) {
                 *entry = Some(outcome);
@@ -2161,7 +2161,7 @@ impl Stage {
         for out in self.outs.iter_mut().rev() {
             let Some(index) = (out.be..out.be + out.soft).find(|&i| out.pool.is_free(i)) else {
                 if let Some(entry) = published.get_mut(out.k) {
-                    *entry = Some((true, out.producer.stats().readers));
+                    *entry = Some((true, out.producer.reader_count()));
                 }
                 continue;
             };

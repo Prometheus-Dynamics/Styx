@@ -40,6 +40,7 @@ pub(crate) trait ZoneCost {
 /// variances and the box they lie in. While filling, `r`, `b`, `vr` and `vb` hold sums.
 #[derive(Debug, Clone, Copy)]
 struct Cell {
+    count: u32,
     n: f64,
     start: usize,
     r: f64,
@@ -53,6 +54,7 @@ struct Cell {
 }
 
 const EMPTY: Cell = Cell {
+    count: 0,
     n: 0.0,
     start: 0,
     r: 0.0,
@@ -125,7 +127,7 @@ impl Binned {
                 self.cells.push(EMPTY);
             }
             let c = &mut self.cells[self.index[g] as usize];
-            c.n += 1.0;
+            c.count += 1;
             c.r += r;
             c.b += b;
             c.vr += r * r;
@@ -139,7 +141,8 @@ impl Binned {
         for c in &mut self.cells {
             c.start = total;
             self.cursor.push(total);
-            total += c.n as usize;
+            total += c.count as usize;
+            c.n = f64::from(c.count);
         }
         self.members.resize(total, (0.0, 0.0));
         for &(r, b) in zones.iter().filter(finite) {
@@ -186,7 +189,7 @@ impl ZoneCost for Binned {
                     if nx * nx + ny * ny >= limit {
                         cell.n * limit
                     } else {
-                        let end = cell.start + cell.n as usize;
+                        let end = cell.start + cell.count as usize;
                         self.members[cell.start..end]
                             .iter()
                             .map(|&(r, b)| {

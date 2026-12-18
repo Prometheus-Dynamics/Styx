@@ -85,23 +85,31 @@ impl Limit {
     }
 }
 
-/// The text with every run of digits as `#`: two reasons that differ only in a count or a time
-/// are the same reason.
-fn shape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_digits = false;
-    for c in text.chars() {
-        if c.is_ascii_digit() {
-            if !in_digits {
-                out.push('#');
+/// True iff [`shape(a)`] == [`shape(b)`], without allocating.
+fn shape_eq(a: &str, b: &str) -> bool {
+    let mut ai = a.as_bytes().iter().copied().peekable();
+    let mut bi = b.as_bytes().iter().copied().peekable();
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return true,
+            (Some(ac), Some(bc)) => {
+                if ac.is_ascii_digit() {
+                    if !bc.is_ascii_digit() {
+                        return false;
+                    }
+                    while ai.peek().is_some_and(u8::is_ascii_digit) {
+                        ai.next();
+                    }
+                    while bi.peek().is_some_and(u8::is_ascii_digit) {
+                        bi.next();
+                    }
+                } else if ac != bc {
+                    return false;
+                }
             }
-            in_digits = true;
-        } else {
-            in_digits = false;
-            out.push(c);
+            _ => return false,
         }
     }
-    out
 }
 
 fn left_out_suffix(left_out: u64) -> String {
@@ -137,27 +145,47 @@ pub(crate) fn note(id: &str, kind: &str, text: &str) {
 #[derive(Debug)]
 struct Seen {
     state: State,
-    health: String,
+    health: Health,
+    health_text: String,
     error: Option<String>,
     total_failures: u64,
     isp_stall: Option<String>,
     limit: Limit,
+    generation: u64,
 }
 
 /// The camera watcher: compares each status with the last one seen and says what changed.
 #[derive(Debug, Default)]
 pub(crate) struct Watcher {
     seen: BTreeMap<String, Seen>,
+    generation: u64,
 }
 
 impl Watcher {
     /// The lines for what changed since the last call, for the cameras in `statuses`.
+    #[cfg(test)]
     pub(crate) fn observe(&mut self, statuses: &[CameraStatus], now: Instant) -> Vec<String> {
         let mut lines = Vec::new();
+        self.observe_into(statuses.iter(), statuses.len(), now, &mut lines);
+        lines
+    }
+
+    /// Appends lines for what changed since the last call into `lines`.
+    pub(crate) fn observe_into<'a, I>(
+        &mut self,
+        statuses: I,
+        count: usize,
+        now: Instant,
+        lines: &mut Vec<String>,
+    ) where
+        I: Iterator<Item = &'a CameraStatus>,
+    {
+        lines.clear();
+        self.generation += 1;
+        let current_gen = self.generation;
         for status in statuses {
-            let health = health_line(&status.health);
-            let error = status.last_error.as_deref().map(str::to_string);
             let Some(seen) = self.seen.get_mut(&status.id) else {
+                let health_text = health_line(&status.health);
                 lines.push(format!(
                     "camera {}: {}{}",
                     status.id,
@@ -168,15 +196,18 @@ impl Watcher {
                     status.id.clone(),
                     Seen {
                         state: status.state,
-                        health,
-                        error,
+                        health: status.health.clone(),
+                        health_text,
+                        error: status.last_error.clone(),
                         total_failures: status.total_failures,
                         isp_stall: status.isp.stall.clone(),
                         limit: Limit::new(now),
+                        generation: current_gen,
                     },
                 );
                 continue;
             };
+            seen.generation = current_gen;
             let mut said: Vec<String> = Vec::new();
             if seen.state != status.state {
                 said.push(format!(
@@ -192,23 +223,34 @@ impl Watcher {
                     reason(status)
                 ));
             } else if !matches!(status.state, State::Streaming | State::RawOnly)
-                && error.as_deref().map(shape) != seen.error.as_deref().map(shape)
-                && let Some(error) = &error
+                && let Some(error) = &status.last_error
+                && seen
+                    .error
+                    .as_deref()
+                    .is_none_or(|prev| !shape_eq(error, prev))
             {
                 said.push(format!("{}: {error}", status.state));
             }
-            if shape(&health) != shape(&seen.health) {
-                said.push(format!("health {health}"));
+            if status.health != seen.health {
+                let health = health_line(&status.health);
+                if !shape_eq(&health, &seen.health_text) {
+                    said.push(format!("health {health}"));
+                }
+                seen.health = status.health.clone();
+                seen.health_text = health;
             }
             match (&seen.isp_stall, &status.isp.stall) {
                 (None, Some(now)) => said.push(format!("isp held up: {now}")),
                 (Some(was), None) => said.push(format!("isp held up, ended: {was}")),
                 _ => {}
             }
-            seen.isp_stall.clone_from(&status.isp.stall);
+            if seen.isp_stall != status.isp.stall {
+                seen.isp_stall.clone_from(&status.isp.stall);
+            }
             seen.state = status.state;
-            seen.health = health;
-            seen.error = error;
+            if seen.error != status.last_error {
+                seen.error.clone_from(&status.last_error);
+            }
             seen.total_failures = status.total_failures;
             for text in said {
                 if let Some(left_out) = seen.limit.admit(now, PER_WINDOW) {
@@ -220,15 +262,15 @@ impl Watcher {
                 }
             }
         }
-        let listed: Vec<&str> = statuses.iter().map(|s| s.id.as_str()).collect();
-        self.seen.retain(|id, _| {
-            let kept = listed.contains(&id.as_str());
-            if !kept {
-                lines.push(format!("camera {id}: no longer served"));
-            }
-            kept
-        });
-        lines
+        if self.seen.len() > count {
+            self.seen.retain(|id, seen| {
+                let kept = seen.generation == current_gen;
+                if !kept {
+                    lines.push(format!("camera {id}: no longer served"));
+                }
+                kept
+            });
+        }
     }
 }
 
@@ -255,16 +297,28 @@ fn reason(status: &CameraStatus) -> String {
 /// The watcher's thread: every [`EVERY`] until the service shuts down.
 pub(crate) fn watch(shared: &Arc<Shared>) {
     let mut watcher = Watcher::default();
+    let mut scratch: Vec<Option<CameraStatus>> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     while !shared.shutdown.load(Ordering::Acquire) {
-        let statuses: Vec<CameraStatus> = shared
-            .slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .map(|slot| slot.snapshot())
-            .collect();
-        for text in watcher.observe(&statuses, Instant::now()) {
-            line(&text);
+        let count = {
+            let slots = shared.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            let n = slots.len();
+            if scratch.len() < n {
+                scratch.resize_with(n, || None);
+            }
+            for (slot, dst) in slots.values().zip(scratch.iter_mut()) {
+                let _ = slot.snapshot_into(dst);
+            }
+            n
+        };
+        watcher.observe_into(
+            scratch[..count].iter().flatten(),
+            count,
+            Instant::now(),
+            &mut lines,
+        );
+        for text in &lines {
+            line(text);
         }
         let until = Instant::now() + EVERY;
         while Instant::now() < until && !shared.shutdown.load(Ordering::Acquire) {
