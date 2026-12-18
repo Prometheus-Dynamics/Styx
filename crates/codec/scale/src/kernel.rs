@@ -16,7 +16,7 @@
 //!   bottom-left, bottom-right) the value is
 //!   `((a (256 - fx) + b fx)(256 - fy) + (c (256 - fx) + d fx) fy + 32768) >> 16`.
 
-use styx_simd::{box2_row, swap_rb24_row};
+use styx_simd::{box2_row, box2_uv_row, swap_rb24_row};
 
 use crate::layout::{Filter, Rgb};
 
@@ -60,14 +60,24 @@ fn area(
     dst: &mut [u8],
     (dw, dh): (usize, usize),
 ) {
-    // The 2:1 case of one channel is the 2x2 box row kernel, which rounds the same way.
-    if path == Path::Fast && ch == 1 && sw == 2 * dw && sh == 2 * dh {
-        for y in 0..dh {
-            let top = &src[2 * y * src_stride..][..2 * dw];
-            let bottom = &src[(2 * y + 1) * src_stride..][..2 * dw];
-            box2_row(top, bottom, &mut dst[y * dw..][..dw], dw);
+    // The 2:1 case of one or two channels is the 2x2 box row kernel, which rounds the same way.
+    if path == Path::Fast && sw == 2 * dw && sh == 2 * dh {
+        if ch == 1 {
+            for y in 0..dh {
+                let top = &src[2 * y * src_stride..][..2 * dw];
+                let bottom = &src[(2 * y + 1) * src_stride..][..2 * dw];
+                box2_row(top, bottom, &mut dst[y * dw..][..dw], dw);
+            }
+            return;
         }
-        return;
+        if ch == 2 {
+            for y in 0..dh {
+                let top = &src[2 * y * src_stride..][..4 * dw];
+                let bottom = &src[(2 * y + 1) * src_stride..][..4 * dw];
+                box2_uv_row(top, bottom, &mut dst[y * dw * 2..][..dw * 2], dw);
+            }
+            return;
+        }
     }
     for y in 0..dh {
         let (y0, y1) = block(y, sh, dh);
