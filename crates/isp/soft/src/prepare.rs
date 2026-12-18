@@ -486,8 +486,7 @@ impl IntPrep {
             GainRows::Flat(rows) => rows.iter().all(|r| r.iter().all(|&g| g == 4096)),
             GainRows::Shaded { .. } => false,
         };
-        let direct_u8 = !format.monochrome
-            && params.paths.direct_u8
+        let direct_u8 = params.paths.direct_u8
             && format.packing == RawPacking::U8
             && black == [[0; 2]; 2]
             && unit;

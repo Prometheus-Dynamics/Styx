@@ -294,7 +294,7 @@ impl BayerStats {
 
     /// Counts a lower row's quads against the stored upper row, R at `PR`, the greens at `PG0`
     /// and `PG1`, B at `PB` in a quad (or equal-weight luma when `MONO`).
-    #[inline(always)]
+    #[inline(never)]
     fn count<
         S: Copy + Into<u32>,
         const PR: usize,
@@ -315,6 +315,29 @@ impl BayerStats {
             scale,
             bins,
         } = q;
+        #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+        if !MONO
+            && core::mem::size_of::<S>() == 1
+            && (step == 1 || step == 2)
+            && scale <= u32::MAX as u64
+            && black <= 255
+            && saturation <= 65535
+            && !self.histogram.is_empty()
+            && std::is_x86_feature_detected!("avx2")
+        {
+            // SAFETY: `size_of::<S>() == 1` ensures `S` is `u8`, `step` is 1 or 2, and AVX2 is supported.
+            let bytes =
+                unsafe { core::slice::from_raw_parts(row.as_ptr().cast::<u8>(), row.len()) };
+            // SAFETY: preconditions match `count_u8_avx2`.
+            unsafe {
+                if step == 1 {
+                    self.count_u8_avx2::<PR, PG0, PG1, PB, 2>(bytes, zone_row, n, scale);
+                } else {
+                    self.count_u8_avx2::<PR, PG0, PG1, PB, 4>(bytes, zone_row, n, scale);
+                }
+            }
+            return;
+        }
         for si in 0..self.segments.len() {
             let (first, end, zx) = self.segments[si];
             let end = end.min(n);
@@ -335,6 +358,7 @@ impl BayerStats {
     }
 
     /// Adds a run of quads' sums to zone `z`.
+    #[inline(always)]
     fn flush(&mut self, z: usize, run: &Run) {
         if run.quads == 0 {
             return;
@@ -346,6 +370,213 @@ impl BayerStats {
         self.count[z] += run.count;
         self.luma[z] += run.luma;
         self.quads[z] += run.quads;
+    }
+
+    #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+    /// Counts all zone segments of a `u8` row with AVX2 constants and split histogram hoisted
+    /// once per row (`!MONO`, `STRIDE` in `{2, 4}`).
+    ///
+    /// # Safety
+    /// Caller must ensure `STRIDE` is 2 or 4, `scale <= u32::MAX as u64`, `self.black <= 255`,
+    /// `self.saturation <= 65535`, `!self.histogram.is_empty()`, and AVX2 is supported.
+    #[target_feature(enable = "avx2")]
+    unsafe fn count_u8_avx2<
+        const PR: usize,
+        const PG0: usize,
+        const PG1: usize,
+        const PB: usize,
+        const STRIDE: usize,
+    >(
+        &mut self,
+        row: &[u8],
+        zone_row: usize,
+        n: usize,
+        scale: u64,
+    ) {
+        use core::arch::x86_64::*;
+
+        let (black, saturation) = (self.black, self.saturation);
+        let hist_len = self.histogram.len();
+        let hist_last = hist_len - 1;
+        let use_split = hist_len <= 64;
+        let mut hist_b = [0u64; 64];
+
+        let mask16 = _mm256_set1_epi32(0x0000_FFFF);
+        let black16 = _mm256_set1_epi16(black as i16);
+        let sat32 = _mm256_set1_epi32(saturation as i32);
+        let scale32 = _mm256_set1_epi32(scale as i32);
+        let hist_last32 = _mm256_set1_epi32(hist_last as i32);
+        let c_luma_r = _mm256_set1_epi32(LUMA_R as i32);
+        let c_luma_g = _mm256_set1_epi32(LUMA_G as i32);
+        let c_luma_b = _mm256_set1_epi32(LUMA_B as i32);
+        let zero = _mm256_setzero_si256();
+        let shuf4 = _mm256_setr_epi8(
+            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 4, 5, 8, 9, 12, 13,
+            -1, -1, -1, -1, -1, -1, -1, -1,
+        );
+
+        let step = STRIDE / 2;
+        for si in 0..self.segments.len() {
+            let (first, end, zx) = self.segments[si];
+            let end = end.min(n);
+            if first >= end {
+                break;
+            }
+            let upper_seg = &self.upper[first..end];
+            let row_seg = &row[2 * first * step..];
+            let avail = upper_seg.len().min(row_seg.len() / STRIDE);
+            let n8 = avail / 8;
+
+            let mut run = Run::default();
+            let mut v_r = _mm256_setzero_si256();
+            let mut v_g = _mm256_setzero_si256();
+            let mut v_b = _mm256_setzero_si256();
+            let mut v_cnt = _mm256_setzero_si256();
+            let mut v_luma = _mm256_setzero_si256();
+
+            let u_ptr = upper_seg.as_ptr().cast::<u16>();
+            let r_ptr = row_seg.as_ptr();
+            for i in 0..n8 {
+                // SAFETY: `i < n8` guarantees 16 `u16`s in `upper_seg` and `8 * STRIDE` bytes in `row_seg`.
+                let (u_vec, l_vec) = unsafe {
+                    let uv = _mm256_loadu_si256(u_ptr.add(i * 16).cast::<__m256i>());
+                    let lv = if STRIDE == 2 {
+                        let b = _mm_loadu_si128(r_ptr.add(i * 16).cast::<__m128i>());
+                        _mm256_cvtepu8_epi16(b)
+                    } else {
+                        let raw = _mm256_loadu_si256(r_ptr.add(i * 32).cast::<__m256i>());
+                        let packed = _mm256_shuffle_epi8(raw, shuf4);
+                        let merged = _mm256_permute4x64_epi64::<0xD8>(packed);
+                        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(merged))
+                    };
+                    (uv, lv)
+                };
+
+                let m2 = _mm256_max_epu16(u_vec, l_vec);
+                let m4 = _mm256_max_epu16(m2, _mm256_srli_epi32::<16>(m2));
+                let unclipped = _mm256_cmpgt_epi32(sat32, _mm256_and_si256(m4, mask16));
+
+                let u_sub = _mm256_subs_epu16(u_vec, black16);
+                let l_sub = _mm256_subs_epu16(l_vec, black16);
+                let corners = [
+                    _mm256_and_si256(u_sub, mask16),
+                    _mm256_srli_epi32::<16>(u_sub),
+                    _mm256_and_si256(l_sub, mask16),
+                    _mm256_srli_epi32::<16>(l_sub),
+                ];
+                let c0 = corners[PR];
+                let c1 = _mm256_add_epi32(corners[PG0], corners[PG1]);
+                let c2 = corners[PB];
+
+                let term_r = _mm256_mullo_epi32(c0, c_luma_r);
+                let term_g = _mm256_srli_epi32::<1>(_mm256_mullo_epi32(c1, c_luma_g));
+                let term_b = _mm256_mullo_epi32(c2, c_luma_b);
+                let y_sum = _mm256_add_epi32(_mm256_add_epi32(term_r, term_g), term_b);
+
+                let y_lo64 = _mm256_unpacklo_epi32(y_sum, zero);
+                let y_hi64 = _mm256_unpackhi_epi32(y_sum, zero);
+                v_luma = _mm256_add_epi64(v_luma, _mm256_add_epi64(y_lo64, y_hi64));
+
+                let b_even = _mm256_srli_epi64::<32>(_mm256_mul_epu32(y_sum, scale32));
+                let b_odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(y_sum), scale32);
+                let bins_v =
+                    _mm256_min_epu32(_mm256_blend_epi32::<0xAA>(b_even, b_odd), hist_last32);
+
+                let mut bins_arr = [0u32; 8];
+                // SAFETY: `bins_arr` is 32 bytes on the stack.
+                unsafe { _mm256_storeu_si256(bins_arr.as_mut_ptr().cast::<__m256i>(), bins_v) };
+                if use_split {
+                    self.histogram[bins_arr[0] as usize] += 1;
+                    hist_b[bins_arr[1] as usize] += 1;
+                    self.histogram[bins_arr[2] as usize] += 1;
+                    hist_b[bins_arr[3] as usize] += 1;
+                    self.histogram[bins_arr[4] as usize] += 1;
+                    hist_b[bins_arr[5] as usize] += 1;
+                    self.histogram[bins_arr[6] as usize] += 1;
+                    hist_b[bins_arr[7] as usize] += 1;
+                } else {
+                    for &b in &bins_arr {
+                        self.histogram[b as usize] += 1;
+                    }
+                }
+
+                v_r = _mm256_add_epi32(v_r, _mm256_and_si256(c0, unclipped));
+                v_g = _mm256_add_epi32(v_g, _mm256_and_si256(c1, unclipped));
+                v_b = _mm256_add_epi32(v_b, _mm256_and_si256(c2, unclipped));
+                v_cnt = _mm256_sub_epi32(v_cnt, unclipped);
+            }
+
+            if n8 > 0 {
+                let hsum_u32 = |v: __m256i| -> u64 {
+                    let mut a = [0u32; 8];
+                    // SAFETY: `a` is 32 bytes on the stack.
+                    unsafe { _mm256_storeu_si256(a.as_mut_ptr().cast::<__m256i>(), v) };
+                    u64::from(a[0])
+                        + u64::from(a[1])
+                        + u64::from(a[2])
+                        + u64::from(a[3])
+                        + u64::from(a[4])
+                        + u64::from(a[5])
+                        + u64::from(a[6])
+                        + u64::from(a[7])
+                };
+                let mut l_arr = [0u64; 4];
+                // SAFETY: `l_arr` is 32 bytes on the stack.
+                unsafe { _mm256_storeu_si256(l_arr.as_mut_ptr().cast::<__m256i>(), v_luma) };
+                run.luma += l_arr[0] + l_arr[1] + l_arr[2] + l_arr[3];
+                run.rgb[0] += hsum_u32(v_r);
+                run.rgb[1] += hsum_u32(v_g);
+                run.rgb[2] += hsum_u32(v_b);
+                run.count += hsum_u32(v_cnt) as u32;
+            }
+
+            let done = n8 * 8;
+            let (chunks, rem) = row_seg[done * STRIDE..].as_chunks::<STRIDE>();
+            let n_chunks = upper_seg[done..].len().min(chunks.len());
+            for (&[u0, u1], chunk) in upper_seg[done..done + n_chunks]
+                .iter()
+                .zip(&chunks[..n_chunks])
+            {
+                let s = [
+                    u32::from(u0),
+                    u32::from(u1),
+                    u32::from(chunk[0]),
+                    u32::from(chunk[1]),
+                ];
+                accum_quad::<PR, PG0, PG1, PB, false>(
+                    s,
+                    black,
+                    saturation,
+                    scale,
+                    hist_last,
+                    &mut run,
+                    &mut self.histogram,
+                );
+            }
+            if done + n_chunks < upper_seg.len()
+                && let [b0, b1, ..] = *rem
+            {
+                let [u0, u1] = upper_seg[done + n_chunks];
+                let s = [u32::from(u0), u32::from(u1), u32::from(b0), u32::from(b1)];
+                accum_quad::<PR, PG0, PG1, PB, false>(
+                    s,
+                    black,
+                    saturation,
+                    scale,
+                    hist_last,
+                    &mut run,
+                    &mut self.histogram,
+                );
+            }
+            run.quads = (end - first) as u32;
+            self.flush(zone_row + zx, &run);
+        }
+
+        if use_split {
+            for (dst, &src) in self.histogram.iter_mut().zip(&hist_b[..hist_len]) {
+                *dst += src;
+            }
+        }
     }
 
     /// Quads counted in the frame so far (each once, saturated or not).
@@ -394,9 +625,43 @@ fn capture_upper_stride<S: Copy + Into<u32>, const STRIDE: usize>(
     upper: &mut [[u16; 2]],
     row: &[S],
 ) {
+    #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+    if core::mem::size_of::<S>() == 1
+        && (STRIDE == 2 || STRIDE == 4)
+        && std::is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: `size_of::<S>() == 1` ensures `S` is `u8`-sized (this helper is only called
+        // with `u8` or `u16`), `row` is valid for `row.len()` bytes, and AVX2 was checked.
+        let done = unsafe {
+            let bytes = core::slice::from_raw_parts(row.as_ptr().cast::<u8>(), row.len());
+            capture_upper_u8_avx2::<STRIDE>(upper, bytes)
+        };
+        let rest_upper = &mut upper[done..];
+        let (rest_chunks, rem) = row[done * STRIDE..].as_chunks::<STRIDE>();
+        let rest_n = rest_upper.len().min(rest_chunks.len());
+        for (pair, chunk) in rest_upper[..rest_n].iter_mut().zip(&rest_chunks[..rest_n]) {
+            *pair = [chunk[0].into() as u16, chunk[1].into() as u16];
+        }
+        if rest_n < rest_upper.len()
+            && let [a, b, ..] = *rem
+        {
+            rest_upper[rest_n] = [a.into() as u16, b.into() as u16];
+        }
+        return;
+    }
     let (chunks, rem) = row.as_chunks::<STRIDE>();
     let n = upper.len().min(chunks.len());
-    for (pair, chunk) in upper[..n].iter_mut().zip(&chunks[..n]) {
+    let (u4, u_tail) = upper[..n].as_chunks_mut::<4>();
+    let (c4, c_tail) = chunks[..n].as_chunks::<4>();
+    for (u_grp, c_grp) in u4.iter_mut().zip(c4) {
+        *u_grp = [
+            [c_grp[0][0].into() as u16, c_grp[0][1].into() as u16],
+            [c_grp[1][0].into() as u16, c_grp[1][1].into() as u16],
+            [c_grp[2][0].into() as u16, c_grp[2][1].into() as u16],
+            [c_grp[3][0].into() as u16, c_grp[3][1].into() as u16],
+        ];
+    }
+    for (pair, chunk) in u_tail.iter_mut().zip(c_tail) {
         *pair = [chunk[0].into() as u16, chunk[1].into() as u16];
     }
     if n < upper.len()
@@ -404,6 +669,51 @@ fn capture_upper_stride<S: Copy + Into<u32>, const STRIDE: usize>(
     {
         upper[n] = [a.into() as u16, b.into() as u16];
     }
+}
+
+#[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+/// Widens 8 upper-row quad pairs per iteration from `u8` into `[[u16; 2]]` (`STRIDE` is 2 or 4).
+///
+/// # Safety
+/// Caller must ensure `STRIDE` is 2 or 4 and AVX2 is supported on the current CPU.
+#[target_feature(enable = "avx2")]
+unsafe fn capture_upper_u8_avx2<const STRIDE: usize>(
+    upper: &mut [[u16; 2]],
+    row: &[u8],
+) -> usize {
+    use core::arch::x86_64::*;
+
+    let n = upper.len().min(row.len() / STRIDE);
+    let n8 = n / 8;
+    let out_ptr = upper.as_mut_ptr().cast::<u16>();
+    let in_ptr = row.as_ptr();
+    if STRIDE == 2 {
+        for i in 0..n8 {
+            // SAFETY: `i < n / 8` guarantees `in_ptr + i*16 .. +16` and `out_ptr + i*16 .. +16`
+            // lie within `row` and `upper`.
+            unsafe {
+                let b = _mm_loadu_si128(in_ptr.add(i * 16).cast::<__m128i>());
+                let w = _mm256_cvtepu8_epi16(b);
+                _mm256_storeu_si256(out_ptr.add(i * 16).cast::<__m256i>(), w);
+            }
+        }
+    } else {
+        let shuf = _mm256_setr_epi8(
+            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 4, 5, 8, 9, 12, 13,
+            -1, -1, -1, -1, -1, -1, -1, -1,
+        );
+        for i in 0..n8 {
+            // SAFETY: `STRIDE == 4` and `i < n / 8` guarantee 32 bytes in `row` and 16 `u16`s in `upper`.
+            unsafe {
+                let raw = _mm256_loadu_si256(in_ptr.add(i * 32).cast::<__m256i>());
+                let packed = _mm256_shuffle_epi8(raw, shuf);
+                let merged = _mm256_permute4x64_epi64::<0xD8>(packed);
+                let w = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(merged));
+                _mm256_storeu_si256(out_ptr.add(i * 16).cast::<__m256i>(), w);
+            }
+        }
+    }
+    n8 * 8
 }
 
 /// Sums one zone's run of quads: `upper` holds their upper rows' samples, `row` the lower row
@@ -503,7 +813,47 @@ fn run_quads_stride<
     };
     let (chunks, rem) = row.as_chunks::<STRIDE>();
     let n_chunks = upper.len().min(chunks.len());
-    for (&[u0, u1], chunk) in upper[..n_chunks].iter().zip(&chunks[..n_chunks]) {
+    let (u4, u_tail) = upper[..n_chunks].as_chunks::<4>();
+    let (c4, c_tail) = chunks[..n_chunks].as_chunks::<4>();
+    for (u_grp, c_grp) in u4.iter().zip(c4) {
+        let s0 = [
+            u32::from(u_grp[0][0]),
+            u32::from(u_grp[0][1]),
+            c_grp[0][0].into(),
+            c_grp[0][1].into(),
+        ];
+        let s1 = [
+            u32::from(u_grp[1][0]),
+            u32::from(u_grp[1][1]),
+            c_grp[1][0].into(),
+            c_grp[1][1].into(),
+        ];
+        let s2 = [
+            u32::from(u_grp[2][0]),
+            u32::from(u_grp[2][1]),
+            c_grp[2][0].into(),
+            c_grp[2][1].into(),
+        ];
+        let s3 = [
+            u32::from(u_grp[3][0]),
+            u32::from(u_grp[3][1]),
+            c_grp[3][0].into(),
+            c_grp[3][1].into(),
+        ];
+        accum_quad::<PR, PG0, PG1, PB, MONO>(
+            s0, black, saturation, scale, hist_last, &mut run, histogram,
+        );
+        accum_quad::<PR, PG0, PG1, PB, MONO>(
+            s1, black, saturation, scale, hist_last, &mut run, histogram,
+        );
+        accum_quad::<PR, PG0, PG1, PB, MONO>(
+            s2, black, saturation, scale, hist_last, &mut run, histogram,
+        );
+        accum_quad::<PR, PG0, PG1, PB, MONO>(
+            s3, black, saturation, scale, hist_last, &mut run, histogram,
+        );
+    }
+    for (&[u0, u1], chunk) in u_tail.iter().zip(c_tail) {
         let s = [
             u32::from(u0),
             u32::from(u1),

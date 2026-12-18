@@ -184,9 +184,520 @@ fn zone(i: usize, m: &[[f64; 4]], l: &[f64], w: usize) -> f64 {
     v
 }
 
+#[inline(always)]
+fn fwd_row(m: &[[f64; 4]], top: &[f64], cur: &mut [f64], bot: &[f64], w: usize, lo: f64, hi: f64) {
+    let m0 = m[0];
+    let mut left = (m0[0] * top[0] + m0[1] * cur[1] + m0[2] * bot[0]).clamp(lo, hi);
+    cur[0] = left;
+    for x in 1..(w - 1) {
+        let mx = m[x];
+        let v = ((mx[0] * top[x] + mx[1] * cur[x + 1]) + mx[2] * bot[x]) + mx[3] * left;
+        left = v.clamp(lo, hi);
+        cur[x] = left;
+    }
+    let ml = m[w - 1];
+    cur[w - 1] = ((ml[0] * top[w - 1] + ml[2] * bot[w - 1]) + ml[3] * left).clamp(lo, hi);
+}
+
+#[inline(always)]
+fn bwd_row(m: &[[f64; 4]], top: &[f64], cur: &mut [f64], bot: &[f64], w: usize, lo: f64, hi: f64) {
+    let ml = m[w - 1];
+    let mut right =
+        ((ml[0] * top[w - 1] + ml[2] * bot[w - 1]) + ml[3] * cur[w - 2]).clamp(lo, hi);
+    cur[w - 1] = right;
+    for x in (1..(w - 1)).rev() {
+        let mx = m[x];
+        let v = ((mx[0] * top[x] + mx[1] * right) + mx[2] * bot[x]) + mx[3] * cur[x - 1];
+        right = v.clamp(lo, hi);
+        cur[x] = right;
+    }
+    let m0 = m[0];
+    cur[0] = ((m0[0] * top[0] + m0[1] * right) + m0[2] * bot[0]).clamp(lo, hi);
+}
+
+/// Forward wavefront over 4 consecutive interior rows (`y0..y0+4`), bit-identical to `fwd_row`
+/// run row-by-row, exposing 4 independent dependency chains (`w >= 5`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn forward_block4(
+    m: &[[f64; 4]],
+    top: &[f64],
+    r0: &mut [f64],
+    r1: &mut [f64],
+    r2: &mut [f64],
+    r3: &mut [f64],
+    bot: &[f64],
+    w: usize,
+    y0: usize,
+    lo: f64,
+    hi: f64,
+) {
+    let m0 = &m[y0 * w..(y0 + 1) * w];
+    let m1 = &m[(y0 + 1) * w..(y0 + 2) * w];
+    let m2 = &m[(y0 + 2) * w..(y0 + 3) * w];
+    let m3 = &m[(y0 + 3) * w..(y0 + 4) * w];
+    let (top, bot) = (&top[..w], &bot[..w]);
+    let (r0, r1, r2, r3) = (&mut r0[..w], &mut r1[..w], &mut r2[..w], &mut r3[..w]);
+
+    let mid = |mc: [f64; 4], t: f64, r: f64, b: f64, left: f64| -> f64 {
+        (((mc[0] * t + mc[1] * r) + mc[2] * b) + mc[3] * left).clamp(lo, hi)
+    };
+    let left_edge = |mc: [f64; 4], t: f64, r: f64, b: f64| -> f64 {
+        (mc[0] * t + mc[1] * r + mc[2] * b).clamp(lo, hi)
+    };
+    let right_edge = |mc: [f64; 4], t: f64, b: f64, left: f64| -> f64 {
+        ((mc[0] * t + mc[2] * b) + mc[3] * left).clamp(lo, hi)
+    };
+
+    // Ramp-up: diagonal cols (0), (1,0), (2,1,0), (3,2,1,0).
+    let mut l0 = left_edge(m0[0], top[0], r0[1], r1[0]);
+    r0[0] = l0;
+
+    l0 = mid(m0[1], top[1], r0[2], r1[1], l0);
+    r0[1] = l0;
+    let mut l1 = left_edge(m1[0], r0[0], r1[1], r2[0]);
+    r1[0] = l1;
+
+    l0 = mid(m0[2], top[2], r0[3], r1[2], l0);
+    r0[2] = l0;
+    l1 = mid(m1[1], r0[1], r1[2], r2[1], l1);
+    r1[1] = l1;
+    let mut l2 = left_edge(m2[0], r1[0], r2[1], r3[0]);
+    r2[0] = l2;
+
+    l0 = mid(m0[3], top[3], r0[4], r1[3], l0);
+    r0[3] = l0;
+    l1 = mid(m1[2], r0[2], r1[3], r2[2], l1);
+    r1[2] = l1;
+    l2 = mid(m2[1], r1[1], r2[2], r3[1], l2);
+    r2[1] = l2;
+    let mut l3 = left_edge(m3[0], r2[0], r3[1], bot[0]);
+    r3[0] = l3;
+
+    // Lockstep diagonal interior columns: 4 independent cells per step.
+    for x in 4..(w - 1) {
+        let nl0 = mid(m0[x], top[x], r0[x + 1], r1[x], l0);
+        let nl1 = mid(m1[x - 1], r0[x - 1], r1[x], r2[x - 1], l1);
+        let nl2 = mid(m2[x - 2], r1[x - 2], r2[x - 1], r3[x - 2], l2);
+        let nl3 = mid(m3[x - 3], r2[x - 3], r3[x - 2], bot[x - 3], l3);
+        l0 = nl0;
+        l1 = nl1;
+        l2 = nl2;
+        l3 = nl3;
+        r0[x] = nl0;
+        r1[x - 1] = nl1;
+        r2[x - 2] = nl2;
+        r3[x - 3] = nl3;
+    }
+
+    // Ramp-down to the right edge.
+    r0[w - 1] = right_edge(m0[w - 1], top[w - 1], r1[w - 1], l0);
+    l1 = mid(m1[w - 2], r0[w - 2], r1[w - 1], r2[w - 2], l1);
+    r1[w - 2] = l1;
+    l2 = mid(m2[w - 3], r1[w - 3], r2[w - 2], r3[w - 3], l2);
+    r2[w - 3] = l2;
+    l3 = mid(m3[w - 4], r2[w - 4], r3[w - 3], bot[w - 4], l3);
+    r3[w - 4] = l3;
+
+    r1[w - 1] = right_edge(m1[w - 1], r0[w - 1], r2[w - 1], l1);
+    l2 = mid(m2[w - 2], r1[w - 2], r2[w - 1], r3[w - 2], l2);
+    r2[w - 2] = l2;
+    l3 = mid(m3[w - 3], r2[w - 3], r3[w - 2], bot[w - 3], l3);
+    r3[w - 3] = l3;
+
+    r2[w - 1] = right_edge(m2[w - 1], r1[w - 1], r3[w - 1], l2);
+    l3 = mid(m3[w - 2], r2[w - 2], r3[w - 1], bot[w - 2], l3);
+    r3[w - 2] = l3;
+
+    r3[w - 1] = right_edge(m3[w - 1], r2[w - 1], bot[w - 1], l3);
+}
+
+/// Backward wavefront over 4 consecutive interior rows (`y0+3` down to `y0`), bit-identical to
+/// `bwd_row` run row-by-row (`w >= 5`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn backward_block4(
+    m: &[[f64; 4]],
+    top: &[f64],
+    r0: &mut [f64],
+    r1: &mut [f64],
+    r2: &mut [f64],
+    r3: &mut [f64],
+    bot: &[f64],
+    w: usize,
+    y0: usize,
+    lo: f64,
+    hi: f64,
+) {
+    let m0 = &m[y0 * w..(y0 + 1) * w];
+    let m1 = &m[(y0 + 1) * w..(y0 + 2) * w];
+    let m2 = &m[(y0 + 2) * w..(y0 + 3) * w];
+    let m3 = &m[(y0 + 3) * w..(y0 + 4) * w];
+    let (top, bot) = (&top[..w], &bot[..w]);
+    let (r0, r1, r2, r3) = (&mut r0[..w], &mut r1[..w], &mut r2[..w], &mut r3[..w]);
+
+    let mid = |mc: [f64; 4], t: f64, r: f64, b: f64, left: f64| -> f64 {
+        (((mc[0] * t + mc[1] * r) + mc[2] * b) + mc[3] * left).clamp(lo, hi)
+    };
+    let right_edge = |mc: [f64; 4], t: f64, b: f64, left: f64| -> f64 {
+        ((mc[0] * t + mc[2] * b) + mc[3] * left).clamp(lo, hi)
+    };
+    let left_edge = |mc: [f64; 4], t: f64, r: f64, b: f64| -> f64 {
+        ((mc[0] * t + mc[1] * r) + mc[2] * b).clamp(lo, hi)
+    };
+
+    // Ramp-up from the right edge: (r3, w-1) down to (r0, w-1).
+    let mut rgt3 = right_edge(m3[w - 1], r2[w - 1], bot[w - 1], r3[w - 2]);
+    r3[w - 1] = rgt3;
+
+    rgt3 = mid(m3[w - 2], r2[w - 2], rgt3, bot[w - 2], r3[w - 3]);
+    r3[w - 2] = rgt3;
+    let mut rgt2 = right_edge(m2[w - 1], r1[w - 1], r3[w - 1], r2[w - 2]);
+    r2[w - 1] = rgt2;
+
+    rgt3 = mid(m3[w - 3], r2[w - 3], rgt3, bot[w - 3], r3[w - 4]);
+    r3[w - 3] = rgt3;
+    rgt2 = mid(m2[w - 2], r1[w - 2], rgt2, r3[w - 2], r2[w - 3]);
+    r2[w - 2] = rgt2;
+    let mut rgt1 = right_edge(m1[w - 1], r0[w - 1], r2[w - 1], r1[w - 2]);
+    r1[w - 1] = rgt1;
+
+    rgt3 = mid(m3[w - 4], r2[w - 4], rgt3, bot[w - 4], r3[w - 5]);
+    r3[w - 4] = rgt3;
+    rgt2 = mid(m2[w - 3], r1[w - 3], rgt2, r3[w - 3], r2[w - 4]);
+    r2[w - 3] = rgt2;
+    rgt1 = mid(m1[w - 2], r0[w - 2], rgt1, r2[w - 2], r1[w - 3]);
+    r1[w - 2] = rgt1;
+    let mut rgt0 = right_edge(m0[w - 1], top[w - 1], r1[w - 1], r0[w - 2]);
+    r0[w - 1] = rgt0;
+
+    // Lockstep diagonal interior columns in reverse.
+    for x in (1..(w - 4)).rev() {
+        let nr3 = mid(m3[x], r2[x], rgt3, bot[x], r3[x - 1]);
+        let nr2 = mid(m2[x + 1], r1[x + 1], rgt2, r3[x + 1], r2[x]);
+        let nr1 = mid(m1[x + 2], r0[x + 2], rgt1, r2[x + 2], r1[x + 1]);
+        let nr0 = mid(m0[x + 3], top[x + 3], rgt0, r1[x + 3], r0[x + 2]);
+        rgt3 = nr3;
+        rgt2 = nr2;
+        rgt1 = nr1;
+        rgt0 = nr0;
+        r3[x] = nr3;
+        r2[x + 1] = nr2;
+        r1[x + 2] = nr1;
+        r0[x + 3] = nr0;
+    }
+
+    // Ramp-down to column 0.
+    r3[0] = left_edge(m3[0], r2[0], rgt3, bot[0]);
+    rgt2 = mid(m2[1], r1[1], rgt2, r3[1], r2[0]);
+    r2[1] = rgt2;
+    rgt1 = mid(m1[2], r0[2], rgt1, r2[2], r1[1]);
+    r1[2] = rgt1;
+    rgt0 = mid(m0[3], top[3], rgt0, r1[3], r0[2]);
+    r0[3] = rgt0;
+
+    r2[0] = left_edge(m2[0], r1[0], rgt2, r3[0]);
+    rgt1 = mid(m1[1], r0[1], rgt1, r2[1], r1[0]);
+    r1[1] = rgt1;
+    rgt0 = mid(m0[2], top[2], rgt0, r1[2], r0[1]);
+    r0[2] = rgt0;
+
+    r1[0] = left_edge(m1[0], r0[0], rgt1, r2[0]);
+    rgt0 = mid(m0[1], top[1], rgt0, r1[1], r0[0]);
+    r0[1] = rgt0;
+
+    r0[0] = left_edge(m0[0], top[0], rgt0, r1[0]);
+}
+
+#[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+/// AVX2 4-row forward wavefront (`w >= 5`), bit-identical to [`forward_block4`].
+///
+/// # Safety
+/// Caller must ensure `w >= 5`, slices each have length `>= w`, `m.len() >= (y0 + 4) * w`,
+/// and AVX2 is supported on the current CPU.
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_block4_avx2(
+    m: &[[f64; 4]],
+    top: &[f64],
+    r0: &mut [f64],
+    r1: &mut [f64],
+    r2: &mut [f64],
+    r3: &mut [f64],
+    bot: &[f64],
+    w: usize,
+    y0: usize,
+    lo: f64,
+    hi: f64,
+) {
+    use core::arch::x86_64::*;
+
+    let m0 = &m[y0 * w..(y0 + 1) * w];
+    let m1 = &m[(y0 + 1) * w..(y0 + 2) * w];
+    let m2 = &m[(y0 + 2) * w..(y0 + 3) * w];
+    let m3 = &m[(y0 + 3) * w..(y0 + 4) * w];
+    let (top, bot) = (&top[..w], &bot[..w]);
+    let (r0, r1, r2, r3) = (&mut r0[..w], &mut r1[..w], &mut r2[..w], &mut r3[..w]);
+
+    let mid = |mc: [f64; 4], t: f64, r: f64, b: f64, left: f64| -> f64 {
+        (((mc[0] * t + mc[1] * r) + mc[2] * b) + mc[3] * left).clamp(lo, hi)
+    };
+    let left_edge = |mc: [f64; 4], t: f64, r: f64, b: f64| -> f64 {
+        (mc[0] * t + mc[1] * r + mc[2] * b).clamp(lo, hi)
+    };
+    let right_edge = |mc: [f64; 4], t: f64, b: f64, left: f64| -> f64 {
+        ((mc[0] * t + mc[2] * b) + mc[3] * left).clamp(lo, hi)
+    };
+
+    // Ramp-up: diagonal cols (0), (1,0), (2,1,0), (3,2,1,0).
+    let mut l0 = left_edge(m0[0], top[0], r0[1], r1[0]);
+    r0[0] = l0;
+
+    l0 = mid(m0[1], top[1], r0[2], r1[1], l0);
+    r0[1] = l0;
+    let mut l1 = left_edge(m1[0], r0[0], r1[1], r2[0]);
+    r1[0] = l1;
+
+    l0 = mid(m0[2], top[2], r0[3], r1[2], l0);
+    r0[2] = l0;
+    l1 = mid(m1[1], r0[1], r1[2], r2[1], l1);
+    r1[1] = l1;
+    let mut l2 = left_edge(m2[0], r1[0], r2[1], r3[0]);
+    r2[0] = l2;
+
+    l0 = mid(m0[3], top[3], r0[4], r1[3], l0);
+    r0[3] = l0;
+    l1 = mid(m1[2], r0[2], r1[3], r2[2], l1);
+    r1[2] = l1;
+    l2 = mid(m2[1], r1[1], r2[2], r3[1], l2);
+    r2[1] = l2;
+    let l3 = left_edge(m3[0], r2[0], r3[1], bot[0]);
+    r3[0] = l3;
+
+    let lo_v = _mm256_set1_pd(lo);
+    let hi_v = _mm256_set1_pd(hi);
+    let mut l_vec = _mm256_setr_pd(l0, l1, l2, l3);
+
+    for x in 4..(w - 1) {
+        // SAFETY: `4 <= x < w - 1`, so `x`, `x - 1`, `x - 2`, `x - 3`, `x + 1` are all `< w`.
+        unsafe {
+            let a = _mm256_loadu_pd(m0.as_ptr().add(x).cast::<f64>());
+            let b = _mm256_loadu_pd(m1.as_ptr().add(x - 1).cast::<f64>());
+            let c = _mm256_loadu_pd(m2.as_ptr().add(x - 2).cast::<f64>());
+            let d = _mm256_loadu_pd(m3.as_ptr().add(x - 3).cast::<f64>());
+
+            let t0 = _mm256_unpacklo_pd(a, b);
+            let t1 = _mm256_unpackhi_pd(a, b);
+            let t2 = _mm256_unpacklo_pd(c, d);
+            let t3 = _mm256_unpackhi_pd(c, d);
+            let mt = _mm256_permute2f128_pd::<0x20>(t0, t2);
+            let mb = _mm256_permute2f128_pd::<0x31>(t0, t2);
+            let mr = _mm256_permute2f128_pd::<0x20>(t1, t3);
+            let ml = _mm256_permute2f128_pd::<0x31>(t1, t3);
+
+            let top_b = _mm256_broadcast_sd(top.get_unchecked(x));
+            let t_vec = _mm256_blend_pd::<0x1>(_mm256_permute4x64_pd::<0x90>(l_vec), top_b);
+
+            let r_vec = _mm256_setr_pd(
+                *r0.get_unchecked(x + 1),
+                *r1.get_unchecked(x),
+                *r2.get_unchecked(x - 1),
+                *r3.get_unchecked(x - 2),
+            );
+            let bot_b = _mm256_broadcast_sd(bot.get_unchecked(x - 3));
+            let b_vec = _mm256_blend_pd::<0x8>(_mm256_permute4x64_pd::<0xF9>(r_vec), bot_b);
+
+            let s0 = _mm256_add_pd(_mm256_mul_pd(mt, t_vec), _mm256_mul_pd(mr, r_vec));
+            let s1 = _mm256_add_pd(s0, _mm256_mul_pd(mb, b_vec));
+            let v = _mm256_add_pd(s1, _mm256_mul_pd(ml, l_vec));
+            l_vec = _mm256_min_pd(_mm256_max_pd(v, lo_v), hi_v);
+
+            let lo128 = _mm256_castpd256_pd128(l_vec);
+            let hi128 = _mm256_extractf128_pd::<1>(l_vec);
+            _mm_store_sd(r0.as_mut_ptr().add(x), lo128);
+            _mm_storeh_pd(r1.as_mut_ptr().add(x - 1), lo128);
+            _mm_store_sd(r2.as_mut_ptr().add(x - 2), hi128);
+            _mm_storeh_pd(r3.as_mut_ptr().add(x - 3), hi128);
+        }
+    }
+
+    let mut lanes = [0.0f64; 4];
+    // SAFETY: `lanes` is 32 bytes on the stack.
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), l_vec) };
+    let [l0, mut l1, mut l2, mut l3] = lanes;
+
+    // Ramp-down to the right edge.
+    r0[w - 1] = right_edge(m0[w - 1], top[w - 1], r1[w - 1], l0);
+    l1 = mid(m1[w - 2], r0[w - 2], r1[w - 1], r2[w - 2], l1);
+    r1[w - 2] = l1;
+    l2 = mid(m2[w - 3], r1[w - 3], r2[w - 2], r3[w - 3], l2);
+    r2[w - 3] = l2;
+    l3 = mid(m3[w - 4], r2[w - 4], r3[w - 3], bot[w - 4], l3);
+    r3[w - 4] = l3;
+
+    r1[w - 1] = right_edge(m1[w - 1], r0[w - 1], r2[w - 1], l1);
+    l2 = mid(m2[w - 2], r1[w - 2], r2[w - 1], r3[w - 2], l2);
+    r2[w - 2] = l2;
+    l3 = mid(m3[w - 3], r2[w - 3], r3[w - 2], bot[w - 3], l3);
+    r3[w - 3] = l3;
+
+    r2[w - 1] = right_edge(m2[w - 1], r1[w - 1], r3[w - 1], l2);
+    l3 = mid(m3[w - 2], r2[w - 2], r3[w - 1], bot[w - 2], l3);
+    r3[w - 2] = l3;
+
+    r3[w - 1] = right_edge(m3[w - 1], r2[w - 1], bot[w - 1], l3);
+}
+
+#[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+/// AVX2 4-row backward wavefront (`w >= 5`), bit-identical to [`backward_block4`].
+///
+/// # Safety
+/// Caller must ensure `w >= 5`, slices each have length `>= w`, `m.len() >= (y0 + 4) * w`,
+/// and AVX2 is supported on the current CPU.
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn backward_block4_avx2(
+    m: &[[f64; 4]],
+    top: &[f64],
+    r0: &mut [f64],
+    r1: &mut [f64],
+    r2: &mut [f64],
+    r3: &mut [f64],
+    bot: &[f64],
+    w: usize,
+    y0: usize,
+    lo: f64,
+    hi: f64,
+) {
+    use core::arch::x86_64::*;
+
+    let m0 = &m[y0 * w..(y0 + 1) * w];
+    let m1 = &m[(y0 + 1) * w..(y0 + 2) * w];
+    let m2 = &m[(y0 + 2) * w..(y0 + 3) * w];
+    let m3 = &m[(y0 + 3) * w..(y0 + 4) * w];
+    let (top, bot) = (&top[..w], &bot[..w]);
+    let (r0, r1, r2, r3) = (&mut r0[..w], &mut r1[..w], &mut r2[..w], &mut r3[..w]);
+
+    let mid = |mc: [f64; 4], t: f64, r: f64, b: f64, left: f64| -> f64 {
+        (((mc[0] * t + mc[1] * r) + mc[2] * b) + mc[3] * left).clamp(lo, hi)
+    };
+    let right_edge = |mc: [f64; 4], t: f64, b: f64, left: f64| -> f64 {
+        ((mc[0] * t + mc[2] * b) + mc[3] * left).clamp(lo, hi)
+    };
+    let left_edge = |mc: [f64; 4], t: f64, r: f64, b: f64| -> f64 {
+        ((mc[0] * t + mc[1] * r) + mc[2] * b).clamp(lo, hi)
+    };
+
+    // Ramp-up from the right edge: (r3, w-1) down to (r0, w-1).
+    let mut rgt3 = right_edge(m3[w - 1], r2[w - 1], bot[w - 1], r3[w - 2]);
+    r3[w - 1] = rgt3;
+
+    rgt3 = mid(m3[w - 2], r2[w - 2], rgt3, bot[w - 2], r3[w - 3]);
+    r3[w - 2] = rgt3;
+    let mut rgt2 = right_edge(m2[w - 1], r1[w - 1], r3[w - 1], r2[w - 2]);
+    r2[w - 1] = rgt2;
+
+    rgt3 = mid(m3[w - 3], r2[w - 3], rgt3, bot[w - 3], r3[w - 4]);
+    r3[w - 3] = rgt3;
+    rgt2 = mid(m2[w - 2], r1[w - 2], rgt2, r3[w - 2], r2[w - 3]);
+    r2[w - 2] = rgt2;
+    let mut rgt1 = right_edge(m1[w - 1], r0[w - 1], r2[w - 1], r1[w - 2]);
+    r1[w - 1] = rgt1;
+
+    rgt3 = mid(m3[w - 4], r2[w - 4], rgt3, bot[w - 4], r3[w - 5]);
+    r3[w - 4] = rgt3;
+    rgt2 = mid(m2[w - 3], r1[w - 3], rgt2, r3[w - 3], r2[w - 4]);
+    r2[w - 3] = rgt2;
+    rgt1 = mid(m1[w - 2], r0[w - 2], rgt1, r2[w - 2], r1[w - 3]);
+    r1[w - 2] = rgt1;
+    let rgt0 = right_edge(m0[w - 1], top[w - 1], r1[w - 1], r0[w - 2]);
+    r0[w - 1] = rgt0;
+
+    let lo_v = _mm256_set1_pd(lo);
+    let hi_v = _mm256_set1_pd(hi);
+    let mut rgt_vec = _mm256_setr_pd(rgt3, rgt2, rgt1, rgt0);
+
+    for x in (1..(w - 4)).rev() {
+        // SAFETY: `1 <= x < w - 4`, so `x - 1` .. `x + 3` are all within `0..w`.
+        unsafe {
+            let a = _mm256_loadu_pd(m3.as_ptr().add(x).cast::<f64>());
+            let b = _mm256_loadu_pd(m2.as_ptr().add(x + 1).cast::<f64>());
+            let c = _mm256_loadu_pd(m1.as_ptr().add(x + 2).cast::<f64>());
+            let d = _mm256_loadu_pd(m0.as_ptr().add(x + 3).cast::<f64>());
+
+            let t0 = _mm256_unpacklo_pd(a, b);
+            let t1 = _mm256_unpackhi_pd(a, b);
+            let t2 = _mm256_unpacklo_pd(c, d);
+            let t3 = _mm256_unpackhi_pd(c, d);
+            let mt = _mm256_permute2f128_pd::<0x20>(t0, t2);
+            let mb = _mm256_permute2f128_pd::<0x31>(t0, t2);
+            let mr = _mm256_permute2f128_pd::<0x20>(t1, t3);
+            let ml = _mm256_permute2f128_pd::<0x31>(t1, t3);
+
+            let bot_b = _mm256_broadcast_sd(bot.get_unchecked(x));
+            let b_vec = _mm256_blend_pd::<0x1>(_mm256_permute4x64_pd::<0x90>(rgt_vec), bot_b);
+
+            let l_in_vec = _mm256_setr_pd(
+                *r3.get_unchecked(x - 1),
+                *r2.get_unchecked(x),
+                *r1.get_unchecked(x + 1),
+                *r0.get_unchecked(x + 2),
+            );
+            let top_b = _mm256_broadcast_sd(top.get_unchecked(x + 3));
+            let t_vec = _mm256_blend_pd::<0x8>(_mm256_permute4x64_pd::<0xF9>(l_in_vec), top_b);
+
+            let s0 = _mm256_add_pd(_mm256_mul_pd(mt, t_vec), _mm256_mul_pd(mr, rgt_vec));
+            let s1 = _mm256_add_pd(s0, _mm256_mul_pd(mb, b_vec));
+            let v = _mm256_add_pd(s1, _mm256_mul_pd(ml, l_in_vec));
+            rgt_vec = _mm256_min_pd(_mm256_max_pd(v, lo_v), hi_v);
+
+            let lo128 = _mm256_castpd256_pd128(rgt_vec);
+            let hi128 = _mm256_extractf128_pd::<1>(rgt_vec);
+            _mm_store_sd(r3.as_mut_ptr().add(x), lo128);
+            _mm_storeh_pd(r2.as_mut_ptr().add(x + 1), lo128);
+            _mm_store_sd(r1.as_mut_ptr().add(x + 2), hi128);
+            _mm_storeh_pd(r0.as_mut_ptr().add(x + 3), hi128);
+        }
+    }
+
+    let mut lanes = [0.0f64; 4];
+    // SAFETY: `lanes` is 32 bytes on the stack.
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), rgt_vec) };
+    let [rgt3, mut rgt2, mut rgt1, mut rgt0] = lanes;
+
+    // Ramp-down to column 0.
+    r3[0] = left_edge(m3[0], r2[0], rgt3, bot[0]);
+    rgt2 = mid(m2[1], r1[1], rgt2, r3[1], r2[0]);
+    r2[1] = rgt2;
+    rgt1 = mid(m1[2], r0[2], rgt1, r2[2], r1[1]);
+    r1[2] = rgt1;
+    rgt0 = mid(m0[3], top[3], rgt0, r1[3], r0[2]);
+    r0[3] = rgt0;
+
+    r2[0] = left_edge(m2[0], r1[0], rgt2, r3[0]);
+    rgt1 = mid(m1[1], r0[1], rgt1, r2[1], r1[0]);
+    r1[1] = rgt1;
+    rgt0 = mid(m0[2], top[2], rgt0, r1[2], r0[1]);
+    r0[2] = rgt0;
+
+    r1[0] = left_edge(m1[0], r0[0], rgt1, r2[0]);
+    rgt0 = mid(m0[1], top[1], rgt0, r1[1], r0[0]);
+    r0[1] = rgt0;
+
+    r0[0] = left_edge(m0[0], top[0], rgt0, r1[0]);
+}
+
 /// A forward and a backward Gauss-Seidel sweep with over-relaxation; returns the largest
-/// change (signed).
-fn sweep(m: &[[f64; 4]], omega: f64, l: &mut [f64], old: &mut [f64], w: usize, bound: f64) -> f64 {
+/// absolute change.
+#[inline(always)]
+fn sweep<const AVX2: bool>(
+    m: &[[f64; 4]],
+    omega: f64,
+    l: &mut [f64],
+    old: &mut [f64],
+    w: usize,
+    bound: f64,
+) -> f64 {
     let (lo, hi) = (1.0 - bound, 1.0 + bound);
     old.copy_from_slice(l);
     let n = l.len();
@@ -196,24 +707,43 @@ fn sweep(m: &[[f64; 4]], omega: f64, l: &mut [f64], old: &mut [f64], w: usize, b
         for i in 0..w {
             l[i] = zone(i, m, l, w).clamp(lo, hi);
         }
-        for y in 1..(h - 1) {
+        let mut y = 1;
+        if w >= 5 {
+            while y + 3 < h - 1 {
+                let (_, rest) = l.split_at_mut((y - 1) * w);
+                let (top, rest) = rest.split_at_mut(w);
+                let (r0, rest) = rest.split_at_mut(w);
+                let (r1, rest) = rest.split_at_mut(w);
+                let (r2, rest) = rest.split_at_mut(w);
+                let (r3, bot) = rest.split_at_mut(w);
+                #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+                if AVX2 {
+                    // SAFETY: `AVX2` is only true when invoked from `iterate_avx2` after
+                    // checking `is_x86_feature_detected!("avx2")`, `w >= 5`, and `y + 3 < h - 1`.
+                    unsafe {
+                        forward_block4_avx2(m, top, r0, r1, r2, r3, bot, w, y, lo, hi);
+                    }
+                    y += 4;
+                    continue;
+                }
+                forward_block4(m, top, r0, r1, r2, r3, bot, w, y, lo, hi);
+                y += 4;
+            }
+        }
+        while y < h - 1 {
             let row = y * w;
             let (above_all, rest) = l.split_at_mut(row);
             let (cur, below_all) = rest.split_at_mut(w);
-            let top = &above_all[row - w..row];
-            let bot = &below_all[..w];
-            let mr = &m[row..row + w];
-            let m0 = mr[0];
-            let mut left = (m0[0] * top[0] + m0[1] * cur[1] + m0[2] * bot[0]).clamp(lo, hi);
-            cur[0] = left;
-            for x in 1..(w - 1) {
-                let mx = mr[x];
-                let v = ((mx[0] * top[x] + mx[1] * cur[x + 1]) + mx[2] * bot[x]) + mx[3] * left;
-                left = v.clamp(lo, hi);
-                cur[x] = left;
-            }
-            let ml = mr[w - 1];
-            cur[w - 1] = ((ml[0] * top[w - 1] + ml[2] * bot[w - 1]) + ml[3] * left).clamp(lo, hi);
+            fwd_row(
+                &m[row..row + w],
+                &above_all[row - w..row],
+                cur,
+                &below_all[..w],
+                w,
+                lo,
+                hi,
+            );
+            y += 1;
         }
         for i in (n - w)..n {
             l[i] = zone(i, m, l, w).clamp(lo, hi);
@@ -222,25 +752,43 @@ fn sweep(m: &[[f64; 4]], omega: f64, l: &mut [f64], old: &mut [f64], w: usize, b
         for i in ((n - w)..n).rev() {
             l[i] = zone(i, m, l, w).clamp(lo, hi);
         }
-        for y in (1..(h - 1)).rev() {
-            let row = y * w;
+        let mut yb = h - 1;
+        if w >= 5 {
+            while yb >= 5 {
+                let y0 = yb - 4;
+                let (_, rest) = l.split_at_mut((y0 - 1) * w);
+                let (top, rest) = rest.split_at_mut(w);
+                let (r0, rest) = rest.split_at_mut(w);
+                let (r1, rest) = rest.split_at_mut(w);
+                let (r2, rest) = rest.split_at_mut(w);
+                let (r3, bot) = rest.split_at_mut(w);
+                #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+                if AVX2 {
+                    // SAFETY: `AVX2` is only true when invoked from `iterate_avx2` after
+                    // checking `is_x86_feature_detected!("avx2")`, `w >= 5`, and `yb >= 5`.
+                    unsafe {
+                        backward_block4_avx2(m, top, r0, r1, r2, r3, bot, w, y0, lo, hi);
+                    }
+                    yb -= 4;
+                    continue;
+                }
+                backward_block4(m, top, r0, r1, r2, r3, bot, w, y0, lo, hi);
+                yb -= 4;
+            }
+        }
+        for yr in (1..yb).rev() {
+            let row = yr * w;
             let (above_all, rest) = l.split_at_mut(row);
             let (cur, below_all) = rest.split_at_mut(w);
-            let top = &above_all[row - w..row];
-            let bot = &below_all[..w];
-            let mr = &m[row..row + w];
-            let ml = mr[w - 1];
-            let mut right =
-                ((ml[0] * top[w - 1] + ml[2] * bot[w - 1]) + ml[3] * cur[w - 2]).clamp(lo, hi);
-            cur[w - 1] = right;
-            for x in (1..(w - 1)).rev() {
-                let mx = mr[x];
-                let v = ((mx[0] * top[x] + mx[1] * right) + mx[2] * bot[x]) + mx[3] * cur[x - 1];
-                right = v.clamp(lo, hi);
-                cur[x] = right;
-            }
-            let m0 = mr[0];
-            cur[0] = ((m0[0] * top[0] + m0[1] * right) + m0[2] * bot[0]).clamp(lo, hi);
+            bwd_row(
+                &m[row..row + w],
+                &above_all[row - w..row],
+                cur,
+                &below_all[..w],
+                w,
+                lo,
+                hi,
+            );
         }
         for i in (0..w).rev() {
             l[i] = zone(i, m, l, w).clamp(lo, hi);
@@ -254,21 +802,22 @@ fn sweep(m: &[[f64; 4]], omega: f64, l: &mut [f64], old: &mut [f64], w: usize, b
             l[i] = zone(i, m, l, w).clamp(lo, hi);
         }
     }
-    let mut max_diff = 0.0f64;
     let mut best_abs = 0.0f64;
-    for (v, o) in l.iter_mut().zip(old.iter()) {
-        *v = o + (*v - o) * omega;
-        let d = *v - o;
-        let da = d.abs();
-        if da > best_abs {
-            best_abs = da;
-            max_diff = d;
-        }
+    for (v, &o) in l.iter_mut().zip(old.iter()) {
+        let nv = o + (*v - o) * omega;
+        *v = nv;
+        best_abs = best_abs.max((nv - o).abs());
     }
-    max_diff
+    best_abs
 }
 
-fn iterate(
+#[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+/// AVX2 specialization of [`iterate`] keeping the relaxation sweeps and wavefront in `ymm` ops.
+///
+/// # Safety
+/// Caller must ensure AVX2 is supported on the current CPU.
+#[target_feature(enable = "avx2")]
+unsafe fn iterate_avx2(
     c: &[f64],
     lambda: &mut [f64],
     w: usize,
@@ -281,7 +830,32 @@ fn iterate(
     ws.old.clear();
     ws.old.resize(lambda.len(), 0.0);
     for i in 0..s.n_iter {
-        if sweep(&ws.matrix, s.omega, lambda, &mut ws.old, w, s.lambda_bound).abs() < s.threshold {
+        if sweep::<true>(&ws.matrix, s.omega, lambda, &mut ws.old, w, s.lambda_bound) < s.threshold {
+            return i + 1;
+        }
+    }
+    s.n_iter
+}
+
+fn iterate(
+    c: &[f64],
+    lambda: &mut [f64],
+    w: usize,
+    sigma: f64,
+    s: &Settings,
+    ws: &mut Workspace,
+) -> u32 {
+    #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was just verified.
+        return unsafe { iterate_avx2(c, lambda, w, sigma, s, ws) };
+    }
+    weights_into(&mut ws.weights, c, w, sigma);
+    matrix_into(&mut ws.matrix, c, &ws.weights, w);
+    ws.old.clear();
+    ws.old.resize(lambda.len(), 0.0);
+    for i in 0..s.n_iter {
+        if sweep::<false>(&ws.matrix, s.omega, lambda, &mut ws.old, w, s.lambda_bound) < s.threshold {
             return i + 1;
         }
     }

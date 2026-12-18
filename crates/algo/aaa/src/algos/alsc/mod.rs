@@ -316,8 +316,9 @@ fn combine_into(
     colour: &mut Vec<f64>,
     out: &mut [Vec<f64>; 3],
 ) {
-    let lum_of = |l: f64| (l - 1.0) * t.luminance_strength + 1.0;
     let [red, lum, blue] = out;
+    lum.clear();
+    lum.extend(luminance.iter().map(|&l| (l - 1.0) * t.luminance_strength + 1.0));
     let mut colour_into = |k: usize, dst: &mut Vec<f64>| {
         colour.clear();
         colour.extend(lambda[k].iter().zip(&cal[k]).map(|(l, c)| l * c));
@@ -326,13 +327,11 @@ fn combine_into(
         dst.extend(
             colour
                 .iter()
-                .zip(luminance)
-                .map(|(x, l)| x / min * lum_of(*l)),
+                .zip(lum.iter())
+                .map(|(&x, &l)| x / min * l),
         );
     };
     colour_into(0, red);
-    lum.clear();
-    lum.extend(luminance.iter().map(|&l| lum_of(l)));
     colour_into(1, blue);
 }
 

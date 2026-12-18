@@ -423,7 +423,10 @@ impl Worker {
         let Arith::Int(ip) = &p.arith else {
             unreachable!()
         };
-        if ip.direct_u8 && !matches!(g.sample, Sample::Quads { step } if step > 1) {
+        if ip.direct_u8
+            && !matches!(g.sample, Sample::Quads { step } if step > 1)
+            && !(p.monochrome && matches!(g.sample, Sample::Full) && ip.poly.is_some())
+        {
             self.luma_row_u8(p, src, g, oy, ip, dst);
             return;
         }
@@ -462,6 +465,32 @@ impl Worker {
         let n = g.ow;
         let my = Self::mosaic_row(g, oy);
         let w = p.width;
+        if p.monochrome && matches!(g.sample, Sample::Full) {
+            let row = src.row(my, (g.x0, n));
+            if let Some(lut) = ip.lut.as_deref() {
+                let nodes = lut.nodes();
+                let (d_chunks, d_rem) = dst[..n].as_chunks_mut::<8>();
+                let (s_chunks, s_rem) = row[..n].as_chunks::<8>();
+                for (d, s) in d_chunks.iter_mut().zip(s_chunks) {
+                    *d = [
+                        nodes[s[0] as usize],
+                        nodes[s[1] as usize],
+                        nodes[s[2] as usize],
+                        nodes[s[3] as usize],
+                        nodes[s[4] as usize],
+                        nodes[s[5] as usize],
+                        nodes[s[6] as usize],
+                        nodes[s[7] as usize],
+                    ];
+                }
+                for (d, &s) in d_rem.iter_mut().zip(s_rem) {
+                    *d = nodes[s as usize];
+                }
+            } else {
+                dst[..n].copy_from_slice(row);
+            }
+            return;
+        }
         // The tone table applied to the sums in the same pass (`Paths::luma_lut8`).
         if let (true, Some(lut)) = (ip.luma_lut8, ip.lut.as_deref()) {
             match g.sample {
@@ -504,6 +533,33 @@ impl Worker {
             return;
         }
         debug_assert!(g.fx0 == 0 && g.fw == p.width);
+        let quads = p.width / 2;
+        if p.monochrome && matches!(&p.arith, Arith::Int(ip) if ip.direct_u8) {
+            let t = src.row(y, (0, quads * 2));
+            let b = src.row(y + 1, (0, quads * 2));
+            let [r, g, bl] = &mut self.quad;
+            let (t_pairs, _) = t.as_chunks::<2>();
+            let (b_pairs, _) = b.as_chunks::<2>();
+            for ((((tp, bp), r_out), g_out), b_out) in t_pairs
+                .iter()
+                .zip(b_pairs.iter())
+                .zip(&mut r[..quads])
+                .zip(&mut g[..quads])
+                .zip(&mut bl[..quads])
+            {
+                let avg = (u16::from(tp[0])
+                    + u16::from(tp[1])
+                    + u16::from(bp[0])
+                    + u16::from(bp[1]))
+                    << 2;
+                *r_out = avg;
+                *g_out = avg;
+                *b_out = avg;
+            }
+            let acc = self.stats.as_mut().expect("checked above");
+            acc.add_row(setup, qy, [&self.quad[0], &self.quad[1], &self.quad[2]]);
+            return;
+        }
         let (t, b) = (
             self.front(p, src, g, y as isize),
             self.front(p, src, g, y as isize + 1),
@@ -511,7 +567,6 @@ impl Worker {
         let [r, g, bl] = &mut self.quad;
         let (t, b) = (&self.slots[t][PAD..], &self.slots[b][PAD..]);
         if p.monochrome {
-            let quads = p.width / 2;
             let (t_pairs, _) = t[..quads * 2].as_chunks::<2>();
             let (b_pairs, _) = b[..quads * 2].as_chunks::<2>();
             for ((((tp, bp), r_out), g_out), b_out) in t_pairs
