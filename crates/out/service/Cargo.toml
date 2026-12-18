@@ -21,8 +21,11 @@ styx-select = { path = "../../camera/select", default-features = false }
 styx-socket = { path = "../socket" }
 # Turning the processed pictures (`isp_rotation`): the rotate kernels.
 styx-simd = { path = "../../core/simd", optional = true }
-# The processed stream (`isp`): the PiSP back end, the soft ISP and their settings.
+# The processed stream (`isp`): the PiSP back end, the soft ISP, SoC ISP layouts, and their settings.
 styx-pisp = { path = "../../isp/pisp", optional = true }
+styx-rkisp = { path = "../../isp/rkisp", optional = true }
+styx-k230 = { path = "../../isp/k230", optional = true }
+styx-isp600 = { path = "../../isp/isp600", optional = true }
 styx-soft = { path = "../../isp/soft", optional = true }
 styx-settings = { path = "../../isp/settings", optional = true }
 # The 3A loop (`aaa`): the algorithms, the loop over them, and the tuning search.
@@ -49,6 +52,9 @@ default = ["v4l2", "libcamera", "pisp", "soft", "simd", "aaa"]
 v4l2 = ["dep:styx-v4l2", "styx-select/v4l2"]
 libcamera = ["dep:styx-libcamera", "styx-select/libcamera"]
 pisp = ["dep:styx-pisp", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
+rkisp = ["dep:styx-rkisp", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
+k230 = ["dep:styx-k230", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
+isp600 = ["dep:styx-isp600", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
 soft = ["dep:styx-soft", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
 simd = ["dep:styx-simd"]
 aaa = ["dep:styx-aaa", "styx-aaa/std", "dep:styx-controller", "dep:styx-tuning"]

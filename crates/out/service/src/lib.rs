@@ -117,3 +117,9 @@ pub use outlet::{Discard, Outlet, Outlets};
 pub use service::{Daemon, Deps, Error, Listers, Nothing, SCAN_CLIENT_NAME, Service};
 pub use service::{camera_socket, isp_socket};
 pub use slot::{CameraStatus, FrameSummary, Health, IspStatus, PreviewStatus, Publish, State};
+#[cfg(feature = "isp600")]
+pub use styx_isp600 as isp600;
+#[cfg(feature = "k230")]
+pub use styx_k230 as k230;
+#[cfg(feature = "rkisp")]
+pub use styx_rkisp as rkisp;
