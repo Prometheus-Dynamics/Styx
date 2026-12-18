@@ -589,7 +589,9 @@ pub fn rotate270_ccw_r8(
 /// Horizontal mirror of one `R8` row (`dst[x] = src[width - 1 - x]`), using AVX2/NEON when
 /// enabled and 64-bit SWAR `swap_bytes()` for remainder / scalar fallback.
 pub fn flip_h_r8_row(src: &[u8], dst: &mut [u8], width: usize) {
+    #[allow(unused_mut)]
     let mut src = &src[..width];
+    #[allow(unused_mut)]
     let mut dst = &mut dst[..width];
     #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
     if crate::vector_enabled() && width >= 32 && crate::X86FeatureSet::detect().avx2 {
@@ -678,7 +680,9 @@ pub fn rotate180_r8(
 /// BE), using AVX2/NEON when enabled and 64-bit SWAR for remainder / scalar fallback.
 pub fn flip_h_rgb565_row(src: &[u8], dst: &mut [u8], width: usize) {
     let bytes = width * 2;
+    #[allow(unused_mut)]
     let mut src = &src[..bytes];
+    #[allow(unused_mut)]
     let mut dst = &mut dst[..bytes];
     #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
     if crate::vector_enabled() && width >= 16 && crate::X86FeatureSet::detect().avx2 {

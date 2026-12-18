@@ -39,5 +39,4 @@ impl fmt::Display for ControllerError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ControllerError {}
+impl core::error::Error for ControllerError {}

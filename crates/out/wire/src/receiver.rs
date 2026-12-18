@@ -97,8 +97,7 @@ impl fmt::Display for ReceiveError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ReceiveError {}
+impl core::error::Error for ReceiveError {}
 
 impl From<WireError> for ReceiveError {
     fn from(err: WireError) -> Self {

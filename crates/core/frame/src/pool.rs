@@ -36,8 +36,7 @@ impl fmt::Display for AcquireError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for AcquireError {}
+impl core::error::Error for AcquireError {}
 
 /// How big a pool's buffers are: the bytes frames may use, and the slack after them.
 ///
@@ -92,8 +91,7 @@ impl fmt::Display for PoolError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for PoolError {}
+impl core::error::Error for PoolError {}
 
 /// Counts for a pool.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

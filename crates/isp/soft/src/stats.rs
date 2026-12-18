@@ -7,6 +7,8 @@ use styx_aaa::{ColourZone, Statistics, ZoneGrid};
 
 use crate::prepare::StatsSetup;
 use crate::simd::{self, scalar::WORK_MAX};
+#[cfg(not(feature = "std"))]
+use styx_math::Float as _;
 
 /// One zone. Sums are of quad values in the 12-bit working range (0..=4095) after black level,
 /// white balance / digital gain and lens shading; divide by [`IspStats::gains`] for values

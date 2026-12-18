@@ -443,8 +443,7 @@ impl fmt::Display for CopyError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for CopyError {}
+impl core::error::Error for CopyError {}
 
 /// Why [`FrameLease::crop_into`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,8 +461,7 @@ impl fmt::Display for CropCopyError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for CropCopyError {}
+impl core::error::Error for CropCopyError {}
 
 impl fmt::Display for SetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -474,8 +472,7 @@ impl fmt::Display for SetError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for SetError {}
+impl core::error::Error for SetError {}
 
 /// An open CPU read of a frame's planes (`M` is the lease's metadata type; an
 /// [`crate::ErasedLease`]'s read has none).

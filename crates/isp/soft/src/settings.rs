@@ -8,6 +8,8 @@
 use alloc::vec::Vec;
 
 use styx_aaa::Matrix3;
+#[cfg(not(feature = "std"))]
+use styx_math::Float as _;
 use styx_settings::IspSettings;
 
 use crate::format::RawFormat;

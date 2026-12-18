@@ -284,7 +284,7 @@ fn fdct_quant_band_inner(
     blocks: usize,
     quant: &FdctQuant,
     out: &mut [i16],
-    mut masks: Option<&mut [u64]>,
+    #[allow(unused_mut)] mut masks: Option<&mut [u64]>,
 ) -> SimdBackend {
     assert!(band.len() >= 7 * stride + 8 * blocks && out.len() >= 64 * blocks);
     if blocks == 0 {

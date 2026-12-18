@@ -13,9 +13,6 @@
 
 #![no_std]
 
-#[cfg(feature = "std")]
-extern crate std;
-
 mod color;
 pub mod drm;
 mod fourcc;

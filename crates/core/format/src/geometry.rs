@@ -74,8 +74,7 @@ impl fmt::Display for LayoutError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for LayoutError {}
+impl core::error::Error for LayoutError {}
 
 /// The visible bytes and rows of each plane of a `width` x `height` frame of `code`.
 ///

@@ -19,12 +19,9 @@
 //! millihertz, colour temperature in kelvin, crop in pixels of the sensor's pixel array, and
 //! timestamps in `CLOCK_MONOTONIC` nanoseconds.
 //!
-//! `no_std`, no allocation. The `std` feature adds the error trait; `serde` adds serialisation.
+//! `no_std`, no allocation; `serde` adds serialisation.
 
 #![no_std]
-
-#[cfg(feature = "std")]
-extern crate std;
 
 mod control;
 mod device;

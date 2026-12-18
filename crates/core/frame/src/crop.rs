@@ -84,8 +84,7 @@ impl fmt::Display for CropError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for CropError {}
+impl core::error::Error for CropError {}
 
 const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {

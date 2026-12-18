@@ -133,8 +133,7 @@ impl fmt::Display for WireError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for WireError {}
+impl core::error::Error for WireError {}
 
 impl From<LayoutError> for WireError {
     fn from(err: LayoutError) -> Self {

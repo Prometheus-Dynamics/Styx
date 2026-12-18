@@ -38,7 +38,7 @@ impl fmt::Display for BridgeError {
     }
 }
 
-impl std::error::Error for BridgeError {}
+impl core::error::Error for BridgeError {}
 
 impl From<ReceiveError> for BridgeError {
     fn from(err: ReceiveError) -> Self {

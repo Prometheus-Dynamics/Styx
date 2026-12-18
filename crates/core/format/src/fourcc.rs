@@ -26,8 +26,7 @@ impl fmt::Display for ParseFourCcError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ParseFourCcError {}
+impl core::error::Error for ParseFourCcError {}
 
 impl FourCc {
     // Greyscale and single channel.

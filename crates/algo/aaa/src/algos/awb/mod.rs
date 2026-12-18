@@ -23,6 +23,9 @@ mod search;
 pub mod tuning;
 mod zones;
 
+#[cfg(all(feature = "awb-bayes", not(feature = "std-core")))]
+use styx_math::Float as _;
+
 use crate::config::CameraConfig;
 use crate::error::Result;
 use crate::frame::FrameMetadata;

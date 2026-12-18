@@ -111,8 +111,7 @@ impl fmt::Display for AssembleError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for AssembleError {}
+impl core::error::Error for AssembleError {}
 
 impl From<WireError> for AssembleError {
     fn from(err: WireError) -> Self {

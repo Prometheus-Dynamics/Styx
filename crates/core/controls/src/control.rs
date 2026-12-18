@@ -387,5 +387,4 @@ impl fmt::Display for ValueError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ValueError {}
+impl core::error::Error for ValueError {}

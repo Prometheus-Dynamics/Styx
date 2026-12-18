@@ -6,9 +6,6 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(feature = "std"))]
-use styx_math::Float as _;
-
 /// Every stage of the pipeline, in processing order. `None` skips a stage.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
