@@ -1,5 +1,3 @@
-# The linker starts a thread per core by default. A gate links over a hundred test binaries, several
-# at a time, on a machine other work shares: thirteen links of thirty-two threads each is contention,
-# not speed. Two threads per link.
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "link-arg=-Wl,--threads=2"]
+# Linker choice and threading belong to the host or CI environment rather than hardcoding
+# GNU-ld-only flags (`-Wl,--threads=2`) here, which fail under `ld.bfd` and throttle `mold`.
+# Keep this file free of host-specific paths or compiler wrappers.

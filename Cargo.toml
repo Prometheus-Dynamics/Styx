@@ -143,3 +143,9 @@ opt-level = 3
 [profile.service]
 inherits = "release"
 panic = "abort"
+
+# Fast release profile for non-size perf benchmarks without fat LTO.
+[profile.fast-release]
+inherits = "release"
+lto = "off"
+codegen-units = 16
