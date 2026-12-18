@@ -701,32 +701,21 @@ impl StereoFeed {
         Ok(best.map(|(l, r)| (StyxFrame::from_ring(l), StyxFrame::from_ring(r))))
     }
 
-    /// Waits on a ring's doorbell up to `timeout` without busy-polling.
+    /// Waits on the eye doorbells up to `timeout` without busy-polling.
     ///
     /// When one camera is stalled (`Retrying`), sleeps on the stalled camera's doorbell so the
-    /// healthy camera's frames do not wake the waiter until the stalled camera recovers. When the
-    /// two cameras run at clearly different rates (periods more than a quarter apart), sleeps on
-    /// the faster one: the slower camera's frames come late, and the faster camera's frames of
-    /// their moment must be taken before its ring gives their buffers back. Otherwise sleeps on
-    /// the camera with no frame waiting.
+    /// healthy camera's frames do not wake the waiter until the stalled camera recovers. Otherwise
+    /// polls both eye doorbells simultaneously so either camera waking returns immediately.
     pub fn wait(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
         let left_stalled = !self.left.running();
         let right_stalled = !self.right.running();
-        let (pl, pr) = (self.left.period_ns, self.right.period_ns);
-        let eye = if right_stalled && !left_stalled {
-            Eye::Right
+        if right_stalled && !left_stalled {
+            self.right.reader.wait(timeout).map(|_| ())
         } else if left_stalled && !right_stalled {
-            Eye::Left
-        } else if pl > 0 && pr > 0 && pl.abs_diff(pr) > pl.max(pr) / 4 {
-            if pl < pr { Eye::Left } else { Eye::Right }
-        } else if self.left.waiting_len() > 0 && self.right.waiting_len() == 0 {
-            Eye::Right
+            self.left.reader.wait(timeout).map(|_| ())
         } else {
-            Eye::Left
-        };
-        match eye {
-            Eye::Left => self.left.reader.wait(timeout).map(|_| ()),
-            Eye::Right => self.right.reader.wait(timeout).map(|_| ()),
+            Reader::wait_any(&mut [&mut self.left.reader, &mut self.right.reader], timeout)
+                .map(|_| ())
         }
     }
 

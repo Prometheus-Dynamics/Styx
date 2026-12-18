@@ -292,3 +292,57 @@ fn a_stereo_feed_skew_limit_of_0_follows_the_faster_cameras_period_and_jitter() 
     assert_eq!(feed.max_skew_ns(), 3_000_000);
     drop((left, right));
 }
+
+#[test]
+fn stereo_feed_wait_wakes_promptly_on_either_eye() {
+    use std::time::{Duration, Instant};
+
+    let (mut left, left_reader) = connected();
+    let (mut right, right_reader) = connected();
+    let mut feed = StereoFeed::new(left_reader, right_reader, 4_000_000);
+
+    // Right publishes alone from a background thread while wait sleeps with a long timeout:
+    // polling both eye doorbells wakes immediately rather than waiting for the timeout.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        publish_at(&mut right, 1, 1_000_000_000);
+        let _ = tx.send(());
+        right
+    });
+    let started = Instant::now();
+    feed.wait(Some(Duration::from_secs(2))).expect("wait");
+    let elapsed = started.elapsed();
+    let _ = rx.recv();
+    let mut right = t.join().expect("right thread");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "wait on right took {elapsed:?}"
+    );
+    publish_at(&mut left, 1, 1_000_000_000);
+    let (l, r) = feed.next_pair().expect("no err").expect("paired");
+    assert_eq!((l.id(), r.id()), (1, 1));
+    drop((l, r));
+
+    // And left waking alone wakes wait immediately as well.
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let t2 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        publish_at(&mut left, 2, 1_020_000_000);
+        let _ = tx2.send(());
+        left
+    });
+    let started2 = Instant::now();
+    feed.wait(Some(Duration::from_secs(2))).expect("wait");
+    let elapsed2 = started2.elapsed();
+    let _ = rx2.recv();
+    let left = t2.join().expect("left thread");
+    assert!(
+        elapsed2 < Duration::from_millis(500),
+        "wait on left took {elapsed2:?}"
+    );
+    publish_at(&mut right, 2, 1_020_000_000);
+    let (l, r) = feed.next_pair().expect("no err").expect("paired");
+    assert_eq!((l.id(), r.id()), (2, 2));
+    drop((l, r, left, right));
+}

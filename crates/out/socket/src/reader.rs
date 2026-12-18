@@ -929,6 +929,115 @@ impl Reader {
         }
     }
 
+    /// Whether this reader already has a frame, state change, or end condition to read.
+    fn is_ready(&self) -> bool {
+        let at_limit = self.max_held > 0 && self.marks.held() >= self.max_held;
+        self.held_back.is_some()
+            || self.gone
+            || (!at_limit && self.buffers.pending() > 0)
+            || self.buffers.end() != 0
+            || if self.told_stall {
+                // The stall this reader was told of has ended (see `next_event`).
+                self.producer.snapshot().edges != self.told_edges
+            } else {
+                !self.producer.snapshot().running()
+            }
+    }
+
+    /// Sleeps until any reader in `readers` has its doorbell rung or already has work/state
+    /// ready, checking peer socket liveness every [`LOOK`].
+    ///
+    /// # Errors
+    ///
+    /// If polling the doorbells fails.
+    pub fn wait_any(readers: &mut [&mut Reader], timeout: Option<Duration>) -> io::Result<Wake> {
+        if readers.is_empty() {
+            return Ok(Wake::TimedOut);
+        }
+        if let Some(timeout) = timeout.filter(|t| *t <= LOOK) {
+            return Self::sleep_any(readers, timeout);
+        }
+        let deadline = timeout.map(|t| Instant::now() + t);
+        loop {
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let wake = Self::sleep_any(readers, left.map_or(LOOK, |l| l.min(LOOK)))?;
+            if wake != Wake::TimedOut {
+                return Ok(wake);
+            }
+            let mut any_gone = false;
+            for reader in readers.iter_mut() {
+                reader.gone = reader.gone || peer_closed(&reader.socket);
+                any_gone |= reader.gone;
+            }
+            if any_gone {
+                return Ok(Wake::Ready);
+            }
+            if deadline.is_some() && left.is_some_and(|l| l <= LOOK) {
+                return Ok(Wake::TimedOut);
+            }
+        }
+    }
+
+    /// [`Reader::wait_any`] without looking for dead peers.
+    fn sleep_any(readers: &mut [&mut Reader], timeout: Duration) -> io::Result<Wake> {
+        if readers.iter().any(|r| r.is_ready()) {
+            return Ok(Wake::Ready);
+        }
+        for r in readers.iter_mut() {
+            r.doorbell.arm();
+        }
+        if readers.iter().any(|r| r.is_ready()) {
+            for r in readers.iter_mut() {
+                r.doorbell.awake();
+            }
+            return Ok(Wake::Ready);
+        }
+        const INLINE: usize = 4;
+        let mut ready = [lemnos_linux_sys::poll::Ready::default(); INLINE];
+        let mut spilled_ready = Vec::new();
+        let ready_slice: &mut [lemnos_linux_sys::poll::Ready] = if readers.len() <= INLINE {
+            &mut ready[..readers.len()]
+        } else {
+            spilled_ready.resize(readers.len(), lemnos_linux_sys::poll::Ready::default());
+            &mut spilled_ready
+        };
+        let poll_res = {
+            let mut fds =
+                [(readers[0].doorbell.as_fd(), lemnos_linux_sys::poll::Wait::READABLE); INLINE];
+            let mut spilled_fds = Vec::new();
+            let fd_slice: &mut [(BorrowedFd<'_>, lemnos_linux_sys::poll::Wait)] =
+                if readers.len() <= INLINE {
+                    for (dst, r) in fds[..readers.len()].iter_mut().zip(readers.iter()) {
+                        *dst = (r.doorbell.as_fd(), lemnos_linux_sys::poll::Wait::READABLE);
+                    }
+                    &mut fds[..readers.len()]
+                } else {
+                    spilled_fds.extend(
+                        readers
+                            .iter()
+                            .map(|r| (r.doorbell.as_fd(), lemnos_linux_sys::poll::Wait::READABLE)),
+                    );
+                    &mut spilled_fds
+                };
+            lemnos_linux_sys::poll::poll_ready_into(fd_slice, Some(timeout), ready_slice)
+        };
+        let mut any_rung = false;
+        for (r, res) in readers.iter_mut().zip(ready_slice.iter()) {
+            if poll_res.is_ok() && res.readable {
+                r.doorbell.disarm();
+                any_rung = true;
+            } else {
+                r.doorbell.awake();
+            }
+        }
+        poll_res?;
+        Ok(if any_rung {
+            Wake::Rung
+        } else {
+            Wake::TimedOut
+        })
+    }
+
     /// [`Reader::wait`] without a look for the producer.
     fn sleep(&mut self, timeout: Duration) -> io::Result<Wake> {
         let gone = self.gone;

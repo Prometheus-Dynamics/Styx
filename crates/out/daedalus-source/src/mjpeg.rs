@@ -330,13 +330,61 @@ impl DecoderPool {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let ts = styx_socket::clock_ns();
-        let Ok(mut lease) = pool.acquire(FrameEntry::new(id, ts, media, layouts)) else {
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.dropped += 1;
-            return;
+        let entry = FrameEntry::new(id, ts, media, layouts);
+
+        // Evict any excess queued frames before acquiring from the pool so a full queue drops the
+        // oldest queued frame instead of starving `pool.acquire` and dropping this newest frame.
+        loop {
+            let evicted = {
+                let mut state = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.frames.len() >= MAX_QUEUED {
+                    let old = state.frames.pop_front();
+                    if old.is_some() {
+                        state.dropped += 1;
+                    }
+                    old
+                } else {
+                    None
+                }
+            };
+            match evicted {
+                Some(old) => drop(old),
+                None => break,
+            }
+        }
+
+        let mut lease = match pool.acquire(entry) {
+            Ok(lease) => lease,
+            Err(_) => {
+                // If downstream consumers hold buffers, try evicting one more queued frame to free
+                // a buffer for this newest frame before dropping it.
+                let evicted = {
+                    let mut state = shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let old = state.frames.pop_front();
+                    if old.is_some() {
+                        state.dropped += 1;
+                    }
+                    old
+                };
+                if let Some(old) = evicted {
+                    drop(old);
+                }
+                let Ok(lease) = pool.acquire(entry) else {
+                    let mut state = shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.dropped += 1;
+                    return;
+                };
+                lease
+            }
         };
         let decoded_ok = lease
             .write()
@@ -550,23 +598,25 @@ fn read_line_checked<R: BufRead>(
     }
 }
 
-fn read_exact_checked<R: Read>(
+fn read_exact_checked<R: BufRead>(
     reader: &mut R,
     len: usize,
     dst: &mut Vec<u8>,
     stop: &AtomicBool,
 ) -> bool {
-    dst.resize(len, 0);
-    let mut got = 0usize;
+    dst.clear();
+    dst.reserve(len);
     let mut silent_since: Option<Instant> = None;
-    while got < len {
+    while dst.len() < len {
         if stop.load(Ordering::Acquire) {
             return false;
         }
-        match reader.read(&mut dst[got..]) {
-            Ok(0) => return false,
-            Ok(n) => {
-                got += n;
+        match reader.fill_buf() {
+            Ok([]) => return false,
+            Ok(buf) => {
+                let take = buf.len().min(len - dst.len());
+                dst.extend_from_slice(&buf[..take]);
+                reader.consume(take);
                 silent_since = None;
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -1005,5 +1055,90 @@ mod tests {
             reconnects >= 2,
             "{reconnects} retries counted in 3 s to a refused port"
         );
+    }
+
+    #[test]
+    fn decoder_pool_evicts_oldest_before_acquire_and_read_exact_reads_without_zeroing() {
+        use std::io::Cursor;
+
+        // Build distinct 16x16 GREY JPEGs via styx_jpeg's dev-dependency encoder.
+        let encode_grey = |val: u8| -> Vec<u8> {
+            let y = vec![val; 16 * 16];
+            let mut encoder = styx_jpeg::JpegEncoder::new(85);
+            let mut out = vec![0u8; 4096];
+            let len = encoder
+                .encode_fixed(
+                    &styx_jpeg::PlanarInput::Gray {
+                        y: &y,
+                        width: 16,
+                        height: 16,
+                        stride: 16,
+                    },
+                    &mut out,
+                )
+                .expect("encode solid JPEG");
+            out.truncate(len);
+            out
+        };
+
+        let j1 = encode_grey(20);
+        let j2 = encode_grey(80);
+        let j3 = encode_grey(140);
+        let j4 = encode_grey(200);
+        let j5 = encode_grey(240);
+
+        let shared = Shared {
+            state: Mutex::new(QueueState {
+                frames: VecDeque::with_capacity(POOL_BUFFERS),
+                dropped: 0,
+                decode_errors: 0,
+                reconnects: 0,
+            }),
+            wake: Condvar::new(),
+            stop: AtomicBool::new(false),
+        };
+        let mut decoder = DecoderPool::new(OutputFormat::Grey);
+        for jpg in [&j1, &j2, &j3, &j4, &j5] {
+            decoder.decode_frame(jpg, &shared);
+        }
+        {
+            let mut state = shared.state.lock().unwrap();
+            assert_eq!(state.decode_errors, 0);
+            assert_eq!(state.frames.len(), MAX_QUEUED);
+            assert_eq!(state.dropped, 2);
+            let ids: Vec<u64> = state.frames.iter().map(StyxFrame::id).collect();
+            assert_eq!(ids, vec![3, 4, 5]);
+            // Hold one frame while decoding another: evicting queued frame 3 frees a buffer so
+            // newest frame 6 succeeds rather than starving `pool.acquire`.
+            let held = state.frames.pop_front().expect("held frame");
+            drop(state);
+            decoder.decode_frame(&j1, &shared);
+            let state = shared.state.lock().unwrap();
+            let ids2: Vec<u64> = state.frames.iter().map(StyxFrame::id).collect();
+            assert_eq!(ids2, vec![4, 5, 6]);
+            assert_eq!(state.dropped, 2);
+            drop(held);
+        }
+
+        // read_exact_checked reads across small BufReader chunks and returns false on short EOF.
+        let payload = b"hello mjpeg payload";
+        let mut buf_reader = BufReader::with_capacity(4, Cursor::new(payload));
+        let stop = AtomicBool::new(false);
+        let mut dst = Vec::new();
+        assert!(read_exact_checked(
+            &mut buf_reader,
+            payload.len(),
+            &mut dst,
+            &stop
+        ));
+        assert_eq!(dst, payload);
+
+        let mut short_reader = BufReader::with_capacity(4, Cursor::new(&payload[..5]));
+        assert!(!read_exact_checked(
+            &mut short_reader,
+            payload.len(),
+            &mut dst,
+            &stop
+        ));
     }
 }
