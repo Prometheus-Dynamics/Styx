@@ -33,6 +33,7 @@ fn band_rows(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn rotate180_band_with(
     src: &[u8],
     src_stride: usize,

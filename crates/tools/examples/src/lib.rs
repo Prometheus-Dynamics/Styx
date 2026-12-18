@@ -32,6 +32,10 @@ use styx_service::{camera_socket, isp_socket};
 use styx_socket::Reader;
 use styx_v4l2::StreamConfig;
 
+#[cfg(feature = "daedalus")]
+#[allow(unused_imports)]
+use {daedalus_cpu_author as _, styx_daedalus as _};
+
 /// The name the examples give their Lemnos clients and daemons.
 const NAME: &str = "styx-examples";
 

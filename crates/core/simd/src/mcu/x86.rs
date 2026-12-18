@@ -6,6 +6,8 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 use core::ops::Range;
 
+type ScalarTileFn = fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize);
+
 #[inline]
 #[target_feature(enable = "sse2")]
 unsafe fn store_r8_pair(dst_ptr: *mut u8, dst_stride: usize, v: __m128i) {
@@ -186,7 +188,7 @@ pub(crate) unsafe fn rotate90_cw_r8_band_sse2(
     dst_band: &mut [u8],
     dst_stride: usize,
     y_range: Range<usize>,
-    scalar_tile: fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize),
+    scalar_tile: ScalarTileFn,
 ) {
     let start = y_range.start;
     let end = y_range.end;
@@ -271,7 +273,7 @@ pub(crate) unsafe fn rotate270_ccw_r8_band_sse2(
     dst_band: &mut [u8],
     dst_stride: usize,
     y_range: Range<usize>,
-    scalar_tile: fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize),
+    scalar_tile: ScalarTileFn,
 ) {
     let start = y_range.start;
     let end = y_range.end;
@@ -357,7 +359,7 @@ pub(crate) unsafe fn rotate90_cw_rgb565_band_sse2(
     dst_band: &mut [u8],
     dst_stride: usize,
     y_range: Range<usize>,
-    scalar_tile: fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize),
+    scalar_tile: ScalarTileFn,
 ) {
     let start = y_range.start;
     let end = y_range.end;
@@ -406,7 +408,7 @@ pub(crate) unsafe fn rotate270_ccw_rgb565_band_sse2(
     dst_band: &mut [u8],
     dst_stride: usize,
     y_range: Range<usize>,
-    scalar_tile: fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize),
+    scalar_tile: ScalarTileFn,
 ) {
     let start = y_range.start;
     let end = y_range.end;

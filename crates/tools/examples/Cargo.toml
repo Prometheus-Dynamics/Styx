@@ -31,7 +31,6 @@ styx-controls = { path = "../../core/controls" }
 styx-daedalus = { path = "../../out/daedalus", optional = true }
 styx-format = { path = "../../core/format" }
 styx-frame = { path = "../../core/frame", features = ["linux"] }
-styx-jpeg = { path = "../../codec/jpeg" }
 styx-lemnos = { path = "../../core/lemnos" }
 styx-libcamera = { path = "../../camera/libcamera" }
 styx-native = { path = "../../camera/native" }
@@ -70,6 +69,7 @@ name = "daedalus_frames"
 path = "../../../examples/02_graph/daedalus_frames/main.rs"
 
 [dev-dependencies]
+styx-jpeg = { path = "../../codec/jpeg" }
 tempfile = { workspace = true }
 
 [lints]

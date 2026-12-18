@@ -41,6 +41,9 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+#[allow(unused_imports)]
+use styx_math as _;
 
 use alloc::string::String;
 

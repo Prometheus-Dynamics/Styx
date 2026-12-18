@@ -505,7 +505,7 @@ mod tests {
         let pool = FramePool::host(2, BufferSize::new(4096, 0)).expect("pool");
         let samples: [u16; 8] = [0xfff, 0x001, 0x800, 0x555, 0, 1, 2, 3];
         let mut row_bytes = [0u8; 12];
-        for (g, pair) in samples.chunks_exact(2).enumerate() {
+        for (g, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
             let (s0, s1) = (pair[0], pair[1]);
             row_bytes[g * 3] = (s0 >> 4) as u8;
             row_bytes[g * 3 + 1] = (s1 >> 4) as u8;

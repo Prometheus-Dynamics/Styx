@@ -24,6 +24,9 @@
 #![cfg_attr(not(feature = "std-core"), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "std-core")]
+#[allow(unused_imports)]
+use styx_math as _;
 
 pub mod algos;
 mod config;

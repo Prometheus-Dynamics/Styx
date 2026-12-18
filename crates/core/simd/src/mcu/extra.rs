@@ -424,6 +424,7 @@ pub fn r8_to_rgb565_be_colormap_row(src: &[u8], dst: &mut [u8], width: usize, lu
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn band_rows_lut(
     src: &[u8],
     src_stride: usize,
@@ -1190,7 +1191,6 @@ pub fn upscale4x_rgb565_band(
 /// Writes `tile[0..tile_h][0..tile_w]` sequentially into `dst_band` starting at `(dx0, dy0 - start)`
 /// using 32-bit paired writes for full pairs.
 #[inline(always)]
-
 fn rgb888_to_rgb565_row_impl<const BIG_ENDIAN: bool>(src: &[u8], dst: &mut [u8], width: usize) {
     let src = &src[..width * 3];
     let dst = &mut dst[..width * 2];

@@ -23,6 +23,9 @@
 
 #![no_std]
 extern crate alloc;
+#[cfg(feature = "std")]
+#[allow(unused_imports)]
+use styx_math as _;
 #[cfg(any(feature = "std", test))]
 #[macro_use]
 extern crate std;
