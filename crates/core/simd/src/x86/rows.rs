@@ -749,6 +749,189 @@ pub(crate) unsafe fn box2_uv_planar_avx2(
     blocks * 16
 }
 
+/// 2x2 box average of even (Y) bytes across two YUYV rows (`4 * width` bytes each) directly into
+/// `dst[..width]`.
+///
+/// # Safety
+/// SSE2 must be available; `top` and `bottom` hold `4 * width` bytes, `dst` holds `width` bytes.
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn yuyv_box2_luma_sse2(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> usize {
+    let blocks = width / 8;
+    let mask = _mm_set1_epi16(0x00FF);
+    let ones = _mm_set1_epi16(1);
+    let two = _mm_set1_epi32(2);
+    for i in 0..blocks {
+        // SAFETY: 32 bytes (16 YUYV pixels) of each source row -> 8 bytes of `dst`.
+        unsafe {
+            let (t, b) = (top.as_ptr().add(i * 32), bottom.as_ptr().add(i * 32));
+            let half = |k: usize| {
+                let tv = load(t.add(16 * k));
+                let bv = load(b.add(16 * k));
+                let ty = _mm_madd_epi16(_mm_and_si128(tv, mask), ones);
+                let by = _mm_madd_epi16(_mm_and_si128(bv, mask), ones);
+                _mm_srli_epi32::<2>(_mm_add_epi32(_mm_add_epi32(ty, by), two))
+            };
+            let y16 = _mm_packs_epi32(half(0), half(1));
+            _mm_storel_epi64(dst.as_mut_ptr().add(i * 8).cast(), _mm_packus_epi16(y16, y16));
+        }
+    }
+    blocks * 8
+}
+
+/// # Safety
+/// AVX2 must be available; as [`yuyv_box2_luma_sse2`].
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn yuyv_box2_luma_avx2(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> usize {
+    let blocks = width / 16;
+    let mask = _mm256_set1_epi16(0x00FF);
+    let ones = _mm256_set1_epi16(1);
+    let two = _mm256_set1_epi32(2);
+    for i in 0..blocks {
+        // SAFETY: 64 bytes (32 YUYV pixels) of each source row -> 16 bytes of `dst`.
+        unsafe {
+            let (t, b) = (top.as_ptr().add(i * 64), bottom.as_ptr().add(i * 64));
+            let half = |k: usize| {
+                let tv = _mm256_loadu_si256(t.add(32 * k).cast());
+                let bv = _mm256_loadu_si256(b.add(32 * k).cast());
+                let ty = _mm256_madd_epi16(_mm256_and_si256(tv, mask), ones);
+                let by = _mm256_madd_epi16(_mm256_and_si256(bv, mask), ones);
+                _mm256_srli_epi32::<2>(_mm256_add_epi32(_mm256_add_epi32(ty, by), two))
+            };
+            let y16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(half(0), half(1)));
+            let y8 = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(
+                y16, y16,
+            )));
+            _mm_storeu_si128(dst.as_mut_ptr().add(i * 16).cast(), y8);
+        }
+    }
+    blocks * 16
+}
+
+/// 4-row x 2-macropixel chroma box average across four YUYV rows (`8 * pairs` bytes each) into
+/// `u_dst[..pairs]` and `v_dst[..pairs]`.
+///
+/// # Safety
+/// SSE2 must be available; each input row holds `8 * pairs` bytes, `u_dst` and `v_dst` hold
+/// `pairs` bytes.
+#[target_feature(enable = "sse2")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn yuyv_box2_chroma_sse2(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 4;
+    let ones = _mm_set1_epi16(1);
+    let four = _mm_set1_epi32(4);
+    for i in 0..blocks {
+        // SAFETY: 32 bytes (4 output chroma pairs) of each of the 4 rows -> 4 bytes each of
+        // `u_dst` and `v_dst`.
+        unsafe {
+            let off = i * 32;
+            let (p0, p1, p2, p3) = (
+                r0.as_ptr().add(off),
+                r1.as_ptr().add(off),
+                r2.as_ptr().add(off),
+                r3.as_ptr().add(off),
+            );
+            let half = |k: usize| {
+                let s0 = _mm_srli_epi16::<8>(load(p0.add(16 * k)));
+                let s1 = _mm_srli_epi16::<8>(load(p1.add(16 * k)));
+                let s2 = _mm_srli_epi16::<8>(load(p2.add(16 * k)));
+                let s3 = _mm_srli_epi16::<8>(load(p3.add(16 * k)));
+                let sum = _mm_add_epi16(_mm_add_epi16(s0, s1), _mm_add_epi16(s2, s3));
+                let sw = _mm_shufflelo_epi16::<0xD8>(_mm_shufflehi_epi16::<0xD8>(sum));
+                let uv32 = _mm_srli_epi32::<3>(_mm_add_epi32(_mm_madd_epi16(sw, ones), four));
+                _mm_shuffle_epi32::<0xD8>(uv32)
+            };
+            let q0 = half(0);
+            let q1 = half(1);
+            let u32s = _mm_unpacklo_epi64(q0, q1);
+            let v32s = _mm_unpackhi_epi64(q0, q1);
+            let uv16 = _mm_packs_epi32(u32s, v32s);
+            let uv8 = _mm_packus_epi16(uv16, uv16);
+            u_dst
+                .as_mut_ptr()
+                .add(i * 4)
+                .cast::<u32>()
+                .write_unaligned(_mm_cvtsi128_si32(uv8) as u32);
+            v_dst
+                .as_mut_ptr()
+                .add(i * 4)
+                .cast::<u32>()
+                .write_unaligned(_mm_cvtsi128_si32(_mm_srli_si128::<4>(uv8)) as u32);
+        }
+    }
+    blocks * 4
+}
+
+/// # Safety
+/// AVX2 must be available; as [`yuyv_box2_chroma_sse2`].
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn yuyv_box2_chroma_avx2(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 8;
+    let ones = _mm256_set1_epi16(1);
+    let four = _mm256_set1_epi32(4);
+    let split_mask = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    for i in 0..blocks {
+        // SAFETY: 64 bytes (8 output chroma pairs) of each of the 4 rows -> 8 bytes each of
+        // `u_dst` and `v_dst`.
+        unsafe {
+            let off = i * 64;
+            let (p0, p1, p2, p3) = (
+                r0.as_ptr().add(off),
+                r1.as_ptr().add(off),
+                r2.as_ptr().add(off),
+                r3.as_ptr().add(off),
+            );
+            let half = |k: usize| {
+                let s0 = _mm256_srli_epi16::<8>(_mm256_loadu_si256(p0.add(32 * k).cast()));
+                let s1 = _mm256_srli_epi16::<8>(_mm256_loadu_si256(p1.add(32 * k).cast()));
+                let s2 = _mm256_srli_epi16::<8>(_mm256_loadu_si256(p2.add(32 * k).cast()));
+                let s3 = _mm256_srli_epi16::<8>(_mm256_loadu_si256(p3.add(32 * k).cast()));
+                let sum = _mm256_add_epi16(
+                    _mm256_add_epi16(s0, s1),
+                    _mm256_add_epi16(s2, s3),
+                );
+                let sw = _mm256_shufflelo_epi16::<0xD8>(_mm256_shufflehi_epi16::<0xD8>(sum));
+                _mm256_srli_epi32::<3>(_mm256_add_epi32(_mm256_madd_epi16(sw, ones), four))
+            };
+            let w = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(half(0), half(1)));
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(w, w));
+            let split = _mm_shuffle_epi8(_mm256_castsi256_si128(packed), split_mask);
+            _mm_storel_epi64(u_dst.as_mut_ptr().add(i * 8).cast(), split);
+            _mm_storel_epi64(
+                v_dst.as_mut_ptr().add(i * 8).cast(),
+                _mm_srli_si128::<8>(split),
+            );
+        }
+    }
+    blocks * 8
+}
+
 /// Reverse the 8 16-bit lanes of `v`.
 #[inline(always)]
 unsafe fn rev_u16x8(v: __m128i) -> __m128i {

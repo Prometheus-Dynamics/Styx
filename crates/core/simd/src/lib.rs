@@ -530,6 +530,73 @@ pub fn box2_uv_planar_row(
     })
 }
 
+/// 2x2 box average of the luma (even) bytes of two YUYV rows (`4 * width` bytes each) directly
+/// into `dst[..width]`, rounding half up.
+pub fn yuyv_box2_luma_row(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usize) -> SimdBackend {
+    let (top, bottom, dst) = (&top[..width * 4], &bottom[..width * 4], &mut dst[..width]);
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::yuyv_box2_luma_row(top, bottom, dst, width);
+        }
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::yuyv_box2_luma_row(top, bottom, dst, width);
+        }
+    }
+    finish(outcome, width, |d, n| {
+        scalar::yuyv_box2_luma_row(&top[d * 4..], &bottom[d * 4..], &mut dst[d..], n)
+    })
+}
+
+/// 4-row x 2-macropixel chroma box average across four YUYV rows (`8 * pairs` bytes each) into
+/// `u_dst[..pairs]` and `v_dst[..pairs]`, computing `(sum + 4) >> 3`.
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_box2_chroma_row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> SimdBackend {
+    let row_bytes = pairs * 8;
+    let (r0, r1, r2, r3, u_dst, v_dst) = (
+        &r0[..row_bytes],
+        &r1[..row_bytes],
+        &r2[..row_bytes],
+        &r3[..row_bytes],
+        &mut u_dst[..pairs],
+        &mut v_dst[..pairs],
+    );
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::yuyv_box2_chroma_row(r0, r1, r2, r3, u_dst, v_dst, pairs);
+        }
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::yuyv_box2_chroma_row(r0, r1, r2, r3, u_dst, v_dst, pairs);
+        }
+    }
+    finish(outcome, pairs, |d, n| {
+        scalar::yuyv_box2_chroma_row(
+            &r0[d * 8..],
+            &r1[d * 8..],
+            &r2[d * 8..],
+            &r3[d * 8..],
+            &mut u_dst[d..],
+            &mut v_dst[d..],
+            n,
+        )
+    })
+}
+
 /// Splits `pairs` interleaved `(U, V)` pairs (`2 * pairs` bytes) into separate `u[..pairs]` and
 /// `v[..pairs]` planes.
 pub fn deinterleave_uv_row(src: &[u8], u: &mut [u8], v: &mut [u8], pairs: usize) -> SimdBackend {

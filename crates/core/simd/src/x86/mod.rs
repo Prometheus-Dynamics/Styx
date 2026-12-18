@@ -285,6 +285,54 @@ pub(super) fn box2_uv_planar_row(
     None
 }
 
+pub(super) fn yuyv_box2_luma_row(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    let f = X86FeatureSet::detect();
+    if f.avx2 && width >= 16 {
+        // SAFETY: AVX2 detected above; caller sized slices for `width`.
+        return done(SimdBackend::X86Avx2, unsafe {
+            rows::yuyv_box2_luma_avx2(top, bottom, dst, width)
+        });
+    }
+    if f.sse2 && width >= 8 {
+        // SAFETY: SSE2 detected above; caller sized slices for `width`.
+        return done(SimdBackend::X86Sse2, unsafe {
+            rows::yuyv_box2_luma_sse2(top, bottom, dst, width)
+        });
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn yuyv_box2_chroma_row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    let f = X86FeatureSet::detect();
+    if f.avx2 && pairs >= 8 {
+        // SAFETY: AVX2 detected above; caller sized slices for `pairs`.
+        return done(SimdBackend::X86Avx2, unsafe {
+            rows::yuyv_box2_chroma_avx2(r0, r1, r2, r3, u_dst, v_dst, pairs)
+        });
+    }
+    if f.sse2 && pairs >= 4 {
+        // SAFETY: SSE2 detected above; caller sized slices for `pairs`.
+        return done(SimdBackend::X86Sse2, unsafe {
+            rows::yuyv_box2_chroma_sse2(r0, r1, r2, r3, u_dst, v_dst, pairs)
+        });
+    }
+    None
+}
+
 pub(super) fn deinterleave_uv_row(
     src: &[u8],
     u: &mut [u8],

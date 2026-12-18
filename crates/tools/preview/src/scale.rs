@@ -171,9 +171,7 @@ pub(crate) struct Downscale {
     luma: Vec<u8>,
     chroma_u: Vec<u8>,
     chroma_v: Vec<u8>,
-    /// Reusable single-row scratch buffers for SIMD YUYV luma/chroma conversion (grown at most once).
-    yuyv_row0: Vec<u8>,
-    yuyv_row1: Vec<u8>,
+    /// Reusable scratch buffer for YUYV chroma conversion when `k == 1` (grown at most once).
     yuyv_uv: Vec<u8>,
 }
 
@@ -195,8 +193,6 @@ impl Downscale {
             luma: vec![0; dw * dh],
             chroma_u: vec![0; dw * dh / 2],
             chroma_v: vec![0; dw * dh / 4],
-            yuyv_row0: Vec::new(),
-            yuyv_row1: Vec::new(),
             yuyv_uv: Vec::new(),
         }
     }
@@ -374,21 +370,11 @@ impl Downscale {
                 );
             }
         } else if k == 2 {
-            let src_y = dw * 2;
-            if self.yuyv_row0.len() < src_y {
-                self.yuyv_row0.resize(src_y, 0);
-            }
-            if self.yuyv_row1.len() < src_y {
-                self.yuyv_row1.resize(src_y, 0);
-            }
-            let y0 = &mut self.yuyv_row0[..src_y];
-            let y1 = &mut self.yuyv_row1[..src_y];
+            let row_luma_bytes = dw * 4;
             for oy in 0..dh {
-                let r0 = &data[(oy * 2) * stride..];
-                let r1 = &data[(oy * 2 + 1) * stride..];
-                styx_simd::yuyv_luma_row(r0, y0, src_y);
-                styx_simd::yuyv_luma_row(r1, y1, src_y);
-                styx_simd::box2_row(y0, y1, &mut luma[oy * dw..(oy + 1) * dw], dw);
+                let r0 = &data[(oy * 2) * stride..][..row_luma_bytes];
+                let r1 = &data[(oy * 2 + 1) * stride..][..row_luma_bytes];
+                styx_simd::yuyv_box2_luma_row(r0, r1, &mut luma[oy * dw..(oy + 1) * dw], dw);
             }
             // Shift-only 4-row x 2-macropixel chroma box average (`area = 8`, `(sum + 4) >> 3`).
             let row_bytes = cw * 8;
@@ -397,35 +383,15 @@ impl Downscale {
                 let r1 = &data[(cy * 4 + 1) * stride..][..row_bytes];
                 let r2 = &data[(cy * 4 + 2) * stride..][..row_bytes];
                 let r3 = &data[(cy * 4 + 3) * stride..][..row_bytes];
-                let u_row = &mut cu[cy * cw..(cy + 1) * cw];
-                let v_row = &mut cv[cy * cw..(cy + 1) * cw];
-                for (((((du, dv), s0), s1), s2), s3) in u_row
-                    .iter_mut()
-                    .zip(v_row.iter_mut())
-                    .zip(r0.as_chunks::<8>().0)
-                    .zip(r1.as_chunks::<8>().0)
-                    .zip(r2.as_chunks::<8>().0)
-                    .zip(r3.as_chunks::<8>().0)
-                {
-                    let sum_u = u16::from(s0[1])
-                        + u16::from(s0[5])
-                        + u16::from(s1[1])
-                        + u16::from(s1[5])
-                        + u16::from(s2[1])
-                        + u16::from(s2[5])
-                        + u16::from(s3[1])
-                        + u16::from(s3[5]);
-                    let sum_v = u16::from(s0[3])
-                        + u16::from(s0[7])
-                        + u16::from(s1[3])
-                        + u16::from(s1[7])
-                        + u16::from(s2[3])
-                        + u16::from(s2[7])
-                        + u16::from(s3[3])
-                        + u16::from(s3[7]);
-                    *du = ((sum_u + 4) >> 3) as u8;
-                    *dv = ((sum_v + 4) >> 3) as u8;
-                }
+                styx_simd::yuyv_box2_chroma_row(
+                    r0,
+                    r1,
+                    r2,
+                    r3,
+                    &mut cu[cy * cw..(cy + 1) * cw],
+                    &mut cv[cy * cw..(cy + 1) * cw],
+                    cw,
+                );
             }
         } else {
             let y_area = (k * k) as u32;

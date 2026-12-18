@@ -248,6 +248,25 @@ fn dispatchers_match_the_oracle() {
             assert_eq!(u_got[i], uv_want[i * 2], "box2_uv_planar vs uv u[{i}]");
             assert_eq!(v_got[i], uv_want[i * 2 + 1], "box2_uv_planar vs uv v[{i}]");
         }
+
+        let (yt, yb) = (bytes(width * 4, 5), bytes(width * 4, 6));
+        let (mut yl_got, mut yl_want) = (vec![0x55; width], vec![0; width]);
+        yuyv_box2_luma_row(&yt, &yb, &mut yl_got, width);
+        scalar::yuyv_box2_luma_row(&yt, &yb, &mut yl_want, width);
+        assert_eq!(yl_got, yl_want, "yuyv_box2_luma width {width}");
+
+        let (c0, c1, c2, c3) = (
+            bytes(width * 8, 7),
+            bytes(width * 8, 8),
+            bytes(width * 8, 9),
+            bytes(width * 8, 10),
+        );
+        let (mut cu_got, mut cv_got) = (vec![0xCC; width], vec![0xDD; width]);
+        let (mut cu_want, mut cv_want) = (vec![0; width], vec![0; width]);
+        yuyv_box2_chroma_row(&c0, &c1, &c2, &c3, &mut cu_got, &mut cv_got, width);
+        scalar::yuyv_box2_chroma_row(&c0, &c1, &c2, &c3, &mut cu_want, &mut cv_want, width);
+        assert_eq!(cu_got, cu_want, "yuyv_box2_chroma u pairs {width}");
+        assert_eq!(cv_got, cv_want, "yuyv_box2_chroma v pairs {width}");
     }
 }
 

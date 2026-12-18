@@ -344,6 +344,95 @@ pub(crate) unsafe fn box2_uv_planar(
     blocks * 16
 }
 
+/// 2x2 box average of even (Y) bytes across two YUYV rows (`4 * width` bytes each) directly into
+/// `dst[..width]`.
+///
+/// # Safety
+/// NEON must be available (always on AArch64); `top` and `bottom` hold `4 * width` bytes, `dst`
+/// holds `width` bytes.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn yuyv_box2_luma(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> usize {
+    let blocks = width / 16;
+    for i in 0..blocks {
+        // SAFETY: 64 bytes (32 YUYV pixels) of each row -> 16 output Y bytes. `vld2q_u8` isolates
+        // even Y bytes in `.0`; pairwise widening sum + `(sum + 2) >> 2` matches scalar rounding.
+        unsafe {
+            let (t, b) = (top.as_ptr().add(i * 64), bottom.as_ptr().add(i * 64));
+            core::arch::asm!(
+                "prfm pldl1strm, [{t}]",
+                "prfm pldl1strm, [{b}]",
+                t = in(reg) t.wrapping_add(BOX2_PREFETCH),
+                b = in(reg) b.wrapping_add(BOX2_PREFETCH),
+                options(nostack, readonly, preserves_flags),
+            );
+            let t0 = vld2q_u8(t);
+            let b0 = vld2q_u8(b);
+            let s0 = vpadalq_u8(vpaddlq_u8(t0.0), b0.0);
+            let t1 = vld2q_u8(t.add(32));
+            let b1 = vld2q_u8(b.add(32));
+            let s1 = vpadalq_u8(vpaddlq_u8(t1.0), b1.0);
+            vst1q_u8(
+                dst.as_mut_ptr().add(i * 16),
+                vcombine_u8(vrshrn_n_u16::<2>(s0), vrshrn_n_u16::<2>(s1)),
+            );
+        }
+    }
+    blocks * 16
+}
+
+/// 4-row x 2-macropixel chroma box average across four YUYV rows (`8 * pairs` bytes each) into
+/// `u_dst[..pairs]` and `v_dst[..pairs]`.
+///
+/// # Safety
+/// NEON must be available (always on AArch64); each input row holds `8 * pairs` bytes, `u_dst`
+/// and `v_dst` hold `pairs` bytes.
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn yuyv_box2_chroma(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> usize {
+    let blocks = pairs / 16;
+    for i in 0..blocks {
+        // SAFETY: 128 bytes (16 8-byte chroma blocks) of each row -> 16 bytes each of `u_dst` and
+        // `v_dst`. `vld4q_u8` separates Y0 (.0), U (.1), Y1 (.2), V (.3); summing pairs gives 8-way
+        // sums rounded by `vrshrn_n_u16::<3>`.
+        unsafe {
+            let off = i * 128;
+            let (p0, p1, p2, p3) = (
+                r0.as_ptr().add(off),
+                r1.as_ptr().add(off),
+                r2.as_ptr().add(off),
+                r3.as_ptr().add(off),
+            );
+            let half = |d: usize| {
+                let a0 = vld4q_u8(p0.add(d));
+                let a1 = vld4q_u8(p1.add(d));
+                let a2 = vld4q_u8(p2.add(d));
+                let a3 = vld4q_u8(p3.add(d));
+                let u = vpadalq_u8(vpadalq_u8(vpadalq_u8(vpaddlq_u8(a0.1), a1.1), a2.1), a3.1);
+                let v = vpadalq_u8(vpadalq_u8(vpadalq_u8(vpaddlq_u8(a0.3), a1.3), a2.3), a3.3);
+                (vrshrn_n_u16::<3>(u), vrshrn_n_u16::<3>(v))
+            };
+            let (u0, v0) = half(0);
+            let (u1, v1) = half(64);
+            vst1q_u8(u_dst.as_mut_ptr().add(i * 16), vcombine_u8(u0, u1));
+            vst1q_u8(v_dst.as_mut_ptr().add(i * 16), vcombine_u8(v0, v1));
+        }
+    }
+    blocks * 16
+}
+
 /// Deinterleaves `pairs` `(U, V)` pairs (`2 * pairs` bytes) into `u` and `v` via `vld2q_u8`.
 ///
 /// # Safety

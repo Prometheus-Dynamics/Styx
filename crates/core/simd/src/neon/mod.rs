@@ -138,6 +138,30 @@ pub(super) fn box2_uv_planar_row(
     done(unsafe { rows::box2_uv_planar(top, bottom, u_dst, v_dst, pairs) })
 }
 
+pub(super) fn yuyv_box2_luma_row(
+    top: &[u8],
+    bottom: &[u8],
+    dst: &mut [u8],
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; caller sized slices for `width`.
+    done(unsafe { rows::yuyv_box2_luma(top, bottom, dst, width) })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn yuyv_box2_chroma_row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is always available on AArch64; caller sized slices for `pairs`.
+    done(unsafe { rows::yuyv_box2_chroma(r0, r1, r2, r3, u_dst, v_dst, pairs) })
+}
+
 pub(super) fn deinterleave_uv_row(
     src: &[u8],
     u: &mut [u8],

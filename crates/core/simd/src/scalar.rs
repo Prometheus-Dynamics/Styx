@@ -311,6 +311,72 @@ pub fn box2_uv_planar_row(
     }
 }
 
+/// 2x2 box average of the luma (even) bytes of two YUYV rows (`4 * width` bytes each) directly
+/// into `dst[..width]`, rounding half up.
+pub fn yuyv_box2_luma_row(top: &[u8], bottom: &[u8], dst: &mut [u8], width: usize) {
+    let top = &top[..width * 4];
+    let bottom = &bottom[..width * 4];
+    let dst = &mut dst[..width];
+    for ((d, t), b) in dst
+        .iter_mut()
+        .zip(top.as_chunks::<4>().0)
+        .zip(bottom.as_chunks::<4>().0)
+    {
+        let sum = t[0] as u16 + t[2] as u16 + b[0] as u16 + b[2] as u16;
+        *d = ((sum + 2) >> 2) as u8;
+    }
+}
+
+/// 4-row x 2-macropixel chroma box average across four YUYV rows (`8 * pairs` bytes each) into
+/// `u_dst[..pairs]` and `v_dst[..pairs]`, computing `(sum + 4) >> 3`.
+#[allow(clippy::too_many_arguments)]
+pub fn yuyv_box2_chroma_row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    u_dst: &mut [u8],
+    v_dst: &mut [u8],
+    pairs: usize,
+) {
+    let row_bytes = pairs * 8;
+    let (r0, r1, r2, r3) = (
+        &r0[..row_bytes],
+        &r1[..row_bytes],
+        &r2[..row_bytes],
+        &r3[..row_bytes],
+    );
+    let u_dst = &mut u_dst[..pairs];
+    let v_dst = &mut v_dst[..pairs];
+    for (((((du, dv), s0), s1), s2), s3) in u_dst
+        .iter_mut()
+        .zip(v_dst.iter_mut())
+        .zip(r0.as_chunks::<8>().0)
+        .zip(r1.as_chunks::<8>().0)
+        .zip(r2.as_chunks::<8>().0)
+        .zip(r3.as_chunks::<8>().0)
+    {
+        let sum_u = s0[1] as u16
+            + s0[5] as u16
+            + s1[1] as u16
+            + s1[5] as u16
+            + s2[1] as u16
+            + s2[5] as u16
+            + s3[1] as u16
+            + s3[5] as u16;
+        let sum_v = s0[3] as u16
+            + s0[7] as u16
+            + s1[3] as u16
+            + s1[7] as u16
+            + s2[3] as u16
+            + s2[7] as u16
+            + s3[3] as u16
+            + s3[7] as u16;
+        *du = ((sum_u + 4) >> 3) as u8;
+        *dv = ((sum_v + 4) >> 3) as u8;
+    }
+}
+
 /// Splits `pairs` interleaved `(U, V)` pairs (`2 * pairs` bytes) into separate `u[..pairs]` and
 /// `v[..pairs]` planes.
 pub fn deinterleave_uv_row(src: &[u8], u: &mut [u8], v: &mut [u8], pairs: usize) {
