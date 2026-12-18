@@ -363,6 +363,29 @@ pub fn unpack_raw10_row(src: &[u8], dst: &mut [u16], width: usize) -> SimdBacken
     })
 }
 
+/// Fused CSI-2 RAW10 unpack + [`front_row`] (`shift = 6`) into `dst[..width]`.
+pub fn front_raw10_row(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) -> SimdBackend {
+    let (src, dst, gains) = (&src[..raw10_bytes(width)], &mut dst[..width], &gains[..width]);
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if crate::vector_enabled() {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::front_raw10_row(X86FeatureSet::detect(), src, dst, black, gains, width);
+        }
+    }
+    finish(outcome, width, |d, n| {
+        debug_assert_eq!(d % 4, 0);
+        scalar::front_raw10_row(&src[d / 4 * 5..], &mut dst[d..], black, &gains[d..], n)
+    })
+}
+
 /// See [`scalar::unpack_raw10_hi_le_row`]. `src` holds at least [`raw10_bytes`]`(width)` bytes
 /// and `dst` holds at least `width * 2` bytes.
 pub fn unpack_raw10_hi_le_row(src: &[u8], dst: &mut [u8], width: usize) -> SimdBackend {
@@ -831,6 +854,78 @@ pub fn rgb_to_uv_row(
             &mut u[uo..],
             &mut v[vo..],
             n,
+            c,
+            interleaved,
+        )
+    })
+}
+
+/// Fused half-scale 4:2:0 output for two quad rows (`width` even output pixels per row):
+/// [`quad_rgb_row`] + [`narrow_row`] + [`rgb_to_y_row`] + [`rgb_to_uv_row`].
+#[allow(clippy::too_many_arguments)]
+pub fn quad_rgb_narrow_yuv_rows(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> SimdBackend {
+    debug_assert!(width.is_multiple_of(2));
+    let (top0, bot0, top1, bot1) = (
+        &top0[..2 * width],
+        &bot0[..2 * width],
+        &top1[..2 * width],
+        &bot1[..2 * width],
+    );
+    let (y0, y1) = (&mut y0[..width], &mut y1[..width]);
+    let (u, v) = if interleaved {
+        (&mut u[..width], &mut v[..0])
+    } else {
+        (&mut u[..width / 2], &mut v[..width / 2])
+    };
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if crate::vector_enabled() {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::quad_rgb_narrow_yuv_rows(
+                X86FeatureSet::detect(),
+                top0,
+                bot0,
+                top1,
+                bot1,
+                y0,
+                y1,
+                &mut *u,
+                &mut *v,
+                width,
+                pattern,
+                c,
+                interleaved,
+            );
+        }
+    }
+    finish(outcome, width, |d, n| {
+        debug_assert!(d.is_multiple_of(2));
+        let (uo, vo) = if interleaved { (d, 0) } else { (d / 2, d / 2) };
+        scalar::quad_rgb_narrow_yuv_rows(
+            &top0[2 * d..],
+            &bot0[2 * d..],
+            &top1[2 * d..],
+            &bot1[2 * d..],
+            &mut y0[d..],
+            &mut y1[d..],
+            &mut u[uo..],
+            &mut v[vo..],
+            n,
+            pattern,
             c,
             interleaved,
         )

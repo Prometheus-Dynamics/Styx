@@ -68,6 +68,67 @@ pub(super) fn unpack_raw10_row(
     unpack(f, src, dst, width, false)
 }
 
+pub(super) fn front_raw10_row(
+    f: X86FeatureSet,
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    if f.avx2 && width >= 16 {
+        // SAFETY: AVX2 detected; leaf bounds-checks `src` and slices are sized for `width`.
+        return done(SimdBackend::X86Avx2, unsafe {
+            color::front_raw10_avx2(src, dst, black, gains, width)
+        });
+    }
+    if f.ssse3 {
+        // SAFETY: SSSE3 detected; as above.
+        return done(SimdBackend::X86Ssse3, unsafe {
+            color::front_raw10_ssse3(src, dst, black, gains, width)
+        });
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn quad_rgb_narrow_yuv_rows(
+    f: X86FeatureSet,
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    if f.avx2 && width >= 16 {
+        // SAFETY: AVX2 detected; dispatcher sized all slices for `width` pixels.
+        return done(SimdBackend::X86Avx2, unsafe {
+            color::quad_rgb_narrow_yuv_avx2(
+                top0,
+                bot0,
+                top1,
+                bot1,
+                y0,
+                y1,
+                u,
+                v,
+                width,
+                pattern,
+                c,
+                interleaved,
+            )
+        });
+    }
+    None
+}
+
 pub(super) fn unpack_raw10_hi_le_row(
     f: X86FeatureSet,
     src: &[u8],

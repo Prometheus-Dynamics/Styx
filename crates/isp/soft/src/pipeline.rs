@@ -241,23 +241,28 @@ impl Worker {
             let lsc = h.lsc.as_ref().map(|l| from_col(l.row(ry), x0));
             let (black, gain) = (h.black[ry & 1], h.gain[ry & 1]);
             half::front_raw10_row(bytes, &mut row[PAD..PAD + w], black, gain, lsc, w);
+        } else if let (Arith::Int(ip), RawPacking::Csi2Raw10) = (&p.arith, src.packing) {
+            let bytes = src.row(ry, src.span(x0, w));
+            let gains = ip.gains.row(ry, x0, w, &mut self.gains);
+            simd::front_raw10_row(bytes, &mut row[PAD..PAD + w], ip.black[ry & 1], gains, w);
         } else {
             src.unpack(ry, g, &mut row[PAD..PAD + w]);
-        }
-        match &p.arith {
-            Arith::Int(ip) => {
-                let gains = ip.gains.row(ry, x0, w, &mut self.gains);
-                simd::front_row(&mut row[PAD..], ip.black[ry & 1], gains, ip.shift, w);
+            match &p.arith {
+                Arith::Int(ip) => {
+                    let gains = ip.gains.row(ry, x0, w, &mut self.gains);
+                    simd::front_row(&mut row[PAD..], ip.black[ry & 1], gains, ip.shift, w);
+                }
+                Arith::Half(h) => {
+                    let lsc = h.lsc.as_ref().map(|l| from_col(l.row(ry), x0));
+                    half::front_row(&mut row[PAD..], h.black[ry & 1], h.gain[ry & 1], lsc, w);
+                }
             }
-            Arith::Half(_) if src.packing == RawPacking::Csi2Raw10 => {}
-            Arith::Half(h) => {
-                let lsc = h.lsc.as_ref().map(|l| from_col(l.row(ry), x0));
-                half::front_row(&mut row[PAD..], h.black[ry & 1], h.gain[ry & 1], lsc, w);
-            }
         }
-        for k in 1..=PAD {
-            row[PAD - k] = row[PAD + k];
-            row[PAD + w - 1 + k] = row[PAD + w - 1 - k];
+        if matches!(g.sample, Sample::Full) {
+            for k in 1..=PAD {
+                row[PAD - k] = row[PAD + k];
+                row[PAD + w - 1 + k] = row[PAD + w - 1 - k];
+            }
         }
         self.tags[slot] = Some(ry);
         slot
@@ -743,6 +748,40 @@ impl Worker {
                 };
                 let dest = Dest::LumaChroma(y1, u_row, v_row);
                 self.colour_row(p, src, g, o0 + i + 1, 1, dest);
+            } else if let Arith::Int(ip) = &p.arith
+                && matches!(g.sample, Sample::Quads { step: 1 })
+                && ip.ccm.is_none()
+                && ip.lut.is_none()
+                && ip.poly.is_none()
+            {
+                let my0 = Self::mosaic_row(g, o0 + i) as isize;
+                let (t0, b0) = (self.front(p, src, g, my0), self.front(p, src, g, my0 + 1));
+                let my1 = Self::mosaic_row(g, o0 + i + 1) as isize;
+                let (t1, b1) = (self.front(p, src, g, my1), self.front(p, src, g, my1 + 1));
+                let col = g.col();
+                let (interleaved, u_row, v_row) = match &mut v {
+                    None => (true, &mut u_row[..ow], &mut [][..]),
+                    Some((v, v_stride)) => (
+                        false,
+                        &mut u_row[..ow / 2],
+                        &mut v[i / 2 * *v_stride..][..ow / 2],
+                    ),
+                };
+                simd::quad_rgb_narrow_yuv_rows(
+                    &self.slots[t0][col..],
+                    &self.slots[b0][col..],
+                    &self.slots[t1][col..],
+                    &self.slots[b1][col..],
+                    y0,
+                    y1,
+                    u_row,
+                    v_row,
+                    ow,
+                    p.pattern.into(),
+                    &p.yuv,
+                    interleaved,
+                );
+                self.stats_after(p, src, g, o0 + i);
             } else {
                 self.colour_row(p, src, g, o0 + i, 0, Dest::Luma(y0));
                 self.stats_after(p, src, g, o0 + i);

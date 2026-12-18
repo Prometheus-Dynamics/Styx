@@ -83,6 +83,18 @@ pub fn front_row(row: &mut [u16], black: [u16; 2], gains: &[u16], shift: u32, wi
     }
 }
 
+/// Fused CSI-2 RAW10 unpack + [`front_row`] (`shift = 6`) into `dst[..width]`.
+pub fn front_raw10_row(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) {
+    unpack_raw10_row(src, dst, width);
+    front_row(dst, black, gains, 6, width);
+}
+
 /// Bilinear demosaic of one row. `up`, `cur` and `dn` hold the rows above, at and below, from
 /// column -1 to column `width` (so index `x + 1` is column `x`); outputs are planar.
 pub fn demosaic_bilinear_row(rows: [&[u16]; 3], out: [&mut [u16]; 3], width: usize, kind: RowKind) {
@@ -517,6 +529,65 @@ pub fn rgb_to_uv_row(
         } else {
             u[i] = cu;
             v[i] = cv;
+        }
+    }
+}
+
+/// Fused half-scale 4:2:0 output for two quad rows (`width` even output pixels per row):
+/// [`quad_rgb_row`] + [`narrow_row`] + [`rgb_to_y_row`] + [`rgb_to_uv_row`].
+#[allow(clippy::too_many_arguments)]
+pub fn quad_rgb_narrow_yuv_rows(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) {
+    for pair in 0..width / 2 {
+        let mut rs = 0i32;
+        let mut gs = 0i32;
+        let mut bs = 0i32;
+        for k in 0..2 {
+            let x = 2 * pair + k;
+            let (r0, g0, b0) = quad_colours(
+                [top0[2 * x], top0[2 * x + 1], bot0[2 * x], bot0[2 * x + 1]],
+                pattern,
+            );
+            let (r0, g0, b0) = ((r0 >> 4).min(255), (g0 >> 4).min(255), (b0 >> 4).min(255));
+            let s0 = c.y[0] as u32 * r0 as u32
+                + c.y[1] as u32 * g0 as u32
+                + c.y[2] as u32 * b0 as u32;
+            y0[x] = (((s0 + 128) >> 8) + c.y_offset as u32).min(255) as u8;
+
+            let (r1, g1, b1) = quad_colours(
+                [top1[2 * x], top1[2 * x + 1], bot1[2 * x], bot1[2 * x + 1]],
+                pattern,
+            );
+            let (r1, g1, b1) = ((r1 >> 4).min(255), (g1 >> 4).min(255), (b1 >> 4).min(255));
+            let s1 = c.y[0] as u32 * r1 as u32
+                + c.y[1] as u32 * g1 as u32
+                + c.y[2] as u32 * b1 as u32;
+            y1[x] = (((s1 + 128) >> 8) + c.y_offset as u32).min(255) as u8;
+
+            rs += r0 as i32 + r1 as i32;
+            gs += g0 as i32 + g1 as i32;
+            bs += b0 as i32 + b1 as i32;
+        }
+        let (rm, gm, bm) = ((rs + 2) >> 2, (gs + 2) >> 2, (bs + 2) >> 2);
+        let (cu, cv) = (chroma(&c.u, rm, gm, bm), chroma(&c.v, rm, gm, bm));
+        if interleaved {
+            u[2 * pair] = cu;
+            u[2 * pair + 1] = cv;
+        } else {
+            u[pair] = cu;
+            v[pair] = cv;
         }
     }
 }

@@ -8,6 +8,7 @@ use core::arch::x86_64::*;
 
 use super::vec::Vx;
 use crate::isp::YuvCoeffs;
+use styx_format::CfaOrder;
 
 #[inline(always)]
 unsafe fn pair<V: Vx>(lo: i16, hi: i16) -> V {
@@ -409,6 +410,245 @@ pub(in crate::isp) unsafe fn unpack_avx2(
             _mm256_storeu_si256(dst.as_mut_ptr().add(x).cast(), unpack8::<__m256i>(v, raw12));
             x += 16;
             off += 2 * step;
+        }
+    }
+    x
+}
+
+/// # Safety
+/// SSSE3 must be available; `src` holds the packed RAW10 row, `dst` and `gains` hold `width`
+/// samples.
+#[target_feature(enable = "ssse3")]
+pub(in crate::isp) unsafe fn front_raw10_ssse3(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) -> usize {
+    let (mut x, mut off) = (0, 0);
+    // SAFETY: 16 bytes read at `off`, 8 samples read from `gains` and written to `dst` at `x`.
+    unsafe {
+        let bl = pair::<__m128i>(black[0] as i16, black[1] as i16);
+        while x + 8 <= width && off + 16 <= src.len() {
+            let raw = unpack8::<__m128i>(_mm_loadu_si128(src.as_ptr().add(off).cast()), false);
+            let shifted = _mm_slli_epi16::<6>(_mm_subs_epu16(raw, bl));
+            let g = _mm_loadu_si128(gains.as_ptr().add(x).cast());
+            let v = <__m128i as Vx>::min_u16(_mm_mulhi_epu16(shifted, g), 4095);
+            _mm_storeu_si128(dst.as_mut_ptr().add(x).cast(), v);
+            x += 8;
+            off += 10;
+        }
+    }
+    x
+}
+
+/// # Safety
+/// AVX2 must be available; as [`front_raw10_ssse3`].
+#[target_feature(enable = "avx2")]
+pub(in crate::isp) unsafe fn front_raw10_avx2(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) -> usize {
+    let (mut x, mut off) = (0, 0);
+    // SAFETY: 16 bytes read at `off` and `off + 10`, 16 samples read from `gains` and written to
+    // `dst` at `x`.
+    unsafe {
+        let bl = pair::<__m256i>(black[0] as i16, black[1] as i16);
+        let max_work = _mm256_set1_epi16(4095);
+        while x + 16 <= width && off + 26 <= src.len() {
+            let p = src.as_ptr().add(off);
+            let v = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
+                _mm_loadu_si128(p.add(10).cast()),
+            );
+            let raw = unpack8::<__m256i>(v, false);
+            let shifted = _mm256_slli_epi16::<6>(_mm256_subs_epu16(raw, bl));
+            let g = _mm256_loadu_si256(gains.as_ptr().add(x).cast());
+            let out = _mm256_min_epu16(_mm256_mulhi_epu16(shifted, g), max_work);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(x).cast(), out);
+            x += 16;
+            off += 20;
+        }
+    }
+    x
+}
+
+/// Even and odd `u16` samples from 32 samples at `p[0..32]` (for 12-bit samples `<= 4095`).
+#[inline(always)]
+unsafe fn deinterleave_u16x16(p: *const u16) -> (__m256i, __m256i) {
+    // SAFETY: caller ensures 32 `u16` samples are readable at `p`.
+    unsafe {
+        let a = _mm256_loadu_si256(p.cast());
+        let b = _mm256_loadu_si256(p.add(16).cast());
+        let low = _mm256_set1_epi32(0x0000_FFFF);
+        let even = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(
+            _mm256_and_si256(a, low),
+            _mm256_and_si256(b, low),
+        ));
+        let odd = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(
+            _mm256_srai_epi32::<16>(a),
+            _mm256_srai_epi32::<16>(b),
+        ));
+        (even, odd)
+    }
+}
+
+/// Fused half-scale 4:2:0 output for two quad rows (`quad_rgb` + `narrow` + `rgb_to_y` + `rgb_to_uv`).
+///
+/// # Safety
+/// AVX2 must be available; `top0`, `bot0`, `top1`, `bot1` hold `2 * width` 12-bit samples, `y0` and
+/// `y1` hold `width` bytes, and `u`/`v` hold `width` (if `interleaved`) or `width / 2` bytes.
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::isp) unsafe fn quad_rgb_narrow_yuv_avx2(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> usize {
+    // SAFETY: caller guarantees AVX2 and slice lengths.
+    unsafe {
+        match (pattern, interleaved) {
+            (CfaOrder::Rggb, true) => {
+                quad_rgb_narrow_yuv_avx2_impl::<0, true>(top0, bot0, top1, bot1, y0, y1, u, v, width, c)
+            }
+            (CfaOrder::Rggb, false) => {
+                quad_rgb_narrow_yuv_avx2_impl::<0, false>(top0, bot0, top1, bot1, y0, y1, u, v, width, c)
+            }
+            (CfaOrder::Bggr, true) => {
+                quad_rgb_narrow_yuv_avx2_impl::<1, true>(top0, bot0, top1, bot1, y0, y1, u, v, width, c)
+            }
+            (CfaOrder::Bggr, false) => {
+                quad_rgb_narrow_yuv_avx2_impl::<1, false>(top0, bot0, top1, bot1, y0, y1, u, v, width, c)
+            }
+            (CfaOrder::Grbg, true) => {
+                quad_rgb_narrow_yuv_avx2_impl::<2, true>(top0, bot0, top1, bot1, y0, y1, u, v, width, c)
+            }
+            (CfaOrder::Grbg, false) => {
+                quad_rgb_narrow_yuv_avx2_impl::<2, false>(top0, bot0, top1, bot1, y0, y1, u, v, width, c)
+            }
+            (CfaOrder::Gbrg, true) => {
+                quad_rgb_narrow_yuv_avx2_impl::<3, true>(top0, bot0, top1, bot1, y0, y1, u, v, width, c)
+            }
+            (CfaOrder::Gbrg, false) => {
+                quad_rgb_narrow_yuv_avx2_impl::<3, false>(top0, bot0, top1, bot1, y0, y1, u, v, width, c)
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn quad_rgb_narrow_yuv_avx2_impl<const CFA: u8, const INTERLEAVED: bool>(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    c: &YuvCoeffs,
+) -> usize {
+    let mut x = 0usize;
+    // SAFETY: `x + 16 <= width` keeps 32 `u16` reads in `top0/bot0/top1/bot1`, 16 byte writes in
+    // `y0/y1`, and 16 (interleaved) or 8 byte writes in `u/v`.
+    unsafe {
+        let ky = [
+            _mm256_set1_epi16(c.y[0] as i16),
+            _mm256_set1_epi16(c.y[1] as i16),
+            _mm256_set1_epi16(c.y[2] as i16),
+        ];
+        let kuv = [
+            _mm256_set_m128i(_mm_set1_epi16(c.v[0]), _mm_set1_epi16(c.u[0])),
+            _mm256_set_m128i(_mm_set1_epi16(c.v[1]), _mm_set1_epi16(c.u[1])),
+            _mm256_set_m128i(_mm_set1_epi16(c.v[2]), _mm_set1_epi16(c.u[2])),
+        ];
+        let r128 = _mm256_set1_epi16(128);
+        let y_off = _mm256_set1_epi16(c.y_offset as i16);
+        let max4095 = _mm256_set1_epi16(4095);
+        let ones = _mm256_set1_epi16(1);
+        let two32 = _mm256_set1_epi32(2);
+        let r64 = _mm256_set1_epi16(64);
+
+        while x + 16 <= width {
+            let (te0, to0) = deinterleave_u16x16(top0.as_ptr().add(2 * x));
+            let (be0, bo0) = deinterleave_u16x16(bot0.as_ptr().add(2 * x));
+            // Clamp to 4095 before `>> 4` so `_mm256_avg_epu16` keeps its `vpavgw` lowering and the
+            // shifted 8-bit lanes stay in `0..=255` without a second `min(..., 255)`.
+            let (r0_16, g0_16, b0_16) = match CFA {
+                0 => (te0, _mm256_avg_epu16(to0, be0), bo0),
+                1 => (bo0, _mm256_avg_epu16(to0, be0), te0),
+                2 => (to0, _mm256_avg_epu16(te0, bo0), be0),
+                _ => (be0, _mm256_avg_epu16(te0, bo0), to0),
+            };
+            let r0 = _mm256_srli_epi16::<4>(_mm256_min_epu16(r0_16, max4095));
+            let g0 = _mm256_srli_epi16::<4>(_mm256_min_epu16(g0_16, max4095));
+            let b0 = _mm256_srli_epi16::<4>(_mm256_min_epu16(b0_16, max4095));
+
+            let (te1, to1) = deinterleave_u16x16(top1.as_ptr().add(2 * x));
+            let (be1, bo1) = deinterleave_u16x16(bot1.as_ptr().add(2 * x));
+            let (r1_16, g1_16, b1_16) = match CFA {
+                0 => (te1, _mm256_avg_epu16(to1, be1), bo1),
+                1 => (bo1, _mm256_avg_epu16(to1, be1), te1),
+                2 => (to1, _mm256_avg_epu16(te1, bo1), be1),
+                _ => (be1, _mm256_avg_epu16(te1, bo1), to1),
+            };
+            let r1 = _mm256_srli_epi16::<4>(_mm256_min_epu16(r1_16, max4095));
+            let g1 = _mm256_srli_epi16::<4>(_mm256_min_epu16(g1_16, max4095));
+            let b1 = _mm256_srli_epi16::<4>(_mm256_min_epu16(b1_16, max4095));
+
+            let y0_16 = dot3::<__m256i>([r0, g0, b0], &ky, r128, y_off, false);
+            let y1_16 = dot3::<__m256i>([r1, g1, b1], &ky, r128, y_off, false);
+            let y_pack = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(y0_16, y1_16));
+            _mm_storeu_si128(y0.as_mut_ptr().add(x).cast(), _mm256_castsi256_si128(y_pack));
+            _mm_storeu_si128(
+                y1.as_mut_ptr().add(x).cast(),
+                _mm256_extracti128_si256::<1>(y_pack),
+            );
+
+            let rm32 = _mm256_srli_epi32::<2>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_add_epi16(r0, r1), ones),
+                two32,
+            ));
+            let gm32 = _mm256_srli_epi32::<2>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_add_epi16(g0, g1), ones),
+                two32,
+            ));
+            let bm32 = _mm256_srli_epi32::<2>(_mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_add_epi16(b0, b1), ones),
+                two32,
+            ));
+            // `vpermq 0xD8` after `packs_epi32(x, x)` mirrors all 8 words across both 128-bit lanes,
+            // letting a single 256-bit `dot3` compute U in lane 0 and V in lane 1 simultaneously.
+            let rm_dup = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(rm32, rm32));
+            let gm_dup = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(gm32, gm32));
+            let bm_dup = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(bm32, bm32));
+
+            let uv16 = dot3::<__m256i>([rm_dup, gm_dup, bm_dup], &kuv, r64, r128, true);
+            let uv_pack = _mm256_packus_epi16(uv16, uv16);
+            let cu = _mm256_castsi256_si128(uv_pack);
+            let cv = _mm256_extracti128_si256::<1>(uv_pack);
+            if INTERLEAVED {
+                _mm_storeu_si128(u.as_mut_ptr().add(x).cast(), _mm_unpacklo_epi8(cu, cv));
+            } else {
+                _mm_storel_epi64(u.as_mut_ptr().add(x / 2).cast(), cu);
+                _mm_storel_epi64(v.as_mut_ptr().add(x / 2).cast(), cv);
+            }
+            x += 16;
         }
     }
     x

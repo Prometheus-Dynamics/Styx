@@ -1065,3 +1065,133 @@ fn shl_u16_le_matches() {
         }
     }
 }
+
+#[test]
+fn front_raw10_matches() {
+    for (black, max_gain) in [([0u16, 0], 1024u16), ([64, 128], 4096), ([1023, 500], 65535)] {
+        check("front_raw10", 1, 1, GUARD, |runner, w, out| {
+            let src = bytes(raw10_bytes(w), w as u64 + u64::from(black[0]));
+            let gains = words(w, w as u64 * 7 + u64::from(max_gain), max_gain);
+            let dst = out[0].as_mut_slice();
+            match runner {
+                Runner::Oracle => scalar::front_raw10_row(&src, dst, black, &gains, w),
+                Runner::Dispatch => drop(front_raw10_row(&src, dst, black, &gains, w)),
+                _ => {
+                    return leaf_call!(
+                        runner,
+                        front_raw10_row(&src, &mut dst[..w], black, &gains, w)
+                    );
+                }
+            }
+            w
+        });
+    }
+}
+
+#[test]
+fn quad_rgb_narrow_yuv_matches() {
+    for pattern in PATTERNS {
+        for c in [YuvCoeffs::BT601_FULL, YuvCoeffs::BT709_LIMITED] {
+            for interleaved in [false, true] {
+                for width in widths().filter(|w| w % 2 == 0) {
+                    let top0 = words(2 * width, width as u64 * 4, 4095);
+                    let bot0 = words(2 * width, width as u64 * 4 + 1, 4095);
+                    let top1 = words(2 * width, width as u64 * 4 + 2, 4095);
+                    let bot1 = words(2 * width, width as u64 * 4 + 3, 4095);
+                    let c_len = if interleaved { width } else { width / 2 };
+
+                    let mut y0_want = vec![0xA7u8; width + 32];
+                    let mut y1_want = vec![0xA7u8; width + 32];
+                    let mut u_want = vec![0xA7u8; c_len + 32];
+                    let mut v_want = vec![0xA7u8; width / 2 + 32];
+                    scalar::quad_rgb_narrow_yuv_rows(
+                        &top0,
+                        &bot0,
+                        &top1,
+                        &bot1,
+                        &mut y0_want[..width],
+                        &mut y1_want[..width],
+                        &mut u_want[..c_len],
+                        &mut v_want[..if interleaved { 0 } else { width / 2 }],
+                        width,
+                        pattern,
+                        &c,
+                        interleaved,
+                    );
+
+                    for runner in runners() {
+                        let mut y0_got = vec![0xA7u8; width + 32];
+                        let mut y1_got = vec![0xA7u8; width + 32];
+                        let mut u_got = vec![0xA7u8; c_len + 32];
+                        let mut v_got = vec![0xA7u8; width / 2 + 32];
+                        let v_len = if interleaved { 0 } else { width / 2 };
+                        let done = match runner {
+                            Runner::Oracle => unreachable!(),
+                            Runner::Dispatch => {
+                                quad_rgb_narrow_yuv_rows(
+                                    &top0,
+                                    &bot0,
+                                    &top1,
+                                    &bot1,
+                                    &mut y0_got[..width],
+                                    &mut y1_got[..width],
+                                    &mut u_got[..c_len],
+                                    &mut v_got[..v_len],
+                                    width,
+                                    pattern,
+                                    &c,
+                                    interleaved,
+                                );
+                                width
+                            }
+                            _ => leaf_call!(
+                                runner,
+                                quad_rgb_narrow_yuv_rows(
+                                    &top0,
+                                    &bot0,
+                                    &top1,
+                                    &bot1,
+                                    &mut y0_got[..width],
+                                    &mut y1_got[..width],
+                                    &mut u_got[..c_len],
+                                    &mut v_got[..v_len],
+                                    width,
+                                    pattern,
+                                    &c,
+                                    interleaved,
+                                )
+                            ),
+                        };
+                        let cdone = if interleaved { done } else { done / 2 };
+                        assert_eq!(
+                            y0_got[..done],
+                            y0_want[..done],
+                            "{runner:?} {pattern:?} width {width} y0"
+                        );
+                        assert_eq!(
+                            y1_got[..done],
+                            y1_want[..done],
+                            "{runner:?} {pattern:?} width {width} y1"
+                        );
+                        assert_eq!(
+                            u_got[..cdone],
+                            u_want[..cdone],
+                            "{runner:?} {pattern:?} width {width} u"
+                        );
+                        if !interleaved {
+                            assert_eq!(
+                                v_got[..cdone],
+                                v_want[..cdone],
+                                "{runner:?} {pattern:?} width {width} v"
+                            );
+                        }
+                        assert!(y0_got[width..].iter().all(|&b| b == 0xA7));
+                        assert!(y1_got[width..].iter().all(|&b| b == 0xA7));
+                        assert!(u_got[c_len..].iter().all(|&b| b == 0xA7));
+                        assert!(v_got[v_len..].iter().all(|&b| b == 0xA7));
+                    }
+                }
+            }
+        }
+    }
+}
