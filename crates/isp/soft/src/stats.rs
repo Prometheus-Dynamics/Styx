@@ -253,6 +253,25 @@ impl StatsAccum {
         self.prev_green.extend_from_slice(green);
     }
 
+    /// Count `self.bin_row[..quads]` into the four interleaved histogram copies.
+    fn count_bins(&mut self, quads: usize) {
+        let bins = self.bins;
+        let (h0, rest) = self.histogram.split_at_mut(bins);
+        let (h1, rest) = rest.split_at_mut(bins);
+        let (h2, h3) = rest.split_at_mut(bins);
+        let (four, remainder) = self.bin_row[..quads].as_chunks::<4>();
+        for q in four {
+            h0[q[0] as usize] += 1;
+            h1[q[1] as usize] += 1;
+            h2[q[2] as usize] += 1;
+            h3[q[3] as usize] += 1;
+        }
+        for &b in remainder {
+            h0[b as usize] += 1;
+        }
+        self.samples += quads as u32;
+    }
+
     /// Add quad row `qy` (R, G, B of each quad).
     pub fn add_row(&mut self, setup: &StatsSetup, qy: usize, rgb: [&[u16]; 3]) {
         let zy = qy * setup.config.zones_y as usize / setup.quad_rows;
@@ -278,21 +297,45 @@ impl StatsAccum {
         let quads = rgb[0].len().min(rgb[1].len()).min(rgb[2].len());
         self.bin_row.resize(quads, 0);
         simd::luma_bins_row(rgb, &mut self.bin_row, self.bins as u16, quads);
-        let bins = self.bins;
-        let (h0, rest) = self.histogram.split_at_mut(bins);
-        let (h1, rest) = rest.split_at_mut(bins);
-        let (h2, h3) = rest.split_at_mut(bins);
-        let (four, remainder) = self.bin_row.as_chunks::<4>();
-        for q in four {
-            h0[q[0] as usize] += 1;
-            h1[q[1] as usize] += 1;
-            h2[q[2] as usize] += 1;
-            h3[q[3] as usize] += 1;
+        self.count_bins(quads);
+    }
+
+    /// Add monochrome quad row `qy` from a single luma plane (`r_sum = g_sum = b_sum = sum`).
+    pub fn add_mono_row(&mut self, setup: &StatsSetup, qy: usize, luma: &[u16]) {
+        let zy = qy * setup.config.zones_y as usize / setup.quad_rows;
+        let zx_count = setup.config.zones_x as usize;
+        let sat = setup.saturation;
+        for zx in 0..zx_count {
+            let (c0, c1) = (setup.col_edges[zx], setup.col_edges[zx + 1]);
+            let mut kept_sum = 0u64;
+            let mut n = 0u32;
+            let mut luma_sum = 0u64;
+            for &y in &luma[c0..c1] {
+                let keep = u32::from(y < sat);
+                kept_sum += u64::from(y) * u64::from(keep);
+                n += keep;
+                luma_sum += u64::from(y);
+            }
+            let z = zy * zx_count + zx;
+            let acc = &mut self.rgb[z];
+            acc[0] += kept_sum;
+            acc[1] += kept_sum;
+            acc[2] += kept_sum;
+            self.count[z] += n;
+            self.luma[z] += luma_sum;
+            self.quads[z] += (c1 - c0) as u32;
         }
-        for &b in remainder {
-            h0[b as usize] += 1;
+        if !self.focus.is_empty() {
+            self.add_focus(setup, qy, zy, luma);
         }
-        self.samples += quads as u32;
+        let quads = luma.len();
+        self.bin_row.resize(quads, 0);
+        let bins = self.bins as u32;
+        assert!(bins <= 4096, "at most 4096 bins");
+        for (d, &y) in self.bin_row[..quads].iter_mut().zip(&luma[..quads]) {
+            *d = ((u32::from(y) * bins) >> 12) as u16;
+        }
+        self.count_bins(quads);
     }
 
     pub fn merge(&mut self, other: &Self) {
@@ -350,5 +393,47 @@ impl StatsAccum {
                     e as f64 / (f64::from(q) * full)
                 }
             }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::StatsConfig;
+
+    #[test]
+    fn add_mono_row_matches_add_row_exactly() {
+        let setup = StatsSetup {
+            config: StatsConfig {
+                zones_x: 4,
+                zones_y: 3,
+                histogram_bins: 64,
+                row_step: 1,
+                saturation: 0.95,
+                focus: true,
+                focus_threshold: 16.0,
+            },
+            col_edges: vec![0, 32, 65, 97, 130],
+            quad_rows: 24,
+            saturation: 3900,
+        };
+        let qcols = setup.quad_cols();
+        let qrows = setup.quad_rows;
+        let mut mono = StatsAccum::new(&setup);
+        let mut rgb3 = StatsAccum::new(&setup);
+
+        for qy in 0..qrows {
+            let row: Vec<u16> = (0..qcols)
+                .map(|x| (((qy * 137 + x * 251) * 19) % 4096) as u16)
+                .collect();
+            mono.add_mono_row(&setup, qy, &row);
+            rgb3.add_row(&setup, qy, [&row, &row, &row]);
+        }
+
+        let mut want = IspStats::default();
+        let mut got = IspStats::default();
+        rgb3.finish_into(&setup, [1.0, 1.0, 1.0], &mut want);
+        mono.finish_into(&setup, [1.0, 1.0, 1.0], &mut got);
+        assert_eq!(got, want);
     }
 }

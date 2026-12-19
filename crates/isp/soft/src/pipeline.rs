@@ -544,27 +544,10 @@ impl Worker {
         if p.monochrome && matches!(&p.arith, Arith::Int(ip) if ip.direct_u8) {
             let t = src.row(y, (0, quads * 2));
             let b = src.row(y + 1, (0, quads * 2));
-            let [r, g, bl] = &mut self.quad;
-            let (t_pairs, _) = t.as_chunks::<2>();
-            let (b_pairs, _) = b.as_chunks::<2>();
-            for ((((tp, bp), r_out), g_out), b_out) in t_pairs
-                .iter()
-                .zip(b_pairs.iter())
-                .zip(&mut r[..quads])
-                .zip(&mut g[..quads])
-                .zip(&mut bl[..quads])
-            {
-                let avg = (u16::from(tp[0])
-                    + u16::from(tp[1])
-                    + u16::from(bp[0])
-                    + u16::from(bp[1]))
-                    << 2;
-                *r_out = avg;
-                *g_out = avg;
-                *b_out = avg;
-            }
+            let y_quad = &mut self.quad[0][..quads];
+            simd::quad_luma_u8_row(t, b, y_quad, quads);
             let acc = self.stats.as_mut().expect("checked above");
-            acc.add_row(setup, qy, [&self.quad[0], &self.quad[1], &self.quad[2]]);
+            acc.add_mono_row(setup, qy, &self.quad[0][..quads]);
             return;
         }
         let (t, b) = (
@@ -574,24 +557,10 @@ impl Worker {
         let [r, g, bl] = &mut self.quad;
         let (t, b) = (&self.slots[t][PAD..], &self.slots[b][PAD..]);
         if p.monochrome {
-            let (t_pairs, _) = t[..quads * 2].as_chunks::<2>();
-            let (b_pairs, _) = b[..quads * 2].as_chunks::<2>();
-            for ((((tp, bp), r_out), g_out), b_out) in t_pairs
-                .iter()
-                .zip(b_pairs.iter())
-                .zip(&mut r[..quads])
-                .zip(&mut g[..quads])
-                .zip(&mut bl[..quads])
-            {
-                let sum = u32::from(tp[0])
-                    + u32::from(tp[1])
-                    + u32::from(bp[0])
-                    + u32::from(bp[1]);
-                let avg = ((sum + 2) >> 2) as u16;
-                *r_out = avg;
-                *g_out = avg;
-                *b_out = avg;
-            }
+            simd::quad_luma_row(t, b, r, quads);
+            let acc = self.stats.as_mut().expect("checked above");
+            acc.add_mono_row(setup, qy, &self.quad[0][..quads]);
+            return;
         } else {
             match &p.arith {
                 Arith::Int(_) => drop(simd::quad_rgb_row(
