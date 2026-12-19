@@ -885,6 +885,8 @@ impl<'a, C: Clock> Session<'a, C> {
             Ok(FrameEvent::Stalled { since_ns }) => Ok(self.stalled(since_ns)),
             Ok(FrameEvent::Held { since_ns }) => Ok(self.held(since_ns)),
             Ok(FrameEvent::Resumed(Carried::Kept)) => {
+                self.last_frame_at = Some(self.clock.now());
+                self.silenced = false;
                 self.stall_without_reason = None;
                 self.status.stall = None;
                 self.status.held = None;
@@ -1063,6 +1065,8 @@ impl<'a, C: Clock> Session<'a, C> {
         match self.restart_same_stream() {
             Ok(()) => {
                 self.restart_owed = false;
+                self.last_frame_at = Some(self.clock.now());
+                self.silenced = false;
                 self.stall_without_reason = None;
                 self.status.stall = None;
                 self.status.last_error =
