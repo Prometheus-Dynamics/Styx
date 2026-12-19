@@ -639,6 +639,117 @@ impl CameraSummary {
             isp1_reserve_cuts: line.isp_reserve_cuts[1],
         }
     }
+
+    /// Returns `true` if `self` already matches `line` and `recording`, without allocating.
+    #[must_use]
+    pub fn matches_line(&self, line: &CameraLine, recording: bool) -> bool {
+        let has_preview = line.preview.is_some();
+        let preview_bytes_per_sec = has_preview.then(|| line.preview_bytes_per_sec.unwrap_or(0));
+        let preview_mbps = preview_bytes_per_sec.map(|bps| bps as f64 * 8.0 / 1_000_000.0);
+        let preview_avg_frame_bytes =
+            has_preview.then(|| line.preview_avg_frame_bytes.unwrap_or(0));
+        let preview_achieved_fps =
+            has_preview.then(|| f64::from(line.preview_achieved_fps_milli.unwrap_or(0)) / 1000.0);
+        self.id == line.id
+            && resource_name_matches(&self.resource, &line.id)
+            && self.state == line.state
+            && self.claimed_by == line.claimed_by
+            && self.owner == line.owner
+            && self.health == line.health
+            && opt_path_matches(&self.socket, line.socket.as_deref())
+            && opt_path_matches(&self.isp0_socket, line.isp_sockets[0].as_deref())
+            && opt_path_matches(&self.isp1_socket, line.isp_sockets[1].as_deref())
+            && self.frames == line.frames
+            && self.last_id == line.last_id
+            && self.controls_seq == line.controls_seq
+            && self.requested_milli == line.requested_milli
+            && self.achieved_milli == line.achieved_milli
+            && self.measured_milli == line.measured_milli
+            && self.mode_asked == line.mode_asked
+            && self.switches == line.switches
+            && self.isp == line.isp
+            && self.isp_out0 == line.isp_outputs[0]
+            && self.isp_out1 == line.isp_outputs[1]
+            && self.isp_changes == line.isp_changes
+            && self.isp_3a == line.isp_3a
+            && self.ae_state == line.ae_state
+            && self.wb_gains == line.wb_gains
+            && self.colour_temperature == line.colour_temperature
+            && self.flicker == line.flicker
+            && self.gain_requested == line.gain_requested
+            && self.gain_applied == line.gain_applied
+            && self.exposure_requested == line.exposure_requested
+            && self.exposure_applied == line.exposure_applied
+            && self.preview_topic == line.preview
+            && self.preview_viewers == has_preview.then(|| line.preview_viewers.unwrap_or(0))
+            && self.preview_encode_us == has_preview.then_some(line.preview_encode_us).flatten()
+            && self.preview_bytes_per_sec == preview_bytes_per_sec
+            && self.preview_mbps == preview_mbps
+            && self.preview_avg_frame_bytes == preview_avg_frame_bytes
+            && self.preview_achieved_fps == preview_achieved_fps
+            && self.label == line.label
+            && self.replay_frames == line.replay_frames
+            && self.phase == line.phase
+            && self.phase_err_us == line.phase_err_us
+            && self.phase_nudges == line.phase_nudges
+            && self.last_error == line.last_error
+            && self.recording == recording
+            && self.buffers == line.buffers
+            && self.reserve == line.reserve
+            && self.reclaimed == line.reclaimed
+            && self.reserve_cuts == line.reserve_cuts
+            && match (&self.cut_reader, &line.cut_reader) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.matches(b),
+                _ => false,
+            }
+            && self.mode == line.mode
+            && self.format == line.format
+            && self.bits == line.bits
+            && self.mode_reason == line.mode_reason
+            && self.mode_text == line.mode_text
+            && self.isp0_buffers == line.isp_buffers[0]
+            && self.isp0_reserve == line.isp_reserve[0]
+            && self.isp0_reserve_cuts == line.isp_reserve_cuts[0]
+            && self.isp1_buffers == line.isp_buffers[1]
+            && self.isp1_reserve == line.isp_reserve[1]
+            && self.isp1_reserve_cuts == line.isp_reserve_cuts[1]
+    }
+}
+
+fn opt_path_matches(text: &Option<String>, path: Option<&std::path::Path>) -> bool {
+    match (text, path) {
+        (None, None) => true,
+        (Some(s), Some(p)) => match p.to_str() {
+            Some(p_str) => s == p_str,
+            None => s.as_str() == p.display().to_string(),
+        },
+        _ => false,
+    }
+}
+
+fn resource_name_matches(resource: &str, camera_id: &str) -> bool {
+    const MAX_SUFFIX: usize = 42;
+    let Some(rest) = resource.strip_prefix(RESOURCE_PREFIX) else {
+        return false;
+    };
+    let mut rest_bytes = rest.bytes();
+    let mut len = 0usize;
+    for ch in camera_id.chars() {
+        if len >= MAX_SUFFIX {
+            break;
+        }
+        let b = if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':') {
+            ch as u8
+        } else {
+            b'_'
+        };
+        if rest_bytes.next() != Some(b) {
+            return false;
+        }
+        len += 1;
+    }
+    rest_bytes.next().is_none()
 }
 
 /// A reader the camera cut off, in [`CameraSummary`]: it held frames while the camera needed their
@@ -654,6 +765,16 @@ pub struct CutReaderSummary {
     /// together may hold.
     pub held: u64,
     pub room: u64,
+}
+
+impl CutReaderSummary {
+    fn matches(&self, cut: &CutReader) -> bool {
+        self.ring == cut.ring
+            && self.name == cut.name
+            && self.pid == cut.pid
+            && self.held == cut.held
+            && self.room == cut.room
+    }
 }
 
 impl From<&CutReader> for CutReaderSummary {

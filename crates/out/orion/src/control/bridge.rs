@@ -201,16 +201,20 @@ struct StatusSnapshot {
 }
 
 impl StatusSnapshot {
-    fn from_line(line: &CameraLine, recording: bool) -> Self {
-        let state = line.state.clone().unwrap_or_default();
-        let resource_state = match state.as_str() {
+    fn resource_state_for(state: &str) -> ResourceState {
+        match state {
             // A held camera works: its consumers have its buffers. A raw-only one gives frames,
             // and its health says the pictures are missing. An idle one is closed because nobody
             // reads it, and opens for the first reader.
             "streaming" | "held" | "raw-only" | "idle" => ResourceState::Ready,
             "off" | "stopped" | "starting" => ResourceState::Pending,
             _ => ResourceState::Failed,
-        };
+        }
+    }
+
+    fn from_line(line: &CameraLine, recording: bool) -> Self {
+        let state = line.state.clone().unwrap_or_default();
+        let resource_state = Self::resource_state_for(&state);
         let has_preview = line.preview.is_some();
         Self {
             resource_state,
@@ -244,6 +248,46 @@ impl StatusSnapshot {
             phase_err_us: line.phase_err_us.unwrap_or(0),
             phase_nudges: i64::try_from(line.phase_nudges.unwrap_or(0)).unwrap_or(i64::MAX),
         }
+    }
+
+    fn matches_line(&self, line: &CameraLine, recording: bool) -> bool {
+        let state = line.state.as_deref().unwrap_or("");
+        let has_preview = line.preview.is_some();
+        self.resource_state == Self::resource_state_for(state)
+            && self.state == state
+            && self.owner == line.owner.as_deref().unwrap_or("")
+            && self.health == line.health.as_deref().unwrap_or("")
+            && self.frames == i64::try_from(line.frames.unwrap_or(0)).unwrap_or(i64::MAX)
+            && self.controls_seq
+                == i64::try_from(line.controls_seq.unwrap_or(0)).unwrap_or(i64::MAX)
+            && self.isp == line.isp.as_deref().unwrap_or("")
+            && self.isp_3a == line.isp_3a.as_deref().unwrap_or("")
+            && self.ae_state == line.ae_state.as_deref().unwrap_or("")
+            && self.colour_temperature == i64::from(line.colour_temperature.unwrap_or(0))
+            && self.recording == recording
+            && self.last_error == line.last_error.as_deref().unwrap_or("")
+            && self.preview_bytes_per_sec
+                == if has_preview {
+                    i64::try_from(line.preview_bytes_per_sec.unwrap_or(0)).unwrap_or(i64::MAX)
+                } else {
+                    0
+                }
+            && self.preview_avg_frame_bytes
+                == if has_preview {
+                    i64::from(line.preview_avg_frame_bytes.unwrap_or(0))
+                } else {
+                    0
+                }
+            && self.preview_achieved_fps_milli
+                == if has_preview {
+                    i64::from(line.preview_achieved_fps_milli.unwrap_or(0))
+                } else {
+                    0
+                }
+            && self.phase == line.phase.as_deref().unwrap_or("")
+            && self.phase_err_us == line.phase_err_us.unwrap_or(0)
+            && self.phase_nudges
+                == i64::try_from(line.phase_nudges.unwrap_or(0)).unwrap_or(i64::MAX)
     }
 }
 
@@ -478,11 +522,14 @@ impl ControlBridge {
             Err(error) => return self.service_gone(&error.to_string()),
         };
 
-        let mut summaries = Vec::with_capacity(listing.cameras.len());
+        let mut summaries_changed = self.last_cameras_json.is_empty()
+            || listing.cameras.len() != self.summaries.len();
 
-        for cam in &listing.cameras {
+        for (i, cam) in listing.cameras.iter().enumerate() {
             let recording = self.recordings.is_recording(&cam.id);
-            summaries.push(CameraSummary::from_line(cam, recording));
+            if !summaries_changed && !self.summaries[i].matches_line(cam, recording) {
+                summaries_changed = true;
+            }
             self.sync_camera_resource(cam, recording)?;
         }
 
@@ -505,8 +552,13 @@ impl ControlBridge {
             }
         }
 
-        if summaries != self.summaries || self.last_cameras_json.is_empty() {
-            self.summaries = summaries;
+        if summaries_changed {
+            self.summaries.clear();
+            self.summaries.reserve(listing.cameras.len());
+            for cam in &listing.cameras {
+                let recording = self.recordings.is_recording(&cam.id);
+                self.summaries.push(CameraSummary::from_line(cam, recording));
+            }
             self.publish_cameras()?;
         }
         Ok(())
@@ -515,10 +567,12 @@ impl ControlBridge {
     /// `styx-service` does not answer, so nothing is known of its cameras: they stay listed, with
     /// their actions (which say why they fail), and none reads ready until it answers again.
     fn service_gone(&mut self, why: &str) -> Result<(), ControlBridgeError> {
+        let mut changed = self.last_cameras_json.is_empty();
         for camera in self.mirrored.values_mut() {
             if camera.last.state == UNREACHABLE {
                 continue;
             }
+            changed = true;
             let mut now = camera.last.clone();
             now.resource_state = ResourceState::Failed;
             now.state = UNREACHABLE.to_owned();
@@ -529,9 +583,15 @@ impl ControlBridge {
             camera.last = now;
         }
         for summary in &mut self.summaries {
-            summary.state = Some(UNREACHABLE.to_owned());
+            if summary.state.as_deref() != Some(UNREACHABLE) {
+                changed = true;
+                summary.state = Some(UNREACHABLE.to_owned());
+            }
         }
-        self.publish_cameras()
+        if changed {
+            self.publish_cameras()?;
+        }
+        Ok(())
     }
 
     /// Publishes `styx.cameras` when what it lists has changed.
@@ -559,8 +619,6 @@ impl ControlBridge {
         cam: &CameraLine,
         recording: bool,
     ) -> Result<(), ControlBridgeError> {
-        let snapshot = StatusSnapshot::from_line(cam, recording);
-
         let needs_republish = self
             .mirrored
             .get(&cam.id)
@@ -571,15 +629,19 @@ impl ControlBridge {
         }
 
         if let Some(existing) = self.mirrored.get_mut(&cam.id) {
+            if existing.last.matches_line(cam, recording) {
+                return Ok(());
+            }
+            let snapshot = StatusSnapshot::from_line(cam, recording);
             if existing.last.resource_state != snapshot.resource_state {
                 existing.resource.set_state(snapshot.resource_state)?;
             }
-            if existing.last != snapshot {
-                publish_status_fields(&mut existing.status, Some(&existing.last), &snapshot)?;
-                existing.last = snapshot;
-            }
+            publish_status_fields(&mut existing.status, Some(&existing.last), &snapshot)?;
+            existing.last = snapshot;
             return Ok(());
         }
+
+        let snapshot = StatusSnapshot::from_line(cam, recording);
 
         let labels_key = CameraLabelsKey::from_line(cam);
         let labels = camera_labels(cam);
