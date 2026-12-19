@@ -137,6 +137,8 @@ pub(crate) const SCRATCH_CAP: usize = 4096;
 const SCRATCH_BLOCK_FLUSH: usize = 3584;
 /// Worst-case 4:2:0 MCU (6 blocks × 440 B = 2640 B) leaves 1456 B before `SCRATCH_CAP`.
 const SCRATCH_MCU_FLUSH: usize = 1408;
+/// Worst-case 8-block grayscale batch (8 × 440 B = 3520 B) leaves 576 B before `SCRATCH_CAP`.
+const SCRATCH_GRAY_FLUSH: usize = 512;
 const SCRATCH_FLUSH: usize = SCRATCH_CAP - 16;
 
 /// Reusable byte scratch owned by [`JpegEncoder`](crate::JpegEncoder) so no per-frame stack buffer
@@ -394,25 +396,43 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
         self.pos = pos;
     }
 
-    /// One block of quantised coefficients (zig-zag order) with its precomputed 64-bit zig-zag
-    /// non-zero mask (`(scan_mask >> k) & 1 == 1` iff `coefs[k] != 0`).
-    #[inline]
-    pub(crate) fn block_zigzag_with_mask(
+    /// Encodes a full grayscale MCU row of precomputed zig-zag blocks, keeping `pos`, `acc`, and
+    /// `free` in locals across 8-block batches and checking scratch flush once per batch.
+    pub(crate) fn zigzag_row_gray(
         &mut self,
-        coefs: &[i16; 64],
-        scan_mask: u64,
+        lh: &[HuffCodes; 2],
         pred: &mut i16,
-        pair: &[HuffCodes; 2],
+        coefs: &[i16],
+        masks: &[u64],
+        bw: usize,
     ) {
         let mut pos = self.pos;
-        if pos >= SCRATCH_BLOCK_FLUSH {
-            pos = self.flush_buf(pos);
+        let mut acc = self.acc;
+        let mut free = 64 - self.bits;
+        for chunk_start in (0..bw).step_by(8) {
+            if pos >= SCRATCH_GRAY_FLUSH {
+                pos = self.flush_buf(pos);
+            }
+            let buf = &mut *self.buf;
+            let end = (chunk_start + 8).min(bw);
+            let mut pf = (pos as u64) | (u64::from(free) << 32);
+            for (x, &mask) in (chunk_start..end).zip(&masks[chunk_start..end]) {
+                (pf, acc) = block_zigzag_raw(
+                    buf,
+                    pf,
+                    acc,
+                    coefs[64 * x..64 * x + 64].try_into().expect("64"),
+                    mask,
+                    pred,
+                    lh,
+                );
+            }
+            pos = (pf & 0xFFFF_FFFF) as usize;
+            free = (pf >> 32) as u32;
         }
-        let pf = (pos as u64) | (u64::from(64 - self.bits) << 32);
-        let (pf, acc) = block_zigzag_raw(self.buf, pf, self.acc, coefs, scan_mask, pred, pair);
-        self.pos = (pf & 0xFFFF_FFFF) as usize;
-        self.bits = 64 - (pf >> 32) as u32;
         self.acc = acc;
+        self.bits = 64 - free;
+        self.pos = pos;
     }
 
     /// One block of quantised coefficients (natural order) with its precomputed 64-bit natural
@@ -540,7 +560,8 @@ fn block_zigzag_raw(
     }
 
     // Baseline: DC differences fit 11 bits, AC values 10.
-    let value = i32::from(coefs[0]).clamp(-2047, 2047);
+    let value = i32::from(coefs[0]);
+    debug_assert!((-2047..=2047).contains(&value));
     let diff = value - i32::from(*pred);
     *pred = value as i16;
     let (size, extra) = magnitude(diff);

@@ -69,6 +69,34 @@ struct Live {
     publisher: Publisher,
 }
 
+/// Cached mapping from `CLOCK_MONOTONIC` to `CLOCK_REALTIME`, refreshed periodically so
+/// per-frame headers avoid clock syscalls in steady state.
+#[derive(Clone, Copy)]
+struct ClockAnchor {
+    mono_ns: u64,
+    wall_ns: u64,
+}
+
+const ANCHOR_REFRESH_NS: u64 = 10_000_000_000;
+
+impl ClockAnchor {
+    fn now() -> Self {
+        let mono_ns = SampleTime::now().as_nanos();
+        let wall_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        Self { mono_ns, wall_ns }
+    }
+
+    fn wall_of(self, monotonic_ns: u64) -> u64 {
+        if monotonic_ns >= self.mono_ns {
+            self.wall_ns.saturating_add(monotonic_ns - self.mono_ns)
+        } else {
+            self.wall_ns.saturating_sub(self.mono_ns - monotonic_ns)
+        }
+    }
+}
+
 pub(crate) struct OrionOut {
     target: OrionTarget,
     live: Option<Live>,
@@ -77,6 +105,8 @@ pub(crate) struct OrionOut {
     backoff: Duration,
     /// When the live Orion session was last pumped (throttles per-frame syscalls at high FPS).
     last_pump: Instant,
+    /// Cached monotonic-to-wall clock anchor.
+    wall_anchor: Option<ClockAnchor>,
     encoder: JpegEncoder,
     scale: Downscale,
     /// Header, then room for a JPEG of the size limit.
@@ -94,6 +124,7 @@ impl OrionOut {
             retry_at: now,
             backoff: TICK,
             last_pump: now.checked_sub(PUMP_INTERVAL).unwrap_or(now),
+            wall_anchor: None,
             encoder: JpegEncoder::new(quality),
             scale,
             sample,
@@ -227,6 +258,7 @@ impl Output for OrionOut {
             }
         };
         let capture_ns = frame.timestamp_ns();
+        let capture_wall_ns = wall_clock_of(&mut self.wall_anchor, capture_ns);
         PreviewHeader {
             width: width as u32,
             height: height as u32,
@@ -235,7 +267,7 @@ impl Output for OrionOut {
             dropped,
             meta,
             jpeg_len: len as u32,
-            capture_wall_ns: wall_clock_of(capture_ns),
+            capture_wall_ns,
         }
         .write(head);
         let live = self.live.as_mut().ok_or(Failure::Publish)?;
@@ -273,15 +305,37 @@ impl Output for OrionOut {
     }
 }
 
-/// `monotonic_ns` (`CLOCK_MONOTONIC`) on the wall clock (`CLOCK_REALTIME` ns since 1970): the wall
-/// clock now, less the time since. 0 for 0, or a wall clock before 1970.
-fn wall_clock_of(monotonic_ns: u64) -> u64 {
+fn wall_clock_of(anchor: &mut Option<ClockAnchor>, monotonic_ns: u64) -> u64 {
     if monotonic_ns == 0 {
         return 0;
     }
-    let since = SampleTime::now().as_nanos().saturating_sub(monotonic_ns);
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .saturating_sub(since)
+    let anchor = match *anchor {
+        Some(a) if monotonic_ns.saturating_sub(a.mono_ns) < ANCHOR_REFRESH_NS => a,
+        _ => *anchor.insert(ClockAnchor::now()),
+    };
+    anchor.wall_of(monotonic_ns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wall_clock_anchor_maps_offsets_and_handles_zero() {
+        let mut anchor = None;
+        assert_eq!(wall_clock_of(&mut anchor, 0), 0);
+        assert!(anchor.is_none());
+        anchor = Some(ClockAnchor {
+            mono_ns: 1_000_000_000,
+            wall_ns: 1_700_000_000_000_000_000,
+        });
+        assert_eq!(
+            wall_clock_of(&mut anchor, 1_000_005_000),
+            1_700_000_000_000_005_000
+        );
+        assert_eq!(
+            wall_clock_of(&mut anchor, 999_995_000),
+            1_699_999_999_999_995_000
+        );
+    }
 }

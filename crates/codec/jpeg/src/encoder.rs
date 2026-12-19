@@ -893,9 +893,7 @@ fn code_mcu_row_with_masks<S: ByteSink>(
 ) {
     let [lh, ch] = huff;
     let Some([cb, cr]) = chroma else {
-        for (x, &mask) in luma.masks.iter().enumerate().take(bw) {
-            bits.block_zigzag_with_mask(block_arr(luma.coefs, x), mask, &mut preds[0], lh);
-        }
+        bits.zigzag_row_gray(lh, &mut preds[0], luma.coefs, luma.masks, bw);
         return;
     };
     let (top, bottom) = luma.coefs.split_at(bw * 64);
@@ -903,14 +901,6 @@ fn code_mcu_row_with_masks<S: ByteSink>(
     bits.zigzag_row_420(
         lh, ch, preds, top, top_m, bottom, bottom_m, cb.coefs, cb.masks, cr.coefs, cr.masks, bw,
     );
-}
-
-/// Block `i` of a band's coefficients as a fixed 64-element reference.
-#[inline(always)]
-fn block_arr(coefs: &[i16], i: usize) -> &[i16; 64] {
-    coefs[64 * i..64 * i + 64]
-        .try_into()
-        .expect("an 8x8 block has 64 coefficients")
 }
 
 /// Block `i` of a band's coefficients.
