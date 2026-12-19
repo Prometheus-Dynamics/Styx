@@ -1914,6 +1914,10 @@ fn pump_frames(
                 };
                 let achieved_meta_milli = meta.achieved_fps_milli;
                 let empty = lease.layouts().iter().all(|plane| plane.len == 0);
+                // Wake the ISP thread immediately upon capture before the raw ring publish/status path.
+                if let Some(isp) = isp {
+                    isp.offer(&lease, slot);
+                }
                 if let Some(held) = publisher.as_mut() {
                     let producer = &mut held.producer;
                     let len = meta.to_bytes(&mut blob);
@@ -1942,9 +1946,6 @@ fn pump_frames(
                         keep_update = Some(window);
                     }
                     slot.record_published(dropped, readers, reclaimed, keep_update);
-                }
-                if let Some(isp) = isp {
-                    isp.offer(&lease, slot);
                 }
                 slot.record_frame(summary, empty, achieved_meta_milli, capture.rate());
                 outlet.frame(&slot.id, &lease);

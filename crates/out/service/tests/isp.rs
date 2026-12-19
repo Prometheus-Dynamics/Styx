@@ -1087,13 +1087,23 @@ fn the_outputs_of_one_job_share_the_entry_id() {
                 "{isp}: id {} names one job on both outputs",
                 x.0.0
             );
-            assert!(
-                y.1 <= x.1,
-                "{isp}: id {} output 1 must be queued before output 0 (isp1={} > isp0={})",
-                x.0.0,
-                y.1,
-                x.1
-            );
+            if want == "pisp" {
+                assert!(
+                    y.1 <= x.1,
+                    "{isp}: id {} output 1 must be queued before output 0 (isp1={} > isp0={})",
+                    x.0.0,
+                    y.1,
+                    x.1
+                );
+            } else {
+                assert!(
+                    x.1 <= y.1,
+                    "{isp}: id {} output 0 must be queued before output 1 on soft route (isp0={} > isp1={})",
+                    x.0.0,
+                    x.1,
+                    y.1
+                );
+            }
         }
         println!(
             "proof: case 10 {isp}: {} of 30 ids on both outputs, each the same job, {unshared} \

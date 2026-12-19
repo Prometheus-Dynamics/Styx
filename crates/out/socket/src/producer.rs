@@ -1,5 +1,6 @@
 //! The producer: the camera service's end of the shared ring.
 
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
@@ -303,6 +304,8 @@ pub struct Producer<M = ()> {
     holds: HoldTable<ReadMap>,
     links: Vec<Link>,
     bells: Vec<BellSlot>,
+    /// Number of active outside bells currently attached in `bells`.
+    active_bells: usize,
     /// For each buffer, the lease on the frame the ring still holds in it. Kept until the ring
     /// takes the buffer back, so the buffer stays this producer's while any reader may read it.
     in_flight: Vec<Option<FrameLease<M>>>,
@@ -337,6 +340,8 @@ pub struct Producer<M = ()> {
     /// For each buffer, the publish count (1-based) of the frame it holds: the frame's age is
     /// `published - seq_of[buffer]`.
     seq_of: Vec<u64>,
+    /// FIFO ring of `(seq, index)` pairs in publish order, for O(reclaimed) [`Producer::reclaim`].
+    order: VecDeque<(u64, usize)>,
     /// The memory kind of each buffer, as the handshake names it.
     kinds: Vec<MemoryKind>,
     /// The producer's state page: running or retrying, shared read-only with every reader.
@@ -457,6 +462,7 @@ impl<M> Producer<M> {
                     bell: None,
                 })
                 .collect(),
+            active_bells: 0,
             in_flight: (0..geometry.buffers()).map(|_| None).collect(),
             outstanding: 0,
             time_limited_readers: 0,
@@ -470,6 +476,7 @@ impl<M> Producer<M> {
             bound_unmet: 0,
             adopter_cuts: 0,
             seq_of: vec![0; geometry.buffers()],
+            order: VecDeque::with_capacity(geometry.buffers().saturating_mul(2).max(4)),
             kinds,
             state: StateWriter::create()?,
             tone_stamp: 0,
@@ -683,6 +690,7 @@ impl<M> Producer<M> {
         let entry = &mut self.bells[slot];
         entry.generation = entry.generation.wrapping_add(1);
         entry.bell = Some(bell);
+        self.active_bells += 1;
         Ok(BellId {
             slot: slot as u32,
             generation: entry.generation,
@@ -695,8 +703,8 @@ impl<M> Producer<M> {
         let Some(entry) = self.bells.get_mut(bell.slot as usize) else {
             return;
         };
-        if entry.generation == bell.generation {
-            entry.bell = None;
+        if entry.generation == bell.generation && entry.bell.take().is_some() {
+            self.active_bells -= 1;
         }
     }
 
@@ -796,12 +804,22 @@ impl<M> Producer<M> {
         }
         self.published += 1;
         self.seq_of[index] = self.published;
+        if self.order.len() == self.order.capacity() {
+            self.order
+                .retain(|&(seq, idx)| self.in_flight[idx].is_some() && self.seq_of[idx] == seq);
+            if self.order.len() == self.order.capacity() {
+                self.order.reserve(self.in_flight.len());
+            }
+        }
+        self.order.push_back((self.published, index));
         for link in &mut self.links {
             link.bell.ring();
         }
-        for slot in &mut self.bells {
-            if let Some(bell) = slot.bell.as_mut() {
-                bell.ring();
+        if self.active_bells > 0 {
+            for slot in &mut self.bells {
+                if let Some(bell) = slot.bell.as_mut() {
+                    bell.ring();
+                }
             }
         }
         Ok(seq)
@@ -898,9 +916,11 @@ impl<M> Producer<M> {
         for link in &mut self.links {
             link.bell.ring();
         }
-        for slot in &mut self.bells {
-            if let Some(bell) = slot.bell.as_mut() {
-                bell.ring();
+        if self.active_bells > 0 {
+            for slot in &mut self.bells {
+                if let Some(bell) = slot.bell.as_mut() {
+                    bell.ring();
+                }
             }
         }
     }
@@ -991,15 +1011,38 @@ impl<M> Producer<M> {
 
     /// Gives back every frame at or past `window` ages that no reader holds. Returns how many.
     fn release_unheld_from(&mut self, window: usize) -> usize {
+        let window = window as u64;
         let mut given = 0;
-        for index in 0..self.in_flight.len() {
-            if self.in_flight[index].is_none() || self.age_of(index) < window as u64 {
+        while let Some(&(seq, index)) = self.order.front() {
+            if self.in_flight[index].is_some() && self.seq_of[index] == seq {
+                break;
+            }
+            self.order.pop_front();
+        }
+        let mut i = 0;
+        while i < self.order.len() {
+            let (seq, index) = self.order[i];
+            if self.published - seq < window {
+                break;
+            }
+            let live = self.in_flight[index].is_some() && self.seq_of[index] == seq;
+            if !live {
+                if i == 0 {
+                    self.order.pop_front();
+                    continue;
+                }
+                i += 1;
                 continue;
             }
             if self.writer.reclaim(BufferIndex(index as u32), &self.holds) {
                 self.release(index);
                 given += 1;
+                if i == 0 {
+                    self.order.pop_front();
+                    continue;
+                }
             }
+            i += 1;
         }
         given
     }
@@ -1010,24 +1053,18 @@ impl<M> Producer<M> {
         self.outstanding
     }
 
-    /// How many publishes ago buffer `index`'s frame was published (0 for the newest).
-    fn age_of(&self, index: usize) -> u64 {
-        self.published - self.seq_of[index]
-    }
-
     /// The oldest frame the ring still holds that is at least `window` publishes old, if any.
     fn oldest_from(&self, window: usize) -> Option<usize> {
         let window = window as u64;
-        let mut oldest: Option<(u64, usize)> = None;
-        for index in 0..self.in_flight.len() {
-            if self.in_flight[index].is_none() || self.age_of(index) < window {
-                continue;
+        for &(seq, index) in &self.order {
+            if self.published - seq < window {
+                break;
             }
-            if oldest.is_none_or(|(seq, _)| self.seq_of[index] < seq) {
-                oldest = Some((self.seq_of[index], index));
+            if self.in_flight[index].is_some() && self.seq_of[index] == seq {
+                return Some(index);
             }
         }
-        oldest.map(|(_, index)| index)
+        None
     }
 
     /// Gives back buffer `index`'s frame to the camera's side: its lease is dropped.

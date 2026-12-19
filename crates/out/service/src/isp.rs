@@ -1259,8 +1259,12 @@ fn soft_makes(media: &MediaFormat, raw: &MediaFormat) -> bool {
     let (ow, oh) = (media.resolution.width.get(), media.resolution.height.get());
     let size = (ow == w && oh == h) || (ow == w / 2 && oh == h / 2);
     let code = matches!(
-        media.code.to_string().as_str(),
-        "RGB3" | "GREY" | "NV12" | "YU12" | "I420"
+        media.code,
+        styx_format::FourCc::RGB3
+            | styx_format::FourCc::GREY
+            | styx_format::FourCc::NV12
+            | styx_format::FourCc::YU12
+            | styx_format::FourCc::I420
     );
     size && code
 }
@@ -2257,9 +2261,9 @@ impl Stage {
         #[cfg(not(feature = "aaa"))]
         let mut stats: Option<&mut styx_aaa::Statistics> = None;
         let mut counted = false;
-        // Publish output 1 before output 0 so `isp1` is already queued when `isp0` arrives and a
-        // paired consumer never waits. On the soft route this delays `isp0` by output 1's time.
-        for out in self.outs.iter_mut().rev() {
+        // Process and publish `isp0` before `isp1` on the soft route so primary output latency is
+        // not delayed by `isp1`'s CPU soft-ISP work.
+        for out in &mut self.outs {
             let Some(index) = (out.be..out.be + out.soft).find(|&i| out.pool.is_free(i)) else {
                 if let Some(entry) = published.get_mut(out.k) {
                     *entry = Some((true, out.producer.reader_count()));
