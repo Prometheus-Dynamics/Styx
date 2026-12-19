@@ -92,7 +92,7 @@ struct Output {
 }
 
 /// Raw frames waiting for the ISP thread at most.
-pub(crate) const HANDOFF: usize = 2;
+pub(crate) const HANDOFF: usize = 1;
 /// The fewest frames older than the newest that readers of the raw socket must be able to hold
 /// while the ISP runs; a pool that cannot leave them that many refuses `isp`.
 pub(crate) const RAW_READERS_MIN: usize = 1;
@@ -2488,19 +2488,19 @@ mod hold_tests {
             err.contains("8 buffers") && err.contains("keeps 5"),
             "{err}"
         );
-        // B = 12: the camera keeps 7; a hand-off of 2, raw readers keep 1.
+        // B = 12: the camera keeps 7; a hand-off of 1, raw readers keep 2.
         assert_eq!(
             hold_for(12, native_base(12)),
             Ok(IspHold {
-                depth: 2,
-                reserve: 10,
-                readers: 1
+                depth: 1,
+                reserve: 9,
+                readers: 2
             })
         );
-        // B = 16: the hand-off stays at 2 and raw readers keep the rest.
+        // B = 16: the hand-off stays at 1 and raw readers keep the rest.
         assert_eq!(
             hold_for(16, native_base(16)).map(|h| (h.depth, h.readers)),
-            Ok((2, 3))
+            Ok((1, 4))
         );
     }
 }
