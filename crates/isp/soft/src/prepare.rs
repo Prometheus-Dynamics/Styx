@@ -682,14 +682,17 @@ impl GainRows {
             Self::Shaded { rows, y_map } => {
                 let rows = &rows[y & 1];
                 let (i, f) = y_map[y];
+                let f_q15 = (f >> 1) as u16;
                 let a = &rows[i as usize][x0..x0 + n];
-                let b = &rows[(i as usize + 1).min(rows.len() - 1)][x0..x0 + n];
-                scratch.resize(a.len(), 0);
-                // Q15 so that the product fits 32 bits.
-                let f = (f >> 1) as i32;
-                for ((d, &a), &b) in scratch.iter_mut().zip(a).zip(b) {
-                    *d = (a as i32 + (((b as i32 - a as i32) * f) >> 15)) as u16;
+                if f_q15 == 0 {
+                    return a;
                 }
+                let b = &rows[(i as usize + 1).min(rows.len() - 1)][x0..x0 + n];
+                if f_q15 == 32768 {
+                    return b;
+                }
+                scratch.resize(n, 0);
+                crate::simd::lsc_lerp_row(a, b, scratch, f_q15, n);
                 scratch
             }
         }

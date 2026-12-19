@@ -1196,3 +1196,191 @@ fn quad_rgb_narrow_yuv_matches() {
         }
     }
 }
+
+#[test]
+fn rgb8_pair_to_yuv420_matches() {
+    for c in [YuvCoeffs::BT601_FULL, YuvCoeffs::BT709_LIMITED] {
+        for interleaved in [false, true] {
+            for width in widths().filter(|w| w % 2 == 0) {
+                let t0 = bytes(width, width as u64 * 6);
+                let t1 = bytes(width, width as u64 * 6 + 1);
+                let t2 = bytes(width, width as u64 * 6 + 2);
+                let b0 = bytes(width, width as u64 * 6 + 3);
+                let b1 = bytes(width, width as u64 * 6 + 4);
+                let b2 = bytes(width, width as u64 * 6 + 5);
+                let top = [&t0[..], &t1[..], &t2[..]];
+                let bottom = [&b0[..], &b1[..], &b2[..]];
+                let c_len = if interleaved { width } else { width / 2 };
+                let v_len = if interleaved { 0 } else { width / 2 };
+
+                let mut y0_want = vec![0xA7u8; width + 32];
+                let mut y1_want = vec![0xA7u8; width + 32];
+                let mut u_want = vec![0xA7u8; c_len + 32];
+                let mut v_want = vec![0xA7u8; v_len + 32];
+                scalar::rgb8_pair_to_yuv420_rows(
+                    top,
+                    bottom,
+                    &mut y0_want[..width],
+                    &mut y1_want[..width],
+                    &mut u_want[..c_len],
+                    &mut v_want[..v_len],
+                    width,
+                    &c,
+                    interleaved,
+                );
+                // Also verify bit-exactness against separate rgb_to_y + rgb_to_uv oracles.
+                let mut y0_sep = vec![0u8; width];
+                let mut y1_sep = vec![0u8; width];
+                let mut u_sep = vec![0u8; c_len];
+                let mut v_sep = vec![0u8; v_len];
+                scalar::rgb_to_y_row(top, &mut y0_sep, width, &c);
+                scalar::rgb_to_y_row(bottom, &mut y1_sep, width, &c);
+                scalar::rgb_to_uv_row(top, bottom, &mut u_sep, &mut v_sep, width / 2, &c, interleaved);
+                assert_eq!(y0_want[..width], y0_sep);
+                assert_eq!(y1_want[..width], y1_sep);
+                assert_eq!(u_want[..c_len], u_sep);
+                assert_eq!(v_want[..v_len], v_sep);
+
+                for runner in runners() {
+                    let mut y0_got = vec![0xA7u8; width + 32];
+                    let mut y1_got = vec![0xA7u8; width + 32];
+                    let mut u_got = vec![0xA7u8; c_len + 32];
+                    let mut v_got = vec![0xA7u8; v_len + 32];
+                    let done = match runner {
+                        Runner::Oracle => unreachable!(),
+                        Runner::Dispatch => {
+                            rgb8_pair_to_yuv420_rows(
+                                top,
+                                bottom,
+                                &mut y0_got[..width],
+                                &mut y1_got[..width],
+                                &mut u_got[..c_len],
+                                &mut v_got[..v_len],
+                                width,
+                                &c,
+                                interleaved,
+                            );
+                            width
+                        }
+                        _ => leaf_call!(
+                            runner,
+                            rgb8_pair_to_yuv420_rows(
+                                top,
+                                bottom,
+                                &mut y0_got[..width],
+                                &mut y1_got[..width],
+                                &mut u_got[..c_len],
+                                &mut v_got[..v_len],
+                                width,
+                                &c,
+                                interleaved,
+                            )
+                        ),
+                    };
+                    let cdone = if interleaved { done } else { done / 2 };
+                    assert_eq!(
+                        y0_got[..done],
+                        y0_want[..done],
+                        "{runner:?} width {width} y0"
+                    );
+                    assert_eq!(
+                        y1_got[..done],
+                        y1_want[..done],
+                        "{runner:?} width {width} y1"
+                    );
+                    assert_eq!(
+                        u_got[..cdone],
+                        u_want[..cdone],
+                        "{runner:?} width {width} u"
+                    );
+                    if !interleaved {
+                        assert_eq!(
+                            v_got[..cdone],
+                            v_want[..cdone],
+                            "{runner:?} width {width} v"
+                        );
+                    }
+                    assert!(y0_got[width..].iter().all(|&b| b == 0xA7));
+                    assert!(y1_got[width..].iter().all(|&b| b == 0xA7));
+                    assert!(u_got[c_len..].iter().all(|&b| b == 0xA7));
+                    assert!(v_got[v_len..].iter().all(|&b| b == 0xA7));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mono_zone_sums_match() {
+    for width in widths() {
+        let luma = words(width, width as u64 * 5 + 3, 4095);
+        for sat in [0u16, 1, 2000, 3890, 4095, 4096] {
+            let want = scalar::mono_zone_sums(&luma, width, sat);
+            assert_eq!(
+                mono_zone_sums(&luma, width, sat).0,
+                want,
+                "width {width} sat {sat}"
+            );
+            for runner in runners() {
+                #[allow(unused_variables)]
+                let leaf: Option<(SimdBackend, usize, [u32; 3])> = match runner {
+                    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+                    Runner::X86(f) => x86::mono_zone_sums(f, &luma, width, sat),
+                    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+                    Runner::Neon => neon::mono_zone_sums(&luma, width, sat),
+                    _ => None,
+                };
+                if let Some((_, done, sums)) = leaf {
+                    assert_eq!(
+                        sums,
+                        scalar::mono_zone_sums(&luma, done, sat),
+                        "{runner:?} width {width} sat {sat}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mono_luma_bins_match() {
+    for bins in [1u16, 7, 64, 256, 1000, 4096] {
+        check("mono luma bins", 1, 1, GUARD, |runner, w, out| {
+            let luma = words(w, w as u64 * 5 + bins as u64, 4095);
+            let dst = out[0].as_mut_slice();
+            match runner {
+                Runner::Oracle => scalar::mono_luma_bins_row(&luma, dst, bins, w),
+                Runner::Dispatch => drop(mono_luma_bins_row(&luma, dst, bins, w)),
+                _ => return leaf_call!(runner, mono_luma_bins_row(&luma, &mut dst[..w], bins, w)),
+            }
+            w
+        });
+    }
+}
+
+#[test]
+fn lsc_lerp_matches() {
+    for f_q15 in [0u16, 1, 16384, 32767, 32768] {
+        check("lsc lerp", 1, 1, GUARD, |runner, w, out| {
+            let a = words(w, w as u64 * 13 + u64::from(f_q15), u16::MAX);
+            let b = words(w, w as u64 * 17 + u64::from(f_q15), u16::MAX);
+            let dst = out[0].as_mut_slice();
+            match runner {
+                Runner::Oracle => scalar::lsc_lerp_row(&a, &b, dst, f_q15, w),
+                Runner::Dispatch => drop(lsc_lerp_row(&a, &b, dst, f_q15, w)),
+                _ => {
+                    if f_q15 == 0 {
+                        dst[..w].copy_from_slice(&a[..w]);
+                        return w;
+                    }
+                    if f_q15 == 32768 {
+                        dst[..w].copy_from_slice(&b[..w]);
+                        return w;
+                    }
+                    return leaf_call!(runner, lsc_lerp_row(&a, &b, &mut dst[..w], f_q15, w));
+                }
+            }
+            w
+        });
+    }
+}

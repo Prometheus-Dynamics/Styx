@@ -871,6 +871,55 @@ pub fn rgb_to_uv_row(
     })
 }
 
+/// See [`scalar::rgb8_pair_to_yuv420_rows`]; `width` is even.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb8_pair_to_yuv420_rows(
+    top: [&[u8]; 3],
+    bottom: [&[u8]; 3],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> SimdBackend {
+    debug_assert!(width.is_multiple_of(2));
+    let (top, bottom) = (top.map(|p| &p[..width]), bottom.map(|p| &p[..width]));
+    let (y0, y1) = (&mut y0[..width], &mut y1[..width]);
+    let (u, v) = if interleaved {
+        (&mut u[..width], &mut v[..0])
+    } else {
+        (&mut u[..width / 2], &mut v[..width / 2])
+    };
+    let outcome = leaf!(rgb8_pair_to_yuv420_rows(
+        top,
+        bottom,
+        y0,
+        y1,
+        &mut *u,
+        &mut *v,
+        width,
+        c,
+        interleaved,
+    ));
+    finish(outcome, width, |d, n| {
+        debug_assert!(d.is_multiple_of(2));
+        let (uo, vo) = if interleaved { (d, 0) } else { (d / 2, d / 2) };
+        scalar::rgb8_pair_to_yuv420_rows(
+            top.map(|p| &p[d..]),
+            bottom.map(|p| &p[d..]),
+            &mut y0[d..],
+            &mut y1[d..],
+            &mut u[uo..],
+            &mut v[vo..],
+            n,
+            c,
+            interleaved,
+        )
+    })
+}
+
 /// Whether [`quad_rgb_narrow_yuv_rows`] has a vector leaf on the current CPU.
 pub fn has_fused_quad_yuv() -> bool {
     if !crate::vector_enabled() {
@@ -995,4 +1044,66 @@ pub fn zone_sums(rgb: [&[u16]; 3], width: usize, sat: u16) -> ([u32; 5], SimdBac
         *s += t;
     }
     (sums, backend)
+}
+
+/// See [`scalar::mono_luma_bins_row`]; inputs are 12-bit.
+pub fn mono_luma_bins_row(
+    luma: &[u16],
+    dst: &mut [u16],
+    bins: u16,
+    width: usize,
+) -> SimdBackend {
+    assert!(bins <= 4096, "at most 4096 bins");
+    let (luma, dst) = (&luma[..width], &mut dst[..width]);
+    let outcome = leaf!(mono_luma_bins_row(luma, dst, bins, width));
+    finish(outcome, width, |d, n| {
+        scalar::mono_luma_bins_row(&luma[d..], &mut dst[d..], bins, n)
+    })
+}
+
+/// See [`scalar::mono_zone_sums`]; inputs are 12-bit.
+pub fn mono_zone_sums(luma: &[u16], width: usize, sat: u16) -> ([u32; 3], SimdBackend) {
+    let luma = &luma[..width];
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize, [u32; 3])> = None;
+    if crate::vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::mono_zone_sums(luma, width, sat);
+        }
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::mono_zone_sums(X86FeatureSet::detect(), luma, width, sat);
+        }
+    }
+    let (backend, done, mut sums) = outcome.unwrap_or((SimdBackend::Scalar, 0, [0; 3]));
+    let tail = scalar::mono_zone_sums(&luma[done..], width - done, sat);
+    for (s, t) in sums.iter_mut().zip(tail) {
+        *s += t;
+    }
+    (sums, backend)
+}
+
+/// See [`scalar::lsc_lerp_row`]; `f_q15 <= 32768`.
+pub fn lsc_lerp_row(
+    a: &[u16],
+    b: &[u16],
+    dst: &mut [u16],
+    f_q15: u16,
+    width: usize,
+) -> SimdBackend {
+    assert!(f_q15 <= 32768, "Q15 weight must be <= 32768");
+    let (a, b, dst) = (&a[..width], &b[..width], &mut dst[..width]);
+    if f_q15 == 0 {
+        dst.copy_from_slice(a);
+        return SimdBackend::Scalar;
+    }
+    if f_q15 == 32768 {
+        dst.copy_from_slice(b);
+        return SimdBackend::Scalar;
+    }
+    let outcome = leaf!(lsc_lerp_row(a, b, dst, f_q15, width));
+    finish(outcome, width, |d, n| {
+        scalar::lsc_lerp_row(&a[d..], &b[d..], &mut dst[d..], f_q15, n)
+    })
 }

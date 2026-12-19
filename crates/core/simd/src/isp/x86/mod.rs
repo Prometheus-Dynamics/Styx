@@ -303,6 +303,39 @@ pub(super) fn luma_bins_row(
     )
 }
 
+pub(super) fn mono_luma_bins_row(
+    f: X86FeatureSet,
+    luma: &[u16],
+    dst: &mut [u16],
+    bins: u16,
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    pick!(
+        f,
+        width,
+        16,
+        bayer::mono_luma_bins_avx2(luma, dst, bins, width),
+        bayer::mono_luma_bins_sse2(luma, dst, bins, width)
+    )
+}
+
+pub(super) fn lsc_lerp_row(
+    f: X86FeatureSet,
+    a: &[u16],
+    b: &[u16],
+    dst: &mut [u16],
+    f_q15: u16,
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    pick!(
+        f,
+        width,
+        16,
+        bayer::lsc_lerp_avx2(a, b, dst, f_q15, width),
+        bayer::lsc_lerp_sse2(a, b, dst, f_q15, width)
+    )
+}
+
 /// See `scalar::bayer_luma_u8_row`: SSE2 leaf (the 8-bit luma of the interior columns).
 pub(super) fn bayer_luma_u8_row(
     f: X86FeatureSet,
@@ -489,6 +522,28 @@ pub(super) fn rgb_to_uv_row(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rgb8_pair_to_yuv420_rows(
+    f: X86FeatureSet,
+    top: [&[u8]; 3],
+    bottom: [&[u8]; 3],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    pick!(
+        f,
+        width,
+        32,
+        color::rgb8_pair_to_yuv420_avx2(top, bottom, y0, y1, u, v, width, c, interleaved),
+        color::rgb8_pair_to_yuv420_sse2(top, bottom, y0, y1, u, v, width, c, interleaved)
+    )
+}
+
 pub(super) fn zone_sums(
     f: X86FeatureSet,
     rgb: [&[u16]; 3],
@@ -505,6 +560,29 @@ pub(super) fn zone_sums(
         // SAFETY: the feature this leaf needs was detected by the dispatcher, and the rows are sized for the width.
         (SimdBackend::X86Sse2, unsafe {
             bayer::zone_sums_sse2(rgb, width, sat)
+        })
+    } else {
+        return None;
+    };
+    (done > 0).then_some((backend, done, sums))
+}
+
+pub(super) fn mono_zone_sums(
+    f: X86FeatureSet,
+    luma: &[u16],
+    width: usize,
+    sat: u16,
+) -> Option<(SimdBackend, usize, [u32; 3])> {
+    // SAFETY: the feature each leaf needs was detected; the dispatcher sized the row.
+    let (backend, (done, sums)) = if f.avx2 && width >= 16 {
+        // SAFETY: AVX2 detected by dispatcher, and `luma` is sized for `width`.
+        (SimdBackend::X86Avx2, unsafe {
+            bayer::mono_zone_sums_avx2(luma, width, sat)
+        })
+    } else if f.sse2 {
+        // SAFETY: SSE2 detected by dispatcher, and `luma` is sized for `width`.
+        (SimdBackend::X86Sse2, unsafe {
+            bayer::mono_zone_sums_sse2(luma, width, sat)
         })
     } else {
         return None;

@@ -321,3 +321,37 @@ pub(super) fn luma_bins_row(
 ) -> Option<(SimdBackend, usize)> {
     run(width, || unsafe { bayer::luma_bins(rgb, dst, bins, width) })
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rgb8_pair_to_yuv420_rows(
+    _top: [&[u8]; 3],
+    _bottom: [&[u8]; 3],
+    _y0: &mut [u8],
+    _y1: &mut [u8],
+    _u: &mut [u8],
+    _v: &mut [u8],
+    _width: usize,
+    _c: &YuvCoeffs,
+    _interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    None
+}
+
+pub(super) fn mono_luma_bins_row(
+    _luma: &[u16],
+    _dst: &mut [u16],
+    _bins: u16,
+    _width: usize,
+) -> Option<(SimdBackend, usize)> {
+    None
+}
+
+pub(super) fn lsc_lerp_row(
+    _a: &[u16],
+    _b: &[u16],
+    _dst: &mut [u16],
+    _f_q15: u16,
+    _width: usize,
+) -> Option<(SimdBackend, usize)> {
+    None
+}

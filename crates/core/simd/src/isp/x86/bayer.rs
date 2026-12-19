@@ -463,6 +463,58 @@ pub(super) unsafe fn luma_bins<V: Vx>(
     i
 }
 
+/// Histogram bins of monochrome quad luma, `(y << 4) * bins >> 16` (`y << 4` fits 16 bits for
+/// 12-bit samples).
+#[inline(always)]
+pub(super) unsafe fn mono_luma_bins<V: Vx>(
+    luma: &[u16],
+    dst: &mut [u16],
+    bins: u16,
+    width: usize,
+) -> usize {
+    let n = lanes::<V>();
+    let mut i = 0;
+    // SAFETY: `n` lanes of `luma` read and written to `dst` at `i`, `i + n <= width`.
+    unsafe {
+        let k = V::splat16(bins as i16);
+        while i + n <= width {
+            let y = ld::<V>(luma, i);
+            st(dst, i, V::mulhi_u16(V::slli16::<4>(y), k));
+            i += n;
+        }
+    }
+    i
+}
+
+/// Q15 vertical lens-shading gain interpolation: `a[i] + (((b[i] - a[i]) * f_q15) >> 15)` for
+/// `1 <= f_q15 <= 32767` (values are biased by `-32768` so signed `_mm*_madd_epi16` covers full
+/// unsigned `u16` range without overflow).
+#[inline(always)]
+pub(super) unsafe fn lsc_lerp<V: Vx>(
+    a: &[u16],
+    b: &[u16],
+    dst: &mut [u16],
+    f_q15: u16,
+    width: usize,
+) -> usize {
+    let n = lanes::<V>();
+    let mut i = 0;
+    // SAFETY: `n` lanes of `a` and `b` read and written to `dst` at `i`, `i + n <= width`.
+    unsafe {
+        let weights = pair::<V>((32768 - f_q15) as i16, f_q15 as i16);
+        let bias = V::splat16(i16::MIN);
+        while i + n <= width {
+            let va = V::sub16(ld::<V>(a, i), bias);
+            let vb = V::sub16(ld::<V>(b, i), bias);
+            let lo = V::srai32::<15>(V::madd16(V::unpacklo16(va, vb), weights));
+            let hi = V::srai32::<15>(V::madd16(V::unpackhi16(va, vb), weights));
+            st(dst, i, V::add16(V::packs32(lo, hi), bias));
+            i += n;
+        }
+    }
+    i
+}
+
 /// Sums of the 32-bit lanes of `v`.
 #[inline(always)]
 unsafe fn hsum32<V: Vx>(v: V) -> u32 {
@@ -528,6 +580,53 @@ pub(in crate::isp) unsafe fn zone_sums_avx2(
     unsafe { zone_sums::<__m256i>(rgb, width, sat) }
 }
 
+#[inline(always)]
+unsafe fn mono_zone_sums<V: Vx>(luma: &[u16], width: usize, sat: u16) -> (usize, [u32; 3]) {
+    let n = lanes::<V>();
+    let mut i = 0;
+    // SAFETY: `n` lanes of `luma` at `i`, `i + n <= width`; samples are 12-bit, so signed 16-bit
+    // compares and pair sums are exact.
+    unsafe {
+        let ones = V::splat16(1);
+        let sat = V::splat16(sat as i16);
+        let z = V::zero();
+        let (mut ks, mut cnt, mut ls) = (z, z, z);
+        while i + n <= width {
+            let y = ld::<V>(luma, i);
+            let keep = V::cmplt_i16(y, sat);
+            ks = V::add32(ks, V::madd16(V::and(y, keep), ones));
+            cnt = V::add32(cnt, V::madd16(V::and(keep, ones), ones));
+            ls = V::add32(ls, V::madd16(y, ones));
+            i += n;
+        }
+        (i, [hsum32(ks), hsum32(cnt), hsum32(ls)])
+    }
+}
+
+/// # Safety
+/// SSE2 must be available; `luma` holds `width` 12-bit samples.
+#[target_feature(enable = "sse2")]
+pub(in crate::isp) unsafe fn mono_zone_sums_sse2(
+    luma: &[u16],
+    width: usize,
+    sat: u16,
+) -> (usize, [u32; 3]) {
+    // SAFETY: forwarded from the caller.
+    unsafe { mono_zone_sums::<__m128i>(luma, width, sat) }
+}
+
+/// # Safety
+/// AVX2 must be available; `luma` holds `width` 12-bit samples.
+#[target_feature(enable = "avx2")]
+pub(in crate::isp) unsafe fn mono_zone_sums_avx2(
+    luma: &[u16],
+    width: usize,
+    sat: u16,
+) -> (usize, [u32; 3]) {
+    // SAFETY: forwarded from the caller.
+    unsafe { mono_zone_sums::<__m256i>(luma, width, sat) }
+}
+
 macro_rules! instantiate {
     ($($body:ident => $sse:ident, $avx:ident ($($arg:ident: $ty:ty),*);)*) => {$(
         /// # Safety
@@ -564,6 +663,10 @@ instantiate! {
         top: &[u16], bottom: &[u16], dst: &mut [u16], width: usize);
     luma_bins => luma_bins_sse2, luma_bins_avx2(
         rgb: [&[u16]; 3], dst: &mut [u16], bins: u16, width: usize);
+    mono_luma_bins => mono_luma_bins_sse2, mono_luma_bins_avx2(
+        luma: &[u16], dst: &mut [u16], bins: u16, width: usize);
+    lsc_lerp => lsc_lerp_sse2, lsc_lerp_avx2(
+        a: &[u16], b: &[u16], dst: &mut [u16], f_q15: u16, width: usize);
 }
 
 /// Luma of 8-bit source rows for output columns `base .. base + dst.len()`, as the NEON leaf

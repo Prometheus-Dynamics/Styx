@@ -533,6 +533,52 @@ pub fn rgb_to_uv_row(
     }
 }
 
+/// Fused 4:2:0 output for two planar 8-bit RGB rows (`width` even pixels per row):
+/// [`rgb_to_y_row`] for both rows + [`rgb_to_uv_row`] in one pass.
+#[allow(clippy::too_many_arguments)]
+pub fn rgb8_pair_to_yuv420_rows(
+    top: [&[u8]; 3],
+    bottom: [&[u8]; 3],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) {
+    let [tr, tg, tb] = top;
+    let [br, bg, bb] = bottom;
+    for pair in 0..width / 2 {
+        let mut rs = 0i32;
+        let mut gs = 0i32;
+        let mut bs = 0i32;
+        for k in 0..2 {
+            let x = 2 * pair + k;
+            let (r0, g0, b0) = (tr[x] as u32, tg[x] as u32, tb[x] as u32);
+            let s0 = c.y[0] as u32 * r0 + c.y[1] as u32 * g0 + c.y[2] as u32 * b0;
+            y0[x] = (((s0 + 128) >> 8) + c.y_offset as u32).min(255) as u8;
+
+            let (r1, g1, b1) = (br[x] as u32, bg[x] as u32, bb[x] as u32);
+            let s1 = c.y[0] as u32 * r1 + c.y[1] as u32 * g1 + c.y[2] as u32 * b1;
+            y1[x] = (((s1 + 128) >> 8) + c.y_offset as u32).min(255) as u8;
+
+            rs += r0 as i32 + r1 as i32;
+            gs += g0 as i32 + g1 as i32;
+            bs += b0 as i32 + b1 as i32;
+        }
+        let (rm, gm, bm) = ((rs + 2) >> 2, (gs + 2) >> 2, (bs + 2) >> 2);
+        let (cu, cv) = (chroma(&c.u, rm, gm, bm), chroma(&c.v, rm, gm, bm));
+        if interleaved {
+            u[2 * pair] = cu;
+            u[2 * pair + 1] = cv;
+        } else {
+            u[pair] = cu;
+            v[pair] = cv;
+        }
+    }
+}
+
 /// Fused half-scale 4:2:0 output for two quad rows (`width` even output pixels per row):
 /// [`quad_rgb_row`] + [`narrow_row`] + [`rgb_to_y_row`] + [`rgb_to_uv_row`].
 #[allow(clippy::too_many_arguments)]
@@ -616,5 +662,36 @@ pub fn luma_bins_row(rgb: [&[u16]; 3], dst: &mut [u16], bins: u16, width: usize)
     for (i, d) in dst[..width].iter_mut().enumerate() {
         let y = (r[i] as u32 + 2 * g[i] as u32 + b[i] as u32 + 2) >> 2;
         *d = ((y * bins as u32) >> 12) as u16;
+    }
+}
+
+/// Sums over monochrome quads (`luma` of `width` 12-bit samples): `[kept_sum, count, luma_sum]`,
+/// counting samples strictly below `sat`.
+pub fn mono_zone_sums(luma: &[u16], width: usize, sat: u16) -> [u32; 3] {
+    let mut s = [0u32; 3];
+    for &y in &luma[..width] {
+        let y32 = y as u32;
+        let keep = (y32 < sat as u32) as u32;
+        s[0] += y32 * keep;
+        s[1] += keep;
+        s[2] += y32;
+    }
+    s
+}
+
+/// Histogram bins of monochrome quad luma: `(y * bins) >> 12` for 12-bit samples (`bins <= 4096`).
+pub fn mono_luma_bins_row(luma: &[u16], dst: &mut [u16], bins: u16, width: usize) {
+    let bins = bins as u32;
+    for (d, &y) in dst[..width].iter_mut().zip(&luma[..width]) {
+        *d = ((y as u32 * bins) >> 12) as u16;
+    }
+}
+
+/// Q15 vertical linear interpolation of lens-shading gain rows:
+/// `a[i] + (((b[i] - a[i]) * f_q15) >> 15)` for `f_q15 <= 32767`.
+pub fn lsc_lerp_row(a: &[u16], b: &[u16], dst: &mut [u16], f_q15: u16, width: usize) {
+    let f = f_q15 as i32;
+    for ((d, &a), &b) in dst[..width].iter_mut().zip(&a[..width]).zip(&b[..width]) {
+        *d = (a as i32 + (((b as i32 - a as i32) * f) >> 15)) as u16;
     }
 }

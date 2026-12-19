@@ -87,17 +87,45 @@ unsafe fn dot3<V: Vx>(p: [V; 3], k: &[V; 3], round: V, off: V, signed: bool) -> 
     }
 }
 
-/// Rounded means of 2x2 blocks of bytes from two rows, as 16-bit lanes.
+/// Rounded means of 2x2 blocks of bytes from two already-loaded vectors, as 16-bit lanes.
 #[inline(always)]
-unsafe fn mean4<V: Vx>(top: *const u8, bottom: *const u8, low: V, two: V) -> V {
-    // SAFETY: the callers guarantee a vector of bytes at both pointers.
+unsafe fn mean4_vecs<V: Vx>(t: V, b: V, low: V, two: V) -> V {
+    // SAFETY: a register-only vector operation; feature checked by caller.
     unsafe {
-        let (t, b) = (V::load(top), V::load(bottom));
         let s = V::add16(
             V::add16(V::and(t, low), V::srli16::<8>(t)),
             V::add16(V::add16(V::and(b, low), V::srli16::<8>(b)), two),
         );
         V::srli16::<2>(s)
+    }
+}
+
+/// Rounded means of 2x2 blocks of bytes from two rows, as 16-bit lanes.
+#[inline(always)]
+unsafe fn mean4<V: Vx>(top: *const u8, bottom: *const u8, low: V, two: V) -> V {
+    // SAFETY: the callers guarantee a vector of bytes at both pointers.
+    unsafe { mean4_vecs(V::load(top), V::load(bottom), low, two) }
+}
+
+/// Luma of `V::BYTES` planar RGB pixels already in registers.
+#[inline(always)]
+unsafe fn luma_vecs<V: Vx>(px: [V; 3], k: &[V; 3], round: V, off: V, z: V) -> V {
+    // SAFETY: a register-only vector operation; feature checked by caller.
+    unsafe {
+        let lo = [
+            V::unpacklo8(px[0], z),
+            V::unpacklo8(px[1], z),
+            V::unpacklo8(px[2], z),
+        ];
+        let hi = [
+            V::unpackhi8(px[0], z),
+            V::unpackhi8(px[1], z),
+            V::unpackhi8(px[2], z),
+        ];
+        V::packus16(
+            dot3(lo, k, round, off, false),
+            dot3(hi, k, round, off, false),
+        )
     }
 }
 
@@ -142,19 +170,7 @@ pub(super) unsafe fn rgb_to_y<V: Vx>(
                 V::load(planes[1].as_ptr().add(x)),
                 V::load(planes[2].as_ptr().add(x)),
             ];
-            let lo = [
-                V::unpacklo8(px[0], z),
-                V::unpacklo8(px[1], z),
-                V::unpacklo8(px[2], z),
-            ];
-            let hi = [
-                V::unpackhi8(px[0], z),
-                V::unpackhi8(px[1], z),
-                V::unpackhi8(px[2], z),
-            ];
-            let lo = dot3(lo, &k, round, off, false);
-            let hi = dot3(hi, &k, round, off, false);
-            V::store(dst.as_mut_ptr().add(x), V::packus16(lo, hi));
+            V::store(dst.as_mut_ptr().add(x), luma_vecs(px, &k, round, off, z));
             x += n;
         }
     }
@@ -205,6 +221,68 @@ pub(super) unsafe fn rgb_to_uv<V: Vx>(
     i
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) unsafe fn rgb8_pair_to_yuv420<V: Vx>(
+    top: [&[u8]; 3],
+    bottom: [&[u8]; 3],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> usize {
+    let n = V::BYTES;
+    let mut x = 0;
+    // SAFETY: `n` bytes of each input row and `y0`/`y1` at `x`; `n` (interleaved) or `n / 2`
+    // bytes written to `u`/`v`, with `x + n <= width`.
+    unsafe {
+        let z = V::zero();
+        let ky = [
+            V::splat16(c.y[0] as i16),
+            V::splat16(c.y[1] as i16),
+            V::splat16(c.y[2] as i16),
+        ];
+        let ku = [V::splat16(c.u[0]), V::splat16(c.u[1]), V::splat16(c.u[2])];
+        let kv = [V::splat16(c.v[0]), V::splat16(c.v[1]), V::splat16(c.v[2])];
+        let (r128, y_off) = (V::splat16(128), V::splat16(c.y_offset as i16));
+        let (low, two) = (V::splat16(0xFF), V::splat16(2));
+        let (r64, c128) = (V::splat16(64), V::splat16(128));
+        while x + n <= width {
+            let t = [
+                V::load(top[0].as_ptr().add(x)),
+                V::load(top[1].as_ptr().add(x)),
+                V::load(top[2].as_ptr().add(x)),
+            ];
+            let b = [
+                V::load(bottom[0].as_ptr().add(x)),
+                V::load(bottom[1].as_ptr().add(x)),
+                V::load(bottom[2].as_ptr().add(x)),
+            ];
+            V::store(y0.as_mut_ptr().add(x), luma_vecs(t, &ky, r128, y_off, z));
+            V::store(y1.as_mut_ptr().add(x), luma_vecs(b, &ky, r128, y_off, z));
+            let mean = [
+                mean4_vecs(t[0], b[0], low, two),
+                mean4_vecs(t[1], b[1], low, two),
+                mean4_vecs(t[2], b[2], low, two),
+            ];
+            let cu = dot3(mean, &ku, r64, c128, true);
+            let cv = dot3(mean, &kv, r64, c128, true);
+            let (cu, cv) = (V::packus16(cu, cu), V::packus16(cv, cv));
+            if interleaved {
+                V::store(u.as_mut_ptr().add(x), V::unpacklo8(cu, cv));
+            } else {
+                V::store_half(u.as_mut_ptr().add(x / 2), V::fix_pack(cu));
+                V::store_half(v.as_mut_ptr().add(x / 2), V::fix_pack(cv));
+            }
+            x += n;
+        }
+    }
+    x
+}
+
 macro_rules! instantiate {
     ($($body:ident => $sse:ident, $avx:ident ($($arg:ident: $ty:ty),*);)*) => {$(
         /// # Safety
@@ -233,6 +311,9 @@ instantiate! {
     rgb_to_uv => rgb_to_uv_sse2, rgb_to_uv_avx2(
         top: [&[u8]; 3], bottom: [&[u8]; 3], u: &mut [u8], v: &mut [u8], width: usize,
         c: &YuvCoeffs, interleaved: bool);
+    rgb8_pair_to_yuv420 => rgb8_pair_to_yuv420_sse2, rgb8_pair_to_yuv420_avx2(
+        top: [&[u8]; 3], bottom: [&[u8]; 3], y0: &mut [u8], y1: &mut [u8],
+        u: &mut [u8], v: &mut [u8], width: usize, c: &YuvCoeffs, interleaved: bool);
 }
 
 /// # Safety

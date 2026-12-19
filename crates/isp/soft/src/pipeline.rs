@@ -177,6 +177,8 @@ fn from_col(row: half::LscRow<'_>, x0: usize) -> half::LscRow<'_> {
 enum Dest<'a> {
     Packed(&'a mut [u8]),
     Luma(&'a mut [u8]),
+    /// Only fill planar 8-bit `rgb8[k]` (the caller computes YCbCr in a fused pair pass).
+    Planes,
     /// Luma, Cb/Cr (interleaved, or Cb with Cr apart).
     LumaChroma(&'a mut [u8], &'a mut [u8], Option<&'a mut [u8]>),
 }
@@ -342,7 +344,7 @@ impl Worker {
                     match dest {
                         Dest::Packed(d) => ColourOut::Packed(d),
                         Dest::Luma(y) => ColourOut::PlanesLuma([r, g, b], y, &p.yuv),
-                        Dest::LumaChroma(..) => unreachable!(),
+                        Dest::Planes | Dest::LumaChroma(..) => unreachable!(),
                     }
                 }
             };
@@ -403,6 +405,7 @@ impl Worker {
         match dest {
             Dest::Packed(d) => drop(simd::interleave_rgb_row(planes, d, n)),
             Dest::Luma(y) => drop(simd::rgb_to_y_row(planes, y, n, &p.yuv)),
+            Dest::Planes => {}
             Dest::LumaChroma(..) => unreachable!("the integer path makes chroma from planes"),
         }
     }
@@ -755,24 +758,36 @@ impl Worker {
                 );
                 self.stats_after(p, src, g, o0 + i);
             } else {
-                self.colour_row(p, src, g, o0 + i, 0, Dest::Luma(y0));
+                self.colour_row(p, src, g, o0 + i, 0, Dest::Planes);
                 self.stats_after(p, src, g, o0 + i);
-                self.colour_row(p, src, g, o0 + i + 1, 1, Dest::Luma(y1));
+                self.colour_row(p, src, g, o0 + i + 1, 1, Dest::Planes);
                 let top = self.rgb8[0].each_ref().map(|v| &v[..]);
                 let bottom = self.rgb8[1].each_ref().map(|v| &v[..]);
                 match &mut v {
-                    None => drop(simd::rgb_to_uv_row(
+                    None => drop(simd::rgb8_pair_to_yuv420_rows(
                         top,
                         bottom,
+                        y0,
+                        y1,
                         u_row,
                         &mut [],
-                        ow / 2,
+                        ow,
                         &p.yuv,
                         true,
                     )),
                     Some((v, v_stride)) => {
                         let v_row = &mut v[i / 2 * *v_stride..];
-                        simd::rgb_to_uv_row(top, bottom, u_row, v_row, ow / 2, &p.yuv, false);
+                        simd::rgb8_pair_to_yuv420_rows(
+                            top,
+                            bottom,
+                            y0,
+                            y1,
+                            u_row,
+                            v_row,
+                            ow,
+                            &p.yuv,
+                            false,
+                        );
                     }
                 }
             }

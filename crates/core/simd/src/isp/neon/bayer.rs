@@ -718,3 +718,87 @@ pub(in crate::isp) unsafe fn luma_bins(
     }
     i
 }
+
+/// # Safety
+/// NEON must be available; `luma` holds `width` 12-bit samples. Returns quads done and sums.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn mono_zone_sums(
+    luma: &[u16],
+    width: usize,
+    sat: u16,
+) -> (usize, [u32; 3]) {
+    let mut i = 0;
+    // SAFETY: 8 lanes of `luma` read at `i`, `i + 8 <= width`.
+    unsafe {
+        let z = vdupq_n_u32(0);
+        let (mut ks, mut n, mut ls) = (z, z, z);
+        let sat = vdupq_n_u16(sat);
+        while i + 8 <= width {
+            let y = ld(luma, i);
+            let keep = vcltq_u16(y, sat);
+            ks = vpadalq_u16(ks, vandq_u16(y, keep));
+            n = vpadalq_u16(n, vshrq_n_u16::<15>(keep));
+            ls = vpadalq_u16(ls, y);
+            i += 8;
+        }
+        (i, [vaddvq_u32(ks), vaddvq_u32(n), vaddvq_u32(ls)])
+    }
+}
+
+/// # Safety
+/// NEON must be available; `luma` and `dst` hold `width` 12-bit samples.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn mono_luma_bins(
+    luma: &[u16],
+    dst: &mut [u16],
+    bins: u16,
+    width: usize,
+) -> usize {
+    let mut i = 0;
+    // SAFETY: 8 lanes of `luma` read and 8 lanes written to `dst` at `i`, `i + 8 <= width`.
+    unsafe {
+        while i + 8 <= width {
+            let y = ld(luma, i);
+            let lo = vshrn_n_u32::<12>(vmull_n_u16(vget_low_u16(y), bins));
+            let hi = vshrn_n_u32::<12>(vmull_high_n_u16(y, bins));
+            st(dst, i, vcombine_u16(lo, hi));
+            i += 8;
+        }
+    }
+    i
+}
+
+/// # Safety
+/// NEON must be available; `a`, `b`, and `dst` hold `width` samples, and `f_q15 <= 32767`.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn lsc_lerp(
+    a: &[u16],
+    b: &[u16],
+    dst: &mut [u16],
+    f_q15: u16,
+    width: usize,
+) -> usize {
+    let mut i = 0;
+    // SAFETY: 8 lanes of `a` and `b` read and 8 lanes written to `dst` at `i`, `i + 8 <= width`.
+    unsafe {
+        let w0 = vdup_n_u16(32768 - f_q15);
+        let w1 = vdup_n_u16(f_q15);
+        while i + 8 <= width {
+            let va = ld(a, i);
+            let vb = ld(b, i);
+            let lo = vshrn_n_u32::<15>(vmlal_u16(
+                vmull_u16(vget_low_u16(va), w0),
+                vget_low_u16(vb),
+                w1,
+            ));
+            let hi = vshrn_n_u32::<15>(vmlal_u16(
+                vmull_u16(vget_high_u16(va), w0),
+                vget_high_u16(vb),
+                w1,
+            ));
+            st(dst, i, vcombine_u16(lo, hi));
+            i += 8;
+        }
+    }
+    i
+}

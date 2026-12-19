@@ -269,3 +269,52 @@ pub(super) fn luma_bins_row(
 ) -> Option<(SimdBackend, usize)> {
     done(unsafe { bayer::luma_bins(rgb, dst, bins, width) })
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rgb8_pair_to_yuv420_rows(
+    top: [&[u8]; 3],
+    bottom: [&[u8]; 3],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized all slices for `width`.
+    done(unsafe {
+        color::rgb8_pair_to_yuv420(top, bottom, y0, y1, u, v, width, c, interleaved)
+    })
+}
+
+pub(super) fn mono_zone_sums(
+    luma: &[u16],
+    width: usize,
+    sat: u16,
+) -> Option<(SimdBackend, usize, [u32; 3])> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized `luma` for `width`.
+    let (done, sums) = unsafe { bayer::mono_zone_sums(luma, width, sat) };
+    (done > 0).then_some((SimdBackend::Neon, done, sums))
+}
+
+pub(super) fn mono_luma_bins_row(
+    luma: &[u16],
+    dst: &mut [u16],
+    bins: u16,
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized slices for `width`.
+    done(unsafe { bayer::mono_luma_bins(luma, dst, bins, width) })
+}
+
+pub(super) fn lsc_lerp_row(
+    a: &[u16],
+    b: &[u16],
+    dst: &mut [u16],
+    f_q15: u16,
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized slices for `width`.
+    done(unsafe { bayer::lsc_lerp(a, b, dst, f_q15, width) })
+}

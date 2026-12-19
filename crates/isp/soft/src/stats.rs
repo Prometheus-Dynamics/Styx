@@ -307,22 +307,15 @@ impl StatsAccum {
         let sat = setup.saturation;
         for zx in 0..zx_count {
             let (c0, c1) = (setup.col_edges[zx], setup.col_edges[zx + 1]);
-            let mut kept_sum = 0u64;
-            let mut n = 0u32;
-            let mut luma_sum = 0u64;
-            for &y in &luma[c0..c1] {
-                let keep = u32::from(y < sat);
-                kept_sum += u64::from(y) * u64::from(keep);
-                n += keep;
-                luma_sum += u64::from(y);
-            }
+            let ([kept_sum, n, luma_sum], _) = simd::mono_zone_sums(&luma[c0..c1], c1 - c0, sat);
             let z = zy * zx_count + zx;
             let acc = &mut self.rgb[z];
+            let kept_sum = u64::from(kept_sum);
             acc[0] += kept_sum;
             acc[1] += kept_sum;
             acc[2] += kept_sum;
             self.count[z] += n;
-            self.luma[z] += luma_sum;
+            self.luma[z] += u64::from(luma_sum);
             self.quads[z] += (c1 - c0) as u32;
         }
         if !self.focus.is_empty() {
@@ -330,11 +323,7 @@ impl StatsAccum {
         }
         let quads = luma.len();
         self.bin_row.resize(quads, 0);
-        let bins = self.bins as u32;
-        assert!(bins <= 4096, "at most 4096 bins");
-        for (d, &y) in self.bin_row[..quads].iter_mut().zip(&luma[..quads]) {
-            *d = ((u32::from(y) * bins) >> 12) as u16;
-        }
+        simd::mono_luma_bins_row(luma, &mut self.bin_row, self.bins as u16, quads);
         self.count_bins(quads);
     }
 

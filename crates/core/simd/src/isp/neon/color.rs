@@ -154,6 +154,75 @@ pub(in crate::isp) unsafe fn rgb_to_uv(
     i
 }
 
+/// Fused 4:2:0 output for two planar 8-bit RGB rows (`rgb_to_y` for both rows + `rgb_to_uv`).
+///
+/// # Safety
+/// NEON must be available (always on AArch64); input rows and `y0`/`y1` hold `width` bytes, and
+/// `u`/`v` hold `width` (if `interleaved`) or `width / 2` bytes.
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::isp) unsafe fn rgb8_pair_to_yuv420(
+    top: [&[u8]; 3],
+    bottom: [&[u8]; 3],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> usize {
+    let mut x = 0;
+    // SAFETY: `x + 16 <= width` keeps 16-byte reads in `top`/`bottom`, 16-byte writes in `y0`/`y1`,
+    // and 16 (interleaved) or 8 byte writes in `u`/`v`.
+    unsafe {
+        let ky = c.y.map(|k| vdup_n_u8(k as u8));
+        let y_off = vdup_n_u8(c.y_offset as u8);
+        let (ku, kv) = (ChromaTerms::new(&c.u), ChromaTerms::new(&c.v));
+        let luma = |px: [uint8x16_t; 3]| {
+            let half = |r: uint8x8_t, g: uint8x8_t, b: uint8x8_t| {
+                let s = vmlal_u8(vmlal_u8(vmull_u8(r, ky[0]), g, ky[1]), b, ky[2]);
+                vqadd_u8(vrshrn_n_u16::<8>(s), y_off)
+            };
+            let lo = half(vget_low_u8(px[0]), vget_low_u8(px[1]), vget_low_u8(px[2]));
+            let hi = half(
+                vget_high_u8(px[0]),
+                vget_high_u8(px[1]),
+                vget_high_u8(px[2]),
+            );
+            vcombine_u8(lo, hi)
+        };
+        while x + 16 <= width {
+            let t = [
+                vld1q_u8(top[0].as_ptr().add(x)),
+                vld1q_u8(top[1].as_ptr().add(x)),
+                vld1q_u8(top[2].as_ptr().add(x)),
+            ];
+            let b = [
+                vld1q_u8(bottom[0].as_ptr().add(x)),
+                vld1q_u8(bottom[1].as_ptr().add(x)),
+                vld1q_u8(bottom[2].as_ptr().add(x)),
+            ];
+            vst1q_u8(y0.as_mut_ptr().add(x), luma(t));
+            vst1q_u8(y1.as_mut_ptr().add(x), luma(b));
+            let mean = [
+                vreinterpretq_s16_u16(vrshrq_n_u16::<2>(vpadalq_u8(vpaddlq_u8(t[0]), b[0]))),
+                vreinterpretq_s16_u16(vrshrq_n_u16::<2>(vpadalq_u8(vpaddlq_u8(t[1]), b[1]))),
+                vreinterpretq_s16_u16(vrshrq_n_u16::<2>(vpadalq_u8(vpaddlq_u8(t[2]), b[2]))),
+            ];
+            let (cu, cv) = (ku.apply(mean), kv.apply(mean));
+            if interleaved {
+                vst2_u8(u.as_mut_ptr().add(x), uint8x8x2_t(cu, cv));
+            } else {
+                vst1_u8(u.as_mut_ptr().add(x / 2), cu);
+                vst1_u8(v.as_mut_ptr().add(x / 2), cv);
+            }
+            x += 16;
+        }
+    }
+    x
+}
+
 /// A row of Q7 chroma coefficients: `128 + ((k0 m0 + k1 m1 + k2 m2 + 64) >> 7)` of 2x2 means,
 /// saturated to 0..255 (as [`super::super::scalar::chroma`]). (Splitting the row by sign into
 /// 8-bit widening multiplies measured slower on the Cortex-A76 than these 16-bit ones.)
