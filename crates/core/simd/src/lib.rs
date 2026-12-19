@@ -242,19 +242,30 @@ pub fn has_neon32() -> bool {
         target_arch = "arm",
         target_os = "linux"
     ))]
-    if neon32::available() {
-        return true;
+    {
+        neon32::available()
     }
-    false
+    #[cfg(not(all(
+        feature = "neon",
+        feature = "std",
+        target_arch = "arm",
+        target_os = "linux"
+    )))]
+    {
+        false
+    }
 }
 
 /// Whether RISC-V vector leaves run on this CPU (always false on other targets).
 pub fn has_rvv() -> bool {
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
-    if rvv::available() {
-        return true;
+    {
+        rvv::available()
     }
-    false
+    #[cfg(not(all(feature = "rvv", target_arch = "riscv64", target_os = "linux")))]
+    {
+        false
+    }
 }
 
 /// The first compiled-in backend leaf's result: `Some((backend, pixels done))` when it handled a

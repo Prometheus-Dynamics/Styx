@@ -23,12 +23,14 @@ const RCP_HI: [u8; 16] = rcp_bytes(8);
 
 #[inline(always)]
 unsafe fn widen(v: uint8x8_t) -> int16x8_t {
+    // SAFETY: register-only NEON vector instruction; NEON enabled by caller.
     unsafe { vreinterpretq_s16_u16(vmovl_u8(v)) }
 }
 
 /// `(d k + 128) >> 8` in 16 bits (the result must fit).
 #[inline(always)]
 unsafe fn scale_q8(d: int16x8_t, k: i16) -> int16x8_t {
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
     unsafe {
         vcombine_s16(
             vrshrn_n_s32::<8>(vmull_n_s16(vget_low_s16(d), k)),
@@ -41,6 +43,7 @@ unsafe fn scale_q8(d: int16x8_t, k: i16) -> int16x8_t {
 /// `i16`: saturating it gives 127 + 128 = 255, which the clamp would.
 #[inline(always)]
 unsafe fn chroma_lane(px: [int16x8_t; 3], k: [i16; 3]) -> uint8x8_t {
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
     unsafe {
         let s = vaddq_s16(
             vaddq_s16(vmulq_n_s16(px[0], k[0]), vmulq_n_s16(px[1], k[1])),
@@ -164,6 +167,7 @@ unsafe fn sigma(rows: [&[u8]; 3], dst: &mut [u8], table: &[u16; 256], s: i16) ->
 /// from `x`, and the samples of the middle row at `x + 1`.
 #[inline(always)]
 unsafe fn binomial(rows: [&[u8]; 3], x: usize) -> (int16x8_t, int16x8_t) {
+    // SAFETY: `x + 8 <= width` and each row holds `width + 2` bytes (`x + at + 8 <= width + 2`).
     unsafe {
         let column = |at: usize| {
             let m = vld1_u8(rows[1].as_ptr().add(x + at));
@@ -228,6 +232,7 @@ pub(in crate::isp) fn rgb_to_planes_row(
     cr: &mut [u8],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; `rgb_to_planes` bounds-checks `x + 8 <= width`.
     done(unsafe { rgb_to_planes(rgb, y, cb, cr, width) })
 }
 
@@ -236,6 +241,7 @@ pub(in crate::isp) fn planes_to_rgb_row(
     rgb: [&mut [u8]; 3],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; `planes_to_rgb` bounds-checks `x + 8 <= width`.
     done(unsafe { planes_to_rgb(planes, rgb, width) })
 }
 
@@ -245,6 +251,7 @@ pub(in crate::isp) fn sigma_row(
     table: &[u16; 256],
     s: i16,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; `rows` hold `dst.len() + 2` bytes per dispatcher contract.
     done(unsafe { sigma(rows, dst, table, s) })
 }
 
@@ -254,6 +261,7 @@ pub(in crate::isp) fn chroma_row(
     t: i16,
     s: i16,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; `rows` hold `dst.len() + 2` bytes per dispatcher contract.
     done(unsafe { chroma(rows, dst, t, s) })
 }
 
@@ -264,5 +272,6 @@ pub(in crate::isp) fn sharpen_row(
     thr: i16,
     limit: i16,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; `rows` hold `dst.len() + 2` bytes per dispatcher contract.
     done(unsafe { sharpen(rows, dst, amount, thr, limit) })
 }

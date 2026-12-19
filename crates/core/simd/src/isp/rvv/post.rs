@@ -341,6 +341,7 @@ pub(in crate::isp) fn rgb_to_planes_row(
     cr: &mut [u8],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and slices hold `width` pixels.
     run(width, || unsafe { rgb_to_planes(rgb, y, cb, cr, width) })
 }
 
@@ -349,6 +350,7 @@ pub(in crate::isp) fn planes_to_rgb_row(
     rgb: [&mut [u8]; 3],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and slices hold `width` pixels.
     run(width, || unsafe { planes_to_rgb(planes, rgb, width) })
 }
 
@@ -358,6 +360,7 @@ pub(in crate::isp) fn sigma_row(
     table: &[u16; 256],
     s: i16,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and `rows` hold `dst.len() + 2` bytes.
     run(dst.len(), || unsafe { sigma(rows, dst, table, s) })
 }
 
@@ -367,6 +370,7 @@ pub(in crate::isp) fn chroma_row(
     t: i16,
     s: i16,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and `rows` hold `dst.len() + 2` bytes.
     run(dst.len(), || unsafe { chroma(rows, dst, t, s) })
 }
 
@@ -377,6 +381,7 @@ pub(in crate::isp) fn sharpen_row(
     thr: i16,
     limit: i16,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and `rows` hold `dst.len() + 2` bytes.
     run(dst.len(), || unsafe {
         sharpen(rows, dst, amount, thr, limit)
     })

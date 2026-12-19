@@ -160,11 +160,14 @@ pub(super) fn emit(out: &mut ColourOut, width: usize, strip: impl Fn(usize, usiz
         ColourOut::PlanesLuma(p, y, c) => {
             let p = p.each_mut().map(|p| p.as_mut_ptr());
             let y = y.as_mut_ptr();
-            strips(width, |x, left| unsafe {
-                let n = strip(x, left, Dst::Planes(p.map(|q| q.wrapping_add(x))));
-                let planes = p.map(|q| core::slice::from_raw_parts(q.add(x), n));
-                color::rgb_to_y(planes, core::slice::from_raw_parts_mut(y.add(x), n), n, c);
-                n
+            strips(width, |x, left| {
+                // SAFETY: `strips` guarantees `x + left <= width` and RVV Zvfh is enabled by caller.
+                unsafe {
+                    let n = strip(x, left, Dst::Planes(p.map(|q| q.wrapping_add(x))));
+                    let planes = p.map(|q| core::slice::from_raw_parts(q.add(x), n));
+                    color::rgb_to_y(planes, core::slice::from_raw_parts_mut(y.add(x), n), n, c);
+                    n
+                }
             })
         }
         ColourOut::LumaChroma(p, y, ch, c) => {
@@ -173,35 +176,38 @@ pub(super) fn emit(out: &mut ColourOut, width: usize, strip: impl Fn(usize, usiz
             let top = ch.top.map(|t| t.as_ptr());
             let u = ch.u.as_mut_ptr();
             let v = ch.v.as_mut().map(|v| v.as_mut_ptr());
-            strips(width, |x, left| unsafe {
-                let n = strip(x, left, Dst::Planes(p.map(|q| q.wrapping_add(x))));
-                let pairs = n / 2;
-                let planes = p.map(|q| core::slice::from_raw_parts(q.add(x), n));
-                color::rgb_to_y(planes, core::slice::from_raw_parts_mut(y.add(x), n), n, c);
-                // The pair's chroma: the first row's planes and this row's, from `x`.
-                let tops = top.map(|t| core::slice::from_raw_parts(t.add(x), 2 * pairs));
-                let bottoms = planes.map(|q| &q[..2 * pairs]);
-                match v {
-                    None => color::rgb_to_uv(
-                        tops,
-                        bottoms,
-                        core::slice::from_raw_parts_mut(u.add(x), 2 * pairs),
-                        &mut [],
-                        pairs,
-                        c,
-                        true,
-                    ),
-                    Some(v) => color::rgb_to_uv(
-                        tops,
-                        bottoms,
-                        core::slice::from_raw_parts_mut(u.add(x / 2), pairs),
-                        core::slice::from_raw_parts_mut(v.add(x / 2), pairs),
-                        pairs,
-                        c,
-                        false,
-                    ),
+            strips(width, |x, left| {
+                // SAFETY: `strips` guarantees `x + left <= width` and RVV Zvfh is enabled by caller.
+                unsafe {
+                    let n = strip(x, left, Dst::Planes(p.map(|q| q.wrapping_add(x))));
+                    let pairs = n / 2;
+                    let planes = p.map(|q| core::slice::from_raw_parts(q.add(x), n));
+                    color::rgb_to_y(planes, core::slice::from_raw_parts_mut(y.add(x), n), n, c);
+                    // The pair's chroma: the first row's planes and this row's, from `x`.
+                    let tops = top.map(|t| core::slice::from_raw_parts(t.add(x), 2 * pairs));
+                    let bottoms = planes.map(|q| &q[..2 * pairs]);
+                    match v {
+                        None => color::rgb_to_uv(
+                            tops,
+                            bottoms,
+                            core::slice::from_raw_parts_mut(u.add(x), 2 * pairs),
+                            &mut [],
+                            pairs,
+                            c,
+                            true,
+                        ),
+                        Some(v) => color::rgb_to_uv(
+                            tops,
+                            bottoms,
+                            core::slice::from_raw_parts_mut(u.add(x / 2), pairs),
+                            core::slice::from_raw_parts_mut(v.add(x / 2), pairs),
+                            pairs,
+                            c,
+                            false,
+                        ),
+                    }
+                    n
                 }
-                n
             })
         }
     }
@@ -223,7 +229,9 @@ pub(in crate::isp) unsafe fn front(
     };
     let [b0, b1] = black.map(usize::from);
     let [g0, g1] = gain.map(usize::from);
-    strips(width, |i, left| unsafe {
+    strips(width, |i, left| {
+        // SAFETY: `strips` ensures `i + left <= width` and RVV Zvfh is enabled by caller.
+        unsafe {
         rvvh!([
             "vsetvli {n}, {left}, e16, m1, ta, ma",
             "vid.v v4",
@@ -263,6 +271,7 @@ pub(in crate::isp) unsafe fn front(
             magic = in(reg) usize::from(0x6400u16),
             hmax = in(reg) usize::from(H_MAX),
         )
+        }
     });
     width
 }
@@ -301,7 +310,9 @@ pub(in crate::isp) unsafe fn luma(
     let [up, cur, dn] = rows.map(|r| r.as_ptr());
     let out = dst.as_mut_ptr();
     let (tb, ts) = (tone.base.as_ptr(), tone.slope.as_ptr());
-    strips(width, |x, left| unsafe {
+    strips(width, |x, left| {
+        // SAFETY: `strips` ensures `x + left <= width` and RVV Zvfh is enabled by caller.
+        unsafe {
         rvvh!([
             "vsetvli {n}, {left}, e16, m1, ta, ma",
             "vmv.v.x v21, {quarter}",
@@ -355,6 +366,7 @@ pub(in crate::isp) unsafe fn luma(
             half = in(reg) usize::from(H_HALF),
             h16 = in(reg) usize::from(H_16),
         )
+        }
     });
     width
 }
@@ -371,7 +383,9 @@ pub(in crate::isp) unsafe fn quad_luma(
     let (top, bottom) = (top.as_ptr(), bottom.as_ptr());
     let out = dst.as_mut_ptr();
     let (tb, ts) = (tone.base.as_ptr(), tone.slope.as_ptr());
-    strips(width, |i, left| unsafe {
+    strips(width, |i, left| {
+        // SAFETY: `strips` ensures `i + left <= width` and RVV Zvfh is enabled by caller.
+        unsafe {
         rvvh!([
             "vsetvli {n}, {left}, e16, m1, ta, ma",
             "vlseg2e16.v v17, ({top})",
@@ -397,6 +411,7 @@ pub(in crate::isp) unsafe fn quad_luma(
             quarter = in(reg) usize::from(H_QUARTER),
             h16 = in(reg) usize::from(H_16),
         )
+        }
     });
     width
 }
@@ -414,7 +429,9 @@ pub(in crate::isp) unsafe fn quad_stats(
     let pos = quad_positions(pattern);
     let (top, bottom) = (top.as_ptr(), bottom.as_ptr());
     let outs = out.map(|o| o.as_mut_ptr());
-    strips(width, |i, left| unsafe {
+    strips(width, |i, left| {
+        // SAFETY: `strips` ensures `i + left <= width` and RVV Zvfh is enabled by caller.
+        unsafe {
         let [pr, pg1, pg2, pb] = quad_ptrs(top, bottom, i, pos);
         let o = outs.map(|o| o.wrapping_add(i));
         rvvh!([
@@ -453,6 +470,7 @@ pub(in crate::isp) unsafe fn quad_stats(
             o1 = in(reg) o[1],
             o2 = in(reg) o[2],
         )
+        }
     });
     width
 }
@@ -476,7 +494,9 @@ pub(super) fn quad_ptrs(
 /// for the finite values and infinities the tables hold.
 pub(in crate::isp) unsafe fn from_f32(src: &[f32], dst: &mut [u16]) -> usize {
     let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
-    strips(src.len(), |i, left| unsafe {
+    strips(src.len(), |i, left| {
+        // SAFETY: `strips` ensures `i + left <= src.len()` and RVV Zvfh is enabled by caller.
+        unsafe {
         rvvh!([
             "vsetvli {n}, {left}, e32, m2, ta, ma",
             "vle32.v v4, ({s})",
@@ -488,6 +508,7 @@ pub(in crate::isp) unsafe fn from_f32(src: &[f32], dst: &mut [u16]) -> usize {
             s = in(reg) s.wrapping_add(i),
             d = in(reg) d.wrapping_add(i),
         )
+        }
     });
     src.len()
 }

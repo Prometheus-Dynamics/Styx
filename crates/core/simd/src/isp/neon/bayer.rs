@@ -21,11 +21,13 @@ unsafe fn st(p: &mut [u16], i: usize, v: uint16x8_t) {
 /// A 16-bit pair `(lo, hi)` in every 32-bit lane.
 #[inline(always)]
 unsafe fn pair(lo: u16, hi: u16) -> uint16x8_t {
+    // SAFETY: register-only NEON vector instruction; NEON enabled by caller.
     unsafe { vreinterpretq_u16_u32(vdupq_n_u32(lo as u32 | (hi as u32) << 16)) }
 }
 
 #[inline(always)]
 unsafe fn green_mask(kind: RowKind) -> uint16x8_t {
+    // SAFETY: register-only NEON vector instruction via `pair`; NEON enabled by caller.
     unsafe {
         if kind.green_even {
             pair(0xFFFF, 0)
@@ -184,6 +186,7 @@ pub(in crate::isp) unsafe fn front(
 
 #[inline]
 #[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn front_raw10_8(
     v: uint8x16_t,
     hi_t: uint8x16_t,
@@ -318,6 +321,7 @@ pub(in crate::isp) unsafe fn demosaic_bilinear(
 /// `clamp((a0 wa0 + a1 wa1 + b0 wb0 + b1 wb1 + 8) >> 4, 0, 4095)` in 32 bits.
 #[inline(always)]
 unsafe fn mix(a: [uint16x8_t; 2], wa: [i16; 2], b: [uint16x8_t; 2], wb: [i16; 2]) -> uint16x8_t {
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
     unsafe {
         let s = |v: uint16x8_t| vreinterpretq_s16_u16(v);
         let half = |lo: bool| {
@@ -418,12 +422,14 @@ unsafe fn pick(
     b: uint16x8_t,
     mean: uint16x8_t,
 ) -> uint16x8_t {
+    // SAFETY: register-only NEON vector instruction; NEON enabled by caller.
     unsafe { vbslq_u16(lt, a, vbslq_u16(gt, b, mean)) }
 }
 
 /// Quarter units (signed) to a sample: `clamp((v + 2) >> 2, 0, 4095)`.
 #[inline(always)]
 unsafe fn quarter(v: int16x8_t) -> uint16x8_t {
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
     unsafe {
         let q = vrshrq_n_s16::<2>(v);
         vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(q, vdupq_n_s16(0)), vdupq_n_s16(4095)))
@@ -600,11 +606,13 @@ pub(in crate::isp) unsafe fn bayer_luma_u8(
     let m = dst.len();
     let mut i = 0;
     // The column sum of 8 lanes starting at column `c`: up + 2 cur + dn, in 16 bits.
-    // SAFETY (for every load below): as the function's contract, `c + 8 <= base + m + 1`.
-    let col = |row_up: *const u8, row_cur: *const u8, row_dn: *const u8, c: usize| unsafe {
-        let two = vdup_n_u8(2);
-        let acc = vaddl_u8(vld1_u8(row_up.add(c)), vld1_u8(row_dn.add(c)));
-        vmlal_u8(acc, vld1_u8(row_cur.add(c)), two)
+    let col = |row_up: *const u8, row_cur: *const u8, row_dn: *const u8, c: usize| {
+        // SAFETY: as the function's contract, `c + 8 <= base + m + 1`, so all loads are in bounds.
+        unsafe {
+            let two = vdup_n_u8(2);
+            let acc = vaddl_u8(vld1_u8(row_up.add(c)), vld1_u8(row_dn.add(c)));
+            vmlal_u8(acc, vld1_u8(row_cur.add(c)), two)
+        }
     };
     // SAFETY: see above; the pointers are into `up`, `cur` and `dn`, which have `width` bytes.
     unsafe {

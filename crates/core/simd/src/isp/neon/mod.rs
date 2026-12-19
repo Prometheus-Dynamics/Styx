@@ -22,6 +22,7 @@ pub(super) fn unpack_raw10_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `src` and `dst` for `width`.
     done(unsafe { bayer::unpack(src, dst, width, false) })
 }
 
@@ -58,6 +59,7 @@ pub(super) fn unpack_raw12_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `src` and `dst` for `width`.
     done(unsafe { bayer::unpack(src, dst, width, true) })
 }
 
@@ -68,6 +70,7 @@ pub(super) fn front_row(
     shift: u32,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `row` and `gains` for `width`.
     done(unsafe { bayer::front(row, black, gains, shift, width) })
 }
 
@@ -88,6 +91,7 @@ pub(super) fn demosaic_bilinear_row(
     width: usize,
     kind: RowKind,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized all slices for `width`.
     done(unsafe { bayer::demosaic_bilinear(rows, out, width, kind) })
 }
 
@@ -97,6 +101,7 @@ pub(super) fn demosaic_mhc_row(
     width: usize,
     kind: RowKind,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized all slices for `width`.
     done(unsafe { bayer::demosaic_mhc(rows, out, width, kind) })
 }
 
@@ -106,6 +111,7 @@ pub(super) fn demosaic_edge_row(
     width: usize,
     kind: RowKind,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized all slices for `width`.
     done(unsafe { bayer::demosaic_edge(rows, out, width, kind) })
 }
 
@@ -114,6 +120,7 @@ pub(super) fn bayer_luma_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized all slices for `width`.
     done(unsafe { bayer::bayer_luma(rows, dst, width) })
 }
 
@@ -122,6 +129,7 @@ pub(super) fn bayer_luma_u8_row(
     base: usize,
     dst: &mut [u16],
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized interior columns for `dst`.
     done(unsafe { bayer::bayer_luma_u8(rows, base, dst) })
 }
 
@@ -131,6 +139,7 @@ pub(super) fn quad_luma_u8_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized all slices for `width`.
     done(unsafe { bayer::quad_luma_u8(top, bottom, dst, width) })
 }
 
@@ -141,6 +150,7 @@ pub(super) fn quad_rgb_row(
     width: usize,
     pattern: CfaOrder,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized all slices for `width`.
     done(unsafe { bayer::quad_rgb(top, bottom, out, width, pattern) })
 }
 
@@ -150,6 +160,7 @@ pub(super) fn quad_luma_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized all slices for `width`.
     done(unsafe { bayer::quad_luma(top, bottom, dst, width) })
 }
 
@@ -158,6 +169,7 @@ pub(super) fn ccm_row(
     m: &[i16; 9],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `planes` for `width`.
     done(unsafe { color::ccm(planes, m, width) })
 }
 
@@ -166,6 +178,7 @@ pub(super) fn narrow_row(
     dst: &mut [u8],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `src` and `dst` for `width`.
     done(unsafe { color::narrow(src, dst, width) })
 }
 
@@ -175,6 +188,7 @@ pub(super) fn lut_row(
     lut: &super::ToneLut,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `src` and `dst` for `width`.
     done(unsafe { color::lut(src, dst, lut.full(), width) })
 }
 
@@ -184,6 +198,7 @@ pub(super) fn poly_row(
     poly: &super::poly::PolyTone,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `src` and `dst` for `width`.
     done(unsafe { color::poly(src, dst, &poly.c, width) })
 }
 
@@ -192,6 +207,7 @@ pub(super) fn interleave_rgb_row(
     dst: &mut [u8],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `planes` and `dst` for `width`.
     done(unsafe { color::interleave_rgb(planes, dst, width) })
 }
 
@@ -201,6 +217,7 @@ pub(super) fn rgb_to_y_row(
     width: usize,
     c: &YuvCoeffs,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `planes` and `dst` for `width`.
     done(unsafe { color::rgb_to_y(planes, dst, width, c) })
 }
 
@@ -215,6 +232,7 @@ pub(super) fn rgb_to_uv_row(
     c: &YuvCoeffs,
     interleaved: bool,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized all slices for `width`.
     done(unsafe { color::rgb_to_uv(top, bottom, u, v, width, c, interleaved) })
 }
 
@@ -257,6 +275,7 @@ pub(super) fn zone_sums(
     width: usize,
     sat: u16,
 ) -> Option<(SimdBackend, usize, [u32; 5])> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `rgb` for `width`.
     let (done, sums) = unsafe { bayer::zone_sums(rgb, width, sat) };
     (done > 0).then_some((SimdBackend::Neon, done, sums))
 }
@@ -267,6 +286,7 @@ pub(super) fn luma_bins_row(
     bins: u16,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `rgb` and `dst` for `width`.
     done(unsafe { bayer::luma_bins(rgb, dst, bins, width) })
 }
 

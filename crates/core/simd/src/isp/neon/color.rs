@@ -35,6 +35,7 @@ pub(in crate::isp) unsafe fn ccm(planes: [&mut [u16]; 3], m: &[i16; 9], width: u
 /// One output channel: rounding doubling high-half products, saturating sums, clamped.
 #[inline(always)]
 unsafe fn ccm_out(px: [int16x8_t; 3], k: &[i16], lo: int16x8_t, hi: int16x8_t) -> uint16x8_t {
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
     unsafe {
         let s = vqaddq_s16(
             vqaddq_s16(vqrdmulhq_n_s16(px[0], k[0]), vqrdmulhq_n_s16(px[1], k[1])),
@@ -237,6 +238,7 @@ impl ChromaTerms {
     /// Eight chroma samples of the 2x2 means `m`.
     #[inline(always)]
     pub(in crate::isp) unsafe fn apply(&self, m: [int16x8_t; 3]) -> uint8x8_t {
+        // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
         unsafe {
             let k = &self.0;
             let s = vmlaq_n_s16(vmlaq_n_s16(vmulq_n_s16(m[0], k[0]), m[1], k[1]), m[2], k[2]);
@@ -248,6 +250,7 @@ impl ChromaTerms {
 /// Eight table bytes for the clamped samples of `v` (four per 64-bit half), as one word.
 #[inline(always)]
 pub(in crate::isp) unsafe fn lut8(lut: &[u8; 4096], v: uint16x8_t) -> u64 {
+    // SAFETY: `v` is clamped to `<= 4095`, so every index into `lut` (`&[u8; 4096]`) is in bounds.
     unsafe {
         let v = vminq_u16(v, vdupq_n_u16(4095));
         let (a, b) = (

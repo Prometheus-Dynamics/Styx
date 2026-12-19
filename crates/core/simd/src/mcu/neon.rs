@@ -68,6 +68,9 @@ unsafe fn transpose_u16_8x8(r: [uint16x8_t; 8]) -> [uint16x8_t; 8] {
     ]
 }
 
+type ScalarRotateTile =
+    fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize);
+
 /// # Safety
 /// NEON must be available (AArch64 baseline); slices must satisfy the band bounds.
 #[target_feature(enable = "neon")]
@@ -79,7 +82,7 @@ pub(crate) unsafe fn rotate90_cw_r8_band_neon(
     dst_band: &mut [u8],
     dst_stride: usize,
     y_range: Range<usize>,
-    scalar_tile: fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize),
+    scalar_tile: ScalarRotateTile,
 ) {
     let start = y_range.start;
     let end = y_range.end;
@@ -136,7 +139,7 @@ pub(crate) unsafe fn rotate270_ccw_r8_band_neon(
     dst_band: &mut [u8],
     dst_stride: usize,
     y_range: Range<usize>,
-    scalar_tile: fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize),
+    scalar_tile: ScalarRotateTile,
 ) {
     let start = y_range.start;
     let end = y_range.end;
@@ -192,7 +195,7 @@ pub(crate) unsafe fn rotate90_cw_rgb565_band_neon(
     dst_band: &mut [u8],
     dst_stride: usize,
     y_range: Range<usize>,
-    scalar_tile: fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize),
+    scalar_tile: ScalarRotateTile,
 ) {
     let start = y_range.start;
     let end = y_range.end;
@@ -251,7 +254,7 @@ pub(crate) unsafe fn rotate270_ccw_rgb565_band_neon(
     dst_band: &mut [u8],
     dst_stride: usize,
     y_range: Range<usize>,
-    scalar_tile: fn(&[u8], usize, usize, usize, &mut [u8], usize, usize, usize, usize, usize),
+    scalar_tile: ScalarRotateTile,
 ) {
     let start = y_range.start;
     let end = y_range.end;

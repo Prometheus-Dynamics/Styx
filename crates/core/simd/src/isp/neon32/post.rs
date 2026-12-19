@@ -340,6 +340,7 @@ pub(in crate::isp) fn rgb_to_planes_row(
     cr: &mut [u8],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe { rgb_to_planes(rgb, y, cb, cr, n) })
 }
 
@@ -348,6 +349,7 @@ pub(in crate::isp) fn planes_to_rgb_row(
     rgb: [&mut [u8]; 3],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe { planes_to_rgb(planes, rgb, n) })
 }
 
@@ -366,6 +368,7 @@ pub(in crate::isp) fn sigma_row(
                 *l = table[usize::from(rows[1][x + 1 + i])];
             }
             let at = rows.map(|r| r[x..].as_ptr());
+            // SAFETY: `blocks` checks NEON and `x + 8 <= dst.len()`, with `rows` sized `dst.len() + 2`.
             unsafe { sigma_step(at, dst[x..].as_mut_ptr(), &lanes, s, &tables) };
         }
     })
@@ -377,6 +380,7 @@ pub(in crate::isp) fn chroma_row(
     t: i16,
     s: i16,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `dst.len()`.
     blocks(dst.len(), 8, |n| unsafe { chroma(rows, dst, t, s, n) })
 }
 
@@ -387,6 +391,7 @@ pub(in crate::isp) fn sharpen_row(
     thr: i16,
     limit: i16,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `dst.len()`.
     blocks(dst.len(), 8, |n| unsafe {
         sharpen(rows, dst, amount, thr, limit, n)
     })

@@ -42,11 +42,8 @@ fn colour_rows_match_the_per_pixel_oracle() {
             let backend = rgb_ycc420_rows(
                 &top, &bottom, &mut yt, &mut yb, &mut cb, &mut cr, width, layout,
             );
-            let leaf = match strongest_backend() {
-                SimdBackend::Neon => cfg!(target_arch = "aarch64"),
-                SimdBackend::X86Avx2 => true,
-                _ => false,
-            };
+            let leaf = (cfg!(target_arch = "aarch64") && strongest_backend() == SimdBackend::Neon)
+                || strongest_backend() == SimdBackend::X86Avx2;
             if leaf && width >= 16 {
                 assert_eq!(backend, strongest_backend(), "{layout:?} width {width}");
             }

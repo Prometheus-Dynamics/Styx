@@ -16,8 +16,9 @@ use crate::isp::YuvCoeffs;
 pub(super) unsafe fn ccm(planes: [&mut [u16]; 3], m: &[i16; 9], width: usize) {
     let [r, g, b] = planes.map(<[u16]>::as_mut_ptr);
     let m = m.as_ptr();
-    // SAFETY (each strip): `n <= left` pixels after `i` remain in every plane.
-    strips(width, |i, left| unsafe {
+    strips(width, |i, left| {
+        // SAFETY: `n <= left` pixels after `i` remain in every plane; RVV enabled by caller.
+        unsafe {
         rvv!([
             "csrwi vxrm, 0",
             "vsetvli {n}, {left}, e16, m2, ta, ma",
@@ -63,6 +64,7 @@ pub(super) unsafe fn ccm(planes: [&mut [u16]; 3], m: &[i16; 9], width: usize) {
             "vse16.v v12, ({b})",
         ], left = in(reg) left, r = in(reg) r.add(i), g = in(reg) g.add(i), b = in(reg) b.add(i),
            m = in(reg) m, k = out(reg) _)
+        }
     });
 }
 

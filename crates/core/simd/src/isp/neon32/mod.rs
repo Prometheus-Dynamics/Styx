@@ -60,6 +60,7 @@ pub(super) fn unpack_raw10_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe { bayer::unpack(src, dst, n, false) })
 }
 
@@ -93,6 +94,7 @@ pub(super) fn unpack_raw12_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe { bayer::unpack(src, dst, n, true) })
 }
 
@@ -103,6 +105,7 @@ pub(super) fn front_row(
     shift: u32,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe {
         bayer::front(row, black, gains, shift, n)
     })
@@ -124,6 +127,7 @@ pub(super) fn demosaic_bilinear_row(
     width: usize,
     kind: RowKind,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe {
         bayer::demosaic_bilinear(rows, out, n, kind)
     })
@@ -135,6 +139,7 @@ pub(super) fn demosaic_mhc_row(
     width: usize,
     kind: RowKind,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe {
         bayer::demosaic_mhc(rows, out, n, kind)
     })
@@ -146,6 +151,7 @@ pub(super) fn demosaic_edge_row(
     width: usize,
     kind: RowKind,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe {
         bayer::demosaic_edge(rows, out, n, kind)
     })
@@ -156,6 +162,7 @@ pub(super) fn bayer_luma_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe { bayer::bayer_luma(rows, dst, n) })
 }
 
@@ -166,6 +173,7 @@ pub(super) fn quad_rgb_row(
     width: usize,
     pattern: CfaOrder,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe {
         bayer::quad_rgb(top, bottom, out, n, pattern)
     })
@@ -177,6 +185,7 @@ pub(super) fn quad_luma_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe {
         bayer::quad_luma(top, bottom, dst, n)
     })
@@ -187,6 +196,7 @@ pub(super) fn ccm_row(
     m: &[i16; 9],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe { color::ccm(planes, m, n) })
 }
 
@@ -195,6 +205,7 @@ pub(super) fn narrow_row(
     dst: &mut [u8],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 16 pixels within `width`.
     blocks(width, 16, |n| unsafe { color::narrow(src, dst, n) })
 }
 
@@ -204,6 +215,7 @@ pub(super) fn lut_row(
     lut: &super::ToneLut,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe { color::lut(src, dst, lut.full(), n) })
 }
 
@@ -213,6 +225,7 @@ pub(super) fn poly_row(
     poly: &super::poly::PolyTone,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe { color::poly(src, dst, &poly.c, n) })
 }
 
@@ -221,6 +234,7 @@ pub(super) fn interleave_rgb_row(
     dst: &mut [u8],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 16 pixels within `width`.
     blocks(width, 16, |n| unsafe {
         color::interleave_rgb(planes, dst, n)
     })
@@ -232,6 +246,7 @@ pub(super) fn rgb_to_y_row(
     width: usize,
     c: &YuvCoeffs,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 16 pixels within `width`.
     blocks(width, 16, |n| unsafe { color::rgb_to_y(planes, dst, n, c) })
 }
 
@@ -246,6 +261,7 @@ pub(super) fn rgb_to_uv_row(
     c: &YuvCoeffs,
     interleaved: bool,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe {
         color::rgb_to_uv(top, bottom, u, v, n, c, interleaved)
     })
@@ -276,6 +292,7 @@ pub(super) fn zone_sums(
 ) -> Option<(SimdBackend, usize, [u32; 5])> {
     let mut sums = [0; 5];
     blocks(width, 8, |n| {
+        // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
         sums = unsafe { bayer::zone_sums(rgb, n, sat) }
     })
     .map(|(backend, done)| (backend, done, sums))
@@ -287,6 +304,7 @@ pub(super) fn luma_bins_row(
     bins: u16,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `blocks` checks NEON and bounds `n` steps of 8 pixels within `width`.
     blocks(width, 8, |n| unsafe { bayer::luma_bins(rgb, dst, bins, n) })
 }
 

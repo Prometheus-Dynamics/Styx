@@ -22,12 +22,14 @@ unsafe fn ld(p: &[u16], i: usize) -> float16x8_t {
 
 #[inline(always)]
 unsafe fn splat(bits: u16) -> float16x8_t {
+    // SAFETY: register-only NEON vector instruction; NEON enabled by caller.
     unsafe { vreinterpretq_f16_u16(vdupq_n_u16(bits)) }
 }
 
 /// `(even, odd)` in every pair of lanes.
 #[inline(always)]
 unsafe fn pair(even: u16, odd: u16) -> float16x8_t {
+    // SAFETY: register-only NEON vector instruction; NEON enabled by caller.
     unsafe { vreinterpretq_f16_u32(vdupq_n_u32(u32::from(even) | u32::from(odd) << 16)) }
 }
 
@@ -75,6 +77,7 @@ impl Tables {
     /// 16.0.
     #[inline(always)]
     unsafe fn apply(&self, a: float16x8_t, b: float16x8_t) -> uint8x16_t {
+        // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
         unsafe {
             let (a, b) = (vreinterpretq_u8_f16(a), vreinterpretq_u8_f16(b));
             let idx = vqsubq_u8(vuzp2q_u8(a, b), vdupq_n_u8(HalfTone::FIRST));
@@ -96,6 +99,7 @@ impl Tables {
 /// Luma of sixteen pixels, as `color::rgb_to_y`.
 #[inline(always)]
 unsafe fn luma16(rgb: [uint8x16_t; 3], c: &YuvCoeffs) -> uint8x16_t {
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
     unsafe {
         let k = c.y.map(|k| vdup_n_u8(k as u8));
         let off = vdup_n_u8(c.y_offset as u8);
@@ -386,6 +390,7 @@ pub(in crate::isp) unsafe fn colour(
 /// R, mean G, B of the 8 quads whose top-left samples are `t` (even, odd) and `b`.
 #[inline(always)]
 unsafe fn quad8(t: uint16x8x2_t, b: uint16x8x2_t, pos: [usize; 4]) -> [float16x8_t; 3] {
+    // SAFETY: register-only NEON vector instructions; NEON + fp16 enabled by caller.
     unsafe {
         let q = [t.0, t.1, b.0, b.1].map(|v| vreinterpretq_f16_u16(v));
         [

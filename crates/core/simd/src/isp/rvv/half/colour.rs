@@ -20,9 +20,11 @@ pub(in crate::isp) unsafe fn colour(
     let coef = cc.c.as_ptr().cast::<u16>();
     let ge = usize::from(cc.green_even);
     let (tb, ts) = (tone.base.as_ptr(), tone.slope.as_ptr());
-    emit(out, width, |x, left, dst| unsafe {
-        let (o, pk) = dst.ops();
-        rvvh!([
+    emit(out, width, |x, left, dst| {
+        // SAFETY: `emit` ensures `x + left <= width` and RVV Zvfh is active.
+        unsafe {
+            let (o, pk) = dst.ops();
+            rvvh!([
             "vsetvli {n}, {left}, e16, m1, ta, ma",
             // Lane parity in v30; v0 = odd lanes, for the coefficients of each parity.
             "vid.v v30",
@@ -139,6 +141,7 @@ pub(in crate::isp) unsafe fn colour(
             t = out(reg) _,
             u = out(reg) _,
         )
+        }
     });
     width
 }
@@ -158,10 +161,12 @@ pub(in crate::isp) unsafe fn quad_colour(
     let (top, bottom) = (top.as_ptr(), bottom.as_ptr());
     let m = m.as_ptr();
     let (tb, ts) = (tone.base.as_ptr(), tone.slope.as_ptr());
-    emit(out, width, |i, left, dst| unsafe {
-        let [pr, pg1, pg2, pb] = quad_ptrs(top, bottom, i, pos);
-        let (o, pk) = dst.ops();
-        rvvh!([
+    emit(out, width, |i, left, dst| {
+        // SAFETY: `emit` ensures `i + left <= width` and RVV Zvfh is active.
+        unsafe {
+            let [pr, pg1, pg2, pb] = quad_ptrs(top, bottom, i, pos);
+            let (o, pk) = dst.ops();
+            rvvh!([
             "vsetvli {n}, {left}, e16, m1, ta, ma",
             // R (v17), G (v18: mean of the two greens), B (v20), one quad per lane.
             "vlse16.v v17, ({pr}), {s4}",
@@ -233,6 +238,7 @@ pub(in crate::isp) unsafe fn quad_colour(
             h16 = in(reg) usize::from(H_16),
             t = out(reg) _,
         )
+        }
     });
     width
 }

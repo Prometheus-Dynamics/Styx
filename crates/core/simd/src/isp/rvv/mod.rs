@@ -88,6 +88,7 @@ pub(super) fn unpack_raw10_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and slices hold `width / 4` RAW10 groups.
     run(width / 4 * 4, || unsafe {
         bayer::unpack_raw10(src, dst, width / 4)
     })
@@ -123,6 +124,7 @@ pub(super) fn unpack_raw12_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and slices hold `width / 2` RAW12 pairs.
     run(width / 2 * 2, || unsafe {
         bayer::unpack_raw12(src, dst, width / 2)
     })
@@ -135,6 +137,7 @@ pub(super) fn front_row(
     shift: u32,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and slices hold `width / 2` pairs.
     run(width / 2 * 2, || unsafe {
         bayer::front(row, black, gains, shift, width / 2)
     })
@@ -156,6 +159,7 @@ pub(super) fn demosaic_bilinear_row(
     width: usize,
     kind: RowKind,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized all slices for `width`.
     run(width, || unsafe {
         bayer::demosaic_bilinear(rows, out, width, kind)
     })
@@ -167,6 +171,7 @@ pub(super) fn demosaic_mhc_row(
     width: usize,
     kind: RowKind,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized all slices for `width`.
     run(width, || unsafe {
         bayer::demosaic_mhc(rows, out, width, kind)
     })
@@ -178,6 +183,7 @@ pub(super) fn demosaic_edge_row(
     width: usize,
     kind: RowKind,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized all slices for `width`.
     run(width, || unsafe {
         bayer::demosaic_edge(rows, out, width, kind)
     })
@@ -188,6 +194,7 @@ pub(super) fn bayer_luma_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized all slices for `width`.
     run(width, || unsafe { bayer::bayer_luma(rows, dst, width) })
 }
 
@@ -198,6 +205,7 @@ pub(super) fn quad_rgb_row(
     width: usize,
     pattern: CfaOrder,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized all slices for `width`.
     run(width, || unsafe {
         bayer::quad_rgb(top, bottom, out, width, pattern)
     })
@@ -209,6 +217,7 @@ pub(super) fn quad_luma_row(
     dst: &mut [u16],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized all slices for `width`.
     run(width, || unsafe {
         bayer::quad_luma(top, bottom, dst, width)
     })
@@ -219,6 +228,7 @@ pub(super) fn ccm_row(
     m: &[i16; 9],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized `planes` for `width`.
     run(width, || unsafe { color::ccm(planes, m, width) })
 }
 
@@ -227,6 +237,7 @@ pub(super) fn narrow_row(
     dst: &mut [u8],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized `src` and `dst` for `width`.
     run(width, || unsafe { color::narrow(src, dst, width) })
 }
 
@@ -236,6 +247,7 @@ pub(super) fn lut_row(
     lut: &super::ToneLut,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized `src` and `dst` for `width`.
     run(width, || unsafe { color::lut(src, dst, lut.full(), width) })
 }
 
@@ -245,6 +257,7 @@ pub(super) fn poly_row(
     poly: &super::poly::PolyTone,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized `src` and `dst` for `width`.
     run(width, || unsafe { color::poly(src, dst, &poly.c, width) })
 }
 
@@ -253,6 +266,7 @@ pub(super) fn interleave_rgb_row(
     dst: &mut [u8],
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized `planes` and `dst` for `width`.
     run(width, || unsafe {
         color::interleave_rgb(planes, dst, width)
     })
@@ -264,6 +278,7 @@ pub(super) fn rgb_to_y_row(
     width: usize,
     c: &YuvCoeffs,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized `planes` and `dst` for `width`.
     run(width, || unsafe { color::rgb_to_y(planes, dst, width, c) })
 }
 
@@ -278,6 +293,7 @@ pub(super) fn rgb_to_uv_row(
     c: &YuvCoeffs,
     interleaved: bool,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized all slices for `width`.
     run(width, || unsafe {
         color::rgb_to_uv(top, bottom, u, v, width, c, interleaved)
     })
@@ -308,6 +324,7 @@ pub(super) fn zone_sums(
 ) -> Option<(SimdBackend, usize, [u32; 5])> {
     let mut sums = [0; 5];
     run(width, || {
+        // SAFETY: `run` checks RVV availability and dispatcher sized `rgb` for `width`.
         sums = unsafe { bayer::zone_sums(rgb, width, sat) }
     })
     .map(|(backend, done)| (backend, done, sums))
@@ -319,6 +336,7 @@ pub(super) fn luma_bins_row(
     bins: u16,
     width: usize,
 ) -> Option<(SimdBackend, usize)> {
+    // SAFETY: `run` checks RVV availability and dispatcher sized `rgb` and `dst` for `width`.
     run(width, || unsafe { bayer::luma_bins(rgb, dst, bins, width) })
 }
 

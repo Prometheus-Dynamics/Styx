@@ -15,8 +15,9 @@ use styx_format::CfaOrder;
 /// the high bytes and the low-bits byte; a four-field store interleaves the pixels.
 pub(super) unsafe fn unpack_raw10(src: &[u8], dst: &mut [u16], groups: usize) {
     let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
-    // SAFETY (each strip): `n <= left` groups after `i` remain in both rows.
-    strips(groups, |i, left| unsafe {
+    strips(groups, |i, left| {
+        // SAFETY: `n <= left` groups after `i` remain in both rows; RVV enabled by caller.
+        unsafe {
         rvv!([
             "vsetvli {n}, {left}, e8, m1, ta, ma",
             "vlseg5e8.v v1, ({s})",
@@ -42,6 +43,7 @@ pub(super) unsafe fn unpack_raw10(src: &[u8], dst: &mut [u16], groups: usize) {
             "vor.vv v14, v14, v18",
             "vsseg4e16.v v8, ({d})",
         ], left = in(reg) left, s = in(reg) s.add(5 * i), d = in(reg) d.add(4 * i))
+        }
     });
 }
 

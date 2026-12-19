@@ -45,7 +45,7 @@ jobs:
           args=(--profile minimal --no-self-update)
           [ "$components" = - ] || args+=(--component "$components")
           [ "$targets" = - ] || args+=(--target "$targets")
-          args+=(--target armv7-unknown-linux-gnueabihf --target aarch64-unknown-linux-gnu)
+          args+=(--target armv7-unknown-linux-gnueabihf --target aarch64-unknown-linux-gnu --target riscv64gc-unknown-linux-gnu)
           rustup toolchain install "$pin" "${args[@]}"
           rustup default "$pin"
           # Every other toolchain goes (the image's preinstalled stable): rust-cache hashes every
@@ -189,17 +189,20 @@ jobs:
           STYX_REQUIRE_CC: "1"
           STYX_REQUIRE_GPU: "0"
           STYX_REQUIRE_VIVID: "0"
-      - name: Stock ARMv7 neon32 and AArch64 NEON cross-checks
+      - name: Stock ARMv7 neon32, AArch64 NEON, and RISC-V RVV cross-checks
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/armv7
         run: |
-          cargo check --locked -p styx-simd --lib --tests --all-features --target armv7-unknown-linux-gnueabihf
-          cargo check --locked -p styx-simd --lib --no-default-features --features std,neon --target armv7-unknown-linux-gnueabihf
-          cargo check --locked -p styx-soft -p styx-scale -p styx-jpeg --target armv7-unknown-linux-gnueabihf
-          CARGO_TARGET_DIR="${{ github.workspace }}/target/aarch64" cargo check --locked -p styx-simd --lib --tests --all-features --target aarch64-unknown-linux-gnu
-          CARGO_TARGET_DIR="${{ github.workspace }}/target/aarch64" cargo check --locked -p styx-soft -p styx-scale -p styx-jpeg --target aarch64-unknown-linux-gnu
+          cargo clippy --locked -p styx-simd --lib --tests --all-features --target armv7-unknown-linux-gnueabihf -- -D warnings
+          cargo clippy --locked -p styx-simd --lib --no-default-features --features std,neon --target armv7-unknown-linux-gnueabihf -- -D warnings
+          cargo clippy --locked -p styx-soft -p styx-scale -p styx-jpeg -p styx-h264 -p styx-socket -p styx-preview -p styx-service -p styx-pisp -p styx-k230 -p styx-rkisp -p styx-isp600 -p styx-decode --tests --target armv7-unknown-linux-gnueabihf -- -D warnings
+          CARGO_TARGET_DIR="${{ github.workspace }}/target/aarch64" cargo clippy --locked -p styx-simd --lib --tests --all-features --target aarch64-unknown-linux-gnu -- -D warnings
+          CARGO_TARGET_DIR="${{ github.workspace }}/target/aarch64" cargo clippy --locked -p styx-simd --lib --no-default-features --features std,neon --target aarch64-unknown-linux-gnu -- -D warnings
+          CARGO_TARGET_DIR="${{ github.workspace }}/target/aarch64" cargo clippy --locked -p styx-soft -p styx-scale -p styx-jpeg -p styx-h264 -p styx-socket -p styx-preview -p styx-service -p styx-pisp -p styx-k230 -p styx-rkisp -p styx-isp600 -p styx-decode --tests --target aarch64-unknown-linux-gnu -- -D warnings
+          CARGO_TARGET_DIR="${{ github.workspace }}/target/riscv64" cargo clippy --locked -p styx-simd --lib --tests --all-features --target riscv64gc-unknown-linux-gnu -- -D warnings
+          CARGO_TARGET_DIR="${{ github.workspace }}/target/riscv64" cargo clippy --locked -p styx-simd --lib --no-default-features --features std,rvv --target riscv64gc-unknown-linux-gnu -- -D warnings
       # Every run shows its hit rate.
       - name: sccache stats
         if: always()
