@@ -407,6 +407,25 @@ fn the_bundled_imx214_imx415_imx219_ov5647_and_ov5640_tunings_load_and_build() {
         pipeline
             .prepare(&styx_aaa::CameraConfig::default())
             .expect("prepares");
+        match model {
+            "imx214" | "imx219" => {
+                assert_eq!(
+                    found.tuning.test_patterns,
+                    vec!["Off", "Solid Color", "Color Bars", "Grey Color Bars", "PN9"],
+                    "{model}"
+                );
+            }
+            "imx415" => {
+                assert_eq!(found.tuning.test_patterns.len(), 12, "{model}");
+                assert_eq!(found.tuning.test_patterns[0], "Off");
+                assert_eq!(found.tuning.test_patterns[1], "All Zero");
+                assert_eq!(found.tuning.test_patterns[2], "All Full");
+                assert_eq!(found.tuning.test_patterns[5], "Toggle 555/AAA");
+                assert_eq!(found.tuning.test_patterns[9], "Toggle Black/White");
+                assert_eq!(found.tuning.test_patterns[11], "Horizontal Color Bars");
+            }
+            _ => {}
+        }
     }
 }
 

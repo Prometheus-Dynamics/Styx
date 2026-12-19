@@ -1,11 +1,14 @@
 # IMX219 baseline 8MP RGGB10 tuning — UNTESTED ON SILICON.
 #
-# Sensor facts (Lemnos drivers/imx219): 3280x2464 rolling-shutter CMOS, 2-lane MIPI CSI-2,
-# RAW10 (RGGB10P / pRAA) and RAW8 (RGGB), native BayerOrder::Rggb, reciprocal analogue gain
-# (256 / (256 - code), 0..=232 -> 1.0x..=10.67x, unity code 0) and Q8.8 digital gain.
+# Sensor facts (Lemnos drivers/imx219, chip ID 0x0219, I2C 0x10): 3280x2464 rolling-shutter CMOS,
+# 2-lane MIPI CSI-2 (24 MHz XCLK -> 182.4 MHz pixel rate, 456 MHz link freq), modes 640x480,
+# 1280x720, 1640x1232 (2x2 binned), 1920x1080, 3280x2464 in RAW10 (RGGB10P / pRAA) and RAW8
+# (RGGB), native BayerOrder::Rggb, exposure min 4 lines / margin 4 lines, 2-frame
+# exposure/gain/VTS delays, reciprocal analogue gain (256 / (256 - code), 0..=232 -> 1.0x..=10.67x,
+# unity code 0) and Q8.8 digital gain (0x0100..=0x0FFF -> 1.0x..=15.996x).
 #
 # Baseline values only — not calibrated on hardware:
-# - Black level 0.0625 (64 / 1024 on 10-bit scale, 4096 / 65536): 10-bit data pedestal default;
+# - Black level 0.0625 (64 / 1024 on 10-bit scale, 16 / 256 on 8-bit scale): data pedestal default;
 #   replace with measured dark-frame black levels by gain once silicon is in hand.
 # - Grey-world AWB (bayes = false) and identity CCM until a colour chart is calibrated on silicon.
 # - Temporal denoise and lens shading stay off until measured on silicon.

@@ -78,6 +78,20 @@ fn reciprocal_and_decibel_laws_support_zero_unity_code() {
     assert_eq!(code_to_gain(&reciprocal_zero, 128), Ok(2_000));
     assert_eq!(code_to_gain(&reciprocal_zero, 232), Ok(10_667));
 
+    // Reciprocal with unity = 0 (e.g. 9-bit 512/(512-c), 0..=448 -> 1.0x..=8.0x).
+    let reciprocal_512 = GainRange {
+        min: 0,
+        max: 448,
+        unity: 0,
+        step: 1,
+        law: GainLaw::Reciprocal { full: 512 },
+    };
+    assert_eq!(code_to_gain(&reciprocal_512, 0), Ok(1_000));
+    assert_eq!(gain_to_code(&reciprocal_512, 1_000), Ok(0));
+    assert_eq!(gain_to_code(&reciprocal_512, 2_000), Ok(256));
+    assert_eq!(code_to_gain(&reciprocal_512, 256), Ok(2_000));
+    assert_eq!(code_to_gain(&reciprocal_512, 448), Ok(8_000));
+
     // Decibel with unity = 0 (e.g. 0.3 dB/step, 0..=240).
     let decibel_zero = GainRange {
         min: 0,

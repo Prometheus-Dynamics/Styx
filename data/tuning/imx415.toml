@@ -1,8 +1,15 @@
 # IMX415 baseline 4K GBRG10/GBRG12 tuning — UNTESTED ON SILICON.
 #
-# Sensor facts (Lemnos drivers/imx415): 3864x2192 rolling-shutter CMOS, 2-lane/4-lane MIPI CSI-2,
-# RAW10 (GBRG10P / pGAA) and RAW12 (GBRG12P / pGCC) at 30/60 fps, native BayerOrder::Gbrg,
-# decibel analogue gain (0.0..=72.0 dB in 0.3 dB steps, unity code 0).
+# Sensor facts (Lemnos drivers/imx415, chip ID 0x0514, I2C 0x1A): 3864x2192 rolling-shutter CMOS,
+# 2-lane/4-lane MIPI CSI-2 (74.25 MHz internal timing clock, 891 Mbps/lane), modes 3864x2192@30,
+# 3864x2192@60 (4-lane only), 1920x1080@60 (window crop) in RAW10 (GBRG10P / pGAA) and RAW12
+# (GBRG12P / pGCC), native BayerOrder::Gbrg, exposure min 4 lines / SHR0 margin 8 lines, 2-frame
+# exposure/gain/VMAX delays, decibel analogue gain (0..=240 -> 0.0..=72.0 dB in 0.3 dB steps,
+# unity code 0; no hardware digital gain).
+#
+# Test pattern indexing matches Lemnos drivers/imx415 `write_test_pattern` (code 0 = TPG off,
+# code 1..=11 -> `TPG_PATSEL_DUOUT = code - 1`, `TEST_PATTERNS_COUNT = 11`). Note: `PATSEL = 11`
+# ("Vertical Color Bars") requires raising `TEST_PATTERNS_COUNT` to 12 in Lemnos.
 #
 # Baseline values only — not calibrated on hardware:
 # - Black level 0.048828125 (50 / 1024 on 10-bit scale, 200 / 4096 on 12-bit scale): sensor
@@ -17,10 +24,15 @@ test_patterns = [
     "Off",
     "All Zero",
     "All Full",
+    "PATSEL 2",
+    "PATSEL 3",
     "Toggle 555/AAA",
+    "PATSEL 5",
+    "PATSEL 6",
+    "PATSEL 7",
     "Toggle Black/White",
+    "PATSEL 9",
     "Horizontal Color Bars",
-    "Vertical Color Bars",
 ]
 
 [black_level]

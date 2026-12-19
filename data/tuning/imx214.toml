@@ -1,11 +1,14 @@
 # IMX214 baseline 13MP RGGB10 tuning — UNTESTED ON SILICON.
 #
-# Sensor facts: 4208x3120 rolling-shutter CMOS, 10-bit RAW10 (RGGB10P / pRAA) and RAW8 (RGGB),
-# native BayerOrder::Rggb, reciprocal analogue gain (512 / (512 - code), 1.0x..=8.0x) and Q8.8
-# hardware digital gain.
+# Sensor facts (Lemnos drivers/imx214, chip ID 0x0214, I2C 0x10 / alt 0x1A): 4208x3120
+# rolling-shutter CMOS, 4-lane MIPI CSI-2 (24 MHz XCLK -> 480 MHz pixel rate, 600 MHz link freq),
+# modes 4208x3120@30, 4096x2160@30, 2104x1560@30 (2x2 binned), 1920x1080@60 in RAW10 (RGGB10P /
+# pRAA) and RAW8 (RGGB), native BayerOrder::Rggb, exposure min 1 line / margin 10 lines, 2-frame
+# exposure/gain/VTS delays, reciprocal analogue gain (512 / (512 - code), 0..=448 -> 1.0x..=8.0x,
+# unity code 0) and 4-channel Q8.8 hardware digital gain (0x0100..=0x0FFF -> 1.0x..=15.996x).
 #
 # Baseline values only — not calibrated on hardware:
-# - Black level 0.0625 (64 / 1024 on 10-bit scale, 4096 / 65536): 10-bit data pedestal default;
+# - Black level 0.0625 (64 / 1024 on 10-bit scale, 16 / 256 on 8-bit scale): data pedestal default;
 #   replace with measured dark-frame black levels by gain once silicon is in hand.
 # - Grey-world AWB (bayes = false) and identity CCM until a colour chart is calibrated on silicon.
 # - Temporal denoise and lens shading stay off until measured on silicon.
