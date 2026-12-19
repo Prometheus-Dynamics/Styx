@@ -82,6 +82,16 @@ impl PostPrep {
         self.luma.is_some() || self.chroma.is_some()
     }
 
+    /// Whether luma denoise is enabled.
+    pub fn denoises_luma(&self) -> bool {
+        self.luma.is_some()
+    }
+
+    /// Whether chroma denoise is enabled.
+    pub fn denoises_chroma(&self) -> bool {
+        self.chroma.is_some()
+    }
+
     /// Whether the sharpening stage runs.
     pub fn sharpens(&self) -> bool {
         self.sharpen.is_some()
@@ -179,23 +189,21 @@ pub(crate) fn rgb_of(y: i32, cb: i32, cr: i32) -> [i32; 3] {
     ]
 }
 
-/// The denoise stage on one band: `src` the whole planes of the previous stage. A stage that
-/// is off copies its plane.
+/// The denoise stage on one band: `src` the whole planes of the previous stage. Planes whose
+/// filter is off are skipped without copying; the caller tracks which buffer holds each plane.
 pub(crate) fn denoise_band(p: &PostPrep, src: &[u8], w: usize, h: usize, band: &mut Band<'_>) {
     let plane = w * h;
     let rows = band.rows * w;
-    let off = band.y0 * w;
     for (k, dst_plane) in band.planes.iter_mut().enumerate() {
-        let src_plane = &src[k * plane..][..plane];
-        let dst_all = &mut dst_plane[..rows];
         let on = matches!(
             (k, &p.luma, &p.chroma),
             (0, Some(_), _) | (1 | 2, _, Some(_))
         );
         if !on {
-            dst_all.copy_from_slice(&src_plane[off..][..rows]);
             continue;
         }
+        let src_plane = &src[k * plane..][..plane];
+        let dst_all = &mut dst_plane[..rows];
         for (i, dst) in dst_all.chunks_exact_mut(w).enumerate() {
             let y = band.y0 + i;
             let rows = [
@@ -212,15 +220,13 @@ pub(crate) fn denoise_band(p: &PostPrep, src: &[u8], w: usize, h: usize, band: &
     }
 }
 
-/// The sharpening stage on one band: luma unsharp-masked, the chroma planes copied.
+/// The sharpening stage on one band: luma unsharp-masked; chroma planes are left untouched so
+/// callers that track active buffers per plane pay zero chroma copies.
 pub(crate) fn sharpen_band(p: &PostPrep, src: &[u8], w: usize, h: usize, band: &mut Band<'_>) {
     let plane = w * h;
     let sharpen = p.sharpen.expect("sharpening on");
     let rows = band.rows * w;
-    let off = band.y0 * w;
-    let [py, pcb, pcr] = &mut band.planes;
-    pcb[..rows].copy_from_slice(&src[plane + off..][..rows]);
-    pcr[..rows].copy_from_slice(&src[2 * plane + off..][..rows]);
+    let [py, _, _] = &mut band.planes;
     let luma = &src[..plane];
     for (i, dst) in py[..rows].chunks_exact_mut(w).enumerate() {
         let y = band.y0 + i;
@@ -245,23 +251,18 @@ const CHUNK: usize = 256;
 /// One chunk of planar RGB.
 type Chunk = [[u8; CHUNK]; 3];
 
-/// `n` pixels of RGB from picture row `row` (cropped at `crop`, of `w x h` planes), column `x`.
+/// `n` pixels of RGB from picture row `row` (cropped at `crop`, of `w`-wide `planes`), column `x`.
 fn picture_rgb(
-    planes: &[u8],
-    (w, h): (usize, usize),
+    planes: [&[u8]; 3],
+    w: usize,
     crop: &Crop,
     (row, x, n): (usize, usize, usize),
     out: &mut Chunk,
 ) {
-    let plane = w * h;
     let r = (crop.y0 + row) * w + crop.x0 + x;
     let [red, green, blue] = out;
     kernels::planes_to_rgb_row(
-        [
-            &planes[r..][..n],
-            &planes[plane + r..][..n],
-            &planes[2 * plane + r..][..n],
-        ],
+        [&planes[0][r..][..n], &planes[1][r..][..n], &planes[2][r..][..n]],
         [red, green, blue],
         n,
     );
@@ -276,24 +277,122 @@ fn chunks(ow: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..ow).step_by(CHUNK).map(move |x| (x, CHUNK.min(ow - x)))
 }
 
+/// Rounded 2x2 box mean of one chroma plane row pair (`row0`, `row1` of `2 * dst.len()` bytes).
+#[inline]
+fn box_2x2_row(row0: &[u8], row1: &[u8], dst: &mut [u8]) {
+    for (d, (a, b)) in dst
+        .iter_mut()
+        .zip(row0.as_chunks::<2>().0.iter().zip(row1.as_chunks::<2>().0))
+    {
+        *d = ((u16::from(a[0]) + u16::from(a[1]) + u16::from(b[0]) + u16::from(b[1]) + 2) >> 2)
+            as u8;
+    }
+}
+
 /// Output rows `o0 .. o0 + rows` of an `ow`-wide output, one band of it, from the processed
-/// planes of `w x h` cropped at `crop`. Even `o0` and `rows` for 4:2:0. 4:2:0 chroma is the
-/// rounded mean of each 2x2 block.
+/// planes (`[Y, Cb, Cr]`, each `dims.0 x dims.1`) cropped at `crop`. Even `o0` and `rows` for
+/// 4:2:0. 4:2:0 chroma is the rounded mean of each 2x2 block.
 pub(crate) fn write_output(
     coeffs: &YuvCoeffs,
-    planes: &[u8],
-    dims: (usize, usize),
+    planes: [&[u8]; 3],
+    (w, _h): (usize, usize),
     crop: &Crop,
     (ow, o0, rows): (usize, usize, usize),
     out: OutputBuffers<'_>,
 ) {
+    if *coeffs == YuvCoeffs::BT601_FULL {
+        match out {
+            OutputBuffers::Luma { data, stride } => {
+                for i in 0..rows {
+                    let r = (crop.y0 + o0 + i) * w + crop.x0;
+                    data[i * stride..][..ow].copy_from_slice(&planes[0][r..][..ow]);
+                }
+                return;
+            }
+            OutputBuffers::Nv12 {
+                y,
+                y_stride,
+                uv,
+                uv_stride,
+            } => {
+                for i in 0..rows {
+                    let r = (crop.y0 + o0 + i) * w + crop.x0;
+                    y[i * y_stride..][..ow].copy_from_slice(&planes[0][r..][..ow]);
+                }
+                for i in (0..rows).step_by(2) {
+                    let r0 = (crop.y0 + o0 + i) * w + crop.x0;
+                    let r1 = r0 + w;
+                    let cb0 = &planes[1][r0..][..ow];
+                    let cb1 = &planes[1][r1..][..ow];
+                    let cr0 = &planes[2][r0..][..ow];
+                    let cr1 = &planes[2][r1..][..ow];
+                    for (dst, (((c0, c1), x0), x1)) in uv[i / 2 * uv_stride..][..ow]
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(
+                            cb0.as_chunks::<2>()
+                                .0
+                                .iter()
+                                .zip(cb1.as_chunks::<2>().0)
+                                .zip(cr0.as_chunks::<2>().0)
+                                .zip(cr1.as_chunks::<2>().0),
+                        )
+                    {
+                        dst[0] = ((u16::from(c0[0])
+                            + u16::from(c0[1])
+                            + u16::from(c1[0])
+                            + u16::from(c1[1])
+                            + 2)
+                            >> 2) as u8;
+                        dst[1] = ((u16::from(x0[0])
+                            + u16::from(x0[1])
+                            + u16::from(x1[0])
+                            + u16::from(x1[1])
+                            + 2)
+                            >> 2) as u8;
+                    }
+                }
+                return;
+            }
+            OutputBuffers::I420 {
+                y,
+                y_stride,
+                u,
+                u_stride,
+                v,
+                v_stride,
+            } => {
+                for i in 0..rows {
+                    let r = (crop.y0 + o0 + i) * w + crop.x0;
+                    y[i * y_stride..][..ow].copy_from_slice(&planes[0][r..][..ow]);
+                }
+                for i in (0..rows).step_by(2) {
+                    let r0 = (crop.y0 + o0 + i) * w + crop.x0;
+                    let r1 = r0 + w;
+                    box_2x2_row(
+                        &planes[1][r0..][..ow],
+                        &planes[1][r1..][..ow],
+                        &mut u[i / 2 * u_stride..][..ow / 2],
+                    );
+                    box_2x2_row(
+                        &planes[2][r0..][..ow],
+                        &planes[2][r1..][..ow],
+                        &mut v[i / 2 * v_stride..][..ow / 2],
+                    );
+                }
+                return;
+            }
+            OutputBuffers::Rgb24 { .. } => {}
+        }
+    }
     let mut top: Chunk = [[0; CHUNK]; 3];
     let mut bottom: Chunk = [[0; CHUNK]; 3];
     match out {
         OutputBuffers::Rgb24 { data, stride } => {
             for i in 0..rows {
                 for (x, n) in chunks(ow) {
-                    picture_rgb(planes, dims, crop, (o0 + i, x, n), &mut top);
+                    picture_rgb(planes, w, crop, (o0 + i, x, n), &mut top);
                     interleave_rgb_row(view(&top), &mut data[i * stride + 3 * x..], n);
                 }
             }
@@ -301,7 +400,7 @@ pub(crate) fn write_output(
         OutputBuffers::Luma { data, stride } => {
             for i in 0..rows {
                 for (x, n) in chunks(ow) {
-                    picture_rgb(planes, dims, crop, (o0 + i, x, n), &mut top);
+                    picture_rgb(planes, w, crop, (o0 + i, x, n), &mut top);
                     rgb_to_y_row(view(&top), &mut data[i * stride + x..], n, coeffs);
                 }
             }
@@ -314,8 +413,8 @@ pub(crate) fn write_output(
         } => {
             for i in (0..rows).step_by(2) {
                 for (x, n) in chunks(ow) {
-                    picture_rgb(planes, dims, crop, (o0 + i, x, n), &mut top);
-                    picture_rgb(planes, dims, crop, (o0 + i + 1, x, n), &mut bottom);
+                    picture_rgb(planes, w, crop, (o0 + i, x, n), &mut top);
+                    picture_rgb(planes, w, crop, (o0 + i + 1, x, n), &mut bottom);
                     rgb_to_y_row(view(&top), &mut y[i * y_stride + x..], n, coeffs);
                     rgb_to_y_row(view(&bottom), &mut y[(i + 1) * y_stride + x..], n, coeffs);
                     rgb_to_uv_row(
@@ -340,8 +439,8 @@ pub(crate) fn write_output(
         } => {
             for i in (0..rows).step_by(2) {
                 for (x, n) in chunks(ow) {
-                    picture_rgb(planes, dims, crop, (o0 + i, x, n), &mut top);
-                    picture_rgb(planes, dims, crop, (o0 + i + 1, x, n), &mut bottom);
+                    picture_rgb(planes, w, crop, (o0 + i, x, n), &mut top);
+                    picture_rgb(planes, w, crop, (o0 + i + 1, x, n), &mut bottom);
                     rgb_to_y_row(view(&top), &mut y[i * y_stride + x..], n, coeffs);
                     rgb_to_y_row(view(&bottom), &mut y[(i + 1) * y_stride + x..], n, coeffs);
                     rgb_to_uv_row(
@@ -430,7 +529,10 @@ mod tests {
         let d = run(|b| denoise_band(&p, &src, w, h, b), w, h);
         assert_eq!(d, src, "denoise of a flat field");
         let s = run(|b| sharpen_band(&p, &d, w, h, b), w, h);
-        assert_eq!(s, src, "sharpening of a flat field");
+        assert_eq!(plane(&s, w, h, 0), plane(&src, w, h, 0), "sharpening of a flat field");
+        // Untouched chroma planes are never memcpy'd by sharpen_band.
+        assert!(plane(&s, w, h, 1).iter().all(|&v| v == 0));
+        assert!(plane(&s, w, h, 2).iter().all(|&v| v == 0));
     }
 
     #[test]
@@ -526,8 +628,9 @@ mod tests {
         // Flat parts are untouched.
         assert_eq!(row[1], 100);
         assert_eq!(row[w - 2], 160);
-        // Chroma copied.
-        assert_eq!(plane(&out, w, h, 1), plane(&src, w, h, 1));
+        // Chroma planes are left untouched (zero-copy plane tracking skips them).
+        assert!(plane(&out, w, h, 1).iter().all(|&v| v == 0));
+        assert!(plane(&out, w, h, 2).iter().all(|&v| v == 0));
     }
 
     #[test]
@@ -571,5 +674,102 @@ mod tests {
     fn none_when_nothing_is_on() {
         assert!(PostPrep::new(None, None, YuvCoeffs::BT601_FULL).is_none());
         assert!(PostPrep::new(Some(&Denoise::default()), None, YuvCoeffs::BT601_FULL).is_none());
+    }
+
+    #[test]
+    fn write_output_bt601_direct_nv12_i420_and_luma_match_planar_box_downsample() {
+        let (w, h) = (12, 8);
+        let plane_len = w * h;
+        let buf = picture(w, h, |x, y| {
+            [
+                ((x * 17 + y * 31) % 256) as u8,
+                ((x * 7 + y * 19 + 40) % 256) as u8,
+                ((x * 23 + y * 11 + 80) % 256) as u8,
+            ]
+        });
+        let planes = [
+            &buf[..plane_len],
+            &buf[plane_len..2 * plane_len],
+            &buf[2 * plane_len..],
+        ];
+        let crop = Crop { x0: 2, y0: 2 };
+        let (cw, ch) = (8, 4);
+
+        // Luma with stride
+        let mut luma = vec![0xAAu8; ch * 10];
+        write_output(
+            &YuvCoeffs::BT601_FULL,
+            planes,
+            (w, h),
+            &crop,
+            (cw, 0, ch),
+            OutputBuffers::Luma {
+                data: &mut luma,
+                stride: 10,
+            },
+        );
+        for row in 0..ch {
+            let off = (crop.y0 + row) * w + crop.x0;
+            assert_eq!(&luma[row * 10..row * 10 + cw], &planes[0][off..off + cw]);
+        }
+
+        // NV12 and I420 direct Y + 2x2 box downsample of Cb/Cr
+        let mut nv12_y = vec![0xAAu8; ch * 10];
+        let mut nv12_uv = vec![0u8; (ch / 2) * 12];
+        write_output(
+            &YuvCoeffs::BT601_FULL,
+            planes,
+            (w, h),
+            &crop,
+            (cw, 0, ch),
+            OutputBuffers::Nv12 {
+                y: &mut nv12_y,
+                y_stride: 10,
+                uv: &mut nv12_uv,
+                uv_stride: 12,
+            },
+        );
+        let mut i420_y = vec![0xAAu8; ch * 10];
+        let mut i420_u = vec![0u8; (ch / 2) * 6];
+        let mut i420_v = vec![0u8; (ch / 2) * 6];
+        write_output(
+            &YuvCoeffs::BT601_FULL,
+            planes,
+            (w, h),
+            &crop,
+            (cw, 0, ch),
+            OutputBuffers::I420 {
+                y: &mut i420_y,
+                y_stride: 10,
+                u: &mut i420_u,
+                u_stride: 6,
+                v: &mut i420_v,
+                v_stride: 6,
+            },
+        );
+        assert_eq!(nv12_y, luma);
+        assert_eq!(i420_y, luma);
+        for cy in 0..ch / 2 {
+            for cx in 0..cw / 2 {
+                let r0 = (crop.y0 + 2 * cy) * w + crop.x0 + 2 * cx;
+                let r1 = r0 + w;
+                let want_cb = ((planes[1][r0] as u16
+                    + planes[1][r0 + 1] as u16
+                    + planes[1][r1] as u16
+                    + planes[1][r1 + 1] as u16
+                    + 2)
+                    >> 2) as u8;
+                let want_cr = ((planes[2][r0] as u16
+                    + planes[2][r0 + 1] as u16
+                    + planes[2][r1] as u16
+                    + planes[2][r1 + 1] as u16
+                    + 2)
+                    >> 2) as u8;
+                assert_eq!(nv12_uv[cy * 12 + 2 * cx], want_cb);
+                assert_eq!(nv12_uv[cy * 12 + 2 * cx + 1], want_cr);
+                assert_eq!(i420_u[cy * 6 + cx], want_cb);
+                assert_eq!(i420_v[cy * 6 + cx], want_cr);
+            }
+        }
     }
 }

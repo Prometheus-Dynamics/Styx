@@ -549,8 +549,9 @@ impl SoftIsp {
             post::bands(&mut a, w, h, band),
             |mut band: Band<'_>| post::to_planes(&rgb, w, &mut band),
         );
-        // `in_b`: the current planes are `b`'s.
-        let mut in_b = false;
+        // `in_b[k]`: plane `k`'s current data sits in `b` (otherwise `a`), so untouched planes
+        // never pay a memcpy across denoise or sharpen.
+        let mut in_b = [false; 3];
         if post.denoises() {
             run_jobs_of!(
                 self,
@@ -558,19 +559,36 @@ impl SoftIsp {
                 post::bands(&mut b, w, h, band),
                 |mut band: Band<'_>| post::denoise_band(post, &a, w, h, &mut band),
             );
-            in_b = true;
+            in_b[0] = post.denoises_luma();
+            if post.denoises_chroma() {
+                in_b[1] = true;
+                in_b[2] = true;
+            }
         }
         if post.sharpens() {
-            let (dst, src_planes) = if in_b { (&mut a, &b) } else { (&mut b, &a) };
+            let (dst, src_planes) = if in_b[0] { (&mut a, &b) } else { (&mut b, &a) };
             run_jobs_of!(
                 self,
                 threads,
                 post::bands(dst, w, h, band),
                 |mut band: Band<'_>| post::sharpen_band(post, src_planes, w, h, &mut band),
             );
-            in_b = !in_b;
+            in_b[0] = !in_b[0];
         }
-        let planes: &[u8] = if in_b { &b } else { &a };
+        let plane = w * h;
+        let planes: [&[u8]; 3] = [
+            if in_b[0] { &b[..plane] } else { &a[..plane] },
+            if in_b[1] {
+                &b[plane..2 * plane]
+            } else {
+                &a[plane..2 * plane]
+            },
+            if in_b[2] {
+                &b[2 * plane..3 * plane]
+            } else {
+                &a[2 * plane..3 * plane]
+            },
+        ];
         let out_bands = out.into_bands(band_rows(ch, threads), ch);
         let rows_per_band = band_rows(ch, threads);
         run_jobs_of!(self, threads, out_bands.enumerate(), |(k, out): (
@@ -748,4 +766,91 @@ pub fn process(
     out: OutputBuffers<'_>,
 ) -> Result<Option<IspStats>, IspError> {
     SoftIsp::new(format, params.clone())?.process(input, stride, scale, out)
+}
+
+#[cfg(all(test, feature = "post"))]
+mod post_e2e_tests {
+    use super::*;
+    use crate::format::{CfaPattern, RawPacking};
+    use crate::params::{ChromaDenoise, Denoise, LumaDenoise, Sharpen, YuvMatrix};
+    use alloc::vec;
+
+    #[test]
+    fn run_post_plane_tracking_and_direct_yuv_match_combinations() {
+        let (w, h) = (16usize, 12usize);
+        let fmt = RawFormat::new(w as u32, h as u32, CfaPattern::Rggb, RawPacking::U8);
+        let raw: Vec<u8> = (0..w * h).map(|i| ((i * 29 + 17) % 256) as u8).collect();
+        let luma = LumaDenoise {
+            constant: 200.0,
+            slope: 4.0,
+            strength: 0.5,
+        };
+        let chroma = ChromaDenoise {
+            threshold: 400.0,
+            strength: 0.5,
+        };
+        let sharpen = Sharpen {
+            amount: 0.4,
+            threshold: 2.0,
+            limit: 12.0,
+        };
+
+        for (use_luma, use_chroma, use_sharpen) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            for matrix in [YuvMatrix::Bt601Full, YuvMatrix::Bt709Limited] {
+                let params = IspParams {
+                    denoise: (use_luma || use_chroma).then(|| Denoise {
+                        luma: use_luma.then_some(luma),
+                        chroma: use_chroma.then_some(chroma),
+                    }),
+                    sharpen: use_sharpen.then_some(sharpen),
+                    yuv: matrix,
+                    ..IspParams::default()
+                };
+                let mut isp = SoftIsp::new(fmt, params).expect("isp");
+                let mut nv12_y = vec![0u8; w * h];
+                let mut nv12_uv = vec![0u8; w * (h / 2)];
+                isp.process(
+                    &raw,
+                    w,
+                    Scale::Full,
+                    OutputBuffers::Nv12 {
+                        y: &mut nv12_y,
+                        y_stride: w,
+                        uv: &mut nv12_uv,
+                        uv_stride: w,
+                    },
+                )
+                .expect("nv12");
+                let mut i420_y = vec![0u8; w * h];
+                let mut i420_u = vec![0u8; (w / 2) * (h / 2)];
+                let mut i420_v = vec![0u8; (w / 2) * (h / 2)];
+                isp.process(
+                    &raw,
+                    w,
+                    Scale::Full,
+                    OutputBuffers::I420 {
+                        y: &mut i420_y,
+                        y_stride: w,
+                        u: &mut i420_u,
+                        u_stride: w / 2,
+                        v: &mut i420_v,
+                        v_stride: w / 2,
+                    },
+                )
+                .expect("i420");
+                assert_eq!(nv12_y, i420_y);
+                for i in 0..(w / 2) * (h / 2) {
+                    assert_eq!(nv12_uv[2 * i], i420_u[i]);
+                    assert_eq!(nv12_uv[2 * i + 1], i420_v[i]);
+                }
+            }
+        }
+    }
 }
