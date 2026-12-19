@@ -210,6 +210,19 @@ pub(super) fn fdct_quant_band(
     Some(SimdBackend::Neon)
 }
 
+pub(super) fn fdct_quant_zigzag_band(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &super::jpeg::FdctQuant,
+    out: &mut [i16],
+    masks: &mut [u64],
+) -> Option<SimdBackend> {
+    // SAFETY: NEON is always available on AArch64; caller asserted band/out/masks sizes.
+    unsafe { jpeg::fdct_quant_zigzag_neon(band, stride, blocks, quant, out, masks) };
+    Some(SimdBackend::Neon)
+}
+
 pub(super) fn nonzero_mask_64(coefs: &[i16; 64]) -> u64 {
     // SAFETY: NEON is always available on AArch64.
     unsafe { jpeg::nonzero_mask_64_neon(coefs) }

@@ -281,6 +281,17 @@ pub fn fdct_quant_zigzag_band_with_masks(
         ) {
             return b;
         }
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        if let Some(b) = super::neon::fdct_quant_zigzag_band(
+            band,
+            stride,
+            blocks,
+            quant,
+            out,
+            &mut masks[..blocks],
+        ) {
+            return b;
+        }
     }
     let backend = fdct_quant_band_inner(band, stride, blocks, quant, out, None);
     for (b, m) in masks.iter_mut().take(blocks).enumerate() {

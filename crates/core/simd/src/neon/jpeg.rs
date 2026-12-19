@@ -259,11 +259,135 @@ unsafe fn quant4_s32(f: int32x4_t, half: int32x4_t, recip30: int32x4_t) -> int32
     vsubq_s32(veorq_s32(mag, sign), sign)
 }
 
+const ZZ_LO: [[u8; 16]; 8] = {
+    let mut masks = [[0xFFu8; 16]; 8];
+    let mut chunk = 0;
+    while chunk < 8 {
+        let mut lane = 0;
+        while lane < 8 {
+            let nat = crate::jpeg::ZIGZAG[8 * chunk + lane] as usize;
+            if nat < 32 {
+                masks[chunk][2 * lane] = (2 * nat) as u8;
+                masks[chunk][2 * lane + 1] = (2 * nat + 1) as u8;
+            }
+            lane += 1;
+        }
+        chunk += 1;
+    }
+    masks
+};
+
+const ZZ_HI: [[u8; 16]; 8] = {
+    let mut masks = [[0xFFu8; 16]; 8];
+    let mut chunk = 0;
+    while chunk < 8 {
+        let mut lane = 0;
+        while lane < 8 {
+            let nat = crate::jpeg::ZIGZAG[8 * chunk + lane] as usize;
+            if nat >= 32 {
+                let idx = nat - 32;
+                masks[chunk][2 * lane] = (2 * idx) as u8;
+                masks[chunk][2 * lane + 1] = (2 * idx + 1) as u8;
+            }
+            lane += 1;
+        }
+        chunk += 1;
+    }
+    masks
+};
+
+const ZZ_HAS_LO: [bool; 8] = {
+    let mut has = [false; 8];
+    let mut chunk = 0;
+    while chunk < 8 {
+        let mut lane = 0;
+        while lane < 8 {
+            if crate::jpeg::ZIGZAG[8 * chunk + lane] < 32 {
+                has[chunk] = true;
+            }
+            lane += 1;
+        }
+        chunk += 1;
+    }
+    has
+};
+
+const ZZ_HAS_HI: [bool; 8] = {
+    let mut has = [false; 8];
+    let mut chunk = 0;
+    while chunk < 8 {
+        let mut lane = 0;
+        while lane < 8 {
+            if crate::jpeg::ZIGZAG[8 * chunk + lane] >= 32 {
+                has[chunk] = true;
+            }
+            lane += 1;
+        }
+        chunk += 1;
+    }
+    has
+};
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn zz_chunk_neon<const CHUNK: usize>(
+    lo_tbl: uint8x16x4_t,
+    hi_tbl: uint8x16x4_t,
+) -> int16x8_t {
+    // SAFETY: `ZZ_LO[CHUNK]` and `ZZ_HI[CHUNK]` are 16-byte static arrays.
+    unsafe {
+        let mut acc = vdupq_n_u8(0);
+        if ZZ_HAS_LO[CHUNK] {
+            let idx = vld1q_u8(ZZ_LO[CHUNK].as_ptr());
+            acc = vqtbl4q_u8(lo_tbl, idx);
+        }
+        if ZZ_HAS_HI[CHUNK] {
+            let idx = vld1q_u8(ZZ_HI[CHUNK].as_ptr());
+            let part = vqtbl4q_u8(hi_tbl, idx);
+            acc = if ZZ_HAS_LO[CHUNK] {
+                vorrq_u8(acc, part)
+            } else {
+                part
+            };
+        }
+        vreinterpretq_s16_u8(acc)
+    }
+}
+
 /// # Safety
 /// NEON is part of the AArch64 baseline; `band.len() >= 7 * stride + 8 * blocks`,
 /// `out.len() >= 64 * blocks`, and `masks` (when `Some`) has at least `blocks` entries.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn fdct_quant_neon(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &FdctQuant,
+    out: &mut [i16],
+    masks: Option<&mut [u64]>,
+) {
+    // SAFETY: forwarded from caller.
+    unsafe { fdct_quant_neon_inner::<false>(band, stride, blocks, quant, out, masks) };
+}
+
+/// # Safety
+/// NEON is part of the AArch64 baseline; `band.len() >= 7 * stride + 8 * blocks`,
+/// `out.len() >= 64 * blocks`, and `masks.len() >= blocks`.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn fdct_quant_zigzag_neon(
+    band: &[u8],
+    stride: usize,
+    blocks: usize,
+    quant: &FdctQuant,
+    out: &mut [i16],
+    masks: &mut [u64],
+) {
+    // SAFETY: forwarded from caller.
+    unsafe { fdct_quant_neon_inner::<true>(band, stride, blocks, quant, out, Some(masks)) };
+}
+
+#[target_feature(enable = "neon")]
+unsafe fn fdct_quant_neon_inner<const ZIGZAG_OUT: bool>(
     band: &[u8],
     stride: usize,
     blocks: usize,
@@ -334,9 +458,40 @@ pub(crate) unsafe fn fdct_quant_neon(
                 let qhi = quant4_s32(fhi, half_hi[v], recip_hi[v]);
                 let qr = vmovn_high_s32(vmovn_s32(qlo), qhi);
                 qrows[v] = qr;
-                vst1q_s16(dst_base.add(8 * v), qr);
+                if !ZIGZAG_OUT {
+                    vst1q_s16(dst_base.add(8 * v), qr);
+                }
             }
-            if let Some(masks) = masks.as_deref_mut() {
+            if ZIGZAG_OUT {
+                let lo_tbl = uint8x16x4_t(
+                    vreinterpretq_u8_s16(qrows[0]),
+                    vreinterpretq_u8_s16(qrows[1]),
+                    vreinterpretq_u8_s16(qrows[2]),
+                    vreinterpretq_u8_s16(qrows[3]),
+                );
+                let hi_tbl = uint8x16x4_t(
+                    vreinterpretq_u8_s16(qrows[4]),
+                    vreinterpretq_u8_s16(qrows[5]),
+                    vreinterpretq_u8_s16(qrows[6]),
+                    vreinterpretq_u8_s16(qrows[7]),
+                );
+                let zz = [
+                    zz_chunk_neon::<0>(lo_tbl, hi_tbl),
+                    zz_chunk_neon::<1>(lo_tbl, hi_tbl),
+                    zz_chunk_neon::<2>(lo_tbl, hi_tbl),
+                    zz_chunk_neon::<3>(lo_tbl, hi_tbl),
+                    zz_chunk_neon::<4>(lo_tbl, hi_tbl),
+                    zz_chunk_neon::<5>(lo_tbl, hi_tbl),
+                    zz_chunk_neon::<6>(lo_tbl, hi_tbl),
+                    zz_chunk_neon::<7>(lo_tbl, hi_tbl),
+                ];
+                for (c, &row) in zz.iter().enumerate() {
+                    vst1q_s16(dst_base.add(8 * c), row);
+                }
+                if let Some(masks) = masks.as_deref_mut() {
+                    masks[i] = rows_nonzero_mask(&zz, weights);
+                }
+            } else if let Some(masks) = masks.as_deref_mut() {
                 masks[i] = rows_nonzero_mask(&qrows, weights);
             }
         }
