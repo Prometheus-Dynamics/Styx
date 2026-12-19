@@ -1,3 +1,7 @@
 # Linker choice and threading belong to the host or CI environment rather than hardcoding
 # GNU-ld-only flags (`-Wl,--threads=2`) here, which fail under `ld.bfd` and throttle `mold`.
 # Keep this file free of host-specific paths or compiler wrappers.
+
+# riscv64 musl defaults to dynamic linking, which fails without target libc/libgcc_s under rust-lld.
+[target.riscv64gc-unknown-linux-musl]
+rustflags = ["-C", "target-feature=+crt-static"]
