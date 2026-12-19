@@ -1551,16 +1551,15 @@ impl Slot {
     /// the one before (the capi proof's `get exposure` read back the frame before under load
     /// while the summary was written after the publish). The publish outcome follows in
     /// [`Self::record_published`].
-    pub(crate) fn record_frame(
+    pub(crate) fn record_frame_at(
         &self,
         summary: FrameSummary,
         empty: bool,
         achieved_meta_milli: u32,
         rate: RateReport,
+        now_ns: u64,
     ) {
-        self.isp_hot
-            .frame_at_ns
-            .store(styx_socket::clock_ns(), Ordering::Relaxed);
+        self.isp_hot.frame_at_ns.store(now_ns, Ordering::Relaxed);
         let mut status = lock(&self.status);
         if let Some(last) = status.last_frame
             && summary.id > last.id + 1

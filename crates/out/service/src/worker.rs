@@ -1918,10 +1918,13 @@ fn pump_frames(
                 if let Some(isp) = isp {
                     isp.offer(&lease, slot);
                 }
+                let mut queued_ns = 0_u64;
                 if let Some(held) = publisher.as_mut() {
                     let producer = &mut held.producer;
                     let len = meta.to_bytes(&mut blob);
-                    Hop::Queued.stamp(&mut blob[..len], styx_socket::clock_ns());
+                    let now_ns = styx_socket::clock_ns();
+                    queued_ns = now_ns;
+                    Hop::Queued.stamp(&mut blob[..len], now_ns);
                     let dropped = producer.publish_with(lease.share(), &blob[..len]).is_err();
                     producer.reclaim();
                     let readers = producer.reader_count();
@@ -1947,7 +1950,10 @@ fn pump_frames(
                     }
                     slot.record_published(dropped, readers, reclaimed, keep_update);
                 }
-                slot.record_frame(summary, empty, achieved_meta_milli, capture.rate());
+                if queued_ns == 0 {
+                    queued_ns = styx_socket::clock_ns();
+                }
+                slot.record_frame_at(summary, empty, achieved_meta_milli, capture.rate(), queued_ns);
                 outlet.frame(&slot.id, &lease);
                 #[cfg(feature = "preview")]
                 if isp.is_none()

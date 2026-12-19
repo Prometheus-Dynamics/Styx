@@ -1779,10 +1779,12 @@ impl Stage {
     /// One raw frame through the ISP the policy picks.
     pub(super) fn frame(&mut self, ctx: &Context<'_>, raw: &FrameLease<FrameMetadata>) {
         self.release_outputs();
-        let now = nanos((ctx.now)());
         let started = styx_socket::clock_ns();
+        let mut switcher_now = None;
         let route = match (self.mode, self.switcher.as_mut()) {
-            (_, Some(switcher)) => switcher.route(now),
+            (_, Some(switcher)) => {
+                switcher.route(*switcher_now.get_or_insert_with(|| nanos((ctx.now)())))
+            }
             (IspMode::Soft, None) => Route::Soft,
             (_, None) => Route::Pisp,
         };
@@ -1821,7 +1823,9 @@ impl Stage {
                 match self.be_frame(raw, ctx.slot, due, &mut published) {
                     Ok(()) => {
                         if let Some(switcher) = self.switcher.as_mut() {
-                            switcher.completed(now);
+                            switcher.completed(
+                                *switcher_now.get_or_insert_with(|| nanos((ctx.now)())),
+                            );
                             if let Some((reason, _)) = switcher.last_reason()
                                 && reason != self.reason
                             {
