@@ -241,7 +241,9 @@ impl Worker {
             let lsc = h.lsc.as_ref().map(|l| from_col(l.row(ry), x0));
             let (black, gain) = (h.black[ry & 1], h.gain[ry & 1]);
             half::front_raw10_row(bytes, &mut row[PAD..PAD + w], black, gain, lsc, w);
-        } else if let (Arith::Int(ip), RawPacking::Csi2Raw10) = (&p.arith, src.packing) {
+        } else if let (Arith::Int(ip), RawPacking::Csi2Raw10) = (&p.arith, src.packing)
+            && simd::has_fused_raw10()
+        {
             let bytes = src.row(ry, src.span(x0, w));
             let gains = ip.gains.row(ry, x0, w, &mut self.gains);
             simd::front_raw10_row(bytes, &mut row[PAD..PAD + w], ip.black[ry & 1], gains, w);
@@ -749,6 +751,7 @@ impl Worker {
                 let dest = Dest::LumaChroma(y1, u_row, v_row);
                 self.colour_row(p, src, g, o0 + i + 1, 1, dest);
             } else if let Arith::Int(ip) = &p.arith
+                && simd::has_fused_quad_yuv()
                 && matches!(g.sample, Sample::Quads { step: 1 })
                 && ip.ccm.is_none()
                 && ip.lut.is_none()

@@ -6,72 +6,66 @@ use core::ops::Range;
 #[inline]
 #[target_feature(enable = "neon")]
 unsafe fn transpose_r8_8x8(mut r: [uint8x8_t; 8]) -> [uint8x8_t; 8] {
-    // SAFETY: NEON intrinsics operate in registers on `uint8x8_t` values.
-    unsafe {
-        let a0 = vtrn1_u8(r[0], r[1]);
-        let a1 = vtrn2_u8(r[0], r[1]);
-        let a2 = vtrn1_u8(r[2], r[3]);
-        let a3 = vtrn2_u8(r[2], r[3]);
-        let a4 = vtrn1_u8(r[4], r[5]);
-        let a5 = vtrn2_u8(r[4], r[5]);
-        let a6 = vtrn1_u8(r[6], r[7]);
-        let a7 = vtrn2_u8(r[6], r[7]);
+    let a0 = vtrn1_u8(r[0], r[1]);
+    let a1 = vtrn2_u8(r[0], r[1]);
+    let a2 = vtrn1_u8(r[2], r[3]);
+    let a3 = vtrn2_u8(r[2], r[3]);
+    let a4 = vtrn1_u8(r[4], r[5]);
+    let a5 = vtrn2_u8(r[4], r[5]);
+    let a6 = vtrn1_u8(r[6], r[7]);
+    let a7 = vtrn2_u8(r[6], r[7]);
 
-        let b0 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(a0), vreinterpret_u16_u8(a2)));
-        let b1 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(a0), vreinterpret_u16_u8(a2)));
-        let b2 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(a1), vreinterpret_u16_u8(a3)));
-        let b3 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(a1), vreinterpret_u16_u8(a3)));
-        let b4 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(a4), vreinterpret_u16_u8(a6)));
-        let b5 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(a4), vreinterpret_u16_u8(a6)));
-        let b6 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(a5), vreinterpret_u16_u8(a7)));
-        let b7 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(a5), vreinterpret_u16_u8(a7)));
+    let b0 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(a0), vreinterpret_u16_u8(a2)));
+    let b1 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(a0), vreinterpret_u16_u8(a2)));
+    let b2 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(a1), vreinterpret_u16_u8(a3)));
+    let b3 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(a1), vreinterpret_u16_u8(a3)));
+    let b4 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(a4), vreinterpret_u16_u8(a6)));
+    let b5 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(a4), vreinterpret_u16_u8(a6)));
+    let b6 = vreinterpret_u8_u16(vtrn1_u16(vreinterpret_u16_u8(a5), vreinterpret_u16_u8(a7)));
+    let b7 = vreinterpret_u8_u16(vtrn2_u16(vreinterpret_u16_u8(a5), vreinterpret_u16_u8(a7)));
 
-        r[0] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(b0), vreinterpret_u32_u8(b4)));
-        r[4] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(b0), vreinterpret_u32_u8(b4)));
-        r[1] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(b2), vreinterpret_u32_u8(b6)));
-        r[5] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(b2), vreinterpret_u32_u8(b6)));
-        r[2] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(b1), vreinterpret_u32_u8(b5)));
-        r[6] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(b1), vreinterpret_u32_u8(b5)));
-        r[3] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(b3), vreinterpret_u32_u8(b7)));
-        r[7] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(b3), vreinterpret_u32_u8(b7)));
-        r
-    }
+    r[0] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(b0), vreinterpret_u32_u8(b4)));
+    r[4] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(b0), vreinterpret_u32_u8(b4)));
+    r[1] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(b2), vreinterpret_u32_u8(b6)));
+    r[5] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(b2), vreinterpret_u32_u8(b6)));
+    r[2] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(b1), vreinterpret_u32_u8(b5)));
+    r[6] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(b1), vreinterpret_u32_u8(b5)));
+    r[3] = vreinterpret_u8_u32(vtrn1_u32(vreinterpret_u32_u8(b3), vreinterpret_u32_u8(b7)));
+    r[7] = vreinterpret_u8_u32(vtrn2_u32(vreinterpret_u32_u8(b3), vreinterpret_u32_u8(b7)));
+    r
 }
 
 #[inline]
 #[target_feature(enable = "neon")]
 unsafe fn transpose_u16_8x8(r: [uint16x8_t; 8]) -> [uint16x8_t; 8] {
-    // SAFETY: NEON intrinsics operate in registers on `uint16x8_t` values.
-    unsafe {
-        let a0 = vtrn1q_u16(r[0], r[1]);
-        let a1 = vtrn2q_u16(r[0], r[1]);
-        let a2 = vtrn1q_u16(r[2], r[3]);
-        let a3 = vtrn2q_u16(r[2], r[3]);
-        let a4 = vtrn1q_u16(r[4], r[5]);
-        let a5 = vtrn2q_u16(r[4], r[5]);
-        let a6 = vtrn1q_u16(r[6], r[7]);
-        let a7 = vtrn2q_u16(r[6], r[7]);
+    let a0 = vtrn1q_u16(r[0], r[1]);
+    let a1 = vtrn2q_u16(r[0], r[1]);
+    let a2 = vtrn1q_u16(r[2], r[3]);
+    let a3 = vtrn2q_u16(r[2], r[3]);
+    let a4 = vtrn1q_u16(r[4], r[5]);
+    let a5 = vtrn2q_u16(r[4], r[5]);
+    let a6 = vtrn1q_u16(r[6], r[7]);
+    let a7 = vtrn2q_u16(r[6], r[7]);
 
-        let b0 = vreinterpretq_u16_u32(vtrn1q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2)));
-        let b1 = vreinterpretq_u16_u32(vtrn2q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2)));
-        let b2 = vreinterpretq_u16_u32(vtrn1q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3)));
-        let b3 = vreinterpretq_u16_u32(vtrn2q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3)));
-        let b4 = vreinterpretq_u16_u32(vtrn1q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6)));
-        let b5 = vreinterpretq_u16_u32(vtrn2q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6)));
-        let b6 = vreinterpretq_u16_u32(vtrn1q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7)));
-        let b7 = vreinterpretq_u16_u32(vtrn2q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7)));
+    let b0 = vreinterpretq_u16_u32(vtrn1q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2)));
+    let b1 = vreinterpretq_u16_u32(vtrn2q_u32(vreinterpretq_u32_u16(a0), vreinterpretq_u32_u16(a2)));
+    let b2 = vreinterpretq_u16_u32(vtrn1q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3)));
+    let b3 = vreinterpretq_u16_u32(vtrn2q_u32(vreinterpretq_u32_u16(a1), vreinterpretq_u32_u16(a3)));
+    let b4 = vreinterpretq_u16_u32(vtrn1q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6)));
+    let b5 = vreinterpretq_u16_u32(vtrn2q_u32(vreinterpretq_u32_u16(a4), vreinterpretq_u32_u16(a6)));
+    let b6 = vreinterpretq_u16_u32(vtrn1q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7)));
+    let b7 = vreinterpretq_u16_u32(vtrn2q_u32(vreinterpretq_u32_u16(a5), vreinterpretq_u32_u16(a7)));
 
-        [
-            vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u16(b0), vreinterpretq_u64_u16(b4))),
-            vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u16(b2), vreinterpretq_u64_u16(b6))),
-            vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u16(b1), vreinterpretq_u64_u16(b5))),
-            vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u16(b3), vreinterpretq_u64_u16(b7))),
-            vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u16(b0), vreinterpretq_u64_u16(b4))),
-            vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u16(b2), vreinterpretq_u64_u16(b6))),
-            vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u16(b1), vreinterpretq_u64_u16(b5))),
-            vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u16(b3), vreinterpretq_u64_u16(b7))),
-        ]
-    }
+    [
+        vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u16(b0), vreinterpretq_u64_u16(b4))),
+        vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u16(b2), vreinterpretq_u64_u16(b6))),
+        vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u16(b1), vreinterpretq_u64_u16(b5))),
+        vreinterpretq_u16_u64(vtrn1q_u64(vreinterpretq_u64_u16(b3), vreinterpretq_u64_u16(b7))),
+        vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u16(b0), vreinterpretq_u64_u16(b4))),
+        vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u16(b2), vreinterpretq_u64_u16(b6))),
+        vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u16(b1), vreinterpretq_u64_u16(b5))),
+        vreinterpretq_u16_u64(vtrn2q_u64(vreinterpretq_u64_u16(b3), vreinterpretq_u64_u16(b7))),
+    ]
 }
 
 /// # Safety

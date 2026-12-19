@@ -455,6 +455,7 @@ fn u8_luma_leaves_match() {
             let m = width - 2;
             let mut want = vec![0u16; m];
             scalar::bayer_luma_u8_interior(rows, base, &mut want);
+            #[allow(unused_mut)]
             let mut leaves: Vec<(&str, usize, Vec<u16>)> = Vec::new();
             #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
             for f in [

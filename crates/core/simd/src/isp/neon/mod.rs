@@ -71,6 +71,17 @@ pub(super) fn front_row(
     done(unsafe { bayer::front(row, black, gains, shift, width) })
 }
 
+pub(super) fn front_raw10_row(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized slices for `width`.
+    done(unsafe { bayer::front_raw10(src, dst, black, gains, width) })
+}
+
 pub(super) fn demosaic_bilinear_row(
     rows: [&[u16]; 3],
     out: [&mut [u16]; 3],
@@ -205,6 +216,40 @@ pub(super) fn rgb_to_uv_row(
     interleaved: bool,
 ) -> Option<(SimdBackend, usize)> {
     done(unsafe { color::rgb_to_uv(top, bottom, u, v, width, c, interleaved) })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn quad_rgb_narrow_yuv_rows(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized all slices for `width`.
+    done(unsafe {
+        color::quad_rgb_narrow_yuv(
+            top0,
+            bot0,
+            top1,
+            bot1,
+            y0,
+            y1,
+            u,
+            v,
+            width,
+            pattern,
+            c,
+            interleaved,
+        )
+    })
 }
 
 pub(super) fn zone_sums(

@@ -140,6 +140,16 @@ pub(super) fn front_row(
     })
 }
 
+pub(super) fn front_raw10_row(
+    _src: &[u8],
+    _dst: &mut [u16],
+    _black: [u16; 2],
+    _gains: &[u16],
+    _width: usize,
+) -> Option<(SimdBackend, usize)> {
+    None
+}
+
 pub(super) fn demosaic_bilinear_row(
     rows: [&[u16]; 3],
     out: [&mut [u16]; 3],
@@ -271,6 +281,24 @@ pub(super) fn rgb_to_uv_row(
     run(width, || unsafe {
         color::rgb_to_uv(top, bottom, u, v, width, c, interleaved)
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn quad_rgb_narrow_yuv_rows(
+    _top0: &[u16],
+    _bot0: &[u16],
+    _top1: &[u16],
+    _bot1: &[u16],
+    _y0: &mut [u8],
+    _y1: &mut [u8],
+    _u: &mut [u8],
+    _v: &mut [u8],
+    _width: usize,
+    _pattern: CfaOrder,
+    _c: &YuvCoeffs,
+    _interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    None
 }
 
 pub(super) fn zone_sums(

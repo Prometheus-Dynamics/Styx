@@ -182,6 +182,70 @@ pub(in crate::isp) unsafe fn front(
     x
 }
 
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn front_raw10_8(
+    v: uint8x16_t,
+    hi_t: uint8x16_t,
+    lo_t: uint8x16_t,
+    sh: int16x8_t,
+    low_mask: uint16x8_t,
+    bl: uint16x8_t,
+    max: uint16x8_t,
+    g: uint16x8_t,
+) -> uint16x8_t {
+    let high = vshlq_n_u16::<2>(vreinterpretq_u16_u8(vqtbl1q_u8(v, hi_t)));
+    let low = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, lo_t)), sh);
+    let raw = vorrq_u16(high, vandq_u16(low, low_mask));
+    let shifted = vshlq_n_u16::<6>(vqsubq_u16(raw, bl));
+    let lo = vmull_u16(vget_low_u16(shifted), vget_low_u16(g));
+    let hi = vmull_high_u16(shifted, g);
+    let out = vcombine_u16(vshrn_n_u32::<16>(lo), vshrn_n_u32::<16>(hi));
+    vminq_u16(out, max)
+}
+
+/// Fused CSI-2 RAW10 unpack + [`front`] (`shift = 6`) into `dst[..width]`.
+///
+/// # Safety
+/// NEON must be available (always on AArch64); `src` holds at least `raw10_bytes(width)` bytes,
+/// `dst` and `gains` hold `width` samples.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn front_raw10(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) -> usize {
+    let (mut x, mut off) = (0, 0);
+    // SAFETY: 16 bytes read at `off`, 8 samples read from `gains` and written to `dst` at `x`.
+    unsafe {
+        let hi_t = vld1q_u8(RAW10_HIGH.as_ptr());
+        let lo_t = vld1q_u8(RAW10_LOW.as_ptr());
+        let sh = vld1q_s16(RAW10_SHIFT.as_ptr());
+        let low_mask = vdupq_n_u16(3);
+        let bl = pair(black[0], black[1]);
+        let max = vdupq_n_u16(4095);
+        while x + 8 <= width && off + 16 <= src.len() {
+            let v = vld1q_u8(src.as_ptr().add(off));
+            let g = ld(gains, x);
+            st(dst, x, front_raw10_8(v, hi_t, lo_t, sh, low_mask, bl, max, g));
+            x += 8;
+            off += 10;
+        }
+        if x + 8 <= width && off + 10 <= src.len() {
+            let mut tail = [0u8; 16];
+            let rem = src.len() - off;
+            tail[..rem].copy_from_slice(&src[off..]);
+            let v = vld1q_u8(tail.as_ptr());
+            let g = ld(gains, x);
+            st(dst, x, front_raw10_8(v, hi_t, lo_t, sh, low_mask, bl, max, g));
+            x += 8;
+        }
+    }
+    x
+}
+
 #[inline(always)]
 unsafe fn store_rgb(
     out: &mut [&mut [u16]; 3],

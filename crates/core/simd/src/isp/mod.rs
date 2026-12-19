@@ -363,6 +363,24 @@ pub fn unpack_raw10_row(src: &[u8], dst: &mut [u16], width: usize) -> SimdBacken
     })
 }
 
+/// Whether [`front_raw10_row`] has a vector leaf on the current CPU.
+pub fn has_fused_raw10() -> bool {
+    if !crate::vector_enabled() {
+        return false;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    {
+        return true;
+    }
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        let f = X86FeatureSet::detect();
+        return f.ssse3 || f.avx2;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// Fused CSI-2 RAW10 unpack + [`front_row`] (`shift = 6`) into `dst[..width]`.
 pub fn front_raw10_row(
     src: &[u8],
@@ -372,14 +390,7 @@ pub fn front_raw10_row(
     width: usize,
 ) -> SimdBackend {
     let (src, dst, gains) = (&src[..raw10_bytes(width)], &mut dst[..width], &gains[..width]);
-    #[allow(unused_mut, unused_assignments)]
-    let mut outcome: Option<(SimdBackend, usize)> = None;
-    if crate::vector_enabled() {
-        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
-        {
-            outcome = x86::front_raw10_row(X86FeatureSet::detect(), src, dst, black, gains, width);
-        }
-    }
+    let outcome = leaf!(front_raw10_row(src, dst, black, gains, width));
     finish(outcome, width, |d, n| {
         debug_assert_eq!(d % 4, 0);
         scalar::front_raw10_row(&src[d / 4 * 5..], &mut dst[d..], black, &gains[d..], n)
@@ -860,6 +871,23 @@ pub fn rgb_to_uv_row(
     })
 }
 
+/// Whether [`quad_rgb_narrow_yuv_rows`] has a vector leaf on the current CPU.
+pub fn has_fused_quad_yuv() -> bool {
+    if !crate::vector_enabled() {
+        return false;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    {
+        return true;
+    }
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        return X86FeatureSet::detect().avx2;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
 /// Fused half-scale 4:2:0 output for two quad rows (`width` even output pixels per row):
 /// [`quad_rgb_row`] + [`narrow_row`] + [`rgb_to_y_row`] + [`rgb_to_uv_row`].
 #[allow(clippy::too_many_arguments)]
@@ -890,28 +918,20 @@ pub fn quad_rgb_narrow_yuv_rows(
     } else {
         (&mut u[..width / 2], &mut v[..width / 2])
     };
-    #[allow(unused_mut, unused_assignments)]
-    let mut outcome: Option<(SimdBackend, usize)> = None;
-    if crate::vector_enabled() {
-        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
-        {
-            outcome = x86::quad_rgb_narrow_yuv_rows(
-                X86FeatureSet::detect(),
-                top0,
-                bot0,
-                top1,
-                bot1,
-                y0,
-                y1,
-                &mut *u,
-                &mut *v,
-                width,
-                pattern,
-                c,
-                interleaved,
-            );
-        }
-    }
+    let outcome = leaf!(quad_rgb_narrow_yuv_rows(
+        top0,
+        bot0,
+        top1,
+        bot1,
+        y0,
+        y1,
+        &mut *u,
+        &mut *v,
+        width,
+        pattern,
+        c,
+        interleaved,
+    ));
     finish(outcome, width, |d, n| {
         debug_assert!(d.is_multiple_of(2));
         let (uo, vo) = if interleaved { (d, 0) } else { (d / 2, d / 2) };
