@@ -52,10 +52,21 @@ pub(crate) enum OutputFormat {
 
 impl OutputFormat {
     pub(crate) fn parse(text: &str) -> Result<Self, &'static str> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "" | "grey" | "gray" | "luma" | "y8" => Ok(Self::Grey),
-            "rgb24" | "rgb" | "rg24" => Ok(Self::Rgb24),
-            _ => Err("styx.mjpeg_source: output_format must be \"grey\" or \"rgb24\""),
+        let trimmed = text.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("grey")
+            || trimmed.eq_ignore_ascii_case("gray")
+            || trimmed.eq_ignore_ascii_case("luma")
+            || trimmed.eq_ignore_ascii_case("y8")
+        {
+            Ok(Self::Grey)
+        } else if trimmed.eq_ignore_ascii_case("rgb24")
+            || trimmed.eq_ignore_ascii_case("rgb")
+            || trimmed.eq_ignore_ascii_case("rg24")
+        {
+            Ok(Self::Rgb24)
+        } else {
+            Err("styx.mjpeg_source: output_format must be \"grey\" or \"rgb24\"")
         }
     }
 
@@ -334,27 +345,25 @@ impl DecoderPool {
 
         // Evict any excess queued frames before acquiring from the pool so a full queue drops the
         // oldest queued frame instead of starving `pool.acquire` and dropping this newest frame.
-        loop {
-            let evicted = {
-                let mut state = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.frames.len() >= MAX_QUEUED {
-                    let old = state.frames.pop_front();
-                    if old.is_some() {
-                        state.dropped += 1;
-                    }
-                    old
+        // Pop them all under one lock and drop outside the lock to release buffers without holding it.
+        let mut evicted_batch = [const { None }; POOL_BUFFERS];
+        let mut evicted_count = 0usize;
+        {
+            let mut state = shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while state.frames.len() >= MAX_QUEUED && evicted_count < POOL_BUFFERS {
+                if let Some(old) = state.frames.pop_front() {
+                    state.dropped += 1;
+                    evicted_batch[evicted_count] = Some(old);
+                    evicted_count += 1;
                 } else {
-                    None
+                    break;
                 }
-            };
-            match evicted {
-                Some(old) => drop(old),
-                None => break,
             }
         }
+        drop(evicted_batch);
 
         let mut lease = match pool.acquire(entry) {
             Ok(lease) => lease,
@@ -919,6 +928,9 @@ fn read_raw_mjpeg<R: Read>(
 /// Trims any leading/trailing transport bytes outside the JPEG SOI (`FF D8`) .. EOI (`FF D9`)
 /// markers.
 fn trim_jpeg_markers(data: &[u8]) -> Option<&[u8]> {
+    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 && data[data.len() - 2] == 0xFF && data[data.len() - 1] == 0xD9 {
+        return Some(data);
+    }
     let start = data.windows(2).position(|w| w == [0xFF, 0xD8])?;
     let tail = &data[start..];
     let end = tail.windows(2).rposition(|w| w == [0xFF, 0xD9])?;
@@ -961,12 +973,17 @@ mod tests {
 
     #[test]
     fn trims_jpeg_soi_and_eoi_markers() {
+        let exact = [0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9];
+        assert_eq!(trim_jpeg_markers(&exact), Some(&exact[..]));
         let raw = [0x0D, 0x0A, 0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9, 0x0D, 0x0A];
         assert_eq!(
             trim_jpeg_markers(&raw),
             Some(&[0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9][..])
         );
         assert_eq!(trim_jpeg_markers(&[0x00, 0x01]), None);
+        assert_eq!(OutputFormat::parse(" GREY "), Ok(OutputFormat::Grey));
+        assert_eq!(OutputFormat::parse("RgB24"), Ok(OutputFormat::Rgb24));
+        assert!(OutputFormat::parse("nv12").is_err());
     }
 
     /// A server that accepts and then goes silent, mid-picture and before its headers: a step

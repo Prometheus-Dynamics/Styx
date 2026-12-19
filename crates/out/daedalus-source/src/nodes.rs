@@ -777,6 +777,7 @@ impl Default for MjpegSourceConfig {
 
 struct ActiveMjpeg {
     url: String,
+    raw_format: String,
     format: OutputFormat,
     client: MjpegClient,
     last_dropped: u64,
@@ -828,30 +829,41 @@ fn mjpeg_source(
             reason: "styx.mjpeg_source: url is empty",
         });
     }
-    let parsed_url = HttpUrl::parse(&config.url).map_err(|reason| Fault {
-        code: fault::FaultCode::Other as u32,
-        reason,
-    })?;
-    let format = OutputFormat::parse(&config.output_format).map_err(|reason| Fault {
-        code: fault::FaultCode::Other as u32,
-        reason,
-    })?;
 
-    let restart = state
+    // Fast path: skip URL and format parsing (and their String allocations) on steady-state steps
+    // while `url` and `output_format` are unchanged.
+    let needs_check = state
         .active
         .as_ref()
-        .is_none_or(|a| a.url != config.url || a.format != format);
-    if restart {
-        // Drop any previous worker cleanly before starting the replacement.
-        state.active = None;
-        state.active = Some(ActiveMjpeg {
-            url: config.url.clone(),
-            format,
-            client: MjpegClient::start(parsed_url, format),
-            last_dropped: 0,
-            last_decode_errors: 0,
-            last_reconnects: 0,
-        });
+        .is_none_or(|a| a.url != config.url || a.raw_format != config.output_format);
+    if needs_check {
+        let format = OutputFormat::parse(&config.output_format).map_err(|reason| Fault {
+            code: fault::FaultCode::Other as u32,
+            reason,
+        })?;
+        let restart = state
+            .active
+            .as_ref()
+            .is_none_or(|a| a.url != config.url || a.format != format);
+        if restart {
+            let parsed_url = HttpUrl::parse(&config.url).map_err(|reason| Fault {
+                code: fault::FaultCode::Other as u32,
+                reason,
+            })?;
+            // Drop any previous worker cleanly before starting the replacement.
+            state.active = None;
+            state.active = Some(ActiveMjpeg {
+                url: config.url.clone(),
+                raw_format: config.output_format.clone(),
+                format,
+                client: MjpegClient::start(parsed_url, format),
+                last_dropped: 0,
+                last_decode_errors: 0,
+                last_reconnects: 0,
+            });
+        } else if let Some(active) = state.active.as_mut() {
+            active.raw_format.clone_from(&config.output_format);
+        }
     }
 
     let active = state.active.as_mut().expect("active initialized above");
