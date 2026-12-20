@@ -124,10 +124,59 @@ void load_tile(ivec2 origin) {
     uint ly = gl_LocalInvocationID.y;
     bool interior = origin.x >= 0 && origin.x + TW <= int(P.width)
         && origin.y >= 0 && origin.y + TH <= int(P.height);
-    // Uniform RAW10 pair fast path for interior tiles with even origin.x: every active lane reads
-    // one aligned even/odd pair (3 bytes vs 4) and 1 LSC word vs 2, with wave-uniform row metadata
-    // and no divergent 3-way lane split (keeps V3D 7.1 register pressure and code size low).
-    bool fast10 = SPEC_PACKING == PACK_RAW10 && interior && (origin.x & 1) == 0;
+
+    // Fast path for interior CSI-2 RAW10 tiles aligned to 4-pixel groups:
+    // 5 byte reads per 4 pixels (vs 6 for pairs, 8 for scalar) and 2 LSC words per 4 pixels.
+    if (SPEC_PACKING == PACK_RAW10 && interior && (origin.x & 3) == 2 && origin.x >= 2) {
+        for (int ty = int(ly); ty < TH; ty += 8) {
+            uint y = uint(origin.y + ty);
+            uint base = y * P.in_stride;
+            uint y_par = y & 1u;
+            uint row_a = 0u, row_b = 0u;
+            int f = 0;
+            if (SPEC_LSC_ON != 0u) {
+                lsc_row_meta(y, row_a, row_b, f);
+            }
+            uint bl0 = P.black[y_par * 2u];
+            uint bl1 = P.black[y_par * 2u + 1u];
+            uint fg0 = P.flat_gain[y_par * 2u];
+            uint fg1 = P.flat_gain[y_par * 2u + 1u];
+            int row_off = ty * TW;
+            if (lx < 8u) {
+                uint tx = 2u + lx * 4u;
+                uint x4 = uint(origin.x) + tx;
+                uint s0, s1, s2, s3;
+                raw10_group(base, x4, s0, s1, s2, s3);
+                uvec2 g0 = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x4) : uvec2(fg0, fg1);
+                uvec2 g1 = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x4 + 2u) : uvec2(fg0, fg1);
+                tile[row_off + int(tx)] = front_with_gain(s0, bl0, g0.x);
+                tile[row_off + int(tx) + 1] = front_with_gain(s1, bl1, g0.y);
+                tile[row_off + int(tx) + 2] = front_with_gain(s2, bl0, g1.x);
+                tile[row_off + int(tx) + 3] = front_with_gain(s3, bl1, g1.y);
+            } else if (lx == 8u) {
+                uint x = uint(origin.x);
+                uint g = base + (x >> 2) * 5u;
+                uint lo = rb(g + 4u);
+                uint s0 = (rb(g + 2u) << 2) | ((lo >> 4) & 3u);
+                uint s1 = (rb(g + 3u) << 2) | ((lo >> 6) & 3u);
+                uvec2 gp = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x) : uvec2(fg0, fg1);
+                tile[row_off] = front_with_gain(s0, bl0, gp.x);
+                tile[row_off + 1] = front_with_gain(s1, bl1, gp.y);
+            } else if (lx == 9u) {
+                uint x = uint(origin.x) + 34u;
+                uint g = base + (x >> 2) * 5u;
+                uint lo = rb(g + 4u);
+                uint s0 = (rb(g) << 2) | (lo & 3u);
+                uint s1 = (rb(g + 1u) << 2) | ((lo >> 2) & 3u);
+                uvec2 gp = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x) : uvec2(fg0, fg1);
+                tile[row_off + 34] = front_with_gain(s0, bl0, gp.x);
+                tile[row_off + 35] = front_with_gain(s1, bl1, gp.y);
+            }
+        }
+        return;
+    }
+
+    // General 2D tile loader: zero div/mod and row-hoisted LSC metadata.
     for (int ty = int(ly); ty < TH; ty += 8) {
         uint y = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.height);
         uint base = y * P.in_stride;
@@ -138,24 +187,9 @@ void load_tile(ivec2 origin) {
             lsc_row_meta(y, row_a, row_b, f);
         }
         int row_off = ty * TW;
-        if (fast10) {
-            uint bl0 = P.black[y_par * 2u];
-            uint bl1 = P.black[y_par * 2u + 1u];
-            uint fg0 = P.flat_gain[y_par * 2u];
-            uint fg1 = P.flat_gain[y_par * 2u + 1u];
-            for (int px = int(lx); px < TW / 2; px += 16) {
-                uint x = uint(origin.x + px * 2);
-                uint s0, s1;
-                raw10_pair(base, x, s0, s1);
-                uvec2 gp = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x) : uvec2(fg0, fg1);
-                tile[row_off + px * 2] = front_with_gain(s0, bl0, gp.x);
-                tile[row_off + px * 2 + 1] = front_with_gain(s1, bl1, gp.y);
-            }
-        } else {
-            for (int tx = int(lx); tx < TW; tx += 16) {
-                uint x = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.width);
-                tile[row_off + tx] = front_row_sample(base, x, y_par, row_a, row_b, f);
-            }
+        for (int tx = int(lx); tx < TW; tx += 16) {
+            uint x = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.width);
+            tile[row_off + tx] = front_row_sample(base, x, y_par, row_a, row_b, f);
         }
     }
 }
@@ -173,42 +207,46 @@ void main() {
     }
     int lx = int(gl_LocalInvocationID.x) * 2 + 2;
     int ly = int(gl_LocalInvocationID.y) * 2 + 2;
-    // Keep the 2x2 loop rolled (and avoid a px[4] array) so SPIR-V and V3D register live ranges
-    // stay compact across all specialized output formats and demosaic modes.
-    ivec3 sum = ivec3(0);
-    for (uint k = 0u; k < 4u; k++) {
-        uint dx = k & 1u, dy = k >> 1;
-        bool g = (P.green_even[dy] != 0u) != (dx != 0u);
-        bool xr = P.x_is_red[dy] != 0u;
-        uvec3 p = tone3_mode(
-            colour_mode(demosaic_px(lx + int(dx), ly + int(dy), g, xr), SPEC_CCM_ON),
-            SPEC_TONE
-        );
-        uint x = x0 + dx, y = y0 + dy;
-        if (SPEC_OUT_KIND == OUT_PLANES) {
-            uvec3 yuv = planes_of(p);
-            put(0u, x, y, yuv.r);
-            put(1u, x, y, yuv.g);
-            put(2u, x, y, yuv.b);
-        } else if (SPEC_OUT_KIND == OUT_RGB24) {
-            uint rx = x * 3u;
-            put(0u, rx, y, p.r);
-            put(0u, rx + 1u, y, p.g);
-            put(0u, rx + 2u, y, p.b);
-        } else {
-            put(0u, x, y, luma8(p));
-            sum += ivec3(p);
-        }
+    // Every 2x2 quad sits at even (win_x + x0, win_y + y0), so the four sample parities are fixed.
+    // Unrolled 2x2 gives V3D 7.1 full ILP across all four pixels' loads and arithmetic.
+    bool g0 = P.green_even[0] != 0u;
+    bool g1 = P.green_even[1] != 0u;
+    bool r0 = P.x_is_red[0] != 0u;
+    bool r1 = P.x_is_red[1] != 0u;
+    uvec3 p0 = tone3_mode(colour_mode(demosaic_px(lx, ly, g0, r0), SPEC_CCM_ON), SPEC_TONE);
+    uvec3 p1 = tone3_mode(colour_mode(demosaic_px(lx + 1, ly, !g0, r0), SPEC_CCM_ON), SPEC_TONE);
+    uvec3 p2 = tone3_mode(colour_mode(demosaic_px(lx, ly + 1, g1, r1), SPEC_CCM_ON), SPEC_TONE);
+    uvec3 p3 = tone3_mode(colour_mode(demosaic_px(lx + 1, ly + 1, !g1, r1), SPEC_CCM_ON), SPEC_TONE);
+    if (SPEC_OUT_KIND == OUT_PLANES) {
+        uvec3 yuv0 = planes_of(p0);
+        put(0u, x0, y0, yuv0.r); put(1u, x0, y0, yuv0.g); put(2u, x0, y0, yuv0.b);
+        uvec3 yuv1 = planes_of(p1);
+        put(0u, x0 + 1u, y0, yuv1.r); put(1u, x0 + 1u, y0, yuv1.g); put(2u, x0 + 1u, y0, yuv1.b);
+        uvec3 yuv2 = planes_of(p2);
+        put(0u, x0, y0 + 1u, yuv2.r); put(1u, x0, y0 + 1u, yuv2.g); put(2u, x0, y0 + 1u, yuv2.b);
+        uvec3 yuv3 = planes_of(p3);
+        put(0u, x0 + 1u, y0 + 1u, yuv3.r); put(1u, x0 + 1u, y0 + 1u, yuv3.g); put(2u, x0 + 1u, y0 + 1u, yuv3.b);
+        return;
     }
-    if (SPEC_OUT_KIND == OUT_NV12 || SPEC_OUT_KIND == OUT_I420) {
-        ivec3 m = (sum + 2) >> 2;
-        uint cb = chroma8(m, false), cr = chroma8(m, true);
-        if (SPEC_OUT_KIND == OUT_NV12) {
-            put(1u, x0, y0 >> 1, cb);
-            put(1u, x0 + 1u, y0 >> 1, cr);
-        } else {
-            put(1u, x0 >> 1, y0 >> 1, cb);
-            put(2u, x0 >> 1, y0 >> 1, cr);
-        }
+    if (SPEC_OUT_KIND == OUT_RGB24) {
+        uint rx0 = x0 * 3u;
+        put(0u, rx0, y0, p0.r); put(0u, rx0 + 1u, y0, p0.g); put(0u, rx0 + 2u, y0, p0.b);
+        put(0u, rx0 + 3u, y0, p1.r); put(0u, rx0 + 4u, y0, p1.g); put(0u, rx0 + 5u, y0, p1.b);
+        put(0u, rx0, y0 + 1u, p2.r); put(0u, rx0 + 1u, y0 + 1u, p2.g); put(0u, rx0 + 2u, y0 + 1u, p2.b);
+        put(0u, rx0 + 3u, y0 + 1u, p3.r); put(0u, rx0 + 4u, y0 + 1u, p3.g); put(0u, rx0 + 5u, y0 + 1u, p3.b);
+        return;
+    }
+    put(0u, x0, y0, luma8(p0));
+    put(0u, x0 + 1u, y0, luma8(p1));
+    put(0u, x0, y0 + 1u, luma8(p2));
+    put(0u, x0 + 1u, y0 + 1u, luma8(p3));
+    ivec3 m = (ivec3(p0 + p1 + p2 + p3) + 2) >> 2;
+    uint cb = chroma8(m, false), cr = chroma8(m, true);
+    if (SPEC_OUT_KIND == OUT_NV12) {
+        put(1u, x0, y0 >> 1, cb);
+        put(1u, x0 + 1u, y0 >> 1, cr);
+    } else {
+        put(1u, x0 >> 1, y0 >> 1, cb);
+        put(2u, x0 >> 1, y0 >> 1, cr);
     }
 }

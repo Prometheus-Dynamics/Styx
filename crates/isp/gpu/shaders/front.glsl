@@ -22,6 +22,16 @@ uint rb(uint i) {
     return uint(raw[P.in_offset + i]);
 }
 
+// Read an aligned 4-pixel CSI-2 RAW10 group (5 bytes instead of 8).
+void raw10_group(uint base, uint x4, out uint s0, out uint s1, out uint s2, out uint s3) {
+    uint g = base + (x4 >> 2) * 5u;
+    uint lo = rb(g + 4u);
+    s0 = (rb(g) << 2) | (lo & 3u);
+    s1 = (rb(g + 1u) << 2) | ((lo >> 2) & 3u);
+    s2 = (rb(g + 2u) << 2) | ((lo >> 4) & 3u);
+    s3 = (rb(g + 3u) << 2) | ((lo >> 6) & 3u);
+}
+
 // Read an aligned even/odd 2-pixel CSI-2 RAW10 pair (3 bytes instead of 4).
 void raw10_pair(uint base, uint x_even, out uint s0, out uint s1) {
     uint g = base + (x_even >> 2) * 5u;

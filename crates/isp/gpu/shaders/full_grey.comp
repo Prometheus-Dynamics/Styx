@@ -32,7 +32,50 @@ void load_tile(ivec2 origin) {
     uint ly = gl_LocalInvocationID.y;
     bool interior = origin.x >= 0 && origin.x + TW <= int(P.width)
         && origin.y >= 0 && origin.y + TH <= int(P.height);
-    bool fast10 = SPEC_PACKING == PACK_RAW10 && interior && (origin.x & 1) == 0;
+    if (SPEC_PACKING == PACK_RAW10 && interior && (origin.x & 3) == 2 && origin.x >= 2) {
+        for (int ty = int(ly); ty < TH; ty += 8) {
+            uint y = uint(origin.y + ty);
+            uint base = y * P.in_stride;
+            uint y_par = y & 1u;
+            uint row_a = 0u, row_b = 0u;
+            int f = 0;
+            if (SPEC_LSC_ON != 0u) {
+                lsc_row_meta(y, row_a, row_b, f);
+            }
+            uint bl0 = P.black[y_par * 2u];
+            uint bl1 = P.black[y_par * 2u + 1u];
+            uint fg0 = P.flat_gain[y_par * 2u];
+            uint fg1 = P.flat_gain[y_par * 2u + 1u];
+            int row_off = ty * TW;
+            if (lx < 8u) {
+                uint tx = 2u + lx * 4u;
+                uint x4 = uint(origin.x) + tx;
+                uint s0, s1, s2, s3;
+                raw10_group(base, x4, s0, s1, s2, s3);
+                uvec2 g0 = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x4) : uvec2(fg0, fg1);
+                uvec2 g1 = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x4 + 2u) : uvec2(fg0, fg1);
+                tile[row_off + int(tx)] = front_with_gain(s0, bl0, g0.x);
+                tile[row_off + int(tx) + 1] = front_with_gain(s1, bl1, g0.y);
+                tile[row_off + int(tx) + 2] = front_with_gain(s2, bl0, g1.x);
+                tile[row_off + int(tx) + 3] = front_with_gain(s3, bl1, g1.y);
+            } else if (lx == 8u) {
+                // Only tx = 1 is read by the 3x3 luma stencil (tx = 0 is unused).
+                uint x = uint(origin.x);
+                uint g = base + (x >> 2) * 5u;
+                uint s1 = (rb(g + 3u) << 2) | ((rb(g + 4u) >> 6) & 3u);
+                uint gain = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x).y : fg1;
+                tile[row_off + 1] = front_with_gain(s1, bl1, gain);
+            } else if (lx == 9u) {
+                // Only tx = 34 is read by the 3x3 luma stencil (tx = 35 is unused).
+                uint x = uint(origin.x) + 34u;
+                uint g = base + (x >> 2) * 5u;
+                uint s0 = (rb(g) << 2) | (rb(g + 4u) & 3u);
+                uint gain = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x).x : fg0;
+                tile[row_off + 34] = front_with_gain(s0, bl0, gain);
+            }
+        }
+        return;
+    }
     for (int ty = int(ly); ty < TH; ty += 8) {
         uint y = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.height);
         uint base = y * P.in_stride;
@@ -43,24 +86,9 @@ void load_tile(ivec2 origin) {
             lsc_row_meta(y, row_a, row_b, f);
         }
         int row_off = ty * TW;
-        if (fast10) {
-            uint bl0 = P.black[y_par * 2u];
-            uint bl1 = P.black[y_par * 2u + 1u];
-            uint fg0 = P.flat_gain[y_par * 2u];
-            uint fg1 = P.flat_gain[y_par * 2u + 1u];
-            for (int px = int(lx); px < TW / 2; px += 16) {
-                uint x = uint(origin.x + px * 2);
-                uint s0, s1;
-                raw10_pair(base, x, s0, s1);
-                uvec2 gp = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x) : uvec2(fg0, fg1);
-                tile[row_off + px * 2] = front_with_gain(s0, bl0, gp.x);
-                tile[row_off + px * 2 + 1] = front_with_gain(s1, bl1, gp.y);
-            }
-        } else {
-            for (int tx = int(lx); tx < TW; tx += 16) {
-                uint x = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.width);
-                tile[row_off + tx] = front_row_sample(base, x, y_par, row_a, row_b, f);
-            }
+        for (int tx = int(lx); tx < TW; tx += 16) {
+            uint x = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.width);
+            tile[row_off + tx] = front_row_sample(base, x, y_par, row_a, row_b, f);
         }
     }
 }
@@ -90,8 +118,8 @@ void main() {
     uint y10 = (h0.y + 2u * h1.y + h2.y + 8u) >> 4;
     uint y01 = (h1.x + 2u * h2.x + h3.x + 8u) >> 4;
     uint y11 = (h1.y + 2u * h2.y + h3.y + 8u) >> 4;
-    for (uint k = 0u; k < 4u; k++) {
-        uint v = k == 0u ? y00 : (k == 1u ? y10 : (k == 2u ? y01 : y11));
-        put(x0 + (k & 1u), y0 + (k >> 1), tone_mode(v, SPEC_TONE));
-    }
+    put(x0, y0, tone_mode(y00, SPEC_TONE));
+    put(x0 + 1u, y0, tone_mode(y10, SPEC_TONE));
+    put(x0, y0 + 1u, tone_mode(y01, SPEC_TONE));
+    put(x0 + 1u, y0 + 1u, tone_mode(y11, SPEC_TONE));
 }
