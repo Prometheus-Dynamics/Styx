@@ -249,6 +249,53 @@ pub(in crate::isp) unsafe fn front_raw10(
     x
 }
 
+/// Fused 8-bit unpack + [`front`] (`shift = 8`) into `dst[..width]`, 16 pixels per iteration.
+///
+/// # Safety
+/// NEON must be available (always on AArch64); `src`, `dst`, and `gains` hold `width` samples.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn front_u8(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) -> usize {
+    let mut x = 0;
+    // SAFETY: 16 bytes read from `src`, 16 samples read from `gains` and written to `dst` at `x`.
+    unsafe {
+        let bl = pair(black[0], black[1]);
+        let max = vdupq_n_u16(4095);
+        let front8 = |raw: uint16x8_t, g: uint16x8_t| {
+            let v = vshlq_n_u16::<8>(vqsubq_u16(raw, bl));
+            let lo = vmull_u16(vget_low_u16(v), vget_low_u16(g));
+            let hi = vmull_high_u16(v, g);
+            vminq_u16(
+                vcombine_u16(vshrn_n_u32::<16>(lo), vshrn_n_u32::<16>(hi)),
+                max,
+            )
+        };
+        while x + 16 <= width {
+            let bytes = vld1q_u8(src.as_ptr().add(x));
+            let raw_lo = vmovl_u8(vget_low_u8(bytes));
+            let raw_hi = vmovl_high_u8(bytes);
+            let g_lo = ld(gains, x);
+            let g_hi = ld(gains, x + 8);
+            st(dst, x, front8(raw_lo, g_lo));
+            st(dst, x + 8, front8(raw_hi, g_hi));
+            x += 16;
+        }
+        if x + 8 <= width {
+            let bytes = vld1_u8(src.as_ptr().add(x));
+            let raw = vmovl_u8(bytes);
+            let g = ld(gains, x);
+            st(dst, x, front8(raw, g));
+            x += 8;
+        }
+    }
+    x
+}
+
 #[inline(always)]
 unsafe fn store_rgb(
     out: &mut [&mut [u16]; 3],
@@ -722,6 +769,88 @@ pub(in crate::isp) unsafe fn zone_sums(
                 vaddvq_u32(ls),
             ],
         )
+    }
+}
+
+/// Fused [`zone_sums`] + [`luma_bins`]: loads R, G, B once and computes luma once.
+///
+/// # Safety
+/// NEON must be available; `rgb` planes and `dst_bins` hold `width` samples.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn zone_sums_and_bins(
+    rgb: [&[u16]; 3],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> (usize, [u32; 5]) {
+    let mut i = 0;
+    // SAFETY: 8 lanes of each row and `dst_bins` at `i`, `i + 8 <= width`.
+    unsafe {
+        let z = vdupq_n_u32(0);
+        let (mut rs, mut gs, mut bs, mut n, mut ls) = (z, z, z, z, z);
+        let sat = vdupq_n_u16(sat);
+        let two = vdupq_n_u16(2);
+        while i + 8 <= width {
+            let (r, g, b) = (ld(rgb[0], i), ld(rgb[1], i), ld(rgb[2], i));
+            let keep = vcltq_u16(vmaxq_u16(vmaxq_u16(r, g), b), sat);
+            rs = vpadalq_u16(rs, vandq_u16(r, keep));
+            gs = vpadalq_u16(gs, vandq_u16(g, keep));
+            bs = vpadalq_u16(bs, vandq_u16(b, keep));
+            n = vpadalq_u16(n, vshrq_n_u16::<15>(keep));
+            let y = vshrq_n_u16::<2>(vaddq_u16(
+                vaddq_u16(r, b),
+                vaddq_u16(vshlq_n_u16::<1>(g), two),
+            ));
+            ls = vpadalq_u16(ls, y);
+            let lo = vshrn_n_u32::<12>(vmull_n_u16(vget_low_u16(y), bins));
+            let hi = vshrn_n_u32::<12>(vmull_high_n_u16(y, bins));
+            st(dst_bins, i, vcombine_u16(lo, hi));
+            i += 8;
+        }
+        (
+            i,
+            [
+                vaddvq_u32(rs),
+                vaddvq_u32(gs),
+                vaddvq_u32(bs),
+                vaddvq_u32(n),
+                vaddvq_u32(ls),
+            ],
+        )
+    }
+}
+
+/// Fused [`mono_zone_sums`] + [`mono_luma_bins`]: loads `luma` once.
+///
+/// # Safety
+/// NEON must be available; `luma` and `dst_bins` hold `width` 12-bit samples.
+#[target_feature(enable = "neon")]
+pub(in crate::isp) unsafe fn mono_zone_sums_and_bins(
+    luma: &[u16],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> (usize, [u32; 3]) {
+    let mut i = 0;
+    // SAFETY: 8 lanes of `luma` and `dst_bins` at `i`, `i + 8 <= width`.
+    unsafe {
+        let z = vdupq_n_u32(0);
+        let (mut ks, mut n, mut ls) = (z, z, z);
+        let sat = vdupq_n_u16(sat);
+        while i + 8 <= width {
+            let y = ld(luma, i);
+            let keep = vcltq_u16(y, sat);
+            ks = vpadalq_u16(ks, vandq_u16(y, keep));
+            n = vpadalq_u16(n, vshrq_n_u16::<15>(keep));
+            ls = vpadalq_u16(ls, y);
+            let lo = vshrn_n_u32::<12>(vmull_n_u16(vget_low_u16(y), bins));
+            let hi = vshrn_n_u32::<12>(vmull_high_n_u16(y, bins));
+            st(dst_bins, i, vcombine_u16(lo, hi));
+            i += 8;
+        }
+        (i, [vaddvq_u32(ks), vaddvq_u32(n), vaddvq_u32(ls)])
     }
 }
 

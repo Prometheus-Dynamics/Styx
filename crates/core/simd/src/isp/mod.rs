@@ -397,6 +397,42 @@ pub fn front_raw10_row(
     })
 }
 
+/// Whether [`front_u8_row`] has a vector leaf on the current CPU.
+pub fn has_fused_u8() -> bool {
+    if !crate::vector_enabled() {
+        return false;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    {
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Fused 8-bit unpack + [`front_row`] (`shift = 8`) into `dst[..width]`.
+pub fn front_u8_row(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) -> SimdBackend {
+    let (src, dst, gains) = (&src[..width], &mut dst[..width], &gains[..width]);
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if crate::vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::front_u8_row(src, dst, black, gains, width);
+        }
+    }
+    finish(outcome, width, |d, n| {
+        debug_assert!(d.is_multiple_of(2));
+        scalar::front_u8_row(&src[d..], &mut dst[d..], black, &gains[d..], n)
+    })
+}
+
 /// See [`scalar::unpack_raw10_hi_le_row`]. `src` holds at least [`raw10_bytes`]`(width)` bytes
 /// and `dst` holds at least `width * 2` bytes.
 pub fn unpack_raw10_hi_le_row(src: &[u8], dst: &mut [u8], width: usize) -> SimdBackend {
@@ -999,6 +1035,152 @@ pub fn quad_rgb_narrow_yuv_rows(
             interleaved,
         )
     })
+}
+
+/// Whether [`quad_rgb_lut_yuv_rows`] has a vector leaf on the current CPU.
+pub fn has_fused_quad_lut_yuv() -> bool {
+    if !crate::vector_enabled() {
+        return false;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    {
+        return true;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Fused half-scale 4:2:0 output for two quad rows with a 4096-entry tone LUT (no CCM).
+#[allow(clippy::too_many_arguments)]
+pub fn quad_rgb_lut_yuv_rows(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> SimdBackend {
+    debug_assert!(width.is_multiple_of(2));
+    let (top0, bot0, top1, bot1) = (
+        &top0[..2 * width],
+        &bot0[..2 * width],
+        &top1[..2 * width],
+        &bot1[..2 * width],
+    );
+    let (y0, y1) = (&mut y0[..width], &mut y1[..width]);
+    let (u, v) = if interleaved {
+        (&mut u[..width], &mut v[..0])
+    } else {
+        (&mut u[..width / 2], &mut v[..width / 2])
+    };
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize)> = None;
+    if crate::vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::quad_rgb_lut_yuv_rows(
+                top0,
+                bot0,
+                top1,
+                bot1,
+                y0,
+                y1,
+                &mut *u,
+                &mut *v,
+                width,
+                pattern,
+                lut,
+                c,
+                interleaved,
+            );
+        }
+    }
+    finish(outcome, width, |d, n| {
+        debug_assert!(d.is_multiple_of(2));
+        let (uo, vo) = if interleaved { (d, 0) } else { (d / 2, d / 2) };
+        scalar::quad_rgb_lut_yuv_rows(
+            &top0[2 * d..],
+            &bot0[2 * d..],
+            &top1[2 * d..],
+            &bot1[2 * d..],
+            &mut y0[d..],
+            &mut y1[d..],
+            &mut u[uo..],
+            &mut v[vo..],
+            n,
+            pattern,
+            lut,
+            c,
+            interleaved,
+        )
+    })
+}
+
+/// Fused [`zone_sums`] + [`luma_bins_row`]; inputs are 12-bit (`bins <= 4096`).
+pub fn zone_sums_and_bins(
+    rgb: [&[u16]; 3],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> ([u32; 5], SimdBackend) {
+    assert!(bins <= 4096, "at most 4096 bins");
+    let rgb = rgb.map(|p| &p[..width]);
+    let dst_bins = &mut dst_bins[..width];
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize, [u32; 5])> = None;
+    if crate::vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::zone_sums_and_bins(rgb, dst_bins, bins, width, sat);
+        }
+    }
+    let (backend, done, mut sums) = outcome.unwrap_or((SimdBackend::Scalar, 0, [0; 5]));
+    let tail = scalar::zone_sums_and_bins(
+        rgb.map(|p| &p[done..]),
+        &mut dst_bins[done..],
+        bins,
+        width - done,
+        sat,
+    );
+    for (s, t) in sums.iter_mut().zip(tail) {
+        *s += t;
+    }
+    (sums, backend)
+}
+
+/// Fused [`mono_zone_sums`] + [`mono_luma_bins_row`]; inputs are 12-bit (`bins <= 4096`).
+pub fn mono_zone_sums_and_bins(
+    luma: &[u16],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> ([u32; 3], SimdBackend) {
+    assert!(bins <= 4096, "at most 4096 bins");
+    let (luma, dst_bins) = (&luma[..width], &mut dst_bins[..width]);
+    #[allow(unused_mut, unused_assignments)]
+    let mut outcome: Option<(SimdBackend, usize, [u32; 3])> = None;
+    if crate::vector_enabled() {
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        {
+            outcome = neon::mono_zone_sums_and_bins(luma, dst_bins, bins, width, sat);
+        }
+    }
+    let (backend, done, mut sums) = outcome.unwrap_or((SimdBackend::Scalar, 0, [0; 3]));
+    let tail =
+        scalar::mono_zone_sums_and_bins(&luma[done..], &mut dst_bins[done..], bins, width - done, sat);
+    for (s, t) in sums.iter_mut().zip(tail) {
+        *s += t;
+    }
+    (sums, backend)
 }
 
 /// See [`scalar::luma_bins_row`]; inputs are 12-bit.

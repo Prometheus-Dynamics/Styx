@@ -396,22 +396,8 @@ unsafe fn fdct_quant_neon_inner<const ZIGZAG_OUT: bool>(
     mut masks: Option<&mut [u64]>,
 ) {
     const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    let zero_s = vdupq_n_s32(0);
-    let mut half_lo = [zero_s; 8];
-    let mut half_hi = [zero_s; 8];
-    let mut recip_lo = [zero_s; 8];
-    let mut recip_hi = [zero_s; 8];
     let half_ptr = quant.half.as_ptr().cast::<i32>();
     let recip_ptr = quant.recip30.as_ptr();
-    for v in 0..8 {
-        // SAFETY: `quant.half` and `quant.recip30` each hold 64 elements (8 rows of 8).
-        unsafe {
-            half_lo[v] = vld1q_s32(half_ptr.add(8 * v));
-            half_hi[v] = vld1q_s32(half_ptr.add(8 * v + 4));
-            recip_lo[v] = vld1q_s32(recip_ptr.add(8 * v));
-            recip_hi[v] = vld1q_s32(recip_ptr.add(8 * v + 4));
-        }
-    }
 
     let k_even_arr: [i16; 4] = [5793, 7568, 3135, 0];
     let k_odd_arr: [i16; 4] = [8035, 6811, 4551, 1598];
@@ -451,11 +437,21 @@ unsafe fn fdct_quant_neon_inner<const ZIGZAG_OUT: bool>(
 
             let dst_base = out_ptr.add(64 * i);
             let mut qrows = [c128; 8];
+            // Load the 512-byte quant tables straight from L1 instead of pinning all 32 Q
+            // registers across both FDCT passes and transposes (which forced stack spills).
             for v in 0..8 {
                 let flo = vshrq_n_s32::<17>(col_acc[v].0);
                 let fhi = vshrq_n_s32::<17>(col_acc[v].1);
-                let qlo = quant4_s32(flo, half_lo[v], recip_lo[v]);
-                let qhi = quant4_s32(fhi, half_hi[v], recip_hi[v]);
+                let qlo = quant4_s32(
+                    flo,
+                    vld1q_s32(half_ptr.add(8 * v)),
+                    vld1q_s32(recip_ptr.add(8 * v)),
+                );
+                let qhi = quant4_s32(
+                    fhi,
+                    vld1q_s32(half_ptr.add(8 * v + 4)),
+                    vld1q_s32(recip_ptr.add(8 * v + 4)),
+                );
                 let qr = vmovn_high_s32(vmovn_s32(qlo), qhi);
                 qrows[v] = qr;
                 if !ZIGZAG_OUT {

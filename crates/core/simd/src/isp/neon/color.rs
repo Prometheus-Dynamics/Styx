@@ -274,9 +274,16 @@ pub(in crate::isp) unsafe fn lut(
     width: usize,
 ) -> usize {
     let mut x = 0;
-    // SAFETY: 8 samples read and 8 bytes written at `x`, `x + 8 <= width`.
+    // SAFETY: 16 (or 8) samples read and bytes written at `x`, bounds checked by loop condition.
     unsafe {
-        while x + 8 <= width {
+        while x + 16 <= width {
+            let w0 = lut8(lut, vld1q_u16(src.as_ptr().add(x)));
+            let w1 = lut8(lut, vld1q_u16(src.as_ptr().add(x + 8)));
+            core::ptr::write_unaligned(dst.as_mut_ptr().add(x).cast::<u64>(), w0.to_le());
+            core::ptr::write_unaligned(dst.as_mut_ptr().add(x + 8).cast::<u64>(), w1.to_le());
+            x += 16;
+        }
+        if x + 8 <= width {
             let w = lut8(lut, vld1q_u16(src.as_ptr().add(x)));
             core::ptr::write_unaligned(dst.as_mut_ptr().add(x).cast::<u64>(), w.to_le());
             x += 8;
@@ -472,6 +479,150 @@ pub(in crate::isp) unsafe fn quad_rgb_narrow_yuv(
             (CfaOrder::Gbrg, false) => {
                 quad_rgb_narrow_yuv_impl::<3, false>(top0, bot0, top1, bot1, y0, y1, u, v, width, c)
             }
+        }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn quad_rgb_lut16<const CFA: u8>(
+    top: *const u16,
+    bottom: *const u16,
+    lut: &[u8; 4096],
+) -> [uint8x16_t; 3] {
+    // SAFETY: caller guarantees 32 `u16` samples are readable at `top` and `bottom`.
+    unsafe {
+        let quad8 = |off: usize| -> (u64, u64, u64) {
+            let t = vld2q_u16(top.add(off));
+            let b = vld2q_u16(bottom.add(off));
+            let (te, to, be, bo) = (t.0, t.1, b.0, b.1);
+            let (rv, gv, bv) = match CFA {
+                0 => (te, vrhaddq_u16(to, be), bo),
+                1 => (bo, vrhaddq_u16(to, be), te),
+                2 => (to, vrhaddq_u16(te, bo), be),
+                _ => (be, vrhaddq_u16(te, bo), to),
+            };
+            (lut8(lut, rv), lut8(lut, gv), lut8(lut, bv))
+        };
+        let (r0, g0, b0) = quad8(0);
+        let (r1, g1, b1) = quad8(16);
+        let pack = |lo: u64, hi: u64| {
+            vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(lo), vcreate_u64(hi)))
+        };
+        [pack(r0, r1), pack(g0, g1), pack(b0, b1)]
+    }
+}
+
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn quad_rgb_lut_yuv_impl<const CFA: u8, const INTERLEAVED: bool>(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+) -> usize {
+    let mut x = 0;
+    // SAFETY: `x + 16 <= width` keeps 32 `u16` reads in `top0/bot0/top1/bot1`, 16 byte writes in
+    // `y0/y1`, and 16 (interleaved) or 8 byte writes in `u/v`.
+    unsafe {
+        let ky = c.y.map(|k| vdup_n_u8(k as u8));
+        let y_off = vdup_n_u8(c.y_offset as u8);
+        let (ku, kv) = (ChromaTerms::new(&c.u), ChromaTerms::new(&c.v));
+        let luma = |px: [uint8x16_t; 3]| {
+            let half = |r: uint8x8_t, g: uint8x8_t, b: uint8x8_t| {
+                let s = vmlal_u8(vmlal_u8(vmull_u8(r, ky[0]), g, ky[1]), b, ky[2]);
+                vqadd_u8(vrshrn_n_u16::<8>(s), y_off)
+            };
+            let lo = half(vget_low_u8(px[0]), vget_low_u8(px[1]), vget_low_u8(px[2]));
+            let hi = half(
+                vget_high_u8(px[0]),
+                vget_high_u8(px[1]),
+                vget_high_u8(px[2]),
+            );
+            vcombine_u8(lo, hi)
+        };
+        while x + 16 <= width {
+            let rgb0 =
+                quad_rgb_lut16::<CFA>(top0.as_ptr().add(2 * x), bot0.as_ptr().add(2 * x), lut);
+            let rgb1 =
+                quad_rgb_lut16::<CFA>(top1.as_ptr().add(2 * x), bot1.as_ptr().add(2 * x), lut);
+            vst1q_u8(y0.as_mut_ptr().add(x), luma(rgb0));
+            vst1q_u8(y1.as_mut_ptr().add(x), luma(rgb1));
+            let mean: [int16x8_t; 3] = core::array::from_fn(|ch| {
+                let s = vpaddlq_u8(rgb0[ch]);
+                let s = vpadalq_u8(s, rgb1[ch]);
+                vreinterpretq_s16_u16(vrshrq_n_u16::<2>(s))
+            });
+            let (cu, cv) = (ku.apply(mean), kv.apply(mean));
+            if INTERLEAVED {
+                vst2_u8(u.as_mut_ptr().add(x), uint8x8x2_t(cu, cv));
+            } else {
+                vst1_u8(u.as_mut_ptr().add(x / 2), cu);
+                vst1_u8(v.as_mut_ptr().add(x / 2), cv);
+            }
+            x += 16;
+        }
+    }
+    x
+}
+
+/// Fused half-scale 4:2:0 output for two quad rows with a 4096-entry tone LUT (no CCM).
+///
+/// # Safety
+/// NEON must be available (always on AArch64); `top0`, `bot0`, `top1`, `bot1` hold `2 * width`
+/// 12-bit samples, `y0` and `y1` hold `width` bytes, and `u`/`v` hold `width` (if `interleaved`)
+/// or `width / 2` bytes.
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::isp) unsafe fn quad_rgb_lut_yuv(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> usize {
+    // SAFETY: caller guarantees NEON and slice lengths.
+    unsafe {
+        match (pattern, interleaved) {
+            (CfaOrder::Rggb, true) => quad_rgb_lut_yuv_impl::<0, true>(
+                top0, bot0, top1, bot1, y0, y1, u, v, width, lut, c,
+            ),
+            (CfaOrder::Rggb, false) => quad_rgb_lut_yuv_impl::<0, false>(
+                top0, bot0, top1, bot1, y0, y1, u, v, width, lut, c,
+            ),
+            (CfaOrder::Bggr, true) => quad_rgb_lut_yuv_impl::<1, true>(
+                top0, bot0, top1, bot1, y0, y1, u, v, width, lut, c,
+            ),
+            (CfaOrder::Bggr, false) => quad_rgb_lut_yuv_impl::<1, false>(
+                top0, bot0, top1, bot1, y0, y1, u, v, width, lut, c,
+            ),
+            (CfaOrder::Grbg, true) => quad_rgb_lut_yuv_impl::<2, true>(
+                top0, bot0, top1, bot1, y0, y1, u, v, width, lut, c,
+            ),
+            (CfaOrder::Grbg, false) => quad_rgb_lut_yuv_impl::<2, false>(
+                top0, bot0, top1, bot1, y0, y1, u, v, width, lut, c,
+            ),
+            (CfaOrder::Gbrg, true) => quad_rgb_lut_yuv_impl::<3, true>(
+                top0, bot0, top1, bot1, y0, y1, u, v, width, lut, c,
+            ),
+            (CfaOrder::Gbrg, false) => quad_rgb_lut_yuv_impl::<3, false>(
+                top0, bot0, top1, bot1, y0, y1, u, v, width, lut, c,
+            ),
         }
     }
 }

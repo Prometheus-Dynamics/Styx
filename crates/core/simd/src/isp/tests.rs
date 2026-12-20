@@ -1384,3 +1384,110 @@ fn lsc_lerp_matches() {
         });
     }
 }
+
+#[test]
+fn front_u8_matches_scalar_oracle() {
+    for w in [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 64, 130] {
+        let src: Vec<u8> = bytes(w, 0xA733_0001 + w as u64);
+        let gains = words(w, 0xA733_0002 + w as u64, u16::MAX);
+        for black in [[0, 0], [4, 7], [200, 12]] {
+            let mut want = vec![0u16; w];
+            let mut got = vec![0u16; w];
+            scalar::front_u8_row(&src, &mut want, black, &gains, w);
+            front_u8_row(&src, &mut got, black, &gains, w);
+            assert_eq!(got, want, "front_u8 w={w} black={black:?}");
+            // Also verify equality against unpack u8 + front_row(shift = 8).
+            let mut ref_row: Vec<u16> = src.iter().map(|&b| b as u16).collect();
+            scalar::front_row(&mut ref_row, black, &gains, 8, w);
+            assert_eq!(got, ref_row, "front_u8 vs front_row w={w} black={black:?}");
+        }
+    }
+}
+
+#[test]
+fn zone_sums_and_bins_match_scalar_oracle() {
+    for bins in [1u16, 7, 64, 256, 4096] {
+        for w in [0usize, 1, 7, 8, 9, 15, 16, 33, 129] {
+            let r = words(w, 100 + w as u64 + bins as u64, 4095);
+            let g = words(w, 200 + w as u64 + bins as u64, 4095);
+            let b = words(w, 300 + w as u64 + bins as u64, 4095);
+            let sat = 3900;
+            let mut want_bins = vec![0u16; w];
+            let mut got_bins = vec![0u16; w];
+            let want_sums = scalar::zone_sums_and_bins([&r, &g, &b], &mut want_bins, bins, w, sat);
+            let (got_sums, _) = zone_sums_and_bins([&r, &g, &b], &mut got_bins, bins, w, sat);
+            assert_eq!(got_sums, want_sums, "zone_sums_and_bins sums w={w} bins={bins}");
+            assert_eq!(got_bins, want_bins, "zone_sums_and_bins bins w={w} bins={bins}");
+            assert_eq!(got_sums, scalar::zone_sums([&r, &g, &b], w, sat));
+            let mut separate_bins = vec![0u16; w];
+            scalar::luma_bins_row([&r, &g, &b], &mut separate_bins, bins, w);
+            assert_eq!(got_bins, separate_bins);
+
+            let mut mwant_bins = vec![0u16; w];
+            let mut mgot_bins = vec![0u16; w];
+            let mwant = scalar::mono_zone_sums_and_bins(&g, &mut mwant_bins, bins, w, sat);
+            let (mgot, _) = mono_zone_sums_and_bins(&g, &mut mgot_bins, bins, w, sat);
+            assert_eq!(mgot, mwant, "mono_zone_sums_and_bins sums w={w} bins={bins}");
+            assert_eq!(mgot_bins, mwant_bins, "mono_zone_sums_and_bins bins w={w} bins={bins}");
+            assert_eq!(mgot, scalar::mono_zone_sums(&g, w, sat));
+        }
+    }
+}
+
+#[test]
+fn quad_rgb_lut_yuv_matches_scalar_oracle() {
+    let lut = ToneLut::from_curve(|x| x.powf(1.0 / 2.2));
+    for pattern in [
+        CfaOrder::Rggb,
+        CfaOrder::Bggr,
+        CfaOrder::Grbg,
+        CfaOrder::Gbrg,
+    ] {
+        for interleaved in [false, true] {
+            for yuv in [YuvCoeffs::BT601_FULL, YuvCoeffs::BT709_LIMITED] {
+                for w in [0usize, 2, 4, 14, 16, 18, 32, 34, 64] {
+                    let top0 = words(2 * w, 1 + w as u64, 4095);
+                    let bot0 = words(2 * w, 2 + w as u64, 4095);
+                    let top1 = words(2 * w, 3 + w as u64, 4095);
+                    let bot1 = words(2 * w, 4 + w as u64, 4095);
+                    let (mut wy0, mut wy1) = (vec![0u8; w], vec![0u8; w]);
+                    let (mut gy0, mut gy1) = (vec![0u8; w], vec![0u8; w]);
+                    let c_len = if interleaved { w } else { w / 2 };
+                    let (mut wu, mut wv) = (vec![0u8; c_len], vec![0u8; c_len]);
+                    let (mut gu, mut gv) = (vec![0u8; c_len], vec![0u8; c_len]);
+                    scalar::quad_rgb_lut_yuv_rows(
+                        &top0,
+                        &bot0,
+                        &top1,
+                        &bot1,
+                        &mut wy0,
+                        &mut wy1,
+                        &mut wu,
+                        &mut wv,
+                        w,
+                        pattern,
+                        lut.full(),
+                        &yuv,
+                        interleaved,
+                    );
+                    quad_rgb_lut_yuv_rows(
+                        &top0,
+                        &bot0,
+                        &top1,
+                        &bot1,
+                        &mut gy0,
+                        &mut gy1,
+                        &mut gu,
+                        &mut gv,
+                        w,
+                        pattern,
+                        lut.full(),
+                        &yuv,
+                        interleaved,
+                    );
+                    assert_eq!((&gy0, &gy1, &gu, &gv), (&wy0, &wy1, &wu, &wv));
+                }
+            }
+        }
+    }
+}

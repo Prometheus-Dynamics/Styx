@@ -95,6 +95,25 @@ pub fn front_raw10_row(
     front_row(dst, black, gains, 6, width);
 }
 
+/// Fused 8-bit unpack + [`front_row`] (`shift = 8`) into `dst[..width]`.
+pub fn front_u8_row(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) {
+    for (x, ((&s, d), &g)) in src[..width]
+        .iter()
+        .zip(&mut dst[..width])
+        .zip(&gains[..width])
+        .enumerate()
+    {
+        let v = (s as u16).saturating_sub(black[x & 1]) << 8;
+        *d = ((v as u32 * g as u32) >> 16).min(WORK_MAX as u32) as u16;
+    }
+}
+
 /// Bilinear demosaic of one row. `up`, `cur` and `dn` hold the rows above, at and below, from
 /// column -1 to column `width` (so index `x + 1` is column `x`); outputs are planar.
 pub fn demosaic_bilinear_row(rows: [&[u16]; 3], out: [&mut [u16]; 3], width: usize, kind: RowKind) {
@@ -638,6 +657,74 @@ pub fn quad_rgb_narrow_yuv_rows(
     }
 }
 
+/// Fused half-scale 4:2:0 output for two quad rows with a 4096-entry tone LUT (no CCM):
+/// [`quad_rgb_row`] + [`lut_row`] + [`rgb_to_y_row`] + [`rgb_to_uv_row`].
+#[allow(clippy::too_many_arguments)]
+pub fn quad_rgb_lut_yuv_rows(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) {
+    for pair in 0..width / 2 {
+        let mut rs = 0i32;
+        let mut gs = 0i32;
+        let mut bs = 0i32;
+        for k in 0..2 {
+            let x = 2 * pair + k;
+            let (r0, g0, b0) = quad_colours(
+                [top0[2 * x], top0[2 * x + 1], bot0[2 * x], bot0[2 * x + 1]],
+                pattern,
+            );
+            let (r0, g0, b0) = (
+                lut[r0.min(WORK_MAX) as usize],
+                lut[g0.min(WORK_MAX) as usize],
+                lut[b0.min(WORK_MAX) as usize],
+            );
+            let s0 = c.y[0] as u32 * r0 as u32
+                + c.y[1] as u32 * g0 as u32
+                + c.y[2] as u32 * b0 as u32;
+            y0[x] = (((s0 + 128) >> 8) + c.y_offset as u32).min(255) as u8;
+
+            let (r1, g1, b1) = quad_colours(
+                [top1[2 * x], top1[2 * x + 1], bot1[2 * x], bot1[2 * x + 1]],
+                pattern,
+            );
+            let (r1, g1, b1) = (
+                lut[r1.min(WORK_MAX) as usize],
+                lut[g1.min(WORK_MAX) as usize],
+                lut[b1.min(WORK_MAX) as usize],
+            );
+            let s1 = c.y[0] as u32 * r1 as u32
+                + c.y[1] as u32 * g1 as u32
+                + c.y[2] as u32 * b1 as u32;
+            y1[x] = (((s1 + 128) >> 8) + c.y_offset as u32).min(255) as u8;
+
+            rs += r0 as i32 + r1 as i32;
+            gs += g0 as i32 + g1 as i32;
+            bs += b0 as i32 + b1 as i32;
+        }
+        let (rm, gm, bm) = ((rs + 2) >> 2, (gs + 2) >> 2, (bs + 2) >> 2);
+        let (cu, cv) = (chroma(&c.u, rm, gm, bm), chroma(&c.v, rm, gm, bm));
+        if interleaved {
+            u[2 * pair] = cu;
+            u[2 * pair + 1] = cv;
+        } else {
+            u[pair] = cu;
+            v[pair] = cv;
+        }
+    }
+}
+
 /// Sums over quads (R, G, B rows of `width`): `[R, G, B, count]` of the quads whose channels
 /// are all below `sat`, and the sum of every quad's luma `(R + 2G + B + 2) >> 2`.
 pub fn zone_sums(rgb: [&[u16]; 3], width: usize, sat: u16) -> [u32; 5] {
@@ -651,6 +738,31 @@ pub fn zone_sums(rgb: [&[u16]; 3], width: usize, sat: u16) -> [u32; 5] {
         s[2] += b * keep;
         s[3] += keep;
         s[4] += (r + 2 * g + b + 2) >> 2;
+    }
+    s
+}
+
+/// Fused [`zone_sums`] + [`luma_bins_row`]: loads each quad once and computes luma once.
+pub fn zone_sums_and_bins(
+    rgb: [&[u16]; 3],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> [u32; 5] {
+    let mut s = [0u32; 5];
+    let bins = bins as u32;
+    let [r, g, b] = rgb.map(|p| &p[..width]);
+    for (((&r, &g), &b), d) in r.iter().zip(g).zip(b).zip(&mut dst_bins[..width]) {
+        let (r, g, b) = (r as u32, g as u32, b as u32);
+        let keep = (r.max(g).max(b) < sat as u32) as u32;
+        s[0] += r * keep;
+        s[1] += g * keep;
+        s[2] += b * keep;
+        s[3] += keep;
+        let y = (r + 2 * g + b + 2) >> 2;
+        s[4] += y;
+        *d = ((y * bins) >> 12) as u16;
     }
     s
 }
@@ -675,6 +787,27 @@ pub fn mono_zone_sums(luma: &[u16], width: usize, sat: u16) -> [u32; 3] {
         s[0] += y32 * keep;
         s[1] += keep;
         s[2] += y32;
+    }
+    s
+}
+
+/// Fused [`mono_zone_sums`] + [`mono_luma_bins_row`]: loads `luma` once.
+pub fn mono_zone_sums_and_bins(
+    luma: &[u16],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> [u32; 3] {
+    let mut s = [0u32; 3];
+    let bins = bins as u32;
+    for (&y, d) in luma[..width].iter().zip(&mut dst_bins[..width]) {
+        let y32 = y as u32;
+        let keep = (y32 < sat as u32) as u32;
+        s[0] += y32 * keep;
+        s[1] += keep;
+        s[2] += y32;
+        *d = ((y32 * bins) >> 12) as u16;
     }
     s
 }

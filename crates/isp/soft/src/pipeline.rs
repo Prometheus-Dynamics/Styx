@@ -257,6 +257,11 @@ impl Worker {
         {
             let gains = ip.gains.row(ry, x0, w, &mut self.gains);
             simd::front_raw10_row(bytes, &mut row[PAD..PAD + w], ip.black[ry & 1], gains, w);
+        } else if let (Arith::Int(ip), RawPacking::U8) = (&p.arith, src.packing)
+            && simd::has_fused_u8()
+        {
+            let gains = ip.gains.row(ry, x0, w, &mut self.gains);
+            simd::front_u8_row(bytes, &mut row[PAD..PAD + w], ip.black[ry & 1], gains, w);
         } else {
             unpack_bytes(src.packing, bytes, g.fw, &mut row[PAD..PAD + w]);
             match &p.arith {
@@ -322,7 +327,8 @@ impl Worker {
     }
 
     /// Output row `oy`: planar 8-bit RGB in `rgb8[k]` and its luma, or packed instead, or (fp16 only, the second row of a 4:2:0 pair, `k` 1) luma and the
-    /// pair's chroma with `rgb8[0]` holding the first row.
+    /// pair's chroma with `rgb8[0]` holding the first row. Returns `true` when this call already
+    /// folded `g.stats` for `oy` (reusing `rgb16` before CCM on the integer quad path).
     fn colour_row(
         &mut self,
         p: &Prepared,
@@ -331,7 +337,7 @@ impl Worker {
         oy: usize,
         k: usize,
         dest: Dest,
-    ) {
+    ) -> bool {
         let n = g.ow;
         let my = Self::mosaic_row(g, oy);
         let col = g.col();
@@ -366,11 +372,12 @@ impl Worker {
                     half::quad_colour_row(t, b, out, n, &h.quad, p.pattern.into(), &h.tone);
                 }
             }
-            return;
+            return false;
         }
         let Arith::Int(ip) = &p.arith else {
             unreachable!()
         };
+        let mut stats_done = false;
         match g.sample {
             Sample::Full => {
                 let kind = RowKind::of(p.pattern.into(), my);
@@ -395,11 +402,29 @@ impl Worker {
                     }
                 }
             }
-            Sample::Quads { .. } => {
+            Sample::Quads { step } => {
                 let q = self.quad_rows(p, src, g, oy);
                 let (t, b) = q.rows(&self.slots, &self.dec, col);
                 let [rr, gg, bb] = &mut self.rgb16;
                 simd::quad_rgb_row(t, b, [rr, gg, bb], n, p.pattern.into());
+                if g.stats
+                    && step == 1
+                    && let (Some(setup), Some(acc)) = (&p.stats, &mut self.stats)
+                {
+                    let qy = my / 2;
+                    if qy.is_multiple_of(setup.config.row_step as usize) {
+                        acc.add_row(
+                            setup,
+                            qy,
+                            [
+                                &self.rgb16[0][..n],
+                                &self.rgb16[1][..n],
+                                &self.rgb16[2][..n],
+                            ],
+                        );
+                    }
+                    stats_done = true;
+                }
             }
         }
         let [r, g, b] = &mut self.rgb16;
@@ -416,6 +441,7 @@ impl Worker {
             Dest::Planes => {}
             Dest::LumaChroma(..) => unreachable!("the integer path makes chroma from planes"),
         }
+        stats_done
     }
 
     /// Output row `oy` as 8-bit luma into `dst`.
@@ -641,7 +667,7 @@ impl Worker {
                 pcb[i * ow..][..ow].fill(128);
                 pcr[i * ow..][..ow].fill(128);
             } else if matches!(p.arith, Arith::Half(_)) {
-                self.colour_row(p, src, g, o0 + i, 0, Dest::Luma(&mut py[i * ow..][..ow]));
+                let done = self.colour_row(p, src, g, o0 + i, 0, Dest::Luma(&mut py[i * ow..][..ow]));
                 let rgb = self.rgb8[0].each_ref().map(|v| &v[..ow]);
                 simd::post::rgb_planes_to_ycbcr_row(
                     rgb,
@@ -650,8 +676,12 @@ impl Worker {
                     &mut pcr[i * ow..][..ow],
                     ow,
                 );
+                if !done {
+                    self.stats_after(p, src, g, o0 + i);
+                }
+                continue;
             } else {
-                self.colour_row(p, src, g, o0 + i, 0, Dest::Planes);
+                let done = self.colour_row(p, src, g, o0 + i, 0, Dest::Planes);
                 let rgb = self.rgb8[0].each_ref().map(|v| &v[..ow]);
                 simd::post::rgb_planes_to_ycbcr_row(
                     rgb,
@@ -660,6 +690,10 @@ impl Worker {
                     &mut pcr[i * ow..][..ow],
                     ow,
                 );
+                if !done {
+                    self.stats_after(p, src, g, o0 + i);
+                }
+                continue;
             }
             self.stats_after(p, src, g, o0 + i);
         }
@@ -699,8 +733,10 @@ impl Worker {
                 } else {
                     for i in 0..rows {
                         let row = &mut data[i * stride..][..3 * ow];
-                        self.colour_row(p, src, g, o0 + i, 0, Dest::Packed(row));
-                        self.stats_after(p, src, g, o0 + i);
+                        let done = self.colour_row(p, src, g, o0 + i, 0, Dest::Packed(row));
+                        if !done {
+                            self.stats_after(p, src, g, o0 + i);
+                        }
                     }
                 }
             }
@@ -810,10 +846,48 @@ impl Worker {
                     interleaved,
                 );
                 self.stats_after(p, src, g, o0 + i);
-            } else {
-                self.colour_row(p, src, g, o0 + i, 0, Dest::Planes);
+            } else if let Arith::Int(ip) = &p.arith
+                && simd::has_fused_quad_lut_yuv()
+                && matches!(g.sample, Sample::Quads { step: 1 })
+                && ip.ccm.is_none()
+                && ip.poly.is_none()
+                && let Some(lut) = ip.lut.as_deref()
+            {
+                let my0 = Self::mosaic_row(g, o0 + i) as isize;
+                let (t0, b0) = (self.front(p, src, g, my0), self.front(p, src, g, my0 + 1));
+                let my1 = Self::mosaic_row(g, o0 + i + 1) as isize;
+                let (t1, b1) = (self.front(p, src, g, my1), self.front(p, src, g, my1 + 1));
+                let col = g.col();
+                let (interleaved, u_row, v_row) = match &mut v {
+                    None => (true, &mut u_row[..ow], &mut [][..]),
+                    Some((v, v_stride)) => (
+                        false,
+                        &mut u_row[..ow / 2],
+                        &mut v[i / 2 * *v_stride..][..ow / 2],
+                    ),
+                };
+                simd::quad_rgb_lut_yuv_rows(
+                    &self.slots[t0][col..],
+                    &self.slots[b0][col..],
+                    &self.slots[t1][col..],
+                    &self.slots[b1][col..],
+                    y0,
+                    y1,
+                    u_row,
+                    v_row,
+                    ow,
+                    p.pattern.into(),
+                    lut.full(),
+                    &p.yuv,
+                    interleaved,
+                );
                 self.stats_after(p, src, g, o0 + i);
-                self.colour_row(p, src, g, o0 + i + 1, 1, Dest::Planes);
+            } else {
+                let done0 = self.colour_row(p, src, g, o0 + i, 0, Dest::Planes);
+                if !done0 {
+                    self.stats_after(p, src, g, o0 + i);
+                }
+                let done1 = self.colour_row(p, src, g, o0 + i + 1, 1, Dest::Planes);
                 let top = self.rgb8[0].each_ref().map(|v| &v[..]);
                 let bottom = self.rgb8[1].each_ref().map(|v| &v[..]);
                 match &mut v {
@@ -843,6 +917,10 @@ impl Worker {
                         );
                     }
                 }
+                if !done1 {
+                    self.stats_after(p, src, g, o0 + i + 1);
+                }
+                continue;
             }
             self.stats_after(p, src, g, o0 + i + 1);
         }

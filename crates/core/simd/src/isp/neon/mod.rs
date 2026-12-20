@@ -85,6 +85,17 @@ pub(super) fn front_raw10_row(
     done(unsafe { bayer::front_raw10(src, dst, black, gains, width) })
 }
 
+pub(super) fn front_u8_row(
+    src: &[u8],
+    dst: &mut [u16],
+    black: [u16; 2],
+    gains: &[u16],
+    width: usize,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized slices for `width`.
+    done(unsafe { bayer::front_u8(src, dst, black, gains, width) })
+}
+
 pub(super) fn demosaic_bilinear_row(
     rows: [&[u16]; 3],
     out: [&mut [u16]; 3],
@@ -270,6 +281,42 @@ pub(super) fn quad_rgb_narrow_yuv_rows(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn quad_rgb_lut_yuv_rows(
+    top0: &[u16],
+    bot0: &[u16],
+    top1: &[u16],
+    bot1: &[u16],
+    y0: &mut [u8],
+    y1: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    width: usize,
+    pattern: CfaOrder,
+    lut: &[u8; 4096],
+    c: &YuvCoeffs,
+    interleaved: bool,
+) -> Option<(SimdBackend, usize)> {
+    // SAFETY: NEON is part of AArch64 baseline; dispatcher sized all slices for `width`.
+    done(unsafe {
+        color::quad_rgb_lut_yuv(
+            top0,
+            bot0,
+            top1,
+            bot1,
+            y0,
+            y1,
+            u,
+            v,
+            width,
+            pattern,
+            lut,
+            c,
+            interleaved,
+        )
+    })
+}
+
 pub(super) fn zone_sums(
     rgb: [&[u16]; 3],
     width: usize,
@@ -277,6 +324,30 @@ pub(super) fn zone_sums(
 ) -> Option<(SimdBackend, usize, [u32; 5])> {
     // SAFETY: NEON is AArch64 baseline; dispatcher sized `rgb` for `width`.
     let (done, sums) = unsafe { bayer::zone_sums(rgb, width, sat) };
+    (done > 0).then_some((SimdBackend::Neon, done, sums))
+}
+
+pub(super) fn zone_sums_and_bins(
+    rgb: [&[u16]; 3],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> Option<(SimdBackend, usize, [u32; 5])> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `rgb` and `dst_bins` for `width`.
+    let (done, sums) = unsafe { bayer::zone_sums_and_bins(rgb, dst_bins, bins, width, sat) };
+    (done > 0).then_some((SimdBackend::Neon, done, sums))
+}
+
+pub(super) fn mono_zone_sums_and_bins(
+    luma: &[u16],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> Option<(SimdBackend, usize, [u32; 3])> {
+    // SAFETY: NEON is AArch64 baseline; dispatcher sized `luma` and `dst_bins` for `width`.
+    let (done, sums) = unsafe { bayer::mono_zone_sums_and_bins(luma, dst_bins, bins, width, sat) };
     (done > 0).then_some((SimdBackend::Neon, done, sums))
 }
 
