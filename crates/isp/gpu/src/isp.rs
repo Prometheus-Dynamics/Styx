@@ -147,7 +147,7 @@ impl GpuIsp {
             lease: None,
             statistics: true,
             separate,
-            stride_align: 1,
+            stride_align: 4,
             params_buf,
             lut_buf,
             lsc_buf,
@@ -234,10 +234,10 @@ impl GpuIsp {
         self.statistics = on;
     }
 
-    /// Row strides of the GPU's output images are multiples of this (default 1: tight rows).
-    /// Consumers importing exported frames may need 64 or 256.
+    /// Row strides of the GPU's output images are multiples of this (default and minimum 4 for
+    /// 32-bit packed shader writes). Consumers importing exported frames may need 64 or 256.
     pub fn set_stride_align(&mut self, align: usize) {
-        self.stride_align = align.max(1);
+        self.stride_align = align.max(4);
     }
 
     /// Exportable output buffers in the ring [`Self::process_to_export`] writes (default 4).
