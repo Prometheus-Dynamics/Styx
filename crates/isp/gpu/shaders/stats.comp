@@ -73,6 +73,7 @@ void main() {
     bool top_red = P.x_is_red[0] != 0u;
 
     uint bl00 = P.black[0], bl01 = P.black[1], bl10 = P.black[2], bl11 = P.black[3];
+    uint fg00 = P.flat_gain[0], fg01 = P.flat_gain[1], fg10 = P.flat_gain[2], fg11 = P.flat_gain[3];
     uint rs = 0u, gs = 0u, bs = 0u, ls = 0u, count = 0u;
     uint r_lo = 0u, g_lo = 0u, b_lo = 0u, l_lo = 0u;
     uint r_hi = 0u, g_hi = 0u, b_hi = 0u, l_hi = 0u;
@@ -110,35 +111,18 @@ void main() {
                     }
                 }
                 uint x4 = 2u * (c0_al + 2u * p);
-                uint off_x = P.in_offset + (x4 >> 2) * 5u;
-                uint g0 = base0 + off_x;
-                uint wi0 = g0 >> 2;
-                uint sh0 = (g0 & 3u) * 8u;
-                uint w0a = raw32[wi0];
-                uint w0b = raw32[wi0 + 1u];
-                uint packed4_0 = (sh0 == 0u) ? w0a : ((w0a >> sh0) | (w0b << (32u - sh0)));
-                uint lo_0 = (w0b >> sh0) & 0xFFu;
-                uint g1 = base1 + off_x;
-                uint wi1 = g1 >> 2;
-                uint sh1 = (g1 & 3u) * 8u;
-                uint w1a = raw32[wi1];
-                uint w1b = raw32[wi1 + 1u];
-                uint packed4_1 = (sh1 == 0u) ? w1a : ((w1a >> sh1) | (w1b << (32u - sh1)));
-                uint lo_1 = (w1b >> sh1) & 0xFFu;
+                uint a0, a1, a2, a3, b0, b1, b2, b3;
+                raw10_group(base0, x4, a0, a1, a2, a3);
+                raw10_group(base1, x4, b0, b1, b2, b3);
+                uvec2 g0a = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, x4) : uvec2(fg00, fg01);
+                uvec2 g0b = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, x4 + 2u) : uvec2(fg00, fg01);
+                uvec2 g1a = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, x4) : uvec2(fg10, fg11);
+                uvec2 g1b = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, x4 + 2u) : uvec2(fg10, fg11);
                 for (uint qq = 0u; qq < 2u; qq++) {
-                    uint qx = x4 + qq * 2u;
-                    uint bsh = qq * 16u;
-                    uint lsh = qq * 4u;
-                    uvec2 g0q = (SPEC_LSC_ON != 0u)
-                        ? lsc_pair(ra0, rb0, f0, qx)
-                        : uvec2(P.flat_gain[0], P.flat_gain[1]);
-                    uvec2 g1q = (SPEC_LSC_ON != 0u)
-                        ? lsc_pair(ra1, rb1, f1, qx)
-                        : uvec2(P.flat_gain[2], P.flat_gain[3]);
-                    uint q0 = front_with_gain((((packed4_0 >> bsh) & 0xFFu) << 2) | ((lo_0 >> lsh) & 3u), bl00, g0q.x);
-                    uint q1 = front_with_gain((((packed4_0 >> (bsh + 8u)) & 0xFFu) << 2) | ((lo_0 >> (lsh + 2u)) & 3u), bl01, g0q.y);
-                    uint q2 = front_with_gain((((packed4_1 >> bsh) & 0xFFu) << 2) | ((lo_1 >> lsh) & 3u), bl10, g1q.x);
-                    uint q3 = front_with_gain((((packed4_1 >> (bsh + 8u)) & 0xFFu) << 2) | ((lo_1 >> (lsh + 2u)) & 3u), bl11, g1q.y);
+                    uint q0 = front_with_gain(qq == 0u ? a0 : a2, bl00, qq == 0u ? g0a.x : g0b.x);
+                    uint q1 = front_with_gain(qq == 0u ? a1 : a3, bl01, qq == 0u ? g0a.y : g0b.y);
+                    uint q2 = front_with_gain(qq == 0u ? b0 : b2, bl10, qq == 0u ? g1a.x : g1b.x);
+                    uint q3 = front_with_gain(qq == 0u ? b1 : b3, bl11, qq == 0u ? g1a.y : g1b.y);
                     uvec3 c = quad_colours_s(q0, q1, q2, q3, g_even, top_red);
                     uint keep = max(c.r, max(c.g, c.b)) < sat ? 1u : 0u;
                     rs += c.r * keep;
@@ -185,12 +169,8 @@ void main() {
                     uint s0, s1, s2, s3;
                     raw10_pair(base0, sx, s0, s1);
                     raw10_pair(base1, sx, s2, s3);
-                    uvec2 gp0 = (SPEC_LSC_ON != 0u)
-                        ? lsc_pair(ra0, rb0, f0, sx)
-                        : uvec2(P.flat_gain[0], P.flat_gain[1]);
-                    uvec2 gp1 = (SPEC_LSC_ON != 0u)
-                        ? lsc_pair(ra1, rb1, f1, sx)
-                        : uvec2(P.flat_gain[2], P.flat_gain[3]);
+                    uvec2 gp0 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, sx) : uvec2(fg00, fg01);
+                    uvec2 gp1 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, sx) : uvec2(fg10, fg11);
                     uvec3 c = quad_colours_s(
                         front_with_gain(s0, bl00, gp0.x),
                         front_with_gain(s1, bl01, gp0.y),
