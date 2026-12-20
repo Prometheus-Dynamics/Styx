@@ -57,15 +57,16 @@ pub(crate) fn set_output(b: &mut Block, layout: &Layout) {
     }
 }
 
-/// The output fields of `b` for the picture's planes: `Y`, `Cb`, `Cr` of `w` x `h`, one after
-/// another.
+/// The output fields of `b` for the picture's planes: `Y`, `Cb`, `Cr` of `w` x `h`, row stride
+/// rounded up to 4 bytes for packed `out32[]` writes, one after another.
 pub(crate) fn set_planes(b: &mut Block, w: usize, h: usize) {
+    let stride = w.next_multiple_of(4);
     b.out_kind = PLANES_KIND;
     b.out_width = w as u32;
     b.out_height = h as u32;
     for k in 0..3 {
-        b.out_offset[k] = (k * w * h) as u32;
-        b.out_stride[k] = w as u32;
+        b.out_offset[k] = (k * stride * h) as u32;
+        b.out_stride[k] = stride as u32;
     }
 }
 
