@@ -34,18 +34,18 @@ shared uint tile[TH * TW];
 void load_plane_tile(uint k, ivec2 origin) {
     int lx = int(gl_LocalInvocationID.x);
     int ly = int(gl_LocalInvocationID.y);
-    uint base = k * P.pic_stride * P.pic_h;
+    uint base = k * P.pic_w * P.pic_h;
     bool interior = origin.x >= 0 && origin.x + TW <= int(P.pic_w)
         && origin.y >= 0 && origin.y + TH <= int(P.pic_h);
     if (interior) {
         // Branchless interior halo load: all 128 lanes load 16x8, then edges and 2x2 corner.
-        uint row = base + uint(origin.y + ly) * P.pic_stride + uint(origin.x + lx);
+        uint row = base + uint(origin.y + ly) * P.pic_w + uint(origin.x + lx);
         tile[ly * TW + lx] = uint(src[row]);
         if (lx < 2) {
             tile[ly * TW + lx + 16] = uint(src[row + 16u]);
         }
         if (ly < 2) {
-            uint row8 = row + 8u * P.pic_stride;
+            uint row8 = row + 8u * P.pic_w;
             tile[(ly + 8) * TW + lx] = uint(src[row8]);
             if (lx < 2) {
                 tile[(ly + 8) * TW + lx + 16] = uint(src[row8 + 16u]);
@@ -54,7 +54,7 @@ void load_plane_tile(uint k, ivec2 origin) {
         return;
     }
     for (int ty = ly; ty < TH; ty += 8) {
-        uint row = base + reflect_into(origin.y + ty, P.pic_h) * P.pic_stride;
+        uint row = base + reflect_into(origin.y + ty, P.pic_h) * P.pic_w;
         int off = ty * TW;
         for (int tx = lx; tx < TW; tx += 16) {
             tile[off + tx] = uint(src[row + reflect_into(origin.x + tx, P.pic_w)]);
@@ -108,8 +108,8 @@ void main() {
     int lx = int(gl_LocalInvocationID.x) + 1;
     int ly = int(gl_LocalInvocationID.y) + 1;
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - 1;
-    uint plane = P.pic_stride * P.pic_h;
-    uint idx = y * P.pic_stride + x;
+    uint plane = P.pic_w * P.pic_h;
+    uint idx = y * P.pic_w + x;
     for (uint k = 0u; k < 3u; k++) {
         bool do_luma = (k == 0u && P.denoise_luma != 0u);
         bool do_chroma = (k != 0u && P.denoise_chroma != 0u);

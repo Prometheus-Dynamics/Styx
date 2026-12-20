@@ -56,12 +56,10 @@ pub(crate) struct Block {
     /// The window's origin in the frame (0 for the whole frame).
     pub win_x: u32,
     pub win_y: u32,
-    /// The output stages' picture (its planes are `pic_stride` x `pic_h` each, `pic_stride`
-    /// rounded up to 4 bytes), the window's origin in it, and the denoise and sharpening
-    /// parameters.
+    /// The output stages' picture (its planes are `pic_w` x `pic_h` each), the window's origin
+    /// in it, and the denoise and sharpening parameters.
     pub pic_w: u32,
     pub pic_h: u32,
-    pub pic_stride: u32,
     pub crop_x: u32,
     pub crop_y: u32,
     pub denoise_luma: u32,
@@ -534,9 +532,9 @@ fn stats_setup_into(
 mod tests {
     use super::*;
 
-    /// The block's size matches the GLSL declaration (78 words).
+    /// The block's size matches the GLSL declaration (77 words).
     #[test]
     fn block_layout() {
-        assert_eq!(size_of::<Block>(), 78 * 4);
+        assert_eq!(size_of::<Block>(), 77 * 4);
     }
 }
