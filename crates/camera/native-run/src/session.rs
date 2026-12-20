@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use crate::phase::{PhaseLock, PhaseStatus, PhaseTarget};
 use lemnos_client::{Client, RemoteCaller};
-use lemnos_contract_camera_receiver::{CameraReceiver, MAX_STREAM_NAME, Packing};
+use lemnos_contract_camera_receiver::{
+    CameraReceiver, FrameLayout, LinkConfig, MAX_STREAM_NAME, Packing,
+};
 use lemnos_contract_camera_sensor::{CameraSensor, Mode};
 use lemnos_core::Bound;
 use styx_controls::{FrameMetadata, Hop, Update};
@@ -23,7 +25,7 @@ use styx_native_controls::{
 use crate::backoff::{AutoOff, Policy};
 use crate::clock::Clock;
 use crate::frames::{Frames, Lease};
-use crate::modes::{ModeError, Request, Selection, select_mode};
+use crate::modes::{ModeError, Request, Selection, fourcc_for_packing, select_mode};
 
 type Sensor = Bound<dyn CameraSensor, RemoteCaller>;
 type Receiver = Bound<dyn CameraReceiver, RemoteCaller>;
@@ -1136,9 +1138,7 @@ impl<'a, C: Clock> Session<'a, C> {
             })
             .map_err(|status| restart_status(status, "sensor.set_test_pattern"))?;
         }
-        running
-            .receiver
-            .configure(mode.link, Packing::Packed)
+        configure_receiver(&mut running.receiver, mode.link)
             .map_err(|status| restart_status(status, "receiver.configure"))?;
         // The sequence restarts at zero: the controls forget the old one and post what was asked.
         running.controls.restart();
@@ -1351,10 +1351,9 @@ impl<'a, C: Clock> Session<'a, C> {
         for index in 0..info.modes {
             modes.push(refused(sensor.mode(index), "sensor.mode")?);
         }
-        let selection = select_mode(&modes, &self.request).map_err(Fault::Permanent)?;
+        let mut selection = select_mode(&modes, &self.request).map_err(Fault::Permanent)?;
         let index = selection.mode;
         let mode = modes[usize::from(index)];
-        let code = selection.format;
         let mut initial = self.settings.ok_or(Fault::Config(Error::NoControls))?;
         // No rate asked (0): the chosen mode's own, the rate its selection gives (its shortest
         // frame). The controls refuse a rate of 0.
@@ -1391,9 +1390,11 @@ impl<'a, C: Clock> Session<'a, C> {
             )?;
         }
         let layout = refused(
-            receiver.configure(mode.link, Packing::Packed),
+            configure_receiver(&mut receiver, mode.link),
             "receiver.configure",
         )?;
+        let code = fourcc_for_packing(&mode, layout.packing).map_err(Fault::Permanent)?;
+        selection.format = code;
         let mut name = [0u8; MAX_STREAM_NAME];
         let len = refused(receiver.frame_stream(&mut name), "receiver.frame_stream")?;
         let stream = name
@@ -1796,6 +1797,82 @@ fn stamp_frame<S: CameraSensor + ?Sized>(
 #[cfg(test)]
 #[path = "phase_pair.rs"]
 mod phase_pair;
+
+/// Configures the receiver, preferring packed link samples and falling back to 16-bit unpacked
+/// words for 10/12/14-bit modes when the receiver rejects `Packing::Packed` with `INVALID_ARGUMENT`
+/// (e.g. Allwinner DMA140).
+fn configure_receiver(
+    receiver: &mut Receiver,
+    link: LinkConfig,
+) -> Result<FrameLayout, lemnos_core::Status> {
+    configure_receiver_with(link, |link, packing| receiver.configure(link, packing))
+}
+
+fn configure_receiver_with<T>(
+    link: LinkConfig,
+    mut configure: impl FnMut(LinkConfig, Packing) -> Result<T, lemnos_core::Status>,
+) -> Result<T, lemnos_core::Status> {
+    match configure(link, Packing::Packed) {
+        Ok(layout) => Ok(layout),
+        Err(lemnos_core::Status::INVALID_ARGUMENT) if matches!(link.bit_depth, 10 | 12 | 14) => {
+            configure(link, Packing::Unpacked16)
+        }
+        Err(status) => Err(status),
+    }
+}
+
+#[cfg(test)]
+mod configure_receiver_tests {
+    use super::*;
+
+    fn link(bit_depth: u8) -> LinkConfig {
+        LinkConfig {
+            bit_depth,
+            ..LinkConfig::default()
+        }
+    }
+
+    #[test]
+    fn falls_back_to_unpacked16_only_for_10_12_14_on_invalid_argument() {
+        let mut seen = Vec::new();
+        let got = configure_receiver_with(link(10), |_, packing| {
+            seen.push(packing);
+            Ok(packing)
+        });
+        assert_eq!(got, Ok(Packing::Packed));
+        assert_eq!(seen, [Packing::Packed]);
+
+        for bits in [10u8, 12, 14] {
+            let mut seen = Vec::new();
+            let got = configure_receiver_with(link(bits), |_, packing| {
+                seen.push(packing);
+                if packing == Packing::Packed {
+                    Err(lemnos_core::Status::INVALID_ARGUMENT)
+                } else {
+                    Ok(packing)
+                }
+            });
+            assert_eq!(got, Ok(Packing::Unpacked16));
+            assert_eq!(seen, [Packing::Packed, Packing::Unpacked16]);
+        }
+
+        let mut seen = Vec::new();
+        let got = configure_receiver_with(link(8), |_, packing| {
+            seen.push(packing);
+            Err::<Packing, _>(lemnos_core::Status::INVALID_ARGUMENT)
+        });
+        assert_eq!(got, Err(lemnos_core::Status::INVALID_ARGUMENT));
+        assert_eq!(seen, [Packing::Packed]);
+
+        let mut seen = Vec::new();
+        let got = configure_receiver_with(link(10), |_, packing| {
+            seen.push(packing);
+            Err::<Packing, _>(lemnos_core::Status::BUSY)
+        });
+        assert_eq!(got, Err(lemnos_core::Status::BUSY));
+        assert_eq!(seen, [Packing::Packed]);
+    }
+}
 
 /// The wall clock less `CLOCK_MONOTONIC` now, ns: the monotonic clock read either side of the
 /// wall clock and their middle taken. What moves a frame's time onto shared time (the wall clock

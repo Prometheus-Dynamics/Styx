@@ -25,7 +25,7 @@
 use std::cmp::Reverse;
 use std::fmt;
 
-use lemnos_contract_camera_receiver::BayerOrder;
+use lemnos_contract_camera_receiver::{BayerOrder, Packing};
 use lemnos_contract_camera_sensor::{Mode, fps_milli_of, frame_length_for_fps_milli};
 use styx_format::FourCc;
 
@@ -416,6 +416,35 @@ fn describe(d: &Described<'_>) -> String {
     }
 }
 
+/// The frame format a mode's frames have for a negotiated receiver packing.
+pub fn fourcc_for_packing(mode: &Mode, packing: Packing) -> Result<FourCc, ModeError> {
+    let bit_depth = mode.link.bit_depth;
+    match packing {
+        Packing::Packed => fourcc_for(mode),
+        Packing::Unpacked16 => {
+            let code = match (mode.bayer, bit_depth) {
+                (BayerOrder::Rggb, 10) => FourCc::RG10,
+                (BayerOrder::Grbg, 10) => FourCc::GR10,
+                (BayerOrder::Gbrg, 10) => FourCc::GB10,
+                (BayerOrder::Bggr, 10) => FourCc::BG10,
+                (BayerOrder::Rggb, 12) => FourCc::RG12,
+                (BayerOrder::Grbg, 12) => FourCc::GR12,
+                (BayerOrder::Gbrg, 12) => FourCc::GB12,
+                (BayerOrder::Bggr, 12) => FourCc::BG12,
+                (BayerOrder::Rggb, 14) => FourCc::RG14,
+                (BayerOrder::Grbg, 14) => FourCc::GR14,
+                (BayerOrder::Gbrg, 14) => FourCc::GB14,
+                (BayerOrder::Bggr, 14) => FourCc::BG14,
+                (BayerOrder::Mono, 10) => FourCc::Y10,
+                (BayerOrder::Mono, 12) => FourCc::Y12,
+                (BayerOrder::Mono, 14) => FourCc::Y14,
+                (bayer, bit_depth) => return Err(ModeError::NoFourCc { bayer, bit_depth }),
+            };
+            Ok(code)
+        }
+    }
+}
+
 /// The frame format a mode's packed frames have: its colour order at its bit depth.
 pub fn fourcc_for(mode: &Mode) -> Result<FourCc, ModeError> {
     let bit_depth = mode.link.bit_depth;
@@ -732,6 +761,57 @@ mod tests {
                 bayer: BayerOrder::Mono,
                 bit_depth: 14
             })
+        );
+    }
+
+    #[test]
+    fn bayer_and_depth_map_to_unpacked16_formats() {
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Rggb, 10), Packing::Unpacked16),
+            Ok(FourCc::RG10)
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Grbg, 10), Packing::Unpacked16),
+            Ok(FourCc::GR10)
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Gbrg, 10), Packing::Unpacked16),
+            Ok(FourCc::GB10)
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Bggr, 10), Packing::Unpacked16),
+            Ok(FourCc::BG10)
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Rggb, 12), Packing::Unpacked16),
+            Ok(FourCc::RG12)
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Bggr, 14), Packing::Unpacked16),
+            Ok(FourCc::BG14)
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Mono, 10), Packing::Unpacked16),
+            Ok(FourCc::Y10)
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Mono, 12), Packing::Unpacked16),
+            Ok(FourCc::Y12)
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Mono, 14), Packing::Unpacked16),
+            Ok(FourCc::Y14)
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Rggb, 8), Packing::Unpacked16),
+            Err(ModeError::NoFourCc {
+                bayer: BayerOrder::Rggb,
+                bit_depth: 8
+            })
+        );
+        assert_eq!(
+            fourcc_for_packing(&mode(1, 1, 1, BayerOrder::Rggb, 10), Packing::Packed),
+            Ok(FourCc::RGGB10P)
         );
     }
 }

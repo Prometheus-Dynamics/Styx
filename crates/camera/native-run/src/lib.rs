@@ -26,7 +26,8 @@ pub use backoff::{AutoOff, Backoff, BackoffError, Policy};
 pub use clock::{Clock, SystemClock};
 pub use frames::{Frames, Lease};
 pub use modes::{
-    ModeError, Reason, Request, Selection, fastest_fps_milli, fourcc_for, frame_end_ns, select_mode,
+    ModeError, Reason, Request, Selection, fastest_fps_milli, fourcc_for, fourcc_for_packing,
+    frame_end_ns, select_mode,
 };
 pub use phase::{PhaseState, PhaseStatus, PhaseTarget};
 pub use session::{Error, Event, Session, State, Status, StopHandle};
