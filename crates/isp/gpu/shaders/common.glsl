@@ -98,8 +98,8 @@ int sat16(int v) {
     return clamp(v, -32768, 32767);
 }
 
-uvec3 colour(uvec3 rgb) {
-    if (P.ccm_on == 0u) {
+uvec3 colour_mode(uvec3 rgb, uint ccm_on) {
+    if (ccm_on == 0u) {
         return rgb;
     }
     uvec3 o;
@@ -109,6 +109,10 @@ uvec3 colour(uvec3 rgb) {
         o[k] = uint(clamp(s, 0, int(WORK_MAX)));
     }
     return o;
+}
+
+uvec3 colour(uvec3 rgb) {
+    return colour_mode(rgb, P.ccm_on);
 }
 
 // `simd::poly::PolyTone::apply` with `x` below 4096: the quadratic of its half octave, from
@@ -128,19 +132,27 @@ uint poly_tone(uint x) {
     return uint(clamp(mulhrs(y, 1024), 0, 255));
 }
 
-// Tone mode (`P.tone_lut`): 0 plain narrowing, 1 the 4096-entry table, 2 the quadratics.
-uint tone(uint v) {
-    if (P.tone_lut == 2u) {
+// Tone mode (`mode`): 0 plain narrowing, 1 the 4096-entry table, 2 the quadratics.
+uint tone_mode(uint v, uint mode) {
+    if (mode == 2u) {
         return poly_tone(v);
     }
-    if (P.tone_lut != 0u) {
+    if (mode != 0u) {
         return lut[min(v, WORK_MAX)];
     }
     return min(v >> 4, 255u);
 }
 
+uint tone(uint v) {
+    return tone_mode(v, P.tone_lut);
+}
+
+uvec3 tone3_mode(uvec3 v, uint mode) {
+    return uvec3(tone_mode(v.r, mode), tone_mode(v.g, mode), tone_mode(v.b, mode));
+}
+
 uvec3 tone3(uvec3 v) {
-    return uvec3(tone(v.r), tone(v.g), tone(v.b));
+    return tone3_mode(v, P.tone_lut);
 }
 
 // `simd::scalar::rgb_to_y_row`.

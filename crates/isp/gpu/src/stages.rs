@@ -93,7 +93,7 @@ impl Stages<'_> {
     pub fn passes(&self) -> [Option<Pass>; MAX_PASSES] {
         let (pw, ph) = self.size;
         let (planes, k) = (self.planes, self.kernels);
-        let filter = (pw.div_ceil(16), ph.div_ceil(16));
+        let filter = (pw.div_ceil(16), ph.div_ceil(8));
         let mut passes = [None; MAX_PASSES];
         passes[0] = Some(Pass {
             sets: [self.set0[0], self.input, planes.write[0]],

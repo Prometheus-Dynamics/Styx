@@ -1,8 +1,8 @@
 #version 450
-// Output stages, the output format (`styx-softisp`'s `post::write_output`): the picture's
-// planes, from (`crop_x`, `crop_y`), converted to RGB (JFIF inverse) and then to RGB24, luma,
-// or 4:2:0 (each 2x2 block's chroma from the rounded mean of its RGB). Each invocation makes a
-// 2x2 block of output pixels.
+// Output stages, the output format (`styx-soft`'s `post::write_output`): the picture's planes,
+// from (`crop_x`, `crop_y`), passed through directly for BT.601 full-range or converted directly
+// for BT.709 limited-range (matching commit 8b400b1), or converted to RGB (JFIF inverse) for
+// RGB24. Each invocation makes a 2x2 block of output pixels.
 
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
@@ -21,11 +21,17 @@ void put(uint plane, uint x, uint y, uint v) {
     outb[P.out_offset[plane] + y * P.out_stride[plane] + x] = uint8_t(v);
 }
 
-// The RGB of picture pixel (x, y).
-uvec3 picture(uint x, uint y) {
+uvec3 plane_at(uint x, uint y) {
     uint plane = P.pic_w * P.pic_h;
     uint i = y * P.pic_w + x;
-    return rgb_of(uint(src[i]), uint(src[plane + i]), uint(src[2u * plane + i]));
+    return uvec3(uint(src[i]), uint(src[plane + i]), uint(src[2u * plane + i]));
+}
+
+uint bt601_to_bt709_y(uvec3 ycbcr) {
+    int y = int(ycbcr.x);
+    int cb = int(ycbcr.y) - 128;
+    int cr = int(ycbcr.z) - 128;
+    return uint(clamp(((220 * y - 26 * cb - 46 * cr + 128) >> 8) + 16, 0, 255));
 }
 
 void main() {
@@ -34,40 +40,53 @@ void main() {
     if (x0 >= P.out_width || y0 >= P.out_height) {
         return;
     }
-    uvec3 px[4];
+    uvec3 yuv[4];
     bool inside[4];
     for (uint k = 0u; k < 4u; k++) {
         uint ox = x0 + (k & 1u), oy = y0 + (k >> 1);
         inside[k] = ox < P.out_width && oy < P.out_height;
-        px[k] = inside[k] ? picture(P.crop_x + ox, P.crop_y + oy) : uvec3(0u);
+        yuv[k] = inside[k] ? plane_at(P.crop_x + ox, P.crop_y + oy) : uvec3(0u);
     }
     if (P.out_kind == OUT_RGB24) {
         for (uint k = 0u; k < 4u; k++) {
             if (inside[k]) {
+                uvec3 rgb = rgb_of(yuv[k].x, yuv[k].y, yuv[k].z);
                 uint x = (x0 + (k & 1u)) * 3u, y = y0 + (k >> 1);
-                put(0u, x, y, px[k].r);
-                put(0u, x + 1u, y, px[k].g);
-                put(0u, x + 2u, y, px[k].b);
+                put(0u, x, y, rgb.r);
+                put(0u, x + 1u, y, rgb.g);
+                put(0u, x + 2u, y, rgb.b);
             }
         }
         return;
     }
+    bool bt709 = P.yuv_y_offset == 16u;
     for (uint k = 0u; k < 4u; k++) {
         if (inside[k]) {
-            put(0u, x0 + (k & 1u), y0 + (k >> 1), luma8(px[k]));
+            uint yv = bt709 ? bt601_to_bt709_y(yuv[k]) : yuv[k].x;
+            put(0u, x0 + (k & 1u), y0 + (k >> 1), yv);
         }
     }
     if (P.out_kind == OUT_LUMA) {
         return;
     }
     // 4:2:0 outputs have even sizes, so the whole block is inside.
-    ivec3 m = (ivec3(px[0] + px[1] + px[2] + px[3]) + 2) >> 2;
-    uint cb = chroma8(m, false), cr = chroma8(m, true);
-    if (P.out_kind == OUT_NV12) {
-        put(1u, x0, y0 >> 1, cb);
-        put(1u, x0 + 1u, y0 >> 1, cr);
+    uint cb_m = (yuv[0].y + yuv[1].y + yuv[2].y + yuv[3].y + 2u) >> 2;
+    uint cr_m = (yuv[0].z + yuv[1].z + yuv[2].z + yuv[3].z + 2u) >> 2;
+    uint u_val, v_val;
+    if (bt709) {
+        int cb = int(cb_m) - 128;
+        int cr = int(cr_m) - 128;
+        u_val = uint(clamp(((228 * cb + 25 * cr + 128) >> 8) + 128, 0, 255));
+        v_val = uint(clamp(((17 * cb + 230 * cr + 128) >> 8) + 128, 0, 255));
     } else {
-        put(1u, x0 >> 1, y0 >> 1, cb);
-        put(2u, x0 >> 1, y0 >> 1, cr);
+        u_val = cb_m;
+        v_val = cr_m;
+    }
+    if (P.out_kind == OUT_NV12) {
+        put(1u, x0, y0 >> 1, u_val);
+        put(1u, x0 + 1u, y0 >> 1, v_val);
+    } else {
+        put(1u, x0 >> 1, y0 >> 1, u_val);
+        put(2u, x0 >> 1, y0 >> 1, v_val);
     }
 }

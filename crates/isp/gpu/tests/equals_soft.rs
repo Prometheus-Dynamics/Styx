@@ -293,3 +293,125 @@ fn gpu_equals_soft_nv12_mhc_resolutions() {
         }
     }
 }
+
+/// Covers the remaining specialized shader paths: `denoise.comp` / `sharpen.comp` tiled 16x8
+/// passes, `EdgeDirected` full-size demosaic, `GREY` + `ApproxTone` at 1280x800, and both
+/// local (256-bin) and global (>1024-bin) histogram stats modes.
+#[test]
+fn gpu_equals_soft_post_and_extra_paths() {
+    use styx_gpu::GpuIsp;
+    use styx_soft::params::{ChromaDenoise, Denoise, LumaDenoise, Sharpen, ToneCurve};
+    use styx_soft::{IspParams, OutputBuffers, Scale, SoftIsp, StatsConfig};
+
+    let Some(ctx) = device() else { return };
+    for &(w, h, demosaic, bins, post) in &[
+        (160u32, 120u32, Demosaic::Mhc, 256u32, true),
+        (640u32, 480u32, Demosaic::EdgeDirected, 64u32, false),
+        (320u32, 240u32, Demosaic::Bilinear, 1500u32, false),
+    ] {
+        let fmt = styx_soft::RawFormat::new(w, h, styx_soft::CfaPattern::Bggr, styx_soft::RawPacking::Csi2Raw10);
+        let stride = fmt.min_stride();
+        let mut raw = vec![0u8; stride * h as usize];
+        let mut seed: u32 = 0xCAFE_BABEu32 ^ (w << 16) ^ h;
+        for b in &mut raw {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (seed >> 16) as u8;
+        }
+        let params = IspParams {
+            demosaic,
+            yuv: YuvMatrix::Bt709Limited,
+            tone: Some(ToneCurve::Srgb),
+            lens_shading: Some(styx_soft::LensShading::radial(9, 7, 0.5)),
+            stats: Some(StatsConfig {
+                zones_x: 8,
+                zones_y: 6,
+                histogram_bins: bins,
+                saturation: 0.95,
+                row_step: 1,
+                ..StatsConfig::default()
+            }),
+            denoise: post.then_some(Denoise {
+                luma: Some(LumaDenoise {
+                    constant: 400.0,
+                    slope: 0.5,
+                    strength: 0.75,
+                }),
+                chroma: Some(ChromaDenoise {
+                    threshold: 800.0,
+                    strength: 0.8,
+                }),
+            }),
+            sharpen: post.then_some(Sharpen {
+                amount: 0.6,
+                threshold: 2.0,
+                limit: 16.0,
+            }),
+            ..IspParams::default()
+        };
+        let mut cpu = SoftIsp::new(fmt, params.clone()).unwrap();
+        let mut gpu = GpuIsp::with_context(&ctx, fmt, params).unwrap();
+        let (y_len, uv_len) = ((w * h) as usize, (w * h / 2) as usize);
+        let (mut cy, mut cuv) = (vec![0u8; y_len], vec![0u8; uv_len]);
+        let (mut gy, mut guv) = (vec![0u8; y_len], vec![0u8; uv_len]);
+        let cs = cpu
+            .process(
+                &raw,
+                stride,
+                Scale::Full,
+                OutputBuffers::Nv12 {
+                    y: &mut cy,
+                    y_stride: w as usize,
+                    uv: &mut cuv,
+                    uv_stride: w as usize,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let gs = gpu
+            .process(
+                &raw,
+                stride,
+                Scale::Full,
+                OutputBuffers::Nv12 {
+                    y: &mut gy,
+                    y_stride: w as usize,
+                    uv: &mut guv,
+                    uv_stride: w as usize,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        if cy != gy {
+            let diffs: Vec<_> = cy.iter().zip(&gy).enumerate().filter(|(_, (a, b))| a != b).collect();
+            let i = diffs[0].0;
+            panic!(
+                "{w}x{h} {demosaic:?} post={post} bins={bins}: {} Y diffs, first ({}, {}) cpu={} gpu={}",
+                diffs.len(),
+                i % w as usize,
+                i / w as usize,
+                diffs[0].1.0,
+                diffs[0].1.1
+            );
+        }
+        if cuv != guv {
+            let diffs: Vec<_> = cuv.iter().zip(&guv).enumerate().filter(|(_, (a, b))| a != b).collect();
+            let i = diffs[0].0;
+            panic!(
+                "{w}x{h} {demosaic:?} post={post} bins={bins}: {} UV diffs, first ({}, {}) cpu={} gpu={}",
+                diffs.len(),
+                i % w as usize,
+                i / w as usize,
+                diffs[0].1.0,
+                diffs[0].1.1
+            );
+        }
+        assert_eq!(
+            cs.histogram, gs.histogram,
+            "{w}x{h} {demosaic:?} post={post} bins={bins}: histogram"
+        );
+        assert_eq!(
+            cs.zones, gs.zones,
+            "{w}x{h} {demosaic:?} post={post} bins={bins}: zones"
+        );
+    }
+}

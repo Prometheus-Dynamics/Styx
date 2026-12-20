@@ -7,7 +7,10 @@
 #include "common.glsl"
 #include "front.glsl"
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 6) const uint SPEC_LOCAL_BINS = 1024u;
+layout(constant_id = 7) const uint SPEC_USE_LOCAL_HIST = 1u;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // Per zone: R, G, B and luma sums as (low, high) words, the count, one word of padding; then
 // the histogram.
@@ -16,37 +19,24 @@ layout(set = 0, binding = 3, std430) buffer Stats {
 };
 
 const uint ZONE_WORDS = 10u;
-const uint LOCAL_BINS = 1024u;
 
-shared uint hist[LOCAL_BINS];
-shared uvec2 red[256];
+shared uint hist[SPEC_LOCAL_BINS];
+shared uvec2 red_r[64];
+shared uvec2 red_g[64];
+shared uvec2 red_b[64];
+shared uvec2 red_l[64];
+shared uint red_c[64];
 
 uvec2 add64(uvec2 a, uvec2 b) {
     uint lo = a.x + b.x;
     return uvec2(lo, a.y + b.y + (lo < a.x ? 1u : 0u));
 }
 
-// The sum of every invocation's `v` (64-bit), in invocation 0.
-uvec2 reduce(uvec2 v) {
-    uint i = gl_LocalInvocationIndex;
-    red[i] = v;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1) {
-        if (i < s) {
-            red[i] = add64(red[i], red[i + s]);
-        }
-        barrier();
-    }
-    uvec2 r = red[0];
-    barrier();
-    return r;
-}
-
 void main() {
     uint i = gl_LocalInvocationIndex;
-    bool local = P.bins <= LOCAL_BINS;
+    bool local = SPEC_USE_LOCAL_HIST != 0u && P.bins <= SPEC_LOCAL_BINS;
     if (local) {
-        for (uint b = i; b < P.bins; b += 256u) {
+        for (uint b = i; b < P.bins; b += 64u) {
             hist[b] = 0u;
         }
     }
@@ -61,50 +51,101 @@ void main() {
     uint first = (r0 + P.row_step - 1u) / P.row_step * P.row_step;
     uint rows = first < r1 ? (r1 - first + P.row_step - 1u) / P.row_step : 0u;
     uint cols = c1 - c0;
-    uint n = rows * cols;
+    uint h0 = P.zones_x * P.zones_y * ZONE_WORDS;
+
+    uint bl00 = P.black[0], bl01 = P.black[1], bl10 = P.black[2], bl11 = P.black[3];
+    uint fg00 = P.flat_gain[0], fg01 = P.flat_gain[1], fg10 = P.flat_gain[2], fg11 = P.flat_gain[3];
     uint rs = 0u, gs = 0u, bs = 0u, ls = 0u, count = 0u;
-    for (uint k = i; k < n; k += 256u) {
-        uint qx = c0 + k % cols, qy = first + (k / cols) * P.row_step;
-        uint q[4];
-        q[0] = front(2u * qx, 2u * qy);
-        q[1] = front(2u * qx + 1u, 2u * qy);
-        q[2] = front(2u * qx, 2u * qy + 1u);
-        q[3] = front(2u * qx + 1u, 2u * qy + 1u);
-        uvec3 c = quad_colours(q);
-        uint keep = max(c.r, max(c.g, c.b)) < P.saturation ? 1u : 0u;
-        rs += c.r * keep;
-        gs += c.g * keep;
-        bs += c.b * keep;
-        count += keep;
-        uint y = (c.r + 2u * c.g + c.b + 2u) >> 2;
-        ls += y;
-        uint bin = (y * P.bins) >> 12;
-        if (local) {
-            atomicAdd(hist[bin], 1u);
-        } else {
-            atomicAdd(stats[P.zones_x * P.zones_y * ZONE_WORDS + bin], 1u);
+    uint r_hi = 0u, g_hi = 0u, b_hi = 0u, l_hi = 0u;
+
+    // Nested row/column loop eliminates per-quad integer div/mod and hoists LSC row metadata.
+    for (uint r = 0u; r < rows; r++) {
+        uint qy = first + r * P.row_step;
+        uint y0 = 2u * qy;
+        uint base0 = y0 * P.in_stride;
+        uint base1 = base0 + P.in_stride;
+        uint ra0 = 0u, rb0 = 0u, ra1 = 0u, rb1 = 0u;
+        int f0 = 0, f1 = 0;
+        if (SPEC_LSC_ON != 0u) {
+            lsc_row_meta(y0, ra0, rb0, f0);
+            lsc_row_meta(y0 + 1u, ra1, rb1, f1);
+        }
+        for (uint col = i; col < cols; col += 64u) {
+            uint sx = 2u * (c0 + col);
+            uint q[4];
+            if (SPEC_PACKING == PACK_RAW10) {
+                uint lane = sx & 2u; // sx is always even: 0 or 2
+                uint g0 = base0 + (sx >> 2) * 5u;
+                uint lo0 = rb(g0 + 4u) >> (2u * lane);
+                uint s0 = (rb(g0 + lane) << 2) | (lo0 & 3u);
+                uint s1 = (rb(g0 + lane + 1u) << 2) | ((lo0 >> 2) & 3u);
+                uint g1 = base1 + (sx >> 2) * 5u;
+                uint lo1 = rb(g1 + 4u) >> (2u * lane);
+                uint s2 = (rb(g1 + lane) << 2) | (lo1 & 3u);
+                uint s3 = (rb(g1 + lane + 1u) << 2) | ((lo1 >> 2) & 3u);
+                uvec2 gp0 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, sx) : uvec2(fg00, fg01);
+                uvec2 gp1 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, sx) : uvec2(fg10, fg11);
+                q[0] = front_with_gain(s0, bl00, gp0.x);
+                q[1] = front_with_gain(s1, bl01, gp0.y);
+                q[2] = front_with_gain(s2, bl10, gp1.x);
+                q[3] = front_with_gain(s3, bl11, gp1.y);
+            } else {
+                q[0] = front_row_sample(base0, sx, 0u, ra0, rb0, f0);
+                q[1] = front_row_sample(base0, sx + 1u, 0u, ra0, rb0, f0);
+                q[2] = front_row_sample(base1, sx, 1u, ra1, rb1, f1);
+                q[3] = front_row_sample(base1, sx + 1u, 1u, ra1, rb1, f1);
+            }
+            uvec3 c = quad_colours(q);
+            uint keep = max(c.r, max(c.g, c.b)) < P.saturation ? 1u : 0u;
+            uint r_add = c.r * keep;
+            uint g_add = c.g * keep;
+            uint b_add = c.b * keep;
+            uint nr = rs + r_add; if (nr < rs) r_hi++; rs = nr;
+            uint ng = gs + g_add; if (ng < gs) g_hi++; gs = ng;
+            uint nb = bs + b_add; if (nb < bs) b_hi++; bs = nb;
+            count += keep;
+            uint y = (c.r + 2u * c.g + c.b + 2u) >> 2;
+            uint nl = ls + y; if (nl < ls) l_hi++; ls = nl;
+            uint bin = (y * P.bins) >> 12;
+            if (local) {
+                atomicAdd(hist[bin], 1u);
+            } else {
+                atomicAdd(stats[h0 + bin], 1u);
+            }
         }
     }
-    uvec2 r = reduce(uvec2(rs, 0u));
-    uvec2 g = reduce(uvec2(gs, 0u));
-    uvec2 b = reduce(uvec2(bs, 0u));
-    uvec2 l = reduce(uvec2(ls, 0u));
-    uvec2 cn = reduce(uvec2(count, 0u));
-    uint z = (zy * P.zones_x + zx) * ZONE_WORDS;
+
+    // Single fused tree reduction (6 barriers instead of 45).
+    red_r[i] = uvec2(rs, r_hi);
+    red_g[i] = uvec2(gs, g_hi);
+    red_b[i] = uvec2(bs, b_hi);
+    red_l[i] = uvec2(ls, l_hi);
+    red_c[i] = count;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1) {
+        if (i < s) {
+            red_r[i] = add64(red_r[i], red_r[i + s]);
+            red_g[i] = add64(red_g[i], red_g[i + s]);
+            red_b[i] = add64(red_b[i], red_b[i + s]);
+            red_l[i] = add64(red_l[i], red_l[i + s]);
+            red_c[i] += red_c[i + s];
+        }
+        barrier();
+    }
     if (i == 0u) {
-        stats[z] = r.x;
-        stats[z + 1u] = r.y;
-        stats[z + 2u] = g.x;
-        stats[z + 3u] = g.y;
-        stats[z + 4u] = b.x;
-        stats[z + 5u] = b.y;
-        stats[z + 6u] = l.x;
-        stats[z + 7u] = l.y;
-        stats[z + 8u] = cn.x;
+        uint z = (zy * P.zones_x + zx) * ZONE_WORDS;
+        stats[z] = red_r[0].x;
+        stats[z + 1u] = red_r[0].y;
+        stats[z + 2u] = red_g[0].x;
+        stats[z + 3u] = red_g[0].y;
+        stats[z + 4u] = red_b[0].x;
+        stats[z + 5u] = red_b[0].y;
+        stats[z + 6u] = red_l[0].x;
+        stats[z + 7u] = red_l[0].y;
+        stats[z + 8u] = red_c[0];
     }
     if (local) {
-        uint h0 = P.zones_x * P.zones_y * ZONE_WORDS;
-        for (uint bn = i; bn < P.bins; bn += 256u) {
+        for (uint bn = i; bn < P.bins; bn += 64u) {
             uint v = hist[bn];
             if (v != 0u) {
                 atomicAdd(stats[h0 + bn], v);

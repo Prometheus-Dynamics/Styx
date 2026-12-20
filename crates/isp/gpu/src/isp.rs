@@ -9,7 +9,7 @@ use styx_soft::{IspError, IspParams, IspStats, OutputBuffers, RawFormat, Scale, 
 use crate::context::{DeviceSelect, GpuContext, Inner};
 use crate::error::GpuError;
 use crate::input::Input;
-use crate::kernels::{Kernels, MAX_PASSES, Pass, Plan};
+use crate::kernels::{FullKey, HalfKey, Kernels, MAX_PASSES, Pass, Plan, StatsKey};
 use crate::layout::{self, Layout, OutputKind};
 use crate::lease::{GpuLease, LeaseHeld};
 use crate::memory::{Buffer, Place};
@@ -656,9 +656,9 @@ impl GpuIsp {
             self.ensure_planes()?;
         }
         let (in_set, in_offset, copy_in) = self.bind_input(input, bytes)?;
-        let stats = match region {
-            Region::Window { .. } => None,
-            Region::Frame | Region::Stats => self.tables.stats.as_ref().filter(|_| self.statistics),
+        let has_stats = match region {
+            Region::Window { .. } => false,
+            Region::Frame | Region::Stats => self.statistics && self.tables.stats.is_some(),
         };
         let mut block = self.tables.block;
         block.in_stride = stride as u32;
@@ -699,7 +699,48 @@ impl GpuIsp {
             Some(d) if self.separate => (d.set, Some((d.buffer.buffer, out_buf))),
             _ => (out_set, None),
         };
-        let picture = self.picture_pipeline(scale);
+        let picture = self.picture_pipeline(scale, &block)?;
+        let gpu_fill_hist = self.separate || !self.stats_dev.mapped();
+        let stats_plan = if has_stats {
+            let s = self.tables.stats.as_ref().expect("checked");
+            let hist_off = stats::histogram_offset(s);
+            let hist_bytes = 4 * s.config.histogram_bins as usize;
+            if !gpu_fill_hist {
+                self.stats_dev.zero(hist_off, hist_bytes);
+                self.stats_dev.flush()?;
+            }
+            let (local_bins, use_local) = if s.config.histogram_bins <= 64 {
+                (64, 1)
+            } else if s.config.histogram_bins <= 256 {
+                (256, 1)
+            } else if s.config.histogram_bins <= 1024 {
+                (1024, 1)
+            } else {
+                (1, 0)
+            };
+            let (zones, buf_bytes) = (
+                (s.config.zones_x, s.config.zones_y),
+                stats::buffer_bytes(s) as u64,
+            );
+            let stats_pipe = self.k.stats_pipeline(StatsKey {
+                packing: block.packing,
+                lsc_on: block.lsc_on,
+                local_bins,
+                use_local,
+            })?;
+            let host = self.stats_host.as_ref().map(|h| h.buffer);
+            Some((
+                stats_pipe,
+                zones,
+                hist_off as u64,
+                hist_bytes as u64,
+                buf_bytes,
+                host,
+                gpu_fill_hist,
+            ))
+        } else {
+            None
+        };
         let out_groups = (
             (layout.width as u32).div_ceil(32),
             (layout.height as u32).div_ceil(16),
@@ -735,28 +776,19 @@ impl GpuIsp {
             stats_sets: [self.set0[0], in_set, shader_out],
             copy_in: copy_in.map(|(b, o)| (b, o as u64, bytes as u64)),
             copy_out: copy_out.map(|(s, d)| (s, d, layout.size as u64)),
-            stats: stats.map(|s| {
-                let host = self.stats_host.as_ref().map(|h| h.buffer);
-                (
-                    (s.config.zones_x, s.config.zones_y),
-                    stats::histogram_offset(s) as u64,
-                    4 * s.config.histogram_bins as u64,
-                    stats::buffer_bytes(s) as u64,
-                    host,
-                )
-            }),
+            stats: stats_plan,
         };
         let dev_in = self.dev_in.as_ref().map(|d| d.buffer.buffer);
         self.gpu_time = self.k.run(&plan, self.stats_dev.buffer, dev_in)?;
-        Ok(match stats {
-            Some(s) => {
-                let buf = self.stats_host.as_ref().unwrap_or(&self.stats_dev);
-                buf.invalidate()?;
-                let mut out = self.spare_stats.take().unwrap_or_default();
-                stats::read_into(buf.bytes(), s, self.tables.channel_gains, &mut out);
-                Some(out)
-            }
-            None => None,
+        Ok(if has_stats {
+            let s = self.tables.stats.as_ref().expect("checked");
+            let buf = self.stats_host.as_ref().unwrap_or(&self.stats_dev);
+            buf.invalidate()?;
+            let mut out = self.spare_stats.take().unwrap_or_default();
+            stats::read_into(buf.bytes(), s, self.tables.channel_gains, &mut out);
+            Some(out)
+        } else {
+            None
         })
     }
 }
@@ -786,12 +818,29 @@ pub(crate) enum Target {
 }
 
 impl GpuIsp {
-    /// The pipeline of a picture at `scale` (integer arithmetic: the one `styx-soft` runs bit for
-    /// bit).
-    pub(crate) fn picture_pipeline(&self, scale: Scale) -> vk::Pipeline {
+    /// The specialized pipeline of a picture at `scale` (integer arithmetic: the one
+    /// `styx-soft` runs bit for bit).
+    pub(crate) fn picture_pipeline(
+        &mut self,
+        scale: Scale,
+        block: &Block,
+    ) -> Result<vk::Pipeline, GpuError> {
         match scale {
-            Scale::Full => self.k.full,
-            Scale::Half => self.k.half,
+            Scale::Full => self.k.full_pipeline(FullKey {
+                packing: block.packing,
+                lsc_on: block.lsc_on,
+                ccm_on: block.ccm_on,
+                tone: block.tone_lut,
+                out_kind: block.out_kind,
+                demosaic: block.demosaic,
+            }),
+            Scale::Half => self.k.half_pipeline(HalfKey {
+                packing: block.packing,
+                lsc_on: block.lsc_on,
+                ccm_on: block.ccm_on,
+                tone: block.tone_lut,
+                out_kind: block.out_kind,
+            }),
         }
     }
 

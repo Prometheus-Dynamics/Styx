@@ -309,6 +309,13 @@ impl Buffer {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), data.len()) };
     }
 
+    /// Zero `len` bytes starting at `offset` (a mapped buffer).
+    pub fn zero(&mut self, offset: usize, len: usize) {
+        assert!(self.mapped() && offset + len <= self.size as usize);
+        // SAFETY: inside the mapping; the GPU is not using the buffer (the owner waits).
+        unsafe { std::ptr::write_bytes(self.ptr.add(offset), 0, len) };
+    }
+
     /// Copy `words` (little-endian, as the device reads them) to the start (a mapped buffer).
     pub fn write_words(&mut self, words: &[u32]) {
         assert!(self.mapped() && 4 * words.len() <= self.size as usize);

@@ -7,7 +7,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 1, binding = 0, std430) readonly buffer Src {
     uint8_t src[];
@@ -17,38 +17,53 @@ layout(set = 2, binding = 0, std430) writeonly buffer Dst {
     uint8_t dst[];
 };
 
-int at(uint k, uint x, uint y) {
-    return int(uint(src[k * P.pic_w * P.pic_h + y * P.pic_w + x]));
-}
+const int TW = 18;
+const int TH = 10;
+shared uint tile[TH * TW];
 
-// The column sum `up + 2 cur + dn` of the luma at column `x` (rows `u`, `y`, `d`).
-int vsum(uint x, uint u, uint y, uint d) {
-    return at(0u, x, u) + 2 * at(0u, x, y) + at(0u, x, d);
-}
-
-// `post::sharpen_at` of the luma sample at (x, y).
-int sharpen_luma(uint x, uint y) {
-    uint l = reflect_into(int(x) - 1, P.pic_w), r = reflect_into(int(x) + 1, P.pic_w);
-    uint u = reflect_into(int(y) - 1, P.pic_h), d = reflect_into(int(y) + 1, P.pic_h);
-    int c = at(0u, x, y);
-    int blur = (vsum(l, u, y, d) + 2 * vsum(x, u, y, d) + vsum(r, u, y, d) + 8) >> 4;
-    int detail = c - blur;
-    int cored = sign(detail) * max(abs(detail) - P.sharpen_threshold, 0);
-    int corr = clamp((P.sharpen_amount * cored + 128) >> 8, -P.sharpen_limit, P.sharpen_limit);
-    return clamp(c + corr, 0, 255);
+int ts(int x, int y) {
+    return int(tile[y * TW + x]);
 }
 
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= P.pic_w || y >= P.pic_h) {
-        return;
-    }
+    bool inside = x < P.pic_w && y < P.pic_h;
     uint plane = P.pic_w * P.pic_h;
-    for (uint k = 0u; k < 3u; k++) {
-        int v = at(k, x, y);
-        if (k == 0u && P.sharpen_on != 0u) {
-            v = sharpen_luma(x, y);
+    if (P.sharpen_on != 0u) {
+        uint lx_id = gl_LocalInvocationID.x;
+        uint ly_id = gl_LocalInvocationID.y;
+        ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - 1;
+        bool interior = origin.x >= 0 && origin.x + TW <= int(P.pic_w)
+            && origin.y >= 0 && origin.y + TH <= int(P.pic_h);
+        for (int ty = int(ly_id); ty < TH; ty += 8) {
+            uint sy = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.pic_h);
+            uint row = sy * P.pic_w;
+            int off = ty * TW;
+            for (int tx = int(lx_id); tx < TW; tx += 16) {
+                uint sx = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.pic_w);
+                tile[off + tx] = uint(src[row + sx]);
+            }
         }
-        dst[k * plane + y * P.pic_w + x] = uint8_t(v);
+        barrier();
+        if (inside) {
+            int lx = int(lx_id) + 1;
+            int ly = int(ly_id) + 1;
+            int c = ts(lx, ly);
+            int vl = ts(lx - 1, ly - 1) + 2 * ts(lx - 1, ly) + ts(lx - 1, ly + 1);
+            int vc = ts(lx, ly - 1) + 2 * c + ts(lx, ly + 1);
+            int vr = ts(lx + 1, ly - 1) + 2 * ts(lx + 1, ly) + ts(lx + 1, ly + 1);
+            int blur = (vl + 2 * vc + vr + 8) >> 4;
+            int detail = c - blur;
+            int cored = sign(detail) * max(abs(detail) - P.sharpen_threshold, 0);
+            int corr = clamp((P.sharpen_amount * cored + 128) >> 8, -P.sharpen_limit, P.sharpen_limit);
+            dst[y * P.pic_w + x] = uint8_t(clamp(c + corr, 0, 255));
+            dst[plane + y * P.pic_w + x] = src[plane + y * P.pic_w + x];
+            dst[2u * plane + y * P.pic_w + x] = src[2u * plane + y * P.pic_w + x];
+        }
+    } else if (inside) {
+        uint i = y * P.pic_w + x;
+        dst[i] = src[i];
+        dst[plane + i] = src[plane + i];
+        dst[2u * plane + i] = src[2u * plane + i];
     }
 }

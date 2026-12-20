@@ -8,7 +8,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 
-layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 // Threshold (quarter codes) per luma centre value, one word each.
 layout(set = 0, binding = 4, std430) readonly buffer Sigma {
@@ -27,8 +27,29 @@ layout(set = 2, binding = 0, std430) writeonly buffer Dst {
 const uint RCP[10] = uint[10](0u, 65535u, 32768u, 21845u, 16384u, 13107u, 10923u, 9362u, 8192u,
     7282u);
 
-int at(uint k, uint x, uint y) {
-    return int(uint(src[k * P.pic_w * P.pic_h + y * P.pic_w + x]));
+const int TW = 18;
+const int TH = 10;
+shared uint tile[TH * TW];
+
+void load_plane_tile(uint k, ivec2 origin) {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint plane = k * P.pic_w * P.pic_h;
+    bool interior = origin.x >= 0 && origin.x + TW <= int(P.pic_w)
+        && origin.y >= 0 && origin.y + TH <= int(P.pic_h);
+    for (int ty = int(ly); ty < TH; ty += 8) {
+        uint y = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.pic_h);
+        uint row = plane + y * P.pic_w;
+        int off = ty * TW;
+        for (int tx = int(lx); tx < TW; tx += 16) {
+            uint x = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.pic_w);
+            tile[off + tx] = uint(src[row + x]);
+        }
+    }
+}
+
+int ts(int x, int y) {
+    return int(tile[y * TW + x]);
 }
 
 // One neighbour `v` of the centre `c`: counted when within the threshold `t` (quarter codes).
@@ -39,53 +60,56 @@ void take(int v, int c, int t, inout int sum, inout int cnt) {
     }
 }
 
-// `post::sigma_at` of the luma sample at (x, y).
-int sigma_luma(uint x, uint y) {
-    uint l = reflect_into(int(x) - 1, P.pic_w), r = reflect_into(int(x) + 1, P.pic_w);
-    uint u = reflect_into(int(y) - 1, P.pic_h), d = reflect_into(int(y) + 1, P.pic_h);
-    int c = at(0u, x, y);
+// `post::sigma_at` of the luma sample at tile position (lx, ly).
+int sigma_luma(int lx, int ly) {
+    int c = ts(lx, ly);
     int t = int(sigma[uint(c)]);
     int sum = c, cnt = 1;
-    take(at(0u, l, u), c, t, sum, cnt);
-    take(at(0u, x, u), c, t, sum, cnt);
-    take(at(0u, r, u), c, t, sum, cnt);
-    take(at(0u, l, y), c, t, sum, cnt);
-    take(at(0u, r, y), c, t, sum, cnt);
-    take(at(0u, l, d), c, t, sum, cnt);
-    take(at(0u, x, d), c, t, sum, cnt);
-    take(at(0u, r, d), c, t, sum, cnt);
+    take(ts(lx - 1, ly - 1), c, t, sum, cnt);
+    take(ts(lx, ly - 1), c, t, sum, cnt);
+    take(ts(lx + 1, ly - 1), c, t, sum, cnt);
+    take(ts(lx - 1, ly), c, t, sum, cnt);
+    take(ts(lx + 1, ly), c, t, sum, cnt);
+    take(ts(lx - 1, ly + 1), c, t, sum, cnt);
+    take(ts(lx, ly + 1), c, t, sum, cnt);
+    take(ts(lx + 1, ly + 1), c, t, sum, cnt);
     int avg = (sum * int(RCP[cnt]) + (1 << 15)) >> 16;
     return clamp(c + (((avg - c) * int(P.luma_strength) + 128) >> 8), 0, 255);
 }
 
-// The column sum `up + 2 cur + dn` of plane `k` at column `x` (rows `u`, `y`, `d`).
-int vsum(uint k, uint x, uint u, uint y, uint d) {
-    return at(k, x, u) + 2 * at(k, x, y) + at(k, x, d);
-}
-
-// `post::chroma_at` of the chroma sample of plane `k` at (x, y).
-int chroma_plane(uint k, uint x, uint y) {
-    uint l = reflect_into(int(x) - 1, P.pic_w), r = reflect_into(int(x) + 1, P.pic_w);
-    uint u = reflect_into(int(y) - 1, P.pic_h), d = reflect_into(int(y) + 1, P.pic_h);
-    int c = at(k, x, y);
-    int low = (vsum(k, l, u, y, d) + 2 * vsum(k, x, u, y, d) + vsum(k, r, u, y, d) + 8) >> 4;
+// `post::chroma_at` of the chroma sample at tile position (lx, ly).
+int chroma_plane(int lx, int ly) {
+    int c = ts(lx, ly);
+    int vl = ts(lx - 1, ly - 1) + 2 * ts(lx - 1, ly) + ts(lx - 1, ly + 1);
+    int vc = ts(lx, ly - 1) + 2 * c + ts(lx, ly + 1);
+    int vr = ts(lx + 1, ly - 1) + 2 * ts(lx + 1, ly) + ts(lx + 1, ly + 1);
+    int low = (vl + 2 * vc + vr + 8) >> 4;
     bool ok = abs(low - c) * 4 <= int(P.chroma_threshold);
     return clamp(c + (ok ? (((low - c) * int(P.chroma_strength) + 128) >> 8) : 0), 0, 255);
 }
 
 void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
-    if (x >= P.pic_w || y >= P.pic_h) {
-        return;
-    }
+    bool inside = x < P.pic_w && y < P.pic_h;
+    int lx = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) + 1;
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - 1;
     uint plane = P.pic_w * P.pic_h;
     for (uint k = 0u; k < 3u; k++) {
-        int v = at(k, x, y);
-        if (k == 0u && P.denoise_luma != 0u) {
-            v = sigma_luma(x, y);
-        } else if (k != 0u && P.denoise_chroma != 0u) {
-            v = chroma_plane(k, x, y);
+        bool do_luma = (k == 0u && P.denoise_luma != 0u);
+        bool do_chroma = (k != 0u && P.denoise_chroma != 0u);
+        if (do_luma || do_chroma) {
+            load_plane_tile(k, origin);
+            barrier();
+            if (inside) {
+                int v = do_luma ? sigma_luma(lx, ly) : chroma_plane(lx, ly);
+                dst[k * plane + y * P.pic_w + x] = uint8_t(v);
+            }
+            if (k < 2u) {
+                barrier();
+            }
+        } else if (inside) {
+            dst[k * plane + y * P.pic_w + x] = src[k * plane + y * P.pic_w + x];
         }
-        dst[k * plane + y * P.pic_w + x] = uint8_t(v);
     }
 }

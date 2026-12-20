@@ -1,6 +1,7 @@
 //! The compute pipelines, their descriptor layouts and pool, and the per-frame command
 //! buffer, fence and timestamp queries: made once per ISP and kept.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,15 +25,48 @@ const MAX_SETS: u32 = 96;
 /// Most dispatches one frame makes: the picture, denoise, sharpening and the output.
 pub(crate) const MAX_PASSES: usize = 4;
 
+/// Specialization key for `shaders/full.comp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FullKey {
+    pub packing: u32,
+    pub lsc_on: u32,
+    pub ccm_on: u32,
+    pub tone: u32,
+    pub out_kind: u32,
+    pub demosaic: u32,
+}
+
+/// Specialization key for `shaders/half.comp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct HalfKey {
+    pub packing: u32,
+    pub lsc_on: u32,
+    pub ccm_on: u32,
+    pub tone: u32,
+    pub out_kind: u32,
+}
+
+/// Specialization key for `shaders/stats.comp`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct StatsKey {
+    pub packing: u32,
+    pub lsc_on: u32,
+    pub local_bins: u32,
+    pub use_local: u32,
+}
+
 pub(crate) struct Kernels {
     ctx: Arc<Inner>,
     /// Set 0: parameters, tone table, lens shading, statistics, sigma table. Set 1: raw input
     /// (or a planes buffer, read). Set 2: output (or a planes buffer, written).
     pub set_layouts: [vk::DescriptorSetLayout; 3],
     pub layout: vk::PipelineLayout,
-    pub full: vk::Pipeline,
-    pub half: vk::Pipeline,
-    pub stats: vk::Pipeline,
+    full_mod: vk::ShaderModule,
+    half_mod: vk::ShaderModule,
+    stats_mod: vk::ShaderModule,
+    full_cache: HashMap<FullKey, vk::Pipeline>,
+    half_cache: HashMap<HalfKey, vk::Pipeline>,
+    stats_cache: HashMap<StatsKey, vk::Pipeline>,
     pub denoise: vk::Pipeline,
     pub sharpen: vk::Pipeline,
     pub output: vk::Pipeline,
@@ -54,15 +88,18 @@ impl Drop for Kernels {
             d.destroy_fence(self.fence, None);
             d.destroy_command_pool(self.cmd_pool, None);
             d.destroy_descriptor_pool(self.pool, None);
-            for p in [
-                self.full,
-                self.half,
-                self.stats,
-                self.denoise,
-                self.sharpen,
-                self.output,
-            ] {
+            for p in self
+                .full_cache
+                .values()
+                .chain(self.half_cache.values())
+                .chain(self.stats_cache.values())
+                .copied()
+                .chain([self.denoise, self.sharpen, self.output])
+            {
                 d.destroy_pipeline(p, None);
+            }
+            for m in [self.full_mod, self.half_mod, self.stats_mod] {
+                d.destroy_shader_module(m, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
             for l in self.set_layouts {
@@ -98,9 +135,12 @@ impl Kernels {
             ctx: Arc::clone(ctx),
             set_layouts: [vk::DescriptorSetLayout::null(); 3],
             layout: vk::PipelineLayout::null(),
-            full: vk::Pipeline::null(),
-            half: vk::Pipeline::null(),
-            stats: vk::Pipeline::null(),
+            full_mod: vk::ShaderModule::null(),
+            half_mod: vk::ShaderModule::null(),
+            stats_mod: vk::ShaderModule::null(),
+            full_cache: HashMap::new(),
+            half_cache: HashMap::new(),
+            stats_cache: HashMap::new(),
             denoise: vk::Pipeline::null(),
             sharpen: vk::Pipeline::null(),
             output: vk::Pipeline::null(),
@@ -142,7 +182,11 @@ impl Kernels {
                 }
             }
         }
-        let infos: Vec<vk::ComputePipelineCreateInfo> = modules
+        k.full_mod = modules[0];
+        k.half_mod = modules[1];
+        k.stats_mod = modules[2];
+        let post_modules = &modules[3..6];
+        let infos: Vec<vk::ComputePipelineCreateInfo> = post_modules
             .iter()
             .map(|&m| {
                 vk::ComputePipelineCreateInfo::default()
@@ -155,10 +199,10 @@ impl Kernels {
                     .layout(k.layout)
             })
             .collect();
-        // SAFETY: valid create infos; the modules are not needed afterwards.
+        // SAFETY: valid create infos; the post modules are not needed afterwards.
         let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &infos, None) };
         // SAFETY: as above.
-        modules
+        post_modules
             .iter()
             .for_each(|&m| unsafe { d.destroy_shader_module(m, None) });
         drop(driver);
@@ -166,14 +210,7 @@ impl Kernels {
             call: "vkCreateComputePipelines",
             result: e,
         })?;
-        [k.full, k.half, k.stats, k.denoise, k.sharpen, k.output] = [
-            pipelines[0],
-            pipelines[1],
-            pipelines[2],
-            pipelines[3],
-            pipelines[4],
-            pipelines[5],
-        ];
+        [k.denoise, k.sharpen, k.output] = [pipelines[0], pipelines[1], pipelines[2]];
         let sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
             descriptor_count: MAX_SETS * 4,
@@ -206,6 +243,107 @@ impl Kernels {
             k.queries = unsafe { d.create_query_pool(&info, None) }.ok();
         }
         Ok(k)
+    }
+
+    /// Compile a specialized compute pipeline from `module` with `(constant_id, value)` pairs.
+    fn compile_specialized(
+        ctx: &Inner,
+        layout: vk::PipelineLayout,
+        module: vk::ShaderModule,
+        consts: &[(u32, u32)],
+    ) -> Result<vk::Pipeline, GpuError> {
+        let mut entries = Vec::with_capacity(consts.len());
+        let mut data = Vec::with_capacity(consts.len() * 4);
+        for &(id, val) in consts {
+            entries.push(vk::SpecializationMapEntry {
+                constant_id: id,
+                offset: data.len() as u32,
+                size: 4,
+            });
+            data.extend_from_slice(&val.to_ne_bytes());
+        }
+        let spec = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&data);
+        let info = [vk::ComputePipelineCreateInfo::default()
+            .stage(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main")
+                    .specialization_info(&spec),
+            )
+            .layout(layout)];
+        let _driver = vulkan_instance_lock();
+        // SAFETY: valid create info and live shader module owned by `Kernels`.
+        let made = unsafe {
+            ctx.device
+                .create_compute_pipelines(vk::PipelineCache::null(), &info, None)
+        };
+        Ok(made.map_err(|(_, e)| GpuError::Vulkan {
+            call: "vkCreateComputePipelines",
+            result: e,
+        })?[0])
+    }
+
+    pub fn full_pipeline(&mut self, key: FullKey) -> Result<vk::Pipeline, GpuError> {
+        if let Some(&p) = self.full_cache.get(&key) {
+            return Ok(p);
+        }
+        let p = Self::compile_specialized(
+            &self.ctx,
+            self.layout,
+            self.full_mod,
+            &[
+                (0, key.packing),
+                (1, key.lsc_on),
+                (2, key.ccm_on),
+                (3, key.tone),
+                (4, key.out_kind),
+                (5, key.demosaic),
+            ],
+        )?;
+        self.full_cache.insert(key, p);
+        Ok(p)
+    }
+
+    pub fn half_pipeline(&mut self, key: HalfKey) -> Result<vk::Pipeline, GpuError> {
+        if let Some(&p) = self.half_cache.get(&key) {
+            return Ok(p);
+        }
+        let p = Self::compile_specialized(
+            &self.ctx,
+            self.layout,
+            self.half_mod,
+            &[
+                (0, key.packing),
+                (1, key.lsc_on),
+                (2, key.ccm_on),
+                (3, key.tone),
+                (4, key.out_kind),
+            ],
+        )?;
+        self.half_cache.insert(key, p);
+        Ok(p)
+    }
+
+    pub fn stats_pipeline(&mut self, key: StatsKey) -> Result<vk::Pipeline, GpuError> {
+        if let Some(&p) = self.stats_cache.get(&key) {
+            return Ok(p);
+        }
+        let p = Self::compile_specialized(
+            &self.ctx,
+            self.layout,
+            self.stats_mod,
+            &[
+                (0, key.packing),
+                (1, key.lsc_on),
+                (6, key.local_bins),
+                (7, key.use_local),
+            ],
+        )?;
+        self.stats_cache.insert(key, p);
+        Ok(p)
     }
 
     /// A descriptor set of layout `which` with `buffers` at bindings 0, 1, ...
@@ -330,7 +468,7 @@ impl Kernels {
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, q, 0);
             }
             let mut transfer = false;
-            if let Some((_, hist, hist_bytes, _, _)) = plan.stats {
+            if let Some((_, _, hist, hist_bytes, _, _, true)) = plan.stats {
                 d.cmd_fill_buffer(cmd, stats_buf, hist, hist_bytes, 0);
                 transfer = true;
             }
@@ -384,7 +522,7 @@ impl Kernels {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pass.pipeline);
                 d.cmd_dispatch(cmd, pass.groups.0, pass.groups.1, 1);
             }
-            if let Some(((zx, zy), ..)) = plan.stats {
+            if let Some((stats_pipe, (zx, zy), ..)) = plan.stats {
                 d.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::COMPUTE,
@@ -393,11 +531,11 @@ impl Kernels {
                     &plan.stats_sets,
                     &[],
                 );
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.stats);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, stats_pipe);
                 d.cmd_dispatch(cmd, zx, zy, 1);
             }
             let copies =
-                plan.copy_out.is_some() || plan.stats.is_some_and(|(.., host)| host.is_some());
+                plan.copy_out.is_some() || plan.stats.is_some_and(|(.., host, _)| host.is_some());
             if copies {
                 barrier(
                     d,
@@ -419,7 +557,7 @@ impl Kernels {
                     };
                     d.cmd_copy_buffer(cmd, src, dst, &[region]);
                 }
-                if let Some((.., size, Some(host))) = plan.stats {
+                if let Some((.., size, Some(host), _)) = plan.stats {
                     let region = vk::BufferCopy {
                         src_offset: 0,
                         dst_offset: 0,
@@ -477,9 +615,9 @@ pub(crate) struct Plan {
     pub copy_in: Option<(vk::Buffer, u64, u64)>,
     /// Device output buffer to the target buffer, bytes.
     pub copy_out: Option<(vk::Buffer, vk::Buffer, u64)>,
-    /// Zones, histogram offset and bytes, statistics bytes, host copy.
+    /// Pipeline, zones, histogram offset and bytes, statistics bytes, host copy, GPU fill.
     #[allow(clippy::type_complexity)]
-    pub stats: Option<((u32, u32), u64, u64, u64, Option<vk::Buffer>)>,
+    pub stats: Option<(vk::Pipeline, (u32, u32), u64, u64, u64, Option<vk::Buffer>, bool)>,
 }
 
 /// A global memory barrier.
