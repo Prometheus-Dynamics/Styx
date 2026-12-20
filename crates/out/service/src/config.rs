@@ -95,7 +95,7 @@
 //!
 //! # A processed stream beside the raw one (see `isp`). Absent or "none": raw only.
 //! [camera."lemnos:sensor1"]
-//! isp = "auto"           # auto | pisp | soft | none
+//! isp = "auto"           # auto | pisp | gpu | soft | none
 //! isp_format = "NV12"    # output 0's format (default NV12)
 //! isp_size = "1280x800"  # output 0's size (default: the raw frame's)
 //! isp_second = "NV12:640x0"     # output 1, published too (default: none published): <fmt>:<W>x<H>,
@@ -229,8 +229,10 @@ pub struct CameraConfig {
     #[serde(default)]
     pub reopen_when_silent: Option<bool>,
     /// Which ISP makes a processed stream beside the raw one: `auto` (the PiSP back end when the
-    /// camera's chain has one that takes the geometry, else the soft ISP; refusals switch to the
-    /// soft ISP and the back end is tried again), `pisp` (the back end or no processed stream),
+    /// camera's chain has one that takes the geometry, else the GPU compute ISP when built with
+    /// `gpu-isp` and a hardware Vulkan device is available, else the soft ISP; refusals switch to
+    /// the soft ISP and the back end is tried again), `pisp` (the back end or no processed stream),
+    /// `gpu` (the Vulkan compute ISP via `styx-gpu`, falling back to the soft ISP if unavailable),
     /// `soft`, or `none` (the default: raw only).
     #[serde(default)]
     pub isp: Option<IspMode>,
@@ -431,10 +433,14 @@ pub enum IspMode {
     /// Raw only.
     #[default]
     None,
-    /// The PiSP back end when the chain has one, else the soft ISP; see [`CameraConfig::isp`].
+    /// The PiSP back end when the chain has one, else the GPU compute ISP (with `gpu-isp` and a
+    /// suitable hardware Vulkan device), else the soft ISP; see [`CameraConfig::isp`].
     Auto,
     /// The PiSP back end or nothing.
     Pisp,
+    /// The Vulkan compute ISP (`styx-gpu`, feature `gpu-isp`), falling back automatically to the
+    /// NEON soft ISP if unavailable at runtime or disabled in this build.
+    Gpu,
     /// The soft ISP.
     Soft,
 }
@@ -445,6 +451,7 @@ impl IspMode {
             Self::None => "none",
             Self::Auto => "auto",
             Self::Pisp => "pisp",
+            Self::Gpu => "gpu",
             Self::Soft => "soft",
         }
     }
@@ -1546,7 +1553,13 @@ mod tests {
                 .expect_err(keys);
             assert!(err.to_string().contains(named), "{err}");
         }
-        assert!(Config::parse("socket_dir = \"/x\"\n[camera.\"a\"]\nisp = \"gpu\"\n").is_err());
+        let gpu = Config::parse("socket_dir = \"/x\"\n[camera.\"a\"]\nisp = \"gpu\"\n")
+            .expect("gpu parses");
+        assert_eq!(
+            gpu.camera["a"].isp_plan().expect("valid").expect("plan").mode,
+            IspMode::Gpu
+        );
+        assert!(Config::parse("socket_dir = \"/x\"\n[camera.\"a\"]\nisp = \"bogus\"\n").is_err());
 
         // Aspect-preserving isp_second forms: `<fmt>:half` and `<fmt>:<W>x0`.
         let half = Config::parse(

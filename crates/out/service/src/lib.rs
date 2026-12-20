@@ -123,3 +123,5 @@ pub use styx_isp600 as isp600;
 pub use styx_k230 as k230;
 #[cfg(feature = "rkisp")]
 pub use styx_rkisp as rkisp;
+#[cfg(feature = "gpu-isp")]
+pub use styx_gpu::{GpuContext, GpuLease};

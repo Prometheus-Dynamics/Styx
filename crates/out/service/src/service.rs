@@ -73,6 +73,12 @@ pub(crate) struct Shared {
     pub(crate) workers: Mutex<Vec<JoinHandle<()>>>,
     /// Shared PiSP back-end hub: alternates back-end jobs fairly across cameras sharing one device.
     pub(crate) back_ends: Arc<crate::be_hub::BackEndHub>,
+    /// Shared Vulkan context for `styx-gpu` (probed lazily at most once per service).
+    #[cfg(feature = "gpu-isp")]
+    pub(crate) gpu_context: std::sync::OnceLock<Result<styx_gpu::GpuContext, String>>,
+    /// Optional GPU lease hook (for example, an adapter around Lemnos `gpu-lease/1`).
+    #[cfg(feature = "gpu-isp")]
+    pub(crate) gpu_lease: Mutex<Option<Arc<dyn styx_gpu::GpuLease>>>,
     /// How long a control connection may sit idle, in milliseconds ([`crate::control::IDLE`]
     /// unless a test shortened it with [`Service::set_control_idle`]).
     pub(crate) control_idle_ms: AtomicU64,
@@ -166,6 +172,10 @@ impl Service {
             scan_cv: Condvar::new(),
             workers: Mutex::new(Vec::new()),
             back_ends: Arc::new(crate::be_hub::BackEndHub::new(job_clock)),
+            #[cfg(feature = "gpu-isp")]
+            gpu_context: std::sync::OnceLock::new(),
+            #[cfg(feature = "gpu-isp")]
+            gpu_lease: Mutex::new(None),
             control_idle_ms: AtomicU64::new(crate::control::IDLE.as_millis() as u64),
         });
         for id in &config.cameras {
@@ -225,6 +235,14 @@ impl Service {
     pub fn set_control_idle(&self, idle: Duration) {
         let ms = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX).max(1);
         self.shared.control_idle_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Sets (or clears) the [`styx_gpu::GpuLease`] consulted before and released after each GPU
+    /// ISP frame (for example, an adapter around Lemnos `gpu-lease/1`). Takes effect for camera
+    /// ISP attempts opened after this call.
+    #[cfg(feature = "gpu-isp")]
+    pub fn set_gpu_lease(&self, lease: Option<Arc<dyn styx_gpu::GpuLease>>) {
+        *lock(&self.shared.gpu_lease) = lease;
     }
 
     /// The control socket's path.

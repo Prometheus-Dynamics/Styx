@@ -385,6 +385,12 @@ pub(crate) struct Context<'a> {
     pub sensor_identity: Option<String>,
     /// Lemnos sensor device driver name, used as a fallback tuning key when `identity` is absent.
     pub sensor_driver: Option<String>,
+    /// Shared Vulkan context for `styx-gpu` (probed lazily at most once per service).
+    #[cfg(feature = "gpu-isp")]
+    pub gpu_context: &'a std::sync::OnceLock<Result<styx_gpu::GpuContext, String>>,
+    /// Optional GPU lease hook (for example, an adapter around Lemnos `gpu-lease/1`).
+    #[cfg(feature = "gpu-isp")]
+    pub gpu_lease: Option<Arc<dyn styx_gpu::GpuLease>>,
 }
 
 /// When something that failed to open is tried again: after the service's backoff, for as long as
@@ -692,7 +698,10 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
         }
     }
     #[cfg(feature = "pisp")]
-    let back_end = stage.map_or(plan.mode != IspMode::Soft, |s| s.geometry.is_some());
+    let back_end = stage.map_or(
+        matches!(plan.mode, IspMode::Auto | IspMode::Pisp),
+        |s| s.geometry.is_some(),
+    );
     #[cfg(feature = "pisp")]
     if back_end {
         let tdn = stage.is_some_and(|s| s.geometry.is_some_and(|g| g.tdn.is_some()));
@@ -704,7 +713,7 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
         return Err("pisp: back end is not enabled in this build".to_string());
     }
     #[cfg(feature = "soft")]
-    let soft_alone = stage.map_or(plan.mode == IspMode::Soft, |s| {
+    let soft_alone = stage.map_or(matches!(plan.mode, IspMode::Soft | IspMode::Gpu), |s| {
         #[cfg(feature = "pisp")]
         {
             s.geometry.is_none()
@@ -727,7 +736,7 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
         ));
     }
     #[cfg(not(feature = "soft"))]
-    if plan.mode == IspMode::Soft {
+    if matches!(plan.mode, IspMode::Soft | IspMode::Gpu) {
         return Err("soft ISP: not enabled in this build".to_string());
     }
     Ok(())
@@ -1034,7 +1043,7 @@ pub(super) struct Stage {
     #[cfg(feature = "pisp")]
     be_stats_counted: bool,
     #[cfg(feature = "soft")]
-    soft: Option<SoftIspStage>,
+    soft: Option<SoftStage>,
     switcher: Option<Switcher>,
     outs: Vec<Out>,
     blob: [u8; WIRE_BYTES],
@@ -1344,11 +1353,67 @@ fn luma_only(ccm: &styx_aaa::Matrix3) -> styx_aaa::Matrix3 {
     ]
 }
 
-/// Gives the soft ISP `settings`, with the luma-only colour matrix when `mono`. `settings` is
-/// as it was on return.
+/// Software ISP backend: NEON CPU `styx-soft` or Vulkan compute `styx-gpu` (feature `gpu-isp`).
+#[cfg(feature = "soft")]
+enum SoftStage {
+    Cpu(SoftIspStage),
+    #[cfg(feature = "gpu-isp")]
+    Gpu(styx_gpu::GpuIspStage),
+}
+
+#[cfg(feature = "soft")]
+impl SoftStage {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Cpu(_) => "soft",
+            #[cfg(feature = "gpu-isp")]
+            Self::Gpu(_) => "gpu",
+        }
+    }
+
+    fn apply(&mut self, settings: &IspSettings) -> Result<(), String> {
+        match self {
+            Self::Cpu(stage) => stage.apply(settings).map_err(|e| e.to_string()),
+            #[cfg(feature = "gpu-isp")]
+            Self::Gpu(stage) => stage.apply(settings).map_err(|e| e.to_string()),
+        }
+    }
+
+    fn process<M, N>(
+        &mut self,
+        input: &FrameLease<M>,
+        output: &mut FrameLease<N>,
+        stats: Option<&mut styx_aaa::Statistics>,
+    ) -> Result<(), SoftProcessError> {
+        match self {
+            Self::Cpu(stage) => stage
+                .process(input, output, stats)
+                .map_err(|e| SoftProcessError::Fatal(e.to_string())),
+            #[cfg(feature = "gpu-isp")]
+            Self::Gpu(stage) => stage.process(input, output, stats).map_err(|e| match e {
+                styx_gpu::StageError::Gpu(styx_gpu::GpuError::LeaseDenied(why)) => {
+                    SoftProcessError::LeaseDenied(format!("gpu-isp lease denied: {why}"))
+                }
+                other => SoftProcessError::GpuFailed(other.to_string()),
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "soft")]
+enum SoftProcessError {
+    Fatal(String),
+    #[cfg(feature = "gpu-isp")]
+    LeaseDenied(String),
+    #[cfg(feature = "gpu-isp")]
+    GpuFailed(String),
+}
+
+/// Gives the soft ISP (CPU or GPU) `settings`, with the luma-only colour matrix when `mono`.
+/// `settings` is as it was on return.
 #[cfg(feature = "soft")]
 fn soft_apply(
-    soft: &mut SoftIspStage,
+    soft: &mut SoftStage,
     settings: &mut IspSettings,
     mono: bool,
 ) -> Result<(), String> {
@@ -1356,9 +1421,101 @@ fn soft_apply(
     if mono {
         settings.ccm = luma_only(&colour);
     }
-    let applied = soft.apply(settings).map_err(|e| e.to_string());
+    let applied = soft.apply(settings);
     settings.ccm = colour;
     applied
+}
+
+/// Probes Vulkan once via `slot`, logging a single line on success or fallback.
+#[cfg(feature = "gpu-isp")]
+fn probe_gpu_context<F>(
+    slot: &std::sync::OnceLock<Result<styx_gpu::GpuContext, String>>,
+    open: F,
+) -> Result<&styx_gpu::GpuContext, String>
+where
+    F: FnOnce() -> Result<styx_gpu::GpuContext, styx_gpu::GpuError>,
+{
+    match slot.get_or_init(|| match open() {
+        Ok(gpu) => {
+            let info = gpu.info();
+            eprintln!(
+                "styx-service: gpu-isp using Vulkan device {} ({:?}, {}, dmabuf={})",
+                info.name, info.kind, info.driver, info.dmabuf
+            );
+            Ok(gpu)
+        }
+        Err(e) => {
+            let why = e.to_string();
+            eprintln!("styx-service: gpu-isp unavailable ({why}); falling back to soft ISP");
+            Err(why)
+        }
+    }) {
+        Ok(gpu) => Ok(gpu),
+        Err(why) => Err(why.clone()),
+    }
+}
+
+#[cfg(feature = "soft")]
+fn open_cpu_soft_stage(
+    ctx: &Context<'_>,
+    format: MediaFormat,
+    settings: &IspSettings,
+    rows: u32,
+) -> Result<SoftIspStage, String> {
+    let width = format.resolution.width.get();
+    let height = format.resolution.height.get();
+    SoftIspStage::new(
+        format.code,
+        width,
+        height,
+        settings,
+        soft_options(ctx.slot.settings.aaa == Some(true), width, height, rows),
+    )
+    .map(|stage| {
+        let mut stage = stage.with_threads(soft_isp_threads(width, height));
+        stage.set_stall_report(Some(stall_report(&ctx.slot.isp_stall)));
+        stage
+    })
+    .map_err(|e| format!("soft ISP: {e}"))
+}
+
+#[cfg(feature = "gpu-isp")]
+fn open_gpu_or_soft_stage(
+    ctx: &Context<'_>,
+    format: MediaFormat,
+    settings: &IspSettings,
+    rows: u32,
+) -> (Result<SoftStage, String>, Option<String>) {
+    let width = format.resolution.width.get();
+    let height = format.resolution.height.get();
+    let options = soft_options(ctx.slot.settings.aaa == Some(true), width, height, rows);
+    let gpu_res = probe_gpu_context(ctx.gpu_context, || {
+        styx_gpu::GpuContext::open(styx_gpu::DeviceSelect::Auto)
+    })
+    .and_then(|gpu_ctx| {
+        styx_gpu::GpuIspStage::with_context(Some(gpu_ctx), format.code, width, height, settings, options)
+            .map(|mut stage| {
+                if let Some(lease) = ctx.gpu_lease.clone() {
+                    stage.set_gpu_lease(Some(lease));
+                }
+                stage
+            })
+            .map_err(|e| {
+                let why = e.to_string();
+                eprintln!(
+                    "styx-service: camera {}: gpu-isp init failed ({why}); falling back to soft ISP",
+                    ctx.slot.id
+                );
+                why
+            })
+    });
+    match gpu_res {
+        Ok(gpu) => (Ok(SoftStage::Gpu(gpu)), None),
+        Err(why) => (
+            open_cpu_soft_stage(ctx, format, settings, rows).map(SoftStage::Cpu),
+            Some(format!("gpu-isp unavailable ({why}); using soft ISP")),
+        ),
+    }
 }
 
 /// The soft ISP's report of a frame its helpers hold up, into the slot's `isp.stall`: the ISP
@@ -1402,46 +1559,9 @@ impl Stage {
         let published = 1 + usize::from(plan.output1.is_some());
         let now_ns = nanos((ctx.now)());
 
-        // The soft ISP, unless the plan asks for the back end alone.
-        #[cfg(feature = "soft")]
-        let soft = if plan.mode == IspMode::Pisp {
-            Err("isp = \"pisp\": no soft fallback".to_string())
-        } else if let Some(o) = outputs[..published]
-            .iter()
-            .find(|o| !soft_makes(&o.media, &format))
-        {
-            Err(format!(
-                "soft ISP: makes full or half size in RGB3, GREY, NV12 or I420, not {} {}x{}",
-                o.media.code, o.media.resolution.width, o.media.resolution.height
-            ))
-        } else {
-            SoftIspStage::new(
-                format.code,
-                format.resolution.width.get(),
-                format.resolution.height.get(),
-                &settings,
-                soft_options(
-                    ctx.slot.settings.aaa == Some(true),
-                    format.resolution.width.get(),
-                    format.resolution.height.get(),
-                    plan.stats.rows,
-                ),
-            )
-            .map(|stage| {
-                let mut stage = stage.with_threads(soft_isp_threads(
-                    format.resolution.width.get(),
-                    format.resolution.height.get(),
-                ));
-                stage.set_stall_report(Some(stall_report(&ctx.slot.isp_stall)));
-                stage
-            })
-            .map_err(|e| format!("soft ISP: {e}"))
-        };
-        #[cfg(not(feature = "soft"))]
-        let soft: Result<(), String> = Err("soft ISP: not enabled in this build".to_string());
-
-        // The back end, unless the plan asks for the soft ISP alone: with temporal denoise's
-        // buffers when asked, and without them when it opens only so.
+        // The back end, unless the plan asks for the soft or GPU ISP alone: with temporal denoise's
+        // buffers when asked, and without them when it opens only so. Probed before opening the
+        // software/GPU stage so `isp = "auto"` never probes Vulkan when PiSP is open.
         #[cfg(feature = "pisp")]
         let tdn_asked = ctx.slot.settings.isp_temporal_denoise != Some(false);
         #[cfg(feature = "pisp")]
@@ -1449,8 +1569,8 @@ impl Stage {
         #[cfg(feature = "pisp")]
         let mut tdn_refused = None;
         #[cfg(feature = "pisp")]
-        let be = if plan.mode == IspMode::Soft {
-            Err("isp = \"soft\"".to_string())
+        let be = if matches!(plan.mode, IspMode::Soft | IspMode::Gpu) {
+            Err(format!("isp = \"{}\"", plan.mode.name()))
         } else {
             match back_end_geometry(&format, &outputs, tdn_asked) {
                 Ok(g) => {
@@ -1476,12 +1596,68 @@ impl Stage {
         #[cfg(not(feature = "pisp"))]
         let be: Result<(), String> = Err("pisp: back end is not enabled in this build".to_string());
 
+        // The software/GPU ISP, unless the plan asks for the back end alone.
+        #[cfg(feature = "soft")]
+        let (soft, gpu_fallback_reason) = if plan.mode == IspMode::Pisp {
+            (Err("isp = \"pisp\": no soft fallback".to_string()), None)
+        } else if let Some(o) = outputs[..published]
+            .iter()
+            .find(|o| !soft_makes(&o.media, &format))
+        {
+            (
+                Err(format!(
+                    "soft ISP: makes full or half size in RGB3, GREY, NV12 or I420, not {} {}x{}",
+                    o.media.code, o.media.resolution.width, o.media.resolution.height
+                )),
+                None,
+            )
+        } else {
+            let prefer_gpu =
+                plan.mode == IspMode::Gpu || (plan.mode == IspMode::Auto && be.is_err());
+            #[cfg(feature = "gpu-isp")]
+            if prefer_gpu {
+                open_gpu_or_soft_stage(ctx, format, &settings, plan.stats.rows)
+            } else {
+                (
+                    open_cpu_soft_stage(ctx, format, &settings, plan.stats.rows)
+                        .map(SoftStage::Cpu),
+                    None,
+                )
+            }
+            #[cfg(not(feature = "gpu-isp"))]
+            {
+                let fallback = if plan.mode == IspMode::Gpu {
+                    static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                    WARNED.get_or_init(|| {
+                        eprintln!(
+                            "styx-service: gpu-isp feature is not enabled in this build; falling back to soft ISP"
+                        );
+                    });
+                    Some("gpu-isp: not enabled in this build; using soft ISP".to_string())
+                } else {
+                    let _ = prefer_gpu;
+                    None
+                };
+                (
+                    open_cpu_soft_stage(ctx, format, &settings, plan.stats.rows)
+                        .map(SoftStage::Cpu),
+                    fallback,
+                )
+            }
+        };
+        #[cfg(not(feature = "soft"))]
+        let (soft, gpu_fallback_reason): (Result<(), String>, Option<String>) =
+            (Err("soft ISP: not enabled in this build".to_string()), None);
+
         #[cfg(all(feature = "pisp", feature = "soft"))]
         let (be, mut soft, switcher, active, reason) = match (plan.mode, be, soft) {
             (IspMode::Pisp, Ok(be), _) => (Some(be), None, None, IspActive::Pisp, None),
             (IspMode::Pisp, Err(why), _) => return Err(why),
             (IspMode::Soft, _, Ok(soft)) => (None, Some(soft), None, IspActive::Soft, None),
-            (IspMode::Soft, _, Err(why)) => return Err(why),
+            (IspMode::Gpu, _, Ok(soft)) => {
+                (None, Some(soft), None, IspActive::Soft, gpu_fallback_reason)
+            }
+            (IspMode::Soft | IspMode::Gpu, _, Err(why)) => return Err(why),
             (_, Ok(be), Ok(soft)) => (
                 Some(be),
                 Some(soft),
@@ -1491,36 +1667,54 @@ impl Stage {
             ),
             // The back end without a soft fallback: it runs, and a refused frame is skipped.
             (_, Ok(be), Err(why)) => (Some(be), None, None, IspActive::Pisp, Some(why)),
-            (_, Err(why), Ok(soft)) => (
-                None,
-                Some(soft),
-                Some(Switcher::starting_soft(plan.policy, now_ns, &why)),
-                IspActive::Soft,
-                Some(why),
-            ),
+            (_, Err(why), Ok(soft)) => {
+                let why = match gpu_fallback_reason {
+                    Some(g) => format!("{why}; {g}"),
+                    None => why,
+                };
+                (
+                    None,
+                    Some(soft),
+                    Some(Switcher::starting_soft(plan.policy, now_ns, &why)),
+                    IspActive::Soft,
+                    Some(why),
+                )
+            }
             (_, Err(be), Err(soft)) => return Err(format!("{be}; {soft}")),
         };
         #[cfg(all(feature = "pisp", not(feature = "soft")))]
-        let (be, switcher, active, reason) = match (plan.mode, be, soft) {
-            (IspMode::Pisp, Ok(be), _) => (Some(be), None, IspActive::Pisp, None),
-            (IspMode::Pisp, Err(why), _) => return Err(why),
-            (IspMode::Soft, _, Err(why)) => return Err(why),
-            (_, Ok(be), Err(why)) => (Some(be), None, IspActive::Pisp, Some(why)),
-            (_, Err(be), Err(soft)) => return Err(format!("{be}; {soft}")),
-            (_, _, Ok(_)) => unreachable!(),
+        let (be, switcher, active, reason) = {
+            let _ = gpu_fallback_reason;
+            match (plan.mode, be, soft) {
+                (IspMode::Pisp, Ok(be), _) => (Some(be), None, IspActive::Pisp, None),
+                (IspMode::Pisp, Err(why), _) => return Err(why),
+                (IspMode::Soft | IspMode::Gpu, _, Err(why)) => return Err(why),
+                (_, Ok(be), Err(why)) => (Some(be), None, IspActive::Pisp, Some(why)),
+                (_, Err(be), Err(soft)) => return Err(format!("{be}; {soft}")),
+                (_, _, Ok(_)) => unreachable!(),
+            }
         };
         #[cfg(all(not(feature = "pisp"), feature = "soft"))]
         #[allow(unused_mut)]
         let (mut soft, switcher, active, reason) = match (plan.mode, be, soft) {
             (IspMode::Pisp, Err(why), _) => return Err(why),
             (IspMode::Soft, _, Ok(soft)) => (Some(soft), None, IspActive::Soft, None),
-            (IspMode::Soft, _, Err(why)) => return Err(why),
-            (_, Err(why), Ok(soft)) => (
-                Some(soft),
-                Some(Switcher::starting_soft(plan.policy, now_ns, &why)),
-                IspActive::Soft,
-                Some(why),
-            ),
+            (IspMode::Gpu, _, Ok(soft)) => {
+                (Some(soft), None, IspActive::Soft, gpu_fallback_reason)
+            }
+            (IspMode::Soft | IspMode::Gpu, _, Err(why)) => return Err(why),
+            (_, Err(why), Ok(soft)) => {
+                let why = match gpu_fallback_reason {
+                    Some(g) => format!("{why}; {g}"),
+                    None => why,
+                };
+                (
+                    Some(soft),
+                    Some(Switcher::starting_soft(plan.policy, now_ns, &why)),
+                    IspActive::Soft,
+                    Some(why),
+                )
+            }
             (_, Err(be), Err(soft)) => return Err(format!("{be}; {soft}")),
             (_, Ok(_), _) => unreachable!(),
         };
@@ -1789,7 +1983,7 @@ impl Stage {
             (_, Some(switcher)) => {
                 switcher.route(*switcher_now.get_or_insert_with(|| nanos((ctx.now)())))
             }
-            (IspMode::Soft, None) => Route::Soft,
+            (IspMode::Soft | IspMode::Gpu, None) => Route::Soft,
             (_, None) => Route::Pisp,
         };
         // The 3A loop's statistics on this frame or not (`aaa_stats_every`): the back end's
@@ -1901,7 +2095,14 @@ impl Stage {
         let isp = if self.active == IspActive::Pisp {
             "pisp"
         } else {
-            "soft"
+            #[cfg(feature = "soft")]
+            {
+                self.soft.as_ref().map_or("soft", SoftStage::name)
+            }
+            #[cfg(not(feature = "soft"))]
+            {
+                "soft"
+            }
         };
         if let Some(short) = self
             .pace
@@ -2253,7 +2454,11 @@ impl Stage {
                 }
             }
         }
-        let Some(stage) = self.soft.as_mut() else {
+        #[cfg(feature = "aaa")]
+        let aaa_on = self.aaa.is_some();
+        #[cfg(not(feature = "aaa"))]
+        let aaa_on = false;
+        let Some(mut stage) = self.soft.take() else {
             return false;
         };
         let len = raw.meta().to_bytes(&mut self.blob);
@@ -2269,8 +2474,8 @@ impl Stage {
         #[cfg(not(feature = "aaa"))]
         let mut stats: Option<&mut styx_aaa::Statistics> = None;
         let mut counted = false;
-        // Process and publish `isp0` before `isp1` on the soft route so primary output latency is
-        // not delayed by `isp1`'s CPU soft-ISP work.
+        // Process and publish `isp0` before `isp1` on the soft/gpu route so primary output latency is
+        // not delayed by `isp1`'s work.
         for out in &mut self.outs {
             let Some(index) = (out.be..out.be + out.soft).find(|&i| out.pool.is_free(i)) else {
                 if let Some(entry) = published.get_mut(out.k) {
@@ -2283,14 +2488,77 @@ impl Stage {
             };
             let gather = if counted { None } else { stats.as_deref_mut() };
             let gathering = gather.is_some();
-            if let Err(e) = stage.process::<FrameMetadata, ()>(raw, &mut lease, gather) {
-                // The reason is shown; the frame is not published.
-                drop(lease);
-                self.reason.clear();
-                self.reason.push_str("soft ISP: ");
-                self.reason.push_str(&e.to_string());
-                self.reason_at_ns = styx_socket::clock_ns();
-                continue;
+            match stage.process::<FrameMetadata, ()>(raw, &mut lease, gather) {
+                Ok(()) => {}
+                Err(SoftProcessError::Fatal(e)) => {
+                    // The reason is shown; the frame is not published.
+                    drop(lease);
+                    self.reason.clear();
+                    self.reason.push_str("soft ISP: ");
+                    self.reason.push_str(&e);
+                    self.reason_at_ns = styx_socket::clock_ns();
+                    continue;
+                }
+                #[cfg(feature = "gpu-isp")]
+                Err(SoftProcessError::LeaseDenied(why)) => {
+                    drop(lease);
+                    self.reason.clear();
+                    self.reason.push_str(&why);
+                    self.reason_at_ns = styx_socket::clock_ns();
+                    continue;
+                }
+                #[cfg(feature = "gpu-isp")]
+                Err(SoftProcessError::GpuFailed(why)) => {
+                    eprintln!(
+                        "styx-service: camera {}: gpu-isp frame failed ({why}); falling back to soft ISP",
+                        slot.id
+                    );
+                    let width = self.raw.resolution.width.get();
+                    let height = self.raw.resolution.height.get();
+                    let fallback = SoftIspStage::new(
+                        self.raw.code,
+                        width,
+                        height,
+                        &self.settings,
+                        soft_options(aaa_on, width, height, self.plan.stats.rows),
+                    );
+                    match fallback {
+                        Ok(cpu) => {
+                            let mut cpu = cpu.with_threads(soft_isp_threads(width, height));
+                            cpu.set_stall_report(Some(stall_report(&slot.isp_stall)));
+                            stage = SoftStage::Cpu(cpu);
+                            if self.soft_mono {
+                                let _ = soft_apply(&mut stage, &mut self.settings, true);
+                            }
+                            self.reason.clear();
+                            self.reason.push_str("gpu-isp failed (");
+                            self.reason.push_str(&why);
+                            self.reason.push_str("); fell back to soft ISP");
+                            self.reason_at_ns = styx_socket::clock_ns();
+                            let gather = if counted { None } else { stats.as_deref_mut() };
+                            if let Err(SoftProcessError::Fatal(e)) =
+                                stage.process::<FrameMetadata, ()>(raw, &mut lease, gather)
+                            {
+                                drop(lease);
+                                self.reason.clear();
+                                self.reason.push_str("soft ISP: ");
+                                self.reason.push_str(&e);
+                                self.reason_at_ns = styx_socket::clock_ns();
+                                continue;
+                            }
+                        }
+                        Err(cpu_err) => {
+                            drop(lease);
+                            self.reason.clear();
+                            self.reason.push_str("gpu-isp failed (");
+                            self.reason.push_str(&why);
+                            self.reason.push_str("), soft ISP fallback failed: ");
+                            self.reason.push_str(&cpu_err.to_string());
+                            self.reason_at_ns = styx_socket::clock_ns();
+                            continue;
+                        }
+                    }
+                }
             }
             Hop::IspDone.stamp(&mut self.blob[..len], styx_socket::clock_ns());
             let outcome = out.publish(lease, &mut self.blob[..len], slot, raw.meta());
@@ -2300,6 +2568,8 @@ impl Stage {
             counted |= gathering;
             made = true;
         }
+        self.soft = Some(stage);
+        let _ = aaa_on;
         if made {
             self.active = IspActive::Soft;
         }
@@ -2837,6 +3107,98 @@ mod handoff_tests {
             frames.recv_timeout(Duration::from_millis(50)),
             Err(RecvTimeoutError::Disconnected)
         ));
+    }
+}
+
+#[cfg(all(test, feature = "gpu-isp"))]
+mod gpu_isp_tests {
+    use super::*;
+    use crate::config::{IspOutputSpec, StatsSampling};
+
+    #[test]
+    fn probe_gpu_context_probes_once_and_caches_failure() {
+        let slot = std::sync::OnceLock::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let first = probe_gpu_context(&slot, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(styx_gpu::GpuError::NoVulkan("libvulkan.so.1 missing".into()))
+        });
+        let second = probe_gpu_context(&slot, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(styx_gpu::GpuError::NoVulkan("should not run".into()))
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(first.unwrap_err().contains("libvulkan.so.1 missing"));
+        assert!(second.unwrap_err().contains("libvulkan.so.1 missing"));
+    }
+
+    #[test]
+    fn gpu_mode_falls_back_to_soft_isp_without_failing_startup() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut cam_cfg = crate::config::CameraConfig::default();
+        cam_cfg.isp = Some(IspMode::Gpu);
+        let slot = Slot::new("cam-gpu".to_string(), cam_cfg, tx);
+        let gpu_slot = std::sync::OnceLock::new();
+        let _ = gpu_slot.set(Err("Vulkan is not available: test-no-vulkan".to_string()));
+        let now = || Duration::from_secs(1);
+        let back_ends = Arc::new(BackEndHub::new(
+            #[cfg(feature = "pisp")]
+            Arc::new(|| Duration::from_secs(1)),
+            #[cfg(not(feature = "pisp"))]
+            (),
+        ));
+        let ctx = Context {
+            plan: IspPlan {
+                mode: IspMode::Gpu,
+                output0: IspOutputSpec {
+                    code: styx_format::FourCc::NV12,
+                    size: None,
+                },
+                output1: None,
+                rotation: Rotation::R0,
+                policy: crate::isp_switch::SwitchPolicy::default(),
+                stats: StatsSampling::default(),
+            },
+            slot: &slot,
+            lemnos_socket: None,
+            isps: Vec::new(),
+            back_ends,
+            backoff: styx_native_run::Backoff::new(
+                Duration::from_millis(100),
+                Duration::from_secs(5),
+            )
+            .expect("backoff"),
+            now: &now,
+            tuning_dirs: &[],
+            sensor_identity: None,
+            sensor_driver: None,
+            gpu_context: &gpu_slot,
+            gpu_lease: None,
+        };
+        let raw_fmt = MediaFormat::with_defaults(
+            styx_format::FourCc::BGGR,
+            Resolution::new(32, 32).expect("size"),
+        );
+        let raw_layouts =
+            styx_frame::packed_layouts(styx_format::FourCc::BGGR, 32, 32, None, None)
+                .expect("layouts");
+        let raw_pool: FramePool<FrameMetadata> =
+            FramePool::host(2, BufferSize::new(raw_layouts.span().unwrap(), 0)).expect("pool");
+        let raw = raw_pool
+            .acquire(FrameEntry::new(1, 1_000, raw_fmt, raw_layouts))
+            .expect("raw");
+
+        let mut stage = Stage::open(&ctx, ctx.plan, &raw).expect("must fall back, never fail");
+        assert_eq!(stage.active, IspActive::Soft);
+        assert!(matches!(stage.soft, Some(SoftStage::Cpu(_))));
+        assert!(
+            stage.reason.contains("test-no-vulkan"),
+            "unexpected reason: {}",
+            stage.reason
+        );
+        stage.frame(&ctx, &raw);
+        assert_eq!(slot.snapshot().isp.made, 1);
+        stage.close(StreamEnd::Closed);
     }
 }
 }

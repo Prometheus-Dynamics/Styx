@@ -1699,6 +1699,14 @@ fn pump(
         lemnos_socket: shared.lemnos_socket.clone(),
         isps: reports.map(|r| r.isps.clone()).unwrap_or_default(),
         back_ends: std::sync::Arc::clone(&shared.back_ends),
+        #[cfg(feature = "gpu-isp")]
+        gpu_context: &shared.gpu_context,
+        #[cfg(feature = "gpu-isp")]
+        gpu_lease: shared
+            .gpu_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
         backoff: shared.backoff,
         now: &now,
         tuning_dirs: &shared.config.tuning_dirs,

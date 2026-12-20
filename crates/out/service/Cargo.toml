@@ -27,6 +27,8 @@ styx-rkisp = { path = "../../isp/rkisp", optional = true }
 styx-k230 = { path = "../../isp/k230", optional = true }
 styx-isp600 = { path = "../../isp/isp600", optional = true }
 styx-soft = { path = "../../isp/soft", optional = true }
+# Optional Vulkan compute ISP (`gpu-isp`): loads `libvulkan.so.1` at runtime (no link-time dependency).
+styx-gpu = { path = "../../isp/gpu", features = ["vulkan"], optional = true }
 styx-settings = { path = "../../isp/settings", optional = true }
 # The 3A loop (`aaa`): the algorithms, the loop over them, and the tuning search.
 styx-aaa = { path = "../../algo/aaa", default-features = false, optional = true }
@@ -56,6 +58,10 @@ rkisp = ["dep:styx-rkisp", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-co
 k230 = ["dep:styx-k230", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
 isp600 = ["dep:styx-isp600", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
 soft = ["dep:styx-soft", "dep:styx-settings", "dep:styx-aaa", "styx-aaa/std-core"]
+# Vulkan compute ISP (`isp = "gpu"`, and used in `isp = "auto"` when no dedicated hardware ISP is
+# open and a suitable hardware Vulkan device exists at runtime). Implies `soft` so runtime fallback
+# to NEON `styx-soft` is always available. Off by default to keep default musl builds Vulkan-free.
+gpu-isp = ["dep:styx-gpu", "soft"]
 simd = ["dep:styx-simd"]
 aaa = ["dep:styx-aaa", "styx-aaa/std", "dep:styx-controller", "dep:styx-tuning"]
 # `[camera.<id>] replay = "<file.styxrec>"`: a recording served as a camera, paced to its own
