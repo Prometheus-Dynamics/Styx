@@ -1,0 +1,24 @@
+[package]
+name = "styx-fleet-bench"
+description = "Standalone cross-platform fleet benchmark covering styx-soft CPU/NEON ISP, styx-gpu Vulkan GPU-ISP (bit-exact verified), styx-jpeg NEON preview encode, and styx-h264 vs Lemnos codec.block/1 HW probe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "styx-fleet-bench"
+path = "src/main.rs"
+
+[dependencies]
+styx-block = { path = "../../codec/block" }
+styx-format = { path = "../../core/format" }
+styx-gpu = { path = "../../isp/gpu", features = ["vulkan"] }
+styx-h264 = { path = "../../codec/h264" }
+styx-jpeg = { path = "../../codec/jpeg" }
+styx-simd = { path = "../../core/simd" }
+styx-soft = { path = "../../isp/soft" }
+
+[lints]
+workspace = true

@@ -4831,6 +4831,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "styx-fleet-bench"
+version = "2.0.0"
+dependencies = [
+ "styx-block",
+ "styx-format",
+ "styx-gpu",
+ "styx-h264",
+ "styx-jpeg",
+ "styx-simd",
+ "styx-soft",
+]
+
+[[package]]
 name = "styx-focus"
 version = "2.0.0"
 dependencies = [
