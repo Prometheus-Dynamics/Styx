@@ -67,11 +67,6 @@ void emit_pixel(
     uint ox, uint oy,
     inout uvec3 sum_rgb
 ) {
-    if (SPEC_OUT_KIND == OUT_LUMA) {
-        // `simd::scalar::quad_luma_row`.
-        put(0u, ox, oy, tone_mode((q0 + q1 + q2 + q3 + 2u) >> 2, SPEC_TONE));
-        return;
-    }
     uvec3 p = tone3_mode(
         colour_mode(quad_colours_s(q0, q1, q2, q3, g_even, top_red), SPEC_CCM_ON),
         SPEC_TONE
@@ -135,6 +130,29 @@ void main() {
     uint x0 = gl_GlobalInvocationID.x * 2u;
     uint y0 = gl_GlobalInvocationID.y * 2u;
     if (x0 >= P.out_width || y0 >= P.out_height) {
+        return;
+    }
+    if (SPEC_OUT_KIND == OUT_LUMA) {
+        // Keep the luma-only shader compact (4-thread occupancy on V3D 7.1).
+        for (uint k = 0u; k < 4u; k++) {
+            uint ox = x0 + (k & 1u), oy = y0 + (k >> 1);
+            if (ox >= P.out_width || oy >= P.out_height) {
+                continue;
+            }
+            uint sx = P.win_x + 2u * ox, sy = P.win_y + 2u * oy;
+            uint base0 = sy * P.in_stride;
+            uint base1 = base0 + P.in_stride;
+            uint ra0 = 0u, rb0 = 0u, ra1 = 0u, rb1 = 0u;
+            int f0 = 0, f1 = 0;
+            if (SPEC_LSC_ON != 0u) {
+                lsc_row_meta(sy, ra0, rb0, f0);
+                lsc_row_meta(sy + 1u, ra1, rb1, f1);
+            }
+            uint q0, q1, q2, q3;
+            load_quad(base0, base1, sx, ra0, rb0, f0, ra1, rb1, f1, q0, q1, q2, q3);
+            // `simd::scalar::quad_luma_row`.
+            put(0u, ox, oy, tone_mode((q0 + q1 + q2 + q3 + 2u) >> 2, SPEC_TONE));
+        }
         return;
     }
     bool g_even = P.green_even[0] != 0u;
