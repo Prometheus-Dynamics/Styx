@@ -184,27 +184,40 @@ pub(in crate::isp) unsafe fn front(
     x
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
-#[allow(clippy::too_many_arguments)]
+/// Pre-shifted 10-bit black level pair `(bl << 6)` for [`front_raw10_8`].
+/// Values `> 1023` map to `0xFFFF` so `vqsubq_u16(raw_hi6, bl_hi6)` is `0` for all 10-bit inputs.
+#[inline(always)]
+unsafe fn raw10_black_hi6(black: [u16; 2]) -> uint16x8_t {
+    let shift = |b: u16| if b > 1023 { 0xFFFF } else { b << 6 };
+    // SAFETY: register-only NEON vector instruction via `pair`; NEON enabled by caller.
+    unsafe { pair(shift(black[0]), shift(black[1])) }
+}
+
+/// Unpack 8 CSI-2 RAW10 samples straight into bit position `<< 6`, subtract pre-shifted black
+/// level, multiply by Q12 `g`, and clamp to 12 bits (saves 2 NEON shifts per 8 pixels vs
+/// unpacking to bit 0 and shifting after subtraction).
+#[inline(always)]
 unsafe fn front_raw10_8(
     v: uint8x16_t,
     hi_t: uint8x16_t,
     lo_t: uint8x16_t,
     sh: int16x8_t,
     low_mask: uint16x8_t,
-    bl: uint16x8_t,
+    bl_hi6: uint16x8_t,
     max: uint16x8_t,
     g: uint16x8_t,
 ) -> uint16x8_t {
-    let high = vshlq_n_u16::<2>(vreinterpretq_u16_u8(vqtbl1q_u8(v, hi_t)));
-    let low = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, lo_t)), sh);
-    let raw = vorrq_u16(high, vandq_u16(low, low_mask));
-    let shifted = vshlq_n_u16::<6>(vqsubq_u16(raw, bl));
-    let lo = vmull_u16(vget_low_u16(shifted), vget_low_u16(g));
-    let hi = vmull_high_u16(shifted, g);
-    let out = vcombine_u16(vshrn_n_u32::<16>(lo), vshrn_n_u32::<16>(hi));
-    vminq_u16(out, max)
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
+    unsafe {
+        let high = vreinterpretq_u16_u8(vqtbl1q_u8(v, hi_t));
+        let low = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, lo_t)), sh);
+        let raw_hi6 = vorrq_u16(high, vandq_u16(low, low_mask));
+        let shifted = vqsubq_u16(raw_hi6, bl_hi6);
+        let lo = vmull_u16(vget_low_u16(shifted), vget_low_u16(g));
+        let hi = vmull_high_u16(shifted, g);
+        let out = vcombine_u16(vshrn_n_u32::<16>(lo), vshrn_n_u32::<16>(hi));
+        vminq_u16(out, max)
+    }
 }
 
 /// Fused CSI-2 RAW10 unpack + [`front`] (`shift = 6`) into `dst[..width]`.
@@ -223,16 +236,38 @@ pub(in crate::isp) unsafe fn front_raw10(
     let (mut x, mut off) = (0, 0);
     // SAFETY: 16 bytes read at `off`, 8 samples read from `gains` and written to `dst` at `x`.
     unsafe {
-        let hi_t = vld1q_u8(RAW10_HIGH.as_ptr());
+        let hi_t = vld1q_u8(RAW10_HIGH_HI.as_ptr());
         let lo_t = vld1q_u8(RAW10_LOW.as_ptr());
-        let sh = vld1q_s16(RAW10_SHIFT.as_ptr());
-        let low_mask = vdupq_n_u16(3);
-        let bl = pair(black[0], black[1]);
+        let sh = vld1q_s16(RAW10_HI_SHIFT.as_ptr());
+        let low_mask = vdupq_n_u16(0x00C0);
+        let bl_hi6 = raw10_black_hi6(black);
         let max = vdupq_n_u16(4095);
+        while x + 16 <= width && off + 26 <= src.len() {
+            let v0 = vld1q_u8(src.as_ptr().add(off));
+            let v1 = vld1q_u8(src.as_ptr().add(off + 10));
+            let g0 = ld(gains, x);
+            let g1 = ld(gains, x + 8);
+            st(
+                dst,
+                x,
+                front_raw10_8(v0, hi_t, lo_t, sh, low_mask, bl_hi6, max, g0),
+            );
+            st(
+                dst,
+                x + 8,
+                front_raw10_8(v1, hi_t, lo_t, sh, low_mask, bl_hi6, max, g1),
+            );
+            x += 16;
+            off += 20;
+        }
         while x + 8 <= width && off + 16 <= src.len() {
             let v = vld1q_u8(src.as_ptr().add(off));
             let g = ld(gains, x);
-            st(dst, x, front_raw10_8(v, hi_t, lo_t, sh, low_mask, bl, max, g));
+            st(
+                dst,
+                x,
+                front_raw10_8(v, hi_t, lo_t, sh, low_mask, bl_hi6, max, g),
+            );
             x += 8;
             off += 10;
         }
@@ -242,7 +277,11 @@ pub(in crate::isp) unsafe fn front_raw10(
             tail[..rem].copy_from_slice(&src[off..]);
             let v = vld1q_u8(tail.as_ptr());
             let g = ld(gains, x);
-            st(dst, x, front_raw10_8(v, hi_t, lo_t, sh, low_mask, bl, max, g));
+            st(
+                dst,
+                x,
+                front_raw10_8(v, hi_t, lo_t, sh, low_mask, bl_hi6, max, g),
+            );
             x += 8;
         }
     }
@@ -267,31 +306,42 @@ unsafe fn store_rgb(
     }
 }
 
-/// Bilinear demosaic of the 8 pixels at `x`: `(green, X, Y)` (see [`RowKind`]).
-///
-/// # Safety
-/// Rows hold `x + 10` samples.
+/// Load 2 adjacent `u16` samples into the low 32 bits of a 128-bit vector (zero over-read).
 #[inline(always)]
-unsafe fn bilinear8(
-    rows: [&[u16]; 3],
-    x: usize,
+unsafe fn ld2_u16(p: &[u16], i: usize) -> uint16x8_t {
+    // SAFETY: caller keeps `i + 2` within `p`.
+    unsafe {
+        let w = core::ptr::read_unaligned(p.as_ptr().add(i).cast::<u32>());
+        vreinterpretq_u16_u32(vsetq_lane_u32::<0>(w, vdupq_n_u32(0)))
+    }
+}
+
+/// Bilinear demosaic of 8 pixels from register-shifted `cur` and pre-summed `ud = up + dn`.
+/// Inputs are `<= 4095`, so sums stay within 16 bits (`4 * 4095 = 16380`).
+#[inline(always)]
+unsafe fn bilinear8_ext(
+    cur_l: uint16x8_t,
+    cur_next: uint16x8_t,
+    ud_l: uint16x8_t,
+    ud_next: uint16x8_t,
     mask: uint16x8_t,
 ) -> (uint16x8_t, uint16x8_t, uint16x8_t) {
-    let [up, cur, dn] = rows;
-    // SAFETY: the caller keeps `x + 10` within the rows.
+    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
     unsafe {
-        let (l, c, r) = (ld(cur, x), ld(cur, x + 1), ld(cur, x + 2));
-        let (u, d) = (ld(up, x + 1), ld(dn, x + 1));
-        let h = vaddq_u16(l, r);
-        let v = vaddq_u16(u, d);
-        let diag = vaddq_u16(
-            vaddq_u16(ld(up, x), ld(up, x + 2)),
-            vaddq_u16(ld(dn, x), ld(dn, x + 2)),
-        );
-        let g_cross = vrshrq_n_u16::<2>(vaddq_u16(h, v));
+        let c = vextq_u16::<1>(cur_l, cur_next);
+        let cur_r = vextq_u16::<2>(cur_l, cur_next);
+        let ud_c = vextq_u16::<1>(ud_l, ud_next);
+        let ud_r = vextq_u16::<2>(ud_l, ud_next);
+        let h = vaddq_u16(cur_l, cur_r);
+        let diag = vaddq_u16(ud_l, ud_r);
+        let g_cross = vrshrq_n_u16::<2>(vaddq_u16(h, ud_c));
         let g = vbslq_u16(mask, c, g_cross);
-        let xv = vbslq_u16(mask, vrhaddq_u16(l, r), c);
-        let yv = vbslq_u16(mask, vrhaddq_u16(u, d), vrshrq_n_u16::<2>(diag));
+        let xv = vbslq_u16(mask, vrshrq_n_u16::<1>(h), c);
+        let yv = vbslq_u16(
+            mask,
+            vrshrq_n_u16::<1>(ud_c),
+            vrshrq_n_u16::<2>(diag),
+        );
         (g, xv, yv)
     }
 }
@@ -305,12 +355,31 @@ pub(in crate::isp) unsafe fn demosaic_bilinear(
     width: usize,
     kind: RowKind,
 ) -> usize {
+    let [up, cur, dn] = rows;
     let mut x = 0;
-    // SAFETY: loads at `x + 2` of 8 lanes stay inside the `width + 2` rows while `x + 8 <= width`.
+    // SAFETY: loads reach `x + 18 <= width + 2` in the 16-pixel loop and `x + 10 <= width + 2`
+    // in the 8-pixel tail.
     unsafe {
         let mask = green_mask(kind);
+        while x + 16 <= width {
+            let cur0 = ld(cur, x);
+            let cur1 = ld(cur, x + 8);
+            let cur_t = ld2_u16(cur, x + 16);
+            let ud0 = vaddq_u16(ld(up, x), ld(dn, x));
+            let ud1 = vaddq_u16(ld(up, x + 8), ld(dn, x + 8));
+            let ud_t = vaddq_u16(ld2_u16(up, x + 16), ld2_u16(dn, x + 16));
+            let (g0, xv0, yv0) = bilinear8_ext(cur0, cur1, ud0, ud1, mask);
+            store_rgb(&mut out, x, kind, g0, xv0, yv0);
+            let (g1, xv1, yv1) = bilinear8_ext(cur1, cur_t, ud1, ud_t, mask);
+            store_rgb(&mut out, x + 8, kind, g1, xv1, yv1);
+            x += 16;
+        }
         while x + 8 <= width {
-            let (g, xv, yv) = bilinear8(rows, x, mask);
+            let cur0 = ld(cur, x);
+            let cur_t = ld2_u16(cur, x + 8);
+            let ud0 = vaddq_u16(ld(up, x), ld(dn, x));
+            let ud_t = vaddq_u16(ld2_u16(up, x + 8), ld2_u16(dn, x + 8));
+            let (g, xv, yv) = bilinear8_ext(cur0, cur_t, ud0, ud_t, mask);
             store_rgb(&mut out, x, kind, g, xv, yv);
             x += 8;
         }
@@ -541,17 +610,35 @@ pub(in crate::isp) unsafe fn demosaic_edge(
 pub(in crate::isp) unsafe fn bayer_luma(rows: [&[u16]; 3], dst: &mut [u16], width: usize) -> usize {
     let [up, cur, dn] = rows;
     let mut x = 0;
-    // SAFETY: as `demosaic_bilinear`.
+    // SAFETY: loads reach `x + 18 <= width + 2` in the 16-pixel loop and `x + 10 <= width + 2`
+    // in the 8-pixel tail.
     unsafe {
-        let vs = |i: usize| {
-            vaddq_u16(
-                vaddq_u16(ld(up, i), ld(dn, i)),
-                vshlq_n_u16::<1>(ld(cur, i)),
-            )
+        let vsum = |u, c, d| vaddq_u16(vaddq_u16(u, d), vshlq_n_u16::<1>(c));
+        let hfilter = |a: uint16x8_t, next: uint16x8_t| {
+            let b = vextq_u16::<1>(a, next);
+            let c = vextq_u16::<2>(a, next);
+            vrshrq_n_u16::<4>(vaddq_u16(vaddq_u16(a, c), vshlq_n_u16::<1>(b)))
         };
+        while x + 16 <= width {
+            let vs0 = vsum(ld(up, x), ld(cur, x), ld(dn, x));
+            let vs1 = vsum(ld(up, x + 8), ld(cur, x + 8), ld(dn, x + 8));
+            let vst = vsum(
+                ld2_u16(up, x + 16),
+                ld2_u16(cur, x + 16),
+                ld2_u16(dn, x + 16),
+            );
+            st(dst, x, hfilter(vs0, vs1));
+            st(dst, x + 8, hfilter(vs1, vst));
+            x += 16;
+        }
         while x + 8 <= width {
-            let s = vaddq_u16(vaddq_u16(vs(x), vs(x + 2)), vshlq_n_u16::<1>(vs(x + 1)));
-            st(dst, x, vrshrq_n_u16::<4>(s));
+            let vs0 = vsum(ld(up, x), ld(cur, x), ld(dn, x));
+            let vst = vsum(
+                ld2_u16(up, x + 8),
+                ld2_u16(cur, x + 8),
+                ld2_u16(dn, x + 8),
+            );
+            st(dst, x, hfilter(vs0, vst));
             x += 8;
         }
     }
@@ -813,24 +900,30 @@ pub(in crate::isp) unsafe fn lsc_lerp(
     width: usize,
 ) -> usize {
     let mut i = 0;
-    // SAFETY: 8 lanes of `a` and `b` read and 8 lanes written to `dst` at `i`, `i + 8 <= width`.
+    // SAFETY: 16/8 lanes of `a` and `b` read and written to `dst` within `width`.
     unsafe {
-        let w0 = vdup_n_u16(32768 - f_q15);
-        let w1 = vdup_n_u16(f_q15);
-        while i + 8 <= width {
-            let va = ld(a, i);
-            let vb = ld(b, i);
+        let w0 = vdupq_n_u16(32768 - f_q15);
+        let w1 = vdupq_n_u16(f_q15);
+        let lerp8 = |va: uint16x8_t, vb: uint16x8_t| {
             let lo = vshrn_n_u32::<15>(vmlal_u16(
-                vmull_u16(vget_low_u16(va), w0),
+                vmull_u16(vget_low_u16(va), vget_low_u16(w0)),
                 vget_low_u16(vb),
-                w1,
+                vget_low_u16(w1),
             ));
-            let hi = vshrn_n_u32::<15>(vmlal_u16(
-                vmull_u16(vget_high_u16(va), w0),
-                vget_high_u16(vb),
-                w1,
-            ));
-            st(dst, i, vcombine_u16(lo, hi));
+            let hi = vshrn_n_u32::<15>(vmlal_high_u16(vmull_high_u16(va, w0), vb, w1));
+            vcombine_u16(lo, hi)
+        };
+        while i + 16 <= width {
+            let a0 = ld(a, i);
+            let b0 = ld(b, i);
+            let a1 = ld(a, i + 8);
+            let b1 = ld(b, i + 8);
+            st(dst, i, lerp8(a0, b0));
+            st(dst, i + 8, lerp8(a1, b1));
+            i += 16;
+        }
+        while i + 8 <= width {
+            st(dst, i, lerp8(ld(a, i), ld(b, i)));
             i += 8;
         }
     }

@@ -11,13 +11,31 @@ use styx_format::CfaOrder;
 pub(in crate::isp) unsafe fn ccm(planes: [&mut [u16]; 3], m: &[i16; 9], width: usize) -> usize {
     let [r, g, b] = planes;
     let mut x = 0;
-    // SAFETY: 8 lanes of each plane at `x`, `x + 8 <= width`.
+    // SAFETY: 16/8 lanes of each plane at `x` within `width`.
     unsafe {
         let (lo, hi) = (vdupq_n_s16(0), vdupq_n_s16(4095));
+        let ld = |p: &[u16], i: usize| {
+            vshlq_n_s16::<3>(vreinterpretq_s16_u16(vld1q_u16(p.as_ptr().add(i))))
+        };
+        while x + 16 <= width {
+            let px0 = [ld(r, x), ld(g, x), ld(b, x)];
+            let px1 = [ld(r, x + 8), ld(g, x + 8), ld(b, x + 8)];
+            let r0 = ccm_out(px0, &m[0..3], lo, hi);
+            let r1 = ccm_out(px1, &m[0..3], lo, hi);
+            let g0 = ccm_out(px0, &m[3..6], lo, hi);
+            let g1 = ccm_out(px1, &m[3..6], lo, hi);
+            let b0 = ccm_out(px0, &m[6..9], lo, hi);
+            let b1 = ccm_out(px1, &m[6..9], lo, hi);
+            vst1q_u16(r.as_mut_ptr().add(x), r0);
+            vst1q_u16(r.as_mut_ptr().add(x + 8), r1);
+            vst1q_u16(g.as_mut_ptr().add(x), g0);
+            vst1q_u16(g.as_mut_ptr().add(x + 8), g1);
+            vst1q_u16(b.as_mut_ptr().add(x), b0);
+            vst1q_u16(b.as_mut_ptr().add(x + 8), b1);
+            x += 16;
+        }
         while x + 8 <= width {
-            let ld =
-                |p: &[u16]| vshlq_n_s16::<3>(vreinterpretq_s16_u16(vld1q_u16(p.as_ptr().add(x))));
-            let px = [ld(r), ld(g), ld(b)];
+            let px = [ld(r, x), ld(g, x), ld(b, x)];
             let out = [
                 ccm_out(px, &m[0..3], lo, hi),
                 ccm_out(px, &m[3..6], lo, hi),
@@ -177,20 +195,27 @@ pub(in crate::isp) unsafe fn rgb8_pair_to_yuv420(
     // SAFETY: `x + 16 <= width` keeps 16-byte reads in `top`/`bottom`, 16-byte writes in `y0`/`y1`,
     // and 16 (interleaved) or 8 byte writes in `u`/`v`.
     unsafe {
-        let ky = c.y.map(|k| vdup_n_u8(k as u8));
+        let kyq = c.y.map(|k| vdupq_n_u8(k as u8));
+        let ky = kyq.map(|v| vget_low_u8(v));
         let y_off = vdup_n_u8(c.y_offset as u8);
         let (ku, kv) = (ChromaTerms::new(&c.u), ChromaTerms::new(&c.v));
         let luma = |px: [uint8x16_t; 3]| {
-            let half = |r: uint8x8_t, g: uint8x8_t, b: uint8x8_t| {
-                let s = vmlal_u8(vmlal_u8(vmull_u8(r, ky[0]), g, ky[1]), b, ky[2]);
-                vqadd_u8(vrshrn_n_u16::<8>(s), y_off)
-            };
-            let lo = half(vget_low_u8(px[0]), vget_low_u8(px[1]), vget_low_u8(px[2]));
-            let hi = half(
-                vget_high_u8(px[0]),
-                vget_high_u8(px[1]),
-                vget_high_u8(px[2]),
+            let lo_s = vmlal_u8(
+                vmlal_u8(
+                    vmull_u8(vget_low_u8(px[0]), ky[0]),
+                    vget_low_u8(px[1]),
+                    ky[1],
+                ),
+                vget_low_u8(px[2]),
+                ky[2],
             );
+            let hi_s = vmlal_high_u8(
+                vmlal_high_u8(vmull_high_u8(px[0], kyq[0]), px[1], kyq[1]),
+                px[2],
+                kyq[2],
+            );
+            let lo = vqadd_u8(vrshrn_n_u16::<8>(lo_s), y_off);
+            let hi = vqadd_u8(vrshrn_n_u16::<8>(hi_s), y_off);
             vcombine_u8(lo, hi)
         };
         while x + 16 <= width {
@@ -247,23 +272,6 @@ impl ChromaTerms {
     }
 }
 
-/// Eight table bytes for the clamped samples of `v` (four per 64-bit half), as one word.
-#[inline(always)]
-pub(in crate::isp) unsafe fn lut8(lut: &[u8; 4096], v: uint16x8_t) -> u64 {
-    // SAFETY: `v` is clamped to `<= 4095`, so every index into `lut` (`&[u8; 4096]`) is in bounds.
-    unsafe {
-        let v = vminq_u16(v, vdupq_n_u16(4095));
-        let (a, b) = (
-            vgetq_lane_u64::<0>(vreinterpretq_u64_u16(v)),
-            vgetq_lane_u64::<1>(vreinterpretq_u64_u16(v)),
-        );
-        let at = |w: u64, k: u32| u64::from(lut[(w >> (16 * k)) as usize & 0xFFF]) << (8 * k);
-        let lo = at(a, 0) | at(a, 1) | at(a, 2) | at(a, 3);
-        let hi = at(b, 0) | at(b, 1) | at(b, 2) | at(b, 3);
-        lo | hi << 32
-    }
-}
-
 /// # Safety
 /// As [`ccm`]; `src` holds `width` samples, `dst` `width` bytes.
 #[target_feature(enable = "neon")]
@@ -274,11 +282,25 @@ pub(in crate::isp) unsafe fn lut(
     width: usize,
 ) -> usize {
     let mut x = 0;
+    // Direct GPR reads avoid the NEON -> GPR `umov` cross-domain stall before table indexing.
     // SAFETY: 8 samples read and 8 bytes written at `x`, `x + 8 <= width`.
     unsafe {
+        let sp = src.as_ptr();
+        let dp = dst.as_mut_ptr();
+        let at = |i: usize| -> u64 {
+            let v = (*sp.add(i)).min(4095) as usize;
+            u64::from(*lut.get_unchecked(v))
+        };
         while x + 8 <= width {
-            let w = lut8(lut, vld1q_u16(src.as_ptr().add(x)));
-            core::ptr::write_unaligned(dst.as_mut_ptr().add(x).cast::<u64>(), w.to_le());
+            let w = at(x)
+                | (at(x + 1) << 8)
+                | (at(x + 2) << 16)
+                | (at(x + 3) << 24)
+                | (at(x + 4) << 32)
+                | (at(x + 5) << 40)
+                | (at(x + 6) << 48)
+                | (at(x + 7) << 56);
+            core::ptr::write_unaligned(dp.add(x).cast::<u64>(), w.to_le());
             x += 8;
         }
     }
@@ -303,29 +325,29 @@ pub(in crate::isp) unsafe fn poly(
     unsafe {
         let [c0, c1, c2] = c.map(|t| vld1q_u8_x2(t.as_ptr().cast()));
         let (max, offset) = (vdupq_n_u16(4095), vdupq_n_u16(32));
-        let one = vdupq_n_s16(1 << 14);
+        let (four, one_u, twenty) = (vdupq_n_u16(4), vdupq_n_u16(1), vdupq_n_u16(20));
+        let one = vreinterpretq_u16_s16(vdupq_n_s16(1 << 14));
+        let poly8 = |v: uint16x8_t| -> uint8x8_t {
+            let v = vaddq_u16(vminq_u16(v, max), offset);
+            // 15 - floor(log2 v), at least 4: the top octave takes 4096 and up.
+            let lz = vmaxq_u16(vclzq_u16(v), four);
+            let up = vreinterpretq_s16_u16(vsubq_u16(lz, one_u));
+            let t = vsubq_u16(vshlq_u16(v, up), one);
+            // Index bytes (16 half + 2 octave, + 1), octave 10 - lz, half min(t >> 13, 1).
+            let half = vshlq_n_u16::<4>(vminq_u16(vshrq_n_u16::<13>(t), one_u));
+            let s2 = vaddq_u16(vsubq_u16(twenty, vshlq_n_u16::<1>(lz)), half);
+            let at = vreinterpretq_u8_u16(vsliq_n_u16::<8>(s2, vaddq_u16(s2, one_u)));
+            let ts = vreinterpretq_s16_u16(t);
+            let k = |tbl| vreinterpretq_s16_u8(vqtbl2q_u8(tbl, at));
+            let inner = vqaddq_s16(k(c1), vqrdmulhq_s16(k(c2), ts));
+            let y = vqaddq_s16(k(c0), vqrdmulhq_s16(inner, ts));
+            // mulhrs(y, 1024) is (y + 16) >> 5: a rounding narrowing shift.
+            vqrshrun_n_s16::<5>(y)
+        };
         while x + 16 <= width {
-            let mut out = [vdup_n_u8(0); 2];
-            for (j, out) in out.iter_mut().enumerate() {
-                let v = vld1q_u16(src.as_ptr().add(x + 8 * j));
-                let v = vaddq_u16(vminq_u16(v, max), offset);
-                // 15 - floor(log2 v), at least 4: the top octave takes 4096 and up.
-                let lz = vmaxq_u16(vclzq_u16(v), vdupq_n_u16(4));
-                let up = vreinterpretq_s16_u16(vsubq_u16(lz, vdupq_n_u16(1)));
-                let t = vsubq_u16(vshlq_u16(v, up), vreinterpretq_u16_s16(one));
-                // Index bytes (16 half + 2 octave, + 1), octave 10 - lz, half min(t >> 13, 1).
-                let half = vshlq_n_u16::<4>(vminq_u16(vshrq_n_u16::<13>(t), vdupq_n_u16(1)));
-                let s2 = vaddq_u16(vsubq_u16(vdupq_n_u16(20), vshlq_n_u16::<1>(lz)), half);
-                let at = vsliq_n_u16::<8>(s2, vaddq_u16(s2, vdupq_n_u16(1)));
-                let at = vreinterpretq_u8_u16(at);
-                let t = vreinterpretq_s16_u16(t);
-                let k = |t| vreinterpretq_s16_u8(vqtbl2q_u8(t, at));
-                let inner = vqaddq_s16(k(c1), vqrdmulhq_s16(k(c2), t));
-                let y = vqaddq_s16(k(c0), vqrdmulhq_s16(inner, t));
-                // mulhrs(y, 1024) is (y + 16) >> 5: a rounding narrowing shift.
-                *out = vqrshrun_n_s16::<5>(y);
-            }
-            vst1q_u8(dst.as_mut_ptr().add(x), vcombine_u8(out[0], out[1]));
+            let v0 = vld1q_u16(src.as_ptr().add(x));
+            let v1 = vld1q_u16(src.as_ptr().add(x + 8));
+            vst1q_u8(dst.as_mut_ptr().add(x), vcombine_u8(poly8(v0), poly8(v1)));
             x += 16;
         }
     }
@@ -384,20 +406,27 @@ unsafe fn quad_rgb_narrow_yuv_impl<const CFA: u8, const INTERLEAVED: bool>(
     // SAFETY: `x + 16 <= width` keeps 32 `u16` reads in `top0/bot0/top1/bot1`, 16 byte writes in
     // `y0/y1`, and 16 (interleaved) or 8 byte writes in `u/v`.
     unsafe {
-        let ky = c.y.map(|k| vdup_n_u8(k as u8));
+        let kyq = c.y.map(|k| vdupq_n_u8(k as u8));
+        let ky = kyq.map(|v| vget_low_u8(v));
         let y_off = vdup_n_u8(c.y_offset as u8);
         let (ku, kv) = (ChromaTerms::new(&c.u), ChromaTerms::new(&c.v));
         let luma = |px: [uint8x16_t; 3]| {
-            let half = |r: uint8x8_t, g: uint8x8_t, b: uint8x8_t| {
-                let s = vmlal_u8(vmlal_u8(vmull_u8(r, ky[0]), g, ky[1]), b, ky[2]);
-                vqadd_u8(vrshrn_n_u16::<8>(s), y_off)
-            };
-            let lo = half(vget_low_u8(px[0]), vget_low_u8(px[1]), vget_low_u8(px[2]));
-            let hi = half(
-                vget_high_u8(px[0]),
-                vget_high_u8(px[1]),
-                vget_high_u8(px[2]),
+            let lo_s = vmlal_u8(
+                vmlal_u8(
+                    vmull_u8(vget_low_u8(px[0]), ky[0]),
+                    vget_low_u8(px[1]),
+                    ky[1],
+                ),
+                vget_low_u8(px[2]),
+                ky[2],
             );
+            let hi_s = vmlal_high_u8(
+                vmlal_high_u8(vmull_high_u8(px[0], kyq[0]), px[1], kyq[1]),
+                px[2],
+                kyq[2],
+            );
+            let lo = vqadd_u8(vrshrn_n_u16::<8>(lo_s), y_off);
+            let hi = vqadd_u8(vrshrn_n_u16::<8>(hi_s), y_off);
             vcombine_u8(lo, hi)
         };
         while x + 16 <= width {
