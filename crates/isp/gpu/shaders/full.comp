@@ -186,97 +186,9 @@ void load_tile(ivec2 origin) {
     }
 }
 
-void emit_out_pixel(uvec3 p, uint x, uint y, inout ivec3 m_sum) {
-    if (SPEC_OUT_KIND == OUT_PLANES) {
-        uvec3 yuv = planes_of(p);
-        put(0u, x, y, yuv.r);
-        put(1u, x, y, yuv.g);
-        put(2u, x, y, yuv.b);
-    } else if (SPEC_OUT_KIND == OUT_RGB24) {
-        uint rx = x * 3u;
-        put(0u, rx, y, p.r);
-        put(0u, rx + 1u, y, p.g);
-        put(0u, rx + 2u, y, p.b);
-    } else {
-        put(0u, x, y, luma8(p));
-        m_sum += ivec3(p);
-    }
-}
-
-void finish_pixel(uvec3 d, uint x, uint y, inout ivec3 m_sum) {
-    uvec3 p = tone3_mode(colour_mode(d, SPEC_CCM_ON), SPEC_TONE);
-    emit_out_pixel(p, x, y, m_sum);
-}
-
-// Compute a single pixel's MHC demosaic straight from packed `tile[]` words so no 24-sample
-// unpacked patch or 4-pixel `d0..d3`/`p0..p3` set stays simultaneously live across tone/output.
-uvec3 mhc_at(int lx2, int ry, bool right, bool is_green, bool x_is_red) {
-    int rr0 = ry * TW2 + lx2;
-    int rm1 = rr0 - TW2;
-    int rr1 = rr0 + TW2;
-    uint w0_b = tile[rr0];
-    uint w0_a = tile[rr0 - 1];
-    uint w0_c = tile[rr0 + 1];
-    uint wm2_b = tile[rm1 - TW2];
-    uint wm1_b = tile[rm1];
-    uint w1_b = tile[rr1];
-    uint w2_b = tile[rr1 + TW2];
-    int c, far_h, far_v, near_h, near_v, diag;
-    if (!right) {
-        uint wm1_a = tile[rm1 - 1];
-        uint w1_a = tile[rr1 - 1];
-        c = int(w0_b & 0xFFFFu);
-        far_h = int(w0_a & 0xFFFFu) + int(w0_c & 0xFFFFu);
-        far_v = int(wm2_b & 0xFFFFu) + int(w2_b & 0xFFFFu);
-        near_h = int(w0_a >> 16) + int(w0_b >> 16);
-        near_v = int(wm1_b & 0xFFFFu) + int(w1_b & 0xFFFFu);
-        diag = int(wm1_a >> 16) + int(wm1_b >> 16) + int(w1_a >> 16) + int(w1_b >> 16);
-    } else {
-        uint wm1_c = tile[rm1 + 1];
-        uint w1_c = tile[rr1 + 1];
-        c = int(w0_b >> 16);
-        far_h = int(w0_a >> 16) + int(w0_c >> 16);
-        far_v = int(wm2_b >> 16) + int(w2_b >> 16);
-        near_h = int(w0_b & 0xFFFFu) + int(w0_c & 0xFFFFu);
-        near_v = int(wm1_b >> 16) + int(w1_b >> 16);
-        diag = int(wm1_b & 0xFFFFu) + int(wm1_c & 0xFFFFu) + int(w1_b & 0xFFFFu) + int(w1_c & 0xFFFFu);
-    }
-    return mhc_eval(c, far_h, far_v, near_h, near_v, diag, is_green, x_is_red);
-}
-
-// Compute a single pixel's edge-directed demosaic straight from packed `tile[]` words.
-uvec3 edge_at(int lx2, int ry, bool right, bool is_green, bool x_is_red) {
-    int rr0 = ry * TW2 + lx2;
-    int rm1 = rr0 - TW2;
-    int rr1 = rr0 + TW2;
-    uint w0_a = tile[rr0 - 1];
-    uint w0_b = tile[rr0];
-    uint w0_c = tile[rr0 + 1];
-    uint wm2_b = tile[rm1 - TW2];
-    uint wm1_b = tile[rm1];
-    uint w1_b = tile[rr1];
-    uint w2_b = tile[rr1 + TW2];
-    uvec3 res;
-    if (!right) {
-        uint wm1_a = tile[rm1 - 1];
-        uint w1_a = tile[rr1 - 1];
-        res = edge_eval(
-            int(w0_b & 0xFFFFu),
-            int(w0_a & 0xFFFFu), int(w0_a >> 16), int(w0_b >> 16), int(w0_c & 0xFFFFu),
-            int(wm2_b & 0xFFFFu), int(wm1_b & 0xFFFFu), int(w1_b & 0xFFFFu), int(w2_b & 0xFFFFu),
-            int(wm1_a >> 16), int(wm1_b >> 16), int(w1_a >> 16), int(w1_b >> 16),
-            is_green, x_is_red);
-    } else {
-        uint wm1_c = tile[rm1 + 1];
-        uint w1_c = tile[rr1 + 1];
-        res = edge_eval(
-            int(w0_b >> 16),
-            int(w0_a >> 16), int(w0_b & 0xFFFFu), int(w0_c & 0xFFFFu), int(w0_c >> 16),
-            int(wm2_b >> 16), int(wm1_b >> 16), int(w1_b >> 16), int(w2_b >> 16),
-            int(wm1_b & 0xFFFFu), int(wm1_c & 0xFFFFu), int(w1_b & 0xFFFFu), int(w1_c & 0xFFFFu),
-            is_green, x_is_red);
-    }
-    return res;
+uint tile_at(int tx, int ty) {
+    uint w = tile[ty * TW2 + (tx >> 1)];
+    return (w >> (uint(tx & 1) * 16u)) & 0xFFFFu;
 }
 
 void main() {
@@ -290,70 +202,71 @@ void main() {
     if (x0 >= P.out_width || y0 >= P.out_height) {
         return;
     }
-    int lx2 = int(gl_LocalInvocationID.x) + 1;
-    int ly = int(gl_LocalInvocationID.y) * 2 + 2;
+    int tx0 = int(gl_LocalInvocationID.x) * 2 + 2;
+    int ty0 = int(gl_LocalInvocationID.y) * 2 + 2;
     // Every 2x2 quad sits at even (win_x + x0, win_y + y0), so the four sample parities are fixed.
-    // Unrolled 2x2 gives V3D 7.1 full ILP across all four pixels' arithmetic and output writes.
+    // Loop one pixel at a time so V3DV keeps the shader body compact, avoids hoisting all four
+    // pixels' `tile[]`/`lut[]` loads simultaneously, and stays in high-occupancy, spill-free mode.
     bool g0 = P.green_even[0] != 0u;
     bool g1 = P.green_even[1] != 0u;
     bool r0 = P.x_is_red[0] != 0u;
     bool r1 = P.x_is_red[1] != 0u;
 
     ivec3 m_sum = ivec3(0);
-    if (SPEC_DEMOSAIC == 0u) {
-        // Row-by-row streaming across the 4x4 patch (12 packed loads total, tiny live set).
-        int rm1 = (ly - 1) * TW2 + lx2;
-        int rr0 = ly * TW2 + lx2;
-        int rr1 = (ly + 1) * TW2 + lx2;
-        int rr2 = (ly + 2) * TW2 + lx2;
-        uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
-        uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
-        uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
+    for (uint k = 0u; k < 4u; k++) {
+        uint kx = k & 1u;
+        uint ky = k >> 1u;
+        uint px = x0 + kx;
+        uint py = y0 + ky;
+        int tx = tx0 + int(kx);
+        int ty = ty0 + int(ky);
+        bool is_green = (ky == 0u ? g0 : g1) != (kx != 0u);
+        bool x_is_red = (ky == 0u) ? r0 : r1;
 
-        finish_pixel(
-            bilinear_eval(
-                w0_b & 0xFFFFu,
-                (w0_a >> 16) + (w0_b >> 16),
-                (wm1_b & 0xFFFFu) + (w1_b & 0xFFFFu),
-                (wm1_a >> 16) + (wm1_b >> 16) + (w1_a >> 16) + (w1_b >> 16),
-                g0, r0),
-            x0, y0, m_sum);
-        finish_pixel(
-            bilinear_eval(
-                w0_b >> 16,
-                (w0_b & 0xFFFFu) + (w0_c & 0xFFFFu),
-                (wm1_b >> 16) + (w1_b >> 16),
-                (wm1_b & 0xFFFFu) + (wm1_c & 0xFFFFu) + (w1_b & 0xFFFFu) + (w1_c & 0xFFFFu),
-                !g0, r0),
-            x0 + 1u, y0, m_sum);
+        uvec3 d;
+        if (SPEC_DEMOSAIC == 0u) {
+            uint c = tile_at(tx, ty);
+            uint h = tile_at(tx - 1, ty) + tile_at(tx + 1, ty);
+            uint v = tile_at(tx, ty - 1) + tile_at(tx, ty + 1);
+            uint diag = tile_at(tx - 1, ty - 1) + tile_at(tx + 1, ty - 1)
+                + tile_at(tx - 1, ty + 1) + tile_at(tx + 1, ty + 1);
+            d = bilinear_eval(c, h, v, diag, is_green, x_is_red);
+        } else if (SPEC_DEMOSAIC == 1u) {
+            int c = int(tile_at(tx, ty));
+            int far_h = int(tile_at(tx - 2, ty)) + int(tile_at(tx + 2, ty));
+            int far_v = int(tile_at(tx, ty - 2)) + int(tile_at(tx, ty + 2));
+            int near_h = int(tile_at(tx - 1, ty)) + int(tile_at(tx + 1, ty));
+            int near_v = int(tile_at(tx, ty - 1)) + int(tile_at(tx, ty + 1));
+            int diag = int(tile_at(tx - 1, ty - 1)) + int(tile_at(tx + 1, ty - 1))
+                + int(tile_at(tx - 1, ty + 1)) + int(tile_at(tx + 1, ty + 1));
+            d = mhc_eval(c, far_h, far_v, near_h, near_v, diag, is_green, x_is_red);
+        } else {
+            d = edge_eval(
+                int(tile_at(tx, ty)),
+                int(tile_at(tx - 2, ty)), int(tile_at(tx - 1, ty)),
+                int(tile_at(tx + 1, ty)), int(tile_at(tx + 2, ty)),
+                int(tile_at(tx, ty - 2)), int(tile_at(tx, ty - 1)),
+                int(tile_at(tx, ty + 1)), int(tile_at(tx, ty + 2)),
+                int(tile_at(tx - 1, ty - 1)), int(tile_at(tx + 1, ty - 1)),
+                int(tile_at(tx - 1, ty + 1)), int(tile_at(tx + 1, ty + 1)),
+                is_green, x_is_red);
+        }
 
-        uint w2_a = tile[rr2 - 1], w2_b = tile[rr2], w2_c = tile[rr2 + 1];
-        finish_pixel(
-            bilinear_eval(
-                w1_b & 0xFFFFu,
-                (w1_a >> 16) + (w1_b >> 16),
-                (w0_b & 0xFFFFu) + (w2_b & 0xFFFFu),
-                (w0_a >> 16) + (w0_b >> 16) + (w2_a >> 16) + (w2_b >> 16),
-                g1, r1),
-            x0, y0 + 1u, m_sum);
-        finish_pixel(
-            bilinear_eval(
-                w1_b >> 16,
-                (w1_b & 0xFFFFu) + (w1_c & 0xFFFFu),
-                (w0_b >> 16) + (w2_b >> 16),
-                (w0_b & 0xFFFFu) + (w0_c & 0xFFFFu) + (w2_b & 0xFFFFu) + (w2_c & 0xFFFFu),
-                !g1, r1),
-            x0 + 1u, y0 + 1u, m_sum);
-    } else if (SPEC_DEMOSAIC == 1u) {
-        finish_pixel(mhc_at(lx2, ly, false, g0, r0), x0, y0, m_sum);
-        finish_pixel(mhc_at(lx2, ly, true, !g0, r0), x0 + 1u, y0, m_sum);
-        finish_pixel(mhc_at(lx2, ly + 1, false, g1, r1), x0, y0 + 1u, m_sum);
-        finish_pixel(mhc_at(lx2, ly + 1, true, !g1, r1), x0 + 1u, y0 + 1u, m_sum);
-    } else {
-        finish_pixel(edge_at(lx2, ly, false, g0, r0), x0, y0, m_sum);
-        finish_pixel(edge_at(lx2, ly, true, !g0, r0), x0 + 1u, y0, m_sum);
-        finish_pixel(edge_at(lx2, ly + 1, false, g1, r1), x0, y0 + 1u, m_sum);
-        finish_pixel(edge_at(lx2, ly + 1, true, !g1, r1), x0 + 1u, y0 + 1u, m_sum);
+        uvec3 p = tone3_mode(colour_mode(d, SPEC_CCM_ON), SPEC_TONE);
+        if (SPEC_OUT_KIND == OUT_PLANES) {
+            uvec3 yuv = planes_of(p);
+            put(0u, px, py, yuv.r);
+            put(1u, px, py, yuv.g);
+            put(2u, px, py, yuv.b);
+        } else if (SPEC_OUT_KIND == OUT_RGB24) {
+            uint rx = px * 3u;
+            put(0u, rx, py, p.r);
+            put(0u, rx + 1u, py, p.g);
+            put(0u, rx + 2u, py, p.b);
+        } else {
+            put(0u, px, py, luma8(p));
+            m_sum += ivec3(p);
+        }
     }
 
     if (SPEC_OUT_KIND == OUT_NV12 || SPEC_OUT_KIND == OUT_I420) {
