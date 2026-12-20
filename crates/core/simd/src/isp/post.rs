@@ -125,6 +125,116 @@ pub mod scalar {
     #[cfg(test)]
     use super::*;
 
+    /// Planar RGB to JFIF `Y`, `Cb`, `Cr` planes.
+    pub fn rgb_planes_to_ycbcr_row(
+        rgb: [&[u8]; 3],
+        y: &mut [u8],
+        cb: &mut [u8],
+        cr: &mut [u8],
+        width: usize,
+    ) {
+        for i in 0..width {
+            let (r, g, b) = (
+                i32::from(rgb[0][i]),
+                i32::from(rgb[1][i]),
+                i32::from(rgb[2][i]),
+            );
+            y[i] = ((77 * r + 150 * g + 29 * b + 128) >> 8).clamp(0, 255) as u8;
+            cb[i] = (((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+            cr[i] = (((128 * r - 107 * g - 21 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+        }
+    }
+
+    /// Rounded 2x2 box mean of `cb` and `cr` row pairs into interleaved NV12 `uv`.
+    pub fn box_2x2_nv12_row(
+        cb0: &[u8],
+        cb1: &[u8],
+        cr0: &[u8],
+        cr1: &[u8],
+        uv: &mut [u8],
+        pairs: usize,
+    ) {
+        for i in 0..pairs {
+            let o = 2 * i;
+            uv[o] = ((u16::from(cb0[o])
+                + u16::from(cb0[o + 1])
+                + u16::from(cb1[o])
+                + u16::from(cb1[o + 1])
+                + 2)
+                >> 2) as u8;
+            uv[o + 1] = ((u16::from(cr0[o])
+                + u16::from(cr0[o + 1])
+                + u16::from(cr1[o])
+                + u16::from(cr1[o + 1])
+                + 2)
+                >> 2) as u8;
+        }
+    }
+
+    /// Rounded 2x2 box mean of one chroma plane row pair into planar `dst`.
+    pub fn box_2x2_i420_row(row0: &[u8], row1: &[u8], dst: &mut [u8], pairs: usize) {
+        for i in 0..pairs {
+            let o = 2 * i;
+            dst[i] = ((u16::from(row0[o])
+                + u16::from(row0[o + 1])
+                + u16::from(row1[o])
+                + u16::from(row1[o + 1])
+                + 2)
+                >> 2) as u8;
+        }
+    }
+
+    /// Direct JFIF BT.601-full `[Y, Cb, Cr]` -> BT.709-limited `Y`.
+    pub fn bt601_to_bt709_y_row(planes: [&[u8]; 3], dst: &mut [u8], width: usize) {
+        let [ys, cbs, crs] = planes;
+        for x in 0..width {
+            let y = i32::from(ys[x]);
+            let cb = i32::from(cbs[x]) - 128;
+            let cr = i32::from(crs[x]) - 128;
+            dst[x] = (((220 * y - 26 * cb - 46 * cr + 128) >> 8) + 16).clamp(0, 255) as u8;
+        }
+    }
+
+    /// Direct JFIF BT.601-full 2x2 chroma rows -> BT.709-limited NV12 (`interleaved`) or I420.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bt601_to_bt709_uv_row(
+        cb0: &[u8],
+        cb1: &[u8],
+        cr0: &[u8],
+        cr1: &[u8],
+        u: &mut [u8],
+        v: &mut [u8],
+        pairs: usize,
+        interleaved: bool,
+    ) {
+        for i in 0..pairs {
+            let o = 2 * i;
+            let cb = ((u16::from(cb0[o])
+                + u16::from(cb0[o + 1])
+                + u16::from(cb1[o])
+                + u16::from(cb1[o + 1])
+                + 2)
+                >> 2) as i32
+                - 128;
+            let cr = ((u16::from(cr0[o])
+                + u16::from(cr0[o + 1])
+                + u16::from(cr1[o])
+                + u16::from(cr1[o + 1])
+                + 2)
+                >> 2) as i32
+                - 128;
+            let u_val = (((228 * cb + 25 * cr + 128) >> 8) + 128).clamp(0, 255) as u8;
+            let v_val = (((17 * cb + 230 * cr + 128) >> 8) + 128).clamp(0, 255) as u8;
+            if interleaved {
+                u[o] = u_val;
+                u[o + 1] = v_val;
+            } else {
+                u[i] = u_val;
+                v[i] = v_val;
+            }
+        }
+    }
+
     /// Interleaved RGB to JFIF `Y`, `Cb`, `Cr` planes.
     pub fn rgb_to_planes_row(rgb: &[u8], y: &mut [u8], cb: &mut [u8], cr: &mut [u8], width: usize) {
         for (i, px) in rgb[..3 * width].as_chunks::<3>().0.iter().enumerate() {
@@ -173,6 +283,133 @@ pub mod scalar {
         let rows = rows.map(|r| &r[..dst.len()]);
         over_row(dst, |x| sharpen_at(rows, x, sharpen), |_| None);
     }
+}
+
+/// Only call the NEON leaf on AArch64+neon; other backends use the scalar fallback directly.
+#[inline]
+fn neon_only(
+    f: impl FnOnce() -> Option<(SimdBackend, usize)>,
+) -> Option<(SimdBackend, usize)> {
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() {
+        return f();
+    }
+    let _ = f;
+    None
+}
+
+/// See [`scalar::rgb_planes_to_ycbcr_row`].
+pub fn rgb_planes_to_ycbcr_row(
+    rgb: [&[u8]; 3],
+    y: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    width: usize,
+) -> SimdBackend {
+    let rgb = rgb.map(|p| &p[..width]);
+    let (y, cb, cr) = (&mut y[..width], &mut cb[..width], &mut cr[..width]);
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    let outcome = neon_only(|| neon::rgb_planes_to_ycbcr_row(rgb, &mut *y, &mut *cb, &mut *cr, width));
+    #[cfg(not(all(feature = "neon", target_arch = "aarch64")))]
+    let outcome = neon_only(|| None);
+    finish(outcome, width, |d, n| {
+        scalar::rgb_planes_to_ycbcr_row(
+            rgb.map(|p| &p[d..]),
+            &mut y[d..],
+            &mut cb[d..],
+            &mut cr[d..],
+            n,
+        )
+    })
+}
+
+/// See [`scalar::box_2x2_nv12_row`].
+pub fn box_2x2_nv12_row(
+    cb0: &[u8],
+    cb1: &[u8],
+    cr0: &[u8],
+    cr1: &[u8],
+    uv: &mut [u8],
+    pairs: usize,
+) -> SimdBackend {
+    let w = 2 * pairs;
+    let (cb0, cb1, cr0, cr1) = (&cb0[..w], &cb1[..w], &cr0[..w], &cr1[..w]);
+    let uv = &mut uv[..w];
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    let outcome = neon_only(|| neon::box_2x2_nv12_row(cb0, cb1, cr0, cr1, &mut *uv, pairs));
+    #[cfg(not(all(feature = "neon", target_arch = "aarch64")))]
+    let outcome = neon_only(|| None);
+    finish(outcome, pairs, |d, n| {
+        scalar::box_2x2_nv12_row(
+            &cb0[2 * d..],
+            &cb1[2 * d..],
+            &cr0[2 * d..],
+            &cr1[2 * d..],
+            &mut uv[2 * d..],
+            n,
+        )
+    })
+}
+
+/// See [`scalar::box_2x2_i420_row`].
+pub fn box_2x2_i420_row(row0: &[u8], row1: &[u8], dst: &mut [u8], pairs: usize) -> SimdBackend {
+    let w = 2 * pairs;
+    let (row0, row1, dst) = (&row0[..w], &row1[..w], &mut dst[..pairs]);
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    let outcome = neon_only(|| neon::box_2x2_i420_row(row0, row1, &mut *dst, pairs));
+    #[cfg(not(all(feature = "neon", target_arch = "aarch64")))]
+    let outcome = neon_only(|| None);
+    finish(outcome, pairs, |d, n| {
+        scalar::box_2x2_i420_row(&row0[2 * d..], &row1[2 * d..], &mut dst[d..], n)
+    })
+}
+
+/// See [`scalar::bt601_to_bt709_y_row`].
+pub fn bt601_to_bt709_y_row(planes: [&[u8]; 3], dst: &mut [u8], width: usize) -> SimdBackend {
+    let planes = planes.map(|p| &p[..width]);
+    let dst = &mut dst[..width];
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    let outcome = neon_only(|| neon::bt601_to_bt709_y_row(planes, &mut *dst, width));
+    #[cfg(not(all(feature = "neon", target_arch = "aarch64")))]
+    let outcome = neon_only(|| None);
+    finish(outcome, width, |d, n| {
+        scalar::bt601_to_bt709_y_row(planes.map(|p| &p[d..]), &mut dst[d..], n)
+    })
+}
+
+/// See [`scalar::bt601_to_bt709_uv_row`].
+#[allow(clippy::too_many_arguments)]
+pub fn bt601_to_bt709_uv_row(
+    cb0: &[u8],
+    cb1: &[u8],
+    cr0: &[u8],
+    cr1: &[u8],
+    u: &mut [u8],
+    v: &mut [u8],
+    pairs: usize,
+    interleaved: bool,
+) -> SimdBackend {
+    let w = 2 * pairs;
+    let (cb0, cb1, cr0, cr1) = (&cb0[..w], &cb1[..w], &cr0[..w], &cr1[..w]);
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    let outcome =
+        neon_only(|| neon::bt601_to_bt709_uv_row(cb0, cb1, cr0, cr1, &mut *u, &mut *v, pairs, interleaved));
+    #[cfg(not(all(feature = "neon", target_arch = "aarch64")))]
+    let outcome = neon_only(|| None);
+    finish(outcome, pairs, |d, n| {
+        let u_off = if interleaved { 2 * d } else { d };
+        let v_off = if interleaved { 0 } else { d };
+        scalar::bt601_to_bt709_uv_row(
+            &cb0[2 * d..],
+            &cb1[2 * d..],
+            &cr0[2 * d..],
+            &cr1[2 * d..],
+            &mut u[u_off..],
+            &mut v[v_off..],
+            n,
+            interleaved,
+        )
+    })
 }
 
 /// See [`scalar::rgb_to_planes_row`].

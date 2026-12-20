@@ -620,6 +620,51 @@ impl Worker {
         self.tags = [None; SLOTS];
     }
 
+    /// Output rows `o0 .. o0 + rows` of `g` directly as planar JFIF YCbCr (`[Y, Cb, Cr]`),
+    /// skipping the interleaved RGB24 buffer round-trip when the post stages are enabled.
+    #[cfg(feature = "post")]
+    pub fn run_ycbcr_band(
+        &mut self,
+        p: &Prepared,
+        src: &Source,
+        g: &Geom,
+        o0: usize,
+        rows: usize,
+        planes: [&mut [u8]; 3],
+    ) {
+        self.begin_band();
+        let ow = g.ow;
+        let [py, pcb, pcr] = planes;
+        for i in 0..rows {
+            if p.monochrome {
+                self.luma_row(p, src, g, o0 + i, &mut py[i * ow..][..ow]);
+                pcb[i * ow..][..ow].fill(128);
+                pcr[i * ow..][..ow].fill(128);
+            } else if matches!(p.arith, Arith::Half(_)) {
+                self.colour_row(p, src, g, o0 + i, 0, Dest::Luma(&mut py[i * ow..][..ow]));
+                let rgb = self.rgb8[0].each_ref().map(|v| &v[..ow]);
+                simd::post::rgb_planes_to_ycbcr_row(
+                    rgb,
+                    &mut py[i * ow..][..ow],
+                    &mut pcb[i * ow..][..ow],
+                    &mut pcr[i * ow..][..ow],
+                    ow,
+                );
+            } else {
+                self.colour_row(p, src, g, o0 + i, 0, Dest::Planes);
+                let rgb = self.rgb8[0].each_ref().map(|v| &v[..ow]);
+                simd::post::rgb_planes_to_ycbcr_row(
+                    rgb,
+                    &mut py[i * ow..][..ow],
+                    &mut pcb[i * ow..][..ow],
+                    &mut pcr[i * ow..][..ow],
+                    ow,
+                );
+            }
+            self.stats_after(p, src, g, o0 + i);
+        }
+    }
+
     /// Output rows `o0 .. o0 + rows` of `g` into `out`, whose first row is `o0`.
     pub fn run_band(
         &mut self,

@@ -165,6 +165,7 @@ fn reflect(i: isize, n: usize) -> usize {
 }
 
 /// RGB (interleaved, the whole `w`-wide picture) to the planes of `band`.
+#[cfg(test)]
 pub(crate) fn to_planes(rgb: &[u8], w: usize, band: &mut Band<'_>) {
     let [py, pcb, pcr] = &mut band.planes;
     for i in 0..band.rows {
@@ -277,18 +278,6 @@ fn chunks(ow: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..ow).step_by(CHUNK).map(move |x| (x, CHUNK.min(ow - x)))
 }
 
-/// Rounded 2x2 box mean of one chroma plane row pair (`row0`, `row1` of `2 * dst.len()` bytes).
-#[inline]
-fn box_2x2_row(row0: &[u8], row1: &[u8], dst: &mut [u8]) {
-    for (d, (a, b)) in dst
-        .iter_mut()
-        .zip(row0.as_chunks::<2>().0.iter().zip(row1.as_chunks::<2>().0))
-    {
-        *d = ((u16::from(a[0]) + u16::from(a[1]) + u16::from(b[0]) + u16::from(b[1]) + 2) >> 2)
-            as u8;
-    }
-}
-
 /// Output rows `o0 .. o0 + rows` of an `ow`-wide output, one band of it, from the processed
 /// planes (`[Y, Cb, Cr]`, each `dims.0 x dims.1`) cropped at `crop`. Even `o0` and `rows` for
 /// 4:2:0. 4:2:0 chroma is the rounded mean of each 2x2 block.
@@ -322,36 +311,14 @@ pub(crate) fn write_output(
                 for i in (0..rows).step_by(2) {
                     let r0 = (crop.y0 + o0 + i) * w + crop.x0;
                     let r1 = r0 + w;
-                    let cb0 = &planes[1][r0..][..ow];
-                    let cb1 = &planes[1][r1..][..ow];
-                    let cr0 = &planes[2][r0..][..ow];
-                    let cr1 = &planes[2][r1..][..ow];
-                    for (dst, (((c0, c1), x0), x1)) in uv[i / 2 * uv_stride..][..ow]
-                        .as_chunks_mut::<2>()
-                        .0
-                        .iter_mut()
-                        .zip(
-                            cb0.as_chunks::<2>()
-                                .0
-                                .iter()
-                                .zip(cb1.as_chunks::<2>().0)
-                                .zip(cr0.as_chunks::<2>().0)
-                                .zip(cr1.as_chunks::<2>().0),
-                        )
-                    {
-                        dst[0] = ((u16::from(c0[0])
-                            + u16::from(c0[1])
-                            + u16::from(c1[0])
-                            + u16::from(c1[1])
-                            + 2)
-                            >> 2) as u8;
-                        dst[1] = ((u16::from(x0[0])
-                            + u16::from(x0[1])
-                            + u16::from(x1[0])
-                            + u16::from(x1[1])
-                            + 2)
-                            >> 2) as u8;
-                    }
+                    kernels::box_2x2_nv12_row(
+                        &planes[1][r0..][..ow],
+                        &planes[1][r1..][..ow],
+                        &planes[2][r0..][..ow],
+                        &planes[2][r1..][..ow],
+                        &mut uv[i / 2 * uv_stride..][..ow],
+                        ow / 2,
+                    );
                 }
                 return;
             }
@@ -370,15 +337,107 @@ pub(crate) fn write_output(
                 for i in (0..rows).step_by(2) {
                     let r0 = (crop.y0 + o0 + i) * w + crop.x0;
                     let r1 = r0 + w;
-                    box_2x2_row(
+                    kernels::box_2x2_i420_row(
                         &planes[1][r0..][..ow],
                         &planes[1][r1..][..ow],
                         &mut u[i / 2 * u_stride..][..ow / 2],
+                        ow / 2,
                     );
-                    box_2x2_row(
+                    kernels::box_2x2_i420_row(
                         &planes[2][r0..][..ow],
                         &planes[2][r1..][..ow],
                         &mut v[i / 2 * v_stride..][..ow / 2],
+                        ow / 2,
+                    );
+                }
+                return;
+            }
+            OutputBuffers::Rgb24 { .. } => {}
+        }
+    }
+    if *coeffs == YuvCoeffs::BT709_LIMITED {
+        match out {
+            OutputBuffers::Luma { data, stride } => {
+                for i in 0..rows {
+                    let r = (crop.y0 + o0 + i) * w + crop.x0;
+                    kernels::bt601_to_bt709_y_row(
+                        [
+                            &planes[0][r..][..ow],
+                            &planes[1][r..][..ow],
+                            &planes[2][r..][..ow],
+                        ],
+                        &mut data[i * stride..][..ow],
+                        ow,
+                    );
+                }
+                return;
+            }
+            OutputBuffers::Nv12 {
+                y,
+                y_stride,
+                uv,
+                uv_stride,
+            } => {
+                for i in 0..rows {
+                    let r = (crop.y0 + o0 + i) * w + crop.x0;
+                    kernels::bt601_to_bt709_y_row(
+                        [
+                            &planes[0][r..][..ow],
+                            &planes[1][r..][..ow],
+                            &planes[2][r..][..ow],
+                        ],
+                        &mut y[i * y_stride..][..ow],
+                        ow,
+                    );
+                }
+                for i in (0..rows).step_by(2) {
+                    let r0 = (crop.y0 + o0 + i) * w + crop.x0;
+                    let r1 = r0 + w;
+                    kernels::bt601_to_bt709_uv_row(
+                        &planes[1][r0..][..ow],
+                        &planes[1][r1..][..ow],
+                        &planes[2][r0..][..ow],
+                        &planes[2][r1..][..ow],
+                        &mut uv[i / 2 * uv_stride..][..ow],
+                        &mut [],
+                        ow / 2,
+                        true,
+                    );
+                }
+                return;
+            }
+            OutputBuffers::I420 {
+                y,
+                y_stride,
+                u,
+                u_stride,
+                v,
+                v_stride,
+            } => {
+                for i in 0..rows {
+                    let r = (crop.y0 + o0 + i) * w + crop.x0;
+                    kernels::bt601_to_bt709_y_row(
+                        [
+                            &planes[0][r..][..ow],
+                            &planes[1][r..][..ow],
+                            &planes[2][r..][..ow],
+                        ],
+                        &mut y[i * y_stride..][..ow],
+                        ow,
+                    );
+                }
+                for i in (0..rows).step_by(2) {
+                    let r0 = (crop.y0 + o0 + i) * w + crop.x0;
+                    let r1 = r0 + w;
+                    kernels::bt601_to_bt709_uv_row(
+                        &planes[1][r0..][..ow],
+                        &planes[1][r1..][..ow],
+                        &planes[2][r0..][..ow],
+                        &planes[2][r1..][..ow],
+                        &mut u[i / 2 * u_stride..][..ow / 2],
+                        &mut v[i / 2 * v_stride..][..ow / 2],
+                        ow / 2,
+                        false,
                     );
                 }
                 return;
@@ -771,5 +830,121 @@ mod tests {
                 assert_eq!(i420_v[cy * 6 + cx], want_cr);
             }
         }
+    }
+
+    #[test]
+    fn write_output_bt709_direct_matches_rgb_roundtrip_within_one_lsb() {
+        let (w, h) = (16, 8);
+        let plane_len = w * h;
+        // Generate valid in-gamut JFIF planes from arbitrary RGB pixels.
+        let mut rgb = vec![0u8; 3 * plane_len];
+        for i in 0..plane_len {
+            rgb[3 * i] = ((i * 37 + 13) % 256) as u8;
+            rgb[3 * i + 1] = ((i * 53 + 29) % 256) as u8;
+            rgb[3 * i + 2] = ((i * 71 + 41) % 256) as u8;
+        }
+        let mut buf = vec![0u8; 3 * plane_len];
+        for mut band in bands(&mut buf, w, h, h) {
+            to_planes(&rgb, w, &mut band);
+        }
+        let planes = [
+            &buf[..plane_len],
+            &buf[plane_len..2 * plane_len],
+            &buf[2 * plane_len..],
+        ];
+        let crop = Crop { x0: 0, y0: 0 };
+        let (cw, ch) = (w, h);
+
+        let mut nv12_y = vec![0u8; cw * ch];
+        let mut nv12_uv = vec![0u8; cw * (ch / 2)];
+        write_output(
+            &YuvCoeffs::BT709_LIMITED,
+            planes,
+            (w, h),
+            &crop,
+            (cw, 0, ch),
+            OutputBuffers::Nv12 {
+                y: &mut nv12_y,
+                y_stride: cw,
+                uv: &mut nv12_uv,
+                uv_stride: cw,
+            },
+        );
+        let mut i420_y = vec![0u8; cw * ch];
+        let mut i420_u = vec![0u8; (cw / 2) * (ch / 2)];
+        let mut i420_v = vec![0u8; (cw / 2) * (ch / 2)];
+        write_output(
+            &YuvCoeffs::BT709_LIMITED,
+            planes,
+            (w, h),
+            &crop,
+            (cw, 0, ch),
+            OutputBuffers::I420 {
+                y: &mut i420_y,
+                y_stride: cw,
+                u: &mut i420_u,
+                u_stride: cw / 2,
+                v: &mut i420_v,
+                v_stride: cw / 2,
+            },
+        );
+        let mut luma = vec![0u8; cw * ch];
+        write_output(
+            &YuvCoeffs::BT709_LIMITED,
+            planes,
+            (w, h),
+            &crop,
+            (cw, 0, ch),
+            OutputBuffers::Luma {
+                data: &mut luma,
+                stride: cw,
+            },
+        );
+        assert_eq!(nv12_y, i420_y);
+        assert_eq!(nv12_y, luma);
+        for i in 0..(cw / 2) * (ch / 2) {
+            assert_eq!(nv12_uv[2 * i], i420_u[i]);
+            assert_eq!(nv12_uv[2 * i + 1], i420_v[i]);
+        }
+
+        // Compare against reference planes -> RGB -> BT.709-limited.
+        let mut top: Chunk = [[0; CHUNK]; 3];
+        let mut bottom: Chunk = [[0; CHUNK]; 3];
+        let mut ref_y = vec![0u8; cw * ch];
+        let mut ref_uv = vec![0u8; cw * (ch / 2)];
+        for i in (0..ch).step_by(2) {
+            picture_rgb(planes, w, &crop, (i, 0, cw), &mut top);
+            picture_rgb(planes, w, &crop, (i + 1, 0, cw), &mut bottom);
+            rgb_to_y_row(view(&top), &mut ref_y[i * cw..], cw, &YuvCoeffs::BT709_LIMITED);
+            rgb_to_y_row(
+                view(&bottom),
+                &mut ref_y[(i + 1) * cw..],
+                cw,
+                &YuvCoeffs::BT709_LIMITED,
+            );
+            rgb_to_uv_row(
+                view(&top),
+                view(&bottom),
+                &mut ref_uv[i / 2 * cw..],
+                &mut [],
+                cw / 2,
+                &YuvCoeffs::BT709_LIMITED,
+                true,
+            );
+        }
+        let max_dy = nv12_y
+            .iter()
+            .zip(&ref_y)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap();
+        let max_duv = nv12_uv
+            .iter()
+            .zip(&ref_uv)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap();
+        assert!(max_dy <= 1, "BT.709 direct luma max diff {max_dy} > 1");
+        assert!(max_duv <= 1, "BT.709 direct chroma max diff {max_duv} > 1");
     }
 }

@@ -109,14 +109,13 @@ pub struct SoftIsp {
     stall: Option<StallReport>,
     lsc_tolerance: f32,
     statistics: bool,
-    /// Scratch of the output picture's stages (RGB, then the planes of two passes).
+    /// Scratch of the output picture's stages (the planes of two passes).
     post_scratch: PostScratch,
 }
 
 /// Buffers of [`SoftIsp::run_post`], kept from frame to frame.
 #[derive(Default)]
 struct PostScratch {
-    rgb: Vec<u8>,
     planes: [Vec<u8>; 2],
 }
 
@@ -527,28 +526,12 @@ impl SoftIsp {
         let (w, h) = (g.ow, picture_h);
         let threads = self.thread_count();
         let band = band_rows(h, threads);
-        let mut rgb = core::mem::take(&mut self.post_scratch.rgb);
         let [mut a, mut b] = core::mem::take(&mut self.post_scratch.planes);
-        rgb.resize(3 * w * h, 0);
         a.resize(3 * w * h, 0);
         b.resize(3 * w * h, 0);
-        let acc = self.run_pipeline(
-            src,
-            g,
-            h,
-            OutputBuffers::Rgb24 {
-                data: &mut rgb,
-                stride: 3 * w,
-            },
-        )?;
+        let acc = self.run_pipeline_ycbcr(src, g, h, &mut a)?;
         let p = &self.prepared;
         let post = p.post.as_ref().expect("output stages on");
-        run_jobs_of!(
-            self,
-            threads,
-            post::bands(&mut a, w, h, band),
-            |mut band: Band<'_>| post::to_planes(&rgb, w, &mut band),
-        );
         // `in_b[k]`: plane `k`'s current data sits in `b` (otherwise `a`), so untouched planes
         // never pay a memcpy across denoise or sharpen.
         let mut in_b = [false; 3];
@@ -599,11 +582,74 @@ impl SoftIsp {
             let rows = rows_per_band.min(ch - o0);
             post::write_output(&post.out, planes, (w, h), &crop, (cw, o0, rows), out);
         },);
-        self.post_scratch = PostScratch {
-            rgb,
-            planes: [a, b],
-        };
+        self.post_scratch = PostScratch { planes: [a, b] };
         Ok(acc)
+    }
+
+    /// `oh` rows of `g` directly into planar JFIF YCbCr (`planes_buf`, `3 * ow * oh`), skipping
+    /// the intermediate interleaved RGB24 buffer and its read-back pass.
+    #[cfg(feature = "post")]
+    fn run_pipeline_ycbcr(
+        &mut self,
+        src: &Source<'_>,
+        g: Geom,
+        oh: usize,
+        planes_buf: &mut [u8],
+    ) -> Result<Option<StatsAccum>, IspError> {
+        let ow = g.ow;
+        let stats = g.stats && self.statistics;
+        let p = &self.prepared;
+        let threads = self.thread_count();
+        let bands = band_rows(oh, threads);
+        let outs = post::bands(planes_buf, ow, oh, bands);
+        let used = threads.min(outs.len()).max(1);
+        if self.workers.len() < used {
+            self.workers.resize_with(used, Default::default);
+        }
+        let workers = &mut self.workers[..used];
+        for w in workers.iter_mut() {
+            worker_mut(w).begin_frame(p, stats);
+        }
+        let g = &g;
+        if used <= 1 {
+            let w = worker_mut(&mut workers[0]);
+            for b in outs {
+                w.run_ycbcr_band(p, src, g, b.y0, b.rows, b.planes);
+            }
+        } else {
+            #[cfg(feature = "std")]
+            {
+                let pool = match &mut self.pool {
+                    Some(pool) if pool.helpers() + 1 >= used => pool,
+                    slot => {
+                        let mut pool = Pool::new(threads - 1);
+                        pool.set_report(self.stall.clone());
+                        slot.insert(pool)
+                    }
+                };
+                let jobs = Mutex::new(outs.enumerate());
+                let workers = &*workers;
+                let pool = &*pool;
+                pool.run(used, &|t| {
+                    let mut w = workers[t].lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
+                        let Some((k, b)) = job else { break };
+                        pool.claim(t, k);
+                        w.run_ycbcr_band(p, src, g, b.y0, b.rows, b.planes);
+                    }
+                });
+            }
+        }
+        Ok(p.stats.as_ref().filter(|_| stats).map(|_| {
+            let mut ws = self.workers[..used].iter_mut().map(worker_mut);
+            let first = ws.next().expect("one worker at least");
+            let mut acc = first.stats.take().expect("stats prepared");
+            for w in ws {
+                acc.merge(w.stats.as_ref().expect("stats prepared"));
+            }
+            acc
+        }))
     }
 
     /// `oh` output rows of `g` into `out`, in bands on the threads; the statistics when `g`
