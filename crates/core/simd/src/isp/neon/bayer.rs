@@ -318,31 +318,10 @@ pub(in crate::isp) unsafe fn demosaic_bilinear(
     x
 }
 
-/// `clamp((a0 wa0 + a1 wa1 + b0 wb0 + b1 wb1 + 8) >> 4, 0, 4095)` in 32 bits.
-#[inline(always)]
-unsafe fn mix(a: [uint16x8_t; 2], wa: [i16; 2], b: [uint16x8_t; 2], wb: [i16; 2]) -> uint16x8_t {
-    // SAFETY: register-only NEON vector instructions; NEON enabled by caller.
-    unsafe {
-        let s = |v: uint16x8_t| vreinterpretq_s16_u16(v);
-        let half = |lo: bool| {
-            let pick = |v: uint16x8_t| {
-                if lo {
-                    vget_low_s16(s(v))
-                } else {
-                    vget_high_s16(s(v))
-                }
-            };
-            let acc = vmull_n_s16(pick(a[0]), wa[0]);
-            let acc = vmlal_n_s16(acc, pick(a[1]), wa[1]);
-            let acc = vmlal_n_s16(acc, pick(b[0]), wb[0]);
-            let acc = vmlal_n_s16(acc, pick(b[1]), wb[1]);
-            vqrshrun_n_s32::<4>(acc)
-        };
-        vminq_u16(vcombine_u16(half(true), half(false)), vdupq_n_u16(4095))
-    }
-}
-
 /// Malvar-He-Cutler demosaic of the 8 pixels at `x`: `(green, X, Y)`.
+///
+/// Deinterleaves green vs non-green sites into 4-lane halves so each pixel computes only the
+/// two formulas its site uses (9 widening multiplies instead of 32; `gs` uses shifts/adds only).
 ///
 /// # Safety
 /// Rows hold `x + 12` samples.
@@ -350,40 +329,88 @@ unsafe fn mix(a: [uint16x8_t; 2], wa: [i16; 2], b: [uint16x8_t; 2], wb: [i16; 2]
 unsafe fn mhc8(
     rows: [&[u16]; 5],
     x: usize,
-    mask: uint16x8_t,
+    green_even: bool,
 ) -> (uint16x8_t, uint16x8_t, uint16x8_t) {
     let [u2, u1, c0, d1, d2] = rows;
     // SAFETY: the caller keeps `x + 12` within the rows.
     unsafe {
-        let zero = vdupq_n_u16(0);
-        let c = ld(c0, x + 2);
-        let far_h = vaddq_u16(ld(c0, x), ld(c0, x + 4));
+        let cap = vdup_n_u16(4095);
+        // Load `c0[x..x+12]` with 2 vector loads and synthesize the 5 shifted views in registers.
+        let c0_lo = ld(c0, x);
+        let c0_hi = ld(c0, x + 4);
+        let c0_tail = vcombine_u16(vget_high_u16(c0_hi), vget_high_u16(c0_hi));
+        let c = vextq_u16::<2>(c0_lo, c0_tail);
+        let far_h = vaddq_u16(c0_lo, c0_hi);
+        let near_h = vaddq_u16(
+            vextq_u16::<1>(c0_lo, c0_tail),
+            vextq_u16::<3>(c0_lo, c0_tail),
+        );
         let far_v = vaddq_u16(ld(u2, x + 2), ld(d2, x + 2));
-        let near_h = vaddq_u16(ld(c0, x + 1), ld(c0, x + 3));
         let near_v = vaddq_u16(ld(u1, x + 2), ld(d1, x + 2));
         let diag = vaddq_u16(
             vaddq_u16(ld(u1, x + 1), ld(u1, x + 3)),
             vaddq_u16(ld(d1, x + 1), ld(d1, x + 3)),
         );
-        let xs = mix(
-            [c, near_h],
-            [10, 8],
-            [vaddq_u16(far_h, diag), far_v],
-            [-2, 1],
+        let split = |v: uint16x8_t| {
+            let e = vget_low_u16(vuzp1q_u16(v, v));
+            let o = vget_low_u16(vuzp2q_u16(v, v));
+            if green_even { (e, o) } else { (o, e) }
+        };
+        let (cg, cn) = split(c);
+        let (nhg, nhn) = split(near_h);
+        let (nvg, nvn) = split(near_v);
+        let (fhg, fhn) = split(far_h);
+        let (fvg, fvn) = split(far_v);
+        let (dg, dn) = split(diag);
+        let s = vreinterpret_s16_u16;
+
+        // Green sites: xs = (10*c + 8*near_h - 2*(far_h + diag) + far_v + 8) >> 4,
+        //              ys = (10*c + 8*near_v - 2*(far_v + diag) + far_h + 8) >> 4.
+        let c10 = vmull_n_s16(s(cg), 10);
+        let xs_acc = vaddw_s16(
+            vmlal_n_s16(
+                vmlal_n_s16(c10, s(nhg), 8),
+                s(vadd_u16(fhg, dg)),
+                -2,
+            ),
+            s(fvg),
         );
-        let ys = mix(
-            [c, near_v],
-            [10, 8],
-            [vaddq_u16(far_v, diag), far_h],
-            [-2, 1],
+        let ys_acc = vaddw_s16(
+            vmlal_n_s16(
+                vmlal_n_s16(c10, s(nvg), 8),
+                s(vadd_u16(fvg, dg)),
+                -2,
+            ),
+            s(fhg),
         );
-        let far = vaddq_u16(far_h, far_v);
-        let gs = mix([c, vaddq_u16(near_h, near_v)], [8, 4], [far, zero], [-2, 0]);
-        let y2 = mix([c, diag], [12, 4], [far, zero], [-3, 0]);
-        let g = vbslq_u16(mask, c, gs);
-        let xv = vbslq_u16(mask, xs, c);
-        let yv = vbslq_u16(mask, ys, y2);
-        (g, xv, yv)
+        let xs = vmin_u16(vqrshrun_n_s32::<4>(xs_acc), cap);
+        let ys = vmin_u16(vqrshrun_n_s32::<4>(ys_acc), cap);
+
+        // Non-green sites: gs = (4*c + 2*(near_h + near_v) - (far_h + far_v) + 4) >> 3 (no muls),
+        //                  y2 = (12*c + 4*diag - 3*(far_h + far_v) + 8) >> 4.
+        let nhvn = vadd_u16(nhn, nvn);
+        let fhvn = vadd_u16(fhn, fvn);
+        let gs_acc = vreinterpretq_s32_u32(vsubw_u16(
+            vshll_n_u16::<1>(vadd_u16(vshl_n_u16::<1>(cn), nhvn)),
+            fhvn,
+        ));
+        let gs = vmin_u16(vqrshrun_n_s32::<3>(gs_acc), cap);
+        let y2_acc = vmlal_n_s16(
+            vmlal_n_s16(vmull_n_s16(s(cn), 12), s(dn), 4),
+            s(fhvn),
+            -3,
+        );
+        let y2 = vmin_u16(vqrshrun_n_s32::<4>(y2_acc), cap);
+
+        let zip = |g_part: uint16x4_t, n_part: uint16x4_t| {
+            let (a, b) = if green_even {
+                (g_part, n_part)
+            } else {
+                (n_part, g_part)
+            };
+            vzip1q_u16(vcombine_u16(a, a), vcombine_u16(b, b))
+        };
+        (zip(cg, gs), zip(xs, cn), zip(ys, y2))
     }
 }
 
@@ -399,9 +426,8 @@ pub(in crate::isp) unsafe fn demosaic_mhc(
     let mut x = 0;
     // SAFETY: loads at `x + 4` of 8 lanes stay inside the `width + 4` rows while `x + 8 <= width`.
     unsafe {
-        let mask = green_mask(kind);
         while x + 8 <= width {
-            let (g, xv, yv) = mhc8(rows, x, mask);
+            let (g, xv, yv) = mhc8(rows, x, kind.green_even);
             store_rgb(&mut out, x, kind, g, xv, yv);
             x += 8;
         }
