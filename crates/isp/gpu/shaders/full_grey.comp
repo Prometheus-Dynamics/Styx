@@ -13,13 +13,17 @@ layout(constant_id = 3) const uint SPEC_TONE = 1u;
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 2, binding = 0, std430) writeonly buffer Out {
-    uint out32[];
+    uint8_t outb[];
 };
 
 const int TW = 36;
 const int TW2 = 18;
 const int TH = 18;
 shared uint tile[TH * TW2];
+
+void put(uint x, uint y, uint v) {
+    outb[P.out_offset[0] + y * P.out_stride[0] + x] = uint8_t(v);
+}
 
 void load_tile(ivec2 origin) {
     uint lx = gl_LocalInvocationID.x;
@@ -108,36 +112,22 @@ void main() {
     barrier();
     uint x0 = gl_GlobalInvocationID.x * 2u;
     uint y0 = gl_GlobalInvocationID.y * 2u;
-    uint lx = gl_LocalInvocationID.x;
-    int idx = int(gl_LocalInvocationID.y) * 16 + int(lx);
-    bool valid = x0 < P.out_width && y0 < P.out_height;
-    uint top2 = 0u, bot2 = 0u;
-    if (valid) {
-        int lx2 = int(lx) + 1;
-        int ly = int(gl_LocalInvocationID.y) * 2 + 1;
-        // Separable [1 2 1] x [1 2 1] / 16 across a 4x4 patch (`simd::scalar::bayer_luma_row`).
-        uvec2 h0 = hpair((ly - 1) * TW2, lx2);
-        uvec2 h1 = hpair(ly * TW2, lx2);
-        uvec2 h2 = hpair((ly + 1) * TW2, lx2);
-        uvec2 h3 = hpair((ly + 2) * TW2, lx2);
-        uint y00 = (h0.x + 2u * h1.x + h2.x + 8u) >> 4;
-        uint y10 = (h0.y + 2u * h1.y + h2.y + 8u) >> 4;
-        uint y01 = (h1.x + 2u * h2.x + h3.x + 8u) >> 4;
-        uint y11 = (h1.y + 2u * h2.y + h3.y + 8u) >> 4;
-        top2 = tone_mode(y00, SPEC_TONE) | (tone_mode(y10, SPEC_TONE) << 8u);
-        bot2 = tone_mode(y01, SPEC_TONE) | (tone_mode(y11, SPEC_TONE) << 8u);
+    if (x0 >= P.out_width || y0 >= P.out_height) {
+        return;
     }
-    // Wait for all lanes to finish reading `tile[]` before reusing it to pack 32-bit writes.
-    barrier();
-    if (valid) {
-        tile[idx] = top2 | (bot2 << 16u);
-    }
-    barrier();
-    if (valid && (lx & 1u) == 0u) {
-        uint nb = (x0 + 2u < P.out_width) ? tile[idx + 1] : 0u;
-        out32[(P.out_offset[0] + y0 * P.out_stride[0] + x0) >> 2] = top2 | ((nb & 0xFFFFu) << 16u);
-        if (y0 + 1u < P.out_height) {
-            out32[(P.out_offset[0] + (y0 + 1u) * P.out_stride[0] + x0) >> 2] = bot2 | (nb & 0xFFFF0000u);
-        }
-    }
+    int lx2 = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) * 2 + 1;
+    // Separable [1 2 1] x [1 2 1] / 16 across a 4x4 patch (`simd::scalar::bayer_luma_row`).
+    uvec2 h0 = hpair((ly - 1) * TW2, lx2);
+    uvec2 h1 = hpair(ly * TW2, lx2);
+    uvec2 h2 = hpair((ly + 1) * TW2, lx2);
+    uvec2 h3 = hpair((ly + 2) * TW2, lx2);
+    uint y00 = (h0.x + 2u * h1.x + h2.x + 8u) >> 4;
+    uint y10 = (h0.y + 2u * h1.y + h2.y + 8u) >> 4;
+    uint y01 = (h1.x + 2u * h2.x + h3.x + 8u) >> 4;
+    uint y11 = (h1.y + 2u * h2.y + h3.y + 8u) >> 4;
+    put(x0, y0, tone_mode(y00, SPEC_TONE));
+    put(x0 + 1u, y0, tone_mode(y10, SPEC_TONE));
+    put(x0, y0 + 1u, tone_mode(y01, SPEC_TONE));
+    put(x0 + 1u, y0 + 1u, tone_mode(y11, SPEC_TONE));
 }

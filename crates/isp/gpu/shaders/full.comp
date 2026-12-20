@@ -18,7 +18,7 @@ layout(constant_id = 5) const uint SPEC_DEMOSAIC = 1u;
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 2, binding = 0, std430) writeonly buffer Out {
-    uint out32[];
+    uint8_t outb[];
 };
 
 const int TW = 36;
@@ -106,56 +106,8 @@ uvec3 edge_eval(
     return res;
 }
 
-void store_plane_pair(
-    uint plane,
-    bool valid,
-    uint lx,
-    int idx,
-    uint x0,
-    uint y0,
-    uint v00,
-    uint v10,
-    uint v01,
-    uint v11
-) {
-    uint top2 = v00 | (v10 << 8u);
-    uint bot2 = v01 | (v11 << 8u);
-    if (valid) {
-        tile[idx] = top2 | (bot2 << 16u);
-    }
-    barrier();
-    if (valid && (lx & 1u) == 0u) {
-        uint nb = (x0 + 2u < P.out_width) ? tile[idx + 1] : 0u;
-        out32[(P.out_offset[plane] + y0 * P.out_stride[plane] + x0) >> 2] =
-            top2 | ((nb & 0xFFFFu) << 16u);
-        if (y0 + 1u < P.out_height) {
-            out32[(P.out_offset[plane] + (y0 + 1u) * P.out_stride[plane] + x0) >> 2] =
-                bot2 | (nb & 0xFFFF0000u);
-        }
-    }
-}
-
-void store_rgb_row(bool valid, uint lx, int idx, uint x0, uint row_y, uvec3 pa, uvec3 pb) {
-    uint w_a = 0u, w_b = 0u;
-    if (valid) {
-        w_a = pa.r | (pa.g << 8u) | (pa.b << 16u) | (pb.r << 24u);
-        w_b = pb.g | (pb.b << 8u);
-        tile[idx] = w_a;
-        tile[128 + idx] = w_b;
-    }
-    barrier();
-    if (valid && (lx & 1u) == 0u) {
-        uint nb_a = (x0 + 2u < P.out_width) ? tile[idx + 1] : 0u;
-        uint nb_b = (x0 + 2u < P.out_width) ? tile[128 + idx + 1] : 0u;
-        uint wi = (P.out_offset[0] + row_y * P.out_stride[0] + x0 * 3u) >> 2;
-        out32[wi] = w_a;
-        if (x0 + 1u < P.out_width) {
-            out32[wi + 1u] = w_b | (nb_a << 16u);
-        }
-        if (x0 + 2u < P.out_width) {
-            out32[wi + 2u] = (nb_a >> 16u) | (nb_b << 16u);
-        }
-    }
+void put(uint plane, uint x, uint y, uint v) {
+    outb[P.out_offset[plane] + y * P.out_stride[plane] + x] = uint8_t(v);
 }
 
 void load_tile(ivec2 origin) {
@@ -242,157 +194,127 @@ void main() {
     barrier();
     uint x0 = gl_GlobalInvocationID.x * 2u;
     uint y0 = gl_GlobalInvocationID.y * 2u;
-    uint lx = gl_LocalInvocationID.x;
-    int idx = int(gl_LocalInvocationID.y) * 16 + int(lx);
-    bool valid = x0 < P.out_width && y0 < P.out_height;
-    uvec3 p0 = uvec3(0u), p1 = uvec3(0u), p2 = uvec3(0u), p3 = uvec3(0u);
-    if (valid) {
-        int lx2 = int(lx) + 1;
-        int ly = int(gl_LocalInvocationID.y) * 2 + 2;
-        // Every 2x2 quad sits at even (win_x + x0, win_y + y0), so the four sample parities are fixed.
-        // Unrolled 2x2 gives V3D 7.1 full ILP across all four pixels' arithmetic and output writes.
-        bool g0 = P.green_even[0] != 0u;
-        bool g1 = P.green_even[1] != 0u;
-        bool r0 = P.x_is_red[0] != 0u;
-        bool r1 = P.x_is_red[1] != 0u;
-
-        uvec3 d0, d1, d2, d3;
-        if (SPEC_DEMOSAIC == 0u) {
-            // 4x4 patch via 12 packed loads (vs 28 unpacked loads).
-            int rm1 = (ly - 1) * TW2 + lx2;
-            int rr0 = ly * TW2 + lx2;
-            int rr1 = (ly + 1) * TW2 + lx2;
-            int rr2 = (ly + 2) * TW2 + lx2;
-            uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
-            uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
-            uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
-            uint w2_a  = tile[rr2 - 1], w2_b  = tile[rr2], w2_c  = tile[rr2 + 1];
-
-            uint sm1_m1 = wm1_a >> 16, s0_m1 = wm1_b & 0xFFFFu, s1_m1 = wm1_b >> 16, s2_m1 = wm1_c & 0xFFFFu;
-            uint sm1_0  = w0_a >> 16,  s0_0  = w0_b & 0xFFFFu,  s1_0  = w0_b >> 16,  s2_0  = w0_c & 0xFFFFu;
-            uint sm1_1  = w1_a >> 16,  s0_1  = w1_b & 0xFFFFu,  s1_1  = w1_b >> 16,  s2_1  = w1_c & 0xFFFFu;
-            uint sm1_2  = w2_a >> 16,  s0_2  = w2_b & 0xFFFFu,  s1_2  = w2_b >> 16,  s2_2  = w2_c & 0xFFFFu;
-
-            d0 = bilinear_eval(s0_0, sm1_0 + s1_0, s0_m1 + s0_1, sm1_m1 + s1_m1 + sm1_1 + s1_1, g0, r0);
-            d1 = bilinear_eval(s1_0, s0_0 + s2_0,  s1_m1 + s1_1, s0_m1 + s2_m1 + s0_1 + s2_1,  !g0, r0);
-            d2 = bilinear_eval(s0_1, sm1_1 + s1_1, s0_0 + s0_2,  sm1_0 + s1_0 + sm1_2 + s1_2,  g1, r1);
-            d3 = bilinear_eval(s1_1, s0_1 + s2_1,  s1_0 + s1_2,  s0_0 + s2_0 + s0_2 + s2_2,    !g1, r1);
-        } else if (SPEC_DEMOSAIC == 1u) {
-            // 24-sample union of 4 MHC diamonds via 14 packed loads (vs 52 unpacked loads).
-            int rm2 = (ly - 2) * TW2 + lx2;
-            int rm1 = (ly - 1) * TW2 + lx2;
-            int rr0 = ly * TW2 + lx2;
-            int rr1 = (ly + 1) * TW2 + lx2;
-            int rr2 = (ly + 2) * TW2 + lx2;
-            int rr3 = (ly + 3) * TW2 + lx2;
-
-            uint wm2_b = tile[rm2];
-            uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
-            uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
-            uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
-            uint w2_a  = tile[rr2 - 1], w2_b  = tile[rr2], w2_c  = tile[rr2 + 1];
-            uint w3_b  = tile[rr3];
-
-            int s0_m2 = int(wm2_b & 0xFFFFu), s1_m2 = int(wm2_b >> 16);
-            int sm1_m1 = int(wm1_a >> 16), s0_m1 = int(wm1_b & 0xFFFFu), s1_m1 = int(wm1_b >> 16), s2_m1 = int(wm1_c & 0xFFFFu);
-            int sm2_0 = int(w0_a & 0xFFFFu), sm1_0 = int(w0_a >> 16), s0_0 = int(w0_b & 0xFFFFu), s1_0 = int(w0_b >> 16), s2_0 = int(w0_c & 0xFFFFu), s3_0 = int(w0_c >> 16);
-            int sm2_1 = int(w1_a & 0xFFFFu), sm1_1 = int(w1_a >> 16), s0_1 = int(w1_b & 0xFFFFu), s1_1 = int(w1_b >> 16), s2_1 = int(w1_c & 0xFFFFu), s3_1 = int(w1_c >> 16);
-            int sm1_2 = int(w2_a >> 16), s0_2 = int(w2_b & 0xFFFFu), s1_2 = int(w2_b >> 16), s2_2 = int(w2_c & 0xFFFFu);
-            int s0_3 = int(w3_b & 0xFFFFu), s1_3 = int(w3_b >> 16);
-
-            d0 = mhc_eval(s0_0, sm2_0 + s2_0, s0_m2 + s0_2, sm1_0 + s1_0, s0_m1 + s0_1, sm1_m1 + s1_m1 + sm1_1 + s1_1, g0, r0);
-            d1 = mhc_eval(s1_0, sm1_0 + s3_0, s1_m2 + s1_2, s0_0 + s2_0,  s1_m1 + s1_1, s0_m1 + s2_m1 + s0_1 + s2_1,  !g0, r0);
-            d2 = mhc_eval(s0_1, sm2_1 + s2_1, s0_m1 + s0_3, sm1_1 + s1_1, s0_0 + s0_2,  sm1_0 + s1_0 + sm1_2 + s1_2,  g1, r1);
-            d3 = mhc_eval(s1_1, sm1_1 + s3_1, s1_m1 + s1_3, s0_1 + s2_1,  s1_0 + s1_2,  s0_0 + s2_0 + s0_2 + s2_2,    !g1, r1);
-        } else {
-            // 24-sample union of 4 edge-directed diamonds via 14 packed loads (vs 44 unpacked loads).
-            int rm2 = (ly - 2) * TW2 + lx2;
-            int rm1 = (ly - 1) * TW2 + lx2;
-            int rr0 = ly * TW2 + lx2;
-            int rr1 = (ly + 1) * TW2 + lx2;
-            int rr2 = (ly + 2) * TW2 + lx2;
-            int rr3 = (ly + 3) * TW2 + lx2;
-
-            uint wm2_b = tile[rm2];
-            uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
-            uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
-            uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
-            uint w2_a  = tile[rr2 - 1], w2_b  = tile[rr2], w2_c  = tile[rr2 + 1];
-            uint w3_b  = tile[rr3];
-
-            int s0_m2 = int(wm2_b & 0xFFFFu), s1_m2 = int(wm2_b >> 16);
-            int sm1_m1 = int(wm1_a >> 16), s0_m1 = int(wm1_b & 0xFFFFu), s1_m1 = int(wm1_b >> 16), s2_m1 = int(wm1_c & 0xFFFFu);
-            int sm2_0 = int(w0_a & 0xFFFFu), sm1_0 = int(w0_a >> 16), s0_0 = int(w0_b & 0xFFFFu), s1_0 = int(w0_b >> 16), s2_0 = int(w0_c & 0xFFFFu), s3_0 = int(w0_c >> 16);
-            int sm2_1 = int(w1_a & 0xFFFFu), sm1_1 = int(w1_a >> 16), s0_1 = int(w1_b & 0xFFFFu), s1_1 = int(w1_b >> 16), s2_1 = int(w1_c & 0xFFFFu), s3_1 = int(w1_c >> 16);
-            int sm1_2 = int(w2_a >> 16), s0_2 = int(w2_b & 0xFFFFu), s1_2 = int(w2_b >> 16), s2_2 = int(w2_c & 0xFFFFu);
-            int s0_3 = int(w3_b & 0xFFFFu), s1_3 = int(w3_b >> 16);
-
-            d0 = edge_eval(s0_0, sm2_0, sm1_0, s1_0, s2_0, s0_m2, s0_m1, s0_1, s0_2, sm1_m1, s1_m1, sm1_1, s1_1, g0, r0);
-            d1 = edge_eval(s1_0, sm1_0, s0_0,  s2_0, s3_0, s1_m2, s1_m1, s1_1, s1_2, s0_m1,  s2_m1, s0_1,  s2_1, !g0, r0);
-            d2 = edge_eval(s0_1, sm2_1, sm1_1, s1_1, s2_1, s0_m1, s0_0,  s0_2, s0_3, sm1_0,  s1_0,  sm1_2, s1_2, g1, r1);
-            d3 = edge_eval(s1_1, sm1_1, s0_1,  s2_1, s3_1, s1_m1, s1_0,  s1_2, s1_3, s0_0,   s2_0,  s0_2,  s2_2, !g1, r1);
-        }
-
-        p0 = tone3_mode(colour_mode(d0, SPEC_CCM_ON), SPEC_TONE);
-        p1 = tone3_mode(colour_mode(d1, SPEC_CCM_ON), SPEC_TONE);
-        p2 = tone3_mode(colour_mode(d2, SPEC_CCM_ON), SPEC_TONE);
-        p3 = tone3_mode(colour_mode(d3, SPEC_CCM_ON), SPEC_TONE);
+    if (x0 >= P.out_width || y0 >= P.out_height) {
+        return;
     }
-    // Wait for all lanes to finish reading `tile[]` before reusing it to pack 32-bit writes.
-    barrier();
-    if (SPEC_OUT_KIND == OUT_PLANES) {
-        uvec3 yuv0 = valid ? planes_of(p0) : uvec3(0u);
-        uvec3 yuv1 = valid ? planes_of(p1) : uvec3(0u);
-        uvec3 yuv2 = valid ? planes_of(p2) : uvec3(0u);
-        uvec3 yuv3 = valid ? planes_of(p3) : uvec3(0u);
-        store_plane_pair(0u, valid, lx, idx, x0, y0, yuv0.r, yuv1.r, yuv2.r, yuv3.r);
-        barrier();
-        store_plane_pair(1u, valid, lx, idx, x0, y0, yuv0.g, yuv1.g, yuv2.g, yuv3.g);
-        barrier();
-        store_plane_pair(2u, valid, lx, idx, x0, y0, yuv0.b, yuv1.b, yuv2.b, yuv3.b);
-    } else if (SPEC_OUT_KIND == OUT_RGB24) {
-        store_rgb_row(valid, lx, idx, x0, y0, p0, p1);
-        barrier();
-        store_rgb_row(valid && (y0 + 1u < P.out_height), lx, idx, x0, y0 + 1u, p2, p3);
+    int lx2 = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) * 2 + 2;
+    // Every 2x2 quad sits at even (win_x + x0, win_y + y0), so the four sample parities are fixed.
+    // Unrolled 2x2 gives V3D 7.1 full ILP across all four pixels' arithmetic and output writes.
+    bool g0 = P.green_even[0] != 0u;
+    bool g1 = P.green_even[1] != 0u;
+    bool r0 = P.x_is_red[0] != 0u;
+    bool r1 = P.x_is_red[1] != 0u;
+
+    uvec3 d0, d1, d2, d3;
+    if (SPEC_DEMOSAIC == 0u) {
+        // 4x4 patch via 12 packed loads (vs 28 unpacked loads).
+        int rm1 = (ly - 1) * TW2 + lx2;
+        int rr0 = ly * TW2 + lx2;
+        int rr1 = (ly + 1) * TW2 + lx2;
+        int rr2 = (ly + 2) * TW2 + lx2;
+        uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
+        uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
+        uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
+        uint w2_a  = tile[rr2 - 1], w2_b  = tile[rr2], w2_c  = tile[rr2 + 1];
+
+        uint sm1_m1 = wm1_a >> 16, s0_m1 = wm1_b & 0xFFFFu, s1_m1 = wm1_b >> 16, s2_m1 = wm1_c & 0xFFFFu;
+        uint sm1_0  = w0_a >> 16,  s0_0  = w0_b & 0xFFFFu,  s1_0  = w0_b >> 16,  s2_0  = w0_c & 0xFFFFu;
+        uint sm1_1  = w1_a >> 16,  s0_1  = w1_b & 0xFFFFu,  s1_1  = w1_b >> 16,  s2_1  = w1_c & 0xFFFFu;
+        uint sm1_2  = w2_a >> 16,  s0_2  = w2_b & 0xFFFFu,  s1_2  = w2_b >> 16,  s2_2  = w2_c & 0xFFFFu;
+
+        d0 = bilinear_eval(s0_0, sm1_0 + s1_0, s0_m1 + s0_1, sm1_m1 + s1_m1 + sm1_1 + s1_1, g0, r0);
+        d1 = bilinear_eval(s1_0, s0_0 + s2_0,  s1_m1 + s1_1, s0_m1 + s2_m1 + s0_1 + s2_1,  !g0, r0);
+        d2 = bilinear_eval(s0_1, sm1_1 + s1_1, s0_0 + s0_2,  sm1_0 + s1_0 + sm1_2 + s1_2,  g1, r1);
+        d3 = bilinear_eval(s1_1, s0_1 + s2_1,  s1_0 + s1_2,  s0_0 + s2_0 + s0_2 + s2_2,    !g1, r1);
+    } else if (SPEC_DEMOSAIC == 1u) {
+        // 24-sample union of 4 MHC diamonds via 14 packed loads (vs 52 unpacked loads).
+        int rm2 = (ly - 2) * TW2 + lx2;
+        int rm1 = (ly - 1) * TW2 + lx2;
+        int rr0 = ly * TW2 + lx2;
+        int rr1 = (ly + 1) * TW2 + lx2;
+        int rr2 = (ly + 2) * TW2 + lx2;
+        int rr3 = (ly + 3) * TW2 + lx2;
+
+        uint wm2_b = tile[rm2];
+        uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
+        uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
+        uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
+        uint w2_a  = tile[rr2 - 1], w2_b  = tile[rr2], w2_c  = tile[rr2 + 1];
+        uint w3_b  = tile[rr3];
+
+        int s0_m2 = int(wm2_b & 0xFFFFu), s1_m2 = int(wm2_b >> 16);
+        int sm1_m1 = int(wm1_a >> 16), s0_m1 = int(wm1_b & 0xFFFFu), s1_m1 = int(wm1_b >> 16), s2_m1 = int(wm1_c & 0xFFFFu);
+        int sm2_0 = int(w0_a & 0xFFFFu), sm1_0 = int(w0_a >> 16), s0_0 = int(w0_b & 0xFFFFu), s1_0 = int(w0_b >> 16), s2_0 = int(w0_c & 0xFFFFu), s3_0 = int(w0_c >> 16);
+        int sm2_1 = int(w1_a & 0xFFFFu), sm1_1 = int(w1_a >> 16), s0_1 = int(w1_b & 0xFFFFu), s1_1 = int(w1_b >> 16), s2_1 = int(w1_c & 0xFFFFu), s3_1 = int(w1_c >> 16);
+        int sm1_2 = int(w2_a >> 16), s0_2 = int(w2_b & 0xFFFFu), s1_2 = int(w2_b >> 16), s2_2 = int(w2_c & 0xFFFFu);
+        int s0_3 = int(w3_b & 0xFFFFu), s1_3 = int(w3_b >> 16);
+
+        d0 = mhc_eval(s0_0, sm2_0 + s2_0, s0_m2 + s0_2, sm1_0 + s1_0, s0_m1 + s0_1, sm1_m1 + s1_m1 + sm1_1 + s1_1, g0, r0);
+        d1 = mhc_eval(s1_0, sm1_0 + s3_0, s1_m2 + s1_2, s0_0 + s2_0,  s1_m1 + s1_1, s0_m1 + s2_m1 + s0_1 + s2_1,  !g0, r0);
+        d2 = mhc_eval(s0_1, sm2_1 + s2_1, s0_m1 + s0_3, sm1_1 + s1_1, s0_0 + s0_2,  sm1_0 + s1_0 + sm1_2 + s1_2,  g1, r1);
+        d3 = mhc_eval(s1_1, sm1_1 + s3_1, s1_m1 + s1_3, s0_1 + s2_1,  s1_0 + s1_2,  s0_0 + s2_0 + s0_2 + s2_2,    !g1, r1);
     } else {
-        uint top2 = 0u, bot2 = 0u, uv2 = 0u;
-        if (valid) {
-            top2 = luma8(p0) | (luma8(p1) << 8u);
-            bot2 = luma8(p2) | (luma8(p3) << 8u);
-            ivec3 m = (ivec3(p0 + p1 + p2 + p3) + 2) >> 2;
-            uint cb = chroma8(m, false), cr = chroma8(m, true);
-            uv2 = cb | (cr << 8u);
-            tile[idx] = top2 | (bot2 << 16u);
-            tile[128 + idx] = uv2;
-        }
-        barrier();
-        if (valid && (lx & 1u) == 0u) {
-            uint nb_y = (x0 + 2u < P.out_width) ? tile[idx + 1] : 0u;
-            out32[(P.out_offset[0] + y0 * P.out_stride[0] + x0) >> 2] =
-                top2 | ((nb_y & 0xFFFFu) << 16u);
-            out32[(P.out_offset[0] + (y0 + 1u) * P.out_stride[0] + x0) >> 2] =
-                bot2 | (nb_y & 0xFFFF0000u);
-            if (SPEC_OUT_KIND == OUT_NV12) {
-                uint nb_uv = (x0 + 2u < P.out_width) ? tile[128 + idx + 1] : 0u;
-                out32[(P.out_offset[1] + (y0 >> 1) * P.out_stride[1] + x0) >> 2] =
-                    uv2 | ((nb_uv & 0xFFFFu) << 16u);
-            }
-        }
-        if (SPEC_OUT_KIND != OUT_NV12 && valid && (lx & 3u) == 0u) {
-            uint u0 = tile[128 + idx];
-            uint u1 = (x0 + 2u < P.out_width) ? tile[128 + idx + 1] : 0u;
-            uint u2 = (x0 + 4u < P.out_width) ? tile[128 + idx + 2] : 0u;
-            uint u3 = (x0 + 6u < P.out_width) ? tile[128 + idx + 3] : 0u;
-            uint cb4 = (u0 & 0xFFu)
-                | ((u1 & 0xFFu) << 8u)
-                | ((u2 & 0xFFu) << 16u)
-                | ((u3 & 0xFFu) << 24u);
-            uint cr4 = ((u0 >> 8u) & 0xFFu)
-                | (((u1 >> 8u) & 0xFFu) << 8u)
-                | (((u2 >> 8u) & 0xFFu) << 16u)
-                | (((u3 >> 8u) & 0xFFu) << 24u);
-            out32[(P.out_offset[1] + (y0 >> 1) * P.out_stride[1] + (x0 >> 1)) >> 2] = cb4;
-            out32[(P.out_offset[2] + (y0 >> 1) * P.out_stride[2] + (x0 >> 1)) >> 2] = cr4;
+        // 24-sample union of 4 edge-directed diamonds via 14 packed loads (vs 44 unpacked loads).
+        int rm2 = (ly - 2) * TW2 + lx2;
+        int rm1 = (ly - 1) * TW2 + lx2;
+        int rr0 = ly * TW2 + lx2;
+        int rr1 = (ly + 1) * TW2 + lx2;
+        int rr2 = (ly + 2) * TW2 + lx2;
+        int rr3 = (ly + 3) * TW2 + lx2;
+
+        uint wm2_b = tile[rm2];
+        uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
+        uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
+        uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
+        uint w2_a  = tile[rr2 - 1], w2_b  = tile[rr2], w2_c  = tile[rr2 + 1];
+        uint w3_b  = tile[rr3];
+
+        int s0_m2 = int(wm2_b & 0xFFFFu), s1_m2 = int(wm2_b >> 16);
+        int sm1_m1 = int(wm1_a >> 16), s0_m1 = int(wm1_b & 0xFFFFu), s1_m1 = int(wm1_b >> 16), s2_m1 = int(wm1_c & 0xFFFFu);
+        int sm2_0 = int(w0_a & 0xFFFFu), sm1_0 = int(w0_a >> 16), s0_0 = int(w0_b & 0xFFFFu), s1_0 = int(w0_b >> 16), s2_0 = int(w0_c & 0xFFFFu), s3_0 = int(w0_c >> 16);
+        int sm2_1 = int(w1_a & 0xFFFFu), sm1_1 = int(w1_a >> 16), s0_1 = int(w1_b & 0xFFFFu), s1_1 = int(w1_b >> 16), s2_1 = int(w1_c & 0xFFFFu), s3_1 = int(w1_c >> 16);
+        int sm1_2 = int(w2_a >> 16), s0_2 = int(w2_b & 0xFFFFu), s1_2 = int(w2_b >> 16), s2_2 = int(w2_c & 0xFFFFu);
+        int s0_3 = int(w3_b & 0xFFFFu), s1_3 = int(w3_b >> 16);
+
+        d0 = edge_eval(s0_0, sm2_0, sm1_0, s1_0, s2_0, s0_m2, s0_m1, s0_1, s0_2, sm1_m1, s1_m1, sm1_1, s1_1, g0, r0);
+        d1 = edge_eval(s1_0, sm1_0, s0_0,  s2_0, s3_0, s1_m2, s1_m1, s1_1, s1_2, s0_m1,  s2_m1, s0_1,  s2_1, !g0, r0);
+        d2 = edge_eval(s0_1, sm2_1, sm1_1, s1_1, s2_1, s0_m1, s0_0,  s0_2, s0_3, sm1_0,  s1_0,  sm1_2, s1_2, g1, r1);
+        d3 = edge_eval(s1_1, sm1_1, s0_1,  s2_1, s3_1, s1_m1, s1_0,  s1_2, s1_3, s0_0,   s2_0,  s0_2,  s2_2, !g1, r1);
+    }
+
+    uvec3 p0 = tone3_mode(colour_mode(d0, SPEC_CCM_ON), SPEC_TONE);
+    uvec3 p1 = tone3_mode(colour_mode(d1, SPEC_CCM_ON), SPEC_TONE);
+    uvec3 p2 = tone3_mode(colour_mode(d2, SPEC_CCM_ON), SPEC_TONE);
+    uvec3 p3 = tone3_mode(colour_mode(d3, SPEC_CCM_ON), SPEC_TONE);
+    if (SPEC_OUT_KIND == OUT_PLANES) {
+        uvec3 yuv0 = planes_of(p0);
+        put(0u, x0, y0, yuv0.r); put(1u, x0, y0, yuv0.g); put(2u, x0, y0, yuv0.b);
+        uvec3 yuv1 = planes_of(p1);
+        put(0u, x0 + 1u, y0, yuv1.r); put(1u, x0 + 1u, y0, yuv1.g); put(2u, x0 + 1u, y0, yuv1.b);
+        uvec3 yuv2 = planes_of(p2);
+        put(0u, x0, y0 + 1u, yuv2.r); put(1u, x0, y0 + 1u, yuv2.g); put(2u, x0, y0 + 1u, yuv2.b);
+        uvec3 yuv3 = planes_of(p3);
+        put(0u, x0 + 1u, y0 + 1u, yuv3.r); put(1u, x0 + 1u, y0 + 1u, yuv3.g); put(2u, x0 + 1u, y0 + 1u, yuv3.b);
+    } else if (SPEC_OUT_KIND == OUT_RGB24) {
+        uint rx0 = x0 * 3u;
+        put(0u, rx0, y0, p0.r); put(0u, rx0 + 1u, y0, p0.g); put(0u, rx0 + 2u, y0, p0.b);
+        put(0u, rx0 + 3u, y0, p1.r); put(0u, rx0 + 4u, y0, p1.g); put(0u, rx0 + 5u, y0, p1.b);
+        put(0u, rx0, y0 + 1u, p2.r); put(0u, rx0 + 1u, y0 + 1u, p2.g); put(0u, rx0 + 2u, y0 + 1u, p2.b);
+        put(0u, rx0 + 3u, y0 + 1u, p3.r); put(0u, rx0 + 4u, y0 + 1u, p3.g); put(0u, rx0 + 5u, y0 + 1u, p3.b);
+    } else {
+        put(0u, x0, y0, luma8(p0));
+        put(0u, x0 + 1u, y0, luma8(p1));
+        put(0u, x0, y0 + 1u, luma8(p2));
+        put(0u, x0 + 1u, y0 + 1u, luma8(p3));
+        ivec3 m = (ivec3(p0 + p1 + p2 + p3) + 2) >> 2;
+        uint cb = chroma8(m, false), cr = chroma8(m, true);
+        if (SPEC_OUT_KIND == OUT_NV12) {
+            put(1u, x0, y0 >> 1, cb);
+            put(1u, x0 + 1u, y0 >> 1, cr);
+        } else {
+            put(1u, x0 >> 1, y0 >> 1, cb);
+            put(2u, x0 >> 1, y0 >> 1, cr);
         }
     }
 }

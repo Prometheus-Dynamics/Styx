@@ -147,7 +147,7 @@ impl GpuIsp {
             lease: None,
             statistics: true,
             separate,
-            stride_align: 4,
+            stride_align: 1,
             params_buf,
             lut_buf,
             lsc_buf,
@@ -234,10 +234,10 @@ impl GpuIsp {
         self.statistics = on;
     }
 
-    /// Row strides of the GPU's output images are multiples of this (default and minimum 4 for
-    /// 32-bit packed shader writes). Consumers importing exported frames may need 64 or 256.
+    /// Row strides of the GPU's output images are multiples of this (default 1: tight rows).
+    /// Consumers importing exported frames may need 64 or 256.
     pub fn set_stride_align(&mut self, align: usize) {
-        self.stride_align = align.max(4);
+        self.stride_align = align.max(1);
     }
 
     /// Exportable output buffers in the ring [`Self::process_to_export`] writes (default 4).
@@ -468,7 +468,7 @@ impl GpuIsp {
     /// The output stages' planes, made on first use (a frame's size, at most).
     fn ensure_planes(&mut self) -> Result<(), GpuError> {
         if self.planes.is_none() {
-            let size = 3 * self.format.width.next_multiple_of(4) as u64 * self.format.height as u64;
+            let size = 3 * self.format.width as u64 * self.format.height as u64;
             let place = if self.separate {
                 Place::Device
             } else {
@@ -673,7 +673,6 @@ impl GpuIsp {
             Region::Frame | Region::Stats => (0, 0),
         };
         (block.pic_w, block.pic_h) = (pw, ph);
-        block.pic_stride = pw.next_multiple_of(4);
         (block.crop_x, block.crop_y) = (wx / div, wy / div);
         let mut out = block;
         set_output(&mut out, layout);

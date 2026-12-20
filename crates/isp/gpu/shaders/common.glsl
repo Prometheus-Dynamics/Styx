@@ -60,12 +60,11 @@ layout(set = 0, binding = 0, std430) readonly buffer Params {
     // window's, its samples the frame's (out_width/out_height are the window's size).
     uint win_x;
     uint win_y;
-    // Output stages: the picture's size (its planes are `pic_stride` x `pic_h` each, `pic_stride`
-    // rounded up to 4 bytes), the window's origin in the picture, the denoise and sharpening
-    // parameters (Q8 strengths, quarter-code thresholds, sharpening codes).
+    // Output stages: the picture's size (its planes are `pic_w` x `pic_h` each), the window's
+    // origin in the picture, the denoise and sharpening parameters (Q8 strengths, quarter-code
+    // thresholds, sharpening codes).
     uint pic_w;
     uint pic_h;
-    uint pic_stride;
     uint crop_x;
     uint crop_y;
     uint denoise_luma;
