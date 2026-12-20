@@ -42,22 +42,29 @@ void load_tile(ivec2 origin) {
             }
             uint bl0 = P.black[y_par * 2u];
             uint bl1 = P.black[y_par * 2u + 1u];
-            uint fg0 = P.flat_gain[y_par * 2u];
-            uint fg1 = P.flat_gain[y_par * 2u + 1u];
             int row_off = ty * TW2;
             if (lx < 8u) {
                 uint tx = 2u + lx * 4u;
                 uint tx2 = 1u + lx * 2u;
                 uint x4 = uint(origin.x) + tx;
-                uint s0, s1, s2, s3;
-                raw10_group(base, x4, s0, s1, s2, s3);
-                uvec2 g0 = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x4) : uvec2(fg0, fg1);
-                uvec2 g1 = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x4 + 2u) : uvec2(fg0, fg1);
-                uint p0 = front_with_gain(s0, bl0, g0.x);
-                uint p1 = front_with_gain(s1, bl1, g0.y);
-                uint p2 = front_with_gain(s2, bl0, g1.x);
-                uint p3 = front_with_gain(s3, bl1, g1.y);
+                uint g = P.in_offset + base + (x4 >> 2) * 5u;
+                uint wi = g >> 2;
+                uint sh = (g & 3u) * 8u;
+                uint w0 = raw32[wi];
+                uint w1 = raw32[wi + 1u];
+                uint packed4 = (sh == 0u) ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
+                uint lo = (w1 >> sh) & 0xFFu;
+                uvec2 g0 = (SPEC_LSC_ON != 0u)
+                    ? lsc_pair(row_a, row_b, f, x4)
+                    : uvec2(P.flat_gain[y_par * 2u], P.flat_gain[y_par * 2u + 1u]);
+                uint p0 = front_with_gain(((packed4 & 0xFFu) << 2) | (lo & 3u), bl0, g0.x);
+                uint p1 = front_with_gain((((packed4 >> 8) & 0xFFu) << 2) | ((lo >> 2) & 3u), bl1, g0.y);
                 tile[row_off + int(tx2)] = p0 | (p1 << 16);
+                uvec2 g1 = (SPEC_LSC_ON != 0u)
+                    ? lsc_pair(row_a, row_b, f, x4 + 2u)
+                    : uvec2(P.flat_gain[y_par * 2u], P.flat_gain[y_par * 2u + 1u]);
+                uint p2 = front_with_gain((((packed4 >> 16) & 0xFFu) << 2) | ((lo >> 4) & 3u), bl0, g1.x);
+                uint p3 = front_with_gain(((packed4 >> 24) << 2) | ((lo >> 6) & 3u), bl1, g1.y);
                 tile[row_off + int(tx2) + 1] = p2 | (p3 << 16);
             } else if (lx < 10u) {
                 // Only tx = 1 (left border, odd half of word 0) and tx = 34 (right border, even
@@ -68,7 +75,9 @@ void load_tile(ivec2 origin) {
                 uint s = right
                     ? ((rb(g) << 2) | (rb(g + 4u) & 3u))
                     : ((rb(g + 3u) << 2) | ((rb(g + 4u) >> 6) & 3u));
-                uvec2 gp = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x) : uvec2(fg0, fg1);
+                uvec2 gp = (SPEC_LSC_ON != 0u)
+                    ? lsc_pair(row_a, row_b, f, x)
+                    : uvec2(P.flat_gain[y_par * 2u], P.flat_gain[y_par * 2u + 1u]);
                 uint p = front_with_gain(s, right ? bl0 : bl1, right ? gp.x : gp.y);
                 tile[row_off + (right ? 17 : 0)] = right ? p : (p << 16);
             }
@@ -121,13 +130,13 @@ void main() {
     uvec2 h0 = hpair((ly - 1) * TW2, lx2);
     uvec2 h1 = hpair(ly * TW2, lx2);
     uvec2 h2 = hpair((ly + 1) * TW2, lx2);
-    uvec2 h3 = hpair((ly + 2) * TW2, lx2);
     uint y00 = (h0.x + 2u * h1.x + h2.x + 8u) >> 4;
     uint y10 = (h0.y + 2u * h1.y + h2.y + 8u) >> 4;
-    uint y01 = (h1.x + 2u * h2.x + h3.x + 8u) >> 4;
-    uint y11 = (h1.y + 2u * h2.y + h3.y + 8u) >> 4;
     put(x0, y0, tone_mode(y00, SPEC_TONE));
     put(x0 + 1u, y0, tone_mode(y10, SPEC_TONE));
+    uvec2 h3 = hpair((ly + 2) * TW2, lx2);
+    uint y01 = (h1.x + 2u * h2.x + h3.x + 8u) >> 4;
+    uint y11 = (h1.y + 2u * h2.y + h3.y + 8u) >> 4;
     put(x0, y0 + 1u, tone_mode(y01, SPEC_TONE));
     put(x0 + 1u, y0 + 1u, tone_mode(y11, SPEC_TONE));
 }
