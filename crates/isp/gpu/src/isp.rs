@@ -468,7 +468,7 @@ impl GpuIsp {
     /// The output stages' planes, made on first use (a frame's size, at most).
     fn ensure_planes(&mut self) -> Result<(), GpuError> {
         if self.planes.is_none() {
-            let size = 3 * self.format.width as u64 * self.format.height as u64;
+            let size = 3 * self.format.width.next_multiple_of(4) as u64 * self.format.height as u64;
             let place = if self.separate {
                 Place::Device
             } else {
@@ -673,6 +673,7 @@ impl GpuIsp {
             Region::Frame | Region::Stats => (0, 0),
         };
         (block.pic_w, block.pic_h) = (pw, ph);
+        block.pic_stride = pw.next_multiple_of(4);
         (block.crop_x, block.crop_y) = (wx / div, wy / div);
         let mut out = block;
         set_output(&mut out, layout);

@@ -38,9 +38,9 @@ void main() {
     if (x0 >= P.out_width || y0 >= P.out_height) {
         return;
     }
-    uint plane = P.pic_w * P.pic_h;
-    uint i0 = (P.crop_y + y0) * P.pic_w + (P.crop_x + x0);
-    uint i1 = i0 + P.pic_w;
+    uint plane = P.pic_stride * P.pic_h;
+    uint i0 = (P.crop_y + y0) * P.pic_stride + (P.crop_x + x0);
+    uint i1 = i0 + P.pic_stride;
     bool bt709 = P.yuv_y_offset == 16u;
     bool full2x2 = x0 + 1u < P.out_width && y0 + 1u < P.out_height;
 
