@@ -86,6 +86,21 @@ impl SoftIspStage {
         self.format
     }
 
+    /// Process each frame in row bands on `threads` threads (0: one thread per CPU).
+    /// See [`SoftIsp::with_threads`].
+    #[cfg(feature = "std")]
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.isp.set_threads(threads);
+        self
+    }
+
+    /// Sets the number of worker threads used to process each frame.
+    /// See [`SoftIsp::set_threads`].
+    #[cfg(feature = "std")]
+    pub fn set_threads(&mut self, threads: usize) {
+        self.isp.set_threads(threads);
+    }
+
     /// See [`SoftIsp::set_stall_report`]: a frame its helper threads hold up is reported.
     #[cfg(feature = "std")]
     pub fn set_stall_report(&mut self, report: Option<crate::StallReport>) {

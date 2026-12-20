@@ -1427,7 +1427,8 @@ impl Stage {
                     plan.stats.rows,
                 ),
             )
-            .map(|mut stage| {
+            .map(|stage| {
+                let mut stage = stage.with_threads(soft_isp_threads());
                 stage.set_stall_report(Some(stall_report(&ctx.slot.isp_stall)));
                 stage
             })
@@ -2326,6 +2327,16 @@ fn is_mono_fourcc(code: styx_format::FourCc) -> bool {
         &code.to_u32().to_le_bytes(),
         b"GREY" | b"R8  " | b"Y10 " | b"Y12 " | b"Y14 " | b"Y16 " | b"R16 " | b"Y10P" | b"Y12P"
     )
+}
+
+#[cfg(feature = "soft")]
+fn soft_isp_threads() -> usize {
+    let n = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    match n {
+        4.. => (n / 2).clamp(2, 4),
+        3 => 2,
+        _ => 1,
+    }
 }
 
 #[cfg(feature = "soft")]
