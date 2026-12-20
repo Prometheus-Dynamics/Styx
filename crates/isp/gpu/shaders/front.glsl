@@ -15,30 +15,42 @@ layout(set = 0, binding = 2, std430) readonly buffer Lsc {
 };
 
 layout(set = 1, binding = 0, std430) readonly buffer Raw {
-    uint8_t raw[];
+    uint raw32[];
 };
 
 uint rb(uint i) {
-    return uint(raw[P.in_offset + i]);
+    uint idx = P.in_offset + i;
+    return (raw32[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
 }
 
-// Read an aligned 4-pixel CSI-2 RAW10 group (5 bytes instead of 8).
+// Read an aligned 4-pixel CSI-2 RAW10 group (2 aligned 32-bit loads instead of 5 byte loads).
 void raw10_group(uint base, uint x4, out uint s0, out uint s1, out uint s2, out uint s3) {
-    uint g = base + (x4 >> 2) * 5u;
-    uint lo = rb(g + 4u);
-    s0 = (rb(g) << 2) | (lo & 3u);
-    s1 = (rb(g + 1u) << 2) | ((lo >> 2) & 3u);
-    s2 = (rb(g + 2u) << 2) | ((lo >> 4) & 3u);
-    s3 = (rb(g + 3u) << 2) | ((lo >> 6) & 3u);
+    uint g = P.in_offset + base + (x4 >> 2) * 5u;
+    uint wi = g >> 2;
+    uint sh = (g & 3u) * 8u;
+    uint w0 = raw32[wi];
+    uint w1 = raw32[wi + 1u];
+    uint packed4 = (sh == 0u) ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
+    uint lo = (w1 >> sh) & 0xFFu;
+    s0 = ((packed4 & 0xFFu) << 2) | (lo & 3u);
+    s1 = (((packed4 >> 8) & 0xFFu) << 2) | ((lo >> 2) & 3u);
+    s2 = (((packed4 >> 16) & 0xFFu) << 2) | ((lo >> 4) & 3u);
+    s3 = ((packed4 >> 24) << 2) | ((lo >> 6) & 3u);
 }
 
-// Read an aligned even/odd 2-pixel CSI-2 RAW10 pair (3 bytes instead of 4).
+// Read an aligned even/odd 2-pixel CSI-2 RAW10 pair (2 aligned 32-bit loads instead of 3 byte loads).
 void raw10_pair(uint base, uint x_even, out uint s0, out uint s1) {
-    uint g = base + (x_even >> 2) * 5u;
+    uint g = P.in_offset + base + (x_even >> 2) * 5u;
+    uint wi = g >> 2;
+    uint sh = (g & 3u) * 8u;
+    uint w0 = raw32[wi];
+    uint w1 = raw32[wi + 1u];
+    uint packed4 = (sh == 0u) ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
     uint lane = x_even & 2u; // x_even is even: 0 or 2
-    uint lo = rb(g + 4u) >> (2u * lane);
-    s0 = (rb(g + lane) << 2) | (lo & 3u);
-    s1 = (rb(g + lane + 1u) << 2) | ((lo >> 2) & 3u);
+    uint bshift = lane * 8u;
+    uint lo = w1 >> (sh + 2u * lane);
+    s0 = (((packed4 >> bshift) & 0xFFu) << 2) | (lo & 3u);
+    s1 = (((packed4 >> (bshift + 8u)) & 0xFFu) << 2) | ((lo >> 2) & 3u);
 }
 
 uint raw_sample_at(uint base, uint x) {

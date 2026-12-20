@@ -75,7 +75,7 @@ impl Buffer {
     /// dma-buf ([`Self::export_dmabuf`]).
     pub fn new(ctx: &Arc<Inner>, size: u64, place: Place, export: bool) -> Result<Self, GpuError> {
         let d = &ctx.device;
-        let size = size.max(4);
+        let size = size.max(4).next_multiple_of(4);
         let mut ext = vk::ExternalMemoryBufferCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         let mut info = vk::BufferCreateInfo::default()
