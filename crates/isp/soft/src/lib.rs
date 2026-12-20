@@ -87,7 +87,7 @@ mod stage;
 pub mod shared {
     pub use crate::output::check as check_plane;
     pub use crate::post::{StageTables, stage_tables};
-    pub use crate::prepare::{grid_map, grid_map_into, q12};
+    pub use crate::prepare::{grid_map, grid_map_into, q12, q12_row};
 }
 mod stats;
 

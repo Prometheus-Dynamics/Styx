@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use styx_simd::isp::poly::{PolyTone, SEGMENTS};
 use styx_simd::isp::{RowKind, ToneLut, YuvCoeffs};
-use styx_soft::shared::{grid_map_into, q12, stage_tables};
+use styx_soft::shared::{grid_map_into, q12, q12_row, stage_tables};
 use styx_soft::{
     Arithmetic, CfaPattern, IspError, IspParams, LensShading, RawFormat, RawPacking, StatsConfig,
     YuvMatrix,
@@ -134,7 +134,6 @@ pub(crate) struct Spare {
     wb: Vec<f32>,
     a: Vec<f32>,
     b: Vec<f32>,
-    g: Vec<f32>,
     row: Vec<u16>,
 }
 
@@ -436,7 +435,6 @@ fn shaded_gains(
         wb,
         a,
         b,
-        g,
         row,
         ..
     } = spare;
@@ -448,13 +446,14 @@ fn shaded_gains(
     }));
     // Per column: the weights (1 - t, t); per grid row, the two nodes gathered, then one
     // straight loop over the row (it vectorises).
+    let half = w.div_ceil(2);
     wa.clear();
-    wa.extend(x_map.iter().map(|&(_, _, t)| 1.0 - t));
+    wa.extend(x_map.iter().step_by(2).map(|&(_, _, t)| t));
     wb.clear();
-    wb.extend(x_map.iter().map(|&(_, _, t)| t));
-    for v in [&mut *a, &mut *b, &mut *g] {
+    wb.extend(x_map.iter().skip(1).step_by(2).map(|&(_, _, t)| t));
+    for v in [&mut *a, &mut *b] {
         v.clear();
-        v.resize(w, 0.0);
+        v.resize(half, 0.0);
     }
     row.clear();
     row.resize(w, 0);
@@ -462,30 +461,25 @@ fn shaded_gains(
     for parity in 0..2 {
         let gain = [0, 1].map(|x| cell_gain(x, parity));
         let grid = [0, 1].map(|x| grids[format.pattern.channel_at(x, parity).index()]);
-        for (x, v) in g.iter_mut().enumerate() {
-            *v = gain[x & 1];
-        }
         for gy in 0..gh {
-            for (x, &(i, j, _)) in x_map.iter().enumerate() {
-                let node = &grid[x & 1][gy * gw..][..gw];
-                a[x] = node[i];
-                b[x] = node[j];
-            }
-            for (((((d, &a), &b), &wa), &wb), &g) in row
-                .iter_mut()
-                .zip(a.iter())
-                .zip(b.iter())
-                .zip(wa.iter())
-                .zip(wb.iter())
-                .zip(g.iter())
+            let (even_out, odd_out) = row.split_at_mut(half);
+            for (p, (out, ts)) in [(even_out, wa.as_slice()), (odd_out, wb.as_slice())]
+                .into_iter()
+                .enumerate()
             {
-                *d = q12(g * (a * wa + b * wb));
+                let node = &grid[p][gy * gw..][..gw];
+                for (k, &(i, j, _)) in x_map.iter().skip(p).step_by(2).enumerate() {
+                    a[k] = node[i];
+                    b[k] = node[j];
+                }
+                q12_row(out, &a[..out.len()], &b[..out.len()], ts, gain[p]);
             }
+            let (even_out, odd_out) = row.split_at(half);
             words.extend(
-                row.as_chunks::<2>()
-                    .0
+                even_out
                     .iter()
-                    .map(|p| p[0] as u32 | (p[1] as u32) << 16),
+                    .zip(odd_out.iter())
+                    .map(|(&e, &o)| e as u32 | (o as u32) << 16),
             );
         }
     }

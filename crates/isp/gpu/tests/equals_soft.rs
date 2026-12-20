@@ -229,3 +229,67 @@ fn gpu_approx_tone_equals_soft_bit_for_bit() {
     );
     eprintln!("luma_full ApproxTone: equal to soft and the golden");
 }
+
+/// Regression test: compare `styx-gpu` vs `styx-soft` across resolutions (including 640x480 and
+/// 1280x800) with NV12, MHC demosaic, BT.709 limited, lens shading, PWL tone, and statistics.
+#[test]
+fn gpu_equals_soft_nv12_mhc_resolutions() {
+    let Some(ctx) = device() else { return };
+    for &(w, h) in &[
+        (320u32, 240u32),
+        (640u32, 480u32),
+        (644u32, 482u32),
+        (1280u32, 800u32),
+    ] {
+        let layouts = styx_frame::packed_layouts(RAW, w, h, None, None).unwrap();
+        let stride = layouts[0].stride;
+        let raw_pool = picture_pool(RAW, w, h, 1);
+        let format = styx_format::MediaFormat::with_defaults(
+            RAW,
+            styx_format::Resolution::new(w, h).unwrap(),
+        );
+        let mut raw = raw_pool
+            .acquire(styx_frame::FrameEntry::new(1, 1000, format, layouts))
+            .unwrap();
+        {
+            let mut planes = raw.write().unwrap();
+            let mut plane = planes.plane(0).unwrap();
+            let mut seed: u32 = 0x1234_5678 ^ (w << 16) ^ h;
+            for row in 0..h as usize {
+                let dst = plane.row_bytes_mut(row, stride).unwrap();
+                for (i, b) in dst.iter_mut().enumerate() {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *b = ((seed >> 16) as u8).wrapping_add((row ^ i) as u8);
+                }
+            }
+        }
+        for shaded in [false, true] {
+            for tone in [false, true] {
+                let settings = settings(shaded, tone);
+                let opts = options(Demosaic::Mhc, YuvMatrix::Bt709Limited, true);
+                let mut cpu = SoftIspStage::new(RAW, w, h, &settings, opts.clone()).unwrap();
+                let mut gpu =
+                    GpuIspStage::with_context(Some(&ctx), RAW, w, h, &settings, opts).unwrap();
+                let out_pool = picture_pool(FourCc::NV12, w, h, 2);
+                let mut cpu_out = picture(&out_pool, FourCc::NV12, w, h, 2);
+                let mut gpu_out = picture(&out_pool, FourCc::NV12, w, h, 3);
+                let (mut cpu_stats, mut gpu_stats) = (Statistics::default(), Statistics::default());
+                cpu.process(&raw, &mut cpu_out, Some(&mut cpu_stats))
+                    .unwrap();
+                gpu.process(&raw, &mut gpu_out, Some(&mut gpu_stats))
+                    .unwrap();
+                let cpu_bytes = packed(&cpu_out, Kind::Nv12, w as usize, h as usize);
+                let gpu_bytes = packed(&gpu_out, Kind::Nv12, w as usize, h as usize);
+                assert_eq!(
+                    cpu_bytes, gpu_bytes,
+                    "{w}x{h} shaded={shaded} tone={tone}: picture differs from soft"
+                );
+                assert_eq!(
+                    gpu_stats.histogram.bins(),
+                    cpu_stats.histogram.bins(),
+                    "{w}x{h} shaded={shaded} tone={tone}: histogram"
+                );
+            }
+        }
+    }
+}
