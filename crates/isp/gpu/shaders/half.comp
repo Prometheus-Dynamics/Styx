@@ -46,10 +46,24 @@ void main() {
             lsc_row_meta(sy, ra0, rb0, f0);
             lsc_row_meta(sy + 1u, ra1, rb1, f1);
         }
-        q[0] = front_row_sample(base0, sx, 0u, ra0, rb0, f0);
-        q[1] = front_row_sample(base0, sx + 1u, 0u, ra0, rb0, f0);
-        q[2] = front_row_sample(base1, sx, 1u, ra1, rb1, f1);
-        q[3] = front_row_sample(base1, sx + 1u, 1u, ra1, rb1, f1);
+        if (SPEC_PACKING == PACK_RAW10) {
+            uint s0, s1, s2, s3;
+            raw10_pair(base0, sx, s0, s1);
+            raw10_pair(base1, sx, s2, s3);
+            uvec2 gp0 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, sx)
+                : uvec2(P.flat_gain[0], P.flat_gain[1]);
+            uvec2 gp1 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, sx)
+                : uvec2(P.flat_gain[2], P.flat_gain[3]);
+            q[0] = front_with_gain(s0, P.black[0], gp0.x);
+            q[1] = front_with_gain(s1, P.black[1], gp0.y);
+            q[2] = front_with_gain(s2, P.black[2], gp1.x);
+            q[3] = front_with_gain(s3, P.black[3], gp1.y);
+        } else {
+            q[0] = front_row_sample(base0, sx, 0u, ra0, rb0, f0);
+            q[1] = front_row_sample(base0, sx + 1u, 0u, ra0, rb0, f0);
+            q[2] = front_row_sample(base1, sx, 1u, ra1, rb1, f1);
+            q[3] = front_row_sample(base1, sx + 1u, 1u, ra1, rb1, f1);
+        }
         if (SPEC_OUT_KIND == OUT_LUMA) {
             // `simd::scalar::quad_luma_row`.
             put(0u, ox, oy, tone_mode((q[0] + q[1] + q[2] + q[3] + 2u) >> 2, SPEC_TONE));

@@ -12,11 +12,15 @@ use crate::error::{GpuError, VkContext};
 
 /// SPIR-V of `shaders/*.comp` (`shaders/build.sh` makes them).
 const FULL: &[u8] = include_bytes!("../shaders/full.spv");
+const FULL_GREY: &[u8] = include_bytes!("../shaders/full_grey.spv");
 const HALF: &[u8] = include_bytes!("../shaders/half.spv");
 const STATS: &[u8] = include_bytes!("../shaders/stats.spv");
 const DENOISE: &[u8] = include_bytes!("../shaders/denoise.spv");
 const SHARPEN: &[u8] = include_bytes!("../shaders/sharpen.spv");
 const OUTPUT: &[u8] = include_bytes!("../shaders/output.spv");
+
+/// Output kind matching `OUT_LUMA` in `shaders/common.glsl` (dispatched via `full_grey.spv`).
+const OUT_LUMA: u32 = 3;
 
 /// Descriptor sets the ISP may hold at once: the tables, inputs (staging, device copy and
 /// imported dma-bufs) and outputs (staging, device copy and the export ring).
@@ -62,6 +66,7 @@ pub(crate) struct Kernels {
     pub set_layouts: [vk::DescriptorSetLayout; 3],
     pub layout: vk::PipelineLayout,
     full_mod: vk::ShaderModule,
+    full_grey_mod: vk::ShaderModule,
     half_mod: vk::ShaderModule,
     stats_mod: vk::ShaderModule,
     full_cache: HashMap<FullKey, vk::Pipeline>,
@@ -98,7 +103,12 @@ impl Drop for Kernels {
             {
                 d.destroy_pipeline(p, None);
             }
-            for m in [self.full_mod, self.half_mod, self.stats_mod] {
+            for m in [
+                self.full_mod,
+                self.full_grey_mod,
+                self.half_mod,
+                self.stats_mod,
+            ] {
                 d.destroy_shader_module(m, None);
             }
             d.destroy_pipeline_layout(self.layout, None);
@@ -136,6 +146,7 @@ impl Kernels {
             set_layouts: [vk::DescriptorSetLayout::null(); 3],
             layout: vk::PipelineLayout::null(),
             full_mod: vk::ShaderModule::null(),
+            full_grey_mod: vk::ShaderModule::null(),
             half_mod: vk::ShaderModule::null(),
             stats_mod: vk::ShaderModule::null(),
             full_cache: HashMap::new(),
@@ -160,7 +171,7 @@ impl Kernels {
         // SAFETY: as above.
         k.layout =
             unsafe { d.create_pipeline_layout(&info, None) }.ctx("vkCreatePipelineLayout")?;
-        let codes = [FULL, HALF, STATS, DENOISE, SHARPEN, OUTPUT];
+        let codes = [FULL, FULL_GREY, HALF, STATS, DENOISE, SHARPEN, OUTPUT];
         // Shader compilation in the driver, serialised with the other driver calls of the process.
         let driver = vulkan_instance_lock();
         let mut modules = Vec::new();
@@ -183,9 +194,10 @@ impl Kernels {
             }
         }
         k.full_mod = modules[0];
-        k.half_mod = modules[1];
-        k.stats_mod = modules[2];
-        let post_modules = &modules[3..6];
+        k.full_grey_mod = modules[1];
+        k.half_mod = modules[2];
+        k.stats_mod = modules[3];
+        let post_modules = &modules[4..7];
         let infos: Vec<vk::ComputePipelineCreateInfo> = post_modules
             .iter()
             .map(|&m| {
@@ -286,23 +298,37 @@ impl Kernels {
         })?[0])
     }
 
-    pub fn full_pipeline(&mut self, key: FullKey) -> Result<vk::Pipeline, GpuError> {
+    pub fn full_pipeline(&mut self, mut key: FullKey) -> Result<vk::Pipeline, GpuError> {
+        let is_grey = key.out_kind == OUT_LUMA;
+        if is_grey {
+            key.ccm_on = 0;
+            key.demosaic = 0;
+        }
         if let Some(&p) = self.full_cache.get(&key) {
             return Ok(p);
         }
-        let p = Self::compile_specialized(
-            &self.ctx,
-            self.layout,
-            self.full_mod,
-            &[
-                (0, key.packing),
-                (1, key.lsc_on),
-                (2, key.ccm_on),
-                (3, key.tone),
-                (4, key.out_kind),
-                (5, key.demosaic),
-            ],
-        )?;
+        let p = if is_grey {
+            Self::compile_specialized(
+                &self.ctx,
+                self.layout,
+                self.full_grey_mod,
+                &[(0, key.packing), (1, key.lsc_on), (3, key.tone)],
+            )?
+        } else {
+            Self::compile_specialized(
+                &self.ctx,
+                self.layout,
+                self.full_mod,
+                &[
+                    (0, key.packing),
+                    (1, key.lsc_on),
+                    (2, key.ccm_on),
+                    (3, key.tone),
+                    (4, key.out_kind),
+                    (5, key.demosaic),
+                ],
+            )?
+        };
         self.full_cache.insert(key, p);
         Ok(p)
     }

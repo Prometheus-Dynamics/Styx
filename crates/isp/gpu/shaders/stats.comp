@@ -74,15 +74,9 @@ void main() {
             uint sx = 2u * (c0 + col);
             uint q[4];
             if (SPEC_PACKING == PACK_RAW10) {
-                uint lane = sx & 2u; // sx is always even: 0 or 2
-                uint g0 = base0 + (sx >> 2) * 5u;
-                uint lo0 = rb(g0 + 4u) >> (2u * lane);
-                uint s0 = (rb(g0 + lane) << 2) | (lo0 & 3u);
-                uint s1 = (rb(g0 + lane + 1u) << 2) | ((lo0 >> 2) & 3u);
-                uint g1 = base1 + (sx >> 2) * 5u;
-                uint lo1 = rb(g1 + 4u) >> (2u * lane);
-                uint s2 = (rb(g1 + lane) << 2) | (lo1 & 3u);
-                uint s3 = (rb(g1 + lane + 1u) << 2) | ((lo1 >> 2) & 3u);
+                uint s0, s1, s2, s3;
+                raw10_pair(base0, sx, s0, s1);
+                raw10_pair(base1, sx, s2, s3);
                 uvec2 gp0 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, sx) : uvec2(fg00, fg01);
                 uvec2 gp1 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, sx) : uvec2(fg10, fg11);
                 q[0] = front_with_gain(s0, bl00, gp0.x);

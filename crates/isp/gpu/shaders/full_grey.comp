@@ -1,0 +1,97 @@
+#version 450
+// Full-size luma-only (`OUT_LUMA`) output: a lean shader without demosaic, CCM or chroma so
+// V3D 7.1 stays in high-occupancy mode. Uses a 1-row vertical border (TH = 18) and computes all
+// 4 pixels of a 2x2 block from one 4x4 shared patch (16 loads instead of 36).
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "front.glsl"
+
+layout(constant_id = 3) const uint SPEC_TONE = 1u;
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 2, binding = 0, std430) writeonly buffer Out {
+    uint8_t outb[];
+};
+
+const int TW = 36;
+const int TH = 18;
+shared uint tile[TH * TW];
+
+uint t(int x, int y) {
+    return tile[y * TW + x];
+}
+
+void put(uint x, uint y, uint v) {
+    outb[P.out_offset[0] + y * P.out_stride[0] + x] = uint8_t(v);
+}
+
+void load_tile(ivec2 origin) {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    bool interior = origin.x >= 0 && origin.x + TW <= int(P.width)
+        && origin.y >= 0 && origin.y + TH <= int(P.height);
+    bool fast10 = SPEC_PACKING == PACK_RAW10 && interior && (origin.x & 1) == 0;
+    for (int ty = int(ly); ty < TH; ty += 8) {
+        uint y = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.height);
+        uint base = y * P.in_stride;
+        uint y_par = y & 1u;
+        uint row_a = 0u, row_b = 0u;
+        int f = 0;
+        if (SPEC_LSC_ON != 0u) {
+            lsc_row_meta(y, row_a, row_b, f);
+        }
+        int row_off = ty * TW;
+        if (fast10) {
+            uint bl0 = P.black[y_par * 2u];
+            uint bl1 = P.black[y_par * 2u + 1u];
+            uint fg0 = P.flat_gain[y_par * 2u];
+            uint fg1 = P.flat_gain[y_par * 2u + 1u];
+            for (int px = int(lx); px < TW / 2; px += 16) {
+                uint x = uint(origin.x + px * 2);
+                uint s0, s1;
+                raw10_pair(base, x, s0, s1);
+                uvec2 gp = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x) : uvec2(fg0, fg1);
+                tile[row_off + px * 2] = front_with_gain(s0, bl0, gp.x);
+                tile[row_off + px * 2 + 1] = front_with_gain(s1, bl1, gp.y);
+            }
+        } else {
+            for (int tx = int(lx); tx < TW; tx += 16) {
+                uint x = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.width);
+                tile[row_off + tx] = front_row_sample(base, x, y_par, row_a, row_b, f);
+            }
+        }
+    }
+}
+
+void main() {
+    ivec2 origin = ivec2(P.win_x, P.win_y) + ivec2(gl_WorkGroupID.xy) * ivec2(32, 16) - ivec2(2, 1);
+    load_tile(origin);
+    barrier();
+    uint x0 = gl_GlobalInvocationID.x * 2u;
+    uint y0 = gl_GlobalInvocationID.y * 2u;
+    if (x0 >= P.out_width || y0 >= P.out_height) {
+        return;
+    }
+    int lx = int(gl_LocalInvocationID.x) * 2 + 2;
+    int ly = int(gl_LocalInvocationID.y) * 2 + 1;
+    // Separable [1 2 1] x [1 2 1] / 16 across a 4x4 patch (`simd::scalar::bayer_luma_row`).
+    uint a, b, c, d;
+    a = t(lx - 1, ly - 1); b = t(lx, ly - 1); c = t(lx + 1, ly - 1); d = t(lx + 2, ly - 1);
+    uvec2 h0 = uvec2(a + 2u * b + c, b + 2u * c + d);
+    a = t(lx - 1, ly);     b = t(lx, ly);     c = t(lx + 1, ly);     d = t(lx + 2, ly);
+    uvec2 h1 = uvec2(a + 2u * b + c, b + 2u * c + d);
+    a = t(lx - 1, ly + 1); b = t(lx, ly + 1); c = t(lx + 1, ly + 1); d = t(lx + 2, ly + 1);
+    uvec2 h2 = uvec2(a + 2u * b + c, b + 2u * c + d);
+    a = t(lx - 1, ly + 2); b = t(lx, ly + 2); c = t(lx + 1, ly + 2); d = t(lx + 2, ly + 2);
+    uvec2 h3 = uvec2(a + 2u * b + c, b + 2u * c + d);
+    uint y00 = (h0.x + 2u * h1.x + h2.x + 8u) >> 4;
+    uint y10 = (h0.y + 2u * h1.y + h2.y + 8u) >> 4;
+    uint y01 = (h1.x + 2u * h2.x + h3.x + 8u) >> 4;
+    uint y11 = (h1.y + 2u * h2.y + h3.y + 8u) >> 4;
+    for (uint k = 0u; k < 4u; k++) {
+        uint v = k == 0u ? y00 : (k == 1u ? y10 : (k == 2u ? y01 : y11));
+        put(x0 + (k & 1u), y0 + (k >> 1), tone_mode(v, SPEC_TONE));
+    }
+}
