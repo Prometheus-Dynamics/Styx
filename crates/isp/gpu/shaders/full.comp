@@ -1,9 +1,10 @@
 #version 450
 // Full-size colour output: each invocation makes one 2x2 block of pixels (one Bayer quad, one
 // 4:2:0 chroma sample). A workgroup's 32x16 block and a 2-sample border go through the front end
-// once, into shared memory; demosaic (bilinear, Malvar-He-Cutler or edge-directed), colour
-// matrix, tone curve and the output conversion follow `styx-softisp`'s integer kernels exactly.
-// Luma-only output (`OUT_LUMA`) uses the leaner `full_grey.comp`.
+// once, packed two 12-bit samples per shared `uint` (halving DRAM-backed shared memory and
+// stores). Each 2x2 quad loads its union footprint once (12 packed loads for bilinear vs 28,
+// 14 packed loads for MHC vs 52, 14 packed loads for edge-directed vs 44), keeping unrolled 2x2
+// ILP and `raw10_group` (5 byte reads / 4 px). Luma-only output (`OUT_LUMA`) uses `full_grey.comp`.
 
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
@@ -21,25 +22,26 @@ layout(set = 2, binding = 0, std430) writeonly buffer Out {
 };
 
 const int TW = 36;
+const int TW2 = 18;
 const int TH = 20;
-shared uint tile[TH * TW];
+shared uint tile[TH * TW2];
 
-uint t(int x, int y) {
-    return tile[y * TW + x];
+uint mhc_round(int s) {
+    return uint(clamp((s + 8) >> 4, 0, int(WORK_MAX)));
 }
 
-// `simd::scalar::demosaic_bilinear_row` at tile position (x, y) with pre-resolved parities.
-uvec3 bilinear_px(int x, int y, bool is_green, bool x_is_red) {
-    uint c = t(x, y);
-    uint h = t(x - 1, y) + t(x + 1, y);
-    uint v = t(x, y - 1) + t(x, y + 1);
+uint quarter(int v4) {
+    return uint(clamp((v4 + 2) >> 2, 0, int(WORK_MAX)));
+}
+
+// `simd::scalar::demosaic_bilinear_row` evaluated on a pre-loaded neighbourhood.
+uvec3 bilinear_eval(uint c, uint h, uint v, uint d, bool is_green, bool x_is_red) {
     uint gv, xv, yv;
     if (is_green) {
         gv = c;
         xv = (h + 1u) >> 1;
         yv = (v + 1u) >> 1;
     } else {
-        uint d = t(x - 1, y - 1) + t(x + 1, y - 1) + t(x - 1, y + 1) + t(x + 1, y + 1);
         gv = (h + v + 2u) >> 2;
         xv = c;
         yv = (d + 2u) >> 2;
@@ -47,18 +49,17 @@ uvec3 bilinear_px(int x, int y, bool is_green, bool x_is_red) {
     return x_is_red ? uvec3(xv, gv, yv) : uvec3(yv, gv, xv);
 }
 
-uint mhc_round(int s) {
-    return uint(clamp((s + 8) >> 4, 0, int(WORK_MAX)));
-}
-
-// `simd::scalar::demosaic_mhc_row` with pre-resolved parities.
-uvec3 mhc_px(int x, int y, bool is_green, bool x_is_red) {
-    int c = int(t(x, y));
-    int far_h = int(t(x - 2, y) + t(x + 2, y));
-    int far_v = int(t(x, y - 2) + t(x, y + 2));
-    int near_h = int(t(x - 1, y) + t(x + 1, y));
-    int near_v = int(t(x, y - 1) + t(x, y + 1));
-    int diag = int(t(x - 1, y - 1) + t(x + 1, y - 1) + t(x - 1, y + 1) + t(x + 1, y + 1));
+// `simd::scalar::demosaic_mhc_row` evaluated on a pre-loaded neighbourhood.
+uvec3 mhc_eval(
+    int c,
+    int far_h,
+    int far_v,
+    int near_h,
+    int near_v,
+    int diag,
+    bool is_green,
+    bool x_is_red
+) {
     uint gv, xv, yv;
     if (is_green) {
         gv = uint(c);
@@ -72,17 +73,15 @@ uvec3 mhc_px(int x, int y, bool is_green, bool x_is_red) {
     return x_is_red ? uvec3(xv, gv, yv) : uvec3(yv, gv, xv);
 }
 
-uint quarter(int v4) {
-    return uint(clamp((v4 + 2) >> 2, 0, int(WORK_MAX)));
-}
-
-// `simd::scalar::demosaic_edge_row` at tile position (x, y) with pre-resolved parities.
-uvec3 edge_px(int x, int y, bool is_green, bool x_is_red) {
-    int c = int(t(x, y));
-    int w2 = int(t(x - 2, y)), w1 = int(t(x - 1, y));
-    int e1 = int(t(x + 1, y)), e2 = int(t(x + 2, y));
-    int n2 = int(t(x, y - 2)), n1 = int(t(x, y - 1));
-    int s1 = int(t(x, y + 1)), s2 = int(t(x, y + 2));
+// `simd::scalar::demosaic_edge_row` evaluated on a pre-loaded neighbourhood.
+uvec3 edge_eval(
+    int c,
+    int w2, int w1, int e1, int e2,
+    int n2, int n1, int s1, int s2,
+    int nw1, int ne1, int sw1, int se1,
+    bool is_green,
+    bool x_is_red
+) {
     int gh4 = 2 * (w1 + e1) + (2 * c - w2 - e2);
     int gv4 = 2 * (n1 + s1) + (2 * c - n2 - s2);
     if (is_green) {
@@ -94,8 +93,6 @@ uvec3 edge_px(int x, int y, bool is_green, bool x_is_red) {
     int dv = abs(n2 - c) + abs(s2 - c) + abs(n1 - s1);
     int g4 = dh < dv ? gh4 : (dh > dv ? gv4 : (gh4 + gv4) >> 1);
     // The opposite colour: the diagonal with the smaller gradient, corrected by green.
-    int nw1 = int(t(x - 1, y - 1)), se1 = int(t(x + 1, y + 1));
-    int ne1 = int(t(x + 1, y - 1)), sw1 = int(t(x - 1, y + 1));
     int g_sum = w1 + e1 + n1 + s1;
     int y1 = g4 + 2 * (nw1 + se1) - g_sum;
     int y2 = g4 + 2 * (ne1 + sw1) - g_sum;
@@ -104,15 +101,6 @@ uvec3 edge_px(int x, int y, bool is_green, bool x_is_red) {
     int y4 = d_1 < d_2 ? y1 : (d_1 > d_2 ? y2 : (y1 + y2) >> 1);
     uint yv = quarter(y4), gv = quarter(g4);
     return x_is_red ? uvec3(uint(c), gv, yv) : uvec3(yv, gv, uint(c));
-}
-
-uvec3 demosaic_px(int x, int y, bool is_green, bool x_is_red) {
-    if (SPEC_DEMOSAIC == 0u) {
-        return bilinear_px(x, y, is_green, x_is_red);
-    } else if (SPEC_DEMOSAIC == 1u) {
-        return mhc_px(x, y, is_green, x_is_red);
-    }
-    return edge_px(x, y, is_green, x_is_red);
 }
 
 void put(uint plane, uint x, uint y, uint v) {
@@ -126,7 +114,7 @@ void load_tile(ivec2 origin) {
         && origin.y >= 0 && origin.y + TH <= int(P.height);
 
     // Fast path for interior CSI-2 RAW10 tiles aligned to 4-pixel groups:
-    // 5 byte reads per 4 pixels (vs 6 for pairs, 8 for scalar) and 2 LSC words per 4 pixels.
+    // 5 byte reads per 4 pixels, 2 LSC words per 4 pixels, and 2 packed shared stores per 4 pixels.
     if (SPEC_PACKING == PACK_RAW10 && interior && (origin.x & 3) == 2 && origin.x >= 2) {
         for (int ty = int(ly); ty < TH; ty += 8) {
             uint y = uint(origin.y + ty);
@@ -141,42 +129,41 @@ void load_tile(ivec2 origin) {
             uint bl1 = P.black[y_par * 2u + 1u];
             uint fg0 = P.flat_gain[y_par * 2u];
             uint fg1 = P.flat_gain[y_par * 2u + 1u];
-            int row_off = ty * TW;
+            int row_off = ty * TW2;
             if (lx < 8u) {
                 uint tx = 2u + lx * 4u;
+                uint tx2 = 1u + lx * 2u;
                 uint x4 = uint(origin.x) + tx;
                 uint s0, s1, s2, s3;
                 raw10_group(base, x4, s0, s1, s2, s3);
                 uvec2 g0 = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x4) : uvec2(fg0, fg1);
                 uvec2 g1 = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x4 + 2u) : uvec2(fg0, fg1);
-                tile[row_off + int(tx)] = front_with_gain(s0, bl0, g0.x);
-                tile[row_off + int(tx) + 1] = front_with_gain(s1, bl1, g0.y);
-                tile[row_off + int(tx) + 2] = front_with_gain(s2, bl0, g1.x);
-                tile[row_off + int(tx) + 3] = front_with_gain(s3, bl1, g1.y);
-            } else if (lx == 8u) {
-                uint x = uint(origin.x);
+                uint p0 = front_with_gain(s0, bl0, g0.x);
+                uint p1 = front_with_gain(s1, bl1, g0.y);
+                uint p2 = front_with_gain(s2, bl0, g1.x);
+                uint p3 = front_with_gain(s3, bl1, g1.y);
+                tile[row_off + int(tx2)] = p0 | (p1 << 16);
+                tile[row_off + int(tx2) + 1] = p2 | (p3 << 16);
+            } else if (lx < 10u) {
+                // Left border pair (tx = 0, 1 -> word 0) and right border pair (tx = 34, 35 -> word 17)
+                // merged into a single branch to halve divergent wave overhead.
+                bool right = (lx == 9u);
+                uint x = uint(origin.x) + (right ? 34u : 0u);
                 uint g = base + (x >> 2) * 5u;
-                uint lo = rb(g + 4u);
-                uint s0 = (rb(g + 2u) << 2) | ((lo >> 4) & 3u);
-                uint s1 = (rb(g + 3u) << 2) | ((lo >> 6) & 3u);
+                uint off = right ? 0u : 2u;
+                uint lo = rb(g + 4u) >> (2u * off);
+                uint s0 = (rb(g + off) << 2) | (lo & 3u);
+                uint s1 = (rb(g + off + 1u) << 2) | ((lo >> 2) & 3u);
                 uvec2 gp = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x) : uvec2(fg0, fg1);
-                tile[row_off] = front_with_gain(s0, bl0, gp.x);
-                tile[row_off + 1] = front_with_gain(s1, bl1, gp.y);
-            } else if (lx == 9u) {
-                uint x = uint(origin.x) + 34u;
-                uint g = base + (x >> 2) * 5u;
-                uint lo = rb(g + 4u);
-                uint s0 = (rb(g) << 2) | (lo & 3u);
-                uint s1 = (rb(g + 1u) << 2) | ((lo >> 2) & 3u);
-                uvec2 gp = (SPEC_LSC_ON != 0u) ? lsc_pair(row_a, row_b, f, x) : uvec2(fg0, fg1);
-                tile[row_off + 34] = front_with_gain(s0, bl0, gp.x);
-                tile[row_off + 35] = front_with_gain(s1, bl1, gp.y);
+                uint p0 = front_with_gain(s0, bl0, gp.x);
+                uint p1 = front_with_gain(s1, bl1, gp.y);
+                tile[row_off + (right ? 17 : 0)] = p0 | (p1 << 16);
             }
         }
         return;
     }
 
-    // General 2D tile loader: zero div/mod and row-hoisted LSC metadata.
+    // General 2D tile loader: zero div/mod, row-hoisted LSC metadata, packed pairs.
     for (int ty = int(ly); ty < TH; ty += 8) {
         uint y = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.height);
         uint base = y * P.in_stride;
@@ -186,10 +173,13 @@ void load_tile(ivec2 origin) {
         if (SPEC_LSC_ON != 0u) {
             lsc_row_meta(y, row_a, row_b, f);
         }
-        int row_off = ty * TW;
-        for (int tx = int(lx); tx < TW; tx += 16) {
-            uint x = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.width);
-            tile[row_off + tx] = front_row_sample(base, x, y_par, row_a, row_b, f);
+        int row_off = ty * TW2;
+        for (int tx2 = int(lx); tx2 < TW2; tx2 += 16) {
+            uint sx0 = interior ? uint(origin.x + tx2 * 2) : reflect_into(origin.x + tx2 * 2, P.width);
+            uint sx1 = interior ? uint(origin.x + tx2 * 2 + 1) : reflect_into(origin.x + tx2 * 2 + 1, P.width);
+            uint p0 = front_row_sample(base, sx0, y_par, row_a, row_b, f);
+            uint p1 = front_row_sample(base, sx1, y_par, row_a, row_b, f);
+            tile[row_off + tx2] = p0 | (p1 << 16);
         }
     }
 }
@@ -205,18 +195,96 @@ void main() {
     if (x0 >= P.out_width || y0 >= P.out_height) {
         return;
     }
-    int lx = int(gl_LocalInvocationID.x) * 2 + 2;
+    int lx2 = int(gl_LocalInvocationID.x) + 1;
     int ly = int(gl_LocalInvocationID.y) * 2 + 2;
     // Every 2x2 quad sits at even (win_x + x0, win_y + y0), so the four sample parities are fixed.
-    // Unrolled 2x2 gives V3D 7.1 full ILP across all four pixels' loads and arithmetic.
+    // Unrolled 2x2 gives V3D 7.1 full ILP across all four pixels' arithmetic and output writes.
     bool g0 = P.green_even[0] != 0u;
     bool g1 = P.green_even[1] != 0u;
     bool r0 = P.x_is_red[0] != 0u;
     bool r1 = P.x_is_red[1] != 0u;
-    uvec3 p0 = tone3_mode(colour_mode(demosaic_px(lx, ly, g0, r0), SPEC_CCM_ON), SPEC_TONE);
-    uvec3 p1 = tone3_mode(colour_mode(demosaic_px(lx + 1, ly, !g0, r0), SPEC_CCM_ON), SPEC_TONE);
-    uvec3 p2 = tone3_mode(colour_mode(demosaic_px(lx, ly + 1, g1, r1), SPEC_CCM_ON), SPEC_TONE);
-    uvec3 p3 = tone3_mode(colour_mode(demosaic_px(lx + 1, ly + 1, !g1, r1), SPEC_CCM_ON), SPEC_TONE);
+
+    uvec3 d0, d1, d2, d3;
+    if (SPEC_DEMOSAIC == 0u) {
+        // 4x4 patch via 12 packed loads (vs 28 unpacked loads).
+        int rm1 = (ly - 1) * TW2 + lx2;
+        int rr0 = ly * TW2 + lx2;
+        int rr1 = (ly + 1) * TW2 + lx2;
+        int rr2 = (ly + 2) * TW2 + lx2;
+        uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
+        uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
+        uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
+        uint w2_a  = tile[rr2 - 1], w2_b  = tile[rr2], w2_c  = tile[rr2 + 1];
+
+        uint sm1_m1 = wm1_a >> 16, s0_m1 = wm1_b & 0xFFFFu, s1_m1 = wm1_b >> 16, s2_m1 = wm1_c & 0xFFFFu;
+        uint sm1_0  = w0_a >> 16,  s0_0  = w0_b & 0xFFFFu,  s1_0  = w0_b >> 16,  s2_0  = w0_c & 0xFFFFu;
+        uint sm1_1  = w1_a >> 16,  s0_1  = w1_b & 0xFFFFu,  s1_1  = w1_b >> 16,  s2_1  = w1_c & 0xFFFFu;
+        uint sm1_2  = w2_a >> 16,  s0_2  = w2_b & 0xFFFFu,  s1_2  = w2_b >> 16,  s2_2  = w2_c & 0xFFFFu;
+
+        d0 = bilinear_eval(s0_0, sm1_0 + s1_0, s0_m1 + s0_1, sm1_m1 + s1_m1 + sm1_1 + s1_1, g0, r0);
+        d1 = bilinear_eval(s1_0, s0_0 + s2_0,  s1_m1 + s1_1, s0_m1 + s2_m1 + s0_1 + s2_1,  !g0, r0);
+        d2 = bilinear_eval(s0_1, sm1_1 + s1_1, s0_0 + s0_2,  sm1_0 + s1_0 + sm1_2 + s1_2,  g1, r1);
+        d3 = bilinear_eval(s1_1, s0_1 + s2_1,  s1_0 + s1_2,  s0_0 + s2_0 + s0_2 + s2_2,    !g1, r1);
+    } else if (SPEC_DEMOSAIC == 1u) {
+        // 24-sample union of 4 MHC diamonds via 14 packed loads (vs 52 unpacked loads).
+        int rm2 = (ly - 2) * TW2 + lx2;
+        int rm1 = (ly - 1) * TW2 + lx2;
+        int rr0 = ly * TW2 + lx2;
+        int rr1 = (ly + 1) * TW2 + lx2;
+        int rr2 = (ly + 2) * TW2 + lx2;
+        int rr3 = (ly + 3) * TW2 + lx2;
+
+        uint wm2_b = tile[rm2];
+        uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
+        uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
+        uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
+        uint w2_a  = tile[rr2 - 1], w2_b  = tile[rr2], w2_c  = tile[rr2 + 1];
+        uint w3_b  = tile[rr3];
+
+        int s0_m2 = int(wm2_b & 0xFFFFu), s1_m2 = int(wm2_b >> 16);
+        int sm1_m1 = int(wm1_a >> 16), s0_m1 = int(wm1_b & 0xFFFFu), s1_m1 = int(wm1_b >> 16), s2_m1 = int(wm1_c & 0xFFFFu);
+        int sm2_0 = int(w0_a & 0xFFFFu), sm1_0 = int(w0_a >> 16), s0_0 = int(w0_b & 0xFFFFu), s1_0 = int(w0_b >> 16), s2_0 = int(w0_c & 0xFFFFu), s3_0 = int(w0_c >> 16);
+        int sm2_1 = int(w1_a & 0xFFFFu), sm1_1 = int(w1_a >> 16), s0_1 = int(w1_b & 0xFFFFu), s1_1 = int(w1_b >> 16), s2_1 = int(w1_c & 0xFFFFu), s3_1 = int(w1_c >> 16);
+        int sm1_2 = int(w2_a >> 16), s0_2 = int(w2_b & 0xFFFFu), s1_2 = int(w2_b >> 16), s2_2 = int(w2_c & 0xFFFFu);
+        int s0_3 = int(w3_b & 0xFFFFu), s1_3 = int(w3_b >> 16);
+
+        d0 = mhc_eval(s0_0, sm2_0 + s2_0, s0_m2 + s0_2, sm1_0 + s1_0, s0_m1 + s0_1, sm1_m1 + s1_m1 + sm1_1 + s1_1, g0, r0);
+        d1 = mhc_eval(s1_0, sm1_0 + s3_0, s1_m2 + s1_2, s0_0 + s2_0,  s1_m1 + s1_1, s0_m1 + s2_m1 + s0_1 + s2_1,  !g0, r0);
+        d2 = mhc_eval(s0_1, sm2_1 + s2_1, s0_m1 + s0_3, sm1_1 + s1_1, s0_0 + s0_2,  sm1_0 + s1_0 + sm1_2 + s1_2,  g1, r1);
+        d3 = mhc_eval(s1_1, sm1_1 + s3_1, s1_m1 + s1_3, s0_1 + s2_1,  s1_0 + s1_2,  s0_0 + s2_0 + s0_2 + s2_2,    !g1, r1);
+    } else {
+        // 24-sample union of 4 edge-directed diamonds via 14 packed loads (vs 44 unpacked loads).
+        int rm2 = (ly - 2) * TW2 + lx2;
+        int rm1 = (ly - 1) * TW2 + lx2;
+        int rr0 = ly * TW2 + lx2;
+        int rr1 = (ly + 1) * TW2 + lx2;
+        int rr2 = (ly + 2) * TW2 + lx2;
+        int rr3 = (ly + 3) * TW2 + lx2;
+
+        uint wm2_b = tile[rm2];
+        uint wm1_a = tile[rm1 - 1], wm1_b = tile[rm1], wm1_c = tile[rm1 + 1];
+        uint w0_a  = tile[rr0 - 1], w0_b  = tile[rr0], w0_c  = tile[rr0 + 1];
+        uint w1_a  = tile[rr1 - 1], w1_b  = tile[rr1], w1_c  = tile[rr1 + 1];
+        uint w2_a  = tile[rr2 - 1], w2_b  = tile[rr2], w2_c  = tile[rr2 + 1];
+        uint w3_b  = tile[rr3];
+
+        int s0_m2 = int(wm2_b & 0xFFFFu), s1_m2 = int(wm2_b >> 16);
+        int sm1_m1 = int(wm1_a >> 16), s0_m1 = int(wm1_b & 0xFFFFu), s1_m1 = int(wm1_b >> 16), s2_m1 = int(wm1_c & 0xFFFFu);
+        int sm2_0 = int(w0_a & 0xFFFFu), sm1_0 = int(w0_a >> 16), s0_0 = int(w0_b & 0xFFFFu), s1_0 = int(w0_b >> 16), s2_0 = int(w0_c & 0xFFFFu), s3_0 = int(w0_c >> 16);
+        int sm2_1 = int(w1_a & 0xFFFFu), sm1_1 = int(w1_a >> 16), s0_1 = int(w1_b & 0xFFFFu), s1_1 = int(w1_b >> 16), s2_1 = int(w1_c & 0xFFFFu), s3_1 = int(w1_c >> 16);
+        int sm1_2 = int(w2_a >> 16), s0_2 = int(w2_b & 0xFFFFu), s1_2 = int(w2_b >> 16), s2_2 = int(w2_c & 0xFFFFu);
+        int s0_3 = int(w3_b & 0xFFFFu), s1_3 = int(w3_b >> 16);
+
+        d0 = edge_eval(s0_0, sm2_0, sm1_0, s1_0, s2_0, s0_m2, s0_m1, s0_1, s0_2, sm1_m1, s1_m1, sm1_1, s1_1, g0, r0);
+        d1 = edge_eval(s1_0, sm1_0, s0_0,  s2_0, s3_0, s1_m2, s1_m1, s1_1, s1_2, s0_m1,  s2_m1, s0_1,  s2_1, !g0, r0);
+        d2 = edge_eval(s0_1, sm2_1, sm1_1, s1_1, s2_1, s0_m1, s0_0,  s0_2, s0_3, sm1_0,  s1_0,  sm1_2, s1_2, g1, r1);
+        d3 = edge_eval(s1_1, sm1_1, s0_1,  s2_1, s3_1, s1_m1, s1_0,  s1_2, s1_3, s0_0,   s2_0,  s0_2,  s2_2, !g1, r1);
+    }
+
+    uvec3 p0 = tone3_mode(colour_mode(d0, SPEC_CCM_ON), SPEC_TONE);
+    uvec3 p1 = tone3_mode(colour_mode(d1, SPEC_CCM_ON), SPEC_TONE);
+    uvec3 p2 = tone3_mode(colour_mode(d2, SPEC_CCM_ON), SPEC_TONE);
+    uvec3 p3 = tone3_mode(colour_mode(d3, SPEC_CCM_ON), SPEC_TONE);
     if (SPEC_OUT_KIND == OUT_PLANES) {
         uvec3 yuv0 = planes_of(p0);
         put(0u, x0, y0, yuv0.r); put(1u, x0, y0, yuv0.g); put(2u, x0, y0, yuv0.b);
