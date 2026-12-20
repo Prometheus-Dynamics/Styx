@@ -42,63 +42,6 @@ void fold_all(
     n = l_lo + ls; if (n < l_lo) l_hi++; l_lo = n; ls = 0u;
 }
 
-void accum_quad(
-    uint q0, uint q1, uint q2, uint q3,
-    bool g_even, bool top_red, uint sat, uint bins, bool local, uint h0,
-    inout uint rs, inout uint gs, inout uint bs, inout uint ls, inout uint count
-) {
-    uvec3 c = quad_colours_s(q0, q1, q2, q3, g_even, top_red);
-    uint keep = max(c.r, max(c.g, c.b)) < sat ? 1u : 0u;
-    rs += c.r * keep;
-    gs += c.g * keep;
-    bs += c.b * keep;
-    count += keep;
-    uint y = (c.r + 2u * c.g + c.b + 2u) >> 2;
-    ls += y;
-    uint bin = (y * bins) >> 12;
-    if (local) {
-        atomicAdd(hist[bin], 1u);
-    } else {
-        atomicAdd(stats[h0 + bin], 1u);
-    }
-}
-
-void accum_raw10_pair(
-    uint base0, uint base1, uint x4,
-    uint ra0, uint rb0, int f0, uint ra1, uint rb1, int f1,
-    uint bl00, uint bl01, uint bl10, uint bl11,
-    uint fg00, uint fg01, uint fg10, uint fg11,
-    bool g_even, bool top_red, uint sat, uint bins, bool local, uint h0,
-    inout uint rs, inout uint gs, inout uint bs, inout uint ls, inout uint count
-) {
-    uint a0, a1, a2, a3, b0, b1, b2, b3;
-    raw10_group(base0, x4, a0, a1, a2, a3);
-    raw10_group(base1, x4, b0, b1, b2, b3);
-    // Process quad 0 before loading/interpolating g0b/g1b so both LSC pairs are not live together.
-    {
-        uvec2 g0a = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, x4) : uvec2(fg00, fg01);
-        uvec2 g1a = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, x4) : uvec2(fg10, fg11);
-        accum_quad(
-            front_with_gain(a0, bl00, g0a.x),
-            front_with_gain(a1, bl01, g0a.y),
-            front_with_gain(b0, bl10, g1a.x),
-            front_with_gain(b1, bl11, g1a.y),
-            g_even, top_red, sat, bins, local, h0, rs, gs, bs, ls, count
-        );
-    }
-    {
-        uvec2 g0b = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, x4 + 2u) : uvec2(fg00, fg01);
-        uvec2 g1b = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, x4 + 2u) : uvec2(fg10, fg11);
-        accum_quad(
-            front_with_gain(a2, bl00, g0b.x),
-            front_with_gain(a3, bl01, g0b.y),
-            front_with_gain(b2, bl10, g1b.x),
-            front_with_gain(b3, bl11, g1b.y),
-            g_even, top_red, sat, bins, local, h0, rs, gs, bs, ls, count
-        );
-    }
-}
-
 void main() {
     uint i = gl_LocalInvocationIndex;
     uint bins = P.bins;
@@ -155,68 +98,57 @@ void main() {
             uint base0 = 0u, base1 = 0u;
             uint ra0 = 0u, rb0 = 0u, ra1 = 0u, rb1 = 0u;
             int f0 = 0, f1 = 0;
-            if (n_pairs < 524000u * WS) {
-                // Fast path (frames up to ~500 MPixels/zone): keep 64-bit fold accumulators and
-                // chunk counter out of the hot loop so V3D stays in higher occupancy.
-                for (uint k = i; k < n_pairs; k += WS) {
-                    if (r != prev_r) {
-                        prev_r = r;
-                        uint y0 = 2u * (first + r * row_step);
-                        base0 = y0 * in_stride;
-                        base1 = base0 + in_stride;
-                        if (SPEC_LSC_ON != 0u) {
-                            lsc_row_meta(y0, ra0, rb0, f0);
-                            lsc_row_meta(y0 + 1u, ra1, rb1, f1);
-                        }
+            uint chunk = 0u;
+            for (uint k = i; k < n_pairs; k += WS) {
+                if (r != prev_r) {
+                    prev_r = r;
+                    uint y0 = 2u * (first + r * row_step);
+                    base0 = y0 * in_stride;
+                    base1 = base0 + in_stride;
+                    if (SPEC_LSC_ON != 0u) {
+                        lsc_row_meta(y0, ra0, rb0, f0);
+                        lsc_row_meta(y0 + 1u, ra1, rb1, f1);
                     }
-                    uint x4 = 2u * (c0_al + 2u * p);
-                    accum_raw10_pair(
-                        base0, base1, x4,
-                        ra0, rb0, f0, ra1, rb1, f1,
-                        bl00, bl01, bl10, bl11, fg00, fg01, fg10, fg11,
-                        g_even, top_red, sat, bins, local, h0,
-                        rs, gs, bs, ls, count
-                    );
-                    p += p_adv;
-                    uint carry = p >= pairs ? 1u : 0u;
-                    p -= carry * pairs;
-                    r += r_adv + carry;
                 }
-                r_lo = rs; g_lo = gs; b_lo = bs; l_lo = ls;
-                rs = 0u; gs = 0u; bs = 0u; ls = 0u;
-            } else {
-                uint chunk = 0u;
-                for (uint k = i; k < n_pairs; k += WS) {
-                    if (r != prev_r) {
-                        prev_r = r;
-                        uint y0 = 2u * (first + r * row_step);
-                        base0 = y0 * in_stride;
-                        base1 = base0 + in_stride;
-                        if (SPEC_LSC_ON != 0u) {
-                            lsc_row_meta(y0, ra0, rb0, f0);
-                            lsc_row_meta(y0 + 1u, ra1, rb1, f1);
-                        }
+                uint x4 = 2u * (c0_al + 2u * p);
+                uint a0, a1, a2, a3, b0, b1, b2, b3;
+                raw10_group(base0, x4, a0, a1, a2, a3);
+                raw10_group(base1, x4, b0, b1, b2, b3);
+                uvec2 g0a = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, x4) : uvec2(fg00, fg01);
+                uvec2 g0b = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, x4 + 2u) : uvec2(fg00, fg01);
+                uvec2 g1a = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, x4) : uvec2(fg10, fg11);
+                uvec2 g1b = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, x4 + 2u) : uvec2(fg10, fg11);
+                for (uint qq = 0u; qq < 2u; qq++) {
+                    uint q0 = front_with_gain(qq == 0u ? a0 : a2, bl00, qq == 0u ? g0a.x : g0b.x);
+                    uint q1 = front_with_gain(qq == 0u ? a1 : a3, bl01, qq == 0u ? g0a.y : g0b.y);
+                    uint q2 = front_with_gain(qq == 0u ? b0 : b2, bl10, qq == 0u ? g1a.x : g1b.x);
+                    uint q3 = front_with_gain(qq == 0u ? b1 : b3, bl11, qq == 0u ? g1a.y : g1b.y);
+                    uvec3 c = quad_colours_s(q0, q1, q2, q3, g_even, top_red);
+                    uint keep = max(c.r, max(c.g, c.b)) < sat ? 1u : 0u;
+                    rs += c.r * keep;
+                    gs += c.g * keep;
+                    bs += c.b * keep;
+                    count += keep;
+                    uint y = (c.r + 2u * c.g + c.b + 2u) >> 2;
+                    ls += y;
+                    uint bin = (y * bins) >> 12;
+                    if (local) {
+                        atomicAdd(hist[bin], 1u);
+                    } else {
+                        atomicAdd(stats[h0 + bin], 1u);
                     }
-                    uint x4 = 2u * (c0_al + 2u * p);
-                    accum_raw10_pair(
-                        base0, base1, x4,
-                        ra0, rb0, f0, ra1, rb1, f1,
-                        bl00, bl01, bl10, bl11, fg00, fg01, fg10, fg11,
-                        g_even, top_red, sat, bins, local, h0,
-                        rs, gs, bs, ls, count
-                    );
-                    // 524000 pairs * 2 quads * 4095 < 2^32, so inner accumulators never overflow.
-                    if (++chunk == 524000u) {
-                        fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
-                        chunk = 0u;
-                    }
-                    p += p_adv;
-                    uint carry = p >= pairs ? 1u : 0u;
-                    p -= carry * pairs;
-                    r += r_adv + carry;
                 }
-                fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
+                // 524000 pairs * 2 quads * 4095 < 2^32, so inner accumulators never overflow.
+                if (++chunk == 524000u) {
+                    fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
+                    chunk = 0u;
+                }
+                p += p_adv;
+                uint carry = p >= pairs ? 1u : 0u;
+                p -= carry * pairs;
+                r += r_adv + carry;
             }
+            fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
         }
         if (has_lead || has_trail) {
             uint chunk = 0u;
