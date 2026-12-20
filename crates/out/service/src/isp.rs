@@ -1428,7 +1428,10 @@ impl Stage {
                 ),
             )
             .map(|stage| {
-                let mut stage = stage.with_threads(soft_isp_threads());
+                let mut stage = stage.with_threads(soft_isp_threads(
+                    format.resolution.width.get(),
+                    format.resolution.height.get(),
+                ));
                 stage.set_stall_report(Some(stall_report(&ctx.slot.isp_stall)));
                 stage
             })
@@ -2330,12 +2333,15 @@ fn is_mono_fourcc(code: styx_format::FourCc) -> bool {
 }
 
 #[cfg(feature = "soft")]
-fn soft_isp_threads() -> usize {
+fn soft_isp_threads(width: u32, height: u32) -> usize {
+    let pixels = u64::from(width) * u64::from(height);
     let n = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    match n {
-        4.. => (n / 2).clamp(2, 4),
-        3 => 2,
-        _ => 1,
+    if pixels < 800_000 {
+        1
+    } else if pixels < 4_000_000 {
+        n.min(2)
+    } else {
+        (n / 2).clamp(2, 4)
     }
 }
 

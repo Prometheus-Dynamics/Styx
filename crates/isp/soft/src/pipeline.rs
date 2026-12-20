@@ -130,22 +130,20 @@ impl Source<'_> {
     fn span(&self, x0: usize, width: usize) -> (usize, usize) {
         (self.packing.row_bytes(x0), self.packing.row_bytes(width))
     }
+}
 
-    fn unpack(&self, y: usize, g: &Geom, dst: &mut [u16]) {
-        let width = g.fw;
-        let row = self.row(y, self.span(g.fx0, width));
-        match self.packing {
-            RawPacking::Csi2Raw10 => drop(simd::unpack_raw10_row(row, dst, width)),
-            RawPacking::Csi2Raw12 => drop(simd::unpack_raw12_row(row, dst, width)),
-            RawPacking::U8 => dst[..width]
-                .iter_mut()
-                .zip(row)
-                .for_each(|(d, &s)| *d = s as u16),
-            RawPacking::U16Le { bits } => {
-                let max = ((1u32 << bits) - 1) as u16;
-                for (d, s) in dst[..width].iter_mut().zip(row.as_chunks::<2>().0) {
-                    *d = u16::from_le_bytes([s[0], s[1]]).min(max);
-                }
+fn unpack_bytes(packing: RawPacking, row: &[u8], width: usize, dst: &mut [u16]) {
+    match packing {
+        RawPacking::Csi2Raw10 => drop(simd::unpack_raw10_row(row, dst, width)),
+        RawPacking::Csi2Raw12 => drop(simd::unpack_raw12_row(row, dst, width)),
+        RawPacking::U8 => dst[..width]
+            .iter_mut()
+            .zip(row)
+            .for_each(|(d, &s)| *d = s as u16),
+        RawPacking::U16Le { bits } => {
+            let max = ((1u32 << bits) - 1) as u16;
+            for (d, s) in dst[..width].iter_mut().zip(row.as_chunks::<2>().0) {
+                *d = u16::from_le_bytes([s[0], s[1]]).min(max);
             }
         }
     }
@@ -183,10 +181,11 @@ enum Dest<'a> {
     LumaChroma(&'a mut [u8], &'a mut [u8], Option<&'a mut [u8]>),
 }
 
-/// Scratch rows of one band's processing.
+    /// Scratch rows of one band's processing.
 #[derive(Default)]
 pub(crate) struct Worker {
     width: usize,
+    raw_row: Vec<u8>,
     slots: Vec<Vec<u16>>,
     tags: [Option<usize>; SLOTS],
     gains: Vec<u16>,
@@ -207,6 +206,7 @@ impl Worker {
         let w = p.width;
         if self.width != w {
             self.width = w;
+            self.raw_row = vec![0; w * 2];
             self.slots = vec![vec![0; w + 2 * PAD]; SLOTS];
             self.rgb16 = core::array::from_fn(|_| vec![0; w]);
             self.rgb8 = core::array::from_fn(|_| core::array::from_fn(|_| vec![0; w]));
@@ -238,19 +238,27 @@ impl Worker {
         }
         let (x0, w) = (g.fx0, g.fw);
         let row = &mut self.slots[slot];
+        let raw_span = src.row(ry, src.span(x0, w));
+        // Stage raw row into L1 cache once sequentially (avoids repeated reads from
+        // non-cacheable DMA-BUF mappings such as dma_alloc_coherent on A733).
+        let bytes = if raw_span.len() <= self.raw_row.len() {
+            let staged = &mut self.raw_row[..raw_span.len()];
+            staged.copy_from_slice(raw_span);
+            &*staged
+        } else {
+            raw_span
+        };
         if let (Arith::Half(h), RawPacking::Csi2Raw10) = (&p.arith, src.packing) {
-            let bytes = src.row(ry, src.span(x0, w));
             let lsc = h.lsc.as_ref().map(|l| from_col(l.row(ry), x0));
             let (black, gain) = (h.black[ry & 1], h.gain[ry & 1]);
             half::front_raw10_row(bytes, &mut row[PAD..PAD + w], black, gain, lsc, w);
         } else if let (Arith::Int(ip), RawPacking::Csi2Raw10) = (&p.arith, src.packing)
             && simd::has_fused_raw10()
         {
-            let bytes = src.row(ry, src.span(x0, w));
             let gains = ip.gains.row(ry, x0, w, &mut self.gains);
             simd::front_raw10_row(bytes, &mut row[PAD..PAD + w], ip.black[ry & 1], gains, w);
         } else {
-            src.unpack(ry, g, &mut row[PAD..PAD + w]);
+            unpack_bytes(src.packing, bytes, g.fw, &mut row[PAD..PAD + w]);
             match &p.arith {
                 Arith::Int(ip) => {
                     let gains = ip.gains.row(ry, x0, w, &mut self.gains);
