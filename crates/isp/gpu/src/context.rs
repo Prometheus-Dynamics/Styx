@@ -197,11 +197,16 @@ fn candidates(instance: &ash::Instance) -> Result<Vec<Candidate>, GpuError> {
         if props.api_version < vk::API_VERSION_1_2 {
             continue;
         }
+        let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
-        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut v11)
+            .push_next(&mut v12);
         // SAFETY: as above.
         unsafe { instance.get_physical_device_features2(physical, &mut features) };
-        if v12.storage_buffer8_bit_access == vk::FALSE {
+        if v11.storage_buffer16_bit_access == vk::FALSE
+            || v12.storage_buffer8_bit_access == vk::FALSE
+        {
             continue;
         }
         // SAFETY: as above.
@@ -378,11 +383,14 @@ impl GpuContext {
             exts.push(ash::khr::external_memory_fd::NAME.as_ptr());
             exts.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
         }
+        let mut v11 =
+            vk::PhysicalDeviceVulkan11Features::default().storage_buffer16_bit_access(true);
         let mut v12 =
             vk::PhysicalDeviceVulkan12Features::default().storage_buffer8_bit_access(true);
         let create = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&exts)
+            .push_next(&mut v11)
             .push_next(&mut v12);
         // The loader looks the new device up in its instance list: under the lock.
         let vk_lock = vulkan_instance_lock();

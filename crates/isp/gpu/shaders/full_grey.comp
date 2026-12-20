@@ -5,6 +5,7 @@
 // stores), and computes all 4 pixels of a 2x2 block from 12 packed shared loads (vs 16 unpacked).
 
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
 #include "common.glsl"
 #include "front.glsl"
 
@@ -12,8 +13,8 @@ layout(constant_id = 3) const uint SPEC_TONE = 1u;
 
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 2, binding = 0, std430) writeonly buffer Out {
-    uint8_t outb[];
+layout(set = 2, binding = 0, std430) writeonly buffer Out16 {
+    uint16_t out16[];
 };
 
 const int TW = 36;
@@ -21,8 +22,8 @@ const int TW2 = 18;
 const int TH = 18;
 shared uint tile[TH * TW2];
 
-void put(uint x, uint y, uint v) {
-    outb[P.out_offset[0] + y * P.out_stride[0] + x] = uint8_t(v);
+void put2(uint x, uint y, uint a, uint b) {
+    out16[(P.out_offset[0] + y * P.out_stride[0] + x) >> 1] = uint16_t(a | (b << 8));
 }
 
 void load_tile(ivec2 origin) {
@@ -132,11 +133,9 @@ void main() {
     uvec2 h2 = hpair((ly + 1) * TW2, lx2);
     uint y00 = (h0.x + 2u * h1.x + h2.x + 8u) >> 4;
     uint y10 = (h0.y + 2u * h1.y + h2.y + 8u) >> 4;
-    put(x0, y0, tone_mode(y00, SPEC_TONE));
-    put(x0 + 1u, y0, tone_mode(y10, SPEC_TONE));
+    put2(x0, y0, tone_mode(y00, SPEC_TONE), tone_mode(y10, SPEC_TONE));
     uvec2 h3 = hpair((ly + 2) * TW2, lx2);
     uint y01 = (h1.x + 2u * h2.x + h3.x + 8u) >> 4;
     uint y11 = (h1.y + 2u * h2.y + h3.y + 8u) >> 4;
-    put(x0, y0 + 1u, tone_mode(y01, SPEC_TONE));
-    put(x0 + 1u, y0 + 1u, tone_mode(y11, SPEC_TONE));
+    put2(x0, y0 + 1u, tone_mode(y01, SPEC_TONE), tone_mode(y11, SPEC_TONE));
 }
