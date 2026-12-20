@@ -1359,7 +1359,7 @@ fn size_of(selection: &Selected, settings: &CameraConfig) -> Result<(u32, u32), 
 
 /// The status of a V4L2 stream's mode: its line in `modes` (`u16::MAX` when the driver lists no
 /// size that holds it), format, bits and rate, with `how` it was picked in the text.
-#[cfg(feature = "v4l2")]
+#[cfg(any(feature = "v4l2", feature = "replay"))]
 fn v4l2_selection(
     lines: &[crate::mode::SizeLine],
     (code, width, height): (FourCc, u32, u32),
