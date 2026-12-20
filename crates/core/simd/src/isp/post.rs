@@ -173,9 +173,9 @@ pub mod scalar {
 
     /// Rounded 2x2 box mean of one chroma plane row pair into planar `dst`.
     pub fn box_2x2_i420_row(row0: &[u8], row1: &[u8], dst: &mut [u8], pairs: usize) {
-        for i in 0..pairs {
+        for (i, d) in dst.iter_mut().enumerate().take(pairs) {
             let o = 2 * i;
-            dst[i] = ((u16::from(row0[o])
+            *d = ((u16::from(row0[o])
                 + u16::from(row0[o + 1])
                 + u16::from(row1[o])
                 + u16::from(row1[o + 1])

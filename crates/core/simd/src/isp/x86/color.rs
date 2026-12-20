@@ -558,22 +558,17 @@ pub(in crate::isp) unsafe fn front_raw10_avx2(
     x
 }
 
-/// Even and odd `u16` samples from 32 samples at `p[0..32]` (for 12-bit samples `<= 4095`).
+/// Even and odd `u16` samples from 32 samples at `p[0..32]` in lane-local order
+/// `[0..4, 8..12 | 4..8, 12..16]` (saves 2 cross-lane `vpermq` per call; adjacent pairs stay intact).
 #[inline(always)]
-unsafe fn deinterleave_u16x16(p: *const u16) -> (__m256i, __m256i) {
+unsafe fn deinterleave_u16x16_lane(p: *const u16) -> (__m256i, __m256i) {
     // SAFETY: caller ensures 32 `u16` samples are readable at `p`.
     unsafe {
         let a = _mm256_loadu_si256(p.cast());
         let b = _mm256_loadu_si256(p.add(16).cast());
         let low = _mm256_set1_epi32(0x0000_FFFF);
-        let even = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(
-            _mm256_and_si256(a, low),
-            _mm256_and_si256(b, low),
-        ));
-        let odd = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(
-            _mm256_srai_epi32::<16>(a),
-            _mm256_srai_epi32::<16>(b),
-        ));
+        let even = _mm256_packs_epi32(_mm256_and_si256(a, low), _mm256_and_si256(b, low));
+        let odd = _mm256_packs_epi32(_mm256_srai_epi32::<16>(a), _mm256_srai_epi32::<16>(b));
         (even, odd)
     }
 }
@@ -665,9 +660,15 @@ unsafe fn quad_rgb_narrow_yuv_avx2_impl<const CFA: u8, const INTERLEAVED: bool>(
         let two32 = _mm256_set1_epi32(2);
         let r64 = _mm256_set1_epi16(64);
 
+        let y_perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let uv_shuf = _mm256_setr_epi8(
+            0, 1, 4, 5, 2, 3, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1,
+            0, 1, 4, 5, 2, 3, 6, 7, -1, -1, -1, -1, -1, -1, -1, -1,
+        );
+
         while x + 16 <= width {
-            let (te0, to0) = deinterleave_u16x16(top0.as_ptr().add(2 * x));
-            let (be0, bo0) = deinterleave_u16x16(bot0.as_ptr().add(2 * x));
+            let (te0, to0) = deinterleave_u16x16_lane(top0.as_ptr().add(2 * x));
+            let (be0, bo0) = deinterleave_u16x16_lane(bot0.as_ptr().add(2 * x));
             // Clamp to 4095 before `>> 4` so `_mm256_avg_epu16` keeps its `vpavgw` lowering and the
             // shifted 8-bit lanes stay in `0..=255` without a second `min(..., 255)`.
             let (r0_16, g0_16, b0_16) = match CFA {
@@ -680,8 +681,8 @@ unsafe fn quad_rgb_narrow_yuv_avx2_impl<const CFA: u8, const INTERLEAVED: bool>(
             let g0 = _mm256_srli_epi16::<4>(_mm256_min_epu16(g0_16, max4095));
             let b0 = _mm256_srli_epi16::<4>(_mm256_min_epu16(b0_16, max4095));
 
-            let (te1, to1) = deinterleave_u16x16(top1.as_ptr().add(2 * x));
-            let (be1, bo1) = deinterleave_u16x16(bot1.as_ptr().add(2 * x));
+            let (te1, to1) = deinterleave_u16x16_lane(top1.as_ptr().add(2 * x));
+            let (be1, bo1) = deinterleave_u16x16_lane(bot1.as_ptr().add(2 * x));
             let (r1_16, g1_16, b1_16) = match CFA {
                 0 => (te1, _mm256_avg_epu16(to1, be1), bo1),
                 1 => (bo1, _mm256_avg_epu16(to1, be1), te1),
@@ -694,7 +695,7 @@ unsafe fn quad_rgb_narrow_yuv_avx2_impl<const CFA: u8, const INTERLEAVED: bool>(
 
             let y0_16 = dot3::<__m256i>([r0, g0, b0], &ky, r128, y_off, false);
             let y1_16 = dot3::<__m256i>([r1, g1, b1], &ky, r128, y_off, false);
-            let y_pack = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(y0_16, y1_16));
+            let y_pack = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(y0_16, y1_16), y_perm);
             _mm_storeu_si128(y0.as_mut_ptr().add(x).cast(), _mm256_castsi256_si128(y_pack));
             _mm_storeu_si128(
                 y1.as_mut_ptr().add(x).cast(),
@@ -720,7 +721,7 @@ unsafe fn quad_rgb_narrow_yuv_avx2_impl<const CFA: u8, const INTERLEAVED: bool>(
             let bm_dup = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(bm32, bm32));
 
             let uv16 = dot3::<__m256i>([rm_dup, gm_dup, bm_dup], &kuv, r64, r128, true);
-            let uv_pack = _mm256_packus_epi16(uv16, uv16);
+            let uv_pack = _mm256_shuffle_epi8(_mm256_packus_epi16(uv16, uv16), uv_shuf);
             let cu = _mm256_castsi256_si128(uv_pack);
             let cv = _mm256_extracti128_si256::<1>(uv_pack);
             if INTERLEAVED {

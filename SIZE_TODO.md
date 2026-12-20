@@ -90,3 +90,34 @@ Branch: `dev`
   - `cargo test --locked -p styx-simd`: `75` passed + `1` policy (`0` failed); `--all-features`: `332` passed + `1` policy (`0` failed).
   - `cargo test --locked --workspace --doc --all-features`: all doctests passed (`0` failed).
   - `cargo nextest run --locked --workspace --all-features -j 3 --no-fail-fast`: `1,874` passed, `16` skipped, `1` failed (`styx-measure::all stall::a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames`, pre-existing on baseline).
+
+
+---
+
+## Round 3: Symbol Bloat Audit, Outlining & Clippy Cleanliness (2026-12-20)
+
+### Top Symbol Audit (`target/service/styx`, prior `Dec 18` build)
+- Total `.text`: `3,559,121 B` (`data`: `73,153 B`, `bss`: `3,720 B`).
+- Largest symbol buckets:
+  - `toml::de` (`ValueDeserializer` monomorphizations): **`517,231 B` (`663` symbols, `14.5%` of `.text`)** — primary future size target.
+  - `styx_orion`: `219,011 B` (`178` symbols).
+  - `curve25519` / `ed25519` / `sha2`: `95,849 B` (`54` symbols).
+  - `serde_json`: `76,078 B` (`192` symbols).
+  - `std::backtrace_rs`: `46,546 B` (`28` symbols).
+- Largest single functions: `styx_service::isp::run` (`48.6 KiB`), `styx_orion::bridge_cli::linux_main::run` (`30.9 KiB`), `styx_service::worker::run` (`30.4 KiB`), `styx_service::worker::pump_frames` (`29.4 KiB`), `<Agc as Algorithm>::process` (`25.7 KiB`).
+
+### Final `--profile service` ELF Sizes (HEAD `1084b44` + Round 3)
+| Artifact | File Size | `text` | `data` | `bss` | Notes |
+|---|---:|---:|---:|---:|---|
+| `target/service/styx` (default) | `3,784,352 B` | `3,700,271 B` | `79,225 B` | `3,952 B` | Rebuilt from `1084b44` (includes post-`Dec 18` `a805396` / `c3a2abf` changes + Round 3 SIMD/3A + cold `isp.rs` outlining) |
+| `target/service/styx-service` (default) | `2,906,328 B` | `2,833,462 B` | `68,033 B` | `1,296 B` | Rebuilt from `1084b44` + Round 3 |
+
+*(Prior on-disk `target/service/styx` was from `Dec 18 04:25`, before commits `a805396`, `c3a2abf`, `42a2170`, and `1084b44`.)*
+
+### Cleanliness Fixes
+- Outlined cold setup paths `Stage::open` and `change_outputs` with `#[inline(never)]` in `crates/out/service/src/isp.rs` (keeps hot `stage.frame` loop leaner without altering runtime speed).
+- Cleared all clippy warnings across `styx-simd`, `styx-aaa`, `styx-h264`, `styx-soft`, `styx-jpeg`, `styx-service`, `styx`, `styx-orion`, `styx-record`, `styx-tune`, `styx-preview`, and `styx-measure` (`--lib --bins`):
+  - `crates/core/simd/src/isp/post.rs:176` (`needless_range_loop`)
+  - `crates/algo/aaa/src/algos/alsc/adaptive.rs:968` (`manual_checked_ops`)
+  - `crates/out/orion/src/control/wire.rs:738` (`explicit_counter_loop`)
+- Verified `cargo check --locked -p styx-simd --no-default-features` passes cleanly.

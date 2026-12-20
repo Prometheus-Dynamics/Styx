@@ -101,3 +101,61 @@ Measured on `dev` (`x86_64` AVX2) before and after Round 2 commits using `cargo 
 - `cargo nextest run --locked --workspace --all-features -j 3 --no-fail-fast`: **1880 passed, 1 failed, 16 skipped** across 135 binaries (only failure: known pre-existing `styx-measure::all stall::a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames`).
 - `cargo test --locked --workspace --doc --all-features`: **passed** (0 failures).
 - `cargo check --locked -p styx-simd --no-default-features`: **passed**.
+
+
+---
+
+## Round 3: Competitive Speed, Accuracy, H.264/ISP SIMD & JPEG vs `libturbojpeg` (2026-12-20)
+
+Measured on `dev` (`x86_64`, AMD Ryzen 9 5900XT, AVX2) using `cargo run --release --locked -p styx-measure --example perf_bench`, `styx-fleet-bench --cpu-only --iters 30 --warmup 5`, and a standalone C benchmark against system `libturbojpeg` (`tjCompressFromYUV` / `tjDecompressToYUV2` / `tjDecompress2`) on identical synthetic NV12/I420 input (`q=70`).
+
+### Before vs. After Micro-Benchmarks (`perf_bench`, Round 3)
+
+| Benchmark | Before AVG (P50) | After AVG (P50) | Notes / Impact |
+|---|---:|---:|---|
+| `socket_fanout_3_readers` | 821.83 ns (300.00 ns) | 697.73 ns (260.00 ns) | `n=2000 drops=0` |
+| `preview_offer_120hz` | 222.58 ns (30.00 ns) | 169.62 ns (30.00 ns) | `n=1200 pub=154 cap=1102 rep=3` |
+| `preview_idle_0_watchers` | 27.68 ns (30.00 ns) | 26.54 ns (30.00 ns) | `n=1200 pub=0 off=1260 cap=0 rep=0` |
+| `simd_box2_nv12_1280x800` | 39.89 us (34.77 us) | 36.93 us (32.91 us) | `n=300 backend=x86-avx2` |
+| `jpeg_encode_nv12_640x400` | 555.02 us (527.26 us) | 492.07 us (482.81 us) | `bytes=102549 backend=x86-avx2` |
+| `jpeg_encode_nv12_1280x800` | 2148.42 us (2114.70 us) | 1987.49 us (1917.50 us) | `bytes=362987 backend=x86-avx2` |
+| `preview_yuyv_1280x800_to_640` | 737.95 us (705.66 us) | 704.06 us (690.82 us) | `n=70 pub=80` |
+| `aaa_bayer_stats_1280x800` | 202.25 us (195.13 us) | 187.04 us (175.27 us) | Reverted 128-bin stack hist zero/merge regression (`[u64; 64]` retained) |
+| `aaa_awb_alsc_step` | 789.48 us (772.74 us) | 714.05 us (688.00 us) | **-9.6% AVG / -10.9% P50** (pre-transposed 4×4 diagonal blocks + AVX2 `relax_diff_avx2`) |
+| `simd_rotate90_nv12_1280x800` | 93.10 us (88.69 us) | 88.87 us (83.02 us) | `n=200 r8+rgb565` |
+| `simd_rotate180_nv12_1280x800` | 39.25 us (34.40 us) | 38.51 us (31.42 us) | `n=200 r8+rgb565` |
+| `soft_isp_raw10_nv12_half` | 235.27 us (221.45 us) | 207.83 us (196.41 us) | **-11.7% AVG / -11.3% P50** (`deinterleave_u16x16_lane` cuts cross-lane `vpermq`) |
+| `soft_isp_mono_u8_luma_1280x800` | 24.44 us (23.36 us) | 24.97 us (23.43 us) | `n=150 full+stats` |
+| `control_list_new_conn` | 52.36 us (45.14 us) | 36.55 us (31.80 us) | `n=200` |
+| `sim_120hz_interframe_gap` | 8325.18 us (8106.99 us) | 8333.07 us (8702.65 us) | `n=200 list_polls=37009` |
+
+### Before vs. After `styx-fleet-bench --cpu-only` (Round 3)
+
+| Benchmark | Before Median (FPS) | After Median (FPS) | Speedup / Notes |
+|---|---:|---:|---|
+| `soft_a7s_raw8_nv12_full` (`640x480`) | 0.661 ms (1513.0) | 0.668 ms (1496.1) | `verify=bit_exact` |
+| `soft_a7s_raw8_nv12_half` (`320x240`) | 0.397 ms (2517.8) | 0.369 ms (2709.9) | **-7.1%**, `verify=bit_exact` |
+| `soft_raze_raw10_nv12_full` (`1280x800`) | 2.175 ms (459.7) | 2.064 ms (484.6) | **-5.1%**, `verify=bit_exact` |
+| `soft_raze_raw10_nv12_half` (`640x400`) | 1.149 ms (870.3) | 1.090 ms (917.6) | **-5.1%**, `verify=bit_exact` (reverted x86 `quad_rgb_lut_yuv_avx2` after 1.45× store-forwarding regression) |
+| `soft_raze_raw10_grey_full` (`1280x800`) | 1.248 ms (801.4) | 1.259 ms (794.6) | `verify=bit_exact` |
+| `jpeg_nv12_640x480` (`q=75`) | 0.577 ms (1732.8) | 0.562 ms (1779.7) | `out_kb=109.3 backend=X86Avx2` |
+| `jpeg_nv12_1280x800` (`q=75`) | 2.019 ms (495.4) | 2.075 ms (481.8) | `out_kb=363.7 backend=X86Avx2` |
+| `h264_sw_640x480` (`qp=28, gop=30`) | 22.396 ms (44.7) | **5.254 ms (190.3)** | **4.26× faster (-76.5%)**, `min 7.795 → 2.564 ms`, `annexb_ok` |
+| `h264_sw_1280x800` (`qp=28, gop=30`) | 79.365 ms (12.6) | **17.519 ms (57.1)** | **4.53× faster (-77.9%)**, `min 24.317 → 10.387 ms`, `annexb_ok` |
+
+### Styx JPEG Encode vs. System `libturbojpeg` (Same Synthetic Image, `q=70`)
+
+| Resolution | Styx AVG (P50) | `libturbojpeg` ACCURATE AVG (P50) | `libturbojpeg` FAST AVG (P50) | Result |
+|---|---:|---:|---:|---|
+| `640x400 q=70` | **492.07 us (482.81 us)** (`102,549 B`) | 620.67 us (610.17 us) (`102,409 B`) | 620.96 us (607.43 us) (`102,269 B`) | **Styx 1.26× faster (-20.7%)** |
+| `1280x800 q=70` | **1987.49 us (1917.50 us)** (`362,987 B`) | 2793.62 us (2738.61 us) (`361,691 B`) | 2744.73 us (2651.60 us) (`360,969 B`) | **Styx 1.38–1.41× faster (-27.6% to -28.9%)** |
+
+`libturbojpeg` decode reference (`q=70`): `640x400` `dec_yuv` 830.12 us / `dec_rgb` 939.74 us; `1280x800` `dec_yuv` 3483.53 us / `dec_rgb` 3610.32 us.
+
+### Round 3 Changes & Verification
+- **`styx-simd` (`crates/core/simd/src/x86/h264.rs`, `src/h264.rs`, `src/h264/hpel.rs`, `src/h264_tests.rs`)**: Added bit-exact x86 SSE2 (`sad16`, `avg16`) and AVX2 (`hpel_h`, `hpel_v`, `hpel_j`, `residual_quant`, `recon` with exact row-then-column IDCT order) leaves and wired `full_search` to `sad16`.
+- **`styx-simd` (`crates/core/simd/src/isp/x86/color.rs`)**: Replaced `deinterleave_u16x16` cross-lane `vpermq` shuffles in `quad_rgb_narrow_yuv_avx2_impl` with lane-local `deinterleave_u16x16_lane` + single `vpermd`/`vpshufb` restores.
+- **`styx-aaa` (`crates/algo/aaa/src/algos/alsc/adaptive.rs`)**: Pre-transposed 4×4 diagonal matrix blocks (`fwd_blocks`, `bwd_blocks`) in `Workspace` once per solve (removing 12 shuffle/permute ops per inner wavefront column across 80 iterations) and vectorized SOR relaxation + max-diff with AVX2 `relax_diff_avx2` (bit-identical to scalar; `matches_the_original_iterations` `< 1e-12`).
+- **Cleanliness**: Fixed `clippy::needless_range_loop` in `crates/core/simd/src/isp/post.rs`, `clippy::manual_checked_ops` in `crates/algo/aaa/src/algos/alsc/adaptive.rs`, and `clippy::explicit_counter_loop` in `crates/out/orion/src/control/wire.rs`; outlined cold `Stage::open` and `change_outputs` in `crates/out/service/src/isp.rs`.
+- **Reverted experiments**: x86 `quad_rgb_lut_yuv_avx2` (store-forwarding regression on `soft_raze_raw10_nv12_half`: 1.04 ms → 1.50 ms min) and 128-bin `hist_b` split in `raw_stats.rs` (200 KiB/frame zero+merge regression).
+- **Tests**: `cargo test --locked --workspace --no-fail-fast` passed across all crates & doctests except known pre-existing `styx-measure::all stall::a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames` and 6 `styx-service::all` tests sharing process-global state under threaded `cargo test` (all 6/6 verified passing when run process-isolated, including `steady::the_frame_path_allocates_and_copies_nothing_in_steady_state` and `aaa::the_3a_loop_on_the_simulated_camera`). `cargo check --locked -p styx-simd --no-default-features` passed.

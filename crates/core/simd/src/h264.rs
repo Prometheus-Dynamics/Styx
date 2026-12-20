@@ -85,6 +85,11 @@ pub fn quant1(c: i32, mf: i32, f: i32, qbits: u32) -> i32 {
 /// SAD of two 16x16 blocks (rows `a_stride` and `b_stride` apart).
 pub fn sad16(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> u32 {
     assert!(a.len() >= 15 * a_stride + 16 && b.len() >= 15 * b_stride + 16);
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if super::vector_enabled() && super::X86FeatureSet::detect().sse2 {
+        // SAFETY: SSE2 support was verified and lengths were asserted above.
+        return unsafe { super::x86::h264::sad16_sse2(a, a_stride, b, b_stride) };
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if let Some(s) = super::rvv::h264::sad16(a, a_stride, b, b_stride) {
         return s;
@@ -133,6 +138,24 @@ pub fn residual_quant(
     check_grid(pred, pred_stride, grid);
     let n = grid.0 * grid.1;
     assert!(dc.len() >= n && levels.len() >= n && (15..=23).contains(&q.qbits));
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if super::vector_enabled() && super::X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 support was verified, `check_grid` passed, and lengths were asserted above.
+        unsafe {
+            super::x86::h264::residual_quant_avx2(
+                src,
+                src_stride,
+                pred,
+                pred_stride,
+                grid,
+                q,
+                ac_only,
+                dc,
+                levels,
+            );
+        }
+        return SimdBackend::X86Avx2;
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if let Some(b) = super::rvv::h264::residual_quant(
         src,
@@ -210,6 +233,23 @@ pub fn recon(
     check_grid(dst, dst_stride, grid);
     let n = grid.0 * grid.1;
     assert!(levels.len() >= n && dc.is_none_or(|d| d.len() >= n));
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if super::vector_enabled() && super::X86FeatureSet::detect().avx2 {
+        // SAFETY: AVX2 support was verified, `check_grid` passed, and lengths were asserted above.
+        unsafe {
+            super::x86::h264::recon_avx2(
+                levels,
+                scale,
+                dc,
+                pred,
+                pred_stride,
+                dst,
+                dst_stride,
+                grid,
+            );
+        }
+        return SimdBackend::X86Avx2;
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if let Some(b) =
         super::rvv::h264::recon(levels, scale, dc, pred, pred_stride, dst, dst_stride, grid)
@@ -273,7 +313,7 @@ pub fn full_search(
         if rx < 0 || ry < 0 || rx + 16 > w as i32 || ry + 16 > h as i32 {
             continue;
         }
-        let sad = sad16_scalar(
+        let sad = sad16(
             &cur[y0 as usize * w + x0 as usize..],
             w,
             &reference[ry as usize * w + rx as usize..],

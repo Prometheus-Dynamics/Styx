@@ -10,6 +10,15 @@ use super::super::SimdBackend;
 pub fn hpel_h(src: &[u8], sums: &mut [i16], half: &mut [u8]) -> SimdBackend {
     let n = sums.len();
     assert!(src.len() >= n + 5 && half.len() >= n);
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled() && crate::X86FeatureSet::detect().avx2 && n >= 16 {
+        // SAFETY: AVX2 support verified and slice lengths asserted above.
+        let done = unsafe { crate::x86::h264::hpel_h_avx2(src, sums, half) };
+        if done < n {
+            hpel_h_scalar(&src[done..], &mut sums[done..], &mut half[done..]);
+        }
+        return SimdBackend::X86Avx2;
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if super::super::rvv::h264_hpel::hpel_h(src, sums, half) {
         return SimdBackend::Rvv;
@@ -32,6 +41,15 @@ pub fn hpel_h_scalar(src: &[u8], sums: &mut [i16], half: &mut [u8]) {
 /// clipped as [`hpel_h`]'s. Each row holds at least `out.len()` samples.
 pub fn hpel_v(rows: [&[u8]; 6], out: &mut [u8]) -> SimdBackend {
     assert!(rows.iter().all(|r| r.len() >= out.len()));
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled() && crate::X86FeatureSet::detect().avx2 && out.len() >= 16 {
+        // SAFETY: AVX2 support verified and slice lengths asserted above.
+        let done = unsafe { crate::x86::h264::hpel_v_avx2(rows, out) };
+        if done < out.len() {
+            hpel_v_scalar(rows.map(|r| &r[done..]), &mut out[done..]);
+        }
+        return SimdBackend::X86Avx2;
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if super::super::rvv::h264_hpel::hpel_v(rows, out) {
         return SimdBackend::Rvv;
@@ -53,6 +71,15 @@ pub fn hpel_v_scalar(rows: [&[u8]; 6], out: &mut [u8]) {
 /// `clip((sum + 512) >> 10)`. Each row holds at least `out.len()` sums.
 pub fn hpel_j(rows: [&[i16]; 6], out: &mut [u8]) -> SimdBackend {
     assert!(rows.iter().all(|r| r.len() >= out.len()));
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled() && crate::X86FeatureSet::detect().avx2 && out.len() >= 16 {
+        // SAFETY: AVX2 support verified and slice lengths asserted above.
+        let done = unsafe { crate::x86::h264::hpel_j_avx2(rows, out) };
+        if done < out.len() {
+            hpel_j_scalar(rows.map(|r| &r[done..]), &mut out[done..]);
+        }
+        return SimdBackend::X86Avx2;
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if super::super::rvv::h264_hpel::hpel_j(rows, out) {
         return SimdBackend::Rvv;
@@ -80,6 +107,12 @@ pub fn avg16(
     out: &mut [u8; 256],
 ) -> SimdBackend {
     assert!(a.len() >= 15 * a_stride + 16 && b.len() >= 15 * b_stride + 16);
+    #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+    if crate::vector_enabled() && crate::X86FeatureSet::detect().sse2 {
+        // SAFETY: SSE2 support verified and slice lengths asserted above.
+        unsafe { crate::x86::h264::avg16_sse2(a, a_stride, b, b_stride, out) };
+        return SimdBackend::X86Sse2;
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if super::super::rvv::h264_hpel::avg16(a, a_stride, b, b_stride, out) {
         return SimdBackend::Rvv;

@@ -7,12 +7,34 @@ use super::h264::*;
 use std::vec::Vec;
 
 /// The backend a dispatcher should report here: RVV wherever the target is riscv64 (the
-/// tests run under QEMU with vectors), scalar elsewhere.
+/// tests run under QEMU with vectors), AVX2 on x86/x86_64 with `x86`, scalar elsewhere.
 fn expected() -> SimdBackend {
     if cfg!(all(feature = "rvv", target_arch = "riscv64")) {
         SimdBackend::Rvv
+    } else if cfg!(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))
+        && crate::X86FeatureSet::detect().avx2
+    {
+        SimdBackend::X86Avx2
     } else {
         SimdBackend::Scalar
+    }
+}
+
+fn expected_hpel(n: usize) -> SimdBackend {
+    if cfg!(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64"))) && n < 16 {
+        SimdBackend::Scalar
+    } else {
+        expected()
+    }
+}
+
+fn expected_avg16() -> SimdBackend {
+    if cfg!(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))
+        && crate::X86FeatureSet::detect().sse2
+    {
+        SimdBackend::X86Sse2
+    } else {
+        expected()
     }
 }
 
@@ -209,7 +231,7 @@ fn half_pel_filters_match_the_oracle() {
             }
             let (mut s, mut h) = (vec![7i16; n + 1], vec![7u8; n + 1]);
             let (mut s2, mut h2) = (s.clone(), h.clone());
-            assert_eq!(hpel_h(&src, &mut s[..n], &mut h[..n]), expected());
+            assert_eq!(hpel_h(&src, &mut s[..n], &mut h[..n]), expected_hpel(n));
             hpel_h_scalar(&src, &mut s2[..n], &mut h2[..n]);
             assert_eq!((&s, &h), (&s2, &h2), "h n {n}");
             assert_eq!((s[n], h[n]), (7, 7), "guard");
@@ -228,7 +250,7 @@ fn half_pel_filters_match_the_oracle() {
                 .collect();
             let rows: [&[u8]; 6] = core::array::from_fn(|k| &rows[k][..]);
             let (mut o, mut o2) = (vec![7u8; n + 1], vec![7u8; n + 1]);
-            assert_eq!(hpel_v(rows, &mut o[..n]), expected());
+            assert_eq!(hpel_v(rows, &mut o[..n]), expected_hpel(n));
             hpel_v_scalar(rows, &mut o2[..n]);
             assert_eq!(o, o2, "v n {n}");
 
@@ -250,7 +272,7 @@ fn half_pel_filters_match_the_oracle() {
                 .collect();
             let rows: [&[i16]; 6] = core::array::from_fn(|k| &sums[k][..]);
             let (mut o, mut o2) = (vec![7u8; n + 1], vec![7u8; n + 1]);
-            assert_eq!(hpel_j(rows, &mut o[..n]), expected());
+            assert_eq!(hpel_j(rows, &mut o[..n]), expected_hpel(n));
             hpel_j_scalar(rows, &mut o2[..n]);
             assert_eq!(o, o2, "j n {n}");
             assert_eq!(o[n], 7, "guard");
@@ -263,7 +285,7 @@ fn avg16_matches_the_oracle() {
     for (sa, sb) in [(16, 16), (21, 40)] {
         let (a, b) = (bytes(15 * sa + 16, 3), bytes(15 * sb + 16, 4));
         let (mut o, mut o2) = ([0u8; 256], [0u8; 256]);
-        assert_eq!(avg16(&a, sa, &b, sb, &mut o), expected());
+        assert_eq!(avg16(&a, sa, &b, sb, &mut o), expected_avg16());
         avg16_scalar(&a, sa, &b, sb, &mut o2);
         assert_eq!(o, o2);
     }

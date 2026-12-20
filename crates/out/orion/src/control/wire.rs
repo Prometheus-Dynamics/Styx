@@ -734,11 +734,7 @@ fn resource_name_matches(resource: &str, camera_id: &str) -> bool {
         return false;
     };
     let mut rest_bytes = rest.bytes();
-    let mut len = 0usize;
-    for ch in camera_id.chars() {
-        if len >= MAX_SUFFIX {
-            break;
-        }
+    for ch in camera_id.chars().take(MAX_SUFFIX) {
         let b = if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':') {
             ch as u8
         } else {
@@ -747,7 +743,6 @@ fn resource_name_matches(resource: &str, camera_id: &str) -> bool {
         if rest_bytes.next() != Some(b) {
             return false;
         }
-        len += 1;
     }
     rest_bytes.next().is_none()
 }

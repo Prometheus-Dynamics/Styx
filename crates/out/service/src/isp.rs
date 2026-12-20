@@ -748,6 +748,7 @@ fn check_outputs(plan: &IspPlan, raw: &MediaFormat, stage: Option<&Stage>) -> Re
 /// ([`LiveIsp::set_outputs`]), not opened again. The 3A loop, the ISP settings and the raw stream
 /// are the stage's and carry on. Outputs the back end does not take leave the outputs before.
 /// The answer line, or why not.
+#[inline(never)]
 pub(super) fn change_outputs(
     ctx: &Context<'_>,
     stage: &mut Option<Stage>,
@@ -1547,6 +1548,7 @@ fn stall_report(into: &std::sync::Arc<std::sync::Mutex<Option<String>>>) -> styx
 
 impl Stage {
     /// Sets the ISP up for frames like `raw`, or says why there is no processed stream.
+    #[inline(never)]
     pub(super) fn open(
         ctx: &Context<'_>,
         plan: IspPlan,

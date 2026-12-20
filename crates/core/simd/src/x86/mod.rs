@@ -1,6 +1,7 @@
 //! x86 leaves, chosen per call from the CPU's features (AVX2, then SSSE3, then SSE2). Each
 //! returns the pixels it handled; the dispatcher finishes the row with the scalar kernel.
 
+pub(super) mod h264;
 pub(super) mod jfif;
 pub(super) mod jpeg;
 pub(super) mod rows;

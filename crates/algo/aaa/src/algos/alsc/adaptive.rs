@@ -43,6 +43,10 @@ pub(super) struct Workspace {
     cb: Vec<f64>,
     weights: Vec<[f64; 4]>,
     matrix: Vec<[f64; 4]>,
+    #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+    fwd_blocks: Vec<[[f64; 4]; 4]>,
+    #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+    bwd_blocks: Vec<[[f64; 4]; 4]>,
     old: Vec<f64>,
 }
 
@@ -410,15 +414,75 @@ fn backward_block4(
 }
 
 #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+/// Pre-transposes 4-row diagonal matrix blocks for `forward_block4_avx2` and
+/// `backward_block4_avx2` once per solve, removing 12 shuffle/permute ops per column from the
+/// 80-iteration Gauss-Seidel inner loop.
+fn pack_diag_blocks_x86(
+    m: &[[f64; 4]],
+    w: usize,
+    h: usize,
+    fwd: &mut Vec<[[f64; 4]; 4]>,
+    bwd: &mut Vec<[[f64; 4]; 4]>,
+) {
+    fwd.clear();
+    bwd.clear();
+    if w < 5 || h < 6 || m.len() != w * h {
+        return;
+    }
+    let diag_w = w - 5;
+    if diag_w == 0 {
+        return;
+    }
+    let transpose4 = |a: [f64; 4], b: [f64; 4], c: [f64; 4], d: [f64; 4]| -> [[f64; 4]; 4] {
+        [
+            [a[0], b[0], c[0], d[0]],
+            [a[1], b[1], c[1], d[1]],
+            [a[2], b[2], c[2], d[2]],
+            [a[3], b[3], c[3], d[3]],
+        ]
+    };
+
+    let n_blocks = (h - 2) / 4;
+    fwd.reserve(n_blocks * diag_w);
+    bwd.reserve(n_blocks * diag_w);
+
+    let mut y = 1;
+    while y + 3 < h - 1 {
+        let m0 = &m[y * w..(y + 1) * w];
+        let m1 = &m[(y + 1) * w..(y + 2) * w];
+        let m2 = &m[(y + 2) * w..(y + 3) * w];
+        let m3 = &m[(y + 3) * w..(y + 4) * w];
+        for x in 4..(w - 1) {
+            fwd.push(transpose4(m0[x], m1[x - 1], m2[x - 2], m3[x - 3]));
+        }
+        y += 4;
+    }
+
+    let mut yb = h - 1;
+    while yb >= 5 {
+        let y0 = yb - 4;
+        let m0 = &m[y0 * w..(y0 + 1) * w];
+        let m1 = &m[(y0 + 1) * w..(y0 + 2) * w];
+        let m2 = &m[(y0 + 2) * w..(y0 + 3) * w];
+        let m3 = &m[(y0 + 3) * w..(y0 + 4) * w];
+        for x in (1..(w - 4)).rev() {
+            bwd.push(transpose4(m3[x], m2[x + 1], m1[x + 2], m0[x + 3]));
+        }
+        yb -= 4;
+    }
+}
+
+#[cfg(all(feature = "std-core", target_arch = "x86_64"))]
 /// AVX2 4-row forward wavefront (`w >= 5`), bit-identical to [`forward_block4`].
 ///
 /// # Safety
 /// Caller must ensure `w >= 5`, slices each have length `>= w`, `m.len() >= (y0 + 4) * w`,
-/// and AVX2 is supported on the current CPU.
+/// `packed.len() == w - 5`, and AVX2 is supported on the current CPU.
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn forward_block4_avx2(
     m: &[[f64; 4]],
+    packed: &[[[f64; 4]; 4]],
     top: &[f64],
     r0: &mut [f64],
     r1: &mut [f64],
@@ -478,22 +542,15 @@ unsafe fn forward_block4_avx2(
     let hi_v = _mm256_set1_pd(hi);
     let mut l_vec = _mm256_setr_pd(l0, l1, l2, l3);
 
-    for x in 4..(w - 1) {
-        // SAFETY: `4 <= x < w - 1`, so `x`, `x - 1`, `x - 2`, `x - 3`, `x + 1` are all `< w`.
+    for (x, p) in (4..(w - 1)).zip(packed.iter()) {
+        // SAFETY: `4 <= x < w - 1`, so `x`, `x - 1`, `x - 2`, `x - 3`, `x + 1` are all `< w`,
+        // and `p` points to four contiguous `[f64; 4]` vectors.
         unsafe {
-            let a = _mm256_loadu_pd(m0.as_ptr().add(x).cast::<f64>());
-            let b = _mm256_loadu_pd(m1.as_ptr().add(x - 1).cast::<f64>());
-            let c = _mm256_loadu_pd(m2.as_ptr().add(x - 2).cast::<f64>());
-            let d = _mm256_loadu_pd(m3.as_ptr().add(x - 3).cast::<f64>());
-
-            let t0 = _mm256_unpacklo_pd(a, b);
-            let t1 = _mm256_unpackhi_pd(a, b);
-            let t2 = _mm256_unpacklo_pd(c, d);
-            let t3 = _mm256_unpackhi_pd(c, d);
-            let mt = _mm256_permute2f128_pd::<0x20>(t0, t2);
-            let mb = _mm256_permute2f128_pd::<0x31>(t0, t2);
-            let mr = _mm256_permute2f128_pd::<0x20>(t1, t3);
-            let ml = _mm256_permute2f128_pd::<0x31>(t1, t3);
+            let ptr = p.as_ptr().cast::<f64>();
+            let mt = _mm256_loadu_pd(ptr);
+            let mr = _mm256_loadu_pd(ptr.add(4));
+            let mb = _mm256_loadu_pd(ptr.add(8));
+            let ml = _mm256_loadu_pd(ptr.add(12));
 
             let top_b = _mm256_broadcast_sd(top.get_unchecked(x));
             let t_vec = _mm256_blend_pd::<0x1>(_mm256_permute4x64_pd::<0x90>(l_vec), top_b);
@@ -553,11 +610,12 @@ unsafe fn forward_block4_avx2(
 ///
 /// # Safety
 /// Caller must ensure `w >= 5`, slices each have length `>= w`, `m.len() >= (y0 + 4) * w`,
-/// and AVX2 is supported on the current CPU.
+/// `packed.len() == w - 5`, and AVX2 is supported on the current CPU.
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn backward_block4_avx2(
     m: &[[f64; 4]],
+    packed: &[[[f64; 4]; 4]],
     top: &[f64],
     r0: &mut [f64],
     r1: &mut [f64],
@@ -617,22 +675,15 @@ unsafe fn backward_block4_avx2(
     let hi_v = _mm256_set1_pd(hi);
     let mut rgt_vec = _mm256_setr_pd(rgt3, rgt2, rgt1, rgt0);
 
-    for x in (1..(w - 4)).rev() {
-        // SAFETY: `1 <= x < w - 4`, so `x - 1` .. `x + 3` are all within `0..w`.
+    for (x, p) in (1..(w - 4)).rev().zip(packed.iter()) {
+        // SAFETY: `1 <= x < w - 4`, so `x - 1` .. `x + 3` are all within `0..w`, and `p` points
+        // to four contiguous `[f64; 4]` vectors.
         unsafe {
-            let a = _mm256_loadu_pd(m3.as_ptr().add(x).cast::<f64>());
-            let b = _mm256_loadu_pd(m2.as_ptr().add(x + 1).cast::<f64>());
-            let c = _mm256_loadu_pd(m1.as_ptr().add(x + 2).cast::<f64>());
-            let d = _mm256_loadu_pd(m0.as_ptr().add(x + 3).cast::<f64>());
-
-            let t0 = _mm256_unpacklo_pd(a, b);
-            let t1 = _mm256_unpackhi_pd(a, b);
-            let t2 = _mm256_unpacklo_pd(c, d);
-            let t3 = _mm256_unpackhi_pd(c, d);
-            let mt = _mm256_permute2f128_pd::<0x20>(t0, t2);
-            let mb = _mm256_permute2f128_pd::<0x31>(t0, t2);
-            let mr = _mm256_permute2f128_pd::<0x20>(t1, t3);
-            let ml = _mm256_permute2f128_pd::<0x31>(t1, t3);
+            let ptr = p.as_ptr().cast::<f64>();
+            let mt = _mm256_loadu_pd(ptr);
+            let mr = _mm256_loadu_pd(ptr.add(4));
+            let mb = _mm256_loadu_pd(ptr.add(8));
+            let ml = _mm256_loadu_pd(ptr.add(12));
 
             let bot_b = _mm256_broadcast_sd(bot.get_unchecked(x));
             let b_vec = _mm256_blend_pd::<0x1>(_mm256_permute4x64_pd::<0x90>(rgt_vec), bot_b);
@@ -687,17 +738,60 @@ unsafe fn backward_block4_avx2(
     r0[0] = left_edge(m0[0], top[0], rgt0, r1[0]);
 }
 
+#[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+/// AVX2 SOR relaxation + max-abs-diff epilogue, bit-identical to the scalar loop.
+///
+/// # Safety
+/// Caller must ensure `l.len() == old.len()` and AVX2 is supported on the current CPU.
+#[target_feature(enable = "avx2")]
+unsafe fn relax_diff_avx2(l: &mut [f64], old: &[f64], omega: f64) -> f64 {
+    use core::arch::x86_64::*;
+
+    let n = l.len();
+    let n4 = n / 4;
+    let omega_v = _mm256_set1_pd(omega);
+    let abs_mask = _mm256_set1_pd(f64::from_bits(0x7FFF_FFFF_FFFF_FFFF));
+    let mut best_v = _mm256_setzero_pd();
+    let lp = l.as_mut_ptr();
+    let op = old.as_ptr();
+    for i in 0..n4 {
+        // SAFETY: `i < n / 4` keeps 4 `f64`s in bounds of both `l` and `old`.
+        unsafe {
+            let v = _mm256_loadu_pd(lp.add(i * 4));
+            let o = _mm256_loadu_pd(op.add(i * 4));
+            let nv = _mm256_add_pd(o, _mm256_mul_pd(_mm256_sub_pd(v, o), omega_v));
+            _mm256_storeu_pd(lp.add(i * 4), nv);
+            let diff = _mm256_and_pd(_mm256_sub_pd(nv, o), abs_mask);
+            best_v = _mm256_max_pd(best_v, diff);
+        }
+    }
+    let mut lanes = [0.0f64; 4];
+    // SAFETY: `lanes` is 32 bytes on the stack.
+    unsafe { _mm256_storeu_pd(lanes.as_mut_ptr(), best_v) };
+    let mut best_abs = lanes[0].max(lanes[1]).max(lanes[2]).max(lanes[3]);
+    for (v, &o) in l[n4 * 4..].iter_mut().zip(&old[n4 * 4..]) {
+        let nv = o + (*v - o) * omega;
+        *v = nv;
+        best_abs = best_abs.max((nv - o).abs());
+    }
+    best_abs
+}
+
 /// A forward and a backward Gauss-Seidel sweep with over-relaxation; returns the largest
 /// absolute change.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn sweep<const AVX2: bool>(
     m: &[[f64; 4]],
+    fwd_blocks: &[[[f64; 4]; 4]],
+    bwd_blocks: &[[[f64; 4]; 4]],
     omega: f64,
     l: &mut [f64],
     old: &mut [f64],
     w: usize,
     bound: f64,
 ) -> f64 {
+    let _ = (fwd_blocks, bwd_blocks);
     let (lo, hi) = (1.0 - bound, 1.0 + bound);
     old.copy_from_slice(l);
     let n = l.len();
@@ -708,7 +802,10 @@ fn sweep<const AVX2: bool>(
             l[i] = zone(i, m, l, w).clamp(lo, hi);
         }
         let mut y = 1;
+        #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+        let mut fb = 0usize;
         if w >= 5 {
+            let diag_w = w - 5;
             while y + 3 < h - 1 {
                 let (_, rest) = l.split_at_mut((y - 1) * w);
                 let (top, rest) = rest.split_at_mut(w);
@@ -717,15 +814,31 @@ fn sweep<const AVX2: bool>(
                 let (r2, rest) = rest.split_at_mut(w);
                 let (r3, bot) = rest.split_at_mut(w);
                 #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
-                if AVX2 {
+                if AVX2 && diag_w > 0 {
                     // SAFETY: `AVX2` is only true when invoked from `iterate_avx2` after
-                    // checking `is_x86_feature_detected!("avx2")`, `w >= 5`, and `y + 3 < h - 1`.
+                    // checking `is_x86_feature_detected!("avx2")`, `w >= 5`, and `y + 3 < h - 1`,
+                    // and `pack_diag_blocks_x86` populated `fwd_blocks` with `diag_w` entries per block.
                     unsafe {
-                        forward_block4_avx2(m, top, r0, r1, r2, r3, bot, w, y, lo, hi);
+                        forward_block4_avx2(
+                            m,
+                            &fwd_blocks[fb..fb + diag_w],
+                            top,
+                            r0,
+                            r1,
+                            r2,
+                            r3,
+                            bot,
+                            w,
+                            y,
+                            lo,
+                            hi,
+                        );
                     }
+                    fb += diag_w;
                     y += 4;
                     continue;
                 }
+                let _ = diag_w;
                 forward_block4(m, top, r0, r1, r2, r3, bot, w, y, lo, hi);
                 y += 4;
             }
@@ -753,7 +866,10 @@ fn sweep<const AVX2: bool>(
             l[i] = zone(i, m, l, w).clamp(lo, hi);
         }
         let mut yb = h - 1;
+        #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+        let mut bb = 0usize;
         if w >= 5 {
+            let diag_w = w - 5;
             while yb >= 5 {
                 let y0 = yb - 4;
                 let (_, rest) = l.split_at_mut((y0 - 1) * w);
@@ -763,15 +879,31 @@ fn sweep<const AVX2: bool>(
                 let (r2, rest) = rest.split_at_mut(w);
                 let (r3, bot) = rest.split_at_mut(w);
                 #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
-                if AVX2 {
+                if AVX2 && diag_w > 0 {
                     // SAFETY: `AVX2` is only true when invoked from `iterate_avx2` after
-                    // checking `is_x86_feature_detected!("avx2")`, `w >= 5`, and `yb >= 5`.
+                    // checking `is_x86_feature_detected!("avx2")`, `w >= 5`, and `yb >= 5`,
+                    // and `pack_diag_blocks_x86` populated `bwd_blocks` with `diag_w` entries per block.
                     unsafe {
-                        backward_block4_avx2(m, top, r0, r1, r2, r3, bot, w, y0, lo, hi);
+                        backward_block4_avx2(
+                            m,
+                            &bwd_blocks[bb..bb + diag_w],
+                            top,
+                            r0,
+                            r1,
+                            r2,
+                            r3,
+                            bot,
+                            w,
+                            y0,
+                            lo,
+                            hi,
+                        );
                     }
+                    bb += diag_w;
                     yb -= 4;
                     continue;
                 }
+                let _ = diag_w;
                 backward_block4(m, top, r0, r1, r2, r3, bot, w, y0, lo, hi);
                 yb -= 4;
             }
@@ -802,6 +934,12 @@ fn sweep<const AVX2: bool>(
             l[i] = zone(i, m, l, w).clamp(lo, hi);
         }
     }
+    #[cfg(all(feature = "std-core", target_arch = "x86_64"))]
+    if AVX2 {
+        // SAFETY: `AVX2` is true only after checking `is_x86_feature_detected!("avx2")`, and
+        // `old.copy_from_slice(l)` guarantees equal lengths.
+        return unsafe { relax_diff_avx2(l, old, omega) };
+    }
     let mut best_abs = 0.0f64;
     for (v, &o) in l.iter_mut().zip(old.iter()) {
         let nv = o + (*v - o) * omega;
@@ -827,10 +965,22 @@ unsafe fn iterate_avx2(
 ) -> u32 {
     weights_into(&mut ws.weights, c, w, sigma);
     matrix_into(&mut ws.matrix, c, &ws.weights, w);
+    let h = c.len().checked_div(w).unwrap_or(0);
+    pack_diag_blocks_x86(&ws.matrix, w, h, &mut ws.fwd_blocks, &mut ws.bwd_blocks);
     ws.old.clear();
     ws.old.resize(lambda.len(), 0.0);
     for i in 0..s.n_iter {
-        if sweep::<true>(&ws.matrix, s.omega, lambda, &mut ws.old, w, s.lambda_bound) < s.threshold {
+        if sweep::<true>(
+            &ws.matrix,
+            &ws.fwd_blocks,
+            &ws.bwd_blocks,
+            s.omega,
+            lambda,
+            &mut ws.old,
+            w,
+            s.lambda_bound,
+        ) < s.threshold
+        {
             return i + 1;
         }
     }
@@ -855,7 +1005,17 @@ fn iterate(
     ws.old.clear();
     ws.old.resize(lambda.len(), 0.0);
     for i in 0..s.n_iter {
-        if sweep::<false>(&ws.matrix, s.omega, lambda, &mut ws.old, w, s.lambda_bound) < s.threshold {
+        if sweep::<false>(
+            &ws.matrix,
+            &[],
+            &[],
+            s.omega,
+            lambda,
+            &mut ws.old,
+            w,
+            s.lambda_bound,
+        ) < s.threshold
+        {
             return i + 1;
         }
     }
