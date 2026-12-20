@@ -11,7 +11,7 @@ layout(constant_id = 6) const uint SPEC_LOCAL_BINS = 1024u;
 layout(constant_id = 7) const uint SPEC_USE_LOCAL_HIST = 1u;
 
 const uint WS = 128u;
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 // Per zone: R, G, B and luma sums as (low, high) words, the count, one word of padding; then
 // the histogram.
@@ -29,25 +29,13 @@ shared uint red_l[WS];
 shared uint red_c[WS];
 shared uint red_hi[4];
 
-void fold_all(
-    inout uint r_lo, inout uint r_hi, inout uint rs,
-    inout uint g_lo, inout uint g_hi, inout uint gs,
-    inout uint b_lo, inout uint b_hi, inout uint bs,
-    inout uint l_lo, inout uint l_hi, inout uint ls
-) {
-    uint n;
-    n = r_lo + rs; if (n < r_lo) r_hi++; r_lo = n; rs = 0u;
-    n = g_lo + gs; if (n < g_lo) g_hi++; g_lo = n; gs = 0u;
-    n = b_lo + bs; if (n < b_lo) b_hi++; b_lo = n; bs = 0u;
-    n = l_lo + ls; if (n < l_lo) l_hi++; l_lo = n; ls = 0u;
-}
-
 void main() {
     uint i = gl_LocalInvocationIndex;
-    uint bins = P.bins;
-    bool local = SPEC_USE_LOCAL_HIST != 0u && bins <= SPEC_LOCAL_BINS;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    bool local = SPEC_USE_LOCAL_HIST != 0u && P.bins <= SPEC_LOCAL_BINS;
     if (local) {
-        for (uint b = i; b < bins; b += WS) {
+        for (uint b = i; b < P.bins; b += WS) {
             hist[b] = 0u;
         }
     }
@@ -65,223 +53,81 @@ void main() {
     // The first sampled row at or after r0.
     uint first = (r0 + row_step - 1u) / row_step * row_step;
     uint rows = first < r1 ? (r1 - first + row_step - 1u) / row_step : 0u;
-    uint cols = c1 - c0;
     uint h0 = P.zones_x * P.zones_y * ZONE_WORDS;
-    uint in_stride = P.in_stride;
-    uint sat = P.saturation;
     bool g_even = P.green_even[0] != 0u;
     bool top_red = P.x_is_red[0] != 0u;
 
-    uint bl00 = P.black[0], bl01 = P.black[1], bl10 = P.black[2], bl11 = P.black[3];
-    uint fg00 = P.flat_gain[0], fg01 = P.flat_gain[1], fg10 = P.flat_gain[2], fg11 = P.flat_gain[3];
     uint rs = 0u, gs = 0u, bs = 0u, ls = 0u, count = 0u;
-    uint r_lo = 0u, g_lo = 0u, b_lo = 0u, l_lo = 0u;
-    uint r_hi = 0u, g_hi = 0u, b_hi = 0u, l_hi = 0u;
 
-    if (SPEC_PACKING == PACK_RAW10) {
-        // Fast path: aligned pairs of quads (4 pixels wide) read 5 bytes/row via `raw10_group`
-        // instead of 6 bytes/row via `raw10_pair`. Flattened (r, p) iteration keeps all 128 lanes
-        // busy even when zone width < 128 quads, with one div/mod before the loop.
-        bool has_lead = (c0 & 1u) != 0u && cols > 0u;
-        bool has_trail = (c1 & 1u) != 0u && cols > (has_lead ? 1u : 0u);
-        uint c0_al = (c0 + 1u) & ~1u;
-        uint c1_al = c1 & ~1u;
-        uint pairs = c1_al > c0_al ? (c1_al - c0_al) >> 1 : 0u;
-        uint n_pairs = rows * pairs;
-
-        if (n_pairs > 0u && i < n_pairs) {
-            uint r = i / pairs;
-            uint p = i - r * pairs;
-            uint r_adv = WS / pairs;
-            uint p_adv = WS - r_adv * pairs;
-            uint prev_r = 0xFFFFFFFFu;
-            uint base0 = 0u, base1 = 0u;
-            uint ra0 = 0u, rb0 = 0u, ra1 = 0u, rb1 = 0u;
-            int f0 = 0, f1 = 0;
-            uint chunk = 0u;
-            for (uint k = i; k < n_pairs; k += WS) {
-                if (r != prev_r) {
-                    prev_r = r;
-                    uint y0 = 2u * (first + r * row_step);
-                    base0 = y0 * in_stride;
-                    base1 = base0 + in_stride;
-                    if (SPEC_LSC_ON != 0u) {
-                        lsc_row_meta(y0, ra0, rb0, f0);
-                        lsc_row_meta(y0 + 1u, ra1, rb1, f1);
-                    }
-                }
-                uint x4 = 2u * (c0_al + 2u * p);
-                uint a0, a1, a2, a3, b0, b1, b2, b3;
-                raw10_group(base0, x4, a0, a1, a2, a3);
-                raw10_group(base1, x4, b0, b1, b2, b3);
-                uvec2 g0a = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, x4) : uvec2(fg00, fg01);
-                uvec2 g0b = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, x4 + 2u) : uvec2(fg00, fg01);
-                uvec2 g1a = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, x4) : uvec2(fg10, fg11);
-                uvec2 g1b = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, x4 + 2u) : uvec2(fg10, fg11);
-                for (uint qq = 0u; qq < 2u; qq++) {
-                    uint q0 = front_with_gain(qq == 0u ? a0 : a2, bl00, qq == 0u ? g0a.x : g0b.x);
-                    uint q1 = front_with_gain(qq == 0u ? a1 : a3, bl01, qq == 0u ? g0a.y : g0b.y);
-                    uint q2 = front_with_gain(qq == 0u ? b0 : b2, bl10, qq == 0u ? g1a.x : g1b.x);
-                    uint q3 = front_with_gain(qq == 0u ? b1 : b3, bl11, qq == 0u ? g1a.y : g1b.y);
-                    uvec3 c = quad_colours_s(q0, q1, q2, q3, g_even, top_red);
-                    uint keep = max(c.r, max(c.g, c.b)) < sat ? 1u : 0u;
-                    rs += c.r * keep;
-                    gs += c.g * keep;
-                    bs += c.b * keep;
-                    count += keep;
-                    uint y = (c.r + 2u * c.g + c.b + 2u) >> 2;
-                    ls += y;
-                    uint bin = (y * bins) >> 12;
-                    if (local) {
-                        atomicAdd(hist[bin], 1u);
-                    } else {
-                        atomicAdd(stats[h0 + bin], 1u);
-                    }
-                }
-                // 524000 pairs * 2 quads * 4095 < 2^32, so inner accumulators never overflow.
-                if (++chunk == 524000u) {
-                    fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
-                    chunk = 0u;
-                }
-                p += p_adv;
-                uint carry = p >= pairs ? 1u : 0u;
-                p -= carry * pairs;
-                r += r_adv + carry;
-            }
-            fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
+    for (uint r = ly; r < rows; r += 4u) {
+        uint y0 = 2u * (first + r * row_step);
+        uint base0 = y0 * P.in_stride;
+        uint base1 = base0 + P.in_stride;
+        uint ra0 = 0u, rb0 = 0u, ra1 = 0u, rb1 = 0u;
+        int f0 = 0, f1 = 0;
+        if (SPEC_LSC_ON != 0u) {
+            lsc_row_meta(y0, ra0, rb0, f0);
+            lsc_row_meta(y0 + 1u, ra1, rb1, f1);
         }
-        if (has_lead || has_trail) {
-            uint chunk = 0u;
-            uint edge_n = (has_lead ? 1u : 0u) + (has_trail ? 1u : 0u);
-            for (uint r = i; r < rows; r += WS) {
-                uint y0 = 2u * (first + r * row_step);
-                uint base0 = y0 * in_stride;
-                uint base1 = base0 + in_stride;
-                uint ra0 = 0u, rb0 = 0u, ra1 = 0u, rb1 = 0u;
-                int f0 = 0, f1 = 0;
-                if (SPEC_LSC_ON != 0u) {
-                    lsc_row_meta(y0, ra0, rb0, f0);
-                    lsc_row_meta(y0 + 1u, ra1, rb1, f1);
-                }
-                for (uint e = 0u; e < edge_n; e++) {
-                    uint qx = (e == 0u && has_lead) ? c0 : (c1 - 1u);
-                    uint sx = 2u * qx;
-                    uint s0, s1, s2, s3;
-                    raw10_pair(base0, sx, s0, s1);
-                    raw10_pair(base1, sx, s2, s3);
-                    uvec2 gp0 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, sx) : uvec2(fg00, fg01);
-                    uvec2 gp1 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, sx) : uvec2(fg10, fg11);
-                    uvec3 c = quad_colours_s(
-                        front_with_gain(s0, bl00, gp0.x),
-                        front_with_gain(s1, bl01, gp0.y),
-                        front_with_gain(s2, bl10, gp1.x),
-                        front_with_gain(s3, bl11, gp1.y),
-                        g_even, top_red
-                    );
-                    uint keep = max(c.r, max(c.g, c.b)) < sat ? 1u : 0u;
-                    rs += c.r * keep;
-                    gs += c.g * keep;
-                    bs += c.b * keep;
-                    count += keep;
-                    uint y = (c.r + 2u * c.g + c.b + 2u) >> 2;
-                    ls += y;
-                    uint bin = (y * bins) >> 12;
-                    if (local) {
-                        atomicAdd(hist[bin], 1u);
-                    } else {
-                        atomicAdd(stats[h0 + bin], 1u);
-                    }
-                }
-                if (++chunk == 524000u) {
-                    fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
-                    chunk = 0u;
-                }
-            }
-            fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
-        }
-    } else {
-        uint n = rows * cols;
-        if (n > 0u && i < n) {
-            uint r = i / cols;
-            uint col = i - r * cols;
-            uint r_adv = WS / cols;
-            uint c_adv = WS - r_adv * cols;
-            uint prev_r = 0xFFFFFFFFu;
-            uint base0 = 0u, base1 = 0u;
-            uint ra0 = 0u, rb0 = 0u, ra1 = 0u, rb1 = 0u;
-            int f0 = 0, f1 = 0;
-            uint chunk = 0u;
-            for (uint k = i; k < n; k += WS) {
-                if (r != prev_r) {
-                    prev_r = r;
-                    uint y0 = 2u * (first + r * row_step);
-                    base0 = y0 * in_stride;
-                    base1 = base0 + in_stride;
-                    if (SPEC_LSC_ON != 0u) {
-                        lsc_row_meta(y0, ra0, rb0, f0);
-                        lsc_row_meta(y0 + 1u, ra1, rb1, f1);
-                    }
-                }
-                uint sx = 2u * (c0 + col);
-                uvec3 c = quad_colours_s(
+        for (uint c = c0 + lx; c < c1; c += 32u) {
+            uint sx = 2u * c;
+            uvec3 col;
+            if (SPEC_PACKING == PACK_RAW10) {
+                uint s0, s1, s2, s3;
+                raw10_pair(base0, sx, s0, s1);
+                raw10_pair(base1, sx, s2, s3);
+                uvec2 gp0 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra0, rb0, f0, sx) : uvec2(P.flat_gain[0], P.flat_gain[1]);
+                uvec2 gp1 = (SPEC_LSC_ON != 0u) ? lsc_pair(ra1, rb1, f1, sx) : uvec2(P.flat_gain[2], P.flat_gain[3]);
+                col = quad_colours_s(
+                    front_with_gain(s0, P.black[0], gp0.x),
+                    front_with_gain(s1, P.black[1], gp0.y),
+                    front_with_gain(s2, P.black[2], gp1.x),
+                    front_with_gain(s3, P.black[3], gp1.y),
+                    g_even, top_red);
+            } else {
+                col = quad_colours_s(
                     front_row_sample(base0, sx, 0u, ra0, rb0, f0),
                     front_row_sample(base0, sx + 1u, 0u, ra0, rb0, f0),
                     front_row_sample(base1, sx, 1u, ra1, rb1, f1),
                     front_row_sample(base1, sx + 1u, 1u, ra1, rb1, f1),
-                    g_even, top_red
-                );
-                uint keep = max(c.r, max(c.g, c.b)) < sat ? 1u : 0u;
-                rs += c.r * keep;
-                gs += c.g * keep;
-                bs += c.b * keep;
-                count += keep;
-                uint y = (c.r + 2u * c.g + c.b + 2u) >> 2;
-                ls += y;
-                uint bin = (y * bins) >> 12;
-                if (local) {
-                    atomicAdd(hist[bin], 1u);
-                } else {
-                    atomicAdd(stats[h0 + bin], 1u);
-                }
-                if (++chunk == 1048000u) {
-                    fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
-                    chunk = 0u;
-                }
-                col += c_adv;
-                uint carry = col >= cols ? 1u : 0u;
-                col -= carry * cols;
-                r += r_adv + carry;
+                    g_even, top_red);
             }
-            fold_all(r_lo, r_hi, rs, g_lo, g_hi, gs, b_lo, b_hi, bs, l_lo, l_hi, ls);
+            uint keep = max(col.r, max(col.g, col.b)) < P.saturation ? 1u : 0u;
+            uint n;
+            n = rs + col.r * keep; if (n < rs) atomicAdd(red_hi[0], 1u); rs = n;
+            n = gs + col.g * keep; if (n < gs) atomicAdd(red_hi[1], 1u); gs = n;
+            n = bs + col.b * keep; if (n < bs) atomicAdd(red_hi[2], 1u); bs = n;
+            count += keep;
+            uint y = (col.r + 2u * col.g + col.b + 2u) >> 2;
+            n = ls + y;            if (n < ls) atomicAdd(red_hi[3], 1u); ls = n;
+            uint bin = (y * P.bins) >> 12;
+            if (local) {
+                atomicAdd(hist[bin], 1u);
+            } else {
+                atomicAdd(stats[h0 + bin], 1u);
+            }
         }
     }
 
-    // Compact 32-bit tree reduction with register carries (exact 64-bit sums for any frame size,
-    // zero atomics inside the reduction loop).
-    red_r[i] = r_lo;
-    red_g[i] = g_lo;
-    red_b[i] = b_lo;
-    red_l[i] = l_lo;
+    // Compact 32-bit tree reduction with atomic carries into shared `red_hi[0..3]`
+    // (exact 64-bit sums for any frame size without extra per-lane high registers).
+    red_r[i] = rs;
+    red_g[i] = gs;
+    red_b[i] = bs;
+    red_l[i] = ls;
     red_c[i] = count;
     barrier();
     for (uint s = WS / 2u; s > 0u; s >>= 1) {
         if (i < s) {
             uint a, lo;
-            a = red_r[i]; lo = a + red_r[i + s]; if (lo < a) r_hi++; red_r[i] = lo;
-            a = red_g[i]; lo = a + red_g[i + s]; if (lo < a) g_hi++; red_g[i] = lo;
-            a = red_b[i]; lo = a + red_b[i + s]; if (lo < a) b_hi++; red_b[i] = lo;
-            a = red_l[i]; lo = a + red_l[i + s]; if (lo < a) l_hi++; red_l[i] = lo;
+            a = red_r[i]; lo = a + red_r[i + s]; if (lo < a) atomicAdd(red_hi[0], 1u); red_r[i] = lo;
+            a = red_g[i]; lo = a + red_g[i + s]; if (lo < a) atomicAdd(red_hi[1], 1u); red_g[i] = lo;
+            a = red_b[i]; lo = a + red_b[i + s]; if (lo < a) atomicAdd(red_hi[2], 1u); red_b[i] = lo;
+            a = red_l[i]; lo = a + red_l[i + s]; if (lo < a) atomicAdd(red_hi[3], 1u); red_l[i] = lo;
             red_c[i] += red_c[i + s];
         }
         barrier();
     }
-    if ((r_hi | g_hi | b_hi | l_hi) != 0u) {
-        if (r_hi != 0u) atomicAdd(red_hi[0], r_hi);
-        if (g_hi != 0u) atomicAdd(red_hi[1], g_hi);
-        if (b_hi != 0u) atomicAdd(red_hi[2], b_hi);
-        if (l_hi != 0u) atomicAdd(red_hi[3], l_hi);
-    }
-    barrier();
     if (i == 0u) {
         uint z = (zy * P.zones_x + zx) * ZONE_WORDS;
         stats[z] = red_r[0];
@@ -295,7 +141,7 @@ void main() {
         stats[z + 8u] = red_c[0];
     }
     if (local) {
-        for (uint bn = i; bn < bins; bn += WS) {
+        for (uint bn = i; bn < P.bins; bn += WS) {
             uint v = hist[bn];
             if (v != 0u) {
                 atomicAdd(stats[h0 + bn], v);
