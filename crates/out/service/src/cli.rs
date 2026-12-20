@@ -51,6 +51,22 @@ fn run_args(args: &mut dyn Iterator<Item = OsString>) -> ExitCode {
             Some(socket) => Arc::new(Daemon::new(socket.clone())),
             None => Arc::new(Nothing),
         };
+    #[cfg(feature = "codec-block")]
+    {
+        let report = crate::codec_block::probe(config.lemnos_socket.as_deref());
+        match &report.fallback_reason {
+            Some(reason) => eprintln!(
+                "styx-service: codec-block: {} (blocks={}, fallback: {reason})",
+                report.selected,
+                report.blocks.len()
+            ),
+            None => eprintln!(
+                "styx-service: codec-block: {} (blocks={})",
+                report.selected,
+                report.blocks.len()
+            ),
+        }
+    }
     let deps = Deps {
         clock: Arc::new(SystemClock::default()),
         listers: Listers {

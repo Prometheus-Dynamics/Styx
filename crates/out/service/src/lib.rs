@@ -86,6 +86,8 @@ mod be_hub;
 mod be_hub;
 mod claims;
 pub mod cli;
+#[cfg(feature = "codec-block")]
+pub mod codec_block;
 pub mod config;
 pub mod control;
 mod isp;

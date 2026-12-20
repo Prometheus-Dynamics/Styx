@@ -26,6 +26,7 @@
 
 pub mod bitstream;
 pub mod decoder;
+pub mod encode;
 pub mod h264;
 pub mod hevc;
 pub mod link;
@@ -34,5 +35,9 @@ pub mod rkvenc;
 pub mod work;
 
 pub use decoder::{HevcDecoder, Session, candidate, descriptor};
+pub use encode::{
+    CodecBlockInfo, EncoderChoice, HwBlockKind, classify_block, discover_blocks, discover_socket,
+    probe_device, select_encoder,
+};
 pub use link::backoff_ns;
 pub use live::LiveSession;
