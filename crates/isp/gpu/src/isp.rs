@@ -709,9 +709,7 @@ impl GpuIsp {
                 self.stats_dev.zero(hist_off, hist_bytes);
                 self.stats_dev.flush()?;
             }
-            let (local_bins, use_local) = if !self.separate {
-                (1, 0)
-            } else if s.config.histogram_bins <= 64 {
+            let (local_bins, use_local) = if s.config.histogram_bins <= 64 {
                 (64, 1)
             } else if s.config.histogram_bins <= 128 {
                 (128, 1)
