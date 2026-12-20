@@ -32,18 +32,32 @@ const int TH = 10;
 shared uint tile[TH * TW];
 
 void load_plane_tile(uint k, ivec2 origin) {
-    uint lx = gl_LocalInvocationID.x;
-    uint ly = gl_LocalInvocationID.y;
-    uint plane = k * P.pic_w * P.pic_h;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    uint base = k * P.pic_w * P.pic_h;
     bool interior = origin.x >= 0 && origin.x + TW <= int(P.pic_w)
         && origin.y >= 0 && origin.y + TH <= int(P.pic_h);
-    for (int ty = int(ly); ty < TH; ty += 8) {
-        uint y = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.pic_h);
-        uint row = plane + y * P.pic_w;
+    if (interior) {
+        // Branchless interior halo load: all 128 lanes load 16x8, then edges and 2x2 corner.
+        uint row = base + uint(origin.y + ly) * P.pic_w + uint(origin.x + lx);
+        tile[ly * TW + lx] = uint(src[row]);
+        if (lx < 2) {
+            tile[ly * TW + lx + 16] = uint(src[row + 16u]);
+        }
+        if (ly < 2) {
+            uint row8 = row + 8u * P.pic_w;
+            tile[(ly + 8) * TW + lx] = uint(src[row8]);
+            if (lx < 2) {
+                tile[(ly + 8) * TW + lx + 16] = uint(src[row8 + 16u]);
+            }
+        }
+        return;
+    }
+    for (int ty = ly; ty < TH; ty += 8) {
+        uint row = base + reflect_into(origin.y + ty, P.pic_h) * P.pic_w;
         int off = ty * TW;
-        for (int tx = int(lx); tx < TW; tx += 16) {
-            uint x = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.pic_w);
-            tile[off + tx] = uint(src[row + x]);
+        for (int tx = lx; tx < TW; tx += 16) {
+            tile[off + tx] = uint(src[row + reflect_into(origin.x + tx, P.pic_w)]);
         }
     }
 }
@@ -52,9 +66,9 @@ int ts(int x, int y) {
     return int(tile[y * TW + x]);
 }
 
-// One neighbour `v` of the centre `c`: counted when within the threshold `t` (quarter codes).
-void take(int v, int c, int t, inout int sum, inout int cnt) {
-    if (abs(v - c) * 4 <= t) {
+// One neighbour `v` of the centre `c`: counted when within `t4` (`sigma[c] >> 2`).
+void take(int v, int c, int t4, inout int sum, inout int cnt) {
+    if (abs(v - c) <= t4) {
         sum += v;
         cnt += 1;
     }
@@ -63,16 +77,16 @@ void take(int v, int c, int t, inout int sum, inout int cnt) {
 // `post::sigma_at` of the luma sample at tile position (lx, ly).
 int sigma_luma(int lx, int ly) {
     int c = ts(lx, ly);
-    int t = int(sigma[uint(c)]);
+    int t4 = int(sigma[uint(c)] >> 2);
     int sum = c, cnt = 1;
-    take(ts(lx - 1, ly - 1), c, t, sum, cnt);
-    take(ts(lx, ly - 1), c, t, sum, cnt);
-    take(ts(lx + 1, ly - 1), c, t, sum, cnt);
-    take(ts(lx - 1, ly), c, t, sum, cnt);
-    take(ts(lx + 1, ly), c, t, sum, cnt);
-    take(ts(lx - 1, ly + 1), c, t, sum, cnt);
-    take(ts(lx, ly + 1), c, t, sum, cnt);
-    take(ts(lx + 1, ly + 1), c, t, sum, cnt);
+    take(ts(lx - 1, ly - 1), c, t4, sum, cnt);
+    take(ts(lx, ly - 1), c, t4, sum, cnt);
+    take(ts(lx + 1, ly - 1), c, t4, sum, cnt);
+    take(ts(lx - 1, ly), c, t4, sum, cnt);
+    take(ts(lx + 1, ly), c, t4, sum, cnt);
+    take(ts(lx - 1, ly + 1), c, t4, sum, cnt);
+    take(ts(lx, ly + 1), c, t4, sum, cnt);
+    take(ts(lx + 1, ly + 1), c, t4, sum, cnt);
     int avg = (sum * int(RCP[cnt]) + (1 << 15)) >> 16;
     return clamp(c + (((avg - c) * int(P.luma_strength) + 128) >> 8), 0, 255);
 }
@@ -84,7 +98,7 @@ int chroma_plane(int lx, int ly) {
     int vc = ts(lx, ly - 1) + 2 * c + ts(lx, ly + 1);
     int vr = ts(lx + 1, ly - 1) + 2 * ts(lx + 1, ly) + ts(lx + 1, ly + 1);
     int low = (vl + 2 * vc + vr + 8) >> 4;
-    bool ok = abs(low - c) * 4 <= int(P.chroma_threshold);
+    bool ok = abs(low - c) <= int(P.chroma_threshold >> 2);
     return clamp(c + (ok ? (((low - c) * int(P.chroma_strength) + 128) >> 8) : 0), 0, 255);
 }
 
@@ -95,6 +109,7 @@ void main() {
     int ly = int(gl_LocalInvocationID.y) + 1;
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - 1;
     uint plane = P.pic_w * P.pic_h;
+    uint idx = y * P.pic_w + x;
     for (uint k = 0u; k < 3u; k++) {
         bool do_luma = (k == 0u && P.denoise_luma != 0u);
         bool do_chroma = (k != 0u && P.denoise_chroma != 0u);
@@ -103,13 +118,13 @@ void main() {
             barrier();
             if (inside) {
                 int v = do_luma ? sigma_luma(lx, ly) : chroma_plane(lx, ly);
-                dst[k * plane + y * P.pic_w + x] = uint8_t(v);
+                dst[k * plane + idx] = uint8_t(v);
             }
-            if (k < 2u) {
+            if ((k == 0u && P.denoise_chroma != 0u) || k == 1u) {
                 barrier();
             }
         } else if (inside) {
-            dst[k * plane + y * P.pic_w + x] = src[k * plane + y * P.pic_w + x];
+            dst[k * plane + idx] = src[k * plane + idx];
         }
     }
 }

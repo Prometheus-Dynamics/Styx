@@ -174,6 +174,14 @@ uvec3 quad_colours(uint q[4]) {
     return uvec3(q[P.quad_idx[0]], g, q[P.quad_idx[3]]);
 }
 
+// Scalar quad colour extraction without dynamic local-array indexing (avoids scratch spills).
+uvec3 quad_colours_s(uint q0, uint q1, uint q2, uint q3, bool g_even, bool top_red) {
+    uint g = ((g_even ? (q0 + q3) : (q1 + q2)) + 1u) >> 1;
+    uint r = g_even ? (top_red ? q1 : q2) : (top_red ? q0 : q3);
+    uint b = g_even ? (top_red ? q2 : q1) : (top_red ? q3 : q0);
+    return uvec3(r, g, b);
+}
+
 // `simd::post::scalar::rgb_to_planes_row`: JFIF (Y, Cb, Cr) of an RGB pixel.
 uvec3 planes_of(uvec3 c) {
     int r = int(c.r), g = int(c.g), b = int(c.b);

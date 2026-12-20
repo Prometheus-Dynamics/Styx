@@ -29,41 +29,55 @@ void main() {
     uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
     bool inside = x < P.pic_w && y < P.pic_h;
     uint plane = P.pic_w * P.pic_h;
+    uint idx = y * P.pic_w + x;
     if (P.sharpen_on != 0u) {
-        uint lx_id = gl_LocalInvocationID.x;
-        uint ly_id = gl_LocalInvocationID.y;
+        int lx_id = int(gl_LocalInvocationID.x);
+        int ly_id = int(gl_LocalInvocationID.y);
         ivec2 origin = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - 1;
         bool interior = origin.x >= 0 && origin.x + TW <= int(P.pic_w)
             && origin.y >= 0 && origin.y + TH <= int(P.pic_h);
-        for (int ty = int(ly_id); ty < TH; ty += 8) {
-            uint sy = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.pic_h);
-            uint row = sy * P.pic_w;
-            int off = ty * TW;
-            for (int tx = int(lx_id); tx < TW; tx += 16) {
-                uint sx = interior ? uint(origin.x + tx) : reflect_into(origin.x + tx, P.pic_w);
-                tile[off + tx] = uint(src[row + sx]);
+        if (interior) {
+            uint row = uint(origin.y + ly_id) * P.pic_w + uint(origin.x + lx_id);
+            tile[ly_id * TW + lx_id] = uint(src[row]);
+            if (lx_id < 2) {
+                tile[ly_id * TW + lx_id + 16] = uint(src[row + 16u]);
+            }
+            if (ly_id < 2) {
+                uint row8 = row + 8u * P.pic_w;
+                tile[(ly_id + 8) * TW + lx_id] = uint(src[row8]);
+                if (lx_id < 2) {
+                    tile[(ly_id + 8) * TW + lx_id + 16] = uint(src[row8 + 16u]);
+                }
+            }
+        } else {
+            for (int ty = ly_id; ty < TH; ty += 8) {
+                uint row = reflect_into(origin.y + ty, P.pic_h) * P.pic_w;
+                int off = ty * TW;
+                for (int tx = lx_id; tx < TW; tx += 16) {
+                    tile[off + tx] = uint(src[row + reflect_into(origin.x + tx, P.pic_w)]);
+                }
             }
         }
         barrier();
         if (inside) {
-            int lx = int(lx_id) + 1;
-            int ly = int(ly_id) + 1;
+            int lx = lx_id + 1;
+            int ly = ly_id + 1;
             int c = ts(lx, ly);
             int vl = ts(lx - 1, ly - 1) + 2 * ts(lx - 1, ly) + ts(lx - 1, ly + 1);
             int vc = ts(lx, ly - 1) + 2 * c + ts(lx, ly + 1);
             int vr = ts(lx + 1, ly - 1) + 2 * ts(lx + 1, ly) + ts(lx + 1, ly + 1);
             int blur = (vl + 2 * vc + vr + 8) >> 4;
             int detail = c - blur;
-            int cored = sign(detail) * max(abs(detail) - P.sharpen_threshold, 0);
+            int ad = abs(detail) - P.sharpen_threshold;
+            int cored = ad > 0 ? (detail >= 0 ? ad : -ad) : 0;
             int corr = clamp((P.sharpen_amount * cored + 128) >> 8, -P.sharpen_limit, P.sharpen_limit);
-            dst[y * P.pic_w + x] = uint8_t(clamp(c + corr, 0, 255));
-            dst[plane + y * P.pic_w + x] = src[plane + y * P.pic_w + x];
-            dst[2u * plane + y * P.pic_w + x] = src[2u * plane + y * P.pic_w + x];
+            dst[idx] = uint8_t(clamp(c + corr, 0, 255));
+            dst[plane + idx] = src[plane + idx];
+            dst[2u * plane + idx] = src[2u * plane + idx];
         }
     } else if (inside) {
-        uint i = y * P.pic_w + x;
-        dst[i] = src[i];
-        dst[plane + i] = src[plane + i];
-        dst[2u * plane + i] = src[2u * plane + i];
+        dst[idx] = src[idx];
+        dst[plane + idx] = src[plane + idx];
+        dst[2u * plane + idx] = src[2u * plane + idx];
     }
 }

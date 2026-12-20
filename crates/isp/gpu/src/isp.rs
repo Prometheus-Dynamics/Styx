@@ -711,6 +711,8 @@ impl GpuIsp {
             }
             let (local_bins, use_local) = if s.config.histogram_bins <= 64 {
                 (64, 1)
+            } else if s.config.histogram_bins <= 128 {
+                (128, 1)
             } else if s.config.histogram_bins <= 256 {
                 (256, 1)
             } else if s.config.histogram_bins <= 1024 {

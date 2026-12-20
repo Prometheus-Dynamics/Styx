@@ -21,9 +21,7 @@ void put(uint plane, uint x, uint y, uint v) {
     outb[P.out_offset[plane] + y * P.out_stride[plane] + x] = uint8_t(v);
 }
 
-uvec3 plane_at(uint x, uint y) {
-    uint plane = P.pic_w * P.pic_h;
-    uint i = y * P.pic_w + x;
+uvec3 plane_at_idx(uint i, uint plane) {
     return uvec3(uint(src[i]), uint(src[plane + i]), uint(src[2u * plane + i]));
 }
 
@@ -40,12 +38,36 @@ void main() {
     if (x0 >= P.out_width || y0 >= P.out_height) {
         return;
     }
+    uint plane = P.pic_w * P.pic_h;
+    uint i0 = (P.crop_y + y0) * P.pic_w + (P.crop_x + x0);
+    uint i1 = i0 + P.pic_w;
+    bool bt709 = P.yuv_y_offset == 16u;
+    bool full2x2 = x0 + 1u < P.out_width && y0 + 1u < P.out_height;
+
+    // BT.601 full-range luma-only fast path: skip Cb/Cr plane reads completely.
+    if (P.out_kind == OUT_LUMA && !bt709) {
+        put(0u, x0, y0, uint(src[i0]));
+        if (x0 + 1u < P.out_width) put(0u, x0 + 1u, y0, uint(src[i0 + 1u]));
+        if (y0 + 1u < P.out_height) put(0u, x0, y0 + 1u, uint(src[i1]));
+        if (full2x2) put(0u, x0 + 1u, y0 + 1u, uint(src[i1 + 1u]));
+        return;
+    }
+
     uvec3 yuv[4];
     bool inside[4];
-    for (uint k = 0u; k < 4u; k++) {
-        uint ox = x0 + (k & 1u), oy = y0 + (k >> 1);
-        inside[k] = ox < P.out_width && oy < P.out_height;
-        yuv[k] = inside[k] ? plane_at(P.crop_x + ox, P.crop_y + oy) : uvec3(0u);
+    if (full2x2) {
+        yuv[0] = plane_at_idx(i0, plane);
+        yuv[1] = plane_at_idx(i0 + 1u, plane);
+        yuv[2] = plane_at_idx(i1, plane);
+        yuv[3] = plane_at_idx(i1 + 1u, plane);
+        inside[0] = true; inside[1] = true; inside[2] = true; inside[3] = true;
+    } else {
+        for (uint k = 0u; k < 4u; k++) {
+            uint dx = k & 1u, dy = k >> 1;
+            inside[k] = (x0 + dx) < P.out_width && (y0 + dy) < P.out_height;
+            uint idx = (dy == 0u ? i0 : i1) + dx;
+            yuv[k] = inside[k] ? plane_at_idx(idx, plane) : uvec3(0u);
+        }
     }
     if (P.out_kind == OUT_RGB24) {
         for (uint k = 0u; k < 4u; k++) {
@@ -59,7 +81,6 @@ void main() {
         }
         return;
     }
-    bool bt709 = P.yuv_y_offset == 16u;
     for (uint k = 0u; k < 4u; k++) {
         if (inside[k]) {
             uint yv = bt709 ? bt601_to_bt709_y(yuv[k]) : yuv[k].x;
