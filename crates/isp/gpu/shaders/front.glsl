@@ -42,19 +42,22 @@ void raw10_pair(uint base, uint x_even, out uint s0, out uint s1) {
 }
 
 uint raw_sample_at(uint base, uint x) {
+    uint res;
     if (SPEC_PACKING == PACK_RAW10) {
         uint g = base + (x >> 2) * 5u;
         uint lane = x & 3u;
-        return (rb(g + lane) << 2) | ((rb(g + 4u) >> (2u * lane)) & 3u);
+        res = (rb(g + lane) << 2) | ((rb(g + 4u) >> (2u * lane)) & 3u);
     } else if (SPEC_PACKING == PACK_RAW12) {
         uint g = base + (x >> 1) * 3u;
         uint lane = x & 1u;
-        return (rb(g + lane) << 4) | ((rb(g + 2u) >> (4u * lane)) & 15u);
+        res = (rb(g + lane) << 4) | ((rb(g + 2u) >> (4u * lane)) & 15u);
     } else if (SPEC_PACKING == PACK_U16) {
         uint o = base + 2u * x;
-        return min(rb(o) | (rb(o + 1u) << 8), P.max_value);
+        res = min(rb(o) | (rb(o + 1u) << 8), P.max_value);
+    } else {
+        res = rb(base + x);
     }
-    return rb(base + x);
+    return res;
 }
 
 uint lsc_entry(uint i) {

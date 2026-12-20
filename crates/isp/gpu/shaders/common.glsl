@@ -99,14 +99,12 @@ int sat16(int v) {
 }
 
 uvec3 colour_mode(uvec3 rgb, uint ccm_on) {
-    if (ccm_on == 0u) {
-        return rgb;
-    }
-    uvec3 o;
-    for (int k = 0; k < 3; k++) {
-        int s = sat16(sat16(ccm_term(rgb.r, P.ccm[3 * k]) + ccm_term(rgb.g, P.ccm[3 * k + 1]))
-            + ccm_term(rgb.b, P.ccm[3 * k + 2]));
-        o[k] = uint(clamp(s, 0, int(WORK_MAX)));
+    uvec3 o = rgb;
+    if (ccm_on != 0u) {
+        int r0 = sat16(sat16(ccm_term(rgb.r, P.ccm[0]) + ccm_term(rgb.g, P.ccm[1])) + ccm_term(rgb.b, P.ccm[2]));
+        int g0 = sat16(sat16(ccm_term(rgb.r, P.ccm[3]) + ccm_term(rgb.g, P.ccm[4])) + ccm_term(rgb.b, P.ccm[5]));
+        int b0 = sat16(sat16(ccm_term(rgb.r, P.ccm[6]) + ccm_term(rgb.g, P.ccm[7])) + ccm_term(rgb.b, P.ccm[8]));
+        o = uvec3(uint(clamp(r0, 0, int(WORK_MAX))), uint(clamp(g0, 0, int(WORK_MAX))), uint(clamp(b0, 0, int(WORK_MAX))));
     }
     return o;
 }
@@ -134,13 +132,15 @@ uint poly_tone(uint x) {
 
 // Tone mode (`mode`): 0 plain narrowing, 1 the 4096-entry table, 2 the quadratics.
 uint tone_mode(uint v, uint mode) {
+    uint r;
     if (mode == 2u) {
-        return poly_tone(v);
+        r = poly_tone(v);
+    } else if (mode != 0u) {
+        r = lut[min(v, WORK_MAX)];
+    } else {
+        r = min(v >> 4, 255u);
     }
-    if (mode != 0u) {
-        return lut[min(v, WORK_MAX)];
-    }
-    return min(v >> 4, 255u);
+    return r;
 }
 
 uint tone(uint v) {

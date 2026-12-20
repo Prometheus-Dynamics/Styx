@@ -73,24 +73,24 @@ void load_tile(ivec2 origin) {
                 tile[row_off + (right ? 17 : 0)] = right ? p : (p << 16);
             }
         }
-        return;
-    }
-    for (int ty = int(ly); ty < TH; ty += 8) {
-        uint y = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.height);
-        uint base = y * P.in_stride;
-        uint y_par = y & 1u;
-        uint row_a = 0u, row_b = 0u;
-        int f = 0;
-        if (SPEC_LSC_ON != 0u) {
-            lsc_row_meta(y, row_a, row_b, f);
-        }
-        int row_off = ty * TW2;
-        for (int tx2 = int(lx); tx2 < TW2; tx2 += 16) {
-            uint sx0 = interior ? uint(origin.x + tx2 * 2) : reflect_into(origin.x + tx2 * 2, P.width);
-            uint sx1 = interior ? uint(origin.x + tx2 * 2 + 1) : reflect_into(origin.x + tx2 * 2 + 1, P.width);
-            uint p0 = front_row_sample(base, sx0, y_par, row_a, row_b, f);
-            uint p1 = front_row_sample(base, sx1, y_par, row_a, row_b, f);
-            tile[row_off + tx2] = p0 | (p1 << 16);
+    } else {
+        for (int ty = int(ly); ty < TH; ty += 8) {
+            uint y = interior ? uint(origin.y + ty) : reflect_into(origin.y + ty, P.height);
+            uint base = y * P.in_stride;
+            uint y_par = y & 1u;
+            uint row_a = 0u, row_b = 0u;
+            int f = 0;
+            if (SPEC_LSC_ON != 0u) {
+                lsc_row_meta(y, row_a, row_b, f);
+            }
+            int row_off = ty * TW2;
+            for (int tx2 = int(lx); tx2 < TW2; tx2 += 16) {
+                uint sx0 = interior ? uint(origin.x + tx2 * 2) : reflect_into(origin.x + tx2 * 2, P.width);
+                uint sx1 = interior ? uint(origin.x + tx2 * 2 + 1) : reflect_into(origin.x + tx2 * 2 + 1, P.width);
+                uint p0 = front_row_sample(base, sx0, y_par, row_a, row_b, f);
+                uint p1 = front_row_sample(base, sx1, y_par, row_a, row_b, f);
+                tile[row_off + tx2] = p0 | (p1 << 16);
+            }
         }
     }
 }
