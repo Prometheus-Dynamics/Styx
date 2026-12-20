@@ -417,12 +417,7 @@ impl GpuIsp {
                 IspError::Unsupported(format!("4:2:0 output of odd size {ow}x{oh}")).into(),
             );
         }
-        let align = if ow.is_multiple_of(2) && self.stride_align > 1 && self.stride_align % 2 != 0 {
-            self.stride_align * 2
-        } else {
-            self.stride_align
-        };
-        Ok(Layout::new(kind, ow, oh, align))
+        Ok(Layout::new(kind, ow, oh, self.stride_align))
     }
 
     /// Write the parameter-dependent tables (tone, lens shading) and grow the statistics
