@@ -11,6 +11,7 @@ pub(super) struct Bits {
 /// A zero-check MSB-aligned 64-bit bit writer backed by reserved spare capacity in `Bits::buf`.
 pub(super) struct RawBits<'a> {
     bits: &'a mut Bits,
+    ptr: *mut u8,
     pos: usize,
     #[cfg(debug_assertions)]
     cap_end: usize,
@@ -31,11 +32,10 @@ impl RawBits<'_> {
             let full = self.acc | (u64::from(v) >> spill);
             #[cfg(debug_assertions)]
             debug_assert!(self.pos + 8 <= self.cap_end);
-            // SAFETY: caller reserved enough spare capacity for the entire macroblock via `begin_mb`.
+            // SAFETY: caller reserved enough spare capacity for the entire macroblock via `begin_mb`,
+            // and `self.ptr` points to `self.bits.buf.as_mut_ptr()` without reallocating.
             unsafe {
-                self.bits
-                    .buf
-                    .as_mut_ptr()
+                self.ptr
                     .add(self.pos)
                     .cast::<u64>()
                     .write_unaligned(full.to_be());
@@ -58,9 +58,7 @@ impl RawBits<'_> {
             debug_assert!(pos + 4 <= self.cap_end);
             // SAFETY: `used >= 32` implies at least 4 bytes remain inside the reserved block margin.
             unsafe {
-                self.bits
-                    .buf
-                    .as_mut_ptr()
+                self.ptr
                     .add(pos)
                     .cast::<u32>()
                     .write_unaligned(word.to_be());
@@ -110,10 +108,12 @@ impl Bits {
         let need = max_bytes + 8;
         self.buf.reserve(need);
         let pos = self.buf.len();
+        let ptr = self.buf.as_mut_ptr();
         let free = 64 - self.n;
         let acc = if self.n == 0 { 0 } else { self.acc << free };
         RawBits {
             bits: self,
+            ptr,
             pos,
             #[cfg(debug_assertions)]
             cap_end: pos + need,
