@@ -4,7 +4,6 @@
 //! (~517 KiB of `.text`) into `styx` and `styx-service`, reusing the `serde_json` dependency
 //! already present in both binaries.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// Converts a TOML document into canonical JSON.
@@ -29,16 +28,43 @@ enum TableKind {
     Inline,
 }
 
+/// Small insertion-ordered key-value map backed by a `Vec`, avoiding `BTreeMap<String, Value>`
+/// monomorphizations in `styx` and `styx-service`.
+#[derive(Default)]
+struct EntryMap(Vec<(String, Value)>);
+
+impl EntryMap {
+    fn contains_key(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, _)| k == key)
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn insert(&mut self, key: String, val: Value) {
+        if let Some((_, slot)) = self.0.iter_mut().find(|(k, _)| k == &key) {
+            *slot = val;
+        } else {
+            self.0.push((key, val));
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(String, Value)> {
+        self.0.iter()
+    }
+}
+
 struct Table {
     kind: TableKind,
-    entries: BTreeMap<String, Value>,
+    entries: EntryMap,
 }
 
 impl Table {
     fn new(kind: TableKind) -> Self {
         Self {
             kind,
-            entries: BTreeMap::new(),
+            entries: EntryMap::default(),
         }
     }
 }
