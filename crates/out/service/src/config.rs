@@ -131,7 +131,6 @@
 //! the frame rate keeps its priority, so a frame is never lengthened for an exposure. A control request past the limit is
 //! answered `ok` with the value applied (see `frame` and `list`), not refused.
 
-use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -851,6 +850,108 @@ impl<'de> Deserialize<'de> for GroupSpec {
     }
 }
 
+/// Sorted map of camera id -> [`CameraConfig`] backed by `Vec`, avoiding
+/// `BTreeMap<String, CameraConfig>` codegen bloat.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CameraMap(Vec<(String, CameraConfig)>);
+
+impl CameraMap {
+    /// Creates an empty map.
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn position(&self, key: &str) -> Result<usize, usize> {
+        let mut i = 0;
+        while i < self.0.len() {
+            match self.0[i].0.as_str().cmp(key) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Equal => return Ok(i),
+                std::cmp::Ordering::Greater => return Err(i),
+            }
+        }
+        Err(i)
+    }
+
+    /// Returns the config for `key`.
+    pub fn get(&self, key: &str) -> Option<&CameraConfig> {
+        self.position(key).ok().map(|i| &self.0[i].1)
+    }
+
+    /// Inserts `key` -> `value`, replacing any previous entry.
+    pub fn insert(&mut self, key: String, value: CameraConfig) -> Option<CameraConfig> {
+        match self.position(&key) {
+            Ok(i) => Some(std::mem::replace(&mut self.0[i].1, value)),
+            Err(i) => {
+                self.0.insert(i, (key, value));
+                None
+            }
+        }
+    }
+
+    /// Iterates over `(&String, &CameraConfig)` in sorted key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &CameraConfig)> + Clone {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+
+    /// Iterates over camera ids in sorted order.
+    pub fn keys(&self) -> impl Iterator<Item = &String> + Clone {
+        self.0.iter().map(|(k, _)| k)
+    }
+
+    /// Iterates over configs in sorted key order.
+    pub fn values(&self) -> impl Iterator<Item = &CameraConfig> + Clone {
+        self.0.iter().map(|(_, v)| v)
+    }
+}
+
+impl std::ops::Index<&str> for CameraMap {
+    type Output = CameraConfig;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).expect("no camera config for key")
+    }
+}
+
+impl<'a> IntoIterator for &'a CameraMap {
+    type Item = (&'a String, &'a CameraConfig);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (String, CameraConfig)>,
+        fn(&'a (String, CameraConfig)) -> (&'a String, &'a CameraConfig),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
+
+impl<'de> Deserialize<'de> for CameraMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CameraMap;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a camera map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut map = CameraMap::new();
+                while let Some((k, v)) = access.next_entry::<String, CameraConfig>()? {
+                    map.insert(k, v);
+                }
+                Ok(map)
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
 /// The whole config file.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -918,7 +1019,7 @@ pub struct Config {
     pub default_preview: Option<PreviewSettings>,
     /// Per-camera settings, by camera id.
     #[serde(default)]
-    pub camera: BTreeMap<String, CameraConfig>,
+    pub camera: CameraMap,
 }
 
 fn is_valid_preview_topic(topic: &str) -> bool {

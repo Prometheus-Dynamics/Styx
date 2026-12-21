@@ -771,7 +771,7 @@ fn bench_aaa() {
     );
 
     // Prepare Bayesian AWB + 32x32 adaptive ALSC pipeline (forced every frame via startup_frames).
-    let mut modes = std::collections::BTreeMap::new();
+    let mut modes = styx_aaa::SortedMap::new();
     modes.insert("auto".into(), AwbMode { lo: 2500.0, hi: 8000.0 });
     let awb = AwbTuning {
         bayes: true,

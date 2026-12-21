@@ -1,7 +1,6 @@
 //! AWB tuning. Field names and defaults follow the reference IPA's `awb`; `min_g` is normalised
 //! to full scale 1.0.
 
-use alloc::collections::BTreeMap;
 use alloc::{format, string::String, vec::Vec};
 
 #[cfg(feature = "serde")]
@@ -9,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AlgoError, Result};
 use crate::pwl::Pwl;
+use crate::sorted_map::SortedMap;
 
 /// Prior log likelihood of each colour temperature at a lux level.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,7 +45,7 @@ pub struct AwbTuning {
     /// Priors, in increasing lux.
     pub priors: Vec<AwbPrior>,
     /// Modes by name.
-    pub modes: BTreeMap<String, AwbMode>,
+    pub modes: SortedMap<AwbMode>,
     /// The mode used unless the application picks one.
     pub default_mode: String,
     /// Frames between estimates once started.
@@ -101,7 +101,7 @@ impl Default for AwbTuning {
             bayes: true,
             ct_curve: Vec::new(),
             priors: Vec::new(),
-            modes: BTreeMap::new(),
+            modes: SortedMap::new(),
             default_mode: "auto".into(),
             frame_period: 10,
             startup_frames: 10,

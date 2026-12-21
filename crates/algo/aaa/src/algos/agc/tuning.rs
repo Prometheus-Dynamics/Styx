@@ -1,7 +1,6 @@
 //! AGC tuning. Field names and defaults follow the reference IPA's `agc` (channel 0), with
 //! times in microseconds and luma targets normalised to 1.0.
 
-use alloc::collections::BTreeMap;
 use alloc::{format, string::String, vec, vec::Vec};
 
 #[cfg(feature = "serde")]
@@ -9,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AlgoError, Result};
 use crate::pwl::Pwl;
+use crate::sorted_map::SortedMap;
 
 /// Metering weights for one mode.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -71,15 +71,15 @@ pub struct Constraint {
 pub struct AgcTuning {
     /// Metering modes by name. Names without weights here use built-in weights for
     /// "centre-weighted", "spot" and "matrix"/"average".
-    pub metering_modes: BTreeMap<String, MeteringMode>,
+    pub metering_modes: SortedMap<MeteringMode>,
     /// The metering mode used unless the application picks one.
     pub default_metering_mode: String,
     /// Exposure profiles by name.
-    pub exposure_modes: BTreeMap<String, ExposureProfile>,
+    pub exposure_modes: SortedMap<ExposureProfile>,
     /// The default exposure profile.
     pub default_exposure_mode: String,
     /// Constraint modes by name.
-    pub constraint_modes: BTreeMap<String, Vec<Constraint>>,
+    pub constraint_modes: SortedMap<Vec<Constraint>>,
     /// The default constraint mode.
     pub default_constraint_mode: String,
     /// Target mean luma by lux.
@@ -135,9 +135,9 @@ impl Default for AgcTuning {
         };
         let gains = [1.0, 2.0, 4.0, 6.0, 8.0];
         Self {
-            metering_modes: BTreeMap::new(),
+            metering_modes: SortedMap::new(),
             default_metering_mode: "centre-weighted".into(),
-            exposure_modes: BTreeMap::from([
+            exposure_modes: SortedMap::from([
                 (
                     "normal".into(),
                     profile(&[100.0, 10000.0, 30000.0, 60000.0, 66666.0], &gains),
@@ -152,7 +152,7 @@ impl Default for AgcTuning {
                 ),
             ]),
             default_exposure_mode: "normal".into(),
-            constraint_modes: BTreeMap::from([
+            constraint_modes: SortedMap::from([
                 ("normal".into(), vec![lower(0.98, 1.0, 0.5)]),
                 ("highlight".into(), vec![lower(0.98, 1.0, 0.5), upper]),
                 ("shadows".into(), vec![lower(0.0, 0.5, 0.17)]),

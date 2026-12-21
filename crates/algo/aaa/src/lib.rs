@@ -39,6 +39,7 @@ pub mod pwl;
 mod raw_stats;
 #[cfg(feature = "std-core")]
 pub mod replay;
+mod sorted_map;
 pub mod stats;
 pub mod tuning;
 mod warm;
@@ -58,6 +59,7 @@ pub use params::{
 pub use pipeline::{Algorithm, Pipeline};
 pub use pwl::Pwl;
 pub use raw_stats::{BayerStats, BayerStatsConfig, Cfa};
+pub use sorted_map::SortedMap;
 #[cfg(feature = "af")]
 pub use stats::FocusArea;
 pub use stats::{
