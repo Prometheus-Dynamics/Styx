@@ -193,7 +193,7 @@ mod tests {
             probe_error: None,
         };
         assert_eq!(
-            select_encoder(&[a733.clone()]),
+            select_encoder(std::slice::from_ref(&a733)),
             EncoderChoice::HwA733Pending(a733.clone())
         );
 
