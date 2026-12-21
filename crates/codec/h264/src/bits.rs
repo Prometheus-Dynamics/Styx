@@ -66,32 +66,6 @@ impl RawBits<'_> {
         }
     }
 
-    /// Writes the low `len` bits of `v` (`1 <= len <= 32`, `v >> len == 0`).
-    #[inline(always)]
-    pub(super) fn put(&mut self, v: u32, len: u32) {
-        debug_assert!((1..=32).contains(&len) && (len == 32 || v >> len == 0));
-        if len <= self.free {
-            self.free -= len;
-            self.acc |= u64::from(v) << self.free;
-        } else {
-            let spill = len - self.free;
-            let full = self.acc | (u64::from(v) >> spill);
-            #[cfg(debug_assertions)]
-            debug_assert!(self.pos + 8 <= self.cap_end);
-            // SAFETY: caller reserved enough spare capacity for the entire macroblock via `begin_mb`,
-            // and `self.ptr` points to `self.bits.buf.as_mut_ptr()` without reallocating.
-            unsafe {
-                self.ptr
-                    .add(self.pos)
-                    .cast::<u64>()
-                    .write_unaligned(full.to_be());
-            }
-            self.pos += 8;
-            self.free = 64 - spill;
-            self.acc = u64::from(v) << self.free;
-        }
-    }
-
     /// Commits written bytes and writes back accumulator state into `Bits`.
     #[inline]
     pub(super) fn finish(self) {
