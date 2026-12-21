@@ -192,8 +192,7 @@ fn emit64_stuffed(buf: &mut [u8; SCRATCH_CAP], pos: usize, w: u64) -> usize {
     if has_ff != 0 {
         stuff64_slow(buf, pos, w)
     } else {
-        let p = pos.min(SCRATCH_CAP - 8);
-        buf[p..p + 8].copy_from_slice(&w.to_be_bytes());
+        buf[pos..pos + 8].copy_from_slice(&w.to_be_bytes());
         pos + 8
     }
 }
@@ -320,76 +319,90 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
         cr_m: &[u64],
         bw: usize,
     ) {
+        let mcus = bw / 2;
+        let top_b = top.as_chunks::<64>().0;
+        let bot_b = bottom.as_chunks::<64>().0;
+        let cb_b = cb.as_chunks::<64>().0;
+        let cr_b = cr.as_chunks::<64>().0;
+        assert!(
+            top_b.len() >= bw
+                && bot_b.len() >= bw
+                && top_m.len() >= bw
+                && bottom_m.len() >= bw
+                && cb_b.len() >= mcus
+                && cr_b.len() >= mcus
+                && cb_m.len() >= mcus
+                && cr_m.len() >= mcus
+        );
         let mut pos = self.pos;
         let mut acc = self.acc;
         let mut free = 64 - self.bits;
-        for x in 0..bw / 2 {
+        for x in 0..mcus {
             if pos >= SCRATCH_MCU_FLUSH {
                 pos = self.flush_buf(pos);
             }
             let buf = &mut *self.buf;
             let x2 = 2 * x;
-            let mut pf = (pos as u64) | (u64::from(free) << 32);
-            (pf, acc) = block_zigzag_raw(
+            (pos, free, acc) = block_zigzag_raw(
                 buf,
-                pf,
+                pos,
+                free,
                 acc,
-                top[64 * x2..64 * x2 + 64].try_into().expect("64"),
+                &top_b[x2],
                 top_m[x2],
                 &mut preds[0],
                 lh,
             );
-            (pf, acc) = block_zigzag_raw(
+            (pos, free, acc) = block_zigzag_raw(
                 buf,
-                pf,
+                pos,
+                free,
                 acc,
-                top[64 * (x2 + 1)..64 * (x2 + 1) + 64]
-                    .try_into()
-                    .expect("64"),
+                &top_b[x2 + 1],
                 top_m[x2 + 1],
                 &mut preds[0],
                 lh,
             );
-            (pf, acc) = block_zigzag_raw(
+            (pos, free, acc) = block_zigzag_raw(
                 buf,
-                pf,
+                pos,
+                free,
                 acc,
-                bottom[64 * x2..64 * x2 + 64].try_into().expect("64"),
+                &bot_b[x2],
                 bottom_m[x2],
                 &mut preds[0],
                 lh,
             );
-            (pf, acc) = block_zigzag_raw(
+            (pos, free, acc) = block_zigzag_raw(
                 buf,
-                pf,
+                pos,
+                free,
                 acc,
-                bottom[64 * (x2 + 1)..64 * (x2 + 1) + 64]
-                    .try_into()
-                    .expect("64"),
+                &bot_b[x2 + 1],
                 bottom_m[x2 + 1],
                 &mut preds[0],
                 lh,
             );
-            (pf, acc) = block_zigzag_raw(
+            (pos, free, acc) = block_zigzag_raw(
                 buf,
-                pf,
+                pos,
+                free,
                 acc,
-                cb[64 * x..64 * x + 64].try_into().expect("64"),
+                &cb_b[x],
                 cb_m[x],
                 &mut preds[1],
                 ch,
             );
-            (pf, acc) = block_zigzag_raw(
+            (pos, free, acc) = block_zigzag_raw(
                 buf,
-                pf,
+                pos,
+                free,
                 acc,
-                cr[64 * x..64 * x + 64].try_into().expect("64"),
+                &cr_b[x],
                 cr_m[x],
                 &mut preds[2],
                 ch,
             );
-            pos = (pf & 0xFFFF_FFFF) as usize;
-            free = (pf >> 32) as u32;
         }
         self.acc = acc;
         self.bits = 64 - free;
@@ -406,6 +419,8 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
         masks: &[u64],
         bw: usize,
     ) {
+        let blocks = coefs.as_chunks::<64>().0;
+        assert!(blocks.len() >= bw && masks.len() >= bw);
         let mut pos = self.pos;
         let mut acc = self.acc;
         let mut free = 64 - self.bits;
@@ -415,20 +430,10 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             }
             let buf = &mut *self.buf;
             let end = (chunk_start + 8).min(bw);
-            let mut pf = (pos as u64) | (u64::from(free) << 32);
             for (x, &mask) in (chunk_start..end).zip(&masks[chunk_start..end]) {
-                (pf, acc) = block_zigzag_raw(
-                    buf,
-                    pf,
-                    acc,
-                    coefs[64 * x..64 * x + 64].try_into().expect("64"),
-                    mask,
-                    pred,
-                    lh,
-                );
+                (pos, free, acc) =
+                    block_zigzag_raw(buf, pos, free, acc, &blocks[x], mask, pred, lh);
             }
-            pos = (pf & 0xFFFF_FFFF) as usize;
-            free = (pf >> 32) as u32;
         }
         self.acc = acc;
         self.bits = 64 - free;
@@ -525,21 +530,20 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
     }
 }
 
-/// Non-inlined zig-zag block encoder keeping `coefs` in a register and avoiding 6x I-cache
-/// expansion across `zigzag_row_420`.
-#[inline(never)]
+/// Fast zig-zag block encoder taking unpacked `(pos, free, acc)` directly in registers.
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn block_zigzag_raw(
     buf: &mut [u8; SCRATCH_CAP],
-    pos_free: u64,
+    mut pos: usize,
+    mut free: u32,
     mut acc: u64,
     coefs: &[i16; 64],
     scan_mask: u64,
     pred: &mut i16,
     pair: &[HuffCodes; 2],
-) -> (u64, u64) {
+) -> (usize, u32, u64) {
     let [dc, ac] = pair;
-    let mut pos = (pos_free & 0xFFFF_FFFF) as usize;
-    let mut free = (pos_free >> 32) as u32;
 
     macro_rules! emit_shifted {
         ($table:expr, $sym:expr, $extra:expr) => {{
@@ -570,7 +574,7 @@ fn block_zigzag_raw(
     let mut scan = scan_mask & !1;
     if scan == 0 {
         emit_shifted!(ac, 0x00u8, 0u32);
-        return ((pos as u64) | (u64::from(free) << 32), acc);
+        return (pos, free, acc);
     }
 
     let mut last = 0;
@@ -593,7 +597,7 @@ fn block_zigzag_raw(
         emit_shifted!(ac, 0x00u8, 0u32);
     }
 
-    ((pos as u64) | (u64::from(free) << 32), acc)
+    (pos, free, acc)
 }
 
 /// Branchless size category of `v` and its extra bits (negative values one less, T.81 F.1.2.1).
