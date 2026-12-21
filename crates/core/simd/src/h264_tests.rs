@@ -24,9 +24,9 @@ fn expected() -> SimdBackend {
 }
 
 fn expected_hpel(n: usize) -> SimdBackend {
-    if cfg!(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64"))) && n < 16 {
-        SimdBackend::Scalar
-    } else if cfg!(all(feature = "neon", target_arch = "aarch64")) && n < 8 {
+    if (cfg!(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64"))) && n < 16)
+        || (cfg!(all(feature = "neon", target_arch = "aarch64")) && n < 8)
+    {
         SimdBackend::Scalar
     } else {
         expected()
