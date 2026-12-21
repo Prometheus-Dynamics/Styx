@@ -564,6 +564,20 @@ pub(crate) unsafe fn residual_quant_neon(
     let fv = vdupq_n_s32(q.f);
     let max_v = vdupq_n_s32(LEVEL_MAX);
     let neg_qbits = vdupq_n_s32(-(q.qbits as i32));
+    let zero_s32 = vdupq_n_s32(0);
+    // SAFETY: constant 4-lane bitmask arrays fit exactly in `uint32x4_t`.
+    let (bits0, bits1, bits2, bits3) = unsafe {
+        const BITS0: [u32; 4] = [1, 2, 4, 8];
+        const BITS1: [u32; 4] = [16, 32, 64, 128];
+        const BITS2: [u32; 4] = [256, 512, 1024, 2048];
+        const BITS3: [u32; 4] = [4096, 8192, 16384, 32768];
+        (
+            vld1q_u32(BITS0.as_ptr()),
+            vld1q_u32(BITS1.as_ptr()),
+            vld1q_u32(BITS2.as_ptr()),
+            vld1q_u32(BITS3.as_ptr()),
+        )
+    };
 
     let mut b = 0usize;
     for by in 0..bh {
@@ -637,19 +651,14 @@ pub(crate) unsafe fn residual_quant_neon(
                     *dst_ptr = 0;
                 }
                 if let Some(m) = masks.as_deref_mut() {
-                    const BITS0: [u32; 4] = [1, 2, 4, 8];
-                    const BITS1: [u32; 4] = [16, 32, 64, 128];
-                    const BITS2: [u32; 4] = [256, 512, 1024, 2048];
-                    const BITS3: [u32; 4] = [4096, 8192, 16384, 32768];
-                    let z = vdupq_n_s32(0);
                     let comb = vorrq_u32(
                         vorrq_u32(
-                            vbicq_u32(vld1q_u32(BITS0.as_ptr()), vceqq_s32(l0, z)),
-                            vbicq_u32(vld1q_u32(BITS1.as_ptr()), vceqq_s32(l1, z)),
+                            vbicq_u32(bits0, vceqq_s32(l0, zero_s32)),
+                            vbicq_u32(bits1, vceqq_s32(l1, zero_s32)),
                         ),
                         vorrq_u32(
-                            vbicq_u32(vld1q_u32(BITS2.as_ptr()), vceqq_s32(l2, z)),
-                            vbicq_u32(vld1q_u32(BITS3.as_ptr()), vceqq_s32(l3, z)),
+                            vbicq_u32(bits2, vceqq_s32(l2, zero_s32)),
+                            vbicq_u32(bits3, vceqq_s32(l3, zero_s32)),
                         ),
                     );
                     let mask = vaddvq_u32(comb) as u16;

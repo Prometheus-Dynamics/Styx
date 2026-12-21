@@ -40,7 +40,11 @@ pub(super) struct HalfPel {
 
 impl HalfPel {
     /// Makes the planes from `rf` (allocating only when its size changes).
+    ///
+    /// Uses an 8-row ring buffer for `b1` so horizontal sums stay L1/L2-resident instead of
+    /// round-tripping a full `i16` plane through DRAM.
     pub(super) fn build(&mut self, rf: &Plane) {
+        const B1_RING: usize = 8;
         let (w, h) = (rf.w, rf.h);
         let stride = w + 2 * PAD;
         let rows = h + 2 * PAD;
@@ -49,7 +53,7 @@ impl HalfPel {
         for p in [&mut self.g, &mut self.b, &mut self.h, &mut self.j] {
             p.resize(stride * rows, 0);
         }
-        self.b1.resize(stride * h, 0);
+        self.b1.resize(stride * B1_RING, 0);
         self.row.resize(stride + 5, 0);
         let clamp_row = |y: isize| y.clamp(0, h as isize - 1) as usize;
         // Full-pel rows, padded horizontally; top/bottom padding copies the edge rows in place.
@@ -67,55 +71,72 @@ impl HalfPel {
             self.g
                 .copy_within(bot_start..bot_start + stride, (PAD + h + y) * stride);
         }
-        // Horizontal sums and half samples written directly into `self.b`'s interior rows
-        // (columns clamped once more for the taps reaching past the padding).
-        for y in 0..h {
-            let g = &self.g[(y + PAD) * stride..][..stride];
-            let row = &mut self.row;
-            row[..2].fill(g[0]);
-            row[2..2 + stride].copy_from_slice(g);
-            row[2 + stride..].fill(g[stride - 1]);
-            h264::hpel_h(
-                row,
-                &mut self.b1[y * stride..][..stride],
-                &mut self.b[(y + PAD) * stride..][..stride],
-            );
-        }
-        for y in 0..PAD {
-            self.b.copy_within(top_start..top_start + stride, y * stride);
-            self.b
-                .copy_within(bot_start..bot_start + stride, (PAD + h + y) * stride);
-        }
-        for y in 0..rows {
+        let emit_row = |y: usize,
+                        g: &[u8],
+                        b: &[u8],
+                        b1: &[i16],
+                        h_plane: &mut [u8],
+                        j_plane: &mut [u8]| {
             let yc = y as isize - PAD as isize;
             // When all 6 vertical taps clamp to row 0 or row h - 1, `h` matches `g` and `j`
             // matches `b` bit-for-bit since `1 - 5 + 20 + 20 - 5 + 1 == 32`.
             if yc + 3 <= 0 {
-                self.h[y * stride..][..stride]
-                    .copy_from_slice(&self.g[top_start..top_start + stride]);
-                self.j[y * stride..][..stride]
-                    .copy_from_slice(&self.b[top_start..top_start + stride]);
-                continue;
+                h_plane[y * stride..][..stride]
+                    .copy_from_slice(&g[top_start..top_start + stride]);
+                j_plane[y * stride..][..stride]
+                    .copy_from_slice(&b[top_start..top_start + stride]);
+                return;
             }
             if yc - 2 >= h as isize - 1 {
-                self.h[y * stride..][..stride]
-                    .copy_from_slice(&self.g[bot_start..bot_start + stride]);
-                self.j[y * stride..][..stride]
-                    .copy_from_slice(&self.b[bot_start..bot_start + stride]);
-                continue;
+                h_plane[y * stride..][..stride]
+                    .copy_from_slice(&g[bot_start..bot_start + stride]);
+                j_plane[y * stride..][..stride]
+                    .copy_from_slice(&b[bot_start..bot_start + stride]);
+                return;
             }
             // Vertical taps: rows yc - 2 to yc + 3, clamped.
             let taps: [usize; 6] = core::array::from_fn(|k| clamp_row(yc - 2 + k as isize));
-            let g = &self.g;
             h264::hpel_v(
                 taps.map(|t| &g[(t + PAD) * stride..][..stride]),
-                &mut self.h[y * stride..][..stride],
+                &mut h_plane[y * stride..][..stride],
             );
-            let b1 = &self.b1;
             h264::hpel_j(
-                taps.map(|t| &b1[t * stride..][..stride]),
-                &mut self.j[y * stride..][..stride],
+                taps.map(|t| &b1[(t & (B1_RING - 1)) * stride..][..stride]),
+                &mut j_plane[y * stride..][..stride],
             );
+        };
+        // Fused pass: compute horizontal sums into the 8-row ring buffer and immediately emit
+        // every vertical/diagonal row whose 6 taps are now ready in cache.
+        let mut next_y = 0usize;
+        for src_y in 0..h {
+            let g = &self.g[(src_y + PAD) * stride..][..stride];
+            let row = &mut self.row;
+            row[..2].fill(g[0]);
+            row[2..2 + stride].copy_from_slice(g);
+            row[2 + stride..].fill(g[stride - 1]);
+            let ring_slot = src_y & (B1_RING - 1);
+            h264::hpel_h(
+                row,
+                &mut self.b1[ring_slot * stride..][..stride],
+                &mut self.b[(src_y + PAD) * stride..][..stride],
+            );
+            if src_y == 0 {
+                for y in 0..PAD {
+                    self.b.copy_within(top_start..top_start + stride, y * stride);
+                }
+            }
+            while next_y < rows && (next_y as isize - PAD as isize + 3) <= src_y as isize {
+                emit_row(next_y, &self.g, &self.b, &self.b1, &mut self.h, &mut self.j);
+                next_y += 1;
+            }
+        }
+        for y in 0..PAD {
+            self.b
+                .copy_within(bot_start..bot_start + stride, (PAD + h + y) * stride);
+        }
+        while next_y < rows {
+            emit_row(next_y, &self.g, &self.b, &self.b1, &mut self.h, &mut self.j);
+            next_y += 1;
         }
     }
 

@@ -407,9 +407,16 @@ impl StyxH264 {
         }
     }
 
-    /// The best Intra16x16 mode for the macroblock, its SAD, and its prediction in `pred`.
-    fn best_intra16(&self, at: (usize, usize), pred: &mut [u8; 256]) -> (u8, u32) {
-        let mut best = (I16_DC, u32::MAX);
+    /// The best Intra16x16 mode for the macroblock with SAD strictly below `limit`, its SAD,
+    /// and its prediction in `pred`.
+    fn best_intra16_limit(
+        &self,
+        at: (usize, usize),
+        pred: &mut [u8; 256],
+        limit: u32,
+    ) -> Option<(u8, u32)> {
+        let mut best: Option<(u8, u32)> = None;
+        let mut best_sad = limit;
         let mut buf_b = [0u8; 256];
         let mut best_buf: &mut [u8; 256] = pred;
         let mut cand_buf: &mut [u8; 256] = &mut buf_b;
@@ -417,15 +424,16 @@ impl StyxH264 {
         let xy = (at.0 * 16, at.1 * 16);
         for mode in [I16_VERTICAL, I16_HORIZONTAL, I16_DC] {
             if picture::intra16(&self.cur.y, at, mode, cand_buf) {
-                let s = picture::sad16_limit(&self.src.y, xy, cand_buf, best.1);
-                if s < best.1 {
-                    best = (mode, s);
+                let s = picture::sad16_limit(&self.src.y, xy, cand_buf, best_sad);
+                if s < best_sad {
+                    best = Some((mode, s));
+                    best_sad = s;
                     std::mem::swap(&mut best_buf, &mut cand_buf);
                     swapped = !swapped;
                 }
             }
         }
-        if swapped {
+        if best.is_some() && swapped {
             pred.copy_from_slice(&buf_b);
         }
         best
@@ -434,7 +442,9 @@ impl StyxH264 {
     /// Codes the macroblock at `at` as Intra16x16 (`skip_run`: in a P slice).
     fn intra_mb(&mut self, at: (usize, usize), skip_run: Option<&mut u32>, fp: &FrameParams) {
         let mut pred = [0u8; 256];
-        let (mode, _) = self.best_intra16(at, &mut pred);
+        let (mode, _) = self
+            .best_intra16_limit(at, &mut pred, u32::MAX)
+            .expect("I16_DC is always valid");
         self.intra_mb_with_pred(at, mode, &pred, skip_run, fp);
     }
 
@@ -652,6 +662,46 @@ impl StyxH264 {
         best
     }
 
+    /// Predicts and codes luma only for an inter macroblock at `mv`.
+    fn code_inter_luma(
+        &mut self,
+        at: (usize, usize),
+        mv: [i32; 2],
+        pred_y: &mut [u8; 256],
+        fp: &FrameParams,
+    ) {
+        let xy = (at.0 * 16, at.1 * 16);
+        if mv[0] % 4 == 0 && mv[1] % 4 == 0 {
+            picture::luma_mc(&self.reference.y, xy, mv, pred_y);
+        } else {
+            self.half.predict(&self.reference.y, xy, mv, pred_y);
+        }
+        self.code
+            .code_luma(&self.src.y, xy, pred_y, fp.qp, &fp.q_y_inter, false);
+    }
+
+    /// Predicts and codes chroma only for an inter macroblock at `mv`.
+    fn code_inter_chroma(
+        &mut self,
+        at: (usize, usize),
+        mv: [i32; 2],
+        pred_u: &mut [u8; 64],
+        pred_v: &mut [u8; 64],
+        fp: &FrameParams,
+    ) {
+        let cxy = (at.0 * 8, at.1 * 8);
+        picture::chroma_mc(&self.reference.u, cxy, mv, pred_u);
+        picture::chroma_mc(&self.reference.v, cxy, mv, pred_v);
+        self.code.code_chroma(
+            [&self.src.u, &self.src.v],
+            cxy,
+            [pred_u, pred_v],
+            fp.qpc,
+            &fp.q_c_inter,
+            false,
+        );
+    }
+
     /// Codes `self.code` as an inter macroblock predicted at `mv`; leaves the predictions in
     /// `pred`.
     fn code_inter(
@@ -661,24 +711,8 @@ impl StyxH264 {
         pred: &mut ([u8; 256], [u8; 64], [u8; 64]),
         fp: &FrameParams,
     ) {
-        let (xy, cxy) = ((at.0 * 16, at.1 * 16), (at.0 * 8, at.1 * 8));
-        if mv[0] % 4 == 0 && mv[1] % 4 == 0 {
-            picture::luma_mc(&self.reference.y, xy, mv, &mut pred.0);
-        } else {
-            self.half.predict(&self.reference.y, xy, mv, &mut pred.0);
-        }
-        picture::chroma_mc(&self.reference.u, cxy, mv, &mut pred.1);
-        picture::chroma_mc(&self.reference.v, cxy, mv, &mut pred.2);
-        self.code
-            .code_luma(&self.src.y, xy, &pred.0, fp.qp, &fp.q_y_inter, false);
-        self.code.code_chroma(
-            [&self.src.u, &self.src.v],
-            cxy,
-            [&pred.1, &pred.2],
-            fp.qpc,
-            &fp.q_c_inter,
-            false,
-        );
+        self.code_inter_luma(at, mv, &mut pred.0, fp);
+        self.code_inter_chroma(at, mv, &mut pred.1, &mut pred.2, fp);
     }
 
     fn p_mb(&mut self, at: (usize, usize), skip_run: &mut u32, fp: &FrameParams) {
@@ -686,9 +720,14 @@ impl StyxH264 {
         let mut pred = ([0u8; 256], [0u8; 64], [0u8; 64]);
         let (xy, cxy) = ((at.0 * 16, at.1 * 16), (at.0 * 8, at.1 * 8));
         let at_i = at.1 * self.mbs.0 + at.0;
-        // P_Skip when the skip vector leaves nothing to code.
-        self.code_inter(at, skip_mv, &mut pred, fp);
-        let skip = self.code.cbp_luma == 0 && self.code.cbp_chroma == 0;
+        // P_Skip when the skip vector leaves nothing to code. Evaluate luma first so nonzero
+        // luma skips chroma MC/FDCT/quant when motion search picks a different MV or intra wins.
+        self.code_inter_luma(at, skip_mv, &mut pred.0, fp);
+        let chroma_done = self.code.cbp_luma == 0;
+        if chroma_done {
+            self.code_inter_chroma(at, skip_mv, &mut pred.1, &mut pred.2, fp);
+        }
+        let skip = chroma_done && self.code.cbp_chroma == 0;
         let mv = if skip {
             skip_mv
         } else {
@@ -696,14 +735,20 @@ impl StyxH264 {
             if self.subpel {
                 (mv, cost) = self.refine(at, (mv, cost), mvp, fp.lambda);
             }
-            let mut ipred = [0u8; 256];
-            let (imode, intra) = self.best_intra16(at, &mut ipred);
-            if intra.saturating_add(8 * fp.lambda) < cost {
-                self.intra_mb_with_pred(at, imode, &ipred, Some(skip_run), fp);
-                return;
+            let intra_bias = 8 * fp.lambda;
+            if cost > intra_bias {
+                let mut ipred = [0u8; 256];
+                if let Some((imode, _)) =
+                    self.best_intra16_limit(at, &mut ipred, cost - intra_bias)
+                {
+                    self.intra_mb_with_pred(at, imode, &ipred, Some(skip_run), fp);
+                    return;
+                }
             }
             if mv != skip_mv {
                 self.code_inter(at, mv, &mut pred, fp);
+            } else if !chroma_done {
+                self.code_inter_chroma(at, skip_mv, &mut pred.1, &mut pred.2, fp);
             }
             mv
         };
