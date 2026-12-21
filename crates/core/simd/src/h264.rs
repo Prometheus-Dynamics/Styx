@@ -27,6 +27,23 @@ pub struct Quant4 {
     pub qbits: u32,
 }
 
+impl Quant4 {
+    /// Per-position maximum `|c|` guaranteed to quantise to zero (`|c| * mf[i] + f < 1 << qbits`).
+    pub fn zero_thresholds(&self, ac_only: bool) -> [u16; 16] {
+        let limit_q = 1u32 << self.qbits;
+        let rem_q = limit_q.saturating_sub(self.f as u32);
+        core::array::from_fn(|i| {
+            if ac_only && i == 0 {
+                u16::MAX
+            } else {
+                let mf = self.mf[i] as u32;
+                let min_nz = rem_q.div_ceil(mf);
+                min_nz.saturating_sub(1).min(u16::MAX as u32) as u16
+            }
+        })
+    }
+}
+
 /// The forward core transform of a 4x4 residual.
 pub fn fdct4(r: &[i32; 16]) -> [i32; 16] {
     let mut t = [0i32; 16];
@@ -120,23 +137,126 @@ pub fn sad16_scalar(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> u32
     s
 }
 
-/// SAD of two 16x16 blocks with early exit: if the partial sum reaches `limit`, returns a value
-/// `>= limit`; otherwise returns the exact SAD.
+/// Early-exit 16x16 SAD: if the partial sum reaches `limit`, returns a value `>= limit`;
+/// otherwise returns the exact SAD.
 pub fn sad16_limit(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize, limit: u32) -> u32 {
     assert!(a.len() >= 15 * a_stride + 16 && b.len() >= 15 * b_stride + 16);
     #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
-    if super::vector_enabled()
-        && (cfg!(target_arch = "x86_64") || super::X86FeatureSet::detect().sse2)
-    {
-        // SAFETY: SSE2 support is guaranteed on x86_64 (or verified on x86) and lengths were asserted above.
-        return unsafe { super::x86::h264::sad16_limit_sse2(a, a_stride, b, b_stride, limit) };
+    if super::vector_enabled() {
+        if super::X86FeatureSet::detect().avx2 {
+            // SAFETY: AVX2 support was verified and lengths were asserted above.
+            return unsafe {
+                super::x86::h264::sad16_limit_avx2(a.as_ptr(), a_stride, b.as_ptr(), b_stride, limit)
+            };
+        }
+        if cfg!(target_arch = "x86_64") || super::X86FeatureSet::detect().sse2 {
+            // SAFETY: SSE2 support is guaranteed on x86_64 (or verified on x86) and lengths were asserted above.
+            return unsafe {
+                super::x86::h264::sad16_limit_sse2(a.as_ptr(), a_stride, b.as_ptr(), b_stride, limit)
+            };
+        }
     }
     #[cfg(all(feature = "neon", target_arch = "aarch64"))]
     if super::vector_enabled() {
         // SAFETY: NEON is part of the AArch64 baseline and lengths were asserted above.
-        return unsafe { super::neon::h264::sad16_limit_neon(a, a_stride, b, b_stride, limit) };
+        return unsafe {
+            super::neon::h264::sad16_limit_neon(a.as_ptr(), a_stride, b.as_ptr(), b_stride, limit)
+        };
     }
     sad16_limit_scalar(a, a_stride, b, b_stride, limit)
+}
+
+/// Fast per-picture handle for H.264 SAD kernels so motion search and subpel refinement check
+/// `vector_enabled()` and CPU feature flags once per picture instead of per candidate.
+#[derive(Clone, Copy, Debug)]
+pub struct SadFn {
+    pub sad16_limit: unsafe fn(*const u8, usize, *const u8, usize, u32) -> u32,
+    pub sad_avg16_limit:
+        unsafe fn(*const u8, usize, *const u8, usize, *const u8, usize, u32) -> u32,
+}
+
+unsafe fn sad16_limit_scalar_ptr(
+    a: *const u8,
+    a_stride: usize,
+    b: *const u8,
+    b_stride: usize,
+    limit: u32,
+) -> u32 {
+    let mut s = 0u32;
+    for r in 0..16 {
+        // SAFETY: caller guarantees `15 * stride + 16` readable bytes.
+        unsafe {
+            let ap = a.add(r * a_stride);
+            let bp = b.add(r * b_stride);
+            for c in 0..16 {
+                s += u32::from((*ap.add(c)).abs_diff(*bp.add(c)));
+            }
+        }
+        if s >= limit {
+            return s;
+        }
+    }
+    s
+}
+
+unsafe fn sad_avg16_limit_scalar_ptr(
+    src: *const u8,
+    src_stride: usize,
+    a: *const u8,
+    a_stride: usize,
+    b: *const u8,
+    b_stride: usize,
+    limit: u32,
+) -> u32 {
+    let mut s = 0u32;
+    for r in 0..16 {
+        // SAFETY: caller guarantees `15 * stride + 16` readable bytes.
+        unsafe {
+            let sp = src.add(r * src_stride);
+            let ap = a.add(r * a_stride);
+            let bp = b.add(r * b_stride);
+            for c in 0..16 {
+                let avg = ((u16::from(*ap.add(c)) + u16::from(*bp.add(c)) + 1) >> 1) as u8;
+                s += u32::from((*sp.add(c)).abs_diff(avg));
+            }
+        }
+        if s >= limit {
+            return s;
+        }
+    }
+    s
+}
+
+impl SadFn {
+    /// Selects the fastest available SAD kernel pair for the current policy and CPU.
+    pub fn current() -> Self {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        if super::vector_enabled() {
+            if super::X86FeatureSet::detect().avx2 {
+                return Self {
+                    sad16_limit: super::x86::h264::sad16_limit_avx2,
+                    sad_avg16_limit: super::x86::h264::sad_avg16_limit_avx2,
+                };
+            }
+            if cfg!(target_arch = "x86_64") || super::X86FeatureSet::detect().sse2 {
+                return Self {
+                    sad16_limit: super::x86::h264::sad16_limit_sse2,
+                    sad_avg16_limit: super::x86::h264::sad_avg16_limit_sse2,
+                };
+            }
+        }
+        #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+        if super::vector_enabled() {
+            return Self {
+                sad16_limit: super::neon::h264::sad16_limit_neon,
+                sad_avg16_limit: super::neon::h264::sad_avg16_limit_neon,
+            };
+        }
+        Self {
+            sad16_limit: sad16_limit_scalar_ptr,
+            sad_avg16_limit: sad_avg16_limit_scalar_ptr,
+        }
+    }
 }
 
 /// The scalar early-exit SAD.
@@ -192,6 +312,7 @@ pub fn residual_quant(
         dc,
         levels,
         None,
+        None,
     )
 }
 
@@ -222,6 +343,39 @@ pub fn residual_quant_masks(
         dc,
         levels,
         Some(masks),
+        None,
+    )
+}
+
+/// Same as [`residual_quant_masks`], accepting precomputed [`Quant4::zero_thresholds`] so
+/// repeated per-macroblock calls avoid recomputing integer divisions.
+#[allow(clippy::too_many_arguments)]
+pub fn residual_quant_masks_thr(
+    src: &[u8],
+    src_stride: usize,
+    pred: &[u8],
+    pred_stride: usize,
+    grid: (usize, usize),
+    q: &Quant4,
+    thr: &[u16; 16],
+    ac_only: bool,
+    dc: &mut [i32],
+    levels: &mut [[i32; 16]],
+    masks: &mut [u16],
+) -> SimdBackend {
+    assert!(masks.len() >= grid.0 * grid.1);
+    residual_quant_inner(
+        src,
+        src_stride,
+        pred,
+        pred_stride,
+        grid,
+        q,
+        ac_only,
+        dc,
+        levels,
+        Some(masks),
+        Some(thr),
     )
 }
 
@@ -237,6 +391,7 @@ fn residual_quant_inner(
     dc: &mut [i32],
     levels: &mut [[i32; 16]],
     masks: Option<&mut [u16]>,
+    thr: Option<&[u16; 16]>,
 ) -> SimdBackend {
     check_grid(src, src_stride, grid);
     check_grid(pred, pred_stride, grid);
@@ -244,6 +399,14 @@ fn residual_quant_inner(
     assert!(dc.len() >= n && levels.len() >= n && (15..=23).contains(&q.qbits));
     #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
     if super::vector_enabled() && super::X86FeatureSet::detect().avx2 {
+        let local_thr;
+        let t = match thr {
+            Some(t) => t,
+            None => {
+                local_thr = q.zero_thresholds(ac_only);
+                &local_thr
+            }
+        };
         // SAFETY: AVX2 support was verified, `check_grid` passed, and lengths were asserted above.
         unsafe {
             super::x86::h264::residual_quant_avx2(
@@ -253,6 +416,7 @@ fn residual_quant_inner(
                 pred_stride,
                 grid,
                 q,
+                t,
                 ac_only,
                 dc,
                 levels,
@@ -263,6 +427,14 @@ fn residual_quant_inner(
     }
     #[cfg(all(feature = "neon", target_arch = "aarch64"))]
     if super::vector_enabled() {
+        let local_thr;
+        let t = match thr {
+            Some(t) => t,
+            None => {
+                local_thr = q.zero_thresholds(ac_only);
+                &local_thr
+            }
+        };
         // SAFETY: NEON is part of the AArch64 baseline, `check_grid` passed, and lengths were asserted above.
         unsafe {
             super::neon::h264::residual_quant_neon(
@@ -272,6 +444,7 @@ fn residual_quant_inner(
                 pred_stride,
                 grid,
                 q,
+                t,
                 ac_only,
                 dc,
                 levels,
@@ -280,6 +453,7 @@ fn residual_quant_inner(
         }
         return SimdBackend::Neon;
     }
+    let _ = thr;
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if let Some(b) = super::rvv::h264::residual_quant(
         src,

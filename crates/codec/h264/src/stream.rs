@@ -8,7 +8,7 @@
 //! exactly what a decoder holds), and a steady stream of one size allocates nothing.
 
 use styx_codec_api::CodecError;
-use styx_simd::h264::Quant4;
+use styx_simd::h264::{Quant4, SadFn};
 
 use crate::bits::{Bits, nal};
 use crate::headers;
@@ -29,23 +29,37 @@ struct FrameParams {
     q_y_inter: Quant4,
     q_c_intra: Quant4,
     q_c_inter: Quant4,
+    thr_y_intra: [u16; 16],
+    thr_y_inter: [u16; 16],
+    thr_c_intra: [u16; 16],
+    thr_c_inter: [u16; 16],
     sc_y: [i32; 16],
     sc_c: [i32; 16],
+    sad: SadFn,
 }
 
 impl FrameParams {
     fn new(qp: u8) -> Self {
         let qpc = tables::chroma_qp(qp);
+        let q_y_intra = quantiser(qp, true);
+        let q_y_inter = quantiser(qp, false);
+        let q_c_intra = quantiser(qpc, true);
+        let q_c_inter = quantiser(qpc, false);
         Self {
             qp,
             qpc,
             lambda: lambda(qp),
-            q_y_intra: quantiser(qp, true),
-            q_y_inter: quantiser(qp, false),
-            q_c_intra: quantiser(qpc, true),
-            q_c_inter: quantiser(qpc, false),
+            thr_y_intra: q_y_intra.zero_thresholds(true),
+            thr_y_inter: q_y_inter.zero_thresholds(false),
+            thr_c_intra: q_c_intra.zero_thresholds(true),
+            thr_c_inter: q_c_inter.zero_thresholds(true),
+            q_y_intra,
+            q_y_inter,
+            q_c_intra,
+            q_c_inter,
             sc_y: scale(qp),
             sc_c: scale(qpc),
+            sad: SadFn::current(),
         }
     }
 }
@@ -182,11 +196,11 @@ fn lambda(qp: u8) -> u32 {
         .max(1.0) as u32
 }
 
-/// Bits of `se(v)`.
+/// Total bits of `se(dx) + se(dy)`, branchless:
+/// `se(v)` has length `2 * |v|.bit_width() + 1` for all `|v| <= 2^30 - 1`.
 #[inline(always)]
-pub(super) fn se_bits(v: i32) -> u32 {
-    let k = if v > 0 { 2 * v - 1 } else { -2 * v } as u32;
-    2 * (k + 1).bit_width() - 1
+pub(super) fn mv_bits(dx: i32, dy: i32) -> u32 {
+    2 * (dx.unsigned_abs().bit_width() + dy.unsigned_abs().bit_width() + 1)
 }
 
 fn median(a: i32, b: i32, c: i32) -> i32 {
@@ -463,16 +477,26 @@ impl StyxH264 {
         picture::chroma_dc(&self.cur.v, at, &mut pv);
         let (xy, cxy) = ((at.0 * 16, at.1 * 16), (at.0 * 8, at.1 * 8));
         let code = &mut self.code;
-        code.code_luma(&self.src.y, xy, pred, fp.qp, &fp.q_y_intra, true);
+        code.code_luma(
+            &self.src.y,
+            xy,
+            pred,
+            16,
+            fp.qp,
+            &fp.q_y_intra,
+            &fp.thr_y_intra,
+            true,
+        );
         code.code_chroma(
             [&self.src.u, &self.src.v],
             cxy,
             [&pu, &pv],
             fp.qpc,
             &fp.q_c_intra,
+            &fp.thr_c_intra,
             true,
         );
-        code.recon_luma(&mut self.cur.y, xy, pred, fp.qp, &fp.sc_y, true);
+        code.recon_luma(&mut self.cur.y, xy, pred, 16, fp.qp, &fp.sc_y, true);
         code.recon_chroma(
             [&mut self.cur.u, &mut self.cur.v],
             cxy,
@@ -544,9 +568,21 @@ impl StyxH264 {
     /// Whole-pel diamond search around the best of zero, `mvp`, the hint and the neighbours'
     /// vectors, the block kept inside the reference; returns the vector (quarter pels) and its
     /// cost.
-    fn search(&self, (mbx, mby): (usize, usize), mvp: [i32; 2], lambda: u32) -> ([i32; 2], u32) {
+    fn search(
+        &self,
+        (mbx, mby): (usize, usize),
+        mvp: [i32; 2],
+        lambda: u32,
+        sad_fn: &SadFn,
+    ) -> ([i32; 2], u32) {
         let (x, y) = (mbx as i32 * 16, mby as i32 * 16);
         let (w, h) = (self.reference.y.w as i32, self.reference.y.h as i32);
+        let src_w = self.src.y.w;
+        let ref_w = self.reference.y.w;
+        // SAFETY: `(x, y)` is a valid macroblock inside `self.src.y`.
+        let src_ptr = unsafe { self.src.y.data.as_ptr().add(y as usize * src_w + x as usize) };
+        let ref_base = self.reference.y.data.as_ptr();
+        let sad16 = sad_fn.sad16_limit;
         let cost = |d: [i32; 2], limit: u32| -> Option<u32> {
             let (rx, ry) = (x + d[0], y + d[1]);
             if rx < 0
@@ -558,17 +594,20 @@ impl StyxH264 {
             {
                 return None;
             }
-            let mv_cost = lambda * (se_bits(4 * d[0] - mvp[0]) + se_bits(4 * d[1] - mvp[1]));
+            let mv_cost = lambda * mv_bits(4 * d[0] - mvp[0], 4 * d[1] - mvp[1]);
             if mv_cost >= limit {
                 return None;
             }
-            let sad = picture::sad16_at_limit(
-                &self.src.y,
-                (x as usize, y as usize),
-                &self.reference.y,
-                (rx as usize, ry as usize),
-                limit - mv_cost,
-            );
+            // SAFETY: `(rx, ry)` was verified inside `0..=w-16` × `0..=h-16`.
+            let sad = unsafe {
+                sad16(
+                    src_ptr,
+                    src_w,
+                    ref_base.add(ry as usize * ref_w + rx as usize),
+                    ref_w,
+                    limit - mv_cost,
+                )
+            };
             let total = sad.saturating_add(mv_cost);
             (total < limit).then_some(total)
         };
@@ -632,6 +671,7 @@ impl StyxH264 {
         best: ([i32; 2], u32),
         mvp: [i32; 2],
         lambda: u32,
+        sad: &SadFn,
     ) -> ([i32; 2], u32) {
         self.half.refine(
             &self.reference.y,
@@ -640,25 +680,55 @@ impl StyxH264 {
             best,
             mvp,
             lambda,
+            sad,
         )
     }
 
     /// Predicts and codes luma only for an inter macroblock at `mv`.
+    /// Returns `Some(ref_offset)` when `mv` is an in-bounds whole-pel vector so the caller can
+    /// read `self.reference.y` directly with zero 256-byte `memcpy` into `pred_y`.
     fn code_inter_luma(
         &mut self,
         at: (usize, usize),
         mv: [i32; 2],
         pred_y: &mut [u8; 256],
         fp: &FrameParams,
-    ) {
+    ) -> Option<usize> {
         let xy = (at.0 * 16, at.1 * 16);
-        if mv[0] % 4 == 0 && mv[1] % 4 == 0 {
+        if mv[0] & 3 == 0 && mv[1] & 3 == 0 {
+            let sx = xy.0 as isize + (mv[0] >> 2) as isize;
+            let sy = xy.1 as isize + (mv[1] >> 2) as isize;
+            let rw = self.reference.y.w;
+            if sx >= 0 && sy >= 0 && sx as usize + 16 <= rw && sy as usize + 16 <= self.reference.y.h
+            {
+                let off = sy as usize * rw + sx as usize;
+                self.code.code_luma(
+                    &self.src.y,
+                    xy,
+                    &self.reference.y.data[off..],
+                    rw,
+                    fp.qp,
+                    &fp.q_y_inter,
+                    &fp.thr_y_inter,
+                    false,
+                );
+                return Some(off);
+            }
             picture::luma_mc(&self.reference.y, xy, mv, pred_y);
         } else {
             self.half.predict(&self.reference.y, xy, mv, pred_y);
         }
-        self.code
-            .code_luma(&self.src.y, xy, pred_y, fp.qp, &fp.q_y_inter, false);
+        self.code.code_luma(
+            &self.src.y,
+            xy,
+            pred_y,
+            16,
+            fp.qp,
+            &fp.q_y_inter,
+            &fp.thr_y_inter,
+            false,
+        );
+        None
     }
 
     /// Predicts and codes chroma only for an inter macroblock at `mv`.
@@ -679,21 +749,23 @@ impl StyxH264 {
             [pred_u, pred_v],
             fp.qpc,
             &fp.q_c_inter,
+            &fp.thr_c_inter,
             false,
         );
     }
 
     /// Codes `self.code` as an inter macroblock predicted at `mv`; leaves the predictions in
-    /// `pred`.
+    /// `pred` (or returns `Some(ref_offset)` for whole-pel in-bounds luma).
     fn code_inter(
         &mut self,
         at: (usize, usize),
         mv: [i32; 2],
         pred: &mut ([u8; 256], [u8; 64], [u8; 64]),
         fp: &FrameParams,
-    ) {
-        self.code_inter_luma(at, mv, &mut pred.0, fp);
+    ) -> Option<usize> {
+        let ref_off = self.code_inter_luma(at, mv, &mut pred.0, fp);
         self.code_inter_chroma(at, mv, &mut pred.1, &mut pred.2, fp);
+        ref_off
     }
 
     fn p_mb(&mut self, at: (usize, usize), skip_run: &mut u32, fp: &FrameParams) {
@@ -703,7 +775,7 @@ impl StyxH264 {
         let at_i = at.1 * self.mbs.0 + at.0;
         // P_Skip when the skip vector leaves nothing to code. Evaluate luma first so nonzero
         // luma skips chroma MC/FDCT/quant when motion search picks a different MV or intra wins.
-        self.code_inter_luma(at, skip_mv, &mut pred.0, fp);
+        let mut luma_ref = self.code_inter_luma(at, skip_mv, &mut pred.0, fp);
         let chroma_done = self.code.cbp_luma == 0;
         if chroma_done {
             self.code_inter_chroma(at, skip_mv, &mut pred.1, &mut pred.2, fp);
@@ -712,9 +784,9 @@ impl StyxH264 {
         let mv = if skip {
             skip_mv
         } else {
-            let (mut mv, mut cost) = self.search(at, mvp, fp.lambda);
+            let (mut mv, mut cost) = self.search(at, mvp, fp.lambda, &fp.sad);
             if self.subpel {
-                (mv, cost) = self.refine(at, (mv, cost), mvp, fp.lambda);
+                (mv, cost) = self.refine(at, (mv, cost), mvp, fp.lambda, &fp.sad);
             }
             let intra_bias = 8 * fp.lambda;
             if cost > intra_bias {
@@ -727,14 +799,23 @@ impl StyxH264 {
                 }
             }
             if mv != skip_mv {
-                self.code_inter(at, mv, &mut pred, fp);
+                luma_ref = self.code_inter(at, mv, &mut pred, fp);
             } else if !chroma_done {
                 self.code_inter_chroma(at, skip_mv, &mut pred.1, &mut pred.2, fp);
             }
             mv
         };
         if skip {
-            self.cur.y.put(xy.0, xy.1, 16, &pred.0);
+            if let Some(off) = luma_ref {
+                let rw = self.reference.y.w;
+                let cw = self.cur.y.w;
+                for r in 0..16 {
+                    self.cur.y.data[(xy.1 + r) * cw + xy.0..][..16]
+                        .copy_from_slice(&self.reference.y.data[off + r * rw..][..16]);
+                }
+            } else {
+                self.cur.y.put(xy.0, xy.1, 16, &pred.0);
+            }
             self.cur.u.put(cxy.0, cxy.1, 8, &pred.1);
             self.cur.v.put(cxy.0, cxy.1, 8, &pred.2);
             self.counts.set(at, None);
@@ -746,7 +827,20 @@ impl StyxH264 {
             return;
         }
         let code = &mut self.code;
-        code.recon_luma(&mut self.cur.y, xy, &pred.0, fp.qp, &fp.sc_y, false);
+        if let Some(off) = luma_ref {
+            let rw = self.reference.y.w;
+            code.recon_luma(
+                &mut self.cur.y,
+                xy,
+                &self.reference.y.data[off..],
+                rw,
+                fp.qp,
+                &fp.sc_y,
+                false,
+            );
+        } else {
+            code.recon_luma(&mut self.cur.y, xy, &pred.0, 16, fp.qp, &fp.sc_y, false);
+        }
         code.recon_chroma(
             [&mut self.cur.u, &mut self.cur.v],
             cxy,

@@ -47,14 +47,12 @@ pub(crate) unsafe fn sad16_neon(a: &[u8], a_stride: usize, b: &[u8], b_stride: u
 /// `15 * stride + 16` readable bytes.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn sad16_limit_neon(
-    a: &[u8],
+    mut ap: *const u8,
     a_stride: usize,
-    b: &[u8],
+    mut bp: *const u8,
     b_stride: usize,
     limit: u32,
 ) -> u32 {
-    let mut ap = a.as_ptr();
-    let mut bp = b.as_ptr();
     let mut acc0 = vdupq_n_u16(0);
     let mut acc1 = vdupq_n_u16(0);
     for step in 0..4 {
@@ -174,17 +172,14 @@ pub(crate) unsafe fn sad_avg16_neon(
 /// `15 * stride + 16` readable bytes.
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn sad_avg16_limit_neon(
-    src: &[u8],
+    mut sp: *const u8,
     src_stride: usize,
-    a: &[u8],
+    mut ap: *const u8,
     a_stride: usize,
-    b: &[u8],
+    mut bp: *const u8,
     b_stride: usize,
     limit: u32,
 ) -> u32 {
-    let mut sp = src.as_ptr();
-    let mut ap = a.as_ptr();
-    let mut bp = b.as_ptr();
     let mut acc0 = vdupq_n_u16(0);
     let mut acc1 = vdupq_n_u16(0);
     for step in 0..4 {
@@ -562,6 +557,7 @@ pub(crate) unsafe fn residual_quant_neon(
     pred_stride: usize,
     (bw, bh): (usize, usize),
     q: &Quant4,
+    thr: &[u16; 16],
     ac_only: bool,
     dc: &mut [i32],
     levels: &mut [[i32; 16]],
@@ -582,6 +578,8 @@ pub(crate) unsafe fn residual_quant_neon(
     let max_v = vdupq_n_s32(LEVEL_MAX);
     let neg_qbits = vdupq_n_s32(-(q.qbits as i32));
     let zero_s32 = vdupq_n_s32(0);
+    // SAFETY: `thr` has 16 `u16` elements = two `uint16x8_t` vectors.
+    let (thr0, thr1) = unsafe { (vld1q_u16(thr.as_ptr()), vld1q_u16(thr.as_ptr().add(8))) };
     // SAFETY: constant 4-lane bitmask arrays fit exactly in `uint32x4_t`.
     let (bits0, bits1, bits2, bits3) = unsafe {
         const BITS0: [u32; 4] = [1, 2, 4, 8];
@@ -654,57 +652,90 @@ pub(crate) unsafe fn residual_quant_neon(
 
                 // Block 0 (low 64-bit half).
                 let dst0 = levels.get_unchecked_mut(b).as_mut_ptr();
-                let l0a = q4(vget_low_s16(co[0]), mf0);
-                let l0b = q4(vget_low_s16(co[1]), mf1);
-                let l0c = q4(vget_low_s16(co[2]), mf2);
-                let l0d = q4(vget_low_s16(co[3]), mf3);
-                vst1q_s32(dst0, l0a);
-                vst1q_s32(dst0.add(4), l0b);
-                vst1q_s32(dst0.add(8), l0c);
-                vst1q_s32(dst0.add(12), l0d);
-                if ac_only {
-                    *dst0 = 0;
+                let b0_01 = vcombine_s16(vget_low_s16(co[0]), vget_low_s16(co[1]));
+                let b0_23 = vcombine_s16(vget_low_s16(co[2]), vget_low_s16(co[3]));
+                let z0 = vorrq_u16(
+                    vqsubq_u16(vreinterpretq_u16_s16(vabsq_s16(b0_01)), thr0),
+                    vqsubq_u16(vreinterpretq_u16_s16(vabsq_s16(b0_23)), thr1),
+                );
+                if vmaxvq_u16(z0) == 0 {
+                    vst1q_s32(dst0, zero_s32);
+                    vst1q_s32(dst0.add(4), zero_s32);
+                    vst1q_s32(dst0.add(8), zero_s32);
+                    vst1q_s32(dst0.add(12), zero_s32);
+                    if let Some(m) = masks.as_deref_mut() {
+                        *m.get_unchecked_mut(b) = 0;
+                    }
+                } else {
+                    let l0a = q4(vget_low_s16(co[0]), mf0);
+                    let l0b = q4(vget_low_s16(co[1]), mf1);
+                    let l0c = q4(vget_low_s16(co[2]), mf2);
+                    let l0d = q4(vget_low_s16(co[3]), mf3);
+                    vst1q_s32(dst0, l0a);
+                    vst1q_s32(dst0.add(4), l0b);
+                    vst1q_s32(dst0.add(8), l0c);
+                    vst1q_s32(dst0.add(12), l0d);
+                    if ac_only {
+                        *dst0 = 0;
+                    }
+                    if let Some(m) = masks.as_deref_mut() {
+                        let comb0 = vorrq_u32(
+                            vorrq_u32(
+                                vbicq_u32(bits0, vceqq_s32(l0a, zero_s32)),
+                                vbicq_u32(bits1, vceqq_s32(l0b, zero_s32)),
+                            ),
+                            vorrq_u32(
+                                vbicq_u32(bits2, vceqq_s32(l0c, zero_s32)),
+                                vbicq_u32(bits3, vceqq_s32(l0d, zero_s32)),
+                            ),
+                        );
+                        let mask0 = vaddvq_u32(comb0) as u16;
+                        *m.get_unchecked_mut(b) = if ac_only { mask0 & !1 } else { mask0 };
+                    }
                 }
 
                 // Block 1 (high 64-bit half).
                 let dst1 = levels.get_unchecked_mut(b + 1).as_mut_ptr();
-                let l1a = q4(vget_high_s16(co[0]), mf0);
-                let l1b = q4(vget_high_s16(co[1]), mf1);
-                let l1c = q4(vget_high_s16(co[2]), mf2);
-                let l1d = q4(vget_high_s16(co[3]), mf3);
-                vst1q_s32(dst1, l1a);
-                vst1q_s32(dst1.add(4), l1b);
-                vst1q_s32(dst1.add(8), l1c);
-                vst1q_s32(dst1.add(12), l1d);
-                if ac_only {
-                    *dst1 = 0;
-                }
-
-                if let Some(m) = masks.as_deref_mut() {
-                    let comb0 = vorrq_u32(
-                        vorrq_u32(
-                            vbicq_u32(bits0, vceqq_s32(l0a, zero_s32)),
-                            vbicq_u32(bits1, vceqq_s32(l0b, zero_s32)),
-                        ),
-                        vorrq_u32(
-                            vbicq_u32(bits2, vceqq_s32(l0c, zero_s32)),
-                            vbicq_u32(bits3, vceqq_s32(l0d, zero_s32)),
-                        ),
-                    );
-                    let comb1 = vorrq_u32(
-                        vorrq_u32(
-                            vbicq_u32(bits0, vceqq_s32(l1a, zero_s32)),
-                            vbicq_u32(bits1, vceqq_s32(l1b, zero_s32)),
-                        ),
-                        vorrq_u32(
-                            vbicq_u32(bits2, vceqq_s32(l1c, zero_s32)),
-                            vbicq_u32(bits3, vceqq_s32(l1d, zero_s32)),
-                        ),
-                    );
-                    let mask0 = vaddvq_u32(comb0) as u16;
-                    let mask1 = vaddvq_u32(comb1) as u16;
-                    *m.get_unchecked_mut(b) = if ac_only { mask0 & !1 } else { mask0 };
-                    *m.get_unchecked_mut(b + 1) = if ac_only { mask1 & !1 } else { mask1 };
+                let b1_01 = vcombine_s16(vget_high_s16(co[0]), vget_high_s16(co[1]));
+                let b1_23 = vcombine_s16(vget_high_s16(co[2]), vget_high_s16(co[3]));
+                let z1 = vorrq_u16(
+                    vqsubq_u16(vreinterpretq_u16_s16(vabsq_s16(b1_01)), thr0),
+                    vqsubq_u16(vreinterpretq_u16_s16(vabsq_s16(b1_23)), thr1),
+                );
+                if vmaxvq_u16(z1) == 0 {
+                    vst1q_s32(dst1, zero_s32);
+                    vst1q_s32(dst1.add(4), zero_s32);
+                    vst1q_s32(dst1.add(8), zero_s32);
+                    vst1q_s32(dst1.add(12), zero_s32);
+                    if let Some(m) = masks.as_deref_mut() {
+                        *m.get_unchecked_mut(b + 1) = 0;
+                    }
+                } else {
+                    let l1a = q4(vget_high_s16(co[0]), mf0);
+                    let l1b = q4(vget_high_s16(co[1]), mf1);
+                    let l1c = q4(vget_high_s16(co[2]), mf2);
+                    let l1d = q4(vget_high_s16(co[3]), mf3);
+                    vst1q_s32(dst1, l1a);
+                    vst1q_s32(dst1.add(4), l1b);
+                    vst1q_s32(dst1.add(8), l1c);
+                    vst1q_s32(dst1.add(12), l1d);
+                    if ac_only {
+                        *dst1 = 0;
+                    }
+                    if let Some(m) = masks.as_deref_mut() {
+                        let comb1 = vorrq_u32(
+                            vorrq_u32(
+                                vbicq_u32(bits0, vceqq_s32(l1a, zero_s32)),
+                                vbicq_u32(bits1, vceqq_s32(l1b, zero_s32)),
+                            ),
+                            vorrq_u32(
+                                vbicq_u32(bits2, vceqq_s32(l1c, zero_s32)),
+                                vbicq_u32(bits3, vceqq_s32(l1d, zero_s32)),
+                            ),
+                        );
+                        let mask1 = vaddvq_u32(comb1) as u16;
+                        *m.get_unchecked_mut(b + 1) = if ac_only { mask1 & !1 } else { mask1 };
+                    }
                 }
             }
             b += 2;

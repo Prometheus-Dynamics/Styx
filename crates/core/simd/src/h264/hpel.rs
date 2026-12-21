@@ -216,16 +216,46 @@ pub fn sad_avg16_limit(
     if crate::vector_enabled()
         && (cfg!(target_arch = "x86_64") || crate::X86FeatureSet::detect().sse2)
     {
+        if crate::X86FeatureSet::detect().avx2 {
+            // SAFETY: AVX2 support verified and slice lengths asserted above.
+            return unsafe {
+                crate::x86::h264::sad_avg16_limit_avx2(
+                    src.as_ptr(),
+                    src_stride,
+                    a.as_ptr(),
+                    a_stride,
+                    b.as_ptr(),
+                    b_stride,
+                    limit,
+                )
+            };
+        }
         // SAFETY: SSE2 support is guaranteed on x86_64 (or verified on x86) and slice lengths asserted above.
         return unsafe {
-            crate::x86::h264::sad_avg16_limit_sse2(src, src_stride, a, a_stride, b, b_stride, limit)
+            crate::x86::h264::sad_avg16_limit_sse2(
+                src.as_ptr(),
+                src_stride,
+                a.as_ptr(),
+                a_stride,
+                b.as_ptr(),
+                b_stride,
+                limit,
+            )
         };
     }
     #[cfg(all(feature = "neon", target_arch = "aarch64"))]
     if crate::vector_enabled() {
         // SAFETY: NEON is part of the AArch64 baseline and slice lengths were asserted above.
         return unsafe {
-            crate::neon::h264::sad_avg16_limit_neon(src, src_stride, a, a_stride, b, b_stride, limit)
+            crate::neon::h264::sad_avg16_limit_neon(
+                src.as_ptr(),
+                src_stride,
+                a.as_ptr(),
+                a_stride,
+                b.as_ptr(),
+                b_stride,
+                limit,
+            )
         };
     }
     sad_avg16_limit_scalar(src, src_stride, a, a_stride, b, b_stride, limit)

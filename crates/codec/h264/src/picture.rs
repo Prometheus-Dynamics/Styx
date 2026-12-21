@@ -267,21 +267,3 @@ pub(super) fn chroma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &
 pub(super) fn sad16_limit(src: &Plane, (x, y): (usize, usize), pred: &[u8; 256], limit: u32) -> u32 {
     styx_simd::h264::sad16_limit(&src.data[y * src.w + x..], src.w, pred, 16, limit)
 }
-
-/// SAD of the 16x16 block at (`x`, `y`) of `src` against `rf` at (`rx`, `ry`), both inside,
-/// exiting early once the partial SAD reaches `limit`.
-pub(super) fn sad16_at_limit(
-    src: &Plane,
-    (x, y): (usize, usize),
-    rf: &Plane,
-    (rx, ry): (usize, usize),
-    limit: u32,
-) -> u32 {
-    styx_simd::h264::sad16_limit(
-        &src.data[y * src.w + x..],
-        src.w,
-        &rf.data[ry * rf.w + rx..],
-        rf.w,
-        limit,
-    )
-}

@@ -100,26 +100,30 @@ fn from_mut(plane: &mut Plane, (x, y): (usize, usize)) -> &mut [u8] {
 }
 
 impl MbCode {
-    /// Quantises luma: `src`'s macroblock at `xy` against `pred` (16x16), Intra16x16 (DC
-    /// through its own transform) or inter.
+    /// Quantises luma: `src`'s macroblock at `xy` against `pred` (16x16 with row stride
+    /// `pred_stride`), Intra16x16 (DC through its own transform) or inter.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn code_luma(
         &mut self,
         src: &Plane,
         xy: (usize, usize),
-        pred: &[u8; 256],
+        pred: &[u8],
+        pred_stride: usize,
         qp: u8,
         q: &Quant4,
+        thr: &[u16; 16],
         i16: bool,
     ) {
         let mut dc = [0i32; 16];
         let mut rmasks = [0u16; 16];
-        h264::residual_quant_masks(
+        h264::residual_quant_masks_thr(
             from(src, xy),
             src.w,
             pred,
-            16,
+            pred_stride,
             (4, 4),
             q,
+            thr,
             i16,
             &mut dc,
             &mut self.luma,
@@ -178,6 +182,7 @@ impl MbCode {
     }
 
     /// Quantises chroma: `src`'s 8x8 blocks at `xy` against `pred` (Cb, Cr).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn code_chroma(
         &mut self,
         src: [&Plane; 2],
@@ -185,6 +190,7 @@ impl MbCode {
         pred: [&[u8; 64]; 2],
         qpc: u8,
         q: &Quant4,
+        thr: &[u16; 16],
         intra: bool,
     ) {
         let (mut any_dc, mut ac_or) = (false, 0u16);
@@ -192,13 +198,14 @@ impl MbCode {
             let mut dc = [0i32; 4];
             let mut rmasks = [0u16; 4];
             let ac = &mut self.chroma_ac[c];
-            h264::residual_quant_masks(
+            h264::residual_quant_masks_thr(
                 from(src[c], xy),
                 src[c].w,
                 pred[c],
                 8,
                 (2, 2),
                 q,
+                thr,
                 true,
                 &mut dc,
                 ac,
@@ -226,18 +233,25 @@ impl MbCode {
         }
     }
 
-    /// The decoder's luma: `pred` plus the dequantised residual, into `rec` at `xy`.
+    /// The decoder's luma: `pred` (16x16 with row stride `pred_stride`) plus the dequantised
+    /// residual, into `rec` at `xy`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn recon_luma(
         &self,
         rec: &mut Plane,
         xy: (usize, usize),
-        pred: &[u8; 256],
+        pred: &[u8],
+        pred_stride: usize,
         qp: u8,
         sc: &[i32; 16],
         i16: bool,
     ) {
         if !i16 && self.cbp_luma == 0 {
-            rec.put(xy.0, xy.1, 16, pred);
+            let w = rec.w;
+            for r in 0..16 {
+                rec.data[(xy.1 + r) * w + xy.0..][..16]
+                    .copy_from_slice(&pred[r * pred_stride..][..16]);
+            }
             return;
         }
         let dc = i16.then(|| dequant_luma_dc(&self.luma_dc, qp));
@@ -247,7 +261,7 @@ impl MbCode {
             sc,
             dc.as_ref().map(|d| &d[..]),
             pred,
-            16,
+            pred_stride,
             from_mut(rec, xy),
             w,
             (4, 4),
