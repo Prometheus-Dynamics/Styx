@@ -462,6 +462,34 @@ pub(crate) unsafe fn hpel_j_neon(rows: [&[i16]; 6], out: &mut [u8]) -> usize {
     x
 }
 
+/// Exact 4x4 `i16` transpose in each 64-bit half of four `int16x8_t` registers (2 blocks in parallel).
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn transpose_4x4_s16_x2(r: [int16x8_t; 4]) -> [int16x8_t; 4] {
+    let a0 = vtrn1q_s16(r[0], r[1]);
+    let a1 = vtrn2q_s16(r[0], r[1]);
+    let a2 = vtrn1q_s16(r[2], r[3]);
+    let a3 = vtrn2q_s16(r[2], r[3]);
+    [
+        vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(a0),
+            vreinterpretq_s32_s16(a2),
+        )),
+        vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(a1),
+            vreinterpretq_s32_s16(a3),
+        )),
+        vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(a0),
+            vreinterpretq_s32_s16(a2),
+        )),
+        vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(a1),
+            vreinterpretq_s32_s16(a3),
+        )),
+    ]
+}
+
 /// Exact 4x4 `i16` transpose across four `int16x4_t` registers.
 #[inline]
 #[target_feature(enable = "neon")]
@@ -570,7 +598,117 @@ pub(crate) unsafe fn residual_quant_neon(
     for by in 0..bh {
         let sy_base = by * 4 * src_stride;
         let py_base = by * 4 * pred_stride;
-        for bx in 0..bw {
+        let mut bx = 0usize;
+        while bx + 1 < bw {
+            let sx = sy_base + bx * 4;
+            let px = py_base + bx * 4;
+            // SAFETY: `check_grid` ensures 8 readable bytes per row (two adjacent 4x4 blocks).
+            unsafe {
+                macro_rules! load_pair {
+                    ($row:expr) => {{
+                        let s8 = vld1_u8(sp.add(sx + $row * src_stride));
+                        let p8 = vld1_u8(pp.add(px + $row * pred_stride));
+                        vreinterpretq_s16_u16(vsubl_u8(s8, p8))
+                    }};
+                }
+                let r = [load_pair!(0), load_pair!(1), load_pair!(2), load_pair!(3)];
+
+                // Column butterfly (exact `i16`, max magnitude 9180) for 2 blocks in parallel.
+                let a = vaddq_s16(r[0], r[3]);
+                let bb = vaddq_s16(r[1], r[2]);
+                let c = vsubq_s16(r[1], r[2]);
+                let d = vsubq_s16(r[0], r[3]);
+                let t = [
+                    vaddq_s16(a, bb),
+                    vaddq_s16(vshlq_n_s16::<1>(d), c),
+                    vsubq_s16(a, bb),
+                    vsubq_s16(d, vshlq_n_s16::<1>(c)),
+                ];
+                let u = transpose_4x4_s16_x2(t);
+
+                // Row butterfly (transposed output).
+                let a = vaddq_s16(u[0], u[3]);
+                let bb = vaddq_s16(u[1], u[2]);
+                let c = vsubq_s16(u[1], u[2]);
+                let d = vsubq_s16(u[0], u[3]);
+                let co_t = [
+                    vaddq_s16(a, bb),
+                    vaddq_s16(vshlq_n_s16::<1>(d), c),
+                    vsubq_s16(a, bb),
+                    vsubq_s16(d, vshlq_n_s16::<1>(c)),
+                ];
+                let co = transpose_4x4_s16_x2(co_t);
+                *dc.get_unchecked_mut(b) = i32::from(vgetq_lane_s16::<0>(co[0]));
+                *dc.get_unchecked_mut(b + 1) = i32::from(vgetq_lane_s16::<4>(co[0]));
+
+                let q4 = |c16: int16x4_t, mf: int32x4_t| {
+                    let v = vmovl_s16(c16);
+                    let mask = vcltzq_s32(v);
+                    let mag = vmlaq_s32(fv, vabsq_s32(v), mf);
+                    // `neg_qbits` is in `-23..=-15`, so `vshlq_s32` shifts right arithmetically.
+                    let l = vminq_s32(vshlq_s32(mag, neg_qbits), max_v);
+                    vbslq_s32(mask, vnegq_s32(l), l)
+                };
+
+                // Block 0 (low 64-bit half).
+                let dst0 = levels.get_unchecked_mut(b).as_mut_ptr();
+                let l0a = q4(vget_low_s16(co[0]), mf0);
+                let l0b = q4(vget_low_s16(co[1]), mf1);
+                let l0c = q4(vget_low_s16(co[2]), mf2);
+                let l0d = q4(vget_low_s16(co[3]), mf3);
+                vst1q_s32(dst0, l0a);
+                vst1q_s32(dst0.add(4), l0b);
+                vst1q_s32(dst0.add(8), l0c);
+                vst1q_s32(dst0.add(12), l0d);
+                if ac_only {
+                    *dst0 = 0;
+                }
+
+                // Block 1 (high 64-bit half).
+                let dst1 = levels.get_unchecked_mut(b + 1).as_mut_ptr();
+                let l1a = q4(vget_high_s16(co[0]), mf0);
+                let l1b = q4(vget_high_s16(co[1]), mf1);
+                let l1c = q4(vget_high_s16(co[2]), mf2);
+                let l1d = q4(vget_high_s16(co[3]), mf3);
+                vst1q_s32(dst1, l1a);
+                vst1q_s32(dst1.add(4), l1b);
+                vst1q_s32(dst1.add(8), l1c);
+                vst1q_s32(dst1.add(12), l1d);
+                if ac_only {
+                    *dst1 = 0;
+                }
+
+                if let Some(m) = masks.as_deref_mut() {
+                    let comb0 = vorrq_u32(
+                        vorrq_u32(
+                            vbicq_u32(bits0, vceqq_s32(l0a, zero_s32)),
+                            vbicq_u32(bits1, vceqq_s32(l0b, zero_s32)),
+                        ),
+                        vorrq_u32(
+                            vbicq_u32(bits2, vceqq_s32(l0c, zero_s32)),
+                            vbicq_u32(bits3, vceqq_s32(l0d, zero_s32)),
+                        ),
+                    );
+                    let comb1 = vorrq_u32(
+                        vorrq_u32(
+                            vbicq_u32(bits0, vceqq_s32(l1a, zero_s32)),
+                            vbicq_u32(bits1, vceqq_s32(l1b, zero_s32)),
+                        ),
+                        vorrq_u32(
+                            vbicq_u32(bits2, vceqq_s32(l1c, zero_s32)),
+                            vbicq_u32(bits3, vceqq_s32(l1d, zero_s32)),
+                        ),
+                    );
+                    let mask0 = vaddvq_u32(comb0) as u16;
+                    let mask1 = vaddvq_u32(comb1) as u16;
+                    *m.get_unchecked_mut(b) = if ac_only { mask0 & !1 } else { mask0 };
+                    *m.get_unchecked_mut(b + 1) = if ac_only { mask1 & !1 } else { mask1 };
+                }
+            }
+            b += 2;
+            bx += 2;
+        }
+        if bx < bw {
             let sx = sy_base + bx * 4;
             let px = py_base + bx * 4;
             // SAFETY: `check_grid` ensures 4 readable bytes per row for all 4 rows.
@@ -700,19 +838,40 @@ pub(crate) unsafe fn recon_neon(
                 let lv1 = vld1q_s32(lp.add(4));
                 let lv2 = vld1q_s32(lp.add(8));
                 let lv3 = vld1q_s32(lp.add(12));
-                if dc.is_none() {
-                    let any = vorrq_s32(vorrq_s32(lv0, lv1), vorrq_s32(lv2, lv3));
-                    if vmaxvq_u32(vreinterpretq_u32_s32(any)) == 0 {
-                        for row in 0..4 {
-                            let v = pp
-                                .add(px + row * pred_stride)
-                                .cast::<u32>()
-                                .read_unaligned();
-                            dp.add(dx + row * dst_stride).cast::<u32>().write_unaligned(v);
+                let any = vorrq_s32(vorrq_s32(lv0, lv1), vorrq_s32(lv2, lv3));
+                if vmaxvq_u32(vreinterpretq_u32_s32(any)) == 0 {
+                    match dc {
+                        None => {
+                            for row in 0..4 {
+                                let v = pp
+                                    .add(px + row * pred_stride)
+                                    .cast::<u32>()
+                                    .read_unaligned();
+                                dp.add(dx + row * dst_stride).cast::<u32>().write_unaligned(v);
+                            }
                         }
-                        b += 1;
-                        continue;
+                        Some(dcs) => {
+                            let off = ((*dcs.get_unchecked(b) + 32) >> 6).clamp(-255, 255) as i16;
+                            let off_v = vdupq_n_s16(off);
+                            for row in 0..4 {
+                                let p4 = pp
+                                    .add(px + row * pred_stride)
+                                    .cast::<u32>()
+                                    .read_unaligned();
+                                let pv = vreinterpretq_s16_u16(vmovl_u8(vreinterpret_u8_u32(
+                                    vdup_n_u32(p4),
+                                )));
+                                let packed = vqmovun_s16(vaddq_s16(pv, off_v));
+                                dp.add(dx + row * dst_stride)
+                                    .cast::<u32>()
+                                    .write_unaligned(vget_lane_u32::<0>(vreinterpret_u32_u8(
+                                        packed,
+                                    )));
+                            }
+                        }
                     }
+                    b += 1;
+                    continue;
                 }
                 let mut r0 = vmulq_s32(lv0, sc0);
                 let r1 = vmulq_s32(lv1, sc1);
