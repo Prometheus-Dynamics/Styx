@@ -247,7 +247,13 @@ fn formats(modes: &[Mode]) -> Vec<FourCc> {
 /// The bit depths given, highest first, each once.
 fn depths(depths: impl Iterator<Item = u8>) -> Vec<u8> {
     let mut out: Vec<u8> = depths.collect();
-    out.sort_unstable_by(|a, b| b.cmp(a));
+    for i in 1..out.len() {
+        let mut j = i;
+        while j > 0 && out[j] > out[j - 1] {
+            out.swap(j, j - 1);
+            j -= 1;
+        }
+    }
     out.dedup();
     out
 }

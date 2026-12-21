@@ -302,7 +302,13 @@ impl SizeLine {
 fn rates_of(intervals: &styx_v4l2::Intervals) -> Rates {
     if let styx_v4l2::Intervals::Discrete(list) = intervals {
         let mut rates: Vec<u32> = list.iter().filter_map(styx_v4l2::rate_milli).collect();
-        rates.sort_unstable_by(|a, b| b.cmp(a));
+        for i in 1..rates.len() {
+            let mut j = i;
+            while j > 0 && rates[j] > rates[j - 1] {
+                rates.swap(j, j - 1);
+                j -= 1;
+            }
+        }
         rates.dedup();
         return if rates.is_empty() {
             Rates::Unknown

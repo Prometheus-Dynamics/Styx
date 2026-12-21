@@ -37,7 +37,13 @@ pub fn holders(path: &Path) -> Vec<Holder> {
                 .map_or_else(|_| "?".to_string(), |name| name.trim().to_string()),
         })
         .collect();
-    found.sort_by_key(|holder| holder.pid);
+    for i in 1..found.len() {
+        let mut j = i;
+        while j > 0 && found[j].pid < found[j - 1].pid {
+            found.swap(j, j - 1);
+            j -= 1;
+        }
+    }
     found
 }
 

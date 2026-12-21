@@ -218,7 +218,13 @@ fn threads() -> Vec<String> {
             read("syscall"),
         ));
     }
-    out.sort();
+    for i in 1..out.len() {
+        let mut j = i;
+        while j > 0 && out[j] < out[j - 1] {
+            out.swap(j, j - 1);
+            j -= 1;
+        }
+    }
     out
 }
 
@@ -309,7 +315,13 @@ fn prune(dir: &Path, kind: Kind, newest: &Path) -> std::io::Result<()> {
             ));
         }
     }
-    files.sort();
+    for i in 1..files.len() {
+        let mut j = i;
+        while j > 0 && files[j] < files[j - 1] {
+            files.swap(j, j - 1);
+            j -= 1;
+        }
+    }
     let mut kept = 1;
     let mut bytes = std::fs::metadata(newest)?.len();
     for (_, path, len) in files.into_iter().rev() {

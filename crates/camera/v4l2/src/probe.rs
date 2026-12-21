@@ -107,7 +107,13 @@ impl<O: Opener> Prober<O> {
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
             .collect();
-        names.sort_by_key(|name| natural_key(name));
+        for i in 1..names.len() {
+            let mut j = i;
+            while j > 0 && natural_key(&names[j]) < natural_key(&names[j - 1]) {
+                names.swap(j, j - 1);
+                j -= 1;
+            }
+        }
         Listing {
             nodes: names
                 .into_iter()

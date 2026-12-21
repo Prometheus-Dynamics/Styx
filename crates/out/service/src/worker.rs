@@ -624,7 +624,17 @@ fn restore_values(capture: &mut dyn Capture, slot: &Slot, values: &[(u32, i64)])
                     && matches!(d.access, Access::ReadWrite | Access::Inactive)
             })
             .collect();
-        differ.sort_by_key(|(d, _)| matches!(d.kind, DeviceKind::Menu | DeviceKind::Boolean));
+        // Stable 2-way partition: non-(Menu|Boolean) first, Menu/Boolean after.
+        let mut tail = Vec::new();
+        differ.retain(|&item| {
+            if matches!(item.0.kind, DeviceKind::Menu | DeviceKind::Boolean) {
+                tail.push(item);
+                false
+            } else {
+                true
+            }
+        });
+        differ.extend(tail);
         refused = None;
         for (device, value) in &differ {
             if let Err(e) = capture.set_device(device.id, *value)
