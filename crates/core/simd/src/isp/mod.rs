@@ -1132,26 +1132,41 @@ pub fn zone_sums_and_bins(
     sat: u16,
 ) -> ([u32; 5], SimdBackend) {
     assert!(bins <= 4096, "at most 4096 bins");
-    let rgb = rgb.map(|p| &p[..width]);
+    let rgb = [&rgb[0][..width], &rgb[1][..width], &rgb[2][..width]];
     let dst_bins = &mut dst_bins[..width];
     #[allow(unused_mut, unused_assignments)]
     let mut outcome: Option<(SimdBackend, usize, [u32; 5])> = None;
     if crate::vector_enabled() {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::zone_sums_and_bins(
+                crate::X86FeatureSet::detect(),
+                rgb,
+                dst_bins,
+                bins,
+                width,
+                sat,
+            );
+        }
         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
         {
             outcome = neon::zone_sums_and_bins(rgb, dst_bins, bins, width, sat);
         }
     }
     let (backend, done, mut sums) = outcome.unwrap_or((SimdBackend::Scalar, 0, [0; 5]));
-    let tail = scalar::zone_sums_and_bins(
-        rgb.map(|p| &p[done..]),
-        &mut dst_bins[done..],
-        bins,
-        width - done,
-        sat,
-    );
-    for (s, t) in sums.iter_mut().zip(tail) {
-        *s += t;
+    if done < width {
+        let tail = scalar::zone_sums_and_bins(
+            [&rgb[0][done..], &rgb[1][done..], &rgb[2][done..]],
+            &mut dst_bins[done..],
+            bins,
+            width - done,
+            sat,
+        );
+        sums[0] += tail[0];
+        sums[1] += tail[1];
+        sums[2] += tail[2];
+        sums[3] += tail[3];
+        sums[4] += tail[4];
     }
     (sums, backend)
 }
@@ -1169,6 +1184,17 @@ pub fn mono_zone_sums_and_bins(
     #[allow(unused_mut, unused_assignments)]
     let mut outcome: Option<(SimdBackend, usize, [u32; 3])> = None;
     if crate::vector_enabled() {
+        #[cfg(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            outcome = x86::mono_zone_sums_and_bins(
+                crate::X86FeatureSet::detect(),
+                luma,
+                dst_bins,
+                bins,
+                width,
+                sat,
+            );
+        }
         #[cfg(all(feature = "neon", target_arch = "aarch64"))]
         {
             outcome = neon::mono_zone_sums_and_bins(luma, dst_bins, bins, width, sat);

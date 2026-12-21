@@ -303,6 +303,85 @@ pub(super) fn luma_bins_row(
     )
 }
 
+pub(super) fn zone_sums_and_bins(
+    f: X86FeatureSet,
+    rgb: [&[u16]; 3],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> Option<(SimdBackend, usize, [u32; 5])> {
+    if f.avx2 && width >= 16 {
+        // SAFETY: AVX2 detected above and slices hold `width` 12-bit samples.
+        let (mut done, mut sums) =
+            unsafe { bayer::zone_sums_and_bins_avx2(rgb, dst_bins, bins, width, sat) };
+        if width - done >= 8 {
+            // SAFETY: SSE2 is guaranteed with AVX2 and slices hold `width` 12-bit samples.
+            let (d2, s2) = unsafe {
+                bayer::zone_sums_and_bins_sse2(
+                    [&rgb[0][done..], &rgb[1][done..], &rgb[2][done..]],
+                    &mut dst_bins[done..],
+                    bins,
+                    width - done,
+                    sat,
+                )
+            };
+            done += d2;
+            sums[0] += s2[0];
+            sums[1] += s2[1];
+            sums[2] += s2[2];
+            sums[3] += s2[3];
+            sums[4] += s2[4];
+        }
+        return Some((SimdBackend::X86Avx2, done, sums));
+    }
+    if f.sse2 && width >= 8 {
+        // SAFETY: SSE2 detected above and slices hold `width` 12-bit samples.
+        let (done, sums) = unsafe { bayer::zone_sums_and_bins_sse2(rgb, dst_bins, bins, width, sat) };
+        return Some((SimdBackend::X86Sse2, done, sums));
+    }
+    None
+}
+
+pub(super) fn mono_zone_sums_and_bins(
+    f: X86FeatureSet,
+    luma: &[u16],
+    dst_bins: &mut [u16],
+    bins: u16,
+    width: usize,
+    sat: u16,
+) -> Option<(SimdBackend, usize, [u32; 3])> {
+    if f.avx2 && width >= 16 {
+        // SAFETY: AVX2 detected above and slices hold `width` 12-bit samples.
+        let (mut done, mut sums) =
+            unsafe { bayer::mono_zone_sums_and_bins_avx2(luma, dst_bins, bins, width, sat) };
+        if width - done >= 8 {
+            // SAFETY: SSE2 is guaranteed with AVX2 and slices hold `width` 12-bit samples.
+            let (d2, s2) = unsafe {
+                bayer::mono_zone_sums_and_bins_sse2(
+                    &luma[done..],
+                    &mut dst_bins[done..],
+                    bins,
+                    width - done,
+                    sat,
+                )
+            };
+            done += d2;
+            sums[0] += s2[0];
+            sums[1] += s2[1];
+            sums[2] += s2[2];
+        }
+        return Some((SimdBackend::X86Avx2, done, sums));
+    }
+    if f.sse2 && width >= 8 {
+        // SAFETY: SSE2 detected above and slices hold `width` 12-bit samples.
+        let (done, sums) =
+            unsafe { bayer::mono_zone_sums_and_bins_sse2(luma, dst_bins, bins, width, sat) };
+        return Some((SimdBackend::X86Sse2, done, sums));
+    }
+    None
+}
+
 pub(super) fn mono_luma_bins_row(
     f: X86FeatureSet,
     luma: &[u16],
