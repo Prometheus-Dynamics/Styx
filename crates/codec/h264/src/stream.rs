@@ -183,7 +183,8 @@ fn lambda(qp: u8) -> u32 {
 }
 
 /// Bits of `se(v)`.
-fn se_bits(v: i32) -> u32 {
+#[inline(always)]
+pub(super) fn se_bits(v: i32) -> u32 {
     let k = if v > 0 { 2 * v - 1 } else { -2 * v } as u32;
     2 * (k + 1).bit_width() - 1
 }
@@ -628,38 +629,18 @@ impl StyxH264 {
     fn refine(
         &self,
         (mbx, mby): (usize, usize),
-        mut best: ([i32; 2], u32),
+        best: ([i32; 2], u32),
         mvp: [i32; 2],
         lambda: u32,
     ) -> ([i32; 2], u32) {
-        let xy = (mbx * 16, mby * 16);
-        for step in [2, 1] {
-            let centre = best.0;
-            for d in [
-                [-1, -1],
-                [0, -1],
-                [1, -1],
-                [-1, 0],
-                [1, 0],
-                [-1, 1],
-                [0, 1],
-                [1, 1],
-            ] {
-                let mv = [centre[0] + step * d[0], centre[1] + step * d[1]];
-                let mv_cost = lambda * (se_bits(mv[0] - mvp[0]) + se_bits(mv[1] - mvp[1]));
-                if mv_cost >= best.1 {
-                    continue;
-                }
-                let cost = self
-                    .half
-                    .sad_limit(&self.reference.y, &self.src.y, xy, mv, best.1 - mv_cost)
-                    .saturating_add(mv_cost);
-                if cost < best.1 {
-                    best = (mv, cost);
-                }
-            }
-        }
-        best
+        self.half.refine(
+            &self.reference.y,
+            &self.src.y,
+            (mbx * 16, mby * 16),
+            best,
+            mvp,
+            lambda,
+        )
     }
 
     /// Predicts and codes luma only for an inter macroblock at `mv`.

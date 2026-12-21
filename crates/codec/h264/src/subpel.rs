@@ -31,9 +31,8 @@ pub(super) struct HalfPel {
     b: Vec<u8>,
     h: Vec<u8>,
     j: Vec<u8>,
-    /// The horizontal filter's unrounded sums on the picture's rows, and a padded row.
+    /// The horizontal filter's unrounded sums on the picture's rows.
     b1: Vec<i16>,
-    row: Vec<u8>,
     stride: usize,
     size: (usize, usize),
 }
@@ -42,7 +41,8 @@ impl HalfPel {
     /// Makes the planes from `rf` (allocating only when its size changes).
     ///
     /// Uses an 8-row ring buffer for `b1` so horizontal sums stay L1/L2-resident instead of
-    /// round-tripping a full `i16` plane through DRAM.
+    /// round-tripping a full `i16` plane through DRAM, and filters directly from the already
+    /// horizontally padded `g` plane with zero per-row staging copy.
     pub(super) fn build(&mut self, rf: &Plane) {
         const B1_RING: usize = 8;
         let (w, h) = (rf.w, rf.h);
@@ -54,7 +54,6 @@ impl HalfPel {
             p.resize(stride * rows, 0);
         }
         self.b1.resize(stride * B1_RING, 0);
-        self.row.resize(stride + 5, 0);
         let clamp_row = |y: isize| y.clamp(0, h as isize - 1) as usize;
         // Full-pel rows, padded horizontally; top/bottom padding copies the edge rows in place.
         for y in 0..h {
@@ -105,21 +104,22 @@ impl HalfPel {
                 &mut j_plane[y * stride..][..stride],
             );
         };
-        // Fused pass: compute horizontal sums into the 8-row ring buffer and immediately emit
+        // Fused pass: compute horizontal sums directly from padded `g` into the 8-row ring
+        // buffer (PAD = 8 >= 5, so outer border columns are constant) and immediately emit
         // every vertical/diagonal row whose 6 taps are now ready in cache.
         let mut next_y = 0usize;
         for src_y in 0..h {
             let g = &self.g[(src_y + PAD) * stride..][..stride];
-            let row = &mut self.row;
-            row[..2].fill(g[0]);
-            row[2..2 + stride].copy_from_slice(g);
-            row[2 + stride..].fill(g[stride - 1]);
+            let s0 = g[0];
+            let s1 = g[stride - 1];
             let ring_slot = src_y & (B1_RING - 1);
-            h264::hpel_h(
-                row,
-                &mut self.b1[ring_slot * stride..][..stride],
-                &mut self.b[(src_y + PAD) * stride..][..stride],
-            );
+            let b1_row = &mut self.b1[ring_slot * stride..][..stride];
+            let b_row = &mut self.b[(src_y + PAD) * stride..][..stride];
+            b1_row[..2].fill(i16::from(s0) * 32);
+            b_row[..2].fill(s0);
+            b1_row[stride - 3..].fill(i16::from(s1) * 32);
+            b_row[stride - 3..].fill(s1);
+            h264::hpel_h(g, &mut b1_row[2..stride - 3], &mut b_row[2..stride - 3]);
             if src_y == 0 {
                 for y in 0..PAD {
                     self.b.copy_within(top_start..top_start + stride, y * stride);
@@ -186,6 +186,142 @@ impl HalfPel {
             _ => ((hh, at(1, 0)), (b, at(0, 1))),
         };
         h264::avg16(&p.0[p.1..], self.stride, &q.0[q.1..], self.stride, out);
+    }
+
+    /// Fast half-pel + quarter-pel refinement around whole-pel `best`, checking bounds once
+    /// when all 16 candidates stay inside the padded half-pel planes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn refine(
+        &self,
+        rf: &Plane,
+        src: &Plane,
+        (x, y): (usize, usize),
+        mut best: ([i32; 2], u32),
+        mvp: [i32; 2],
+        lambda: u32,
+    ) -> ([i32; 2], u32) {
+        let sx = x as isize + (best.0[0] >> 2) as isize;
+        let sy = y as isize + (best.0[1] >> 2) as isize;
+        let (w, h) = (self.size.0 as isize, self.size.1 as isize);
+        let pad = PAD as isize;
+        let interior = sx >= 1 - pad && sy >= 1 - pad && sx + 18 <= w + pad && sy + 18 <= h + pad;
+        let src_slice = &src.data[y * src.w + x..];
+        let stride = self.stride;
+        let (g, b, hh, j) = (&self.g, &self.b, &self.h, &self.j);
+        let at = |msx: isize, msy: isize, dx: isize, dy: isize| {
+            ((msy + dy + pad) as usize) * stride + (msx + dx + pad) as usize
+        };
+
+        if interior {
+            // Step 2: every neighbour of a whole-pel MV is a pure half-pel plane (`single`).
+            let centre = best.0;
+            let base = ((sy + pad) as usize) * stride + (sx + pad) as usize;
+            let half_cands: [([i32; 2], &[u8], usize); 8] = [
+                ([-2, -2], j, base - stride - 1),
+                ([0, -2], hh, base - stride),
+                ([2, -2], j, base - stride),
+                ([-2, 0], b, base - 1),
+                ([2, 0], b, base),
+                ([-2, 2], j, base - 1),
+                ([0, 2], hh, base),
+                ([2, 2], j, base),
+            ];
+            for (d, plane, off) in half_cands {
+                let mv = [centre[0] + d[0], centre[1] + d[1]];
+                let mv_cost = lambda
+                    * (crate::stream::se_bits(mv[0] - mvp[0])
+                        + crate::stream::se_bits(mv[1] - mvp[1]));
+                if mv_cost >= best.1 {
+                    continue;
+                }
+                let cost = h264::sad16_limit(
+                    src_slice,
+                    src.w,
+                    &plane[off..],
+                    stride,
+                    best.1 - mv_cost,
+                )
+                .saturating_add(mv_cost);
+                if cost < best.1 {
+                    best = (mv, cost);
+                }
+            }
+            // Step 1: quarter-pel around the refined half-pel centre (guaranteed in bounds).
+            let centre = best.0;
+            for d in [
+                [-1, -1],
+                [0, -1],
+                [1, -1],
+                [-1, 0],
+                [1, 0],
+                [-1, 1],
+                [0, 1],
+                [1, 1],
+            ] {
+                let mv = [centre[0] + d[0], centre[1] + d[1]];
+                let mv_cost = lambda
+                    * (crate::stream::se_bits(mv[0] - mvp[0])
+                        + crate::stream::se_bits(mv[1] - mvp[1]));
+                if mv_cost >= best.1 {
+                    continue;
+                }
+                let (fx, fy) = ((mv[0] & 3) as usize, (mv[1] & 3) as usize);
+                let msx = x as isize + (mv[0] >> 2) as isize;
+                let msy = y as isize + (mv[1] >> 2) as isize;
+                let sad = match (fx, fy) {
+                    (0, 0) => h264::sad16_limit(src_slice, src.w, &g[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (0, 2) => h264::sad16_limit(src_slice, src.w, &hh[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (2, 0) => h264::sad16_limit(src_slice, src.w, &b[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (2, 2) => h264::sad16_limit(src_slice, src.w, &j[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (0, 1) => h264::sad_avg16_limit(src_slice, src.w, &g[at(msx, msy, 0, 0)..], stride, &hh[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (0, 3) => h264::sad_avg16_limit(src_slice, src.w, &g[at(msx, msy, 0, 1)..], stride, &hh[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (1, 0) => h264::sad_avg16_limit(src_slice, src.w, &g[at(msx, msy, 0, 0)..], stride, &b[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (1, 1) => h264::sad_avg16_limit(src_slice, src.w, &b[at(msx, msy, 0, 0)..], stride, &hh[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (1, 2) => h264::sad_avg16_limit(src_slice, src.w, &hh[at(msx, msy, 0, 0)..], stride, &j[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (1, 3) => h264::sad_avg16_limit(src_slice, src.w, &hh[at(msx, msy, 0, 0)..], stride, &b[at(msx, msy, 0, 1)..], stride, best.1 - mv_cost),
+                    (2, 1) => h264::sad_avg16_limit(src_slice, src.w, &b[at(msx, msy, 0, 0)..], stride, &j[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (2, 3) => h264::sad_avg16_limit(src_slice, src.w, &j[at(msx, msy, 0, 0)..], stride, &b[at(msx, msy, 0, 1)..], stride, best.1 - mv_cost),
+                    (3, 0) => h264::sad_avg16_limit(src_slice, src.w, &g[at(msx, msy, 1, 0)..], stride, &b[at(msx, msy, 0, 0)..], stride, best.1 - mv_cost),
+                    (3, 1) => h264::sad_avg16_limit(src_slice, src.w, &b[at(msx, msy, 0, 0)..], stride, &hh[at(msx, msy, 1, 0)..], stride, best.1 - mv_cost),
+                    (3, 2) => h264::sad_avg16_limit(src_slice, src.w, &j[at(msx, msy, 0, 0)..], stride, &hh[at(msx, msy, 1, 0)..], stride, best.1 - mv_cost),
+                    _ => h264::sad_avg16_limit(src_slice, src.w, &hh[at(msx, msy, 1, 0)..], stride, &b[at(msx, msy, 0, 1)..], stride, best.1 - mv_cost),
+                };
+                let cost = sad.saturating_add(mv_cost);
+                if cost < best.1 {
+                    best = (mv, cost);
+                }
+            }
+            return best;
+        }
+
+        for step in [2, 1] {
+            let centre = best.0;
+            for d in [
+                [-1, -1],
+                [0, -1],
+                [1, -1],
+                [-1, 0],
+                [1, 0],
+                [-1, 1],
+                [0, 1],
+                [1, 1],
+            ] {
+                let mv = [centre[0] + step * d[0], centre[1] + step * d[1]];
+                let mv_cost = lambda
+                    * (crate::stream::se_bits(mv[0] - mvp[0])
+                        + crate::stream::se_bits(mv[1] - mvp[1]));
+                if mv_cost >= best.1 {
+                    continue;
+                }
+                let cost = self
+                    .sad_limit(rf, src, (x, y), mv, best.1 - mv_cost)
+                    .saturating_add(mv_cost);
+                if cost < best.1 {
+                    best = (mv, cost);
+                }
+            }
+        }
+        best
     }
 
     /// Fused SAD of `src`'s 16x16 block at (`x`, `y`) against the quarter-pel prediction from
