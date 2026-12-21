@@ -449,22 +449,76 @@ fn write_list(shared: &Arc<Shared>, out: &mut String, status_scratch: &mut Optio
     out.push_str("ok\n");
 }
 
+#[inline(never)]
+fn ok_vec() -> Vec<String> {
+    vec!["ok".to_string()]
+}
+
+#[inline(never)]
+fn err_line(msg: &str) -> Vec<String> {
+    let mut s = String::with_capacity(4 + msg.len());
+    s.push_str("err ");
+    s.push_str(msg);
+    vec![s]
+}
+
+#[inline(never)]
+fn err_one_line(msg: &str) -> Vec<String> {
+    err_line(&one_line(msg))
+}
+
+#[inline(never)]
+fn err_fmt(args: std::fmt::Arguments<'_>) -> Vec<String> {
+    let mut s = String::with_capacity(48);
+    s.push_str("err ");
+    let _ = std::fmt::Write::write_fmt(&mut s, args);
+    vec![s]
+}
+
+#[inline(never)]
+fn err_no_isp(id: &str) -> Vec<String> {
+    err_fmt(format_args!(
+        "camera {} has no processed stream (isp is not set)",
+        clip(id)
+    ))
+}
+
+#[inline(never)]
+fn err_switching(id: &str) -> Vec<String> {
+    err_fmt(format_args!("camera {} is switching", clip(id)))
+}
+
+#[cfg(feature = "preview")]
+#[inline(never)]
+fn err_bad_num(name: &str, value: &str) -> Vec<String> {
+    err_fmt(format_args!("{name}: bad number {}", clip(value)))
+}
+
+#[inline(never)]
+fn note_timeout(id: &str, what: &str, timeout: Duration) {
+    crate::journal::note(
+        id,
+        what,
+        &format!("the camera did not answer within {} ms", timeout.as_millis()),
+    );
+}
+
 /// Answers one request line.
 pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<String> {
     if line.len() > MAX_LINE {
-        return vec![format!("err request is longer than {MAX_LINE} bytes")];
+        return err_fmt(format_args!("request is longer than {MAX_LINE} bytes"));
     }
     let mut words = [""; MAX_TOKENS];
     let mut count = 0usize;
     for word in line.split_ascii_whitespace() {
         if count == MAX_TOKENS {
-            return vec![format!("err at most {MAX_TOKENS} words")];
+            return err_fmt(format_args!("at most {MAX_TOKENS} words"));
         }
         words[count] = word;
         count += 1;
     }
     let Some((&verb, args)) = words[..count].split_first() else {
-        return vec!["err empty request".to_string()];
+        return err_line("empty request");
     };
     if let Some((change, id)) = Change::of(verb, args)
         && let Err(why) = {
@@ -482,7 +536,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
             })
         }
     {
-        return vec![format!("err {why}")];
+        return err_line(&why);
     }
     match (verb, args) {
         ("claim", [id, uid, name]) => match crate::claims::asked(caller, uid, name) {
@@ -490,18 +544,18 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
                 if slot.set_claim(claim) {
                     reset(slot);
                 }
-                vec!["ok".to_string()]
+                ok_vec()
             }),
-            Err(why) => vec![format!("err {why}")],
+            Err(why) => err_line(&why),
         },
         ("unclaim", [id]) => match crate::claims::root(caller) {
             Ok(()) => with_slot(shared, id, |slot| {
                 if slot.unclaim() {
                     reset(slot);
                 }
-                vec!["ok".to_string()]
+                ok_vec()
             }),
-            Err(why) => vec![format!("err {why}")],
+            Err(why) => err_line(&why),
         },
         ("list", []) => {
             let mut out = vec![control_line(shared)];
@@ -530,18 +584,18 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
                         out.push("ok".to_string());
                         out
                     }
-                    None => vec![format!("err the camera has no device control {device:#x}")],
+                    None => err_fmt(format_args!("the camera has no device control {device:#x}")),
                 }
             })
         }
         ("setd", [id, device, value]) => {
             let Some(device) = parse_device_id(device) else {
-                return vec!["err a device control id is a number (0x for hex)".to_string()];
+                return err_line("a device control id is a number (0x for hex)");
             };
             with_slot(shared, id, |slot| {
                 let (info, _) = slot.controls_info();
                 let Some(control) = info.device(device) else {
-                    return vec![format!("err the camera has no device control {device:#x}")];
+                    return err_fmt(format_args!("the camera has no device control {device:#x}"));
                 };
                 match device_set(control, value) {
                     Ok(DeviceSet::Integer(value)) => ask_worker(slot, |reply| Command::SetDevice {
@@ -556,7 +610,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
                             reply,
                         })
                     }
-                    Err(why) => vec![format!("err {why}")],
+                    Err(why) => err_line(&why),
                 }
             })
         }
@@ -576,7 +630,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
         ("start", [id]) => with_slot(shared, id, |slot| {
             slot.wake.store(true, Ordering::Release);
             let _ = slot.commands.send(Command::Start);
-            vec!["ok".to_string()]
+            ok_vec()
         }),
         ("phase", [id, rest @ ..]) if !rest.is_empty() && rest.len() <= 2 => {
             let target = match rest {
@@ -585,7 +639,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
                     Ok(period_ns) if period_ns > 0 => {
                         Some(styx_select::PhaseTarget::shared(period_ns))
                     }
-                    _ => return vec!["err phase: shared <period_ns> (above 0)".to_string()],
+                    _ => return err_line("phase: shared <period_ns> (above 0)"),
                 },
                 [reference, period] => {
                     match (reference.parse::<u64>(), period.parse::<u64>()) {
@@ -593,35 +647,33 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
                             Some(styx_select::PhaseTarget::monotonic(reference_ns, period_ns))
                         }
                         _ => {
-                            return vec![
-                                "err phase: a reference and a period in ns (the period above 0), or off"
-                                    .to_string(),
-                            ];
+                            return err_line(
+                                "phase: a reference and a period in ns (the period above 0), or off",
+                            );
                         }
                     }
                 }
                 _ => {
-                    return vec![
-                        "err phase: <reference_ns> <period_ns>, shared <period_ns>, or off"
-                            .to_string(),
-                    ];
+                    return err_line(
+                        "phase: <reference_ns> <period_ns>, shared <period_ns>, or off",
+                    );
                 }
             };
             with_slot(shared, id, |slot| {
                 if slot.settings.phase_lock != Some(true) {
-                    return vec![format!(
-                        "err phase lock is not supported on camera {}: its config has no phase_lock = true",
+                    return err_fmt(format_args!(
+                        "phase lock is not supported on camera {}: its config has no phase_lock = true",
                         slot.id
-                    )];
+                    ));
                 }
                 slot.set_phase_target(target);
-                vec!["ok".to_string()]
+                ok_vec()
             })
         }
         ("stop", [id]) => with_slot(shared, id, |slot| {
             slot.wake.store(true, Ordering::Release);
             let _ = slot.commands.send(Command::Stop);
-            vec!["ok".to_string()]
+            ok_vec()
         }),
         ("set", [id, control, value, frame]) => {
             let Some(frame) = frame.parse::<u64>().ok() else {
@@ -649,7 +701,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
                 });
             }
             let Some(control) = standard else {
-                return vec![format!("err no control named {}", clip(control))];
+                return err_fmt(format_args!("no control named {}", clip(control)));
             };
             with_slot(shared, id, |slot| set_standard(slot, control, value, frame))
         }
@@ -666,7 +718,7 @@ pub(crate) fn dispatch(line: &str, shared: &Arc<Shared>, caller: Caller) -> Vec<
                 .to_string(),
             "ok".to_string(),
         ],
-        _ => vec![format!("err unknown request {}", clip(verb))],
+        _ => err_fmt(format_args!("unknown request {}", clip(verb))),
     }
 }
 
@@ -685,7 +737,7 @@ fn with_slot_dyn(
     f: &mut dyn FnMut(&Slot) -> Vec<String>,
 ) -> Vec<String> {
     if id.len() > MAX_ID {
-        return vec![format!("err a camera id is at most {MAX_ID} bytes")];
+        return err_fmt(format_args!("a camera id is at most {MAX_ID} bytes"));
     }
     let slots = shared
         .slots
@@ -707,7 +759,7 @@ fn with_slot_dyn(
 
 fn set_standard(slot: &Slot, control: Control, value: &str, frame: u64) -> Vec<String> {
     let Some(value) = parse_value(value) else {
-        return vec!["err the value must be a number, auto, on or off".to_string()];
+        return err_line("the value must be a number, auto, on or off");
     };
     let update = Update {
         control,
@@ -716,7 +768,7 @@ fn set_standard(slot: &Slot, control: Control, value: &str, frame: u64) -> Vec<S
     };
     let (info, _) = slot.controls_info();
     let Some(standard) = info.standard(control) else {
-        return vec![format!("err the camera has no control {}", control.name())];
+        return err_fmt(format_args!("the camera has no control {}", control.name()));
     };
     let looped =
         slot.settings.aaa == Some(true) && matches!(control, Control::Exposure | Control::Gain);
@@ -726,13 +778,13 @@ fn set_standard(slot: &Slot, control: Control, value: &str, frame: u64) -> Vec<S
             Ok(_) => {
                 slot.note_asked(control, value);
                 slot.controls_changed();
-                vec!["ok".to_string()]
+                ok_vec()
             }
-            Err(e) => vec![format!("err {}", one_line(&e))],
+            Err(e) => err_one_line(&e),
         };
     }
     if let Err(refusal) = standard.check(value) {
-        return vec![format!("err {refusal}")];
+        return err_fmt(format_args!("{refusal}"));
     }
     // A value inside the control's range and outside what the mode allows now (its effective
     // range: for exposure, the frame in force less the margin) is applied at the nearest bound, and
@@ -749,7 +801,7 @@ fn set_standard(slot: &Slot, control: Control, value: &str, frame: u64) -> Vec<S
         _ => None,
     };
     if looped && let Err(e) = slot.aaa.manual(control, value, frame) {
-        return vec![format!("err {}", one_line(&e))];
+        return err_one_line(&e);
     }
     let mut answer = set(slot, update);
     if let Some(line) = applied
@@ -763,21 +815,21 @@ fn set_standard(slot: &Slot, control: Control, value: &str, frame: u64) -> Vec<S
 /// `set` of one of the 3A loop's own controls (`aaa::NAMES`): from the next frame the loop takes.
 fn set_aaa(slot: &Slot, name: &str, value: &str) -> Vec<String> {
     if slot.settings.aaa != Some(true) {
-        return vec![format!(
-            "err {name} is a 3A control and the camera does not run the 3A loop (aaa)"
-        )];
+        return err_fmt(format_args!(
+            "{name} is a 3A control and the camera does not run the 3A loop (aaa)"
+        ));
     }
     // Asked for and not running (its ISP gives no statistics, the sensor's device not answering):
     // the set is refused with the reason, not taken as if the loop would act on it.
     if let Err(why) = slot.aaa_running_now() {
-        return vec![format!("err {name}: {}", one_line(&why))];
+        return err_fmt(format_args!("{name}: {}", one_line(&why)));
     }
     match slot.aaa.set(name, value) {
         Ok(()) => {
             slot.controls_changed();
-            vec!["ok".to_string()]
+            ok_vec()
         }
-        Err(e) => vec![format!("err {}", one_line(&e))],
+        Err(e) => err_one_line(&e),
     }
 }
 
@@ -853,35 +905,35 @@ fn preview_lines(_slot: &Slot) -> Vec<String> {
 #[cfg(feature = "preview")]
 fn set_preview_control(slot: &Slot, name: &str, value: &str) -> Vec<String> {
     let Some(preview) = &slot.preview else {
-        return vec!["err the camera has no preview".to_string()];
+        return err_line("the camera has no preview");
     };
     let res = match name {
         "preview_fps_milli" => match value.parse::<u32>() {
             Ok(v) => preview.set(Some(v), None, None),
-            Err(_) => return vec![format!("err preview_fps_milli: bad number {}", clip(value))],
+            Err(_) => return err_bad_num("preview_fps_milli", value),
         },
         "preview_max_width" => match value.parse::<u32>() {
             Ok(v) => preview.set(None, Some(v), None),
-            Err(_) => return vec![format!("err preview_max_width: bad number {}", clip(value))],
+            Err(_) => return err_bad_num("preview_max_width", value),
         },
         "preview_quality" => match value.parse::<u8>() {
             Ok(v) => preview.set(None, None, Some(v)),
-            Err(_) => return vec![format!("err preview_quality: bad number {}", clip(value))],
+            Err(_) => return err_bad_num("preview_quality", value),
         },
-        _ => return vec![format!("err no control named {}", clip(name))],
+        _ => return err_fmt(format_args!("no control named {}", clip(name))),
     };
     match res {
         Ok(_) => {
             slot.controls_changed();
-            vec!["ok".to_string()]
+            ok_vec()
         }
-        Err(why) => vec![format!("err {}", one_line(&why))],
+        Err(why) => err_one_line(&why),
     }
 }
 
 #[cfg(not(feature = "preview"))]
 fn set_preview_control(_slot: &Slot, _name: &str, _value: &str) -> Vec<String> {
-    vec!["err preview requires the preview feature".to_string()]
+    err_line("preview requires the preview feature")
 }
 
 fn set(slot: &Slot, update: Update) -> Vec<String> {
@@ -897,11 +949,7 @@ fn reset(slot: &Slot) {
     let (tx, rx) = mpsc::channel();
     slot.wake.store(true, Ordering::Release);
     if slot.commands.send(Command::Reset(tx)).is_ok() && rx.recv_timeout(ANSWER).is_err() {
-        crate::journal::note(
-            &slot.id,
-            "back to the config's settings",
-            &format!("the camera did not answer within {} ms", ANSWER.as_millis()),
-        );
+        note_timeout(&slot.id, "back to the config's settings", ANSWER);
     }
 }
 
@@ -912,21 +960,18 @@ fn ask_worker(
 ) -> Vec<String> {
     let (tx, rx) = mpsc::channel();
     if slot.commands.send(command(tx)).is_err() {
-        return vec!["err the camera's worker has ended".to_string()];
+        return err_line("the camera's worker has ended");
     }
     match rx.recv_timeout(ANSWER) {
-        Ok(Ok(())) => vec!["ok".to_string()],
+        Ok(Ok(())) => ok_vec(),
         Ok(Err(e)) => {
-            crate::journal::note(&slot.id, "control write refused", &one_line(&e));
-            vec![format!("err {}", one_line(&e))]
+            let line = one_line(&e);
+            crate::journal::note(&slot.id, "control write refused", &line);
+            err_line(&line)
         }
         Err(_) => {
-            crate::journal::note(
-                &slot.id,
-                "control write",
-                &format!("the camera did not answer within {} ms", ANSWER.as_millis()),
-            );
-            vec!["err the camera did not answer".to_string()]
+            note_timeout(&slot.id, "control write", ANSWER);
+            err_line("the camera did not answer")
         }
     }
 }
@@ -937,38 +982,34 @@ fn ask_worker(
 #[cfg(feature = "preview")]
 fn change_preview(slot: &Slot, keys: &[&str]) -> Vec<String> {
     let Some(preview) = &slot.preview else {
-        return vec!["err the camera has no preview".to_string()];
+        return err_line("the camera has no preview");
     };
     let (mut fps_milli, mut max_width, mut quality) = (None, None, None);
     for &item in keys {
         let Some((key, value)) = item.split_once('=') else {
-            return vec![format!(
-                "err set_preview takes key=value, got {}",
+            return err_fmt(format_args!(
+                "set_preview takes key=value, got {}",
                 clip(item)
-            )];
+            ));
         };
         match key {
             "fps_milli" => match value.parse::<u32>() {
                 Ok(v) => fps_milli = Some(v),
-                Err(_) => {
-                    return vec![format!("err preview.fps_milli: bad number {}", clip(value))];
-                }
+                Err(_) => return err_bad_num("preview.fps_milli", value),
             },
             "max_width" => match value.parse::<u32>() {
                 Ok(v) => max_width = Some(v),
-                Err(_) => {
-                    return vec![format!("err preview.max_width: bad number {}", clip(value))];
-                }
+                Err(_) => return err_bad_num("preview.max_width", value),
             },
             "quality" => match value.parse::<u8>() {
                 Ok(v) => quality = Some(v),
-                Err(_) => return vec![format!("err preview.quality: bad number {}", clip(value))],
+                Err(_) => return err_bad_num("preview.quality", value),
             },
             other => {
-                return vec![format!(
-                    "err set_preview takes fps_milli, max_width or quality, not {}",
+                return err_fmt(format_args!(
+                    "set_preview takes fps_milli, max_width or quality, not {}",
                     clip(other)
-                )];
+                ));
             }
         }
     }
@@ -985,13 +1026,13 @@ fn change_preview(slot: &Slot, keys: &[&str]) -> Vec<String> {
                 "ok".to_string(),
             ]
         }
-        Err(why) => vec![format!("err {}", one_line(&why))],
+        Err(why) => err_one_line(&why),
     }
 }
 
 #[cfg(not(feature = "preview"))]
 fn change_preview(_slot: &Slot, _keys: &[&str]) -> Vec<String> {
-    vec!["err preview requires the preview feature".to_string()]
+    err_line("preview requires the preview feature")
 }
 
 /// `modes <id>`: the sensor's modes (or a V4L2 node's sizes), the one in force marked `current`.
@@ -1065,23 +1106,23 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
     }
     let mut ask = match crate::mode::ModeAsk::parse(size, format) {
         Ok(ask) => ask,
-        Err(why) => return vec![format!("err {}", one_line(&why))],
+        Err(why) => return err_one_line(&why),
     };
     let listed = slot.modes();
     if !listed.is_empty()
         && let Err(why) = crate::mode::check(&listed, &ask)
     {
-        return vec![format!("err {}", one_line(&why))];
+        return err_one_line(&why);
     }
     if slot.snapshot().owner == Some(styx_select::Backend::V4l2)
         || slot.settings.replay_device.is_some()
     {
         let sizes = slot.sizes();
         if sizes.is_empty() {
-            return vec![format!(
-                "err camera {} has not listed its sizes: it has not opened yet",
+            return err_fmt(format_args!(
+                "camera {} has not listed its sizes: it has not opened yet",
                 clip(&slot.id)
-            )];
+            ));
         }
         // A format left out keeps the one in force.
         let running = slot
@@ -1090,7 +1131,7 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
             .or_else(|| slot.settings.format.as_deref()?.parse().ok())
             .or_else(|| slot.snapshot().mode.map(|m| m.format));
         if let Err(why) = crate::mode::check_sizes(&sizes, &ask, running) {
-            return vec![format!("err {}", one_line(&why))];
+            return err_one_line(&why);
         }
         // Named, so a camera that picks its own format does not pick another for the new size.
         ask.format = ask.format.or(running);
@@ -1100,7 +1141,7 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return vec![format!("err camera {} is switching", clip(&slot.id))];
+        return err_switching(&slot.id);
     }
     let (tx, rx) = mpsc::channel();
     let switch = crate::mode::Switch {
@@ -1112,26 +1153,20 @@ fn switch_mode(slot: &Slot, size: &str, format: Option<&str>) -> Vec<String> {
     slot.wake.store(true, Ordering::Release);
     if slot.commands.send(Command::Mode(switch)).is_err() {
         slot.switching.store(false, Ordering::Release);
-        return vec!["err the camera's worker has ended".to_string()];
+        return err_line("the camera's worker has ended");
     }
     // The worker clears `switching` before it answers; a request that stops waiting leaves it set
     // until then, so no second switch starts under the first.
     match rx.recv_timeout(SWITCH_ANSWER) {
         Ok(Ok(text)) => vec![text, "ok".to_string()],
         Ok(Err(why)) => {
-            crate::journal::note(&slot.id, "mode switch refused", &one_line(&why));
-            vec![format!("err {}", one_line(&why))]
+            let line = one_line(&why);
+            crate::journal::note(&slot.id, "mode switch refused", &line);
+            err_line(&line)
         }
         Err(_) => {
-            crate::journal::note(
-                &slot.id,
-                "mode switch",
-                &format!(
-                    "the camera did not answer within {} ms",
-                    SWITCH_ANSWER.as_millis()
-                ),
-            );
-            vec!["err the camera did not answer".to_string()]
+            note_timeout(&slot.id, "mode switch", SWITCH_ANSWER);
+            err_line("the camera did not answer")
         }
     }
 }
@@ -1143,12 +1178,7 @@ fn change_isp(slot: &Slot, keys: &[&str]) -> Vec<String> {
     use crate::config::{IspOutputSpec, IspOutputs};
     let plan = match slot.settings.isp_plan() {
         Ok(Some(plan)) => plan,
-        _ => {
-            return vec![format!(
-                "err camera {} has no processed stream (isp is not set)",
-                clip(&slot.id)
-            )];
-        }
+        _ => return err_no_isp(&slot.id),
     };
     let current = slot.isp_outputs_asked().unwrap_or_else(|| plan.outputs());
     let mut asked = current;
@@ -1213,7 +1243,7 @@ fn change_isp(slot: &Slot, keys: &[&str]) -> Vec<String> {
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return vec![format!("err camera {} is switching", clip(&slot.id))];
+        return err_switching(&slot.id);
     }
     let (tx, rx) = mpsc::channel();
     if !slot.route_isp(crate::isp::IspSocket::Outputs { asked, reply: tx }) {
@@ -1224,24 +1254,17 @@ fn change_isp(slot: &Slot, keys: &[&str]) -> Vec<String> {
     }
     match rx.recv_timeout(SWITCH_ANSWER) {
         Ok(Ok(text)) => vec![text, "ok".to_string()],
-        Ok(Err(why)) => vec![format!("err {}", one_line(&why))],
+        Ok(Err(why)) => err_one_line(&why),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             // The ISP thread ended with the change unread: nothing changed, and nobody else
             // clears the flag.
             slot.switching.store(false, Ordering::Release);
-            vec!["err the processed stream ended before the change; nothing changed".to_string()]
+            err_line("the processed stream ended before the change; nothing changed")
         }
         // The ISP thread clears the flag when it answers.
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            crate::journal::note(
-                &slot.id,
-                "isp change",
-                &format!(
-                    "the camera did not answer within {} ms",
-                    SWITCH_ANSWER.as_millis()
-                ),
-            );
-            vec!["err the camera did not answer".to_string()]
+            note_timeout(&slot.id, "isp change", SWITCH_ANSWER);
+            err_line("the camera did not answer")
         }
     }
 }
@@ -1253,7 +1276,7 @@ fn set_rotation(slot: &Slot, value: &str) -> Vec<String> {
     if answer.last().is_some_and(|l| l == "ok") {
         slot.controls_changed();
         // `set` answers `ok` alone; the change's line is `isp`'s.
-        answer = vec!["ok".to_string()];
+        answer = ok_vec();
     }
     answer
 }
@@ -1262,15 +1285,12 @@ fn set_rotation(slot: &Slot, value: &str) -> Vec<String> {
 /// from the next picture made.
 fn set_colour(slot: &Slot, value: &str) -> Vec<String> {
     if !matches!(slot.settings.isp_plan(), Ok(Some(_))) {
-        return vec![format!(
-            "err camera {} has no processed stream (isp is not set)",
-            clip(&slot.id)
-        )];
+        return err_no_isp(&slot.id);
     }
     let mono = match value {
         "colour" | "color" => false,
         "mono" => true,
-        _ => return vec!["err colour takes colour or mono".to_string()],
+        _ => return err_line("colour takes colour or mono"),
     };
     slot.mono.store(mono, Ordering::Relaxed);
     slot.controls_changed();

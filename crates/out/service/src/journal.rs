@@ -289,7 +289,8 @@ fn reason(status: &CameraStatus) -> String {
         out.push_str(error);
     }
     if status.failures > 0 {
-        out.push_str(&format!(" (failures in a row {})", status.failures));
+        use std::fmt::Write as _;
+        let _ = write!(out, " (failures in a row {})", status.failures);
     }
     out
 }

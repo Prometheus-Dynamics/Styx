@@ -665,7 +665,8 @@ fn config_mode(settings: &CameraConfig) -> String {
         (Some(w), Some(h)) if w > 0 && h > 0 => {
             let mut text = format!("the config's mode {w}x{h}");
             if let Some(fps) = settings.fps_milli {
-                text.push_str(&format!("@{}", crate::mode::fps_text(fps)));
+                use std::fmt::Write as _;
+                let _ = write!(text, "@{}", crate::mode::fps_text(fps));
             }
             text
         }

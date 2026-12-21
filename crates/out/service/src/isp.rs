@@ -1529,15 +1529,16 @@ fn stall_report(into: &std::sync::Arc<std::sync::Mutex<Option<String>>>) -> styx
         let text = if stall.ended {
             None
         } else {
+            use std::fmt::Write as _;
             let mut text = String::from("soft ISP");
             for (helper, band) in stall.stuck {
                 if *band == styx_soft::NO_BAND {
-                    text.push_str(&format!(" helper {helper}"));
+                    let _ = write!(text, " helper {helper}");
                 } else {
-                    text.push_str(&format!(" helper {helper} in band {band}"));
+                    let _ = write!(text, " helper {helper} in band {band}");
                 }
             }
-            text.push_str(&format!(" for {} ms", stall.waited.as_millis()));
+            let _ = write!(text, " for {} ms", stall.waited.as_millis());
             Some(text)
         };
         *into
