@@ -3,7 +3,7 @@
 //! seek. Schema, channel and metadata records are written outside the chunks, ahead of the
 //! messages that use them.
 
-use std::collections::BTreeMap;
+use crate::channel::MetaMap;
 use std::io::Write;
 
 use crate::crc::crc32;
@@ -47,7 +47,7 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-fn put_map(out: &mut Vec<u8>, map: &BTreeMap<String, String>) {
+fn put_map(out: &mut Vec<u8>, map: &MetaMap) {
     let len: usize = map.iter().map(|(k, v)| 8 + k.len() + v.len()).sum();
     out.extend_from_slice(&(len as u32).to_le_bytes());
     for (k, v) in map {
@@ -162,7 +162,7 @@ impl<W: Write> McapWriter<W> {
         schema: u16,
         topic: &str,
         encoding: &str,
-        metadata: &BTreeMap<String, String>,
+        metadata: &MetaMap,
     ) -> Result<(), RecordError> {
         let mut body = Vec::with_capacity(32 + topic.len() + encoding.len());
         body.extend_from_slice(&id.to_le_bytes());
@@ -179,7 +179,7 @@ impl<W: Write> McapWriter<W> {
     pub(crate) fn metadata(
         &mut self,
         name: &str,
-        map: &BTreeMap<String, String>,
+        map: &MetaMap,
     ) -> Result<(), RecordError> {
         let mut body = Vec::with_capacity(64);
         put_str(&mut body, name);

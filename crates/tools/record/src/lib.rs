@@ -62,7 +62,7 @@ mod segments;
 #[cfg(target_os = "linux")]
 mod sync_range;
 
-pub use channel::{Channel, ChannelId, ChannelSpec, Sample, SourceClock};
+pub use channel::{Channel, ChannelId, ChannelSpec, MetaMap, Sample, SourceClock};
 pub use clock::{ClockPair, monotonic_from_boottime};
 pub use error::RecordError;
 pub use format::RecordingHeader;

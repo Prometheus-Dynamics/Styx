@@ -19,7 +19,6 @@
 //! `u32::MAX`, a sensor timestamp that differs from the frame timestamp, and a lux or colour
 //! temperature of exactly zero.
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use styx_controls::FrameMetadata;
@@ -27,7 +26,7 @@ use styx_format::FourCc;
 use styx_frame::{FrameLease, packed_layouts};
 
 use crate::cdr::CdrWriter;
-use crate::channel::{Channel, SourceClock};
+use crate::channel::{Channel, MetaMap, SourceClock};
 use crate::error::RecordError;
 use crate::format::RecordingHeader;
 use crate::mcap_write::{McapCompression, McapWriter};
@@ -186,9 +185,9 @@ pub struct ExportLosses {
 }
 
 /// The `styx.recording` metadata for `header`.
-pub(crate) fn header_to_map(header: &RecordingHeader) -> BTreeMap<String, String> {
+pub(crate) fn header_to_map(header: &RecordingHeader) -> MetaMap {
     let format = header.format;
-    BTreeMap::from([
+    MetaMap::from([
         ("styx_format_version".into(), "2".into()),
         ("device".into(), header.device.clone()),
         ("device_keys".into(), header.keys.join("\n")),
@@ -459,7 +458,7 @@ impl<W: Write> Exporter<W> {
                     SCHEMA_COMPRESSED,
                     COMPRESSED_TOPIC,
                     "cdr",
-                    &BTreeMap::new(),
+                    &MetaMap::new(),
                 )?;
                 self.compressed_channel = true;
             }
@@ -471,7 +470,7 @@ impl<W: Write> Exporter<W> {
                     SCHEMA_IMAGE,
                     IMAGE_TOPIC,
                     "cdr",
-                    &BTreeMap::new(),
+                    &MetaMap::new(),
                 )?;
                 self.image_channel = true;
             }
@@ -573,14 +572,14 @@ pub fn export_mcap<R: Read, W: Write>(
         SCHEMA_META,
         META_TOPIC,
         "cdr",
-        &BTreeMap::new(),
+        &MetaMap::new(),
     )?;
     mcap.channel(
         CHANNEL_CLOCK,
         SCHEMA_CLOCK,
         CLOCK_TOPIC,
         "cdr",
-        &BTreeMap::new(),
+        &MetaMap::new(),
     )?;
     let mut ex = Exporter {
         mcap,

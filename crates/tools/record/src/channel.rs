@@ -7,9 +7,114 @@
 //! has the data writes it. The fields follow MCAP's channel and schema records, so a channel
 //! exports to MCAP as one.
 
-use std::collections::BTreeMap;
-
 use crate::clock::ClockPair;
+
+/// Sorted string-keyed metadata map backed by a `Vec<(String, String)>`, avoiding
+/// `BTreeMap<String, String>` codegen bloat.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct MetaMap(Vec<(String, String)>);
+
+impl std::fmt::Debug for MetaMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(k, v)| (k, v)))
+            .finish()
+    }
+}
+
+impl MetaMap {
+    /// Creates an empty metadata map.
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn position(&self, key: &str) -> Result<usize, usize> {
+        let mut i = 0;
+        while i < self.0.len() {
+            match self.0[i].0.as_str().cmp(key) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Equal => return Ok(i),
+                std::cmp::Ordering::Greater => return Err(i),
+            }
+        }
+        Err(i)
+    }
+
+    /// Number of pairs.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the map holds no pairs.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Looks up `key`.
+    pub fn get(&self, key: &str) -> Option<&String> {
+        self.position(key).ok().map(|i| &self.0[i].1)
+    }
+
+    /// Inserts `key` -> `value`, replacing any previous entry.
+    pub fn insert(&mut self, key: String, value: String) -> Option<String> {
+        match self.position(&key) {
+            Ok(i) => Some(std::mem::replace(&mut self.0[i].1, value)),
+            Err(i) => {
+                self.0.insert(i, (key, value));
+                None
+            }
+        }
+    }
+
+    /// Removes `key`, returning its value if present.
+    pub fn remove(&mut self, key: &str) -> Option<String> {
+        self.position(key).ok().map(|i| self.0.remove(i).1)
+    }
+
+    /// Iterates over `(&String, &String)` in sorted key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
+
+impl std::ops::Index<&str> for MetaMap {
+    type Output = String;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).expect("no metadata entry for key")
+    }
+}
+
+impl<const N: usize> From<[(String, String); N]> for MetaMap {
+    fn from(items: [(String, String); N]) -> Self {
+        let mut map = Self::new();
+        for (k, v) in items {
+            map.insert(k, v);
+        }
+        map
+    }
+}
+
+impl<'a> IntoIterator for &'a MetaMap {
+    type Item = (&'a String, &'a String);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (String, String)>,
+        fn(&'a (String, String)) -> (&'a String, &'a String),
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+}
+
+impl IntoIterator for MetaMap {
+    type Item = (String, String);
+    type IntoIter = std::vec::IntoIter<(String, String)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
 
 /// The clock a channel's producer stamps its samples on. Samples are recorded on
 /// `CLOCK_MONOTONIC` whatever this says (a `Boottime` producer's times are converted with
@@ -62,7 +167,7 @@ pub struct ChannelSpec {
     pub clock: SourceClock,
     /// The channel's key/value metadata, as an MCAP channel carries it (for example its
     /// source). At most [`crate::format::MAX_KEYS`] pairs.
-    pub metadata: BTreeMap<String, String>,
+    pub metadata: MetaMap,
 }
 
 /// A channel's number in its recording: declarations are numbered from zero in order.

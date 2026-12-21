@@ -480,7 +480,7 @@ pub(crate) fn decode_channel(buf: &[u8]) -> Result<Channel, RecordError> {
         monotonic_ns: p.u64()?,
         boottime_ns: p.u64()?,
     };
-    let mut metadata = std::collections::BTreeMap::new();
+    let mut metadata = crate::channel::MetaMap::new();
     if !p.at_end() {
         let pairs = usize::from(p.u16()?);
         if pairs > MAX_KEYS {

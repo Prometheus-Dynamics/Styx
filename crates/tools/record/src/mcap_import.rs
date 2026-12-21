@@ -27,7 +27,7 @@
 //! A decompressed chunk must have the size the chunk states, and its CRC when the chunk gives one
 //! (not 0). Import is one way: the output is `styxrec`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use styx_controls::FrameMetadata;
@@ -35,7 +35,7 @@ use styx_format::{ColorSpace, FourCc, Interval, MediaFormat, Resolution, Transfe
 use styx_frame::{FrameEntry, Layouts, PlaneLayout, packed_layouts};
 
 use crate::cdr::Cdr;
-use crate::channel::{ChannelId, ChannelSpec, SourceClock};
+use crate::channel::{ChannelId, ChannelSpec, MetaMap, SourceClock};
 use crate::clock::ClockPair;
 use crate::error::RecordError;
 use crate::format::{MAX_SAMPLE, RecordingHeader};
@@ -552,7 +552,7 @@ impl<R: Read + Seek> McapReader<R> {
         schema: u16,
         topic: String,
         encoding: String,
-        mut metadata: BTreeMap<String, String>,
+        mut metadata: MetaMap,
     ) -> Result<ImportedChannel, RecordError> {
         let (schema_name, schema_encoding, schema) = match schema {
             0 => Default::default(),
@@ -636,7 +636,7 @@ impl<R: Read + Seek> McapReader<R> {
 }
 
 /// The header from the `styx.recording` metadata map (format versions 1 and 2).
-fn header_from_map(map: &BTreeMap<String, String>) -> Result<RecordingHeader, RecordError> {
+fn header_from_map(map: &MetaMap) -> Result<RecordingHeader, RecordError> {
     let get = |key: &str| {
         map.get(key)
             .ok_or(RecordError::Corrupt("recording metadata incomplete"))

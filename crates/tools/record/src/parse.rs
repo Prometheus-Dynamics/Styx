@@ -1,6 +1,6 @@
 //! A bounds-checked reader over a byte slice. Every read says what it needs and fails cleanly.
 
-use std::collections::BTreeMap;
+use crate::channel::MetaMap;
 
 use crate::error::RecordError;
 
@@ -81,10 +81,10 @@ impl<'a> Parser<'a> {
     }
 
     /// An MCAP key-value map: a `u32` byte length, then string pairs filling it.
-    pub(crate) fn mcap_map(&mut self) -> Result<BTreeMap<String, String>, RecordError> {
+    pub(crate) fn mcap_map(&mut self) -> Result<MetaMap, RecordError> {
         let len = self.u32()? as usize;
         let mut inner = Parser::new(self.take(len)?);
-        let mut map = BTreeMap::new();
+        let mut map = MetaMap::new();
         while !inner.at_end() {
             let key = inner.mcap_string()?;
             let value = inner.mcap_string()?;

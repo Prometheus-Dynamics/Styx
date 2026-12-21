@@ -673,7 +673,13 @@ fn helios_data_topics_import_as_channels() {
     let imu_channel = replay.channel_named("/helios/imu").unwrap().clone();
     assert_eq!(imu_channel.spec.encoding, "json");
     assert_eq!(imu_channel.spec.clock, styx_record::SourceClock::Boottime);
-    assert_eq!(imu_channel.spec.metadata, imu_metadata);
+    let got_meta: BTreeMap<String, String> = imu_channel
+        .spec
+        .metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert_eq!(got_meta, imu_metadata);
     assert!(imu_channel.spec.schema.is_empty());
     assert_eq!(
         imu_channel.declared.boottime_ns - imu_channel.declared.monotonic_ns,
