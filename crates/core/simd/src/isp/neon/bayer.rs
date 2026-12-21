@@ -229,6 +229,21 @@ pub(in crate::isp) unsafe fn front_raw10(
         let low_mask = vdupq_n_u16(3);
         let bl = pair(black[0], black[1]);
         let max = vdupq_n_u16(4095);
+        while x + 16 <= width && off + 26 <= src.len() {
+            let sp = src.as_ptr().add(off);
+            let v0 = vld1q_u8(sp);
+            let v1 = vld1q_u8(sp.add(10));
+            let g0 = ld(gains, x);
+            let g1 = ld(gains, x + 8);
+            st(dst, x, front_raw10_8(v0, hi_t, lo_t, sh, low_mask, bl, max, g0));
+            st(
+                dst,
+                x + 8,
+                front_raw10_8(v1, hi_t, lo_t, sh, low_mask, bl, max, g1),
+            );
+            x += 16;
+            off += 20;
+        }
         while x + 8 <= width && off + 16 <= src.len() {
             let v = vld1q_u8(src.as_ptr().add(off));
             let g = ld(gains, x);

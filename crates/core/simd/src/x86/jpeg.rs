@@ -118,6 +118,9 @@ unsafe fn fdct_1d_x2<const SHIFT: i32>(x: [__m256i; 8], bias: __m256i) -> [(__m2
 }
 
 /// Quantises eight `i32` coefficients (4 from block 0 in low 128b, 4 from block 1 in high 128b).
+///
+/// For all `|f| <= 1025` and `q >= 1`, `n * recip31 < 2^42 << 2^63`, so shifting the odd product
+/// left by 1 places `p >> 31` directly in the upper 32-bit lane selected by `blend_epi32::<0xAA>`.
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn quant8_i32(
@@ -131,8 +134,8 @@ unsafe fn quant8_i32(
     let n = _mm256_add_epi32(abs, half);
     let n_odd = _mm256_srli_epi64::<32>(n);
     let pe = _mm256_srli_epi64::<31>(_mm256_mul_epu32(n, recip_even));
-    let po = _mm256_srli_epi64::<31>(_mm256_mul_epu32(n_odd, recip_odd));
-    let mag = _mm256_blend_epi32::<0xAA>(pe, _mm256_slli_epi64::<32>(po));
+    let po = _mm256_slli_epi64::<1>(_mm256_mul_epu32(n_odd, recip_odd));
+    let mag = _mm256_blend_epi32::<0xAA>(pe, po);
     _mm256_sub_epi32(_mm256_xor_si256(mag, sign), sign)
 }
 
