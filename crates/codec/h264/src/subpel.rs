@@ -31,10 +31,8 @@ pub(super) struct HalfPel {
     b: Vec<u8>,
     h: Vec<u8>,
     j: Vec<u8>,
-    /// The horizontal filter's unrounded sums and half samples on the picture's rows, and
-    /// a padded row.
+    /// The horizontal filter's unrounded sums on the picture's rows, and a padded row.
     b1: Vec<i16>,
-    b_rows: Vec<u8>,
     row: Vec<u8>,
     stride: usize,
     size: (usize, usize),
@@ -52,20 +50,25 @@ impl HalfPel {
             p.resize(stride * rows, 0);
         }
         self.b1.resize(stride * h, 0);
-        self.b_rows.resize(stride * h, 0);
         self.row.resize(stride + 5, 0);
         let clamp_row = |y: isize| y.clamp(0, h as isize - 1) as usize;
-        // Full-pel rows, padded both ways.
-        for y in 0..rows {
-            let src = &rf.data[clamp_row(y as isize - PAD as isize) * w..][..w];
-            let dst = &mut self.g[y * stride..][..stride];
+        // Full-pel rows, padded horizontally; top/bottom padding copies the edge rows in place.
+        for y in 0..h {
+            let src = &rf.data[y * w..][..w];
+            let dst = &mut self.g[(y + PAD) * stride..][..stride];
             dst[..PAD].fill(src[0]);
             dst[PAD..PAD + w].copy_from_slice(src);
             dst[PAD + w..].fill(src[w - 1]);
         }
-        // Horizontal sums and half samples on the picture's rows (columns clamped once more
-        // for the taps reaching past the padding).
-        let bhalf = &mut self.b_rows;
+        let top_start = PAD * stride;
+        let bot_start = (PAD + h - 1) * stride;
+        for y in 0..PAD {
+            self.g.copy_within(top_start..top_start + stride, y * stride);
+            self.g
+                .copy_within(bot_start..bot_start + stride, (PAD + h + y) * stride);
+        }
+        // Horizontal sums and half samples written directly into `self.b`'s interior rows
+        // (columns clamped once more for the taps reaching past the padding).
         for y in 0..h {
             let g = &self.g[(y + PAD) * stride..][..stride];
             let row = &mut self.row;
@@ -75,13 +78,16 @@ impl HalfPel {
             h264::hpel_h(
                 row,
                 &mut self.b1[y * stride..][..stride],
-                &mut bhalf[y * stride..][..stride],
+                &mut self.b[(y + PAD) * stride..][..stride],
             );
+        }
+        for y in 0..PAD {
+            self.b.copy_within(top_start..top_start + stride, y * stride);
+            self.b
+                .copy_within(bot_start..bot_start + stride, (PAD + h + y) * stride);
         }
         for y in 0..rows {
             let yc = y as isize - PAD as isize;
-            self.b[y * stride..][..stride]
-                .copy_from_slice(&bhalf[clamp_row(yc) * stride..][..stride]);
             // Vertical taps: rows yc - 2 to yc + 3, clamped.
             let taps: [usize; 6] = core::array::from_fn(|k| clamp_row(yc - 2 + k as isize));
             let g = &self.g;
@@ -143,6 +149,58 @@ impl HalfPel {
             _ => ((hh, at(1, 0)), (b, at(0, 1))),
         };
         h264::avg16(&p.0[p.1..], self.stride, &q.0[q.1..], self.stride, out);
+    }
+
+    /// Fused SAD of `src`'s 16x16 block at (`x`, `y`) against the quarter-pel prediction from
+    /// `rf` at `mv`, avoiding the intermediate 256-byte prediction buffer on the in-bounds path.
+    pub(super) fn sad(
+        &self,
+        rf: &Plane,
+        src: &Plane,
+        (x, y): (usize, usize),
+        mv: [i32; 2],
+    ) -> u32 {
+        let (fx, fy) = ((mv[0] & 3) as usize, (mv[1] & 3) as usize);
+        let sx = x as isize + (mv[0] >> 2) as isize;
+        let sy = y as isize + (mv[1] >> 2) as isize;
+        let (w, h) = (self.size.0 as isize, self.size.1 as isize);
+        let pad = PAD as isize;
+        if sx < -pad || sy < -pad || sx + 17 > w + pad || sy + 17 > h + pad {
+            let mut out = [0u8; 256];
+            for r in 0..16 {
+                for c in 0..16 {
+                    out[r * 16 + c] = sample(rf, sx + c as isize, sy + r as isize, fx, fy);
+                }
+            }
+            return h264::sad16(&src.data[y * src.w + x..], src.w, &out, 16);
+        }
+        let at = |dx: isize, dy: isize| {
+            ((sy + dy + pad) as usize) * self.stride + (sx + dx + pad) as usize
+        };
+        let (g, b, hh, j) = (&self.g, &self.b, &self.h, &self.j);
+        let src_slice = &src.data[y * src.w + x..];
+        let single = |p: &Vec<u8>, off: usize| h264::sad16(src_slice, src.w, &p[off..], self.stride);
+        let pair = |p: &Vec<u8>, po: usize, q: &Vec<u8>, qo: usize| {
+            h264::sad_avg16(src_slice, src.w, &p[po..], self.stride, &q[qo..], self.stride)
+        };
+        match (fx, fy) {
+            (0, 0) => single(g, at(0, 0)),
+            (0, 2) => single(hh, at(0, 0)),
+            (2, 0) => single(b, at(0, 0)),
+            (2, 2) => single(j, at(0, 0)),
+            (0, 1) => pair(g, at(0, 0), hh, at(0, 0)),
+            (0, 3) => pair(g, at(0, 1), hh, at(0, 0)),
+            (1, 0) => pair(g, at(0, 0), b, at(0, 0)),
+            (1, 1) => pair(b, at(0, 0), hh, at(0, 0)),
+            (1, 2) => pair(hh, at(0, 0), j, at(0, 0)),
+            (1, 3) => pair(hh, at(0, 0), b, at(0, 1)),
+            (2, 1) => pair(b, at(0, 0), j, at(0, 0)),
+            (2, 3) => pair(j, at(0, 0), b, at(0, 1)),
+            (3, 0) => pair(g, at(1, 0), b, at(0, 0)),
+            (3, 1) => pair(b, at(0, 0), hh, at(1, 0)),
+            (3, 2) => pair(j, at(0, 0), hh, at(1, 0)),
+            _ => pair(hh, at(1, 0), b, at(0, 1)),
+        }
     }
 }
 

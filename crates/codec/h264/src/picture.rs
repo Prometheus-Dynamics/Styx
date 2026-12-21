@@ -190,6 +190,38 @@ pub(super) fn chroma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &
         x as isize + (mv[0] >> 3) as isize,
         y as isize + (mv[1] >> 3) as isize,
     );
+    let (w, h) = (rf.w, rf.h);
+    let pad = usize::from(fx != 0 || fy != 0);
+    if sx >= 0 && sy >= 0 && (sx as usize) + 8 + pad <= w && (sy as usize) + 8 + pad <= h {
+        let (ux, uy) = (sx as usize, sy as usize);
+        if fx == 0 && fy == 0 {
+            for r in 0..8 {
+                out[r * 8..][..8].copy_from_slice(&rf.data[(uy + r) * w + ux..][..8]);
+            }
+            return;
+        }
+        let w00 = (8 - fx) * (8 - fy);
+        let w10 = fx * (8 - fy);
+        let w01 = (8 - fx) * fy;
+        let w11 = fx * fy;
+        for r in 0..8 {
+            let row0 = &rf.data[(uy + r) * w + ux..][..9];
+            let row1 = &rf.data[(uy + r + 1) * w + ux..][..9];
+            let dst = &mut out[r * 8..][..8];
+            for c in 0..8 {
+                let a = i32::from(row0[c]);
+                let b = i32::from(row0[c + 1]);
+                let cc = i32::from(row1[c]);
+                let d = i32::from(row1[c + 1]);
+                dst[c] = ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u8;
+            }
+        }
+        return;
+    }
+    let w00 = (8 - fx) * (8 - fy);
+    let w10 = fx * (8 - fy);
+    let w01 = (8 - fx) * fy;
+    let w11 = fx * fy;
     for r in 0..8 {
         for c in 0..8 {
             let (px, py) = (sx + c as isize, sy + r as isize);
@@ -200,12 +232,7 @@ pub(super) fn chroma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &
                 let b = i32::from(rf.clamped(px + 1, py));
                 let cc = i32::from(rf.clamped(px, py + 1));
                 let d = i32::from(rf.clamped(px + 1, py + 1));
-                (((8 - fx) * (8 - fy) * a
-                    + fx * (8 - fy) * b
-                    + (8 - fx) * fy * cc
-                    + fx * fy * d
-                    + 32)
-                    >> 6) as u8
+                ((w00 * a + w10 * b + w01 * cc + w11 * d + 32) >> 6) as u8
             };
         }
     }

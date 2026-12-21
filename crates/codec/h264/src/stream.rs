@@ -8,6 +8,7 @@
 //! exactly what a decoder holds), and a steady stream of one size allocates nothing.
 
 use styx_codec_api::CodecError;
+use styx_simd::h264::Quant4;
 
 use crate::bits::{Bits, nal};
 use crate::headers;
@@ -17,6 +18,37 @@ use crate::rate::RateControl;
 pub use crate::rate::RateTarget;
 use crate::subpel;
 use crate::tables;
+use crate::transform::{quantiser, scale};
+
+/// Per-picture quantisation, scaling, and Lagrangian parameters hoisted out of the MB loop.
+struct FrameParams {
+    qp: u8,
+    qpc: u8,
+    lambda: u32,
+    q_y_intra: Quant4,
+    q_y_inter: Quant4,
+    q_c_intra: Quant4,
+    q_c_inter: Quant4,
+    sc_y: [i32; 16],
+    sc_c: [i32; 16],
+}
+
+impl FrameParams {
+    fn new(qp: u8) -> Self {
+        let qpc = tables::chroma_qp(qp);
+        Self {
+            qp,
+            qpc,
+            lambda: lambda(qp),
+            q_y_intra: quantiser(qp, true),
+            q_y_inter: quantiser(qp, false),
+            q_c_intra: quantiser(qpc, true),
+            q_c_inter: quantiser(qpc, false),
+            sc_y: scale(qp),
+            sc_c: scale(qpc),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -342,13 +374,14 @@ impl StyxH264 {
 
     fn code_picture(&mut self, idr: bool) {
         let (mb_w, mb_h) = self.mbs;
+        let fp = FrameParams::new(self.qp);
         let mut skip_run = 0u32;
         for mby in 0..mb_h {
             for mbx in 0..mb_w {
                 if idr {
-                    self.intra_mb((mbx, mby), None);
+                    self.intra_mb((mbx, mby), None, &fp);
                 } else {
-                    self.p_mb((mbx, mby), &mut skip_run);
+                    self.p_mb((mbx, mby), &mut skip_run, &fp);
                 }
             }
         }
@@ -357,40 +390,64 @@ impl StyxH264 {
         }
     }
 
-    fn chroma_qp(&self) -> u8 {
-        tables::chroma_qp(self.qp)
-    }
-
-    /// The best Intra16x16 mode for the macroblock and its SAD.
+    /// The best Intra16x16 mode for the macroblock, its SAD, and its prediction in `pred`.
     fn best_intra16(&self, at: (usize, usize), pred: &mut [u8; 256]) -> (u8, u32) {
         let mut best = (I16_DC, u32::MAX);
+        let mut last = u8::MAX;
         let xy = (at.0 * 16, at.1 * 16);
         for mode in [I16_VERTICAL, I16_HORIZONTAL, I16_DC] {
             if picture::intra16(&self.cur.y, at, mode, pred) {
+                last = mode;
                 let s = picture::sad16(&self.src.y, xy, pred);
                 if s < best.1 {
                     best = (mode, s);
                 }
             }
         }
+        if best.0 != last {
+            picture::intra16(&self.cur.y, at, best.0, pred);
+        }
         best
     }
 
     /// Codes the macroblock at `at` as Intra16x16 (`skip_run`: in a P slice).
-    fn intra_mb(&mut self, at: (usize, usize), skip_run: Option<&mut u32>) {
+    fn intra_mb(&mut self, at: (usize, usize), skip_run: Option<&mut u32>, fp: &FrameParams) {
         let mut pred = [0u8; 256];
         let (mode, _) = self.best_intra16(at, &mut pred);
-        picture::intra16(&self.cur.y, at, mode, &mut pred);
+        self.intra_mb_with_pred(at, mode, &pred, skip_run, fp);
+    }
+
+    /// Codes the macroblock at `at` as Intra16x16 using an already-computed `mode` and `pred`.
+    fn intra_mb_with_pred(
+        &mut self,
+        at: (usize, usize),
+        mode: u8,
+        pred: &[u8; 256],
+        skip_run: Option<&mut u32>,
+        fp: &FrameParams,
+    ) {
         let (mut pu, mut pv) = ([0u8; 64], [0u8; 64]);
         picture::chroma_dc(&self.cur.u, at, &mut pu);
         picture::chroma_dc(&self.cur.v, at, &mut pv);
         let (xy, cxy) = ((at.0 * 16, at.1 * 16), (at.0 * 8, at.1 * 8));
-        let (qp, qpc) = (self.qp, self.chroma_qp());
         let code = &mut self.code;
-        code.code_luma(&self.src.y, xy, &pred, qp, true);
-        code.code_chroma([&self.src.u, &self.src.v], cxy, [&pu, &pv], qpc, true);
-        code.recon_luma(&mut self.cur.y, xy, &pred, qp, true);
-        code.recon_chroma([&mut self.cur.u, &mut self.cur.v], cxy, [&pu, &pv], qpc);
+        code.code_luma(&self.src.y, xy, pred, fp.qp, &fp.q_y_intra, true);
+        code.code_chroma(
+            [&self.src.u, &self.src.v],
+            cxy,
+            [&pu, &pv],
+            fp.qpc,
+            &fp.q_c_intra,
+            true,
+        );
+        code.recon_luma(&mut self.cur.y, xy, pred, fp.qp, &fp.sc_y, true);
+        code.recon_chroma(
+            [&mut self.cur.u, &mut self.cur.v],
+            cxy,
+            [&pu, &pv],
+            fp.qpc,
+            &fp.sc_c,
+        );
         self.counts.set(at, Some(code), true);
         self.motion[at.1 * self.mbs.0 + at.0] = Motion {
             mv: [0, 0],
@@ -458,7 +515,7 @@ impl StyxH264 {
     fn search(&self, (mbx, mby): (usize, usize), mvp: [i32; 2], lambda: u32) -> ([i32; 2], u32) {
         let (x, y) = (mbx as i32 * 16, mby as i32 * 16);
         let (w, h) = (self.reference.y.w as i32, self.reference.y.h as i32);
-        let cost = |d: [i32; 2]| -> Option<u32> {
+        let cost = |d: [i32; 2], limit: u32| -> Option<u32> {
             let (rx, ry) = (x + d[0], y + d[1]);
             if rx < 0
                 || ry < 0
@@ -469,16 +526,23 @@ impl StyxH264 {
             {
                 return None;
             }
+            let mv_cost = lambda * (se_bits(4 * d[0] - mvp[0]) + se_bits(4 * d[1] - mvp[1]));
+            if mv_cost >= limit {
+                return None;
+            }
             let sad = picture::sad16_at(
                 &self.src.y,
                 (x as usize, y as usize),
                 &self.reference.y,
                 (rx as usize, ry as usize),
             );
-            Some(sad + lambda * (se_bits(4 * d[0] - mvp[0]) + se_bits(4 * d[1] - mvp[1])))
+            let total = sad + mv_cost;
+            (total < limit).then_some(total)
         };
         let start = [(mvp[0] + 2) >> 2, (mvp[1] + 2) >> 2];
-        let mut best = ([0, 0], cost([0, 0]).unwrap_or(u32::MAX));
+        let mut best = ([0, 0], cost([0, 0], u32::MAX).unwrap_or(u32::MAX));
+        let mut seen = [[0i32; 2]; 9];
+        let mut n_seen = 1usize;
         let hint = self.hints.get(mby * self.mbs.0 + mbx).copied();
         // Neighbours' vectors: left, above and above-right from this picture; this
         // macroblock, the next and the one below as the last picture left them (not coded yet).
@@ -489,22 +553,33 @@ impl StyxH264 {
                 .map(|m| [m.mv[0] >> 2, m.mv[1] >> 2])
         });
         for cand in [Some(start), hint].into_iter().chain(neighbours).flatten() {
-            if let Some(c) = cost(cand).filter(|&c| c < best.1) {
+            if seen[..n_seen].contains(&cand) {
+                continue;
+            }
+            seen[n_seen] = cand;
+            n_seen += 1;
+            if let Some(c) = cost(cand, best.1) {
                 best = (cand, c);
             }
         }
+        let mut prev_centre = [i32::MAX, i32::MAX];
         for step in [16, 8, 4, 2, 1] {
             for _ in 0..16 {
                 let centre = best.0;
                 for d in [[step, 0], [-step, 0], [0, step], [0, -step]] {
                     let cand = [centre[0] + d[0], centre[1] + d[1]];
-                    if let Some(c) = cost(cand).filter(|&c| c < best.1) {
+                    if cand == prev_centre {
+                        continue;
+                    }
+                    if let Some(c) = cost(cand, best.1) {
                         best = (cand, c);
                     }
                 }
                 if best.0 == centre {
+                    prev_centre = [i32::MAX, i32::MAX];
                     break;
                 }
+                prev_centre = centre;
             }
         }
         ([best.0[0] * 4, best.0[1] * 4], best.1)
@@ -520,7 +595,6 @@ impl StyxH264 {
         lambda: u32,
     ) -> ([i32; 2], u32) {
         let xy = (mbx * 16, mby * 16);
-        let mut pred = [0u8; 256];
         for step in [2, 1] {
             let centre = best.0;
             for d in [
@@ -534,9 +608,11 @@ impl StyxH264 {
                 [1, 1],
             ] {
                 let mv = [centre[0] + step * d[0], centre[1] + step * d[1]];
-                self.half.predict(&self.reference.y, xy, mv, &mut pred);
-                let cost = picture::sad16(&self.src.y, xy, &pred)
-                    + lambda * (se_bits(mv[0] - mvp[0]) + se_bits(mv[1] - mvp[1]));
+                let mv_cost = lambda * (se_bits(mv[0] - mvp[0]) + se_bits(mv[1] - mvp[1]));
+                if mv_cost >= best.1 {
+                    continue;
+                }
+                let cost = self.half.sad(&self.reference.y, &self.src.y, xy, mv) + mv_cost;
                 if cost < best.1 {
                     best = (mv, cost);
                 }
@@ -552,6 +628,7 @@ impl StyxH264 {
         at: (usize, usize),
         mv: [i32; 2],
         pred: &mut ([u8; 256], [u8; 64], [u8; 64]),
+        fp: &FrameParams,
     ) {
         let (xy, cxy) = ((at.0 * 16, at.1 * 16), (at.0 * 8, at.1 * 8));
         if mv[0] % 4 == 0 && mv[1] % 4 == 0 {
@@ -561,43 +638,45 @@ impl StyxH264 {
         }
         picture::chroma_mc(&self.reference.u, cxy, mv, &mut pred.1);
         picture::chroma_mc(&self.reference.v, cxy, mv, &mut pred.2);
-        let (qp, qpc) = (self.qp, self.chroma_qp());
-        self.code.code_luma(&self.src.y, xy, &pred.0, qp, false);
+        self.code
+            .code_luma(&self.src.y, xy, &pred.0, fp.qp, &fp.q_y_inter, false);
         self.code.code_chroma(
             [&self.src.u, &self.src.v],
             cxy,
             [&pred.1, &pred.2],
-            qpc,
+            fp.qpc,
+            &fp.q_c_inter,
             false,
         );
     }
 
-    fn p_mb(&mut self, at: (usize, usize), skip_run: &mut u32) {
-        let lambda = lambda(self.qp);
+    fn p_mb(&mut self, at: (usize, usize), skip_run: &mut u32, fp: &FrameParams) {
         let (mvp, skip_mv) = self.predict_mv(at);
         let mut pred = ([0u8; 256], [0u8; 64], [0u8; 64]);
         let (xy, cxy) = ((at.0 * 16, at.1 * 16), (at.0 * 8, at.1 * 8));
         let at_i = at.1 * self.mbs.0 + at.0;
         // P_Skip when the skip vector leaves nothing to code.
-        self.code_inter(at, skip_mv, &mut pred);
+        self.code_inter(at, skip_mv, &mut pred, fp);
         let skip = self.code.cbp_luma == 0 && self.code.cbp_chroma == 0;
         let mv = if skip {
             skip_mv
         } else {
-            let (mut mv, mut cost) = self.search(at, mvp, lambda);
+            let (mut mv, mut cost) = self.search(at, mvp, fp.lambda);
             if self.subpel {
-                (mv, cost) = self.refine(at, (mv, cost), mvp, lambda);
+                (mv, cost) = self.refine(at, (mv, cost), mvp, fp.lambda);
             }
             let mut ipred = [0u8; 256];
-            let (_, intra) = self.best_intra16(at, &mut ipred);
-            if intra.saturating_add(8 * lambda) < cost {
-                self.intra_mb(at, Some(skip_run));
+            let (imode, intra) = self.best_intra16(at, &mut ipred);
+            if intra.saturating_add(8 * fp.lambda) < cost {
+                self.intra_mb_with_pred(at, imode, &ipred, Some(skip_run), fp);
                 return;
             }
-            self.code_inter(at, mv, &mut pred);
+            if mv != skip_mv {
+                self.code_inter(at, mv, &mut pred, fp);
+            }
             mv
         };
-        if skip || (mv == skip_mv && self.code.cbp_luma == 0 && self.code.cbp_chroma == 0) {
+        if skip {
             self.cur.y.put(xy.0, xy.1, 16, &pred.0);
             self.cur.u.put(cxy.0, cxy.1, 8, &pred.1);
             self.cur.v.put(cxy.0, cxy.1, 8, &pred.2);
@@ -609,14 +688,14 @@ impl StyxH264 {
             *skip_run += 1;
             return;
         }
-        let (qp, qpc) = (self.qp, self.chroma_qp());
         let code = &mut self.code;
-        code.recon_luma(&mut self.cur.y, xy, &pred.0, qp, false);
+        code.recon_luma(&mut self.cur.y, xy, &pred.0, fp.qp, &fp.sc_y, false);
         code.recon_chroma(
             [&mut self.cur.u, &mut self.cur.v],
             cxy,
             [&pred.1, &pred.2],
-            qpc,
+            fp.qpc,
+            &fp.sc_c,
         );
         self.counts.set(at, Some(code), false);
         self.motion[at_i] = Motion { mv, ref_idx: 0 };

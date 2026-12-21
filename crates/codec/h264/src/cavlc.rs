@@ -13,14 +13,20 @@ pub(super) fn block(bits: &mut Bits, coeffs: &[i32], nc: i32) -> u8 {
     let mut run = [0u8; 16];
     let mut total = 0usize;
     let mut total_zeros = 0u32;
-    let mut started = false;
-    for &c in coeffs.iter().rev() {
+    let mut z = 0u8;
+    let mut idx = max;
+    while idx > 0 {
+        idx -= 1;
+        let c = coeffs[idx];
         if c != 0 {
+            if total > 0 {
+                run[total - 1] = z;
+                z = 0;
+            }
             level[total] = c;
             total += 1;
-            started = true;
-        } else if started {
-            run[total - 1] += 1;
+        } else if total > 0 {
+            z += 1;
             total_zeros += 1;
         }
     }

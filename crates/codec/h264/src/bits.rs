@@ -17,13 +17,19 @@ impl Bits {
     }
 
     /// The low `n` (at most 32) bits of `v`.
+    #[inline]
     pub(super) fn put(&mut self, v: u32, n: u32) {
         debug_assert!(n <= 32 && (n == 32 || v >> n == 0));
         if n == 0 {
             return;
         }
-        self.acc = self.acc << n | u64::from(v);
+        self.acc = (self.acc << n) | u64::from(v);
         self.n += n;
+        if self.n >= 32 {
+            self.n -= 32;
+            let word = (self.acc >> self.n) as u32;
+            self.buf.extend_from_slice(&word.to_be_bytes());
+        }
         while self.n >= 8 {
             self.n -= 8;
             self.buf.push((self.acc >> self.n) as u8);
@@ -35,9 +41,14 @@ impl Bits {
     }
 
     /// `ue(v)`.
+    #[inline]
     pub(super) fn ue(&mut self, v: u32) {
         let x = u64::from(v) + 1;
         let len = x.bit_width();
+        if len <= 16 {
+            self.put(x as u32, 2 * len - 1);
+            return;
+        }
         self.put(0, len - 1);
         if len > 32 {
             self.put((x >> 32) as u32, len - 32);
@@ -75,15 +86,34 @@ impl Bits {
 /// `nal_unit_type`), then `rbsp` with an emulation prevention byte before any 0..=3 that
 /// follows two zeros.
 pub(super) fn nal(out: &mut Vec<u8>, ref_idc: u8, kind: u8, rbsp: &[u8]) {
+    out.reserve(rbsp.len() + 5 + rbsp.len() / 64);
     out.extend_from_slice(&[0, 0, 0, 1, ref_idc << 5 | kind]);
-    let mut zeros = 0;
-    for &b in rbsp {
-        if zeros >= 2 && b <= 3 {
+    let mut zeros = 0usize;
+    let mut i = 0usize;
+    let mut start = 0usize;
+    while i < rbsp.len() {
+        let b = rbsp[i];
+        if b == 0 {
+            if zeros >= 2 {
+                out.extend_from_slice(&rbsp[start..i]);
+                out.push(3);
+                start = i;
+                zeros = 1;
+            } else {
+                zeros += 1;
+            }
+        } else if zeros >= 2 && b <= 3 {
+            out.extend_from_slice(&rbsp[start..i]);
             out.push(3);
+            start = i;
+            zeros = 0;
+        } else {
             zeros = 0;
         }
-        out.push(b);
-        zeros = if b == 0 { zeros + 1 } else { 0 };
+        i += 1;
+    }
+    if start < rbsp.len() {
+        out.extend_from_slice(&rbsp[start..]);
     }
 }
 

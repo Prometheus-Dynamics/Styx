@@ -299,3 +299,18 @@ fn avg16_matches_the_oracle() {
     avg16(&z, 16, &f, 16, &mut o);
     assert_eq!(o, [255; 256]);
 }
+
+#[test]
+fn sad_avg16_matches_the_oracle() {
+    for (ss, sa, sb) in [(16, 16, 16), (29, 21, 40)] {
+        let src = bytes(15 * ss + 16, 11);
+        let a = bytes(15 * sa + 16, 13);
+        let b = bytes(15 * sb + 16, 17);
+        assert_eq!(
+            sad_avg16(&src, ss, &a, sa, &b, sb),
+            sad_avg16_scalar(&src, ss, &a, sa, &b, sb)
+        );
+    }
+    let (z, f) = (vec![0u8; 256], vec![255u8; 256]);
+    assert_eq!(sad_avg16(&z, 16, &f, 16, &f, 16), 16 * 16 * 255);
+}

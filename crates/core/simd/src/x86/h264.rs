@@ -60,6 +60,40 @@ pub(crate) unsafe fn avg16_sse2(
     }
 }
 
+/// Fused SAD of `src` against the rounded-up mean `(a + b + 1) >> 1` of two 16x16 blocks.
+///
+/// # Safety
+/// SSE2 must be available; `src`, `a`, and `b` must each hold at least `15 * stride + 16`
+/// readable bytes.
+#[target_feature(enable = "sse2")]
+pub(crate) unsafe fn sad_avg16_sse2(
+    src: &[u8],
+    src_stride: usize,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+) -> u32 {
+    let mut sp = src.as_ptr();
+    let mut ap = a.as_ptr();
+    let mut bp = b.as_ptr();
+    let mut acc = _mm_setzero_si128();
+    for _ in 0..16 {
+        // SAFETY: caller verified 16 readable bytes in each of the 16 rows.
+        unsafe {
+            let vs = _mm_loadu_si128(sp.cast());
+            let va = _mm_loadu_si128(ap.cast());
+            let vb = _mm_loadu_si128(bp.cast());
+            acc = _mm_add_epi64(acc, _mm_sad_epu8(vs, _mm_avg_epu8(va, vb)));
+            sp = sp.add(src_stride);
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+        }
+    }
+    let hi = _mm_unpackhi_epi64(acc, acc);
+    _mm_cvtsi128_si32(_mm_add_epi64(acc, hi)) as u32
+}
+
 /// Horizontal six-tap filter `p0 + p5 - 5*(p1 + p4) + 20*(p2 + p3)` on 16 bytes at a time.
 ///
 /// # Safety
@@ -78,12 +112,14 @@ pub(crate) unsafe fn hpel_h_avx2(src: &[u8], sums: &mut [i16], half: &mut [u8]) 
         let x = i * 16;
         // SAFETY: `x + 16 <= n` and `src.len() >= n + 5`, so `x + 5 + 16 <= src.len()`.
         unsafe {
-            let p0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add(x).cast()));
-            let p1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add(x + 1).cast()));
-            let p2 = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add(x + 2).cast()));
-            let p3 = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add(x + 3).cast()));
-            let p4 = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add(x + 4).cast()));
-            let p5 = _mm256_cvtepu8_epi16(_mm_loadu_si128(sp.add(x + 5).cast()));
+            let lo = _mm_loadu_si128(sp.add(x).cast());
+            let tail = _mm_srli_si128::<3>(_mm_loadl_epi64(sp.add(x + 13).cast()));
+            let p0 = _mm256_cvtepu8_epi16(lo);
+            let p1 = _mm256_cvtepu8_epi16(_mm_alignr_epi8::<1>(tail, lo));
+            let p2 = _mm256_cvtepu8_epi16(_mm_alignr_epi8::<2>(tail, lo));
+            let p3 = _mm256_cvtepu8_epi16(_mm_alignr_epi8::<3>(tail, lo));
+            let p4 = _mm256_cvtepu8_epi16(_mm_alignr_epi8::<4>(tail, lo));
+            let p5 = _mm256_cvtepu8_epi16(_mm_alignr_epi8::<5>(tail, lo));
             let e05 = _mm256_add_epi16(p0, p5);
             let e14 = _mm256_mullo_epi16(_mm256_add_epi16(p1, p4), c5);
             let e23 = _mm256_mullo_epi16(_mm256_add_epi16(p2, p3), c20);
@@ -376,10 +412,25 @@ pub(crate) unsafe fn recon_avx2(
             // SAFETY: `check_grid` ensures 4 readable/writable bytes per row for all 4 rows.
             unsafe {
                 let lp = levels.get_unchecked(b).as_ptr();
-                let mut r0 = _mm_mullo_epi32(_mm_loadu_si128(lp.cast()), sc0);
-                let r1 = _mm_mullo_epi32(_mm_loadu_si128(lp.add(4).cast()), sc1);
-                let r2 = _mm_mullo_epi32(_mm_loadu_si128(lp.add(8).cast()), sc2);
-                let r3 = _mm_mullo_epi32(_mm_loadu_si128(lp.add(12).cast()), sc3);
+                let lv0 = _mm_loadu_si128(lp.cast());
+                let lv1 = _mm_loadu_si128(lp.add(4).cast());
+                let lv2 = _mm_loadu_si128(lp.add(8).cast());
+                let lv3 = _mm_loadu_si128(lp.add(12).cast());
+                if dc.is_none() {
+                    let any = _mm_or_si128(_mm_or_si128(lv0, lv1), _mm_or_si128(lv2, lv3));
+                    if _mm_testz_si128(any, any) != 0 {
+                        for row in 0..4 {
+                            let v = pp.add(px + row * pred_stride).cast::<i32>().read_unaligned();
+                            dp.add(dx + row * dst_stride).cast::<i32>().write_unaligned(v);
+                        }
+                        b += 1;
+                        continue;
+                    }
+                }
+                let mut r0 = _mm_mullo_epi32(lv0, sc0);
+                let r1 = _mm_mullo_epi32(lv1, sc1);
+                let r2 = _mm_mullo_epi32(lv2, sc2);
+                let r3 = _mm_mullo_epi32(lv3, sc3);
                 if let Some(dcs) = dc {
                     r0 = _mm_insert_epi32::<0>(r0, *dcs.get_unchecked(b));
                 }

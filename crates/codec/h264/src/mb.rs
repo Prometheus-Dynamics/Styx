@@ -6,10 +6,8 @@ use crate::bits::Bits;
 use crate::cavlc;
 use crate::picture::Plane;
 use crate::tables::ZIGZAG;
-use crate::transform::{
-    dequant_chroma_dc, dequant_luma_dc, quant_chroma_dc, quant_luma_dc, quantiser, scale,
-};
-use styx_simd::h264;
+use crate::transform::{dequant_chroma_dc, dequant_luma_dc, quant_chroma_dc, quant_luma_dc};
+use styx_simd::h264::{self, Quant4};
 
 /// The (x, y) in 4x4 blocks of luma block `blk` (`luma4x4BlkIdx`, 8x8 quadrants in raster,
 /// 4x4 blocks in raster within each).
@@ -58,34 +56,46 @@ impl MbCode {
         xy: (usize, usize),
         pred: &[u8; 256],
         qp: u8,
+        q: &Quant4,
         i16: bool,
     ) {
         let mut dc = [0i32; 16];
-        let q = quantiser(qp, i16);
         h264::residual_quant(
             from(src, xy),
             src.w,
             pred,
             16,
             (4, 4),
-            &q,
+            q,
             i16,
             &mut dc,
             &mut self.luma,
         );
-        let mut nz8 = [false; 4];
+        let mut nz8 = [0i32; 4];
         for (b, l) in self.luma.iter().enumerate() {
-            nz8[quadrant(b)] |= l.iter().any(|&v| v != 0);
+            nz8[quadrant(b)] |= l.iter().fold(0i32, |acc, &v| acc | v);
         }
         if i16 {
             quant_luma_dc(&dc, qp, &mut self.luma_dc);
-            self.cbp_luma = if nz8.iter().any(|&n| n) { 15 } else { 0 };
+            self.cbp_luma = if (nz8[0] | nz8[1] | nz8[2] | nz8[3]) != 0 {
+                15
+            } else {
+                0
+            };
         } else {
             self.luma_dc = [0; 16];
-            self.cbp_luma = nz8.iter().enumerate().map(|(i, &n)| u8::from(n) << i).sum();
-            for (b, l) in self.luma.iter_mut().enumerate() {
-                if self.cbp_luma >> quadrant(b) & 1 == 0 {
-                    *l = [0; 16];
+            let mut cbp = 0u8;
+            for (i, &n) in nz8.iter().enumerate() {
+                if n != 0 {
+                    cbp |= 1 << i;
+                }
+            }
+            self.cbp_luma = cbp;
+            if cbp != 15 {
+                for (b, l) in self.luma.iter_mut().enumerate() {
+                    if cbp >> quadrant(b) & 1 == 0 {
+                        *l = [0; 16];
+                    }
                 }
             }
         }
@@ -98,10 +108,10 @@ impl MbCode {
         xy: (usize, usize),
         pred: [&[u8; 64]; 2],
         qpc: u8,
+        q: &Quant4,
         intra: bool,
     ) {
-        let (mut any_dc, mut any_ac) = (false, false);
-        let q = quantiser(qpc, intra);
+        let (mut any_dc, mut ac_or) = (false, 0i32);
         for c in 0..2 {
             let mut dc = [0i32; 4];
             let ac = &mut self.chroma_ac[c];
@@ -111,14 +121,17 @@ impl MbCode {
                 pred[c],
                 8,
                 (2, 2),
-                &q,
+                q,
                 true,
                 &mut dc,
                 ac,
             );
-            any_ac |= ac.iter().flatten().any(|&v| v != 0);
+            for blk in ac.iter() {
+                ac_or |= blk.iter().fold(0i32, |acc, &v| acc | v);
+            }
             any_dc |= quant_chroma_dc(&dc, qpc, intra, &mut self.chroma_dc[c]) > 0;
         }
+        let any_ac = ac_or != 0;
         self.cbp_chroma = if any_ac { 2 } else { u8::from(any_dc) };
         if !any_ac {
             self.chroma_ac = [[[0; 16]; 4]; 2];
@@ -132,13 +145,18 @@ impl MbCode {
         xy: (usize, usize),
         pred: &[u8; 256],
         qp: u8,
+        sc: &[i32; 16],
         i16: bool,
     ) {
+        if !i16 && self.cbp_luma == 0 {
+            rec.put(xy.0, xy.1, 16, pred);
+            return;
+        }
         let dc = i16.then(|| dequant_luma_dc(&self.luma_dc, qp));
         let w = rec.w;
         h264::recon(
             &self.luma,
-            &scale(qp),
+            sc,
             dc.as_ref().map(|d| &d[..]),
             pred,
             16,
@@ -155,14 +173,20 @@ impl MbCode {
         xy: (usize, usize),
         pred: [&[u8; 64]; 2],
         qpc: u8,
+        sc: &[i32; 16],
     ) {
-        let sc = scale(qpc);
+        if self.cbp_chroma == 0 {
+            for (c, plane) in rec.into_iter().enumerate() {
+                plane.put(xy.0, xy.1, 8, pred[c]);
+            }
+            return;
+        }
         for (c, plane) in rec.into_iter().enumerate() {
             let dc = dequant_chroma_dc(&self.chroma_dc[c], qpc);
             let w = plane.w;
             h264::recon(
                 &self.chroma_ac[c],
-                &sc,
+                sc,
                 Some(&dc),
                 pred[c],
                 8,
@@ -213,24 +237,49 @@ impl Counts {
 
     /// Records macroblock (`mbx`, `mby`)'s counts from `code` (all zero for `None`, a skip).
     pub(super) fn set(&mut self, (mbx, mby): (usize, usize), code: Option<&MbCode>, i16: bool) {
-        let nz = |b: &[i32; 16], from: usize| b[from..].iter().filter(|&&v| v != 0).count() as u8;
         let w = self.mb_w * 4;
-        for blk in 0..16 {
-            let (bx, by) = blk_xy(blk);
-            self.luma[(mby * 4 + by) * w + mbx * 4 + bx] = match code {
-                Some(c) if c.cbp_luma >> (blk / 4) & 1 != 0 => {
-                    nz(&c.luma[by * 4 + bx], usize::from(i16))
-                }
-                _ => 0,
-            };
-        }
-        let w = self.mb_w * 2;
-        for c in 0..2 {
-            for b in 0..4 {
-                self.chroma[c][(mby * 2 + (b >> 1)) * w + mbx * 2 + (b & 1)] = match code {
-                    Some(m) if m.cbp_chroma == 2 => nz(&m.chroma_ac[c][b], 1),
-                    _ => 0,
+        let row_y = mby * 4;
+        let col_x = mbx * 4;
+        match code {
+            Some(c) if c.cbp_luma != 0 => {
+                let nz = |b: &[i32; 16], from: usize| {
+                    b[from..].iter().filter(|&&v| v != 0).count() as u8
                 };
+                for blk in 0..16 {
+                    let (bx, by) = blk_xy(blk);
+                    self.luma[(row_y + by) * w + col_x + bx] =
+                        if c.cbp_luma >> (blk / 4) & 1 != 0 {
+                            nz(&c.luma[by * 4 + bx], usize::from(i16))
+                        } else {
+                            0
+                        };
+                }
+            }
+            _ => {
+                for by in 0..4 {
+                    self.luma[(row_y + by) * w + col_x..][..4].fill(0);
+                }
+            }
+        }
+        let cw = self.mb_w * 2;
+        let row_c = mby * 2;
+        let col_c = mbx * 2;
+        match code {
+            Some(m) if m.cbp_chroma == 2 => {
+                let nz = |b: &[i32; 16]| b[1..].iter().filter(|&&v| v != 0).count() as u8;
+                for c in 0..2 {
+                    for b in 0..4 {
+                        self.chroma[c][(row_c + (b >> 1)) * cw + col_c + (b & 1)] =
+                            nz(&m.chroma_ac[c][b]);
+                    }
+                }
+            }
+            _ => {
+                for plane in &mut self.chroma {
+                    for by in 0..2 {
+                        plane[(row_c + by) * cw + col_c..][..2].fill(0);
+                    }
+                }
             }
         }
     }

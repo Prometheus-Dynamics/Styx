@@ -61,6 +61,39 @@ pub(crate) unsafe fn avg16_neon(
     }
 }
 
+/// Fused SAD of `src` against the rounded-up mean `(a + b + 1) >> 1` of two 16x16 blocks.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); `src`, `a`, and `b` must each hold at least
+/// `15 * stride + 16` readable bytes.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn sad_avg16_neon(
+    src: &[u8],
+    src_stride: usize,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+) -> u32 {
+    let mut sp = src.as_ptr();
+    let mut ap = a.as_ptr();
+    let mut bp = b.as_ptr();
+    let mut acc = vdupq_n_u16(0);
+    for _ in 0..16 {
+        // SAFETY: caller verified 16 readable bytes in each of the 16 rows.
+        unsafe {
+            let vs = vld1q_u8(sp);
+            let va = vld1q_u8(ap);
+            let vb = vld1q_u8(bp);
+            acc = vpadalq_u8(acc, vabdq_u8(vs, vrhaddq_u8(va, vb)));
+            sp = sp.add(src_stride);
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+        }
+    }
+    vaddlvq_u16(acc)
+}
+
 /// Compute `p0 + p5 - 5*(p1 + p4) + 20*(p2 + p3)` for 8 widened `u8` samples.
 #[inline]
 #[target_feature(enable = "neon")]
@@ -507,10 +540,28 @@ pub(crate) unsafe fn recon_neon(
             // SAFETY: `check_grid` ensures 4 readable/writable bytes per row for all 4 rows.
             unsafe {
                 let lp = levels.get_unchecked(b).as_ptr();
-                let mut r0 = vmulq_s32(vld1q_s32(lp), sc0);
-                let r1 = vmulq_s32(vld1q_s32(lp.add(4)), sc1);
-                let r2 = vmulq_s32(vld1q_s32(lp.add(8)), sc2);
-                let r3 = vmulq_s32(vld1q_s32(lp.add(12)), sc3);
+                let lv0 = vld1q_s32(lp);
+                let lv1 = vld1q_s32(lp.add(4));
+                let lv2 = vld1q_s32(lp.add(8));
+                let lv3 = vld1q_s32(lp.add(12));
+                if dc.is_none() {
+                    let any = vorrq_s32(vorrq_s32(lv0, lv1), vorrq_s32(lv2, lv3));
+                    if vmaxvq_u32(vreinterpretq_u32_s32(any)) == 0 {
+                        for row in 0..4 {
+                            let v = pp
+                                .add(px + row * pred_stride)
+                                .cast::<u32>()
+                                .read_unaligned();
+                            dp.add(dx + row * dst_stride).cast::<u32>().write_unaligned(v);
+                        }
+                        b += 1;
+                        continue;
+                    }
+                }
+                let mut r0 = vmulq_s32(lv0, sc0);
+                let r1 = vmulq_s32(lv1, sc1);
+                let r2 = vmulq_s32(lv2, sc2);
+                let r3 = vmulq_s32(lv3, sc3);
                 if let Some(dcs) = dc {
                     r0 = vsetq_lane_s32::<0>(*dcs.get_unchecked(b), r0);
                 }
