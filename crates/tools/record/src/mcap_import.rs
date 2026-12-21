@@ -192,19 +192,77 @@ struct Pending {
     image: Option<(bool, Vec<u8>)>,
 }
 
+/// Small sorted key-value list avoiding `BTreeMap<u16/u32, _>` monomorphizations.
+#[derive(Debug)]
+struct SortedMap<K, V>(Vec<(K, V)>);
+
+impl<K: Ord, V> SortedMap<K, V> {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn get(&self, key: &K) -> Option<&V> {
+        self.0
+            .binary_search_by(|(k, _)| k.cmp(key))
+            .ok()
+            .map(|i| &self.0[i].1)
+    }
+
+    fn contains_key(&self, key: &K) -> bool {
+        self.0.binary_search_by(|(k, _)| k.cmp(key)).is_ok()
+    }
+
+    fn insert(&mut self, key: K, val: V) {
+        match self.0.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(i) => self.0[i].1 = val,
+            Err(i) => self.0.insert(i, (key, val)),
+        }
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        self.0
+            .binary_search_by(|(k, _)| k.cmp(key))
+            .ok()
+            .map(|i| self.0.remove(i).1)
+    }
+
+    fn pop_first(&mut self) {
+        if !self.0.is_empty() {
+            self.0.remove(0);
+        }
+    }
+
+    fn entry_or_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        match self.0.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(i) => &mut self.0[i].1,
+            Err(i) => {
+                self.0.insert(i, (key, V::default()));
+                &mut self.0[i].1
+            }
+        }
+    }
+}
+
 /// Streams the frames of an MCAP recording, one at a time.
 #[derive(Debug)]
 pub struct McapReader<R: Read + Seek> {
     src: R,
     size: u64,
     pos: u64,
-    channels: BTreeMap<u16, Topic>,
+    channels: SortedMap<u16, Topic>,
     /// Messages seen per data channel (MCAP id), against which their sequences are checked.
-    data_counts: BTreeMap<u16, u32>,
+    data_counts: SortedMap<u16, u32>,
     /// Schemas by id: name, encoding, bytes.
-    schemas: BTreeMap<u16, (String, String, Vec<u8>)>,
+    schemas: SortedMap<u16, (String, String, Vec<u8>)>,
     header: Option<RecordingHeader>,
-    pending: BTreeMap<u32, Pending>,
+    pending: SortedMap<u32, Pending>,
     ready: VecDeque<Imported>,
     losses: ImportLosses,
     ended: bool,
@@ -224,11 +282,11 @@ impl<R: Read + Seek> McapReader<R> {
             src,
             size,
             pos: 8,
-            channels: BTreeMap::new(),
-            data_counts: BTreeMap::new(),
-            schemas: BTreeMap::new(),
+            channels: SortedMap::new(),
+            data_counts: SortedMap::new(),
+            schemas: SortedMap::new(),
             header: None,
-            pending: BTreeMap::new(),
+            pending: SortedMap::new(),
             ready: VecDeque::new(),
             losses: ImportLosses::default(),
             ended: false,
@@ -443,7 +501,7 @@ impl<R: Read + Seek> McapReader<R> {
                     .ok_or(RecordError::Corrupt("message on an unknown channel"))?;
                 match topic {
                     Topic::Data(id) => {
-                        let count = self.data_counts.entry(channel).or_insert(0);
+                        let count = self.data_counts.entry_or_default(channel);
                         if sequence != *count {
                             self.losses.data_sequences += 1;
                         }
@@ -573,7 +631,7 @@ impl<R: Read + Seek> McapReader<R> {
         if !self.pending.contains_key(&sequence) && self.pending.len() >= MAX_PENDING {
             self.pending.pop_first();
         }
-        self.pending.entry(sequence).or_default()
+        self.pending.entry_or_default(sequence)
     }
 }
 
@@ -802,7 +860,7 @@ pub fn import_mcap<R: Read + Seek, W: Write>(
     source.seek(SeekFrom::Start(0))?;
     let mut second = McapReader::open(&mut *source)?;
     let mut recorder = Recorder::new(out, &header)?;
-    let mut ids: BTreeMap<u16, (ChannelId, bool)> = BTreeMap::new();
+    let mut ids: SortedMap<u16, (ChannelId, bool)> = SortedMap::new();
     let mut clock = first_clock;
     let mut clock_records = 0u64;
     let mut assumed_equal = 0u64;

@@ -4,7 +4,6 @@
 //! Layout: header, then every IFD in tree order (each followed by the values that do not fit
 //! in its entries), then the image strips. Offsets are computed before anything is written.
 
-use alloc::collections::BTreeMap;
 use alloc::{string::String, vec, vec::Vec};
 
 #[cfg(not(feature = "std"))]
@@ -182,10 +181,35 @@ pub(crate) fn rational(v: f64, den: u32) -> (u32, u32) {
     (n.min(f64::from(u32::MAX)) as u32, den)
 }
 
+/// Tag-sorted IFD entry list (`TIFF` requires ascending tag order).
+#[derive(Debug, Default)]
+pub(crate) struct EntryList(Vec<(u16, Value)>);
+
+impl EntryList {
+    pub fn insert(&mut self, tag: u16, value: Value) {
+        match self.0.binary_search_by_key(&tag, |&(t, _)| t) {
+            Ok(i) => self.0[i].1 = value,
+            Err(i) => self.0.insert(i, (tag, value)),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Value> {
+        self.0.iter().map(|(_, v)| v)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(u16, Value)> {
+        self.0.iter()
+    }
+}
+
 /// An IFD to write.
 #[derive(Debug, Default)]
 pub(crate) struct Ifd {
-    pub entries: BTreeMap<u16, Value>,
+    pub entries: EntryList,
     /// Image data, written as one strip (`StripOffsets` / `StripByteCounts` are added).
     pub strip: Option<Vec<u8>>,
     /// IFDs this one points to, by the pointer's tag (`SubIFDs`, `ExifIFD`).
@@ -200,7 +224,7 @@ impl Ifd {
 
 /// An IFD flattened out of the tree, with its children's indices.
 struct Flat {
-    entries: BTreeMap<u16, Value>,
+    entries: EntryList,
     strip: Option<Vec<u8>>,
     children: Vec<(u16, Vec<usize>)>,
 }
@@ -301,7 +325,7 @@ pub(crate) fn write(root: Ifd) -> crate::Result<Vec<u8>> {
         let mut values = pos + 2 + 12 * f.entries.len() + 4;
         out[pos..pos + 2].copy_from_slice(&(f.entries.len() as u16).to_le_bytes());
         pos += 2;
-        for (t, v) in &f.entries {
+        for (t, v) in f.entries.iter() {
             let e = &mut out[pos..pos + 12];
             e[..2].copy_from_slice(&t.to_le_bytes());
             e[2..4].copy_from_slice(&v.kind().to_le_bytes());

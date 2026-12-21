@@ -5,7 +5,6 @@
 //! published to the readers (the same thread, with no wait in between). The counters take the
 //! lease's identity and timestamp and the monotonic time; the lease itself is passed on untouched.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -31,7 +30,7 @@ pub struct Entry {
 /// publisher reads; never on the frame path.
 #[derive(Debug, Default)]
 pub struct Registry {
-    entries: Mutex<BTreeMap<String, Arc<Entry>>>,
+    entries: Mutex<Vec<(String, Arc<Entry>)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -42,12 +41,14 @@ impl Registry {
     /// The entry for `camera`, made the first time.
     pub fn entry(&self, camera: &str) -> Arc<Entry> {
         let mut entries = lock(&self.entries);
-        if let Some(entry) = entries.get(camera) {
-            return Arc::clone(entry);
+        match entries.binary_search_by(|(id, _)| id.as_str().cmp(camera)) {
+            Ok(i) => Arc::clone(&entries[i].1),
+            Err(i) => {
+                let entry = Arc::new(Entry::default());
+                entries.insert(i, (camera.to_string(), Arc::clone(&entry)));
+                entry
+            }
         }
-        let entry = Arc::new(Entry::default());
-        entries.insert(camera.to_string(), Arc::clone(&entry));
-        entry
     }
 
     /// Records the rate `camera` was asked for, and why its achieved rate may differ.

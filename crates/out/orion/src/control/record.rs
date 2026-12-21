@@ -16,7 +16,6 @@
 //! it, and nothing can be swapped between a check and the open. With no directory configured,
 //! nothing is recorded.
 
-use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -333,10 +332,64 @@ impl ActiveRecording {
     }
 }
 
+/// Small sorted key-value list keyed by camera id, avoiding `BTreeMap<String, _>` bloat.
+struct SortedList<V>(Vec<(String, V)>);
+
+impl<V> SortedList<V> {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        self.0
+            .binary_search_by(|(k, _)| k.as_str().cmp(key))
+            .ok()
+            .map(|i| &self.0[i].1)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.0
+            .binary_search_by(|(k, _)| k.as_str().cmp(key))
+            .is_ok()
+    }
+
+    fn insert(&mut self, key: String, val: V) {
+        match self.0.binary_search_by(|(k, _)| k.as_str().cmp(&key)) {
+            Ok(i) => self.0[i].1 = val,
+            Err(i) => self.0.insert(i, (key, val)),
+        }
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        self.0
+            .binary_search_by(|(k, _)| k.as_str().cmp(key))
+            .ok()
+            .map(|i| self.0.remove(i).1)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().map(|(_, v)| v)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(String, V)> {
+        self.0.iter()
+    }
+}
+
+impl<V> Default for SortedList<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Manages active and last-finished recordings across cameras.
 pub struct RecordingManager {
-    active: BTreeMap<String, ActiveRecording>,
-    finished: BTreeMap<String, RecordStatusReply>,
+    active: SortedList<ActiveRecording>,
+    finished: SortedList<RecordStatusReply>,
 }
 
 impl std::fmt::Debug for RecordingManager {
@@ -358,8 +411,8 @@ impl RecordingManager {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            active: BTreeMap::new(),
-            finished: BTreeMap::new(),
+            active: SortedList::new(),
+            finished: SortedList::new(),
         }
     }
 
@@ -566,7 +619,7 @@ impl RecordingManager {
         for rec in self.active.values() {
             out.push(rec.status());
         }
-        for (cam, done) in &self.finished {
+        for (cam, done) in self.finished.iter() {
             if !self.active.contains_key(cam) {
                 out.push(done.clone());
             }
@@ -577,7 +630,7 @@ impl RecordingManager {
     /// Stops and finishes every active recording cleanly.
     pub fn stop_all(&mut self) {
         let active = std::mem::take(&mut self.active);
-        for (cam, rec) in active {
+        for (cam, rec) in active.0 {
             let status = rec.finish();
             self.finished.insert(cam, status);
         }

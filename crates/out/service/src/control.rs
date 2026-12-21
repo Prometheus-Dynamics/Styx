@@ -306,9 +306,7 @@ fn holds_a_claim(shared: &Shared, caller: Caller) -> bool {
         .any(|slot| slot.claimed_on(caller.connection))
 }
 
-fn slots(
-    shared: &Shared,
-) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Arc<Slot>>> {
+fn slots(shared: &Shared) -> std::sync::MutexGuard<'_, crate::service::SlotMap> {
     shared.slots.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

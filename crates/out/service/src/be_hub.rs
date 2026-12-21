@@ -21,7 +21,7 @@
 //!   camera leaving without the turn is noted as leaving and taken out by the holder as it lets go
 //!   of the state, rather than waiting on it.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -184,9 +184,11 @@ impl TurnQueue {
     }
 }
 
+type BackEndKey = (PathBuf, String);
+
 /// Service-wide registry of shared PiSP back ends, keyed by `(lemnos_socket, device_name)`.
 pub(crate) struct BackEndHub {
-    devices: Mutex<BTreeMap<(PathBuf, String), Arc<SharedBackEnd>>>,
+    devices: Mutex<Vec<(BackEndKey, Arc<SharedBackEnd>)>>,
     next_member: AtomicU64,
     /// The clock each session's job timeout ([`JOB_TIMEOUT`]) is measured on: the service's.
     clock: JobClock,
@@ -195,7 +197,7 @@ pub(crate) struct BackEndHub {
 impl BackEndHub {
     pub(crate) fn new(clock: JobClock) -> Self {
         Self {
-            devices: Mutex::new(BTreeMap::new()),
+            devices: Mutex::new(Vec::new()),
             next_member: AtomicU64::new(0),
             clock,
         }
@@ -229,26 +231,32 @@ impl BackEndHub {
     }
 
     fn get_or_create(&self, socket: &Path, device: &DeviceEntry) -> Arc<SharedBackEnd> {
-        let key = (socket.to_path_buf(), device.name.clone());
-        let mut map = lock(&self.devices);
-        Arc::clone(map.entry(key).or_insert_with(|| {
-            Arc::new(SharedBackEnd::new(
-                socket.to_path_buf(),
-                device.clone(),
-                Arc::clone(&self.clock),
-            ))
-        }))
+        let mut list = lock(&self.devices);
+        if let Some((_, existing)) = list
+            .iter()
+            .find(|((s, name), _)| s.as_path() == socket && name == &device.name)
+        {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(SharedBackEnd::new(
+            socket.to_path_buf(),
+            device.clone(),
+            Arc::clone(&self.clock),
+        ));
+        list.push(((socket.to_path_buf(), device.name.clone()), Arc::clone(&created)));
+        created
     }
 
     fn prune_if_empty(&self, shared: &Arc<SharedBackEnd>) {
         if shared.members() == 0 {
-            let mut map = lock(&self.devices);
-            let key = (shared.socket.clone(), shared.device.name.clone());
-            if let Some(current) = map.get(&key)
-                && Arc::ptr_eq(current, shared)
-                && current.members() == 0
+            let mut list = lock(&self.devices);
+            if let Some(pos) = list
+                .iter()
+                .position(|((s, name), _)| s == &shared.socket && name == &shared.device.name)
+                && Arc::ptr_eq(&list[pos].1, shared)
+                && list[pos].1.members() == 0
             {
-                map.remove(&key);
+                list.swap_remove(pos);
             }
         }
     }
@@ -261,7 +269,7 @@ struct OpenSession {
 
 struct SharedState {
     session: Option<OpenSession>,
-    attached: BTreeSet<u64>,
+    attached: Vec<u64>,
     next_job_id: u64,
 }
 
@@ -312,7 +320,9 @@ impl Drop for Locked<'_> {
         let mut leaving = lock(&self.shared.leaving);
         self.shared.any_leaving.store(false, Ordering::Release);
         for member in leaving.drain(..) {
-            self.state.attached.remove(&member);
+            if let Some(pos) = self.state.attached.iter().position(|&m| m == member) {
+                self.state.attached.swap_remove(pos);
+            }
         }
         drop(leaving);
         self.shared.leave_if_empty(&mut self.state);
@@ -328,7 +338,7 @@ impl SharedBackEnd {
             turns: TurnQueue::new(),
             state: Mutex::new(SharedState {
                 session: None,
-                attached: BTreeSet::new(),
+                attached: Vec::new(),
                 next_job_id: 1,
             }),
             members: AtomicUsize::new(0),
@@ -427,7 +437,9 @@ impl SharedBackEnd {
         let session = s.session.as_ref().expect("opened above");
         let output_pools = [session.live.output_pool(0), session.live.output_pool(1)];
         let input_form = InputForm::of(raw).ok();
-        s.attached.insert(member);
+        if !s.attached.contains(&member) {
+            s.attached.push(member);
+        }
         self.members.store(s.attached.len(), Ordering::Release);
         let generation = self.generation.load(Ordering::Acquire);
         Ok(BackEndHandle {
@@ -461,7 +473,9 @@ impl SharedBackEnd {
             return false;
         };
         let mut s = self.locked();
-        s.attached.remove(&member);
+        if let Some(pos) = s.attached.iter().position(|&m| m == member) {
+            s.attached.swap_remove(pos);
+        }
         self.leave_if_empty(&mut s);
         true
     }
@@ -746,8 +760,8 @@ mod tests {
         let shared = shared_back_end();
         {
             let mut s = shared.locked();
-            s.attached.insert(1);
-            s.attached.insert(2);
+            s.attached.push(1);
+            s.attached.push(2);
             shared.leave_if_empty(&mut s);
         }
         assert_eq!(shared.members(), 2);

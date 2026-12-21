@@ -1,6 +1,5 @@
 //! Orion control bridge mirroring `styx-service` onto `styx.*` resources, topics and actions.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -353,8 +352,7 @@ pub struct ControlBridge {
     last_cameras_json: String,
     /// The cameras as last listed, as `styx.cameras` says them.
     summaries: Vec<CameraSummary>,
-    mirrored: BTreeMap<String, MirroredCamera>,
-    resource_to_camera: BTreeMap<String, String>,
+    mirrored: Vec<(String, MirroredCamera)>,
 }
 
 impl std::fmt::Debug for ControlBridge {
@@ -452,8 +450,7 @@ impl ControlBridge {
             cameras_generation: 0,
             last_cameras_json: String::new(),
             summaries: Vec::new(),
-            mirrored: BTreeMap::new(),
-            resource_to_camera: BTreeMap::new(),
+            mirrored: Vec::new(),
         };
 
         // Initial best-effort mirror (a not-yet-running styx-service is retried on step).
@@ -534,21 +531,14 @@ impl ControlBridge {
         }
 
         // Withdraw resources for cameras that disappeared (zero allocations when none vanished).
-        if self.mirrored.keys().any(|id| {
-            !listing.cameras.iter().any(|cam| cam.id == *id)
-        }) {
-            let gone: Vec<String> = self
-                .mirrored
-                .keys()
-                .filter(|id| !listing.cameras.iter().any(|cam| cam.id == **id))
-                .cloned()
-                .collect();
-            for id in gone {
-                if let Some(mut old) = self.mirrored.remove(&id) {
-                    self.resource_to_camera.remove(&old.resource_name);
-                    let _ = publish_gone(&mut old.status);
-                    let _ = old.resource.withdraw();
-                }
+        let mut i = 0;
+        while i < self.mirrored.len() {
+            if listing.cameras.iter().any(|cam| cam.id == self.mirrored[i].0) {
+                i += 1;
+            } else {
+                let (_, mut old) = self.mirrored.swap_remove(i);
+                let _ = publish_gone(&mut old.status);
+                let _ = old.resource.withdraw();
             }
         }
 
@@ -568,7 +558,7 @@ impl ControlBridge {
     /// their actions (which say why they fail), and none reads ready until it answers again.
     fn service_gone(&mut self, why: &str) -> Result<(), ControlBridgeError> {
         let mut changed = self.last_cameras_json.is_empty();
-        for camera in self.mirrored.values_mut() {
+        for (_, camera) in &mut self.mirrored {
             if camera.last.state == UNREACHABLE {
                 continue;
             }
@@ -619,26 +609,22 @@ impl ControlBridge {
         cam: &CameraLine,
         recording: bool,
     ) -> Result<(), ControlBridgeError> {
-        let needs_republish = self
-            .mirrored
-            .get(&cam.id)
-            .is_some_and(|existing| !existing.labels_key.matches(cam));
-        if needs_republish && let Some(old) = self.mirrored.remove(&cam.id) {
-            self.resource_to_camera.remove(&old.resource_name);
-            let _ = old.resource.withdraw();
-        }
-
-        if let Some(existing) = self.mirrored.get_mut(&cam.id) {
-            if existing.last.matches_line(cam, recording) {
+        if let Some(pos) = self.mirrored.iter().position(|(id, _)| id == &cam.id) {
+            if self.mirrored[pos].1.labels_key.matches(cam) {
+                let existing = &mut self.mirrored[pos].1;
+                if existing.last.matches_line(cam, recording) {
+                    return Ok(());
+                }
+                let snapshot = StatusSnapshot::from_line(cam, recording);
+                if existing.last.resource_state != snapshot.resource_state {
+                    existing.resource.set_state(snapshot.resource_state)?;
+                }
+                publish_status_fields(&mut existing.status, Some(&existing.last), &snapshot)?;
+                existing.last = snapshot;
                 return Ok(());
             }
-            let snapshot = StatusSnapshot::from_line(cam, recording);
-            if existing.last.resource_state != snapshot.resource_state {
-                existing.resource.set_state(snapshot.resource_state)?;
-            }
-            publish_status_fields(&mut existing.status, Some(&existing.last), &snapshot)?;
-            existing.last = snapshot;
-            return Ok(());
+            let (_, old) = self.mirrored.swap_remove(pos);
+            let _ = old.resource.withdraw();
         }
 
         let snapshot = StatusSnapshot::from_line(cam, recording);
@@ -690,9 +676,7 @@ impl ControlBridge {
             .map_err(|u| ControlBridgeError::from(u.error))?;
         publish_status_fields(&mut status, None, &snapshot)?;
 
-        self.resource_to_camera
-            .insert(resource_name.clone(), cam.id.clone());
-        self.mirrored.insert(
+        self.mirrored.push((
             cam.id.clone(),
             MirroredCamera {
                 resource_name,
@@ -701,7 +685,7 @@ impl ControlBridge {
                 last: snapshot,
                 labels_key,
             },
-        );
+        ));
         Ok(())
     }
 
@@ -714,7 +698,11 @@ impl ControlBridge {
         args: &[u8],
     ) -> Result<(), ControlBridgeError> {
         let resource_cam = match target {
-            Target::Resource(res) => self.resource_to_camera.get(res.as_str()).cloned(),
+            Target::Resource(res) => self
+                .mirrored
+                .iter()
+                .find(|(_, cam)| cam.resource_name == res.as_str())
+                .map(|(id, _)| id.clone()),
             Target::Node(_) => None,
         };
         let verb = canonical_verb(name, target);

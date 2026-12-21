@@ -480,7 +480,7 @@ struct NativePrefs {
     manual_gain_milli: Option<u32>,
     test_pattern_labels: Vec<String>,
     /// The value each control was last set to (`Auto`: none, or left to the camera).
-    asked: std::collections::BTreeMap<usize, ControlValue>,
+    asked: Vec<(usize, ControlValue)>,
     /// The grid the phase lock puts the frames on (`phase`), if one is set.
     phase_target: Option<styx_select::PhaseTarget>,
 }
@@ -1976,19 +1976,25 @@ impl Slot {
 
     /// Notes that `control` was set to `value`.
     pub(crate) fn note_asked(&self, control: Control, value: ControlValue) {
-        lock(&self.native_prefs)
-            .asked
-            .insert(control.index(), value);
+        let idx = control.index();
+        let mut prefs = lock(&self.native_prefs);
+        if let Some((_, slot)) = prefs.asked.iter_mut().find(|(k, _)| *k == idx) {
+            *slot = value;
+        } else {
+            prefs.asked.push((idx, value));
+        }
     }
 
     /// The value asked of `control`, when it is not `in_force`: a camera takes the nearest value
     /// it can, and keeps it until it can do better or is asked for another. `None` for a control
     /// left to the camera, and one nobody set.
     pub(crate) fn asked(&self, control: Control, in_force: ControlValue) -> Option<ControlValue> {
+        let idx = control.index();
         let set = lock(&self.native_prefs)
             .asked
-            .get(&control.index())
-            .copied();
+            .iter()
+            .find(|(k, _)| *k == idx)
+            .map(|(_, v)| *v);
         let asked = match control {
             Control::FrameRate => lock(&self.status).requested_milli.map(ControlValue::Manual),
             // Not set, they run as configured: the native camera says what that asked.

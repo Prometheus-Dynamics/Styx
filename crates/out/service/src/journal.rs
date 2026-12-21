@@ -11,7 +11,7 @@
 //! write the camera refused or did not answer is a line too ([`note`]), limited per camera and
 //! kind: the first, then a count.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -29,7 +29,7 @@ pub(crate) const PER_WINDOW: u32 = 8;
 const KEPT: usize = 256;
 
 static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
-static NOTES: Mutex<BTreeMap<String, Limit>> = Mutex::new(BTreeMap::new());
+static NOTES: Mutex<Vec<(String, Limit)>> = Mutex::new(Vec::new());
 
 /// Writes one line to stderr and keeps it for [`recent`].
 pub(crate) fn line(text: &str) {
@@ -128,13 +128,20 @@ fn write_left_out(dst: &mut String, left_out: u64, more: bool) {
 /// a kind and then one a window with the count since.
 pub(crate) fn note(id: &str, kind: &str, text: &str) {
     let now = Instant::now();
-    let key = format!("{id}\u{0}{kind}");
-    let admitted = NOTES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(key)
-        .or_insert_with(|| Limit::new(now))
-        .admit(now, 1);
+    let admitted = {
+        let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = if let Some((_, existing)) = notes.iter_mut().find(|(k, _)| {
+            k.strip_prefix(id)
+                .and_then(|rest| rest.strip_prefix('\0'))
+                == Some(kind)
+        }) {
+            existing
+        } else {
+            notes.push((format!("{id}\u{0}{kind}"), Limit::new(now)));
+            &mut notes.last_mut().expect("pushed").1
+        };
+        limit.admit(now, 1)
+    };
     if let Some(left_out) = admitted {
         let mut msg = format!("camera {id}: {kind}: {text}");
         write_left_out(&mut msg, left_out, true);
@@ -158,7 +165,7 @@ struct Seen {
 /// The camera watcher: compares each status with the last one seen and says what changed.
 #[derive(Debug, Default)]
 pub(crate) struct Watcher {
-    seen: BTreeMap<String, Seen>,
+    seen: Vec<(String, Seen)>,
     generation: u64,
 }
 
@@ -185,7 +192,7 @@ impl Watcher {
         self.generation += 1;
         let current_gen = self.generation;
         for status in statuses {
-            let Some(seen) = self.seen.get_mut(&status.id) else {
+            let Some((_, seen)) = self.seen.iter_mut().find(|(id, _)| id == &status.id) else {
                 let health_text = health_line(&status.health);
                 lines.push(format!(
                     "camera {}: {}{}",
@@ -193,7 +200,7 @@ impl Watcher {
                     status.state,
                     reason(status)
                 ));
-                self.seen.insert(
+                self.seen.push((
                     status.id.clone(),
                     Seen {
                         state: status.state,
@@ -205,7 +212,7 @@ impl Watcher {
                         limit: Limit::new(now),
                         generation: current_gen,
                     },
-                );
+                ));
                 continue;
             };
             seen.generation = current_gen;
@@ -262,7 +269,7 @@ impl Watcher {
             }
         }
         if self.seen.len() > count {
-            self.seen.retain(|id, seen| {
+            self.seen.retain(|(id, seen)| {
                 let kept = seen.generation == current_gen;
                 if !kept {
                     lines.push(format!("camera {id}: no longer served"));

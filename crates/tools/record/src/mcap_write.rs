@@ -71,8 +71,8 @@ pub(crate) struct McapWriter<W: Write> {
     chunk: Vec<u8>,
     chunk_start: u64,
     chunk_end: u64,
-    /// Per channel in the open chunk: (log time, offset in `chunk`).
-    index: BTreeMap<u16, Vec<(u64, u64)>>,
+    /// Per channel in the open chunk: (log time, offset in `chunk`), sorted by channel id.
+    index: Vec<(u16, Vec<(u64, u64)>)>,
     compressed: Vec<u8>,
     scratch: Vec<u8>,
     schemas: Vec<Vec<u8>>,
@@ -82,7 +82,7 @@ pub(crate) struct McapWriter<W: Write> {
     message_count: u64,
     first_time: u64,
     last_time: u64,
-    per_channel: BTreeMap<u16, u64>,
+    per_channel: Vec<(u16, u64)>,
 }
 
 impl<W: Write> McapWriter<W> {
@@ -114,7 +114,7 @@ impl<W: Write> McapWriter<W> {
             chunk: Vec::with_capacity(chunk_size.max(1024) + 4096),
             chunk_start: u64::MAX,
             chunk_end: 0,
-            index: BTreeMap::new(),
+            index: Vec::new(),
             compressed: Vec::new(),
             scratch: Vec::with_capacity(256),
             schemas: Vec::new(),
@@ -124,7 +124,7 @@ impl<W: Write> McapWriter<W> {
             message_count: 0,
             first_time: u64::MAX,
             last_time: 0,
-            per_channel: BTreeMap::new(),
+            per_channel: Vec::new(),
         })
     }
 
@@ -206,16 +206,19 @@ impl<W: Write> McapWriter<W> {
         self.chunk.extend_from_slice(&log_time.to_le_bytes());
         self.chunk.extend_from_slice(&log_time.to_le_bytes()); // publish time
         self.chunk.extend_from_slice(data);
-        self.index
-            .entry(channel)
-            .or_default()
-            .push((log_time, offset));
+        match self.index.binary_search_by_key(&channel, |(c, _)| *c) {
+            Ok(i) => self.index[i].1.push((log_time, offset)),
+            Err(i) => self.index.insert(i, (channel, vec![(log_time, offset)])),
+        }
         self.chunk_start = self.chunk_start.min(log_time);
         self.chunk_end = self.chunk_end.max(log_time);
         self.first_time = self.first_time.min(log_time);
         self.last_time = self.last_time.max(log_time);
         self.message_count += 1;
-        *self.per_channel.entry(channel).or_default() += 1;
+        match self.per_channel.binary_search_by_key(&channel, |(c, _)| *c) {
+            Ok(i) => self.per_channel[i].1 += 1,
+            Err(i) => self.per_channel.insert(i, (channel, 1)),
+        }
         if self.chunk.len() >= self.chunk_size {
             self.flush_chunk()?;
         }
@@ -253,7 +256,7 @@ impl<W: Write> McapWriter<W> {
 
         // One message index per channel in the chunk.
         let index_start = self.pos;
-        let mut offsets = BTreeMap::new();
+        let mut offsets: Vec<(u16, u64)> = Vec::with_capacity(self.index.len());
         let mut index = std::mem::take(&mut self.index);
         for (channel, entries) in &mut index {
             if entries.is_empty() {
@@ -267,7 +270,7 @@ impl<W: Write> McapWriter<W> {
                 self.scratch.extend_from_slice(&time.to_le_bytes());
                 self.scratch.extend_from_slice(&offset.to_le_bytes());
             }
-            offsets.insert(*channel, self.pos);
+            offsets.push((*channel, self.pos));
             let body = std::mem::take(&mut self.scratch);
             self.top(OP_MESSAGE_INDEX, &body)?;
             self.scratch = body;

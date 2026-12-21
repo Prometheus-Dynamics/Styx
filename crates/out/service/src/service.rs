@@ -1,7 +1,6 @@
 //! The service: the scan that lists cameras and starts their workers, the workers, and the
 //! control socket, run together until [`Service::shutdown`] (or drop).
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -51,6 +50,40 @@ impl fmt::Debug for Deps {
     }
 }
 
+/// Sorted slot registry keyed by camera id, avoiding `BTreeMap<String, Arc<Slot>>` bloat.
+#[derive(Default)]
+pub(crate) struct SlotMap(Vec<(String, Arc<Slot>)>);
+
+impl SlotMap {
+    pub(crate) fn get(&self, id: &str) -> Option<&Arc<Slot>> {
+        self.0
+            .binary_search_by(|(k, _)| k.as_str().cmp(id))
+            .ok()
+            .map(|i| &self.0[i].1)
+    }
+
+    pub(crate) fn contains_key(&self, id: &str) -> bool {
+        self.0
+            .binary_search_by(|(k, _)| k.as_str().cmp(id))
+            .is_ok()
+    }
+
+    pub(crate) fn insert(&mut self, id: String, slot: Arc<Slot>) {
+        match self.0.binary_search_by(|(k, _)| k.as_str().cmp(&id)) {
+            Ok(i) => self.0[i].1 = slot,
+            Err(i) => self.0.insert(i, (id, slot)),
+        }
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Arc<Slot>> {
+        self.0.iter().map(|(_, v)| v)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 /// State every thread of the service reads.
 pub(crate) struct Shared {
     pub(crate) shutdown: AtomicBool,
@@ -65,7 +98,7 @@ pub(crate) struct Shared {
     /// The accounts that may change cameras (see `claims`); `None`: whoever may connect.
     pub(crate) control_users: Option<Vec<u32>>,
     pub(crate) control_socket: PathBuf,
-    pub(crate) slots: Mutex<BTreeMap<String, Arc<Slot>>>,
+    pub(crate) slots: Mutex<SlotMap>,
     /// The last scan's errors, one line for the status. Empty when the scan worked.
     pub(crate) scan_errors: Mutex<String>,
     pub(crate) scan_wake: Mutex<()>,
@@ -166,7 +199,7 @@ impl Service {
             access,
             control_users,
             control_socket: socket.clone(),
-            slots: Mutex::new(BTreeMap::new()),
+            slots: Mutex::new(SlotMap::default()),
             scan_errors: Mutex::new(String::new()),
             scan_wake: Mutex::new(()),
             scan_cv: Condvar::new(),
@@ -383,7 +416,7 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
     };
     match styx_select::plan(native, libcamera, v4l2, &select_config) {
         Ok(mut plan) => {
-            let mut listed: BTreeSet<String> = BTreeSet::new();
+            let mut listed: Vec<String> = Vec::new();
             for selected in &mut plan.cameras {
                 selected.id = config.served_as(selected).to_string();
             }
@@ -402,7 +435,7 @@ fn scan(shared: &Arc<Shared>, listers: &Listers) {
                 if let Some(slot) = lock(&shared.slots).get(&selected.id).cloned() {
                     slot.set_selection(Some(selected));
                 }
-                listed.insert(selected.id.clone());
+                listed.push(selected.id.clone());
             }
             // A camera no scan lists is absent, unless its backend could not list at all this
             // time: then the last selection stands, and the attempt reports the backend's error.
