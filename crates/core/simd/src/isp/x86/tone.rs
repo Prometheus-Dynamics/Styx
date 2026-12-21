@@ -16,107 +16,121 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-/// Cascade tables of one 256-entry lookup: `[k]` for `k < 8` the lower half's differences,
-/// `[8 + k]` the upper half's, each 16 bytes repeated for both 128-bit lanes.
-pub(in crate::isp) type Cascade = [[u8; 32]; 16];
+/// Cascade tables of one 256-entry lookup: `[k]` holds the lower 128 entries' difference table
+/// (`T[k] ^ T[k - 1]`) in the low 128-bit lane and the upper 128 entries' (`T[8 + k] ^ T[8 + k - 1]`)
+/// in the high 128-bit lane. Packing both halves into one 256-bit register halves table storage
+/// (256 B vs 512 B), removes the per-level `flip` XOR, and lets all 8 tables stay pinned in
+/// `ymm` registers across an entire tile with zero table loads inside the pixel loop.
+pub(in crate::isp) type Cascade = [[u8; 32]; 8];
 
 /// The cascade tables of `table` (256 entries).
 pub(in crate::isp) fn cascade(table: impl Fn(usize) -> u8) -> Cascade {
-    core::array::from_fn(|t| {
-        let (half, k) = (t / 8, t % 8);
+    core::array::from_fn(|k| {
         core::array::from_fn(|j| {
-            let at = |k: usize| table(128 * half + 16 * k + j % 16);
+            let half = j / 16;
+            let lane = j % 16;
+            let at = |m: usize| table(128 * half + 16 * m + lane);
             if k == 0 { at(0) } else { at(k) ^ at(k - 1) }
         })
     })
 }
 
-/// Node indices of 32 samples, lane-interleaved as `vpackuswb` leaves them, and the samples
-/// (clamped to 4095).
+/// Evaluates one 256-entry cascade table for 16 clamped `u16` samples (`x`), returning the 16
+/// resulting `u8` bytes in sequential order.
 ///
 /// # Safety
-/// AVX2 must be available; `p` points at 32 samples.
+/// AVX2 must be available.
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn indices(p: *const u16) -> (__m256i, [__m256i; 2]) {
-    // SAFETY: as the caller.
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval16(
+    x: __m256i,
+    t: [__m256i; 8],
+    step: __m256i,
+    flip_hi: __m256i,
+) -> __m128i {
+    let i16 = _mm256_srli_epi16::<4>(x);
+    // `[i0..7, i0..7 | i8..15, i8..15]` -> `[i0..15 | i0..15]`.
+    let orig = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(i16, i16));
+    let mut a = _mm256_xor_si256(orig, flip_hi);
+    let mut acc = _mm256_shuffle_epi8(t[0], a);
+    a = _mm256_sub_epi8(a, step);
+    acc = _mm256_xor_si256(acc, _mm256_shuffle_epi8(t[1], a));
+    a = _mm256_sub_epi8(a, step);
+    acc = _mm256_xor_si256(acc, _mm256_shuffle_epi8(t[2], a));
+    a = _mm256_sub_epi8(a, step);
+    acc = _mm256_xor_si256(acc, _mm256_shuffle_epi8(t[3], a));
+    a = _mm256_sub_epi8(a, step);
+    acc = _mm256_xor_si256(acc, _mm256_shuffle_epi8(t[4], a));
+    a = _mm256_sub_epi8(a, step);
+    acc = _mm256_xor_si256(acc, _mm256_shuffle_epi8(t[5], a));
+    a = _mm256_sub_epi8(a, step);
+    acc = _mm256_xor_si256(acc, _mm256_shuffle_epi8(t[6], a));
+    a = _mm256_sub_epi8(a, step);
+    acc = _mm256_xor_si256(acc, _mm256_shuffle_epi8(t[7], a));
+    _mm_blendv_epi8(
+        _mm256_castsi256_si128(acc),
+        _mm256_extracti128_si256::<1>(acc),
+        _mm256_castsi256_si128(orig),
+    )
+}
+
+/// Loads all 8 packed `[lo_k | hi_k]` cascade vectors for one node array into registers.
+///
+/// # Safety
+/// AVX2 must be available.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn load_cascade(c: &Cascade) -> [__m256i; 8] {
+    let p = c.as_ptr() as *const __m256i;
+    // SAFETY: `Cascade` holds 8 contiguous 32-byte vectors.
     unsafe {
-        let max = _mm256_set1_epi16(4095);
-        let x0 = _mm256_min_epu16(_mm256_loadu_si256(p as *const __m256i), max);
-        let x1 = _mm256_min_epu16(_mm256_loadu_si256(p.add(16) as *const __m256i), max);
-        // [x0 0..8, x1 0..8 | x0 8..16, x1 8..16]
-        let idx = _mm256_packus_epi16(_mm256_srli_epi16(x0, 4), _mm256_srli_epi16(x1, 4));
-        (idx, [x0, x1])
+        [
+            _mm256_loadu_si256(p),
+            _mm256_loadu_si256(p.add(1)),
+            _mm256_loadu_si256(p.add(2)),
+            _mm256_loadu_si256(p.add(3)),
+            _mm256_loadu_si256(p.add(4)),
+            _mm256_loadu_si256(p.add(5)),
+            _mm256_loadu_si256(p.add(6)),
+            _mm256_loadu_si256(p.add(7)),
+        ]
     }
 }
 
-/// Interpolates 32 samples from their nodes `n0 = n[i]` and `n1 = n[i + 1]` and stores them.
+/// Evaluates one 256-entry packed cascade over `len` samples (multiple of 16) with all 8
+/// `[lo_k | hi_k]` vectors pinned in `ymm` registers and zero table loads inside the loop.
 ///
 /// # Safety
-/// AVX2 must be available; `dst` has room for 32 bytes.
+/// AVX2 must be available; `src` and `out` hold at least `len` elements and `len % 16 == 0`.
 #[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn finish(x: [__m256i; 2], n0: __m256i, n1: __m256i, dst: *mut u8) {
-    // SAFETY: as the caller.
-    unsafe {
-        let low4 = _mm256_set1_epi16(15);
-        let sixteen = _mm256_set1_epi16(16);
-        let eight = _mm256_set1_epi16(8);
-        // (n[i], n[i + 1]) pairs in x[0]'s and x[1]'s order.
-        let p = [_mm256_unpacklo_epi8(n0, n1), _mm256_unpackhi_epi8(n0, n1)];
-        let mut v = [_mm256_setzero_si256(); 2];
-        for j in 0..2 {
-            // Weights (16 - f, f) as byte pairs: 16 - f + 256 f.
-            let f = _mm256_and_si256(x[j], low4);
-            let w = _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(f, 8), f), sixteen);
-            v[j] = _mm256_srli_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(p[j], w), eight), 4);
-        }
-        let out = _mm256_permute4x64_epi64(_mm256_packus_epi16(v[0], v[1]), 0b11_01_10_00);
-        _mm256_storeu_si256(dst as *mut __m256i, out);
-    }
-}
-
-/// One node array's entries for the indices of 64 samples at `src` into `out`.
-///
-/// # Safety
-/// AVX2 must be available; 64 samples at `src`, room for 64 bytes at `out`.
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn nodes64(src: *const u16, c: &Cascade, levels: usize, out: *mut u8) {
-    // SAFETY: as the caller; the tables are 32 bytes each.
+#[inline(never)]
+unsafe fn eval_tile(
+    src: *const u16,
+    out: *mut u8,
+    c: &Cascade,
+    len: usize,
+) {
+    // SAFETY: caller guarantees `src` and `out` hold `len` elements.
     unsafe {
         let step = _mm256_set1_epi8(16);
-        let flip = _mm256_set1_epi8(-128);
-        let t = c.as_ptr() as *const __m256i;
-        let (ia, _) = indices(src);
-        let (ib, _) = indices(src.add(32));
-        let z = _mm256_setzero_si256();
-        let (mut la, mut ha, mut lb, mut hb) = (z, z, z, z);
-        let (mut a, mut b) = (ia, ib);
-        for k in 0..levels {
-            let lo = _mm256_loadu_si256(t.add(k));
-            let hi = _mm256_loadu_si256(t.add(8 + k));
-            // The upper half's index: `i - 128 - 16 k`.
-            let (ah, bh) = (_mm256_xor_si256(a, flip), _mm256_xor_si256(b, flip));
-            la = _mm256_xor_si256(la, _mm256_shuffle_epi8(lo, a));
-            ha = _mm256_xor_si256(ha, _mm256_shuffle_epi8(hi, ah));
-            lb = _mm256_xor_si256(lb, _mm256_shuffle_epi8(lo, b));
-            hb = _mm256_xor_si256(hb, _mm256_shuffle_epi8(hi, bh));
-            a = _mm256_sub_epi8(a, step);
-            b = _mm256_sub_epi8(b, step);
+        let flip_hi = _mm256_set_m128i(_mm_set1_epi8(-128), _mm_setzero_si128());
+        let max = _mm256_set1_epi16(4095);
+        let t = load_cascade(c);
+        let mut j = 0usize;
+        while j < len {
+            let x = _mm256_min_epu16(_mm256_loadu_si256(src.add(j).cast()), max);
+            let v = eval16(x, t, step, flip_hi);
+            _mm_storeu_si128(out.add(j).cast(), v);
+            j += 16;
         }
-        // The index's top bit picks the upper half's result.
-        _mm256_storeu_si256(out as *mut __m256i, _mm256_blendv_epi8(la, ha, ia));
-        _mm256_storeu_si256(out.add(32) as *mut __m256i, _mm256_blendv_epi8(lb, hb, ib));
     }
 }
 
-/// `dst[x] = table(src[x])` for 64 pixels at a time; returns the pixels done.
+/// `dst[x] = table(src[x])` for 32 pixels at a time in 256-pixel L1 tiles; returns pixels done.
 ///
-/// Two blocks of 32 share each table load (the shuffles' tables come from memory; with one
-/// block the loads limited the loop), and each node array is a pass of its own over the
-/// row's 64-sample groups, its level loop opaque to the compiler: with everything unrolled
-/// it kept the 32 tables on the stack and spilled the 16 indices (1.4x slower).
+/// Evaluates `n[i]` and `n[i + 1]` in separate spill-free passes with all 8 packed `[lo | hi]`
+/// cascade vectors pinned in `ymm` registers, then interpolates 32 pixels per iteration.
 ///
 /// # Safety
 /// AVX2 must be available; `src` and `dst` hold `width` samples.
@@ -127,22 +141,62 @@ pub(in crate::isp) unsafe fn lut_avx2(
     nodes: &[Cascade; 2],
     width: usize,
 ) -> usize {
-    let n = width / 64 * 64;
+    const TILE: usize = 256;
+    let n = width / 32 * 32;
     assert!(src.len() >= n && dst.len() >= n);
-    let levels = core::hint::black_box(8usize);
-    let mut n0 = [0u8; 64];
-    let mut n1 = [0u8; 64];
-    // SAFETY: loads of 64 samples and stores of 64 bytes at `i` with `i + 64 <= n`.
+    let mut n0 = [0u8; TILE];
+    let mut n1 = [0u8; TILE];
+    // SAFETY: loads and stores stay within `n <= src.len(), dst.len()` and `TILE`.
     unsafe {
-        for i in (0..n).step_by(64) {
-            let s = src.as_ptr().add(i);
-            nodes64(s, &nodes[0], levels, n0.as_mut_ptr());
-            nodes64(s, &nodes[1], levels, n1.as_mut_ptr());
-            for j in [0, 32] {
-                let (_, x) = indices(s.add(j));
-                let p = |a: &[u8; 64]| _mm256_loadu_si256(a.as_ptr().add(j) as *const __m256i);
-                finish(x, p(&n0), p(&n1), dst.as_mut_ptr().add(i + j));
+        let max = _mm256_set1_epi16(4095);
+        let low4 = _mm256_set1_epi16(15);
+        let sixteen = _mm256_set1_epi16(16);
+        let eight = _mm256_set1_epi16(8);
+
+        let mut base = 0usize;
+        while base < n {
+            let len = (n - base).min(TILE);
+            let s_base = src.as_ptr().add(base);
+            let d_base = dst.as_mut_ptr().add(base);
+            let n0_ptr = n0.as_mut_ptr();
+            let n1_ptr = n1.as_mut_ptr();
+
+            eval_tile(s_base, n0_ptr, &nodes[0], len);
+            eval_tile(s_base, n1_ptr, &nodes[1], len);
+
+            let mut j = 0usize;
+            while j < len {
+                let x0 = _mm256_min_epu16(_mm256_loadu_si256(s_base.add(j).cast()), max);
+                let x1 = _mm256_min_epu16(_mm256_loadu_si256(s_base.add(j + 16).cast()), max);
+                let v0 = _mm256_loadu_si256(n0_ptr.add(j).cast());
+                let v1 = _mm256_loadu_si256(n1_ptr.add(j).cast());
+                // `v0`/`v1` are in sequential order `[0..15 | 16..31]`, so unpacklo/hi produce
+                // `(n0, n1)` pairs aligned with `x0` (0..7, 16..23) and `x1` (8..15, 24..31).
+                let p_lo = _mm256_unpacklo_epi8(v0, v1);
+                let p_hi = _mm256_unpackhi_epi8(v0, v1);
+                // Re-pair `x0` and `x1` as `[x0 0..7 | x0 8..15]` and `[x1 0..7 | x1 8..15]`.
+                let f0 = _mm256_and_si256(x0, low4);
+                let f1 = _mm256_and_si256(x1, low4);
+                let f_lo = _mm256_permute2x128_si256::<0x20>(f0, f1);
+                let f_hi = _mm256_permute2x128_si256::<0x31>(f0, f1);
+                let w_lo =
+                    _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16::<8>(f_lo), f_lo), sixteen);
+                let w_hi =
+                    _mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16::<8>(f_hi), f_hi), sixteen);
+                let o_lo = _mm256_srli_epi16::<4>(_mm256_add_epi16(
+                    _mm256_maddubs_epi16(p_lo, w_lo),
+                    eight,
+                ));
+                let o_hi = _mm256_srli_epi16::<4>(_mm256_add_epi16(
+                    _mm256_maddubs_epi16(p_hi, w_hi),
+                    eight,
+                ));
+                let out = _mm256_packus_epi16(o_lo, o_hi);
+                _mm256_storeu_si256(d_base.add(j).cast(), out);
+                j += 32;
             }
+
+            base += len;
         }
     }
     n
