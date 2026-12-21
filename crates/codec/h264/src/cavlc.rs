@@ -50,19 +50,32 @@ pub(super) fn block(bits: &mut Bits, coeffs: &[i32], nc: i32) -> u8 {
     n
 }
 
+/// Zigzag scan indices indexed by `clz(u32::from(mask) << 16)` (0 = bit 15, 15 = bit 0).
+const ZIGZAG_REV: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = ZIGZAG[15 - i];
+        i += 1;
+    }
+    t
+};
+
 /// Writes one 4x4 residual block directly from raster order (`coeffs[ZIGZAG[from..16]]`) into
 /// a pre-reserved `RawBits` cursor, iterating only over the nonzero bits in `mask` (bit `k` set
-/// iff `coeffs[ZIGZAG[k]] != 0`, with bits below `from` already cleared).
+/// iff `coeffs[ZIGZAG[k]] != 0`, with bits below `from` already cleared) and using precomputed
+/// `total = mask.count_ones() as usize`.
 #[inline]
 pub(super) fn block_zigzag_raw(
     raw: &mut RawBits<'_>,
     coeffs: &[i32; 16],
     from: usize,
     mask: u16,
+    total: usize,
     nc: i32,
 ) -> u8 {
-    let mut rem = u32::from(mask);
-    if rem == 0 {
+    debug_assert_eq!(total, mask.count_ones() as usize);
+    if total == 0 {
         let class = usize::from(NC_CLASS[if nc < 0 { 17 } else { nc.min(16) as usize }]);
         let (code, len) = COEFF_TOKEN[class][0][0];
         raw.put(u32::from(code), u32::from(len));
@@ -70,23 +83,50 @@ pub(super) fn block_zigzag_raw(
     }
 
     let max = 16 - from;
-    let total = rem.count_ones() as usize;
-    let highest = 31 - rem.leading_zeros();
-    let total_zeros = (highest + 1 - from as u32) - total as u32;
+    let mut rem = u32::from(mask) << 16;
+    let first_clz = rem.leading_zeros();
+    let total_zeros = (16 - from as u32 - first_clz) - total as u32;
+
+    if total == 1 {
+        let class = usize::from(NC_CLASS[if nc < 0 { 17 } else { nc.min(16) as usize }]);
+        let v = coeffs[usize::from(ZIGZAG_REV[(first_clz & 15) as usize])];
+        if v.unsigned_abs() == 1 {
+            let (code, len) = COEFF_TOKEN[class][1][1];
+            raw.put((u32::from(code) << 1) | u32::from(v < 0), u32::from(len) + 1);
+        } else {
+            let (code, len) = COEFF_TOKEN[class][1][0];
+            raw.put(u32::from(code), u32::from(len));
+            let lcode = (if v > 0 { 2 * v - 2 } else { -2 * v - 1 }) - 2;
+            if lcode < 14 {
+                raw.put(1, lcode as u32 + 1);
+            } else if lcode < 30 {
+                raw.put((1 << 4) | (lcode - 14) as u32, 14 + 1 + 4);
+            } else {
+                let suffix = lcode - 30;
+                debug_assert!(suffix < 1 << 12, "level {v} too large for Baseline");
+                raw.put((1 << 12) | suffix as u32, 15 + 1 + 12);
+            }
+        }
+        if 1 < max {
+            let (code, len) = TOTAL_ZEROS[1][total_zeros as usize];
+            raw.put(u32::from(code), u32::from(len));
+        }
+        return 1;
+    }
 
     let mut level = [MaybeUninit::<i32>::uninit(); 16];
     let mut run = [MaybeUninit::<u8>::uninit(); 16];
-    // Peel the highest-frequency nonzero coefficient to eliminate `if k > 0` inside the loop.
-    rem ^= 1 << highest;
-    let mut prev = highest;
-    level[0].write(coeffs[usize::from(ZIGZAG[(highest & 15) as usize])]);
+    // Single pass MSB->LSB using `clz` directly (avoids `31 - clz` conversions).
+    rem ^= 0x8000_0000 >> first_clz;
+    let mut prev_clz = first_clz;
+    level[0].write(coeffs[usize::from(ZIGZAG_REV[(first_clz & 15) as usize])]);
     let mut k = 1usize;
     while rem != 0 {
-        let idx = 31 - rem.leading_zeros();
-        rem ^= 1 << idx;
-        run[k - 1].write((prev - idx - 1) as u8);
-        prev = idx;
-        level[k].write(coeffs[usize::from(ZIGZAG[(idx & 15) as usize])]);
+        let clz = rem.leading_zeros();
+        rem ^= 0x8000_0000 >> clz;
+        run[k - 1].write((clz - prev_clz - 1) as u8);
+        prev_clz = clz;
+        level[k].write(coeffs[usize::from(ZIGZAG_REV[(clz & 15) as usize])]);
         k += 1;
     }
     debug_assert_eq!(k, total);

@@ -197,13 +197,13 @@ unsafe fn front_raw10_8(
     max: uint16x8_t,
     g: uint16x8_t,
 ) -> uint16x8_t {
-    let high = vshlq_n_u16::<2>(vreinterpretq_u16_u8(vqtbl1q_u8(v, hi_t)));
+    let high = vreinterpretq_u16_u8(vqtbl1q_u8(v, hi_t));
     let low = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(v, lo_t)), sh);
-    let raw = vorrq_u16(high, vandq_u16(low, low_mask));
+    let raw = vsliq_n_u16::<2>(vandq_u16(low, low_mask), high);
     let shifted = vshlq_n_u16::<6>(vqsubq_u16(raw, bl));
     let lo = vmull_u16(vget_low_u16(shifted), vget_low_u16(g));
     let hi = vmull_high_u16(shifted, g);
-    let out = vcombine_u16(vshrn_n_u32::<16>(lo), vshrn_n_u32::<16>(hi));
+    let out = vshrn_high_n_u32::<16>(vshrn_n_u32::<16>(lo), hi);
     vminq_u16(out, max)
 }
 

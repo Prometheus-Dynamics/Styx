@@ -29,6 +29,8 @@ pub(super) struct MbCode {
     pub(super) luma_dc: [i32; 16],
     /// Nonzero zigzag bitmask for `luma_dc` (Intra16x16 only).
     pub(super) luma_dc_mask: u16,
+    /// Nonzero coefficient count for `luma_dc` (Intra16x16 only).
+    pub(super) luma_dc_nz: u8,
     /// Chroma DC (Cb, Cr), raster by block position.
     pub(super) chroma_dc: [[i32; 4]; 2],
     /// Chroma blocks (Cb, Cr) in raster; position 0 at zero.
@@ -43,37 +45,42 @@ pub(super) struct MbCode {
     pub(super) cbp_chroma: u8,
 }
 
-/// Raster-to-zigzag bit permutation tables for a 4x4 block's 16-bit nonzero mask.
-const RASTER_TO_ZZ_LO: [u16; 256] = raster_to_zz_half(0);
-const RASTER_TO_ZZ_HI: [u16; 256] = raster_to_zz_half(8);
+/// Raster-to-zigzag bit permutation + popcount tables for a 4x4 block's 16-bit nonzero mask.
+/// Each entry packs `(popcount << 16) | zigzag_mask`; since the low/high halves map disjoint
+/// zigzag positions, `sum = lo + hi` yields `zm = sum as u16` and `nz = (sum >> 16) as u8`.
+const RASTER_TO_ZZ_LO: [u32; 256] = raster_to_zz_half(0);
+const RASTER_TO_ZZ_HI: [u32; 256] = raster_to_zz_half(8);
 
-const fn raster_to_zz_half(offset: usize) -> [u16; 256] {
+const fn raster_to_zz_half(offset: usize) -> [u32; 256] {
     let mut pos = [0u32; 16];
     let mut zz = 0;
     while zz < 16 {
         pos[ZIGZAG[zz] as usize] = zz as u32;
         zz += 1;
     }
-    let mut tbl = [0u16; 256];
+    let mut tbl = [0u32; 256];
     let mut b = 0;
     while b < 256 {
-        let mut m = 0u16;
+        let mut m = 0u32;
+        let mut c = 0u32;
         let mut k = 0;
         while k < 8 {
             if (b >> k) & 1 != 0 {
-                m |= 1u16 << pos[offset + k];
+                m |= 1u32 << pos[offset + k];
+                c += 1;
             }
             k += 1;
         }
-        tbl[b] = m;
+        tbl[b] = (c << 16) | m;
         b += 1;
     }
     tbl
 }
 
 #[inline(always)]
-fn raster_to_zz(m: u16) -> u16 {
-    RASTER_TO_ZZ_LO[(m & 0xFF) as usize] | RASTER_TO_ZZ_HI[(m >> 8) as usize]
+fn raster_to_zz_nz(m: u16) -> (u16, u8) {
+    let sum = RASTER_TO_ZZ_LO[(m & 0xFF) as usize] + RASTER_TO_ZZ_HI[(m >> 8) as usize];
+    (sum as u16, (sum >> 16) as u8)
 }
 
 /// The 8x8 quadrant of raster luma block `b`.
@@ -118,18 +125,28 @@ impl MbCode {
         );
         let mut nz8 = [0u16; 4];
         for (b, &rm) in rmasks.iter().enumerate() {
-            let zm = raster_to_zz(rm);
+            if rm == 0 {
+                self.luma_mask[b] = 0;
+                self.luma_nz[b] = 0;
+                continue;
+            }
+            let (zm, nz) = raster_to_zz_nz(rm);
             self.luma_mask[b] = zm;
-            self.luma_nz[b] = zm.count_ones() as u8;
+            self.luma_nz[b] = nz;
             nz8[quadrant(b)] |= zm;
         }
         if i16 {
             quant_luma_dc(&dc, qp, &mut self.luma_dc);
             let mut dc_rm = 0u16;
+            let mut dc_nz = 0u8;
             for (i, &v) in self.luma_dc.iter().enumerate() {
-                dc_rm |= u16::from(v != 0) << i;
+                if v != 0 {
+                    dc_rm |= 1u16 << i;
+                    dc_nz += 1;
+                }
             }
-            self.luma_dc_mask = raster_to_zz(dc_rm);
+            self.luma_dc_mask = raster_to_zz_nz(dc_rm).0;
+            self.luma_dc_nz = dc_nz;
             self.cbp_luma = if (nz8[0] | nz8[1] | nz8[2] | nz8[3]) != 0 {
                 15
             } else {
@@ -138,6 +155,7 @@ impl MbCode {
         } else {
             self.luma_dc = [0; 16];
             self.luma_dc_mask = 0;
+            self.luma_dc_nz = 0;
             let mut cbp = 0u8;
             for (i, &n) in nz8.iter().enumerate() {
                 if n != 0 {
@@ -185,9 +203,14 @@ impl MbCode {
                 &mut rmasks,
             );
             for (b, &rm) in rmasks.iter().enumerate() {
-                let zm = raster_to_zz(rm);
+                if rm == 0 {
+                    self.chroma_mask[c][b] = 0;
+                    self.chroma_nz[c][b] = 0;
+                    continue;
+                }
+                let (zm, nz) = raster_to_zz_nz(rm);
                 self.chroma_mask[c][b] = zm;
-                self.chroma_nz[c][b] = zm.count_ones() as u8;
+                self.chroma_nz[c][b] = nz;
                 ac_or |= zm;
             }
             any_dc |= quant_chroma_dc(&dc, qpc, intra, &mut self.chroma_dc[c]) > 0;
@@ -357,6 +380,7 @@ pub(super) fn write_residual(
             &code.luma_dc,
             0,
             code.luma_dc_mask,
+            usize::from(code.luma_dc_nz),
             counts.luma_nc(mbx * 4, mby * 4),
         );
     }
@@ -377,7 +401,14 @@ pub(super) fn write_residual(
                         + i32::from(counts.luma[c_idx - lw])
                         + 1)
                         >> 1;
-                    cavlc::block_zigzag_raw(&mut raw, &code.luma[idx], from, code.luma_mask[idx], nc);
+                    cavlc::block_zigzag_raw(
+                        &mut raw,
+                        &code.luma[idx],
+                        from,
+                        code.luma_mask[idx],
+                        usize::from(code.luma_nz[idx]),
+                        nc,
+                    );
                 }
             }
         } else {
@@ -394,6 +425,7 @@ pub(super) fn write_residual(
                         &code.luma[idx],
                         from,
                         code.luma_mask[idx],
+                        usize::from(code.luma_nz[idx]),
                         counts.luma_nc(mbx * 4 + bx, mby * 4 + by),
                     );
                 }
@@ -413,14 +445,28 @@ pub(super) fn write_residual(
                 for (b, block) in plane.iter().enumerate() {
                     let c_idx = (mby * 2 + (b >> 1)) * cw + (mbx * 2 + (b & 1));
                     let nc = (i32::from(c_plane[c_idx - 1]) + i32::from(c_plane[c_idx - cw]) + 1) >> 1;
-                    cavlc::block_zigzag_raw(&mut raw, block, 1, code.chroma_mask[c][b], nc);
+                    cavlc::block_zigzag_raw(
+                        &mut raw,
+                        block,
+                        1,
+                        code.chroma_mask[c][b],
+                        usize::from(code.chroma_nz[c][b]),
+                        nc,
+                    );
                 }
             }
         } else {
             for (c, plane) in code.chroma_ac.iter().enumerate() {
                 for (b, block) in plane.iter().enumerate() {
                     let nc = counts.chroma_nc(c, mbx * 2 + (b & 1), mby * 2 + (b >> 1));
-                    cavlc::block_zigzag_raw(&mut raw, block, 1, code.chroma_mask[c][b], nc);
+                    cavlc::block_zigzag_raw(
+                        &mut raw,
+                        block,
+                        1,
+                        code.chroma_mask[c][b],
+                        usize::from(code.chroma_nz[c][b]),
+                        nc,
+                    );
                 }
             }
         }

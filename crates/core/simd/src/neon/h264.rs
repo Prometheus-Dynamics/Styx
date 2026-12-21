@@ -422,8 +422,12 @@ pub(crate) unsafe fn hpel_v_neon(rows: [&[u8]; 6], out: &mut [u8]) -> usize {
 #[target_feature(enable = "neon")]
 pub(crate) unsafe fn hpel_j_neon(rows: [&[i16]; 6], out: &mut [u8]) -> usize {
     let n = out.len();
-    let c5 = vdupq_n_s32(5);
-    let c20 = vdupq_n_s32(20);
+    // Inputs lie in [-2550, 10710], so symmetric sums fit exact signed `i16` ([-5100, 21420]).
+    // SAFETY: constant 4-lane array fits exactly in `int16x4_t`.
+    let k = unsafe {
+        const TAPS: [i16; 4] = [5, 20, 0, 0];
+        vld1_s16(TAPS.as_ptr())
+    };
     let r0 = rows[0].as_ptr();
     let r1 = rows[1].as_ptr();
     let r2 = rows[2].as_ptr();
@@ -436,22 +440,20 @@ pub(crate) unsafe fn hpel_j_neon(rows: [&[i16]; 6], out: &mut [u8]) -> usize {
     while x + 8 <= n {
         // SAFETY: `x + 8 <= n` and every row has length `>= n`.
         unsafe {
-            let p0 = vld1q_s16(r0.add(x));
-            let p1 = vld1q_s16(r1.add(x));
-            let p2 = vld1q_s16(r2.add(x));
-            let p3 = vld1q_s16(r3.add(x));
-            let p4 = vld1q_s16(r4.add(x));
-            let p5 = vld1q_s16(r5.add(x));
+            let e05 = vaddq_s16(vld1q_s16(r0.add(x)), vld1q_s16(r5.add(x)));
+            let e14 = vaddq_s16(vld1q_s16(r1.add(x)), vld1q_s16(r4.add(x)));
+            let e23 = vaddq_s16(vld1q_s16(r2.add(x)), vld1q_s16(r3.add(x)));
 
-            let e05_lo = vaddl_s16(vget_low_s16(p0), vget_low_s16(p5));
-            let e14_lo = vaddl_s16(vget_low_s16(p1), vget_low_s16(p4));
-            let e23_lo = vaddl_s16(vget_low_s16(p2), vget_low_s16(p3));
-            let v_lo = vmlaq_s32(vmlsq_s32(e05_lo, e14_lo, c5), e23_lo, c20);
-
-            let e05_hi = vaddl_high_s16(p0, p5);
-            let e14_hi = vaddl_high_s16(p1, p4);
-            let e23_hi = vaddl_high_s16(p2, p3);
-            let v_hi = vmlaq_s32(vmlsq_s32(e05_hi, e14_hi, c5), e23_hi, c20);
+            let v_lo = vmlal_lane_s16::<1>(
+                vmlsl_lane_s16::<0>(vmovl_s16(vget_low_s16(e05)), vget_low_s16(e14), k),
+                vget_low_s16(e23),
+                k,
+            );
+            let v_hi = vmlal_high_lane_s16::<1>(
+                vmlsl_high_lane_s16::<0>(vmovl_high_s16(e05), e14, k),
+                e23,
+                k,
+            );
 
             let narrowed = vqrshrn_high_n_s32::<10>(vqrshrn_n_s32::<10>(v_lo), v_hi);
             vst1_u8(op.add(x), vqmovun_s16(narrowed));
