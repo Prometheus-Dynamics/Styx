@@ -200,6 +200,29 @@ pub(super) fn chroma_mc(rf: &Plane, (x, y): (usize, usize), mv: [i32; 2], out: &
             }
             return;
         }
+        if fy == 0 {
+            let w0 = 8 - fx;
+            for r in 0..8 {
+                let row0 = &rf.data[(uy + r) * w + ux..][..9];
+                let dst = &mut out[r * 8..][..8];
+                for c in 0..8 {
+                    dst[c] = ((w0 * i32::from(row0[c]) + fx * i32::from(row0[c + 1]) + 4) >> 3) as u8;
+                }
+            }
+            return;
+        }
+        if fx == 0 {
+            let w0 = 8 - fy;
+            for r in 0..8 {
+                let row0 = &rf.data[(uy + r) * w + ux..][..8];
+                let row1 = &rf.data[(uy + r + 1) * w + ux..][..8];
+                let dst = &mut out[r * 8..][..8];
+                for c in 0..8 {
+                    dst[c] = ((w0 * i32::from(row0[c]) + fy * i32::from(row1[c]) + 4) >> 3) as u8;
+                }
+            }
+            return;
+        }
         let w00 = (8 - fx) * (8 - fy);
         let w10 = fx * (8 - fy);
         let w01 = (8 - fx) * fy;

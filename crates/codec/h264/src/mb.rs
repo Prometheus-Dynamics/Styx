@@ -145,7 +145,7 @@ impl MbCode {
                 }
             }
             self.cbp_luma = cbp;
-            if cbp != 15 {
+            if cbp != 0 && cbp != 15 {
                 for (b, l) in self.luma.iter_mut().enumerate() {
                     if cbp >> quadrant(b) & 1 == 0 {
                         *l = [0; 16];
@@ -194,7 +194,7 @@ impl MbCode {
         }
         let any_ac = ac_or != 0;
         self.cbp_chroma = if any_ac { 2 } else { u8::from(any_dc) };
-        if !any_ac {
+        if !any_ac && any_dc {
             self.chroma_ac = [[[0; 16]; 4]; 2];
             self.chroma_nz = [[0; 4]; 2];
             self.chroma_mask = [[0; 4]; 2];
@@ -362,21 +362,41 @@ pub(super) fn write_residual(
     }
     let from = usize::from(i16);
     if code.cbp_luma != 0 {
-        for q in 0..4 {
-            if (code.cbp_luma >> q) & 1 == 0 {
-                continue;
+        let lw = counts.mb_w * 4;
+        if mbx > 0 && mby > 0 {
+            for q in 0..4 {
+                if (code.cbp_luma >> q) & 1 == 0 {
+                    continue;
+                }
+                let base = q * 4;
+                for sub in 0..4 {
+                    let (bx, by) = blk_xy(base + sub);
+                    let idx = by * 4 + bx;
+                    let c_idx = (mby * 4 + by) * lw + (mbx * 4 + bx);
+                    let nc = (i32::from(counts.luma[c_idx - 1])
+                        + i32::from(counts.luma[c_idx - lw])
+                        + 1)
+                        >> 1;
+                    cavlc::block_zigzag_raw(&mut raw, &code.luma[idx], from, code.luma_mask[idx], nc);
+                }
             }
-            let base = q * 4;
-            for sub in 0..4 {
-                let (bx, by) = blk_xy(base + sub);
-                let idx = by * 4 + bx;
-                cavlc::block_zigzag_raw(
-                    &mut raw,
-                    &code.luma[idx],
-                    from,
-                    code.luma_mask[idx],
-                    counts.luma_nc(mbx * 4 + bx, mby * 4 + by),
-                );
+        } else {
+            for q in 0..4 {
+                if (code.cbp_luma >> q) & 1 == 0 {
+                    continue;
+                }
+                let base = q * 4;
+                for sub in 0..4 {
+                    let (bx, by) = blk_xy(base + sub);
+                    let idx = by * 4 + bx;
+                    cavlc::block_zigzag_raw(
+                        &mut raw,
+                        &code.luma[idx],
+                        from,
+                        code.luma_mask[idx],
+                        counts.luma_nc(mbx * 4 + bx, mby * 4 + by),
+                    );
+                }
             }
         }
     }
@@ -386,10 +406,22 @@ pub(super) fn write_residual(
         }
     }
     if code.cbp_chroma == 2 {
-        for (c, plane) in code.chroma_ac.iter().enumerate() {
-            for (b, block) in plane.iter().enumerate() {
-                let nc = counts.chroma_nc(c, mbx * 2 + (b & 1), mby * 2 + (b >> 1));
-                cavlc::block_zigzag_raw(&mut raw, block, 1, code.chroma_mask[c][b], nc);
+        let cw = counts.mb_w * 2;
+        if mbx > 0 && mby > 0 {
+            for (c, plane) in code.chroma_ac.iter().enumerate() {
+                let c_plane = &counts.chroma[c];
+                for (b, block) in plane.iter().enumerate() {
+                    let c_idx = (mby * 2 + (b >> 1)) * cw + (mbx * 2 + (b & 1));
+                    let nc = (i32::from(c_plane[c_idx - 1]) + i32::from(c_plane[c_idx - cw]) + 1) >> 1;
+                    cavlc::block_zigzag_raw(&mut raw, block, 1, code.chroma_mask[c][b], nc);
+                }
+            }
+        } else {
+            for (c, plane) in code.chroma_ac.iter().enumerate() {
+                for (b, block) in plane.iter().enumerate() {
+                    let nc = counts.chroma_nc(c, mbx * 2 + (b & 1), mby * 2 + (b >> 1));
+                    cavlc::block_zigzag_raw(&mut raw, block, 1, code.chroma_mask[c][b], nc);
+                }
             }
         }
     }
