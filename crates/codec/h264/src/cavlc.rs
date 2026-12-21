@@ -234,8 +234,16 @@ unsafe fn emit_block_body_raw(
     max: usize,
     class: usize,
 ) -> u8 {
+    let (ptr, mut pos, mut acc, mut free) = raw.snapshot();
+    macro_rules! put {
+        ($v:expr, $len:expr) => {
+            // SAFETY: `raw` was created with enough spare capacity via `begin_mb`.
+            unsafe { RawBits::put_local(ptr, &mut pos, &mut acc, &mut free, $v, $len) }
+        };
+    }
+
     let (code, len) = COEFF_TOKEN[class][total][t1s];
-    raw.put((u32::from(code) << t1s) | signs, u32::from(len) + t1s as u32);
+    put!((u32::from(code) << t1s) | signs, u32::from(len) + t1s as u32);
 
     if t1s < total {
         let mut suffix_len = u32::from(total > 10 && t1s < 3);
@@ -248,7 +256,7 @@ unsafe fn emit_block_body_raw(
                 code -= 2;
             }
             if suffix_len == 0 && code < 14 {
-                raw.put(1, code as u32 + 1);
+                put!(1, code as u32 + 1);
                 suffix_len = 1;
             } else {
                 let mut prefix = code >> suffix_len;
@@ -268,9 +276,9 @@ unsafe fn emit_block_body_raw(
                     debug_assert!(suffix < 1 << 12, "level {v} too large for Baseline");
                     suffix_size = 12;
                 }
-                raw.put(
+                put!(
                     (1 << suffix_size) | suffix as u32,
-                    prefix as u32 + 1 + suffix_size,
+                    prefix as u32 + 1 + suffix_size
                 );
                 if suffix_len == 0 {
                     suffix_len = 1;
@@ -289,7 +297,7 @@ unsafe fn emit_block_body_raw(
         } else {
             TOTAL_ZEROS[total][total_zeros as usize]
         };
-        raw.put(u32::from(code), u32::from(len));
+        put!(u32::from(code), u32::from(len));
     }
     if total_zeros > 0 && total > 1 {
         let mut zeros_left = total_zeros as usize;
@@ -297,13 +305,14 @@ unsafe fn emit_block_body_raw(
             // SAFETY: entries in `run[..total - 1]` are initialized by the callers.
             let r = usize::from(unsafe { entry.assume_init() });
             let (code, len) = RUN_BEFORE[zeros_left.min(7)][r];
-            raw.put(u32::from(code), u32::from(len));
+            put!(u32::from(code), u32::from(len));
             zeros_left -= r;
             if zeros_left == 0 {
                 break;
             }
         }
     }
+    raw.restore(pos, acc, free);
     total as u8
 }
 

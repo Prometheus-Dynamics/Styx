@@ -112,10 +112,10 @@ const ROW_TO_SCAN: [[u64; 256]; 8] = {
     lut
 };
 
-/// Precomputed AC magnitude `(size << 16) | extra` for values `[-1023, 1023]`
-/// indexed by `((v + 1023) as usize) & 2047` (slot 2047 unused, eliminates bounds checks).
-const MAG_LUT: [u32; 2048] = {
-    let mut lut = [0u32; 2048];
+/// Precomputed AC magnitude `(size << 10) | extra` for values `[-1023, 1023]`
+/// indexed by `((v + 1023) as usize) & 2047` (slot 2047 unused, fits in 4 KiB L1-resident `u16`).
+const MAG_LUT: [u16; 2048] = {
+    let mut lut = [0u16; 2048];
     let mut idx = 0i32;
     while idx < 2047 {
         let v = idx - 1023;
@@ -123,7 +123,7 @@ const MAG_LUT: [u32; 2048] = {
         let abs = ((v ^ mask) - mask) as u32;
         let size = abs.bit_width();
         let extra = (v.wrapping_add(mask) as u32) & ((1u32 << size) - 1);
-        lut[idx as usize] = (size << 16) | extra;
+        lut[idx as usize] = ((size << 10) | extra) as u16;
         idx += 1;
     }
     lut
@@ -192,7 +192,15 @@ fn emit64_stuffed(buf: &mut [u8; SCRATCH_CAP], pos: usize, w: u64) -> usize {
     if has_ff != 0 {
         stuff64_slow(buf, pos, w)
     } else {
-        buf[pos..pos + 8].copy_from_slice(&w.to_be_bytes());
+        debug_assert!(pos + 8 <= SCRATCH_CAP);
+        // SAFETY: callers flush before entering each block/MCU/batch whenever `pos` exceeds the
+        // matching `SCRATCH_*_FLUSH` threshold, leaving room for worst-case byte stuffing.
+        unsafe {
+            buf.as_mut_ptr()
+                .add(pos)
+                .cast::<u64>()
+                .write_unaligned(w.to_be());
+        }
         pos + 8
     }
 }
@@ -515,9 +523,9 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             if run >= 16 {
                 (pos, acc, free, run) = emit_zrl(buf, pos, acc, free, ac, run);
             }
-            let mag = MAG_LUT[(v + 1023) as usize];
-            let size = mag >> 16;
-            let extra = mag & 0xFFFF;
+            let mag = u32::from(MAG_LUT[(v + 1023) as usize]);
+            let size = mag >> 10;
+            let extra = mag & 0x3FF;
             emit_shifted!(ac, ((run << 4) | size) as u8, extra);
         }
         if last < 63 {
@@ -588,9 +596,9 @@ fn block_zigzag_raw(
         if run >= 16 {
             (pos, acc, free, run) = emit_zrl(buf, pos, acc, free, ac, run);
         }
-        let mag = MAG_LUT[(v.wrapping_add(1023) as usize) & 2047];
-        let size = mag >> 16;
-        let extra = mag & 0xFFFF;
+        let mag = u32::from(MAG_LUT[(v.wrapping_add(1023) as usize) & 2047]);
+        let size = mag >> 10;
+        let extra = mag & 0x3FF;
         emit_shifted!(ac, ((run << 4) | size) as u8, extra);
     }
     if last < 63 {

@@ -20,6 +20,52 @@ pub(super) struct RawBits<'a> {
 }
 
 impl RawBits<'_> {
+    /// Reads the hot cursor state into registers so a multi-symbol coder avoids reloading fields
+    /// through `&mut RawBits`.
+    #[inline(always)]
+    pub(super) fn snapshot(&self) -> (*mut u8, usize, u64, u32) {
+        (self.ptr, self.pos, self.acc, self.free)
+    }
+
+    /// Writes back cursor state modified via [`Self::put_local`].
+    #[inline(always)]
+    pub(super) fn restore(&mut self, pos: usize, acc: u64, free: u32) {
+        self.pos = pos;
+        self.acc = acc;
+        self.free = free;
+    }
+
+    /// Writes the low `len` bits of `v` (`1 <= len <= 32`, `v >> len == 0`) using register locals.
+    ///
+    /// # Safety
+    /// Caller must ensure `ptr` came from [`Self::snapshot`] on a `RawBits` with enough reserved
+    /// spare capacity for the full macroblock.
+    #[inline(always)]
+    pub(super) unsafe fn put_local(
+        ptr: *mut u8,
+        pos: &mut usize,
+        acc: &mut u64,
+        free: &mut u32,
+        v: u32,
+        len: u32,
+    ) {
+        debug_assert!((1..=32).contains(&len) && (len == 32 || v >> len == 0));
+        if len <= *free {
+            *free -= len;
+            *acc |= u64::from(v) << *free;
+        } else {
+            let spill = len - *free;
+            let full = *acc | (u64::from(v) >> spill);
+            // SAFETY: guaranteed by caller's `begin_mb` reservation.
+            unsafe {
+                ptr.add(*pos).cast::<u64>().write_unaligned(full.to_be());
+            }
+            *pos += 8;
+            *free = 64 - spill;
+            *acc = u64::from(v) << *free;
+        }
+    }
+
     /// Writes the low `len` bits of `v` (`1 <= len <= 32`, `v >> len == 0`).
     #[inline(always)]
     pub(super) fn put(&mut self, v: u32, len: u32) {
