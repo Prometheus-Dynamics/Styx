@@ -340,6 +340,9 @@ impl Counts {
 }
 
 /// Writes macroblock (`mbx`, `mby`)'s `residual()` (its counts already [`Counts::set`]).
+///
+/// Reserves worst-case capacity once per macroblock (at most 27 blocks × 88 B = 2376 B < 2560 B)
+/// and streams every symbol through a single MSB-aligned 64-bit register accumulator.
 pub(super) fn write_residual(
     bits: &mut Bits,
     code: &MbCode,
@@ -347,9 +350,10 @@ pub(super) fn write_residual(
     (mbx, mby): (usize, usize),
     i16: bool,
 ) {
+    let mut raw = bits.begin_mb(2560);
     if i16 {
-        cavlc::block_zigzag(
-            bits,
+        cavlc::block_zigzag_raw(
+            &mut raw,
             &code.luma_dc,
             0,
             code.luma_dc_mask,
@@ -357,31 +361,37 @@ pub(super) fn write_residual(
         );
     }
     let from = usize::from(i16);
-    for blk in 0..16 {
-        if code.cbp_luma >> (blk / 4) & 1 == 0 {
-            continue;
+    if code.cbp_luma != 0 {
+        for q in 0..4 {
+            if (code.cbp_luma >> q) & 1 == 0 {
+                continue;
+            }
+            let base = q * 4;
+            for sub in 0..4 {
+                let (bx, by) = blk_xy(base + sub);
+                let idx = by * 4 + bx;
+                cavlc::block_zigzag_raw(
+                    &mut raw,
+                    &code.luma[idx],
+                    from,
+                    code.luma_mask[idx],
+                    counts.luma_nc(mbx * 4 + bx, mby * 4 + by),
+                );
+            }
         }
-        let (bx, by) = blk_xy(blk);
-        let idx = by * 4 + bx;
-        cavlc::block_zigzag(
-            bits,
-            &code.luma[idx],
-            from,
-            code.luma_mask[idx],
-            counts.luma_nc(mbx * 4 + bx, mby * 4 + by),
-        );
     }
     if code.cbp_chroma > 0 {
         for dc in &code.chroma_dc {
-            cavlc::block(bits, dc, -1);
+            cavlc::block_raw(&mut raw, dc, -1);
         }
     }
     if code.cbp_chroma == 2 {
         for (c, plane) in code.chroma_ac.iter().enumerate() {
             for (b, block) in plane.iter().enumerate() {
                 let nc = counts.chroma_nc(c, mbx * 2 + (b & 1), mby * 2 + (b >> 1));
-                cavlc::block_zigzag(bits, block, 1, code.chroma_mask[c][b], nc);
+                cavlc::block_zigzag_raw(&mut raw, block, 1, code.chroma_mask[c][b], nc);
             }
         }
     }
+    raw.finish();
 }

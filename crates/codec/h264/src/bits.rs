@@ -8,6 +8,76 @@ pub(super) struct Bits {
     n: u32,
 }
 
+/// A zero-check MSB-aligned 64-bit bit writer backed by reserved spare capacity in `Bits::buf`.
+pub(super) struct RawBits<'a> {
+    bits: &'a mut Bits,
+    pos: usize,
+    #[cfg(debug_assertions)]
+    cap_end: usize,
+    acc: u64,
+    free: u32,
+}
+
+impl RawBits<'_> {
+    /// Writes the low `len` bits of `v` (`1 <= len <= 32`, `v >> len == 0`).
+    #[inline(always)]
+    pub(super) fn put(&mut self, v: u32, len: u32) {
+        debug_assert!((1..=32).contains(&len) && (len == 32 || v >> len == 0));
+        if len <= self.free {
+            self.free -= len;
+            self.acc |= u64::from(v) << self.free;
+        } else {
+            let spill = len - self.free;
+            let full = self.acc | (u64::from(v) >> spill);
+            #[cfg(debug_assertions)]
+            debug_assert!(self.pos + 8 <= self.cap_end);
+            // SAFETY: caller reserved enough spare capacity for the entire macroblock via `begin_mb`.
+            unsafe {
+                self.bits
+                    .buf
+                    .as_mut_ptr()
+                    .add(self.pos)
+                    .cast::<u64>()
+                    .write_unaligned(full.to_be());
+            }
+            self.pos += 8;
+            self.free = 64 - spill;
+            self.acc = u64::from(v) << self.free;
+        }
+    }
+
+    /// Commits written bytes and writes back accumulator state into `Bits`.
+    #[inline]
+    pub(super) fn finish(self) {
+        let mut used = 64 - self.free;
+        let mut acc = self.acc;
+        let mut pos = self.pos;
+        if used >= 32 {
+            let word = (acc >> 32) as u32;
+            #[cfg(debug_assertions)]
+            debug_assert!(pos + 4 <= self.cap_end);
+            // SAFETY: `used >= 32` implies at least 4 bytes remain inside the reserved block margin.
+            unsafe {
+                self.bits
+                    .buf
+                    .as_mut_ptr()
+                    .add(pos)
+                    .cast::<u32>()
+                    .write_unaligned(word.to_be());
+            }
+            pos += 4;
+            acc <<= 32;
+            used -= 32;
+        }
+        // SAFETY: `self.bits.buf[..pos]` has been fully initialized by `put` and the tail flush above.
+        unsafe {
+            self.bits.buf.set_len(pos);
+        }
+        self.bits.n = used;
+        self.bits.acc = if used == 0 { 0 } else { acc >> (64 - used) };
+    }
+}
+
 impl Bits {
     /// Starts a new RBSP (the buffer's capacity kept).
     pub(super) fn clear(&mut self) {
@@ -32,18 +102,24 @@ impl Bits {
         }
     }
 
-    /// Reserves `extra` bytes and returns raw accumulator state for tight inner loops.
+    /// Reserves `max_bytes` of spare capacity for one macroblock's residual and returns a
+    /// zero-check MSB-aligned 64-bit writer.
     #[inline]
-    pub(super) fn begin_block(&mut self, extra: usize) -> (&mut Vec<u8>, u64, u32) {
-        self.buf.reserve(extra);
-        (&mut self.buf, self.acc, self.n)
-    }
-
-    /// Writes back accumulator state after [`Self::begin_block`].
-    #[inline]
-    pub(super) fn end_block(&mut self, acc: u64, n: u32) {
-        self.acc = acc;
-        self.n = n;
+    pub(super) fn begin_mb(&mut self, max_bytes: usize) -> RawBits<'_> {
+        // +8 ensures the optional 4-byte tail flush in `finish` always fits.
+        let need = max_bytes + 8;
+        self.buf.reserve(need);
+        let pos = self.buf.len();
+        let free = 64 - self.n;
+        let acc = if self.n == 0 { 0 } else { self.acc << free };
+        RawBits {
+            bits: self,
+            pos,
+            #[cfg(debug_assertions)]
+            cap_end: pos + need,
+            acc,
+            free,
+        }
     }
 
     pub(super) fn flag(&mut self, b: bool) {
