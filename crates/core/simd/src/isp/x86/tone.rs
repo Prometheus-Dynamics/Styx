@@ -35,23 +35,19 @@ pub(in crate::isp) fn cascade(table: impl Fn(usize) -> u8) -> Cascade {
     })
 }
 
-/// Evaluates one 256-entry cascade table for 16 clamped `u16` samples (`x`), returning the 16
-/// resulting `u8` bytes in sequential order.
+/// Evaluates one 256-entry cascade table from pre-broadcast byte index vector `orig`
+/// (`[i0..15 | i0..15]`), returning the 16 resulting `u8` bytes in sequential order.
 ///
 /// # Safety
 /// AVX2 must be available.
 #[target_feature(enable = "avx2")]
 #[inline]
-#[allow(clippy::too_many_arguments)]
-unsafe fn eval16(
-    x: __m256i,
+unsafe fn eval16_idx(
+    orig: __m256i,
     t: [__m256i; 8],
     step: __m256i,
     flip_hi: __m256i,
 ) -> __m128i {
-    let i16 = _mm256_srli_epi16::<4>(x);
-    // `[i0..7, i0..7 | i8..15, i8..15]` -> `[i0..15 | i0..15]`.
-    let orig = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(i16, i16));
     let mut a = _mm256_xor_si256(orig, flip_hi);
     let mut acc = _mm256_shuffle_epi8(t[0], a);
     a = _mm256_sub_epi8(a, step);
@@ -98,20 +94,21 @@ unsafe fn load_cascade(c: &Cascade) -> [__m256i; 8] {
     }
 }
 
-/// Evaluates one 256-entry packed cascade over `len` samples (multiple of 16) with all 8
-/// `[lo_k | hi_k]` vectors pinned in `ymm` registers and zero table loads inside the loop.
+/// Pass 1: clamps `src`, computes byte indices `idx = min(src, 4095) >> 4`, saves them to
+/// `idx_out`, and evaluates `nodes[0]` with all 8 cascade vectors pinned in `ymm` registers.
 ///
 /// # Safety
-/// AVX2 must be available; `src` and `out` hold at least `len` elements and `len % 16 == 0`.
+/// AVX2 must be available; `src`, `idx_out`, and `out` hold at least `len` elements and `len % 16 == 0`.
 #[target_feature(enable = "avx2")]
 #[inline(never)]
-unsafe fn eval_tile(
+unsafe fn eval_tile_first(
     src: *const u16,
+    idx_out: *mut u8,
     out: *mut u8,
     c: &Cascade,
     len: usize,
 ) {
-    // SAFETY: caller guarantees `src` and `out` hold `len` elements.
+    // SAFETY: caller guarantees `src`, `idx_out`, and `out` hold `len` elements.
     unsafe {
         let step = _mm256_set1_epi8(16);
         let flip_hi = _mm256_set_m128i(_mm_set1_epi8(-128), _mm_setzero_si128());
@@ -120,17 +117,49 @@ unsafe fn eval_tile(
         let mut j = 0usize;
         while j < len {
             let x = _mm256_min_epu16(_mm256_loadu_si256(src.add(j).cast()), max);
-            let v = eval16(x, t, step, flip_hi);
+            let i16 = _mm256_srli_epi16::<4>(x);
+            let orig = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(i16, i16));
+            _mm_storeu_si128(idx_out.add(j).cast(), _mm256_castsi256_si128(orig));
+            let v = eval16_idx(orig, t, step, flip_hi);
             _mm_storeu_si128(out.add(j).cast(), v);
             j += 16;
         }
     }
 }
 
-/// `dst[x] = table(src[x])` for 32 pixels at a time in 256-pixel L1 tiles; returns pixels done.
+/// Pass 2: evaluates `nodes[1]` directly from saved `u8` indices `idx_in` (skips `u16` reload,
+/// clamp, shift, pack, and cross-lane permute).
 ///
-/// Evaluates `n[i]` and `n[i + 1]` in separate spill-free passes with all 8 packed `[lo | hi]`
-/// cascade vectors pinned in `ymm` registers, then interpolates 32 pixels per iteration.
+/// # Safety
+/// AVX2 must be available; `idx_in` and `out` hold at least `len` elements and `len % 16 == 0`.
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn eval_tile_idx(
+    idx_in: *const u8,
+    out: *mut u8,
+    c: &Cascade,
+    len: usize,
+) {
+    // SAFETY: caller guarantees `idx_in` and `out` hold `len` elements.
+    unsafe {
+        let step = _mm256_set1_epi8(16);
+        let flip_hi = _mm256_set_m128i(_mm_set1_epi8(-128), _mm_setzero_si128());
+        let t = load_cascade(c);
+        let mut j = 0usize;
+        while j < len {
+            let orig = _mm256_broadcastsi128_si256(_mm_loadu_si128(idx_in.add(j).cast()));
+            let v = eval16_idx(orig, t, step, flip_hi);
+            _mm_storeu_si128(out.add(j).cast(), v);
+            j += 16;
+        }
+    }
+}
+
+/// `dst[x] = table(src[x])` for 32 pixels at a time in 2048-pixel L1 tiles; returns pixels done.
+///
+/// Evaluates `n[i]` (caching byte indices) and `n[i + 1]` in separate spill-free passes with
+/// all 8 packed `[lo | hi]` cascade vectors pinned in `ymm` registers (handling 640/1280/1920
+/// rows in a single tile), then interpolates 32 pixels per iteration.
 ///
 /// # Safety
 /// AVX2 must be available; `src` and `dst` hold `width` samples.
@@ -141,9 +170,10 @@ pub(in crate::isp) unsafe fn lut_avx2(
     nodes: &[Cascade; 2],
     width: usize,
 ) -> usize {
-    const TILE: usize = 256;
+    const TILE: usize = 2048;
     let n = width / 32 * 32;
     assert!(src.len() >= n && dst.len() >= n);
+    let mut idx = [0u8; TILE];
     let mut n0 = [0u8; TILE];
     let mut n1 = [0u8; TILE];
     // SAFETY: loads and stores stay within `n <= src.len(), dst.len()` and `TILE`.
@@ -158,11 +188,12 @@ pub(in crate::isp) unsafe fn lut_avx2(
             let len = (n - base).min(TILE);
             let s_base = src.as_ptr().add(base);
             let d_base = dst.as_mut_ptr().add(base);
+            let idx_ptr = idx.as_mut_ptr();
             let n0_ptr = n0.as_mut_ptr();
             let n1_ptr = n1.as_mut_ptr();
 
-            eval_tile(s_base, n0_ptr, &nodes[0], len);
-            eval_tile(s_base, n1_ptr, &nodes[1], len);
+            eval_tile_first(s_base, idx_ptr, n0_ptr, &nodes[0], len);
+            eval_tile_idx(idx_ptr, n1_ptr, &nodes[1], len);
 
             let mut j = 0usize;
             while j < len {

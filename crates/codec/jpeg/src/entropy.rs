@@ -113,12 +113,17 @@ const ROW_TO_SCAN: [[u64; 256]; 8] = {
 };
 
 /// Precomputed AC magnitude `(size << 10) | extra` for values `[-1023, 1023]`
-/// indexed by `((v + 1023) as usize) & 2047` (slot 2047 unused, fits in 4 KiB L1-resident `u16`).
+/// indexed directly by two's-complement `(v as u16 & 2047) as usize` (eliminates `+ 1023` add;
+/// slot `1024` = `-1024` unused; fits in 4 KiB L1-resident `u16`).
 const MAG_LUT: [u16; 2048] = {
     let mut lut = [0u16; 2048];
-    let mut idx = 0i32;
-    while idx < 2047 {
-        let v = idx - 1023;
+    let mut idx = 0u32;
+    while idx < 2048 {
+        let v = if idx < 1024 {
+            idx as i32
+        } else {
+            idx as i32 - 2048
+        };
         let mask = v >> 31;
         let abs = ((v ^ mask) - mask) as u32;
         let size = abs.bit_width();
@@ -523,7 +528,7 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
             if run >= 16 {
                 (pos, acc, free, run) = emit_zrl(buf, pos, acc, free, ac, run);
             }
-            let mag = u32::from(MAG_LUT[(v + 1023) as usize]);
+            let mag = u32::from(MAG_LUT[(v as u16 & 2047) as usize]);
             let size = mag >> 10;
             let extra = mag & 0x3FF;
             emit_shifted!(ac, ((run << 4) | size) as u8, extra);
@@ -539,11 +544,13 @@ impl<'a, S: ByteSink> BitWriter<'a, S> {
 }
 
 /// Fast zig-zag block encoder taking unpacked `(pos, free, acc)` directly in registers.
+/// Uses a single moving output pointer `ptr` inside the AC loop to relieve x86_64 GPR pressure
+/// so `ac.shifted` and `MAG_LUT` stay pinned in registers.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn block_zigzag_raw(
     buf: &mut [u8; SCRATCH_CAP],
-    mut pos: usize,
+    pos: usize,
     mut free: u32,
     mut acc: u64,
     coefs: &[i16; 64],
@@ -552,10 +559,33 @@ fn block_zigzag_raw(
     pair: &[HuffCodes; 2],
 ) -> (usize, u32, u64) {
     let [dc, ac] = pair;
+    let buf_base = buf.as_mut_ptr();
+    // SAFETY: caller ensures `pos` leaves worst-case space for this block in `buf`.
+    let mut ptr = unsafe { buf_base.add(pos) };
+
+    macro_rules! emit_ptr {
+        ($w:expr) => {{
+            let w: u64 = $w;
+            let has_ff = (!w).wrapping_sub(0x0101_0101_0101_0101) & w & 0x8080_8080_8080_8080;
+            if has_ff != 0 {
+                let cur_pos = (ptr as usize) - (buf_base as usize);
+                let new_pos = stuff64_slow(buf, cur_pos, w);
+                // SAFETY: `new_pos <= SCRATCH_CAP`.
+                ptr = unsafe { buf_base.add(new_pos) };
+            } else {
+                // SAFETY: caller flushed before block if near `SCRATCH_CAP`.
+                unsafe {
+                    ptr.cast::<u64>().write_unaligned(w.to_be());
+                    ptr = ptr.add(8);
+                }
+            }
+        }};
+    }
 
     macro_rules! emit_shifted {
-        ($table:expr, $sym:expr, $extra:expr) => {{
-            let entry = $table.shifted[usize::from($sym)];
+        ($shifted:expr, $sym:expr, $extra:expr) => {{
+            // SAFETY: `$sym < 256`.
+            let entry = unsafe { *$shifted.get_unchecked($sym) };
             let n = entry >> 27;
             let code_bits = u64::from((entry & 0x07FF_FFFF) | $extra);
             if n <= free {
@@ -564,7 +594,7 @@ fn block_zigzag_raw(
             } else {
                 let spill = n - free;
                 let full = acc | (code_bits >> spill);
-                pos = emit64_stuffed(buf, pos, full);
+                emit_ptr!(full);
                 free = 64 - spill;
                 acc = code_bits << free;
             }
@@ -577,35 +607,47 @@ fn block_zigzag_raw(
     let diff = value - i32::from(*pred);
     *pred = value as i16;
     let (size, extra) = magnitude(diff);
-    emit_shifted!(dc, size as u8, extra);
+    emit_shifted!(&dc.shifted, size as usize, extra);
 
+    let ac_shifted = &ac.shifted;
     let mut scan = scan_mask & !1;
     if scan == 0 {
-        emit_shifted!(ac, 0x00u8, 0u32);
-        return (pos, free, acc);
+        emit_shifted!(ac_shifted, 0usize, 0u32);
+        return ((ptr as usize) - (buf_base as usize), free, acc);
     }
 
-    let mut last = 0;
+    let mag_ptr = MAG_LUT.as_ptr();
+    let coef_ptr = coefs.as_ptr();
+    let mut last = 0u32;
     while scan != 0 {
         let place = scan.trailing_zeros();
         scan &= scan - 1;
         let mut run = place - last - 1;
         last = place;
-        let v = i32::from(coefs[(place & 63) as usize]);
+        // SAFETY: `place < 64` because `scan` is non-zero `u64`.
+        let v = unsafe { *coef_ptr.add((place & 63) as usize) };
         debug_assert!((-1023..=1023).contains(&v));
         if run >= 16 {
-            (pos, acc, free, run) = emit_zrl(buf, pos, acc, free, ac, run);
+            let cur_pos = (ptr as usize) - (buf_base as usize);
+            let (new_pos, new_acc, new_free, new_run) =
+                emit_zrl(buf, cur_pos, acc, free, ac, run);
+            // SAFETY: `new_pos <= SCRATCH_CAP`.
+            ptr = unsafe { buf_base.add(new_pos) };
+            acc = new_acc;
+            free = new_free;
+            run = new_run;
         }
-        let mag = u32::from(MAG_LUT[(v.wrapping_add(1023) as usize) & 2047]);
+        // SAFETY: `(v as u16 & 2047) < 2048`.
+        let mag = u32::from(unsafe { *mag_ptr.add((v as u16 & 2047) as usize) });
         let size = mag >> 10;
         let extra = mag & 0x3FF;
-        emit_shifted!(ac, ((run << 4) | size) as u8, extra);
+        emit_shifted!(ac_shifted, ((run << 4) | size) as usize, extra);
     }
     if last < 63 {
-        emit_shifted!(ac, 0x00u8, 0u32);
+        emit_shifted!(ac_shifted, 0usize, 0u32);
     }
 
-    (pos, free, acc)
+    ((ptr as usize) - (buf_base as usize), free, acc)
 }
 
 /// Branchless size category of `v` and its extra bits (negative values one less, T.81 F.1.2.1).
