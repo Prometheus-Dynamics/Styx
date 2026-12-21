@@ -438,7 +438,7 @@ impl Algorithm for Awb {
             .controls
             .awb_mode
             .as_deref()
-            .filter(|m| self.tuning.modes.contains_key(*m))
+            .filter(|m| self.tuning.modes.contains_key(m))
             .unwrap_or(self.tuning.default_mode.as_str());
         params.awb.auto = auto;
         params.awb.mode.clear();

@@ -121,8 +121,14 @@ impl<V> Index<&String> for SortedMap<V> {
 
 impl<V, const N: usize> From<[(String, V); N]> for SortedMap<V> {
     fn from(items: [(String, V); N]) -> Self {
+        items.into_iter().collect()
+    }
+}
+
+impl<V> FromIterator<(String, V)> for SortedMap<V> {
+    fn from_iter<I: IntoIterator<Item = (String, V)>>(iter: I) -> Self {
         let mut map = Self::new();
-        for (k, v) in items {
+        for (k, v) in iter {
             map.insert(k, v);
         }
         map
