@@ -136,6 +136,11 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+#[cfg(not(feature = "aaa"))]
+#[path = "../../../algo/tuning/src/toml_lite.rs"]
+mod toml_lite;
+#[cfg(feature = "aaa")]
+use styx_tuning::toml_lite;
 use styx_native_run::{Backoff, BackoffError};
 use styx_select::{Backend, Selected};
 
@@ -1050,7 +1055,9 @@ impl Config {
 
     /// Parses and checks config text.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
-        let config: Config = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let json = toml_lite::toml_to_json(text).map_err(ConfigError::Parse)?;
+        let config: Config =
+            serde_json::from_str(&json).map_err(|e| ConfigError::Parse(e.to_string()))?;
         config.check()?;
         Ok(config)
     }

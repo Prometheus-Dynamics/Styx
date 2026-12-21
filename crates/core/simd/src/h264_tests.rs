@@ -7,10 +7,13 @@ use super::h264::*;
 use std::vec::Vec;
 
 /// The backend a dispatcher should report here: RVV wherever the target is riscv64 (the
-/// tests run under QEMU with vectors), AVX2 on x86/x86_64 with `x86`, scalar elsewhere.
+/// tests run under QEMU with vectors), NEON on aarch64 with `neon`, AVX2 on x86/x86_64 with `x86`,
+/// scalar elsewhere.
 fn expected() -> SimdBackend {
     if cfg!(all(feature = "rvv", target_arch = "riscv64")) {
         SimdBackend::Rvv
+    } else if cfg!(all(feature = "neon", target_arch = "aarch64")) {
+        SimdBackend::Neon
     } else if cfg!(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64")))
         && crate::X86FeatureSet::detect().avx2
     {
@@ -22,6 +25,8 @@ fn expected() -> SimdBackend {
 
 fn expected_hpel(n: usize) -> SimdBackend {
     if cfg!(all(feature = "x86", any(target_arch = "x86", target_arch = "x86_64"))) && n < 16 {
+        SimdBackend::Scalar
+    } else if cfg!(all(feature = "neon", target_arch = "aarch64")) && n < 8 {
         SimdBackend::Scalar
     } else {
         expected()
@@ -220,7 +225,7 @@ fn full_search_finds_a_shift() {
 
 #[test]
 fn half_pel_filters_match_the_oracle() {
-    for (i, n) in [1usize, 7, 16, 33, 255, 1296].into_iter().enumerate() {
+    for (i, n) in [1usize, 7, 8, 15, 16, 33, 255, 1296].into_iter().enumerate() {
         for extreme in [false, true] {
             let mut src = bytes(n + 5 + 3, i as u64);
             if extreme {

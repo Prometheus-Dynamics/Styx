@@ -1,0 +1,562 @@
+//! AArch64 NEON leaves for the H.264 encoder kernels (`crate::h264`).
+//!
+//! Every kernel produces bit-for-bit identical output to its scalar oracle, including exact
+//! rounding and row-then-column IDCT order.
+
+use core::arch::aarch64::*;
+
+use crate::h264::{LEVEL_MAX, Quant4};
+
+/// Sum of absolute differences of two 16x16 blocks.
+///
+/// Each `u16` lane accumulates at most `16 * 2 * 255 = 8160`, well inside `u16`.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); `a` and `b` must each hold at least
+/// `15 * stride + 16` readable bytes.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn sad16_neon(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> u32 {
+    let mut ap = a.as_ptr();
+    let mut bp = b.as_ptr();
+    let mut acc = vdupq_n_u16(0);
+    for _ in 0..16 {
+        // SAFETY: caller verified 16 readable bytes in each of the 16 rows.
+        unsafe {
+            let va = vld1q_u8(ap);
+            let vb = vld1q_u8(bp);
+            acc = vpadalq_u8(acc, vabdq_u8(va, vb));
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+        }
+    }
+    vaddlvq_u16(acc)
+}
+
+/// Rounded-up mean `(a + b + 1) >> 1` of two 16x16 blocks into `out`.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); `a` and `b` must each hold at least
+/// `15 * stride + 16` readable bytes.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn avg16_neon(
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    out: &mut [u8; 256],
+) {
+    let mut ap = a.as_ptr();
+    let mut bp = b.as_ptr();
+    let mut op = out.as_mut_ptr();
+    for _ in 0..16 {
+        // SAFETY: caller verified 16 readable bytes per row in `a`/`b`; `out` is 256 bytes.
+        unsafe {
+            let va = vld1q_u8(ap);
+            let vb = vld1q_u8(bp);
+            vst1q_u8(op, vrhaddq_u8(va, vb));
+            ap = ap.add(a_stride);
+            bp = bp.add(b_stride);
+            op = op.add(16);
+        }
+    }
+}
+
+/// Compute `p0 + p5 - 5*(p1 + p4) + 20*(p2 + p3)` for 8 widened `u8` samples.
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sixtap_s16(
+    p0: int16x8_t,
+    p1: int16x8_t,
+    p2: int16x8_t,
+    p3: int16x8_t,
+    p4: int16x8_t,
+    p5: int16x8_t,
+    c5: int16x8_t,
+    c20: int16x8_t,
+) -> int16x8_t {
+    let e05 = vaddq_s16(p0, p5);
+    let e14 = vaddq_s16(p1, p4);
+    let e23 = vaddq_s16(p2, p3);
+    vmlaq_s16(vmlsq_s16(e05, e14, c5), e23, c20)
+}
+
+/// Horizontal six-tap filter `p0 + p5 - 5*(p1 + p4) + 20*(p2 + p3)`, 16 bytes at a time plus
+/// an 8-byte tail.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); `src.len() >= sums.len() + 5` and
+/// `half.len() >= sums.len()`.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn hpel_h_neon(src: &[u8], sums: &mut [i16], half: &mut [u8]) -> usize {
+    let n = sums.len();
+    let c5 = vdupq_n_s16(5);
+    let c20 = vdupq_n_s16(20);
+    let c16 = vdupq_n_s16(16);
+    let zero8 = vdup_n_u8(0);
+    let sp = src.as_ptr();
+    let sum_p = sums.as_mut_ptr();
+    let half_p = half.as_mut_ptr();
+    let mut x = 0usize;
+
+    while x + 16 <= n {
+        // SAFETY: `x + 16 <= n` and `src.len() >= n + 5`, so `x + 21 <= src.len()`.
+        // Reading 8 bytes at `x + 13` covers `[x + 13 .. x + 21)`.
+        unsafe {
+            let b0 = vld1q_u8(sp.add(x));
+            let tail8 = vld1_u8(sp.add(x + 13));
+            let hi = vcombine_u8(vext_u8::<3>(tail8, tail8), zero8);
+
+            let p0 = b0;
+            let p1 = vextq_u8::<1>(b0, hi);
+            let p2 = vextq_u8::<2>(b0, hi);
+            let p3 = vextq_u8::<3>(b0, hi);
+            let p4 = vextq_u8::<4>(b0, hi);
+            let p5 = vextq_u8::<5>(b0, hi);
+
+            let v_lo = sixtap_s16(
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p0))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p1))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p2))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p3))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p4))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p5))),
+                c5,
+                c20,
+            );
+            let v_hi = sixtap_s16(
+                vreinterpretq_s16_u16(vmovl_high_u8(p0)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p1)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p2)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p3)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p4)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p5)),
+                c5,
+                c20,
+            );
+            vst1q_s16(sum_p.add(x), v_lo);
+            vst1q_s16(sum_p.add(x + 8), v_hi);
+
+            let h_lo = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v_lo, c16)));
+            let h_hi = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v_hi, c16)));
+            vst1q_u8(half_p.add(x), vcombine_u8(h_lo, h_hi));
+        }
+        x += 16;
+    }
+
+    if x + 8 <= n {
+        // SAFETY: `x + 8 <= n` and `src.len() >= n + 5`, so `x + 13 <= src.len()`.
+        unsafe {
+            let b0 = vld1_u8(sp.add(x));
+            let b5 = vld1_u8(sp.add(x + 5));
+            let tail = vext_u8::<3>(b5, b5);
+
+            let p0 = b0;
+            let p1 = vext_u8::<1>(b0, tail);
+            let p2 = vext_u8::<2>(b0, tail);
+            let p3 = vext_u8::<3>(b0, tail);
+            let p4 = vext_u8::<4>(b0, tail);
+            let p5 = b5;
+
+            let v = sixtap_s16(
+                vreinterpretq_s16_u16(vmovl_u8(p0)),
+                vreinterpretq_s16_u16(vmovl_u8(p1)),
+                vreinterpretq_s16_u16(vmovl_u8(p2)),
+                vreinterpretq_s16_u16(vmovl_u8(p3)),
+                vreinterpretq_s16_u16(vmovl_u8(p4)),
+                vreinterpretq_s16_u16(vmovl_u8(p5)),
+                c5,
+                c20,
+            );
+            vst1q_s16(sum_p.add(x), v);
+            let h = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v, c16)));
+            vst1_u8(half_p.add(x), h);
+        }
+        x += 8;
+    }
+
+    x
+}
+
+/// Vertical six-tap filter across 6 byte rows, 16 bytes at a time plus an 8-byte tail.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); each row must hold at least `out.len()` readable
+/// bytes.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn hpel_v_neon(rows: [&[u8]; 6], out: &mut [u8]) -> usize {
+    let n = out.len();
+    let c5 = vdupq_n_s16(5);
+    let c20 = vdupq_n_s16(20);
+    let c16 = vdupq_n_s16(16);
+    let r0 = rows[0].as_ptr();
+    let r1 = rows[1].as_ptr();
+    let r2 = rows[2].as_ptr();
+    let r3 = rows[3].as_ptr();
+    let r4 = rows[4].as_ptr();
+    let r5 = rows[5].as_ptr();
+    let op = out.as_mut_ptr();
+    let mut x = 0usize;
+
+    while x + 16 <= n {
+        // SAFETY: `x + 16 <= n` and every row has length `>= n`.
+        unsafe {
+            let p0 = vld1q_u8(r0.add(x));
+            let p1 = vld1q_u8(r1.add(x));
+            let p2 = vld1q_u8(r2.add(x));
+            let p3 = vld1q_u8(r3.add(x));
+            let p4 = vld1q_u8(r4.add(x));
+            let p5 = vld1q_u8(r5.add(x));
+
+            let v_lo = sixtap_s16(
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p0))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p1))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p2))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p3))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p4))),
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p5))),
+                c5,
+                c20,
+            );
+            let v_hi = sixtap_s16(
+                vreinterpretq_s16_u16(vmovl_high_u8(p0)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p1)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p2)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p3)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p4)),
+                vreinterpretq_s16_u16(vmovl_high_u8(p5)),
+                c5,
+                c20,
+            );
+            let h_lo = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v_lo, c16)));
+            let h_hi = vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v_hi, c16)));
+            vst1q_u8(op.add(x), vcombine_u8(h_lo, h_hi));
+        }
+        x += 16;
+    }
+
+    if x + 8 <= n {
+        // SAFETY: `x + 8 <= n` and every row has length `>= n`.
+        unsafe {
+            let v = sixtap_s16(
+                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r0.add(x)))),
+                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r1.add(x)))),
+                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r2.add(x)))),
+                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r3.add(x)))),
+                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r4.add(x)))),
+                vreinterpretq_s16_u16(vmovl_u8(vld1_u8(r5.add(x)))),
+                c5,
+                c20,
+            );
+            vst1_u8(op.add(x), vqmovun_s16(vshrq_n_s16::<5>(vaddq_s16(v, c16))));
+        }
+        x += 8;
+    }
+
+    x
+}
+
+/// Centre six-tap filter across 6 `i16` sum rows, 8 samples at a time.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); each row must hold at least `out.len()` readable
+/// `i16` elements.
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn hpel_j_neon(rows: [&[i16]; 6], out: &mut [u8]) -> usize {
+    let n = out.len();
+    let c5 = vdupq_n_s32(5);
+    let c20 = vdupq_n_s32(20);
+    let c512 = vdupq_n_s32(512);
+    let r0 = rows[0].as_ptr();
+    let r1 = rows[1].as_ptr();
+    let r2 = rows[2].as_ptr();
+    let r3 = rows[3].as_ptr();
+    let r4 = rows[4].as_ptr();
+    let r5 = rows[5].as_ptr();
+    let op = out.as_mut_ptr();
+    let mut x = 0usize;
+
+    while x + 8 <= n {
+        // SAFETY: `x + 8 <= n` and every row has length `>= n`.
+        unsafe {
+            let p0 = vld1q_s16(r0.add(x));
+            let p1 = vld1q_s16(r1.add(x));
+            let p2 = vld1q_s16(r2.add(x));
+            let p3 = vld1q_s16(r3.add(x));
+            let p4 = vld1q_s16(r4.add(x));
+            let p5 = vld1q_s16(r5.add(x));
+
+            let e05_lo = vaddl_s16(vget_low_s16(p0), vget_low_s16(p5));
+            let e14_lo = vaddl_s16(vget_low_s16(p1), vget_low_s16(p4));
+            let e23_lo = vaddl_s16(vget_low_s16(p2), vget_low_s16(p3));
+            let v_lo = vaddq_s32(vmlaq_s32(vmlsq_s32(e05_lo, e14_lo, c5), e23_lo, c20), c512);
+            let s_lo = vshrq_n_s32::<10>(v_lo);
+
+            let e05_hi = vaddl_high_s16(p0, p5);
+            let e14_hi = vaddl_high_s16(p1, p4);
+            let e23_hi = vaddl_high_s16(p2, p3);
+            let v_hi = vaddq_s32(vmlaq_s32(vmlsq_s32(e05_hi, e14_hi, c5), e23_hi, c20), c512);
+            let s_hi = vshrq_n_s32::<10>(v_hi);
+
+            let narrowed = vqmovn_high_s32(vqmovn_s32(s_lo), s_hi);
+            vst1_u8(op.add(x), vqmovun_s16(narrowed));
+        }
+        x += 8;
+    }
+
+    x
+}
+
+/// Exact 4x4 `i16` transpose across four `int16x4_t` registers.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn transpose_4x4_s16(r: [int16x4_t; 4]) -> [int16x4_t; 4] {
+    let a0 = vtrn1_s16(r[0], r[1]); // [r00, r10, r02, r12]
+    let a1 = vtrn2_s16(r[0], r[1]); // [r01, r11, r03, r13]
+    let a2 = vtrn1_s16(r[2], r[3]); // [r20, r30, r22, r32]
+    let a3 = vtrn2_s16(r[2], r[3]); // [r21, r31, r23, r33]
+    [
+        vreinterpret_s16_s32(vtrn1_s32(
+            vreinterpret_s32_s16(a0),
+            vreinterpret_s32_s16(a2),
+        )),
+        vreinterpret_s16_s32(vtrn1_s32(
+            vreinterpret_s32_s16(a1),
+            vreinterpret_s32_s16(a3),
+        )),
+        vreinterpret_s16_s32(vtrn2_s32(
+            vreinterpret_s32_s16(a0),
+            vreinterpret_s32_s16(a2),
+        )),
+        vreinterpret_s16_s32(vtrn2_s32(
+            vreinterpret_s32_s16(a1),
+            vreinterpret_s32_s16(a3),
+        )),
+    ]
+}
+
+/// Exact 4x4 `i32` transpose across four `int32x4_t` registers.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn transpose_4x4_s32(r: [int32x4_t; 4]) -> [int32x4_t; 4] {
+    let a0 = vtrn1q_s32(r[0], r[1]); // [r00, r10, r02, r12]
+    let a1 = vtrn2q_s32(r[0], r[1]); // [r01, r11, r03, r13]
+    let a2 = vtrn1q_s32(r[2], r[3]); // [r20, r30, r22, r32]
+    let a3 = vtrn2q_s32(r[2], r[3]); // [r21, r31, r23, r33]
+    [
+        vreinterpretq_s32_s64(vtrn1q_s64(
+            vreinterpretq_s64_s32(a0),
+            vreinterpretq_s64_s32(a2),
+        )),
+        vreinterpretq_s32_s64(vtrn1q_s64(
+            vreinterpretq_s64_s32(a1),
+            vreinterpretq_s64_s32(a3),
+        )),
+        vreinterpretq_s32_s64(vtrn2q_s64(
+            vreinterpretq_s64_s32(a0),
+            vreinterpretq_s64_s32(a2),
+        )),
+        vreinterpretq_s32_s64(vtrn2q_s64(
+            vreinterpretq_s64_s32(a1),
+            vreinterpretq_s64_s32(a3),
+        )),
+    ]
+}
+
+/// 4x4 H.264 residual FDCT + deadzone quantisation using NEON.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); caller guarantees `check_grid` passed for `src`
+/// and `pred`, `dc.len() >= bw * bh`, `levels.len() >= bw * bh`, and `15 <= q.qbits <= 23`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn residual_quant_neon(
+    src: &[u8],
+    src_stride: usize,
+    pred: &[u8],
+    pred_stride: usize,
+    (bw, bh): (usize, usize),
+    q: &Quant4,
+    ac_only: bool,
+    dc: &mut [i32],
+    levels: &mut [[i32; 16]],
+) {
+    let sp = src.as_ptr();
+    let pp = pred.as_ptr();
+    // SAFETY: `q.mf` has 16 `i32` elements.
+    let (mf0, mf1, mf2, mf3) = unsafe {
+        (
+            vld1q_s32(q.mf.as_ptr()),
+            vld1q_s32(q.mf.as_ptr().add(4)),
+            vld1q_s32(q.mf.as_ptr().add(8)),
+            vld1q_s32(q.mf.as_ptr().add(12)),
+        )
+    };
+    let fv = vdupq_n_s32(q.f);
+    let max_v = vdupq_n_s32(LEVEL_MAX);
+    let neg_qbits = vdupq_n_s32(-(q.qbits as i32));
+
+    let mut b = 0usize;
+    for by in 0..bh {
+        let sy_base = by * 4 * src_stride;
+        let py_base = by * 4 * pred_stride;
+        for bx in 0..bw {
+            let sx = sy_base + bx * 4;
+            let px = py_base + bx * 4;
+            // SAFETY: `check_grid` ensures 4 readable bytes per row for all 4 rows.
+            unsafe {
+                let mut r = [vdup_n_s16(0); 4];
+                for (row, dst) in r.iter_mut().enumerate() {
+                    let s4 = sp.add(sx + row * src_stride).cast::<u32>().read_unaligned();
+                    let p4 = pp
+                        .add(px + row * pred_stride)
+                        .cast::<u32>()
+                        .read_unaligned();
+                    let sv = vreinterpret_u8_u32(vdup_n_u32(s4));
+                    let pv = vreinterpret_u8_u32(vdup_n_u32(p4));
+                    *dst = vreinterpret_s16_u16(vget_low_u16(vsubl_u8(sv, pv)));
+                }
+
+                // Column butterfly (exact `i16`, max magnitude 9180).
+                let a = vadd_s16(r[0], r[3]);
+                let bb = vadd_s16(r[1], r[2]);
+                let c = vsub_s16(r[1], r[2]);
+                let d = vsub_s16(r[0], r[3]);
+                let t = [
+                    vadd_s16(a, bb),
+                    vadd_s16(vshl_n_s16::<1>(d), c),
+                    vsub_s16(a, bb),
+                    vsub_s16(d, vshl_n_s16::<1>(c)),
+                ];
+                let u = transpose_4x4_s16(t);
+
+                // Row butterfly (transposed output).
+                let a = vadd_s16(u[0], u[3]);
+                let bb = vadd_s16(u[1], u[2]);
+                let c = vsub_s16(u[1], u[2]);
+                let d = vsub_s16(u[0], u[3]);
+                let co_t = [
+                    vadd_s16(a, bb),
+                    vadd_s16(vshl_n_s16::<1>(d), c),
+                    vsub_s16(a, bb),
+                    vsub_s16(d, vshl_n_s16::<1>(c)),
+                ];
+                let co = transpose_4x4_s16(co_t);
+                *dc.get_unchecked_mut(b) = i32::from(vget_lane_s16::<0>(co[0]));
+
+                let q4 = |c16: int16x4_t, mf: int32x4_t| {
+                    let v = vmovl_s16(c16);
+                    let mask = vcltzq_s32(v);
+                    let mag = vmlaq_s32(fv, vabsq_s32(v), mf);
+                    // `neg_qbits` is in `-23..=-15`, so `vshlq_s32` shifts right arithmetically.
+                    let l = vminq_s32(vshlq_s32(mag, neg_qbits), max_v);
+                    vbslq_s32(mask, vnegq_s32(l), l)
+                };
+
+                let dst_ptr = levels.get_unchecked_mut(b).as_mut_ptr();
+                vst1q_s32(dst_ptr, q4(co[0], mf0));
+                vst1q_s32(dst_ptr.add(4), q4(co[1], mf1));
+                vst1q_s32(dst_ptr.add(8), q4(co[2], mf2));
+                vst1q_s32(dst_ptr.add(12), q4(co[3], mf3));
+                if ac_only {
+                    *dst_ptr = 0;
+                }
+            }
+            b += 1;
+        }
+    }
+}
+
+/// 4x4 H.264 inverse transform + reconstruction using NEON.
+///
+/// # Safety
+/// NEON must be available (AArch64 baseline); caller guarantees `check_grid` passed for `pred`
+/// and `dst`, `levels.len() >= bw * bh`, and `dc` (when `Some`) has length `>= bw * bh`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "neon")]
+pub(crate) unsafe fn recon_neon(
+    levels: &[[i32; 16]],
+    scale: &[i32; 16],
+    dc: Option<&[i32]>,
+    pred: &[u8],
+    pred_stride: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    (bw, bh): (usize, usize),
+) {
+    let pp = pred.as_ptr();
+    let dp = dst.as_mut_ptr();
+    // SAFETY: `scale` has 16 `i32` elements.
+    let (sc0, sc1, sc2, sc3) = unsafe {
+        (
+            vld1q_s32(scale.as_ptr()),
+            vld1q_s32(scale.as_ptr().add(4)),
+            vld1q_s32(scale.as_ptr().add(8)),
+            vld1q_s32(scale.as_ptr().add(12)),
+        )
+    };
+    let c32 = vdupq_n_s32(32);
+
+    let mut b = 0usize;
+    for by in 0..bh {
+        let py_base = by * 4 * pred_stride;
+        let dy_base = by * 4 * dst_stride;
+        for bx in 0..bw {
+            let px = py_base + bx * 4;
+            let dx = dy_base + bx * 4;
+            // SAFETY: `check_grid` ensures 4 readable/writable bytes per row for all 4 rows.
+            unsafe {
+                let lp = levels.get_unchecked(b).as_ptr();
+                let mut r0 = vmulq_s32(vld1q_s32(lp), sc0);
+                let r1 = vmulq_s32(vld1q_s32(lp.add(4)), sc1);
+                let r2 = vmulq_s32(vld1q_s32(lp.add(8)), sc2);
+                let r3 = vmulq_s32(vld1q_s32(lp.add(12)), sc3);
+                if let Some(dcs) = dc {
+                    r0 = vsetq_lane_s32::<0>(*dcs.get_unchecked(b), r0);
+                }
+
+                // Exact row-then-column order (`>> 1` does not commute across dimensions).
+                let d_t = transpose_4x4_s32([r0, r1, r2, r3]);
+                let e0 = vaddq_s32(d_t[0], d_t[2]);
+                let e1 = vsubq_s32(d_t[0], d_t[2]);
+                let e2 = vsubq_s32(vshrq_n_s32::<1>(d_t[1]), d_t[3]);
+                let e3 = vaddq_s32(d_t[1], vshrq_n_s32::<1>(d_t[3]));
+                let t_t = [
+                    vaddq_s32(e0, e3),
+                    vaddq_s32(e1, e2),
+                    vsubq_s32(e1, e2),
+                    vsubq_s32(e0, e3),
+                ];
+                let t = transpose_4x4_s32(t_t);
+
+                // Column inverse butterfly + `(x + 32) >> 6`.
+                let e0 = vaddq_s32(t[0], t[2]);
+                let e1 = vsubq_s32(t[0], t[2]);
+                let e2 = vsubq_s32(vshrq_n_s32::<1>(t[1]), t[3]);
+                let e3 = vaddq_s32(t[1], vshrq_n_s32::<1>(t[3]));
+                let o = [
+                    vshrq_n_s32::<6>(vaddq_s32(vaddq_s32(e0, e3), c32)),
+                    vshrq_n_s32::<6>(vaddq_s32(vaddq_s32(e1, e2), c32)),
+                    vshrq_n_s32::<6>(vaddq_s32(vsubq_s32(e1, e2), c32)),
+                    vshrq_n_s32::<6>(vaddq_s32(vsubq_s32(e0, e3), c32)),
+                ];
+
+                for (row, &rv) in o.iter().enumerate() {
+                    let p4 = pp
+                        .add(px + row * pred_stride)
+                        .cast::<u32>()
+                        .read_unaligned();
+                    let p16 = vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(p4))));
+                    let pv = vreinterpretq_s32_u32(vmovl_u16(p16));
+                    let sum = vaddq_s32(pv, rv);
+                    let n16 = vqmovn_s32(sum);
+                    let packed = vqmovun_s16(vcombine_s16(n16, n16));
+                    dp.add(dx + row * dst_stride)
+                        .cast::<u32>()
+                        .write_unaligned(vget_lane_u32::<0>(vreinterpret_u32_u8(packed)));
+                }
+            }
+            b += 1;
+        }
+    }
+}

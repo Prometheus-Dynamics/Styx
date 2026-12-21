@@ -90,6 +90,11 @@ pub fn sad16(a: &[u8], a_stride: usize, b: &[u8], b_stride: usize) -> u32 {
         // SAFETY: SSE2 support was verified and lengths were asserted above.
         return unsafe { super::x86::h264::sad16_sse2(a, a_stride, b, b_stride) };
     }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if super::vector_enabled() {
+        // SAFETY: NEON is part of the AArch64 baseline and lengths were asserted above.
+        return unsafe { super::neon::h264::sad16_neon(a, a_stride, b, b_stride) };
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if let Some(s) = super::rvv::h264::sad16(a, a_stride, b, b_stride) {
         return s;
@@ -155,6 +160,24 @@ pub fn residual_quant(
             );
         }
         return SimdBackend::X86Avx2;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if super::vector_enabled() {
+        // SAFETY: NEON is part of the AArch64 baseline, `check_grid` passed, and lengths were asserted above.
+        unsafe {
+            super::neon::h264::residual_quant_neon(
+                src,
+                src_stride,
+                pred,
+                pred_stride,
+                grid,
+                q,
+                ac_only,
+                dc,
+                levels,
+            );
+        }
+        return SimdBackend::Neon;
     }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if let Some(b) = super::rvv::h264::residual_quant(
@@ -249,6 +272,23 @@ pub fn recon(
             );
         }
         return SimdBackend::X86Avx2;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if super::vector_enabled() {
+        // SAFETY: NEON is part of the AArch64 baseline, `check_grid` passed, and lengths were asserted above.
+        unsafe {
+            super::neon::h264::recon_neon(
+                levels,
+                scale,
+                dc,
+                pred,
+                pred_stride,
+                dst,
+                dst_stride,
+                grid,
+            );
+        }
+        return SimdBackend::Neon;
     }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if let Some(b) =

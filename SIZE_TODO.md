@@ -121,3 +121,26 @@ Branch: `dev`
   - `crates/algo/aaa/src/algos/alsc/adaptive.rs:968` (`manual_checked_ops`)
   - `crates/out/orion/src/control/wire.rs:738` (`explicit_counter_loop`)
 - Verified `cargo check --locked -p styx-simd --no-default-features` passes cleanly.
+
+---
+
+## Round 4: Eliminating `toml::de` (`517 KiB`) from `styx` and `styx-service` (2026-12-21)
+
+### Approach
+- Audited `toml` dependency edges: `styx` and `styx-service` pulled in `toml`, `toml_parser`, `toml_datetime`, `winnow`, and `serde_spanned` solely for two `toml::from_str` call sites (`styx_tuning::parse_toml` and `styx_service::config::Config::parse`), while `serde_json` (`features = ["alloc", "float_roundtrip"]`) was already compiled into both binaries via `styx-aaa` and `styx-orion`.
+- Added zero-dependency strict TOML-to-JSON translator `crates/algo/tuning/src/toml_lite.rs` (handling comments, CRLF/LF, bare/quoted/dotted keys, `[table]`/`[[array_of_tables]]` with strict redefinition/duplicate checks, basic/literal/multiline strings with full escapes, booleans, decimal/hex/oct/bin integers with underscores and range checks, floats, arrays, and inline tables).
+- Moved `toml` from `[dependencies]` to `[dev-dependencies]` in `crates/algo/tuning/Cargo.toml` and `crates/out/service/Cargo.toml`, replacing runtime parsing with `toml_lite::toml_to_json` + existing `serde_json::from_str` (keeping all `serde::Deserialize` derives untouched). Shared the single `toml_lite.rs` file across `styx-service` (`use styx_tuning::toml_lite` with `aaa`, `#[path = "../../../algo/tuning/src/toml_lite.rs"]` without `aaa`).
+- Confirmed via `cargo tree --locked -p styx -e normal` and `-p styx-service -e normal` that `toml`, `toml_parser`, `toml_datetime`, `winnow`, and `serde_spanned` are completely absent from both binaries.
+- Verified exact parity against the real `toml` crate across every bundled file in `data/tuning/*.toml` (JSON `Value` and `styx_aaa::Tuning` equality), syntax edge cases, and 18 invalid-TOML rejection cases.
+
+### Before vs. After `--profile service` ELF Sizes (`llvm-size`)
+
+| Artifact | Before File | After File | File Delta | Before `.text` | After `.text` | `.text` Delta |
+|---|---:|---:|---:|---:|---:|---:|
+| `target/service/styx` | `3,784,352 B` | **`3,387,824 B`** | **`-396,528 B` (`-10.5%` / `-387.2 KiB`)** | `3,700,271 B` | **`3,307,577 B`** | **`-392,694 B` (`-10.6%` / `-383.5 KiB`)** |
+| `target/service/styx-service` | `2,906,328 B` | **`2,546,896 B`** | **`-359,432 B` (`-12.4%` / `-351.0 KiB`)** | `2,833,462 B` | **`2,477,005 B`** | **`-356,457 B` (`-12.6%` / `-348.1 KiB`)** |
+
+*Additional sections:* `styx` `data` `79,225 → 75,369 B`, `bss` `3,952 → 3,168 B`; `styx-service` `data` `68,033 → 65,001 B`, `bss` `1,296 → 4,392 B`.
+
+### Cross-compiled Artifact
+- `target/aarch64-unknown-linux-gnu/service/styx-fleet-bench`: `1.2 MiB`, `text=1,114,510 B`, `data=40,992 B`, `bss=3,952 B`.

@@ -5296,6 +5296,7 @@ dependencies = [
  "orion-unix",
  "png",
  "serde",
+ "serde_json",
  "shm-ring",
  "styx-aaa",
  "styx-block",
@@ -5414,6 +5415,7 @@ dependencies = [
 name = "styx-tuning"
 version = "2.0.0"
 dependencies = [
+ "serde_json",
  "styx-aaa",
  "toml",
 ]

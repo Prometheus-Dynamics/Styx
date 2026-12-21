@@ -25,6 +25,8 @@ use std::path::{Path, PathBuf};
 
 use styx_aaa::Tuning;
 
+pub mod toml_lite;
+
 /// Environment variable holding added tuning directories, colon separated, searched first.
 pub const TUNING_PATH_ENV: &str = "STYX_TUNING_PATH";
 
@@ -334,9 +336,33 @@ fn load(path: &Path, skipped: &mut Vec<Skipped>) -> Option<Tuning> {
     Some(tuning)
 }
 
-/// Parses a `styx-aaa` TOML tuning document without duplicating `toml::from_str::<Tuning>`
-/// monomorphization in callers that already depend on `styx-tuning`.
+/// Parses a `styx-aaa` TOML tuning document without pulling `toml::de` monomorphizations into
+/// callers that already depend on `styx-tuning`.
 #[inline(never)]
 pub fn parse_toml(text: &str) -> std::result::Result<Tuning, String> {
-    toml::from_str(text).map_err(|e| e.to_string())
+    let json = toml_lite::toml_to_json(text)?;
+    serde_json::from_str(&json).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_toml_matches_toml_crate_on_all_bundled_tunings() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../data/tuning");
+        let mut count = 0;
+        for entry in std::fs::read_dir(&dir).expect("read data/tuning") {
+            let path = entry.expect("entry").path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let text = std::fs::read_to_string(&path).expect("read tuning");
+                let ours = parse_toml(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let ref_t: Tuning =
+                    toml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                assert_eq!(ours, ref_t, "Tuning mismatch in {}", path.display());
+                count += 1;
+            }
+        }
+        assert!(count >= 8, "expected bundled tuning files, saw {count}");
+    }
 }

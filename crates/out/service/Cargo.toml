@@ -43,7 +43,7 @@ lemnos-contract-camera-sensor = { workspace = true }
 styx-libcamera = { path = "../../camera/libcamera", optional = true }
 styx-v4l2 = { path = "../../camera/v4l2", optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
-toml = { workspace = true, features = ["serde", "parse"] }
+serde_json = { workspace = true, features = ["alloc", "float_roundtrip"] }
 # A recording served as a camera (`replay`): styx-record's reader, without its MCAP compression.
 styx-record = { path = "../../tools/record", default-features = false, optional = true }
 # The preview (`preview`): styx-preview's Orion output.
@@ -100,6 +100,7 @@ orion-unix = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "time", "sync"] }
 # The PNG images a replayed folder holds (the encoder, test only; the same pinned crate).
 png = { workspace = true }
+toml = { workspace = true, features = ["serde", "parse"] }
 
 [lints]
 workspace = true

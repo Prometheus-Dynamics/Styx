@@ -159,3 +159,32 @@ Measured on `dev` (`x86_64`, AMD Ryzen 9 5900XT, AVX2) using `cargo run --releas
 - **Cleanliness**: Fixed `clippy::needless_range_loop` in `crates/core/simd/src/isp/post.rs`, `clippy::manual_checked_ops` in `crates/algo/aaa/src/algos/alsc/adaptive.rs`, and `clippy::explicit_counter_loop` in `crates/out/orion/src/control/wire.rs`; outlined cold `Stage::open` and `change_outputs` in `crates/out/service/src/isp.rs`.
 - **Reverted experiments**: x86 `quad_rgb_lut_yuv_avx2` (store-forwarding regression on `soft_raze_raw10_nv12_half`: 1.04 ms → 1.50 ms min) and 128-bin `hist_b` split in `raw_stats.rs` (200 KiB/frame zero+merge regression).
 - **Tests**: `cargo test --locked --workspace --no-fail-fast` passed across all crates & doctests except known pre-existing `styx-measure::all stall::a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames` and 6 `styx-service::all` tests sharing process-global state under threaded `cargo test` (all 6/6 verified passing when run process-isolated, including `steady::the_frame_path_allocates_and_copies_nothing_in_steady_state` and `aaa::the_3a_loop_on_the_simulated_camera`). `cargo check --locked -p styx-simd --no-default-features` passed.
+
+---
+
+## Round 4: ARM64 NEON H.264 SIMD & `toml::de` Elimination (2026-12-21)
+
+### ARM64 NEON H.264 Kernels (`crates/core/simd/src/neon/h264.rs`)
+- Implemented bit-exact AArch64 NEON leaves matching exact scalar and `x86/h264.rs` rounding and row-then-column IDCT order:
+  - `sad16_neon`: `vabdq_u8` + `vpadalq_u8` + `vaddlvq_u16` (max lane `8160 << u16::MAX`).
+  - `avg16_neon`: `vrhaddq_u8` exact `(a + b + 1) >> 1`.
+  - `hpel_h_neon`: 6-tap horizontal filter (16-byte loop + 8-byte tail) using `vld1q_u8` + `vld1_u8` + `vextq_u8` to avoid redundant loads and keep all reads strictly in bounds.
+  - `hpel_v_neon`: 6-tap vertical filter across 6 byte rows (16-byte loop + 8-byte tail).
+  - `hpel_j_neon`: widening `i16 -> i32` 6-tap centre filter with `vaddl_s16` / `vaddl_high_s16` and `vqmovn_high_s32` -> `vqmovun_s16` (8 samples per step).
+  - `residual_quant_neon`: 4×4 `i16` FDCT with `vtrn1_s16`/`vtrn2_s16`/`vtrn1_s32`/`vtrn2_s32` transpose, widening `i16 -> i32` deadzone quantisation (`vshlq_s32` arithmetic right shift by `-qbits`), `LEVEL_MAX` clamp, and `ac_only` DC zeroing.
+  - `recon_neon`: 4×4 `i32` dequantisation, optional DC override, exact row-then-column IDCT (`>> 1` non-commutative) with `transpose_4x4_s32`, `(x + 32) >> 6`, prediction add, and saturating `u8` store.
+- Wired into `crates/core/simd/src/h264.rs`, `crates/core/simd/src/h264/hpel.rs`, `crates/core/simd/src/neon/mod.rs`, and `crates/core/simd/src/h264_tests.rs` (added `n = 8` and `n = 15` explicit 8-byte tail test lengths).
+- Cross-compiled `styx-fleet-bench` (`--profile service --target aarch64-unknown-linux-gnu` via `/home/sozo/.cache/zigcc/aarch64-cc`): `target/aarch64-unknown-linux-gnu/service/styx-fleet-bench` (`1.2 MiB`, `text=1,114,510 B`, `data=40,992 B`, `bss=3,952 B`). Ready for live verification on Raze `.251`/`.125` and Cubie A7S/A7A (`qemu-aarch64` not installed on this host).
+
+### Sanity & Pre-existing Stall Test Investigation
+- Host `styx-fleet-bench --cpu-only --iters 15 --warmup 3` (run under `nice -n 10` alongside parallel repo builds): all 9 benchmarks verified cleanly (`verify=bit_exact`, `jfif_ok`, `annexb_ok`).
+- Investigated pre-existing `styx-measure::all stall::a_gone_sensor_rebind_is_counted_as_one_stall_without_lost_frames` (from baseline `1a518b0`): reproduces `left: 2, right: 1` because after `SensorFault::Gone` clears and `cam0-sensor` rebinds (`producer resumed: kept: same driver instance`), a second stall fires 1,058 ms later (`no frame for 1006 ms`). Meanwhile `styx-service::all stall::a_device_bound_again_stays_attached_and_resumes_without_a_gap` **passes** (`proof: stall_rebind reader_frames_after=5 discontinuities=0 skipped_in_stall=0`). Points to a post-rebind pause inside the pinned `lemnos-camera-sim` synthetic sensor driver rather than a `styx-service` or `styx-measure` regression; left pinned Lemnos dep untouched.
+
+### Round 4 Verification
+- `cargo test --locked -p styx-simd --lib`: **84 passed, 0 failed**.
+- `cargo test --locked -p styx-aaa --lib`: **83 passed, 0 failed, 2 ignored**.
+- `cargo test --locked -p styx-tuning`: **4 unit + 18 integration passed, 0 failed**.
+- `cargo test --locked -p styx-service --lib config::`: **9 passed, 0 failed** (default) and **12 passed, 0 failed** (`--no-default-features`).
+- `cargo check --locked -p styx-simd --no-default-features` and `cargo check --locked -p styx-service --no-default-features`: **passed**.
+- `cargo clippy --locked -p styx-simd -p styx-aaa -p styx-tuning -- -D warnings`: **0 warnings**.
+- `cargo clippy --locked -p styx-simd --target aarch64-unknown-linux-gnu -- -D warnings`: `neon/h264.rs` clean (`0` warnings; 2 pre-existing `clippy::too_many_arguments` remain in `crates/core/simd/src/isp/neon/post.rs`).

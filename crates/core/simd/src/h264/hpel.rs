@@ -19,6 +19,15 @@ pub fn hpel_h(src: &[u8], sums: &mut [i16], half: &mut [u8]) -> SimdBackend {
         }
         return SimdBackend::X86Avx2;
     }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() && n >= 8 {
+        // SAFETY: NEON is part of the AArch64 baseline and slice lengths were asserted above.
+        let done = unsafe { crate::neon::h264::hpel_h_neon(src, sums, half) };
+        if done < n {
+            hpel_h_scalar(&src[done..], &mut sums[done..], &mut half[done..]);
+        }
+        return SimdBackend::Neon;
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if super::super::rvv::h264_hpel::hpel_h(src, sums, half) {
         return SimdBackend::Rvv;
@@ -50,6 +59,15 @@ pub fn hpel_v(rows: [&[u8]; 6], out: &mut [u8]) -> SimdBackend {
         }
         return SimdBackend::X86Avx2;
     }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() && out.len() >= 8 {
+        // SAFETY: NEON is part of the AArch64 baseline and slice lengths were asserted above.
+        let done = unsafe { crate::neon::h264::hpel_v_neon(rows, out) };
+        if done < out.len() {
+            hpel_v_scalar(rows.map(|r| &r[done..]), &mut out[done..]);
+        }
+        return SimdBackend::Neon;
+    }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if super::super::rvv::h264_hpel::hpel_v(rows, out) {
         return SimdBackend::Rvv;
@@ -79,6 +97,15 @@ pub fn hpel_j(rows: [&[i16]; 6], out: &mut [u8]) -> SimdBackend {
             hpel_j_scalar(rows.map(|r| &r[done..]), &mut out[done..]);
         }
         return SimdBackend::X86Avx2;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() && out.len() >= 8 {
+        // SAFETY: NEON is part of the AArch64 baseline and slice lengths were asserted above.
+        let done = unsafe { crate::neon::h264::hpel_j_neon(rows, out) };
+        if done < out.len() {
+            hpel_j_scalar(rows.map(|r| &r[done..]), &mut out[done..]);
+        }
+        return SimdBackend::Neon;
     }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if super::super::rvv::h264_hpel::hpel_j(rows, out) {
@@ -112,6 +139,12 @@ pub fn avg16(
         // SAFETY: SSE2 support verified and slice lengths asserted above.
         unsafe { crate::x86::h264::avg16_sse2(a, a_stride, b, b_stride, out) };
         return SimdBackend::X86Sse2;
+    }
+    #[cfg(all(feature = "neon", target_arch = "aarch64"))]
+    if crate::vector_enabled() {
+        // SAFETY: NEON is part of the AArch64 baseline and slice lengths were asserted above.
+        unsafe { crate::neon::h264::avg16_neon(a, a_stride, b, b_stride, out) };
+        return SimdBackend::Neon;
     }
     #[cfg(all(feature = "rvv", target_arch = "riscv64", target_os = "linux"))]
     if super::super::rvv::h264_hpel::avg16(a, a_stride, b, b_stride, out) {

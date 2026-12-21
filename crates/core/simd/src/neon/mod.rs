@@ -1,6 +1,7 @@
 //! AArch64 NEON leaves (NEON is part of the AArch64 baseline). Each returns the pixels it
 //! handled; the dispatcher finishes the row with the scalar kernel.
 
+pub(super) mod h264;
 pub(super) mod jfif;
 pub(super) mod jpeg;
 pub(super) mod rows;
