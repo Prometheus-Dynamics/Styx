@@ -112,11 +112,15 @@ fn shape_eq(a: &str, b: &str) -> bool {
     }
 }
 
-fn left_out_suffix(left_out: u64) -> String {
-    if left_out == 0 {
-        String::new()
-    } else {
-        format!(" ({left_out} earlier lines left out)")
+fn write_left_out(dst: &mut String, left_out: u64, more: bool) {
+    if left_out != 0 {
+        use std::fmt::Write as _;
+        let what = if more {
+            "more since the last line"
+        } else {
+            "earlier lines left out"
+        };
+        let _ = write!(dst, " ({left_out} {what})");
     }
 }
 
@@ -132,12 +136,9 @@ pub(crate) fn note(id: &str, kind: &str, text: &str) {
         .or_insert_with(|| Limit::new(now))
         .admit(now, 1);
     if let Some(left_out) = admitted {
-        let more = if left_out == 0 {
-            String::new()
-        } else {
-            format!(" ({left_out} more since the last line)")
-        };
-        line(&format!("camera {id}: {kind}: {text}{more}"));
+        let mut msg = format!("camera {id}: {kind}: {text}");
+        write_left_out(&mut msg, left_out, true);
+        line(&msg);
     }
 }
 
@@ -254,11 +255,9 @@ impl Watcher {
             seen.total_failures = status.total_failures;
             for text in said {
                 if let Some(left_out) = seen.limit.admit(now, PER_WINDOW) {
-                    lines.push(format!(
-                        "camera {}: {text}{}",
-                        status.id,
-                        left_out_suffix(left_out)
-                    ));
+                    let mut msg = format!("camera {}: {text}", status.id);
+                    write_left_out(&mut msg, left_out, false);
+                    lines.push(msg);
                 }
             }
         }

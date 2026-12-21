@@ -382,11 +382,11 @@ impl SharedBackEnd {
         let client = Client::connect(&self.socket, crate::worker::CLIENT_NAME)
             .map_err(|e| format!("lemnos: {e}"))?;
         let mut live = LiveIsp::open(&client, &self.device, geometry, JOB_TIMEOUT)
-            .map_err(|e| format!("{e}"))?;
+            .map_err(|e| e.to_string())?;
         live.set_clock(Arc::clone(&self.clock));
         if let Err(e) = live.set_input_form(raw) {
             let _ = live.stop();
-            return Err(format!("{e}"));
+            return Err(e.to_string());
         }
         Ok(OpenSession {
             _client: client,
@@ -412,9 +412,9 @@ impl SharedBackEnd {
         } else if let Some(session) = s.session.as_ref() {
             // Check that the already-open stream's output buffers can hold this camera's outputs.
             for (k, output) in geometry.outputs.iter().enumerate() {
-                let image = output.image().map_err(|e| format!("{e}"))?;
+                let image = output.image().map_err(|e| e.to_string())?;
                 let layouts =
-                    styx_pisp::back_end::image_layouts(&image).map_err(|e| format!("{e}"))?;
+                    styx_pisp::back_end::image_layouts(&image).map_err(|e| e.to_string())?;
                 let need = layouts.span().unwrap_or(0);
                 let have = session.live.output_buffer_bytes(k).unwrap_or(0);
                 if have < need {

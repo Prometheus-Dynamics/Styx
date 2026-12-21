@@ -739,14 +739,15 @@ impl CameraConfig {
         };
         let output1 = match &self.isp_second {
             Some(text) => {
-                let (fmt, size) = text.split_once(':').ok_or_else(|| {
-                    format!("isp_second: {text:?} is not <format>:<width>x<height>, <format>:<width>x0 or <format>:half")
-                })?;
+                let bad_second = || {
+                    format!(
+                        "isp_second: {text:?} is not <format>:<width>x<height>, <format>:<width>x0 or <format>:half"
+                    )
+                };
+                let (fmt, size) = text.split_once(':').ok_or_else(bad_second)?;
                 Some(IspOutputSpec {
                     code: code(fmt, "isp_second")?,
-                    size: parse_second_size(size).ok_or_else(|| {
-                        format!("isp_second: {text:?} is not <format>:<width>x<height>, <format>:<width>x0 or <format>:half")
-                    })?,
+                    size: parse_second_size(size).ok_or_else(bad_second)?,
                 })
             }
             None => None,

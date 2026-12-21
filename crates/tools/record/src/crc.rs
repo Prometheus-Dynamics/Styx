@@ -1,10 +1,10 @@
-//! CRC-32 (IEEE 802.3, as zlib and MCAP use), slice-by-8: eight tables built at compile time,
-//! eight bytes per step.
+//! CRC-32 (IEEE 802.3, as zlib and MCAP use), slice-by-4: four tables built at compile time,
+//! four bytes per step (half the static `.rodata` of slice-by-8).
 
-const TABLES: [[u32; 256]; 8] = build_tables();
+const TABLES: [[u32; 256]; 4] = build_tables();
 
-const fn build_tables() -> [[u32; 256]; 8] {
-    let mut tables = [[0u32; 256]; 8];
+const fn build_tables() -> [[u32; 256]; 4] {
+    let mut tables = [[0u32; 256]; 4];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -21,7 +21,7 @@ const fn build_tables() -> [[u32; 256]; 8] {
         i += 1;
     }
     let mut t = 1;
-    while t < 8 {
+    while t < 4 {
         let mut i = 0;
         while i < 256 {
             let prev = tables[t - 1][i];
@@ -49,18 +49,13 @@ impl Crc32 {
 
     #[must_use]
     pub(crate) fn update(mut self, data: &[u8]) -> Self {
-        let (blocks, tail) = data.as_chunks::<8>();
+        let (blocks, tail) = data.as_chunks::<4>();
         for block in blocks {
-            let lo = self.0 ^ u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-            let hi = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-            self.0 = TABLES[7][(lo & 0xFF) as usize]
-                ^ TABLES[6][((lo >> 8) & 0xFF) as usize]
-                ^ TABLES[5][((lo >> 16) & 0xFF) as usize]
-                ^ TABLES[4][(lo >> 24) as usize]
-                ^ TABLES[3][(hi & 0xFF) as usize]
-                ^ TABLES[2][((hi >> 8) & 0xFF) as usize]
-                ^ TABLES[1][((hi >> 16) & 0xFF) as usize]
-                ^ TABLES[0][(hi >> 24) as usize];
+            let w = self.0 ^ u32::from_le_bytes(*block);
+            self.0 = TABLES[3][(w & 0xFF) as usize]
+                ^ TABLES[2][((w >> 8) & 0xFF) as usize]
+                ^ TABLES[1][((w >> 16) & 0xFF) as usize]
+                ^ TABLES[0][(w >> 24) as usize];
         }
         for &b in tail {
             self.0 = TABLES[0][((self.0 ^ u32::from(b)) & 0xFF) as usize] ^ (self.0 >> 8);
